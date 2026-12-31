@@ -8,6 +8,7 @@ import copy, datetime, email.utils, gzip, json, re, socket, threading, time, uni
 from pathlib import Path
 
 import conform as c
+import formats as f
 
 GOLDEN = sorted((Path(__file__).parent / "golden").glob("*/*.json"))
 
@@ -249,6 +250,39 @@ class Msgpack(unittest.TestCase):
                         (-(1 << 63), "d38000000000000000"), (1.5, "cb3ff8000000000000"), (None, "c0"), ("é", "a2c3a9"),
                         ([True, False], "92c3c2"), ({"a": 1}, "81a16101"), ({"$bin": "00ff"}, "c40200ff")):
             self.assertEqual(c.mp_encode(v).hex(), want)
+
+    def test_round_trip(self):
+        for v in (0, 127, 128, 70000, -1, -33, 1 << 40, 1.5, None, True, "é", "x" * 300, [1, [2]], {"a": {"b": []}}, {"$bin": "00ff"}):
+            self.assertEqual(f.mp_spans(c.mp_encode(v))[0], v)
+        for bad in ("92c0", "c0c0", "c1", "82a16101a16102", "a5e9"):
+            with self.assertRaises(ValueError, msg=bad):
+                f.mp_spans(bytes.fromhex(bad))
+
+    def test_wire(self):
+        def decode(stamp, wide=False, one=b"\x01"):
+            body = b"\x82\xa1n" + one + b"\xa9timestamp" + (b"\xd9\x14" if wide else b"\xb4") + stamp.encode()
+            return c.decode_binary("application/msgpack", body, {}, c.Clock())
+        want = decode(now() + "Z")
+        self.assertTrue(want["wire"].endswith("<now_s>"))
+        self.assertEqual(want, decode(now(60) + "Z"))
+        self.assertNotEqual(want, decode(now(7200) + "Z"))
+        wide = decode(now() + "Z", one=b"\xcc\x01")     # the same number in more bytes
+        self.assertEqual(wide["msgpack"], want["msgpack"])
+        self.assertNotEqual(wide["wire"], want["wire"])
+
+
+class Arrow(unittest.TestCase):
+    def test_damage(self):
+        # SELECT 1 AS a WHERE false, from Go Arc: one int32 field, no batch
+        good = bytes.fromhex(
+            "ffffffff7800000010000000000 00a000c000a000900 04000a000000100000000001040008000800000004000800000004000000"
+            "010000001400000010001400100 00f000e0008000000 0400100000001000000018000000000002011c000000000000000800 0c00"
+            "080007000800000000000001200 00000010000006100 0000ffffffff00000000".replace(" ", ""))
+        self.assertEqual(f.arrow_stream(good), {"version": 4, "batches": [], "fields": [
+            {"name": "a", "nullable": True, "type": "int", "int": [32, True]}]})
+        for bad in (good[:-8], good + b"\0", good[:-1], good[8:], b"\xff\xff\xff\xff\0\0\0\0"):
+            with self.assertRaises(ValueError):
+                f.arrow_stream(bad)
 
 
 if __name__ == "__main__":
