@@ -1,0 +1,325 @@
+# Compaction: behaviour spec
+
+Reference: Basekick-Labs/arc at `047188b2`. Paths are relative to that repo; `C/` = `internal/compaction/`, `A/` = `internal/api/`.
+
+**[O]** = observed by running that commit (macOS arm64, local storage, standalone, DuckDB 1.5.6). **[R]** = read in the source only. A section's mark covers everything in it unless a line says otherwise.
+
+Not run: S3/Azure/GCS storage, clusters, edge sync, Linux, non-admin tokens.
+
+## 1. What it does
+
+Compaction merges many small Parquet files of one partition into fewer, sorted, ZSTD-compressed files.
+
+| Tier | Partition | Output goes to | Output suffix |
+|---|---|---|---|
+| hourly | `{db}/{meas}/YYYY/MM/DD/HH` | the same hour directory | `_compacted.parquet` |
+| daily | `{db}/{meas}/YYYY/MM/DD` (all hours below it) | the day directory | `_daily.parquet` |
+
+Each job runs in a child process (the same binary, `arc compact --job-stdin`) with its own in-memory DuckDB, so its memory goes back to the OS when it exits.
+
+## 2. Config
+
+Defaults: `internal/config/config.go:3070-3091` [R]. Env form `ARC_COMPACTION_<KEY>` [O for the keys used in the rig].
+
+| Key (`compaction.`) | Default | Notes |
+|---|---|---|
+| `enabled` | true | false: no manager and no routes, so every route is 404 `{"error":"Cannot GET /api/v1/compaction/status"}`; 401 without a token [O] |
+| `hourly_enabled`, `daily_enabled` | true | |
+| `hourly_schedule` | `5 * * * *` | server-local time [O] |
+| `daily_schedule` | `0 3 * * *` | server-local time [O] |
+| `hourly_min_age_hours` | 0 | **values < 1 become 1**, with a warning at every default start [O] (`C/hourly.go:60`). The sample `arc.toml` sets 1 |
+| `hourly_min_files` | 10 | 0 → 10 |
+| `daily_min_age_hours` | 24 | ≤ 0 → 24 |
+| `daily_min_files` | 12 | 0 → 12 |
+| `daily_skip_file_age_check_days` | 7 | ≤ 0 → 7 |
+| `max_concurrent` | 2 | 0 → 2; negative fails startup |
+| `cycle_timeout` | `30m` | Go duration, > 0, else startup fails: `Failed to load config: invalid compaction.cycle_timeout "0s": must be a positive Go duration` [O] |
+| `exclude_databases` | `[]` | exact names; applies only to cycles with no database scope |
+| `refuse_misfiled_inputs` | true | §6.4 |
+| `max_files_per_batch` | 30 | valid 2..500: < 2 → 30, > 500 → 500 (`C/tier.go:48`) |
+| `temp_directory` | `./data/compaction` | made absolute at startup |
+| `memory_limit` | `""` = auto | absolute size with B/KB/MB/GB/TB; `%`, bare numbers and MiB fail startup |
+| `threads` | 0 = auto | negative fails startup |
+| `completion_watcher_interval_ms` 1000, `completion_dir` "", `completion_orphan_timeout_ms` 600000 | | cluster only |
+
+- **Auto memory** (`config.go:3839-3910`): with `database.memory_limit` set, that value / `max_concurrent`, floored to 2 decimals, same unit. Otherwise `detected memory × 0.8 / (max_concurrent + 1)` written as `<bytes>B`. Form observed.
+- **Auto threads** (`config.go:3941`): `max(1, usable cores / max(2, max_concurrent))`.
+- Also reads `ingest.sort_keys` (per measurement) and `ingest.default_sort_keys` (default `time`). `time` is appended when absent (`C/manager.go:2973`).
+- A bad cron expression is fatal at startup: `expected exactly 5 fields, found 1: [bad]` [O].
+
+## 3. HTTP API
+
+Group `/api/v1/compaction`, admin token on every route (`A/compaction.go:127-165`); no auth check when auth is disabled. The handlers' 503 `{"error":"Compaction not initialized"}` cannot be reached from `main`, which registers no routes without a manager [R]. JSON object keys are emitted in **sorted order** (Go maps), whole floats print as `1` and `0`, and `<`, `>`, `&` are escaped as `\u003c`, `\u003e`, `\u0026`. No token: 401 `{"error":"Authentication required","success":false}` [O].
+
+### 3.1 Reads [O]
+
+`GET /status`
+```
+{"manager":{"active_jobs":0,"total_completed":0,"total_failed":0},"schedulers":{"daily":{"enabled":true,"next_run":"2026-12-31T03:00:00<offset>","running":true,"schedule":"0 3 * * *"},"hourly":{...}}}
+```
+`next_run` is present only while running and carries the local offset.
+
+`GET /stats`
+Body: `compaction-fixtures.md`, "Stats".
+- Key is spelled `total_manifests_recover`.
+- Before any cycle, `last_cycle` has zeros and `"status":""`.
+- `recent_jobs`: last 10, oldest first.
+- **Per-tier totals are always 0**: `RecordCompaction` (`C/tier.go:355`) has no caller.
+
+`<job>` rows, one per *attempt*:
+Bodies: `compaction-fixtures.md`, "Job rows". A job error has `success:false`, `error`, `compression_ratio:1`. A crashed child has no byte or file counts at all. A job that wrote nothing is `success:true` without `compression_ratio`, plus `misfiled_inputs` when that is why.
+`compression_ratio` = 1 − after/before.
+
+`GET /candidates` (30 s timeout): `{"candidates":[{"database":"db1","file_count":13,"measurement":"cpu","partition_path":"db1/cpu/2026/11/10","settled":false,"tier":"daily","too_wide":false}],"count":1}`. Failure: 500 `{"error":"Failed to find candidates: ..."}` [R].
+
+`GET /jobs`: `{"active_jobs":1,"jobs":[],"unit":"attempts"}`. `jobs` is always empty, even with a job running.
+
+`GET /history?limit=&cycle_id=&boot_id=`: limit default 10, bad or < 1 → 10, max 100.
+```
+{"boot_id":"..","capacity":100,"matched":1,"page_size":1,"recent_jobs":[<job>],"retained":1,"total_jobs":1,"truncated":false,"unit":"attempts"}
+```
+- `total_jobs` counts **completed** jobs only: three failed attempts gave `retained:3,total_jobs:0`.
+- With `cycle_id`: adds `cycle_id`, `cycle_status`, `cycle_failed_batches`, `cycle_started_batches`; failures add `cycle_failed_partitions`, `cycle_failed_partition_count` and, when cut, `cycle_failed_partitions_truncated` [R].
+- Unknown cycle: **200**, `cycle_retained:false`, `oldest_retained_cycle`, `newest_retained_cycle`, `message`.
+- Wrong `boot_id`: **200**, `boot_id_mismatch:true`, `cycle_retained:false`, empty rows, no `retained`/`total_jobs`/`truncated`.
+- Bad `cycle_id`: 400 `{"error":"cycle_id must be a positive integer"}`.
+
+`GET /cycles?limit=` (default 10, max 500), newest first: `{"boot_id":"..","cycles":[<cycle>],"newest_retained":2,"oldest_retained":1,"retained":2}`; `running_cycle_id` while one runs [R]; no `oldest`/`newest` when empty. The `failed_partitions` map is left out here, its count is kept [R].
+
+`GET /cycles/:id?boot_id=` → `<cycle>` + `boot_id`:
+```
+{"boot_id":"..","cycle_id":2,"databases":["db1"],"discovered_batches":1,"discovery_errors":0,"duration_seconds":0,"failed_batches":0,"finished_at":"2026-12-31T04:32:58Z","interrupted_batches":0,"measurement":"cpu","skipped_too_wide":0,"source":"api","started_at":"2026-12-31T04:32:58Z","started_batches":1,"status":"completed","succeeded_batches":1,"tiers":["daily"],"unstarted_batches":0}
+```
+- `databases` is `null` for an unscoped cycle. Times are UTC, whole seconds; `duration_seconds` is their integer difference.
+- Running: no `finished_at`. Failed: adds `error` (`"compaction cycle: 1 batch failures, 0 discovery failures"`), `failed_partitions` (`{"db8/cpu/2026/11/10":1}`), `failed_partition_count`.
+- Claimed but not yet recorded: 200 with `"status":"claimed"` and a message [R].
+- Bad id: 400 `{"error":"cycle id must be a positive integer"}`. Unknown: 404 `"error":"no retained record of this compaction cycle on this node"`, with three messages (none recorded, never seen, evicted; `A/compaction.go:944-960`). Wrong boot: 404 `"error":"no record of this compaction cycle in this process"`, `boot_id_mismatch:true`.
+
+`GET /too-wide`:
+```
+{"count":1,"current_settings":"memory_limit=1MB threads=<n> max_concurrent=2 max_files_per_batch=30 cycle_timeout=30m0s","partitions":[{"failures":1,"files":12,"first_failure":"..","last_failure":"..","partition":"db8/cpu/2026/11/10","reason":"memory_error","settings":"..","skipped":true,"tier":"daily"}],"scope":"this node"}
+```
+`GET /misfiled`: `{"count":1,"files":[{"found_at":"..","max_time":"..","min_time":"..","partition":"..","path":"..","tier":"daily"}],"scope":"this node"}`.
+`DELETE /too-wide?tier=&partition=` and `DELETE /misfiled?tier=&path=`: `{"cleared":1}`; no filter clears all.
+
+### 3.2 `POST /trigger?database=&measurement=&tier=&wait=` [O unless marked]
+
+Checks, in this order (`A/compaction.go:348-500`):
+
+1. 400 `{"error":"wait must be a positive duration such as 90s or 5m"}` (capped at 10 min [R])
+2. 400 `{"error":"Invalid database name: must start with a letter and contain only alphanumeric characters, underscores, or hyphens (max 64 characters)"}`
+3. 400 `{"error":"measurement requires database"}`
+4. 400 `{"error":"Invalid measurement name"}` (`^[a-zA-Z][a-zA-Z0-9_-]*$`, max 128)
+5. 503 role gate (cluster) [R]
+6. 503 `{"error":"the server is shutting down","message":"compaction is not taking new cycles; retry once the server is back","stopping":true}` [R; in the rig the listener was already closed, so clients got a refused connection]
+7. 409 `{"error":"compaction is paused cluster-wide",...,"paused":true}` (cluster) [R]
+8. 409 `{"boot_id":"..","cycle_id":2,"error":"Compaction cycle already running","is_running":true,"message":"A compaction cycle is already in progress. Please wait for it to complete."}`
+
+- `tier` is comma-separated; empty = all enabled. **An unknown tier is accepted**: 200 and a completed cycle that did nothing.
+- Success: 200 `{"boot_id":"..","cycle_id":2,"database":"h1","message":"Compaction triggered","status":"running","tiers":["daily"]}`. `database`/`measurement` only when given; `exclude_databases` only when unscoped and non-empty.
+- `wait=60s`: polls every 250 ms, returns the `<cycle>` body with 200. On timeout, 202 with the trigger body and `"message":"the cycle is still running after the wait; it carries on. Poll /api/v1/compaction/cycles/{id}?boot_id= for its outcome"`. On shutdown, 202 `"status":"unknown"` [R].
+
+## 4. Finding candidates
+
+Pure function of (object list, now, config). No I/O beyond one listing per measurement. [R unless marked]
+
+1. Databases = top-level directories, minus names starting with `_` or `.`, minus `compaction`. Measurements = their subdirectories.
+2. Group files by partition. Hourly needs ≥ 5 path parts with range checks. Daily needs ≥ 4 and does **not** range-check (month 13 rolls over, as Go's `time.Date`).
+3. Skip partitions newer than `now − min_age`.
+4. Skip a partition whose newest **file-name** time is after that cutoff. Name parser: `C/daily.go:357` (tail `YYYYMMDD_HHMMSS_nanos_bN`, without nanos, nanos, `_YYYYMMDD_daily`, plain ingest names). Outputs count too, so a partition just compacted waits another `min_age` [O]. Daily applies this only to days up to `daily_skip_file_age_check_days` old, so older days compact at once [O].
+5. `ShouldCompactByFileSuffix` (`C/tier.go:371`): total ≥ min_files **and** uncompacted ≥ min_files. Suffixes are tested after removing a `_rewrite_<digits>` DELETE suffix. For the daily tier only hour-level files count as uncompacted, but the candidate carries every file of the day.
+6. **Settled day** (`C/daily.go:190`): older than the skip threshold, newest name time ≤ cutoff, ≥ 1 hour-level file, and either a daily output exists or there are < max(min_files, 2) hour-level files. A day with no readable file-name time is never settled. Its inputs are the hour-level files only, and one file is enough. Observed: 3 hourly outputs gave `"settled":true`. An old day that already has a daily file is never rewritten: late files go into another daily file. Settled candidates run after the others, ≤ 500 per tier per cycle; a run with the same files is not repeated for 7 days (in memory).
+7. Split into batches of `max_files_per_batch`; a last batch of 1 joins the previous one. 62 files → 3 batches [O]. `batch_number` starts at 1.
+
+Go iterates maps here, so partition order varies. The port orders partitions by path.
+
+Differences in `pkg/compaction`, none reachable with names Arc accepts and sane settings:
+- Ages above a million hours or days count as a million. Go is exact up to 2,562,047 hours and 106,751 days, then overflows.
+- A year, month or day beyond ±10^9 is ignored.
+- A job id over 200 bytes is cut before a multi-byte character, not inside it.
+- A fraction of a second in a file name (`_060000.5_`) is accepted, as in Go, but not used when comparing times.
+- The partition path is kept as it is in the storage key. Go cleans it (`a//b`, `..`).
+
+The code is checked against Go's own output: [compaction-golden.md](compaction-golden.md).
+
+Misfiled files are left out **before** files are grouped (`SetExclude`, `C/tier.go`), so a day is judged on the files a job could take. `GET /candidates` also leaves out pending files first.
+
+Per-candidate filters inside a cycle, in order: files named by manifests → superseded DELETE rewrites and the `_delete_retired/` journal → misfiled → *pending registration* → *edge-sync eligibility* → too-wide.
+
+## 5. Child process protocol
+
+`arc compact --job-stdin` is handled before config is loaded (`cmd/arc/main.go:246, 7319`). Without the flag: stderr `error: --job-stdin flag required`, exit 1. Bad JSON: `error: invalid job config: ...`, exit 1. A job that fails still exits **0** with `"success":false,"error":"failed to compact files: ..."`. A setup failure exits 1: `error: failed to create storage backend: unsupported storage type: nope`. [O]
+
+Job on stdin (`C/subprocess.go:30-102`); this exact shape was run:
+```
+{"database":"c1","measurement":"cpu","partition_path":"c1/cpu/2026/11/10","files":["c1/cpu/2026/11/10/05/x.parquet"],"tier":"daily","temp_directory":"/abs/compaction","batch_number":1,"sort_keys":["host","time"],"memory_limit":"1GB","threads":2,"storage_type":"local","storage_config":"{\"base_path\":\"/abs/arc\"}","partition_time":"2026-11-10T00:00:00Z","check_input_window":true}
+```
+Optional: `parent_finalizes_manifest`, `sort_keys_explicit`, `credentials`, `job_id`, `output_name`; cluster: `completion_dir`, `staged`, `inputs`.
+
+Result on stdout:
+```
+{"success":true,"files_compacted":3,"bytes_before":3042,"bytes_after":501,"output_file":"c1/cpu/2026/11/10/cpu_20261231_043554_1798691754382226000_b1_daily.parquet","compacted_inputs":["..."],"sources_deleted":true,"metrics":{"storage_write_bytes":1115,"storage_writes":2}}
+```
+Optional: `error`, `misfiled_inputs`, `manifest_path`. The parent adds `metrics` to its own counters.
+
+- stderr is JSON log lines. The parent re-logs each at its own level, the raw line as the message, plus `subprocess=compaction` [O].
+- Storage credentials travel only in the job JSON: never argv, environment or logs.
+- Setup: `SET GLOBAL TimeZone='UTC'` and `SET GLOBAL enable_geoparquet_conversion = false` (either failing fails the job); `memory_limit`, `threads`, `temp_directory={temp}/{jobID}/duckdb-spill` (failing only warns).
+- SIGTERM/SIGINT cancels the job. The parent cancels with SIGKILL.
+- Parent error text matters, because it is shown and classified: `subprocess failed: signal: killed (stderr: ...)`, `subprocess failed: exit status 1 (stderr: ...)`.
+
+## 6. The job
+
+Order (`C/job.go:361`): temp dir `{temp}/{jobID}` (0700) → get inputs → validate → DuckDB → write manifest → publish output → delete inputs → delete manifest → remove empty directories up to the measurement → remove temp dir.
+
+### 6.1 Names
+- Output: `{meas}_{YYYYMMDD}_{HHMMSS}_{unixnano}_b{N}_{compacted|daily}.parquet`, UTC [O]. The stamp is strictly increasing within a process (`internal/storage/filename.go:70`).
+- Job id: `{db, "/"→"."}_{partition, "/"→"_"}_{unixnano}_b{N}` [O]; over 200 bytes: first 183 + `_` + 16 hex of its SHA-256 (`C/staged.go:337`).
+
+### 6.2 Inputs
+- Local: read in place; a missing file is skipped. Remote: 4 parallel downloads to `{index}_{basename}`.
+- Valid = ≥ 12 bytes with `PAR1` at both ends. A corrupt file is skipped and left in place while the rest compacts [O]. None valid → `no valid parquet files found`.
+- A path with glob characters fails the job.
+- No column named exactly `time` → success, nothing written, inputs kept; the partition is a candidate again next cycle [O].
+
+### 6.3 SQL [O for effect, R for text: `C/dedup.go:196-340`]
+
+`<norm>` = `COALESCE(TRY_CAST("time" AS TIMESTAMPTZ), make_timestamptz(TRY_CAST("time" AS BIGINT))) AS "time"`
+`<read>` = `read_parquet([...], hive_partitioning=false, union_by_name=true)`
+`<opts>` = `FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL 3, ROW_GROUP_SIZE 122880`
+
+Plain: `COPY (SELECT * FROM (SELECT * REPLACE (<norm>) FROM <read>) <order>) TO '<out>' (<opts>)`
+
+Exact dedup:
+```
+CREATE OR REPLACE TEMP TABLE arc_compaction_staged AS SELECT * REPLACE (<norm>) FROM <read>;
+CREATE OR REPLACE TEMP TABLE arc_compaction_dupkeys AS SELECT <tags>,"time" FROM arc_compaction_staged GROUP BY ALL HAVING count(*) > 1;
+COPY (SELECT * FROM (
+  (SELECT * FROM arc_compaction_staged s WHERE NOT EXISTS (SELECT 1 FROM arc_compaction_dupkeys k WHERE <match>))
+  UNION ALL
+  (SELECT DISTINCT * FROM arc_compaction_staged s WHERE EXISTS (SELECT 1 FROM arc_compaction_dupkeys k WHERE <match>))
+) <order or ORDER BY "time">) TO '<out>' (<opts>[, KV_METADATA {'arc:dedup_exact': 'true'}]);
+```
+`<match>` joins `k.<col> IS NOT DISTINCT FROM s.<col>` with AND.
+
+- **Order:** `"time"` alone, or, when the first key is not time, `epoch_us("time") // 3600000000, <keys>..., "time"`. Keys with no column are dropped (ASCII case-insensitive).
+- **When dedup runs:** some input footer has `arc:tags` (comma-separated, union over files; a name outside `[A-Za-z0-9_-]` turns dedup off), or has `arc:dedup_exact` / `arc:dedup_time` = `true`. A footer read error turns it off with a warning.
+- Only rows equal in **every** column are removed. 26 rows → 14 with 12 repeats [O].
+- Missing columns become NULL through `union_by_name` [O]. Output mode 0600 [O].
+
+### 6.4 Misfiled inputs [O]
+Before merging, read each file's min/max time. If any row is outside the partition's hour or day, the job compacts nothing, succeeds, and reports the file. The parent stores it in `{temp}/misfiled.json`; the next job runs without it.
+```
+[{"tier":"daily","path":"db5/cpu/2026/11/10/05/x.parquet","partition":"db5/cpu/2026/11/10","min_time":"..Z","max_time":"..Z","found_at":"..Z"}]
+```
+≤ 100,000 entries; ≤ 500 vanished paths pruned per cycle [R].
+
+### 6.5 Publishing
+Local: chmod 0600, fsync, rename into the storage root, fsync the directory. Falls back to a streamed copy when rename is impossible (other filesystem). A failed upload deletes the manifest.
+
+## 7. Crash recovery [O unless marked]
+
+Manifest at `_compaction_state/{tier}/{db}/{jobID}.json`, mode 0600, 2-space indent, fields in this order:
+`output_path, output_size, input_files, database, measurement, partition_path, partition_time, tier, status` (always `"pending"`)`, created_at, job_id`. Full body: `compaction-fixtures.md`, "Manifest".
+A name over the storage segment limit becomes the first 16 bytes of its SHA-256 in hex [R].
+
+Recovery runs at the start of every cycle, for all tiers, limited to the cycle's database/measurement:
+
+| State | Action |
+|---|---|
+| Body does not parse | copy to `<name>.quarantined`, delete the original |
+| Output key invalid | same |
+| Output missing | delete the manifest; inputs compact again |
+| Recorded size ≤ 0 | error, kept [R] |
+| Size differs, all inputs present | delete the output, then the manifest |
+| Size differs, an input is missing | **delete nothing**, keep the manifest, log an error; the cycle ends `failed` with `discovery_errors:1`, every cycle, until someone resolves it. Other partitions still compact |
+| Size matches | delete the inputs, then the manifest. A failed delete keeps the manifest |
+
+- Files named by a manifest are never candidates.
+- When deletes fail after publishing, the job still reports success and the manifest stays. With 12 undeletable inputs and the output all present, `count(*)` returned the right 13, because queries leave the inputs out (`OpenJobs`). The next cycle finished the job.
+- At startup every *directory* under `temp_directory` except `.completion` is removed; plain files, such as the two memos, stay (`C/manager.go:3172`) [R].
+
+## 8. Cycles, retries, memos
+
+- One cycle at a time per process. Ids start at 1 per process; `boot_id` is 16 hex digits. In memory: 500 cycles, 100 attempts, 200 failed partitions per cycle. Error text is cut at 512 bytes + `... (truncated)`. [R except ids and boot_id]
+- Status: `running`, `completed`, `failed`, `timed_out`, `cancelled`, `paused`, `stopped`. Source: `api`, `scheduler`.
+- Up to `max_concurrent` partitions at once; batches of one partition run in order; a tier finishes before the next starts [R].
+- **Splitting** (`C/manager.go:1704`) [O]: on a recoverable failure, halve the files and run the halves in order; stop below 4 files or at depth 4. If the first half fails, the second is not tried. A killed child with 12 files gave two outputs of 6 and a `completed` cycle.
+- **Classification** (`C/subprocess.go:616`), first match wins; rule 1 tests the error text as it is, the others test lower-cased text:
+  1. text has `signal:` and `segmentation fault` → segfault; `killed` → killed; `aborted` without a memory marker → aborted (all recoverable)
+  2. `out of memory`, `cannot allocate`, `memory allocation failed`, `bad_alloc` → recoverable, `memory_error`
+  3. `binder error`, `catalog error`, `parser error` → permanent
+  4. `no files found that match`, `permission denied`, `no such file`, `access denied`, `not found` → permanent
+  5. anything else → recoverable, `unknown`
+
+  A child that exits with code 137 or 139 is judged by its text too, by rules 2 to 5.
+- **Too-wide memo** `{temp}/too_wide.json` (0600): a partition that fails at the smallest batch. `memory_error` skips after 1 strike, until settings or files change. Other memory signs, and an attempt that used ≥ 90% of the cycle budget, need 2 strikes and expire after 24 h [R]. Fields: `tier, partition, files, reason, strikes, settings, first_failure, last_failure` [O]. The next cycle reports `skipped_too_wide:1` [O].
+- **Metrics**: `arc_compaction_{jobs_total, jobs_success_total, jobs_failed_total, jobs_interrupted_total, scheduled_skips_total{tier=hourly|daily|other}, partitions_skipped_too_wide_total, partitions_too_wide, inputs_misfiled_total, files_misfiled, open_jobs_unresolved, files_compacted_total, bytes_read_total, bytes_written_total, manifests_recovered_total, manifests_parked_unparseable_total}` [O]; cluster: `copy_fallback_total, finished_total, wedged_total`.
+
+## 9. Schedule and shutdown
+
+- Two cron schedulers, hourly and daily, sharing one cycle claim. A real tick was observed (`"source":"scheduler"`).
+- A tick that finds a cycle running waits for it and runs once; at the scheduler's next tick it gives up, warns and counts a skip [R].
+- Cron grammar is robfig v3, 5 fields. Observed: `@daily` and `@every` rejected; day-of-week `7` rejected; `?` accepted; a `TZ=`/`CRON_TZ=` prefix accepted; `0 0 30 2 *` accepted but never fires.
+- Shutdown (`cmd/arc/compaction_shutdown.go`): first, no new cycles, and the running one stops at its next batch. After the ingest flush and WAL close, wait for it. At `server.shutdown_timeout` minus a fifth, SIGKILL the child, then continue. Observed with a 6 s timeout: exit after 5 s, no child left, inputs intact.
+
+## 10. Cluster-only (later) [R]
+
+Role gate and compactor lease (503 bodies `A/compaction.go:100-116`, plus `role_gated`/`gate_role` in status); cluster-wide pause; completion manifests in `{temp}/.completion/pending` and their watcher (`C/completion.go`, `C/watcher*.go`, outline read only); staged commit (`C/staged.go`), output retraction; pending-registration and re-home ownership filters; `staged_*` fields in stats; core-limit thread cap.
+
+## 11. Interfaces
+
+**Needed from other units**
+
+| Unit | What |
+|---|---|
+| storage | list with size, read, write, streamed write, stat, exists, delete, batch delete, list directories, adopt-by-rename, remove empty dirs, key validation and segment limit, `StripRewriteSuffix`, `NameTime`, `ReadRetired`; a backend that can be rebuilt from a config string plus credentials in a child |
+| duckdb | open in-memory, several statements on one connection, text/int/NULL results, unmodified error text, cancel |
+| config | the keys in §2, detected memory, usable cores, sort-key parsing |
+| server/auth | admin middleware, 404 fallback, shutdown phases |
+| ingest | footer `arc:tags`, `arc:dedup_exact`; ingest file names |
+| metrics/log | the counters in §8; JSON log lines with levels |
+
+**Provided to other units**
+
+- Query and Iceberg: `OpenJobs.ExcludedFor(prefix)`, `Open(prefix)`, `Generation()`. Must be filled from surviving manifests **before** the first query (`cmd/arc/main.go:4421`), else interrupted jobs double count.
+- Query: a "compaction finished" callback to clear caches.
+- Iceberg: "measurement compacted" callback. Edge sync: eligibility check, consumed-inputs and output callbacks, namespace expander.
+
+## 12. Blood 0.0.28 checks [O, macOS arm64 only]
+
+| Need | Result |
+|---|---|
+| Start own binary, 3 MB on stdin, separate stdout/stderr | works: `Process.self_path`, `spawn_io` |
+| Exit code; kill on budget | works: `Exit.Code`, `wait_within`, `abort`. Children killed by signals 9, 11 and 6 report `Exit.Signal { number }`; `exit 137` reports a code. Go's text (`signal: killed`) must be built by hand |
+| Two children at once, cancelled together | works: `fork` + `CancelSource`; both gone after 407 ms |
+| Temp tables, exact-dedup COPY, `KV_METADATA`, NULLs, error text through the C shim | works on DuckDB 1.5.6; OOM and binder messages arrive unmodified |
+| Cron next run in local time | works, in `pkg/cron` |
+| Durable write, rename | works: `Fs.write_durable`, `Fs.rename`. The new file came out 0644, Go's are 0600, so set the mode (`std.os.fchmod`, not run) |
+| fsync of a DuckDB-written file, directory sync, SIGTERM watcher | present in `std` (`std.os.sync`, `DirFd.sync`, `Signals`), not run |
+| JSON | `std.json` works, with two differences from Go: whole floats print `1.0` and `0.0`, and `<`, `>`, `&` are not escaped. `null` lists, 0.933891714029315, 2-space pretty output and RFC 3339 fractions match. `omit_empty` works |
+
+**No blocker found.** Decided since:
+
+- **JSON:** the shared encoder is `pkg/gocompat`.
+- **Cron:** `schedule` differs from robfig (`?`, `@daily`, Sunday as 7, day matching, `TZ=`), so the port has its own `pkg/cron`, with time zones read from the system. See `cron.md`.
+- **DuckDB:** each job opens its own database through `pkg/duckdb`, outside the query sandbox.
+- **OpenJobs**, agreed with the query unit: `excluded_for(prefix)`, `is_open(prefix)`, `generation()`. The prefix is `db/measurement/`, and keys are storage keys. `excluded_for` names a job's inputs only once its output is in storage, so `is_open` can be true while it returns nothing.
+
+## 13. Slices
+
+Each lands with tests; the Go tests to mirror are in `C/`.
+
+1. **Candidates**: path and name parsing, both tiers, settled days, batching. Pure code. (`tier_test`, `daily_test`, `file_time_test`, `settled_days_1774_test`, `straggler_fold_1775_test`)
+2. **One local job, in process**: validation, sort, plain COPY, publish, delete inputs. (`job_test`, `sort_keys_integration_test`, `job_notimecolumn_test`, `glob_fail_test`)
+3. **Dedup.** (`dedup_*_test`)
+4. **Manifest and recovery**: every row of §7. (`manifest_*_test`, `issue1155_*_test`)
+5. **Child process, classification, splitter.** (`subprocess_*_test`, `cycle_subprocess_recovery_test`)
+6. **Manager and routes**: claim, history, stats, trigger and wait. (`cycle_*_test`, `A/compaction_*_test`)
+7. **OpenJobs** and startup seeding, with the query unit. (`open_jobs_*_test`)
+8. **Scheduler and shutdown.** (`scheduler_test`, `scheduled_tick_deferred_220_test`, `compaction_shutdown_1887_test`)
+9. **Memos**: too-wide, misfiled. (`too_wide_test`, `misfiled_1825_test`)
+10. **Object storage** in the child. (`subprocess_credentials_1104_test`, `subprocess_gcs_1105_test`)
+11. Edge-sync hooks, then cluster.
+
+Slices 1–4 give a usable `arc compact` on local files. Slice 4 must land before anything deletes inputs in a running server.

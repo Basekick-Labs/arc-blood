@@ -20,7 +20,7 @@ A feature counts as working only when the conformance tests get the same answers
 | Queries: JSON, MessagePack, Arrow | Not started |
 | Local storage, then S3, Azure and GCS | Not started |
 | Write-ahead log | Not started |
-| Compaction | Not started |
+| Compaction | Started |
 | Databases, delete, retention, continuous queries | Not started |
 | Import, MQTT, backup, Iceberg, Flight SQL | Not started |
 | Enterprise features: clustering, RBAC, tiering, audit log | Not started |
