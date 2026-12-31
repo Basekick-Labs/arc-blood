@@ -33,6 +33,7 @@ The first match answers, as `{"error": ...}`. Nothing is written unless the row 
 | 7 | no write permission for it | 403 `access denied: no write permission for <db>.<m>` **[R]** |
 | 8 | no form, no part `file` with a file name, or a broken form before it | 400 `no file uploaded: use multipart/form-data with field name 'file'` |
 | 9 | the body is over `ingest.max_import_size` + 1 MiB | 413 `file exceeds maximum import size of <n> bytes (<size>)` |
+| 9b | the license stops writes ([license.md](license.md)) | 503 `Write rejected: <why>`, `X-Arc-Ingest-Refused: license_grace`, `Retry-After: 300` |
 | 10 | `delimiter` is not one character | 400 `delimiter must be a single character, got %q` |
 | 11 | it is `"`, CR, LF, NUL or U+FFFD | 400 `failed to read CSV header: csv: invalid field or comment delimiter`; with `skip_rows`, `failed to skip rows: ...` |
 | 12 | the file ends before or in the skipped rows, or has no header | 400 `file is empty` |
@@ -68,7 +69,7 @@ Rows are checked in chunks of 100,000, fewer for wide files (1,000,000 cells): 1
 | 14 | no bytes; no point; no point of `measurement` | `file is empty`; `no valid line protocol records found in file`; `no records found for measurement %q` |
 | 15 | no write permission for a measurement of the file, the first one | 403 as in section 2 |
 | 15b | text for a column that is stored as binary, or a measurement that is stored in another spelling | the text of the write endpoints |
-| 16 | 18 to 18d of section 2 | the same |
+| 16 | 9b, then 18 to 18d of section 2 | the same |
 | 17 | the columns of a piece differ so much that it would be mostly empty | 413, the text of the write endpoints |
 | 18 | a write fails before any row is written | 400 `<why>` for the content; 503 `Write rejected (retry): <why>` when the log refuses it; else 503 `import rejected (retry): <why>` **[R]** |
 | 19 | 20 and 21 of section 2, also for 17 once rows are written | the same |
