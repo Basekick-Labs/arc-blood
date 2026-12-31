@@ -20,7 +20,7 @@ priv fn write_token(mut w: gocompat.JsonWriter, t: TokenInfo) {
         w.str(at.rfc3339())
     }
     w.key("enabled")
-    w.bool(true)
+    w.bool(t.enabled)
     w.key("expires_at")
     match t.expires_at { .Some(at) => w.str(at.rfc3339()), .None => w.null() }
     w.end_object()
@@ -50,16 +50,270 @@ priv fn verify_route(req: server.Request) -> server.Response needs { Tokens } {
     server.Response.json(200, w.finish())
 }
 
+/// Go's `strconv.ParseInt(text, 10, 64)`.
+fn parse_id(text: str) -> Option<i64> {
+    let from: u64 = if text.starts_with("+") || text.starts_with("-") { 1 } else { 0 }
+    if from == text.len() { return .None }
+    // Counted below zero, because the smallest number has no positive counterpart.
+    let n: i64 = 0
+    for i in from..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        let digit = (c - '0').to_i64()
+        if n < (std.i64.MIN + digit) / 10 { return .None }
+        n = n * 10 - digit
+    }
+    if text.starts_with("-") { return .Some(n) }
+    if n == std.i64.MIN { .None } else { .Some(0 - n) }
+}
+
+priv const DAY_NS: i64 = 86_400_000_000_000
+priv const MAX_DAYS: i64 = 36_500
+priv const BAD_EXPIRY: str = "Invalid expires_in format. Use duration like '24h' or '7d'"
+priv const NOT_POSITIVE: str = "expires_in must be positive"
+priv const TOO_LONG: str = "expires_in is too long: at most 36500d (100 years); omit it for a token that does not expire"
+
+/// An answer that ends a request early.
+struct Refused { status: u16, text: str }
+
+fn refuse(status: u16, text: str) -> Refused { Refused { status, text: text.clone() } }
+
+/// `expires_in` in nanoseconds: a Go duration, or a number of days such as `7d`.
+fn parse_expires_in(text: str) -> i64 fails { Refused } {
+    if gocompat.parse_duration(text) is .Some(ns) {
+        if ns <= 0 { fail refuse(400, NOT_POSITIVE) }
+        if ns > MAX_DAYS * DAY_NS { fail refuse(400, TOO_LONG) }
+        return ns
+    }
+    if !text.ends_with("d") { fail refuse(400, BAD_EXPIRY) }
+    let .Some(days) = parse_id(text[0..text.len() - 1]) else { fail refuse(400, BAD_EXPIRY) }
+    if days <= 0 { fail refuse(400, NOT_POSITIVE) }
+    if days > MAX_DAYS { fail refuse(400, TOO_LONG) }
+    days * DAY_NS
+}
+
+priv fn expiry(text: str) -> std.time.Timestamp needs { std.sys.Clock } fails { Refused } {
+    let ns = parse_expires_in(text)?
+    std.time.Timestamp { ns: std.sys.Clock.wall().ns.saturating_add(ns) }
+}
+
+priv fn check_permissions(wanted: [str]) fails { Refused } {
+    for p in wanted {
+        if p != "read" && p != "write" && p != "delete" && p != "admin" {
+            fail refuse(400, "Invalid permission: $p. Valid permissions are: read, write, delete, admin")
+        }
+    }
+}
+
+priv fn fields(form: gocompat.FieldForm) -> [gocompat.BodyField; 4] {
+    [
+        gocompat.BodyField { name: "name", go_name: "Name", kind: .Str, form },
+        gocompat.BodyField { name: "description", go_name: "Description", kind: .Str, form },
+        gocompat.BodyField { name: "permissions", go_name: "Permissions", kind: .StrList, form: .Pointer },
+        gocompat.BodyField { name: "expires_in", go_name: "ExpiresIn", kind: .Str, form },
+    ]
+}
+
+priv fn body_of(req: server.Request, go_type: str, form: gocompat.FieldForm) -> gocompat.Body fails { Refused } {
+    gocompat.parse_body(req.header("Content-Type") ?? "", req.body.view_of(), go_type, fields(form)) catch { e => fail refuse(400, "Invalid request body: ${e.message}") }
+}
+
+priv fn id_of(req: server.Request) -> i64 fails { Refused } {
+    let .Some(id) = parse_id(req.param("id") ?? "") else { fail refuse(400, "Invalid token ID") }
+    id
+}
+
+/// The answer to `e`; `what` completes "Failed to". `about` names the token in the log.
+priv fn manage_refused(e: ManageError, what: str, about: [std.log.Field]) -> Refused needs { std.Log } {
+    match e {
+        .NotFound => refuse(404, "Token not found"),
+        .NameTaken(name) => refuse(409, "token with name '$name' already exists"),
+        .Revoked => refuse(409, "Token is revoked and cannot be rotated. Create a new token; a new token has a new ID, so re-attach governance policies and team memberships"),
+        .Failed(why) => {
+            let fields: Vec<std.log.Field> = [.Str("error", why)]
+            for f in about { fields.push(f) }
+            note(.Error, "Failed to $what", fields)
+            // The answer to a create is the bare error, as in Go.
+            refuse(500, if what == "create token" { why } else { "Failed to $what: $why" })
+        },
+    }
+}
+
+/// `{"message":M,"success":true}` and `extra`, a key and a text. Go sorts the keys.
+priv fn done(status: u16, message: str, extra: Option<(str, str)>) -> server.Response {
+    let w = gocompat.JsonWriter.new()
+    w.begin_object()
+    w.key("message")
+    w.str(message)
+    // `new_token` sorts before `success`, `token` after it.
+    if extra is .Some((k, v)) && k == "new_token" {
+        w.key(k)
+        w.str(v)
+    }
+    w.key("success")
+    w.bool(true)
+    if extra is .Some((k, v)) && k == "token" {
+        w.key(k)
+        w.str(v)
+    }
+    w.end_object()
+    server.Response.json(status, w.finish())
+}
+
+priv fn list_route() -> server.Response needs { sql.Db, std.Log } fails { Refused } {
+    let tokens = list_tokens() catch { e => fail manage_refused(.Failed(std.text.show(e)), "list tokens", []) }
+    let w = gocompat.JsonWriter.new()
+    w.begin_object()
+    w.key("count")
+    w.u64(tokens.len())
+    w.key("success")
+    w.bool(true)
+    w.key("tokens")
+    if tokens.is_empty() { w.null() } else {
+        w.begin_array()
+        for t in tokens { write_token(mut w, t) }
+        w.end_array()
+    }
+    w.end_object()
+    server.Response.json(200, w.finish())
+}
+
+priv fn get_route(id: i64) -> server.Response needs { sql.Db, std.Log } fails { Refused } {
+    let found = get_token(id) catch { e => fail manage_refused(.Failed(std.text.show(e)), "get token", [.Int("token_id", id)]) }
+    let .Some(t) = found else { fail refuse(404, "Token not found") }
+    let w = gocompat.JsonWriter.new()
+    w.begin_object()
+    w.key("success")
+    w.bool(true)
+    w.key("token")
+    write_token(mut w, t)
+    w.end_object()
+    server.Response.json(200, w.finish())
+}
+
+priv fn create_route(req: server.Request) -> server.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log } fails { Refused } {
+    let body = body_of(req, "api.CreateTokenRequest", .Plain)?
+    let name = body.str("name") ?? ""
+    if name.is_empty() { fail refuse(400, "Token name is required") }
+    // An empty list is a token whose access comes from RBAC alone; only a missing one has defaults.
+    let permissions: Vec<str> = body.list("permissions") ?? ["read", "write"]
+    check_permissions(permissions)?
+    let wanted = body.str("expires_in") ?? ""
+    let expires_at: Option<std.time.Timestamp> = if wanted.is_empty() { .None } else { .Some(expiry(wanted)?) }
+    let value = create_token(name, body.str("description") ?? "", permissions, expires_at, ITERATIONS) catch { e => fail manage_refused(e, "create token", [.Str("name", name)]) }
+    done(201, "Token created successfully. Store this token securely - it cannot be retrieved again.", .Some(("token", value)))
+}
+
+priv fn update_route(id: i64, req: server.Request) -> server.Response needs { sql.Db, Tokens, std.sys.Clock, std.Log } fails { Refused } {
+    let body = body_of(req, "api.UpdateTokenRequest", .Pointer)?
+    let change = TokenChange { name: body.str("name"), description: body.str("description"), permissions: body.list("permissions") }
+    if change.name is .Some(n) && n.is_empty() { fail refuse(400, "Token name cannot be empty") }
+    if change.permissions is .Some(p) { check_permissions(p)? }
+    if body.str("expires_in") is .Some(text) { change.expires_at = .Some(expiry(text)?) }
+    update_token(id, change) catch { e => fail manage_refused(e, "update token", [.Int("token_id", id)]) }
+    note(.Info, "Updated API token", [.Int("token_id", id)])
+    done(200, "Token updated successfully", .None)
+}
+
+priv fn rotate_route(id: i64) -> server.Response needs { sql.Db, Tokens, std.sys.Random, std.Log } fails { Refused } {
+    let value = rotate_token(id, ITERATIONS) catch { e => fail manage_refused(e, "rotate token", [.Int("token_id", id)]) }
+    done(200, "Token rotated successfully. Store this new token securely - it cannot be retrieved again.", .Some(("new_token", value)))
+}
+
+/// Go Arc's numbers. With `auth.max_cache_size = 0` the share has no value, which is an error there too.
+priv fn stats_route() -> server.Response needs { Tokens } {
+    let s = Tokens.stats()
+    let config = Tokens.config()
+    let total = s.hits + s.misses + s.coalesced
+    let w = gocompat.JsonWriter.new()
+    w.begin_object()
+    w.key("stats")
+    w.begin_object()
+    for (k, v) in [("cache_coalesced", s.coalesced), ("cache_evictions", s.evictions), ("cache_hits", s.hits), ("cache_misses", s.misses), ("cache_size", s.size)] {
+        w.key(k)
+        w.u64(v)
+    }
+    let share = s.size.to_f64() / config.max_cache_size.to_f64() * 100.0
+    try {
+        w.key("cache_ttl_seconds")
+        w.f64(config.cache_ttl_seconds.to_f64())?
+        w.key("hit_rate_percent")
+        w.f64(if total == 0 { 0.0 } else { (s.hits + s.coalesced).to_f64() / total.to_f64() * 100.0 })?
+        w.key("max_cache_size")
+        w.i64(config.max_cache_size)
+        w.key("total_requests")
+        w.u64(total)
+        w.key("utilization_percent")
+        w.f64(share)?
+    } catch { gocompat.UnsupportedValue { .. } => return server.Response.error(500, "json: unsupported value: ${if s.size == 0 { "NaN" } else { "+Inf" }}") }
+    w.end_object()
+    w.key("success")
+    w.bool(true)
+    w.end_object()
+    server.Response.json(200, w.finish())
+}
+
 priv const VERIFY: u32 = 200
+priv const LIST: u32 = 201
+priv const CREATE: u32 = 202
+priv const GET: u32 = 203
+priv const UPDATE: u32 = 204
+priv const DELETE: u32 = 205
+priv const ROTATE: u32 = 206
+priv const REVOKE: u32 = 207
+priv const CACHE_STATS: u32 = 208
+priv const CACHE_INVALIDATE: u32 = 209
 
 /// The routes of this unit. Leave them out while authentication is off, as Go Arc does.
 pub fn routes(mut b: server.Routes) fails { server.RouteError } {
     b.add(.Get, "/api/v1/auth/verify", VERIFY, .Public)?
+    b.add(.Get, "/api/v1/auth/tokens", LIST, .Admin)?
+    b.add(.Post, "/api/v1/auth/tokens", CREATE, .Admin)?
+    b.add(.Get, "/api/v1/auth/tokens/:id", GET, .Admin)?
+    b.add(.Patch, "/api/v1/auth/tokens/:id", UPDATE, .Admin)?
+    b.add(.Delete, "/api/v1/auth/tokens/:id", DELETE, .Admin)?
+    b.add(.Post, "/api/v1/auth/tokens/:id/rotate", ROTATE, .Admin)?
+    b.add(.Post, "/api/v1/auth/tokens/:id/revoke", REVOKE, .Admin)?
+    b.add(.Get, "/api/v1/auth/cache/stats", CACHE_STATS, .Admin)?
+    b.add(.Post, "/api/v1/auth/cache/invalidate", CACHE_INVALIDATE, .Admin)?
 }
 
-pub fn handle(mut req: server.Request) -> server.Response needs { Tokens } {
+pub fn handle(mut req: server.Request) -> server.Response needs { Tokens, sql.Db, std.sys.Clock, std.sys.Random, std.Log } {
+    try { answer_route(req)? } catch { Refused { status, text } => {
+        let w = gocompat.JsonWriter.new()
+        w.begin_object()
+        w.key("error")
+        w.str(text)
+        w.key("success")
+        w.bool(false)
+        w.end_object()
+        server.Response.json(status, w.finish())
+    } }
+}
+
+priv fn answer_route(req: server.Request) -> server.Response needs { Tokens, sql.Db, std.sys.Clock, std.sys.Random, std.Log } fails { Refused } {
     match req.route_id {
         VERIFY => verify_route(req),
+        LIST => list_route()?,
+        CREATE => create_route(req)?,
+        GET => get_route(id_of(req)?)?,
+        UPDATE => update_route(id_of(req)?, req)?,
+        DELETE => {
+            let id = id_of(req)?
+            delete_token(id) catch { e => fail manage_refused(e, "delete token", [.Int("token_id", id)]) }
+            done(200, "Token deleted successfully", .None)
+        },
+        ROTATE => rotate_route(id_of(req)?)?,
+        REVOKE => {
+            let id = id_of(req)?
+            revoke_token(id) catch { e => fail manage_refused(e, "revoke token", [.Int("token_id", id)]) }
+            done(200, "Token revoked successfully", .None)
+        },
+        CACHE_STATS => stats_route(),
+        CACHE_INVALIDATE => {
+            Tokens.invalidate()
+            done(200, "Cache invalidated successfully", .None)
+        },
         _ => server.Response.error(404, "Not Found"),
     }
 }

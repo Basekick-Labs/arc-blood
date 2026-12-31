@@ -15,7 +15,7 @@ A feature counts as working only when the conformance tests get the same answers
 |---|---|
 | Server, `/health`, `/ready` | In progress: routing, limits, timeouts and shutdown; no TLS, CORS or streaming |
 | Configuration, logging, metrics | Started: configuration and log lines |
-| Authentication and tokens | In progress: tokens are checked; no token management over HTTP, no RBAC |
+| Authentication and tokens | In progress: tokens are checked and managed; no platform token, bcrypt hashes or RBAC |
 | Line protocol and MessagePack ingestion | In progress: line protocol writes; no write-ahead log, no memory limits |
 | Queries: JSON, MessagePack, Arrow | Not started |
 | Local storage, then S3, Azure and GCS | Started: local storage |

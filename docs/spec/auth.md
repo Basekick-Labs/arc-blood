@@ -337,6 +337,12 @@ Differences to handle:
 14. An empty `auth.db_path` stops the start.
 15. When the last `last_used_at` times cannot be stored at the stop, because the database is locked, the first failure ends the attempts and
    the rest is dropped with a Warn. Go tries every one of them, up to 5 s each.
+16. A change of a token clears the cache even when SQLite reports an error, because the change may be stored all the same. Go clears it only
+   after a success.
+17. A 500 of the token routes names the error in the words of the Blood SQLite package: `Error.Busy` for `database is locked`.
+18. Stored text that is not UTF-8 comes back with the character U+FFFD. Go writes it as the escape `\ufffd`.
+19. An `auth.cache_ttl` above 9,223,372,036 seconds is taken as it is. In Go the number wraps around.
+20. XML and multipart bodies, and a few repeated JSON keys, are refused: see `gocompat.md`.
 
 A token with empty or NULL permissions never falls back to `read,write`. Its access comes from memberships alone, so it has none until slice 8.
 
@@ -364,7 +370,7 @@ queued `last_used_at` times, then close the database.
 2. (done) **Hash and tokens**: PBKDF2 encode/verify (with an iteration parameter for tests), SHA-256 legacy, prefix, generation. Vectors from Go.
 3. (done) **verify_token**: lookup, cache, shared lookup, expiry, last_used writer.
 4. (done) **Middleware, coarse doors, `/auth/verify`, first token**: a server requires a token.
-5. **Token CRUD and cache routes**: all of section 7. Needs the body binder.
+5. (done) **Token CRUD and cache routes**: all of section 7.
 6. **Platform token.** Recovery, the skipped-bootstrap logs and the banner are done.
 7. **bcrypt legacy**: verification only, and only one expensive check of a `__legacy__` row at a time (PBKDF2 rows with that prefix too), for `$2a$`, `$2b$` and `$2y$`, with the 72-byte rule; vectors from the literature and from Go.
 8. **RBAC enforcement**: manager, caches, resource doors, membership GET and DELETE. See deliberate difference 1.
