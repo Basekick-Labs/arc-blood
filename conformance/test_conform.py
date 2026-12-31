@@ -11,6 +11,11 @@ import conform as c
 import formats as f
 import prom
 
+def recorded_steps(doc):
+    """Its steps; those of all phases for a swap case."""
+    return doc["steps"] if "steps" in doc else [s for phase in doc["phases"].values() for s in phase["steps"]]
+
+
 GOLDEN = sorted((Path(__file__).parent / "golden").glob("*/*.json"))
 
 
@@ -98,15 +103,15 @@ class Damage(unittest.TestCase):
         tried = 0
         for path in GOLDEN:
             doc = json.loads(path.read_text())
-            self.assertEqual(c.compare_steps(doc["steps"], doc["steps"]), [])
-            for i, s in enumerate(doc["steps"]):
+            self.assertEqual(c.compare_steps(recorded_steps(doc), recorded_steps(doc)), [])
+            for i, s in enumerate(recorded_steps(doc)):
                 if "response" not in s:
                     continue
-                steps = copy.deepcopy(doc["steps"])
+                steps = copy.deepcopy(recorded_steps(doc))
                 if damage(steps[i]["response"]) is False:
                     continue
                 tried += 1
-                self.assertTrue(c.compare_steps(doc["steps"], steps), f"{path.name} step {i + 1}")
+                self.assertTrue(c.compare_steps(recorded_steps(doc), steps), f"{path.name} step {i + 1}")
         self.assertGreater(tried, 50)
 
     def test_status(self):
@@ -148,7 +153,7 @@ class Damage(unittest.TestCase):
         def lose(steps):
             return steps[:-1]
         for path in GOLDEN:
-            steps = json.loads(path.read_text())["steps"]
+            steps = recorded_steps(json.loads(path.read_text()))
             self.assertTrue(c.compare_steps(steps, lose(steps)))
 
     def test_disk(self):
