@@ -15,6 +15,9 @@ pub fn routes(mut b: server.Routes) fails { server.RouteError } {
 pub service Writes {
     /// Whether the caller may write this measurement. The route asks for each one in a request.
     fn may_write(caller: server.Caller, database: str, measurement: str) -> bool;
+    /// How a stored column is spelled whose folded name is `folded`. The route asks only for names that are
+    /// valid and measurements that the caller may write: the answer shows what is stored.
+    fn spelling(database: str, measurement: str, folded: str) -> Option<str>;
     /// Writes the parts and answers for them: 204, unless a row was refused or a point dropped.
     /// `drops` were left out before; one can have 0 points, which do not count.
     fn write(database: str, move parts: Parts, move drops: Vec<ingest.Drop>) -> ingest.Written;
@@ -25,11 +28,13 @@ pub service Writes {
 }
 
 /// [[Writes]] into the write buffer that all formats share.
-pub layer Writes.ToBuffer: Writes needs { ingest.Buffer, ingest.WriteCheck, std.Log } {
+pub layer Writes.ToBuffer: Writes needs { ingest.Buffer, ingest.Schemas, ingest.WriteCheck, std.Log } {
     fn may_write(caller: server.Caller, database: str, measurement: str) -> bool { ingest.WriteCheck.may_write(caller, database, measurement) }
+    fn spelling(database: str, measurement: str, folded: str) -> Option<str> { ingest.Schemas.spelling(database, measurement, folded) }
 
     fn write(database: str, move parts: Parts, move drops: Vec<ingest.Drop>) -> ingest.Written {
         let Parts { parts: list, late } = move parts
+        if changed_kind(database, list) is .Some(why) { return ingest.Written { status: 400, body: ingest.error_json(why) } }
         let entries: Vec<ingest.Entry> = Vec.with_capacity(list.len())
         for p in move list {
             entries.push(ingest.Entry { measurement: move p.measurement, rows: p.rows, records: p.records, content: move p.content })
@@ -39,6 +44,15 @@ pub layer Writes.ToBuffer: Writes needs { ingest.Buffer, ingest.WriteCheck, std.
 
     fn log_drops(database: str, drops: [ingest.Drop]) { ingest.log_drops(PROTOCOL, database, drops) }
     fn buffer_stats() -> str { ingest.buffer_stats_json(ingest.Buffer.stats(), ingest.Buffer.worker_count()) }
+}
+
+/// Why a part would change a stored column between text and bytes. Asked before the first of them is
+/// written, so that nothing of a refused request is.
+priv fn changed_kind(database: str, parts: [Part]) -> Option<str> needs { ingest.Schemas } {
+    for p in parts {
+        if p.content is .Ok(batch) { if ingest.kind_change(database, p.measurement, batch) is .Some(why) { return .Some(move why) } }
+    }
+    .None
 }
 
 /// The name of this format in the log.
@@ -90,13 +104,12 @@ priv fn write(mut req: server.Request, id: u64, max_payload: u64) -> server.Resp
         std.Log.error("MessagePack write failed: no random numbers from the system")
         fail refused(500, "Failed to write records: no random numbers from the system")
     } }
-    let d = match expand(raw.view_of(), id, max_payload)? {
-        .Some(body) => read_body(body, id, body.len(), key)?,
-        .None => read_body(raw.view_of(), id, 0, key)?,
-    }
-
     let database = req.header("x-arc-database") ?? ""
     if database.is_empty() { database = "default" }
+    let d = match expand(raw.view_of(), id, max_payload)? {
+        .Some(body) => read_body(body, id, body.len(), req.caller, database, key)?,
+        .None => read_body(raw.view_of(), id, 0, req.caller, database, key)?,
+    }
     if !gocompat.is_database_name(database) { fail refused(400, ingest.BAD_DATABASE) }
     let dropped: u64 = 0
     for x in d.drops { dropped += x.points }
@@ -129,16 +142,22 @@ priv fn too_sparse_answer() -> Refused needs { std.Log } {
 }
 
 /// Decodes and counts. `held` is the size of a decompressed body; the body as received is not counted.
-priv fn read_body(body: [u8], id: u64, held: u64, key: std.crypto.SipKey) -> Decoded
-    needs { Decoding, std.sys.Clock, std.Log } fails { Refused } {
+/// `database` is not checked yet.
+priv fn read_body(body: [u8], id: u64, held: u64, caller: server.Caller, database: str, key: std.crypto.SipKey) -> Decoded
+    needs { Decoding, Writes, std.sys.Clock, std.Log } fails { Refused } {
     let p = match read_columns(body, id, held, key)? {
         .Some(p) => move p,
         .None => read_values(body, id, held, key)?,
     }
     let (records, typed) = (p.records, p.typed)
-    let d = (move p).check({ _, _ => .None }, key) catch { ingest.TooSparse {} => fail too_sparse_answer() }
+    let d = (move p).check({ m, folded => stored_spelling(caller, database, m, folded) }, key) catch { ingest.TooSparse {} => fail too_sparse_answer() }
     Decoding.count(DecoderStats { decoded: records, typed_hits: if typed { 1 } else { 0 }, typed_misses: if typed { 0 } else { 1 } })
     d
+}
+
+priv fn stored_spelling(caller: server.Caller, database: str, measurement: str, folded: str) -> Option<str> needs { Writes } {
+    if !gocompat.is_database_name(database) || !gocompat.is_measurement_name(measurement) || !Writes.may_write(caller, database, measurement) { return .None }
+    Writes.spelling(database, measurement, folded)
 }
 
 /// The body as columnar items, or `.None` if it is not of that form.
