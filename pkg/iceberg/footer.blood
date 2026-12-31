@@ -1,0 +1,241 @@
+/// From the footer of a Parquet file to its entry in a manifest.
+namespace iceberg
+
+/// A column of a file. `scale` turns its numbers into those of the type: milliseconds into microseconds.
+priv struct FileColumn { name: str, kind: Type, physical: parquet.PhysicalType, scale: i64 }
+
+/// What a footer says about its file.
+pub struct Footer {
+    pub rows: i64
+    priv columns: Vec<FileColumn>
+    priv meta: parquet.FileMetaData
+}
+
+/// Why a file has no day.
+@derive(Copy, Eq, Show)
+pub enum Day {
+    One { day: i64 }
+    /// The file has no rows, no column `time`, or no value in it.
+    None
+    /// Its rows are of more than one UTC day.
+    Several
+    /// The statistics do not tell: the rows have to be read.
+    Unknown
+}
+
+/// `footer` is the end of a file: the metadata, without its length and the letters behind it. A column that
+/// Iceberg cannot have is an error with its name.
+pub fn read_footer(footer: [u8]) -> Footer fails { Error } {
+    if footer.len() > parquet.MAX_FOOTER_BYTES { fail bad("the footer has ${footer.len()} bytes") }
+    let elements = elements(footer) catch { Damaged { .. } => fail bad("the footer is damaged") }
+    for i: u64 in 1..elements.len() { if elements[i].children != 0 { fail bad("the column ${elements[i].name} has parts of its own") } }
+    // The package reads whole files, and looks only at their two ends.
+    let file = std.bytes.of_str("PAR1")
+    file.append_move(footer.to_vec())
+    file.append_move(le(footer.len(), 4))
+    file.append_move(std.bytes.of_str("PAR1"))
+    let meta = parquet.read_metadata_slice(file) catch { _ => fail bad("the footer is damaged") }
+    if elements.len() != meta.schema.len() || elements.is_empty() || meta.num_rows < 0 { fail bad("the footer is damaged") }
+    let columns: Vec<FileColumn> = []
+    for i: u64 in 1..meta.schema.len() {
+        let e = meta.schema[i]
+        if e.repetition == .Some(.Repeated) { fail bad("the column ${e.name} has parts of its own") }
+        let .Some(physical) = e.phys_type else { fail bad("the column ${e.name} has no type") }
+        let logical = logical_of(elements[i])
+        let kind = type_of(physical, logical, e.type_length ?? 0)
+        if kind == .Other { fail bad("the column ${e.name} has a type that Iceberg does not have") }
+        columns.push(FileColumn { name: e.name.clone(), kind, physical, scale: if logical is .Timestamp { unit, .. } && unit == MILLIS { 1000 } else { 1 } })
+    }
+    check_columns([Column { id: 0, name: c.name.clone(), kind: c.kind.clone() } for c in columns])?
+    for g in meta.row_groups { if g.columns.len() != columns.len() { fail bad("the footer is damaged") } }
+    Footer { rows: meta.num_rows, columns, meta }
+}
+
+/// Unsigned and short whole numbers, times of day, nanoseconds and the rest are [[Type.Other]].
+priv fn type_of(physical: parquet.PhysicalType, logical: Logical, length: i32) -> Type {
+    match (physical, logical) {
+        (.Boolean, .None) => .Boolean,
+        (.Int32, .None) => .Int,
+        (.Int32, .Integer { bits, signed }) => if bits == 32 && signed { .Int } else { .Other },
+        (.Int32, .Date) => .Date,
+        (.Int64, .None) => .Long,
+        (.Int64, .Integer { bits, signed }) => if bits == 64 && signed { .Long } else { .Other },
+        (.Int64, .Timestamp { utc, unit }) => if unit != MILLIS && unit != MICROS { .Other } else if utc { .Timestamptz } else { .Timestamp },
+        (.Float, .None) => .Float,
+        (.Double, .None) => .Double,
+        (.ByteArray, .None) => .Binary,
+        (.ByteArray, .Text) => .Str,
+        (.Int32, .Decimal { precision, scale }) => decimal_of(precision, scale, 9),
+        (.Int64, .Decimal { precision, scale }) => decimal_of(precision, scale, 18),
+        (.FixedLenByteArray, .Decimal { precision, scale }) => if length >= 1 && length <= 16 { decimal_of(precision, scale, 38) } else { .Other },
+        _ => .Other,
+    }
+}
+
+priv fn decimal_of(precision: i64, scale: i64, most: i64) -> Type {
+    if precision < 1 || precision > most || scale < 0 || scale > precision { return .Other }
+    .Decimal { precision: precision.to_u32(), scale: scale.to_u32() }
+}
+
+/// The names and types of the columns, in the order of the file.
+pub fn Footer.types(f: Footer) -> Vec<(str, Type)> { [(c.name.clone(), c.kind.clone()) for c in f.columns] }
+
+/// A value of the statistics, in the form that its type is compared in.
+@derive(Eq)
+priv enum Stat {
+    Num { n: i64 }
+    /// Compared byte by byte: a text, or bytes.
+    Raw { b: Vec<u8> }
+    /// Big-endian with a sign.
+    Big { b: Vec<u8> }
+}
+
+priv fn signed(b: [u8]) -> i64 {
+    let n: u64 = 0
+    for i: u64 in 0..b.len() { n = n | b[i].to_u64() << (8 * i) }
+    if b.len() == 4 && n >= 1 << 31 { n = n | 0xffff_ffff_0000_0000 }
+    n.cast_signed()
+}
+
+/// None for a value whose size does not fit, and for a FLOAT or DOUBLE: a footer does not say whether the
+/// column has a NaN, and a reader takes bounds for "it has none".
+priv fn FileColumn.stat(c: FileColumn, b: [u8]) -> Option<Stat> {
+    match c.physical {
+        .Boolean => if b.len() == 1 && b[0] <= 1 { .Some(.Num { n: b[0].to_i64() }) } else { .None },
+        .Int32 => if b.len() == 4 { .Some(.Num { n: signed(b) }) } else { .None },
+        .Int64 => if b.len() == 8 { try { .Some(.Num { n: signed(b).checked_mul(c.scale)? }) } catch { _ => .None } } else { .None },
+        .ByteArray => .Some(.Raw { b: b.to_vec() }),
+        .FixedLenByteArray => if b.is_empty() { .None } else { .Some(.Big { b: b.to_vec() }) },
+        _ => .None,
+    }
+}
+
+priv fn less(a: Stat, b: Stat) -> bool {
+    match (a, b) {
+        (.Num { n: x }, .Num { n: y }) => x < y,
+        (.Raw { b: x }, .Raw { b: y }) => bytes_less(x, y),
+        (.Big { b: x }, .Big { b: y }) => {
+            let (minus_x, minus_y) = (x[0] >= 0x80, y[0] >= 0x80)
+            // In one file they have the same length, so with the same sign the bytes decide.
+            if minus_x != minus_y { minus_x } else { bytes_less(x, y) }
+        },
+        _ => false,
+    }
+}
+
+priv fn bytes_less(x: [u8], y: [u8]) -> bool {
+    for i: u64 in 0..std.num.min(x.len(), y.len()) { if x[i] != y[i] { return x[i] < y[i] } }
+    x.len() < y.len()
+}
+
+/// The smallest and the largest value of a column in all row groups. None unless each group with a value
+/// says it.
+priv fn Footer.range(f: Footer, at: u64) -> Option<(Stat, Stat)> {
+    let out: Option<(Stat, Stat)> = .None
+    let c = f.columns[at]
+    for g in f.meta.row_groups {
+        let .Some(m) = g.columns[at].meta_data else { return .None }
+        if m.num_values == 0 { continue }
+        let .Some(s) = m.statistics else { return .None }
+        if s.null_count == .Some(m.num_values) { continue }
+        // The older two are compared in an unclear way for everything but plain numbers.
+        let plain = c.physical == .Boolean || c.physical == .Int32 || c.physical == .Int64
+        let low: Option<Stat> = if s.has_min_value { c.stat(s.min_value) } else if plain && s.has_legacy_min { c.stat(s.legacy_min) } else { .None }
+        let high: Option<Stat> = if s.has_max_value { c.stat(s.max_value) } else if plain && s.has_legacy_max { c.stat(s.legacy_max) } else { .None }
+        if low is .Some(low) && high is .Some(high) {
+            if less(high, low) { return .None }
+            out = match out {
+                .None => .Some((low.clone(), high.clone())),
+                .Some((a, b)) => .Some((if less(low, a) { low.clone() } else { a.clone() }, if less(b, high) { high.clone() } else { b.clone() })),
+            }
+        } else { return .None }
+    }
+    out
+}
+
+priv const DAY_US: i64 = 86_400_000_000
+
+priv fn day_at(us: i64) -> i64 { if us >= 0 { us / DAY_US } else { (us + 1) / DAY_US - 1 } }
+
+/// The UTC day of the file's rows.
+pub fn Footer.day(f: Footer) -> Day {
+    if f.rows == 0 { return .None }
+    let at: Option<u64> = .None
+    for i: u64 in 0..f.columns.len() { if f.columns[i].name == "time" { at = .Some(i) } }
+    let .Some(at) = at else { return .None }
+    let kind = f.columns[at].kind
+    if kind != .Timestamptz && kind != .Timestamp && kind != .Date { return .None }
+    let (values, nulls) = f.numbers(at)
+    // A row without a time belongs to no day.
+    let .Some(nulls) = nulls else { return .Unknown }
+    if nulls == values { return .None }
+    if nulls > 0 { return .Several }
+    if f.range(at) is .Some((.Num { n: a }, .Num { n: b })) {
+        let (a, b) = if kind == .Date { (a, b) } else { (day_at(a), day_at(b)) }
+        return if a == b { .One { day: a } } else { .Several }
+    }
+    .Unknown
+}
+
+/// How many values a column has with its nulls, and how many nulls when each row group says it.
+priv fn Footer.numbers(f: Footer, at: u64) -> (i64, Option<i64>) {
+    let values: i64 = 0
+    let nulls: Option<i64> = .Some(0)
+    for g in f.meta.row_groups {
+        let .Some(m) = g.columns[at].meta_data else { return (f.rows, .None) }
+        values = values.saturating_add(m.num_values)
+        let one: Option<i64> = if m.statistics is .Some(s) { s.null_count } else { .None }
+        nulls = if nulls is .Some(n) && one is .Some(more) && more >= 0 && more <= m.num_values { .Some(n.saturating_add(more)) } else { .None }
+    }
+    (values, nulls)
+}
+
+/// The entry of the file. `columns` are those of the table; each column of the file must be there with its
+/// type. `day` comes from [[Footer.day]], or from the rows.
+pub fn Footer.data_file(f: Footer, path: str, size: i64, columns: [Column], day: Option<i64>) -> DataFile fails { Error } {
+    let out = DataFile { path: path.clone(), rows: f.rows, size, day }
+    let ids: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i: u64 in 0..columns.len() { ids.insert(columns[i].name.clone(), i) }
+    for at: u64 in 0..f.columns.len() {
+        let c = f.columns[at]
+        let .Some(found) = ids.get_cloned(c.name) else { fail bad("the table has no column ${c.name}") }
+        let t = columns[found]
+        if t.kind != c.kind { fail bad("the column ${c.name} is ${type_name(c.kind)} in $path and ${type_name(t.kind)} in the table") }
+        let bytes: Option<i64> = .Some(0)
+        for g in f.meta.row_groups { bytes = if bytes is .Some(n) && g.columns[at].meta_data is .Some(m) && m.total_compressed_size >= 0 { .Some(n.saturating_add(m.total_compressed_size)) } else { .None } }
+        if bytes is .Some(n) { out.sizes.push(Of { id: t.id, value: n }) }
+        let (values, nulls) = f.numbers(at)
+        out.values.push(Of { id: t.id, value: values })
+        if nulls is .Some(n) { out.nulls.push(Of { id: t.id, value: n }) }
+        if f.range(at) is .Some((low, high)) {
+            let (low, high) = (bound(low, c.kind, false), bound(high, c.kind, true))
+            if low is .Some(b) { out.lower.push(Of { id: t.id, value: b.clone() }) }
+            if high is .Some(b) { out.upper.push(Of { id: t.id, value: b.clone() }) }
+        }
+    }
+    for g in f.meta.row_groups {
+        if g.columns.is_empty() { continue }
+        let .Some(m) = g.columns[0].meta_data else { continue }
+        // Zero in a file without a dictionary by an older writer.
+        let dictionary = m.dictionary_page_offset ?? 0
+        out.splits.push(if dictionary > 0 && dictionary < m.data_page_offset { dictionary } else { m.data_page_offset })
+    }
+    out
+}
+
+priv fn bound(s: Stat, kind: Type, upper: bool) -> Option<Vec<u8>> {
+    match (s, kind) {
+        (.Num { n }, .Boolean) => .Some(bool_bound(n == 1)),
+        (.Num { n }, .Int) | (.Num { n }, .Date) => .Some(int_bound(n.to_i32())),
+        (.Num { n }, .Long) | (.Num { n }, .Timestamp) | (.Num { n }, .Timestamptz) => .Some(long_bound(n)),
+        (.Num { n }, .Decimal { .. }) => decimal_bound(big_endian(n)),
+        (.Big { b }, .Decimal { .. }) => decimal_bound(b),
+        (.Raw { b }, .Binary) => if upper { upper_bytes(b) } else { .Some(lower_bytes(b)) },
+        (.Raw { b }, .Str) => {
+            // A writer may have cut it inside a character.
+            let t = try std.text.from_utf8(b)
+            if t is .Ok(t) { if upper { upper_text(t) } else { .Some(lower_text(t)) } } else { .None }
+        },
+        _ => .None,
+    }
+}
