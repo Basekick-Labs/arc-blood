@@ -1,0 +1,143 @@
+namespace arc
+
+/// Counts what goes to the log.
+layer CountedLog(entries: std.sync.Shared<std.sync.Atomic<u64>>): wal.Wal needs { wal.Wal } {
+    fn append(database: str, payload: [u8], rows: u64) -> wal.Token fails { wal.Error } {
+        let _ = entries.with({ e => e.fetch_add(1, .SeqCst) })
+        wal.Wal.append(database, payload, rows)?
+    }
+    ..
+}
+
+fn one_row(us: i64, exact: bool) -> ingest.Batch {
+    ingest.Batch { time: [us], columns: [ingest.Column { name: "v", values: .Double([1.5]), valid: .None, tag: false }], dedup_exact: exact }
+}
+
+/// For each file of `d.out`: its rows and whether it has the mark.
+fn marks(db: duckdb.Db, root: str) -> str needs { duckdb.Native, std.sys.Poll } {
+    duckdb.scalar_text(db, "SELECT string_agg(n || ' ' || mark, ', ' ORDER BY mark) FROM (SELECT f.num_rows AS n, coalesce((SELECT max(decode(k.value)) FROM parquet_kv_metadata('$root/d/out/**/*.parquet') k WHERE k.file_name = f.file_name AND decode(k.key) = 'arc:dedup_exact'), '-') AS mark FROM parquet_file_metadata('$root/d/out/**/*.parquet') f)") catch { e => e.message.clone() }
+}
+
+test "computed rows are stored at once, past the log, and never share a file with rows without their mark" {
+    provide { std.sys.Host, duckdb.Native, std.tasks.PoolTasks, std.Log.Null, storage.NameTime.Live, ingest.FlushEvents.Ignore } {
+        let tmp = std.test.TempDir.with_prefix("arc-cq-")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let entries = std.sync.Shared.new_atomic<u64>(0)
+        defer entries.release_atomic()
+        let cancel = server.Cancel.new()
+        defer cancel.release()
+        provide {
+            storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off, CountedLog(entries), ingest.Buffer.Live(ingest.BufferOptions { log: true }), lifecycle.RowSink.OfBuffer,
+        } {
+            scope {
+                let workers = fork { ingest.run_background() }
+                defer workers.cancel()
+                // The same measurement, columns and hour: one waits in the buffer when the other comes.
+                ingest.Buffer.write("d", "out", one_row(1_700_000_000_000_000, false))?
+                let before = entries.with({ e => e.load(.SeqCst) })
+                lifecycle.RowSink.store("d", "out", one_row(1_700_000_000_000_001, true), cancel)?
+                assert entries.with({ e => e.load(.SeqCst) }) == before
+                assert marks(db, root).contains("1 true")
+                ingest.Buffer.flush_all(.All, 10_000_000_000)?
+                assert marks(db, root) == "1 -, 1 true"
+            }
+        }
+    }
+}
+
+/// Files with `bad` in their name fail. The others are stored once `open` is not 0.
+layer Gated(open: std.sync.Shared<std.sync.Atomic<u32>>, bad: str): ingest.FlushStore needs { ingest.FlushStore, std.sys.Clock } {
+    fn put(key: str, body: [u8]) fails { storage.Error } {
+        while open.with({ o => o.load(.SeqCst) }) == 0 { std.sys.Clock.sleep(std.time.millis(2)) }
+        if key.contains(bad) { fail storage.Error { kind: .Other, text: "disk on fire" } }
+        ingest.FlushStore.put(key, body)?
+    }
+    ..
+}
+
+fn stored(us: i64, measurement: str, cancel: server.Cancel) -> str needs { lifecycle.RowSink } {
+    match try lifecycle.RowSink.store("d", measurement, one_row(us, true), cancel) {
+        .Ok(_) => "stored",
+        .Err(.Refused { why, retry }) => "refused, ${retry.after}: $why",
+        .Err(.Failed { why }) => "failed: $why",
+    }
+}
+
+test "rows count as stored only when they are in files, and only a stop of the server ends the wait" {
+    provide { std.sys.Host, duckdb.Native, std.tasks.PoolTasks, std.Log.Null, storage.NameTime.Live, ingest.FlushEvents.Ignore } {
+        let tmp = std.test.TempDir.with_prefix("arc-cq-")?
+        defer tmp.close() ?? ()
+        let open = std.sync.Shared.new_atomic<u32>(1)
+        defer open.release_atomic()
+        let (gone, stop) = (server.Cancel.new(), server.Cancel.new())
+        defer { gone.release(); stop.release() }
+        gone.cancel(.ClientGone)
+        stop.cancel(.Stopping)
+        provide {
+            storage.Storage.Local([storage.LocalStore { id: .Hot, path: tmp.path().clone() }]), ingest.FlushStore.Hot, Gated(open, "d/broken/"), ingest.Schemas.Live(true), wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}), lifecycle.RowSink.OfBuffer,
+        } {
+            scope {
+                let workers = fork { ingest.run_background() }
+                defer workers.cancel()
+                assert stored(1_700_000_000_000_000, "out", gone) == "stored"
+                assert storage.Storage.list_keys(.Hot, "d/out/")?.len() == 1
+                let seal = ingest.Buffer.seal("d", 10_000_000_000)?
+                let closed = stored(1_700_000_000_000_000, "out", gone)
+                let ready = try lifecycle.RowSink.ready("d")
+                ingest.Buffer.unseal(move seal, false)
+                assert closed == "refused, 1: failed to write records: the database is being deleted" && ready.is_err()
+                assert (try lifecycle.RowSink.ready("d")).is_ok()
+                assert stored(1_700_000_000_000_000, "broken", gone).starts_with("failed: failed to write records: ")
+                assert stored(1_700_000_000_000_000, "a/b", gone).starts_with("failed: failed to write records: ")
+                // No file can be written now.
+                open.with({ o => o.store(0, .SeqCst) })
+                let text = stored(1_700_000_000_000_000, "late", stop)
+                open.with({ o => o.store(1, .SeqCst) })
+                assert text == "failed: failed to write records: flushes of 1 rows without a WAL copy are still running, so whether they are stored is not known"
+            }
+        }
+    }
+}
+
+fn copy_rows(db: duckdb.Db, rows: str, path: str) needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let conn = duckdb.acquire(db, .None)?
+    defer duckdb.release(move conn)
+    let _ = duckdb.exec(conn, "COPY ($rows) TO ${duckdb.literal(path)} (FORMAT parquet)", .None)?
+}
+
+fn summed(db: duckdb.Db, sql: str) -> str needs { duckdb.Native, std.sys.Poll } { duckdb.scalar_text(db, sql) catch { e => e.message.clone() } }
+
+test "a run stores every row of a large result, and one that is cancelled stores nothing" {
+    provide { std.sys.Host, duckdb.Native, std.tasks.PoolTasks, std.Log.Null, storage.NameTime.Live, ingest.FlushEvents.Ignore, sql.sqlite.Memory, arc_metrics.Metrics.Live } {
+        let tmp = std.test.TempDir.with_prefix("arc-cq-")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let db = query.open_database(query.Settings { max_connections: 2, memory_limit: "1GB", thread_count: 2, temp_directory: "$root/spill", directories: [root.clone()] })?
+        defer duckdb.close(db)
+        std.sys.Fs.make_dir_all("$root/d/src/2026/01/01/00")?
+        copy_rows(db, "SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00' + INTERVAL (i / 10) SECOND AS time, i::BIGINT AS v, CASE WHEN i % 7 = 0 THEN NULL ELSE 'h' || i END AS host FROM range(7000) t(i)", "$root/d/src/2026/01/01/00/a.parquet")?
+        let (go, stop) = (server.Cancel.new(), server.Cancel.new())
+        defer { go.release(); stop.release() }
+        stop.cancel(.ClientGone)
+        provide {
+            storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}), lifecycle.RowSink.OfBuffer,
+            compaction.OpenJobs.None, compaction.Readers.None, query.Anchors.Stored(false), lifecycle.Aggregations.DuckDb(db), lifecycle.RunSlots.Live,
+        } {
+            lifecycle.migrate(lifecycle.Settings { retention: false, continuous_queries: true, max_sql_length: 1000 })?
+            let _ = sql.exec("INSERT INTO continuous_queries (name, database, source_measurement, destination_measurement, query, interval, is_active) VALUES ('q', 'd', 'src', 'out', 'SELECT time, v, host FROM d.src WHERE time >= {start_time} AND time < {end_time}', '1h', 1)", [])?
+            let window = lifecycle.RunRequest { start: .Some("2026-01-01T00:00:00Z"), end: .Some("2026-01-01T01:00:00Z") }
+            scope {
+                let workers = fork { ingest.run_background() }
+                defer workers.cancel()
+                assert (try lifecycle.run_continuous_query(1, window, "x-", 1000, stop)).is_err()
+                assert storage.Storage.list_keys(.Hot, "d/out/")?.is_empty()
+                match try lifecycle.run_continuous_query(1, window, "x-", 1000, go) { .Ok(r) => { assert r.records == 7000 }, .Err(e) => { assert e.text == "" } }
+                let sums = "SELECT count(*) || ' ' || sum(v) || ' ' || count(host) || ' ' || sum(hash(time, v, host))::VARCHAR FROM read_parquet"
+                assert summed(db, "$sums('$root/d/out/**/*.parquet')") == summed(db, "$sums('$root/d/src/**/*.parquet')")
+            }
+        }
+    }
+}

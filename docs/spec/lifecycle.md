@@ -229,6 +229,7 @@ The rows removed are exactly those that a query with the same condition returns,
 - One delete at a time finds and writes rows, because each has memory of its own. Another one waits up to 30 s, and is then a 503. The same goes for two deletes of one measurement.
 - What a killed delete leaves in `compaction.temp_directory` holds rows. The next start removes it.
 - With `delete.enabled` the server does not start when `compaction.temp_directory` has one of `* ? [ \` in it: DuckDB would read them as a pattern.
+- Each file keeps its own column types, also when those of the measurement differ. Only a time in milliseconds is written in microseconds.
 - A file whose row groups do not fit into the memory of that instance can take very long. After 30 minutes the file counts as failed, and is unchanged.
 - When some files fail, the answer is a 207 with `failed_files`, as in Go. `files_processed` names the files that are done, by their old names. A delete that a stop of the server or the end of the client interrupts is a 503 that says so.
 - A file outside of the directory of an hour or a day cannot be replaced. When only some of its rows match, it stays as it was, and the answer says that a retry does not help.
@@ -319,6 +320,21 @@ Running the query (1447-1740):
 3. Types: UUID to text, DECIMAL to float64, DATE and TIMESTAMP to microseconds. A repeated column name: the last wins.
    **Quirk:** `sum()` of an integer column is HUGEINT and fails: `failed to write records: column value cannot be stored: measurement "cpu_1h": unsupported column type for 'n': *big.Int`. Users must cast. [run]
 4. Write through the ingest buffer. `tag_columns` present in the result become `arc:tags` (`["host","ghost"]` gave `host` [run]); with none, the rows are marked `arc:dedup_exact`.
+
+### 6.1 Running a query in the port (`pkg/lifecycle/cq_run.blood`)
+
+1. Wait for the end of another run of the same query, within the 10 minutes.
+2. Ask whether rows would be taken now. If not, nothing is computed (see the end of this list).
+3. Compute the rows from the files that a query reads now. **Rows that are still in the write buffer are not among them, and the next run begins after them**, so a query over the last seconds misses what arrives late. Choose an end that leaves time for a flush, or a `query` that looks further back. When nobody can tell which files count, the run is a 503 without a row in the history.
+4. Store the rows through the ingest buffer and wait until they are in files. Go answers once they are in the buffer. The wait has no limit, because each hour of output is a file; only a stop of the server ends it, and then the run has failed and the watermark stays. A client that leaves does not end it. **They do not go through the write-ahead log.** Marked rows never share a file with others.
+5. Note the run and the start of the next one, in one transaction.
+
+- **A crash before step 5 repeats the run:** the watermark has not moved, so the next run by the watermark computes the same window again. When the rows were stored already, they are there twice until a compaction with deduplication merges those files. Rows with tags are merged by tags and time, marked rows only when they are equal in every column. When the source has changed in between, marked rows can differ, and then both stay.
+- The same holds when step 5 fails: the answer is still 200, because the rows are stored, and the log says so.
+- **Differences** in what a column may hold: JSON is stored as its text (Go refuses it). DATE 'infinity', and a `time` that is NaN or outside of 64 bits, are refused (Go stores a wrong number). Some texts of DuckDB's errors about an unknown table differ. Everything else was compared with Go Arc for 104 queries. [run]
+- When the server takes no writes, the run is a 503 with the headers of a refused write and a `failed` row in the history. A write buffer at 90% of `ingest.max_buffered_bytes` counts as well; Go stores such a run.
+- A `start_time` after the watermark leaves out what lies between them, and an `end_time` before it moves the next run back.
+- The whole result is in memory, outside of DuckDB's limit. Give a long time range in several runs.
 
 ## 7. Schedulers (`internal/scheduler/`, `internal/api/scheduler.go`) - licence required
 
