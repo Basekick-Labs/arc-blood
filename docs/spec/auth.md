@@ -271,9 +271,9 @@ Quirks: an empty PATCH is 200 even for an unknown ID; empty lists are `null`.
 
 ## 10. Interfaces
 
-**Provided:** `prepare_db_file(path)` (the app opens the database), `same_db_file`; `verify_token`, `token_info(request)`;
+**Provided:** the functions and the `Tokens` service of section 13, "The start, in order"; planned:
 doors `require_{read,write,delete,admin}`, `require_resource_*`, `require_any_resource`; `check_permission`, `check_permissions_batch`,
-`can_access_anything_in`, `check_write_permissions`; `token_from_header` (for the body limit); `platform_token_id`; `cache_stats`.
+`can_access_anything_in`, `check_write_permissions`; `platform_token_id`.
 
 **Needed:** HTTP: middleware before routing, raw path and raw headers, request-scoped values, security headers on 401s, and a JSON/form body
 binder that reproduces Go's error texts. Encoding: a Go-compatible JSON encoder (sorted maps, HTML escaping, floats).
@@ -313,24 +313,49 @@ Differences to handle:
 
 ## 13. Deliberate differences
 
-1. **Temporary, until slice 8:** the server refuses to start while `rbac_token_memberships` has rows, and `verify_token` refuses every token
-   that has one, because another process can add rows later. Without enforcement, those tokens would
+1. **Temporary, until slice 8:** the server refuses to start while `rbac_token_memberships` has rows, and `Tokens.verify` refuses every token
+   that has one, because another process can add rows later. So that this also reaches a cached token, no token stays cached for more than 30 s,
+   whatever `auth.cache_ttl` says; Go caches team memberships for 30 s. Without enforcement, those tokens would
    be judged on coarse permissions that Go ignores, which could grant access Go denies.
 2. **Temporary, until slice 7:** bcrypt tokens are refused, with a Warn at start. They are found by the `$2` hash, since they can have a real prefix.
 3. **Routes are denied by default.** A route cannot be added without an access class. In Go the token check is global, but each route
    adds its own permission check.
 4. **Temporary, until slice 6:** the server refuses to start while `auth.platform_token` is set. Otherwise a rotated platform token would stay valid.
 
+5. **A migration that fails stops the start.** For some steps Go only logs the error and continues: the `ALTER TABLE` for `token_prefix`, the backfills of
+   `token_prefix` and `raft_materialised` in `api_tokens`, and the indexes.
+6. **In-memory databases are not supported** as `auth.db_path`: a file with that name would be created. Go passes `:memory:` through to SQLite.
+7. An error of the database during a token check gives 401, as in Go, but the log text of the SQLite error differs.
+8. A leftover `-journal` file next to the database is set to 0600 too. Go does this for `-wal` and `-shm` only.
+9. `/api/v1/internal/cache/invalidate` is not public yet, so without a token it answers 401, where a standalone Go server answers 404. It comes with clustering.
+10. `rfc3339` prints a year above 9999 or an offset of 24 hours. Go's JSON encoder fails on those.
+
 A token with empty or NULL permissions never falls back to `read,write`. Its access comes from memberships alone, so it has none until slice 8.
+
+### The start, in order
+
+`validate` (settings; before any file is created), `prepare_db_file`, open `sql.sqlite.Open` with 4 readers, `migrate`, `check_supported`, `ensure_first_token`,
+print `banner` on stderr, provide `Tokens.Database`, fork `run_background`, accept requests. A failure of `ensure_first_token` is logged and
+the start continues; every other failure ends it. Stop in the reverse order: cancel and join `run_background`, then leave `Tokens.Database`, which writes the
+queued `last_used_at` times, then close the database.
+
+- `sql.Db` is not a `shareable` service, so neither is `Tokens`: a layer of a shareable service, such as `http.WorkerHandler`, cannot need it. Tasks forked in
+  the scope of the open database can use both.
+- `Channel.recv_timeout` ends early when the scope's own token is cancelled, but not for the token of a `CancelSource` [ran]. `run_background` looks at its token
+  every 0.5 s for that reason. It also ends when its scope is cancelled.
+- `ensure_first_token` checks `auth.enabled` and the length again, because a token it stores stays valid after the setting is corrected.
+- The configuration has to refuse a token variable that is not UTF-8. `std.sys.Env.var` answers `.None` for it, as if it were not set.
+- `auth.cache_ttl` and `auth.max_cache_size` may be zero or negative, as in Go: a TTL below 1 caches nothing, and a size below 1 still keeps one token [ran].
+- `same_db_file` tells whether another unit's `*_db_path` names the same file. It compares device and inode, so it also sees hard links, which Go does not.
 
 ## 14. Slices
 
-1. **DB open and schema**: directory and modes, pragmas, section 3 schema and migrations, time codec. Test: open a Go fixture DB, and Go opens ours.
-2. **Hash and tokens**: PBKDF2 encode/verify (with an iteration parameter for tests), SHA-256 legacy, prefix, generation. Vectors from Go.
-3. **verify_token**: lookup, cache, shared lookup, expiry, last_used writer.
-4. **Middleware, coarse doors, `/auth/verify`, first token**: from here a server can require a token. Needs HTTP and config.
+1. (done) **DB open and schema**: directory and modes, pragmas, section 3 schema and migrations, time codec. Test: open a Go fixture DB, and Go opens ours.
+2. (done) **Hash and tokens**: PBKDF2 encode/verify (with an iteration parameter for tests), SHA-256 legacy, prefix, generation. Vectors from Go.
+3. (done) **verify_token**: lookup, cache, shared lookup, expiry, last_used writer.
+4. **Middleware, coarse doors, `/auth/verify`, first token** (done: the rules and the first token; open: the HTTP part, which needs `pkg/server`): from here a server can require a token. Needs HTTP and config.
 5. **Token CRUD and cache routes**: all of section 7. Needs the body binder.
-6. **Recovery and platform tokens**, skipped-bootstrap logs, banner.
+6. **Platform token.** Recovery, the skipped-bootstrap logs and the banner are done.
 7. **bcrypt legacy**: verification only, for `$2a$`, `$2b$` and `$2y$`, with the 72-byte rule; vectors from the literature and from Go.
 8. **RBAC enforcement**: manager, caches, resource doors, membership GET and DELETE. See deliberate difference 1.
 9. **RBAC management** behind the license gate, membership POST.

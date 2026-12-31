@@ -1,0 +1,81 @@
+namespace auth
+
+priv fn mode_of(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode & 511 }
+
+priv const FILES: [str; 4] = ["arc.db", "arc.db-wal", "arc.db-shm", "arc.db-journal"]
+
+/// An empty file that everybody can read.
+priv fn write_open(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 420)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, 420)?
+    if mode_of(path)? != 420 { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+}
+
+/// A new empty directory, removed by the caller.
+priv fn scratch() -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let dir = "/tmp/arc-auth-${token_prefix(generate_token()?)}"
+    std.sys.Fs.create_dir(dir)?
+    dir
+}
+
+test "the database file is private, also behind a link to another directory" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.Log.Null } {
+        let dir = scratch()?
+        defer std.sys.Fs.remove_tree(dir)?
+        // A directory that is missing is private; one that exists is left alone.
+        assert prepare_db_file("$dir/new/deep/arc.db")? == "$dir/new/deep/arc.db"
+        assert mode_of("$dir/new")? == 448 && mode_of("$dir/new/deep")? == 448
+        assert mode_of("$dir/new/deep/arc.db")? == 384
+        assert mode_of(dir)? != 448
+        assert prepare_db_file("$dir/dots/./arc.db")? == "$dir/dots/./arc.db"
+
+        std.sys.Fs.create_dir("$dir/etc")?
+        std.sys.Fs.create_dir("$dir/var")?
+        for name in FILES { write_open("$dir/var/$name")? }
+        std.sys.Fs.symlink("../var/arc.db", "$dir/etc/arc.db")?
+        std.sys.Fs.symlink("$dir/etc/arc.db", "$dir/arc.db")?
+        assert prepare_db_file("$dir/arc.db")? == "$dir/etc/../var/arc.db"
+        for name in FILES { assert mode_of("$dir/var/$name")? == 384 }
+        assert !std.sys.Fs.exists("$dir/arc.db-wal")? && !std.sys.Fs.exists("$dir/etc/arc.db-wal")?
+
+        // The files SQLite creates later are private too.
+        let path = prepare_db_file("$dir/arc.db")?
+        provide { sql.sqlite.Open(path, readers: 4, busy_ms: 5000) } {
+            migrate()?
+            for name in ["arc.db", "arc.db-wal", "arc.db-shm"] { assert mode_of("$dir/var/$name")? == 384 }
+        }
+
+        assert same_db_file("$dir/arc.db", "$dir/var/../var/arc.db")
+        assert !same_db_file("$dir/arc.db", "$dir/var/arc.db-wal")
+        assert !same_db_file("$dir/arc.db", "$dir/var/missing.db") && !same_db_file("$dir/arc.db", "")
+        assert same_db_file("$dir/x/./no.db", "$dir/x/no.db")
+        std.sys.Fs.symlink("$dir/var", "$dir/alias")?
+        assert same_db_file("$dir/alias/arc.db", "$dir/arc.db")
+        assert !same_db_file(":memory:", ":memory:") && !same_db_file("file::memory:?cache=shared", "file::memory:?cache=shared")
+
+        std.sys.Fs.symlink("$dir/loop-b", "$dir/loop-a")?
+        std.sys.Fs.symlink("$dir/loop-a", "$dir/loop-b")?
+        assert (try prepare_db_file("$dir/loop-a")).is_err()
+        assert (try prepare_db_file("$dir/var/arc.db/arc.db")).is_err()
+    }
+}
+
+test "an old database is brought up to date, and again without effect" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory } {
+        // The table as the Python version made it.
+        sql.exec_script("CREATE TABLE api_tokens (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, token_hash TEXT NOT NULL,
+            description TEXT, permissions TEXT DEFAULT 'read,write', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, last_used_at TIMESTAMP, enabled INTEGER DEFAULT 1);
+            INSERT INTO api_tokens(name, token_hash) VALUES('old', 'h');
+            INSERT INTO api_tokens(name, token_hash, created_at) VALUES('cluster', 'h', '2026-09-10 21:32:45.95+00:00');")?
+        for _ in 0..2 {
+            migrate()?
+            assert sql.scalar<str>("SELECT group_concat(token_prefix || raft_materialised) FROM api_tokens", [])? == "__legacy__0,__legacy__1"
+            assert sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE name LIKE 'rbac_%' OR name LIKE 'idx_%' OR name = 'cluster_auth_reconcile_state'", [])? == 13
+        }
+        // A token that has a prefix keeps it.
+        let _ = sql.exec("INSERT INTO api_tokens(name, token_hash, token_prefix) VALUES('new', 'h', 'abc')", [])?
+        migrate()?
+        assert sql.scalar<str>("SELECT token_prefix FROM api_tokens WHERE name = 'new'", [])? == "abc"
+    }
+}

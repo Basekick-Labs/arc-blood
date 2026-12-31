@@ -1,0 +1,195 @@
+namespace auth
+
+/// A time as the auth database keeps it: an instant with the UTC offset it was written with.
+/// Seconds and nanoseconds are apart, because Go Arc accepts years that nanoseconds in an `i64`
+/// cannot hold.
+@derive(Copy, Eq, Show)
+pub struct Stamp {
+    /// Seconds since 1970, UTC.
+    pub secs: i64,
+    pub nanos: i64,
+    /// Seconds east of UTC.
+    pub offset: i64,
+}
+
+/// Go's zero time, which go-sqlite3 returns for text that is not a time.
+pub const ZERO_STAMP: Stamp = Stamp { secs: -62135596800, nanos: 0, offset: 0 }
+
+priv const NANOS: i64 = 1_000_000_000
+
+pub fn Stamp.at(t: std.time.Timestamp, offset: i64) -> Stamp {
+    let nanos = t.ns % NANOS
+    if nanos < 0 { Stamp { secs: t.ns / NANOS - 1, nanos: nanos + NANOS, offset } } else { Stamp { secs: t.ns / NANOS, nanos, offset } }
+}
+
+/// Whether `s` lies before `now`: the instants are compared, not the texts.
+pub fn Stamp.is_before(s: Stamp, now: std.time.Timestamp) -> bool {
+    let n = Stamp.at(now, 0)
+    s.secs < n.secs || (s.secs == n.secs && s.nanos < n.nanos)
+}
+
+/// How many nanoseconds `s` lies after `now`: zero when it does not, and the largest `u64` when
+/// that is not enough.
+pub fn Stamp.nanos_after(s: Stamp, now: std.time.Timestamp) -> u64 {
+    if s.is_before(now) { return 0 }
+    let n = Stamp.at(now, 0)
+    (s.secs - n.secs).to_u64().saturating_mul(NANOS.to_u64()).saturating_add(s.nanos.to_u64()).saturating_sub(n.nanos.to_u64())
+}
+
+/// An integer in a time column: seconds, or milliseconds beyond 1e12. Go Arc converts those to
+/// nanoseconds without a check, so a larger number wraps around.
+pub fn Stamp.from_int(v: i64) -> Stamp {
+    if v <= 1_000_000_000_000 && v >= -1_000_000_000_000 { return Stamp { secs: v, nanos: 0, offset: 0 } }
+    Stamp.at(std.time.Timestamp { ns: v.wrapping_mul(1_000_000) }, 0)
+}
+
+/// Text in a time column, read as go-sqlite3 does. Text that is no time is [[ZERO_STAMP]], so a
+/// broken expiry counts as long past.
+pub fn Stamp.from_text(s: str) -> Stamp { parse_stamp(s) ?? ZERO_STAMP }
+
+@derive(Copy)
+priv struct Scan { b: [u8], at: u64 }
+
+priv fn Scan.peek(r: Scan) -> u8 { if r.at < r.b.len { r.b[r.at] } else { 0 } }
+
+/// Exactly `n` digits.
+priv fn Scan.digits(mut r: Scan, n: u64) -> Option<i64> {
+    let v: i64 = 0
+    for _ in 0..n {
+        let c = r.peek()
+        if c < 48 || c > 57 { return .None }
+        v = v * 10 + (c - 48).to_i64()
+        r.at = r.at + 1
+    }
+    .Some(v)
+}
+
+priv fn Scan.take(mut r: Scan, c: u8) -> Option<()> {
+    if r.at >= r.b.len || r.b[r.at] != c { return .None }
+    r.at = r.at + 1
+    .Some(())
+}
+
+/// A fraction of a second, if one starts here: more than nine digits are cut off.
+priv fn Scan.fraction(mut r: Scan) -> i64 {
+    let c = r.peek()
+    if (c != 46 && c != 44) || r.at + 1 >= r.b.len || r.b[r.at + 1] < 48 || r.b[r.at + 1] > 57 { return 0 }
+    r.at = r.at + 1
+    let v: i64 = 0
+    let unit: i64 = NANOS / 10
+    while r.peek() >= 48 && r.peek() <= 57 {
+        v = v + (r.peek() - 48).to_i64() * unit
+        unit = unit / 10
+        r.at = r.at + 1
+    }
+    v
+}
+
+priv fn parse_stamp(s: str) -> Option<Stamp> {
+    let r = Scan { b: if s.ends_with("Z") { s[0..s.len() - 1] } else { s }, at: 0 }
+    let year = r.digits(4)?
+    r.take(45)?
+    let month = r.digits(2)?
+    r.take(45)?
+    let day = r.digits(2)?
+    if month < 1 || month > 12 { return .None }
+    let first = days_from_civil(year, month, 1)
+    let next = if month == 12 { days_from_civil(year + 1, 1, 1) } else { days_from_civil(year, month + 1, 1) }
+    if day < 1 || day > next - first { return .None }
+    let secs = (first + day - 1) * 86400
+    if r.at == r.b.len { return .Some(Stamp { secs, nanos: 0, offset: 0 }) }
+    if r.peek() != 32 && r.peek() != 84 { return .None }
+    r.at = r.at + 1
+    // Go takes a one-digit hour, but wants two digits everywhere else.
+    let one_digit = r.at + 1 < r.b.len && r.b[r.at + 1] == 58
+    let hour = r.digits(if one_digit { 1 } else { 2 })?
+    r.take(58)?
+    let minute = r.digits(2)?
+    if hour > 23 || minute > 59 { return .None }
+    secs = secs + hour * 3600 + minute * 60
+    if r.at == r.b.len { return .Some(Stamp { secs, nanos: 0, offset: 0 }) }
+    r.take(58)?
+    let second = r.digits(2)?
+    if second > 59 { return .None }
+    secs = secs + second
+    let nanos = r.fraction()
+    if r.at == r.b.len { return .Some(Stamp { secs, nanos, offset: 0 }) }
+    let east = r.peek() == 43
+    if !east && r.peek() != 45 { return .None }
+    r.at = r.at + 1
+    let zone_hour = r.digits(2)?
+    r.take(58)?
+    let zone_minute = r.digits(2)?
+    if zone_hour > 24 || zone_minute > 60 || r.at != r.b.len { return .None }
+    let offset = (zone_hour * 60 + zone_minute) * 60 * (if east { 1 } else { -1 })
+    .Some(Stamp { secs: secs - offset, nanos, offset })
+}
+
+/// Days from 1970-01-01 in the proleptic Gregorian calendar, for years 0 to 10000.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = (if month <= 2 { year - 1 } else { year }) + 400
+    let era = y / 400
+    let yoe = y - era * 400
+    let doy = (153 * (month + (if month > 2 { -3 } else { 9 })) + 2) / 5 + day - 1
+    (era - 1) * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// Year, month and day of a day count.
+priv fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468 + 146097
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + (era - 1) * 400 + (if month <= 2 { 1 } else { 0 }), month, doy - (153 * mp + 2) / 5 + 1)
+}
+
+priv fn push_padded(mut out: str, v: i64, width: u64) {
+    let digits = "$v"
+    for _ in digits.len()..width { out.push("0") }
+    out.push(digits)
+}
+
+priv fn Stamp.format(s: Stamp, separator: str, utc_as_z: bool) -> str {
+    let local = s.secs + s.offset
+    let sod = ((local % 86400) + 86400) % 86400
+    let (year, month, day) = civil_from_days((local - sod) / 86400)
+    let out = ""
+    push_padded(mut out, year, 4)
+    out.push("-")
+    push_padded(mut out, month, 2)
+    out.push("-")
+    push_padded(mut out, day, 2)
+    out.push(separator)
+    push_padded(mut out, sod / 3600, 2)
+    out.push(":")
+    push_padded(mut out, sod / 60 % 60, 2)
+    out.push(":")
+    push_padded(mut out, sod % 60, 2)
+    if s.nanos != 0 {
+        let fraction = ""
+        push_padded(mut fraction, s.nanos, 9)
+        let end = fraction.len()
+        while end > 0 && fraction.byte(end - 1) == 48 { end = end - 1 }
+        out.push(".")
+        out.push(fraction[0..end])
+    }
+    if utc_as_z && s.offset == 0 {
+        out.push("Z")
+        return out
+    }
+    let zone = if s.offset < 0 { -s.offset } else { s.offset }
+    out.push(if s.offset < 0 { "-" } else { "+" })
+    push_padded(mut out, zone / 3600, 2)
+    out.push(":")
+    push_padded(mut out, zone / 60 % 60, 2)
+    out
+}
+
+/// The text go-sqlite3 stores for a time.
+pub fn Stamp.sqlite(s: Stamp) -> str { s.format(" ", false) }
+
+/// The text Go's JSON encoder writes for a time.
+pub fn Stamp.rfc3339(s: Stamp) -> str { s.format("T", true) }

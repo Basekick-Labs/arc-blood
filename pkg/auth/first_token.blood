@@ -1,0 +1,253 @@
+namespace auth
+
+/// The shortest configured token, in bytes.
+pub const MIN_TOKEN_LEN: u64 = 32
+
+priv const ALL_PERMISSIONS: str = "read,write,delete,admin"
+priv const RECOVERY_NAME: str = "arc-recovery"
+priv const DELETE_RECOVERY: str = "delete it through the API (DELETE /api/v1/auth/tokens/<id>; revoking only disables it and the name stays taken), then start again with auth.force_bootstrap=true"
+
+/// The `auth.*` settings that hold or steer tokens.
+pub struct TokenSettings {
+    /// `auth.enabled`.
+    pub enabled: bool = true,
+    /// `auth.bootstrap_token`, empty when unset.
+    pub bootstrap_token: str = "",
+    /// `auth.force_bootstrap`.
+    pub force_bootstrap: bool = false,
+    /// `auth.platform_token`, empty when unset.
+    pub platform_token: str = "",
+    /// Whether `auth.platform_token` is in the configuration file rather than the environment.
+    pub platform_token_in_file: bool = false,
+}
+
+/// A setting the server cannot start with. The text never contains a token.
+@derive(Eq, Show)
+pub struct SettingError { pub text: str }
+
+/// A setting to warn about at start. The text never contains a token.
+@derive(Eq, Show)
+pub struct SettingWarning { pub key: str, pub text: str }
+
+/// Checks the settings and removes blanks around the tokens. Returns the settings to use.
+pub fn validate(s: TokenSettings) -> (TokenSettings, Vec<SettingWarning>) fails { SettingError } {
+    let done = check_bootstrap(s)?
+    if s.platform_token_in_file {
+        fail SettingError { text: "auth.platform_token must not be set in the configuration file; supply it via the ARC_AUTH_PLATFORM_TOKEN environment variable so an admin credential is not stored in a file that gets copied, backed up, and committed" }
+    }
+    if s.enabled && !s.platform_token.is_empty() {
+        // Go Arc applies it at every start. Ignoring it would leave a replaced token valid.
+        fail SettingError { text: "auth.platform_token (ARC_AUTH_PLATFORM_TOKEN) is not supported yet: unset it" }
+    }
+    done
+}
+
+priv fn check_bootstrap(s: TokenSettings) -> (TokenSettings, Vec<SettingWarning>) fails { SettingError } {
+    let token = trim_space(s.bootstrap_token)
+    let warnings: Vec<SettingWarning> = []
+    let out = TokenSettings { enabled: s.enabled, bootstrap_token: token.clone(), force_bootstrap: s.force_bootstrap, platform_token: s.platform_token.clone(), platform_token_in_file: false }
+    if !s.enabled { return (out, warnings) }
+    if token.len() != s.bootstrap_token.len() {
+        if token.is_empty() {
+            fail SettingError { text: "auth.bootstrap_token (ARC_AUTH_BOOTSTRAP_TOKEN) is set but contains only whitespace: set a token of at least 32 characters, or unset the key to have Arc generate one" }
+        }
+        warnings.push(SettingWarning {
+            key: "auth.bootstrap_token",
+            text: "auth.bootstrap_token (ARC_AUTH_BOOTSTRAP_TOKEN) had surrounding whitespace, such as the newline at the end of a file it was read from: it was removed, and the trimmed value is the token clients must present. Tokens already stored are unchanged: a token an earlier release stored with the whitespace cannot be sent in a header (see the release notes for #1713 to recover)",
+        })
+    }
+    check_length(token)?
+    if s.force_bootstrap && token.is_empty() {
+        warnings.push(SettingWarning {
+            key: "auth.force_bootstrap",
+            text: "auth.force_bootstrap adds a recovery token only together with auth.bootstrap_token (ARC_AUTH_BOOTSTRAP_TOKEN); without one, Arc generates an admin token only when the auth database has no tokens, and otherwise does nothing",
+        })
+    }
+    (out, warnings)
+}
+
+priv fn check_length(token: str) fails { SettingError } {
+    if !token.is_empty() && token.len() < MIN_TOKEN_LEN {
+        fail SettingError { text: "auth.bootstrap_token (ARC_AUTH_BOOTSTRAP_TOKEN) is ${token.len()} bytes after surrounding whitespace is removed; it must be at least 32. Set a longer token (for example `openssl rand -hex 32`), or unset the key to have Arc generate one" }
+    }
+}
+
+/// `s` without white space at both ends, as Go's `strings.TrimSpace` sees it.
+priv fn trim_space(s: str) -> str {
+    let out = ""
+    let blanks = ""
+    for c in std.text.chars(s) {
+        if is_space(c) {
+            if !out.is_empty() { std.text.push_char(mut blanks, c) }
+            continue
+        }
+        out.push(blanks)
+        blanks = ""
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+
+priv fn is_space(n: u32) -> bool {
+    (n >= 9 && n <= 13) || n == 32 || n == 0x85 || n == 0xA0 || n == 0x1680 || (n >= 0x2000 && n <= 0x200A)
+        || n == 0x2028 || n == 0x2029 || n == 0x202F || n == 0x205F || n == 0x3000
+}
+
+/// The token that a start added.
+@derive(Eq)
+pub enum FirstToken {
+    /// None: the database already had what it needs.
+    Kept,
+    /// A random one. It has to be shown now, because only its hash is stored.
+    Generated(str),
+    /// The configured one.
+    Configured,
+    /// The configured one, next to the tokens that were there.
+    Recovery,
+}
+
+priv fn insert_first(token: str, description: str, iterations: u32) -> bool needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Pbkdf2Error } {
+    let added = sql.exec(
+        "INSERT OR IGNORE INTO api_tokens (name, token_hash, token_prefix, description, permissions)
+		SELECT 'admin', ?, ?, ?, 'read,write,delete,admin'
+		WHERE NOT EXISTS (SELECT 1 FROM api_tokens)",
+        [sql.text(hash_token(token, iterations)?), sql.text(token_prefix(token)), sql.text(description)],
+    )?
+    added > 0
+}
+
+/// Makes sure that somebody can log in: gives an empty database its admin token, or adds the
+/// recovery token. `settings` come from [[validate]]. Pass [[ITERATIONS]], except in tests. While
+/// authentication is off it does nothing.
+///
+/// Go Arc logs a failure here and starts anyway.
+pub fn ensure_first_token(settings: TokenSettings, iterations: u32) -> FirstToken needs { sql.Db, std.sys.Random, std.sys.Clock, std.Log } fails { SettingError, sql.Error, std.os.Errno, std.crypto.Pbkdf2Error } {
+    if !settings.enabled { return .Kept }
+    let token = settings.bootstrap_token
+    check_length(token)?
+    if token.is_empty() {
+        let random = generate_token()?
+        if !insert_first(random, "Initial admin token (auto-generated on first run)", iterations)? { return .Kept }
+        std.Log.info("First run detected - created initial admin token")
+        return .Generated(random)
+    }
+    if settings.force_bootstrap { return add_recovery(token, iterations)? }
+    if insert_first(token, "Initial admin token (set via ARC_AUTH_BOOTSTRAP_TOKEN)", iterations)? {
+        std.Log.info("First run detected - created initial admin token from ARC_AUTH_BOOTSTRAP_TOKEN")
+        return .Configured
+    }
+    explain_skipped(token)
+    .Kept
+}
+
+priv fn add_recovery(token: str, iterations: u32) -> FirstToken needs { sql.Db, std.sys.Random, std.sys.Clock, std.Log } fails { sql.Error, std.os.Errno, std.crypto.Pbkdf2Error } {
+    std.Log.warn("ARC_AUTH_FORCE_BOOTSTRAP=true: adding recovery admin token (existing tokens preserved)")
+    let added = sql.exec(
+        "INSERT INTO api_tokens (name, token_hash, token_prefix, description, permissions, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT DO NOTHING",
+        [
+            sql.text(RECOVERY_NAME),
+            sql.text(hash_token(token, iterations)?),
+            sql.text(token_prefix(token)),
+            sql.text("Recovery admin token added via ARC_AUTH_FORCE_BOOTSTRAP"),
+            sql.text(ALL_PERMISSIONS),
+            sql.null(),
+        ],
+    )?
+    if added > 0 {
+        std.Log.info("Created API token with provided value", [.Str("name", RECOVERY_NAME), .Str("permissions", ALL_PERMISSIONS)])
+        std.Log.warn("Recovery admin token created; existing tokens untouched — use the API to revoke any unwanted tokens after regaining access")
+        return .Recovery
+    }
+    let (state, holder) = value_state(token)
+    if state == .Enabled {
+        std.Log.warn("Recovery token already exists — no-op; use the API to revoke it after regaining access")
+    } else if holder == RECOVERY_NAME {
+        std.Log.warn("auth.force_bootstrap: the arc-recovery token holds this value but is disabled or expired, so nothing was added and requests with it get 401. To use the value again, $DELETE_RECOVERY")
+    } else {
+        std.Log.warn("auth.force_bootstrap: a token named arc-recovery from an earlier recovery already exists with a different value, so this value was NOT added and requests with it get 401. To add it, $DELETE_RECOVERY")
+    }
+    .Kept
+}
+
+@derive(Copy, Eq)
+priv enum ValueState { Absent, Enabled, Disabled, Expired, Unknown }
+
+/// What the database holds for a token value, and the name of the row that holds it. Rows older
+/// than `token_prefix` are not looked at.
+priv fn value_state(token: str) -> (ValueState, str) needs { sql.Db, std.sys.Clock, std.Log } {
+    let query = "SELECT CAST(name AS BLOB), CAST(token_hash AS BLOB), enabled,
+	CASE typeof(expires_at) WHEN 'text' THEN CAST(expires_at AS BLOB) WHEN 'blob' THEN 0.5 ELSE expires_at END
+	FROM api_tokens WHERE token_prefix = ?"
+    let out = sql.Db.run(.Auto, .Query, query, [sql.text(token_prefix(token))], 0) catch { e => {
+        std.Log.error("Could not look up the configured token", [.Str("error", std.text.show(e))])
+        return (.Unknown, "")
+    } }
+    let .Rows { rows } = out else { return (.Unknown, "") }
+    let state = ValueState.Absent
+    let holder = ""
+    for r in rows.items {
+        if r.vals.len() != 4 { continue }
+        let .Ok(name) = try text_or_empty(r.vals[0]) else { continue }
+        let .Ok(stored) = try text_or_empty(r.vals[1]) else { continue }
+        let .Int(enabled) = r.vals[2] else { continue }
+        let .Ok(expires_at) = try stamp_or_null(r.vals[3]) else { continue }
+        // Go cannot read any other value as a yes or no, and skips the row.
+        if enabled != 0 && enabled != 1 { continue }
+        if !verify_hash(token, stored) { continue }
+        holder = name.clone()
+        state = if enabled == 0 { .Disabled } else if expires_at is .Some(at) && at.is_before(std.sys.Clock.wall()) { .Expired } else { return (.Enabled, holder) }
+    }
+    (state, holder)
+}
+
+/// Says why the configured token was not installed. Without this, an operator only sees 401.
+priv fn explain_skipped(token: str) needs { sql.Db, std.sys.Clock, std.Log } {
+    let (state, holder) = value_state(token)
+    let why = if state == .Expired { "has expired" } else { "is disabled (revoked)" }
+    match state {
+        .Enabled => std.Log.debug("auth.bootstrap_token is already a valid token here — nothing to install"),
+        .Disabled | .Expired => {
+            if holder == RECOVERY_NAME {
+                std.Log.warn("auth.bootstrap_token (ARC_AUTH_BOOTSTRAP_TOKEN) matches the arc-recovery token, which $why, so requests with it get 401. To use the value again, $DELETE_RECOVERY")
+            } else {
+                std.Log.warn("auth.bootstrap_token (ARC_AUTH_BOOTSTRAP_TOKEN) matches a token that $why, so requests with it get 401. To use the value again, set auth.force_bootstrap=true for one start, which adds it as a new recovery token")
+            }
+        },
+        .Unknown => std.Log.warn("auth.bootstrap_token (ARC_AUTH_BOOTSTRAP_TOKEN) was not installed because the auth database already has tokens, and whether it holds this value could not be checked"),
+        .Absent => {
+            let text = "auth.bootstrap_token (ARC_AUTH_BOOTSTRAP_TOKEN) was NOT installed: the auth database already has tokens, and the value is not one of them, so requests with it get 401. To add it as a recovery admin token, set auth.force_bootstrap=true for one start, then remove it"
+            let recovery = sql.scalar_opt<i64>("SELECT 1 FROM api_tokens WHERE name = ? LIMIT 1", [sql.text(RECOVERY_NAME)]) ?? .None
+            if recovery is .Some(_) { text.push(". A token named arc-recovery from an earlier recovery already exists, so first $DELETE_RECOVERY") }
+            std.Log.warn(text)
+        },
+    }
+}
+
+/// What to print on standard error after [[ensure_first_token]], or an empty text. Only a
+/// generated token is shown: a configured one is known, and would end up in the logs.
+pub fn banner(t: FirstToken) -> str {
+    let cyan = "\u{1b}[96m"
+    let yellow = "\u{1b}[93m"
+    let bold = "\u{1b}[1m"
+    let reset = "\u{1b}[0m"
+    let line = "$cyan======================================================================$reset\n"
+    let installed = "$cyan  The token from auth.bootstrap_token (ARC_AUTH_BOOTSTRAP_TOKEN) was installed.$reset\n"
+    let (title, text) = match t {
+        .Kept => return "",
+        .Generated(token) => (
+            "FIRST RUN - INITIAL ADMIN TOKEN GENERATED",
+            "$yellow$bold  Admin API token: $token$reset\n$line$cyan  SAVE THIS TOKEN! It will not be shown again.$reset\n$cyan  Use this token to login to the web UI or API.$reset\n$cyan  You can create additional tokens after logging in.$reset\n",
+        ),
+        .Configured => (
+            "INITIAL ADMIN TOKEN INSTALLED FROM CONFIGURATION",
+            "$installed$cyan  Its value is not printed here. Use the one you configured.$reset\n",
+        ),
+        .Recovery => (
+            "RECOVERY TOKEN ADDED - EXISTING TOKENS PRESERVED",
+            "$installed$cyan  Its value is not printed here. Use the recovery token you configured.$reset\n$cyan  Use the API to revoke any tokens you no longer need.$reset\n$cyan  Remove ARC_AUTH_FORCE_BOOTSTRAP after recovery.$reset\n",
+        ),
+    }
+    "\n$line$cyan$bold  $title$reset\n$line$text$line\n"
+}
