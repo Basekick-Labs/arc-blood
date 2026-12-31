@@ -1,0 +1,374 @@
+namespace lifecycle
+
+/// The longest run, with the wait for the end of another one of the same query.
+const RUN_NS: u64 = 600_000_000_000
+/// How often a run that waits for its rows looks whether the server stops.
+const LOOK_NS: u64 = 100_000_000
+/// How far ahead of the clock the end of a run may lie.
+const AHEAD_S: i64 = 60
+
+/// Why a query computed nothing.
+pub enum ComputeError {
+    /// From DuckDB, for the client.
+    Failed { text: str },
+    /// The files cannot be read now without a risk of wrong results. Try again later.
+    NotNow { why: str },
+}
+
+/// Computes the rows of continuous queries.
+pub shareable service Aggregations {
+    /// All rows of the statement, from the files that a query reads now. `cancel` ends it early.
+    fn compute(statement: query.Statement, deadline: u64, cancel: server.Cancel) -> Computed fails { ComputeError }
+}
+
+pub layer Aggregations.DuckDb(db: duckdb.Db): Aggregations needs { duckdb.Native, std.sys.Poll, std.sys.Clock, storage.Storage, compaction.OpenJobs, compaction.Readers } {
+    fn compute(statement: query.Statement, deadline: u64, cancel: server.Cancel) -> Computed fails { ComputeError } {
+        try {
+            let conn = duckdb.acquire_until(db, time_until(deadline), || is_ending(cancel))?
+            defer duckdb.release(move conn)
+            let rows = query.run_checked(conn, statement, { => time_until(deadline) }, || is_ending(cancel))?
+            defer duckdb.free(move rows)
+            let chunks: Vec<duckdb.Chunk> = []
+            while duckdb.next(rows)? is .Some(c) { chunks.push(c) }
+            return Computed { columns: rows.columns.clone(), chunks }
+        } catch {
+            duckdb.Error { message, .. } => fail ComputeError.Failed { text: "query execution failed: query failed: ${arc_sql.client_error(message)}" },
+            query.Undecided { why } => fail ComputeError.NotNow { why: why.clone() },
+        }
+    }
+}
+
+fn time_until(deadline: u64) -> duckdb.Limit needs { std.sys.Clock } { .For(std.time.Duration { ns: deadline.saturating_sub(std.sys.Clock.now()).to_i64() }) }
+
+/// Why computed rows are not stored, or not for certain.
+pub enum SinkError {
+    /// The server takes no rows now, and none is stored.
+    Refused { why: str, retry: Retry },
+    Failed { why: str },
+}
+
+/// The headers of a refused write.
+pub struct Retry { pub after: u64 = 0, pub reason: str = "" }
+
+/// Stores what continuous queries compute.
+pub shareable service RowSink {
+    /// Fails when rows would be refused now. Ask before the work of computing them.
+    fn ready(database: str) fails { SinkError }
+    /// When it returns, all rows are in files. It ends early only when the server stops, and not when
+    /// the client leaves: the rows are on their way then, and the next run would store them again.
+    fn store(database: str, measurement: str, move batch: ingest.Batch, cancel: server.Cancel) fails { SinkError }
+}
+
+pub layer RowSink.OfBuffer: RowSink needs { ingest.Buffer } {
+    fn ready(database: str) fails { SinkError } {
+        let import = ingest.Buffer.open_import(database, 0) catch { e => fail sink_error(e) }
+        let _ = try ingest.Buffer.finish_import(move import, 0)
+    }
+    /// Not through the write-ahead log: a crash before the run is noted repeats it, so the log would
+    /// only bring its rows a second time.
+    fn store(database: str, measurement: str, move batch: ingest.Batch, cancel: server.Cancel) fails { SinkError } {
+        let import = ingest.Buffer.open_import(database, batch.bytes()) catch { e => fail sink_error(e) }
+        let written = try ingest.Buffer.write_unlogged(import, measurement, move batch)
+        // No limit: each file has one.
+        while !ingest.Buffer.settle_import(import, LOOK_NS) { if cancel.server_stopping() { break } }
+        let stored = try ingest.Buffer.finish_import(move import, 0)
+        if written is .Err(e) { fail sink_error(e) }
+        if stored is .Err(e) { fail SinkError.Failed { why: "failed to write records: ${e.message}" } }
+    }
+}
+
+/// For a server without ingest: nothing can be stored.
+pub layer RowSink.None: RowSink {
+    fn ready(_database: str) fails { SinkError } {}
+    fn store(_database: str, _measurement: str, move _batch: ingest.Batch, _cancel: server.Cancel) fails { SinkError } { fail SinkError.Failed { why: "nothing is stored here" } }
+}
+
+fn sink_error(e: ingest.WriteError) -> SinkError {
+    let why = "failed to write records: ${e.text()}"
+    if e is .Content { .. } | .Churn { .Failed { why } } else { .Refused { why, retry: Retry { after: e.retry_after(), reason: e.reason() } } }
+}
+
+/// One run of a query at a time: each begins where the last one ended.
+pub shareable service RunSlots {
+    /// False when another run has it.
+    fn take(id: i64) -> bool
+    fn give(id: i64)
+}
+
+pub layer RunSlots.Live: RunSlots {
+    let busy: std.sync.Shared<std.sync.Mutex<Map<i64, bool>>> = no_runs()
+    defer end_runs(move busy)
+    fn take(id: i64) -> bool { busy.with_mutex { mut m => if m.contains(id) { false } else { m.insert(id, true); true } } }
+    fn give(id: i64) { busy.with_mutex { mut m => { let _ = m.remove(id) } } }
+}
+
+priv fn no_runs() -> std.sync.Shared<std.sync.Mutex<Map<i64, bool>>> { std.sync.Shared.new(std.sync.Mutex.new(Map.new())) }
+priv fn end_runs(move busy: std.sync.Shared<std.sync.Mutex<Map<i64, bool>>>) { busy.release_mutex() }
+
+/// What a run was asked to do. Times are RFC 3339; an empty one is not given.
+pub struct RunRequest { pub start: Option<str> = .None, pub end: Option<str> = .None, pub dry_run: bool = false }
+
+/// A run that did not succeed, as the answer to its client.
+pub struct NoRun { pub status: u16, pub text: str, pub retry: Retry = Retry {} }
+
+/// A run that succeeded. Without an `execution_id` there was nothing new to compute.
+pub struct RunReport {
+    pub query: ContinuousQuery
+    pub execution_id: str
+    pub start: str
+    pub end: str
+    pub records: i64
+    pub seconds: f64
+    pub dry_run: bool
+    pub statement: str
+}
+
+/// Runs a query once: it computes the rows of a window, stores them in the destination, and then
+/// notes in one step that this is done and where the next run begins. When it fails or the server
+/// ends before that note, the next run computes the window again; the rows can then be there twice
+/// until compaction removes one of two equal rows.
+///
+/// `prefix` starts the name of the run. `cancel` ends it as long as nothing is stored, and after that
+/// only a stop of the server does.
+/// Go Arc: `handleExecute` and `ExecuteCQ`.
+pub fn run_continuous_query(id: i64, r: RunRequest, prefix: str, max_sql_length: u64, cancel: server.Cancel) -> RunReport
+    needs { sql.Db, Aggregations, RunSlots, RowSink, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Random } fails { NoRun }
+{
+    let deadline = std.sys.Clock.now() + RUN_NS
+    let _ = known_query(id)?
+    if r.dry_run { return run_window(id, r, prefix, max_sql_length, deadline, cancel)? }
+    while !RunSlots.take(id) {
+        if is_ending(cancel) || std.sys.Clock.now() >= deadline { fail NoRun { status: 503, text: "another run of this continuous query has not ended" } }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    defer RunSlots.give(id)
+    run_window(id, r, prefix, max_sql_length, deadline, cancel)?
+}
+
+fn known_query(id: i64) -> ContinuousQuery needs { sql.Db, std.Log } fails { NoRun } {
+    match try continuous_query(id) { .Ok(.Some(q)) => q, _ => fail NoRun { status: 404, text: QUERY_NOT_FOUND } }
+}
+
+fn bad_request(text: str) -> NoRun { NoRun { status: 400, text: text.clone() } }
+
+fn run_window(id: i64, r: RunRequest, prefix: str, max_sql_length: u64, deadline: u64, cancel: server.Cancel) -> RunReport
+    needs { sql.Db, Aggregations, RowSink, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Random } fails { NoRun }
+{
+    let began = std.sys.Clock.now()
+    // Again, because a run that this one waited for has moved the watermark.
+    let q = known_query(id)?
+    if !q.is_active { fail bad_request("Continuous query is not active") }
+    let now = GoTime.at(std.sys.Clock.wall().ns)
+    let asked_start = r.start ?? ""
+    let asked_end = r.end ?? ""
+    let from_watermark = asked_start.is_empty() && q.last_processed_time is .Some(_)
+    let start = if !asked_start.is_empty() { go_time(asked_start) ?? fail bad_request("Invalid start_time format") } else {
+        match q.last_processed_time {
+            // One that cannot be read must not become a run over everything.
+            .Some(t) => go_time(t) ?? fail NoRun { status: 500, text: "Execution failed: the stored last_processed_time is not a time" },
+            .None => GoTime { seconds: now.seconds - 3600, nanos: now.nanos / 1000 * 1000 },
+        }
+    }
+    let end = if asked_end.is_empty() { now } else { go_time(asked_end) ?? fail bad_request("Invalid end_time format") }
+    let latest = GoTime { seconds: now.seconds + AHEAD_S, nanos: now.nanos }
+    if !asked_end.is_empty() && !r.dry_run && latest.is_before(end) { fail bad_request("end_time may not be more than a minute in the future") }
+    end = GoTime { seconds: end.seconds, nanos: 0 }
+
+    let report = RunReport {
+        query: q.clone(), execution_id: "", start: start.text(), end: end.text(), records: 0, seconds: 0.0, dry_run: r.dry_run, statement: "",
+    }
+    if !start.is_before(end) {
+        if !from_watermark || !asked_end.is_empty() || latest.is_before(start) { fail bad_request("start_time must be before end_time") }
+        report.end = report.start.clone()
+        if r.dry_run { report.statement = with_window(q.query, report.start, report.end) }
+        report.seconds = seconds_since(began)
+        return report
+    }
+    report.statement = with_window(q.query, report.start, report.end)
+    report.execution_id = "$prefix${random_hex()}"
+    if r.dry_run {
+        report.seconds = seconds_since(began)
+        return report
+    }
+
+    let done = try compute_and_store(q, report.statement, start, max_sql_length, deadline, cancel)
+    report.seconds = seconds_since(began)
+    match done {
+        .Ok(rows) => {
+            report.records = rows
+            note_success(report)
+            std.Log.info("Continuous query completed", [.Str("query_name", q.name), .Str("execution_id", report.execution_id), .Int("records_written", rows)])
+            report
+        }
+        .Err(.Skipped { why }) => {
+            std.Log.warn("Continuous query run skipped; the next run covers the window", [.Str("query_name", q.name), .Str("reason", why)])
+            fail NoRun { status: 503, text: "execution skipped: $why" }
+        }
+        .Err(.Refused { why, retry }) => {
+            note_failure(report, why)
+            fail NoRun { status: 503, text: "Write rejected (retry): $why", retry }
+        }
+        .Err(.Failed { why }) => {
+            note_failure(report, why)
+            fail NoRun { status: 500, text: "Execution failed: $why" }
+        }
+    }
+}
+
+fn seconds_since(began: u64) -> f64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_sub(began).to_f64() / 1_000_000_000.0 }
+
+fn with_window(sql: str, start: str, end: str) -> str { sql.replace(START, "'$start'").replace(END, "'$end'") }
+
+fn random_hex() -> str needs { std.sys.Random } {
+    let .Ok(raw) = try std.sys.Random.bytes(4) else { return "00000000" }
+    let out = ""
+    for b in raw { for d in [(b >> 4).to_u64(), (b & 15).to_u64()] { out.push("0123456789abcdef"[d..d + 1]) } }
+    out
+}
+
+enum RunError {
+    /// Nothing was tried, and the history does not have it.
+    Skipped { why: str },
+    /// The server takes no rows now.
+    Refused { why: str, retry: Retry },
+    Failed { why: str },
+}
+
+/// The number of rows, all in files when this returns.
+fn compute_and_store(q: ContinuousQuery, statement: str, start: GoTime, max_sql_length: u64, deadline: u64, cancel: server.Cancel) -> i64
+    needs { Aggregations, RowSink, query.Anchors, storage.Storage, std.Log, std.sys.Clock } fails { RunError }
+{
+    // The definition is a row that outlives the request that wrote it, and other programs can write the file.
+    // The times in place of the placeholders do not count, as when it was checked then.
+    let sql = match arc_sql.validate(statement, max_sql_length + statement.len() - std.num.min(statement.len(), q.query.len())) {
+        .Ok(sql) => sql,
+        .Err(why) => fail RunError.Failed { why: "stored continuous-query definition ${quoted(q.name)} is not valid SQL to execute: $why" },
+    }
+    if !gocompat.is_database_name(std.bytes.of_str(q.database)) {
+        fail RunError.Failed { why: "stored continuous-query definition ${quoted(q.name)} has an invalid database name: ${quoted(q.database)}" }
+    }
+    if source_problem(q.source_measurement) is .Some(why) {
+        fail RunError.Failed { why: "stored continuous-query definition ${quoted(q.name)} has an invalid source measurement name: ${quoted(q.source_measurement)}: $why" }
+    }
+    if !gocompat.is_measurement_name(std.bytes.of_str(q.destination_measurement)) {
+        fail RunError.Failed { why: "stored continuous-query definition ${quoted(q.name)} has an invalid destination measurement name: ${quoted(q.destination_measurement)}" }
+    }
+    let planned = query.stored_tables(arc_sql.source_plan(sql, q.database, q.source_measurement)) catch { e =>
+        fail RunError.Failed { why: "continuous query ${quoted(q.name)} has an unusable source: ${e.text}" }
+    }
+    RowSink.ready(q.database) catch { e => fail sink_failure(e) }
+    let found = Aggregations.compute(planned, deadline, cancel) catch {
+        ComputeError.Failed { text } => fail RunError.Failed { why: text.clone() },
+        ComputeError.NotNow { why } => fail RunError.Skipped { why: why.clone() },
+    }
+    let rows: u64 = 0
+    for c in found.chunks { rows += c.rows }
+    if rows == 0 { return 0 }
+
+    warn_about_columns(q, found.columns)
+    let batch = storable(q.destination_measurement, found, start.micros(), q.tag_columns ?? []) catch { e => fail RunError.Failed { why: e.text.clone() } }
+    RowSink.store(q.database, q.destination_measurement, move batch, cancel) catch { e => fail sink_failure(e) }
+    rows.to_i64()
+}
+
+fn sink_failure(e: SinkError) -> RunError {
+    match e {
+        .Refused { why, retry } => .Refused { why: why.clone(), retry: retry.clone() },
+        .Failed { why } => .Failed { why: why.clone() },
+    }
+}
+
+fn quoted(name: str) -> str { gocompat.quote(std.bytes.of_str(name).view_of()) }
+
+fn warn_about_columns(q: ContinuousQuery, columns: Vec<duckdb.Column>) needs { std.Log } {
+    let names: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for c in columns {
+        if names.contains(c.name) { std.Log.warn("Continuous query result has more than one column of a name; the later one is written", [.Str("query_name", q.name), .Str("column", c.name)]) }
+        names.insert(c.name.clone(), true)
+    }
+    for tag in q.tag_columns ?? [] {
+        if !names.contains(tag) { std.Log.warn("Declared tag_column is not an output column of the continuous query; skipping", [.Str("query_name", q.name), .Str("tag_column", tag)]) }
+    }
+}
+
+const NEW_RUN: str = "INSERT INTO continuous_query_executions
+		(query_id, execution_id, status, start_time, end_time, records_read, records_written, execution_duration_seconds, error_message)
+		VALUES ("
+
+/// The row in the history and the start of the next run, both or neither. The rows are stored
+/// already, so a failure is only logged: the next run then computes the window again.
+fn note_success(r: RunReport) needs { sql.Db, std.Log } {
+    let noted = try { sql.tx_write(|mut t: sql.Tx| -> i64 {
+        t.exec(sql.join_queries([
+            sql.frag(NEW_RUN), sql.bind(r.query.id), sql.frag(", "), sql.bind(r.execution_id), sql.frag(", 'completed', "), sql.bind(r.start), sql.frag(", "), sql.bind(r.end),
+            sql.frag(", NULL, "), sql.bind(r.records), sql.frag(", "), sql.bind(r.seconds), sql.frag(", NULL)"),
+        ], ""))?
+        t.exec(sql.join_queries([sql.frag("UPDATE continuous_queries SET last_processed_time = "), sql.bind(r.end), sql.frag(" WHERE id = "), sql.bind(r.query.id)], ""))?
+    })? }
+    if noted is .Err(e) {
+        let why = "$e"
+        std.Log.error("Failed to record execution (data was written)", [.Str("query_name", r.query.name), .Str("error", why)])
+    }
+}
+
+fn note_failure(r: RunReport, why: str) needs { sql.Db, std.Log } {
+    std.Log.error("Continuous query execution failed", [.Str("query_name", r.query.name), .Str("error", why)])
+    let _ = sql.exec("$NEW_RUN?, ?, 'failed', ?, ?, NULL, 0, ?, ?)", [.Int(r.query.id), .Text(r.execution_id.clone()), .Text(r.start.clone()), .Text(r.end.clone()), .Real(r.seconds), .Text(why.clone())]) catch { e => {
+        let text = "$e"
+        std.Log.error("Failed to record execution", [.Str("error", text)])
+        0i64
+    } }
+}
+
+@derive(std.Json)
+struct RunAnswer {
+    query_id: i64
+    query_name: str
+    execution_id: str
+    status: str
+    start_time: str
+    end_time: str
+    records_read: Option<i64>
+    records_written: i64
+    execution_time_seconds: f64
+    destination_measurement: str
+    dry_run: bool
+    executed_at: str
+}
+
+/// POST /api/v1/continuous_queries/{id}/execute
+fn execute_query(id_text: str, content_type: str, body: [u8], max_sql_length: u64, cancel: server.Cancel) -> server.Response
+    needs { sql.Db, Aggregations, RunSlots, RowSink, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Random }
+{
+    let .Some(id) = atoi(id_text) else { return error_answer(400, BAD_QUERY_ID) }
+    let fields = [
+        gocompat.BodyField { name: "start_time", go_name: "StartTime", kind: .Str, form: .Optional },
+        gocompat.BodyField { name: "end_time", go_name: "EndTime", kind: .Str, form: .Optional },
+        gocompat.BodyField { name: "dry_run", go_name: "DryRun", kind: .Bool },
+    ]
+    let b = match try gocompat.parse_body(content_type, body, "api.ExecuteCQRequest", fields) {
+        .Ok(b) => b,
+        .Err(e) => return error_answer(400, "Invalid request body: ${e.message}"),
+    }
+    let r = RunRequest { start: b.str("start_time"), end: b.str("end_time"), dry_run: b.bool("dry_run") ?? false }
+    match try run_continuous_query(id, r, "cq-exec-", max_sql_length, cancel) {
+        .Err(e) => {
+            let answer = error_answer(e.status, e.text)
+            if !e.retry.reason.is_empty() { answer.add_header("X-Arc-Ingest-Refused", e.retry.reason) }
+            if e.retry.after > 0 { answer.add_header("Retry-After", "${e.retry.after}") }
+            move answer
+        }
+        .Ok(done) => server.Response.json(200, run_answer(done)),
+    }
+}
+
+fn run_answer(r: RunReport) -> str needs { std.sys.Clock } {
+    let answer = gocompat.encode(RunAnswer {
+        query_id: r.query.id, query_name: r.query.name.clone(), execution_id: r.execution_id.clone(), status: if r.dry_run { "dry_run" } else { "completed" },
+        start_time: r.start.clone(), end_time: r.end.clone(), records_read: .None, records_written: r.records, execution_time_seconds: r.seconds,
+        destination_measurement: r.query.destination_measurement.clone(), dry_run: r.dry_run, executed_at: now_seconds(),
+    })
+    // Only a dry run has the statement in its answer.
+    if r.dry_run && !r.statement.is_empty() { answer = "${answer[0..answer.len() - 1]},\"executed_query\":${gocompat.encode(r.statement)}}" }
+    answer
+}
