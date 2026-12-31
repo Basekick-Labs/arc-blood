@@ -1,0 +1,201 @@
+namespace query
+
+// The queries that run and the last ones that ended, for `/api/v1/queries/*`.
+
+@derive(Copy, Eq, Show)
+pub enum Status { Running, Completed, Cancelled, Failed, TimedOut }
+
+fn Status.wire_name(s: Status) -> str {
+    match s { .Running => "running", .Completed => "completed", .Cancelled => "cancelled", .Failed => "failed", .TimedOut => "timed_out" }
+}
+
+/// One query. The times are nanoseconds since 1970.
+pub struct Tracked {
+    pub id: str
+    pub sql: str
+    /// 0 and "" without authentication.
+    pub token_id: i64
+    pub token_name: str
+    pub remote_addr: str
+    pub status: Status
+    pub started_ns: i64
+    /// On the clock that never goes back.
+    pub started_tick: u64
+    pub ended_ns: i64
+    pub duration_ms: i64
+    pub rows: u64
+    pub error: str
+}
+
+/// Every query runs between `begin` and an end. Provide it once for the whole process.
+pub shareable service Tracking {
+    /// The id of the new query, or "" when queries are not tracked. Every other call takes "" too,
+    /// and does nothing then.
+    fn begin(sql: str, caller: server.Caller, peer: str) -> str;
+    /// Somebody has cancelled the query through the API. It must stop soon.
+    fn is_cancelled(id: str) -> bool;
+    /// Keeps why the query fails. The last text counts.
+    fn note(id: str, why: str);
+    /// Moves the query to the ended ones, unless it is there.
+    fn end(id: str, status: Status, rows: u64);
+    /// The oldest first.
+    fn running() -> Vec<Tracked>;
+    /// At most `most`, the newest first.
+    fn ended(most: u64) -> Vec<Tracked>;
+    fn ended_count() -> u64;
+    fn find(id: str) -> Option<Tracked>;
+    /// Whether a query with this id was running.
+    fn cancel(id: str) -> bool;
+}
+
+pub layer Tracking.Off: Tracking {
+    fn begin(_sql: str, _caller: server.Caller, _peer: str) -> str { "" }
+    fn is_cancelled(_id: str) -> bool { false }
+    fn note(_id: str, _why: str) {}
+    fn end(_id: str, _status: Status, _rows: u64) {}
+    fn running() -> Vec<Tracked> { [] }
+    fn ended(_most: u64) -> Vec<Tracked> { [] }
+    fn ended_count() -> u64 { 0 }
+    fn find(_id: str) -> Option<Tracked> { .None }
+    fn cancel(_id: str) -> bool { false }
+}
+
+/// `next`: where the next ended query goes once `ended` is full.
+struct Book { running: Vec<Tracked>, ended: Vec<Tracked>, next: u64 }
+
+/// Keeps the last `size` queries that ended. With 0 no query is tracked.
+pub layer Tracking.Live(size: u64): Tracking needs { std.sys.Clock, std.sys.Random, std.Log } {
+    let book: std.sync.Shared<std.sync.Mutex<Book>> = std.sync.Shared.new_mutex(Book { running: [], ended: [], next: 0 })
+
+    fn begin(sql: str, caller: server.Caller, peer: str) -> str {
+        if size == 0 { return "" }
+        let (token_id, token_name) = if caller is .Token { identity } { (identity.id, identity.name.clone()) } else { (0i64, "") }
+        let started_ns = std.sys.Clock.wall().ns
+        // Without random bytes the query runs untracked.
+        let id = match (try std.sys.Random.bytes(6)) { .Ok(bytes) => id_of(bytes), .Err(_) => return "" }
+        book.with_mutex { mut b => b.running.push(Tracked { id: id.clone(), sql: sql.clone(), token_id, token_name, remote_addr: peer.clone(), status: .Running, started_ns, started_tick: std.sys.Clock.now(), ended_ns: 0, duration_ms: 0, rows: 0, error: "" }) }
+        id
+    }
+
+    fn is_cancelled(id: str) -> bool {
+        if id.is_empty() { return false }
+        // Only a cancelled query leaves `running` before its end.
+        book.with_mutex { mut b => !b.running.any { q => q.id == id } }
+    }
+
+    fn note(id: str, why: str) {
+        if id.is_empty() { return }
+        book.with_mutex { mut b => for q in mut b.running { if q.id == id { q.error = why.clone() } } }
+    }
+
+    fn end(id: str, status: Status, rows: u64) {
+        if id.is_empty() { return }
+        let (now, tick) = (std.sys.Clock.wall().ns, std.sys.Clock.now())
+        let _ = book.with_mutex { mut b => b.finish(id, status, rows, now, tick, size) }
+    }
+
+    fn running() -> Vec<Tracked> {
+        let tick = std.sys.Clock.now()
+        book.with_mutex { mut b => [q.at(tick) for q in b.running] }
+    }
+
+    fn ended(most: u64) -> Vec<Tracked> { book.with_mutex { mut b => [b.ended[b.place(i)].clone() for i: u64 in 0..std.num.min(most, b.ended.len())] } }
+
+    fn ended_count() -> u64 { book.with_mutex { mut b => b.ended.len() } }
+
+    fn find(id: str) -> Option<Tracked> {
+        let tick = std.sys.Clock.now()
+        book.with_mutex { mut b =>
+            for q in b.running { if q.id == id { return .Some(q.at(tick)) } }
+            for q in b.ended { if q.id == id { return .Some(q.clone()) } }
+            .None
+        }
+    }
+
+    fn cancel(id: str) -> bool {
+        let (now, tick) = (std.sys.Clock.wall().ns, std.sys.Clock.now())
+        let was_running = book.with_mutex { mut b =>
+            for q in mut b.running { if q.id == id { q.error = "" } }
+            b.finish(id, .Cancelled, 0, now, tick, size)
+        }
+        if was_running { std.Log.info("Query cancelled via API", [.Str("component", "query-registry"), .Str("query_id", id)]) }
+        was_running
+    }
+}
+
+/// As the first twelve characters of a UUID.
+fn id_of(bytes: Vec<u8>) -> str {
+    let out = ""
+    for i: u64 in 0..bytes.len() {
+        if i == 4 { out.push("-") }
+        out.push(std.text.fmt_hex_u64(bytes[i].to_u64(), 2))
+    }
+    out[0..std.num.min(out.len, 12)].clone()
+}
+
+fn Tracked.at(q: Tracked, tick: u64) -> Tracked {
+    let shown = q.clone()
+    // What went wrong is known only at the end.
+    shown.error = ""
+    shown.duration_ms = (tick.saturating_sub(q.started_tick) / 1_000_000).to_i64()
+    shown
+}
+
+/// The place in `ended` of the query that ended `back` queries before the last one.
+fn Book.place(b: Book, back: u64) -> u64 { (b.next + b.ended.len() - 1 - back) % b.ended.len() }
+
+fn Book.finish(mut b: Book, id: str, status: Status, rows: u64, now: i64, tick: u64, size: u64) -> bool {
+    let at: u64 = 0
+    while at < b.running.len() && b.running[at].id != id { at += 1 }
+    if at == b.running.len() { return false }
+    let q = b.running.remove(at) ?? return false
+    q.status = status
+    q.ended_ns = now
+    q.duration_ms = (tick.saturating_sub(q.started_tick) / 1_000_000).to_i64()
+    match status {
+        .Completed => { q.rows = rows; q.error = "" },
+        .TimedOut => { q.error = "Query timed out" },
+        .Failed => {},
+        .Cancelled | .Running => {},
+    }
+    if b.ended.len() < size { b.ended.push(move q) } else {
+        b.ended[b.next] = move q
+        b.next = (b.next + 1) % b.ended.len()
+    }
+    true
+}
+
+/// Why a query must stop before its time.
+@derive(Copy, Eq, Show)
+enum HaltReason { ClientGone, Stopping, Asked }
+
+/// The two ways in which a query is told to stop: by the server and through the API.
+linear struct Halt { cancel: server.Cancel, id: str }
+
+fn Halt.release(move h: Halt) {
+    let Halt { cancel, .. } = move h
+    cancel.release()
+}
+
+fn Halt.reason(h: Halt) -> Option<HaltReason> needs { Tracking } {
+    match h.cancel.reason() {
+        .Some(.Stopping) => .Some(.Stopping),
+        // Its client may leave after somebody has cancelled it.
+        .Some(.ClientGone) => if Tracking.is_cancelled(h.id) { .Some(.Asked) } else { .Some(.ClientGone) },
+        .None => if Tracking.is_cancelled(h.id) { .Some(.Asked) } else { .None },
+    }
+}
+
+/// Moves a query to the ended ones. One that was cancelled through the API is there already.
+fn track_end(halt: Halt, outcome: Outcome) needs { Tracking } {
+    if outcome is .Answered { rows } { Tracking.end(halt.id, .Completed, rows); return }
+    let (late, gone) = match outcome { .Refused { late, gone } | .Failed { late, gone } | .Broken { late, gone } => (late, gone), _ => (false, false) }
+    let status: Status = if late { .TimedOut } else if halt.reason() is .Some(.Stopping) {
+        Tracking.note(halt.id, "server shutting down")
+        .Cancelled
+    } else if gone {
+        Tracking.note(halt.id, "client disconnected")
+        .Cancelled
+    } else { .Failed }
+    Tracking.end(halt.id, status, 0)
+}
