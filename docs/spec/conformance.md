@@ -19,6 +19,8 @@ A unit's behaviour counts as ported when its cases are marked `pass` and `confor
 
 A mask applies only to a value of the right form, and clocks must be within 15 minutes of now (plus a declared offset, for expiry). A timestamp with extra digits, a local-time clock or a number sent as a string therefore shows as a difference.
 
+Wording that comes from Go's runtime or a library may differ when the owning unit's spec records it: `conformance/exceptions.toml` is the only list, and it applies only inside `error` members.
+
 ## What an engine must do
 
 1. Read `ARC_*` environment variables as Go does: prefix `ARC_`, dots to underscores (`internal/config/config.go:1437`).

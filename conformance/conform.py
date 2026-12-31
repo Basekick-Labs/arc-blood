@@ -48,12 +48,13 @@ def _rx(pattern):
 KINDS = {
     "now_s": _clock(_RFC),                          # RFC 3339, whole seconds
     "now_frac": _clock(_RFC + r"\.\d{1,9}"),        # RFC 3339, fractional
-    "now_any": _clock(_RFC + r"(\.\d{1,9})?"),      # Go drops trailing zeros
     "go_duration": _rx(r"(\d+h)?(\d+m)?\d+(\.\d+)?(ns|µs|ms|s)"),
     "number": lambda v, _: isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0,
     "token": _rx(r"[A-Za-z0-9_\-]{43}=?"),          # 32 random bytes, base64url
     "hex": _rx(r"[0-9a-f]+"),
 }
+# now_any accepts either and is recorded as the one it was, so a change of form shows.
+ANY = {"now_any": ("now_s", "now_frac")}
 # Applied to any JSON member with this name, at any depth. Query result cells
 # are positional, so a column called "time" is never touched.
 DEFAULT_RULES = {
@@ -125,10 +126,17 @@ def normalise_json(text, rules):
         kind = rule_for(path, rules)
         if not kind:
             continue
-        name, _, offset = kind.partition("+")
-        if KINDS[name](v, int(offset or 0)):
-            parts += [text[at:start], f'"<{kind}>"']
-            at = end
+        if isinstance(kind, list):                  # Go's answer depends on map order
+            if v in kind:
+                parts += [text[at:start], json.dumps(f"<one of {json.dumps(kind)}>")]
+                at = end
+            continue
+        name, plus, offset = kind.partition("+")
+        for form in ANY.get(name, (name,)):
+            if KINDS[form](v, int(offset or 0)):
+                parts += [text[at:start], f'"<{form}{plus}{offset}>"']
+                at = end
+                break
     return "".join(parts) + text[at:]
 
 
@@ -397,7 +405,7 @@ def load_cases(patterns):
                 if set(s) - STEP_KEYS:
                     sys.exit(f"{where}: unknown step keys {sorted(set(s) - STEP_KEYS)}")
                 for kind in s.get("normalise", {}).values():
-                    if kind.partition("+")[0] not in KINDS:
+                    if not isinstance(kind, list) and kind.partition("+")[0] not in {**KINDS, **ANY}:
                         sys.exit(f"{where}: unknown normaliser {kind}")
             if any(c["name"] == o["name"] for o in cases):
                 sys.exit(f"{where}: duplicate id")
@@ -506,7 +514,6 @@ def run_case(case, binary, rig, cli, strict, keep_data=None):
             result["disk"] = snapshot(Path(rig) / "data/arc", cli)
         if keep_data:
             copy_data(Path(rig) / "data", keep_data, case.get("keep_db"))
-        result["variables"] = variables
     finally:
         engine.stop()
     return result
@@ -521,13 +528,13 @@ def copy_data(src, dst, db):
         shutil.copy2(f, dst)
 
 
-def run_cross(case, binary, rig, data, variables, strict):
+def run_cross(case, binary, rig, data, strict):
     """The case's cross steps on a data directory some engine left behind."""
     shutil.copytree(data, Path(rig) / "data")
     engine = Engine(binary, rig, case.get("env", {}))
     try:
         engine.start()
-        return run_steps(engine, case["cross"], dict(variables), rig, strict)
+        return run_steps(engine, case["cross"], {"admin": ADMIN}, rig, strict)
     finally:
         engine.stop()
 
@@ -552,8 +559,45 @@ def body_diff(want, got):
     return msg
 
 
-def compare_steps(want, got, label=""):
-    diffs = []
+def load_exceptions(cases):
+    """exceptions.toml: the only place where an engine may word an error unlike Go Arc."""
+    path = HERE / "exceptions.toml"
+    out = tomllib.loads(path.read_text()).get("exception", []) if path.exists() else []
+    names = {c["name"] for c in cases}
+    for n, e in enumerate(out):
+        where = f"exceptions.toml #{n + 1}"
+        if set(e) != {"case", "go", "blood", "spec", "reason"} or not all(e.values()):
+            sys.exit(f"{where}: needs case, go, blood, spec and reason")
+        if e["case"] not in names:
+            sys.exit(f"{where}: no case {e['case']}")
+        spec = HERE.parent / e["spec"]
+        if not spec.is_file() or e["case"] not in spec.read_text():
+            sys.exit(f"{where}: {e['spec']} does not record a difference for {e['case']}")
+        e["id"] = n
+    return out
+
+
+def allow(want, exceptions):
+    """Go's body with the excepted wording, inside string members called "error" only."""
+    try:
+        spans = [(a, b) for path, a, b, v in json_spans(want) if path and path[-1] == "error" and isinstance(v, str)]
+    except (ValueError, RecursionError):
+        return want, []
+    used = []
+    for a, b in reversed(spans):
+        for e in exceptions:
+            go, blood = (json.dumps(e[k], ensure_ascii=False)[1:-1] for k in ("go", "blood"))
+            if go in want[a:b]:
+                want = want[:a] + want[a:b].replace(go, blood) + want[b:]
+                used.append(e["id"])
+                break
+    return want, used
+
+
+def compare_steps(want, got, label="", exceptions=(), used=None):
+    diffs, used = [], set() if used is None else used
+    if len(want) != len(got):
+        diffs.append(f"{label}{len(want)} steps recorded, {len(got)} run")
     for n, w in enumerate(want):
         g = got[n] if n < len(got) else {"error": "step did not run"}
         tag = f"{label}step {n + 1}"
@@ -573,14 +617,20 @@ def compare_steps(want, got, label=""):
             diffs.append(f"{tag}: status want {a['status']}, got {b['status']}: {clip(b.get('body', ''))}")
             continue
         for part in ("headers", "trailers"):
+            left, right = list(a[part]), list(b[part])      # repeated headers count
             for item in a[part]:
-                if item not in b[part]:
-                    diffs.append(f"{tag}: {part[:-1]} missing or different: {item[0]}: {item[1]}")
-            names = {k for k, _ in a[part]}
-            diffs += [f"{tag}: extra {part[:-1]} {k}: {v}" for k, v in b[part] if k not in names]
+                if item in right:
+                    left.remove(item)
+                    right.remove(item)
+            diffs += [f"{tag}: {part[:-1]} want {k}: {v}" for k, v in left]
+            diffs += [f"{tag}: {part[:-1]} got {k}: {v}" for k, v in right]
         x, y = (r.get("body", r.get("body_b64")) for r in (a, b))
         if x != y:
-            diffs.append(f"{tag}: {body_diff(x, y)}")
+            allowed, used_now = allow(x, exceptions) if "body" in a else (x, [])
+            if allowed == y:
+                used.update(used_now)
+            else:
+                diffs.append(f"{tag}: {body_diff(x, y)}")
     return diffs
 
 
@@ -617,11 +667,9 @@ def record_case(case, go, root, cli, tmp):
     if "disk" in r:
         doc["disk"] = r["disk"]
     if kept:
-        doc["variables"] = {k: v for k, v in r["variables"].items() if k != "admin"}
-        doc["cross"] = run_cross(case, go, str(rig) + "-cross", kept, r["variables"], True)
+        doc["cross"] = run_cross(case, go, str(rig) + "-cross", kept, True)
     old = json.loads(path.read_text()) if path.exists() else None
-    same = old and {k: v for k, v in old.items() if k != "variables"} == {k: v for k, v in doc.items() if k != "variables"}
-    if same and (not kept or data.is_dir()):
+    if old == doc and (not kept or data.is_dir()):
         return "unchanged"                          # keep timestamps out of the git history
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n")
@@ -635,12 +683,15 @@ def check_case(case, args, root, tmp):
     if not path.exists():
         return ["no golden answer; run record"], []
     want = json.loads(path.read_text())
+    if (want["env"], "disk" in want, "cross" in want) != (case.get("env", {}), bool(case.get("disk")), "cross" in case):
+        return ["the case changed since it was recorded; run record"], []
+    mine = [e for e in args.exceptions if e["case"] == case["name"]]
     rig = Path(tmp) / case["name"].replace("/", "-")
     kept = Path(str(rig) + "-kept") if case.get("cross") and args.go else None
     diffs, notes = [], []
     try:
         r = run_case(case, args.bin, rig, args.duckdb, False, kept)
-        diffs += compare_steps(want["steps"], r["steps"])
+        diffs += compare_steps(want["steps"], r["steps"], "", mine, args.used)
         if r["stop_error"]:
             diffs.append(f"stop: {r['stop_error']}")
         if "disk" in want:
@@ -649,13 +700,13 @@ def check_case(case, args, root, tmp):
     except (OSError, subprocess.SubprocessError) as e:
         return [clip(str(e), 700)], notes
     if case.get("cross"):
-        pairs = [("reads Go's data: ", args.bin, data, {"admin": ADMIN, **want["variables"]})]
+        pairs = [("reads Go's data: ", args.bin, data)]
         if kept:
-            pairs.append(("Go reads its data: ", args.go, kept, r["variables"]))
-        for i, (label, binary, src, variables) in enumerate(pairs):
+            pairs.append(("Go reads its data: ", args.go, kept))
+        for i, (label, binary, src) in enumerate(pairs):
             try:
-                got = run_cross(case, binary, f"{rig}-cross{i}", src, variables, False)
-                diffs += compare_steps(want["cross"], got, label)
+                got = run_cross(case, binary, f"{rig}-cross{i}", src, False)
+                diffs += compare_steps(want["cross"], got, label, () if binary == args.go else mine, args.used)
             except OSError as e:
                 diffs.append(label + clip(str(e), 700))
     return diffs, notes
@@ -683,6 +734,8 @@ def cmd_record(args, cases, root):
 
 def cmd_check(args, cases):
     results, exit_code = {}, 0
+    args.exceptions = [] if args.reference else load_exceptions(load_cases([]))
+    args.used = set()
     with tempfile.TemporaryDirectory(prefix="arc-conf-") as tmp:
         tmp = os.path.realpath(tmp)
         root = args.golden
@@ -702,6 +755,10 @@ def cmd_check(args, cases):
                 print("".join(f"           {d}\n" for d in diffs[:20]), end="")
             if notes and args.verbose:
                 print("".join(f"           note: {d}\n" for d in notes[:20]), end="")
+    for e in args.exceptions:
+        if results.get(e["case"], {}).get("verdict") in ("ok", "PROMOTE") and e["id"] not in args.used:
+            print(f"UNUSED   exceptions.toml #{e['id'] + 1} ({e['case']}): the answer is already the same; remove it")
+            exit_code = 1
     if not args.reference:
         Path(args.results).write_text(json.dumps(results, indent=1, ensure_ascii=False) + "\n")
     counts = {v: sum(r["verdict"] == v for r in results.values()) for v in ("ok", "FAIL", "PROMOTE", "todo")}

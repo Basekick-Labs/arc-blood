@@ -30,6 +30,12 @@ conform.py check --bin arc-go --go arc-go --reference        # Go Arc against it
 | `todo` | `todo` | differs: not ported yet | 0 |
 | `PROMOTE` | `todo` | same: change the mark to `pass` in the PR that ported it | 0, or 1 with `--strict` |
 
+**Unit owners change their own cases from `todo` to `pass`, in the PR that implements them.** CI runs with `--strict`, so it fails when a `pass` case differs and when a `todo` case no longer does.
+
+## Deliberate differences
+
+`exceptions.toml` is the whole list. Arc's own messages, status codes and JSON shape match exactly; only wording from Go's runtime or a third-party library may differ, only inside an `error` member, and only when the unit's spec records it and names the case. An entry that is no longer needed fails the check.
+
 ## Cases
 
 `cases/<unit>.toml`. Each case gets its own server and an empty directory, so ids and counts are exact. Steps run in order.
@@ -61,7 +67,7 @@ cross = [ { sql = "SELECT * FROM d.m" } ]   # run by one engine on the data dire
 | `db`, `headers` | `x-arc-database`; any headers |
 | `auth` | `"admin"` (default), `"none"`, or a token such as `"${tok}"` |
 | `capture` | `{ tok = "token" }`: keep a member of the JSON answer as `${tok}` |
-| `normalise` | `{ "tokens.*.last_used_at" = "now_any" }`: extra masks for this step |
+| `normalise` | `{ "tokens.*.last_used_at" = "now_any" }`: extra masks for this step. A list of exact values instead of a kind accepts any of them, for the few answers that depend on Go map order |
 | `restart` | `"term"` or `"kill"`, then start again in the same directory |
 | `status` | what the author expects. `record` refuses an answer with another status, so a case cannot silently test something else |
 

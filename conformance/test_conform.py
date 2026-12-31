@@ -4,7 +4,7 @@
 Needs no server and no DuckDB: it damages the recorded answers and checks that
 each damage is reported. Run: python3 test_conform.py
 """
-import copy, datetime, json, socket, threading, unittest
+import copy, datetime, json, re, socket, threading, unittest
 from pathlib import Path
 
 import conform as c
@@ -79,6 +79,9 @@ class Damage(unittest.TestCase):
     def test_extra_header(self):
         self.each(lambda r: r["headers"].append(["server", "x"]))
 
+    def test_repeated_header(self):
+        self.each(lambda r: r["headers"].append(list(r["headers"][0])))
+
     def test_header_value(self):
         self.each(lambda r: r["headers"][0].__setitem__(1, "other"))
 
@@ -126,16 +129,40 @@ class Damage(unittest.TestCase):
         self.assertGreater(seen, 50)
 
 
+class Exceptions(unittest.TestCase):
+    E = [{"id": 0, "case": "x", "go": "bad 'b'", "blood": "wrong \"b\""}]
+
+    def steps(self, body, status=400):
+        return [{"request": {"method": "GET", "path": "/"},
+                 "response": {"status": status, "headers": [], "trailers": [], "body": body}}]
+
+    def test_only_the_listed_words_in_an_error(self):
+        want = self.steps('{"error":"Invalid: bad \'b\'","m":"bad \'b\'"}')
+        used = set()
+        good = self.steps('{"error":"Invalid: wrong \\"b\\"","m":"bad \'b\'"}')
+        self.assertEqual(c.compare_steps(want, good, "", self.E, used), [])
+        self.assertEqual(used, {0})
+        self.assertTrue(c.compare_steps(want, good))
+        for body in ('{"error":"Other: wrong \\"b\\"","m":"bad \'b\'"}', '{"error":"Invalid: wrong \\"b\\"","m":"wrong \\"b\\""}'):
+            self.assertTrue(c.compare_steps(want, self.steps(body), "", self.E))
+        self.assertTrue(c.compare_steps(want, self.steps(good[0]["response"]["body"], 500), "", self.E))
+
+
 class Golden(unittest.TestCase):
     def test_every_case_is_recorded(self):
         want = {case["name"] for case in c.load_cases([])}
         self.assertEqual(want, {f"{p.parent.name}/{p.stem}" for p in GOLDEN})
 
     def test_no_local_paths_or_tokens(self):
-        for p in GOLDEN:
-            text = p.read_text()
-            for bad in ("/Users/", "/home/", "/private/", "/var/folders", "arc-conf-"):
-                self.assertNotIn(bad, text, p)
+        for p in (Path(__file__).parent / "golden").rglob("*"):
+            if not p.is_file():
+                continue
+            data = p.read_bytes()
+            for bad in (b"/Users/", b"/home/", b"/private/", b"/var/folders", b"/tmp/", b"arc-conf-"):
+                self.assertNotIn(bad, data, p)
+            if p.suffix == ".json":                 # request bodies in base64 are not tokens
+                text = re.sub(rb'"body_b64": "[^"]*"', b"", data)
+                self.assertIsNone(re.search(rb"(?<![\w-])[\w-]{43}=", text), p)
 
 
 class Client(unittest.TestCase):
