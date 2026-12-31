@@ -16,7 +16,7 @@ fn soon(ready: () -> bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
     false
 }
 
-enum Part { Purging, Foreign, Stubborn, Unclear, Marks, Ends }
+enum Part { Purging, Foreign, Stubborn, Unclear, Marks, Ends, Appears, Vanishes }
 
 /// Files of so few bytes that each entry closes its file.
 fn keep_house(part: Part, files: [(str, Vec<u8>)], failures: [(str, u64)]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error, std.sys.IoError } {
@@ -25,7 +25,7 @@ fn keep_house(part: Part, files: [(str, Vec<u8>)], failures: [(str, u64)]) needs
     let d = disk_with(files)?
     defer std.sync.Shared.release_mutex(move d)
     let failed: Option<Error> = .None
-    let left: u64 = 99
+    let clean = false
     provide { PowerFs(std.sync.Shared.share(d)) } {
         let log = std.sync.Shared.new(open(Config { directory: "/life0/wal", durable: true, max_file_bytes: 1 })?)
         scope {
@@ -36,16 +36,16 @@ fn keep_house(part: Part, files: [(str, Vec<u8>)], failures: [(str, u64)]) needs
                     if log.with({ l => try house(part, l, s, d, failures) }) is .Err(e) { failed = .Some(e.clone()) }
                 }
             }
-            log.with({ l => stop_cleanly(l) })
+            log.with({ l => stop_cleanly(l, true) })
             writer.join_ok()
             syncer.join_ok()
         }
-        left = log.with({ l => purge_at_end(l) })
+        clean = log.with({ l => purge_at_end(l) })
         let_go(move log)
     }
     if failed is .Some(e) { fail e.clone() }
     let kept = part is .Foreign || part is .Stubborn || part is .Unclear
-    say_if((left == 0) == kept || left != wal_names().len(), "$left files are left: ${std.text.join(wal_names(), " ")}")?
+    say_if(clean == kept || clean != wal_names().is_empty(), "clean: $clean, left: ${std.text.join(wal_names(), " ")}")?
 }
 
 fn house(part: Part, log: Log, s: std.sync.Shared<std.sync.Mutex<Store>>, d: std.sync.Shared<std.sync.Mutex<Disk>>, failures: [(str, u64)])
@@ -85,6 +85,22 @@ fn house(part: Part, log: Log, s: std.sync.Shared<std.sync.Mutex<Store>>, d: std
             s.with_mutex { mut x => x.mute = true }
             for _ in 0..5 { let _: Option<Option<Report>> = try recover_again(log, 50) }
             say_if(s.with_mutex { mut x => x.replays } != 0 || wal_names().contains(OLD_1) == false, "replayed although storage gives no answer")?
+        },
+        .Appears => {
+            let _: Option<()> = try std.sys.Fs.write("/life0/wal/$OLD_1", joined([FILE_HEADER.to_vec(), old_entry(1, [11])]))
+            for _ in 0..2 { add_rows(s) }
+            Flusher.flush_all()?
+            say_if(purge(log) != 0 || Wal.pending("db") == 0, "nobody has read the new file")?
+            let _ = recover_again(log, 50)?
+            let _ = purge(log)
+            say_if(!s.with_mutex { mut x => x.stored.contains(11) } || wal_names().len() != 1, "not replayed, or not purged: ${std.text.join(wal_names(), " ")}")?
+        },
+        .Vanishes => {
+            add_rows(s)
+            let _: Option<()> = try std.sys.Fs.remove("/life0/wal/${wal_names()[0]}")
+            Flusher.flush_all()?
+            let _ = purge(log)
+            say_if(can_purge(log), "a file that is gone is looked for again and again")?
         },
         .Marks => {
             add_rows(s)
@@ -159,11 +175,96 @@ test "a checkpoint that found no place is written at a clean end" {
         scope {
             let writer = fork { run_writer(log) }
             let syncer = fork { run_syncer(log) }
-            stop_cleanly(log)
+            stop_cleanly(log, true)
             writer.join_ok()
             syncer.join_ok()
         }
         assert log.state.with({ mut s => unmarked(s.ledger).len() }) == 0 && pending_rows(log, "db") == 0
-        assert purge_at_end(log) == 0
+        assert purge_at_end(log)
+    }
+}
+
+/// One start with an old file whose row the buffer still holds when the log ends.
+fn start_and_end(s: std.sync.Shared<std.sync.Mutex<Store>>, barrier_fails: bool, settled: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error, std.sys.IoError } {
+    let log = std.sync.Shared.new(open(Config { directory: "/life0/wal", durable: true })?)
+    let failed: Option<Error> = .None
+    scope {
+        let writer = fork { log.with({ l => run_writer(l) }) }
+        let syncer = fork { log.with({ l => run_syncer(l) }) }
+        provide { Wal.Local(std.sync.Shared.share(log)), Replay.Rows(std.sync.Shared.share(s)) } {
+            provide { Flusher.Rows(std.sync.Shared.share(s)) } {
+                if barrier_fails { s.with_mutex { mut x => x.refusing = 1 } }
+                let r: Result<Report, Error> = log.with({ l => try recover_at_start(l, 50) })
+                if r.is_err() != barrier_fails { failed = .Some(Error { kind: .Other, text: "unexpected end of the pass" }) }
+                // The end of the buffer.
+                if (try Flusher.flush_all()) is .Err(e) { failed = .Some(e.clone()) }
+            }
+        }
+        log.with({ l => stop_cleanly(l, settled) })
+        writer.join_ok()
+        syncer.join_ok()
+    }
+    let clean = log.with({ l => purge_at_end(l) })
+    let_go(move log)
+    if failed is .Some(e) { fail e.clone() }
+    clean
+}
+
+test "rows of a pass that failed are stored once when the buffer stores them at the end" {
+    for settled in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+            let s = new_store(5)
+            defer std.sync.Shared.release_mutex(move s)
+            let d = disk_with([(OLD_1.clone(), old_entry(1, [11]))])?
+            defer std.sync.Shared.release_mutex(move d)
+            // The old file stays, because only a pass deletes it.
+            assert !start_and_end(s, true, settled)?
+            assert start_and_end(s, false, true)?
+            // Nobody said that the rows are stored, so they come again.
+            assert stored_ids(s) == if settled { [11] } else { [11, 11] }
+        }
+    }
+}
+
+test "the checkpoints for an old file are kept while it is there, also when its name comes last" {
+    for name in [OLD_1.clone(), "zzz.wal"] {
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+            let s = new_store(7)
+            defer std.sync.Shared.release_mutex(move s)
+            let bad = payload_of([12])
+            bad.push(0)
+            let file = joined([old_entry(1, [11]), encode_entry(1, encode_data(9, 2, "db", bad))])
+            let first: Vec<Act> = [.Start, .Again]
+            let _ = lives_from(disk_with([(name.clone(), file)])?, s, [first, [Act.Start]], false, 1)?
+            assert counts_of(s).lookup(11) == .Some(1)
+        }
+    }
+}
+
+test "a file that appears while the server runs is replayed, and one that disappears is forgotten" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } { keep_house(.Appears, [], [])? }
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } { keep_house(.Vanishes, [], [])? }
+}
+
+test "marks behind a chunk that timed out are due" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let log = open(Config { directory: "/life0/wal", durable: true, mark_wait_ns: 20_000_000 })?
+        defer release(move log)
+        let all: Vec<Token> = []
+        for i in 0..MAX_MARKS + 1 { all.push(.Entry { instance: log.instance, seq: 1000 + i }) }
+        log.state.with({ mut s => { for t in all { open_account(mut s.ledger, t, "db", .Some(1)) } } })
+        assert (try mark(log, all)) is .Err(e) && e.kind == .Io
+        assert log.state.with({ mut s => s.marks_due })
+    }
+}
+
+test "the last file stays while the writer runs" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let log = open(Config { directory: "/life0/wal", durable: true })?
+        defer release(move log)
+        assert !purge_at_end(log) && wal_names().len() == 1
+        stop(log)
+        run_writer(log)
+        assert purge_at_end(log) && wal_names().is_empty()
     }
 }
