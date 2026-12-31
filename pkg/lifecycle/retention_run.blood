@@ -221,7 +221,12 @@ priv fn age_out(database: str, measurement: str, cutoff_us: i64, dry_run: bool, 
     let prefix = "$database/$measurement/"
     let Found { old, seen, moved } = old_files(prefix, cutoff_us, dry_run, stop, mut done)?
     if dry_run {
-        for (_, rows) in old { done.rows += rows; done.files += 1 }
+        for (key, rows) in old { if !moved.contains(lock_prefix(key, prefix)) { done.rows += rows; done.files += 1 } }
+        let skipped = done.skipped
+        for day in moved {
+            for (_, rows) in old_files(day, cutoff_us, true, stop, mut done)?.old { done.rows += rows; done.files += 1 }
+        }
+        done.skipped = skipped
         return
     }
     let at: u64 = 0
@@ -229,15 +234,14 @@ priv fn age_out(database: str, measurement: str, cutoff_us: i64, dry_run: bool, 
         let day = lock_prefix(old[at].0, prefix)
         let end = at
         while end < old.len() && lock_prefix(old[end].0, prefix) == day { end += 1 }
-        match delete_day(day, prefix, old[at..end], seen, stop, mut done)? {
+        // Such a day is looked at again below, with all of its files.
+        if !moved.contains(day) { match delete_day(day, prefix, old[at..end], seen, stop, mut done)? {
             .Done => {}
             .InUse => leave_day(day, measurement, mut done),
             .Moved => moved.push(day.clone()),
-        }
+        } }
         at = end
     }
-    moved.sort()
-    moved.dedup()
     for day in moved { if !age_out_again(day, prefix, cutoff_us, stop, mut done)? { leave_day(day, measurement, mut done) } }
 }
 
@@ -247,24 +251,17 @@ priv fn leave_day(day: str, measurement: str, mut done: Progress) needs { std.Lo
 }
 
 /// A compaction has merged files of this day since they were listed, so their rows are in a file that
-/// the run does not know. False when the day does not come to rest, or is in use.
+/// the run does not know. This look is under the lock, where no compaction can do that again. False when the day is in use.
 priv fn age_out_again(day: str, measurement: str, cutoff_us: i64, stop: || -> bool from {}, mut done: Progress) -> bool
     needs { Store, FileAges, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
 {
+    let .Some(hold) = lock_day(day, stop, mut done)? else { return false }
+    defer compaction.FileLocks.release(move hold)
     // The first look has counted those already.
     let skipped = done.skipped
-    for _ in 0..3 {
-        let Found { old, seen, moved } = old_files(day, cutoff_us, false, stop, mut done)?
-        done.skipped = skipped
-        if old.is_empty() && moved.is_empty() { return true }
-        if old.is_empty() { continue }
-        match delete_day(day, measurement, old[0..old.len()], seen, stop, mut done)? {
-            .Done => if moved.is_empty() { return true },
-            .InUse => return false,
-            .Moved => {}
-        }
-    }
-    false
+    let Found { old, seen, .. } = old_files(day, cutoff_us, false, stop, mut done)?
+    done.skipped = skipped
+    old.is_empty() || !(delete_locked(day, measurement, old[0..old.len()], seen, stop, mut done)? is .InUse)
 }
 
 priv enum DayEnd {
@@ -315,6 +312,13 @@ priv fn delete_day(day: str, measurement: str, old: [(str, i64)], seen: std.Set<
     if stop() { fail interrupted() }
     let .Some(hold) = lock_day(day, stop, mut done)? else { return .InUse }
     defer compaction.FileLocks.release(move hold)
+    delete_locked(day, measurement, old, seen, stop, mut done)?
+}
+
+/// The same for a caller that holds the lock.
+priv fn delete_locked(day: str, measurement: str, old: [(str, i64)], seen: std.Set<str>, stop: || -> bool from {}, mut done: Progress) -> DayEnd
+    needs { Store, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
+{
     // After a crash these can hold the same rows twice, and recovery decides which of them stay.
     let unfinished = compaction.unfinished_files(day) catch { e => {
         std.Log.warn("An unfinished compaction cannot be read", [.Str("prefix", day), .Str("error", e.text)])
@@ -398,9 +402,16 @@ priv struct Found {
 }
 
 priv fn old_files(prefix: str, cutoff_us: i64, dry_run: bool, stop: || -> bool from {}, mut done: Progress) -> Found
-    needs { Store, FileAges, std.Log } fails { RetentionStopped }
+    needs { Store, FileAges, compaction.OpenJobs, std.Log } fails { RetentionStopped }
 {
-    let keys = Store.list(prefix, NO_DEADLINE) catch { e => fail RetentionStopped { status: 500, text: "failed to list files: ${full(e)}" } }
+    let keys: Vec<str> = []
+    loop {
+        let view = compaction.OpenJobs.view(prefix)
+        keys = Store.list(prefix, NO_DEADLINE) catch { e => fail RetentionStopped { status: 500, text: "failed to list files: ${full(e)}" } }
+        // A job that ends during the listing could be in it with neither its old files nor its new one.
+        if compaction.OpenJobs.view(prefix) == view { break }
+        if stop() { fail interrupted() }
+    }
     keys.sort()
     let old: Vec<(str, i64)> = []
     let seen = std.Set.new()
@@ -417,7 +428,10 @@ priv fn old_files(prefix: str, cutoff_us: i64, dry_run: bool, stop: || -> bool f
             .Err(.Unreadable { text }) => {
                 let still = Store.exists(key, NO_DEADLINE) ?? true
                 if still { std.Log.warn("Failed to read file metadata", [.Str("file", key), .Str("error", text)]) }
-                else { moved.push(lock_prefix(key, measurement_of(key))) }
+                else {
+                    let day = lock_prefix(key, measurement_of(key))
+                    if !moved.contains(day) { moved.push(day) }
+                }
             }
             .Ok(age) => {
                 if age.rows > 0 && age.newest_us >= cutoff_us { continue }
