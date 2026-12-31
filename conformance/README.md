@@ -48,8 +48,8 @@ id = "example"
 status = "todo"                     # or "pass"
 about = "what it shows"
 env = { ARC_DELETE_ENABLED = "true" }
-disk = true                         # also compare every file under data/arc after the server stops
-keep_db = true                      # cross steps start with the SQLite file too
+disk = false                        # do not compare data/arc (default true); say why in a comment
+db = ["api_tokens"]                 # compare these arc.db tables; cross steps then start with the file
 step = [
   { db = "d", lp = "m v=1 1700000000000000000", status = 204 },
   { flush = true },
