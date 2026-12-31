@@ -27,7 +27,8 @@ With S3=1 the files are in SeaweedFS (scripts/fetch-seaweedfs.sh), behind a prox
 after the store has done what was asked, and one request in twenty before. The rules are the same.
 
 With COMPACT=1 compaction runs all the time while the clients write, and is killed with the server: in
-every second life while a job is open. Meanwhile a client counts: every query has to succeed, and none may see a row
+every second life while a job is open. Meanwhile a client counts: every query has to succeed, except when the store
+lost its answers, and none may see a row
 twice, or fewer rows than the one before. At the end everything is compacted once more, and the rules for the rows are
 the same. No compaction may drop a row that repeats, because that would hide one that recovery stored twice.
 """
@@ -47,7 +48,6 @@ LAST_MOMENT = 1.0
 PART_MOMENT = 0.25
 if FULL: assert shutil.disk_usage(tempfile.gettempdir()).total < 1 << 30, 'FULL=1 fills the file system of TMPDIR: use a small one'
 assert not (FULL and (S3 or COMPACT)), 'FULL=1 goes with nothing else'
-assert not (S3 and COMPACT), 'the server does not compact files on S3 yet'
 rnd = random.Random(SEED)
 now, live, lost = {}, None, []
 
@@ -115,6 +115,7 @@ def keys(d):
     return [k.removeprefix(prefix) for k in bucket.list() if k.startswith(prefix)]
 
 def open_jobs(d):
+    if S3: return [k for k in keys(d) if k.startswith('_compaction_state/') and k.endswith('.json')]
     # Not all keys: a job can be over before they are read.
     return [f for _, _, files in os.walk(d + '/data/_compaction_state') for f in files if f.endswith('.json')]
 
@@ -197,6 +198,8 @@ def write(port, conn, life, seed, log, begun):
             refused[a.status, text[:90]] += 1
             if a.status == 503: no.add(parts[0][1][0])
             time.sleep(0.01)
+        # The store lost the answers to all tries of an upload. The rows may be there.
+        elif S3 and a.status == 500 and any(x in text for x in PARTWAY): refused[a.status, text[:90]] += 1
         elif a.status != 503: entry.append((a.status, text)); return
         time.sleep(r.choice([0, 0, 0.002]))
 
@@ -226,6 +229,8 @@ def count(port, end, stopping, wrong):
             if stopping.is_set() and status != 200: return
             # A measurement without a file yet.
             if status == 200 and not a.get('data') and not a.get('error') and m not in before: reads['no table'] += 1; continue
+            # The store lost the answers to all tries of a read. A file that is not there is another error.
+            if S3 and status == 503 and 'Server returned nothing' in str(a.get('error')): reads['no answer from the store'] += 1; continue
             if status != 200 or not a.get('data'): wrong.append(('a query failed', m, status, str(a)[:300])); return
             n, ids = a['data'][0]; reads['ok'] += 1
             if n != ids or n < before.get(m, 0): wrong.append(('a query saw rows twice or lost some', m, n, ids, 'before', before.get(m)))

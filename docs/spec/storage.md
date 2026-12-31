@@ -221,7 +221,7 @@ GCS also refuses negative offsets.
 
 ## 8. Health, metrics and the unused circuit breaker
 
-`/health` has, in `storage.<tier>`: `last_write` (`ok` or `failed`), `consecutive_write_failures`, `last_write_ok_at`, `last_write_failed_at` (`internal/api/server.go:535`). They are absent until a write is recorded. A cancelled write, or one whose source body failed, is not counted. In the port `WriteOutcomes` keeps them. The tier also has `backend`, `credentials` and `state`; these are `local`, `none` and `ok` for the local store. The write of the startup check counts, writes of compaction jobs do not: they run in a process of their own. Failed writes never change `status` or an answer of `/ready`.
+`/health` has, in `storage.<tier>`: `last_write` (`ok` or `failed`), `consecutive_write_failures`, `last_write_ok_at`, `last_write_failed_at` (`internal/api/server.go:535`). They are absent until a write is recorded. A cancelled write, or one whose source body failed, is not counted. In the port `WriteOutcomes` keeps them. The tier also has `backend`, `credentials` and `state`; these are `local`, `none` and `ok` for the local store. The write of the startup check counts, writes of compaction jobs do not on a local disk, where they run in a process of their own. On S3 the server uploads for them, so they count. Failed writes never change `status` or an answer of `/ready`.
 
 Metrics: `arc_storage_writes_total`, `arc_storage_write_bytes_total`, `arc_storage_reads_total`, `arc_storage_read_bytes_total`, `arc_storage_errors_total`, `arc_storage_write_consecutive_failures{tier}`. In the port the layer `Storage.Watched` counts for every store below it, so that no backend counts by itself.
 
@@ -248,10 +248,11 @@ Metrics: `arc_storage_writes_total`, `arc_storage_write_bytes_total`, `arc_stora
 
 ## 9a. The server with its data on S3
 
-`storage.backend = "s3"` (or `"minio"`). The write-ahead log, the SQLite database and the locks of compaction stay on the local disk.
+`storage.backend = "s3"` (or `"minio"`). The write-ahead log, the SQLite database, and the locks and copies of compaction stay on the local disk.
 
 - **One server for each bucket and prefix.** Two servers that use the same one are not supported: nothing keeps them apart, and each would delete, replay or finish what the other is working on.
-- **Not on S3 yet**: compaction, deleting rows, and backups. With `backup.enabled` the start warns, `backup.local_path` is not touched, and the routes of backups are not there. With `compaction.enabled` the start warns, there are no jobs, and the routes of compaction are not there. A delete with `dry_run` works; a real one is refused with 501. The server leaves out of queries what an unfinished job of Go Arc would have them count twice, and changes nothing. Retention does not delete from a day that such a job is about.
+- **Compaction** works as on a local disk; what differs is in section 5.2 of `compaction.md`. Each job copies its files to `compaction.temp_directory`, which needs room for the old files and the new one, for as many jobs as `compaction.max_concurrent`. A job looks for that room before it begins, but not at what the others still need; one that finds too little fails and is tried in a later cycle. Jobs that an earlier server left unfinished, Go Arc too, are ended after the start.
+- **Not on S3 yet**: deleting rows, and backups. With `backup.enabled` the start warns, `backup.local_path` is not touched, and the routes of backups are not there. A delete with `dry_run` works; a real one is refused with 501.
 - **At the start** the server writes and reads a small object (`storage.startup_write_check`), and begins an upload and ends it, always. It does not start when one of these fails, when the certificate is not trusted, or when the bucket cannot be reached: later it would acknowledge rows that it cannot store. When the object of the check cannot be deleted, it only warns. Go does not try uploads **[diff]**.
 - **Rights** that the keys need: `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket`, `s3:ListBucketMultipartUploads` and `s3:AbortMultipartUpload`. Only SeaweedFS was tried, from 4.52 on; AWS and MinIO were not.
 - **Keys** come from `s3_access_key` and `s3_secret_key`, else from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. They are never mixed: one key without the other stops the start, and a token from the environment is not used with keys from the settings. Fixed keys that expire are not renewed: from then on flushes and queries fail with the store's answer, and rows stay in the log until a start with new keys. Without fixed keys they come from a source of the environment (section 4):
@@ -303,7 +304,7 @@ SeaweedFS traps for tests **[run]**: with the default volume count it answers 50
 2. The service and the local layer: write, streamed write, read, size, exists, listings, delete, batch delete, name spelling, directory cache and races. **Slices 1 and 2 are done.**
 3. Startup write check, write health, metrics. **Done**, also in the server. Go Arc checks the destination of its backups too when it starts, which adds a write and a read to the metrics; here that comes with the backup unit.
 4. Local: if absent, resume and the other staging calls, move. (`adopt`, `remove_dir`, `sync`, `list_staged`, `delete_staged` and `list_unusable` are done.)
-5. S3, in small steps: signing and addresses (`pkg/arc_s3`, **done**); client, errors, retries, single put, reads, listings, deletes and multipart (**done**); the layer in `pkg/arc_s3`; private CA; DuckDB; the server (**done**). Open: roles of machines and pods, compaction on S3.
+5. S3, in small steps: signing and addresses (`pkg/arc_s3`, **done**); client, errors, retries, single put, reads, listings, deletes and multipart (**done**); the layer in `pkg/arc_s3`; private CA; DuckDB; the server (**done**). Open: roles of machines and pods, row deletes on S3.
 6. S3: server-side copy, if absent.
 7. Azure: shared key and SAS first, then connection string, then managed identity.
 8. GCS: metadata-server credentials. A key file fails at startup (section 10).
