@@ -226,7 +226,8 @@ priv struct Pending {
 /// One import, from [[Buffer.open_import]] to [[Buffer.finish_import]], which must follow on every path.
 pub linear struct Import { priv id: u64, priv database: str }
 
-/// For a fake [[Buffer]] in a test: a live one does not know it.
+/// Only for a fake [[Buffer]] in a test: a live one does not know it, and one from a live buffer has to go
+/// to [[Buffer.finish_import]].
 pub fn Import.for_test(database: str) -> Import { Import { id: 0, database: database.clone() } }
 pub fn Import.end_for_test(move i: Import) { let Import { .. } = move i }
 
@@ -649,8 +650,9 @@ pub shareable service Buffer {
     /// Call it between batches: waits until all imports together hold no more than they may. Fails when
     /// that takes too long, or when rows of this import were lost.
     fn pace(i: Import, budget_ns: u64) fails { FlushError };
-    /// Hands what the import wrote to the workers. Rows that the log has are safe then; for others it
-    /// waits, and fails when they are not stored. A failed flush of other writers does not count.
+    /// Hands what the import wrote to the workers. It does not wait for rows that the log took: with
+    /// `wal.ack_mode` `queued` that means, as for any write, that they are on their way to its file. For
+    /// others it waits, and fails when they are not stored. A failed flush of other writers does not count.
     fn finish_import(move i: Import, budget_ns: u64) fails { FlushError };
     /// The size of all rows that are not stored yet.
     fn buffered_bytes() -> u64;
@@ -680,7 +682,7 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
 
     fn enter(database: str) fails { WriteError } {
         let db = fold_name(database)
-        if is_full(state, o.max_bytes) { fail .Full }
+        if is_full(state, o.max_bytes, true) { fail .Full }
         if !state.with_mutex({ mut s => s.enter(db) }) { fail .Sealed }
     }
 
@@ -721,9 +723,11 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
     fn open_import(database: str, allowance: u64) -> Import fails { WriteError } {
         let db = fold_name(database)
         if state.with_mutex({ mut s => s.phase != .Open }) { fail .Closing }
-        if is_full(state, import_ceiling(o.max_bytes)) { fail .Full }
+        if is_full(state, import_ceiling(o.max_bytes), false) { fail .Full }
         let id: Option<u64> = state.with_mutex { mut s => if s.enter(db) { .Some(s.start_import(allowance)) } else { .None } }
         let .Some(id) = id else { fail .Sealed }
+        // Its share raises the limit of those that wait.
+        announce(state.with_mutex { mut s => s.next_change() })
         Import { id, database: database.clone() }
     }
 
@@ -741,8 +745,7 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         let why = end_import(state, l, wake, id, database, std.u64.saturating_add(std.sync.wait_clock_ns(), budget_ns))
         let db = fold_name(database)
         announce(state.with_mutex { mut s =>
-            let _ = s.imports.remove(id)
-            let _ = s.leave(db)
+            if s.imports.remove(id).is_some() { let _ = s.leave(db) }
             s.next_change()
         })
         if !why.is_empty() { fail FlushError { message: move why } }
@@ -881,13 +884,14 @@ priv fn check_batch(database: str, measurement: str, batch: Batch) needs { Flush
 priv fn buffer_rows(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, wake: std.sync.Channel<()>, database: str, measurement: str, move batch: Batch, move runs: Vec<Run>, import: Option<u64>) -> Option<WriteError>
     needs { std.sys.Clock } {
     let signature = batch.signature()
+    let bytes = batch.bytes()
     let key = "$database/$measurement"
     // Short: a request that waits here holds up the end of a stopping server.
     let deadline = std.sync.wait_clock_ns() + std.num.min(l.file_ns.to_u64(), 5_000_000_000)
     let hold: Option<Batch> = .Some(move batch)
     loop {
         let now = std.sys.Clock.now()
-        let step = state.with_mutex { mut s => s.accept(l, key, signature, mut hold, mut runs, import, now) }
+        let step = state.with_mutex { mut s => s.accept(l, key, signature, bytes, mut hold, mut runs, import, now) }
         match move step {
             .Taken { wakes } => {
                 if wakes { let _ = wake.try_send(()) }
@@ -1023,7 +1027,7 @@ priv fn State.refusal(s: State, database: str) -> Option<WriteError> {
 /// Puts the batch into its buffer. A buffer with other columns goes to the queue first, in the
 /// same step, so no other writer can get in between. It may go beyond the queue's limit once for
 /// each key: only writes that keep changing the columns of one measurement ever wait.
-priv fn State.accept(mut s: State, l: Limits, key: str, signature: str, mut hold: Option<Batch>, mut runs: Vec<Run>, import: Option<u64>, now: u64) -> Accepted {
+priv fn State.accept(mut s: State, l: Limits, key: str, signature: str, bytes: u64, mut hold: Option<Batch>, mut runs: Vec<Run>, import: Option<u64>, now: u64) -> Accepted {
     match s.refusal(names_of(key).0) { .None => {}, .Some(.Sealed) => return .Sealed, .Some(_) => return .Closing }
     let wakes = false
     let other = if s.buffers.get_view_str(key) is .Some(b) { b.signature != signature } else { false }
@@ -1036,7 +1040,6 @@ priv fn State.accept(mut s: State, l: Limits, key: str, signature: str, mut hold
     }
     let .Some(batch) = std.mem.take(mut hold) else { return .Taken { wakes } }
     let rows = batch.rows()
-    let bytes = batch.bytes()
     if !s.buffers.contains_str(key) {
         s.next_id += 1
         s.buffers.insert(key.clone(), Buf { id: s.next_id, batches: [], runs: [], rows: 0, bytes: 0, owners: [], signature: signature.clone(), since: now })
@@ -1157,15 +1160,16 @@ priv fn State.end_close(mut s: State) -> Vec<Task> {
 /// How often refused requests are reported.
 const FULL_LOG_NS: u64 = 30_000_000_000
 
-/// Whether so much is held that a request has to be refused. `limit` 0 is none.
-priv fn is_full(state: std.sync.Shared<std.sync.Mutex<State>>, limit: u64) -> bool needs { std.sys.Clock, std.Log } {
+/// Whether so much is held that a request has to be refused. `limit` 0 is none. An import is refused
+/// earlier than others, and its caller reports that.
+priv fn is_full(state: std.sync.Shared<std.sync.Mutex<State>>, limit: u64, report: bool) -> bool needs { std.sys.Clock, std.Log } {
     if limit == 0 { return false }
     let now = std.sys.Clock.now()
     let (full, held, tell) = state.with_mutex { mut s =>
         let held = s.stats.held_bytes
         if held < limit { (false, held, false) } else {
             s.stats.refused_full += 1
-            let quiet = s.full_told is .Some(at) && now - std.num.min(now, at) < FULL_LOG_NS
+            let quiet = !report || s.full_told is .Some(at) && now - std.num.min(now, at) < FULL_LOG_NS
             if !quiet { s.full_told = .Some(now) }
             (true, held, !quiet)
         }
@@ -1199,24 +1203,33 @@ priv fn State.own_buffers(s: State, id: u64, database: str) -> FlushScope {
     .Measurements(database.clone(), move names)
 }
 
-/// Waits until the import may write again. Why it must end, or "". An import belongs to one task, so it
-/// writes nothing meanwhile, and one flush at the beginning is enough.
+/// How often an import that waits hands over its measurements again: others write to them too.
+const PUSH_AGAIN_NS: u64 = 1_000_000_000
+
+/// Waits until the import may write again. Why it must end, or "".
 priv fn hold_back(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, wake: std.sync.Channel<()>, id: u64, database: str, ceiling: u64, end: u64) -> str {
-    let pushed = false
+    // Rows below the size of a full buffer would otherwise wait for their age.
+    let which: Option<FlushScope> = .Some(.Database(database.clone()))
+    let again: u64 = 0
     loop {
         let tasks: u64 = 0
         let (why, flag): (str, Option<std.sync.Shared<std.sync.WaitFlag>>) = state.with_mutex { mut s =>
             let (why, go) = s.import_step(id, ceiling)
             if go || !why.is_empty() { (why, .None) } else {
-                // Rows below the size of a full buffer would otherwise wait for their age.
-                if !pushed { tasks = s.push_out(.Database(database.clone())); pushed = true }
+                if std.mem.take(mut which) is .Some(w) { tasks = s.push_out(w) }
                 (why, .Some(s.changed.share()))
             }
         }
         let .Some(flag) = move flag else { return why }
         for _ in 0..std.num.min(tasks, l.workers) { let _ = wake.try_send(()) }
-        if wait_flag(move flag, end) { continue }
-        return if std.sync.wait_clock_ns() < end { "the request ended" } else { "buffered rows stayed above the limit for the whole wait: flushes are not keeping up" }
+        let now = std.sync.wait_clock_ns()
+        if again <= now { again = now + PUSH_AGAIN_NS }
+        let until = std.num.min(end, again)
+        if wait_flag(move flag, until) { continue }
+        now = std.sync.wait_clock_ns()
+        if now < until { return "the request ended" }
+        if now >= end { return "buffered rows stayed above the limit for the whole wait: flushes are not keeping up" }
+        which = .Some(state.with_mutex { mut s => s.own_buffers(id, database) })
     }
 }
 
