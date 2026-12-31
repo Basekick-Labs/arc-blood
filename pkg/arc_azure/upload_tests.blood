@@ -1,0 +1,188 @@
+namespace arc_azure
+
+priv const MARK: str = "0123456789abcdef0123456789abcdef"
+priv const ID: (str, str) = ("x-ms-request-id", "R")
+
+priv fn access() -> Access fails { BadSettings } { find(Settings { container: "box", account_name: "acct", account_key: "S0VZQ0FOQVJZ", endpoint: "http://azure.local/acct" })? }
+
+/// An answer of Azure without a body.
+priv fn ok(status: u16, etag: str = "", more: Vec<(str, str)> = []) -> store_http.Does {
+    let headers: Vec<(str, str)> = [ID.clone()]
+    if !etag.is_empty() { headers.push(("etag", etag.clone())) }
+    for (k, v) in more { headers.push((k.clone(), v.clone())) }
+    if status == 200 { headers.push(("content-length", "0")) }
+    store_http.Does.Says { status, headers, body: "" }
+}
+
+/// As for HEAD too.
+priv fn no(status: u16, code: str) -> store_http.Does { store_http.Does.Says { status, headers: [ID.clone(), ("x-ms-error-code", code.clone())], body: "<Error><Code>$code</Code><Message>m</Message></Error>" } }
+
+priv fn lost() -> store_http.Does { store_http.Does.Breaks { kind: .Transport { detail: "reset" } } }
+
+/// Nothing at the key: the look, and the list of its blocks.
+priv fn nothing() -> store_http.Does { no(404, "BlobNotFound") }
+
+/// The object with this mark and size.
+priv fn stored_at(etag: str, mark: str, size: u64 = 5) -> store_http.Does {
+    store_http.Does.Says { status: 200, headers: [ID.clone(), ("etag", etag.clone()), ("x-ms-meta-arcupload", mark.clone()), ("content-length", "$size"), ("x-ms-blob-type", "BlockBlob"), ("content-type", "text/plain"), ("x-ms-access-tier", "Hot"), ("x-ms-access-tier-inferred", "true")], body: "" }
+}
+
+priv fn block(id: str) -> str { if id.is_empty() { "" } else { "<Block><Name>$id</Name><Size>5</Size></Block>" } }
+
+priv fn list(committed: str, open: str) -> store_http.Does {
+    store_http.Does.Says { status: 200, headers: [ID.clone()], body: "<BlockList><CommittedBlocks>${block(committed)}</CommittedBlocks><UncommittedBlocks>${block(open)}</UncommittedBlocks></BlockList>" }
+}
+
+priv fn outcome(f: store_http.Failure) -> str { "${f.what} ${f.code}${if f.unsure { " unsure" } else { "" }}".replace("What.", "") }
+
+/// What was asked, for example `head put:block put:blocklist=new delete=v1`.
+priv fn asked(s: std.sync.Shared<std.sync.Mutex<store_http.Script>>) -> str {
+    let out = ""
+    let seen = s.with_mutex { x => x.seen.clone() }
+    for r in seen {
+        let what = if r.url.contains("comp=blocklist") { ":blocklist" } else if r.url.contains("comp=block") { ":block" } else { "" }
+        let on = if r.headers.get("if-none-match") is .Some(_) { "=new" } else if r.headers.get("if-match") is .Some(v) { "=$v" } else { "" }
+        if !out.is_empty() { out.push(" ") }
+        out.push("${"${r.method}".replace("Method.", "").lower()}$what$on")
+    }
+    out
+}
+
+priv fn sent_in(r: http.ClientRequest) -> Vec<u8> { match r.body { .Bytes { data } => data.clone(), _ => [] } }
+
+/// Begins an upload, sends one block and completes it.
+priv fn whole(next: Vec<store_http.Does>, alone: bool = true) -> str fails { BadSettings } {
+    let s = store_http.script(next)
+    defer std.sync.Shared.release_mutex(move s)
+    let a = access()?
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, store_http.Scripted(s) } {
+        let u = begin(a, "k", "text/plain", MARK) catch { f => return "begin: ${outcome(f)}" }
+        if (try u.push(a, std.bytes.of_str("hello"))) is .Err(f) { return "push: ${outcome(f)}: ${asked(s)}" }
+        let end = match move (try u.complete(a, alone)) { .Ok(_) => "stored", .Err(f) => outcome(f) }
+        "$end: ${asked(s)}"
+    }
+}
+
+test "an upload" {
+    assert whole([nothing(), ok(201), ok(201, "v1")])? == "stored: head put:block put:blocklist=new"
+    // It replaces only what was there when it began. A void counts as nothing, and is replaced as well.
+    assert whole([stored_at("v0", "other"), ok(201), ok(201, "v1")])? == "stored: head put:block put:blocklist=v0"
+    assert whole([ok(200, "x", [("x-ms-meta-arcvoid", "1")]), ok(201), ok(201, "v1")])? == "stored: head put:block put:blocklist=x"
+    assert whole([no(404, "ContainerNotFound")])? == "begin: Refused ContainerNotFound"
+    // A block that is lost changes nothing that anybody can see.
+    assert whole([nothing(), lost(), lost(), lost()])? == "push: NoAnswer : head put:block put:block put:block"
+    // A page of something in between is no acknowledgement.
+    assert whole([nothing(), store_http.Does.Says { status: 201, headers: [], body: "" }])? == "push: BadAnswer : head put:block"
+    assert whole([nothing(), ok(201), no(403, "AuthorizationFailure")])? == "Refused AuthorizationFailure: head put:block put:blocklist=new"
+}
+
+test "every try of a block has its own id" {
+    let s = store_http.script([nothing(), lost(), ok(201), ok(201), ok(201, "v1")])
+    defer std.sync.Shared.release_mutex(move s)
+    let a = access()?
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, store_http.Scripted(s) } {
+        let u = begin(a, "k", "text/plain", MARK)?
+        u.push(a, std.bytes.of_str("hello"))?
+        u.push(a, std.bytes.of_str("again"))?
+        u.complete(a, true)?
+        let ids = [block_id(MARK, 0, 0), block_id(MARK, 0, 1), block_id(MARK, 1, 0)]
+        assert ids[0] != ids[1] && ids[1] != ids[2] && ids[0].len() == ids[2].len() && ids[0].len() == block_id(MARK, MAX_BLOCKS, 2).len()
+        for i in 0u64..3 {
+            let encoded = ""
+            std.enc.push_percent(mut encoded, ids[i], .Component)
+            assert s.with_mutex { x => x.seen[i + 1].url.contains("blockid=$encoded") }
+        }
+        // Only what the store has acknowledged is in the list.
+        let sent = s.with_mutex { x => std.text.from_utf8_lossy(sent_in(x.seen[4])) }
+        assert sent == "<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList><Uncommitted>${ids[1]}</Uncommitted><Uncommitted>${ids[2]}</Uncommitted></BlockList>"
+        assert (try begin(a, "k", "text/plain", "short")) is .Err(_)
+    }
+}
+
+/// The last request of an upload without an answer, and then the rest.
+priv fn unanswered(rest: Vec<store_http.Does>, alone: bool = true) -> str fails { BadSettings } {
+    let all: Vec<store_http.Does> = [nothing(), ok(201), lost(), lost(), lost()]
+    for x in rest { all.push(x.clone()) }
+    let text = whole(all, alone)?
+    text.replace("head put:block put:blocklist=new put:blocklist=new put:blocklist=new ", "")
+}
+
+test "an upload without a clear answer" {
+    let kept: Vec<store_http.Does> = [stored_at("v1", MARK), list("QQ==", ""), ok(201, "v2"), stored_at("v2", MARK)]
+    assert unanswered(kept)? == "stored: head get:blocklist put:blocklist=v1 head"
+    // Nothing is there. A fence is made and taken away, and only then it is certain.
+    let none: Vec<store_http.Does> = [nothing(), nothing(), ok(201), ok(201, "x"), ok(202), nothing()]
+    assert unanswered(none)? == "NoAnswer : head get:blocklist put:block put:blocklist=new delete=x head"
+    assert unanswered(none, false)? == "NoAnswer  unsure: head get:blocklist put:block put:blocklist=new delete=x head"
+    assert unanswered([no(403, "AuthorizationFailure")])? == "NoAnswer  unsure: head"
+    assert unanswered([nothing(), nothing(), ok(201), ok(201, "x"), ok(202), no(403, "AuthorizationFailure")])? == "NoAnswer  unsure: head get:blocklist put:block put:blocklist=new delete=x head"
+    // The first try was stored, and the second one is refused.
+    assert whole([nothing(), ok(201), lost(), no(409, "BlobAlreadyExists"), stored_at("v1", MARK), list("QQ==", ""), ok(201, "v2"), stored_at("v2", MARK)])? == "stored: head put:block put:blocklist=new put:blocklist=new head get:blocklist put:blocklist=v1 head"
+    // Somebody else was faster.
+    assert whole([nothing(), ok(201), no(409, "BlobAlreadyExists"), stored_at("v9", "other")])? == "Refused ObjectChanged: head put:block put:blocklist=new head"
+    assert whole([nothing(), ok(201), no(400, "InvalidBlockList"), nothing()])? == "Refused ObjectChanged: head put:block put:blocklist=new head"
+}
+
+/// `settle` alone.
+priv fn settled(key: str, next: Vec<store_http.Does>) -> str fails { BadSettings } {
+    let s = store_http.script(next)
+    defer std.sync.Shared.release_mutex(move s)
+    let a = access()?
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, store_http.Scripted(s) } {
+        let end = match move (try settle(a, key)) { .Ok(_) => "ended", .Err(f) => outcome(f) }
+        "$end: ${asked(s)}"
+    }
+}
+
+test "to end earlier uploads" {
+    let fence = "head get:blocklist put:block put:blocklist=new delete=x"
+    // Also when the store lists no open block.
+    assert settled("k", [nothing(), nothing(), ok(201), ok(201, "x"), ok(202)])? == "ended: $fence"
+    // The void has gone meanwhile, or its delete had come through in an earlier try.
+    assert settled("k", [nothing(), nothing(), ok(201), ok(201, "x"), lost(), nothing()])? == "ended: $fence delete=x"
+    // A late upload was faster: again, and now it is there.
+    assert settled("k", [nothing(), nothing(), ok(201), no(409, "BlobAlreadyExists"), stored_at("v1", MARK), list("QQ==", ""), ok(201, "v2")])? == "ended: head get:blocklist put:block put:blocklist=new head get:blocklist put:blocklist=v1"
+    // The void of an earlier one, which was stopped before the delete.
+    assert settled("k", [ok(200, "x0", [("x-ms-meta-arcvoid", "1")]), list("QQ==", ""), ok(201), ok(201, "x"), ok(202)])? == "ended: head get:blocklist put:block put:blocklist=x0 delete=x"
+    // Between, somebody has replaced the void.
+    assert settled("k", [nothing(), nothing(), ok(201), ok(201, "x"), no(412, "ConditionNotMet"), stored_at("v1", "other"), list("QQ==", ""), ok(201, "v2")])? == "ended: $fence head get:blocklist put:blocklist=v1"
+    // A block with an id of another length came meanwhile.
+    assert settled("k", [nothing(), nothing(), no(400, "InvalidBlobOrBlock"), nothing(), list("", "QUJD"), ok(201), ok(201, "x"), ok(202)])? == "ended: head get:blocklist put:block $fence"
+    // An object that was made in one request has no list. It gets one, from its own content.
+    let piece = store_http.Does.Says { status: 206, headers: [ID.clone(), ("etag", "v1"), ("content-range", "bytes 0-4/5"), ("content-length", "5")], body: "hello" }
+    assert settled("k", [stored_at("v1", ""), list("", ""), piece, ok(201), ok(201, "v2")])? == "ended: head get:blocklist get=v1 put:block put:blocklist=v1"
+    assert settled("k", [ok(200, "v1", [("x-ms-blob-type", "AppendBlob")]), list("", "")])? == "BadAnswer : head get:blocklist"
+    // It must not say that it is done when it is not.
+    assert settled("k", [nothing(), nothing(), ok(201), lost(), lost(), lost()])? == "NoAnswer  unsure: head get:blocklist put:block put:blocklist=new put:blocklist=new put:blocklist=new"
+    assert settled("k", [nothing(), store_http.Does.Says { status: 200, headers: [ID.clone()], body: "<html/>" }])? == "BadAnswer : head get:blocklist"
+    let never: Vec<store_http.Does> = []
+    for _ in 0u64..12 { for x in [nothing(), nothing(), ok(201), no(409, "BlobAlreadyExists")] { never.push(x.clone()) } }
+    assert settled("k", never)?.starts_with("BadAnswer : head")
+}
+
+test "what the end of an upload keeps and leaves" {
+    let s = store_http.script([
+        store_http.Does.Says { status: 200, headers: [
+            ID.clone(), ("etag", "v1"), ("content-length", "5"), ("x-ms-blob-type", "BlockBlob"), ("content-type", "text/plain"), ("content-encoding", "zstd"), ("cache-control", "no-store"), ("content-md5", "MD5=="),
+            ("x-ms-access-tier", "Cool"), ("x-ms-meta-ArcUpload", MARK.clone()), ("x-ms-meta-own", "a"),
+        ], body: "" },
+        list("QQ==", "Qg=="), ok(201, "v2"),
+        nothing(), nothing(), ok(201), ok(201, "x"), ok(202),
+    ])
+    defer std.sync.Shared.release_mutex(move s)
+    let a = access()?
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, store_http.Scripted(s) } {
+        settle(a, "k")?
+        settle(a, "db/m/x.parquet")?
+    }
+    let (kept, content, void) = s.with_mutex { x => (x.seen[2].clone(), x.seen[5].clone(), x.seen[6].clone()) }
+    for (name, value) in [("x-ms-blob-content-type", "text/plain"), ("x-ms-blob-content-encoding", "zstd"), ("x-ms-blob-cache-control", "no-store"), ("x-ms-blob-content-md5", "MD5=="), ("x-ms-access-tier", "Cool"), ("x-ms-meta-arcupload", MARK.clone()), ("x-ms-meta-own", "a"), ("if-match", "v1")] {
+        assert (name.clone(), kept.headers.get(name)) == (name.clone(), .Some(value.clone()))
+    }
+    // The open block is not named, so it is dropped.
+    assert std.text.from_utf8_lossy(sent_in(kept)).ends_with("<BlockList><Committed>QQ==</Committed></BlockList>")
+    // DuckDB can find it while it is there.
+    let file = sent_in(content)
+    assert file.len() > 8 && file[..4] == std.bytes.of_str("PAR1") && file[file.len() - 4..] == std.bytes.of_str("PAR1")
+    assert void.headers.get("x-ms-meta-arcvoid") == .Some("1")
+}

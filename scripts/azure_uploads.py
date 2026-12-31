@@ -11,6 +11,9 @@ import http.client, http.server, os, random, re, subprocess, sys, threading, tim
 import azure_probe as az
 
 ROUNDS, SEED = (sys.argv[2] if len(sys.argv) > 2 else "150"), (sys.argv[3] if len(sys.argv) > 3 else "1")
+# How often a request arrives late with no answer, arrives but its answer is lost, and arrives twice. Three tries of one
+# commit must often fail, because only then nobody knows what happened.
+FAULTS = {"commit": (.4, .2, .1), "block": (.15, .15, 0), "delete of a version": (.15, .15, .1), "": (0, 0, 0)}
 chance, late, counts = random.Random(int(SEED)), [], {}
 
 
@@ -43,18 +46,18 @@ class Line(http.server.BaseHTTPRequestHandler):
         request = (self.command, self.path, dict(self.headers.items()), body)
         what = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query)).get("comp", "")
         kind = "commit" if self.command == "PUT" and what == "blocklist" else "block" if self.command == "PUT" and what == "block" else "delete of a version" if self.command == "DELETE" and self.headers.get("if-match") else ""
-        dice = chance.random() if kind else 1
+        (a, b, c), dice = FAULTS[kind], chance.random()
         if os.environ.get("TRACE"): print(f"{time.time() % 1000:.3f} {self.command} {urllib.parse.urlsplit(self.path).path[-12:]} {kind or what} {dice:.2f}", flush=True)
         self.close_connection = True
-        if dice < .15:
+        if dice < a:
             later(f"late {kind}", *request)
             return
         status, headers, data = forward(*request)
-        if dice < .3:
+        if dice < a + b:
             counts[f"lost answer to a {kind}"] = counts.get(f"lost answer to a {kind}", 0) + 1
             return
         # A block that comes twice after it was acknowledged is what nothing here can stop.
-        if dice < .4 and kind != "block": later(f"second {kind}", *request)
+        if dice < a + b + c: later(f"second {kind}", *request)
         self.send_response(status)
         for k, v in headers:
             if k.lower() not in ("transfer-encoding", "connection", "content-length", "date", "server"): self.send_header(k, v)
