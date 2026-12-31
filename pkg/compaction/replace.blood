@@ -1,0 +1,161 @@
+/// Replaces one file by another, for a DELETE: a job with one input, so a crash at any point leaves
+/// either the old file or the new one.
+namespace compaction
+
+pub struct Replacement {
+    pub database: str,
+    pub measurement: str,
+    /// The file to replace, in the directory of an hour or a day of the measurement.
+    pub input: str,
+    /// A finished file on the local disk with the rows that stay. It is moved into storage. When no row stays it
+    /// has the columns and no rows.
+    pub made: str,
+    /// The file name of the new file, in the directory of the old one: `{old}_rewrite_{digits}.parquet`,
+    /// where a `_rewrite_{digits}` of the old name is dropped. An operator can tell from it which of
+    /// two files is the newer one, so the digits must go up.
+    pub output: str,
+}
+
+/// The caller has a hold of the file, from before it read it until this returns, and has asked
+/// `unfinished_files` under it. The check here is only the last one for this file.
+///
+/// After `Merged` queries read the new file only. The old one is still in storage, and the job is
+/// open until [[settle]] has removed it: the server does that by itself, once no query reads it.
+/// Until then neither file may be rewritten or deleted.
+///
+/// After `Failed` with `open` nobody knows yet which of the two will stay. Queries read one of them,
+/// and `settle` decides. Without `open`, nothing was changed.
+pub fn replace_file(r: Replacement) -> JobReport
+    needs { storage.Storage, storage.NameTime, OpenJobs, std.sys.Fs, std.sys.Clock }
+{
+    let report = JobReport { outcome: .NoFiles }
+    report.outcome = try { replace_checked(r, mut report)? } catch {
+        JobError { message } => JobOutcome.Failed { message, open: false },
+        storage.Error { text, .. } => JobOutcome.Failed { message: text, open: false },
+    }
+    report
+}
+
+priv fn replace_checked(r: Replacement, mut report: JobReport) -> JobOutcome
+    needs { storage.Storage, storage.NameTime, OpenJobs, std.sys.Fs, std.sys.Clock } fails { JobError, storage.Error }
+{
+    let measurement = "${r.database}/${r.measurement}/"
+    storage.validate_key(r.input)?
+    storage.validate_key_segment(r.output)?
+    if !r.input.starts_with(measurement) { fail JobError { message: "${r.input} is not a file of ${r.database}/${r.measurement}" } }
+    let rest = r.input[measurement.len()..r.input.len()].clone()
+    let parts = rest.split("/")
+    let tier: Tier = match parts.len() {
+        5 => .Hourly,
+        4 => .Daily,
+        _ => fail JobError { message: "${r.input} is not in the directory of an hour or a day" },
+    }
+    let .Some(start) = partition_start(tier, parts[0..parts.len() - 1]) else {
+        fail JobError { message: "${r.input} is not in the directory of an hour or a day" }
+    }
+    if storage.strip_rewrite_suffix(r.output) == r.output || storage.strip_rewrite_suffix(r.output) != storage.strip_rewrite_suffix(parts[parts.len() - 1]) {
+        fail JobError { message: "invalid output name: ${r.output} is not a rewrite of ${r.input}" }
+    }
+    if rewrite_number(r.output) <= rewrite_number(parts[parts.len() - 1]) {
+        fail JobError { message: "invalid output name: the number of ${r.output} is not higher than that of ${r.input}" }
+    }
+    let partition = "$measurement${std.text.join(parts[0..parts.len() - 1].to_vec(), "/")}"
+    let key = "$partition/${r.output}"
+    for f in [r.input.clone(), key.clone()] { if OpenJobs.may_name(f) { return .Held { file: f.clone() } } }
+    let .Some(before) = storage.Storage.size(.Hot, r.input)? else { return .NoFiles }
+    if storage.Storage.exists(.Hot, key)? { fail JobError { message: "$key already exists" } }
+    let size = std.sys.Fs.stat(r.made) catch {
+        std.sys.IoError { kind, path } => fail JobError { message: "failed to stat $path: ${kind.message()}" },
+    }
+    if size.len == 0 { fail JobError { message: "${r.made} is empty" } }
+    let id = job_id(r.database, partition, next_stamp(), 1)
+    let manifest = Manifest {
+        output_path: key.clone(), output_size: size.len.to_i64(), input_files: [r.input.clone()],
+        database: r.database.clone(), measurement: r.measurement.clone(), partition_path: partition, partition_time: std.time.Timestamp { ns: start * 1_000_000_000 },
+        tier: tier_name(tier), created_at: std.sys.Clock.wall(), job_id: id.clone(), replaces: true,
+    }
+    let record = manifest_key(manifest.tier, manifest.database, id)
+    OpenJobs.begin(key, record, [r.input.clone()])
+    let output = key.clone()
+    defer OpenJobs.finish(output)
+    if record_and_publish(manifest, r.made) is .Some(failed) { return failed }
+    report.output = key
+    report.inputs = [r.input.clone()]
+    report.bytes_before = before
+    report.bytes_after = size.len
+    .Merged
+}
+
+/// The digits after `_rewrite_`, to be compared as text: padded, so that the longer number is the
+/// higher one. Empty for a file that no DELETE has made.
+priv fn rewrite_number(name: str) -> str {
+    let base = storage.strip_rewrite_suffix(name)
+    if base == name { return "" }
+    let digits = name[base.len() - ".parquet".len() + "_rewrite_".len()..name.len() - ".parquet".len()].clone()
+    while digits.starts_with("0") && digits.len() > 1 { digits = digits[1..digits.len()].clone() }
+    let pad = ""
+    while pad.len() + digits.len() < storage.MAX_KEY_SEGMENT_LEN { pad.push("0") }
+    "$pad$digits"
+}
+
+/// No further job is begun when this much has passed after the limit. Each one takes a few syncs.
+priv const MARGIN: u64 = 5_000_000_000
+
+/// Ends the open jobs under `prefix` that no process runs: removes their old files and manifests.
+/// True when none is left. False when queries still read the old files after `limit`, somebody else
+/// has the files, or storage fails; then try again later. The limit is for the waits. The work comes
+/// on top, and stops 5 s after the limit when there are many jobs.
+///
+/// It waits for the queries without a hold, so do not have one of these files, and no `Reading` of
+/// them: it would wait for you. Whoever is about to rewrite files calls this first, then takes the
+/// hold, and then asks `unfinished_files`.
+pub fn settle(prefix: str, limit: std.time.Duration) -> bool
+    needs { storage.Storage, FileLocks, OpenJobs, Readers, std.Log, std.sys.Clock, std.tasks.Tasks }
+{
+    let start = std.sys.Clock.now()
+    let most: u64 = if limit.ns > 0 { limit.ns.to_u64() } else { 0 }
+    // An output that has to go needs a second round: queries read it until the first one.
+    let kept: Vec<str> = []
+    for _ in 0..2 {
+        // First the jobs, then the moment: the output of each is in storage by then, if it ever is.
+        let jobs = OpenJobs.unsettled(prefix)
+        if jobs.is_empty() { return true }
+        let moment = Readers.moment()
+        for j in jobs {
+            if std.tasks.scope_cancelled() || std.sys.Clock.now().saturating_sub(start) >= most.saturating_add(MARGIN) { return false }
+            if kept.contains(j.record) { continue }
+            let since = j.since ?? moment
+            // Also when the time is over: the files of the next job may be free.
+            if wait_since(since, j.prefix, || -> bool { std.sys.Clock.now().saturating_sub(start) >= most }) == .Stopped { continue }
+            let left = most - std.num.min(most, std.sys.Clock.now().saturating_sub(start))
+            if end_job(j, since, std.time.Duration { ns: left.to_i64() }) is .Kept(r) {
+                log_recovered(r)
+                kept.push(j.record.clone())
+            }
+        }
+    }
+    OpenJobs.unsettled(prefix).is_empty()
+}
+
+priv enum Ended {
+    Over,
+    /// Somebody else has the hold.
+    InUse,
+    /// Queries read its files.
+    Later,
+    Kept(Recovered),
+}
+
+/// Does not wait for queries, and for the hold only up to `limit`.
+priv fn end_job(j: Unsettled, moment: Moment, limit: std.time.Duration) -> Ended
+    needs { storage.Storage, FileLocks, OpenJobs, Readers, std.Log, std.sys.Clock, std.tasks.Tasks }
+{
+    let hold = FileLocks.hold(j.prefix, limit) catch { Busy { .. } | std.tasks.Cancelled {} => return .InUse }
+    defer FileLocks.release(move hold)
+    let found = recover_noted(j.record, Scope {}, moment, false, || -> bool { std.tasks.scope_cancelled() })
+    let open = OpenJobs.still_open(hold, j.record)
+    let .Some(r) = found else { return if open { .Later } else { .Over } }
+    if r.outcome is .Kept { .. } { return .Kept(r) }
+    log_recovered(r)
+    if open { .Later } else { .Over }
+}
