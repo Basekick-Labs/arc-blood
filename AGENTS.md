@@ -34,7 +34,7 @@ The units' services and layers stand **one per line, in the order of the route i
 
 A route with the access `ReadAnywhere`, `WriteAnywhere` or `CheckedInHandler` asks `auth.Access.may(req.caller, "write", database, measurement)` for everything that it touches.
 
-The server stops in this order: requests, `finish_units`, background tasks, the units' layers (a `defer` in a layer can still use `arc.db`), auth's last writes, `arc.db`, DuckDB. A handler that ignores its cancel flag for longer than `server.shutdown_timeout` ends the process without these steps, so write what must survive before the answer is sent. Nothing else limits these steps, and a second signal does not end them, so each one has to end by itself within a few seconds, also when `arc.db` is locked: a write waits up to 5 s for that.
+The server stops in this order: requests, MQTT, `finish_units`, background tasks, the units' layers (a `defer` in a layer can still use `arc.db`), auth's last writes, `arc.db`, DuckDB. A handler that ignores its cancel flag for longer than `server.shutdown_timeout` ends the process without these steps, so write what must survive before the answer is sent. Nothing else limits these steps, and a second signal does not end them, so each one has to end by itself within a few seconds, also when `arc.db` is locked: a write waits up to 5 s for that.
 
 | Unit | Contents | Route ids |
 |---|---|---|

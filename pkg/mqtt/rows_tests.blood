@@ -115,7 +115,7 @@ test "every recorded message becomes the rows that Go Arc stores" {
     let took = std.sync.Shared.new_mutex<Took>(Took {})
     defer std.sync.Shared.release_mutex(move took)
     let wrong: Vec<str> = []
-    provide { std.sys.Host, arc_metrics.Metrics.Live, Taking(took), Kept, NoFiles, Stopping(false) } { provide { Intake.ToBuffer(100_000_000) } {
+    provide { std.sys.Host, arc_metrics.Metrics.Live, Taking(took), Kept, NoFiles, Stopping(false) } { provide { Intake.ToBuffer(100_000_000, PATIENCE_NS) } {
         for (name, topic, filter, measurement, tags, payload, failed, stored) in rows_golden() {
             let list: Vec<TopicTag> = []
             for t in std.text.split(tags, " ") {
@@ -124,7 +124,7 @@ test "every recorded message becomes the rows that Go Arc stores" {
                 list.push(TopicTag { position: std.num.parse_i64(parts[0])?, name: parts[1].clone() })
             }
             let work = work_for("d", topic, filter, measurement, move list)
-            let verdict = Intake.store("s", std.enc.base64_decode_vec(std.bytes.of_str(payload), .Standard)?, mut work)
+            let verdict = Intake.store("s", std.enc.base64_decode_vec(std.bytes.of_str(payload), .Standard)?, mut work, std.sync.Atomic.new<bool>(false))
             let got = took.with_mutex { mut x => std.text.join(std.mem.take(mut x.stored), " && ") }
             let ok = verdict is .Stored { .. }
             if got != stored || ok != (failed == 0 && !counted_here(name)) { wrong.push("$name: ${std.text.show(verdict)}\n  Go   $stored\n  here $got") }
@@ -135,14 +135,14 @@ test "every recorded message becomes the rows that Go Arc stores" {
 }
 
 /// What one attempt says and what it stored. `work` goes on.
-priv fn attempt_with(took: std.sync.Shared<std.sync.Mutex<Took>>, text: [u8], stops: bool, room: u64, mut work: Work) -> (Verdict, Vec<str>) needs { arc_metrics.Metrics, std.sys.Random } {
-    provide { Taking(took), Kept, NoFiles, Stopping(stops) } { provide { Intake.ToBuffer(room) } {
-        let v = Intake.store("s", text, mut work)
+priv fn attempt_with(took: std.sync.Shared<std.sync.Mutex<Took>>, text: [u8], stops: bool, room: u64, mut work: Work) -> (Verdict, Vec<str>) needs { arc_metrics.Metrics, std.sys.Clock, std.sys.Random } {
+    provide { Taking(took), Kept, NoFiles, Stopping(stops) } { provide { Intake.ToBuffer(room, PATIENCE_NS) } {
+        let v = Intake.store("s", text, mut work, std.sync.Atomic.new<bool>(false))
         (v, took.with_mutex { mut x => std.mem.take(mut x.stored) })
     } }
 }
 
-priv fn attempt_of(took: std.sync.Shared<std.sync.Mutex<Took>>, text: [u8], mut work: Work) -> (Verdict, Vec<str>) needs { arc_metrics.Metrics, std.sys.Random } { attempt_with(took, text, false, 10_000_000, mut work) }
+priv fn attempt_of(took: std.sync.Shared<std.sync.Mutex<Took>>, text: [u8], mut work: Work) -> (Verdict, Vec<str>) needs { arc_metrics.Metrics, std.sys.Clock, std.sys.Random } { attempt_with(took, text, false, 10_000_000, mut work) }
 
 priv fn plain_work(database: str) -> Work { Work { topic: "t", target: Target { database: database.clone() }, at: NOW } }
 
@@ -242,7 +242,7 @@ test "a message that needs more memory than there is for all is not read" {
     }
 }
 
-test "after a part is stored, types that do not fit leave out only their own measurement" {
+test "after a part is stored, types that do not fit do not hold back the other measurements" {
     let took = std.sync.Shared.new_mutex<Took>(Took {})
     defer std.sync.Shared.release_mutex(move took)
     provide { std.sys.Host, arc_metrics.Metrics.Live } {
@@ -277,13 +277,86 @@ test "all memory is given back, also when a message needed more than it first to
     provide { std.sys.Host, arc_metrics.Metrics.Live, Taking(took), Kept, NoFiles, Stopping(false) } {
         // More than it first takes, and enough for one at a time only: a leak would make this wait for ever.
         assert attempt_with(took, rows, false, read_cost(rows) + COLUMNS_AHEAD, mut plain_work("d")).0 is .Never { .. }
-        provide { Intake.ToBuffer(20 * read_cost(rows)) } {
+        provide { Intake.ToBuffer(20 * read_cost(rows), PATIENCE_NS) } {
             for _ in 0..50 {
                 let work = plain_work("d")
-                assert Intake.store("s", rows, mut work) is .Stored { .. }
+                assert Intake.store("s", rows, mut work, std.sync.Atomic.new<bool>(false)) is .Stored { .. }
             }
         }
     }
+}
+
+/// A store that hangs: each question takes a while and brings nothing.
+priv layer Hanging(asked: std.sync.Shared<std.sync.Atomic<u64>>, ms: u64): ingest.Schemas needs { ingest.Schemas, std.sys.Clock } {
+    fn spelling(_database: str, _measurement: str, _folded: str) -> Option<str> {
+        let _ = asked.with({ n => n.fetch_add(1, .SeqCst) })
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        .None
+    }
+    ..
+}
+
+test "a store that hangs is not asked for every column" {
+    let took = std.sync.Shared.new_mutex<Took>(Took {})
+    defer std.sync.Shared.release_mutex(move took)
+    let asked = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move asked)
+    let wide = std.bytes.of_str("{${std.text.join(["\"f$i\":1" for i in 0..100], ",")}}")
+    provide { std.sys.Host, arc_metrics.Metrics.Live, Taking(took), Kept, NoFiles, Stopping(false) } { provide { Hanging(asked, 60) } { provide { Intake.ToBuffer(10_000_000, 50_000_000) } {
+        let work = plain_work("d")
+        assert Intake.store("s", wide, mut work, std.sync.Atomic.new<bool>(false)) == .Later { why: SLOW.clone() }
+        assert asked.with({ n => n.load(.SeqCst) }) == 1 && took.with_mutex { mut x => x.stored.is_empty() }
+    } } }
+}
+
+test "nothing is asked or written once Arc stops" {
+    let took = std.sync.Shared.new_mutex<Took>(Took {})
+    defer std.sync.Shared.release_mutex(move took)
+    let asked = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move asked)
+    provide { std.sys.Host, arc_metrics.Metrics.Live, Taking(took), Kept, NoFiles, Stopping(false) } { provide { Hanging(asked, 1) } { provide { Intake.ToBuffer(10_000_000, PATIENCE_NS) } {
+        let work = plain_work("d")
+        assert Intake.store("s", b"{\"v\":1}", mut work, std.sync.Atomic.new<bool>(true)) == .Later { why: STOPS.clone() }
+        assert asked.with({ n => n.load(.SeqCst) }) == 0 && took.with_mutex { mut x => x.stored.is_empty() }
+    } } }
+}
+
+/// Arc begins to stop at the third question.
+priv layer StopsArc(asked: std.sync.Shared<std.sync.Atomic<u64>>, away: std.sync.Shared<std.sync.Atomic<bool>>): ingest.Schemas needs { ingest.Schemas } {
+    fn spelling(_database: str, _measurement: str, _folded: str) -> Option<str> {
+        if asked.with({ n => n.fetch_add(1, .SeqCst) }) == 2 { away.with({ a => a.store(true, .SeqCst) }) }
+        .None
+    }
+    ..
+}
+
+test "a stop ends the questions of a message that is being read" {
+    let took = std.sync.Shared.new_mutex<Took>(Took {})
+    defer std.sync.Shared.release_mutex(move took)
+    let asked = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move asked)
+    let away = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move away)
+    let many = std.bytes.of_str("[${std.text.join(["{\"m\":\"m$i\",\"v\":1}" for i in 0..100], ",")}]")
+    provide { std.sys.Host, arc_metrics.Metrics.Live, Taking(took), Kept, NoFiles, Stopping(false) } { provide { StopsArc(asked, away) } { provide { Intake.ToBuffer(10_000_000, PATIENCE_NS) } {
+        let work = plain_work("d")
+        assert away.with({ a => Intake.store("s", many, mut work, a) }) == .Later { why: STOPS.clone() }
+        assert asked.with({ n => n.load(.SeqCst) }) == 3 && took.with_mutex { mut x => x.stored.is_empty() }
+    } } }
+}
+
+test "a store that is only slow does not keep a message with many questions for ever" {
+    let took = std.sync.Shared.new_mutex<Took>(Took {})
+    defer std.sync.Shared.release_mutex(move took)
+    let asked = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move asked)
+    let many = std.bytes.of_str("[${std.text.join(["{\"m\":\"m$i\",\"v\":1}" for i in 0..100], ",")}]")
+    provide { std.sys.Host, arc_metrics.Metrics.Live, Taking(took), Kept, NoFiles, Stopping(false) } { provide { Hanging(asked, 12) } { provide { Intake.ToBuffer(10_000_000, 1_000_000_000) } {
+        // Together they take longer than the patience for one.
+        let work = plain_work("d")
+        assert Intake.store("s", many, mut work, std.sync.Atomic.new<bool>(false)) == .Stored { left_out: [] } && work.done.len() == 100
+        assert asked.with({ n => n.load(.SeqCst) }) == 100
+    } } }
 }
 
 test "white space in front of a list costs nothing for each of its items" {
@@ -296,7 +369,7 @@ test "white space in front of a list costs nothing for each of its items" {
     }
 }
 
-priv layer Refusing: Intake { fn store(_id: str, _payload: [u8], mut _work: Work) -> Verdict { .Never { why: "it was asked" } } }
+priv layer Refusing: Intake { fn store(_id: str, _payload: [u8], mut _work: Work, _away: std.sync.Atomic<bool>) -> Verdict { .Never { why: "it was asked" } } }
 
 test "a message that waits for a helper is not stored once Arc stops" {
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(1)
@@ -343,7 +416,7 @@ test "the rule that says most about a topic wins" {
 test "a decimal column takes numbers and texts of one message, and a wrong value refuses it" {
     let took = std.sync.Shared.new_mutex<Took>(Took {})
     defer std.sync.Shared.release_mutex(move took)
-    provide { std.sys.Host, arc_metrics.Metrics.Live, Taking(took), Kept, NoFiles, Stopping(false) } { provide { Intake.ToBuffer(100_000_000) } {
+    provide { std.sys.Host, arc_metrics.Metrics.Live, Taking(took), Kept, NoFiles, Stopping(false) } { provide { Intake.ToBuffer(100_000_000, PATIENCE_NS) } {
         assert sent(took, "money", r#"[{"v":1.5},{"v":"12345678901234.56785"},{"v":7}]"#) == "Verdict.Stored { left_out: [] } money[v:X]|@NOW;v=D1.5000|@NOW;v=D12345678901234.5679|@NOW;v=D7.0000"
         assert sent(took, "money", r#"[{"v":1.5},{"v":"x"}]"#) == "Verdict.Never { why: column value cannot be stored: measurement \"money\": decimal conversion error in column 'v': row 1: number has no digits } "
         // The buffer converts what the files have as decimals.
@@ -354,6 +427,6 @@ test "a decimal column takes numbers and texts of one message, and a wrong value
 
 priv fn sent(took: std.sync.Shared<std.sync.Mutex<Took>>, measurement: str, payload: str) -> str needs { Intake } {
     let work = work_for("d", "t", "t", measurement, [])
-    let verdict = Intake.store("s", std.bytes.of_str(payload), mut work)
+    let verdict = Intake.store("s", std.bytes.of_str(payload), mut work, std.sync.Atomic.new<bool>(false))
     "${std.text.show(verdict)} ${took.with_mutex { mut x => std.text.join(std.mem.take(mut x.stored), " && ") }}"
 }
