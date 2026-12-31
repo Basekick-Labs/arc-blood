@@ -189,10 +189,11 @@ GCS also refuses negative offsets.
 - Error: `storage write check: write failed (permission denied): <cause>` **[run]**.
 - In the port, `check_writes` finds these things and decides nothing; the app does. It leaves the 10 s for a step to the store: the local one has no limit, as a system call on a local disk cannot be given up.
 - A full local disk is tolerated. Any other failure stops the server with `Startup write check failed on the primary store. ` and a hint.
+- A stop signal during the check ends the process at once, also while a call into the store hangs. The line `Checking that the primary store takes writes` in the log says where the start is; Go Arc has no such line.
 
 ## 8. Health, metrics and the unused circuit breaker
 
-`/health` has, in `storage.<tier>`: `last_write` (`ok` or `failed`), `consecutive_write_failures`, `last_write_ok_at`, `last_write_failed_at` (`internal/api/server.go:535`). They are absent until a write is recorded. A cancelled write, or one whose source body failed, is not counted. In the port `WriteOutcomes` keeps them.
+`/health` has, in `storage.<tier>`: `last_write` (`ok` or `failed`), `consecutive_write_failures`, `last_write_ok_at`, `last_write_failed_at` (`internal/api/server.go:535`). They are absent until a write is recorded. A cancelled write, or one whose source body failed, is not counted. In the port `WriteOutcomes` keeps them. The tier also has `backend`, `credentials` and `state`; these are `local`, `none` and `ok` for the local store. The write of the startup check counts, writes of compaction jobs do not: they run in a process of their own. Failed writes never change `status` or an answer of `/ready`.
 
 Metrics: `arc_storage_writes_total`, `arc_storage_write_bytes_total`, `arc_storage_reads_total`, `arc_storage_read_bytes_total`, `arc_storage_errors_total`, `arc_storage_write_consecutive_failures{tier}`. In the port the layer `Storage.Watched` counts for every store below it, so that no backend counts by itself.
 
@@ -251,7 +252,7 @@ SeaweedFS traps for tests **[run]**: with the default volume count it answers 50
 
 1. Key contract, prefixes, `storage_glob`, file names. Pure, with the tables above as tests.
 2. The service and the local layer: write, streamed write, read, size, exists, listings, delete, batch delete, name spelling, directory cache and races. **Slices 1 and 2 are done.**
-3. Startup write check, write health, metrics.
+3. Startup write check, write health, metrics. **Done**, also in the server. Go Arc checks the destination of its backups too when it starts, which adds a write and a read to the metrics; here that comes with the backup unit.
 4. Local: if absent, resume and the other staging calls, move. (`adopt`, `remove_dir`, `sync`, `list_staged`, `delete_staged` and `list_unusable` are done.)
 5. S3, in small steps: signing and addresses (`pkg/arc_s3`, **done**); client, errors, retries, single put, reads, listings, deletes and multipart (**done**); the layer in `pkg/storage`; private CA; DuckDB; the server.
 6. S3: server-side copy, if absent.
