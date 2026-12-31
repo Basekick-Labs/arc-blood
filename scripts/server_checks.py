@@ -276,17 +276,21 @@ def unknown_callers():
     c = Client(s.port)
     big = b"a" * 500000
     ok("a caller with a token may send more", c.ask("/echo", method="POST", body=big, extra="X-Api-Key: good\r\n")[2] == big)
-    # The other way to be refused: a token that is wrong, on a route that needs one.
-    long, short = (Client(s.port) for _ in range(2))
-    long.send(b"POST /echo" + HOST + b"X-Api-Key: bad\r\nContent-Length: 500000\r\n\r\n")
-    ok("a wrong token with a body over the limit: 401 at once", long.answer()[0] == 401 and long.closed())
-    short.send(b"POST /echo" + HOST + b"X-Api-Key: bad\r\nContent-Length: 900\r\n\r\n")
-    ok("and below the limit", short.answer()[0] == 401)
-    ok("only the short one has a line of its own", s.saw("path=/echo status=401") and sum("status=401" in x for x in s.lines) == 1, s.lines)
     lines = [x for x in s.lines if "without a valid credential" in x]
     ok("bodies refused for their length get one line a minute", len(lines) == 1 and lines[0].endswith("method=GET path=/health content_length=1001 limit=1000"), s.lines)
     ok("the limit ends with the request", c.ask("/health", body=b"a" * 1000)[0] == 200 and c.ask("/echo", method="POST", body=big, extra="X-Api-Key: good\r\n")[2] == big)
     s.stop("unknown callers")
+
+    # The other way to be refused: a token that is wrong, on a route that needs one.
+    s = Server(body=1 << 20, unknown=1000)
+    for size, want in ((2000000, 413), (500000, 401), (500000, 401), (900, 401)):
+        c = Client(s.port)
+        c.send(b"POST /echo" + HOST + b"X-Api-Key: bad\r\nContent-Length: %d\r\n\r\n" % size)
+        ok(f"a wrong token and {size} bytes that have not come: {want}", c.answer()[0] == want and c.closed())
+    ok("the short one has a line of its own", s.saw("path=/echo status=401"), s.lines)
+    lines = [x for x in s.lines if "status=401" in x or "without a valid" in x]
+    ok("and the long ones have one together", len(lines) == 2 and lines[0].endswith("method=POST path=/echo content_length=500000 limit=1000"), lines)
+    s.stop("wrong tokens")
 
 
 def threads():

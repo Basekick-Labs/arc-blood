@@ -57,7 +57,7 @@ A unit exports `routes(mut b: server.Routes)` and `handle(...)` for its ids. Nam
 A wrong method on a public path is 405 without a token, since the path is public [O].
 
 **Deliberate differences from Go**, which reads the whole body before any middleware:
-- A bad token is refused before the body arrives. An oversized upload with a bad token gets 401 where Go says 413. The connection closes after such a refusal, because the body is unread. A refusal by the second check leaves it open.
+- A bad token is refused before the body arrives. A `Content-Length` above `max_payload_size` is 413 with any token or none, as in Go. The connection closes after such a refusal, because the body is unread. A refusal by the second check leaves it open.
 - Go checks an admin group before it looks for the route, so a token without admin rights gets 403 for an unknown path or a wrong method there. The port answers 404 or 405.
 - Blood's parser refuses targets that RFC 9112 does not allow, such as raw spaces, quotes, `|`, `{}` or non-ASCII letters, with 400. Go accepts most of them. It also refuses the version strings `HTTP/2.0` and `HTTP/3.0`.
 
