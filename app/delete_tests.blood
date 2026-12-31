@@ -1,0 +1,87 @@
+namespace arc
+
+/// How many rows a query of `d.m` with this condition returns, or why it fails.
+fn queried(db: duckdb.Db, condition: str) -> str needs { duckdb.Native, std.sys.Poll, query.Anchors, storage.Storage } {
+    let sql = "SELECT count(*) FROM d.m WHERE $condition"
+    let checked = match arc_sql.validate(sql, 10_000) { .Ok(s) => s, .Err(why) => return why }
+    let statement = query.stored_tables(arc_sql.plan(checked, "")) catch { e => return e.text.clone() }
+    match try one_number(db, statement.sql) { .Ok(n) => "$n", .Err(e) => e.message.clone() }
+}
+
+fn one_number(db: duckdb.Db, sql: str) -> i64 needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let conn = duckdb.acquire(db, .None)?
+    defer duckdb.release(move conn)
+    let rows = duckdb.query_until(conn, sql, .None, || false)?
+    defer duckdb.free(move rows)
+    let .Some(chunk) = duckdb.next(rows)? else { return -1 }
+    match chunk.columns[0].data { .Ints(n) => n[0], _ => -1 }
+}
+
+fn write_rows(db: duckdb.Db, root: str, path: str, rows: str) needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let conn = duckdb.acquire(db, .None)?
+    defer duckdb.release(move conn)
+    let _ = duckdb.exec(conn, "COPY ($rows) TO '$root/$path' (FORMAT parquet)", .None)?
+}
+
+/// How many rows a delete finds, or why it is refused.
+fn found(condition: str) -> str needs { lifecycle.Store, lifecycle.RowCounts, query.Anchors, storage.Storage, std.Log } {
+    let cancel = server.Cancel.new()
+    defer cancel.release()
+    let checked = match arc_sql.check_where(condition) { .Ok(w) => w.text, .Err(why) => return why }
+    let files = lifecycle.affected_files("d", "m", checked, cancel) catch { e => return "${e.status} ${e.text}" }
+    let rows: i64 = 0
+    for f in files { rows += f.rows }
+    "$rows"
+}
+
+test "a row delete finds exactly the rows that a query returns" {
+    provide { std.sys.Host, std.Log.Null, duckdb.Native } {
+        let tmp = std.test.TempDir.with_prefix("arc-delete-")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        std.sys.Fs.make_dir_all("$root/d/m/2026")?
+        std.sys.Fs.make_dir_all("$root/_schema/d")?
+        // In the table `v` is a text, so 10 comes before 9. Alone, the second file would say otherwise.
+        write_rows(db, root, "d/m/2026/a.parquet", "SELECT * FROM (VALUES (1::BIGINT, '10', 'x'), (2, '9', 'y'), (3, NULL, NULL)) t(time, v, host)")?
+        write_rows(db, root, "d/m/2026/b.parquet", "SELECT * FROM (VALUES (4::BIGINT, 10::BIGINT), (5, 9), (6, 100)) t(time, v)")?
+        write_rows(db, root, "d/m/c.parquet", "SELECT * FROM (VALUES (7::BIGINT, DATE '2000-01-01', TIMESTAMP '2026-01-01 03:04:05'), (8, DATE '2999-01-01', NULL)) t(time, day, seen)")?
+        for anchored in [false, true] {
+            if anchored { write_rows(db, root, "_schema/d/m.parquet", "SELECT 1::BIGINT AS time, 1.5::DOUBLE AS v, 'x' AS host, 'x' AS gone WHERE false")? }
+            provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), query.Anchors.Stored(true), lifecycle.RowCounts.DuckDb(db) } { provide { lifecycle.Store.Hot } {
+                for (condition, rows) in [
+                    ("v > '5'", "2"), ("v < '9'", "3"), ("v = '10'", "2"), ("v IS NULL", "3"), ("NOT (v = '10')", "3"), ("host IS NULL", "6"), ("host = 'x'", "1"), ("day IS NULL", "6"),
+                    ("day < current_date", "1"), ("current_date > DATE '2020-01-01' AND time > 6", "2"), ("filename LIKE '%/b.parquet'", "3"),
+                    ("coalesce(day::VARCHAR, v, host) IS NOT NULL", "7"),
+                    // The table keeps its name, also where another `v` is nearer.
+                    ("m.v = '10'", "2"), ("\"m\".v = '10'", "2"), ("M.v = '10'", "2"), ("EXISTS (FROM (VALUES ('10')) t(v) WHERE m.v = t.v)", "2"),
+                    ("len(list_filter(['10', '100'], lambda v: v = m.v)) > 0", "3"), ("len([v for v in ['10', '9'] if v = m.v]) > 0", "4"),
+                    // Arc changes these calls in queries.
+                    ("typeof(date_trunc('hour', seen)) = 'TIMESTAMP'", "0"), ("date_trunc('hour', seen)::VARCHAR LIKE '%03:00:00'", "0"), ("date_trunc('hour', seen) = TIMESTAMP '2026-01-01 03:00:00'", "1"),
+                ] {
+                    // Not `assert found(condition) == rows`: this names the condition.
+                    assert "$condition: ${found(condition)}, ${queried(db, condition)}" == "$condition: $rows, $rows"
+                }
+                // A column that only the anchor has is empty; one that nobody has matches nothing.
+                assert found("gone IS NULL") == if anchored { "8" } else { "0" }
+                assert found("nope = 1") == "0" && found("host + 1 = 2") == "0"
+                // A text in the condition does not make an error look like another one, and a file
+                // whose rows cannot be compared does not count as one without matches.
+                assert found("v + 1 = 2 AND 'Referenced column \"' = ''").starts_with("400 ")
+                assert found("v + 1 = 2 AND time = 'text'").contains("could not count the rows of d/m/2026/b.parquet: Conversion Error")
+                assert found("file_index = 1").starts_with("400 Delete rejected: the WHERE clause cannot be used: file_index is the place of a file")
+                // `FROM` alone starts a statement, which no rule about words finds.
+                assert found("time IN (FROM read_csv_auto('/x'))").contains("read_csv_auto")
+                assert found("time IN (FROM other)").starts_with("400 Delete rejected: the WHERE clause cannot be used: it may only read the measurement itself, not other")
+                assert found("v = = 1").contains("could not count the rows of d/m/2026/a.parquet: Parser Error: syntax error at or near")
+                assert found("v + 1 = 2").contains("the WHERE clause fits d/m/2026/b.parquet, but not the table")
+            } }
+        }
+        // A column with the name of a file's place would hide it.
+        write_rows(db, root, "d/m/z.parquet", "SELECT 9::BIGINT AS time, 'd/m/c.parquet' AS FileName")?
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), query.Anchors.Stored(true), lifecycle.RowCounts.DuckDb(db) } { provide { lifecycle.Store.Hot } {
+            assert found("time > 0").contains("a column of the table is named \"FileName\"")
+        } }
+    }
+}
