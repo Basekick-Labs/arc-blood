@@ -112,6 +112,14 @@ A clean end is a sequence, and the order matters:
 
 A directory is empty after a clean end only when all rows are stored. It is not always empty then: an old file that no pass has finished stays, and the next start deletes it. The flush does not decide it, the ledger does. Files that are left are replayed at the next start.
 
+**In the server** (`app/log.blood`, `app/units.blood`):
+
+- The log is opened after the port was tried and before the first token is shown. The recovery runs when the port is open and before a request is answered; clients that connect wait. A second server with the same settings fails at the port, before it touches the log. With another port it would take the files of the first one for those of a server that has ended: like Go, nothing stops that yet. A signal to stop ends the recovery after the entry or the flush it is at; the next start goes on with the rest.
+- A recovery that fails does not stop the start: the maintenance goes on with it.
+- `wal.sync_mode` with another value than its three stops the start. Go starts, and then never syncs.
+- `wal.ack_mode` `auto` is `durable`.
+- Files that a recovery makes from line protocol name the tag columns in `arc:tags`, as all files do. Those of Go do not, because its log does not say which columns are tags.
+
 ## 6. Disk space [R]
 
 - Reserve file `.arc-wal-reserve`, 64 MiB [O], given up at startup when less than 32 MiB is free.
@@ -164,6 +172,6 @@ Differences from Go:
 
 1. Format: write, read, checksums, torn tails, fixtures from Go. **Done.**
 2. Writer with queue, sync modes, durable ack, rotation. **Done.** Still missing: metrics.
-3. Recovery with checkpoints, barriers and quarantine. **Done**, but not connected to the server.
-4. Purge, maintenance and clean end. **Done**, but not connected to the server.
-5. Disk gate and reserve file.
+3. Recovery with checkpoints, barriers and quarantine. **Done.**
+4. Purge, maintenance and clean end; the server uses the log. **Done.**
+5. Disk gate, reserve file and metrics. Until then the server logs a warning at the start: the three keys for free space have no effect.
