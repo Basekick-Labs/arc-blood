@@ -1,0 +1,237 @@
+namespace query
+
+/// Answers `$verb $path` on a route. `names` are the path parameters.
+fn ask_route(d: str, e: Engine, route: u32, line: str, names: [str], body: str = "", headers: str = "") -> server.Response needs { duckdb.Native, Tracking, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, auth.Access, Anchors, arc_metrics.Metrics } {
+    let .Some(req) = server.Request.parse("$line HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\n$headers\r\n", body) else { return server.Response.empty(0) }
+    defer req.release()
+    req.route_id = route
+    req.caller = .AuthOff
+    for i: u64 in 0..names.len() { req.params.push(server.Param { name: if i + 1 == names.len() { "measurement" } else { "database" }, value: names[i].clone() }) }
+    try {
+        provide { NoLicense, compaction.OpenJobs.None, compaction.Readers.None, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$d/data" }]) } { handle(e, mut req) }
+    } catch {
+        storage.Error { text, .. } => server.Response.error(599, text),
+        std.sys.IoError { path, .. } => server.Response.error(599, path),
+    }
+}
+
+/// Has the columns of `one.cpu`, and cannot read those of `one.bad`.
+priv layer SomeColumns: Anchors {
+    fn resolve(_database: str, _measurement: str) -> Option<str> { .None }
+    fn is_complete(_database: str, _measurement: str) -> bool { false }
+    fn columns(database: str, measurement: str) -> AnchorColumns {
+        match "$database.$measurement" {
+            "one.cpu" => .Found([("time", "TIMESTAMP WITH TIME ZONE"), ("a<b", "DOUBLE")]),
+            "one.bad" => .Unreadable { why: "read /data/x: broken" },
+            _ => .Absent,
+        }
+    }
+}
+
+priv layer NoAnchors: Anchors {
+    fn resolve(_database: str, _measurement: str) -> Option<str> { .None }
+    fn is_complete(_database: str, _measurement: str) -> bool { false }
+    fn columns(_database: str, _measurement: str) -> AnchorColumns { .Off }
+}
+
+fn ask_rows(d: str, e: Engine, database: str, options: str, m: str) -> server.Response needs { duckdb.Native, Tracking, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, auth.Access, Anchors, arc_metrics.Metrics } {
+    ask_route(d, e, QUERY_MEASUREMENT, "GET /api/v1/query/$m?database=$database$options", [m.clone()])
+}
+
+fn ask_estimate(d: str, e: Engine, sql: str) -> server.Response needs { duckdb.Native, Tracking, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, auth.Access, Anchors, arc_metrics.Metrics } { ask_route(d, e, ESTIMATE, "POST /x", [], sql_body(sql)) }
+
+test "rows of a measurement: defaults, options and refusals" {
+    provide { std.sys.Host, duckdb.Native, Tracking.Off, SomeColumns, Partly, arc_metrics.Metrics.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        let e = engine_of(db)
+        put(d, db, "one/cpu/2024/01/01/00/a.parquet", "SELECT i AS time, i % 2 AS v FROM range(150) t(i)")?
+        put(d, db, "two/m1/2024/01/01/00/a.parquet", "SELECT 7 AS time")?
+        put(d, db, "two/m3/2024/01/01/00/a.parquet", "SELECT 7 AS time")?
+        let all = text_of(ask_rows(d, e, "one", "", "cpu"))
+        assert all.contains("\"data\":[[149,1],[148,0]") && all.contains("\"row_count\":100")
+        assert data_of(ask_rows(d, e, "one", "&limit=2&offset=1&order_by=v,time%20desc", "cpu")) == "[[146,0],[144,0]],\"row_count\":2"
+        assert data_of(ask_rows(d, e, "one", "&where=time%3C2&limit=&offset=&order_by=", "cpu")) == "[[1,1],[0,0]],\"row_count\":2"
+        assert data_of(ask_rows(d, e, "one", "&limit=0", "cpu")) == "[],\"row_count\":0"
+        assert data_of(ask_rows(d, e, "one", "&where=time%3D(SELECT%20max(time)%20FROM%20two.m3)", "cpu")) == "[[7,1]],\"row_count\":1"
+        assert data_of(ask_rows(d, e, "one", "", "absent")) == "[],\"row_count\":0"
+        for (database, options, m, status, why) in [
+            ("a.b", "&limit=x", "cpu", 400u16, "Invalid database name: name contains"), ("one", "&limit=x", "a.b", 400, "Invalid measurement name: name contains"),
+            ("one", "&limit=1000001&offset=x", "cpu", 400, "Invalid limit: must be"), ("one", "&limit=-1", "cpu", 400, "Invalid limit: must be"),
+            ("one", "&offset=-1&order_by=1", "cpu", 400, "Invalid offset: must be"), ("one", "&order_by=1&where=;", "cpu", 400, "Invalid order_by: order_by contains"),
+            ("two", "&where=;", "m1", 400, "Invalid where clause: where clause contains forbidden pattern: ;"),
+            ("two", "", "m1", 403, "access denied: no read permission for two.m1"), ("", "", "cpu", 403, "access denied: no read permission for default.cpu"),
+            // The condition is held to the same rules as a statement.
+            ("one", "&where=v%3E(SELECT%201%20FROM%20two.m1)", "cpu", 403, "access denied: no read permission for two.m1"),
+            ("one", "&where=v%3E(FROM%20range(1))%20AND%20v%3E(FROM%20read_csv('x'))", "cpu", 400, "Invalid query: File I/O function"),
+            ("one", "&where=nope%3D1", "cpu", 400, "arrow query failed: Binder Error"),
+        ] {
+            let r = ask_rows(d, e, database, options, m)
+            if r.status != status || !error_of(r).starts_with("\"$why") { assert "$database $options $m: ${r.status} ${text_of(r)}" == "" }
+        }
+        assert error_of(ask_route(d, e, QUERY_MEASUREMENT, "GET /x", ["cpu"], "", "x-arc-decimals: exact\r\n")).starts_with("\"x-arc-decimals=exact is supported only")
+        assert ask_route(d, e, QUERY_MEASUREMENT, "GET /x", ["cpu"], "", "x-arc-freshness: flush\r\n").status == 403
+        // A bare name in the condition is one of `default`, whatever the header says.
+        let bare = ask_route(d, e, QUERY_MEASUREMENT, "GET /x?database=one&where=v%3E(FROM%20cpu)", ["cpu"], "", "x-arc-database: one\r\n")
+        assert bare.status == 403 && error_of(bare).starts_with("\"access denied: no read permission for default.cpu")
+        let short = Engine { db, timeout: std.time.seconds(300), max_sql_length: 50 }
+        assert error_of(ask_route(d, short, QUERY_MEASUREMENT, "GET /x?database=one", ["cpu"])).starts_with("\"Invalid query: SQL query exceeds maximum length (50 ")
+    }
+}
+
+test "an estimate counts the rows, and a refusal by DuckDB is an answer" {
+    provide { std.sys.Host, duckdb.Native, Tracking.Live(5), std.Log.Null, SomeColumns, Partly, arc_metrics.Metrics.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        let e = engine_of(db)
+        put(d, db, "one/cpu/2024/01/01/00/a.parquet", "SELECT i AS v FROM range(12345) t(i)")?
+        let r = ask_estimate(d, e, "SELECT * FROM one.cpu")
+        assert r.status == 200 && text_of(r).starts_with("{\"success\":true,\"estimated_rows\":12345,\"warning_level\":\"low\",\"warning_message\":\"📊: 12,345 rows. Should complete quickly.\",\"execution_time_ms\":")
+        // Two selects next to each other: what runs is what was checked.
+        assert text_of(ask_estimate(d, e, "SELECT 1) AS t, (SELECT 2")).contains("\"estimated_rows\":1,")
+        assert ask_estimate(d, e, "SELECT 1) AS t, (SELECT * FROM two.m1").status == 403
+        for (sql, status, why) in [
+            ("DROP TABLE x", 400u16, "Dangerous SQL"), ("SHOW DATABASES", 400, "SHOW DATABASES is not supported on the estimate endpoint; use"),
+            // One readable measurement is enough here.
+            ("SHOW TABLES FROM two", 400, "SHOW TABLES/MEASUREMENTS is not supported on the estimate"), ("SHOW TABLES FROM three", 403, "access denied: no read permission for database 'three'"),
+            ("SELECT * FROM two.m1", 403, "access denied: no read permission for two.m1"),
+            ("SELECT nope", 200, "Cannot estimate query: query failed: Binder Error"), ("SELECT 1;", 200, "Cannot estimate query: query failed: Parser Error"),
+            ("SELECT ?", 200, "Cannot estimate query: query failed: incorrect argument count for command: have 0 want 1"),
+            ("SELECT * FROM one.absent", 200, "Cannot estimate query: query failed: IO Error: No files found"),
+        ] {
+            let r = ask_estimate(d, e, sql)
+            if r.status != status || !error_of(r).starts_with("\"$why") { assert "$sql: ${r.status} ${text_of(r)}" == "" }
+            assert text_of(r).starts_with("{\"success\":false,\"estimated_rows\":null,\"warning_level\":\"error\",\"execution_time_ms\":")
+        }
+        assert ask_route(d, e, ESTIMATE, "POST /x", [], sql_body("SELECT 1"), "x-arc-decimals: exact\r\n").status == 200
+        // Only refusals before DuckDB count, and no estimate is a query that can be cancelled.
+        assert seen(arc_metrics.QUERY_REQUESTS_TOTAL) == 0 && seen(arc_metrics.QUERY_SUCCESS_TOTAL) == 0 && seen(arc_metrics.QUERY_ERRORS_TOTAL) == 4 && Tracking.ended_count() == 0
+        let fresh = ask_route(d, e, ESTIMATE, "POST /x", [], sql_body("SELECT 1"), "x-arc-freshness: flush\r\n")
+        assert fresh.status == 403 && text_of(fresh).contains("\"estimated_rows\":null") && seen(arc_metrics.QUERY_FRESH_FLUSH_DISABLED) == 1 && seen(arc_metrics.QUERY_ERRORS_TOTAL) == 4
+        assert error_of(ask_estimate(d, e, "SELECT 1) HAVING false UNION ALL SELECT 'x' FROM (SELECT 1")) == "\"Failed to get row count: the statement gives no number\"}"
+        let short = Engine { db, timeout: std.time.millis(150), max_sql_length: 10000 }
+        let late = ask_route(d, short, ESTIMATE, "POST /x", [], sql_body("SELECT * FROM range(1000000000) a, range(1000000000) b WHERE hash(a.range + b.range) = 7"))
+        assert late.status == 504 && error_of(late) == "\"Query timed out\"}" && seen(arc_metrics.QUERY_TIMEOUTS_TOTAL) == 1 && seen(arc_metrics.QUERY_ERRORS_TOTAL) == 4
+    }
+}
+
+test "the words of an estimate" {
+    for (n, level, rows) in [(-100i64, "none", "-100"), (-1234, "none", "-1,234"), (0, "none", "0"), (999, "none", "999"), (1000, "none", "1,000"), (10000, "none", "10,000"), (10001, "low", "10,001"), (100000, "low", "100,000"), (100001, "medium", "100,001"), (1000000, "medium", "1,000,000"), (1000001, "high", "1,000,001")] {
+        let (got, words) = estimate_of(n)
+        assert got == level && words.contains(": $rows rows.")
+    }
+}
+
+test "the list has what the caller may read, also without files" {
+    provide { std.sys.Host, duckdb.Native, Tracking.Off, SomeColumns, arc_metrics.Metrics.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        let e = engine_of(db)
+        assert auth_list(d, e, "") == ""
+        for key in ["one/b/2024/01/01/00/x.parquet", "one/a/2024/01/01/00/x.parquet", "one/a/2024/01/01/00/y.PARQUET", "one/a/2024/01/01/00/z.txt", "one/_x/a.parquet", "two/m1/x.parquet", "two/m3/x.parquet", "three/m/x.parquet", "_schema/one/a.parquet"] {
+            let path = "$d/data/$key"
+            std.sys.Fs.make_dir_all(path[0..(path.rfind("/") ?? 0)].clone())?
+            std.sys.Fs.write(path, Vec.filled(1048576, 0u8))?
+        }
+        std.sys.Fs.make_dir_all("$d/data/one/none")?
+        assert auth_list(d, e, "") == "one.a 2 2, one.b 1 1, one.none 0 0, two.m3 1 1"
+        assert auth_list(d, e, "?database=two") == "two.m3 1 1" && auth_list(d, e, "?database=") == auth_list(d, e, "")
+        let late = Engine { db, timeout: std.time.nanos(1), max_sql_length: 10000 }
+        provide { Partly } {
+            assert ask_route(d, late, LIST_MEASUREMENTS, "GET /x", []).status == 504 && seen(arc_metrics.QUERY_ERRORS_TOTAL) == 0
+            let r = ask_route(d, e, LIST_MEASUREMENTS, "GET /x?database=three", [])
+            assert r.status == 403 && text_of(r) == "{\"error\":\"access denied: no read permission for database 'three'\",\"success\":false}"
+            r = ask_route(d, e, LIST_MEASUREMENTS, "GET /x?database=a.b", [])
+            assert r.status == 400 && text_of(r).starts_with("{\"error\":\"invalid database parameter: name contains")
+            assert seen(arc_metrics.QUERY_ERRORS_TOTAL) == 2 && seen(arc_metrics.QUERY_REQUESTS_TOTAL) == 0
+            r = ask_route(d, e, LIST_MEASUREMENTS, "GET /x?database=two", [])
+            assert text_of(r).starts_with("{\"count\":1,\"execution_time_ms\":") && text_of(r).ends_with(",\"measurements\":[{\"database\":\"two\",\"measurement\":\"m3\",\"file_count\":1,\"total_size_mb\":1,\"storage_path\":\"$d/data/two/m3/**/*.parquet\"}],\"success\":true}")
+        }
+    }
+}
+
+/// `database.measurement files megabytes` of each entry.
+fn auth_list(d: str, e: Engine, query: str) -> str needs { duckdb.Native, Tracking, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, Anchors, arc_metrics.Metrics } {
+    let t = provide { Partly } { text_of(ask_route(d, e, LIST_MEASUREMENTS, "GET /x$query", [])) }
+    let out: Vec<str> = []
+    for part in t.split("{\"database\":\"") {
+        let .Ok(end) = try part.find(",\"storage_path\"") else { continue }
+        out.push(part[0..end].clone().replace("\",\"measurement\":\"", ".").replace("\",\"file_count\":", " ").replace(",\"total_size_mb\":", " "))
+    }
+    std.text.join(out, ", ")
+}
+
+test "the schema route" {
+    provide { std.sys.Host, duckdb.Native, Tracking.Off, Partly, arc_metrics.Metrics.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        let e = engine_of(db)
+        let unregistered = "No registered field schema for this measurement yet; it is built by ingest, or by POST .../schema/rebuild"
+        provide { SomeColumns } {
+            let r = ask_route(d, e, SHOW_SCHEMA, "GET /x", ["one", "cpu"])
+            assert r.status == 200 && text_of(r) == "{\"database\":\"one\",\"fields\":[{\"name\":\"time\",\"type\":\"TIMESTAMP WITH TIME ZONE\"},{\"name\":\"a\\u003cb\",\"type\":\"DOUBLE\"}],\"measurement\":\"cpu\"}"
+            for (route, database, m, status, why) in [
+                (SHOW_SCHEMA, ".one", ".x", 400u16, "Invalid database name"), (SHOW_SCHEMA, "one", "..", 400, "Invalid measurement name"), (SHOW_SCHEMA, "one", "a\\b", 400, "Invalid measurement name"),
+                (SHOW_SCHEMA, "two", "m1", 403, "access denied: no read permission for two.m1"), (SHOW_SCHEMA, "two", "m3", 404, unregistered.clone()), (SHOW_SCHEMA, "one", "a%20b", 404, unregistered.clone()),
+                (SHOW_SCHEMA, "one", "bad", 503, "Field schema unavailable: read <path> broken"), (REBUILD_SCHEMA, "one", ".x", 400, "Invalid measurement name"), (REBUILD_SCHEMA, "one", "cpu", 503, "Schema rebuild is unavailable on this node"),
+            ] {
+                let r = ask_route(d, e, route, "GET /x", [database.clone(), m.clone()])
+                let want = "{\"error\":${gocompat.json_str(std.bytes.of_str(why).view_of())}}"
+                if r.status != status || text_of(r) != want { assert "$database $m: ${r.status} ${text_of(r)}" == "" }
+            }
+        }
+        provide { NoAnchors } {
+            for route in [SHOW_SCHEMA, REBUILD_SCHEMA] {
+                let r = ask_route(d, e, route, "GET /x", ["one", "cpu"])
+                assert r.status == 404 && text_of(r) == "{\"error\":\"Field schema registry is disabled (query.stable_schema)\"}"
+            }
+        }
+        assert all_seen() == [0i64, 0, 0, 0, 0, 0, 0, 0]
+    }
+}
+
+test "a HEAD request for rows is no query that can be cancelled" {
+    provide { std.sys.Host, duckdb.Native, Tracking.Live(5), std.Log.Null, SomeColumns, Partly, arc_metrics.Metrics.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        for (verb, tracked) in [("HEAD", 0u64), ("GET", 1)] {
+            assert ask_route(dir.path(), engine_of(db), QUERY_MEASUREMENT, "$verb /x?database=one", ["cpu"]).status == 200
+            assert Tracking.ended_count() == tracked
+        }
+        assert Tracking.ended(1)[0].sql == "SELECT * FROM one.cpu ORDER BY time DESC LIMIT 100 OFFSET 0"
+    }
+}
+
+test "only the rebuild of a schema needs an administrator" {
+    let b = server.Routes.new()
+    routes(mut b)?
+    for r in b.all() { assert (r.access is .Admin) == r.pattern.ends_with("/rebuild") && (r.access is .Admin | .ReadAnywhere) }
+}
+
+test "on a volume that folds case, the schema route refuses another spelling" {
+    provide { std.sys.Host, duckdb.Native, Tracking.Off, Partly, arc_metrics.Metrics.Live, SomeColumns } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        put(d, db, "one/CPU/2024/01/01/00/a.parquet", "SELECT 1 AS v")?
+        let folds = std.sys.Fs.exists("$d/data/one/cpu")?
+        let r = ask_route(d, engine_of(db), SHOW_SCHEMA, "GET /x", ["one", "cpu"])
+        assert r.status == if folds { 400 } else { 200 }
+    }
+}
