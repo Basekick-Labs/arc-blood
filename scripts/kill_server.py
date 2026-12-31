@@ -61,7 +61,7 @@ atexit.register(lambda: live and live.poll() is None and live.kill())
 class Proxy:
     """Between the server and the store. Its port is in the signed requests, and SeaweedFS takes what they say."""
     def __init__(self, port):
-        self.to, self.faults, self.lost, self.dropped = port, False, 0, 0
+        self.to, self.faults, self.lost, self.lost_writes, self.dropped = port, False, 0, 0, 0
         self.rnd, self.socket = random.Random(SEED), socket.create_server(('127.0.0.1', 0), backlog=100)
         self.port = self.socket.getsockname()[1]
         threading.Thread(target=self.run, daemon=True).start()
@@ -87,7 +87,9 @@ class Proxy:
                 with socket.create_connection(('127.0.0.1', self.to), timeout=60) as store:
                     store.sendall(b'\r\n'.join(lines + [b'Connection: close', b'', b'']) + body)
                     answer = b''.join(iter(lambda: store.recv(1 << 20), b''))
-                if chance < 0.15: self.lost += 1; return
+                if chance < 0.15:
+                    self.lost += 1; self.lost_writes += head[:4] in (b'PUT ', b'POST')
+                    return
                 client.sendall(answer)
         except OSError: pass
 
@@ -196,7 +198,11 @@ def start(d, port, settings, kill_after=None, may_fail=False):
     began = time.monotonic(); end = began + 60
     while True:
         if kill_after is not None and time.monotonic() - began >= kill_after: live.kill(); live.wait(); return True
-        if may_fail and live.poll() is not None: total['failed_starts'] += 1; return True
+        if may_fail and live.poll() is not None:
+            # On S3 only for this reason, and not for a trap.
+            last = open(d + '/log').read()[-3000:]
+            assert not S3 or live.returncode == 1 and any(x in last for x in ('Cannot use the bucket', 'The storage failed the write check', 'The storage does not let Arc list and end')), last
+            total['failed_starts'] += 1; return True
         assert live.poll() is None, ('ended by itself', live.returncode, open(d + '/log').read()[-2000:])
         assert time.monotonic() < end, 'not ready in 60 s'
         try:
@@ -344,5 +350,5 @@ assert not FULL or MODE != 'durable' or any(status == 503 for status, _ in refus
 print('ok', MODE, ROUNDS, 'rounds', total, 'oldest missing answer %.3f s before its kill' % longest)
 if MODE == 'queued' and not FULL: print('in part: %d requests, the oldest answered %.1f ms before its kill' % (parted, 1000 * oldest_part))
 print('acknowledged', dict(taken), 'recoveries', dict(seen))
-if S3: print('the proxy lost %d answers and %d requests' % (proxy.lost, proxy.dropped)); assert proxy.lost > 0
+if S3: print('the proxy lost %d answers, %d of them to writes, and %d requests' % (proxy.lost, proxy.lost_writes, proxy.dropped)); assert proxy.lost_writes > 0
 if FULL: print('writes again after %.2f s; most starts until the log was empty: %d; refusals' % (slowest, most), refused.most_common(12))

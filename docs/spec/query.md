@@ -333,7 +333,7 @@ Limit: DuckDB does not react to an interrupt while it plans, so a statement with
 | database.memory_limit / thread_count | "" / 0 (DuckDB decides). In the port queries get less than a limit that is set: a quarter, at most 512 MB, is for Parquet imports ([arc_import.md](arc_import.md), section 4) |
 | database.temp_directory / extensions | `./.tmp` / [] |
 | database.preserve_insertion_order | false |
-| database.external_file_cache | `auto` (off when storage is local only) |
+| database.external_file_cache | `auto` (on with a store on S3, off otherwise) |
 | database.allocator_background_threads | true |
 | query.timeout | 300 s (0 = none) |
 | query.cancel_on_client_disconnect | true |
