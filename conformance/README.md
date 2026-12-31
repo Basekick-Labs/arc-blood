@@ -34,7 +34,7 @@ conform.py check --bin arc-go --go arc-go --reference        # Go Arc against it
 
 ## Deliberate differences
 
-`exceptions.toml` is the whole list. Arc's own messages, status codes and JSON shape match exactly; only wording from Go's runtime or a third-party library may differ, only inside an `error` member, and only when the unit's spec records it and names the case. An entry that is no longer needed fails the check.
+`exceptions.toml` is the whole list. Arc's own messages, status codes and JSON shape match exactly; only wording from Go's runtime or a third-party library may differ, only inside an `error` member, and only when the unit's spec records it and names the case. An entry that is no longer needed fails the check. Entries reach JSON answers only, not errors inside MessagePack answers.
 
 ## Cases
 
@@ -62,6 +62,7 @@ cross = [ { sql = "SELECT * FROM d.m" } ]   # run by one engine on the data dire
 |---|---|
 | `req` | `"METHOD /path"`, sent as written |
 | `sql`, `lp`, `msgpack`, `flush` | shorthand for the query, line protocol, MessagePack and flush routes; `req` overrides the route. `msgpack` is JSON text to encode; `{"$bin":"00ff"}` is a bin value |
+| `as` | with `sql`: `"msgpack"` or `"arrow"`, the answer format; it picks the route, so not with `req` |
 | `json`, `body`, `hex` | other bodies; only `json` sets a Content-Type |
 | `gzip` | wrap the body in gzip, as one stored block (set `Content-Encoding` yourself, or not); use `hex` for a really compressed one |
 | `db`, `headers` | `x-arc-database`; any headers |

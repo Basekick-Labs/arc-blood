@@ -11,8 +11,10 @@ A unit's behaviour counts as ported when its cases are marked `pass` and `confor
 | Status | code and reason phrase | |
 | Headers | every header, names without case, values exactly, extras and repeats reported | order, name case, `Connection`, `Keep-Alive` |
 | Framing | the client rejects bad lengths and chunks, repeated lengths, bytes after the answer, HTTP versions other than 1.1, and a `Date` that is absent or not now | `Content-Length` or chunked; the length in an answer to HEAD (only that there is one) |
-| Trailers | exactly | |
+| Trailers | exactly, after masking | |
 | Body | byte for byte after masking, so member order, number form and escaping count | masked values (their form and range are checked) |
+| MessagePack answer | the decoded value (`msgpack`) and the bytes (`wire`), so member order and the width of each number count | how a masked value is encoded |
+| Arrow answer | field names, types, nullability, every dictionary as it is sent, metadata, batch sizes, null counts and every value (`arrow`); a message that other readers would refuse as invalid FlatBuffers fails | padding, the bytes under a null, FlatBuffers layout; the values in zstd answers, which Python cannot read (codec, null counts and uncompressed buffer sizes are compared); how an LZ4 answer is cut into LZ4 blocks |
 | Files under `data/arc` | names, with a flush time that is about now; modes; directories, empty ones too; the text of files that are not Parquet | `_arc_write_check/` |
 | Parquet | schema, rows in file order, compression, per-column statistics and null counts, row groups, key-value metadata, the fields inside `ARROW:schema` | column order in data files; `created_by`, format version and encodings are notes, shown with `-v` |
 | `arc.db` | mode 0600; for tables a case names in `db`: columns, indexes, AUTOINCREMENT and rows | tables no case names |
@@ -78,15 +80,16 @@ Things an implementer would probably get wrong:
 | `lineprotocol.toml` | 10 | types, escapes, partitions, the three routes, refusals, gzip, type conflicts, receive time, stats, shutdown flush |
 | `msgpack.toml` | 8 | columnar, row, batch, time units, refusals, gzip and zstd, default database, spec and stats |
 | `query.toml` | 6 | type rendering, refusals, SELECT shapes, SHOW, measurement routes, auth and gzip |
+| `query-formats.toml` | 5 | MessagePack and Arrow answers: types, nulls, batches, dictionaries, compression, refusals |
 | `databases.toml` | 5 | create, list, names, deletion |
 
-Not covered yet: `/api/v1/query/msgpack` and Arrow IPC answers (they need a decoder), Prometheus remote write, imports, `/metrics`, `/api/v1/logs`, WAL recovery after a kill (the `restart = "kill"` step exists), compaction, retention, deletes by row, S3 and Azure, clusters, TLS, load and concurrency.
+Not covered yet: Prometheus remote write, imports, `/metrics`, `/api/v1/logs`, WAL recovery after a kill (the `restart = "kill"` step exists), compaction, retention, deletes by row, S3 and Azure, clusters, TLS, load and concurrency.
 
 ## Slices
 
-1. Harness, tests of the harness, 45 cases and their recordings. **Done.**
+1. Harness, tests of the harness, the first cases and their recordings. **Done.**
 2. CI: `test_conform.py` and `check --strict --bin target/arc` with the pinned DuckDB CLI. **Done.**
-3. Decode MessagePack query answers; compare Arrow IPC answers by schema and rows.
+3. Decode MessagePack query answers; compare Arrow IPC answers by schema and rows. **Done**, except values in zstd answers.
 4. WAL cases with `restart = "kill"`; compaction and retention cases with their units.
 5. S3 against a local SeaweedFS.
 6. Import, Prometheus remote write, metrics names.

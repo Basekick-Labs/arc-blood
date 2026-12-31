@@ -16,6 +16,8 @@ import io, json, os, random, re, shutil, signal, socket, sqlite3, struct, subpro
 import tempfile, threading, time, tomllib, zlib
 from pathlib import Path
 
+from formats import arrow_schema, arrow_stream, compact, mp_encode, mp_spans
+
 HERE = Path(__file__).resolve().parent
 REFERENCE = "047188b2"
 ADMIN = "conformance-admin-token-0123456789abcdef"
@@ -106,6 +108,7 @@ DEFAULT_RULES = {
     "last_write_ok_at": "now_any", "created_at": "now_any",
     "token": "token", "new_token": "token",
 }
+TRAILER_RULES = {"arc-execution-time-ms": "ms"}
 # Columns of arc.db, by name.
 SQL_RULES = {"created_at": "sql_any", "last_used_at": "sql_any", "expires_at": "sql_any",
              "token_hash": "pbkdf2", "token_prefix": "token_prefix"}
@@ -186,41 +189,27 @@ def normalise_json(text, rules, clock=None):
     return "".join(parts) + text[at:]
 
 
-# ----------------------------------------------------------------- msgpack
-
-def mp_encode(v):
-    if v is None: return b"\xc0"
-    if v is True: return b"\xc3"
-    if v is False: return b"\xc2"
-    if isinstance(v, int):
-        if 0 <= v < 128: return struct.pack("B", v)
-        if -32 <= v < 0: return struct.pack("b", v)
-        if v >= 0:
-            for lim, tag, f in ((1 << 8, b"\xcc", ">B"), (1 << 16, b"\xcd", ">H"),
-                                (1 << 32, b"\xce", ">I"), (1 << 64, b"\xcf", ">Q")):
-                if v < lim: return tag + struct.pack(f, v)
-        for lim, tag, f in ((1 << 7, b"\xd0", ">b"), (1 << 15, b"\xd1", ">h"),
-                            (1 << 31, b"\xd2", ">i"), (1 << 63, b"\xd3", ">q")):
-            if -lim <= v: return tag + struct.pack(f, v)
-    if isinstance(v, float): return b"\xcb" + struct.pack(">d", v)
-    if isinstance(v, str):
-        b = v.encode()
-        n = len(b)
-        head = (bytes([0xa0 | n]) if n < 32 else b"\xd9" + struct.pack(">B", n) if n < 256
-                else b"\xda" + struct.pack(">H", n) if n < 65536 else b"\xdb" + struct.pack(">I", n))
-        return head + b
-    if isinstance(v, list):
-        n = len(v)
-        head = bytes([0x90 | n]) if n < 16 else b"\xdc" + struct.pack(">H", n) if n < 65536 else b"\xdd" + struct.pack(">I", n)
-        return head + b"".join(map(mp_encode, v))
-    if isinstance(v, dict):
-        if set(v) == {"$bin"}:                      # {"$bin": "00ff"} -> msgpack bin
-            b = bytes.fromhex(v["$bin"])
-            return b"\xc4" + struct.pack(">B", len(b)) + b
-        n = len(v)
-        head = bytes([0x80 | n]) if n < 16 else b"\xde" + struct.pack(">H", n)
-        return head + b"".join(mp_encode(k) + mp_encode(x) for k, x in v.items())
-    raise ValueError(f"cannot encode {v!r}")
+def decode_binary(headers, body, rules, clock, rig=None):
+    """Readable text of a MessagePack or Arrow answer, and for MessagePack the
+    bytes with masked values cut out: how a value is encoded matters too."""
+    content_type = headers.get("content-type")
+    if headers.get("content-encoding", "gzip") != "gzip":       # zstd: compared as bytes
+        return None
+    if content_type == "application/vnd.apache.arrow.stream":
+        return {"arrow": compact(arrow_stream(body))}
+    if content_type != "application/msgpack":
+        return None
+    value, spans = mp_spans(body)
+    wire, at = "", 0
+    for path, start, end, v in spans:
+        kind = rule_for(path, rules)
+        text = compact({path[-1]: v})
+        if kind and normalise_json(text, {path[-1]: kind}, clock) != text:
+            wire, at = wire + body[at:start].hex() + (f"<{kind}>" if isinstance(kind, str) else "<listed>"), end
+        elif rig and isinstance(v, str) and rig in v:               # its length is in the bytes too
+            wire, at = wire + body[at:start].hex() + "<" + v.replace(rig, "${rig}") + ">", end
+    text = compact(value)
+    return {"msgpack": normalise_json(text.replace(rig, "${rig}") if rig else text, rules, clock), "wire": wire + body[at:].hex()}
 
 
 # -------------------------------------------------------------------- HTTP
@@ -432,37 +421,6 @@ def duck(cli, statements):
     return cells
 
 
-def arrow_fields(b64):
-    """The ARROW:schema value: an IPC message holding a FlatBuffers Schema."""
-    b = base64.b64decode(b64, validate=True)
-    u = lambda f, at: struct.unpack_from("<" + f, b, at)[0]
-    at = 8 if u("I", 0) == 0xFFFFFFFF else 4        # continuation marker, then length
-
-    def field(table, n):                            # position of field n, or None
-        vt = table - u("i", table)
-        return table + u("H", vt + 4 + 2 * n) if 4 + 2 * n < u("H", vt) and u("H", vt + 4 + 2 * n) else None
-
-    ref = lambda pos: pos + u("I", pos)
-    text = lambda pos: b[ref(pos) + 4:ref(pos) + 4 + u("I", ref(pos))].decode()
-    schema, out = ref(field(ref(at), 2)), []
-    fields = ref(field(schema, 1))
-    for i in range(u("I", fields)):
-        f = ref(fields + 4 + 4 * i)
-        name, nullable, kind, typ = (field(f, n) for n in range(4))
-        entry = {"name": text(name), "nullable": bool(nullable and b[nullable]), "type": b[kind], "dictionary": field(f, 4) is not None}
-        t = ref(typ)
-        if entry["type"] == 2:                      # Int: width, signed
-            entry["int"] = [u("i", field(t, 0)), bool(field(t, 1) and b[field(t, 1)])]
-        elif entry["type"] == 3:                    # FloatingPoint: precision
-            entry["float"] = u("h", field(t, 0)) if field(t, 0) else 0
-        elif entry["type"] == 10:                   # Timestamp: unit, zone
-            entry["timestamp"] = [u("h", field(t, 0)) if field(t, 0) else 0, text(field(t, 1)) if field(t, 1) else None]
-        elif entry["type"] == 7:                    # Decimal: precision, scale
-            entry["decimal"] = [u("i", field(t, n)) if field(t, n) else 0 for n in (0, 1)]
-        out.append(entry)
-    return out
-
-
 # What Go Arc leaves in its working directory outside data/arc. Each unit's spec
 # covers its own; the harness only refuses anything else.
 EXPECTED = re.compile(r"server\.log|\.tmp(/.*)?|data(/(arc|compaction|backups)(/.*)?|/arc\.db(-wal|-shm)?|/\.arc-backup-instance-id)?")
@@ -542,8 +500,8 @@ def snapshot(root, cli, clock=None):
         for kv in entry["key_value"] or []:
             if kv["key"] == "ARROW:schema":
                 try:
-                    kv["value"] = arrow_fields(kv["value"])
-                except (ValueError, TypeError, IndexError, struct.error) as e:
+                    kv["value"] = arrow_schema(kv["value"])
+                except Exception as e:              # any damage at all
                     kv["value"] = f"unreadable: {type(e).__name__}: {e}"
         if not entry["path"].startswith("_schema/"):
             # Go Arc orders a data file's columns by map iteration, so it varies
@@ -559,7 +517,7 @@ def snapshot(root, cli, clock=None):
 
 # -------------------------------------------------------------------- cases
 
-STEP_KEYS = {"req", "auth", "headers", "body", "json", "msgpack", "hex", "gzip", "status", "capture",
+STEP_KEYS = {"req", "auth", "headers", "body", "json", "msgpack", "hex", "gzip", "as", "status", "capture",
              "normalise", "sql", "db", "lp", "flush", "restart", "note"}
 CASE_KEYS = {"id", "status", "about", "env", "disk", "step", "cross", "db"}
 
@@ -597,6 +555,8 @@ def build_request(step):
         req = req or "POST /api/v1/query"
         headers["Content-Type"] = "application/json"
         body = json.dumps({"sql": step["sql"]}, ensure_ascii=False).encode()
+        if "as" in step:
+            req = f"POST /api/v1/query/{step['as']}"
     elif "lp" in step:
         req, body = req or "POST /api/v1/write/line-protocol", step["lp"].strip("\n").encode()
     elif step.get("flush"):
@@ -663,7 +623,14 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
             if strict:
                 raise Mismatch(f"step {n + 1}: {rec['error']}")
             continue
-        body_rec = text_or_b64("body", r.body)
+        clock = Clock(since=since, sizes=parquet_sizes(rig))
+        try:
+            body_rec = decode_binary(dict(r.headers), r.body, step.get("normalise", {}), clock, str(rig))
+        except Exception as e:                      # any damage at all: this case fails, not the run
+            body_rec = {"unreadable": f"{type(e).__name__}: {e}"}
+            if strict:
+                raise Mismatch(f"step {n + 1}: {body_rec['unreadable']}")
+        body_rec = body_rec or text_or_b64("body", r.body)
         if "body" in body_rec:
             text = body_rec["body"].replace(str(rig), "${rig}")
             for name, path_ in step.get("capture", {}).items():
@@ -674,11 +641,12 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
                     variables[name] = v
                 except (ValueError, KeyError, IndexError, TypeError):
                     pass                            # the diff reports the body
-            body_rec["body"] = normalise_json(text, step.get("normalise", {}), Clock(since=since, sizes=parquet_sizes(rig)))
+            body_rec["body"] = normalise_json(text, step.get("normalise", {}), clock)
         rec["response"] = {
             "status": r.status, "reason": r.reason,
             "headers": sorted([k, v] for k, v in r.headers if k not in IGNORED_HEADERS),
-            "trailers": sorted(map(list, r.trailers)), "framing": r.framing, **body_rec}
+            "trailers": sorted([k, f"<{TRAILER_RULES[k]}>" if k in TRAILER_RULES and KINDS[TRAILER_RULES[k]](v, v) else v.replace("<", "\\<")]
+                               for k, v in r.trailers), "framing": r.framing, **body_rec}
         if strict and "status" in step and r.status != step["status"]:
             raise Mismatch(f"step {n + 1} {method} {path}: expected {step['status']}, got {r.status}: {r.body[:300]!r}")
     return out
@@ -851,13 +819,17 @@ def compare_steps(want, got, label="", exceptions=(), used=None):
             diffs += [f"{tag}: {part[:-1]} got {k}: {v}" for k, v in right]
         if w["request"]["method"] == "HEAD" and a["framing"] != b["framing"]:
             diffs.append(f"{tag}: Content-Length want {a['framing']}, got {b['framing']}")
-        x, y = (r.get("body", r.get("body_b64")) for r in (a, b))
+        for part in ("arrow", "msgpack", "wire"):
+            if a.get(part) != b.get(part):
+                diffs.append(f"{tag}: {part}: {b.get('unreadable') or body_diff(a.get(part) or '', b.get(part) or '')}")
+                break
+        x, y = (r.get("body", r.get("body_b64", "")) for r in (a, b))
         if x != y:
             allowed, used_now = allow(x, [e for e in exceptions if e["step"] == n + 1]) if "body" in a else (x, [])
             if allowed == y:
                 used.update(used_now)
             else:
-                diffs.append(f"{tag}: {body_diff(x, y)}")
+                diffs.append(f"{tag}: {b.get('unreadable') or body_diff(x, y)}")
     return diffs
 
 
