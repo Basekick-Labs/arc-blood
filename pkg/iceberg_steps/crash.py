@@ -3,9 +3,11 @@
 
     target/iceberg/python/bin/python pkg/iceberg_steps/crash.py target/iceberg_steps target/duckdb-cli target/iceberg [all]
 
-After each kill the next start puts the table right, and is killed at each of its own disk calls too. Then the
-catalog and the published version have to be one version, with the rows of before the commit or of after it. The
-same commit has to work afterwards. PyIceberg reads the version of the catalog, DuckDB the published one.
+Right after each kill the catalog and the hint have to name files that are there. The next start puts the table
+right, and is killed at each of its own disk calls too. Then the catalog and the published version have to be one
+version, with the rows of before the commit or of after it, and the same commit has to work. PyIceberg reads the
+version of the catalog after each kill, DuckDB the published one after each commit that was not killed.
+Before the last commit the catalog is one from before the compaction, as after a restore.
 A kill does not lose what the system holds in memory: what is synced when is not tested here.
 """
 
@@ -75,18 +77,30 @@ class Place:
             shutil.rmtree(f"{self.work}/{d}")
             shutil.copytree(f"{save}/{d}", f"{self.work}/{d}")
 
-    def files(self):
-        """The Parquet files of the table, by the catalog, after a look at their rows. The published version has to be the same file."""
+    def row(self):
         db = sqlite3.connect(self.catalog)
         there = db.execute("SELECT count(*) FROM sqlite_master WHERE name = 'iceberg_tables'").fetchone()[0]
         found = db.execute("SELECT metadata_location FROM iceberg_tables").fetchall() if there else []
         db.close()
+        return found[0][0].rsplit("/", 1)[1] if found else None
+
+    def nothing_dangles(self, what):
+        where = f"{self.root}/{TABLE}/metadata"
+        name = self.row()
+        assert name is None or os.path.exists(f"{where}/{name}"), (what, "the catalog names a missing file", name)
+        if os.path.exists(f"{where}/version-hint.text"):
+            with open(f"{where}/version-hint.text") as h:
+                hint = h.read()
+            assert os.path.exists(f"{where}/v{hint}.metadata.json"), (what, "the hint names a missing file", hint)
+
+    def files(self):
+        """The Parquet files of the table, by the catalog, after a look at their rows. The published version has to be the same file."""
+        name = self.row()
         where = f"{self.root}/{TABLE}/metadata"
         hint = f"{where}/version-hint.text"
-        if not found:
+        if name is None:
             assert not os.path.exists(hint), "published, but not in the catalog"
             return None
-        name = found[0][0].rsplit("/", 1)[1]
         with open(hint) as h, open(f"{where}/{name}", "rb") as one:
             number = int(h.read())
             assert number == int(name.split("-")[0]), (number, name)
@@ -105,14 +119,20 @@ def main():
         p = Place(os.path.abspath(work))
         before = None
         for what, args, after in STEPS:
+            restored = args == STEPS[-1][1]
+            if restored:
+                shutil.rmtree(os.path.dirname(p.catalog))
+                shutil.copytree(f"{start}/catalog", os.path.dirname(p.catalog))
+                what += " after a restore of the catalog"
             start = p.save()
             calls = int(p.run(args)["calls"])
             assert p.files() == after, what
             assert calls >= 12, (what, calls)
-            for at, commit in [(n, "") for n in range(1, calls + 1)] + [(0, "before"), (0, "after")]:
+            for at, commit in [(n, "") for n in range(1, calls + 1)] + ([] if restored else [(0, "before"), (0, "after")]):
                 p.back_to(start)
                 assert p.run(args, at, commit) is None, (what, at, "was not killed")
                 kills += 1
+                p.nothing_dangles((what, at, commit))
                 killed = p.save()
                 found = p.run([])
                 mending = int(found["calls"])
@@ -126,6 +146,7 @@ def main():
                     p.back_to(killed)
                     assert p.run([], again) is None, (what, at, again, "was not killed")
                     kills += 1
+                    p.nothing_dangles((what, at, commit, again))
                     p.run([])
                     assert p.files() == got, (what, at, commit, again)
                 if got == before:

@@ -30,7 +30,7 @@ pub struct Open {
 }
 
 /// What [[open_table]] found. `table`: None when there is none yet. `highest`: the highest number of any file in the
-/// directory, -1 without one; the next version is above it. `repaired`: what was wrong, and what was done, for the log.
+/// directory, of the row and of the hint, -1 without one; the next version is above it. `repaired`: what was wrong, and what was done, for the log.
 pub struct Opened { pub table: Option<Open>, pub highest: i64, pub repaired: Vec<str> }
 
 /// `Damaged` leaves the table as it is. `Again`: somebody else changed the row meanwhile. `Unknown`: it is not known
@@ -63,17 +63,26 @@ fn version_of(name: str) -> Option<Version> {
     }
     if !std.bytes.of_str(digits).all({ b => b >= 0x30 && b <= 0x39 }) { return .None }
     let n: Option<i64> = try digits.parse_i64()
-    // Leaves room for the next ones.
     if n is .Some(n) && n < MOST_VERSION { .Some(Version { number: n, copy, name: name.clone() }) } else { .None }
 }
 
+/// Numbers from here on are not read, and never written.
 const MOST_VERSION: i64 = 1_000_000_000_000
+/// A larger file is not read. Arc's own manifests end at 64 MiB.
+const MAX_FILE: u64 = 256 << 20
+/// What all files of a table may take in memory, about.
+const MAX_TABLE: u64 = 2 << 30
+/// So many versions are tried when none that counts is whole.
+const MAX_TRIES: u64 = 100
 
 /// A file with what is in it. `text` is that of the metadata.
 struct Whole { metadata: Metadata, loaded: Vec<Loaded>, text: str }
 
-/// The object at a location, None when it is not there.
+/// A file of the table, None when it is not there.
 fn read_there(h: Home, name: str) -> Option<Vec<u8>> needs { storage.Storage } fails { Trouble } {
+    let size = storage.Storage.size(h.store, "${h.dir}/metadata/$name") catch { e => fail store_trouble(e) }
+    let .Some(size) = size else { return .None }
+    if size > MAX_FILE { fail .Damaged { text: "$name has $size bytes, which is too large" } }
     match move (try storage.Storage.read(h.store, "${h.dir}/metadata/$name")) {
         .Ok(b) => .Some(move b),
         .Err(e) => if e.kind == .ObjectNotFound { .None } else { fail store_trouble(e) },
@@ -96,6 +105,9 @@ fn name_in(h: Home, location: str) -> str fails { Trouble } {
 /// Reads a version. None, with the reason in `why`, when it is missing or damaged. Everything else ends the pass.
 fn read_version(h: Home, name: str, mut why: Vec<str>) -> Option<Whole> needs { storage.Storage } fails { Trouble } {
     let .Some(bytes) = read_there(h, name)? else { why.push("$name is missing"); return .None }
+    let gzip = bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
+    let zstd = bytes.len() >= 4 && bytes[0] == 0x28 && bytes[1] == 0xb5 && bytes[2] == 0x2f && bytes[3] == 0xfd
+    if gzip || zstd { fail .Damaged { text: "$name is compressed, and Arc does not read that" } }
     let .Ok(text) = try std.text.from_utf8(bytes) else { why.push("$name is damaged"); return .None }
     let m = match try read_metadata(text) {
         .Ok(m) => m,
@@ -104,6 +116,7 @@ fn read_version(h: Home, name: str, mut why: Vec<str>) -> Option<Whole> needs { 
     let here = "${h.root}${h.dir}"
     if m.location != h.base() && m.location != "file://$here" && m.location != here { fail .Damaged { text: "$name says that the table is at ${m.location}, not at ${h.base()}: was it copied or moved?" } }
     let loaded: Vec<Loaded> = []
+    let room = MAX_TABLE
     if m.snapshot() is .Some(s) {
         let list = name_in(h, s.manifest_list)?
         let .Some(bytes) = read_there(h, list)? else { why.push("$name needs $list, which is missing"); return .None }
@@ -114,8 +127,8 @@ fn read_version(h: Home, name: str, mut why: Vec<str>) -> Option<Whole> needs { 
         for one in all {
             let file = name_in(h, one.path)?
             let .Some(bytes) = read_there(h, file)? else { why.push("$name needs $file, which is missing"); return .None }
-            match try read_manifest(bytes, one) {
-                .Ok(entries) => loaded.push(Loaded { manifest: one.clone(), entries }),
+            match try read_manifest(bytes, one, std.num.min(room, MAX_BYTES)) {
+                .Ok(entries) => { for e in entries { room = room.saturating_sub(memory_of(e.file)) }; loaded.push(Loaded { manifest: one.clone(), entries }) },
                 .Err(e) => { if e.cause == .Refused { fail .Damaged { text: e.text } }; why.push("$name: ${e.text}"); return .None },
             }
         }
@@ -127,9 +140,12 @@ fn write_there(h: Home, name: str, bytes: [u8]) needs { storage.Storage } fails 
     storage.Storage.write(h.store, "${h.dir}/metadata/$name", bytes) catch { e => fail store_trouble(e) }
 }
 
-/// Makes a version the one that readers without a catalog find.
-fn publish(h: Home, number: i64, text: str) needs { storage.Storage } fails { Trouble } {
+/// Makes the version that the catalog has at `at` the one that readers without a catalog find. When another process
+/// moved the row on meanwhile, the hint is its business: this one must not turn it back.
+fn publish(h: Home, number: i64, text: str, at: str) needs { sql.Db, storage.Storage } fails { Trouble } {
     write_there(h, "v$number$SUFFIX", std.bytes.of_str(text))?
+    let now = catalog_row(h.ident) catch { e => fail sql_trouble(e) }
+    if now != .Some(at.clone()) { fail .Again }
     write_there(h, HINT, std.bytes.of_str("$number"))?
 }
 
@@ -152,10 +168,19 @@ fn move_to(h: Home, from: Option<str>, to: str) needs { sql.Db } fails { Trouble
     }
 }
 
+/// The texts for one line of the log.
+fn reasons(why: [str]) -> str {
+    let first = [why[i].clone() for i in 0u64..std.num.min(why.len(), 10)]
+    if why.len() > 10 { first.push("and ${why.len() - 10} more") }
+    std.text.join(first, "; ")
+}
+
 /// The current version. Puts right what a crash or a restore left, before it returns. `uuid` is a new one, for a file
-/// that this can need.
+/// that this can need. Only one process may write to a table: two that do so lose no commit in the catalog, but the
+/// published version can be behind until the next call.
 pub fn open_table(h: Home, uuid: str) -> Opened needs { sql.Db, storage.Storage } fails { Trouble } {
     let row = catalog_row(h.ident) catch { e => fail sql_trouble(e) }
+    if row is .Some(at) && at.is_empty() { fail .Damaged { text: "the catalog has a row for the table, and no location in it" } }
     let row_name: Option<str> = if row is .Some(at) { .Some(name_in(h, at)?) } else { .None }
     let level = storage.Storage.list_level(h.store, "${h.dir}/metadata/") catch { e => fail store_trouble(e) }
     let all: Vec<Version> = []
@@ -166,54 +191,76 @@ pub fn open_table(h: Home, uuid: str) -> Opened needs { sql.Db, storage.Storage 
             all.push(v)
         }
     }
+    // The newest first, and of one number the published one.
+    all.sort_by({ a, b => if a.number != b.number { b.number.cmp(a.number) } else { b.copy.cmp(a.copy) } })
     let why: Vec<str> = []
     let hint: Option<i64> = .None
+    // Whether a reader that takes the text as it is finds the file.
+    let plain = false
     if read_there(h, HINT)? is .Some(b) {
-        let n: Option<i64> = try (std.text.from_utf8(b) ?? "").trim().parse_i64()
-        if n is .Some(n) && n >= 0 && n < MOST_VERSION { hint = .Some(n); highest = std.num.max(highest, n) } else { why.push("$HINT has no number") }
+        let text = std.text.from_utf8(b) ?? ""
+        let n: Option<i64> = try text.trim().parse_i64()
+        if n is .Some(n) && n >= 0 && n < MOST_VERSION { hint = .Some(n); plain = "$n" == text; highest = std.num.max(highest, n) } else { why.push("$HINT has no number") }
     }
     let row_number: Option<i64> = if row_name is .Some(name) {
         let .Some(v) = version_of(name) else { fail .Damaged { text: "the catalog names $name, which is no version of a table" } }
         highest = std.num.max(highest, v.number)
         .Some(v.number)
     } else { .None }
-
     let current: Option<Whole> = if row_name is .Some(name) { read_version(h, name, mut why)? } else { .None }
-    // Mostly both are the same version, and its manifests are read once.
-    let published: Option<Whole> = if hint is .Some(n) {
-        if current is .Some(c) && read_there(h, "v$n$SUFFIX")? is .Some(b) && b == std.bytes.of_str(c.text) { .Some(c.clone()) } else { read_version(h, "v$n$SUFFIX", mut why)? }
-    } else { .None }
+    // Nearly always: the catalog and the directory agree.
+    if current is .Some(c) && hint == row_number && plain && !newer_copy(all, hint ?? 0) && read_there(h, "v${hint ?? 0}$SUFFIX")? is .Some(b) && b == std.bytes.of_str(c.text) {
+        let .Some(c) = move current else { fail .Again }
+        return Opened { table: .Some(Open { metadata: c.metadata, location: row ?? "", loaded: c.loaded }), highest, repaired: why }
+    }
+
+    let published: Option<(Whole, i64)> = .None
+    if hint is .Some(n) && read_version(h, "v$n$SUFFIX", mut why)? is .Some(w) { published = .Some((w, n)) }
+    // A newer version of the same table that is not named by the hint: the process ended before the hint, and then the
+    // catalog was restored. Without a row nobody can say that it is the same table.
+    let same_as: Option<str> = if row.is_none() { .None } else if current is .Some(c) { .Some(c.metadata.uuid.clone()) } else if published is .Some((p, _)) { .Some(p.metadata.uuid.clone()) } else { .None }
+    let tries = 0u64
+    if same_as is .Some(id) {
+        let low = std.num.max(if published is .Some((_, n)) { n } else { -1 }, if current.is_some() { (row_number ?? 0) - 1 } else { -1 })
+        for v in all {
+            if v.number <= low { break }
+            if !v.copy || hint == .Some(v.number) { continue }
+            tries = one_more(tries, why)?
+            if read_version(h, v.name, mut why)? is .Some(w) && w.metadata.uuid == id { published = .Some((w, v.number)); break }
+        }
+    }
     // What wins, and its number.
     let chosen: Option<(Whole, i64)> = .None
-    if published is .Some(p) && hint is .Some(n) {
+    if published is .Some((p, n)) {
+        chosen = .Some((p.clone(), n))
         if current is .Some(c) && row_number is .Some(r) {
-            if c.text == p.text && r == n && !newer_copy(all, n) { return Opened { table: .Some(Open { metadata: c.metadata.clone(), location: row ?? "", loaded: c.loaded.clone() }), highest, repaired: why } }
             let same = c.metadata.uuid == p.metadata.uuid
-            if same && r > n { chosen = .Some((c.clone(), r)) } else {
-                if !(c.text == p.text) && (!same || r == n) { why.push("the catalog has version $r of the table ${c.metadata.uuid}, and version $n of ${p.metadata.uuid} is published: the published one counts") }
-                chosen = .Some((p.clone(), n))
-            }
-        } else { chosen = .Some((p.clone(), n)) }
+            if r > n { chosen = .Some((c.clone(), r)) }
+            if !(c.text == p.text) && (!same || r == n) { why.push("the catalog has version $r of the table ${c.metadata.uuid}, and version $n of ${p.metadata.uuid} is published: ${if r > n { "that of the catalog" } else { "the published one" }} counts") }
+        }
     } else if current is .Some(c) && row_number is .Some(r) { chosen = .Some((c.clone(), r)) } else {
-        // The newest that is whole: first those that were published once. Without a row the others were never
-        // committed.
-        for copy in [true, false] {
-            if chosen.is_some() || (!copy && row.is_none()) { continue }
-            let some = [v.clone() for v in all if v.copy == copy]
-            some.sort_by({ a, b => b.number.cmp(a.number) })
-            for v in some {
-                if chosen.is_none() && read_version(h, v.name, mut why)? is .Some(w) { chosen = .Some((w.clone(), v.number)) }
+        // The newest that is whole and was committed for certain: it was published once, or the row had it before.
+        // Then the others, which may never have been committed; without a row they never were.
+        let before = if row.is_some() { previous_row(h.ident) catch { e => fail sql_trouble(e) } } else { "" }
+        for certain in [true, false] {
+            if !certain && row.is_none() { break }
+            for v in all {
+                if chosen.is_some() { break }
+                if (v.copy || before.ends_with("/${v.name}")) != certain { continue }
+                tries = one_more(tries, why)?
+                if read_version(h, v.name, mut why)? is .Some(w) { chosen = .Some((w, v.number)) }
             }
         }
     }
     let .Some((whole, number)) = chosen else {
-        if row is .Some(at) { fail .Damaged { text: "the catalog names $at, and no version of the table can be read: ${std.text.join(why, "; ")}" } }
+        if row is .Some(at) { fail .Damaged { text: "the catalog names $at, and no version of the table can be read: ${reasons(why)}" } }
         if !why.is_empty() { why.push("none of these versions is whole, and the catalog has no table: a new one is made") }
         return Opened { table: .None, highest, repaired: why }
     }
 
     // A published version above the chosen one would be taken for a newer one by Go Arc.
     let to = if newer_copy(all, number) { highest + 1 } else { number }
+    if to >= MOST_VERSION { fail no_number() }
     let at = (row ?? "").clone()
     if row_number != .Some(to) || current.is_none() || !same_text(current, whole) {
         let name = file_name(to, uuid)
@@ -222,13 +269,21 @@ pub fn open_table(h: Home, uuid: str) -> Opened needs { sql.Db, storage.Storage 
         move_to(h, row, at)?
         why.push("the catalog names version $to now")
     }
-    if hint != .Some(to) || !same_text(published, whole) {
-        publish(h, to, whole.text)?
+    let there = if published is .Some((p, n)) { n == to && p.text == whole.text } else { false }
+    if hint != .Some(to) || !plain || !there {
+        publish(h, to, whole.text, at)?
         why.push("version $to is published")
     }
     highest = std.num.max(highest, to)
-    Opened { table: .Some(Open { metadata: whole.metadata.clone(), location: at.clone(), loaded: whole.loaded.clone() }), highest, repaired: why }
+    Opened { table: .Some(Open { metadata: whole.metadata.clone(), location: at, loaded: whole.loaded.clone() }), highest, repaired: why }
 }
+
+fn one_more(tries: u64, why: [str]) -> u64 fails { Trouble } {
+    if tries == MAX_TRIES { fail .Damaged { text: "none of $MAX_TRIES versions can be used, and there are more: ${reasons(why)}" } }
+    tries + 1
+}
+
+fn no_number() -> Trouble { .Damaged { text: "a file of the table or $HINT has a number so high that none is left for the next version" } }
 
 fn newer_copy(all: [Version], n: i64) -> bool { all.any({ v => v.copy && v.number > n }) }
 fn same_text(a: Option<Whole>, b: Whole) -> bool { if a is .Some(a) { a.text == b.text } else { false } }
@@ -238,8 +293,10 @@ fn same_text(a: Option<Whole>, b: Whole) -> bool { if a is .Some(a) { a.text == 
 pub struct Done { pub location: str, pub number: i64, pub unpublished: Option<str> }
 
 /// Writes a commit that was made from what [[open_table]] returned: `row` is its location, or None for a new table.
+/// A commit and a `uuid` are for one call: after an error, open the table again and make a new commit.
 pub fn write_commit(h: Home, c: Commit, row: Option<str>, highest: i64, uuid: str) -> Done needs { sql.Db, storage.Storage } fails { Trouble } {
     let number = highest + 1
+    if number >= MOST_VERSION { fail no_number() }
     let text = write_metadata(c.metadata)
     let name = file_name(number, uuid)
     let written: Vec<str> = []
@@ -253,15 +310,15 @@ pub fn write_commit(h: Home, c: Commit, row: Option<str>, highest: i64, uuid: st
         write_there(h, name, std.bytes.of_str(text))?
     }
     if wrote is .Err(e) {
-        // Nobody knows these files yet. What cannot be removed now is swept later.
+        // They have new names, and nobody knows them yet. What cannot be removed now is swept later.
         let _ = try storage.Storage.delete_batch(h.store, written)
         fail e
     }
     let at = "${h.base()}/metadata/$name"
     // From here on the files stay, also after an error: the row can name them all the same.
     move_to(h, row, at)?
-    let out = Done { location: at, number, unpublished: .None }
-    if (try publish(h, number, text)) is .Err(e) { out.unpublished = .Some(e.text()) }
+    let out = Done { location: at.clone(), number, unpublished: .None }
+    if (try publish(h, number, text, at)) is .Err(e) { out.unpublished = .Some(e.text()) }
     out
 }
 
