@@ -309,9 +309,38 @@ const LEFT_RUNS: str = "SELECT execution_id, query_id, database, measurement, fi
 fn finish_earlier(id: i64, cancel: server.Cancel) needs { sql.Db, RowSink, compaction.FileLocks, std.Log } fails { NoRun } {
     let left = sql.query_as<Unpublished>("$LEFT_RUNS WHERE query_id = ? ORDER BY rowid", [.Int(id)]) catch { e => fail NoRun { status: 503, text: "cannot tell whether an earlier run has ended: $e" } }
     for u in left {
-        let why = finish_locked(u, cancel)
+        let why = finish_locked(u, FILES_WAIT, cancel)
         if !why.is_empty() { fail NoRun { status: 503, text: "the rows of an earlier run do not show yet: $why" } }
     }
+}
+
+/// Whether a run that writes to `databases` is noted in the open file but not published. No name means any database.
+pub fn has_unpublished(databases: Vec<str>) -> bool needs { sql.Db } fails { sql.Error } { !unpublished_in(databases)?.is_empty() }
+
+priv fn unpublished_in(databases: Vec<str>) -> Vec<Unpublished> needs { sql.Db } fails { sql.Error } {
+    // A file that has never had continuous queries.
+    if sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE name = 'continuous_query_outputs'", [])? == 0 { return [] }
+    sql.query_as<Unpublished>("$LEFT_RUNS ORDER BY rowid", [])?.filter { u => databases.is_empty() || databases.contains(u.database) }
+}
+
+/// Publishes the runs that [[has_unpublished]] sees. The first reason why one could not be, or "". From `end` on it begins no
+/// further one; one that has begun may finish.
+pub fn publish_unpublished(databases: Vec<str>, end: u64, cancel: server.Cancel) -> str needs { sql.Db, RunSlots, RowSink, compaction.FileLocks, std.Log, std.sys.Clock } {
+    let first = ""
+    let left = unpublished_in(databases) catch { e => return "cannot tell whether runs of continuous queries wait to be published: $e" }
+    for u in left {
+        let why = "a run of the query goes on"
+        let left_ns = end.saturating_sub(std.sys.Clock.now())
+        if left_ns == 0 { why = "no time was left for it" } else if RunSlots.take(u.query_id) {
+            defer RunSlots.give(u.query_id)
+            why = finish_locked(u, std.time.Duration { ns: std.num.min(left_ns, FILES_WAIT.ns.to_u64()).to_i64() }, cancel)
+        }
+        if !why.is_empty() && first.is_empty() {
+            let name = match try continuous_query(u.query_id) { .Ok(.Some(q)) => q.name.clone(), _ => "${u.query_id}" }
+            first = "the rows of continuous query ${quoted(name)} for ${u.database}/${u.measurement} from ${u.start_time} to ${u.end_time} (run ${u.execution_id}) could not be published: $why"
+        }
+    }
+    first
 }
 
 /// Publishes a noted run of earlier. When its files were deleted with the database, only the note goes.
@@ -328,12 +357,15 @@ fn finish_or_give_up(u: Unpublished, cancel: server.Cancel) -> bool needs { sql.
 }
 
 /// Why it did not work, or "".
-fn finish_locked(u: Unpublished, cancel: server.Cancel) -> str needs { sql.Db, RowSink, compaction.FileLocks, std.Log } {
-    let hold = compaction.FileLocks.hold("${u.database}/${u.measurement}/", FILES_WAIT) catch {
+fn finish_locked(u: Unpublished, wait: std.time.Duration, cancel: server.Cancel) -> str needs { sql.Db, RowSink, compaction.FileLocks, std.Log } {
+    let hold = compaction.FileLocks.hold("${u.database}/${u.measurement}/", wait) catch {
         compaction.Busy { reason, .. } => return reason.clone(),
         std.tasks.Cancelled {} => return STOPS.clone(),
     }
     defer compaction.FileLocks.release(move hold)
+    // The start of the server, a run or a backup may have published it since it was read. Its files are gone then, and it
+    // would be taken for lost.
+    if (try is_noted(u.execution_id)) is .Ok(false) { return "" }
     match try finish_or_give_up(u, cancel) { .Ok(_) => "", .Err(e) => sink_text(e) }
 }
 
