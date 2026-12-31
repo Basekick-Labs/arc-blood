@@ -1,0 +1,130 @@
+namespace arc
+
+/// Opens the certificate for `server.tls_enabled`, or gives `.None` when that is off. Every fault
+/// stops the start, also a value such as `yes`, which Go Arc reads as off: the server never falls back
+/// to plain HTTP. No text here holds a part of the key.
+fn open_certificate(s: arc_config.Settings, mut warnings: Vec<arc_config.Warning>) -> Option<tls.Server> needs { std.sys.Clock, std.sys.Fs, tls.Tls } fails { CannotStart } {
+    if !clear_switch("server.tls_enabled", s.flag("server.tls_enabled"), s.text("server.tls_enabled"))? {
+        // The values are not shown: one may be the key itself.
+        if !s.text("server.tls_cert_file").is_empty() || !s.text("server.tls_key_file").is_empty() {
+            warnings.push(arc_config.Warning { key: "server.tls_enabled", value: "false", message: "server.tls_cert_file or server.tls_key_file is set but server.tls_enabled is off: Arc serves plain HTTP. Turn it on, or leave the files out" })
+        }
+        return .None
+    }
+    let cert_path = s.text("server.tls_cert_file")
+    let key_path = s.text("server.tls_key_file")
+    if cert_path.is_empty() { fail tls_fault("TLS enabled but server.tls_cert_file not specified") }
+    if key_path.is_empty() { fail tls_fault("TLS enabled but server.tls_key_file not specified") }
+    let chain = pem_file("certificate", "server.tls_cert_file", cert_path)?
+    // The key can be in it, too.
+    defer std.crypto.Wipe.wipe_in_place(mut chain)
+    let key = pem_file("key", "server.tls_key_file", key_path)?
+    defer std.crypto.Wipe.wipe_in_place(mut key)
+    let cert_file = shown(cert_path)
+    let key_file = shown(key_path)
+    let certificates = pem_blocks(chain.view_of(), false)
+    // A certificate without its last line takes what follows it along.
+    defer std.crypto.Wipe.wipe_in_place(mut certificates)
+    if certificates.is_empty() { fail tls_fault("no certificate in $cert_file: PEM text with BEGIN CERTIFICATE is needed") }
+    let secret = pem_blocks(key.view_of(), true)
+    defer std.crypto.Wipe.wipe_in_place(mut secret)
+    if secret.is_empty() { fail tls_fault("no private key in $key_file: PEM text with BEGIN PRIVATE KEY is needed") }
+    try {
+        let identity = tls.ServerIdentity.from_pem(certificates.view_of(), secret.view_of(), [])?
+        if not_valid_now(identity.chain[0]) is .Some(why) {
+            warnings.push(arc_config.Warning { key: "server.tls_cert_file", value: cert_path.clone(), message: "The TLS certificate in $cert_file $why: clients that check it will not connect" })
+        }
+        // One certificate for every name, also one that it does not cover, as in Go Arc.
+        .Some(tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0) })?)
+    } catch {
+        tls.ServerConfigError.BadChain { fault, depth } => fail tls_fault(chain_fault(fault, depth, cert_file))
+        tls.ServerConfigError.KeyMismatch => fail tls_fault("the key in $key_file does not belong to the first certificate in $cert_file; the server's own certificate comes first")
+        tls.ServerConfigError.EncryptedKey => fail tls_fault("the key in $key_file is encrypted; Arc needs it without a password")
+        tls.ServerConfigError.UnsupportedKey => fail tls_fault("the key in $key_file is damaged or of a kind that is not supported: use $KEYS")
+        tls.ServerConfigError.ChainTooLarge => fail tls_fault("there are too many certificates in $cert_file")
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => fail tls_fault("the TLS library does not take the certificate in $cert_file with the key in $key_file")
+        _ => fail tls_fault("the certificates in $cert_file or the key in $key_file cannot be read: the PEM text is damaged, or the key is of a kind that Arc does not read, such as an OpenSSH or a DSA key")
+    }
+}
+
+priv const KEYS: str = "P-256, P-384, Ed25519, or plain RSA (not RSA-PSS) with 2048 to 4096 bits, a multiple of 8"
+
+/// Tried with OpenSSL and with macOS's LibreSSL.
+priv const SELF_SIGNED: str = "openssl req -x509 -newkey rsa:2048 -nodes -keyout arc.key -out arc.crt -days 365 -subj /CN=arc.example.com -addext subjectAltName=DNS:arc.example.com -addext basicConstraints=critical,CA:FALSE"
+
+priv fn tls_fault(text: str) -> CannotStart { CannotStart { text: "TLS configuration error: $text" } }
+
+priv fn chain_fault(fault: tls.CertError, depth: u8, file: str) -> str {
+    let which = if depth == 0 { "the first certificate in $file" } else { "certificate ${depth + 1} in $file" }
+    match fault {
+        .CaAsLeaf => "$which is marked as a CA, and this port of Arc does not serve with such a certificate. In a chain the server's own certificate comes first. A self-signed one that works, with your own host name: $SELF_SIGNED"
+        .NotVersion3 => "$which is not of X.509 version 3, which this port of Arc needs. A self-signed one that works, with your own host name: $SELF_SIGNED"
+        .UnsupportedKey => "$which has a key that this port of Arc does not support: use $KEYS, with the usual exponent 65537. A root certificate at the end of the file can be left out"
+        // Here `depth` is that of the certificate whose signer is looked for.
+        .UnknownIssuer | .BadSignature => "certificate ${depth + 2} in $file did not sign the one before it: the file holds the server's certificate, then the one that signed it, and so on, and nothing else"
+        .ExtendedKeyUsage => "$which has an extended key usage that this port of Arc does not take: a server's own names serverAuth, not anyExtendedKeyUsage, and is not critical. It can also be left out"
+        .KeyUsage => "$which has a key usage that does not fit: a server's own has digitalSignature and not keyCertSign, and that of one that signs others has keyCertSign"
+        .UnsupportedSignature => "$which is signed in a way that this port of Arc does not support, such as with SHA-1: have it signed with SHA-256. A root certificate at the end of the file can be left out"
+        .BadEncoding => "$which breaks a rule of RFC 5280 that this port of Arc insists on. Common causes: basicConstraints with CA:TRUE that is not critical, a critical subjectAltName next to a subject, an issuer without a name, or serial number 0. A self-signed one that works, with your own host name: $SELF_SIGNED"
+        .NotCa => "$which signs the one before it but is not marked as a CA; the file holds each certificate once"
+        .NameConstraints => "$which has name constraints: only a certificate that signs others may have them"
+        .PathLenExceeded => "$which may not have so many certificates between itself and the server's own: its pathlen is too small"
+        .ChainTooDeep => "$file holds too many certificates"
+        .UnknownCriticalExtension => "$which has a critical extension that this port of Arc does not know"
+        other => "$which cannot be used: ${std.text.show(other)}"
+    }
+}
+
+/// A path for a message: quoted when it holds anything that a terminal does not print as it is.
+priv fn shown(path: str) -> str {
+    let quoted = gocompat.quote(std.bytes.of_str(path))
+    if quoted == "\"$path\"" { path.clone() } else { quoted }
+}
+
+/// Far above any chain. A larger file is something else.
+priv const MAX_PEM: u64 = 1_048_576
+
+priv fn pem_file(what: str, setting: str, path: str) -> Vec<u8> needs { std.sys.Fs } fails { CannotStart } {
+    // Someone may have put the key itself into the setting, in one of its many forms. So the value is
+    // shown only when a file of that name exists.
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Err(e) {
+        fail tls_fault(if e.kind == .NotFound { "TLS $what file not found: $setting must be the path of a file with the PEM text" } else { "cannot access TLS $what file: $setting is the path of a file with the PEM text, and Arc needs access to it: ${e.kind.message()}" })
+    }
+    if license.odd_file(path, MAX_PEM) is .Some(why) { fail tls_fault("TLS $what file ${shown(path)} $why") }
+    std.sys.Fs.read(path) catch { e => fail tls_fault(match e.kind {
+        .IsDir => "TLS $what path is a directory, not a file: ${shown(path)}"
+        _ => "cannot access TLS $what file ${shown(path)}: ${e.kind.message()}"
+    }) }
+}
+
+/// The certificates in `text`, or the first private key. Go skips everything else; Blood's reader refuses it.
+fn pem_blocks(text: [u8], key: bool) -> Vec<u8> {
+    // At once, so that no older copy of a key stays in memory.
+    let out: Vec<u8> = Vec.with_capacity(text.len() + 1)
+    let inside = false
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at
+        while end < text.len() && text[end] != 10 { end += 1 }
+        let line = std.bytes.trim_ascii_end(text[at..end])
+        at = end + 1
+        if !inside {
+            if !line.starts_with(std.bytes.of_str("-----BEGIN ")) || !line.ends_with(std.bytes.of_str(if key { "PRIVATE KEY-----" } else { "-----BEGIN CERTIFICATE-----" })) { continue }
+            inside = true
+        }
+        for b in line { out.push(b) }
+        out.push(10)
+        if line.starts_with(std.bytes.of_str("-----END ")) {
+            if key { return out }
+            inside = false
+        }
+    }
+    out
+}
+
+priv fn not_valid_now(der: Vec<u8>) -> Option<str> needs { std.sys.Clock } {
+    // The library has read it before, so this does not fail.
+    let cert = tls.Cert.parse(der.view_of()) catch { tls.CertRejected { .. } => return .None }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    if now > cert.not_after { .Some("has expired") } else if now < cert.not_before { .Some("is not valid yet") } else { .None }
+}

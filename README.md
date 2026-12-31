@@ -13,7 +13,7 @@ A feature counts as working only when the conformance tests get the same answers
 
 | Area | State |
 |---|---|
-| Server, `/health`, `/ready` | In progress: routing, limits, timeouts and shutdown; no TLS |
+| Server, `/health`, `/ready` | In progress: routing, limits, timeouts, shutdown, and TLS 1.3 |
 | Configuration, logging, metrics | Started: configuration, log, metrics that other units have yet to fill |
 | Authentication and tokens | In progress: tokens are checked and managed; no RBAC |
 | Enterprise license | In progress: a license file is loaded; no activation with `license.key`, and `max_cores` limits only the threads for queries |
@@ -24,7 +24,8 @@ A feature counts as working only when the conformance tests get the same answers
 | Compaction | Started |
 | Databases, delete, retention, continuous queries | In progress: databases, retention policies and continuous query definitions; an administrator can delete a database, run a retention policy, and see what a delete of rows would affect; nothing runs by itself yet |
 | Imports | Started: CSV, line protocol and TLE files |
-| MQTT, backup, Iceberg, Flight SQL | Not started |
+| MQTT | In progress: the client's protocol ([spec](docs/spec/mqtt.md)); not in the server yet |
+| backup, Iceberg, Flight SQL | Not started |
 | Audit log (Enterprise) | Works over HTTP |
 | Enterprise features: clustering, RBAC, tiering | Not started |
 

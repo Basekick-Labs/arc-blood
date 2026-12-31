@@ -1,0 +1,86 @@
+# MQTT subscriptions (pkg/mqtt)
+
+Reference: Go Arc `047188b2`. **[O]** = observed by running it with mosquitto 2. Sources: `internal/mqtt` and `internal/api/mqtt*.go`. Arc connects to brokers as a client, subscribes to topics, and writes what arrives as rows. This text states what the port does. Tables, stored passwords, routes and the JSON of requests and answers are Go Arc's, so each of the two servers can use the other's subscriptions.
+
+## 1. The connection
+
+- **Protocol:** MQTT 3.1.1; after a refusal with code 1 (protocol version) once more with 3.1. The port sends CONNECT, SUBSCRIBE, UNSUBSCRIBE, PUBACK, PUBREC, PUBCOMP, PINGREQ and DISCONNECT, and never publishes.
+- **Broker URL:** `tcp://` and `mqtt://` are plain, `ssl://` and `mqtts://` use TLS 1.3 with the system's roots or those of `tls_ca_path`. Without a port: 1883 and 8883. The scheme alone decides, so `tls_enabled` with a plain scheme is refused when a subscription is created or changed; a stored one runs without encryption, logs a warning, and says so in its status: `"unencrypted": true` in `stats`.
+- **Refused for now, with a reason:** `ws://`, `wss://`, `tls_insecure_skip_verify`, and `tls_cert_path` with `tls_key_path` (Blood's TLS client has neither an unchecked mode nor client certificates).
+- **Sizes are checked before memory is taken.** The first packet must be CONNACK. Any packet but PUBLISH may have at most 64 KiB. A payload above `mqtt.max_message_bytes` is read and thrown away in pieces, acknowledged, counted as failed and logged. A malformed packet closes the connection, which is then opened again.
+- **Answers** to CONNECT, SUBSCRIBE and UNSUBSCRIBE must come within `connect_timeout_seconds`. Time in which the port doesn't read doesn't count, and neither does the time of messages that come before SUBACK. Other packets don't extend it.
+- **Topics:** 1 to 1000 for a subscription, each of 1 to 65535 bytes. `$share/<group>/` and `$queue/` in front are for the broker.
+- **Keep-alive:** PINGREQ when nothing was sent for `keep_alive_seconds`; no packet from the broker for 60 s after one ends the connection.
+- **Reconnect:** after 1 s, then twice as long each time, up to `reconnect_max_seconds`, until it works or the subscription is stopped. Each try counts in `reconnects`.
+- **Messages can arrive before SUBACK**, right after CONNACK, when the broker kept them for the session. They are stored like all others.
+- A subscription is connected when the broker has accepted CONNECT and answered every SUBSCRIBE. A topic that the broker refuses (0x80) is an error in the log and the others go on. One that gets a lower QoS than asked for is a warning: with QoS 0 nothing is acknowledged.
+
+## 2. Acknowledgement
+
+A message is acknowledged after its rows are as safe as those of an HTTP write in the same mode: in the write-ahead log with `durable`, in the buffer otherwise.
+
+| Message | What happens |
+|---|---|
+| stored | acknowledged |
+| can never be stored: neither MessagePack nor JSON, a bad measurement or database name, a value that its column cannot take, too large | acknowledged, counted in `messages_failed`, logged at most once in 10 minutes per topic and reason |
+| cannot be stored now: buffer full, WAL volume low or not durable, license, database being deleted or restored, a write that the log did not take | **kept and tried again**, after 250 ms at first and then at growing distances up to a minute, until it is stored, the subscription stops, or there is no room for it any more (section 4). Meanwhile nothing more is read, so the broker keeps the rest. PINGREQ goes on, and its answer is not awaited. When the connection ends meanwhile, the message stays here until the broker has answered the next CONNECT: if it has kept the session it sends the message again, and this one is dropped; otherwise, and with QoS 0, this one is tried on. One log line when it begins to wait and one when it is stored |
+| the subscription or Arc stops while it waits | not acknowledged. The broker sends it again if it keeps a session (`clean_session=false`) and the message came to this one with QoS 1 or 2; otherwise it is lost |
+| the subscription or Arc stops while it is being written | the write ends first, and then it is acknowledged |
+
+- Of a message with rows for several measurements only the batches that are not stored yet are tried again.
+- **A message can arrive twice**: when the connection or Arc ends between the write and the acknowledgement, the broker sends it again and its rows are written again. With QoS 2 the port remembers the ids of messages that it stored and that are not finished, until the broker says that it has no session. So the end of the process can repeat one, so can the end of the connection when only some of its batches are stored, and with MQTT 3.1, whose brokers don't say whether they have a session, every new connection can.
+- **A retained message is written again after every connection**, because the broker sends it for each SUBSCRIBE.
+- Which failures are for now and which for ever is one exhaustive `match` over the errors of the write path, so a new kind of error does not build until someone decides.
+- `stats` shows a waiting message as `"waiting": "<reason>"`, and `health` is then `degraded`.
+- With QoS 0, and with `clean_session=true`, what is published while Arc is not connected is lost, unless the broker keeps it on its own account.
+
+## 3. Stopping
+
+- `stop`, `pause` and `delete` unsubscribe from the subscription's topics, so the broker collects nothing more for them. With `clean_session=false` the broker's session itself stays until the broker lets it expire. When there is no accepted connection at that moment, the broker isn't told and goes on collecting.
+- When Arc itself stops it only disconnects. A broker keeps messages for a session with `clean_session=false`, and they arrive after the next start.
+- MQTT stops after the last request and before the buffer's last flush, so that every acknowledged row is stored.
+- A message for a topic that no filter of the subscription matches (from an older session) is acknowledged, dropped and counted.
+
+## 4. Tasks and memory
+
+The client (`Session`) is a state machine without input or output: bytes from the broker and the time go in, bytes to send and at most one message come out, and it gives the next message only after the last one was settled. A driver connects it to a socket.
+
+- **One task serves every broker** with non-blocking sockets and one poller, like the loop of `pkg/server`: connecting, TLS, pings, pauses and reconnecting. It never decodes or writes.
+- **Eight helper tasks** do what can take time: one attempt to store one message, or the lookup of a host name (at most two at a time, so that a slow name server doesn't stop the writes). They hand the result back and wake the loop.
+- All of them start with the server when `mqtt.enabled` is true. Measured [O]: with the machine's cores busy, a task that was already running woke at most 76 ms late, but a new one did not start within 1.5 s. So a subscription never starts a task, and their number is not limited by tasks.
+
+So a subscription holds one message at a time, there is no queue, and one that waits does not hold up the others: it keeps its payload, and gives back the memory for decoding between two attempts.
+
+- `mqtt.max_queued_bytes`: the payloads held by all subscriptions together. A subscription waits for room before it reads a payload. A message that has to wait for its write leaves this account for a second one of the same size, so it never stops the others. When that is full too, the connection is closed instead without an acknowledgement, and opened again after the same growing pause: the message stays with the broker. It is lost with QoS 0 or a broker that kept no session; then it counts as failed.
+- `mqtt.max_decode_bytes`: the estimated memory of decoding, all together. The estimate comes from counting containers and values before anything is decoded. A message that needs more than the whole limit can never be stored.
+- The values are checked at the start: 1 KiB to 256 MiB for `max_message_bytes`, at least 1 MiB for `max_decode_bytes`, and `max_queued_bytes` not below `max_message_bytes`.
+
+## 5. Subscriptions
+
+Table `mqtt_subscriptions` in `arc.db`, with Go's columns, so each of the two servers reads the other's rows. A subscription's status in the table is the one of its last change. Passwords: AES-256-GCM with the key in `ARC_ENCRYPTION_KEY` (32 bytes in base64), nonce first, in base64. A key that is set and cannot be read stops the start. Without a key a password is refused.
+
+- A name and password inside the broker URL are taken out when a subscription is created or changed, and stored in `username` and, encrypted, `password_encrypted`. 400 when the request has other values there. A stored URL with a password is used as it is and masked in every answer and log line.
+- **Routes**, ids 1100-1199, all `Admin`: `GET /api/v1/mqtt/stats`, `GET /api/v1/mqtt/health`, and under `/api/v1/mqtt/subscriptions` create, list, get, change, delete, `start`, `stop`, `pause`, `restart`, `stats`. With `mqtt.enabled=false` they answer as Go does: 503 `MQTT subsystem disabled`, and `disabled` from `health`.
+- `start` waits for the broker's answer for up to `connect_timeout_seconds`: 502 when it fails.
+- `stats` of a subscription has the added field `connected`. The metric `arc_mqtt_connected` is 1 while at least one is connected.
+- **At the start of Arc** every subscription with `auto_start` is started in the background. One whose broker is not reachable has the status `error` with the reason, and is tried again like a lost connection.
+
+## 6. From message to rows
+
+MessagePack first, then JSON; a map, or an array of maps (other items are skipped).
+
+- **Database:** that of the topic rule, else of the subscription. **Measurement:** the rule's, else `m`, else `measurement`, else `mqtt`; an empty one counts as absent.
+- **Time:** the first of `t`, `time`, `timestamp` that is above 0. Above 1e18 it is in ns, above 1e15 in us, above 1e12 in ms, else in s. None or 0: the server's time.
+- **Tags:** the strings in `tags`; then those that the topic rule takes from the topic's levels, which replace a tag of the same name in any case.
+- **Fields:** `fields` when it is a map; else every key except `m`, `measurement`, `t`, `time`, `timestamp`, `tags`, `fields`. `null` is no value.
+- **Every number in JSON is a `DOUBLE`**, also `7` [O]; MessagePack keeps its integers. A time in JSON goes through the same 64-bit float, so nanoseconds lose their last digits. A time that is text counts as none; one below 0 is in seconds [O].
+- **The whole message is refused** when a field holds a map or an array, or when its items give one column text and numbers [O]. Text after the JSON value, or a number like `1e400`, makes it unreadable [O].
+- A field whose name cannot be stored is left out with a warning, and the rest is written.
+- **Topic rules:** an exact topic first; then the filter with more literal levels, then more `+`, then without `#`, then by text. `+` and `#` at the front do not match a topic that starts with `$`.
+
+## 7. Parts
+
+1. The client's state machine: packets, sizes, acknowledgement, keep-alive. Nothing in the server uses it yet.
+2. The driver: the loop, its helpers, TLS, reconnect; tests with mosquitto in CI.
+3. Subscriptions: the table, passwords, checks, routes, and the manager that starts and stops clients.
+4. Messages into the buffer, the limits, the stop order. Only with this part does `arc_config` stop refusing `mqtt.enabled=true`.

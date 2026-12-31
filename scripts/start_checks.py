@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Starts the built server with settings that it must refuse, and with a license that it must not trust: `start_checks.py target/arc`.
+"""Starts the built server with settings that it must refuse, with a license that it must not trust, and with TLS: `start_checks.py target/arc`.
 
 A refused start exits with 1, says why, creates no file and shows no token. Each start gets a new,
 empty working directory, which also holds its data.
 """
 
 import json
+import base64
 import os
 import re
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -19,6 +21,7 @@ import urllib.request
 BINARY = os.path.abspath(sys.argv[1])
 TOKEN = re.compile(r"[A-Za-z0-9_-]{30,}")
 failures = 0
+CERTIFICATES = tempfile.mkdtemp()
 
 
 def ok(name, right, detail=""):
@@ -38,6 +41,7 @@ def start(where, **settings):
 
 
 def refused(name, want, **settings):
+    """Its two outputs."""
     with tempfile.TemporaryDirectory() as where:
         p = start(where, **settings)
         try:
@@ -46,7 +50,8 @@ def refused(name, want, **settings):
             p.kill()
             out, err = p.communicate()
         ok(f"{name}: exit code 1 and the reason", p.returncode == 1 and want in err, (p.returncode, end_of(err)))
-        ok(f"{name}: no file and no token", not os.listdir(where) and not TOKEN.search(out + err), (os.listdir(where), end_of(out), end_of(err)))
+        ok(f"{name}: no file and no token", not os.listdir(where) and not TOKEN.search((out + err).replace(CERTIFICATES, "")), (os.listdir(where), end_of(out), end_of(err)))
+        return out, err
 
 
 def free_port():
@@ -62,7 +67,6 @@ with socket.socket() as taken:
 refused("a name as host", "server.host is not an address to listen on: example.org", ARC_SERVER_HOST="example.org")
 refused("an address of another machine", "Cannot listen on server.host \"192.0.2.1\"", ARC_SERVER_HOST="192.0.2.1", ARC_SERVER_PORT=free_port())
 refused("a port that does not exist", "server.port: address 70000: invalid port", ARC_SERVER_PORT="70000")
-refused("TLS, which is not here yet", "server.tls_enabled", ARC_SERVER_TLS_ENABLED="true")
 refused("an unknown sync mode of the log", "wal.sync_mode must be fsync, fdatasync or async, got \"none\"", ARC_WAL_ENABLED="true", ARC_WAL_SYNC_MODE="none")
 
 with tempfile.TemporaryDirectory() as where:
@@ -132,15 +136,137 @@ with tempfile.TemporaryDirectory() as where:
     )
 
 
-def good(name, token=False, **settings):
+LEAF = ("-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1", "-addext", "basicConstraints=critical,CA:FALSE")
+
+
+def openssl(*args):
+    subprocess.run(["openssl", *args], check=True, capture_output=True, cwd=CERTIFICATES)
+
+
+def self_signed(name, kind="rsa:2048", *extra):
+    openssl("req", "-x509", "-newkey", *kind.split(), "-nodes", "-keyout", name + ".key", "-out", name + ".crt", "-days", "2", "-subj", "/CN=localhost", *extra)
+
+
+def text(name):
+    with open(os.path.join(CERTIFICATES, name)) as f:
+        return f.read()
+
+
+def write(name, data):
+    with open(os.path.join(CERTIFICATES, name), "w") as f:
+        f.write(data)
+
+
+def signed(name, by, extensions, kind="ec -pkeyopt ec_paramgen_curve:P-256"):
+    """A certificate signed by the one called `by`."""
+    openssl("req", "-newkey", *kind.split(), "-nodes", "-keyout", name + ".key", "-out", name + ".csr", "-subj", f"/CN={name}")
+    write(name + ".ext", extensions)
+    openssl("x509", "-req", "-in", name + ".csr", "-CA", by + ".crt", "-CAkey", by + ".key", "-CAcreateserial", "-days", "2", "-extfile", name + ".ext", "-out", name + ".crt")
+
+
+def tls(cert, key=None):
+    return {"ARC_SERVER_TLS_ENABLED": "true", "ARC_SERVER_TLS_CERT_FILE": cert and os.path.join(CERTIFICATES, cert), "ARC_SERVER_TLS_KEY_FILE": os.path.join(CERTIFICATES, key or cert.replace(".crt", ".key"))}
+
+
+self_signed("good", "rsa:2048", *LEAF)
+self_signed("other", "rsa:2048", *LEAF)
+self_signed("root", "rsa:2048", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+signed("middle", "root", "basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,digitalSignature,keyCertSign,cRLSign\nextendedKeyUsage=serverAuth,clientAuth\n")
+signed("leaf", "middle", "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n")
+write("chain.crt", text("leaf.crt") + text("middle.crt"))
+write("chain.key", text("leaf.key"))
+write("wrong_order.crt", text("middle.crt") + text("leaf.crt"))
+write("wrong_order.key", text("leaf.key"))
+write("extra.crt", text("leaf.crt") + text("other.crt"))
+write("extra.key", text("leaf.key"))
+# One file with everything, and text around the blocks, as some tools write it.
+openssl("ecparam", "-name", "prime256v1", "-genkey", "-out", "params.key")
+openssl("req", "-x509", "-key", "params.key", "-out", "params.crt", "-days", "2", "-subj", "/CN=localhost", *LEAF)
+write("together.crt", "Bag Attributes\r\n    name: arc\r\n" + text("params.crt").replace("\n", " \r\n") + text("params.key"))
+openssl("rsa", "-aes128", "-passout", "pass:secret", "-in", "good.key", "-out", "locked.key")
+write("broken.crt", text("good.crt").replace("\nMII", "\n*II"))
+write("empty.crt", "")
+
+for value in ("yes", "on", "tRue", "2"):
+    refused(f"TLS set to {value}", "server.tls_enabled must be true or false", **{**tls("good.crt"), "ARC_SERVER_TLS_ENABLED": value})
+key = text("params.key")[text("params.key").index("-----BEGIN EC PRIVATE"):]
+for form, value in (("with its frame", key), ("in base64", base64.b64encode(key.encode()).decode()), ("without its frame", "".join(key.split("\n")[1:-2])), ("in one line", key.replace("\n", "\\n"))):
+    for which in ("CERT", "KEY"):
+        name = f"TLS with the key itself {form} as ARC_SERVER_TLS_{which}_FILE"
+        out, err = refused(name, f"server.tls_{which.lower()}_file", **{**tls("good.crt"), f"ARC_SERVER_TLS_{which}_FILE": value})
+        ok(f"{name}: is not shown", not any(value[i:i + 12] in out + err for i in range(30, len(value) - 30, 12)))
+os.mkfifo(os.path.join(CERTIFICATES, "pipe"))
+refused("TLS with a pipe", "is not a regular file", **tls("good.crt", "pipe"))
+refused("TLS with a device", "is not a regular file", **tls("/dev/zero", "good.key"))
+self_signed("client", "rsa:2048", *LEAF, "-addext", "extendedKeyUsage=clientAuth")
+self_signed("cipher", "rsa:2048", *LEAF, "-addext", "keyUsage=critical,keyEncipherment")
+refused("TLS with a certificate for clients", "names serverAuth", **tls("client.crt"))
+refused("TLS with a certificate that may not sign", "digitalSignature", **tls("cipher.crt"))
+for name, extra in (("a critical extended key usage", "extendedKeyUsage=critical,serverAuth"), ("any extended key usage", "extendedKeyUsage=serverAuth,anyExtendedKeyUsage")):
+    self_signed("usage", "rsa:2048", *LEAF, "-addext", extra)
+    refused(f"TLS with {name}", "names serverAuth, not anyExtendedKeyUsage, and is not critical", **tls("usage.crt"))
+self_signed("signs", "rsa:2048", *LEAF, "-addext", "keyUsage=critical,digitalSignature,keyCertSign")
+refused("TLS with a leaf that may sign others", "has digitalSignature and not keyCertSign", **tls("signs.crt"))
+self_signed("loose", "rsa:2048", "-addext", "subjectAltName=critical,DNS:localhost", "-addext", "basicConstraints=critical,CA:FALSE")
+refused("TLS with a certificate that breaks RFC 5280", "a critical subjectAltName next to a subject", **tls("loose.crt"))
+self_signed("limits", "rsa:2048", *LEAF, "-addext", "nameConstraints=critical,permitted;DNS:localhost")
+refused("TLS with name constraints", "has name constraints", **tls("limits.crt"))
+self_signed("unknown", "rsa:2048", *LEAF, "-addext", "1.2.3.4.5=critical,ASN1:NULL")
+refused("TLS with an unknown critical extension", "has a critical extension", **tls("unknown.crt"))
+self_signed("sha1", "rsa:2048", *LEAF, "-sha1")
+refused("TLS with SHA-1", "have it signed with SHA-256", **tls("sha1.crt"))
+signed("below", "good", "basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:localhost\n")
+write("not_ca.crt", text("below.crt") + text("good.crt"))
+refused("TLS with a chain whose signer is no CA", "is not marked as a CA", **tls("not_ca.crt", "below.key"))
+signed("lower", "middle", "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n")
+signed("deep", "lower", "basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:localhost\n")
+write("path.crt", text("deep.crt") + text("lower.crt") + text("middle.crt"))
+refused("TLS with a chain longer than a CA allows", "its pathlen is too small", **tls("path.crt", "deep.key"))
+write("openssh.key", "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n")
+refused("TLS with an OpenSSH key", "such as an OpenSSH or a DSA key", **tls("good.crt", "openssh.key"))
+write("two\nlines.crt", "")
+refused("TLS with a line end in the path", "/two\\nlines.crt\"", **tls("two\nlines.crt", "good.key"))
+write("one\u009bline.crt", "")
+refused("TLS with a terminal's control character in the path", "/one\\u009bline.crt\"", **tls("one\u009bline.crt", "good.key"))
+refused("TLS with a path that is too long", "is the path of a file", **tls("good.crt", "x" * 2000))
+write("large.crt", text("good.crt") + "\n" * (1 << 20))
+refused("TLS with a file above 1 MiB", "is larger than 1048576 bytes", **tls("large.crt", "good.key"))
+refused("TLS without a certificate", "TLS configuration error: TLS enabled but server.tls_cert_file not specified", **tls("", "good.key"))
+refused("TLS with a file that is not there", "TLS configuration error: TLS certificate file not found: server.tls_cert_file must be", **tls("none.crt", "good.key"))
+refused("TLS with a directory", f"TLS configuration error: TLS key path is a directory, not a file: {CERTIFICATES}/", **tls("good.crt", "."))
+refused("TLS with an empty file", "TLS configuration error: no certificate in ", **tls("empty.crt", "good.key"))
+refused("TLS with a damaged certificate", "the PEM text is damaged", **tls("broken.crt", "good.key"))
+refused("TLS with the key of another certificate", "does not belong to the first certificate", **tls("good.crt", "other.key"))
+refused("TLS with a certificate for a key", "TLS configuration error: no private key in ", **tls("good.crt", "good.crt"))
+refused("TLS with an encrypted key", "is encrypted; Arc needs it without a password", **tls("good.crt", "locked.key"))
+refused("TLS with a CA's certificate", "-addext subjectAltName=DNS:arc.example.com -addext basicConstraints=critical,CA:FALSE", **tls("root.crt"))
+refused("TLS with a chain in the wrong order", "the server's own certificate comes first", **tls("wrong_order.crt"))
+refused("TLS with a certificate that does not belong to the chain", "certificate 2 in ", **tls("extra.crt"))
+for name, kind in (("RSA with 1024 bits", "rsa:1024"), ("RSA with 8192 bits", "rsa:8192"), ("P-521", "ec -pkeyopt ec_paramgen_curve:P-521")):
+    self_signed("kind", kind, *LEAF)
+    refused(f"TLS with {name}", "2048 to 4096 bits", **tls("kind.crt"))
+openssl("req", "-new", "-key", "good.key", "-out", "old.csr", "-subj", "/CN=localhost")
+# Which of them writes version 1 depends on its age.
+for tool in ("openssl", "/usr/bin/openssl"):
+    subprocess.run([tool, "x509", "-req", "-in", "old.csr", "-signkey", "good.key", "-days", "2", "-out", "old.crt"], cwd=CERTIFICATES, check=True, capture_output=True)
+    if "Version: 1 " in subprocess.run([tool, "x509", "-in", "old.crt", "-noout", "-text"], cwd=CERTIFICATES, capture_output=True, text=True).stdout:
+        refused("TLS with X.509 version 1", "is not of X.509 version 3", **tls("old.crt", "good.key"))
+        break
+else:
+    ok("a certificate of version 1 can be made", False)
+
+
+
+def good(name, token=False, trust=None, **settings):
     """Starts the server, asks for /health, and stops it. Its two outputs."""
     with tempfile.TemporaryDirectory() as where:
         port = free_port()
         p = start(where, ARC_SERVER_PORT=port, **settings)
+        context = ssl.create_default_context(cafile=os.path.join(CERTIFICATES, trust)) if trust else None
         answer = b""
         for _ in range(300):
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
+                with urllib.request.urlopen(f"{'https' if trust else 'http'}://localhost:{port}/health", timeout=5, context=context) as r:
                     answer = r.read()
                 break
             except OSError as e:
@@ -149,9 +275,11 @@ def good(name, token=False, **settings):
                     break
                 time.sleep(0.1)
         if b'"status":"ok"' in answer:
-            with socket.create_connection(("127.0.0.1", int(port)), timeout=10) as c:
+            with socket.create_connection(("localhost", int(port)), timeout=10) as c:
+                c = context.wrap_socket(c, server_hostname="localhost") if trust else c
                 c.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\nContent-Length: 65537\r\n\r\n")
                 ok(f"{name}: a public route takes no long body without a token", c.recv(12) == b"HTTP/1.1 401")
+                c.close()
         if p.poll() is None:
             p.send_signal(signal.SIGTERM)
         try:
@@ -167,6 +295,13 @@ def good(name, token=False, **settings):
 
 # The same start without a mistake creates files and shows a token, so the checks above can fail.
 good("a good start", token=True)
+for name, trust in (("good", "good.crt"), ("chain", "root.crt")):
+    out, err = good(f"TLS with {name}.crt", trust=trust, **tls(name + ".crt"))
+    ok(f"TLS with {name}.crt: the log says HTTPS and holds no key", "HTTPS" in out and "PRIVATE" not in out + err and text(name + ".key").split("\n")[1] not in out + err)
+good("TLS with one file for all, with text in it", trust="params.crt", **tls("together.crt", "together.crt"))
+for value in ("false", ""):
+    out, err = good(f"TLS files with server.tls_enabled '{value}'", **{**tls("none.crt"), "ARC_SERVER_TLS_ENABLED": value})
+    ok(f"TLS files with server.tls_enabled '{value}': a warning without the paths", "Arc serves plain HTTP" in out and "none.crt" not in out + err)
 
 print(f"{failures} failed")
 sys.exit(failures != 0)
