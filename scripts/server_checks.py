@@ -414,6 +414,16 @@ def streams():
     c = Client(s.port, seconds=3)
     ok("HEAD of a long stream does not keep its worker", c.ask("/none")[0] == 204)
 
+    # The headers come at once, but the next request waits for the handler.
+    for method, path in (("HEAD", "/stubborn/200"), ("GET", "/stubborn/204"), ("GET", "/stubborn/304")):
+        c = Client(s.port)
+        start = time.time()
+        status = c.ask(path, method=method, head_only=True)[0]
+        first = time.time() - start
+        s.lines.clear()
+        after = c.ask("/none")[0]
+        ok(f"{method} {path}: headers first, then its handler, then the next request", first < 0.3 and after == 204 and time.time() - start > 0.38 and s.saw("stubborn was cancelled"), (status, first, after))
+
     stalled = []
     for _ in range(8):
         c = Client(s.port)
