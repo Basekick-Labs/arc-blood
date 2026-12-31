@@ -142,7 +142,7 @@ The two lines about errors, at the end, are looked at first. Of the others the f
 | no row | a published version, or without one the newest whole `v<N>` | the row is made from it |
 | no row | no `v<N>`, only `NNNNN-<uuid>` files | leftovers of a first commit that never ended: a new table, and the sweep removes them |
 | no row | no metadata file, at most a hint or manifests | a new table |
-| no row | `v<N>` files, all of them read and none whole | the directory is renamed aside, and then a new table is made. Nothing is deleted |
+| no row | `v<N>` files, all of them read and none whole | a new table with a number above all of them. The old files stay; the log names them |
 | any | a read fails for another reason than a missing file | an error; nothing is touched, and no other version is taken instead |
 | any | the row, or the version that would be chosen, has a table, list, manifest or metadata location outside this table's directory | an error; nothing is touched. Data files are never in it. A copied directory would otherwise change the original |
 
