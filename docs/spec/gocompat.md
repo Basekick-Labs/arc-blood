@@ -19,6 +19,7 @@ Expected values in `golden_tests.blood` come from Go Arc at 047188b2 (its own fu
 | byte count in a message | `format_bytes(n)` | `formatBytes` (internal/api/msgpack.go:707) |
 | time, duration | `rfc3339`, `rfc3339_nano`, `duration` | `time.RFC3339`, `time.RFC3339Nano`, `Duration.String` |
 | request body into fields, with Go's 400 text | `parse_body(content_type, body, go_type, fields)` | Fiber's `BodyParser` |
+| a map or a list of structs inside a request body | field kinds `.Object`, `.Array`, then `Body.raw`, `json_parts`, `parse_object` | `UnmarshalJSON`, `DisallowUnknownFields` |
 | query parameter | `query_value(raw_query, name)` | Fiber's `Query` |
 | request field lookup | `json_field(node, name)`, `json_key_matches(key, name)` | `json.Unmarshal` into a struct |
 | request body decompression | `gunzip`, `unzstd`, `is_gzip`, `is_zstd` | `decompressGzipPooled`, `decompressZstdPooled` (internal/api/tle.go:442, 510) |

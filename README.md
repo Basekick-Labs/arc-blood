@@ -24,7 +24,7 @@ A feature counts as working only when the conformance tests get the same answers
 | Compaction | Started |
 | Databases, delete, retention, continuous queries | In progress: databases, retention policies and continuous query definitions; an administrator can delete a database, delete rows, and run a retention policy; nothing runs by itself yet |
 | Imports | In progress: CSV, line protocol, TLE and Parquet files; no `types=native` and no `ingest.decimal_columns` for Parquet yet |
-| MQTT | In progress: the client and its connections to brokers ([spec](docs/spec/mqtt.md)); not in the server yet |
+| MQTT | In progress: the client, its connections to brokers, and the table of subscriptions ([spec](docs/spec/mqtt.md)); not in the server yet |
 | Backup | Started; not in the server yet |
 | Iceberg | Not started |
 | Audit log (Enterprise) | Works over HTTP |
@@ -49,6 +49,8 @@ blood test
 mkdir -p target && blood build arc.main -o target/arc
 ./target/arc
 ```
+
+If you copy the server to another place, copy `target/httpfs.duckdb_extension` into the same directory. The server needs it only to query data on S3.
 
 Then, in another terminal:
 
