@@ -8,7 +8,6 @@ struct Model { rows: Vec<RowState>, open: bool }
 fn model_settle(mut m: Model, from: u64, to: u64, state: RowState) {
     if !m.open { return }
     for i in from..std.num.min(to, ROWS) { if m.rows[i] == .Live { m.rows[i] = state } }
-    m.open = m.rows.any({ s => s != .Stored })
 }
 
 /// The rows of an entry that these checkpoints free from replay.
@@ -29,7 +28,7 @@ fn run_model(seed: u64) -> bool fails { Error } {
     let x = seed
     let entry: Token = .Entry { instance: 9, seq: 1 }
     let l = new_ledger()
-    open_account(mut l, entry, ROWS)
+    open_account(mut l, entry, "db", .Some(ROWS))
     let m = Model { rows: Vec.filled(ROWS, RowState.Live), open: true }
     let done: Vec<bool> = Vec.filled(ROWS, false)
     let written = false
@@ -44,16 +43,28 @@ fn run_model(seed: u64) -> bool fails { Error } {
         let from = (x >> 8) % ROWS
         let to = from + 1 + (x >> 16) % ROWS
         let whole = (x >> 24) % 4 == 0
-        let state: RowState = if (x >> 28) % 2 == 0 { .Stored } else { .Failed }
+        let state: RowState = if (x >> 28) % 2 == 0 { .Marking } else { .Failed }
         let was_open = m.open
         let token = part_of(entry, whole, from, to)?
-        let marks = settle(mut l, token, state)
+        let marks: Vec<Token> = []
+        if state == .Marking { marks = settle(mut l, token) } else { fail_rows(mut l, token) }
         if whole { model_settle(mut m, 0, ROWS, state) } else { model_settle(mut m, from, to, state) }
         if state == .Failed { assert marks.is_empty() }
         if !was_open { continue }
-        cover(marks, entry, mut done)
-        // After a restart exactly the rows that are not stored are replayed.
+        // One checkpoint in four is lost.
+        if (x >> 32) % 4 != 0 {
+            checkpointed(mut l, marks)
+            cover(marks, entry, mut done)
+            for i in 0..ROWS { if done[i] && m.rows[i] == .Marking { m.rows[i] = .Stored } }
+            m.open = m.rows.any({ s => s != .Stored })
+        }
+        // After a restart exactly the rows without a checkpoint are replayed.
         for i in 0..ROWS { assert done[i] == (m.rows[i] == .Stored) }
+        assert pending_in(l, "db") == (if m.open { 1 } else { 0 }) && pending_in(l, "other") == 0
+        // Written again, the lost checkpoints cover exactly the rows that wait for one.
+        let again = done.clone()
+        cover(unmarked(l), entry, mut again)
+        for i in 0..ROWS { assert again[i] == (m.rows[i] == .Stored || m.rows[i] == .Marking) }
         let failed = m.rows.any({ s => s == .Failed })
         let live = m.rows.any({ s => s == .Live })
         assert is_replayable(l, entry) == (m.open && failed && !live)
@@ -73,28 +84,122 @@ test "settling agrees with a model row by row" {
 test "one stored file and one failed file of a flush" {
     let entry: Token = .Entry { instance: 9, seq: 1 }
     let l = new_ledger()
-    open_account(mut l, entry, 10)
+    open_account(mut l, entry, "db", .Some(10))
     note_written(mut l, entry, 1)
-    assert settle(mut l, row_token(entry, 0, 4)?, .Stored) == [row_token(entry, 0, 4)?]
-    assert settle(mut l, entry, .Failed).is_empty()
+    let part = row_token(entry, 0, 4)?
+    assert settle(mut l, part) == [part.clone()]
+    fail_rows(mut l, entry)
     assert is_replayable(l, entry) && open_in(l, 1) == 1
-    // The flush of another file with this entry reports late.
-    // The rows that are stored are named again, in case their first checkpoint failed.
-    assert settle(mut l, entry, .Stored) == [row_token(entry, 0, 4)?] && open_in(l, 1) == 1
+    // The flush of another file with this entry reports late. The rows that are stored are named
+    // again, in case their first checkpoint failed.
+    assert settle(mut l, entry) == [part.clone()] && open_in(l, 1) == 1
+    // A failed row that turns out to be in storage.
+    let rest = row_token(entry, 4, 10)?
+    assert adopt_rows(mut l, [rest]) == .Some([entry.clone()])
+    assert !is_replayable(l, entry) && pending_in(l, "db") == 1
+    checkpointed(mut l, [entry.clone()])
+    assert pending_in(l, "db") == 0 && open_in(l, 1) == 0
+}
+
+test "rows that are live are not adopted" {
+    let entry: Token = .Entry { instance: 9, seq: 1 }
+    let l = new_ledger()
+    open_account(mut l, entry, "db", .Some(10))
+    fail_rows(mut l, row_token(entry, 0, 4)?)
+    assert adopt_rows(mut l, [entry.clone()]).is_none()
+    assert adopt_rows(mut l, [row_token(entry, 0, 4)?]) == .Some([row_token(entry, 0, 4)?])
 }
 
 test "entries that were settled or lost before they were written hold no file" {
     let l = new_ledger()
     let a: Token = .Entry { instance: 9, seq: 1 }
-    let b: Token = .Content { hash: "ab" }
-    open_account(mut l, a, 1)
-    assert settle(mut l, a, .Stored) == [a.clone()]
+    open_account(mut l, a, "db", .Some(1))
+    assert settle(mut l, a) == [a.clone()]
+    checkpointed(mut l, [a.clone()])
     note_written(mut l, a, 1)
     assert open_in(l, 1) == 0
-    open_account(mut l, b, 5)
-    note_written(mut l, b, 1)
-    close_account(mut l, b)
-    assert open_in(l, 1) == 0 && !is_replayable(l, b)
+    open_account(mut l, a, "db", .Some(5))
+    note_written(mut l, a, 1)
+    close_account(mut l, a)
+    assert open_in(l, 1) == 0 && !is_replayable(l, a) && pending_in(l, "db") == 0
     // An entry of an earlier process: the checkpoint is written, nothing is counted.
-    assert settle(mut l, b, .Stored) == [b.clone()] && settle(mut l, b, .Failed).is_empty()
+    assert settle(mut l, a) == [a.clone()]
+    fail_rows(mut l, a)
+    assert pending_in(l, "db") == 0
+}
+
+test "a replay in parts under the token of the whole entry" {
+    let entry: Token = .Entry { instance: 7, seq: 1 }
+    for part_fails in [false, true] {
+        let l = new_ledger()
+        open_account(mut l, entry, "", .None)
+        note_written(mut l, entry, 5)
+        // The first part is stored before the second one is buffered.
+        assert settle(mut l, entry).is_empty()
+        if part_fails { fail_rows(mut l, entry) }
+        assert finish_replay(mut l, entry, [], 1000)?.is_empty()
+        assert settle(mut l, entry).is_empty() && pending_in(l, "any") == 1
+        let marks = settle_replayed(mut l, entry)
+        checkpointed(mut l, marks)
+        if part_fails { assert marks.is_empty() && is_replayable(l, entry) } else { assert marks == [entry.clone()] && open_in(l, 5) == 0 }
+    }
+}
+
+test "a replay in ranges" {
+    let entry: Token = .Entry { instance: 7, seq: 1 }
+    let l = new_ledger()
+    open_account(mut l, entry, "db", .None)
+    note_written(mut l, entry, 5)
+    // Rows 0 to 100 have a checkpoint from before.
+    checkpointed(mut l, settle(mut l, r(0, 100)))
+    let left_out = begin_replay(mut l, entry)
+    assert left_out == [RowRange { from: 0, to: 100 }]
+    // 100 to 500 is stored while the replay still runs, 500 to 1000 is refused.
+    assert settle(mut l, r(100, 500)) == [r(100, 500)]
+    fail_rows(mut l, r(500, 1000))
+    assert finish_replay(mut l, entry, left_out, 900)? == [r(0, 500)]
+    assert settle_replayed(mut l, entry) == [r(0, 500)] && is_replayable(l, entry)
+    // The next replay has only the rest to do.
+    let again = begin_replay(mut l, entry)
+    assert again == [RowRange { from: 0, to: 500 }]
+    assert settle(mut l, r(500, 1000)) == [entry.clone()]
+    assert finish_replay(mut l, entry, again, 500)? == [entry.clone()]
+    checkpointed(mut l, [entry.clone()])
+    assert open_in(l, 5) == 0 && pending_in(l, "db") == 0
+}
+
+fn r(from: u64, to: u64) -> Token { .Rows { instance: 7, seq: 1, from, to } }
+
+test "numbers of rows that do not fit" {
+    let entry: Token = .Entry { instance: 7, seq: 1 }
+    let l = new_ledger()
+    open_account(mut l, entry, "db", .Some(10))
+    fail_rows(mut l, entry)
+    let _ = begin_replay(mut l, entry)
+    for n in [0u64, 9, 11, u64.MAX] { assert (try finish_replay(mut l, entry, [], n)).is_err() }
+    assert finish_replay(mut l, entry, [], 10)?.is_empty()
+    // The number is not known: too few for what is left out, or for what the replay itself failed.
+    open_account(mut l, entry, "db", .None)
+    assert (try finish_replay(mut l, entry, [RowRange { from: 5, to: 9 }], 1)).is_err()
+    fail_rows(mut l, row_token(entry, 5, 20)?)
+    assert (try finish_replay(mut l, entry, [], 19)).is_err() && (try finish_replay(mut l, entry, [], 0)).is_err()
+    assert finish_replay(mut l, entry, [], 20)?.is_empty()
+}
+
+test "equal entries without a number" {
+    let c: Token = .Content { hash: "ab" }
+    let l = new_ledger()
+    for file in [5u64, 5, 6] {
+        open_account(mut l, c, "", .None)
+        note_written(mut l, c, file)
+    }
+    assert open_in(l, 5) == 2 && open_in(l, 6) == 1 && pending_in(l, "db") == 1
+    // One of them fails, so a checkpoint must not name them.
+    assert settle(mut l, c).is_empty()
+    fail_rows(mut l, c)
+    assert settle_replayed(mut l, c).is_empty() && is_replayable(l, c)
+    let _ = begin_replay(mut l, c)
+    assert !is_replayable(l, c) && settle_replayed(mut l, c) == [c.clone()] && unmarked(l) == [c.clone()]
+    checkpointed(mut l, [c.clone()])
+    assert open_in(l, 5) == 0 && open_in(l, 6) == 0 && pending_in(l, "db") == 0
 }
