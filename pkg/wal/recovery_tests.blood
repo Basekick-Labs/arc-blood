@@ -16,6 +16,8 @@ struct Store {
     /// Of ten batches, how many fail; and how many fail for a part of their rows.
     failing: u64,
     halves: u64,
+    /// The next so many calls of `flush_all` fail.
+    refusing: u64,
     replays: u64,
     x: u64,
     next_id: u64,
@@ -26,7 +28,7 @@ struct Store {
 }
 
 fn new_store(seed: u64) -> std.sync.Shared<std.sync.Mutex<Store>> {
-    std.sync.Shared.new_mutex(Store { buffer: [], stored: [], files: [], sealed: false, parts: false, failing: 0, halves: 0, replays: 0, x: seed, next_id: 1, acked: [], refused: [], last: [], reports: [] })
+    std.sync.Shared.new_mutex(Store { buffer: [], stored: [], files: [], sealed: false, parts: false, failing: 0, halves: 0, refusing: 0, replays: 0, x: seed, next_id: 1, acked: [], refused: [], last: [], reports: [] })
 }
 
 fn roll(mut x: u64, sides: u64) -> u64 {
@@ -70,6 +72,8 @@ layer Replay.Rows(move s: std.sync.Shared<std.sync.Mutex<Store>>): Replay {
 
 layer Flusher.Rows(move s: std.sync.Shared<std.sync.Mutex<Store>>): Flusher needs { Wal } {
     fn flush_all() fails { Error } {
+        let no = s.with_mutex { mut x => { let refuses = x.refusing > 0; if refuses { x.refusing -= 1 }; refuses } }
+        if no { fail Error { kind: .Other, text: "flushes are still running" } }
         let all = s.with_mutex { mut x => { let b = x.buffer.clone(); x.buffer = []; b } }
         for b in all {
             let (fate, half) = s.with_mutex { mut x => (roll(mut x.x, 10), x.halves) }
@@ -120,6 +124,12 @@ enum Act {
     Parts(bool),
     Start,
     Again,
+    /// Recovery, whose flush fails.
+    StartFails,
+    /// The first row of the last entry fails, the others stay in the buffer.
+    LoseFirstRow,
+    /// Checks `Wal.pending`.
+    Pending(u64),
     /// Announces a file, stores the last entry in it, and gets no further.
     HalfFlush,
     /// The next such call fails.
@@ -148,6 +158,19 @@ fn act(log: Log, d: std.sync.Shared<std.sync.Mutex<Disk>>, s: std.sync.Shared<st
             s.with_mutex { mut x => x.reports.push(r) }
         },
         .Again => if recover_again(log, 50)? is .Some(r) { s.with_mutex { mut x => x.reports.push(r) } },
+        .StartFails => {
+            s.with_mutex { mut x => x.refusing = 1 }
+            assert (try recover_at_start(log, 50)).is_err()
+        },
+        .LoseFirstRow => {
+            let t = s.with_mutex { mut x => {
+                let at = x.buffer.len() - 1
+                x.buffer[at].ids = x.buffer[at].ids[1..x.buffer[at].ids.len()].to_vec()
+                x.buffer[at].token.clone()
+            } }
+            Wal.flush_failed([row_token(t, 0, 1)?])
+        },
+        .Pending(n) => assert Wal.pending("db") == n,
         .HalfFlush => {
             let b = s.with_mutex { mut x => { let b: Option<Batch> = try x.buffer.pop(); b } }
             if b is .Some(last) {
@@ -252,7 +275,14 @@ fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError }
 fn lives(s: std.sync.Shared<std.sync.Mutex<Store>>, all: [Vec<Act>], power: bool, file_bytes: u64) -> Vec<str>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error, std.sys.IoError }
 {
-    let d = new_disk()
+    lives_from(new_disk(), s, all, power, file_bytes)?
+}
+
+/// The same, with a disk that has files in `/life0/wal`.
+fn lives_from(move first: std.sync.Shared<std.sync.Mutex<Disk>>, s: std.sync.Shared<std.sync.Mutex<Store>>, all: [Vec<Act>], power: bool, file_bytes: u64) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error, std.sys.IoError }
+{
+    let d = move first
     let n: u64 = 0
     for steps in all {
         let config = Config { directory: "/life$n/wal", durable: true, max_file_bytes: file_bytes }
@@ -344,6 +374,172 @@ test "a file that cannot be replayed is set aside after three attempts, and its 
             assert once_each(s) == good_behind
             assert left.count({ n => n.ends_with(".wal.failed") }) == 1 && !left.any({ n => n.ends_with(".recovery") })
         }
+    }
+}
+
+/// A disk with one file for each of `files`.
+fn disk_with(files: [(str, Vec<u8>)]) -> std.sync.Shared<std.sync.Mutex<Disk>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kept: Vec<Kept> = []
+    std.sys.Fs.make_dir_all("/life0/wal")?
+    for (name, body) in files {
+        let bytes = FILE_HEADER.to_vec()
+        bytes.append_move(body.clone())
+        let path = "/life0/wal/$name"
+        std.sys.Fs.write(path, bytes.clone())?
+        kept.push(Kept { path: path.clone(), inode: std.sys.Fs.stat(path)?.inode, synced: bytes.len(), named: true, gone: .None })
+    }
+    let d = new_disk()
+    d.with_mutex { mut x => x.files = kept }
+    d
+}
+
+/// Entry `seq` of an earlier process, with these rows.
+fn old_entry(seq: u64, ids: [u64]) -> Vec<u8> { encode_entry(1, encode_data(5, seq, "db", payload_of(ids))) }
+
+fn old(seq: u64) -> Token { .Entry { instance: 5, seq } }
+
+fn old_mark(tokens: [Token]) -> Vec<u8> { encode_entry(1, encode_checkpoint(tokens)) }
+
+fn joined(parts: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.append_move(p.clone()) }
+    out
+}
+
+const OLD_1: str = "arc-20260101_000000.000000000.wal"
+const OLD_2: str = "arc-20260101_000001.000000000.wal"
+
+fn stored_ids(s: std.sync.Shared<std.sync.Mutex<Store>>) -> Vec<u64> {
+    let all = s.with_mutex { mut x => x.stored.clone() }
+    all.sort()
+    all
+}
+
+test "a flush that fails during recovery loses nothing and stores nothing twice" {
+    let s = new_store(5)
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        // The rows are in the buffer when the flush fails. Their checkpoints get into the active file
+        // just before the next pass.
+        let left = lives(s, [[Act.Add(4)], [Act.StartFails, Act.Again, Act.Pending(0)], [Act.Start]], true, 10_000)?
+        assert once_each(s) && left.len() <= 2
+        assert s.with_mutex { mut x => x.replays } == 4
+    }
+}
+
+test "failed rows in the active file, and beside rows that are still in the buffer" {
+    let s = new_store(5)
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let steps: Vec<Act> = [.Add(2), .Failing(10, 0), .Flush, .Failing(0, 0), .Pending(2), .Again, .Pending(0), .Add(1), .LoseFirstRow, .Pending(1), .Again, .Pending(0)]
+        let _ = lives(s, [steps, [Act.Start]], true, 10_000)?
+        assert once_each(s)
+    }
+}
+
+test "good rows of a bad file are stored before it is set aside" {
+    let s = new_store(5)
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let bad = joined([old_entry(1, [11]), encode_entry(1, encode_data(5, 2, "db", Vec.filled(9, 0u8))), old_entry(3, [13, 14])])
+        // Two attempts. In the third pass the flush of the good rows fails, so it does not count.
+        let steps: Vec<Act> = [.Failing(10, 0), .Start, .Again, .Again, .Again, .Failing(0, 0), .Again, .Again, .Again, .Pending(0)]
+        let left = lives_from(disk_with([(OLD_1.clone(), bad)])?, s, [steps, [Act.Start]], true, 10_000)?
+        assert stored_ids(s) == [11, 13, 14] && left.contains("$OLD_1.failed")
+        assert s.with_mutex { mut x => x.reports.map({ r => r.set_aside }) } == [0, 0, 0, 0, 0, 0, 1, 0]
+    }
+}
+
+test "a damaged entry sets the file aside at once" {
+    let s = new_store(5)
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let hurt = old_entry(2, [12])
+        let at = hurt.len() - 1
+        hurt[at] = hurt[at] ^ 1
+        let files: Vec<(str, Vec<u8>)> = [(OLD_1.clone(), joined([old_entry(1, [11]), hurt, old_entry(3, [13])])), (OLD_2.clone(), old_entry(4, [14]))]
+        let left = lives_from(disk_with(files)?, s, [[Act.Start, Act.Pending(0)], [Act.Start]], true, 10_000)?
+        let r = s.with_mutex { mut x => x.reports[0].clone() }
+        assert r == Report { entries: 3, rows: 3, damaged: 1, deleted: 1, set_aside: 1, complete: true }
+        assert stored_ids(s) == [11, 13, 14] && left.contains("$OLD_1.failed")
+    }
+}
+
+test "checkpoints in a file that was set aside, and intents" {
+    let s = new_store(5)
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let first = joined([old_entry(1, [11]), old_entry(2, [12]), old_entry(3, [13]), old_entry(4, [14])])
+        let intent = Intent { path: "db/m/a.parquet", size: 7, tokens: [old(2), old(3)] }
+        // Another file that never got complete.
+        let other = Intent { path: "db/m/b.parquet", size: 7, tokens: [old(4)] }
+        let aside = joined([old_mark([old(1)]), encode_entry(1, encode_intent(intent)?), encode_entry(1, encode_intent(other)?)])
+        s.with_mutex { mut x => x.files = ["db/m/a.parquet"] }
+        let files: Vec<(str, Vec<u8>)> = [(OLD_1.clone(), first), ("$OLD_2.failed", aside)]
+        let _ = lives_from(disk_with(files)?, s, [[Act.Start, Act.Pending(0)], [Act.Start]], true, 10_000)?
+        // Entry 1 has a checkpoint, 2 and 3 are in the file.
+        assert stored_ids(s) == [14] && s.with_mutex { mut x => x.replays } == 1
+    }
+}
+
+test "the replay of equal entries without a number" {
+    let s = new_store(5)
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let same = encode_entry(1, payload_of([21]))
+        let files: Vec<(str, Vec<u8>)> = [(OLD_1.clone(), joined([same.clone(), same.clone()])), (OLD_2.clone(), joined([same, encode_entry(1, payload_of([22]))]))]
+        let left = lives_from(disk_with(files)?, s, [[Act.Failing(5, 0), Act.Start, Act.Failing(0, 0), Act.Again, Act.Again, Act.Pending(0)], [Act.Start]], true, 10_000)?
+        let n = counts_of(s)
+        // None of the three is lost. When one fails, all of them are replayed.
+        assert (n.lookup(21) ?? 0) >= 3 && (n.lookup(22) ?? 0) >= 1 && left.len() <= 2
+        assert s.with_mutex { mut x => x.reports[x.reports.len() - 1].entries } == 0
+    }
+}
+
+test "a new file comes after the others when the clock went back" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/w/wal")?
+        for name in ["arc-20991231_235959.123456789.wal", "arc-20991231_235959.123457789.wal.failed", "zzz.wal"] { std.sys.Fs.write("/w/wal/$name", FILE_HEADER.to_vec())? }
+        let log = open(small(true))?
+        defer release(move log)
+        assert log.active.with({ mut a => a.path.clone() }) == "/w/wal/arc-20991231_235959.123458789.wal"
+        log.active.with({ mut a => try rotate(log, mut a) })?
+        assert log.active.with({ mut a => a.path.clone() }) == "/w/wal/arc-20991231_235959.123459789.wal"
+    }
+    assert stamp_of("arc-2026-101_000000.000000000.wal") == .None && stamp_of("arc-") == .None && stamp_of("arc-20260101_000000.000000000.log") == .None
+}
+
+test "the count of failed attempts" {
+    assert attempts_text(2, Fingerprint { size: 10, modified: 5, tail: .Some(7) })
+        == "{\"version\":1,\"attempts\":2,\"size\":10,\"modified_unix_nano\":5,\"tail_crc32\":7,\"has_tail_crc32\":true}"
+    assert attempts_text(1, Fingerprint { size: 0, modified: -5, tail: .None }) == "{\"version\":1,\"attempts\":1,\"size\":0,\"modified_unix_nano\":-5}"
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/w")?
+        let counted: Map<str, u64> = Map.new()
+        std.sys.Fs.write("/w/a.wal", [1, 2, 3])?
+        assert note_attempt("/w", "/w/a.wal", mut counted) == 1 && note_attempt("/w", "/w/a.wal", mut counted) == 2 && counted.is_empty()
+        // A repaired file starts again, also when only its content tells.
+        let before = std.sys.Fs.read("/w/a.wal.recovery")?
+        std.sys.Fs.write("/w/a.wal", [1, 2, 3, 4])?
+        assert read_attempts("/w/a.wal") == 0
+        let at = std.sys.Fs.stat("/w/a.wal")?.modified.ns
+        std.sys.Fs.write("/w/a.wal.recovery", std.bytes.of_str(attempts_text(2, Fingerprint { size: 4, modified: at, tail: .Some(1) })))?
+        assert read_attempts("/w/a.wal") == 0
+        std.sys.Fs.write("/w/a.wal.recovery", std.bytes.of_str(attempts_text(2, Fingerprint { size: 4, modified: at, tail: .None })))?
+        assert read_attempts("/w/a.wal") == 2
+        for junk in ["", "{", "[]", "{\"version\":2,\"attempts\":2}", "{\"version\":1,\"attempts\":-1}"] {
+            std.sys.Fs.write("/w/a.wal.recovery", std.bytes.of_str(junk))?
+            assert read_attempts("/w/a.wal") == 0
+        }
+        std.sys.Fs.write("/w/a.wal.recovery", before)?
+        std.sys.Fs.write("/w/a.wal.failed", [9])?
+        let to = set_aside("/w", "/w/a.wal")?
+        assert to != "/w/a.wal.failed" && std.sys.Fs.read(to)? == [1, 2, 3, 4]
+        std.sys.Fs.write("/w/b.wal.recovery", [1])?
+        std.sys.Fs.write("/w/.wal-recovery-7", [1])?
+        assert names_in("/w")?.len() == 4
+        sweep_attempts("/w", names_in("/w")?)
+        assert names_in("/w")?.len() == 2
     }
 }
 
