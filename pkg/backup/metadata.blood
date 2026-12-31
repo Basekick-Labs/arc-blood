@@ -12,28 +12,57 @@ const CONFIG_LIMIT: u64 = 16_777_216
 /// Where a copy that does not fit into memory is made, beside `arc.db`: `.arc-snapshot-<id>/snapshot.db`.
 const SNAPSHOT_PREFIX: str = ".arc-snapshot-"
 
-/// Copies the SQLite file at `path` into the backup, as it is at one moment, while others write to it. The
-/// live file is never read directly: a checkpoint could change it meanwhile. `most` is the size up to
-/// which the copy is made in memory.
+/// `arc.db` as it is at one moment, while others write to it: a consistent image, or a read transaction of the open
+/// connection. The live file is never copied itself, because a checkpoint could change it meanwhile.
+struct DbState { image: Option<Vec<u8>>, transaction: Option<u64> }
+
+/// The name of the SQLite file at `path` to open. The server has it open under this name, and SQLite's own files are
+/// beside it, not beside a link. Opening a missing file would create an empty database.
+fn db_to_copy(path: str) -> str needs { std.sys.Fs } fails { CannotBackUp } {
+    let real = std.sys.Fs.resolve(path) catch { e => fail uncopied(e) }
+    let there = std.sys.Fs.stat(real) catch { e => fail uncopied(e) }
+    if there.len == 0 { fail CannotBackUp { text: "arc.db cannot be copied: $real is empty" } }
+    real
+}
+
+priv fn uncopied(e: std.sys.IoError) -> CannotBackUp { CannotBackUp { text: "arc.db cannot be copied: ${e.path}: ${e.kind.message()}" } }
+
+/// Takes the state of the open database. `most` is the size up to which the copy is made in memory. A
+/// transaction that is not given to [[write_db]] or [[drop_db]] ends with the connection.
+fn take_db(most: u64) -> DbState needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    let size = sql.scalar<i64>("PRAGMA page_count", [])? * sql.scalar<i64>("PRAGMA page_size", [])?
+    // Fails for a file that has grown past the limit since.
+    let image: Option<Vec<u8>> = if size <= most.to_i64() { try sql.sqlite.Sqlite.export_bytes() } else { .None }
+    if image is .Some(b) && !b.is_empty() { return DbState { image: move image, transaction: .None } }
+    let id = sql.Db.begin(.Deferred)?
+    // Only the first read fixes what the transaction sees.
+    let _ = rows_in(.In(id), "SELECT count(*) FROM sqlite_master", [])?
+    DbState { image: .None, transaction: .Some(id) }
+}
+
+fn drop_db(move d: DbState) needs { sql.Db } {
+    if d.transaction is .Some(id) { let _: Option<()> = try sql.Db.rollback(id) }
+}
+
+/// Puts what `take_db` took into the backup `id`. `real` is the file that is open.
+fn write_db(id: str, real: str, move d: DbState, stop: || -> Option<str>) needs { storage.Storage, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { CannotBackUp, sql.Error, std.sys.IoError } {
+    let DbState { image, transaction } = move d
+    defer { if transaction is .Some(t) { let _: Option<()> = try sql.Db.rollback(t) } }
+    if move image is .Some(image) {
+        upload_bytes("$id/$DB_FILE", image, stop) catch { e => fail CannotBackUp { text: "arc.db cannot be written: ${e.text}" } };
+        // Moved, because a clone would need the memory once more.
+        check_image(move image)?
+        return
+    }
+    let .Some(t) = transaction else { return }
+    copy_by_rows(id, "${dir_of(real)}/$SNAPSHOT_PREFIX$id", t, stop)?
+}
+
+/// All of it, for a file that nobody has to look at in between.
 fn copy_db(id: str, path: str, most: u64, stop: || -> Option<str>) needs { storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { CannotBackUp } {
+    let real = db_to_copy(path)?
     try {
-        // The server has it open under this name. SQLite's own files are beside it, not beside a link.
-        let real = std.sys.Fs.resolve(path)?
-        // Opening a missing file would create an empty database.
-        if std.sys.Fs.stat(real)?.len == 0 { fail CannotBackUp { text: "arc.db cannot be copied: $real is empty" } }
-        provide { sql.sqlite.Open(real, readers: 0, busy_ms: 5000) } {
-            let size = sql.scalar<i64>("PRAGMA page_count", [])? * sql.scalar<i64>("PRAGMA page_size", [])?
-            // Fails for a file that has grown past the limit since.
-            let image: Option<Vec<u8>> = if size <= most.to_i64() { try sql.sqlite.Sqlite.export_bytes() } else { .None }
-            match move image {
-                .Some(image) if !image.is_empty() => {
-                    upload_bytes("$id/$DB_FILE", image, stop) catch { e => fail CannotBackUp { text: "arc.db cannot be written: ${e.text}" } };
-                    // Last, because it takes the image: a clone would need the memory once more.
-                    check_image(move image)?
-                }
-                _ => copy_by_rows(id, "${dir_of(real)}/$SNAPSHOT_PREFIX$id", stop)?
-            }
-        }
+        provide { sql.sqlite.Open(real, readers: 0, busy_ms: 5000) } { write_db(id, real, take_db(most)?, stop)? }
     } catch {
         CannotBackUp { text } => fail CannotBackUp { text }
         std.sys.IoError { kind, path: at } => fail CannotBackUp { text: "arc.db cannot be copied: $at: ${kind.message()}" }
@@ -41,12 +70,12 @@ fn copy_db(id: str, path: str, most: u64, stop: || -> Option<str>) needs { stora
     }
 }
 
-priv fn copy_by_rows(id: str, dir: str, stop: || -> Option<str>) needs { storage.Storage, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { CannotBackUp, sql.Error, std.sys.IoError } {
+priv fn copy_by_rows(id: str, dir: str, transaction: u64, stop: || -> Option<str>) needs { storage.Storage, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { CannotBackUp, sql.Error, std.sys.IoError } {
     std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(dir), 0o700)?
     defer remove_snapshot(dir)
     let file = "$dir/snapshot.db"
     std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 0o600)?)?
-    copy_rows(file, stop)?
+    provide { Live.InTransaction(transaction) } { fill(file, stop)? }
     upload_file("$id/$DB_FILE", file, stop)?
 }
 
@@ -120,13 +149,6 @@ layer Live.InTransaction(id: u64): Live needs { sql.Db } {
 
 priv fn rows_in(tx: sql.TxScope, q: str, params: [sql.Val]) -> Vec<sql.Record> needs { sql.Db } fails { sql.Error } {
     match sql.Db.run(tx, .Query, q, params, 0)? { .Rows { rows } => rows.items.clone(), .Exec { .. } => fail sql.Error.Internal }
-}
-
-/// Copies the open database to the empty file at `to`, row by row inside one read transaction.
-priv fn copy_rows(to: str, stop: || -> Option<str>) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { sql.Error, CannotBackUp } {
-    let id = sql.Db.begin(.Deferred)?
-    defer { let _: Option<()> = try sql.Db.rollback(id) }
-    provide { Live.InTransaction(id) } { fill(to, stop)? }
 }
 
 priv fn text_of(v: sql.Val) -> str { match v { .Text(t) => t.clone(), _ => "" } }

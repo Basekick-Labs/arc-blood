@@ -137,11 +137,14 @@ layer tiering.HotFiles.OfStorage: tiering.HotFiles needs { storage.Storage, comp
     fn exists(path: str) -> bool fails { tiering.NotListed } { storage.Storage.exists(.Hot, path) catch { e => fail tiering.NotListed { why: e.text, soon: false } } }
 }
 
-/// Tells the audit log of each answered request, and compaction to begin no more jobs once the server stops. Stores
+/// Tells the audit log of each answered request, and compaction and retention to begin nothing more once the server stops. Stores
 /// what is in memory when handlers do not end.
-layer server.Observer.OfUnits(logged: bool): server.Observer needs { audit.Trail, compaction.Cycles, ingest.Buffer, std.Log, std.sys.Clock } {
+layer server.Observer.OfUnits(logged: bool): server.Observer needs { audit.Trail, lifecycle.Requests, compaction.Cycles, ingest.Buffer, std.Log, std.sys.Clock } {
     fn answered(req: server.Request, status: u16, at: std.time.Timestamp, took_ns: u64) { audit.Trail.answered(req, status, at, took_ns) }
-    fn stopping() { compaction.Cycles.halt(.Stop) }
+    fn stopping() {
+        compaction.Cycles.halt(.Stop)
+        lifecycle.Requests.halt()
+    }
     fn abandoned(limit_ms: u64) { finish_units(limit_ms.saturating_mul(2), logged) }
 }
 
@@ -279,6 +282,8 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         lifecycle.RunSlots.Live,
         lifecycle.RowSink.InStorage(on.lifecycle.definitions),
         lifecycle.Requests.Live(on.lifecycle.clone()),
+        // For the backups
+        backup.UnpublishedRuns.OfQueries(on.lifecycle.definitions_shared),
         // 1000: audit
         audit.Trail.Database(on.audit),
         server.Observer.OfUnits(loaded.settings.flag("wal.enabled")),
@@ -511,8 +516,8 @@ const BACKUP_END_NS: u64 = 5_000_000_000
 /// nothing is lost, and then the server ends without it.
 fn serve_with_backups(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>, gate: std.sync.Shared<space.Gate>, tls_server: Option<tls.Server>)
     needs {
-        tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, mqtt.Unit, tiering.Requests, tiering.Cold, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Rebuilds, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
-        std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime, std.sys.Random, ingest.Schemas, ingest.FlushStore, wal.Wal, backup.Operations,
+        tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, mqtt.Unit, tiering.Requests, tiering.Cold, lifecycle.Requests, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Rebuilds, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime, std.sys.Random, ingest.Schemas, ingest.FlushStore, wal.Wal, backup.Operations, backup.UnpublishedRuns,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
 {
@@ -542,10 +547,22 @@ fn serve_with_backups(move listener: server.Listener, signals: std.sys.SignalWat
     }
 }
 
+/// A backup does not contain another file for the continuous queries. When there is one, `shared` is false: runs that are noted in
+/// `arc.db` from before cannot be published then, and no server counts on them.
+layer backup.UnpublishedRuns.OfQueries(shared: bool): backup.UnpublishedRuns needs { sql.Db, lifecycle.RunSlots, lifecycle.RowSink, compaction.FileLocks, std.Log, std.sys.Clock } {
+    fn any(databases: Vec<str>) -> bool fails { sql.Error } { shared && lifecycle.has_unpublished(databases)? }
+    fn publish(databases: Vec<str>, end: u64) -> str {
+        if !shared { return "" }
+        let cancel = server.Cancel.new()
+        defer cancel.release()
+        lifecycle.publish_unpublished(databases, end, cancel)
+    }
+}
+
 /// Makes backups until `stop` is closed. The scope is only for this: to cancel the one around it would also
 /// cancel everything in there, such as the writer of the log.
 fn run_backups(s: backup.Settings, stop: std.sync.Channel<()>)
-    needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, ingest.Buffer, ingest.Schemas, wal.Wal, backup.Operations, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, ingest.Buffer, ingest.Schemas, wal.Wal, backup.Operations, backup.UnpublishedRuns, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
 {
     scope {
         let token = std.tasks.scope_token()
@@ -582,7 +599,7 @@ fn has_ended(ended: std.sync.Channel<()>, limit_ns: u64) -> bool needs { std.sys
 fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>, gate: std.sync.Shared<space.Gate>, tls_server: Option<tls.Server>,
     begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>, stop_backups: std.sync.Channel<()>, backups_ended: std.sync.Channel<()>)
     needs {
-        tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, mqtt.Unit, tiering.Requests, tiering.Cold, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Rebuilds, ingest.Schemas, ingest.FlushStore, std.sys.Random, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, mqtt.Unit, tiering.Requests, tiering.Cold, lifecycle.Requests, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Rebuilds, ingest.Schemas, ingest.FlushStore, std.sys.Random, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
@@ -606,7 +623,7 @@ fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, o
 fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>, gate: std.sync.Shared<space.Gate>, tls_server: Option<tls.Server>,
     begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>, stop_backups: std.sync.Channel<()>, backups_ended: std.sync.Channel<()>)
     needs {
-        tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, mqtt.Unit, tiering.Requests, tiering.Cold, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Rebuilds, ingest.Schemas, ingest.FlushStore, std.sys.Random, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, mqtt.Unit, tiering.Requests, tiering.Cold, lifecycle.Requests, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Rebuilds, ingest.Schemas, ingest.FlushStore, std.sys.Random, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
@@ -642,6 +659,8 @@ fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatch
         tasks.push_linear(fork { if may_begin(begin, refused) { scope { query.remove_left_spill_files(on.spilled, query.SPILL_AGE_NS, std.tasks.scope_token()) } } })
         // Without tiering it ends at once.
         tasks.push_linear(fork { if may_begin(begin, refused) { scope { tiering.Requests.run_background(std.tasks.scope_token()) } } })
+        // Without a license it ends at once.
+        tasks.push_linear(fork { if may_begin(begin, refused) { lifecycle.Requests.run_background() } })
         // Without a list of files in cold storage it only sleeps.
         tasks.push_linear(fork { if may_begin(begin, refused) { follow_cold() } })
         // Here and not with the brokers' task: a disk that hangs can keep it, and the buffer must not wait for that.
@@ -655,6 +674,8 @@ fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatch
         // Also when the start or `serve` fails. A `defer` that comes later runs earlier.
         defer {
             std.Log.info("Requests have ended, stopping background tasks")
+            // Without a signal, `stopping` was not called.
+            lifecycle.Requests.halt()
             finish_units(if options.shutdown_ms == 0 { 30_000 } else { options.shutdown_ms }, own.is_some())
             // After the buffer, because arc.db can be locked.
             mqtt.Unit.sign_off()
