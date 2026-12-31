@@ -61,7 +61,7 @@ The root is made absolute and created with mode 0700. Directories are 0700 and f
 
 **Write if absent** (`local.go:194`): temp file, fsync, hard link. An existing key returns false and no error **[run]**.
 
-**Adopt** (`local.go:399`): takes a regular file by rename after setting mode 0600 and fsyncing it. If the chmod or rename fails, the error is `Unsupported`, the file is intact and the caller copies instead. A failed fsync is a hard error. If the directory fsync fails, a new object is removed again, so the source is gone too.
+**Adopt** (`local.go:399`): takes a regular file by rename after setting mode 0600 and fsyncing it. If the chmod or rename fails, the error is `Unsupported`, the contents of the file are intact (its mode can be 0600 now) and the caller copies instead. A failed fsync is a hard error. If the directory fsync fails, a new object is removed again, so the source is gone too.
 
 **Directories** (`local_durable.go`): created from the top down, with each parent fsynced, one task per directory at a time, cached (8192 entries). A directory removed by a concurrent delete is created again and the write retried. ENOENT means the directory is gone, and so does EINVAL on macOS. A file system that cannot fsync directories (EINVAL, ENOTSUP, ENOSYS) gets one warning and is accepted.
 
@@ -82,6 +82,8 @@ The root is made absolute and created with mode 0700. Directories are 0700 and f
 | The same store configured twice | not possible | refused at start |
 | Volume that folds names, or whose probe failed | a warning at start | silent until this unit has a logger (slice 3); `configured(on)` tells |
 | Text of rare system errors, and escapes of unusual characters in name errors | Go's | `errno N`; JSON escapes |
+| `adopt` of a file that its owner cannot read | the chmod makes it readable | fails, and the file is unchanged |
+| `adopt` when the file vanishes between two attempts on macOS | "copy instead" | a hard error |
 | Two tasks create the same directory | one waits for the other | both create and sync it; the result is the same |
 | File system that cannot sync directories | one warning | accepted silently until this unit has a logger (slice 3) |
 | Relative `storage.local_path` | made absolute here | refused; the core unit makes it absolute |
