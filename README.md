@@ -57,7 +57,7 @@ curl localhost:8000/health
 | `app/` | The server: wiring, routes and the HTTP listener |
 | `pkg/` | One package per unit, such as `pkg/duckdb` |
 | `docs/spec/` | What each unit must do, taken from Go Arc (added with each unit) |
-| `scripts/` | Toolchain and library downloads, smoke test |
+| `scripts/` | Toolchain and library downloads, smoke test, server checks over sockets |
 
 [AGENTS.md](AGENTS.md) describes how the work is organised. It is written mostly by coding agents.
 
