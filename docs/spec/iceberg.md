@@ -43,7 +43,7 @@ A pass compares two lists, by path and size: the files that a query of Arc would
 - Files have mode 0600. The hint is written last, and each file through a temporary name and `rename`, so a reader sees the old version or the new one.
 - The totals in a snapshot's summary are counted from its files, not carried on. Files that a snapshot removes stay in it as deleted entries, and go when their manifest is written again. When a snapshot is forgotten, its statistics go too.
 - Catalog: the SQLite tables of iceberg-go, `iceberg_tables` and `iceberg_namespace_properties`, catalog name `arc`. So PyIceberg's SQL catalog can open them too, and Go Arc can take over the directory, and the port Go's.
-- Locations are absolute, `file:///…`, percent-encoded as Go does. A directory that was moved needs new tables; the port says so and does not guess.
+- Locations are absolute, `file:///…`, percent-encoded as Go does. DuckDB 1.5.6 and PyIceberg 0.12 do not decode them, so neither can read a table whose path has a space, `%` or a letter outside ASCII. Names of new databases and measurements have none of these; the storage root can. A directory that was moved needs new tables; the port says so and does not guess.
 
 ### The table
 - Format version 2. Fields 1 to N in the order of the first schema, all optional. New columns are added at the end with the next id, never renamed or removed.
