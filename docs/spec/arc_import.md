@@ -109,6 +109,7 @@ The file is parsed as a whole before anything is written, and all its rows are o
 |---|---|---|
 | 2b | `types` is not empty, `legacy` or `native` | 400 `invalid types %q (want native or legacy)` |
 | 2c | `types=native` with `query.stable_schema` off | 409 `native column types are unavailable: types=native needs the field schema registry (query.stable_schema)` |
+| 2d | `types=native` with tiered storage | 409 `native column types are unavailable: types=native is not available with tiered storage in this release` |
 | 5 | the file is over `ingest.max_import_size`, or breaks off | 413 as in section 2; 400 `failed to read uploaded file: unexpected EOF` |
 | 6 | no bytes | 400 `file is empty` |
 | 7 | the database is being deleted, or the buffer takes no imports now: 18b to 18d of section 2, before the work of reading | the same |
@@ -249,5 +250,5 @@ holds binary values, and a spelling of a measurement that the storage cannot tak
 - Parquet: these are refused before a row is written: a value larger than 32 MB (400); blocks of 2,048 rows that hold more than 128 MB, or than an import may use if that is less, but at least 32 MB (413), where a number counts 8 bytes and a UUID 36; a footer over 32 MB, or more than 200,000 column chunks (413); a page, a dictionary or a number of columns that needs more memory than an import may use (413; 503 with `Retry-After: 5` while another import runs); more than an hour for one reading (413).
 - Parquet: unsigned integers above 2^63-1 (400), and timestamps that microseconds can't hold (422, or 400 for nanoseconds with a zone), are refused, and so is text that is not valid UTF-8 (422).
 - Parquet: large text, text with a dictionary and durations are accepted. Nested types are named without what they hold: `list`, `map`, `struct`.
-- Parquet: `ingest.decimal_columns` is not looked at. `types=native` is not refused with tiered storage, which the server does not have yet; Go answers 409 then. Integers of a CSV or line protocol file go to such a column as in a write, see `ingest.md`, section 5a. What a stored column cannot take is found before the first row is written, also when a line protocol file has several measurements. **[diff]**
+- Parquet: `ingest.decimal_columns` is not looked at. Integers of a CSV or line protocol file go to such a column as in a write, see `ingest.md`, section 5a. What a stored column cannot take is found before the first row is written, also when a line protocol file has several measurements. **[diff]**
 - Parquet: what a damaged file is told is DuckDB's text, or `the file is damaged`; status and the text before it are Go Arc's. If several columns have a wrong `geo` encoding, the first in the file is told.
