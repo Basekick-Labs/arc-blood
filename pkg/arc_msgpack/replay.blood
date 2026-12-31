@@ -10,7 +10,14 @@ pub struct Logged {
     /// Not checked yet.
     pub measurement: Vec<u8>
     pub rows: u64
+    /// The decimal columns: those that the entry names, and what [[Logged.expect]] added.
+    pub decimals: std.BTreeMap<str, ingest.DecimalSpec> = std.BTreeMap.new()
     priv form: LoggedForm
+}
+
+/// Adds the decimal columns of the settings. The entry's own digits win: its values were accepted with them.
+pub fn Logged.expect(mut l: Logged, settings: std.BTreeMap<str, ingest.DecimalSpec>) {
+    for (name, s) in settings.entries_cloned() { if !l.decimals.contains(name) { l.decimals.insert(name.clone(), s) } }
 }
 
 priv enum LoggedForm {
@@ -41,6 +48,9 @@ pub struct LoggedPart { pub from: u64, pub to: u64, pub base: u64 = 0 }
 /// from the size of the first time. Entries of Go Arc hold what a client sent, so this is a name that no
 /// client has a reason to use.
 pub const TIME_UNIT: str = "_arc_time_unit"
+
+/// Says in an entry which columns are decimals: a map from their names to digits and decimals, as `20,4`. Their values are text.
+pub const DECIMALS: str = "_arc_decimals"
 
 /// The most cells of one part. Rows with many different names make mostly empty columns.
 const PART_CELLS: u64 = 2_097_152
@@ -177,6 +187,19 @@ priv fn check_value(payload: [u8], mut at: u64) fails { Malformed } {
     }
 }
 
+/// What is not of the form is left out: then the column is read like any other.
+priv fn logged_decimals(payload: [u8], at: u64) -> std.BTreeMap<str, ingest.DecimalSpec> {
+    let out: std.BTreeMap<str, ingest.DecimalSpec> = std.BTreeMap.new()
+    let odd = false
+    let from = at
+    if !is_map(payload[at]) { return out }
+    let .Ok(.Map(entries)) = move (try read_value(payload, mut from, mut odd)) else { return out }
+    for e in entries {
+        if e.value is .Str(text) && ingest.DecimalSpec.parse(ingest.sanitize(text)) is .Some(s) { out.insert(ingest.sanitize(e.key), s) }
+    }
+    out
+}
+
 priv fn logged_columns(payload: [u8], key: std.crypto.SipKey) -> Logged fails { Unreadable } {
     let none = "the entry is neither rows nor columns"
     let whole: u64 = 0
@@ -192,6 +215,7 @@ priv fn logged_columns(payload: [u8], key: std.crypto.SipKey) -> Logged fails { 
     let .Some(h) = read_header(payload, 0) else { fail unreadable(none) }
     let (m, columns, tags): (Option<u64>, Option<u64>, Option<u64>) = (.None, .None, .None)
     let unit: Option<TimeUnit> = .None
+    let decimals: std.BTreeMap<str, ingest.DecimalSpec> = std.BTreeMap.new()
     let at = h.body
     for _ in 0..h.children / 2 {
         let .Some(name) = key_bytes(payload, mut at) else { fail unreadable(none) }
@@ -199,6 +223,7 @@ priv fn logged_columns(payload: [u8], key: std.crypto.SipKey) -> Logged fails { 
             let value = at
             unit = if is_string(payload[at]) && key_bytes(payload, mut value) is .Some(u) && u.eq("us") { .Some(.Micros) } else { .None }
         }
+        if name.eq(DECIMALS) { decimals = logged_decimals(payload, at) }
         // Of a repeated name the last value counts.
         if name.eq("m") { m = .Some(at) } else if name.eq("columns") { columns = .Some(at) } else if name.eq("tag_keys") { tags = .Some(at) }
         at = value_end(payload, at) ?? payload.len()
@@ -256,7 +281,7 @@ priv fn logged_columns(payload: [u8], key: std.crypto.SipKey) -> Logged fails { 
         if column.name.view_of().eq("time") { time = .Some(column.at) } else if unreadable_name(column.name) { dropped.push(gocompat.quote(cut_name(column.name))) } else { others.push(move column) }
     }
     let cost = direct_cost(payload) ?? 0
-    Logged { database: [], measurement: move measurement, rows, form: .Columns { time, unit, columns: move others, dropped: move dropped, ragged: move ragged, cost } }
+    Logged { database: [], measurement: move measurement, rows, decimals: move decimals, form: .Columns { time, unit, columns: move others, dropped: move dropped, ragged: move ragged, cost } }
 }
 
 /// Whether it is an array of rows. Go Arc's recovery then reads nothing more from the file after a refusal.
@@ -352,21 +377,23 @@ pub struct Restored {
     pub batch: ingest.Batch
     /// Columns that are left out, quoted for a log line.
     pub dropped: Vec<str>
+    /// How many values of a decimal column are NULL now because no decimal can hold them, by column.
+    pub nulled: Vec<(str, u64)> = []
 }
 
 /// The rows of one part, with the same times and types that Go Arc's recovery gives them. Parts must
 /// come in their order for each `cursor`. `now` is for rows without any times, in microseconds.
 pub fn Logged.batch(l: Logged, payload: [u8], part: LoggedPart, mut cursor: Cursor, now: i64, key: std.crypto.SipKey) -> Restored fails { Unreadable } {
     match l.form {
-        .Rows { starts, .. } => match move (try row_part(l.measurement, payload, starts, part, mut cursor, now, key)) {
+        .Rows { starts, .. } => match move (try row_part(l.measurement, payload, starts, part, mut cursor, now, key, l.decimals)) {
             .Ok(r) => move r,
             .Err(e) => fail Unreadable { why: e.why.clone(), stop: true },
         },
-        .Columns { time, unit, columns, dropped, .. } => column_part(l.measurement, payload, time is .Some(_), unit, columns, dropped, part, mut cursor, now)?,
+        .Columns { time, unit, columns, dropped, .. } => column_part(l.measurement, payload, time is .Some(_), unit, columns, dropped, part, mut cursor, now, l.decimals)?,
     }
 }
 
-priv fn row_part(measurement: [u8], payload: [u8], starts: [u64], part: LoggedPart, mut cursor: Cursor, now: i64, key: std.crypto.SipKey) -> Restored fails { Unreadable } {
+priv fn row_part(measurement: [u8], payload: [u8], starts: [u64], part: LoggedPart, mut cursor: Cursor, now: i64, key: std.crypto.SipKey, specs: std.BTreeMap<str, ingest.DecimalSpec>) -> Restored fails { Unreadable } {
     let ids: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key(key)
     let names: Vec<Vec<u8>> = []
     let cells: Vec<Vec<Value>> = []
@@ -416,7 +443,7 @@ priv fn row_part(measurement: [u8], payload: [u8], starts: [u64], part: LoggedPa
     }
     columns.sort_by { x, y => std.bytes.cmp(x.name, y.name) }
     dropped.sort()
-    restored(measurement, move time, rows, move columns, move dropped, now)?
+    restored(measurement, move time, rows, move columns, move dropped, now, specs)?
 }
 
 priv fn fill_nil(mut values: Vec<Value>, n: u64) {
@@ -425,7 +452,7 @@ priv fn fill_nil(mut values: Vec<Value>, n: u64) {
 
 priv fn column_part(
     measurement: [u8], payload: [u8], timed: bool, unit: Option<TimeUnit>, columns: [LoggedColumn], dropped: [str], part: LoggedPart,
-    mut cursor: Cursor, now: i64,
+    mut cursor: Cursor, now: i64, specs: std.BTreeMap<str, ingest.DecimalSpec>,
 ) -> Restored fails { Unreadable } {
     let (skip, rows) = (part.from - cursor.row, part.to - part.from)
     cursor.row = part.to
@@ -459,7 +486,7 @@ priv fn column_part(
         cursor.columns[i] = at
         out.push(RawColumn { name: columns[i].name.clone(), tag: columns[i].tag, values: move values })
     }
-    restored(measurement, move time, rows, move out, [d.clone() for d in dropped], now)?
+    restored(measurement, move time, rows, move out, [d.clone() for d in dropped], now, specs)?
 }
 
 priv fn first_unit(payload: [u8], mut at: u64) -> Option<TimeUnit> { .Some(time_unit(time_number(take_number(payload, mut at)?)?)) }
@@ -469,9 +496,9 @@ priv fn pass(payload: [u8], mut at: u64, count: u64) {
     for _ in 0..count { at = value_end(payload, at) ?? payload.len() }
 }
 
-priv fn restored(measurement: [u8], move time: Option<Vec<i64>>, rows: u64, move columns: Vec<RawColumn>, move dropped: Vec<str>, now: i64) -> Restored fails { Unreadable } {
+priv fn restored(measurement: [u8], move time: Option<Vec<i64>>, rows: u64, move columns: Vec<RawColumn>, move dropped: Vec<str>, now: i64, specs: std.BTreeMap<str, ingest.DecimalSpec>) -> Restored fails { Unreadable } {
     let generated = time is .None
     let c = Columnar { measurement: measurement.to_vec(), time: move time ?? Vec.filled(rows, now), generated_time: generated, columns: move columns }
-    let batch = (move c).typed() catch { e => fail unreadable(e.message) }
-    Restored { batch: move batch, dropped: move dropped }
+    let s = (move c).settled(specs, true) catch { e => fail unreadable(e.message) }
+    Restored { batch: move s.batch, dropped: move dropped, nulled: move s.nulled }
 }
