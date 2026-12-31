@@ -26,9 +26,10 @@ only counted. Each round ends with free space and a write that has to succeed.
 With S3=1 the files are in SeaweedFS (scripts/fetch-seaweedfs.sh), behind a proxy that loses one answer in ten
 after the store has done what was asked, and one request in twenty before. The rules are the same.
 
-With COMPACT=1 compaction runs all the time while the clients write, and is killed with the server. Each
-connection and life has a day of its own. Meanwhile a client counts: no query may see a row twice, or fewer rows
-than the one before. At the end everything is compacted once more, and the rules for the rows are the same.
+With COMPACT=1 compaction runs all the time while the clients write, and is killed with the server: in
+every second life while a job is open. Meanwhile a client counts: every query has to succeed, and none may see a row
+twice, or fewer rows than the one before. At the end everything is compacted once more, and the rules for the rows are
+the same. No compaction may drop a row that repeats, because that would hide one that recovery stored twice.
 """
 import atexit, collections, glob, http.client, json, os, random, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
