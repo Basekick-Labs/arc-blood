@@ -1,0 +1,189 @@
+namespace backup
+
+pub const CREATE: u32 = 600
+pub const LIST: u32 = 601
+pub const STATUS: u32 = 602
+pub const TARGETS: u32 = 603
+pub const CHECK_TARGETS: u32 = 604
+pub const DETAIL: u32 = 605
+pub const DELETE: u32 = 606
+pub const RESTORE: u32 = 607
+
+/// What the routes need to know.
+pub struct Settings {
+    pub instance_id: str
+    /// `backup.operation_timeout`.
+    pub operation_timeout: std.time.Duration
+}
+
+/// The routes that work so far: without making and restoring backups, which have the ids above.
+pub fn routes(mut b: server.Routes) fails { server.RouteError } {
+    b.add(.Get, "/api/v1/backup", LIST, .Admin)?
+    b.add(.Get, "/api/v1/backup/status", STATUS, .Admin)?
+    b.add(.Get, "/api/v1/backup/targets", TARGETS, .Admin)?
+    b.add(.Post, "/api/v1/backup/targets/check", CHECK_TARGETS, .Admin)?
+    b.add(.Get, "/api/v1/backup/:id", DETAIL, .Admin)?
+    b.add(.Delete, "/api/v1/backup/:id", DELETE, .Admin)?
+}
+
+/// Answers the routes above. Go Arc: `internal/api/backup_routes.go`.
+pub fn handle(mut req: server.Request, s: Settings) -> server.Response
+    needs { storage.Storage, Operations, std.Log, std.sys.Clock, std.sys.Random }
+{
+    match req.route_id {
+        LIST => answer_list(s, is_true(req.query("include_foreign") ?? ""))
+        STATUS => match Operations.progress() {
+            .None => answer_with { mut w => w.key("status"); w.str("idle") }
+            .Some(p) => { let w = gocompat.JsonWriter.new(); write_progress(mut w, p); server.Response.json(200, w.finish()) }
+        }
+        TARGETS => answer_with { mut w =>
+            w.key("targets")
+            w.begin_array()
+            write_check(mut w, Operations.last_check())
+            w.end_array()
+        }
+        CHECK_TARGETS => answer_check(req.query("target") ?? "")
+        DETAIL => answer_detail(req.param("id") ?? "")
+        DELETE => answer_delete(req.param("id") ?? "", s.instance_id)
+        _ => server.Response.error(404, "Not Found")
+    }
+}
+
+/// What Go's `strconv.ParseBool` takes for true, in any letter case, as Go's HTTP library reads it.
+priv fn is_true(text: str) -> bool { text.lower() is "1" | "t" | "true" }
+
+priv fn answer_with(fill: |mut gocompat.JsonWriter|) -> server.Response { answer_status(200, fill) }
+
+priv fn answer_status(status: u16, fill: |mut gocompat.JsonWriter|) -> server.Response {
+    let w = gocompat.JsonWriter.new()
+    w.begin_object()
+    fill(mut w)
+    w.end_object()
+    server.Response.json(status, w.finish())
+}
+
+/// 503 with the targets as Go Arc names them: `null` when it was a read, the failed one after a delete.
+priv fn unavailable(text: str, after_delete: bool) -> server.Response {
+    answer_status(503) { mut w =>
+        w.key("error"); w.str(text)
+        w.key("target"); w.str("")
+        w.key("targets")
+        if after_delete { write_texts(mut w, [""]) } else { w.null() }
+    }
+}
+
+priv fn answer_list(s: Settings, include_foreign: bool) -> server.Response needs { storage.Storage, Operations, std.Log, std.sys.Clock } {
+    let l = list_backups(s, include_foreign) catch { e => {
+        std.Log.error("Failed to list backups", [.Str("error", e.text)])
+        return unavailable("could not list backups: the backup destination is unreachable, or holds a backup manifest that cannot be read (the server log names it); retry, or check the destination", false)
+    } }
+    if l.filtered > 0 {
+        std.Log.info("Backups at this destination belong to another Arc instance and were left out of the listing; ask for them with include_foreign=true", [.Uint("filtered_foreign", l.filtered), .Str("this_instance_id", s.instance_id)])
+    }
+    answer_with { mut w =>
+        w.key("backups")
+        w.begin_array()
+        for b in l.backups { write_summary(mut w, b) }
+        w.end_array()
+        w.key("count"); w.u64(l.backups.len())
+        if l.filtered > 0 {
+            w.key("filtered_foreign"); w.u64(l.filtered)
+            w.key("hint"); w.str("${l.filtered} backup(s) at this destination were written by a different Arc instance and are not listed; add ?include_foreign=true to see them, with the owner id of each")
+        }
+        if !l.incomplete.is_empty() {
+            w.key("incomplete_runs")
+            w.begin_array()
+            for i in l.incomplete { write_incomplete(mut w, i) }
+            w.end_array()
+        }
+    }
+}
+
+priv fn write_summary(mut w: gocompat.JsonWriter, b: Listed) {
+    let m = b.manifest
+    w.begin_object()
+    for name in ["backup_id", "created_at", "backup_type", "scope", "total_files", "total_size_bytes"] { m.write_member(mut w, name) }
+    w.key("database_count"); w.u64(m.list("databases").len())
+    for name in ["skipped_files", "skipped_metadata_files", "unaddressable_files", "cluster_manifest_checked", "unregistered_skipped", "manifest_only_files", "left_manifest_during_run", "skipped_reconciled"] {
+        m.write_member(mut w, name)
+    }
+    if b.targets.len() == 1 { m.write_member(mut w, "target") }
+    m.write_member(mut w, "owner_instance_id")
+    if b.foreign { w.key("foreign_owner"); w.bool(true) }
+    w.key("targets"); write_texts(mut w, b.targets)
+    m.write_member(mut w, "cold_files_excluded")
+    m.write_member(mut w, "cold_files")
+    if b.partial { w.key("partial_view"); w.bool(true) }
+    w.end_object()
+}
+
+priv fn write_incomplete(mut w: gocompat.JsonWriter, i: Incomplete) {
+    w.begin_object()
+    w.key("backup_id"); w.str(i.id)
+    w.key("created_at"); w.str(if i.created_at.is_empty() { NO_TIME } else { i.created_at.clone() })
+    if !i.targets.is_empty() { w.key("targets"); write_texts(mut w, i.targets) }
+    if !i.committed.is_empty() { w.key("committed_targets"); write_texts(mut w, i.committed) }
+    w.key("missing_targets")
+    if i.missing.is_empty() { w.null() } else { write_texts(mut w, i.missing) }
+    w.key("state"); w.str(i.state)
+    w.end_object()
+}
+
+priv fn answer_detail(id: str) -> server.Response needs { storage.Storage, std.Log } {
+    if !is_backup_id(id) { return server.Response.error(400, "Invalid backup ID format") }
+    let found = read_manifest(id) catch { e => {
+        std.Log.error("Failed to read the backup manifest", [.Str("backup_id", id), .Str("error", e.text)])
+        return unavailable("could not read backup $id: the backup destination is unreachable or unreadable; retry, or check the destination configuration", false)
+    } }
+    let .Some(m) = found else { return server.Response.error(404, "Backup not found") }
+    let spread = m.texts("run_targets")
+    let unknown = [t.clone() for t in spread if t != ""]
+    answer_with { mut w =>
+        m.write_members(mut w)
+        if spread.len() > 1 && !unknown.is_empty() { w.key("unknown_targets"); write_texts(mut w, unknown) }
+    }
+}
+
+priv fn answer_delete(id: str, me: str) -> server.Response needs { storage.Storage, Operations, std.Log } {
+    if !is_backup_id(id) { return server.Response.error(400, "Invalid backup ID format") }
+    if Operations.take("delete") is .Some(held) { return conflict(held) }
+    defer { Operations.free() }
+    match delete_backup(id, me) {
+        .NotFound => server.Response.error(404, "Backup not found")
+        .Failed(text) => {
+            std.Log.error("Failed to delete backup", [.Str("backup_id", id), .Str("error", text)])
+            unavailable("could not delete backup $id from the backup destination (unreachable, or a file could not be deleted); run the delete again", true)
+        }
+        .Done(files) => {
+            std.Log.info("Backup deleted", [.Str("backup_id", id), .Uint("files_deleted", files)])
+            answer_with { mut w => w.key("backup_id"); w.str(id); w.key("message"); w.str("Backup deleted") }
+        }
+    }
+}
+
+/// The answer while another operation has the slot.
+fn conflict(held: str) -> server.Response {
+    answer_status(409) { mut w =>
+        w.key("error"); w.str("A backup or restore operation is already in progress")
+        w.key("operation"); w.str(held)
+        w.key("status"); w.str("running")
+    }
+}
+
+/// The only destination has the empty name.
+priv fn answer_check(target: str) -> server.Response needs { storage.Storage, Operations, std.Log, std.sys.Clock, std.sys.Random } {
+    if !target.is_empty() {
+        return answer_status(404) { mut w =>
+            w.key("error"); w.str("no backup target of that name is configured")
+            w.key("targets"); write_texts(mut w, [""])
+        }
+    }
+    let c = check_destination()
+    answer_with { mut w =>
+        w.key("ok"); w.bool(c.status == "ok")
+        w.key("results")
+        w.begin_array()
+        write_check(mut w, c)
+        w.end_array()
+    }
+}
