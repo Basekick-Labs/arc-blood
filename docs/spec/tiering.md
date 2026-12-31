@@ -151,7 +151,7 @@ A newer `arc.db` beside an older data directory can ask for a decision that is n
 
 **Changing to Go Arc:** best move everything back first. Otherwise Go Arc can take over the directory after a clean stop, when `status` showed no open moves, no leftovers and no table that waits for a decision; the copy in `arc.db` is then up to date, with the object's name as the path of a `cold` row. The stop writes to the log whether that is so. After a kill, start this server once more and stop it cleanly. To be tested with Go Arc once files are moved.
 
-**Backup and restore.** A backup settles undecided files first and refuses when that fails: it would have neither copy. Then it reads `hidden`, links the data files and copies the lists under one hold of everything, so they match. It names the number of cold files, which it does not contain. Moves and removals can go on afterwards. An object that is deleted later is missing for that backup.
+**Backup and restore.** A backup settles undecided files before its hold, asks again under it, without the network, whether there are any, and refuses then: it would have neither copy. Then it reads `hidden`, links the data files and copies the lists under one hold of everything, so they match. It names the number of cold files, which it does not contain. Moves and removals can go on afterwards. An object that is deleted later is missing for that backup.
 
 A restore first asks this unit for a **pause**: no new round and no removal starts, and it waits, with a limit, until none runs. It asks before it takes a hold, and nobody waits for the pause with a hold. Then, with `replace`:
 
