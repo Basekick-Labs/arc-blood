@@ -127,6 +127,12 @@ Levels, with thousands separators [R]: >1,000,000 `high`, >100,000 `medium`, >10
   Texts [O]: `Invalid limit: must be a positive integer up to 1000000`; `Invalid order_by: order_by contains invalid characters or format`; `Invalid where clause: where clause contains forbidden pattern: ;`.
 - `SHOW DATABASES`: column `database` (plus `tier` when tiering is on [R]); directories without data are hidden unless they hold `.arc-database` [R].
   `SHOW TABLES|MEASUREMENTS [FROM db]`: database, table_name, storage_path, file_count, total_size_mb. A missing database gives zero rows [O].
+  The port (`pkg/query/show.blood`) asks `auth.Access` first, for the database and then for each measurement, and asks storage only about what the caller may read. Deliberate differences:
+  - It looks at `query.timeout` and at whether the client is gone before each database or measurement and at the end; Go Arc has no limit here. Listing the files of one measurement is not interrupted.
+  - A database name in another spelling than on disk is a 400, as in a query, where the volume treats both as one name.
+  - A measurement whose files cannot be listed is a 500 that names it. Go Arc counts what it can read, and the numbers are then too low.
+  - Files whose names start with a dot are not counted, because storage does not list them for anybody.
+  - Not yet: the `tier` column, cold-only and registered databases, the Iceberg warehouse, a 503 when permissions cannot be read, and log lines.
 
 ## 4. SQL validation (query.go:3486-4044)
 
@@ -239,7 +245,7 @@ Disconnect (query.go:1243, query_disconnect.go:18) [R]: every 250 ms, a non-bloc
 `query.routes` and `query.handle(engine, mut req)` answer `POST /api/v1/query` and `POST /api/v1/query/msgpack`, with the same checks. `query.open_database(settings)` applies every setting and then the lockdown.
 `arc_sql.plan` finds the stored tables of a statement (section 5, steps 2 to 7), and `pkg/storage` gives the pattern of each.
 `app/units.blood` mounts the route and reads the `database.*` keys, `query.timeout` and `query.max_sql_length`.
-Not yet: partition pruning, the exclusion of files during a compaction, the transform cache, cold storage, SHOW (501), profile, freshness, compression, metrics, slow-query log, governance's row cap, and the hooks of section 10.
+Not yet: partition pruning, the exclusion of files during a compaction, the transform cache, cold storage, profile, freshness, compression, metrics, slow-query log, governance's row cap, and the hooks of section 10.
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
 

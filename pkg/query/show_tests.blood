@@ -1,0 +1,98 @@
+namespace query
+
+/// Reads everything in `one`, and only `m3` in `two`.
+layer Partly: auth.Access {
+    fn may(_caller: server.Caller, permission: str, database: str, measurement: str) -> bool { permission == "read" && (database == "one" || database == "two" && measurement == "m3") }
+    fn may_in(_caller: server.Caller, permission: str, database: str) -> bool { permission == "read" && (database == "one" || database == "two") }
+}
+
+fn ask_show(engine: Engine, route: u32, headers: str, sql: str) -> server.Response needs { duckdb.Native, std.sys.Poll, std.sys.Clock, storage.Storage, auth.Access } {
+    let .Some(req) = server.Request.parse("POST /api/v1/query HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\n$headers\r\n", sql_body(sql)) else { return server.Response.empty(0) }
+    defer req.release()
+    req.route_id = route
+    req.caller = .AuthOff
+    provide { Anchors.Stored(true) } { handle(engine, mut req) }
+}
+
+/// The rows of an answer in JSON.
+fn data_of(r: server.Response) -> str {
+    let t = text_of(r)
+    let from = t.find("\"data\":") ?? return t
+    t[from + 7..t.find(",\"execution_time_ms\"") ?? t.len].clone()
+}
+
+test "SHOW lists what storage holds and the caller may read" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        let e = engine_of(db)
+        let root = "${dir.path()}/data"
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]) } {
+            provide { auth.Access.ByToken } {
+                assert data_of(ask_show(e, QUERY, "", "SHOW DATABASES")) == "[],\"row_count\":0"
+                assert data_of(ask_show(e, QUERY, "", "SHOW TABLES")) == "[],\"row_count\":0"
+            }
+            let half: Vec<u8> = Vec.filled(524288, 0)
+            for key in ["one/m1/2024/01/01/00/a.parquet", "one/m1/2024/01/01/01/b.PARQUET", "two/m3/2024/01/01/00/a.parquet", "two/m4/x.parquet", "three/m5/x.parquet", "_schema/one/m1.parquet"] {
+                storage.Storage.write(.Hot, key, half)?
+            }
+            storage.Storage.write(.Hot, "one/m1/note.txt", half)?
+            storage.Storage.write(.Hot, "one/m0/note.txt", [])?
+            storage.Storage.write(.Hot, "one/_kept/x.parquet", half)?
+            storage.Storage.write(.Hot, "marked/.arc-database", [])?
+            std.sys.Fs.make_dir_all("$root/bare/m1")?
+            std.sys.Fs.make_dir_all("$root/.hidden/m1")?
+            let m1 = "[\"one\",\"m1\",\"$root/one/m1/**/*.parquet\",2,1]"
+            let m0 = "[\"one\",\"m0\",\"$root/one/m0/**/*.parquet\",0,0]"
+            provide { auth.Access.ByToken } {
+                assert data_of(ask_show(e, QUERY, "", "SHOW DATABASES")) == "[[\"marked\"],[\"one\"],[\"three\"],[\"two\"]],\"row_count\":4"
+                assert data_of(ask_show(e, QUERY, "", "show tables from one")) == "[$m0,$m1],\"row_count\":2"
+                // The name in the statement comes before the one in the header.
+                assert data_of(ask_show(e, QUERY, "x-arc-database: one\r\n", "/* c */ SHOW MEASUREMENTS;")) == "[$m0,$m1],\"row_count\":2"
+                assert data_of(ask_show(e, QUERY, "x-arc-database: one\r\n", "SHOW TABLES FROM \"three\"")).starts_with("[[\"three\",\"m5\",")
+                assert data_of(ask_show(e, QUERY, "", "SHOW TABLES")) == "[],\"row_count\":0"
+                let up = ask_show(e, QUERY, "", "SHOW TABLES FROM ..")
+                assert up.status == 400 && error_of(up) == "\"invalid database name: name contains invalid characters (allowed: alphanumeric, underscore, hyphen)\"}"
+                // No row of another spelling, whatever the volume makes of it.
+                let other = ask_show(e, QUERY, "", "SHOW TABLES FROM ONE")
+                assert other.status == if std.sys.Fs.exists("$root/ONE")? { 400 } else { 200 } && !text_of(other).contains("m1")
+                let packed = hex(ask_show(e, QUERY_MSGPACK, "", "SHOW DATABASES").body)
+                assert packed.starts_with("87a773756363657373c3a7636f6c756d6e7391a86461746162617365a5747970657391a475746638a4646174619194a66d61726b6564a36f6e65a57468726565a374776fa9726f775f636f756e7404")
+                // It is asked again after the last one, and a refusal at any point is the answer.
+                for after: u64 in 0..5 {
+                    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+                    let got = try show_databases(.AuthOff, { => if asked.fetch_add(1, .AcqRel) >= after { .Some(NoListing { status: 504, why: "late" }) } else { .None } })
+                    assert got is .Err(why) && why.status == 504
+                }
+                for after: u64 in 0..3 {
+                    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+                    let got = try show_tables(.AuthOff, "one", { => if asked.fetch_add(1, .AcqRel) >= after { .Some(NoListing { status: 504, why: "late" }) } else { .None } })
+                    assert got is .Err(why) && why.status == 504
+                }
+            }
+            provide { Partly } {
+                assert data_of(ask_show(e, QUERY, "", "SHOW DATABASES")) == "[[\"one\"],[\"two\"]],\"row_count\":2"
+                let two = data_of(ask_show(e, QUERY, "", "SHOW TABLES FROM two"))
+                assert two.contains("\"m3\"") && !two.contains("m4") && two.ends_with("\"row_count\":1")
+                let no = ask_show(e, QUERY, "", "SHOW TABLES FROM three")
+                assert no.status == 403 && error_of(no) == "\"access denied: no read permission for database 'three'\"}"
+                assert ask_show(e, QUERY, "x-arc-database: three\r\n", "SHOW TABLES").status == 403
+                assert ask_show(e, QUERY, "", "SHOW TABLES").status == 403
+            }
+            let late = Engine { db: e.db, timeout: std.time.Duration { ns: 1 }, max_sql_length: 10000 }
+            provide { auth.Access.ByToken } { assert ask_show(late, QUERY, "", "SHOW DATABASES").status == 504 }
+        }
+    }
+}
+
+test "a SHOW answer has Go's form in JSON and in MessagePack" {
+    let l = Listing {
+        columns: [ListedColumn { name: "a", ty: "utf8" }, ListedColumn { name: "n", ty: "int64" }, ListedColumn { name: "x", ty: "float64" }],
+        rows: [[.Text("<p>"), .Count(3), .Number(0.000004)], [.Text("q"), .Count(200), .Number(0.0000004)]],
+    }
+    assert listing_json(l, 5, "T") == "{\"success\":true,\"columns\":[\"a\",\"n\",\"x\"],\"types\":[\"utf8\",\"int64\",\"float64\"],\"data\":[[\"\\u003cp\\u003e\",3,0.000004],[\"q\",200,4e-7]],\"row_count\":2,\"execution_time_ms\":5,\"timestamp\":\"T\"}"
+    let bytes = packed_listing(l, 5, "T")
+    assert hex(bytes).contains("a4646174619392a33c703ea1719203ccc892cb3ed0c6f7a0b5ed8dcb3e9ad7f29abcaf48")
+}
