@@ -100,6 +100,10 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 
 **Empty cells** (T:413-422, 566-600): refuse the body when `padding > max(4194304, 8 * filled)`. Padding counts cells made NULL, plus capacity reserved for the first measurement's first-row columns (hint `min(newlines + 1, 65536)` rows each) and not yet used. Checked after each new column and row.
 
+**Other formats** use the same builder through `Points` (`new`, `add`, `finish`), as Go's MessagePack rows do (`internal/ingest/msgpack_rows.go`). They can send two things that line protocol cannot: **[diff]**
+- `Value.Null`. It fits every column and sets no type. A column that only had NULLs is a text column of NULLs. It counts as a cell in every row for the empty-cell limit, and takes part in the letter-case check.
+- A field renamed to `<name>_value` for a tag of another point of the measurement in the request, also of one that is dropped. Two fields of one point can then meet in one column without any tag of its own.
+
 ## 4. Buffer (W)
 
 - Key `db/measurement`, FNV-1a over `ingest.shard_count` shards (W:1679). A buffer holds batches with one signature: the sorted `name:type` list of stored columns.
@@ -173,6 +177,7 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 - Flush: 40 random sets of 1-4 writes, six sort-key settings, times before and after 1970: 304 files at the same paths, with the same rows in the same order, types and tags as Go's.
 - The empty-cell limit is at the same row as Go's in three bodies: the fixed allowance, with reserved rows, and at 8 cells for each filled one.
 - A 20 MB body of 200,000 lines parses as fast after a line with 1,000,000 tags as without it. A flush over 4,000 hours with a 200 KB column name writes 1.6 GB in 4,000 files and holds one of them in memory.
+- Points with NULLs and renamed fields: 100,000 random sets of 1-6 points give the same batches and drops as Go's builder, and 1-column points of NULLs are refused at the same point, the 2049th.
 
 ## 10. Blood gaps
 
@@ -183,7 +188,7 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 
 ## 11. Between units
 
-Exports: `Batch { time, columns }` and `Column { name, tag, values, valid }` (section 3; `values` is `parquet.Column.Values`, so a format that fills one depends on `parquet`); `write(db, measurement, batch)`, failing with refusal, content refusal, closing, schema churn or other; `flush_all`, `flush_scope(db, measurement)`, which waits; the answer texts, the measurement check and the body decoding of section 1.
+Exports: `Batch { time, columns }` and `Column { name, tag, values, valid }` (section 3; `values` is `parquet.Column.Values`, so a format that fills one depends on `parquet`); `Points`, for formats that make points (section 3), and `Drop.other`, for a reason in their own words; `write(db, measurement, batch)`, failing with refusal, content refusal, closing, schema churn or other; `flush_all`, `flush_scope(db, measurement)`, which waits; the answer texts, the measurement check and the body decoding of section 1.
 
 Needs:
 - storage: `put(key, bytes)`, visible when it returns, never half written.
