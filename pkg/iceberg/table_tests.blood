@@ -130,3 +130,183 @@ test "a stop at every change, and one more while it is put right" {
         }
     }
 }
+
+/// Four versions: [1], [1, 2], [1, 2, 3], [1, 2, 3, 4], with the numbers 0 to 3.
+priv fn four(table: str) -> Home needs { sql.Db, storage.Storage } fails { Trouble } {
+    let h = home(table)
+    for n in 0i64..4 { let _ = step(h, n, [n + 1], [])? }
+    h
+}
+
+priv fn put_row(h: Home, to: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM iceberg_tables WHERE table_name = ?", [sql.text(h.ident.table)])?
+    if to is .Some(name) { assert move_row(h.ident, .None, "${h.base()}/metadata/$name")? }
+}
+
+priv fn drop_file(h: Home, name: str) needs { storage.Storage } fails { storage.Error } { storage.Storage.delete(h.store, "${h.dir}/metadata/$name")? }
+
+/// Opens the table twice: what was found, and the second time nothing is left to do. Then a commit has to work, and no
+/// published version may be above it.
+priv fn mended(h: Home, want: [i64]) -> str needs { sql.Db, storage.Storage } fails { Trouble, storage.Error } {
+    let (t, _) = open_table(h, "mend")?
+    let .Some(t) = t else { fail .Damaged { text: "no table" } }
+    assert files_now(h)? == .Some(want.to_vec())
+    let (again, _) = open_table(h, "again")?
+    assert again is .Some(a) && a.repaired.is_empty() && a.location == t.location
+    let d = step(h, 50, [9], [])?
+    for name in storage.Storage.list_level(h.store, "${h.dir}/metadata/")?.files { if version_of(name) is .Some(v) { assert v.number <= d.number } }
+    let more = want.to_vec()
+    more.push(9)
+    assert files_now(h)? == .Some(more)
+    std.text.join(t.repaired, "; ")
+}
+
+test "the catalog and the directory disagree" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } {
+        create_catalog()?
+        // The catalog is from an older backup, or its row is gone.
+        let h = four("behind")?
+        put_row(h, .Some("00001-f1.metadata.json"))?
+        assert mended(h, [1, 2, 3, 4])? == "the catalog names version 3 now"
+        let h = four("behind and gone")?
+        put_row(h, .Some("00001-f1.metadata.json"))?
+        drop_file(h, "00001-f1.metadata.json")?
+        assert mended(h, [1, 2, 3, 4])?.contains("the catalog names version 3 now")
+        let h = four("no row")?
+        put_row(h, .None)?
+        assert mended(h, [1, 2, 3, 4])? == "the catalog names version 3 now"
+
+        // The directory is older, or the backup copied the hint without its version.
+        let h = four("ahead")?
+        write_there(h, HINT, b"1")?
+        assert mended(h, [1, 2, 3, 4])? == "version 3 is published"
+        let h = four("hint alone")?
+        drop_file(h, "v3.metadata.json")?
+        assert mended(h, [1, 2, 3, 4])?.contains("v3.metadata.json is missing; version 3 is published")
+        let h = four("no hint")?
+        drop_file(h, HINT)?
+        assert mended(h, [1, 2, 3, 4])? == "version 3 is published"
+        let h = four("hint alone, no row")?
+        drop_file(h, "v3.metadata.json")?
+        put_row(h, .None)?
+        // Version 3 itself was committed, but without a row nobody can know that.
+        assert mended(h, [1, 2, 3])?.contains("the catalog names version 2 now")
+
+        // An old version is published, and newer ones are still beside it.
+        let h = four("laid over")?
+        write_there(h, HINT, b"0")?
+        put_row(h, .None)?
+        assert mended(h, [1])?.contains("version 4 is published")
+
+        // The published version lost a manifest, and the older one of the catalog is whole.
+        let h = four("not whole")?
+        put_row(h, .Some("00002-f2.metadata.json"))?
+        drop_file(h, "c3-m0.avro")?
+        assert mended(h, [1, 2, 3])?.contains("v3.metadata.json needs c3-m0.avro, which is missing; the catalog names version 4 now; version 4 is published")
+        // The file of the row is damaged: the published one, then the newest that was, then the others.
+        let h = four("damaged")?
+        write_there(h, "00003-f3.metadata.json", b"{\"format")?
+        assert mended(h, [1, 2, 3, 4])?.contains("the catalog names version 3 now")
+        let h = four("damaged twice")?
+        write_there(h, "00003-f3.metadata.json", b"\xff")?
+        write_there(h, "v3.metadata.json", b"")?
+        assert mended(h, [1, 2, 3])?.contains("the catalog names version 4 now")
+        let h = four("only the others")?
+        write_there(h, "00003-f3.metadata.json", b"")?
+        for n in 0..4 { drop_file(h, "v$n.metadata.json")? }
+        assert mended(h, [1, 2, 3])?.contains("version 2 is published")
+    }
+}
+
+test "another table is published" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } {
+        create_catalog()?
+        // The same number with other content, and another table with a lower one: the published one counts, as in Go.
+        for (name, n, uuid) in [("same", 3i64, "5a0f2c1e-0000-4000-8000-000000000000"), ("other", 1, "99999999-0000-4000-8000-000000000000")] {
+            let h = four(name)?
+            let m = new_metadata(uuid, h.base(), some_columns(), 1000) catch { _ => fail bad("no table") }
+            let c = commit(m, .None, [], Change { adds: [a_file(7, .Some(19000))], removes: [], keep_snapshots: 3, keep_versions: 5 }, Fresh { snapshot: 77, name: "o", now_ms: 9000, sync: SYNC })?
+            for f in c.files { write_there(h, name_in(h, f.path)?, f.bytes)? }
+            publish(h, n, write_metadata(c.metadata))?
+            assert mended(h, [7])?.contains("the published one counts")
+        }
+    }
+}
+
+test "leftovers without a table" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } {
+        create_catalog()?
+        // A first commit that never ended, and versions of which none can be read. The next table is above them.
+        let h = four("never ended")?
+        put_row(h, .None)?
+        for n in 0..4 { drop_file(h, "v$n.metadata.json")? }
+        drop_file(h, HINT)?
+        let (t, highest) = open_table(h, "x")?
+        assert t is .None && highest == 3 && step(h, 50, [9], [])?.number == 4 && files_now(h)? == .Some([9])
+        let h = four("none whole")?
+        put_row(h, .None)?
+        for n in 0..4 { drop_file(h, "c$n-m0.avro")? }
+        let (t, highest) = open_table(h, "x")?
+        assert t is .None && highest == 3 && step(h, 50, [9], [])?.number == 4 && files_now(h)? == .Some([9])
+    }
+}
+
+/// The names in the directory and the row, to see that nothing changed.
+priv fn state(h: Home) -> str needs { sql.Db, storage.Storage } fails { sql.Error, storage.Error } {
+    let files = storage.Storage.list_level(h.store, "${h.dir}/metadata/")?.files
+    files.sort()
+    "${catalog_row(h.ident)?} ${std.text.join(files, " ")}"
+}
+
+test "what is not touched" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } {
+        create_catalog()?
+        // Nothing can be read, and the catalog knows the table.
+        let h = four("lost")?
+        for n in 0..4 { drop_file(h, "c$n-m0.avro")? }
+        let before = state(h)?
+        assert text_of_trouble(try open_table(h, "x")).contains("no version of the table can be read") && state(h)? == before
+        // A copy: the row, or the metadata, is of the original.
+        let h = four("original")?
+        let copy = home("copy")
+        for name in storage.Storage.list_level(h.store, "${h.dir}/metadata/")?.files { write_there(copy, name, storage.Storage.read(h.store, "${h.dir}/metadata/$name")?)? }
+        let before = state(copy)?
+        assert text_of_trouble(try open_table(copy, "x")).contains("was it copied or moved?") && state(copy)? == before
+        assert move_row(copy.ident, .None, "${h.base()}/metadata/00003-f3.metadata.json")?
+        let (before, original) = (state(copy)?, state(h)?)
+        assert text_of_trouble(try open_table(copy, "x")).contains("was it copied or moved?") && state(copy)? == before && state(h)? == original
+        // A version of the format that Arc does not write: no older one is taken instead.
+        let h = four("newer format")?
+        let text = std.text.from_utf8(storage.Storage.read(h.store, "${h.dir}/metadata/00003-f3.metadata.json")?) ?? ""
+        for name in ["00003-f3.metadata.json", "v3.metadata.json"] { write_there(h, name, std.bytes.of_str(text.replace("\"format-version\":2", "\"format-version\":3")))? }
+        let before = state(h)?
+        assert text_of_trouble(try open_table(h, "x")).contains("format version 3") && state(h)? == before
+        // A row that names something else.
+        put_row(h, .Some("snap-1.avro"))?
+        assert text_of_trouble(try open_table(h, "x")).contains("which is no version")
+    }
+}
+
+/// The disk does not give one file.
+priv layer Failing(name: str): storage.Storage needs { storage.Storage } {
+    fn read(on: storage.StoreId, key: str) -> Vec<u8> fails { storage.Error } {
+        if key.ends_with(name) { fail gone() }
+        storage.Storage.read(on, key)?
+    }
+    ..
+}
+
+test "a read error chooses nothing else" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } {
+        create_catalog()?
+        for name in ["00003-f3.metadata.json", "v3.metadata.json", HINT, "c3-m0.avro", "snap-1003-0-c3.avro"] {
+            for with_row in [true, false] {
+                let h = four("$with_row $name")?
+                if !with_row { put_row(h, .None)? }
+                let before = state(h)?
+                provide { Failing(name.clone()) } { if with_row || !name.starts_with("0") { assert text_of_trouble(try open_table(h, "x")) == "stopped" } }
+                assert state(h)? == before
+            }
+        }
+    }
+}
