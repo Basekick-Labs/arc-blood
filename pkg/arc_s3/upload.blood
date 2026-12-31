@@ -1,0 +1,131 @@
+/// Uploads in parts, which appear only with their last request.
+namespace arc_s3
+
+/// An upload that has begun. It ends with [[Upload.complete]] or [[Upload.abort]]. Dropped without either,
+/// its parts stay in the store until [[settle]] removes them, but no object appears.
+@derive(Eq, Show)
+pub struct Upload {
+    pub key: str
+    id: str
+    /// Is in the object's metadata, so that it can be told from any other object at the same key.
+    mark: str
+    etags: Vec<str> = []
+}
+
+/// All parts but the last must be at least this large.
+pub const MIN_PART: u64 = 5_242_880
+pub const MAX_PARTS: u64 = 10_000
+
+/// `mark` must be random. A failure here changes nothing that a reader could see.
+pub fn begin(a: Address, c: Credentials, key: str, content_type: str, mark: str) -> Upload needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    // Any object without a mark would pass for this one.
+    if mark.is_empty() { fail Failure { what: .BadAnswer, message: "an upload needs a mark" } }
+    let call = Call { method: "POST", path: object_path(a, key)?, query: [("uploads", "")], headers: [("content-type", content_type.clone()), (UPLOAD_MARK, mark.clone())] }
+    let r = send(a, c, call, []) catch { f => fail harmless(f) }
+    let id = read_field(r.body, "InitiateMultipartUploadResult", "UploadId")
+    if id.is_empty() { fail Failure { what: .BadAnswer, status: r.status, message: "the store did not name the upload" } }
+    Upload { key: key.clone(), id, mark: mark.clone() }
+}
+
+/// Without the last request, nothing that was sent for an upload can be seen.
+priv fn harmless(f: Failure) -> Failure {
+    let sure = f.clone()
+    sure.unsure = false
+    sure
+}
+
+/// Sends the next part.
+pub fn Upload.push(mut u: Upload, a: Address, c: Credentials, body: [u8]) needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    if u.etags.len() == MAX_PARTS { fail Failure { what: .BadAnswer, message: "the object has more than $MAX_PARTS parts" } }
+    let query: Vec<(str, str)> = [("partNumber", "${u.etags.len() + 1}"), ("uploadId", u.id.clone())]
+    let r = send(a, c, Call { method: "PUT", path: object_path(a, u.key)?, query, payload: std.enc.hex_32(std.crypto.sha256(body)) }, body) catch { f => fail harmless(f) }
+    let .Some(etag) = r.headers.get("etag") else { fail Failure { what: .BadAnswer, status: r.status, message: "the store did not confirm the part" } }
+    u.etags.push(etag)
+}
+
+/// Makes the object appear. When the store gives no clear answer, the upload is aborted and the object is
+/// looked up. Success means that it is stored, or was: someone may have replaced or deleted it since.
+///
+/// `alone` says that nobody else writes or deletes this key until this returns. Then an object that is not
+/// there was never there, and the failure is not `unsure`. Otherwise it could have been stored, read by
+/// someone and deleted. After a failure with `unsure`, ask [[settle]] before looking again.
+pub fn Upload.complete(u: Upload, a: Address, c: Credentials, alone: bool) needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let text = "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+    for i in 0..u.etags.len() { text.push("<Part><PartNumber>${i + 1}</PartNumber><ETag>${escaped(u.etags[i])}</ETag></Part>") }
+    text.push("</CompleteMultipartUpload>")
+    let body = std.bytes.of_str(text)
+    let call = Call { method: "POST", path: object_path(a, u.key)?, query: [("uploadId", u.id.clone())], payload: std.enc.hex_32(std.crypto.sha256(body)) }
+    let why = match move (try send(a, c, call, body)) {
+        .Ok(r) => {
+            // The store begins to answer before it is done, so an error can follow the 200.
+            if !read_field(r.body, "CompleteMultipartUploadResult", "ETag").is_empty() { return }
+            let f = refusal(r.status, r.headers, r.body, c, true)
+            f.transient = f.code == "InternalError" || f.code == "SlowDown" || f.code == "ServiceUnavailable" || f.code == "RequestTimeout"
+            f.unsure = true
+            if read_error(r.body).0.is_empty() {
+                f.what = .BadAnswer
+                f.message = "the store did not confirm the object"
+            }
+            f
+        }
+        .Err(f) => f
+    }
+    // An earlier try can have ended the upload.
+    if !why.unsure && why.code != "NoSuchUpload" {
+        let _ = try u.abort(a, c)
+        fail why
+    }
+    let aborted = try u.abort(a, c)
+    match move (try head(a, c, u.key)) {
+        .Ok(.Some(h)) => if h.mark == u.mark { return }
+        .Ok(.None) => {}
+        .Err(_) => {
+            why.unsure = true
+            fail why
+        }
+    }
+    // Only an upload that was open until now cannot be completed any more. Some stores also say so of one
+    // that was completed, and then only the look tells.
+    why.unsure = !alone || aborted != .Ok(true)
+    fail why
+}
+
+/// Drops the parts. False when the store does not know the upload: it was completed or aborted before.
+pub fn Upload.abort(u: Upload, a: Address, c: Credentials) -> bool needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Failure } { abort(a, c, u.key, u.id)? }
+
+priv fn abort(a: Address, c: Credentials, key: str, id: str) -> bool needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    match move (try send(a, c, Call { method: "DELETE", path: object_path(a, key)?, query: [("uploadId", id.clone())] }, [])) {
+        .Ok(_) => true
+        .Err(f) => if f.what == .Refused && f.code == "NoSuchUpload" { false } else { fail f }
+    }
+}
+
+/// Aborts every open upload to `key`, so that none of them can appear any more, and what [[head]] says
+/// next is final: this needs SeaweedFS 4.52 or later, see `docs/spec/storage.md`. The caller must know that nobody is uploading to the key now. Says nothing about
+/// [[put]].
+pub fn settle(a: Address, c: Credentials, key: str) needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let _ = object_path(a, key)?
+    let (from_key, from_id) = ("", "")
+    for _ in 0u64..MAX_ROUNDS {
+        let query: Vec<(str, str)> = [("uploads", ""), ("encoding-type", "url"), ("prefix", key.clone())]
+        if !from_key.is_empty() { query.push(("key-marker", from_key.clone())) }
+        if !from_id.is_empty() { query.push(("upload-id-marker", from_id.clone())) }
+        let r = send(a, c, Call { method: "GET", path: a.path_of(""), query }, [])?
+        let page = read_uploads(r.body) catch { e => fail Failure { what: .BadAnswer, status: r.status, message: hide(e.why, c) } }
+        let found = false
+        for (k, id) in page.uploads {
+            // A store that says "encoded" and does not do it would hide an upload to this key.
+            if !k.starts_with(key) { fail Failure { what: .BadAnswer, status: r.status, message: "the store lists uploads that were not asked for" } }
+            if k != key { continue }
+            found = true
+            let _ = abort(a, c, key, id)?
+        }
+        // What was aborted must be gone from the next listing, too.
+        if !found && !page.more { return }
+        from_key = if found { "" } else { page.next_key.clone() }
+        from_id = if found { "" } else { page.next_id.clone() }
+    }
+    fail Failure { what: .BadAnswer, message: "the store still lists open uploads to the key" }
+}
+
+priv const MAX_ROUNDS: u64 = 100
