@@ -39,7 +39,7 @@ The server stops in this order: requests, `finish_units`, background tasks, the 
 | Unit | Contents | Route ids |
 |---|---|---|
 | app | Wiring | 0-99 |
-| server, arc_config, wal | HTTP loop, configuration, logging, metrics, write-ahead log | 100-199, 900-999 |
+| server, arc_config, monitor, wal | HTTP loop, configuration, logging, metrics, write-ahead log | 100-199, 900-999 |
 | auth, license | Tokens, RBAC, `arc.db`, license gates | 200-299 |
 | ingest | Line protocol, buffer, flush, Parquet, Prometheus remote write | 300-399 |
 | arc_msgpack, gocompat | MessagePack, imports; Go-style JSON, names, decompression | 400-499 |
