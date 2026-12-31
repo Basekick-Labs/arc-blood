@@ -548,6 +548,14 @@ arc_http_latency_seconds_count %d
         self.assertEqual(prom.metrics_json('{"http_requests_total":5,"http":{"requests_error":3},"query":{"requests_total":2}}', 3),
                          '{"http_requests_total":2,"http":{"requests_error":0},"query":{"requests_total":2}}')
 
+    def test_connections(self):
+        text = "arc_db_connections_max 4\narc_db_connections_open %s\narc_db_connections_in_use %s\narc_db_connections_idle %s\n"
+        self.assertEqual(prom.prometheus(text % (1, 0, 1)), prom.prometheus(text % (4, 0, 4)))
+        self.assertIn("open 0\n", prom.prometheus(text % (0, 0, 0)))
+        for bad in ((4, 0, 1), (5, 0, 5), ("1.5", 0, 1)):
+            with self.assertRaises(ValueError):
+                prom.prometheus(text % bad)
+
     def test_metrics_json(self):
         for text, want in (('{"a":1,"arcx_p":{"b":[1,{"c":2}]},"z":2}', '{"a":1,"z":2}'), ('{"arcx":1}', "{}"),
                            ('{"a":{"arcx":{},"d":1}}', '{"a":{"d":1}}'), ('{"a":1,"arcx_q":2}', '{"a":1}')):

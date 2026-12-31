@@ -33,7 +33,7 @@ def end_of(text):
 
 
 def start(where, **settings):
-    env = {"PATH": os.environ["PATH"], "HOME": where, "ARC_TELEMETRY_ENABLED": "false", "ARC_SERVER_HOST": "127.0.0.1", **settings}
+    env = {"PATH": os.environ["PATH"], "HOME": where, "ARC_TELEMETRY_ENABLED": "false", "ARC_SERVER_HOST": "127.0.0.1", "ARC_LOG_FORMAT": "json", **settings}
     return subprocess.Popen([BINARY], env=env, cwd=where, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
@@ -62,8 +62,8 @@ with socket.socket() as taken:
 refused("a name as host", "server.host is not an address to listen on: example.org", ARC_SERVER_HOST="example.org")
 refused("an address of another machine", "Cannot listen on server.host \"192.0.2.1\"", ARC_SERVER_HOST="192.0.2.1", ARC_SERVER_PORT=free_port())
 refused("a port that does not exist", "server.port: address 70000: invalid port", ARC_SERVER_PORT="70000")
-refused("an unknown sync mode of the log", "wal.sync_mode must be fsync, fdatasync or async, got \"none\"", ARC_WAL_ENABLED="true", ARC_WAL_SYNC_MODE="none")
 refused("TLS, which is not here yet", "server.tls_enabled", ARC_SERVER_TLS_ENABLED="true")
+refused("an unknown sync mode of the log", "wal.sync_mode must be fsync, fdatasync or async, got \"none\"", ARC_WAL_ENABLED="true", ARC_WAL_SYNC_MODE="none")
 
 with tempfile.TemporaryDirectory() as where:
     open(where + "/file", "w").close()
@@ -78,12 +78,14 @@ with tempfile.TemporaryDirectory() as where:
 
 
 def served(where, **settings):
-    """Starts a server that must run, stops it when it answers, and returns its exit code and output."""
-    port = free_port()
+    """Starts a server that must run, stops it when it answers, and returns its exit code and output.
+    The answer of /health comes first in the output."""
+    port, health = free_port(), ""
     p = start(where, ARC_SERVER_PORT=port, **settings)
     for _ in range(300):
         try:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5).close()
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
+                health = r.read().decode()
             break
         except OSError:
             time.sleep(0.1)
@@ -93,13 +95,13 @@ def served(where, **settings):
     except subprocess.TimeoutExpired:
         p.kill()
         out, err = p.communicate()
-    return p.returncode, out, err
+    return p.returncode, health + "\n" + out, err
 
 
 # The same start without a mistake creates files and shows a token, so the checks above can fail.
 with tempfile.TemporaryDirectory() as where:
     code, out, err = served(where)
-    ok("a good start creates files and shows a token", code == 0 and os.listdir(where) and TOKEN.search(err), (code, os.listdir(where), len(err)))
+    ok("a good start creates files and shows a token", code == 0 and os.listdir(where) and TOKEN.search(err) and '"license"' not in out, (code, os.listdir(where), len(err)))
 
 # Reading a pipe would wait for ever: neither file may keep the server from starting.
 with tempfile.TemporaryDirectory() as where:
@@ -108,6 +110,12 @@ with tempfile.TemporaryDirectory() as where:
     os.mkfifo(os.path.join(where, "data", "license_clock.json"))
     code, out, err = served(where, ARC_LICENSE_FILE_PATH="l.json", ARC_AUTH_DB_PATH="data/arc.db")
     ok("a pipe as license file and license clock", code == 0 and "l.json is not a regular file" in out + err, (code, end_of(out + err)))
+
+UNLICENSED = '"license":{"tier":"oss","status":"unlicensed","source":"none"}'
+for auth in ["true", "false"]:
+    with tempfile.TemporaryDirectory() as where:
+        code, out, err = served(where, ARC_LICENSE_KEY="ARC-NO-KEY", ARC_AUTH_ENABLED=auth)
+        ok(f"/health says that a configured license is not used, auth.enabled={auth}", code == 0 and UNLICENSED in out and "ARC-NO-KEY" not in out + err, (code, end_of(out + err)))
 
 # The unit tests show that this license is good under the key made for tests. The server must trust only its own key.
 with tempfile.TemporaryDirectory() as where:
@@ -119,9 +127,46 @@ with tempfile.TemporaryDirectory() as where:
     log = out + err
     ok(
         "a license signed with the test key is refused, and the server runs without one",
-        code == 0 and "signature verification failed" in log and "enterprise features disabled" in log and "license loaded" not in log,
+        code == 0 and "signature verification failed" in log and "enterprise features disabled" in log and "license loaded" not in log and UNLICENSED in out,
         (code, end_of(log)),
     )
+
+
+def good(name, token=False, **settings):
+    """Starts the server, asks for /health, and stops it. Its two outputs."""
+    with tempfile.TemporaryDirectory() as where:
+        port = free_port()
+        p = start(where, ARC_SERVER_PORT=port, **settings)
+        answer = b""
+        for _ in range(300):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
+                    answer = r.read()
+                break
+            except OSError as e:
+                answer = str(e).encode()
+                if p.poll() is not None:
+                    break
+                time.sleep(0.1)
+        if b'"status":"ok"' in answer:
+            with socket.create_connection(("127.0.0.1", int(port)), timeout=10) as c:
+                c.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\nContent-Length: 65537\r\n\r\n")
+                ok(f"{name}: a public route takes no long body without a token", c.recv(12) == b"HTTP/1.1 401")
+        if p.poll() is None:
+            p.send_signal(signal.SIGTERM)
+        try:
+            out, err = p.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, err = p.communicate()
+        ok(f"{name}: answers and ends", p.returncode == 0 and b'"status":"ok"' in answer, (p.returncode, answer[:200], end_of(err)))
+        if token:
+            ok(f"{name}: creates files and shows a token", os.listdir(where) and TOKEN.search(err), (os.listdir(where), len(err)))
+        return out, err
+
+
+# The same start without a mistake creates files and shows a token, so the checks above can fail.
+good("a good start", token=True)
 
 print(f"{failures} failed")
 sys.exit(failures != 0)

@@ -7,9 +7,9 @@ fn http_config(o: Options, max_body: u64) -> http.Config {
     http.Config { max_body, max_head: MAX_HEAD, max_headers: MAX_HEAD, idle_ms: 1_000_000_000_000 }
 }
 
-fn new_slot(fd: i32, gen: u32, now: u64, o: Options, locked: bool) -> Slot {
+fn new_slot(fd: i32, move peer: str, gen: u32, now: u64, o: Options, locked: bool) -> Slot {
     Slot {
-        fd, gen, stage: if locked { .Shaking } else { .Head }, secure: new_secure(if locked { .Shaking } else { .Plain }), cut: false, conn: http.Conn.open(http_config(o, o.max_body), now), max_body: o.max_body, req: .None, body: std.bytes.Bytes.new(), head: .None,
+        fd, peer, gen, stage: if locked { .Shaking } else { .Head }, secure: new_secure(if locked { .Shaking } else { .Plain }), cut: false, conn: http.Conn.open(http_config(o, o.max_body), now), max_body: o.max_body, req: .None, body: std.bytes.Bytes.new(), head: .None,
         head_end: 0, keep: true, http10: false, head_only: false, cors: .Off, early: false, unread: false, watch: false, held: std.sys.Interest.empty(),
         tx: std.bytes.Bytes.new(), sent: 0, next: std.bytes.Bytes.new(), opened_ms: now, answered: false, quiet: true, until_ms: after(now, o.read_ms), write_until_ms: NEVER,
         auth_from_ms: 0, pending: .None, mute: false, over: false, notes: [], due: false, ended: false,
@@ -58,8 +58,8 @@ priv fn refuse_with(mut s: Slot, move r: Response, t: Turn, o: Options) {
 /// Keeps an answer of the loop for the log. A request that could not be read counts as `GET /`, as in Go Arc.
 priv fn note(mut s: Slot, r: Response, took_ns: u64, unread: Option<Unread>) {
     if !worth_a_line(r) { return }
-    let (method, path) = if s.req is .Some(req) { (http.method_name(req.method), req.raw_path()) } else { ("GET", "/") }
-    s.notes.push(Report { status: r.status, method, path, fault: r.fault.clone(), took_ns, size: r.body.len(), unread })
+    let (method, path, fault) = if s.req is .Some(req) { (http.method_name(req.method), req.log_path(), req.without_tokens(r.fault)) } else { ("GET", "/", r.fault.clone()) }
+    s.notes.push(Report { status: r.status, method, path, fault, took_ns, size: r.body.len(), ip: s.peer.clone(), unread })
 }
 
 /// Lets go of a request that no worker will get.
@@ -247,7 +247,7 @@ priv fn collect(mut s: Slot, t: Turn, o: Options) -> bool needs { arc_metrics.Me
         }
         .Unread { req, response } => {
             put_request(mut s, move req)
-            refuse_unread(mut s, response, t, o)
+            refuse_unread(mut s, response, o.max_unknown_body, t, o)
         }
         .Streamed => {}
     }
@@ -256,27 +256,35 @@ priv fn collect(mut s: Slot, t: Turn, o: Options) -> bool needs { arc_metrics.Me
 
 /// Holds the body of a request without a valid token to its own limit. False when it is refused.
 priv fn unknown_caller(mut s: Slot, t: Turn, o: Options) -> bool needs { arc_metrics.Metrics } {
-    if o.max_unknown_body == 0 || o.max_unknown_body >= o.max_body { return true }
-    if s.too_long(o) {
+    let limit = public_limit(o)
+    if !limits(limit, o) { return true }
+    if s.longer_than(limit) {
         count_check(false)
-        refuse_unread(mut s, no_token(), t, o)
+        refuse_unread(mut s, no_token(), limit, t, o)
         return false
     }
-    s.max_body = o.max_unknown_body
+    s.max_body = limit
     true
 }
 
 /// Whether the body is longer than a caller without a valid token may send.
 priv fn Slot.too_long(s: Slot, o: Options) -> bool {
-    let limit = o.max_unknown_body
-    if limit == 0 || limit >= o.max_body { return false }
+    limits(o.max_unknown_body, o) && s.longer_than(o.max_unknown_body)
+}
+
+/// What an unknown caller may send where no token is needed.
+priv fn public_limit(o: Options) -> u64 { if limits(o.max_unknown_body, o) { o.max_unknown_body } else { o.max_public_body } }
+
+priv fn limits(limit: u64, o: Options) -> bool { limit > 0 && limit < o.max_body }
+
+priv fn Slot.longer_than(s: Slot, limit: u64) -> bool {
     if s.head is .Some(head) { !head.chunked && head.content_length > limit } else { false }
 }
 
 /// Answers a request whose body is too long to be read without a valid token.
-priv fn refuse_unread(mut s: Slot, move r: Response, t: Turn, o: Options) {
+priv fn refuse_unread(mut s: Slot, move r: Response, limit: u64, t: Turn, o: Options) {
     let length: u64 = if s.head is .Some(head) { head.content_length } else { 0 }
-    note(mut s, r, 0, .Some(Unread { length, limit: o.max_unknown_body }))
+    note(mut s, r, 0, .Some(Unread { length, limit, configured: limits(o.max_unknown_body, o) }))
     forget_request(mut s)
     s.unread = true
     queue(mut s, move r, t, o, false)
@@ -335,7 +343,7 @@ priv fn read_head(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: 
         .Whole { head, end } => {
             let bytes = std.bytes.Bytes.with_capacity(end)
             bytes.push_bytes(s.conn.rx.view_range(from, from + end))
-            let req = request_of(head, move bytes, std.bytes.Bytes.new(), "")
+            let req = request_of(head, move bytes, std.bytes.Bytes.new(), s.peer)
             req.stopping = t.stopping
             s.keep = head.keep_alive
             s.http10 = head.minor == 0
@@ -362,7 +370,7 @@ priv fn read_head(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: 
                 refuse(mut s, 413, t, o)
                 return true
             }
-            let long = o.max_unknown_body > 0 && head.content_length > o.max_unknown_body
+            let long = public_limit(o) > 0 && head.content_length > public_limit(o)
             let waiting = head.chunked || long || head.content_length > s.conn.rx.len() - from - end
             s.max_body = o.max_body
             // Without a check of the token a long body is not kept for an early answer.

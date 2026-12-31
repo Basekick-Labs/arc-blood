@@ -35,7 +35,7 @@ Traps found while building the spike [O]: a poller refuses an empty interest wit
 A unit exports `routes(mut b: server.Routes)` and `handle(...)` for its ids. Names may still change until the first PR merges.
 
 - `b.add(method, pattern, id, access)`; `access` is required: `Public`, `Authenticated`, `Read` (the token itself), `ReadAnywhere`, `WriteAnywhere`, `Admin` or `CheckedInHandler`. With the last one and the `Anywhere` classes the handler checks the resource. `b.add_inline(...)` is public and answered by `handle_inline` on the connection thread. Any handler can stream; the route does not say so. A route that an earlier one hides fails at startup, and so do `*` and optional parameters. The server exposes the list of `Public` and `CheckedInHandler` routes for a test.
-- **Request**: `method`, `raw_path` and `raw_query` (as received; a whole-URL target gives its path), `query(name)` (decoded, first value), `param(name)`, `header(name)` and `headers(name)` (raw values), `body`, `peer` (empty for now: the standard library cannot name an IPv6 peer), `caller`, `identity()`, `cancel`.
+- **Request**: `method`, `raw_path` and `raw_query` (as received; a whole-URL target gives its path), `query(name)` (decoded, first value), `param(name)`, `header(name)` and `headers(name)` (raw values), `body`, `peer` (the address of the connection without its port; no header changes it, and Go Arc has no setting for that either. A connection that its client has reset before it was accepted has none, so it is closed; Go Arc may still answer it), `caller`, `identity()`, `cancel`.
 - `caller`: `AuthOff`, `Anonymous` or `Token { identity: { id: i64, name: str, permissions: Vec<str> } }`. It belongs to one request. An empty permission list is still an identity. The server answers 401 to `Anonymous` on any route that is not public, whatever auth decided.
 - `cancel`: readable from any thread without blocking; the reason is client gone or shutdown, whichever came first. `cancel.server_stopping()` also tells a handler that goes on without its client when it has to end.
 - **Buffered handler**: returns a `Response` (status, headers, body); the server adds `Content-Length`.
@@ -102,7 +102,7 @@ Blood cannot recover from a trap: it ends the process (exit 101), where Go answe
 
 - Preflight: 204, `Vary: Access-Control-Request-Method, Access-Control-Request-Headers, Origin`, no security headers [O]. Header lists: `server.go`, CORS config, verbatim. `Access-Control-Expose-Headers: X-Arc-Visible,X-Arc-Visible-Reason,X-Arc-Freshness,X-Arc-Freshness-Reason,X-Arc-Freshness-Wait-Ms` [O].
 - A `Content-Encoding` other than `identity` is 415, except on `/write`, `/api/v2/write` and `/api/v1/write/{line-protocol,prometheus,msgpack,tle}` (`request_encoding.go`) [O]. Letter case and one slash at the end do not matter; every `Content-Encoding` line counts, and `identity, identity` is refused [O].
-- Both come before the token and are neither counted nor logged [O]. A body over the limit of section 8 needs a valid token first, so without one it gets 401 [O].
+- Both come before the token and are neither counted nor logged [O]. A body over `server.max_unauthenticated_payload_size` needs a valid token first, so without one it gets 401 [O].
 - Other answers to a request with `Origin` have `Access-Control-Allow-Origin: *` and the exposed headers, or only `Vary: Origin` for an `OPTIONS` that names no method. A request that could not be read (400, 413, 431) gets none [O].
 - In the port both answers come at once when the body is chunked or longer than 64 KiB. The rest of it is thrown away for up to 2 s, then the connection closes, and requests after it are dropped. A client that reads only after it has sent everything may see an error instead of the answer. Go reads the body first and keeps the connection. A body that needs a token (see above) is read after the token was checked.
 
@@ -110,6 +110,7 @@ Blood cannot recover from a trap: it ends the process (exit 101), where Go answe
 
 Off when the key is 0, not below `max_payload_size`, or auth is off. Otherwise a request without identity and a larger `Content-Length` gets 401 `{"error":"Authentication required","success":false}` (or `Invalid or expired token`, `Invalid forwarded request identity`). A chunked body that grows past it gets 413.
 In the port no public path looks at the token, so a longer body gets 401 there even with a valid one. None of them takes a body.
+While the setting is off and authentication is on, the port still holds public routes to 64 KiB, the value that Go Arc's `arc.toml` suggests. Go reads up to `max_payload_size` there.
 
 ## 9. Listening and TLS
 

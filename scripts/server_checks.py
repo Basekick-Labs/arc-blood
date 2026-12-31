@@ -15,6 +15,7 @@ import select
 import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,8 +34,8 @@ def ok(name, good, info=""):
 
 
 class Server:
-    def __init__(self, host="127.0.0.1", workers=8, read=3000, write=3000, idle=5000, stop=10000, body=1 << 30, connections=10000, unknown=0, silent_log=False):
-        args = [host, workers, read, write, idle, stop, body, connections, unknown] + ([CERTIFICATES] if TLS else [])
+    def __init__(self, host="127.0.0.1", workers=8, read=3000, write=3000, idle=5000, stop=10000, body=1 << 30, connections=10000, unknown=0, public=0, silent_log=False):
+        args = [host, workers, read, write, idle, stop, body, connections, unknown, public] + ([CERTIFICATES] if TLS else [])
         self.process = subprocess.Popen([BINARY, *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         # A check that fails must not leave its server behind.
         atexit.register(self.process.kill)
@@ -341,6 +342,46 @@ def unknown_callers():
     lines = [x for x in s.lines if "status=401" in x or "without a valid" in x]
     ok("and the long ones have one together", len(lines) == 2 and lines[0].endswith("method=POST path=/echo content_length=500000 limit=1000"), lines)
     s.stop("wrong tokens")
+
+    # Clients that send a request and are gone before the server looks: none may run without an address.
+    s = Server()
+    for _ in range(300):
+        c = Client(s.port, shake=False)
+        c.send(b"GET /open" + HOST + b"X-Api-Key: bad\r\n\r\n")
+        c.socket.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        c.file.close()
+        c.socket.close()
+    s.ask("/open", extra="X-Api-Key: bad\r\n")
+    ok("a request of a client that is gone has its address or does not run", s.saw("ip=127.0.0.1") and not any(x.endswith("ip=") for x in s.lines), [x for x in s.lines if x.endswith("ip=")][:3])
+    s.stop("clients that are gone")
+
+
+def public_routes():
+    """A limit for the bodies that callers without a token send to public routes only."""
+    s = Server(body=1 << 20, public=1000)
+    for path, method in [("/health", "GET"), ("/echo", "POST")]:
+        for size, want in [(1000, 200), (1001, 401)]:
+            got = s.ask(path, method=method, body=b"a" * size)
+            ok(f"{path} with {size} bytes", got[0] == want, got)
+    c = Client(s.port)
+    c.send(b"POST /echo" + HOST + b"Transfer-Encoding: chunked\r\n\r\n3e9\r\n" + b"a" * 1001 + b"\r\n0\r\n\r\n")
+    ok("a chunked body that grows past it", c.answer()[0] == 413)
+    c.close()
+    ok("a token lifts it", s.ask("/echo", method="POST", body=b"a" * 500000, extra="X-Api-Key: good\r\n")[0] == 200)
+    ok("the log names the limit", s.saw("refused before its body was read (the limit of public routes)") and s.saw("limit=1000"))
+    c = Client(s.port)
+    c.send(b"GET /health" + HOST + b"Transfer-Encoding: chunked\r\n\r\n3e9\r\n" + b"a" * 1001 + b"\r\n0\r\n\r\n")
+    ok("also for a route that the loop answers", c.answer()[0] == 413)
+    c.close()
+    ok("a route with a token is not limited", s.ask("/own", method="POST", body=b"a" * 500000, extra="X-Api-Key: good\r\n")[0] == 200)
+    ok("and refuses a wrong one", s.ask("/own", method="POST", body=b"a" * 5000, extra="X-Api-Key: bad\r\n")[0] == 401)
+    s.stop("public routes")
+    s = Server(body=5000, public=65536)
+    ok("no limit above that of all bodies", s.ask("/echo", method="POST", body=b"a" * 5000)[0] == 200)
+    s.stop("public routes with a small limit for all")
+    s = Server(body=1 << 20, public=1000, unknown=5000)
+    ok("a configured limit wins", [s.ask("/echo", method="POST", body=b"a" * n)[0] for n in (5000, 5001)] == [200, 401])
+    s.stop("public routes with a configured limit")
 
 
 def counts():
@@ -665,6 +706,7 @@ def log_lines():
     # The lines of Go Arc for the same requests, without the times.
     cases = [
         ("no route", b"GET /nope?q=1" + HOST + b"X-Api-Key: a\r\n\r\n", "error server: Request error error=Cannot GET /nope status=404 method=GET path=/nope"),
+        ("a token in the path", b"GET /x/" + b"k" * 40 + b"?p=1" + HOST + b"X-Api-Key: " + b"k" * 40 + b"\r\n\r\n", "error server: Request error error=Cannot GET /x/[redacted] status=404 method=GET path=/x/[redacted]"),
         ("wrong method", b"POST /open" + HOST + b"X-Api-Key: a\r\n" + plain, "error server: Request error error=Method Not Allowed status=405 method=POST path=/open"),
         ("too large", b"POST /echo" + HOST + b"Content-Length: 5000\r\n\r\n", "error server: Request error error=Request Entity Too Large status=413 method=POST path=/echo"),
         ("bad header", b"GET /x HTTP/1.1\r\nHost x\r\n\r\n", "error server: Request error error=error when reading request headers status=400 method=GET path=/"),
@@ -748,7 +790,7 @@ def log_lines():
     ok("nor does a slow reader", time.time() - start < 3, time.time() - start)
     # Standard error shares the full pipe, and a handler never ends.
     reads, writes = os.pipe()
-    args = ["127.0.0.1", 2, 3000, 3000, 3000, 1500, 1000, 100, 0, *([CERTIFICATES] if TLS else [])]
+    args = ["127.0.0.1", 2, 3000, 3000, 3000, 1500, 1000, 100, 0, 0, *([CERTIFICATES] if TLS else [])]
     p = subprocess.Popen([BINARY, *map(str, args)], stdout=writes, stderr=writes)
     port = int(os.read(reads, 100).split()[1])
     c = Client(port)
@@ -1171,6 +1213,15 @@ def addresses():
         if not HAS_IPV6:
             wanted = wanted.replace("6", "")
         ok(f"listens on {host or 'every address'}", got == wanted, got)
+        for name, address in (("4", "127.0.0.1"), ("6", "::1")):
+            if name in got:
+                c = Client(s.port, address)
+                # A client may write what it wants into these headers.
+                peers = [c.ask("/peer", extra=f"X-Forwarded-For: 192.0.2.{i}\r\nX-Real-IP: 192.0.2.9\r\nForwarded: for=192.0.2.9\r\n")[2] for i in range(3)]
+                c.ask("/open", extra="X-Api-Key: bad\r\n")
+                c.close()
+                ok(f"every request on {host or 'every address'} has its client's address {address}", peers == [address.encode()] * 3, peers)
+                ok("and so has its line in the log", s.saw(f"ip={address}"), s.lines)
         s.process.terminate()
         s.process.wait(10)
 
@@ -1234,7 +1285,7 @@ def tls_bodies():
     s.stop("a late body over TLS")
 
 
-PARTS = [requests, refusals, unknown_callers, counts, browsers, threads, times, workers, streams, log_lines, fairness, shutdown, limits, tls_only, tls_bodies]
+PARTS = [requests, refusals, unknown_callers, public_routes, counts, browsers, threads, times, workers, streams, log_lines, fairness, shutdown, limits, tls_only, tls_bodies]
 BINARY = os.path.abspath(sys.argv[1])
 CHOSEN = [a for a in sys.argv[2:] if a != "--tls"]
 CERTIFICATES = tempfile.mkdtemp() if "--tls" in sys.argv else ""

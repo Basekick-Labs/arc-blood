@@ -24,7 +24,7 @@ priv const AGAIN: std.time.Duration = std.time.Duration { ns: 200_000_000 }
 /// Then it finishes the jobs of earlier servers, and those that a DELETE leaves open, also when
 /// compaction is turned off. Queries can read meanwhile: `OpenJobs` tells them what to leave out.
 pub fn run_background(root: str, looked: std.sync.Channel<()>, first: || -> str from {})
-    needs { storage.Storage, FileLocks, OpenJobs, Readers, std.Log, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { storage.Storage, FileLocks, OpenJobs, Readers, arc_metrics.Metrics, std.Log, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 {
     // However this ends, nobody waits for it any longer.
     defer looked.close()
@@ -49,7 +49,7 @@ pub fn run_background(root: str, looked: std.sync.Channel<()>, first: || -> str 
 
 /// Returns when the task is cancelled.
 priv fn sync_and_stay(mut said: str, looked: std.sync.Channel<()>, first: || -> str from {})
-    needs { storage.Storage, FileLocks, OpenJobs, Readers, std.Log, std.sys.Clock, std.tasks.Tasks }
+    needs { storage.Storage, FileLocks, OpenJobs, Readers, arc_metrics.Metrics, std.Log, std.sys.Clock, std.tasks.Tasks }
 {
     loop {
         match try first_sync(first) {
@@ -70,12 +70,17 @@ priv fn sync_and_stay(mut said: str, looked: std.sync.Channel<()>, first: || -> 
 }
 
 /// An open job, and since when it is known. Kept from look to look: with a new moment each time, a
-/// table that is always read would never be free. `said` is the reason that is in the log.
-priv struct Waiting { job: Unsettled, moment: Moment, tried: u64 = 0, said: str = "" }
+/// table that is always read would never be free. `said` is the reason that is in the log. `logged` is
+/// since when it waits for the write-ahead log.
+priv struct Waiting { job: Unsettled, moment: Moment, tried: u64 = 0, said: str = "", logged: Option<u64> = .None }
+
+/// A log that takes longer has a problem, which it reports itself. This tells what it means here.
+priv const LOG_LATE_NS: u64 = 60_000_000_000
+priv const LOG_LATE: str = "The old files of a finished job stay in storage, because the write-ahead log has not recorded their rows as stored. Queries leave them out. They are deleted once the log is done"
 
 /// Ends the open jobs whose old files no query reads any more, without waiting for the others.
 priv fn settle_free(mut waiting: Vec<Waiting>)
-    needs { storage.Storage, FileLocks, OpenJobs, Readers, std.Log, std.sys.Clock, std.tasks.Tasks }
+    needs { storage.Storage, FileLocks, OpenJobs, Readers, arc_metrics.Metrics, std.Log, std.sys.Clock, std.tasks.Tasks }
 {
     let next: Vec<Waiting> = []
     let moment: Option<Moment> = .None
@@ -90,13 +95,29 @@ priv fn settle_free(mut waiting: Vec<Waiting>)
     waiting = next
     // Many jobs can be behind one hold. Only the first waits for it.
     let limit = std.time.millis(100)
+    let in_log: i64 = 0
+    // Also when this ends early.
+    defer arc_metrics.Metrics.set(arc_metrics.COMPACTION_JOBS_WAITING_FOR_LOG, in_log)
     for i: u64 in 0..waiting.len() {
         if std.tasks.scope_cancelled() { return }
         let w = waiting[i].clone()
         // One that could not be ended is not tried at every look.
         if w.tried > 0 && std.sys.Clock.now().saturating_sub(w.tried) < TRY_AGAIN_NS { continue }
         let since = w.job.since ?? w.moment
-        if Readers.usage(w.job.prefix, since) == .Busy { continue }
+        let usage = Readers.usage(w.job.prefix, since)
+        if usage == .InLog {
+            in_log += 1
+            let now = std.sys.Clock.now()
+            let from = w.logged ?? now
+            waiting[i].logged = .Some(from)
+            if now.saturating_sub(from) >= LOG_LATE_NS && w.said != LOG_LATE {
+                std.Log.warn(LOG_LATE, [.Str("manifest", w.job.record)])
+                waiting[i].said = LOG_LATE
+            }
+            continue
+        }
+        waiting[i].logged = .None
+        if usage == .Busy { continue }
         match end_job(w.job, since, limit) {
             .InUse => limit = std.time.millis(0),
             .Over | .Later => {},
