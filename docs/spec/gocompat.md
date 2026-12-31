@@ -49,6 +49,7 @@ The two kinds of name check differ on purpose: writes require a letter first and
 | form key in several spellings (`name=a&Name=b`) | the value of any spelling | that of the spelling whose first use comes last; 400 `Unprocessable Entity` from 65 spellings of all fields |
 | form keys for the parts of an `optionalField` (`name.value=a&name.set=1`) | sets the field | 400 `Unprocessable Entity` |
 | repeated JSON list with a null in the later one (`{"t":["a"],"t":[null]}`) | `["a"]`, the earlier element, unless the field is an `optionalField` | `[""]` |
+| the float32 values ±2^-12 | `0.00024414063` | `0.00024414062`, the same float32 |
 | `encode` of NaN or infinity | an error, so a 500 | `null`; `JsonWriter.f64` fails with Go's text |
 
 The conformance suite should compare the first two after cutting ` before offset N`, and only the prefix `failed to decompress zstd: ` for damaged blocks.

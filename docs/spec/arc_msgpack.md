@@ -133,8 +133,12 @@ which also ignores them **[R]**.
 Go type names leak into messages, so the port must keep the wire width: fixint `int8`, `uint8..uint64`, `int8..int64`,
 `float32`, `float64`, `string`, bin `[]uint8`, `bool`, nil `<nil>`, array `[]interface {}`, map
 `map[string]interface {}`, ext -1 `time.Time`. A map is keyed by its first key's type: `{1:2}` is
-`map[int8]interface {}` **[O]**. Other ext ids: `msgpack: unknown ext id=N`, even under an ignored key **[O]**.
-A map whose first key is nil gives `malformed payload: ` and a decoder text; the port's is `map key must not be nil`, so compare only the prefix.
+`map[int8]interface {}` **[O]**. Later keys are converted to that type, and one that cannot be is refused by its
+first byte (`msgpack: invalid code=c7 decoding int64`, `cannot decode fractional float 1.5 into int64`,
+`float -1 overflows uint64`, `got ext type=5, wanted -1`). If the first value of such a map is nil, its entry is lost **[O]**.
+Other ext ids: `msgpack: unknown ext id=N`, even under an ignored key **[O]**; id -128 gives
+`interned string at index=N does not exist`, or `unsupported ext len=N decoding interned string`.
+A nil key that Go cannot use gives `malformed payload: ` and a decoder text; the port's is `map key must not be nil`, so compare only the prefix.
 
 ## 5. Formats
 
@@ -159,7 +163,7 @@ bytes, or `not a map (<type>)` **[O]**. At top level the same failure is a 400 f
 - `t`: the same units per row; absent or nil means receive time; negative and 0 are valid. Wrong type: `invalid timestamp type: string`.
 - `fields` map required, or `f` array as `field_0`, `field_1`... Neither: `missing required field 'fields' or 'f'`. An `f` that is not an array gives a row with no fields, 204 **[O]**.
 - Host tag: `h` string or integer (`host_5`); `h: ""` adds none; otherwise the row's own `host` tag; otherwise `unknown` **[O]**.
-- Tags that are not strings are stored with Go `%v`: `5`, `1.5`, `true`, `<nil>`, `[1 b]`, `map[k:1]`, `1e+21` **[O]**.
+- Tags that are not strings are stored with Go `%v`: `5`, `1.5`, `true`, `<nil>`, `[1 b]`, `map[k:1]`, `1e+21` **[O]**. A timestamp prints in the server's time zone; the port will print UTC (deliberate difference).
 - A field named like a tag of **any** row of the measurement in the request is stored as `<name>_value`. Two keys of one row landing in one column drop the row.
 
 **Column types**: the first non-null value decides.

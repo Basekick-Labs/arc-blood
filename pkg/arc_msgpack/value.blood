@@ -17,9 +17,16 @@ pub enum Value {
     Array { items: Vec<Value> }
     /// A map with string keys, in wire order. A repeated key is still here twice; the last wins.
     Map { entries: Vec<Entry> }
-    /// A map with other keys. No format uses one, so only its Go type is kept.
-    OtherMap { key_type: str }
-    Time
+    /// A map whose first key is not a string. Every key has the type of the first, as in Go. Arc
+    /// stores one as text when it is a tag's value.
+    OtherMap { key_type: str, entries: Vec<Pair> }
+    /// `nanos` is below one second.
+    Time { sec: i64, nanos: i64 }
+}
+
+pub struct Pair {
+    pub key: Value
+    pub value: Value
 }
 
 pub struct Entry {
@@ -27,7 +34,7 @@ pub struct Entry {
     pub value: Value
 }
 
-/// Why a well-framed value was refused. `message` is Go Arc's text.
+/// Why a payload was refused. `message` is Go Arc's text, except after `malformed payload: `.
 pub struct Malformed { pub message: str }
 
 /// The Go type of a value, as `%T` prints it.
@@ -51,12 +58,13 @@ pub fn Value.type_name(v: Value) -> str {
         .Bin(_) => "[]uint8",
         .Array(_) => "[]interface {}",
         .Map(_) => "map[string]interface {}",
-        .OtherMap(key_type) => "map[$key_type]interface {}",
-        .Time => "time.Time",
+        .OtherMap { key_type, .. } => "map[$key_type]interface {}",
+        .Time { .. } => "time.Time",
     }
 }
 
-/// The value of the last entry named `key`, or `.None`.
+/// The value of the last entry named `key`, or `.None`. It scans the map: for a fixed set of keys
+/// only, not once per key that a client sent.
 pub fn Value.field(v: Value, key: str) -> Option<view Value> from { v } {
     let .Map(entries) = v else { return .None }
     let i = entries.len()
@@ -89,7 +97,8 @@ priv fn read_value(data: [u8], mut at: u64) -> Value fails { Malformed } {
     if c >= 0xe0 { return .Int { width: .I8, bits: c.to_i64() - 256 } }
     if is_map(c) { return read_map(data, h.children / 2, mut at)? }
     if h.container {
-        let items: Vec<Value> = []
+        // `value_end` has seen this many values.
+        let items: Vec<Value> = Vec.with_capacity(h.children)
         for _ in 0..h.children { items.push(read_value(data, mut at)?) }
         return .Array(move items)
     }
@@ -130,69 +139,122 @@ priv fn signed(bytes: [u8]) -> i64 {
 /// Go picks the map's type from its first key. A map that starts with a string key accepts binary
 /// keys too, and reads a nil key as "".
 priv fn read_map(data: [u8], count: u64, mut at: u64) -> Value fails { Malformed } {
-    let entries: Vec<Entry> = []
-    if count == 0 { return .Map(move entries) }
+    if count == 0 { return .Map([]) }
     if is_string(data[at]) {
+        let entries: Vec<Entry> = Vec.with_capacity(count)
         for _ in 0..count {
             let c = data[at]
-            let key: Vec<u8> = match read_value(data, mut at)? {
-                .Str(bytes) | .Bin(bytes) => bytes.clone(),
-                .Nil => [],
-                _ => fail Malformed { message: "failed to unmarshal msgpack: msgpack: invalid code=${hex(c)} decoding string/bytes length" },
+            if !(is_string(c) || c == 0xc0 || c >= 0xc4 && c <= 0xc6) { fail wrong_code(c, "string/bytes length") }
+            let key: Vec<u8> = match move read_value(data, mut at)? {
+                .Str(bytes) | .Bin(bytes) => move bytes,
+                _ => [],
             }
             entries.push(Entry { key: move key, value: read_value(data, mut at)? })
         }
         return .Map(move entries)
     }
     let first = read_value(data, mut at)?
-    let _ = read_value(data, mut at)?
+    let first_value = read_value(data, mut at)?
     match first {
-        .Nil => fail Malformed { message: "failed to unmarshal msgpack: malformed payload: map key must not be nil" },
-        .Bin(_) | .Array(_) | .Map(_) | .OtherMap(_) => {
-            fail Malformed { message: "failed to unmarshal msgpack: msgpack: unsupported map key: ${first.type_name()}" }
+        .Nil => fail nil_key(),
+        .Bin(_) | .Array(_) | .Map(_) | .OtherMap { .. } => {
+            fail malformed("msgpack: unsupported map key: ${first.type_name()}")
         }
         _ => (),
     }
+    let key_type = first.type_name()
+    let entries: Vec<Pair> = Vec.with_capacity(count)
+    // Go loses the first entry when its value is nil, and keeps later ones.
+    if !(first_value is .Nil) { entries.push(Pair { key: first.clone(), value: move first_value }) }
     for _ in 1..count {
-        let code = data[at]
-        check_key(first, read_value(data, mut at)?, code)?
-        let _ = read_value(data, mut at)?
+        let key = read_key_like(first, data, mut at)?
+        entries.push(Pair { key: move key, value: read_value(data, mut at)? })
     }
-    .OtherMap(first.type_name())
+    .OtherMap { key_type: move key_type, entries: move entries }
 }
 
-/// Go converts later keys of a map to the type of the first, and refuses those it cannot.
-priv fn check_key(first: Value, key: Value, code: u8) fails { Malformed } {
-    if key is .Nil { return }
-    let target: str = match first {
-        .Bool(_) => {
-            if key is .Bool(_) { return }
-            "bool"
-        }
-        .F32(_) => {
-            if key is .Int { .. } | .F32(_) { return }
-            if key is .F64(x) {
-                if !(x.abs() > 3.4028234663852886e38) { return }
-                fail Malformed { message: "failed to unmarshal msgpack: msgpack: float64 ${gocompat.format_f64(x)} overflows float32" }
+priv fn malformed(text: str) -> Malformed { Malformed { message: "failed to unmarshal msgpack: $text" } }
+priv fn nil_key() -> Malformed { malformed("malformed payload: map key must not be nil") }
+priv fn wrong_code(c: u8, target: str) -> Malformed { malformed("msgpack: invalid code=${hex(c)} decoding $target") }
+
+/// Reads a later key of a map as the type of its first key, or refuses it by its first byte, before
+/// decoding what may be a large value.
+priv fn read_key_like(first: Value, data: [u8], mut at: u64) -> Value fails { Malformed } {
+    let c = data[at]
+    let is_number = c <= 0x7f || c >= 0xe0 || c >= 0xca && c <= 0xd3
+    match first {
+        .Time { .. } => {
+            if c == 0xc0 { fail nil_key() }
+            if !(c >= 0xc7 && c <= 0xc9 || c >= 0xd4 && c <= 0xd8) { fail wrong_code(c, "ext len") }
+            if read_header(data, at) is .Some(h) {
+                let id = signed(data[h.body..h.body + 1])
+                if id != -1 { fail malformed("msgpack: got ext type=$id, wanted -1") }
             }
-            "float32"
+            read_value(data, mut at)?
+        }
+        .Bool(_) => {
+            if c != 0xc0 && c != 0xc2 && c != 0xc3 { fail wrong_code(c, "bool") }
+            at += 1
+            .Bool(c == 0xc3)
         }
         .Int { width, .. } => {
-            let name = if width is .U8 | .U16 | .U32 | .U64 { "uint64" } else { "int64" }
-            if key is .Int { .. } { return }
-            let number: Option<f64> = match key { .F32(x) => .Some(x.to_f64()), .F64(x) => .Some(x), _ => .None }
-            if number is .Some(x) {
-                if x == x.trunc() { return }
-                fail Malformed { message: "failed to unmarshal msgpack: msgpack: cannot decode fractional float ${gocompat.format_f64(x)} into $name" }
+            let unsigned = width is .U8 | .U16 | .U32 | .U64
+            if c != 0xc0 && !is_number { fail wrong_code(c, if unsigned { "uint64" } else { "int64" }) }
+            let bits: i64 = match read_value(data, mut at)? {
+                .Int { bits, .. } => bits,
+                .F32(x) => whole_number(x.to_f64(), unsigned)?,
+                .F64(x) => whole_number(x, unsigned)?,
+                _ => 0,
             }
-            name
+            .Int { width, bits: wrap(width, bits) }
+        }
+        .F32(_) => {
+            if c != 0xc0 && !is_number { fail wrong_code(c, "float32") }
+            let x: f32 = match read_value(data, mut at)? {
+                .Int { bits, .. } => bits.to_f32(),
+                .F32(v) => v,
+                .F64(v) => {
+                    if v.abs() > 3.4028234663852886e38 { fail malformed("msgpack: float64 ${gocompat.format_f64(v)} overflows float32") }
+                    v.to_f32()
+                }
+                _ => 0.0,
+            }
+            .F32(x)
         }
         _ => {
-            if key is .Int { .. } | .F32(_) | .F64(_) { return }
-            "float64"
+            if c != 0xc0 && !is_number { fail wrong_code(c, "float64") }
+            let x: f64 = match read_value(data, mut at)? {
+                .Int { bits, .. } => bits.to_f64(),
+                .F32(v) => v.to_f64(),
+                .F64(v) => v,
+                _ => 0.0,
+            }
+            .F64(x)
         }
     }
-    fail Malformed { message: "failed to unmarshal msgpack: msgpack: invalid code=${hex(code)} decoding $target" }
+}
+
+/// A float key as the bits of an integer. The limits themselves pass, as in Go.
+priv fn whole_number(x: f64, unsigned: bool) -> i64 fails { Malformed } {
+    let name = if unsigned { "uint64" } else { "int64" }
+    if !x.is_finite() { fail malformed("msgpack: cannot decode ${gocompat.format_f64(x)} into $name") }
+    if x != x.trunc() { fail malformed("msgpack: cannot decode fractional float ${gocompat.format_f64(x)} into $name") }
+    let fits = if unsigned { x >= 0.0 && x <= 18446744073709551616.0 } else { x.abs() <= 9223372036854775808.0 }
+    if !fits { fail malformed("msgpack: float ${gocompat.format_f64(x)} overflows $name") }
+    if unsigned { x.to_u64().to_i64() } else { x.to_i64() }
+}
+
+/// `bits` cut to `width`, as Go stores a key that does not fit.
+priv fn wrap(width: Width, bits: i64) -> i64 {
+    match width {
+        .I8 => bits << 56 >> 56,
+        .I16 => bits << 48 >> 48,
+        .I32 => bits << 32 >> 32,
+        .U8 => bits & 0xff,
+        .U16 => bits & 0xffff,
+        .U32 => bits & 0xffff_ffff,
+        .I64 | .U64 => bits,
+    }
 }
 
 priv fn hex(c: u8) -> str {
@@ -202,17 +264,24 @@ priv fn hex(c: u8) -> str {
 }
 
 /// Only timestamps (type -1, 4, 8 or 12 bytes) are accepted. Type -128 is a reference to an earlier
-/// string in the Go library; Arc never enables those, so every reference is unknown.
+/// string in the Go library; Arc never enables those, so no index exists.
 priv fn read_extension(c: u8, body: [u8]) -> Value fails { Malformed } {
     // Fixed sizes hold the type first; the others hold it after the length, which is the same place.
     let id = signed(body[0..1])
-    if id == -128 && (body.len() == 2 || body.len() == 3 || body.len() == 5) {
-        fail Malformed { message: "failed to unmarshal msgpack: msgpack: interned string at index=${big_endian(body[1..])} does not exist" }
-    }
-    if id != -1 { fail Malformed { message: "failed to unmarshal msgpack: msgpack: unknown ext id=$id" } }
     let len = body.len() - 1
-    if len != 4 && len != 8 && len != 12 {
-        fail Malformed { message: "failed to unmarshal msgpack: msgpack: invalid ext len=$len decoding time" }
+    if id == -128 {
+        if len != 1 && len != 2 && len != 4 { fail malformed("msgpack: unsupported ext len=$len decoding interned string") }
+        fail malformed("msgpack: interned string at index=${big_endian(body[1..])} does not exist")
     }
-    .Time
+    if id != -1 { fail malformed("msgpack: unknown ext id=$id") }
+    let (sec, nanos): (i64, i64) = match len {
+        4 => (big_endian(body[1..]).to_i64(), 0),
+        8 => {
+            let both = big_endian(body[1..])
+            ((both & 0x3_ffff_ffff).to_i64(), (both >> 34).to_i64())
+        }
+        12 => (big_endian(body[5..]).to_i64(), big_endian(body[1..5]).to_i64()),
+        _ => fail malformed("msgpack: invalid ext len=$len decoding time"),
+    }
+    .Time { sec: sec.wrapping_add(nanos / 1_000_000_000), nanos: nanos % 1_000_000_000 }
 }
