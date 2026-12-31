@@ -1,0 +1,75 @@
+# Write-ahead log
+
+Reference: Go Arc `047188b2`, `internal/wal`, and `cmd/arc/main.go:1275-1870`. **[O]** = observed on macOS arm64; **[R]** = read only. Off by default (`wal.enabled`).
+
+## 1. Files
+
+- `<wal.directory>/arc-YYYYMMDD_HHMMSS.nnnnnnnnn.wal`, UTC. Directory 0700, file 0600 [O]. Created exclusively, append mode; on a clash the time moves by 1 µs.
+- Header, 7 bytes: `ARCW`, version `00 01`, checksum type `01` [O].
+- Entry header, 16 bytes, big-endian: payload length u32, timestamp in µs u64, CRC32 (IEEE) of the payload u32 [O]. Payload at most 100 MiB; batches are split at about 32 MiB.
+- First payload byte [R; 0x03 seen in a file O]:
+
+| Byte | Meaning |
+|---|---|
+| 0x01 | envelope: database name length u16, name, MessagePack rows |
+| 0x02 | checkpoint: MessagePack array of identity strings, up to 100,000 per entry |
+| 0x03 | tracked: instance u64, sequence u64, then one of the other payloads |
+| 0x04 | covered: 0x03 plus a trailer, cluster only |
+| other | bare MessagePack |
+
+- Identity: 32 hex digits (instance, sequence); an untracked entry uses the SHA-256 of its payload in hex. A partly stored entry is `arc:rows:v1:<identity>:<start>:<end>` (half-open). A flush about to write a file records `arc:intent:v1:<MessagePack {p,s,i}>`.
+
+Go and the port must read each other's files, so pin the formats with files written by Go.
+
+## 2. Writing [R]
+
+- A queue of `wal.buffer_size` entries, one writer, a separate syncer. Sync every 100 ms or after `sync_bytes`.
+- `wal.sync_mode`: `fsync`, `fdatasync`, `async`. Off Linux both sync modes are a full fsync.
+- Ack `queued`: a full queue drops the entry and reports it. Ack `durable`: wait for the covering sync, at most `ack_timeout`; on timeout the caller gets an error and the entry is retracted with a checkpoint.
+- Rotate on size, age, failed sync, or request. A failed write cuts the torn tail; no space loses the entry; any other error rotates and retries once.
+- `PurgeFlushed` deletes files whose entries are all stored, in rotation order. `PurgeAll` runs only after a clean shutdown; otherwise files stay.
+
+## 3. Reading [R]
+
+A torn tail ends the file. A bad checksum skips the entry. An impossible length gets one repair attempt per file. An unknown version warns. Bad magic is an error.
+
+## 4. Recovery (`recovery.go`)
+
+1. Remove stale temporary files. List `*.wal` by name.
+2. Scan every file, including `*.wal*.failed`, for checkpoints. Skip the active file.
+3. Replay each file, leaving out stored entries and stored row ranges.
+4. Barrier after 16 files or `ingest.max_buffer_size` rows: flush, checkpoint, then delete the files.
+
+- Columnar entry fails: go on. Row entry fails: stop that file. A file that is kept stops the pass, so later files wait.
+- Only checksum damage: store the good entries and quarantine at once. Other failures: quarantine after 3 attempts, counted in `<file>.recovery` (JSON: `version`, `attempts`, `size`, `modified_unix_nano`, tail CRC). The count restarts when size, time or tail change.
+- Quarantine name: `<file>.failed`, or `<file>.<unix nanoseconds>.failed` when that exists.
+
+Observed: after `kill -9`, a restart replayed the one entry that was not yet stored and deleted the file; after SIGTERM the WAL was purged.
+
+## 5. Maintenance (`main.go:1662-1870`) [R]
+
+Every `recovery_interval_seconds`. After a flush failure the order is fixed: read the failure generation, rotate, flush all and wait, read active checkpoints, purge, recover (files at least 5 s old, except the one just rotated), adopt kept files, and clear the failure only for the generation read and only when nothing was kept.
+
+## 6. Disk space [R]
+
+- Reserve file `.arc-wal-reserve`, 64 MiB [O], given up at startup when less than 32 MiB is free.
+- Gate, sampled every second: on below `max(512 MiB, 2 x max_size)`, at most 1/5 of the volume; off again at that plus `min(2 x max_size, 1/5)`; on for at least 5 s. While on, writes are refused with a retryable 503. Also on when `max_directory_mb` is exceeded. An error reading free space leaves the gate off.
+
+## 7. Blood findings [O unless marked]
+
+- `std.hash.crc32` matches Go's checksums on a file written by Go.
+- A file opened with `CreateNew` has no append mode: after cutting a torn tail, the next write leaves a gap of zero bytes. Reopen with `Append`, or write at a tracked offset.
+- On macOS `SyncMode.Ordered` is weaker than Go's fsync (about 0.8 ms against 4.9 ms for `Stable`). Use `Stable` for parity.
+- The MessagePack decoder's default limits (64 MiB, 1,048,576 elements) are below the 100 MiB entry size, so set them [R].
+- `std` has no free-space call; a small C shim around `statvfs` worked.
+
+## 8. Needed from ingest
+
+Replay callbacks for columnar and row entries that carry the identity and row range; a flush barrier that reports failure; a failure generation; active checkpoints; whether the last close flushed everything.
+
+## 9. Slices
+
+1. Format: write, read, checksums, torn tails, fixtures from Go.
+2. Writer with queue, sync modes, durable ack, rotation.
+3. Recovery with checkpoints, barriers and quarantine.
+4. Purge and maintenance, then disk gate and reserve.

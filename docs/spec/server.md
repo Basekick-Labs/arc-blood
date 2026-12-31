@@ -1,0 +1,122 @@
+# HTTP server (pkg/server)
+
+Reference: Go Arc `047188b2`. **[O]** = observed by running Go Arc or a Blood 0.0.28 program on macOS arm64; **[R]** = read in the source only. Linux is untested unless a line says so.
+Go uses Fiber v2 on fasthttp (`internal/api/server.go`). `pkg/server` is our own loop on the byte-level parts of Blood's `http` package.
+
+## 1. Why our own loop
+
+Queries need, in one response: a status chosen after execution, a handler off the socket thread, trailers, keep-alive after a stream, and notice of a client that leaves during execution. No mode of `pkg/http` gives all five (see query.md, section 11).
+A spike of the design below did all five [O]:
+
+| Check | Result [O] |
+|---|---|
+| Every worker inside a blocking C call, one more request than workers (8, 40 and 64 workers; also with `BLOOD_THREADS=2`) | `/health` at most 1.7 ms; the extra request waited and then succeeded |
+| 400 chosen after 300 ms of work, then a stream with a trailer, then a POST, on one connection | all correct |
+| Client leaves during execution | the handler saw the cancel flag |
+| Client sends a second request during execution | no cancel; both answered in order |
+| Half a head, half a body, and a reader that stops during a 128 MB stream, at the same time | `/health` 0.5 ms; each closed at its deadline; the process stayed at about 5 MB |
+| SIGTERM with a request running | new connections refused, the request finished, exit 0 |
+
+## 2. Design
+
+- **Loop**: the main thread owns the listener, the poller and every socket. It reads heads and bodies, writes responses, and answers inline routes (`/health`, `/ready*`). It never blocks on anything but the poller.
+- **Workers**: tasks of `std.tasks.PoolTasks`, all started before the loop. Never fork one per request: a task forked while others block may not start for seconds (query.md, section 11).
+  `std.sys.Thread` is not usable, because its entry cannot use a stateful layer.
+- **Worker count**: `min(2 x database.max_connections + 16, 160)`. It is derived, not a config key. Requests waiting for a DuckDB connection hold a worker, so it must exceed `max_connections`. Go has no such limit; extra requests queue.
+- **Hand-over**: a bounded channel per request. A full channel blocks only that worker. The loop closes the channel when the client is gone or too slow, and the worker's next write fails with `ClientGone`.
+- **Signals** are opened first in `main`, before DuckDB starts threads.
+
+Traps found while building the spike [O]: a poller refuses an empty interest with `EINVAL`, so deregister instead; at shutdown the listener must be closed, not just deregistered, or the kernel keeps accepting.
+
+## 3. Interface for units
+
+A unit exports `routes(mut b: server.Routes)` and `handle(...)` for its ids. Names may still change until the first PR merges.
+
+- `b.add(method, pattern, id, access)`; `access` is required: `Public`, `Authenticated`, `Read`, `Write`, `Delete`, `Admin` or `CheckedInHandler`. `b.add_stream(...)` is the same for a streaming route. Duplicate routes fail at startup. The server exposes the list of `Public` and `CheckedInHandler` routes for a test.
+- **Request**: `method`, `raw_path` (as received), `query(name)`, `param(name)`, `header(name)` and `headers(name)` (raw values), `body`, `peer`, `identity`, `cancel`.
+- `identity`: `Option<{ id: i64, name: str, permissions: Vec<str> }>`. It belongs to one request. It is absent when auth is off; an empty permission list is still an identity.
+- `cancel`: readable from any thread without blocking; the reason is client gone or shutdown.
+- **Buffered handler**: returns a `Response` (status, headers, body); the server adds `Content-Length`.
+- **Streaming handler**: gets a writer. `start(status, headers, trailer_names)`, `write`, `flush` (blocks while the client is slow), `finish(trailers)` (may send fewer than declared), `abort()` (no final chunk). Before `start` it can return a buffered response instead. After `ClientGone` its return value is ignored.
+- **Auth** is a layer supplied by pkg/auth: `authenticate(head) -> Continue(identity?) | Reply` and `authorize(access, request) -> Continue | Reply`. pkg/server owns the types, since auth depends on it.
+
+## 4. Order for one request
+
+1. Head parsed; limits and malformed input answered (section 6).
+2. CORS preflight → 204.
+3. `Content-Encoding` check (section 7).
+4. `authenticate`, on a worker, for every path including unknown ones. An unknown path is 401 without a token and 404 with one [O].
+5. `server.max_unauthenticated_payload_size`, when there is no identity (section 8).
+6. Body read. 7. Routing: 404 or 405. 8. `authorize`. 9. Handler.
+
+A wrong method on a public path is 405 without a token, since the path is public [O].
+
+**Deliberate differences from Go**, which reads the whole body before any middleware:
+- A bad token is refused before the body arrives. An oversized upload with a bad token gets 401 where Go says 413. The connection closes after such a 401, because the body is unread.
+
+## 5. Routing [O]
+
+- Case-insensitive. Trailing slashes are ignored, also several (`/health//`).
+- Nothing else is cleaned or decoded: `//health`, `/./health`, `/a/../health`, `/%68ealth`, `/health%2F` do not match `/health`.
+- `%2F` inside a parameter does not split it: `/databases/a%2Fb/measurements/c/schema` matches. Handlers get the parameter still encoded [R].
+- `GET` routes also answer `HEAD` without a body.
+- 404: `{"error":"Cannot GET /nope"}` with the raw path, no query string. The path is HTML-escaped and then JSON-encoded, so `<&"` becomes `\u0026lt;\u0026amp;\u0026#34;`.
+- 405: `{"error":"Method Not Allowed"}` with `Allow: GET, HEAD`. `OPTIONS` that is not a preflight is 405 too.
+
+## 6. Refusals and limits [O]
+
+Security headers are on every response except the CORS preflight and answers given before middleware runs ("bare"). In this table all bodies are JSON unless noted.
+
+| Case | Answer |
+|---|---|
+| head over 4096 bytes | 431 `{"error":"Request Header Fields Too Large"}`, bare, close. 3000 bytes and 40 headers are fine |
+| body over `server.max_payload_size` | 413 `{"error":"Request Entity Too Large"}`, bare, close. Go sends `100 Continue` first; we refuse at once |
+| request not complete within `server.read_timeout` | 408 `{"error":"Request Timeout"}`, bare, close. One deadline for head and body; arriving bytes do not extend it. A new connection that sends nothing gets it too |
+| no complete request within `server.idle_timeout` after a response | closed without a word |
+| bad chunk size | 400 `{"error":"empty hex number"}`, bare, close |
+| malformed request line | 400 `{"error":"error when reading request headers: cannot find http request method in \"GARBAGE\\r\\n\\r\\n\": buffer size=11, contents: ..."}`, bare, close |
+| HTTP/1.1 without `Host` | 400 `{"error":"error when reading request headers: missing required host header in request: buffer size=24, contents: ..."}`, bare, close |
+| `Transfer-Encoding` and `Content-Length` together | the request is processed, with `Connection: close` |
+| unknown method | 400 `Invalid http method`, `text/plain; charset=utf-8`, no security headers, stays open |
+| HTTP/1.0 | answered as HTTP/1.1 with `Connection: close` |
+
+For the two texts that quote the input we keep the status and the text up to the first colon, and leave out the quoted bytes. Both lengths together are refused with 400 in the port, because accepting them allows request smuggling.
+
+`server.write_timeout` bounds writing; `cmd/arc/main.go:2976` raises it to `query.timeout` when that is higher, with a warning. In the port the deadline restarts whenever the client takes bytes.
+Body ceiling: Blood refuses a `Content-Length` above 4 GiB - 1, so a larger `max_payload_size` is capped there with a warning.
+
+Success and handler errors carry: `Date`, `Content-Type`, `Content-Length`, then
+`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `X-Xss-Protection: 1; mode=block`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: geolocation=(), microphone=(), camera=()`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`.
+A handler error without its own body is `{"error":"<text>"}`; an unexpected failure is 500 [R].
+Blood cannot recover from a trap: it ends the process (exit 101), where Go answers 500. Handlers must not trap on outside input.
+
+## 7. CORS and encoded bodies
+
+- Preflight: 204, `Vary: Access-Control-Request-Method, Access-Control-Request-Headers, Origin`, no security headers [O]. Header lists: `server.go`, CORS config, verbatim. `Access-Control-Expose-Headers: X-Arc-Visible,X-Arc-Visible-Reason,X-Arc-Freshness,X-Arc-Freshness-Reason,X-Arc-Freshness-Wait-Ms` [O].
+- A `Content-Encoding` other than `identity` is 415, except on `/write`, `/api/v2/write` and `/api/v1/write/{line-protocol,prometheus,msgpack,tle}` (`request_encoding.go`) [R; one 415 O].
+
+## 8. Unauthenticated body limit (`unauth_body_limit.go`) [R]
+
+Off when the key is 0, not below `max_payload_size`, or auth is off. Otherwise a request without identity and a larger `Content-Length` gets 401 `{"success":false,"error":"Authentication required"}` (or `Invalid or expired token`, `Invalid forwarded request identity`). A chunked body that grows past it gets 413.
+
+## 9. Listening and TLS
+
+- `server.host` empty or `::` listens on IPv6 and IPv4; `0.0.0.0` is IPv4 only. Brackets are stripped. Failure to listen is fatal. [R; default O]
+- `server.port` 0 lets the system choose; Go logs the real address.
+- `server.max_connections`: a configured value wins; otherwise `internal/api/max_connections.go:53-68`: 262144 without an open-file limit, else `min(262144, max(limit - reserve, limit/4, 1))` with `reserve = max(limit/4, 256 + 8 x database.max_connections)` (64 when that is unlimited). Warnings: `cmd/arc/max_connections.go`.
+- **TLS gap**: Go accepts TLS 1.2 and up. Blood's TLS is 1.3 only: a 1.2 handshake was refused [O]. Its server side also calls itself unaudited. TLS is a later slice, behind a transport seam in the loop.
+
+## 10. Shutdown (`server_shutdown.go`, `internal/shutdown/shutdown.go`)
+
+- Signals: INT, TERM, QUIT. Budget: `server.shutdown_timeout`, 30 s when not positive. Hooks run first, then components; each group by ascending priority; the first error makes the exit code 1.
+- Ready flag off (5), Flight SQL (9), HTTP server (10), then buffers (30), WAL (35 purge only after a clean flush, 40 close), schedulers (45), cluster and tiering (50), auth (70), storage (80), database (90).
+- HTTP: `force = budget/5`, clamped to 100 ms..2 s; `grace = budget - 2 x force`. Stop accepting; close idle connections; connections that never sent a request close when 5 s old or when grace ends. At the end of grace cancel running requests, wait `force`, close the connections, wait `force`, else fail with `server shutdown failed: requests still running after their queries were cancelled and their connections closed`.
+- In the port, the app then cancels and joins background tasks, and closes the metadata database last.
+
+## 11. Slices
+
+1. Loop, workers, routing, refusals, security headers, buffered responses, `authenticate`/`authorize` seams, `/health` and `/ready*`, shutdown. `app/` switches to it.
+2. Streaming writer, trailers, abort, client-gone cancel.
+3. CORS, encoded bodies, unauthenticated limit, derived connection limit.
+4. Counters for metrics and request logging.
+5. TLS, once 1.3-only is accepted or Blood gains 1.2.
