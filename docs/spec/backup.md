@@ -152,7 +152,7 @@ Steps:
 
 **After a kill.** The next start does this first, before `arc.db` is opened, the WAL is recovered or anything is served: with a journal, take `hold("")` and do steps 7 and 8; without one, remove the three directories, the directories that the restore had made, and what was staged beside `arc.db` and the configuration, which have fixed name patterns. When only the second copy is there although files were moved, somebody has removed the first one, and the start fails. A journal that cannot be read or completed stops the start with a clear error. As long as there is a journal, Go Arc must not be started on the directory: it does not know about it. The hold needs an existing storage directory and a limit of at least 30 s, because a compaction process of the killed server can still be ending; if it does not come, the start fails with the reason that `FileLocks` gives. Without a journal no hold is taken.
 
-**A restore that cannot be finished.** Until step 8 nothing is deleted: moved files need no room, and everything from before is in `_restore_old/`. So there are two ways out. The message at the start, and the 503 of the closed databases, name the journal, the file, the reason, and these steps:
+**A restore that cannot be finished.** Until step 8 nothing is deleted: moved files need no room, and everything from before is in `_restore_old/`. So there are two ways out. The 503 of the closed databases says only to restart the server. If the start cannot finish the restore either, its message names the journal, the file, the reason, and these steps:
 
 | Situation | Steps | Cost |
 |---|---|---|

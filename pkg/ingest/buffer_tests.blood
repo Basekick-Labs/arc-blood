@@ -60,9 +60,9 @@ layer Schemas.Off: Schemas {
     fn fixed(_database: str, _measurement: str, _b: Batch, _insist: bool) -> Option<std.BTreeMap<str, arrow.DataType>> { .Some(std.BTreeMap.new()) }
     fn column_type(_database: str, _measurement: str, _name: str) -> Option<arrow.DataType> { .None }
     fn anchor(_database: str, _measurement: str) -> Option<Anchor> { .None }
-    fn hold(_database: str, _window_ns: u64) -> Hold { .Free }
+    fn hold(_database: str, _why: Closed, _window_ns: u64) -> Hold { .Free }
     fn release(_database: str, _gone: bool) {}
-    fn rebuild_begins(_database: str, _measurement: str) -> RebuildStart { .Held }
+    fn rebuild_begins(_database: str, _measurement: str) -> RebuildStart { .Held(.Deleted) }
     fn rebuilt(_database: str, _measurement: str, _since: u64, _columns: [SchemaColumn], _complete: bool, _replace: bool) -> Rebuilt { .Deleted }
 }
 
@@ -131,7 +131,7 @@ priv enum Op {
 priv fn write_line(m: str, move b: Batch, t0: u64) -> str needs { Buffer } {
     let r = match move (try Buffer.write("db", m, move b)) {
         .Ok(_) => "ok",
-        .Err(e) => match move e { .Closing => "closing", .Churn => "churn", .Sealed => "sealed", .Full => "full", .TypesUnknown => "types unknown", .NoSpace(_) => "no space", .NotLogged { message } | .Content { message } => message },
+        .Err(e) => match move e { .Closing => "closing", .Churn => "churn", .Sealed(_) => "sealed", .Full => "full", .TypesUnknown => "types unknown", .NoSpace(_) => "no space", .NotLogged { message } | .Content { message } => message },
     }
     "${tenths(t0)} write $m: $r"
 }
@@ -664,14 +664,14 @@ layer Schemas.Listen: Schemas needs { Spy } {
     fn column_type(_database: str, _measurement: str, _name: str) -> Option<arrow.DataType> { .None }
     fn anchor(_database: str, _measurement: str) -> Option<Anchor> { .None }
     /// Busy when it is first asked, and never sure about `unclear`.
-    fn hold(database: str, _window_ns: u64) -> Hold {
+    fn hold(database: str, _why: Closed, _window_ns: u64) -> Hold {
         if database == "unclear" { return .Unclear }
         let again = Spy.events().contains("hold $database")
         Spy.see("hold $database")
         if again { .Free } else { .Busy }
     }
     fn release(database: str, gone: bool) { Spy.see("release $database $gone") }
-    fn rebuild_begins(_database: str, _measurement: str) -> RebuildStart { .Held }
+    fn rebuild_begins(_database: str, _measurement: str) -> RebuildStart { .Held(.Deleted) }
     fn rebuilt(_database: str, _measurement: str, _since: u64, _columns: [SchemaColumn], _complete: bool, _replace: bool) -> Rebuilt { .Deleted }
 }
 
@@ -684,7 +684,7 @@ test "a flush reports every file before and after its store call, also one that 
 
 /// Seals `db` and says how that ended, and when.
 priv fn seal_line(database: str, budget_ns: u64, t0: u64) -> str needs { Buffer } {
-    match move (try Buffer.seal(database, budget_ns)) {
+    match move (try Buffer.seal(database, .Deleted, budget_ns)) {
         .Ok(seal) => {
             let text = "${tenths(t0)} sealed, write ${write_line("cpu", rows_of(1, "v", 1), t0)}"
             Buffer.unseal(move seal, false)
@@ -734,6 +734,43 @@ test "seal waits for requests and stores their rows, and refuses new ones in any
     assert r == "false false true; 5 write cpu: ok; 5 not sealed: the database is being deleted already; 15 sealed, write 15 write cpu: sealed; true 1"
 }
 
+priv fn answer_line() -> str needs { Buffer, WriteStop, std.Log } {
+    let w = write_entries("Test", "Db", [Entry { measurement: "cpu", rows: 1, records: 1, content: .Ok(rows_of(1, "v", 1)) }], [], [])
+    "${w.status} ${w.retry_after} ${w.body}"
+}
+
+test "a database that is kept closed says why, holds its schemas, and does not hold up the stop" {
+    let r = provide { Sim, WriteStop.Never, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Listen } { provide { Buffer.Live(BufferOptions {}) } { with_workers({ =>
+        let out: Vec<str> = []
+        match move (try Buffer.seal("db", .Restored, 1_000_000_000)) {
+            .Ok(seal) => {
+                out.push(answer_line())
+                out.push(seal_line("db", 1_000_000_000, 0))
+                Buffer.keep_sealed(move seal)
+            }
+            .Err(e) => out.push(e.message.clone()),
+        }
+        out.push(answer_line())
+        out.push(seal_line("DB", 1_000_000_000, 0))
+        match move (try Buffer.open_import("db", 1)) {
+            .Err(e) => out.push("${e.text()} ${e.retry_after()}"),
+            .Ok(i) => { out.push("taken"); let _: Option<()> = try Buffer.finish_import(move i, 1) }
+        }
+        out.push("${may_enter("other")} ${Buffer.stats().kept_closed} ${Buffer.close(1_000_000_000)}")
+        for e in Spy.events() { if e.starts_with("hold") || e.starts_with("release") { out.push(e.clone()) } }
+        std.text.join(out, "\n")
+    }) } }
+    let lines = r.split("\n")
+    assert lines[0] == "503 5 {\"error\":\"Write rejected (database is being restored): nothing was written; send it again in a moment\"}"
+    assert lines[1].ends_with("not sealed: the database is being restored already")
+    assert lines[2] == "503 60 {\"error\":\"Write rejected (a restore of the database is not finished; restart the server): nothing was written; send it again after that\"}"
+    assert lines[3].ends_with("not sealed: a restore of the database is not finished; restart the server")
+    assert lines[4] == "a restore of the database is not finished; restart the server 60"
+    assert lines[5] == "true 1 true"
+    // Never released.
+    assert lines[6] == "hold db" && lines[7] == "hold db" && lines.len() == 8
+}
+
 test "a seal that fails opens the database again" {
     let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { flush_timeout_seconds: 7 }) } { with_workers({ =>
         let t0 = std.tasks.fiber_now()
@@ -773,7 +810,7 @@ test "a sealed database is stored in every spelling, and its field schema is hel
     let r = provide { Sim, WriteStop.Never, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Listen } { provide { Buffer.Live(BufferOptions {}) } { with_workers({ =>
         // A write that ended does not hold up a seal.
         let w = write_entries("Test", "Db", [Entry { measurement: "cpu", rows: 1, records: 1, content: .Ok(rows_of(1, "v", 1)) }], [], [])
-        let sealed = match move (try Buffer.seal("DB", 1_000_000_000)) {
+        let sealed = match move (try Buffer.seal("DB", .Deleted, 1_000_000_000)) {
             .Ok(seal) => { let n = Buffer.stats().stored_rows; Buffer.unseal(move seal, true); "stored $n" },
             .Err(e) => e.message.clone(),
         }

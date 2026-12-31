@@ -446,6 +446,7 @@ A job by hand is refused when `_arc_tiering/files/{database}/{measurement}.json`
 - Take it before listing files. Keep it until the last file is deleted and the manifest is closed.
 - Requests that conflict are served in the order they came. A request also waits behind an earlier one that is still waiting.
 - After `limit` it fails with `Busy`, which names the prefix in the way, or gives the reason when it is a child of an earlier server (section 5.1). With a limit of 0 it tries once. A cancelled wait fails with `Cancelled`. Either way it is out of the queue.
+- `keep(hold, why)` instead of `release`: the files stay held until the process ends. Everyone who asks for some of them, now or later, gets `Busy` at once, with an empty prefix and `why`. For files that only the next start can put in order; a restore that could not be finished uses it. A stop of the server does not wait for it.
 - A task that has a hold must not ask for another one, not even for other files: with a third task in the queue, each can wait for the other.
 - The names in the prefix must have passed `Storage.check_names`, since prefixes are compared as text.
 - Only a cancelled task scope ends a wait early, and not inside a `defer`. A handler passes a short limit and looks at its request's cancel flag afterwards.
