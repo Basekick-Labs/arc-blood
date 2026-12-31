@@ -7,7 +7,7 @@ const VERSION: str = "dev"
 struct CannotStart { text: str }
 
 /// The settings, checked by `arc_config` and by each unit for its own section.
-struct Start { loaded: arc_config.Loaded, tokens: auth.TokenSettings, slow_checks: u64, buffer: ingest.BufferOptions, imports: arc_import.ImportOptions, cpus: u64, log: Option<LogSettings>, compaction: Option<compaction_api.UnitSettings>, zone: time.TimeZone, spilled: Vec<query.SpillFile> = [] }
+struct Start { loaded: arc_config.Loaded, tokens: auth.TokenSettings, slow_checks: u64, buffer: ingest.BufferOptions, imports: arc_import.ImportOptions, cpus: u64, log: Option<LogSettings>, compaction: Option<compaction_api.UnitSettings>, s3: Option<StoreOnS3>, zone: time.TimeZone, spilled: Vec<query.SpillFile> = [] }
 
 /// Whether authentication or TLS is on. Only a clear "off" turns it off: other text that reads as false
 /// stops the start, so that a typing mistake cannot open the server to everyone or send tokens in the clear.
@@ -47,7 +47,10 @@ fn read_settings() -> Start needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.
     if s.int("database.thread_count") > MAX_THREADS {
         loaded.warnings.push(arc_config.Warning { key: "database.thread_count", value: s.text("database.thread_count"), message: "database.thread_count is above the limit of this port of Arc: using $MAX_THREADS" })
     }
-    Start { cpus, slow_checks: slow_checks(cpus, server_options(loaded.core).workers), loaded, tokens, buffer, imports, log, compaction: files, zone }
+    let s3: Option<StoreOnS3> = if s.text("storage.backend").trim().lower() == "local" { .None } else { .Some(store_on_s3(s, "storage", .Hot, cwd)?) }
+    // One place turns it off, so that no job, schedule or route of it can reach S3.
+    let jobs = off_on_s3(move files, s3 is .Some(_), mut loaded.warnings)
+    Start { s3, cpus, slow_checks: slow_checks(cpus, server_options(loaded.core).workers), loaded, tokens, buffer, imports, log, compaction: move jobs, zone }
 }
 
 /// Stops the start when the server could not listen, before anything is created or a token is shown.
@@ -108,14 +111,14 @@ fn log_start(loaded: arc_config.Loaded) needs { std.Log } {
 }
 
 /// The settings of the lifecycle unit. `shared` is `auth.db_path`. Call it before that file is opened.
-fn lifecycle_settings(s: arc_config.Settings, shared: str, temporary: str) -> lifecycle.Settings needs { std.sys.Fs } fails { CannotStart } {
+fn lifecycle_settings(s: arc_config.Settings, shared: str, temporary: str, on_s3: bool) -> lifecycle.Settings needs { std.sys.Fs } fails { CannotStart } {
     let retention = s.flag("retention.enabled")
     let continuous_queries = s.flag("continuous_query.enabled")
     if s.flag("delete.enabled") && ["*", "?", "[", "\\"].any({ c => temporary.contains(c) }) {
         fail CannotStart { text: "compaction.temp_directory holds one of the characters * ? [ \\, so rows cannot be deleted; choose another one or set delete.enabled=false" }
     }
     lifecycle.Settings {
-        delete: lifecycle.DeleteSettings { enabled: s.flag("delete.enabled"), confirmation_threshold: s.int("delete.confirmation_threshold"), max_rows: s.int("delete.max_rows_per_delete") }
+        delete: lifecycle.DeleteSettings { enabled: s.flag("delete.enabled"), confirmation_threshold: s.int("delete.confirmation_threshold"), max_rows: s.int("delete.max_rows_per_delete"), only_dry: on_s3 }
         retention
         continuous_queries
         retention_file: if retention { own_file("retention.db_path", s.text("retention.db_path"), shared)? } else { .None }
@@ -254,7 +257,7 @@ fn serve_with_database(start: Start, licensed: Option<license.License>, db: duck
     let path = auth.prepare_db_file(configured) catch { e => fail CannotStart { text: "Cannot open auth.db_path $configured: ${e.kind.message()}" } }
     check_go_tiering(configured, path)?
     // Before the first token is made and shown: these settings can stop the start.
-    let unit = lifecycle_settings(s, configured, start.loaded.core.compaction_temp_directory)?
+    let unit = lifecycle_settings(s, configured, start.loaded.core.compaction_temp_directory, start.s3 is .Some(_))?
     if unit.retention { unit.retention_timer = lifecycle.retention_timer(s.text("scheduler.retention_schedule"), start.zone) }
     let tracked = may_track_queries(s, licensed.is_some())
     let started_ns = std.sys.Clock.now()
@@ -273,7 +276,7 @@ fn serve_with_database(start: Start, licensed: Option<license.License>, db: duck
         let tiers = tiering_settings(s, licensed.is_some())
         if !start.tokens.enabled {
             std.Log.warn("Authentication is DISABLED - all endpoints are public")
-            let on = Enabled { monitor: move views, auth: false, license: licensed.clone(), license_configured: has_license_setting(start.loaded.settings), lifecycle: move unit, audit: trail, tiering: tiers, storage_path: start.loaded.core.storage_path.clone(), compaction: start.compaction.clone(), program, query_management: tracked, spilled: start.spilled.clone() }
+            let on = Enabled { monitor: move views, auth: false, license: licensed.clone(), license_configured: has_license_setting(start.loaded.settings), lifecycle: move unit, audit: trail, tiering: tiers, storage_path: local_root(start.loaded.core, start.s3.is_some()), on_s3: start.s3.is_some(), compaction: start.compaction.clone(), program, query_management: tracked, spilled: start.spilled.clone() }
             provide { auth.Tokens.Off, auth.Access.ByToken, server.Gate.Open } { with_log(start, own, db, signals, started_ns, on, tls_server)? }
             return
         }
@@ -281,7 +284,7 @@ fn serve_with_database(start: Start, licensed: Option<license.License>, db: duck
         if !ready.banner.is_empty() { std.sys.Stdio.eprintln(ready.banner) }
         let (ttl, size) = (s.int("auth.cache_ttl"), s.int("auth.max_cache_size"))
         std.Log.info("Authentication enabled", [.Str("db_path", configured), .Int("cache_ttl", ttl), .Int("max_cache_size", size)])
-        let on = Enabled { monitor: move views, auth: true, license: licensed.clone(), license_configured: has_license_setting(start.loaded.settings), lifecycle: move unit, audit: trail, tiering: tiers, storage_path: start.loaded.core.storage_path.clone(), compaction: start.compaction.clone(), program, query_management: tracked, spilled: start.spilled.clone() }
+        let on = Enabled { monitor: move views, auth: true, license: licensed.clone(), license_configured: has_license_setting(start.loaded.settings), lifecycle: move unit, audit: trail, tiering: tiers, storage_path: local_root(start.loaded.core, start.s3.is_some()), on_s3: start.s3.is_some(), compaction: start.compaction.clone(), program, query_management: tracked, spilled: start.spilled.clone() }
         provide { auth.Tokens.Database(auth.TokensConfig { cache_ttl_seconds: ttl, max_cache_size: size, slow_checks: start.slow_checks, platform_id: ready.platform_id }) } {
             provide { auth.Gate(s.flag("auth.metrics_public")), auth.Access.ByToken } { with_log(start, own, db, signals, started_ns, on, tls_server)? }
         }
@@ -290,7 +293,7 @@ fn serve_with_database(start: Start, licensed: Option<license.License>, db: duck
 
 /// Finds the license, then serves. The log is ready, and writes what is waiting when this returns.
 fn run_with_log(start: Start, signals: std.sys.SignalWatcher, tls_server: Option<tls.Server>) needs {
-    tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
+    tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
     std.tasks.Tasks, std.Log, arc_log.Recent, arc_metrics.Metrics, server.LastLines, space.Native, duckdb.Native, machine.Native,
 } fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, duckdb.Error, sql.Error } {
     log_start(start.loaded)
@@ -307,13 +310,13 @@ fn run_with_log(start: Start, signals: std.sys.SignalWatcher, tls_server: Option
 
 /// Opens the query engine and the storage, and serves.
 fn open_and_serve(given: Start, licensed: Option<license.License>, signals: std.sys.SignalWatcher, tls_server: Option<tls.Server>) needs {
-    tls.Tls, license.Time, license.Gate, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
+    tls.Tls, license.Time, license.Gate, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
     std.tasks.Tasks, std.Log, arc_log.Recent, arc_metrics.Metrics, server.LastLines, space.Native, duckdb.Native,
 } fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, duckdb.Error, sql.Error } {
     let start = given.clone()
     let core = start.loaded.core
     let limit = thread_limit(licensed)
-    let settings = query_settings(start.loaded, limit)?
+    let settings = query_settings(start.loaded, limit, start.s3)?
     let asked_memory = memory_bytes(settings.memory_limit)
     if asked_memory is .Some(all) {
         let (queries, imports) = shared_memory(all)
@@ -343,6 +346,7 @@ fn open_and_serve(given: Start, licensed: Option<license.License>, signals: std.
         if limited.cycle.threads < c.cycle.threads { std.Log.info("License/effective core limit applied to compaction subprocess threads", [.Uint("compaction_threads", limited.cycle.threads), .Uint("configured_threads", c.cycle.threads)]) }
         start.compaction = .Some(limited)
     }
+    if start.s3 is .Some(_) { return serve_on_s3(start, licensed, db, signals, tls_server)? }
     // Before authentication: a start that fails here must not have created and shown the first token.
     try {
         provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: core.storage_path.clone() }]), storage.WriteOutcomes.Live } {
@@ -360,7 +364,7 @@ fn open_and_serve(given: Start, licensed: Option<license.License>, signals: std.
 layer RestOf(outlet: arc_log.Outlet): server.LastLines needs { std.sys.Clock } { fn write() { let _ = outlet.finish() } }
 
 fn run(heaps: machine.Heaps) needs {
-    tls.Tls, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.os.Libc, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+    tls.Tls, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.os.Libc, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Signals,
     std.sys.Process, std.sys.Random, std.tasks.Tasks, duckdb.Native, machine.Native, space.Native,
 } fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, duckdb.Error, sql.Error } {
     let start = read_settings()?

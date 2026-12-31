@@ -1,0 +1,397 @@
+namespace compaction
+
+/// `slow` is the table that takes all the time it gets, in vain. `also` is a job that is left open during the first `settle`.
+struct Asked { answer: bool, calls: Vec<str>, off: bool = false, slow: str = "", also: Option<Manifest> = .None }
+
+/// Says what `asked` says and notes every call.
+layer Press(move asked: std.sync.Shared<std.sync.Mutex<Asked>>): Published needs { std.sys.Clock, std.sys.Clock.TestControl, OpenJobs, storage.Storage } {
+    fn publishes(_measurement: str) -> bool { asked.with_mutex { mut a => !a.off } }
+    fn changed(measurement: str) { asked.with_mutex { mut a => a.calls.push("changed $measurement") } }
+    fn settle(measurement: str, limit: std.time.Duration) -> bool {
+        let (slow, answer, also) = asked.with_mutex { mut a =>
+            a.calls.push("settle $measurement ${(limit.ns + 999_999_999) / 1_000_000_000}")
+            (a.slow == measurement, a.answer, a.also.take())
+        }
+        if slow { std.sys.Clock.Test.advance(limit); return false }
+        if also is .Some(m) { leave_open(m) }
+        answer
+    }
+}
+
+/// A job that ended without its last steps.
+fn leave_open(m: Manifest) needs { storage.Storage, OpenJobs } {
+    let record = manifest_key(m.tier, m.database, m.job_id)
+    OpenJobs.begin(m.output_path, record, m.input_files)
+    let _ = try {
+        for f in m.input_files { put(f, 1)? }
+        let _ = write_manifest(m)?
+        put(m.output_path, 5)?
+    }
+    OpenJobs.finish(m.output_path)
+}
+
+fn job_in(table: str, id: str, replaces: bool) -> Manifest {
+    Manifest {
+        output_path: "db/$table/2026/03/02/$id.parquet", output_size: 5, input_files: ["db/$table/2026/03/02/05/$id.parquet"], database: "db", measurement: table.clone(), replaces,
+        partition_path: "db/$table/2026/03/02", partition_time: std.time.Timestamp { ns: 0 }, tier: "daily", created_at: std.time.Timestamp { ns: 0 }, job_id: id.clone(),
+    }
+}
+
+fn calls_of(asked: std.sync.Shared<std.sync.Mutex<Asked>>) -> Vec<str> { asked.with_mutex { mut a => std.mem.replace(mut a.calls, []) } }
+
+fn unpublished() -> i64 needs { arc_metrics.Metrics } { arc_metrics.Metrics.get(arc_metrics.ICEBERG_REMOVED_UNPUBLISHED) }
+
+/// An open job with two inputs, of a compaction or of a DELETE.
+fn open_job(replaces: bool) needs { storage.Storage, OpenJobs, FileLocks } fails { storage.Error, Busy, std.tasks.Cancelled } {
+    put(input_key(0), 1)?
+    put(input_key(1), 1)?
+    put(OUT, 5)?
+    record_of(5)?
+    if replaces {
+        let .Some(m) = Manifest.decode(storage.Storage.read(.Hot, REC)?) else { return }
+        let _ = write_manifest(Manifest { replaces: true, ..m.clone() })?
+    }
+    sync_now()?
+}
+
+test "old files stay until the table is published, but not longer than 30 s, or 10 s for a DELETE" {
+    let asked = std.sync.Shared.new_mutex(Asked { answer: false, calls: [] })
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live } { provide { std.sys.Clock.Test } { provide { Readers.Live(std.time.seconds(0)) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } { provide { OpenJobs.Live, FileLocks.Live("") } { provide { Press(std.sync.Shared.share(asked)) } { provide { OpenJobs.AndPublished } {
+                for (replaces, stays) in [(false, 30i64), (true, 10)] {
+                    let before = unpublished()
+                    open_job(replaces)?
+                    let waiting: Vec<Waiting> = []
+                    // A query needs the old files for longer than that. The time begins when it is over.
+                    let r = Readers.enter(["db/cpu/"])
+                    settle_free(mut waiting)
+                    std.sys.Clock.Test.advance(std.time.seconds(40))
+                    Readers.leave(move r)
+                    assert calls_of(asked) == ["changed db/cpu/"]
+                    for (wait, limit) in [(0i64, 10i64), (stays - 1, 1)] {
+                        std.sys.Clock.Test.advance(std.time.seconds(wait))
+                        settle_free(mut waiting)
+                        assert calls_of(asked) == ["settle db/cpu/ $limit"] && !is_gone(input_key(0)) && list_manifests()?.len() == 1
+                    }
+                    std.sys.Clock.Test.advance(std.time.seconds(1))
+                    settle_free(mut waiting)
+                    assert is_gone(input_key(0)) && is_gone(input_key(1)) && !is_gone(OUT) && list_manifests()?.is_empty()
+                    assert calls_of(asked) == ["settle db/cpu/ 1", "changed db/cpu/"] && unpublished() == before + 2
+                }
+        } } } }
+    } } }
+}
+
+test "a yes lets the old files go at once, and nothing is counted" {
+    let asked = std.sync.Shared.new_mutex(Asked { answer: true, calls: [] })
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live } { provide { std.sys.Clock.Test } { provide { Readers.Live(std.time.seconds(0)) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } { provide { OpenJobs.Live, FileLocks.Live("") } { provide { Press(std.sync.Shared.share(asked)) } { provide { OpenJobs.AndPublished } {
+                open_job(false)?
+                let waiting: Vec<Waiting> = []
+                settle_free(mut waiting)
+                assert is_gone(input_key(0)) && unpublished() == 0 && calls_of(asked) == ["changed db/cpu/", "settle db/cpu/ 10", "changed db/cpu/"]
+        } } } }
+    } } }
+}
+
+test "a table that takes all the time takes none from the others at the next look" {
+    let asked = std.sync.Shared.new_mutex(Asked { answer: true, calls: [], slow: "db/cpu/" })
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live } { provide { std.sys.Clock.Test } { provide { Readers.Live(std.time.seconds(0)) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } { provide { OpenJobs.Live, FileLocks.Live("") } { provide { Press(std.sync.Shared.share(asked)) } { provide { OpenJobs.AndPublished } {
+                open_job(false)?
+                let waiting: Vec<Waiting> = []
+                settle_free(mut waiting)
+                assert calls_of(asked).filter({ c => c.starts_with("settle") }) == ["settle db/cpu/ 10"]
+                // Another job of the slow table does not bring it to the front again.
+                leave_open(job_in("cpu", "job4", false))
+                leave_open(job_in("mem", "job2", true))
+                leave_open(job_in("mem", "job3", true))
+                settle_free(mut waiting)
+                let mem = calls_of(asked).filter { c => c.starts_with("settle db/mem/") }
+                // Once for both jobs, with some time.
+                assert mem.len() == 1 && mem[0] == "settle db/mem/ 10"
+                assert is_gone(job_in("mem", "job2", true).input_files[0]) && is_gone(job_in("mem", "job3", true).input_files[0])
+                settle_free(mut waiting)
+                assert is_gone(input_key(0)) && unpublished() == 2
+        } } } }
+    } } }
+}
+
+test "a finished job leaves its files to the background task when its table is published" {
+    let asked = std.sync.Shared.new_mutex(Asked { answer: false, calls: [] })
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live } { provide { std.sys.Clock.Test } { provide { Readers.Live(std.time.seconds(0)) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } { provide { OpenJobs.Live, FileLocks.Live("") } { provide { Press(std.sync.Shared.share(asked)) } { provide { OpenJobs.AndPublished } {
+                for off in [false, true] {
+                    asked.with_mutex { mut a => a.off = off }
+                    open_job(false)?
+                    let report = JobReport { outcome: .Merged, output: OUT, bytes_after: 5, inputs: [input_key(0), input_key(1)] }
+                    assert finish_deletes(REC, spec_of("", [input_key(0), input_key(1)]), mut report, Readers.moment(), || -> bool { false }) is .None
+                    assert report.inputs_deleted == off && !report.in_log && is_gone(input_key(0)) == off && unpublished() == 0
+                    assert calls_of(asked) == ["changed db/cpu/"]
+                }
+        } } } }
+    } } }
+}
+
+test "whoever needs the files waits 10 s at most, others leave them" {
+    let asked = std.sync.Shared.new_mutex(Asked { answer: false, calls: [], slow: "db/cpu/" })
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live } { provide { std.sys.Clock.Test } { provide { Readers.Live(std.time.seconds(0)) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } { provide { OpenJobs.Live, FileLocks.Live("") } { provide { Press(std.sync.Shared.share(asked)) } { provide { OpenJobs.AndPublished } {
+                open_job(true)?
+                assert !settle("db/cpu/", std.time.seconds(0)) && !is_gone(input_key(0)) && calls_of(asked).is_empty()
+                assert settle("db/cpu/", std.time.seconds(30)) && is_gone(input_key(0)) && unpublished() == 2
+                assert calls_of(asked) == ["settle db/cpu/ 10", "changed db/cpu/"]
+        } } } }
+    } } }
+}
+
+test "a job that begins after the answer is asked for again" {
+    let asked = std.sync.Shared.new_mutex(Asked { answer: true, calls: [], also: .Some(job_in("cpu", "job2", false)) })
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live } { provide { std.sys.Clock.Test } { provide { Readers.Live(std.time.seconds(0)) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } { provide { OpenJobs.Live, FileLocks.Live("") } { provide { Press(std.sync.Shared.share(asked)) } { provide { OpenJobs.AndPublished } {
+                open_job(false)?
+                assert settle("db/cpu/", std.time.seconds(5)) && is_gone(job_in("cpu", "job2", false).input_files[0]) && unpublished() == 0
+                assert calls_of(asked).filter({ c => c.starts_with("settle") }).len() == 2
+        } } } }
+    } } }
+}
+
+/// The manifest cannot be deleted while `left` says so.
+layer StuckRecord(left: std.sync.Shared<std.sync.Atomic<bool>>): storage.Storage needs { storage.Storage } {
+    fn delete(on: storage.StoreId, key: str) fails { storage.Error } {
+        if key == REC && left.with({ n => n.load(.SeqCst) }) { fail storage.Error { kind: .Other, text: "no" } }
+        storage.Storage.delete(on, key)?
+    }
+    ..
+}
+
+test "each file is counted once, also when the manifest stays" {
+    let asked = std.sync.Shared.new_mutex(Asked { answer: false, calls: [] })
+    defer std.sync.Shared.release_mutex(move asked)
+    let left = std.sync.Shared.new_atomic<bool>(true)
+    defer left.release_atomic()
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live } { provide { std.sys.Clock.Test } { provide { Readers.Live(std.time.seconds(0)) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } { provide { StuckRecord(left) } { provide { OpenJobs.Live, FileLocks.Live("") } { provide { Press(std.sync.Shared.share(asked)) } { provide { OpenJobs.AndPublished } {
+                open_job(false)?
+                assert !settle("db/cpu/", std.time.seconds(1)) && is_gone(input_key(0)) && unpublished() == 2 && list_manifests()?.len() == 1
+                left.with({ n => n.store(false, .SeqCst) })
+                assert settle("db/cpu/", std.time.seconds(1)) && list_manifests()?.is_empty() && unpublished() == 2
+        } } } } }
+    } } }
+}
+
+/// Outputs cannot be made durable.
+layer NoSync: storage.Storage needs { storage.Storage } {
+    fn sync(_on: storage.StoreId, _key: str) fails { storage.Error } { fail storage.Error { kind: .Other, text: "no" } }
+    ..
+}
+
+test "an output that is taken back is counted, unless it was out of sight before" {
+    let asked = std.sync.Shared.new_mutex(Asked { answer: true, calls: [] })
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live } { provide { std.sys.Clock.Test } { provide { Readers.Live(std.time.seconds(0)) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } { provide { NoSync } { provide { OpenJobs.Live, FileLocks.Live("") } { provide { Press(std.sync.Shared.share(asked)) } { provide { OpenJobs.AndPublished } {
+                open_job(false)?
+                let waiting: Vec<Waiting> = []
+                settle_free(mut waiting)
+                assert is_gone(OUT) && !is_gone(input_key(0)) && unpublished() == 1
+        } } } } }
+    } } }
+}
+
+test "the table of a job is known when its manifest cannot be read" {
+    let asked = std.sync.Shared.new_mutex(Asked { answer: false, calls: [] })
+    defer std.sync.Shared.release_mutex(move asked)
+    let bad: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move bad)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live } { provide { std.sys.Clock.Test } { provide { Readers.Live(std.time.seconds(0)) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } { provide { Unreadable(std.sync.Shared.share(bad)) } { provide { OpenJobs.Live, FileLocks.Live("") } { provide { Press(std.sync.Shared.share(asked)) } { provide { OpenJobs.AndPublished } {
+                sync_now()?
+                let m = job_in("cpu", "job2", false)
+                bad.with_mutex { mut b => b.push(manifest_key(m.tier, m.database, m.job_id)) }
+                leave_open(m)
+                assert OpenJobs.unsettled("")[0].table == "db/cpu/"
+        } } } } }
+    } } }
+}
+
+test "a question with less than a second is not asked" {
+    let asked = std.sync.Shared.new_mutex(Asked { answer: true, calls: [] })
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Clock.Test, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local(store_at("/s")), OpenJobs.None } { provide { Press(std.sync.Shared.share(asked)) } { provide { OpenJobs.AndPublished } {
+        let j = Unsettled { record: "r", prefix: "db/cpu/", table: "db/cpu/" }
+        let round = PublishRound { left: PUBLISH_LAST_NS - 1 }
+        assert !publish_once(mut round, j, PUBLISH_JOB_NS) && !was_asked(round, "db/cpu/") && calls_of(asked).is_empty()
+        round.left = PUBLISH_LAST_NS
+        assert publish_once(mut round, j, PUBLISH_JOB_NS) && calls_of(asked) == ["settle db/cpu/ 1"]
+    } } }
+}
+
+test "a yes at the last moment counts" {
+    let asked = std.sync.Shared.new_mutex(Asked { answer: false, calls: [] })
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live } { provide { std.sys.Clock.Test } { provide { Readers.Live(std.time.seconds(0)) } { 
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } { provide { OpenJobs.Live, FileLocks.Live("") } { provide { Press(std.sync.Shared.share(asked)) } { provide { OpenJobs.AndPublished } {
+                open_job(false)?
+                let waiting: Vec<Waiting> = []
+                settle_free(mut waiting)
+                std.sys.Clock.Test.advance(std.time.seconds(40))
+                asked.with_mutex { mut a => a.answer = true }
+                settle_free(mut waiting)
+                assert is_gone(input_key(0)) && unpublished() == 0
+        } } } }
+    } } }
+}
+
+test "an output that nobody could read is not counted when it goes" {
+    let asked = std.sync.Shared.new_mutex(Asked { answer: true, calls: [] })
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live } { provide { std.sys.Clock.Test } { provide { Readers.Live(std.time.seconds(0)) } { 
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } { provide { OpenJobs.Live, FileLocks.Live("") } { provide { Press(std.sync.Shared.share(asked)) } { provide { OpenJobs.AndPublished } {
+                open_job(false)?
+                put(OUT, 3)?
+                assert OpenJobs.view("db/cpu/").excluded == [OUT]
+                let waiting: Vec<Waiting> = []
+                settle_free(mut waiting)
+                assert is_gone(OUT) && !is_gone(input_key(0)) && unpublished() == 0
+        } } } }
+    } } }
+}
+
+/// Says that it waits, and then no once its caller is told to stop.
+layer Stops(waits: std.sync.Shared<std.sync.Atomic<bool>>): Published needs { std.sys.Clock, std.tasks.Tasks } {
+    fn publishes(_measurement: str) -> bool { true }
+    fn changed(_measurement: str) {}
+    fn settle(_measurement: str, _limit: std.time.Duration) -> bool {
+        waits.with { w => w.store(true, .SeqCst) }
+        for _ in 0..5000 {
+            if std.tasks.scope_cancelled() { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        false
+    }
+}
+
+fn until_it_waits(waits: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Clock } {
+    for _ in 0..5000 {
+        if waits.with({ w => w.load(.SeqCst) }) { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+test "when the server stops during the wait, nothing is deleted" {
+    let waits = std.sync.Shared.new_atomic<bool>(false)
+    defer waits.release_atomic()
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live, Readers.None } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())), Stops(waits) } { provide { OpenJobs.Live, FileLocks.Live("") } { provide { OpenJobs.AndPublished } {
+            open_job(false)?
+            for by_task in [true, false] {
+                waits.with { w => w.store(false, .SeqCst) }
+                scope {
+                    let task = fork {
+                        // Its time is over, so only the stop can keep the files.
+                        let waiting: Vec<Waiting> = [Waiting { job: OpenJobs.unsettled("")[0].clone(), moment: Readers.moment(), asked: .Some(0) }]
+                        if by_task { settle_free(mut waiting) } else { let _ = settle("db/cpu/", std.time.seconds(5)) }
+                    }
+                    until_it_waits(waits)
+                    std.tasks.scope_token().cancel()
+                    let _ = task.join()
+                }
+                assert waits.with({ w => w.load(.SeqCst) }) && !is_gone(input_key(0)) && unpublished() == 0
+            }
+        } } }
+    }
+}
+
+/// The log is never done.
+layer LogStuck: Readers needs { Readers } {
+    fn usage(_prefix: str, _moment: Moment) -> Usage { .InLog }
+    ..
+}
+
+test "a log that is not done is noticed also when the table is published" {
+    let asked = std.sync.Shared.new_mutex(Asked { answer: true, calls: [] })
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live } { provide { std.sys.Clock.Test } { provide { Readers.Live(std.time.seconds(0)) } { provide { LogStuck } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } { provide { OpenJobs.Live, FileLocks.Live("") } { provide { Press(std.sync.Shared.share(asked)) } { provide { OpenJobs.AndPublished } {
+                open_job(false)?
+                let report = JobReport { outcome: .Merged, output: OUT, bytes_after: 5, inputs: [input_key(0), input_key(1)] }
+                let listed = Readers.moment()
+                std.sys.Clock.Test.advance(std.time.seconds(60))
+                assert finish_deletes(REC, spec_of("", [input_key(0), input_key(1)]), mut report, listed, || -> bool { true }) is .Some(_) || report.in_log
+                assert !is_gone(input_key(0)) && OpenJobs.unsettled("").len() == 1
+        } } } }
+    } } } }
+}
+
+test "files that a job left on purpose are not a recovery" {
+    let asked = std.sync.Shared.new_mutex(Asked { answer: true, calls: [] })
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live } { provide { std.sys.Clock.Test } { provide { Readers.Live(std.time.seconds(0)) } { 
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } { provide { OpenJobs.Live, FileLocks.Live("") } { provide { Press(std.sync.Shared.share(asked)) } { provide { OpenJobs.AndPublished } {
+                for leaves in [true, false] {
+                    let before = arc_metrics.Metrics.get(arc_metrics.COMPACTION_MANIFESTS_RECOVERED)
+                    put(input_key(0), 1)?
+                    put(input_key(1), 1)?
+                    OpenJobs.begin(OUT, REC, [input_key(0), input_key(1)])
+                    record_of(5)?
+                    put(OUT, 5)?
+                    if leaves { OpenJobs.leave(OUT) }
+                    OpenJobs.finish(OUT)
+                    let waiting: Vec<Waiting> = []
+                    settle_free(mut waiting)
+                    assert is_gone(input_key(0)) && arc_metrics.Metrics.get(arc_metrics.COMPACTION_MANIFESTS_RECOVERED) - before == if leaves { 0 } else { 1 }
+                }
+        } } } }
+    } } }
+}
+
+test "a manifest that names nothing is put aside at once" {
+    let asked = std.sync.Shared.new_mutex(Asked { answer: false, calls: [] })
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live } { provide { std.sys.Clock.Test } { provide { Readers.Live(std.time.seconds(0)) } { 
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } { provide { OpenJobs.Live, FileLocks.Live("") } { provide { Press(std.sync.Shared.share(asked)) } { provide { OpenJobs.AndPublished } {
+                put("_compaction_state/daily/db/broken.json", 3)?
+                sync_now()?
+                let waiting: Vec<Waiting> = []
+                settle_free(mut waiting)
+                assert list_manifests()?.is_empty() && calls_of(asked).filter({ c => c.starts_with("settle") }).is_empty()
+        } } } }
+    } } }
+}
