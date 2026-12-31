@@ -69,6 +69,7 @@ A wrong method on a public path is 405 without a token, since the path is public
 - `GET` routes also answer `HEAD` without a body.
 - 404: `{"error":"Cannot GET /nope"}` with the raw path, no query string. The path is HTML-escaped and then JSON-encoded, so `<&"` becomes `\u0026lt;\u0026amp;\u0026#34;`.
 - 405: `{"error":"Method Not Allowed"}` with `Allow: GET, HEAD`. `OPTIONS` that is not a preflight is 405 too.
+- A unit can take everything at and below a prefix that no other route answers, with every method, by `Routes.add_rest`. Then the unit writes its own 404 and 405. Such a request goes through all the steps of section 4 like any other. A prefix ends at a `/` of the path as it was sent: `/iceberg%2Fx` and `/icebergx` are not below `/iceberg`, and `/iceberg/../x` is.
 
 ## 6. Refusals and limits [O]
 
