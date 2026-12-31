@@ -10,12 +10,12 @@ A package cannot have the name of a first-party Blood package (`blood pkg search
 
 A unit does not listen on sockets or read global state. It exports:
 
-- its routes, each with a route id from its own range, and an access level: public, read, write or admin. The server refuses to start when a route has no level;
-- a handler for those routes;
+- its routes: `routes(mut b: server.Routes)`, which calls `b.add(method, pattern, id, access)` for each one, with ids from its own range. The access class is a required argument (`server.Access`: `Public`, `Authenticated`, `Read`, `Write`, `Delete`, `Admin`, `CheckedInHandler`);
+- a handler for those ids: `handle(mut req: server.Request) -> server.Response`. It runs on a worker, so it may block. Header values and path parameters are what the client sent, still encoded;
 - the `service` interfaces that other units call, with a `layer` for real use and, where useful, one for tests;
 - `run_background()`, if it needs one: one task at most, which returns promptly when the server stops.
 
-`pkg/server` defines the exact handler interface. It also does, once for all units, what Go Arc's HTTP layer does: path matching (case, trailing slash, `%2F`), JSON bodies for 404 and 405, security headers, CORS, body limits, authentication hooks, streaming and shutdown. Blocking work, such as a DuckDB query, must never run on the thread that serves connections.
+`pkg/server` defines the exact handler interface; `server.call` runs a request through it in a test, without a socket. It also does, once for all units, what Go Arc's HTTP layer does: path matching (case, trailing slash, `%2F`), JSON bodies for 404 and 405, security headers, CORS, body limits, authentication hooks, streaming and shutdown. Blocking work, such as a DuckDB query, must never run on the thread that serves connections.
 
 | Unit | Contents | Route ids |
 |---|---|---|
