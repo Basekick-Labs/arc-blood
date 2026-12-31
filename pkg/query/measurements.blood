@@ -1,0 +1,179 @@
+/// The routes that need no whole statement from the client: rows of one measurement, the list of
+/// measurements and their columns. And the estimate, which counts the rows of a statement.
+namespace query
+
+const ESTIMATE_LEAD: str = "Cannot estimate query: query failed: "
+
+/// The number of rows that a statement gives. DuckDB runs all of it, so it is under the time limit.
+fn answer_estimate(engine: Engine, statement: Statement, cancel: Halt, started: Started, mut outcome: Outcome) -> server.Response needs { duckdb.Native, Tracking, std.sys.Poll, storage.Storage, compaction.OpenJobs, compaction.Readers } fails { duckdb.Error, Undecided } {
+    let readings: Vec<arc_sql.Reading> = []
+    // Go Arc has no check of its own before this point; a statement that DuckDB cannot parse is a run.
+    outcome = FAILED
+    let conn = checked_connection(engine, statement, mut readings, { => left(engine.timeout, started) }, || -> bool { cancel.reason() is .Some(_) })?
+    defer duckdb.release(move conn)
+    let rows = run_on_files(conn, statement, readings, { => left(engine.timeout, started) }, || -> bool { cancel.reason() is .Some(_) })?
+    defer duckdb.free(move rows)
+    let n: i64 = 0
+    if duckdb.next(rows)? is .Some(chunk) && chunk.rows > 0 && chunk.columns[0].data is .Ints(counts) { n = counts[0] }
+    outcome = .Answered { rows: 0 }
+    let (level, message) = estimate_of(n)
+    server.Response.json(200, "{\"success\":true,\"estimated_rows\":$n,\"warning_level\":\"$level\",\"warning_message\":\"$message\",\"execution_time_ms\":${started.elapsed_ms()}}")
+}
+
+/// Go Arc's words for a number of rows.
+fn estimate_of(n: i64) -> (str, str) {
+    let rows = with_commas(n)
+    if n > 1_000_000 { return ("high", "⚠️ Large query: $rows rows. This may take several minutes and use significant memory.") }
+    if n > 100_000 { return ("medium", "⚠️ Medium query: $rows rows. This may take 30-60 seconds.") }
+    if n > 10_000 { return ("low", "📊: $rows rows. Should complete quickly.") }
+    ("none", "✅ Small query: $rows rows.")
+}
+
+/// For a number that is not negative.
+fn with_commas(n: i64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i: u64 in 0..digits.len {
+        if i > 0 && (digits.len - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// `GET /api/v1/query/:measurement`. The checks are in Go Arc's order. The `x-arc-database` header
+/// has no meaning here.
+fn query_measurement(engine: Engine, mut req: server.Request, started: Started, mut outcome: Outcome) -> server.Response needs { duckdb.Native, Tracking, std.sys.Clock, std.sys.Poll, storage.Storage, auth.Access, Anchors, compaction.OpenJobs, compaction.Readers } {
+    if freshness_refusal(req, started, mut outcome) is .Some(r) { return r }
+    if decimals_asked(req.headers("x-arc-decimals"), false) is .Err(why) { return failed(400, why, started) }
+    let measurement = req.param("measurement") ?? ""
+    let database = asked_or(req, "database", "default")
+    if name_problem(database) is .Some(why) { return failed(400, "Invalid database name: $why", started) }
+    if name_problem(measurement) is .Some(why) { return failed(400, "Invalid measurement name: $why", started) }
+    let limit = gocompat.atoi(asked_or(req, "limit", "100")) ?? -1
+    if limit < 0 || limit > 1_000_000 { return failed(400, "Invalid limit: must be a positive integer up to 1000000", started) }
+    let offset = gocompat.atoi(asked_or(req, "offset", "0")) ?? -1
+    if offset < 0 { return failed(400, "Invalid offset: must be a non-negative integer", started) }
+    let order = asked_or(req, "order_by", "time DESC")
+    if arc_sql.order_problem(order) is .Some(why) { return failed(400, "Invalid order_by: $why", started) }
+    let condition = asked_or(req, "where", "")
+    if !condition.is_empty() {
+        condition = match arc_sql.check_condition(condition) {
+            .Ok(text) => " WHERE $text",
+            .Err(why) => return failed(400, "Invalid where clause: $why", started),
+        }
+    }
+    if !auth.Access.may(req.caller, "read", database, measurement) { return failed(403, "access denied: no read permission for $database.$measurement", started) }
+    // The condition can hold a query of its own, so the whole is checked like a client's statement,
+    // and every table in it needs the permission.
+    let sql = match arc_sql.validate("SELECT * FROM $database.$measurement$condition ORDER BY $order LIMIT $limit OFFSET $offset", engine.max_sql_length) {
+        .Ok(checked) => checked,
+        .Err(why) => return failed(400, "Invalid query: $why", started),
+    }
+    run_validated(engine, mut req, sql, "", ArrowOptions {}, "Invalid query: ", started, mut outcome)
+}
+
+/// A query parameter. An empty one counts as absent.
+fn asked_or(req: server.Request, name: str, otherwise: str) -> str {
+    let value = gocompat.query_value(req.raw_query(), name)
+    if value.is_empty() { otherwise } else { value }
+}
+
+fn name_problem(name: str) -> Option<str> {
+    try { gocompat.validate_identifier(std.bytes.of_str(name))? } catch { gocompat.InvalidName { message } => return .Some(message) }
+    .None
+}
+
+/// `GET /api/v1/measurements`: the measurements that the caller may read, of all databases or one.
+/// A directory without a file is one too, as in SHOW TABLES.
+fn list_measurements(engine: Engine, req: server.Request, started: Started, mut outcome: Outcome) -> server.Response needs { duckdb.Native, Tracking, storage.Storage, auth.Access } {
+    let asked = asked_or(req, "database", "")
+    if !asked.is_empty() {
+        if name_problem(asked) is .Some(why) { return failed(400, "invalid database parameter: $why", started) }
+        if !auth.Access.may_in(req.caller, "read", asked) { return failed(403, "access denied: no read permission for database '$asked'", started) }
+    }
+    outcome = .Listed
+    let cancel = req.cancel.share()
+    defer cancel.release()
+    let w = gocompat.JsonWriter.new()
+    let count: u64 = 0
+    w.begin_array()
+    let done = try {
+        let every = auth.Access.may(req.caller, "read", "*", "*")
+        for database in listed_dirs("", "Failed to read storage: ")? {
+            // Compared, not opened: on some volumes another spelling opens the same directory.
+            if !asked.is_empty() && database != asked { continue }
+            if !every && !auth.Access.may_in(req.caller, "read", database) { continue }
+            for t in stored_measurements(req.caller, database, "Failed to read storage: ", { => reason_to_refuse(engine.timeout, cancel, started) })? {
+                put_measurement(mut w, database, t)
+                count += 1
+            }
+        }
+        if reason_to_refuse(engine.timeout, cancel, started) is .Some(why) { fail why }
+    }
+    if done is .Err(NoListing { status, why }) { return failed(status, why, started) }
+    w.end_array()
+    server.Response.json(200, "{\"count\":$count,\"execution_time_ms\":${started.elapsed_ms()},\"measurements\":${(move w).finish()},\"success\":true}")
+}
+
+fn put_measurement(mut w: gocompat.JsonWriter, database: str, t: Stored) {
+    w.begin_object()
+    push_key(mut w, "database")
+    w.str(std.bytes.of_str(database).view_of())
+    push_key(mut w, "measurement")
+    w.str(std.bytes.of_str(t.name).view_of())
+    push_key(mut w, "file_count")
+    w.u64(t.files)
+    push_key(mut w, "total_size_mb")
+    // A size is always finite.
+    let _ = try w.f64(t.megabytes())
+    push_key(mut w, "storage_path")
+    w.str(std.bytes.of_str(t.pattern).view_of())
+    w.end_object()
+}
+
+/// The routes under `/api/v1/databases/:database/measurements/:measurement/schema`.
+fn answer_schema(req: server.Request, started: Started) -> server.Response needs { duckdb.Native, Tracking, storage.Storage, auth.Access, Anchors } {
+    let database = req.param("database") ?? ""
+    let measurement = req.param("measurement") ?? ""
+    if !is_segment(database) { return failed(400, "Invalid database name", started) }
+    if !is_segment(measurement) { return failed(400, "Invalid measurement name", started) }
+    if req.route_id == SHOW_SCHEMA {
+        if !auth.Access.may(req.caller, "read", database, measurement) { return failed(403, "access denied: no read permission for $database.$measurement", started) }
+    }
+    let found = Anchors.columns(database, measurement)
+    if found is .Off { return failed(404, "Field schema registry is disabled (query.stable_schema)", started) }
+    // The rebuild is not ported.
+    if req.route_id == REBUILD_SCHEMA { return failed(503, "Schema rebuild is unavailable on this node", started) }
+    // The permission holds for this spelling, and some volumes would open another one's file.
+    if (try storage.Storage.check_names(.Hot, database, .Some(measurement.clone()))) is .Err(storage.Error { kind, text }) {
+        if kind is .DatabaseSpelling | .MeasurementSpelling { return failed(400, text, started) }
+        return failed(503, "Field schema unavailable: ${arc_sql.client_error(text)}", started)
+    }
+    let columns = match found {
+        .Found(all) => all,
+        .Unreadable { why } => return failed(503, "Field schema unavailable: ${arc_sql.client_error(why)}", started),
+        _ => return failed(404, "No registered field schema for this measurement yet; it is built by ingest, or by POST .../schema/rebuild", started),
+    }
+    let w = gocompat.JsonWriter.new()
+    w.begin_object()
+    push_key(mut w, "database")
+    w.str(std.bytes.of_str(database).view_of())
+    push_key(mut w, "fields")
+    w.begin_array()
+    for (name, ty) in columns {
+        w.begin_object()
+        push_key(mut w, "name")
+        w.str(std.bytes.of_str(name).view_of())
+        push_key(mut w, "type")
+        w.str(std.bytes.of_str(ty).view_of())
+        w.end_object()
+    }
+    w.end_array()
+    push_key(mut w, "measurement")
+    w.str(std.bytes.of_str(measurement).view_of())
+    w.end_object()
+    server.Response.json(200, (move w).finish())
+}
+
+/// Whether a name can be one directory of a key. Older names than those of today must be found too.
+fn is_segment(name: str) -> bool { !name.starts_with(".") && (try storage.validate_key_segment(name)) is .Ok(_) }

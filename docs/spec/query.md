@@ -274,6 +274,16 @@ The pool opens all its connections at the start, so `arc_db_connections_open` is
 - When no file is left, all are read, as in Go: they give the answer its columns.
 - `query.file_time_pruning` of Go is not here: it also leaves out files of the current hour by their names, and then rows with a time ahead of the server's clock can be missing until the hour is over **[diff]**. This difference is open: a query for the last five minutes reads every file of the hour. The way to close it is to leave out a file only by its own first and last time. `query.file_time_pruning`, its margin and `query.empty_range_anchor_scan` have no effect, and the start says so when one of them is set.
 
+**Estimate, measurements and schemas** (`pkg/query/measurements.blood`, `pkg/arc_sql/clauses.blood`), as in sections 3.4 and 3.5, with these differences:
+
+- `/query/:measurement` and the estimate go the way of every other statement: the text that runs is the one that is checked. An estimate is wrapped before that check. The `where` of a measurement can hold a query of its own, and each table in it needs the permission.
+- `/measurements` lists an object store too, where Go answers with an empty list **[diff]**. When storage fails for one database or measurement, the whole answer is an error; Go leaves it out or says that it has no files **[diff]**. `query.timeout` holds here too **[diff]**.
+- The schema route reads the stored anchor each time and never writes one. A name in another spelling than the stored one is a 400 on a volume that does not tell them apart; Go shows the columns **[diff]**.
+- `schema/rebuild` is not ported: it checks the names and `query.stable_schema`, and answers 503 `Schema rebuild is unavailable on this node`, which is Go's text for a node without a rebuild queue **[diff]**.
+- An estimate is under the rule for too many requests and the one for unreadable compaction manifests, both 503 **[diff]**. A DuckDB error stays a 200.
+- Counters: `/query/:measurement` counts as a query. The other routes count no request and no success. Every refusal of an estimate counts as an error; Go leaves out some, such as a statement that is not allowed **[diff]**. A refused listing counts as an error, the schema route never counts.
+- Neither an estimate nor a HEAD request is in the list of running queries, as in Go.
+
 Not yet: the transform cache, cold storage, profile, freshness, slow-query log, governance's row cap, and the hooks of section 10.
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
