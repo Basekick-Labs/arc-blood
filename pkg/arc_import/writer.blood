@@ -1,0 +1,120 @@
+/// Writes what an import has read into the buffer that all formats share.
+namespace arc_import
+
+/// One wait for the buffer to store the rows of an import.
+priv const FLUSH_NS: u64 = 600_000_000_000
+/// A write refused because other writers keep changing the columns is tried this often again.
+priv const CHURN_RETRIES: u64 = 5
+
+/// Why an import ends early.
+struct Failure {
+    status: u16
+    message: str
+    /// `X-Arc-Ingest-Refused`. Nothing was written, and the same request may pass later.
+    reason: str = ""
+    retry_after: u64 = 0
+    /// Some rows were written before.
+    partial: Option<Written> = .None
+}
+
+/// What an import wrote.
+struct Written {
+    rows: u64
+    measurements: Vec<str>
+    /// The measurement of the write that failed. Empty when it was no write.
+    stopped_at: str = ""
+}
+
+fn failure(status: u16, message: str) -> Failure { Failure { status, message: message.clone() } }
+
+struct Writer {
+    database: str
+    /// What Go Arc puts before the reason when a write fails.
+    what: str
+    window: Window
+    rows: u64
+    measurements: Vec<str>
+}
+
+fn Writer.new(database: str, what: str, budget: u64) -> Writer {
+    Writer { database: database.clone(), what: what.clone(), window: Window.new(budget), rows: 0, measurements: [] }
+}
+
+/// Takes the rows. They are written once the window is full, or by [[Writer.drain]].
+fn Writer.add(mut w: Writer, measurement: str, move b: ingest.Batch) needs { ingest.Buffer, ingest.Schemas, std.tasks.Tasks } fails { Failure } {
+    if !w.window.add(measurement, move b) { return }
+    w.drain()?
+    // Until the buffer can tell how much it holds, each window waits for the one before.
+    w.store() catch { e => fail w.partial(e.message, "") }
+}
+
+/// Waits until all rows are stored. After it nothing is left to write, so its failure is not one part-way.
+fn Writer.finish(w: Writer) needs { ingest.Buffer } fails { Failure } {
+    w.store() catch { e => {
+        fail failure(500, "failed to flush imported data; the rows were accepted and may still be stored, check before running the file again: ${e.message}")
+    } }
+}
+
+/// Stores what an import wrote before it failed, so that the rows do not wait for the buffer's age.
+fn Writer.give_up(w: Writer) needs { ingest.Buffer } { let _ = try w.store() }
+
+/// The failure of an import that was to go on: once rows are written, no answer may ask for the whole file again.
+fn Writer.failed(w: Writer, move f: Failure) -> Failure { if w.rows == 0 || f.partial is .Some { f } else { w.partial(f.message, "") } }
+
+priv fn Writer.partial(w: Writer, why: str, stopped_at: str) -> Failure {
+    let f = failure(500, "import stopped after writing ${w.rows} rows; running the whole file again writes them again: $why")
+    f.partial = .Some(Written { rows: w.rows, measurements: w.measurements.clone(), stopped_at: stopped_at.clone() })
+    f
+}
+
+priv fn Writer.store(w: Writer) needs { ingest.Buffer } fails { ingest.FlushError } {
+    for m in w.measurements { ingest.Buffer.flush_all(.Measurement(w.database.clone(), m.clone()), FLUSH_NS)? }
+}
+
+/// Writes the rows that the window still has.
+fn Writer.drain(mut w: Writer) needs { ingest.Buffer, ingest.Schemas, std.tasks.Tasks } fails { Failure } {
+    let groups = w.window.take()
+    for g in move groups {
+        let Group { measurement, batches } = move g
+        let hours = match move Hours.of(move batches) { .Ok(h) => h, .Err(why) => fail w.refused(measurement, 500, why) }
+        loop {
+            let .Some(b) = hours.next() else { break }
+            let rows = b.rows()
+            if ingest.kind_change(w.database, measurement, b) is .Some(why) { fail w.refused(measurement, 400, why) }
+            w.write(measurement, move b)?
+            if !w.measurements.contains(measurement) { w.measurements.push(measurement.clone()) }
+            w.rows += rows
+        }
+    }
+}
+
+priv fn Writer.refused(w: Writer, measurement: str, status: u16, why: str) -> Failure {
+    if w.rows > 0 { w.partial(why, measurement) } else { failure(status, "${w.what}: $why") }
+}
+
+priv fn Writer.write(w: Writer, measurement: str, move b: ingest.Batch) needs { ingest.Buffer, std.tasks.Tasks } fails { Failure } {
+    let tries: u64 = 0
+    let pause: i64 = 10_000_000
+    loop {
+        let e = match move (try ingest.Buffer.write(w.database, measurement, b.clone())) { .Ok(_) => return, .Err(e) => e }
+        match e {
+            .Churn => if tries < CHURN_RETRIES {
+                let _ = try std.tasks.sleep(std.time.Duration { ns: pause })
+                pause = pause * 2
+                tries += 1
+                continue
+            },
+            _ => (),
+        }
+        let (status, why): (u16, str) = match e {
+            .Content { message } => (400, message.clone()),
+            .Closing => (503, "arrow buffer is closing: write refused"),
+            .Churn => (503, "schema-evolution loop exceeded max iterations: sustained concurrent schema churn against the same (database, measurement)"),
+            .Sealed => (503, "the database is being deleted"),
+            .NotLogged { message } => (503, message.clone()),
+        }
+        let f = w.refused(measurement, status, why)
+        if e is .NotLogged { .. } && f.partial is .None { f.retry_after = 5 }
+        fail f
+    }
+}

@@ -1,0 +1,171 @@
+/// `/api/v1/import/*`: files that an admin uploads. So far CSV.
+namespace arc_import
+
+const CSV: u32 = 410
+const STATS: u32 = 414
+
+pub fn routes(mut b: server.Routes) fails { server.RouteError } {
+    b.add(.Post, "/api/v1/import/csv", CSV, .Admin)?
+    b.add(.Get, "/api/v1/import/stats", STATS, .Authenticated)?
+}
+
+/// The handlers of [[routes]].
+pub service Imports {
+    fn handle(mut req: server.Request) -> server.Response;
+}
+
+priv struct Shared {
+    requests: u64 = 0
+    records: u64 = 0
+    errors: u64 = 0
+    /// Imports that write now.
+    writing: u64 = 0
+}
+
+priv fn new_shared() -> std.sync.Shared<std.sync.Mutex<Shared>> { std.sync.Shared.new_mutex(Shared {}) }
+priv fn end_shared(move s: std.sync.Shared<std.sync.Mutex<Shared>>) { std.sync.Shared.release_mutex(move s) }
+
+/// The turns of the imports: only `options.slots` write at once.
+service Turns {
+    fn take(req: server.Request) fails { Failure };
+    fn give();
+}
+
+priv layer Turns.Counted(shared: std.sync.Shared<std.sync.Mutex<Shared>>, options: ImportOptions): Turns needs { std.tasks.Tasks } {
+    fn take(req: server.Request) fails { Failure } {
+        let end = if options.queue_timeout_ms == 0 { std.u64.MAX } else { std.sync.wait_clock_ns().saturating_add(options.queue_timeout_ms.saturating_mul(1_000_000)) }
+        loop {
+            let mine = shared.with_mutex { mut s =>
+                let free = s.writing < options.slots
+                if free { s.writing += 1 }
+                free
+            }
+            if mine { return }
+            if req.cancel.server_stopping() { fail failure(503, "import rejected (retry): the server is shutting down") }
+            if std.sync.wait_clock_ns() >= end || (try std.tasks.sleep(std.time.Duration { ns: 20_000_000 })) is .Err {
+                let f = failure(503, "import rejected (retry): import refused: every import write slot on this node stayed busy for ingest.import_queue_timeout_ms; nothing was written, retry")
+                f.reason = "import_queue"
+                f.retry_after = 5
+                fail f
+            }
+        }
+    }
+    fn give() { shared.with_mutex { mut s => s.writing -= 1 } }
+}
+
+pub layer Imports.Live(options: ImportOptions): Imports
+    needs { ingest.Buffer, ingest.Schemas, ingest.WriteCheck, std.sys.Random, std.tasks.Tasks, std.Log } {
+    let shared: std.sync.Shared<std.sync.Mutex<Shared>> = new_shared()
+    defer end_shared(move shared)
+
+    fn handle(mut req: server.Request) -> server.Response {
+        if req.route_id == STATS {
+            let s = shared.with_mutex { mut s => (s.errors, s.records, s.requests) }
+            return server.Response.json(200, "{\"stats\":{\"total_errors\":${s.0},\"total_records\":${s.1},\"total_requests\":${s.2}},\"status\":\"success\"}")
+        }
+        // Refused before the import is counted.
+        for h in req.headers("content-encoding") {
+            let coding = h.trim()
+            if !coding.is_empty() && !std.text.eq_ignore_ascii_case(coding, "identity") {
+                return server.Response.error(415, "Content-Encoding is only accepted on write endpoints; send this request uncompressed")
+            }
+        }
+        shared.with_mutex { mut s => s.requests += 1 }
+        // Go Arc does not count this refusal as an error.
+        if !(req.header("x-arc-wait") ?? "").is_empty() {
+            return server.Response.error(400, "x-arc-wait is supported only on /api/v1/write/msgpack and /api/v1/write/line-protocol; nothing was written")
+        }
+        provide { Turns.Counted(shared, options) } {
+            match try import(req, options) {
+                .Ok(done) => {
+                    shared.with_mutex { mut s => s.records += done.rows }
+                    server.Response.json(200, done.answer)
+                }
+                .Err(f) => {
+                    shared.with_mutex { mut s => s.errors += 1 }
+                    refusal(f)
+                }
+            }
+        }
+    }
+}
+
+priv struct Done { rows: u64, answer: str }
+
+priv fn refusal(f: Failure) -> server.Response needs { std.Log } {
+    if f.partial is .Some(p) {
+        std.Log.error("Import failed part-way", [
+            .Str("error", f.message), .Uint("rows_written", p.rows), .Str("written", std.text.join(p.measurements, ", ")), .Str("stopped_at", p.stopped_at),
+        ])
+        let names: Vec<str> = []
+        for m in p.measurements { names.push(gocompat.json_str(m)) }
+        let stopped = if p.stopped_at.is_empty() { "" } else { "\"stopped_at_measurement\":${gocompat.json_str(p.stopped_at)}," }
+        return server.Response.json(500, "{\"error\":${gocompat.json_str(f.message)},\"rows_written\":${p.rows},$stopped\"written_measurements\":[${std.text.join(names, ",")}]}")
+    }
+    std.Log.warn("Import refused", [.Uint("status", f.status.to_u64()), .Str("error", f.message)])
+    let r = server.Response.json(f.status, ingest.error_json(f.message))
+    if !f.reason.is_empty() { r.add_header("X-Arc-Ingest-Refused", f.reason) }
+    if f.retry_after > 0 { r.add_header("Retry-After", "${f.retry_after}") }
+    r
+}
+
+priv const NO_FILE: str = "no file uploaded: use multipart/form-data with field name 'file'"
+
+/// The parameters that CSV and Parquet share.
+struct Target { database: str, measurement: str }
+
+/// The checks are in Go Arc's order (docs/spec/imports.md, section 2).
+priv fn target_of(req: server.Request) -> Target needs { ingest.WriteCheck, std.Log } fails { Failure } {
+    let database = req.header("x-arc-database") ?? ""
+    let query = req.raw_query()
+    if database.is_empty() { database = gocompat.query_value(query, "db") }
+    if database.is_empty() { fail failure(400, "database is required (set x-arc-database header or db query param)") }
+    if !gocompat.is_database_name(database) { fail failure(400, ingest.BAD_DATABASE) }
+    let name = gocompat.query_bytes(query, "measurement")
+    if name.is_empty() { fail failure(400, "measurement query parameter is required") }
+    if !gocompat.is_measurement_name(name) { fail failure(400, ingest.bad_measurement(ingest.Name.of(name))) }
+    let measurement = std.text.from_utf8_lossy(name)
+    if !ingest.WriteCheck.may_write(req.caller, database, measurement) {
+        std.Log.warn("RBAC denied write access", [.Int("token_id", if req.caller is .Token(identity) { identity.id } else { 0 }), .Str("database", database), .Str("measurement", measurement)])
+        fail failure(403, "access denied: no write permission for $database.$measurement")
+    }
+    Target { database, measurement }
+}
+
+/// The value of a query parameter, or `otherwise` when it is absent or empty.
+fn query_or(req: server.Request, name: str, otherwise: str) -> Vec<u8> {
+    let v = gocompat.query_bytes(req.raw_query(), name)
+    if v.is_empty() { std.bytes.of_str(otherwise) } else { v }
+}
+
+fn too_large(max: u64) -> Failure { failure(413, "file exceeds maximum import size of $max bytes (${gocompat.format_bytes(max.to_i64())})") }
+
+priv fn import(req: server.Request, options: ImportOptions) -> Done
+    needs { Turns, ingest.Buffer, ingest.Schemas, ingest.WriteCheck, std.sys.Random, std.tasks.Tasks, std.Log } fails { Failure } {
+    let started = std.sync.wait_clock_ns()
+    let t = target_of(req)?
+    let key = std.crypto.SipKey.random() catch { _ => fail failure(500, "import failed: no random numbers from the system") }
+    let body = req.body.view_of()
+    let .Some(u) = find_file(std.bytes.of_str(req.header("content-type") ?? ""), body, key) else { fail failure(400, NO_FILE) }
+    // More than the file and the form around it can have.
+    if body.len() > options.max_size + 1_048_576 { fail too_large(options.max_size) }
+    let fault: Option<Fault> = if u.to - u.from > options.max_size { .Some(.TooLarge) } else if u.cut { .Some(.Cut) } else { .None }
+    let data = body[u.from..std.num.min(u.to, u.from + options.max_size)]
+    // A delete of the database waits for the whole import.
+    ingest.Buffer.enter(t.database) catch { _ => {
+        let f = failure(503, "import rejected (database is being deleted): nothing was written; send it again in a moment")
+        f.retry_after = 1
+        fail f
+    } }
+    defer ingest.Buffer.leave(t.database)
+    let s = import_csv(req, t, data, fault, options, key)?
+    let ms = (std.sync.wait_clock_ns() - started) / 1_000_000
+    std.Log.info("CSV import completed", [
+        .Str("database", t.database), .Str("measurement", t.measurement), .Uint("rows", s.rows), .Uint("partitions", s.partitions), .Uint("duration_ms", ms),
+    ])
+    let names: Vec<str> = []
+    for c in s.columns { names.push(gocompat.json_str(c)) }
+    let what = "\"database\":${gocompat.json_str(t.database)},\"measurement\":${gocompat.json_str(t.measurement)},\"rows_imported\":${s.rows},\"partitions_created\":${s.partitions}"
+    let range = "\"time_range_min\":\"${time_text(s.first)}\",\"time_range_max\":\"${time_text(s.last)}\""
+    Done { rows: s.rows, answer: "{\"result\":{$what,$range,\"columns\":[${std.text.join(names, ",")}],\"duration_ms\":$ms},\"status\":\"ok\"}" }
+}

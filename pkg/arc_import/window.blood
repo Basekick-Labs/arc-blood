@@ -1,0 +1,177 @@
+/// Holds what an import has read, and gives it back by hour: a file whose rows are in no order then makes
+/// about one Parquet file for each hour of a window, not one for each hour of every chunk.
+namespace arc_import
+
+/// Rows times columns of one write.
+const WRITE_CELLS: u64 = 1_000_000
+
+struct Window {
+    /// What the window may hold, in bytes.
+    budget: u64
+    bytes: u64
+    groups: Vec<Group>
+}
+
+struct Group {
+    measurement: str
+    batches: Vec<ingest.Batch>
+}
+
+fn Window.new(budget: u64) -> Window { Window { budget, bytes: 0, groups: [] } }
+
+/// True when the window is full: see [[Window.take]].
+fn Window.add(mut w: Window, measurement: str, move b: ingest.Batch) -> bool {
+    if b.rows() > 0 {
+        w.bytes += batch_bytes(b)
+        let at: Option<u64> = .None
+        for i in 0..w.groups.len() { if w.groups[i].measurement == measurement { at = .Some(i) } }
+        if at is .Some(i) { w.groups[i].batches.push(move b) } else { w.groups.push(Group { measurement: measurement.clone(), batches: [move b] }) }
+    }
+    w.bytes >= w.budget
+}
+
+/// All that the window holds, in the order in which the measurements came.
+fn Window.take(mut w: Window) -> Vec<Group> {
+    w.bytes = 0
+    std.mem.take(mut w.groups)
+}
+
+/// About what the batch takes in memory.
+priv fn batch_bytes(b: ingest.Batch) -> u64 {
+    let total = b.rows() * 8
+    for c in b.columns {
+        total += match c.values {
+            .Boolean(v) => v.len(),
+            .String(v) => {
+                let n: u64 = 0
+                for x in v { n += 24 + x.len() }
+                n
+            }
+            .Binary(v) => {
+                let n: u64 = 0
+                for x in v { n += 24 + x.len() }
+                n
+            }
+            _ => b.rows() * 8,
+        }
+        if c.valid is .Some(v) { total += v.len() }
+    }
+    total
+}
+
+@derive(Copy)
+priv struct Place { hour: i64, batch: u64, row: u64 }
+
+priv struct Shape { name: str, tag: bool, kind: ingest.Kind }
+
+/// The rows of one measurement hour by hour, in batches of at most [[WRITE_CELLS]] cells. All have all
+/// columns, with NULL where a row had none.
+struct Hours {
+    batches: Vec<ingest.Batch>
+    columns: Vec<Shape>
+    places: Vec<Place>
+    at: u64
+}
+
+/// `Err` is the text of the refusal when a column has two types.
+fn Hours.of(move batches: Vec<ingest.Batch>) -> Result<Hours, str> {
+    let columns: Vec<Shape> = []
+    let places: Vec<Place> = []
+    for i in 0..batches.len() {
+        let time = batches[i].time.view_of()
+        for r in 0..time.len() { places.push(Place { hour: ingest.hour_of(time[r]), batch: i, row: r }) }
+        let merged: Vec<Shape> = Vec.with_capacity(columns.len())
+        let k: u64 = 0
+        // Both lists are in the order of the names.
+        for c in batches[i].columns {
+            while k < columns.len() && std.bytes.cmp(columns[k].name, c.name) is .Less {
+                merged.push(columns[k].clone())
+                k += 1
+            }
+            let s = Shape { name: c.name.clone(), tag: c.tag, kind: c.kind() }
+            if k < columns.len() && columns[k].name == c.name {
+                if columns[k].kind.label() != s.kind.label() {
+                    return .Err("column ${gocompat.quote(std.bytes.of_str(c.name))} is ${columns[k].kind.label()} in one part of the import and ${s.kind.label()} in another")
+                }
+                s.tag = s.tag || columns[k].tag
+                k += 1
+            }
+            merged.push(move s)
+        }
+        while k < columns.len() {
+            merged.push(columns[k].clone())
+            k += 1
+        }
+        columns = move merged
+    }
+    places.sort_by { a, b => if a.hour != b.hour { std.Ord.cmp(a.hour, b.hour) } else if a.batch != b.batch { std.Ord.cmp(a.batch, b.batch) } else { std.Ord.cmp(a.row, b.row) } }
+    .Ok(Hours { batches: move batches, columns: move columns, places: move places, at: 0 })
+}
+
+fn Hours.next(mut h: Hours) -> Option<ingest.Batch> {
+    if h.at >= h.places.len() { return .None }
+    let from = h.at
+    let most = std.num.max(1, WRITE_CELLS / std.num.max(1, h.columns.len() + 1))
+    let to = from
+    while to < h.places.len() && to - from < most && h.places[to].hour == h.places[from].hour { to += 1 }
+    h.at = to
+    let places = h.places.view_of()[from..to]
+    let time: Vec<i64> = Vec.with_capacity(places.len())
+    for p in places { time.push(h.batches[p.batch].time[p.row]) }
+    // Where each batch has the column: they differ in columns, and all are in the order of the names.
+    let next: Vec<u64> = []
+    for _ in 0..h.batches.len() { next.push(0) }
+    let columns: Vec<ingest.Column> = Vec.with_capacity(h.columns.len())
+    for s in h.columns {
+        let found: Vec<Option<u64>> = Vec.with_capacity(h.batches.len())
+        for b in 0..h.batches.len() {
+            let k = next[b]
+            if k < h.batches[b].columns.len() && h.batches[b].columns[k].name == s.name {
+                found.push(.Some(k))
+                next[b] = k + 1
+            } else {
+                found.push(.None)
+            }
+        }
+        columns.push(gather(h.batches, places, found, s))
+    }
+    .Some(ingest.Batch { time: move time, columns: move columns })
+}
+
+priv fn gather(batches: [ingest.Batch], places: [Place], found: [Option<u64>], s: Shape) -> ingest.Column {
+    let ints: Vec<i64> = []
+    let floats: Vec<f64> = []
+    let texts: Vec<str> = []
+    let bools: Vec<bool> = []
+    let blobs: Vec<Vec<u8>> = []
+    let valid: Vec<bool> = Vec.with_capacity(places.len())
+    let whole = true
+    for p in places {
+        let has = false
+        if found[p.batch] is .Some(k) {
+            let c = batches[p.batch].columns.view_of()[k..k + 1]
+            has = if c[0].valid is .Some(v) { v[p.row] } else { true }
+            if has {
+                match c[0].values {
+                    .Int64(v) => ints.push(v[p.row]),
+                    .Double(v) => floats.push(v[p.row]),
+                    .Boolean(v) => bools.push(v[p.row]),
+                    .String(v) => texts.push(v[p.row].clone()),
+                    .Binary(v) => blobs.push(v[p.row].clone()),
+                    _ => has = false,
+                }
+            }
+        }
+        if !has {
+            whole = false
+            match s.kind { .Int => ints.push(0), .Float => floats.push(0.0), .Bool => bools.push(false), .Str => texts.push(""), .Binary => blobs.push([]) }
+        }
+        valid.push(has)
+    }
+    ingest.Column {
+        name: s.name.clone(),
+        tag: s.tag,
+        values: match s.kind { .Int => .Int64(move ints), .Float => .Double(move floats), .Bool => .Boolean(move bools), .Str => .String(move texts), .Binary => .Binary(move blobs) },
+        valid: if whole { .None } else { .Some(move valid) },
+    }
+}
