@@ -1315,12 +1315,13 @@ EXCEPTIONS = {"exception": ({"case", "step", "go", "blood", "spec", "reason"}, (
 
 def load_exceptions(cases):
     """exceptions.toml: the only place where an engine may word an error unlike Go Arc, or
-    write a metadata entry into a file that Go Arc does not write."""
+    write a metadata entry into a file that the recording does not have."""
     path = HERE / "exceptions.toml"
     doc = tomllib.loads(path.read_text()) if path.exists() else {}
     if set(doc) - set(EXCEPTIONS):
         sys.exit(f"exceptions.toml: unknown tables {sorted(set(doc) - set(EXCEPTIONS))}")
     names, out = {c["name"] for c in cases}, []
+    read_by_go = {c["name"] for c in cases if c.get("cross") and "half" not in c}
     for kind, n, e in ((k, n, e) for k in EXCEPTIONS for n, e in enumerate(doc.get(k, []))):
         where = f"exceptions.toml {kind} #{n + 1}"
         keys, quoted = EXCEPTIONS[kind]
@@ -1330,6 +1331,8 @@ def load_exceptions(cases):
             sys.exit(f"{where}: needs {', '.join(sorted(keys))}")
         if e["case"] not in names:
             sys.exit(f"{where}: no case {e['case']}")
+        if "go_reads" in e and e["case"] not in read_by_go:
+            sys.exit(f"{where}: Go Arc does not read what {e['case']} left")
         spec = (HERE.parent / e["spec"]).resolve()
         if spec.parent != HERE.parent / "docs/spec" or spec.name == "conformance.md" or not spec.is_file():
             sys.exit(f"{where}: spec must be the owning unit's file in docs/spec")
@@ -1612,6 +1615,8 @@ def check_case(case, args, root, tmp):
     if case.get("cross"):
         x = want["cross"]
         runs = [("reads Go's data: ", args.bin, data, x["steps"], want["recorded_at"], mine, mine)]
+        if kept and not kept.is_dir() and not r["problems"]:
+            diffs.append("Go reads its data: nothing was kept for it")
         if kept and kept.is_dir():
             runs.append(("Go reads its data: ", args.go, kept, mask_stored(x["steps"], want["recorded_at"], case["cross"]), None, (), listed))
         for i, (label, binary, src, steps, recorded, allowed, files) in enumerate(runs):
