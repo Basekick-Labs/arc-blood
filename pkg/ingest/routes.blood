@@ -44,11 +44,35 @@ priv fn new_counters() -> std.sync.Shared<std.sync.Mutex<Counters>> { std.sync.S
 
 priv fn end_counters(move c: std.sync.Shared<std.sync.Mutex<Counters>>) { std.sync.Shared.release_mutex(move c) }
 
-/// How long the flush route waits; Go's bound for a flush barrier.
-const FLUSH_WAIT_NS: u64 = 30_000_000_000
+/// The flush route waits for its flushes as long as its client does; each file has its own limit.
+const FLUSH_WAIT_NS: u64 = 86_400_000_000_000
+/// How often it looks whether anyone still waits. A stopping server must not wait for it: the
+/// process would end by force, without storing what is buffered.
+const CANCEL_POLL_NS: u64 = 50_000_000
+
+/// Stores what is buffered. It gives up when the request is cancelled; the flushes go on.
+priv fn flush_for(req: server.Request) needs { Buffer, std.tasks.Tasks } fails { FlushError } {
+    let done: std.sync.Channel<()> = std.sync.Channel.new(1)
+    let r = scope {
+        let work = fork {
+            let r = try Buffer.flush_all(.All, FLUSH_WAIT_NS)
+            let _ = done.try_send(())
+            r
+        }
+        while done.recv_timeout(CANCEL_POLL_NS) is .Err {
+            if req.cancel.reason().is_some() {
+                std.tasks.scope_token().cancel()
+                break
+            }
+        }
+        work.join_ok()
+    }
+    std.sync.Channel.release(move done)
+    r?
+}
 
 /// `max_payload` is `server.max_payload_size` in bytes.
-pub layer LineProtocol.Live(max_payload: u64): LineProtocol needs { Buffer, WriteCheck, std.sys.Clock, std.sys.Random, std.Log } {
+pub layer LineProtocol.Live(max_payload: u64): LineProtocol needs { Buffer, WriteCheck, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
     let counters: std.sync.Shared<std.sync.Mutex<Counters>> = new_counters()
     defer end_counters(move counters)
 
@@ -65,7 +89,7 @@ pub layer LineProtocol.Live(max_payload: u64): LineProtocol needs { Buffer, Writ
                 }
                 if r.status == 204 { server.Response.empty(204) } else { server.Response.json(r.status, r.body) }
             }
-            FLUSH => match move (try Buffer.flush_all(.All, FLUSH_WAIT_NS)) {
+            FLUSH => match move (try flush_for(req)) {
                 .Ok(_) => server.Response.json(200, r#"{"message":"All buffers flushed","status":"success"}"#),
                 .Err(e) => server.Response.json(500, error_json("Flush failed: ${e.message}")),
             },
@@ -103,7 +127,7 @@ priv fn write_request(req: server.Request, cap: u64) -> Answer needs { Buffer, W
     let wait = req.header("x-arc-wait") ?? ""
     if !wait.is_empty() {
         if !native { return refuse(400, WAIT_ELSEWHERE) }
-        return if wait == "visible" { refuse(403, WAIT_OFF) } else { refuse(400, WAIT_VALUE) }
+        return if std.text.ascii_lower_str(wait.trim()) == "visible" { refuse(403, WAIT_OFF) } else { refuse(400, WAIT_VALUE) }
     }
     let query = req.raw_query()
     let database = req.header("x-arc-database") ?? ""
@@ -122,7 +146,17 @@ priv fn write_request(req: server.Request, cap: u64) -> Answer needs { Buffer, W
     let packed = raw.len() >= 4 && (raw[0] == 0x1f && raw[1] == 0x8b || raw[0] == 0x28 && raw[1] == 0xb5 && raw[2] == 0x2f && raw[3] == 0xfd)
     let decoded = match move (try decode_body(raw, cap)) {
         .Ok(d) => d,
-        .Err(e) => { let a = refuse(if e.too_large { 413 } else { 400 }, e.message); a.bytes = raw.len(); return a },
+        .Err(e) => {
+            let codec = if !packed { "" } else if raw[0] == 0x1f { "gzip" } else { "zstd" }
+            let a = refuse(if e.too_large { 413 } else { 400 }, e.message)
+            if e.too_large {
+                std.Log.warn("Write body over its size limit refused", [.Str("error", e.message), .Str("codec", codec)])
+            } else {
+                std.Log.error("Failed to accept request body", [.Str("error", e.message), .Str("codec", codec)])
+            }
+            a.bytes = raw.len()
+            return a
+        },
     }
     let a = match move decoded {
         .Some(body) => write_body(req.caller, database, precision, body),
@@ -194,7 +228,7 @@ priv fn write_body(caller: server.Caller, database: str, precision: Precision, b
 priv fn write_built(caller: server.Caller, database: str, move built: Vec<Built>, move drops: Vec<Drop>) -> Answer needs { Buffer, WriteCheck, std.Log } {
     for m in built {
         if !WriteCheck.may_write(caller, database, m.measurement.text) {
-            std.Log.warn("RBAC denied write access", [.Str("database", database), .Str("measurement", m.measurement.text)])
+            std.Log.warn("RBAC denied write access", [.Int("token_id", match caller { .Token { identity } => identity.id, _ => 0 }), .Str("database", database), .Str("measurement", m.measurement.text)])
             return refuse(403, "access denied: no write permission for $database.${m.measurement.text}")
         }
     }

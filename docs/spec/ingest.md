@@ -18,7 +18,7 @@ Route ids 300-399. This unit also owns the typed batch, buffer and Parquet write
 - An empty `db`, `bucket` or `precision` counts as absent. `rp` and `org` are ignored. Paths ignore case and a trailing slash. **[run]**
 - `precision` is `ns` (default), `us`, `ms` or `s`.
 - Success is `204` with an empty body. It means buffered, not yet in Parquet. **[run]**
-- `flush`: `200 {"message":"All buffers flushed","status":"success"}`; failure `500 {"error":"Flush failed: ..."}`.
+- `flush`: `200 {"message":"All buffers flushed","status":"success"}`; failure `500 {"error":"Flush failed: ..."}`. It also waits for flushes that were already running, which Go does not. **[diff]** When the client goes away or the server stops, it gives up and the flushes go on.
 - `health`: `200 {"service":"line_protocol_writer","status":"healthy"}`.
 - `stats`: `200 {"stats":{"total_bytes":0,"total_bytes_gzipped":0,"total_errors":0,"total_records":0,"total_requests":0},"status":"success"}`. `total_bytes` counts raw bodies; `total_bytes_gzipped` the raw size of gzip and zstd bodies. A partial write counts as an error. **[run]**
 - JSON objects have keys in alphabetical order, and `<`, `>`, `&`, U+2028 and U+2029 escaped (`\u003c`), as Go's `encoding/json` does. **[run]**
@@ -156,7 +156,7 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 | `decimal_columns`, `default_decimal_columns` | none | 9 |
 | `import_write_concurrency`, `import_queue_timeout_ms`, `max_import_size` | 0, 30000, 500MB | import unit |
 
-`buffer_options` reads them. `write_page_index`, `max_buffered_bytes` and `max_write_bytes_in_flight` only log a warning when they are on. The server does not start with decimal columns: their values would be stored as floats for good. **[diff]**
+`buffer_options` reads them. `write_page_index`, `max_buffered_bytes` and `max_write_bytes_in_flight` only log a warning when they are on, and `write_statistics` when it is off. The server does not start with decimal columns: their values would be stored as floats for good. **[diff]**
 
 ## 7. Refusals (R:690-745, `internal/ingest/refusal.go`; read)
 
@@ -195,7 +195,7 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 
 ## 10. Blood gaps
 
-1. `parquet` writes page v1 only: `ingest.data_page_version` cannot be honoured. Accept both values and log that v1 is written.
+1. `parquet` writes page v1 only: `ingest.data_page_version` cannot be honoured. Both values are accepted and v1 is written.
 2. `parquet` has no page index: refuse or log `ingest.write_page_index=true`. Go leaves it off by default.
 3. `parquet` turns statistics on or off for the whole file, not per column: `write_statistics=false` cannot keep `time`'s min/max. Keep all statistics and log it, since they only help readers.
 4. The writer takes owned column vectors, so a flush of more than one row group moves its values into new vectors. No blocker.
