@@ -153,7 +153,7 @@ Optional keys after `files_processed`, omitted when empty: `failed_files`, `unre
 - Over the threshold without `confirm`: 400 `Delete would affect %d rows (threshold: %d). Set confirm=true to proceed.` Only a dry run can reach it, because of check 5.
 - Dry run: 200, `deleted_count` is what would go, `rewritten_files` 0. [run]
 - Some files failed: 207, `success:false`, `error` `%d of %d files failed to process`, `failed_files`.
-- A column no file has: matches nothing, 200. [run] DuckDB type, function and syntax errors: 500 `Failed to find affected files: could not count the rows of <key>: <DuckDB text>`. [run]
+- A column no file has: matches nothing, 200, and so does a clause that DuckDB cannot apply to the types, such as `host + 1 = 2` with a text. [run] Unknown functions, syntax errors and values that cannot be converted, such as `v = 'text'`: 500 `Failed to find affected files: could not count the rows of <key>: <DuckDB text>`. [run]
 - **Quirk:** `where: "WHERE 1=1"` with `confirm` passes the full-table check and then fails 500 with a parser error. [run]
 
 ### 4.3 WHERE rules (`checkWhereClause`, 1092), first hit wins
@@ -196,19 +196,23 @@ A file too wide for the shared memory limit goes to a private one-thread DuckDB 
 **Differences** of the port (`pkg/lifecycle/delete_request.blood`, `delete_scan.blood`):
 
 - Only the dry run exists. A delete with `confirm` passes the same checks and is then a 501. Nothing is deleted.
-- A clause with a bare time word (`current_date` and so on) is a 501, because the port cannot tell yet whether it is a column.
-- It does not leave out files by the time in their path (`delete.time_pruning`). With `delete.time_pruning = false` both answer the same. With `true`, the default, the port reads files that Go skips, so that:
+- A delete concerns exactly the rows that a query with the same condition returns. So the port plans the condition as a query of the measurement (`query.over_files`) and runs one statement over the whole table: with the schema anchor, each column with the type it has in the table, NULL where a file lacks it, the measurement's name as a qualifier, and a bare time word (`current_date` and so on) as a column if the table has one.
+  - One exception: files that an earlier delete replaced are left out here, and queries still read them until they are gone.
+  - A clause that fits single files but not the table is a 400. One that fits neither matches nothing, as in 4.2.
+  - A measurement whose name no query can use, such as `café` or `a..b`, is a 400. A clause that a query could not have (one with `read_parquet` in it, also in a text), or that reads another measurement, a file or a setting, is a 400. Functions such as `range(3)` and lists of values are fine.
+  - A table with a real column named `filename` or `file_row_number` is a 400: DuckDB uses these names to say where a row is. So is a clause with `file_index`, unless the table has such a column: the number of a file is another one in each statement.
+  - A file whose name starts with a dot, or which no key can address, stops the delete when it ends with `.parquet`: queries read it. Go leaves it out.
+  - A file named `.PARQUET` in capitals is left out, because queries do not read it. Go deletes from it.
+- It does not leave out files by the time in their path (`delete.time_pruning`). With `true`, the default, the port reads files that Go skips, so that:
   - a broken file outside the time range stops the delete here, and not in Go;
   - a row in the range counts although its file is in the directory of another time;
   - a column that only skipped files have still counts as known, so `extra IS NULL AND time < ...` matches here, and nothing in Go.
-
-  This stays: a delete concerns exactly the rows that match its condition.
-- A data file or a directory whose name is not UTF-8 stops the delete, with its own text. Go lists the file and then fails to count it.
+- A directory whose name is not UTF-8 stops the delete.
 - A running count ends at once when the client leaves, but at a stop of the server only when the time for running requests is over.
 - Letters outside of ASCII next to a keyword: Go refuses `xſet = 1`, because its patterns read `ſ` as `s`, and the port refuses `set` followed by the Kelvin sign. DuckDB reads each as one ordinary name.
 - Replaced files are left out of the count, but not removed at the start.
+- The count leaves out the files that a query leaves out: those of a compaction that is not over, and those about to be removed. When a query of the measurement would be refused because nobody can tell which files count, a dry run is a 503 with the same reason.
 - A clause with a NUL byte is refused: DuckDB would read only the part before it. A clause with `?` or `$1` is a 500 with another text than Go's.
-- The count stops when the client leaves or the server stops.
 
 ## 5. Retention (`internal/api/retention.go`)
 
