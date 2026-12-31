@@ -50,6 +50,8 @@ mkdir -p target && blood build arc.main -o target/arc
 ./target/arc
 ```
 
+If you copy the server to another place, copy `target/httpfs.duckdb_extension` into the same directory. The server needs it only to query data on S3.
+
 Then, in another terminal:
 
 ```sh
