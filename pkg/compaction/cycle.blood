@@ -1,0 +1,419 @@
+/// One compaction cycle: finds the partitions that are due, and runs their jobs.
+namespace compaction
+
+/// How long a partition waits for its hold. Whoever has it can need minutes, and the next cycle comes.
+priv const PARTITION_HOLD: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+/// How often a wait looks at the clock and at `Cycles.halted`.
+priv const LOOK_AT_END: std.time.Duration = std.time.Duration { ns: 50_000_000 }
+/// Settled days that one tier of a cycle takes, so that many of them do not use up its time.
+priv const SETTLED_PER_CYCLE: u64 = 500
+priv const SETTLED_COLLECTED: u64 = 10 * SETTLED_PER_CYCLE
+
+/// What does not change from cycle to cycle.
+pub struct CycleSettings {
+    /// Of the tiers that are turned on, in the order in which they run.
+    pub rules: Vec<Rules>,
+    /// Jobs at the same time, each of another partition. Zero counts as 1.
+    pub max_concurrent: u64 = 2,
+    pub max_files_per_batch: i64 = 30,
+    /// All of a cycle. Zero or less ends it at once.
+    pub timeout: std.time.Duration,
+    /// Databases that a cycle over all databases leaves out.
+    pub excluded: Vec<str> = [],
+    pub sort_keys: Map<str, Vec<str>> = Map.new(),
+    /// For the measurements that `sort_keys` does not name.
+    pub default_sort_keys: Vec<str> = [],
+    /// The directory of the storage.
+    pub root: str,
+    pub temp_dir: str,
+    pub memory_limit: str = "",
+    pub threads: u64 = 0,
+    /// Refuse files with rows of another hour or day.
+    pub check_window: bool = true,
+}
+
+/// Runs one job. The caller has the hold on its files.
+pub shareable service Attempts {
+    fn run(job: ChildJob, limit: std.time.Duration) -> ChildReport;
+}
+
+/// In a child process. `program` is this binary. `Cycles.halt(.Kill)` kills it.
+pub layer Attempts.Child(program: str): Attempts
+    needs { Cycles, storage.Storage, storage.NameTime, OpenJobs, Readers, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    fn run(job: ChildJob, limit: std.time.Duration) -> ChildReport { run_in_child(program, job, limit, || -> bool { Cycles.halted() == .Kill }) }
+}
+
+/// Why the jobs of a cycle are killed. The first reason counts.
+@derive(Copy, Eq, Show)
+priv enum Over { TimedOut, Cancelled }
+
+priv struct RunState {
+    over: Option<Over> = .None,
+    /// Work was left out because the server ends.
+    skipped: bool = false,
+}
+
+/// What all tasks of a cycle share.
+priv struct Run {
+    id: u64,
+    deadline: u64,
+    state: std.sync.Shared<std.sync.Mutex<RunState>>,
+}
+
+/// Whether the jobs of the cycle are to be killed, and nothing else is begun.
+priv fn over(r: Run) -> Option<Over> needs { Cycles, std.sys.Clock } {
+    let late = std.sys.Clock.now() >= r.deadline
+    let killed = Cycles.halted() == .Kill || std.tasks.scope_cancelled()
+    r.state.with_mutex { mut s =>
+        if s.over is .None { s.over = if killed { .Some(.Cancelled) } else if late { .Some(.TimedOut) } else { .None } }
+        s.over
+    }
+}
+
+/// Whether the cycle may begin something. Ask only when there is something to begin: a no while the
+/// server ends makes the cycle `stopped`.
+priv fn may_go_on(r: Run) -> bool needs { Cycles, std.sys.Clock } {
+    if over(r) is .Some(_) { return false }
+    if Cycles.halted() == .No { return true }
+    r.state.with_mutex { mut s => s.skipped = true }
+    false
+}
+
+/// A partition that looked due without a hold.
+priv struct Due { database: str, measurement: str, partition: str, rules: Rules, settled: bool, batches: u64 }
+
+/// Runs the cycle of `claim` to its end and records it. It returns when no job of it runs any more.
+///
+/// It never has a hold for longer than one partition needs, and never two in one task. So it must not
+/// be called with a hold.
+pub fn run_cycle(move claim: Claim, settings: CycleSettings)
+    needs { Cycles, Attempts, storage.Storage, storage.NameTime, FileLocks, OpenJobs, Readers, std.Log, std.sys.Clock, std.tasks.Tasks }
+{
+    let id = claim.id()
+    let scope_of = (Cycles.cycle(id).0 ?? Cycle { id, scope: CycleScope { source: .Api }, started_at: std.time.Timestamp { ns: 0 } }).scope
+    let limit: u64 = if settings.timeout.ns > 0 { settings.timeout.ns.to_u64() } else { 0 }
+    let r = Run { id, deadline: std.sys.Clock.now().saturating_add(limit), state: std.sync.Shared.new_mutex(RunState {}) }
+    let why = match try run_tiers(r, settings, scope_of) { .Ok(_) => "", .Err(e) => e.why }
+    // Also when the time ran out during the last job.
+    let ended = over(r)
+    let skipped = r.state.with_mutex { mut s => s.skipped }
+    let Run { state, .. } = move r
+    std.sync.Shared.release_mutex(move state)
+    let c = Cycles.cycle(id).0
+    let bad = match c { .Some(c) => c.failed + c.discovery_errors, .None => 0 }
+    let counted = match c { .Some(c) => "compaction cycle: ${c.failed} batch failures, ${c.discovery_errors} discovery failures", .None => "" }
+    let status: CycleStatus = match ended {
+        .Some(.TimedOut) => .TimedOut,
+        .Some(.Cancelled) => .Cancelled,
+        .None => if !why.is_empty() { .Failed } else if skipped { .Stopped } else if bad > 0 { .Failed } else { .Completed },
+    }
+    let error = if !why.is_empty() { why } else {
+        match status {
+            .TimedOut => "context deadline exceeded",
+            .Cancelled => "context canceled",
+            .Stopped => "compaction is stopping: the server is shutting down",
+            .Failed => counted,
+            _ => "",
+        }
+    }
+    Cycles.finish(move claim, status, error)
+    log_end(id, error)
+}
+
+priv fn log_end(id: u64, error: str) needs { Cycles, std.Log } {
+    let .Some(c) = Cycles.cycle(id).0 else { return }
+    let fields: Vec<std.log.Field> = [
+        .Uint("cycle_id", id), .Str("status", c.status.name()), .Uint("discovered_batches", c.discovered), .Uint("started_batches", c.started),
+        .Uint("succeeded_batches", c.succeeded), .Uint("failed_batches", c.failed), .Uint("interrupted_batches", c.interrupted),
+        .Uint("unstarted_batches", c.unstarted()), .Uint("discovery_errors", c.discovery_errors), .Uint("skipped_too_wide", c.skipped_too_wide),
+    ]
+    if error.is_empty() { std.Log.info("Compaction cycle finished", fields); return }
+    fields.push(.Str("error", error))
+    std.Log.warn("Compaction cycle finished", fields)
+}
+
+/// The whole cycle cannot go on.
+priv struct CannotGoOn { why: str }
+
+priv fn run_tiers(r: Run, settings: CycleSettings, wanted: CycleScope)
+    needs { Cycles, Attempts, storage.Storage, storage.NameTime, FileLocks, OpenJobs, Readers, std.Log, std.sys.Clock, std.tasks.Tasks } fails { CannotGoOn }
+{
+    let tiers = settings.rules.filter { t => wanted.tiers.contains(t.tier.name()) }
+    if wanted.tiers.is_empty() || !may_go_on(r) { return }
+    std.Log.info("Starting compaction cycle", [.Uint("cycle_id", r.id), .Str("tiers", std.text.join(wanted.tiers, ","))])
+    // Before that nobody knows which files an earlier server left.
+    if (try OpenJobs.hidden("")) is .Err(e) { fail CannotGoOn { why: "stored files cannot be compacted yet: ${e.reason}" } }
+    let databases = match wanted.databases {
+        .Some(d) => d.clone(),
+        .None => {
+            let found = storage.Storage.list_level(.Hot, "") catch { storage.Error { text, .. } => fail CannotGoOn { why: text } }
+            found.dirs.filter { d => is_database_dir(d) && !settings.excluded.contains(d) }
+        },
+    }
+    end_open_jobs(r, databases, wanted)
+    let tables: Vec<(str, str)> = []
+    for d in databases {
+        if !may_go_on(r) { return }
+        if !wanted.measurement.is_empty() { tables.push((d.clone(), wanted.measurement.clone())); continue }
+        match try storage.Storage.list_level(.Hot, "$d/") {
+            .Ok(found) => for m in found.dirs { tables.push((d.clone(), m.clone())) },
+            .Err(e) => {
+                Cycles.count(r.id, .DiscoveryError, 1)
+                std.Log.error("Failed to list measurements", [.Str("database", d), .Str("error", e.text)])
+            },
+        }
+    }
+    for rules in tiers {
+        if !may_go_on(r) { return }
+        run_tier(r, settings, rules, tables)
+    }
+}
+
+/// Ends the jobs that an earlier server or a killed one left, as [[run_background]] does. A job whose
+/// files are in use is left to that.
+priv fn end_open_jobs(r: Run, databases: Vec<str>, wanted: CycleScope)
+    needs { Cycles, storage.Storage, FileLocks, OpenJobs, Readers, std.Log, std.sys.Clock, std.tasks.Tasks }
+{
+    let all = wanted.databases is .None
+    // Without a list also those of the databases that are left out: only new jobs are not begun there.
+    let prefixes: Vec<str> = if all { [""] } else { databases.map { d => "$d/" } }
+    if !wanted.measurement.is_empty() { prefixes = databases.map { d => "$d/${wanted.measurement}/" } }
+    let failed = false
+    for p in prefixes {
+        let jobs = OpenJobs.unsettled(p)
+        let moment = Readers.moment()
+        for j in jobs {
+            if !may_go_on(r) { return }
+            match end_job(j, j.since ?? moment, std.time.millis(100)) {
+                .Over(.Some(done)) => if done.outcome.counts() && !done.replaces { Cycles.recovered(1) },
+                .Kept(kept) => {
+                    log_recovered(kept)
+                    failed = true
+                },
+                .Over(.None) | .InUse | .Later => {},
+            }
+        }
+    }
+    if failed || all && OpenJobs.unread() > 0 { Cycles.count(r.id, .DiscoveryError, 1) }
+}
+
+/// The files of one tier. It returns when its last job is over: the next tier takes what this one made.
+priv fn run_tier(r: Run, settings: CycleSettings, rules: Rules, tables: Vec<(str, str)>)
+    needs { Cycles, Attempts, storage.Storage, storage.NameTime, FileLocks, OpenJobs, Readers, std.Log, std.sys.Clock, std.tasks.Tasks }
+{
+    // No server of this version writes such notes, so once is enough.
+    let retired = read_retired() catch { storage.Error { text, .. } => {
+        Cycles.count(r.id, .DiscoveryError, 1)
+        std.Log.error("Files are not compacted while the notes of an earlier DELETE cannot be read", [.Str("tier", rules.tier.name()), .Str("error", text)])
+        return
+    } }
+    let workers = std.num.max(settings.max_concurrent, 1)
+    let work: std.sync.Channel<Due> = std.sync.Channel.new(0)
+    defer work.release()
+    let free = std.sync.Semaphore.new(workers)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..workers {
+            tasks.push_linear(fork {
+                while (try work.recv()) is .Ok(due) {
+                    run_partition(r, settings, due, retired)
+                    free.release(1)
+                }
+            })
+        }
+        dispatch(r, settings, rules, tables, retired, work, free)
+        work.close()
+        Vec.drain_with(move tasks) { move t => t.join_ok() }
+    }
+}
+
+priv fn dispatch(r: Run, settings: CycleSettings, rules: Rules, tables: Vec<(str, str)>, retired: Set<str>, work: view std.sync.Channel<Due>, free: view std.sync.Semaphore)
+    needs { Cycles, storage.Storage, OpenJobs, std.Log, std.sys.Clock }
+{
+    let settled: Vec<Due> = []
+    let left = false
+    for (database, measurement) in tables {
+        if !may_go_on(r) { return }
+        for c in due_under("$database/$measurement/", database, measurement, rules, retired, r) ?? [] {
+            let due = Due { database: database.clone(), measurement: measurement.clone(), partition: c.partition.clone(), rules, settled: c.settled, batches: c.batches(settings.max_files_per_batch).len() }
+            if !due.settled { if !hand_over(r, due, work, free) { return } ; continue }
+            if settled.len() < SETTLED_COLLECTED { settled.push(due) } else { left = true }
+        }
+    }
+    for i: u64 in 0..std.num.min(settled.len(), SETTLED_PER_CYCLE) { if !hand_over(r, settled[i].clone(), work, free) { return } }
+    if left || settled.len() > SETTLED_PER_CYCLE {
+        std.Log.info("More settled days than one cycle takes; the rest compact in later cycles", [.Str("tier", rules.tier.name()), .Uint("limit", SETTLED_PER_CYCLE)])
+    }
+}
+
+/// Waits for a worker. False ends the tier.
+priv fn hand_over(r: Run, due: Due, work: view std.sync.Channel<Due>, free: view std.sync.Semaphore) -> bool needs { Cycles, std.sys.Clock } {
+    Cycles.count(r.id, .Discovered, due.batches)
+    while !free.acquire_timeout(1, LOOK_AT_END) { if !may_go_on(r) { return false } }
+    if !may_go_on(r) { free.release(1); return false }
+    work.send(due.clone())
+    true
+}
+
+/// The candidates among the files under `prefix`. `.None` when they cannot be known; that is counted.
+priv fn due_under(prefix: str, database: str, measurement: str, rules: Rules, retired: Set<str>, r: Run) -> Option<Vec<Candidate>>
+    needs { Cycles, storage.Storage, OpenJobs, std.Log, std.sys.Clock }
+{
+    let files = free_files(prefix, retired) catch {
+        storage.Error { text, .. } => {
+            Cycles.count(r.id, .DiscoveryError, 1)
+            std.Log.error("Failed to find candidates", [.Str("database", database), .Str("measurement", measurement), .Str("tier", rules.tier.name()), .Str("error", text)])
+            return .None
+        },
+        Busy { .. } => return .None,
+    }
+    .Some(find_candidates(rules, database, measurement, files, std.sys.Clock.wall()))
+}
+
+/// The files that a job may take: no unfinished job, no DELETE and no retention has them.
+priv fn free_files(prefix: str, retired: Set<str>) -> Vec<str> needs { storage.Storage, OpenJobs } fails { storage.Error, Busy } {
+    let keys = storage.Storage.list_keys(.Hot, prefix)?
+    let taken: Set<str> = Set.new()
+    for k in unfinished_files(prefix)? { taken.insert(k.clone()) }
+    for k in OpenJobs.hidden(prefix)? { taken.insert(k.clone()) }
+    without_rewritten(keys, retired).filter { k => !taken.contains(k) }
+}
+
+/// Leaves out every file that a DELETE of an earlier server may have replaced: both it and the new one,
+/// when both are there. Together in one output, their rows would be there twice for good.
+priv fn without_rewritten(keys: Vec<str>, retired: Set<str>) -> Vec<str> {
+    let families: Map<str, u64> = Map.new()
+    for k in keys {
+        let f = storage.strip_rewrite_suffix(k)
+        families.insert(f.clone(), (families.get_cloned(f) ?? 0) + 1)
+    }
+    keys.filter { k => (families.get_cloned(storage.strip_rewrite_suffix(k)) ?? 0) < 2 && !retired.contains(k) }
+}
+
+/// The files that notes of Go Arc name.
+priv fn read_retired() -> Set<str> needs { storage.Storage } fails { storage.Error } {
+    let out: Set<str> = Set.new()
+    for note in storage.Storage.list_keys(.Hot, "${storage.RETIRED_ROOT}/")? {
+        let .Some(body) = read_if_there(note)? else { continue }
+        if storage.parse_retired(note, body) is .Some(r) { out.insert(r.path) }
+    }
+    out
+}
+
+/// Takes the hold of the partition, looks again at what is due there, and runs its batches in order.
+priv fn run_partition(r: Run, settings: CycleSettings, due: Due, retired: Set<str>)
+    needs { Cycles, Attempts, storage.Storage, storage.NameTime, FileLocks, OpenJobs, std.Log, std.sys.Clock, std.tasks.Tasks }
+{
+    if !may_go_on(r) { return }
+    let hold = FileLocks.hold("${due.partition}/", PARTITION_HOLD) catch {
+        Busy { reason, .. } => {
+            std.Log.info("A partition waits for the next compaction cycle: its files are not free", [.Str("partition", due.partition), .Str("reason", reason)])
+            return
+        },
+        std.tasks.Cancelled {} => return,
+    }
+    defer FileLocks.release(move hold)
+    let .Some(found) = due_under("${due.partition}/", due.database, due.measurement, due.rules, retired, r) else { return }
+    let batches: Vec<Candidate> = []
+    for c in found { if c.partition == due.partition && c.settled == due.settled { batches = c.batches(settings.max_files_per_batch) } }
+    if batches.len() > due.batches { Cycles.count(r.id, .Discovered, batches.len() - due.batches) } else { Cycles.count(r.id, .NotDiscovered, due.batches - batches.len()) }
+    for b in batches {
+        if !may_go_on(r) { return }
+        run_batch(r, settings, b)
+    }
+}
+
+/// How a batch ended, all its parts together.
+priv enum BatchEnd { Succeeded, Failed(str), Interrupted, NotRun }
+
+priv fn run_batch(r: Run, settings: CycleSettings, c: Candidate) needs { Cycles, Attempts, storage.NameTime, std.Log, std.sys.Clock } {
+    Cycles.count(r.id, .Started, 1)
+    let end = BatchEnd.NotRun
+    let first = true
+    let _ = run_split(c.files) { part, depth =>
+        if !first && !may_go_on(r) {
+            end = .Interrupted
+            return ChildReport { report: JobReport { outcome: .Stopped } }
+        }
+        let report = run_attempt(r, settings, c, part, depth)
+        // The last part decides: a part that failed for good is the last one.
+        end = match judge(r, report) {
+            .Succeeded => .Succeeded,
+            .Failed(why) => .Failed(why),
+            .Interrupted(_) => .Interrupted,
+        }
+        if first && report.report.outcome is .Held { .. } { end = .NotRun }
+        first = false
+        report
+    }
+    match end {
+        .Succeeded => Cycles.count(r.id, .Succeeded, 1),
+        .Interrupted => Cycles.count(r.id, .Interrupted, 1),
+        .NotRun => Cycles.count(r.id, .NotStarted, 1),
+        .Failed(why) => {
+            Cycles.batch_failed(r.id, c.partition)
+            std.Log.error("Compaction failed", [.Str("partition", c.partition), .Str("tier", c.tier.name()), .Uint("batch", c.batch), .Uint("total_batches", c.batches), .Uint("cycle_id", r.id), .Str("error", why)])
+        },
+    }
+}
+
+priv fn run_attempt(r: Run, settings: CycleSettings, c: Candidate, files: Vec<str>, depth: u64) -> ChildReport
+    needs { Cycles, Attempts, storage.NameTime, std.Log, std.sys.Clock }
+{
+    let spec = JobSpec {
+        id: job_id(c.database, c.partition, next_stamp(), c.batch), database: c.database.clone(), measurement: c.measurement.clone(), partition: c.partition.clone(),
+        partition_time: std.time.Timestamp { ns: c.partition_secs.saturating_mul(1_000_000_000) }, tier: c.tier, files: files.clone(), batch: c.batch,
+        temp_dir: settings.temp_dir.clone(), sort_keys: settings.keys_of(c.measurement), check_window: settings.check_window,
+    }
+    let job = ChildJob { spec, root: settings.root.clone(), memory_limit: settings.memory_limit.clone(), threads: settings.threads }
+    let of: Vec<std.log.Field> = [.Str("partition", c.partition), .Str("tier", c.tier.name()), .Uint("batch", c.batch), .Uint("files", files.len()), .Uint("depth", depth)]
+    Cycles.attempt_begins()
+    let left = r.deadline.saturating_sub(std.sys.Clock.now())
+    let out = Attempts.run(job, std.time.Duration { ns: std.num.min(left, i64.MAX.to_u64()).to_i64() })
+    let j = out.report
+    for n in j.notes { std.Log.warn("A compaction job has a note: $n", of) }
+    match j.outcome {
+        .Held { file } => {
+            std.Log.info("Files wait for the next compaction cycle: an unfinished job has them", with_all(of, [.Str("file", file)]))
+            Cycles.attempt_ends(.None)
+            return out
+        },
+        .Misfiled(found) => for f in found { std.Log.warn("This file has rows of another hour or day and is not compacted", with_all(of, [.Str("file", f.file), .Bool("outside_day", f.outside_day)])) },
+        .Merged => std.Log.info("Compacted files", with_all(of, [.Str("output", j.output), .Uint("bytes_before", j.bytes_before), .Uint("bytes_after", j.bytes_after), .Uint("repeated_rows", j.repeated_rows)])),
+        _ => {},
+    }
+    let ended = judge(r, out)
+    let known = ended == .Succeeded || j.bytes_before > 0
+    Cycles.attempt_ends(.Some(Attempt {
+        cycle: r.id, depth, database: c.database.clone(), measurement: c.measurement.clone(), partition: c.partition.clone(), tier: c.tier, ended,
+        sizes: if known { .Some(Sizes { files: j.inputs.len(), bytes_before: j.bytes_before, bytes_after: j.bytes_after }) } else { .None },
+        misfiled: if j.outcome is .Misfiled(found) { found.len() } else { 0 },
+    }))
+    out
+}
+
+/// After the end of the time or a kill, whatever did not succeed was interrupted: how a killed child
+/// says it differs.
+priv fn judge(r: Run, out: ChildReport) -> AttemptEnd needs { Cycles, std.sys.Clock } {
+    let why = match out.report.outcome {
+        .Merged | .NoFiles | .NoTimeColumn | .Misfiled(_) => return .Succeeded,
+        .Failed { message, .. } => message.clone(),
+        .Held { file } => "an unfinished job has the file $file",
+        .Stopped => "the job was stopped",
+    }
+    if over(r) is .Some(_) { .Interrupted(why) } else { .Failed(why) }
+}
+
+/// `time` goes last when it is not among them.
+fn CycleSettings.keys_of(s: CycleSettings, measurement: str) -> Vec<str> {
+    let keys = s.sort_keys.get_cloned(measurement) ?? s.default_sort_keys.clone()
+    if !keys.contains("time") { keys.push("time") }
+    keys
+}
+
+priv fn with_all(fields: [std.log.Field], more: [std.log.Field]) -> Vec<std.log.Field> {
+    let out = fields.to_vec()
+    for f in more { out.push(f) }
+    out
+}

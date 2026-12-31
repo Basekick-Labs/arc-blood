@@ -1,0 +1,343 @@
+/// The right to run a compaction cycle, and what is remembered about cycles and their jobs.
+namespace compaction
+
+/// How many cycles, attempts and failed partitions of one cycle are kept.
+pub const CYCLES_KEPT: u64 = 500
+pub const ATTEMPTS_KEPT: u64 = 100
+priv const PARTITIONS_KEPT: u64 = 200
+priv const ERROR_LEN: u64 = 512
+
+@derive(Copy, Eq, Show)
+pub enum Source { Api, Scheduler }
+
+pub fn Source.name(s: Source) -> str { match s { .Api => "api", .Scheduler => "scheduler" } }
+
+/// What a cycle was asked to do, as the caller said it.
+@derive(Eq, Show)
+pub struct CycleScope {
+    pub source: Source,
+    /// `.None` is every database that is not excluded. A list ignores the exclusions.
+    pub databases: Option<Vec<str>> = .None,
+    /// Empty is every measurement.
+    pub measurement: str = "",
+    /// Names. One that no tier has does nothing.
+    pub tiers: Vec<str> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub enum CycleStatus {
+    Running,
+    Completed,
+    Failed,
+    /// `compaction.cycle_timeout` passed.
+    TimedOut,
+    /// The server ended and did not wait for the jobs any longer.
+    Cancelled,
+    /// The server ends: the running jobs were finished, and no other was begun.
+    Stopped,
+}
+
+pub fn CycleStatus.name(s: CycleStatus) -> str {
+    match s { .Running => "running", .Completed => "completed", .Failed => "failed", .TimedOut => "timed_out", .Cancelled => "cancelled", .Stopped => "stopped" }
+}
+
+/// The numbers count batches: a batch whose files are halved and tried again is still one.
+@derive(Eq, Show)
+pub struct Cycle {
+    pub id: u64,
+    pub scope: CycleScope,
+    pub status: CycleStatus = .Running,
+    pub started_at: std.time.Timestamp,
+    pub finished_at: Option<std.time.Timestamp> = .None,
+    pub discovered: u64 = 0,
+    pub started: u64 = 0,
+    pub succeeded: u64 = 0,
+    pub failed: u64 = 0,
+    pub interrupted: u64 = 0,
+    pub discovery_errors: u64 = 0,
+    /// Partitions, not batches.
+    pub skipped_too_wide: u64 = 0,
+    pub error: str = "",
+    /// How many batches failed in each partition.
+    pub failed_partitions: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    /// More partitions failed than are kept.
+    pub failed_partitions_cut: bool = false,
+}
+
+pub fn Cycle.unstarted(c: Cycle) -> u64 { c.discovered.saturating_sub(c.started) }
+
+/// One run of a job. A batch that is halved and tried again is several.
+@derive(Eq, Show)
+pub struct Attempt {
+    pub cycle: u64,
+    /// How often the batch was halved before.
+    pub depth: u64,
+    pub database: str,
+    pub measurement: str,
+    pub partition: str,
+    pub tier: Tier,
+    pub ended: AttemptEnd,
+    /// `.None` when the process of the job left no report.
+    pub sizes: Option<Sizes> = .None,
+    pub misfiled: u64 = 0,
+}
+
+@derive(Eq, Show)
+pub enum AttemptEnd { Succeeded, Failed(str), Interrupted(str) }
+
+@derive(Copy, Eq, Show)
+pub struct Sizes { pub files: u64 = 0, pub bytes_before: u64 = 0, pub bytes_after: u64 = 0 }
+
+/// Since the server started.
+@derive(Copy, Eq, Show)
+pub struct Totals {
+    pub completed: u64 = 0,
+    pub failed: u64 = 0,
+    pub interrupted: u64 = 0,
+    pub files: u64 = 0,
+    /// Below zero when the new files are larger.
+    pub bytes_saved: i64 = 0,
+    /// Unfinished jobs that a cycle settled.
+    pub recovered: u64 = 0,
+    /// Attempts that run now.
+    pub active: u64 = 0,
+}
+
+/// Everything here is from one moment.
+@derive(Eq, Show)
+pub struct CyclePage {
+    /// Newest first.
+    pub cycles: Vec<Cycle>,
+    pub kept: u64,
+    /// The oldest and newest id that is kept.
+    pub range: Option<(u64, u64)>,
+    pub running: Option<u64>,
+}
+
+@derive(Eq, Show)
+pub struct AttemptPage {
+    /// Oldest first; the newest `limit` of those that match.
+    pub attempts: Vec<Attempt>,
+    pub matched: u64,
+    pub kept: u64,
+    /// There are more than these, or there were.
+    pub more: bool,
+    /// The first attempts of this cycle may be forgotten already.
+    pub maybe_forgotten: bool,
+    pub completed: u64,
+    /// The cycle that was asked for, when it is kept.
+    pub cycle: Option<Cycle>,
+    pub range: Option<(u64, u64)>,
+}
+
+/// The right to run one cycle, and the id that it reports. Only [[Cycles.finish]] ends it, so no way
+/// out of a cycle can forget it and block all later ones.
+pub linear struct Claim { priv number: u64 }
+
+pub fn Claim.id(c: view Claim) -> u64 { c.number }
+
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    /// This cycle runs.
+    Running(u64),
+    Stopping,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tally { Discovered, Started, Succeeded, Interrupted, DiscoveryError, SkippedTooWide,
+    /// Takes back one `Started`: the batch did not run after all.
+    NotStarted,
+    /// Takes back `Discovered`: a second look found fewer.
+    NotDiscovered,
+}
+
+/// How far compaction is told to end.
+@derive(Copy, Eq, Show)
+pub enum Halt {
+    No,
+    /// Finish the jobs that run, and begin nothing.
+    Stop,
+    /// Kill the jobs too. What they leave is settled by the next start.
+    Kill,
+}
+
+/// Provide it once for the whole process. Ids begin at 1 with each start, so `boot_id` goes with them.
+pub shareable service Cycles {
+    fn boot_id() -> str;
+    /// Only one cycle runs at a time. Its record is there from this moment.
+    fn claim(scope: CycleScope) -> Claim fails { Refused };
+    fn finish(move claim: Claim, status: CycleStatus, error: str);
+    fn count(cycle: u64, what: Tally, n: u64);
+    fn batch_failed(cycle: u64, partition: str);
+    fn attempt_begins();
+    /// `.None` when the files were not free, so that nothing was tried.
+    fn attempt_ends(a: Option<Attempt>);
+    fn recovered(n: u64);
+
+    fn page(limit: u64) -> CyclePage;
+    fn cycle(id: u64) -> (Option<Cycle>, Option<(u64, u64)>);
+    /// Of one cycle, or with 0 of all.
+    fn attempts(limit: u64, cycle: u64) -> AttemptPage;
+    fn totals() -> Totals;
+
+    /// It never goes back.
+    fn halt(how: Halt);
+    fn halted() -> Halt;
+}
+
+priv struct Records { last: u64, running: bool, cycles: Vec<Cycle>, attempts: Vec<Attempt>, totals: Totals, halt: Halt }
+
+pub layer Cycles.Live: Cycles needs { std.sys.Clock, std.sys.Random } {
+    let boot: str = new_boot_id()
+    let state: std.sync.Shared<std.sync.Mutex<Records>> = std.sync.Shared.new_mutex(Records { last: 0, running: false, cycles: [], attempts: [], totals: Totals {}, halt: .No })
+
+    fn boot_id() -> str { boot.clone() }
+
+    fn claim(scope: CycleScope) -> Claim fails { Refused } {
+        let now = std.sys.Clock.wall()
+        let refused: Option<Refused> = state.with_mutex { mut s =>
+            if s.halt != .No { return .Some(.Stopping) }
+            if s.running { return .Some(.Running(s.last)) }
+            s.running = true
+            s.last += 1
+            if s.cycles.len() >= CYCLES_KEPT { s.cycles = s.cycles[1..s.cycles.len()].to_vec() }
+            s.cycles.push(Cycle { id: s.last, scope: scope.clone(), started_at: now })
+            .None
+        }
+        if refused is .Some(r) { fail r }
+        // Nobody else can have claimed since.
+        Claim { number: state.with_mutex { mut s => s.last } }
+    }
+
+    fn finish(move claim: Claim, status: CycleStatus, error: str) {
+        let Claim { number } = move claim
+        let now = std.sys.Clock.wall()
+        state.with_mutex { mut s =>
+            s.running = false
+            if s.place(number) is .Some(i) {
+                s.cycles[i].status = status
+                s.cycles[i].finished_at = .Some(now)
+                s.cycles[i].error = cut(error)
+            }
+        }
+    }
+
+    fn count(cycle: u64, what: Tally, n: u64) {
+        state.with_mutex { mut s =>
+            let .Some(i) = s.place(cycle) else { return }
+            match what {
+                .Discovered => s.cycles[i].discovered += n,
+                .Started => s.cycles[i].started += n,
+                .Succeeded => s.cycles[i].succeeded += n,
+                .Interrupted => s.cycles[i].interrupted += n,
+                .DiscoveryError => s.cycles[i].discovery_errors += n,
+                .SkippedTooWide => s.cycles[i].skipped_too_wide += n,
+                .NotDiscovered => s.cycles[i].discovered = s.cycles[i].discovered.saturating_sub(n),
+                .NotStarted => s.cycles[i].started = s.cycles[i].started.saturating_sub(n),
+            }
+        }
+    }
+
+    fn batch_failed(cycle: u64, partition: str) {
+        state.with_mutex { mut s =>
+            let .Some(i) = s.place(cycle) else { return }
+            s.cycles[i].failed += 1
+            let before = s.cycles[i].failed_partitions.get_cloned(partition) ?? 0
+            if before == 0 && s.cycles[i].failed_partitions.len() >= PARTITIONS_KEPT { s.cycles[i].failed_partitions_cut = true; return }
+            s.cycles[i].failed_partitions.insert(partition.clone(), before + 1)
+        }
+    }
+
+    fn attempt_begins() { state.with_mutex { mut s => s.totals.active += 1 } }
+
+    fn attempt_ends(a: Option<Attempt>) {
+        state.with_mutex { mut s =>
+            s.totals.active = s.totals.active.saturating_sub(1)
+            let .Some(a) = a else { return }
+            match a.ended {
+                .Succeeded => {
+                    s.totals.completed += 1
+                    let z = a.sizes ?? Sizes {}
+                    s.totals.files += z.files
+                    s.totals.bytes_saved += z.bytes_before.to_i64() - z.bytes_after.to_i64()
+                },
+                .Failed(_) => s.totals.failed += 1,
+                .Interrupted(_) => s.totals.interrupted += 1,
+            }
+            if s.attempts.len() >= ATTEMPTS_KEPT { s.attempts = s.attempts[1..s.attempts.len()].to_vec() }
+            s.attempts.push(a.clone())
+        }
+    }
+
+    fn recovered(n: u64) { state.with_mutex { mut s => s.totals.recovered += n } }
+
+    fn page(limit: u64) -> CyclePage {
+        state.with_mutex { mut s =>
+            let out: Vec<Cycle> = []
+            let n = s.cycles.len()
+            for i in 0..std.num.min(limit, n) { out.push(s.cycles[n - 1 - i].clone()) }
+            CyclePage { cycles: out, kept: n, range: s.range(), running: if s.running { .Some(s.last) } else { .None } }
+        }
+    }
+
+    fn cycle(id: u64) -> (Option<Cycle>, Option<(u64, u64)>) {
+        state.with_mutex { mut s => (s.find(id), s.range()) }
+    }
+
+    fn attempts(limit: u64, cycle: u64) -> AttemptPage {
+        state.with_mutex { mut s =>
+            let out: Vec<Attempt> = []
+            for a in s.attempts { if cycle == 0 || a.cycle == cycle { out.push(a.clone()) } }
+            let matched = out.len()
+            if matched > limit { out = out[matched - limit..matched].to_vec() }
+            // Cycles run one after the other: when the oldest attempt is of an earlier one, all of this
+            // one's are here.
+            let forgotten = cycle > 0 && s.attempts.len() >= ATTEMPTS_KEPT && s.attempts[0].cycle >= cycle
+            AttemptPage {
+                more: matched > out.len() || forgotten, maybe_forgotten: forgotten, attempts: out, matched, kept: s.attempts.len(),
+                completed: s.totals.completed, cycle: s.find(cycle), range: s.range(),
+            }
+        }
+    }
+
+    fn totals() -> Totals { state.with_mutex { mut s => s.totals } }
+
+    fn halt(how: Halt) {
+        state.with_mutex { mut s => if s.halt == .No || how == .Kill { s.halt = how } }
+    }
+
+    fn halted() -> Halt { state.with_mutex { mut s => s.halt } }
+}
+
+/// The ids have no gaps, so an id is at a fixed distance from the last one.
+priv fn Records.place(s: view Records, id: u64) -> Option<u64> {
+    let n = s.cycles.len()
+    if id == 0 || id > s.last || s.last - id >= n { return .None }
+    .Some(n - 1 - (s.last - id))
+}
+
+priv fn Records.find(s: view Records, id: u64) -> Option<Cycle> {
+    match s.place(id) { .Some(i) => .Some(s.cycles[i].clone()), .None => .None }
+}
+
+priv fn Records.range(s: view Records) -> Option<(u64, u64)> {
+    let n = s.cycles.len()
+    if n == 0 { .None } else { .Some((s.cycles[0].id, s.cycles[n - 1].id)) }
+}
+
+priv fn new_boot_id() -> str needs { std.sys.Clock, std.sys.Random } {
+    // Without random numbers the time still tells this process from the one before.
+    let id: Vec<u8> = match move (try std.sys.Random.bytes(8)) { .Ok(b) => move b, .Err(_) => [] }
+    let out: Vec<u8> = []
+    if id.is_empty() { out.push_hex(std.sys.Clock.wall().ns.to_u64(), 16, .Lower) }
+    for b in id { out.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// At most 512 bytes, and never a part of a character.
+priv fn cut(text: str) -> str {
+    if text.len() <= ERROR_LEN { return text.clone() }
+    let end = ERROR_LEN
+    while end > 0 && !text.is_char_boundary(end) { end -= 1 }
+    "${text[0..end]}... (truncated)"
+}

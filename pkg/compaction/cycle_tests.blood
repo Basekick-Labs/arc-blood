@@ -1,0 +1,230 @@
+namespace compaction
+
+/// What the made-up jobs of [[Made]] do, and what they saw.
+priv struct Plan {
+    /// More files than this fail, and a smaller job may succeed.
+    most_files: u64 = 1000,
+    /// Jobs of this partition fail for good.
+    broken: str = "",
+    /// Jobs of this partition find a file that belongs to another job.
+    held: str = "",
+    /// During the job with this number, from 1.
+    halt_at: u64 = 0,
+    halt: Halt = .No,
+    /// The job with this number takes until its time is over, and is killed.
+    late_at: u64 = 0,
+    /// `tier partition files`, in order.
+    seen: Vec<str> = [],
+    now: u64 = 0,
+    most: u64 = 0,
+}
+
+/// Jobs without a process: they move the files of a job into one in storage, in one step.
+layer Made(move plan: std.sync.Shared<std.sync.Mutex<Plan>>): Attempts needs { Cycles, storage.Storage, std.sys.Clock } {
+    fn run(job: ChildJob, limit: std.time.Duration) -> ChildReport {
+        let s = job.spec
+        let (n, halt, late) = plan.with_mutex { mut p =>
+            p.seen.push("${s.tier.name()} ${s.partition} ${s.files.len()}")
+            p.now += 1
+            p.most = std.num.max(p.most, p.now)
+            (p.seen.len(), p.halt, p.late_at)
+        }
+        if n == plan.with_mutex({ mut p => p.halt_at }) { Cycles.halt(halt) }
+        if n == late { std.sys.Clock.sleep(limit) }
+        let ended = Cycles.halted() == .Kill || n == late
+        let out = if ended { ChildReport { report: JobReport { outcome: .Stopped } } } else { made(s, plan) }
+        plan.with_mutex { mut p => p.now -= 1 }
+        out
+    }
+}
+
+priv fn made(s: JobSpec, plan: std.sync.Shared<std.sync.Mutex<Plan>>) -> ChildReport needs { storage.Storage } {
+    let (most, broken, held) = plan.with_mutex { mut p => (p.most_files, p.broken.clone(), p.held.clone()) }
+    if s.partition == held { return ChildReport { report: JobReport { outcome: .Held { file: "x" } } } }
+    if s.partition == broken { return ChildReport { report: JobReport { outcome: .Failed { message: "broken", open: false } }, reason: "sql_error" } }
+    if s.files.len() > most { return ChildReport { report: JobReport { outcome: .Failed { message: "out of memory", open: false } }, split: true, reason: "memory_error" } }
+    let output = "${s.partition}/${output_name(s.measurement, s.tier, s.batch, s.partition_time.ns + s.files.len().to_i64())}"
+    let done: Option<()> = try {
+        storage.Storage.write(.Hot, output, [1u8, 2])?
+        for f in s.files { storage.Storage.delete(.Hot, f)? }
+    }
+    if done is .None { return ChildReport { report: JobReport { outcome: .Failed { message: "storage", open: true } } } }
+    ChildReport { report: JobReport { outcome: .Merged, output, inputs: s.files.clone(), bytes_before: 10, bytes_after: 2, inputs_deleted: true } }
+}
+
+priv fn cycle_settings() -> CycleSettings {
+    CycleSettings {
+        rules: [Rules.hourly(1, 2), Rules.daily(24, 2, 7)], max_concurrent: 1, max_files_per_batch: 4, timeout: std.time.seconds(60),
+        excluded: ["left_out"], root: "/s", temp_dir: "/t",
+    }
+}
+
+/// `n` files of one hour in the past.
+priv fn fill(measurement: str, day: str, hour: str, n: u64) needs { storage.Storage } fails { storage.Error } {
+    let date = day.replace("/", "")
+    for i in 0..n { put("$measurement/$day/$hour/x_${date}_${hour}0000_$i.parquet", 5)? }
+}
+
+/// Runs one cycle and returns its record and the jobs it ran.
+priv fn cycle_of(settings: CycleSettings, wanted: CycleScope, plan: std.sync.Shared<std.sync.Mutex<Plan>>) -> (Cycle, Vec<str>)
+    needs { Cycles, storage.Storage, storage.NameTime, FileLocks, OpenJobs, Readers, std.Log, std.sys.Clock, std.tasks.Tasks } fails { Refused }
+{
+    let claim = Cycles.claim(wanted)?
+    let id = claim.id()
+    provide { Made(std.sync.Shared.share(plan)) } { run_cycle(move claim, settings) }
+    let seen = plan.with_mutex { mut p => p.seen.clone() }
+    (recorded(id), seen)
+}
+
+priv fn adds_up(c: Cycle) -> bool { c.finished_at is .Some(_) && c.started == c.succeeded + c.failed + c.interrupted && c.discovered >= c.started }
+
+test "a cycle compacts hours, then takes what they made into the day" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, Readers.None } {
+        provide { storage.Storage.Local(store_at("/s")), storage.NameTime.Live, FileLocks.Live(""), Cycles.Live } { provide { OpenJobs.Live } {
+            std.sys.Clock.Test.advance(std.time.seconds(1_800_000_000))
+            let plan = std.sync.Shared.new_mutex(Plan {})
+            defer std.sync.Shared.release_mutex(move plan)
+            fill("db/cpu", "2026/03/01", "05", 5)?
+            fill("db/cpu", "2026/03/01", "06", 2)?
+            fill("db/mem", "2026/03/01", "06", 1)?
+            fill("left_out/cpu", "2026/03/01", "05", 3)?
+            // Before queries can read, nobody knows what an earlier server left.
+            let (c, seen) = cycle_of(cycle_settings(), all(), plan)?
+            assert c.status == .Failed && c.error.starts_with("stored files cannot be compacted yet: ") && seen.is_empty()
+            sync_now()?
+            let (c, seen) = cycle_of(cycle_settings(), all(), plan)?
+            assert seen == ["hourly db/cpu/2026/03/01/05 5", "hourly db/cpu/2026/03/01/06 2", "daily db/cpu/2026/03/01 2", "daily db/mem/2026/03/01 1"]
+            assert c.status == .Completed && c.error.is_empty() && adds_up(c) && c.succeeded == 4 && c.unstarted() == 0 && c.discovery_errors == 0
+            assert storage.Storage.list_keys(.Hot, "db/cpu/")?.len() == 1 && storage.Storage.list_keys(.Hot, "left_out/")?.len() == 3
+            assert Cycles.totals() == Totals { completed: 4, files: 10, bytes_saved: 32, ..Totals {} }
+            assert Cycles.attempts(1, 2).attempts[0] == Attempt { cycle: 2, depth: 0, database: "db", measurement: "mem", partition: "db/mem/2026/03/01", tier: .Daily, ended: .Succeeded, sizes: .Some(Sizes { files: 1, bytes_before: 10, bytes_after: 2 }) }
+            // Whoever names it gets it. No tier, or one that is off, does nothing.
+            let named = CycleScope { databases: .Some(["left_out", "gone"]), measurement: "cpu", ..all() }
+            let (none, _) = cycle_of(cycle_settings(), CycleScope { tiers: ["weekly"], ..named.clone() }, plan)?
+            assert none.status == .Completed && none.discovered == 0
+            let (c, seen) = cycle_of(cycle_settings(), CycleScope { tiers: ["hourly"], ..named }, plan)?
+            assert c.status == .Completed && c.succeeded == 1 && seen[4..].to_vec() == ["hourly left_out/cpu/2026/03/01/05 3"]
+        } }
+    }
+}
+
+test "a job that fails is halved, and does not stop the others" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, Readers.None } {
+        provide { storage.Storage.Local(store_at("/s")), storage.NameTime.Live, FileLocks.Live(""), Cycles.Live } { provide { OpenJobs.Live } {
+            std.sys.Clock.Test.advance(std.time.seconds(1_800_000_000))
+            sync_now()?
+            let plan = std.sync.Shared.new_mutex(Plan { most_files: 2, broken: "db/cpu/2026/03/01/06", held: "db/cpu/2026/03/01/07" })
+            defer std.sync.Shared.release_mutex(move plan)
+            // 10 files are batches of 4, 4 and 2.
+            fill("db/cpu", "2026/03/01", "05", 10)?
+            fill("db/cpu", "2026/03/01", "06", 6)?
+            fill("db/cpu", "2026/03/01", "07", 2)?
+            let (c, seen) = cycle_of(cycle_settings(), CycleScope { tiers: ["hourly"], ..all() }, plan)?
+            let of5 = "hourly db/cpu/2026/03/01/05"
+            assert seen == ["$of5 4", "$of5 2", "$of5 2", "$of5 4", "$of5 2", "$of5 2", "$of5 2", "hourly db/cpu/2026/03/01/06 4", "hourly db/cpu/2026/03/01/06 2", "hourly db/cpu/2026/03/01/07 2"]
+            assert adds_up(c) && c.discovered == 6 && c.succeeded == 3 && c.failed == 2 && c.unstarted() == 1 && times(c, "db/cpu/2026/03/01/06") == 2
+            assert c.status == .Failed && c.error == "compaction cycle: 2 batch failures, 0 discovery failures"
+            let t = Cycles.totals()
+            assert t.completed == 5 && t.failed == 4 && t.interrupted == 0 && t.active == 0
+            let depths = Cycles.attempts(100, c.id).attempts.map { a => a.depth }
+            assert depths == [0, 1, 1, 0, 1, 1, 0, 0, 0] && Cycles.attempts(1, c.id).attempts[0].ended == .Failed("broken")
+        } }
+    }
+}
+
+test "how a cycle ends early" {
+    // (the job during which it happens, what happens, the time runs out) and the end: status, started, succeeded, interrupted.
+    let cases: Vec<(u64, Halt, bool, CycleStatus, u64, u64, u64)> = [
+        (1, .Stop, false, .Stopped, 1, 1, 0), (2, .Kill, false, .Cancelled, 2, 1, 1), (2, .No, true, .TimedOut, 2, 1, 1),
+        // Nothing was left to do.
+        (3, .Stop, false, .Completed, 3, 3, 0),
+        (3, .Kill, false, .Cancelled, 3, 2, 1),
+    ]
+    for (at, halt, late, status, started, succeeded, interrupted) in cases {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, Readers.None } {
+            provide { storage.Storage.Local(store_at("/s")), storage.NameTime.Live, FileLocks.Live(""), Cycles.Live } { provide { OpenJobs.Live } {
+                std.sys.Clock.Test.advance(std.time.seconds(1_800_000_000))
+                sync_now()?
+                let plan = std.sync.Shared.new_mutex(Plan { halt_at: if late { 0 } else { at }, halt, late_at: if late { at } else { 0 } })
+                defer std.sync.Shared.release_mutex(move plan)
+                fill("db/cpu", "2026/03/01", "05", 8)?
+                fill("db/cpu", "2026/03/01", "06", 2)?
+                let (c, seen) = cycle_of(cycle_settings(), CycleScope { tiers: ["hourly"], ..all() }, plan)?
+                assert c.status == status && c.started == started && c.succeeded == succeeded && c.interrupted == interrupted && c.failed == 0 && seen.len() == started
+                let text = match status { .Stopped => "compaction is stopping: the server is shutting down", .Cancelled => "context canceled", .TimedOut => "context deadline exceeded", _ => "" }
+                assert adds_up(c) && c.error == text
+            } }
+        }
+    }
+}
+
+test "between the halves of a batch a cycle stops too" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, Readers.None } {
+        provide { storage.Storage.Local(store_at("/s")), storage.NameTime.Live, FileLocks.Live(""), Cycles.Live } { provide { OpenJobs.Live } {
+            std.sys.Clock.Test.advance(std.time.seconds(1_800_000_000))
+            sync_now()?
+            let plan = std.sync.Shared.new_mutex(Plan { most_files: 2, halt_at: 2, halt: .Stop })
+            defer std.sync.Shared.release_mutex(move plan)
+            fill("db/cpu", "2026/03/01", "05", 4)?
+            let (c, seen) = cycle_of(cycle_settings(), CycleScope { tiers: ["hourly"], ..all() }, plan)?
+            assert seen.len() == 2 && c.status == .Stopped && c.interrupted == 1 && adds_up(c) && Cycles.attempts(9, 0).attempts.len() == 2
+            // The first half is done, the second waits.
+            assert storage.Storage.list_keys(.Hot, "db/")?.len() == 3
+        } }
+    }
+}
+
+test "files that somebody else has are not touched" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, Readers.None } {
+        provide { storage.Storage.Local(store_at("/s")), storage.NameTime.Live, FileLocks.Live(""), Cycles.Live } { provide { OpenJobs.Live } {
+            std.sys.Clock.Test.advance(std.time.seconds(1_800_000_000))
+            std.sys.Clock.Test.set_step(std.time.millis(200))
+            sync_now()?
+            let plan = std.sync.Shared.new_mutex(Plan {})
+            defer std.sync.Shared.release_mutex(move plan)
+            let hour = "db/cpu/2026/03/01/05"
+            fill("db/cpu", "2026/03/01", "05", 7)?
+            fill("db/mem", "2026/03/01", "05", 2)?
+            let files = storage.Storage.list_keys(.Hot, "$hour/")?
+            // One is hidden, one is an old file next to its rewrite, and one has a note.
+            OpenJobs.hide([files[0].clone()])
+            put(files[1].replace(".parquet", "_rewrite_9.parquet"), 5)?
+            storage.Storage.write(.Hot, storage.retired_key(files[2]), std.bytes.of_str("{\"v\":1,\"at\":\"2026-03-02T00:00:00Z\",\"path\":\"${files[2]}\",\"replaced_by\":\"\"}"))?
+            // An unfinished job of one table, and a manifest of another that names nothing.
+            let _ = write_manifest(Manifest { database: "db", measurement: "cpu", ..manifest_of("$hour/out_compacted.parquet", 5, [files[3].clone()]) })?
+            let hourly = CycleScope { tiers: ["hourly"], ..all() }
+            let hold = FileLocks.hold("db/mem/", NOW)?
+            let first = try cycle_of(CycleSettings { timeout: std.time.seconds(3600), ..cycle_settings() }, hourly.clone(), plan)
+            FileLocks.release(move hold)
+            let (c, seen) = first?
+            assert seen == ["hourly $hour 3"] && c.status == .Completed && c.discovered == 2 && c.unstarted() == 1
+            // What cannot be read is an error of the cycle, and nothing is compacted there.
+            storage.Storage.write(.Hot, manifest_key("daily", "db", "bad"), std.bytes.of_str("{}"))?
+            let (c, seen) = cycle_of(CycleSettings { timeout: std.time.seconds(3600), ..cycle_settings() }, hourly, plan)?
+            assert seen.len() == 1 && c.status == .Failed && c.discovery_errors > 0 && c.discovered == 0
+        } }
+    }
+}
+
+test "as many jobs at a time as the settings say, and one per partition" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, Readers.None } {
+        provide { storage.Storage.Local(store_at("/s")), storage.NameTime.Live, FileLocks.Live(""), Cycles.Live } { provide { OpenJobs.Live } {
+            sync_now()?
+            let plan = std.sync.Shared.new_mutex(Plan {})
+            defer std.sync.Shared.release_mutex(move plan)
+            for h in 10..20u64 { fill("db/cpu", "2026/03/01", "$h", 9)? }
+            let (c, _) = cycle_of(CycleSettings { max_concurrent: 3, ..cycle_settings() }, CycleScope { tiers: ["hourly"], ..all() }, plan)?
+            let most = plan.with_mutex { mut p => p.most }
+            assert c.status == .Completed && c.succeeded == 20 && adds_up(c) && most <= 3
+            assert storage.Storage.list_keys(.Hot, "db/")?.len() == 20
+        } }
+    }
+}
+
+test "the sort keys of a job" {
+    let keys: Map<str, Vec<str>> = Map.new()
+    keys.insert("cpu", ["host"])
+    keys.insert("mem", ["time", "host"])
+    let s = CycleSettings { sort_keys: keys, default_sort_keys: ["region"], ..cycle_settings() }
+    assert s.keys_of("cpu") == ["host", "time"] && s.keys_of("mem") == ["time", "host"] && s.keys_of("x") == ["region", "time"] && cycle_settings().keys_of("x") == ["time"]
+}

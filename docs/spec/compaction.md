@@ -310,6 +310,22 @@ Recovery runs at the start of every cycle, for all tiers, limited to the cycle's
 - **Too-wide memo** `{temp}/too_wide.json` (0600): a partition that fails at the smallest batch. `memory_error` skips after 1 strike, until settings or files change. Other memory signs, and an attempt that used ≥ 90% of the cycle budget, need 2 strikes and expire after 24 h [R]. Fields: `tier, partition, files, reason, strikes, settings, first_failure, last_failure` [O]. The next cycle reports `skipped_too_wide:1` [O].
 - **Metrics**: `arc_compaction_{jobs_total, jobs_success_total, jobs_failed_total, jobs_interrupted_total, scheduled_skips_total{tier=hourly|daily|other}, partitions_skipped_too_wide_total, partitions_too_wide, inputs_misfiled_total, files_misfiled, open_jobs_unresolved, files_compacted_total, bytes_read_total, bytes_written_total, manifests_recovered_total, manifests_parked_unparseable_total}` [O]; cluster: `copy_fallback_total, finished_total, wedged_total`.
 
+### 8.1 The cycle in the port
+
+`Cycles` holds the right to run a cycle, the counters and the records. `run_cycle(claim, settings)` runs one and returns when no job of it runs any more. Nothing calls it yet: the routes and the schedule come next.
+
+1. While queries cannot read stored files, nobody knows what an earlier server left, so the cycle ends as `failed` with the reason.
+2. It ends the open jobs of its databases, as the background task does (section 7). One that cannot be ended makes one discovery error for all of them. One whose files are in use, or that waits for a query or the write-ahead log, is no error.
+3. Tier by tier it lists each measurement and finds candidates. This first look has no hold, so it is only a hint.
+4. One of `max_concurrent` tasks takes a hold on the partition alone, waits at most 5 s for it, and looks again. What it finds then is what it compacts. A partition whose files are not free counts as unstarted. The number of discovered batches is corrected to the second look.
+5. Settled days come last, at most 500 per tier and cycle.
+
+- **Left out before the candidates are found:** files that an unfinished job names, files that are hidden (section 11), both files when an old one and its `_rewrite_` are there, and files that a valid note in `_delete_retired` names. When the notes cannot be listed or read, the tier is skipped with one discovery error. When the manifests that may be about a measurement cannot be read, that measurement is.
+- **Ending early.** `Cycles.halt(.Stop)`: running jobs finish, no other batch or half begins, and the cycle is `stopped` if something was left to do. `.Kill`, or the end of `cycle_timeout`: the child processes are killed, and what did not succeed counts as interrupted, never as failed.
+- **Numbers.** A batch whose files are halved counts once. It succeeded when its last part did. `started` is always `succeeded + failed + interrupted` once the cycle is over. A batch whose files another job has is taken off `started` again.
+- `total_manifests_recover` counts the jobs that a cycle ends, not those of the background task, and not those of a DELETE.
+- **Not there yet:** what is remembered about partitions that are too wide, about misfiled files and about settled days, so each cycle tries them again; the metrics.
+
 ## 9. Schedule and shutdown
 
 - Two cron schedulers, hourly and daily, sharing one cycle claim. A real tick was observed (`"source":"scheduler"`).
