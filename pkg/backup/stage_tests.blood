@@ -1,0 +1,134 @@
+namespace backup
+
+const H: str = "s/cpu/2026/03/01/10/h.parquet"
+
+/// What a restore of the backup does now, without the check for rows that are there twice.
+fn work_now(mode: Mode) -> Work needs { storage.Storage, std.sys.Fs } fails { CannotRestore } {
+    let held = read_backup(RID, mode, { || .None })?
+    let compared = compare(held.files, live_files(held.databases, mode, { || .None })?)
+    Work { held, compared }
+}
+
+fn stage_now(mut s: Stage, mode: Mode, room: Option<u64>) -> str needs { storage.Storage, std.sys.Fs } {
+    match try { let w = work_now(mode)?; stage(mut s, w, mode, { || room }, { || .None })? } { .Ok(_) => "", .Err(e) => e.text.clone() }
+}
+
+fn waiting(mode: Mode, s: Stage) -> str needs { storage.Storage, std.sys.Fs } fails { CannotRestore } { std.text.join(not_staged(s, work_now(mode)?, mode).map { k => k.key.clone() }, " ") }
+
+/// The data directory of a server and a backup of F, G and H, each with `abc`.
+fn stage_dirs(root: str, list: bool) needs { storage.Storage, std.sys.Fs } fails { storage.Error, SwapFailed } {
+    write_backup([F, G, H], if list { "[${entry(F, 3)},${entry(G, 3)},${entry(H, 3)}]" } else { "" }, "")?
+    prepare_swap("$root/data/")?
+}
+
+test "a merge copies what is missing, once, and changes nothing else" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let (root, data) = (tmp.path().clone(), "${tmp.path()}/data/")
+        for d in ["data", "b"] { std.sys.Fs.make_dir_all("$root/$d")? }
+        provide { storage.Storage.Local(two_stores(root)) } {
+            stage_dirs(root, true)?
+            storage.Storage.write(.Hot, G, b"abd")?
+            let before = contents(data)?
+            let s = new_stage(RID, data)
+            // The last byte that is needed.
+            assert stage_now(mut s, .Merge, .Some(5)).starts_with("the restore needs 6 bytes on the disk of the data, and 5 are free") && contents(data)? == before
+            assert stage_now(mut s, .Merge, .Some(6)) == "" && s.next == 2
+            assert contents(data)? == "${waiting_key(0)}=abc ${waiting_key(1)}=abc $before"
+            assert std.sys.Fs.stat("$data${waiting_key(1)}")?.mode & 0o777 == 0o600
+            assert s.files.get_cloned(H) == .Some(Put { number: 1, size: 3, sha256: SUM })
+            // Again, when one more is missing.
+            storage.Storage.delete(.Hot, G)?
+            assert waiting(.Merge, s)? == G && stage_now(mut s, .Merge, .None) == "" && s.next == 3
+            assert waiting(.Merge, s)? == ""
+            // The names are not those of the journal, and go with the directory.
+            clear_swap(data)?
+            assert contents(data)? == ""
+        }
+    }
+}
+
+test "a replace compares the bytes of files that are there, and notices when one is replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let (root, data) = (tmp.path().clone(), "${tmp.path()}/data/")
+        for d in ["data", "b"] { std.sys.Fs.make_dir_all("$root/$d")? }
+        provide { storage.Storage.Local(two_stores(root)) } {
+            stage_dirs(root, true)?
+            for (key, body) in [(F, "abc"), (G, "abd"), (H, "longer")] { storage.Storage.write(.Hot, key, std.bytes.of_str(body))? }
+            let s = new_stage(RID, data)
+            assert waiting(.Replace, s)? == "$F $G $H"
+            // F has the right bytes and needs no room.
+            assert stage_now(mut s, .Replace, .Some(6)) == "" && s.next == 2 && !s.files.contains(F)
+            assert waiting(.Replace, s)? == "" && is_alike(s, F) && !is_alike(s, G)
+            // The same bytes in another file: they are compared again, and nothing is copied.
+            storage.Storage.write(.Hot, F, b"abc")?
+            assert waiting(.Replace, s)? == F && stage_now(mut s, .Replace, .Some(0)) == "" && s.next == 2 && waiting(.Replace, s)? == ""
+            // Other bytes of the same length.
+            storage.Storage.write(.Hot, F, b"xyz")?
+            assert waiting(.Replace, s)? == F && stage_now(mut s, .Replace, .None) == "" && s.next == 3 && waiting(.Replace, s)? == ""
+            // Merge and append leave alone what is there.
+            assert waiting(.Append, new_stage(RID, data))? == ""
+        }
+    }
+}
+
+test "without checksums a replace copies every file, and a damaged file of the backup is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let (root, data) = (tmp.path().clone(), "${tmp.path()}/data/")
+        for d in ["data", "b"] { std.sys.Fs.make_dir_all("$root/$d")? }
+        provide { storage.Storage.Local(two_stores(root)) } {
+            stage_dirs(root, false)?
+            for key in [F, G, H] { storage.Storage.write(.Hot, key, b"abc")? }
+            let s = new_stage(RID, data)
+            assert stage_now(mut s, .Replace, .None) == "" && s.next == 3
+
+            storage.Storage.delete(STORE, "$RID/data/$F")?
+            stage_dirs(root, true)?
+            storage.Storage.write(STORE, "$RID/data/$G", b"abd")?
+            storage.Storage.delete(.Hot, G)?
+            let again = new_stage(RID, data)
+            assert stage_now(mut again, .Merge, .None).starts_with("$G in the backup is damaged: its SHA-256 is ") && !again.files.contains(G)
+            // A restore that is stopped.
+            let w = work_now(.Replace)?
+            assert (try stage(mut again, w, .Replace, { || .None }, { || .Some("enough") })) == .Err(CannotRestore { text: "enough" })
+        }
+    }
+}
+
+/// Everything below `far` is on another device, and everything below `mount` on another mount of the same one. A rename
+/// that could work is one too many.
+layer Mounts(far: str, mount: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_follow_os(path)?
+        if !far.is_empty() && (path.to_str() ?? "").starts_with(far) { std.sys.Stat { dev: st.dev + 1, ..st } } else { st }
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if !mount.is_empty() && to.starts_with(mount) { fail std.sys.IoError { kind: .Other { code: 18 }, path: from.clone() } }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+fn renames(far: str, mount: str) -> str needs { std.sys.Fs } {
+    provide { Mounts(far, mount) } {
+        match try check_renames(ROOT, ["d/m/1.parquet", "d/m/2.parquet", "new/m/2026/x.parquet", "_delete_retired/note.json"]) { .Ok(_) => "", .Err(e) => e.text.clone() }
+    }
+}
+
+test "a restore over two file systems or mounts is refused before anything is changed" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        set_up()?
+        let before = contents(ROOT)?
+        assert renames("", "") == ""
+        for (far, mount) in [("/r/d/m", ""), ("", "/r/d/m")] { assert renames(far, mount).starts_with("files cannot be renamed from /r/$STAGING_DIR to /r/d/m.") }
+        // The nearest directory above one that is not there is the root itself.
+        assert renames("", "/r/$NO_FILE").starts_with("files cannot be renamed from /r/$STAGING_DIR to /r.")
+        assert renames("", "/r/_delete_retired/").contains("to /r/_delete_retired.")
+        assert contents(ROOT)? == before
+    }
+}

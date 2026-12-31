@@ -1,0 +1,122 @@
+/// The files of a restore are copied next to the data while the server goes on. Nothing that anybody reads changes here.
+namespace backup
+
+/// A copy of a file of the backup, waiting in `_restore_staging/`. The backup does not change, so it stays good.
+@derive(Eq, Show)
+struct Put { number: u64, size: u64, sha256: str }
+
+/// What tells whether a file is still the one that was read. Arc never changes a data file in place.
+@derive(Eq, Show, Copy)
+struct Mark { size: u64, dev: u64, inode: u64, inode_hi: u64, modified: std.time.Timestamp }
+
+/// `number` in a [[Put]] is only a name: the numbers of the journal are given when it is known what is needed.
+struct Stage {
+    backup_id: str
+    root: str
+    next: u64 = 0
+    files: Map<str, Put>
+    /// Files in storage whose bytes are those of the backup.
+    alike: Map<str, Mark>
+}
+
+fn new_stage(backup_id: str, root: str) -> Stage { Stage { backup_id: backup_id.clone(), root: root.clone(), files: Map.new(), alike: Map.new() } }
+
+/// Not a number alone, so that it is not taken for an entry of the journal.
+fn waiting_key(number: u64) -> str { "$STAGING_DIR/s$number" }
+
+/// The files of the backup that the restore needs and that are not copied yet. In a replace that includes a file that is in
+/// storage with the right size, unless its bytes were compared. It only looks at names and times, so it can
+/// be asked while the databases take no writes.
+fn not_staged(s: Stage, w: Work, mode: Mode) -> Vec<Kept> needs { std.sys.Fs } {
+    let out: Vec<Kept> = []
+    for k in w.compared.add { if !s.files.contains(k.key) { out.push(k.clone()) } }
+    if mode != .Replace { return out }
+    for k in w.compared.same { if !s.files.contains(k.key) && !is_alike(s, k.key) { out.push(k.clone()) } }
+    let changed: Set<str> = Set.new()
+    for c in w.compared.changed { let _ = changed.insert(c.key.clone()) }
+    for k in w.held.files { if changed.contains(k.key) && !s.files.contains(k.key) { out.push(k.clone()) } }
+    out
+}
+
+/// Whether the file in storage was compared with the backup, and is still that file.
+fn is_alike(s: Stage, key: str) -> bool needs { std.sys.Fs } {
+    let (then, now) = (s.alike.get_cloned(key), mark_of("${s.root}$key"))
+    then is .Some(_) && then == now
+}
+
+priv fn mark_of(path: str) -> Option<Mark> needs { std.sys.Fs } {
+    // A data file can be behind a link.
+    let .Ok(st) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) else { return .None }
+    .Some(Mark { size: st.len, dev: st.dev, inode: st.inode, inode_hi: st.inode_hi, modified: st.modified })
+}
+
+/// Copies what [[not_staged]] names, after [[prepare_swap]]. `room` says how many bytes may be written, `.None` when that
+/// is not known. It can be called again when the files in storage have changed.
+fn stage(mut s: Stage, w: Work, mode: Mode, room: || -> Option<u64>, stop: || -> Option<str>) needs { storage.Storage, std.sys.Fs } fails { CannotRestore } {
+    let there: Set<str> = Set.new()
+    for k in w.compared.same { let _ = there.insert(k.key.clone()) }
+    let wanted: Vec<Kept> = []
+    let bytes: u64 = 0
+    for k in not_staged(s, w, mode) {
+        if there.contains(k.key) && has_same_bytes(mut s, k, stop)? { continue }
+        bytes = bytes.saturating_add(k.size)
+        wanted.push(k.clone())
+    }
+    if room() is .Some(free) && bytes > free { fail CannotRestore { text: "the restore needs $bytes bytes on the disk of the data, and $free are free. The old files stay until the new ones are in their places" } }
+    for k in wanted {
+        let number = s.next
+        s.next += 1
+        let (sha256, size) = copy_between(k.key, STORE, "${s.backup_id}/data/${k.key}", .Hot, waiting_key(number), .Some(k.size), stop) catch { e => fail CannotRestore { text: e.text } }
+        if k.sha256 is .Some(want) && want != sha256 { fail CannotRestore { text: "${k.key} in the backup is damaged: its SHA-256 is $sha256, and $LIST_FILE says $want" } }
+        s.files.insert(k.key.clone(), Put { number, size, sha256 })
+    }
+}
+
+/// Without a checksum in the backup nobody can tell, so then the file is copied.
+priv fn has_same_bytes(mut s: Stage, k: Kept, stop: || -> Option<str>) -> bool needs { storage.Storage, std.sys.Fs } fails { CannotRestore } {
+    let .Some(want) = k.sha256 else { return false }
+    let .Some(before) = mark_of("${s.root}${k.key}") else { return false }
+    let found = sha256_of(k.key, stop)?
+    // It can have been replaced meanwhile.
+    if found != .Some(want.clone()) || mark_of("${s.root}${k.key}") != .Some(before) { return false }
+    s.alike.insert(k.key.clone(), before)
+    true
+}
+
+/// `.None` when the file is gone or cannot be read: then the one of the backup takes its place.
+priv fn sha256_of(key: str, stop: || -> Option<str>) -> Option<str> needs { storage.Storage } fails { CannotRestore } {
+    let r = match move (try storage.Storage.open(.Hot, key, 0)) { .Ok(r) => move r, .Err(_) => return .None }
+    defer storage.Storage.close(move r)
+    let hash = std.crypto.Sha256.new()
+    loop {
+        if stop() is .Some(why) { fail CannotRestore { text: why } }
+        let .Ok(bytes) = move (try storage.Storage.next(mut r, CHUNK)) else { return .None }
+        if bytes.is_empty() { return .Some(std.enc.hex_32(hash.finish())) }
+        hash.update(bytes.view_of())
+    }
+}
+
+/// Refuses a restore whose files cannot be renamed to where they belong, because a database is on another file system,
+/// or on another mount of the same one. `keys` are all that come or go.
+///
+/// It changes nothing: it renames a file that does not exist. Linux compares the mounts before it looks for the file.
+/// macOS does not, but there every mount has a device of its own.
+fn check_renames(root: str, keys: Vec<str>) needs { std.sys.Fs } fails { CannotRestore } {
+    let done: Set<str> = Set.new()
+    let own = device_of("$root$STAGING_DIR")
+    for key in keys {
+        // A directory that is not there is made in the nearest one that is.
+        let dir = above_of("$root$key")
+        while dir.len() >= root.len() && device_of(dir) is .None { dir = above_of(dir) }
+        if !done.insert(dir.clone()) { continue }
+        let apart = device_of(dir) != own
+        if !apart { apart = (try std.sys.Fs.rename("$root$STAGING_DIR/$NO_FILE", "$dir/$NO_FILE")) is .Err(e) && e.kind != .NotFound }
+        if apart { fail CannotRestore { text: "files cannot be renamed from $root$STAGING_DIR to $dir. A restore needs all databases on one file system, in one mount" } }
+    }
+}
+
+priv const NO_FILE: str = "_restore_no_such_file"
+
+priv fn device_of(path: str) -> Option<u64> needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(st) { .Some(st.dev) } else { .None }
+}
