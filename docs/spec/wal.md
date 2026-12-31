@@ -137,7 +137,7 @@ A directory is empty after a clean end only when all rows are stored. It is not 
 
 Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on no other unit.
 
-- **`Wal`**, called by ingest: `append`, `mark_flushed`, `flush_failed`, `retract`, `record_intent`, `pending`.
+- **`Wal`**, called by ingest: `append`, `mark_flushed`, `flush_failed`, `retract`, `record_intent`, `pending`, `position`, `pending_before`.
 - **`Replay`**, implemented by `arc_msgpack`: decodes an entry and puts its rows back into the buffer.
 - **`Flusher`**, implemented by ingest: `flush_all` and `adopt_intent`.
 
@@ -155,6 +155,8 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 - A replay that cannot work now, for example because the database is being deleted, answers `Later`. That is no failed attempt; three of those set the file aside.
 
 **`pending(database)`** is what a crash at this moment could replay: entries that are not finished, checkpoints that are not on the disk, and each file of an earlier process that nobody has read, which counts for every database. A delete of a database stores what is buffered, checks once for 0, and gives up otherwise. It must not wait while it refuses rows, because failed rows are replayed into the database. Files that were set aside (`*.failed`) do not count.
+
+**`pending_before(database, position)`** is the same without what this process appended after `position()` was called. A delete of rows needs it: on a busy database `pending` is never 0. It holds the file locks, takes the position, flushes the whole database, and changes files only when the answer is 0. The log knows the database of an entry, not its measurement.
 
 **Rows can be stored twice** in these cases:
 
