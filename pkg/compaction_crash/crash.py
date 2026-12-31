@@ -140,16 +140,19 @@ def frozen(seed_dir, total):
 
 def late(seed_dir, total):
     """The time limit passes while the child hangs in a disk call, so the server kills it there."""
-    at = 0
+    at = 1; limit = 400
     while True:
-        at += 1
         c = Case(seed_dir, total); hangs = c.dir + '/hangs'
-        out = c.run(c.temp(), CRASH_AT=at, CRASH_WAIT=hangs, LIMIT_MS=400)
-        if not os.path.exists(hangs): c.check(True); c.drop(); break
+        out = c.run(c.temp(), CRASH_AT=at, CRASH_WAIT=hangs, LIMIT_MS=limit)
+        if not os.path.exists(hangs):
+            if 'outcome=JobOutcome.Merged' in out and 'killed' not in out: c.check(True); c.drop(); break
+            # On a slow machine the time was over before the child came to this call.
+            assert limit < 30000, out
+            c.run(c.temp()); c.check(True); c.drop(); limit *= 2; continue
         w = c.window(); seen[w] += 1; end = verdicts(out)
         want = 'open: true' if 'manifest=yes' in w else 'outcome=JobOutcome.Merged' if 'output=yes' in w else 'outcome=JobOutcome.Stopped'
         assert len(end) == 1 and want in end[0] and 'split=false' in end[0], (at, w, out)
-        c.run(c.temp()); c.check(True); c.drop()
+        c.run(c.temp()); c.check(True); c.drop(); at += 1
     assert len(seen) >= 5, dict(seen)
     print('every disk call up to %d' % (at - 1))
 
