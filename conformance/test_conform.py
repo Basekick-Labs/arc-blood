@@ -4,7 +4,7 @@
 Needs no server and no DuckDB: it damages the recorded answers and checks that
 each damage is reported. Run: python3 test_conform.py
 """
-import contextlib, copy, datetime, email.utils, gzip, json, re, shutil, socket, sqlite3, struct, tempfile, threading, time, unittest, unittest.mock
+import argparse, contextlib, copy, datetime, email.utils, gzip, io, json, re, shutil, socket, sqlite3, struct, tempfile, threading, time, unittest, unittest.mock
 from pathlib import Path
 
 import conform as c
@@ -200,7 +200,7 @@ class Exceptions(unittest.TestCase):
         e = {"id": "m", "case": "x", "file": "f", "key": "arc:tags", "value": "host"}
 
         def f(*kv, path="f", rows=1):
-            return {"path": path, "rows": rows, "key_value": list(kv)}
+            return {"path": path, "rows": rows, "key_value": list(kv) or None}
 
         def ok(want, got, e=e):
             used = set()
@@ -213,12 +213,63 @@ class Exceptions(unittest.TestCase):
         for got in ([f({"key": "arc:tags", "value": "x"}, other)], [f(tags, tags, other)], [f(tags)], [f(tags, other, rows=2)], [f(tags, other, path="g")]):
             self.assertFalse(ok([f(other, path=got[0]["path"])], got)[0])
         self.assertEqual(ok([f(tags)], [f()]), (False, False))
+        # Go Arc writes the entry into one of two files with the same name.
+        two = c.in_order([f(tags, rows=1), f(rows=2)])
+        self.assertEqual(ok(two, [f(tags, rows=1), f(tags, rows=2)]), (True, True))
+        self.assertEqual(ok(two, [f(rows=1), f(tags, rows=2)])[0], False)
         self.assertEqual(ok([f(tags)], [f(tags)]), (True, False))
         self.assertTrue(c.compare_disk([f(other)], [f(tags, other)])[0])
+        # A file without any metadata, one with another value for the key, and one with other writer info.
+        self.assertEqual(ok([f()], [f(tags)]), (True, True))
+        self.assertFalse(ok([f()], [f(tags, other)])[0])
+        zone = {"key": "arc:tags", "value": "zone"}
+        self.assertFalse(ok([f(zone)], [f(tags, zone)])[0])
+        self.assertEqual(ok([{**f(), "info": 1}], [{**f(tags), "info": 2}]), (True, True))
+        # Each recorded file counts once, and every file that needs the entry gets it.
+        self.assertEqual(ok(c.in_order([f(), f(tags)]), [f(tags), f(tags)]), (True, True))
+        self.assertFalse(ok([f(tags), f(tags)], c.in_order([f(), f(tags)]))[0])
+        self.assertEqual(ok([f(rows=1), f(rows=2)], [f(tags, rows=1), f(tags, rows=2)]), (True, True))
+        used = set()
+        self.assertEqual(c.compare_disk([f(), f(path="g")], [f(tags), f(tags, path="g")], [e, {**e, "id": "n", "file": "g"}], used)[0], [])
+        self.assertEqual(used, {"m", "n"})
+
+    def test_a_check_uses_the_entries_of_its_case(self):
+        tags = {"key": "arc:tags", "value": "host"}
+        want, got = ([{"path": "f", "key_value": kv}] for kv in (None, [tags]))
+        entry = {"case": "u/x", "file": "f", "key": "arc:tags", "value": "host", "id": "m"}
+        phase = {"steps": [], "disk": want}
+        plain = {"env": {}, "steps": [], "disk": want, "cross": phase, "recorded_at": 0}
+        swap = {"env": {}, "seed": True, "empty": [], "recorded_at": 0, "phases": {k: phase for k in c.PHASES}}
+        case = {"name": "u/x", "unit": "u", "id": "x", "disk": True, "step": [], "cross": [{}], "status": "pass"}
+        same, extra = ({"steps": [], "problems": [], "disk": d} for d in (want, got))
+        real = c.run_case, c.run_cross, c.run_swap, c.load_exceptions, c.load_cases
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                (root / "u/x.data").mkdir(parents=True)
+
+                def check(doc, case, first, later, e=entry):
+                    (root / "u/x.json").write_text(json.dumps(doc))
+                    c.run_case, c.run_cross = (lambda *a, **k: first), (lambda *a, **k: later)
+                    c.run_swap = lambda *a, **k: {"cross": first, "back": later}
+                    c.load_exceptions, c.load_cases = (lambda _: [e]), (lambda _: [])
+                    args = argparse.Namespace(golden=root, bin="b", go=None, live=False, reference=False, jobs=1, duckdb="", strict=True,
+                                              verbose=False, results=str(root / "out"))
+                    with contextlib.redirect_stdout(io.StringIO()) as out:
+                        return c.cmd_check(args, [case]), out.getvalue()
+                back = {**case, "back": [{}], "live": "todo"}
+                for doc, one in ((plain, case), (swap, back)):
+                    for first, later in ((extra, same), (same, extra)):
+                        self.assertEqual(check(doc, one, first, later)[0], 0)
+                        self.assertEqual(check(doc, one, first, later, {**entry, "case": "u/y"})[0], 1)
+                    code, out = check(doc, one, same, same)
+                    self.assertEqual((code, "UNUSED" in out), (1, True))
+        finally:
+            c.run_case, c.run_cross, c.run_swap, c.load_exceptions, c.load_cases = real
 
     def test_tables_of_the_list(self):
         good = 'case = "wal/recover"\nfile = "f"\nkey = "arc:tags"\nvalue = "host"\nspec = "docs/spec/wal.md"\nreason = "r"\n'
-        cases, here = [{"name": "wal/recover"}], c.HERE
+        cases, here = [{"name": "wal/recover"}, {"name": "wal/off"}], c.HERE
         with tempfile.TemporaryDirectory() as d:
             root = Path(d).resolve()
             (root / "docs/spec").mkdir(parents=True)
@@ -227,7 +278,8 @@ class Exceptions(unittest.TestCase):
             c.HERE = root / "conformance"
             try:
                 for text, fine in ((f"[[metadata]]\n{good}", True), (f"[[metdata]]\n{good}", False), (f"[[exception]]\n{good}", False),
-                                   ("[[metadata]]\n" + good.replace("arc:tags", "arc:other"), False), ("[[metadata]]\n" + good.replace("wal/recover", "wal/x"), False)):
+                                   ("[[metadata]]\n" + good.replace("arc:tags", "arc:other"), False), ("[[metadata]]\n" + good.replace("wal/recover", "wal/x"), False),
+                                   ("[[metadata]]\n" + good.replace("wal/recover", "wal/off"), False)):
                     (c.HERE / "exceptions.toml").write_text(text)
                     if fine:
                         self.assertEqual([e["id"] for e in c.load_exceptions(cases)], ["metadata #1"])

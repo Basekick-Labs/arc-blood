@@ -37,7 +37,7 @@ conform.py check --bin arc-go --go arc-go --reference        # Go Arc against it
 
 `exceptions.toml` is the whole list for answers and for the metadata of files. Arc's own messages, status codes and JSON shape match exactly; only wording from Go's runtime or a third-party library may differ, only inside an `error` member, and only when the unit's spec records it and names the case. An entry that is no longer needed fails the check. Entries reach JSON answers only, not errors inside MessagePack answers.
 
-A `[[metadata]]` entry there allows one more entry in the metadata of a Parquet file: this file, this key, this value. Everything else in the file must still be the same.
+A `[[metadata]]` entry there allows one more entry in the metadata of a Parquet file: this file, this key, this value. Everything else in the file must still be the same. At most one per file, and only in `data/arc`, not in backups. When only the live half of a swap case needs it, `case` is `<case>+live`.
 
 On disk there is one more: the storage root can hold `.compaction-jobs.lock` and `.compaction-jobs-held.lock`, which Go Arc does not have. With them a server notices a compaction job that an earlier server left running (`docs/spec/compaction.md`, section 5.1). The check skips these two names there, and only while the files are empty.
 

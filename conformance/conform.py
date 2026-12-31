@@ -1400,18 +1400,24 @@ def compare_steps(want, got, label="", exceptions=(), used=None):
 
 
 def without_metadata(want, got, exceptions, used):
-    """got without the entries in the metadata of files that exceptions.toml has. The recording
-    must not have an entry of that name in any file of that name."""
-    for e in exceptions:
-        extra = {"key": e.get("key"), "value": e.get("value")}
-        if "file" not in e or any(kv["key"] == e["key"] for w in want if w["path"] == e["file"] for kv in w.get("key_value") or []):
-            continue
+    """got, where a file that is a recorded one but for an entry in its metadata that
+    exceptions.toml has is without that entry. Several files can have the same name."""
+    def content(e):
+        return json.dumps({k: v for k, v in e.items() if k != "info"}, sort_keys=True)
+    left, got = collections.Counter(map(content, want)), list(got)
+    for pick in (None, *(e for e in exceptions if "file" in e)):
         for i, g in enumerate(got):
-            kvs = g.get("key_value") or []
-            if g["path"] == e["file"] and [kv for kv in kvs if kv["key"] == e["key"]] == [extra]:
-                got = [*got[:i], {**g, "key_value": [kv for kv in kvs if kv != extra]}, *got[i + 1:]]
-                used.add(e["id"])
-    return in_order(got)                            # files with the same name are sorted by content
+            if pick:
+                extra, kvs = {"key": pick["key"], "value": pick["value"]}, g.get("key_value") or []
+                if g["path"] != pick["file"] or [kv for kv in kvs if kv["key"] == pick["key"]] != [extra]:
+                    continue
+                g = {**g, "key_value": [kv for kv in kvs if kv != extra] or None}
+            if left[content(g)] > 0:
+                left[content(g)] -= 1
+                if pick:
+                    got[i] = g
+                    used.add(pick["id"])
+    return in_order(got)
 
 
 def compare_disk(want, got, exceptions=(), used=None):
