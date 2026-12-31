@@ -14,7 +14,7 @@ TEMP_ROOT puts the temporary directory elsewhere, such as on another file system
 first four.
 A kill does not lose what the system holds in memory: recovery_tests.blood simulates a power loss.
 """
-import collections, glob, json, os, random, select, shutil, signal, subprocess, sys, tempfile, time
+import collections, fcntl, glob, json, os, random, select, shutil, signal, subprocess, sys, tempfile, time
 
 BIN = os.path.abspath(sys.argv[1]); MODE = sys.argv[2]
 ROUNDS = int(sys.argv[3]) if len(sys.argv) > 3 else 0
@@ -111,7 +111,7 @@ def steps(seed_dir, total):
         assert os.listdir(t) == [], ('left in the temporary directory', os.listdir(t))
         c.run(t); c.check(True); c.drop()
     for w in ('manifest=no output=no inputs=all', 'manifest=yes output=no inputs=all', 'manifest=yes output=yes inputs=all',
-              'manifest=yes output=yes inputs=some', 'manifest=yes output=yes inputs=none'):
+              'manifest=yes output=yes inputs=some', 'manifest=yes output=yes inputs=none', 'manifest=no output=yes inputs=none'):
         assert seen[w], ('no kill in the window', w, dict(seen))
     print('every disk call up to %d' % (at - 1))
 
@@ -206,7 +206,14 @@ def ends(seed_dir, total):
     done = by_hand(c, c.temp())
     assert done.returncode == 1 and 'in use by a server' in done.stderr, done
     os.remove(hangs); assert p.wait(60) == 0
-    c.check(True); c.drop(); print('no job by hand next to a server at work')
+    c.check(True); c.drop()
+    # Each lock alone: a server that has no child just now, and a child whose server is gone.
+    c = Case(seed_dir, total)
+    for name in LOCKS:
+        with open(c.root + '/' + name, 'w') as f:
+            fcntl.flock(f, fcntl.LOCK_SH); done = by_hand(c, c.temp())
+        assert done.returncode == 1 and 'in use by a server' in done.stderr, (name, done)
+    c.drop(); print('no job by hand next to a server at work')
 
     c = Case(seed_dir, total); deaf = c.dir + '/deaf'
     with open(deaf, 'w') as f: f.write('#!/bin/sh\nsleep 60\n')
