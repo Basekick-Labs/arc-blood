@@ -180,7 +180,7 @@ S3 details: region defaults to `us-east-1`. A scheme written in the endpoint win
 
 ## 4a. Azure Blob storage
 
-`pkg/arc_azure`. So far it has addresses, logins and signatures; the server does not use it yet. The package has not sent a request yet. What is marked **[run]** about answers comes from `scripts/azure_probe.py` on the emulator Azurite 3.38. The script is ready to ask a real account the same, and nobody has done that yet.
+`pkg/arc_azure`. So far it has addresses, logins, signatures and the requests for small objects, reads, deletes and listings; the server does not use it yet. What is marked **[run]** about answers comes from the emulator Azurite 3.38, not from Azure. `scripts/azure_probe.py` is ready to ask a real account, and nobody has done that yet.
 
 **Logins** (`find`). The first that is set counts, as in Go: connection string, SAS token, account key, managed identity. The last one is refused, because it is not supported yet **[diff]**.
 
@@ -189,6 +189,21 @@ S3 details: region defaults to `us-east-1`. A scheme written in the endpoint win
 - `find` refuses more than Go **[diff]**. Most of it would fail at the first request: a container name that does not follow the rule of Azure for ordinary containers, so `$root` and `$web` too; an account name with other characters than letters and digits; an empty account key, which Go sends without a signature; a SAS without `sig`, or with a character that a SAS never has; an endpoint without `http://` or `https://`, with a user, a query, a fragment or a `%`, or with a port that is not 1 to 65535. A host can have `_`, as in Docker Compose, but cannot be an IPv6 address, because the HTTP client of Blood does not connect to those. No text repeats the value.
 
 **Signatures** (`sign`): Shared Key, with the results of `azblob` 1.8.0 for twelve requests **[run]**. The `x-ms-` headers are sorted without their hyphens, and `_` comes before digits and letters. The date is only in `x-ms-date`. A signed request is good for 15 minutes, so each try has to be signed again. A SAS goes into the query as it is, so such a URL is a secret.
+
+**Requests** (`object.blood`; the parts that S3 has too are in `pkg/store_http`):
+
+- Three tries with pauses, time-outs, and failures that say whether something can have happened, as for S3. Azure's library for Go makes four **[diff]**. Tried again: 408, 429, 500, 502, 503, 504 and a broken connection. A change counts as unknown after a broken connection, a 408, any answer from 500 on, and any answer without a code of Azure.
+- Only the one status that Azure documents for a request counts as success, and only with `x-ms-request-id`. Another good answer can be the page of something in between: it is an error, and a change counts as unknown.
+- An error is told by the code of Azure, never by the status alone: 404 `ContainerNotFound`, or a 404 without a code, is an error and not "no object". Go takes a missing container for "nothing to delete" **[diff]**.
+- The account key, the whole SAS and its signature are taken out of every message, as they are and percent-encoded in any way, once or several times.
+- An object with the metadata `arcvoid` counts as missing in every call, also in one with an offset or a version; a write with the condition "no object" replaces it, and is an error when after ten attempts such objects still come and go. A listing counts such objects apart. A listing of one level can show a name with `/` below which there are only such objects. Go Arc does not know the mark: on a container that it shares with the port it would list such an object while one is there.
+- A small object is replaced or created with a condition (`put_if`), and looked up when the answer is lost or a refusal can be the second of two.
+- A read must bring a version and, from an offset on, reach the end of the object that the answer names. A name in a listing that cannot be decoded is an error, not left out.
+- When Azure gives no length for an object, Go looks for it in a listing; here it is an error **[diff]**.
+- A range from the end of the object on is refused with 416 by Azure (documented); Azurite answers 206 with nothing **[run]**. Both are errors here, so a caller must not ask.
+- Not yet: deletes in one request for many objects, which Go has (256 at a time).
+
+`scripts/azure_steps.py` runs the calls on Azurite in CI, with names of other characters and a listing of more than one page. Broken connections, refusals and strange answers are in the unit tests.
 
 **How an upload that failed is kept from appearing later** (planned). Azure has no id of an upload and no request that ends one: whoever commits a list of blocks makes the object. The rules:
 
@@ -215,6 +230,8 @@ Each needs a pinning test.
 | `.part` names in `list_unusable` | left out | reported |
 
 GCS also refuses negative offsets.
+
+**One check for all of them**: `storage.broken_promises` in `pkg/storage/promises.blood` uses a store as the server does and returns what is wrong, in words. It covers whole objects or none, `settle`, reads that never mix two objects, listings, deletes, names and secrets in error texts. The local store and `S3Storage` pass it in memory, the local store also on disk, and `S3Storage` on SeaweedFS in CI (`scripts/store_promises.py`) **[run]**. A new store has to pass it too. It does not check `write_if` (the program for real stores asks `keeps_conditions`), `adopt`, a wrong size or listings of many pages, and it cannot see what a lost answer, a kill or another process does; the tests of each store do that.
 
 ## 6. Support by kind
 
@@ -327,11 +344,11 @@ SeaweedFS traps for tests **[run]**: with the default volume count it answers 50
 4. Local: if absent, resume and the other staging calls, move. (`adopt`, `remove_dir`, `sync`, `list_staged`, `delete_staged` and `list_unusable` are done.)
 5. S3, in small steps: signing and addresses (`pkg/arc_s3`, **done**); client, errors, retries, single put, reads, listings, deletes and multipart (**done**); the layer in `pkg/arc_s3`; private CA; DuckDB; the server (**done**). Open: roles of machines and pods, row deletes on S3.
 6. S3: server-side copy, if absent.
-7. Azure (section 4a): logins, addresses and signatures (`pkg/arc_azure`, **done**); then the client, uploads that cannot appear later, the layer, queries, the server; managed identity last.
+7. Azure (section 4a): logins, addresses, signatures and the client (`pkg/arc_azure`, **done**); then uploads that cannot appear later, the layer, queries, the server; managed identity last.
 8. GCS: metadata-server credentials. A key file fails at startup (section 10).
 9. Overlap check and the retired-file delete journal, when backup and compaction need them.
 
-Slice 7 will be tested with the emulator Azurite, not with a real account; slice 8 needs a fake of its own. S3 runs in CI against SeaweedFS, as in Go Arc.
+Slice 7 is tested with the emulator Azurite, not with a real account; slice 8 needs a fake of its own. S3 runs in CI against SeaweedFS, as in Go Arc.
 
 ## Before another server uses this directory
 

@@ -10,12 +10,13 @@
     python3 pkg/compaction_crash/crash.py target/compaction_crash replace        # a DELETE that replaces a file
     python3 pkg/compaction_crash/crash.py target/compaction_crash engine         # whole cycles over both tiers
     python3 pkg/compaction_crash/crash.py target/compaction_crash remote 5       # the same on an object store, at every 5th call
+    python3 pkg/compaction_crash/crash.py target/compaction_crash far            # `replace` on an object store
     python3 pkg/compaction_crash/crash.py target/compaction_crash ends           # signals, limits, a dead server
     python3 pkg/compaction_crash/crash.py target/compaction_crash child 100 1    # at random moments, seed 1
     python3 pkg/compaction_crash/crash.py target/compaction_crash server 100 1   # the server, with a new one at once
 
 TEMP_ROOT puts the temporary directory elsewhere, such as on another file system. CI runs the
-first seven and `remote 5`.
+first six, `far`, `ends` and `remote 5`.
 A kill does not lose what the system holds in memory: recovery_tests.blood simulates a power loss.
 """
 import collections, fcntl, glob, json, os, random, select, shutil, signal, subprocess, sys, tempfile, time
@@ -199,7 +200,7 @@ def by_hand(c, temp, **more):
                partition_time='2026-03-01T00:00:00Z', sort_keys=['time'], **more)
     return subprocess.run([BIN, 'compact', '--job-stdin'], input=json.dumps(job), capture_output=True, text=True, timeout=120)
 
-def replace(seed_dir, total):
+def replace(seed_dir, total, **env):
     """A server that dies at each disk call while it replaces a file. Afterwards there is the old file or
     the new one, never both and never none, and never the old one once the DELETE was answered."""
     first, other = (lambda f: (f[0], f[-1]))(sorted(glob.glob(seed_dir + '/db/**/*.parquet', recursive=True)))
@@ -218,7 +219,7 @@ def replace(seed_dir, total):
             for f in c.parquet():
                 if os.path.basename(f) not in names: os.remove(f)
             shutil.copy(made, t + '/made.parquet')
-            p = c.start(t, REPLACE=t + '/made.parquet', EMPTY=empty, SERVER_CRASH_AT=at); out, err = p.communicate(timeout=120)
+            p = c.start(t, REPLACE=t + '/made.parquet', EMPTY=empty, SERVER_CRASH_AT=at, **env); out, err = p.communicate(timeout=120)
             answered = 'JobOutcome.Merged' in out
             assert all(r[0] == after for r in rows_read(out)), out
             if p.returncode == 0:
@@ -230,14 +231,14 @@ def replace(seed_dir, total):
                 # The next server dies as well, at each of its own disk calls. The rows stay the new ones.
                 while True:
                     again += 1; d = Case(c.root, total)
-                    q = d.start(d.temp(), STAY=1, SERVER_CRASH_AT=again); text, err = q.communicate(timeout=120)
+                    q = d.start(d.temp(), STAY=1, SERVER_CRASH_AT=again, **env); text, err = q.communicate(timeout=120)
                     assert all(r[0] == after for r in rows_read(text)), (again, text)
                     if q.returncode == 0: d.drop(); break
                     assert q.returncode == -signal.SIGKILL, (again, q.returncode, text, err)
-                    third = d.run(d.temp(), STAY=1)
+                    third = d.run(d.temp(), STAY=1, **env)
                     assert [r[0] for r in rows_read(third)] == [after] * 2 and not d.manifests() and len(d.parquet()) == 1, (again, third)
                     d.drop()
-            now = c.run(c.temp(), STAY=1); r = rows_read(now)
+            now = c.run(c.temp(), STAY=1, **env); r = rows_read(now)
             assert len(r) == 2 and r[0][:3] == r[1][:3] and r[0][0] in (before, after) and r[0][0] == r[0][1] and r[0][2] == 'sure=true', (at, now)
             assert not (answered and r[0][0] == before), (at, out, now)
             files = c.parquet(); n = sql("SELECT count(*) n FROM read_parquet(%s)" % files)[0]['n']
@@ -246,6 +247,46 @@ def replace(seed_dir, total):
             c.drop()
         assert again > 1 and ends['old'] and ends['new after the answer'] and ends['new before the answer'], ends
         print('replaced by %s: every disk call up to %d, then up to %d of the next server: %s' % ('nothing' if empty else '%d rows' % keep, at - 1, again - 1, dict(ends)))
+
+        if env: replace_unanswered(seed_dir, total, names, made, empty, before, after)
+
+def replace_unanswered(seed_dir, total, names, made, empty, before, after):
+    """The same on an object store where one change in turn gets no answer, or that is away for a while. What `replace_file`
+    says is true: after `Merged` it is always the new file, and after a failure that is not `open` always the old one."""
+    # At most 5 changes. The last kind is an upload that gets no answer and arrives later, with an outage at each of the calls after it.
+    kinds = [('LOSE', dict(HOW=h), 7) for h in (0, 1, 2)] + [('LOSE', dict(HOW=2, AGAIN=1), 3), ('DOWN', {}, 60), ('DOWN', dict(LOSE=2, HOW=2), 40)]
+    for who, more, last in kinds:
+        ends = collections.Counter(); late = 0
+        for at in range(1, last + 1):
+            c = Case(seed_dir, total); t = c.temp()
+            for f in c.parquet():
+                if os.path.basename(f) not in names: os.remove(f)
+            shutil.copy(made, t + '/made.parquet')
+            p = c.start(t, REPLACE=t + '/made.parquet', EMPTY=empty, REMOTE=1, **{**more, who: at}); out, err = p.communicate(timeout=120)
+            # An outage before the start of the job.
+            assert p.returncode == 0 or p.returncode == 1 and 'replaced' not in out, (who, more, at, p.returncode, out, err)
+            said = 'new' if 'JobOutcome.Merged' in out else 'open' if 'open: true' in out else 'old' if 'replaced' in out else 'none'
+            may = dict(new=[after], old=[before], none=[before], open=[before, after])[said]
+            if 'again' in out:
+                assert 'again JobOutcome.Merged' in out and said == 'new', out
+                may = [before, after]; said = 'again'; late += 'late 1' in out
+            for _ in range(3):
+                out += c.run(c.temp(), STAY=1, REMOTE=1)
+                if not c.manifests(): break
+            counts = [r[:2] for r in rows_read(out)]
+            assert counts and all(n == d and n in may for n, d in counts), (who, more, at, said, out)
+            # Once it is the new file it stays that.
+            assert [n for n, _ in counts] == sorted((n for n, _ in counts), key=lambda n: n == after), (who, more, at, out)
+            left = c.parquet(); n = sql("SELECT count(*) n FROM read_parquet(%s)" % left)[0]['n']
+            assert not c.manifests() and str(n) == counts[-1][0] and len(left) == (1 + empty if str(n) == before else 1), (who, more, at, said, left, c.manifests(), out)
+            assert said != 'again' or str(n) == after, (at, out)
+            ends[said + (': new' if str(n) == after else ': old')] += 1
+            c.drop()
+        # A change that was made is found although its answer is lost. One that was not made fails the job.
+        want = {'LOSE': [{'new: new'}, {'new: new', 'old: old'}, {'new: new', 'old: old'}][more.get('HOW', 0)], 'DOWN': {'open: old', 'open: new'}}[who]
+        if 'AGAIN' in more: want = {'again: new'}; assert late, 'nothing arrived late'
+        assert want <= set(ends) and (who == 'DOWN' or 'AGAIN' in more or want == set(ends)), (who, more, ends)
+        print('  %s%s: what it said, and what it is in the end: %s' % (who, more or '', dict(ends)))
 
 def remote(seed_dir, total):
     """Whole cycles on what plays an object store: killed as in `engine`, and with each change in turn that gets no answer, and with outages."""
@@ -402,9 +443,9 @@ def alive(pid):
 
 base = tempfile.mkdtemp(prefix='compaction-seed-')
 try:
-    files, rows = (6, 200) if MODE in ('steps', 'frozen', 'late', 'reads', 'replace', 'engine', 'remote') else (40, 40000)
+    files, rows = (6, 200) if MODE in ('steps', 'frozen', 'late', 'reads', 'replace', 'far', 'engine', 'remote') else (40, 40000)
     make(base + '/data', files, rows)
-    dict(steps=steps, frozen=frozen, late=late, reads=reads, ends=ends, replace=replace, engine=engine, remote=remote).get(MODE, random_kills)(base + '/data', files * rows)
+    dict(steps=steps, frozen=frozen, late=late, reads=reads, ends=ends, replace=replace, far=lambda s, n: replace(s, n, REMOTE=1), engine=engine, remote=remote).get(MODE, random_kills)(base + '/data', files * rows)
     for w, n in sorted(seen.items()): print('%5d  %s' % (n, w))
     print('ok')
 finally:

@@ -352,7 +352,7 @@ Keys of `backup.targets.*` are built per target and are not listed. Every variab
 | `metrics.timeseries_interval_seconds` | `ARC_METRICS_TIMESERIES_INTERVAL_SECONDS` | int | `5` | 3156 |
 | `metrics.timeseries_retention_minutes` | `ARC_METRICS_TIMESERIES_RETENTION_MINUTES` | int | `30` | 3155 |
 
-## mqtt (not assigned yet)
+## mqtt
 
 | Key | Variable | Type | Default | Line |
 |---|---|---|---|---|
