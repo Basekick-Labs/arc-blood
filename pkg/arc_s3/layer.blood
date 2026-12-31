@@ -1,0 +1,474 @@
+/// `storage.Storage` for stores on S3. Calls for other stores go on to the layer below.
+namespace arc_s3
+
+pub struct S3Store {
+    pub id: storage.StoreId
+    pub place: Place
+    /// Checked by `storage.validate_object_prefix`: "" or with a `/` at the end.
+    pub prefix: str = ""
+}
+
+/// The keys to a store. They are asked for at the start of every operation, and for each part and block, so
+/// they can change while the server runs.
+pub shareable service Keys {
+    fn current(on: storage.StoreId) -> Credentials;
+}
+
+pub layer Keys.Fixed(all: Vec<(storage.StoreId, Credentials)>): Keys {
+    fn current(on: storage.StoreId) -> Credentials {
+        for (id, c) in all { if id == on { return c.clone() } }
+        Credentials { key_id: "", secret: "" }
+    }
+}
+
+/// The size of a part of an upload, and of a block of an object that is read piece by piece. A store wants
+/// parts of [[MIN_PART]] or more, and says so only at the end of an upload.
+pub struct Pieces { pub part: u64 = 16_777_216, pub block: u64 = 8_388_608 }
+
+/// How long a bucket that was there is taken to be there, as in Go.
+priv const BUCKET_NS: u64 = 60_000_000_000
+
+struct Bucket { id: storage.StoreId, name: str, at: Address, prefix: str }
+
+struct Sending { key: str, upload: Upload, held: Vec<u8>, part: u64, size: Option<u64>, sent: u64, alone: bool }
+
+/// `block` begins at `start` and has at most `size` bytes. `total` and `etag` are "not known" before the first piece.
+struct Reading { key: str, size: u64, at: u64, start: u64, block: Vec<u8>, total: Option<u64>, etag: str }
+
+struct Work {
+    next: u64 = 1
+    sending: std.Map<u64, Sending> = std.Map.new()
+    reading: std.Map<u64, Reading> = std.Map.new()
+    /// When each bucket was last seen, by its place in the list.
+    seen: std.Map<u64, u64> = std.Map.new()
+}
+
+priv fn open_buckets(stores: [S3Store]) -> Vec<Bucket> fails { storage.Error } {
+    let out: Vec<Bucket> = []
+    for s in stores {
+        if out.any({ b => b.id == s.id }) { fail storage.Error { kind: .Other, text: "storage: store ${s.id} is configured twice" } }
+        let prefix = storage.validate_object_prefix(s.prefix)?
+        let at = locate(s.place) catch { e => fail storage.Error { kind: .Other, text: e.text.clone() } }
+        out.push(Bucket { id: s.id, name: s.place.bucket.clone(), at, prefix })
+    }
+    out
+}
+
+priv const MOST_BYTES: u64 = 1_073_741_824
+
+priv fn check_pieces(p: Pieces) -> Pieces fails { storage.Error } {
+    if p.part == 0 || p.block == 0 || p.part > MOST_BYTES || p.block > MOST_BYTES { fail storage.Error { kind: .Other, text: "storage: parts and blocks for S3 must have 1 byte to 1 GiB" } }
+    p.clone()
+}
+
+/// Drops the parts of an upload that ends early. In a `defer`, because a request of a task that was
+/// cancelled does not run otherwise. If it fails, the parts stay until `settle`, or a rule of the bucket.
+priv fn drop_parts(b: Bucket, u: Upload) needs { Keys, http.Client, std.sys.Clock, std.tasks.Tasks } {
+    defer { let _ = try u.abort(b.at, Keys.current(b.id)) }
+}
+
+priv fn find_bucket(all: Vec<Bucket>, on: storage.StoreId) -> Option<u64> {
+    for i in 0..all.len() { if all[i].id == on { return .Some(i) } }
+    .None
+}
+
+/// The name of an object in its bucket.
+priv fn name_in(b: Bucket, key: str) -> str fails { storage.Error } {
+    storage.validate_key(key)?
+    "${b.prefix}$key"
+}
+
+priv fn listing_of(b: Bucket, prefix: str, level: bool) -> Listing fails { storage.Error } {
+    storage.validate_list_prefix(prefix)?
+    Listing.of("${b.prefix}$prefix", level)
+}
+
+/// `writes`: the caller must learn when it can have happened. A delete is simply repeated.
+fn as_error(f: Failure, what: str, operation: str, writes: bool) -> storage.Error {
+    let text = "$what: ${f.text(operation)}"
+    if f.code == "NoSuchBucket" { text.push(": storage: bucket or container does not exist") }
+    let kind: storage.ErrorKind = if writes && f.unsure {
+        .OutcomeUnknown
+    } else if f.what == .Cancelled {
+        .Caller
+    } else if f.code == "NoSuchBucket" {
+        .StoreNotFound
+    } else if f.code == "NoSuchKey" {
+        .ObjectNotFound
+    } else if f.status == 401 || f.status == 403 {
+        .Denied
+    } else if f.status == 507 || f.code == "XMinioStorageFull" {
+        .NoSpace
+    } else if f.transient {
+        .Transient
+    } else {
+        .Other
+    }
+    storage.Error { kind, text }
+}
+
+/// Looks an object up. A missing bucket is an error: it says nothing about its objects.
+priv fn look(b: Bucket, i: u64, work: std.sync.Shared<std.sync.Mutex<Work>>, key: str, what: str) -> Option<Head>
+    needs { Keys, http.Client, std.sys.Clock, std.tasks.Tasks } fails { storage.Error } {
+    let c = Keys.current(b.id)
+    let name = name_in(b, key)?
+    let found = head(b.at, c, name) catch { f => fail as_error(f, what, "HeadObject", false) }
+    let now = std.sys.Clock.now()
+    if found is .None {
+        let seen = work.with_mutex { mut w => w.seen.get(i) ?? 0 }
+        if seen > 0 && now.saturating_sub(seen) < BUCKET_NS { return found }
+        match try has_bucket(b.at, c) {
+            .Ok(there) => if !there { fail storage.Error { kind: .StoreNotFound, text: "$what: bucket ${b.name}: storage: bucket or container does not exist" } }
+            // As in Go, only a clear "no bucket" counts. But nothing is known, so the next look asks again.
+            .Err(_) => return found
+        }
+    }
+    let _ = work.with_mutex { mut w => w.seen.insert(i, std.num.max(now, 1)) }
+    found
+}
+
+/// What a listing is asked for: names that a key can have, the first of them, or all others.
+@derive(Copy, Eq)
+enum Wanted { Usable, First, Unusable }
+
+/// Everything below a prefix. Consoles and tools also make objects that no key can name, such as those
+/// that end in `/`.
+priv fn list_all(b: Bucket, prefix: str, wanted: Wanted) -> Vec<(storage.ObjectInfo, Option<storage.Error>)>
+    needs { Keys, http.Client, std.sys.Clock, std.tasks.Tasks } fails { storage.Error } {
+    let out: Vec<(storage.ObjectInfo, Option<storage.Error>)> = []
+    let l = listing_of(b, prefix, false)?
+    loop {
+        let page = l.next(b.at, Keys.current(b.id)) catch { f => fail as_error(f, "failed to list S3 objects", "ListObjectsV2", false) }
+        let .Some(p) = page else { return out }
+        for o in p.objects {
+            let key = o.key[b.prefix.len()..].clone()
+            let why: Option<storage.Error> = match try storage.validate_key(key) { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+            if (why is .None) == (wanted == .Unusable) { continue }
+            out.push((storage.ObjectInfo { path: key, size: o.size, modified: o.modified }, why))
+            if wanted == .First { return out }
+        }
+    }
+}
+
+/// Sends full parts, and with `end` also the rest.
+priv fn send_parts(b: Bucket, mut s: Sending, end: bool) needs { Keys, http.Client, std.sys.Clock, std.tasks.Tasks } fails { storage.Error } {
+    let from: u64 = 0
+    while s.held.len() - from >= s.part || end && (from < s.held.len() || s.upload.is_empty()) {
+        let to = std.num.min(s.held.len(), from + s.part)
+        s.upload.push(b.at, Keys.current(b.id), s.held[from..to]) catch { f => fail as_error(f, "failed streamed upload to S3", "UploadPart", false) }
+        from = to
+    }
+    if from > 0 { s.held = s.held[from..].to_vec() }
+}
+
+pub layer S3Storage(stores: Vec<S3Store>, pieces: Pieces): storage.Storage
+    needs { storage.Storage, Keys, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { storage.Error } {
+    let all: Vec<Bucket> = open_buckets(stores)?
+    let sizes: Pieces = check_pieces(pieces)?
+    let work: std.sync.Shared<std.sync.Mutex<Work>> = std.sync.Shared.new_mutex(Work {})
+
+    fn configured(on: storage.StoreId) -> Option<storage.StoreInfo> {
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.configured(on) }
+        let b = all[i]
+        .Some(storage.StoreInfo { kind: .S3, root: "s3://${b.name}/${b.prefix}", prefix: b.prefix.clone(), folds_names: false, folds_case: false })
+    }
+
+    fn write(on: storage.StoreId, key: str, body: [u8]) fails { storage.Error } {
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.write(on, key, body)? }
+        let b = all[i]
+        let name = name_in(b, key)?
+        put(b.at, Keys.current(on), name, body, content_type(key)) catch { f => fail as_error(f, "failed to write to S3", "PutObject", true) }
+    }
+
+    fn begin(on: storage.StoreId, key: str, opts: storage.WriteOpts) -> storage.Writer fails { storage.Error } {
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.begin(on, key, opts)? }
+        let b = all[i]
+        let name = name_in(b, key)?
+        // A very large object needs larger parts, because their number is limited.
+        let part = std.num.max(sizes.part, (opts.size ?? 0) / MAX_PARTS + 1)
+        let mark = std.enc.hex_str(std.sys.Random.bytes(16) catch { _ => fail storage.Error { kind: .Other, text: "failed streamed upload to S3: no random bytes" } })
+        let upload = begin(b.at, Keys.current(on), name, content_type(key), mark) catch { f => fail as_error(f, "failed streamed upload to S3", "CreateMultipartUpload", false) }
+        let slot = work.with_mutex { mut w =>
+            let n = w.next
+            w.next += 1
+            let _ = w.sending.insert(n, Sending { key: key.clone(), upload, held: [], part, size: opts.size, sent: 0, alone: opts.alone })
+            n
+        }
+        storage.Writer.remote(on, key, slot)
+    }
+
+    fn push(mut w: storage.Writer, chunk: [u8]) fails { storage.Error } {
+        let .Some(slot) = w.slot() else { return storage.Storage.push(mut w, chunk)? }
+        let .Some(i) = find_bucket(all, w.store()) else { return storage.Storage.push(mut w, chunk)? }
+        let taken = work.with_mutex { mut x => x.sending.remove(slot) }
+        let .Some(s) = taken else { fail storage.Error { kind: .Other, text: "failed streamed upload to S3: an earlier part was not sent" } }
+        s.held.push_bytes(chunk)
+        s.sent += chunk.len()
+        let r = try send_parts(all[i], mut s, false)
+        if r is .Err(e) {
+            // Without this part there is nothing to complete.
+            drop_parts(all[i], s.upload)
+            fail e.clone()
+        }
+        let _ = work.with_mutex { mut x => x.sending.insert(slot, s) }
+    }
+
+    fn commit(move w: storage.Writer) fails { storage.Error } {
+        let on = w.store()
+        let .Some(slot) = w.slot() else { return storage.Storage.commit(move w)? }
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.commit(move w)? }
+        let _ = storage.Writer.into_slot(move w)
+        let b = all[i]
+        let taken = work.with_mutex { mut x => x.sending.remove(slot) }
+        let .Some(s) = taken else { fail storage.Error { kind: .Other, text: "failed streamed upload to S3: an earlier part was not sent" } }
+        let ready = if s.size is .Some(n) && n != s.sent {
+            let why = if s.sent < n { "body ended after ${s.sent} of $n bytes" } else { "body continues past the declared $n bytes" }
+            Result<(), storage.Error>.Err(storage.Error { kind: .Caller, text: "failed streamed upload to S3: s3: body length does not match the declared size: $why" })
+        } else { try send_parts(b, mut s, true) }
+        if ready is .Err(e) {
+            drop_parts(b, s.upload)
+            fail e.clone()
+        }
+        s.upload.complete(b.at, Keys.current(on), s.alone) catch { f => fail as_error(f, "failed streamed upload to S3", "CompleteMultipartUpload", true) }
+    }
+
+    fn abort(move w: storage.Writer) {
+        let on = w.store()
+        let slot = w.slot()
+        let i = find_bucket(all, on)
+        if slot is .None || i is .None { return storage.Storage.abort(move w) }
+        let _ = storage.Writer.into_slot(move w)
+        let taken = work.with_mutex { mut x => x.sending.remove(slot ?? 0) }
+        if taken is .Some(s) { drop_parts(all[i ?? 0], s.upload) }
+    }
+
+    fn adopt(on: storage.StoreId, key: str, file: str) fails { storage.Error } {
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.adopt(on, key, file)? }
+        let _ = name_in(all[i], key)?
+        fail storage.Error { kind: .Unsupported, text: "storage: an object store cannot take over a local file" }
+    }
+
+    /// An object store answers only when the object is safe, so it is enough that it is there.
+    fn sync(on: storage.StoreId, key: str) fails { storage.Error } {
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.sync(on, key)? }
+        if look(all[i], i, work, key, "HeadObject $key")? is .None { fail storage.Error { kind: .ObjectNotFound, text: "HeadObject $key: file not found: $key" } }
+    }
+
+    fn settle(on: storage.StoreId, key: str) fails { storage.Error } {
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.settle(on, key)? }
+        let name = name_in(all[i], key)?
+        settle(all[i].at, Keys.current(on), name) catch { f => fail as_error(f, "failed to end uploads to S3", "ListMultipartUploads", false) }
+    }
+
+    fn read(on: storage.StoreId, key: str) -> Vec<u8> fails { storage.Error } {
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.read(on, key)? }
+        let r = Reading { key: key.clone(), size: sizes.block, at: 0, start: 0, block: [], total: .None, etag: "" }
+        let out: Vec<u8> = []
+        loop {
+            let data = read_on(all[i], mut r, sizes.block)?
+            if data.is_empty() { return out }
+            out.push_bytes(data)
+        }
+    }
+
+    fn open(on: storage.StoreId, key: str, offset: i64) -> storage.Reader fails { storage.Error } {
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.open(on, key, offset)? }
+        if offset < 0 { fail storage.Error { kind: .Caller, text: "negative offset: $offset" } }
+        let r = Reading { key: key.clone(), size: sizes.block, at: offset.to_u64(), start: offset.to_u64(), block: [], total: .None, etag: "" }
+        fill(all[i], mut r)?
+        let slot = work.with_mutex { mut w =>
+            let n = w.next
+            w.next += 1
+            let _ = w.reading.insert(n, r)
+            n
+        }
+        storage.Reader.remote(on, key, slot)
+    }
+
+    fn next(mut r: storage.Reader, max: u64) -> Vec<u8> fails { storage.Error } {
+        let .Some(slot) = r.slot() else { return storage.Storage.next(mut r, max)? }
+        let .Some(i) = find_bucket(all, r.store()) else { return storage.Storage.next(mut r, max)? }
+        if max == 0 { fail storage.Error { kind: .Caller, text: "storage: a read of 0 bytes" } }
+        let taken = work.with_mutex { mut w => w.reading.remove(slot) }
+        let .Some(x) = taken else { fail storage.Error { kind: .Other, text: "failed to read from S3: the object is not open" } }
+        let data = try read_on(all[i], mut x, max)
+        let _ = work.with_mutex { mut w => w.reading.insert(slot, x) }
+        data?
+    }
+
+    fn close(move r: storage.Reader) {
+        let on = r.store()
+        let slot = r.slot()
+        if slot is .None || find_bucket(all, on) is .None { return storage.Storage.close(move r) }
+        let _ = storage.Reader.into_slot(move r)
+        let _ = work.with_mutex { mut w => w.reading.remove(slot ?? 0) }
+    }
+
+    fn size(on: storage.StoreId, key: str) -> Option<u64> fails { storage.Error } {
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.size(on, key)? }
+        match look(all[i], i, work, key, "HeadObject $key")? {
+            .Some(h) => .Some(h.size)
+            .None => .None
+        }
+    }
+
+    fn exists(on: storage.StoreId, key: str) -> bool fails { storage.Error } {
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.exists(on, key)? }
+        look(all[i], i, work, key, "failed to check S3 object existence")? is .Some(_)
+    }
+
+    fn list(on: storage.StoreId, prefix: str) -> Vec<storage.ObjectInfo> fails { storage.Error } {
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.list(on, prefix)? }
+        list_all(all[i], prefix, .Usable)?.map({ x => x.0.clone() })
+    }
+
+    fn list_keys(on: storage.StoreId, prefix: str) -> Vec<str> fails { storage.Error } {
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.list_keys(on, prefix)? }
+        list_all(all[i], prefix, .Usable)?.map({ x => x.0.path.clone() })
+    }
+
+    /// A listing of S3 is complete or an error.
+    fn list_strict(on: storage.StoreId, prefix: str) -> Vec<storage.ObjectInfo> fails { storage.Error } {
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.list_strict(on, prefix)? }
+        list_all(all[i], prefix, .Usable)?.map({ x => x.0.clone() })
+    }
+
+    fn list_level(on: storage.StoreId, prefix: str) -> storage.Level fails { storage.Error } {
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.list_level(on, prefix)? }
+        let b = all[i]
+        let dir = if prefix.is_empty() || prefix.ends_with("/") { prefix.clone() } else { "$prefix/" }
+        let l = listing_of(b, dir, true)?
+        let skip = b.prefix.len() + dir.len()
+        let out = storage.Level { dirs: [], files: [] }
+        loop {
+            let page = l.next(b.at, Keys.current(on)) catch { f => fail as_error(f, "failed to list S3 directories", "ListObjectsV2", false) }
+            let .Some(p) = page else { return out }
+            for x in p.prefixes {
+                let name = x[skip..].clone()
+                if name.ends_with("/") { name = name[..name.len() - 1].clone() }
+                if !name.is_empty() && !name.starts_with(".") { out.dirs.push(name) }
+            }
+            for o in p.objects {
+                let name = o.key[skip..].clone()
+                if name.contains("/") { fail storage.Error { kind: .Other, text: "failed to list S3 directories: the store does not list by directory" } }
+                if (try storage.validate_key(o.key[b.prefix.len()..])) is .Ok(_) { out.files.push(name) }
+            }
+        }
+    }
+
+    fn has_objects(on: storage.StoreId, prefix: str) -> bool fails { storage.Error } {
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.has_objects(on, prefix)? }
+        !list_all(all[i], prefix, .First)?.is_empty()
+    }
+
+    /// Parts of an upload have no name that a caller could use. `settle` removes them.
+    fn list_staged(on: storage.StoreId, prefix: str) -> Vec<storage.ObjectInfo> fails { storage.Error } {
+        if find_bucket(all, on) is .None { return storage.Storage.list_staged(on, prefix)? }
+        storage.validate_list_prefix(prefix)?
+        []
+    }
+
+    fn delete_staged(on: storage.StoreId, key: str) fails { storage.Error } {
+        if find_bucket(all, on) is .None { storage.Storage.delete_staged(on, key)? }
+    }
+
+    fn list_unusable(on: storage.StoreId, prefix: str) -> Vec<storage.Unusable> fails { storage.Error } {
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.list_unusable(on, prefix)? }
+        let out: Vec<storage.Unusable> = []
+        for (o, why) in list_all(all[i], prefix, .Unusable)? {
+            // An empty object that ends in `/` stands for a directory in many tools.
+            if why is .Some(e) && !(o.size == 0 && o.path.ends_with("/")) && !o.path.is_empty() {
+                out.push(storage.Unusable { path: o.path.clone(), size: o.size, modified: o.modified, unchecked_dir: false, why: e.clone() })
+            }
+        }
+        out
+    }
+
+    fn delete(on: storage.StoreId, key: str) fails { storage.Error } {
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.delete(on, key)? }
+        let name = name_in(all[i], key)?
+        delete(all[i].at, Keys.current(on), name) catch { f => fail as_error(f, "failed to delete from S3", "DeleteObject", false) }
+    }
+
+    fn delete_batch(on: storage.StoreId, keys: [str]) -> Vec<storage.KeyFailure> fails { storage.Error } {
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.delete_batch(on, keys)? }
+        let b = all[i]
+        let failed: Vec<storage.KeyFailure> = []
+        let names: Vec<str> = []
+        for key in keys {
+            match try name_in(b, key) {
+                .Ok(n) => names.push(n.clone())
+                .Err(e) => failed.push(storage.KeyFailure { key: key.clone(), error: e.clone() })
+            }
+        }
+        for (name, f) in delete_all(b.at, Keys.current(on), names) {
+            failed.push(storage.KeyFailure { key: name[b.prefix.len()..].clone(), error: as_error(f, "failed to delete batch from S3", "DeleteObjects", false) })
+        }
+        failed
+    }
+
+    /// The store has made a removal durable before it answers.
+    fn sync_removed(on: storage.StoreId, keys: [str]) fails { storage.Error } {
+        if find_bucket(all, on) is .None { storage.Storage.sync_removed(on, keys)? }
+    }
+
+    /// There are no directories.
+    fn remove_dir(on: storage.StoreId, path: str) fails { storage.Error } {
+        if find_bucket(all, on) is .None { storage.Storage.remove_dir(on, path)? }
+    }
+
+    /// Every spelling is a name of its own.
+    fn check_names(on: storage.StoreId, database: str, measurement: Option<str>) fails { storage.Error } {
+        if find_bucket(all, on) is .None { storage.Storage.check_names(on, database, measurement)? }
+    }
+
+    fn admit_names(on: storage.StoreId, database: str, measurement: str) fails { storage.Error } {
+        if find_bucket(all, on) is .None { storage.Storage.admit_names(on, database, measurement)? }
+    }
+}
+
+priv fn content_type(key: str) -> str { if key.ends_with(".parquet") { "application/vnd.apache.parquet" } else { "application/octet-stream" } }
+
+/// Fetches the block that begins at `r.at`. Every block must be of the same version of the object: the
+/// store is asked for that, and what it says is compared, too.
+priv fn fill(b: Bucket, mut r: Reading) needs { Keys, http.Client, std.sys.Clock, std.tasks.Tasks } fails { storage.Error } {
+    let c = Keys.current(b.id)
+    let name = name_in(b, r.key)?
+    let changed = storage.Error { kind: .Other, text: "failed to read from S3: the object ${r.key} was replaced while it was read; read it again from the start" }
+    match move (try get_piece(b.at, c, name, r.at, r.size, r.etag)) {
+        .Ok(p) => {
+            let Piece { data, total, etag } = move p
+            if r.total is .Some(n) {
+                if n != total || r.etag != etag { fail changed }
+            } else if etag.is_empty() && r.at + data.len() < total {
+                fail storage.Error { kind: .Other, text: "failed to read from S3: the store does not say which version of the object it sends" }
+            }
+            r.total = .Some(total)
+            r.etag = etag
+            r.start = r.at
+            r.block = data
+        }
+        .Err(f) => {
+            if r.total is .Some(_) && (f.status == 412 || f.status == 416) { fail changed }
+            if f.status != 416 { fail as_error(f, "failed to read from S3", "GetObject", false) }
+            // The offset is at the end or after it, also in an empty object.
+            let found = head(b.at, c, name) catch { e => fail as_error(e, "failed to read from S3", "HeadObject", false) }
+            let .Some(h) = found else { fail storage.Error { kind: .ObjectNotFound, text: "failed to read from S3: file not found: ${r.key}" } }
+            if h.size > r.at { fail changed }
+            r.total = .Some(h.size)
+        }
+    }
+}
+
+/// The next bytes; none at the end.
+priv fn read_on(b: Bucket, mut r: Reading, max: u64) -> Vec<u8> needs { Keys, http.Client, std.sys.Clock, std.tasks.Tasks } fails { storage.Error } {
+    if r.total is .Some(n) && r.at >= n { return [] }
+    if r.total is .None || r.at - r.start >= r.block.len() {
+        fill(b, mut r)?
+        if r.total is .Some(n) && r.at >= n { return [] }
+    }
+    let from = r.at - r.start
+    let to = std.num.min(r.block.len(), from + std.num.min(max, r.size))
+    r.at += to - from
+    r.block[from..to].to_vec()
+}
