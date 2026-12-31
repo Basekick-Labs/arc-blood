@@ -1,0 +1,259 @@
+namespace storage
+
+/// A directory of this machine used as a store. `path` must be absolute.
+pub struct LocalStore { pub id: StoreId, pub path: str }
+
+/// The most that one `next` returns, so that a caller's number cannot exhaust the memory.
+const MAX_READ: u64 = 16_777_216
+
+/// One opened local store. `dir` is the root without a trailing separator, `prefix` with one.
+struct Root { id: StoreId, dir: str, prefix: str, folds_case: bool, folds_forms: bool }
+
+/// Local directories as stores. Names that are not UTF-8 cannot be keys here: listings leave them
+/// out, and `list_strict` fails on them.
+pub layer Storage.Local(move stores: Vec<LocalStore>): Storage
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    let roots: Vec<Root> = open_roots(stores)?
+    let cache: std.sync.Shared<std.sync.Mutex<Cache>> = new_cache()?
+
+    fn configured(on: StoreId) -> Option<StoreInfo> {
+        let .Ok(i) = try root_index(roots, on) else { return .None }
+        let r = roots[i]
+        .Some(StoreInfo {
+            kind: .Local,
+            root: r.prefix.clone(),
+            prefix: "",
+            folds_names: r.folds_case || r.folds_forms,
+            folds_case: r.folds_case,
+        })
+    }
+
+    fn write(on: StoreId, key: str, body: [u8]) fails { Error } {
+        let root = roots[root_index(roots, on)?]
+        local_write(cache, root, object_path(root, key)?, body)?
+    }
+    fn begin(on: StoreId, key: str, _opts: WriteOpts) -> Writer fails { Error } {
+        let root = roots[root_index(roots, on)?]
+        let path = object_path(root, key)?
+        let fd = open_staging(cache, root, path)?
+        Writer { on, path, fd, failed: false }
+    }
+    fn push(mut w: Writer, chunk: [u8]) fails { Error } {
+        match (try std.sys.Fs.write_all(w.fd, chunk)) {
+            .Ok(_) => {},
+            .Err(e) => {
+                w.failed = true
+                fail os_error("failed to write data", "write", "${w.path}$PART_SUFFIX", e.kind)
+            },
+        }
+    }
+    fn commit(move w: Writer) fails { Error } {
+        let Writer { on: _, path, fd, failed } = move w
+        if failed {
+            std.sys.Fs.close_quiet(move fd)
+            fail Error { kind: .Other, text: "failed to write data: an earlier part of $path was not written" }
+        }
+        commit_staging(path, move fd)?
+    }
+    fn abort(move w: Writer) {
+        let Writer { on: _, path: _, fd, failed: _ } = move w
+        std.sys.Fs.close_quiet(move fd)
+    }
+
+    fn read(on: StoreId, key: str) -> Vec<u8> fails { Error } {
+        let path = object_path(roots[root_index(roots, on)?], key)?
+        match move (try std.sys.Fs.read(path)) {
+            .Ok(bytes) => move bytes,
+            .Err(e) => {
+                if e.kind == .NotFound { fail not_found(key) }
+                fail os_error("failed to read file", if e.kind == .IsDir { "read" } else { "open" }, path, e.kind)
+            },
+        }
+    }
+    fn open(on: StoreId, key: str, offset: i64) -> Reader fails { Error } {
+        let path = object_path(roots[root_index(roots, on)?], key)?
+        if offset < 0 { fail Error { kind: .Other, text: "negative offset: $offset" } }
+        match move (try std.sys.Fs.open(path, .Read)) {
+            .Ok(fd) => Reader { on, path, fd: move fd, at: offset.to_u64() },
+            .Err(e) => {
+                if e.kind == .NotFound { fail not_found(key) }
+                if e.kind == .IsDir { fail os_error("failed to copy file data", "read", path, e.kind) }
+                fail os_error("failed to open file", "open", path, e.kind)
+            },
+        }
+    }
+    fn next(mut r: Reader, max: u64) -> Vec<u8> fails { Error } {
+        if max == 0 { fail Error { kind: .Other, text: "storage: a read of 0 bytes" } }
+        // The system refuses a range that ends past the largest file size.
+        if r.at >= std.sys.MAX_FILE_LEN { return [] }
+        let len = std.num.min(max, std.num.min(MAX_READ, std.sys.MAX_FILE_LEN - r.at))
+        let out = std.bytes.Bytes.new()
+        match (try std.sys.Fs.read_at(r.fd, r.at, len, mut out)) {
+            .Ok(n) => r.at += n,
+            .Err(e) => fail os_error("failed to copy file data", "read", r.path, e.kind),
+        }
+        std.bytes.Bytes.into_vec(move out)
+    }
+    fn close(move r: Reader) {
+        let Reader { on: _, path: _, fd, at: _ } = move r
+        std.sys.Fs.close_quiet(move fd)
+    }
+    fn size(on: StoreId, key: str) -> Option<u64> fails { Error } {
+        let path = object_path(roots[root_index(roots, on)?], key)?
+        match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+            .Ok(st) => .Some(st.len),
+            .Err(e) => if e.kind == .NotFound { .None } else { fail os_error("stat $key", "stat", path, e.kind) },
+        }
+    }
+    fn exists(on: StoreId, key: str) -> bool fails { Error } {
+        let path = object_path(roots[root_index(roots, on)?], key)?
+        match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+            .Ok(_) => true,
+            .Err(e) => if e.kind == .NotFound { false } else {
+                fail os_error("failed to check file existence", "stat", path, e.kind)
+            },
+        }
+    }
+
+    fn list(on: StoreId, prefix: str) -> Vec<ObjectInfo> fails { Error } {
+        let root = roots[root_index(roots, on)?]
+        walk(root, list_path(cache, root, prefix)?, .Objects)?
+    }
+    fn list_keys(on: StoreId, prefix: str) -> Vec<str> fails { Error } {
+        let root = roots[root_index(roots, on)?]
+        let found = walk(root, list_path(cache, root, prefix)?, .Keys)?
+        found.map({ o => o.path.clone() })
+    }
+    fn list_strict(on: StoreId, prefix: str) -> Vec<ObjectInfo> fails { Error } {
+        let root = roots[root_index(roots, on)?]
+        walk(root, list_path(cache, root, prefix)?, .Strict)?
+    }
+    fn list_level(on: StoreId, prefix: str) -> Level fails { Error } {
+        let root = roots[root_index(roots, on)?]
+        read_level(list_path(cache, root, prefix)?)?
+    }
+    fn has_objects(on: StoreId, prefix: str) -> bool fails { Error } {
+        let root = roots[root_index(roots, on)?]
+        walk(root, list_path(cache, root, prefix)?, .Probe)?.len() > 0
+    }
+
+    fn delete(on: StoreId, key: str) fails { Error } {
+        remove_object(roots[root_index(roots, on)?], key)?
+    }
+    fn delete_batch(on: StoreId, keys: [str]) -> Vec<KeyFailure> fails { Error } {
+        let root = roots[root_index(roots, on)?]
+        let failed: Vec<KeyFailure> = []
+        for key in keys {
+            if (try remove_object(root, key)) is .Err(e) {
+                failed.push(KeyFailure { key: key.clone(), error: e.clone() })
+            }
+        }
+        failed
+    }
+
+    fn check_names(on: StoreId, database: str, measurement: Option<str>) fails { Error } {
+        let root = roots[root_index(roots, on)?]
+        if root.folds_case || root.folds_forms {
+            let names: Vec<str> = [database.clone()]
+            if measurement is .Some(m) { names.push(m.clone()) }
+            // A name with a separator or `..` would look at other directories.
+            for n in names { validate_key_segment(n)? }
+            let _ = check_spelling(cache, root, names)?
+        }
+    }
+    fn admit_names(on: StoreId, database: str, measurement: str) fails { Error } {
+        let root = roots[root_index(roots, on)?]
+        if root.folds_case || root.folds_forms { admit_spelling(cache, root, database, measurement)? }
+    }
+}
+
+priv fn root_index(roots: Vec<Root>, on: StoreId) -> u64 fails { Error } {
+    for i in 0..roots.len() { if roots[i].id == on { return i } }
+    fail not_configured(on)
+}
+
+priv fn open_roots(stores: Vec<LocalStore>) -> Vec<Root> needs { std.sys.Fs } fails { Error } {
+    let roots: Vec<Root> = []
+    for s in stores {
+        for r in roots {
+            if r.id == s.id { fail Error { kind: .Other, text: "storage: store ${s.id} is configured twice" } }
+        }
+        if !s.path.starts_with("/") {
+            fail Error { kind: .Other, text: "storage: the path of store ${s.id} is not absolute: ${s.path}" }
+        }
+        let dir = std.path.normalize(s.path)
+        match (try make_dirs(dir)) {
+            .Ok(_) => {},
+            .Err(e) => fail os_error("failed to create base path", "mkdir", e.path, e.kind),
+        }
+        let (folds_case, folds_forms) = probe_folding(dir)
+        roots.push(Root {
+            id: s.id,
+            prefix: if dir == "/" { "/" } else { "$dir/" },
+            dir,
+            folds_case,
+            folds_forms,
+        })
+    }
+    roots
+}
+
+/// Creates `dir` and its parents with mode 0700. What exists already is accepted.
+fn make_dirs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 1..dir.len() + 1 {
+        if i < dir.len() && dir.byte(i) != '/' { continue }
+        let level = dir[0..i].clone()
+        match (try std.sys.Fs.create_dir_mode(level, 0o700)) {
+            .Ok(_) => {},
+            .Err(e) => {
+                let there = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(level))
+                if there is .Ok(st) {
+                    if st.kind == .Dir { continue }
+                    fail std.sys.IoError { kind: .NotDir, path: level }
+                }
+                fail std.sys.IoError { kind: e.kind, path: level }
+            },
+        }
+    }
+}
+
+/// The path of an object. A valid key has no `..` or empty segment, so this stays below the root.
+priv fn object_path(root: Root, key: str) -> str fails { Error } {
+    match (try validate_key(key)) {
+        .Ok(_) => "${root.prefix}$key",
+        .Err(e) => fail Error { kind: e.kind, text: "invalid path: ${e.text}" },
+    }
+}
+
+/// The directory a list prefix names. Its database and measurement must be spelled as on disk, or
+/// a delete pass under `CPU` would work through `cpu`.
+priv fn list_path(cache: std.sync.Shared<std.sync.Mutex<Cache>>, root: Root, prefix: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let checked = try {
+        validate_list_prefix(prefix)?
+        if prefix.is_empty() { return root.dir.clone() }
+        let name = without_trailing_slash(prefix)
+        if root.folds_case || root.folds_forms {
+            let segs = name.split("/")
+            let first: Vec<str> = []
+            for i in 0..std.num.min(segs.len(), 2) { first.push(segs[i].clone()) }
+            let _ = check_spelling(cache, root, first)?
+        }
+        "${root.prefix}$name"
+    }
+    match move checked {
+        .Ok(path) => path,
+        .Err(e) => fail Error { kind: e.kind, text: "invalid prefix: ${e.text}" },
+    }
+}
+
+priv fn not_found(key: str) -> Error { Error { kind: .ObjectNotFound, text: "file not found: $key" } }
+
+/// Also removes the staged partial of the key: listings hide it, so nothing else would find it.
+priv fn remove_object(root: Root, key: str) needs { std.sys.Fs } fails { Error } {
+    let path = object_path(root, key)?
+    std.sys.Fs.remove("$path$PART_SUFFIX") ?? ()
+    if (try std.sys.Fs.remove(path)) is .Err(e) {
+        if e.kind != .NotFound { fail os_error("failed to delete file", "remove", path, e.kind) }
+    }
+}

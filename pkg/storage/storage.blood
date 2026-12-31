@@ -1,0 +1,167 @@
+namespace storage
+
+/// Which store an operation acts on. `Backup(n)` is the n-th configured backup target.
+@derive(Copy, Eq, Hash, Show)
+pub enum StoreId { Hot, Cold, Backup(u32), Relay }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Local, S3, Azure, Gcs }
+
+/// What went wrong, for callers that must react. `text` has the details.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    InvalidPath,
+    ObjectNotFound,
+    /// The bucket or container is missing, which says nothing about any object in it.
+    StoreNotFound,
+    /// The database exists on disk in another spelling, and the volume treats both as one name.
+    DatabaseSpelling,
+    /// As `DatabaseSpelling`, for the measurement.
+    MeasurementSpelling,
+    /// An entry vanished during `list_strict`, or a name that is not UTF-8 is in the way.
+    ListingChanged,
+    Denied,
+    NoSpace,
+    NotConfigured,
+    Other,
+}
+
+/// `text` is the message Go Arc builds: callers put it in HTTP bodies and logs.
+@derive(Eq, Show)
+pub struct Error { pub kind: ErrorKind, pub text: str }
+
+@derive(Eq, Show)
+pub struct ObjectInfo { pub path: str, pub size: u64, pub modified: std.time.Timestamp }
+
+/// The names directly under a prefix.
+@derive(Eq, Show)
+pub struct Level { pub dirs: Vec<str>, pub files: Vec<str> }
+
+@derive(Eq, Show)
+pub struct KeyFailure { pub key: str, pub error: Error }
+
+@derive(Eq, Show)
+pub struct StoreInfo {
+    pub kind: Kind,
+    /// What a key is appended to for `read_parquet`: `/abs/dir/`, `s3://bucket/prefix/`.
+    pub root: str,
+    /// The object-name prefix, "" or ending in `/`. Always "" for a local store.
+    pub prefix: str,
+    /// The volume treats some different names as one, so names are checked against the disk.
+    pub folds_names: bool,
+    /// As `folds_names`, for names that differ only in letter case.
+    pub folds_case: bool,
+}
+
+@derive(Copy)
+pub struct WriteOpts {
+    /// The length of the body when known. A local store does not check it, as in Go.
+    pub size: Option<u64> = .None,
+}
+
+/// An upload in progress. Nothing is visible at the key before `Storage.commit`.
+pub linear struct Writer { on: StoreId, path: str, fd: std.os.Fd, failed: bool }
+
+/// An open object. It keeps reading the object it opened, even if the key is replaced or deleted.
+pub linear struct Reader { on: StoreId, path: str, fd: std.os.Fd, at: u64 }
+
+/// The stores of this server. Keys are relative and `/`-separated; see `validate_key`.
+///
+/// A write that returns has survived a power loss: bytes, name and new directories are synced.
+pub shareable service Storage {
+    /// `None` when the store is not configured.
+    fn configured(on: StoreId) -> Option<StoreInfo>;
+
+    /// Replaces the object. If only the final directory sync fails, the object stays in place and
+    /// the call still fails: it may be the only copy of the rows.
+    fn write(on: StoreId, key: str, body: [u8]) fails { Error };
+    /// Prefer `upload`, which commits and aborts for you.
+    fn begin(on: StoreId, key: str, opts: WriteOpts) -> Writer fails { Error };
+    /// After a failure, `commit` fails too: bytes are missing.
+    fn push(mut w: Writer, chunk: [u8]) fails { Error };
+    fn commit(move w: Writer) fails { Error };
+    /// A local store keeps the bytes written so far in `<key>.part`, for a later resume.
+    fn abort(move w: Writer);
+
+    fn read(on: StoreId, key: str) -> Vec<u8> fails { Error };
+    /// Starts at byte `offset`. An offset at or past the end reads nothing.
+    fn open(on: StoreId, key: str, offset: i64) -> Reader fails { Error };
+    /// At most `max` bytes, which must not be 0; none at the end of the object.
+    fn next(mut r: Reader, max: u64) -> Vec<u8> fails { Error };
+    fn close(move r: Reader);
+    /// `None` when there is no object.
+    fn size(on: StoreId, key: str) -> Option<u64> fails { Error };
+    fn exists(on: StoreId, key: str) -> bool fails { Error };
+
+    /// Every object under a prefix. A local store reads the prefix as a directory; an object store
+    /// reads it as the start of the name. Names that start with `.` are left out locally.
+    fn list(on: StoreId, prefix: str) -> Vec<ObjectInfo> fails { Error };
+    /// `list` without sizes and times, which saves a system call per file.
+    fn list_keys(on: StoreId, prefix: str) -> Vec<str> fails { Error };
+    /// `list` for callers that conclude something is absent: fails with `ListingChanged` instead
+    /// of leaving out an entry.
+    fn list_strict(on: StoreId, prefix: str) -> Vec<ObjectInfo> fails { Error };
+    fn list_level(on: StoreId, prefix: str) -> Level fails { Error };
+    /// Fails with `ListingChanged` when all it finds are names that are not UTF-8: there is content,
+    /// but none that a key can name.
+    fn has_objects(on: StoreId, prefix: str) -> bool fails { Error };
+
+    /// Success when there is no object.
+    fn delete(on: StoreId, key: str) fails { Error };
+    /// Tries every key and returns those that failed.
+    fn delete_batch(on: StoreId, keys: [str]) -> Vec<KeyFailure> fails { Error };
+
+    /// Refuses names that exist on disk in another spelling. Names that do not exist pass.
+    fn check_names(on: StoreId, database: str, measurement: Option<str>) fails { Error };
+    /// `check_names` for a write that may create them: it creates the directories first, so two
+    /// first writes in different spellings cannot both pass.
+    fn admit_names(on: StoreId, database: str, measurement: str) fails { Error };
+}
+
+/// Streams a body: commits when `fill` returns `Ok`, aborts when it does not.
+///
+/// ```blood
+/// storage.upload(.Hot, key, WriteOpts {}) { mut w => try { Storage.push(mut w, bytes)? } }?
+/// ```
+pub fn upload(on: StoreId, key: str, opts: WriteOpts, fill: |mut Writer| -> Result<(), Error> from { fill })
+    needs { Storage } fails { Error } {
+    let w = Storage.begin(on, key, opts)?
+    match fill(mut w) {
+        .Ok(_) => Storage.commit(move w)?,
+        .Err(e) => { Storage.abort(move w); fail e },
+    }
+}
+
+/// The `read_parquet` pattern for every Parquet file of a measurement.
+///
+/// It is safe to use as a pattern, but not yet as SQL: double the single quotes.
+pub fn storage_glob(on: StoreId, database: str, measurement: str) -> str needs { Storage } fails { Error } {
+    let .Some(info) = Storage.configured(on) else { fail not_configured(on) }
+    validate_read_segment("database", database)?
+    if database.starts_with("_") {
+        fail Error { kind: .InvalidPath, text: "database: a name starting with _ is reserved" }
+    }
+    validate_read_segment("measurement", measurement)?
+    Storage.check_names(on, database, .Some(measurement.clone()))?
+    "${info.root}$database/$measurement/**/*.parquet"
+}
+
+priv fn validate_read_segment(what: str, seg: str) fails { Error } {
+    let checked = try {
+        validate_key_segment(seg)?
+        validate_glob_safe(seg)?
+    }
+    if checked is .Err(e) { fail Error { kind: e.kind, text: "$what: ${e.text}" } }
+}
+
+/// The full location of one object, for engines that open it themselves. A key with glob
+/// characters passes; check it with `validate_glob_safe` before it goes into `read_parquet`.
+pub fn object_uri(on: StoreId, key: str) -> str needs { Storage } fails { Error } {
+    let .Some(info) = Storage.configured(on) else { fail not_configured(on) }
+    validate_key(key)?
+    "${info.root}$key"
+}
+
+fn not_configured(on: StoreId) -> Error {
+    Error { kind: .NotConfigured, text: "storage: store $on is not configured" }
+}

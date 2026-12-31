@@ -1,0 +1,219 @@
+# Storage
+
+Reference: Go Arc `047188b2`, `internal/storage`, `cmd/arc/startup_write_check.go`. Paths without a folder are in `internal/storage`.
+
+**[run]** = observed by running Go Arc or Blood 0.0.28 on macOS arm64. Everything else was only read. S3 results are from SeaweedFS 4.53, not AWS. Azure and GCS were read only.
+
+This unit has no HTTP routes. It gives `/health` and `/metrics` their storage values.
+
+## 1. Interface
+
+The code is in `pkg/storage`; `storage.blood` holds the service with its rules. It is one `Storage` service with the store as an argument, because hot, cold, backup and relay stores are used in the same call and Blood allows one layer per service in scope.
+
+```blood
+provide { Storage.Local([LocalStore { id: .Hot, path: "/var/lib/arc/data" }]) } {
+    Storage.write(.Hot, key, bytes)?
+    upload(.Hot, key, WriteOpts {}) { mut w => try { Storage.push(mut w, chunk)? } }?
+}
+```
+
+- **Tests of other units:** use the same layer on memory: `provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } { provide { Storage.Local(..) } { .. } }`. There is no separate in-memory store that could behave differently.
+- Layers for S3, Azure and GCS will wrap this one: each answers for its own stores and passes the rest on.
+- A store that is not configured fails with `NotConfigured`. Go has a nil pointer there.
+- `admit_names` before the first write to a measurement; `check_names` before a query or delete, with `.None` for the measurement when there is only a database. `storage_glob` and every listing check by themselves.
+- `NameTime.after(now)` stamps new file names. Provide `NameTime.Live` once for the whole process.
+- Still to come, with the slice: `write_if_absent`, resume and the other staging calls, `adopt`, `remove_dir`, `move_object`, `sync`, `remove_all`, `list_unusable` (4); `health` (3); `copy`, `object_sha` (6).
+- `open` and `next` stream; an empty chunk means the end. `upload` is the way to stream a write: nothing is visible at the key until `commit`.
+- An upload callback returns `Result`, because Blood cannot catch the open failure set of a callback **[run]**.
+- An `Unsupported` error will replace Go's failed type assertion. Section 6 lists which kind supports what. Callers that branch on support in Go should branch on `configured(on).kind`.
+- Functions: `validate_key`, `validate_list_prefix`, `validate_key_segment`, `validate_glob_safe`, `validate_object_prefix`, `storage_glob`, `object_uri`, `is_object_url`, `is_reserved_root_dir`, `is_under`, `ingest_file_time`, `strip_rewrite_suffix`.
+- `storage_glob` (`util.go:178`) returns `<root><db>/<measurement>/**/*.parquet`. It refuses a database that starts with `_`: `database: a name starting with _ is reserved`.
+
+## 2. Key contract
+
+`local.go:1195-1440`. Every backend applies it to every key. All errors start with `storage: invalid path: `; local operations on a key put `invalid path: ` before that and listings `invalid prefix: `; S3 adds nothing **[run]**. `check_names` and `admit_names` add nothing either.
+
+| Key | Rest of the message |
+|---|---|
+| empty | `key is empty` |
+| ends in `/` | `key ends in a separator, which names the same object as the key without it` |
+| ends in `.part` | `key ends in .part, which is reserved for write staging` |
+| starts with `/` | `path must be relative to the backend root` |
+| backslash | `path contains a backslash, which Azure treats as a separator` |
+| NUL | `contains a NUL byte` |
+| `a//b`, `a/./b`, `a/../b` | `contains an empty segment`, `contains a single-dot segment`, `contains a double-dot segment` |
+| over 1019 bytes | `key is N bytes, over the 1019-byte limit` |
+| segment over 250 bytes | `has a N-byte segment, over the 250-byte limit` |
+
+All of these were seen **[run]** except the 1019-byte one. `..foo` and `a..b` are valid **[run]**. The limits are 1024 and 255 less `len(".part")`.
+
+A list prefix may be empty, may end in one `/`, and may end in `.part`. `/` alone is refused. A configured object prefix is trimmed, limited to `[A-Za-z0-9/_.-]`, and gets a trailing `/` (`objectprefix.go`).
+
+## 3. Local backend
+
+The root is made absolute and created with mode 0700. Directories are 0700 and files 0600 **[run]**.
+
+**Write** (`local.go:99`): validate; create the directory; create `.arc-*.tmp` beside the target; write; fsync; close; rename; fsync the directory. An error before the rename removes the temp file. If the directory fsync fails, the file stays and the call still returns an error.
+
+**Streamed write** (`local.go:272`): the same through `<key>.part`, truncated at the start. A failed copy leaves the `.part` for a resume; a failed fsync removes it. If the directory fsync fails, the file is removed only when the key did not exist before. **The declared size is not checked**: 3 bytes declared as 10 are stored with no error **[run]**.
+
+**Resume** (`local.go:665`): appends to an existing `.part` and publishes only when exactly the declared count was appended.
+
+**Write if absent** (`local.go:194`): temp file, fsync, hard link. An existing key returns false and no error **[run]**.
+
+**Adopt** (`local.go:399`): takes a regular file by rename after fsyncing it. If the chmod or rename fails, the error is `Unsupported` and the caller copies instead.
+
+**Directories** (`local_durable.go`): created from the top down, with each parent fsynced, one task per directory at a time, cached (8192 entries). A directory removed by a concurrent delete is created again and the write retried. ENOENT means the directory is gone, and so does EINVAL on macOS. A file system that cannot fsync directories (EINVAL, ENOTSUP, ENOSYS) gets one warning and is accepted.
+
+**Delete** (`local.go:848`): also deletes `<key>.part`. A missing key is success **[run]**. `remove_dir` removes only an empty directory.
+
+**Name spelling** (`name_spelling.go`): at start, probe files show whether the file system folds case or Unicode forms. If it does, or the probe fails, a database or measurement whose spelling differs from the one on disk is refused by `check_names`, `admit_names`, `storage_glob` and every listing. As in Go, reads, writes and deletes of a single key do not check it: callers admit the names first. The error kind says which of the two names conflicts.
+
+**Differences from Go**, all deliberate:
+
+| Case | Go | Here |
+|---|---|---|
+| Name on disk that is not UTF-8 | listed as a key | cannot be a key: left out of listings. `list_strict` fails, and so does `has_objects` when it finds nothing else |
+| `push` fails and the caller goes on | not possible: the copy ends | `commit` fails |
+| `check_names` with a name that can never be valid | callers check first | `InvalidPath` |
+| `admit_names` for a directory that was removed behind the server's back | the next write does not sync the new directory's name | it does |
+| One read of a stream | 32 KiB | at most 16 MiB; 0 bytes is an error |
+| Cancelling a listing | stops at the next entry | runs to the end |
+| The same store configured twice | not possible | refused at start |
+| Volume that folds names, or whose probe failed | a warning at start | silent until this unit has a logger (slice 3); `configured(on)` tells |
+| Text of rare system errors, and escapes of unusual characters in name errors | Go's | `errno N`; JSON escapes |
+| Two tasks create the same directory | one waits for the other | both create and sync it; the result is the same |
+| File system that cannot sync directories | one warning | accepted silently until this unit has a logger (slice 3) |
+| Relative `storage.local_path` | made absolute here | refused; the core unit makes it absolute |
+| `ingest_file_time` for a year outside 1677 to 2262 | a time | `None` |
+| Configured object prefix with a Unicode space at an end | trimmed | refused |
+
+## 4. Object stores
+
+Common rules:
+
+- A missing bucket is never a missing object. After a 404 on a HEAD, Go asks for the bucket, and caches the answer for 60 s (5 s if missing).
+- Errors are classified by status and code, never by text, because text contains the URL.
+- Content type is `application/vnd.apache.parquet` for `.parquet`, otherwise `application/octet-stream`. A copied object carries its hash in the metadata key `arcsha256`.
+- Error text has credentials removed (`credential_text.go`).
+
+| | S3 (`s3.go`) | Azure (`azure.go`) | GCS (`gcs.go`) |
+|---|---|---|---|
+| Large upload | multipart from 100 MiB, 16 MiB parts, 5 at once; **here from 16 MiB** | block upload | resumable, 16 MiB chunks |
+| If absent | `If-None-Match: *`; 412 is false, 409 an error | 409 `BlobAlreadyExists` or 412 is false | not implemented |
+| Batch delete | 1000 a request, quiet | 256 a request | 16 at once |
+| Server-side copy | up to 5 GiB, then 512 MiB parts | up to 5000 MiB, then 256 MiB blocks | rewrite call, repeated until done (`gcs_copy.go:52`) |
+| Authentication | keys, then `AWS_*` variables, then the SDK chain | connection string, SAS, shared key, managed identity | key file or default credentials |
+| Retries | SDK default, 3 attempts **[run]** | SDK default | 6 (100 ms to 2 s); 429 gets 10 (1 to 16 s); uploads 12 |
+| Refused at start | nothing: a failed bucket check only warns **[run]** | | hierarchical namespace, requester-pays |
+
+**Deliberate difference:** a streamed S3 object of 16 to 100 MiB is one PUT in Go and a multipart upload here, because the `http` package needs a request body in memory. As with one PUT, the object appears only when it is complete. A failed upload is aborted, so no parts stay behind.
+
+S3 details: region defaults to `us-east-1`. A scheme written in the endpoint wins over `s3_use_ssl`. Path style is forced for IP hosts and for buckets that are not a valid host label. `s3_ca_cert_file` replaces the system roots. Bodies of unknown size are accepted; an unseekable body of the wrong size fails with `s3: body length does not match the declared size: body ended after 3 of 10 bytes` or `...: body continues past the declared 10 bytes` **[run]**.
+
+## 5. Differences between backends to keep
+
+Each needs a pinning test.
+
+| Case | Local | S3 |
+|---|---|---|
+| List prefix `db/a` with `db/a.txt`, `db/a-b/y`, `db/a/x` | a directory: only `db/a/x` **[run]** | a string prefix: all three **[run]** |
+| Order of a listing | depth-first by directory: `db/a/x` before `db/a-b/y` **[run]** | by bytes: the reverse **[run]** |
+| File name that starts with `.` | hidden from list and level **[run]** | returned **[run]** |
+| Level of a key that is a file | error `not a directory` **[run]** | empty **[run]** |
+| Read from past the end | empty, no error **[run]** | error, status 416 **[run]** |
+| Read from offset -1 | `negative offset: -1` **[run]** | the whole object **[run]** |
+| Size and exists on a directory | directory size and true **[run]** | none and false **[run]** |
+| Missing object | `file not found: <key>` **[run]** | `failed to read from S3: ...` **[run]** |
+| `.part` names in `list_unusable` | left out | reported |
+
+GCS also refuses negative offsets.
+
+## 6. Support by kind
+
+| | Local | S3, Azure, GCS |
+|---|---|---|
+| resume, staging calls, adopt, `remove_dir`, `move_object`, `sync`, `remove_all` | yes | no |
+| `copy`, `object_sha`, `sha` in `WriteOpts` | no | yes |
+| `write_if_absent` | yes | S3 and Azure only |
+| `list_strict` | fails if an entry vanishes during the walk | same as `list` |
+| everything else | yes | yes |
+
+## 7. Startup write check
+
+`write_check.go:196`. On by default (`storage.startup_write_check`). It runs before anything writes: write, read back, compare, delete `_arc_write_check/<unix nanoseconds>-<16 hex>.probe`. The body is `arc startup write check <RFC3339 nanoseconds> node=<id> host=<host>\n`.
+
+- 5 attempts, 10 s for each step, waiting 1 s more each time. Only transient failures are retried. A read that finds nothing counts as transient. The whole check has 2 minutes.
+- A failed delete is only reported. Old probes (over 10 minutes) are swept, at most 100 in 15 s.
+- Classes: `permission denied`, `bucket or container does not exist`, `transient`, `no space left`, `error`.
+- Error: `storage write check: write failed (permission denied): <cause>` **[run]**.
+- A full local disk is tolerated. Any other failure stops the server with `Startup write check failed on the primary store. ` and a hint.
+
+## 8. Health, metrics and the unused circuit breaker
+
+`/health` has, in `storage.<tier>`: `last_write` (`ok` or `failed`), `consecutive_write_failures`, `last_write_ok_at`, `last_write_failed_at` (`internal/api/server.go:535`). They are absent until a write is recorded. A cancelled write, or one whose source body failed, is not counted.
+
+Metrics: `arc_storage_writes_total`, `arc_storage_write_bytes_total`, `arc_storage_reads_total`, `arc_storage_read_bytes_total`, `arc_storage_errors_total`, `arc_storage_write_consecutive_failures{tier}`.
+
+**`internal/circuitbreaker` is left out.** Nothing in Go Arc imports it (`git grep` finds only the package itself).
+
+## 9. Configuration
+
+`internal/config/config.go:2901-2929`; validation at 2192-2240. Environment form: `ARC_STORAGE_<KEY>`. The core unit parses these; this unit takes a struct.
+
+| Key | Default | Key | Default |
+|---|---|---|---|
+| `storage.backend` | `local` | `storage.azure_connection_string` | empty |
+| `storage.local_path` | `./data/arc` | `storage.azure_account_name`, `_account_key` | empty |
+| `storage.startup_write_check` | true | `storage.azure_sas_token` | empty |
+| `storage.s3_bucket`, `s3_endpoint`, `s3_prefix` | empty | `storage.azure_container`, `_prefix`, `_endpoint` | empty |
+| `storage.s3_region` | `us-east-1` | `storage.azure_use_managed_identity` | false |
+| `storage.s3_access_key`, `s3_secret_key` | empty | `storage.gcs_bucket`, `gcs_prefix` | empty |
+| `storage.s3_use_ssl` / `s3_path_style` | true / false | `storage.gcs_credentials_file` | empty |
+| `storage.s3_ca_cert_file` | empty | `storage.gcs_endpoint` | empty |
+
+`minio` means S3 and `azblob` means Azure. An unknown backend: `storage.backend "x" is invalid; must be "local", "s3", "minio", "azure", "azblob", or "gcs"`. When hot and cold are both S3 they must name the same CA file, because DuckDB keeps one.
+
+## 10. What Blood 0.0.28 gives us
+
+**Local: nothing is missing [run].** Exclusive create with a mode, full fsync, directory fsync, rename, hard link that fails with `Exists`, append, file ids for the case probe. Traps:
+
+- `Fs.write_durable` creates 0644 files and does not say whether the rename happened. We compose the steps ourselves.
+- `.Append` creates a missing file **[run]**, so a resume must check the `.part` first.
+- `Fs.list` leaves out names that are not UTF-8. Use `list_lossless`, so `list_unusable` can report them.
+
+**S3: possible with `http`, `tls`, `xml` and `std` only [run].** A probe signed its own requests (SigV4 on `std.crypto.hmac_sha256`) and did bucket create and check, put, put if absent, get, range, head, list, level, copy, batch delete, delete, multipart (4 parts of 16 MiB) and abort, all with the right answers. A 63 MiB ranged read streamed in chunks of at most 16 KiB. HTTPS with a private CA works through our own `std.sys.TlsRoots` layer, and without that CA it fails as `UnknownCa`.
+
+| Gap | Effect | Answer |
+|---|---|---|
+| **`s3.sigv4` is not in 0.0.28.** It exists only in newer Blood source | the package cannot be added | write about 100 lines ourselves, tested with the AWS vectors |
+| A request body must be in memory | one PUT cannot stream | hold up to 16 MiB for each part, and use multipart above that. **Difference:** Go sends a streamed 16 to 100 MiB object as one PUT |
+| TLS 1.3 only | a store or proxy that offers only TLS 1.2 cannot be used over HTTPS | recorded difference; Go Arc accepts 1.2 |
+| `tls.Unaudited` is marked not for production | the app must choose another TLS layer | `tls.awslc`, provided by `app`. It links and works in one binary with the static DuckDB, accepts a private CA and refuses an unknown one, on macOS arm64 and Linux arm64 **[run]**. x86-64 was not run. |
+| No credential chain (profiles, SSO, IMDS, web identity) | only explicit keys and `AWS_*` variables at first | IMDS and web identity in a later slice |
+| No RS256 (RSA PKCS#1 v1.5) signing, in `crypto.awslc` either | a GCS service-account key file cannot sign its token request | GCS starts with metadata-server credentials. A configured key file stops the server at startup with a clear message |
+
+The `http` client defaults to an 8 MiB response limit and 60 s in total; both must be set for each request. It refuses private addresses and plain HTTP unless `allow_private_ips` and `allow_http` are set, which self-hosted S3 endpoints need.
+
+SeaweedFS traps for tests **[run]**: with the default volume count it answers 500 to uploads after a few objects, so set `-volume.max=60`, and the first uploads can still fail while it creates volumes. After a write attempt to a missing bucket, that bucket stopped being reported as missing, so missing-bucket tests must not write to it first.
+
+## 11. Needed from other units
+
+- **core**: the parsed storage configuration, for hot, cold and backup stores; a logger; counters and the consecutive-failures gauge; the node id for the probe body.
+- **app**: `http.Client` with the two `allow_` flags, `tls.awslc`, and a call to the write check before any writer starts.
+- **query**: owns the DuckDB secret and `httpfs` settings. It reads `StoreInfo.root` and calls `storage_glob`.
+- **ingest, compaction, lifecycle, wal**: confirm that section 1 covers their calls. Listings return keys relative to the configured prefix.
+
+## 12. Slices
+
+1. Key contract, prefixes, `storage_glob`, file names. Pure, with the tables above as tests.
+2. The service and the local layer: write, streamed write, read, size, exists, listings, delete, batch delete, name spelling, directory cache and races. **Slices 1 and 2 are done.**
+3. Startup write check, write health, metrics.
+4. Local: if absent, resume and staging, adopt, `remove_dir`, `list_unusable`, move.
+5. S3: signing with AWS vectors, client, single put, reads, listings, deletes, error classes, retries, private CA.
+6. S3: multipart, server-side copy, if absent.
+7. Azure: shared key and SAS first, then connection string, then managed identity.
+8. GCS: metadata-server credentials. A key file fails at startup (section 10).
+9. Overlap check and the retired-file delete journal, when backup and compaction need them.
+
+Slices 7 and 8 need an emulator or a real account, and neither was tried. S3 runs in CI against SeaweedFS, as in Go Arc.

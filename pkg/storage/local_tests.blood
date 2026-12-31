@@ -1,0 +1,274 @@
+namespace storage
+
+// Runs on the real disk and on std's in-memory file system. Listings, texts and special cases were
+// taken from a run of Go Arc 047188b2.
+
+fn stores(dir: str) -> Vec<LocalStore> { [LocalStore { id: .Hot, path: dir.clone() }] }
+
+fn error_of<T>(r: Result<T, Error>) -> Error {
+    match r {
+        .Ok(_) => Error { kind: .Other, text: "no error" },
+        .Err(e) => e.clone(),
+    }
+}
+
+fn text_at(key: str) -> str needs { Storage } fails { Error } {
+    std.text.from_utf8(Storage.read(.Hot, key)?) ?? "(not UTF-8)"
+}
+
+fn put_sample() needs { Storage } fails { Error } {
+    for key in ["db/a/x.parquet", "db/a.txt", "db/a/.hid", "db/b", "z", "db/a-b/y"] {
+        Storage.write(.Hot, key, b"hello")?
+    }
+}
+
+fn check_listing(root: str) needs { Storage, std.test.Asserts } fails { Error } {
+    put_sample()?
+    let cases: Vec<(str, str, str)> = [
+        ("", "db/a/x.parquet db/a-b/y db/a.txt db/b z", "[db] [z]"),
+        ("db", "db/a/x.parquet db/a-b/y db/a.txt db/b", "[a a-b] [a.txt b]"),
+        ("db/", "db/a/x.parquet db/a-b/y db/a.txt db/b", "[a a-b] [a.txt b]"),
+        ("db/a", "db/a/x.parquet", "[] [x.parquet]"),
+        ("db/a/", "db/a/x.parquet", "[] [x.parquet]"),
+        ("nope/", "", "[] []"),
+        ("db/b", "db/b", "failed to read directory: open $root/db/b: not a directory"),
+        ("db/a.txt", "db/a.txt", "failed to read directory: open $root/db/a.txt: not a directory"),
+    ]
+    for c in cases {
+        let keys = Storage.list_keys(.Hot, c.0)?
+        std.test.assert_eq_str("keys of ${c.0}", std.text.join(keys, " "), c.1)
+        let objects = Storage.list(.Hot, c.0)?
+        std.test.assert_eq_str("objects of ${c.0}", std.text.join(objects.map({ o => o.path.clone() }), " "), c.1)
+        for o in objects { assert o.size == 5 && o.modified.ns >= 0 }
+        assert Storage.list_strict(.Hot, c.0)? == objects
+        assert Storage.has_objects(.Hot, c.0)? == (c.1 != "")
+        let level = match (try Storage.list_level(.Hot, c.0)) {
+            .Ok(l) => "[${std.text.join(l.dirs, " ")}] [${std.text.join(l.files, " ")}]",
+            .Err(e) => e.text.clone(),
+        }
+        std.test.assert_eq_str("level of ${c.0}", level, c.2)
+    }
+    assert error_of(try Storage.list(.Hot, "/")).text == "invalid prefix: storage: invalid path: root separator is not a relative prefix; use an empty prefix for everything"
+}
+
+fn check_objects(root: str) needs { Storage, std.test.Asserts } fails { Error } {
+    Storage.write(.Hot, "db/m/1.parquet", b"hello")?
+    assert text_at("db/m/1.parquet")? == "hello"
+    Storage.write(.Hot, "db/m/1.parquet", b"bye")?
+    assert text_at("db/m/1.parquet")? == "bye"
+    Storage.write(.Hot, "db/m/empty", b"")?
+    assert text_at("db/m/empty")? == "" && Storage.size(.Hot, "db/m/empty")? == .Some(0)
+    assert Storage.size(.Hot, "db/m/1.parquet")? == .Some(3) && Storage.exists(.Hot, "db/m/1.parquet")?
+    assert Storage.size(.Hot, "nokey")? == .None && !Storage.exists(.Hot, "nokey")?
+    // A directory has a size and exists, as in Go.
+    assert Storage.size(.Hot, "db")?.is_some() && Storage.exists(.Hot, "db")?
+    let missing = error_of(try Storage.read(.Hot, "nokey"))
+    assert missing.kind == .ObjectNotFound && missing.text == "file not found: nokey"
+    assert error_of(try Storage.read(.Hot, "db/m/1.parquet/x")).text == "failed to read file: open $root/db/m/1.parquet/x: not a directory"
+
+    Storage.delete(.Hot, "nokey")?
+    assert error_of(try Storage.delete(.Hot, "db")).text == "failed to delete file: remove $root/db: directory not empty"
+    Storage.delete(.Hot, "db/m/empty")?
+    assert !Storage.exists(.Hot, "db/m/empty")?
+    let failed = Storage.delete_batch(.Hot, ["db/m/1.parquet", "nokey", "/bad"])?
+    assert failed.len() == 1 && failed[0].key == "/bad"
+    assert failed[0].error.text == "invalid path: storage: invalid path: path must be relative to the backend root"
+    assert !Storage.exists(.Hot, "db/m/1.parquet")?
+
+    let other = error_of(try Storage.read(.Cold, "a"))
+    assert other.kind == .NotConfigured && other.text == "storage: store StoreId.Cold is not configured"
+}
+
+/// The rest of the object from `offset`, read in pieces of `step` bytes.
+fn read_from(key: str, offset: i64, step: u64) -> str needs { Storage } fails { Error } {
+    let r = Storage.open(.Hot, key, offset)?
+    let out = std.bytes.Bytes.new()
+    let ended = try {
+        loop {
+            let piece = Storage.next(mut r, step)?
+            if piece.is_empty() { break }
+            assert piece.len() <= step
+            out.push_bytes(piece)
+        }
+    }
+    Storage.close(move r)
+    if ended is .Err(e) { fail e.clone() }
+    out.to_str() ?? "(not UTF-8)"
+}
+
+fn check_streams(root: str) needs { Storage, std.sys.Fs, std.test.Asserts } fails { Error, std.sys.IoError } {
+    // The size is not checked for a local store, as in Go.
+    upload(.Hot, "db/m/s", WriteOpts { size: .Some(10) }) { mut w => try {
+        Storage.push(mut w, b"hel")?
+        assert !Storage.exists(.Hot, "db/m/s")?
+        Storage.push(mut w, b"lo")?
+    } }?
+    assert text_at("db/m/s")? == "hello"
+    assert !std.sys.Fs.exists("$root/db/m/s.part")?
+
+    assert read_from("db/m/s", 0, 2)? == "hello"
+    assert read_from("db/m/s", 2, 100)? == "llo"
+    assert read_from("db/m/s", 5, 100)? == "" && read_from("db/m/s", 99, 100)? == ""
+    assert read_from("db/m/s", i64.MAX, 1)? == "" && read_from("db/m/s", 1, u64.MAX)? == "ello"
+    assert error_of(try read_from("db/m/s", 0, 0)).text == "storage: a read of 0 bytes"
+    assert error_of(try read_from("db/m/s", -1, 100)).text == "negative offset: -1"
+    assert error_of(try read_from("nokey", 0, 100)).kind == .ObjectNotFound
+
+    // An open object does not change when its key is replaced and deleted.
+    let r = Storage.open(.Hot, "db/m/s", 0)?
+    defer Storage.close(move r)
+    Storage.write(.Hot, "db/m/s", b"HELLO")?
+    Storage.delete(.Hot, "db/m/s")?
+    assert Storage.next(mut r, 100)? == b"hello".to_vec()
+
+    // A failed upload publishes nothing, keeps what is there, and leaves its bytes for a resume.
+    Storage.write(.Hot, "db/m/t", b"old")?
+    let stopped = try upload(.Hot, "db/m/t", WriteOpts {}) { mut w => try {
+        Storage.push(mut w, b"ne")?
+        fail Error { kind: .Other, text: "peer went away" }
+    } }
+    assert error_of(stopped).text == "peer went away" && text_at("db/m/t")? == "old"
+    assert std.sys.Fs.read("$root/db/m/t.part")? == b"ne".to_vec()
+    assert Storage.list_keys(.Hot, "")? == ["db/m/t"]
+    // The next upload starts over, and a delete takes the partial along.
+    upload(.Hot, "db/m/t", WriteOpts {}) { mut w => try { Storage.push(mut w, b"n")? } }?
+    assert text_at("db/m/t")? == "n"
+    std.sys.Fs.write("$root/db/m/t.part", b"x".to_vec())?
+    Storage.delete(.Hot, "db/m/t")?
+    assert !std.sys.Fs.exists("$root/db/m/t.part")?
+}
+
+/// No operation accepts a key that could leave the root.
+fn check_refusals(root: str) needs { Storage, std.sys.Fs } fails { Error, std.sys.IoError } {
+    std.sys.Fs.write("$root-secret", b"secret".to_vec())?
+    for key in ["../x", "a/../../x", "/etc/passwd", "a//b", "a/./b", "..\\x", "a\0b", "a.part", "", "a/", ".."] {
+        let refused: Vec<Error> = [
+            error_of(try Storage.write(.Hot, key, b"q")),
+            error_of(try upload(.Hot, key, WriteOpts {}) { mut w => try { Storage.push(mut w, b"q")? } }),
+            error_of(try Storage.read(.Hot, key)),
+            error_of(try read_from(key, 0, 10)),
+            error_of(try Storage.size(.Hot, key)),
+            error_of(try Storage.exists(.Hot, key)),
+            error_of(try Storage.delete(.Hot, key)),
+            error_of(try object_uri(.Hot, key)),
+        ]
+        for e in refused { assert e.kind == .InvalidPath }
+    }
+    for prefix in ["..", "../", "a/../..", "/", "/etc", "a//b"] {
+        assert error_of(try Storage.list(.Hot, prefix)).kind == .InvalidPath
+        assert error_of(try Storage.list_keys(.Hot, prefix)).kind == .InvalidPath
+        assert error_of(try Storage.list_strict(.Hot, prefix)).kind == .InvalidPath
+        assert error_of(try Storage.list_level(.Hot, prefix)).kind == .InvalidPath
+        assert error_of(try Storage.has_objects(.Hot, prefix)).kind == .InvalidPath
+    }
+    assert Storage.list_keys(.Hot, "")?.is_empty()
+    Storage.write(.Hot, "..foo/a..b", b"fine")?
+    assert text_at("..foo/a..b")? == "fine"
+}
+
+fn check_globs(root: str) needs { Storage } fails { Error } {
+    assert storage_glob(.Hot, "db", "cpu")? == "$root/db/cpu/**/*.parquet"
+    assert object_uri(.Hot, "db/cpu/a*.parquet")? == "$root/db/cpu/a*.parquet"
+    let cases: Vec<(str, str, str)> = [
+        ("../db", "cpu", "database: storage: invalid path: segment contains a separator, so it names more than one path component"),
+        ("..", "cpu", "database: storage: invalid path: contains a double-dot segment"),
+        ("db", "a/b", "measurement: storage: invalid path: segment contains a separator, so it names more than one path component"),
+        ("db", "cpu*", "measurement: storage: invalid path: contains the glob metacharacter U+002A, which would match more than one path"),
+        ("", "cpu", "database: storage: invalid path: contains an empty segment"),
+        ("_schema", "cpu", "database: a name starting with _ is reserved"),
+    ]
+    for c in cases { assert error_of(try storage_glob(.Hot, c.0, c.1)).text == c.2 }
+    assert error_of(try storage_glob(.Cold, "db", "cpu")).kind == .NotConfigured
+}
+
+test "nested roots, and the same store twice" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        provide { Storage.Local([LocalStore { id: .Hot, path: "/" }, LocalStore { id: .Cold, path: "/db" }]) } {
+            check_listing("")?
+            Storage.write(.Cold, "a/q", b"1")?
+            assert text_at("db/a/q")? == "1"
+        }
+        let twice = try {
+            provide { Storage.Local([LocalStore { id: .Hot, path: "/a" }, LocalStore { id: .Hot, path: "/b" }]) } { "started" }
+        } catch {
+            Error { text, .. } => text.clone(),
+            std.sys.IoError { .. } => "io",
+        }
+        assert twice == "storage: store StoreId.Hot is configured twice"
+    }
+}
+
+fn start_error(path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { Storage.Local(stores(path)) } { let _ = Storage.configured(.Hot) }
+        "started"
+    } catch {
+        Error { text, .. } => text.clone(),
+        std.sys.IoError { .. } => "io",
+    }
+}
+
+test "in memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        provide { Storage.Local(stores("/listing")) } { check_listing("/listing")? }
+        provide { Storage.Local(stores("/objects")) } { check_objects("/objects")? }
+        provide { Storage.Local(stores("/streams")) } { check_streams("/streams")? }
+        provide { Storage.Local(stores("/refusals")) } { check_refusals("/refusals")? }
+        provide { Storage.Local(stores("/globs")) } { check_globs("/globs")? }
+    }
+}
+
+test "on disk" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("arc-storage-")?
+        defer tmp.close() ?? ()
+        let t = tmp.path()
+        provide { Storage.Local(stores("$t/listing")) } { check_listing("$t/listing")? }
+        provide { Storage.Local(stores("$t/objects")) } { check_objects("$t/objects")? }
+        provide { Storage.Local(stores("$t/streams")) } { check_streams("$t/streams")? }
+        provide { Storage.Local(stores("$t/refusals")) } { check_refusals("$t/refusals")? }
+        provide { Storage.Local(stores("$t/globs")) } { check_globs("$t/globs")? }
+    }
+}
+
+test "modes, links and leftovers on disk" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("arc-storage-")?
+        defer tmp.close() ?? ()
+        let root = "${tmp.path()}/new/root"
+        provide { Storage.Local(stores("$root/")) } {
+            assert (Storage.configured(.Hot) is .Some(info)) && info.root == "$root/"
+            Storage.write(.Hot, "db/m/a", b"1")?
+            upload(.Hot, "db/m/b", WriteOpts {}) { mut w => try { Storage.push(mut w, b"2")? } }?
+            for dir in ["$root", "$root/db", "$root/db/m"] { assert std.sys.Fs.stat(dir)?.mode & 0o777 == 0o700 }
+            for file in ["$root/db/m/a", "$root/db/m/b"] { assert std.sys.Fs.stat(file)?.mode & 0o777 == 0o600 }
+            // No temporary, staging or probe files remain.
+            assert std.sys.Fs.list(root)?.len() == 1 && std.sys.Fs.list("$root/db/m")?.len() == 2
+            // A removed directory comes back, though it was known to exist.
+            std.sys.Fs.remove_tree("$root/db")?
+            Storage.write(.Hot, "db/m/a", b"1")?
+            std.sys.Fs.remove_tree("$root/db")?
+            upload(.Hot, "db/m/b", WriteOpts {}) { mut w => try { Storage.push(mut w, b"2")? } }?
+            assert error_of(try Storage.write(.Hot, "db/m/b/c", b"3")).text == "failed to create directory: $root/db/m/b exists and is not a directory"
+            // Links are listed and not followed.
+            std.sys.Fs.symlink("m", "$root/db/link")?
+            assert Storage.list_keys(.Hot, "")? == ["db/link", "db/m/b"]
+        }
+        // A root that is itself a link lists nothing for "", like Go; keys below it work.
+        std.sys.Fs.symlink(root, "${tmp.path()}/link")?
+        provide { Storage.Local(stores("${tmp.path()}/link")) } {
+            assert Storage.list_keys(.Hot, "")?.is_empty()
+            assert Storage.list_keys(.Hot, "db/m")? == ["db/m/b"]
+        }
+        // A link to nothing is not a directory; a circle of links has its own error.
+        provide { Storage.Local(stores(root)) } {
+            std.sys.Fs.symlink("nowhere", "$root/db/gone")?
+            std.sys.Fs.symlink("circle", "$root/db/circle")?
+            assert error_of(try Storage.write(.Hot, "db/gone/a", b"3")).text == "failed to create directory: $root/db/gone exists and is not a directory"
+            assert error_of(try Storage.write(.Hot, "db/circle/a", b"3")).text == "failed to create directory: stat $root/db/circle: too many levels of symbolic links"
+        }
+        // Not absolute, or a file: refused at start.
+        assert start_error("relative") == "storage: the path of store StoreId.Hot is not absolute: relative"
+        assert start_error("$root/db/m/b") == "failed to create base path: mkdir $root/db/m/b: not a directory"
+    }
+}
