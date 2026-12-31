@@ -33,7 +33,7 @@ def end_of(text):
 
 
 def start(where, **settings):
-    env = {"PATH": os.environ["PATH"], "HOME": where, "ARC_TELEMETRY_ENABLED": "false", "ARC_SERVER_HOST": "127.0.0.1", **settings}
+    env = {"PATH": os.environ["PATH"], "HOME": where, "ARC_TELEMETRY_ENABLED": "false", "ARC_SERVER_HOST": "127.0.0.1", "ARC_LOG_FORMAT": "json", **settings}
     return subprocess.Popen([BINARY], env=env, cwd=where, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
@@ -62,8 +62,8 @@ with socket.socket() as taken:
 refused("a name as host", "server.host is not an address to listen on: example.org", ARC_SERVER_HOST="example.org")
 refused("an address of another machine", "Cannot listen on server.host \"192.0.2.1\"", ARC_SERVER_HOST="192.0.2.1", ARC_SERVER_PORT=free_port())
 refused("a port that does not exist", "server.port: address 70000: invalid port", ARC_SERVER_PORT="70000")
-refused("an unknown sync mode of the log", "wal.sync_mode must be fsync, fdatasync or async, got \"none\"", ARC_WAL_ENABLED="true", ARC_WAL_SYNC_MODE="none")
 refused("TLS, which is not here yet", "server.tls_enabled", ARC_SERVER_TLS_ENABLED="true")
+refused("an unknown sync mode of the log", "wal.sync_mode must be fsync, fdatasync or async, got \"none\"", ARC_WAL_ENABLED="true", ARC_WAL_SYNC_MODE="none")
 
 with tempfile.TemporaryDirectory() as where:
     open(where + "/file", "w").close()
@@ -122,6 +122,43 @@ with tempfile.TemporaryDirectory() as where:
         code == 0 and "signature verification failed" in log and "enterprise features disabled" in log and "license loaded" not in log,
         (code, end_of(log)),
     )
+
+
+def good(name, token=False, **settings):
+    """Starts the server, asks for /health, and stops it. Its two outputs."""
+    with tempfile.TemporaryDirectory() as where:
+        port = free_port()
+        p = start(where, ARC_SERVER_PORT=port, **settings)
+        answer = b""
+        for _ in range(300):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
+                    answer = r.read()
+                break
+            except OSError as e:
+                answer = str(e).encode()
+                if p.poll() is not None:
+                    break
+                time.sleep(0.1)
+        if b'"status":"ok"' in answer:
+            with socket.create_connection(("127.0.0.1", int(port)), timeout=10) as c:
+                c.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\nContent-Length: 65537\r\n\r\n")
+                ok(f"{name}: a public route takes no long body without a token", c.recv(12) == b"HTTP/1.1 401")
+        if p.poll() is None:
+            p.send_signal(signal.SIGTERM)
+        try:
+            out, err = p.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, err = p.communicate()
+        ok(f"{name}: answers and ends", p.returncode == 0 and b'"status":"ok"' in answer, (p.returncode, answer[:200], end_of(err)))
+        if token:
+            ok(f"{name}: creates files and shows a token", os.listdir(where) and TOKEN.search(err), (os.listdir(where), len(err)))
+        return out, err
+
+
+# The same start without a mistake creates files and shows a token, so the checks above can fail.
+good("a good start", token=True)
 
 print(f"{failures} failed")
 sys.exit(failures != 0)
