@@ -421,7 +421,7 @@ Not ported: the port is a single server. So there is no compactor lease, no role
 - `tables_elsewhere()` names the tables that have files there or may have some. It fails while nobody can tell.
 - `before_delete(files)` comes right before the old files of a job or a replacement are deleted, under the hold, also when recovery does that. When it fails, the old files and the manifest stay, and the next try asks again.
 
-A job by hand is refused when `_arc_tiering/files/{database}/{measurement}.json` is there, whatever it says.
+A job by hand is refused when `_arc_tiering/files/{database}/{measurement}.json` is there, whatever it says. So it is for every table when there is something at `_restore_state/journal`, or when it cannot be looked at: a restore has then exchanged only some of the files.
 
 `wait_for_queries(prefix, stop)` is `wait_for_readers` without the write-ahead log, for files that no flush has written.
 
