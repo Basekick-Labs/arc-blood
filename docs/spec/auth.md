@@ -320,7 +320,7 @@ Differences to handle:
 2. A bcrypt hash with a cost above 16 is refused. Go Arc stored them with cost 10; Go accepts up to 31, which takes days to check.
 3. **Routes are denied by default.** A route cannot be added without an access class. In Go the token check is global, but each route
    adds its own permission check.
-4. **Temporary, until slice 6:** the server refuses to start while `auth.platform_token` is set. Otherwise a rotated platform token would stay valid.
+4. While `auth.platform_token` is set, a start that is refused for team memberships (difference 1) has already applied the platform token.
 
 5. **A migration that fails stops the start.** For some steps Go only logs the error and continues: the `ALTER TABLE` for `token_prefix`, the backfills of
    `token_prefix` and `raft_materialised` in `api_tokens`, and the indexes.
@@ -351,12 +351,14 @@ Differences to handle:
    Rotating such a token gives it a prefix, and the start warns while there are any.
    Rows with the token's own prefix, and SHA-256 rows, are checked first and have no limit. So when one token fits two rows, the order in
    the table no longer decides.
+22. An `auth.platform_token` in `arc.toml` is refused before its length and the bootstrap token are looked at; Go reports those first. One that
+   is not UTF-8 stops the start. With `cluster.enabled` the refusal names clustering, which is not ported, and not the platform token.
 
 A token with empty or NULL permissions never falls back to `read,write`. Its access comes from memberships alone, so it has none until slice 8.
 
 ### The start, in order
 
-`validate` (settings; before any file is created), `prepare_db_file`, open `sql.sqlite.Open` with 4 readers, `prepare` (`migrate`, `check_supported`,
+`validate` (settings; before any file is created), `prepare_db_file`, open `sql.sqlite.Open` with 4 readers, `prepare` (`migrate`, `apply_platform_token`, `check_supported`,
 `ensure_first_token`; it returns the text for stderr), provide `Tokens.Database`, fork `run_background`, accept requests. A failure of `ensure_first_token` is logged and
 the start continues; every other failure ends it. Stop in the reverse order: cancel and join `run_background`, then leave `Tokens.Database`, which writes the
 queued `last_used_at` times, then close the database.
@@ -379,7 +381,7 @@ queued `last_used_at` times, then close the database.
 3. (done) **verify_token**: lookup, cache, shared lookup, expiry, last_used writer.
 4. (done) **Middleware, coarse doors, `/auth/verify`, first token**: a server requires a token.
 5. (done) **Token CRUD and cache routes**: all of section 7.
-6. **Platform token.** Recovery, the skipped-bootstrap logs and the banner are done.
+6. (done) **Platform token**, recovery, the skipped-bootstrap logs and the banner.
 7. (done) **bcrypt legacy**: verification only, as loose as Go's (`bcrypt.blood` lists what it does not look at). Expensive checks of
    `__legacy__` rows are limited, see difference 21.
 8. **RBAC enforcement**: manager, caches, resource doors, membership GET and DELETE. See deliberate difference 1.

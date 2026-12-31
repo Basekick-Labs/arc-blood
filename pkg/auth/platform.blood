@@ -1,0 +1,103 @@
+namespace auth
+
+/// The token that `auth.platform_token` keeps in the database: the credential of whoever hosts the
+/// server. The API cannot change it while the setting is on.
+priv const PLATFORM_NAME: str = "arc-platform"
+priv const PLATFORM_DESCRIPTION: str = "Platform admin token (auth.platform_token): set at every start, cannot be changed through the API"
+
+/// Whether `name` could be taken for the platform token's: case and blanks around it do not count.
+fn is_reserved(name: str) -> bool { trim_space(name).lower() == PLATFORM_NAME }
+
+/// Fails when `id` is the platform token. `what` completes "cannot be ... through the API".
+fn refuse_platform_token(id: i64, what: str) needs { Tokens } fails { ManageError } {
+    let platform = Tokens.config().platform_id
+    if platform != 0 && id == platform {
+        fail ManageError.Protected("token '$PLATFORM_NAME' is managed by the platform (auth.platform_token) and cannot be $what through the API")
+    }
+}
+
+/// Fails when a token may not get `name`, because the platform token owns it.
+fn refuse_reserved(name: str) needs { Tokens } fails { ManageError } {
+    if Tokens.config().platform_id != 0 && is_reserved(name) {
+        fail ManageError.Protected("the token name '$PLATFORM_NAME' is reserved for the platform token (auth.platform_token)")
+    }
+}
+
+/// Makes the row named `arc-platform` hold `value` as an enabled admin token that never expires,
+/// and returns its id. Call it at every start with the setting on, before [[ensure_first_token]].
+/// Pass [[ITERATIONS]], except in tests.
+///
+/// An existing row keeps its id: another value replaces the old one, and a row that was changed
+/// while the setting was off is repaired. Every other token with this value is disabled, because
+/// the API could change it and so make the value stop working.
+pub fn apply_platform_token(value: str, iterations: u32) -> i64
+    needs { sql.Db, std.sys.Random, std.Log }
+    fails { sql.Error, std.os.Errno, std.crypto.Pbkdf2Error, SettingError }
+{
+    if value.len() < MIN_TOKEN_LEN { fail SettingError { text: "platform token must be at least 32 characters long" } }
+    let prefix = token_prefix(value)
+    let rows = read_rows("SELECT id, CAST(token_hash AS BLOB), token_prefix = ?,
+		expires_at IS NULL AND enabled = 1 AND permissions = ? AND IFNULL(description, '') = ?
+		FROM api_tokens WHERE name = ?", [sql.text(prefix), sql.text(ALL_PERMISSIONS), sql.text(PLATFORM_DESCRIPTION), sql.text(PLATFORM_NAME)])?
+    let id: i64 = 0
+    let outcome = "created"
+    if rows.is_empty() {
+        let _ = sql.exec(
+            "INSERT INTO api_tokens (name, token_hash, token_prefix, description, permissions) VALUES (?, ?, ?, ?, ?)",
+            [sql.text(PLATFORM_NAME), sql.text(hash_token(value, iterations)?), sql.text(prefix), sql.text(PLATFORM_DESCRIPTION), sql.text(ALL_PERMISSIONS)],
+        )?
+        id = sql.scalar<i64>("SELECT id FROM api_tokens WHERE name = ?", [sql.text(PLATFORM_NAME)])?
+    } else {
+        let row = rows[0]
+        let .Some(found) = row.vals[0].as_i64() else { fail sql.Error.Decode }
+        id = found
+        let stored = text_or_empty(row.vals[1])?
+        // A hash of an older kind is replaced, and with another prefix it would never be found.
+        let keep = stored.starts_with("$$pbkdf2-sha256$$") && row.vals[2] == .Int(1) && verify_hash(value, stored)
+        outcome = if keep && row.vals[3] == .Int(1) { "unchanged" } else if keep { "repaired" } else { "value replaced" }
+        if outcome != "unchanged" {
+            let hash = if keep { stored } else { hash_token(value, iterations)? }
+            let _ = sql.exec(
+                "UPDATE api_tokens SET token_hash = ?, token_prefix = ?, permissions = ?, expires_at = NULL, enabled = 1, description = ? WHERE id = ?",
+                [sql.text(hash), sql.text(prefix), sql.text(ALL_PERMISSIONS), sql.text(PLATFORM_DESCRIPTION), sql.int(id)],
+            )?
+        }
+    }
+    disable_other_holders(id, value, prefix)?
+    let left = sql.exec("DELETE FROM rbac_token_memberships WHERE token_id = ?", [sql.int(id)])?
+    if left > 0 {
+        note(.Info, "Removed the platform token's team memberships: it cannot be changed through the API, and as an admin no team narrows it", [.Int("token_id", id), .Int("memberships", left)])
+        if outcome == "unchanged" { outcome = "repaired" }
+    }
+    warn_lookalikes(id)
+    note(.Info, "Platform token (auth.platform_token) applied; it cannot be changed through the API while the setting is on", [.Int("token_id", id), .Str("name", PLATFORM_NAME), .Str("outcome", outcome)])
+    id
+}
+
+priv fn read_rows(query: str, args: [sql.Val]) -> Vec<sql.Record> needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.Auto, .Query, query, args, 0)? else { fail sql.Error.Decode }
+    rows.items.clone()
+}
+
+/// Disables every other enabled token that holds `value`.
+priv fn disable_other_holders(platform: i64, value: str, prefix: str) needs { sql.Db, std.Log } fails { sql.Error } {
+    let rows = read_rows("SELECT id, CAST(name AS BLOB), CAST(token_hash AS BLOB) FROM api_tokens
+		WHERE (token_prefix = ? OR token_prefix = '__legacy__') AND id <> ? AND enabled = 1", [sql.text(prefix), sql.int(platform)])?
+    for r in rows {
+        let .Some(id) = r.vals[0].as_i64() else { fail sql.Error.Decode }
+        if !verify_hash(value, text_or_empty(r.vals[2])?) { continue }
+        let _ = sql.exec("UPDATE api_tokens SET enabled = 0 WHERE id = ?", [sql.int(id)])?
+        note(.Warn, "Disabled a token that held the auth.platform_token value: the value now authenticates only as arc-platform, which the API cannot change. Delete the disabled token through the API if it is no longer needed", [.Int("token_id", id), .Str("name", text_or_empty(r.vals[1])?)])
+    }
+}
+
+/// Warns about names that could be taken for the platform token's. They date from a time when the
+/// setting was off. A failure only costs the warning.
+priv fn warn_lookalikes(platform: i64) needs { sql.Db, std.Log } {
+    let .Ok(rows) = try read_rows("SELECT id, CAST(name AS BLOB) FROM api_tokens WHERE id <> ? AND LOWER(TRIM(name)) = ?", [sql.int(platform), sql.text(PLATFORM_NAME)]) else { return }
+    for r in rows {
+        let .Some(id) = r.vals[0].as_i64() else { continue }
+        let .Ok(name) = try text_or_empty(r.vals[1]) else { continue }
+        note(.Warn, "A token's name differs from arc-platform only by case or spaces; the platform token is the one listed with \"platform\": true. Rename or delete the other one if it is not needed", [.Int("token_id", id), .Str("name", name), .Int("platform_token_id", platform)])
+    }
+}

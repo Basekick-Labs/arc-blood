@@ -3,7 +3,7 @@ namespace auth
 /// The shortest configured token, in bytes.
 pub const MIN_TOKEN_LEN: u64 = 32
 
-priv const ALL_PERMISSIONS: str = "read,write,delete,admin"
+const ALL_PERMISSIONS: str = "read,write,delete,admin"
 priv const RECOVERY_NAME: str = "arc-recovery"
 priv const DELETE_RECOVERY: str = "delete it through the API (DELETE /api/v1/auth/tokens/<id>; revoking only disables it and the name stays taken), then start again with auth.force_bootstrap=true"
 
@@ -17,8 +17,6 @@ pub struct TokenSettings {
     pub force_bootstrap: bool = false,
     /// `auth.platform_token`, empty when unset.
     pub platform_token: str = "",
-    /// Whether `auth.platform_token` is in the configuration file rather than the environment.
-    pub platform_token_in_file: bool = false,
 }
 
 /// A setting the server cannot start with. The text never contains a token.
@@ -31,21 +29,32 @@ pub struct SettingWarning { pub key: str, pub text: str }
 
 /// Checks the settings and removes blanks around the tokens. Returns the settings to use.
 pub fn validate(s: TokenSettings) -> (TokenSettings, Vec<SettingWarning>) fails { SettingError } {
-    let done = check_bootstrap(s)?
-    if s.platform_token_in_file {
-        fail SettingError { text: "auth.platform_token must not be set in the configuration file; supply it via the ARC_AUTH_PLATFORM_TOKEN environment variable so an admin credential is not stored in a file that gets copied, backed up, and committed" }
+    let (out, warnings) = check_bootstrap(s)?
+    out.platform_token = trim_space(s.platform_token)
+    if !s.enabled || s.platform_token.is_empty() { return (out, warnings) }
+    let token = out.platform_token
+    if token.is_empty() {
+        fail SettingError { text: "auth.platform_token (ARC_AUTH_PLATFORM_TOKEN) is set but contains only whitespace: set a token of at least 32 characters, or unset the key" }
     }
-    if s.enabled && !s.platform_token.is_empty() {
-        // Go Arc applies it at every start. Ignoring it would leave a replaced token valid.
-        fail SettingError { text: "auth.platform_token (ARC_AUTH_PLATFORM_TOKEN) is not supported yet: unset it" }
+    if token.len() != s.platform_token.len() {
+        warnings.push(SettingWarning {
+            key: "auth.platform_token",
+            text: "auth.platform_token (ARC_AUTH_PLATFORM_TOKEN) had surrounding whitespace, such as the newline at the end of a file it was read from: it was removed, and the trimmed value is the token clients must present",
+        })
     }
-    done
+    if token.len() < MIN_TOKEN_LEN {
+        fail SettingError { text: "auth.platform_token (ARC_AUTH_PLATFORM_TOKEN) is ${token.len()} bytes after surrounding whitespace is removed; it must be at least 32. Set a longer token (for example `openssl rand -hex 32`)" }
+    }
+    if token == out.bootstrap_token {
+        fail SettingError { text: "auth.platform_token (ARC_AUTH_PLATFORM_TOKEN) and auth.bootstrap_token (ARC_AUTH_BOOTSTRAP_TOKEN) have the same value: use a different value for each, or unset auth.bootstrap_token" }
+    }
+    (out, warnings)
 }
 
 priv fn check_bootstrap(s: TokenSettings) -> (TokenSettings, Vec<SettingWarning>) fails { SettingError } {
     let token = trim_space(s.bootstrap_token)
     let warnings: Vec<SettingWarning> = []
-    let out = TokenSettings { enabled: s.enabled, bootstrap_token: token.clone(), force_bootstrap: s.force_bootstrap, platform_token: s.platform_token.clone(), platform_token_in_file: false }
+    let out = TokenSettings { enabled: s.enabled, bootstrap_token: token.clone(), force_bootstrap: s.force_bootstrap, platform_token: s.platform_token.clone() }
     if !s.enabled { return (out, warnings) }
     if token.len() != s.bootstrap_token.len() {
         if token.is_empty() {
@@ -60,7 +69,11 @@ priv fn check_bootstrap(s: TokenSettings) -> (TokenSettings, Vec<SettingWarning>
     if s.force_bootstrap && token.is_empty() {
         warnings.push(SettingWarning {
             key: "auth.force_bootstrap",
-            text: "auth.force_bootstrap adds a recovery token only together with auth.bootstrap_token (ARC_AUTH_BOOTSTRAP_TOKEN); without one, Arc generates an admin token only when the auth database has no tokens, and otherwise does nothing",
+            text: if trim_space(s.platform_token).is_empty() {
+                "auth.force_bootstrap adds a recovery token only together with auth.bootstrap_token (ARC_AUTH_BOOTSTRAP_TOKEN); without one, Arc generates an admin token only when the auth database has no tokens, and otherwise does nothing"
+            } else {
+                "auth.force_bootstrap adds a recovery token only together with auth.bootstrap_token (ARC_AUTH_BOOTSTRAP_TOKEN); without one it does nothing (with auth.platform_token set, Arc does not generate a first-run admin token either)"
+            },
         })
     }
     (out, warnings)
@@ -73,7 +86,7 @@ priv fn check_length(token: str) fails { SettingError } {
 }
 
 /// `s` without white space at both ends, as Go's `strings.TrimSpace` sees it.
-priv fn trim_space(s: str) -> str {
+fn trim_space(s: str) -> str {
     let out = ""
     let blanks = ""
     for c in std.text.chars(s) {
@@ -106,33 +119,37 @@ pub enum FirstToken {
     Recovery,
 }
 
-priv fn insert_first(token: str, description: str, iterations: u32) -> bool needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Pbkdf2Error } {
+/// Adds the token `admin` unless there is a token already. `platform`, the id of the platform token
+/// or 0, does not count.
+priv fn insert_first(token: str, description: str, platform: i64, iterations: u32) -> bool needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Pbkdf2Error } {
     let added = sql.exec(
         "INSERT OR IGNORE INTO api_tokens (name, token_hash, token_prefix, description, permissions)
 		SELECT 'admin', ?, ?, ?, 'read,write,delete,admin'
-		WHERE NOT EXISTS (SELECT 1 FROM api_tokens)",
-        [sql.text(hash_token(token, iterations)?), sql.text(token_prefix(token)), sql.text(description)],
+		WHERE NOT EXISTS (SELECT 1 FROM api_tokens WHERE id <> ?)",
+        [sql.text(hash_token(token, iterations)?), sql.text(token_prefix(token)), sql.text(description), sql.int(platform)],
     )?
     added > 0
 }
 
 /// Makes sure that somebody can log in: gives an empty database its admin token, or adds the
 /// recovery token. `settings` come from [[validate]]. Pass [[ITERATIONS]], except in tests. While
-/// authentication is off it does nothing.
+/// authentication is off it does nothing. `platform` is what [[apply_platform_token]] returned, or
+/// 0: with a platform token somebody can log in already, so no random one is made.
 ///
 /// Go Arc logs a failure here and starts anyway.
-pub fn ensure_first_token(settings: TokenSettings, iterations: u32) -> FirstToken needs { sql.Db, std.sys.Random, std.sys.Clock, std.Log } fails { SettingError, sql.Error, std.os.Errno, std.crypto.Pbkdf2Error } {
+pub fn ensure_first_token(settings: TokenSettings, platform: i64, iterations: u32) -> FirstToken needs { sql.Db, std.sys.Random, std.sys.Clock, std.Log } fails { SettingError, sql.Error, std.os.Errno, std.crypto.Pbkdf2Error } {
     if !settings.enabled { return .Kept }
     let token = settings.bootstrap_token
     check_length(token)?
     if token.is_empty() {
+        if platform != 0 { return .Kept }
         let random = generate_token()?
-        if !insert_first(random, "Initial admin token (auto-generated on first run)", iterations)? { return .Kept }
+        if !insert_first(random, "Initial admin token (auto-generated on first run)", platform, iterations)? { return .Kept }
         note(.Info, "First run detected - created initial admin token")
         return .Generated(random)
     }
     if settings.force_bootstrap { return add_recovery(token, iterations)? }
-    if insert_first(token, "Initial admin token (set via ARC_AUTH_BOOTSTRAP_TOKEN)", iterations)? {
+    if insert_first(token, "Initial admin token (set via ARC_AUTH_BOOTSTRAP_TOKEN)", platform, iterations)? {
         note(.Info, "First run detected - created initial admin token from ARC_AUTH_BOOTSTRAP_TOKEN")
         return .Configured
     }
