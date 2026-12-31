@@ -1652,9 +1652,11 @@ def cmd_check(args, cases):
             expected = "pass" if args.reference else c["status"]
             verdict = (("ok" if expected == "pass" else "PROMOTE") if not diffs
                        else ("FAIL" if expected == "pass" else "todo"))
-            exit_code |= verdict == "FAIL" or (args.strict and verdict == "PROMOTE") or e is not None
+            exit_code |= verdict == "FAIL" or e is not None
             results[c["name"]] = {"verdict": verdict, "diffs": diffs, "notes": notes}
             print(f"{verdict:<9}{c['name']}")
+            if verdict == "PROMOTE" and os.environ.get("GITHUB_ACTIONS"):
+                print(f"::warning::{c['name']} passes now: mark it `pass`")
             if diffs and (verdict == "FAIL" or args.verbose):
                 print("".join(f"           {d}\n" for d in diffs[:20]), end="")
             if notes and args.verbose:
@@ -1694,7 +1696,7 @@ def main():
     p.add_argument("--go", help="Go Arc, the reference")
     p.add_argument("--live", action="store_true", help="compare with a fresh Go run")
     p.add_argument("--reference", action="store_true", help="--bin is Go Arc itself: every case must pass")
-    p.add_argument("--strict", action="store_true", help="fail when a todo case passes")
+    p.add_argument("--strict", action="store_true", help="fail when cases on S3 cannot run")
     p.add_argument("--duckdb", default=os.environ.get("DUCKDB") or shutil.which("duckdb"))
     p.add_argument("--golden", default=HERE / "golden")
     p.add_argument("--results", default=HERE / "results.json")

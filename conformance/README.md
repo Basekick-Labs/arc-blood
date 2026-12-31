@@ -29,9 +29,9 @@ conform.py check --bin arc-go --go arc-go --reference        # Go Arc against it
 | `ok` | `pass` | same | 0 |
 | `FAIL` | `pass` | differs | 1 |
 | `todo` | `todo` | differs: not ported yet | 0 |
-| `PROMOTE` | `todo` | same: change the mark to `pass` in the PR that ported it | 0, or 1 with `--strict` |
+| `PROMOTE` | `todo` | same: change the mark to `pass` in the PR that ported it | 0, and a warning in CI |
 
-**Unit owners change their own cases from `todo` to `pass`, in the PR that implements them.** CI runs with `--strict`, so it fails when a `pass` case differs and when a `todo` case no longer does.
+**Unit owners change their own cases from `todo` to `pass`, in the PR that implements them.** CI fails when a `pass` case differs. It only warns when a `todo` case no longer does: two pull requests can make a case pass together, and that must not stop everybody else. Whoever sees the warning flips the mark.
 
 ## Deliberate differences
 
