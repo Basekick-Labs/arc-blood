@@ -20,6 +20,19 @@ pub struct RawColumn {
     pub values: RawValues
 }
 
+/// How many values it has.
+fn RawColumn.count(c: RawColumn) -> u64 {
+    match c.values {
+        .Decoded(v) => v.len(),
+        .Typed { values: .Int64(v), .. } => v.len(),
+        .Typed { values: .Double(v), .. } => v.len(),
+        .Typed { values: .String(v), .. } => v.len(),
+        .Typed { values: .Boolean(v), .. } => v.len(),
+        .Typed { values: .Binary(v), .. } => v.len(),
+        .Typed { .. } => 0,
+    }
+}
+
 pub enum RawValues {
     /// As decoded; their types are not checked against each other yet.
     Decoded(Vec<Value>)
@@ -184,17 +197,34 @@ priv fn time_number(v: Value) -> Option<i64> {
 
 /// Gives every column the type of its first value that is not nil. Names must be valid UTF-8:
 /// check them first. An item without rows gives an empty batch.
-pub fn Columnar.typed(move c: Columnar) -> ingest.Batch fails { Unstorable } {
+pub fn Columnar.typed(move c: Columnar) -> ingest.Batch fails { Unstorable } { (move c).with_decimals(ingest.DecimalColumns.none())? }
+
+/// [[Columnar.typed]] with `ingest.decimal_columns`.
+fn Columnar.with_decimals(move c: Columnar, d: ingest.DecimalColumns) -> ingest.Batch fails { Unstorable } {
+    let specs = d.of(ingest.sanitize(c.measurement))
+    let s = (move c).settled(specs, false)?
+    move s.batch
+}
+
+/// A batch of a replay, and how many values of its decimal columns became NULL.
+struct SettledItem { batch: ingest.Batch, nulled: Vec<(str, u64)> }
+
+fn Columnar.settled(move c: Columnar, specs: std.BTreeMap<str, ingest.DecimalSpec>, replay: bool) -> SettledItem fails { Unstorable } {
     let time = std.mem.take(mut c.time)
-    if time.is_empty() { return ingest.Batch { time: [], columns: [] } }
+    if time.is_empty() { return SettledItem { batch: ingest.Batch { time: [], columns: [] }, nulled: [] } }
+    let nulled: Vec<(str, u64)> = []
     let columns: Vec<ingest.Column> = Vec.with_capacity(c.columns.len())
     let name_bytes: u64 = 0
     for raw in c.columns { name_bytes += raw.name.len() }
     if too_wide(c.columns.len(), name_bytes) { fail unstorable(c.measurement, ingest.Reason.Wide.text()) }
     for raw in move c.columns {
-        columns.push(typed_column(move raw) catch { e => fail unstorable(c.measurement, e.why) })
+        let lost: u64 = 0
+        let spec: Option<ingest.DecimalSpec> = if specs.is_empty() { .None } else { specs.get_cloned(ingest.sanitize(raw.name)) }
+        let column = typed_column(move raw, spec, replay, mut lost) catch { e => fail unstorable(c.measurement, e.why) }
+        if lost > 0 { nulled.push((column.name.clone(), lost)) }
+        columns.push(move column)
     }
-    ingest.Batch { time: move time, columns: move columns }
+    SettledItem { batch: ingest.Batch { time: move time, columns: move columns }, nulled: move nulled }
 }
 
 priv fn unstorable(measurement: [u8], why: str) -> Unstorable {
@@ -208,8 +238,32 @@ priv fn too_wide(columns: u64, name_bytes: u64) -> bool {
 
 priv fn too_large(name: str) -> Misfit { Misfit { why: "${ingest.Reason.Large.text()} in column '$name'" } }
 
-priv fn typed_column(move raw: RawColumn) -> ingest.Column fails { Misfit } {
+/// `spec`: the column is a decimal column, which takes numbers and texts side by side. `nulled` counts what only a
+/// replay stores as NULL.
+priv fn typed_column(move raw: RawColumn, spec: Option<ingest.DecimalSpec>, replay: bool, mut nulled: u64) -> ingest.Column fails { Misfit } {
     let name = ingest.sanitize(raw.name)
+    if spec is .Some(s) {
+        let shown = ingest.sanitize(cut_name(raw.name))
+        if raw.values is .Decoded(list) {
+            let out: Vec<Vec<u8>> = Vec.with_capacity(list.len())
+            let valid: Vec<bool> = Vec.with_capacity(list.len())
+            for i in 0..list.len() {
+                let x = decimal_of(list[i], s, i, replay, mut nulled) catch { e => fail Misfit { why: "decimal conversion error in column '$shown': ${e.why}" } }
+                valid.push(x.is_some())
+                out.push(move x ?? [])
+            }
+            let all = !valid.contains(false)
+            return ingest.Column { name: move name, tag: raw.tag, values: .Binary(move out), valid: if all { .None } else { .Some(move valid) }, stored_as: .Some(s.data_type()) }
+        }
+        if move raw.values is .Typed { values, valid } {
+            let (c, lost) = ingest.decimal_column(ingest.Column { name: move name, tag: raw.tag, values: move values, valid: move valid }, s, replay) catch {
+                e => fail Misfit { why: "decimal conversion error in column '$shown': ${e.why}" }
+            }
+            nulled += lost
+            return move c
+        }
+        fail Misfit { why: "no values in column '$shown'" }
+    }
     match move raw.values {
         .Typed { values, valid } => ingest.Column { name: move name, tag: raw.tag, values: move values, valid: move valid },
         .Decoded(decoded) => {
@@ -217,6 +271,25 @@ priv fn typed_column(move raw: RawColumn) -> ingest.Column fails { Misfit } {
             let values = typed_values(move decoded, ingest.sanitize(cut_name(raw.name)))?
             ingest.Column { name: move name, tag: raw.tag, values: move values, valid: move valid }
         }
+    }
+}
+
+/// The value's bytes in a decimal column; `.None` is NULL.
+priv fn decimal_of(v: Value, s: ingest.DecimalSpec, row: u64, replay: bool, mut nulled: u64) -> Option<Vec<u8>> fails { ingest.BadDecimal } {
+    let (p, d) = (s.precision, s.scale)
+    let r: Result<gocompat.Decimal, gocompat.DecimalError> = match v {
+        .Nil => return .None,
+        .Int { width: .U64, bits } => try gocompat.Decimal.from_u64(bits.cast_unsigned(), p, d),
+        .Int { bits, .. } => try gocompat.Decimal.from_i64(bits, p, d),
+        .F32(x) => try gocompat.Decimal.from_f64(x.to_f64(), p, d),
+        .F64(x) => try gocompat.Decimal.from_f64(x, p, d),
+        .Str(x) => try gocompat.Decimal.from_text(x, p, d),
+        _ => fail ingest.BadDecimal { why: "cannot convert ${v.type_name()} to decimal128 at row $row" },
+    }
+    match r {
+        .Ok(x) => .Some(s.value(x)),
+        .Err(.NotFinite(_)) if replay => { nulled += 1; .None }
+        .Err(e) => fail ingest.BadDecimal { why: "row $row: ${e.text()}" },
     }
 }
 

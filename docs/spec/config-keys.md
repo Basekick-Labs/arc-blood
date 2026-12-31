@@ -26,7 +26,7 @@ Keys of `backup.targets.*` are built per target and are not listed. Every variab
 | `auth.metrics_public` | `ARC_AUTH_METRICS_PUBLIC` | bool | `false` | 2995 |
 | `auth.platform_token` | `ARC_AUTH_PLATFORM_TOKEN` | string | `""` | 2998 |
 
-## backup (not assigned yet)
+## backup
 
 | Key | Variable | Type | Default | Line |
 |---|---|---|---|---|
