@@ -219,7 +219,7 @@ Local: chmod 0600, fsync, rename into the storage root, fsync the directory. Fal
 
 ### 6.6 The job in the port
 
-`run_job(spec, db)` returns a `JobReport` and never fails: the outcome says how the job ended, and `notes` holds what the caller should log. It is for local storage and without removal of repeated rows so far.
+`run_job(spec, db)` returns a `JobReport` and never fails: the outcome says how the job ended, and `notes` holds what the caller should log. It is for local storage so far.
 
 - The caller holds off every other job, DELETE and recovery on these files, from listing them until the job is over. While a manifest remains, nobody may rewrite the files it names before recovery has settled it. The caller also leaves out files that a DELETE has replaced and not yet removed. The job checks what it can:
   - A file that an unfinished job owns ends the job as `Held`, and so does an unfinished job with the same id.
@@ -231,7 +231,12 @@ Local: chmod 0600, fsync, rename into the storage root, fsync the directory. Fal
 - After the copy or move, the size in storage must be the size of the local file.
 - `db` must have `TimeZone` UTC and `enable_geoparquet_conversion` false, or the job fails: other settings would write other times and types.
 - A key that is in the list twice, or a file with two names, is read once. Both names are deleted.
-- **Not for files with `arc:tags` or a dedup marker before slice 3:** the output would lose the mark for good.
+- **Repeated rows** are removed as in 6.3. Compacted files carry `arc:tags`, so later passes deduplicate them. The mark holds the tags of all inputs that have a column, sorted. Files from a continuous query keep `arc:dedup_exact`.
+  - `JobReport.repeated_rows` is the number of rows left out.
+  - A tag that is there twice in another case (`Host`, `host`) counts once, as DuckDB sees one column.
+  - A bad tag name turns removal off for the job, with a note, and the output has no mark.
+  - When the marks or the columns of the inputs cannot be read, the job fails and the inputs stay.
+  - On the same four inputs (240,000 rows, 73,461 repeats, missing tags and columns, text times) the output had the same rows in the same order of time and tag as Go Arc's. Go Arc queries such files, and its compaction reads the mark and removes the repeats between them. Checked by hand, not in a committed test.
 - On the same inputs (300,000 rows, text and timestamp times, missing and nested columns, a corrupt file, sorted by tag and time) the output had the same bytes as Go Arc's, and the same files were left.
 - The hold is `FileLocks` (section 11). Open: the manager takes it for each job, and the child process comes with slice 5.
 
