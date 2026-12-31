@@ -1,0 +1,189 @@
+namespace query
+
+fn hex(b: std.bytes.Bytes) -> str {
+    let out = ""
+    for x in b.view_of() { out.push(std.text.fmt_hex_u64(x.to_u64(), 2)) }
+    out
+}
+
+fn int_form(x: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    pack_int(mut out, x)
+    hex(out)
+}
+
+test "numbers take their shortest form" {
+    for (x, want) in [
+        (0i64, "00"), (127, "7f"), (128, "cc80"), (255, "ccff"), (256, "cd0100"), (65535, "cdffff"), (65536, "ce00010000"), (4294967295, "ceffffffff"),
+        (4294967296, "cf0000000100000000"), (-1, "ff"), (-32, "e0"), (-33, "d0df"), (-128, "d080"), (-129, "d1ff7f"), (-32768, "d18000"),
+        (-32769, "d2ffff7fff"), (-2147483648, "d280000000"), (-2147483649, "d3ffffffff7fffffff"),
+    ] { assert int_form(x) == want }
+}
+
+test "lengths take their shortest form" {
+    for (n, array, text, blob) in [
+        (0u64, "90", "a0", "c400"), (15, "9f", "af", "c40f"), (16, "dc0010", "b0", "c410"), (31, "dc001f", "bf", "c41f"), (32, "dc0020", "d920", "c420"),
+        (255, "dc00ff", "d9ff", "c4ff"), (256, "dc0100", "da0100", "c50100"), (65535, "dcffff", "daffff", "c5ffff"), (65536, "dd00010000", "db00010000", "c600010000"),
+    ] {
+        let a = std.bytes.Bytes.new()
+        pack_array(mut a, n)
+        let t = std.bytes.Bytes.new()
+        pack_text(mut t, Vec.filled(n, 0x61u8).view_of())
+        let b = std.bytes.Bytes.new()
+        pack_length(mut b, n, (0xc4, 0xc5, 0xc6))
+        assert hex(a) == array && hex(b) == blob
+        assert t.len() == text.len / 2 + n && hex(t).starts_with(text)
+    }
+}
+
+test "times take the shortest form that keeps them" {
+    for (seconds, nanos, want) in [
+        (0i64, 0i64, "d6ff00000000"), (4294967295, 0, "d6ffffffffff"), (4294967296, 0, "d7ff0000000100000000"), (0, 1, "d7ff0000000400000000"),
+        (17179869183, 999999999, "d7ffee6b27ffffffffff"), (17179869184, 0, "c70cff000000000000000400000000"), (-1, 500000000, "c70cff1dcd6500ffffffffffffffff"),
+    ] {
+        let out = std.bytes.Bytes.new()
+        pack_time(mut out, seconds, nanos)
+        assert hex(out) == want
+    }
+}
+
+/// The body of a MessagePack answer, in hex, up to `row_count`.
+fn packed_answer(dir: str, e: Engine, sql: str) -> (u16, str)
+    needs { duckdb.Native, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.NotFound, storage.Error, std.sys.IoError } {
+    let .Some(req) = server.Request.parse("POST /api/v1/query/msgpack HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\n\r\n", sql_body(sql)) else { fail std.NotFound {} }
+    defer req.release()
+    req.route_id = QUERY_MSGPACK
+    req.caller = .AuthOff
+    provide { auth.Access.ByToken, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$dir/data" }]), Anchors.Stored(true) } {
+        let r = handle(e, mut req)
+        assert r.content_type == "application/msgpack"
+        (r.status, hex(r.body))
+    }
+}
+
+test "a MessagePack answer has one array for each column, over all chunks" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        let e = engine_of(db)
+        // Two chunks: 2100 rows. The first column ends where the second begins.
+        let (status, body) = packed_answer(dir.path(), e, "SELECT (i % 2)::TINYINT AS a, NULL::INTEGER AS b FROM range(2100) t(i) ORDER BY i")?
+        assert status == 200
+        assert body.contains("a46461746192dc083400010001") && body.contains("0001dc0834c0c0") && body.contains("c0c0a9726f775f636f756e74cd0834")
+        // An empty blob is a value, not NULL.
+        assert packed_answer(dir.path(), e, "SELECT ''::BLOB AS b")?.1.contains("a4646174619191c400a9726f775f636f756e7401")
+        // The status still says so when a late row cannot be sent.
+        let (late, why) = packed_answer(dir.path(), e, "SELECT CASE WHEN i = 5000 THEN 170141183460469231731687303715884105727 ELSE i::HUGEINT END AS c FROM range(9000) t(i) ORDER BY i")?
+        assert late == 400 && why.starts_with("84a773756363657373c2a56572726f72")
+        assert packed_answer(dir.path(), e, "SELECT * FROM nothing")?.1.starts_with("87a773756363657373c3a7636f6c756d6e7390a5747970657390a46461746190a9726f775f636f756e7400")
+    }
+}
+
+/// The columns of `sql` as they are packed. Reading fails after `chunks` chunks, and before the read
+/// with number `stops` the time is over.
+fn packed_rows(conn: duckdb.Conn, sql: str, chunks: u64, stops: u64) -> Result<Packed, Refused> needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let rows = duckdb.query(conn, sql, .None)?
+    defer duckdb.free(move rows)
+    let read: u64 = 0
+    let asked: u64 = 0
+    pack_rows(rows.columns, { =>
+        if read == chunks { .Err(duckdb.Error { kind: .OutOfMemory, message: "Out of Memory Error: x" }) } else {
+            read += 1
+            try duckdb.next(rows)
+        }
+    }, { =>
+        asked += 1
+        if asked == stops { Option<duckdb.Kind>.Some(.Timeout) } else { .None }
+    })?
+}
+
+test "a MessagePack answer is whole or a failure" {
+    provide { std.sys.Host, duckdb.Native } {
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let conn = duckdb.acquire(db, .None)?
+        defer duckdb.release(move conn)
+        // 100000 rows: 900000 bytes, and one of a byte for each row.
+        let sql = "SELECT i, true AS t FROM range(100000) t(i)"
+        let .Ok(packed) = packed_rows(conn, sql, 1000, 0)? else { assert false }
+        assert packed.count == 100000 && packed.columns[0].len() == 900000 && packed.columns[1].len() == 100000
+        for (chunks, stops, kind) in [(1u64, 0u64, duckdb.Kind.OutOfMemory), (1000, 1, .Timeout), (1000, 3, .Timeout)] {
+            let failure = try { let _ = packed_rows(conn, sql, chunks, stops)?; duckdb.Kind.Unknown } catch { duckdb.Error { kind: k, .. } => k }
+            assert failure == kind
+        }
+        // Sending: two lengths, 14 and 2 pieces of values, and the end.
+        let started = Started { wall_ns: 0, ns: duckdb.Native.now_ns(), wire: .MsgPack }
+        for (breaks, stops, whole, writes) in [(0u64, 0u64, true, 19u64), (1, 0, false, 1), (5, 0, false, 5), (19, 0, false, 19), (0, 1, false, 1), (0, 16, false, 17)] {
+            let n: u64 = 0
+            let asked: u64 = 0
+            let size: u64 = 0
+            let all = send_packed(packed, started, { =>
+                asked += 1
+                asked == stops
+            }, { bytes =>
+                n += 1
+                size += bytes.len()
+                n != breaks
+            })
+            assert all == whole && n == writes
+            if whole { assert size > 1000010 && size < 1000100 }
+        }
+    }
+}
+
+test "each type has the form of Go Arc's encoder" {
+    provide { std.sys.Host, duckdb.Native } {
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let conn = duckdb.acquire(db, .None)?
+        defer duckdb.release(move conn)
+        for (value, want) in [
+            ("200::UTINYINT", "ccc8"),
+            ("65535::USMALLINT", "cdffff"),
+            ("4294967295::UINTEGER", "ceffffffff"),
+            ("18446744073709551615::UBIGINT", "cfffffffffffffffff"),
+            ("5::UBIGINT", "cf0000000000000005"),
+            ("(-128)::TINYINT", "d080"),
+            ("(-5)::BIGINT", "d3fffffffffffffffb"),
+            ("0.1::FLOAT", "ca3dcccccd"),
+            ("'inf'::FLOAT", "ca7f800000"),
+            ("'-inf'::DOUBLE", "cbfff0000000000000"),
+            ("'-0'::DOUBLE", "cb8000000000000000"),
+            ("12.34::DECIMAL(9,2)", "cb4028ae147ae147ae"),
+            ("7::DECIMAL(10,0)", "d30000000000000007"),
+            ("(-1)::HUGEINT", "d3ffffffffffffffff"),
+            ("'2024-01-02 03:04:05'::TIMESTAMP_S", "d6ff65937d25"),
+            ("'2024-01-02 03:04:05.007'::TIMESTAMP_MS", "d7ff01ab3f0065937d25"),
+            ("'2024-01-02 03:04:05.123456789'::TIMESTAMP_NS", "d7ff1d6f345465937d25"),
+            ("TIMESTAMP '1969-12-31 23:59:59.5'", "c70cff1dcd6500ffffffffffffffff"),
+            ("DATE '1969-12-31'", "c70cff00000000fffffffffffeae80"),
+            ("'b'::ENUM('a', 'b')", "a162"),
+            ("TIME '03:04:05'", "af30333a30343a30352e303030303030"),
+            ("'03:04:05+02'::TIMETZ", "af30333a30343a30352e303030303030"),
+            ("''::BLOB", "c400"),
+            ("'a'::BLOB", "c40161"),
+            ("true", "c3"),
+            ("NULL::BIGINT", "c0"),
+            ("NULL", "c0"),
+            ("''", "a0"),
+        ] {
+            let .Ok(packed) = packed_rows(conn, "SELECT $value AS v", 1000, 0)? else { assert false }
+            let got = hex(packed.columns[0])
+            if got != want { assert "$value $got" == want }
+        }
+        let .Ok(packed) = packed_rows(conn, "SELECT 'nan'::FLOAT AS f, 'nan'::DOUBLE AS d", 1000, 0)? else { assert false }
+        assert hex(packed.columns[0]).starts_with("ca7fc") && hex(packed.columns[1]).starts_with("cb7ff8")
+    }
+}
+
+test "a refusal for load is MessagePack too, and says when to retry" {
+    provide { std.sys.Host, duckdb.Native } {
+        let started = Started { wall_ns: 0, ns: duckdb.Native.now_ns(), wire: .MsgPack }
+        for r in [too_many(started), vanished(started)] {
+            assert r.status == 503 && r.content_type == "application/msgpack" && hex(r.body).starts_with("84a773756363657373c2")
+            assert r.headers.any { h => h.name == "Retry-After" && h.value == "1" }
+        }
+    }
+}
