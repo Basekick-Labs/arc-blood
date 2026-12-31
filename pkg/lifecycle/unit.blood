@@ -8,6 +8,8 @@ pub struct Settings {
     pub continuous_queries: bool
     /// `.None` when no retention runs by itself. See [[retention_timer]].
     pub retention_timer: Option<RetentionTimer> = .None
+    /// Whether continuous queries run by their intervals. See [[may_schedule_queries]].
+    pub queries_scheduled: bool = false
     /// `retention.db_path` and `continuous_query.db_path`, when that is not the shared `arc.db`.
     pub retention_file: Option<str> = .None
     pub query_file: Option<str> = .None
@@ -33,8 +35,10 @@ pub fn unit_routes(mut b: server.Routes, s: Settings) fails { server.RouteError 
 /// Answers the routes of `unit_routes`, and runs retention by its schedule.
 pub service Requests {
     fn handle(mut req: server.Request) -> server.Response;
-    /// Runs the schedules until its scope is cancelled or [[Requests.halt]].
+    /// Runs retention by its schedule until its scope is cancelled or [[Requests.halt]].
     fn run_background();
+    /// Runs the continuous queries by their intervals, as long.
+    fn run_queries();
     /// The server stops: a cycle of retention ends after the file that it deletes now.
     fn halt();
 }
@@ -63,13 +67,16 @@ pub layer Requests.Live(move s: Settings): Requests
     }
 {
     let cycles: Cycles = Cycles.new()
+    let jobs: std.sync.Mutex<JobTable> = no_jobs()
+    defer end_jobs(move jobs)
 
     fn run_background() { follow_retention(s, cycles) }
+    fn run_queries() { follow_queries(s, jobs, cycles.halted) }
     fn halt() { cycles.halted.store(true, .SeqCst) }
 
     fn handle(mut req: server.Request) -> server.Response {
         let secrets = req.secrets()
-        provide { std.Log.WithoutTokens(secrets) } { unit_handle(mut req, s, cycles) }
+        provide { std.Log.WithoutTokens(secrets) } { unit_handle(mut req, s, cycles, jobs) }
     }
 }
 
@@ -77,6 +84,7 @@ pub layer Requests.Live(move s: Settings): Requests
 pub layer Requests.Off: Requests {
     fn handle(mut _req: server.Request) -> server.Response { server.Response.empty(599) }
     fn run_background() {}
+    fn run_queries() {}
     fn halt() {}
 }
 
@@ -107,7 +115,7 @@ layer std.Log.WithoutTokens(secrets: server.Secrets): std.Log needs { std.Log } 
 
 /// A file of its own is opened for each request: only
 /// administrators send these, and rarely.
-fn unit_handle(mut req: server.Request, s: Settings, cycles: Cycles) -> server.Response
+fn unit_handle(mut req: server.Request, s: Settings, cycles: Cycles, jobs: view std.sync.Mutex<JobTable>) -> server.Response
     needs { license.Gate, sql.Db, Store, FileAges, RowCounts, RowRewrites, FileSwaps, storage.NameTime, query.Anchors, Writers, Aggregations, RunSlots, RowSink, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, auth.Access, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
     match req.route_id / 10 {
         80 => {
@@ -121,15 +129,32 @@ fn unit_handle(mut req: server.Request, s: Settings, cycles: Cycles) -> server.R
             } catch { e => failed("Failed to open the retention database", e) } },
         },
         82 => match s.query_file {
-            .None => handle_continuous_queries(mut req, s.max_sql_length),
+            .None => handle_queries(mut req, s, cycles, jobs),
             .Some(path) => if missing_file(path) is .Some(answer) { answer } else { try {
-                provide { sql.sqlite.Open(path, readers: 1, busy_ms: BUSY_MS) } { handle_continuous_queries(mut req, s.max_sql_length) }
+                provide { sql.sqlite.Open(path, readers: 1, busy_ms: BUSY_MS) } { handle_queries(mut req, s, cycles, jobs) }
             } catch { e => failed("Failed to open the continuous query database", e) } },
         },
         83 => handle_delete(mut req, s.delete, s.rewrite_directory),
-        85 => handle_schedulers(req, s, cycles),
+        85 => handle_schedulers(req, s, cycles, jobs),
         _ => error_answer(404, "Not Found"),
     }
+}
+
+/// A change of a query changes its job before the answer. After an update no run with the old definition goes on.
+fn handle_queries(mut req: server.Request, s: Settings, c: Cycles, jobs: view std.sync.Mutex<JobTable>) -> server.Response
+    needs { sql.Db, Aggregations, RunSlots, RowSink, compaction.FileLocks, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Random }
+{
+    let answer = handle_continuous_queries(mut req, s.max_sql_length)
+    if !s.queries_scheduled || answer.status >= 300 { return answer }
+    let id = atoi(req.param("id") ?? "")
+    let change: Change = match (req.route_id, id) {
+        (CREATE_QUERY, _) => .Created,
+        (UPDATE_QUERY, .Some(one)) | (DELETE_QUERY, .Some(one)) => .One(one),
+        _ => return answer,
+    }
+    if change_jobs(jobs, change) is .Some(why) { std.Log.warn("The CQ scheduler could not read a changed query and goes on as before; reload it with POST /api/v1/schedulers/cq/reload", [.Str("error", why)]) }
+    if req.route_id == UPDATE_QUERY { wait_for_old_runs(jobs, id, || c.halted.load(.SeqCst) || req.cancel.server_stopping()) }
+    answer
 }
 
 /// How long a call waits for another writer of the file, as with the shared one.

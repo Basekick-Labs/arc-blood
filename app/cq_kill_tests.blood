@@ -240,3 +240,86 @@ test "a backup has the rows of a run that arc.db counts as done, or it fails" {
         }
     }
 }
+
+/// The wall clock is what the test sets, in seconds since 1970.
+layer DayClock(at: std.sync.Shared<std.sync.Atomic<i64>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: at.with({ a => a.load(.SeqCst) }) * 1_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+/// Every feature is licensed.
+layer AllLicensed: license.Gate {
+    fn allows(_feature: license.Feature) -> bool { true }
+    fn writes_stopped() -> bool { false }
+    fn phase() -> Option<license.Phase> { .None }
+}
+
+/// 2026-01-01T00:00:00Z
+const DAY_START: i64 = 1_767_225_600
+
+/// What the schedule does when the query is due at this minute of the day.
+fn tick(at: std.sync.Shared<std.sync.Atomic<i64>>, minute: i64) -> str
+    needs { license.Gate, sql.Db, lifecycle.Aggregations, lifecycle.RunSlots, lifecycle.RowSink, compaction.FileLocks, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
+{
+    at.with({ a => a.store(DAY_START + minute * 60, .SeqCst) })
+    let cancel = server.Cancel.new()
+    defer cancel.release()
+    match lifecycle.run_scheduled_query(lifecycle.Settings { retention: false, continuous_queries: true, max_sql_length: 1000 }, 1, "q", cancel) { .Some(e) => e.text.clone(), .None => "" }
+}
+
+@timeout(ms: 240000)
+test "runs by the schedule store each row once and leave out none, wherever the server is killed" {
+    let at = std.sync.Shared.new_atomic<i64>(DAY_START)
+    defer at.release_atomic()
+    provide { std.sys.Host, duckdb.Native, std.tasks.PoolTasks, std.Log.Null, storage.NameTime.Live, ingest.FlushEvents.Ignore, arc_metrics.Metrics.Live, AllLicensed } { provide { DayClock(at) } {
+        let tmp = std.test.TempDir.with_prefix("arc-cq-ticks-")?
+        defer tmp.close() ?? ()
+        let db = query.open_database(query.Settings { max_connections: 2, memory_limit: "1GB", thread_count: 2, temp_directory: "${tmp.path()}/spill", directories: [tmp.path().clone()] })?
+        defer duckdb.close(db)
+        copy_rows(db, "SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00' + INTERVAL (i) MINUTE AS time, i::BIGINT AS v FROM range(180) t(i)", "${tmp.path()}/src.parquet")?
+        let source = std.sys.Fs.read("${tmp.path()}/src.parquet")?
+        let death = std.sync.Shared.new_mutex<Death>(death_at(0, false))
+        defer death.release_mutex()
+        let (counted, lost) = (0u64, 0u64)
+        for after in [false, true] {
+            for n in 1u64..500 {
+                let root = "${tmp.path()}/$after$n"
+                let file = "$root.db"
+                std.sys.Fs.make_dir_all("$root/d/src/2026/01/01/00")?
+                std.sys.Fs.write("$root/d/src/2026/01/01/00/a.parquet", source)?
+                let done = false
+                provide { sql.sqlite.Open(file, readers: 1, busy_ms: 1000), storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), compaction.OpenJobs.None, compaction.Readers.None, query.Anchors.Stored(false), lifecycle.Aggregations.DuckDb(db) } {
+                    lifecycle.migrate(lifecycle.Settings { retention: false, continuous_queries: true, max_sql_length: 1000 })?
+                    let _ = sql.exec("INSERT INTO continuous_queries (name, database, source_measurement, destination_measurement, query, interval, is_active, last_processed_time) VALUES ('q', 'd', 'src', 'out', 'SELECT time, v FROM d.src WHERE time >= {start_time} AND time < {end_time}', '1h', 1, ?)", [.Text(WINDOW_START)])?
+                    put_death(death, death_at(1_000_000, false))
+                    provide { DyingStorage(death), DyingDb(death), ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}), compaction.OpenJobs.Live, compaction.FileLocks.Live(""), lifecycle.RunSlots.Live, lifecycle.RowSink.InStorage(file) } {
+                        assert tick(at, 50) == "" && mark_of() == "2026-01-01T00:50:00Z 0"
+                        put_death(death, death_at(n, after))
+                        let why = tick(at, 100)
+                        done = death.with_mutex { mut d => d.calls < d.at }
+                        assert !done || why == ""
+                    }
+                    put_death(death, death_at(1_000_000, false))
+                    // The next start, and the ticks after it. The first of them is at the minute of the one that was cut off.
+                    provide { ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}), compaction.OpenJobs.Live, compaction.FileLocks.Live(""), lifecycle.RunSlots.Live, lifecycle.RowSink.InStorage(file) } {
+                        assert lifecycle.finish_left_runs(file) == ""
+                        if mark_of() == "2026-01-01T01:40:00Z 0" { counted += 1 } else {
+                            assert mark_of() == "2026-01-01T00:50:00Z 0"
+                            lost += 1
+                        }
+                        assert tick(at, 100) == "" && mark_of() == "2026-01-01T01:40:00Z 0"
+                        assert tick(at, 150) == "" && tick(at, 150) == "" && mark_of() == "2026-01-01T02:30:00Z 0"
+                        assert storage.Storage.list_keys(.Hot, "_continuous_queries/")?.is_empty() && storage.Storage.list_staged(.Hot, "_continuous_queries/")?.is_empty()
+                    }
+                    assert summed(db, "SELECT count(*) || ' ' || count(DISTINCT v) || ' ' || sum(v) FROM read_parquet('$root/d/out/**/*.parquet')") == "150 150 11175"
+                }
+                if done { break }
+                assert n < 499
+            }
+        }
+        // The kills hit both sides of the moment from which a run counts.
+        assert counted > 5 && lost > 5
+    } }
+}
