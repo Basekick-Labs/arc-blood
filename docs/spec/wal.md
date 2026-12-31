@@ -23,6 +23,8 @@ The checksum covers only the payload, so a damaged time goes unnoticed [C]. The 
 
 Go and the port must read each other's files. `pkg/wal` has a test with a file written by Go: it reads what Go's reader reads, and writes the same bytes.
 
+Before another server uses this directory, let this one start once and stop it cleanly.
+
 ## 2. Writing [R]
 
 - A queue of `wal.buffer_size` entries, one writer, a separate syncer. Sync every 100 ms or after `sync_bytes`.
