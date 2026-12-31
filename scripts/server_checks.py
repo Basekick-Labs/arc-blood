@@ -446,6 +446,23 @@ def shutdown():
     ok("a request that comes after the cancel gets 503", late.answer()[0] == 503)
     s.stop("late request")
 
+    # One client stays, one leaves, and one leaves before its request gets a worker.
+    s = Server(stop=2000, workers=2)
+    stays, leaves, queued = (Client(s.port) for _ in range(3))
+    stays.request("/alone")
+    leaves.request("/alone")
+    time.sleep(0.2)
+    queued.request("/alone")
+    time.sleep(0.2)
+    leaves.close()
+    queued.close()
+    time.sleep(0.2)
+    s.begin_stop()
+    ok("a handler without a client ends when the server stops", stays.answer()[0] == 200 and s.saw("alone ended, its client had left"))
+    s.stop("handlers without clients")
+    began = sum("alone began" in x for x in s.lines)
+    ok("a request that waits for a worker then does not start any more", began == 2, began)
+
     s = Server(stop=2000)
     Client(s.port).request("/wait/60000")
     time.sleep(0.2)
