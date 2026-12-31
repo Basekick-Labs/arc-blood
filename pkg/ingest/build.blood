@@ -44,6 +44,8 @@ pub const TOO_SPARSE: str = "write refused: its points carry so many different t
 pub struct Built {
     pub measurement: Name
     pub batch: Batch
+    /// Why no row of the measurement can be stored; then the batch is of no use. Only with `ingest.decimal_columns`.
+    pub fault: Option<Vec<u8>> = .None
 }
 
 /// The result of parsing a body: batches by measurement and drops, both in byte order.
@@ -67,6 +69,9 @@ priv struct Col {
     floats: Vec<f64>
     strs: Vec<str>
     bools: Vec<bool>
+    /// Decimals, for a column of the kind `.Binary`.
+    bins: Vec<Vec<u8>>
+    spec: Option<DecimalSpec>
     valid: Option<Vec<bool>>
     n: u64
 }
@@ -81,6 +86,8 @@ priv struct Group {
     nulls: std.SecureMap<str, bool>
     name_bytes: u64
     hint: u64
+    /// See [[Built.fault]].
+    fault: Option<Vec<u8>>
 }
 
 priv struct Builder {
@@ -100,12 +107,42 @@ priv struct Builder {
     lexed: bool
     /// Types that columns get whatever their first value here is, by [[kind_key]].
     kinds: std.SecureMap<str, Kind>
+    /// With any decimal column Go Arc reads line protocol in another way: a value that does not fit its column
+    /// refuses all points of the measurement, not only its own.
+    decimals: DecimalColumns
+}
+
+/// Why a value does not fit, in the words that Go Arc has for the whole measurement.
+priv fn misfit_text(kind: Kind, value: Value, column: str) -> str {
+    match kind {
+        .Int | .Float => "cannot convert ${value_type(value)} to ${if kind == .Int { "int64" } else { "float64" }} in column '$column'",
+        .Bool => "unexpected type in bool column '$column': ${value_type(value)}",
+        _ => "unexpected type in string column '$column': ${value_type(value)}",
+    }
+}
+
+priv fn Builder.spec_of(b: Builder, m: Name, column: Name) -> Option<DecimalSpec> {
+    if b.decimals.is_empty() || m.bad || column.bad { .None } else { b.decimals.at(m.text, column.text) }
+}
+
+/// The decimal for a value of line protocol. `row` is only for the message.
+pub fn DecimalSpec.of_value(s: DecimalSpec, v: Value, row: u64) -> Vec<u8> fails { BadDecimal } {
+    let (p, d) = (s.precision, s.scale)
+    let r: Result<gocompat.Decimal, gocompat.DecimalError> = match v {
+        .Int(x) => try gocompat.Decimal.from_i64(x, p, d),
+        .Uint(x) => try gocompat.Decimal.from_u64(x, p, d),
+        .Float(x) => try gocompat.Decimal.from_f64(x, p, d),
+        .Str(x) => try gocompat.Decimal.from_text(std.bytes.of_str(x), p, d),
+        _ => fail BadDecimal { why: "cannot convert bool to decimal128 at row $row" },
+    }
+    match r { .Ok(x) => s.value(x), .Err(e) => fail BadDecimal { why: "row $row: ${e.text()}" } }
 }
 
 priv fn kind_key(measurement: str, column: str) -> str { "$measurement\0$column" }
 
 /// The type of a new column whose first value is `v`.
 priv fn Builder.new_kind(b: Builder, m: Name, column: Name, v: Value) -> Kind {
+    if b.spec_of(m, column) is .Some(_) { return .Binary }
     if b.kinds.is_empty() || m.bad || column.bad { return value_kind(v) }
     b.kinds.get_cloned_str(kind_key(m.text, column.text)) ?? value_kind(v)
 }
@@ -148,11 +185,12 @@ pub fn fits(k: Kind, v: Value) -> bool {
 }
 
 priv fn Col.new(name: str, kind: Kind, tag: bool, hint: u64) -> Col {
-    let c = Col { name: name.clone(), kind: kind, tag: tag, ints: [], floats: [], strs: [], bools: [], valid: .None, n: 0 }
+    let c = Col { name: name.clone(), kind: kind, tag: tag, ints: [], floats: [], strs: [], bools: [], bins: [], spec: .None, valid: .None, n: 0 }
     match kind {
         .Int => c.ints.reserve(hint),
         .Float => c.floats.reserve(hint),
         .Str => c.strs.reserve(hint),
+        .Binary => c.bins.reserve(hint),
         _ => c.bools.reserve(hint),
     }
     c
@@ -170,6 +208,7 @@ priv fn Col.pad(mut c: Col, row: u64) {
             .Int => c.ints.push(0),
             .Float => c.floats.push(0.0),
             .Str => c.strs.push(""),
+            .Binary => c.bins.push([]),
             _ => c.bools.push(false),
         }
         mask.push(false)
@@ -178,8 +217,14 @@ priv fn Col.pad(mut c: Col, row: u64) {
     c.valid = .Some(move mask)
 }
 
-priv fn Col.set(mut c: Col, row: u64, move v: Value) {
+priv fn Col.set(mut c: Col, row: u64, move v: Value) fails { BadDecimal } {
     c.pad(row)
+    if c.spec is .Some(s) {
+        c.bins.push(s.of_value(v, row)?)
+        if c.valid is .Some(_) { push_valid(mut c.valid) }
+        c.n += 1
+        return
+    }
     match move v {
         .Int(x) => if c.kind == .Float { c.floats.push(x.to_f64()) } else { c.ints.push(x) },
         .Uint(x) => if c.kind == .Float { c.floats.push(x.to_f64()) } else { c.ints.push(x.to_i64()) },
@@ -262,7 +307,7 @@ priv fn Builder.name_ok(mut b: Builder, m: Name, key: Name) -> bool {
 /// dropped. The checks and their order are Arc's: the first that fails names the drop.
 priv fn Builder.fit(
     mut b: Builder,
-    l: Line,
+    mut l: Line,
     g: Option<u64>,
     known: (str, str) -> Option<str>,
 ) -> bool {
@@ -276,7 +321,7 @@ priv fn Builder.fit(
         let slot = b.find(g, b.slots.len(), l.tags[i].key)
         if slot is .Some(c) {
             let k = b.kind_at(g, c)
-            if k != .Str {
+            if k != .Str && k != .Binary {
                 b.drop_kind(l.measurement, l.tags[i].key, k, "string")
                 return false
             }
@@ -298,7 +343,13 @@ priv fn Builder.fit(
                 fresh = true
             }
         }
-        if !fits(kind, l.fields[i].value) {
+        if kind != .Binary && !fits(kind, l.fields[i].value) {
+            if !b.decimals.is_empty() && g is .Some(gi) {
+                b.groups[gi].fail_all("column value cannot be stored: measurement ${gocompat.quote(l.measurement.raw())}: ${misfit_text(kind, l.fields[i].value, l.fields[i].column.text)}")
+                l.fields[i].value = .Null
+                b.slots.push(slot)
+                continue
+            }
             b.drop_kind(l.measurement, l.fields[i].column, kind, value_type(l.fields[i].value))
             return false
         }
@@ -341,6 +392,16 @@ priv fn Builder.fit(
         seen.insert(move f, move name)
     }
     true
+}
+
+priv fn Group.fail_all(mut g: Group, why: str) { if g.fault is .None { g.fault = .Some(std.bytes.of_str(why)) } }
+
+/// Puts a value into its cell. A value that is no decimal refuses the measurement.
+priv fn Builder.put(mut b: Builder, g: u64, c: u64, row: u64, move v: Value) {
+    if (try b.groups[g].cols[c].set(row, move v)) is .Err(e) {
+        let why = decimal_fault(b.groups[g].name.text, b.groups[g].cols[c].name, e.why)
+        b.groups[g].fail_all(why)
+    }
 }
 
 /// False when a value is larger than a file can hold; the point is dropped.
@@ -422,7 +483,9 @@ priv fn Builder.column_for(mut b: Builder, g: u64, slot: Option<u64>, name: str,
         b.reserved_cols += 1
     }
     let c = b.groups[g].cols.len()
-    b.groups[g].cols.push(Col.new(name, kind, tag, hint))
+    let col = Col.new(name, kind, tag, hint)
+    if kind == .Binary { col.spec = b.spec_of(b.groups[g].name, Name.of(std.bytes.of_str(name))) }
+    b.groups[g].cols.push(move col)
     b.groups[g].index.insert(name.clone(), c)
     b.groups[g].folds.insert(fold_name(name), name.clone())
     c
@@ -430,7 +493,7 @@ priv fn Builder.column_for(mut b: Builder, g: u64, slot: Option<u64>, name: str,
 
 priv fn Builder.add(mut b: Builder, mut l: Line, known: (str, str) -> Option<str>) fails { TooSparse } {
     let found = b.group_of(l.measurement)
-    if !b.fit(l, found, known) { return }
+    if !b.fit(mut l, found, known) { return }
     let g: u64 = 0
     if found is .Some(i) {
         g = i
@@ -446,6 +509,7 @@ priv fn Builder.add(mut b: Builder, mut l: Line, known: (str, str) -> Option<str
             nulls: std.SecureMap.with_key(b.key),
             name_bytes: 0,
             hint: b.hint,
+            fault: .None,
         })
         b.hint = 0
     }
@@ -454,8 +518,9 @@ priv fn Builder.add(mut b: Builder, mut l: Line, known: (str, str) -> Option<str
     b.add_cells(b.groups[g].cols.len() + b.groups[g].nulls.len())?
     let nt = l.tags.len()
     for i in 0..nt {
-        let c = b.column_for(g, b.slots[i], l.tags[i].key.text, .Str, true, row)?
-        b.groups[g].cols[c].set(row, .Str(std.mem.take(mut l.tags[i].value)))
+        let kind: Kind = if b.slots[i] is .None && b.spec_of(l.measurement, l.tags[i].key) is .Some(_) { .Binary } else { .Str }
+        let c = b.column_for(g, b.slots[i], l.tags[i].key.text, kind, true, row)?
+        b.put(g, c, row, .Str(std.mem.take(mut l.tags[i].value)))
         b.filled += 1
     }
     for i in 0..l.fields.len() {
@@ -466,7 +531,7 @@ priv fn Builder.add(mut b: Builder, mut l: Line, known: (str, str) -> Option<str
         // Only a new column takes it.
         let kind = if b.slots[nt + i] is .None { b.new_kind(l.measurement, l.fields[i].column, l.fields[i].value) } else { Kind.Str }
         let c = b.column_for(g, b.slots[nt + i], l.fields[i].column.text, kind, false, row)?
-        b.groups[g].cols[c].set(row, std.mem.replace(mut l.fields[i].value, .Int(0)))
+        b.put(g, c, row, std.mem.replace(mut l.fields[i].value, .Int(0)))
         b.filled += 1
     }
 }
@@ -504,6 +569,7 @@ priv fn Builder.new(key: std.crypto.SipKey, rows: u64) -> Builder {
         slots: [],
         lexed: false,
         kinds: std.SecureMap.with_key(key),
+        decimals: DecimalColumns {},
     }
 }
 
@@ -518,6 +584,9 @@ pub fn Points.new(key: std.crypto.SipKey, rows: u64) -> Points { Points { b: Bui
 /// reason's text speaks of the first value then too. For points of [[lex_line]], where the column of a
 /// field does not depend on other points.
 pub fn Points.expect(mut p: Points, measurement: str, column: str, kind: Kind) { p.b.kinds.insert(kind_key(measurement, column), kind) }
+
+/// Gives columns their decimals, for the measurements that `d` names. See [[Built.fault]].
+pub fn Points.with_decimals(mut p: Points, move d: DecimalColumns) { p.b.decimals = move d }
 
 /// Adds a point, or drops and counts it. Of `l` it reads the measurement, time, tags and fields,
 /// and takes their values out. Tag keys must be unique, and field keys too. A field's `column` is
@@ -544,8 +613,19 @@ pub fn parse_write(
     now: || -> i64,
     key: std.crypto.SipKey,
     known: (str, str) -> Option<str>,
+) -> Parsed fails { TooSparse } { parse_with_decimals(body, p, now, key, known, DecimalColumns {})? }
+
+/// [[parse_write]] with `ingest.decimal_columns`. A decimal column takes numbers and texts side by side.
+pub fn parse_with_decimals(
+    body: [u8],
+    p: Precision,
+    now: || -> i64,
+    key: std.crypto.SipKey,
+    known: (str, str) -> Option<str>,
+    move decimals: DecimalColumns,
 ) -> Parsed fails { TooSparse } {
     let b = Builder.new(key, std.bytes.count_byte(body, '\n') + 1)
+    b.decimals = move decimals
     b.lexed = true
     let l = Line.new(key)
     let at: u64 = 0
@@ -566,17 +646,19 @@ priv fn Builder.finish(move b: Builder) -> Parsed {
         // A column that never had a value is stored as text, as in Go Arc.
         for name in g.nulls.keys() { g.cols.push(Col.new(name, .Str, false, 0)) }
         for c in move g.cols {
+            // A refused measurement has gaps, and is not used.
             c.pad(rows)
             let values: parquet.Column.Values = match c.kind {
                 .Int => .Int64(std.mem.take(mut c.ints)),
                 .Float => .Double(std.mem.take(mut c.floats)),
                 .Str => .String(std.mem.take(mut c.strs)),
+                .Binary => .Binary(std.mem.take(mut c.bins)),
                 _ => .Boolean(std.mem.take(mut c.bools)),
             }
-            columns.push(Column { name: c.name.clone(), tag: c.tag, values: move values, valid: std.mem.take(mut c.valid) })
+            columns.push(Column { name: c.name.clone(), tag: c.tag, values: move values, valid: std.mem.take(mut c.valid), stored_as: if c.spec is .Some(s) { .Some(s.data_type()) } else { .None } })
         }
         columns.sort_by { x, y => std.bytes.cmp(x.name, y.name) }
-        built.push(Built { measurement: g.name.clone(), batch: Batch { time: std.mem.take(mut g.time), columns: move columns } })
+        built.push(Built { measurement: g.name.clone(), batch: Batch { time: std.mem.take(mut g.time), columns: move columns }, fault: std.mem.take(mut g.fault) })
     }
     built.sort_by { x, y => std.bytes.cmp(x.measurement.raw(), y.measurement.raw()) }
     drops.sort_by { x, y =>

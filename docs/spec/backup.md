@@ -3,7 +3,7 @@
 Reference: Go Arc at commit 047188b2 (`internal/backup`, `internal/api/backup_routes.go`, `cmd/arc/main.go`).
 **[run]** = observed by calling a build of that commit (local storage, single node). Untagged lines about Go are taken from the source only.
 
-Sections 1 to 3 describe Go's interface and files, which this port keeps so that each server can restore the other's backups. Sections 4 to 7 are the rules of this port. Implemented so far, and not part of the server yet: listing, reading and deleting backups, their status, and the write check (slice 2).
+Sections 1 to 3 describe Go's interface and files, which this port keeps so that each server can restore the other's backups. Sections 4 to 7 are the rules of this port. Implemented so far: everything but restoring and named targets.
 
 ## 1. API
 
@@ -19,6 +19,7 @@ Every route needs an admin token when authentication is on. With `backup.enabled
 | `DELETE /api/v1/backup/:id` | 200 `{"backup_id":"...","message":"Backup deleted"}`; 400, 404 and 503 as above |
 | `POST /api/v1/backup/restore` | 202 with `backup_id`, `message`, `mode`, `status`, `restart_required` when `arc.db` or the configuration is restored, and `staged` when `arc.db` is |
 
+- Restoring is not ported yet: its route answers 501.
 - One operation runs at a time. A second one gets 409 `{"error":"A backup or restore operation is already in progress","status":...,"operation":...}`.
 - An id is `backup-YYYYMMDD-HHMMSS-` and 8 hex digits, and must match `^backup-\d{8}-\d{6}-[a-f0-9]{8}$`.
 - `POST /backup` accepts an empty body. A body needs `Content-Type: application/json`. Fields: `include_metadata` and `include_config` (both true by default, false with `databases`), `databases` (at most 256; unknown ones are 400 with `unknown_databases`, a repeated one is 400, and an empty list means all [run]). A limited backup never contains `arc.db`: asking for it is 400.
@@ -84,6 +85,12 @@ Below `<local_path>/<id>/`, directories 0700 and files 0600 [run]:
 - `operation_timeout` and a stop of the server end the copy at the next 1000 rows or 1 MiB. Not during the export of the image, the making of indexes and the check at the end.
 - `retention.db_path` and `continuous_query.db_path` can name other files than `auth.db_path`. Like Go, a backup contains only the one of `auth.db_path`; a log warning names each file that is left out.
 
+**Rows it cannot contain.** A log warning counts files of the write-ahead log that were set aside because they could not be replayed, and all of its files while the log is off.
+
+**At the start** the server removes what a killed backup left (links and partial copies of `arc.db`) and checks the destination once, as Go Arc does. With `backup.enabled = false` it only removes the leftovers. If `backup.local_path` cannot be created or is no directory, the server runs without backups. The same holds when nobody set it and its default, `./data/backups`, overlaps the data directory, as with `storage.local_path = "./data"`; the server logs an error and does not create it. An empty one stops the start, as in Go. So does one that somebody set and that overlaps the data directory **[diff]**.
+
+**At the stop** a running backup gives up. If a system call of it hangs, for example on a network disk, the server waits 5 seconds, stores all rows, closes the log, and then ends without the backup, with exit code 1.
+
 **Failure.** The backup fails if any requested part is missing: a file that cannot be read, `arc.db`, or the configuration file when the server was started with one. It then removes its own directory, so nothing is left to list or restore. After a kill there is a directory with `index.json` at `"started"` and no manifest; it appears in `incomplete_runs`, cannot be restored, and can be deleted. Links are removed at the next start. A stop of the server ends a backup in the same way: at the next piece of 1 MiB, without cleaning up.
 
 **Delete** removes `manifest.json` first and makes that durable, so a delete that stops half way leaves no backup that looks complete. `index.json` goes last, so that the list shows what a delete left as an incomplete run. It also removes what an unfinished upload left (`*.part`), and the empty directories. It never follows a link out of the backup. As in Go Arc, the list hides a backup directory that is a link, but its detail can be read by id: whoever can put a link there can also change the manifest. A file that listings hide stays, and the log names the backup: so a backup writes its files as uploads, never with `Storage.write`, whose `.arc-*.tmp` nothing can list.
@@ -121,13 +128,13 @@ This check cannot see that rows were deleted since the backup and nothing is lef
 Steps:
 
 1. Take `FileLocks.hold("")` for the whole restore, with a limit. Read the live compaction manifests and finish interrupted compactions as in step 3 of section 4, with the same reasons to fail. Check all of the above.
-2. Copy every needed file to `_restore_staging/<id>/`, checking size and SHA-256. Stage `arc.db` and the configuration, each in the directory of the real file (links resolved), because it can be on another disk. Create the target directories. Sync.
+2. Copy every needed file to `_restore_staging/`, under the number of its entry in the journal, checking size and SHA-256. Sync each. Stage `arc.db` and the configuration, each in the directory of the real file (links resolved), because it can be on another disk.
 3. Seal the affected databases in the ingest buffer, sorted, each folded name once, with a short limit for each. Writes to them get 503 with `Retry-After: 1` from here on. In every mode a seal fails while the WAL still has rows of the database, so no row from before the restore can come back.
 4. `OpenJobs.close("restore", ...)` for these databases: new queries get 503. Then wait for the running ones.
-5. **List the files again**, because ingest went on until step 3. Repeat the check for duplicates, and decide now what to remove and what happens to the anchors. Copy the anchors and notes that will change to `_restore_old/<id>/`.
-6. Write the journal `_restore_state/<id>.json`, and a second copy of it in `_restore_old/<id>/`, both with a checksum: files to publish, `arc.db` and the configuration, each with path, size and SHA-256; files to remove; notes in `_delete_retired/` to remove; anchors. Write it under a temporary name, sync, rename, sync the directory. If that fails, remove it and sync before anything is undone; if this fails too, it counts as an error after the journal. **From here on the restore will be completed; before this point it has changed nothing.**
-7. Remove the notes, rename the staged files into place, write the anchors, move the old files to `_restore_old/<id>/` (`replace`), rename the staged `arc.db`, and replace the configuration last. Sync.
-8. Remove the journal and sync its directory. Only then: `unseal(seal, true)`, `OpenJobs.show` for the published files (a stopped retention run can have hidden them), `OpenJobs.sync`, `OpenJobs.open`, release the hold, and remove the staging directory and `_restore_old/<id>/`. Queries come after `unseal`, which makes ingest read the anchors again.
+5. **List the files again**, because ingest went on until step 3. Repeat the check for duplicates, and decide now what to remove and what happens to the anchors and notes. New anchors are staged like files.
+6. Write the journal: `_restore_old/journal`, then the directories that are missing, then `_restore_state/journal`, both with the same text and its SHA-256. It has one entry for each file, anchor and note that comes, goes or is replaced, with the size of the new one, and the directories that it makes. Before that, check that every new file is there with its size, that its place is free or has the file that goes, and that the journal reads back as it was written: an exchange that begins but cannot be completed would stop every later start. If writing fails, the journal is removed and synced; if this fails too, it counts as an error after the journal. **While `_restore_state/journal` is there the restore will be completed; before that it has changed nothing.**
+7. Move all old files to `_restore_old/`, sync, then rename the staged files into their places, sync. A directory that gets a name is synced before the one that loses it.
+8. Remove both copies of the journal, the second one first, and sync. Only then: `unseal(seal, true)`, `OpenJobs.show` for the published files (a stopped retention run can have hidden them), `OpenJobs.sync`, `OpenJobs.open`, release the hold, and remove the three directories. Queries come after `unseal`, which makes ingest read the anchors again. What cannot be removed is only logged.
 
 **Notes.** One in `_delete_retired/` names a file that a finished row delete still has to remove, and hides it from queries. It is removed only if its file is published by this restore or kept by `replace`: otherwise that task would delete a restored file. With `merge` and `append`, a hidden file that is still there keeps its note, or its rows would come back beside those of its replacement. Its functions are lifecycle's (`pkg/storage/retired.blood`).
 
@@ -135,17 +142,17 @@ Steps:
 
 **An error after the journal** is tried again. If it stays, the operation is `failed`, and the hold, the seals and the closed tables are **kept until a restart**: otherwise queries and compaction would work with half of the new files. The error says so, and that compaction, retention, deletes, backups and restores wait or fail for all databases until then. `backup.operation_timeout` and a stop of the server end the attempts, but release nothing.
 
-**Every part of step 7 can be repeated.** A file counts as published when its staged copy is gone and the target has the size and SHA-256 of the journal. The rename must never remove the target when a later sync fails, which `Storage.adopt` does, so it cannot be used here. If both copies are missing, that is an error; nothing is copied from the backup again.
+**Every part of step 7 can be repeated.** Until step 8 files are only renamed, never copied or deleted. A new file that is still in `_restore_staging/` has not been published; when it is gone, its place must have a file of the size in the journal. After a power loss a renamed file may have both names; then the wrong one is removed. That it has none of them is not provided for: file systems with a journal and those that copy on write do not let that happen.
 
-**After a kill.** The next start does this first, before `arc.db` is opened, the WAL is recovered or anything is served: with a journal, take `hold("")` and do steps 7 and 8; without one, remove the staging directory, `_restore_old/` and what was staged beside `arc.db` and the configuration, which have fixed name patterns. Temporary names of journals are ignored and removed. A journal that cannot be read or completed stops the start with a clear error. As long as there is a journal, Go Arc must not be started on the directory: it does not know about it. The hold needs an existing storage directory and a limit of at least 30 s, because a compaction process of the killed server can still be ending; if it does not come, the start fails with the reason that `FileLocks` gives. Without a journal no hold is taken.
+**After a kill.** The next start does this first, before `arc.db` is opened, the WAL is recovered or anything is served: with a journal, take `hold("")` and do steps 7 and 8; without one, remove the three directories, the directories that the restore had made, and what was staged beside `arc.db` and the configuration, which have fixed name patterns. When only the second copy is there although files were moved, somebody has removed the first one, and the start fails. A journal that cannot be read or completed stops the start with a clear error. As long as there is a journal, Go Arc must not be started on the directory: it does not know about it. The hold needs an existing storage directory and a limit of at least 30 s, because a compaction process of the killed server can still be ending; if it does not come, the start fails with the reason that `FileLocks` gives. Without a journal no hold is taken.
 
-**A restore that cannot be finished.** Until step 8 nothing is deleted: moved files need no room, and everything from before is in `_restore_old/<id>/`. So there are two ways out. The message at the start, and the 503 of the closed databases, name the journal, the file, the reason, and these steps:
+**A restore that cannot be finished.** Until step 8 nothing is deleted: moved files need no room, and everything from before is in `_restore_old/`. So there are two ways out. The message at the start, and the 503 of the closed databases, name the journal, the file, the reason, and these steps:
 
 | Situation | Steps | Cost |
 |---|---|---|
 | The disk is full, or a mount or a permission is wrong | Put that right and start Arc: it finishes the restore | None |
-| A staged file is missing or damaged | Copy it again from the backup to the name that the message gives, and start Arc. It checks the SHA-256 | None |
-| It should not be finished | Create an empty file `_restore_state/<id>.undo` and start Arc. It removes what the restore published, moves the old files, anchors and notes back, puts the old configuration back, and removes the staged `arc.db`. An undo that is cut off continues at the next start | The restore has no effect. No rows are lost: the databases took none in between |
+| A staged file is missing or damaged | Copy it again from the backup to the name that the message gives, and start Arc. It checks the size | None |
+| It should not be finished | Create an empty file `_restore_state/undo` and start Arc. It takes out what the restore published, moves the old files, anchors and notes back, puts the old configuration back, and removes the staged `arc.db`. This needs only the old files, so it also works when restored ones are lost or damaged. An undo that is cut off continues at the next start; without the file `undo` the next start completes the restore instead | The restore has no effect. No rows are lost: the databases took none in between |
 | The journal is damaged | Arc uses the second copy by itself | None |
 | Both copies are damaged | Move `_restore_state/`, `_restore_staging/` and `_restore_old/` out of the storage, start Arc, and restore again with `replace` | Rows written after the backup are only in the files of `_restore_old/`, without their names |
 
@@ -198,6 +205,7 @@ The current file is kept as `arc.toml.before-restore-<id>`, created with mode 06
 | Files that vanish or cannot be read | skipped up to 10 % | the backup fails |
 | `arc.db` or configuration cannot be copied | warning | the backup fails |
 | A failed backup | leaves its files | removes them |
+| `backup.targets.*` or `backup.default_target` | used | stops the start until targets are ported |
 | Restore that is interrupted | leaves the files copied so far | completed at the next start, or without effect |
 | Restore that could store rows twice | adds the files | refused unless `append` is given |
 | `replace` on a single server | 400 | available |

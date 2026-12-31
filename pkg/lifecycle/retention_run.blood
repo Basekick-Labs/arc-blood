@@ -10,7 +10,12 @@ pub enum NoAge {
     Unaddressable { text: str },
     /// It could not be read this time, or has no usable `time`.
     Unreadable { text: str },
+    /// All connections to DuckDB are taken. Ask again.
+    Busy,
 }
+
+/// So that a run notices a stop, also while it has the lock of a day.
+priv const CONNECTION_WAIT: std.time.Duration = std.time.Duration { ns: 250_000_000 }
 
 /// Reads how old a data file is.
 pub shareable service FileAges {
@@ -22,7 +27,7 @@ pub shareable service FileAges {
 pub layer FileAges.DuckDb(db: duckdb.Db): FileAges needs { duckdb.Native, std.sys.Poll, storage.Storage } {
     fn of(key: str) -> FileAge fails { NoAge } {
         let path = query_path(key) catch { e => fail NoAge.Unaddressable { text: e.text.clone() } }
-        age_of(db, path) catch { e => fail NoAge.Unreadable { text: e.message.clone() } }
+        age_of(db, path) catch { e => if e.kind == .Timeout { fail .Busy } else { fail NoAge.Unreadable { text: e.message.clone() } } }
     }
 }
 
@@ -34,7 +39,7 @@ fn query_path(key: str) -> str needs { storage.Storage } fails { storage.Error }
 }
 
 fn age_of(db: duckdb.Db, path: str) -> FileAge needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
-    let conn = duckdb.acquire(db, .None)?
+    let conn = duckdb.acquire(db, .For(CONNECTION_WAIT))?
     defer duckdb.release(move conn)
     let rows = duckdb.query(conn, "SELECT MAX(time), COUNT(*) FROM read_parquet(${duckdb.literal(path)}, hive_partitioning = false)", .None)?
     defer duckdb.free(move rows)
@@ -145,6 +150,11 @@ pub fn run_retention(id: i64, dry_run: bool, wait: std.time.Duration, for_reader
         detail.push("left for the next run, because their files are in use: ${std.text.join(done.busy, ", ")}")
         if !done.blocked.is_empty() { detail.push(" (${done.blocked})") }
     }
+    let far = left_in_cold(policy)
+    if !far.is_empty() {
+        if !detail.is_empty() { detail.push("; ") }
+        detail.push(far)
+    }
     let duration_ms = elapsed_ms(started)
     end_run(run, if detail.is_empty() { "completed" } else { "completed_with_errors" }, done.rows, duration_ms, detail)
     std.Log.info("Retention policy execution completed", [
@@ -154,6 +164,14 @@ pub fn run_retention(id: i64, dry_run: bool, wait: std.time.Duration, for_reader
         policy_id: id, policy_name: policy.name.clone(), rows: done.rows, files: done.files, skipped: done.skipped,
         detail, duration_ms, dry_run, cutoff, measurements,
     }
+}
+
+/// What the run does not reach, or "": rows in cold storage stay, however old they are.
+priv fn left_in_cold(p: RetentionPolicy) -> str needs { compaction.OpenJobs } {
+    let prefix = if p.measurement is .Some(m) && !m.is_empty() { "${p.database}/$m/" } else { "${p.database}/" }
+    let far = compaction.OpenJobs.tables_elsewhere() catch { compaction.Busy { reason, .. } => return reason.clone() }
+    let names: Vec<str> = [t[p.database.len() + 1..t.len() - 1].clone() for t in far if t.starts_with(prefix)]
+    if names.is_empty() { "" } else { "not looked at, because retention cannot reach files in cold storage yet: ${std.text.join(names, ", ")}" }
 }
 
 /// The time `days` days before `now_s` (seconds since 1970) as RFC 3339. Any number of days gives a
@@ -419,9 +437,15 @@ priv fn old_files(prefix: str, cutoff_us: i64, dry_run: bool, stop: || -> bool f
     let moved: Vec<str> = []
     for key in keys {
         if !is_parquet(key) { continue }
-        if stop() { fail interrupted() }
         seen.insert(key.clone())
-        match try FileAges.of(key) {
+        let answer: Option<Result<FileAge, NoAge>> = .None
+        while answer is .None {
+            if stop() { fail interrupted() }
+            answer = match try FileAges.of(key) { .Err(.Busy) => .None, a => .Some(a) }
+        }
+        let .Some(age) = answer else { continue }
+        match age {
+            .Err(.Busy) => {}
             .Err(.Unaddressable { text }) => {
                 done.skipped += 1
                 std.Log.warn("Unusable storage path; file can never be processed by retention", [.Str("file", key), .Str("error", text)])

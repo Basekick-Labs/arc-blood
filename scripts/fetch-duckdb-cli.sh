@@ -11,11 +11,16 @@ esac
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-curl -fsSL --retry 3 -o "$tmp/$asset" "https://github.com/duckdb/duckdb/releases/download/v$version/$asset"
-if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$tmp/$asset"); else got=$(shasum -a 256 "$tmp/$asset"); fi
-got=${got%% *}
+sum_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+# CI keeps this directory. What is in it is checked like a new download.
+kept="${DUCKDB_CLI_DOWNLOADS:-}"
+if [ -n "$kept" ] && [ -f "$kept/$asset" ] && [ "$(sum_of "$kept/$asset")" = "$sum" ]; then cp "$kept/$asset" "$tmp/$asset"; else
+  curl -fsSL --retry 3 -o "$tmp/$asset" "https://github.com/duckdb/duckdb/releases/download/v$version/$asset"
+fi
+got=$(sum_of "$tmp/$asset")
 if [ "$got" != "$sum" ]; then echo "fetch-duckdb-cli: SHA-256 mismatch for $asset: $got" >&2; exit 1; fi
 unzip -q "$tmp/$asset" -d "$tmp/x"
 mkdir -p "$root/target"
+if [ -n "$kept" ]; then mkdir -p "$kept"; cp "$tmp/$asset" "$kept/$asset"; fi
 mv "$tmp/x/duckdb" "$root/target/duckdb-cli"
 "$root/target/duckdb-cli" --version

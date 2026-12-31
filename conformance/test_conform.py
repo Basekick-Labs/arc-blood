@@ -693,6 +693,9 @@ class Backups(unittest.TestCase):
         self.assertEqual(c.compare_disk(go, port), ([], []))
         # A manifest that is left, another mode, and the mode of a file that no delete wrote.
         self.assertTrue(c.compare_disk(go, [*port[:2], {"path": "_compaction_state/hourly/x.json", "mode": "600", "text": "{}"}, port[2]])[0])
+        runs = [{"path": "_continuous_queries/", "mode": "700"}, {"path": "_continuous_queries/s/", "mode": "700"}]
+        self.assertEqual(c.compare_disk([file], [*runs, file]), ([], []))
+        self.assertTrue(c.compare_disk([file], [*runs, {"path": "_continuous_queries/s/1/s/cpu/x.parquet", "mode": "600"}, file])[0])
         self.assertTrue(c.compare_disk(go, [{**file, "mode": "666"}])[0])
         self.assertTrue(c.compare_disk([{"path": "s/a.parquet", "mode": "644"}], [{"path": "s/a.parquet", "mode": "600"}])[0])
 

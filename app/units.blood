@@ -29,6 +29,8 @@ pub struct Enabled {
     pub query_management: bool
     /// Temporary files of queries of an earlier server that may still be in use.
     pub spilled: Vec<query.SpillFile> = []
+    /// `.None` when backups are off or their directory cannot be used.
+    pub backup: Option<backup.Settings> = .None
 }
 
 /// Adds the routes of every unit that is turned on.
@@ -42,6 +44,7 @@ fn unit_routes(mut b: server.Routes, on: Enabled) fails { server.RouteError } {
     query.routes(mut b)?
     if on.compaction is .Some(_) { compaction_api.routes(mut b)? }
     if on.query_management { query.management_routes(mut b)? }
+    if on.backup is .Some(_) { backup.routes(mut b)? }
     lifecycle.unit_routes(mut b, on.lifecycle)?
     if on.audit is .Some(_) { audit.routes(mut b)? }
     if on.tiering is .Some(_) { tiering.routes(mut b)? }
@@ -61,6 +64,7 @@ fn unit_handle(mut req: server.Request) -> server.Response
         lifecycle.Requests,
         audit.Trail,
         tiering.Requests,
+        backup.Requests,
         sql.Db, std.Log, std.sys.Clock, std.sys.Random,
     }
 {
@@ -70,6 +74,7 @@ fn unit_handle(mut req: server.Request) -> server.Response
         3 => ingest.LineProtocol.handle(mut req)
         4 => if req.route_id < 410 { arc_msgpack.MessagePack.handle(mut req) } else if req.route_id < 420 { arc_import.Imports.handle(mut req) } else { arc_tle.Orbits.handle(mut req) }
         5 => query.Queries.answer(mut req)
+        6 => backup.Requests.handle(mut req)
         7 => compaction_api.Requests.handle(mut req)
         8 => lifecycle.Requests.handle(mut req)
         10 => audit.Trail.handle(mut req)
@@ -213,6 +218,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         ingest.FlushStore.Hot,
         ingest.WriteCheck.ByAuth,
         ingest.Schemas.Live(loaded.settings.flag("query.stable_schema")),
+        ingest.Schemas.WithDecimals(ingest.decimal_settings(loaded.settings).0.clone()),
         ingest.Buffer.Live(buffer.clone()),
         ingest.Buffer.Gated(gate),
         ingest.WriteStop.ByLicense,
@@ -234,6 +240,9 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         query.Anchors.Known(loaded.settings.flag("query.stable_schema")),
         query.Tracking.Live(if on.query_management { tracked_size(loaded.settings) } else { 0 }),
         query.Queries.On(query_engine(loaded.settings, db), query_requests(core)),
+        // 600: backup
+        backup.Operations.Live,
+        backup.Requests.Live(on.backup),
         // 700: compaction. One set of file locks for the whole process: with a second one, retention
         // and a compaction would not see each other.
         compaction.FileLocks.Live(compaction.child_lock(on.storage_path)),
@@ -258,7 +267,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         lifecycle.Writers.OfBuffer,
         lifecycle.Aggregations.DuckDb(db),
         lifecycle.RunSlots.Live,
-        lifecycle.RowSink.OfBuffer,
+        lifecycle.RowSink.InStorage(on.lifecycle.definitions),
         lifecycle.Requests.Live(on.lifecycle.clone()),
         // 1000: audit
         audit.Trail.Database(on.audit),
@@ -274,7 +283,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         let listener = server.listen(core.host, core.port)?
         // Without authentication every caller may send what a caller with a token may.
         let public: u64 = if on.auth { MAX_PUBLIC_BODY } else { 0 }
-        serve_units(move listener, signals, server.Options { max_public_body: public, ..server_options(core) }, on, own, gate, tls_server)?
+        serve_with_backups(move listener, signals, server.Options { max_public_body: public, ..server_options(core) }, on, own, gate, tls_server)?
     }
 }
 
@@ -479,22 +488,84 @@ fn has_looked(looked: std.sync.Channel<()>, signals: std.sys.SignalWatcher, limi
     true
 }
 
-/// Serves until a stop signal, with the background task of every unit that is turned on. When it
-/// returns, no handler and no background task runs any more.
-///
-/// The end goes from the outside in: the last request, the maintenance of the log, what the buffer
-/// holds, the other tasks, and then the tasks of the log, because every flush reports to them.
-fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>, gate: std.sync.Shared<space.Gate>, tls_server: Option<tls.Server>)
+/// How long the stop waits for a backup that runs. Afterwards the rows are stored and the log is closed all the same.
+const BACKUP_END_NS: u64 = 5_000_000_000
+
+/// [[serve_units]] with the task that makes backups. A destination on the network can hang, and no system
+/// call of it can be ended. So this task is outside: after [[BACKUP_END_NS]] everything else ends, so that
+/// nothing is lost, and then the server ends without it.
+fn serve_with_backups(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>, gate: std.sync.Shared<space.Gate>, tls_server: Option<tls.Server>)
     needs {
         tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, tiering.Requests, tiering.Cold, lifecycle.Requests, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
-        std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime,
+        std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime, std.sys.Random, ingest.Schemas, ingest.FlushStore, wal.Wal, backup.Operations,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
 {
     let begin: std.sync.Channel<()> = std.sync.Channel.new(1)
     defer begin.release()
     let refused = std.sync.Atomic.new<bool>(false)
-    let .Some(OwnLog { log, .. }) = own else { return serve_with_tasks(move listener, signals, options, on, own, gate, tls_server, begin, refused)? }
+    let ended: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer ended.release()
+    let stop: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer stop.release()
+    let backups = on.backup.clone()
+    scope {
+        let task = fork {
+            defer ended.close()
+            if may_begin(begin, refused) && backups is .Some(s) { run_backups(s, stop) }
+        }
+        defer {
+            stop.close()
+            if !has_ended(ended, 1_000_000_000) {
+                std.Log.error("The backup does not end, probably because its destination or a file does not answer. All rows are stored; the server ends without it")
+                server.LastLines.write()
+                std.sys.Process.exit(1)
+            }
+            std.tasks.Task.join_ok<()>(move task)
+        }
+        serve_units(move listener, signals, options, on, own, gate, tls_server, begin, refused, stop, ended)?
+    }
+}
+
+/// Makes backups until `stop` is closed. The scope is only for this: to cancel the one around it would also
+/// cancel everything in there, such as the writer of the log.
+fn run_backups(s: backup.Settings, stop: std.sync.Channel<()>)
+    needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, ingest.Buffer, ingest.Schemas, wal.Wal, backup.Operations, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+{
+    scope {
+        let token = std.tasks.scope_token()
+        let watch = fork {
+            while !stop.is_closed() { let _ = stop.recv_timeout(250_000_000) }
+            token.cancel()
+        }
+        backup.run_background(s)
+        std.tasks.Task.join_ok<()>(move watch)
+    }
+}
+
+fn has_ended(ended: std.sync.Channel<()>, limit_ns: u64) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now().saturating_add(limit_ns)
+    while !ended.is_closed() {
+        if std.sys.Clock.now() >= deadline { return false }
+        let _ = ended.recv_timeout(20_000_000)
+    }
+    true
+}
+
+/// Serves until a stop signal, with the background task of every unit that is turned on. When it
+/// returns, no handler and no background task runs any more, except that of the backups.
+///
+/// The end goes from the outside in: the last request, the maintenance of the log, what the buffer
+/// holds, the other tasks, and then the tasks of the log, because every flush reports to them.
+fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>, gate: std.sync.Shared<space.Gate>, tls_server: Option<tls.Server>,
+    begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>, stop_backups: std.sync.Channel<()>, backups_ended: std.sync.Channel<()>)
+    needs {
+        tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, tiering.Requests, tiering.Cold, lifecycle.Requests, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Schemas, ingest.FlushStore, std.sys.Random, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime,
+    }
+    fails { CannotStart, std.sys.IoError, server.RouteError }
+{
+    let .Some(OwnLog { log, .. }) = own else { return serve_with_tasks(move listener, signals, options, on, own, gate, tls_server, begin, refused, stop_backups, backups_ended)? }
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         tasks.push_linear(fork { if may_begin(begin, refused) { log.with({ l => wal.run_writer(l) }) } })
@@ -505,32 +576,36 @@ fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, o
             Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok<()>(move t) }
             if !refused.load(.SeqCst) { log.with({ l => { let _ = wal.purge_at_end(l) } }) }
         }
-        serve_with_tasks(move listener, signals, options, on, own, gate, tls_server, begin, refused)?
+        serve_with_tasks(move listener, signals, options, on, own, gate, tls_server, begin, refused, stop_backups, backups_ended)?
     }
 }
 
 /// The tasks of all units but the log. `begin` is closed when every task is forked.
 fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>, gate: std.sync.Shared<space.Gate>, tls_server: Option<tls.Server>,
-    begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>)
+    begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>, stop_backups: std.sync.Channel<()>, backups_ended: std.sync.Channel<()>)
     needs {
-        tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, tiering.Requests, tiering.Cold, lifecycle.Requests, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, tiering.Requests, tiering.Cold, lifecycle.Requests, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Schemas, ingest.FlushStore, std.sys.Random, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
 {
     let looked: std.sync.Channel<()> = std.sync.Channel.new(1)
     defer looked.release()
+    let definitions = on.lifecycle.definitions.clone()
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         // Before `serve`, because a task that is forked while others block may start late.
         tasks.push_linear(fork { if may_begin(begin, refused) { ingest.run_background() } })
-        // Queries of stored tables are refused until it has read which files are in cold storage, and has
-        // seen that no compaction job is left. A DELETE leaves nothing to settle first, as there is none yet. Compaction does not write to S3 yet.
-        tasks.push_linear(fork { if may_begin(begin, refused) { if on.on_s3 { compaction.run_look_only(on.storage_path, looked, { => load_cold() }) } else { compaction.run_background(on.storage_path, looked, {
+        // Queries of stored tables are refused until it has read which files are in cold storage, has settled the
+        // runs of continuous queries that an earlier server left, and has seen that no compaction job is left.
+        // A DELETE leaves nothing to settle first, as there is none yet.
+        tasks.push_linear(fork { if may_begin(begin, refused) { compaction.run_background(on.storage_path, looked, {
             => let why = load_cold()
-            if why.is_empty() && on.compaction is .Some(c) { compaction.clear_job_dirs(c.cycle.temp_dir) }
+            if why.is_empty() { why = lifecycle.finish_left_runs(definitions) }
+            // Also with compaction off now: they can be as large as the files that they are copies of.
+            if why.is_empty() { compaction.clear_job_dirs(on.lifecycle.rewrite_directory) }
             why
-        }) } } })
+        }) } })
         // With compaction off it ends at once.
         tasks.push_linear(fork { if may_begin(begin, refused) { compaction_api.run_cycles(on.compaction.clone()) } })
         // Without a license it ends at once.
@@ -558,7 +633,7 @@ fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatch
             lifecycle.Requests.halt()
             finish_units(if options.shutdown_ms == 0 { 30_000 } else { options.shutdown_ms }, own.is_some())
         }
-        serve_and_maintain(move listener, signals, options, own, gate, tls_server, on.monitor.interval_s, begin, refused, looked)?
+        serve_and_maintain(move listener, signals, options, own, gate, tls_server, on.monitor.interval_s, begin, refused, looked, stop_backups, backups_ended)?
     }
 }
 
@@ -566,7 +641,7 @@ const NO_THREADS: str = "Cannot start the background tasks: the system refuses m
 
 /// The innermost part. A scope of its own: the maintenance ends before the buffer is closed.
 fn serve_and_maintain(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, own: Option<OwnLog>, gate: std.sync.Shared<space.Gate>, tls_server: Option<tls.Server>, interval_s: u64,
-    begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>, looked: std.sync.Channel<()>)
+    begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>, looked: std.sync.Channel<()>, stop_backups: std.sync.Channel<()>, backups_ended: std.sync.Channel<()>)
     needs {
         tls.Tls, arc_metrics.Series, server.Handler, server.Gate, server.Observer, server.LastLines, arc_metrics.Metrics, ingest.Buffer, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks,
@@ -587,6 +662,9 @@ fn serve_and_maintain(move listener: server.Listener, signals: std.sys.SignalWat
         if own is .Some(_) { upkeep.push_linear(fork { if may_begin(begin, refused) { keep_log(own, recovered) } }) } else { recovered.close() }
         defer {
             std.tasks.scope_token().cancel()
+            stop_backups.close()
+            // A backup uses the buffer, which is closed next.
+            let _ = has_ended(backups_ended, BACKUP_END_NS)
             Vec.drain_with(move upkeep) { move t => std.tasks.Task.join_ok<()>(move t) }
         }
         // The first request meets a gate that has looked. The task for it still waits.
