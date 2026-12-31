@@ -1,0 +1,66 @@
+# Arc in Blood
+
+An experimental rewrite of [Arc](https://github.com/Basekick-Labs/arc), the open-source time-series lakehouse, in [Blood](https://github.com/anomalyco/blood).
+
+> [!WARNING]
+> **This is an experiment. Do not use it in production.** Blood is pre-alpha: it changes without backward compatibility, its ownership checker has known gaps, and its own cryptography and TLS are unaudited. For real work, use [Arc](https://github.com/Basekick-Labs/arc), which is written in Go.
+
+The goal is to replicate Arc: the same HTTP API, configuration, storage layout and Parquet files, so that a client or a data directory cannot tell the two apart. The reference is Arc at commit [`047188b2`](https://github.com/Basekick-Labs/arc/tree/047188b29ad7eacce22f91b5ad97dec3201d31c8). As in Arc, queries run on [DuckDB](https://duckdb.org) 1.5.6, here linked statically through its C API. Everything else is Blood.
+
+## Status
+
+A feature counts as working only when the conformance tests get the same answers from this server and from Go Arc.
+
+| Area | State |
+|---|---|
+| Server, `/health`, `/ready` | Started |
+| Configuration, logging, metrics | Not started |
+| Authentication and tokens | Not started |
+| Line protocol and MessagePack ingestion | Not started |
+| Queries: JSON, MessagePack, Arrow | Not started |
+| Local storage, then S3, Azure and GCS | Not started |
+| Write-ahead log | Not started |
+| Compaction | Not started |
+| Databases, delete, retention, continuous queries | Not started |
+| Import, MQTT, backup, Iceberg, Flight SQL | Not started |
+| Enterprise features: clustering, RBAC, tiering, audit log | Not started |
+
+This port sends no telemetry.
+
+## Build
+
+There are no binary releases. You need macOS 15 or later on Apple Silicon, or Linux on x86-64 or arm64 with glibc, Clang 16 or later and the libstdc++ development files (`apt install clang libstdc++-13-dev unzip` on Ubuntu 24.04). On macOS, install the Xcode Command Line Tools.
+
+```sh
+git clone https://github.com/Basekick-Labs/arc-blood && cd arc-blood
+./scripts/install-blood.sh          # Blood 0.0.28 into ~/.blood, checksum verified
+./scripts/fetch-duckdb.sh           # DuckDB 1.5.6 static libraries, checksum verified
+export PATH="$HOME/.blood/bin:$PATH"
+
+blood test
+mkdir -p target && blood build arc.main -o target/arc
+./target/arc
+```
+
+Then, in another terminal:
+
+```sh
+curl localhost:8000/health
+```
+
+`ARC_SERVER_PORT` changes the port.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `app/` | The server: wiring, routes and the HTTP listener |
+| `pkg/` | One package per unit, such as `pkg/duckdb` |
+| `docs/spec/` | What each unit must do, taken from Go Arc |
+| `scripts/` | Toolchain and library downloads, smoke test |
+
+[AGENTS.md](AGENTS.md) describes how the work is organised. It is written mostly by coding agents.
+
+## License
+
+[AGPL-3.0](LICENSE), like Arc.
