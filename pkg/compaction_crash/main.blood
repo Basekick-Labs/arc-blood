@@ -1,0 +1,125 @@
+namespace compaction_crash
+
+/// Kills this process at the `at`th call that changes the disk. A write gets half-way. With zero it
+/// only counts.
+layer CrashFs(at: u64, move calls: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Fs needs { std.sys.Fs, std.sys.Process } {
+    fn write_at(fd: std.os.Fd, to: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if calls.with({ c => c.load(.SeqCst) }) + 1 == at { let _ = std.sys.Fs.write_at(fd, to, bytes[0..bytes.len() / 2])? }
+        step(at, calls)
+        std.sys.Fs.write_at(fd, to, bytes)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if calls.with({ c => c.load(.SeqCst) }) + 1 == at { std.sys.Fs.write_all(fd, bytes[0..bytes.len() / 2])? }
+        step(at, calls)
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        step(at, calls)
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        step(at, calls)
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        step(at, calls)
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        step(at, calls)
+        std.sys.Fs.rename(from, to)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        step(at, calls)
+        std.sys.Fs.rename_os(from, to)?
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        step(at, calls)
+        std.sys.Fs.link_os(from, to)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        step(at, calls)
+        std.sys.Fs.remove(path)?
+    }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        step(at, calls)
+        std.sys.Fs.remove_os(path)?
+    }
+    ..
+}
+
+fn step(at: u64, calls: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Process } {
+    if calls.with({ c => c.fetch_add(1, .SeqCst) }) + 1 == at {
+        let _: Option<()> = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 9)
+        while true {}
+    }
+}
+
+fn number(name: str) -> u64 needs { std.sys.Env } { std.num.parse_u64(std.sys.Env.var(name) ?? "") ?? 0 }
+
+/// `compact --job-stdin` is the child, with `CRASH_AT` for the disk call to die at and `CRASH_PID`
+/// for a file that gets its process id. `server ROOT TEMP` is a server that starts, recovers and
+/// compacts `db/cpu/2026/03/01`.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, duckdb.Native } {
+        if (std.sys.Env.arg(0) ?? "") != "compact" { return server() }
+        if std.sys.Env.var("CRASH_PID") is .Some(path) {
+            let _: Option<()> = try std.sys.Fs.write("$path.new", std.bytes.of_str("${std.sys.Process.pid()}"))
+            let _: Option<()> = try std.sys.Fs.rename("$path.new", path)
+        }
+        let calls = std.sync.Shared.new_atomic<u64>(0)
+        provide { CrashFs(number("CRASH_AT"), move calls) } { compaction.child_main([std.sys.Env.arg(1) ?? ""]) }
+    }
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _: Option<()> = try std.sys.Stdio.write_out("$line\n") }
+
+fn server() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let root = std.sys.Env.arg(1) ?? ""
+    let temp = std.sys.Env.arg(2) ?? ""
+    let text = try {
+        provide {
+            storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), storage.NameTime.Live,
+            compaction.FileLocks.Live(compaction.child_lock(root)),
+        } { cycle(root, temp)? }
+        return 0
+    } catch {
+        storage.Error { text, .. } => text
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}"
+        compaction.Busy { prefix, reason } => "busy: $prefix $reason"
+        std.tasks.Cancelled {} => "cancelled"
+    }
+    std.sys.Stdio.eprintln(text)
+    1
+}
+
+/// One hold for recovery and for every part of a split job, as the real server does it.
+fn cycle(root: str, temp: str)
+    needs { storage.Storage, storage.NameTime, compaction.FileLocks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { storage.Error, compaction.Busy, std.tasks.Cancelled, std.sys.IoError }
+{
+    let hold = compaction.FileLocks.hold("", std.time.seconds(30))?
+    defer compaction.FileLocks.release(move hold)
+    say("hold")
+    for r in compaction.recover(compaction.Scope {}, || -> bool { false })? { say("recovered ${std.text.show(r.outcome)}") }
+    let files = storage.Storage.list_keys(.Hot, "db/cpu/2026/03/01/")?
+    if files.len() < 2 { return }
+    let program = std.sys.Process.self_path()?
+    let batch: u64 = 0
+    let limit = number("LIMIT_MS")
+    let reports = compaction.run_split(files, |part, depth| -> compaction.ChildReport {
+        batch += 1
+        let stamp = std.sys.Clock.wall().ns
+        let spec = compaction.JobSpec {
+            id: compaction.job_id("db", "db/cpu/2026/03/01", stamp, batch), database: "db", measurement: "cpu",
+            partition: "db/cpu/2026/03/01", partition_time: std.time.Timestamp { ns: 1_772_323_200_000_000_000 }, tier: .Daily,
+            files: part.clone(), batch, temp_dir: temp.clone(),
+        }
+        let job = compaction.ChildJob { spec, root: root.clone(), memory_limit: std.sys.Env.var("JOB_MEMORY") ?? "", threads: 2 }
+        say("job depth=$depth files=${part.len()}")
+        let r = compaction.run_in_child(program, job, std.time.millis(if limit == 0 { 60_000 } else { limit.to_i64() }), || -> bool { false })
+        say("end split=${r.split} reason=${r.reason} outcome=${std.text.show(r.report.outcome)}")
+        r
+    })
+    say("reports=${reports.len()}")
+}

@@ -4,11 +4,13 @@ namespace compaction
 /// How often a waiting task looks again.
 priv const LOOK: std.time.Duration = std.time.Duration { ns: 20_000_000 }
 
-/// Another task has these files, or waits for them and was first.
+/// The files are not free.
 @derive(Eq, Show)
 pub struct Busy {
-    /// What that task asked for. It can be more or less than what was asked for here.
+    /// What the task in the way asked for: it has these files, or waits for them and was first. It can
+    /// be more or less than what was asked for here. Empty when the reason is another one.
     pub prefix: str,
+    pub reason: str = "in use",
 }
 
 /// The right to rewrite and delete the files under one prefix. Give it back with
@@ -22,7 +24,8 @@ pub linear struct Hold { priv id: u64 }
 /// other files: with a third task in the queue, each can wait for the other. Take one prefix that
 /// covers everything.
 ///
-/// Provide it once for the whole process. Other processes are not kept out.
+/// Provide it once for the whole process. Of other processes only the compaction jobs are kept out
+/// that an earlier server left behind: when a server is killed, its child can still be at work.
 pub shareable service FileLocks {
     /// Holds the files under `prefix`: `db/measurement/`, `db/` or, with "", everything. Two holds
     /// conflict when one prefix contains the other. Prefixes are compared as text, so pass names
@@ -43,7 +46,14 @@ priv struct Request { id: u64, prefix: str }
 
 priv struct Queue { last: u64, requests: Vec<Request> }
 
-pub layer FileLocks.Live: FileLocks needs { std.sys.Clock, std.tasks.Tasks } {
+/// The file that every compaction child keeps locked while it runs. It belongs to the storage and not
+/// to the temporary directory, which can be another one after a restart.
+pub fn child_lock(root: str) -> str { "$root/compaction-jobs" }
+
+/// `children` is the [[child_lock]] of the local storage. Until it was free once, nobody gets a hold.
+/// After that only this process starts children, and it does so with a hold. Empty checks nothing.
+pub layer FileLocks.Live(move children: str): FileLocks needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let clear: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(false)
     let queue: std.sync.Shared<std.sync.Mutex<Queue>> = std.sync.Shared.new_mutex(Queue { last: 0, requests: [] })
 
     fn hold(prefix: str, limit: std.time.Duration) -> Hold fails { Busy, std.tasks.Cancelled } {
@@ -59,13 +69,23 @@ pub layer FileLocks.Live: FileLocks needs { std.sys.Clock, std.tasks.Tasks } {
         loop {
             let spent = std.sys.Clock.now().saturating_sub(start)
             let over = spent >= most
-            let blocker = queue.with_mutex { mut q =>
-                let found = q.blocker(id, wanted)
-                if over && found is .Some(_) { q.remove(id) }
-                found
+            let why: Busy = match queue.with_mutex({ mut q => q.blocker(id, wanted) }) {
+                .Some(other) => Busy { prefix: other },
+                .None => {
+                    if children.is_empty() || clear.with_mutex({ mut c => c }) { return Hold { id } }
+                    match children_left(children) {
+                        .None => {
+                            clear.with_mutex { mut c => c = true }
+                            return Hold { id }
+                        },
+                        .Some(reason) => Busy { prefix: "", reason },
+                    }
+                },
             }
-            let .Some(other) = blocker else { return Hold { id } }
-            if over { fail Busy { prefix: other } }
+            if over {
+                queue.with_mutex { mut q => q.remove(id) }
+                fail why
+            }
             let left = std.time.Duration { ns: (most - spent).to_i64() }
             if (try std.tasks.sleep(if left.ns < LOOK.ns { left } else { LOOK })) is .Err(e) {
                 queue.with_mutex { mut q => q.remove(id) }
@@ -78,6 +98,18 @@ pub layer FileLocks.Live: FileLocks needs { std.sys.Clock, std.tasks.Tasks } {
         let Hold { id } = move hold
         queue.with_mutex { mut q => q.remove(id) }
     }
+}
+
+/// Why children of an earlier server cannot be ruled out.
+priv fn children_left(lock: str) -> Option<str> needs { std.sys.Fs } {
+    let held = std.sys.Fs.try_lock_path(lock) catch { std.sys.IoError { kind, path } => {
+        // No storage directory yet, so nobody works in it.
+        if kind == .NotFound { return .None }
+        return .Some("cannot lock $path: ${kind.message()}")
+    } }
+    let .Some(mine) = held else { return .Some("a compaction job of an earlier server is still running") }
+    std.sys.Fs.Lock.release(move mine)
+    .None
 }
 
 /// The first request before `id` that conflicts with it.

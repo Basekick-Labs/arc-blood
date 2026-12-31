@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Kills compaction jobs, or the server that started them, and counts every row afterwards.
+
+    ./scripts/fetch-duckdb-cli.sh
+    blood build compaction_crash.main -o target/compaction_crash
+    python3 pkg/compaction_crash/crash.py target/compaction_crash steps          # at the 1st, 2nd, ... disk call
+    python3 pkg/compaction_crash/crash.py target/compaction_crash ends           # signals, limits, a dead server
+    python3 pkg/compaction_crash/crash.py target/compaction_crash child 100 1    # at random moments, seed 1
+    python3 pkg/compaction_crash/crash.py target/compaction_crash server 100 1   # the server, with a new one at once
+
+TEMP_ROOT puts the temporary directory elsewhere, such as on another file system. CI runs `steps`
+and `ends`.
+A kill does not lose what the system holds in memory: recovery_tests.blood simulates a power loss.
+"""
+import collections, glob, json, os, random, shutil, signal, subprocess, sys, tempfile, time
+
+BIN = os.path.abspath(sys.argv[1]); MODE = sys.argv[2]
+ROUNDS = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+SEED = int(sys.argv[4]) if len(sys.argv) > 4 else 1
+CLI = os.path.join(os.path.dirname(__file__), '..', '..', 'target', 'duckdb-cli')
+PART = 'db/cpu/2026/03/01'
+rnd = random.Random(SEED)
+live = []
+
+def sql(text):
+    return json.loads(subprocess.run([CLI, '-json', '-c', text], check=True, capture_output=True, text=True, timeout=60).stdout or '[]')
+
+def make(path, files, rows):
+    """`files` files over 6 hours. Every row has its own id."""
+    for i in range(files):
+        hour = 5 + i % 6
+        d = '%s/%s/%02d' % (path, PART, hour); os.makedirs(d, exist_ok=True)
+        subprocess.run([CLI, '-c', "COPY (SELECT to_timestamp(%d + (hash(r) %% 3600000)::DOUBLE / 1000) AS time, "
+            "'host-' || (r %% 50) AS host, random() AS v, (%d + r)::BIGINT AS id FROM range(%d) t(r)) TO '%s/cpu_%d.parquet' (FORMAT PARQUET)"
+            % (1772323200 + hour * 3600, i * rows, rows, d, i)], check=True, capture_output=True, timeout=60)
+
+class Case:
+    def __init__(self, seed_dir, total):
+        self.dir = tempfile.mkdtemp(prefix='compaction-crash-'); self.root = self.dir + '/data'; self.total = total
+        shutil.copytree(seed_dir, self.root)
+        self.inputs = len(self.parquet())
+        self.temps = []
+    def temp(self):
+        base = os.environ.get('TEMP_ROOT')
+        t = tempfile.mkdtemp(prefix='compaction-jobs-', dir=base or self.dir); self.temps.append(t); return t
+    def start(self, temp, **env):
+        p = subprocess.Popen([BIN, 'server', self.root, temp], env={**os.environ, **{k: str(v) for k, v in env.items()}},
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        live.append(p); return p
+    def run(self, temp, **env):
+        p = self.start(temp, **env); out, err = p.communicate(timeout=120)
+        assert p.returncode == 0, (p.returncode, out, err)
+        return out
+    def parquet(self): return glob.glob(self.root + '/db/**/*.parquet', recursive=True)
+    def manifests(self): return [f for f in glob.glob(self.root + '/_compaction_state/**/*', recursive=True) if os.path.isfile(f)]
+    def window(self):
+        """What is on disk at the moment of a kill."""
+        now = self.parquet(); made = [f for f in now if '_daily' in os.path.basename(f)]
+        left = len(now) - len(made)
+        return 'manifest=%s output=%s inputs=%s' % ('yes' if self.manifests() else 'no', 'yes' if made else 'no',
+            'all' if left == self.inputs else 'some' if left else 'none')
+    def check(self, settled):
+        n = sql("SELECT count(*) n, count(DISTINCT id) d, min(id) a, max(id) b FROM read_parquet('%s/db/**/*.parquet')" % self.root)[0]
+        assert (n['n'], n['d'], n['a'], n['b']) == (self.total, self.total, 0, self.total - 1), n
+        if settled:
+            assert not self.manifests() and len(self.parquet()) == 1, (self.manifests(), self.parquet())
+            odd = [f for f in glob.glob(self.root + '/**/*', recursive=True) if os.path.isfile(f) and not f.endswith('.parquet')]
+            assert not odd, odd
+    def drop(self):
+        for d in self.temps: shutil.rmtree(d, ignore_errors=True)
+        shutil.rmtree(self.dir)
+
+def verdicts(out):
+    """A job that left a manifest is `open`, is not split, and nothing follows it."""
+    ends = [l for l in out.splitlines() if l.startswith('end ')]
+    for i, l in enumerate(ends):
+        if 'open: true' in l: assert 'split=true' not in l and i == len(ends) - 1, out
+    return ends
+
+def pid_of(path, seconds=20):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        try: return int(open(path).read())
+        except FileNotFoundError: time.sleep(0.001)
+    raise SystemError('no child after %d s' % seconds)
+
+def kill(pid):
+    try: os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError: pass
+
+seen = collections.Counter()
+
+def steps(seed_dir, total):
+    at = 0
+    while True:
+        at += 1
+        c = Case(seed_dir, total); t = c.temp()
+        out = c.run(t, CRASH_AT=at)
+        ends = verdicts(out)
+        if 'killed' not in out:
+            c.check(True); c.drop(); break
+        w = c.window(); seen[w] += 1
+        if 'manifest=yes' in w: assert 'open: true' in ends[-1], (at, w, out)
+        assert os.listdir(t) == [], ('left in the temporary directory', os.listdir(t))
+        c.run(t); c.check(True); c.drop()
+    for w in ('manifest=no output=no inputs=all', 'manifest=yes output=no inputs=all', 'manifest=yes output=yes inputs=all',
+              'manifest=yes output=yes inputs=some', 'manifest=yes output=yes inputs=none'):
+        assert seen[w], ('no kill in the window', w, dict(seen))
+    print('every disk call up to %d' % (at - 1))
+
+def random_kills(seed_dir, total):
+    whole = 0
+    for r in range(ROUNDS):
+        c = Case(seed_dir, total); t = c.temp()
+        if r == 0:
+            s = time.monotonic(); c.run(t); whole = time.monotonic() - s; c.check(True); c.drop(); continue
+        pid = c.dir + '/pid'
+        if MODE == 'child':
+            p = c.start(t, CRASH_PID=pid); child = pid_of(pid); time.sleep(rnd.uniform(0, whole))
+            kill(child); seen[c.window()] += 1
+            out, err = p.communicate(timeout=120); assert p.returncode == 0, (out, err)
+            verdicts(out)
+        else:
+            p = c.start(t, CRASH_PID=pid); child = pid_of(pid); time.sleep(rnd.uniform(0, whole))
+            p.kill(); w = c.window(); p.wait()
+            # The new server has another temporary directory. The child of the old one may still be at work.
+            seen[w + (' child=alive' if alive(child) else ' child=ended')] += 1
+            t = c.temp(); c.run(t)
+            assert not alive(child), 'the new server did not wait for the child'
+        c.run(t); c.check(True); c.drop()
+
+def ends(seed_dir, total):
+    """The ways a job ends besides a crash. The data is large enough that each comes before the merge is done."""
+    def case(what, act, want, **env):
+        c = Case(seed_dir, total); t = c.temp(); pid = c.dir + '/pid'
+        p = c.start(t, CRASH_PID=pid, **env); act(p, pid_of(pid))
+        out = p.communicate(timeout=120)[0]
+        assert all(w in out for w in want), (what, out)
+        verdicts(out)
+        c.run(t); c.check(True); c.drop(); print(what)
+    case('SIGTERM stops a job', lambda p, child: (time.sleep(0.1), os.kill(child, signal.SIGTERM)), ['split=false reason= outcome=JobOutcome.Stopped', 'reports=1'])
+    case('the time limit stops a job', lambda p, child: None, ['split=false reason= outcome=JobOutcome.Stopped', 'reports=1'], LIMIT_MS=150)
+    case('a job without enough memory is split', lambda p, child: None, ['split=true reason=memory_error', 'job depth=1 files=20', 'outcome=JobOutcome.Merged'], JOB_MEMORY='16MB')
+
+    c = Case(seed_dir, total); t = c.temp(); pid = c.dir + '/pid'
+    p = c.start(t, CRASH_PID=pid); child = pid_of(pid); time.sleep(0.1); p.kill(); p.communicate()
+    while alive(child): time.sleep(0.01)
+    assert c.window() == 'manifest=no output=no inputs=all', c.window()
+    c.run(t); c.check(True); c.drop(); print('a job stops when its server is gone')
+
+    # By hand, from a file: the end of the file is not the end of the server.
+    c = Case(seed_dir, total); t = c.temp()
+    job = dict(database='db', measurement='cpu', partition_path=PART, tier='daily', temp_directory=t, storage_type='local',
+               files=sorted(os.path.relpath(f, c.root) for f in c.parquet()), storage_config=json.dumps(dict(base_path=c.root)),
+               partition_time='2026-03-01T00:00:00Z', sort_keys=['time'])
+    done = subprocess.run([BIN, 'compact', '--job-stdin'], input=json.dumps(job), capture_output=True, text=True, timeout=120)
+    answer = json.loads(done.stdout)
+    assert done.returncode == 0 and answer['success'] and answer['files_compacted'] == c.inputs, (done, answer)
+    c.check(True)
+    for args, body in (([], ''), (['--job-stdin'], 'not json')):
+        done = subprocess.run([BIN, 'compact', *args], input=body, capture_output=True, text=True, timeout=30)
+        assert done.returncode == 1 and done.stdout == '' and done.stderr.startswith('error: '), done
+    c.drop(); print('a job by hand')
+
+def alive(pid):
+    try: os.kill(pid, 0); return True
+    except ProcessLookupError: return False
+
+base = tempfile.mkdtemp(prefix='compaction-seed-')
+try:
+    files, rows = (6, 200) if MODE == 'steps' else (40, 40000)
+    make(base + '/data', files, rows)
+    dict(steps=steps, ends=ends).get(MODE, random_kills)(base + '/data', files * rows)
+    for w, n in sorted(seen.items()): print('%5d  %s' % (n, w))
+    print('ok')
+finally:
+    for p in live:
+        if p.poll() is None: p.kill()
+    shutil.rmtree(base)
