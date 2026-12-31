@@ -109,7 +109,7 @@ With any decimal column configured, 1 and 2 are off. The choice is visible in th
 |---|---|---|
 | value that does not fit its column | that point is dropped, others written, 400 partial | the measurement's rows are all refused (400) **[O]** |
 | field named `time` | dropped (partial) | dropped (partial); the message says others were written even if none were **[O]** |
-| invalid UTF-8 in tag values or `h` | replaced | kept as sent **[R]** |
+| invalid UTF-8 in tag values or `h` | replaced | kept as sent **[R]**; the port replaces it here too |
 | too many empty cells | refused at 7; neither hit nor miss counted | refused at 17 |
 
 Generic is chosen when any of these appears. Typed columnar: missing, null or non-numeric `time`; a
@@ -157,13 +157,14 @@ bytes, or `not a map (<type>)` **[O]**. At top level the same failure is a 400 f
 - No `time`, or an empty one: every row gets the same receive time.
 - `time` unit comes from **element 0** and applies to every row: < 1e10 s, < 1e13 ms, < 1e16 us, else ns (divided by 1000). Mixed units give absurd times and a 204 **[O]**. Floats truncate. Out-of-range products wrap **[R]**.
 - Time errors: `failed to normalize timestamps: invalid timestamp type in columnar format: <type>` (element 0) or `... invalid timestamp type at index N: <type>`.
+- The port names the first column in byte order when several could be named.
 - `tag_keys` marks tag columns for the file metadata only; strings in it are kept, others skipped.
 
 **Row** (:439)
 - `t`: the same units per row; absent or nil means receive time; negative and 0 are valid. Wrong type: `invalid timestamp type: string`.
 - `fields` map required, or `f` array as `field_0`, `field_1`... Neither: `missing required field 'fields' or 'f'`. An `f` that is not an array gives a row with no fields, 204 **[O]**.
 - Host tag: `h` string or integer (`host_5`); `h: ""` adds none; otherwise the row's own `host` tag; otherwise `unknown` **[O]**.
-- Tags that are not strings are stored with Go `%v`: `5`, `1.5`, `true`, `<nil>`, `[1 b]`, `map[k:1]`, `1e+21` **[O]**. A timestamp prints in the server's time zone; the port will print UTC (deliberate difference).
+- Tags that are not strings are stored with Go `%v`: `5`, `1.5`, `true`, `<nil>`, `[1 b]`, `map[k:1]`, `1e+21` **[O]**. A timestamp prints in the server's time zone; the port prints UTC.
 - A field named like a tag of **any** row of the measurement in the request is stored as `<name>_value`. Two keys of one row landing in one column drop the row.
 
 **Column types**: the first non-null value decides.
@@ -187,6 +188,9 @@ column 'c'`, `cannot convert T to float64 in column 'c'`, `unexpected type in st
 only in ASCII case from a column in the request or already stored. A columnar item is dropped whole, a row alone. An
 empty name and names starting with `_` are accepted, and never stored **[O]**.
 
+Names are checked before a field is renamed to `<name>_value`, so generic rows can still store two columns that differ only in
+case (tag `A` with fields `A` and `a_value`). Go does the same **[O]**.
+
 **Stored type conflicts** (column_kinds.go:117): string into a binary column or the reverse refuses the
 **whole request** before anything is written, other measurements included **[O]**. A value misfit in one item only drops
 that item. The check knows a column only once its first flush registered it, so it is best effort **[O]**.
@@ -199,11 +203,17 @@ Changing int to float or string is accepted **[O]**.
 | `server.max_payload_size` | `1GB` (0 or less: the default) | raw and decompressed cap |
 | `ingest.max_write_bytes_in_flight` | `0` (off); `auto` = memory limit / 32, at least 1 MiB | shared admission budget |
 | `ingest.write_admission_wait_ms` | 1000 | wait for that budget |
-| `ingest.decimal_columns`, `ingest.default_decimal_columns` | empty | any value turns the typed decoders off |
+| `ingest.decimal_columns`, `ingest.default_decimal_columns` | empty | any value turns the typed decoders off. **Missing in the port**; it behaves as with the default |
 | `ingest.wait_visible_enabled` | false | `x-arc-wait: visible` |
 
 Empty cells: refuse when `cells - filled + unused reservation > max(4*2^20, 8*filled)` (lp_typed.go:413),
 counted over all measurements. 2200 rows with one distinct key each are refused; columnar has no such check.
+
+**What a file can hold** (the port only): more than 65,534 columns or 16 MiB of names in one batch, or a value over
+32 MiB, is `column value cannot be stored: measurement "m": ` plus the text line protocol uses for the same limit,
+and `in column 'c'` for a value. Go accepts these and loses the rows when it writes the file. An item without rows is accepted.
+
+**Floats in `time` and `t`** outside the int64 range become the nearest int64, NaN becomes 0. That is Go on arm64; on amd64 Go gives the lowest int64.
 
 ## 7. What the write hands to the WAL
 
@@ -223,26 +233,35 @@ stable radix sort. The port should use a stable sort throughout, and tests shoul
 
 Decompression, Go-style JSON and text come from `pkg/gocompat`. The wire decoder is this package's own instead of Blood's `msgpack`: messages name wire types (`int8`), and the framing limits must be Go Arc's. Names that clients send need `std.SecureMap`.
 
-## 10. Needed from other units
+## 10. The port's reader (`pkg/arc_msgpack`)
 
-- **Line protocol / buffer (ssw1)**: the row builder with drops, budget and known-column check (`lpBuilder`); drop type; typed batch (`data`, `validity`, `tag columns`, `signature`); `write(db, records)` returning ok, points dropped, stopped, content refusal, or refusal; `known_columns(db)`, `has_decimal_columns()`, `admit_request(bytes)`, `stats()`, flush outcome for visible waits.
-- **Server / auth**: body limit answer, security headers, write-anywhere middleware, per-measurement permission check, metrics.
-- **ingest**: partial-write and refusal answers. **gocompat**: decompression, name checks, Go-style JSON and formatting. Admission budget: open.
-- **Offered by this unit**: `value_end`, `shape` (also used by MQTT), `normalize_times`, `repair_strings` and raw-payload decode for WAL replay, `merge_sorted`.
+`read_write(body, now, known, key)` decodes, picks the row reader, and drops items and names; it fails with
+`Malformed` (400) or `TooSparse` (413). The handler then checks the database, `Decoded.measurements` and the
+permissions, and calls `Decoded.parts`, which types the columns. This keeps Go's order of answers: a bad name or
+a missing permission wins over a value that does not fit.
+
+- Every payload is decoded once, by one decoder. Go's typed columnar decoder has no answers of its own, so only the choice between its two row readers is ported (`plain.blood`).
+- `Parts.late` are rows lost while rows become columns. Go sorts them together with refused batches, after the drops of `Decoded`.
+- Where Go's answer depends on map order, the port uses byte order: the column in a length or type error, the column of a clash, and the order in which measurements are written.
+
+**Check against Go**: 666 requests in the tests, and 150,000 random requests in a separate run (rows, columnar items, nested batches, odd
+types, timestamps over the whole range, damaged bytes). They match, apart from the differences listed in this document and requests whose answer in Go is random.
+
+**Memory**: a decoded value takes about 57 bytes, however small it is on the wire, also under a key that is ignored. A 10 MB body of
+one-byte values needs about 600 MB. Go's typed decoders need far less, its generic one about as much. Before a release, plain columnar bodies need a
+decoder that writes straight into typed columns, and the admission budget has to count this.
+
+Open: the admission budget, `known_columns` (with the `_schema/` slice of ingest), stats.
 
 ## 11. Slices
 
-1. Framing walker and header reader, with the fixtures' framing cases.
-2. `/spec` (static) and `/stats`.
-3. One uncompressed columnar map, typed, to 204, with database and measurement checks.
-4. Generic value decoder with Go type names; columnar errors; column typing.
-5. Arrays, batches, item drops, partial-write message.
-6. Typed rows on the shared builder, then generic rows.
-7. gzip and zstd.
-8. Name filter and stored-type conflicts.
-9. Raw WAL payloads and the replay helpers.
-10. Sorted merge.
-11. Admission budget, visible wait, cluster forwarding.
+1. Framing walker and value decoder. Done.
+2. Columnar items, rows, arrays, batches, drops, name filter, both row readers. Done, without a route.
+3. The write route, `/spec` and `/stats`, with gzip and zstd.
+4. Raw WAL payloads and replay.
+5. Stored-type conflicts and known columns.
+6. Sorted merge.
+7. Admission budget, visible wait, cluster forwarding.
 
 ## 12. WAL replay and splitting (agreed with the wal and ingest units)
 
@@ -251,7 +270,10 @@ Decompression, Go-style JSON and text come from `pkg/gocompat`. The wire decoder
   - `Applied { rows }`.
   - `SkipEntry { why }`: the WAL goes on with the next entry. For a payload in neither form, a columnar entry the write refuses, and columns of different lengths when stored ranges must be left out.
   - `StopFile { why }`: the WAL reads nothing more from the file. For a row entry that is invalid or refused, and a stored range beyond the entry's rows, in either form.
-- A row entry is validated whole before any of it is written.
+- An entry of either form is checked whole before any of it is buffered: `SkipEntry` and `StopFile` mean that nothing was.
+- The entry comes from a disk. A stored range can reach past the last row (`StopFile`; never slice with it unchecked), and the database can be invalid, with U+FFFD for bytes that were not UTF-8: check it like a client's.
+- `row_token` can fail. If some rows cannot be buffered after others were, their range goes to `Wal.flush_failed`, and they still count in `Applied`. An entry whose token is `Content` has no ranges: all of it is buffered, or nothing.
+- `Applied.rows` counts the rows that were not stored already.
 - Stored ranges are half-open, sorted, neither overlapping nor adjacent, and count rows in payload order. Without any, call `write_replayed(database, measurement, batch, entry.token)`. With some, call it once per missing range, with `row_token(entry.token, from, to)` from `pkg/wal`.
 - `tag_keys` of a columnar entry mark its tag columns again.
 - A columnar payload over 100 MiB is split by row range into chunks of about 32 MiB before `wal.append`, every other key unchanged (internal/wal/wal.go:97). One that cannot be split is passed on whole, and the WAL refuses it by size.

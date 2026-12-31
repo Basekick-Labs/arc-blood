@@ -1,0 +1,168 @@
+/// Row items as columns, for requests that Go Arc's typed row decoder does not take.
+namespace arc_msgpack
+
+/// The rows of one measurement as one batch.
+pub struct RowGroup {
+    pub measurement: Vec<u8>
+    pub rows: u64
+    /// Values that do not fit their column refuse all rows of the measurement.
+    pub batch: Result<ingest.Batch, Unstorable>
+}
+
+pub struct RowGroups {
+    /// In byte order of the measurements. A measurement that lost all its rows is not here.
+    pub groups: Vec<RowGroup>
+    /// Rows that cannot be one row each, by measurement and reason. `column` is empty for `.Time`.
+    pub drops: Vec<ingest.Drop>
+}
+
+/// Turns rows into one batch per measurement. `key` seeds the hash maps.
+pub fn group_rows(move rows: Vec<Row>, key: std.crypto.SipKey) -> RowGroups fails { ingest.TooSparse } {
+    let index: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key(key)
+    let sorted: Vec<Pending> = []
+    for r in move rows {
+        let at: u64 = sorted.len()
+        if index.get_cloned(r.measurement) is .Some(i) {
+            at = i
+        } else {
+            index.insert(r.measurement.clone(), at)
+            sorted.push(Pending { measurement: r.measurement.clone(), rows: [], tags: std.SecureMap.with_key(key) })
+        }
+        for t in r.tags { if !sorted[at].tags.contains(t.name) { sorted[at].tags.insert(t.name.clone(), true) } }
+        sorted[at].rows.push(move r)
+    }
+    for p in mut sorted { rename_fields(mut p) }
+    if too_sparse(sorted, key) { fail ingest.TooSparse {} }
+    sorted.sort_by { x, y => std.bytes.cmp(x.measurement, y.measurement) }
+    let out = RowGroups { groups: [], drops: [] }
+    for p in move sorted { build_group(move p, mut out, key) }
+    out
+}
+
+/// The rows of one measurement in request order, and every tag name in them.
+priv struct Pending {
+    measurement: Vec<u8>
+    rows: Vec<Row>
+    tags: std.SecureMap<Vec<u8>, bool>
+}
+
+/// A field named like a tag of any row of the measurement is stored as `<name>_value`.
+priv fn rename_fields(mut p: Pending) {
+    for r in mut p.rows {
+        for f in mut r.fields {
+            // `time` keeps its name: it drops the row.
+            if p.tags.contains(f.key) && !f.key.view_of().eq("time") { f.key.push_str("_value") }
+        }
+    }
+}
+
+/// Whether the columns would hold far more empty cells than values, over all measurements.
+priv fn too_sparse(groups: [Pending], key: std.crypto.SipKey) -> bool {
+    let cells: i64 = 0
+    let filled: i64 = 0
+    for p in groups {
+        let names: std.SecureMap<Vec<u8>, bool> = std.SecureMap.with_key(key)
+        for r in p.rows {
+            filled += r.tags.len().to_i64()
+            for t in r.tags { if !names.contains(t.name) { names.insert(t.name.clone(), true) } }
+            for f in r.fields {
+                if !(f.value is .Nil) { filled += 1 }
+                if !names.contains(f.key) { names.insert(f.key.clone(), true) }
+            }
+        }
+        cells += p.rows.len().to_i64() * names.len().to_i64()
+    }
+    cells - filled > std.num.max(4_194_304, 8 * filled)
+}
+
+/// One column's cells, only for the rows that have one.
+priv struct Sparse {
+    name: Vec<u8>
+    tag: bool
+    cells: Vec<Cell>
+}
+
+priv struct Cell {
+    row: u64
+    value: Value
+}
+
+priv fn build_group(move p: Pending, mut out: RowGroups, key: std.crypto.SipKey) {
+    let time: Vec<i64> = Vec.with_capacity(p.rows.len())
+    let columns: Vec<Sparse> = []
+    let index: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key(key)
+    let timed: u64 = 0
+    let clashes: u64 = 0
+    let clash: Vec<u8> = []
+    for r in move p.rows {
+        if has_time_key(r) {
+            timed += 1
+            continue
+        }
+        if first_clash(r) is .Some(name) {
+            clashes += 1
+            clash = move name
+            continue
+        }
+        let row = time.len()
+        time.push(r.time)
+        for t in move r.tags { put_cell(mut columns, mut index, t.name, true, Cell { row, value: .Str(std.bytes.of_str(t.value)) }) }
+        for f in move r.fields { put_cell(mut columns, mut index, f.key, false, Cell { row, value: std.mem.replace(mut f.value, .Nil) }) }
+    }
+    if timed > 0 { out.drops.push(ingest.Drop { measurement: ingest.Name.of(p.measurement), column: [], reason: .Time, points: timed }) }
+    if clashes > 0 { out.drops.push(ingest.Drop { measurement: ingest.Name.of(p.measurement), column: move clash, reason: .SameColumn, points: clashes }) }
+    if time.is_empty() { return }
+    let rows = time.len()
+    let batch: Result<ingest.Batch, Unstorable> = try dense(move time, move columns, p.measurement)
+    out.groups.push(RowGroup { measurement: move p.measurement, rows, batch: move batch })
+}
+
+priv fn has_time_key(r: Row) -> bool {
+    for t in r.tags { if t.name.view_of().eq("time") { return true } }
+    for f in r.fields { if f.key.view_of().eq("time") { return true } }
+    false
+}
+
+/// A column that two keys of the row write. Go names one of several in random order; this names the
+/// first in byte order.
+priv fn first_clash(r: Row) -> Option<Vec<u8>> {
+    // Names are unique before a field is renamed, so two can only meet in a renamed one.
+    let names: Vec<Vec<u8>> = []
+    for t in r.tags { if t.name.view_of().ends_with("_value") { names.push(t.name.clone()) } }
+    for f in r.fields { if f.key.view_of().ends_with("_value") { names.push(f.key.clone()) } }
+    names.sort()
+    for i in 1..std.num.max(names.len(), 1) { if names[i - 1] == names[i] { return .Some(names[i].clone()) } }
+    .None
+}
+
+priv fn put_cell(mut columns: Vec<Sparse>, mut index: std.SecureMap<Vec<u8>, u64>, name: [u8], tag: bool, move cell: Cell) {
+    let at = columns.len()
+    if index.index_of_slice_opt(name) is .Some(i) {
+        at = index.values_view()[i]
+    } else {
+        index.insert(name.to_vec(), at)
+        columns.push(Sparse { name: name.to_vec(), tag, cells: [] })
+    }
+    if tag { columns[at].tag = true }
+    columns[at].cells.push(move cell)
+}
+
+/// Fills the empty cells one column at a time, so that only one is held with untyped values.
+priv fn dense(move time: Vec<i64>, move columns: Vec<Sparse>, measurement: [u8]) -> ingest.Batch fails { Unstorable } {
+    columns.sort_by { x, y => std.bytes.cmp(x.name, y.name) }
+    let rows = time.len()
+    let name_bytes: u64 = 0
+    for c in columns { name_bytes += c.name.len() }
+    if too_wide(columns.len(), name_bytes) { fail unstorable(measurement, ingest.Reason.Wide.text()) }
+    let out: Vec<ingest.Column> = Vec.with_capacity(columns.len())
+    for c in move columns {
+        let values: Vec<Value> = Vec.with_capacity(rows)
+        for cell in move c.cells {
+            for _ in values.len()..cell.row { values.push(.Nil) }
+            values.push(move cell.value)
+        }
+        for _ in values.len()..rows { values.push(.Nil) }
+        out.push(typed_column(RawColumn { name: move c.name, tag: c.tag, values: move values }) catch { e => fail unstorable(measurement, e.why) })
+    }
+    ingest.Batch { time: move time, columns: move out }
+}

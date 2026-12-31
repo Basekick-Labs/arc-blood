@@ -1,0 +1,149 @@
+/// Go Arc has two readers for row items. The typed one drops a single point whose value does not fit
+/// its column; the generic one refuses all rows of the measurement. The typed one takes a request
+/// only if every item has a plain form, which this file decides.
+namespace arc_msgpack
+
+/// The deepest nesting of a value under a key that is ignored.
+const PLAIN_DEPTH: u64 = 32
+
+/// Whether the typed reader takes this payload: one row, an array of rows, or a batch of rows.
+priv fn has_plain_rows(payload: Value, key: std.crypto.SipKey) -> bool {
+    match payload {
+        .Array(items) => all_plain_rows(items, key),
+        .Map(entries) => {
+            let .Some(batch) = payload.field("batch") else { return is_plain_row(payload, key) }
+            let .Array(items) = batch else { return false }
+            let batches: u64 = 0
+            for e in entries {
+                if e.key.view_of().eq("batch") { batches += 1 } else if !is_plain(e.value, PLAIN_DEPTH) { return false }
+            }
+            batches == 1 && all_plain_rows(items, key)
+        }
+        _ => false,
+    }
+}
+
+priv fn all_plain_rows(items: [Value], key: std.crypto.SipKey) -> bool {
+    for item in items { if !is_plain_row(item, key) { return false } }
+    items.len() > 0
+}
+
+priv fn is_plain_row(item: Value, key: std.crypto.SipKey) -> bool {
+    let .Map(entries) = item else { return false }
+    let named = false
+    let has_fields = false
+    if repeats_key(entries, key) { return false }
+    for e in entries {
+        let name = std.bytes.to_str(e.key) ?? ""
+        let ok = match name {
+            "m" => {
+                named = true
+                e.value is .Str(_) | .Int { .. }
+            }
+            "t" => match e.value {
+                .Nil => true,
+                .Int { bits, .. } => bits > 0,
+                _ => false,
+            },
+            "h" => e.value is .Nil | .Str(_) | .Int { .. },
+            "fields" => {
+                has_fields = true
+                if e.value is .Map(fields) { !repeats_key(fields, key) && all_fields_plain(fields) } else { false }
+            }
+            "tags" => if e.value is .Map(tags) { !repeats_key(tags, key) && all_tags_plain(tags) } else { false },
+            "batch" | "f" => false,
+            "columns" => !(e.value is .Map(_)) && is_plain(e.value, PLAIN_DEPTH),
+            _ => is_plain(e.value, PLAIN_DEPTH),
+        }
+        if !ok { return false }
+    }
+    named && has_fields
+}
+
+priv fn all_fields_plain(fields: [Entry]) -> bool {
+    for f in fields { if !(f.value is .Nil | .Int { .. } | .F64(_) | .Str(_) | .Bool(_)) { return false } }
+    true
+}
+
+priv fn all_tags_plain(tags: [Entry]) -> bool {
+    for t in tags { if !(t.value is .Str(_)) { return false } }
+    true
+}
+
+/// Whether containers nest less than `depth` deep. Timestamps and map keys that are not strings,
+/// which are not plain either, are found while decoding.
+priv fn is_plain(v: Value, depth: u64) -> bool {
+    if depth == 0 { return false }
+    match v {
+        .Array(items) => {
+            for item in items { if !is_plain(item, depth - 1) { return false } }
+            true
+        }
+        .Map(entries) => {
+            for e in entries { if !is_plain(e.value, depth - 1) { return false } }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// The widest map whose keys are compared with each other instead of put in a hash map.
+const SCAN_KEYS: u64 = 16
+
+priv fn repeats_key(entries: [Entry], key: std.crypto.SipKey) -> bool {
+    if entries.len() <= SCAN_KEYS {
+        for i in 1..std.num.max(entries.len(), 1) {
+            for j in 0..i { if entries[i].key == entries[j].key { return true } }
+        }
+        return false
+    }
+    let seen: std.SecureMap<Vec<u8>, bool> = std.SecureMap.with_key(key)
+    for e in entries {
+        if seen.contains(e.key) { return true }
+        seen.insert(e.key.clone(), true)
+    }
+    false
+}
+
+/// Builds batches from rows that [[has_plain_rows]] accepted, by the rules of line protocol.
+priv fn add_points(move rows: Vec<Row>, known: (str, str) -> Option<str>, key: std.crypto.SipKey) -> ingest.Parsed fails { ingest.TooSparse } {
+    // Which tags each measurement has, in any of its rows.
+    let tagged: std.SecureMap<Vec<u8>, bool> = std.SecureMap.with_key(key)
+    let ids: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key(key)
+    for r in rows {
+        let id = number_of(mut ids, r.measurement)
+        for t in r.tags { tagged.insert(scoped(id, t.name), true) }
+    }
+    let points = ingest.Points.new(key, rows.len())
+    let line = ingest.Line.new(key)
+    for r in move rows {
+        let id = number_of(mut ids, r.measurement)
+        line.measurement = ingest.Name.of(r.measurement)
+        line.time = r.time
+        line.tags.clear()
+        line.fields.clear()
+        for f in move r.fields {
+            let name = ingest.Name.of(f.key)
+            let column = name.clone()
+            if tagged.contains(scoped(id, f.key)) {
+                f.key.push_str("_value")
+                column = ingest.Name.of(f.key)
+            }
+            line.fields.push(ingest.Field { key: move name, column: move column, value: point_value(move f.value) })
+        }
+        for t in move r.tags { line.tags.push(ingest.Tag { key: ingest.Name.of(t.name), value: move t.value }) }
+        points.add(mut line, known)?
+    }
+    points.finish()
+}
+
+priv fn point_value(move v: Value) -> ingest.Value {
+    match move v {
+        .Int { width: .U64, bits } => if bits < 0 { .Uint(bits.to_u64()) } else { .Int(bits) },
+        .Int { bits, .. } => .Int(bits),
+        .F64(x) => .Float(x),
+        .Str(s) => .Str(ingest.sanitize(s)),
+        .Bool(b) => .Bool(b),
+        _ => .Null,
+    }
+}

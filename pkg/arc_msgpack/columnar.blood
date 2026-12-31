@@ -1,0 +1,296 @@
+/// The columnar format: `{"m": "cpu", "columns": {"time": [...], "v": [...]}}`.
+namespace arc_msgpack
+
+/// One columnar item: its times are known, its other columns still have no type.
+pub struct Columnar {
+    /// The client's bytes, not checked yet.
+    pub measurement: Vec<u8>
+    /// Microseconds since the epoch.
+    pub time: Vec<i64>
+    /// The item had no times: every row has the time of the request.
+    pub generated_time: bool
+    /// In byte order of their names, without `time`. Each has as many values as `time`.
+    pub columns: Vec<RawColumn>
+}
+
+pub struct RawColumn {
+    /// The client's bytes, not checked yet.
+    pub name: Vec<u8>
+    pub tag: bool
+    pub values: Vec<Value>
+}
+
+/// Why an item is dropped, or a request with only this item refused. `message` is Go Arc's text; it
+/// can quote names of the client that are not UTF-8.
+pub struct BadItem { pub message: Vec<u8> }
+
+priv fn bad_item(message: str) -> BadItem { BadItem { message: std.bytes.of_str(message) } }
+
+/// Why columns cannot be stored: a value that does not fit the type of its column's first value.
+/// `message` is Go Arc's text.
+pub struct Unstorable { pub message: str }
+
+/// Whether Go Arc reads `item` as columnar: `columns` holds a map. A `batch` that holds an array
+/// wins over it; the caller checks that first.
+pub fn is_columnar(item: Value) -> bool {
+    if item.field("columns") is .Some(c) { c is .Map(_) } else { false }
+}
+
+/// Reads a columnar item. `now` is the server time in microseconds, for an item without times.
+/// `key` seeds the hash maps, whose keys come from clients.
+///
+/// Go reports the first problem in random column order; this reports the first in byte order.
+pub fn read_columnar(move item: Value, now: || -> i64, key: std.crypto.SipKey) -> Columnar fails { BadItem } {
+    let measurement = measurement_name(item.field("m"))?
+    let tags: std.SecureMap<Vec<u8>, bool> = std.SecureMap.with_key(key)
+    if item.field("tag_keys") is .Some(.Array(names)) {
+        for n in names { if n is .Str(name) { tags.insert(name.clone(), true) } }
+    }
+    let columns = take_columns(move item, tags, key)
+    if columns.is_empty() { fail bad_item("columnar format requires non-empty 'columns' dict") }
+    let rows = columns[0].values.len()
+    for c in columns {
+        if c.values.len() != rows {
+            let message = std.bytes.of_str("columnar format: array length mismatch (expected $rows, got ${c.values.len()} for '")
+            message.push_bytes(c.name)
+            message.push_str("')")
+            fail BadItem { message: move message }
+        }
+    }
+    let time: Vec<i64> = []
+    let generated = true
+    let others: Vec<RawColumn> = Vec.with_capacity(columns.len())
+    for c in move columns {
+        if c.name.view_of().eq("time") {
+            time = to_micros(c.values)?
+            generated = rows == 0
+        } else {
+            others.push(move c)
+        }
+    }
+    if generated { time = Vec.filled(rows, now()) }
+    Columnar { measurement: move measurement, time: move time, generated_time: generated, columns: move others }
+}
+
+/// The array columns of `item`, in byte order. Of a repeated name the last value counts; columns
+/// that are not arrays are ignored.
+priv fn take_columns(move item: Value, tags: std.SecureMap<Vec<u8>, bool>, key: std.crypto.SipKey) -> Vec<RawColumn> {
+    let .Map(entries) = move item else { return [] }
+    let found: Vec<Entry> = []
+    for e in move entries {
+        if e.key.view_of().eq("columns") { found = if move e.value is .Map(inner) { move inner } else { [] } }
+    }
+    let last: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key(key)
+    for i in 0..found.len() { last.insert(found[i].key.clone(), i) }
+    let out: Vec<RawColumn> = Vec.with_capacity(last.len())
+    let i: u64 = 0
+    for e in move found {
+        let keep = last.get_cloned(e.key) is .Some(at) && at == i
+        i += 1
+        if !keep { continue }
+        let .Array(values) = move e.value else { continue }
+        out.push(RawColumn { tag: tags.contains(e.key), name: move e.key, values: move values })
+    }
+    out.sort_by { x, y => std.bytes.cmp(x.name, y.name) }
+    out
+}
+
+/// The measurement of an item: a string, or an integer n as `measurement_n`.
+priv fn measurement_name(m: Option<view Value>) -> Vec<u8> fails { BadItem } {
+    let .Some(v) = m else { fail bad_item("missing required field 'm' (measurement)") }
+    match v {
+        .Str(name) => name.clone(),
+        .Int { .. } => std.bytes.of_str("measurement_${integer_text(v)}"),
+        .Nil => fail bad_item("missing required field 'm' (measurement)"),
+        _ => fail bad_item("invalid measurement type: ${v.type_name()}"),
+    }
+}
+
+/// An integer in decimal; "" for other values.
+priv fn integer_text(v: Value) -> str {
+    match v {
+        .Int { width: .U64, bits } => "${bits.to_u64()}",
+        .Int { bits, .. } => "$bits",
+        _ => "",
+    }
+}
+
+/// Times in microseconds. The first value decides the unit of all of them, as in Go.
+priv fn to_micros(values: [Value]) -> Vec<i64> fails { BadItem } {
+    let out: Vec<i64> = Vec.with_capacity(values.len())
+    if values.len() == 0 { return out }
+    let .Some(first) = time_number(values[0]) else {
+        fail bad_item("failed to normalize timestamps: invalid timestamp type in columnar format: ${values[0].type_name()}")
+    }
+    let unit = time_unit(first)
+    for i in 0..values.len() {
+        let .Some(t) = time_number(values[i]) else {
+            fail bad_item("failed to normalize timestamps: invalid timestamp type at index $i: ${values[i].type_name()}")
+        }
+        out.push(in_micros(unit, t))
+    }
+    out
+}
+
+/// The unit of a timestamp, guessed from its size.
+@derive(Copy, Eq)
+priv enum TimeUnit { Seconds, Millis, Micros, Nanos }
+
+priv fn time_unit(t: i64) -> TimeUnit {
+    if t < 10_000_000_000 { .Seconds } else if t < 10_000_000_000_000 { .Millis } else if t < 10_000_000_000_000_000 { .Micros } else { .Nanos }
+}
+
+/// `t` in microseconds. Products outside the range wrap, as in Go.
+priv fn in_micros(u: TimeUnit, t: i64) -> i64 {
+    match u {
+        .Seconds => t.wrapping_mul(1_000_000),
+        .Millis => t.wrapping_mul(1000),
+        .Micros => t,
+        .Nanos => t / 1000,
+    }
+}
+
+/// A timestamp as Go's `int64(v)`: floats are truncated.
+priv fn time_number(v: Value) -> Option<i64> {
+    match v {
+        .Int { bits, .. } => .Some(bits),
+        .F32(x) => .Some(x.to_i64()),
+        .F64(x) => .Some(x.to_i64()),
+        _ => .None,
+    }
+}
+
+/// Gives every column the type of its first value that is not nil. Names must be valid UTF-8:
+/// check them first. An item without rows gives an empty batch.
+pub fn Columnar.typed(move c: Columnar) -> ingest.Batch fails { Unstorable } {
+    let time = std.mem.take(mut c.time)
+    if time.is_empty() { return ingest.Batch { time: [], columns: [] } }
+    let columns: Vec<ingest.Column> = Vec.with_capacity(c.columns.len())
+    let name_bytes: u64 = 0
+    for raw in c.columns { name_bytes += raw.name.len() }
+    if too_wide(c.columns.len(), name_bytes) { fail unstorable(c.measurement, ingest.Reason.Wide.text()) }
+    for raw in move c.columns {
+        columns.push(typed_column(move raw) catch { e => fail unstorable(c.measurement, e.why) })
+    }
+    ingest.Batch { time: move time, columns: move columns }
+}
+
+priv fn unstorable(measurement: [u8], why: str) -> Unstorable {
+    Unstorable { message: "column value cannot be stored: measurement ${gocompat.quote(measurement)}: $why" }
+}
+
+/// More than one Parquet file can hold. Go accepts such a write and loses the rows at the flush.
+priv fn too_wide(columns: u64, name_bytes: u64) -> bool {
+    columns > ingest.MAX_COLUMNS || name_bytes > ingest.MAX_NAME_BYTES
+}
+
+priv fn too_large(name: str) -> Misfit { Misfit { why: "${ingest.Reason.Large.text()} in column '$name'" } }
+
+priv fn typed_column(move raw: RawColumn) -> ingest.Column fails { Misfit } {
+    let name = ingest.sanitize(raw.name)
+    let valid = validity(raw.values)
+    let values = typed_values(move raw.values, name)?
+    ingest.Column { name: move name, tag: raw.tag, values: move values, valid: move valid }
+}
+
+/// `.None` if no value is nil.
+priv fn validity(values: [Value]) -> Option<Vec<bool>> {
+    let has_nil = false
+    for v in values { if v is .Nil { has_nil = true } }
+    if !has_nil { return .None }
+    .Some([!(v is .Nil) for v in values])
+}
+
+priv struct Misfit { why: str }
+
+/// The values of one column, with a zero or empty value for nil. A column of only nil is a string
+/// column.
+priv fn typed_values(move values: Vec<Value>, name: str) -> parquet.Column.Values fails { Misfit } {
+    let first: u64 = 0
+    while first < values.len() && values[first] is .Nil { first += 1 }
+    if first == values.len() { return .String(Vec.filled(values.len(), "")) }
+    match values[first] {
+        .Int { .. } => {
+            let out: Vec<i64> = Vec.with_capacity(values.len())
+            for v in values {
+                if v is .Nil { out.push(0); continue }
+                let .Some(x) = v.as_i64() else { fail Misfit { why: "cannot convert ${v.type_name()} to int64 in column '$name'" } }
+                out.push(x)
+            }
+            .Int64(move out)
+        }
+        .F32(_) | .F64(_) => {
+            let out: Vec<f64> = Vec.with_capacity(values.len())
+            for v in values {
+                if v is .Nil { out.push(0.0); continue }
+                let .Some(x) = v.as_f64() else { fail Misfit { why: "cannot convert ${v.type_name()} to float64 in column '$name'" } }
+                out.push(x)
+            }
+            .Double(move out)
+        }
+        .Str(_) => {
+            let out: Vec<str> = Vec.with_capacity(values.len())
+            for v in values {
+                match v {
+                    .Nil => out.push(""),
+                    .Str(s) => {
+                        let text = ingest.sanitize(s)
+                        if text.len() > ingest.MAX_VALUE_BYTES { fail too_large(name) }
+                        out.push(move text)
+                    }
+                    _ => fail Misfit { why: "unexpected type in string column '$name': ${v.type_name()}" },
+                }
+            }
+            .String(move out)
+        }
+        .Bin(_) => {
+            let out: Vec<Vec<u8>> = Vec.with_capacity(values.len())
+            for v in move values {
+                let type_name = v.type_name()
+                match move v {
+                    .Nil => out.push([]),
+                    .Bin(b) => {
+                        if b.len() > ingest.MAX_VALUE_BYTES { fail too_large(name) }
+                        out.push(move b)
+                    }
+                    _ => fail Misfit { why: "unexpected type in binary column '$name': $type_name" },
+                }
+            }
+            .Binary(move out)
+        }
+        .Bool(_) => {
+            let out: Vec<bool> = Vec.with_capacity(values.len())
+            for v in values {
+                match v {
+                    .Nil => out.push(false),
+                    .Bool(b) => out.push(b),
+                    _ => fail Misfit { why: "unexpected type in bool column '$name': ${v.type_name()}" },
+                }
+            }
+            .Boolean(move out)
+        }
+        _ => fail Misfit { why: "unsupported column type for '$name': ${values[first].type_name()}" },
+    }
+}
+
+/// The value in an integer column: a float is truncated. `.None` if it is no number or out of range.
+priv fn Value.as_i64(v: Value) -> Option<i64> {
+    let x: f64 = match v {
+        .Int { width, bits } => return if width is .U64 && bits < 0 { .None } else { .Some(bits) },
+        .F32(f) => f.to_f64(),
+        .F64(f) => f,
+        _ => return .None,
+    }
+    if x >= -9223372036854775808.0 && x < 9223372036854775808.0 { .Some(x.to_i64()) } else { .None }
+}
+
+/// The value in a float column.
+priv fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Int { width: .U64, bits } => .Some(bits.to_u64().to_f64()),
+        .Int { bits, .. } => .Some(bits.to_f64()),
+        .F32(f) => .Some(f.to_f64()),
+        .F64(f) => .Some(f),
+        _ => .None,
+    }
+}
