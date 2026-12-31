@@ -100,7 +100,7 @@ Every `recovery_interval_seconds`. After a flush failure the order is fixed: rea
 - Every `recovery_interval_seconds`: `recover_again`, then the purge. An interval below one second counts as one second; the server refuses 0 or less, as Go does.
 - Every second: writes checkpoints again that did not get to the disk, and purges when the oldest file can go.
 - The purge deletes the closed files whose entries are all finished, oldest first, and stops at the first one that is still needed: later files can hold its checkpoints.
-- While a file of an earlier process is there, the purge deletes nothing. The checkpoints for that file are in new files, and its name can sort anywhere. Recovery deletes such files or sets them aside. One that somebody moved away does not count. One that somebody puts there while the server runs is read by the next pass.
+- While a file of an earlier process is there, the purge deletes nothing. The checkpoints for that file are in new files, and its name can sort anywhere. Recovery deletes such files or sets them aside. One that somebody moved away does not count. One that somebody puts there while the server runs is read by the next pass. If it is a file of this process that was set aside, nobody knows any more which of its entries are stored: it is kept with an error in the log, nothing is deleted, and the next start replays it.
 
 A clean end is a sequence, and the order matters:
 
@@ -148,6 +148,7 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 **Rows can be stored twice** in these cases:
 
 - An intent could not be written, for example because the log was stuck, and a crash came after the file and before its checkpoint. The same for a replay under the token of a whole entry, for which ingest records no intent.
+- The file of an intent is there, but storage cannot sync it: a power loss could take it, so its rows are replayed.
 - A storage write that was given up as failed arrives after all, after the replay has started.
 - A durable append times out, the client sends the write again, and a crash comes before the retraction is on the disk.
 
