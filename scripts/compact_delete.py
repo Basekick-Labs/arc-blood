@@ -11,10 +11,14 @@ restart, and after each delete was asked for again until it was confirmed:
 - Rows that no delete covers are there once, in every answer, all the time.
 - A row that a delete covers is never there twice. Once the delete was confirmed it is gone, and it does
   not come back: not with the job that was running, not after a restart, not after one more cycle.
+
+With S3=1 the files are in SeaweedFS behind the proxy of lossy_store.py, which loses answers and requests.
 """
 import http.client, json, os, random, shutil, socket, subprocess, sys, tempfile, threading, time
+import lossy_store
 
 BIN, ROUNDS, SEED = os.path.realpath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+far = lossy_store.LossyStore(SEED) if os.environ.get('S3') else None
 rnd = random.Random(SEED)
 DAYS, FILES, ROWS = 4, 4, 300
 root = tempfile.mkdtemp(prefix='compact-delete-')
@@ -22,6 +26,7 @@ with socket.socket() as s: s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]
 env = {**{k: v for k, v in os.environ.items() if not k.startswith('ARC_')}, 'HOME': root, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_SERVER_HOST': '127.0.0.1', 'ARC_SERVER_PORT': str(port),
        'ARC_AUTH_ENABLED': 'false', 'ARC_DELETE_ENABLED': 'true', 'ARC_WAL_ENABLED': 'true', 'ARC_WAL_SYNC_MODE': 'fdatasync', 'ARC_INGEST_MAX_BUFFER_AGE_MS': '50',
        'ARC_COMPACTION_HOURLY_SCHEDULE': '0 0 30 2 *', 'ARC_COMPACTION_DAILY_SCHEDULE': '0 0 30 2 *', 'ARC_COMPACTION_HOURLY_MIN_FILES': '2', 'ARC_COMPACTION_DAILY_MIN_FILES': '2'}
+if far: env.update(far.settings('here'), ARC_COMPACTION_TEMP_DIRECTORY=root + '/data/compaction', ARC_WAL_RECOVERY_INTERVAL_SECONDS='1')
 NOW = int(time.time()) // 86400 * 86400
 KEPT_DAYS = 2000  # The policy deletes what is older.
 live, next_id = None, 0
@@ -56,11 +61,14 @@ def right(table, n, was_confirmed):
 
 def start():
     global live
+    # A start gives up when the store does not answer three times.
+    if far: far.proxy.faults = False
     live = subprocess.Popen([BIN], cwd=root, env=env, stdout=open(root + '/log', 'ab'), stderr=subprocess.STDOUT)
     end = time.time() + 40
     while ask('GET', '/ready')[0] != 200:
         assert live.poll() is None and time.time() < end, 'the server does not start'
         time.sleep(0.05)
+    if far: far.proxy.faults = True
 
 def lines(table, day, f, all_gone=None):
     global next_id
@@ -121,12 +129,18 @@ def finish(kind, r, again):
         if status == 200 and b'"skipped_reason"' in body: status = 503
         if status == 200 or (kind == 'base' and status == 404 and again): confirmed[kind] = True; return True
         if status == 0: return False
+        # DuckDB got no answer from the store at any try. A file that is not there is another error.
+        if far and status == 500 and b'Failed to find affected files' in body and b'Server returned nothing' in body: status = 503
         assert status in (207, 409, 503), (kind, status, body)
         assert time.time() < end, (kind, status, body)
         stats['asked_again'] += 1; time.sleep(0.05)
 
-def jobs_left(): return [p for p, _, names in os.walk(root + '/data/arc/_compaction_state') for f in names if f.endswith('.json')]
-def files_of(db): return [os.path.join(p, f) for p, _, names in os.walk(f'{root}/data/arc/{db}') for f in names if f.endswith('.parquet')]
+def jobs_left():
+    if far: return [k for k in far.keys('here/_compaction_state/') if k.endswith('.json')]
+    return [p for p, _, names in os.walk(root + '/data/arc/_compaction_state') for f in names if f.endswith('.json')]
+def files_of(db):
+    if far: return [k for k in far.keys(f'here/{db}/') if k.endswith('.parquet')]
+    return [os.path.join(p, f) for p, _, names in os.walk(f'{root}/data/arc/{db}') for f in names if f.endswith('.parquet')]
 
 def cycle():
     """One cycle after the end of the open jobs, which has to succeed."""
@@ -134,8 +148,10 @@ def cycle():
     while True:
         status, body = ask('POST', '/api/v1/compaction/trigger?wait=60s', wait=90)
         if status == 200:
-            c = json.loads(body); assert c['status'] == 'completed' and c['failed_batches'] == 0, c
-            if not jobs_left(): return
+            c = json.loads(body); fine = c['status'] == 'completed' and c['failed_batches'] == 0
+            # In the store a listing or a job can get no answer. The next cycle does the rest.
+            assert fine or far, c
+            if fine and not jobs_left(): return
         assert status in (200, 202, 409, 503) and time.time() < end, (status, body, jobs_left())
         time.sleep(0.1)
 
@@ -186,13 +202,32 @@ try:
         stop.set(); w.join(); assert not wrong, wrong
         assert not files_of(f'base{r}'), ('a deleted database is back', files_of(f'base{r}')[:3])
         if os.environ.get('VERBOSE'): print(r, *(f'{t[1]} {t[0]}' for t in trace), 'end %.1f s' % (time.time() - began), flush=True)
+    if far:
+        # The store takes the new file and is silent from then on. The answer must not say that nothing was deleted.
+        far.proxy.faults = False
+        for table, where, rest in (('half', 'gone = true', ROWS // 5 - ROWS // 15), ('none', 'id >= 0', 0)):
+            assert ask('POST', '/write?db=lost', '\n'.join(lines(table, 1, 0)[::5]))[0] == 204  # One hour, so one file.
+            assert ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
+            order = json.dumps({'database': 'lost', 'measurement': table, 'where': where, 'confirm': True})
+            far.proxy.last = lambda line: line.startswith(b'POST') and b'_rewrite_' in line and b'uploadId' in line
+            status, body = ask('POST', '/api/v1/delete', order, wait=120); assert far.proxy.is_cut
+            assert status == 503 and b'it is not known yet whether the rows of' in body and json.loads(body)['deleted_count'] == 0, (status, body)
+            far.proxy.mend(); end = time.time() + 60
+            while True:
+                status, body = ask('POST', '/api/v1/delete', order, wait=120)
+                if status == 200: break
+                assert status == 503 and time.time() < end, (status, body); time.sleep(0.2)
+            assert json.loads(body)['deleted_count'] == 0, body
+            n = count(table, 'lost'); assert n[0] == n[1] == rest and n[2] == 0, (table, n)
     # Neither the log nor a job that is left may bring anything back.
     live.kill(); live.wait(); start(); settle('the last start'); time.sleep(0.5); cycle(); settle('the end')
     for r in range(ROUNDS): assert not files_of(f'base{r}') and count('m', f'base{r}') == (0, 0, 0, 0), r
     left = [e.name for e in os.scandir(root + '/data/compaction') if e.is_dir()] if os.path.isdir(root + '/data/compaction') else []
     assert not left, left
     live.terminate(); assert live.wait(40) == 0
-    assert ROUNDS < 8 or (stats['open_jobs'] and stats['in_the_middle'] and stats['confirmed_before_the_kill']), ('the kills missed', stats)
+    # A delete in the store takes too long to be over before the kill.
+    assert ROUNDS < 8 or (stats['open_jobs'] and stats['in_the_middle'] and (far or stats['confirmed_before_the_kill'])), ('the kills missed', stats)
+    if far: print('the proxy lost %d answers, %d of them to writes, and %d requests' % (far.proxy.lost, far.proxy.lost_writes, far.proxy.dropped)); assert far.proxy.lost_writes
     print('ok rounds=%d seed=%d kept=%d %s' % (ROUNDS, SEED, sum(keep.values()), stats))
 except BaseException:
     print('FAILED seed=%d, files in %s, confirmed %s' % (SEED, root, confirmed), *trace, sep='\n  ', file=sys.stderr); raise
