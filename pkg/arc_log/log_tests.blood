@@ -1,0 +1,116 @@
+namespace arc_log
+
+// Expected lines come from Go Arc 047188b2, less `caller`.
+
+const AT: i64 = 1_700_000_000_000_000_000
+
+/// The wall clock stands at `AT`, in a zone `east` seconds from UTC.
+layer At(east: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: AT } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { east }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+shareable service Written { fn text() -> str; }
+
+/// Keeps what goes to standard output, or refuses it when `broken`.
+layer Out(broken: bool): std.sys.Stdio, Written {
+    let seen: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    defer drop_seen(move seen)
+
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        if broken { fail std.sys.io(.BrokenPipe, "<stdout>") }
+        std.sync.Mutex.with(seen, |mut s: str| -> () { s.push(std.text.from_utf8_lossy(bytes)) })
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+    fn text() -> str { std.sync.Mutex.with(seen, |mut s: str| -> str { s.clone() }) }
+}
+
+priv fn drop_seen(move seen: std.sync.Mutex<str>) { let _ = seen.into_inner() }
+
+fn text(b: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(b.view_of()) }
+
+test "JSON lines equal Go Arc's" {
+    let line = json_line(gocompat.rfc3339(AT), .Info, "wal", "started \"x\"", [
+        .Str("path", "/a b\"\\<&>\u{7f}\u{1}\té\u{2028}"), .Int("n", -5), .Uint("u", 7),
+        .Float("f", 0.5), .Float("g", 1.0e21), .Float("h", 3.0), .Bool("ok", true),
+    ])
+    assert text(line) == "{\"level\":\"info\",\"component\":\"wal\",\"path\":\"/a b\\\"\\\\<&>\\u007f\\u0001\\té\u{2028}\",\"n\":-5,\"u\":7,\"f\":0.5,\"g\":1e+21,\"h\":3,\"ok\":true,\"time\":\"2023-11-14T22:13:20Z\",\"message\":\"started \\\"x\\\"\"}\n"
+    assert text(json_line(gocompat.rfc3339(AT), .Debug, "", "", [.Str("e", "")])) == "{\"level\":\"debug\",\"e\":\"\",\"time\":\"2023-11-14T22:13:20Z\"}\n"
+}
+
+test "console lines equal Go Arc's" {
+    let e = "\u{1b}"
+    let line = console_line(gocompat.rfc3339(AT), .Error, "wal", "failed", [.Str("a", "x y"), .Str("error", "bad 'v' and \"w\" x\nLINE 1: SELECT")])
+    assert text(line) == "$e[90m2023-11-14T22:13:20Z$e[0m $e[31mERR$e[0m $e[1mfailed$e[0m $e[36merror=$e[0m$e[31m$e[1m\"bad '...' and \\\"...\\\" x\"$e[0m$e[0m $e[36ma=$e[0m\"x y\" $e[36mcomponent=$e[0mwal\n"
+}
+
+test "error text loses quoted values and later lines" {
+    assert mask_error("Could not convert string 'secret' to INT64\nLINE 1: SELECT 'secret'") == "Could not convert string '...' to INT64"
+    assert mask_error("open 'half") == "open '...'"
+    assert mask_error("open 'é\nx' y") == "open '...'"
+    assert mask_error("plain é") == "plain é"
+    assert text(json_line(gocompat.rfc3339(AT), .Error, "", "m", [.Str("error", "a \"b\"")])).contains("\"error\":\"a \\\"...\\\"\"")
+}
+
+test "settings" {
+    assert Format.from_setting("Console") == .Console
+    assert Format.from_setting("text") == .Json
+    assert min_level("WARNING") == .Some(.Warn)
+    assert min_level("verbose") == .Some(.Info)
+    assert min_level("panic") is .None
+}
+
+test "only the chosen levels are kept, newest first" {
+    provide { At(0), Out(false), Lines(.Some(.Warn), .Json) } {
+        assert logs_answer("", "", "") == r#"{"count":0,"level_filter":"","limit":100,"logs":null,"since_minutes":60,"timestamp":"2023-11-14T22:13:20Z"}"#
+        std.Log.log(.Info, "wal", "hidden")
+        std.Log.log(.Warn, "wal", "first")
+        std.Log.log(.Error, "", "second")
+        assert logs_answer("5", "", "9999") == r#"{"count":2,"level_filter":"","limit":5,"logs":[{"timestamp":"2023-11-14T22:13:20Z","level":"ERROR","message":"second"},{"timestamp":"2023-11-14T22:13:20Z","level":"WARN","component":"wal","message":"first"}],"since_minutes":60,"timestamp":"2023-11-14T22:13:20Z"}"#
+        assert logs_answer("1", "warn", "").contains("\"count\":1,")
+        assert logs_answer("", "Error", "").contains("\"count\":1,\"level_filter\":\"Error\"")
+        assert logs_answer("", "warning", "").contains("\"logs\":null")
+        assert Written.text().split("\n").len() == 3
+        assert Recent.newest(10, Filter { from_ns: AT + 1, level: "" }).is_empty()
+    }
+}
+
+test "fatal silences everything" {
+    provide { At(0), Out(false), Lines(min_level("fatal"), .Json) } {
+        std.Log.log(.Error, "", "hidden")
+        assert Written.text() == ""
+        assert Recent.newest(10, Filter { from_ns: 0, level: "" }).is_empty()
+    }
+}
+
+test "the oldest entry makes room" {
+    let kept: std.sync.Mutex<std.VecDeque<Entry>> = std.sync.Mutex.new(std.VecDeque.new<Entry>())
+    defer drop_kept(move kept)
+    for i in 0..KEPT + 1 { keep(kept, Entry { wall_ns: i.to_i64(), level: .Info, component: "", message: "" }) }
+    let all = select(kept, KEPT + 5, Filter { from_ns: 0, level: "" })
+    assert all.len() == KEPT
+    assert all[KEPT - 1].wall_ns == 1
+}
+
+test "numbers in the query" {
+    assert number("+5", 10) == .Some(5)
+    for bad in ["", "0", "-1", "11", "x", "5.0", " 5", "++5", "99999999999999999999"] { assert number(bad, 10) is .None }
+}
+
+test "times are local, as in Go Arc" {
+    for (east, want) in [(0i64, "2023-11-14T22:13:20Z"), (-21_600, "2023-11-14T16:13:20-06:00"), (19_800, "2023-11-15T03:43:20+05:30")] {
+        provide { At(east) } { assert local_time(AT) == want }
+    }
+}
+
+test "a broken pipe does not stop the program" {
+    provide { At(0), Out(true), Lines(.Some(.Info), .Json) } {
+        std.Log.log(.Info, "", "kept")
+        assert Recent.newest(10, Filter { from_ns: 0, level: "" }).len() == 1
+    }
+}
