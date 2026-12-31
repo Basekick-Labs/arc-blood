@@ -12,7 +12,7 @@ fn new_slot(fd: i32, gen: u32, now: u64, o: Options) -> Slot {
         fd, gen, stage: .Head, conn: http.Conn.open(http_config(o, o.max_body), now), max_body: o.max_body, req: .None, body: std.bytes.Bytes.new(), head: .None,
         head_end: 0, keep: true, http10: false, head_only: false, unread: false, watch: false, held: std.sys.Interest.empty(),
         tx: std.bytes.Bytes.new(), sent: 0, next: std.bytes.Bytes.new(), opened_ms: now, answered: false, quiet: true, until_ms: after(now, o.read_ms), write_until_ms: NEVER,
-        auth_from_ms: 0, pending: .None, mute: false, over: false, due: false, ended: false,
+        auth_from_ms: 0, pending: .None, mute: false, over: false, notes: [], due: false, ended: false,
     }
 }
 
@@ -43,12 +43,22 @@ fn queue(mut s: Slot, move r: Response, t: Turn, o: Options, bare: bool) {
 }
 
 /// Answers a request that cannot be read any further, and closes.
-fn refuse(mut s: Slot, status: u16, t: Turn, o: Options) {
+fn refuse(mut s: Slot, status: u16, t: Turn, o: Options) { refuse_with(mut s, refusal(status), t, o) }
+
+priv fn refuse_with(mut s: Slot, move r: Response, t: Turn, o: Options) {
+    if !r.fault.is_empty() { note(mut s, r, .None) }
     forget_request(mut s)
     s.body = std.bytes.Bytes.new()
     s.keep = false
     s.unread = true
-    queue(mut s, refusal(status), t, o, true)
+    queue(mut s, r, t, o, true)
+}
+
+/// Keeps an answer of the loop for the log. A request that could not be read counts as `GET /`, as in Go Arc.
+priv fn note(mut s: Slot, r: Response, unread: Option<Unread>) {
+    if !worth_a_line(r) { return }
+    let (method, path) = if s.req is .Some(req) { (http.method_name(req.method), req.raw_path()) } else { ("GET", "/") }
+    s.notes.push(Report { status: r.status, method, path, fault: r.fault.clone(), took_ns: 0, size: r.body.len(), unread })
 }
 
 /// Lets go of a request that no worker will get.
@@ -109,15 +119,28 @@ fn drive(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: Options) 
             .Auth => if !collect(mut s, t, o) { return true } else if s.req is .Some(_) { start_body(mut s, id, shop, t, o) }
             .Working => if !collect(mut s, t, o) { return true }
             // After the end of input, what has arrived is still served, but nothing can follow it.
-            .Head => if !read_head(mut s, id, shop, routes, t, o) { return !s.ended }
+            .Head => if !read_head(mut s, id, shop, routes, t, o) {
+                if !s.ended { return true }
+                // Empty lines alone are no request.
+                if only_breaks(s.conn.rx.view_range(s.conn.at, s.conn.rx.len())) { return false }
+                refuse(mut s, 400, t, o)
+            }
             .Body => match s.conn.take_body_chunk(http_config(o, s.max_body), mut s.body, t.now) {
-                .NeedMore => return !s.ended
+                .NeedMore => {
+                    if !s.ended { return true }
+                    refuse_with(mut s, fault(400, "unexpected EOF"), t, o)
+                }
                 .Data { complete, .. } => if complete { dispatch(mut s, id, shop, routes, t, o) }
                 .Complete => dispatch(mut s, id, shop, routes, t, o)
                 .Refused { status } => refuse(mut s, status, t, o)
             }
         }
     }
+    true
+}
+
+priv fn only_breaks(bytes: [u8]) -> bool {
+    for b in bytes { if b != 13 && b != 10 { return false } }
     true
 }
 
@@ -161,6 +184,10 @@ priv fn collect(mut s: Slot, t: Turn, o: Options) -> bool {
             if s.stage is .Auth { s.unread = true }
             queue(mut s, response, t, o, false)
         }
+        .Unread { req, response } => {
+            put_request(mut s, move req)
+            refuse_unread(mut s, response, t, o)
+        }
         .Streamed => {}
     }
     true
@@ -168,16 +195,29 @@ priv fn collect(mut s: Slot, t: Turn, o: Options) -> bool {
 
 /// Holds the body of a request without a valid token to its own limit. False when it is refused.
 priv fn unknown_caller(mut s: Slot, t: Turn, o: Options) -> bool {
-    let limit = o.max_unknown_body
-    if limit == 0 || limit >= o.max_body { return true }
-    if s.head is .Some(head) && !head.chunked && head.content_length > limit {
-        if std.mem.take(mut s.req) is .Some(req) { req.release() }
-        s.unread = true
-        queue(mut s, no_token(), t, o, false)
+    if o.max_unknown_body == 0 || o.max_unknown_body >= o.max_body { return true }
+    if s.too_long(o) {
+        refuse_unread(mut s, no_token(), t, o)
         return false
     }
-    s.max_body = limit
+    s.max_body = o.max_unknown_body
     true
+}
+
+/// Whether the body is longer than a caller without a valid token may send.
+priv fn Slot.too_long(s: Slot, o: Options) -> bool {
+    let limit = o.max_unknown_body
+    if limit == 0 || limit >= o.max_body { return false }
+    if s.head is .Some(head) { !head.chunked && head.content_length > limit } else { false }
+}
+
+/// Answers a request whose body is too long to be read without a valid token.
+priv fn refuse_unread(mut s: Slot, move r: Response, t: Turn, o: Options) {
+    let length: u64 = if s.head is .Some(head) { head.content_length } else { 0 }
+    note(mut s, r, .Some(Unread { length, limit: o.max_unknown_body }))
+    forget_request(mut s)
+    s.unread = true
+    queue(mut s, move r, t, o, false)
 }
 
 /// Queues one piece of a stream. Everything before it has been written.
@@ -250,6 +290,11 @@ priv fn read_head(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: 
                 refuse(mut s, 400, t, o)
                 return true
             }
+            // Before the token, as in Go Arc: no token allows this.
+            if !head.chunked && head.content_length > o.max_body {
+                refuse(mut s, 413, t, o)
+                return true
+            }
             let long = o.max_unknown_body > 0 && head.content_length > o.max_unknown_body
             let waiting = head.chunked || long || head.content_length > s.conn.rx.len() - from - end
             s.max_body = o.max_body
@@ -259,7 +304,7 @@ priv fn read_head(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: 
                 // The token is checked before a body that is still on its way or over the limit without one.
                 s.stage = .Auth
                 s.auth_from_ms = t.now
-                hand_out(mut s, id, shop, t, true)
+                hand_out(mut s, id, shop, t, true, s.too_long(o))
             }
         }
     }
@@ -290,16 +335,18 @@ priv fn dispatch(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: O
     if routes.is_inline(req.method, req.raw_path()) {
         req.stopping = t.stopping
         let r = respond(routes, mut req)
-        req.release()
+        put_request(mut s, move req)
+        note(mut s, r, .None)
+        forget_request(mut s)
         queue(mut s, r, t, o, false)
         return
     }
     put_request(mut s, move req)
     s.stage = .Working
-    hand_out(mut s, id, shop, t, false)
+    hand_out(mut s, id, shop, t, false, false)
 }
 
-priv fn hand_out(mut s: Slot, id: u64, shop: Shop, t: Turn, head_only: bool) {
+priv fn hand_out(mut s: Slot, id: u64, shop: Shop, t: Turn, head_only: bool, too_long: bool) {
     let .Some(req) = std.mem.take(mut s.req) else { return }
     let done = std.sync.Channel.new<Done>(1)
     let out = done.sink()
@@ -312,7 +359,7 @@ priv fn hand_out(mut s: Slot, id: u64, shop: Shop, t: Turn, head_only: bool) {
     if std.mem.replace(mut s.pending, .Some(Pending { done: move done, parts: move parts, cancel: move cancel })) is .Some(old) { drop_pending(move old, .None) }
     // Bytes that are already here belong to the next request: the client is still there.
     s.watch = !head_only && !s.conn.owed()
-    shop.hand_out(Job { conn: id, head_only, req: move req, out: move out })
+    shop.hand_out(Job { conn: id, head_only, too_long, req: move req, out: move out })
 }
 
 fn wants(s: Slot) -> std.sys.Interest {
