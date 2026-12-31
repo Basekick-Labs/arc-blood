@@ -1,0 +1,228 @@
+namespace license
+
+/// A host whose clock can be set, and on which time passes.
+priv layer Host(wall: std.sync.Shared<std.sync.Atomic<i64>>, mono: std.sync.Shared<std.sync.Atomic<i64>>): std.sys.Clock {
+    fn now() -> u64 { mono.with(|a| -> u64 { a.load(.SeqCst).to_u64() }) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: wall.with(|a| -> i64 { a.load(.SeqCst) }) } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv layer Lines(out: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "$target ${if level == .Info { "Info" } else if level == .Warn { "Warn" } else { "other" }} ${msg[0..std.num.min(msg.len(), 32)]}"
+        for f in fields { if f is .Int(name, n) { line.push(" $name=$n") } else if f is .Str(name, v) { line.push(" $name=$v") } }
+        std.sync.Shared.with(out, |m| { std.sync.Mutex.with(m, |mut v: Vec<str>| { v.push(line.clone()) }) })
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move _open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move _open) }
+}
+
+priv const S: i64 = 1_000_000_000
+
+priv fn set(a: std.sync.Shared<std.sync.Atomic<i64>>, v: i64) { a.with({ x => x.store(v, .SeqCst) }) }
+
+priv fn text_at(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "none" }
+
+test "a host clock that is set back gives no more time" {
+    let wall = std.sync.Shared.new_atomic<i64>(at("2027-05-01T00:00:00Z").ns)
+    let mono = std.sync.Shared.new_atomic<i64>(5 * S)
+    defer { wall.release_atomic(); mono.release_atomic() }
+    provide { std.sys.MemFs, Host(wall, mono) } {
+        assert read_mark("/c.json") is .None
+        provide { Time.Kept("/c.json", .None) } {
+            // No mark: the host's clock counts, and nothing is written.
+            set(wall, at("2020-01-01T00:00:00Z").ns)
+            assert Time.now() == at("2020-01-01T00:00:00Z")
+            Time.advance(std.time.Timestamp { ns: std.i64.MIN })
+            Time.save()?
+            assert text_at("/c.json") == "none"
+            // A signed time moves on with the time that passes, whatever the host's clock says.
+            Time.advance(at("2027-05-01T00:00:00Z"))
+            set(mono, 65 * S)
+            assert Time.now() == at("2027-05-01T00:01:00Z")
+            Time.advance(at("2027-05-01T00:00:59Z"))
+            assert Time.now() == at("2027-05-01T00:01:00Z")
+            set(wall, at("2027-05-02T00:00:00Z").ns)
+            assert Time.now() == at("2027-05-02T00:00:00Z")
+            // The wrong clock is not written, only the mark is.
+            Time.save()?
+            assert text_at("/c.json") == r#"{"high_water":"2027-05-01T00:01:00Z"}"#
+            set(mono, 124 * S)
+            Time.save()?
+            assert text_at("/c.json") == r#"{"high_water":"2027-05-01T00:01:00Z"}"#
+            set(mono, 125 * S + 500_000_000)
+            Time.save()?
+            assert text_at("/c.json") == r#"{"high_water":"2027-05-01T00:02:00.5Z"}"#
+        }
+        // The next start, with the monotonic clock of another boot.
+        set(mono, 1 * S)
+        set(wall, at("2026-01-01T00:00:00Z").ns)
+        let .Some(mark) = read_mark("/c.json") else { assert false; return }
+        assert mark.ahead() == at("2027-05-01T00:02:00Z").ns + 500_000_000 - at("2026-01-01T00:00:00Z").ns
+        let l = License { customer_id: "trial-1", tier: .Enterprise, features: ["rbac"], expires_at: at("2027-04-01T00:00:00Z") }
+        provide { Time.Kept("/c.json", .Some(mark)) } { provide { Licensed(l) } {
+            // The saved time counts for when the next write is due.
+            Time.save()?
+            assert text_at("/c.json") == r#"{"high_water":"2027-05-01T00:02:00.5Z"}"#
+            set(mono, 11 * S)
+            assert Time.now() == std.time.Timestamp { ns: at("2027-05-01T00:02:10Z").ns + 500_000_000 } && !Gate.allows(.Rbac)
+        } }
+        provide { Time.Host } { provide { Licensed(l) } { assert Gate.allows(.Rbac) } }
+    }
+}
+
+test "a mark that cannot be read counts as none" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for text in ["", "x", "[]", "{}", "null", r#"{"high_water":null}"#, r#"{"high_water":5}"#, r#"{"high_water":"soon"}"#, r#"{"high_water":"0001-01-01T00:00:00Z"}"#] {
+            std.sys.Fs.write("/c.json", std.bytes.of_str(text))?
+            assert read_mark("/c.json") is .None
+        }
+        std.sys.Fs.write("/c.json", std.bytes.of_str(r#"{"high_water":"2027-05-01T02:00:00+02:00"}"#))?
+        assert read_mark("/c.json") == .Some(Mark { at: at("2027-05-01T00:00:00Z"), since: 0 })
+    }
+}
+
+test "what is logged along the grace schedule" {
+    let wall = std.sync.Shared.new_atomic<i64>(0)
+    let mono = std.sync.Shared.new_atomic<i64>(0)
+    let out: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer { wall.release_atomic(); mono.release_atomic(); out.release_mutex() }
+    let l = License { customer_id: "acme", tier: .Enterprise, features: [], expires_at: at("2027-03-10T15:30:00Z") }
+    let seen = Seen { phase: .None, logged_at: 0, save_failed: false }
+    provide { Host(wall, mono), Lines(out) } { provide { Time.Host } {
+        for (time, seconds) in [
+            ("2027-03-01T00:00:00Z", 0i64), ("2027-03-09T00:00:00Z", 30), ("2027-03-10T15:30:00Z", 60), ("2027-03-13T00:00:00Z", 9000), ("2027-03-14T00:00:00Z", 9030),
+            ("2027-03-14T00:59:59Z", 12_629), ("2027-03-14T01:00:00Z", 12_630), ("2027-03-14T01:00:30Z", 12_660), ("2027-03-17T00:00:00Z", 20_000), ("2027-03-18T00:00:00Z", 90_000), ("2027-03-25T00:00:00Z", 99_000), ("2027-04-25T00:00:00Z", 199_000),
+        ] {
+            set(wall, at(time).ns)
+            set(mono, seconds * S)
+            seen.look(l, "lic")
+        }
+    } }
+    let grace = "lic Warn License expired and is in its gr phase=grace_period expires_at=2027-03-10T15:30:00Z grace_day"
+    let ends = "writes_stop_at=2027-03-17T00:00:00Z cutoff=2027-03-25T00:00:00Z"
+    let lines = std.sync.Shared.with(out, |m| -> Vec<str> { std.sync.Mutex.with(m, |mut v: Vec<str>| -> Vec<str> { v.clone() }) })
+    assert lines == [
+        "lic Info License active expires_at=2027-03-10T15:30:00Z",
+        "$grace=0 $ends",
+        "$grace=4 $ends",
+        "$grace=4 $ends",
+        "lic Warn License expired: grace days 7-14 phase=writes_stopped expires_at=2027-03-10T15:30:00Z grace_day=7 cutoff=2027-03-25T00:00:00Z",
+        "lic Warn License expired past its grace p phase=expired expires_at=2027-03-10T15:30:00Z",
+    ]
+}
+
+/// Counts the calls of `save`, which all fail.
+priv layer NoRoom(saves: std.sync.Shared<std.sync.Atomic<i64>>): Time {
+    fn now() -> std.time.Timestamp { at("2027-01-01T00:00:00Z") }
+    fn advance(_t: std.time.Timestamp) {}
+    fn save() fails { std.sys.IoError } {
+        saves.with({ a => { let _ = a.fetch_add(1, .SeqCst) } })
+        provide { std.sys.MemFs } { let _ = std.sys.Fs.read("/none")? }
+    }
+}
+
+test "a mark that cannot be written is reported once, and tried again" {
+    let saves = std.sync.Shared.new_atomic<i64>(0)
+    let out: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer { saves.release_atomic(); out.release_mutex() }
+    let l = License { customer_id: "acme", tier: .Enterprise, features: [], expires_at: at("2027-03-10T15:30:00Z") }
+    let seen = Seen { phase: .None, logged_at: 0, save_failed: false }
+    provide { std.sys.Clock.Fixed, NoRoom(saves), Lines(out) } { for _ in 0..3 { seen.look(l, "lic") } }
+    assert saves.with(|a| -> i64 { a.load(.SeqCst) }) == 3
+    let lines = std.sync.Shared.with(out, |m| -> Vec<str> { std.sync.Mutex.with(m, |mut v: Vec<str>| -> Vec<str> { v.clone() }) })
+    assert lines.len() == 2 && lines[0].starts_with("lic Warn Could not save the license clock") && lines[1].starts_with("lic Info License active")
+}
+
+test "a save that failed is not taken for one that was done" {
+    let wall = std.sync.Shared.new_atomic<i64>(0)
+    let mono = std.sync.Shared.new_atomic<i64>(0)
+    defer { wall.release_atomic(); mono.release_atomic() }
+    provide { std.sys.MemFs, Host(wall, mono) } {
+        // A folder stands where the file belongs.
+        std.sys.Fs.create_dir("/c.json")?
+        provide { Time.Kept("/c.json", .None) } {
+            Time.advance(at("2027-01-01T00:00:00Z"))
+            assert (try Time.save()) is .Err(_)
+            std.sys.Fs.remove_tree("/c.json")?
+            Time.save()?
+            assert text_at("/c.json") == r#"{"high_water":"2027-01-01T00:00:00Z"}"#
+        }
+    }
+}
+
+/// Holds back the first write until `go` is closed.
+priv layer SlowDisk(first: std.sync.Shared<std.sync.Atomic<bool>>, begun: std.sync.Channel<()>, go: std.sync.Channel<()>): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        if first.with(|a| -> bool { a.swap(false, .SeqCst) }) {
+            begun.close()
+            let _ = go.recv_timeout(30_000_000_000)
+        }
+        std.sys.Fs.write(path, bytes)?
+    }
+    ..
+}
+
+test "two saves at once never put the mark back" {
+    let first = std.sync.Shared.new_atomic<bool>(true)
+    let begun: std.sync.Channel<()> = std.sync.Channel.new(1)
+    let go: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer { first.release_atomic(); begun.release(); go.release() }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } { provide { SlowDisk(first, begun, go) } { provide { Time.Kept("/c.json", .None) } {
+        Time.advance(at("2027-01-01T00:00:00Z"))
+        scope {
+            let slow = fork { (try Time.save()) is .Ok(_) }
+            let _ = begun.recv_timeout(30_000_000_000)
+            Time.advance(at("2028-01-01T00:00:00Z"))
+            let second = (try Time.save()) is .Ok(_)
+            let during = text_at("/c.json")
+            go.close()
+            assert (second, during, slow.join_ok()) == (true, "none", true)
+        }
+        assert text_at("/c.json") == r#"{"high_water":"2027-01-01T00:00:00Z"}"#
+        Time.save()?
+        assert text_at("/c.json") == r#"{"high_water":"2028-01-01T00:00:00Z"}"#
+    } } }
+}
+
+test "a mark at the end of time stays there" {
+    let wall = std.sync.Shared.new_atomic<i64>(0)
+    let mono = std.sync.Shared.new_atomic<i64>(0)
+    defer { wall.release_atomic(); mono.release_atomic() }
+    provide { std.sys.MemFs, Host(wall, mono) } {
+        std.sys.Fs.write("/c.json", std.bytes.of_str(r#"{"high_water":"9999-01-01T00:00:00Z"}"#))?
+        provide { Time.Kept("/c.json", read_mark("/c.json")) } {
+            set(mono, 100 * S)
+            assert Time.now().ns == std.i64.MAX
+            Time.save()?
+        }
+    }
+}
+
+test "the task looks again and stops when it is told to" {
+    let saves = std.sync.Shared.new_atomic<i64>(0)
+    defer saves.release_atomic()
+    let l = License { customer_id: "trial-1", tier: .Enterprise, features: [], expires_at: at("2026-03-10T15:30:00Z") }
+    provide { std.sys.Clock.Live, std.Log.Null, std.tasks.PoolTasks, NoRoom(saves) } {
+        for every: u64 in [1_000_000u64, 30_000_000_000] {
+            saves.with({ a => a.store(0, .SeqCst) })
+            let wanted = if every > 1_000_000 { 1i64 } else { 3i64 }
+            let source = std.tasks.CancelSource.new()
+            defer source.close()
+            let stop = source.token()
+            scope {
+                let task = fork { follow(l, "lic", stop, every) }
+                for _ in 0..5000 {
+                    if saves.with(|a| -> i64 { a.load(.SeqCst) }) >= wanted { break }
+                    let _ = stop.wait_timeout(1_000_000)
+                }
+                let begin = std.sys.Clock.now()
+                source.cancel()
+                task.join_ok()
+                assert saves.with(|a| -> i64 { a.load(.SeqCst) }) >= wanted && std.sys.Clock.now() - begin < 10_000_000_000
+            }
+        }
+    }
+}

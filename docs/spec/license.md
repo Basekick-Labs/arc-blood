@@ -31,7 +31,7 @@ A trial (`customer_id` starting `trial-`) ends at its signed expiry. A paid lice
 ## Interface
 
 `service license.Gate`: `allows(feature)`, `writes_stopped()`, `phase()`. Layers: `Unlicensed` (every gate closed) and
-`Licensed(license)`, which tests use with `std.sys.Clock.Fixed` or `Test`. The app provides `Unlicensed` until verification lands.
+`Licensed(license)`, which tests use with `Time.Host` and `std.sys.Clock.Fixed` or `Test`. The app provides `Unlicensed` until verification lands.
 
 A route behind a gate checks authentication first, then the license. The refusal text belongs to the route's unit.
 
@@ -55,11 +55,22 @@ built in. Only then is the JSON read. Names may have any capitals, and the last 
 Compared with Go's loader: 182 files signed with a key made for the test, damaged ones included. The same ones of these load, with the same values and
 the same phase on three days. The review compared 341 more.
 
+## The license clock and the watcher (`clock.go`, `watcher.go`)
+
+- The gates use the host's clock, but never a time before a mark in `license_clock.json`, beside the auth database: `{"high_water":"<UTC time>"}`.
+  Setting the host's clock back gives an expired license no more time. Deleting the file resets the mark.
+- Only times that the host did not make raise the mark: the signed issue time of a license, later the `Date` of the license server. It moves on by the
+  time that passes while the server runs, and is saved when it moved by a minute. A file that is missing or cannot be read is no mark.
+- The watcher looks every 30 s. It logs each new phase, repeats the warning every hour on grace days 4 to 6, and saves the mark. It says once that the
+  mark cannot be saved. With a saved mark more than five minutes ahead of the host's clock, the start logs a warning (`main.go:338`; not wired yet).
+- `license.Time` is the clock and `license.watch(license, component, stop)` the task. `Licensed` asks `Time`; tests provide `Time.Host`.
+- **Difference:** the file is also flushed to the disk before it replaces the old one, and keeps the permissions of the old one. A mark is read by the
+  same rules for times as a license, above, so the same odd forms differ. `expires_at` in the log is in UTC; Go keeps the offset that was signed.
+
 ## Still to port
 
-1. The fingerprint, and the start of the server with `license.file_path` (which wins over `license.key`). Nothing calls `load_offline` yet.
-2. The license clock (`clock.go`): a high-water mark in `license_clock.json` beside the auth database, which catches a host clock set back
-   (deleting the file resets it, as in Go). Until then `Licensed` trusts the host clock; nothing builds a `Licensed` layer in the server yet.
-3. Activation, periodic validation and the cache. Tests use a fake server and keys made for the test. No license, key or response is committed.
-4. The watcher (`watcher.go`): phase change logs, the hourly warning, and the callback that pauses MQTT.
-5. `max_cores`, which limits CPU use, DuckDB and the workers (`main.go:146-240`), and the license fields of `/health` and cluster status.
+1. The fingerprint, and the start of the server with `license.file_path` (which wins over `license.key`): `read_mark`, `load_offline`, then
+   `Time.advance(signed.issued_at)`, without which there is never a mark, then `watch`. Nothing calls them yet.
+2. Activation, periodic validation and the cache. `watch` follows one license; with a renewed one, end the old task before the next one starts. Tests use a fake server and keys made for the test. No license, key or response is committed.
+3. The callback of the watcher that pauses MQTT.
+4. `max_cores`, which limits CPU use, DuckDB and the workers (`main.go:146-240`), and the license fields of `/health` and cluster status.
