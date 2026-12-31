@@ -169,6 +169,26 @@ A store call that was given up and still puts its file in place after the replay
 - A stored column without a name is left out, and the mark with it. **[diff]**
 - A data file has no `ARROW:schema` when its footer would pass the Parquet reader's 128 MB with it; only tens of thousands of columns with long names come near. **[diff]**
 
+## 5a. Columns stored as DATE, TIMESTAMP or DECIMAL
+
+Go makes such columns with `types=native` imports and with `ingest.decimal_columns`. No write has these types, and one file with another type beside them changes the column for every row, or makes every query of it fail. **[run]** with a directory that Go wrote.
+
+| Stored type | A write gives | Answer |
+|---|---|---|
+| TIMESTAMP, with or without a zone | an integer: microseconds since 1970 | stored with the column's type |
+| DATE | an integer that is midnight UTC in microseconds | stored as DATE |
+| DATE | another integer | 400 `column type change refused: ...` |
+| either | a value of another kind | 400, the same start |
+| DECIMAL | any value | 400 **[diff]**: this port cannot store decimals yet |
+| any | no value | NULL. A column without any value in a flush is left out of the file when it is DECIMAL |
+
+- A request with such a value is refused as a whole, and nothing of it is written or logged, as in Go. It holds for every way in, because the buffer checks each batch.
+- **The type** comes from the `_schema/` file, also with `query.stable_schema` off. When there is none, when it is damaged, not marked complete or without a column that gets a value, or when it says BOOLEAN for a column that gets another kind of value, which is also its mark for files that disagree, up to 10 of the newest data files are asked, newest hour first; the first that has the column with one of these types decides. **[diff]**
+- **When that cannot be read**, writes to the measurement get 503 with `Retry-After: 5`, and it is read again after 5 s. Other measurements are not affected, but a request that has both is refused as a whole. **[diff]**
+- A data file whose footer is damaged is passed over with a warning.
+- **A replay** cannot ask anyone to send the row again. A value that a DATE or TIMESTAMP column cannot take becomes NULL, and an integer that is no midnight loses its time of day; an error in the log names the column and the number of values. An entry with a DECIMAL value is not stored: it stays in its log file, which is set aside after three attempts, and an error names the column and says what to do with the file. The other entries of the file are stored once, over any number of starts, and newer files are not held up. **[run]** Renaming the file back stores those again, so storing decimals needs a way to replay only what is missing. **[diff]**
+- **Not covered**: a DECIMAL column that already has files of another type where only older files, behind the 10, have the DECIMAL; a complete `_schema/` file that lacks a column whose files are all behind those 10; and a measurement without a `_schema/` file whose data is all in the cold tier.
+
 ## 6. Configuration (C:2937-2984)
 
 | Key `ingest.` | Default | Slice |
@@ -240,7 +260,7 @@ A store call that was given up and still puts its file in place after the replay
 
 ## 11. Between units
 
-Exports: `Batch { time, columns }` and `Column { name, tag, values, valid }` (section 3; `values` is `parquet.Column.Values`, so a format that fills one depends on `parquet`); `Points`, for formats that make points (section 3), and `Drop.other`, for a reason in their own words; the service `Buffer` (its calls for memory and imports are below): `write(db, measurement, batch)`, failing with `Closing`, `Churn`, `Sealed` (all 503) or `Content` (400), `enter` and `leave` around each request that writes, `seal` and `unseal`, `flush_all(scope, budget)`, `close(budget)`, `stats()`; `run_background()`, which runs its workers; the answer texts, the measurement check and the body decoding of section 1.
+Exports: `Batch { time, columns }` and `Column { name, tag, values, valid }` (section 3; `values` is `parquet.Column.Values`, so a format that fills one depends on `parquet`); `Points`, for formats that make points (section 3), and `Drop.other`, for a reason in their own words; the service `Buffer` (its calls for memory and imports are below): `write(db, measurement, batch)`, failing with `Closing`, `Churn`, `Sealed`, `TypesUnknown` (all 503) or `Content` (400), `enter` and `leave` around each request that writes, `seal` and `unseal`, `flush_all(scope, budget)`, `close(budget)`, `stats()`; `run_background()`, which runs its workers; the answer texts, the measurement check and the body decoding of section 1.
 
 Needs:
 - storage: `write(.Hot, key, bytes)`, visible when it returns, never half written, and `admit_names`; both through the service `FlushStore`.
@@ -248,8 +268,8 @@ Needs:
 - core: the `ingest.*`, `server.max_payload_size` and `wal.*` keys.
 - `pkg/gocompat` (MessagePack unit): JSON with Go's escapes and key order, quoting, name checks, decompression.
 - query: `file_published(db, measurement, hour)`, called when a file is stored, or may have been, and before `_schema/` changes, and `schema_changed(db, measurement)` after it did. In return query gets `resolve`, `is_complete` and `fields` for the `_schema/` file.
-- WAL: see section 4a. `Buffer.Live` needs a `wal.Wal`; whoever provides a real one also sets `BufferOptions.log`, which is false otherwise. `write_replayed(db, measurement, batch, token)` takes rows back, and `batch_fault(db, measurement, batch)` says what a write would refuse. `wal.Flusher.ToStorage` is what recovery needs: flush everything, and whether a file is there with its whole size. The file is also made durable first, because the crash can have come before its name was: otherwise a power loss could take the file after the log has dropped the rows. When storage does not answer three times, or cannot make the file durable, its rows are replayed and may be there twice. Not here yet: a column that only such a file has is missing from the field schema until the next flush with that column.
-- Not written yet for `_schema/`: making it for a measurement that has files but none, rebuilding it, and keeping stored DATE and zone-free TIMESTAMP columns, which only native imports make.
+- WAL: see section 4a. `Buffer.Live` needs a `wal.Wal`; whoever provides a real one also sets `BufferOptions.log`, which is false otherwise. `write_replayed(db, measurement, batch, token)` takes rows back, and `batch_fault(db, measurement, batch, replay)` says what a write or a replay would refuse. `wal.Flusher.ToStorage` is what recovery needs: flush everything, and whether a file is there with its whole size. The file is also made durable first, because the crash can have come before its name was: otherwise a power loss could take the file after the log has dropped the rows. When storage does not answer three times, or cannot make the file durable, its rows are replayed and may be there twice. Not here yet: a column that only such a file has is missing from the field schema until the next flush with that column.
+- Not written yet for `_schema/`: making it for a measurement that has files but none, and rebuilding it.
 - metrics: `count_write(format, written, bytes)` after `write_entries`, with `LINE_PROTOCOL_METRICS` or `MESSAGE_PACK_METRICS`. A request with its bytes counts when the answer is 204 or a row of it was buffered and the others were refused for good; of one that stopped part-way only the records count, and it is an error. A refusal that the client can act on is no error. `publish_metrics()` copies the state of the buffer into the `arc_buffer_*` metrics, `arc_ingest_flush_deferred_total` and `arc_ingest_buffer_full_rejections_total`; the app calls it every 250 ms. `arc_buffer_records_dropped_total` counts rows of failed flushes that the WAL does not have, without those that the flush did store, unlike what its help text says. `buffer_errors_total` in the JSON form is the number of failed flushes. `arc_buffer_memory_limit_bytes` and `arc_buffer_memory_pressure` stay 0: the port does not ask for the memory limit of the process yet. **[diff]**
 - memory: a request is refused with `Full`, before anything of it is kept, while the rows that wait to be stored reach `max_buffered_bytes`. They count 8 bytes for each time and number, 1 for a boolean, 24 for a string or binary value, and its length plus 32 for each string of more than 16 bytes and each binary value that is not empty, and 1 for each entry of a NULL mask, from the write until their flush has ended. The answer is 503 with `Retry-After: 5`; `X-Arc-Ingest-Refused: buffer_full`. That is about what they take in memory. Go counts 16 plus the length for a string, 24 plus the length for a binary value, and the body of some MessagePack writes, so the same setting takes effect at another level: earlier here with many short strings. **[diff]** A request that was let in is never refused for this part-way, so the limit can be exceeded by what runs at that moment. Rows from the WAL are always taken.
 - database delete: `Buffer.seal(database, budget) -> Seal` stops new rows for a database and stores those already taken; `Buffer.unseal(seal, gone)` ends that.
