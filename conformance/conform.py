@@ -11,7 +11,7 @@
 Python 3.11+, standard library only. Disk checks need a DuckDB 1.5.x CLI
 ($DUCKDB or --duckdb). See README.md for the case format.
 """
-import argparse, atexit, base64, concurrent.futures, contextlib, datetime, email.utils, gzip
+import argparse, atexit, base64, concurrent.futures, contextlib, datetime, email.utils, getpass, gzip
 import io, json, os, random, re, shutil, signal, socket, sqlite3, struct, subprocess, sys
 import tempfile, threading, time, tomllib, zlib
 from pathlib import Path
@@ -68,8 +68,7 @@ def _days_ago(v, raw, _, clock):
         return False
     with contextlib.suppress(ValueError):
         t = datetime.datetime.fromisoformat(v[:19] + "+00:00").timestamp()
-        days = round((time.time() - t) / 86400)
-        return days > 0 and clock.near(t + days * 86400)
+        return any((days := round((r - t) / 86400)) > 0 and clock.near(t + days * 86400) for r in clock.refs or [time.time()])
     return False
 
 
@@ -108,6 +107,7 @@ KINDS = {
     "seconds": _number(0, 60),
     "go_duration": _duration,
     "uptime": _number(1e-6, NOW_SLACK),
+    "boot_id": _rx(r"[0-9a-f]{16}"),
     "gc_time": lambda v, *a: v == "1970-01-01T00:00:00Z" or KINDS["now_s"](v, *a),        # the epoch: never
     "int": lambda v, raw, *_: bool(re.fullmatch(r"[1-9]\d*", raw)),         # 0 is never masked
     "int0": lambda v, raw, *_: bool(re.fullmatch(r"0|[1-9]\d*", raw)),      # for what a runtime may not have
@@ -131,6 +131,7 @@ DEFAULT_RULES = {
     "last_write_ok_at": "now_any", "created_at": "now_any", "updated_at": "now_any",
     "last_execution_time": "now_any", "execution_time": "now_any", "execution_duration_ms": "ms",
     "execution_id": "cq_id", "executed_at": "now_s", "execution_time_seconds": "seconds", "execution_duration_seconds": "seconds",
+    "boot_id": "boot_id", "started_at": "now_s", "finished_at": "now_s", "duration_seconds": "seconds",
     "token": "token", "new_token": "token",
 }
 TRAILER_RULES = {"arc-execution-time-ms": "ms"}
@@ -422,15 +423,30 @@ def _reap():
 
 # --------------------------------------------------------------------- disk
 
-FLUSH_STAMP = re.compile(r"_(\d{8}_\d{6})_\d{9}(?=[_.])")
+FLUSH_STAMP = re.compile(r"_(\d{8}_\d{6})_(\d{9}|\d{19})(?=[_.])")     # flushed, or compacted
+
+
+AGED = 2 * 86400
+
+
+def age_files(root):
+    """Move the times in data files' names back by two days, unless they are
+    older: compaction leaves young files alone. Only while no server runs."""
+    def sub(m):
+        t = datetime.datetime.strptime(m[1] + "+0000", "%Y%m%d_%H%M%S%z").timestamp()
+        if time.time() - t >= AGED:
+            return m[0]
+        return datetime.datetime.fromtimestamp(t - AGED, datetime.timezone.utc).strftime("_%Y%m%d_%H%M%S_") + m[2]
+    for p in sorted(Path(root).glob("[!_]*/**/*.parquet")):
+        p.rename(p.with_name(FLUSH_STAMP.sub(sub, p.name)))
 
 
 def mask_stamp(name, clock):
-    """The flush time in a data file's name, UTC, masked when it is about now."""
+    """The flush time in a data file's name, UTC, masked when it is about now, or was before `age`."""
     def sub(m):
         with contextlib.suppress(ValueError):
             t = datetime.datetime.strptime(m[1] + "+0000", "%Y%m%d_%H%M%S%z")
-            return "_<flush>" if clock.near(t.timestamp()) else m[0]
+            return ("_<flush>" if len(m[2]) == 9 else "_<compacted>") if clock.near(t.timestamp()) or clock.near(t.timestamp() + AGED) else m[0]
         return m[0]
     return FLUSH_STAMP.sub(sub, name)
 
@@ -489,9 +505,9 @@ def rig_problems(rig, wal=False):
     return out
 
 
-def database(path, tables):
+def database(path, tables, clock=None):
     """Definition and rows of SQLite tables."""
-    out = {}
+    out, clock = {}, clock or Clock()
     with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
         for t in tables:
             cols = db.execute(f"PRAGMA table_info({t})").fetchall()
@@ -504,7 +520,7 @@ def database(path, tables):
                 "indexes": sorted([i[2], [x[2] for x in db.execute(f"PRAGMA index_info({i[1]})")]]
                                   for i in db.execute(f"PRAGMA index_list({t})").fetchall()),
                 "autoincrement": bool(db.execute("SELECT 1 FROM sqlite_master WHERE name=? AND sql LIKE '%AUTOINCREMENT%'", (t,)).fetchone()),
-                "rows": [json.loads(normalise_json(r, SQL_RULES)) for r in rows]}
+                "rows": [json.loads(normalise_json(r, SQL_RULES, clock)) for r in rows]}
     return out
 
 
@@ -516,6 +532,13 @@ def parquet_sizes(rig):
             size, table = p.stat().st_size, p.relative_to(root).parts[:2]
             totals[table] = totals.get(table, 0) + size
     return set(totals.values())
+
+
+def readable(path, cli):
+    """Everything one Parquet file says, as text."""
+    f = Q(path)
+    return duck(cli, [f"SELECT to_json(list(t::VARCHAR)) FROM read_parquet({f}) t",
+                      f"SELECT to_json(list([decode(key), decode(value)])) FROM parquet_kv_metadata({f})"])
 
 
 def snapshot(root, cli, clock=None):
@@ -575,8 +598,8 @@ def snapshot(root, cli, clock=None):
 # -------------------------------------------------------------------- cases
 
 STEP_KEYS = {"req", "auth", "headers", "body", "json", "msgpack", "hex", "gzip", "as", "status", "capture",
-             "normalise", "sql", "db", "lp", "flush", "restart", "note", "wait", "upload"}
-CASE_KEYS = {"id", "status", "about", "env", "disk", "step", "cross", "db", "kill"}
+             "normalise", "sql", "db", "lp", "flush", "restart", "note", "wait", "upload", "age"}
+CASE_KEYS = {"id", "status", "about", "env", "disk", "step", "cross", "back", "live", "db", "kill"}
 
 
 def load_cases(patterns):
@@ -588,9 +611,11 @@ def load_cases(patterns):
             c["unit"] = doc["unit"]
             c["name"] = f"{c['unit']}/{c['id']}"
             c.setdefault("disk", True)
-            if set(c) - CASE_KEYS - {"unit", "name"} or c.get("status") not in ("pass", "todo"):
+            if set(c) - CASE_KEYS - {"unit", "name"} or c.get("status", c.get("live")) not in ("pass", "todo"):
                 sys.exit(f"{where}: bad keys or status {sorted(set(c) - CASE_KEYS)}")
-            for s in c["step"] + c.get("cross", []):
+            if ("back" in c, c.get("live") in ("pass", "todo")) not in ((True, True), (False, False)) or "back" in c and "cross" not in c:
+                sys.exit(f"{where}: back and live go together, and need cross")
+            for s in c["step"] + c.get("cross", []) + c.get("back", []):
                 if set(s) - STEP_KEYS:
                     sys.exit(f"{where}: unknown step keys {sorted(set(s) - STEP_KEYS)}")
                 up = s.get("upload", {"text": ""})
@@ -603,6 +628,19 @@ def load_cases(patterns):
                 sys.exit(f"{where}: duplicate id")
             cases.append(c)
     return [c for c in cases if not patterns or any(p in c["name"] for p in patterns)]
+
+
+def halves(cases):
+    """A swap case has two verdicts. `status`: the engine starts on the directory
+    Go Arc left when it was recorded. `live`: both engines take turns, which
+    needs --go."""
+    for c in cases:
+        if "live" not in c:
+            yield c
+            continue
+        if "status" in c:
+            yield {**c, "half": "recorded"}
+        yield {**c, "half": "live", "status": c["live"], "name": c["name"] + "+live"}
 
 
 def build_request(step):
@@ -673,10 +711,12 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
     out = []
     subst = lambda s: re.sub(r"\$\{(\w+)\}", lambda m: str(variables.get(m[1], m[0])), s)
     for n, step in enumerate(steps):
-        if "restart" in step:
-            err = engine.stop(signal.SIGKILL if step["restart"] == "kill" else signal.SIGTERM)
+        if "restart" in step or "age" in step:
+            err = engine.stop(signal.SIGKILL if step.get("restart") == "kill" else signal.SIGTERM)
+            if "age" in step:
+                age_files(Path(rig) / "data/arc")
             engine.start()
-            out.append({"restart": step["restart"], "error": err})
+            out.append({"restart": step.get("restart", "age"), "error": err})
             continue
         time.sleep(step.get("wait", 0))
         method, path, headers, body = build_request(step)
@@ -767,7 +807,7 @@ def finish(engine, case, rig, cli, result, clock=None, kill=False):
 def copy_data(src, dst, db):
     shutil.rmtree(dst, ignore_errors=True)
     if (src / "arc").is_dir():
-        shutil.copytree(src / "arc", Path(dst) / "arc")
+        shutil.copytree(src / "arc", Path(dst) / "arc", ignore=shutil.ignore_patterns("_arc_write_check"))
     for f in src.glob("wal/*.wal"):
         (Path(dst) / "wal").mkdir(0o700, parents=True, exist_ok=True)
         shutil.copy2(f, Path(dst) / "wal")
@@ -781,10 +821,10 @@ def run_cross(case, binary, rig, data, cli, strict, recorded=None):
 
     recorded: when the directory was recorded. Times stored in it are then
     compared exactly, and only later ones are masked."""
-    shutil.copytree(data, Path(rig) / "data")
-    if recorded:                                    # git keeps no modes; Go's are always these
-        for p in (Path(rig) / "data").rglob("*"):
-            p.chmod(0o700 if p.is_dir() else 0o600)
+    if recorded:
+        copy_seed(data, rig)
+    else:
+        shutil.copytree(data, Path(rig) / "data")
     time.sleep(1.1)                                 # so that no stored time is in the first second
     since = int(time.time()) if recorded else None
     result = {"steps": [], "problems": []}
@@ -798,6 +838,71 @@ def run_cross(case, binary, rig, data, cli, strict, recorded=None):
     finally:
         engine.stop()
     return result
+
+
+PHASES = ("step", "cross", "back")
+# Later phases start with another bootstrap token: admin must be known from arc.db.
+OTHER_ADMIN = "conformance-other-token-not-in-the-file"
+
+
+def run_swap(case, binaries, rig, cli, strict, seed=None, recorded=None, keep=None, empty=()):
+    """The phases in one directory, each by its own engine. With seed, the first
+    phase is not run: its directory was recorded."""
+    out, variables, since = {}, {"admin": ADMIN}, None
+    if seed:
+        copy_seed(seed, rig, empty)
+    for phase, binary in zip(PHASES, binaries):
+        if phase == "step" and seed:
+            continue
+        env = dict(case.get("env", {}))
+        if phase != "step":
+            time.sleep(1.1)                         # so that no stored time is in the first second
+            env["ARC_AUTH_BOOTSTRAP_TOKEN"] = OTHER_ADMIN
+            if recorded and since is None:
+                since = int(time.time())
+        r = out[phase] = {"steps": [], "problems": []}
+        engine = Engine(binary, rig, env)
+        try:
+            engine.start()
+            r["steps"] = run_steps(engine, case[phase], variables, rig, strict, since)
+            kill = case.get("kill", False) and phase != "back"
+            clock = Clock([time.time(), recorded or time.time()])
+            finish(engine, case, rig, cli, r, clock, kill)
+            if case.get("db") and not kill:
+                r["db"] = database(Path(rig) / "data/arc.db", case["db"], clock)
+        except (OSError, sqlite3.Error, ValueError) as e:
+            r["problems"].append(clip(str(e), 700))
+            break                                   # the next engine would get a half-written directory
+        finally:
+            engine.stop()
+        if keep and phase == "step":
+            copy_data(Path(rig) / "data", keep, True)
+            private(keep, rig, cli)
+    return out
+
+
+def copy_seed(seed, rig, empty=()):
+    """A recorded directory as Go Arc left it. git keeps neither empty
+    directories, which the recording lists, nor modes, which are always these."""
+    shutil.copytree(seed, Path(rig) / "data")
+    for d in empty:
+        (Path(rig) / "data" / d).mkdir(parents=True, exist_ok=True)
+    (Path(rig) / "data").chmod(0o700)
+    for p in (Path(rig) / "data").rglob("*"):
+        p.chmod(0o700 if p.is_dir() else 0o600)
+
+
+def private(data, rig, cli):
+    """Refuse to record a directory that names this machine, its user or a path.
+    Parquet pages are compressed, so disk contents are searched as text too."""
+    words = {str(rig), str(Path.home()), os.path.realpath(tempfile.gettempdir()), getpass.getuser(), socket.gethostname().split(".")[0], "arcx", ADMIN, OTHER_ADMIN}
+    for p in sorted(Path(data).rglob("*")):
+        text = p.read_bytes() if p.is_file() else b""
+        if p.suffix == ".parquet":
+            text += json.dumps(readable(p, cli), ensure_ascii=False).encode()
+        found = [w for w in words if len(w) > 3 and w.encode().lower() in (text + p.name.encode()).lower()]
+        if found:
+            raise Mismatch(f"the recorded {p.relative_to(data)} contains {found}")
 
 
 def mask_stored(steps, recorded, rules):
@@ -935,7 +1040,72 @@ def golden_paths(root, case):
     return base.with_suffix(".json"), Path(str(base) + ".data")
 
 
+def record_swap(case, go, root, cli, tmp):
+    rig = Path(tmp) / case["name"].replace("/", "-")
+    path, data = golden_paths(root, case)
+    kept, now = Path(str(rig) + "-kept") if "status" in case else None, time.time()
+    r = run_swap(case, [go] * 3, rig, cli, True, keep=kept)
+    if kept:                                        # its later phases start from the recorded directory
+        r = {"step": r["step"], **run_swap(case, [go] * 3, f"{rig}-seed", cli, True, kept, now)}
+    bad = [f"{k}: {p}" for k in r for p in r[k]["problems"]]
+    if bad or set(r) != set(PHASES):
+        raise Mismatch("; ".join(bad))
+    doc = {"case": case["name"], "about": case.get("about", ""), "reference": REFERENCE, "recorded_at": int(now),
+           "env": case.get("env", {}), "seed": bool(kept),
+           "empty": sorted(str(p.relative_to(kept)) for p in kept.rglob("*") if p.is_dir() and not any(p.iterdir())) if kept else [], **({"kill": True} if case.get("kill") else {}),
+           "phases": {k: {x: v for x, v in r[k].items() if x != "problems"} for k in PHASES}}
+    old = json.loads(path.read_text()) if path.exists() else None
+    try:
+        same = old is not None and timeless_swap(case, old) == timeless_swap(case, doc)
+    except (KeyError, TypeError):                   # an older format
+        same = False
+    if same and (not kept or data.is_dir()):
+        return "unchanged"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n")
+    if kept:
+        copy_data(kept, data, True)
+    return "changed" if old else "new"
+
+
+def timeless_swap(case, doc):
+    """The recording with stored times masked, as for a directory of another age."""
+    return {**doc, "recorded_at": 0, "phases": {
+        k: {**v, "steps": mask_stored(v["steps"], doc["recorded_at"], case[k])} for k, v in doc["phases"].items()}}
+
+
+def check_swap(case, args, path, data, rig):
+    want = json.loads(path.read_text())
+    if (want["env"], want["seed"], want.get("kill", False), sorted(want["phases"]["back"].get("db", {}))) != (
+            case.get("env", {}), data.is_dir(), case.get("kill", False), sorted(case.get("db", []))):
+        return ["the case changed since it was recorded; run record"], []
+    masked, diffs = timeless_swap(case, want), []
+    mine = [e for e in args.exceptions if e["case"] == case["name"]]
+    if case["half"] == "recorded":
+        runs = [("on Go's data, ", [args.bin] * 3, data, want["recorded_at"], want)]
+    else:
+        runs = [("Blood, Go, Blood: ", [args.bin, args.go, args.bin], None, None, masked),
+                ("Go, Blood, Go: ", [args.go, args.bin, args.go], None, None, masked)]
+    for i, (label, binaries, seed, recorded, answers) in enumerate(runs):
+        got = run_swap(case, binaries, f"{rig}-{i}", args.duckdb, False, seed, recorded, empty=want["empty"])
+        for phase in PHASES[bool(seed):]:
+            w, g, tag = answers["phases"][phase], got.get(phase), f"{label}{phase}: "
+            if g is None:
+                diffs.append(tag + "did not run")
+                break
+            diffs += [tag + p for p in g["problems"]] + compare_steps(
+                w["steps"], g["steps"], tag, mine if binaries[PHASES.index(phase)] == args.bin else (), args.used)
+            if "disk" in w and "disk" in g:
+                diffs += [tag + d for d in compare_disk(w["disk"], g["disk"])[0]]
+            for part in ("wal", "db"):
+                if w.get(part) != g.get(part):
+                    diffs.append(f"{tag}{part} " + body_diff(*(json.dumps(x.get(part), ensure_ascii=False) for x in (w, g))))
+    return diffs, []
+
+
 def record_case(case, go, root, cli, tmp):
+    if "live" in case:
+        return record_swap(case, go, root, cli, tmp)
     rig = Path(tmp) / case["name"].replace("/", "-")
     path, data = golden_paths(root, case)
     kept = Path(str(rig) + "-kept") if case.get("cross") else None
@@ -947,6 +1117,7 @@ def record_case(case, go, root, cli, tmp):
            "env": case.get("env", {}), **{k: r[k] for k in ("steps", "disk", "db", "wal") if k in r},
            **({"kill": True} if case.get("kill") else {})}
     if kept:
+        private(kept, rig, cli)
         x = run_cross(case, go, str(rig) + "-cross", kept, cli, True, now)
         if x["problems"]:
             raise Mismatch("cross: " + "; ".join(x["problems"]))
@@ -977,6 +1148,8 @@ def check_case(case, args, root, tmp):
     path, data = golden_paths(root, case)
     if not path.exists():
         return ["no golden answer; run record"], []
+    if "half" in case:
+        return check_swap(case, args, path, data, Path(tmp) / case["name"].replace("/", "-"))
     want = json.loads(path.read_text())
     if (want["env"], "disk" in want, sorted(want.get("db", {})), "cross" in want, want.get("kill", False)) != (
             case.get("env", {}), case["disk"] and not case.get("kill"), sorted(case.get("db", [])), "cross" in case, case.get("kill", False)):
@@ -1037,7 +1210,7 @@ def cmd_record(args, cases, root):
 
 def cmd_check(args, cases):
     results, exit_code = {}, 0
-    args.exceptions = [] if args.reference else load_exceptions(load_cases([]))
+    args.exceptions = [] if args.reference else load_exceptions(list(halves(load_cases([]))))
     args.used = set()
     with tempfile.TemporaryDirectory(prefix="arc-conf-") as tmp:
         tmp = os.path.realpath(tmp)
@@ -1046,7 +1219,11 @@ def cmd_check(args, cases):
             root = Path(tmp) / "live"
             if cmd_record(args, cases, root):
                 sys.exit("the live Go run failed")
-        for c, r, e in pooled(cases, args.jobs, lambda c: check_case(c, args, root, tmp)):
+        cases = list(halves(cases))
+        todo = [c for c in cases if c.get("half") != "live" or args.go]
+        if len(todo) < len(cases):
+            print(f"{len(cases) - len(todo)} live halves of swap cases are not run: they need --go")
+        for c, r, e in pooled(todo, args.jobs, lambda c: check_case(c, args, root, tmp)):
             diffs, notes = r if r else ([f"harness error: {type(e).__name__}: {e}"], [])
             expected = "pass" if args.reference else c["status"]
             verdict = (("ok" if expected == "pass" else "PROMOTE") if not diffs
@@ -1075,7 +1252,7 @@ def cmd_table(args, cases):
     except FileNotFoundError:
         results = {}
     print(f"| Unit | Cases | Same as Go Arc | Regressed | Not yet ported | Not run |\n|---|---:|---:|---:|---:|---:|")
-    total = [0] * 5
+    total, cases = [0] * 5, list(halves(cases))
     for unit in sorted({c["unit"] for c in cases}):
         vs = [results.get(c["name"], {}).get("verdict") for c in cases if c["unit"] == unit]
         row = [len(vs), sum(v in ("ok", "PROMOTE") for v in vs), vs.count("FAIL"), vs.count("todo"), vs.count(None)]
@@ -1103,7 +1280,7 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     cases = load_cases(args.filter)
     if args.command == "list":
-        for c in cases:
+        for c in halves(cases):
             print(f"{c['status']:<6}{c['name']:<40}{c.get('about', '')}")
         return 0
     if args.command == "table":
