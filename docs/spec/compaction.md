@@ -224,7 +224,7 @@ COPY (SELECT * FROM (
 - **When dedup runs:** some input footer has `arc:tags` (comma-separated, union over files; a name outside `[A-Za-z0-9_-]` turns dedup off), or has `arc:dedup_exact` / `arc:dedup_time` = `true`. A footer read error turns it off with a warning.
 - Only rows equal in **every** column are removed. 26 rows → 14 with 12 repeats [O].
 - Missing columns become NULL through `union_by_name` [O]. Output mode 0600 [O].
-- Columns with several types: numbers and text get the type that DuckDB finds for all files. When a DECIMAL, a date or a time (also inside a list, map or struct) meets another type, the port merges nothing: the files stay as they are, the job counts as succeeded, and a warning names the column. Two DECIMALs are merged into one that holds both.
+- Columns with several types get the type that DuckDB finds for all files. When one of them is a DECIMAL, a date or a time (also inside a list, map or struct) and that type would lose exact values, the port merges nothing: the files stay as they are, the job counts as succeeded, and a warning names the column and its types. The next cycle tries again and warns again, except for settled days (section 8.1). DECIMALs and signed integers are merged when the longest whole part and the longest fraction have 38 digits together at most; an integer counts as 19.
 
 ### 6.4 Misfiled inputs [O]
 Before merging, read each file's min/max time. If any row is outside the partition's hour or day, the job compacts nothing, succeeds, and reports the file. The parent stores it in `{temp}/misfiled.json`; the next job runs without it.
