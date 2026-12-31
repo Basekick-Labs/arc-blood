@@ -91,7 +91,7 @@ Every `recovery_interval_seconds`. After a flush failure the order is fixed: rea
 
 Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on no other unit.
 
-- **`Wal`**, called by ingest: `append`, `mark_flushed`, `flush_failed`, `retract`, `record_intent`.
+- **`Wal`**, called by ingest: `append`, `mark_flushed`, `flush_failed`, `retract`, `record_intent`, `pending`.
 - **`Replay`**, implemented by `arc_msgpack`: decodes an entry and puts its rows back into the buffer.
 - **`Flusher`**, implemented by ingest: `flush_all` and `adopt_intent`.
 
@@ -99,7 +99,13 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 
 - An entry is replayed only when it has failed rows and no live ones. So rows that are appended but not yet buffered are never replayed.
 - A file is deleted only when all rows of all its entries are stored or retracted, whatever `flush_all` says. This also holds for entries of earlier processes, which are live once they are handed to `Replay`.
-- Entries without a number can have equal content and so equal tokens. Recovery counts them: each replay has to be settled, and a failed one is replayed again although a checkpoint names its content. After a restart in between, one of them can be lost, as in Go. Only versions before tracked entries wrote these.
+- Stored rows count as open until their checkpoint is on the disk. A checkpoint that fails is kept in the ledger and written again by the maintenance; the rows are not replayed in the meantime.
+- `Replay` can buffer an entry in several parts under the token of the whole entry. So during a replay that token proves nothing when it is reported as stored; the entry is stored when a complete flush has ended and no part has failed. A `row_token` counts at once.
+- The number of rows of an entry from an earlier process is known after its first replay. Until then no checkpoint names the whole entry. A number that does not fit the entry keeps the file.
+- Entries without a number can have equal content and so equal tokens, and one checkpoint frees all of them. So none is written while one of them needs the WAL: they fail together and are stored together. After a crash they are all replayed again. Only versions before tracked entries wrote these.
+- A replay that cannot work now, for example because the database is being deleted, answers `Later`. That is no failed attempt; three of those set the file aside.
+
+**`pending(database)`** is what a crash at this moment could replay: entries that are not finished, checkpoints that are not on the disk, and each file of an earlier process that nobody has read, which counts for every database. A delete of a database stores what is buffered, checks once for 0, and gives up otherwise. It must not wait while it refuses rows, because failed rows are replayed into the database. Files that were set aside (`*.failed`) do not count.
 
 **Rows can be stored twice** in these cases:
 
