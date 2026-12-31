@@ -86,9 +86,14 @@ test "which versions stay" {
         let c = cleaned(h, KEEP, 10)?
         assert c.again_ms == .Some(11 * MINUTE) && c.problems.is_empty()
         assert [n.clone() for n in names(h, SUFFIX)? if n.starts_with("v")] == copies[5..].to_vec()
-        // The log of version 9 names 5 to 8 of the other kind.
-        assert [n.clone() for n in names(h, SUFFIX)? if n.starts_with("0")] == ["0000$n-f$n$SUFFIX" for n in 4..10] || [n.clone() for n in names(h, SUFFIX)? if n.starts_with("0")] == ["0000$n-f$n$SUFFIX" for n in 5..10]
-        let _ = cleaned(h, KEEP, 14)?
+        // The log of version 9 names 4 to 8 of the other kind.
+        assert [n.clone() for n in names(h, SUFFIX)? if n.starts_with("0")] == ["0000$n-f$n$SUFFIX" for n in 4..10]
+        // Copies with higher numbers, which nobody published, do not push out the one that readers have.
+        for n in [11i64, 12] { write_file(h, "v$n$SUFFIX", "{}")? }
+        let first = storage.Storage.read(h.store, "${h.dir}/metadata/v9$SUFFIX")?
+        assert cleaned(h, KEEP, 14)?.versions > 0 && storage.Storage.read(h.store, "${h.dir}/metadata/v9$SUFFIX")? == first
+        for n in [11i64, 12] { drop_file(h, "v$n$SUFFIX")? }
+        write_file(h, "v8$SUFFIX", "{}")?
         assert [n.clone() for n in names(h, SUFFIX)? if n.starts_with("v")] == copies[8..].to_vec()
         // A clock that went back removes nothing, and says a time that comes soon.
         let before = state(h)?
@@ -202,5 +207,132 @@ test "the row moves meanwhile, and a table that never was" {
         assert cleaned(h, KEEP, 59)?.versions == 0
         let c = cleaned(h, KEEP, 9999)?
         assert c.versions == 4 && c.manifests > 4 && names(h, "")?.is_empty()
+    } }
+}
+
+/// Says what is removed, in order, and what is made durable. The first time, `bad` cannot be removed.
+priv layer Removing(bad: str, move done: std.sync.Shared<std.sync.Atomic<u64>>): storage.Storage needs { storage.Storage } {
+    fn delete_batch(on: storage.StoreId, keys: [str]) -> Vec<storage.KeyFailure> fails { storage.Error } {
+        let order = [name_at_end(k) for k in keys]
+        let said = storage.Storage.read(on, "said") catch { _ => [] }
+        said.append_move(std.bytes.of_str("remove ${std.text.join(order, " ")}\n"))
+        storage.Storage.write(on, "said", said)?
+        let failed: Vec<storage.KeyFailure> = []
+        let rest: Vec<str> = []
+        for k in keys { if k.ends_with(bad) && count(done) == 1 { failed.push(storage.KeyFailure { key: k.clone(), error: gone() }) } else { rest.push(k.clone()) } }
+        failed.append_move(storage.Storage.delete_batch(on, rest)?)
+        failed
+    }
+    fn sync_removed(on: storage.StoreId, keys: [str]) fails { storage.Error } {
+        let said = storage.Storage.read(on, "said") catch { _ => [] }
+        said.append_move(std.bytes.of_str("sync ${keys.len()}\n"))
+        storage.Storage.write(on, "said", said)?
+        storage.Storage.sync_removed(on, keys)?
+    }
+    ..
+}
+
+test "the order, and what cannot be removed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } { provide { Aged([]) } {
+        create_catalog()?
+        let h = home("order")
+        for n in 0i64..9 { let _ = step(h, n, [n], [])? }
+        let calls = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move calls)
+        provide { Removing("v2$SUFFIX", calls.share()) } {
+            let c = cleaned(h, Keep { versions: 1, min_age_ms: 300_000, grace_ms: 3_600_000, sweep: false }, 100)?
+            // The log of version 8 names 3 to 7.
+            assert c.versions == 9 && c.problems.len() == 1 && c.problems[0].contains("v2$SUFFIX") && c.again_ms == .Some(105 * MINUTE)
+            assert std.text.from_utf8(storage.Storage.read(h.store, "said")?)? == "remove ${std.text.join(["v$n$SUFFIX" for n in 0..7], " ")} ${std.text.join(["0000$n-f$n$SUFFIX" for n in 0..3], " ")}\nsync 10\n"
+            let c = cleaned(h, KEEP, 105)?
+            assert c.versions == 1 && c.manifests > 0 && c.problems.is_empty() && c.again_ms is .None
+        }
+        // The row that was there before stays, also when the log does not name it.
+        let _ = sql.exec("UPDATE iceberg_tables SET previous_metadata_location = ?", [sql.text("${h.base()}/metadata/00001-before$SUFFIX")])?
+        write_file(h, "00001-before$SUFFIX", "{}")?
+        write_file(h, "00001-other$SUFFIX", "{}")?
+        let _ = cleaned(h, KEEP, 200)?
+        assert storage.Storage.exists(h.store, "${h.dir}/metadata/00001-before$SUFFIX")? && !storage.Storage.exists(h.store, "${h.dir}/metadata/00001-other$SUFFIX")?
+    } }
+}
+
+/// Which files of the catalog go at a time, and when to look again. The row has the number 5.
+priv fn own_at(now: i64) -> (Vec<str>, Option<i64>) {
+    let all: Vec<(i64, There)> = []
+    for (n, at) in [(1i64, 10i64), (2, 20), (3, 500), (4, 30), (6, 40), (7, 9000)] { all.push((n, There { name: "$n", at_ms: at })) }
+    let named: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    named.insert("3", true)
+    let out = Cleaned { versions: 0, manifests: 0, again_ms: .None, problems: [] }
+    let go: Vec<str> = []
+    old_own(all, 5, named, Keep { versions: 1, min_age_ms: 100, grace_ms: 1000 }, now, mut go, mut out)
+    (go, out.again_ms)
+}
+
+test "how long the files of the catalog stay" {
+    // 1 and 2 were replaced by 3, at 500. 4 has nothing above it that stays. 6 and 7 are above the row, and 7 is from the future.
+    assert own_at(129) == ([], .Some(130))
+    assert own_at(130) == (["4"], .Some(230))
+    assert own_at(599) == (["4"], .Some(600))
+    assert own_at(600) == (["1", "2", "4"], .Some(1040))
+    assert own_at(1040) == (["1", "2", "4", "6"], .Some(2040))
+    // Many of them, after years without a cleanup.
+    let many: Vec<(i64, There)> = []
+    for n in 0i64..200_000 { many.push((n, There { name: "x$n", at_ms: 0 })) }
+    let out = Cleaned { versions: 0, manifests: 0, again_ms: .None, problems: [] }
+    let go: Vec<str> = []
+    old_own(many, 200_000, std.BTreeMap.new(), Keep { versions: 1, min_age_ms: 100, grace_ms: 1000 }, 1000, mut go, mut out)
+    assert go.len() == 200_000 && go[0] == "x0"
+}
+
+/// The second listing is another one: without `less`, and with `more`.
+priv layer SecondList(less: str, more: str, move done: std.sync.Shared<std.sync.Atomic<u64>>): storage.Storage needs { storage.Storage } {
+    fn list_strict(on: storage.StoreId, prefix: str) -> Vec<storage.ObjectInfo> fails { storage.Error } {
+        let all = storage.Storage.list_strict(on, prefix)?
+        let second = count(done) == 2
+        [o.clone() for o in all if !(second && !less.is_empty() && o.path.ends_with(less)) && (second || more.is_empty() || !o.path.ends_with(more))]
+    }
+    ..
+}
+
+test "two listings, encoded names, a list with a bad name" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } { provide { Aged([]) } {
+        create_catalog()?
+        let h = four("listings")?
+        for name in ["left-m0.avro", "late-m0.avro"] { write_file(h, name, "x")? }
+        let only = Keep { versions: 0, min_age_ms: 0, grace_ms: 3_600_000 }
+        for name in ["v3$SUFFIX", "00003-f3$SUFFIX"] {
+            let calls = std.sync.Shared.new_atomic<u64>(0)
+            defer std.sync.Shared.release_atomic(move calls)
+            provide { SecondList(name, "", calls.share()) } { assert text_of_trouble(try cleaned(h, only, 9999)).contains("$name is missing") }
+        }
+        // A list whose path is no path, and one that names a manifest with an encoded name.
+        let text = std.text.from_utf8(storage.Storage.read(h.store, "${h.dir}/metadata/v0$SUFFIX")?)?
+        let list = "snap-1000-0-c0.avro"
+        assert text.contains(list)
+        for bad in ["", "..", "a%2Db.avro"] {
+            write_file(h, "00000-0$SUFFIX", text.replace(list, bad))?
+            let c = cleaned(h, only, 9999)?
+            assert c.manifests == 0 && c.problems.len() == 1 && c.again_ms == .Some(9999 * MINUTE + 3_600_000)
+        }
+        let one = read_list(storage.Storage.read(h.store, "${h.dir}/metadata/$list")?, list)?
+        one[0].path = one[0].path.replace("c0-m0", "c0%2Dm0")
+        storage.Storage.write(h.store, "${h.dir}/metadata/odd.avro", write_list(one, true, 1000, .None, 1, SYNC)?)?
+        write_file(h, "00000-0$SUFFIX", text.replace(list, "odd.avro"))?
+        assert cleaned(h, only, 9999)?.problems.any({ p => p.contains("encoded name") })
+        drop_file(h, "00000-0$SUFFIX")?
+        // One that is new in the second listing is nobody's leftover, however old it looks.
+        let calls = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move calls)
+        provide { SecondList("", "late-m0.avro", calls.share()) } { assert cleaned(h, only, 9999)?.manifests == 2 }
+        assert storage.Storage.exists(h.store, "${h.dir}/metadata/late-m0.avro")?
+        assert files_now(h)? == .Some([1, 2, 3, 4])
+        // No row, and switched off.
+        let h = four("off")?
+        put_row(h, .None)?
+        for n in 0..4 { drop_file(h, "v$n$SUFFIX")? }
+        drop_file(h, HINT)?
+        assert cleaned(h, Keep { versions: 1, min_age_ms: 0, grace_ms: 0, sweep: false }, 9999)?.versions == 0
+        // A time ahead of the clock is capped.
+        assert wait(500, 10, 100) == 110 && wait(50, 10, 100) == 60
     } }
 }

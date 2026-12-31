@@ -3,12 +3,16 @@
 namespace iceberg
 
 /// How long things stay. `versions` is `retain_snapshots`, and 0 keeps every version. A version stays at least
-/// `min_age_ms` after the next one was published: that is all that a slow reader can count on. A manifest that nothing
+/// `min_age_ms` after the next copy was written: that is all that a slow reader can count on. A manifest that nothing
 /// names stays `grace_ms`, because a commit writes its manifests before the metadata that names them.
+///
+/// `sweep` looks for these manifests, and reads all metadata of the table for it. A table that gets commits always has
+/// manifests old enough to look at, so the caller asks for it once in `grace_ms`, not each time.
 pub struct Keep { pub versions: u64, pub min_age_ms: i64, pub grace_ms: i64, pub sweep: bool = true }
 
 /// What was removed. `again_ms`: when something that had to stay this time can go. Until then, and while the catalog
-/// names the same version, another call finds nothing to do. `problems`: for the log.
+/// names the same version, another call finds nothing to do. After a failure it is the time to try again. `problems`:
+/// for the log.
 pub struct Cleaned { pub versions: u64, pub manifests: u64, pub again_ms: Option<i64>, pub problems: Vec<str> }
 
 /// A file right in the metadata directory.
@@ -28,11 +32,11 @@ fn files_there(h: Home) -> Vec<There> needs { storage.Storage } fails { Trouble 
 }
 
 /// Removes files for good: their names do not come back after a power loss. Returns how many went.
-fn remove_all_of(h: Home, names: [str], mut problems: Vec<str>) -> u64 needs { storage.Storage } fails { Trouble } {
+fn remove_all_of(h: Home, names: [str], keep: Keep, now_ms: i64, mut out: Cleaned) -> u64 needs { storage.Storage } fails { Trouble } {
     if names.is_empty() { return 0 }
     let keys = ["${h.dir}/metadata/$name" for name in names]
     let failed = storage.Storage.delete_batch(h.store, keys) catch { e => fail store_trouble(e) }
-    if !failed.is_empty() { problems.push("${failed.len()} files cannot be removed, ${failed[0].key}: ${failed[0].error.text}") }
+    if !failed.is_empty() { out.again_ms = sooner(out.again_ms, now_ms.saturating_add(std.num.max(keep.min_age_ms, 60_000))); out.problems.push("${failed.len()} files cannot be removed, ${failed[0].key}: ${failed[0].error.text}") }
     storage.Storage.sync_removed(h.store, keys) catch { e => fail store_trouble(e) }
     names.len() - failed.len()
 }
@@ -70,17 +74,19 @@ pub fn clean(h: Home, row: Option<str>, keep: Keep, now_ms: i64) -> Cleaned need
         if keep.versions > 0 {
             let .Some(bytes) = read_there(h, name)? else { fail .Damaged { text: "$name is missing" } }
             let m = read_metadata(std.text.from_utf8(bytes) ?? "") catch { e => fail .Damaged { text: "$name: ${e.text}" } }
-            let named: Vec<str> = [name.clone(), name_at_end(previous_row(h.ident) catch { e => fail sql_trouble(e) })]
-            for (path, _) in m.metadata_log { named.push(name_at_end(path)) }
+            let named: std.BTreeMap<str, bool> = std.BTreeMap.new()
+            named.insert(name.clone(), true)
+            named.insert(name_at_end(previous_row(h.ident) catch { e => fail sql_trouble(e) }), true)
+            for (path, _) in m.metadata_log { named.insert(name_at_end(path), true) }
             old_copies(copies, v.number, keep, now_ms, mut go, mut out)
             old_own(own, v.number, named, keep, now_ms, mut go, mut out)
         }
     } else {
         // A first commit that never got its row leaves these. With a published version there was a table.
         if hint is .Some(_) || !copies.is_empty() { return out }
-        for (_, f) in own { if now_ms - f.at_ms >= keep.grace_ms { go.push(f.name.clone()) } else { out.again_ms = sooner(out.again_ms, wait(f.at_ms, keep.grace_ms, now_ms)) } }
+        if keep.sweep { for (_, f) in own { if now_ms - f.at_ms >= keep.grace_ms { go.push(f.name.clone()) } else { out.again_ms = sooner(out.again_ms, wait(f.at_ms, keep.grace_ms, now_ms)) } } }
     }
-    out.versions = remove_all_of(h, go, mut out.problems)?
+    out.versions = remove_all_of(h, go, keep, now_ms, mut out)?
     if keep.sweep { sweep(h, row, hint, needed, first, keep, now_ms, mut out)? }
     out
 }
@@ -105,19 +111,19 @@ fn old_copies(all: [(i64, There)], current: i64, keep: Keep, now_ms: i64, mut go
 
 /// The files that the catalog named. Those in the log of the current version stay, and the one that the row had before.
 /// Another one below goes when the next one that stays is old enough. One above was never committed.
-fn old_own(all: [(i64, There)], current: i64, named: [str], keep: Keep, now_ms: i64, mut go: Vec<str>, mut out: Cleaned) {
+fn old_own(all: [(i64, There)], current: i64, named: std.BTreeMap<str, bool>, keep: Keep, now_ms: i64, mut go: Vec<str>, mut out: Cleaned) {
     let sorted = all.to_vec()
-    sorted.sort_by({ a, b => a.0.cmp(b.0) })
-    for i: u64 in 0..sorted.len() {
-        let (n, f) = sorted[i].clone()
-        if named.any({ x => x == f.name }) { continue }
-        let (since, age) = (f.at_ms, keep.grace_ms)
-        if n <= current {
-            age = keep.min_age_ms
-            for j: u64 in i + 1..sorted.len() { if named.any({ x => x == sorted[j].1.name }) { since = std.num.max(since, sorted[j].1.at_ms); break } }
-        }
-        if now_ms - since >= age { go.push(f.name) } else { out.again_ms = sooner(out.again_ms, wait(since, age, now_ms)) }
+    sorted.sort_by({ a, b => b.0.cmp(a.0) })
+    // When the next one that stays was written.
+    let next: Option<i64> = .None
+    let mine: Vec<str> = []
+    for (n, f) in sorted {
+        if named.contains(f.name) { next = .Some(f.at_ms); continue }
+        let (since, age) = if n > current { (f.at_ms, keep.grace_ms) } else { (std.num.max(f.at_ms, next ?? f.at_ms), keep.min_age_ms) }
+        if now_ms - since >= age { mine.push(f.name.clone()) } else { out.again_ms = sooner(out.again_ms, wait(since, age, now_ms)) }
     }
+    mine.reverse()
+    go.append_move(mine)
 }
 
 /// Removes the manifests and lists that no metadata file in the directory names.
@@ -131,35 +137,46 @@ fn sweep(h: Home, row: Option<str>, hint: Option<Vec<u8>>, needed: [str], first:
     // What is there now, after the old versions went. A file that was not in the first listing is nobody's leftover.
     let second = files_there(h)?
     for one in needed { if !second.any({ f => f.name == one }) { fail .Damaged { text: "$one is missing" } } }
-    let used: std.BTreeMap<str, bool> = std.BTreeMap.new()
-    let before: Option<str> = .None
-    let metadata = [f.name.clone() for f in second if f.name.ends_with(SUFFIX)]
-    // A version and its copy have the same number of digits or not, so they are not neighbours by name.
-    metadata.sort_by({ a, b => number_of(a).cmp(number_of(b)) })
-    for name in metadata {
-        let bytes = read_there(h, name) catch { Trouble.Damaged { text } => { out.problems.push("no leftover is removed: $text"); return }, e => fail e }
-        let text: Option<str> = if bytes is .Some(b) { match try std.text.from_utf8(b) { .Ok(t) => .Some(t), .Err(_) => .None } } else { .None }
-        let .Some(text) = text else { out.problems.push("no leftover is removed, because $name is gone or is not text"); return }
-        if before == .Some(text.clone()) { continue }
-        let m = match try read_metadata(text) { .Ok(m) => m, .Err(e) => { out.problems.push("no leftover is removed, because $name cannot be read: ${e.text}"); return } }
-        before = .Some(text.clone())
-        for s in m.snapshots {
-            let list = name_at_end(s.manifest_list)
-            if used.contains(list) { continue }
-            used.insert(list.clone(), true)
-            let read: Option<Vec<Manifest>> = if list.contains("%") { .None } else if read_there(h, list)? is .Some(b) { try read_list(b, list) } else { .None }
-            let .Some(all) = read else { out.problems.push("no leftover is removed, because $name needs $list, which is missing or cannot be read"); return }
-            for one in all {
-                let file = name_at_end(one.path)
-                if file.contains("%") { out.problems.push("no leftover is removed, because the name $file is encoded"); return }
-                used.insert(file, true)
-            }
-        }
-    }
+    // Whatever cannot be read may name any of them.
+    let used = names_used(h, [f.name.clone() for f in second if f.name.ends_with(SUFFIX)]) catch { e => {
+        out.problems.push("no leftover is removed: ${e.text()}")
+        out.again_ms = sooner(out.again_ms, now_ms.saturating_add(keep.grace_ms))
+        return
+    } }
     let go = [f.name.clone() for f in second if old.contains(f.name) && !used.contains(f.name) && now_ms - f.at_ms >= keep.grace_ms]
     // Somebody else went on meanwhile: what is a leftover can have changed.
     if !unchanged(h, row, hint)? { return }
-    out.manifests = remove_all_of(h, go, mut out.problems)?
+    out.manifests = remove_all_of(h, go, keep, now_ms, mut out)?
+}
+
+/// The lists and manifests that these metadata files need, by name. Fails when one of them, or a list, is missing or
+/// cannot be read.
+fn names_used(h: Home, move metadata: Vec<str>) -> std.BTreeMap<str, bool> needs { storage.Storage } fails { Trouble } {
+    let used: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    // A version and its copy are the same text, and by number they come one after the other.
+    let before: Option<str> = .None
+    metadata.sort_by({ a, b => number_of(a).cmp(number_of(b)) })
+    for name in metadata {
+        let .Some(bytes) = read_there(h, name)? else { fail .Damaged { text: "$name is gone" } }
+        let text = std.text.from_utf8(bytes) catch { _ => fail .Damaged { text: "$name is not text" } }
+        if before == .Some(text.clone()) { continue }
+        let m = read_metadata(text) catch { e => fail .Damaged { text: "$name: ${e.text}" } }
+        before = .Some(text)
+        for s in m.snapshots {
+            let list = name_at_end(s.manifest_list)
+            if used.contains(list) { continue }
+            let .Some(bytes) = read_there(h, list)? else { fail .Damaged { text: "$name needs $list, which is missing" } }
+            let all = read_list(bytes, list) catch { e => fail .Damaged { text: "$name needs a list: ${e.text}" } }
+            for one in all {
+                let file = name_at_end(one.path)
+                // The name on the disk can be the decoded one.
+                if file.contains("%") { fail .Damaged { text: "$list has an encoded name, $file" } }
+                used.insert(file, true)
+            }
+            used.insert(list, true)
+        }
+    }
+    used
 }
 
 fn number_of(name: str) -> i64 { if version_of(name) is .Some(v) { v.number } else { -1 } }
