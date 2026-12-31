@@ -17,12 +17,13 @@ priv fn path_list(paths: [str]) -> str {
     "[${std.text.join(quoted, ", ")}]"
 }
 
-/// Whether a merge removes repeated rows: rows that are equal in every column.
+/// Whether a merge removes repeated rows: rows that DuckDB finds equal in every column, once the
+/// columns have one type for all files.
 @derive(Eq, Show)
 priv enum Repeats {
     Keep,
     /// Only rows with the same time and `tags` are compared. That never makes two rows equal, it
-    /// only saves work. Without tags the files are output of a continuous query.
+    /// only saves work. Without tags, some file is output of a continuous query.
     Remove { tags: Vec<str> },
 }
 
@@ -62,16 +63,19 @@ priv fn merge_files(conn: duckdb.Conn, paths: [str], keys: [str], output: str, r
     let names = tags.map({ t => duckdb.identifier(t) })
     names.push("\"time\"")
     let _ = duckdb.exec(conn, "CREATE OR REPLACE TEMP TABLE $REPEATED AS SELECT ${std.text.join(names, ", ")} FROM $STAGED GROUP BY ALL HAVING count(*) > 1", .None)?
-    // `=` would lose the rows without a tag: NULL equals nothing.
-    let same = std.text.join(names.map({ n => "k.$n IS NOT DISTINCT FROM s.$n" }), " AND ")
-    let is_repeated = "EXISTS (SELECT 1 FROM $REPEATED k WHERE $same)"
-    let once = "(SELECT * FROM $STAGED s WHERE NOT $is_repeated) UNION ALL (SELECT DISTINCT * FROM $STAGED s WHERE $is_repeated)"
+    // `=` would lose the rows without a tag: NULL equals nothing. The aliases have a dot, which no
+    // tag has: in a column named like an alias, DuckDB would look for a field.
+    let same = std.text.join(names.map({ n => "\"k.\".$n IS NOT DISTINCT FROM \"s.\".$n" }), " AND ")
+    let is_repeated = "EXISTS (SELECT 1 FROM $REPEATED \"k.\" WHERE $same)"
+    let once = "(SELECT * FROM $STAGED \"s.\" WHERE NOT $is_repeated) UNION ALL (SELECT DISTINCT * FROM $STAGED \"s.\" WHERE $is_repeated)"
     let order = if keys.is_empty() { " ORDER BY \"time\"" } else { order_by(keys) }
     // The mark goes on, so that a later merge removes repeats that are in different files now.
     let mark = if tags.is_empty() { "'$EXACT_MARK': 'true'" } else { "'$TAGS_MARK': ${duckdb.literal(std.text.join(tags, ","))}" }
     let written = duckdb.exec(conn, copy_statement("SELECT * FROM ($once)$order", output, ", KV_METADATA {$mark}"), .None)?
     let all = count_rows(conn)?
-    all.saturating_sub(written)
+    all.checked_sub(written) catch {
+        std.Overflow => fail duckdb.Error { kind: .Invalid, message: "the merge wrote $written rows, but read $all" },
+    }
 }
 
 priv fn count_rows(conn: duckdb.Conn) -> u64 needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
@@ -97,7 +101,7 @@ priv fn repeats_of(conn: duckdb.Conn, paths: [str], columns: [str], mut notes: V
         let list = m[TAGS_MARK.len() + 1..m.len()].clone()
         for t in list.split(",") {
             if !is_tag_name(t) {
-                notes.push("failed to read tag metadata, repeated rows are kept: invalid tag column name \"$t\"")
+                notes.push("failed to read tag metadata, repeated rows are kept: invalid tag column name \"${shorten(t)}\"")
                 return .Keep
             }
             named.push(t.clone())
@@ -106,14 +110,29 @@ priv fn repeats_of(conn: duckdb.Conn, paths: [str], columns: [str], mut notes: V
     named.sort()
     named.dedup()
     let tags: Vec<str> = []
+    let missing: Vec<str> = []
     for t in named {
         if !has_column(columns, t) {
-            notes.push("tag metadata names $t, but the files have no such column")
-        } else if t != "time" && !has_column(tags, t) {
+            missing.push(t.clone())
+        } else if t == "time" {
+            // Rows are always compared by time. As the only tag it still asks for the removal.
+            exact = true
+        } else if !has_column(tags, t) {
             tags.push(t.clone())
         }
     }
+    if !missing.is_empty() {
+        let some = shorten(std.text.join(missing, ", "))
+        notes.push("tag metadata names ${missing.len()} columns that the files do not have: $some")
+    }
     if tags.is_empty() && !exact { .Keep } else { .Remove { tags } }
+}
+
+/// The start of a text from a footer, for the log. Footers can hold anything.
+priv fn shorten(text: str) -> str {
+    let end = std.num.min(text.len(), 200)
+    while !text.is_char_boundary(end) { end -= 1 }
+    if end == text.len() { text.clone() } else { "${text[0..end]}..." }
 }
 
 priv fn is_tag_name(t: str) -> bool {
@@ -174,14 +193,14 @@ priv fn time_range(conn: duckdb.Conn, path: str) -> Option<(i64, i64)>
 
 /// Refuses a database that would write other times or types than ingest does.
 priv fn check_settings(conn: duckdb.Conn) needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
-    let sql = "SELECT 1 WHERE current_setting('TimeZone') = 'UTC' AND NOT current_setting('enable_geoparquet_conversion')::BOOLEAN"
+    let sql = "SELECT 1 WHERE current_setting('TimeZone') = 'UTC' AND NOT current_setting('enable_geoparquet_conversion')::BOOLEAN AND current_setting('default_collation') = ''"
     let rows = duckdb.query(conn, sql, .None)?
     let right = duckdb.next(rows) is .Some(_)
     duckdb.free(move rows)
     if !right {
         fail duckdb.Error {
             kind: .Invalid,
-            message: "the compaction database needs TimeZone = UTC and enable_geoparquet_conversion = false",
+            message: "the compaction database needs TimeZone = UTC, enable_geoparquet_conversion = false and no default_collation",
         }
     }
 }

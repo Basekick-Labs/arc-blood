@@ -229,14 +229,15 @@ Local: chmod 0600, fsync, rename into the storage root, fsync the directory. Fal
 - A failed publish keeps the manifest, whatever storage shows afterwards. `Failed.open` is true when a manifest can be in storage: the next recovery settles it.
 - A copy that fails removes the part that arrived. Recovery does the same for an output that is missing.
 - After the copy or move, the size in storage must be the size of the local file.
-- `db` must have `TimeZone` UTC and `enable_geoparquet_conversion` false, or the job fails: other settings would write other times and types.
+- `db` must have `TimeZone` UTC, `enable_geoparquet_conversion` false and no `default_collation`, or the job fails: other settings would write other times and types, or find different texts equal.
 - A key that is in the list twice, or a file with two names, is read once. Both names are deleted.
 - **Repeated rows** are removed as in 6.3. Compacted files carry `arc:tags`, so later passes deduplicate them. The mark holds the tags of all inputs that have a column, sorted. Files from a continuous query keep `arc:dedup_exact`.
+  - Rows are repeats when DuckDB finds them equal, once each column has one type for all files. So `0.0` equals `-0.0`, two texts that are no time are both NULL, and whole numbers above 2^53 can become equal when another file has the column as DOUBLE.
   - `JobReport.repeated_rows` is the number of rows left out.
   - A tag that is there twice in another case (`Host`, `host`) counts once, as DuckDB sees one column.
   - A bad tag name turns removal off for the job, with a note, and the output has no mark.
   - When the marks or the columns of the inputs cannot be read, the job fails and the inputs stay.
-  - On the same four inputs (240,000 rows, 73,461 repeats, missing tags and columns, text times) the output had the same rows in the same order of time and tag as Go Arc's. Go Arc queries such files, and its compaction reads the mark and removes the repeats between them. Checked by hand, not in a committed test.
+  - On the same four inputs (240,000 rows, 73,461 repeats, missing tags and columns, text times) the output had the same rows in the same order of time and tag as Go Arc's. Go Arc can query and compact these files. Checked by hand, not in a committed test.
 - On the same inputs (300,000 rows, text and timestamp times, missing and nested columns, a corrupt file, sorted by tag and time) the output had the same bytes as Go Arc's, and the same files were left.
 - The hold is `FileLocks` (section 11). Open: the manager takes it for each job, and the child process comes with slice 5.
 
