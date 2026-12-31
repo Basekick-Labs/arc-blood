@@ -61,9 +61,12 @@ So a subscription holds one message at a time, there is no queue, and one that w
 
 ## 5. Subscriptions
 
-Table `mqtt_subscriptions` in `arc.db`, with Go's columns, so each of the two servers reads the other's rows. A subscription's status in the table is the one of its last change. Passwords: AES-256-GCM with the key in `ARC_ENCRYPTION_KEY` (32 bytes in base64), nonce first, in base64. A key that is set and cannot be read stops the start. Without a key a password is refused.
+Table `mqtt_subscriptions` in `arc.db`, with Go's columns, so each of the two servers reads the other's rows. A table without `tls_insecure_skip_verify` and `clean_session` gets these columns. A subscription's status in the table is the one of its last change. Times are stored in whole seconds; the answer to a create or a change has nanoseconds [O]. A row that cannot be read (damaged JSON, a text in place of a number) is an error for the routes, and the start of Arc skips it with a log line.
 
-- A name and password inside the broker URL are taken out when a subscription is created or changed, and stored in `username` and, encrypted, `password_encrypted`. 400 when the request has other values there. A stored URL with a password is used as it is and masked in every answer and log line.
+- **Passwords:** AES-256-GCM with the key in `ARC_ENCRYPTION_KEY` (32 bytes in base64); stored as base64 of the nonce (12 bytes), the encrypted bytes and the tag. A key that is set and cannot be read stops the start. Without a key a password is refused: 400. `has_password` is all that answers say.
+
+- A name and password inside the broker URL are taken out when a subscription is created or changed, and stored in `username` and, encrypted, `password_encrypted`. 400 when the request has other values there, when an `@` follows the host (an unescaped `/`, `?` or `#` in a password puts it there), and for a query or a fragment. A stored URL with a password is used as it is until the subscription is changed; without a key a change leaves it there. Every answer and log line shows `REDACTED` for the password, nothing after the path, and `(unparsable broker URL)` for one that cannot be taken apart. A client that sends exactly such a masked URL back leaves the stored one as it is; another URL with `REDACTED` as the password is refused. A URL sent without its password leaves the one in the `password` field, which can be an older one.
+- **Checks** have Go's order and texts [O]; those of section 1 for what this server cannot do come with the check of the URL and before the filters of the topics. With several mistakes in one JSON body the one that is named can be another than Go's. A change checks topics and the filters of topic rules only when it has some, because Go Arc has stored ones that it would refuse today. A `null` leaves a field alone. A create sets 60, 30 and 60 for a keep-alive, connect timeout or longest pause of 0 or none; a change stores the 0. Without a `client_id` it is `arc-` and eight random hex digits. The names of Iceberg's warehouse are not refused, because this server writes no Iceberg tables.
 - **Routes**, ids 1100-1199, all `Admin`: `GET /api/v1/mqtt/stats`, `GET /api/v1/mqtt/health`, and under `/api/v1/mqtt/subscriptions` create, list, get, change, delete, `start`, `stop`, `pause`, `restart`, `stats`. With `mqtt.enabled=false` they answer as Go does: 503 `MQTT subsystem disabled`, and `disabled` from `health`.
 - `start` waits for the broker's answer for up to `connect_timeout_seconds`: 502 when it fails.
 - `stats` of a subscription has the added field `connected`. The metric `arc_mqtt_connected` is 1 while at least one is connected.
@@ -86,5 +89,5 @@ MessagePack first, then JSON; a map, or an array of maps (other items are skippe
 
 1. The client's state machine: packets, sizes, acknowledgement, keep-alive. Nothing in the server uses it yet.
 2. The driver: the loop, its helpers, TLS, reconnect; tests with mosquitto in CI.
-3. Subscriptions: the table, passwords, checks, routes, and the manager that starts and stops clients.
+3. Subscriptions: the table, passwords and checks; then the routes, and the manager that starts and stops clients.
 4. Messages into the buffer, the limits, the stop order. Only with this part does `arc_config` stop refusing `mqtt.enabled=true`.
