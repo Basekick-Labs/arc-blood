@@ -1,0 +1,264 @@
+/// What a unit may expect of every store, as a check that runs against any of them: the local one, an object store
+/// in memory for tests, and a real one.
+namespace storage
+
+/// What [[broken_promises]] has to know about a store.
+pub struct Promises {
+    /// Everything happens below this prefix, which must be empty and end in `/`. Nothing of it is left at the end.
+    pub prefix: str
+    /// An object store: `settle` ends uploads there, and an open object can become unreadable when it is replaced.
+    pub remote: bool
+    /// The size of an object that has to go up and come down in several pieces, so more than the largest of these. At most 1 GiB.
+    pub big: u64 = 100_000
+    /// No error may have one of these in its text.
+    pub secrets: Vec<str> = []
+}
+
+priv struct Findings { all: Vec<str>, secrets: Vec<str> }
+
+priv fn Findings.check(mut f: Findings, good: bool, what: str) { if !good { f.all.push(what.clone()) } }
+
+/// Notes an error where there should be none, and secrets in any.
+priv fn Findings.works<T>(mut f: Findings, r: Result<T, Error>, what: str) -> bool {
+    let .Err(e) = r else { return true }
+    f.look(e, what)
+    f.all.push("$what: ${e.kind} ${e.text}")
+    false
+}
+
+priv fn Findings.look(mut f: Findings, e: Error, what: str) { if f.secrets.any({ s => !s.is_empty() && e.text.contains(s) }) { f.all.push("$what: a secret in the text of an error") } }
+
+/// The promises that the store does not keep, in words; empty when it keeps all that can be seen from outside. It says
+/// nothing about lost answers, crashes and other processes. For those there are tests with faults and `scripts/kill_server.py`.
+pub fn broken_promises(on: StoreId, p: Promises) -> Vec<str> needs { Storage } {
+    let f = Findings { all: [], secrets: p.secrets.clone() }
+    keeps_objects(on, p, mut f)
+    keeps_uploads(on, p, mut f)
+    if p.remote { keeps_settled(on, p, mut f) }
+    keeps_reads(on, p, mut f)
+    keeps_listings(on, p, mut f)
+    match move (try Storage.list_keys(on, p.prefix)) {
+        .Ok(left) => f.check(left.is_empty(), "objects are left: ${std.text.join(left, " ")}")
+        .Err(e) => { let _ = f.works(Result<(), Error>.Err(e), "the last listing") }
+    }
+    if p.remote { if (try Storage.list_staged(on, p.prefix)) is .Ok(left) { f.check(left.is_empty(), "${left.len()} open uploads are left") } }
+    f.all
+}
+
+/// The same text for the same `seed`, and another one at every place for another `seed` below 90.
+priv fn letters(size: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size)
+    for i in 0..size { out.push(33 + ((i % 97 + i / 1000 + seed) % 90).to_u8()) }
+    out
+}
+
+priv fn holds(on: StoreId, key: str, want: [u8]) -> bool needs { Storage } { if (try Storage.read(on, key)) is .Ok(b) { b == want.to_vec() } else { false } }
+
+priv fn is_gone(on: StoreId, key: str) -> bool needs { Storage } {
+    let missing = if (try Storage.read(on, key)) is .Err(e) { e.kind == .ObjectNotFound } else { false }
+    missing && (try Storage.size(on, key)) == .Ok(.None) && (try Storage.exists(on, key)) == .Ok(false)
+}
+
+priv fn keeps_objects(on: StoreId, p: Promises, mut f: Findings) needs { Storage } {
+    let key = "${p.prefix}objects/one"
+    f.check(is_gone(on, key), "an object that was never written is not missing for read, size and exists")
+    for (body, what) in [(b"first".to_vec(), "a new object"), (b"second, longer".to_vec(), "a replaced object"), (Vec<u8>.new(), "an empty object")] {
+        if !f.works(try Storage.write(on, key, body), "writing $what") { return }
+        f.check(holds(on, key, body), "$what has other bytes")
+        f.check((try Storage.size(on, key)) == .Ok(.Some(body.len())) && (try Storage.exists(on, key)) == .Ok(true), "$what: size or exists is wrong")
+        let _ = f.works(try Storage.sync(on, key), "sync of $what")
+    }
+    f.check((try Storage.sync(on, "${p.prefix}objects/none")) is .Err(_), "sync of a missing object succeeds")
+    // Characters that mean something in addresses and in the signature of a request.
+    let odd: Vec<str> = []
+    for name in ["a b", "a+b", "a%20b", "a&b=c", "é", "a'b", "~a_b-c.d", "x=1"] {
+        let key = "${p.prefix}objects/$name"
+        if f.works(try Storage.write(on, key, std.bytes.of_str(name)), "writing a name like $name") { f.check(holds(on, key, std.bytes.of_str(name)), "a name like $name gives other bytes") }
+        odd.push(key)
+    }
+    for k in odd { f.check(holds(on, k, std.bytes.of_str(k[p.prefix.len() + 8..])), "two names are the same object: $k") }
+    for key in ["../x", "/x", "a//b", "a/", ""] { match move (try Storage.write(on, key, b"x")) {
+        .Ok(_) => f.check(false, "the key $key is accepted")
+        .Err(e) => { f.look(e, "writing a bad key"); f.check(e.kind == .InvalidPath, "the key $key is refused with ${e.kind}") }
+    } }
+    let _ = f.works(try Storage.delete(on, key), "delete")
+    f.check(is_gone(on, key), "a deleted object is not missing")
+    let _ = f.works(try Storage.delete(on, key), "delete of a missing object")
+    match move (try Storage.delete_batch(on, odd)) {
+        .Ok(failed) => f.check(failed.is_empty(), "delete_batch: ${failed.len()} keys failed")
+        .Err(e) => { let _ = f.works(Result<(), Error>.Err(e), "delete_batch") }
+    }
+    for k in odd { f.check(is_gone(on, k), "an object is there after delete_batch: $k") }
+}
+
+/// Uploads in pieces that fit nothing.
+priv fn send(on: StoreId, key: str, body: [u8], size: Option<u64>) -> Result<(), Error> needs { Storage } {
+    try upload(on, key, WriteOpts { size }) { mut w => try {
+        let at: u64 = 0
+        while at < body.len() {
+            let to = std.num.min(at + 70_001, body.len())
+            Storage.push(mut w, body[at..to])?
+            at = to
+        }
+    } }
+}
+
+/// An upload that has all its bytes but its end; `None` when it cannot begin.
+priv fn half(on: StoreId, key: str, body: [u8], mut f: Findings) -> Option<Writer> needs { Storage } {
+    let w = match move (try Storage.begin(on, key, WriteOpts {})) {
+        .Ok(w) => move w
+        .Err(e) => {
+            let _ = f.works(Result<(), Error>.Err(e), "beginning an upload")
+            return .None
+        }
+    }
+    let _ = f.works(try Storage.push(mut w, body), "pushing")
+    .Some(move w)
+}
+
+priv fn keeps_uploads(on: StoreId, p: Promises, mut f: Findings) needs { Storage } {
+    let key = "${p.prefix}uploads/one"
+    let (old, new, small) = (letters(p.big, 1), letters(p.big, 2), b"small".to_vec())
+    // Without the size, with it, and small enough for one piece.
+    for (body, size, what) in [(small.clone(), Option<u64>.None, "a small upload"), (Vec<u8>.new(), Option<u64>.None, "an empty upload"), (new.clone(), Option<u64>.None, "a big upload"), (old.clone(), Option<u64>.Some(p.big), "a big upload with its size")] {
+        if f.works(send(on, key, body, size), what) { f.check(holds(on, key, body), "$what has other bytes") }
+    }
+    // Nothing shows before the end, neither at a new key nor in the place of an old object.
+    for (key, before) in [(key.clone(), Option<Vec<u8>>.Some(old.clone())), ("${p.prefix}uploads/two", Option<Vec<u8>>.None)] {
+        for done in [false, true] {
+            let .Some(w) = half(on, key, new, mut f) else { continue }
+            let same = match before { .Some(b) => holds(on, key, b), .None => is_gone(on, key) }
+            f.check(same, "an upload that is not finished shows at its key")
+            if done {
+                if f.works(try Storage.commit(move w), "commit") { f.check(holds(on, key, new), "a finished upload has other bytes") }
+            } else {
+                Storage.abort(move w)
+                let same = match before { .Some(b) => holds(on, key, b), .None => is_gone(on, key) }
+                f.check(same, "an upload that was given up changes its key")
+            }
+        }
+    }
+    for k in [key.clone(), "${p.prefix}uploads/two"] {
+        let _ = f.works(try Storage.delete_staged(on, k), "delete_staged")
+        let _ = f.works(try Storage.delete(on, k), "delete after an upload")
+    }
+}
+
+/// After `settle` no upload that began before it can appear, whether the key had an object or not, and an object that is
+/// there stays as it is.
+priv fn keeps_settled(on: StoreId, p: Promises, mut f: Findings) needs { Storage } {
+    let (old, new) = (letters(p.big, 3), letters(p.big, 4))
+    let absent = "${p.prefix}settled/absent"
+    let written = "${p.prefix}settled/written"
+    let uploaded = "${p.prefix}settled/uploaded"
+    let _ = f.works(try Storage.write(on, written, b"old"), "writing")
+    let _ = f.works(send(on, uploaded, old, .None), "an upload")
+    let _ = f.works(try Storage.settle(on, "${p.prefix}settled/never"), "settle of a key without anything")
+    for (key, before) in [(absent, Option<Vec<u8>>.None), (written, Option<Vec<u8>>.Some(b"old".to_vec())), (uploaded, Option<Vec<u8>>.Some(old.clone()))] {
+        for body in [new.clone(), b"late".to_vec()] {
+            let what = "${key[p.prefix.len() + 8..]}, ${if body.len() == 4 { "small" } else { "big" }}"
+            let .Some(w) = half(on, key, body, mut f) else { continue }
+            let _ = f.works(try Storage.settle(on, key), "settle ($what)")
+            let same = match before { .Some(b) => holds(on, key, b), .None => is_gone(on, key) }
+            f.check(same, "settle changes the object ($what)")
+            // A small upload may not have sent anything yet. Then it is one that begins now.
+            let late = try Storage.commit(move w)
+            if late is .Err(e) { f.look(e, "a late commit") }
+            let stays = match before { .Some(b) => holds(on, key, b), .None => is_gone(on, key) }
+            let began_later = body.len() == 4 && late is .Ok(_)
+            f.check(stays || began_later, "an upload appears after settle ($what)")
+            f.check(late is .Err(_) || began_later, "a commit after settle succeeds ($what)")
+            if began_later { if before is .Some(b) { let _ = f.works(send(on, key, b, .None), "an upload") } else { let _ = f.works(try Storage.delete(on, key), "delete") } }
+        }
+        let _ = f.works(send(on, key, new, .None), "an upload after settle ($key)")
+        f.check(holds(on, key, new), "an upload after settle has other bytes ($key)")
+        let _ = f.works(try Storage.delete(on, key), "delete")
+    }
+}
+
+/// From `offset` on in pieces of at most `step`, or the error.
+priv fn rest_of(on: StoreId, key: str, offset: i64, step: u64) -> Result<Vec<u8>, Error> needs { Storage } {
+    try {
+        let r = Storage.open(on, key, offset)?
+        let out: Vec<u8> = []
+        let ended = try { loop {
+            let piece = Storage.next(mut r, step)?
+            if piece.is_empty() { break }
+            out.append_move(piece)
+        } }
+        Storage.close(move r)
+        if ended is .Err(e) { fail e.clone() }
+        out
+    }
+}
+
+priv fn keeps_reads(on: StoreId, p: Promises, mut f: Findings) needs { Storage } {
+    let key = "${p.prefix}reads/one"
+    let (old, new) = (letters(p.big, 5), letters(p.big, 6))
+    if !f.works(send(on, key, old, .Some(p.big)), "an upload") { return }
+    let end = p.big.to_i64()
+    for (from, step) in [(0i64, 65_537u64), (1, 1_000_000_000), (end - 1, 10), (end, 10), (end + 1, 10)] {
+        match rest_of(on, key, from, step) {
+            .Ok(got) => f.check(got == old[std.num.min(from, end).to_u64()..].to_vec(), "a read from byte $from in pieces of $step gives other bytes")
+            .Err(e) => { let _ = f.works(Result<(), Error>.Err(e), "a read from byte $from") }
+        }
+    }
+    match rest_of(on, "${p.prefix}reads/none", 0, 10) {
+        .Ok(_) => f.check(false, "a missing object can be read")
+        .Err(e) => f.check(e.kind == .ObjectNotFound, "reading a missing object fails with ${e.kind}")
+    }
+    // Never a mix of two objects.
+    for replace in [true, false] {
+        let _ = f.works(send(on, key, old, .Some(p.big)), "an upload")
+        match move (try Storage.open(on, key, 0)) {
+            .Err(e) => { let _ = f.works(Result<(), Error>.Err(e), "open") }
+            .Ok(r) => {
+                let got: Vec<u8> = []
+                if (try Storage.next(mut r, 10)) is .Ok(piece) { got.append_move(piece.clone()) }
+                if replace { let _ = f.works(send(on, key, new, .Some(p.big)), "an upload over an open object") } else { let _ = f.works(try Storage.delete(on, key), "delete of an open object") }
+                let ended = try { loop {
+                    let piece = Storage.next(mut r, 65_536)?
+                    if piece.is_empty() { break }
+                    got.append_move(piece)
+                } }
+                Storage.close(move r)
+                f.check(got.len() <= old.len() && got == old[..got.len()].to_vec(), "a read goes on in another object")
+                if ended is .Err(e) { f.look(e, "a read of a replaced object"); f.check(p.remote, "an open object cannot be read any more: ${e.text}") } else { f.check(got.len() == old.len(), "a read of an object that went away ends early, without an error") }
+            }
+        }
+    }
+    let _ = f.works(try Storage.delete(on, key), "delete")
+}
+
+priv fn in_order(all: Vec<str>) -> Vec<str> {
+    let out = all.clone()
+    out.sort_by { a, b => std.bytes.cmp(a, b) }
+    out
+}
+
+priv fn paths(all: Vec<ObjectInfo>) -> Vec<str> { all.map({ o => o.path.clone() }) }
+
+priv fn keeps_listings(on: StoreId, p: Promises, mut f: Findings) needs { Storage } {
+    let base = "${p.prefix}list/"
+    f.check((try Storage.has_objects(on, base)) == .Ok(false) && (try Storage.list_keys(on, base)) == .Ok([]), "a prefix without objects is not empty")
+    let want: Vec<str> = []
+    for name in ["a/1", "a/2", "a/b/3", "a-b/4", "c", "d e/5"] { want.push("$base$name") }
+    for k in want {
+        let _ = f.works(try Storage.write(on, k, b"four"), "writing")
+        if (try Storage.list_keys(on, base)) is .Ok(now) { f.check(now.contains(k), "an object is not in the listing right after it was written: $k") }
+    }
+    want.sort_by { a, b => std.bytes.cmp(a, b) }
+    match (try Storage.list(on, base)) {
+        .Ok(all) => { f.check(in_order(paths(all)) == want, "list gives other names: ${std.text.join(paths(all), " ")}"); f.check(all.all({ o => o.size == 4 }), "list gives other sizes") }
+        .Err(e) => { let _ = f.works(Result<(), Error>.Err(e), "list") }
+    }
+    if (try Storage.list_strict(on, base)) is .Ok(all) { f.check(in_order(paths(all)) == want, "list_strict gives other names") } else { f.check(false, "list_strict fails") }
+    if (try Storage.list_keys(on, "${base}a/")) is .Ok(all) { f.check(in_order(all.clone()) == [want[1].clone(), want[2].clone(), want[3].clone()], "a listing below a/ gives other names: ${std.text.join(all, " ")}") } else { f.check(false, "a listing below a/ fails") }
+    match (try Storage.list_level(on, base)) {
+        .Ok(l) => f.check(in_order(l.dirs.clone()) == ["a", "a-b", "d e"] && l.files == ["c"], "list_level gives [${std.text.join(l.dirs, " ")}] [${std.text.join(l.files, " ")}]")
+        .Err(e) => { let _ = f.works(Result<(), Error>.Err(e), "list_level") }
+    }
+    f.check((try Storage.has_objects(on, "${base}a/")) == .Ok(true), "has_objects is false for a prefix with objects")
+    if (try Storage.delete_batch(on, want)) is .Ok(failed) { f.check(failed.is_empty(), "delete_batch fails") } else { f.check(false, "delete_batch fails") }
+    f.check((try Storage.has_objects(on, base)) == .Ok(false), "objects are listed after they were deleted")
+}
