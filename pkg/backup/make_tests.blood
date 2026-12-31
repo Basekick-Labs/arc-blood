@@ -1,0 +1,167 @@
+// A whole backup, with things that happen while it is made.
+namespace backup
+
+/// What happens during a backup, and what was seen.
+struct Plot {
+    flushes: u64 = 0
+    /// How often the log still has old rows.
+    pending: u64 = 0
+    /// Fails the flush with this number, or the copy of the file with this number.
+    bad_flush: u64 = 0
+    bad_copy: u64 = 0
+    /// The server stops when this file is copied.
+    stop_at: u64 = 0
+    copies: u64 = 0
+    stopped: bool = false
+    /// Of each copy, whether compaction had to wait.
+    held: str = ""
+    links: bool = true
+}
+
+fn is_held() -> bool needs { compaction.FileLocks } {
+    let hold = compaction.FileLocks.hold("", std.time.seconds(0)) catch { compaction.Busy { .. } => return true, std.tasks.Cancelled {} => return true }
+    compaction.FileLocks.release(move hold)
+    false
+}
+
+/// Rows are stored by each flush: a file, and then the schema anchor that knows its columns.
+layer Arriving(move p: std.sync.Shared<std.sync.Mutex<Plot>>): ingest.Buffer needs { ingest.Buffer, storage.Storage } {
+    fn flush_all(_which: ingest.FlushScope, _budget_ns: u64) fails { ingest.FlushError } {
+        let (n, bad) = p.with_mutex { mut s => { s.flushes += 1; (s.flushes, s.bad_flush == s.flushes) } }
+        if bad { fail ingest.FlushError { message: "disk full" } }
+        try { data("$DAY/f$n.parquet", 10 + n)?; storage.Storage.write(.Hot, "_schema/s/cpu.parquet", Vec.filled(n, 9u8))? } catch { storage.Error { text, .. } => fail ingest.FlushError { message: text } }
+    }
+    ..
+}
+
+layer Waiting(move p: std.sync.Shared<std.sync.Mutex<Plot>>): wal.Wal needs { wal.Wal } {
+    fn position() -> u64 { 7 }
+    fn pending_before(_database: str, position: u64) -> u64 {
+        assert position == 7
+        p.with_mutex { mut s => { let n = s.pending; s.pending = n.saturating_sub(1); n } }
+    }
+    ..
+}
+
+layer Copying(move p: std.sync.Shared<std.sync.Mutex<Plot>>): storage.Storage needs { storage.Storage, compaction.FileLocks, std.tasks.Tasks } {
+    fn begin(on: storage.StoreId, key: str, opts: storage.WriteOpts) -> storage.Writer fails { storage.Error } {
+        if key.contains("/data/") {
+            let held = is_held()
+            let (bad, stop) = p.with_mutex { mut s =>
+                s.copies += 1
+                s.held = "${s.held}${if held { "h" } else { "-" }}"
+                (s.bad_copy == s.copies, s.stop_at == s.copies)
+            }
+            // The scope of the backup is cancelled by [[run]].
+            if stop {
+                p.with_mutex { mut s => s.stopped = true }
+                while !std.tasks.scope_cancelled() { let _: Option<()> = try std.tasks.sleep(std.time.millis(1)) }
+            }
+            if bad { fail storage.Error { kind: .NoSpace, text: "no space left on device" } }
+        }
+        storage.Storage.begin(on, key, opts)?
+    }
+    ..
+}
+
+layer Linking(move p: std.sync.Shared<std.sync.Mutex<Plot>>): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if !p.with_mutex({ mut s => s.links }) { fail std.sys.io(.NotPermitted, "") }
+        std.sys.Fs.link_os(from, to)?
+    }
+    ..
+}
+
+/// Runs a backup of a store with the files `old` (3 bytes) and `t/net/c` (5 bytes). Returns why it failed,
+/// "" if it did not, and the keys at the destination without the id.
+fn run(dir: str, plot: Plot, databases: Vec<str>, waits: Waits) -> (str, str, Plot) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { storage.Error, compaction.Busy, std.tasks.Cancelled, std.sys.IoError } {
+    let p: std.sync.Shared<std.sync.Mutex<Plot>> = std.sync.Shared.new_mutex(plot.clone())
+    defer std.sync.Shared.release_mutex(move p)
+    let why = ""
+    let keys = ""
+    provide {
+        Linking(std.sync.Shared.share(p)), storage.Storage.Local(stores(dir)), compaction.FileLocks.Live(""), compaction.OpenJobs.Live, Operations.Live,
+        ingest.FlushStore.Hot, ingest.Schemas.Off, ingest.FlushEvents.Ignore, storage.NameTime.Live, wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}),
+        Arriving(std.sync.Shared.share(p)), Waiting(std.sync.Shared.share(p)), Copying(std.sync.Shared.share(p)),
+    } {
+        data("$DAY/old.parquet", 3)?
+        data("t/net/2026/03/01/c.parquet", 5)?
+        begin_reading()?
+        let _ = Operations.take("backup")
+        scope {
+            let whole = std.tasks.scope_token()
+            let stopper = fork {
+                while !p.with_mutex({ mut s => s.stopped }) && !std.tasks.scope_cancelled() { let _: Option<()> = try std.tasks.sleep(std.time.millis(1)) }
+                whole.cancel()
+            }
+            why = match try make_backup(Wanted { id: ID.clone(), databases: databases.clone() }, Settings { instance_id: "me", operation_timeout: std.time.seconds(3600) }, waits, "1.2") { .Ok(_) => "", .Err(e) => e.text.clone() }
+            std.tasks.scope_token().cancel()
+            stopper.join_ok()
+        }
+        assert !is_held()
+        let all = storage.Storage.list_keys(STORE, "")?
+        for k in storage.Storage.list_staged(STORE, "")? { all.push("${k.path}(part)") }
+        keys = std.text.join(all.map({ k => k.replace("$ID/", "") }), " ")
+        let made: Option<Record> = match move (try read_manifest(ID)) { .Ok(m) => move m, .Err(_) => .None }
+        if made is .Some(m) {
+            keys = "$keys | ${m.count("total_files")} files ${m.count("total_size_bytes")} bytes ${m.count("auxiliary_files")} anchors ${m.count("compaction_state_files")} parked"
+        }
+        keys = "$keys${if storage.Storage.list_keys(.Hot, "$LINK_DIR/")?.is_empty() { "" } else { " links" }}"
+    }
+    (why, keys, p.with_mutex { mut s => s.clone() })
+}
+
+test "a backup has the rows of one moment, and the anchors that know their columns" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        for links in [true, false] {
+            let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+            defer tmp.close() ?? ()
+            let (why, keys, p) = run(tmp.path(), Plot { links, pending: 2 }, [], Waits {})?
+            assert why == ""
+            // Three flushes until the log had no old rows. The fourth comes after the files were chosen; the anchor is its.
+            assert keys == "data/_schema/s/cpu.parquet data/$DAY/f1.parquet data/$DAY/f2.parquet data/$DAY/f3.parquet data/$DAY/old.parquet data/t/net/2026/03/01/c.parquet index.json manifest-files.json manifest.json | 6 files 48 bytes 1 anchors 0 parked"
+            assert p.flushes == 4 && p.held == if links { "------" } else { "hhhhhh" }
+        }
+    }
+}
+
+test "a backup of one database" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let (why, keys, _) = run(tmp.path(), Plot {}, ["t"], Waits {})?
+        assert why == "" && keys == "data/t/net/2026/03/01/c.parquet index.json manifest-files.json manifest.json | 1 files 5 bytes 0 anchors 0 parked"
+        let dir = "${tmp.path()}/b/$ID"
+        let index = std.sys.Fs.read_text("$dir/index.json")?
+        assert index.contains("\"scope\": [\n    \"t\"\n  ]") && index.contains("\"status\": \"complete\"")
+    }
+}
+
+test "a backup that fails leaves nothing behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let cases = [
+            (Plot { bad_flush: 1 }, "the rows in memory cannot be stored: disk full"),
+            (Plot { bad_flush: 2 }, "the rows in memory cannot be stored: disk full"),
+            (Plot { bad_copy: 3 }, "$ID/data/_schema/s/cpu.parquet cannot be written: no space left on device"),
+            (Plot { bad_copy: 1, links: false }, "$ID/data/$DAY/f1.parquet cannot be written: no space left on device"),
+            (Plot { pending: 1_000_000 }, "rows that were accepted earlier are only in the write-ahead log, and it could not store them in time. The log says why"),
+        ]
+        for (plot, want) in cases {
+            let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+            defer tmp.close() ?? ()
+            let (why, keys, _) = run(tmp.path(), plot, ["s"], Waits { rows: std.time.millis(300) })?
+            assert why == want
+            assert keys == ""
+        }
+    }
+}
+
+test "a stop leaves an incomplete run, which cannot be restored, and its links" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let (why, keys, _) = run(tmp.path(), Plot { stop_at: 2 }, [], Waits {})?
+        assert why == "the server stops" && keys == "data/$DAY/f1.parquet index.json links"
+        assert std.sys.Fs.read_text("${tmp.path()}/b/$ID/index.json")?.contains("\"status\": \"started\"")
+    }
+}
