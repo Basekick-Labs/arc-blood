@@ -90,11 +90,16 @@ Without `status` there is only the live half, for cases that need something a re
 | `object` | put objects in the bucket, or files in `data/arc`: `{ "s/cpu/notes.txt" = "text" }`, or many: `{ "s/{}.txt" = 1100 }`. |
 | `copy` | copy every object or file whose key starts with the first text to the same key with the second text in its place: `["in/s/", "other/s/"]`. |
 | `age` | `true`: stop, move the time in every data file's name back by two days, start. Compaction leaves young files alone. The mask shows it: `<flush-2d>` |
+| `until` | a list of statuses: the request is repeated until the answer has `"status"` with one of them, at most 30 s. Only the last answer is compared. For background jobs |
+| `file` | `{ "data/backups/x/manifest.json" = "text" }`: writes files in the server's working directory while it runs |
+| `remove` | a list of patterns: deletes what matches, and fails if nothing does |
 | `wait` | seconds to wait before the request, for things a server does shortly after start |
 | `status` | what the author expects. `record` refuses an answer with another status, so a case cannot silently test something else |
+
+With `backups = true` a case also compares `data/backups` after the last stop. `config` is the text of an `arc.toml` that is there before the first start.
 
 Give rows fixed timestamps, and flush before you query: Arc does not query its write buffer.
 
 ## Using the answers without a server
 
-`golden/<unit>/<case>.json` holds each request (`body`, or `body_b64` when it is not UTF-8) and its answer, so a unit test can feed the request to `handle()` and compare. `<kind>` marks a masked value. `golden/<unit>/<case>.data/` is a data directory Go Arc wrote: real Parquet files and, for `auth/persist` and `swap`, a real `arc.db`.
+`golden/<unit>/<case>.json` holds each request (`body`, or `body_b64` when it is not UTF-8) and its answer, so a unit test can feed the request to `handle()` and compare. `<kind>` marks a masked value. `golden/<unit>/<case>.data/` is a data directory Go Arc wrote: real Parquet files and, for `auth/persist`, `backup` and `swap`, a real `arc.db`.

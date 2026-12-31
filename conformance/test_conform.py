@@ -549,5 +549,46 @@ class Folder(unittest.TestCase):
                 f.copy("none/", "s/")
 
 
+class Backups(unittest.TestCase):
+    ID = "backup-" + now(fmt="%Y%m%d-%H%M%S") + "-0123abcd"
+
+    def test_ids(self):
+        old = "backup-20240101-000000-0123abcd"
+        self.assertEqual(c.normalise_json(f'{{"error":"no {self.ID}/x, no {old}"}}', {}), f'{{"error":"no backup-<now>-<hex>/x, no {old}"}}')
+        for wrong in (self.ID + "0", self.ID[:-1], self.ID.upper()):
+            self.assertEqual(c.mask_backup(wrong, c.Clock()), wrong)
+
+    def rig(self, d, change=None):
+        """A backup with one file, as a server would leave it."""
+        data = Path(d) / "data/backups" / self.ID / "data/s/cpu"
+        data.mkdir(parents=True)
+        (data / "a.txt").write_bytes(b"12345")
+        row = {"path": "s/cpu/a.txt", "sha256": c.hashlib.sha256(b"12345").hexdigest(), "size_bytes": 5, **(change or {})}
+        text = json.dumps({"version": 1, "files": [row]}, separators=(",", ":"))
+        (data.parents[2] / "manifest-files.json").write_text(text)
+        (data.parents[2] / "manifest.json").write_text('{"total_size_bytes": 5, "size_bytes": 6}')
+        return {e["path"].split("/", 1)[1]: e.get("text") for e in c.snapshot_backups(d, None, c.Clock(), ())}
+
+    def test_sizes_and_hashes_must_be_those_of_the_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            got = self.rig(d)
+            self.assertIn('"sha256":"<sha256>","size_bytes":"<size>"', got["manifest-files.json"])
+            self.assertEqual(got["manifest.json"], '{"total_size_bytes": "<backup_bytes>", "size_bytes": 6}')
+        for change in ({"sha256": "0" * 64}, {"size_bytes": 4}, {"path": "s/cpu/b.txt"}):
+            with tempfile.TemporaryDirectory() as d:
+                self.assertNotIn("<sha256>", self.rig(d, change)["manifest-files.json"])
+
+    def test_a_difference_in_a_backup_is_reported(self):
+        doc = json.loads((Path(__file__).parent / "golden/backup/make.json").read_text())
+        self.assertEqual(c.compare_backups(doc, doc), [])
+        for n, e in enumerate(doc["backups"]):
+            bad = copy.deepcopy(doc)
+            bad["backups"][n]["mode"] = "644"
+            self.assertEqual(len(c.compare_backups(doc, bad)), 1, e["path"])
+            del bad["backups"][n]
+            self.assertEqual(len(c.compare_backups(doc, bad)), 1, e["path"])
+        self.assertTrue(c.compare_backups(doc, {}))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -19,6 +19,7 @@ A unit's behaviour counts as ported when its cases are marked `pass` and `confor
 | Files under `data/arc` | names, with a flush time that is about now; modes; directories, empty ones too; the text of files that are not Parquet | `_arc_write_check/`; what a server had written when a case ends with a kill (it is compared after recovery) |
 | Parquet | schema, rows in file order, compression, per-column statistics and null counts, row groups, key-value metadata, the fields inside `ARROW:schema` | column order in data files; `created_by`, format version and encodings are notes, shown with `-v` |
 | `data/wal`, with `ARC_WAL_ENABLED` | names, modes and the size of the reserve file, after the last stop; whether a log has entries | the bytes of a log. That Go Arc can read the engine's log is checked only with `--go`, so not in CI |
+| `data/backups`, for cases with `backups` | names, modes, every text file, Parquet files as in `data/arc`; the hash and size of each file in `manifest-files.json` against the file itself; in the copy of `arc.db` its integrity and the tables of `db`; `arc.toml` and copies of it | the random part of an id; which database a size in `manifest.json` belongs to, as long as it is the size of one of them |
 | `arc.db` | mode 0600; for tables a case names in `db`: columns, indexes, AUTOINCREMENT and rows | tables no case names |
 | The rest of the working directory | no file that Go Arc does not leave, no file with the admin token in it (the log included), no process left behind | contents, such as `.tmp/` |
 | Reading each other's data | the engine under test on Go's directory, and that directory afterwards; Go on the engine's directory when `--go` is given. The `swap` cases do this there and back in one directory | what a token made by Go Arc is worth to the engine, and everything the engine wrote and Go must read, are checked only with `--go`, so not in CI |
@@ -79,6 +80,7 @@ Things an implementer would probably get wrong:
 |---|---:|---|
 | `delete.toml` | 20 | row delete: refusals, clauses, dry runs, limits, rewritten and removed files, buffered rows, time keywords, deletes by time, row order, similar names, daily and many files, a crash with the WAL on, files left out by the time in their path, a restart |
 | `s3.toml` | 7 | storage on S3: writes, queries, a restart, a prefix, names that start alike, objects Arc did not write, more than 1000 objects, a damaged object, and changing the binary on a compacted day |
+| `backup.toml` | 16 | backups of everything and of some databases, listing, deleting, who may use them, damaged and foreign backups; restoring data, tokens and the configuration; a backup made by the other engine, and an `arc.db` staged by one engine and applied by the other |
 | `swap.toml` | 7 | changing the binary on the same data, there and back: rows, a kill, tokens, compacted days, late rows after compaction, retention, a continuous query |
 | `milestone-1.toml` | 4 | the first shared target: bootstrap token, write, flush, query, JSON answer |
 | `health.toml` | 4 | health, readiness, routing, auth off |
@@ -97,7 +99,7 @@ Things an implementer would probably get wrong:
 
 The history of a failed continuous query holds DuckDB's own message, and is compared exactly: both engines use DuckDB 1.5.6. Changing that version means recording again.
 
-Not covered yet: swapping with an Arc older than the reference, that a change moves `updated_at`, a continuous query on the Iceberg database, the remote write limits on series, samples, labels and cells, the entries of `/api/v1/logs`, points of the metrics time series, a damaged or full WAL, compaction beyond what the `swap` cases do, scheduled runs of retention and continuous queries, what a row delete could not finish, S3 failures (wrong keys, no bucket, an outage) and stores other than SeaweedFS, Azure, GCS, clusters, TLS, load and concurrency.
+Not covered yet: swapping with an Arc older than the reference, that a change moves `updated_at`, a continuous query on the Iceberg database, the remote write limits on series, samples, labels and cells, the entries of `/api/v1/logs`, points of the metrics time series, a damaged or full WAL, compaction beyond what the `swap` cases do, scheduled runs of retention and continuous queries, what a row delete could not finish, backups while the server writes or compacts, a restore that is cut off, named backup targets, S3 failures (wrong keys, no bucket, an outage) and stores other than SeaweedFS, Azure, GCS, clusters, TLS, load and concurrency.
 
 ## Slices
 

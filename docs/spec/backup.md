@@ -12,7 +12,7 @@ Every route needs an admin token when authentication is on. With `backup.enabled
 | Route | Answer |
 |---|---|
 | `POST /api/v1/backup` | 202 `{"message":"Backup started","status":"running"}`, with `databases` if the backup is limited to some [run] |
-| `GET /api/v1/backup` | 200 `{"backups":[...],"count":n}`, newest first [run] |
+| `GET /api/v1/backup` | 200 `{"backups":[...],"count":n}`, sorted by id, so the oldest first [run] |
 | `GET /api/v1/backup/status` | 200 `{"status":"idle"}`, or the progress of the last operation [run] |
 | `GET /api/v1/backup/targets`, `POST /api/v1/backup/targets/check` | write checks of the destinations |
 | `GET /api/v1/backup/:id` | 200 the manifest, with `targets` and similar fields if it spans several; 400 `Invalid backup ID format`; 404 `Backup not found`; 503 if the destination cannot be read |
@@ -21,7 +21,7 @@ Every route needs an admin token when authentication is on. With `backup.enabled
 
 - One operation runs at a time. A second one gets 409 `{"error":"A backup or restore operation is already in progress","status":...,"operation":...}`.
 - An id is `backup-YYYYMMDD-HHMMSS-` and 8 hex digits, and must match `^backup-\d{8}-\d{6}-[a-f0-9]{8}$`.
-- `POST /backup` accepts an empty body. A body needs `Content-Type: application/json`. Fields: `include_metadata` and `include_config` (both true by default, false with `databases`), `databases` (at most 256; unknown ones are 400 with `unknown_databases`). A limited backup never contains `arc.db`: asking for it is 400.
+- `POST /backup` accepts an empty body. A body needs `Content-Type: application/json`. Fields: `include_metadata` and `include_config` (both true by default, false with `databases`), `databases` (at most 256; unknown ones are 400 with `unknown_databases`, a repeated one is 400, and an empty list means all [run]). A limited backup never contains `arc.db`: asking for it is 400.
 - `POST /backup/restore` fields: `backup_id`, `confirm` (must be true), `restore_data` (default true), `restore_metadata` (default true), `restore_config` (default false), `mode`. While `auth.platform_token` is set, `restore_config` is 403.
 - An id that does not exist is still answered with 202, and the operation then fails [run].
 - The list also has `filtered_foreign` and `hint` when another instance wrote backups to the same place (`?include_foreign=true` lists them), `incomplete_runs` for runs without a manifest, and `warning` with `unreachable_targets`.
@@ -162,7 +162,7 @@ If the staged file fails a check, the server does not start, and `arc.db` is unc
 
 **A restored `arc.db` brings back the state of that time.** Revoked tokens work again, and newer ones are gone. Continuous queries continue from their old position and can write windows again that are already there. The answer says both. `restore_metadata: false` leaves `arc.db` alone. `license_clock.json` is never restored.
 
-**`restore_config`** is refused before anything changes if:
+**`restore_config`** does nothing if the backup has no configuration file, as in Go [run]. Otherwise it is refused before anything changes if:
 
 - the server was started without a configuration file, or the file or its directory cannot be written, or the file cannot be replaced by a rename (a mounted file, for example);
 - this port would not start with the restored file. Go Arc's can turn on features that are not ported;
