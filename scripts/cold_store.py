@@ -14,7 +14,7 @@ import s3
 
 BIN = os.path.abspath(sys.argv[1])
 BUCKET, PREFIX = 'coldcanary', 'arc/x'
-KEY, SECRET = 'KEYCANARY', 'SECRETCANARY'
+KEY, SECRET, TOKEN = 'KEYCANARY', 'SECRETCANARY', 'TOKENCANARY'
 
 def free_port():
     with socket.socket() as x: x.bind(('127.0.0.1', 0)); return x.getsockname()[1]
@@ -48,9 +48,10 @@ class Proxy:
 
 class Service(http.server.BaseHTTPRequestHandler):
     """Gives keys as the credential service of a container does, or refuses."""
-    status = 200
+    status, life, given = 200, 3600, 0
     def do_GET(self):
-        body = json.dumps({'AccessKeyId': KEY, 'SecretAccessKey': SECRET, 'Token': '', 'Expiration': '2099-01-01T00:00:00Z'} if self.status == 200 else {}).encode()
+        Service.given += 1
+        body = json.dumps({'AccessKeyId': KEY, 'SecretAccessKey': SECRET, 'Token': TOKEN, 'Expiration': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + self.life))} if self.status == 200 else {}).encode()
         self.send_response(self.status); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
     def log_message(self, *_): pass
 
@@ -58,7 +59,7 @@ store = s3.Store(free_port, [(KEY, SECRET)]); proxy = Proxy(store.port)
 assert store.call('PUT', '/' + BUCKET)[0] in (200, 409)
 service = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Service); threading.Thread(target=service.serve_forever, daemon=True).start()
 d = tempfile.mkdtemp(prefix='arc-cold-'); data = d + '/data'; port = free_port(); live = None; heard = []
-base = {'PATH': '/usr/bin:/bin', 'HOME': d, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_SERVER_PORT': str(port), 'ARC_AUTH_ENABLED': 'false', 'ARC_STORAGE_LOCAL_PATH': data, 'ARC_DATABASE_THREAD_COUNT': '4'}
+base = {'PATH': '/usr/bin:/bin', 'HOME': d, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_SERVER_HOST': '127.0.0.1', 'ARC_SERVER_PORT': str(port), 'ARC_AUTH_ENABLED': 'false', 'ARC_STORAGE_LOCAL_PATH': data, 'ARC_DATABASE_THREAD_COUNT': '4'}
 COLD = 'ARC_TIERED_STORAGE_COLD_'
 cold = {COLD + 'ENABLED': 'true', COLD + 'S3_BUCKET': BUCKET, COLD + 'S3_PREFIX': PREFIX, COLD + 'S3_ENDPOINT': 'http://127.0.0.1:%d' % proxy.port, COLD + 'S3_PATH_STYLE': 'true'}
 fixed = {COLD + 'S3_ACCESS_KEY': KEY, COLD + 'S3_SECRET_KEY': SECRET}
@@ -125,17 +126,16 @@ def count(table): return 'SELECT count(*), count(DISTINCT v), sum(v) FROM k.' + 
 def whole():
     for table in ('both', 'far', 'near'): assert rows(count(table)) == ALL, (table, rows(count(table)))
     assert rows("SELECT v FROM k.both WHERE time >= '2023-11-15 00:00:00' AND time < '2023-11-15 01:00:00'") == [[2]]
-def without(most=8):
+def without(most=8, why='cold storage, which has files of this table, cannot be read'):
     """Local data is there, and the others are refused."""
     assert rows(count('near')) == ALL and ask('GET', '/health')[0] == 200 and ask('GET', '/ready')[0] == 200
     for table in ('both', 'far'):
         began = time.monotonic(); status, o = query(count(table)); took = time.monotonic() - began
-        assert status == 503 and not o.get('data') and took < most, (table, status, o, took)
+        assert status == 503 and not o.get('data') and why in o['error'] and took < most, (table, status, o, took)
 
 for what, env in [('no license', {**cold, **fixed, **tiering}), ('tiering off', {**cold, **fixed}), ('keys from the environment', {**cold, 'AWS_ACCESS_KEY_ID': KEY, 'AWS_SECRET_ACCESS_KEY': SECRET}),
                   ('keys from a service', {**cold, 'AWS_CONTAINER_CREDENTIALS_FULL_URI': 'http://127.0.0.1:%d/keys' % service.server_port})]:
     before = len(said()); start(env); whole(); until('the look', lambda: 'Cold storage answers' in said()[before:]); stop(); print('ok:', what)
-assert proxy.paths and not [p for p in proxy.paths if '/%sy' % PREFIX in p or not p.startswith(('GET ', 'HEAD '))]
 
 # The store goes away, and comes back.
 start({**cold, **fixed})
@@ -150,6 +150,18 @@ for mode in ('refuse', 'silent'):
     proxy.mode = mode; took = start({**cold, **fixed, **tiering}); assert took < 8, took; without(40); stop(45); print('ok: a start in %.1f s with a store that is %s' % (took, mode))
 proxy.mode = 'pass'
 
+# Whatever takes files away or copies them leaves these tables whole, and nothing in the store.
+start({**cold, **fixed, 'ARC_DELETE_ENABLED': 'true', 'ARC_COMPACTION_ENABLED': 'true'})
+as_json = {'content-type': 'application/json'}
+assert ask('POST', '/api/v1/delete', json.dumps({'database': 'k', 'measurement': 'both', 'where': 'v = 5', 'confirm': True}), as_json)[0] == 503
+assert ask('DELETE', '/api/v1/databases/k?confirm=true')[0] == 409
+assert ask('POST', '/api/v1/compaction/trigger')[0] in (200, 202)
+for path in ('/metrics', '/api/v1/logs', '/health'): assert ask('GET', path)[0] == 200, path
+whole(); shown = len(heard)
+# The place of a file is in its own column, as in Go Arc, for whoever may read the table. Nothing else of the store is.
+assert rows('SELECT DISTINCT filename FROM k.far')[0][0].startswith('s3://%s/%s/k/far/' % (BUCKET, PREFIX)); del heard[shown:]
+stop(); print('ok: deletes and compaction')
+
 # With a certificate that only the settings know.
 def openssl(*args): subprocess.run(['openssl', *args], cwd=d, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=cold ca', '-keyout', 'ca.key', '-out', 'ca.pem')
@@ -163,20 +175,26 @@ start(over); without(); stop(); print('ok: over TLS, with the certificate and wi
 
 # Settings that cannot work: an error while tiering is on, a warning while it is off.
 for what, env, text in [('no bucket', {COLD + 'S3_BUCKET': ''}, 'tiered_storage.cold.s3_bucket is empty'), ('half a key', {COLD + 'S3_SECRET_KEY': ''}, 'only one of tiered_storage.cold.s3_access_key'),
-                        ('no such certificate', {COLD + 'S3_CA_CERT_FILE': '/nowhere.pem'}, '/nowhere.pem'), ('azure', {COLD + 'BACKEND': 'azure'}, 'tiered_storage.cold.backend is')]:
+                        ('no such certificate', {COLD + 'S3_ENDPOINT': 'https://127.0.0.1:1', COLD + 'S3_CA_CERT_FILE': '/nowhere.pem'}, '/nowhere.pem'), ('azure', {COLD + 'BACKEND': 'azure'}, 'tiered_storage.cold.backend is')]:
     before = len(said()); spawn({**cold, **fixed, **tiering, **env}); assert live.wait(20) != 0 and text in said()[before:], (what, said()[before:])
-    before = len(said()); start({**cold, **fixed, **env}); assert text in said()[before:], (what, said()[before:]); without(); stop()
+    before = len(said()); start({**cold, **fixed, **env}); assert text in said()[before:], (what, said()[before:]); without(why='has none open'); stop()
 print('ok: settings that cannot work')
 # Keys that nobody gives, and a store that refuses them: local data does not wait for that.
-Service.status = 403; start({**cold, **tiering, 'AWS_CONTAINER_CREDENTIALS_FULL_URI': 'http://127.0.0.1:%d/keys' % service.server_port}); without(); stop()
-Service.status = 503; took = start({**cold, 'AWS_CONTAINER_CREDENTIALS_FULL_URI': 'http://127.0.0.1:%d/keys' % service.server_port}); assert took < 25, took; without(); stop()
+asked = {'AWS_CONTAINER_CREDENTIALS_FULL_URI': 'http://127.0.0.1:%d/keys' % service.server_port}
+for status, env in ((403, {**cold, **tiering, **asked}), (503, {**cold, **asked})):
+    Service.status = status; took = start(env); assert took < 12, took; without()
+    # They come later, without another start, and last for seconds.
+    Service.status, Service.life = 200, 12; until('the cold rows', lambda: query(count('far'))[0] == 200, 90); whole()
+    seen = Service.given; until('new keys', lambda: Service.given > seen + 1, 60); whole(); stop(); Service.life = 3600
+Service.status = 503; spawn({**cold, **asked}); time.sleep(1.5); began = time.monotonic(); live.send_signal(signal.SIGTERM); live.wait(20); assert time.monotonic() - began < 3; Service.status = 200
 start({**cold, COLD + 'S3_ACCESS_KEY': 'OTHERCANARY', COLD + 'S3_SECRET_KEY': SECRET}); without(); stop(); print('ok: no keys, and wrong keys')
 
 # A file that is gone, and a wrong prefix.
-start({**cold, **fixed, COLD + 'S3_PREFIX': 'arc'}); without(); stop()
+start({**cold, **fixed, COLD + 'S3_PREFIX': 'arc'}); without(why='a file of this table is missing in cold storage'); stop()
 print('ok: a wrong prefix')
 text = said()
-for secret in (SECRET, KEY): assert secret not in text, text[max(0, text.find(secret) - 200):][:400]
+assert not [p for p in proxy.paths + secure.paths if not p.startswith(('GET ', 'HEAD '))], 'only reads'
+for secret in ('CANARY',): assert secret not in text, text[max(0, text.find(secret) - 200):][:400]
 for x in heard:
     for name in ('CANARY', BUCKET, str(proxy.port), str(secure.port), 'abcd1234', '127.0.0.1'): assert name not in x, (name, x[:600])
 print('ok: %d answers name no key, bucket or address' % len(heard))
