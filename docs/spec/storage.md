@@ -22,7 +22,7 @@ provide { Storage.Local([LocalStore { id: .Hot, path: "/var/lib/arc/data" }]) } 
 - A store that is not configured fails with `NotConfigured`. Go has a nil pointer there.
 - `admit_names` before the first write to a measurement; `check_names` before a query or delete, with `.None` for the measurement when there is only a database. `storage_glob` and every listing check by themselves.
 - `NameTime.after(now)` stamps new file names. Provide `NameTime.Live` once for the whole process.
-- Still to come, with the slice: `write_if_absent`, resume and the other staging calls, `move_object`, `sync`, `remove_all`, `list_unusable` (4); `health` (3); `copy`, `object_sha` (6).
+- Still to come, with the slice: `write_if_absent`, resume and the other staging calls, `move_object`, `remove_all`, `list_unusable` (4); `health` (3); `copy`, `object_sha` (6).
 - `open` and `next` stream; an empty chunk means the end. `upload` is the way to stream a write: nothing is visible at the key until `commit`.
 - An upload callback returns `Result`, because Blood cannot catch the open failure set of a callback **[run]**.
 - An `Unsupported` error replaces Go's failed type assertion. Section 6 lists which kind supports what. Callers that branch on support in Go should branch on `configured(on).kind`.
@@ -63,7 +63,7 @@ The root is made absolute and created with mode 0700. Directories are 0700 and f
 
 **Adopt** (`local.go:399`): takes a regular file by rename after setting mode 0600 and fsyncing it. If the chmod or rename fails, the error is `Unsupported`, the contents of the file are intact (its mode can be 0600 now) and the caller copies instead. A failed fsync is a hard error. If the directory fsync fails, a new object is removed again, so the source is gone too.
 
-**Sync**, not in Go: makes an object durable that another process wrote, with the file and every directory up to the root. Compaction recovery calls it before it deletes the inputs of a job that was cut off: the output can have its name without that name being on the disk.
+**Sync**, not in Go: makes an object durable that another process wrote, with the file and every directory up to the root. Compaction recovery calls it before it deletes the inputs of a job that was cut off: the output can have its name without that name being on the disk. It fails when the object is gone or replaced at the end. An object store only checks that the object exists. After a failed sync the object must be made again: on Linux a second sync can succeed although the bytes were lost. At the start, the names of the root and of the directories above it are synced too; Go does not do that.
 
 **Directories** (`local_durable.go`): created from the top down, with each parent fsynced, one task per directory at a time, cached (8192 entries). A directory removed by a concurrent delete is created again and the write retried. ENOENT means the directory is gone, and so does EINVAL on macOS. A file system that cannot fsync directories (EINVAL, ENOTSUP, ENOSYS) gets one warning and is accepted.
 
@@ -137,7 +137,7 @@ GCS also refuses negative offsets.
 
 | | Local | S3, Azure, GCS |
 |---|---|---|
-| resume, staging calls, adopt, `remove_dir`, `move_object`, `sync`, `remove_all` | yes | no |
+| resume, staging calls, adopt, `remove_dir`, `move_object`, `remove_all` | yes | no |
 | `copy`, `object_sha`, `sha` in `WriteOpts` | no | yes |
 | `write_if_absent` | yes | S3 and Azure only |
 | `list_strict` | fails if an entry vanishes during the walk | same as `list` |
