@@ -1,0 +1,362 @@
+/// The write buffer on simulated time, against a store that is slow or fails on request.
+namespace ingest
+
+priv struct Seen {
+    keys: Vec<str>
+    calls: u64
+    fail_from: u64
+    fail_to: u64
+    delay: i64
+    lost: Vec<str>
+}
+
+priv shareable service Spy {
+    fn call(key: str) -> bool;
+    fn wrote(key: str);
+    fn keys() -> Vec<str>;
+    /// Store calls `from` up to, but not including, `to` fail; the first is 1.
+    fn fail_calls(from: u64, to: u64);
+    /// Every store call takes this long.
+    fn slow(ms: i64);
+    fn delay_ns() -> i64;
+    fn lose(what: str);
+    fn lost() -> Vec<str>;
+}
+
+priv fn new_seen() -> std.sync.Shared<std.sync.Mutex<Seen>> {
+    std.sync.Shared.new_mutex(Seen { keys: [], calls: 0, fail_from: 0, fail_to: 0, delay: 0, lost: [] })
+}
+
+priv layer Spy.Mem: Spy {
+    let s: std.sync.Shared<std.sync.Mutex<Seen>> = new_seen()
+    fn call(_key: str) -> bool {
+        s.with_mutex { mut x => x.calls += 1; !(x.calls >= x.fail_from && x.calls < x.fail_to) }
+    }
+    fn wrote(key: str) { s.with_mutex { mut x => x.keys.push(key.clone()) } }
+    fn keys() -> Vec<str> { s.with_mutex { mut x => x.keys.clone() } }
+    fn fail_calls(from: u64, to: u64) { s.with_mutex { mut x => x.fail_from = from; x.fail_to = to } }
+    fn slow(ms: i64) { s.with_mutex { mut x => x.delay = ms * 1_000_000 } }
+    fn delay_ns() -> i64 { s.with_mutex { mut x => x.delay } }
+    fn lose(what: str) { s.with_mutex { mut x => x.lost.push(what.clone()) } }
+    fn lost() -> Vec<str> { s.with_mutex { mut x => x.lost.clone() } }
+}
+
+priv layer FlushEvents.Record: FlushEvents needs { Spy } {
+    fn stored(_file: StoredFile) {}
+    fn lost(r: LostRows) { Spy.lose("${r.database}/${r.measurement} lost ${r.rows}, stored ${r.rows_stored} in ${r.files_stored}: ${r.error}") }
+}
+
+/// Takes the time `Spy` says per write and, like a socket, fails when its scope is cancelled.
+priv layer FlushStore.Slow: FlushStore needs { storage.Storage, Spy, std.tasks.Tasks } {
+    fn put(key: str, body: [u8]) fails { storage.Error } {
+        if (try std.tasks.sleep(std.time.Duration { ns: Spy.delay_ns() })).is_err() { fail storage.Error { kind: .Other, text: "cancelled" } }
+        if !Spy.call(key) { fail storage.Error { kind: .Other, text: "disk on fire" } }
+        storage.Storage.write(.Hot, key, body)?
+        Spy.wrote(key)
+    }
+    fn admit(_database: str, measurement: str) fails { storage.Error } {
+        if measurement == "CPU" { fail storage.Error { kind: .MeasurementSpelling, text: "stored as cpu" } }
+        if measurement == "unknown" { fail storage.Error { kind: .Other, text: "disk on fire" } }
+    }
+}
+
+const HOUR0: i64 = 1_700_000_000_000_000
+
+/// `rows` rows with one float column, spread over `hours` hours.
+priv fn rows_of(rows: u64, name: str, hours: u64) -> Batch {
+    Batch {
+        time: Vec.from_fn(rows, { i => HOUR0 + (i % hours).to_i64() * HOUR_US }),
+        columns: [Column { name: name.clone(), values: .Double(Vec.filled(rows, 1.5)) }],
+    }
+}
+
+/// One step of a script. Times are in tenths of a second.
+priv enum Op {
+    /// Measurement, rows, column name.
+    Write(str, u64, str)
+    /// One row in each of `n` hours.
+    Hours(str, u64)
+    /// The same as `Write`, `after` later, while the script goes on.
+    Later(i64, str, u64, str)
+    Nap(i64)
+    Flush(Option<str>)
+    Fail(u64, u64)
+    Files
+    Stats
+    Lost
+    Close(u64)
+}
+
+priv fn write_line(m: str, move b: Batch, t0: u64) -> str needs { Buffer, std.tasks.Tasks } {
+    let r = match move (try Buffer.write("db", m, move b)) {
+        .Ok(_) => "ok",
+        .Err(e) => match move e { .Closing => "closing", .Churn => "churn", .Content { message } => message },
+    }
+    "${tenths(t0)} write $m: $r"
+}
+
+priv fn tenths(t0: u64) -> u64 needs { std.tasks.Tasks } { (std.tasks.fiber_now() - t0) / 100_000_000 }
+
+priv fn nap(n: i64) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.Duration { ns: n * 100_000_000 }) ?? () }
+
+priv fn step(op: Op, t0: u64) -> str needs { Buffer, Spy, std.tasks.Tasks } {
+    let text = match op {
+        .Write(m, n, c) => return write_line(m, rows_of(n, c, 1), t0),
+        .Hours(m, n) => return write_line(m, rows_of(n, "v", n), t0),
+        .Later(_, _, _, _) => "",
+        .Nap(n) => { nap(n); "" }
+        .Fail(a, b) => { Spy.fail_calls(a, b); "" }
+        .Flush(db) => match move (try Buffer.flush_all(db, 60_000_000_000)) { .Ok(_) => "flush: ok", .Err(e) => "flush: ${e.message}" },
+        .Files => {
+            let names: Vec<str> = []
+            for k in Spy.keys() { names.push(names_of(names_of(k).1).0.clone()) }
+            "files: ${std.text.join(names, " ")}"
+        }
+        .Stats => {
+            let s = Buffer.stats()
+            "stored ${s.stored_rows} lost ${s.lost_rows} buffered ${s.buffered_rows} queued ${s.queued_tasks} pending ${s.pending_tasks} deferred ${s.deferred}"
+        }
+        .Lost => "lost: ${std.text.join(Spy.lost(), "; ")}",
+        .Close(b) => "close: ${Buffer.close(b * 100_000_000)}",
+    }
+    if text.is_empty() { "" } else { "${tenths(t0)} $text" }
+}
+
+priv fn write_later(op: Op, t0: u64) -> str needs { Buffer, std.tasks.Tasks } {
+    let .Later(after, m, n, c) = op else { return "" }
+    nap(after)
+    write_line(m, rows_of(n, c, 1), t0)
+}
+
+priv layer Sim = {
+    std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, std.sys.MemFs, storage.NameTime.Live, Spy.Mem, FlushEvents.Record
+}
+
+/// Runs a script with the workers; every store write takes `ms`. The lines of what was seen, each
+/// with the time it was seen at.
+priv fn play(ms: i64, ops: Vec<Op>) -> Vec<str> needs { Buffer, Spy, std.tasks.Tasks } {
+    Spy.slow(ms)
+    scope {
+        let t0 = std.tasks.fiber_now()
+        let bg = fork { run_background() }
+        let late: Vec<std.tasks.Task<str, std.tasks.NoError>> = Vec.new_linear()
+        let out: Vec<str> = []
+        for i in 0..ops.len() {
+            if ops[i] is .Later(_, _, _, _) { late.push_linear(fork { write_later(ops[i], t0) }); continue }
+            let line = step(ops[i], t0)
+            if !line.is_empty() { out.push(line) }
+        }
+        Vec.drain_with(move late) { move t => out.push("late: ${t.join_ok()}") }
+        let _ = Buffer.close(0)
+        std.tasks.scope_token().cancel()
+        bg.join_ok()
+        out
+    }
+}
+
+test "rows are stored when they are old enough, not before" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        provide { Buffer.Live(BufferOptions {}) } { play(0, [.Write("cpu", 3, "v"), .Nap(49), .Files, .Nap(2), .Files, .Stats]) }
+    }
+    assert r == ["0 write cpu: ok", "49 files: ", "51 files: cpu", "51 stored 3 lost 0 buffered 0 queued 0 pending 0 deferred 0"]
+}
+
+test "a slow store of one measurement does not hold up the deadline of another" {
+    // a is stored at 25 s and b, written at 1 s, at 26 s.
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        provide { Buffer.Live(BufferOptions { flush_workers: 2 }) } { play(20_000, [.Write("a", 1, "v"), .Nap(10), .Write("b", 1, "v"), .Nap(251), .Files]) }
+    }
+    assert r[2] == "261 files: a b"
+}
+
+test "a full buffer is stored at once" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        provide { Buffer.Live(BufferOptions { max_buffer_size: 5 }) } { play(0, [.Write("cpu", 4, "v"), .Nap(1), .Files, .Write("cpu", 1, "v"), .Nap(1), .Files]) }
+    }
+    assert r[1] == "1 files: " && r[3] == "2 files: cpu"
+}
+
+test "other columns start another file, and the write does not wait for it" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        provide { Buffer.Live(BufferOptions {}) } { play(1000, [.Write("cpu", 2, "a"), .Write("cpu", 3, "b"), .Stats, .Flush(.None), .Files, .Stats]) }
+    }
+    assert r == [
+        "0 write cpu: ok", "0 write cpu: ok", "0 stored 0 lost 0 buffered 3 queued 1 pending 1 deferred 0",
+        "10 flush: ok", "10 files: cpu cpu", "10 stored 5 lost 0 buffered 0 queued 0 pending 0 deferred 0",
+    ]
+}
+
+test "a writer waits for room in the queue, and gets it when a worker takes a task" {
+    let o = BufferOptions { flush_workers: 1, flush_queue_size: 1 }
+    let ops: Vec<Op> = [.Write("cpu", 1, "a"), .Write("cpu", 1, "b"), .Nap(1), .Write("cpu", 1, "a"), .Write("cpu", 1, "b"), .Stats]
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        provide { Buffer.Live(o) } { play(1000, ops) }
+    }
+    // The worker holds a until 1.0 s, b is queued; the fourth write needs the place of b.
+    assert r == ["0 write cpu: ok", "0 write cpu: ok", "1 write cpu: ok", "10 write cpu: ok", "10 stored 1 lost 0 buffered 1 queued 1 pending 2 deferred 0"]
+}
+
+test "a writer gives up when the queue never has room" {
+    let o = BufferOptions { flush_workers: 1, flush_queue_size: 1, flush_timeout_seconds: 2 }
+    let ops: Vec<Op> = [.Hours("cpu", 3), .Write("cpu", 1, "b"), .Nap(1), .Write("cpu", 1, "c"), .Write("cpu", 1, "d")]
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        provide { Buffer.Live(o) } { play(1900, ops) }
+    }
+    assert r[3] == "21 write cpu: churn"
+}
+
+test "a full buffer that found no room in the queue is stored as soon as a worker is free" {
+    let o = BufferOptions { max_buffer_size: 5, flush_workers: 1, flush_queue_size: 1, max_buffer_age_ms: 3_600_000 }
+    let ops: Vec<Op> = [.Write("a", 5, "v"), .Nap(1), .Write("b", 5, "v"), .Write("c", 5, "v"), .Stats, .Nap(30), .Files]
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        provide { Buffer.Live(o) } { play(1000, ops) }
+    }
+    assert r[3] == "1 stored 0 lost 0 buffered 5 queued 1 pending 2 deferred 1" && r[4] == "31 files: a b c"
+}
+
+test "flush waits for what was written before it, also when a worker already has it" {
+    let o = BufferOptions { max_buffer_size: 5 }
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        provide { Buffer.Live(o) } { play(3000, [.Write("cpu", 5, "v"), .Nap(10), .Later(10, "mem", 5, "v"), .Flush(.None), .Files]) }
+    }
+    assert r == ["0 write cpu: ok", "30 flush: ok", "30 files: cpu", "late: 20 write mem: ok"]
+}
+
+test "flush of one database leaves the others alone" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        provide { Buffer.Live(BufferOptions {}) } { play(1000, [.Write("cpu", 1, "v"), .Flush(.Some("d")), .Files, .Flush(.Some("db")), .Files]) }
+    }
+    assert r == ["0 write cpu: ok", "0 flush: ok", "0 files: ", "10 flush: ok", "10 files: cpu"]
+}
+
+test "a failed flush is reported once, and the rows are counted as lost" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        provide { Buffer.Live(BufferOptions {}) } { play(0, [.Fail(1, 2), .Write("cpu", 5, "v"), .Flush(.None), .Flush(.None), .Stats, .Lost]) }
+    }
+    assert r == [
+        "0 write cpu: ok", "0 flush: failed to write to storage: disk on fire", "0 flush: ok",
+        "0 stored 0 lost 5 buffered 0 queued 0 pending 0 deferred 0",
+        "0 lost: db/cpu lost 5, stored 0 in 0: failed to write to storage: disk on fire",
+    ]
+}
+
+test "an hour that cannot be stored does not stop the later ones, three in a row do" {
+    let one = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        provide { Buffer.Live(BufferOptions {}) } { play(0, [.Fail(2, 3), .Hours("cpu", 5), .Flush(.None), .Stats]) }
+    }
+    assert one[2] == "0 stored 4 lost 1 buffered 0 queued 0 pending 0 deferred 0"
+    let three = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        provide { Buffer.Live(BufferOptions {}) } { play(0, [.Fail(2, 5), .Hours("cpu", 9), .Flush(.None), .Stats]) }
+    }
+    assert three[2] == "0 stored 1 lost 8 buffered 0 queued 0 pending 0 deferred 0"
+}
+
+test "a store that does not answer costs one timeout per file" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        provide { Buffer.Live(BufferOptions { flush_timeout_seconds: 7 }) } { play(60_000, [.Write("cpu", 1, "v"), .Flush(.None)]) }
+    }
+    assert r[1] == "70 flush: failed to write to storage: no answer within 7 s"
+}
+
+test "close stores everything, then refuses writes" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        provide { Buffer.Live(BufferOptions { flush_workers: 2 }) } { play(1000, [.Write("a", 1, "v"), .Write("b", 1, "v"), .Write("c", 1, "v"), .Close(100), .Write("a", 1, "v"), .Files, .Close(0)]) }
+    }
+    assert r == ["0 write a: ok", "0 write b: ok", "0 write c: ok", "20 close: true", "20 write a: closing", "20 files: a b c", "20 close: true"]
+}
+
+test "close gives up when its time is over, and says what is lost" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        provide { Buffer.Live(BufferOptions { flush_workers: 1 }) } { play(1000, [.Hours("a", 3), .Write("b", 1, "v"), .Close(15), .Nap(30), .Files, .Stats, .Lost]) }
+    }
+    // a is stopped after the file it was writing at 1.5 s; b never started.
+    assert r[2] == "15 close: false" && r[3] == "45 files: a a"
+    assert r[4] == "45 stored 2 lost 2 buffered 0 queued 0 pending 0 deferred 0"
+    assert r[5].contains("db/b lost 1, stored 0 in 0: stopped") && r[5].contains("db/a lost 1, stored 2 in 2: stopped")
+}
+
+test "close is not clean when an earlier flush lost rows" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        provide { Buffer.Live(BufferOptions {}) } { play(0, [.Fail(1, 2), .Write("a", 1, "v"), .Flush(.None), .Close(10)]) }
+    }
+    assert r[2] == "0 close: false"
+}
+
+test "a name in another spelling is refused at the write; a store that cannot tell refuses nothing" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        provide { Buffer.Live(BufferOptions {}) } { play(0, [.Write("cpu", 1, "v"), .Write("CPU", 1, "v"), .Write("unknown", 1, "v"), .Stats]) }
+    }
+    assert r[1] == "0 write CPU: stored as cpu" && r[2] == "0 write unknown: ok" && r[3].contains("buffered 2 ")
+}
+
+test "options that make no sense get Go's fallbacks" {
+    let l = limits_of(BufferOptions { max_buffer_size: -1, max_buffer_age_ms: -5, flush_workers: 0, flush_queue_size: -3, flush_timeout_seconds: 0 })
+    assert l.max_rows == 1 && l.age_ns == 0 && l.workers == 16 && l.queue == 100 && l.file_ns == 30 * SECOND
+    let big = limits_of(BufferOptions { max_buffer_age_ms: std.i64.MAX, flush_workers: std.i64.MAX, flush_timeout_seconds: std.i64.MAX })
+    assert big.workers == 1024 && big.age_ns == 86_400_000_000_000
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        provide { Buffer.Live(BufferOptions { max_buffer_age_ms: -5 }) } { play(0, [.Write("cpu", 1, "v"), .Nap(1), .Files]) }
+    }
+    assert r[1] == "1 files: cpu"
+}
+
+test "a batch that a flush could not store is refused" {
+    let good = rows_of(4, "v", 1)
+    assert good.fault() is .None
+    let short = rows_of(4, "v", 1)
+    short.columns[0].values = .Double([1.0])
+    assert short.fault() == .Some("a column whose length is not the number of rows")
+    let mask = rows_of(4, "v", 1)
+    mask.columns[0].valid = .Some([true])
+    assert mask.fault() == .Some("a column whose length is not the number of rows")
+    let twice = rows_of(1, "v", 1)
+    twice.columns.push(Column { name: "v", values: .Int64([1]) })
+    assert twice.fault() == .Some("columns that repeat or are not in name order")
+    let order = rows_of(1, "v", 1)
+    order.columns.push(Column { name: "a", values: .Int64([1]) })
+    assert order.fault() == .Some("columns that repeat or are not in name order")
+    assert rows_of(1, "Time", 1).fault() == .Some("a column named time")
+}
+
+test "sort keys: the last rule of a measurement wins, spaces are cut, errors as in Go" {
+    let k = SortKeys.parse(["cpu:host, region", " mem : a", "cpu: host"], " x,,y ")?
+    assert k.of("cpu") == ["host"] && k.of("mem") == ["a"] && k.of("other") == ["x", "y"]
+    assert (try SortKeys.parse(["cpu"], "")) is .Err(e) && e.message == "invalid sort key format: cpu (expected 'measurement:col1,col2')"
+    assert (try SortKeys.parse([" :a"], "")) is .Err(f) && f.message == "empty measurement name in sort key:  :a"
+    assert (try SortKeys.parse(["cpu:a,"], "")) is .Err(g) && g.message == "empty sort key in: cpu:a,"
+}
+
+// Real threads and a real disk: every accepted row is in exactly one file.
+test "eight writers, changing columns, short ages and a small queue lose and repeat nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, storage.NameTime.Live, FlushEvents.Ignore } {
+        let tmp = std.r#test.TempDir.with_prefix("ingest")?
+        defer tmp.close() ?? ()
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: tmp.path() }]), FlushStore.Hot } {
+            provide { Buffer.Live(BufferOptions { max_buffer_size: 500, max_buffer_age_ms: 20, flush_workers: 3, flush_queue_size: 2 }) } {
+                let r = scope {
+                    let bg = fork { run_background() }
+                    let ids: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7]
+                    let sent = std.tasks.par_map(ids, { w =>
+                        let n: u64 = 0
+                        for i in 0..200 {
+                            let name = if w == 0 && i % 50 == 0 { "other" } else { "v" }
+                            if (try Buffer.write("db", "m${i % 5}", rows_of(10, name, 2))).is_ok() { n += 10 }
+                            if w == 1 && i % 40 == 0 { let _ = try Buffer.flush_all(.None, 60_000_000_000) }
+                        }
+                        n
+                    })
+                    let clean = Buffer.close(60_000_000_000)
+                    bg.join_ok()
+                    let total: u64 = 0
+                    for n in sent { total += n }
+                    (total, clean)
+                }
+                let rows: u64 = 0
+                for k in storage.Storage.list_keys(.Hot, "db/")? {
+                    rows += parquet.read_metadata_slice(storage.Storage.read(.Hot, k)?)?.num_rows.to_u64()
+                }
+                assert r.1 && r.0 == 16_000 && rows == 16_000 && Buffer.stats().stored_rows == 16_000
+            }
+        }
+    }
+}
