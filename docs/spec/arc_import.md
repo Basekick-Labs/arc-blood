@@ -47,7 +47,7 @@ The first match answers, as `{"error": ...}`. Nothing is written unless the row 
 | 18d | the buffer is closing | 503 `import rejected (retry): <why>` |
 | 19 | a write fails before any row is written | 400 for the content, else 503: `failed to ingest CSV data: <why>`; with `Retry-After: 5` when the log refuses it **[R]** |
 | 20 | a write fails after that | 500 `import stopped after writing <n> rows; running the whole file again writes them again: <why>` with `rows_written`, `stopped_at_measurement` and `written_measurements`. The rows stay **[R]** |
-| 21 | the last flush fails | 500 `failed to flush imported data; the rows were accepted and may still be stored, check before running the file again: <why>` **[R]** |
+| 21 | a flush with rows of this import failed, or the server stops while the import waits for the last one | 500 `failed to flush imported data; the rows were accepted and may still be stored, check before running the file again: <why>` **[R]** |
 | 22 | success | 200 `{"result":{"columns","database","duration_ms","measurement","partitions_created","rows_imported","time_range_max","time_range_min"},"status":"ok"}`, keys in Go's struct order |
 
 Rows are checked in chunks of 100,000, fewer for wide files (1,000,000 cells): 15 in an earlier chunk wins over 16.
@@ -103,7 +103,7 @@ store. A flush that loses rows of this import ends it with row 20 or 21, wheneve
 
 A delete of the database waits until the import has ended, and an import that comes later is refused.
 When the server stops, an import ends at its next step, also while it waits for the store: 503 before a row is written,
-the answer of row 20 after.
+the answer of row 20 after, and that of row 21 once all rows are written and it waits for their files.
 
 A line protocol file is read in the same two passes. A gzip file is unpacked piece by piece in both, so its content is never
 in memory as a whole. The first pass keeps the measurements and columns of the file, not its rows, and refuses
