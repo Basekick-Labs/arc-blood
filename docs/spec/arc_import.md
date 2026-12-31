@@ -150,4 +150,4 @@ holds binary values, and a spelling of a measurement that the storage cannot tak
 - A number with underscores that is also out of range, such as `0x_1p2000000`, is named `invalid syntax` with an `epoch_*` format.
 - A fractional time beyond the range of 64-bit microseconds is stored as the nearest end of it.
 - TLE: a measurement whose name the storage cannot take beside a stored one is refused with 400 and the reason alone.
-- A batch that the log refuses gets no `X-Arc-Ingest-Refused`.
+- A batch that the log refuses gets no `X-Arc-Ingest-Refused`. An import that is refused at its start has it, for the same reasons as other writes: `buffer_full`, `wal_disk`, `storage_disk`.

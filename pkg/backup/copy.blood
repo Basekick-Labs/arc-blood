@@ -1,0 +1,101 @@
+/// Hard links that keep the chosen files while the server goes on, and the copy to the destination.
+namespace backup
+
+/// Links of a running backup, below the storage root: `_backup_links/<id>/<n>`. Numbers without an
+/// extension, because Go Arc's backup takes every `.parquet` below the root, and a long key would not
+/// fit below another directory.
+const LINK_DIR: str = "_backup_links"
+
+fn link_key(id: str, n: u64) -> str { "$LINK_DIR/$id/$n" }
+
+/// The key to copy a file from, the file it stands for, and its size if it cannot have changed.
+struct Source { from: str, path: str, size: Option<u64> }
+
+/// Links the files, so that they can be read after the hold is released. `false` when the file system
+/// refuses a link: then the files must be copied before the hold is released. The caller removes what is
+/// there with [[remove_links]], also after a failure. `links` are files that are symbolic links: their
+/// targets are linked.
+fn link_files(id: str, files: Vec<storage.ObjectInfo>, links: Set<str>, first: u64, stop: || -> Option<str>) -> bool needs { storage.Storage, std.sys.Fs, std.Log } fails { CannotBackUp } {
+    let .Some(store) = storage.Storage.configured(.Hot) else { fail CannotBackUp { text: "the data directory is not configured" } }
+    for dir in ["${store.root}$LINK_DIR", "${store.root}$LINK_DIR/$id"] {
+        if (try std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(dir), 0o700)) is .Err(e) && e.kind != .Exists { return refused(dir, e) }
+    }
+    for i in 0..files.len() {
+        if stop() is .Some(why) { fail CannotBackUp { text: why } }
+        let path = "${store.root}${files[i].path}"
+        if links.contains(files[i].path) { path = std.sys.Fs.resolve(path) catch { e => fail CannotBackUp { text: "${files[i].path}: ${e.kind.message()}" } } }
+        let from = std.path.OsPath.from_str(path)
+        let to = std.path.OsPath.from_str("${store.root}${link_key(id, first + i)}")
+        if (try std.sys.Fs.link_os(from, to)) is .Err(e) {
+            // Nothing in this server removes a file while there is a hold of it.
+            if e.kind == .NotFound { fail CannotBackUp { text: "${files[i].path} disappeared while the backup was made" } }
+            return refused(files[i].path, e)
+        }
+    }
+    true
+}
+
+priv fn refused(what: str, e: std.sys.IoError) -> bool needs { std.Log } {
+    std.Log.warn("The data directory takes no hard links, so compaction, deletes and retention wait until the backup has copied the data", [.Str("path", what), .Str("error", e.kind.message())])
+    false
+}
+
+/// Removes the links of one backup, or of all when `id` is empty. What stays is tried again at the next
+/// start; until then it keeps the space of files that are deleted.
+fn remove_links(id: str) needs { storage.Storage, std.Log } {
+    let under = if id.is_empty() { LINK_DIR.clone() } else { "$LINK_DIR/$id" }
+    let failed: Option<storage.Error> = .None
+    match move (try storage.Storage.list_keys(.Hot, "$under/")) {
+        .Err(e) => failed = .Some(e)
+        .Ok(keys) => {
+            match move (try storage.Storage.delete_batch(.Hot, keys)) {
+                .Err(e) => failed = .Some(e)
+                .Ok(list) => for f in list { failed = .Some(f.error.clone()) }
+            }
+            let dirs: Vec<str> = []
+            for k in keys { let d = std.path.parent(k) ?? LINK_DIR.clone(); if !dirs.contains(d) { dirs.push(d) } }
+            for d in dirs { let _: Option<()> = try storage.Storage.remove_dir(.Hot, d) }
+        }
+    }
+    if !id.is_empty() { let _: Option<()> = try storage.Storage.remove_dir(.Hot, under) }
+    let _: Option<()> = try storage.Storage.remove_dir(.Hot, LINK_DIR)
+    if failed is .Some(e) { std.Log.warn("Links of a backup could not be removed; the next start tries again", [.Str("path", under), .Str("error", e.text)]) }
+}
+
+const CHUNK: u64 = 1 << 20
+
+/// Copies one object to the key `to` of the destination; `name` is for messages. Returns the
+/// SHA-256 in hex and the length.
+/// It fails when the object does not have `size` bytes, if that is given, and when `stop` gives a
+/// reason, which it asks before each chunk. After a failure nothing is left at the destination.
+fn copy_file(name: str, from: str, to: str, size: Option<u64>, stop: || -> Option<str>) -> (str, u64) needs { storage.Storage } fails { CannotBackUp } {
+    let r = storage.Storage.open(.Hot, from, 0) catch { e => fail CannotBackUp { text: "$name cannot be read: ${e.text}" } }
+    defer storage.Storage.close(move r)
+    let w = storage.Storage.begin(STORE, to, storage.WriteOpts { size }) catch { e => fail CannotBackUp { text: "$to cannot be written: ${e.text}" } }
+    let hash = std.crypto.Sha256.new()
+    let done: u64 = 0
+    let why: Option<str> = .None
+    loop {
+        if stop() is .Some(reason) { why = .Some(reason); break }
+        match move (try storage.Storage.next(mut r, CHUNK)) {
+            .Err(e) => { why = .Some("$name cannot be read: ${e.text}"); break }
+            .Ok(bytes) => {
+                if bytes.is_empty() { break }
+                hash.update(bytes.view_of())
+                done += bytes.len()
+                if (try storage.Storage.push(mut w, bytes)) is .Err(e) { why = .Some("$to cannot be written: ${e.text}"); break }
+            }
+        }
+    }
+    if why is .None && size is .Some(want) && done != want { why = .Some("$name has $done bytes instead of $want") }
+    if why is .Some(text) {
+        storage.Storage.abort(move w)
+        let _: Option<()> = try storage.Storage.delete_staged(STORE, to)
+        fail CannotBackUp { text }
+    }
+    if (try storage.Storage.commit(move w)) is .Err(e) {
+        let _: Option<()> = try storage.Storage.delete_staged(STORE, to)
+        fail CannotBackUp { text: "$to cannot be written: ${e.text}" }
+    }
+    (std.enc.hex_32(hash.finish()), done)
+}

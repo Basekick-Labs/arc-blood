@@ -213,7 +213,8 @@ for number in range(ROUNDS):
         time.sleep(0.2); lives.append((logs, time.monotonic()))
         start(d, port, settings)
         live.send_signal(signal.SIGTERM); code = live.wait(90); assert code == 0, code
-        assert not [f for f in os.listdir(d + '/wal') if f.endswith('.wal')], 'files of the log are left'
+        left, disk = [f for f in os.listdir(d + '/wal') if f.endswith('.wal')], os.statvfs(d)
+        assert not left, ('files of the log are left', left, 'free bytes', disk.f_bavail * disk.f_frsize, open(d + '/log', errors='replace').read()[-5000:])
     rows = stored(d)
     twice = [i for i, x in rows.items() if x[0] > 1]
     total['twice'] += len(twice)

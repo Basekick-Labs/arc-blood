@@ -23,7 +23,7 @@ The checksum covers only the payload, so a damaged time goes unnoticed [C]. The 
 
 Go and the port must read each other's files. `pkg/wal` has a test with a file written by Go: it reads what Go's reader reads, and writes the same bytes.
 
-Before another server uses this directory, let this one start once and stop it cleanly.
+What to do before another server uses this directory is in [storage.md](storage.md#before-another-server-uses-this-directory).
 
 ## 2. Writing [R]
 
@@ -100,7 +100,7 @@ Every `recovery_interval_seconds`. After a flush failure the order is fixed: rea
 **Here**: `run_maintenance(log, upkeep)` is a task.
 
 - Every `recovery_interval_seconds`: `recover_again`, then the purge. An interval below one second counts as one second; the server refuses 0 or less, as Go does.
-- Every second: writes checkpoints again that did not get to the disk, and purges when the oldest file can go.
+- Every second: writes checkpoints again that did not get to the disk (when a pass had ended only because of one, the next pass follows at the next look), and purges when the oldest file can go.
 - The purge deletes the closed files whose entries are all finished, oldest first, and stops at the first one that is still needed: later files can hold its checkpoints.
 - While a file of an earlier process is there, the purge deletes nothing. The checkpoints for that file are in new files, and its name can sort anywhere. Recovery deletes such files or sets them aside. One that somebody moved away does not count. One that somebody puts there while the server runs is read by the next pass. If it is a file of this process that was set aside, nobody knows any more which of its entries are stored: it is kept with an error in the log, nothing is deleted, and the next start replays it.
 
@@ -120,12 +120,33 @@ A directory is empty after a clean end only when all rows are stored. It is not 
 - A recovery that fails does not stop the start: the maintenance goes on with it.
 - `wal.sync_mode` with another value than its three stops the start. Go starts, and then never syncs.
 - `wal.ack_mode` `auto` is `durable`.
-- Files that a recovery makes from line protocol name the tag columns in `arc:tags`, as all files do. Those of Go do not, because its log does not say which columns are tags.
+- Files that a recovery makes from line protocol name the tag columns in `arc:tags`, as all files do. Those of Go do not, because its log does not say which columns are tags. The conformance cases `wal/recover` and `wal/flushed` allow this entry.
 
 ## 6. Disk space [R]
 
-- Reserve file `.arc-wal-reserve`, 64 MiB [O], given up at startup when less than 32 MiB is free.
-- Gate, sampled every second: on below `max(512 MiB, 2 x max_size)`, at most 1/5 of the volume; off again at that plus `min(2 x max_size, 1/5)`; on for at least 5 s. While on, writes are refused with a retryable 503. Also on when `max_directory_mb` is exceeded. An error reading free space leaves the gate off.
+Writes are refused while a volume that they need is nearly full, so that rows with a 204 can still be stored. `pkg/space` looks at the volumes 20 times a second, and `Buffer.Gated` asks it once for each request and import, before anything of it is taken. A request that has begun is never stopped by it. The replay of the log, queries, deletes and retention go on: they are what makes room.
+
+| | Volume of the log | Volume of a local storage |
+|---|---|---|
+| Watched | `wal.enabled` | always, also when the log is off **[diff]** |
+| Writes stop below | `wal.disk_min_free_mb`, or if it is 0 `max(512 MiB, 2 x max_size)`; at most a fifth of the volume | 64 MiB; at most a fifth of the volume |
+| Writes go on at | that plus `2 x max_size`, at most a fifth of the volume more | twice that |
+| Also stop when | the files of the log reach `wal.max_directory_mb`; on again at `2 x max_size` less, at most a fifth less. `*.failed` files and the reserve file do not count | |
+| `X-Arc-Ingest-Refused` | `wal_disk` | `storage_disk` |
+
+- What the write buffer holds counts as written: it has been accepted **[diff]**. Between two looks, each accepted byte is taken off the space that the last look found, once for each watched volume. The rows of a request need room before it begins, and so do those of all requests that write at that moment.
+- An import needs no room for its own size, because nobody knows that yet. It is answered when its rows are stored, so a disk that gets full on the way loses nothing that was accepted.
+- What waits in the queue of the log does not count for `wal.max_directory_mb`, so with `queued` and a slow disk the directory can get larger by that.
+- A write to the log or to the storage that found the disk full, or the quota of its user used up, stops writes at once, whatever the free space is.
+- Once stopped, writes stay stopped for at least 5 s. They go on by themselves when there is room. Checkpoints need room too: when something else has filled the volume of the log to the last byte, the files of the log can only go once somebody makes room, or after a restart, which gives up the reserve file.
+- The free space of a volume that cannot be read stops nothing. That is logged once, until it has worked again.
+- `wal.disk_pressure_enabled = false` turns all of this off, for the storage too.
+- The answer is 503 with `Retry-After: 5`. `/ready/write` stays 200. The log has one line when writes stop and one when they go on, none for each request. `arc_wal_disk_pressure` is 1 while writes are refused for either volume, and `arc_wal_disk_pressure_rejections_total` counts the refusals for both.
+- While writes are refused for the log, its active file is ended every 10 s, so that it can be deleted once its rows are stored.
+
+**Reserve file** `.arc-wal-reserve`, 64 MiB [O], in the directory of the log. A task of its own writes it when the free space is that much above the level where writes go on, so a slow disk does not hold up the gate, and the start for 2 s at most. A start that finds less than 32 MiB free deletes it before anything else is written, and logs an error. When the log or the gate is off, the start deletes it.
+
+What the gate cannot do: when something else fills the disk faster than the buffer is flushed, the rows in the buffer cannot be stored. With the log off they are lost, and with the log on they are replayed later, if the log has them. With `queued`, entries that still wait in the queue at that moment are lost too when a kill follows. `scripts/kill_server.py` with `FULL=1` does that on purpose.
 
 ## 7. Blood findings [O unless marked]
 
@@ -139,7 +160,7 @@ A directory is empty after a clean end only when all rows are stored. It is not 
 
 Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on no other unit.
 
-- **`Wal`**, called by ingest: `append`, `mark_flushed`, `flush_failed`, `retract`, `record_intent`, `pending`, `position`, `pending_before`.
+- **`Wal`**, called by ingest: `append`, `mark_flushed`, `flush_failed`, `retract`, `record_intent`, `pending`, `position`, `pending_before`, `replay_soon`.
 - **`Replay`**, implemented by `arc_msgpack`: decodes an entry and puts its rows back into the buffer.
 - **`Flusher`**, implemented by ingest: `flush_all` and `adopt_intent`.
 
@@ -159,7 +180,9 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 
 **`pending(database)`** is what a crash at this moment could replay: entries that are not finished, checkpoints that are not on the disk, and each file of an earlier process that nobody has read to its end, or that was away and is there again, which counts for every database. A delete of a database stores what is buffered, checks once for 0, and gives up otherwise. It must not wait while it refuses rows, because failed rows are replayed into the database. Files that were set aside (`*.failed`) do not count.
 
-**`pending_before(database, position)`** is the same without what this process appended after `position()` was called. A delete of rows needs it: on a busy database `pending` is never 0. It holds the file locks, takes the position, flushes the whole database, and changes files only when the answer is 0. A write can be in the log and not in the buffer at that moment; then the caller flushes and asks again, with the same position. The log knows the database of an entry, not its measurement.
+**`pending_before(database, position)`** is the same without what this process appended after `position()` was called. A delete of rows needs it: on a busy database `pending` is never 0. It holds the file locks, takes the position, flushes the whole database, and changes files only when the answer is 0. A write can be in the log and not in the buffer at that moment; then the caller flushes and asks again, with the same position. The log knows the database of an entry, not its measurement. The name `""` stands for all databases, for a backup.
+
+**`replay_soon()`** makes the maintenance replay failed rows within about a second, instead of after `wal.recovery_interval_seconds`. It is for a caller that waits for one of the two counts above. A replay can fail for the same reason as the flush did, so the caller needs a time limit. It is called after the flush has ended. Such an early pass does not count as one of the attempts after which a file is set aside.
 
 **Rows can be stored twice** in these cases:
 
@@ -182,4 +205,5 @@ Differences from Go:
 2. Writer with queue, sync modes, durable ack, rotation. **Done.** Still missing: metrics.
 3. Recovery with checkpoints, barriers and quarantine. **Done.**
 4. Purge, maintenance and clean end; the server uses the log. **Done.**
-5. Disk gate, reserve file and metrics. Until then the server logs a warning at the start: the three keys for free space have no effect.
+5. Disk gate and reserve file. **Done.**
+6. Metrics of the log.

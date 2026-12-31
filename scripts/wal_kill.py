@@ -11,7 +11,7 @@ are killed too, which can hit the recovery. What must hold at the end:
 - `wal.ack_mode` `durable`: every row that was answered with 204 is there, once.
 - `queued`: nothing is there twice, and what is missing of a life are the last rows of each client.
 - A row that was not answered is there at most once.
-- After a clean end the directory of the log is empty.
+- After a clean end the directory of the log has no file but the one that reserves space.
 - Every write is answered with 204, or refused with 503.
 
 After the rounds, with `queued`: many clients fill the queue of the log, SIGTERM comes, and SIGKILL at a
@@ -148,7 +148,7 @@ for r in range(ROUNDS):
             else: assert missing == expand(acked)[len(expand(acked)) - len(missing):], ('a gap', table, missing[:5])
         assert set(got) <= known, 'rows that nobody wrote'
     assert s.end(signal.SIGTERM) == 0
-    assert not os.listdir(wal), os.listdir(wal)
+    assert set(os.listdir(wal)) <= {'.arc-wal-reserve'}, os.listdir(wal)
     shutil.rmtree(root)
 
 

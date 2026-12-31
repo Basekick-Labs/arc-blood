@@ -1,0 +1,251 @@
+/// `/api/v1/audit/*`, and the one service of this unit.
+namespace audit
+
+pub const LOGS: u32 = 1000
+pub const STATS: u32 = 1001
+
+pub fn routes(mut b: server.Routes) fails { server.RouteError } {
+    b.add(.Get, "/api/v1/audit/logs", LOGS, .Admin)?
+    b.add(.Get, "/api/v1/audit/stats", STATS, .Admin)?
+}
+
+pub service Trail {
+    /// Takes note of a request that a handler or the router answered. It never waits for the database.
+    fn answered(req: server.Request, status: u16, at: std.time.Timestamp, took_ns: u64);
+    fn handle(mut req: server.Request) -> server.Response;
+    /// The unit's background task. What still waits when it ends is written when the layer ends.
+    fn run_background(stop: std.tasks.CancelToken);
+}
+
+/// The log in the database that `sql.Db` provides. Run [[migrate]] first. Without settings nothing is
+/// recorded, and the app adds no routes.
+pub layer Trail.Database(settings: Option<Settings>): Trail needs { license.Gate, arc_metrics.Metrics, sql.Db, std.sys.Clock, std.Log, std.tasks.Tasks } {
+    let state: State = state_for(settings)
+    defer State.close(move state)
+
+    fn answered(req: server.Request, status: u16, at: std.time.Timestamp, took_ns: u64) {
+        if settings.is_none() { return }
+        if event_of(req, status, at, took_ns, state.settings.include_reads) is .Some(e) { state.add(move e) }
+    }
+    fn handle(mut req: server.Request) -> server.Response {
+        // Asked each time, because the license can end while the server runs.
+        if !license.Gate.allows(.AuditLogging) { return refusal(403, "Audit logging requires an enterprise license with the 'audit_logging' feature enabled") }
+        // Few wait, because each one that does holds a worker of the server.
+        if !state.asking.try_acquire(1) { return refusal(503, BUSY) }
+        defer state.asking.release(1)
+        if !state.reading.acquire_timeout(1, std.time.millis(5000)) { return refusal(503, BUSY) }
+        defer state.reading.release(1)
+        if req.route_id == LOGS { answer_logs(req) } else { answer_stats(req.raw_query()) }
+    }
+    fn run_background(stop: std.tasks.CancelToken) { if settings.is_some() { state.run(stop) } }
+}
+
+priv const BUSY: str = "Another request reads the audit log, try again"
+
+fn state_for(settings: Option<Settings>) -> State { State.new(settings ?? Settings {}) }
+
+/// The entry for a request, or `.None` when it leaves none.
+fn event_of(req: server.Request, status: u16, at: std.time.Timestamp, took_ns: u64, include_reads: bool) -> Option<Event> {
+    let method = http.method_name(req.method).clone()
+    let path = req.raw_path()
+    if is_skipped(method, auth.clean_path(path), include_reads) { return .None }
+    // Without a token only a path that needs none gets this far. Everybody can ask for one, and could push out the entries that count.
+    if req.caller is .Anonymous && (status == 404 || status == 405) { return .None }
+    .Some(Event {
+        at,
+        kind: event_type(method, plain_path(path), status),
+        actor: if req.caller is .Token { identity } { identity.name.clone() } else { "anonymous" },
+        path: cut(req.log_path()),
+        // A route whose parameter has another name has none here, as in Go Arc.
+        database: cut(req.without_tokens(first_of([req.param("database") ?? "", req.header("x-arc-database") ?? "", gocompat.query_value(req.raw_query(), "db")]))),
+        measurement: cut(req.without_tokens(first_of([req.param("measurement") ?? "", req.header("x-arc-measurement") ?? ""]))),
+        method,
+        status,
+        ip: req.peer.clone(),
+        agent: cut(req.without_tokens(req.header("User-Agent") ?? "")),
+        took_ms: took_ns / 1_000_000,
+    })
+}
+
+priv fn first_of(all: [str]) -> str {
+    for s in all { if !s.is_empty() { return s.clone() } }
+    ""
+}
+
+priv fn refusal(status: u16, why: str) -> server.Response { server.Response.json(status, "{\"error\":${gocompat.json_str(why)},\"success\":false}") }
+
+/// A time in the query: `.Ok(.None)` when there is none, or Go's zero time, which filters nothing.
+priv fn time_in(raw: str, name: str) -> Result<Option<auth.Stamp>, ()> {
+    let text = gocompat.query_value(raw, name)
+    if text.is_empty() { return .Ok(.None) }
+    let .Some(t) = auth.Stamp.from_rfc3339(text) else { return .Err(()) }
+    .Ok(.Some(t))
+}
+
+/// Go compares instants, and in the table every time is in UTC.
+/// Its offset can move a time out of the years 0 to 9999, whose texts are in the order of time.
+priv fn bound(t: auth.Stamp) -> sql.Val {
+    let at = if t.secs < YEAR_0 { auth.Stamp { secs: YEAR_0, nanos: 0, offset: 0 } } else if t.secs > YEAR_9999 { auth.Stamp { secs: YEAR_9999, nanos: 999_999_999, offset: 0 } } else { auth.Stamp { secs: t.secs, nanos: t.nanos, offset: 0 } }
+    sql.text(at.sqlite())
+}
+
+/// The first and the last second.
+priv const YEAR_0: i64 = -62_167_219_200
+priv const YEAR_9999: i64 = 253_402_300_799
+
+priv fn is_zero(t: auth.Stamp) -> bool { t.secs == auth.ZERO_STAMP.secs && t.nanos == 0 }
+
+/// A whole number in the query, `least` or more; `none` when there is none.
+priv fn count_in(raw: str, name: str, least: i64, none: i64) -> Option<i64> {
+    let text = gocompat.query_value(raw, name)
+    if text.is_empty() { return .Some(none) }
+    let .Some(n) = ingest.parse_int(text) else { return .None }
+    if n < least { .None } else { .Some(n) }
+}
+
+priv fn answer_logs(req: server.Request) -> server.Response needs { sql.Db, std.sys.Clock, std.Log } {
+    let raw = req.raw_query()
+    // Texts as bytes: one that is not UTF-8 would fail the whole query.
+    let q = "SELECT id, CAST(timestamp AS BLOB), CAST(event_type AS BLOB), CAST(actor AS BLOB), CAST(method AS BLOB), CAST(path AS BLOB), CAST(database_name AS BLOB), CAST(measurement AS BLOB), status_code, CAST(ip_address AS BLOB), CAST(user_agent AS BLOB), duration_ms, CAST(detail AS BLOB) FROM audit_logs WHERE 1=1"
+    let args: Vec<sql.Val> = []
+    let filtered = false
+    for (name, column) in [("event_type", "event_type"), ("actor", "actor"), ("database", "database_name")] {
+        let v = gocompat.query_value(raw, name)
+        if v.is_empty() { continue }
+        filtered = true
+        q.push(" AND $column = ?")
+        args.push(sql.text(v))
+    }
+    let .Ok(since) = time_in(raw, "since") else { return refusal(400, "Invalid 'since' format, use RFC3339 (e.g., 2026-01-01T00:00:00Z)") }
+    let .Ok(until) = time_in(raw, "until") else { return refusal(400, "Invalid 'until' format, use RFC3339 (e.g., 2026-01-02T00:00:00Z)") }
+    let .Some(limit) = count_in(raw, "limit", 1, 100) else { return refusal(400, "Invalid 'limit' parameter") }
+    let .Some(offset) = count_in(raw, "offset", 0, 0) else { return refusal(400, "Invalid 'offset' parameter") }
+    if until is .Some(t) && !is_zero(t) {
+        q.push(" AND timestamp <= ?")
+        args.push(bound(t))
+    }
+    let most = std.num.min(limit, 10_000)
+    let (list, count) = try { listed(newest(q, filtered, args, if since is .Some(t) && !is_zero(t) { t } else { auth.Stamp { secs: YEAR_0, nanos: 0, offset: 0 } }, if until is .Some(t) && !is_zero(t) { t } else { auth.Stamp.at(std.sys.Clock.wall(), 0) }, most, offset, req)?)? } catch { e => {
+        if req.cancel.reason() is .Some(_) { return refusal(503, "The server is stopping") }
+        note(.Error, "Failed to query audit logs", [.Str("error", std.text.show(e))])
+        return refusal(500, "Failed to query audit logs")
+    } }
+    server.Response.json(200, "{\"count\":$count,\"data\":$list,\"success\":true}")
+}
+
+/// The first span of time that is looked at, and how much longer each next one is.
+priv const SPAN: i64 = 10
+priv const LONGER: i64 = 8
+
+/// The rows of `q`, the newest first. SQLite as Blood has it sorts all rows that match, also for the first hundred. So
+/// this asks for the last seconds before `end`, and then for longer spans until one has enough rows. All that is not in a
+/// span is older than what is in it, so the answer is the same as without one.
+priv fn newest(q: str, filtered: bool, args: [sql.Val], since: auth.Stamp, end: auth.Stamp, limit: i64, offset: i64, req: server.Request) -> Vec<sql.Record> needs { sql.Db } fails { sql.Error } {
+    let span = SPAN
+    // The `+` keeps SQLite from its index of the filter, which knows nothing of time: a span is searched by time. For a
+    // rare name that index is better, so with a filter this gives up after some days. Three years otherwise.
+    let short = q.replace(" AND event_type =", " AND +event_type =").replace(" AND actor =", " AND +actor =").replace(" AND database_name =", " AND +database_name =")
+    while span < if filtered { 400_000 } else { 100_000_000 } {
+        let from = auth.Stamp { secs: end.secs - span, nanos: 0, offset: 0 }
+        // One lower bound: with two, SQLite may search by the wider one.
+        if from.secs <= since.secs { break }
+        let rows = page(short, args, from, limit, offset)?
+        if rows.len().to_i64() == limit { return rows }
+        if req.cancel.reason() is .Some(_) { fail sql.Error.Internal }
+        span *= LONGER
+    }
+    page(q, args, since, limit, offset)?
+}
+
+priv fn page(q: str, args: [sql.Val], since: auth.Stamp, limit: i64, offset: i64) -> Vec<sql.Record> needs { sql.Db } fails { sql.Error } {
+    let all = args.to_vec()
+    all.push(bound(since))
+    all.push(sql.int(limit))
+    all.push(sql.int(offset))
+    rows_of("$q AND timestamp >= ? ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?", all)?
+}
+
+priv fn rows_of(q: str, args: [sql.Val]) -> Vec<sql.Record> needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.Auto, .Query, q, args, 0)? else { fail sql.Error.Decode }
+    rows.items.clone()
+}
+
+/// A text, which is empty for NULL, and bytes that are not UTF-8 are replaced as Go's JSON does.
+priv fn text_of(v: sql.Val) -> str fails { sql.Error } {
+    match v { .Null => "", .Text(s) => s.clone(), .Bytes(b) => std.text.from_utf8_lossy(b), _ => fail sql.Error.Decode }
+}
+
+priv fn number_of(v: sql.Val) -> i64 fails { sql.Error } {
+    if v is .Null { return 0 }
+    let .Some(n) = v.as_i64() else { fail sql.Error.Decode }
+    n
+}
+
+/// The entries as JSON, and how many. Go writes `null` for none.
+priv fn listed(rows: [sql.Record]) -> (str, u64) fails { sql.Error } {
+    if rows.is_empty() { return ("null", 0) }
+    let w = gocompat.JsonWriter.new()
+    w.begin_array()
+    for r in rows {
+        if r.vals.len() != 13 || r.vals[1] is .Null { fail sql.Error.Decode }
+        w.begin_object()
+        w.key("id")
+        w.i64(number_of(r.vals[0])?)
+        w.key("timestamp")
+        w.str(auth.Stamp.from_text(text_of(r.vals[1])?).rfc3339())
+        let at: u64 = 2
+        // Those with true are left out when they are empty.
+        for (name, short, number) in [
+            ("event_type", false, false), ("actor", false, false), ("method", false, false), ("path", false, false), ("database", true, false), ("measurement", true, false),
+            ("status_code", false, true), ("ip_address", false, false), ("user_agent", false, false), ("duration_ms", false, true), ("detail", true, false),
+        ] {
+            if number {
+                w.key(name)
+                w.i64(number_of(r.vals[at])?)
+            } else {
+                let t = text_of(r.vals[at])?
+                if !short || !t.is_empty() {
+                    w.key(name)
+                    w.str(t)
+                }
+            }
+            at += 1
+        }
+        w.end_object()
+    }
+    w.end_array()
+    (w.finish(), rows.len())
+}
+
+priv fn answer_stats(raw: str) -> server.Response needs { sql.Db, std.sys.Clock, std.Log } {
+    let .Ok(asked) = time_in(raw, "since") else { return refusal(400, "Invalid 'since' format, use RFC3339") }
+    let day_ago = auth.Stamp.at(std.sys.Clock.wall(), 0)
+    day_ago.secs -= DAY
+    let since = asked ?? day_ago
+    // In the order of the names, as Go writes a map.
+    let q = "SELECT CAST(event_type AS BLOB), COUNT(*) FROM audit_logs"
+    let args: Vec<sql.Val> = []
+    if !is_zero(since) {
+        q.push(" WHERE timestamp >= ?")
+        args.push(bound(since))
+    }
+    q.push(" GROUP BY event_type ORDER BY event_type")
+    let data = try { counted(rows_of(q, args)?)? } catch { e => {
+        note(.Error, "Failed to get audit stats", [.Str("error", std.text.show(e))])
+        return refusal(500, "Failed to get audit stats")
+    } }
+    since.nanos = 0
+    server.Response.json(200, "{\"data\":$data,\"since\":\"${since.rfc3339()}\",\"success\":true}")
+}
+
+priv fn counted(rows: [sql.Record]) -> str fails { sql.Error } {
+    let w = gocompat.JsonWriter.new()
+    w.begin_object()
+    for r in rows {
+        if r.vals.len() != 2 { fail sql.Error.Decode }
+        w.key(text_of(r.vals[0])?)
+        w.i64(number_of(r.vals[1])?)
+    }
+    w.end_object()
+    w.finish()
+}
