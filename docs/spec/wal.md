@@ -19,7 +19,9 @@ Reference: Go Arc `047188b2`, `internal/wal`, and `cmd/arc/main.go:1275-1870`. *
 
 - Identity: 32 hex digits (instance, sequence); an untracked entry uses the SHA-256 of its payload in hex. A partly stored entry is `arc:rows:v1:<identity>:<start>:<end>` (half-open). A flush about to write a file records `arc:intent:v1:<MessagePack {p,s,i}>`.
 
-Go and the port must read each other's files, so pin the formats with files written by Go.
+The intent is a MessagePack string whose bytes are not UTF-8 [O], so identities are compared as bytes.
+
+Go and the port must read each other's files. `pkg/wal` has a test with a file written by Go: it reads what Go's reader reads, and writes the same bytes.
 
 ## 2. Writing [R]
 
@@ -63,13 +65,29 @@ Every `recovery_interval_seconds`. After a flush failure the order is fixed: rea
 - The MessagePack decoder's default limits (64 MiB, 1,048,576 elements) are below the 100 MiB entry size, so set them [R].
 - `std` has no free-space call; a small C shim around `statvfs` worked.
 
-## 8. Needed from ingest
+## 8. Interface
 
-Replay callbacks for columnar and row entries that carry the identity and row range; a flush barrier that reports failure; a failure generation; active checkpoints; whether the last close flushed everything.
+Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on no other unit.
+
+- **`Wal`**, called by ingest: `append`, `mark_flushed`, `flush_failed`, `retract`, `record_intent`.
+- **`Replay`**, implemented by `arc_msgpack`: decodes an entry and puts its rows back into the buffer.
+- **`Flusher`**, implemented by ingest: `flush_all` and `adopt_intent`.
+
+**Every token is settled once:** `mark_flushed`, `retract` or `flush_failed`, and only when none of its rows is in a buffer or a flush. While the process runs, recovery replays an entry of this process only after `flush_failed`. So rows that are appended but not yet buffered are never replayed. An unsettled token keeps its file until the next start. This replaces Go's failure generation.
+
+**Rows stored twice:** ingest settles whole entries at first. If one hour file of a flush is stored and another fails, or a crash falls between them, the replay writes the stored hour again. `row_token` is there to avoid that later.
+
+Differences from Go:
+
+| Case | Go | Here |
+|---|---|---|
+| Payload that is too large | split by the WAL | refused; the caller splits it at `max_payload(database)` |
+| Read error in the middle of a file | logged, then tried again without end | ends the reading of that file |
+| Entries with coverage (0x04) | written by clusters | read, never written |
 
 ## 9. Slices
 
-1. Format: write, read, checksums, torn tails, fixtures from Go.
+1. Format: write, read, checksums, torn tails, fixtures from Go. **Done.**
 2. Writer with queue, sync modes, durable ack, rotation.
 3. Recovery with checkpoints, barriers and quarantine.
 4. Purge and maintenance, then disk gate and reserve.

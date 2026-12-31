@@ -1,0 +1,160 @@
+namespace wal
+
+/// Reads the entries of one file in order.
+linear struct Reader {
+    fd: std.os.Fd,
+    path: str,
+    at: u64,
+    size: u64,
+    /// A damaged length is looked into once per file.
+    repair_tried: bool,
+    counts: Counts,
+}
+
+@derive(Copy, Eq, Show)
+struct Counts {
+    entries: u64,
+    /// Entries whose checksum does not match or whose content makes no sense.
+    damaged: u64,
+    /// The part of `damaged` with a wrong checksum.
+    mismatches: u64,
+    /// 1 when the file ends in an unfinished entry, as after a crash.
+    torn: u64,
+    /// Entries read although their length field was damaged.
+    repaired: u64,
+}
+
+@derive(Eq, Show)
+enum Next {
+    Entry { time_us: u64, body: Body },
+    /// This entry is lost; the next call goes on behind it.
+    Damaged { why: str },
+    End,
+}
+
+fn open_reader(path: str) -> Reader needs { std.sys.Fs } fails { Error } {
+    let fd = match move (try std.sys.Fs.open(path, .Read)) {
+        .Ok(opened) => move opened,
+        .Err(e) => fail io_error("failed to open WAL file", path, e),
+    }
+    let start = std.bytes.Bytes.new()
+    let checked = try {
+        let size = std.sys.Fs.size(fd)?
+        let _ = std.sys.Fs.read_at(fd, 0, FILE_HEADER_LEN, mut start)?
+        size
+    }
+    let size: u64 = match checked {
+        .Ok(n) => n,
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail io_error("failed to read WAL file header", path, e)
+        },
+    }
+    // Go warns about another version and reads on. A file cut off in the header holds nothing.
+    let whole = start.len() == FILE_HEADER_LEN
+    if whole && start.view_of()[0..4] != FILE_HEADER[0..4] {
+        std.sys.Fs.close_quiet(move fd)
+        fail Error { kind: .NotWal, text: "invalid WAL magic bytes" }
+    }
+    Reader {
+        fd,
+        path: path.clone(),
+        at: if whole { FILE_HEADER_LEN } else { size },
+        size,
+        repair_tried: false,
+        counts: Counts { entries: 0, damaged: 0, mismatches: 0, torn: 0, repaired: 0 },
+    }
+}
+
+fn close_reader(move r: Reader) needs { std.sys.Fs } {
+    let Reader { fd, .. } = move r
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn io_error(what: str, path: str, e: std.sys.IoError) -> Error { Error { kind: .Io, text: "$what: $path: ${e.kind}" } }
+
+/// `len` bytes at `at`, or fewer at the end of the file.
+priv fn read_part(r: Reader, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    match (try std.sys.Fs.read_at(r.fd, at, len, mut out)) {
+        .Ok(_) => {},
+        .Err(e) => fail io_error("failed to read WAL file", r.path, e),
+    }
+    out
+}
+
+/// An I/O error ends the reading. Everything that a crash or a bad disk block can leave in the
+/// file is an answer, not an error.
+fn next(mut r: Reader) -> Next needs { std.sys.Fs } fails { Error } {
+    let left = r.size - r.at
+    if left == 0 { return .End }
+    if left < ENTRY_HEADER_LEN { return torn(mut r) }
+    let header = read_part(r, r.at, ENTRY_HEADER_LEN)?
+    if header.len() < ENTRY_HEADER_LEN { return torn(mut r) }
+    let len = u32_at(header.view_of(), 0).to_u64()
+    let time_us = u64_at(header.view_of(), 4)
+    let sum = u32_at(header.view_of(), 12)
+    let start = r.at + ENTRY_HEADER_LEN
+    if len > MAX_PAYLOAD || len > r.size - start {
+        // An unfinished entry, or a damaged length with good entries behind it.
+        if repair(mut r, start, sum)? is .Some(payload) { return decoded(mut r, time_us, payload) }
+        if len <= MAX_PAYLOAD { return torn(mut r) }
+        r.at = start
+        r.counts.damaged += 1
+        return .Damaged { why: "WAL payload exceeds maximum allowed size: size $len exceeds limit $MAX_PAYLOAD" }
+    }
+    let payload = read_part(r, start, len)?
+    if payload.len() < len { return torn(mut r) }
+    r.at = start + len
+    let actual = std.hash.crc32(payload.view_of())
+    if actual != sum {
+        r.counts.damaged += 1
+        r.counts.mismatches += 1
+        return .Damaged { why: "checksum mismatch: expected $sum, got $actual" }
+    }
+    decoded(mut r, time_us, std.bytes.Bytes.into_vec(move payload))
+}
+
+priv fn torn(mut r: Reader) -> Next {
+    r.at = r.size
+    r.counts.torn += 1
+    .End
+}
+
+priv fn decoded(mut r: Reader, time_us: u64, payload: Vec<u8>) -> Next {
+    match move (try decode_payload(payload)) {
+        .Ok(body) => { r.counts.entries += 1; .Entry { time_us, body } },
+        .Err(e) => { r.counts.damaged += 1; .Damaged { why: e.text.clone() } },
+    }
+}
+
+/// Finds the true end of the entry whose payload starts at `start`: where the checksum matches and
+/// the file ends or a whole entry follows. Moves behind it.
+priv fn repair(mut r: Reader, start: u64, sum: u32) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    if r.repair_tried || r.size <= start { return .None }
+    r.repair_tried = true
+    let have = read_part(r, start, std.num.min(r.size - start, MAX_PAYLOAD))?
+    let bytes = have.view_of()
+    let crc: u32 = 0
+    for i in 0..bytes.len() {
+        crc = std.hash.crc32_from(crc, bytes[i..i + 1])
+        if crc == sum && confirmed(r, start + i + 1)? {
+            r.at = start + i + 1
+            r.counts.repaired += 1
+            return .Some(bytes[0..i + 1].to_vec())
+        }
+    }
+    .None
+}
+
+priv fn confirmed(r: Reader, at: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    if at == r.size { return true }
+    if r.size - at < ENTRY_HEADER_LEN { return false }
+    let header = read_part(r, at, ENTRY_HEADER_LEN)?
+    if header.len() < ENTRY_HEADER_LEN { return false }
+    let len = u32_at(header.view_of(), 0).to_u64()
+    // Zeros are not an entry, though the checksum of nothing is 0.
+    if len == 0 || len > MAX_PAYLOAD || len > r.size - at - ENTRY_HEADER_LEN { return false }
+    let payload = read_part(r, at + ENTRY_HEADER_LEN, len)?
+    payload.len() == len && std.hash.crc32(payload.view_of()) == u32_at(header.view_of(), 12)
+}
