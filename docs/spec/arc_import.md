@@ -255,7 +255,7 @@ holds binary values, and a spelling of a measurement that the storage cannot tak
   | Format | With the setting | A value that does not fit |
   |---|---|---|
   | Parquet | as in Go **[O]**: a decimal of the file keeps every digit, other numbers and texts are rounded as in a write | 400, with Go's text |
-  | line protocol | as in Go **[O]**; numbers and texts can be mixed | 500, with Go's text; nothing is written, also when other measurements come first **[diff]** |
+  | line protocol | as in Go **[O]**; numbers and texts can be mixed | 500, with Go's text and the value; nothing is written, also when other measurements come first **[diff]** |
   | CSV | decimals, read from the text of the cell; an empty cell is NULL **[diff]** | 400 with the row **[diff]** |
   | TLE | decimals **[diff]** | 400 **[diff]** |
 
