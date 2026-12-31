@@ -328,17 +328,27 @@ Differences to handle:
 7. An error of the database during a token check gives 401, as in Go, but the log text of the SQLite error differs.
 8. A leftover `-journal` file next to the database is set to 0600 too. Go does this for `-wal` and `-shm` only.
 9. `/api/v1/internal/cache/invalidate` is not public yet, so without a token it answers 401, where a standalone Go server answers 404. It comes with clustering.
-10. `rfc3339` prints a year above 9999 or an offset of 24 hours. Go's JSON encoder fails on those.
+10. The warning about a token in `?p=` does not name the client's address.
+11. When a handler ignores its cancel flag until the time for the stop is over, the server ends at once with status 1, and up to 256 queued
+   `last_used_at` times are lost. Go still writes them.
+12. `rfc3339` prints a year above 9999 or an offset of 24 hours. Go's JSON encoder fails on those.
+
+13. `auth.enabled` has to be a clear yes or no. Any other text stops the start, instead of the usual conversion to `false`.
+14. An empty `auth.db_path` stops the start.
+15. When the last `last_used_at` times cannot be stored at the stop, because the database is locked, the first failure ends the attempts and
+   the rest is dropped with a Warn. Go tries every one of them, up to 5 s each.
 
 A token with empty or NULL permissions never falls back to `read,write`. Its access comes from memberships alone, so it has none until slice 8.
 
 ### The start, in order
 
-`validate` (settings; before any file is created), `prepare_db_file`, open `sql.sqlite.Open` with 4 readers, `migrate`, `check_supported`, `ensure_first_token`,
-print `banner` on stderr, provide `Tokens.Database`, fork `run_background`, accept requests. A failure of `ensure_first_token` is logged and
+`validate` (settings; before any file is created), `prepare_db_file`, open `sql.sqlite.Open` with 4 readers, `prepare` (`migrate`, `check_supported`,
+`ensure_first_token`; it returns the text for stderr), provide `Tokens.Database`, fork `run_background`, accept requests. A failure of `ensure_first_token` is logged and
 the start continues; every other failure ends it. Stop in the reverse order: cancel and join `run_background`, then leave `Tokens.Database`, which writes the
 queued `last_used_at` times, then close the database.
 
+- With `auth.enabled = false` the unit's routes are left out, so they answer 404, and its tables are not created: both as in Go [ran]. `arc.db` is opened all the
+  same, for the other units. `app/` provides `Tokens.Off` and `server.Gate.Open` then.
 - `sql.Db` is not a `shareable` service, so neither is `Tokens`: a layer of a shareable service, such as `http.WorkerHandler`, cannot need it. Tasks forked in
   the scope of the open database can use both.
 - `Channel.recv_timeout` ends early when the scope's own token is cancelled, but not for the token of a `CancelSource` [ran]. `run_background` looks at its token
@@ -353,10 +363,10 @@ queued `last_used_at` times, then close the database.
 1. (done) **DB open and schema**: directory and modes, pragmas, section 3 schema and migrations, time codec. Test: open a Go fixture DB, and Go opens ours.
 2. (done) **Hash and tokens**: PBKDF2 encode/verify (with an iteration parameter for tests), SHA-256 legacy, prefix, generation. Vectors from Go.
 3. (done) **verify_token**: lookup, cache, shared lookup, expiry, last_used writer.
-4. **Middleware, coarse doors, `/auth/verify`, first token** (done: the rules and the first token; open: the HTTP part, which needs `pkg/server`): from here a server can require a token. Needs HTTP and config.
+4. (done) **Middleware, coarse doors, `/auth/verify`, first token**: a server requires a token.
 5. **Token CRUD and cache routes**: all of section 7. Needs the body binder.
 6. **Platform token.** Recovery, the skipped-bootstrap logs and the banner are done.
-7. **bcrypt legacy**: verification only, for `$2a$`, `$2b$` and `$2y$`, with the 72-byte rule; vectors from the literature and from Go.
+7. **bcrypt legacy**: verification only, and only one expensive check of a `__legacy__` row at a time (PBKDF2 rows with that prefix too), for `$2a$`, `$2b$` and `$2y$`, with the 72-byte rule; vectors from the literature and from Go.
 8. **RBAC enforcement**: manager, caches, resource doors, membership GET and DELETE. See deliberate difference 1.
 9. **RBAC management** behind the license gate, membership POST.
 10. Cluster seams, with the cluster unit.
