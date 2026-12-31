@@ -48,6 +48,7 @@ A pass compares two lists, by path and size: the files that a query of Arc would
 - Format version 2. Fields 1 to N in the order of the first schema, all optional. New columns are added at the end with the next id, never renamed or removed.
 - Partition: `day(time)`, name `time_day`, field id 1000. A measurement without a `time` column has none.
 - `schema.name-mapping.default`, because Arc's Parquet files have no field ids. It is written again whenever a column is added.
+- The type of a column comes from the footer of each file, never from `_schema/`: Go Arc writes BOOLEAN there for a column whose files disagree, and can name DECIMAL although one file has DOUBLE.
 - Types: Int64 `long`, Int32 `int`, Float64 `double`, Float32 `float`, String `string`, Binary `binary`, Boolean `boolean`, Timestamp with a zone `timestamptz`, without `timestamp`, Date32 `date`, Decimal128 `decimal(p,s)`. Any other type, or two files with different types for a column, fails the measurement: an error in the log, and the table stays at its last snapshot. `int` to `long` and `float` to `double` are not promoted, as in Go.
 
 ### A data file's entry
@@ -196,6 +197,7 @@ service Export {
 - Kills during commits, and at each step of a database delete, which is then created again.
 - Each line of the table in section 6; the clock going back by an hour.
 - A type conflict: jobs do not wait for that table.
+- A data directory that Go Arc wrote, with DATE, TIMESTAMP with and without a zone, and DECIMAL(20,4): each keeps its type. DECIMAL in one file with DOUBLE or BIGINT in the other is a conflict that names the column and both files.
 - A thousand commits: the number of files in the metadata directory has a limit.
 - Go Arc on the port's directory, and the port on Go's: the same table goes on, with the same `table-uuid`.
 - Damaged Avro and JSON files, with random bytes: an error, never the end of the server.

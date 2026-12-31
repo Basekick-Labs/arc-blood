@@ -1,0 +1,250 @@
+/// One connection to a broker, without waiting: plain TCP, or TLS 1.3 above it.
+namespace mqtt
+
+priv linear enum Link {
+    Dialing { fd: std.os.Fd }
+    Plain { fd: std.os.Fd }
+    Shaking { hs: tls.io.Handshake }
+    Secure { stream: tls.io.Stream }
+    Shut
+}
+
+/// Where a [[Line]] stands after a look at it.
+@derive(Eq, Show)
+pub enum Reach {
+    /// Not connected yet.
+    Coming
+    Open
+    /// `why` is for the log and the status of the subscription.
+    Lost { why: str }
+}
+
+pub linear struct Line {
+    priv link: Link
+    /// What waits for the socket to take it.
+    priv out: std.bytes.Bytes
+    priv sent: u64
+}
+
+/// The most that is read from one connection in one turn, so that a fast one leaves time for the others.
+pub const READ_MAX: u64 = 16_384
+
+pub fn Line.dial(to: std.sys.SocketAddr) -> Line needs { std.sys.Net } fails { std.sys.IoError } {
+    // Both are complete once the poller calls the socket writable.
+    let link = match std.sys.Net.connect_start(to)? {
+        .Connected { fd } => Link.Dialing { fd }
+        .InProgress { fd } => Link.Dialing { fd }
+    }
+    Line { link, out: std.bytes.Bytes.new(), sent: 0 }
+}
+
+pub fn Line.close(move l: Line) needs { std.sys.Net, tls.Tls } {
+    let Line { link, .. } = move l
+    close_link(move link)
+}
+
+/// Nothing is there at this point; the language wants the old value consumed all the same.
+priv fn Line.put(mut l: Line, move k: Link) needs { std.sys.Net, tls.Tls } { close_link(std.mem.replace(mut l.link, move k)) }
+
+priv fn close_link(move k: Link) needs { std.sys.Net, tls.Tls } {
+    match move k {
+        .Dialing { fd } | .Plain { fd } => std.sys.Net.close_quiet(move fd)
+        .Shaking { hs } => hs.close()
+        .Secure { stream } => stream.close()
+        .Shut => {}
+    }
+}
+
+/// The descriptor for the poller, or -1.
+pub fn Line.raw(l: Line) -> i32 {
+    match l.link {
+        .Dialing { fd } | .Plain { fd } => fd.borrow().raw_fd()
+        .Shaking { hs } => hs.borrow_fd().raw_fd()
+        .Secure { stream } => stream.borrow_fd().raw_fd()
+        .Shut => -1
+    }
+}
+
+/// Not while the socket is still being connected.
+pub fn Line.wants_read(l: Line) -> bool { !(l.link is .Dialing { .. }) }
+
+/// Whether the socket has to take something before this goes on.
+pub fn Line.wants_write(l: Line) -> bool {
+    match l.link {
+        .Dialing { .. } => true
+        .Plain { .. } => l.sent < l.out.len()
+        .Shaking { hs } => hs.wants_write()
+        .Secure { stream } => stream.wants_write() || l.sent < l.out.len()
+        .Shut => false
+    }
+}
+
+pub fn Line.send(mut l: Line, bytes: std.bytes.Bytes) { l.out.push_bytes(bytes.view_of()) }
+
+/// With TLS, bytes can be here already that the poller doesn't tell about.
+pub fn Line.is_secure(l: Line) -> bool { l.link is .Secure { .. } }
+
+/// Bytes that the socket has not taken yet.
+pub fn Line.unsent(l: Line) -> u64 { l.out.len() - l.sent }
+
+/// Goes on with connecting. Only for a socket that the poller has just named: one that is still on its
+/// way shows no error, so it would count as connected. `client` is there for a broker with TLS.
+pub fn Line.advance(mut l: Line, client: Option<tls.Client>) -> Reach needs { std.sys.Net, tls.Tls, std.sys.Random, std.sys.Clock } {
+    match std.mem.replace(mut l.link, Link.Shut) {
+        .Dialing { fd } => {
+            if (try std.sys.Net.connect_finish(fd)) is .Err(e) {
+                std.sys.Net.close_quiet(move fd)
+                return .Lost { why: e.kind.message() }
+            }
+            let .Some(c) = client else {
+                l.put(.Plain { fd })
+                return .Open
+            }
+            let seed = std.sys.Random.bytes(32) catch { e => {
+                std.sys.Net.close_quiet(move fd)
+                return .Lost { why: "no random bytes for TLS (error ${e.code})" }
+            } }
+            let key: [u8; 32] = [0u8; 32]
+            let _ = std.slice.copy_bytes(mut key, seed.view_of())
+            match (try tls.io.Handshake.from_client_manual(c, move fd, key, std.sys.Clock.wall())) {
+                .Ok(hs) => l.shake(move hs)
+                .Err(e) => .Lost { why: tls_fault(e) }
+            }
+        }
+        .Shaking { hs } => l.shake(move hs)
+        .Plain { fd } => { l.put(.Plain { fd }); .Open }
+        .Secure { stream } => { l.put(.Secure { stream }); .Open }
+        .Shut => .Lost { why: "the connection is closed" }
+    }
+}
+
+priv fn Line.shake(mut l: Line, move hs: tls.io.Handshake) -> Reach needs { std.sys.Net, tls.Tls } {
+    match (try hs.advance()) {
+        .Ok(.Waiting { hs: next }) => { l.put(.Shaking { hs: next }); .Coming }
+        .Ok(.Open { stream }) => { l.put(.Secure { stream }); .Open }
+        .Err(e) => .Lost { why: tls_fault(e) }
+    }
+}
+
+/// Hands the socket what it takes now. The rest stays for the next time that it is writable.
+pub fn Line.flush(mut l: Line) -> Reach needs { std.sys.Net, tls.Tls } {
+    match std.mem.replace(mut l.link, Link.Shut) {
+        .Plain { fd } => {
+            while l.sent < l.out.len() {
+                match (try std.sys.Net.send_from(fd, l.out, l.sent)) {
+                    .Ok(n) => { l.sent += n }
+                    .Err(e) => {
+                        if e.kind is .WouldBlock { break }
+                        std.sys.Net.close_quiet(move fd)
+                        return .Lost { why: e.kind.message() }
+                    }
+                }
+            }
+            l.put(.Plain { fd })
+        }
+        .Secure { stream } => {
+            loop (now: tls.io.Stream = stream) {
+                if l.sent == l.out.len() {
+                    if now.wants_write() && now.flush() is .Failed { error } {
+                        now.close()
+                        return .Lost { why: tls_fault(error) }
+                    }
+                    l.put(.Secure { stream: now })
+                    break
+                }
+                let (next, flow) = now.write(l.out.view_range(l.sent, l.out.len()))
+                match flow {
+                    .Moved { n } => {
+                        l.sent += n
+                        continue(next)
+                    }
+                    .Blocked => {
+                        l.put(.Secure { stream: next })
+                        break
+                    }
+                    .Ended => {
+                        next.close()
+                        return .Lost { why: CLOSED }
+                    }
+                    .Failed { error } => {
+                        next.close()
+                        return .Lost { why: tls_fault(error) }
+                    }
+                }
+            }
+        }
+        .Dialing { fd } => { l.put(.Dialing { fd }); return .Coming }
+        .Shaking { hs } => { l.put(.Shaking { hs }); return .Coming }
+        .Shut => return .Lost { why: CLOSED }
+    }
+    if l.sent == l.out.len() {
+        l.out = std.bytes.Bytes.new()
+        l.sent = 0
+    }
+    .Open
+}
+
+/// Reads up to about [[READ_MAX]] bytes onto the end of `into`. When it got some, there can be
+/// more that the poller doesn't tell about: with TLS they may be decrypted already.
+pub fn Line.receive(mut l: Line, mut into: std.bytes.Bytes) -> Reach needs { std.sys.Net, tls.Tls } {
+    let before = into.len()
+    match std.mem.replace(mut l.link, Link.Shut) {
+        .Plain { fd } => match (try std.sys.Net.recv_upto(fd, mut into, READ_MAX)) {
+            .Ok(n) => {
+                if n == 0 {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Lost { why: CLOSED }
+                }
+                l.put(.Plain { fd })
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock { l.put(.Plain { fd }) } else {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Lost { why: e.kind.message() }
+                }
+            }
+        }
+        .Secure { stream } => {
+            loop (now: tls.io.Stream = stream) {
+                let (next, flow) = now.read(mut into)
+                match flow {
+                    .Moved { .. } => {
+                        if into.len() - before < READ_MAX { continue(next) }
+                        l.put(.Secure { stream: next })
+                        break
+                    }
+                    .Blocked => {
+                        l.put(.Secure { stream: next })
+                        break
+                    }
+                    .Ended => {
+                        next.close()
+                        return .Lost { why: CLOSED }
+                    }
+                    .Failed { error } => {
+                        next.close()
+                        return .Lost { why: tls_fault(error) }
+                    }
+                }
+            }
+        }
+        .Dialing { fd } => { l.put(.Dialing { fd }); return .Coming }
+        .Shaking { hs } => { l.put(.Shaking { hs }); return .Coming }
+        .Shut => return .Lost { why: CLOSED }
+    }
+    .Open
+}
+
+priv const CLOSED: str = "the broker closed the connection"
+
+/// What went wrong with TLS, in words for whoever set up the broker.
+priv fn tls_fault(e: tls.Error) -> str {
+    match e {
+        .Cert { fault, .. } => "the broker's certificate was refused: ${std.text.show(fault)}"
+        .Alert { code, .. } => "the broker refused the TLS connection (alert ${code.to_u64()}); it must offer TLS 1.3"
+        .Protocol { rule, .. } => "TLS failed: ${std.text.show(rule)}"
+        .Truncated { .. } => "the broker closed the connection during TLS"
+        .Io { fault } => fault.kind.message()
+        .Disabled => "TLS is not available"
+    }
+}

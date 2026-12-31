@@ -201,7 +201,7 @@ def start(d, port, settings, kill_after=None, may_fail=False):
         if may_fail and live.poll() is not None:
             # On S3 only for this reason, and not for a trap.
             last = open(d + '/log').read()[-3000:]
-            assert not S3 or live.returncode == 1 and any(x in last for x in ('Cannot use the bucket', 'The storage failed the write check', 'The storage does not let Arc list and end')), last
+            assert not S3 or live.returncode == 1 and any(x in last for x in ('Cannot use the bucket', 'Startup write check failed', 'The storage does not let Arc list and end')), last
             total['failed_starts'] += 1; return True
         assert live.poll() is None, ('ended by itself', live.returncode, open(d + '/log').read()[-2000:])
         assert time.monotonic() < end, 'not ready in 60 s'

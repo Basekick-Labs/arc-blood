@@ -6,7 +6,7 @@
 SMALL is a directory on a small file system of its own, such as a tmpfs of 96 MB; the test fills it to the
 last byte. Everything of the server is there: data, log, arc.db and the directory for queries that need more
 memory than they may have. Then queries still answer, one that has to write to that directory fails with an
-error, retention and the delete of a database free space, and writes go on.
+error, retention and the deletes of rows and of a database free space, and writes go on.
 """
 import http.client, json, os, shutil, signal, socket, subprocess, sys, tempfile, time
 
@@ -37,6 +37,8 @@ def count(table):
     return a['data'][0][0] if a['data'] else 0
 def free(): return shutil.disk_usage(SMALL).free
 def spilled(): return sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(d + '/spill') for f in fs)
+def stored(): return sorted((os.path.join(r, f), os.path.getsize(os.path.join(r, f))) for r, _, fs in os.walk(d + '/data') for f in fs)
+def delete(db, where): return ask('POST', '/api/v1/delete', {'database': db, 'measurement': 'm', 'where': where, 'confirm': True})
 def write(db, start, n):
     rows = '\n'.join('m id=%di,s="%032x" %d' % (i, i * 0x9E3779B97F4A7C15 % (1 << 128), (start + i) * 1_000_000) for i in range(n))
     return ask('POST', '/api/v1/write/line-protocol', rows.encode(), {'x-arc-database': db, 'Content-Type': 'text/plain'})
@@ -56,7 +58,7 @@ try:
         except OSError: pass
         assert p.poll() is None; time.sleep(.1)
     today = int(time.time() * 1000) - 3_600_000
-    for db, start in (('old', 1_700_000_000_000), ('gone', today), ('stay', today)):
+    for db, start in (('old', 1_700_000_000_000), ('gone', today), ('rows', today), ('stay', today)):
         s, t = write(db, start, 40_000); assert s == 204, (s, t)
     flush()
     s, t = ask('POST', '/api/v1/retention', {'name': 'r', 'database': 'old', 'retention_days': 30, 'is_active': True}); assert s in (200, 201), (s, t)
@@ -79,11 +81,19 @@ try:
     s, t = ask('POST', '/api/v1/retention/%d/execute' % policy, {'dry_run': False, 'confirm': True}); assert s == 200 and json.loads(t)['deleted_count'] == 40_000, (s, t)
     assert free() > 0 and count('old.m') == 0 and count('gone.m') == 40_000
     fill()
+    # To delete some rows of a file, the others go to a new one, which needs space.
+    before = stored(); s, t = delete('stay', 'id < 100'); assert s == 207 and json.loads(t)['deleted_count'] == 0 and '1 of 1 files failed' in t, (s, t)
+    assert stored() == before and count('stay.m') == 40_000
+    # A file whose rows all match just goes.
+    s, t = delete('rows', 'id >= 0'); assert s == 200 and json.loads(t)['deleted_count'] == 40_000, (s, t)
+    assert free() > 0 and count('rows.m') == 0
+    fill()
     s, t = ask('DELETE', '/api/v1/databases/gone?confirm=true'); assert s == 200, (s, t)
     assert free() > 0 and count('gone.m') == 0 and count('stay.m') == 40_000
     os.remove(BALLAST); end = time.time() + 30
     while (a := write('stay', today + 100_000, 10))[0] != 204: assert a[0] == 503 and time.time() < end, a; time.sleep(.2)
     flush(); assert count('stay.m') == 40_010
+    s, t = delete('stay', 'id >= 100'); assert s == 200 and json.loads(t)['deleted_count'] == 39_900 and count('stay.m') == 110, (s, t)
     # What the failed queries left in that directory goes with the server, not before: docs/spec/wal.md.
     p.send_signal(signal.SIGTERM); assert p.wait(60) == 0 and spilled() == 0
     ok = True
@@ -94,4 +104,4 @@ finally:
     if not ok or code: print('exit', code, 'files', d, *open(logname, errors='replace').read().splitlines()[-60:], sep='\n', file=sys.stderr)
 assert code == 0, code
 shutil.rmtree(d); os.remove(logname)
-print('ok: queries, retention and the delete of a database on a full disk')
+print('ok: queries, retention and the deletes of rows and of a database on a full disk')

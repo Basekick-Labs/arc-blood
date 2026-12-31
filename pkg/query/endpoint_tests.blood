@@ -541,6 +541,37 @@ test "old spill files go when the engine opens, and nothing else" {
     }
 }
 
+test "young spill files go later, unless they have changed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        std.sys.Fs.make_dir_all("$d/duckdb_temp_storage_dir.tmp")?
+        let names = ["duckdb_temp_storage_same.tmp", "duckdb_temp_storage_grown.tmp", "duckdb_temp_storage_again.tmp", "duckdb_temp_storage_x.txt", "other.tmp"]
+        for name in names { std.sys.Fs.write("$d/$name", std.bytes.of_str("x"))? }
+        let files = left_spill_files(d)
+        assert files.len() == 3
+        std.sys.Fs.write("$d/duckdb_temp_storage_grown.tmp", std.bytes.of_str("xy"))?
+        // The same size, written again.
+        let later = std.sys.FileTime.At(std.time.Timestamp { ns: std.sys.Clock.wall().ns + 1_000_000 })
+        std.sys.Fs.set_times("$d/duckdb_temp_storage_again.tmp", later, later)?
+        std.sys.Fs.write("$d/duckdb_temp_storage_new.tmp", std.bytes.of_str("x"))?
+        provide { std.Log.Null, std.tasks.PoolTasks } {
+            scope { remove_left_spill_files(files, 0, std.tasks.scope_token()) }
+            let left: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(d)?]
+            left.sort()
+            assert left == ["duckdb_temp_storage_again.tmp", "duckdb_temp_storage_dir.tmp", "duckdb_temp_storage_grown.tmp", "duckdb_temp_storage_new.tmp", "duckdb_temp_storage_x.txt", "other.tmp"]
+            // A server that stops does not wait, and leaves them to the next one.
+            let start = std.sys.Clock.now()
+            scope {
+                std.tasks.scope_token().cancel()
+                remove_left_spill_files(left_spill_files(d), 60_000_000_000, std.tasks.scope_token())
+            }
+            assert std.sys.Fs.list(d)?.len() == 6 && std.sys.Clock.now() - start < 30_000_000_000
+        }
+    }
+}
+
 test "one query request more than there is room for is refused at once" {
     provide { std.sys.Host, duckdb.Native } {
         let dir = std.r#test.TempDir.new()?
@@ -629,5 +660,59 @@ test "each table has its own anchor, also below a directory with a quote" {
         }
         // A store that cannot answer: no anchor.
         provide { storage.Storage.Local([]) } { provide { Anchors.Stored(true) } { assert Anchors.resolve("default", "cpu") is .None } }
+    }
+}
+
+/// The answer for a caller who may read only the databases a and b.
+fn as_guest(dir: str, db: duckdb.Db, sql: str) -> str needs { duckdb.Native, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { storage.Error, std.sys.IoError } {
+    let .Some(req) = server.Request.parse("POST /api/v1/query HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\n\r\n", sql_body(sql)) else { return "" }
+    defer req.release()
+    req.route_id = QUERY
+    let engine = Engine { db, timeout: std.time.seconds(60), max_sql_length: 1_048_576 }
+    let r = provide { arc_metrics.Metrics.Live, compaction.OpenJobs.None, compaction.Readers.None, OnlyTwo, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$dir/data" }]), Anchors.Stored(true) } { handle(engine, mut req) }
+    "${r.status} ${if r.status == 200 { "" } else { error_of(r) }}"
+}
+
+/// A statement that names a table `n` times.
+fn many(n: u64, table: str) -> str { "SELECT ${std.text.join(Vec.filled(n, "(SELECT 1 FROM $table)"), ",")}" }
+
+test "a statement names at most 5000 tables, and that is asked before the permissions" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        // The shortest way to name a table takes two bytes, so this many do not fit into the default length.
+        assert "SELECT 1 FROM ${std.text.join(Vec.filled(5000, "a"), ",")}".len > 10_000
+        assert as_guest(dir.path(), db, many(5000, "a.cpu"))? == "200 "
+        assert as_guest(dir.path(), db, many(5000, "c.t"))?.starts_with("403 ")
+        for table in ["a.cpu", "c.t"] { assert as_guest(dir.path(), db, many(5001, table))? == "400 \"the statement names 5001 tables; at most 5000 are allowed\"}" }
+    }
+}
+
+/// A statement of `len` bytes with 10,000 quotes in a string.
+fn quotes(len: u64) -> str { "SELECT '${"''".repeat(5000)}'${" ".repeat(len - 10_009)}" }
+
+test "how many quotes the strings may hold depends on the length, and so many are checked and named at once" {
+    for (sql, n) in [
+        ("SELECT 'a', '', 'b'", 0u64), ("SELECT 'it''s'", 2), ("SELECT E'\\'\\n'", 3), ("SELECT $$$$ ' ' $$$$", 2), ("SELECT \"a'b\" /* ' */ -- '", 0), ("SELECT 1", 0), ("SELECT 'a\\b'", 0),
+    ] { assert arc_sql.quotes_in_strings(sql) == n }
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        // The most that a statement can hold, one string of the default length, is always allowed.
+        assert !has_too_many_quotes("SELECT '${"''".repeat(4995)}'")
+        // 10,000 quotes are allowed in 100,000 bytes, and not in one more.
+        assert !has_too_many_quotes(quotes(100_000)) && has_too_many_quotes(quotes(100_001))
+        assert as_guest(dir.path(), db, quotes(100_000))? == "200 "
+        assert as_guest(dir.path(), db, quotes(100_001))? == "400 \"the strings of the statement hold too many quotes for its length\"}"
+        // Empty strings are quotes too, in the text that DuckDB parses for the check of the tables.
+        // As an argument this one takes more than ten seconds, as the value of a row far less than one.
+        let conn = duckdb.acquire(db, .None)?
+        defer duckdb.release(move conn)
+        let tree = syntax_tree(conn, "SELECT upper('${"''".repeat(480_000)}')", .For(std.time.seconds(5)), { => false })?
+        assert tree.contains("upper")
     }
 }
