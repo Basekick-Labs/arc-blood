@@ -74,7 +74,6 @@ A torn tail ends the file. A bad checksum skips the entry. An impossible length 
 - A file is deleted only when each of its entries is stored and has a checkpoint on the disk. What `flush_all` answers does not decide it. The files go oldest first, and the name of each one is gone for good before the next one goes, because later files hold the checkpoints of earlier ones.
 - Before a file is set aside, its intact entries are stored in the same way. If their flush fails, the pass does not count as an attempt. Only entries that `Replay` refused, and those behind a `StopFile`, go with the file.
 - A file that the system cannot read now (no file descriptors, a bad block) keeps the others waiting, because it can hold their checkpoints. An attempt counts at most once a minute, and only while the active file can be read. The last attempt stores what can be read.
-- A pass waits up to 5 s for the intents in the queue. Otherwise it would store the rows of a flush again that failed after its file had arrived.
 - A file that somebody removed is forgotten, with an error in the log: nothing can replay its rows.
 - A pass that keeps a file is repeated by the next `recover_again`, also without a new failure.
 - Entries are read one at a time. The checkpoints of all files are in memory during a pass, and so are the entries without a number.
@@ -129,7 +128,7 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 **Rows can be stored twice** in these cases:
 
 - Ingest settles whole entries at first. If one file of a flush is stored and another fails, or a crash comes before the checkpoint, the replay writes every stored file again. `row_token` is there to avoid that later. Until then a flush of several files records no intent, because an intent for one file would drop the rows of the others.
-- A crash after a flush of one file and before its checkpoint, when its intent was not written.
+- A crash after a flush of one file and before its checkpoint, when `record_intent` had failed. It returns only once the intent is on the disk.
 - A storage write that was given up as failed arrives after all, after the replay has started.
 - A durable append times out, the client sends the write again, and a crash comes before the retraction is on the disk.
 

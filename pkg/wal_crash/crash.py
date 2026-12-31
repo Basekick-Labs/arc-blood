@@ -57,8 +57,8 @@ def read(path):
     return out, torn
 
 def circle(rounds):
-    """Each acknowledged row is in the stored files once. It can be there twice only when a flush had
-    stored its file and was killed before the checkpoint and the intent were in the WAL."""
+    """Each acknowledged row is in the stored files once: a flush that is killed between its file
+    and its checkpoint has left an intent."""
     global live, now
     stats = dict(rows=0, files=0, twice=0, recovered=0, kills_in_recovery=0)
     for r in range(rounds):
@@ -94,8 +94,7 @@ def circle(rounds):
         lost = [i for i in acked if i not in rows]
         assert not lost, (len(lost), lost[:3])
         twice = {fs[0] for fs in rows.values() if len(fs) > 1}
-        # One flush at most is under way in each life that is killed.
-        assert len(twice) <= kills, rows
+        assert not twice, rows
         left = [f for f in os.listdir(d + '/wal') if f.endswith('.wal')]
         assert len(left) == 1 and not [f for f in os.listdir(d + '/wal') if 'failed' in f], left
         stats['rows'] += len(acked); stats['twice'] += len(twice)
