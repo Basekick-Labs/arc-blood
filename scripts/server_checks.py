@@ -353,6 +353,97 @@ def workers():
     s.stop("workers")
 
 
+def chunks(c):
+    """The next chunked answer: headers, chunks with their arrival times, trailers. The trailers are None when it breaks off."""
+    headers, start = [], time.time()
+    while (line := c.file.readline().strip()):
+        headers.append(line)
+    parts = []
+    while (line := c.file.readline()):
+        size = int(line, 16)
+        if size == 0:
+            trailers = []
+            while (line := c.file.readline().strip()):
+                trailers.append(line)
+            return headers, parts, trailers
+        parts.append((c.file.read(size), time.time() - start))
+        c.file.readline()
+    return headers, parts, None
+
+
+def streams():
+    s = Server(write=1500, stop=4000)
+    c = Client(s.port)
+    c.request("/stream/3")
+    c.request("/echo", method="POST", body=b"next")
+    headers, parts, trailers = chunks(c)
+    ok("a stream arrives whole", sum(len(p) for p, _ in parts) == 3 << 20)
+    ok("with the trailers that were announced", b"Trailer: Megabytes, Unused" in headers and trailers == [b"Megabytes: 3"], trailers)
+    ok("the next request waits for its end", c.answer()[2] == b"next")
+    c.request("/stream/0")
+    ok("an empty stream", chunks(c)[1:] == ([], [b"Megabytes: 0"]))
+    c.request("/drip/4")
+    _, parts, _ = chunks(c)
+    ok("each flush arrives at once", len(parts) >= 4 and parts[0][1] < 0.3 and parts[-1][1] > 0.5, parts)
+    status, headers, _ = c.ask("/stream/2", method="HEAD", head_only=True)
+    ok("HEAD of a stream has no body", status == 200 and c.ask("/health")[0] == 200)
+    c.close()
+    c = Client(s.port)
+    c.request("/stream/2", version="1.0")
+    head, _, body = c.rest()[0].partition(b"\r\n\r\n")
+    ok("HTTP/1.0 gets no chunks", len(body) == 2 << 20 and b"chunked" not in head and b"Connection: close" in head, len(body))
+    c = Client(s.port)
+    c.request("/abort")
+    ok("an aborted stream has no last chunk", c.rest()[0].endswith(b"\r\n\r\n4\r\nsome\r\n"))
+    c = Client(s.port)
+    c.request("/drip/40")
+    c.socket.recv(100)
+    c.close()
+    ok("a lost client ends the handler", s.saw("drip lost its client"))
+
+    stalled = []
+    for _ in range(8):
+        c = Client(s.port)
+        c.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        c.request("/stream/200")
+        stalled.append(c)
+    time.sleep(0.5)
+    slowest, memory = s.latency(20)[1], s.memory_mb()
+    ok("clients that stop reading hold up nobody and no memory", slowest < 0.5 and memory < 100, (slowest, memory))
+    c = Client(s.port)
+    ok("after the write time their workers are free again", c.ask("/none")[0] == 204 and sum("stream lost" in x for x in s.lines) > 0)
+
+    until = time.time() + 2
+
+    def drain():
+        c = Client(s.port)
+        c.request("/stream/100000")
+        while time.time() < until:
+            c.socket.recv(1 << 20)
+        c.close()
+
+    draining = together(*[drain] * 4)
+    time.sleep(0.3)
+    middle = s.latency(100)[0]
+    join(draining)
+    ok("fast streams do not delay others", middle < 0.15, middle)
+
+    c = Client(s.port)
+    c.request("/drip/5")
+    c.file.readline()
+    s.begin_stop()
+    ok("a stream ends normally while the server stops", chunks(c)[2] == [])
+    s.stop("streams")
+
+    s = Server(stop=2500)
+    c = Client(s.port)
+    c.request("/drip/100")
+    c.file.readline()
+    s.begin_stop()
+    ok("a stream that does not end is cut off", chunks(c)[2] is None)
+    s.stop("endless stream")
+
+
 def fairness():
     s = Server()
     until = time.time() + 2.5
@@ -533,7 +624,7 @@ def has_ipv6():
         return False
 
 
-PARTS = [requests, refusals, unknown_callers, threads, times, workers, fairness, shutdown, limits]
+PARTS = [requests, refusals, unknown_callers, threads, times, workers, streams, fairness, shutdown, limits]
 BINARY = os.path.abspath(sys.argv[1])
 HAS_IPV6 = has_ipv6()
 

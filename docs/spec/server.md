@@ -25,7 +25,7 @@ A spike of the design below did all five [O]:
 - **Workers**: tasks of `std.tasks.PoolTasks`, all started before the loop. Never fork one per request: a task forked while others block may not start for seconds (query.md, section 11).
   `std.sys.Thread` is not usable, because its entry cannot use a stateful layer.
 - **Worker count**: `min(2 x database.max_connections + 16, 160)`. It is derived, not a config key. Requests waiting for a DuckDB connection hold a worker, so it must exceed `max_connections`. Go has no such limit; extra requests queue.
-- **Hand-over**: each request has a channel for its answer and one, with 4 places, for the pieces of a stream (64 KiB each, or less after a flush). A full channel blocks only that worker. The loop closes the channel when the client is gone or too slow, and the worker's next write fails with `ClientGone`. In one round of the loop a connection gets at most 4 pieces, and each connection is visited once, so fast streams leave room for the others.
+- **Hand-over**: each request has a channel for its answer and one, with 4 places, for the pieces of a stream (64 KiB each, or less after a flush). A full channel blocks only that worker. The loop closes the channel when the client is gone or too slow, and the worker's next write fails with `ClientGone`.
 - **Signals** are opened first in `main`, before DuckDB starts threads.
 
 Traps found while building the spike [O]: a poller refuses an empty interest with `EINVAL`, so deregister instead; at shutdown the listener must be closed, not just deregistered, or the kernel keeps accepting.
