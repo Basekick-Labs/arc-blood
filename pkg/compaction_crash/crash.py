@@ -15,7 +15,7 @@ TEMP_ROOT puts the temporary directory elsewhere, such as on another file system
 first five.
 A kill does not lose what the system holds in memory: recovery_tests.blood simulates a power loss.
 """
-import collections, fcntl, glob, json, os, random, re, select, shutil, signal, subprocess, sys, tempfile, time
+import collections, fcntl, glob, json, os, random, select, shutil, signal, subprocess, sys, tempfile, time
 
 BIN = os.path.abspath(sys.argv[1]); MODE = sys.argv[2]
 ROUNDS = int(sys.argv[3]) if len(sys.argv) > 3 else 0
@@ -71,7 +71,7 @@ class Case:
             assert not self.manifests() and len(self.parquet()) == 1, (self.manifests(), self.parquet())
             # `Storage` leaves these when it is killed: a small probe directory, and the start of a manifest.
             odd = [f for f in [os.path.join(d, n) for d, _, names in os.walk(self.root) for n in names]
-                   if not f.endswith('.parquet') and os.path.basename(f) not in LOCKS and not re.fullmatch(r'\.compaction-jobs-\d+\.lock', os.path.basename(f)) and '/.arc-namefold-' not in f
+                   if not f.endswith('.parquet') and os.path.basename(f) not in LOCKS and '/.arc-namefold-' not in f
                    and not ('/_compaction_state/' in f and os.path.basename(f).startswith('.arc-') and f.endswith('.tmp'))]
             assert not odd, odd
     def drop(self):
@@ -127,7 +127,7 @@ def steps(seed_dir, total):
 
 def frozen(seed_dir, total):
     """The server dies while its child hangs in a disk call. A new server has to wait for the child."""
-    at = 0
+    at = named = 0
     while True:
         at += 1
         c = Case(seed_dir, total); pid = c.dir + '/pid'; hangs = c.dir + '/hangs'
@@ -137,6 +137,7 @@ def frozen(seed_dir, total):
         p.kill(); p.communicate(); w = c.window()
         # Before the child has its lock it has not begun, and it gives up when it goes on.
         locked = at > LOCKED
+        named += os.path.exists('%s/.compaction-jobs-%d.lock' % (c.root, child))
         new = c.start(c.temp()); time.sleep(0.25)
         if locked:
             assert new.poll() is None and not select.select([new.stdout], [], [], 0)[0], ('did not wait', at, w)
@@ -146,6 +147,7 @@ def frozen(seed_dir, total):
         while alive(child): time.sleep(0.005)
         c.run(c.temp()); c.check(True); c.drop()
     assert len(seen) >= 3, dict(seen)
+    assert named >= at - 4, ('children without a file for their process id', at, named)
     print('every disk call up to %d' % (at - 1))
 
 def rows_read(out):
