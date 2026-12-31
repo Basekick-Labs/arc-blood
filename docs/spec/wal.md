@@ -23,6 +23,8 @@ The checksum covers only the payload, so a damaged time goes unnoticed [C]. The 
 
 Go and the port must read each other's files. `pkg/wal` has a test with a file written by Go: it reads what Go's reader reads, and writes the same bytes.
 
+Before another server uses this directory, let this one start once and stop it cleanly.
+
 ## 2. Writing [R]
 
 - A queue of `wal.buffer_size` entries, one writer, a separate syncer. Sync every 100 ms or after `sync_bytes`.
@@ -137,7 +139,7 @@ A directory is empty after a clean end only when all rows are stored. It is not 
 
 Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on no other unit.
 
-- **`Wal`**, called by ingest: `append`, `mark_flushed`, `flush_failed`, `retract`, `record_intent`, `pending`.
+- **`Wal`**, called by ingest: `append`, `mark_flushed`, `flush_failed`, `retract`, `record_intent`, `pending`, `position`, `pending_before`.
 - **`Replay`**, implemented by `arc_msgpack`: decodes an entry and puts its rows back into the buffer.
 - **`Flusher`**, implemented by ingest: `flush_all` and `adopt_intent`.
 
@@ -145,17 +147,23 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 
 - An entry is replayed only when it has failed rows and no live ones. So rows that are appended but not yet buffered are never replayed.
 - A file is deleted only when all rows of all its entries are stored or retracted, whatever `flush_all` says. This also holds for entries of earlier processes, which are live once they are handed to `Replay`.
+- An intent does not wait in the queue: the writer takes it before everything else, so it waits for what the disk is doing at that moment and then for one write and one sync, however far the log is behind.
+- So an intent can stand before the entries that it names, even in an older file. Its file is kept until they are finished. And recovery asks storage about the open intents of a file, and writes their checkpoints, before it deletes that file.
+- What storage has confirmed for an intent stays known until its checkpoint is on the disk, also when somebody deletes or rewrites the stored file in the meantime. Recovery does not ask again, `pending` counts these rows, and the maintenance writes the checkpoint again.
+- An entry whose rows were all stored or retracted while it waited in the queue is not written at all.
 - Stored rows count as open until their checkpoint is on the disk. A checkpoint that fails is kept in the ledger, and the maintenance writes it again; the rows are not replayed in the meantime.
 - `Replay` can buffer an entry in several parts under the token of the whole entry. So during a replay that token proves nothing when it is reported as stored; the entry is stored when a complete flush has ended and no part has failed. A `row_token` counts at once.
 - The number of rows of an entry from an earlier process is known after its first replay. Until then no checkpoint names the whole entry. A number that does not fit the entry keeps the file.
 - Entries without a number can have equal content and so equal tokens, and one checkpoint frees all of them. So none is written before each of them was replayed and flushed: they fail together and are stored together, and recovery has to find all of them, in all files, before the first replay. After a crash they are all replayed again. Only versions before tracked entries wrote these.
 - A replay that cannot work now, for example because the database is being deleted, answers `Later`. That is no failed attempt; three of those set the file aside.
 
-**`pending(database)`** is what a crash at this moment could replay: entries that are not finished, checkpoints that are not on the disk, and each file of an earlier process that nobody has read, which counts for every database. A delete of a database stores what is buffered, checks once for 0, and gives up otherwise. It must not wait while it refuses rows, because failed rows are replayed into the database. Files that were set aside (`*.failed`) do not count.
+**`pending(database)`** is what a crash at this moment could replay: entries that are not finished, checkpoints that are not on the disk, and each file of an earlier process that nobody has read to its end, or that was away and is there again, which counts for every database. A delete of a database stores what is buffered, checks once for 0, and gives up otherwise. It must not wait while it refuses rows, because failed rows are replayed into the database. Files that were set aside (`*.failed`) do not count.
+
+**`pending_before(database, position)`** is the same without what this process appended after `position()` was called. A delete of rows needs it: on a busy database `pending` is never 0. It holds the file locks, takes the position, flushes the whole database, and changes files only when the answer is 0. A write can be in the log and not in the buffer at that moment; then the caller flushes and asks again, with the same position. The log knows the database of an entry, not its measurement.
 
 **Rows can be stored twice** in these cases:
 
-- An intent could not be written, for example because the log was stuck, and a crash came after the file and before its checkpoint. The same for a replay under the token of a whole entry, for which ingest records no intent.
+- An intent was not on the disk within 5 s, because the disk is that slow, and a crash came after the file and before its checkpoint. The rows are stored all the same, because they would fill the memory otherwise. It can happen at any time, not only at the end of the server. The log says so ("has no note of a file"), `log_unnoted` in the statistics of the buffer counts it, and for the next 30 s no intent is tried. The same for a replay under the token of a whole entry, for which ingest records no intent.
 - The file of an intent is there, but storage cannot sync it: a power loss could take it, so its rows are replayed.
 - A storage write that was given up as failed arrives after all, after the replay has started.
 - A durable append times out, the client sends the write again, and a crash comes before the retraction is on the disk.

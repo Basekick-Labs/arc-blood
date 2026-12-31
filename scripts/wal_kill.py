@@ -13,6 +13,9 @@ are killed too, which can hit the recovery. What must hold at the end:
 - A row that was not answered is there at most once.
 - After a clean end the directory of the log is empty.
 - Every write is answered with 204, or refused with 503.
+
+After the rounds, with `queued`: many clients fill the queue of the log, SIGTERM comes, and SIGKILL at a
+random moment of the end. Nothing may be there twice.
 """
 import atexit, http.client, json, os, random, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
@@ -147,4 +150,41 @@ for r in range(ROUNDS):
     assert s.end(signal.SIGTERM) == 0
     assert not os.listdir(wal), os.listdir(wal)
     shutil.rmtree(root)
+
+
+def long_queue(wait):
+    """`wait`: how long the server has for its end before it is killed."""
+    root = tempfile.mkdtemp(prefix='arc-wal-kill-')
+    env = {k: v for k, v in os.environ.items() if not k.startswith('ARC_')}
+    env.update(ARC_TELEMETRY_ENABLED='false', ARC_AUTH_ENABLED='false', ARC_SERVER_HOST='127.0.0.1', ARC_WAL_ENABLED='true', ARC_WAL_ACK_MODE='queued',
+               ARC_INGEST_MAX_BUFFER_AGE_MS='5000', ARC_INGEST_MAX_BUFFER_SIZE='10000',
+               ARC_WAL_SYNC_MODE='fsync', ARC_WAL_SYNC_BYTES='1', ARC_WAL_BUFFER_SIZE='1000000')  # Slower than the buffer.
+    s, stop, acked, wrong = Server(root, env), threading.Event(), [], []
+
+    def write(first):
+        c, i = http.client.HTTPConnection('127.0.0.1', s.port, timeout=30), first
+        while not stop.is_set():
+            c.request('POST', '/api/v1/write/line-protocol', lines(i, 1), {'x-arc-database': 'k'}); r = c.getresponse(); r.read()
+            if r.status != 204: wrong.append(r.status); return
+            acked.append(i); i += 1
+        c.close()
+    clients = [threading.Thread(target=write, args=(k * 10**6,)) for k in range(12)]
+    [t.start() for t in clients]; time.sleep(3); stop.set(); [t.join() for t in clients]
+    assert not wrong and acked, wrong
+    s.p.send_signal(signal.SIGTERM)
+    try: ended = s.p.wait(wait) == 0
+    except subprocess.TimeoutExpired: ended = False; s.p.kill(); s.p.wait()
+    s.log.close()
+    s = Server(root, env)
+    assert s.ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
+    got = s.rows('lp')
+    twice = sum(n > 1 for n in got.values())
+    print('long queue: %d rows, %s, %d there, %d twice' % (len(acked), 'ended' if ended else 'killed after %.2f s' % wait, len(got), twice), flush=True)
+    assert not twice and set(got) <= set(acked), root
+    if ended: assert len(got) == len(acked), root
+    assert s.end(signal.SIGTERM) == 0
+    shutil.rmtree(root)
+
+
+for i in range(4): long_queue(rnd.random() * (0.3 if i % 2 == 0 else 12))
 print('ok', ROUNDS, 'rounds', totals)

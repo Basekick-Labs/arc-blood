@@ -21,6 +21,8 @@ linear struct Item {
     answer: Option<std.sync.Sink<Result<(), Failure>>>,
     /// Sync soon, also when nobody waits.
     hurry: bool,
+    /// The rows of an intent.
+    names: Vec<Token>,
 }
 
 /// Something that happens once `target` bytes are on the disk.
@@ -30,6 +32,9 @@ linear struct State {
     ledger: Ledger,
     /// Files of earlier processes that nobody has read to the end, by path.
     unread: Map<str, bool>,
+    /// Rows of earlier processes that storage has, by the word of an intent, while no checkpoint on
+    /// the disk says so and the ledger does not know them. Until then a crash could bring them back.
+    owed: Map<Token, bool>,
     /// The number of each file that is not deleted, by path.
     numbers: Map<str, u64>,
     /// Failed rows wait for a replay, or a file was kept.
@@ -78,6 +83,9 @@ pub struct Log {
     config: Config,
     instance: u64,
     queue: std.sync.Channel<Item>,
+    /// Intents. The writer takes them first: a flush waits for its intent, and must not wait for the
+    /// whole queue.
+    front: std.sync.Channel<Item>,
     /// Free places in the queue. A channel cannot wait for a place with a time limit.
     places: std.sync.Semaphore,
     nudge: std.sync.Channel<()>,
@@ -121,11 +129,13 @@ pub fn open(move config: Config) -> Log needs { std.sys.Fs, std.sys.Clock, std.s
         config,
         instance,
         queue: std.sync.Channel.unbounded(),
+        front: std.sync.Channel.unbounded(),
         places: std.sync.Semaphore.new(places),
         nudge: std.sync.Channel.new(1),
         state: std.sync.Mutex.new(State {
             ledger,
             unread,
+            owed: Map.new(),
             numbers,
             replay_due: false,
             marks_due: false,
@@ -176,9 +186,10 @@ priv fn new_instance() -> u64 needs { std.sys.Random } fails { Error } {
 
 /// Closes the files. Call it after both tasks have ended.
 pub fn release(move log: Log) needs { std.sys.Fs } {
-    let Log { queue, nudge, state, active, sync_side, recovery, .. } = move log
+    let Log { queue, front, nudge, state, active, sync_side, recovery, .. } = move log
     let _ = std.sync.Mutex.into_inner(move recovery)
     std.sync.Channel.close_drain(move queue, { move item => refuse(move item) })
+    std.sync.Channel.close_drain(move front, { move item => refuse(move item) })
     std.sync.Channel.release(move nudge)
     let State { waiters, .. } = std.sync.Mutex.into_inner(move state)
     waiters.drain_with({ move w => { 
@@ -195,6 +206,7 @@ pub fn release(move log: Log) needs { std.sys.Fs } {
 pub fn stop(log: Log) {
     log.state.with({ mut s => s.closed = true })
     std.sync.Channel.close(log.queue)
+    std.sync.Channel.close(log.front)
 }
 
 pub fn counts(log: Log) -> WriteCounts { log.state.with({ mut s => s.counts.clone() }) }
@@ -238,7 +250,7 @@ fn append_entry(log: Log, database: str, payload: [u8], rows: u64) -> Token need
             log.state.with({ mut s => { close_account(mut s.ledger, token); s.counts.dropped += 1 } })
             fail append_error(false, .QueueFull, QUEUE_FULL)
         }
-        if !enqueue(log, Item { bytes, token: .Some(token.clone()), marks: [], answer: .None, hurry: false }) {
+        if !enqueue(log, Item { bytes, token: .Some(token.clone()), marks: [], answer: .None, hurry: false, names: [] }) {
             log.state.with({ mut s => close_account(mut s.ledger, token) })
             fail append_error(false, .Closed, CLOSED)
         }
@@ -315,7 +327,30 @@ priv fn write_durably(log: Log, move bytes: Vec<u8>, move token: Option<Token>, 
 {
     let answers: std.sync.Channel<Result<(), Failure>> = std.sync.Channel.new(1)
     defer std.sync.Channel.release(move answers)
-    if !enqueue(log, Item { bytes, token, marks: marks.to_vec(), answer: .Some(answers.sink()), hurry: true }) { fail Failure { why: CLOSED, written: false } }
+    if !enqueue(log, Item { bytes, token, marks: marks.to_vec(), answer: .Some(answers.sink()), hurry: true, names: [] }) { fail Failure { why: CLOSED, written: false } }
+    wait_for(answers, deadline)?
+}
+
+/// Writes an intent ahead of everything in the queue. The entries that it names can still be in there.
+priv fn write_first(log: Log, move bytes: Vec<u8>, names: [Token], deadline: Option<u64>) needs { std.sys.Clock } fails { Failure } {
+    let answers: std.sync.Channel<Result<(), Failure>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move answers)
+    match move log.front.try_send(Item { bytes, token: .None, marks: [], answer: .Some(answers.sink()), hurry: true, names: names.to_vec() }) {
+        .Ok(_) => {},
+        .Err(.Full { item: back }) | .Err(.Closed { item: back }) => {
+            refuse(move back)
+            fail Failure { why: CLOSED, written: false }
+        },
+    }
+    // The writer waits at the queue. When that is closed, the writer looks here before it ends.
+    match move log.queue.try_send(Item { bytes: [], token: .None, marks: [], answer: .None, hurry: false, names: [] }) {
+        .Ok(_) => {},
+        .Err(.Full { item: back }) | .Err(.Closed { item: back }) => refuse(move back),
+    }
+    wait_for(answers, deadline)?
+}
+
+priv fn wait_for(answers: std.sync.Channel<Result<(), Failure>>, deadline: Option<u64>) needs { std.sys.Clock } fails { Failure } {
     let got: Option<Result<(), Failure>> = match answers.recv_timeout(remaining(deadline)) {
         .Ok(a) => .Some(a),
         // It may have come at the last moment: a durable entry must not be refused.
@@ -330,7 +365,7 @@ priv fn write_durably(log: Log, move bytes: Vec<u8>, move token: Option<Token>, 
 
 /// Queues a checkpoint for `marks`, and does not wait for the disk.
 priv fn send_checkpoint(log: Log, payload: [u8], marks: [Token], wait_ns: u64) -> bool needs { std.sys.Clock } {
-    take_place(log, wait_ns) && enqueue(log, Item { bytes: encode_entry(wall_us(), payload), token: .None, marks: marks.to_vec(), answer: .None, hurry: !marks.is_empty() })
+    take_place(log, wait_ns) && enqueue(log, Item { bytes: encode_entry(wall_us(), payload), token: .None, marks: marks.to_vec(), answer: .None, hurry: !marks.is_empty(), names: [] })
 }
 
 /// The rows of `tokens` are stored or retracted.
@@ -368,11 +403,26 @@ priv fn write_marks(log: Log, marks: [Token], wait_ns: u64) needs { std.sys.Cloc
 
 /// Writes the checkpoints again that did not get to the disk.
 fn mark_again(log: Log) needs { std.sys.Clock } fails { Error } {
-    let marks = log.state.with({ mut s => { s.marks_due = false; unmarked(s.ledger).clone() } })
-    write_marks(log, marks, RETRACT_WAIT_NS)?
+    let (marks, owed) = log.state.with({ mut s => { s.marks_due = false; (unmarked(s.ledger).clone(), s.owed.keys()) } })
+    marks.append_move(owed.clone())
+    if (try write_marks(log, marks, RETRACT_WAIT_NS)) is .Err(e) {
+        if !owed.is_empty() { log.state.with({ mut s => s.marks_due = true }) }
+        fail e.clone()
+    }
+    log.state.with({ mut s => for t in owed { let _ = s.owed.remove(t) } })
 }
 
-fn pending_rows(log: Log, database: str) -> u64 { log.state.with({ mut s => pending_in(s.ledger, database) + s.unread.len() }) }
+fn pending_rows(log: Log, database: str) -> u64 needs { std.sys.Fs } { pending_rows_before(log, database, NO_POSITION) }
+
+fn pending_rows_before(log: Log, database: str, position: u64) -> u64 needs { std.sys.Fs } {
+    let (n, away) = log.state.with({ mut s => {
+        let away: Vec<str> = []
+        if !s.ledger.away.is_empty() { for (path, number) in s.numbers.entries() { if s.ledger.away.contains(number) { away.push(path.clone()) } } }
+        (pending_in_before(s.ledger, database, log.instance, position) + s.unread.len() + s.owed.len(), away)
+    } })
+    // One that is back, before a pass has seen it.
+    n + away.filter({ path => (try std.sys.Fs.exists(path)) != .Ok(false) }).len()
+}
 
 fn fail_tokens(log: Log, tokens: [Token]) {
     log.state.with({ mut s => { fail_rows(mut s.ledger, tokens); s.replay_due = true } })
@@ -384,8 +434,7 @@ fn write_intent(log: Log, path: str, size: u64, tokens: [Token]) needs { std.sys
     while start < tokens.len() {
         let end = std.num.min(start + MAX_INTENT_TOKENS, tokens.len())
         let payload = encode_intent(Intent { path: path.clone(), size, tokens: tokens[start..end].to_vec() })?
-        if !take_place(log, INTENT_WAIT_NS) { fail Error { kind: .QueueFull, text: QUEUE_FULL } }
-        if (try write_durably(log, encode_entry(wall_us(), payload), .None, [], deadline_of(.Some(RETRACT_WAIT_NS)))) is .Err(e) {
+        if (try write_first(log, encode_entry(wall_us(), payload), tokens[start..end], deadline_of(.Some(RETRACT_WAIT_NS)))) is .Err(e) {
             fail Error { kind: if e.why == CLOSED { .Closed } else { .Io }, text: "failed to persist WAL flush intent: ${late(e.why)}" }
         }
         start = end
@@ -402,8 +451,8 @@ pub fn run_writer(log: Log) needs { std.sys.Fs, std.sys.Clock, std.Log } {
     let asked: u64 = 0
     loop {
         match move log.queue.recv_timeout(log.config.sync_interval_ns) {
-            .Ok(item) => take_item(log, move item, mut asked),
-            .Err(.Timeout) => {},
+            .Ok(item) => { take_front(log, mut asked); take_item(log, move item, mut asked) },
+            .Err(.Timeout) => take_front(log, mut asked),
             .Err(.Closed) => break,
         }
         let now = std.sys.Clock.now()
@@ -417,15 +466,28 @@ pub fn run_writer(log: Log) needs { std.sys.Fs, std.sys.Clock, std.Log } {
         if std.tasks.scope_cancelled() { break }
     }
     stop(log)
-    loop { match move log.queue.try_recv() { .Ok(item) => take_item(log, move item, mut asked), .Err(_) => break } }
+    loop {
+        take_front(log, mut asked)
+        match move log.queue.try_recv() { .Ok(item) => take_item(log, move item, mut asked), .Err(_) => break }
+    }
     // The last sync answers everybody who still waits.
     log.sync_side.with({ mut side => sync_now(log, side) })
     log.state.with({ mut s => s.writer_ended = true })
     std.sync.Channel.close(log.nudge)
 }
 
+priv fn take_front(log: Log, mut asked: u64) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    loop { match move log.front.try_recv() { .Ok(item) => put_item(log, move item, mut asked), .Err(_) => break } }
+}
+
 priv fn take_item(log: Log, move item: Item, mut asked: u64) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    // It only woke the writer, and took no place.
+    if item.bytes.is_empty() { refuse(move item); return }
     log.places.release(1)
+    put_item(log, move item, mut asked)
+}
+
+priv fn put_item(log: Log, move item: Item, mut asked: u64) needs { std.sys.Fs, std.sys.Clock, std.Log } {
     log.active.with({ mut a => {
         // Nothing in a file whose sync failed counts as safe, so do not add to it.
         if log.state.with({ mut s => s.sync_error.is_some() }) { rotate_or_log(log, mut a) }
@@ -434,7 +496,7 @@ priv fn take_item(log: Log, move item: Item, mut asked: u64) needs { std.sys.Fs,
 }
 
 priv fn write_item(log: Log, mut a: Active, move item: Item, mut asked: u64) needs { std.sys.Fs, std.sys.Clock, std.Log } {
-    let Item { bytes, token, marks, answer, hurry } = move item
+    let Item { bytes, token, marks, answer, hurry, names } = move item
     // Stored or refused while it waited in the queue. In a file it could only do harm: a crash before
     // its checkpoint would store the rows twice. And the checkpoints behind it get to the disk sooner.
     if token is .Some(t) && log.state.with({ mut s => is_over(s.ledger, t) }) {
@@ -462,6 +524,7 @@ priv fn write_item(log: Log, mut a: Active, move item: Item, mut asked: u64) nee
     }
     let written = log.state.with({ mut s => {
         if token is .Some(t) { note_written(mut s.ledger, t, a.number) }
+        note_intent(mut s.ledger, names, a.number)
         s.written += bytes.len()
         s.counts.entries += 1
         s.counts.bytes += bytes.len()
@@ -595,6 +658,8 @@ pub layer Wal.Local(move log: std.sync.Shared<Log>): Wal needs { std.sys.Clock, 
     }
     fn durable() -> bool { std.sync.Shared.with(own, { l => l.config.durable }) }
     fn pending(database: str) -> u64 { std.sync.Shared.with(own, { l => pending_rows(l, database) }) }
+    fn position() -> u64 { std.sync.Shared.with(own, { l => l.state.with({ mut s => s.next_seq }) }) }
+    fn pending_before(database: str, position: u64) -> u64 { std.sync.Shared.with(own, { l => pending_rows_before(l, database, position) }) }
 }
 
 /// Gives up one owner of a log.

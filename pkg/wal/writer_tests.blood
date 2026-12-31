@@ -330,7 +330,11 @@ test "checkpoints, intents and a closed log" {
                 let id = token_text(a)
                 assert !log.config.durable && pending_rows(log, "DB") == pending_rows(log, "db") && pending_rows(log, "Db") == 1 && pending_rows(log, "d") == 0
                 // A checkpoint is on the disk when `mark` returns, in every mode.
-                assert lines(d, "/img") == [id.clone(), "intent db/m/x.parquet 7 $id", "stored arc:rows:v1:$id:0:4"]
+                // The intent does not wait for its entry.
+                let (entry, intent) = (id.clone(), "intent db/m/x.parquet 7 $id")
+                let got = lines(d, "/img")
+                assert got.len() == 3 && got[2] == "stored arc:rows:v1:$id:0:4"
+                assert got[0..2] == [entry.clone(), intent.clone()] || got[0..2] == [intent, entry]
                 stop(log)
                 assert error_kind(try append_entry(log, "db", PAYLOAD, 1)) == .Some(.Closed)
                 assert (try mark(log, [a.clone()])) is .Err(e) && e.kind == .Closed
@@ -730,9 +734,80 @@ test "an entry whose rows are stored while it waits is not written any more" {
     }
 }
 
+/// A disk on which every write and every sync takes a while.
+layer SlowDisk: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Clock.sleep(std.time.nanos(3_000_000))
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Clock.sleep(std.time.nanos(3_000_000))
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "an intent does not wait for the queue, and stays as long as its entries need it" {
+    let d = new_disk()
+    defer std.sync.Shared.release_mutex(move d)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        provide { PowerFs(std.sync.Shared.share(d)) } { provide { SlowDisk } {
+            let config = small(false)
+            // Each entry closes its file.
+            config.max_file_bytes = 1
+            with_log(config, { log => try {
+                let tokens: Vec<Token> = []
+                for _ in 0..60 { tokens.push(append_entry(log, "db", PAYLOAD, 1)?) }
+                let last = tokens[59].clone()
+                write_intent(log, "db/m/x.parquet", 7, [last.clone()])?
+                let then = lines(d, "/img")
+                assert then.any({ l => l.starts_with("intent") }) && !then.contains(token_text(last)) && then.len() < 60
+                // All others are finished, and the last one is in a later file.
+                mark(log, tokens[0..59].to_vec())?
+                // The intent can be in the first file, when the writer began late. Then nothing goes yet.
+                let _ = purge(log)
+                let left = lines(d, "/img")
+                assert left.any({ l => l.starts_with("intent") }) && left.contains(token_text(last))
+                mark(log, [last.clone()])?
+                let _ = purge(log)
+                assert !lines(d, "/img").any({ l => l.starts_with("intent") })
+            } })?
+        } }
+    }
+}
+
+fn position_of(log: Log) -> u64 { log.state.with({ mut s => s.next_seq }) }
+
+test "what a crash could replay of the rows before a position" {
+    let d = new_disk()
+    defer std.sync.Shared.release_mutex(move d)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        provide { PowerFs(std.sync.Shared.share(d)) } {
+            with_log(small(true), { log => try {
+                let first = position_of(log)
+                let old = append_entry(log, "db", PAYLOAD, 3)?
+                let at = position_of(log)
+                let new = append_entry(log, "db", PAYLOAD, 3)?
+                assert pending_rows_before(log, "db", first) == 0 && pending_rows_before(log, "db", at) == 1
+                assert pending_rows(log, "db") == 2 && pending_rows_before(log, "DB", at) == 1 && pending_rows_before(log, "other", at) == 0
+                // Failed rows of before count until they are stored, those of after do not.
+                fail_tokens(log, [old.clone(), new.clone()])
+                assert pending_rows_before(log, "db", at) == 1
+                // Stored, but the checkpoint does not get to the disk.
+                let third = append_entry(log, "db", PAYLOAD, 1)?
+                let later = position_of(log)
+                break_it(d, "write", std.os.ENOSPC, 1, 0)
+                assert (try mark(log, [third.clone()])).is_err() && pending_rows_before(log, "db", later) == 3
+                mark_again(log)?
+                assert pending_rows_before(log, "db", later) == 2 && pending_rows_before(log, "db", at) == 1
+            } })?
+        }
+    }
+}
+
 /// Does what the maintenance does, for up to five seconds, until nothing of the database could be
 /// replayed.
-fn settled_soon(log: Log) -> bool needs { std.sys.Clock } {
+fn settled_soon(log: Log) -> bool needs { std.sys.Fs, std.sys.Clock } {
     for _ in 0..1000 {
         if pending_rows(log, "db") == 0 { return true }
         if (try mark_again(log)) is .Err(e) { assert e.kind == .Io || e.kind == .QueueFull }
@@ -767,6 +842,8 @@ test "what a crash could replay for a database" {
             let log = open(small(true))?
             defer release(move log)
             assert pending_rows(log, "db") > 0 && pending_rows(log, "never seen") > 0
+            // They count whatever the position is.
+            assert pending_rows_before(log, "db", 0) > 0
         }
     }
 }
@@ -809,7 +886,7 @@ test "marks by many callers, small files, faults" {
 }
 
 /// Whether nothing is left within a second, without any maintenance.
-fn retracted_soon(log: Log) -> bool needs { std.sys.Clock } {
+fn retracted_soon(log: Log) -> bool needs { std.sys.Fs, std.sys.Clock } {
     for _ in 0..200 {
         if pending_rows(log, "db") == 0 { return true }
         std.sys.Clock.sleep(std.time.nanos(5_000_000))
