@@ -1,0 +1,312 @@
+namespace server
+
+/// Limits and times of one server. A time of `0` means no limit, as in Go Arc.
+@derive(Copy)
+pub struct Options {
+    /// Handlers that can run at once.
+    pub workers: u64 = 32
+    /// A whole request must arrive within this time.
+    pub read_ms: u64 = 30_000
+    /// The client must take some bytes of an answer within this time.
+    pub write_ms: u64 = 30_000
+    /// How long an open connection may stay quiet between requests.
+    pub idle_ms: u64 = 120_000
+    pub max_body: u64 = 1_073_741_824
+    pub max_connections: u64 = 262_144
+    /// Time for open requests to end after a stop signal.
+    pub shutdown_ms: u64 = 30_000
+}
+
+const LINGER_MS: u64 = 2_000
+const TICK_MS: u64 = 250
+const NEVER: u64 = std.u64.MAX
+
+const LISTENER: u64 = 0xffff_ffff_0000_0001
+const WAKE: u64 = 0xffff_ffff_0000_0002
+const SIGNAL: u64 = 0xffff_ffff_0000_0003
+/// Generations stay below the tokens above.
+const LAST_GEN: u32 = 0xffff_fff0
+
+/// Where a connection is.
+@derive(std.Eq, Copy)
+enum Stage {
+    /// Waiting for a head, or for the rest of one.
+    Head
+    /// A worker checks the token; the body waits in the socket.
+    Auth
+    Body
+    /// A worker runs the handler.
+    Working
+    /// The last answer is being written.
+    Last
+    /// Our side is closed. What the client still sends is dropped, so that it can read the answer.
+    Linger
+}
+
+linear struct Pending {
+    done: std.sync.Channel<Done>
+    cancel: Cancel
+}
+
+linear struct Slot {
+    /// `-1` marks a free slot.
+    fd: i32
+    gen: u32
+    stage: Stage
+    conn: http.Conn
+    /// The request whose body is arriving.
+    req: Option<Request>
+    known: bool
+    body: std.bytes.Bytes
+    head: Option<http.RequestHead>
+    head_end: u64
+    keep: bool
+    http10: bool
+    head_only: bool
+    /// The client may still send a body that nobody will read.
+    unread: bool
+    /// A worker runs, and the end of the connection should reach it.
+    watch: bool
+    held: std.sys.Interest
+    tx: std.bytes.Bytes
+    sent: u64
+    opened_ms: u64
+    answered: bool
+    /// Nothing of the next request has arrived.
+    quiet: bool
+    until_ms: u64
+    write_until_ms: u64
+    auth_from_ms: u64
+    pending: Option<Pending>
+}
+
+/// The state of the whole loop during one turn.
+struct Turn {
+    now: u64
+    date: [u8; 37]
+    stopping: bool
+    /// Ends of the three parts of a shutdown.
+    grace_until: u64
+    cancel_until: u64
+    close_until: u64
+    cancelled: bool
+}
+
+/// Serves `listener` until a stop signal arrives and open requests have ended, then returns.
+/// Every worker starts before the first request, because a task that is forked while others
+/// block may not start for a long time.
+///
+/// A handler that ignores its cancel flag cannot be stopped. When one is still running after
+/// `shutdown_ms`, this ends the process with status 1, because waiting for it might never end.
+pub fn serve(move listener: Listener, signals: std.sys.SignalWatcher, options: Options)
+    needs { Handler, Gate, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, RouteError }
+{
+    let Listener { fd, .. } = move listener
+    let lfd = std.os.into_raw(move fd)
+    defer { if lfd >= 0 { close_raw(lfd) } }
+    let routes = collect_routes()?
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let waker = poll.waker(std.sys.Token { raw: WAKE })?
+    defer waker.release()
+    let jobs = std.sync.Channel.new<Job>(0)
+    defer jobs.close_drain { move j => drop_job(move j) }
+    let ready = std.sync.Channel.new<u64>(0)
+    defer ready.release()
+    let running = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic<u64>(move running)
+    let shop = Shop { jobs: jobs.sink(), running: running.share() }
+    defer Shop.close(move shop)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..std.num.max(options.workers, 1) { tasks.push_linear(fork { work(jobs, ready, running, routes, waker) }) }
+        defer {
+            jobs.close()
+            Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok<()>(move t) }
+        }
+        run_loop(mut lfd, signals, mut poll, shop, ready, routes, options)?
+    }
+}
+
+/// Every connection, open or free.
+linear struct Table {
+    slots: Vec<Slot>
+    free: Vec<u64>
+    open: u64
+    gen: u32
+}
+
+priv fn Table.close(move c: Table) needs { std.sys.Net } {
+    let Table { slots, .. } = move c
+    Vec.drain_with(move slots) { move s => drop_slot(move s) }
+}
+
+fn token(i: u64, gen: u32) -> u64 { (gen.to_u64() << 32) | i }
+
+/// The connection that `raw` names, unless it has been closed since.
+priv fn Table.lookup(c: Table, raw: u64) -> Option<u64> {
+    let i = raw & 0xffff_ffff
+    if i < c.slots.len() && c.slots[i].fd >= 0 && token(i, c.slots[i].gen) == raw { .Some(i) } else { .None }
+}
+
+priv fn Table.add(mut c: Table, fd: i32, t: Turn, o: Options) -> u64 needs { std.sys.Net } {
+    c.gen = if c.gen >= LAST_GEN { 1 } else { c.gen + 1 }
+    c.open += 1
+    let s = new_slot(fd, c.gen, t.now, o)
+    let i = c.free.pop() catch { std.NotFound {} => {
+        c.slots.push_linear(move s)
+        return c.slots.len() - 1
+    } }
+    drop_slot(std.mem.replace(mut c.slots[i], move s))
+    i
+}
+
+priv fn Table.remove(mut c: Table, i: u64, mut poll: std.sys.Poller, o: Options) needs { std.sys.Net, std.sys.Poll } {
+    if !c.slots[i].held.is_empty() { std.sys.Poll.deregister(mut poll, c.slots[i].fd) ?? () }
+    drop_slot(std.mem.replace(mut c.slots[i], new_slot(-1, 0, 0, o)))
+    c.free.push(i)
+    c.open -= 1
+}
+
+/// Runs one connection and tells the poller what it waits for now.
+priv fn Table.step(mut c: Table, i: u64, readable: bool, mut poll: std.sys.Poller, shop: Shop, routes: Routes, t: Turn, o: Options)
+    needs { Handler, Gate, std.sys.Net, std.sys.Poll }
+{
+    let id = token(i, c.slots[i].gen)
+    let ok = !readable || on_readable(mut c.slots[i], t, o)
+    ok = ok && drive(mut c.slots[i], id, shop, routes, t, o) && watch(mut c.slots[i], id, mut poll)
+    if !ok { c.remove(i, mut poll, o) }
+}
+
+/// A poller refuses an empty interest, so a connection that waits for nothing is taken out.
+priv fn watch(mut s: Slot, id: u64, mut poll: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    let want = wants(s)
+    if want == s.held { return true }
+    let key = std.sys.Token { raw: id }
+    let done = if want.is_empty() { try std.sys.Poll.deregister(mut poll, s.fd) }
+        else if s.held.is_empty() { try std.sys.Poll.register(mut poll, s.fd, key, want) }
+        else { try std.sys.Poll.modify(mut poll, s.fd, key, want) }
+    s.held = want
+    done.is_ok()
+}
+
+const TOO_MANY: str = "The connection cannot be served because Server.Concurrency limit exceeded"
+
+fn run_loop(mut lfd: i32, signals: std.sys.SignalWatcher, mut poll: std.sys.Poller, shop: Shop, ready: std.sync.Channel<u64>, routes: Routes, o: Options)
+    needs { Handler, Gate, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let table = Table { slots: Vec.new_linear<Slot>(), free: [], open: 0, gen: 0 }
+    defer Table.close(move table)
+    std.sys.Poll.register(mut poll, lfd, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: SIGNAL }, std.sys.Interest.of(.Readable))?
+    }
+    let dates = http.DateCache.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let first = dates.now()
+    let t = Turn { now: first.ms, date: first.date, stopping: false, grace_until: NEVER, cancel_until: NEVER, close_until: NEVER, cancelled: false }
+    let next_tick = t.now + TICK_MS
+    // Set while the system has no descriptor left for a new connection.
+    let accept_from: u64 = 0
+    while true {
+        let pause = if t.stopping { 20_000_000 } else { TICK_MS * 1_000_000 }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(pause))?
+        let now = dates.now()
+        t.now = now.ms
+        t.date = now.date
+        for e in events {
+            let raw = e.token.raw
+            if raw == LISTENER {
+                if lfd >= 0 && !accept_all(mut table, lfd, mut poll, t, o) {
+                    std.sys.Poll.deregister(mut poll, lfd)?
+                    accept_from = t.now + 100
+                }
+            } else if raw == SIGNAL {
+                while std.sys.Signals.try_recv(signals)? is .Some(_) { if !t.stopping { begin_stop(mut t, o) } }
+            } else if raw != WAKE && table.lookup(raw) is .Some(i) {
+                table.step(i, e.readable || e.hangup || e.error, mut poll, shop, routes, t, o)
+            }
+        }
+        while ready.try_recv() is .Ok(id) {
+            if table.lookup(id) is .Some(i) { table.step(i, false, mut poll, shop, routes, t, o) }
+        }
+        if t.stopping && lfd >= 0 {
+            if accept_from == 0 { std.sys.Poll.deregister(mut poll, lfd)? }
+            close_raw(lfd)
+            lfd = -1
+        }
+        if accept_from != 0 && t.now >= accept_from && lfd >= 0 {
+            std.sys.Poll.register(mut poll, lfd, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+            accept_from = 0
+        }
+        if t.now >= next_tick || t.stopping {
+            next_tick = t.now + TICK_MS
+            sweep(mut table, mut poll, shop, routes, mut t, o)
+        }
+        if t.stopping {
+            if table.open == 0 && shop.busy() == 0 { break }
+            if t.now >= t.close_until {
+                std.sys.Stdio.eprintln("server shutdown failed: requests still running after their queries were cancelled and their connections closed")
+                std.sys.Process.exit(1)
+            }
+        }
+    }
+}
+
+/// Go Arc's plan: first the requests get time to end, then they are cancelled, then cut off.
+priv fn begin_stop(mut t: Turn, o: Options) {
+    let budget = if o.shutdown_ms == 0 { 30_000 } else { o.shutdown_ms }
+    let force = std.num.clamp(budget / 5, 100, 2_000)
+    t.stopping = true
+    t.grace_until = t.now + std.u64.saturating_sub(budget, 2 * force)
+    t.cancel_until = t.grace_until + force
+    t.close_until = t.cancel_until + force
+}
+
+/// False when accepting must pause, because the system refuses more connections for now.
+priv fn accept_all(mut table: Table, lfd: i32, mut poll: std.sys.Poller, t: Turn, o: Options) -> bool needs { std.sys.Net, std.sys.Poll } {
+    // Bounded, so that a flood of new connections leaves time for the open ones.
+    for _ in 0..256 {
+        let fd = match (try accept_raw(lfd)) {
+            .Ok(fd) => fd
+            .Err(e) => return e.kind is .WouldBlock
+        }
+        if table.open >= o.max_connections {
+            let tx = std.bytes.Bytes.new()
+            write_answer(mut tx, Response.text(503, TOO_MANY), t.date, Framing { keep: false, bare: true, head_only: false, http10: false })
+            let _ = write_raw(fd, tx, 0)
+            close_raw(fd)
+            continue
+        }
+        let i = table.add(fd, t, o)
+        let id = token(i, table.slots[i].gen)
+        if !watch(mut table.slots[i], id, mut poll) { table.remove(i, mut poll, o) }
+    }
+    true
+}
+
+/// Closes what is out of time, and drives a shutdown.
+priv fn sweep(mut table: Table, mut poll: std.sys.Poller, shop: Shop, routes: Routes, mut t: Turn, o: Options)
+    needs { Handler, Gate, std.sys.Net, std.sys.Poll }
+{
+    let cancel_now = t.stopping && !t.cancelled && t.now >= t.grace_until
+    if cancel_now { t.cancelled = true }
+    for i in 0..table.slots.len() {
+        if table.slots[i].fd < 0 { continue }
+        if t.now >= t.cancel_until {
+            table.remove(i, mut poll, o)
+            continue
+        }
+        if cancel_now { if table.slots[i].pending is .Some(p) { p.cancel.cancel(.Stopping) } }
+        match lateness(table.slots[i], t) {
+            .No => {}
+            .Close => table.remove(i, mut poll, o)
+            .Timeout => {
+                refuse(mut table.slots[i], 408, t, o)
+                table.step(i, false, mut poll, shop, routes, t, o)
+            }
+        }
+    }
+}

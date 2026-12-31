@@ -1,0 +1,315 @@
+namespace server
+
+fn after(now: u64, ms: u64) -> u64 { if ms == 0 { NEVER } else { std.u64.saturating_add(now, ms) } }
+
+fn http_config(o: Options) -> http.Config {
+    // The loop keeps its own deadlines, so the ones in here are never reached.
+    http.Config { max_body: o.max_body, max_head: MAX_HEAD, max_headers: MAX_HEAD, idle_ms: 1_000_000_000_000 }
+}
+
+fn new_slot(fd: i32, gen: u32, now: u64, o: Options) -> Slot {
+    Slot {
+        fd, gen, stage: .Head, conn: http.Conn.open(http_config(o), now), req: .None, known: false, body: std.bytes.Bytes.new(), head: .None,
+        head_end: 0, keep: true, http10: false, head_only: false, unread: false, watch: false, held: std.sys.Interest.empty(),
+        tx: std.bytes.Bytes.new(), sent: 0, opened_ms: now, answered: false, quiet: true, until_ms: after(now, o.read_ms), write_until_ms: NEVER,
+        auth_from_ms: 0, pending: .None,
+    }
+}
+
+fn drop_pending(move p: Pending, reason: Option<CancelReason>) {
+    let Pending { done, cancel } = move p
+    if reason is .Some(why) { cancel.cancel(why) }
+    cancel.release()
+    done.close_drain { move d => drop_done(move d) }
+}
+
+/// Closes the connection and lets go of everything it holds. A running handler sees its cancel flag.
+fn drop_slot(move s: Slot) needs { std.sys.Net } {
+    let Slot { fd, req, pending, .. } = move s
+    if move req is .Some(r) { r.release() }
+    if move pending is .Some(p) { drop_pending(move p, .Some(.ClientGone)) }
+    if fd >= 0 { close_raw(fd) }
+}
+
+/// Queues an answer. The connection stays open only when the request and the answer allow it.
+fn queue(mut s: Slot, r: Response, t: Turn, o: Options, bare: bool) {
+    let keep = s.keep && !r.close && !s.unread && !t.stopping
+    if s.tx.len() == s.sent { s.write_until_ms = after(t.now, o.write_ms) }
+    write_answer(mut s.tx, r, t.date, Framing { keep, bare, head_only: s.head_only, http10: s.http10 })
+    s.answered = true
+    if keep { next_request(mut s, t, o) } else { s.stage = .Last }
+}
+
+/// Answers a request that cannot be read any further, and closes.
+fn refuse(mut s: Slot, status: u16, t: Turn, o: Options) {
+    forget_request(mut s)
+    s.body = std.bytes.Bytes.new()
+    s.keep = false
+    s.unread = true
+    queue(mut s, refusal(status), t, o, true)
+}
+
+/// Lets go of a request that no worker will get.
+priv fn forget_request(mut s: Slot) { if std.mem.take(mut s.req) is .Some(r) { r.release() } }
+
+priv fn next_request(mut s: Slot, t: Turn, o: Options) {
+    s.stage = .Head
+    s.quiet = !s.conn.owed()
+    s.until_ms = after(t.now, if s.quiet { o.idle_ms } else { o.read_ms })
+    s.head_only = false
+    s.http10 = false
+}
+
+/// Moves a connection as far as it can go now. False means it must be closed.
+fn drive(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: Options) -> bool needs { Handler, Gate, std.sys.Net } {
+    while true {
+        while s.sent < s.tx.len() {
+            match write_raw(s.fd, s.tx, s.sent) {
+                .Moved { n } => {
+                    s.sent += n
+                    s.write_until_ms = after(t.now, o.write_ms)
+                }
+                .Blocked => return true
+                _ => return false
+            }
+        }
+        // A large answer must not keep its memory while the connection is quiet.
+        if s.tx.len() > 65_536 { s.tx = std.bytes.Bytes.new() } else { s.tx.clear() }
+        s.sent = 0
+        match s.stage {
+            .Last => {
+                if !s.unread { return false }
+                shut_raw(s.fd)
+                s.stage = .Linger
+                s.until_ms = t.now + LINGER_MS
+                return true
+            }
+            .Linger => return true
+            .Auth => if !collect(mut s, t, o) { return true } else if s.req is .Some(_) { start_body(mut s, id, shop, t, o) }
+            .Working => if !collect(mut s, t, o) { return true }
+            .Head => if !read_head(mut s, id, shop, routes, t, o) { return true }
+            .Body => match s.conn.take_body_chunk(http_config(o), mut s.body, t.now) {
+                .NeedMore => return true
+                .Data { complete, .. } => if complete { dispatch(mut s, id, shop, routes, t, o) }
+                .Complete => dispatch(mut s, id, shop, routes, t, o)
+                .Refused { status } => refuse(mut s, status, t, o)
+            }
+        }
+    }
+    true
+}
+
+/// Takes what the worker finished. False while it is still busy.
+priv fn collect(mut s: Slot, t: Turn, o: Options) -> bool {
+    let got: Option<Done> = .None
+    if s.pending is .Some(p) {
+        match p.done.try_recv() {
+            .Ok(d) => { if std.mem.replace(mut got, .Some(move d)) is .Some(old) { drop_done(move old) } }
+            .Err(_) => {}
+        }
+    }
+    let .Some(done) = move got else { return false }
+    if std.mem.take(mut s.pending) is .Some(p) { drop_pending(move p, .None) }
+    s.watch = false
+    match move done {
+        .Known { req } => {
+            s.known = true
+            put_request(mut s, move req)
+        }
+        .Answer { response } => {
+            if s.stage is .Auth { s.unread = true }
+            queue(mut s, response, t, o, false)
+        }
+    }
+    true
+}
+
+priv fn put_request(mut s: Slot, move req: Request) {
+    if std.mem.replace(mut s.req, .Some(move req)) is .Some(old) { old.release() }
+}
+
+/// Reads the next head and decides who goes first. False when more bytes are needed.
+priv fn read_head(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: Options) -> bool {
+    let limits = s.conn.limits()
+    let from = s.conn.at
+    match http.next_head(s.conn.rx.view_range(from, s.conn.rx.len()), mut s.conn.scan, limits) {
+        .More => return false
+        .Refused { status, .. } => refuse(mut s, status, t, o)
+        .Whole { head, end } => {
+            let bytes = std.bytes.Bytes.with_capacity(end)
+            bytes.push_bytes(s.conn.rx.view_range(from, from + end))
+            let req = request_of(head, move bytes, std.bytes.Bytes.new(), "")
+            req.stopping = t.stopping
+            s.keep = head.keep_alive
+            s.http10 = head.minor == 0
+            s.head_only = head.method is .Head
+            s.head = .Some(head)
+            s.head_end = end
+            s.known = false
+            let known = known_method(req.method)
+            let public = routes.is_inline(req.method, req.raw_path())
+            // Blood takes a repeated length when both are equal; Go Arc refuses every repetition.
+            let twice = head.content_length > 0 && req.headers("Content-Length").len() > 1
+            put_request(mut s, move req)
+            if !known {
+                refuse(mut s, 501, t, o)
+                return true
+            }
+            if twice {
+                refuse(mut s, 400, t, o)
+                return true
+            }
+            let waiting = head.chunked || head.content_length > s.conn.rx.len() - from - end
+            if public || !waiting { start_body(mut s, id, shop, t, o) } else {
+                // The token is checked before any of a body that is still on its way.
+                s.stage = .Auth
+                s.auth_from_ms = t.now
+                hand_out(mut s, id, shop, true)
+            }
+        }
+    }
+    true
+}
+
+priv fn start_body(mut s: Slot, id: u64, shop: Shop, t: Turn, o: Options) {
+    let .Some(head) = s.head else { return }
+    // The time a worker needed for the token is not the client's.
+    if s.stage is .Auth && s.until_ms != NEVER { s.until_ms = std.u64.saturating_add(s.until_ms, t.now - s.auth_from_ms) }
+    let nothing_yet = s.conn.rx.len() - s.conn.at == s.head_end
+    s.body = std.bytes.Bytes.new()
+    s.stage = .Body
+    match s.conn.begin_body_stream(http_config(o), head, s.head_end, t.now) {
+        .Refused { status } => refuse(mut s, status, t, o)
+        .Complete => {}
+        .Streaming { .. } => if head.expect_continue && nothing_yet {
+            s.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+            s.write_until_ms = after(t.now, o.write_ms)
+        }
+    }
+}
+
+/// The request is whole: answers it here when its route is inline, or gives it to a worker.
+priv fn dispatch(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: Options) needs { Handler, Gate } {
+    let .Some(req) = std.mem.take(mut s.req) else { return }
+    req.body = std.mem.take(mut s.body)
+    if routes.is_inline(req.method, req.raw_path()) {
+        req.stopping = t.stopping
+        let r = respond(routes, mut req)
+        req.release()
+        queue(mut s, r, t, o, false)
+        return
+    }
+    put_request(mut s, move req)
+    s.stage = .Working
+    hand_out(mut s, id, shop, false)
+}
+
+priv fn hand_out(mut s: Slot, id: u64, shop: Shop, head_only: bool) {
+    let .Some(req) = std.mem.take(mut s.req) else { return }
+    let done = std.sync.Channel.new<Done>(1)
+    let out = done.sink()
+    let cancel = req.cancel.share()
+    if std.mem.replace(mut s.pending, .Some(Pending { done: move done, cancel: move cancel })) is .Some(old) { drop_pending(move old, .None) }
+    // Bytes that are already here belong to the next request: the client is still there.
+    s.watch = !head_only && !s.conn.owed()
+    shop.hand_out(Job { conn: id, head_only, known: s.known, req: move req, out: move out })
+}
+
+fn wants(s: Slot) -> std.sys.Interest {
+    let writing = s.sent < s.tx.len()
+    let reading = match s.stage {
+        .Head => !writing
+        .Body => !writing
+        .Working => s.watch
+        .Linger => true
+        .Auth => false
+        .Last => false
+    }
+    let i = std.sys.Interest.empty()
+    if reading { i = i.with(.Readable) }
+    if writing { i = i.with(.Writable) }
+    i
+}
+
+/// Reads once. False when the connection is over.
+fn on_readable(mut s: Slot, t: Turn, o: Options) -> bool needs { std.sys.Net } {
+    match read_raw(s.fd, mut s.conn.rx, READ_MAX) {
+        .Moved { .. } => {
+            match s.stage {
+                .Working => { s.watch = false }
+                .Linger => { s.conn.rx.truncate(s.conn.at) }
+                .Head => if s.quiet {
+                    if s.answered { s.until_ms = after(t.now, o.read_ms) }
+                    s.quiet = false
+                }
+                _ => {}
+            }
+            true
+        }
+        .Blocked => true
+        .Ended => if s.stage is .Working {
+            // It may only have closed its sending side, so the answer is still written.
+            s.watch = false
+            s.keep = false
+            if s.pending is .Some(p) { p.cancel.cancel(.ClientGone) }
+            true
+        } else { false }
+        .Failed => false
+    }
+}
+
+const READ_MAX: u64 = 262_144
+
+/// What to do with a connection whose time may be over.
+@derive(Copy)
+enum Late { No, Close, Timeout }
+
+fn lateness(s: Slot, t: Turn) -> Late {
+    if s.sent < s.tx.len() { return if t.now >= s.write_until_ms { .Close } else { .No } }
+    match s.stage {
+        .Head => {
+            if t.stopping {
+                // A client that has never sent anything may be about to: it gets 5 seconds.
+                if s.quiet && (s.answered || t.now >= s.opened_ms + 5_000 || t.now >= t.grace_until) { return .Close }
+            }
+            if t.now < s.until_ms { .No } else if s.quiet && s.answered { .Close } else { .Timeout }
+        }
+        .Body => if t.now >= s.until_ms { .Timeout } else { .No }
+        .Linger => if t.now >= s.until_ms { .Close } else { .No }
+        _ => .No
+    }
+}
+
+// Descriptors are plain numbers in a slot, so each call lends one back to `std.sys.Net`.
+
+fn read_raw(fd: i32, mut rx: std.bytes.Bytes, max: u64) -> http.Flow needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move f) }
+    match (try std.sys.Net.recv_upto(f, mut rx, max)) {
+        .Ok(n) => if n == 0 { .Ended } else { .Moved { n } }
+        .Err(e) => if e.kind is .WouldBlock { .Blocked } else { .Failed }
+    }
+}
+
+fn write_raw(fd: i32, tx: std.bytes.Bytes, from: u64) -> http.Flow needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move f) }
+    match (try std.sys.Net.send_from(f, tx, from)) {
+        .Ok(n) => .Moved { n }
+        .Err(e) => if e.kind is .WouldBlock { .Blocked } else { .Failed }
+    }
+}
+
+fn accept_raw(fd: i32) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let f: std.os.Fd = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move f) }
+    std.os.into_raw(move std.sys.Net.accept_nonblocking(f)?)
+}
+
+fn shut_raw(fd: i32) needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move f) }
+    std.sys.Net.shutdown_write(f) ?? ()
+}
+
+fn close_raw(fd: i32) needs { std.sys.Net } { std.sys.Net.close(move std.os.from_raw(fd)) ?? () }

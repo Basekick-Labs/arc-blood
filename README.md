@@ -13,7 +13,7 @@ A feature counts as working only when the conformance tests get the same answers
 
 | Area | State |
 |---|---|
-| Server, `/health`, `/ready` | Started |
+| Server, `/health`, `/ready` | In progress: routing, limits, timeouts and shutdown; no TLS, CORS or streaming |
 | Configuration, logging, metrics | Not started |
 | Authentication and tokens | Started |
 | Line protocol and MessagePack ingestion | Started |
