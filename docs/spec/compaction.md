@@ -423,6 +423,14 @@ A job by hand is refused when `_arc_tiering/files/{database}/{measurement}.json`
 
 `wait_for_queries(prefix, stop)` is `wait_for_readers` without the write-ahead log, for files that no flush has written.
 
+**`Published`** is what the unit that publishes tables for other engines (Iceberg) does for compaction. Compaction declares it, and that unit provides it together with `OpenJobs.AndPublished` on top of `OpenJobs.Live`. Without them nobody waits.
+
+- `changed(measurement)` comes when queries read other files than before: when a job is done or a file was replaced, when the background task finds an open job, and when it has ended one. It can come more than once.
+- `settle(measurement, limit)` comes when queries leave the old files out and right before these are deleted. It answers whether what is published names none of them any more.
+- **The old files go in the end, whatever it answers.** A job waits at most 30 s. The background task asks at every look, 10 s for all tables together and each table once. It deletes the files 30 s after it first saw the job, or 10 s for a file that a DELETE has replaced. Before that a no leaves them for the next look.
+- A cycle that finds open jobs leaves them to the background task after a no. `settle(prefix, limit)` of this unit does so with a limit of 0. With a longer one somebody waits for these files, and they go after a no.
+- `arc_iceberg_removed_unpublished_total` in `/metrics` counts the old files of jobs that were ended after a no. It is absent while it is 0. Each time there is also a warning that names the table. Others who delete files call `OpenJobs.removed_unpublished` for this.
+
 **`FileLocks`** keeps compaction, recovery, DELETE and retention apart. The app provides `FileLocks.Live(child_lock(root))` once, with the directory of the local storage.
 
 - `hold(prefix, limit)` holds the files under a partition, `db/measurement/`, `db/` or, with an empty prefix, everything. Two holds conflict when one prefix contains the other. Queries and ingest never take one.

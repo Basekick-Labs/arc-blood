@@ -1,0 +1,87 @@
+namespace compaction
+
+struct Asked { answer: bool, calls: Vec<str> }
+
+/// Says what `asked` says, at once, and notes every call.
+layer Press(move asked: std.sync.Shared<std.sync.Mutex<Asked>>): Published {
+    fn changed(measurement: str) { asked.with_mutex { mut a => a.calls.push("changed $measurement") } }
+    fn settle(measurement: str, limit: std.time.Duration) -> bool {
+        asked.with_mutex { mut a =>
+            a.calls.push("settle $measurement ${(limit.ns + 999_999_999) / 1_000_000_000}")
+            a.answer
+        }
+    }
+}
+
+fn unpublished() -> i64 needs { arc_metrics.Metrics } { arc_metrics.Metrics.get(arc_metrics.ICEBERG_REMOVED_UNPUBLISHED) }
+
+/// An open job with two inputs, of a compaction or of a DELETE.
+fn open_job(replaces: bool) needs { storage.Storage, OpenJobs, FileLocks } fails { storage.Error, Busy, std.tasks.Cancelled } {
+    put(input_key(0), 1)?
+    put(input_key(1), 1)?
+    put(OUT, 5)?
+    record_of(5)?
+    if replaces {
+        let .Some(m) = Manifest.decode(storage.Storage.read(.Hot, REC)?) else { return }
+        let _ = write_manifest(Manifest { replaces: true, ..m.clone() })?
+    }
+    sync_now()?
+}
+
+test "old files stay until the table is published, but not longer than 30 s, or 10 s for a DELETE" {
+    for (replaces, stays) in [(false, 30i64), (true, 10)] {
+        let asked = std.sync.Shared.new_mutex(Asked { answer: false, calls: [] })
+        defer std.sync.Shared.release_mutex(move asked)
+        provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live, Readers.Live(std.time.seconds(0)) } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close()?
+            provide { storage.Storage.Local(store_at(dir.path())), Press(std.sync.Shared.share(asked)) } { provide { OpenJobs.Live, FileLocks.Live("") } { provide { OpenJobs.AndPublished } {
+                open_job(replaces)?
+                let waiting: Vec<Waiting> = []
+                settle_free(mut waiting)
+                assert asked.with_mutex({ mut a => a.calls.clone() }) == ["changed db/cpu/", "settle db/cpu/ 10"]
+                assert !is_gone(input_key(0)) && list_manifests()?.len() == 1
+                // One second before the end, and then at the end.
+                for (age, gone) in [(stays - 1, false), (stays, true)] {
+                    waiting[0].moment = Moment { at: std.sys.Clock.now() - age.to_u64() * 1_000_000_000, ..waiting[0].moment }
+                    settle_free(mut waiting)
+                    assert is_gone(input_key(0)) == gone && is_gone(input_key(1)) == gone && !is_gone(OUT)
+                }
+                assert unpublished() == 2 && list_manifests()?.is_empty()
+                assert asked.with_mutex({ mut a => a.calls[2..a.calls.len()].to_vec() }) == ["settle db/cpu/ 1", "settle db/cpu/ 0", "changed db/cpu/"]
+            } } }
+        }
+    }
+}
+
+test "a job tells who publishes its table, waits for that, and counts what went without it" {
+    for answer in [true, false] {
+        let asked = std.sync.Shared.new_mutex(Asked { answer, calls: [] })
+        defer std.sync.Shared.release_mutex(move asked)
+        provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live, Readers.None } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close()?
+            provide { storage.Storage.Local(store_at(dir.path())), Press(std.sync.Shared.share(asked)) } { provide { OpenJobs.Live, FileLocks.Live("") } { provide { OpenJobs.AndPublished } {
+                open_job(false)?
+                let report = JobReport { outcome: .Merged, output: OUT, bytes_after: 5, inputs: [input_key(0), input_key(1)] }
+                assert finish_deletes(REC, spec_of("", [input_key(0), input_key(1)]), mut report, Readers.moment(), || -> bool { false }) is .None
+                assert report.inputs_deleted && asked.with_mutex({ mut a => a.calls.clone() }) == ["changed db/cpu/", "settle db/cpu/ 30"]
+                assert unpublished() == if answer { 0 } else { 2 }
+            } } }
+        }
+    }
+}
+
+test "whoever needs the files does not wait for a table that cannot be published, others leave them" {
+    let asked = std.sync.Shared.new_mutex(Asked { answer: false, calls: [] })
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live, Readers.None } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())), Press(std.sync.Shared.share(asked)) } { provide { OpenJobs.Live, FileLocks.Live("") } { provide { OpenJobs.AndPublished } {
+            open_job(true)?
+            assert !settle("db/cpu/", std.time.seconds(0)) && !is_gone(input_key(0)) && unpublished() == 0
+            assert settle("db/cpu/", std.time.seconds(5)) && is_gone(input_key(0)) && unpublished() == 2
+        } } }
+    }
+}
