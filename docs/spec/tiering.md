@@ -193,6 +193,28 @@ Table `tiering_policies` in `arc.db`, with Go Arc's columns. The routes answer a
 - `cold_files.recorded_before_update` is 0 until files can move.
 - A policy stays when its database is deleted.
 
+### `status`, `files`, `stats` and `scan` (built)
+
+Tables `tier_files`, `tier_migrations` and `tier_state` in `arc.db`, with Go Arc's columns and its text for times. Until files can move, the table only shows what is in the hot store. No query and no deletion reads it.
+
+A scan lists the hot store and brings the hot rows in line with it:
+
+- A new file gets a row, a changed size is written. Its `created_at` is the time of the file. Outputs of an unfinished compaction, and files that are about to be deleted, are left out.
+- The row of a file that is gone is deleted when the row is older than 5 minutes and a second look finds no file either. A scan that cannot list the store deletes nothing.
+- Cold rows, and rows put aside (`quarantined_at`), are never changed.
+- Database, measurement and hour come from the key. Go Arc's rules hold: a key with four parts in front of the year, or with an impossible hour, is counted under `errors` and has no row.
+
+It runs at the start, by `migration_schedule` (UTC, or the zone of a `TZ=` in front), and on `POST .../scan`. One at a time: a second request gets 409. `scan_timeout` ends it with 503 and what was done until then. It goes on when the client leaves. An unreadable schedule is logged as an error, then no scan runs by itself, and `status` says `"running":false`.
+
+Without a license at the start the routes do not exist, and when it ends later they answer 403, `status` too. It answers without a license once files can move.
+
+**Differences:**
+
+- Go Arc also writes a row when it writes a file. Here rows come from scans alone, so `files` shows a new file after the next one.
+- Files with the same hour are in the order of their ids.
+- Right after the start, a scan waits until compaction has looked at its unfinished jobs. `POST .../scan` answers 500 until then.
+- `tier_migrations` lacks Go Arc's index `idx_tier_migrations_started_normalized`, because SQLite as Blood has it cannot write to a database with that one. Go Arc makes it when it opens the file. To come back from Go Arc, see the message of the start check.
+
 ## 7. What others have to add
 
 | Unit | Needed |
