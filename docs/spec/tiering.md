@@ -55,9 +55,10 @@ So one change of `Cold` is the switch, in one step.
 
 What a query does with `.Cold`:
 
+- A table whose directory also holds another one (`spoke.db` above `spoke/db/m`) answers 503 when that one has files in cold storage or a list that cannot be used.
 - It chooses cold files by the times of the statement as hot ones, by the key that the file had.
 - Without a cold store in the server, a table with `cold` entries answers 503. One with only `removing` entries needs none.
-- A cold file that is missing makes the query start again with a new view, three starts in all. After that it is a 503. Any other failure of the store is a 503 at once, with the HTTP status if there was one. The answer names no file, bucket or host; the log has one line for each such query, with DuckDB's first line, which names them. Keys of the store are in neither. It is never an answer without the rows.
+- A cold file that is missing makes the query start again with a new view, three starts in all. After that it is a 503. Any other failure of the store is a 503 at once, with the HTTP status if there was one. The answer names no file, bucket or host; the log has one line for each such query, with DuckDB's first line, which names them. Whoever may read the table can still see the places of its files in good answers, hot and cold, as DuckDB's column `filename` and in `EXPLAIN ANALYZE`, as in Go Arc. Keys of the store are in neither. It is never an answer without the rows.
 - A hot directory that is a link, or only has files with names that are not allowed, is an error as without cold files: the cold ones alone are not the table.
 - SHOW DATABASES and SHOW TABLES list what is only in cold, for whoever may read it. As in Go Arc, `file_count` and `total_size_mb` are those of the hot store.
 
