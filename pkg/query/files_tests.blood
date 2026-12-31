@@ -45,13 +45,15 @@ priv layer Jobs(views: Vec<compaction.OpenView>, gone: Vec<str>): compaction.Ope
 
 fn quiet() -> compaction.OpenView { compaction.OpenView { excluded: [], changes: 0 } }
 
-fn sum_of(dir: str, db: duckdb.Db, table: str) -> str needs { duckdb.Native, Tracking, license.Gate, std.sys.Poll, std.sys.Clock, storage.Storage, compaction.OpenJobs, compaction.Readers, std.Log } {
+fn sum_of(dir: str, db: duckdb.Db, table: str) -> str needs { duckdb.Native, Tracking, license.Gate, std.sys.Poll, std.sys.Clock, storage.Storage, compaction.OpenJobs, compaction.Readers, std.Log } { sum_by(engine_of(db), table) }
+
+fn sum_by(e: Engine, table: str) -> str needs { duckdb.Native, Tracking, license.Gate, std.sys.Poll, std.sys.Clock, storage.Storage, compaction.OpenJobs, compaction.Readers, std.Log } {
     provide { arc_metrics.Metrics.Live, auth.Access.ByToken, Anchors.Stored(true), governance.Governance.Off } {
         let .Some(req) = server.Request.parse("POST /api/v1/query HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\n\r\n", sql_body("SELECT sum(v)::INTEGER AS s FROM $table")) else { return "no request" }
         defer req.release()
         req.route_id = QUERY
         req.caller = .AuthOff
-        let r = handle(engine_of(db), mut req)
+        let r = handle(e, mut req)
         let wait = ""
         for h in r.headers { if h.name == "Retry-After" { wait = " wait ${h.value}" } }
         if r.status == 200 { result_of(r) } else { "${r.status} ${error_of(r)}$wait" }
@@ -138,7 +140,7 @@ test "each table has one list, which goes when the statement is done" {
                 let late: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
                 let before = compaction.OpenJobs.generation()
                 let rows: Option<duckdb.Rows> = try {
-                    .Some(run_checked(conn, s, { => duckdb.Limit.None }, { =>
+                    .Some(run_checked(conn, s, cold_reads(1), { => duckdb.Limit.None }, { =>
                         if compaction.OpenJobs.generation() > before && !(compaction.Readers.usage("default/cpu/", compaction.Readers.moment()) is .Busy) { let _ = late.fetch_add(1, .AcqRel) }
                         false
                     })?)
@@ -171,7 +173,7 @@ test "a query that is stopped at any point leaves no reader and no list behind" 
             let stopped: u64 = 0
             for after: u64 in 0..60 {
                 let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
-                let rows: Option<duckdb.Rows> = try { .Some(run_on_files(conn, s, [], { => duckdb.Limit.None }, { => asked.fetch_add(1, .AcqRel) >= after })?) } catch {
+                let rows: Option<duckdb.Rows> = try { .Some(run_on_files(conn, s, [], cold_reads(1), { => duckdb.Limit.None }, { => asked.fetch_add(1, .AcqRel) >= after })?) } catch {
                     duckdb.Error { kind, .. } => {
                         assert kind is .Cancelled
                         .None
@@ -273,6 +275,8 @@ test "what a failure of cold storage says, without the bucket, the host or the f
     let lead = "cold storage, which has files of this table, cannot be read"
     // DuckDB 1.5.6 wrote these.
     assert said("HTTP Error: HTTP GET error reading 's3://bucket/p/db/a-abcd1234.parquet' in region 'us-east-1' (HTTP 404 Not Found)") == "missing"
+    assert said("HTTP Error: HTTP GET error reading $file in region 'us-east-1' (HTTP 404 Not Found)\n\nNoSuchBucket: x") == "$lead: its bucket does not exist"
+    assert said("HTTP Error: HTTP GET error reading 'http://h:1/bucket/p/NoSuchBucket/m/a.parquet' in region 'us-east-1' (HTTP 404 Not Found)\n\nNoSuchKey: x") == "missing"
     assert said("HTTP Error: HTTP GET error reading $file in region 'us-east-1' (HTTP 403 Forbidden)\n\nAuthentication Failure") == "$lead (HTTP 403)"
     assert said("HTTP Error: Request returned HTTP 500 for HTTP HEAD to $file") == "$lead (HTTP 500)"
     for text in ["Server returned nothing (no headers, no data)", "Timeout was reached", "Could not connect to server"] { assert said("IO Error: $text error for HTTP HEAD to $file") == lead }
@@ -429,5 +433,59 @@ test "cold files are chosen by their old names" {
                 assert got is .Some(paths) && std.text.join(paths, " ") == want
             }
         } }
+    }
+}
+
+test "queries of cold files leave room for the others" {
+    for (connections, turns) in [(1u64, 1u64), (2, 1), (4, 1), (6, 2), (64, 31)] {
+        let room = cold_reads(connections)
+        assert room.try_acquire(turns) && !room.try_acquire(1)
+    }
+    provide { std.sys.Host, std.Log.Null, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 2)?
+        defer duckdb.close(db)
+        put(d, db, "hot/default/cpu/2024/01/03/00/c.parquet", "SELECT 100 AS v")?
+        // The name of this directory is a pattern for DuckDB.
+        put(d, db, "f[a]r/default/cpu/2024/01/01/a-t1.parquet", "SELECT 1 AS v")?
+        let far_one = far([("default/cpu/2024/01/01/a.parquet", "default/cpu/2024/01/01/a-t1.parquet")], [], 1)
+        let lost = far([("default/cpu/2024/01/01/a.parquet", "default/cpu/2024/01/01/none.parquet")], [], 1)
+        let conn = duckdb.acquire(db, .None)?
+        defer duckdb.release(move conn)
+        let room = cold_reads(2)
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$d/data/hot" }, storage.LocalStore { id: .Cold, path: "$d/data/f[a]r" }]), Anchors.Stored(true), compaction.Readers.Live(std.time.seconds(300)), Tracking.Off, NoLicense } {
+            let s = stored_tables(arc_sql.plan("SELECT sum(v)::INTEGER FROM cpu", ""))?
+            assert room.try_acquire(1)
+            // Its hot files alone would be a shorter answer.
+            provide { Jobs([far_one.clone()], []) } { assert sum_in(conn, s, room) == "too many queries are reading files in cold storage" }
+            // The connection above is one of two.
+            let full = engine_of(db)
+            assert full.cold_reads.try_acquire(1)
+            provide { Jobs([far_one.clone()], []) } { assert sum_by(full, "cpu") == "503 \"too many queries are reading files in cold storage\"} wait 1" }
+            // One without cold files does not ask, and neither does a server without a cold store.
+            provide { Jobs([quiet()], []), storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$d/data/hot" }]) } { assert sum_in(conn, s, room) == "100" }
+            provide { Jobs([quiet()], []) } { assert sum_in(conn, s, room) == "100" }
+            room.release(1)
+            // The turn is given back after an answer, and after each start of a query that fails.
+            for _ in 0..2 {
+                provide { Jobs([far_one.clone()], []) } { assert sum_in(conn, s, room) == "101" }
+                provide { Jobs([lost.clone()], []) } { assert sum_in(conn, s, room) == "a file of this table is missing in cold storage" }
+            }
+            assert room.try_acquire(1) && !room.try_acquire(1)
+        }
+    }
+}
+
+fn sum_in(conn: duckdb.Conn, s: Statement, room: std.sync.Semaphore) -> str needs { duckdb.Native, std.sys.Poll, storage.Storage, compaction.OpenJobs, compaction.Readers, std.Log } {
+    try {
+        let rows = run_on_files(conn, s, [], room, { => .None }, || -> bool { false })?
+        defer duckdb.free(move rows)
+        let .Some(chunk) = duckdb.next(rows)? else { return "no rows" }
+        if chunk.columns[0].data is .Ints(v) { "${v[0]}" } else { "no number" }
+    } catch {
+        duckdb.Error { message, .. } => message.clone(),
+        Undecided { why } => why.clone(),
     }
 }
