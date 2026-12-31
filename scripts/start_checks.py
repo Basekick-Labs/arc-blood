@@ -12,9 +12,11 @@ import re
 import signal
 import socket
 import ssl
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -87,6 +89,8 @@ def served(where, **settings):
     port, health = free_port(), ""
     p = start(where, ARC_SERVER_PORT=port, **settings)
     for _ in range(300):
+        if p.poll() is not None:
+            break
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 health = r.read().decode()
@@ -114,6 +118,47 @@ with tempfile.TemporaryDirectory() as where:
     os.mkfifo(os.path.join(where, "data", "license_clock.json"))
     code, out, err = served(where, ARC_LICENSE_FILE_PATH="l.json", ARC_AUTH_DB_PATH="data/arc.db")
     ok("a pipe as license file and license clock", code == 0 and "l.json is not a regular file" in out + err, (code, end_of(out + err)))
+
+# Go Arc's list of files in cold storage. Nothing here can read those files, so their rows would be left out without a word.
+INDEX = "idx_tier_migrations_started_normalized"
+for tier, marker, index in [("cold", False, True), ("cold", False, False), ("hot", False, True), ("hot", True, True), ("hot", True, False), ("hot", False, False)]:
+    with tempfile.TemporaryDirectory() as where:
+        db = sqlite3.connect(os.path.join(where, "a.db"))
+        db.execute("CREATE TABLE tier_files (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE NOT NULL, database TEXT NOT NULL, measurement TEXT NOT NULL, partition_time TIMESTAMP NOT NULL, tier TEXT NOT NULL DEFAULT 'hot', size_bytes INTEGER NOT NULL)")
+        db.execute("INSERT INTO tier_files (path, database, measurement, partition_time, tier, size_bytes) VALUES ('d/cpu/2026/01/01/00/x_daily.parquet', 'd', 'cpu', '2026-01-01', ?, 9)", (tier,))
+        db.execute("CREATE TABLE tier_migrations (id INTEGER PRIMARY KEY, started_at TIMESTAMP)")
+        if index:
+            db.execute(f"CREATE INDEX {INDEX} ON tier_migrations(datetime(started_at))")
+        db.commit()
+        db.close()
+        if marker:
+            open(os.path.join(where, "a.db.cold-metadata-unverified"), "w").close()
+        code, out, err = served(where, ARC_AUTH_DB_PATH="a.db")
+        warned = "may have gaps since a restore" in out + err
+        if tier == "cold":
+            ok(f"files in cold storage stop the start, without a token, index {index}", code == 1 and "says that 1 data files are in cold storage, for example of \"d/cpu\"" in err and not TOKEN.search(err), (code, end_of(err)))
+        elif index:
+            ok(f"Go Arc's index stops the start and names the command, marker {marker}", code == 1 and ("may have gaps" in err) == marker and f"sqlite3 'a.db' 'DROP INDEX {INDEX}'" in err and not TOKEN.search(err.replace(INDEX, "")), (code, end_of(err)))
+            db = sqlite3.connect(os.path.join(where, "a.db"))
+            db.execute(f"DROP INDEX {INDEX}")
+            db.close()
+            code, out, err = served(where, ARC_AUTH_DB_PATH="a.db")
+            ok("after that command the server runs", code == 0 and TOKEN.search(err), (code, end_of(out + err)))
+        else:
+            ok(f"only hot files, marker {marker}: the server runs", code == 0 and warned == marker, (code, end_of(out + err)))
+
+# Another process may hold the file for a moment, for example an Arc that is just ending.
+with tempfile.TemporaryDirectory() as where:
+    db = sqlite3.connect(os.path.join(where, "a.db"), check_same_thread=False)
+    db.execute("CREATE TABLE t (a)")
+    db.commit()
+    db.execute("BEGIN EXCLUSIVE")
+    release = threading.Timer(2, db.rollback)
+    release.start()
+    code, out, err = served(where, ARC_AUTH_DB_PATH="a.db")
+    release.join()
+    db.close()
+    ok("a database that is locked for two seconds: the start waits", code == 0 and TOKEN.search(err), (code, end_of(out + err)))
 
 UNLICENSED = '"license":{"tier":"oss","status":"unlicensed","source":"none"}'
 for auth in ["true", "false"]:

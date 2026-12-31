@@ -50,9 +50,10 @@ The server stops in this order: requests, `finish_units`, background tasks, the 
 | lifecycle | Databases, delete, retention, continuous queries | 800-899 |
 | audit | The audit log | 1000-1099 |
 | mqtt | Subscriptions to MQTT brokers | 1100-1199 |
+| tiering | Cold storage | 1200-1299 |
 | conformance | Comparison with Go Arc | none |
 
-Not assigned yet: Iceberg, Flight SQL, tiering, clustering.
+Not assigned yet: Iceberg, Flight SQL, clustering.
 
 ## Shared conventions
 
