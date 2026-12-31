@@ -107,7 +107,7 @@ Common rules:
 
 | | S3 (`s3.go`) | Azure (`azure.go`) | GCS (`gcs.go`) |
 |---|---|---|---|
-| Large upload | multipart from 100 MiB, 16 MiB parts, 5 at once; **here from 16 MiB** | block upload | resumable, 16 MiB chunks |
+| Large upload | multipart from 100 MiB, 16 MiB parts, 5 at once; **here every `upload`** | block upload | resumable, 16 MiB chunks |
 | If absent | `If-None-Match: *`; 412 is false, 409 an error | 409 `BlobAlreadyExists` or 412 is false | not implemented |
 | Batch delete | 1000 a request, quiet | 256 a request | 16 at once |
 | Server-side copy | up to 5 GiB, then 512 MiB parts | up to 5000 MiB, then 256 MiB blocks | rewrite call, repeated until done (`gcs_copy.go:52`) |
@@ -115,17 +115,18 @@ Common rules:
 | Retries | SDK default, 3 attempts **[run]** | SDK default | 6 (100 ms to 2 s); 429 gets 10 (1 to 16 s); uploads 12 |
 | Refused at start | nothing: a failed bucket check only warns **[run]** | | hierarchical namespace, requester-pays |
 
-**Deliberate difference:** a streamed S3 object of 16 to 100 MiB is one PUT in Go and a multipart upload here, because the `http` package needs a request body in memory. As with one PUT, the object appears only when it is complete. A failed upload is aborted, so no parts stay behind.
+**Deliberate difference:** a streamed S3 object below 100 MiB is one PUT in Go and a multipart upload here. The `http` package needs a request body in memory, and see below for the other reason. As with one PUT, the object appears only when it is complete. A failed upload is aborted, so normally no parts stay behind.
 
 **A write that failed must not appear later.** Compaction and recovery decide by what they find in the store, so on S3:
 
-- `upload` is always a multipart upload, also for small objects: nothing appears before its last request. When that request gets no clear answer, the upload is aborted; if the store no longer knows it, the object is looked up. If neither settles it, the error is `OutcomeUnknown`.
-- `write` is one request. It ends with `OutcomeUnknown` when the connection breaks or times out after the body was sent.
-- `settle(on, key)` aborts what an earlier process left of uploads to a key. After it, a look at the key is final. It does nothing on a local store.
+- `upload` is always a multipart upload, also for small objects: nothing appears before its last request. The upload gets a random mark in the object's metadata when it begins. When the last request gets no clear answer, the upload is aborted, and whatever the store answers to that, the object is looked up: with this mark it is stored; without it, or when it is missing, it was not, because an aborted upload cannot be completed any more. If the abort or the look fails, the error is `OutcomeUnknown`. An older object at the same key is not mistaken for the new one.
+- When the first request gets no answer, an upload without a known id can stay. Nobody completes it, so nothing appears; `settle` removes it.
+- `write` is one request. It ends with `OutcomeUnknown` when the connection breaks or times out after the body was sent, and it can still take effect after that. So it is only for objects that do no harm when they appear late.
+- `settle(on, key)` aborts all open uploads to a key. After it, no `upload` of an earlier process can appear at that key. It says nothing about `write`, and it would also abort an upload that is still running, so the caller must hold whatever keeps others from writing the key. It does nothing on a local store.
 
-These three are planned, not written yet. Go sends one PUT up to 100 MiB. **[diff]**
+This is planned, not written yet. That an abort settles a late last request is documented for AWS and has to be tested on SeaweedFS. Go sends one PUT up to 100 MiB. **[diff]**
 
-**Addresses** (`locate` in `pkg/arc_s3`): as the AWS library builds them, for all regions and with an endpoint **[run]**. The usual port of the scheme is left out. An endpoint with a user, a query or a fragment is refused, and the text does not repeat it. Directory buckets (`--x-s3`) and ARNs are refused. A store's answer never goes into an error text beyond its code and message, because a refused signature is answered with everything that was signed.
+**Addresses** (`locate` in `pkg/arc_s3`): as the AWS library builds them, compared for nine groups of regions and with an endpoint **[run]**. `aws-global`, and on AWS a region with `_`, are refused. Host names are in lower case. The usual port of the scheme is left out. An endpoint with a user, a query or a fragment is refused, and the text does not repeat it. Directory buckets (`--x-s3`) and ARNs are refused. A store's answer never goes into an error text beyond its code and message, because a refused signature is answered with everything that was signed.
 
 S3 details: region defaults to `us-east-1`. A scheme written in the endpoint wins over `s3_use_ssl`. Path style is forced for IP hosts and for buckets that are not a valid host label. `s3_ca_cert_file` replaces the system roots. Bodies of unknown size are accepted; an unseekable body of the wrong size fails with `s3: body length does not match the declared size: body ended after 3 of 10 bytes` or `...: body continues past the declared 10 bytes` **[run]**.
 
@@ -205,7 +206,7 @@ Metrics: `arc_storage_writes_total`, `arc_storage_write_bytes_total`, `arc_stora
 | Gap | Effect | Answer |
 |---|---|---|
 | **`s3.sigv4` is not in 0.0.28.** It exists only in newer Blood source | the package cannot be added | `pkg/arc_s3` signs. Its tests expect what `aws-sdk-go-v2` gives for the same requests **[run]** |
-| A request body must be in memory | one PUT cannot stream | hold up to 16 MiB for each part, and use multipart above that. **Difference:** Go sends a streamed 16 to 100 MiB object as one PUT |
+| A request body must be in memory | one PUT cannot stream | hold up to 16 MiB for each part of a multipart upload |
 | TLS 1.3 only | a store or proxy that offers only TLS 1.2 cannot be used over HTTPS | recorded difference; Go Arc accepts 1.2 |
 | `tls.Unaudited` is marked not for production | the app must choose another TLS layer | `tls.awslc`, provided by `app`. It links and works in one binary with the static DuckDB, accepts a private CA and refuses an unknown one, on macOS arm64 and Linux arm64 **[run]**. x86-64 was not run. |
 | No credential chain (profiles, SSO, IMDS, web identity) | only explicit keys and `AWS_*` variables at first | IMDS and web identity in a later slice |
