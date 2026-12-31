@@ -5,13 +5,14 @@ namespace compaction
 pub struct ChildReport {
     pub report: JobReport,
     /// A smaller job can succeed where this one failed: the child crashed, was killed or ran out of
-    /// memory, and left nothing behind. Never set for a job that was stopped or that is `open`.
+    /// memory, and storage is as it was. Never set for a job that was stopped or that is `open`.
     pub split: bool = false,
     /// Why, in one word, as Go Arc says it. Empty when the job did not fail.
     pub reason: str = "",
 }
 
 priv const LOOK_AT_CHILD_NS: u64 = 100_000_000
+priv const LOOK_AT_PIPE_NS: u64 = 5_000_000
 
 /// Runs `job` in a child: `program compact --job-stdin`, where `program` is this binary. The caller
 /// has the hold on the files, and keeps it until this returns.
@@ -24,8 +25,15 @@ pub fn run_in_child(program: str, job: ChildJob, limit: std.time.Duration, stop:
     let deadline = std.sys.Clock.now().saturating_add(if limit.ns > 0 { limit.ns.to_u64() } else { 0 })
     let end = run_child(program, job, || -> bool { std.sys.Clock.now() >= deadline || stop() || std.tasks.scope_cancelled() })
     // Only now, when the child cannot change it any more.
-    let open = !(end is .Result { .. }) && left_open(job.spec)
-    let out: ChildReport = match end {
+    let silent = !(end is .Result { .. })
+    let open = silent && left_open(job.spec)
+    let out: ChildReport = if silent && !open && all_gone(job.spec) {
+        // It was killed after its last step. The holder of the files knows that nobody else deleted them.
+        ChildReport { report: JobReport {
+            outcome: .Merged, inputs: job.spec.files.clone(), inputs_deleted: true,
+            notes: ["the job was over when its process was killed, so its output and sizes are not known"],
+        } }
+    } else { match end {
         .Result { report } => match report.outcome {
             .Failed { message, open } => {
                 let (again, reason) = classify(message, "")
@@ -42,7 +50,7 @@ pub fn run_in_child(program: str, job: ChildJob, limit: std.time.Duration, stop:
             let (again, reason) = classify(message, stderr)
             ChildReport { report: JobReport { outcome: .Failed { message: message.clone(), open } }, split: again && !open, reason: reason.clone() }
         },
-    }
+    } }
     // A kill leaves the job's directory, with a merged file that can be large.
     if (try storage.validate_key_segment(job.spec.id)) is .Ok(_) {
         if (try std.sys.Fs.remove_tree("${job.spec.temp_dir}/${job.spec.id}")) is .Err(e) && e.kind != .NotFound {
@@ -68,8 +76,23 @@ priv fn run_child(program: str, job: ChildJob, stop: || -> bool from {}) -> Chil
     // Its own process group: Ctrl-C in a terminal goes to the server, which decides.
     let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(cmd, options) catch { e => return broken(e) }
-    // A child that ends early breaks the pipe. How it ended says more than that.
-    let _: Option<()> = try child.write_all(std.bytes.of_str("$request\n"))
+    // A child that does not read must not keep this from looking at `stop`, so each write is short.
+    let body = std.bytes.of_str("$request\n")
+    let sent: u64 = 0
+    while sent < body.len() {
+        match try child.write_some(body[sent..body.len()]) {
+            .Ok(n) => sent += n,
+            .Err(e) => {
+                // A child that ends early breaks the pipe. How it ended says more than that.
+                if e.kind != .WouldBlock { break }
+                if stop() {
+                    child.abort()
+                    return .Stopped
+                }
+                if (try child.wait_within(LOOK_AT_PIPE_NS)) is .Ok(.Some(_)) { break }
+            },
+        }
+    }
     // Standard input stays open until the child has ended: its end tells the child that this
     // process is gone.
     loop {
@@ -128,6 +151,12 @@ priv fn left_open(spec: JobSpec) -> bool needs { storage.Storage } {
     let .Ok(held) = found else { return true }
     for f in spec.files { if (try held.binary_search(f)) is .Ok(_) { return true } }
     false
+}
+
+/// Whether none of the files is left. With no manifest, that means the job did all it had to.
+priv fn all_gone(spec: JobSpec) -> bool needs { storage.Storage } {
+    for f in spec.files { if storage.Storage.exists(.Hot, f) ?? true { return false } }
+    !spec.files.is_empty()
 }
 
 /// Whether a smaller job may succeed after this failure, and the reason in one word. The rules and

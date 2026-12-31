@@ -5,12 +5,13 @@
     blood build compaction_crash.main -o target/compaction_crash
     python3 pkg/compaction_crash/crash.py target/compaction_crash steps          # at the 1st, 2nd, ... disk call
     python3 pkg/compaction_crash/crash.py target/compaction_crash frozen         # hangs there, and its server dies
+    python3 pkg/compaction_crash/crash.py target/compaction_crash late           # hangs there until the time limit
     python3 pkg/compaction_crash/crash.py target/compaction_crash ends           # signals, limits, a dead server
     python3 pkg/compaction_crash/crash.py target/compaction_crash child 100 1    # at random moments, seed 1
     python3 pkg/compaction_crash/crash.py target/compaction_crash server 100 1   # the server, with a new one at once
 
-TEMP_ROOT puts the temporary directory elsewhere, such as on another file system. CI runs `steps`,
-`frozen` and `ends`.
+TEMP_ROOT puts the temporary directory elsewhere, such as on another file system. CI runs the
+first four.
 A kill does not lose what the system holds in memory: recovery_tests.blood simulates a power loss.
 """
 import collections, glob, json, os, random, select, shutil, signal, subprocess, sys, tempfile, time
@@ -21,6 +22,7 @@ SEED = int(sys.argv[4]) if len(sys.argv) > 4 else 1
 CLI = os.path.join(os.path.dirname(__file__), '..', '..', 'target', 'duckdb-cli')
 PART = 'db/cpu/2026/03/01'
 rnd = random.Random(SEED)
+LOCKS = ('.compaction-jobs.lock', '.compaction-jobs-held.lock')
 LOCKED = 1  # the first disk call opens the lock file
 live = []; children = []
 
@@ -66,7 +68,10 @@ class Case:
         assert (n['n'], n['d'], n['a'], n['b']) == (self.total, self.total, 0, self.total - 1), n
         if settled:
             assert not self.manifests() and len(self.parquet()) == 1, (self.manifests(), self.parquet())
-            odd = [f for f in glob.glob(self.root + '/**/*', recursive=True) if os.path.isfile(f) and not f.endswith('.parquet')]
+            # `Storage` leaves these when it is killed: a small probe directory, and the start of a manifest.
+            odd = [f for f in [os.path.join(d, n) for d, _, names in os.walk(self.root) for n in names]
+                   if not f.endswith('.parquet') and os.path.basename(f) not in LOCKS and '/.arc-namefold-' not in f
+                   and not ('/_compaction_state/' in f and os.path.basename(f).startswith('.arc-') and f.endswith('.tmp'))]
             assert not odd, odd
     def drop(self):
         for d in self.temps: shutil.rmtree(d, ignore_errors=True)
@@ -133,6 +138,28 @@ def frozen(seed_dir, total):
     assert len(seen) >= 5, dict(seen)
     print('every disk call up to %d' % (at - 1))
 
+def late(seed_dir, total):
+    """The time limit passes while the child hangs in a disk call, so the server kills it there."""
+    at = 0
+    while True:
+        at += 1
+        c = Case(seed_dir, total); hangs = c.dir + '/hangs'
+        out = c.run(c.temp(), CRASH_AT=at, CRASH_WAIT=hangs, LIMIT_MS=400)
+        if not os.path.exists(hangs): c.check(True); c.drop(); break
+        w = c.window(); seen[w] += 1; end = verdicts(out)
+        want = 'open: true' if 'manifest=yes' in w else 'outcome=JobOutcome.Merged' if 'output=yes' in w else 'outcome=JobOutcome.Stopped'
+        assert len(end) == 1 and want in end[0] and 'split=false' in end[0], (at, w, out)
+        c.run(c.temp()); c.check(True); c.drop()
+    assert len(seen) >= 5, dict(seen)
+    print('every disk call up to %d' % (at - 1))
+
+def by_hand(c, temp):
+    """A job that somebody starts from a file: the end of the file is not the end of the server."""
+    job = dict(database='db', measurement='cpu', partition_path=PART, tier='daily', temp_directory=temp, storage_type='local',
+               files=sorted(os.path.relpath(f, c.root) for f in c.parquet() if '_daily' not in f), storage_config=json.dumps(dict(base_path=c.root)),
+               partition_time='2026-03-01T00:00:00Z', sort_keys=['time'])
+    return subprocess.run([BIN, 'compact', '--job-stdin'], input=json.dumps(job), capture_output=True, text=True, timeout=120)
+
 def random_kills(seed_dir, total):
     whole = 0
     for r in range(ROUNDS):
@@ -155,7 +182,7 @@ def random_kills(seed_dir, total):
         c.run(t); c.check(True); c.drop()
 
 def ends(seed_dir, total):
-    """The ways a job ends besides a crash. The data is large enough that each comes before the merge is done."""
+    """The ways a job ends besides a crash."""
     def case(what, act, want, **env):
         c = Case(seed_dir, total); t = c.temp(); pid = c.dir + '/pid'
         p = c.start(t, CRASH_PID=pid, **env); act(p, pid_of(pid))
@@ -173,12 +200,23 @@ def ends(seed_dir, total):
     assert c.window() == 'manifest=no output=no inputs=all', c.window()
     c.run(t); c.check(True); c.drop(); print('a job stops when its server is gone')
 
-    # By hand, from a file: the end of the file is not the end of the server.
-    c = Case(seed_dir, total); t = c.temp()
-    job = dict(database='db', measurement='cpu', partition_path=PART, tier='daily', temp_directory=t, storage_type='local',
-               files=sorted(os.path.relpath(f, c.root) for f in c.parquet()), storage_config=json.dumps(dict(base_path=c.root)),
-               partition_time='2026-03-01T00:00:00Z', sort_keys=['time'])
-    done = subprocess.run([BIN, 'compact', '--job-stdin'], input=json.dumps(job), capture_output=True, text=True, timeout=120)
+    c = Case(seed_dir, total); hangs = c.dir + '/hangs'
+    p = c.start(c.temp(), CRASH_AT=14, CRASH_WAIT=hangs)
+    while not os.path.exists(hangs): time.sleep(0.005)
+    done = by_hand(c, c.temp())
+    assert done.returncode == 1 and 'in use by a server' in done.stderr, done
+    os.remove(hangs); assert p.wait(60) == 0
+    c.check(True); c.drop(); print('no job by hand next to a server at work')
+
+    c = Case(seed_dir, total); deaf = c.dir + '/deaf'
+    with open(deaf, 'w') as f: f.write('#!/bin/sh\nsleep 60\n')
+    os.chmod(deaf, 0o700)
+    for i in range(3000): open('%s/%s/05/empty_with_a_long_name_%d.parquet' % (c.root, PART, i), 'w').close()
+    s = time.monotonic(); out = c.run(c.temp(), PROGRAM=deaf, LIMIT_MS=500)
+    assert 'outcome=JobOutcome.Stopped' in out and time.monotonic() - s < 30, out
+    c.drop(); print('the time limit counts while a child does not read')
+
+    c = Case(seed_dir, total); done = by_hand(c, c.temp())
     answer = json.loads(done.stdout)
     assert done.returncode == 0 and answer['success'] and answer['files_compacted'] == c.inputs, (done, answer)
     c.check(True)
@@ -193,9 +231,9 @@ def alive(pid):
 
 base = tempfile.mkdtemp(prefix='compaction-seed-')
 try:
-    files, rows = (6, 200) if MODE in ('steps', 'frozen') else (40, 40000)
+    files, rows = (6, 200) if MODE in ('steps', 'frozen', 'late') else (40, 40000)
     make(base + '/data', files, rows)
-    dict(steps=steps, frozen=frozen, ends=ends).get(MODE, random_kills)(base + '/data', files * rows)
+    dict(steps=steps, frozen=frozen, late=late, ends=ends).get(MODE, random_kills)(base + '/data', files * rows)
     for w, n in sorted(seen.items()): print('%5d  %s' % (n, w))
     print('ok')
 finally:
