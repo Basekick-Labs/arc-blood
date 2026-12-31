@@ -757,6 +757,10 @@ def snapshot(root, cli, clock=None, real=None):
                 if isinstance(kv["value"], list):
                     kv["value"].sort(key=lambda f: f["name"])
             (entry["columns"] or []).sort(key=lambda c: (c["row_group_id"], c["path_in_schema"]))
+    return in_order(files)
+
+
+def in_order(files):
     return sorted(files, key=lambda e: (e["path"], json.dumps(e, sort_keys=True)))
 
 
@@ -1297,24 +1301,34 @@ def body_diff(want, got):
     return msg
 
 
+# Each table of exceptions.toml: its keys, and those whose values the spec must have.
+EXCEPTIONS = {"exception": ({"case", "step", "go", "blood", "spec", "reason"}, ("case", "go", "blood")),
+              "metadata": ({"case", "file", "key", "value", "spec", "reason"}, ("case", "key"))}
+
+
 def load_exceptions(cases):
-    """exceptions.toml: the only place where an engine may word an error unlike Go Arc."""
+    """exceptions.toml: the only place where an engine may word an error unlike Go Arc, or
+    write a metadata entry into a file that Go Arc does not write."""
     path = HERE / "exceptions.toml"
-    out = tomllib.loads(path.read_text()).get("exception", []) if path.exists() else []
-    names = {c["name"] for c in cases}
-    for n, e in enumerate(out):
-        where = f"exceptions.toml #{n + 1}"
-        if set(e) != {"case", "step", "go", "blood", "spec", "reason"} or not all(e.values()):
-            sys.exit(f"{where}: needs case, step, go, blood, spec and reason")
+    doc = tomllib.loads(path.read_text()) if path.exists() else {}
+    if set(doc) - set(EXCEPTIONS):
+        sys.exit(f"exceptions.toml: unknown tables {sorted(set(doc) - set(EXCEPTIONS))}")
+    names, out = {c["name"] for c in cases}, []
+    for kind, n, e in ((k, n, e) for k in EXCEPTIONS for n, e in enumerate(doc.get(k, []))):
+        where = f"exceptions.toml {kind} #{n + 1}"
+        keys, quoted = EXCEPTIONS[kind]
+        if set(e) != keys or not all(e.values()):
+            sys.exit(f"{where}: needs {', '.join(sorted(keys))}")
         if e["case"] not in names:
             sys.exit(f"{where}: no case {e['case']}")
         spec = (HERE.parent / e["spec"]).resolve()
         if spec.parent != HERE.parent / "docs/spec" or spec.name == "conformance.md" or not spec.is_file():
             sys.exit(f"{where}: spec must be the owning unit's file in docs/spec")
         text = spec.read_text()
-        if not all(e[k] in text for k in ("case", "go", "blood")):
-            sys.exit(f"{where}: {e['spec']} must name the case and quote both wordings")
-        e["id"] = n
+        if not all(e[k] in text for k in quoted):
+            sys.exit(f"{where}: {e['spec']} must have the text of {', '.join(quoted)}")
+        e["id"] = f"{kind} #{n + 1}"
+        out.append(e)
     return out
 
 
@@ -1377,7 +1391,7 @@ def compare_steps(want, got, label="", exceptions=(), used=None):
                 break
         x, y = (r.get("body", r.get("body_b64", "")) for r in (a, b))
         if x != y:
-            allowed, used_now = allow(x, [e for e in exceptions if e["step"] == n + 1]) if "body" in a else (x, [])
+            allowed, used_now = allow(x, [e for e in exceptions if e.get("step") == n + 1]) if "body" in a else (x, [])
             if allowed == y:
                 used.update(used_now)
             else:
@@ -1385,8 +1399,24 @@ def compare_steps(want, got, label="", exceptions=(), used=None):
     return diffs
 
 
-def compare_disk(want, got):
+def without_metadata(want, got, exceptions, used):
+    """got without the entries in the metadata of files that exceptions.toml has. The recording
+    must not have an entry of that name in any file of that name."""
+    for e in exceptions:
+        extra = {"key": e.get("key"), "value": e.get("value")}
+        if "file" not in e or any(kv["key"] == e["key"] for w in want if w["path"] == e["file"] for kv in w.get("key_value") or []):
+            continue
+        for i, g in enumerate(got):
+            kvs = g.get("key_value") or []
+            if g["path"] == e["file"] and [kv for kv in kvs if kv["key"] == e["key"]] == [extra]:
+                got = [*got[:i], {**g, "key_value": [kv for kv in kvs if kv != extra]}, *got[i + 1:]]
+                used.add(e["id"])
+    return in_order(got)                            # files with the same name are sorted by content
+
+
+def compare_disk(want, got, exceptions=(), used=None):
     diffs, notes = [], []
+    got = without_metadata(want, got, exceptions, set() if used is None else used)
     a, b = [e["path"] for e in want], [e["path"] for e in got]
     if a != b:
         return [f"disk: files want {clip(a, 400)}, got {clip(b, 400)}"], notes
@@ -1475,7 +1505,7 @@ def check_swap(case, args, path, data, rig):
             diffs += [tag + p for p in g["problems"]] + compare_steps(
                 w["steps"], g["steps"], tag, mine if binaries[PHASES.index(phase)] == args.bin else (), args.used)
             if "disk" in w and "disk" in g:
-                diffs += [tag + d for d in compare_disk(w["disk"], g["disk"])[0]]
+                diffs += [tag + d for d in compare_disk(w["disk"], g["disk"], mine, args.used)[0]]
             for d in compare_backups(w, g):
                 diffs.append(tag + d)
             for part in ("wal", "db", "kept"):
@@ -1544,7 +1574,7 @@ def check_case(case, args, root, tmp):
     diffs = r["problems"] + compare_steps(want["steps"], r["steps"], "", mine, args.used)
     notes = []
     if "disk" in want and "disk" in r:
-        d, notes = compare_disk(want["disk"], r["disk"])
+        d, notes = compare_disk(want["disk"], r["disk"], mine, args.used)
         diffs += d
     diffs += compare_backups(want, r)
     if want.get("wal") != r.get("wal"):
@@ -1563,7 +1593,7 @@ def check_case(case, args, root, tmp):
                 diffs.append(f"{label}data/wal: want {clip(x.get('wal'), 400)}, got {clip(g.get('wal'), 400)}")
             diffs += [label + d for d in compare_backups(x, g)]
             if "disk" in x and "disk" in g:
-                diffs += [label + d for d in compare_disk(x["disk"], g["disk"])[0]]
+                diffs += [label + d for d in compare_disk(x["disk"], g["disk"], mine, args.used)[0]]
     return diffs, notes
 
 
@@ -1625,7 +1655,7 @@ def cmd_check(args, cases):
                 print("".join(f"           note: {d}\n" for d in notes[:20]), end="")
     for e in args.exceptions:
         if results.get(e["case"], {}).get("verdict") in ("ok", "PROMOTE") and e["id"] not in args.used:
-            print(f"UNUSED   exceptions.toml #{e['id'] + 1} ({e['case']}): the answer is already the same; remove it")
+            print(f"UNUSED   exceptions.toml {e['id']} ({e['case']}): there is no such difference; remove it")
             exit_code = 1
     if not args.reference:
         Path(args.results).write_text(json.dumps(results, indent=1, ensure_ascii=False) + "\n")

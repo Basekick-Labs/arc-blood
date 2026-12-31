@@ -195,6 +195,47 @@ class Exceptions(unittest.TestCase):
             self.assertTrue(c.compare_steps(want, self.steps(body), "", self.E))
         self.assertTrue(c.compare_steps(want, self.steps(good[0]["response"]["body"], 500), "", self.E))
 
+    def test_only_the_listed_metadata_in_a_file(self):
+        tags, other = {"key": "arc:tags", "value": "host"}, {"key": "k", "value": "v"}
+        e = {"id": "m", "case": "x", "file": "f", "key": "arc:tags", "value": "host"}
+
+        def f(*kv, path="f", rows=1):
+            return {"path": path, "rows": rows, "key_value": list(kv)}
+
+        def ok(want, got, e=e):
+            used = set()
+            return not c.compare_disk(want, got, [e], used)[0], used == {"m"}
+        self.assertEqual(ok([f(other)], [f(tags, other)]), (True, True))
+        self.assertEqual(ok([f(other)], [f(other)]), (True, False))
+        # Files with one name are matched by content, which the entry must not change.
+        two = [f(other, rows=1), f(other, rows=2)]
+        self.assertEqual(ok(two, c.in_order([f(other, rows=1), f(tags, other, rows=2)])), (True, True))
+        for got in ([f({"key": "arc:tags", "value": "x"}, other)], [f(tags, tags, other)], [f(tags)], [f(tags, other, rows=2)], [f(tags, other, path="g")]):
+            self.assertFalse(ok([f(other, path=got[0]["path"])], got)[0])
+        self.assertEqual(ok([f(tags)], [f()]), (False, False))
+        self.assertEqual(ok([f(tags)], [f(tags)]), (True, False))
+        self.assertTrue(c.compare_disk([f(other)], [f(tags, other)])[0])
+
+    def test_tables_of_the_list(self):
+        good = 'case = "wal/recover"\nfile = "f"\nkey = "arc:tags"\nvalue = "host"\nspec = "docs/spec/wal.md"\nreason = "r"\n'
+        cases, here = [{"name": "wal/recover"}], c.HERE
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            (root / "docs/spec").mkdir(parents=True)
+            (root / "conformance").mkdir()
+            (root / "docs/spec/wal.md").write_text("wal/recover writes arc:tags")
+            c.HERE = root / "conformance"
+            try:
+                for text, fine in ((f"[[metadata]]\n{good}", True), (f"[[metdata]]\n{good}", False), (f"[[exception]]\n{good}", False),
+                                   ("[[metadata]]\n" + good.replace("arc:tags", "arc:other"), False), ("[[metadata]]\n" + good.replace("wal/recover", "wal/x"), False)):
+                    (c.HERE / "exceptions.toml").write_text(text)
+                    if fine:
+                        self.assertEqual([e["id"] for e in c.load_exceptions(cases)], ["metadata #1"])
+                    else:
+                        self.assertRaises(SystemExit, c.load_exceptions, cases)
+            finally:
+                c.HERE = here
+
 
 class Golden(unittest.TestCase):
     def test_every_case_is_recorded(self):
