@@ -102,13 +102,15 @@ Blood cannot recover from a trap: it ends the process (exit 101), where Go answe
 
 ## 8. Unauthenticated body limit (`unauth_body_limit.go`) [R]
 
-Off when the key is 0, not below `max_payload_size`, or auth is off. Otherwise a request without identity and a larger `Content-Length` gets 401 `{"success":false,"error":"Authentication required"}` (or `Invalid or expired token`, `Invalid forwarded request identity`). A chunked body that grows past it gets 413.
+Off when the key is 0, not below `max_payload_size`, or auth is off. Otherwise a request without identity and a larger `Content-Length` gets 401 `{"error":"Authentication required","success":false}` (or `Invalid or expired token`, `Invalid forwarded request identity`). A chunked body that grows past it gets 413.
+In the port no public path looks at the token, so a longer body gets 401 there even with a valid one. None of them takes a body.
 
 ## 9. Listening and TLS
 
 - `server.host` empty or `::` listens on IPv6 and IPv4; `0.0.0.0` is IPv4 only. Brackets are stripped. Failure to listen is fatal. [R; default O]
 - `server.port` 0 lets the system choose; Go logs the real address.
-- `server.max_connections`: a configured value wins; otherwise `internal/api/max_connections.go:53-68`: 262144 without an open-file limit, else `min(262144, max(limit - reserve, limit/4, 1))` with `reserve = max(limit/4, 256 + 8 x database.max_connections)` (64 when that is unlimited). Warnings: `cmd/arc/max_connections.go`.
+- `server.max_connections`: a configured value wins; otherwise `internal/api/max_connections.go:53-68`: 262144 without an open-file limit, else `min(262144, max(limit - reserve, limit/4, 1))` with `reserve = max(limit/4, 256 + 8 x database.max_connections)` (64 when that is unlimited). Warnings: `cmd/arc/max_connections.go`. Go raises the soft open-file limit to the hard one at startup; Blood does not, so where the soft limit is low (often 1024) set `LimitNOFILE` or `ulimit -n` for the port.
+- A server that does not get a thread for every worker does not start: exit 1 after at most 10 seconds.
 - **TLS**: 1.3 only, with Blood's `tls.awslc`; Go also accepts 1.2, which Blood does not offer (a 1.2 handshake was refused [O, with the other backend]). Clients that need 1.2 go through a reverse proxy. A certificate or key that cannot be used stops the start; the server never falls back to plain HTTP. TLS is a later slice, behind a transport seam in the loop.
 
 ## 10. Shutdown (`server_shutdown.go`, `internal/shutdown/shutdown.go`)

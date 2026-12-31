@@ -12,9 +12,26 @@ pub struct Options {
     /// How long an open connection may stay quiet between requests; `0` means `read_ms`.
     pub idle_ms: u64 = 120_000
     pub max_body: u64 = 1_073_741_824
+    /// The largest body that is read for a caller without a valid token. `0` or a value from
+    /// `max_body` up sets no limit of its own. Set it only when authentication is on.
+    pub max_unknown_body: u64 = 0
+    /// `0` means the default. See [[connection_limit]].
     pub max_connections: u64 = 262_144
     /// Time for open requests to end after a stop signal; `0` means 30 seconds.
     pub shutdown_ms: u64 = 30_000
+}
+
+/// The fewest descriptors to leave for files and other connections when DuckDB has a pool of
+/// `pool` connections; `0` is an unlimited pool.
+pub fn reserved_files(pool: u64) -> u64 { std.u64.saturating_add(256, std.u64.saturating_mul(8, if pool == 0 { 64 } else { pool })) }
+
+/// Go Arc's rule for `server.max_connections = 0`: a quarter of the open-file limit stays free,
+/// and at least `reserved_files(pool)`; but connections get a quarter too, however low the limit is.
+/// `open_files` is `0` when the limit is not known.
+pub fn connection_limit(open_files: u64, pool: u64) -> u64 {
+    if open_files == 0 { return 262_144 }
+    let left = std.u64.saturating_sub(open_files, std.num.max(open_files / 4, reserved_files(pool)))
+    std.num.clamp(std.num.max(left, open_files / 4), 1, 262_144)
 }
 
 const LINGER_MS: u64 = 2_000
@@ -84,6 +101,8 @@ linear struct Slot {
     due: bool
     /// The client has closed its sending side.
     ended: bool
+    /// The largest body of the request that is being read.
+    max_body: u64
 }
 
 /// The state of the whole loop during one turn.
@@ -100,7 +119,7 @@ struct Turn {
 
 /// Serves `listener` until a stop signal arrives and open requests have ended, then returns.
 /// Every worker starts before the first request, because a task that is forked while others
-/// block may not start for a long time.
+/// block may not start for a long time. When the system refuses the threads for them, this fails.
 ///
 /// A handler that ignores its cancel flag cannot be stopped. When one is still running after
 /// `shutdown_ms`, this ends the process with status 1, because waiting for it might never end.
@@ -124,15 +143,23 @@ pub fn serve(move listener: Listener, signals: std.sys.SignalWatcher, options: O
     defer std.sync.Shared.release_atomic<u64>(move running)
     let shop = Shop { jobs: jobs.sink(), running: running.share(), ready: ready.sink(), waker: waker.share() }
     defer Shop.close(move shop)
+    let begin: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer begin.release()
+    let muster = Muster { home: std.perf.thread_id(), up: std.sync.Atomic.new<u64>(0), refused: std.sync.Atomic.new<bool>(false) }
+    let count = std.num.max(options.workers, 1)
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..std.num.max(options.workers, 1) { tasks.push_linear(fork { work(jobs, ready, running, routes, waker) }) }
+        for _ in 0..count { tasks.push_linear(fork { if report_in(muster, begin) { work(jobs, ready, running, routes, waker) } }) }
         defer {
             jobs.close()
             Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok<()>(move t) }
         }
+        let complete = all_up(muster, count)
+        begin.close()
+        if !complete { fail std.sys.IoError { path: "worker threads", kind: .Other { code: std.os.EAGAIN } } }
         let o = options
         if o.idle_ms == 0 { o.idle_ms = o.read_ms }
+        if o.max_connections == 0 { o.max_connections = 262_144 }
         run_loop(mut lfd, signals, mut poll, shop, ready, routes, o) catch { std.sys.IoError { path, kind } => {
             // Leaving this scope waits for the handlers, and one of them may never end.
             if shop.busy() > 0 {

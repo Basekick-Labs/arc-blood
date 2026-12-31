@@ -2,14 +2,14 @@ namespace server
 
 fn after(now: u64, ms: u64) -> u64 { if ms == 0 { NEVER } else { std.u64.saturating_add(now, ms) } }
 
-fn http_config(o: Options) -> http.Config {
+fn http_config(o: Options, max_body: u64) -> http.Config {
     // The loop keeps its own deadlines, so the ones in here are never reached.
-    http.Config { max_body: o.max_body, max_head: MAX_HEAD, max_headers: MAX_HEAD, idle_ms: 1_000_000_000_000 }
+    http.Config { max_body, max_head: MAX_HEAD, max_headers: MAX_HEAD, idle_ms: 1_000_000_000_000 }
 }
 
 fn new_slot(fd: i32, gen: u32, now: u64, o: Options) -> Slot {
     Slot {
-        fd, gen, stage: .Head, conn: http.Conn.open(http_config(o), now), req: .None, known: false, body: std.bytes.Bytes.new(), head: .None,
+        fd, gen, stage: .Head, conn: http.Conn.open(http_config(o, o.max_body), now), max_body: o.max_body, req: .None, known: false, body: std.bytes.Bytes.new(), head: .None,
         head_end: 0, keep: true, http10: false, head_only: false, unread: false, watch: false, held: std.sys.Interest.empty(),
         tx: std.bytes.Bytes.new(), sent: 0, next: std.bytes.Bytes.new(), opened_ms: now, answered: false, quiet: true, until_ms: after(now, o.read_ms), write_until_ms: NEVER,
         auth_from_ms: 0, pending: .None, due: false, ended: false,
@@ -108,7 +108,7 @@ fn drive(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: Options) 
             .Working => if !collect(mut s, t, o) { return true }
             // After the end of input, what has arrived is still served, but nothing can follow it.
             .Head => if !read_head(mut s, id, shop, routes, t, o) { return !s.ended }
-            .Body => match s.conn.take_body_chunk(http_config(o), mut s.body, t.now) {
+            .Body => match s.conn.take_body_chunk(http_config(o, s.max_body), mut s.body, t.now) {
                 .NeedMore => return !s.ended
                 .Data { complete, .. } => if complete { dispatch(mut s, id, shop, routes, t, o) }
                 .Complete => dispatch(mut s, id, shop, routes, t, o)
@@ -139,13 +139,29 @@ priv fn collect(mut s: Slot, t: Turn, o: Options) -> bool {
     match move done {
         .Known { req } => {
             s.known = true
+            let unknown = req.caller is .Anonymous
             put_request(mut s, move req)
+            if unknown { let _ = unknown_caller(mut s, t, o) }
         }
         .Answer { response } => {
             if s.stage is .Auth { s.unread = true }
             queue(mut s, response, t, o, false)
         }
     }
+    true
+}
+
+/// Holds the body of a request without a valid token to its own limit. False when it is refused.
+priv fn unknown_caller(mut s: Slot, t: Turn, o: Options) -> bool {
+    let limit = o.max_unknown_body
+    if limit == 0 || limit >= o.max_body { return true }
+    if s.head is .Some(head) && !head.chunked && head.content_length > limit {
+        if std.mem.take(mut s.req) is .Some(req) { req.release() }
+        s.unread = true
+        queue(mut s, no_token(), t, o, false)
+        return false
+    }
+    s.max_body = limit
     true
 }
 
@@ -184,9 +200,13 @@ priv fn read_head(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: 
                 refuse(mut s, 400, t, o)
                 return true
             }
-            let waiting = head.chunked || head.content_length > s.conn.rx.len() - from - end
+            let long = o.max_unknown_body > 0 && head.content_length > o.max_unknown_body
+            let waiting = head.chunked || long || head.content_length > s.conn.rx.len() - from - end
+            s.max_body = o.max_body
+            // Nobody checks the token of an inline route, so its caller counts as unknown.
+            if public && !unknown_caller(mut s, t, o) { return true }
             if public || !waiting { start_body(mut s, id, shop, t, o) } else {
-                // The token is checked before any of a body that is still on its way.
+                // The token is checked before a body that is still on its way or over the limit without one.
                 s.stage = .Auth
                 s.auth_from_ms = t.now
                 hand_out(mut s, id, shop, t, true)
@@ -203,7 +223,7 @@ priv fn start_body(mut s: Slot, id: u64, shop: Shop, t: Turn, o: Options) {
     let nothing_yet = s.conn.rx.len() - s.conn.at == s.head_end
     s.body = std.bytes.Bytes.new()
     s.stage = .Body
-    match s.conn.begin_body_stream(http_config(o), head, s.head_end, t.now) {
+    match s.conn.begin_body_stream(http_config(o, s.max_body), head, s.head_end, t.now) {
         .Refused { status } => refuse(mut s, status, t, o)
         .Complete => {}
         .Streaming { .. } => if head.expect_continue && nothing_yet {
