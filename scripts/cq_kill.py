@@ -120,7 +120,7 @@ try:
         if rnd.random() < .4 and not ON_S3: cycle()
         while kills < KILLS:
             answer = []
-            t = threading.Thread(target=lambda: answer.append(run(n)))
+            t = threading.Thread(target=lambda: answer.append((*run(n), time.time() - began)))
             began = time.time(); t.start()
             time.sleep(rnd.random() * took * 1.1)
             # Queries go on while the run publishes.
@@ -128,6 +128,8 @@ try:
             assert seen in (None, list(range(n)), list(range(n + 1))), seen
             kill(); t.join(); kills += 1
             stats['killed_in_a_run'] += answer[0][0] == 0
+            # The kills follow the speed of the machine.
+            if answer[0][0] == 200: took = max(.004, min(.5, answer[0][-1]))
             stats['left_at_the_kill'] += left() > 0
             got = start(queries=kills % 2 == 0)
             assert left() == 0, ('the start has left unpublished output', open_uploads() if ON_S3 else '')
@@ -140,7 +142,7 @@ try:
             if rnd.random() < .5: continue
             break
         if n not in windows():
-            began = time.time(); status, body = run(n); took = max(.02, min(.5, time.time() - began)); assert status == 200, (status, body)
+            began = time.time(); status, body = run(n); took = max(.004, min(.5, time.time() - began)); assert status == 200, (status, body)
         assert windows() == list(range(n + 1))
         # The window is over: the same run again does nothing.
         status, body = run(n); assert status == 400, (status, body)
