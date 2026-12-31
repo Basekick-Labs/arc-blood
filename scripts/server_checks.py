@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""Checks pkg/server over real sockets: routing, refusals, time limits, fairness, shutdown.
+
+    blood build server_probe.main -o target/server_probe
+    python3 scripts/server_checks.py target/server_probe [part ...]
+
+The parts run at the same time, each with its own server. Latency limits are wide, so that a busy
+machine passes; they catch a loop that waits for a client or a worker.
+"""
+import os
+import resource
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+HOST = b" HTTP/1.1\r\nHost: x\r\n"
+HEALTH = b"GET /health" + HOST + b"\r\n"
+failures = 0
+
+
+def ok(name, good, info=""):
+    global failures
+    failures += not good
+    print(("ok    " if good else "FAIL  ") + name + ("" if good else f"  {info}"), flush=True)
+
+
+class Server:
+    def __init__(self, host="127.0.0.1", workers=8, read=3000, write=3000, idle=5000, stop=10000, body=1 << 30, connections=10000):
+        args = [host, workers, read, write, idle, stop, body, connections]
+        self.process = subprocess.Popen([BINARY, *map(str, args)], stderr=subprocess.PIPE, text=True)
+        self.port = int(self.process.stderr.readline().split()[1])
+        self.lines = []
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for line in self.process.stderr:
+            self.lines.append(line.strip())
+
+    def saw(self, text, seconds=5):
+        end = time.time() + seconds
+        while time.time() < end:
+            if any(text in line for line in self.lines):
+                return True
+            time.sleep(0.01)
+        return False
+
+    def ask(self, path, **more):
+        c = Client(self.port)
+        try:
+            return c.ask(path, **more)
+        finally:
+            c.close()
+
+    def latency(self, count):
+        """The median and the longest time of `count` requests to /health, in seconds."""
+        times = []
+        for _ in range(count):
+            start = time.time()
+            self.ask("/health")
+            times.append(time.time() - start)
+        times.sort()
+        return times[count // 2], times[-1]
+
+    def memory_mb(self):
+        return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(self.process.pid)])) >> 10
+
+    def cpu_seconds(self):
+        text = subprocess.check_output(["ps", "-o", "time=", "-p", str(self.process.pid)], text=True).strip()
+        total = 0.0
+        for part in text.replace("-", ":").split(":"):
+            total = total * 60 + float(part)
+        return total
+
+    def stop(self, name, want=0, sig=signal.SIGTERM):
+        self.process.send_signal(sig)
+        try:
+            code = self.process.wait(25)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            code = "none, it hung"
+        ok(f"{name}: exit code {want}", code == want, code)
+
+
+class Client:
+    def __init__(self, port, host="127.0.0.1", seconds=15):
+        self.socket = socket.create_connection((host, port), 5)
+        self.socket.settimeout(seconds)
+        self.file = self.socket.makefile("rb")
+
+    def send(self, data):
+        self.socket.sendall(data)
+
+    def request(self, path, method="GET", body=None, extra="", version="1.1"):
+        length = "" if body is None else f"Content-Length: {len(body)}\r\n"
+        self.send(f"{method} {path} HTTP/{version}\r\nHost: x\r\n{length}{extra}\r\n".encode() + (body or b""))
+
+    def answer(self, head_only=False):
+        """Status, headers and body of the next answer; status 0 when the connection ended."""
+        line = self.file.readline().split()
+        if not line:
+            return 0, {}, b""
+        headers = {}
+        while (text := self.file.readline().decode().strip()):
+            key, value = text.split(": ", 1)
+            headers[key] = value
+        length = 0 if head_only else int(headers.get("Content-Length", 0))
+        return int(line[1]), headers, self.file.read(length)
+
+    def ask(self, path, head_only=False, **more):
+        self.request(path, **more)
+        return self.answer(head_only)
+
+    def rest(self):
+        """Everything until the connection ends, and how it ended."""
+        data = b""
+        try:
+            while (part := self.socket.recv(1 << 20)):
+                data += part
+            return data, "closed"
+        except OSError as e:
+            return data, type(e).__name__
+
+    def closed(self):
+        return self.rest() == (b"", "closed")
+
+    def close(self):
+        self.file.close()
+        self.socket.close()
+
+
+def together(*jobs):
+    threads = [threading.Thread(target=job) for job in jobs]
+    for t in threads:
+        t.start()
+    return threads
+
+
+def join(threads):
+    for t in threads:
+        t.join()
+
+
+def requests():
+    s = Server(host="")
+    c = Client(s.port)
+    ok("an inline route", c.ask("/health")[::2] == (200, b'{"status":"ok"}'))
+    ok("a body comes back", c.ask("/echo", method="POST", body=b"abc")[2] == b"abc")
+    status, headers, _ = c.ask("/health", method="HEAD", head_only=True)
+    ok("HEAD has the length and no body", (status, headers["Content-Length"]) == (200, "15") and c.ask("/wait/1")[2] == b"waited")
+    ok("404 names method and path", c.ask("/nope?x=1")[2] == b'{"error":"Cannot GET /nope"}')
+    ok("405 names the methods", c.ask("/health", method="POST", body=b"")[1].get("Allow") == "GET, HEAD")
+    _, headers, body = c.ask("/headers")
+    ok("a header with a line break is dropped", "X-Ok" in headers and not {"X-Bad", "X-Injected"} & set(headers) and body == b"x", headers)
+    status, headers, _ = c.ask("/none")
+    ok("204 has no length", status == 204 and "Content-Length" not in headers)
+    c.send(b"POST /echo" + HOST + b"Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n")
+    time.sleep(0.1)
+    c.send(b"2\r\nde\r\n0\r\n\r\n")
+    ok("a chunked body", c.answer()[2] == b"abcde")
+    c.request("/wait/200")
+    c.request("/echo", method="POST", body=b"two")
+    c.request("/health")
+    ok("answers keep the order of the requests", [c.answer()[2][:3] for _ in range(3)] == [b"wai", b"two", b'{"s'])
+    c.close()
+    c = Client(s.port)
+    c.request("/health", version="1.0")
+    ok("HTTP/1.0 closes", c.answer()[0] == 200 and c.closed())
+    c = Client(s.port)
+    c.send(b"POST /echo" + HOST + b"Content-Length: 5\r\nExpect: 100-continue\r\n\r\n")
+    first = c.file.readline() + c.file.readline()
+    c.send(b"hello")
+    ok("100 Continue", first == b"HTTP/1.1 100 Continue\r\n\r\n" and c.answer()[2] == b"hello", first)
+    big = os.urandom(1 << 20) * 40
+    ok("a body of 40 MB", s.ask("/echo", method="POST", body=big)[2] == big)
+    s.stop("requests")
+
+
+def refusals():
+    s = Server(body=1000)
+    post = b"POST /echo" + HOST
+    for name, raw, want in (
+        ("no request line", b"GARBAGE\r\n\r\n", 400),
+        ("no Host", b"GET /health HTTP/1.1\r\n\r\n", 400),
+        ("an unknown version", b"GET / HTTP/3.0\r\nHost: x\r\n\r\n", 400),
+        ("a head over 4096 bytes", b"GET /" + HOST + b"A: " + b"a" * 5000 + b"\r\n\r\n", 431),
+        ("a body over the limit", post + b"Content-Length: 1001\r\n\r\n", 413),
+        ("a chunk over the limit", post + b"Transfer-Encoding: chunked\r\n\r\n3e9\r\n" + b"a" * 1001 + b"\r\n0\r\n\r\n", 413),
+        ("a bad chunk size", post + b"Transfer-Encoding: chunked\r\n\r\nzz\r\n", 400),
+        ("Content-Length with Transfer-Encoding", post + b"Content-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 400),
+        ("two different lengths", post + b"Content-Length: 3\r\nContent-Length: 4\r\n\r\nabcd", 400),
+        ("the same length twice", post + b"Content-Length: 3\r\nContent-Length: 3\r\n\r\nabc", 400),
+    ):
+        c = Client(s.port)
+        c.send(raw)
+        status = c.answer()[0]
+        ok(f"{name}: {want}, then closed", status == want and c.closed(), status)
+        c.close()
+    ok("a body of exactly the limit", len(s.ask("/echo", method="POST", body=b"a" * 1000)[2]) == 1000)
+    s.stop("refusals")
+
+    s = Server()
+    c = Client(s.port)
+    c.send(post + b"X-Api-Key: bad\r\nContent-Length: 500000000\r\nExpect: 100-continue\r\n\r\n")
+    ok("a bad token is refused before the body", c.answer()[0] == 401 and c.closed())
+    bad = []
+    for _ in range(10):
+        c = Client(s.port)
+        try:
+            c.send(post + b"X-Api-Key: bad\r\nContent-Length: 3000000\r\n\r\n")
+            for _ in range(12):
+                c.send(b"x" * 100000)
+                time.sleep(0.002)
+        except OSError as e:
+            bad.append(type(e).__name__)
+            continue
+        data, end = c.rest()
+        if b" 401 " not in data[:20] or end != "closed":
+            bad.append((data[:20], end))
+    ok("a refusal does not reset a client that is still sending", not bad, bad)
+    s.stop("early refusals")
+
+
+def times():
+    s = Server(read=2000, write=2000, idle=3000)
+    took = {}
+
+    def until_closed(name, first, answers=0):
+        c = Client(s.port)
+        c.send(first)
+        for _ in range(answers):
+            c.answer()
+        start = time.time()
+        data, _ = c.rest()
+        took[name] = (time.time() - start, data[:12])
+
+    def drip():
+        c = Client(s.port)
+        start = time.time()
+        try:
+            c.send(b"GET /health HTTP/1.1\r\n")
+            for i in range(20):
+                c.send(b"X-%d: a\r\n" % i)
+                time.sleep(0.3)
+        except OSError:
+            pass
+        took["drip"] = (time.time() - start, b"")
+
+    slow = Client(s.port, seconds=3)
+    slow.request("/big/64")
+    waiting = together(
+        lambda: until_closed("nothing", b""), lambda: until_closed("half a head", b"GET /he"),
+        lambda: until_closed("half a body", b"POST /echo" + HOST + b"Content-Length: 100\r\n\r\nabc"),
+        lambda: until_closed("idle", HEALTH, 1), drip)
+    time.sleep(0.3)
+    ok("stalled clients do not delay others", s.latency(100)[1] < 0.5)
+    join(waiting)
+    for name in ("nothing", "half a head", "half a body"):
+        seconds, data = took[name]
+        ok(f"{name}: 408 after the read time", 1.8 < seconds < 3.5 and data == b"HTTP/1.1 408", took[name])
+    ok("a quiet connection is closed without a word after the idle time", 2.8 < took["idle"][0] < 4.5 and not took["idle"][1], took["idle"])
+    ok("bytes that drip in do not extend the read time", took["drip"][0] < 5.5, took["drip"])
+    received = len(slow.rest()[0])
+    ok("a client that stops reading is cut off", received < 64 << 20, received)
+    s.stop("times")
+
+
+def workers():
+    s = Server(workers=8)
+    start, done = time.time(), []
+    waiting = together(*[lambda: (s.ask("/wait/1500"), done.append(time.time() - start))] * 17)
+    time.sleep(0.3)
+    slowest = s.latency(200)[1]
+    ok("/health answers while every worker is busy", slowest < 0.5, slowest)
+    join(waiting)
+    ok("17 requests on 8 workers take three rounds", len(done) == 17 and 4.4 < max(done) < 6.5, max(done))
+    wrong = []
+
+    def many():
+        c = Client(s.port)
+        for i in range(200):
+            body = b"%d" % i * 10
+            if c.ask("/echo", method="POST", body=body)[2] != body:
+                wrong.append(i)
+
+    join(together(*[many] * 30))
+    ok("6000 bodies on 30 connections", not wrong, wrong[:5])
+    s.stop("workers")
+
+
+def fairness():
+    s = Server()
+    until = time.time() + 2.5
+
+    def flood(request):
+        c = Client(s.port)
+
+        def read():
+            try:
+                while c.socket.recv(1 << 20):
+                    pass
+            except OSError:
+                pass
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        while time.time() < until:
+            c.send(request * 4000)
+        c.close()
+
+    flooding = together(*[lambda: flood(HEALTH)] * 2, *[lambda: flood(HEALTH.replace(b"/health", b"/none"))] * 2)
+    time.sleep(0.3)
+    middle = s.latency(100)[0]
+    memory = s.memory_mb()
+    join(flooding)
+    ok("clients that pipeline without pause do not delay others", middle < 0.15, middle)
+    ok("their requests do not pile up in memory", memory < 150, memory)
+
+    lost = []
+    for request in (HEALTH, HEALTH.replace(b"/health", b"/none")):
+        for count in (10, 24, 60, 400, 2000):
+            c = Client(s.port)
+            sender = together(lambda: (c.send(request * count), c.socket.shutdown(socket.SHUT_WR)))
+            answers = c.rest()[0].count(b"HTTP/1.1 20")
+            join(sender)
+            # Go Arc cancels the request that runs when the client closes its side; it is still answered.
+            if answers != count:
+                lost.append((request[:11], count, answers))
+    ok("requests sent before the client closed its side are all answered", not lost, lost)
+    lost = 0
+    for _ in range(40):
+        c = Client(s.port)
+        c.send(b"GET /big/3" + HOST + b"\r\nPOST /echo" + HOST + b"Content-Length: 5\r\n\r\nwrite")
+        c.socket.shutdown(socket.SHUT_WR)
+        data, _ = c.rest()
+        lost += not data.endswith(b"\r\n\r\nwrite")
+    ok("the same behind a large answer", lost == 0, lost)
+    c = Client(s.port)
+    c.send(b"GET /health" + HOST + b"Connection: close\r\n\r\n" + HEALTH * 3000)
+    data, end = c.rest()
+    ok("requests after Connection: close do not reset the answer", data.count(b" 200 OK") == 1 and end == "closed", (data[:20], end))
+    s.stop("fairness")
+
+
+def shutdown():
+    s = Server(stop=6000)
+    idle, fresh, running, endless = (Client(s.port) for _ in range(4))
+    idle.ask("/health")
+    running.request("/wait/1000")
+    endless.request("/cancel")
+    time.sleep(0.3)
+    s.process.send_signal(signal.SIGTERM)
+    time.sleep(0.3)
+    try:
+        Client(s.port)
+        ok("no new connections while stopping", False)
+    except OSError:
+        ok("no new connections while stopping", True)
+    ok("an idle connection is closed at once", idle.closed())
+    ok("a new request on an open connection sees that the server stops", fresh.ask("/health")[0] == 503)
+    status, headers, body = running.answer()
+    ok("a running request ends normally", (status, body, headers.get("Connection")) == (200, b"waited", "close"))
+    ok("then the others are cancelled", endless.answer()[0] == 499 and s.saw("cancelled: stopping"))
+    s.stop("shutdown")
+
+    # The cancel comes after 2.4 s and the cut-off after 3.2 s.
+    s = Server(stop=4000, read=9000)
+    holding, late = Client(s.port), Client(s.port)
+    holding.request("/wait/3600")
+    late.send(HEALTH.replace(b"/health", b"/cancel")[:-2])
+    time.sleep(0.2)
+    s.process.send_signal(signal.SIGTERM)
+    time.sleep(2.7)
+    late.send(b"\r\n")
+    ok("a request that comes after the cancel gets 503", late.answer()[0] == 503)
+    s.stop("late request")
+
+    s = Server(stop=2000)
+    Client(s.port).request("/wait/60000")
+    time.sleep(0.2)
+    s.stop("a handler that never ends", 1)
+
+    s = Server()
+    c = Client(s.port)
+    c.request("/cancel")
+    time.sleep(0.2)
+    c.close()
+    ok("a closed connection cancels its request", s.saw("cancelled: client gone"))
+    s.stop("SIGINT", sig=signal.SIGINT)
+
+
+def limits():
+    s = Server(connections=3)
+    clients = [Client(s.port) for _ in range(3)]
+    time.sleep(0.1)
+    ok("one connection too many gets 503", Client(s.port).answer()[0] == 503)
+    clients[0].close()
+    time.sleep(0.2)
+    ok("then there is room again", s.ask("/health")[0] == 200)
+    s.stop("limits")
+
+    # The child gets the low limit, not this process.
+    before = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (60, before[1]))
+    try:
+        s = Server()
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, before)
+    clients = [Client(s.port) for _ in range(70)]
+    time.sleep(0.5)
+    used = s.cpu_seconds()
+    time.sleep(2)
+    used = s.cpu_seconds() - used
+    ok("without free descriptors the loop stays quiet", used < 0.5, used)
+    for c in clients:
+        c.close()
+    time.sleep(0.5)
+    ok("and recovers", s.ask("/health")[0] == 200)
+    s.stop("descriptors")
+
+
+def addresses():
+    for host, wanted in (("", "46"), ("::", "46"), ("[::1]", "6"), ("127.0.0.1", "4"), ("0.0.0.0", "4"), ("localhost", "4")):
+        s = Server(host=host)
+        got = ""
+        for name, address in (("4", "127.0.0.1"), ("6", "::1")):
+            try:
+                Client(s.port, address).close()
+                got += name
+            except OSError:
+                pass
+        if not HAS_IPV6:
+            wanted = wanted.replace("6", "")
+        ok(f"listens on {host or 'every address'}", got == wanted, got)
+        s.process.terminate()
+        s.process.wait(10)
+
+
+def has_ipv6():
+    try:
+        with socket.socket(socket.AF_INET6) as s:
+            s.bind(("::1", 0))
+        return True
+    except OSError:
+        return False
+
+
+PARTS = [requests, refusals, times, workers, fairness, shutdown, limits]
+BINARY = os.path.abspath(sys.argv[1])
+HAS_IPV6 = has_ipv6()
+
+
+def guarded(part):
+    try:
+        part()
+    except Exception as e:
+        ok(part.__name__, False, repr(e))
+
+
+if __name__ == "__main__":
+    chosen = [p for p in PARTS + [addresses] if not sys.argv[2:] or p.__name__ in sys.argv[2:]]
+    # `limits` lowers a limit of this process for a moment, so it starts alone.
+    if limits in chosen:
+        guarded(limits)
+        chosen.remove(limits)
+    join(together(*[lambda p=p: guarded(p) for p in chosen]))
+    print(f"{failures} failed")
+    sys.exit(failures != 0)
