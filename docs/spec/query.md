@@ -330,7 +330,7 @@ Limit: DuckDB does not react to an interrupt while it plans, so a statement with
 | Key | Default |
 |---|---|
 | database.max_connections | 2 × CPUs, clamped to 4..64 |
-| database.memory_limit / thread_count | "" / 0 (DuckDB decides) |
+| database.memory_limit / thread_count | "" / 0 (DuckDB decides). In the port queries get less than a limit that is set: a quarter, at most 512 MB, is for Parquet imports ([arc_import.md](arc_import.md), section 4) |
 | database.temp_directory / extensions | `./.tmp` / [] |
 | database.preserve_insertion_order | false |
 | database.external_file_cache | `auto` (off when storage is local only) |
