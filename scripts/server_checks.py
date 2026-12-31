@@ -411,7 +411,7 @@ def streams():
     slowest, memory = s.latency(20)[1], s.memory_mb()
     ok("clients that stop reading hold up nobody and no memory", slowest < 0.5 and memory < 100, (slowest, memory))
     c = Client(s.port)
-    ok("after the write time their workers are free again", c.ask("/none")[0] == 204 and sum("stream lost" in x for x in s.lines) > 0)
+    ok("after the write time their workers are free again", c.ask("/none")[0] == 204 and s.saw("stream lost"))
 
     until = time.time() + 2
 
