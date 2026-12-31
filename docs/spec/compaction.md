@@ -237,6 +237,9 @@ Recovery runs at the start of every cycle, for all tiers, limited to the cycle's
 
 - Files named by a manifest are never candidates.
 - When deletes fail after publishing, the job still reports success and the manifest stays. With 12 undeletable inputs and the output all present, `count(*)` returned the right 13, because queries leave the inputs out (`OpenJobs`). The next cycle finished the job.
+- A parked manifest, or an input whose key can never be valid, needs an operator: its rows may be in the output and in the inputs.
+- In the port, `recover` returns what happened to each manifest and the caller logs it. Go's hooks for edge sync and clusters are not ported yet. They belong between the size check and the deletes, and before the manifest is removed.
+- The port looks at the manifests on every call of `files_in_manifests`. Go keeps the result for 30 seconds.
 - At startup every *directory* under `temp_directory` except `.completion` is removed; plain files, such as the two memos, stay (`C/manager.go:3172`) [R].
 
 ## 8. Cycles, retries, memos

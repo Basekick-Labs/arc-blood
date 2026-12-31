@@ -139,3 +139,48 @@ func TestGoldenNames(t *testing.T) {
 	fmt.Println(CompactionOutputName("a_b", "daily", 12, time.Unix(0, 1798691754382226001)))
 }
 ```
+
+## Manifests
+
+The expected values in `manifest_tests.blood` come from this test in the same package, run with `-run 'TestGoldenManifest$' -v`.
+
+```go
+package compaction
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestGoldenManifest(t *testing.T) {
+	m := Manifest{OutputPath: "db/cpu/2026/11/11/a&b_<1>.parquet", OutputSize: 667, InputFiles: []string{"db/cpu/2026/11/11/05/x.parquet", "db/cpu/2026/11/11/06/é\"\\.parquet"}, Database: "db", Measurement: "cpu", PartitionPath: "db/cpu/2026/11/11", PartitionTime: time.Unix(1794355200, 0).UTC(), Tier: "daily", Status: ManifestStatusPending, CreatedAt: time.Unix(1798691594, 840481000).UTC(), JobID: "j1"}
+	b, _ := json.MarshalIndent(m, "", "  ")
+	fmt.Printf("ENC\n%s\nEND\n", b)
+	for _, body := range []string{
+		``, ` `, `{`, `{}`, `null`, `[]`, `"x"`, `1`, `{} x`, `{}{}`, ` {"job_id":"a"} `,
+		`{"output_path":1}`, `{"output_path":null}`, `{"OUTPUT_PATH":"a"}`, `{"output_path":"a","Output_Path":"b"}`,
+		`{"output_size":1.0}`, `{"output_size":1e3}`, `{"output_size":-5}`, `{"output_size":"5"}`, `{"output_size":9223372036854775807}`, `{"output_size":9223372036854775808}`, `{"output_size":-0}`, `{"output_size":05}`,
+		`{"input_files":null}`, `{"input_files":[]}`, `{"input_files":["a",null]}`, `{"input_files":["a",1]}`, `{"input_files":"a"}`, `{"input_files":{}}`,
+		`{"status":1}`, `{"status":"other"}`, `{"extra":{"a":[1]}}`,
+		`{"created_at":"2026-12-31T04:33:14.840481Z"}`, `{"created_at":"2026-12-31T04:33:14+02:00"}`, `{"created_at":"2026-12-31"}`, `{"created_at":""}`, `{"created_at":null}`, `{"created_at":5}`, `{"created_at":"2026-12-31 04:33:14Z"}`, `{"created_at":"2026-12-31t04:33:14z"}`, `{"partition_time":"x"}`, `{"partition_time":"0001-01-01T00:00:00Z"}`, `{"partition_time":"2026-12-31T04:33:14,5Z"}`,
+		`{"output_path":"\ud800"}`, `{"output_path":"a\u0000b"}`, `{"job_id":"a","job_id":null}`, "{\"job_id\":\"a\tb\"}", "{\"job_id\":\"\xff\"}",
+	} {
+		var g Manifest
+		err := json.Unmarshal([]byte(body), &g)
+		res := "refused"
+		if err == nil {
+			res = fmt.Sprintf("%q %d %q %q", g.OutputPath, g.OutputSize, strings.Join(g.InputFiles, ","), g.JobID)
+		}
+		fmt.Printf("DEC %q => %s\n", body, res)
+	}
+	mm := &ManifestManager{}
+	for _, id := range []string{"", "j1", strings.Repeat("a", 245), strings.Repeat("a", 246)} {
+		p := mm.GenerateManifestPath("daily", "s/db", "", id)
+		q, err := quarantinePathFor(p)
+		fmt.Printf("KEY %d %s %s %v %q\n", len(id), p, q, err, manifestPathDatabase(p))
+	}
+}
+```
