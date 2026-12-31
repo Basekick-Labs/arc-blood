@@ -70,6 +70,7 @@ cross = [ { sql = "SELECT * FROM d.m" } ]   # run by one engine on the data dire
 | `capture` | `{ tok = "token" }`: keep a member of the JSON answer as `${tok}` |
 | `normalise` | `{ "tokens.*.last_used_at" = "now_any" }`: extra masks for this step. A list of exact values instead of a kind accepts any of them, for the few answers that depend on Go map order |
 | `restart` | `"term"` or `"kill"`, then start again in the same directory |
+| `wait` | seconds to wait before the request, for things a server does shortly after start |
 | `status` | what the author expects. `record` refuses an answer with another status, so a case cannot silently test something else |
 
 Give rows fixed timestamps, and flush before you query: Arc does not query its write buffer.

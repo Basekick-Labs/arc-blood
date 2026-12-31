@@ -17,6 +17,7 @@ import tempfile, threading, time, tomllib, zlib
 from pathlib import Path
 
 from formats import arrow_schema, arrow_stream, compact, mp_encode, mp_spans
+from prom import prometheus, without_arcx
 
 HERE = Path(__file__).resolve().parent
 REFERENCE = "047188b2"
@@ -92,6 +93,11 @@ KINDS = {
     "sql_local": _clock(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d" + _FRAC + re.escape(ZONE_OFFSET)),
     "go_duration": _duration,
     "uptime": _number(1e-6, NOW_SLACK),
+    "int": lambda v, raw, *_: bool(re.fullmatch(r"[1-9]\d*", raw)),         # 0 is never masked
+    "int0": lambda v, raw, *_: bool(re.fullmatch(r"0|[1-9]\d*", raw)),      # for what a runtime may not have
+    "number0": lambda v, raw, *_: bool(_NUM.fullmatch(raw)) and float(raw) >= 0,
+    "number": lambda v, raw, *_: bool(_NUM.fullmatch(raw)) and float(raw) > 0,
+    "text": lambda v, *_: isinstance(v, str) and v != "",
     "ms": lambda v, raw, *_: raw.isdigit() and _number(0, 60000)(v, raw),
     "file_mb": lambda v, raw, _, clock: bool(_NUM.fullmatch(raw)) and float(raw) * 1048576 in clock.sizes,
     "token": _rx(r"[A-Za-z0-9_\-]{43}="),           # 32 random bytes, base64url
@@ -197,6 +203,8 @@ def decode_binary(headers, body, rules, clock, rig=None):
         return None
     if content_type == "application/vnd.apache.arrow.stream":
         return {"arrow": compact(arrow_stream(body))}
+    if content_type and content_type.startswith("text/plain; version=0.0.4"):
+        return {"body": prometheus(body.decode())}
     if content_type != "application/msgpack":
         return None
     value, spans = mp_spans(body)
@@ -518,7 +526,7 @@ def snapshot(root, cli, clock=None):
 # -------------------------------------------------------------------- cases
 
 STEP_KEYS = {"req", "auth", "headers", "body", "json", "msgpack", "hex", "gzip", "as", "status", "capture",
-             "normalise", "sql", "db", "lp", "flush", "restart", "note"}
+             "normalise", "sql", "db", "lp", "flush", "restart", "note", "wait"}
 CASE_KEYS = {"id", "status", "about", "env", "disk", "step", "cross", "db"}
 
 
@@ -609,6 +617,7 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
             engine.start()
             out.append({"restart": step["restart"], "error": err})
             continue
+        time.sleep(step.get("wait", 0))
         method, path, headers, body = build_request(step)
         rec = {"request": {"method": method, "path": path, "headers": headers, **text_or_b64("body", body)}}
         out.append(rec)
@@ -633,6 +642,8 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
         body_rec = body_rec or text_or_b64("body", r.body)
         if "body" in body_rec:
             text = body_rec["body"].replace(str(rig), "${rig}")
+            if re.match(r"/(api/v1/)?metrics\b", path):
+                text = without_arcx(text)
             for name, path_ in step.get("capture", {}).items():
                 try:
                     v = json.loads(text)

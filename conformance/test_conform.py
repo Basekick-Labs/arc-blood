@@ -9,6 +9,7 @@ from pathlib import Path
 
 import conform as c
 import formats as f
+import prom
 
 GOLDEN = sorted((Path(__file__).parent / "golden").glob("*/*.json"))
 
@@ -269,6 +270,24 @@ class Msgpack(unittest.TestCase):
         wide = decode(now() + "Z", one=b"\xcc\x01")     # the same number in more bytes
         self.assertEqual(wide["msgpack"], want["msgpack"])
         self.assertNotEqual(wide["wire"], want["wire"])
+
+
+class Metrics(unittest.TestCase):
+    HIST = 'h_bucket{le="1"} %s\nh_bucket{le="+Inf"} %s\nh_sum 0.500000\nh_count %s\n'
+
+    def test_prometheus(self):
+        self.assertEqual(prom.prometheus('# HELP a b\n\na{x="y z"} 3\narc_uptime_seconds 1.250000\narc_goroutines 0\narc_arcx_x 1\n'),
+                         '# HELP a b\n\na{x="y z"} 3\narc_uptime_seconds <6 decimals>\narc_goroutines <int0>\n')
+        self.assertIn('h_bucket{le="1"} <count>\nh_bucket{le="+Inf"} 2\n', prom.prometheus(self.HIST % (1, 2, 2)))
+        self.assertIn('h_bucket{le="1"} 0\n', prom.prometheus(self.HIST % (0, 0, 0)))
+        for bad in ("a 1", "a  1\n", "a b c\n", "arc_uptime_seconds 1.25\n", self.HIST % (3, 2, 2), self.HIST % (1, 1, 2)):
+            with self.assertRaises(ValueError, msg=bad):
+                prom.prometheus(bad)
+
+    def test_without_arcx(self):
+        for text, want in (('{"a":1,"arcx_p":{"b":[1,{"c":2}]},"z":2}', '{"a":1,"z":2}'), ('{"arcx":1}', "{}"),
+                           ('{"a":{"arcx":{},"d":1}}', '{"a":{"d":1}}'), ('{"a":1,"arcx_q":2}', '{"a":1}')):
+            self.assertEqual(prom.without_arcx(text), want)
 
 
 class Arrow(unittest.TestCase):
