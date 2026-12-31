@@ -91,7 +91,7 @@ JSON is RFC 3339 with the stored offset: `...Z` for created_at and expires_at, `
 - `token_prefix` = first 16 hex characters of sha256(token) (859). Cache key = full hex sha256(token) (850).
   Fingerprint = hex sha256(stored hash) (97).
 - Legacy (`auth_hash_legacy.go:22`): a hash starting `$2` is bcrypt; anything else is compared as hex sha256(token).
-  Rows with `token_prefix='__legacy__'` are checked on every uncached lookup, one at a time.
+  Rows with `token_prefix='__legacy__'` are checked on every uncached lookup, bcrypt and SHA-256 one at a time.
   The FIPS build accepts no legacy hash.
 
 ## 5. VerifyToken (`auth.go:1026-1253`)
@@ -303,7 +303,7 @@ Standalone code keeps `raft_materialised = 0` and never writes `cluster_auth_rec
 
 Differences to handle:
 1. **bcrypt is missing** from the first-party packages (`blood pkg search bcrypt` and `blowfish` are empty). Only installs with tokens from
-   before PBKDF2 are affected. Decision: slice 7 writes verification in Blood (never new bcrypt hashes). Until then such tokens are refused, with a Warn at start.
+   before PBKDF2 are affected. `bcrypt.blood` checks them (never new bcrypt hashes).
 2. A duplicate column is `Error.Sql { at }`, the same as a syntax error. Check `PRAGMA table_info` (works [ran]) before each ALTER; do not swallow the error.
 3. `CURRENT_TIMESTAMP` is frozen unless `db.set_clock_wall_ns` is called before each statement. `sql.sqlite` does this itself (per its README).
 4. `foreign_keys` is off by default; set it on every open. Pre-create the file 0600, since bsqlite makes it 0644.
@@ -317,7 +317,7 @@ Differences to handle:
    that has one, because another process can add rows later. So that this also reaches a cached token, no token stays cached for more than 30 s,
    whatever `auth.cache_ttl` says; Go caches team memberships for 30 s. Without enforcement, those tokens would
    be judged on coarse permissions that Go ignores, which could grant access Go denies.
-2. **Temporary, until slice 7:** bcrypt tokens are refused, with a Warn at start. They are found by the `$2` hash, since they can have a real prefix.
+2. A bcrypt hash with a cost above 16 is refused. Go Arc stored them with cost 10; Go accepts up to 31, which takes days to check.
 3. **Routes are denied by default.** A route cannot be added without an access class. In Go the token check is global, but each route
    adds its own permission check.
 4. **Temporary, until slice 6:** the server refuses to start while `auth.platform_token` is set. Otherwise a rotated platform token would stay valid.
@@ -340,9 +340,17 @@ Differences to handle:
 16. A change of a token clears the cache even when SQLite reports an error, because the change may be stored all the same. Go clears it only
    after a success.
 17. A 500 of the token routes names the error in the words of the Blood SQLite package: `Error.Busy` for `database is locked`.
-18. Stored text that is not UTF-8 comes back with the character U+FFFD. Go writes it as the escape `\ufffd`.
+18. Stored text that is not UTF-8 comes back with the character U+FFFD. Go writes it as the escape `\ufffd`. A bcrypt hash with such text fits no token.
 19. An `auth.cache_ttl` above 9,223,372,036 seconds is taken as it is. In Go the number wraps around.
 20. XML and multipart bodies, and a few repeated JSON keys, are refused: see `gocompat.md`.
+21. **Checks of `__legacy__` rows are limited.** Every unknown token is compared with each of those rows, at some tens of milliseconds for a row
+   with bcrypt or PBKDF2. Go checks bcrypt and SHA-256 rows one after the other, without a limit on how many requests wait, and PBKDF2 rows
+   all at once. Here only `TokensConfig.slow_checks` requests check such rows at a time, and three times as many wait, for up to 2 s.
+   The next one gets 503 with `Retry-After: 1`. A token that was valid at its last such check is not counted, so this can refuse a valid token
+   from before `token_prefix` only before its first check after a start, when many requests with it or with unknown tokens arrive at once.
+   Rotating such a token gives it a prefix, and the start warns while there are any.
+   Rows with the token's own prefix, and SHA-256 rows, are checked first and have no limit. So when one token fits two rows, the order in
+   the table no longer decides.
 
 A token with empty or NULL permissions never falls back to `read,write`. Its access comes from memberships alone, so it has none until slice 8.
 
@@ -372,7 +380,8 @@ queued `last_used_at` times, then close the database.
 4. (done) **Middleware, coarse doors, `/auth/verify`, first token**: a server requires a token.
 5. (done) **Token CRUD and cache routes**: all of section 7.
 6. **Platform token.** Recovery, the skipped-bootstrap logs and the banner are done.
-7. **bcrypt legacy**: verification only, and only one expensive check of a `__legacy__` row at a time (PBKDF2 rows with that prefix too), for `$2a$`, `$2b$` and `$2y$`, with the 72-byte rule; vectors from the literature and from Go.
+7. (done) **bcrypt legacy**: verification only, as loose as Go's (`bcrypt.blood` lists what it does not look at). Expensive checks of
+   `__legacy__` rows are limited, see difference 21.
 8. **RBAC enforcement**: manager, caches, resource doors, membership GET and DELETE. See deliberate difference 1.
 9. **RBAC management** behind the license gate, membership POST.
 10. Cluster seams, with the cluster unit.
