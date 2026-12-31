@@ -156,10 +156,10 @@ More texts [O]: `SQL query exceeds maximum length (10000 characters; query.max_s
 
 Skipped if the SQL contains `read_parquet`, or has neither `from` nor `join`. Steps [R]:
 
-1. `regexp_replace`/`regexp_extract` URL-domain patterns → `CASE … split_part` (regex_rewriter.go).
+1. Regular expressions: the port passes them on unchanged.
 2. `time_bucket` and `date_trunc` → integer arithmetic (550, 656). `INTERVAL '1 hour'` becomes [O]
    `make_timestamptz(946857600000000 + ((epoch_us(time) - 946857600000000) // 3600000000 - CASE WHEN (epoch_us(time) - 946857600000000) % 3600000000 < 0 THEN 1 ELSE 0 END) * 3600000000)`. Months are left alone, as are columns containing `(`.
-3. Move `col <> ''` ahead of `LIKE` (like_optimizer.go).
+3. The port passes the WHERE clause on unchanged.
 4. Mask literals, then mask `FROM` inside `extract/substring/trim/overlay` and `IS [NOT] DISTINCT FROM`; strip comments.
 5. Collect CTE names and aliases (458; table_alias.go).
 6. Replace table refs in this order: comma joins, `FROM db.t`, `JOIN db.t`, `FROM t`, `JOIN t` (regexes at 84-104, verbatim). Skip CTE names, function calls,
@@ -235,8 +235,11 @@ Disconnect (query.go:1243, query_disconnect.go:18) [R]: every 250 ms, a non-bloc
 
 ### 8.1 `pkg/query`: what is there and what differs
 
-`query.routes` and `query.handle(engine, mut req)` answer `POST /api/v1/query` for SQL without tables. `query.open_database(settings)` applies every setting and then the lockdown.
-Not yet: stored tables (a name goes to DuckDB's own catalog), the `time_bucket` and `date_trunc` rewrites, SHOW (501), profile, freshness, compression, metrics, slow-query log, governance's row cap, and the hooks of section 10.
+`query.routes` and `query.handle(engine, mut req)` answer `POST /api/v1/query`. `query.open_database(settings)` applies every setting and then the lockdown.
+`arc_sql.plan` finds the stored tables of a statement (section 5, steps 2 to 7), and `pkg/storage` gives the pattern of each.
+Not yet: the schema anchor, partition pruning, the exclusion of files during a compaction, the transform cache, cold storage, SHOW (501), profile, freshness, compression, metrics, slow-query log, governance's row cap, and the hooks of section 10.
+
+A measurement without files is a 200 with no columns and no rows. A stored file that vanished while the query ran is a 503 with `Retry-After: 1`.
 
 Until the server can stream, the answer is built in memory. One of more than 256 MiB is a 501. The time limit and a cancelled request also end the writing: the rows so far, with `truncated:true` and `stream cancelled at row N: ...`.
 
@@ -247,6 +250,9 @@ Deliberate differences:
 - `database.extensions` is not supported: the linked DuckDB has no `spatial`.
 - `open_database` refuses relative paths and zero connections. Go makes paths absolute first; here the unit that reads the configuration must do that, and refuse roots such as `/` and `/tmp` (main.go:679).
 - `database.allocator_background_threads` is DuckDB's setting of that name. Go also sets the allocator again later on (`allocator_purge`).
+
+- A `time_bucket` width beyond 64 bits of microseconds stays a `time_bucket` call.
+- A value with more than 64 levels of lists, arrays, maps and structs is a 400. This limit is the port's own.
 
 Limit: DuckDB does not react to an interrupt while it plans, so a statement with hundreds of nested lists can answer its 504 some seconds late.
 

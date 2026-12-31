@@ -1,0 +1,235 @@
+namespace arc_sql
+
+/// Where DuckDB's time buckets start by default, in microseconds: 2000-01-03, a Monday.
+const DEFAULT_ORIGIN_US: i64 = 946857600000000
+
+/// Writes `time_bucket` and `date_trunc` calls of a fixed width as integer arithmetic, as Go Arc
+/// does. It shows in answers: a column without an alias is named after the arithmetic, and a bucket
+/// of dates is a timestamp. A call that has a parenthesis, string or comment in its column stays.
+fn rewrite_buckets(sql: str) -> str {
+    let lower = ascii_lower(sql)
+    let out = sql.clone()
+    if lower.contains("time_bucket") {
+        out = replace_calls(out, .BucketFrom)
+        out = replace_calls(out, .Bucket)
+    }
+    if lower.contains("date_trunc") { out = replace_calls(out, .Trunc) }
+    out
+}
+
+/// `time_bucket('1 hour', c, 'origin')`, `time_bucket('1 hour', c)` and `date_trunc('hour', c)`.
+@derive(Copy, Eq)
+enum Form { BucketFrom, Bucket, Trunc }
+
+/// A call that has the form: where it ends, and its replacement when it gets one.
+struct Call { end: u64, text: Option<str> }
+
+fn replace_calls(sql: str, form: Form) -> str {
+    let name = if form == .Trunc { "date_trunc" } else { "time_bucket" }
+    let out = ""
+    let from: u64 = 0
+    let close = Close { from: 0, at: 0 }
+    let run = DollarRun { start: 0, end: 0 }
+    // The end of the string or comment that is being read. A call that starts in one stays, but the
+    // search goes on after it.
+    let quoted: u64 = 0
+    let i: u64 = 0
+    // Every byte is read once for strings, also those of a call.
+    let read: u64 = 0
+    while i < sql.len {
+        while read <= i {
+            if literal_end(sql, read, mut run) is .Some(end) {
+                quoted = end
+                read = end
+            } else {
+                read += 1
+            }
+        }
+        if !starts_call(sql, i, name) {
+            i += 1
+            continue
+        }
+        let .Some(call) = call_at(sql, i + name.len, form, mut close) else {
+            i += 1
+            continue
+        }
+        if i >= quoted {
+            if call.text is .Some(text) {
+                out.push(sql[from..i])
+                out.push(text)
+                from = call.end
+            }
+        }
+        i = call.end
+    }
+    out.push(sql[from..])
+    out
+}
+
+/// Whether the word `name` starts at `i`, in any case.
+fn starts_call(sql: str, i: u64, name: str) -> bool {
+    if i + name.len > sql.len || (i > 0 && is_ident(sql.byte(i - 1))) { return false }
+    for k: u64 in 0..name.len {
+        let c = sql.byte(i + k)
+        if (if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != name.byte(k) { return false }
+    }
+    true
+}
+
+/// Reads the arguments that follow the name of the function.
+fn call_at(sql: str, start: u64, form: Form, mut close: Close) -> Option<Call> {
+    let i = skip_spaces(sql, start)
+    if at(sql, i) != '(' { return .None }
+    i = skip_spaces(sql, i + 1)
+    let amount: str = "1"
+    if form != .Trunc {
+        let (word, end) = word_at(sql, i)
+        if word == "interval" { i = skip_spaces(sql, end) }
+    }
+    if at(sql, i) != QUOTE { return .None }
+    i += 1
+    if form != .Trunc {
+        let digits = i
+        while is_digit(at(sql, i)) { i += 1 }
+        if i == digits { return .None }
+        amount = sql[digits..i].clone()
+        i = skip_spaces(sql, i)
+    }
+    let (_, end) = word_at(sql, i)
+    let unit = sql[i..end].clone()
+    if at(sql, end) != QUOTE || !is_unit(ascii_lower(unit), form) { return .None }
+    i = skip_spaces(sql, end + 1)
+    if at(sql, i) != ',' { return .None }
+    let column = i + 1
+    // The column goes to the next comma, to the next comma or parenthesis, or to the parenthesis.
+    let stop = column
+    if form == .Trunc { stop = close.after(sql, column) } else {
+        while stop < sql.len && sql.byte(stop) != ',' && !(form == .Bucket && sql.byte(stop) == ')') { stop += 1 }
+    }
+    if stop == column || stop >= sql.len { return .None }
+    let origin = DEFAULT_ORIGIN_US
+    let known = true
+    let last = stop + 1
+    if form == .BucketFrom {
+        let q = skip_spaces(sql, stop + 1)
+        let (word, end) = word_at(sql, q)
+        if word == "timestamp" { q = skip_spaces(sql, end) }
+        if at(sql, q) != QUOTE { return .None }
+        let e = q + 1
+        while e < sql.len && sql.byte(e) != QUOTE { e += 1 }
+        let p = skip_spaces(sql, e + 1)
+        if e == q + 1 || e >= sql.len || at(sql, p) != ')' { return .None }
+        last = p + 1
+        if origin_us(sql[q + 1..e].clone()) is .Some(us) { origin = us } else { known = false }
+    } else if sql.byte(stop) != ')' {
+        return .None
+    }
+    let name = trim_spaces(sql[column..stop].clone())
+    if !known || name.contains("(") || name.contains("--") || name.contains("/*") || name.contains("*/") || !mask(name).masks.is_empty() {
+        return .Some(Call { end: last, text: .None })
+    }
+    // Only a small last `s` makes a plural.
+    let one = if unit.ends_with("s") { unit[0..unit.len - 1].clone() } else { unit.clone() }
+    let .Some(width) = width_us(amount, ascii_lower(one)) else { return .Some(Call { end: last, text: .None }) }
+    let offset = "(epoch_us($name) - $origin)"
+    .Some(Call { end: last, text: .Some("make_timestamptz($origin + ($offset // $width - CASE WHEN $offset % $width < 0 THEN 1 ELSE 0 END) * $width)") })
+}
+
+fn is_unit(lower: str, form: Form) -> bool {
+    if lower is "second" | "minute" | "hour" | "day" | "week" | "month" { return true }
+    form != .Trunc && lower is "seconds" | "minutes" | "hours" | "days" | "weeks" | "months"
+}
+
+/// The width in microseconds, or `.None` for months, zero and widths beyond 64 bits.
+fn width_us(amount: str, unit: str) -> Option<i64> {
+    let seconds: i64 = match unit {
+        "second" => 1,
+        "minute" => 60,
+        "hour" => 3600,
+        "day" => 86400,
+        "week" => 604800,
+        _ => return .None,
+    }
+    let n = std.num.parse_i64(amount) ?? 0
+    if n <= 0 || n > 9223372036854 / seconds { return .None }
+    .Some(n * seconds * 1000000)
+}
+
+/// Go's `strings.TrimSpace`.
+fn trim_spaces(s: str) -> str {
+    let from: u64 = 0
+    let end: u64 = 0
+    let started = false
+    let i: u64 = 0
+    while i < s.len {
+        let n = go_space_len(s, i)
+        if n > 0 {
+            i += n
+            continue
+        }
+        if !started { from = i }
+        started = true
+        i += 1
+        end = i
+    }
+    s[from..end].clone()
+}
+
+/// Reads `2024-01-01`, `2024-01-01 10:30:00`, with `T` or a last `Z`, and with a fraction, as
+/// microseconds. As in Go, the hour can have one digit and the space can be a longer run.
+fn origin_us(text: str) -> Option<i64> {
+    let i: u64 = 0
+    let year = fixed(text, 0, 4) ?? -1
+    let month = fixed(text, 5, 2) ?? -1
+    let day = fixed(text, 8, 2) ?? -1
+    if year < 0 || at(text, 4) != '-' || at(text, 7) != '-' || month < 1 || month > 12 || day < 1 || day > days_in(year, month) { return .None }
+    let us = days_since_1970(year, month, day) * 86400000000
+    i = 10
+    if i == text.len { return .Some(us) }
+    if text.byte(i) == 'T' { i += 1 } else if text.byte(i) == ' ' {
+        while at(text, i) == ' ' { i += 1 }
+    } else { return .None }
+    let digits: u64 = if fixed(text, i, 2) is .Some(_) { 2 } else { 1 }
+    let hour = fixed(text, i, digits) ?? 24
+    i += digits
+    let minute = fixed(text, i + 1, 2) ?? 60
+    let second = fixed(text, i + 4, 2) ?? 60
+    if hour > 23 || minute > 59 || second > 59 || at(text, i) != ':' || at(text, i + 3) != ':' { return .None }
+    us += (hour * 3600 + minute * 60 + second) * 1000000
+    i += 6
+    if at(text, i) is '.' | ',' && is_digit(at(text, i + 1)) {
+        i += 1
+        let unit: i64 = 100000
+        while is_digit(at(text, i)) {
+            us += (text.byte(i) - '0').to_i64() * unit
+            unit /= 10
+            i += 1
+        }
+    }
+    if at(text, i) == 'Z' { i += 1 }
+    if i == text.len { .Some(us) } else { .None }
+}
+
+/// The number that `count` digits at `i` make.
+fn fixed(s: str, i: u64, count: u64) -> Option<i64> {
+    let n: i64 = 0
+    for k: u64 in i..i + count {
+        if !is_digit(at(s, k)) { return .None }
+        n = n * 10 + (s.byte(k) - '0').to_i64()
+    }
+    .Some(n)
+}
+
+fn is_leap(year: i64) -> bool { (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 }
+
+fn days_in(year: i64, month: i64) -> i64 {
+    match month { 2 => if is_leap(year) { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+}
+
+/// Days from 1970-01-01, for years from 0.
+fn days_since_1970(year: i64, month: i64, day: i64) -> i64 {
+    // Years start in March here, so that the leap day is the last one.
+    let y = if month > 2 { year } else { year - 1 } + 400
+    let m = if month > 2 { month - 3 } else { month + 9 }
+    y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day - 1 - 719468 - 146097
+}
