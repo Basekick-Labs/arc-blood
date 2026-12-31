@@ -68,6 +68,27 @@ A torn tail ends the file. A bad checksum skips the entry. An impossible length 
 - Only checksum damage: store the good entries and quarantine at once. Other failures: quarantine after 3 attempts, counted in `<file>.recovery` (JSON: `version`, `attempts`, `size`, `modified_unix_nano`, tail CRC). The count restarts when size, time or tail change.
 - Quarantine name: `<file>.failed`, or `<file>.<unix nanoseconds>.failed` when that exists.
 
+**Here**: `recover_at_start(log, max_rows)` before requests are served, while the tasks of the log and the workers of the buffer run; `recover_again(log, max_rows)` in the maintenance, which first closes the active file and flushes. `max_rows` is `ingest.max_buffer_size`. Both need `Replay` and `Flusher`.
+
+- A file is deleted only when each of its entries is stored and has a checkpoint on the disk. What `flush_all` answers does not decide it. The files go oldest first, and the name of each one is gone for good before the next one goes, because later files hold the checkpoints of earlier ones.
+- Before a file is set aside, its intact entries are stored in the same way. If their flush fails, the pass does not count as an attempt.
+- A pass that keeps a file is repeated by the next `recover_again`, also without a new failure.
+- Entries are read one at a time. The checkpoints of all files are in memory during a pass, and so are the entries without a number.
+- The order of the files is that of their names. A new file gets a later name than every file in the directory, also when the clock went back.
+
+Differences from Go:
+
+| Case | Go | Here |
+|---|---|---|
+| `wal.recovery_batch_size` | the most rows in one call | no effect: `Replay` gets a whole entry and splits it by measurement |
+| The buffer cannot take rows for now | a failed attempt; three of those set the file aside | the file is kept, and that is no attempt |
+| Files younger than 5 s | left out by the maintenance | not needed: the list is made under the lock of the active file |
+| The count of attempts cannot be read | the pass ends, and later files wait | the count starts again, with a warning |
+| An intent of which one entry has a checkpoint | not asked | asked: if the file is there, all its rows are |
+| Payload of a columnar or a row entry fails | go on, or stop the file | `Replay` decides with `SkipEntry` or `StopFile` |
+
+Compared with Go in both directions: Go recovers directories that this port left when it was killed, and this port recovers one that Go wrote, with checkpoints, row ranges, and equal entries without a number.
+
 Observed: after `kill -9`, a restart replayed the one entry that was not yet stored and deleted the file; after SIGTERM the WAL was purged.
 
 ## 5. Maintenance (`main.go:1662-1870`) [R]
@@ -99,7 +120,7 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 
 - An entry is replayed only when it has failed rows and no live ones. So rows that are appended but not yet buffered are never replayed.
 - A file is deleted only when all rows of all its entries are stored or retracted, whatever `flush_all` says. This also holds for entries of earlier processes, which are live once they are handed to `Replay`.
-- Stored rows count as open until their checkpoint is on the disk. A checkpoint that fails is kept in the ledger, so that the maintenance can write it again; the rows are not replayed in the meantime.
+- Stored rows count as open until their checkpoint is on the disk. A checkpoint that fails is kept in the ledger, and `recover_again` writes it again; the rows are not replayed in the meantime.
 - `Replay` can buffer an entry in several parts under the token of the whole entry. So during a replay that token proves nothing when it is reported as stored; the entry is stored when a complete flush has ended and no part has failed. A `row_token` counts at once.
 - The number of rows of an entry from an earlier process is known after its first replay. Until then no checkpoint names the whole entry. A number that does not fit the entry keeps the file.
 - Entries without a number can have equal content and so equal tokens, and one checkpoint frees all of them. So none is written before each of them was replayed and flushed: they fail together and are stored together, and recovery has to find all of them, in all files, before the first replay. After a crash they are all replayed again. Only versions before tracked entries wrote these.
