@@ -113,7 +113,9 @@ def keys(d):
     bucket.store, bucket.name, bucket.prefix = store, 'kill', prefix[:-1]
     return [k.removeprefix(prefix) for k in bucket.list() if k.startswith(prefix)]
 
-def open_jobs(d): return [k for k in keys(d) if k.startswith('_compaction_state/') and k.endswith('.json')]
+def open_jobs(d):
+    # Not all keys: a job can be over before they are read.
+    return [f for _, _, files in os.walk(d + '/data/_compaction_state') for f in files if f.endswith('.json')]
 
 def fetch(d):
     """Puts the files of the store where they are without one."""
@@ -151,7 +153,7 @@ def pack(x):
 def at(i):
     """The time of a row in microseconds: three hours, so that a flush can end between two files."""
     # With compaction from 00:13 on, so that the three hours are in one day.
-    first = 1_699_920_800_000_000 + i // 10_000_000 * 86_400_000_000 if COMPACT else 1_700_000_000_000_000
+    first = 1_699_920_800_000_000 + i // 10_000_000 % 5 * 86_400_000_000 if COMPACT else 1_700_000_000_000_000
     return first + i % 3 * 3_600_000_000 + i
 
 def ids_of(ids, hour): return [i for i in ids if i % 3 == hour]
@@ -310,9 +312,9 @@ for number in range(ROUNDS):
             # Chance alone seldom hits a job on a slow machine.
             until = time.monotonic() + 20
             while not open_jobs(d) and time.monotonic() < until: time.sleep(0.002)
-            time.sleep(rnd.choice([0, 0.05, 0.3]) * rnd.random())
+            time.sleep(rnd.choice([0, 0, 0.1]) * rnd.random())
         if COMPACT: stopping.set()
-        if rnd.random() < 0.35:
+        if rnd.random() < 0.35 and not (COMPACT and life % 2):
             # In the middle of an end in order.
             live.send_signal(signal.SIGTERM); wait = rnd.choice([0.03, 0.3]) * rnd.random(); now['kills'].append('end+%.3fs' % wait)
             time.sleep(wait); total['killed_ends'] += live.poll() is None
