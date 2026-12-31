@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Starts the built server with settings that it must refuse: `start_checks.py target/arc`.
+"""Starts the built server with settings that it must refuse, and with a license that it must not trust: `start_checks.py target/arc`.
 
 A refused start exits with 1, says why, creates no file and shows no token. Each start gets a new,
 empty working directory, which also holds its data.
 """
 
+import json
 import os
 import re
 import signal
@@ -74,10 +75,12 @@ with tempfile.TemporaryDirectory() as where:
         out, err = p.communicate()
     ok("a log that cannot be opened: the reason, and no token", p.returncode == 1 and "Failed to initialize WAL writer" in err and not TOKEN.search(err), (p.returncode, end_of(err)))
 
-# The same start without a mistake creates files and shows a token, so the checks above can fail.
-with tempfile.TemporaryDirectory() as where:
+
+
+def served(where, **settings):
+    """Starts a server that must run, stops it when it answers, and returns its exit code and output."""
     port = free_port()
-    p = start(where, ARC_SERVER_PORT=port)
+    p = start(where, ARC_SERVER_PORT=port, **settings)
     for _ in range(300):
         try:
             urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5).close()
@@ -90,7 +93,35 @@ with tempfile.TemporaryDirectory() as where:
     except subprocess.TimeoutExpired:
         p.kill()
         out, err = p.communicate()
-    ok("a good start creates files and shows a token", p.returncode == 0 and os.listdir(where) and TOKEN.search(err), (p.returncode, os.listdir(where), len(err)))
+    return p.returncode, out, err
+
+
+# The same start without a mistake creates files and shows a token, so the checks above can fail.
+with tempfile.TemporaryDirectory() as where:
+    code, out, err = served(where)
+    ok("a good start creates files and shows a token", code == 0 and os.listdir(where) and TOKEN.search(err), (code, os.listdir(where), len(err)))
+
+# Reading a pipe would wait for ever: neither file may keep the server from starting.
+with tempfile.TemporaryDirectory() as where:
+    os.mkdir(os.path.join(where, "data"))
+    os.mkfifo(os.path.join(where, "l.json"))
+    os.mkfifo(os.path.join(where, "data", "license_clock.json"))
+    code, out, err = served(where, ARC_LICENSE_FILE_PATH="l.json", ARC_AUTH_DB_PATH="data/arc.db")
+    ok("a pipe as license file and license clock", code == 0 and "l.json is not a regular file" in out + err, (code, end_of(out + err)))
+
+# The unit tests show that this license is good under the key made for tests. The server must trust only its own key.
+with tempfile.TemporaryDirectory() as where:
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../pkg/license/signed_tests.blood"), encoding="utf-8") as f:
+        parts = dict(re.findall(r'^priv const (FILE|SIGNATURE): str = "([^"]+)"', f.read(), re.M))
+    with open(os.path.join(where, "l.json"), "w", encoding="utf-8") as f:
+        json.dump({"license_file": parts["FILE"], "license_signature": parts["SIGNATURE"]}, f)
+    code, out, err = served(where, ARC_LICENSE_FILE_PATH="l.json")
+    log = out + err
+    ok(
+        "a license signed with the test key is refused, and the server runs without one",
+        code == 0 and "signature verification failed" in log and "enterprise features disabled" in log and "license loaded" not in log,
+        (code, end_of(log)),
+    )
 
 print(f"{failures} failed")
 sys.exit(failures != 0)

@@ -136,8 +136,14 @@ What a client can rely on after the process is killed, when the store and the lo
 
 | `wal.ack_mode` | Acknowledged rows |
 |---|---|
-| `durable` | each exactly once; also after a power loss |
+| `durable` | each exactly once |
 | `queued` | none twice. Missing can be what still waited in the queue of the log, at most `wal.buffer_size` entries, and entries that a full queue or a failing disk did not take, which are logged |
+
+`scripts/kill_server.py` checks this table with line protocol, MessagePack and CSV imports, with kills under load, during the recovery and during an end in order. **[run]**
+
+After a power loss `durable` is meant to hold too, because the answer waits for the disk. **That is not tested.**
+
+While the disk is full, `durable` refuses writes and keeps every acknowledged row; when there is space again it takes writes, and the maintenance or the next start replays what could not be stored. The script checks that as well, with `FULL=1`. **[run]** `queued` still accepts writes while neither the log nor the store has space, and loses them, each with an error in the log. Refusing them is the task of the gate in `wal.md`, section 6, which is not written yet.
 
 A store call that was given up and still puts its file in place after the replay began can double rows.
 

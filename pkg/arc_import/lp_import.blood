@@ -1,0 +1,244 @@
+/// A line protocol file is read twice, like a CSV file: first to check it and to learn the type of every
+/// column from its first value, then to write.
+namespace arc_import
+
+/// A line protocol import: `only` is the one measurement to take, or empty.
+struct LinesOptions { database: str, only: Vec<u8>, precision: ingest.Precision }
+
+/// What the first pass has learned.
+struct Scan {
+    found: Vec<Found>
+    index: std.SecureMap<str, u64>
+    key: std.crypto.SipKey
+    bytes: u64
+    records: u64
+    /// See [[MOST_FOUND]].
+    kept: u64
+}
+
+/// How many points are checked before the next look whether the server stops.
+priv const STOP_POINTS: u64 = 1024
+/// The most measurements and columns, counted together, that the first pass keeps for a file.
+priv const MOST_FOUND: u64 = 4_000_000
+
+/// A measurement of the file.
+struct Found {
+    name: str
+    /// The caller may write it.
+    allowed: bool
+    columns: Vec<FoundColumn>
+    index: std.SecureMap<str, u64>
+    /// The spelling of each column by its folded name.
+    folds: std.SecureMap<str, str>
+    name_bytes: u64
+}
+
+priv struct FoundColumn { name: str, kind: ingest.Kind }
+
+/// `at` is where the last line had the column: most lines are alike.
+priv fn Found.column(f: Found, at: u64, name: str) -> Option<u64> {
+    if at < f.columns.len() && f.columns[at].name == name { return .Some(at) }
+    f.index.get_cloned_str(name)
+}
+
+/// The next line that is a point of the import. False at the end of the piece.
+priv fn next_point(text: [u8], mut at: u64, o: LinesOptions, now: || -> i64, mut l: ingest.Line) -> bool {
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let found = ingest.lex_line(text, ingest.Range { from: at, to: end }, o.precision, now, mut l)
+        at = end + 1
+        if found && (o.only.is_empty() || !l.measurement.bad && std.bytes.of_str(l.measurement.text) == o.only) { return true }
+    }
+    false
+}
+
+/// The checks are in Go Arc's order. A file that passes them can be written to its end, unless the
+/// measurement gets other columns meanwhile, or a piece is [[Writer.too_sparse]]. Ask [[Scan.content_fault]] too.
+fn scan_lines(data: [u8], fault: Option<Fault>, o: LinesOptions, caller: server.Caller, max: u64, key: std.crypto.SipKey, stop: || -> bool) -> Scan
+    needs { ingest.WriteCheck, ingest.Schemas } fails { Failure } {
+    let pieces = Pieces.open(data, fault, max)?
+    let s = Scan { found: [], index: std.SecureMap.with_key(key), key, bytes: 0, records: 0, kept: 0 }
+    let l = ingest.Line.new(key)
+    while pieces.next(data, max, stop)? is .Some(r) {
+        let text = pieces.text(data, r)
+        s.bytes += text.len()
+        let at: u64 = 0
+        while next_point(text, mut at, o, { => 0 }, mut l) {
+            let before = s.kept
+            s.take(l, o.database, caller)?
+            // A new measurement may have been looked up on the disk.
+            if (s.kept > before || s.records % STOP_POINTS == 0) && stop() { fail stopping() }
+            if s.kept > MOST_FOUND { fail failure(400, "the file has more than $MOST_FOUND measurements and columns") }
+        }
+        if stop() { fail stopping() }
+    }
+    if s.bytes == 0 { fail failure(400, "file is empty") }
+    if s.records == 0 {
+        fail failure(400, if o.only.is_empty() { "no valid line protocol records found in file" } else { "no records found for measurement ${gocompat.quote(o.only)}" })
+    }
+    s
+}
+
+priv fn Scan.take(mut s: Scan, l: ingest.Line, database: str, caller: server.Caller) needs { ingest.WriteCheck, ingest.Schemas } fails { Failure } {
+    s.records += 1
+    let m = gocompat.quote(l.measurement.raw())
+    for t in l.tags { if !t.key.bad && t.key.text == "time" { fail named_time(m, "tag") } }
+    for f in l.fields { if !f.key.bad && f.key.text == "time" { fail named_time(m, "field") } }
+    // Names that Go Arc's write-ahead log keeps for itself.
+    for t in l.tags { if is_kept(t.key) { fail failure(400, "measurement $m has a tag named ${gocompat.quote(t.key.raw())}, a name kept for internal use") } }
+    for f in l.fields { if is_kept(f.key) { fail failure(400, "measurement $m has a field named ${gocompat.quote(f.key.raw())}, a name kept for internal use") } }
+    if clash(l, s.key) is .Some(column) {
+        fail failure(400, "measurement $m has two keys on one line that both go to column ${gocompat.quote(column)} (a field named like a tag goes to \"<name>_value\")")
+    }
+    let known: Option<u64> = if l.measurement.bad { .None } else { s.index.get_cloned_str(l.measurement.text) }
+    let at = match known {
+        .Some(i) => i,
+        .None => {
+            if !gocompat.is_measurement_name(l.measurement.raw()) {
+                fail failure(400, "invalid measurement name $m in LP data: must start with a letter and contain only alphanumeric characters, underscores, or hyphens")
+            }
+            let name = l.measurement.text.clone()
+            s.index.insert(name.clone(), s.found.len())
+            s.found.push(Found {
+                allowed: ingest.WriteCheck.may_write(caller, database, name),
+                name, columns: [], index: std.SecureMap.with_key(s.key), folds: std.SecureMap.with_key(s.key), name_bytes: 0,
+            })
+            s.kept += 1
+            s.found.len() - 1
+        }
+    }
+    let had = s.found[at].columns.len()
+    // All names come before all values.
+    let place: u64 = 0
+    for t in l.tags {
+        if s.found[at].column(place, t.key.text) is .None || t.key.bad { s.found[at].check_name(m, t.key, t.key, database)? }
+        place += 1
+    }
+    for f in l.fields {
+        if s.found[at].column(place, f.column.text) is .None || f.column.bad { s.found[at].check_name(m, f.key, f.column, database)? }
+        place += 1
+    }
+    place = 0
+    for t in l.tags {
+        s.found[at].observe(m, place, t.key.text, .Str(t.value.clone()))?
+        place += 1
+    }
+    for f in l.fields {
+        s.found[at].observe(m, place, f.column.text, f.value)?
+        place += 1
+    }
+    s.kept += s.found[at].columns.len() - had
+}
+
+/// Why the buffer would refuse the content of the file, if it would: then no row is written. Ask after the
+/// permissions, because the answer names stored columns.
+fn Scan.content_fault(s: Scan, database: str, stop: || -> bool) -> Option<str> needs { ingest.FlushStore, ingest.Schemas } fails { Failure } {
+    for f in s.found {
+        let b = ingest.Batch { time: [], columns: [] }
+        for c in f.columns { if c.kind is .Str { b.columns.push(ingest.Column { name: c.name.clone(), values: .String([]), valid: .None }) } }
+        b.columns.sort_by { x, y => std.bytes.cmp(x.name, y.name) }
+        if ingest.batch_fault(database, f.name, b) is .Some(why) { return .Some(why) }
+        if stop() { fail stopping() }
+    }
+    .None
+}
+
+priv fn named_time(m: str, what: str) -> Failure { failure(400, "measurement $m has a $what named \"time\"; time is the timestamp and cannot be a tag or field key") }
+
+priv fn is_kept(n: ingest.Name) -> bool { !n.bad && (n.text == "_measurement" || n.text == "_database") }
+
+/// The first column that two keys of the line write. Only a field that is renamed for a tag can do that.
+priv fn clash(l: ingest.Line, key: std.crypto.SipKey) -> Option<Vec<u8>> {
+    let renamed = false
+    for f in l.fields { if f.column != f.key { renamed = true } }
+    if !renamed { return .None }
+    let seen: std.SecureMap<Vec<u8>, bool> = std.SecureMap.with_key(key)
+    for t in l.tags { seen.insert(t.key.raw(), true) }
+    for f in l.fields {
+        let c = f.column.raw()
+        if seen.contains(c) { return .Some(c) }
+        seen.insert(c, true)
+    }
+    .None
+}
+
+/// Checks a column that the file has not named before. `key` is the tag or field that it comes from.
+priv fn Found.check_name(mut f: Found, m: str, key: ingest.Name, column: ingest.Name, database: str) needs { ingest.Schemas } fails { Failure } {
+    if name_problem(key.raw()) is .Some(why) { fail failure(400, "measurement $m has a key ${shown(key.raw())} that cannot be stored: $why") }
+    let fold = ingest.fold_name(column.text)
+    let twin: Option<str> = .None
+    if f.folds.get_cloned_str(fold) is .Some(other) {
+        // The same line can name a column twice only in one spelling.
+        if other == column.text { return }
+        twin = .Some(other)
+    } else if f.allowed {
+        // Without the right to write, the answer must not tell which columns there are.
+        if ingest.Schemas.spelling(database, f.name, fold) is .Some(stored) { if stored != column.text { twin = .Some(stored) } }
+    }
+    if twin is .Some(other) {
+        fail failure(400, "measurement $m has columns ${shown(std.bytes.of_str(other))} and ${shown(std.bytes.of_str(column.text))}, which differ only in letter case; rename one of them")
+    }
+    f.name_bytes += column.text.len()
+    f.folds.insert(fold, column.text.clone())
+    if f.folds.len() > ingest.MAX_COLUMNS || f.name_bytes > ingest.MAX_NAME_BYTES { fail failure(400, "measurement $m has ${ingest.Reason.Wide.text()}") }
+}
+
+/// The first value of a column decides its type.
+priv fn Found.observe(mut f: Found, m: str, place: u64, name: str, v: ingest.Value) fails { Failure } {
+    let at = match f.column(place, name) {
+        .Some(i) => i,
+        .None => {
+            let kind: ingest.Kind = match v { .Int(_) | .Uint(_) => .Int, .Float(_) => .Float, .Bool(_) => .Bool, _ => .Str }
+            f.index.insert(name.clone(), f.columns.len())
+            f.columns.push(FoundColumn { name: name.clone(), kind })
+            f.columns.len() - 1
+        }
+    }
+    let kind = f.columns[at].kind
+    if !ingest.fits(kind, v) {
+        let (type, text): (str, str) = match v {
+            .Int(x) => ("int64", "$x"),
+            .Uint(x) => ("uint64", "$x"),
+            .Float(x) => ("float64", gocompat.format_f64(x)),
+            .Str(x) => ("string", x.clone()),
+            .Bool(x) => ("bool", "$x"),
+            .Null => ("<nil>", "<nil>"),
+        }
+        fail failure(400, "column ${gocompat.quote(std.bytes.of_str(name))} of measurement $m has ${kind.label()} values and a $type value $text that cannot be stored with them")
+    }
+    if v is .Str(x) { if x.len() > ingest.MAX_VALUE_BYTES { fail failure(400, "column ${gocompat.quote(std.bytes.of_str(name))} of measurement $m has a value larger than 32MB") } }
+}
+
+/// What the second pass needs.
+struct LinesJob { options: LinesOptions, max_size: u64, window: u64, scan: Scan }
+
+fn write_lines(i: ingest.Import, job: LinesJob, data: [u8], fault: Option<Fault>, mut w: Writer)
+    needs { ingest.Buffer, ingest.Schemas, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let key = job.scan.key
+    let pieces = Pieces.open(data, fault, job.max_size)?
+    let l = ingest.Line.new(key)
+    while pieces.next(data, job.max_size, { => cancelled() })? is .Some(r) {
+        let text = pieces.text(data, r)
+        let points = ingest.Points.new(key, std.bytes.count_byte(text, '\n') + 1)
+        let typed: std.SecureMap<str, bool> = std.SecureMap.with_key(key)
+        let at: u64 = 0
+        while next_point(text, mut at, job.options, { => std.sys.Clock.wall().ns / 1000 }, mut l) {
+            if !typed.contains_str(l.measurement.text) {
+                typed.insert(l.measurement.text.clone(), true)
+                if job.scan.index.get_cloned_str(l.measurement.text) is .Some(f) {
+                    for c in job.scan.found[f].columns { points.expect(l.measurement.text, c.name, c.kind) }
+                }
+            }
+            points.add(mut l, { _, _ => .None }) catch { _ => fail w.too_sparse() }
+        }
+        let ingest.Parsed { built, drops } = points.finish()
+        // The first pass has refused all that would be dropped here.
+        if !drops.is_empty() { fail w.refused("", std.text.from_utf8_lossy(drops[0].text())) }
+        for b in move built {
+            let ingest.Built { measurement, batch } = move b
+            w.add(i, measurement.text, move batch)?
+        }
+        w.go_on()?
+    }
+    w.drain(i)?
+}
