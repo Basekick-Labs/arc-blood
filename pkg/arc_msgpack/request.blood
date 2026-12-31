@@ -1,0 +1,184 @@
+/// The items of a write: one map, an array of maps, or `{"batch": [...]}`.
+namespace arc_msgpack
+
+pub enum Item {
+    Columnar(Columnar)
+    Row(Row)
+}
+
+/// One row item. Names are the client's bytes, not checked yet, in the client's order and without
+/// repeats.
+pub struct Row {
+    pub measurement: Vec<u8>
+    /// Microseconds since the epoch.
+    pub time: i64
+    pub tags: Vec<RowTag>
+    pub fields: Vec<Entry>
+}
+
+pub struct RowTag {
+    pub name: Vec<u8>
+    pub value: str
+}
+
+pub struct Items {
+    pub items: Vec<Item>
+    /// Items that could not be decoded, one point each, in the order in which they were found.
+    pub drops: Vec<ingest.Drop>
+}
+
+/// The longest error quoted in the reason of a dropped item, in bytes.
+const MAX_REASON: u64 = 200
+
+/// Sorts a decoded payload into items. A bad item of an array or batch is dropped; a bad single
+/// map, or a payload that is neither, refuses the request. `now` is the server time in
+/// microseconds, asked for each item without a time. `key` seeds the hash maps.
+pub fn read_items(move payload: Value, now: || -> i64, key: std.crypto.SipKey) -> Items fails { BadItem } {
+    let found = Collector { items: [], drops: [], drop_at: std.SecureMap.with_key(key) }
+    let type_name = payload.type_name()
+    match move payload {
+        .Array(list) => found.add_list(move list, now, key),
+        .Map(entries) => found.add_map(.Map(move entries), now, key)?,
+        _ => fail bad_item("unsupported msgpack payload type: $type_name"),
+    }
+    Items { items: move found.items, drops: move found.drops }
+}
+
+priv struct Collector {
+    items: Vec<Item>
+    drops: Vec<ingest.Drop>
+    /// Where a measurement and reason are in `drops`.
+    drop_at: std.SecureMap<Vec<u8>, u64>
+}
+
+priv fn Collector.add_list(mut c: Collector, move list: Vec<Value>, now: || -> i64, key: std.crypto.SipKey) {
+    for item in move list {
+        let is_map = item is .Map(_)
+        if !is_map {
+            c.drop_item("", std.bytes.of_str("not a map (${item.type_name()})"))
+            continue
+        }
+        let measurement = measurement_name(item.field("m")) catch { BadItem { .. } => [] }
+        c.add_map(move item, now, key) catch { e => {
+            let why = e.message.clone()
+            if why.len() > MAX_REASON {
+                why.truncate(MAX_REASON)
+                why.push_str("...")
+            }
+            c.drop_item(measurement, why)
+        } }
+    }
+}
+
+/// Adds one map. A batch adds its own items; decoding has bounded how deep batches nest.
+priv fn Collector.add_map(mut c: Collector, move item: Value, now: || -> i64, key: std.crypto.SipKey) fails { BadItem } {
+    if item.field("batch") is .Some(.Array(_)) {
+        if take_field(move item, "batch") is .Some(.Array(list)) { c.add_list(move list, now, key) }
+        return
+    }
+    if is_columnar(item) {
+        c.items.push(.Columnar(read_columnar(move item, now, key)?))
+    } else {
+        c.items.push(.Row(read_row(move item, now, key)?))
+    }
+}
+
+priv fn Collector.drop_item(mut c: Collector, measurement: [u8], why: [u8]) {
+    let reason = std.bytes.of_str("an item of the batch or array could not be decoded: ")
+    reason.push_bytes(why)
+    let at = std.bytes.of_str("${measurement.len()}:")
+    at.push_bytes(measurement)
+    at.push_bytes(reason)
+    if c.drop_at.get_cloned(at) is .Some(i) {
+        c.drops[i].points += 1
+        return
+    }
+    c.drop_at.insert(move at, c.drops.len())
+    c.drops.push(ingest.Drop { measurement: ingest.Name.of(measurement), column: [], reason: .Kind, points: 1, other: move reason })
+}
+
+/// Takes the value of the last entry named `name` out of a map.
+priv fn take_field(move v: Value, name: str) -> Option<Value> {
+    let .Map(entries) = move v else { return .None }
+    let found: Option<Value> = .None
+    for e in move entries { if e.key.view_of().eq(name) { found = .Some(move e.value) } }
+    found
+}
+
+/// The entries of a map in their order. Of a repeated key only the last is kept.
+priv fn unique(move entries: Vec<Entry>, key: std.crypto.SipKey) -> Vec<Entry> {
+    let last: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key(key)
+    for i in 0..entries.len() { last.insert(entries[i].key.clone(), i) }
+    let out: Vec<Entry> = Vec.with_capacity(last.len())
+    let i: u64 = 0
+    for e in move entries {
+        if last.get_cloned(e.key) is .Some(at) { if at == i { out.push(move e) } }
+        i += 1
+    }
+    out
+}
+
+/// Go's zero time in seconds. A row with exactly this time gets the time of the request.
+const ZERO_TIME: i64 = -62_135_596_800
+
+priv fn read_row(move item: Value, now: || -> i64, key: std.crypto.SipKey) -> Row fails { BadItem } {
+    let measurement = measurement_name(item.field("m"))?
+    let time: i64 = match item.field("t") {
+        .None | .Some(.Nil) => now(),
+        .Some(t) => {
+            let .Some(n) = time_number(t) else { fail bad_item("invalid timestamp type: ${t.type_name()}") }
+            if n == ZERO_TIME { now() } else { in_micros(time_unit(n), n) }
+        }
+    }
+    let host: Option<str> = match item.field("h") {
+        .Some(.Str(h)) => .Some(ingest.sanitize(h)),
+        .Some(h) => if h is .Int { .. } { .Some("host_${integer_text(h)}") } else { .None },
+        .None => .None,
+    }
+    let has_fields = item.field("fields") is .Some(.Map(_))
+    if !has_fields {
+        let has_compact = if item.field("f") is .Some(f) { !(f is .Nil) } else { false }
+        if !has_compact { fail bad_item("missing required field 'fields' or 'f'") }
+    }
+    let tags: Vec<RowTag> = []
+    let fields: Vec<Entry> = []
+    let .Map(entries) = move item else { return Row { measurement, time, tags, fields } }
+    let sorted = unique(move entries, key)
+    for e in move sorted {
+        if e.key.view_of().eq("tags") {
+            if move e.value is .Map(sent) {
+                for t in unique(move sent, key) { tags.push(RowTag { name: t.key.clone(), value: tag_text(t.value) }) }
+            }
+        } else if has_fields && e.key.view_of().eq("fields") {
+            if move e.value is .Map(sent) { fields = unique(move sent, key) }
+        } else if !has_fields && e.key.view_of().eq("f") {
+            // Anything but an array gives a row without fields.
+            if move e.value is .Array(list) {
+                let i: u64 = 0
+                for v in move list {
+                    fields.push(Entry { key: std.bytes.of_str("field_$i"), value: move v })
+                    i += 1
+                }
+            }
+        }
+    }
+    set_host(mut tags, host)
+    Row { measurement: move measurement, time, tags: move tags, fields: move fields }
+}
+
+/// `h` wins over a tag named `host`; "" adds nothing; without either the host is `unknown`.
+priv fn set_host(mut tags: Vec<RowTag>, host: Option<str>) {
+    let at: u64 = 0
+    while at < tags.len() && !tags[at].name.view_of().eq("host") { at += 1 }
+    let tagged = at < tags.len()
+    let value = match host {
+        .Some(h) => h.clone(),
+        .None => if tagged { "" } else { "unknown" },
+    }
+    if value.is_empty() { return }
+    if tagged {
+        tags[at].value = move value
+    } else {
+        tags.push(RowTag { name: std.bytes.of_str("host"), value: move value })
+    }
+}
