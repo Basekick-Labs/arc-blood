@@ -55,7 +55,7 @@ Path, size, number of rows, day, and for each column the number of values and nu
 
 A file is left out, counted and named in the log, when its rows are of more than one UTC day or have no time. When only the statistics are missing, the day is read from the rows.
 
-A file that cannot be read now, or whose size is not the listed one, holds back **its whole UTC day**: nothing is added to or removed from that day in this pass. If only the file were left out and it is the output of a compaction, its inputs would leave the table without it.
+A file that cannot be read now, or whose size is not the listed one, is left out of this pass. If files of the same UTC day would be **removed** in it, the whole day waits instead: the file can be the output of a compaction, and its inputs must not leave the table without it. A day that waits keeps its old entries, so a reader gets an error at worst and never misses rows silently. Such days are in a metric and in the log, because a file that stays broken holds up its day until somebody removes it.
 
 Entries that a commit takes over from an older manifest, and those it marks as deleted, carry their sequence numbers explicitly; only new ones inherit. The time of a snapshot is never before that of the last one, also when the clock went back.
 
@@ -63,7 +63,9 @@ Entries that a commit takes over from an older manifest, and those it marks as d
 
 The list has to be the one of Arc's queries. The loop that makes it is private in `pkg/query` today, and row delete and backup have copies that differ. So before slice 3 there is one public call in `pkg/compaction`, `current_files(prefix)`, which queries use as well: the listing, without what `OpenJobs.view` excludes (inputs of a compaction whose output is in place, files that a row delete has replaced, hidden files, outputs that are not valid yet), and with the same view before and after the listing.
 
-It fails, and the pass ends without a commit, when the view refuses, when a file cannot be used, and when storage lists nothing although there are files, for example behind a link. None of these is ever read as "the files are gone". The view is asked once more right before a commit; when it changed, the pass begins again.
+It fails, and the pass ends without a commit, when the view refuses and when storage lists nothing although there are files, for example behind a link. A name that cannot be a data file is reported beside the list, and for its day section 3 applies. None of these is ever read as "the files are gone".
+
+The view is asked once more right before a commit. When it changed, the pass begins again; after three times it commits only the days whose files are the same in both, so a busy table is not held up for ever.
 
 Names that are not data:
 - `<prefix>_*.db` in the storage root, in every listing: databases, retention, compaction, backup's list of databases. Creating it or writing to it is refused with 400.
@@ -89,7 +91,8 @@ All additions and removals of one UTC day go into the same commit. Days that onl
 Go deletes first and exports afterwards. Between the two, an external query of the current snapshot fails because a file is missing. The port turns that around **[diff]**: whoever removes files calls `Export.settle(measurement, limit)` when Arc's own queries no longer see them, and removes them afterwards. The call means only "run a pass of this measurement now and wait for it". It takes no list of paths: what counts is what the view says, so files that are shown again come back by themselves.
 
 - **The export must never keep Arc from freeing space or from obeying a delete.** The wait has a limit, after which the files are removed all the same and a line in the log names the table. The next pass repairs it. The call returns at once when the export is off, when the last pass of the table failed (a type conflict, a full disk), or when the disk gate is closed.
-- **Limits**: one call for each measurement and run, not for each day. Retention has 30 seconds for a whole run, shared with its wait for queries. The background task of the compaction serves all jobs, so there it is 2 seconds for each measurement, and a table that did not make it is tried again in the next round before its files go, at most 30 seconds in all.
+- **What it waits for**: a pass whose view was taken after the call; one that runs already does not count. The answer says whether the current snapshot is without the hidden files. A day that waits (section 3) is a no.
+- **Limits**: a budget for a whole run and not for a call, because retention hides and deletes day by day, and compaction batch by batch. A run asks as often as it needs, until 30 seconds are used up; then it no longer waits. Retention shares them with its wait for queries. The background task, and the end of a cycle, which finish the jobs of all tables, have 10 seconds for a round: a table that did not make it is tried in the next round, and 30 seconds after its first try its files go.
 - **Locks**: the caller may hold its files (`FileLocks`). A pass never takes such a hold, and it never asks ingest for anything, so nobody waits in a circle. A database delete does not wait here at all, because ingest is sealed during it.
 - A reader that has already planned its query with the older snapshot can still fail. Only keeping the files would help, and Arc does not keep deleted data.
 
@@ -115,10 +118,13 @@ Go deletes first and exports afterwards. Between the two, an external query of t
 |---|---|---|
 | behind | newer, same `table-uuid` | the row moves to the published version |
 | its file is there | older or nothing | the row's version is published |
+| its file is there | the same number with other content, or another `table-uuid` | the published version wins, as in Go; the log names both |
 | its file is missing | any version that can be read, with its manifests | the row moves there. The next version's number is above both |
 | its file is missing | nothing | an error in the log at each pass, never a new table over the old one |
 | no row | a hint whose version and manifests can be read | the row is made from it |
-| no row | leftovers without that | the directory is cleared, and then a new table is made |
+| no row | leftovers, all of them read and none usable | the directory is renamed aside, and then a new table is made. Nothing is deleted |
+| any | a read fails for another reason than a missing file | an error; nothing is touched |
+| any | the metadata has a location outside this warehouse | an error; nothing is touched. A copied directory would otherwise change the original |
 
 The backup of the port leaves the warehouse out today. It has to copy the metadata, after the catalog, or a restored server has rows without files. A restore of the catalog pauses the export until the restart that it needs anyway.
 
@@ -127,7 +133,9 @@ The backup of the port leaves the warehouse out today. It has to copy the metada
 1. After all checks and before anything is deleted, a row in a table of its own next to the catalog says that the tables of this database are being dropped. No pass touches the database while it is there.
 2. The tables' rows leave the catalog, then the hint goes, then the other metadata. Readers now find no table, and not one with missing files.
 3. The data is deleted.
-4. The row of step 1 goes, whether step 3 deleted everything or not.
+4. The row of step 1 goes, whether step 3 deleted everything or not, but only when step 2 is complete. Otherwise it stays, and step 2 is repeated before the next pass.
+
+When step 1 or 2 fails, or a running pass does not end in time, the delete is refused before ingest is sealed. The steps also run for a database without data (404) and with the export off, so that no old table waits for a new database of that name.
 
 After a crash the start repeats step 2 and then does step 4. If data is left, because the delete stopped half-way, Arc still shows the database, and the next pass makes a new table from what is there. A database that is created again gets a new `table-uuid`, in a directory without old versions.
 
@@ -154,13 +162,14 @@ The reader of Avro follows the schema in the file and not our own, because Go's 
 service Export {
     fn added(database, measurement, path)         // after a flush; never waits
     fn changed(database, measurement)             // look again soon; never waits
-    fn settle(database, measurement, limit_ns)    // a pass now, see 5
+    fn settle(database, measurement, limit_ns) -> bool  // a pass now, see 5
     fn begin_drop(database) fails { Error }       // steps 1 and 2 of section 7
     fn end_drop(database)                         // step 4
+    fn pause()                                    // until the restart, after a restore of the catalog
 }
 ```
 
-`Export.Off` does nothing. Which names are reserved is a plain function of the settings, and it holds with the export off too, because the directories stay. No routes in these slices, so no range of ids is needed; the REST catalog will ask for one. The metrics are Go's `arc_iceberg_…`.
+`Export.Off` only drops tables. Which names are reserved is a plain function of the settings, and it holds with the export off too, because the directories stay. No routes in these slices, so no range of ids is needed; the REST catalog will ask for one. The metrics are Go's `arc_iceberg_…`.
 
 `pkg/iceberg` needs `compaction`, `storage` and SQLite. `ingest`, `compaction` and `lifecycle` must not need it in turn: they get a small service of their own (`wal.Flusher` is the model), and `app/` connects them.
 
@@ -178,7 +187,8 @@ service Export {
 - The warehouse at the default, in a subdirectory `wh`, and in `a/b/wh`; beside it a database `wh-other`; prefixes `arc` and `arc2` with databases whose names begin alike; a storage root and a database directory that are links; a name with a space and one with `%`. From the first slice that has a warehouse.
 - The same rows through Arc, DuckDB's `iceberg_scan` (by the directory and by the metadata file) and PyIceberg (by the SQL catalog), after each kind of change in section 5, also with a filter on time and on a string, because that is where wrong bounds show. Columns with NaN, -0.0, nulls only, and strings that are cut inside a character.
 - An external reader that queries without a pause during flushes, compaction and retention: no wrong count, and no missing file when `settle` was in time.
-- A retention that gives up and shows its files again; an output that recovery discards after a snapshot named it; an output that cannot be read.
+- A retention that gives up and shows its files again; an output that recovery discards after a snapshot named it; an output that cannot be read, once and for good, with new flushes on the same day.
+- Read errors while the catalog has no row: nothing in the warehouse changes. A copied warehouse: the original does not change.
 - Kills during commits, and at each step of a database delete, which is then created again.
 - Each line of the table in section 6; the clock going back by an hour.
 - A type conflict: jobs do not wait for that table.
