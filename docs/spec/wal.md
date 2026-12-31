@@ -120,7 +120,7 @@ A directory is empty after a clean end only when all rows are stored. It is not 
 - A recovery that fails does not stop the start: the maintenance goes on with it.
 - `wal.sync_mode` with another value than its three stops the start. Go starts, and then never syncs.
 - `wal.ack_mode` `auto` is `durable`.
-- Files that a recovery makes from line protocol name the tag columns in `arc:tags`, as all files do. Those of Go do not, because its log does not say which columns are tags.
+- Files that a recovery makes from line protocol name the tag columns in `arc:tags`, as all files do. Those of Go do not, because its log does not say which columns are tags. The conformance cases `wal/recover` and `wal/flushed` allow this entry.
 
 ## 6. Disk space [R]
 
@@ -144,7 +144,7 @@ Writes are refused while a volume that they need is nearly full, so that rows wi
 - The answer is 503 with `Retry-After: 5`. `/ready/write` stays 200. The log has one line when writes stop and one when they go on, none for each request. `arc_wal_disk_pressure` is 1 while writes are refused for either volume, and `arc_wal_disk_pressure_rejections_total` counts the refusals for both.
 - While writes are refused for the log, its active file is ended every 10 s, so that it can be deleted once its rows are stored.
 
-**Reserve file** `.arc-wal-reserve`, 64 MiB [O], in the directory of the log. A task of its own writes it when the free space is that much above the level where writes go on, so a slow disk holds up neither the start nor the gate. A start that finds less than 32 MiB free deletes it before anything else is written, and logs an error. When the log or the gate is off, the start deletes it.
+**Reserve file** `.arc-wal-reserve`, 64 MiB [O], in the directory of the log. A task of its own writes it when the free space is that much above the level where writes go on, so a slow disk does not hold up the gate, and the start for 2 s at most. A start that finds less than 32 MiB free deletes it before anything else is written, and logs an error. When the log or the gate is off, the start deletes it.
 
 What the gate cannot do: when something else fills the disk faster than the buffer is flushed, the rows in the buffer cannot be stored. With the log off they are lost, and with the log on they are replayed later, if the log has them. With `queued`, entries that still wait in the queue at that moment are lost too when a kill follows. `scripts/kill_server.py` with `FULL=1` does that on purpose.
 
