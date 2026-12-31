@@ -198,7 +198,7 @@ A file too wide for the shared memory limit goes to a private one-thread DuckDB 
 | PUT `/retention/:id` | 200 policy; `{}` 400 `no fields to update`; duplicate 400 `... with name "p3" already exists` (double quotes) |
 | DELETE `/retention/:id` | 200 `{"message":"Retention policy deleted successfully"}`; also deletes its executions |
 | GET `/retention/:id/executions?limit=50` | 200 `{"executions":[],"policy_id":2}`, newest first |
-| POST `/retention/:id/execute` | below; the port answers 501 until it is ported, also for continuous queries |
+| POST `/retention/:id/execute` | below |
 
 - **Defaults on create are `buffer_days` 0 and `is_active` false**, not the column defaults 7 and TRUE. [run]
 - PUT changes only the keys present. `measurement: null` or `""` means the whole database. Other nulls are 400 `name may not be null`. An implementation must tell absent, null and value apart. [run]
@@ -213,10 +213,20 @@ Execute takes `{dry_run, confirm}`: 400 `Confirmation required for retention pol
 ```
 
 - Cutoff is now (UTC) minus `retention_days + buffer_days` days. A file goes only if its whole content is older: `MAX(time) < cutoff`, asked of DuckDB per file. `deleted_count` is rows. [run]
-- Files that cannot be read are logged and skipped. `affected_measurements` lists every measurement looked at, even if nothing was deleted [run]; its order is not fixed in Go. `skipped_files` and `skipped_reason` appear when keys were unusable.
+- Files that cannot be read are logged and skipped. `affected_measurements` lists every measurement looked at, even if nothing was deleted [run]; its order is not fixed in Go, and the port sorts it. A file directly under the database counts as a measurement of its own and is deleted when old. When nothing was looked at the value is `null`; a pinned measurement is always named. [run] `skipped_files` and `skipped_reason` appear when keys were unusable.
 - Chunks of 1000 files; the policy is re-read before deleting, and a change gives 409. Other failures: 500 `retention aborted at measurement %q: ...`.
 - Empty directories are removed up to the measurement directory, which stays. [run]
+- A file that cannot be deleted stays, is not counted, and the run is still `completed`. [run]
 - Dry runs record nothing. Runs record `running`, then `completed`, `completed_with_errors` or `failed`; `error_message` is `""`, not null, on success. [run]
+
+**Differences** of the port (`pkg/lifecycle/retention_run.blood`):
+
+- It takes the file locks of compaction, one day (`db/measurement/YYYY/MM/DD/`) at a time, only while it deletes, and lists the day again under the lock. A day that is in use, or that an unfinished compaction names, stays for the next run: `completed_with_errors`, and `skipped_reason` says `left for the next run, because their files are in use: cpu`, also without `skipped_files`. When a compaction outside of this server is in the way, such as a child that an earlier server left behind, the reason follows in brackets. An unfinished compaction stays until recovery has run.
+- When the server stops, a run ends between two files. The first part of `server.shutdown_timeout` lets it finish. The record says `interrupted` with the rows that are gone, the answer is 503, and the next run does the rest. After a crash the record stays `running`, as in Go.
+- A stored policy with a name that no create accepts is a 500 `Failed to discover measurements: the policy has an unusable database or measurement name; update or delete it`. Go gives 500 for some of them and looks at files for others.
+- The cutoff is never later than the start of the run, whatever the number of days. A stored policy with fewer than 1 day or a negative buffer is a 500; no create accepts one.
+- A run waits at most 10 seconds for locks, in all.
+- Object stores and wide files are not supported yet; retention only sees the hot store.
 
 ## 6. Continuous queries (`internal/api/continuous_query.go`)
 
