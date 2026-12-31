@@ -1,0 +1,88 @@
+/// Which files a backup takes, so that it holds what queries read at one moment.
+namespace backup
+
+/// Why a backup cannot be made. `text` is for the log and for the status.
+@derive(Eq, Show)
+pub struct CannotBackUp { pub text: str }
+
+/// The files that a backup takes, sorted by key.
+struct Chosen {
+    files: Vec<storage.ObjectInfo>
+    /// Files that no key can address: the backup is made without them, and its manifest names some.
+    unaddressable: Vec<str>
+    /// Manifests that recovery has set aside. If inputs and output of such a job are both there, queries
+    /// read both, and so does whoever restores the backup.
+    parked: Vec<str>
+}
+
+/// `<id>/data/`, which stands before every key at the destination.
+const DATA_PREFIX_LEN: u64 = 37
+
+/// Lists the data files of `databases`, or of all when that is empty. The caller has a hold of
+/// everything, so nothing but a flush changes the files meanwhile, and a flush only adds some.
+///
+/// While a job is open, its inputs and its output are both in storage. Like a query, this takes
+/// those that count, so nothing is left to finish after a restore.
+fn choose_files(hold: compaction.Hold, databases: Vec<str>) -> Chosen
+    needs { storage.Storage, compaction.OpenJobs, std.Log } fails { CannotBackUp }
+{
+    // It fails until the server has seen what an earlier one left.
+    compaction.OpenJobs.hidden("") catch { compaction.Busy { reason, .. } => fail CannotBackUp { text: reason } };
+    compaction.unfinished_files("") catch { e => fail CannotBackUp { text: "a compaction manifest is not usable, try again in a minute: ${e.text}" } };
+    compaction.OpenJobs.sync(hold)
+    let view = compaction.OpenJobs.view("")
+    if view.refuse is .Some(why) { fail CannotBackUp { text: why.clone() } }
+    let left_out: Set<str> = Set.new()
+    for f in view.excluded { left_out.insert(f.clone()) }
+
+    let level = storage.Storage.list_level(.Hot, "") catch { e => fail unlisted(e) }
+    let out = Chosen { files: [], unaddressable: [], parked: [] }
+    let notes = retired_files()?
+    for database in level.dirs {
+        if storage.is_reserved_root_dir(database) || !databases.is_empty() && !databases.contains(database) { continue }
+        for f in storage.Storage.list_strict(.Hot, "$database/") catch { e => fail unlisted(e) } {
+            if !f.path.ends_with(".parquet") || left_out.contains(f.path) { continue }
+            if notes.contains(f.path) {
+                std.Log.info("The backup leaves out a file that a DELETE has replaced", [.Str("file", f.path)])
+                continue
+            }
+            if f.path.len() + DATA_PREFIX_LEN > storage.MAX_KEY_LEN { fail CannotBackUp { text: "the name of ${f.path} is too long for a backup" } }
+            out.files.push(f.clone())
+        }
+        for u in storage.Storage.list_unusable(.Hot, "$database/") catch { e => fail unlisted(e) } {
+            if u.unchecked_dir || u.path.ends_with(".parquet") { out.unaddressable.push(u.path.clone()) }
+        }
+    }
+    for key in storage.Storage.list_keys(.Hot, "${compaction.MANIFEST_DIR}/") catch { e => fail unlisted(e) } {
+        if key.ends_with(compaction.PARKED_SUFFIX) { out.parked.push(key.clone()) }
+    }
+    if !out.parked.is_empty() {
+        std.Log.error("Compaction manifests were set aside because they are damaged. If the files of such a job are all there, queries count rows twice, and so will the restored backup", [.Str("manifests", std.text.join(out.parked, ", "))])
+    }
+    out.files.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+priv fn unlisted(e: storage.Error) -> CannotBackUp { CannotBackUp { text: "the data files cannot be listed: ${e.text}" } }
+
+/// The files that a row delete of Go Arc has replaced and not removed yet. Its note is written when the
+/// new file is stored, so the old one never counts again, also when the new one is gone: compaction can
+/// have merged it.
+priv fn retired_files() -> Set<str> needs { storage.Storage, std.Log } fails { CannotBackUp } {
+    let out: Set<str> = Set.new()
+    for note in storage.Storage.list_keys(.Hot, "${storage.RETIRED_ROOT}/") catch { e => fail unlisted(e) } {
+        let body = match move (try storage.Storage.read(.Hot, note)) {
+            .Ok(b) => move b
+            .Err(e) => {
+                if e.kind == .ObjectNotFound { continue }
+                fail CannotBackUp { text: "$note cannot be read, and it names a file that must not be in a backup: ${e.text}" }
+            }
+        }
+        let .Some(r) = storage.parse_retired(note, body) else { continue }
+        if !r.replaced_by.is_empty() && !(storage.Storage.exists(.Hot, r.replaced_by) catch { e => fail unlisted(e) }) {
+            std.Log.warn("The file that replaced another one in a DELETE is gone; the backup leaves out the old one", [.Str("file", r.path), .Str("replaced_by", r.replaced_by)])
+        }
+        out.insert(r.path)
+    }
+    out
+}

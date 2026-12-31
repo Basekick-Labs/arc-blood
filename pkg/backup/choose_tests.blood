@@ -1,0 +1,103 @@
+namespace backup
+
+fn stores(dir: str) -> Vec<storage.LocalStore> { [storage.LocalStore { id: .Hot, path: "$dir/arc" }, storage.LocalStore { id: STORE, path: "$dir/b" }] }
+
+fn data(key: str, bytes: u64) needs { storage.Storage } fails { storage.Error } { storage.Storage.write(.Hot, key, Vec.filled(bytes, 1u8))? }
+
+const DAY: str = "s/cpu/2026/03/01"
+
+fn job(output: str, size: i64, inputs: Vec<str>) -> compaction.Manifest {
+    compaction.Manifest {
+        output_path: output.clone(), output_size: size, input_files: inputs.clone(), database: "s", measurement: "cpu", partition_path: DAY.clone(),
+        partition_time: std.time.Timestamp { ns: 0 }, tier: "daily", created_at: std.time.Timestamp { ns: 0 }, job_id: "s_cpu_2026_03_01_1_b1",
+    }
+}
+
+fn retire(old: str, new: str) needs { storage.Storage } fails { storage.Error } {
+    storage.Storage.write(.Hot, storage.retired_key(old), std.bytes.of_str("{\"v\":1,\"path\":\"$old\",\"replaced_by\":\"$new\",\"at\":\"2026-03-01T00:00:00Z\"}"))?
+}
+
+/// The names a backup would take now, or why there is none.
+fn chosen(databases: Vec<str>) -> str needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, std.Log } {
+    let hold = compaction.FileLocks.hold("", std.time.seconds(0)) catch { compaction.Busy { .. } => return "busy", std.tasks.Cancelled {} => return "cancelled" }
+    defer compaction.FileLocks.release(move hold)
+    match try choose_files(hold, databases) { .Ok(c) => std.text.join(c.files.map({ f => f.path.clone() }), " "), .Err(e) => "no: ${e.text}" }
+}
+
+fn begin_reading() needs { compaction.OpenJobs, compaction.FileLocks } fails { compaction.Busy, std.tasks.Cancelled } {
+    let hold = compaction.FileLocks.hold("", std.time.seconds(0))?
+    compaction.OpenJobs.sync(hold)
+    compaction.FileLocks.release(move hold)
+    compaction.OpenJobs.let_queries_read()
+}
+
+test "a backup takes the files that a query reads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let dir = tmp.path().clone()
+        provide { storage.Storage.Local(stores(dir)), compaction.OpenJobs.Live, compaction.FileLocks.Live("") } {
+            for k in ["$DAY/a.parquet", "$DAY/b.parquet", "t/net/2026/03/01/c.parquet", "t/net/notes.txt", "_schema/s/cpu.parquet", "_compaction_staged/x.parquet", "_backup_links/i/0"] { data(k, 1)? }
+            assert chosen([]).starts_with("no: ")
+            begin_reading()?
+            let all = "$DAY/a.parquet $DAY/b.parquet t/net/2026/03/01/c.parquet"
+            assert chosen([]) == all
+            assert chosen(["t"]) == "t/net/2026/03/01/c.parquet" && chosen(["T"]) == "" && chosen(["_schema"]) == ""
+
+            // A job that has written nothing yet, one that is open with its output, and one whose output has the wrong size.
+            let out = "$DAY/ab_daily.parquet"
+            let m = job(out, 5, ["$DAY/a.parquet", "$DAY/b.parquet"])
+            let record = compaction.write_manifest(m)?
+            assert chosen([]) == all
+            data(out, 5)?
+            assert chosen([]) == "$out t/net/2026/03/01/c.parquet"
+            data(out, 4)?
+            assert chosen([]) == all
+            // Now only the output has the rows of `a`.
+            storage.Storage.delete(.Hot, "$DAY/a.parquet")?
+            assert chosen([]) == "$out t/net/2026/03/01/c.parquet"
+            storage.Storage.delete(.Hot, record)?
+            assert chosen([]) == "$out $DAY/b.parquet t/net/2026/03/01/c.parquet"
+        }
+    }
+}
+
+test "files that a DELETE has replaced are left out, also when the new file is gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let dir = tmp.path().clone()
+        provide { storage.Storage.Local(stores(dir)), compaction.OpenJobs.Live, compaction.FileLocks.Live("") } {
+            begin_reading()?
+            for k in ["a", "a_rewrite_1", "b", "c"] { data("$DAY/$k.parquet", 1)? }
+            retire("$DAY/a.parquet", "$DAY/a_rewrite_1.parquet")?
+            retire("$DAY/b.parquet", "$DAY/b_rewrite_1.parquet")?
+            // Not under its own key, so it does not count.
+            storage.Storage.write(.Hot, "_delete_retired/x.json", std.bytes.of_str("{\"v\":1,\"path\":\"$DAY/c.parquet\"}"))?
+            assert chosen([]) == "$DAY/a_rewrite_1.parquet $DAY/c.parquet"
+            // Retention is removing one.
+            compaction.OpenJobs.hide(["$DAY/c.parquet"])
+            assert chosen([]) == "$DAY/a_rewrite_1.parquet"
+        }
+    }
+}
+
+test "manifests that say nothing stop a backup, and those set aside do not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let dir = tmp.path().clone()
+        provide { storage.Storage.Local(stores(dir)), compaction.OpenJobs.Live, compaction.FileLocks.Live("") } {
+            begin_reading()?
+            data("$DAY/a.parquet", 1)?
+            storage.Storage.write(.Hot, "_compaction_state/daily/s/j.json", std.bytes.of_str("{"))?
+            assert chosen([]).starts_with("no: a compaction manifest is not usable")
+            storage.Storage.delete(.Hot, "_compaction_state/daily/s/j.json")?
+            storage.Storage.write(.Hot, "_compaction_state/daily/s/j.json.quarantined", std.bytes.of_str("{"))?
+            let hold = compaction.FileLocks.hold("", std.time.seconds(0))?
+            defer compaction.FileLocks.release(move hold)
+            let c = choose_files(hold, [])?
+            assert c.files.len() == 1 && c.parked == ["_compaction_state/daily/s/j.json.quarantined"]
+        }
+    }
+}
