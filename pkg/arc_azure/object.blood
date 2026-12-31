@@ -32,6 +32,7 @@ pub fn way(a: Access) -> store_http.Way {
             let whole = ""
             std.enc.push_percent_decode_lossy(mut whole, query)
             secrets.push(whole)
+            secrets.push(query.clone())
             for part in query.split("&") {
                 if !part.starts_with("sig=") { continue }
                 let plain = ""
@@ -68,13 +69,13 @@ fn send(a: Access, want: u16, call: Call, body: [u8] = [], max: u64 = store_http
     let whole = call.clone()
     whole.length = body.len()
     let r = store_http.send(way(a), { at => request(a, whole, body, at) }, max, limits, tries)?
-    if r.status != want || !from_azure(r.headers) { fail strange(r.status, call.method == "PUT" || call.method == "DELETE") }
+    if r.status != want || !from_azure(r.headers) { fail strange(r.status, r.headers, call.method == "PUT" || call.method == "DELETE") }
     r
 }
 
 priv fn from_azure(headers: http.ClientHeaders) -> bool { headers.contains("x-ms-request-id") }
 
-priv fn strange(status: u16, changes: bool) -> store_http.Failure { store_http.Failure { what: .BadAnswer, status, message: "the answer is not one that Azure gives", unsure: changes } }
+priv fn strange(status: u16, headers: http.ClientHeaders, changes: bool) -> store_http.Failure { store_http.Failure { what: .BadAnswer, status, request_id: headers.get("x-ms-request-id") ?? "", message: "the answer is not one that Azure gives", unsure: changes } }
 
 fn is_void(headers: http.ClientHeaders) -> bool { headers.get("x-ms-meta-$VOID_MARK") is .Some(_) }
 
@@ -143,20 +144,25 @@ priv fn see_whole(a: Access, key: str) -> Option<(Whole, bool)> needs { http.Cli
 /// with these bytes, it is stored. Something in between can have sent the request twice, and then the refusal is only for
 /// the second. When the look does not settle it, the failure is `unsure`.
 pub fn put_if(a: Access, key: str, etag: str, body: [u8], content_type: str) -> Option<str> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
-    match put_over(a, key, etag, body, content_type)? {
-        .Stored { etag } => .Some(etag)
-        .Other => .None
-        // No object is there, only a void, and that is replaced.
-        .Void { etag: void } => if etag.is_empty() {
-            match put_over(a, key, void, body, content_type)? { .Stored { etag } => .Some(etag), _ => .None }
-        } else {
-            .None
+    let over = etag.clone()
+    for _ in 0u64..MAX_ROUNDS {
+        match put_over(a, key, over, body, content_type)? {
+            .Stored { etag } => return .Some(etag)
+            .Other => return .None
+            // No object is there. A void is replaced, and one can come and go meanwhile.
+            .Nothing { void } => {
+                if !etag.is_empty() { return .None }
+                over = void
+            }
         }
     }
+    fail store_http.Failure { what: .BadAnswer, message: "somebody else goes on writing to the key" }
 }
 
+priv const MAX_ROUNDS: u64 = 10
+
 /// What is at the key after a write with a condition.
-priv enum Put { Stored { etag: str }, Other, Void { etag: str } }
+priv enum Put { Stored { etag: str }, Other, Nothing { void: str } }
 
 priv fn put_over(a: Access, key: str, etag: str, body: [u8], content_type: str) -> Put needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
     let when = if etag.is_empty() { ("if-none-match", "*") } else { ("if-match", etag.clone()) }
@@ -173,9 +179,12 @@ priv fn put_over(a: Access, key: str, etag: str, body: [u8], content_type: str) 
     match move (try see_whole(a, key)) {
         .Ok(now) => {
             if now is .Some((w, false)) && w.data.view_of() == body { return .Stored { etag: w.etag.clone() } }
-            if late { return if now is .Some((w, true)) { .Void { etag: w.etag.clone() } } else { .Other } }
+            if late {
+                return match now { .Some((w, true)) => .Nothing { void: w.etag.clone() }, .Some(_) => .Other, .None => .Nothing { void: "" } }
+            }
         }
-        .Err(_) => f.unsure = true
+        // After a clear refusal it is certain that nothing was written.
+        .Err(_) => if !late { f.unsure = true }
     }
     fail f
 }
@@ -186,7 +195,7 @@ pub fn get(a: Access, key: str, offset: u64, etag: str) -> store_http.Body needs
     let call = Call { method: "GET", path: object_path(a, key)?, headers: conditions(if offset > 0 { "bytes=$offset-" } else { "" }, etag) }
     let (body, headers) = store_http.open(way(a), { at => request(a, call, [], at) }, offset) catch { f => fail or_missing(a, key, f) }
     // Without a version, nobody could read on after a break.
-    let wrong: Option<store_http.Failure> = if is_void(headers) { .Some(missing()) } else if !from_azure(headers) || body.etag().is_empty() { .Some(strange(200, false)) } else { .None }
+    let wrong: Option<store_http.Failure> = if is_void(headers) { .Some(missing()) } else if !from_azure(headers) || body.etag().is_empty() { .Some(strange(if offset == 0 { 200 } else { 206 }, headers, false)) } else { .None }
     if wrong is .Some(f) {
         body.close()
         fail f.clone()
@@ -194,9 +203,16 @@ pub fn get(a: Access, key: str, offset: u64, etag: str) -> store_http.Body needs
     body
 }
 
-/// A refusal of the range or the version can be about a void, and then there is no object.
+/// A refusal of the range or the version can be about a void, or come before the object was deleted. Then none is there.
 priv fn or_missing(a: Access, key: str, f: store_http.Failure) -> store_http.Failure needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
-    if f.what == .Refused && (f.status == 416 || f.status == 412) && (try see(a, key)) is .Ok(.Some(s)) && s.void { missing() } else { f.clone() }
+    if f.what == .Refused && (f.status == 416 || f.status == 412) {
+        match move (try see(a, key)) {
+            .Ok(.Some(s)) => if s.void { return missing() }
+            .Ok(.None) => return missing()
+            .Err(_) => {}
+        }
+    }
+    f.clone()
 }
 
 priv fn conditions(range: str, etag: str) -> Vec<(str, str)> {

@@ -169,6 +169,7 @@ def own_container(work):
         made = code(call("PUT", "", {"restype": "container"}))
         if made == "201": wrong = work()
     finally:
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP): signal.signal(s, signal.SIG_IGN)
         # A refusal means that nothing was made, or that the name is taken: by somebody, or by a request that was repeated.
         refused = made.startswith("4")
         gone = "not asked" if refused else code(call("DELETE", "", {"restype": "container"}))
