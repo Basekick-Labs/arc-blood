@@ -1,0 +1,375 @@
+namespace wal
+
+// A small buffer and storage, and lives of a process that end in a crash.
+
+struct Batch { token: Token, ids: Vec<u64> }
+
+struct Store {
+    /// Lost in a crash.
+    buffer: Vec<Batch>,
+    stored: Vec<u64>,
+    /// Files that a flush announced, and that are complete.
+    files: Vec<str>,
+    sealed: bool,
+    /// Replay in parts under ranges.
+    parts: bool,
+    /// Of ten batches, how many fail; and how many fail for a part of their rows.
+    failing: u64,
+    halves: u64,
+    replays: u64,
+    x: u64,
+    next_id: u64,
+    acked: Vec<u64>,
+    refused: Vec<u64>,
+    last: Vec<Token>,
+    reports: Vec<Report>,
+}
+
+fn new_store(seed: u64) -> std.sync.Shared<std.sync.Mutex<Store>> {
+    std.sync.Shared.new_mutex(Store { buffer: [], stored: [], files: [], sealed: false, parts: false, failing: 0, halves: 0, replays: 0, x: seed, next_id: 1, acked: [], refused: [], last: [], reports: [] })
+}
+
+fn roll(mut x: u64, sides: u64) -> u64 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    (x >> 11) % sides
+}
+
+fn payload_of(ids: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in ids { put_be(mut out, i, 8) }
+    out
+}
+
+/// One row for each 8 bytes. A payload with one byte more is skipped, with two more it stops the file.
+layer Replay.Rows(move s: std.sync.Shared<std.sync.Mutex<Store>>): Replay {
+    fn replay(entry: Replayed) -> Outcome {
+        let n = entry.payload.len() / 8
+        if entry.payload.len() % 8 == 1 { return .SkipEntry { why: "one byte too many" } }
+        if entry.payload.len() % 8 == 2 || entry.stored.any({ r => r.to > n }) { return .StopFile { why: "two bytes too many" } }
+        s.with_mutex { mut x =>
+            x.replays += 1
+            if x.sealed { return .Later { why: "sealed" } }
+            let rows: u64 = 0
+            let whole: Batch = Batch { token: entry.token.clone(), ids: [] }
+            for i in 0..n {
+                if entry.stored.any({ r => r.from <= i && i < r.to }) { continue }
+                rows += 1
+                let id = u64_at(entry.payload, i * 8)
+                match (try row_token(entry.token, i, i + 1)) {
+                    .Ok(t) => if x.parts || !entry.stored.is_empty() { x.buffer.push(Batch { token: t.clone(), ids: [id] }) } else { whole.ids.push(id) },
+                    .Err(_) => whole.ids.push(id),
+                }
+            }
+            if !whole.ids.is_empty() { x.buffer.push(whole) }
+            .Applied { rows }
+        }
+    }
+}
+
+layer Flusher.Rows(move s: std.sync.Shared<std.sync.Mutex<Store>>): Flusher needs { Wal } {
+    fn flush_all() fails { Error } {
+        let all = s.with_mutex { mut x => { let b = x.buffer.clone(); x.buffer = []; b } }
+        for b in all {
+            let (fate, half) = s.with_mutex { mut x => (roll(mut x.x, 10), x.halves) }
+            let failing = s.with_mutex { mut x => x.failing }
+            if fate < failing { Wal.flush_failed([b.token.clone()]); continue }
+            if fate < failing + half && b.ids.len() > 1 && b.token is .Entry { .. } {
+                // The first row is in one file, the others in another one that fails.
+                s.with_mutex { mut x => x.stored.push(b.ids[0]) }
+                let _: Option<()> = try Wal.mark_flushed([row_token(b.token, 0, 1)?])
+                Wal.flush_failed([b.token.clone()])
+                continue
+            }
+            s.with_mutex { mut x => x.stored.append_move(b.ids.clone()) }
+            let _: Option<()> = try Wal.mark_flushed([b.token.clone()])
+        }
+    }
+    fn adopt_intent(path: str, _size: u64) -> bool { s.with_mutex { mut x => x.files.any({ f => f == path }) } }
+}
+
+/// Writes what is left of the directory after the process is killed, or after a power loss, to
+/// `to`. Returns its files.
+fn image(d: std.sync.Shared<std.sync.Mutex<Disk>>, power: bool, to: str) -> Vec<Kept> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = d.with_mutex { mut x => x.files.clone() }
+    let left: Vec<Kept> = []
+    std.sys.Fs.make_dir_all(to)?
+    for f in files {
+        // A name that was not synced is missing, a removal that was not synced did not happen.
+        if if power { !f.named } else { f.gone.is_some() } { continue }
+        let bytes = match f.gone { .Some(b) => b.clone(), .None => std.sys.Fs.read(f.path)? }
+        let kept = if power { std.num.min(f.synced, bytes.len()) } else { bytes.len() }
+        let path = "$to${f.path[parent(f.path).len()..f.path.len()]}"
+        std.sys.Fs.write(path, bytes[0..kept].to_vec())?
+        left.push(Kept { path: path.clone(), inode: std.sys.Fs.stat(path)?.inode, synced: kept, named: true, gone: .None })
+    }
+    left
+}
+
+/// What a process does.
+enum Act {
+    /// Writes entries of one to four rows, and buffers them.
+    Add(u64),
+    /// Writes an entry with this payload, whose rows are nowhere.
+    Raw(Vec<u8>),
+    Flush,
+    /// Of ten batches, so many fail, and so many fail for a part of their rows.
+    Failing(u64, u64),
+    Seal(bool),
+    Parts(bool),
+    Start,
+    Again,
+    /// Announces a file, stores the last entry in it, and gets no further.
+    HalfFlush,
+    /// The next such call fails.
+    Break(str),
+    /// So many random steps, with a disk that fails now and then, or one that does not.
+    Random(u64, bool),
+    /// Until nothing is left that a crash could replay.
+    Settle,
+}
+
+fn act(log: Log, d: std.sync.Shared<std.sync.Mutex<Disk>>, s: std.sync.Shared<std.sync.Mutex<Store>>, step: Act)
+    needs { std.sys.Fs, std.sys.Clock, std.Log, Wal, Replay, Flusher } fails { Error }
+{
+    match step {
+        .Add(n) => for _ in 0..n { add_rows(s) },
+        .Raw(bytes) => {
+            let t = Wal.append("db", bytes, 1)?
+            Wal.flush_failed([t.clone()])
+        },
+        .Flush => Flusher.flush_all()?,
+        .Failing(a, b) => s.with_mutex { mut x => { x.failing = a; x.halves = b } },
+        .Seal(on) => s.with_mutex { mut x => x.sealed = on },
+        .Parts(on) => s.with_mutex { mut x => x.parts = on },
+        .Start => {
+            let r = recover_at_start(log, 50)?
+            s.with_mutex { mut x => x.reports.push(r) }
+        },
+        .Again => if recover_again(log, 50)? is .Some(r) { s.with_mutex { mut x => x.reports.push(r) } },
+        .HalfFlush => {
+            let b = s.with_mutex { mut x => { let b: Option<Batch> = try x.buffer.pop(); b } }
+            if b is .Some(last) {
+                let path = "db/m/${last.ids[0]}.parquet"
+                Wal.record_intent(path, 7, [last.token.clone()])?
+                s.with_mutex { mut x => { x.stored.append_move(last.ids.clone()); x.files.push(path) } }
+                // The next entry makes sure that the intent is on the disk.
+                add_rows(s)
+            }
+        },
+        .Break(op) => break_it(d, op, 5, 1, 3),
+        .Random(n, faults) => for _ in 0..n {
+            let _: Option<()> = try act(log, d, s, random_step(s.with_mutex { mut x => roll(mut x.x, if faults { 100 } else { 90 }) }))
+        },
+        .Settle => {
+            d.with_mutex { mut x => x.faults = [] }
+            s.with_mutex { mut x => { x.failing = 0; x.halves = 0; x.sealed = false } }
+            for _ in 0..50 {
+                Flusher.flush_all()?
+                let _: Option<Option<Report>> = try recover_again(log, 50)
+                if Wal.pending("db") == 0 { return }
+            }
+            fail Error { kind: .Other, text: "something stays pending" }
+        },
+    }
+}
+
+fn random_step(n: u64) -> Act {
+    if n < 40 { return .Add(1) }
+    if n < 58 { return .Flush }
+    if n < 72 { return .Again }
+    if n < 80 { return .Failing(n % 5, n % 4) }
+    if n < 86 { return .Seal(n % 2 == 0) }
+    if n < 90 { return .Parts(n % 2 == 0) }
+    let ops: Vec<str> = ["write", sync_name(), "remove", "syncdir", "create", "rename"]
+    if n < 96 { return .Break(ops[n - 90].clone()) }
+    .Add(2)
+}
+
+fn add_rows(s: std.sync.Shared<std.sync.Mutex<Store>>) needs { Wal } {
+    let ids = s.with_mutex { mut x => {
+        let first = x.next_id
+        x.next_id += 1 + roll(mut x.x, 4)
+        let ids: Vec<u64> = []
+        for i in first..x.next_id { ids.push(i) }
+        ids
+    } }
+    match (try Wal.append("db", payload_of(ids), ids.len())) {
+        .Ok(t) => s.with_mutex { mut x => {
+            x.acked.append_move(ids.clone())
+            x.last.push(t.clone())
+            x.buffer.push(Batch { token: t.clone(), ids })
+        } },
+        .Err(_) => s.with_mutex { mut x => x.refused.append_move(ids) },
+    }
+}
+
+/// One life of a process in `dir`. At the end the buffer is lost, and `to` gets what the disk keeps:
+/// everything after a kill, only what was synced after a power loss. Returns the new disk.
+fn live(d: std.sync.Shared<std.sync.Mutex<Disk>>, s: std.sync.Shared<std.sync.Mutex<Store>>, move config: Config, steps: [Act], power: bool, to: str)
+    -> std.sync.Shared<std.sync.Mutex<Disk>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error }
+{
+    let left: Vec<Kept> = []
+    let failed: Option<Error> = .None
+    provide { PowerFs(std.sync.Shared.share(d)) } {
+        let log = std.sync.Shared.new(open(move config)?)
+        scope {
+            let writer = fork { log.with({ l => run_writer(l) }) }
+            let syncer = fork { log.with({ l => run_syncer(l) }) }
+            provide { Wal.Local(std.sync.Shared.share(log)), Replay.Rows(std.sync.Shared.share(s)) } {
+                provide { Flusher.Rows(std.sync.Shared.share(s)) } {
+                    for step in steps {
+                        if log.with({ l => try act(l, d, s, step) }) is .Err(e) { failed = .Some(e.clone()); break }
+                    }
+                }
+            }
+            match (try image(d, power, to)) {
+                .Ok(files) => left = files.clone(),
+                .Err(e) => failed = .Some(io_error("image", to, e)),
+            }
+            log.with({ l => stop(l) })
+            writer.join_ok()
+            syncer.join_ok()
+        }
+        let_go(move log)
+    }
+    if failed is .Some(e) { fail e.clone() }
+    s.with_mutex { mut x => x.buffer = [] }
+    let next = new_disk()
+    next.with_mutex { mut x => x.files = left }
+    next
+}
+
+fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(dir)?]
+    out.sort()
+    out
+}
+
+/// Runs several lives, each with its steps, and one more that has to find nothing to do. Every
+/// life ends in a kill. Returns what is in the last directory.
+fn lives(s: std.sync.Shared<std.sync.Mutex<Store>>, all: [Vec<Act>], power: bool, file_bytes: u64) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error, std.sys.IoError }
+{
+    let d = new_disk()
+    let n: u64 = 0
+    for steps in all {
+        let config = Config { directory: "/life$n/wal", durable: true, max_file_bytes: file_bytes }
+        n += 1
+        match move (try live(d, s, config, steps, power, "/life$n/wal")) {
+            .Ok(next) => { let old = std.mem.replace(mut d, move next); std.sync.Shared.release_mutex(move old) },
+            .Err(e) => { std.sync.Shared.release_mutex(move d); fail e },
+        }
+    }
+    std.sync.Shared.release_mutex(move d)
+    names_in("/life$n/wal")?
+}
+
+/// How often each row is in storage.
+fn counts_of(s: std.sync.Shared<std.sync.Mutex<Store>>) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    let all = s.with_mutex { mut x => x.stored.clone() }
+    for id in all { out.insert(id, (out.lookup(id) ?? 0) + 1) }
+    out
+}
+
+fn once_each(s: std.sync.Shared<std.sync.Mutex<Store>>) -> bool {
+    let n = counts_of(s)
+    s.with_mutex { mut x => x.acked.len() == n.len() && x.acked.all({ id => n.lookup(id) == .Some(1) }) }
+}
+
+test "what a killed process left is stored once" {
+    for (parts, power) in [(false, false), (true, false), (false, true), (true, true)] {
+        let s = new_store(7)
+        defer std.sync.Shared.release_mutex(move s)
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+            let first: Vec<Act> = [.Add(6), .Flush, .Add(6), .Failing(5, 5), .Flush, .Add(3)]
+            let second: Vec<Act> = [.Parts(parts), .Failing(0, 0), .Start, .Settle]
+            let left = lives(s, [first, second, [Act.Start]], power, 300)?
+            assert once_each(s)
+            // Two files: those of the last two processes.
+            assert left.len() <= 2
+            let r = s.with_mutex { mut x => x.reports.clone() }
+            assert r[0].complete && r[0].entries > 0 && r[0].deleted > 1 && r[r.len() - 1].entries == 0
+        }
+    }
+}
+
+test "a failed flush is replayed while the process runs" {
+    let s = new_store(9)
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let steps: Vec<Act> = [.Add(5), .Failing(6, 3), .Flush, .Failing(0, 0), .Add(2), .Again, .Again]
+        let left = lives(s, [steps, [Act.Start]], true, 300)?
+        assert once_each(s) && left.len() <= 2
+        let r = s.with_mutex { mut x => x.reports.clone() }
+        // The second time there was nothing to do.
+        assert r.len() == 2 && r[0].complete && r[0].entries > 0 && r[1].entries == 0
+    }
+}
+
+test "a file that was stored just before the crash is found by its intent" {
+    let s = new_store(3)
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let _ = lives(s, [[Act.Add(3), Act.HalfFlush], [Act.Start, Act.Settle], [Act.Start]], true, 10_000)?
+        assert once_each(s)
+        assert s.with_mutex { mut x => x.reports[0].entries } == 3
+    }
+}
+
+test "a sealed database keeps its files, and that is no failed attempt" {
+    let s = new_store(3)
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let second: Vec<Act> = [.Seal(true), .Start, .Again, .Again, .Again, .Again, .Seal(false), .Again]
+        let _ = lives(s, [[Act.Add(3)], second, [Act.Start]], true, 100)?
+        assert once_each(s)
+        let r = s.with_mutex { mut x => x.reports.clone() }
+        assert r[0..5].all({ x => !x.complete && x.set_aside == 0 && x.deleted == 0 }) && r[5].complete && r[5].entries == 3
+    }
+}
+
+test "a file that cannot be replayed is set aside after three attempts, and its good rows are stored" {
+    for (extra, good_behind) in [(1u64, true), (2, false)] {
+        let s = new_store(3)
+        defer std.sync.Shared.release_mutex(move s)
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+            let bad: Vec<u8> = Vec.filled(8 + extra, 0u8)
+            // Each attempt is in a process of its own, except the last two.
+            let left = lives(s, [[Act.Add(2), Act.Raw(bad), Act.Add(2)], [Act.Start], [Act.Start, Act.Again, Act.Again], [Act.Start]], true, 10_000)?
+            let r = s.with_mutex { mut x => x.reports.clone() }
+            assert r[0].set_aside == 0 && r[1].set_aside == 0 && r[2].set_aside == 1 && r[2].complete
+            assert once_each(s) == good_behind
+            assert left.count({ n => n.ends_with(".wal.failed") }) == 1 && !left.any({ n => n.ends_with(".recovery") })
+        }
+    }
+}
+
+/// Four random lives. A row can be in storage twice only when the disk failed.
+fn run_lives(seed: u64, faults: bool, power: bool) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error, std.sys.IoError } {
+    let s = new_store(seed * 0x9e37_79b9)
+    defer std.sync.Shared.release_mutex(move s)
+    let some: Act = .Random(14, faults)
+    let all: Vec<Vec<Act>> = [[some.clone()], [Act.Start, some.clone()], [Act.Start, some.clone()], [Act.Start, Act.Settle], [Act.Start]]
+    let left = lives(s, all, power, 200)?
+    let n = counts_of(s)
+    let lost = s.with_mutex { mut x => x.acked.filter({ id => !n.contains(id) }).len() }
+    let last = s.with_mutex { mut x => x.reports[x.reports.len() - 1].clone() }
+    if lost > 0 || last.entries > 0 || left.len() > 2 { return .Some("lost $lost, replayed ${last.entries}, files ${left.len()}") }
+    if !faults && !once_each(s) { return .Some("stored twice") }
+    .None
+}
+
+test "random lives" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        for seed in 1u64..121 {
+            // A new file system for each of them would be slow.
+            let r = run_lives(seed, seed % 2 == 0, seed % 4 < 2)?
+            assert r == .None
+            let old: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("/")?]
+            for name in old { std.sys.Fs.remove_tree("/$name")? }
+        }
+    }
+}
