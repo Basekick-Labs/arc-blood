@@ -11,7 +11,7 @@
 Python 3.11+, standard library only. Disk checks need a DuckDB 1.5.x CLI
 ($DUCKDB or --duckdb). See README.md for the case format.
 """
-import argparse, atexit, base64, concurrent.futures, contextlib, datetime, email.utils, getpass, gzip
+import argparse, atexit, base64, collections, concurrent.futures, contextlib, datetime, email.utils, getpass, gzip, hashlib
 import io, json, os, random, re, shutil, signal, socket, sqlite3, struct, subprocess, sys
 import tempfile, threading, time, tomllib, zlib
 from pathlib import Path
@@ -39,8 +39,8 @@ class Clock:
     since: earlier times are stored data, which is compared exactly, not masked.
     sizes: the Parquet files' sizes, for answers that report them."""
 
-    def __init__(self, refs=None, since=None, sizes=()):
-        self.refs, self.since, self.sizes = refs, since, sizes
+    def __init__(self, refs=None, since=None, sizes=(), stored=()):
+        self.refs, self.since, self.sizes, self.stored = refs, since, sizes, stored
 
     def near(self, t):
         if self.since is not None and t < self.since:
@@ -354,7 +354,7 @@ class Engine:
 
     def __init__(self, binary, rig, env):
         self.binary, self.rig, self.proc = str(Path(binary).resolve()), Path(rig), None
-        self.port = free_port()
+        self.port, self.moved = free_port(), lambda names: None
         self.env = {
             "PATH": "/usr/bin:/bin", "HOME": str(rig), "TZ": ZONE, "LANG": "en_US.UTF-8",
             "ARC_TELEMETRY_ENABLED": "false", "ARC_SERVER_HOST": "127.0.0.1",
@@ -430,23 +430,30 @@ AGED = 2 * 86400
 
 
 def age_files(root):
-    """Move the times in data files' names back by two days, unless they are
-    older: compaction leaves young files alone. Only while no server runs."""
+    """Move the times in data files' names back by two days: compaction leaves
+    young files alone. Only while no server runs. Returns {old path: new path}."""
     def sub(m):
-        t = datetime.datetime.strptime(m[1] + "+0000", "%Y%m%d_%H%M%S%z").timestamp()
-        if time.time() - t >= AGED:
-            return m[0]
-        return datetime.datetime.fromtimestamp(t - AGED, datetime.timezone.utc).strftime("_%Y%m%d_%H%M%S_") + m[2]
-    for p in sorted(Path(root).glob("[!_]*/**/*.parquet")):
-        p.rename(p.with_name(FLUSH_STAMP.sub(sub, p.name)))
+        t = datetime.datetime.strptime(m[1] + "+0000", "%Y%m%d_%H%M%S%z") - datetime.timedelta(seconds=AGED)
+        return t.strftime("_%Y%m%d_%H%M%S_") + m[2]
+    moved = {p: p.with_name(FLUSH_STAMP.sub(sub, p.name)) for p in sorted(Path(root).glob("[!_]*/**/*.parquet"))}
+    for old, new in moved.items():
+        old.rename(new)
+    return moved
 
 
 def mask_stamp(name, clock):
-    """The flush time in a data file's name, UTC, masked when it is about now, or was before `age`."""
+    """The flush time in a data file's name, UTC, masked when it is about now.
+    After n `age` steps it is n times two days before, and the mask says so."""
+    # A recorded file is dated by the recording and a new one by now: with both
+    # allowed, a recording exactly two days old would be ambiguous.
+    at = clock if not clock.stored else Clock(clock.refs[1:] if name in clock.stored else clock.refs[:1])
+
     def sub(m):
         with contextlib.suppress(ValueError):
-            t = datetime.datetime.strptime(m[1] + "+0000", "%Y%m%d_%H%M%S%z")
-            return ("_<flush>" if len(m[2]) == 9 else "_<compacted>") if clock.near(t.timestamp()) or clock.near(t.timestamp() + AGED) else m[0]
+            t = datetime.datetime.strptime(m[1] + "+0000", "%Y%m%d_%H%M%S%z").timestamp()
+            for n in range(6):
+                if at.near(t + n * AGED):
+                    return f"_<{'flush' if len(m[2]) == 9 else 'compacted'}{f'-{2 * n}d' if n else ''}>"
         return m[0]
     return FLUSH_STAMP.sub(sub, name)
 
@@ -497,8 +504,8 @@ def rig_problems(rig, wal=False):
         name = str(p.relative_to(rig))
         if not EXPECTED.fullmatch(name) and not (wal and re.fullmatch(r"data/wal(/.*)?", name)):
             out.append(f"unexpected file or directory {name}")
-        if p.is_file() and ADMIN.encode() in p.read_bytes():
-            out.append(f"the admin token is in {name}")
+        if p.is_file() and any(t.encode() in p.read_bytes() for t in (ADMIN, OTHER_ADMIN)):
+            out.append(f"an admin token is in {name}")
     db = Path(rig) / "data/arc.db"
     if db.exists() and db.stat().st_mode & 0o777 != 0o600:
         out.append(f"data/arc.db has mode {db.stat().st_mode & 0o777:o}, not 600")
@@ -714,7 +721,7 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
         if "restart" in step or "age" in step:
             err = engine.stop(signal.SIGKILL if step.get("restart") == "kill" else signal.SIGTERM)
             if "age" in step:
-                age_files(Path(rig) / "data/arc")
+                engine.moved(age_files(Path(rig) / "data/arc"))
             engine.start()
             out.append({"restart": step.get("restart", "age"), "error": err})
             continue
@@ -845,10 +852,63 @@ PHASES = ("step", "cross", "back")
 OTHER_ADMIN = "conformance-other-token-not-in-the-file"
 
 
+class Stored:
+    """What the engine before left, to see what the next one did to it."""
+    # These columns of an existing row never change.
+    FIXED = ("created_at", "query_id", "policy_id", "execution_id", "execution_time", "cutoff_date", "start_time", "end_time")
+
+    def __init__(self, rig, named, recorded=()):
+        self.data, self.named = Path(rig) / "data", named
+        self.files = self.data_files()
+        self.recorded = set(self.files) if recorded is True else set(recorded) & set(self.files)
+        self.tables = self.rows()
+
+    def data_files(self):
+        root = self.data / "arc"
+        return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).digest() for p in root.glob("[!_]*/**/*.parquet")}
+
+    def rows(self):
+        path = self.data / "arc.db"
+        if not path.exists():
+            return {}
+        with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            names = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")]
+            return {t: [dict(r) for r in db.execute(f'SELECT rowid AS "#", * FROM "{t}" ORDER BY 1')] for t in names}
+
+    def moved(self, names):
+        root = self.data / "arc"
+        names = {str(a.relative_to(root)): str(b.relative_to(root)) for a, b in names.items()}
+        self.files = {names.get(p, p): h for p, h in self.files.items()}
+        self.recorded = {names.get(p, p) for p in self.recorded}
+
+    def kept(self):
+        """How many of its data files are still there, by directory: same name, same bytes."""
+        now = self.data_files()
+        return dict(sorted(collections.Counter(str(Path(p).parent) for p, h in self.files.items() if now.get(p) == h).items()))
+
+    def problems(self):
+        """Tables the case does not name keep their rows. In the others, what is
+        fixed in a row stays."""
+        now, out = self.rows(), []
+        for t, before in self.tables.items():
+            if t not in now:
+                out.append(f"arc.db: table {t} is gone")
+            elif t in self.named:
+                after = {r["#"]: r for r in now[t]}
+                out += [f"arc.db: {t} row {r['#']}: {k} was {r[k]!r}, is {after[r['#']].get(k)!r}"
+                        for r in before if r["#"] in after for k in self.FIXED if k in r and r[k] != after[r["#"]].get(k)]
+            else:
+                a, b = ([{k: v for k, v in r.items() if k != "last_used_at"} for r in x] for x in (before, now[t]))
+                if a != b:
+                    out.append(f"arc.db: {t} changed, and the case does not name it: {body_diff(json.dumps(a), json.dumps(b))}")
+        return out
+
+
 def run_swap(case, binaries, rig, cli, strict, seed=None, recorded=None, keep=None, empty=()):
     """The phases in one directory, each by its own engine. With seed, the first
     phase is not run: its directory was recorded."""
-    out, variables, since = {}, {"admin": ADMIN}, None
+    out, variables, since, stored = {}, {"admin": ADMIN}, None, None
     if seed:
         copy_seed(seed, rig, empty)
     for phase, binary in zip(PHASES, binaries):
@@ -863,13 +923,23 @@ def run_swap(case, binaries, rig, cli, strict, seed=None, recorded=None, keep=No
         r = out[phase] = {"steps": [], "problems": []}
         engine = Engine(binary, rig, env)
         try:
+            if phase != "step":
+                stored = Stored(rig, case.get("db", ()), stored.recorded if stored else bool(recorded) or ())
+                engine.moved = stored.moved
             engine.start()
+            if phase != "step":
+                s = http(engine.port, "GET", "/api/v1/auth/verify", {"Authorization": f"Bearer {OTHER_ADMIN}"}, b"").status
+                if s != 401:
+                    r["problems"].append(f"the new bootstrap token was taken although arc.db has tokens: status {s}")
             r["steps"] = run_steps(engine, case[phase], variables, rig, strict, since)
             kill = case.get("kill", False) and phase != "back"
-            clock = Clock([time.time(), recorded or time.time()])
+            clock = Clock([time.time(), recorded or time.time()], stored=stored.recorded if stored else ())
             finish(engine, case, rig, cli, r, clock, kill)
             if case.get("db") and not kill:
                 r["db"] = database(Path(rig) / "data/arc.db", case["db"], clock)
+            if stored:
+                r["kept"] = stored.kept()
+                r["problems"] += stored.problems()
         except (OSError, sqlite3.Error, ValueError) as e:
             r["problems"].append(clip(str(e), 700))
             break                                   # the next engine would get a half-written directory
@@ -895,11 +965,12 @@ def copy_seed(seed, rig, empty=()):
 def private(data, rig, cli):
     """Refuse to record a directory that names this machine, its user or a path.
     Parquet pages are compressed, so disk contents are searched as text too."""
-    words = {str(rig), str(Path.home()), os.path.realpath(tempfile.gettempdir()), getpass.getuser(), socket.gethostname().split(".")[0], "arcx", ADMIN, OTHER_ADMIN}
+    words = {str(rig), str(Path.home()), tempfile.gettempdir(), os.path.realpath(tempfile.gettempdir()), getpass.getuser(), socket.gethostname().split(".")[0], "arcx", ADMIN, OTHER_ADMIN}
     for p in sorted(Path(data).rglob("*")):
         text = p.read_bytes() if p.is_file() else b""
         if p.suffix == ".parquet":
             text += json.dumps(readable(p, cli), ensure_ascii=False).encode()
+        # A shorter name is in some file by chance: look for that one yourself.
         found = [w for w in words if len(w) > 3 and w.encode().lower() in (text + p.name.encode()).lower()]
         if found:
             raise Mismatch(f"the recorded {p.relative_to(data)} contains {found}")
@@ -1080,7 +1151,7 @@ def check_swap(case, args, path, data, rig):
             case.get("env", {}), data.is_dir(), case.get("kill", False), sorted(case.get("db", []))):
         return ["the case changed since it was recorded; run record"], []
     masked, diffs = timeless_swap(case, want), []
-    mine = [e for e in args.exceptions if e["case"] == case["name"]]
+    mine = [e for e in args.exceptions if e["case"] in (case["name"], case["name"].removesuffix("+live"))]
     if case["half"] == "recorded":
         runs = [("on Go's data, ", [args.bin] * 3, data, want["recorded_at"], want)]
     else:
@@ -1097,7 +1168,7 @@ def check_swap(case, args, path, data, rig):
                 w["steps"], g["steps"], tag, mine if binaries[PHASES.index(phase)] == args.bin else (), args.used)
             if "disk" in w and "disk" in g:
                 diffs += [tag + d for d in compare_disk(w["disk"], g["disk"])[0]]
-            for part in ("wal", "db"):
+            for part in ("wal", "db", "kept"):
                 if w.get(part) != g.get(part):
                     diffs.append(f"{tag}{part} " + body_diff(*(json.dumps(x.get(part), ensure_ascii=False) for x in (w, g))))
     return diffs, []

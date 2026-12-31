@@ -23,7 +23,7 @@ A unit's behaviour counts as ported when its cases are marked `pass` and `confor
 | The rest of the working directory | no file that Go Arc does not leave, no file with the admin token in it (the log included), no process left behind | contents, such as `.tmp/` |
 | Reading each other's data | the engine under test on Go's directory, and that directory afterwards; Go on the engine's directory when `--go` is given. The `swap` cases do this there and back in one directory | what a token made by Go Arc is worth to the engine, and everything the engine wrote and Go must read, are checked only with `--go`, so not in CI |
 
-A mask applies only to a value of the right form and range. Clocks must be within 15 minutes of now, plus a declared offset for expiry. In `arc.db` a retention cutoff may be any whole number of days ago; the API answer checks which. Servers run in the zone `Asia/Kolkata`, so a local clock shows. A time that was already stored in Go's directory is compared exactly. A file size must be that of one measurement's own Parquet files together.
+A mask applies only to a value of the right form and range. Clocks must be within 15 minutes of now, plus a declared offset for expiry. In `arc.db` a retention cutoff may be any whole number of days ago; the API answer checks which. Servers run in the zone `Asia/Kolkata`, so a local clock shows. In API answers, a time that was already stored in Go's directory is compared exactly. In `arc.db`, in file names and in live swap cases it is masked, and a swap case checks instead that the next engine left it as it was. A file size must be that of one measurement's own Parquet files together.
 
 Known blind spots: a constant `execution_time_ms`, slow answers, fractions cut to milliseconds when Go's have more digits, panics that only reach the log, and connection reuse (every request has its own connection).
 
@@ -71,7 +71,7 @@ Things an implementer would probably get wrong:
 17. `POST /api/v1/databases` leaves `<name>/.arc-database`, containing `{"created_at":"..."}`.
 18. A token's `last_used_at` is in the server's local zone with nanosecond digits (`…+05:30`), in answers and in `arc.db`; `created_at` is UTC in whole seconds.
 19. A create refused because the token name exists uses up an id: after ids 1 to 3 and one refusal, the next token is 5.
-20. Compaction judges a file's age by the time in its name. The hourly tier leaves an hour alone while a file is younger than one hour, whatever `hourly_min_age_hours` says. A day older than a week that already has a daily file gets a second one, once its newest file is older than `daily_min_age_hours`; the first is not rewritten.
+20. Compaction judges a file's age by the time in its name. The hourly tier leaves an hour alone while a file is younger than `hourly_min_age_hours`, and values below 1 count as 1. A day older than a week that already has a daily file gets a second one, once its newest file is older than `daily_min_age_hours`; the first is not rewritten.
 
 ## Coverage
 
@@ -94,7 +94,7 @@ Things an implementer would probably get wrong:
 
 The history of a failed continuous query holds DuckDB's own message, and is compared exactly: both engines use DuckDB 1.5.6. Changing that version means recording again.
 
-Not covered yet: swapping with an Arc older than the reference, that a change moves `updated_at`, a continuous query on the Iceberg database, Prometheus remote write, the entries of `/api/v1/logs`, points of the metrics time series, a damaged or full WAL, compaction, scheduled runs of retention and continuous queries, deletes by row, S3 and Azure, clusters, TLS, load and concurrency.
+Not covered yet: swapping with an Arc older than the reference, that a change moves `updated_at`, a continuous query on the Iceberg database, Prometheus remote write, the entries of `/api/v1/logs`, points of the metrics time series, a damaged or full WAL, compaction beyond what the `swap` cases do, scheduled runs of retention and continuous queries, deletes by row, S3 and Azure, clusters, TLS, load and concurrency.
 
 ## Slices
 

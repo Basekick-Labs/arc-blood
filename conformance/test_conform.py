@@ -4,7 +4,7 @@
 Needs no server and no DuckDB: it damages the recorded answers and checks that
 each damage is reported. Run: python3 test_conform.py
 """
-import copy, datetime, email.utils, gzip, json, re, socket, struct, tempfile, threading, time, unittest
+import copy, datetime, email.utils, gzip, json, re, socket, sqlite3, struct, tempfile, threading, time, unittest
 from pathlib import Path
 
 import conform as c
@@ -302,12 +302,37 @@ class Swap(unittest.TestCase):
             c.age_files(tmp)
             self.assertEqual({p.name for p in (Path(tmp) / "db").rglob("*.parquet")}, {
                 name(now - c.AGED, "123456789.parquet"), name(now - c.AGED, "1234567890123456789_b1_daily.parquet"),
-                name(now - 5 * 86400, "1.parquet"), name(now - 5 * 86400, "123456789.parquet")})
+                name(now - 5 * 86400, "1.parquet"), name(now - 7 * 86400, "123456789.parquet")})
             self.assertEqual(sorted(p.name for p in (Path(tmp) / "_schema").rglob("*.parquet")), schema)
             clock = c.Clock([now])
-            self.assertEqual(c.mask_stamp(name(now - c.AGED, "1234567890123456789_b1_daily.parquet"), clock), "a_<compacted>_b1_daily.parquet")
+            self.assertEqual(c.mask_stamp(name(now - c.AGED, "1234567890123456789_b1_daily.parquet"), clock), "a_<compacted-2d>_b1_daily.parquet")
+            two = c.Clock([now, now - c.AGED], stored={"x"})      # a recording exactly two days old
+            self.assertEqual(c.mask_stamp(name(now - c.AGED, "123456789.parquet"), two), "a_<flush-2d>.parquet")
             self.assertEqual(c.mask_stamp(name(now, "123456789.parquet"), clock), "a_<flush>.parquet")
             self.assertNotIn("<", c.mask_stamp(name(now - 5 * 86400, "123456789.parquet"), clock))
+
+    def test_stored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "data/arc/db/m"
+            d.mkdir(parents=True)
+            for n in "abc":
+                (d / f"{n}.parquet").write_text(n)
+            db = sqlite3.connect(Path(tmp) / "data/arc.db")
+            db.executescript("""CREATE TABLE named (id INTEGER PRIMARY KEY, name TEXT, created_at TEXT);
+                INSERT INTO named VALUES (1, 'a', 'then'), (2, 'b', 'then');
+                CREATE TABLE other (id INTEGER PRIMARY KEY, x TEXT, last_used_at TEXT); INSERT INTO other VALUES (1, 'x', 'then');""")
+            was = c.Stored(tmp, ["named"])
+            self.assertEqual((was.kept(), was.problems()), ({"db/m": 3}, []))
+            db.executescript("UPDATE named SET name = 'c'; DELETE FROM named WHERE id = 2; INSERT INTO named VALUES (3, 'n', 'now'); UPDATE other SET last_used_at = 'now'; CREATE TABLE new (x)")
+            self.assertEqual(was.problems(), [])
+            (d / "a.parquet").write_text("changed")
+            (d / "b.parquet").rename(d / "b2.parquet")
+            self.assertEqual(was.kept(), {"db/m": 1})
+            for sql in ("UPDATE named SET created_at = 'now'", "INSERT INTO other VALUES (2, '', '')", "DROP TABLE other"):
+                before = c.Stored(tmp, ["named"])
+                db.executescript(sql)
+                self.assertEqual(len(before.problems()), 1, sql)
+            db.close()
 
     def test_days_ago_in_an_old_recording(self):
         now, day = time.time(), 86400
