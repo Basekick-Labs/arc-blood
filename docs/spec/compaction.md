@@ -276,6 +276,8 @@ Recovery runs at the start of every cycle, for all tiers, limited to the cycle's
 | Size differs, all inputs present | delete the output, then the manifest |
 | Size differs, an input is missing | **delete nothing**, keep the manifest, log an error; the cycle ends `failed` with `discovery_errors:1`, every cycle, until someone resolves it. Other partitions still compact |
 | Size matches | the port makes the output durable first. Then delete the inputs, then the manifest. A failed delete keeps the manifest |
+| Size matches, `empty` is set (port) | the same, but after the inputs are gone for good the output goes too, and then the manifest |
+| No output, `empty` is set and no input is there (port) | the last pass came as far as the output: delete the manifest, nothing is reported as missing |
 | The output cannot be made durable (port) | as when the size differs |
 
 - Files named by a manifest are never candidates.
@@ -370,6 +372,7 @@ Then, and every 5 s, it looks for open jobs that no process runs, those of an ea
 
 - `Merged`: queries read the new file only. The old file and the manifest are still there, and `run_background` removes them once no query reads the old file. When no row stays, the new file has the columns and no rows.
 - `Failed` with `open`: it is not known yet which file will stay. Recovery decides. Without `open`, nothing was changed.
+- When no row stays, `Replacement.empty` says so, and the manifest has `"empty": true`. The new file is published all the same: a job without an output looks like one that never published, and the old file would count again. Queries leave out both files. Once the old one is gone for good, the empty one goes too, with the directories that are empty then. A reader that does not know the field keeps the empty file.
 - Once queries read the new file, only one thing brings the old one back: the new file is found with another size than the manifest records, so the disk has damaged it. The rows that were to stay matter more. The log then has an error that names the table and says that deleted rows are visible again and the DELETE has to be repeated. That it cannot be synced again is no such reason: its bytes were synced before it got its name. The manifest says so with `"replaces": true`, which Go Arc ignores.
 - `Held`: an unfinished job has the file, or it is not known whether one has: ask `unfinished_files` once, under the hold, before the first file. The output of an open job must not be replaced or compacted: if that job were then undone, the old rows would return.
 - The new file is called `{old}_rewrite_{digits}.parquet`, without an earlier `_rewrite_{digits}` of the old name. Other names are refused, and so is a number that is not higher than that of the old name.

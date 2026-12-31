@@ -196,10 +196,13 @@ def by_hand(c, temp, **more):
 def replace(seed_dir, total):
     """A server that dies at each disk call while it replaces a file. Afterwards there is the old file or
     the new one, never both and never none, and never the old one once the DELETE was answered."""
-    first = sorted(glob.glob(seed_dir + '/db/**/*.parquet', recursive=True))[0]
-    # One keeps the first 50 rows, the other has none left.
-    for keep in (50, 0):
-        old = sql("SELECT count(*) n FROM read_parquet('%s')" % first)[0]['n']; before = str(old); after = str(keep)
+    first, other = (lambda f: (f[0], f[-1]))(sorted(glob.glob(seed_dir + '/db/**/*.parquet', recursive=True)))
+    # One keeps the first 50 rows, the second has none left, and of the third not even the new file stays. There it needs
+    # another file, or there would be no table.
+    for keep, empty in ((50, 0), (0, 0), (0, 1)):
+        names = [os.path.basename(f) for f in ([first, other] if empty else [first])]
+        old, more = [sql("SELECT count(*) n FROM read_parquet('%s')" % f)[0]['n'] for f in (first, other)]; more *= empty
+        before = str(old + more); after = str(keep + more)
         made = seed_dir + '/../made-%d.parquet' % keep
         subprocess.run([CLI, '-c', "COPY (SELECT * FROM read_parquet('%s') ORDER BY id LIMIT %d) TO '%s' (FORMAT PARQUET)" % (first, keep, made)], check=True, timeout=60)
         at = 0; again = 0; ends = collections.Counter()
@@ -207,16 +210,16 @@ def replace(seed_dir, total):
             at += 1
             c = Case(seed_dir, total); t = c.temp()
             for f in c.parquet():
-                if os.path.basename(f) != os.path.basename(first): os.remove(f)
+                if os.path.basename(f) not in names: os.remove(f)
             shutil.copy(made, t + '/made.parquet')
-            p = c.start(t, REPLACE=t + '/made.parquet', SERVER_CRASH_AT=at); out, err = p.communicate(timeout=120)
+            p = c.start(t, REPLACE=t + '/made.parquet', EMPTY=empty, SERVER_CRASH_AT=at); out, err = p.communicate(timeout=120)
             answered = 'JobOutcome.Merged' in out
             assert all(r[0] == after for r in rows_read(out)), out
             if p.returncode == 0:
                 assert answered and 'settled true' in out and not c.manifests() and len(c.parquet()) == 1, (out, c.parquet())
                 c.drop(); break
             assert p.returncode == -signal.SIGKILL, (at, p.returncode, out, err)
-            left = len(c.manifests()) == 1 and len(c.parquet()) == 2
+            left = len(c.manifests()) == 1 and len(c.parquet()) == 2 + empty
             if answered and left and not again:
                 # The next server dies as well, at each of its own disk calls. The rows stay the new ones.
                 while True:
@@ -232,11 +235,11 @@ def replace(seed_dir, total):
             assert len(r) == 2 and r[0][:3] == r[1][:3] and r[0][0] in (before, after) and r[0][0] == r[0][1] and r[0][2] == 'sure=true', (at, now)
             assert not (answered and r[0][0] == before), (at, out, now)
             files = c.parquet(); n = sql("SELECT count(*) n FROM read_parquet(%s)" % files)[0]['n']
-            assert len(files) == 1 and str(n) == r[0][0] and not c.manifests(), (at, files, n, c.manifests())
+            assert len(files) == (1 + empty if r[0][0] == before else 1) and str(n) == r[0][0] and not c.manifests(), (at, files, n, c.manifests())
             ends['old' if r[0][0] == before else 'new after the answer' if answered else 'new before the answer'] += 1
             c.drop()
         assert again > 1 and ends['old'] and ends['new after the answer'] and ends['new before the answer'], ends
-        print('replaced by %d rows: every disk call up to %d, then up to %d of the next server: %s' % (keep, at - 1, again - 1, dict(ends)))
+        print('replaced by %s: every disk call up to %d, then up to %d of the next server: %s' % ('nothing' if empty else '%d rows' % keep, at - 1, again - 1, dict(ends)))
 
 def random_kills(seed_dir, total):
     whole = 0
