@@ -259,6 +259,20 @@ def holding():
     p.flag("full", False)
     ok("and comes again", p.wait(lambda: p.stored("b") == ["B" * 100] and p.stored("a")[-1] == "A" * 100, 30), p.stored())
 
+    # One of which a part is stored stays all the same: with a repetition that part would come again.
+    n, before = p.logged("too many messages wait"), p.status("b").split("reconnects=")[1].split()[0]
+    p.flag("full")
+    b.publish("a/x", "A" * 100)
+    p.until("a", "waiting=[the buffer")
+    b.publish("b/x", "part" + "B" * 100)
+    p.wait(lambda: "first half" in p.stored("b"))
+    time.sleep(1.5)
+    s = p.status("b")
+    p.flag("full", False)
+    p.wait(lambda: "second half" in p.stored("b"))
+    ok("a message of which a part is stored is not given back", p.stored("b")[-2:] == ["first half", "second half"] and f"reconnects={before} " in s and p.logged("too many messages wait") == n, (s, p.stored("b")))
+    p.wait(lambda: p.stored("a").count("A" * 100) == 2)
+
     p.flag("full")
     b.publish("a/x", "over a restart")
     b.publish("b/x", "over a restart")
