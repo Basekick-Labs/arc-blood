@@ -126,6 +126,17 @@ Common rules:
 
 The requests for this are in `pkg/arc_s3` (`begin`, `push`, `complete`, `settle`), with the mark in `x-amz-meta-arc-upload`; `S3Storage` turns their `unsure` into `OutcomeUnknown`. On SeaweedFS, 60 last requests ran against an abort: whenever the abort succeeded and the object was missing, it stayed missing, and in 8 cases the abort succeeded although the object had been stored, which the look showed **[run]**. This needs a store where an abort and a last request exclude each other: SeaweedFS from 4.52 on. MinIO was not tried. AWS was not tried. Go sends one PUT up to 100 MiB. **[diff]**
 
+**A write with a condition** is for a small object that several may change, such as a note of who owns a table. `read_version` gives the content and its version, and `write_if` stores new content only while the object still has that version, or while there is none.
+
+- On S3 the version is the `ETag`, and the conditions are `If-Match` and `If-None-Match: *`. 412, and 404 to `If-Match`, mean that somebody else was faster, unless the object has exactly the bytes that were sent: a proxy can send a request twice and give the answer to the second. So the object is read then, too. 409 `ConditionalRequestConflict` is tried again.
+- When an answer was lost, the object is read. If it has exactly the bytes that were sent, they are stored. Otherwise it is `OutcomeUnknown`: a late request can still take effect while the version it names is there.
+- Each content must have random bytes in it, new ones for each call. An `ETag` can come from the content alone: an object that gets back an older content has its old version again, and a late request would hit it. And two writers with equal bytes, such as the same next count, would both be told that theirs is stored.
+- Such an object must never be deleted: an older request to create it can still arrive and would succeed. A content that says "nobody" takes the place of a deletion.
+- A store that does not know these conditions refuses them with 501 (`Unsupported`), or ignores them and always writes. `keeps_conditions` tries it out with five writes, one after another, to an object of its own. It cannot find a store that looks first and writes later.
+- A local store answers `Unsupported`.
+
+On SeaweedFS, three tasks added five times each to one counter while others were faster six times, and none was lost; when two, three or eight wrote at once, exactly one succeeded in each of 12 rounds with `If-Match` and 15 with `If-None-Match` **[run]**. The refused ones waited up to 2 s. AWS was not tried.
+
 **The layer** (`S3Storage` in `pkg/arc_s3`) answers for the stores it was given and passes calls for all others on. The server uses it for the hot store, see section 9a.
 
 - The keys are asked for at the start of every operation and for each part and block (`Keys`), so they can change while the server runs. The tries of one request use the same.
