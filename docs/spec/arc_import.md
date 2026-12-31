@@ -1,7 +1,7 @@
 # Bulk imports
 
 Reference: Go Arc at 047188b2. Paths are relative to that tree. The port has all four formats and the
-statistics; for Parquet files, `ingest.decimal_columns` follows.
+statistics.
 **[O]** observed against a binary built from that commit; **[R]** read in the source only.
 `pkg/arc_import/golden_tests.blood` has recorded results of Go Arc's parsers; `golden/cases.py` and
 `golden/golden_test.go` make that file.
@@ -250,5 +250,15 @@ holds binary values, and a spelling of a measurement that the storage cannot tak
 - Parquet: these are refused before a row is written: a value larger than 32 MB (400); blocks of 2,048 rows that hold more than 128 MB, or than an import may use if that is less, but at least 32 MB (413), where a number counts 8 bytes and a UUID 36; a footer over 32 MB, or more than 200,000 column chunks (413); a page, a dictionary or a number of columns that needs more memory than an import may use (413; 503 with `Retry-After: 5` while another import runs); more than an hour for one reading (413).
 - Parquet: unsigned integers above 2^63-1 (400), and timestamps that microseconds can't hold (422, or 400 for nanoseconds with a zone), are refused, and so is text that is not valid UTF-8 (422).
 - Parquet: large text, text with a dictionary and durations are accepted. Nested types are named without what they hold: `list`, `map`, `struct`.
-- Parquet: `ingest.decimal_columns` is not looked at. Integers of a CSV or line protocol file go to such a column as in a write, see `ingest.md`, section 5a. What a stored column cannot take is found before the first row is written, also when a line protocol file has several measurements. **[diff]**
+- **Decimals**: `ingest.decimal_columns` counts for every format, and so does a column that is stored as DECIMAL without a setting. Every value is checked before the first row is written.
+
+  | Format | With the setting | A value that does not fit |
+  |---|---|---|
+  | Parquet | as in Go **[O]**: a decimal of the file keeps every digit, other numbers and texts are rounded as in a write | 400, with Go's text |
+  | line protocol | as in Go **[O]**; numbers and texts can be mixed | 500, with Go's text; nothing is written, also when other measurements come first **[diff]** |
+  | CSV | decimals, read from the text of the cell; an empty cell is NULL **[diff]** | 400 with the row **[diff]** |
+  | TLE | decimals **[diff]** | 400 **[diff]** |
+
+  Go applies the setting to Parquet and line protocol, and does not look at the stored type of a column without a setting. **[diff]** Parquet text with a dictionary and durations are taken here for a decimal column too. **[diff]**
+- Integers of a CSV or line protocol file go to a DATE or TIMESTAMP column as in a write, see `ingest.md`, section 5a. What a stored column cannot take is found before the first row is written, also when a line protocol file has several measurements. **[diff]**
 - Parquet: what a damaged file is told is DuckDB's text, or `the file is damaged`; status and the text before it are Go Arc's. If several columns have a wrong `geo` encoding, the first in the file is told.

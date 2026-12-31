@@ -31,9 +31,12 @@ struct Found {
     /// The spelling of each column by its folded name.
     folds: std.SecureMap<str, str>
     name_bytes: u64
+    rows: u64
+    /// Why a decimal column cannot take a value. It is told after the permissions.
+    fault: Option<Failure>
 }
 
-priv struct FoundColumn { name: str, kind: ingest.Kind, days: bool = true }
+priv struct FoundColumn { name: str, kind: ingest.Kind, days: bool = true, decimal: Option<ingest.DecimalSpec> = .None }
 
 /// `at` is where the last line had the column: most lines are alike.
 priv fn Found.column(f: Found, at: u64, name: str) -> Option<u64> {
@@ -101,7 +104,7 @@ priv fn Scan.take(mut s: Scan, l: ingest.Line, database: str, caller: server.Cal
             s.index.insert(name.clone(), s.found.len())
             s.found.push(Found {
                 allowed: ingest.WriteCheck.may_write(caller, database, name),
-                name, columns: [], index: std.SecureMap.with_key(s.key), folds: std.SecureMap.with_key(s.key), name_bytes: 0,
+                name, columns: [], index: std.SecureMap.with_key(s.key), folds: std.SecureMap.with_key(s.key), name_bytes: 0, rows: 0, fault: .None,
             })
             s.kept += 1
             s.found.len() - 1
@@ -120,13 +123,14 @@ priv fn Scan.take(mut s: Scan, l: ingest.Line, database: str, caller: server.Cal
     }
     place = 0
     for t in l.tags {
-        s.found[at].observe(m, place, t.key.text, .Str(t.value.clone()))?
+        s.found[at].observe(m, database, place, t.key.text, .Str(t.value.clone()))?
         place += 1
     }
     for f in l.fields {
-        s.found[at].observe(m, place, f.column.text, f.value)?
+        s.found[at].observe(m, database, place, f.column.text, f.value)?
         place += 1
     }
+    s.found[at].rows += 1
     s.kept += s.found[at].columns.len() - had
 }
 
@@ -134,8 +138,9 @@ priv fn Scan.take(mut s: Scan, l: ingest.Line, database: str, caller: server.Cal
 /// permissions, because the answer names stored columns.
 fn Scan.check_content(s: Scan, database: str, stop: || -> bool) needs { ingest.FlushStore, ingest.Schemas } fails { Failure } {
     for f in s.found {
+        if f.fault is .Some(e) { fail e.clone() }
         let columns: Vec<ingest.Column> = []
-        for c in f.columns { columns.push(sample(c.name, c.kind, true, c.days)) }
+        for c in f.columns { columns.push(if c.decimal is .Some(s) { decimal_sample(c.name, s) } else { sample(c.name, c.kind, true, c.days) }) }
         if ingest.batch_fault(database, f.name, ingest.Batch { time: [], columns: [] }, false) is .Some(.Content { message }) { fail failure(400, message) }
         check_columns(database, f.name, move columns, "")?
         if stop() { fail stopping() }
@@ -183,18 +188,31 @@ priv fn Found.check_name(mut f: Found, m: str, key: ingest.Name, column: ingest.
 }
 
 /// The first value of a column decides its type.
-priv fn Found.observe(mut f: Found, m: str, place: u64, name: str, v: ingest.Value) fails { Failure } {
+priv fn Found.observe(mut f: Found, m: str, database: str, place: u64, name: str, v: ingest.Value) needs { ingest.Schemas } fails { Failure } {
     let at = match f.column(place, name) {
         .Some(i) => i,
         .None => {
             let kind: ingest.Kind = match v { .Int(_) | .Uint(_) => .Int, .Float(_) => .Float, .Bool(_) => .Bool, _ => .Str }
             f.index.insert(name.clone(), f.columns.len())
-            f.columns.push(FoundColumn { name: name.clone(), kind })
+            let decimal: Option<ingest.DecimalSpec> = .None
+            // Without the right to write, the request is refused anyway.
+            if f.allowed {
+                match move (try decimal_for(database, f.name.clone(), name, "")) {
+                    .Ok(d) => if d is .Some(d) { decimal = .Some(d.spec) },
+                    .Err(e) => if f.fault is .None { f.fault = .Some(e.clone()) },
+                }
+            }
+            f.columns.push(FoundColumn { name: name.clone(), kind, decimal })
             f.columns.len() - 1
         }
     }
     let kind = f.columns[at].kind
-    if !ingest.fits(kind, v) {
+    if f.columns[at].decimal is .Some(s) {
+        if (try s.of_value(v, f.rows)) is .Err(e) { if f.fault is .None {
+            // The status is Go Arc's.
+            f.fault = .Some(failure(500, "${Format.Lines.what("")}: ${ingest.decimal_fault(f.name, name, e.why)}"))
+        } }
+    } else if !ingest.fits(kind, v) {
         let (type, text): (str, str) = match v {
             .Int(x) => ("int64", "$x"),
             .Uint(x) => ("uint64", "$x"),
@@ -218,9 +236,12 @@ fn write_lines(i: ingest.Import, job: LinesJob, data: [u8], fault: Option<Fault>
     let key = job.scan.key
     let pieces = Pieces.open(data, fault, job.max_size)?
     let l = ingest.Line.new(key)
+    let decimals = ingest.DecimalColumns.none()
+    for f in job.scan.found { for c in f.columns { if c.decimal is .Some(s) { decimals.put(f.name, c.name, s) } } }
     while pieces.next(data, job.max_size, { => cancelled() })? is .Some(r) {
         let text = pieces.text(data, r)
         let points = ingest.Points.new(key, std.bytes.count_byte(text, '\n') + 1)
+        points.with_decimals(decimals.clone())
         let typed: std.SecureMap<str, bool> = std.SecureMap.with_key(key)
         let at: u64 = 0
         while next_point(text, mut at, job.options, { => std.sys.Clock.wall().ns / 1000 }, mut l) {
@@ -236,7 +257,8 @@ fn write_lines(i: ingest.Import, job: LinesJob, data: [u8], fault: Option<Fault>
         // The first pass has refused all that would be dropped here.
         if !drops.is_empty() { fail w.refused("", std.text.from_utf8_lossy(drops[0].text())) }
         for b in move built {
-            let ingest.Built { measurement, batch } = move b
+            let ingest.Built { measurement, batch, fault } = move b
+            if fault is .Some(why) { fail w.refused("", std.text.from_utf8_lossy(why)) }
             w.add(i, measurement.text, move batch)?
         }
         w.go_on()?
