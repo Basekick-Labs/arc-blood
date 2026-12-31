@@ -121,6 +121,7 @@ typedef struct arc_result {
     node *nodes;
     uint32_t count, cap;
     buf types;
+    uint64_t given; /* rows handed out so far */
 } arc_result;
 
 static pthread_mutex_t dbs_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -223,6 +224,7 @@ static bool describe(arc_result *r, duckdb_logical_type t, const char *name, uin
     put_u32(b, values);
     for (uint32_t i = 0; i < values; i++) {
         char *v = duckdb_enum_dictionary_value(t, i);
+        if (!v) return false; /* no memory for the copy */
         put_text(b, v);
         duckdb_free(v);
     }
@@ -241,6 +243,10 @@ static bool describe(arc_result *r, duckdb_logical_type t, const char *name, uin
         default:
             c = duckdb_struct_type_child_type(t, i);
             child = owned = duckdb_struct_type_child_name(t, i);
+            if (!child) {
+                duckdb_destroy_logical_type(&c);
+                return false;
+            }
         }
         bool ok = describe(r, c, child, depth + 1);
         duckdb_destroy_logical_type(&c);
@@ -643,7 +649,18 @@ static uint32_t bind_node(arc_result *r, uint32_t at, duckdb_vector v, uint64_t 
     return next;
 }
 
-/* Moves to the next chunk and returns its row count; 0 at the end. */
+/* DuckDB gives no chunk at the end and also when it fails to give one. After a failure the result
+ * has an error; 0 when it has none. */
+uint64_t arc_duck_result_error(uint64_t h) {
+    const char *why = duckdb_result_error(&RESULT(h)->r);
+    return why && *why ? text_new(why) : 0;
+}
+
+/* The second check: a result is complete before its first chunk, so its row count is final. */
+uint64_t arc_duck_result_rows(uint64_t h) { return duckdb_row_count(&RESULT(h)->r); }
+uint64_t arc_duck_given(uint64_t h) { return RESULT(h)->given; }
+
+/* Moves to the next chunk and returns its row count; 0 when there is none. */
 uint64_t arc_duck_next(uint64_t h) {
     arc_result *r = RESULT(h);
     for (;;) {
@@ -655,6 +672,7 @@ uint64_t arc_duck_next(uint64_t h) {
         uint32_t at = 0;
         for (idx_t i = 0; at < r->count; i++)
             at = bind_node(r, at, duckdb_data_chunk_get_vector(r->chunk, i), rows);
+        r->given += rows;
         return rows;
     }
 }
