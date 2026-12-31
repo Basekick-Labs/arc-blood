@@ -19,7 +19,7 @@ The file name says nothing: a file has the same key in both stores. **A row in `
 
 **One rule carries the rest: a hot file whose key is `cold` or `removing` never counts**, wherever it comes from: a move that is not over, a restore, an old data directory. Queries leave it out, and so does everybody else who lists hot files to rewrite, delete or copy them.
 
-- `tier_files` (`hot` and `cold`), `tier_migrations`, `tier_state` and `tiering_policies` have Go Arc's columns and indexes. `tier_moves` is this server's own table: `copying` and `removing`, size, number of rows, time of the newest row.
+- `tier_files` (`hot` and `cold`), `tier_migrations`, `tier_state` and `tiering_policies` have Go Arc's columns and indexes. `tier_moves` and `tier_stays` (section 4) are this server's own tables. `tier_moves` has `copying` and `removing`, size, number of rows, time of the newest row.
 - Hot rows are only for the routes. The truth there is the listing of the hot store.
 - An object without a `cold` row never counts, and finding one never writes a row, except in section 5.
 
@@ -89,8 +89,22 @@ Used by DELETE, retention and the deletion of a database. It works for each `col
 - **Retention, DELETE and the deletion of a database** reach moved files as well, by section 3, with or without a license. When the cold store does not answer or is not in the settings, they say so and never report success while cold rows remain: DELETE with 207 and `cold_not_examined`, retention with an error in its run, and the deletion of a database is refused.
 - **At the start** the server warns when tiering is on without a license: no more files are moved, and how many are in cold.
 
-**Moving files back (proposal, needs a decision).** Go Arc has no such way: `migrate` takes only hot to cold, and `hot_only` leaves moved files where they are. Here `POST /api/v1/tiering/migrate` with `from_tier` `cold` and `to_tier` `hot` would do it, by admins and without a license, so that nobody depends on one to get their data back. It is a move in the other direction with the same steps:
-download to a file that no listing shows, check its size, sync; under the hold, put it in place, where it does not count yet, and sync the directory; one transaction turns `cold` into `hot` with the object as a leftover to delete; sync; then the receipt and the object go. It needs free disk space, so it asks the disk gate first. The age rule must not move the file away again: the database has to be `hot_only`, or the request is refused.
+**Moving files back. Difference:** Go Arc has no such way: `migrate` takes only hot to cold, and `hot_only` leaves moved files where they are. Here `POST /api/v1/tiering/migrate` with `"from_tier":"cold"` and `"to_tier":"hot"` does it, for all, one database or one measurement, by admins and **without a license**. `dry_run` works too.
+
+**Do this before you turn tiering off, or go back to a server without it.** When it is done, `GET /api/v1/tiering/status` shows no cold files.
+
+- **Room first.** The sizes of all files of the request, and what the disk gate keeps free, must fit on the disk. Otherwise nothing is moved, and the answer is 507 with the bytes needed, free and missing. The gate is asked again before each file, since others write too; if it refuses then, the answer says how many files were moved and how many bytes are missing.
+- **They stay.** The request writes a row to `tier_stays` for what it named: everything, the database or the measurement. Automatic rounds move nothing of that any more, new files included. A mark on single files would not do: compaction makes new files of them. It is written before the first file is moved.
+- **It ends** when an admin moves that database or measurement, or something that contains it, to cold by hand (`migrate` from hot to cold), or sets or deletes the policy of the database. `status` and the effective policy show it.
+
+One file, in the slot:
+
+1. Raise the epoch, once per request. Download to a file that no listing shows, check its size, sync it.
+2. Hold the day. Put the file in place and sync the directory. Its key is `cold`, so it does not count yet.
+3. One transaction: `hot`, and `copying` for the object, which is a leftover now. Change `Cold`, release the hold, sync.
+4. Wait for the queries, delete the receipt, then the object, then the `copying` row.
+
+After a crash before 3 the object counts, and the first round deletes the hot copy. After that the hot file counts.
 
 ## 5. When `arc.db`, the files and the objects do not belong together
 
@@ -124,12 +138,12 @@ At the start they are compared. Fine is: the confirmed number equals the file's;
 
 All keys of `tiered_storage.*` with Go Arc's defaults: a move at 02:00 UTC every day, files older than 30 days, 4 at once, 100 in a batch, `scan_timeout` and `migration_timeout` 2 h, history for 90 days. `azure` and `gcs` as backend stop the start until they are ported.
 
-All routes need admin and the license. Route ids 1100-1199.
+All routes need admin and the license, except for moving back and `status`, which work without one. Route ids 1100-1199.
 
 | Route | |
 |---|---|
 | `GET /api/v1/tiering/status`, `/files`, `/stats` | state, files (at most 100 without `limit`), numbers and the last 10 moves |
-| `POST /api/v1/tiering/migrate` | moves now; `database`, `measurement`, `dry_run`; 409 while a round runs |
+| `POST /api/v1/tiering/migrate` | moves now, or back; `database`, `measurement`, `dry_run`; 409 while a round runs |
 | `POST /api/v1/tiering/scan`, `/reconcile` | updates the hot rows; finishes open moves |
 | `GET /api/v1/tiering/policies`, `GET`, `PUT`, `DELETE .../{database}`, `GET .../{database}/effective` | age or `hot_only` for one database |
 
@@ -155,6 +169,9 @@ Each step is a PR that changes nothing for a server without cold storage.
 3. Epoch, owner, and the check of section 5.
 4. Moves, with a process that is killed after each write.
 5. Taking out of cold: retention, DELETE, databases. Backup and restore.
-6. S3, then `tiered_storage.enabled` no longer stops the start.
+6. Moving back.
+7. S3 in the server, then `tiered_storage.enabled` no longer stops the start.
+
+Moves (4) wait until the S3 store runs in the server. Step 1 and `dry_run` can come first.
 
 Tests that decide: each line of the tables in sections 2 and 5; a crash model where every commit that was not synced is lost; queries that count rows without a pause while files move; compaction, DELETE, retention and the deletion of a database against a move of the same day; an S3 that loses answers of uploads and deletes; a full disk and a locked `arc.db`.
