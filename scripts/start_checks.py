@@ -70,6 +70,7 @@ with socket.socket() as taken:
 refused("a name as host", "server.host is not an address to listen on: example.org", ARC_SERVER_HOST="example.org")
 refused("an address of another machine", "Cannot listen on server.host \"192.0.2.1\"", ARC_SERVER_HOST="192.0.2.1", ARC_SERVER_PORT=free_port())
 refused("a port that does not exist", "server.port: address 70000: invalid port", ARC_SERVER_PORT="70000")
+refused("a key for MQTT passwords that cannot be read", "ARC_ENCRYPTION_KEY must be 32 bytes in base64", ARC_MQTT_ENABLED="true", ARC_ENCRYPTION_KEY="c2hvcnQ=")
 refused("an unknown sync mode of the log", "wal.sync_mode must be fsync, fdatasync or async, got \"none\"", ARC_WAL_ENABLED="true", ARC_WAL_SYNC_MODE="none")
 
 with tempfile.TemporaryDirectory() as where:

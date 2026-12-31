@@ -1,0 +1,158 @@
+/// The files of a restore are copied next to the data while the server goes on. Nothing that anybody reads changes here.
+namespace backup
+
+/// A copy of a file of the backup, waiting in `_restore_staging/`. The backup does not change, so it stays good.
+@derive(Eq, Show)
+struct Put { number: u64, size: u64, sha256: str }
+
+/// What tells whether a file is still the one that was read. Arc never changes a data file in place.
+@derive(Eq, Show, Copy)
+struct Mark { size: u64, dev: u64, inode: u64, inode_hi: u64, modified: std.time.Timestamp }
+
+/// `number` in a [[Put]] is only a name: the numbers of the journal are given when it is known what is needed.
+/// Make a new one after each [[prepare_swap]], which empties the directory.
+struct Stage {
+    backup_id: str
+    root: str
+    next: u64 = 0
+    files: Map<str, Put>
+    /// Files in storage whose bytes are those of the backup.
+    alike: Map<str, Mark>
+}
+
+fn new_stage(backup_id: str, root: str) -> Stage { Stage { backup_id: backup_id.clone(), root: root.clone(), files: Map.new(), alike: Map.new() } }
+
+/// Not a number alone, so that it is not taken for an entry of the journal.
+fn waiting_key(number: u64) -> str { "$STAGING_DIR/s$number" }
+
+/// The files of the backup that the restore needs and that are not copied yet. In a replace that includes a file that is in
+/// storage with the right size, unless its bytes were compared. It reads no contents, so it can
+/// be asked while the databases take no writes.
+fn not_staged(s: Stage, w: Work, mode: Mode) -> Vec<Kept> needs { std.sys.Fs } {
+    let out: Vec<Kept> = []
+    for k in w.compared.add { if !s.files.contains(k.key) { out.push(k.clone()) } }
+    if mode != .Replace { return out }
+    for k in w.compared.same { if !s.files.contains(k.key) && !is_alike(s, k.key) { out.push(k.clone()) } }
+    let changed: Set<str> = Set.new()
+    for c in w.compared.changed { let _ = changed.insert(c.key.clone()) }
+    for k in w.held.files { if changed.contains(k.key) && !s.files.contains(k.key) { out.push(k.clone()) } }
+    out
+}
+
+/// Whether the file in storage was compared with the backup, and is still that file.
+fn is_alike(s: Stage, key: str) -> bool needs { std.sys.Fs } {
+    let (then, now) = (s.alike.get_cloned(key), mark_of("${s.root}$key"))
+    then is .Some(_) && then == now
+}
+
+priv fn mark_of(path: str) -> Option<Mark> needs { std.sys.Fs } {
+    // A data file can be behind a link.
+    let .Ok(st) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) else { return .None }
+    .Some(Mark { size: st.len, dev: st.dev, inode: st.inode, inode_hi: st.inode_hi, modified: st.modified })
+}
+
+/// Copies what [[not_staged]] names, after [[prepare_swap]]. `room` says how many bytes may be written, `.None` when that
+/// is not known. It can be called again when the files in storage have changed.
+fn stage(mut s: Stage, w: Work, mode: Mode, room: || -> Option<u64>, stop: || -> Option<str>) needs { storage.Storage, std.sys.Fs } fails { CannotRestore } {
+    let there: Set<str> = Set.new()
+    for k in w.compared.same { let _ = there.insert(k.key.clone()) }
+    let wanted: Vec<Kept> = []
+    let bytes: u64 = 0
+    for k in not_staged(s, w, mode) {
+        if there.contains(k.key) && has_same_bytes(mut s, k, stop)? { continue }
+        bytes = bytes.saturating_add(k.size)
+        wanted.push(k.clone())
+    }
+    if wanted.is_empty() { return }
+    for k in wanted {
+        // Again for each, because ingest goes on meanwhile.
+        if room() is .Some(free) && bytes > free { fail CannotRestore { text: "the restore still needs $bytes bytes on the disk of the data, and $free are free. The old files stay until the new ones are in their places" } }
+        let number = s.next
+        s.next += 1
+        let (sha256, size) = copy_between(k.key, STORE, "${s.backup_id}/data/${k.key}", .Hot, waiting_key(number), .Some(k.size), stop) catch { e => fail CannotRestore { text: e.text } }
+        if k.sha256 is .Some(want) && want != sha256 {
+            let _: Option<()> = try storage.Storage.delete(.Hot, waiting_key(number))
+            fail CannotRestore { text: "${k.key} in the backup is damaged: its SHA-256 is $sha256, and $LIST_FILE says $want" }
+        }
+        bytes -= k.size
+        s.files.insert(k.key.clone(), Put { number, size, sha256 })
+    }
+}
+
+/// Without a checksum in the backup nobody can tell, so then the file is copied.
+priv fn has_same_bytes(mut s: Stage, k: Kept, stop: || -> Option<str>) -> bool needs { storage.Storage, std.sys.Fs } fails { CannotRestore } {
+    let .Some(want) = k.sha256 else { return false }
+    let .Some(before) = mark_of("${s.root}${k.key}") else { return false }
+    if sha256_of(k.key, stop)? != .Some(want.clone()) { return false }
+    // If it was replaced meanwhile, the mark no longer fits, and `is_alike` says no.
+    s.alike.insert(k.key.clone(), before)
+    true
+}
+
+/// `.None` when the file is gone or cannot be read: then the one of the backup takes its place.
+priv fn sha256_of(key: str, stop: || -> Option<str>) -> Option<str> needs { storage.Storage } fails { CannotRestore } {
+    let r = match move (try storage.Storage.open(.Hot, key, 0)) { .Ok(r) => move r, .Err(_) => return .None }
+    defer storage.Storage.close(move r)
+    let hash = std.crypto.Sha256.new()
+    loop {
+        if stop() is .Some(why) { fail CannotRestore { text: why } }
+        let .Ok(bytes) = move (try storage.Storage.next(mut r, CHUNK)) else { return .None }
+        if bytes.is_empty() { return .Some(std.enc.hex_32(hash.finish())) }
+        hash.update(bytes.view_of())
+    }
+}
+
+/// Refuses a restore whose files cannot be renamed to where they belong, or away from there: a database can be on another
+/// file system, on another mount of the same one, or in a directory of another user. `keys` are all that come or go.
+///
+/// It tries that with a file of its own. The list of the directories is on the disk before, so [[clear_swap]] finds the
+/// file when the server is killed meanwhile.
+fn check_renames(root: str, keys: Vec<str>) needs { std.sys.Fs } fails { CannotRestore } {
+    let dirs: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for key in keys {
+        // A directory that is not there is made in the nearest one that is.
+        let dir = above_of("$root$key")
+        while dir.len() >= root.len() && !is_there(dir) { dir = above_of(dir) }
+        if dir.contains("\n") { fail CannotRestore { text: "the name of $dir has a line break, and a restore cannot handle that" } }
+        if seen.insert(dir.clone()) { dirs.push(dir) }
+    }
+    let at = dirs.len()
+    let done = try {
+        write_synced("$root$STATE_DIR", PROBES, std.bytes.of_str(std.text.join(dirs, "\n")))?
+        write_synced("$root$STAGING_DIR", PROBE, Vec.new())?
+        for i in 0..dirs.len() {
+            at = i
+            std.sys.Fs.rename("$root$STAGING_DIR/$PROBE", "${dirs[i]}/$PROBE")?
+            std.sys.Fs.rename("${dirs[i]}/$PROBE", "$root$STAGING_DIR/$PROBE")?
+        }
+        at = dirs.len()
+        remove_probes(root)?
+    }
+    if done is .Err(e) {
+        let why = e.kind.message()
+        // What stays is found by the next restore or the next start.
+        let _: Option<()> = try remove_probes(root)
+        if at == dirs.len() { fail CannotRestore { text: "${e.path}: $why" } }
+        fail CannotRestore { text: "files cannot be renamed between $root$STAGING_DIR and ${dirs[at]}: $why. A restore needs all databases on one file system, in one mount, and must be allowed to change their directories" }
+    }
+}
+
+const PROBE: str = "_restore_probe"
+const PROBES: str = "probes"
+
+/// Removes what [[check_renames]] has left, and its list last.
+fn remove_probes(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(list) = read_file("$root$STATE_DIR/$PROBES")? else { return }
+    for dir in std.text.from_utf8_lossy(list).split("\n") {
+        // The database can be gone.
+        if !is_there(dir) { continue }
+        if kind_of("$dir/$PROBE")? is .Some(.File) { std.sys.Fs.remove("$dir/$PROBE")? }
+        // Also when it is not there: a power loss could bring it back when the list is gone.
+        sync_dir(dir)?
+    }
+    if kind_of("$root$STAGING_DIR/$PROBE")? is .Some(_) { std.sys.Fs.remove("$root$STAGING_DIR/$PROBE")? }
+    std.sys.Fs.remove("$root$STATE_DIR/$PROBES")?
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(_) }

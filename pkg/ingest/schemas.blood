@@ -33,11 +33,37 @@ pub shareable service Schemas {
     fn hold(database: str, window_ns: u64) -> Hold;
     /// Ends [[Schemas.hold]]. `gone`: the database was deleted, and is forgotten.
     fn release(database: str, gone: bool);
+    /// Call it before data files are read for [[Schemas.rebuilt]].
+    fn rebuild_begins(database: str, measurement: str) -> RebuildStart;
+    /// Adds the columns that the data files have to the anchor. `since` is from [[Schemas.rebuild_begins]].
+    /// `complete`: no other column is in a file that was stored before; it counts when the files that are being
+    /// written now have reported their columns. `replace`: an anchor that cannot be decoded is set aside.
+    fn rebuilt(database: str, measurement: str, since: u64, columns: [SchemaColumn], complete: bool, replace: bool) -> Rebuilt;
 }
 
 /// Whether an anchor of a held database may still be written.
 @derive(Copy, Eq, Show)
 pub enum Hold { Free, Busy, Unclear }
+
+@derive(Copy, Eq, Show)
+pub enum RebuildStart {
+    Go { since: u64 }
+    /// There is an anchor that cannot be decoded.
+    Damaged { since: u64 }
+    /// The database is being deleted.
+    Held
+}
+
+@derive(Copy, Eq, Show)
+pub enum Rebuilt {
+    Stored
+    /// The columns are noted, and the anchor could not be written yet.
+    Waiting
+    /// There is an anchor that cannot be decoded, and `replace` was false. Nothing is noted.
+    Damaged
+    /// A database was deleted since, or is being deleted. Nothing is noted.
+    Deleted
+}
 
 /// Measurements kept in memory. Dropping one costs a read of its anchor at its next use.
 const MAX_KNOWN: u64 = 10_000
@@ -87,6 +113,10 @@ struct Known {
     epoch: u64 = 0
     /// Files whose columns went to `waiting`.
     arrivals: u64 = 0
+    /// Those of them that the stored anchor has.
+    saved: u64 = 0
+    /// Which of them brought the columns of the rebuild that runs.
+    rebuilt_at: Option<u64> = .None
     /// What the anchor said about columns with these types. One that the anchor calls BOOLEAN later, because
     /// files disagree, stays here.
     fixed: std.BTreeMap<str, arrow.DataType> = std.BTreeMap.new()
@@ -96,6 +126,12 @@ struct Known {
     asked: bool = false
     /// They are not asked again until then.
     ask_at: u64 = 0
+    /// All data files were read. The anchor is complete when none of these files is being written any more.
+    complete_after: Option<Vec<str>> = .None
+    /// An anchor that cannot be decoded is to be set aside.
+    replace: bool = false
+    /// The copy of it that was made for a try that failed.
+    kept_as: str = ""
 }
 
 priv struct Registry {
@@ -225,6 +261,53 @@ pub layer Schemas.Live(on: bool): Schemas needs { FlushStore, std.sys.Clock, std
         }
     }
 
+    fn rebuild_begins(database: str, measurement: str) -> RebuildStart {
+        let db = fold_name(database)
+        let id = "$database/$measurement"
+        load(on, state, id, database, measurement, true)
+        state.with_mutex { mut r =>
+            let since = r.forgotten
+            let i = r.slot(id)
+            let all = r.known.values_view_mut()
+            all[i].rebuilt_at = .None
+            if r.held.contains(db) { .Held } else if r.known.get_view_str(id) is .Some(k) && k.broken { .Damaged { since } } else { .Go { since } }
+        }
+    }
+
+    fn rebuilt(database: str, measurement: str, since: u64, columns: [SchemaColumn], complete: bool, replace: bool) -> Rebuilt {
+        if !on { return .Waiting }
+        let id = "$database/$measurement"
+        let db = fold_name(database)
+        load(on, state, id, database, measurement, true)
+        let mine = false
+        let answer: Option<Rebuilt> = state.with_mutex { mut r =>
+            if r.forgotten != since || r.held.contains(db) { return .Some(.Deleted) }
+            let i = r.slot(id)
+            let all = r.known.values_view_mut()
+            if all[i].broken && !replace { return .Some(.Damaged) }
+            // Asked again, it only looks whether they are written by now.
+            if all[i].rebuilt_at is .Some(at) { if all[i].saved >= at { return .Some(.Stored) } } else {
+                let list = all[i].respelled(columns)
+                for c in list { let _ = all[i].doubtful.remove(fold_name(c.name)) }
+                let ignored: Vec<TypeConflict> = []
+                let _ = merge_fields(mut all[i].waiting, list, mut ignored)
+                all[i].arrivals += 1
+                all[i].create = true
+                if replace { all[i].replace = true }
+                if complete { all[i].complete_after = .Some(all[i].writing.clone()) }
+                all[i].rebuilt_at = .Some(all[i].arrivals)
+            }
+            // In the same step, so that a hold that comes now waits for the write.
+            mine = !all[i].busy
+            if mine { all[i].busy = true }
+            .None
+        }
+        if answer is .Some(a) { return a }
+        if mine { publish(state, id, database, measurement) }
+        // Not whether they are known: that says nothing about the file. Columns of files that were stored meanwhile may still wait.
+        state.with_mutex { mut r => if r.known.get_view_str(id) is .Some(k) && k.rebuilt_at is .Some(at) && k.saved >= at { .Stored } else { .Waiting } }
+    }
+
     fn release(database: str, gone: bool) {
         let db = fold_name(database)
         let prefix = "$db/"
@@ -276,7 +359,7 @@ priv fn Registry.slot(mut r: Registry, id: str) -> u64 {
     if r.known.len() >= MAX_KNOWN && !r.known.contains_str(id) {
         let drop = MAX_KNOWN / 10
         r.known.retain { _, k =>
-            let keep = k.busy || k.young || !k.waiting.is_empty() || !k.writing.is_empty() || drop == 0
+            let keep = k.busy || k.young || k.complete_after is .Some || !k.waiting.is_empty() || !k.writing.is_empty() || drop == 0
             if !keep { drop -= 1 }
             keep
         }
@@ -305,7 +388,25 @@ fn Known.note(mut k: Known, key: str, columns: [SchemaColumn], sure: bool, now: 
 
 priv fn Known.wants_save(k: Known) -> bool {
     if k.fields.is_empty() && !k.create { return false }
-    !k.waiting.is_empty() || k.young && k.writing.is_empty()
+    !k.waiting.is_empty() || k.young && k.writing.is_empty() || k.all_read()
+}
+
+/// Data files were read, and those that were being written then have reported their columns.
+priv fn Known.all_read(k: Known) -> bool {
+    let .Some(keys) = k.complete_after else { return false }
+    for w in k.writing { if keys.contains(w) { return false } }
+    true
+}
+
+/// The spelling that the measurement has for each column.
+priv fn Known.respelled(k: Known, columns: [SchemaColumn]) -> Vec<SchemaColumn> {
+    let out = columns.to_vec()
+    for i in 0..out.len() {
+        let fold = fold_name(out[i].name)
+        if k.at.get_cloned(fold) is .Some(at) { out[i].name = k.fields[at].name.clone(); continue }
+        for w in k.waiting { if fold_name(w.name) == fold { out[i].name = w.name.clone(); break } }
+    }
+    out
 }
 
 priv enum Ask { Unknown, Known(std.BTreeMap<str, arrow.DataType>), Files }
@@ -369,6 +470,8 @@ priv fn load(on: bool, state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str
     let clear = !unsettled || (try FlushStore.settle(anchor_key(database, measurement))).is_ok()
     let found: Option<Found> = if clear { read_anchor(database, measurement) } else { .None }
     let rewrite = on && (match found { .Some(a) => a.unclean, .None => false })
+    // Not `now`: a store that hangs can take longer than the pause, and then every question would read again.
+    let after = std.sys.Clock.now()
     let mine = state.with_mutex { mut r =>
         let held = r.held.contains(fold_name(database))
         let i = r.slot(id)
@@ -378,7 +481,7 @@ priv fn load(on: bool, state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str
             match move found {
                 .Some(a) => if a.damaged {
                     all[i].broken = true
-                    all[i].retry_at = now + DECODE_AGAIN_NS
+                    all[i].retry_at = after + DECODE_AGAIN_NS
                 } else {
                     let Anchor { fields, complete } = move a.anchor
                     all[i].set(move fields, complete)
@@ -386,7 +489,7 @@ priv fn load(on: bool, state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str
                     // It is cleaned at the first question after the hold.
                     if rewrite && held { all[i].loaded = false }
                 }
-                .None => all[i].retry_at = now + READ_AGAIN_NS,
+                .None => all[i].retry_at = after + READ_AGAIN_NS,
             }
         }
         let mine = rewrite && !all[i].busy && r.forgotten == forgotten && !held
@@ -469,12 +572,19 @@ priv fn publish(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, datab
         }
         let .Some(found) = read_anchor(database, measurement) else { return }
         let Found { anchor, unclean, damaged } = move found
-        if damaged { return }
+        let aside = ""
+        if damaged {
+            if !seen.replace { return }
+            let .Some(name) = set_aside(database, measurement, seen.kept_as) else { return }
+            aside = move name
+            state.with_mutex { mut r => { let i = r.slot(id); let all = r.known.values_view_mut(); all[i].kept_as = aside.clone() } }
+        }
         let there = !anchor.fields.is_empty()
         let next = anchor.clone()
         let conflicts: Vec<TypeConflict> = []
-        // Without a file, what the process knew belongs to a database that was deleted.
-        if there { let _ = merge_fields(mut next.fields, seen.fields, mut conflicts) }
+        // Without a file, what the process knew belongs to a database that was deleted. While data files are read
+        // that is not so, and [[Known.note]] left out the columns of files that were stored since.
+        if there || seen.complete_after is .Some { let _ = merge_fields(mut next.fields, seen.fields, mut conflicts) }
         let _ = merge_fields(mut next.fields, seen.waiting, mut conflicts)
         let _ = clean_fields(mut next.fields)
         for c in conflicts {
@@ -494,12 +604,14 @@ priv fn publish(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, datab
             alone = FlushStore.has_only(database, measurement, keys)
             if alone && seen.writing.is_empty() { next.complete = true }
         }
+        if seen.all_read() { next.complete = true }
         if state.with_mutex({ mut r => { let i = r.slot(id); r.known.values_view()[i].epoch } }) != seen.epoch { continue }
         let make = !next.fields.is_empty() && (there || seen.create)
         if make && (unclean || next != anchor) {
             putting = true
             if !write_anchor(database, measurement, next) { return }
             putting = false
+            if !aside.is_empty() { std.Log.warn("A field schema anchor that cannot be decoded was replaced; the old file is kept", [.Str("anchor", anchor_key(database, measurement)), .Str("kept_as", aside)]) }
         }
         let now = std.sys.Clock.now()
         open = state.with_mutex { mut r =>
@@ -516,12 +628,35 @@ priv fn publish(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, datab
                 }
                 let arrived = all[i].arrivals != seen.arrivals
                 if make && !arrived { all[i].waiting.clear(); all[i].doubtful.clear() }
-                arrived || all[i].young && all[i].writing.is_empty()
+                if make {
+                    all[i].saved = seen.arrivals
+                    all[i].broken = false
+                    all[i].kept_as = ""
+                    if !arrived { all[i].replace = false }
+                    if next.complete && !arrived { all[i].complete_after = .None }
+                }
+                arrived || all[i].all_read() || all[i].young && all[i].writing.is_empty()
             }
             if !more { all[i].busy = false }
             more
         }
     }
+}
+
+/// Copies an anchor that cannot be decoded to a name of its own, and returns that. The anchor itself stays until
+/// the new one takes its place. A copy from `before` is used again. `None` when that did not work.
+priv fn set_aside(database: str, measurement: str, before: str) -> Option<str> needs { FlushStore, std.sys.Clock, std.Log } {
+    let key = anchor_key(database, measurement)
+    let to = "$key.damaged-${std.sys.Clock.wall().ns / 1000}"
+    let why = try {
+        if FlushStore.read(key)? is .Some(bytes) {
+            if !before.is_empty() && FlushStore.read(before)? == .Some(bytes.clone()) { to = before.clone() } else { FlushStore.put(to, bytes)? }
+            ""
+        } else { "it is gone" }
+    } catch { e => e.text.clone() }
+    if why.is_empty() { return .Some(move to) }
+    std.Log.warn("Cannot keep a copy of a damaged field schema anchor; it stays in its place", [.Str("anchor", key), .Str("error", why)])
+    .None
 }
 
 /// Whether the anchor in storage has every column of `columns` that it can have: another spelling of one that is there, for
