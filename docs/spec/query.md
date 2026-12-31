@@ -211,6 +211,7 @@ The package comments are the reference. What the port relies on, each pinned by 
 - One statement per call: the shim refuses more than one, and a NUL byte. A `PIVOT` without an `IN` list, which DuckDB splits into several statements, works.
 - Releasing a pooled connection ends an open transaction. Session settings stay: use a dedicated connection for them.
 - A result is outside DuckDB's `memory_limit`, as in Go Arc. Governance's row cap is the only bound on it.
+- DuckDB gives no chunk both at the end and when it fails to give one. `next` then asks the result for an error, and as a second check compares the rows it gave with the row count of the result. A streamed answer then ends with `"truncated":true` and that reason.
 - `Error.kind` comes from the message prefix, as in Go. `message` is DuckDB's complete text.
 - `lock_down` is a separate last step, after settings and extensions. It bounds files, not functions that change shared state. After `enable_logging` with a path outside the allowed directories, DuckDB fails every statement and ends the process when it closes, from a destructor that no handler can catch. Client SQL must pass section 4 first.
 - Nested values arrive as typed children. The query unit writes them as arrow-go `ValueStr` text (section 3.1), **not** as DuckDB's VARCHAR cast, which prints `{'x': 1}`.
@@ -246,7 +247,7 @@ The schema anchor `_schema/<db>/<measurement>.parquet` stands first in every `re
 
 A measurement without files is a 200 with no columns and no rows. A stored file that vanished while the query ran is a 503 with `Retry-After: 1`.
 
-The answer is sent as the rows are read, in pieces of about 64 KiB. A failure before the first rows has its own status. After that the answer stays a 200 and ends with `"truncated":true` and the reason: the time limit, a stopping server, or a value that JSON cannot carry. The connection to DuckDB is held until the answer is sent, as in Go; `query.timeout` covers sending too and is checked between the pieces, so a slow reader holds it until the limit has passed and the client has then taken about one more piece, or taken nothing for `server.write_timeout`. Go has one write deadline for the whole answer instead. With `query.timeout` 0 there is no such limit. A client that takes nothing for `server.write_timeout`, or that left, is cut off without the last chunk.
+The answer is sent as the rows are read, in pieces of about 64 KiB. A failure before the first rows has its own status. After that the answer stays a 200 and ends with `"truncated":true` and the reason: the time limit, a stopping server, a value that JSON cannot carry, or rows that DuckDB failed to give. The connection to DuckDB is held until the answer is sent, as in Go; `query.timeout` covers sending too and is checked between the pieces, so a slow reader holds it until the limit has passed and the client has then taken about one more piece, or taken nothing for `server.write_timeout`. Go has one write deadline for the whole answer instead. With `query.timeout` 0 there is no such limit. A client that takes nothing for `server.write_timeout`, or that left, is cut off without the last chunk.
 
 Deliberate differences:
 
