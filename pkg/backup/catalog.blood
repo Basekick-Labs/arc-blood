@@ -1,0 +1,171 @@
+/// The backups at the destination: finding, reading and deleting them.
+namespace backup
+
+/// Where backups go. Named targets become `.Backup(1)` and so on.
+const STORE: storage.StoreId = .Backup(0)
+
+/// The destination or a file in it cannot be read. `text` is for the log.
+pub struct Unreadable { pub text: str }
+
+/// Whether `id` has the form `backup-YYYYMMDD-HHMMSS-` and 8 hex digits. Such an id is one path
+/// segment, so nothing else needs to check it before it becomes part of a path.
+pub fn is_backup_id(id: str) -> bool {
+    if id.len() != 31 || !id.starts_with("backup-") { return false }
+    for i in 7u64..31 {
+        let c = id.byte(i)
+        let digit = c >= '0' && c <= '9'
+        let good = if i == 15 || i == 22 { c == '-' } else if i < 22 { digit } else { digit || c >= 'a' && c <= 'f' }
+        if !good { return false }
+    }
+    true
+}
+
+priv fn read_record(id: str, file: str, shape: Shape) -> Option<Record> needs { storage.Storage } fails { Unreadable } {
+    let body = match move (try storage.Storage.read(STORE, "$id/$file")) {
+        .Ok(b) => move b
+        .Err(e) => {
+            if e.kind == .ObjectNotFound { return .None }
+            fail Unreadable { text: e.text.clone() }
+        }
+    }
+    match move (try Record.decode(shape, body)) {
+        .Ok(r) => .Some(move r)
+        .Err(e) => fail Unreadable { text: "$id/$file: ${e.text}" }
+    }
+}
+
+/// The manifest of a backup, `.None` if there is none: then it does not exist or is not complete.
+pub fn read_manifest(id: str) -> Option<Record> needs { storage.Storage } fails { Unreadable } { read_record(id, "manifest.json", .Manifest)? }
+
+/// A backup without an owner, from an old version, belongs to everyone.
+fn is_own(owner: str, me: str) -> bool { owner.is_empty() || me.is_empty() || owner == me }
+
+/// A run that did not finish everywhere.
+struct Incomplete { id: str, created_at: str, targets: Vec<str>, committed: Vec<str>, missing: Vec<str>, state: str }
+
+struct Listed { manifest: Record, foreign: bool, targets: Vec<str>, partial: bool }
+
+struct Listing { backups: Vec<Listed>, filtered: u64, incomplete: Vec<Incomplete> }
+
+/// As in Go Arc, a manifest that cannot be read fails the whole listing: a backup that is silently
+/// missing from it could be taken for deleted.
+fn list_backups(s: Settings, include_foreign: bool) -> Listing needs { storage.Storage, Operations, std.sys.Clock } fails { Unreadable } {
+    let level = storage.Storage.list_level(STORE, "") catch { e => fail Unreadable { text: e.text.clone() } }
+    let running = if Operations.progress() is .Some(p) && p.state == .Running { p.backup_id.clone() } else { "" }
+    let out = Listing { backups: [], filtered: 0, incomplete: [] }
+    let without: Vec<str> = []
+    for id in level.dirs {
+        if !is_backup_id(id) { continue }
+        let .Some(m) = read_manifest(id)? else {
+            without.push(id.clone())
+            continue
+        }
+        let foreign = !is_own(m.text("owner_instance_id"), s.instance_id)
+        if foreign && !include_foreign {
+            out.filtered += 1
+            continue
+        }
+        if id == running { continue }
+        let spread = m.texts("run_targets")
+        let targets: Vec<str> = if spread.is_empty() { [""] } else { spread.clone() }
+        // Go Arc with named targets keeps a part of the backup in each. Here is only this one.
+        let missing = [t.clone() for t in targets if t != ""]
+        let partial = !missing.is_empty()
+        if partial {
+            let created_at = m.text("created_at")
+            let state = state_of(m, s)
+            out.incomplete.push(Incomplete { id: id.clone(), created_at, targets: targets.clone(), committed: [""], missing, state })
+        }
+        targets.sort()
+        out.backups.push(Listed { manifest: m, foreign, targets, partial })
+    }
+    for id in without {
+        if id == running { continue }
+        // Without an index either, it is no backup of any server.
+        let .Ok(.Some(index)) = try read_record(id, "index.json", .Index) else { continue }
+        if !is_own(index.text("owner_instance_id"), s.instance_id) && !include_foreign {
+            out.filtered += 1
+            continue
+        }
+        let targets = index.texts("targets")
+        let state = state_of(index, s)
+        out.incomplete.push(Incomplete { id: id.clone(), created_at: index.text("created_at"), targets: targets.clone(), committed: [], missing: targets, state })
+    }
+    out
+}
+
+/// Whether a run without a manifest can still be going on, in another process.
+priv fn state_of(r: Record, s: Settings) -> str needs { std.sys.Clock } {
+    let .Some(at) = r.time("created_at") else { return "aborted" }
+    if std.sys.Clock.wall().ns.saturating_sub(at.ns) < s.operation_timeout.ns { "possibly_in_flight" } else { "aborted" }
+}
+
+enum Deletion { Done(u64), NotFound, Failed(str) }
+
+/// Removes a backup, complete or not. The manifest goes first: without it nothing counts as a backup,
+/// so a delete that stops half way leaves none that looks complete. The index goes last, so the list
+/// still shows what is left as an incomplete run, and a second delete goes on.
+fn delete_backup(id: str, me: str) -> Deletion needs { storage.Storage, std.Log } {
+    if (try read_manifest(id)) is .Ok(.Some(m)) && !is_own(m.text("owner_instance_id"), me) {
+        std.Log.warn("Deleting a backup written by a different Arc instance", [
+            .Str("backup_id", id), .Str("owner_instance_id", m.text("owner_instance_id")), .Str("this_instance_id", me),
+        ])
+    }
+    match try remove_files(id) {
+        .Ok(0) => .NotFound
+        .Ok(n) => .Done(n)
+        .Err(e) => .Failed(e.text.clone())
+    }
+}
+
+priv fn remove_files(id: str) -> u64 needs { storage.Storage, std.Log } fails { storage.Error } {
+    let keys = storage.Storage.list_keys(STORE, "$id/")?
+    let unfinished = [o.path.clone() for o in storage.Storage.list_staged(STORE, "$id/")?]
+    let manifest = "$id/manifest.json"
+    let index = "$id/index.json"
+    if keys.contains(manifest) {
+        storage.Storage.delete(STORE, manifest)?
+        // Or a power loss brings it back after its files are gone.
+        storage.Storage.sync_removed(STORE, [manifest.clone()])?
+    }
+    let failed = storage.Storage.delete_batch(STORE, [k.clone() for k in keys if k != manifest && k != index])?
+    if failed.len() > 0 { fail storage.Error { kind: failed[0].error.kind, text: "${failed.len()} files could not be deleted, the first is ${failed[0].key}: ${failed[0].error.text}" } }
+    for k in unfinished { storage.Storage.delete_staged(STORE, k)? }
+    if keys.contains(index) { storage.Storage.delete(STORE, index)? }
+    remove_dirs(id, keys, unfinished)
+    keys.len() + unfinished.len()
+}
+
+/// Removes the empty directories of a deleted backup; Go Arc leaves them. A file that storage does not
+/// list keeps its directory, and the log says so: it can be one of Arc that a crash left, with secrets.
+priv fn remove_dirs(id: str, keys: [str], unfinished: [str]) needs { storage.Storage, std.Log } {
+    let dirs: Map<str, bool> = Map.new()
+    for k in keys { add_parents(mut dirs, k) }
+    for k in unfinished { add_parents(mut dirs, k) }
+    // A delete before this one can have emptied others.
+    let open: Vec<str> = [id.clone()]
+    while (try open.pop()) is .Ok(dir) {
+        dirs.insert(dir.clone(), true)
+        if (try storage.Storage.list_level(STORE, "$dir/")) is .Ok(level) { for name in level.dirs { open.push("$dir/$name") } }
+    }
+    let deepest = [d.clone() for d in dirs.keys()]
+    deepest.sort_by { a, b => b.len().cmp(a.len()) }
+    for d in deepest {
+        let removed = try storage.Storage.remove_dir(STORE, d)
+        if d == id && removed is .Err(e) {
+            std.Log.warn("The backup is deleted, but its directory still has files that Arc does not list; look at them and remove the directory by hand", [.Str("backup_id", id), .Str("error", e.text)])
+        }
+    }
+}
+
+/// Adds the directories of `key` that are not in `dirs` yet.
+priv fn add_parents(mut dirs: Map<str, bool>, key: str) {
+    let end = key.len()
+    while end > 0 {
+        end -= 1
+        if key.byte(end) != '/' { continue }
+        let dir: str = key[0..end].clone()
+        if dirs.contains(dir) { return }
+        dirs.insert(dir, true)
+    }
+}

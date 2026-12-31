@@ -1,0 +1,281 @@
+/// The JSON files of a backup: `manifest.json` and `index.json`. Both servers read each other's, so
+/// every field of Go Arc's manifest is kept, also those of a cluster or of Iceberg that this server never
+/// sets. Other fields are ignored, and lost when the file is printed; so is the index's
+/// `database_targets`, which only named targets have.
+namespace backup
+
+/// The objects in these files, each with its fields in Go's order.
+@derive(Eq, Copy, Show)
+pub enum Shape { Manifest, Index, Database, Measurement, Warehouse }
+
+@derive(Eq, Copy)
+enum Kind { Text, Time, Count, Flag, Texts, Counts, List(Shape), Object(Shape) }
+
+struct Field { name: str, kind: Kind, always: bool }
+
+/// Printed even when empty.
+fn always(name: str, kind: Kind) -> Field { Field { name: name.clone(), kind, always: true } }
+
+/// Left out when empty, like Go's `omitempty`.
+fn maybe(name: str, kind: Kind) -> Field { Field { name: name.clone(), kind, always: false } }
+
+fn fields_of(shape: Shape) -> Vec<Field> {
+    match shape {
+        .Manifest => [
+            always("version", .Text), always("backup_id", .Text), always("created_at", .Time), always("backup_type", .Text),
+            maybe("scope", .Texts), always("databases", .List(.Database)), always("total_files", .Count), always("total_size_bytes", .Count),
+            maybe("skipped_files", .Count), maybe("skipped_metadata_files", .Count), maybe("skipped_sample", .Texts), maybe("skipped_overlong_keys", .Count),
+            maybe("auxiliary_files", .Count), maybe("compaction_state_files", .Count), maybe("unaddressable_files", .Count), maybe("unaddressable_sample", .Texts),
+            maybe("cluster_manifest_checked", .Flag), maybe("unregistered_skipped", .Count), maybe("unregistered_sample", .Texts),
+            maybe("manifest_only_files", .Count), maybe("manifest_only_sample", .Texts), maybe("left_manifest_during_run", .Count),
+            maybe("left_manifest_sample", .Texts), maybe("skipped_reconciled", .Count), always("has_metadata", .Flag), maybe("has_iceberg_catalog", .Flag),
+            always("has_config", .Flag), maybe("iceberg_warehouse", .Object(.Warehouse)), maybe("iceberg_namespace_files_excluded", .Count),
+            maybe("iceberg_namespaces_excluded", .Texts), maybe("cold_files_excluded", .Count), maybe("cold_files_excluded_databases", .Counts),
+            maybe("cold_files", .Count), maybe("cold_size_bytes", .Count), maybe("cold_objects_unrecorded", .Count), maybe("cold_dedup_skipped", .Count),
+            maybe("cold_rows_stale_but_hot", .Count), maybe("target", .Text), maybe("run_targets", .Texts), maybe("is_default_target", .Flag),
+            maybe("owner_instance_id", .Text),
+        ]
+        .Index => [
+            always("backup_id", .Text), always("created_at", .Time), maybe("owner_instance_id", .Text), maybe("scope", .Texts),
+            always("default_target", .Text), always("targets", .Texts), always("status", .Text),
+        ]
+        .Database => [always("name", .Text), always("measurements", .List(.Measurement)), always("file_count", .Count), always("size_bytes", .Count)]
+        .Measurement => [always("name", .Text), always("file_count", .Count), always("size_bytes", .Count)]
+        .Warehouse => [
+            always("path", .Text), maybe("configured_path", .Text), always("file_count", .Count), always("size_bytes", .Count), maybe("skipped_files", .Count),
+        ]
+    }
+}
+
+/// What a field holds. `Absent` is a missing or `null` one.
+@derive(Eq, Show)
+pub enum Value {
+    Absent
+    Text(str)
+    Count(i64)
+    Flag(bool)
+    Texts(Vec<str>)
+    /// In the order of the names.
+    Counts(Vec<(str, i64)>)
+    List(Vec<Record>)
+    Object(Record)
+}
+
+/// One object. A time is a `Text`, printed as Go prints it.
+@derive(Eq, Show)
+pub struct Record { priv shape: Shape, priv values: Vec<Value> }
+
+/// Why a file is not usable.
+pub struct BadRecord { pub text: str }
+
+/// An object without any value.
+pub fn Record.new(shape: Shape) -> Record { Record { shape, values: [Value.Absent for _ in fields_of(shape)] } }
+
+priv fn index_of(r: Record, name: str) -> u64 {
+    let fields = fields_of(r.shape)
+    let at: u64 = 0
+    while at < fields.len() && fields[at].name != name { at += 1 }
+    // Every name is a literal in this package, so a wrong one fails the first test that uses it.
+    assert at < fields.len()
+    at
+}
+
+pub fn Record.set(mut r: Record, name: str, move value: Value) {
+    let i = index_of(r, name)
+    r.values[i] = move value
+}
+
+pub fn Record.text(r: Record, name: str) -> str { if r.values[index_of(r, name)] is .Text(v) { v.clone() } else { "" } }
+pub fn Record.count(r: Record, name: str) -> i64 { if r.values[index_of(r, name)] is .Count(v) { v } else { 0 } }
+pub fn Record.texts(r: Record, name: str) -> Vec<str> { if r.values[index_of(r, name)] is .Texts(v) { v.clone() } else { [] } }
+pub fn Record.list(r: Record, name: str) -> Vec<Record> { if r.values[index_of(r, name)] is .List(v) { v.clone() } else { [] } }
+
+/// The time of a field, `.None` for one outside 1677 to 2262, such as Go's year 1 for "never set".
+pub fn Record.time(r: Record, name: str) -> Option<std.time.Timestamp> {
+    match try std.time.parse_rfc3339(r.text(name)) { .Ok(t) => .Some(t), .Err(_) => .None }
+}
+
+/// Reads a file as `encoding/json` does: names in any letter case, the last of a repeated field,
+/// `null` as if it were missing. Go differs for a repeated field with `null` or an object in it, and
+/// for `null` in `cold_files_excluded_databases`. No server writes those.
+pub fn Record.decode(shape: Shape, body: [u8]) -> Record fails { BadRecord } {
+    let doc = std.json.Doc.parse(std.text.from_utf8_lossy(body)) catch { std.json.Bad { .. } => fail BadRecord { text: "it is not valid JSON" } }
+    record_of(shape, doc.root())?
+}
+
+priv fn record_of(shape: Shape, n: std.json.DocNode) -> Record fails { BadRecord } {
+    let r = Record.new(shape)
+    if n.is_null() { return r }
+    if !n.is_object() { fail BadRecord { text: "an object is expected" } }
+    let known = fields_of(shape)
+    let fields = n.fields()
+    while fields.next(n) is .Some(f) {
+        if f.value.is_null() { continue }
+        for i in 0..known.len() {
+            if gocompat.json_key_matches(f.key_str(), known[i].name) { r.values[i] = value_of(known[i], f.value)? }
+        }
+    }
+    r
+}
+
+priv fn value_of(f: Field, v: std.json.DocNode) -> Value fails { BadRecord } {
+    let wrong = BadRecord { text: "${f.name} has a value of the wrong type" }
+    match f.kind {
+        .Text => if v.as_str() is .Some(s) { return .Text(s) }
+        .Time => if v.as_str() is .Some(s) && go_time(s) is .Some(t) { return .Text(t) }
+        .Count => if whole(v) is .Some(n) { return .Count(n) }
+        .Flag => if v.as_bool() is .Some(b) { return .Flag(b) }
+        .Texts => {
+            if !v.is_array() { fail wrong }
+            let out: Vec<str> = []
+            let items = v.elems()
+            while items.next(v) is .Some(item) {
+                match item.as_str() {
+                    .Some(s) => out.push(s)
+                    .None => { if !item.is_null() { fail wrong }; out.push("") }
+                }
+            }
+            return .Texts(out)
+        }
+        .Counts => {
+            if !v.is_object() { fail wrong }
+            let found: Vec<(str, i64)> = []
+            let fields = v.fields()
+            while fields.next(v) is .Some(m) {
+                if m.value.is_null() { continue }
+                let .Some(n) = whole(m.value) else { fail wrong }
+                found.push((m.key_str(), n))
+            }
+            // The sort keeps the order of equal names, and the last of them counts.
+            found.sort_by { a, b => a.0.cmp(b.0) }
+            let out: Vec<(str, i64)> = []
+            for i in 0..found.len() {
+                if i + 1 == found.len() || found[i + 1].0 != found[i].0 { out.push(found[i].clone()) }
+            }
+            return .Counts(out)
+        }
+        .List(shape) => {
+            if !v.is_array() { fail wrong }
+            let out: Vec<Record> = []
+            let items = v.elems()
+            while items.next(v) is .Some(item) { out.push(record_of(shape, item)?) }
+            return .List(out)
+        }
+        .Object(shape) => return .Object(record_of(shape, v)?)
+    }
+    fail wrong
+}
+
+/// Whole numbers without a fraction or an exponent, as Go wants them.
+priv fn whole(v: std.json.DocNode) -> Option<i64> {
+    if !v.is_number() { return .None }
+    let raw = std.text.from_utf8_lossy(v.raw_bytes())
+    if raw == "-0" { return .Some(0) }
+    let n: Option<i64> = try std.num.parse_i64(raw)
+    n
+}
+
+/// A time as Go prints it after reading `text`: no zeros at the end of the fraction, at most nine
+/// digits, and `Z` for an offset of zero. `.None` if Go does not take it.
+fn go_time(text: str) -> Option<str> {
+    if text.len() < 20 || !text.is_ascii() || text.byte(10) != 'T' { return .None }
+    let end: u64 = 19
+    if text.byte(19) == '.' || text.byte(19) == ',' {
+        end = 20
+        while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+        if end == 20 { return .None }
+    }
+    let zone: str = text[end..text.len()].clone()
+    if zone != "Z" && !(zone.starts_with("+") || zone.starts_with("-")) { return .None }
+    // The year is checked by itself, because a timestamp here holds only 1677 to 2262.
+    for i in 0u64..4 { if text.byte(i) < '0' || text.byte(i) > '9' { return .None } }
+    let year: Option<i64> = try std.num.parse_i64(text[0..4])
+    let y = year ?? 0
+    let like = if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { "2000" } else { "2001" }
+    if text[17..19] == "60" || (try std.time.parse_rfc3339("$like${text[4..19]}$zone")).is_err() { return .None }
+    let digits = if end > 19 { text[20..std.num.min(end, 29)].clone() } else { "" }
+    while digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+    let fraction = if digits.is_empty() { "" } else { ".$digits" }
+    .Some("${text[0..19]}$fraction${if zone is "+00:00" | "-00:00" { "Z" } else { zone }}")
+}
+
+/// Go's year 1, for a time that was never set.
+pub const NO_TIME: str = "0001-01-01T00:00:00Z"
+
+priv fn is_empty(v: Value) -> bool {
+    match v {
+        .Absent => true
+        .Text(s) => s.is_empty()
+        .Count(n) => n == 0
+        .Flag(b) => !b
+        .Texts(l) => l.is_empty()
+        .Counts(l) => l.is_empty()
+        .List(l) => l.is_empty()
+        .Object(_) => false
+    }
+}
+
+/// Writes the members of `r`, without the braces, so that an answer can add its own.
+pub fn Record.write_members(r: Record, mut w: gocompat.JsonWriter) {
+    let fields = fields_of(r.shape)
+    for i in 0..fields.len() {
+        if !fields[i].always && is_empty(r.values[i]) { continue }
+        w.key(fields[i].name)
+        write_value(mut w, fields[i].kind, r.values[i])
+    }
+}
+
+/// Writes the member `name` with its value from `r`, unless it is empty and may be left out.
+fn Record.write_member(r: Record, mut w: gocompat.JsonWriter, name: str) {
+    let i = index_of(r, name)
+    let f = fields_of(r.shape)[i]
+    if !f.always && is_empty(r.values[i]) { return }
+    w.key(name)
+    write_value(mut w, f.kind, r.values[i])
+}
+
+priv fn write_value(mut w: gocompat.JsonWriter, kind: Kind, v: Value) {
+    match v {
+        .Absent => match kind {
+            .Text => w.str("")
+            .Time => w.str(NO_TIME)
+            .Count => w.i64(0)
+            .Flag => w.bool(false)
+            _ => w.null()
+        }
+        .Text(s) => w.str(s)
+        .Count(n) => w.i64(n)
+        .Flag(b) => w.bool(b)
+        .Texts(l) => write_texts(mut w, l)
+        .Counts(l) => {
+            w.begin_object()
+            for (k, n) in l { w.key(k); w.i64(n) }
+            w.end_object()
+        }
+        .List(l) => {
+            w.begin_array()
+            for r in l { r.write(mut w) }
+            w.end_array()
+        }
+        .Object(r) => r.write(mut w)
+    }
+}
+
+fn write_texts(mut w: gocompat.JsonWriter, texts: Vec<str>) {
+    w.begin_array()
+    for t in texts { w.str(t) }
+    w.end_array()
+}
+
+fn Record.write(r: Record, mut w: gocompat.JsonWriter) {
+    w.begin_object()
+    r.write_members(mut w)
+    w.end_object()
+}
+
+/// The file Go Arc writes.
+pub fn Record.encode(r: Record) -> str {
+    let w = gocompat.JsonWriter.new()
+    r.write(mut w)
+    w.finish_indented()
+}
