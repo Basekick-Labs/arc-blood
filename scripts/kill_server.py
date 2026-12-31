@@ -13,8 +13,9 @@ prints the seed, the round and the moments of its kills, and leaves the files. T
 requests and moments, but not the same timing in the server.
 
 durable: each acknowledged row is there once. queued: no row is there twice, and what is missing are the last
-requests of each connection before a kill. In both, a request without an answer is there once or not at all,
-and never in part of a measurement and hour. A kill does not lose what the system holds in memory, so this says
+requests of each connection, answered less than a second before a kill. In both, a request without an answer is there once or not at all,
+and never in part of a measurement and hour. Every row has its measurement, hour, time and values. The server
+never ends by itself. A kill does not lose what the system holds in memory, so this says
 nothing about a power loss.
 
 With FULL=1, and TMPDIR on a small file system of its own, that is filled up and freed again all the time. Then
@@ -28,6 +29,11 @@ assert MODE in ('durable', 'queued', 'off'), MODE
 DUCKDB = os.path.abspath(os.environ.get('DUCKDB', 'target/duckdb-cli'))
 CONNECTIONS, IMPORTS, KILLS = 4, 1, 3
 FULL = bool(os.environ.get('FULL'))
+# Answers with status 500 that a full disk may cause: a part was written, or the last flush failed.
+PARTWAY = b'write stopped part-way', b'import stopped after writing', b'failed to flush imported data'
+# `queued`: an acknowledged row that is missing was answered at most so many seconds before the kill.
+LAST_MOMENT = 1.0
+if FULL: assert shutil.disk_usage(tempfile.gettempdir()).total < 1 << 30, 'FULL=1 fills the file system of TMPDIR: use a small one'
 rnd = random.Random(SEED)
 now, live = {}, None
 
@@ -35,6 +41,8 @@ def explain(kind, error, trace):
     sys.__excepthook__(kind, error, trace)
     print('FAILED mode=%s seed=%d %s' % (MODE, SEED, ' '.join('%s=%s' % i for i in now.items())), file=sys.stderr)
 sys.excepthook = explain
+def stopped(*_): raise RuntimeError('stopped by SIGTERM')
+signal.signal(signal.SIGTERM, stopped)
 atexit.register(lambda: live and live.poll() is None and live.kill())
 
 def free(d):
@@ -70,20 +78,22 @@ def ids_of(ids, hour): return [i for i in ids if i % 3 == hour]
 
 def request(conn, first, r):
     """Path, headers and body of a write with the rows first, first + 1, ..., and its parts in the order in
-    which the server takes them, each a list of ids: a measurement, or an hour of a CSV file."""
+    which the server takes them, each a measurement and
+    ids: all of a measurement, or an hour of a CSV file."""
     if conn >= CONNECTIONS:
         ids = list(range(first, first + r.choice([10, 1000, 8000])))
+        m = 'm%d' % r.randrange(4)
         rows = ''.join('%d,%d,csv%d\n' % (at(i), i, conn) for i in ids)
         body = '--xx\r\nContent-Disposition: form-data; name="file"; filename="a.csv"\r\n\r\ntime,id,c\n%s\r\n--xx--\r\n' % rows
-        return '/api/v1/import/csv?db=d&measurement=m%d&time_format=epoch_us' % r.randrange(4), {'Content-Type': 'multipart/form-data; boundary=xx'}, body.encode(), [ids_of(ids, h) for h in (0, 1, 2)]
+        return '/api/v1/import/csv?db=d&measurement=%s&time_format=epoch_us' % m, {'Content-Type': 'multipart/form-data; boundary=xx'}, body.encode(), [(m, ids_of(ids, h)) for h in (0, 1, 2)]
     parts, names = [], sorted(r.sample(['m0', 'm1', 'm2', 'm3'], r.choice([1, 1, 3])))
     for _ in names: parts.append(list(range(first, first + r.choice([1, 3, 40])))); first = parts[-1][-1] + 1
     if r.random() < 0.5:
         body = '\n'.join('%s,c=%d id=%di %d' % (m, conn, i, at(i) * 1000) for m, ids in zip(names, parts) for i in ids).encode()
-        return '/write?db=d', {}, body, parts
+        return '/write?db=d', {}, body, list(zip(names, parts))
     items = [{'m': m, 'columns': {'time': [at(i) for i in ids], 'id': ids, 'c': [str(conn)] * len(ids)}} for m, ids in zip(names, parts)]
     body = pack({'batch': items} if len(items) > 1 else items[0])
-    return '/api/v1/write/msgpack', {'x-arc-database': 'd', 'Content-Type': 'application/msgpack'}, body, parts
+    return '/api/v1/write/msgpack', {'x-arc-database': 'd', 'Content-Type': 'application/msgpack'}, body, list(zip(names, parts))
 
 def write(port, conn, life, seed, log, begun):
     """Writes one request after another until the server is gone. `log`: parts, time of the answer."""
@@ -93,13 +103,16 @@ def write(port, conn, life, seed, log, begun):
     while True:
         path, headers, body, parts = request(conn, first, r)
         entry = [parts, None]
-        log.append(entry); first += sum(map(len, parts))
+        log.append(entry); first += sum(len(ids) for _, ids in parts)
         try:
             c.request('POST', path, body, headers)
             a = c.getresponse(); text = a.read()
         except (OSError, http.client.HTTPException): return
-        if a.status in (200, 204): entry[1] = time.monotonic(); begun.set()
-        elif FULL: refused[a.status, text[:90]] += 1; no.add(entry[0][0][0]) if a.status == 503 else None; time.sleep(0.01)
+        if a.status in (200, 204): entry[1] = time.monotonic(); taken[path.split('?')[0]] += 1; begun.set()
+        elif FULL and (a.status == 503 or a.status == 500 and any(x in text for x in PARTWAY)):
+            refused[a.status, text[:90]] += 1
+            if a.status == 503: no.add(parts[0][1][0])
+            time.sleep(0.01)
         elif a.status != 503: entry.append((a.status, text)); return
         time.sleep(r.choice([0, 0, 0.002]))
 
@@ -129,15 +142,22 @@ def start(d, port, settings, kill_after=None, may_fail=False):
         time.sleep(0.01)
 
 def stored(d):
-    """How often each id is in the files."""
-    sql = "SELECT id, count(*) AS n FROM read_parquet('%s/data/d/*/*/*/*/*/*.parquet', union_by_name = true) GROUP BY id" % d
-    out = subprocess.run([DUCKDB, '-json', '-c', sql], capture_output=True, text=True, timeout=120)
+    """How often each id is in the files, and its measurement, time and column c. The hour in the path has to be that of the time."""
+    sql = """SELECT id, count(*), min(m), max(m), min(t), max(t), min(c), max(c), bool_and(hour) FROM (
+        SELECT id, c, epoch_us(time) AS t, split_part(p, '/', 1) AS m, starts_with(p, m || strftime(time, '/%Y/%m/%d/%H/')) AS hour FROM (
+            SELECT id, c, time, filename[len('{0}/data/d/') + 1:] AS p FROM read_parquet('{0}/data/d/*/*/*/*/*/*.parquet', union_by_name = true, filename = true))) GROUP BY id""".replace('{0}', d)
+    out = subprocess.run([DUCKDB, '-csv', '-noheader', '-c', sql], capture_output=True, text=True, timeout=120, env=dict(os.environ, TZ='UTC'))
     if 'No files found' in out.stderr: return {}
     assert out.returncode == 0, out.stderr
-    return {x['id']: x['n'] for x in json.loads(out.stdout or '[]')}
+    found = {}
+    for line in out.stdout.splitlines():
+        i, n, m, m2, t, t2, c, c2, hour = line.split(',')
+        assert m == m2 and t == t2 and c == c2 and hour == 'true', ('a row is there with other values or in the wrong place', line)
+        found[int(i)] = int(n), m, int(t), c
+    return found
 
 total = dict(requests=0, rows=0, missing=0, unanswered_stored=0, killed_starts=0, killed_before_ready=0, killed_ends=0, filled=0, failed_starts=0, twice=0, refused_stored=0)
-refused, no = collections.Counter(), set()
+refused, no, taken = collections.Counter(), set(), collections.Counter()
 longest, slowest, seen = 0.0, 0.0, collections.Counter()
 for number in range(ROUNDS):
     d = tempfile.mkdtemp(prefix='kill-server-')
@@ -162,7 +182,9 @@ for number in range(ROUNDS):
             # In the middle of an end in order.
             live.send_signal(signal.SIGTERM); wait = rnd.choice([0.03, 0.3]) * rnd.random(); now['kills'].append('end+%.3fs' % wait)
             time.sleep(wait); total['killed_ends'] += live.poll() is None
+        ended = live.poll()
         live.kill(); killed = time.monotonic(); live.wait()
+        assert ended is None or ended == 0 and now['kills'][-1].startswith('end'), ('ended by itself', ended, open(d + '/log', errors='replace').read()[-2000:])
         for t in threads: t.join(40); assert not t.is_alive()
         wrong = [e for log in logs for e in log if len(e) > 2]
         assert not wrong, wrong[:2]
@@ -193,16 +215,21 @@ for number in range(ROUNDS):
         live.send_signal(signal.SIGTERM); code = live.wait(90); assert code == 0, code
         assert not [f for f in os.listdir(d + '/wal') if f.endswith('.wal')], 'files of the log are left'
     rows = stored(d)
-    twice = [i for i, n in rows.items() if n > 1]
+    twice = [i for i, x in rows.items() if x[0] > 1]
     total['twice'] += len(twice)
     assert not twice or FULL, ('rows are there more than once', len(twice), sorted(twice)[:5])
     known = 0
     for logs, killed in lives:
         for log in logs:
             gone = None
-            for ids, answered in [(part, e[1]) for e in log for part in e[0]]:
+            for (m, ids), answered in [(part, e[1]) for e in log for part in e[0]]:
                 first, n = ids[0], len(ids)
-                there = sum(i in rows for i in ids); known += there
+                conn = first // 10_000_000 % (CONNECTIONS + IMPORTS)
+                c = 'csv%d' % conn if conn >= CONNECTIONS else str(conn)
+                there = 0
+                for i in ids:
+                    if i in rows: there += 1; assert rows[i][1:] == (m, at(i), c), ('a row came back changed', i, rows[i], (m, at(i), c))
+                known += there
                 if FULL and answered is None: total['refused_stored' if first in no else 'unanswered_stored'] += there; continue
                 assert MODE == 'off' or FULL and MODE == 'queued' or there in (0, n), ('a measurement or hour of a request is there in part', first, n, there)
                 if answered is None: total['unanswered_stored'] += there; continue
@@ -215,15 +242,20 @@ for number in range(ROUNDS):
     assert known == len(rows), 'rows that nobody wrote'
     assert MODE != 'durable' or total['missing'] == 0, ('acknowledged rows are missing', total)
     for line in open(d + '/log', errors='replace'):
-        if 'WAL recovery ended' in line: seen.update({k: v for k, v in json.loads(line).items() if isinstance(v, int)})
+        if 'WAL recovery ended' in line:
+            try: seen.update({k: v for k, v in json.loads(line).items() if isinstance(v, int)})
+            except ValueError: assert FULL, line  # Cut off, because the disk was full.
     if number == ROUNDS - 1 and rows:
         # This script has to notice a row that is there twice.
         some = sorted(glob.glob(d + '/data/d/*/*/*/*/*/*.parquet'))[0]
         shutil.copy(some, some[:-8] + '-copy.parquet')
-        assert any(n > 1 for n in stored(d).values()), 'this test does not see doubled rows'
+        assert any(x[0] > 1 for x in stored(d).values()), 'this test does not see doubled rows'
     shutil.rmtree(d)
 assert total['rows'] > ROUNDS * KILLS, total
 if MODE == 'off': assert total['missing'] > 0, 'this test does not see lost rows'
+assert MODE != 'queued' or FULL or longest < LAST_MOMENT, ('a row is missing that was answered %.3f s before the kill' % longest)
+assert len(taken) == 3, ('not every kind of write was acknowledged', dict(taken))
+assert not FULL or MODE != 'durable' or any(status == 503 for status, _ in refused), 'no write was refused, so the disk was never full'
 print('ok', MODE, ROUNDS, 'rounds', total, 'oldest missing answer %.3f s before its kill' % longest)
-print('recoveries', dict(seen))
+print('acknowledged', dict(taken), 'recoveries', dict(seen))
 if FULL: print('writes again after %.2f s; refusals' % slowest, refused.most_common(12))
