@@ -1,0 +1,424 @@
+namespace audit
+
+priv const T0: i64 = 1_798_761_600_000_000_000 // 2027-01-01T00:00:00Z
+priv const T0_SECS: i64 = 1_798_761_600
+
+/// A clock that the test moves, in nanoseconds since [[T0]].
+priv layer Moved(ns: std.sync.Shared<std.sync.Atomic<i64>>): std.sys.Clock {
+    fn now() -> u64 { ns.with(|a| -> u64 { a.load(.SeqCst).to_u64() }) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: ns.with(|a| -> i64 { a.load(.SeqCst) }) + T0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv layer Noted(st: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "${if level == .Error { "error" } else if level == .Warn { "warn" } else { "info" }}: $msg"
+        for f in fields { if f is .Uint(name, n) { line.push(" $name=$n") } else if f is .Int(name, n) { line.push(" $name=$n") } }
+        st.with_mutex({ mut v => v.push(line.clone()) })
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move _open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move _open) }
+}
+
+/// Has the license for the audit log while `on` is 1.
+priv layer Licensing(on: std.sync.Shared<std.sync.Atomic<i64>>): license.Gate {
+    fn allows(feature: license.Feature) -> bool { feature == .AuditLogging && on.with({ a => a.load(.SeqCst) }) == 1 }
+    fn writes_stopped() -> bool { false }
+    fn phase() -> Option<license.Phase> { .None }
+}
+
+priv fn plain(at: i64) -> Event {
+    Event { at: std.time.Timestamp { ns: T0 + at }, kind: "k", actor: "", method: "POST", path: "/", database: "", measurement: "", status: 200, ip: "", agent: "", took_ms: 1 }
+}
+
+priv fn number(q: str) -> i64 needs { sql.Db } fails { sql.Error } { number_of(rows_of(q, [])?[0].vals[0])? }
+
+/// Records what the server would tell of a request with this head, answered with `status`.
+priv fn record(head: str, caller: server.Caller, status: u16, at: i64) needs { Trail } fails { std.NotFound } {
+    let .Some(req) = server.Request.parse("$head\r\n\r\n", "") else { fail std.NotFound {} }
+    defer req.release()
+    req.caller = caller.clone()
+    Trail.answered(req, status, std.time.Timestamp { ns: T0 + at }, 12_999_999)
+}
+
+/// The answer to `GET target`, as status and body.
+priv fn get(id: u32, target: str) -> (u16, str) needs { Trail } fails { std.NotFound } {
+    let .Some(req) = server.Request.parse("GET $target HTTP/1.1\r\nHost: x\r\n\r\n", "") else { fail std.NotFound {} }
+    defer req.release()
+    req.route_id = id
+    let r = Trail.handle(mut req)
+    (r.status, std.text.from_utf8_lossy(r.body.view_of()))
+}
+
+/// An empty database.
+priv layer Ground = { arc_metrics.Metrics.Live, std.tasks.PoolTasks, std.sys.Random.Fixed, sql.sqlite.Memory }
+
+test "requests are stored with their caller, and read back as Go writes them" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    let said: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer { ns.release_atomic(); on.release_atomic(); said.release_mutex() }
+    provide { Moved(ns), Noted(said), Licensing(on), Ground } {
+        migrate()?
+        migrate()?
+        provide { Trail.Database(.Some(Settings {})) } {
+            assert get(LOGS, "/api/v1/audit/logs")? == (200u16, r#"{"count":0,"data":null,"success":true}"#)
+            assert get(STATS, "/api/v1/audit/stats")? == (200u16, r#"{"data":{},"since":"2026-12-31T00:00:00Z","success":true}"#)
+            let me: server.Caller = .Token { identity: server.Identity { id: 7, name: "ops <1>", permissions: ["admin"] } }
+            let secret = "tok-0123456789012345678901234567890123456789"
+            record("DELETE /api/v1/databases/$secret?confirm=true HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer $secret\r\nUser-Agent: curl $secret", me, 200, 0)?
+            record("POST /api/v1/query?p=$secret&db=from%20query HTTP/1.1\r\nHost: x\r\nx-arc-measurement: cpu", .AuthOff, 403, 1_500_000_000)?
+            record("POST /write?db=q HTTP/1.1\r\nHost: x\r\nx-arc-database: head", .AuthOff, 404, 2_000_000_001)?
+            // Not recorded: a read, and what is polled.
+            record("GET /api/v1/databases HTTP/1.1\r\nHost: x", me, 403, 3)?
+        }
+        provide { Trail.Database(.Some(Settings {})) } {
+            let a = "{\"id\":1,\"timestamp\":\"2027-01-01T00:00:00Z\",\"event_type\":\"database.deleted\",\"actor\":\"ops \\u003c1\\u003e\",\"method\":\"DELETE\",\"path\":\"/api/v1/databases/[redacted]\",\"status_code\":200,\"ip_address\":\"\",\"user_agent\":\"curl [redacted]\",\"duration_ms\":12}"
+            let b = "{\"id\":2,\"timestamp\":\"2027-01-01T00:00:01.5Z\",\"event_type\":\"auth.failed\",\"actor\":\"anonymous\",\"method\":\"POST\",\"path\":\"/api/v1/query\",\"database\":\"from query\",\"measurement\":\"cpu\",\"status_code\":403,\"ip_address\":\"\",\"user_agent\":\"\",\"duration_ms\":12}"
+            let c = "{\"id\":3,\"timestamp\":\"2027-01-01T00:00:02.000000001Z\",\"event_type\":\"data.write\",\"actor\":\"anonymous\",\"method\":\"POST\",\"path\":\"/write\",\"database\":\"head\",\"status_code\":404,\"ip_address\":\"\",\"user_agent\":\"\",\"duration_ms\":12}"
+            let all = get(LOGS, "/api/v1/audit/logs")?
+            assert all == (200u16, "{\"count\":3,\"data\":[$c,$b,$a],\"success\":true}")
+            for (query, want) in [
+                ("actor=ops+%3C1%3E", "1,\"data\":[$a]"), ("database=head", "1,\"data\":[$c]"), ("event_type=auth.failed&database=from%20query", "1,\"data\":[$b]"), ("actor=nobody", "0,\"data\":null"),
+                // Both ends belong to the range, and the offset of a time counts.
+                ("since=2027-01-01T01:00:01.5%2B01:00", "2,\"data\":[$c,$b]"), ("until=2027-01-01T00:00:01.5Z", "2,\"data\":[$b,$a]"), ("since=2027-01-01T00:00:01.500000001Z", "1,\"data\":[$c]"),
+                ("since=0001-01-01T00:00:00Z&until=0001-01-01T00:00:00Z", "3,\"data\":[$c,$b,$a]"),
+                ("limit=1", "1,\"data\":[$c]"), ("limit=%2B1&offset=01", "1,\"data\":[$b]"), ("limit=20000&offset=2", "1,\"data\":[$a]"), ("offset=3", "0,\"data\":null"), ("since=9999-12-31T23:59:59-01:00", "0,\"data\":null"), ("until=9999-12-31T23:59:59-01:00", "3,\"data\":[$c,$b,$a]"), ("until=0000-01-01T00:00:00%2B01:00", "0,\"data\":null"),
+            ] {
+                let got = get(LOGS, "/api/v1/audit/logs?$query")?
+                assert got == (200u16, "{\"count\":$want,\"success\":true}")
+            }
+            assert get(STATS, "/api/v1/audit/stats")?.1 == r#"{"data":{"auth.failed":1,"data.write":1,"database.deleted":1},"since":"2026-12-31T00:00:00Z","success":true}"#
+            assert get(STATS, "/api/v1/audit/stats?since=2027-01-01T02:00:02.0000000001%2B02:00")?.1 == r#"{"data":{"data.write":1},"since":"2027-01-01T02:00:02+02:00","success":true}"#
+            for (query, want) in [
+                ("since=yesterday", "Invalid 'since' format, use RFC3339 (e.g., 2026-01-01T00:00:00Z)"), ("until=2027-01-01&limit=0", "Invalid 'until' format, use RFC3339 (e.g., 2026-01-02T00:00:00Z)"),
+                ("limit=0", "Invalid 'limit' parameter"), ("limit=1e3", "Invalid 'limit' parameter"), ("offset=-1", "Invalid 'offset' parameter"), ("offset=9223372036854775808", "Invalid 'offset' parameter"),
+            ] {
+                assert get(LOGS, "/api/v1/audit/logs?$query")? == (400u16, "{\"error\":\"$want\",\"success\":false}")
+            }
+            assert get(STATS, "/api/v1/audit/stats?since=x")? == (400u16, r#"{"error":"Invalid 'since' format, use RFC3339","success":false}"#)
+            // The license can end while the server runs.
+            on.with({ a => a.store(0, .SeqCst) })
+            for id in [LOGS, STATS] { assert get(id, "/")? == (403u16, r#"{"error":"Audit logging requires an enterprise license with the 'audit_logging' feature enabled","success":false}"#) }
+        }
+        assert arc_metrics.Metrics.get(arc_metrics.AUDIT_EVENTS_TOTAL) == 3
+        assert said.with_mutex({ mut v => v.len() }) == 0
+    }
+}
+
+/// The path, database and user agent of the entry for a request with this head, or "none".
+priv fn noted_of(head: str, caller: server.Caller, status: u16, params: Vec<(str, str)>) -> str fails { std.NotFound } {
+    let .Some(req) = server.Request.parse("$head\r\nHost: x\r\n\r\n", "") else { fail std.NotFound {} }
+    defer req.release()
+    req.caller = caller.clone()
+    for (name, value) in params { req.params.push(server.Param { name: name.clone(), value: value.clone() }) }
+    let .Some(e) = event_of(req, status, std.time.Timestamp { ns: T0 }, 0, false) else { return "none" }
+    "${e.kind} ${e.path} ${e.database} ${e.agent}"
+}
+
+test "the entry has the address of the client, not what a header says" {
+    let .Some(req) = server.Request.parse("POST /x HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 10.9.8.7\r\n\r\n", "") else { fail std.NotFound {} }
+    defer req.release()
+    req.caller = .AuthOff
+    req.peer = "192.0.2.7"
+    let .Some(e) = event_of(req, 200, std.time.Timestamp { ns: T0 }, 0, false) else { fail std.NotFound {} }
+    assert e.ip == "192.0.2.7"
+}
+
+test "no token of the request is stored, however it is written" {
+    let me: server.Caller = .Token { identity: server.Identity { id: 7, name: "ops", permissions: [] } }
+    let bare = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE"
+    let other = "ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210-_ZyXwV"
+    for (path, want) in [
+        ("/x/$bare=/y", "/x/[redacted]/y"), ("/x/$bare%3D/y", "/x/[redacted]%3D/y"), ("/x/$bare", "/x/[redacted]"),
+        ("/x/%41${bare[1..bare.len()]}%3D/y", "/x/[redacted]/y"), ("/x/a%2Fb", "/x/a%2Fb"), ("/x/$other/$bare", "/x/[redacted]/[redacted]"),
+    ] {
+        assert noted_of("DELETE $path HTTP/1.1\r\nAuthorization: Bearer $bare=\r\nx-api-key: $other=\r\nUser-Agent: a $bare b", me, 200, [])? == "api.delete $want  a [redacted] b"
+    }
+    // One with a slash in it, which only the whole path shows.
+    let odd = "0123456789/0123456789/0123456789/0"
+    assert noted_of("DELETE /x/0123456789%2F0123456789/0123456789/0 HTTP/1.1\r\nx-api-key: $odd", me, 200, [])? == "api.delete [redacted]  "
+}
+
+test "a client can not take a name out of its entry, nor give a wrong one" {
+    assert noted_of("DELETE /api/v1/databases/prod HTTP/1.1\r\nx-api-key: prod", .AuthOff, 200, [])? == "database.deleted /api/v1/databases/prod  "
+    // What is left of a token without its `=` is long too.
+    assert noted_of("DELETE /api/v1/databases/p HTTP/1.1\r\nx-api-key: p${std.text.repeat("=", 40)}", .AuthOff, 200, [])? == "database.deleted /api/v1/databases/p  "
+    assert noted_of("DELETE /x/prod?db=c HTTP/1.1\r\nx-arc-database: b", .AuthOff, 200, [("database", "prod")])? == "api.delete /x/prod prod "
+}
+
+test "every text of an entry is cut and holds no token" {
+    let key = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE="
+    let long = std.text.repeat("a", 300)
+    let cutoff = std.text.repeat("a", 256)
+    assert noted_of("DELETE /x HTTP/1.1\r\nx-api-key: $key\r\nx-arc-database: d$key\r\nUser-Agent: $long", .AuthOff, 200, [])? == "api.delete /x d[redacted] $cutoff"
+    assert noted_of("DELETE /$long HTTP/1.1\r\nx-arc-database: $long", .AuthOff, 200, [])? == "api.delete /${cutoff[0..255]} $cutoff "
+    // What is polled is left out however its path is written.
+    for path in ["/api/v1//logs", "/api/v1/logs/", "/api/x/../v1/logs"] { assert noted_of("POST $path HTTP/1.1", .AuthOff, 200, [])? == "none" }
+}
+
+test "a request that needs no token and finds nothing leaves no entry" {
+    for (caller, status, want) in [(server.Caller.Anonymous, 405u16, "none"), (.Anonymous, 404, "none"), (.Anonymous, 200, "api.post /ready  "), (.AuthOff, 405, "api.post /ready  ")] {
+        assert noted_of("POST /ready HTTP/1.1", caller, status, [])? == want
+    }
+}
+
+test "the name of an event does not depend on how its path is written" {
+    for path in ["/API/V1/Auth/tokens", "/api/v1/auth/tokens//"] { assert noted_of("POST $path HTTP/1.1", .AuthOff, 200, [])? == "token.created $path  " }
+}
+
+/// One entry of kind `k` at `at`, written now.
+priv fn put(at: std.time.Timestamp, actor: str) needs { arc_metrics.Metrics, sql.Db } { let _ = store([Event { at, actor: actor.clone(), ..plain(0) }]) }
+
+test "the newest entries come first, however far apart they are" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    let said: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer { ns.release_atomic(); on.release_atomic(); said.release_mutex() }
+    provide { Moved(ns), Noted(said), Licensing(on), Ground } {
+        migrate()?
+        let day = DAY * 1_000_000_000
+        // Seconds, minutes, a month and 26 years ago, two at the same time, and one from a clock that was ahead.
+        for (ago, actor) in [(40 * day, "month"), (26 * 365 * day, "years"), (0, "now"), (300_000_000_000, "minutes"), (5_000_000_000, "first"), (5_000_000_000, "second"), (-day, "ahead")] { put(std.time.Timestamp { ns: T0 - ago }, actor) }
+        let all = ["ahead", "now", "second", "first", "minutes", "month", "years"]
+        provide { Trail.Database(.Some(Settings {})) } {
+            for limit in 1..9 {
+                for offset in 0..8 {
+                    let body = get(LOGS, "/?limit=$limit&offset=$offset")?.1
+                    let want: Vec<str> = []
+                    for i in offset..std.num.min(offset + limit, 7) { want.push("\"actor\":\"${all[i]}\"") }
+                    assert body.starts_with("{\"count\":${want.len()},")
+                    let from: u64 = 0
+                    for w in want {
+                        let at = body[from..body.len()].clone().find(w) ?? 1_000_000
+                        assert at < 1_000_000
+                        from += at + 1
+                    }
+                }
+            }
+            for (query, want) in [("until=2026-12-31T23:55:00Z&limit=1", "minutes"), ("until=2026-12-31T00:00:00Z&limit=1", "month"), ("actor=years&limit=1", "years"), ("since=2026-12-31T23:54:00Z&until=2026-12-31T23:59:00Z&limit=5", "minutes"), ("until=2002-01-01T00:00:00Z", "years")] {
+                let body = get(LOGS, "/?$query")?.1
+                assert body.starts_with("{\"count\":1,") && body.contains("\"actor\":\"$want\"")
+            }
+        }
+    }
+}
+
+test "no answer has more than ten thousand entries" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    let said: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer { ns.release_atomic(); on.release_atomic(); said.release_mutex() }
+    provide { Moved(ns), Noted(said), Licensing(on), Ground } {
+        migrate()?
+        let batch: Vec<Event> = []
+        for i in 0..100 { batch.push(plain(i.to_i64())) }
+        for _ in 0..101 { assert store(batch) is .Yes }
+        provide { Trail.Database(.Some(Settings {})) } { for limit in ["10001", "9223372036854775807"] { assert get(LOGS, "/?limit=$limit")?.1.starts_with("{\"count\":10000,") } }
+    }
+}
+
+test "few requests wait for the audit log" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    let said: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer { ns.release_atomic(); on.release_atomic(); said.release_mutex() }
+    provide { Moved(ns), Noted(said), Licensing(on), Ground } {
+        migrate()?
+        let s = State.new(Settings {})
+        for want in [true, true, true, false] { assert s.asking.try_acquire(1) == want }
+        State.close(move s)
+    }
+}
+
+test "rows that Go Arc wrote are read whatever is in them" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    let said: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer { ns.release_atomic(); on.release_atomic(); said.release_mutex() }
+    provide { Moved(ns), Noted(said), Licensing(on), Ground } {
+        migrate()?
+        let _ = sql.exec("INSERT INTO audit_logs (timestamp, event_type, method, path, user_agent, detail) VALUES ('2026-12-31 23:00:00+00:00', 'cluster.x', 'POST', '/a', CAST(x'41ff42' AS TEXT), '{\"a\":1}')", [])?
+        provide { Trail.Database(.Some(Settings {})) } {
+            let (status, body) = get(LOGS, "/")?
+            assert status == 200
+            assert body == "{\"count\":1,\"data\":[{\"id\":1,\"timestamp\":\"2026-12-31T23:00:00Z\",\"event_type\":\"cluster.x\",\"actor\":\"\",\"method\":\"POST\",\"path\":\"/a\",\"status_code\":0,\"ip_address\":\"\",\"user_agent\":\"A\u{fffd}B\",\"duration_ms\":0,\"detail\":\"{\\\"a\\\":1}\"}],\"success\":true}"
+        }
+    }
+}
+
+test "without settings nothing is recorded, and reads only when asked for" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    let said: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer { ns.release_atomic(); on.release_atomic(); said.release_mutex() }
+    provide { Moved(ns), Noted(said), Licensing(on), Ground } {
+        migrate()?
+        provide { Trail.Database(.None) } { record("DELETE /x HTTP/1.1\r\nHost: x", .AuthOff, 200, 0)? }
+        assert number("SELECT COUNT(*) FROM audit_logs")? == 0
+        provide { Trail.Database(.Some(Settings { include_reads: true })) } { record("GET /x HTTP/1.1\r\nHost: x", .AuthOff, 200, 0)? }
+        assert number("SELECT COUNT(*) FROM audit_logs")? == 1
+    }
+}
+
+test "a full queue drops entries, and says so every 30 seconds" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    let said: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer { ns.release_atomic(); on.release_atomic(); said.release_mutex() }
+    provide { Moved(ns), Noted(said), Licensing(on), Ground } {
+        migrate()?
+        let s = State.new(Settings {})
+        for i in 0..QUEUE { s.add(plain(i.to_i64())) }
+        assert said.with_mutex({ mut v => v.len() }) == 0
+        for seconds in [0i64, 1, 29, 30, 31] {
+            ns.with({ a => a.store(seconds * 1_000_000_000, .SeqCst) })
+            s.add(plain(0))
+        }
+        assert arc_metrics.Metrics.get(arc_metrics.AUDIT_EVENTS_DROPPED) == 5
+        State.close(move s)
+        assert number("SELECT COUNT(*) FROM audit_logs")? == QUEUE.to_i64()
+        let line = "warn: Audit event channel full, dropping events; logged once every 30s dropped"
+        assert said.with_mutex({ mut v => v.clone() }) == ["$line=1", "$line=3", "$line=1"]
+    }
+}
+
+test "a database that takes no entry costs no more than the entries" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    let said: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer { ns.release_atomic(); on.release_atomic(); said.release_mutex() }
+    provide { Moved(ns), Noted(said), Licensing(on), Ground } {
+        // There is no table.
+        assert delete_old(1) == .None
+        provide { Trail.Database(.Some(Settings {})) } {
+            for _ in 0..250 { record("DELETE /x HTTP/1.1\r\nHost: x", .AuthOff, 200, 0)? }
+            assert get(LOGS, "/")? == (500u16, r#"{"error":"Failed to query audit logs","success":false}"#)
+            assert get(STATS, "/")? == (500u16, r#"{"error":"Failed to get audit stats","success":false}"#)
+        }
+        assert arc_metrics.Metrics.get(arc_metrics.AUDIT_WRITE_ERRORS) == 250
+        assert said.with_mutex({ mut v => v.clone() }) == [
+            "error: Failed to cleanup old audit entries", "error: Failed to query audit logs", "error: Failed to get audit stats",
+            "error: Not all audit entries were written before the stop lost=250",
+        ]
+    }
+}
+
+test "consecutive ids are one run" {
+    assert runs_of([]) == [] && runs_of([4]) == [(4i64, 4i64)] && runs_of([1, 2, 3, 5, 7, 8]) == [(1i64, 3i64), (5, 5), (7, 8)]
+}
+
+test "old entries go a thousand at a time, the oldest first" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    let said: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer { ns.release_atomic(); on.release_atomic(); said.release_mutex() }
+    provide { Moved(ns), Noted(said), Licensing(on), Ground } {
+        migrate()?
+        let batch: Vec<Event> = []
+        // From the youngest to the oldest; the first one is exactly two days old.
+        for i in 0..1051 { batch.push(plain(-2 * DAY * 1_000_000_000 - i.to_i64())) }
+        let from: u64 = 0
+        while from < batch.len() {
+            assert store(batch[from..std.num.min(from + 100, batch.len())]) is .Yes
+            from += 100
+        }
+        for days in [0i64, -1, 3, 700_000, std.i64.MAX] { assert delete_old(days) == .Some(0) }
+        assert delete_old(2) == .Some(1000)
+        assert number("SELECT MAX(id) FROM audit_logs")? == 51
+        assert delete_old(2) == .Some(50)
+        assert delete_old(2) == .Some(0)
+        assert number("SELECT id FROM audit_logs")? == 1
+        // Young entries between old ones stay.
+        for at in [-3i64, 0, -3, -3, 0, -3] { assert store([plain(at * DAY * 1_000_000_000)]) is .Yes }
+        assert delete_old(2) == .Some(4) && number("SELECT COUNT(*) FROM audit_logs")? == 3 && number("SELECT COUNT(*) FROM audit_logs WHERE timestamp < '2026-12-30'")? == 0
+    }
+}
+
+/// Counts the questions of the cleanup.
+priv layer Counted(cleanups: std.sync.Shared<std.sync.Atomic<i64>>): sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if s.starts_with("SELECT id FROM audit_logs WHERE timestamp <") { cleanups.with({ a => { let _ = a.fetch_add(1, .SeqCst) } }) }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { sql.Db.run_batch(tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { sql.Db.run_savepoint(tx_id, op, seq)? }
+}
+
+test "the background task cleans up in steps, and writes what waits between them" {
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    let cleanups = std.sync.Shared.new_atomic<i64>(0)
+    let written: std.sync.Shared<std.sync.Channel<u64>> = std.sync.Shared.new(std.sync.Channel.new(64))
+    defer { on.release_atomic(); cleanups.release_atomic(); written.release_with({ move c => c.release() }) }
+    provide { Telling(written), std.tasks.PoolTasks, std.sys.Random.Fixed, std.sys.Clock.Live, std.Log.Null, Licensing(on), sql.sqlite.Memory } { provide { Counted(cleanups) } {
+        migrate()?
+        let old: Vec<Event> = []
+        for i in 0..100 { old.push(Event { at: std.time.Timestamp { ns: 1_000_000_000_000_000_000 + i.to_i64() }, ..plain(0) }) }
+        for _ in 0..25 { assert store(old) is .Yes }
+        for _ in 0..25 { let _ = written.with({ c => c.try_recv() }) }
+        let s = State.new(Settings {})
+        defer State.close(move s)
+        for i in 0..1000 { s.add(Event { at: std.sys.Clock.wall(), ..plain(i.to_i64()) }) }
+        scope {
+            let task = fork { scope { s.run(std.tasks.scope_token()) } }
+            defer {
+                std.tasks.scope_token().cancel()
+                task.join_ok()
+            }
+            let n: u64 = 0
+            while n < 1000 { if written.with({ c => c.recv_timeout(20_000_000_000) }) is .Ok(m) { n += m } else { break } }
+            assert n == 1000
+            for _ in 0..20_000 {
+                if number("SELECT COUNT(*) FROM audit_logs")? == 1000 { break }
+                let _ = std.tasks.scope_token().wait_timeout(1_000_000)
+            }
+            // Written a second later, after many more turns of the loop.
+            s.add(Event { at: std.sys.Clock.wall(), ..plain(0) })
+            assert written.with({ c => c.recv_timeout(20_000_000_000) }) is .Ok(m) && m == 1
+            assert number("SELECT COUNT(*) FROM audit_logs")? == 1001
+            // 1000, 1000, 500, and not again before tomorrow.
+            assert cleanups.with({ a => a.load(.SeqCst) }) == 3
+        }
+    } }
+}
+
+/// Tells `written` what is counted: here the entries that were written.
+priv layer Telling(written: std.sync.Shared<std.sync.Channel<u64>>): arc_metrics.Metrics {
+    fn add(_v: arc_metrics.Value, n: u64) { written.with({ c => { let _ = c.try_send(n) } }) }
+    fn sub(_v: arc_metrics.Value, _n: u64) {}
+    fn set(_v: arc_metrics.Value, _n: i64) {}
+    fn get(_v: arc_metrics.Value) -> i64 { 0 }
+    fn observe(_h: arc_metrics.Histogram, _took_ns: u64) {}
+    fn values() -> Vec<i64> { [] }
+}
+
+test "the background task writes within a second or so, and cleans up at its start" {
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    let written: std.sync.Shared<std.sync.Channel<u64>> = std.sync.Shared.new(std.sync.Channel.new(4))
+    defer { on.release_atomic(); written.release_with({ move c => c.release() }) }
+    provide { Telling(written), std.tasks.PoolTasks, std.sys.Random.Fixed, std.sys.Clock.Live, std.Log.Null, Licensing(on), sql.sqlite.Memory } {
+        migrate()?
+        let _ = sql.exec("INSERT INTO audit_logs (timestamp, event_type, method, path) VALUES ('2001-01-01 00:00:00+00:00', 'old', '', '')", [])?
+        provide { Trail.Database(.Some(Settings {})) } {
+            scope {
+                let task = fork { scope { Trail.run_background(std.tasks.scope_token()) } }
+                defer {
+                    std.tasks.scope_token().cancel()
+                    task.join_ok()
+                }
+                record("DELETE /x HTTP/1.1\r\nHost: x", .AuthOff, 200, 0)?
+                assert written.with({ c => c.recv_timeout(20_000_000_000) is .Ok(n) && n == 1 })
+                assert number("SELECT COUNT(*) FROM audit_logs")? == 1 && number("SELECT COUNT(*) FROM audit_logs WHERE event_type = 'old'")? == 0
+                record("DELETE /y HTTP/1.1\r\nHost: x", .AuthOff, 200, 0)?
+            }
+        }
+        assert number("SELECT COUNT(*) FROM audit_logs")? == 2
+    }
+}

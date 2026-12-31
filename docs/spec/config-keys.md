@@ -5,7 +5,7 @@ The loader and its rules are in [core.md](core.md). "Line" is in `config.go`; `h
 Keys of `backup.targets.*` are built per target and are not listed. Every variable is `ARC_` plus the key in upper case with `.` as `_`.
 
 
-## audit_log (not assigned yet)
+## audit_log (audit)
 
 | Key | Variable | Type | Default | Line |
 |---|---|---|---|---|

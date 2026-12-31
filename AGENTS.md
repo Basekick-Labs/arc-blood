@@ -48,13 +48,14 @@ The server stops in this order: requests, `finish_units`, background tasks, the 
 | backup | Backup and restore | 600-699 |
 | compaction, cron | Compaction; cron schedules | 700-799 |
 | lifecycle | Databases, delete, retention, continuous queries | 800-899 |
+| audit | The audit log | 1000-1099 |
 | conformance | Comparison with Go Arc | none |
 
-Not assigned yet: MQTT, Iceberg, Flight SQL, tiering, audit log, clustering.
+Not assigned yet: MQTT, Iceberg, Flight SQL, tiering, clustering.
 
 ## Shared conventions
 
-- **`arc.db`:** the app opens each distinct SQLite path once, with 4 reader connections, and provides `sql.Db`. Units create their own tables. Keep write transactions short, with no file, network or DuckDB work inside.
+- **`arc.db`:** the app opens each distinct SQLite path once, with 4 reader connections, and provides `sql.Db`. Units create their own tables. Keep write transactions short, with no file, network or DuckDB work inside. `WHERE id IN (...)` in a DELETE reads the whole table while it holds the only writer; delete ranges, `id >= ? AND id <= ?`, as `pkg/audit` does. `ORDER BY ... LIMIT n` sorts all rows that match, also with a fitting index: on a large table narrow the range first.
 - **JSON:** use `gocompat`, not `std.json`, for response bodies. Go prints `1`, not `1.0`, sorts map keys and escapes `<`, `>` and `&`.
 - **Error text:** Arc's own messages, status codes and JSON shape match exactly. Text from Go's runtime or its libraries may differ when the spec records it.
 - **Metrics:** count with `arc_metrics.Metrics.add(arc_metrics.INGEST_RECORDS_TOTAL, n)`; `needs { arc_metrics.Metrics }`, and `arc_metrics.Metrics.Live` in tests. A call is one atomic step. `pkg/arc_metrics/values.blood` has every name of Go Arc, and one that nobody sets stays 0. The server counts requests, their time and token checks.
