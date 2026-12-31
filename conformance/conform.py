@@ -213,7 +213,8 @@ def normalise_json(text, rules, clock=None):
         name, plus, offset = kind.partition("+")
         for form in ANY.get(name, (name,)):
             if KINDS[form](v, text[start:end], int(offset or 0), clock):
-                parts += [text[at:start], f'"<{form}{plus}{offset}>"']
+                # Of a data file only the times are masked: the rest says which file it is.
+                parts += [text[at:start], json.dumps(mask_stamp(v, clock)) if form == "data_file" else f'"<{form}{plus}{offset}>"']
                 at = end
                 break
     return "".join(parts) + text[at:]
@@ -492,7 +493,7 @@ def mask_stamp(name, clock):
     def rewritten(m):
         near = at.near(int(m[1]) / 1e9)
         return "_rewrite_<nanos>" if near else m[0]
-    return re.sub(r"_rewrite_(\d{19})(?=\.parquet$)", rewritten, FLUSH_STAMP.sub(sub, name))
+    return re.sub(r"_rewrite_(\d{19})(?=\.parquet\b)", rewritten, FLUSH_STAMP.sub(sub, name))
 
 
 Q = lambda s: "'" + str(s).replace("'", "''") + "'"
@@ -643,7 +644,7 @@ def snapshot(root, cli, clock=None):
             for kv in entry["key_value"] or []:
                 if isinstance(kv["value"], list):
                     kv["value"].sort(key=lambda f: f["name"])
-            entry["columns"].sort(key=lambda c: (c["row_group_id"], c["path_in_schema"]))
+            (entry["columns"] or []).sort(key=lambda c: (c["row_group_id"], c["path_in_schema"]))
     return sorted(files, key=lambda e: (e["path"], json.dumps(e, sort_keys=True)))
 
 
@@ -820,7 +821,8 @@ class Folder:
 
     def call(self, _, key, body, headers=None):
         p = self.root / key
-        p.parent.mkdir(0o700, parents=True, exist_ok=True)
+        for d in reversed(p.relative_to(self.root).parents):
+            (self.root / d).mkdir(0o700, exist_ok=True)     # parents=True would ignore the mode
         p.write_bytes(body)
         p.chmod(0o600)
 

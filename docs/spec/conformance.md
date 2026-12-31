@@ -77,7 +77,7 @@ Things an implementer would probably get wrong:
 
 | File | Cases | Covers |
 |---|---:|---|
-| `delete.toml` | 14 | row delete: refusals, clauses, dry runs, limits, rewritten and removed files, buffered rows, time keywords, files left out by the time in their path, a restart |
+| `delete.toml` | 20 | row delete: refusals, clauses, dry runs, limits, rewritten and removed files, buffered rows, time keywords, deletes by time, row order, similar names, daily and many files, a crash with the WAL on, files left out by the time in their path, a restart |
 | `s3.toml` | 7 | storage on S3: writes, queries, a restart, a prefix, names that start alike, objects Arc did not write, more than 1000 objects, a damaged object, and changing the binary on a compacted day |
 | `swap.toml` | 7 | changing the binary on the same data, there and back: rows, a kill, tokens, compacted days, late rows after compaction, retention, a continuous query |
 | `milestone-1.toml` | 4 | the first shared target: bootstrap token, write, flush, query, JSON answer |

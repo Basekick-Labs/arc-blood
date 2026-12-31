@@ -86,7 +86,7 @@ Without `status` there is only the live half, for cases that need something a re
 | `auth` | `"admin"` (default), `"none"`, or a token such as `"${tok}"` |
 | `capture` | `{ tok = "token" }`: keep a member of the JSON answer as `${tok}` |
 | `normalise` | `{ "tokens.*.last_used_at" = "now_any" }`: extra masks for this step. A list of exact values instead of a kind accepts any of them, for the few answers that depend on Go map order |
-| `restart` | `"term"` or `"kill"`, then start again in the same directory |
+| `restart` | `"term"`, `"kill"`, or `"stop"` (end cleanly and check that nothing is left behind), then start again in the same directory |
 | `object` | put objects in the bucket, or files in `data/arc`: `{ "s/cpu/notes.txt" = "text" }`, or many: `{ "s/{}.txt" = 1100 }`. |
 | `copy` | copy every object or file whose key starts with the first text to the same key with the second text in its place: `["in/s/", "other/s/"]`. |
 | `age` | `true`: stop, move the time in every data file's name back by two days, start. Compaction leaves young files alone. The mask shows it: `<flush-2d>` |
