@@ -180,7 +180,7 @@ Optional: `error`, `misfiled_inputs`, `manifest_path`. The parent adds `metrics`
 
 ### 5.1 The child in the port
 
-`run_in_child` starts this binary, and `child_main` is what runs in it. Local storage only so far.
+`run_in_child` starts this binary, and `child_main` is what runs in it. For an object store see section 5.2.
 
 - The request has the names above and three more. `stop_at_eof`: the parent keeps standard input open until the child has ended. `leave_inputs`: the child stops when its output is published, and the parent deletes the inputs and the manifest. `wal_directory` is for a job by hand (section 11, the write-ahead log). Unknown names are ignored. Without `stop_at_eof` the end of the input means nothing, so a request can come from a file.
 - The result has the names above except `metrics` and `manifest_path`, with every field always present, and `outcome`, `held`, `open`, `repeated_rows` and `notes`. The child logs nothing: what is worth a line is in `notes`. Errors of the setup go to standard error with exit code 1. The text after `invalid job config:` is the port's own.
@@ -195,6 +195,27 @@ Optional: `error`, `misfiled_inputs`, `manifest_path`. The parent adds `metrics`
 **When the server dies and its child does not.** The hold in `FileLocks` died with the server. So a new server gives no hold, to anyone, until the lock file was free once. Recovery, jobs, DELETE and retention wait for the old child this way, and get `Busy` when it takes longer than they can wait. A child that hangs for ever blocks them for ever, and has to be killed by hand ; the reason in `Busy` names its process id. Two servers on one storage are not supported. Neither is a network file system without `flock`.
 
 Kills are tested on a real child in `pkg/compaction_crash`: at each call that writes, syncs, renames or removes a file; the same for the calls of the server itself, which deletes the inputs; while the server waits for a query; and with a child that hangs in each of them until its server dies or its time is over. Every row is counted afterwards, and also as a query sees it: while the child hangs, and after a kill before recovery. CI runs these. Kills at random moments, which also hit DuckDB's own writes, are run by hand.
+
+### 5.2 Files in an object store
+
+`run_on_copies` instead of `run_in_child`, when the hot store is no local directory. The child sees nothing of the store:
+
+1. The server copies the inputs into `{temp_directory}/{job id}/store/`, under their keys. A size other than in the listing ends the job. A file that is gone is left out.
+2. The child of section 5.1 merges them there, as if that were the storage. So no other process than the server changes the store, and the child gets no credentials.
+3. The server stores the child's manifest and then uploads the output. Both are under the names that the child gave them.
+4. From there it is as on a disk: wait for queries and the log, delete the inputs, delete the manifest.
+
+- **Before the manifest** the server looks at the store again. The job ends when an input is gone or has another size, another manifest names it, or the output or the manifest exists already. The merge has taken time, and rows that were deleted meanwhile would come back.
+- **Each step is confirmed before the next.** A manifest whose write got no answer is read back, and without it no upload begins. It can still arrive later. Then it keeps its files from other jobs until the background task looks for new manifests, every 5 minutes, and ends it. When that look fails, nothing changes. After an upload that failed or got no answer, `settle` makes sure that it cannot appear any more, and the size of what is there decides. When `settle` or the look fails, or the store confirmed an upload that is not there, the manifest stays, and recovery goes on from there.
+- **Recovery never takes an output back.** A request to delete an input that got no answer can still arrive, and then the output has the only copy of its rows. So a store that does not answer, or an output with another size than in the manifest, leaves everything as it is. An upload is there as a whole or not at all, so another size is not the job's doing: it needs an operator. Section 7 describes what happens on a disk.
+- **An output that is not there** is only taken as missing after `settle`. An upload of an earlier server can end while the new one runs, so queries count from the moment when recovery first saw the output, not from its start.
+- **Time.** The limit of the job, and a stop, count before each part of a copy or an upload. One part can take as long as the store's client waits. The wait for queries does not count, as on a disk.
+- **Room.** Before each copy the volume of `temp_directory` must have room for the files that are missing and once more for all of them, and keep 1 GiB, or a tenth of the volume if that is less. Otherwise the job fails and changes nothing. Jobs at the same time each look for themselves, and what DuckDB writes to disk during the merge is not counted.
+- A failure of the store, a failed copy, or a change in the store during the job is no reason to halve the job or to leave the partition alone. A settled day is tried again in the next cycle. A disk that is full during the merge itself counts as on local storage.
+- **Permissions.** Besides reading, listing, writing and deleting objects, the credentials need to list and abort multipart uploads. Without that, `settle` fails, and an interrupted job stays open.
+- Keys that differ only in letter case cannot be copied to a volume that takes them for one. Such a job fails. Arc makes no such names.
+
+Not on an object store: `arc compact` by hand and `replace_file`, which fails there. Two servers on one bucket and prefix are not supported.
 
 ## 6. The job
 
@@ -423,7 +444,7 @@ A job by hand is refused when `_arc_tiering/files/{database}/{measurement}.json`
   - `refuse`: set when rows may count twice and nobody can tell which. The query answers 503 with this text. Except for a closed table it ends by itself, and the log has the text once. The reasons: `run_background` has not let queries read yet, a manifest cannot be read (see below), the table is closed, or storage does not answer about a job's files. The first of these is logged by `run_background`, which gives the reason with `not_ready`.
 - A query takes the view, lists the files, and takes the view again. If they differ, it repeats that. See `Readers`.
 - `is_open` says that an answer must not be cached. `generation` is for a cache of planned statements.
-- `run_in_child` calls `begin` and `finish`. It chooses the name of the output and sends it as `output_name`, so that queries know it before the file exists.
+- `run_in_child` and `run_on_copies` call `begin` and `finish`. They choose the name of the output and send it as `output_name`, so that queries know it before the file exists.
 - `sync(hold)` reads all manifests, at the start and after each recovery. It needs a hold because a child of an earlier server can still publish, and the first hold waits for such children. A child stops by itself soon after its server is gone, unless it hangs in a disk call.
 - **`hide(files)`** takes files out of the tables before they are removed, for retention: they are in `excluded` then. The caller keeps its hold, waits for the queries that read them, removes them and calls `removed(files)`. When it stops early it calls `show(files)` for what is left. None of this is remembered after a restart.
 - `hidden(prefix)` names these files. Everyone who lists files to rewrite, delete or copy them leaves them out: compaction, retention, DELETE, a backup. It fails with `Busy` until `run_background` lets queries read, since nobody knows before that what an earlier server has left.
