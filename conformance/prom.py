@@ -4,7 +4,8 @@ import json, re
 SAMPLE = re.compile(r'([a-zA-Z_:][a-zA-Z0-9_:]*)(\{(?:[a-zA-Z_]\w*="[^"\\\n]*",?)*\})? (\S+)')
 INT = re.compile(r"0|[1-9]\d*")
 # These depend on the clock, the machine or sizes: only the form is compared.
-VARY = re.compile(r"arc_(uptime_seconds|storage_(read|write)_bytes_total|\w+_seconds_sum|\w+_max_seconds)")
+# Open connections too: Go Arc opens them when they are needed, the port at the start.
+VARY = re.compile(r"arc_(uptime_seconds|db_connections_(open|idle)|storage_(read|write)_bytes_total|\w+_seconds_sum|\w+_max_seconds)")
 # A runtime may not have it, or not yet: any whole number, 0 included.
 RUNTIME = re.compile(r"arc_(goroutines|memory_\w+|gc_cycles_total|buffer_memory_limit_bytes)")
 MAX_UPTIME = 900
