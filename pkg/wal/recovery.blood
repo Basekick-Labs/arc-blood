@@ -28,15 +28,12 @@ struct Memory {
     unreadable: Map<str, u64>,
     /// How many entries without a number of each file are in the ledger.
     scanned: Map<str, u64>,
-    /// Files that were away for a while. What the ledger knew about their entries is lost, so their
-    /// entries are treated like those of an earlier process.
-    lost: Map<str, bool>,
     /// A name was removed or changed, and that can still be undone by a power loss.
     unsynced: bool,
     next_number: u64,
 }
 
-fn new_memory() -> Memory { Memory { buffered: [], attempts: Map.new(), unreadable: Map.new(), scanned: Map.new(), lost: Map.new(), unsynced: false, next_number: 1 << 63 } }
+fn new_memory() -> Memory { Memory { buffered: [], attempts: Map.new(), unreadable: Map.new(), scanned: Map.new(), unsynced: false, next_number: 1 << 63 } }
 
 /// The reading of a file failed.
 struct Trouble { why: str, io: bool }
@@ -155,15 +152,11 @@ priv fn pass_over(log: Log, mut m: Memory, max_rows: u64, mut report: Report) ->
     names.sort()
     sweep_attempts(dir, names)
     for (path, number) in ours.entries() {
-        if path != active && !names.any({ n => "$dir/$n" == path }) {
+        if path != active && !log.state.with({ mut s => s.ledger.away.contains(number) }) && !names.any({ n => "$dir/$n" == path }) {
             std.Log.error("A WAL file is gone; rows that failed to flush are lost with it", [.Str("file", path)])
-            forget(log, mut m, path, number)
-            m.lost.insert(path.clone(), true)
+            park(log, mut m, path, number)
         }
     }
-    // Then the checkpoints of this process count, too.
-    let own = if m.lost.is_empty() { log.instance } else { 0 }
-    log.state.with({ mut s => s.ledger.own = own })
     let files: Vec<File> = []
     let marks = Marks { rows: Map.new(), hashes: Map.new(), intents: [], intended: Map.new(), asked: Map.new() }
     let copies: Vec<(Token, str, u64)> = []
@@ -183,7 +176,7 @@ priv fn pass_over(log: Log, mut m: Memory, max_rows: u64, mut report: Report) ->
         if known.is_none() { m.next_number += 1 }
         let found: Vec<(Token, str, u64)> = []
         let trouble = read_marks(log, path, NO_LIMIT_NS, mut marks, .Some(number), mut found)
-        if trouble.is_some() && (try std.sys.Fs.exists(path)) is .Ok(false) { forget(log, mut m, path, number); m.lost.insert(path.clone(), true); continue }
+        if trouble.is_some() && (try std.sys.Fs.exists(path)) is .Ok(false) { park(log, mut m, path, number); continue }
         // The part that can be read is the same each time.
         let before = m.scanned.lookup(path) ?? 0
         if found.len() > before {
@@ -191,7 +184,7 @@ priv fn pass_over(log: Log, mut m: Memory, max_rows: u64, mut report: Report) ->
             copies.append_move(found[before..found.len()].to_vec())
         }
         if trouble.is_none() { let _ = m.unreadable.remove(path) }
-        log.state.with({ mut s => s.numbers.insert(path.clone(), number) })
+        log.state.with({ mut s => { s.numbers.insert(path.clone(), number); let _ = s.ledger.away.remove(number) } })
         files.push(File { path, number, trouble })
     }
     // Without the checkpoints of a file, rows of the others would be stored twice. So this file has
@@ -214,6 +207,8 @@ priv fn pass_over(log: Log, mut m: Memory, max_rows: u64, mut report: Report) ->
         files = [unread[0].clone()]
     }
     let batch: Vec<Done> = []
+    // An older file is kept, so nothing is deleted any more.
+    let held = false
     let rows: u64 = 0
     for f in files {
         let done = replay_file(log, mut m, f, mut marks, mut report)
@@ -221,12 +216,12 @@ priv fn pass_over(log: Log, mut m: Memory, max_rows: u64, mut report: Report) ->
         let stop = done.0.end != .Whole
         batch.push(done.0)
         if stop || batch.len() >= FILES_PER_FLUSH || rows >= max_rows {
-            if !finish(log, mut m, batch, mut report)? { return false }
+            if !finish(log, mut m, batch, mut held, mut report)? { return false }
             batch = []
             rows = 0
         }
     }
-    finish(log, mut m, batch, mut report)? && unread.is_empty()
+    finish(log, mut m, batch, mut held, mut report)? && !held && unread.is_empty()
 }
 
 /// Counts an attempt to read a file, at most once a minute. After the last one, the rows that can be
@@ -441,8 +436,9 @@ priv fn adopt(log: Log, mut marks: Marks, file: File, entry: Token) needs { std.
 }
 
 /// Flushes, and then deletes or sets aside the files of `batch`, oldest first, up to the first one
-/// that is still needed: later files can hold its checkpoints. Returns false when one is kept.
-priv fn finish(log: Log, mut m: Memory, batch: [Done], mut report: Report) -> bool
+/// that is still needed: later files can hold its checkpoints. Returns false when the pass has to end
+/// there. When a file only waits for equal entries in later files, the pass goes on without deleting.
+priv fn finish(log: Log, mut m: Memory, batch: [Done], mut held: bool, mut report: Report) -> bool
     needs { std.sys.Fs, std.sys.Clock, std.Log, Flusher } fails { Error }
 {
     if batch.is_empty() { return true }
@@ -457,11 +453,14 @@ priv fn finish(log: Log, mut m: Memory, batch: [Done], mut report: Report) -> bo
                 return false
             },
             .Whole => {
-                if log.state.with({ mut s => open_in(s.ledger, n) }) > 0 {
+                let (open, waits) = log.state.with({ mut s => (open_in(s.ledger, n) > 0, waits_for_copies(s.ledger, n)) })
+                if open || held {
                     // It was read without a fault.
                     clear_attempts(path)
                     let _ = m.attempts.remove(path)
-                    return false
+                    if open && !waits { return false }
+                    held = true
+                    continue
                 }
                 delete_file(log, mut m, path)?
                 report.deleted += 1
@@ -470,7 +469,7 @@ priv fn finish(log: Log, mut m: Memory, batch: [Done], mut report: Report) -> bo
                 // Intact entries first: nothing reads the file again.
                 if log.state.with({ mut s => holds_good_rows(s.ledger, n, d.met) }) { return false }
                 if d.end is .Failed { why, io } {
-                    if (try std.sys.Fs.exists(path)) is .Ok(false) { forget(log, mut m, path, n); m.lost.insert(path.clone(), true); continue }
+                    if (try std.sys.Fs.exists(path)) is .Ok(false) { park(log, mut m, path, n); continue }
                     if io && d.file.trouble.is_none() {
                         // The next pass finds out whether that stays so.
                         std.Log.error("WAL file cannot be read now; will retry", [.Str("file", path), .Str("error", why)])
@@ -500,13 +499,24 @@ priv fn sync_removed(log: Log, mut m: Memory) needs { std.sys.Fs } fails { Error
     m.unsynced = false
 }
 
+/// Somebody removed the file, or its disk is away.
+priv fn park(log: Log, mut m: Memory, path: str, number: u64) {
+    let _ = m.scanned.remove(path)
+    log.state.with({ mut s => {
+        park_file(mut s.ledger, number)
+        m.buffered.append_move(replayed_copies(s.ledger))
+        s.numbers.insert(path.clone(), number)
+        let _ = s.unread.remove(path)
+    } })
+}
+
 priv fn forget(log: Log, mut m: Memory, path: str, number: u64) {
     let _ = m.attempts.remove(path)
     let _ = m.scanned.remove(path)
     let _ = m.unreadable.remove(path)
-    let _ = m.lost.remove(path)
     log.state.with({ mut s => {
         drop_file(mut s.ledger, number)
+        m.buffered.append_move(replayed_copies(s.ledger))
         let _ = s.numbers.remove(path)
         let _ = s.unread.remove(path)
     } })
@@ -521,7 +531,6 @@ priv fn delete_file(log: Log, mut m: Memory, path: str) needs { std.sys.Fs } fai
     let _ = m.attempts.remove(path)
     let _ = m.scanned.remove(path)
     let _ = m.unreadable.remove(path)
-    let _ = m.lost.remove(path)
     log.state.with({ mut s => { let _ = s.numbers.remove(path) } })
     sync_removed(log, mut m)?
 }

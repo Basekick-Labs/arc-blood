@@ -74,7 +74,8 @@ A torn tail ends the file. A bad checksum skips the entry. An impossible length 
 - A file is deleted only when each of its entries is stored and has a checkpoint on the disk. What `flush_all` answers does not decide it. The files go oldest first, and the name of each one is gone for good before the next one goes, because later files hold the checkpoints of earlier ones.
 - Before a file is set aside, its intact entries are stored in the same way. If their flush fails, the pass does not count as an attempt. Only entries that `Replay` refused, and those behind a `StopFile`, go with the file.
 - A file that the system cannot read now (no file descriptors, a bad block) keeps the others waiting, because it can hold their checkpoints. An attempt counts at most once a minute, and only while the active file can be read. The last attempt stores what can be read.
-- A file that somebody removed is forgotten, with an error in the log: nothing can replay its rows.
+- A file that is gone does not count any more, with an error in the log. If it comes back, its rows are replayed.
+- Equal entries without a number get one checkpoint, after each of them was stored. A file that only waits for that does not end the pass, but nothing is deleted behind it.
 - A pass that keeps a file is repeated by the next `recover_again`, also without a new failure.
 - Entries are read one at a time. The checkpoints of all files are in memory during a pass, and so are the entries without a number.
 - The order of the files is that of their names. A new file gets a later name than every `arc-*` file in the directory, also when the clock went back. Names with a time after 2200 do not count.
