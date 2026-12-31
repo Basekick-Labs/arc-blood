@@ -1,0 +1,204 @@
+namespace query
+
+// Answers that are compressed while they are sent (`response_compression.go`). Each slice leaves at
+// once, so a client sees rows as soon as they are there, and the time limit counts as before.
+
+@derive(Copy, Eq, Show)
+enum Coding { None, Gzip, Zstd }
+
+/// What the client takes, from `Accept-Encoding`. As in Go Arc: zstd comes before gzip whatever the
+/// weights say, a weight of 0 as the first parameter refuses a coding, and `*` counts for none.
+fn coding_asked(accept: str) -> Coding {
+    let gzip = false
+    for part in accept.split(",") {
+        let (name, rest) = halves(part, ";")
+        let (q, _) = halves(rest, ";")
+        let q = q.trim().lower()
+        if q.starts_with("q=") && is_zero(q[2..].trim()) { continue }
+        match name.trim().lower() {
+            "zstd" => return .Zstd,
+            "gzip" | "x-gzip" => { gzip = true },
+            _ => {},
+        }
+    }
+    if gzip { .Gzip } else { .None }
+}
+
+/// Zero in any spelling that a weight can have, such as `0.`, `0.000` and `-0`.
+fn is_zero(number: str) -> bool {
+    let digits = if number.starts_with("-") || number.starts_with("+") { number[1..].clone() } else { number.clone() }
+    let rest = digits.replace("0", "")
+    digits.contains("0") && (rest == "" || rest == ".")
+}
+
+/// What stands before the first `mark` and after it.
+fn halves(s: str, mark: str) -> (str, str) {
+    match try s.find(mark) { .Ok(i) => (s[..i].clone(), s[i + mark.len..].clone()), .Err(_) => (s.clone(), "") }
+}
+
+/// Compresses the slices of one answer. `zstd` has the encoder when that is the coding.
+struct Packer { coding: Coding, gzip: Gzip, zstd: Vec<std.compress.zstd.Encoder> }
+
+fn Packer.of(coding: Coding) -> Packer {
+    Packer { coding, gzip: Gzip.new(), zstd: if coding == .Zstd { [std.compress.zstd.Encoder.new()] } else { [] } }
+}
+
+/// The coding of a client that asked for one, named in the head of the answer.
+fn Packer.for_request(req: server.Request) -> Packer { Packer.of(coding_asked(req.header("accept-encoding") ?? "")) }
+
+fn Packer.mark(p: Packer, mut head: server.Response) {
+    head.add_header("Vary", "Accept-Encoding")
+    if p.coding != .None { head.add_header("Content-Encoding", if p.coding == .Gzip { "gzip" } else { "zstd" }) }
+}
+
+/// What goes to the client for `data`: all of it can be read at once.
+fn Packer.push(mut p: Packer, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match p.coding {
+        .None => out.push_bytes(data),
+        .Gzip => p.gzip.push(data, mut out),
+        .Zstd => {
+            p.zstd[0].push(data, mut out)
+            p.zstd[0].flush(mut out)
+        },
+    }
+    out
+}
+
+/// Sends one piece at once.
+fn Packer.send(mut p: Packer, mut w: server.Stream, data: [u8]) fails { server.ClientGone } {
+    if p.coding == .None { send_now(mut w, data)? } else { send_now(mut w, p.push(data))? }
+}
+
+/// The end of the answer. Without it, a client knows that something is missing.
+fn Packer.finish(mut p: Packer) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match p.coding {
+        .None => {},
+        .Gzip => p.gzip.finish(mut out),
+        // It fails only when a size was announced.
+        .Zstd => { let _ = try p.zstd[0].finish_reuse(mut out) },
+    }
+    out
+}
+
+/// One gzip member, written piece by piece: `std.compress` makes only whole ones, and some clients read
+/// no more than the first member of a body. Every piece is a block with the fixed codes of RFC 1951 and
+/// ends on a byte. It looks for repeats only within the piece.
+struct Gzip { crc: u32, size: u64, started: bool = false, places: Vec<u32> }
+
+const HASH_BITS: u32 = 13
+const WINDOW: u64 = 32_768
+
+fn Gzip.new() -> Gzip { Gzip { crc: 0, size: 0, places: [] } }
+
+fn Gzip.push(mut g: Gzip, data: [u8], mut out: Vec<u8>) {
+    g.begin(mut out)
+    if data.is_empty() { return }
+    g.crc = std.hash.crc32_from(g.crc, data)
+    g.size += data.len()
+    let w = Bits { held: 0, count: 0 }
+    // Not the last block, fixed codes.
+    w.put(2, 3, mut out)
+    g.places = Vec.filled(1u64 << HASH_BITS, 0u32)
+    let i: u64 = 0
+    while i < data.len() {
+        let (length, back) = repeat_at(mut g.places, data, i)
+        if length == 0 {
+            put_literal(mut w, data[i], mut out)
+            i += 1
+        } else {
+            put_repeat(mut w, length, back, mut out)
+            i += length
+        }
+    }
+    // The end of the block, then an empty stored one, which begins on a byte.
+    w.put(0, 7, mut out)
+    w.put(0, 3, mut out)
+    w.fill(mut out)
+    out.push_bytes([0u8, 0, 0xff, 0xff])
+}
+
+fn Gzip.begin(mut g: Gzip, mut out: Vec<u8>) {
+    if g.started { return }
+    g.started = true
+    // No name and no time; made fast; the system is not known.
+    out.push_bytes([0x1fu8, 0x8b, 8, 0, 0, 0, 0, 0, 4, 255])
+}
+
+fn Gzip.finish(mut g: Gzip, mut out: Vec<u8>) {
+    g.begin(mut out)
+    // An empty last block with fixed codes.
+    out.push_bytes([3u8, 0])
+    for n in [g.crc.to_u64(), g.size & 0xffff_ffff] { for i: u64 in 0..4 { out.push(((n >> (8 * i)) & 0xff).to_u8()) } }
+}
+
+/// The text at `i` as a repeat of an earlier one: how long, and how far back. The length is 0 when there
+/// is none. `places` has 1 + the last place of each hash.
+fn repeat_at(mut places: Vec<u32>, data: [u8], i: u64) -> (u64, u64) {
+    if i + 4 > data.len() { return (0, 0) }
+    let four = data[i].to_u32() | data[i + 1].to_u32() << 8 | data[i + 2].to_u32() << 16 | data[i + 3].to_u32() << 24
+    let slot = (four.wrapping_mul(0x9e37_79b1) >> (32 - HASH_BITS)).to_u64()
+    let place = places[slot].to_u64()
+    places[slot] = (i + 1).to_u32()
+    if place == 0 { return (0, 0) }
+    let from = place - 1
+    if i - from > WINDOW { return (0, 0) }
+    let most = std.num.min(258u64, data.len() - i)
+    let n: u64 = 0
+    while n < most && data[from + n] == data[i + n] { n += 1 }
+    if n < 4 { (0, 0) } else { (n, i - from) }
+}
+
+struct Bits { held: u64, count: u32 }
+
+/// The lowest bit goes first.
+fn Bits.put(mut w: Bits, bits: u64, n: u32, mut out: Vec<u8>) {
+    w.held = w.held | bits << w.count
+    w.count += n
+    while w.count >= 8 {
+        out.push((w.held & 0xff).to_u8())
+        w.held = w.held >> 8
+        w.count -= 8
+    }
+}
+
+fn Bits.fill(mut w: Bits, mut out: Vec<u8>) { if w.count > 0 { w.put(0, 8 - w.count, mut out) } }
+
+/// Codes are stored with their first bit as the highest one.
+fn put_code(mut w: Bits, code: u64, n: u32, mut out: Vec<u8>) {
+    let turned: u64 = 0
+    for i: u32 in 0..n { turned = turned << 1 | (code >> i & 1) }
+    w.put(turned, n, mut out)
+}
+
+fn put_literal(mut w: Bits, b: u8, mut out: Vec<u8>) {
+    if b < 144 { put_code(mut w, 0x30 + b.to_u64(), 8, mut out) } else { put_code(mut w, 0x190 + (b.to_u64() - 144), 9, mut out) }
+}
+
+/// `length` is 4 to 258 and `back` 1 to 32768.
+fn put_repeat(mut w: Bits, length: u64, back: u64, mut out: Vec<u8>) {
+    let (symbol, extra, bits) = length_code(length)
+    if symbol < 280 { put_code(mut w, symbol - 256, 7, mut out) } else { put_code(mut w, 0xc0 + (symbol - 280), 8, mut out) }
+    w.put(extra, bits, mut out)
+    let (symbol, extra, bits) = grouped(back - 1, 1)
+    put_code(mut w, symbol, 5, mut out)
+    w.put(extra, bits, mut out)
+}
+
+fn length_code(length: u64) -> (u64, u64, u32) {
+    if length == 258 { return (285, 0, 0) }
+    let (symbol, extra, bits) = grouped(length - 3, 2)
+    (257 + symbol, extra, bits)
+}
+
+/// Both tables of RFC 1951 follow one rule: the first values have a code each, then every power of two
+/// is cut into 2^`cut` codes, which leave the rest of the value to extra bits.
+fn grouped(value: u64, cut: u32) -> (u64, u64, u32) {
+    if value < (2u64 << cut) { return (value, 0, 0) }
+    let top: u32 = 0
+    while value >> (top + 1) != 0 { top += 1 }
+    let bits = top - cut
+    let symbol = ((bits.to_u64() + 1) << cut) + (value >> bits & ((1u64 << cut) - 1))
+    (symbol, value & ((1u64 << bits) - 1), bits)
+}

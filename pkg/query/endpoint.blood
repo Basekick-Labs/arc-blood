@@ -16,32 +16,61 @@ pub struct Engine {
 const QUERY: u32 = 500
 const QUERY_MSGPACK: u32 = 501
 const QUERY_ARROW: u32 = 502
+const ESTIMATE: u32 = 503
+const QUERY_MEASUREMENT: u32 = 504
+const LIST_MEASUREMENTS: u32 = 505
+const SHOW_SCHEMA: u32 = 506
+const REBUILD_SCHEMA: u32 = 507
 
 pub fn routes(mut b: server.Routes) fails { server.RouteError } {
     b.add(.Post, "/api/v1/query", QUERY, .ReadAnywhere)?
     b.add(.Post, "/api/v1/query/msgpack", QUERY_MSGPACK, .ReadAnywhere)?
     b.add(.Post, "/api/v1/query/arrow", QUERY_ARROW, .ReadAnywhere)?
+    b.add(.Post, "/api/v1/query/estimate", ESTIMATE, .ReadAnywhere)?
+    b.add(.Get, "/api/v1/query/:measurement", QUERY_MEASUREMENT, .ReadAnywhere)?
+    b.add(.Get, "/api/v1/measurements", LIST_MEASUREMENTS, .ReadAnywhere)?
+    b.add(.Get, "/api/v1/databases/:database/measurements/:measurement/schema", SHOW_SCHEMA, .ReadAnywhere)?
+    b.add(.Post, "/api/v1/databases/:database/measurements/:measurement/schema/rebuild", REBUILD_SCHEMA, .Admin)?
 }
 
 /// How the answer is written.
 @derive(Copy, Eq)
-enum Wire { Json, MsgPack, Arrow }
+enum Wire { Json, MsgPack, Arrow, Estimate, Listing, Schema }
+
+/// Whether it is the form of a query's rows. The others stand for a route of their own.
+fn Wire.answers_queries(w: Wire) -> bool { w is .Json | .MsgPack | .Arrow }
+
+fn wire_of(route: u32) -> Wire {
+    match route {
+        QUERY_MSGPACK => .MsgPack,
+        QUERY_ARROW => .Arrow,
+        ESTIMATE => .Estimate,
+        LIST_MEASUREMENTS => .Listing,
+        SHOW_SCHEMA | REBUILD_SCHEMA => .Schema,
+        _ => .Json,
+    }
+}
 
 /// When a request came in, for the fields that every answer has, and the form of its answer.
 /// `id`: that of a tracked query, else "".
 struct Started { wall_ns: i64, ns: u64, wire: Wire = .Json, id: str = "" }
 
 fn begin(req: server.Request) -> Started needs { duckdb.Native, std.sys.Clock } {
-    Started { wall_ns: std.sys.Clock.wall().ns, ns: duckdb.Native.now_ns(), wire: match req.route_id { QUERY_MSGPACK => .MsgPack, QUERY_ARROW => .Arrow, _ => .Json } }
+    Started { wall_ns: std.sys.Clock.wall().ns, ns: duckdb.Native.now_ns(), wire: wire_of(req.route_id) }
 }
 
 pub fn handle(engine: Engine, mut req: server.Request) -> server.Response needs { duckdb.Native, Tracking, std.sys.Poll, std.sys.Clock, storage.Storage, auth.Access, Anchors, compaction.OpenJobs, compaction.Readers, arc_metrics.Metrics, license.Gate } {
     if is_management(req.route_id) { return manage(req) }
     let started = begin(req)
     match req.route_id {
-        QUERY | QUERY_MSGPACK | QUERY_ARROW => {
+        route if route >= QUERY && route <= REBUILD_SCHEMA => {
             let outcome = REFUSED
-            let response = run_query(engine, mut req, started, mut outcome)
+            let response = match req.route_id {
+                QUERY_MEASUREMENT => query_measurement(engine, mut req, started, mut outcome),
+                LIST_MEASUREMENTS => list_measurements(engine, req, started, mut outcome),
+                SHOW_SCHEMA | REBUILD_SCHEMA => answer_schema(req, started),
+                _ => run_query(engine, mut req, started, mut outcome),
+            }
             count(outcome, started)
             response
         },
@@ -49,19 +78,22 @@ pub fn handle(engine: Engine, mut req: server.Request) -> server.Response needs 
     }
 }
 
-/// `POST /api/v1/query`, `/api/v1/query/msgpack` and `/api/v1/query/arrow`. The checks are in Go Arc's order.
+fn freshness_refusal(req: server.Request, started: Started, mut outcome: Outcome) -> Option<server.Response> needs { duckdb.Native, Tracking } {
+    let .Some(refusal) = refused_freshness(req.headers("x-arc-freshness")) else { return .None }
+    outcome = .NotFresh { invalid: refusal.reason == "invalid_value" }
+    let r = failed(refusal.status, refusal.message, started)
+    r.add_header("X-Arc-Freshness", "false")
+    r.add_header("X-Arc-Freshness-Reason", refusal.reason)
+    .Some(r)
+}
+
+/// `POST /api/v1/query`, `/api/v1/query/msgpack`, `/api/v1/query/estimate` and `/api/v1/query/arrow`. The checks are in Go Arc's order.
 ///
 /// `outcome` stays as it is when the request is refused.
 fn run_query(engine: Engine, mut req: server.Request, started: Started, mut outcome: Outcome) -> server.Response needs { duckdb.Native, Tracking, std.sys.Clock, std.sys.Poll, storage.Storage, auth.Access, Anchors, compaction.OpenJobs, compaction.Readers } {
-    if refused_freshness(req.headers("x-arc-freshness")) is .Some(refusal) {
-        outcome = .NotFresh { invalid: refusal.reason == "invalid_value" }
-        let r = failed(refusal.status, refusal.message, started)
-        r.add_header("X-Arc-Freshness", "false")
-        r.add_header("X-Arc-Freshness-Reason", refusal.reason)
-        return r
-    }
+    if freshness_refusal(req, started, mut outcome) is .Some(r) { return r }
     let arrow = ArrowOptions {}
-    match decimals_asked(req.headers("x-arc-decimals"), started.wire == .Arrow) {
+    match decimals_asked(req.headers("x-arc-decimals"), started.wire is .Arrow | .Estimate) {
         .Ok(exact) => { arrow.exact = exact },
         .Err(why) => return failed(400, why, started),
     }
@@ -87,17 +119,27 @@ fn run_query(engine: Engine, mut req: server.Request, started: Started, mut outc
     }
     // DuckDB would answer these with its own catalog.
     if arc_sql.show_query(sql) is .Some(show) {
-        if started.wire == .Arrow { return refuse_show(req, show, database, started, mut outcome) }
+        if started.wire is .Arrow | .Estimate { return refuse_show(req, show, database, started, mut outcome) }
         return answer_show(engine, req, show, database, started, mut outcome)
     }
+    run_validated(engine, mut req, sql, database, arrow, "", started, mut outcome)
+}
+
+/// Runs a statement that `arc_sql.validate` passed and that is no SHOW. `lead` stands before a reason
+/// that has to do with its names.
+fn run_validated(engine: Engine, mut req: server.Request, sql: str, database: str, arrow: ArrowOptions, lead: str, started: Started, mut outcome: Outcome) -> server.Response needs { duckdb.Native, Tracking, std.sys.Clock, std.sys.Poll, storage.Storage, auth.Access, Anchors, compaction.OpenJobs, compaction.Readers } {
     if has_too_many_quotes(sql) { return failed(400, "the strings of the statement hold too many quotes for its length", started) }
     let plan = arc_sql.plan(sql, database)
     if plan.reads.len() > MOST_TABLES { return failed(400, "the statement names ${plan.reads.len()} tables; at most $MOST_TABLES are allowed", started) }
     if refused_table(req.caller, plan) is .Some(why) { return failed(403, why, started) }
     let statement = try { stored_tables(plan)? } catch {
-        storage.Error { kind, text } => return failed(400, if kind is .InvalidPath | .DatabaseSpelling | .MeasurementSpelling { text } else { arc_sql.client_error(text) }, started),
+        storage.Error { kind, text } => return failed(400, "$lead${if kind is .InvalidPath | .DatabaseSpelling | .MeasurementSpelling { text } else { arc_sql.client_error(text) }}", started),
     }
-    let tracked = Started { id: Tracking.begin(sql, req.caller, req.peer), ..started }
+    // The text that runs is the one that is checked, so the wrapping comes before the check.
+    if started.wire == .Estimate { statement.sql = "SELECT COUNT(*) FROM (${statement.sql}) AS t" }
+    // Nobody can cancel an estimate by its id, and a HEAD request gets no rows, as in Go Arc.
+    let id = if started.wire == .Estimate || req.method == .Head { "" } else { Tracking.begin(sql, req.caller, req.peer) }
+    let tracked = Started { id, ..started }
     let halt = Halt { cancel: req.cancel.share(), id: tracked.id.clone() }
     defer halt.release()
     let r = run_statement(engine, mut req, statement, arrow, halt, tracked, mut outcome)
@@ -128,6 +170,7 @@ fn run_statement(engine: Engine, mut req: server.Request, statement: Statement, 
             _ => {
                 let e = duckdb.Error { kind, message: message.clone() }
                 match missing_files(e, storage_root()) {
+                    .None | .Empty if started.wire == .Estimate => failed(200, error_text(e, ESTIMATE_LEAD), started),
                     .None => failed(status_of(e), error_text(e), started),
                     // Nothing was written to the measurement yet.
                     .Empty => {
@@ -150,12 +193,12 @@ fn refuse_show(req: server.Request, show: arc_sql.ShowQuery, header: str, starte
             try { check_database(req.caller, database ?? if header.is_empty() { "default" } else { header })? } catch { NoListing { status, why } => return failed(status, why, started) }
             // Go Arc asks for the whole database here, and for any part of it on the other routes.
             let name = database ?? if header.is_empty() { "default" } else { header }
-            if !auth.Access.may(req.caller, "read", name, "*") { return failed(403, "access denied: no read permission for database '$name'", started) }
+            if started.wire == .Arrow && !auth.Access.may(req.caller, "read", name, "*") { return failed(403, "access denied: no read permission for database '$name'", started) }
             "SHOW TABLES/MEASUREMENTS"
         },
     }
     outcome = .Listed
-    failed(400, "$what is not supported on the Arrow endpoint; use /api/v1/query instead", started)
+    failed(400, "$what is not supported on the ${if started.wire == .Arrow { "Arrow" } else { "estimate" }} endpoint; use /api/v1/query instead", started)
 }
 
 /// How many tables a statement may name, counted each time. What is done for each of them before
@@ -228,6 +271,7 @@ fn vanished(started: Started) -> server.Response needs { duckdb.Native, Tracking
 /// Runs a checked statement and sends its rows as they are read. Until the first rows are known to be
 /// good, a failure still has its own status.
 fn answer(engine: Engine, mut req: server.Request, statement: Statement, arrow: ArrowOptions, cancel: Halt, started: Started, mut outcome: Outcome) -> server.Response needs { duckdb.Native, Tracking, std.sys.Clock, std.sys.Poll, storage.Storage, compaction.OpenJobs, compaction.Readers } fails { duckdb.Error, Undecided } {
+    if started.wire == .Estimate { return answer_estimate(engine, statement, cancel, started, mut outcome)? }
     if started.wire == .MsgPack { return answer_packed(engine, mut req, statement, cancel, started, mut outcome)? }
     let readings: Vec<arc_sql.Reading> = []
     let conn = checked_connection(engine, statement, mut readings, { => left(engine.timeout, started) }, || -> bool { cancel.reason() is .Some(_) })?
@@ -257,10 +301,13 @@ fn answer(engine: Engine, mut req: server.Request, statement: Statement, arrow: 
     }
     let out = ""
     push_head(mut out, rows.columns)
-    let head = with_id(server.Response.json(200, out), started)
-    head.add_header("Vary", "Accept-Encoding")
+    let packer = Packer.for_request(req)
+    let head = with_id(server.Response.json(200, ""), started)
+    head.body = std.bytes.Bytes.from_vec(packer.push(std.bytes.of_str(out).view_of()))
+    packer.mark(mut head)
     let w = req.stream(move head, [])
-    let whole = send_rows(rows.columns, move first, started, mut outcome, { => try duckdb.next(rows) }, { => reason_to_stop(engine.timeout, cancel, started) }, { text => (try send_text(mut w, text)) is .Ok(_) })
+    let whole = send_rows(rows.columns, move first, started, mut outcome, { => try duckdb.next(rows) }, { => reason_to_stop(engine.timeout, cancel, started) }, { text => (try packer.send(mut w, std.bytes.of_str(text).view_of())) is .Ok(_) }) && (try send_now(mut w, packer.finish())) is .Ok(_)
+    if !whole && outcome is .Answered { .. } { outcome = .Broken { late: false, gone: true } }
     if outcome is .Broken { late, .. } && cancel.reason() is .Some(.Stopping | .Asked) { outcome = .Broken { late, gone: false } }
     if whole { w.finish([]) } else { w.abort() }
 }
@@ -288,11 +335,6 @@ fn stream_arrow(mut req: server.Request, columns: Vec<duckdb.Column>, options: A
 
 fn send_now(mut w: server.Stream, bytes: [u8]) fails { server.ClientGone } {
     w.write(bytes)?
-    w.flush()?
-}
-
-fn send_text(mut w: server.Stream, text: str) fails { server.ClientGone } {
-    w.write(std.bytes.of_str(text).view_of())?
     w.flush()?
 }
 
@@ -360,10 +402,11 @@ fn answer_packed(engine: Engine, mut req: server.Request, statement: Statement, 
         .Ok(all) => all,
         .Err(refusal) => return failed(refusal.status, refusal.why, started),
     }
-    let head = with_id(server.Response.bytes(200, MSGPACK, packed.head.clone()), started)
-    head.add_header("Vary", "Accept-Encoding")
+    let packer = Packer.for_request(req)
+    let head = with_id(server.Response.bytes(200, MSGPACK, std.bytes.Bytes.from_vec(packer.push(packed.head.view_of()))), started)
+    packer.mark(mut head)
     let w = req.stream(move head, [])
-    let whole = send_packed(packed, started, { => reason_to_stop(engine.timeout, cancel, started) is .Some(_) }, { bytes => (try send_bytes(mut w, bytes)) is .Ok(_) }) && (try w.flush()) is .Ok(_)
+    let whole = send_packed(packed, started, { => reason_to_stop(engine.timeout, cancel, started) is .Some(_) }, { bytes => (try packer.send(mut w, bytes)) is .Ok(_) }) && (try send_now(mut w, packer.finish())) is .Ok(_)
     let late = left(engine.timeout, started) is .For(rest) && rest.ns <= 0
     outcome = if whole { .Answered { rows: packed.count } } else { .Broken { late, gone: !late } }
     if outcome is .Broken { late, .. } && cancel.reason() is .Some(.Stopping | .Asked) { outcome = .Broken { late, gone: false } }
@@ -420,24 +463,24 @@ fn pack_rows(columns: Vec<duckdb.Column>, pull: || -> Result<Option<duckdb.Chunk
 /// Sends the columns and the end of the answer through `send`, which is false when the client is
 /// gone. The same goes for the result, also when `stop` ended it: MessagePack has no field for that.
 fn send_packed(packed: Packed, started: Started, stop: || -> bool, send: [u8] -> bool) -> bool needs { duckdb.Native } {
+    // Short columns go together, or a wide answer would be sent and compressed in tiny pieces.
+    let held = std.bytes.Bytes.new()
     for c in packed.columns {
-        let length = std.bytes.Bytes.new()
-        pack_array(mut length, packed.count)
-        if !send(length.view_of()) { return false }
+        pack_array(mut held, packed.count)
         let from: u64 = 0
         while from < c.len() {
-            if stop() { return false }
             let to = std.num.min(from + SLICE, c.len())
-            if !send(c.view_of()[from..to]) { return false }
+            held.push_bytes(c.view_of()[from..to])
             from = to
+            if held.len() < SLICE { continue }
+            if stop() || !send(held.view_of()) { return false }
+            held = std.bytes.Bytes.new()
         }
     }
-    let tail = std.bytes.Bytes.new()
-    pack_tail(mut tail, packed.count, started.elapsed_ms(), started.timestamp())
-    send(tail.view_of())
+    if stop() { return false }
+    pack_tail(mut held, packed.count, started.elapsed_ms(), started.timestamp())
+    send(held.view_of())
 }
-
-fn send_bytes(mut w: server.Stream, bytes: [u8]) fails { server.ClientGone } { w.write(bytes)? }
 
 /// What is left of the one time limit for waiting and running.
 fn left(timeout: std.time.Duration, started: Started) -> duckdb.Limit needs { duckdb.Native } {
@@ -466,6 +509,12 @@ fn failed(status: u16, message: str, started: Started) -> server.Response needs 
         return with_id(server.Response.bytes(status, MSGPACK, move out), started)
     }
     let text = gocompat.json_str(std.bytes.of_str(message).view_of())
+    match started.wire {
+        .Estimate => return server.Response.json(status, "{\"success\":false,\"estimated_rows\":null,\"warning_level\":\"error\",\"execution_time_ms\":${started.elapsed_ms()},\"error\":$text}"),
+        .Listing => return server.Response.json(status, "{\"error\":$text,\"success\":false}"),
+        .Schema => return server.Response.json(status, "{\"error\":$text}"),
+        _ => {},
+    }
     if started.wire == .Arrow { return with_id(server.Response.json(status, "{\"error\":$text,\"success\":false}"), started) }
     with_id(server.Response.json(status, "{\"success\":false,\"columns\":null,\"data\":null,\"row_count\":0,\"execution_time_ms\":${started.elapsed_ms()},\"timestamp\":\"${started.timestamp()}\",\"error\":$text}"), started)
 }

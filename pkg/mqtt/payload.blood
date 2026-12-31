@@ -1,0 +1,210 @@
+/// From the bytes of a message to rows. Nothing a publisher sends may trap here.
+namespace mqtt
+
+/// No later attempt can read it.
+@derive(Eq, Show)
+struct Unreadable { why: str }
+
+/// The measurement of a message that names none.
+const DEFAULT_MEASUREMENT: str = "mqtt"
+
+/// Keys of a message that are no fields when it has no `fields`.
+const OWN_KEYS: [str; 7] = ["m", "measurement", "t", "time", "timestamp", "tags", "fields"]
+
+/// How much memory reading takes at most, for both formats: which one it is shows only later.
+/// It takes nothing itself. The five eighths on top are for turning the values into rows, measured with rows of one field.
+fn read_cost(payload: [u8]) -> u64 {
+    let c = std.num.max(json_shape(payload).cost(payload.len()), arc_msgpack.body_cost(payload) ?? 0)
+    c.saturating_add(c / 8 * 5)
+}
+
+/// Counts what a JSON text has. On other bytes it counts the same characters, which only makes the estimate larger.
+priv fn json_shape(payload: [u8]) -> arc_msgpack.Shape {
+    let s = arc_msgpack.Shape { values: 1 }
+    let i: u64 = 0
+    while i < payload.len() {
+        match payload[i] {
+            '"' => {
+                let from = i
+                i += 1
+                while i < payload.len() && payload[i] != '"' {
+                    if payload[i] >= 0x80 { s.bad_bytes += 1 }
+                    i += if payload[i] == '\\' { 2 } else { 1 }
+                }
+                s.texts += 1
+                s.text_bytes += i - from
+            }
+            '{' | '[' => { s.containers += 1; s.values += 1 }
+            ',' | ':' => s.values += 1
+            _ => {}
+        }
+        i += 1
+    }
+    s
+}
+
+/// MessagePack or JSON: a map or an array.
+fn read_payload(payload: [u8]) -> arc_msgpack.Value fails { Unreadable } {
+    if payload.is_empty() { return .Array([]) }
+    // A JSON text is no whole MessagePack value: its first byte is a small number there.
+    if arc_msgpack.value_end(payload, 0) is .Some(_) {
+        match (try arc_msgpack.decode(payload)) {
+            .Ok(v) => if v is .Map(_) | .Array(_) { return move v }
+            .Err(_) => {}
+        }
+    }
+    let unread = Unreadable { why: "it is neither MessagePack nor JSON with an object or a list of objects" }
+    gocompat.check_json_value(payload) catch { gocompat.BadBody { .. } => fail unread }
+    if !numbers_fit(payload) { fail Unreadable { why: "it has a number that no DOUBLE can hold" } }
+    let v = json_value(payload, 0)
+    if !(v is .Map(_) | .Array(_)) { fail unread }
+    v
+}
+
+/// Containers inside this many others are not looked at: at most a list of objects with `fields`, whose values are plain.
+const LEVELS: u64 = 3
+
+/// A checked JSON value. One that is nested too deep to matter is an empty list, which no column takes either.
+priv fn json_value(text: [u8], level: u64) -> arc_msgpack.Value {
+    let from: u64 = 0
+    while text[from] == ' ' || text[from] == '\t' || text[from] == '\r' || text[from] == '\n' { from += 1 }
+    // Without the white space at the front, which `next_json_part` would pass over again for every part.
+    let json = text[from..]
+    match json[0] {
+        '"' => .Str(gocompat.json_text(trimmed(json)))
+        't' => .Bool(true)
+        'f' => .Bool(false)
+        'n' => .Nil
+        '{' if level < LEVELS => {
+            let entries: Vec<arc_msgpack.Entry> = Vec.with_capacity(json_parts_in(json))
+            let at: u64 = 0
+            while gocompat.next_json_part(json, mut at) is .Some(p) {
+                entries.push(arc_msgpack.Entry { key: gocompat.json_text(json[p.key.0..p.key.1]), value: json_value(json[p.value.0..p.value.1], level + 1) })
+            }
+            .Map(move entries)
+        }
+        '[' if level < LEVELS => {
+            let items: Vec<arc_msgpack.Value> = Vec.with_capacity(json_parts_in(json))
+            let at: u64 = 0
+            while gocompat.next_json_part(json, mut at) is .Some(p) { items.push(json_value(json[p.value.0..p.value.1], level + 1)) }
+            .Array(move items)
+        }
+        '{' | '[' => .Array([])
+        _ => .F64(std.num.parse_f64_bytes(trimmed(json)) ?? 0.0)
+    }
+}
+
+/// A list that grows takes much more memory for a moment than the estimate counts.
+priv fn json_parts_in(json: [u8]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while gocompat.next_json_part(json, mut at) is .Some(_) { n += 1 }
+    n
+}
+
+/// Without the white space at the end.
+priv fn trimmed(json: [u8]) -> [u8] from { json } {
+    let end = json.len()
+    while end > 1 && (json[end - 1] == ' ' || json[end - 1] == '\t' || json[end - 1] == '\r' || json[end - 1] == '\n') { end -= 1 }
+    json[0..end]
+}
+
+/// Whether every number of a checked JSON text is finite, also those that are not used.
+priv fn numbers_fit(json: [u8]) -> bool {
+    let i: u64 = 0
+    while i < json.len() {
+        let c = json[i]
+        if c == '"' {
+            i += 1
+            while i < json.len() && json[i] != '"' { i += if json[i] == '\\' { 2 } else { 1 } }
+            i += 1
+            continue
+        }
+        if !(c == '-' || c >= '0' && c <= '9') { i += 1; continue }
+        let from = i
+        while i < json.len() && (json[i] >= '0' && json[i] <= '9' || json[i] == '-' || json[i] == '+' || json[i] == '.' || json[i] == 'e' || json[i] == 'E') { i += 1 }
+        if (try std.num.parse_f64_bytes(json[from..i])) is .Ok(x) { if !x.is_finite() { return false } } else { return false }
+    }
+    true
+}
+
+fn rows_in(v: arc_msgpack.Value) -> u64 {
+    let .Array(items) = v else { return 1 }
+    let n: u64 = 0
+    for item in items { if item is .Map(_) { n += 1 } }
+    n
+}
+
+/// Of an array everything but maps is passed over. `now`: microseconds, for rows without a time. They are not
+/// checked against what is stored yet.
+fn rows_of(move v: arc_msgpack.Value, target: Target, now: i64, key: std.crypto.SipKey) -> Vec<arc_msgpack.Row> fails { Unreadable } {
+    let rows: Vec<arc_msgpack.Row> = Vec.with_capacity(match v { .Array(items) => items.len(), _ => 1 })
+    match move v {
+        .Array(items) => for item in move items { if move item is .Map(entries) { rows.push(row_of(move entries, target, now, key)?) } }
+        .Map(entries) => rows.push(row_of(move entries, target, now, key)?)
+        _ => {}
+    }
+    rows
+}
+
+priv fn row_of(move entries: Vec<arc_msgpack.Entry>, target: Target, now: i64, key: std.crypto.SipKey) -> arc_msgpack.Row fails { Unreadable } {
+    let own = arc_msgpack.unique(move entries, key)
+    let measurement = std.bytes.of_str(target.measurement)
+    for name in ["m", "measurement"] {
+        if !measurement.is_empty() { break }
+        for e in own { if e.key.view_of().eq(name) { if e.value is .Str(text) { measurement = text.clone() } } }
+    }
+    if measurement.is_empty() { measurement = std.bytes.of_str(DEFAULT_MEASUREMENT) }
+    if !gocompat.is_measurement_name(measurement) {
+        fail Unreadable { why: "measurement ${gocompat.quote_name(measurement)} $NAME_RULE (at most 128 characters)" }
+    }
+    let time = time_of(own, now)
+    let tags: Vec<arc_msgpack.RowTag> = []
+    let fields: Vec<arc_msgpack.Entry> = []
+    let apart = false
+    for e in own { if e.key.view_of().eq("fields") && e.value is .Map(_) { apart = true } }
+    for e in move own {
+        if e.key.view_of().eq("tags") {
+            // Only texts: other values are left out.
+            if move e.value is .Map(sent) { for t in arc_msgpack.unique(move sent, key) { if t.value is .Str(text) { tags.push(arc_msgpack.RowTag { name: t.key.clone(), value: ingest.sanitize(text) }) } } }
+        } else if e.key.view_of().eq("fields") {
+            if move e.value is .Map(sent) { fields = arc_msgpack.unique(move sent, key) }
+        } else if !apart && !is_own(e.key) { fields.push(move e) }
+    }
+    for (name, value) in target.tags {
+        // Also instead of one that differs in letter case only, which could not be stored beside it.
+        tags.retain({ t => !std.text.eq_ignore_ascii_case(ingest.sanitize(t.name), name) })
+        tags.push(arc_msgpack.RowTag { name: std.bytes.of_str(name), value: value.clone() })
+    }
+    arc_msgpack.Row { measurement, time, tags, fields }
+}
+
+priv fn is_own(key: [u8]) -> bool {
+    for k in OWN_KEYS { if key.eq(k) { return true } }
+    false
+}
+
+/// The first of `t`, `time` and `timestamp` that is above 0, else the last of them, in microseconds. Its size tells the unit.
+priv fn time_of(entries: [arc_msgpack.Entry], now: i64) -> i64 {
+    let t: i64 = 0
+    for name in ["t", "time", "timestamp"] {
+        if t > 0 { break }
+        for e in entries { if e.key.view_of().eq(name) { t = whole(e.value) } }
+    }
+    if t == 0 { return now }
+    if t > 1_000_000_000_000_000_000 { return t / 1000 }
+    if t > 1_000_000_000_000_000 { return t }
+    if t > 1_000_000_000_000 { return t.wrapping_mul(1000) }
+    t.wrapping_mul(1_000_000)
+}
+
+/// 0 for what is no number, and for the integers of 8 and 16 bits.
+priv fn whole(v: arc_msgpack.Value) -> i64 {
+    match v {
+        .Int { width: .I8 | .I16 | .U8 | .U16, .. } => 0
+        .Int { bits, .. } => bits
+        .F64(x) => if x >= -9223372036854775808.0 && x < 9223372036854775808.0 { x.to_i64() } else { 0 }
+        .F32(x) => if x >= -9223372036854775808.0f32 && x < 9223372036854775808.0f32 { x.to_f64().to_i64() } else { 0 }
+        _ => 0
+    }
+}

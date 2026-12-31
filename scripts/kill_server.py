@@ -297,6 +297,11 @@ for number in range(ROUNDS):
         threads = [threading.Thread(target=write, args=(port, c, life, rnd.random(), logs[c], begun), daemon=True) for c in range(CONNECTIONS + IMPORTS)]
         for t in threads: t.start()
         assert begun.wait(30), 'nothing acknowledged in 30 s'
+        # An import takes longer than a write. In a short run every kill could come before the first answer to one.
+        until = time.monotonic() + 60
+        while not taken['/api/v1/import/csv'] and live.poll() is None:
+            assert time.monotonic() < until, 'no import acknowledged in 60 s'
+            time.sleep(0.01)
         if S3: proxy.faults = True
         quiet = threading.Event()
         filler = threading.Thread(target=trouble, args=(d, rnd.random(), quiet), daemon=True)
