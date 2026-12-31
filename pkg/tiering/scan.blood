@@ -1,0 +1,226 @@
+/// Brings the rows of `tier_files` in line with the files in the hot store.
+namespace tiering
+
+@derive(Eq, Show)
+pub struct NotListed {
+    pub why: str,
+    /// The same question can be answered a moment later.
+    pub soon: bool,
+}
+
+/// The files in the hot store. The app gives them, because which of them count is not decided here.
+pub service HotFiles {
+    /// All files with stored rows, without those that queries do not read yet or any more.
+    fn list() -> Vec<storage.ObjectInfo> fails { NotListed };
+    /// Whether the file is there now.
+    /// Fails while the list cannot be given yet.
+    fn ready() fails { NotListed };
+    fn exists(path: str) -> bool fails { NotListed };
+}
+
+/// What a scan did, as the routes show it.
+@derive(std.Json, Copy, Eq, Show)
+pub struct ScanResult {
+    pub files_scanned: i64 = 0,
+    pub files_registered: i64 = 0,
+    pub files_skipped: i64 = 0,
+    pub errors: i64 = 0,
+    pub cold_synced: i64 = 0,
+    pub hot_retired: i64 = 0,
+    pub hot_rows_written: i64 = 0,
+    /// The time was over before the end.
+    @std.Json(omit_empty)
+    pub truncated: Option<bool> = .None,
+}
+
+@derive(Eq, Show)
+enum ScanEnd {
+    Done,
+    OutOfTime,
+    Stopped,
+    Failed(str),
+}
+
+/// Until when a scan may go on.
+@derive(Copy)
+struct Budget { deadline: u64 }
+
+/// How many rows one statement or one transaction writes, so that other writes to `arc.db` get their turn.
+priv const ROWS: u64 = 100
+
+/// How many ids one question to the table covers.
+priv const PAGE: i64 = 10_000
+
+/// A file that came this shortly before the listing may be missing in it.
+priv const MARGIN_NS: i64 = 300_000_000_000
+
+priv struct Gone { id: i64, path: str }
+
+/// One scan. `result` has what was done, whatever the end is.
+fn scan(mut result: ScanResult, budget: Budget, key: std.crypto.SipKey, stop: || -> bool) -> ScanEnd needs { HotFiles, sql.Db, std.Log, std.sys.Clock } {
+    let started = std.sys.Clock.wall()
+    std.Log.info("Starting file scan for tiering registration")
+    let files = HotFiles.list() catch { e => return .Failed("failed to list objects: ${e.why}") }
+    if ending(mut result, budget, stop) is .Some(end) { return end }
+
+    let index: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
+    // 0: no row yet. 1: a hot one. 2: a cold one.
+    let known: Vec<u8> = []
+    for i in 0..files.len() {
+        index.insert(files[i].path.clone(), i)
+        known.push(0)
+    }
+    let gone: Vec<Gone> = []
+    let sizes: Vec<(i64, i64)> = []
+    let from: i64 = 0
+    let last = number_of(last_id() catch { e => return failed_scan(e) }) catch { e => return failed_scan(e) }
+    while from < last {
+        if ending(mut result, budget, stop) is .Some(end) { return end }
+        let rows = rows_of("SELECT id, CAST(path AS BLOB), CAST(tier AS TEXT) = 'cold', size_bytes, ${raw_column("created_at")}, quarantined_at IS NOT NULL FROM tier_files WHERE id > ? AND id <= ?", [.Int(from), .Int(from.saturating_add(PAGE))]) catch { e => return failed_scan(e) }
+        from = from.saturating_add(PAGE)
+        for r in rows {
+            let id = number_of(r.vals[0]) catch { e => return failed_scan(e) }
+            let path = text_of(r.vals[1])
+            let (cold, put_aside) = (r.vals[2] == .Int(1), r.vals[5] == .Int(1))
+            if index.get_cloned_str(path) is .Some(i) {
+                known[i] = if cold { 2 } else { 1 }
+                let size = files[i].size.to_i64()
+                if !cold && !put_aside && r.vals[3] != .Int(size) { sizes.push((id, size)) }
+            } else if !cold && !put_aside && is_old(r.vals[4], started) {
+                gone.push(Gone { id, path })
+            }
+        }
+    }
+
+    let fresh: Vec<(u64, FileKey)> = []
+    for i in 0..files.len() {
+        if i % 1000 == 0 && ending(mut result, budget, stop) is .Some(end) { return end }
+        let path = files[i].path
+        if !path.ends_with(".parquet") || storage.is_reserved_root_dir(path) { continue }
+        result.files_scanned += 1
+        match file_key(path) {
+            .Err(why) => {
+                std.Log.warn("Failed to parse file path, skipping", [.Str("path", path), .Str("error", why)])
+                result.errors += 1
+            }
+            .Ok(k) => {
+                if known[i] == 2 {
+                    result.files_skipped += 1
+                    continue
+                }
+                result.files_registered += 1
+                if known[i] == 0 { fresh.push((i, k)) }
+            }
+        }
+        if fresh.len() == ROWS {
+            add_rows(files, fresh, mut result)
+            fresh.clear()
+        }
+    }
+    add_rows(files, fresh, mut result)
+    let at: u64 = 0
+    while at < sizes.len() {
+        let to = std.num.min(at + ROWS, sizes.len())
+        if ending(mut result, budget, stop) is .Some(end) { return end }
+        let written = try write_sizes(sizes[at..to])
+        result.count_rows(written, "Failed to record file, skipping")
+        at = to
+    }
+    retire(gone, mut result, budget, stop)
+}
+
+/// Deletes the rows of files that are not there any more.
+priv fn retire(gone: [Gone], mut result: ScanResult, budget: Budget, stop: || -> bool) -> ScanEnd needs { HotFiles, sql.Db, std.Log, std.sys.Clock } {
+    let ids: Vec<i64> = []
+    for i in 0..gone.len {
+        if ending(mut result, budget, stop) is .Some(end) { return end }
+        // The listing is older than this question.
+        match try HotFiles.exists(gone[i].path) {
+            .Ok(there) => if !there { ids.push(gone[i].id) },
+            .Err(e) => {
+                std.Log.warn("Could not confirm a vanished hot file is gone; keeping its row for the next scan", [.Str("path", gone[i].path), .Str("error", e.why)])
+                result.errors += 1
+            }
+        }
+        if ids.len() == ROWS || i + 1 == gone.len {
+            match try delete_rows(ids) {
+                .Ok(n) => result.hot_retired += n,
+                .Err(e) => {
+                    std.Log.warn("Failed to retire hot row for a vanished file", [.Str("error", std.text.show(e))])
+                    result.errors += 1
+                }
+            }
+            ids.clear()
+        }
+    }
+    .Done
+}
+
+priv fn delete_rows(ids: [i64]) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut t: sql.Tx| -> i64 {
+        let n: i64 = 0
+        for id in ids { n += t.exec(sql.join_queries([sql.frag("DELETE FROM tier_files WHERE tier = 'hot' AND id = "), sql.bind(id)], ""))? }
+        n
+    })?
+}
+
+priv fn write_sizes(sizes: [(i64, i64)]) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut t: sql.Tx| -> i64 {
+        let n: i64 = 0
+        for (id, size) in sizes {
+            n += t.exec(sql.join_queries([sql.frag("UPDATE tier_files SET size_bytes = "), sql.bind(size), sql.frag(" WHERE tier = 'hot' AND quarantined_at IS NULL AND id = "), sql.bind(id)], ""))?
+        }
+        n
+    })?
+}
+
+priv fn add_rows(files: [storage.ObjectInfo], fresh: [(u64, FileKey)], mut result: ScanResult) needs { sql.Db, std.Log } {
+    if fresh.is_empty() { return }
+    let q = "INSERT INTO tier_files (path, database, measurement, partition_time, tier, size_bytes, created_at) VALUES "
+    let args: Vec<sql.Val> = []
+    for (i, k) in fresh {
+        q.push(if args.is_empty() { "(?, ?, ?, ?, 'hot', ?, ?)" } else { ", (?, ?, ?, ?, 'hot', ?, ?)" })
+        args.push(sql.text(files[i].path))
+        args.push(sql.text(k.database))
+        args.push(sql.text(k.measurement))
+        args.push(sql.text(stored_time(k.partition)))
+        args.push(.Int(files[i].size.to_i64()))
+        args.push(sql.text(stored_time(files[i].modified)))
+    }
+    q.push(" ON CONFLICT(path) DO NOTHING")
+    let written = try sql.exec(q, args)
+    if written is .Err(_) { result.files_registered -= fresh.len.to_i64() }
+    result.count_rows(written, "Failed to record file, skipping")
+}
+
+priv fn ScanResult.count_rows(mut r: ScanResult, written: Result<i64, sql.Error>, message: str) needs { std.Log } {
+    match written {
+        .Ok(n) => r.hot_rows_written += n,
+        .Err(e) => {
+            std.Log.warn(message, [.Str("error", std.text.show(e))])
+            r.errors += 1
+        }
+    }
+}
+
+priv fn last_id() -> sql.Val needs { sql.Db } fails { sql.Error } {
+    let rows = rows_of("SELECT MAX(id) FROM tier_files", [])?
+    if rows.is_empty() { .Null } else { rows[0].vals[0].clone() }
+}
+
+priv fn failed_scan(e: sql.Error) -> ScanEnd { .Failed("failed to read the tier rows: ${std.text.show(e)}") }
+
+priv fn is_old(created: sql.Val, started: std.time.Timestamp) -> bool {
+    let at = match created { .Int(n) => auth.Stamp.from_int(n), v => auth.Stamp.from_text(text_of(v)) }
+    at.is_before(std.time.Timestamp { ns: started.ns - MARGIN_NS })
+}
+
+priv fn ending(mut result: ScanResult, budget: Budget, stop: || -> bool) -> Option<ScanEnd> needs { std.sys.Clock } {
+    if stop() {
+        result.truncated = .Some(true)
+        return .Some(.Stopped)
+    }
+    if std.sys.Clock.now() < budget.deadline { return .None }
+    result.truncated = .Some(true)
+    .Some(.OutOfTime)
+}

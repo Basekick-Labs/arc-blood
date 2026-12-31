@@ -1,0 +1,204 @@
+/// `status`, `files`, `stats` and `scan`.
+namespace tiering
+
+@derive(std.Json, Eq, Show)
+priv struct TierNumbers { tier: str, enabled: bool, backend: str, file_count: i64, total_size_mb: i64 }
+
+@derive(std.Json)
+priv struct Tiers { cold: TierNumbers, hot: TierNumbers }
+
+@derive(std.Json)
+priv struct Scheduler {
+    running: bool
+    schedule: str
+    @std.Json(omit_empty)
+    next_run: Option<str>
+    @std.Json(omit_empty)
+    last_run: Option<str>
+    role_gated: bool
+}
+
+@derive(std.Json)
+priv struct Status {
+    enabled: bool
+    license_valid: bool
+    tiers: Tiers
+    quarantined_files: i64
+    scheduler: Scheduler
+    @std.Json(omit_empty)
+    last_scan: Option<ScanResult>
+    @std.Json(omit_empty)
+    last_scan_at: Option<str>
+}
+
+@derive(std.Json)
+priv struct TierFile {
+    id: i64
+    path: str
+    database: str
+    measurement: str
+    partition_time: str
+    tier: str
+    size_bytes: i64
+    created_at: str
+    @std.Json(omit_empty)
+    migrated_at: Option<str>
+    @std.Json(omit_empty)
+    quarantined_at: Option<str>
+    @std.Json(omit_empty)
+    quarantine_reason: Option<str>
+}
+
+/// `files` is null when nothing matches, as in Go Arc.
+@derive(std.Json)
+priv struct FileList { count: u64, files: Option<Vec<TierFile>> }
+
+@derive(std.Json)
+priv struct Migration {
+    id: i64
+    file_path: str
+    database: str
+    from_tier: str
+    to_tier: str
+    size_bytes: i64
+    started_at: str
+    @std.Json(omit_empty)
+    completed_at: Option<str>
+    @std.Json(omit_empty)
+    error: Option<str>
+}
+
+@derive(std.Json)
+priv struct TierStats {
+    @std.Json(omit_empty)
+    cold: Option<TierNumbers>
+    @std.Json(omit_empty)
+    hot: Option<TierNumbers>
+}
+
+@derive(std.Json)
+priv struct Stats { recent_migrations: Option<Vec<Migration>>, tier_stats: TierStats }
+
+@derive(std.Json)
+priv struct ScanRefused { error: str, message: str }
+
+@derive(std.Json)
+priv struct ScanStopped { error: str, message: str, result: ScanResult }
+
+@derive(std.Json)
+priv struct ScanFailed { error: str, result: ScanResult }
+
+priv fn utc(t: std.time.Timestamp) -> str { gocompat.rfc3339_nano(t.ns) }
+
+priv fn tier_of(v: sql.Val) -> str { if text_of(v) == "cold" { "cold" } else { "hot" } }
+
+/// The numbers of the cold and of the hot rows, where there are any.
+priv fn tier_stats() -> TierStats needs { sql.Db } fails { sql.Error } {
+    let out = TierStats { cold: .None, hot: .None }
+    for r in rows_of("SELECT CASE WHEN CAST(tier AS TEXT) = 'cold' THEN 'cold' ELSE 'hot' END AS t, COUNT(*), COALESCE(SUM(size_bytes), 0) FROM tier_files GROUP BY t", [])? {
+        let tier = tier_of(r.vals[0])
+        let n = TierNumbers { tier: tier.clone(), enabled: false, backend: "", file_count: number_of(r.vals[1])?, total_size_mb: number_of(r.vals[2])? / 1_048_576 }
+        if tier == "cold" { out.cold = .Some(n) } else { out.hot = .Some(n) }
+    }
+    out
+}
+
+fn State.status(s: State) -> server.Response needs { sql.Db, std.Log } {
+    let (stats, quarantined) = try {
+        (tier_stats()?, number_of(rows_of("SELECT COUNT(*) FROM tier_files WHERE quarantined_at IS NOT NULL", [])?[0].vals[0])?)
+    } catch { e => return failed_view("Failed to get tiering status", e) }
+    let none = TierNumbers { tier: "", enabled: false, backend: "", file_count: 0, total_size_mb: 0 }
+    let hot = stats.hot ?? none.clone()
+    hot.enabled = true
+    hot.backend = s.settings.hot_backend.clone()
+    let cold = stats.cold ?? none
+    cold.backend = s.settings.cold_backend.clone()
+    let (scan, round, next) = std.sync.Mutex.with(s.kept, |mut k: Kept| -> (Option<LastScan>, Option<std.time.Timestamp>, Option<i64>) { (k.scan, k.round, k.next) })
+    let last_scan: Option<ScanResult> = if scan is .Some(l) { .Some(l.result) } else { .None }
+    let last_scan_at: Option<str> = if scan is .Some(l) { .Some(utc(l.at)) } else { .None }
+    let next_run: Option<str> = if next is .Some(at) { .Some(utc(std.time.Timestamp { ns: at.saturating_mul(1_000_000_000) })) } else { .None }
+    let last_run: Option<str> = if round is .Some(at) { .Some(utc(at)) } else { .None }
+    let scheduler = Scheduler { running: s.plan is .Ok(_), schedule: plan_text(s.settings.schedule), next_run, last_run, role_gated: false }
+    json(200, Status { enabled: true, license_valid: true, tiers: Tiers { cold, hot }, quarantined_files: quarantined, scheduler, last_scan, last_scan_at })
+}
+
+priv const DEFAULT_FILES: i64 = 100
+
+fn list_files(raw: str) -> server.Response needs { sql.Db, std.Log } {
+    let tier = gocompat.query_value(raw, "tier")
+    if tier != "" && tier != "hot" && tier != "cold" { return failure(400, "invalid tier") }
+    let limit = DEFAULT_FILES
+    let asked = gocompat.query_value(raw, "limit")
+    if asked != "" {
+        match gocompat.atoi(asked) {
+            .Some(n) => if n < 0 { return failure(400, "invalid limit") } else { limit = n },
+            .None => return failure(400, "invalid limit"),
+        }
+    }
+    let database = gocompat.query_value(raw, "database")
+    let q = "SELECT id, CAST(path AS BLOB), CAST(database AS BLOB), CAST(measurement AS BLOB), ${raw_column("partition_time")}, CAST(tier AS BLOB), size_bytes, ${raw_column("created_at")}, ${raw_column("migrated_at")}, ${raw_column("quarantined_at")}, CAST(quarantine_reason AS BLOB) FROM tier_files WHERE "
+    let args: Vec<sql.Val> = []
+    if tier == "" { q.push("tier IN ('hot', 'cold')") } else {
+        q.push("tier = ?")
+        args.push(sql.text(tier))
+    }
+    if database == "" { q.push(" ORDER BY tier DESC, partition_time, id") } else {
+        q.push(" AND database = ? ORDER BY partition_time DESC, measurement, id")
+        args.push(sql.text(database))
+    }
+    // With 0 the answer still tells whether there are any.
+    q.push(" LIMIT ?")
+    args.push(.Int(std.num.max(limit, 1)))
+    let files: Vec<TierFile> = []
+    try {
+        for r in rows_of(q, args)? {
+            let v = r.vals
+            let reason = text_of(v[10])
+            files.push(TierFile {
+                id: number_of(v[0])?, path: text_of(v[1]), database: text_of(v[2]), measurement: text_of(v[3]), partition_time: time_of(v[4]), tier: tier_of(v[5]),
+                size_bytes: number_of(v[6])?, created_at: time_of(v[7]), migrated_at: optional_time_of(v[8]), quarantined_at: optional_time_of(v[9]),
+                quarantine_reason: if reason.is_empty() { .None } else { .Some(reason) },
+            })
+        }
+    } catch { e => return failed_view("Failed to get tiering files", e) }
+    if files.is_empty() { return json(200, FileList { count: 0, files: .None }) }
+    if limit == 0 { files.clear() }
+    json(200, FileList { count: files.len(), files: .Some(files) })
+}
+
+fn stats() -> server.Response needs { sql.Db, std.Log } {
+    let numbers = tier_stats() catch { e => return failed_view("Failed to get tier stats", e) }
+    let recent: Vec<Migration> = []
+    try {
+        for r in rows_of("SELECT id, CAST(file_path AS BLOB), CAST(database AS BLOB), CAST(from_tier AS BLOB), CAST(to_tier AS BLOB), size_bytes, ${raw_column("started_at")}, ${raw_column("completed_at")}, CAST(error AS BLOB) FROM tier_migrations ORDER BY started_at DESC, id DESC LIMIT 10", [])? {
+            let v = r.vals
+            let error = text_of(v[8])
+            recent.push(Migration {
+                id: number_of(v[0])?, file_path: text_of(v[1]), database: text_of(v[2]), from_tier: tier_of(v[3]), to_tier: tier_of(v[4]), size_bytes: number_of(v[5])?,
+                started_at: time_of(v[6]), completed_at: optional_time_of(v[7]), error: if error.is_empty() { .None } else { .Some(error) },
+            })
+        }
+    } catch { e => return failed_view("Failed to get recent migrations", e) }
+    json(200, Stats { recent_migrations: if recent.is_empty() { .None } else { .Some(recent) }, tier_stats: numbers })
+}
+
+priv fn failed_view(what: str, e: sql.Error) -> server.Response needs { std.Log } {
+    std.Log.error(what, [.Str("error", std.text.show(e))])
+    failure(500, what)
+}
+
+/// Answers when the scan is over. It goes on when the client leaves.
+fn State.scan_now(s: State, req: server.Request) -> server.Response needs { HotFiles, sql.Db, std.Log, std.sys.Clock, std.sys.Random } {
+    let .Some((result, end)) = s.scan(|| req.cancel.server_stopping()) else {
+        return json(409, ScanRefused { error: "A tier scan is already running on this node", message: "Wait for it to finish and read its result from GET /api/v1/tiering/status, which reports the last scan." })
+    }
+    match end {
+        .Done => json(200, result),
+        .OutOfTime => json(503, ScanStopped { error: "The tier scan ran out of its budget and stopped part way", message: "The rows below were written, but the scan is incomplete and no stale hot rows were retired. Raise tiered_storage.scan_timeout above the time a full scan takes on this node.", result }),
+        .Stopped => json(503, ScanStopped { error: "The tier scan was cancelled because this node is shutting down", message: "Retry after the node restarts; the startup scan may have already covered it.", result }),
+        .Failed(why) => {
+            std.Log.error("Failed to scan files", [.Str("error", why)])
+            json(500, ScanFailed { error: why, result })
+        }
+    }
+}
