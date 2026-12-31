@@ -8,7 +8,8 @@ right, and is killed at each of its own disk calls too. Then the catalog and the
 version, with the rows of before the commit or of after it, and the same commit has to work. PyIceberg reads the
 version of the catalog after each kill, DuckDB the published one after each commit that was not killed.
 Last, the old versions and what nobody needs are removed, and that is killed at each of its calls too: every version
-that is still there can be read then. Before the last commit the catalog is one from before the compaction, as after a restore.
+that is still there can be read then. And the database is dropped, killed at each call of each step: a reader finds the
+whole table or none, and the next start ends the drop, or there was none. Before the last commit the catalog is one from before the compaction, as after a restore.
 A kill does not lose what the system holds in memory: what is synced when is not tested here.
 """
 
@@ -59,9 +60,9 @@ class Place:
     def data(self, name):
         return f"{self.work}/data/{name}.parquet"
 
-    def run(self, args, at=0, commit="", clean=""):
+    def run(self, args, at=0, commit="", clean="", drop=""):
         files = [a[0] + self.data(a[1:]) for a in args]
-        env = {**os.environ, "CRASH_AT": str(at), "CRASH_SQL": commit, "CLEAN_VERSIONS": clean}
+        env = {**os.environ, "CRASH_AT": str(at), "CRASH_SQL": commit, "CLEAN_VERSIONS": clean, "DROP": drop}
         r = subprocess.run([BIN, "store", self.root, TABLE, self.catalog, "2", *files], env=env, capture_output=True, text=True, timeout=120)
         assert r.returncode in (0, -9), (args, at, r.stdout, r.stderr)
         assert "NOT PUBLISHED" not in r.stdout, r.stdout
@@ -162,6 +163,61 @@ def cleaning(p, files):
     return kills
 
 
+def dropping(p):
+    where, kills = f"{p.root}/{TABLE}/metadata", 0
+    other = f"{p.root}/arc_my-db2.db/cpu/metadata"
+    os.makedirs(other)
+    with open(f"{other}/v0.metadata.json", "w") as h:
+        h.write("another database")
+    whole, files = p.save(), p.files()
+
+    def reads(what):
+        """The table is whole, or not there: by the catalog, and by the hint."""
+        p.nothing_dangles(what)
+        if p.row() is not None or os.path.exists(f"{where}/version-hint.text"):
+            p.all_whole(what)
+        return p.files() if p.row() is not None else None
+
+    def gone(what):
+        assert p.row() is None and not os.path.exists(f"{p.root}/{TABLE}"), (what, "something is left")
+        assert os.listdir(other) == ["v0.metadata.json"], what
+        assert p.run([], drop="resume")["drops"].strip() == "0", (what, "the drop does not end")
+        p.run(["+a"])
+        assert p.files() == ["a"], (what, "no new table")
+        assert int(p.row().split("-")[0]) == 0, (what, "not a new table")
+
+    first = p.run([], drop="begin")
+    assert first["durable"].strip() == "true" and reads("begin") is None and not os.path.exists(f"{where}/version-hint.text"), first
+    begun = p.save()
+    second = p.run([], drop="end")
+    assert second["complete"].strip() == "true" and second["problems"].strip() == "", second
+    gone("end")
+    p.back_to(begun)
+    third = p.run([], drop="resume")
+    assert third["complete"].strip() == "true" and third["problems"].strip() == "", third
+    gone("resume")
+    total = []
+    for start, step, calls in ((whole, "begin", int(first["calls"])), (begun, "end", int(second["calls"])), (begun, "resume", int(third["calls"]))):
+        total.append(calls)
+        for at, commit in [(n, "") for n in range(1, calls + 1)] + [(0, "before"), (0, "after")]:
+            what = (step, at, commit)
+            p.back_to(start)
+            assert p.run([], at, commit, drop=step) is None, (what, "was not killed")
+            kills += 1
+            now = reads(what)
+            assert now in (None, files) and (now is None or step == "begin"), (what, now)
+            p.run([], drop="resume")
+            if now is None:
+                gone(what)
+            else:
+                assert p.files() == files, (what, "a table that was not dropped")
+                p.run([], drop="begin")
+                p.run([], drop="end")
+                gone(what)
+    print(f"a drop: {', '.join(map(str, total))} disk calls")
+    return kills
+
+
 def main():
     kills = 0
     ways = {}
@@ -211,6 +267,7 @@ def main():
             before = after
             print(f"{what}: {calls} disk calls")
         kills += cleaning(p, before)
+        kills += dropping(p)
     for (words, n), times in ways.items():
         print(f"put right in {n} calls, {times} times: {words.strip() or 'nothing to do'}")
     assert len(ways) >= 3, ways
