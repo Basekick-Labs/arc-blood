@@ -65,8 +65,6 @@ priv struct Known {
     create: bool = false
     /// Files that were begun.
     starts: u64 = 0
-    /// When a write of the anchor last ended without success.
-    failed_at: Option<u64> = .None
     /// Grows when the database is deleted.
     epoch: u64 = 0
     /// Files whose columns went to `waiting`.
@@ -79,11 +77,15 @@ priv struct Registry {
     forgotten: u64
     /// Folded names of the databases that are held.
     held: std.BTreeMap<str, bool>
+    /// When a write of an anchor of the database last ended without success, by folded name.
+    unclear: std.BTreeMap<str, u64>
+    /// The same for every database, set when `unclear` had too many names to keep.
+    all_unclear: Option<u64>
 }
 
 priv fn new_registry() -> std.sync.Shared<std.sync.Mutex<Registry>> needs { std.sys.Random } fails { std.sys.IoError } {
     let known: std.SecureMap<str, Known> = std.SecureMap.new()?
-    std.sync.Shared.new_mutex(Registry { known: move known, forgotten: 0, held: std.BTreeMap.new() })
+    std.sync.Shared.new_mutex(Registry { known: move known, forgotten: 0, held: std.BTreeMap.new(), unclear: std.BTreeMap.new(), all_unclear: .None })
 }
 
 priv fn end_registry(move s: std.sync.Shared<std.sync.Mutex<Registry>>) { std.sync.Shared.release_mutex(move s) }
@@ -166,11 +168,12 @@ pub layer Schemas.Live(on: bool): Schemas needs { FlushStore, std.sys.Clock, std
         state.with_mutex { mut r =>
             r.held.insert(db.clone(), true)
             let answer: Hold = .Free
+            for failed in [r.unclear.get_cloned(db), r.all_unclear] {
+                if failed is .Some(at) && now - std.num.min(now, at) < window_ns { answer = .Unclear }
+            }
             for i in 0..r.known.len() {
                 if !fold_name(r.known.keys_view()[i]).starts_with(prefix) { continue }
-                let k = r.known.values_view()[i]
-                if k.busy { answer = .Busy; break }
-                if k.failed_at is .Some(at) && now - std.num.min(now, at) < window_ns { answer = .Unclear }
+                if r.known.values_view()[i].busy { answer = .Busy; break }
             }
             answer
         }
@@ -274,6 +277,8 @@ priv fn load(on: bool, state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str
                     let Anchor { fields, complete } = move a.anchor
                     all[i].set(move fields, complete)
                     all[i].checked = now
+                    // It is cleaned at the first question after the hold.
+                    if rewrite && held { all[i].loaded = false }
                 }
                 .None => all[i].retry_at = now + READ_AGAIN_NS,
             }
@@ -327,8 +332,9 @@ priv fn read_anchor(database: str, measurement: str) -> Option<Found> needs { Fl
 priv fn publish(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, database: str, measurement: str)
     needs { FlushStore, std.sys.Clock, std.Log } {
     let open = true
+    let putting = false
     // A flush that runs out of time ends here at any store call.
-    defer { if open { leave_anchor(state, id, std.sys.Clock.now()) } }
+    defer { if open { leave_anchor(state, id, if putting { .Some(std.sys.Clock.now()) } else { .None }) } }
     while open {
         let seen = state.with_mutex { mut r =>
             let i = r.slot(id)
@@ -363,7 +369,11 @@ priv fn publish(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, datab
         }
         if state.with_mutex({ mut r => { let i = r.slot(id); r.known.values_view()[i].epoch } }) != seen.epoch { continue }
         let make = !next.fields.is_empty() && (there || seen.create)
-        if make && (unclean || next != anchor) && !write_anchor(database, measurement, next) { return }
+        if make && (unclean || next != anchor) {
+            putting = true
+            if !write_anchor(database, measurement, next) { return }
+            putting = false
+        }
         let now = std.sys.Clock.now()
         open = state.with_mutex { mut r =>
             let i = r.slot(id)
@@ -387,12 +397,15 @@ priv fn publish(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, datab
     }
 }
 
-priv fn leave_anchor(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, now: u64) {
+priv fn leave_anchor(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, failed_at: Option<u64>) {
     state.with_mutex { mut r =>
         let i = r.slot(id)
         let all = r.known.values_view_mut()
         all[i].busy = false
-        all[i].failed_at = .Some(now)
+        let .Some(now) = failed_at else { return }
+        let db = fold_name(id[0..id.find("/") ?? id.len()].clone())
+        if r.unclear.len() >= MAX_KNOWN { r.unclear.clear(); r.all_unclear = .Some(now) }
+        r.unclear.insert(db, now)
     }
 }
 
