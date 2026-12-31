@@ -17,8 +17,10 @@ pub struct Enabled {
     pub audit: Option<audit.Settings>
     /// `.None` while tiering is off, or has no license.
     pub tiering: Option<tiering.Settings>
-    /// The directory of the local storage.
+    /// See [[local_root]].
     pub storage_path: str
+    /// The data is on S3.
+    pub on_s3: bool = false
     /// `.None` with `compaction.enabled = false`.
     pub compaction: Option<compaction_api.UnitSettings>
     /// This binary, which runs each compaction job in a process of its own.
@@ -93,7 +95,7 @@ layer tiering.HotFiles.OfStorage: tiering.HotFiles needs { storage.Storage, comp
     fn ready() fails { tiering.NotListed } { let _ = compaction.OpenJobs.hidden("") catch { compaction.Busy { reason, .. } => fail tiering.NotListed { why: reason, soon: true } } }
     fn tables() -> tiering.Tables fails { tiering.NotListed } {
         // A disk that is not mounted must not look like an empty store.
-        if storage.Storage.configured(.Hot) is .Some(i) { let _ = std.sys.Fs.stat(i.root) catch { e => fail tiering.NotListed { why: "${i.root}: ${e.kind}", soon: false } } }
+        if storage.Storage.configured(.Hot) is .Some(i) && i.kind == .Local { let _ = std.sys.Fs.stat(i.root) catch { e => fail tiering.NotListed { why: "${i.root}: ${e.kind}", soon: false } } }
         let out = tiering.Tables { tables: [], strays: [] }
         let top = storage.Storage.list_level(.Hot, "") catch { e => fail tiering.NotListed { why: e.text, soon: false } }
         out.strays.append_move(move top.files)
@@ -124,10 +126,12 @@ layer tiering.HotFiles.OfStorage: tiering.HotFiles needs { storage.Storage, comp
     fn exists(path: str) -> bool fails { tiering.NotListed } { storage.Storage.exists(.Hot, path) catch { e => fail tiering.NotListed { why: e.text, soon: false } } }
 }
 
-/// Tells the audit log of each answered request, and compaction to begin no more jobs once the server stops.
-layer server.Observer.OfUnits: server.Observer needs { audit.Trail, compaction.Cycles } {
+/// Tells the audit log of each answered request, and compaction to begin no more jobs once the server stops. Stores
+/// what is in memory when handlers do not end.
+layer server.Observer.OfUnits(logged: bool): server.Observer needs { audit.Trail, compaction.Cycles, ingest.Buffer, std.Log, std.sys.Clock } {
     fn answered(req: server.Request, status: u16, at: std.time.Timestamp, took_ns: u64) { audit.Trail.answered(req, status, at, took_ns) }
     fn stopping() { compaction.Cycles.halt(.Stop) }
+    fn abandoned(limit_ms: u64) { finish_units(limit_ms.saturating_mul(2), logged) }
 }
 
 /// The anchors that ingest knows and can read. A file that it cannot decode is not among them, because
@@ -170,9 +174,9 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
     fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost }
 {
     let core = loaded.core
-    let gate = std.sync.Shared.new(space.new_gate(volumes(loaded.settings, core.storage_path)))
+    let gate = std.sync.Shared.new(space.new_gate(volumes(loaded.settings, on.storage_path, on.on_s3)))
     defer space.let_go(move gate)
-    let deletes = on.lifecycle.delete.enabled
+    let deletes = on.lifecycle.delete.enabled && !on.on_s3
     let idle = if deletes { duckdb.open() catch { e => fail CannotStart { text: "Cannot open DuckDB: ${e.message}" } } } else { db }
     defer if deletes { duckdb.close(idle) }
     lifecycle.clear_leftovers(on.lifecycle.rewrite_directory)
@@ -209,7 +213,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         query.Queries.On(query_engine(loaded.settings, db), query_requests(core)),
         // 700: compaction. One set of file locks for the whole process: with a second one, retention
         // and a compaction would not see each other.
-        compaction.FileLocks.Live(compaction.child_lock(core.storage_path)),
+        compaction.FileLocks.Live(compaction.child_lock(on.storage_path)),
         compaction.OpenJobs.Live,
         // With them everybody who changes hot files knows which of them count in cold storage.
         tiering.Cold.Lists,
@@ -226,7 +230,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         lifecycle.Store.Hot,
         lifecycle.FileAges.DuckDb(db),
         lifecycle.RowCounts.DuckDb(db),
-        lifecycle.RowRewrites.DuckDb(db, idle, core.storage_path),
+        lifecycle.RowRewrites.DuckDb(db, idle, on.storage_path),
         lifecycle.FileSwaps.OfCompaction,
         lifecycle.Writers.OfBuffer,
         lifecycle.Aggregations.DuckDb(db),
@@ -235,7 +239,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         lifecycle.Requests.Live(on.lifecycle.clone()),
         // 1000: audit
         audit.Trail.Database(on.audit),
-        server.Observer.OfUnits,
+        server.Observer.OfUnits(loaded.settings.flag("wal.enabled")),
         // 1200: tiering
         tiering.Databases.OfLifecycle,
         tiering.HotFiles.OfStorage,
@@ -330,7 +334,7 @@ fn shared_memory(limit: u64) -> (u64, u64) {
 fn unshared_memory(queries: u64) -> u64 { std.num.min(IMPORT_MEMORY, queries / 8) }
 
 /// The `database.*` settings for the query engine.
-fn query_settings(loaded: arc_config.Loaded, max_threads: u32) -> query.Settings fails { CannotStart } {
+fn query_settings(loaded: arc_config.Loaded, max_threads: u32, s3: Option<StoreOnS3>) -> query.Settings fails { CannotStart } {
     let s = loaded.settings
     let cache: query.FileCache = match s.text("database.external_file_cache").trim().lower() {
         "auto" => .Auto
@@ -352,7 +356,9 @@ fn query_settings(loaded: arc_config.Loaded, max_threads: u32) -> query.Settings
         preserve_insertion_order: s.flag("database.preserve_insertion_order")
         allocator_background_threads: s.flag("database.allocator_background_threads")
         external_file_cache: cache
-        directories: [loaded.core.storage_path.clone()]
+        directories: if s3 is .Some(_) { [] } else { [loaded.core.storage_path.clone()] }
+        object_stores: if s3 is .Some(o) { [o.duck.clone()] } else { [] }
+        ca_cert_file: if s3 is .Some(o) { o.ca_file.clone() } else { "" }
     }
 }
 
@@ -496,12 +502,12 @@ fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatch
         // Before `serve`, because a task that is forked while others block may start late.
         tasks.push_linear(fork { if may_begin(begin, refused) { ingest.run_background() } })
         // Queries of stored tables are refused until it has read which files are in cold storage, and has
-        // seen that no compaction job is left. A DELETE leaves nothing to settle first, as there is none yet.
-        tasks.push_linear(fork { if may_begin(begin, refused) { compaction.run_background(on.storage_path, looked, {
+        // seen that no compaction job is left. A DELETE leaves nothing to settle first, as there is none yet. Compaction does not write to S3 yet.
+        tasks.push_linear(fork { if may_begin(begin, refused) { if on.on_s3 { compaction.run_look_only(on.storage_path, looked, { => load_cold() }) } else { compaction.run_background(on.storage_path, looked, {
             => let why = load_cold()
             if why.is_empty() && on.compaction is .Some(c) { compaction.clear_job_dirs(c.cycle.temp_dir) }
             why
-        }) } })
+        }) } } })
         // With compaction off it ends at once.
         tasks.push_linear(fork { if may_begin(begin, refused) { compaction_api.run_cycles(on.compaction.clone()) } })
         // Without a license it ends at once.

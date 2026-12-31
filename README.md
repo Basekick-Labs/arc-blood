@@ -19,7 +19,7 @@ A feature counts as working only when the conformance tests get the same answers
 | Enterprise license | In progress: a license file is loaded; no activation with `license.key`, and `max_cores` limits only the threads for queries |
 | Line protocol and MessagePack ingestion | In progress: line protocol and MessagePack writes; no reading of the memory limit of the process |
 | Queries: JSON, MessagePack, Arrow | In progress: `POST /api/v1/query`, `/api/v1/query/msgpack` and `/api/v1/query/arrow`; no pruning or response compression |
-| Local storage, then S3, Azure and GCS | Started: local storage |
+| Local storage, then S3, Azure and GCS | In progress: local storage, and S3 with fixed keys for a single server, without compaction and deletes of rows there ([spec](docs/spec/storage.md)) |
 | Write-ahead log | Works: writes, recovery, maintenance, free disk space, metrics |
 | Compaction | Works on local storage: hourly and daily files, both schedules, and the routes to start and follow a cycle; not on S3 yet |
 | Databases, delete, retention, continuous queries | In progress: databases, retention policies and continuous queries; an administrator can delete a database, delete rows, and run a retention policy or a continuous query; nothing runs by itself yet |
