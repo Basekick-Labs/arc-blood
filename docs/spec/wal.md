@@ -145,8 +145,8 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 
 - An entry is replayed only when it has failed rows and no live ones. So rows that are appended but not yet buffered are never replayed.
 - A file is deleted only when all rows of all its entries are stored or retracted, whatever `flush_all` says. This also holds for entries of earlier processes, which are live once they are handed to `Replay`.
-- An intent does not wait in the queue: the writer takes it before everything else, so it waits for what the disk is doing at that moment and then for one write and one sync, however far the log is behind. Go queues it behind the entries.
-- So an intent can stand before the entries that it names, even in an older file. Its file is kept until they are finished. And recovery asks storage about the open intents of a file, and writes their checkpoints, before it deletes that file. Go does not do that: when Go Arc reads a directory that this port left, and is killed after it has deleted the file with such an intent, it can store the rows of its entries twice.
+- An intent does not wait in the queue: the writer takes it before everything else, so it waits for what the disk is doing at that moment and then for one write and one sync, however far the log is behind.
+- So an intent can stand before the entries that it names, even in an older file. Its file is kept until they are finished. And recovery asks storage about the open intents of a file, and writes their checkpoints, before it deletes that file.
 - What storage has confirmed for an intent stays known until its checkpoint is on the disk, also when somebody deletes or rewrites the stored file in the meantime. Recovery does not ask again, `pending` counts these rows, and the maintenance writes the checkpoint again.
 - An entry whose rows were all stored or retracted while it waited in the queue is not written at all.
 - Stored rows count as open until their checkpoint is on the disk. A checkpoint that fails is kept in the ledger, and the maintenance writes it again; the rows are not replayed in the meantime.
