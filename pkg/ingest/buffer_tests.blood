@@ -55,7 +55,8 @@ layer Schemas.Off: Schemas {
     fn spelling(_database: str, _measurement: str, _folded: str) -> Option<str> { .None }
     fn column_type(_database: str, _measurement: str, _name: str) -> Option<arrow.DataType> { .None }
     fn anchor(_database: str, _measurement: str) -> Option<Anchor> { .None }
-    fn forget(_database: str) {}
+    fn hold(_database: str, _window_ns: u64) -> Hold { .Free }
+    fn release(_database: str, _gone: bool) {}
 }
 
 layer FlushEvents.Record: FlushEvents needs { Spy } {
@@ -119,7 +120,7 @@ priv enum Op {
 priv fn write_line(m: str, move b: Batch, t0: u64) -> str needs { Buffer } {
     let r = match move (try Buffer.write("db", m, move b)) {
         .Ok(_) => "ok",
-        .Err(e) => match move e { .Closing => "closing", .Churn => "churn", .Content { message } => message },
+        .Err(e) => match move e { .Closing => "closing", .Churn => "churn", .Sealed => "sealed", .Content { message } => message },
     }
     "${tenths(t0)} write $m: $r"
 }
@@ -456,9 +457,9 @@ test "full buffers take the free places of the queue in the order they were made
 }
 
 test "a flush that runs while the buffer is closed says when its rows were given up" {
-    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { flush_workers: 2 }) } { play(1000, [.Write("x", 1, "v"), .Write("a", 1, "v"), .Write("b", 1, "v"), .FlushMeanwhile(.All), .Nap(1), .FlushMeanwhile(.Measurement("db", "b")), .Nap(4), .Close(0), .Nap(20), .Stats]) } }
-    assert r[3] == "5 close: false" && r[4] == "25 stored 2 lost 1 buffered 0 queued 0 pending 0 deferred 0"
-    assert r[5] == "late: 15 flush: stopped: the time for the shutdown is over" && r[6] == "late: 5 flush: stopped: the time for the shutdown is over"
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { flush_workers: 2 }) } { play(1000, [.Write("x", 1, "v"), .Write("a", 1, "v"), .Write("b", 1, "v"), .FlushMeanwhile(.All), .Nap(1), .FlushMeanwhile(.Measurement("db", "b")), .Nap(4), .Close(1), .Nap(20), .Stats]) } }
+    assert r[3] == "6 close: false" && r[4] == "26 stored 2 lost 1 buffered 0 queued 0 pending 0 deferred 0"
+    assert r[5] == "late: 15 flush: stopped: the time for the shutdown is over" && r[6] == "late: 6 flush: stopped: the time for the shutdown is over"
 }
 
 test "a flush that is not done in time says so" {
@@ -640,7 +641,14 @@ layer Schemas.Listen: Schemas needs { Spy } {
     fn spelling(_database: str, _measurement: str, _folded: str) -> Option<str> { .None }
     fn column_type(_database: str, _measurement: str, _name: str) -> Option<arrow.DataType> { .None }
     fn anchor(_database: str, _measurement: str) -> Option<Anchor> { .None }
-    fn forget(_database: str) {}
+    /// Busy when it is first asked, and never sure about `unclear`.
+    fn hold(database: str, _window_ns: u64) -> Hold {
+        if database == "unclear" { return .Unclear }
+        let again = Spy.events().contains("hold $database")
+        Spy.see("hold $database")
+        if again { .Free } else { .Busy }
+    }
+    fn release(database: str, gone: bool) { Spy.see("release $database $gone") }
 }
 
 test "a flush reports every file before and after its store call, also one that fails" {
@@ -648,4 +656,107 @@ test "a flush reports every file before and after its store call, also one that 
         provide { Buffer.Live(BufferOptions {}) } { play(0, [.Fail(2, 3, 100), .Hours("cpu", 2), .Flush(.All), .Events]) }
     }
     assert r[2] == "0 events: storing cpu; db/cpu rows 1 sure true; written cpu 2 sure true; save cpu; storing cpu; db/cpu rows 1 sure false; written cpu 2 sure false; save cpu"
+}
+
+/// Seals `db` and says how that ended, and when.
+priv fn seal_line(database: str, budget_ns: u64, t0: u64) -> str needs { Buffer } {
+    match move (try Buffer.seal(database, budget_ns)) {
+        .Ok(seal) => {
+            let text = "${tenths(t0)} sealed, write ${write_line("cpu", rows_of(1, "v", 1), t0)}"
+            Buffer.unseal(move seal, false)
+            text
+        }
+        .Err(e) => "${tenths(t0)} not sealed: ${e.message}",
+    }
+}
+
+priv fn may_enter(database: str) -> bool needs { Buffer } {
+    if (try Buffer.enter(database)) is .Err { return false }
+    Buffer.leave(database)
+    true
+}
+
+/// Runs `body` beside the workers.
+priv fn with_workers(body: () -> str) -> str needs { Buffer, std.tasks.Tasks } {
+    scope {
+        let bg = fork { run_background() }
+        nap(0)
+        let r = body()
+        let _ = Buffer.close(600_000_000_000)
+        bg.join_ok()
+        r
+    }
+}
+
+test "seal waits for requests and stores their rows, and refuses new ones in any spelling" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions {}) } { with_workers({ =>
+        Spy.slow(1000)
+        let t0 = std.tasks.fiber_now()
+        Buffer.enter("db") ?? ()
+        Buffer.enter("db") ?? ()
+        Buffer.leave("db")
+        scope {
+            let sealing = fork { seal_line("DB", 60_000_000_000, t0) }
+            nap(5)
+            // This request came first, so it may finish; others may not start.
+            let entered = "${may_enter("db")} ${may_enter("Db")} ${may_enter("other")}"
+            let first = write_line("cpu", rows_of(1, "v", 1), t0)
+            Buffer.leave("db")
+            let second = seal_line("db", 1, t0)
+            let sealed = sealing.join_ok()
+            "$entered; $first; $second; $sealed; ${may_enter("db")} ${Buffer.stats().stored_rows}"
+        }
+    }) } }
+    assert r == "false false true; 5 write cpu: ok; 5 not sealed: the database is being deleted already; 15 sealed, write 15 write cpu: sealed; true 1"
+}
+
+test "a seal that fails opens the database again" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { flush_timeout_seconds: 7 }) } { with_workers({ =>
+        let t0 = std.tasks.fiber_now()
+        Buffer.enter("db") ?? ()
+        let waiting = seal_line("db", 1_000_000_000, t0)
+        Buffer.leave("db")
+        Spy.fail_calls(1, 2, 100)
+        let _ = write_line("cpu", rows_of(1, "v", 1), t0)
+        let lost = seal_line("db", 60_000_000_000, t0)
+        // The failed call may still have made a file for as long as a store call takes.
+        nap(60)
+        let unclear = seal_line("db", 60_000_000_000, t0)
+        nap(20)
+        let clear = seal_line("db", 60_000_000_000, t0)
+        "$waiting; $lost; $unclear; $clear; ${may_enter("db")}"
+    }) } }
+    assert r == "10 not sealed: requests are still writing to the database; 10 not sealed: failed to write to storage: disk on fire; 70 not sealed: a store call for the database ended without an answer a moment ago, so a file may still appear; 90 sealed, write 90 write cpu: sealed; true"
+}
+
+test "a seal ends when the server stops, and none begins then" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions {}) } { with_workers({ =>
+        let t0 = std.tasks.fiber_now()
+        Buffer.enter("db") ?? ()
+        scope {
+            let sealing = fork { seal_line("db", 60_000_000_000, t0) }
+            nap(5)
+            let _ = Buffer.close(1_000_000_000)
+            let first = sealing.join_ok()
+            Buffer.leave("db")
+            "$first; ${seal_line("db", 60_000_000_000, t0)}"
+        }
+    }) } }
+    assert r == "5 not sealed: the server is stopping; 5 not sealed: the server is stopping"
+}
+
+test "a sealed database is stored in every spelling, and its field schema is held" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Listen } { provide { Buffer.Live(BufferOptions {}) } { with_workers({ =>
+        // A write that ended does not hold up a seal.
+        let w = write_entries("Test", "Db", [Entry { measurement: "cpu", rows: 1, records: 1, content: .Ok(rows_of(1, "v", 1)) }], [], [])
+        let sealed = match move (try Buffer.seal("DB", 1_000_000_000)) {
+            .Ok(seal) => { let n = Buffer.stats().stored_rows; Buffer.unseal(move seal, true); "stored $n" },
+            .Err(e) => e.message.clone(),
+        }
+        let unclear = seal_line("unclear", 1_000_000_000, 0)
+        let seen: Vec<str> = []
+        for e in Spy.events() { if e.starts_with("hold") || e.starts_with("release") { seen.push(e.clone()) } }
+        "${w.status}; $sealed; ${unclear.contains("a file may still appear")}; ${std.text.join(seen, ", ")}"
+    }) } }
+    assert r == "204; stored 1; true; hold db, hold db, release db true, release unclear false"
 }
