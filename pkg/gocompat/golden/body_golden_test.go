@@ -125,9 +125,9 @@ func TestWriteBodyGolden(t *testing.T) {
 		`{"tags":[]}`, `{"tags":null}`, `{"tags":["a",null,"b"]}`, `{"p_tags":[]}`,
 		// Text.
 		"{\"name\":\"a\xffb\"}", "{\"name\":\"\xe2\x82\"}", `{"name":"\ud800x"}`, `{"name":"\udc00\ud800\ud83d"}`, `{"name":"\ud800\ud83d\ude00"}`,
-		`{"name":"\ud83d\ude00\/"}`, `{"name":"\b\f\n\r\t\\\""}`, `{"name":"\u00e9é"}`,
+		`{"name":"\ud83d\ude00\/"}`, `{"name":"\b\f\n\r\t\\\""}`, `{"name":"\u00e9é"}`, `{"name":"\ud800\ue000"}`, `{"name":"\ud800\udfff"}`,
 		// Wrong types.
-		`{"name":5}`, `{"name":[1]}`, `{"name":{}}`, `{"name":true}`, `{"name":-1.50e3}`, `{"team_id":1.5}`, `{"team_id":1e2}`, `{"team_id":"5"}`,
+		`{"name":5}`, `{"name":[1]}`, `{"name":{}}`, `{"name":true}`, `{"name":-1.50e3}`, `{"team_id":1.5}`, `{"team_id":1e2}`, `{"team_id":1E2}`, `{"team_id":1e-2}`, `{"team_id":"5"}`,
 		`{"team_id":9223372036854775807}`, `{"team_id":9223372036854775808}`, `{"team_id":-9223372036854775808}`, `{"team_id":-0}`, `{"team_id":null}`,
 		`{"retention_days":1.0}`, `{"confirm":1}`, `{"confirm":"true"}`, `{"tags":["a",5,"b"]}`, `{"tags":[true]}`, `{"tags":"a"}`, `{"tags":{}}`, `{"p_tags":5}`,
 		`{"p_name":5}`, `{"p_bool":0}`, `{"name":5,"confirm":2}`, `{"confirm":2,"name":5}`, `{"name":5,"name":"ok"}`,
@@ -154,13 +154,20 @@ func TestWriteBodyGolden(t *testing.T) {
 		"days=1.5", "retention_days=4", "confirm=true", "confirm=on", "confirm=1", "confirm=", "confirm=yes", "tags=a&tags=b", "tags=a,b", "tags[]=a", "tags[0]=a",
 		"tags=", "tags=&tags=x", "ptags=", "pname=q", "pname=", "ptags=q", "pbool=false", "pbool=", "name=a%20b+c", "name=%zz", "name=%4", "name=%41%4a",
 		"na%6de=k", "name=a=b", "&&name=a&", "name", "=x", "a[b]=c", "a[b=c", "a]b=c", "[=x", "tags[a=x", "name.x=1", "other=1", `{"name":"x"}`,
-		"teamid=9223372036854775808", "teamid=x&teamid=5",
+		"teamid=9223372036854775808", "teamid=x&teamid=5", "teamid=5&teamid=x", "teamid=x&TeamID=5", "TeamID=5&teamid=x",
+		"confirm=FALSE", "confirm=T", "confirm=F", "confirm=TRUE", "confirm=tRUE", "name=a%+", "name=a%", "name=a%4+", "name=%+4+", "name=%4", "na%+=x", "name=%%41",
 	} {
 		run(formType, b, "mixed")
 	}
 	run(formType+"; charset=utf-8", "name=a", "mixed")
 	run("Application/X-WWW-Form-Urlencoded", "name=a", "mixed")
-	for _, b := range []string{"name=a", "retentiondays=5", "unrelated=1", ""} {
+	for _, ct := range []string{
+		"application/vnd.x+x-www-form-urlencoded", "application/x-www-form-urlencoded+x-www-form-urlencoded", "application/x-www-form-urlencoded2",
+		"application/x-www-form-urlencoded;a+b", "a+b/x-www-form-urlencoded", "x+x-www-form-urlencoded", "text/a+json", "+json",
+	} {
+		run(ct, "name=a", "mixed")
+	}
+	for _, b := range []string{"name=a", "retentiondays=5", "name.other=1", "unrelated=1", ""} {
 		run(formType, b, "policy")
 	}
 	run(formType, "tagcolumns=a", "cq")

@@ -22,7 +22,7 @@ pub enum FieldForm {
 /// A field of the Go struct that a handler decodes into.
 @derive(Copy)
 pub struct BodyField {
-    /// The name in the `json` tag, in ASCII.
+    /// The name in the `json` tag, in ASCII. Two names of one struct differ in more than case.
     pub name: view str
     /// The name of the Go field. Form bodies use this one: Arc's structs have no `form` tags.
     pub go_name: view str
@@ -45,6 +45,7 @@ pub enum BodyValue {
 @derive(Eq, Show)
 pub struct Body { priv names: Vec<str>, priv values: Vec<BodyValue> }
 
+/// `name` is a `BodyField.name`; any other name gives `Absent`.
 pub fn Body.get(b: Body, name: str) -> BodyValue {
     for i in 0..b.names.len() {
         if b.names[i] == name { return b.values[i].clone() }
@@ -52,6 +53,7 @@ pub fn Body.get(b: Body, name: str) -> BodyValue {
     .Absent
 }
 
+// `.None` when the field is absent, null or of another kind. Where null and absent differ, use `get`.
 pub fn Body.str(b: Body, name: str) -> Option<str> { if b.get(name) is .Str(v) { .Some(v.clone()) } else { .None } }
 pub fn Body.i64(b: Body, name: str) -> Option<i64> { if b.get(name) is .Int(v) { .Some(v) } else { .None } }
 pub fn Body.bool(b: Body, name: str) -> Option<bool> { if b.get(name) is .Bool(v) { .Some(v) } else { .None } }
@@ -61,23 +63,33 @@ pub fn Body.list(b: Body, name: str) -> Option<Vec<str>> { if b.get(name) is .Li
 /// `api.CreateDatabaseRequest`. `content_type` is the header's value, or empty.
 ///
 /// JSON is any type that ends in `json`; the other kind is `application/x-www-form-urlencoded`.
-/// Multipart and XML bodies, which Go Arc also takes, are refused.
+/// Multipart and XML bodies, which Go Arc also takes, are refused. The server has refused
+/// compressed bodies by now.
 pub fn parse_body(content_type: str, body: [u8], go_type: str, fields: [BodyField]) -> Body fails { BadBody } {
     let values: Vec<BodyValue> = [BodyValue.Absent for _ in fields]
-    let kind = content_type[0..content_type.find(";") ?? content_type.len()].clone()
-    let lower_kind = std.text.ascii_lower_str(kind)
-    if lower_kind.ends_with("json") {
+    let kind = media_type(content_type)
+    if kind.ends_with("json") {
         decode_json(body, go_type, fields, mut values)?
     } else if kind == FORM_TYPE {
-        decode_form(body, fields, mut values)?
-    } else if lower_kind != FORM_TYPE {
-        // A form type with capitals passes, without any field: fasthttp compares the case.
+        // Written in another way, such as with capitals, the type passes without any field:
+        // fasthttp compares the header as it was sent.
+        if content_type.starts_with(FORM_TYPE) { decode_form(body, fields, mut values)? }
+    } else {
         fail BadBody { message: "Unprocessable Entity" }
     }
     Body { names: [f.name.to_owned() for f in fields], values }
 }
 
 const FORM_TYPE: str = "application/x-www-form-urlencoded"
+
+/// The type in lower case, without parameters. `a/vnd.b+json` is `a/json`.
+priv fn media_type(header: str) -> str {
+    let lower_header = std.text.ascii_lower_str(header)
+    let kind = lower_header[0..lower_header.find(";") ?? lower_header.len()]
+    let plus = kind.find("+") ?? return kind.clone()
+    let slash = kind.find("/") ?? return kind.clone()
+    "${kind[0..slash + 1]}${kind[plus + 1..kind.len()]}"
+}
 
 // JSON. The whole text is checked first, as in Go; the decoder below then reads valid JSON only.
 
@@ -97,42 +109,56 @@ priv fn decode_json(json: [u8], go_type: str, fields: [BodyField], mut values: [
         // Past the colon.
         at = skip_space(json, skip_space(json, key_end) + 1)
         let end = skip_value(json, at)
-        for i in 0..fields.len() {
-            if !json_key_matches(key, std.bytes.of_str(fields[i].name)) { continue }
-            match try decode_value(json[at..end], fields[i], values[i]) {
-                .Ok(v) => values[i] = v,
-                .Err(e) => if problem is .None {
-                    problem = .Some("json: cannot unmarshal ${e.found} into Go struct field $struct_name.${fields[i].name} of type ${e.wanted}")
-                },
+        if field_index(key, fields) is .Some(i) {
+            match try decode_value(json[at..end], fields[i]) {
+                .Ok(.Some(v)) => values[i] = v,
+                .Ok(.None) => {}
+                .Err(e) => {
+                    let message = "json: cannot unmarshal ${e.found} into Go struct field $struct_name.${fields[i].name} of type ${e.wanted}"
+                    // The error of an `optionalField` comes from its own method: Go stops there.
+                    if fields[i].form == .Optional { fail BadBody { message } }
+                    if problem is .None { problem = .Some(message) }
+                }
             }
-            break
         }
         at = skip_space(json, end)
     }
     if problem is .Some(message) { fail BadBody { message: message.clone() } }
 }
 
+/// The field for a JSON key: its exact name, or else the name in another case.
+priv fn field_index(key: [u8], fields: [BodyField]) -> Option<u64> {
+    for i in 0..fields.len() {
+        if key == std.bytes.of_str(fields[i].name) { return .Some(i) }
+    }
+    for i in 0..fields.len() {
+        if json_key_matches(key, std.bytes.of_str(fields[i].name)) { return .Some(i) }
+    }
+    .None
+}
+
 priv struct WrongType { found: str, wanted: str }
 
-priv fn decode_value(json: [u8], f: BodyField, before: BodyValue) -> BodyValue fails { WrongType } {
+/// The new value of the field, or `.None` to keep the one it has.
+priv fn decode_value(json: [u8], f: BodyField) -> Option<BodyValue> fails { WrongType } {
     if json[0] == 'n' {
         return match f.form {
-            .Optional => .Null,
-            .Pointer => .Absent,
+            .Optional => .Some(.Null),
+            .Pointer => .Some(.Absent),
             // A list is set to nil, unlike a string or a number.
-            .Plain => if f.kind == .StrList { .Absent } else { before.clone() },
+            .Plain => if f.kind == .StrList { .Some(.Absent) } else { .None },
         }
     }
     let first = json[0]
     match f.kind {
-        .Str => if first == '"' { return .Str(std.text.from_utf8_lossy(unescape(json))) },
-        .Bool => if first == 't' || first == 'f' { return .Bool(first == 't') },
+        .Str => if first == '"' { return .Some(.Str(std.text.from_utf8_lossy(unescape(json)))) },
+        .Bool => if first == 't' || first == 'f' { return .Some(.Bool(first == 't')) },
         .Int | .Int64 => if first == '-' || first >= '0' && first <= '9' {
             let digits = std.text.from_utf8_lossy(json)
-            if parse_go_int(digits) is .Some(v) { return .Int(v) }
+            if parse_go_int(digits) is .Some(v) { return .Some(.Int(v)) }
             fail WrongType { found: "number $digits", wanted: type_name(f.kind) }
         },
-        .StrList => if first == '[' { return .List(decode_list(json)?) },
+        .StrList => if first == '[' { return .Some(.List(decode_list(json)?)) },
     }
     fail WrongType { found: kind_name(first), wanted: type_name(f.kind) }
 }
@@ -334,7 +360,7 @@ priv fn check_json(json: [u8]) fails { BadBody } {
             continue
         }
         if c == '{' || c == '[' {
-            if open.len() >= MAX_DEPTH { fail BadBody { message: "exceeded max depth" } }
+            if open.len() >= MAX_DEPTH { fail invalid(c, "exceeded max depth") }
             open.push(c == '{')
             at += 1
             want = if c == '{' { .FirstKey } else { .FirstValue }
@@ -433,40 +459,51 @@ priv fn invalid(c: u8, place: str) -> BadBody {
 
 // Forms.
 
+/// One spelling of a form key that names a field. Go decodes each spelling on its own.
+priv struct Spelling { field: u64, key: str, last: str, all: Vec<str> }
+
+/// Far more spellings of its fields than a client has a reason to send.
+const MAX_SPELLINGS: u64 = 64
+
 /// The last value of a repeated key counts, or all of them for a list. Keys match the Go field
 /// name, ignoring case; `tags[]` is `tags`.
 ///
-/// If several values are wrong, Go names any one of them; this names the first in the order of `fields`.
+/// Go works through the spellings of the keys in random order. Here the last new spelling of a field
+/// wins, and the first wrong value in the order of `fields` is the one that is named.
 priv fn decode_form(body: [u8], fields: [BodyField], mut values: [BodyValue]) fails { BadBody } {
-    let keys: Vec<str> = []
-    let texts: Vec<str> = []
+    let found: Vec<Spelling> = []
     let from: u64 = 0
     while from < body.len() {
         let end = from
         while end < body.len() && body[end] != '&' { end += 1 }
         let equals = from
         while equals < end && body[equals] != '=' { equals += 1 }
-        keys.push(plain_key(form_text(body[from..equals]))?)
-        texts.push(form_text(body[std.num.min(equals + 1, end)..end]))
+        let key = plain_key(form_text(body[from..equals]))?
+        if form_field(key, fields)? is .Some(field) {
+            let text = form_text(body[std.num.min(equals + 1, end)..end])
+            let is_list = fields[field].kind == .StrList
+            let at: u64 = 0
+            while at < found.len() && found[at].key != key { at += 1 }
+            if at == found.len() {
+                if at == MAX_SPELLINGS { fail BadBody { message: "Unprocessable Entity" } }
+                found.push(Spelling { field, key, last: "", all: [] })
+            }
+            if is_list { found[at].all.push(text) } else { found[at].last = text }
+        }
         from = end + 1
     }
 
     let problems: Vec<str> = []
     for i in 0..fields.len() {
-        let list: Vec<str> = []
-        let last: Option<u64> = .None
-        for k in 0..keys.len() {
-            if !json_key_matches(std.bytes.of_str(keys[k]), std.bytes.of_str(fields[i].go_name)) { continue }
-            list.push(texts[k].clone())
-            last = .Some(k)
-        }
-        let .Some(k) = last else { continue }
-        if fields[i].form == .Optional {
-            problems.push("schema: converter not found for api.optionalField[${type_name(fields[i].kind)}]")
-        } else if form_value(fields[i].kind, texts[k], list) is .Some(v) {
-            values[i] = v.clone()
-        } else {
-            problems.push("schema: error converting value for ${quote(std.bytes.of_str(keys[k]))}")
+        for s in found {
+            if s.field != i { continue }
+            if fields[i].form == .Optional {
+                problems.push("schema: converter not found for api.optionalField[${type_name(fields[i].kind)}]")
+            } else if form_value(fields[i].kind, s.last, s.all) is .Some(v) {
+                values[i] = v.clone()
+            } else {
+                problems.push("schema: error converting value for ${quote(std.bytes.of_str(s.key))}")
+            }
         }
     }
     if problems.is_empty() { return }
@@ -476,6 +513,21 @@ priv fn decode_form(body: [u8], fields: [BodyField], mut values: [BodyValue]) fa
         n => " (and ${n - 1} other errors)",
     }
     fail BadBody { message: "failed to decode: ${problems[0]}$more" }
+}
+
+/// The field that a form key names. Go also sets the parts of an `optionalField`, as in
+/// `name.value=a&name.set=1`. Leaving those out would drop a change without a word, so they fail.
+priv fn form_field(key: str, fields: [BodyField]) -> Option<u64> fails { BadBody } {
+    let dot = key.find(".") ?? key.len()
+    for i in 0..fields.len() {
+        if !json_key_matches(std.bytes.of_str(key[0..dot]), std.bytes.of_str(fields[i].go_name)) { continue }
+        if dot == key.len() { return .Some(i) }
+        let part = std.text.ascii_lower_str(key[dot + 1..key.len()].clone())
+        if fields[i].form == .Optional && (part == "value" || part == "set" || part == "null") {
+            fail BadBody { message: "Unprocessable Entity" }
+        }
+    }
+    .None
 }
 
 priv fn form_value(kind: FieldKind, text: str, all: Vec<str>) -> Option<BodyValue> {
@@ -516,13 +568,19 @@ priv fn plain_key(key: str) -> str fails { BadBody } {
     std.text.from_utf8_lossy(out)
 }
 
-/// `+` is a space and `%41` is `A`. A `%` without two hex digits stays. Bytes that are not valid
+/// `+` is a space and `%41` is `A`. A `%` without two hex digits stays, and one with fewer than two
+/// bytes after it ends the decoding: `%+` stays too. Bytes that are not valid
 /// UTF-8 become U+FFFD; Go keeps them.
 priv fn form_text(raw: [u8]) -> str {
     let out: Vec<u8> = []
     let i: u64 = 0
     while i < raw.len() {
-        if raw[i] == '%' && i + 2 < raw.len() && hex_digit(raw[i + 1]) is .Some(high) && hex_digit(raw[i + 2]) is .Some(low) {
+        if raw[i] == '%' && i + 2 >= raw.len() {
+            while i < raw.len() {
+                out.push(raw[i])
+                i += 1
+            }
+        } else if raw[i] == '%' && hex_digit(raw[i + 1]) is .Some(high) && hex_digit(raw[i + 2]) is .Some(low) {
             out.push(high * 16 + low)
             i += 3
         } else {
