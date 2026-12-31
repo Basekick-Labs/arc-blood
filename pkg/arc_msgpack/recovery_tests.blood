@@ -1,0 +1,170 @@
+namespace arc_msgpack
+
+/// Answers each write with the next letter: `b` buffered, `l` later, `r` refused; `b` when none is left.
+/// `log` gets every call.
+priv layer Scripted(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, answers: str, bad: str): ReplayBuffer {
+    fn fault(database: str, measurement: str, batch: ingest.Batch) -> Option<str> {
+        log.with_mutex { mut s => s.push("check $database.$measurement ${batch.rows()}") }
+        for c in batch.columns { if c.name == bad { return .Some("bad column") } }
+        .None
+    }
+    fn write(database: str, measurement: str, move batch: ingest.Batch, token: wal.Token) -> Kept {
+        let n = log.with_mutex { mut s =>
+            let writes: u64 = 0
+            for line in s { if line.starts_with("write") { writes += 1 } }
+            s.push("write $database.$measurement ${batch.rows()} ${token_text(token)}")
+            writes
+        }
+        match if n < answers.len() { answers.byte(n) } else { 'b' } {
+            'l' => .Later { why: "closing" },
+            'r' => .Refused { why: "conflict" },
+            _ => .Buffered,
+        }
+    }
+}
+
+priv fn token_text(t: wal.Token) -> str {
+    match t {
+        .Entry { .. } => "all",
+        .Rows { from, to, .. } => "$from-$to",
+        .Content { .. } => "content",
+    }
+}
+
+priv layer Failures(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): wal.Wal {
+    fn append(_database: str, _payload: [u8], _rows: u64) -> wal.Token fails { wal.Error } { fail wal.Error { kind: .Other, text: "not in a replay" } }
+    fn mark_flushed(_tokens: [wal.Token]) fails { wal.Error } {}
+    fn flush_failed(tokens: [wal.Token]) { log.with_mutex { mut s => s.push("failed ${std.text.join([token_text(t) for t in tokens], " ")}") } }
+    fn retract(_tokens: [wal.Token]) fails { wal.Error } {}
+    fn record_intent(_path: str, _size: u64, _tokens: [wal.Token]) fails { wal.Error } {}
+    fn pending(_database: str) -> u64 { 0 }
+}
+
+const TRACKED: wal.Token = .Entry { instance: 1, seq: 2 }
+
+/// Replays an entry in batches of two rows, and gives the outcome followed by every call.
+priv fn run_replay(payload: [u8], database: str, token: wal.Token, stored: [wal.RowRange], answers: str, bad: str) -> Vec<str> needs { std.sys.Clock, std.sys.Random } {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.Log.Null, Scripted(log, answers, bad), Failures(log) } {
+        provide { wal.Replay.FromMessagePack(2) } {
+            let outcome = wal.Replay.replay(wal.Replayed { database: database.clone(), payload: payload.to_vec(), token: token.clone(), stored: stored.to_vec() })
+            let text = match outcome {
+                .Applied { rows } => "applied $rows",
+                .Later { why } => "later: $why",
+                .SkipEntry { why } => "skip: $why",
+                .StopFile { why } => "stop: $why",
+            }
+            let out: Vec<str> = [move text]
+            out.append_move(log.with_mutex { mut s => std.mem.take(mut s) })
+            out
+        }
+    }
+}
+
+/// `n` rows of `cpu` in `db`.
+priv fn some_rows(n: u8) -> Vec<u8> {
+    let out: Vec<u8> = [0x90 | n]
+    for i in 0..n { out.push_bytes(b"\x83\xac_measurement\xa3cpu\xa9_database\xa2db\xa1v"); out.push(i) }
+    out
+}
+
+
+/// Three rows of `cpu`.
+priv fn some_columns() -> Vec<u8> {
+    b"\x82\xa1m\xa3cpu\xa7columns\x82\xa4time\x93\x01\x02\x03\xa1v\x93\x01\x02\x03".to_vec()
+}
+
+test "an entry is checked whole before any of it is buffered" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        assert run_replay(some_rows(5), "", TRACKED, [], "", "") == [
+            "applied 5", "check db.cpu 2", "check db.cpu 2", "check db.cpu 1", "write db.cpu 2 0-2", "write db.cpu 2 2-4", "write db.cpu 1 4-5",
+        ]
+        assert run_replay(some_rows(5), "", TRACKED, [], "", "v") == ["stop: bad column", "check db.cpu 2"]
+        assert run_replay(some_columns(), "db", TRACKED, [], "", "v") == ["skip: bad column", "check db.cpu 3"]
+        // The third batch has a value of another type.
+        let odd = some_rows(6)
+        let last = odd.len() - 1
+        odd[last] = 0xc3
+        let r = run_replay(odd, "", TRACKED, [], "", "")
+        assert r[0].starts_with("stop: ") && r[1..] == ["check db.cpu 2", "check db.cpu 2"]
+    }
+}
+
+test "an entry in one part has a range as well, and stored rows are left out" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        assert run_replay(some_rows(2), "other", TRACKED, [], "", "") == ["applied 2", "check db.cpu 2", "write db.cpu 2 0-2"]
+        assert run_replay(some_columns(), "", TRACKED, [], "", "") == ["applied 3", "check default.cpu 3", "write default.cpu 3 0-3"]
+        assert run_replay(some_columns(), "db", TRACKED, [wal.RowRange { from: 1, to: 2 }], "", "") == [
+            "applied 2", "check db.cpu 1", "check db.cpu 1", "write db.cpu 1 0-1", "write db.cpu 1 2-3",
+        ]
+        assert run_replay(some_columns(), "db", TRACKED, [wal.RowRange { from: 1, to: 3 }], "", "") == ["applied 1", "check db.cpu 1", "write db.cpu 1 0-1"]
+        assert run_replay(some_columns(), "db", TRACKED, [wal.RowRange { from: 0, to: 3 }], "", "") == ["applied 0"]
+        assert run_replay(some_columns(), "db", TRACKED, [wal.RowRange { from: 0, to: 4 }], "", "")[0].starts_with("stop: ")
+    }
+}
+
+test "what is not buffered stays in the log" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        // Nothing is buffered yet.
+        assert run_replay(some_rows(5), "", TRACKED, [], "l", "")[0] == "later: closing"
+        assert run_replay(some_rows(5), "", TRACKED, [], "r", "")[0] == "stop: conflict"
+        assert run_replay(some_columns(), "db", TRACKED, [], "l", "")[0] == "later: closing"
+        assert run_replay(some_columns(), "db", TRACKED, [], "r", "")[0] == "skip: conflict"
+        // The first part is: after a passing refusal the others are not tried, after a conflict they are.
+        let later = run_replay(some_rows(5), "", TRACKED, [], "bl", "")
+        assert later[0] == "applied 5" && later[4..] == ["write db.cpu 2 0-2", "write db.cpu 2 2-4", "failed 2-4 4-5"]
+        let refused = run_replay(some_rows(5), "", TRACKED, [], "brb", "")
+        assert refused[0] == "applied 5" && refused[4..] == ["write db.cpu 2 0-2", "write db.cpu 2 2-4", "write db.cpu 1 4-5", "failed 2-4"]
+        assert run_replay(some_rows(5), "", TRACKED, [], "brl", "")[7] == "failed 2-4 4-5"
+    }
+}
+
+test "an entry without a number has one token for all its parts" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let content: wal.Token = .Content { hash: "00" }
+        assert run_replay(some_rows(3), "", content, [], "", "") == ["applied 3", "check db.cpu 2", "check db.cpu 1", "write db.cpu 2 content", "write db.cpu 1 content"]
+        assert run_replay(some_rows(3), "", content, [], "bl", "") == ["later: closing", "check db.cpu 2", "check db.cpu 1", "write db.cpu 2 content", "write db.cpu 1 content"]
+        assert run_replay(some_rows(3), "", content, [], "br", "")[0] == "stop: conflict"
+    }
+}
+
+test "an entry without times is stored whole or not at all" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        // 40 million values take more memory than one part may.
+        let rows: u64 = 40_000_000
+        let body = b"\x82\xa1m\xa3cpu\xa7columns\x81\xa1v".to_vec()
+        push_wide_array(mut body, rows)
+        for _ in 0..rows { body.push(1) }
+        let r = run_replay(body, "db", TRACKED, [], "bl", "")
+        assert r[0] == "later: closing"
+        assert r[r.len() - 1].ends_with(" all") && r[r.len() - 2].ends_with(" all")
+        assert run_replay(b"\x82\xa1m\xa3cpu\xa7columns\x81\xa1v\x92\x01\x02", "db", TRACKED, [wal.RowRange { from: 0, to: 1 }], "", "")[0].starts_with("skip: ")
+    }
+}
+
+test "an entry with more than 1,000 parts has one token" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        for (rows, token) in [(2000u64, " 1998-2000"), (2001, " all")] {
+            let body = b"\xdc".to_vec()
+            body.push((rows >> 8).to_u8())
+            body.push((rows & 255).to_u8())
+            for _ in 0..rows { body.push_bytes(b"\x82\xac_measurement\xa3cpu\xa1v\x01") }
+            let r = run_replay(body, "", TRACKED, [], "", "")
+            assert r[0] == "applied $rows" && r[r.len() - 1].ends_with(token)
+            // With stored rows it has ranges in any case.
+            let r = run_replay(body, "", TRACKED, [wal.RowRange { from: 0, to: 1 }], "", "")
+            assert r[0] == "applied ${rows - 1}" && !r[r.len() - 1].ends_with(" all")
+        }
+    }
+}
+
+test "names from the log are checked before they become paths" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        assert run_replay(some_columns(), "../x", TRACKED, [], "", "") == ["skip: invalid database name"]
+        assert run_replay(some_columns(), "d\u{fffd}", TRACKED, [], "", "") == ["skip: invalid database name"]
+        assert run_replay(b"\x82\xa1m\xa4../x\xa7columns\x81\xa4time\x91\x01", "db", TRACKED, [], "", "") == ["skip: invalid measurement name"]
+        assert run_replay(b"\x91\x83\xac_measurement\xa3cpu\xa9_database\xa2..\xa1v\x01", "db", TRACKED, [], "", "") == ["stop: invalid database name"]
+        assert run_replay(b"\x91\x82\xac_measurement\xa3a/b\xa1v\x01", "db", TRACKED, [], "", "") == ["stop: invalid measurement name"]
+    }
+}

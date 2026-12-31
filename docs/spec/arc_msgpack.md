@@ -284,26 +284,49 @@ Open: the admission budget.
    - `x-arc-wait: visible` always gets the 403 of a server that has the feature turned off, because the server does not start with `ingest.wait_visible_enabled` on yet.
    - No name is reserved for the Iceberg warehouse. Metrics are not counted.
 4. A reader from columnar bodies straight into typed columns, which also decides hits and misses as Go does. Done.
-5. Raw WAL payloads and replay.
+5. Replaying entries of the WAL. Done in this package, but not connected: `ReplayBuffer` has no layer over the buffer yet. `ingest` writes the entries of all formats.
 6. Stored spellings, and columns stored as text or bytes. Done: spellings are looked up only for valid names and for measurements that the caller may write, and all batches are checked before the first is written.
    A column with values of several types is refused for that first, so the other batches of the request are written, where Go refuses all of it if the first value changes the stored column. Conflicts with stored date and time types are open.
 7. Sorted merge.
 8. Admission budget, visible wait, cluster forwarding.
 
-## 12. WAL replay and splitting (agreed with the wal and ingest units)
+## 12. WAL replay
 
-- `arc_msgpack` implements `wal.Replay { replay(entry) -> outcome }`. The entry has the database, payload, token and the row ranges already stored.
-- Outcomes, each failure with a text for the log:
-  - `Applied { rows }`.
-  - `SkipEntry { why }`: the WAL goes on with the next entry. For a payload in neither form, a columnar entry the write refuses, and columns of different lengths when stored ranges must be left out.
-  - `StopFile { why }`: the WAL reads nothing more from the file. For a row entry that is invalid or refused, and a stored range beyond the entry's rows, in either form.
-  - `Later { why }` (comes with the next change of the wal unit): the file is kept, and this is no failed attempt. For every refusal of the buffer that can pass: a sealed database, closing, churn, no space.
-- Rows of several measurements are written in runs of neighbours with the same measurement, each run under its own `row_token`. An entry that needs more than 1,000 of them and has no `stored` rows is written under `entry.token` instead, in as many writes as it takes; with `stored` rows it uses ranges, however many there are.
-- A part that is refused after another was buffered: under `entry.token` answer `Later`, and the replay stores the earlier part twice; under ranges see `Wal.flush_failed` below. (Both rules need the next change of the wal unit.)
-- An entry of either form is checked whole before any of it is buffered: `SkipEntry` and `StopFile` mean that nothing was.
-- The entry comes from a disk. A stored range can reach past the last row (`StopFile`; never slice with it unchecked), and the database can be invalid, with U+FFFD for bytes that were not UTF-8: check it like a client's.
-- `row_token` can fail. If some rows cannot be buffered after others were, their range goes to `Wal.flush_failed`, and they still count in `Applied`. An entry whose token is `Content` has no ranges: all its parts go under `entry.token`.
-- `Applied.rows` is exactly the number of rows that were not in `stored`; any other number is a failed attempt.
-- Stored ranges are half-open, sorted, neither overlapping nor adjacent, and count rows in payload order. Without any, call `write_replayed(database, measurement, batch, entry.token)`. With some, call it once per missing range, with `row_token(entry.token, from, to)` from `pkg/wal`.
-- `tag_keys` of a columnar entry mark its tag columns again.
-- A columnar payload over 100 MiB is split by row range into chunks of about 32 MiB before `wal.append`, every other key unchanged (internal/wal/wal.go:97). One that cannot be split is passed on whole, and the WAL refuses it by size.
+**Reading an entry** (`replay.blood`; Go: `DecodeLogical`, `ValidateWALRows`, `columnarFlushBatches`). An entry is an array of rows that name
+their target, or a columnar item. It has rules of its own, because its rows were accepted once:
+
+- Rows must all name the same measurement and database (`_measurement`, `_database`; without the first also `measurement` or `m`, and `database`). Otherwise the entry is refused whole, as in Go.
+- Columns that are no arrays and tag keys that are no texts are ignored. Of a repeated name the last value counts. Names that are not UTF-8, or like `time` in another case, lose their column, with an error in the log. `tag_keys` mark the tag columns again.
+- With `_arc_time_unit: "us"` the times are microseconds. This port writes it, so that a time of January 1970 is not taken for seconds; an entry of Go Arc never has it. It is not `time_unit`, because Go logs what a client sent, unknown keys included.
+- Without it, the first time of each of Go's batches decides the unit: of `wal.recovery_batch_size` rows, or of a columnar entry's rows up to the next stored range. The type of a column comes from the values of each part.
+
+**Parts.** Stored row ranges are left out. What remains goes to the buffer in parts:
+
+- Rows: `wal.recovery_batch_size` rows each, as in Go, and fewer when a part would have more than 2,097,152 cells. **[diff]** Go has no such limit.
+- Columnar: whole as in Go, but in several parts when reading it at once would take more than about 256 MB. **[diff]** An entry with values of several types can then give parts with different types, where Go refuses it or makes one type of them.
+- Each part has a `row_token`, also when it is the only one: with a range the buffer settles each file on its own, and a crash between two files does not store rows twice. `entry.token` is used for all parts when that token is `Content`, when nothing is stored and there are more than 1,000 parts, and for a columnar entry without times, because that one is refused once some of its rows are stored.
+
+More than 65,550 names in a row or in a columnar entry are refused before anything is built from them; a file holds 65,534 columns.
+
+Peak memory for entries of 104 MB, beyond the entry itself: about 120 MB for columns of numbers or short texts, about 600 MB for rows with 1,000 columns.
+
+**Outcomes** (`recovery.blood`). An entry is checked whole, with every part converted, before any of it is buffered. So a large entry is read twice.
+
+| Case | Rows | Columnar |
+|---|---|---|
+| In neither form, cut off, names no measurement | `SkipEntry`; `StopFile` without a measurement | `SkipEntry` |
+| Values, names or types that cannot be stored | `StopFile` | `SkipEntry` |
+| Columns of different lengths, or no times while some rows are stored | - | `SkipEntry` |
+| A stored range beyond the last row | `StopFile` | `StopFile` |
+| The buffer refuses for now, nothing buffered yet or one token for all | `Later` | `Later` |
+| The same after another part, each with its `row_token` | that part and the rest go to `Wal.flush_failed`, `Applied` | the same |
+| The buffer refuses the content, nothing buffered yet or one token for all | `StopFile` | `SkipEntry` |
+| The same after another part, each with its `row_token` | that part goes to `Wal.flush_failed`, the others are written, `Applied` | the same |
+
+- `Applied.rows` is the number of rows that were not in `stored`, also those given to `flush_failed`.
+- Go splits a replay in the same way, but stops the file or skips the entry at the first refused batch, after it has buffered the ones before. **[diff]**
+- With one token for several parts, a refusal of a later part, passing or not, means that the earlier parts are stored twice when the entry is replayed again.
+- The database and measurement are checked like a client's before they are used. A database name with U+FFFD, which stands for bytes that were not UTF-8, is refused. An empty one is `default`; for rows the name in the rows counts.
+
+**Check against Go**: about 200,000 entries in each of three runs, half of them damaged, each whole, in batches, or with stored ranges. The rows, their types and the refusals were the same. Entries whose
+first key in a map is no text are refused. `replay_golden_tests.blood` holds a selection, made by `golden/replay_golden_test.go`.
