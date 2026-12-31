@@ -10,7 +10,7 @@ fn http_config(o: Options, max_body: u64) -> http.Config {
 fn new_slot(fd: i32, gen: u32, now: u64, o: Options) -> Slot {
     Slot {
         fd, gen, stage: .Head, conn: http.Conn.open(http_config(o, o.max_body), now), max_body: o.max_body, req: .None, body: std.bytes.Bytes.new(), head: .None,
-        head_end: 0, keep: true, http10: false, head_only: false, unread: false, watch: false, held: std.sys.Interest.empty(),
+        head_end: 0, keep: true, http10: false, head_only: false, cors: .Off, early: false, unread: false, watch: false, held: std.sys.Interest.empty(),
         tx: std.bytes.Bytes.new(), sent: 0, next: std.bytes.Bytes.new(), opened_ms: now, answered: false, quiet: true, until_ms: after(now, o.read_ms), write_until_ms: NEVER,
         auth_from_ms: 0, pending: .None, mute: false, over: false, notes: [], due: false, ended: false,
     }
@@ -37,7 +37,7 @@ fn drop_slot(move s: Slot) needs { std.sys.Net } {
 fn queue(mut s: Slot, move r: Response, t: Turn, o: Options, bare: bool) {
     let keep = s.keep && !r.close && !s.unread && !t.stopping
     if s.tx.len() == s.sent { s.write_until_ms = after(t.now, o.write_ms) }
-    s.next = write_answer(mut s.tx, move r, t.date, Framing { keep, bare, head_only: s.head_only, http10: s.http10 })
+    s.next = write_answer(mut s.tx, move r, t.date, Framing { keep, bare, head_only: s.head_only, http10: s.http10, cors: s.cors })
     s.answered = true
     if keep { next_request(mut s, t, o) } else { s.stage = .Last }
 }
@@ -70,6 +70,8 @@ priv fn next_request(mut s: Slot, t: Turn, o: Options) {
     s.until_ms = after(t.now, if s.quiet { o.idle_ms } else { o.read_ms })
     s.head_only = false
     s.http10 = false
+    s.cors = .Off
+    s.early = false
 }
 
 /// Moves a connection as far as it can go now. False means it must be closed.
@@ -228,7 +230,7 @@ priv fn take_part(mut s: Slot, move part: Part, t: Turn, o: Options) {
         .Start { response, trailers } => {
             // HTTP/1.0 has no chunks: the end of the connection ends the answer.
             s.keep = s.keep && !response.close && !s.http10
-            write_stream_head(mut s.tx, response, trailers, t.date, Framing { keep: s.keep && !t.stopping, bare: false, head_only: s.head_only, http10: s.http10 })
+            write_stream_head(mut s.tx, response, trailers, t.date, Framing { keep: s.keep && !t.stopping, bare: false, head_only: s.head_only, http10: s.http10, cors: s.cors })
             s.answered = true
             // A HEAD request has all it gets, and so has an answer without a body. The handler shall
             // not work on for nobody: its writes fail from now on.
@@ -282,6 +284,8 @@ priv fn read_head(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: 
             let public = routes.is_inline(req.method, req.raw_path())
             // Blood takes a repeated length when both are equal; Go Arc refuses every repetition.
             let twice = head.content_length > 0 && req.headers("Content-Length").len() > 1
+            s.cors = cors_of(req)
+            s.early = early_answer(req) is .Some(_)
             put_request(mut s, move req)
             if !known {
                 refuse(mut s, 501, t, o)
@@ -299,9 +303,11 @@ priv fn read_head(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: 
             let long = o.max_unknown_body > 0 && head.content_length > o.max_unknown_body
             let waiting = head.chunked || long || head.content_length > s.conn.rx.len() - from - end
             s.max_body = o.max_body
-            // Nobody checks the token of an inline route, so its caller counts as unknown.
-            if public && !unknown_caller(mut s, t, o) { return true }
-            if public || !waiting { start_body(mut s, id, shop, t, o) } else {
+            // Nobody checks the token of an inline route or of an early answer, so the caller counts as unknown.
+            // Only a body that needs a token to be read at all is still checked before an early answer.
+            let unchecked = public || s.early && !s.too_long(o)
+            if unchecked && !unknown_caller(mut s, t, o) { return true }
+            if unchecked || !waiting { start_body(mut s, id, shop, t, o) } else {
                 // The token is checked before a body that is still on its way or over the limit without one.
                 s.stage = .Auth
                 s.auth_from_ms = t.now
@@ -333,6 +339,12 @@ priv fn start_body(mut s: Slot, id: u64, shop: Shop, t: Turn, o: Options) {
 priv fn dispatch(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: Options) needs { Handler, Gate, arc_metrics.Metrics, std.sys.Clock } {
     let .Some(req) = std.mem.take(mut s.req) else { return }
     req.body = std.mem.take(mut s.body)
+    if s.early && early_answer(req) is .Some(r) {
+        let bare = is_preflight(req)
+        req.release()
+        queue(mut s, r, t, o, bare)
+        return
+    }
     if routes.is_inline(req.method, req.raw_path()) {
         req.stopping = t.stopping
         let from = std.sys.Clock.now()

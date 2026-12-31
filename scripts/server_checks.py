@@ -335,6 +335,48 @@ def counts():
     s.stop("counts")
 
 
+def browsers():
+    """CORS and compressed bodies: answered before the token, neither counted nor logged."""
+    s = Server(body=1 << 20, unknown=1000)
+    page = b"Origin: http://a\r\n"
+    asks = page + b"Access-Control-Request-Method: POST\r\n"
+    zipped = b"Content-Encoding: gzip\r\n"
+
+    def on(c, raw):
+        c.send(raw)
+        status, headers, body = c.answer()[:3]
+        return status, headers.get("Access-Control-Allow-Origin"), headers.get("Vary", "")[-6:], "X-Frame-Options" in headers, body[:30]
+
+    c = Client(s.port)
+    ok("a preflight is answered for any path", on(c, b"OPTIONS /nope" + HOST + asks + b"\r\n") == (204, "*", "Origin", False, b""))
+    ok("the next request on the connection has no CORS", on(c, b"GET /health" + HOST + b"\r\n")[:4] == (200, None, "", True))
+    ok("an answer that a page may read", on(c, b"GET /health" + HOST + page + b"\r\n")[:4] == (200, "*", "", True))
+    ok("OPTIONS that names no method", on(c, b"OPTIONS /health" + HOST + page + b"\r\n")[:4] == (405, None, "Origin", True))
+    d = Client(s.port)
+    d.send(b"GET /drip/2" + HOST + page + b"Connection: close\r\n\r\n")
+    ok("a stream", b"Access-Control-Allow-Origin: *\r\n" in d.rest()[0])
+    d.close()
+    late = b"POST /own" + HOST + zipped + b"Content-Length: 5\r\n\r\n"
+    c.send(late)
+    time.sleep(0.2)
+    ok("415 without a token, after a body that comes late", on(c, b"12345")[0::4] == (415, b'{"error":"Content-Encoding is '))
+    ok("and the connection goes on", on(c, b"GET /health" + HOST + b"\r\n")[0] == 200)
+    ok("a write takes a compressed body", on(c, b"POST /WRITE/" + HOST + zipped + b"Content-Length: 0\r\n\r\n")[0] == 404)
+    c.close()
+    long = b"POST /echo" + HOST + zipped + b"Content-Length: 5000\r\n"
+    c = Client(s.port)
+    ok("a long body needs a token first", on(c, long + page + b"X-Api-Key: bad\r\n\r\n")[:2] == (401, "*"))
+    c.close()
+    c = Client(s.port)
+    ok("with a token it is read and refused", on(c, long + b"X-Api-Key: good\r\n\r\n" + b"a" * 5000)[0] == 415)
+    c.close()
+    time.sleep(0.5)
+    http = json.loads(s.ask("/counts")[2])["http"]
+    # /health three times, OPTIONS, the stream and /WRITE/.
+    ok("preflights and 415 are not counted", http["requests_total"] == 6 and http["requests_error"] == 0, http)
+    s.stop("browsers")
+
+
 def threads():
     # Only Linux counts threads, and root is exempt.
     if sys.platform != "linux" or os.getuid() == 0:
@@ -834,7 +876,7 @@ def has_ipv6():
         return False
 
 
-PARTS = [requests, refusals, unknown_callers, counts, threads, times, workers, streams, log_lines, fairness, shutdown, limits]
+PARTS = [requests, refusals, unknown_callers, counts, browsers, threads, times, workers, streams, log_lines, fairness, shutdown, limits]
 BINARY = os.path.abspath(sys.argv[1])
 HAS_IPV6 = has_ipv6()
 
