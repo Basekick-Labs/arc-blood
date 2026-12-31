@@ -112,7 +112,20 @@ Go deletes first and exports afterwards. Between the two, an external query of t
 
 **History.** A pass that removes files also ends the history: only the new snapshot stays. Older ones would name files that are gone, or bring back deleted rows. Passes that only add files keep the last `retain_snapshots`. So time travel reaches back to the last removal at most. As in Go.
 
-**Metadata.** Versions beyond `retain_snapshots` + 1, both the `NNNNN-<uuid>.metadata.json` and its copy `v<N>`, are deleted once their successor is older than `min_version_age`, but never the version of the row or the published one: commits that failed can leave higher numbers; `metadata-log` and the table's two properties about it (`write.metadata.delete-after-commit.enabled`, `write.metadata.previous-versions-max`) say the same. Manifests that no metadata file on the disk names are deleted after max(1 h, 2 × `reconcile_interval`). If any metadata file cannot be read, nothing is swept. Data files are never deleted here.
+**Small manifests.** Every commit adds a manifest, and a reader opens each. Four or more manifests of about the same size, the new one included, become one; sizes are four times apart, and count what the live files take in memory, up to 4 MiB. A manifest with more removed files than live ones is written again without them, whatever its size. The files keep their snapshot and sequence numbers, and new files have a manifest of their own, so a reader of appends sees each file once. **[diff]** Go merges what is below 64 KiB on the disk, and on a pass everything from 12 manifests on. The schema is in each manifest, so with about 700 columns nothing is below 64 KiB; and to write all again costs more with every file in the table. Large manifests are at most one for each 1 to 4 MiB, so 512 to 2,048 for the largest table that Arc writes, plus about three for each of the five sizes.
+
+**Old versions.** Of the copies `v<N>` the newest `retain_snapshots` + 1 stay, that of the row, and each one until the next copy is `min_version_age` old. Copies are counted, not numbers: commits that failed have numbers too, and no reader saw them. Of the files `NNNNN-<uuid>.metadata.json` stay that of the row, the one it had before, and those that the `metadata-log` of the current version names; another one goes when the next one that stays is `min_version_age` old, or after the time for leftovers when its number is above the row's. **[diff]** Go, through iceberg-go, removes those that leave the log, and never one that was in no log, such as those of failed commits. The hint is never removed. `retain_snapshots` = 0 keeps every version, as in Go.
+
+A reader without the catalog reads the hint, then that version. What it can count on is `min_version_age` after the next version, not more: the manifests of an old version are old too. One case has less: when a damaged copy lies between two versions, its time counts, and the older one can go as soon as the table is repaired. As in Go.
+
+**Leftovers.** Manifests and lists that no metadata file in the directory names are removed after max(1 h, 2 × `reconcile_interval`), when `orphan_sweep_enabled` is on. All metadata files are read for that. When one of them, or a list, is missing or cannot be read, nothing is swept and the log names it. After the reading, the catalog's row and the hint must be as before. Without a row, a hint and a `v<N>`, the metadata of a first commit that never ended goes after the same time. Data files are never removed here, nor anything in a subdirectory.
+
+- Only a table that is published at the row's version is cleaned, by one pass at a time, and not during a restore: files from a backup have old times and can arrive before those that name them.
+- A pass says when something that stayed can go, or when to try again after a failure. Until then, and while the row is the same, there is nothing to do, so a quiet table costs nothing.
+- A table that gets commits is swept once in the time for leftovers, not at each pass, because all of its metadata is read. With `retain_snapshots` = 0 that is every version there ever was.
+- A name in the metadata directory that is not UTF-8 stops the cleaning of that table, because it cannot be listed for certain; the log says so. A leftover with a time ahead of the clock stays until then.
+- A version that cannot be read blocks the sweep until enough commits have come after it. A `*.metadata.json` without a usable number is never removed, and one that cannot be read blocks it until someone removes it; the log names it at each pass.
+- Slice 4 sets the two properties of the table about the log (`write.metadata.delete-after-commit.enabled`, `write.metadata.previous-versions-max`) to what is done here, and keeps at least `retain_snapshots` + 1 versions in the log.
 
 ## 6. A commit, and a crash in it
 
@@ -142,7 +155,7 @@ The two lines about errors, at the end, are looked at first. Of the others the f
 | no row | a published version, or without one the newest whole `v<N>` | the row is made from it |
 | no row | no `v<N>`, only `NNNNN-<uuid>` files | leftovers of a first commit that never ended: a new table, and the sweep removes them |
 | no row | no metadata file, at most a hint or manifests | a new table |
-| no row | `v<N>` files, all of them read and none whole | a new table with a number above all of them. The old files stay; the log names them |
+| no row | `v<N>` files, all of them read and none whole | a new table with a number above all of them. The log names the old files. They stay until as many commits have come as for any old version |
 | any | a read fails for another reason than a missing file | an error; nothing is touched, and no other version is taken instead |
 | any | the row, or the version that would be chosen, has a table, list, manifest or metadata location outside this table's directory | an error; nothing is touched. Data files are never in it. A copied directory would otherwise change the original |
 

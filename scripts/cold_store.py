@@ -155,6 +155,11 @@ start({**cold, **fixed, 'ARC_DELETE_ENABLED': 'true', 'ARC_COMPACTION_ENABLED': 
 as_json = {'content-type': 'application/json'}
 assert ask('POST', '/api/v1/delete', json.dumps({'database': 'k', 'measurement': 'both', 'where': 'v = 5', 'confirm': True}), as_json)[0] == 503
 assert ask('DELETE', '/api/v1/databases/k?confirm=true')[0] == 409
+# Some rows of a local file, which is written again on the disk and not in a store.
+assert ask('POST', '/api/v1/write/line-protocol', 'split v=1i 1700000000000000000\nsplit v=2i 1700000001000000000\n', {'x-arc-database': 'k'})[0] == 204
+assert ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
+status, body = ask('POST', '/api/v1/delete', json.dumps({'database': 'k', 'measurement': 'split', 'where': 'v = 1', 'confirm': True}), as_json)[:2]
+assert status == 200 and json.loads(body)['rewritten_files'] == 1 and rows('SELECT v FROM k.split') == [[2]], (status, body)
 assert ask('POST', '/api/v1/compaction/trigger')[0] in (200, 202)
 for path in ('/metrics', '/api/v1/logs', '/health'): assert ask('GET', path)[0] == 200, path
 whole(); shown = len(heard)
