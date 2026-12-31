@@ -1,0 +1,355 @@
+namespace arc_sql
+
+/// Functions that read files, by name in any position. Arc's own rewriting adds `read_parquet` after
+/// this check; a caller never needs one. A DuckDB upgrade must review its new functions.
+const FILE_FUNCTIONS: [str; 39] = [
+    "read_parquet", "parquet_scan", "parquet_metadata", "parquet_schema", "parquet_file_metadata",
+    "parquet_kv_metadata", "parquet_bloom_probe", "parquet_full_metadata", "read_duckdb",
+    "sql_auto_complete", "read_csv", "read_csv_auto", "sniff_csv", "read_json", "read_json_auto",
+    "read_json_objects", "read_json_objects_auto", "read_ndjson", "read_ndjson_auto",
+    "read_ndjson_objects", "read_text", "read_blob", "read_xlsx", "glob", "delta_scan",
+    "iceberg_scan", "iceberg_metadata", "iceberg_snapshots", "arc_partition_agg", "arrow_scan",
+    "arrow_scan_dumb",
+    // Functions of extensions.
+    "load_aws_credentials", "st_drivers", "st_read", "st_read_meta", "st_readosm", "st_readshp",
+    "st_transform", "shapefile_meta",
+]
+const FILE_FUNCTION_PREFIX: str = "cache_httpfs_"
+
+/// Functions that take SQL as text.
+const DYNAMIC_FUNCTIONS: [str; 5] = ["query", "query_table", "json_execute_serialized_sql", "json_serialize_plan", "histogram_values"]
+
+/// Functions that change or show state that every user shares.
+const SHARED_STATE_FUNCTIONS: [str; 23] = [
+    "checkpoint", "force_checkpoint", "enable_logging", "disable_logging", "truncate_duckdb_logs",
+    "write_log", "nextval", "currval", "setseed", "duckdb_secrets", "which_secret",
+    "duckdb_settings", "duckdb_profiling_settings", "current_setting", "duckdb_variables",
+    "getvariable", "enable_profiling", "disable_profiling", "enable_peg_parser",
+    "disable_peg_parser", "duckdb_external_file_cache", "duckdb_temporary_files",
+    "duckdb_prepared_statements",
+]
+/// The same as views, which need no parentheses.
+const SHARED_STATE_VIEWS: [str; 5] = ["duckdb_logs", "duckdb_logs_parsed", "duckdb_log_contexts", "pg_settings", "pg_prepared_statements"]
+
+const FORBIDDEN_WORDS: [str; 11] = [
+    "attach", "detach", "copy", "pragma", "set", "reset", "load", "install", "call", "prepare", "execute",
+]
+
+fn is_listed(list: [str], word: str) -> bool {
+    for w in list { if w == word { return true } }
+    false
+}
+
+struct Word { lower: str, start: u64, end: u64 }
+
+fn words_of(s: str) -> Vec<Word> {
+    let words: Vec<Word> = []
+    let i: u64 = 0
+    while i < s.len {
+        let start = i
+        while is_ident(at(s, i)) { i += 1 }
+        if i > start { words.push(Word { lower: ascii_lower(s[start..i]), start, end: i }) } else { i += 1 }
+    }
+    words
+}
+
+/// The first byte from `i` that is not white space as a Go pattern reads it (no vertical tab).
+fn skip_spaces(s: str, i: u64) -> u64 {
+    let j = i
+    while at(s, j) is ' ' | '\t' | '\n' | '\r' | 12 { j += 1 }
+    j
+}
+
+fn is_call(s: str, w: Word) -> bool { at(s, skip_spaces(s, w.end)) == '(' }
+
+/// Whether word `k + 1` follows word `k` with only white space between them.
+fn adjacent(s: str, words: Vec<Word>, k: u64) -> bool {
+    k + 1 < words.len() && skip_spaces(s, words[k].end) == words[k + 1].start
+}
+
+/// Statements that write, change settings or load code, wherever their keywords stand.
+fn has_dangerous_words(s: str, words: Vec<Word>) -> bool {
+    // Where the last CREATE or DROP is, until a semicolon.
+    let secret_from: Option<u64> = .None
+    for k: u64 in 0..words.len() {
+        let word = words[k].lower
+        if is_listed(FORBIDDEN_WORDS, word) { return true }
+        if word == "secret" && secret_from is .Some(from) && !s[from..words[k].start].contains(";") { return true }
+        if word == "create" || word == "drop" { secret_from = .Some(words[k].end) }
+        if !adjacent(s, words, k) { continue }
+        let next = words[k + 1].lower
+        let pair = match word {
+            "drop" => next is "table" | "database" | "index" | "view",
+            "create" => next is "table" | "database" | "index",
+            "delete" => next == "from",
+            "truncate" | "alter" => next == "table",
+            "merge" => next == "into",
+            "export" | "import" => next == "database",
+            "insert" => next == "into" || (next == "or" && adjacent(s, words, k + 1) && adjacent(s, words, k + 2) && words[k + 3].lower == "into"),
+            "update" => adjacent(s, words, k + 1) && words[k + 2].lower == "set",
+            _ => false,
+        }
+        if pair { return true }
+    }
+    false
+}
+
+/// `U&"..."` and `U&'...'` are refused, as in Go.
+fn has_unicode_escape(s: str, words: Vec<Word>) -> bool {
+    for w in words {
+        if w.lower != "u" || at(s, w.end) != '&' { continue }
+        if placeholder_end(s, w.end + 1) is .Some(end) && is_digit(s.byte(end - 3)) { return true }
+    }
+    false
+}
+
+fn is_read_word(word: str) -> bool { word is "select" | "from" | "values" | "pivot" | "unpivot" | "show" | "describe" | "summarize" }
+
+/// The next token of lower-case SQL and where it ends: a word, one other byte, or "" at the end.
+fn token(s: str, from: u64) -> (str, u64) {
+    let i = from
+    while i < s.len && is_space(s.byte(i)) { i += 1 }
+    if i >= s.len { return ("", i) }
+    let start = i
+    while is_ident(at(s, i)) { i += 1 }
+    if i > start { return (s[start..i].clone(), i) }
+    let c = s.byte(i)
+    (if c == '(' { "(" } else if c == ')' { ")" } else if c == ',' { "," } else { "?" }, i + 1)
+}
+
+/// Whether the statement at `start` is one of the kinds that only read. An allowlist. It is a loop
+/// because a client chooses how deep WITH clauses are nested.
+fn is_read(s: str, start: u64) -> bool {
+    let from = start
+    let explained = false
+    loop {
+        let (word, i) = token(s, from)
+        while word == "(" {
+            let (next, j) = token(s, i)
+            word = next
+            i = j
+        }
+        if is_read_word(word) { return true }
+        if word == "with" {
+            let .Some(main) = after_with(s, i) else { return false }
+            from = main
+            explained = true
+            continue
+        }
+        if word != "explain" || explained { return false }
+        // EXPLAIN ANALYZE runs its statement.
+        let (next, j) = token(s, i)
+        if next == "analyze" || next == "analyse" {
+            i = j
+            let (after, k) = token(s, i)
+            next = after
+            j = k
+        }
+        if next == "(" {
+            let depth: u64 = 1
+            while depth > 0 {
+                let (inner, k) = token(s, j)
+                if inner == "" { return false }
+                if inner == "(" { depth += 1 } else if inner == ")" { depth -= 1 }
+                j = k
+            }
+            i = j
+        }
+        from = i
+        explained = true
+    }
+}
+
+/// Where the statement after a WITH clause starts: at the first word after a CTE body that does not
+/// belong to the clause. `.None` when that word cannot start one.
+fn after_with(s: str, from: u64) -> Option<u64> {
+    let i = from
+    let depth: u64 = 0
+    loop {
+        let (word, j) = token(s, i)
+        i = j
+        if word == "" { return .None }
+        if word == "(" { depth += 1 }
+        if word != ")" { continue }
+        if depth == 0 { return .None }
+        depth -= 1
+        if depth > 0 { continue }
+        let (next, _) = token(s, j)
+        if next is "," | "as" | "using" | "key" | "not" | "materialized" { continue }
+        return if next == "(" || is_read_word(next) { .Some(j) } else { .None }
+    }
+}
+
+/// Whether `name` is a database or measurement name that a query may use.
+fn is_table_name(name: str) -> bool {
+    try { gocompat.validate_identifier(std.bytes.of_str(name).view_of())?; true } catch { gocompat.InvalidName { .. } => false }
+}
+
+/// A SHOW statement that Arc answers itself.
+@derive(Eq, Show)
+pub enum ShowQuery { Databases, Tables { database: Option<str> } }
+
+/// Reads `SHOW DATABASES` and `SHOW TABLES|MEASUREMENTS [FROM db]`. The name may be in any quotes.
+pub fn show_query(sql: str) -> Option<ShowQuery> {
+    let m = mask(backticks_to_quotes(sql))
+    let s = unmask(strip_comments(m.sql), m.masks)
+    let i = skip_show_spaces(s, 0)
+    let (show, a) = show_word(s, i)
+    let (what, b) = show_word(s, skip_spaces(s, a))
+    if show != "show" || skip_spaces(s, a) == a { return .None }
+    if what == "databases" { return if show_ends(s, b) { .Some(.Databases) } else { .None } }
+    if what != "tables" && what != "measurements" { return .None }
+    if show_ends(s, b) { return .Some(.Tables { database: .None }) }
+    let c = skip_spaces(s, b)
+    let (keyword, d) = show_word(s, c)
+    let start = skip_spaces(s, d)
+    if c == b || keyword != "from" || start == d { return .None }
+    if is_any_quote(at(s, start)) { start += 1 }
+    let end = start
+    while is_ident(at(s, end)) || at(s, end) == '.' || at(s, end) == '-' { end += 1 }
+    if end == start { return .None }
+    let after = if is_any_quote(at(s, end)) { end + 1 } else { end }
+    if show_ends(s, after) { .Some(.Tables { database: .Some(s[start..end].clone()) }) } else { .None }
+}
+
+fn is_any_quote(c: u8) -> bool { c == QUOTE || c == DOUBLE || c == '`' }
+
+fn show_word(s: str, i: u64) -> (str, u64) {
+    let j = i
+    while is_ident(at(s, j)) { j += 1 }
+    (ascii_lower(s[i..j]), j)
+}
+
+/// Go trims the statement first, which also removes vertical tabs and Unicode spaces.
+fn skip_show_spaces(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len {
+        let n = go_space_len(s, i)
+        if n == 0 { break }
+        i += n
+    }
+    i
+}
+
+fn show_ends(s: str, from: u64) -> bool {
+    let i = skip_spaces(s, from)
+    if at(s, i) == ';' { i = skip_spaces(s, i + 1) }
+    skip_show_spaces(s, i) == s.len
+}
+
+fn backticks_to_quotes(sql: str) -> str {
+    if !sql.contains("`") { return sql.clone() }
+    let m = mask(sql)
+    unmask(m.sql.replace("`", "\""), m.masks)
+}
+
+/// Checks a statement from a client. Returns the text that every later step must use: the one
+/// DuckDB will parse. Fails with the message for the client.
+pub fn validate(sql: str, max_length: u64) -> std.Result<str, str> {
+    if sql.len > max_length { return .Err("SQL query exceeds maximum length ($max_length characters; query.max_sql_length)") }
+    let text = strip_unicode_spaces(sql)
+    if problem(text) is .Some(why) { return .Err(why) }
+    .Ok(text)
+}
+
+fn problem(sql: str) -> Option<str> {
+    if is_blank(sql) { return .Some("SQL query is required") }
+    if sql.contains("\0") { return .Some("SQL query must not contain a NUL byte") }
+    let m = mask(sql)
+    let code = strip_comments(m.sql)
+    if code.contains("`") && show_query(sql) is .None {
+        return .Some("backticks are not identifier quotes in DuckDB; quote identifiers with double quotes (\"name\")")
+    }
+    if has_caller_placeholder(m) {
+        return .Some("SQL must not contain the reserved sequences __STR_, __IDENT_ or __FROM_MASK_ outside a string literal or quoted identifier")
+    }
+    if has_nested_comment(m.sql) { return .Some("Nested block comments are not allowed") }
+    if has_unicode_space(code) {
+        return .Some("Unicode space characters (such as a no-break space) are only allowed inside string literals and comments here; replace them with ASCII spaces")
+    }
+    // After the comments are gone and before spaces are folded: both orders matter.
+    let tables = isolate(fold_spaces(mask_from_keywords(code).sql))
+    code = fold_spaces(code)
+    let end = code.len
+    while end > 0 && code.byte(end - 1) is ' ' | '\t' | '\n' | '\r' | ';' { end -= 1 }
+    if code[0..end].contains(";") { return .Some("Multiple SQL statements are not allowed") }
+    let words = words_of(code)
+    if has_dangerous_words(code, words) { return .Some("Dangerous SQL operation not allowed") }
+    if has_unicode_escape(code, words) { return .Some("Unicode-escaped identifiers and strings (U&\"...\") are not allowed") }
+    if !is_read(ascii_lower(code), 0) {
+        return .Some("Only read statements are allowed (SELECT, WITH, FROM, VALUES, PIVOT, UNPIVOT, SHOW, DESCRIBE, SUMMARIZE, EXPLAIN)")
+    }
+    let names = identifier_names(m.masks)
+    if forbidden_function(m, names) is .Some(why) { return .Some(why) }
+    if macro_as_table(code, names) { return .Some("Table function not allowed in user SQL: histogram()") }
+    let positions = table_positions(tables)
+    // A table is named by a word or a quoted identifier, never by a string.
+    for p in positions {
+        if p.token.starts_with("__STR_") {
+            return .Some("String literal not allowed in table position (replacement scans are disabled); reference a table by name")
+        }
+    }
+    for p in positions {
+        if !p.token.starts_with("__IDENT_") { continue }
+        let name = names.get(p.token) ?? p.token
+        // DuckDB refuses an empty name itself, and the client gets its message.
+        if name.is_empty() { continue }
+        if !is_table_name(name) {
+            return .Some("Quoted identifier in table position is not a valid database or measurement name (replacement scans are disabled): $name")
+        }
+    }
+    .None
+}
+
+/// Looks for refused functions in code where quoted names stand without quotes: a quoted name
+/// counts like the bare one.
+fn forbidden_function(m: Masked, names: Map<str, str>) -> Option<str> {
+    let bare: Vec<Mask> = []
+    for mask in m.masks {
+        if !mask.identifier { continue }
+        let name = names.get(mask.placeholder) ?? ""
+        let plain = !name.is_empty() && !is_digit(name.byte(0))
+        for i: u64 in 0..name.len { if !is_ident(name.byte(i)) { plain = false } }
+        if plain { bare.push(Mask { placeholder: mask.placeholder.clone(), original: name.clone(), identifier: true }) }
+    }
+    let s = fold_spaces(strip_comments(unmask(m.sql, bare)))
+    let words = words_of(s)
+    for w in words {
+        if is_call(s, w) && (is_listed(FILE_FUNCTIONS, w.lower) || w.lower.starts_with(FILE_FUNCTION_PREFIX)) {
+            return .Some("File I/O function not allowed in user SQL: ${s[w.start..w.end]}()")
+        }
+    }
+    for w in words {
+        if is_call(s, w) && is_listed(DYNAMIC_FUNCTIONS, w.lower) {
+            return .Some("Dynamic SQL function not allowed in user SQL: ${s[w.start..w.end]}()")
+        }
+    }
+    for w in words {
+        if (is_call(s, w) && is_listed(SHARED_STATE_FUNCTIONS, w.lower)) || is_listed(SHARED_STATE_VIEWS, w.lower) {
+            return .Some("Function not allowed in user SQL: ${s[w.start..w.end]}")
+        }
+    }
+    .None
+}
+
+/// `histogram(...)` is refused only where a table belongs: elsewhere it is the aggregate.
+fn macro_as_table(code: str, names: Map<str, str>) -> bool {
+    let s = isolate(code)
+    // LATERAL only introduces a table reference.
+    let out = ""
+    let from: u64 = 0
+    for w in words_of(s) {
+        if w.lower != "lateral" { continue }
+        out.push(s[from..w.start])
+        out.push(" ")
+        from = w.end
+    }
+    out.push(s[from..])
+    for p in table_positions(out) {
+        let name = names.get(p.token) ?? p.token
+        let i = p.end
+        while i < out.len && is_space(out.byte(i)) { i += 1 }
+        if ascii_lower(name) == "histogram" && at(out, i) == '(' { return true }
+    }
+    false
+}

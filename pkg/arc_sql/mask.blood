@@ -1,0 +1,415 @@
+namespace arc_sql
+
+/// A placeholder in masked SQL and the text it stands for. A single-quoted, `E'...'` or `$tag$`
+/// string becomes `__STR_<n>__`. A double-quoted identifier becomes `__IDENT_<n>__`, the same one
+/// each time it occurs.
+pub struct Mask {
+    pub placeholder: str
+    pub original: str
+    pub identifier: bool = false
+    /// How often `mask` wrote the placeholder.
+    pub uses: u64 = 1
+}
+
+pub struct Masked { pub sql: str, pub masks: Vec<Mask> }
+
+const QUOTE: u8 = '\''
+const DOUBLE: u8 = '"'
+const DOLLAR: u8 = '$'
+const LF: u8 = '\n'
+const CR: u8 = '\r'
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+/// A byte of an ASCII identifier.
+fn is_ident(c: u8) -> bool { is_alpha(c) || is_digit(c) }
+/// DuckDB takes every byte of a multi-byte character as part of a name.
+fn is_word(c: u8) -> bool { is_ident(c) || c >= 0x80 }
+fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// The byte at `i`, or 0 past the end. `validate` refuses SQL that holds a NUL itself.
+fn at(s: str, i: u64) -> u8 { if i < s.len { s.byte(i) } else { 0 } }
+
+fn is_pair(s: str, i: u64, a: u8, b: u8) -> bool { i + 1 < s.len && s.byte(i) == a && s.byte(i + 1) == b }
+
+/// Where the line comment at `i` ends: at LF or CR, as in DuckDB, or at the end.
+fn line_comment_end(s: str, i: u64) -> u64 {
+    let j = i
+    while j < s.len && s.byte(j) != LF && s.byte(j) != CR { j += 1 }
+    j
+}
+
+/// Past the first `*/` of the block comment at `i`. DuckDB nests them; `validate` refuses nesting.
+fn block_comment_end(s: str, i: u64) -> u64 {
+    let j = i + 2
+    while j + 1 < s.len && !is_pair(s, j, '*', '/') { j += 1 }
+    if j + 1 < s.len { j + 2 } else { s.len }
+}
+
+/// Past the closing `quote`, where a doubled one is the only escape. An open one takes the rest.
+fn quoted_end(s: str, start: u64, quote: u8) -> u64 {
+    let i = start
+    while i < s.len {
+        if s.byte(i) == quote {
+            if at(s, i + 1) != quote { return i + 1 }
+            i += 1
+        }
+        i += 1
+    }
+    s.len
+}
+
+/// Past the closing quote of an `E'...'` string, which honours backslashes and goes on after a
+/// quote, white space with a line break, and another quote.
+fn escape_string_end(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len {
+        let c = s.byte(i)
+        if c == '\\' {
+            i += 2
+        } else if c == QUOTE {
+            if at(s, i + 1) == QUOTE {
+                i += 2
+            } else {
+                let .Some(reopen) = quote_continuation(s, i + 1) else { return i + 1 }
+                i = reopen + 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    s.len
+}
+
+/// A run of `$` before `end`. It is kept while the text is read, so that a long run is walked once.
+@derive(Copy)
+struct DollarRun { start: u64, end: u64 }
+
+/// Whether the byte at `i` continues a name that ends before it. DuckDB allows `$` inside a name,
+/// so a run of them is walked back.
+fn continues_name(s: str, i: u64, mut run: DollarRun) -> bool {
+    let j = i
+    while j > 0 && s.byte(j - 1) == DOLLAR {
+        if j == run.end {
+            j = run.start
+            break
+        }
+        j -= 1
+    }
+    run = DollarRun { start: j, end: i }
+    j > 0 && is_word(s.byte(j - 1))
+}
+
+/// Past the `$tag$...$tag$` string at `i`, or `.None` when none starts there. An open one takes
+/// the rest.
+fn dollar_string_end(s: str, i: u64) -> Option<u64> {
+    let k = i + 1
+    while k < s.len && s.byte(k) != DOLLAR {
+        let c = s.byte(k)
+        if !(is_alpha(c) || c >= 0x80) && !(is_digit(c) && k > i + 1) { return .None }
+        k += 1
+    }
+    if k >= s.len { return .None }
+    let closing: view str = s[i..k + 1]
+    let j = k + 1
+    while j + closing.len <= s.len {
+        if starts_at(s, j, closing) { return .Some(j + closing.len) }
+        j += 1
+    }
+    .Some(s.len)
+}
+
+fn starts_at(s: str, i: u64, what: view str) -> bool {
+    if i + what.len > s.len { return false }
+    for k: u64 in 0..what.len { if s.byte(i + k) != what.byte(k) { return false } }
+    true
+}
+
+/// Replaces every string and quoted identifier, so that text inside one is never read as SQL.
+/// Comments stay as they are.
+pub fn mask(sql: str) -> Masked {
+    let masks: Vec<Mask> = []
+    // Ordered, because a client chooses the names and an unseeded hash map could be made slow.
+    let names: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let run = DollarRun { start: 0, end: 0 }
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < sql.len {
+        let c = sql.byte(i)
+        let end: Option<u64> = if is_pair(sql, i, '-', '-') {
+            i = line_comment_end(sql, i)
+            continue
+        } else if is_pair(sql, i, '/', '*') {
+            i = block_comment_end(sql, i)
+            continue
+        } else if c == DOLLAR {
+            if continues_name(sql, i, mut run) { .None } else { dollar_string_end(sql, i) }
+        } else if (c == 'e' || c == 'E') && at(sql, i + 1) == QUOTE && !continues_name(sql, i, mut run) {
+            .Some(escape_string_end(sql, i + 2))
+        } else if c == QUOTE || c == DOUBLE {
+            .Some(quoted_end(sql, i + 1, c))
+        } else {
+            .None
+        }
+        let .Some(stop) = end else {
+            i += 1
+            continue
+        }
+        out.push(sql[from..i])
+        let original = sql[i..stop].clone()
+        if c == DOUBLE {
+            if names.get_cloned(original) is .Some(k) {
+                masks[k].uses += 1
+                out.push(masks[k].placeholder)
+            } else {
+                let placeholder = "__IDENT_${masks.len()}__"
+                out.push(placeholder)
+                names.insert(original.clone(), masks.len())
+                masks.push(Mask { placeholder, original, identifier: true })
+            }
+        } else {
+            let placeholder = "__STR_${masks.len()}__"
+            out.push(placeholder)
+            masks.push(Mask { placeholder, original })
+        }
+        i = stop
+        from = stop
+    }
+    out.push(sql[from..])
+    Masked { sql: out, masks }
+}
+
+/// Past the `__STR_<n>__` or `__IDENT_<n>__` at `i`, or `.None`.
+fn placeholder_end(s: str, i: u64) -> Option<u64> {
+    let d = if starts_at(s, i, "__STR_") { i + 6 } else if starts_at(s, i, "__IDENT_") { i + 8 } else { return .None }
+    while is_digit(at(s, d)) { d += 1 }
+    if is_pair(s, d, '_', '_') { .Some(d + 2) } else { .None }
+}
+
+/// Puts the original text back, in one pass: a string at the first occurrence of its placeholder,
+/// an identifier at each. Restored text is not read again.
+pub fn unmask(sql: str, masks: Vec<Mask>) -> str {
+    if masks.is_empty() { return sql.clone() }
+    let index: Map<str, u64> = Map.new()
+    for k: u64 in 0..masks.len() { index.insert(masks[k].placeholder.clone(), k) }
+    let restored: Vec<bool> = Vec.filled(masks.len(), false)
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < sql.len {
+        if placeholder_end(sql, i) is .Some(end) && (try index.get(sql[i..end])) is .Ok(k) && (masks[k].identifier || !restored[k]) {
+            restored[k] = true
+            out.push(sql[from..i])
+            out.push(masks[k].original)
+            i = end
+            from = end
+        } else {
+            i += 1
+        }
+    }
+    out.push(sql[from..])
+    out
+}
+
+/// The name that each identifier placeholder stands for, without its quotes.
+pub fn identifier_names(masks: Vec<Mask>) -> Map<str, str> {
+    let names: Map<str, str> = Map.new()
+    for m in masks {
+        if !m.identifier { continue }
+        let raw = m.original
+        let closed = raw.len >= 2 && raw.byte(raw.len - 1) == DOUBLE
+        let name = if closed { raw[1..raw.len - 1].clone() } else { raw.clone() }
+        names.insert(m.placeholder.clone(), name.replace("\"\"", "\""))
+    }
+    names
+}
+
+pub fn has_reserved_placeholder(s: str) -> bool { s.contains("__STR_") || s.contains("__IDENT_") || s.contains("__FROM_MASK_") }
+
+/// Whether masked SQL holds placeholder text that `mask` did not write. `unmask` would restore the
+/// caller's copy too, after the checks.
+fn has_caller_placeholder(m: Masked) -> bool {
+    if m.sql.contains("__FROM_MASK_") { return true }
+    let index: Map<str, u64> = Map.new()
+    for k: u64 in 0..m.masks.len() { index.insert(m.masks[k].placeholder.clone(), k) }
+    let found: Vec<u64> = Vec.filled(m.masks.len(), 0)
+    for i: u64 in 0..m.sql.len {
+        if !starts_at(m.sql, i, "__STR_") && !starts_at(m.sql, i, "__IDENT_") { continue }
+        let .Some(end) = placeholder_end(m.sql, i) else { return true }
+        let .Ok(k) = (try index.get(m.sql[i..end])) else { return true }
+        found[k] += 1
+        if found[k] > m.masks[k].uses { return true }
+    }
+    false
+}
+
+/// Removes comments from masked SQL. A line comment keeps its line break and a block comment
+/// becomes a space.
+pub fn strip_comments(sql: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < sql.len {
+        if is_pair(sql, i, '-', '-') {
+            out.push(sql[from..i])
+            i = line_comment_end(sql, i)
+            from = i
+        } else if is_pair(sql, i, '/', '*') {
+            out.push(sql[from..i])
+            out.push(" ")
+            i = block_comment_end(sql, i)
+            // Go drops a single byte that is left after the comment.
+            if i + 1 >= sql.len { i = sql.len }
+            from = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(sql[from..])
+    out
+}
+
+/// Whether a block comment of masked SQL holds another opener.
+fn has_nested_comment(sql: str) -> bool {
+    let i: u64 = 0
+    while i + 1 < sql.len {
+        if is_pair(sql, i, '-', '-') {
+            i = line_comment_end(sql, i)
+        } else if is_pair(sql, i, '/', '*') {
+            let k = i + 2
+            // `/*/*/` holds a second opener that shares the first one's star.
+            while k + 1 < sql.len && !is_pair(sql, k, '*', '/') {
+                if is_pair(sql, k, '/', '*') { return true }
+                k += 1
+            }
+            i = if k + 1 < sql.len { k + 2 } else { sql.len }
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+/// Where an escape string that closed before `i` opens again: after white space and line comments
+/// that hold a line break.
+fn quote_continuation(s: str, start: u64) -> Option<u64> {
+    let i = start
+    let newline = false
+    while i < s.len {
+        let c = s.byte(i)
+        if c == LF || c == CR {
+            newline = true
+            i += 1
+        } else if c == ' ' || c == '\t' || c == 12 {
+            i += 1
+        } else if is_pair(s, i, '-', '-') {
+            i = line_comment_end(s, i)
+        } else {
+            return if c == QUOTE && newline { .Some(i) } else { .None }
+        }
+    }
+    .None
+}
+
+/// Replaces each FROM that does not introduce a table: one in the arguments of EXTRACT, SUBSTRING,
+/// TRIM or OVERLAY, and that of `IS [NOT] DISTINCT FROM`. Literals must be masked already. Run it
+/// before `fold_spaces`: DuckDB reads some of those characters as part of a name.
+pub fn mask_from_keywords(sql: str) -> Masked {
+    let masks: Vec<Mask> = []
+    let out = ""
+    let from: u64 = 0
+    // The parenthesis depths at which the arguments of a function above are open.
+    let frames: Vec<i64> = []
+    let depth: i64 = 0
+    // The last four tokens, newest last: words in lower case, or one other byte.
+    let last: Vec<str> = ["", "", "", ""]
+    let i: u64 = 0
+    while i < sql.len {
+        let c = sql.byte(i)
+        if c == ' ' || c == '\t' || c == LF || c == CR || c == 12 {
+            i += 1
+            continue
+        }
+        if is_pair(sql, i, '-', '-') {
+            i = line_comment_end(sql, i)
+            continue
+        }
+        if is_pair(sql, i, '/', '*') {
+            i = block_comment_end(sql, i)
+            continue
+        }
+        let start = i
+        i += 1
+        let token = if is_word(c) {
+            while is_word(at(sql, i)) { i += 1 }
+            ascii_lower(sql[start..i])
+        } else if c == '(' {
+            if last[3] == "extract" || last[3] == "substring" || last[3] == "trim" || last[3] == "overlay" { frames.push(depth + 1) }
+            depth += 1
+            "("
+        } else if c == ')' {
+            depth -= 1
+            if !frames.is_empty() && frames[frames.len() - 1] > depth { let _ = frames.pop() ?? 0 }
+            ")"
+        } else if c == '.' {
+            "."
+        } else {
+            "?"
+        }
+        if token == "from" {
+            let in_arguments = !frames.is_empty() && frames[frames.len() - 1] == depth
+            let distinct = last[3] == "distinct"
+                && ((last[2] == "is" && last[1] != ".") || (last[2] == "not" && last[1] == "is" && last[0] != "."))
+            if in_arguments || distinct {
+                let placeholder = "__FROM_MASK_${masks.len()}__"
+                out.push(sql[from..start])
+                out.push(placeholder)
+                masks.push(Mask { placeholder, original: sql[start..i].clone() })
+                from = i
+            }
+        }
+        last = [last[1].clone(), last[2].clone(), last[3].clone(), token]
+    }
+    out.push(sql[from..])
+    Masked { sql: out, masks }
+}
+
+/// Puts back each FROM that `mask_from_keywords` replaced.
+pub fn unmask_from_keywords(sql: str, masks: Vec<Mask>) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < sql.len {
+        if !starts_at(sql, i, "__FROM_MASK_") {
+            i += 1
+            continue
+        }
+        // The number is the index in `masks`.
+        let end = i + 12
+        let k: u64 = 0
+        while is_digit(at(sql, end)) && k < masks.len() {
+            k = k * 10 + (sql.byte(end) - '0').to_u64()
+            end += 1
+        }
+        if k < masks.len() && starts_at(sql, i, masks[k].placeholder) {
+            out.push(sql[from..i])
+            out.push(masks[k].original)
+            i += masks[k].placeholder.len
+            from = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(sql[from..])
+    out
+}
+
+fn ascii_lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for i: u64 in 0..s.len {
+        let c = s.byte(i)
+        out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    std.text.from_utf8_lossy(out)
+}
