@@ -95,7 +95,7 @@ Below `<local_path>/<id>/`, directories 0700 and files 0600 [run]:
 
 **When rows could be stored twice.** This is decided for each measurement and UTC day, because compaction never crosses a day. A day is a risk if files would be added to it, and it has a live file that is not among those left after settling (below) and is not certainly new. Certainly new is only a file with exactly the name that ingest gives, with a time later than the start of the backup. A compacted file is never certainly new, nor is one with a rewrite suffix, although `ingest_file_time` gives a time for it. A file is also a risk if it would be added and has a row outside the hour of its directory, by the time range in its Parquet footer: Go's re-home job moves such rows into new files with ordinary names, maybe on another day. The refusal names the measurements and days, and says what `append` and `replace` would do.
 
-No check of names can see two cases, so the answer mentions them: `merge` brings back rows that were deleted since the backup, and rows that a client sent again are there twice.
+No check of names can see two cases, so the log mentions them when a `merge` starts: `merge` brings back rows that were deleted since the backup, and rows that a client sent again are there twice.
 
 **Always refused**, before anything changes:
 
@@ -142,7 +142,7 @@ Slice 4 tests every row of this table, and an undo after a kill at every step. `
 
 **Schema anchors.** Only measurements that get or lose files are touched. With `replace`, or if the measurement had no files, it gets the backup's anchor. If the backup has none, the live one is deleted. With `merge` and `append`, the live anchor and the backup's are merged as ingest merges them, and the result is never `complete`, also if only one of them exists. A measurement without files loses its anchor.
 
-**Answer.** Progress and log state the number of files and rows added and removed. If the WAL directory has `*.failed` files, they say that these may hold rows from before the restore; nothing replays those by itself.
+**Answer.** The answers and the progress have exactly Go's fields, and count as Go does: `processed_files` includes files that are there already. The log states the number of files and rows added and removed. If the WAL directory has `*.failed` files, it says that these may hold rows from before the restore; nothing replays those by itself.
 
 ## 6. Restoring `arc.db` and the configuration
 
@@ -160,7 +160,7 @@ Sidecars are the `-wal`, `-shm` and `-journal` files.
 
 If the staged file fails a check, the server does not start, and `arc.db` is unchanged. The error says that removing `arc.db.pending-restore` keeps the current database. A damaged current database does not stop the restore that repairs it.
 
-**A restored `arc.db` brings back the state of that time.** Revoked tokens work again, and newer ones are gone. Continuous queries continue from their old position and can write windows again that are already there. The answer says both. `restore_metadata: false` leaves `arc.db` alone. `license_clock.json` is never restored.
+**A restored `arc.db` brings back the state of that time.** Revoked tokens work again, and newer ones are gone. Continuous queries continue from their old position and can write windows again that are already there. The log says both, when the restore is accepted and when it is applied. `restore_metadata: false` leaves `arc.db` alone. `license_clock.json` is never restored.
 
 **`restore_config`** does nothing if the backup has no configuration file, as in Go [run]. Otherwise it is refused before anything changes if:
 
@@ -175,9 +175,9 @@ The current file is kept as `arc.toml.before-restore-<id>`, created with mode 06
 - Paths are built only from the keys found by listing `<id>/data/`, each checked by the storage's key rules. The `path` in `manifest-files.json` is only compared with them. `..`, absolute paths, symbolic links, names that differ only in case on a disk that ignores case, and keys that are too long are refused.
 - Only database data and `_schema/` are restored, and `_compaction_state/` is read. Any other key that starts with `_` or `.` is refused.
 - The destination must not be inside the storage directory, or the reverse.
-- Numbers from a manifest are checked before any arithmetic. `manifest-files.json` can have hundreds of megabytes and is read as a stream, with a limit for each entry. Older backups of Go do not have it; then only sizes from the listing are known, and the answer says that no checksum was compared.
+- Numbers from a manifest are checked before any arithmetic. `manifest-files.json` can have hundreds of megabytes and is read as a stream, with a limit for each entry. Older backups of Go do not have it; then only sizes from the listing are known, and the log says that no checksum was compared.
 - A stop of the server ends a backup at the next file, and it then counts as failed. A restore stops before step 6 or completes.
-- `_backup_links/`, `_restore_staging/`, `_restore_state/` and `_restore_old/` begin with `_`, which Go Arc and this port do not treat as databases.
+- `_backup_links/`, `_restore_staging/`, `_restore_state/` and `_restore_old/` begin with `_`, which Go Arc and this port do not treat as databases. Each of them is removed when it is empty.
 
 ## 8. Differences from Go
 
@@ -191,6 +191,8 @@ The current file is kept as `arc.toml.before-restore-<id>`, created with mode 06
 | Restore that could store rows twice | adds the files | refused unless `append` is given |
 | `replace` on a single server | 400 | available |
 | `append` | 400 | available |
+| Text of the 400 for another `mode` | names `merge`, and `replace` for cluster nodes only | names the three modes |
+| Delete of a backup | leaves its empty directories [run] | removes them |
 | Compaction manifests of a backup | restored | settled during the restore |
 | Staged `arc.db` that is damaged | set aside, the old one is used | the server does not start |
 | `arc.db` check | `quick_check` | `integrity_check` |
@@ -207,4 +209,4 @@ Not ported yet: named targets, object stores as source or destination, the cold 
 5. `arc.db` and the configuration.
 6. Named targets and object stores.
 
-The conformance cases come before slice 2. Three of them cross over: Go restores a backup of this port, this port restores one of Go, and each applies an `arc.db` that the other has staged.
+The conformance cases come before slice 2. Two of them cross over, in both directions: `other-engine` restores a backup that the other server made, and `staged-by-the-other` applies an `arc.db` that the other has staged.

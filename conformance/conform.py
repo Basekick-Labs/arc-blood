@@ -38,10 +38,12 @@ _FRAC = r"\.\d{0,8}[1-9]"                         # Go drops trailing zeros
 class Clock:
     """What "now" means for a comparison. refs: a time must be near one of them.
     since: earlier times are stored data, which is compared exactly, not masked.
-    sizes: the Parquet files' sizes, for answers that report them."""
+    sizes: the Parquet files' sizes, for answers that report them. backups: those
+    of backups. instance: the id of this server in its backups."""
 
-    def __init__(self, refs=None, since=None, sizes=(), stored=(), backups=()):
+    def __init__(self, refs=None, since=None, sizes=(), stored=(), backups=(), instance=None):
         self.refs, self.since, self.sizes, self.stored, self.backups = refs, since, sizes, stored, backups
+        self.instance = instance
 
     def near(self, t):
         if self.since is not None and t < self.since:
@@ -95,6 +97,9 @@ def _rx(pattern):
     return lambda v, *_: isinstance(v, str) and bool(rx.fullmatch(v))
 
 
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+
 KINDS = {
     "now_s": _clock(_RFC + "Z"),                    # RFC 3339 in UTC, whole seconds
     "now_frac": _clock(_RFC + _FRAC + "Z"),         # ... with a fraction
@@ -119,7 +124,7 @@ KINDS = {
     "data_file": lambda v, raw, _, clock: bool(re.fullmatch(r"\w+_<flush>(_rewrite_<nanos>)?\.parquet", mask_stamp(v, clock))),
     "file_mb": lambda v, raw, _, clock: bool(_NUM.fullmatch(raw)) and float(raw) * 1048576 in clock.sizes,
     "backup_bytes": lambda v, raw, _, clock: raw.isdigit() and v > 0 and v in clock.backups,
-    "uuid": _rx(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"),
+    "this_server": lambda v, raw, _, clock: bool(_UUID.fullmatch(str(v))) and v == clock.instance,
     "token": _rx(r"[A-Za-z0-9_\-]{43}="),           # 32 random bytes, base64url
     "cq_id": _rx(r"cq-exec-[0-9a-f]{8}"),
     "token_prefix": _rx(r"[0-9a-f]{16}"),
@@ -136,7 +141,7 @@ DEFAULT_RULES = {
     "last_execution_time": "now_any", "execution_time": "now_any", "execution_duration_ms": "ms",
     "execution_id": "cq_id", "executed_at": "now_s", "execution_time_seconds": "seconds", "execution_duration_seconds": "seconds",
     "boot_id": "boot_id", "started_at": "now_any", "completed_at": "now_any", "finished_at": "now_s", "duration_seconds": "seconds",
-    "token": "token", "new_token": "token", "owner_instance_id": "uuid",
+    "token": "token", "new_token": "token", "owner_instance_id": "this_server",
     "total_size_bytes": "backup_bytes", "size_bytes": "backup_bytes", "total_bytes": "backup_bytes", "processed_bytes": "backup_bytes",
 }
 TRAILER_RULES = {"arc-execution-time-ms": "ms"}
@@ -533,7 +538,9 @@ PORT_LOCKS = (".compaction-jobs.lock", ".compaction-jobs-held.lock")
 
 # What Go Arc leaves in its working directory outside data/arc. Each unit's spec
 # covers its own; the harness only refuses anything else.
-EXPECTED = re.compile(r"server\.log|\.tmp(/.*)?|data(/(arc|compaction|backups)(/.*)?|/arc\.db(-wal|-shm|\.before-restore|\.pending-restore|\.cold-metadata-unverified)?|/\.arc-backup-instance-id)?|arc\.toml(\.before-restore-[\w-]+)?")
+EXPECTED = re.compile(r"server\.log|\.tmp(/.*)?|data(/(arc|compaction|backups)(/.*)?|/arc\.db(-wal|-shm)?|/\.arc-backup-instance-id)?")
+# Only in a case with `backups`: what a restore leaves.
+RESTORED = re.compile(r"data/arc\.db\.(before-restore|pending-restore|cold-metadata-unverified)|arc\.toml(\.before-restore-[\w-]+)?")
 
 
 WAL_FILE = re.compile(r"arc-(\d{8}_\d{6})\.\d{9}\.wal")
@@ -555,11 +562,11 @@ def wal_files(rig, clock):
         [name(f), f"{f.stat().st_mode & 0o7777:o}", size(f)] for f in root.iterdir())
 
 
-def rig_problems(rig, wal=False, bucket=False, killed=False):
+def rig_problems(rig, wal=False, bucket=False, killed=False, backups=False):
     out = []
     for p in sorted(Path(rig).rglob("*")):
         name = str(p.relative_to(rig))
-        if not EXPECTED.fullmatch(name) and not (wal and re.fullmatch(r"data/wal(/.*)?", name)) and not (bucket and re.fullmatch(r"\.duckdb(/.*)?", name)):
+        if not EXPECTED.fullmatch(name) and not (backups and RESTORED.fullmatch(name)) and not (wal and re.fullmatch(r"data/wal(/.*)?", name)) and not (bucket and re.fullmatch(r"\.duckdb(/.*)?", name)):
             out.append(f"unexpected file or directory {name}")
         # Go Arc keeps copies of the schema anchors in arc-uploads/schema.
         if re.match(r"\.tmp/(?!arc-uploads/schema/)", name) and p.is_file() and not killed:
@@ -616,27 +623,73 @@ def backup_sizes(rig):
     return sizes
 
 
-def snapshot_backups(rig, cli, clock, tables):
-    """The backup directory. The sizes and hashes in a file list are those of the files beside it, or they stay."""
-    real, clock.backups = [], backup_sizes(rig)
-    out = snapshot(Path(rig) / "data/backups", cli, clock, real)
-    for e, p in real:
-        if p.name == "manifest-files.json":
-            text = p.read_text()
-            for f in json.loads(text)["files"]:
-                copy = p.parent / "data" / f["path"]
-                if copy.is_file() and copy.stat().st_size == f["size_bytes"] and hashlib.sha256(copy.read_bytes()).hexdigest() == f["sha256"]:
-                    text = text.replace(f'"sha256":"{f["sha256"]}","size_bytes":{f["size_bytes"]}', '"sha256":"<sha256>","size_bytes":"<size>"')
-            e["text"] = mask_stamp(normalise_json(text, {}, clock), clock)
-        elif p.name == "arc.db":
-            del e["text"]
-            with tempfile.TemporaryDirectory() as tmp:      # reading it must leave nothing beside it
-                copy = shutil.copy(p, tmp)
-                with contextlib.closing(sqlite3.connect(copy)) as db:
-                    e["integrity"] = db.execute("PRAGMA integrity_check").fetchone()[0]
-                e["tables"] = database(copy, tables, clock)
+def instance(rig):
+    """The id that a server gives the backups it makes."""
+    path = Path(rig) / "data/.arc-backup-instance-id"
+    return path.read_text().strip() if path.is_file() else None
+
+
+def sqlite_copy(path, tmp):
+    """Reading a database can write beside it, so this reads a copy."""
+    where = tempfile.mkdtemp(dir=tmp)
+    for f in [path, *(Path(f"{path}{x}") for x in ("-wal", "-shm"))]:
+        if f.exists():
+            shutil.copy(f, where)
+    return Path(where) / path.name
+
+
+def outline(path):
+    """What every table, index, trigger and view is made of, and how many rows each table has."""
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        parts = {f"{t} {n}": sql for t, n, sql in db.execute("SELECT type, name, sql FROM sqlite_master")}
+        rows = {f"rows of {n[6:]}": db.execute(f'SELECT count(*) FROM "{n[6:]}"').fetchone()[0] for n in parts if n.startswith("table ")}
+        return parts | rows | {"user_version": db.execute("PRAGMA user_version").fetchone()[0]}
+
+
+def snapshot_backups(rig, cli, clock, tables, own):
+    """The backup directory, and what a restore leaves beside arc.db and the configuration.
+
+    The sizes and hashes in a file list are those of the files beside it, or they stay. own: every
+    backup is from this engine, so its arc.db must have all that the live one has."""
+    data = Path(rig) / "data"
+    real, clock.backups, clock.instance = [], backup_sizes(rig), instance(rig)
+    out = snapshot(data / "backups", cli, clock, real)
+    with tempfile.TemporaryDirectory() as tmp:
+        live = outline(sqlite_copy(data / "arc.db", tmp))
+
+        def describe(e, path, compare):
+            e.pop("text", None)
+            copy = sqlite_copy(path, tmp)
+            with contextlib.closing(sqlite3.connect(copy)) as db:
+                e["integrity"] = db.execute("PRAGMA integrity_check").fetchone()[0]
+            e["tables"] = database(copy, tables, clock)
+            if compare:
+                mine, skip = outline(copy), {f"rows of {t}" for t in (*tables, "sqlite_sequence")}
+                e["unlike the live one"] = sorted(k for k in live.keys() | mine.keys() if live.get(k) != mine.get(k) and k not in skip)
+        for e, p in real:
+            if p.name == "manifest-files.json":
+                text = p.read_text()
+                for f in json.loads(text)["files"]:
+                    copy = p.parent / "data" / f["path"]
+                    if copy.is_file() and copy.stat().st_size == f["size_bytes"] and hashlib.sha256(copy.read_bytes()).hexdigest() == f["sha256"]:
+                        text = text.replace(f'"sha256":"{f["sha256"]}","size_bytes":{f["size_bytes"]}', '"sha256":"<sha256>","size_bytes":"<size>"')
+                e["text"] = mask_stamp(normalise_json(text, {}, clock), clock)
+            elif p.name in ("manifest.json", "index.json") and BACKUP_ID.fullmatch(p.parent.name):
+                with contextlib.suppress(ValueError):   # not JSON: the text is compared
+                    e["id of its directory"] = json.loads(p.read_text()).get("backup_id") == p.parent.name
+            elif p.name == "arc.db":
+                describe(e, p, own)
+        for p in data.glob("arc.db.*"):
+            e = {"path": f"../{p.name}", "mode": f"{p.stat().st_mode & 0o777:o}"}
+            if not p.name.endswith("-unverified"):
+                describe(e, p, False)
+            out.append(e)
     for p in Path(rig).glob("arc.toml*"):            # restoring one keeps a copy of the other
         out.append({"path": f"../../{p.name}", "mode": f"{p.stat().st_mode & 0o777:o}", "text": p.read_text()})
+    if clock.instance:
+        out.append({"path": "../.arc-backup-instance-id", "mode": f"{(data / '.arc-backup-instance-id').stat().st_mode & 0o777:o}"})
+    # Go Arc leaves the empty directories of a deleted backup.
+    out = [e for e in out if not e["path"].endswith("/") or any(f["path"].startswith(e["path"]) and not f["path"].endswith("/") for f in out)]
     for e in out:
         e["path"] = mask_backup(e["path"], clock)
     return sorted(out, key=lambda e: (e["path"], json.dumps(e, sort_keys=True)))
@@ -711,7 +764,7 @@ def snapshot(root, cli, clock=None, real=None):
 
 STEP_KEYS = {"req", "auth", "headers", "body", "json", "msgpack", "hex", "gzip", "as", "status", "capture",
              "normalise", "sql", "db", "lp", "flush", "restart", "note", "wait", "upload", "age", "prom", "object",
-             "copy", "until", "file", "remove"}
+             "copy", "until", "file"}
 CASE_KEYS = {"id", "backups", "config", "status", "about", "env", "disk", "step", "cross", "back", "live", "db", "kill", "s3"}
 
 
@@ -894,7 +947,7 @@ class Folder:
 
 
 def run_steps(engine, steps, variables, rig, strict, since=None):
-    out = []
+    out, ended = [], None
     subst = lambda s: re.sub(r"\$\{(\w+)\}", lambda m: str(variables.get(m[1], m[0])), s)
     for n, step in enumerate(steps):
         if "restart" in step or "age" in step:
@@ -905,19 +958,14 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
             out.append({"restart": step.get("restart", "age"), "error": err})
             continue
         time.sleep(step.get("wait", 0))
-        if "file" in step or "remove" in step:
-            for name, text in step.get("file", {}).items():
+        if "file" in step:
+            for name, text in step["file"].items():
                 p = Path(rig) / subst(name)
-                p.parent.mkdir(0o700, parents=True, exist_ok=True)
+                for d in [*reversed(p.parents)][len(Path(rig).parents) + 1:]:
+                    d.mkdir(0o700, exist_ok=True)
                 p.write_text(subst(text))
                 p.chmod(0o600)
-            for pattern in step.get("remove", []):
-                found = list(Path(rig).glob(subst(pattern)))
-                if not found:
-                    raise OSError(f"step {n + 1}: nothing matches {pattern!r}")
-                for p in found:
-                    shutil.rmtree(p) if p.is_dir() else p.unlink()
-            out.append({"bucket": {k: step[k] for k in ("file", "remove") if k in step}})
+            out.append({"bucket": {"file": step["file"]}})
             continue
         if "object" in step or "copy" in step:
             store = engine.bucket or Folder(Path(rig) / "data/arc")
@@ -942,7 +990,9 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
                 # A background job: only the answer after it ended is compared.
                 if "until" not in step or time.monotonic() > end:
                     break
-                if any(f'"status":"{s}"'.encode() in r.body for s in step["until"]):
+                # A server may show the job before this one until the new one has begun.
+                if r.body != ended and any(f'"status":"{s}"'.encode() in r.body for s in step["until"]):
+                    ended = r.body
                     time.sleep(0.1)                 # it says so just before the next job may start
                     break
                 time.sleep(0.05)
@@ -951,7 +1001,7 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
             if strict:
                 raise Mismatch(f"step {n + 1}: {rec['error']}")
             continue
-        clock = Clock(since=since, sizes=engine.bucket.sizes() if engine.bucket else parquet_sizes(rig), backups=backup_sizes(rig))
+        clock = Clock(since=since, sizes=engine.bucket.sizes() if engine.bucket else parquet_sizes(rig), backups=backup_sizes(rig), instance=instance(rig))
         try:
             body_rec = decode_binary(dict(r.headers), r.body, step.get("normalise", {}), clock, str(rig), engine.polls)
             if body_rec is None and re.match(r"/(api/v1/)?metrics\b", path):
@@ -963,6 +1013,8 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
         body_rec = body_rec or text_or_b64("body", r.body)
         if "body" in body_rec:
             text = body_rec["body"].replace(str(rig), "${rig}")
+            if path.startswith("/api/v1/backup/targets"):    # left out when it took no whole millisecond
+                text = re.sub(r',"took_ms":[1-9]\d*(?=})', "", text)
             text = text.replace("proto:\u00a0", "proto: ")    # which space it is depends on the build of Go Arc
             if engine.bucket:
                 text = text.replace(engine.bucket.name, "${bucket}")
@@ -1002,7 +1054,7 @@ def run_case(case, binary, rig, cli, strict, keep_data=None):
         configure(case, rig)
         engine.start()
         result["steps"] = run_steps(engine, case["step"], {"admin": ADMIN}, rig, strict)
-        finish(engine, case, rig, cli, result, kill=case.get("kill", False))
+        finish(engine, case, rig, cli, result, kill=case.get("kill", False), own=True)
         if case.get("db"):
             try:
                 result["db"] = database(Path(rig) / "data/arc.db", case["db"])
@@ -1017,12 +1069,12 @@ def run_case(case, binary, rig, cli, strict, keep_data=None):
     return result
 
 
-def finish(engine, case, rig, cli, result, clock=None, kill=False):
+def finish(engine, case, rig, cli, result, clock=None, kill=False, own=False):
     err = engine.stop(signal.SIGKILL if kill else signal.SIGTERM)
     wal = case.get("env", {}).get("ARC_WAL_ENABLED") == "true"
     if err:
         result["problems"].append(f"stop: {err}")
-    result["problems"] += rig_problems(rig, wal, bool(engine.bucket), kill)
+    result["problems"] += rig_problems(rig, wal, bool(engine.bucket), kill, "backups" in case)
     if wal:
         try:
             result["wal"] = wal_files(rig, clock or Clock())
@@ -1030,7 +1082,7 @@ def finish(engine, case, rig, cli, result, clock=None, kill=False):
             result["problems"].append(f"wal: {e}")
     if case.get("backups"):
         try:
-            result["backups"] = snapshot_backups(rig, cli, clock or Clock(), case.get("db", ()))
+            result["backups"] = snapshot_backups(rig, cli, clock or Clock(), case.get("db", ()), own)
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, sqlite3.Error) as e:
             result["problems"].append(f"backups: {clip(str(e), 500)}")
     if case["disk"] and not kill:                   # how far a killed server got is chance
@@ -1173,7 +1225,7 @@ def run_swap(case, binaries, rig, cli, strict, seed=None, recorded=None, keep=No
             r["steps"] = run_steps(engine, case[phase], variables, rig, strict, since)
             kill = case.get("kill", False) and phase != "back"
             clock = Clock([time.time(), recorded or time.time()], stored=stored.recorded if stored else ())
-            finish(engine, case, rig, cli, r, clock, kill)
+            finish(engine, case, rig, cli, r, clock, kill, own=phase == "step")
             if case.get("db") and not kill:
                 r["db"] = database(Path(rig) / "data/arc.db", case["db"], clock)
             if stored:
@@ -1339,21 +1391,26 @@ def compare_disk(want, got):
     if a != b:
         return [f"disk: files want {clip(a, 400)}, got {clip(b, 400)}"], notes
     for w, g in zip(want, got):
-        for key in w:
-            if w[key] == g.get(key):
+        for key in [*w, *(k for k in g if k not in w)]:
+            if key in w and key in g and w[key] == g[key]:
                 continue
-            text = f"disk {w['path']}: {key} want {clip(w[key], 300)}, got {clip(g.get(key), 300)}"
+            text = f"disk {w['path']}: {key} want {clip(w.get(key), 300)}, got {clip(g.get(key), 300)}"
             (notes if key == "info" else diffs).append(text)
     return diffs, notes
 
 
 def compare_backups(want, got):
-    if ("backups" in want) != ("backups" in got):
-        return ["the case changed since it was recorded; run record"]
+    if "backups" not in got:                        # the case has none, or a problem is reported already
+        return [] if "backups" not in want or got.get("problems") else ["backups: not compared"]
     return [d.replace("disk", "backups", 1) for d in compare_disk(want.get("backups", []), got.get("backups", []))[0]]
 
 
 # ----------------------------------------------------------------- commands
+
+def setup(case):
+    """What else a case starts with, for its recording."""
+    return ({"config": case["config"]} if "config" in case else {}) | ({"with_backups": True} if case.get("backups") else {})
+
 
 def golden_paths(root, case):
     base = Path(root) / case["unit"] / case["id"]
@@ -1371,7 +1428,7 @@ def record_swap(case, go, root, cli, tmp):
     if bad or set(r) != set(PHASES):
         raise Mismatch("; ".join(bad))
     doc = {"case": case["name"], "about": case.get("about", ""), "reference": REFERENCE, "recorded_at": int(now),
-           "env": case.get("env", {}), "seed": bool(kept),
+           "env": case.get("env", {}), "seed": bool(kept), **setup(case),
            "empty": sorted(str(p.relative_to(kept)) for p in kept.rglob("*") if p.is_dir() and not any(p.iterdir())) if kept else [], **({"kill": True} if case.get("kill") else {}),
            **({"s3": case["s3"]} if "s3" in case else {}), "phases": {k: {x: v for x, v in r[k].items() if x != "problems"} for k in PHASES}}
     old = json.loads(path.read_text()) if path.exists() else None
@@ -1396,6 +1453,8 @@ def timeless_swap(case, doc):
 
 def check_swap(case, args, path, data, rig):
     want = json.loads(path.read_text())
+    if setup(case) != {k: want[k] for k in ("config", "with_backups") if k in want}:
+        return ["the case changed since it was recorded; run record"], []
     if (want["env"], want["seed"], want.get("kill", False), want.get("s3"), sorted(want["phases"]["back"].get("db", {}))) != (
             case.get("env", {}), data.is_dir(), case.get("kill", False), case.get("s3"), sorted(case.get("db", []))):
         return ["the case changed since it was recorded; run record"], []
@@ -1436,7 +1495,7 @@ def record_case(case, go, root, cli, tmp):
     if r["problems"]:
         raise Mismatch("; ".join(r["problems"]))
     doc = {"case": case["name"], "about": case.get("about", ""), "reference": REFERENCE, "recorded_at": int(now),
-           "env": case.get("env", {}), **{k: r[k] for k in ("steps", "disk", "db", "wal", "backups") if k in r},
+           "env": case.get("env", {}), **setup(case), **{k: r[k] for k in ("steps", "disk", "db", "wal", "backups") if k in r},
            **({"kill": True} if case.get("kill") else {}), **({"s3": case["s3"]} if "s3" in case else {})}
     if kept:
         private(kept, rig, cli)
@@ -1473,6 +1532,8 @@ def check_case(case, args, root, tmp):
     if "half" in case:
         return check_swap(case, args, path, data, Path(tmp) / case["name"].replace("/", "-"))
     want = json.loads(path.read_text())
+    if setup(case) != {k: want[k] for k in ("config", "with_backups") if k in want}:
+        return ["the case changed since it was recorded; run record"], []
     if (want["env"], "disk" in want, sorted(want.get("db", {})), "cross" in want, want.get("kill", False), want.get("s3")) != (
             case.get("env", {}), case["disk"] and not case.get("kill"), sorted(case.get("db", [])), "cross" in case, case.get("kill", False), case.get("s3")):
         return ["the case changed since it was recorded; run record"], []

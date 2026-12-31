@@ -92,7 +92,6 @@ Without `status` there is only the live half, for cases that need something a re
 | `age` | `true`: stop, move the time in every data file's name back by two days, start. Compaction leaves young files alone. The mask shows it: `<flush-2d>` |
 | `until` | a list of statuses: the request is repeated until the answer has `"status"` with one of them, at most 30 s. Only the last answer is compared. For background jobs |
 | `file` | `{ "data/backups/x/manifest.json" = "text" }`: writes files in the server's working directory while it runs |
-| `remove` | a list of patterns: deletes what matches, and fails if nothing does |
 | `wait` | seconds to wait before the request, for things a server does shortly after start |
 | `status` | what the author expects. `record` refuses an answer with another status, so a case cannot silently test something else |
 
