@@ -117,6 +117,16 @@ Common rules:
 
 **Deliberate difference:** a streamed S3 object of 16 to 100 MiB is one PUT in Go and a multipart upload here, because the `http` package needs a request body in memory. As with one PUT, the object appears only when it is complete. A failed upload is aborted, so no parts stay behind.
 
+**A write that failed must not appear later.** Compaction and recovery decide by what they find in the store, so on S3:
+
+- `upload` is always a multipart upload, also for small objects: nothing appears before its last request. When that request gets no clear answer, the upload is aborted; if the store no longer knows it, the object is looked up. If neither settles it, the error is `OutcomeUnknown`.
+- `write` is one request. It ends with `OutcomeUnknown` when the connection breaks or times out after the body was sent.
+- `settle(on, key)` aborts what an earlier process left of uploads to a key. After it, a look at the key is final. It does nothing on a local store.
+
+These three are planned, not written yet. Go sends one PUT up to 100 MiB. **[diff]**
+
+**Addresses** (`locate` in `pkg/arc_s3`): as the AWS library builds them, for all regions and with an endpoint **[run]**. The usual port of the scheme is left out. An endpoint with a user, a query or a fragment is refused, and the text does not repeat it. Directory buckets (`--x-s3`) and ARNs are refused. A store's answer never goes into an error text beyond its code and message, because a refused signature is answered with everything that was signed.
+
 S3 details: region defaults to `us-east-1`. A scheme written in the endpoint wins over `s3_use_ssl`. Path style is forced for IP hosts and for buckets that are not a valid host label. `s3_ca_cert_file` replaces the system roots. Bodies of unknown size are accepted; an unseekable body of the wrong size fails with `s3: body length does not match the declared size: body ended after 3 of 10 bytes` or `...: body continues past the declared 10 bytes` **[run]**.
 
 ## 5. Differences between backends to keep
@@ -194,7 +204,7 @@ Metrics: `arc_storage_writes_total`, `arc_storage_write_bytes_total`, `arc_stora
 
 | Gap | Effect | Answer |
 |---|---|---|
-| **`s3.sigv4` is not in 0.0.28.** It exists only in newer Blood source | the package cannot be added | write about 100 lines ourselves, tested with the AWS vectors |
+| **`s3.sigv4` is not in 0.0.28.** It exists only in newer Blood source | the package cannot be added | `pkg/arc_s3` signs. Its tests expect what `aws-sdk-go-v2` gives for the same requests **[run]** |
 | A request body must be in memory | one PUT cannot stream | hold up to 16 MiB for each part, and use multipart above that. **Difference:** Go sends a streamed 16 to 100 MiB object as one PUT |
 | TLS 1.3 only | a store or proxy that offers only TLS 1.2 cannot be used over HTTPS | recorded difference; Go Arc accepts 1.2 |
 | `tls.Unaudited` is marked not for production | the app must choose another TLS layer | `tls.awslc`, provided by `app`. It links and works in one binary with the static DuckDB, accepts a private CA and refuses an unknown one, on macOS arm64 and Linux arm64 **[run]**. x86-64 was not run. |
@@ -218,8 +228,8 @@ SeaweedFS traps for tests **[run]**: with the default volume count it answers 50
 2. The service and the local layer: write, streamed write, read, size, exists, listings, delete, batch delete, name spelling, directory cache and races. **Slices 1 and 2 are done.**
 3. Startup write check, write health, metrics.
 4. Local: if absent, resume and the other staging calls, move. (`adopt`, `remove_dir`, `sync`, `list_staged`, `delete_staged` and `list_unusable` are done.)
-5. S3: signing with AWS vectors, client, single put, reads, listings, deletes, error classes, retries, private CA.
-6. S3: multipart, server-side copy, if absent.
+5. S3, in small steps: signing and addresses (`pkg/arc_s3`, **done**); client, errors, retries, single put, reads, listings; deletes and multipart; private CA; DuckDB; the server.
+6. S3: server-side copy, if absent.
 7. Azure: shared key and SAS first, then connection string, then managed identity.
 8. GCS: metadata-server credentials. A key file fails at startup (section 10).
 9. Overlap check and the retired-file delete journal, when backup and compaction need them.
