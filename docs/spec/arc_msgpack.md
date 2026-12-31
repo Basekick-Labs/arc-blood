@@ -284,7 +284,7 @@ Open: the admission budget.
    - `x-arc-wait: visible` always gets the 403 of a server that has the feature turned off, because the server does not start with `ingest.wait_visible_enabled` on yet.
    - No name is reserved for the Iceberg warehouse. Metrics are not counted.
 4. A reader from columnar bodies straight into typed columns, which also decides hits and misses as Go does. Done.
-5. Replaying entries of the WAL. Done in this package, but not connected: `ReplayBuffer` has no layer over the buffer yet. `ingest` writes the entries of all formats.
+5. Replaying entries of the WAL. Done: `ReplayBuffer.ToBuffer` puts them into the buffer that all writes share. `ingest` writes the entries of all formats. The server does not open a log yet.
 6. Stored spellings, and columns stored as text or bytes. Done: spellings are looked up only for valid names and for measurements that the caller may write, and all batches are checked before the first is written.
    A column with values of several types is refused for that first, so the other batches of the request are written, where Go refuses all of it if the first value changes the stored column. Conflicts with stored date and time types are open.
 7. Sorted merge.
