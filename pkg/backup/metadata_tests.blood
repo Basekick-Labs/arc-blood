@@ -1,0 +1,215 @@
+namespace backup
+
+/// Everything in a database: definitions, rows with their numbers, counters and version.
+fn dump() -> str needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    let schema = rows_in(.Auto, "SELECT type, name, COALESCE(sql, '') FROM sqlite_master ORDER BY name", [])?
+    for i in schema {
+        out.push("${i.vals}")
+        if i.vals[0] != .Text("table") { continue }
+        for r in rows_in(.Auto, "SELECT rowid, * FROM ${quoted(text_of(i.vals[1]))} ORDER BY rowid", [])? { out.push("${r.vals}") }
+    }
+    for p in ["user_version", "application_id", "integrity_check"] { out.push("${rows_in(.Auto, "PRAGMA $p", [])?[0].vals}") }
+    std.text.join(out, "\n")
+}
+
+const TABLES: [str; 9] = [
+    "CREATE TABLE tokens (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, hash BLOB, share REAL, note TEXT DEFAULT 'x')",
+    "CREATE TABLE \"odd \"\"name\" (\"a b\" TEXT, \"select\" INTEGER, twice INTEGER GENERATED ALWAYS AS (\"select\" * 2))",
+    "CREATE TABLE seen (name TEXT)",
+    "CREATE TABLE child (id INTEGER PRIMARY KEY, token INTEGER REFERENCES tokens(id))",
+    "CREATE TABLE empty (a TEXT)",
+    "CREATE INDEX by_note ON tokens(note)",
+    "CREATE VIEW names AS SELECT name FROM tokens",
+    "CREATE TRIGGER log_it AFTER INSERT ON tokens BEGIN INSERT INTO seen VALUES (new.name); END",
+    "PRAGMA user_version = 7",
+]
+
+test "a copy of arc.db is the same database, made in memory or by rows" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let dir = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$dir/db")?
+        provide { sql.sqlite.Open("$dir/db/arc.db", readers: 1, busy_ms: 5000), storage.Storage.Local(stores(dir)) } {
+            for t in TABLES { sql.exec(t, [])?; }
+            sql.exec("PRAGMA application_id = 77", [])?;
+            // More than two pages, with a gap, and a counter above the highest row.
+            for i in 0..2500 { sql.exec("INSERT INTO tokens(name, hash, share) VALUES (?, ?, ?)", [sql.text("t$i"), .Bytes([0u8, 1, 255]), .Real(1.5)])?; }
+            sql.exec("DELETE FROM tokens WHERE id IN (5, 2500)", [])?;
+            sql.exec("INSERT INTO tokens(id, name) VALUES (-3, NULL)", [])?;
+            sql.exec("INSERT INTO \"odd \"\"name\"(rowid, \"a b\", \"select\") VALUES (-9223372036854775808, 'ü', 4), (9, NULL, 5)", [])?;
+            // A reference to nothing, as a database can have it.
+            sql.exec("PRAGMA foreign_keys = OFF", [])?;
+            sql.exec("INSERT INTO child VALUES (1, 99999)", [])?;
+            let want = dump()?
+            for (id, most) in [("m", IMAGE_LIMIT), ("r", 0u64)] {
+                let why = match try copy_db(id, "$dir/db/arc.db", most, { || .None }) { .Ok(_) => "", .Err(e) => e.text.clone() }
+                assert "$id: $why" == "$id: "
+                let copy = "$dir/b/$id/$DB_FILE"
+                assert std.sys.Fs.stat(copy)?.mode & 0o777 == 0o600
+                for d in ["$dir/b/$id", "$dir/b/$id/metadata"] { assert std.sys.Fs.stat(d)?.mode & 0o777 == 0o700 }
+                let got = provide { sql.sqlite.Open(copy, readers: 0, busy_ms: 5000) } { dump()? }
+                assert got == want
+            }
+            for e in std.sys.Fs.list("$dir/db")? { assert e.name.starts_with("arc.db") }
+            // Writes go on afterwards.
+            assert sql.exec("INSERT INTO tokens(name) VALUES ('later')", [])? == 1
+        }
+    }
+}
+
+/// Adds one row to each of two tables, always together, until told to stop. Returns how many failed.
+fn write_pairs(move done: std.sync.Shared<std.sync.Mutex<bool>>) -> u64 needs { sql.Db } {
+    defer std.sync.Shared.release_mutex(move done)
+    let bad: u64 = 0
+    loop {
+        if done.with_mutex({ mut d => d }) { return bad }
+        let wrote: Option<()> = try {
+            let tx = sql.Db.begin(.Immediate)?
+            for t in ["a", "z"] { let _ = sql.Db.run(.In(tx), .Exec, "INSERT INTO $t VALUES ('1')", [], 0)? }
+            sql.Db.commit(tx)?
+        }
+        if wrote is .None { bad += 1 }
+    }
+}
+
+test "a copy of arc.db is from one moment while others write, and they go on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let dir = tmp.path().clone()
+        provide { sql.sqlite.Open("$dir/arc.db", readers: 1, busy_ms: 5000), storage.Storage.Local(stores(dir)) } {
+            for t in ["a", "z"] {
+                sql.exec("CREATE TABLE $t (x TEXT)", [])?;
+                let tx = sql.Db.begin(.Immediate)?
+                for _ in 0..3000 { let _ = sql.Db.run(.In(tx), .Exec, "INSERT INTO $t VALUES ('0')", [], 0)? }
+                sql.Db.commit(tx)?
+            }
+            let done: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(false)
+            defer std.sync.Shared.release_mutex(move done)
+            scope {
+                let writer = fork { write_pairs(done.share()) }
+                let counts: Option<Vec<i64>> = try copy_twice(dir)
+                done.with_mutex { mut d => { d = true } }
+                let failed = writer.join_ok()
+                let after = sql.scalar<i64>("SELECT COUNT(*) FROM a", []) ?? 0
+                assert failed == 0
+                // The writer was at work all the time.
+                assert counts is .Some(c) && c[0] >= 3000 && c[1] > c[0] && after > c[1]
+            }
+        }
+    }
+}
+
+/// Copies `arc.db` in memory and by rows. Returns the rows of `a` in each, 0 if `z` has another number.
+fn copy_twice(dir: str) -> Vec<i64> needs { storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { CannotBackUp, sql.Error } {
+    let counts: Vec<i64> = []
+    for (id, most) in [("m", IMAGE_LIMIT), ("r", 0u64)] {
+        copy_db(id, "$dir/arc.db", most, { || .None })?
+        provide { sql.sqlite.Open("$dir/b/$id/$DB_FILE", readers: 0, busy_ms: 5000) } {
+            let n = sql.scalar<i64>("SELECT COUNT(*) FROM a", [])?
+            counts.push(if n == sql.scalar<i64>("SELECT COUNT(*) FROM z", [])? { n } else { 0 })
+        }
+    }
+    counts
+}
+
+test "a copy of arc.db that cannot be made fails, and leaves nothing beside it" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let dir = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$dir/db")?
+        provide { sql.sqlite.Open("$dir/db/arc.db", readers: 1, busy_ms: 5000), storage.Storage.Local(stores(dir)) } {
+            sql.exec("CREATE TABLE a (x TEXT)", [])?;
+            sql.exec("INSERT INTO a VALUES ('1')", [])?;
+            for (most, want) in [(0u64, "enough"), (IMAGE_LIMIT, "arc.db cannot be written: enough")] {
+                let stopped = match try copy_db("s", "$dir/db/arc.db", most, { || .Some("enough") }) { .Ok(_) => "", .Err(e) => e.text.clone() }
+                assert stopped == want
+            }
+            // Its key is not the rowid.
+            sql.exec("CREATE TABLE d (n INTEGER PRIMARY KEY DESC)", [])?;
+            sql.exec("INSERT INTO d(rowid, n) VALUES (10, 1), (20, 2)", [])?;
+            let other = match try copy_db("w", "$dir/db/arc.db", 0, { || .None }) { .Ok(_) => "", .Err(e) => e.text.clone() }
+            assert other == "the copy of arc.db does not have the same rows of d"
+            sql.exec("DROP TABLE d", [])?;
+            sql.exec("CREATE TABLE w (k TEXT PRIMARY KEY) WITHOUT ROWID", [])?;
+            let odd = match try copy_db("w", "$dir/db/arc.db", 0, { || .None }) { .Ok(_) => "", .Err(e) => e.text.clone() }
+            assert odd == "arc.db is larger than 128 MiB and its table w cannot be copied by rows"
+            copy_db("w", "$dir/db/arc.db", IMAGE_LIMIT, { || .None })?
+            for e in std.sys.Fs.list("$dir/db")? { assert e.name.starts_with("arc.db") }
+            assert (try std.sys.Fs.stat("$dir/b/s/$DB_FILE")).is_err()
+        }
+    }
+}
+
+/// Fails the upload of `arc.db` unless a copy by rows is complete and hidden from other users then.
+layer Watching(dir: str): storage.Storage needs { storage.Storage, std.sys.Fs } {
+    fn begin(on: storage.StoreId, key: str, opts: storage.WriteOpts) -> storage.Writer fails { storage.Error } {
+        let seen: Option<str> = try {
+            let at = "$dir/$SNAPSHOT_PREFIX$ID"
+            let wal: Option<std.sys.Stat> = try std.sys.Fs.stat("$at/snapshot.db-wal")
+            "${std.sys.Fs.stat(at)?.mode & 0o777} ${std.sys.Fs.stat("$at/snapshot.db")?.mode & 0o777} ${match wal { .Some(w) => w.len, .None => 0 }}"
+        }
+        if (seen ?? "none") != "${0o700u32} ${0o600u32} 0" { fail storage.Error { kind: .Other, text: seen ?? "none" } }
+        storage.Storage.begin(on, key, opts)?
+    }
+    ..
+}
+
+test "a copy by rows is made beside the real arc.db, for a link and a relative name too" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$dir/db")?
+        std.sys.Fs.symlink("$dir/db/arc.db", "$dir/link.db")?
+        provide { sql.sqlite.Open("$dir/db/arc.db", readers: 1, busy_ms: 5000), storage.Storage.Local(stores(dir)) } {
+            sql.exec("CREATE TABLE a (x TEXT)", [])?;
+            copy_db(ID, "$dir/link.db", IMAGE_LIMIT, { || .None })?
+            provide { Watching("$dir/db") } {
+                // More bytes than this, but fewer pages.
+                copy_db(ID, "$dir/link.db", 4000, { || .None })?
+                let why = match try copy_db(ID, "$dir/link.db", IMAGE_LIMIT, { || .None }) { .Ok(_) => "", .Err(e) => e.text.clone() }
+                assert why == "arc.db cannot be written: none"
+            }
+        }
+        assert dir_of("arc.db") == "." && dir_of("./arc.db") == "." && dir_of("/x/arc.db") == "/x"
+        std.sys.Fs.make_dir_all("$dir/db/$SNAPSHOT_PREFIX$ID")?
+        remove_snapshots("$dir/link.db")
+        assert (try std.sys.Fs.stat("$dir/db/$SNAPSHOT_PREFIX$ID")).is_err()
+    }
+}
+
+test "copies of arc.db that a killed backup left are removed, and nothing else" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let dir = tmp.path().clone()
+        for d in ["$SNAPSHOT_PREFIX$ID", "${SNAPSHOT_PREFIX}123", "other"] {
+            std.sys.Fs.make_dir_all("$dir/$d")?
+            for f in ["snapshot.db", "snapshot.db-wal"] { std.sys.Fs.write("$dir/$d/$f", [1u8])? }
+        }
+        remove_snapshots("$dir/arc.db")
+        let left = [e.name.clone() for e in std.sys.Fs.list(dir)?]
+        left.sort()
+        assert left == ["${SNAPSHOT_PREFIX}123", "other"]
+        remove_snapshots("$dir/none/arc.db")
+    }
+}
+
+test "the configuration is copied as it is" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let dir = tmp.path().clone()
+        provide { storage.Storage.Local(stores(dir)) } {
+            std.sys.Fs.write("$dir/my.toml", std.bytes.of_str("[a]\nb = 1\n"))?
+            copy_config(ID, "$dir/my.toml", { || .None })?
+            assert std.sys.Fs.read_text("$dir/b/$ID/$CONFIG_FILE")? == "[a]\nb = 1\n" && std.sys.Fs.stat("$dir/b/$ID/$CONFIG_FILE")?.mode & 0o777 == 0o600
+            let why = match try copy_config(ID, "$dir/none.toml", { || .None }) { .Ok(_) => "", .Err(e) => e.text.clone() }
+            assert why.starts_with("the configuration file $dir/none.toml cannot be read: ")
+        }
+    }
+}
