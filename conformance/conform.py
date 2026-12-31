@@ -434,11 +434,27 @@ def duck(cli, statements):
 EXPECTED = re.compile(r"server\.log|\.tmp(/.*)?|data(/(arc|compaction|backups)(/.*)?|/arc\.db(-wal|-shm)?|/\.arc-backup-instance-id)?")
 
 
-def rig_problems(rig):
+WAL_FILE = re.compile(r"arc-(\d{8}_\d{6})\.\d{9}\.wal")
+
+
+def wal_files(rig, clock):
+    """What is in the default WAL directory. Contents are not compared: the
+    other engine has to recover them instead."""
+    def name(f):
+        m = WAL_FILE.fullmatch(f.name)
+        with contextlib.suppress(ValueError):
+            if m and clock.near(datetime.datetime.strptime(m[1] + "+0000", "%Y%m%d_%H%M%S%z").timestamp()):
+                return "arc-<opened>.wal"
+        return f.name
+    return sorted([name(f), f"{f.stat().st_mode & 0o7777:o}", "" if f.suffix == ".wal" else f.stat().st_size]
+                  for f in (Path(rig) / "data/wal").iterdir())
+
+
+def rig_problems(rig, wal=False):
     out = []
     for p in sorted(Path(rig).rglob("*")):
         name = str(p.relative_to(rig))
-        if not EXPECTED.fullmatch(name):
+        if not EXPECTED.fullmatch(name) and not (wal and re.fullmatch(r"data/wal(/.*)?", name)):
             out.append(f"unexpected file or directory {name}")
         if p.is_file() and ADMIN.encode() in p.read_bytes():
             out.append(f"the admin token is in {name}")
@@ -527,7 +543,7 @@ def snapshot(root, cli, clock=None):
 
 STEP_KEYS = {"req", "auth", "headers", "body", "json", "msgpack", "hex", "gzip", "as", "status", "capture",
              "normalise", "sql", "db", "lp", "flush", "restart", "note", "wait"}
-CASE_KEYS = {"id", "status", "about", "env", "disk", "step", "cross", "db"}
+CASE_KEYS = {"id", "status", "about", "env", "disk", "step", "cross", "db", "kill"}
 
 
 def load_cases(patterns):
@@ -670,7 +686,7 @@ def run_case(case, binary, rig, cli, strict, keep_data=None):
     try:
         engine.start()
         result["steps"] = run_steps(engine, case["step"], {"admin": ADMIN}, rig, strict)
-        finish(engine, case, rig, cli, result)
+        finish(engine, case, rig, cli, result, kill=case.get("kill", False))
         if case.get("db"):
             try:
                 result["db"] = database(Path(rig) / "data/arc.db", case["db"])
@@ -685,11 +701,17 @@ def run_case(case, binary, rig, cli, strict, keep_data=None):
     return result
 
 
-def finish(engine, case, rig, cli, result, clock=None):
-    err = engine.stop()
+def finish(engine, case, rig, cli, result, clock=None, kill=False):
+    err = engine.stop(signal.SIGKILL if kill else signal.SIGTERM)
+    wal = case.get("env", {}).get("ARC_WAL_ENABLED") == "true"
     if err:
         result["problems"].append(f"stop: {err}")
-    result["problems"] += rig_problems(rig)
+    result["problems"] += rig_problems(rig, wal)
+    if wal:
+        try:
+            result["wal"] = wal_files(rig, clock or Clock())
+        except OSError as e:
+            result["problems"].append(f"wal: {e}")
     if case["disk"]:
         try:
             result["disk"] = snapshot(Path(rig) / "data/arc", cli, clock)
@@ -701,6 +723,9 @@ def copy_data(src, dst, db):
     shutil.rmtree(dst, ignore_errors=True)
     if (src / "arc").is_dir():
         shutil.copytree(src / "arc", Path(dst) / "arc")
+    for f in src.glob("wal/*.wal"):
+        (Path(dst) / "wal").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(f, Path(dst) / "wal")
     for f in src.glob("arc.db*") if db else ():
         Path(dst).mkdir(parents=True, exist_ok=True)
         shutil.copy2(f, dst)
@@ -874,12 +899,13 @@ def record_case(case, go, root, cli, tmp):
     if r["problems"]:
         raise Mismatch("; ".join(r["problems"]))
     doc = {"case": case["name"], "about": case.get("about", ""), "reference": REFERENCE, "recorded_at": int(now),
-           "env": case.get("env", {}), **{k: r[k] for k in ("steps", "disk", "db") if k in r}}
+           "env": case.get("env", {}), **{k: r[k] for k in ("steps", "disk", "db", "wal") if k in r},
+           **({"kill": True} if case.get("kill") else {})}
     if kept:
         x = run_cross(case, go, str(rig) + "-cross", kept, cli, True, now)
         if x["problems"]:
             raise Mismatch("cross: " + "; ".join(x["problems"]))
-        doc["cross"] = {k: x[k] for k in ("steps", "disk") if k in x}
+        doc["cross"] = {k: x[k] for k in ("steps", "disk", "wal") if k in x}
     old = json.loads(path.read_text()) if path.exists() else None
 
     def timeless(d):
@@ -907,8 +933,8 @@ def check_case(case, args, root, tmp):
     if not path.exists():
         return ["no golden answer; run record"], []
     want = json.loads(path.read_text())
-    if (want["env"], "disk" in want, sorted(want.get("db", {})), "cross" in want) != (
-            case.get("env", {}), case["disk"], sorted(case.get("db", [])), "cross" in case):
+    if (want["env"], "disk" in want, sorted(want.get("db", {})), "cross" in want, want.get("kill", False)) != (
+            case.get("env", {}), case["disk"], sorted(case.get("db", [])), "cross" in case, case.get("kill", False)):
         return ["the case changed since it was recorded; run record"], []
     mine = [e for e in args.exceptions if e["case"] == case["name"]]
     rig = Path(tmp) / case["name"].replace("/", "-")
@@ -919,6 +945,8 @@ def check_case(case, args, root, tmp):
     if "disk" in want and "disk" in r:
         d, notes = compare_disk(want["disk"], r["disk"])
         diffs += d
+    if want.get("wal") != r.get("wal"):
+        diffs.append(f"data/wal: want {clip(want.get('wal'), 400)}, got {clip(r.get('wal'), 400)}")
     if "db" in want and want["db"] != r.get("db"):
         diffs.append("arc.db " + body_diff(*(json.dumps(d, ensure_ascii=False) for d in (want["db"], r.get("db")))))
     if case.get("cross"):
@@ -929,6 +957,8 @@ def check_case(case, args, root, tmp):
         for i, (label, binary, src, steps, recorded, allowed) in enumerate(runs):
             g = run_cross(case, binary, f"{rig}-cross{i}", src, args.duckdb, False, recorded)
             diffs += [label + p for p in g["problems"]] + compare_steps(steps, g["steps"], label, allowed, args.used)
+            if x.get("wal") != g.get("wal"):
+                diffs.append(f"{label}data/wal: want {clip(x.get('wal'), 400)}, got {clip(g.get('wal'), 400)}")
             if "disk" in x and "disk" in g:
                 diffs += [label + d for d in compare_disk(x["disk"], g["disk"])[0]]
     return diffs, notes

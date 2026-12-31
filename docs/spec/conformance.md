@@ -18,6 +18,7 @@ A unit's behaviour counts as ported when its cases are marked `pass` and `confor
 | Arrow answer | field names, types, nullability, every dictionary as it is sent, metadata, batch sizes, null counts and every value (`arrow`); a message that other readers would refuse as invalid FlatBuffers fails | padding, the bytes under a null, FlatBuffers layout; the values in zstd answers, which Python cannot read (codec, null counts and uncompressed buffer sizes are compared); how an LZ4 answer is cut into LZ4 blocks |
 | Files under `data/arc` | names, with a flush time that is about now; modes; directories, empty ones too; the text of files that are not Parquet | `_arc_write_check/` |
 | Parquet | schema, rows in file order, compression, per-column statistics and null counts, row groups, key-value metadata, the fields inside `ARROW:schema` | column order in data files; `created_by`, format version and encodings are notes, shown with `-v` |
+| `data/wal`, with `ARC_WAL_ENABLED` | names, modes and the size of the reserve file, after the last stop | the bytes of a log; the other engine must recover its rows instead |
 | `arc.db` | mode 0600; for tables a case names in `db`: columns, indexes, AUTOINCREMENT and rows | tables no case names |
 | The rest of the working directory | no file that Go Arc does not leave, no file with the admin token in it (the log included), no process left behind | contents, such as `.tmp/` |
 | Reading each other's data | the engine under test on Go's directory, and that directory afterwards; Go on the engine's directory when `--go` is given | |
@@ -82,6 +83,7 @@ Things an implementer would probably get wrong:
 | `msgpack.toml` | 8 | columnar, row, batch, time units, refusals, gzip and zstd, default database, spec and stats |
 | `query.toml` | 6 | type rendering, refusals, SELECT shapes, SHOW, measurement routes, auth and gzip |
 | `query-formats.toml` | 5 | MessagePack and Arrow answers: types, nulls, batches, dictionaries, compression, refusals |
+| `wal.toml` | 5 | recovery after a kill, no row twice, a log handed to the other engine, clean stop, log off |
 | `metrics.toml` | 4 | Prometheus text, the JSON routes, who may read metrics and logs, `auth.metrics_public` |
 | `databases.toml` | 5 | create, list, names, deletion |
 

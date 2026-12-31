@@ -49,6 +49,7 @@ status = "todo"                     # or "pass"
 about = "what it shows"
 env = { ARC_DELETE_ENABLED = "true" }
 disk = false                        # do not compare data/arc (default true); say why in a comment
+kill = true                         # end with SIGKILL, so that cross steps start from the log it left
 db = ["api_tokens"]                 # compare these arc.db tables; cross steps then start with the file
 step = [
   { db = "d", lp = "m v=1 1700000000000000000", status = 204 },
