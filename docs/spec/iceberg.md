@@ -1,0 +1,208 @@
+# Iceberg export: spec and plan
+
+Reference: Go Arc at 047188b2, `internal/iceberg/`, `cmd/arc/main.go`, `internal/config/config.go`. Everything about Go here is read in the source, not run. The port's side is a plan; nothing of it is written yet.
+
+Scope: one server, data on the local disk, no cluster. Later or never: S3, the REST catalog, Glue, the cold tier, `iceberg.layout=colocated`, edge sync.
+
+## 1. What it does
+
+Each measurement gets an Iceberg table. Its data files are Arc's own Parquet files at the place where they are; nothing is copied or rewritten. Only metadata is written. Other engines read the table; Arc does not.
+
+A pass compares two lists, by path and size: the files that a query of Arc would read now, and the files in the table's current snapshot. (A file that was replaced by hand with one of the same size is not noticed, as in Go.) What differs goes into one new snapshot. A pass that fails is repeated and finds the same difference, so no change can get lost, whoever made it.
+
+## 2. Config
+
+| Key (`iceberg.`) | Default | In the first slices |
+|---|---|---|
+| `enabled` | false | yes. Only with `storage.backend` `local`; otherwise the server does not start |
+| `warehouse` | `""` = the storage root | yes. Must be in the storage root, else no start |
+| `namespace_prefix` | `arc` | yes. No dot |
+| `reconcile_interval` | 300 s | yes, at least 1 |
+| `ingest_export_interval` | 60 s | yes. 0 = only the timed pass |
+| `retain_snapshots` | 10 | yes, at least 1 |
+| `min_version_age` | 300 s | yes, at least 120 |
+| `orphan_sweep_enabled` | true | yes |
+| `catalog_db_path` | the file of `auth.db_path` | yes |
+| `ingest_append_enabled`, `ingest_export_concurrency`, `reconcile_concurrency` | true, 8, 0 | read and checked; one pass at a time until measurements ask for more |
+| `layout` | `warehouse` | another value stops the start |
+| `rest_catalog_enabled`, `glue.enabled` | false | true stops the start, so nobody believes that it works |
+| `compaction.refuse_misfiled_inputs` (not an Iceberg key) | true | false stops the start while the export is on **[diff]**: an output of several days has no place in the table, and its inputs are gone |
+| `namespace_migration_dry_run`, `cold_rescan_interval`, `load_export_min_interval`, `export_lag_table_series` | | read, no effect |
+
+## 3. What is on the disk
+
+```
+<warehouse>/<prefix>_<db>.db/<measurement>/metadata/
+    00004-<uuid>.metadata.json   the version that the catalog names
+    v4.metadata.json             a copy of it, for readers without a catalog
+    version-hint.text            "4", without a line break
+    <uuid>-m0.avro               manifests
+    snap-<id>-<n>-<uuid>.avro    manifest lists
+```
+
+- Files have mode 0600. The hint is written last, and each file through a temporary name and `rename`, so a reader sees the old version or the new one.
+- Catalog: the SQLite tables of iceberg-go, `iceberg_tables` and `iceberg_namespace_properties`, catalog name `arc`. So PyIceberg's SQL catalog can open them too, and Go Arc can take over the directory, and the port Go's.
+- Locations are absolute, `file:///…`, percent-encoded as Go does. A directory that was moved needs new tables; the port says so and does not guess.
+
+### The table
+- Format version 2. Fields 1 to N in the order of the first schema, all optional. New columns are added at the end with the next id, never renamed or removed.
+- Partition: `day(time)`, name `time_day`, field id 1000. A measurement without a `time` column has none.
+- `schema.name-mapping.default`, because Arc's Parquet files have no field ids. It is written again whenever a column is added.
+- Types: Int64 `long`, Int32 `int`, Float64 `double`, Float32 `float`, String `string`, Binary `binary`, Boolean `boolean`, Timestamp with a zone `timestamptz`, without `timestamp`, Date32 `date`, Decimal128 `decimal(p,s)`. Any other type, or two files with different types for a column, fails the measurement: an error in the log, and the table stays at its last snapshot. `int` to `long` and `float` to `double` are not promoted, as in Go.
+
+### A data file's entry
+Path, size, number of rows, day, and for each column the number of values and nulls and the bounds, from the footer. A string bound is cut to 16 characters, an upper one is raised after the cut, and left out where that is impossible. A wrong bound makes a reader skip rows, so a missing one is always the better choice. A footer does not say whether a column has NaN, so `float` and `double` have no bounds unless our own writer guarantees it; a bound of zero is -0.0 below and +0.0 above. The old `min` and `max` of the footer are ignored for strings.
+
+A file is left out, counted and named in the log, when its rows are of more than one UTC day or have no time. When only the statistics are missing, the day is read from the rows.
+
+A file that cannot be read now, or whose size is not the listed one, is left out of this pass. If files of the same UTC day would be **removed** in it, the whole day waits instead: the file can be the output of a compaction, and its inputs must not leave the table without it. A day that waits keeps its old entries, so a reader gets an error at worst and never misses rows silently. Such days are in a metric and in the log, because a file that stays broken holds up its day until somebody removes it.
+
+Entries that a commit takes over from an older manifest, and those it marks as deleted, carry their sequence numbers explicitly; only new ones inherit. The time of a snapshot is never before that of the last one, also when the clock went back.
+
+## 4. Which files count
+
+The list has to be the one of Arc's queries. The loop that makes it is private in `pkg/query` today, and row delete and backup have copies that differ. So before slice 4 there is one public call in `pkg/compaction`, `current_files(prefix)`, first for the export; queries, row delete and backup move to it later, one at a time: the listing, without what `OpenJobs.view` excludes (inputs of a compaction whose output is in place, files that a row delete has replaced, hidden files, outputs that are not valid yet), and with the same view before and after the listing.
+
+It fails, and the pass ends without a commit, when the view refuses and when storage lists nothing although there are files, for example behind a link. A name that cannot be a data file is reported beside the list, and for its day section 3 applies. None of these is ever read as "the files are gone".
+
+The view is asked once more right before a commit. When it changed, the pass begins again; after three times it commits only the days whose files are the same in both, so a busy table is not held up for ever.
+
+Names that are not data:
+- `<prefix>_*.db` in the storage root, in every listing: databases, retention, compaction, backup's list of databases. Creating it or writing to it is refused with 400.
+- A warehouse `wh` below the root: the same for `wh`.
+- A warehouse `a/b/wh`: `a` stays a database. Its measurement `b` is not listed, and deleting `a` is refused, as in Go.
+- `wh` never matches `wh-other`: comparisons are by whole segments.
+
+## 5. When a pass runs, and what goes into its snapshot
+
+| Change | Who tells | The next snapshot |
+|---|---|---|
+| Flush | the buffer, after the file is in place | adds the file; at most one each `ingest_export_interval` for a table |
+| Compaction | the job, once queries read the output; also recovery, when it finishes or discards an output | adds the output and removes the inputs, together, or the other way round |
+| Row delete | the job, once queries read the new file | adds the new file and removes the old one, together. |
+| Retention | the run, once it has hidden the files | removes them. Those that it shows again, because it gave up, come back with the next pass |
+| Database delete | the delete | the tables are dropped, see 7 |
+| Import, files put there by hand | nobody | the timed pass finds them |
+
+All additions and removals of one UTC day go into the same commit. Days that only get files may be spread over several commits, at most 256 files in each.
+
+### Files that a snapshot names must not vanish
+
+Go deletes first and exports afterwards. Between the two, an external query of the current snapshot fails because a file is missing. The port turns that around **[diff]**: whoever removes files calls `Export.settle(measurement, limit)` when Arc's own queries no longer see them, and removes them afterwards. The call means only "run a pass of this measurement now and wait for it". It takes no list of paths: what counts is what the view says, so files that are shown again come back by themselves.
+
+- **The export must never keep Arc from freeing space or from obeying a delete.** The wait has a limit, after which the files are removed all the same and a line in the log names the table. The next pass repairs it. The call returns at once when the export is off, when the table is not exported, when its last pass failed (a type conflict, a full disk), when the disk gate is closed, and after a stop signal. A table that used up the time is remembered as failing until a pass of it works, so in the next run it takes no time from the others.
+- A delete that a person ordered (rows, a database, retention by hand) never fails because of the export.
+- `arc_iceberg_removed_unpublished_total` counts the files that went without a published version **[diff]**, beside the line in the log.
+- **What it waits for**: a pass whose view was taken after the call; one that runs already does not count. The answer says whether the current snapshot is without the hidden files. A day that waits (section 3) is a no.
+- **Limits**: a budget for a whole run and not for a call, because retention hides and deletes day by day, and compaction batch by batch. A run asks as often as it needs, until 30 seconds are used up; then it no longer waits. Retention shares them with its wait for queries. The background task, and the end of a cycle, which finish the jobs of all tables, have 10 seconds for a round: a table that did not make it is tried in the next round, and 30 seconds after its first try its files go.
+- **Row delete**: files in which every row matches are hidden, then there is one call for the measurement, at most 5 seconds, then they go. A file that was replaced is left to the background task while the export is on, so a delete of thousands of files does not wait for each. Its limit is 10 seconds and not 30, counted from the moment when queries read the new file, whether the export came to this table or not: a second DELETE waits up to 30 seconds for such a job and would otherwise get a 503. With the 5 seconds between two looks of the task it should be gone after about 15; more than 20, once measured, is a reason to look at it again.
+- **Compaction**: a job runs in a child process that cannot ask. With the export on it leaves its old files, and the server deletes them after the wait, on the path that exists for files that the write-ahead log still needs. The export is told as soon as queries read the new file, so it has normally published before the background task looks again, which it does every 5 seconds. Until an old file is gone its job is open, and another DELETE on that file can be refused.
+- **Locks**: the caller may hold its files (`FileLocks`). A pass never takes such a hold, and it never asks ingest for anything, so nobody waits in a circle. A database delete does not wait here at all, because ingest is sealed during it.
+- A reader that has already planned its query with the older snapshot can still fail. Only keeping the files would help, and Arc does not keep deleted data.
+
+**History.** A pass that removes files also ends the history: only the new snapshot stays. Older ones would name files that are gone, or bring back deleted rows. Passes that only add files keep the last `retain_snapshots`. So time travel reaches back to the last removal at most. As in Go.
+
+**Metadata.** Versions beyond `retain_snapshots` + 1, both the `NNNNN-<uuid>.metadata.json` and its copy `v<N>`, are deleted once their successor is older than `min_version_age`; `metadata-log` and the table's two properties about it (`write.metadata.delete-after-commit.enabled`, `write.metadata.previous-versions-max`) say the same. Manifests that no metadata file on the disk names are deleted after max(1 h, 2 × `reconcile_interval`). If any metadata file cannot be read, nothing is swept. Data files are never deleted here.
+
+## 6. A commit, and a crash in it
+
+1. Write the manifests, the manifest list and `NNNNN-<uuid>.metadata.json`; sync the files and the directory.
+2. Move the catalog's row from the old location to the new one, on the condition that it still has the old one.
+3. Write `v<N>.metadata.json`, then the hint.
+
+| The process ends | Afterwards |
+|---|---|
+| before 2 | the table is at its old version; the new files are swept later |
+| between 2 and 3 | the catalog is ahead of the hint. The next pass publishes `v<N>` and the hint, also when it has nothing to commit |
+| after 3 | done |
+
+**The catalog and the warehouse disagree** when one of them is restored from a backup:
+
+| Catalog's row | Published in the warehouse | What happens |
+|---|---|---|
+| behind | newer, same `table-uuid` | the row moves to the published version |
+| its file is there | older or nothing | the row's version is published |
+| its file is there | the same number with other content, or another `table-uuid` | the published version wins, as in Go; the log names both |
+| its file is missing | any version that can be read, with its manifests | the row moves there. The next version's number is above both |
+| its file is missing | nothing | an error in the log at each pass, never a new table over the old one |
+| no row | a hint whose version and manifests can be read | the row is made from it |
+| no row | leftovers, all of them read and none usable | the directory is renamed aside, and then a new table is made. Nothing is deleted |
+| any | a read fails for another reason than a missing file | an error; nothing is touched |
+| any | the metadata has a location outside this warehouse | an error; nothing is touched. A copied directory would otherwise change the original |
+
+The backup of the port leaves the warehouse out today. It has to copy the metadata, after the catalog, or a restored server has rows without files. A restore of the catalog pauses the export until the restart that it needs anyway.
+
+## 7. Deleting a database
+
+1. After all checks and before anything is deleted, a row in a table of its own next to the catalog says that the tables of this database are being dropped. No pass touches the database while it is there.
+2. The tables' rows leave the catalog, then the hint goes, then the other metadata. Readers now find no table, and not one with missing files.
+3. The data is deleted.
+4. The row of step 1 goes, whether step 3 deleted everything or not, but only when step 2 is complete. Otherwise it stays, and step 2 is repeated before the next pass.
+
+A running pass is cancelled and waited for at most 2 seconds, because ingest is sealed at that moment. When step 2 fails, the delete goes on all the same: the record of step 1 stays, no pass touches the database, and step 2 is repeated. When even the record cannot be written, the log says so, and the delete goes on too; then old metadata can be left, and the next pass of a table with that name treats it as section 6 says. The steps also run for a database without data (404) and with the export off, so that no old table waits for a new database of that name.
+
+After a crash the start repeats step 2 and then does step 4. If data is left, because the delete stopped half-way, Arc still shows the database, and the next pass makes a new table from what is there. A database that is created again gets a new `table-uuid`, in a directory without old versions.
+
+Go deletes the data first **[diff]**, because without the record of step 1 a pass could make the table again in between.
+
+## 8. What we write ourselves
+
+Blood's packages have Parquet, Arrow, deflate, JSON and SQLite, and nothing for Avro or Iceberg.
+
+| Part | Size | Risk |
+|---|---|---|
+| Avro object container files: writer and reader, codecs `null` and `deflate`, records, unions with null, maps, arrays, `fixed`, the logical types that manifests use | medium | a wrong field id is accepted by one reader and refused by another |
+| Table metadata as JSON, read and written, unknown keys kept | small | |
+| Manifests and manifest lists, version 2, with inherited sequence numbers | medium | the inheritance rules |
+| Bounds as Iceberg's bytes | small | wrong bounds lose rows without an error |
+| Commit, catalog rows, publishing | medium | the order in section 6 |
+| The comparison and the scheduler | medium | sections 4 and 5: rows missing without an error when a removal is taken over without its addition |
+
+The reader of Avro follows the schema in the file and not our own, because Go's manifests have fields in another order. Input is data from a disk: a damaged length must fail and not end the server.
+
+## 9. Interface
+
+```
+service Export {
+    fn added(database, measurement, path)         // after a flush; never waits
+    fn changed(database, measurement)             // look again soon; never waits
+    fn settle(database, measurement, limit_ns) -> bool  // a pass now, see 5
+    fn begin_drop(database) fails { Error }       // steps 1 and 2 of section 7
+    fn end_drop(database)                         // step 4
+    fn pause()                                    // until the restart, after a restore of the catalog
+}
+```
+
+`Export.Off` only drops tables. Which names are reserved is a plain function of the settings, and it holds with the export off too, because the directories stay. No routes in these slices, so no range of ids is needed; the REST catalog will ask for one. The metrics are Go's `arc_iceberg_…`.
+
+`pkg/iceberg` needs `compaction`, `storage` and SQLite. `ingest`, `compaction` and `lifecycle` must not need it in turn: they get a small service of their own (`wal.Flusher` is the model), and `app/` connects them.
+
+## 10. Slices
+
+1. **Format.** Avro, metadata, manifests, bounds. Fixtures: tables that Go Arc wrote, read by the port; tables that the port wrote, read by DuckDB and PyIceberg. Nothing in the server. This one decides whether the plan holds, so it comes first.
+2. **One table, with its whole life.** Create, add, remove, history, publishing, catalog rows, deleting old versions, sweeping and merging manifests, dropping, the table in section 6, and a crash at every step. Nothing in the server.
+3. **`current_files`** in `pkg/compaction`, built by its owner after the compaction's own work.
+4. **The export in the server.** Config, timed pass, reserved names, database delete, metrics, and the calls of the flush. From here on it can be used. Removals still have Go's gap, which is an error for the reader and never wrong rows. So `app/` does not offer it yet: `iceberg.enabled = true` stops the start with a text that says so.
+5. **`settle`** in compaction, recovery, retention and row delete. The server switches the export on when both readers have read a table after ingest, compaction, retention and a row delete.
+6. **Backup** of the metadata, and the pause after a restore. Until then the spec of the backup says that it is missing.
+
+## 11. Tests
+
+- The warehouse at the default, in a subdirectory `wh`, and in `a/b/wh`; beside it a database `wh-other`; prefixes `arc` and `arc2` with databases whose names begin alike; a storage root and a database directory that are links; a name with a space and one with `%`. From the first slice that has a warehouse.
+- The same rows through Arc, DuckDB's `iceberg_scan` (by the directory and by the metadata file) and PyIceberg (by the SQL catalog), after each kind of change in section 5, also with a filter on time and on a string, because that is where wrong bounds show. Columns with NaN, -0.0, nulls only, and strings that are cut inside a character.
+- An external reader that queries without a pause during flushes, compaction and retention: no wrong count, and no missing file when `settle` was in time.
+- A retention that gives up and shows its files again; an output that recovery discards after a snapshot named it; an output that cannot be read, once and for good, with new flushes on the same day.
+- Read errors while the catalog has no row: nothing in the warehouse changes. A copied warehouse: the original does not change.
+- Kills during commits, and at each step of a database delete, which is then created again.
+- Each line of the table in section 6; the clock going back by an hour.
+- A type conflict: jobs do not wait for that table.
+- A thousand commits: the number of files in the metadata directory has a limit.
+- Go Arc on the port's directory, and the port on Go's: the same table goes on, with the same `table-uuid`.
+- Damaged Avro and JSON files, with random bytes: an error, never the end of the server.
+
+## 12. Decided, and open
+
+- Publish first, then delete, with the limits of section 5.
+- PyIceberg is the second reader, in CI too, with pinned versions and hashes. DuckDB's extension is loaded by a script with a fixed SHA-256. Both only for tests.
+- A directory whose tables Go exported goes on with the same `table-uuid` and history. Where that is not possible, the start says why.
+- Open: how strict DuckDB, PyIceberg, Spark and Trino are. Slice 1 finds out for the first two. The Java library behind Spark and Trino should read a table once before slice 4 is merged.
