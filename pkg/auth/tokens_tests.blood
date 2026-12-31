@@ -194,9 +194,12 @@ test "a member of an RBAC team is refused while RBAC is missing" {
         let refused = try { check_supported()?; false } catch { e => e is .TeamMemberships(1) }
         assert refused
         let _ = sql.exec("DELETE FROM rbac_organizations", [])?
-        add("b", "u", "token_hash='$$2b$$10$$x'")?
-        check_supported()?
-        assert log.with_mutex({ mut v => v[v.len() - 1].starts_with("Level.Warn: Tokens with a bcrypt hash are refused") })
+        // A token from before PBKDF2, found by its prefix or not.
+        for prefix in [token_prefix("allmine"), LEGACY_PREFIX.clone()] {
+            let _ = sql.exec("INSERT INTO api_tokens (name, token_hash, token_prefix) VALUES (?, '$$2a$$10$$XajjQvNhvvRt5GSeFk1xFeyqRrsxkhBkUiQeg0dt.wU1qD4aFDcga', ?)", [sql.text(prefix), sql.text(prefix)])?
+            provide { Tokens.Database(TokensConfig {}) } { assert Tokens.verify("allmine") is .Some(_) && Tokens.verify("allmines") is .None }
+            let _ = sql.exec("DELETE FROM api_tokens WHERE name = ?", [sql.text(prefix)])?
+        }
     }
 }
 
@@ -462,4 +465,170 @@ priv fn hold(held: std.sync.Channel<i64>, free: std.sync.Channel<i64>) needs { s
     let _ = held.try_send(1)
     let _ = free.recv_timeout(5_000_000_000)
     sql.Db.rollback(id)?
+}
+
+test "without room for a slow check only a token with its own prefix is still found" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        // The old row comes first, so that it is in the way of the other one.
+        add("old", "old-token", "token_prefix='__legacy__'")?
+        add("new", "new-token", "")?
+        provide { Tokens.Database(TokensConfig { slow_checks: 0 }) } {
+            assert ask("new-token") is .Valid(t) && t.name == "new"
+            assert ask("old-token") is .Busy && Tokens.verify("old-token") is .None
+            assert ask("unknown") is .Busy
+            assert Tokens.stats().size == 1
+            let _ = sql.exec("DELETE FROM api_tokens WHERE name = 'old'", [])?
+            assert ask("unknown") is .Invalid
+        }
+        // SHA-256 is fast, so it needs no turn.
+        let _ = sql.exec("INSERT INTO api_tokens (name, token_hash, token_prefix) VALUES ('sha', ?, '__legacy__')", [sql.text("b49fdf56d321a48eccac2de56bd35a06a2fa87acebd3a8ffa130ab60fa087bd9")])?
+        provide { Tokens.Database(TokensConfig { slow_checks: 0 }) } {
+            assert ask("sha-token") is .Valid(_)
+            assert ask("unknown") is .Invalid
+        }
+    }
+}
+
+priv fn ask(token: str) -> Checked needs { Tokens } {
+    let cancel = server.Cancel.new()
+    defer cancel.release()
+    Tokens.check(token, cancel)
+}
+
+/// A state whose only turn for slow checks is taken, on a database with the token `old-token` from
+/// before prefixes.
+priv fn with_turn_taken() -> State needs { sql.Db, std.sys.Random, std.Log } fails { sql.Error, std.os.Errno, std.crypto.Pbkdf2Error, std.sys.IoError } {
+    migrate()?
+    add("old", "old-token", "token_prefix='__legacy__'")?
+    let s = State.new(TokensConfig { slow_checks: 1 })?
+    let _ = s.slow.try_acquire_one()
+    // What is cached later belongs to this generation.
+    s.invalidate()
+    s
+}
+
+priv fn State.ask(s: State, token: str) -> Checked needs { sql.Db, std.sys.Clock, std.Log } { s.check(token, || -> bool { false }) }
+
+priv fn await_slow(s: State, count: u64) needs { std.tasks.Tasks } {
+    scope {
+        let end = std.tasks.scope_token()
+        while s.in_slow.load(.SeqCst) < count { let _ = end.wait_timeout(1_000_000) }
+    }
+}
+
+test "requests wait for a slow check, up to four for each turn, joined ones included" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        let s = with_turn_taken()?
+        defer State.close(move s)
+        scope {
+            let first = fork { s.ask("old-token") is .Valid(_) }
+            let joined = fork { s.ask("old-token") is .Valid(_) }
+            let third = fork { s.ask("x") is .Invalid }
+            let fourth = fork { s.ask("x") is .Invalid }
+            await_slow(s, 4)
+            let refused = [s.ask("old-token") is .Busy, s.ask("x") is .Busy, s.ask("y") is .Busy]
+            s.slow.release(1)
+            assert (first.join_ok(), joined.join_ok(), third.join_ok(), fourth.join_ok()) == (true, true, true, true)
+            assert refused == [true, true, true]
+        }
+        assert s.slow.available_permits() == 1 && s.in_slow.load(.SeqCst) == 0
+        // It is cached now, so it needs no turn.
+        assert s.slow.try_acquire_one() && s.ask("old-token") is .Valid(_)
+    }
+}
+
+test "a request whose client leaves while it waits for a turn does not refuse the one that joined it" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        let s = with_turn_taken()?
+        defer State.close(move s)
+        let gone = std.sync.Shared.new_atomic<bool>(false)
+        defer gone.release_atomic()
+        scope {
+            let first = fork { s.check("old-token", || -> bool { gone.with({ a => a.load(.SeqCst) }) }) is .Busy }
+            await_slow(s, 1)
+            let second = fork { s.ask("old-token") is .Valid(_) }
+            await_slow(s, 2)
+            gone.with({ a => a.store(true, .SeqCst) })
+            let left = first.join_ok()
+            s.slow.release(1)
+            assert (left, second.join_ok()) == (true, true)
+        }
+        assert s.slow.available_permits() == 1 && s.in_slow.load(.SeqCst) == 0
+    }
+}
+
+test "a wait for a turn ends after two seconds" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    defer ns.release_atomic()
+    provide { std.Log.Null, std.tasks.PoolTasks, Hand(ns), std.sys.Random.Live, sql.sqlite.Memory } {
+        let s = with_turn_taken()?
+        defer State.close(move s)
+        scope {
+            let check = fork { s.ask("old-token") is .Busy }
+            await_slow(s, 1)
+            // The clock may be read for the first time only now, so it moves until the wait ends.
+            let end = std.tasks.scope_token()
+            while s.in_slow.load(.SeqCst) > 0 {
+                ns.with({ a => { let _ = a.fetch_add(2_000_000_000, .SeqCst) } })
+                let _ = end.wait_timeout(10_000_000)
+            }
+            assert check.join_ok()
+        }
+    }
+}
+
+test "a token that is revoked while it waits for a turn is refused" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        let s = with_turn_taken()?
+        defer State.close(move s)
+        scope {
+            let check = fork { s.ask("old-token") is .Invalid }
+            await_slow(s, 1)
+            let revoked = (sql.exec("UPDATE api_tokens SET enabled = 0", []) ?? 0) == 1
+            s.invalidate()
+            s.slow.release(1)
+            assert (revoked, check.join_ok()) == (true, true)
+        }
+    }
+}
+
+test "a turn is held until the check has ended" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        add_slow("token_prefix='__legacy__'")?
+        let s = State.new(TokensConfig { slow_checks: 1 })?
+        defer State.close(move s)
+        scope {
+            let check = fork { s.ask("t") is .Valid(_) }
+            await_slow(s, 1)
+            let end = std.tasks.scope_token()
+            while s.slow.available_permits() == 1 { let _ = end.wait_timeout(1_000_000) }
+            let _ = end.wait_timeout(20_000_000)
+            // The hash takes some tenths of a second.
+            let (held, running) = (s.slow.available_permits() == 0, s.in_slow.load(.SeqCst) == 1)
+            assert (held, running, check.join_ok()) == (true, true, true)
+        }
+    }
+}
+
+test "a token that was valid at its last slow check is not limited, until it is revoked" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        let s = with_turn_taken()?
+        defer State.close(move s)
+        // As bytes, which Go reads like text.
+        let _ = sql.exec("UPDATE api_tokens SET token_hash = CAST(token_hash AS BLOB)", [])?
+        s.slow.release(1)
+        assert s.ask("old-token") is .Valid(_) && !s.is_known(cache_key("x"))
+        // All places are taken.
+        let _ = s.in_slow.fetch_add(4, .SeqCst)
+        s.invalidate()
+        assert s.ask("old-token") is .Valid(_) && s.ask("x") is .Busy
+        let _ = sql.exec("UPDATE api_tokens SET enabled = 0", [])?
+        s.invalidate()
+        // Another row keeps the slow stage in use.
+        add("other", "other-token", "token_prefix='__legacy__'")?
+        assert s.ask("old-token") is .Invalid && s.ask("old-token") is .Busy
+        assert s.in_slow.load(.SeqCst) == 4
+    }
 }
