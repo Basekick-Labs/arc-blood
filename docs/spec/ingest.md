@@ -63,7 +63,7 @@ At most 5 reasons, then ` (and N more)`. The column part is missing when the key
 - 413 `Failed to decompress gzip data: decompressed payload exceeds 1MB limit (server.max_payload_size). Consider batching into smaller requests.` **[run]**; `zstd` likewise.
 - 413 zstd window over the cap but at most 32 MiB: `...: the zstd frame's 2MB window exceeds the 1MB limit (server...`. Over 32 MiB: 400 `Failed to decompress zstd data: failed to decompress zstd: the frame's window is larger than 32 MB; compress with level 20 or lower, without --long`.
 - 413 plain body over the cap: `Failed to read request body: payload exceeds 1MB limit (server...`. A body over `server.max_payload_size` is refused earlier by the HTTP server: when a client is still sending, it can see a connection reset instead of the 413. **[run]**
-- 400 corrupt: `Failed to decompress gzip data: unexpected EOF`, `...: gzip: invalid header`, `...: gzip: invalid checksum`.
+- 400 corrupt: `Failed to decompress gzip data: unexpected EOF`, `...: gzip: invalid header`, `...: gzip: invalid checksum`, `...: flate: corrupt input`. Zstd: `Failed to decompress zstd data: failed to decompress zstd: ` and the fault.
 - Sizes print as `1GB`, `1.5MB`, `10KB`, `12B`.
 
 **Failed buffer writes** (H:700-814). Measurements are written in name order, one buffer call each.
@@ -163,7 +163,7 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 | Row groups are larger than configured, and text statistics shorter than 4096 bytes, when a wide file's footer would pass its limit | Same limit. |
 | A sort key that starts with `_` is ignored | Go uses it when a flush holds a single batch. |
 | Bytes that are not UTF-8 become U+FFFD in every value | Blood text is always UTF-8. |
-| Text of damaged gzip and zstd bodies can differ after `Failed to decompress ... data: ` | Decompression is `gocompat`'s; its spec lists the cases. |
+| Damaged gzip and zstd bodies: the text after `Failed to decompress ... data: ` can differ, and a body both damaged and over the cap can rarely get 400 where Go gives 413, or the reverse | Decompression is `gocompat`'s; its spec has the cases. |
 
 ## 9. Results so far
 
@@ -183,13 +183,13 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 
 ## 11. Between units
 
-Exports: `Batch { time, columns }` and `Column { name, tag, values, valid }` (section 3; `values` is `parquet.Column.Values`, so a format that fills one depends on `parquet`); `write(db, measurement, batch)`, failing with refusal, content refusal, closing, schema churn or other; `flush_all`, `flush_scope(db, measurement)`, which waits; the answer texts, name checks and body decoding of section 1.
+Exports: `Batch { time, columns }` and `Column { name, tag, values, valid }` (section 3; `values` is `parquet.Column.Values`, so a format that fills one depends on `parquet`); `write(db, measurement, batch)`, failing with refusal, content refusal, closing, schema churn or other; `flush_all`, `flush_scope(db, measurement)`, which waits; the answer texts, the measurement check and the body decoding of section 1.
 
 Needs:
 - storage: `put(key, bytes)`, visible when it returns, never half written.
 - auth: write on anything, admin and any-token checks; `may_write(db, measurement)`, also used to hide stored column names.
 - core: the `ingest.*`, `server.max_payload_size` and `wal.*` keys.
-- `pkg/gocompat` (MessagePack unit): the JSON writer with Go's escapes and key order.
+- `pkg/gocompat` (MessagePack unit): JSON with Go's escapes and key order, quoting, name checks, decompression.
 - query: `file_published(db, measurement, hour)`, called when a file is stored and before `_schema/` changes, and `schema_changed(db, measurement)` after it did. In return query gets `resolve`, `is_complete` and `fields` for the `_schema/` file.
 - WAL: `append(db, payload)` before buffering returns tokens. Each is settled once: `mark_flushed` when every hour file of its flush is stored, `flush_failed` when one is not, `retract` when the write is refused. `record_intent` comes before a file is written. The WAL never replays an unsettled token of this process. This unit implements `flush_all` and `adopt_intent`, and exports `write_replayed(db, measurement, batch, token)`. Until row ranges are used, a flush that stores one hour and not another stores the first one again on replay; Go does not.
 - lifecycle: a stop step for the buffer that runs before the WAL's.
