@@ -222,7 +222,7 @@ Names and types are Go's, and `/metrics` is at most 250 ms behind. The service `
 | `repaired_length_entries_total` | entries read in spite of a damaged length, each time their file is read |
 | `partial_row_recovery_pending` | 1 when the last pass left a file with an entry of which it replayed only some rows, because the others were stored |
 | `records_preserved_total` | rows that a stopping server did not store and that the log has |
-| `dir_bytes`, `disk_free_bytes`, `disk_pressure`, `disk_pressure_rejections_total`, `disk_stat_errors_total` | see the disk gate. They stay 0 when `wal.disk_pressure_enabled` is false **[diff]** |
+| `dir_bytes`, `disk_free_bytes`, `disk_pressure`, `disk_pressure_rejections_total`, `disk_stat_errors_total` | see the disk gate. When `wal.disk_pressure_enabled` is false, only `dir_bytes` is kept |
 
 `registered_floor_lag`, `held_files`, `parked_files`, `parked_bytes`, `coverage_lost_total` and `coverage_refused_total` belong to clusters and stay 0.
 
