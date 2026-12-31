@@ -1,0 +1,210 @@
+# Backup and restore
+
+Reference: Go Arc at commit 047188b2 (`internal/backup`, `internal/api/backup_routes.go`, `cmd/arc/main.go`).
+**[run]** = observed by calling a build of that commit (local storage, single node). Untagged lines about Go are taken from the source only.
+
+Sections 1 to 3 describe Go's interface and files, which this port keeps so that each server can restore the other's backups. Sections 4 to 7 are the rules of this port. Nothing here is implemented yet.
+
+## 1. API
+
+Every route needs an admin token when authentication is on. With `backup.enabled = false` the routes do not exist.
+
+| Route | Answer |
+|---|---|
+| `POST /api/v1/backup` | 202 `{"message":"Backup started","status":"running"}`, with `databases` if the backup is limited to some [run] |
+| `GET /api/v1/backup` | 200 `{"backups":[...],"count":n}`, newest first [run] |
+| `GET /api/v1/backup/status` | 200 `{"status":"idle"}`, or the progress of the last operation [run] |
+| `GET /api/v1/backup/targets`, `POST /api/v1/backup/targets/check` | write checks of the destinations |
+| `GET /api/v1/backup/:id` | 200 the manifest, with `targets` and similar fields if it spans several; 400 `Invalid backup ID format`; 404 `Backup not found`; 503 if the destination cannot be read |
+| `DELETE /api/v1/backup/:id` | 200 `{"backup_id":"...","message":"Backup deleted"}`; 400, 404 and 503 as above |
+| `POST /api/v1/backup/restore` | 202 with `backup_id`, `message`, `mode`, `status`, `restart_required` when `arc.db` or the configuration is restored, and `staged` when `arc.db` is |
+
+- One operation runs at a time. A second one gets 409 `{"error":"A backup or restore operation is already in progress","status":...,"operation":...}`.
+- An id is `backup-YYYYMMDD-HHMMSS-` and 8 hex digits, and must match `^backup-\d{8}-\d{6}-[a-f0-9]{8}$`.
+- `POST /backup` accepts an empty body. A body needs `Content-Type: application/json`. Fields: `include_metadata` and `include_config` (both true by default, false with `databases`), `databases` (at most 256; unknown ones are 400 with `unknown_databases`). A limited backup never contains `arc.db`: asking for it is 400.
+- `POST /backup/restore` fields: `backup_id`, `confirm` (must be true), `restore_data` (default true), `restore_metadata` (default true), `restore_config` (default false), `mode`. While `auth.platform_token` is set, `restore_config` is 403.
+- An id that does not exist is still answered with 202, and the operation then fails [run].
+- The list also has `filtered_foreign` and `hint` when another instance wrote backups to the same place (`?include_foreign=true` lists them), `incomplete_runs` for runs without a manifest, and `warning` with `unreachable_targets`.
+
+## 2. Configuration
+
+| Key | Default |
+|---|---|
+| `backup.enabled` | true |
+| `backup.local_path` | `./data/backups` |
+| `backup.operation_timeout` | 2h |
+| `backup.default_target`, `backup.target_names`, `backup.targets.<name>.*` | empty: backups go to `backup.local_path` |
+
+A target name matches `^[a-z0-9_]{1,64}$`. Until named targets are ported, a configured target stops the start with a clear error instead of sending backups somewhere else.
+
+## 3. Files of a backup
+
+Below `<local_path>/<id>/`, directories 0700 and files 0600 [run]:
+
+| File | Content |
+|---|---|
+| `index.json` | Written first with `status: "started"`, at the end with `"complete"` |
+| `data/<storage key>` | Data files, schema anchors, `_compaction_state/` manifests |
+| `metadata/arc.db` | Copy of the SQLite database |
+| `config/arc.toml` | Copy of the configuration file, with its secrets |
+| `manifest-files.json` | `path`, `sha256`, `size_bytes`, `database`, `measurement`, `partition_time` and `created_at` of each data file |
+| `manifest.json` | Written last. A backup without it does not count as one |
+
+- JSON is Go's `encoding/json`. `manifest.json` and `index.json` are indented by 2 spaces; `manifest-files.json` is `{"version":1,"from_cluster_manifest":false,"files":[...]}` with a line break after each file, and the commas at the start of the next line.
+- `total_files` also counts files that Go skipped, so `total_files - skipped_files` are there. `total_files` and `total_size_bytes` include schema anchors, which are also counted in `auxiliary_files`; `databases` counts data files only [run].
+- `owner_instance_id` comes from `.arc-backup-instance-id`, a UUID in a 0600 file beside `arc.db`, created when it is missing.
+- Left out: `_compaction_staged/`, `_rehome_staged/`, `_delete_retired/`, and files that a note there calls replaced, if the replacement is there.
+- `_arc_write_check/` in the destination belongs to the write check and is no backup.
+
+## 4. Making a backup
+
+1. Take the only slot, choose the id, and check that the destination has room for everything.
+2. Flush the ingest buffer. Rows that were acknowledged before the request are in the backup; if the flush fails, so does the backup.
+3. Take `FileLocks.hold("")`, with a limit. Read and decode every compaction manifest, **then** finish interrupted compactions, with `OpenJobs.sync` before and after. (Recovery sets a damaged manifest aside, and a check after it would find nothing wrong.)
+4. List the data files, leave out those in `OpenJobs.hidden("")` (a delete has replaced them but not removed them yet) and the notes about them in `_delete_retired/`, and hard-link the others into `_backup_links/<id>/`. Then flush again and link the schema anchors: ingest stores a file before its anchor, so an anchor taken first could lack a column. Copy the manifests that are left. Release the hold.
+5. Copy from the links, computing SHA-256, and compare each size with the listing. Remove the links.
+6. Copy `arc.db` and the configuration.
+7. Sync every file and directory. Write `manifest-files.json`, then `manifest.json` (to a temporary name, synced, renamed), then `index.json` with `"complete"`.
+
+**Why links.** Ingest, compaction, delete and retention never change a published file in place: they write a new one, rename it, and remove names. So the links are one consistent state, and the server works normally during the copy. Compaction manifests can be rewritten under their name and are copied under the hold. If a link is refused, for whatever reason, the hold is kept until the copy is done; writes and queries go on, compaction and retention wait, and a delete gets 503.
+
+**Names of links and staged files** are numbers without an extension, with a list beside them. Go Arc's own backup copies every `.parquet` file below the storage root, and a long key would not fit below another directory.
+
+**Compaction manifests.** The backup fails before anything is copied if a manifest cannot be read or decoded, if recovery sets one aside or leaves one for later, or if a `.quarantined` one is there: nobody can tell then whether inputs and output hold the same rows. The error names the manifest and the table, and points to "A manifest that cannot be read" in [compaction.md](compaction.md). When the hold is kept, manifests are read again after the copy, and a difference fails the backup.
+
+**`arc.db`.** Blood's SQLite has no `VACUUM INTO`. The live file is never copied directly.
+
+- Up to 128 MiB: `Sqlite.export_bytes`. It is a consistent image, and writes to `arc.db` wait meanwhile. Measured on an M-series Mac with 300 inserts running: the slowest took 26 ms at 170 kB and 186 ms at 51 MB.
+- Above that, where `export_bytes` fails: rows are copied in pages inside one read transaction, on a connection of its own. (`Db.begin` on the shared pool would take the only writer.) Copied are tables, indexes, triggers, views, `sqlite_sequence` and `user_version`; triggers are created after the rows. Measured at 195 MB: 13 s, and the slowest of 3000 concurrent inserts took 40 ms. A table without rowid, or any other thing the copy does not know, fails the backup.
+- Every copy has mode 0600 from its first byte and is checked: same schema, `PRAGMA integrity_check` is `ok`, and for the row copy the same number of rows per table as in the read transaction.
+- `retention.db_path` and `continuous_query.db_path` can name other files than `auth.db_path`. Like Go, a backup contains only the last one; a log warning names each file that is left out.
+
+**Failure.** The backup fails if any requested part is missing: a file that cannot be read, `arc.db`, or the configuration file when the server was started with one. It then removes its own directory, so nothing is left to list or restore. After a kill there is a directory with `index.json` at `"started"` and no manifest; it appears in `incomplete_runs`, cannot be restored, and can be deleted. Links are removed at the next start.
+
+**Delete** removes `manifest.json` first, so a delete that stops half way leaves no backup that looks complete.
+
+## 5. Restoring data
+
+`mode` decides what happens to what is there:
+
+| `mode` | Effect |
+|---|---|
+| `merge` (default) | Adds missing files. Refused when that could store rows twice |
+| `append` | The same without that check |
+| `replace` | The databases of the backup contain exactly the backup's files afterwards. Other databases are not touched |
+
+**When rows could be stored twice.** This is decided for each measurement and UTC day, because compaction never crosses a day. A day is a risk if files would be added to it, and it has a live file that is not among those left after settling (below) and is not certainly new. Certainly new is only a file with exactly the name that ingest gives, with a time later than the start of the backup. A compacted file is never certainly new, nor is one with a rewrite suffix, although `ingest_file_time` gives a time for it. A file is also a risk if it would be added and has a row outside the hour of its directory, by the time range in its Parquet footer: Go's re-home job moves such rows into new files with ordinary names, maybe on another day. The refusal names the measurements and days, and says what `append` and `replace` would do.
+
+No check of names can see two cases, so the answer mentions them: `merge` brings back rows that were deleted since the backup, and rows that a client sent again are there twice.
+
+**Always refused**, before anything changes:
+
+- a file of the same name with another size or content;
+- a file that is missing in the backup or differs from its SHA-256 (anchors and compaction manifests have none in the backup; for them only readability is checked);
+- a manifest that cannot be read, or not enough room;
+- `replace`, if the backup says that it lacks something (`skipped_files`, `unaddressable_files` and similar are above 0), or if one of its databases has no data files. It would remove rows that the backup cannot give back;
+- `replace`, while the WAL is off and its directory has files: they would be replayed once it is on again.
+
+**Compaction manifests in the backup are settled, never restored.** If the output is in the backup with the size in the manifest, its inputs are left out. Otherwise the output is left out and all inputs must be there. Refused is anything else, a manifest whose input is the missing output of another one, and a backup with a `.quarantined` manifest. "The backup's files" are always those that are left after this.
+
+Steps:
+
+1. Take `FileLocks.hold("")` for the whole restore, with a limit. Read the live compaction manifests and finish interrupted compactions as in step 3 of section 4, with the same reasons to fail. Check all of the above.
+2. Copy every needed file to `_restore_staging/<id>/`, checking size and SHA-256. Stage `arc.db` and the configuration, each in the directory of the real file (links resolved), because it can be on another disk. Create the target directories. Sync.
+3. Seal the affected databases in the ingest buffer, sorted, each folded name once, with a short limit for each. Writes to them get 503 with `Retry-After: 1` from here on. In every mode a seal fails while the WAL still has rows of the database, so no row from before the restore can come back.
+4. `OpenJobs.close("restore", ...)` for these databases: new queries get 503. Then wait for the running ones.
+5. **List the files again**, because ingest went on until step 3. Repeat the check for duplicates, and decide now what to remove and what happens to the anchors. Copy the anchors and notes that will change to `_restore_old/<id>/`.
+6. Write the journal `_restore_state/<id>.json`, and a second copy of it in `_restore_old/<id>/`, both with a checksum: files to publish, `arc.db` and the configuration, each with path, size and SHA-256; files to remove; notes in `_delete_retired/` to remove; anchors. Write it under a temporary name, sync, rename, sync the directory. If that fails, remove it and sync before anything is undone; if this fails too, it counts as an error after the journal. **From here on the restore will be completed; before this point it has changed nothing.**
+7. Remove the notes, rename the staged files into place, write the anchors, move the old files to `_restore_old/<id>/` (`replace`), rename the staged `arc.db`, and replace the configuration last. Sync.
+8. Remove the journal and sync its directory. Only then: `unseal(seal, true)`, `OpenJobs.sync`, `OpenJobs.open`, release the hold, and remove the staging directory and `_restore_old/<id>/`. Queries come after `unseal`, which makes ingest read the anchors again.
+
+**Notes.** One in `_delete_retired/` names a file that a finished row delete still has to remove, and hides it from queries. It is removed only if its file is published by this restore or kept by `replace`: otherwise that task would delete a restored file. With `merge` and `append`, a hidden file that is still there keeps its note, or its rows would come back beside those of its replacement. Its functions are lifecycle's (`pkg/storage/retired.blood`).
+
+**An error before the journal**, also a limit that passes in step 1, 3 or 4, undoes the steps in reverse, with `unseal(seal, false)`, and removes staged files and directories that it created.
+
+**An error after the journal** is tried again. If it stays, the operation is `failed`, and the hold, the seals and the closed tables are **kept until a restart**: otherwise queries and compaction would work with half of the new files. The error says so, and that compaction, retention, deletes, backups and restores wait or fail for all databases until then. `backup.operation_timeout` and a stop of the server end the attempts, but release nothing.
+
+**Every part of step 7 can be repeated.** A file counts as published when its staged copy is gone and the target has the size and SHA-256 of the journal. The rename must never remove the target when a later sync fails, which `Storage.adopt` does, so it cannot be used here. If both copies are missing, that is an error; nothing is copied from the backup again.
+
+**After a kill.** The next start does this first, before `arc.db` is opened, the WAL is recovered or anything is served: with a journal, take `hold("")` and do steps 7 and 8; without one, remove the staging directory, `_restore_old/` and what was staged beside `arc.db` and the configuration, which have fixed name patterns. Temporary names of journals are ignored and removed. A journal that cannot be read or completed stops the start with a clear error. As long as there is a journal, Go Arc must not be started on the directory: it does not know about it. The hold needs an existing storage directory and a limit of at least 30 s, because a compaction process of the killed server can still be ending; if it does not come, the start fails with the reason that `FileLocks` gives. Without a journal no hold is taken.
+
+**A restore that cannot be finished.** Until step 8 nothing is deleted: moved files need no room, and everything from before is in `_restore_old/<id>/`. So there are two ways out. The message at the start, and the 503 of the closed databases, name the journal, the file, the reason, and these steps:
+
+| Situation | Steps | Cost |
+|---|---|---|
+| The disk is full, or a mount or a permission is wrong | Put that right and start Arc: it finishes the restore | None |
+| A staged file is missing or damaged | Copy it again from the backup to the name that the message gives, and start Arc. It checks the SHA-256 | None |
+| It should not be finished | Create an empty file `_restore_state/<id>.undo` and start Arc. It removes what the restore published, moves the old files, anchors and notes back, puts the old configuration back, and removes the staged `arc.db`. An undo that is cut off continues at the next start | The restore has no effect. No rows are lost: the databases took none in between |
+| The journal is damaged | Arc uses the second copy by itself | None |
+| Both copies are damaged | Move `_restore_state/`, `_restore_staging/` and `_restore_old/` out of the storage, start Arc, and restore again with `replace` | Rows written after the backup are only in the files of `_restore_old/`, without their names |
+
+Slice 4 tests every row of this table, and an undo after a kill at every step. `arc.db` itself is replaced only when the journal is gone, so an undo never has to bring it back.
+
+**Schema anchors.** Only measurements that get or lose files are touched. With `replace`, or if the measurement had no files, it gets the backup's anchor. If the backup has none, the live one is deleted. With `merge` and `append`, the live anchor and the backup's are merged as ingest merges them, and the result is never `complete`, also if only one of them exists. A measurement without files loses its anchor.
+
+**Answer.** Progress and log state the number of files and rows added and removed. If the WAL directory has `*.failed` files, they say that these may hold rows from before the restore; nothing replays those by itself.
+
+## 6. Restoring `arc.db` and the configuration
+
+`arc.db` is replaced at the next start, as in Go: `restart_required` and `staged` are true. Both `arc.db` and the configuration are staged as new files with mode 0600. An existing file or link under that name is never followed. Step 7 renames the staged database to `arc.db.pending-restore`.
+
+At the start, after an unfinished data restore and before `auth.prepare_db_file`, which would create a missing `arc.db`:
+
+1. Check the staged file: header, size (at least 512 bytes), `PRAGMA integrity_check`, and with authentication on, that this port supports its content. A missing table has no unsupported rows, and the file is not migrated. The check leaves no sidecar. The same checks run when the file is staged.
+2. Write `arc.db.cold-metadata-unverified`, which Go Arc reads. It comes first, so that no kill can lose it.
+3. If there is an `arc.db`: move its WAL into it. If that fails, for example because the database is damaged, its sidecars are kept with it. Remove the sidecars of an older `arc.db.before-restore`, rename `arc.db` to `arc.db.before-restore`, and **after it** its remaining sidecars.
+4. If there is no `arc.db`, an earlier start was cut off here: `arc.db.before-restore` stays as it is, and sidecars that are still beside the missing `arc.db` are renamed to belong to it.
+5. Make sure that no sidecar of `arc.db` is left, rename the staged file to `arc.db`, sync the directory, and log a warning that a restore was applied. An old WAL must never meet the new file.
+
+Sidecars are the `-wal`, `-shm` and `-journal` files.
+
+If the staged file fails a check, the server does not start, and `arc.db` is unchanged. The error says that removing `arc.db.pending-restore` keeps the current database. A damaged current database does not stop the restore that repairs it.
+
+**A restored `arc.db` brings back the state of that time.** Revoked tokens work again, and newer ones are gone. Continuous queries continue from their old position and can write windows again that are already there. The answer says both. `restore_metadata: false` leaves `arc.db` alone. `license_clock.json` is never restored.
+
+**`restore_config`** is refused before anything changes if:
+
+- the server was started without a configuration file, or the file or its directory cannot be written, or the file cannot be replaced by a rename (a mounted file, for example);
+- this port would not start with the restored file. Go Arc's can turn on features that are not ported;
+- its `storage.local_path` or a database path differs from the running one. The next start would then miss the journal or the staged `arc.db`.
+
+The current file is kept as `arc.toml.before-restore-<id>`, created with mode 0600 and never overwritten, also not when step 7 is repeated. The new one takes effect at the next start.
+
+## 7. Safety
+
+- Paths are built only from the keys found by listing `<id>/data/`, each checked by the storage's key rules. The `path` in `manifest-files.json` is only compared with them. `..`, absolute paths, symbolic links, names that differ only in case on a disk that ignores case, and keys that are too long are refused.
+- Only database data and `_schema/` are restored, and `_compaction_state/` is read. Any other key that starts with `_` or `.` is refused.
+- The destination must not be inside the storage directory, or the reverse.
+- Numbers from a manifest are checked before any arithmetic. `manifest-files.json` can have hundreds of megabytes and is read as a stream, with a limit for each entry. Older backups of Go do not have it; then only sizes from the listing are known, and the answer says that no checksum was compared.
+- A stop of the server ends a backup at the next file, and it then counts as failed. A restore stops before step 6 or completes.
+- `_backup_links/`, `_restore_staging/`, `_restore_state/` and `_restore_old/` begin with `_`, which Go Arc and this port do not treat as databases.
+
+## 8. Differences from Go
+
+| Case | Go | Here |
+|---|---|---|
+| Buffered rows | not in the backup [run] | flushed first |
+| Files that vanish or cannot be read | skipped up to 10 % | the backup fails |
+| `arc.db` or configuration cannot be copied | warning | the backup fails |
+| A failed backup | leaves its files | removes them |
+| Restore that is interrupted | leaves the files copied so far | completed at the next start, or without effect |
+| Restore that could store rows twice | adds the files | refused unless `append` is given |
+| `replace` on a single server | 400 | available |
+| `append` | 400 | available |
+| Compaction manifests of a backup | restored | settled during the restore |
+| Staged `arc.db` that is damaged | set aside, the old one is used | the server does not start |
+| `arc.db` check | `quick_check` | `integrity_check` |
+| Restored configuration | written as it is | refused if this port cannot start with it |
+
+Not ported yet: named targets, object stores as source or destination, the cold tier, Iceberg, clusters. A backup that needs one of them is refused with a clear error, never restored in part.
+
+## 9. Slices
+
+1. This spec.
+2. Formats, list, detail, delete, status, write check.
+3. Making a backup.
+4. Restoring data, with tests that kill the server at every step, undo a restore after each of them, and use several seals at once.
+5. `arc.db` and the configuration.
+6. Named targets and object stores.
+
+The conformance cases come before slice 2. Three of them cross over: Go restores a backup of this port, this port restores one of Go, and each applies an `arc.db` that the other has staged.

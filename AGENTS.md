@@ -45,11 +45,12 @@ The server stops in this order: requests, `finish_units`, background tasks, the 
 | arc_msgpack, gocompat | MessagePack, imports; Go-style JSON, names, decompression | 400-499 |
 | query, duckdb | Queries, query management; the DuckDB pool | 500-599 |
 | storage | Local, S3, Azure, GCS | none |
+| backup | Backup and restore | 600-699 |
 | compaction, cron | Compaction; cron schedules | 700-799 |
 | lifecycle | Databases, delete, retention, continuous queries | 800-899 |
 | conformance | Comparison with Go Arc | none |
 
-Not assigned yet: MQTT, backup, Iceberg, Flight SQL, tiering, audit log, clustering.
+Not assigned yet: MQTT, Iceberg, Flight SQL, tiering, audit log, clustering.
 
 ## Shared conventions
 
