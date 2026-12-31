@@ -42,7 +42,8 @@ The first match answers, as `{"error": ...}`. Nothing is written unless the row 
 | 17 | no rows | 400 `file contains no rows` |
 | 18 | no write slot within `ingest.import_queue_timeout_ms` | 503 `import rejected (retry): import refused: every import write slot on this node stayed busy for ingest.import_queue_timeout_ms; nothing was written, retry`, `X-Arc-Ingest-Refused: import_queue`, `Retry-After: 5` **[R]** |
 | 18b | the database is being deleted | 503 `import rejected (database is being deleted): nothing was written; send it again in a moment`, `Retry-After: 1` |
-| 18c | the buffer is full (`ingest.max_buffered_bytes`), or closing | 503 `import rejected (retry): <why>`; when full, `X-Arc-Ingest-Refused: buffer_full` and `Retry-After: 5` **[R]** |
+| 18c | the buffer is full (`ingest.max_buffered_bytes`) | 503 `Write rejected (retry): <why>`, `X-Arc-Ingest-Refused: buffer_full`, `Retry-After: 5` **[R]** |
+| 18d | the buffer is closing | 503 `import rejected (retry): <why>` |
 | 19 | a write fails before any row is written | 400 for the content, else 503: `failed to ingest CSV data: <why>`; with `Retry-After: 5` when the log refuses it **[R]** |
 | 20 | a write fails after that | 500 `import stopped after writing <n> rows; running the whole file again writes them again: <why>` with `rows_written`, `stopped_at_measurement` and `written_measurements`. The rows stay **[R]** |
 | 21 | the last flush fails | 500 `failed to flush imported data; the rows were accepted and may still be stored, check before running the file again: <why>` **[R]** |
