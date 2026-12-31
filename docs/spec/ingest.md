@@ -106,12 +106,14 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 
 ## 4. Buffer (W)
 
-- Key `db/measurement`, FNV-1a over `ingest.shard_count` shards (W:1679). A buffer holds batches with one signature: the sorted `name:type` list of stored columns.
-- **Size**: when rows >= `max_buffer_size` after an append, the whole buffer goes to the flush queue, so files can hold more. A full queue leaves the rows buffered, to be queued later; nothing is dropped (W:3095).
-- **Age**: `max_buffer_age_ms` after the buffer's first row (W:5415).
-- **Schema change**: a batch with another signature flushes the old buffer first, inline; after 8 tries 503 (W:3479, 3756). Writes with alternating column sets make many small files.
-- **Admin flush, shutdown**: all buffers, synchronously. Shutdown stops accepting, waits up to half of `flush_timeout_seconds` for running flushes, and uses the rest to flush what is left (W:8180).
-- A failed flush is logged and counted. Its rows leave memory: only the WAL still has them. Do not describe this as a retry.
+- Key `db/measurement`. A buffer holds batches with one signature: the sorted `name:type` list of stored columns. Go spreads the keys over `ingest.shard_count` locks (W:1679); the port has one lock, held only to move batches, and accepts the key without effect.
+- **Tasks**: rows leave a buffer as a task with an id, which is pending from that moment until its rows are stored or lost. Everything that waits for a flush waits for ids.
+- **Size**: when rows >= `max_buffer_size` after an append, the whole buffer goes to the flush queue, so files can hold more. When the queue is full the rows stay buffered, and the first free worker takes the oldest such buffer; nothing is dropped (W:3095).
+- **Age**: `max_buffer_age_ms` after the buffer's first row (W:5415). Workers of their own do this, so a backfill does not delay other measurements. One measurement has at most one aged flush at a time.
+- **Schema change**: a batch with other columns sends the old buffer to the queue. Writes with alternating columns make many small files.
+- **Admin flush**: all buffers, or those of one database or measurement, and every flush of them that already runs or waits. It answers when all have ended, and fails when one of them failed.
+- **Shutdown**, `close(budget)`: refuses writes, queues everything, waits for the workers. The budget is half of `server.shutdown_timeout` (`cmd/arc/main.go`, `SetCloseBudget`). When it ends, a running flush stops after its current file, and what has not started is lost. It says whether everything since the start was stored: only then may the WAL be purged.
+- **Failure**: each file has `flush_timeout_seconds`. An hour that fails does not stop the later ones; three failures in a row do. A failed flush is reported and counted, and its rows leave memory: only the WAL still has them. Do not describe this as a retry.
 
 ## 5. Flush and Parquet
 
@@ -132,7 +134,7 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 |---|---|---|
 | `max_buffer_size` | 50000 rows | 2 |
 | `max_buffer_age_ms` | 5000 | 2 |
-| `shard_count` | 32 | 2 |
+| `shard_count` | 32; no effect | 2 |
 | `flush_workers` | 2 x CPUs, 8 to 64 | 2 |
 | `flush_queue_size` | 4 x workers, at least 100 | 2 |
 | `flush_timeout_seconds` | 30 per file; <= 0 is 30 | 2 |
@@ -162,6 +164,9 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 | Column order is `time`, then byte order of names | Go's order comes from map iteration and varies between runs **[run]**. Readers match by name. |
 | Data page v1, not v2 | The Blood writer has only v1. DuckDB 1.5.6, arrow-go and a running Go Arc read the files; `union_by_name` with Go files works. **[run]** Go Arc's hourly and daily compaction of 12 writes, 9 stored by Blood and 3 by Go, gave the same rows as when Go stored all 12, repeated rows removed. **[run]** |
 | No `ARROW:schema` footer key; `created_by` differs | Same types are read without it. **[run]** |
+| A schema change does not wait for the store: the old buffer is queued, and the write waits only while the queue is full, 503 after `flush_timeout_seconds` | Go flushes inside the request and answers 503 after 8 tries. |
+| The admin flush also waits for flushes that were queued or running | Go waits only for the buffers it takes itself, so rows written before the call can still be missing after it. |
+| Writes are refused from the start of the shutdown step | Go takes them until its buffer closes. |
 | Equal rows keep arrival order | Go does the same except in a time-only sort of fewer than 4096 rows, whose order is unspecified. |
 | A point is dropped when it has a value over 32 MiB, or would give its measurement more than 65,534 columns or 16 MiB of column names in one write | One Parquet page holds 64 MiB and one footer 128 MiB. Go writes these. Here one such value would fail the flush of the whole buffer, with other clients' rows. The partial-write answer names the reason. Every format that builds a `Batch` must apply `MAX_VALUE_BYTES`, `MAX_COLUMNS` and `MAX_NAME_BYTES`. |
 | Row groups are larger than configured, and text statistics shorter than 4096 bytes, when a wide file's footer would pass its limit | Same limit. |
@@ -188,16 +193,16 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 
 ## 11. Between units
 
-Exports: `Batch { time, columns }` and `Column { name, tag, values, valid }` (section 3; `values` is `parquet.Column.Values`, so a format that fills one depends on `parquet`); `Points`, for formats that make points (section 3), and `Drop.other`, for a reason in their own words; `write(db, measurement, batch)`, failing with refusal, content refusal, closing, schema churn or other; `flush_all`, `flush_scope(db, measurement)`, which waits; the answer texts, the measurement check and the body decoding of section 1.
+Exports: `Batch { time, columns }` and `Column { name, tag, values, valid }` (section 3; `values` is `parquet.Column.Values`, so a format that fills one depends on `parquet`); `Points`, for formats that make points (section 3), and `Drop.other`, for a reason in their own words; the service `Buffer`: `write(db, measurement, batch)`, failing with `Closing`, `Churn` (both 503) or `Content` (400), `flush_all(scope, budget)`, `close(budget)`, `stats()`; `run_background()`, which runs its workers; the answer texts, the measurement check and the body decoding of section 1.
 
 Needs:
-- storage: `put(key, bytes)`, visible when it returns, never half written.
+- storage: `write(.Hot, key, bytes)`, visible when it returns, never half written, and `admit_names`; both through the service `FlushStore`.
 - auth: write on anything, admin and any-token checks; `may_write(db, measurement)`, also used to hide stored column names.
 - core: the `ingest.*`, `server.max_payload_size` and `wal.*` keys.
 - `pkg/gocompat` (MessagePack unit): JSON with Go's escapes and key order, quoting, name checks, decompression.
-- query: `file_published(db, measurement, hour)`, called when a file is stored and before `_schema/` changes, and `schema_changed(db, measurement)` after it did. In return query gets `resolve`, `is_complete` and `fields` for the `_schema/` file.
-- WAL: `append(db, payload)` before buffering returns tokens. Each is settled once: `mark_flushed` when every hour file of its flush is stored, `flush_failed` when one is not, `retract` when the write is refused. `record_intent` comes before a file is written. The WAL never replays an unsettled token of this process. This unit implements `flush_all` and `adopt_intent`, and exports `write_replayed(db, measurement, batch, token)`. Until row ranges are used, a flush that stores one hour and not another stores the first one again on replay; Go does not.
-- lifecycle: a stop step for the buffer that runs before the WAL's.
+- query: `file_published(db, measurement, hour)`, called when a file is stored, or may have been, and before `_schema/` changes, and `schema_changed(db, measurement)` after it did. In return query gets `resolve`, `is_complete` and `fields` for the `_schema/` file.
+- WAL: `append(db, payload)` before buffering returns tokens. Each is settled once: `mark_flushed` when every hour file of its flush is stored, `flush_failed` when one is not, `retract` when the write is refused. `record_intent` names a file that holds every row of its tokens, because recovery drops all of them when it finds the file; a flush of several hours records none until row ranges are used. The WAL never replays an unsettled token of this process. This unit implements `flush_all` and `adopt_intent`, and exports `write_replayed(db, measurement, batch, token)`. Until row ranges are used, a flush that stores one hour and not another stores the first one again on replay; Go does not.
+- lifecycle: the app calls `Buffer.close` when no request runs any more, before the WAL's stop and before it cancels any task. A store on the network fails in a cancelled scope.
 
 `POST /api/v1/write/prometheus`, which Go registers with these routes (H:127), belongs to this unit and gets its own spec section with its slice. Imports, TLE included, belong to the MessagePack unit and use this unit's decoding.
 

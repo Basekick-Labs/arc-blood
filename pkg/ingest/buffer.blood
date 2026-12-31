@@ -9,31 +9,44 @@ namespace ingest
 pub struct BufferOptions {
     pub max_buffer_size: i64 = 50_000
     pub max_buffer_age_ms: i64 = 5_000
+    /// At least 2, and at most a sixth of the task pool.
     pub flush_workers: i64 = 16
     pub flush_queue_size: i64 = 100
-    /// For one file. 0 or less is 30.
+    /// For one file. 0 or less is 30, and more than a day is a day.
     pub flush_timeout_seconds: i64 = 30
     pub sort_keys: SortKeys = SortKeys {}
     pub file: FileOptions = FileOptions {}
 }
 
+/// `share`: how many workers may store queued rows at a time, and how many aged ones.
 @derive(Copy)
-priv struct Limits { max_rows: u64, age_ns: u64, workers: u64, queue: u64, file_ns: i64 }
+priv struct Limits { max_rows: u64, age_ns: u64, workers: u64, share: u64, queue: u64, file_ns: i64 }
 
 const SECOND: i64 = 1_000_000_000
-const MAX_WORKERS: i64 = 1024
 
-priv fn limits_of(o: BufferOptions) -> Limits {
-    let workers = if o.flush_workers <= 0 { 16 } else { std.num.min(o.flush_workers, MAX_WORKERS) }
+/// `pool` is how many tasks can run at once. A worker takes one for good and a second one for the
+/// timeout of a file; when they run out, HTTP requests and timeouts stand still.
+priv fn limits_of(o: BufferOptions, pool: u64) -> Limits {
+    let asked: u64 = if o.flush_workers <= 0 { 16 } else { o.flush_workers.to_u64() }
+    let workers = std.num.clamp(asked, 2, std.num.max(pool / 6, 2))
     let queue = if o.flush_queue_size <= 0 { 100 } else { o.flush_queue_size }
     let seconds = if o.flush_timeout_seconds <= 0 { 30 } else { std.num.min(o.flush_timeout_seconds, 86_400) }
     Limits {
         max_rows: std.num.max(o.max_buffer_size, 1).to_u64(),
         age_ns: std.num.clamp(o.max_buffer_age_ms, 0, 86_400_000).to_u64() * 1_000_000,
-        workers: workers.to_u64(),
+        workers,
+        share: workers - std.num.max(workers / 4, 1),
         queue: queue.to_u64(),
         file_ns: seconds * SECOND,
     }
+}
+
+priv fn effective_limits(o: BufferOptions) -> Limits needs { std.tasks.Tasks, std.Log } {
+    let l = limits_of(o, std.tasks.Tasks.carrier_limit())
+    if o.flush_workers > 0 && o.flush_workers.to_u64() != l.workers {
+        std.Log.info("ingest.flush_workers adjusted to what the task pool allows", [.Int("configured", o.flush_workers), .Int("used", l.workers.to_i64())])
+    }
+    l
 }
 
 /// A file that a flush stored, or may have stored: with `sure` false the store reported an error,
@@ -92,6 +105,23 @@ pub enum WriteError {
     Content { message: str }
 }
 
+/// Which rows a flush is about.
+@derive(Eq, Show)
+pub enum FlushScope {
+    All
+    Database(str)
+    /// Database, measurement.
+    Measurement(str, str)
+}
+
+priv fn FlushScope.has(f: FlushScope, key: str) -> bool {
+    match f {
+        .All => true,
+        .Database(d) => names_of(key).0 == d,
+        .Measurement(d, m) => key == "$d/$m",
+    }
+}
+
 @derive(Eq, Show)
 pub struct FlushError { pub message: str }
 
@@ -106,11 +136,13 @@ pub struct BufferStats {
     pub stored_files: u64 = 0
     pub lost_rows: u64 = 0
     pub failed_flushes: u64 = 0
-    /// Buffers that were full while the queue had no room.
+    /// Buffers that became full while the queue had no room.
     pub deferred: u64 = 0
 }
 
 priv struct Buf {
+    /// Grows with every new buffer, so the order of ids is the order of deadlines.
+    id: u64
     batches: Vec<Batch>
     rows: u64
     signature: str
@@ -118,16 +150,20 @@ priv struct Buf {
     since: u64
 }
 
+@derive(Copy, Eq)
+priv enum Cause { Queued, Aged }
+
 priv struct Task {
     id: u64
     key: str
     batches: Vec<Batch>
     rows: u64
+    cause: Cause
 }
 
-/// A caller of `flush_all`: the tasks it waits for, and how they ended.
+/// A caller of `flush_all`: the tasks it still waits for, and how the others ended.
 priv struct Waiter {
-    ids: Vec<u64>
+    left: Map<u64, bool>
     failed: u64
     error: str
 }
@@ -138,24 +174,40 @@ priv enum Phase { Open, Closing, Abandoned }
 priv struct State {
     /// By `database/measurement`: neither name can hold a slash.
     buffers: std.SecureMap<str, Buf>
+    /// Buffers by id, for their deadline. Those of a key in `aging` are not here.
+    due: std.BTreeMap<u64, str>
+    /// Full buffers that found no room in the queue, by id.
+    full: std.BTreeMap<u64, str>
     queue: std.VecDeque<Task>
+    /// Keys that have a task in the queue beyond its limit.
+    over: std.SecureMap<str, u64>
     pending: Map<u64, str>
     /// Keys whose aged rows are being stored: a slow store must not collect many tasks of one key.
     aging: std.SecureMap<str, bool>
     waiters: Map<u64, Waiter>
     next_id: u64
     phase: Phase
+    /// Workers that run, and what they are storing.
+    workers: u64
+    queued_running: u64
+    aged_running: u64
+    /// Calls of `close` that still wait: the last one gives up what is left.
+    closers: u64
     stats: BufferStats
-    /// Set and replaced whenever a task settles or the phase changes.
+    /// Set and replaced whenever a task ends, a queued one leaves room for its key, or the phase
+    /// changes.
     changed: std.sync.Shared<std.sync.WaitFlag>
 }
 
 priv fn new_state() -> std.sync.Shared<std.sync.Mutex<State>> needs { std.sys.Random } fails { std.sys.IoError } {
     let buffers: std.SecureMap<str, Buf> = std.SecureMap.new()?
+    let over: std.SecureMap<str, u64> = std.SecureMap.new()?
     let aging: std.SecureMap<str, bool> = std.SecureMap.new()?
     std.sync.Shared.new_mutex(State {
-        buffers: move buffers, queue: std.VecDeque.new(), pending: Map.new(), aging: move aging, waiters: Map.new(),
-        next_id: 0, phase: .Open, stats: BufferStats {}, changed: std.sync.Shared.new(std.sync.WaitFlag.new()),
+        buffers: move buffers, due: std.BTreeMap.new(), full: std.BTreeMap.new(), queue: std.VecDeque.new(), over: move over,
+        pending: Map.new(), aging: move aging, waiters: Map.new(), next_id: 0, phase: .Open,
+        workers: 0, queued_running: 0, aged_running: 0, closers: 0,
+        stats: BufferStats {}, changed: std.sync.Shared.new(std.sync.WaitFlag.new()),
     })
 }
 
@@ -166,21 +218,23 @@ priv fn end_state(move s: std.sync.Shared<std.sync.Mutex<State>>) {
     }
 }
 
-priv fn new_wake() -> std.sync.Channel<()> { std.sync.Channel.new(MAX_WORKERS.to_u64()) }
+priv fn new_wake() -> std.sync.Channel<()> { std.sync.Channel.new(1024) }
 
 priv fn end_wake(move c: std.sync.Channel<()>) { std.sync.Channel.release(move c) }
 
 /// Takes a buffer's rows out as a task that is pending from now on.
-priv fn State.detach(mut s: State, key: str) -> Option<Task> {
+priv fn State.detach(mut s: State, key: str, cause: Cause) -> Option<Task> {
     let .Some(b) = s.buffers.remove(key) else { return .None }
+    let _ = s.due.remove(b.id)
+    let _ = s.full.remove(b.id)
     s.next_id += 1
     s.pending.insert(s.next_id, key.clone())
     s.stats.buffered_rows -= b.rows
-    .Some(Task { id: s.next_id, key: key.clone(), batches: std.mem.take(mut b.batches), rows: b.rows })
+    .Some(Task { id: s.next_id, key: key.clone(), batches: std.mem.take(mut b.batches), rows: b.rows, cause })
 }
 
 priv fn State.detach_to_queue(mut s: State, key: str) {
-    if s.detach(key) is .Some(t) { s.queue.push_back(move t) }
+    if s.detach(key, .Queued) is .Some(t) { s.queue.push_back(move t) }
 }
 
 /// Wakes everyone who waits for `changed`. The caller sets the flag after it left the lock.
@@ -193,47 +247,41 @@ priv fn announce(move flag: std.sync.Shared<std.sync.WaitFlag>) {
     std.sync.Shared.release(move flag)
 }
 
-/// The oldest buffer that `pick` accepts.
-priv fn State.oldest(s: State, pick: |str, Buf| -> bool) -> Option<(str, u64)> {
-    let keys = s.buffers.keys_view()
-    let bufs = s.buffers.values_view()
-    let best: Option<u64> = .None
-    for i in 0..keys.len() {
-        if !pick(keys[i], bufs[i]) { continue }
-        if best is .Some(k) && bufs[k].since <= bufs[i].since { continue }
-        best = .Some(i)
-    }
-    let .Some(i) = best else { return .None }
-    .Some((keys[i].clone(), bufs[i].since))
+priv enum Step {
+    /// With a flag to announce when a writer may wait for what this task left.
+    Run(Task, Option<std.sync.Shared<std.sync.WaitFlag>>)
+    Wait(u64)
+    Stop
 }
-
-priv enum Step { Run(Task), Wait(u64), Stop }
 
 /// Longest sleep of a worker with nothing to wait for; a wake ends it.
 const IDLE_NS: u64 = 3_600_000_000_000
 
-/// Work for a flush worker: the queue, then buffers that were full while the queue was, too.
-priv fn State.flush_step(mut s: State, l: Limits) -> Step {
-    if s.queue.pop_front() is .Some(t) { return .Run(move t) }
-    if s.phase != .Open { return .Stop }
-    let full = s.oldest({ _, b => b.rows >= l.max_rows })
-    if full is .Some(f) {
-        if s.detach(f.0) is .Some(t) { return .Run(move t) }
+/// Work for a worker: the queue first, then the buffer with the oldest rows when it is due. Each
+/// has workers left for it when the other has much to store: a backfill does not hold up everybody
+/// else's rows. `Stop` means that the worker has left.
+priv fn State.next(mut s: State, l: Limits, now: u64) -> Step {
+    let open = s.phase == .Open
+    if !open || s.queued_running < l.share {
+        if s.queue.pop_front() is .Some(t) {
+            s.queued_running += 1
+            while s.queue.len() < l.queue && s.full.pop_first() is .Some(f) { s.detach_to_queue(f.1) }
+            let roomy = s.over.get_view_str(t.key) is .Some(id) && id == t.id
+            if !roomy { return .Run(move t, .None) }
+            let _ = s.over.remove(t.key)
+            return .Run(move t, .Some(s.next_change()))
+        }
     }
-    .Wait(IDLE_NS)
-}
-
-/// Work for an age worker. These are apart from the flush workers, so a backfill that keeps those
-/// busy does not hold up everybody else's rows.
-priv fn State.age_step(mut s: State, l: Limits, now: u64) -> Step {
-    if s.phase != .Open { return .Stop }
-    let oldest = s.oldest({ k, _ => !s.aging.contains_str(k) })
-    let .Some(f) = oldest else { return .Wait(IDLE_NS) }
-    let due = std.u64.saturating_add(f.1, l.age_ns)
+    if !open { s.workers -= 1; return .Stop }
+    if s.aged_running >= l.share { return .Wait(IDLE_NS) }
+    let .Some(first) = s.due.first_key_value_cloned() else { return .Wait(IDLE_NS) }
+    let since = if s.buffers.get_view_str(first.1) is .Some(b) { b.since } else { now }
+    let due = std.u64.saturating_add(since, l.age_ns)
     if due > now { return .Wait(due - now) }
-    let .Some(t) = s.detach(f.0) else { return .Wait(0) }
-    s.aging.insert(f.0.clone(), true)
-    .Run(move t)
+    let .Some(t) = s.detach(first.1, .Aged) else { return .Wait(0) }
+    s.aging.insert(first.1.clone(), true)
+    s.aged_running += 1
+    .Run(move t, .None)
 }
 
 priv struct Outcome {
@@ -244,20 +292,33 @@ priv struct Outcome {
 }
 
 /// The end of a task: its rows are stored or lost, and those who wait for it hear about it.
-priv fn settle(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64, rows: u64, o: Outcome, aged: Option<str>) {
+priv fn State.end(mut s: State, id: u64, rows: u64, o: Outcome) {
+    let _ = s.pending.remove(id)
+    s.stats.stored_rows += o.stored
+    s.stats.stored_files += o.files
+    let failed = !o.error.is_empty()
+    if failed {
+        s.stats.failed_flushes += 1
+        s.stats.lost_rows += rows - o.stored
+    }
+    let waiting = s.waiters.values_view_mut()
+    for i in 0..waiting.len() {
+        if waiting[i].left.remove(id) is .None { continue }
+        if !failed { continue }
+        if waiting[i].failed == 0 { waiting[i].error = o.error.clone() }
+        waiting[i].failed += 1
+    }
+}
+
+priv fn settle(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64, rows: u64, o: Outcome, cause: Cause, key: str) {
     announce(state.with_mutex { mut s =>
-        let _ = s.pending.remove(id)
-        if aged is .Some(k) { let _ = s.aging.remove(k) }
-        s.stats.stored_rows += o.stored
-        s.stats.stored_files += o.files
-        if !o.error.is_empty() {
-            s.stats.failed_flushes += 1
-            s.stats.lost_rows += rows - o.stored
-            let waiting = s.waiters.values_view_mut()
-            for i in 0..waiting.len() {
-                if !waiting[i].ids.contains(id) { continue }
-                if waiting[i].failed == 0 { waiting[i].error = o.error.clone() }
-                waiting[i].failed += 1
+        s.end(id, rows, o)
+        match cause {
+            .Queued => s.queued_running -= 1,
+            .Aged => {
+                s.aged_running -= 1
+                let _ = s.aging.remove(key)
+                if s.buffers.get_view_str(key) is .Some(b) { s.due.insert(b.id, key.clone()) }
             }
         }
         s.next_change()
@@ -271,9 +332,9 @@ priv fn names_of(key: str) -> (str, str) {
 }
 
 /// Stores a task's rows and settles it.
-priv fn run_task(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, move t: Task, aged: bool)
+priv fn run_task(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, move t: Task)
     needs { FlushStore, storage.NameTime, std.sys.Clock, FlushEvents, std.tasks.Tasks } {
-    let Task { id, key, batches, rows } = move t
+    let Task { id, key, batches, rows, cause } = move t
     let (db, measurement) = names_of(key)
     let out = store(state, l, o, db, measurement, move batches)
     if !out.error.is_empty() {
@@ -282,7 +343,7 @@ priv fn run_task(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: Bu
             rows_stored: out.stored, files_stored: out.files, error: out.error.clone(),
         })
     }
-    settle(state, id, rows, out, if aged { .Some(key.clone()) } else { .None })
+    settle(state, id, rows, out, cause, key)
 }
 
 /// Files that may fail one after another before the rest of the flush is given up: a store that is
@@ -300,7 +361,7 @@ priv fn store(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: Buffe
     let failures: u64 = 0
     while files.left() > 0 {
         if state.with_mutex({ mut s => s.phase == .Abandoned }) {
-            out.error = "stopped: the time for the shutdown is over"
+            out.error = STOPPED
             break
         }
         let f = match move (try files.next()) {
@@ -348,33 +409,32 @@ priv fn put(path: str, body: [u8], ns: i64) -> str needs { FlushStore, std.tasks
 pub shareable service Buffer {
     /// Takes the rows. They are in memory only: a crash loses them unless the WAL has them.
     fn write(database: str, measurement: str, move batch: Batch) fails { WriteError };
-    /// Stores what was written before the call (to one database, or to all) and waits for it, also
-    /// for flushes that were already running.
-    fn flush_all(database: Option<str>, budget_ns: u64) fails { FlushError };
+    /// Stores what was written before the call and waits for it, also for flushes that were
+    /// already running.
+    fn flush_all(which: FlushScope, budget_ns: u64) fails { FlushError };
     /// Refuses new rows and stores the rest. True when nothing was lost since the start. Call it
-    /// when no request runs any more and before the workers' scope is cancelled: a store on the
-    /// network fails in a cancelled scope.
+    /// when no request runs any more, in a scope that is not cancelled: a store on the network
+    /// fails in a cancelled one. When no worker runs, it stores the rows itself.
     fn close(budget_ns: u64) -> bool;
     fn stats() -> BufferStats;
-    /// How many tasks [[run_background]] starts of each kind.
+    /// How many tasks [[run_background]] starts.
     fn worker_count() -> u64;
-    fn flush_worker();
-    fn age_worker();
+    /// Stores rows until the buffer is closed and empty, or its scope is cancelled.
+    fn worker();
 }
 
 pub layer Buffer.Live(move o: BufferOptions): Buffer
-    needs { FlushStore, storage.NameTime, std.sys.Clock, std.sys.Random, FlushEvents, std.tasks.Tasks } fails { std.sys.IoError } {
-    let l: Limits = limits_of(o)
+    needs { FlushStore, storage.NameTime, std.sys.Clock, std.sys.Random, FlushEvents, std.tasks.Tasks, std.Log } fails { std.sys.IoError } {
+    let l: Limits = effective_limits(o)
     let state: std.sync.Shared<std.sync.Mutex<State>> = new_state()?
     defer end_state(move state)
-    let work: std.sync.Channel<()> = new_wake()
-    defer end_wake(move work)
-    let ages: std.sync.Channel<()> = new_wake()
-    defer end_wake(move ages)
+    let wake: std.sync.Channel<()> = new_wake()
+    defer end_wake(move wake)
 
     fn write(database: str, measurement: str, move batch: Batch) fails { WriteError } {
         if batch.rows() == 0 { return }
         if batch.fault() is .Some(why) { fail .Content { message: "the write has $why" } }
+        check_names(database, measurement)?
         admit(database, measurement)?
         let signature = batch.signature()
         let key = "$database/$measurement"
@@ -384,9 +444,8 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
             let now = std.sys.Clock.now()
             let step = state.with_mutex { mut s => s.accept(l, key, signature, mut hold, now) }
             match move step {
-                .Taken { queued, fresh } => {
-                    if queued { let _ = work.try_send(()) }
-                    if fresh { let _ = ages.try_send(()) }
+                .Taken { wakes } => {
+                    if wakes { let _ = wake.try_send(()) }
                     return
                 }
                 .Closing => fail .Closing,
@@ -400,37 +459,47 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         }
     }
 
-    fn flush_all(database: Option<str>, budget_ns: u64) fails { FlushError } {
-        let (id, tasks): (u64, u64) = state.with_mutex { mut s => s.start_waiter(database) }
-        for _ in 0..std.num.min(tasks, l.workers) { let _ = work.try_send(()) }
-        let done = wait_for(state, budget_ns, .Waiter(id))
+    fn flush_all(which: FlushScope, budget_ns: u64) fails { FlushError } {
+        let (id, tasks): (u64, u64) = state.with_mutex { mut s => s.start_waiter(which) }
+        for _ in 0..std.num.min(tasks, l.workers) { let _ = wake.try_send(()) }
+        let end = std.u64.saturating_add(std.sync.wait_clock_ns(), budget_ns)
+        let _ = wait_for(state, end, .Waiter(id))
         let w = state.with_mutex { mut s => s.waiters.remove(id) }
         let .Some(w) = move w else { return }
         if w.failed > 1 { fail FlushError { message: "${w.failed} flushes failed; the first: ${w.error}" } }
         if w.failed == 1 { fail FlushError { message: w.error.clone() } }
-        if !done { fail FlushError { message: "flushes are still running" } }
+        if !w.left.is_empty() { fail FlushError { message: "flushes are still running" } }
     }
 
     fn close(budget_ns: u64) -> bool {
+        let end = std.u64.saturating_add(std.sync.wait_clock_ns(), budget_ns)
+        // Workers that see the phase change stay until the queue is empty; those that left before
+        // it are not counted any more.
+        let alone = std.sync.Atomic.new(0u64)
         announce(state.with_mutex { mut s =>
             if s.phase == .Open { s.phase = .Closing }
+            s.closers += 1
             for k in s.buffers.keys() { s.detach_to_queue(k) }
+            if s.workers == 0 { alone.store(std.num.min(s.queue.len(), l.workers), .Release) }
             s.next_change()
         })
-        work.close()
-        ages.close()
-        if !wait_for(state, budget_ns, .Everything) {
-            let left = state.with_mutex { mut s => s.abandon() }
+        wake.close()
+        scope {
+            let helpers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..alone.load(.Acquire) { helpers.push_linear(fork { work(state, l, o, wake) }) }
+            let _ = wait_for(state, end, .Everything)
+            let left = state.with_mutex { mut s => s.end_close() }
+            if !left.is_empty() { announce(state.with_mutex { mut s => s.next_change() }) }
             for t in move left {
                 let (db, measurement) = names_of(t.key)
                 FlushEvents.lost(LostRows {
                     database: move db, measurement: move measurement,
-                    rows: t.rows, rows_stored: 0, files_stored: 0, error: "stopped: the time for the shutdown is over",
+                    rows: t.rows, rows_stored: 0, files_stored: 0, error: STOPPED,
                 })
             }
-            return false
+            Vec.drain_with(move helpers) { move t => t.join_ok() }
         }
-        state.with_mutex { mut s => s.stats.failed_flushes == 0 && s.phase == .Closing }
+        state.with_mutex { mut s => s.stats.failed_flushes == 0 && s.phase == .Closing && s.pending.is_empty() }
     }
 
     fn stats() -> BufferStats {
@@ -445,92 +514,105 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
 
     fn worker_count() -> u64 { l.workers }
 
-    fn flush_worker() {
-        loop {
-            match move state.with_mutex({ mut s => s.flush_step(l) }) {
-                .Run(t) => {
-                    // The queue has room again, and a writer may be waiting for that.
-                    announce(state.with_mutex { mut s => s.next_change() })
-                    run_task(state, l, o, move t, false)
-                }
-                .Stop => return,
-                .Wait(ns) => if !sleep(state, work, ns) { return },
-            }
-        }
-    }
+    fn worker() { work(state, l, o, wake) }
+}
 
-    fn age_worker() {
-        loop {
-            let now = std.sys.Clock.now()
-            match move state.with_mutex({ mut s => s.age_step(l, now) }) {
-                .Run(t) => {
-                    // This worker may be busy for long: another one has to watch the next deadline.
-                    let _ = ages.try_send(())
-                    run_task(state, l, o, move t, true)
-                }
-                .Stop => return,
-                .Wait(ns) => if !sleep(state, ages, ns) { return },
+priv fn work(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, wake: std.sync.Channel<()>)
+    needs { FlushStore, storage.NameTime, std.sys.Clock, FlushEvents, std.tasks.Tasks } {
+    state.with_mutex { mut s => s.workers += 1 }
+    loop {
+        // Always false on simulated time, where the wait below notices it.
+        if std.tasks.scope_cancelled() && leave(state) { return }
+        let now = std.sys.Clock.now()
+        match move state.with_mutex({ mut s => s.next(l, now) }) {
+            .Run(t, room) => {
+                // This worker may be busy for long: another one looks for more work and watches the
+                // next deadline.
+                let _ = wake.try_send(())
+                if move room is .Some(flag) { announce(move flag) }
+                run_task(state, l, o, move t)
             }
+            .Stop => return,
+            // Closed: by `close`, or because this scope is cancelled.
+            .Wait(ns) => if wake.recv_timeout(ns) is .Err(.Closed) && leave(state) { return },
         }
     }
 }
 
-/// Waits for a wake or for `ns`. False when the worker's scope is cancelled.
-priv fn sleep(state: std.sync.Shared<std.sync.Mutex<State>>, wake: std.sync.Channel<()>, ns: u64) -> bool {
-    if !(wake.recv_timeout(ns) is .Err(.Closed)) { return true }
-    // `close` closes the channel too, and then the worker has to look at the queue once more.
-    state.with_mutex { mut s => s.phase != .Open }
+/// A worker whose scope is cancelled leaves its rows to `close`. When that has begun it stays: `close`
+/// counts on it.
+priv fn leave(state: std.sync.Shared<std.sync.Mutex<State>>) -> bool {
+    state.with_mutex { mut s =>
+        if s.phase != .Open { return false }
+        s.workers -= 1
+        true
+    }
 }
 
 priv enum Accepted {
-    Taken { queued: bool, fresh: bool }
-    /// The buffer holds other columns and the queue has no room for it.
+    /// `wakes`: a worker has to look, for a task or for the first deadline.
+    Taken { wakes: bool }
+    /// The buffer holds other columns, and the one before it still waits for a worker.
     Full(std.sync.Shared<std.sync.WaitFlag>)
     Closing
 }
 
 /// Puts the batch into its buffer. A buffer with other columns goes to the queue first, in the
-/// same step, so no other writer can get in between.
+/// same step, so no other writer can get in between. It may go beyond the queue's limit once for
+/// each key: only writes that keep changing the columns of one measurement ever wait.
 priv fn State.accept(mut s: State, l: Limits, key: str, signature: str, mut hold: Option<Batch>, now: u64) -> Accepted {
     if s.phase != .Open { return .Closing }
-    let queued = false
+    let wakes = false
     let other = if s.buffers.get_view_str(key) is .Some(b) { b.signature != signature } else { false }
     if other {
-        if s.queue.len() >= l.queue { return .Full(s.changed.share()) }
+        let beyond = s.queue.len() >= l.queue
+        if beyond && s.over.contains_str(key) { return .Full(s.changed.share()) }
         s.detach_to_queue(key)
-        queued = true
+        if beyond { s.over.insert(key.clone(), s.next_id) }
+        wakes = true
     }
-    let .Some(batch) = std.mem.take(mut hold) else { return .Taken { queued, fresh: false } }
+    let .Some(batch) = std.mem.take(mut hold) else { return .Taken { wakes } }
     let rows = batch.rows()
-    let fresh = !s.buffers.contains_str(key)
-    let at = s.buffers.ensure_str(key, Buf { batches: [], rows: 0, signature: signature.clone(), since: now })
+    if !s.buffers.contains_str(key) {
+        s.next_id += 1
+        s.buffers.insert(key.clone(), Buf { id: s.next_id, batches: [], rows: 0, signature: signature.clone(), since: now })
+        if !s.aging.contains_str(key) {
+            // Later buffers have later deadlines, so one worker that watches the first is enough.
+            if s.due.is_empty() { wakes = true }
+            s.due.insert(s.next_id, key.clone())
+        }
+    }
+    let at = s.buffers.ensure_str(key, Buf { id: 0, batches: [], rows: 0, signature: "", since: now })
     let bufs = s.buffers.values_view_mut()
     bufs[at].batches.push(move batch)
     bufs[at].rows += rows
     s.stats.buffered_rows += rows
     if bufs[at].rows >= l.max_rows {
+        let id = bufs[at].id
         if s.queue.len() < l.queue {
             s.detach_to_queue(key)
-            queued = true
-        } else { s.stats.deferred += 1 }
+            wakes = true
+        } else if !s.full.contains(id) {
+            s.full.insert(id, key.clone())
+            s.stats.deferred += 1
+        }
     }
-    .Taken { queued, fresh }
+    .Taken { wakes }
 }
 
 /// Puts the matching buffers in the queue, beyond its limit if need be, and starts waiting for
-/// them and for every task of these databases that is already pending.
-priv fn State.start_waiter(mut s: State, database: Option<str>) -> (u64, u64) {
-    let prefix = if database is .Some(d) { "$d/" } else { "" }
+/// them and for every matching task that is already pending.
+priv fn State.start_waiter(mut s: State, which: FlushScope) -> (u64, u64) {
     let tasks: u64 = 0
     for k in s.buffers.keys() {
-        if k.starts_with(prefix) { s.detach_to_queue(k); tasks += 1 }
+        if which.has(k) { s.detach_to_queue(k); tasks += 1 }
     }
-    let ids: Vec<u64> = []
+    let left: Map<u64, bool> = Map.new()
     for id in s.pending.keys() {
-        if s.pending.get_view(id) is .Some(k) && k.starts_with(prefix) { ids.push(id) }
+        if s.pending.get_view(id) is .Some(k) && which.has(k) { left.insert(id, true) }
     }
     s.next_id += 1
-    s.waiters.insert(s.next_id, Waiter { ids: move ids, failed: 0, error: "" })
+    s.waiters.insert(s.next_id, Waiter { left: move left, failed: 0, error: "" })
     (s.next_id, tasks)
 }
 
@@ -540,31 +622,29 @@ priv enum Goal { Waiter(u64), Everything }
 priv fn State.reached(s: State, goal: Goal) -> bool {
     match goal {
         .Everything => s.pending.is_empty(),
-        .Waiter(id) => {
-            let .Some(w) = s.waiters.get_view(id) else { return true }
-            for t in w.ids { if s.pending.contains(t) { return false } }
-            true
-        }
+        .Waiter(id) => if s.waiters.get_view(id) is .Some(w) { w.left.is_empty() } else { true },
     }
 }
 
-/// Gives up what no worker has started, and tells the running ones to stop after their file.
-priv fn State.abandon(mut s: State) -> Vec<Task> {
-    s.phase = .Abandoned
+const STOPPED: str = "stopped: the time for the shutdown is over"
+
+/// The end of one `close`. When something is left and no other `close` still waits for it, what no
+/// worker has started is given up, and the running flushes stop after their file.
+priv fn State.end_close(mut s: State) -> Vec<Task> {
+    s.closers -= 1
     let left: Vec<Task> = []
+    if s.closers > 0 || s.pending.is_empty() { return left }
+    s.phase = .Abandoned
     while s.queue.pop_front() is .Some(t) {
-        let _ = s.pending.remove(t.id)
-        s.stats.lost_rows += t.rows
-        s.stats.failed_flushes += 1
+        s.end(t.id, t.rows, Outcome { error: STOPPED })
         left.push(move t)
     }
     left
 }
 
-/// Waits until `goal`, looking again whenever a task settles. False when the time is over or the
-/// caller's scope is cancelled.
-priv fn wait_for(state: std.sync.Shared<std.sync.Mutex<State>>, budget_ns: u64, goal: Goal) -> bool {
-    let end = std.u64.saturating_add(std.sync.wait_clock_ns(), budget_ns)
+/// Waits until `goal`, looking again whenever a task ends. False when the time is over or the
+/// caller's scope is cancelled before that.
+priv fn wait_for(state: std.sync.Shared<std.sync.Mutex<State>>, end: u64, goal: Goal) -> bool {
     loop {
         let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = state.with_mutex { mut s =>
             if s.reached(goal) { .None } else { .Some(s.changed.share()) }
@@ -575,6 +655,15 @@ priv fn wait_for(state: std.sync.Shared<std.sync.Mutex<State>>, budget_ns: u64, 
         std.sync.Shared.release(move flag)
         if !woken { return false }
     }
+}
+
+/// Refuses names that cannot be one component of a path: `a/b` would share the files of another
+/// measurement, and `..` would fail every flush.
+priv fn check_names(database: str, measurement: str) fails { WriteError } {
+    if database.contains("/") { fail .Content { message: "database name cannot be stored: database ${gocompat.quote(std.bytes.of_str(database))} contains \"/\"" } }
+    if measurement.contains("/") { fail .Content { message: "measurement name cannot be stored: measurement ${gocompat.quote(std.bytes.of_str(measurement))} contains \"/\"" } }
+    if (try storage.validate_key_segment(database)) is .Err(e) { fail .Content { message: "database name cannot be stored: ${e.text}" } }
+    if (try storage.validate_key_segment(measurement)) is .Err(e) { fail .Content { message: "measurement name cannot be stored: ${e.text}" } }
 }
 
 /// Refuses a name that storage has in another spelling. When storage cannot tell right now, the
@@ -588,15 +677,13 @@ priv fn admit(database: str, measurement: str) needs { FlushStore } fails { Writ
     }
 }
 
-/// Runs the workers. It returns when [[Buffer.close]] has emptied the buffer.
+/// Runs the workers. It returns when [[Buffer.close]] has emptied the buffer, or soon after its scope
+/// is cancelled; [[Buffer.close]] then stores what is left.
 pub fn run_background() needs { Buffer, std.tasks.Tasks } {
     let n = Buffer.worker_count()
     scope {
         let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        for _ in 0..n {
-            ts.push_linear(fork { Buffer.flush_worker() })
-            ts.push_linear(fork { Buffer.age_worker() })
-        }
+        for _ in 0..n { ts.push_linear(fork { Buffer.worker() }) }
         Vec.drain_with(move ts) { move t => t.join_ok() }
     }
 }
