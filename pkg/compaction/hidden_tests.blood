@@ -1,0 +1,121 @@
+namespace compaction
+
+const OLD: str = "db/cpu/2026/04/01/05/a.parquet"
+const NEW: str = "db/cpu/2026/04/01/05/a_rewrite_1.parquet"
+
+enum DeleteStep { Hide, Remove, Removed, Show, Close, Swap, Open }
+
+fn take(step: DeleteStep) needs { storage.Storage, OpenJobs } fails { storage.Error } {
+    match step {
+        .Hide => OpenJobs.hide([OLD]),
+        .Remove => storage.Storage.delete(.Hot, OLD)?,
+        .Removed => OpenJobs.removed([OLD]),
+        .Show => OpenJobs.show([OLD]),
+        .Close => OpenJobs.close("restore", "db", "a restore runs"),
+        .Swap => {
+            put(NEW, 1)?
+            storage.Storage.delete(.Hot, OLD)?
+        },
+        .Open => OpenJobs.open("restore", "db"),
+    }
+}
+
+test "two equal views see the same files, at any moments of a removal or a restore" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } {
+            let lives: Vec<Vec<DeleteStep>> = [[.Hide, .Remove, .Removed], [.Hide, .Show], [.Close, .Swap, .Open]]
+            let answered: u64 = 0
+            for steps in lives {
+                for first: u64 in 0..steps.len() + 1 {
+                    for last: u64 in first..steps.len() + 1 {
+                        let files: std.sync.Shared<std.sync.Mutex<std.BTreeMap<str, Vec<u8>>>> = std.sync.Shared.new_mutex(std.BTreeMap.new())
+                        defer std.sync.Shared.release_mutex(move files)
+                        provide { Shelf(std.sync.Shared.share(files)) } { provide { OpenJobs.Live, FileLocks.Live("") } {
+                            put(OLD, 1)?
+                            sync_now()?
+                            for i: u64 in 0..first { take(steps[i])? }
+                            let before = OpenJobs.view("db/cpu/")
+                            let was = listed_without(before.excluded)?
+                            let same = true
+                            for i: u64 in first..last {
+                                take(steps[i])?
+                                if listed_without(before.excluded)? != was { same = false }
+                            }
+                            if OpenJobs.view("db/cpu/") == before && before.refuse is .None {
+                                answered += 1
+                                assert same
+                            }
+                        } }
+                    }
+                }
+            }
+            // 5 of the first, 3 of the second, and before and after the third.
+            assert answered == 10
+        }
+    }
+}
+
+fn listed_without(excluded: Vec<str>) -> Vec<str> needs { storage.Storage } fails { storage.Error } {
+    storage.Storage.list_keys(.Hot, "db/cpu/")?.filter { f => !excluded.contains(f) }
+}
+
+test "hidden files stay hidden until they are removed or shown" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())), OpenJobs.Live, FileLocks.Live("") } {
+            put(OLD, 1)?
+            // What an earlier server has left is not known yet.
+            assert (try OpenJobs.hidden("")) is .Err(_)
+            sync_now()?
+            OpenJobs.hide([OLD, input_key(0)])
+            OpenJobs.hide([OLD])
+            let seen = OpenJobs.view("db/cpu/")
+            assert seen.excluded.len() == 2 && seen.excluded.contains(OLD) && seen.excluded.contains(input_key(0)) && seen.changes == 0 && !OpenJobs.is_open("db/cpu/")
+            assert OpenJobs.view("db/cpu2/").excluded.is_empty()
+            assert OpenJobs.hidden("")?.len() == 2 && OpenJobs.hidden("db/cpu/2026/04/01/05/")? == [OLD] && OpenJobs.hidden("db/mem/")?.is_empty() && OpenJobs.hidden("db/cp")?.is_empty() && OpenJobs.hidden("db/cpu")?.len() == 2
+            // A sync reads manifests only.
+            sync_now()?
+            assert OpenJobs.hidden("")?.len() == 2
+            let generation = OpenJobs.generation()
+            OpenJobs.removed([OLD])
+            OpenJobs.show([input_key(0)])
+            assert OpenJobs.view("db/cpu/") == OpenView { excluded: [], changes: 2 } && OpenJobs.generation() > generation
+        }
+    }
+}
+
+test "a closed table is refused until each owner has opened it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())), OpenJobs.Live, FileLocks.Live("") } {
+            sync_now()?
+            OpenJobs.close("restore", "db/", "a restore runs")
+            OpenJobs.close("row delete", "db/cpu/", "a note cannot be read")
+            OpenJobs.close("restore", "db/", "a restore failed")
+            assert refusal_of("db/cpu/") == "a restore failed" && refusal_of("db/mem/") == "a restore failed" && refusal_of("db2/cpu/") == ""
+            assert OpenJobs.is_open("db/cpu/") && !OpenJobs.is_open("db2/cpu/")
+            // Another prefix or another owner opens nothing.
+            OpenJobs.open("restore", "db/cpu/")
+            OpenJobs.open("row delete", "db/")
+            assert refusal_of("db/cpu/") == "a restore failed"
+            OpenJobs.open("restore", "db/")
+            assert refusal_of("db/cpu/") == "a note cannot be read" && refusal_of("db/mem/") == ""
+            OpenJobs.open("row delete", "db/cpu/")
+            assert refusal_of("db/cpu/") == ""
+            OpenJobs.close("restore", "db", "one database")
+            assert refusal_of("db/cpu/") == "one database" && refusal_of("db2/cpu/") == ""
+            OpenJobs.open("restore", "db/")
+            assert refusal_of("db/cpu/") == ""
+            OpenJobs.close("restore", "spoke/db", "one database of a spoke")
+            assert refusal_of("spoke/db/cpu/") == "one database of a spoke" && refusal_of("db/cpu/") == ""
+            OpenJobs.close("restore", "", "everything")
+            assert refusal_of("db/cpu/") == "everything"
+        }
+    }
+}
+
+fn refusal_of(measurement: str) -> str needs { OpenJobs } { OpenJobs.view(measurement).refuse ?? "" }

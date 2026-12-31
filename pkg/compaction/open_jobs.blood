@@ -6,10 +6,12 @@ namespace compaction
 pub struct OpenView {
     /// Storage keys to leave out. Usually none.
     pub excluded: Vec<str>,
-    /// Counts the jobs of the measurement that are over.
+    /// Goes up when files of the measurement have come or gone: a job is over, a hidden file is removed
+    /// or shown, a table is opened again.
     pub changes: u64,
     /// Set when rows may count twice and nobody can tell which: do not answer the query. The text is
-    /// for the client, and in the log already. Each `view` looks again, so this ends by itself.
+    /// for the client. It is in the log already, except when the table was closed by its owner. Each
+    /// `view` looks again.
     pub refuse: Option<str> = .None,
 }
 
@@ -32,7 +34,8 @@ pub shareable service OpenJobs {
     /// `measurement` is `database/name/`.
     fn view(measurement: str) -> OpenView;
     /// Whether a job of this measurement is not over, or may not be. An answer read now must not be
-    /// cached: files appear and disappear without any other sign.
+    /// cached: files appear and disappear without any other sign. Hiding files does not count: that
+    /// changes `generation`.
     fn is_open(measurement: str) -> bool;
     /// Changes with every change of the set of jobs, for a cache of planned statements.
     fn generation() -> u64;
@@ -55,6 +58,22 @@ pub shareable service OpenJobs {
     /// the job is over, whatever the manifest says.
     fn distrust(output: str);
     fn is_distrusted(output: str) -> bool;
+    /// Queries leave these files out from now on, although they are still in storage. Whoever hides a
+    /// file removes it, after `wait_for_readers`, and keeps its hold until then. When it stops
+    /// early, it calls `show` for what is left (best in a `defer`), or these rows are gone until a
+    /// restart and then come back: nothing is remembered here.
+    fn hide(files: Vec<str>);
+    /// Queries read these files again: the removal was given up.
+    fn show(files: Vec<str>);
+    /// These hidden files are removed.
+    fn removed(files: Vec<str>);
+    /// The hidden files under `prefix`, for whoever lists files to rewrite, delete or copy them. Ask
+    /// with a hold of these files. It fails until queries can read: before that nobody knows them.
+    fn hidden(prefix: str) -> Vec<str> fails { Busy };
+    /// Queries under `prefix` are refused with `why` until the same owner opens the same prefix.
+    /// Closing it again changes the text.
+    fn close(owner: str, prefix: str, why: str);
+    fn open(owner: str, prefix: str);
     /// Why queries cannot read yet. They are refused with this.
     fn not_ready(why: str);
     /// How many manifests cannot be read. A list that fails counts as one more. For the metric
@@ -73,6 +92,8 @@ priv struct OpenJob {
     distrusted: bool = false,
 }
 
+priv struct Closed { owner: str, prefix: str, why: str }
+
 priv struct OpenSet {
     jobs: Vec<OpenJob>,
     changes: std.BTreeMap<str, u64>,
@@ -86,6 +107,11 @@ priv struct OpenSet {
     /// The outputs that storage did not answer about, to log each of them once.
     silent: Vec<str>,
     distrusted: Vec<str>,
+    /// Files that are in storage and do not count.
+    hidden: Vec<str>,
+    /// How often a table was opened again.
+    opened: u64,
+    closed: Vec<Closed>,
 }
 
 /// A manifest that cannot be read. An empty `record` stands for all of them: they cannot be listed.
@@ -120,11 +146,11 @@ pub layer OpenJobs.Live: OpenJobs needs { storage.Storage, std.Log, std.sys.Cloc
         }
         if again { read_manifests(set, 1) }
         // Storage is asked without the lock.
-        let (jobs, changes, refuse) = set.with_mutex { mut s =>
-            let refuse: Option<str> = if s.ready { s.unread_text(measurement) } else { .Some(waiting_text(s.waits_for)) }
+        let (jobs, hidden, changes, refuse) = set.with_mutex { mut s =>
+            let refuse: Option<str> = if s.ready { s.refusal(measurement) } else { .Some(waiting_text(s.waits_for)) }
             let jobs = s.jobs.filter { j => j.output.starts_with(measurement) }
             for i: u64 in 0..jobs.len() { jobs[i].distrusted = s.distrusted.contains(jobs[i].output) }
-            (jobs, s.changes.get_cloned(measurement) ?? 0, refuse)
+            (jobs, s.hidden.filter { f => f.starts_with(measurement) }, (s.changes.get_cloned(measurement) ?? 0) + s.opened, refuse)
         }
         let excluded: Vec<str> = []
         for j in jobs {
@@ -134,25 +160,19 @@ pub layer OpenJobs.Live: OpenJobs needs { storage.Storage, std.Log, std.sys.Cloc
                 .Ok(keys) => for f in keys { excluded.push(f.clone()) },
                 .Err(e) => {
                     why = e.text.clone()
-                    refuse = .Some(silent_text(job.output))
+                    if refuse is .None { refuse = .Some(silent_text(job.output)) }
                 },
             }
-            let news = set.with_mutex { mut s => s.answered(job.output, why.is_empty()) }
-            if news {
-                if why.is_empty() {
-                    std.Log.info("It is known again which files hold the rows of a compaction job", [.Str("output", job.output)])
-                } else {
-                    std.Log.error(silent_text(job.output), [.Str("output", job.output), .Str("error", why)])
-                }
-            }
+            log_answer(set, job.output, why)
         }
+        for f in hidden { excluded.push(f.clone()) }
         excluded.sort()
         OpenView { excluded, changes, refuse }
     }
 
     fn is_open(measurement: str) -> bool {
         set.with_mutex { mut s =>
-            let open = !s.ready || s.unread_text(measurement) is .Some(_)
+            let open = !s.ready || s.refusal(measurement) is .Some(_)
             for j in s.jobs { if j.output.starts_with(measurement) { open = true } }
             open
         }
@@ -198,6 +218,49 @@ pub layer OpenJobs.Live: OpenJobs needs { storage.Storage, std.Log, std.sys.Cloc
     fn distrust(output: str) {
         set.with_mutex { mut s =>
             if !s.distrusted.contains(output) { s.distrusted.push(output.clone()) }
+            s.generation += 1
+        }
+    }
+
+    fn hide(files: Vec<str>) {
+        set.with_mutex { mut s =>
+            for f in files { if !s.hidden.contains(f) { s.hidden.push(f.clone()) } }
+            s.generation += 1
+        }
+    }
+
+    fn show(files: Vec<str>) { set.with_mutex { mut s => s.not_hidden(files) } }
+
+    fn removed(files: Vec<str>) { set.with_mutex { mut s => s.not_hidden(files) } }
+
+    fn hidden(prefix: str) -> Vec<str> fails { Busy } {
+        let under = with_slash(prefix)
+        let found: Option<Vec<str>> = set.with_mutex { mut s => if s.ready { .Some(s.hidden.filter { f => f.starts_with(under) }) } else { .None } }
+        let .Some(files) = found else { fail Busy { prefix: "", reason: "the server has just started and does not know yet which files a DELETE has left" } }
+        files
+    }
+
+    fn close(owner: str, prefix: str, why: str) {
+        let under = with_slash(prefix)
+        set.with_mutex { mut s =>
+            let found = false
+            for i: u64 in 0..s.closed.len() {
+                if s.closed[i].owner == owner && s.closed[i].prefix == under {
+                    s.closed[i].why = why.clone()
+                    found = true
+                }
+            }
+            if !found { s.closed.push(Closed { owner: owner.clone(), prefix: under.clone(), why: why.clone() }) }
+            s.generation += 1
+        }
+    }
+
+    fn open(owner: str, prefix: str) {
+        let under = with_slash(prefix)
+        set.with_mutex { mut s =>
+            s.closed = s.closed.filter { c => c.owner != owner || c.prefix != under }
+            // A query that looked before it was closed must look again.
+            s.opened += 1
             s.generation += 1
         }
     }
@@ -284,7 +347,21 @@ priv fn OpenSet.unread_text(s: OpenSet, measurement: str) -> Option<str> {
     .None
 }
 
-priv fn new_open_set() -> OpenSet { OpenSet { jobs: [], changes: std.BTreeMap.new(), generation: 0, unread: [], looked: 0, looking: false, ready: false, waits_for: "", silent: [], distrusted: [] } }
+/// Why queries of a measurement are refused, besides what storage says about single files.
+priv fn OpenSet.refusal(s: OpenSet, measurement: str) -> Option<str> {
+    for c in s.closed { if measurement.starts_with(c.prefix) || c.prefix.starts_with(measurement) { return .Some(c.why.clone()) } }
+    s.unread_text(measurement)
+}
+
+/// A query that looked before this must look again, also when it saw the same files left out.
+priv fn OpenSet.not_hidden(mut s: OpenSet, files: [str]) {
+    for f in files {
+        s.hidden = s.hidden.filter { h => h != f }
+        s.over(f)
+    }
+}
+
+priv fn new_open_set() -> OpenSet { OpenSet { jobs: [], changes: std.BTreeMap.new(), generation: 0, unread: [], looked: 0, looking: false, ready: false, waits_for: "", silent: [], distrusted: [], hidden: [], opened: 0, closed: [] } }
 
 /// Keeps what the manifest says. The job can have ended since it was asked for.
 priv fn OpenSet.learn(mut s: OpenSet, output: str, m: Manifest) {
@@ -293,6 +370,16 @@ priv fn OpenSet.learn(mut s: OpenSet, output: str, m: Manifest) {
             s.jobs[i].inputs = m.input_files.clone()
             s.jobs[i].size = .Some(m.output_size)
         }
+    }
+}
+
+/// Logs once that storage does not answer about `output`, and once when it does again.
+priv fn log_answer(set: std.sync.Shared<std.sync.Mutex<OpenSet>>, output: str, why: str) needs { std.Log } {
+    if !set.with_mutex({ mut s => s.answered(output, why.is_empty()) }) { return }
+    if why.is_empty() {
+        std.Log.info("It is known again which files hold the rows of a table", [.Str("output", output)])
+    } else {
+        std.Log.error(silent_text(output), [.Str("output", output), .Str("error", why)])
     }
 }
 
@@ -374,6 +461,12 @@ pub layer OpenJobs.None: OpenJobs {
     fn let_queries_read() {}
     fn distrust(_output: str) {}
     fn is_distrusted(_output: str) -> bool { false }
+    fn hide(_files: Vec<str>) {}
+    fn show(_files: Vec<str>) {}
+    fn removed(_files: Vec<str>) {}
+    fn hidden(_prefix: str) -> Vec<str> fails { Busy } { [] }
+    fn close(_owner: str, _prefix: str, _why: str) {}
+    fn open(_owner: str, _prefix: str) {}
     fn not_ready(_why: str) {}
     fn unread() -> u64 { 0 }
 }
