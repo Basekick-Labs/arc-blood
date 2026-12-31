@@ -20,7 +20,7 @@ fn soon(ready: () -> bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
 /// lock of the active file until both are done, so this waits for it. Call it before files are counted.
 fn wait_for_rotation(log: Log) { let _ = log.active.with({ mut a => a.number }) }
 
-enum Part { Purging, Foreign, Stubborn, Unclear, Asked, Late, Marks, Ends, Appears, Vanishes, Returns }
+enum Part { Purging, Foreign, Stubborn, Unclear, Asked, Quick, Copies, Late, Marks, Ends, Appears, Vanishes, Returns }
 
 /// Files of so few bytes that each entry closes its file.
 fn keep_house(part: Part, files: [(str, Vec<u8>)], failures: [(str, u64)]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error, std.sys.IoError } {
@@ -48,7 +48,7 @@ fn keep_house(part: Part, files: [(str, Vec<u8>)], failures: [(str, u64)]) needs
         let_go(move log)
     }
     if failed is .Some(e) { fail e.clone() }
-    let kept = part is .Foreign || part is .Stubborn || part is .Unclear || part is .Returns
+    let kept = part is .Copies || part is .Foreign || part is .Stubborn || part is .Unclear || part is .Returns
     say_if(clean == kept || clean != wal_names().is_empty(), "clean: $clean, left: ${std.text.join(wal_names(), " ")}")?
 }
 
@@ -143,6 +143,34 @@ fn house(part: Part, log: Log, s: std.sync.Shared<std.sync.Mutex<Store>>, d: std
             // The interval is an hour, so only the tick can write it.
             say_if(!kept_house(log, Upkeep { interval_ns: 3_600_000_000_000, tick_ns: 1_000_000, max_rows: 50 }, { => log.state.with({ mut q => pending_in(q.ledger, "db") }) == 0 }), "the checkpoint is still missing")?
         },
+        .Quick => {
+            // An entry that cannot be replayed. Early passes are no attempts, so its file stays.
+            let bad = payload_of([12])
+            bad.push(0)
+            Wal.flush_failed([Wal.append("db", bad, 1)?])
+            let hour = Upkeep { interval_ns: 3_600_000_000_000, tick_ns: 1_000_000, max_rows: 50 }
+            for _ in 0..4 {
+                Wal.replay_soon()
+                say_if(!kept_house(log, hour, { => !log.state.with({ mut q => q.replay_asked }) }), "nobody looks")?
+            }
+            say_if(Wal.pending("") == 0 || is_aside(), "set aside too early")?
+            for _ in 0..3 { let _: Option<Option<Report>> = try recover_again(log, 50) }
+            say_if(!is_aside(), "never set aside")?
+        },
+        .Copies => {
+            s.with_mutex { mut x => { x.files.push("db/m/a.parquet"); x.stored = [11] } }
+            break_it(d, "write", 28, 3, 0)
+            let _: Option<Report> = try recover_at_start(log, 50)
+            // An equal entry keeps the stored one from being finished, and no checkpoint is missing.
+            let _: Option<()> = try std.sys.Fs.write("/life0/wal/$OLD_2", joined([FILE_HEADER.to_vec(), encode_entry(1, payload_of([11]))]))
+            let _: Option<Option<Report>> = try recover_again(log, 50)
+            let asks: u64 = 0
+            for _ in 0..10 {
+                let _: Option<()> = try mark_again(log)
+                if log.state.with({ mut q => std.mem.replace(mut q.replay_asked, false) }) { asks += 1; let _: Option<Option<Report>> = try recover_again(log, 50) }
+            }
+            say_if(asks > 1, "$asks early passes for one checkpoint")?
+        },
         .Late => {
             // The flush before the crash had stored the row, and the disk is full for a moment.
             s.with_mutex { mut x => { x.files.push("db/m/a.parquet"); x.stored = [11] } }
@@ -186,6 +214,11 @@ fn kept_house(log: Log, upkeep: Upkeep, ready: () -> bool) -> bool needs { std.s
     done
 }
 
+fn is_aside() -> bool needs { std.sys.Fs } {
+    let all: Option<Vec<str>> = try names_in("/life0/wal")
+    (all ?? []).any({ n => n.ends_with(".failed") })
+}
+
 fn name_of(path: str) -> str { path[parent(path).len() + 1..path.len()].clone() }
 
 test "a closed file goes when it and all older ones are finished" {
@@ -216,6 +249,39 @@ test "a file that waits only for a checkpoint goes soon after it" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
         let intent = Intent { path: "db/m/a.parquet", size: 7, tokens: [old(1)] }
         keep_house(.Late, [(OLD_1.clone(), joined([old_entry(1, [11]), encode_entry(1, encode_intent(intent)?)]))], [])?
+    }
+}
+
+test "early passes are no attempts" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } { keep_house(.Quick, [], [])? }
+}
+
+test "a file that has to stay is not looked at again and again" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let intent = Intent { path: "db/m/a.parquet", size: 7, tokens: [content(11)] }
+        keep_house(.Copies, [(OLD_1.clone(), joined([encode_entry(1, payload_of([11])), encode_entry(1, encode_intent(intent)?)]))], [])?
+    }
+}
+
+test "a checkpoint that gets to the disk after its time starts the next pass too" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let log = open(Config { directory: "/life0/wal", durable: true, mark_wait_ns: 20_000_000 })?
+        defer release(move log)
+        let a = Token.Entry { instance: 5, seq: 1 }
+        log.state.with({ mut s => { open_account(mut s.ledger, a, "db", .Some(1)); let _ = settle(mut s.ledger, [a.clone()]); s.awaited = [a.clone()] } })
+        // Nobody writes yet.
+        assert (try mark_again(log)) is .Err(_)
+        assert log.state.with({ mut s => s.marks_due && !s.replay_asked })
+        let asked = false
+        scope {
+            let writer = fork { run_writer(log) }
+            let syncer = fork { run_syncer(log) }
+            asked = soon({ => log.state.with({ mut s => unmarked(s.ledger).is_empty() }) }) && (try mark_again(log)) is .Ok(_) && log.state.with({ mut s => s.replay_asked && s.awaited.is_empty() })
+            stop(log)
+            writer.join_ok()
+            syncer.join_ok()
+        }
+        assert asked
     }
 }
 

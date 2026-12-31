@@ -100,7 +100,7 @@ Every `recovery_interval_seconds`. After a flush failure the order is fixed: rea
 **Here**: `run_maintenance(log, upkeep)` is a task.
 
 - Every `recovery_interval_seconds`: `recover_again`, then the purge. An interval below one second counts as one second; the server refuses 0 or less, as Go does.
-- Every second: writes checkpoints again that did not get to the disk (when a pass had ended only because of one, the next pass follows at once), and purges when the oldest file can go.
+- Every second: writes checkpoints again that did not get to the disk (when a pass had ended only because of one, the next pass follows at the next look), and purges when the oldest file can go.
 - The purge deletes the closed files whose entries are all finished, oldest first, and stops at the first one that is still needed: later files can hold its checkpoints.
 - While a file of an earlier process is there, the purge deletes nothing. The checkpoints for that file are in new files, and its name can sort anywhere. Recovery deletes such files or sets them aside. One that somebody moved away does not count. One that somebody puts there while the server runs is read by the next pass. If it is a file of this process that was set aside, nobody knows any more which of its entries are stored: it is kept with an error in the log, nothing is deleted, and the next start replays it.
 
@@ -161,7 +161,7 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 
 **`pending_before(database, position)`** is the same without what this process appended after `position()` was called. A delete of rows needs it: on a busy database `pending` is never 0. It holds the file locks, takes the position, flushes the whole database, and changes files only when the answer is 0. A write can be in the log and not in the buffer at that moment; then the caller flushes and asks again, with the same position. The log knows the database of an entry, not its measurement. The name `""` stands for all databases, for a backup.
 
-**`replay_soon()`** makes the maintenance replay failed rows within about a second, instead of after `wal.recovery_interval_seconds`. It is for a caller that waits for one of the two counts above. A replay can fail for the same reason as the flush did, so the caller needs a time limit.
+**`replay_soon()`** makes the maintenance replay failed rows within about a second, instead of after `wal.recovery_interval_seconds`. It is for a caller that waits for one of the two counts above. A replay can fail for the same reason as the flush did, so the caller needs a time limit. It is called after the flush has ended. Such an early pass does not count as one of the attempts after which a file is set aside.
 
 **Rows can be stored twice** in these cases:
 
