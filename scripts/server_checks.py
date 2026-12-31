@@ -235,10 +235,8 @@ def unknown_callers():
     for path, name in (("/health", "an inline route"), ("/open", "a public route")):
         for size, want in ((1000, 200), (1001, 401), (500000, 401)):
             c = Client(s.port)
-            c.send(f"GET {path}".encode() + HOST + b"Content-Length: %d\r\n\r\n" % size)
             # One of the refused bodies is there at once, the other never comes.
-            if size < 2000:
-                c.send(b"a" * size)
+            c.send(f"GET {path}".encode() + HOST + b"Content-Length: %d\r\n\r\n" % size + b"a" * (size if size < 2000 else 0))
             status, _, body = c.answer()
             right = want == 200 or body == b'{"error":"Authentication required","success":false}' and c.closed()
             ok(f"{name}, {size} bytes without a token: {want}", status == want and right, (status, body))
@@ -261,13 +259,15 @@ def threads():
     if sys.platform != "linux" or os.getuid() == 0:
         return
     command = [BINARY, "127.0.0.1", "8", "3000", "3000", "3000", "3000", "1000", "10", "0"]
-    p = subprocess.Popen(["prlimit", "--nproc=1", *command], stderr=subprocess.PIPE, text=True)
-    try:
-        text = p.communicate(timeout=20)[1]
-        ok("without threads for its workers the server does not start", p.returncode == 1 and "worker threads" in text, (p.returncode, text))
-    except subprocess.TimeoutExpired:
-        p.kill()
-        ok("without threads for its workers the server does not start", False, "it hung")
+    # Eight workers and the main thread need nine.
+    for most in (1, 4, 8):
+        p = subprocess.Popen(["prlimit", f"--nproc={most}", *command], stderr=subprocess.PIPE, text=True)
+        try:
+            text = p.communicate(timeout=20)[1]
+        except subprocess.TimeoutExpired:
+            p.kill()
+            text = "it did not stop"
+        ok(f"with at most {most} threads the server does not start", p.returncode == 1 and "worker threads" in text, (p.returncode, text))
 
 
 def times():
