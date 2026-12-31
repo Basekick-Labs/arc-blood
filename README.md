@@ -16,7 +16,7 @@ A feature counts as working only when the conformance tests get the same answers
 | Server, `/health`, `/ready` | Started |
 | Configuration, logging, metrics | Not started |
 | Authentication and tokens | In progress: spec and license gates |
-| Line protocol and MessagePack ingestion | Not started |
+| Line protocol and MessagePack ingestion | Started |
 | Queries: JSON, MessagePack, Arrow | Not started |
 | Local storage, then S3, Azure and GCS | Not started |
 | Write-ahead log | Not started |
