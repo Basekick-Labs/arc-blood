@@ -2,6 +2,8 @@ namespace wal
 
 const ROWS: u64 = 7
 
+const E1: Token = .Entry { instance: 7, seq: 1 }
+
 /// The same rules, row by row.
 struct Model { rows: Vec<RowState>, open: bool }
 
@@ -176,14 +178,34 @@ test "numbers of rows that do not fit" {
     open_account(mut l, entry, "db", .Some(10))
     fail_rows(mut l, entry)
     let _ = begin_replay(mut l, entry)
-    for n in [0u64, 9, 11, u64.MAX] { assert (try finish_replay(mut l, entry, [], n)).is_err() }
+    for n in [0u64, 9, 11, u64.MAX] {
+        assert (try finish_replay(mut l, entry, [], n)).is_err()
+        // The replay counts as failed. A flush that ends later proves nothing about it.
+        assert settle_replayed(mut l, entry).is_empty() && is_replayable(l, entry)
+        let _ = begin_replay(mut l, entry)
+    }
     assert finish_replay(mut l, entry, [], 10)?.is_empty()
     // The number is not known: too few for what is left out, or for what the replay itself failed.
     open_account(mut l, entry, "db", .None)
     assert (try finish_replay(mut l, entry, [RowRange { from: 5, to: 9 }], 1)).is_err()
-    fail_rows(mut l, row_token(entry, 5, 20)?)
-    assert (try finish_replay(mut l, entry, [], 19)).is_err() && (try finish_replay(mut l, entry, [], 0)).is_err()
-    assert finish_replay(mut l, entry, [], 20)?.is_empty()
+    // Rows 5 to 20 failed or were stored, so there are at least 20.
+    for stored in [false, true] {
+        for n in [0u64, 19, 20] {
+            let again = new_ledger()
+            open_account(mut again, entry, "db", .None)
+            let part = row_token(entry, 5, 20)?
+            if stored { let _ = settle(mut again, part) } else { fail_rows(mut again, part) }
+            assert (try finish_replay(mut again, entry, [], n)).is_ok() == (n == 20)
+        }
+    }
+    // Ranges that overlap, or that are upside down.
+    let twisted: Vec<Vec<RowRange>> = [
+        [RowRange { from: 0, to: 5 }, RowRange { from: 3, to: 7 }], [RowRange { from: 4, to: 4 }], [RowRange { from: 5, to: 2 }],
+    ]
+    for bad in twisted {
+        let _ = begin_replay(mut l, entry)
+        assert (try finish_replay(mut l, entry, bad, 30)).is_err()
+    }
 }
 
 test "nothing is finished while the number of rows is unknown" {
@@ -193,12 +215,98 @@ test "nothing is finished while the number of rows is unknown" {
     note_written(mut l, entry, 5)
     assert settle(mut l, r(0, 500)) == [r(0, 500)]
     // Neither the whole entry nor rows up to an end that nobody knows.
-    assert settle_replayed(mut l, entry).is_empty() && unmarked(l).is_empty()
-    checkpointed(mut l, [entry.clone()])
+    assert settle_replayed(mut l, entry).is_empty() && unmarked(l) == [r(0, 500)]
+    checkpointed(mut l, [r(0, 500)])
+    fail_rows(mut l, entry)
+    assert adopt_rows(mut l, [entry.clone()]).is_none()
+    let left_out = begin_replay(mut l, entry)
+    assert settle(mut l, r(500, 700)) == [r(500, 700)]
+    checkpointed(mut l, [r(500, 700), entry.clone()])
     assert open_in(l, 5) == 1 && pending_in(l, "db") == 1
-    assert finish_replay(mut l, entry, [], 700)? == [entry.clone()]
+    // Every range is on the disk already. Now the entry is finished, and says so until that is on
+    // the disk as well.
+    assert finish_replay(mut l, entry, left_out, 200)? == [entry.clone()]
+    assert pending_in(l, "db") == 1 && unmarked(l) == [entry.clone()]
     checkpointed(mut l, [entry.clone()])
     assert open_in(l, 5) == 0 && pending_in(l, "db") == 0
+}
+
+test "an entry is opened and written once" {
+    let l = new_ledger()
+    for _ in 0..2 {
+        open_account(mut l, E1, "db", .Some(1))
+        note_written(mut l, E1, 5)
+    }
+    checkpointed(mut l, settle(mut l, E1))
+    assert pending_in(l, "db") == 0 && open_in(l, 5) == 0
+}
+
+test "a part that is stored during a second replay" {
+    let l = new_ledger()
+    open_account(mut l, E1, "db", .Some(10))
+    note_written(mut l, E1, 5)
+    fail_rows(mut l, E1)
+    let left_out = begin_replay(mut l, E1)
+    // One of several parts under the token of the whole entry.
+    assert settle(mut l, E1).is_empty() && unmarked(l).is_empty()
+    abandon_replay(mut l, E1)
+    assert settle_replayed(mut l, E1).is_empty() && is_replayable(l, E1)
+    let _ = begin_replay(mut l, E1)
+    assert finish_replay(mut l, E1, left_out, 10)?.is_empty() && settle_replayed(mut l, E1) == [E1.clone()]
+}
+
+/// Rows known; checkpoints reach the disk late, in order, or never. Replays in parts or in ranges.
+fn run_late(seed: u64, known: bool) -> Option<str> fails { Error } {
+    let x = seed
+    let n: u64 = 6
+    let l = new_ledger()
+    open_account(mut l, E1, "db", if known { .Some(n) } else { .None })
+    note_written(mut l, E1, 3)
+    let stored: Vec<bool> = Vec.filled(n, false)
+    let disk: Vec<bool> = Vec.filled(n, false)
+    let queue: Vec<Vec<Token>> = []
+    if known { fail_rows(mut l, E1) }
+    for round in 0..12 {
+        if !known && round == 0 { } else if !is_replayable(l, E1) { break }
+        let left = begin_replay(mut l, E1)
+        let todo: Vec<u64> = []
+        for i in 0..n { if !left.any({ g => g.from <= i && i < g.to }) { todo.push(i) } }
+        x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17)
+        let whole_entry = x % 2 == 0
+        let finish_at = (x >> 4) % (todo.len() + 1)
+        for k in 0..todo.len() + 1 {
+            if k == finish_at { queue.push(finish_replay(mut l, E1, left, todo.len())?) }
+            if k == todo.len() { break }
+            let i = todo[k]
+            x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17)
+            let ok = (x >> 9) % 4 != 0
+            let t = if whole_entry { E1.clone() } else { r(i, i + 1) }
+            if ok { stored[i] = true; queue.push(settle(mut l, t)) } else { fail_rows(mut l, t) }
+            while (x >> 14) % 8 != 0 && queue.len() > 0 {
+                let c = queue[0].clone()
+                queue = queue[1..queue.len()].to_vec()
+                x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17)
+                if (x >> 17) % 8 != 0 { put(mut l, c, mut disk) }
+            }
+        }
+        queue.push(settle_replayed(mut l, E1))
+        for i in 0..n { if disk[i] && !stored[i] { return .Some("loss") } }
+    }
+    for c in queue { x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17); if x % 3 != 0 { put(mut l, c, mut disk) } }
+    for i in 0..n { if disk[i] && !stored[i] { return .Some("loss") } }
+    if is_replayable(l, E1) { return .None }
+    put(mut l, unmarked(l), mut disk)
+    if pending_in(l, "db") == 0 { for i in 0..n { if !disk[i] { return .Some("closed early") } } } else { return .Some("stuck") }
+    .None
+}
+
+fn put(mut l: Ledger, c: Vec<Token>, mut disk: Vec<bool>) {
+    checkpointed(mut l, c)
+    for t in c { let g = range_of(t); for i in g.from..std.num.min(g.to, disk.len()) { disk[i] = true } }
+}
+
+test "random replays with late checkpoints" {
+    for i in 1..5001 { assert run_late(i * 0x9e37_79b9, i % 2 == 0)? == .None }
 }
 
 test "equal entries without a number" {
@@ -209,11 +317,18 @@ test "equal entries without a number" {
         note_written(mut l, c, file)
     }
     assert open_in(l, 5) == 2 && open_in(l, 6) == 1 && pending_in(l, "db") == 1
-    // One of them fails, so a checkpoint must not name them.
-    assert settle(mut l, c).is_empty()
+    // A flush in between: only two of the three were replayed.
+    for left in [2u64, 1, 0] {
+        assert settle(mut l, c).is_empty() && settle_replayed(mut l, c).is_empty() && is_replayable(l, c)
+        assert begin_replay(mut l, c).is_empty() && finish_replay(mut l, c, [], 5)?.is_empty()
+        assert is_replayable(l, c) == (left > 0)
+    }
+    // One of them fails, so a checkpoint must not name them, and all are replayed again.
     fail_rows(mut l, c)
-    assert settle_replayed(mut l, c).is_empty() && is_replayable(l, c)
-    let _ = begin_replay(mut l, c)
+    for _ in 0..3 {
+        assert settle_replayed(mut l, c).is_empty() && is_replayable(l, c)
+        assert begin_replay(mut l, c).is_empty() && finish_replay(mut l, c, [], 5)?.is_empty()
+    }
     assert !is_replayable(l, c) && settle_replayed(mut l, c) == [c.clone()] && unmarked(l) == [c.clone()]
     checkpointed(mut l, [c.clone()])
     assert open_in(l, 5) == 0 && open_in(l, 6) == 0 && pending_in(l, "db") == 0

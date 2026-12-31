@@ -31,7 +31,7 @@ Go and the port must read each other's files. `pkg/wal` has a test with a file w
 - The checkpoint of stored rows waits for its sync in every mode, `async` too. The one of a refused write does not.
 - 0 stands for the default in every size and time, as in Go. `wal.ack_timeout_seconds = 0` means no limit.
 - A failed sync counts for the whole file: nobody who waits for this file is answered with success any more, and the writer starts a new one. A later sync can succeed although data was lost.
-- Rotate on size, age, failed sync, or request. A failed write cuts the torn tail; no space loses the entry; any other error rotates and retries once. A failed rotation is tried again after a second.
+- Rotate on size, age, failed sync, or request. After a failed sync the next entry already goes into the new file, so that its retraction can be trusted. A failed write cuts the torn tail; no space loses the entry; any other error rotates and retries once. A failed rotation is tried again after a second.
 - `PurgeFlushed` deletes files whose entries are all stored, in rotation order. `PurgeAll` runs only after a clean shutdown; otherwise files stay.
 
 What an accepted write survives:
@@ -99,10 +99,10 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 
 - An entry is replayed only when it has failed rows and no live ones. So rows that are appended but not yet buffered are never replayed.
 - A file is deleted only when all rows of all its entries are stored or retracted, whatever `flush_all` says. This also holds for entries of earlier processes, which are live once they are handed to `Replay`.
-- Stored rows count as open until their checkpoint is on the disk. A checkpoint that fails is kept in the ledger and written again by the maintenance; the rows are not replayed in the meantime.
+- Stored rows count as open until their checkpoint is on the disk. A checkpoint that fails is kept in the ledger, so that the maintenance can write it again; the rows are not replayed in the meantime.
 - `Replay` can buffer an entry in several parts under the token of the whole entry. So during a replay that token proves nothing when it is reported as stored; the entry is stored when a complete flush has ended and no part has failed. A `row_token` counts at once.
 - The number of rows of an entry from an earlier process is known after its first replay. Until then no checkpoint names the whole entry. A number that does not fit the entry keeps the file.
-- Entries without a number can have equal content and so equal tokens, and one checkpoint frees all of them. So none is written while one of them needs the WAL: they fail together and are stored together. After a crash they are all replayed again. Only versions before tracked entries wrote these.
+- Entries without a number can have equal content and so equal tokens, and one checkpoint frees all of them. So none is written before each of them was replayed and flushed: they fail together and are stored together, and recovery has to find all of them, in all files, before the first replay. After a crash they are all replayed again. Only versions before tracked entries wrote these.
 - A replay that cannot work now, for example because the database is being deleted, answers `Later`. That is no failed attempt; three of those set the file aside.
 
 **`pending(database)`** is what a crash at this moment could replay: entries that are not finished, checkpoints that are not on the disk, and each file of an earlier process that nobody has read, which counts for every database. A delete of a database stores what is buffered, checks once for 0, and gives up otherwise. It must not wait while it refuses rows, because failed rows are replayed into the database. Files that were set aside (`*.failed`) do not count.
