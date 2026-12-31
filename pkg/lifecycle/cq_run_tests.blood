@@ -6,16 +6,23 @@ layer Aggregations.Scripted(rows: Option<Computed>): Aggregations {
     fn compute(statement: query.Statement, _deadline: u64, _cancel: server.Cancel) -> Computed fails { ComputeError } { rows.clone() ?? Computed { columns: [], chunks: [] } }
 }
 
-/// Notes what is stored. A measurement called `refused` or `broken` cannot be written, and the database
+/// Notes the steps of each run. A measurement called `refused` or `broken` cannot be written, and the database
 /// `full` takes nothing.
 layer RowSink.Noted(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): RowSink {
     fn ready(database: str) fails { SinkError } { if database == "full" { fail SinkError.Refused { why: "no room", retry: Retry { after: 5, reason: "storage_disk" } } } }
-    fn store(database: str, measurement: str, move batch: ingest.Batch, _cancel: server.Cancel) fails { SinkError } {
+    fn stage(o: Output, move batch: ingest.Batch, _cancel: server.Cancel) -> Staged fails { SinkError } {
         let columns = std.text.join(["${c.name}${if c.tag { "*" } else { "" }}" for c in batch.columns], ",")
-        log.with_mutex { mut l => l.push("$database.$measurement ${batch.time.len()} $columns ${batch.dedup_exact}") }
-        if measurement == "refused" { fail SinkError.Refused { why: "the write buffer is full", retry: Retry { after: 5, reason: "buffer_full" } } }
-        if measurement == "broken" { fail SinkError.Failed { why: "disk full" } }
+        log.with_mutex { mut l => l.push("${o.database}.${o.measurement} ${batch.time.len()} $columns ${batch.dedup_exact}") }
+        if o.measurement == "refused" { fail SinkError.Refused { why: "the write buffer is full", retry: Retry { after: 5, reason: "buffer_full" } } }
+        if o.measurement == "broken" { fail SinkError.Failed { why: "disk full" } }
+        Staged { files: 1 }
     }
+    fn admit(_o: Output, _s: Staged) fails { SinkError } {}
+    fn keep_commits() fails { SinkError } {}
+    fn publish(_o: Output, _files: u64, _cancel: server.Cancel) -> Vec<str> fails { SinkError } { [] }
+    fn left(_o: Output) -> u64 fails { SinkError } { 1 }
+    fn show(_names: Vec<str>) {}
+    fn drop(_o: Output) {}
 }
 
 /// Notes each statement and answers with `rows` rows of `host` and `v`. A source called `bad` fails, and
@@ -49,7 +56,7 @@ fn state_of(id: i64) -> str needs { sql.Db } {
 }
 
 /// The answers of a server whose queries find `rows` rows.
-layer RunApp(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, rows: u64): server.Handler needs { sql.Db, std.Log, std.sys.Random, std.sys.Clock, storage.Storage, RunSlots } {
+layer RunApp(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, rows: u64): server.Handler needs { sql.Db, std.Log, std.sys.Random, std.sys.Clock, storage.Storage, compaction.FileLocks, RunSlots } {
     fn routes(mut b: server.Routes) fails { server.RouteError } { continuous_query_routes(mut b)? }
     fn handle(mut req: server.Request) -> server.Response {
         provide { Aggregations.Noted(log, rows), RowSink.Noted(log), query.Anchors.Stored(false) } { handle_continuous_queries(mut req, 2000) }
@@ -68,7 +75,7 @@ fn taken(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<str> {
 test "a run stores its window and moves the start of the next one" {
     let log = std.sync.Shared.new_mutex<Vec<str>>([])
     defer log.release_mutex()
-    provide { SleepClock, std.sys.MemFs, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), RunSlots.Live, server.Gate.Open } {
+    provide { SleepClock, std.sys.MemFs, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), std.tasks.PoolTasks, compaction.FileLocks.Live(""), RunSlots.Live, server.Gate.Open } {
         migrate_continuous_queries()?
         provide { RunApp(log, 2) } {
             make_query("a", "cpu", "hourly", "[\"host\",\"none\"]")
@@ -99,7 +106,7 @@ test "a run stores its window and moves the start of the next one" {
 test "a run that fails leaves the window to the next one" {
     let log = std.sync.Shared.new_mutex<Vec<str>>([])
     defer log.release_mutex()
-    provide { SleepClock, std.sys.MemFs, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), RunSlots.Live, server.Gate.Open, RunApp(log, 1) } {
+    provide { SleepClock, std.sys.MemFs, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), std.tasks.PoolTasks, compaction.FileLocks.Live(""), RunSlots.Live, server.Gate.Open, RunApp(log, 1) } {
         migrate_continuous_queries()?
         for (name, source, target, status, want) in [
             ("1", "cpu", "refused", 503i64, "- | failed 2020-01-01T00:00:00Z 2020-01-01T01:00:00Z 0 the write buffer is full"),
@@ -112,12 +119,12 @@ test "a run that fails leaves the window to the next one" {
             assert cq_call("POST", "/$name/execute", WINDOW).0 == status
             assert state_of(name.parse_i64()?) == want
         }
-        // The rows are stored, but the note fails: the client has its rows, and the window comes again.
+        // Without the note nothing is stored, and the window comes again.
         make_query("5", "cpu", "twice")
         sql.exec("CREATE TRIGGER no_note BEFORE UPDATE OF last_processed_time ON continuous_queries BEGIN SELECT RAISE(ABORT, 'full'); END", [])?
         let _ = taken(log)
-        for _ in 0..2 { assert cq_call("POST", "/5/execute", "{\"end_time\":\"2026-12-31T07:00:06Z\"}").0 == 200 }
-        assert state_of(5) == "- | "
+        for _ in 0..2 { assert cq_call("POST", "/5/execute", "{\"end_time\":\"2026-12-31T07:00:06Z\"}").0 == 500 }
+        assert state_of(5).starts_with("- | failed 2026") && state_of(5).contains(" 0 failed to record the run: ")
         let did = taken(log)
         assert did.len() == 4 && did[0] == did[2] && did[1] == did[3] && did[1] == "d.twice 1 host,v true"
     }
@@ -126,7 +133,7 @@ test "a run that fails leaves the window to the next one" {
 test "a run needs an active query and a window that makes sense" {
     let log = std.sync.Shared.new_mutex<Vec<str>>([])
     defer log.release_mutex()
-    provide { SleepClock, std.sys.MemFs, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), RunSlots.Live, server.Gate.Open, RunApp(log, 1) } {
+    provide { SleepClock, std.sys.MemFs, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), std.tasks.PoolTasks, compaction.FileLocks.Live(""), RunSlots.Live, server.Gate.Open, RunApp(log, 1) } {
         migrate_continuous_queries()?
         make_query("a", "cpu", "x")
         make_query("off", "cpu", "x", "null", false)
@@ -157,7 +164,7 @@ test "a run needs an active query and a window that makes sense" {
 test "a run asks for room before it computes anything" {
     let log = std.sync.Shared.new_mutex<Vec<str>>([])
     defer log.release_mutex()
-    provide { SleepClock, std.sys.MemFs, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), RunSlots.Live, server.Gate.Open } {
+    provide { SleepClock, std.sys.MemFs, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), std.tasks.PoolTasks, compaction.FileLocks.Live(""), RunSlots.Live, server.Gate.Open } {
         migrate_continuous_queries()?
         provide { RunApp(log, 1) } {
             make_query("a", "cpu", "x")
@@ -174,13 +181,150 @@ test "a run asks for room before it computes anything" {
 test "a stored definition may be as long as one that is created" {
     let log = std.sync.Shared.new_mutex<Vec<str>>([])
     defer log.release_mutex()
-    provide { SleepClock, std.sys.MemFs, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), RunSlots.Live, server.Gate.Open, RunApp(log, 1) } {
+    provide { SleepClock, std.sys.MemFs, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), std.tasks.PoolTasks, compaction.FileLocks.Live(""), RunSlots.Live, server.Gate.Open, RunApp(log, 1) } {
         migrate_continuous_queries()?
         make_query("a", "cpu", "x")
         for (length, status) in [(2000i64, 200i64), (2001, 500)] {
             let _ = sql.exec("UPDATE continuous_queries SET query = query || ' ORDER BY ' || printf('%.*c', ? - length(query) - 10, '1')", [.Int(length)])?
             assert cq_call("POST", "/1/execute", WINDOW).0 == status
             let _ = sql.exec("UPDATE continuous_queries SET query = substr(query, 1, instr(query, ' ORDER BY ') - 1)", [])?
+        }
+    }
+}
+
+/// Notes each commit, and when the note of an unpublished run is removed.
+layer NotingDb(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): sql.Db needs { sql.Db } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let r = sql.Db.run(tx, kind, s, params, stmt_id)?
+        if s.starts_with("DELETE FROM continuous_query_outputs") { log.with_mutex { mut l => l.push("unnote") } }
+        r
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        sql.Db.commit(tx_id)?
+        log.with_mutex { mut l => l.push("commit") }
+    }
+    ..
+}
+
+/// Deletes every query right before a run is noted.
+layer DeletingDb: sql.Db needs { sql.Db } {
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let _ = sql.Db.run(.Auto, .Exec, "DELETE FROM continuous_queries", [], 0)?
+        sql.Db.begin(mode)?
+    }
+    ..
+}
+
+/// Notes the calls. The first `bad` calls of `publish` fail.
+layer RowSink.Ordered(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, bad: std.sync.Shared<std.sync.Atomic<u64>>, left: u64): RowSink {
+    fn ready(_database: str) fails { SinkError } {}
+    fn stage(_o: Output, move _batch: ingest.Batch, _cancel: server.Cancel) -> Staged fails { SinkError } { log.with_mutex { mut l => l.push("stage") }; Staged { files: 2 } }
+    fn admit(_o: Output, _s: Staged) fails { SinkError } { log.with_mutex { mut l => l.push("admit") } }
+    fn keep_commits() fails { SinkError } { log.with_mutex { mut l => l.push("keep") } }
+    fn publish(_o: Output, files: u64, _cancel: server.Cancel) -> Vec<str> fails { SinkError } {
+        log.with_mutex { mut l => l.push("publish $files") }
+        if bad.with({ b => b.load(.SeqCst) }) > 0 {
+            let _ = bad.with({ b => b.fetch_sub(1, .SeqCst) })
+            fail SinkError.Failed { why: "disk full" }
+        }
+        []
+    }
+    fn left(_o: Output) -> u64 fails { SinkError } { left }
+    fn show(_names: Vec<str>) { log.with_mutex { mut l => l.push("show") } }
+    fn drop(_o: Output) { log.with_mutex { mut l => l.push("drop") } }
+}
+
+/// The calls of one run and how it ended.
+fn ordered(request: RunRequest, log: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> str needs { sql.Db, Aggregations, RunSlots, RowSink, compaction.FileLocks, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Random } {
+    let cancel = server.Cancel.new()
+    defer cancel.release()
+    let end = match try run_continuous_query(1, request, "x-", 1000, cancel) { .Ok(r) => "${r.records} rows", .Err(e) => "${e.status}: ${e.text}" }
+    "${std.text.join(taken(log), ", ")}: $end"
+}
+
+test "the note of a run is on the disk before its files show, and gone from it before they count" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer log.release_mutex()
+    let bad = std.sync.Shared.new_atomic<u64>(0)
+    defer bad.release_atomic()
+    let ignored = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer ignored.release_mutex()
+    let window = RunRequest { start: .None, end: .Some("2020-01-01T01:00:00Z") }
+    let next = RunRequest { start: .None, end: .Some("2020-01-01T02:00:00Z") }
+    let good = "stage, admit, commit, keep, publish 2, show, unnote, keep, drop"
+    for left in [2u64, 1] {
+        provide { SleepClock, std.sys.MemFs, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), std.tasks.PoolTasks, compaction.FileLocks.Live(""), RunSlots.Live, query.Anchors.Stored(false), NotingDb(log), Aggregations.Noted(ignored, 3), RowSink.Ordered(log, bad, left) } {
+            migrate_continuous_queries()?
+            sql.exec("INSERT INTO continuous_queries (name, database, source_measurement, destination_measurement, query, interval, is_active, last_processed_time) VALUES ('q', 'd', 'cpu', 'out', ?, '1h', 1, '2020-01-01T00:00:00Z')", [.Text(RUN_QUERY_SQL.replace("SOURCE", "cpu"))])?
+            let _ = taken(log)
+            bad.with({ b => b.store(2, .SeqCst) })
+            assert ordered(window, log).starts_with("stage, admit, commit, keep, publish 2: 500: Execution failed: the run is noted, but its rows do not show yet; ")
+            assert state_of(1) == "2020-01-01T01:00:00Z | completed 2020-01-01T00:00:00Z 2020-01-01T01:00:00Z 3 -"
+            if left == 2 {
+                // The next run first ends the last one.
+                assert ordered(next, log) == "keep, publish 2: 503: the rows of an earlier run do not show yet: disk full"
+                assert ordered(next, log) == "keep, publish 2, show, unnote, keep, drop, $good: 3 rows"
+                assert state_of(1).starts_with("2020-01-01T02:00:00Z | completed 2020-01-01T00:00:00Z ")
+            } else {
+                // A file is gone, as after a delete of the database: the window does not come again.
+                bad.with({ b => b.store(0, .SeqCst) })
+                assert ordered(next, log) == "unnote, commit, drop, $good: 3 rows"
+                assert state_of(1) == "2020-01-01T02:00:00Z | failed 2020-01-01T00:00:00Z 2020-01-01T01:00:00Z 3 nothing is left to publish: the rows were deleted, or another copy of this SQLite file has published them; completed 2020-01-01T01:00:00Z 2020-01-01T02:00:00Z 3 -"
+            }
+        }
+    }
+}
+
+test "a query that is deleted during its run stores nothing" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer log.release_mutex()
+    let bad = std.sync.Shared.new_atomic<u64>(0)
+    defer bad.release_atomic()
+    let ignored = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer ignored.release_mutex()
+    provide { SleepClock, std.sys.MemFs, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), std.tasks.PoolTasks, compaction.FileLocks.Live(""), RunSlots.Live, query.Anchors.Stored(false), Aggregations.Noted(ignored, 3), RowSink.Ordered(log, bad, 2) } {
+        migrate_continuous_queries()?
+        sql.exec("INSERT INTO continuous_queries (name, database, source_measurement, destination_measurement, query, interval, is_active) VALUES ('q', 'd', 'cpu', 'out', ?, '1h', 1)", [.Text(RUN_QUERY_SQL.replace("SOURCE", "cpu"))])?
+        let end = provide { DeletingDb } { ordered(RunRequest { start: .None, end: .Some("2026-12-31T07:00:00Z") }, log) }
+        assert end.starts_with("stage, admit, drop: 500: ") && end.contains("the continuous query was deleted during the run")
+        assert sql.scalar<i64>("SELECT count(*) FROM continuous_query_outputs", [])? == 0
+    }
+}
+
+/// A commit takes effect and is reported as failed. The `lost` statements after it fail too.
+layer UnclearDb(lost: std.sync.Shared<std.sync.Atomic<u64>>, count: u64): sql.Db needs { sql.Db } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if lost.with({ l => l.load(.SeqCst) }) > 0 {
+            let _ = lost.with({ l => l.fetch_sub(1, .SeqCst) })
+            fail sql.Error.Connection
+        }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        sql.Db.commit(tx_id)?
+        lost.with({ l => l.store(count, .SeqCst) })
+        fail sql.Error.Connection
+    }
+    ..
+}
+
+test "a run whose note may be there is not thrown away" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer log.release_mutex()
+    let ignored = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer ignored.release_mutex()
+    let (bad, lost) = (std.sync.Shared.new_atomic<u64>(0), std.sync.Shared.new_atomic<u64>(0))
+    defer { bad.release_atomic(); lost.release_atomic() }
+    for (count, want) in [
+        (0u64, "stage, admit, keep, publish 2, show, keep, drop: 3 rows"),
+        // Nobody can tell, so its files stay for the next run or start.
+        (1u64, "stage, admit: 500: Execution failed: it is not known whether the run was recorded; the next run stores its rows or computes them again, but never both: Error.Connection"),
+    ] {
+        provide { SleepClock, std.sys.MemFs, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), std.tasks.PoolTasks, compaction.FileLocks.Live(""), RunSlots.Live, query.Anchors.Stored(false), Aggregations.Noted(ignored, 3), RowSink.Ordered(log, bad, 2) } {
+            migrate_continuous_queries()?
+            sql.exec("INSERT INTO continuous_queries (name, database, source_measurement, destination_measurement, query, interval, is_active, last_processed_time) VALUES ('q', 'd', 'cpu', 'out', ?, '1h', 1, '2020-01-01T00:00:00Z')", [.Text(RUN_QUERY_SQL.replace("SOURCE", "cpu"))])?
+            let end = provide { UnclearDb(lost, count) } { ordered(RunRequest { start: .None, end: .Some("2020-01-01T01:00:00Z") }, log) }
+            assert end == want
         }
     }
 }

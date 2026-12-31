@@ -527,28 +527,90 @@ priv fn run_task(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: Bu
 /// down would otherwise hold a worker for the timeout of every hour.
 const MAX_FAILURES: u64 = 3
 
+/// The files that rows are stored in, not encoded yet, and their columns for the anchor.
+priv fn lay_out(o: BufferOptions, db: str, measurement: str, move batches: Vec<Batch>) -> (HourFiles, Vec<SchemaColumn>) needs { FlushStore, Schemas, std.tasks.Tasks, std.Log } fails { FlushError } {
+    let merged = match move (try merge(move batches)) {
+        .Ok(m) => m,
+        .Err(e) => fail FlushError { message: "column ${gocompat.quote_name(e.column)} has two types" },
+    }
+    // A file with another type could not be read together with the others.
+    let .Some(fixed) = types_for_flush(db, measurement, merged) else { fail FlushError { message: UNKNOWN_TYPES.clone() } }
+    note_misfits(db, measurement, fit_types(mut merged, fixed))
+    let columns = batch_fields(merged)
+    (split_hours(move merged, o.sort_keys.of(measurement), o.file, Schemas.decimals().of(measurement)), columns)
+}
+
+/// How long [[Buffer.prepare]] tries to save the column types.
+priv const SAVE_WAIT_NS: u64 = 2_000_000_000
+
+/// A flush may be saving them, or storage fails. Nobody would know the types of the files after a kill, and a later
+/// declaration only looks at some of the files.
+priv fn types_are_saved(db: str, measurement: str, columns: [SchemaColumn]) -> bool needs { FlushStore, Schemas, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let end = std.sys.Clock.now().saturating_add(SAVE_WAIT_NS)
+    loop {
+        Schemas.save(db, measurement)
+        if !Schemas.declares() || anchor_has(db, measurement, columns) { return true }
+        if std.sys.Clock.now() >= end || (try std.tasks.sleep(std.time.millis(20))) is .Err(_) { return false }
+    }
+}
+
+priv fn prepared(state: std.sync.Shared<std.sync.Mutex<State>>, o: BufferOptions, db: str, measurement: str, move batch: Batch) -> PreparedFiles
+    needs { FlushStore, Schemas, storage.NameTime, std.sys.Clock, std.tasks.Tasks, std.Log } fails { WriteError } {
+    // First, because the stored types cannot be found out for a wrong name or a database that is being deleted.
+    check_names(db, measurement)?
+    if state.with_mutex({ mut s => s.refusal(db) }) is .Some(err) { fail err.clone() }
+    batch = settle_decimals(db, measurement, move batch, false)?.batch
+    note_undeclared(state, db, measurement, batch)
+    check_batch(db, measurement, batch, false)?
+    let (files, columns) = lay_out(o, db, measurement, [move batch]) catch { e => if e.message == UNKNOWN_TYPES { fail .TypesUnknown } else { fail .Content { message: e.message.clone() } } }
+    // No file has this name: it only stands for them.
+    let key = "$db/$measurement/prepared"
+    Schemas.storing(db, measurement, key)
+    Schemas.written(db, measurement, key, columns, true)
+    if !types_are_saved(db, measurement, columns) { fail .TypesUnknown }
+    PreparedFiles { files: move files, columns, database: db.clone(), measurement: measurement.clone() }
+}
+
+/// Data files that the caller stores itself. See [[Buffer.prepare]].
+pub struct PreparedFiles {
+    priv files: HourFiles
+    pub columns: Vec<SchemaColumn>
+    priv database: str
+    priv measurement: str
+}
+
+pub struct PreparedFile {
+    /// Where queries find it. No other file has or gets this name.
+    pub key: str
+    pub rows: u64
+    pub bytes: Vec<u8>
+}
+
+/// Encodes the file of the next hour. Only one of them needs to be in memory at a time.
+pub fn PreparedFiles.next(mut p: PreparedFiles) -> Option<PreparedFile> needs { storage.NameTime, std.sys.Clock } fails { FlushError } {
+    match move (try p.files.next()) {
+        .Ok(.Some(f)) => {
+            let HourFile { hour, rows, bytes, .. } = move f
+            .Some(PreparedFile { key: file_path(p.database, p.measurement, hour, storage.NameTime.after(std.sys.Clock.wall()).ns), rows, bytes })
+        }
+        .Ok(.None) => .None,
+        .Err(e) => fail FlushError { message: "failed to write Parquet: $e" },
+    }
+}
+
 /// Every row that the log has is settled when this returns. The marks of stored files wait for each other,
 /// because each call waits for a sync: until then the intents protect these files.
 priv fn store(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, db: str, measurement: str, move batches: Vec<Batch>, runs: [Run]) -> Outcome
     needs { FlushStore, Schemas, storage.NameTime, std.sys.Clock, FlushEvents, wal.Wal, std.tasks.Tasks, std.Log } {
     let out = Outcome {}
-    let merged = match move (try merge(move batches)) {
-        .Ok(m) => m,
-        .Err(e) => { out.error = "column ${gocompat.quote_name(e.column)} has two types"; wal.Wal.flush_failed(tokens_of(runs)); return out },
-    }
     let logged = runs.any({ r => r.token.is_some() })
     // Entries whose rows cannot be named one by one have no intent.
     let whole = !whole_tokens(runs).is_empty()
     let marks: Vec<wal.Token> = []
-    let .Some(fixed) = types_for_flush(db, measurement, merged) else {
-        // A file with another type could not be read together with the others.
-        out.error = UNKNOWN_TYPES.clone()
-        wal.Wal.flush_failed(tokens_of(runs))
-        return out
+    let (files, columns) = match move (try lay_out(o, db, measurement, move batches)) {
+        .Ok(f) => f,
+        .Err(e) => { out.error = e.message.clone(); wal.Wal.flush_failed(tokens_of(runs)); return out },
     }
-    note_misfits(db, measurement, fit_types(mut merged, fixed))
-    let columns = batch_fields(merged)
-    let files = split_hours(move merged, o.sort_keys.of(measurement), o.file, Schemas.decimals().of(measurement))
     let failures: u64 = 0
     while files.left() > 0 {
         if state.with_mutex({ mut s => s.phase == .Abandoned }) {
@@ -746,16 +808,16 @@ pub shareable service Buffer {
     fn open_import(database: str, allowance: u64) -> Import fails { WriteError };
     /// [[Buffer.write]] for an import. It never fails with `Full`.
     fn write_import(i: Import, measurement: str, move batch: Batch) fails { WriteError };
-    /// [[Buffer.write_import]] without the write-ahead log: a crash loses the rows until
-    /// [[Buffer.finish_import]] has succeeded. For rows that the caller can make again and then does.
-    fn write_unlogged(i: Import, measurement: str, move batch: Batch) fails { WriteError };
+    /// Checks a batch as [[Buffer.write_import]] does, and gives the files that would store it, instead of storing
+    /// them: neither the buffer nor the log has these rows. For a caller that must know when they are stored.
+    ///
+    /// The import keeps the database from being deleted only until [[Buffer.finish_import]]. End it before you wait for a
+    /// file lock, because a delete holds that and waits for the import; then look whether the database is still
+    /// yours. The column types are saved already, and stay when no file is stored.
+    fn prepare(i: Import, measurement: str, move batch: Batch) -> PreparedFiles fails { WriteError };
     /// Call it between batches: waits until all imports together hold no more than they may. Fails when
     /// that takes too long, or when rows of this import were lost.
     fn pace(i: Import, budget_ns: u64) fails { FlushError };
-    /// Hands over what the import wrote and waits up to `budget_ns` for it. True when nothing of it waits any
-    /// more, or when rows of it are lost already; [[Buffer.finish_import]] then says at once whether all of it is stored. For a caller that has to
-    /// look at something else in between.
-    fn settle_import(i: Import, budget_ns: u64) -> bool;
     /// Stores what the import wrote and waits for it, so that a query finds the rows afterwards. Fails when a
     /// flush with rows of the import failed, now or earlier, and says whether the log accepted them. A failed
     /// flush of other writers does not count.
@@ -848,19 +910,17 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         write_rows(state, l, o, wake, i.database, measurement, move batch, .Some(i.id), o.log)?
     }
 
-    fn write_unlogged(i: Import, measurement: str, move batch: Batch) fails { WriteError } {
-        write_rows(state, l, o, wake, i.database, measurement, move batch, .Some(i.id), false)?
+    fn prepare(i: Import, measurement: str, move batch: Batch) -> PreparedFiles fails { WriteError } {
+        let key = fold_name("${i.database}/$measurement")
+        // Until the types are saved. A declaration that comes then finds them.
+        let round = begin_round(state, key, batch)?
+        defer end_round(state, key, round)
+        prepared(state, o, i.database, measurement, move batch)?
     }
 
     fn pace(i: Import, budget_ns: u64) fails { FlushError } {
         let why = hold_back(state, l, wake, i.id, i.database, import_ceiling(o.max_bytes), std.u64.saturating_add(std.sync.wait_clock_ns(), budget_ns))
         if !why.is_empty() { fail FlushError { message: move why } }
-    }
-
-    fn settle_import(i: Import, budget_ns: u64) -> bool {
-        let _ = end_import(state, l, wake, i.id, i.database, std.u64.saturating_add(std.sync.wait_clock_ns(), budget_ns))
-        // The same as what ends the wait above: a caller that asks again would not wait at all.
-        state.with_mutex { mut s => if s.imports.get_view(i.id) is .Some(known) { known.held == 0 || known.at_risk > 0 || known.failed > 0 && known.unlogged == 0 } else { true } }
     }
 
     fn finish_import(move i: Import, budget_ns: u64) fails { FlushError } {
