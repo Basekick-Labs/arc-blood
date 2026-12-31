@@ -1,0 +1,158 @@
+namespace gocompat
+
+/// Why a compressed body was refused. `message` is the text of Go Arc's error, which handlers put
+/// in their answers: 413 if `too_large`, else 400.
+pub struct DecompressError {
+    too_large: bool
+    message: str
+}
+
+const DEFAULT_MAX_OUT: u64 = 104_857_600
+const ZSTD_MAX_WINDOW: u64 = 33_554_432
+
+/// Whether `body` starts like gzip data.
+pub fn is_gzip(body: [u8]) -> bool { body.len() >= 2 && body[0] == 0x1f && body[1] == 0x8b }
+
+/// Whether `body` starts like a zstd frame.
+pub fn is_zstd(body: [u8]) -> bool {
+    body.len() >= 4 && body[0] == 0x28 && body[1] == 0xb5 && body[2] == 0x2f && body[3] == 0xfd
+}
+
+priv fn over_limit(max_out: u64) -> DecompressError {
+    DecompressError { too_large: true, message: "decompressed payload exceeds ${format_bytes(max_out.to_i64())} limit" }
+}
+
+priv fn refused(message: str) -> DecompressError { DecompressError { too_large: false, message: message.clone() } }
+
+/// Decompresses gzip data of one or more members (`decompressGzipPooled`). `max_out` caps the
+/// output; 0 means 100 MB. Bytes after the last member are an error, zero padding included.
+pub fn gunzip(body: [u8], max_out: u64) -> Vec<u8> fails { DecompressError } {
+    let cap = if max_out == 0 { DEFAULT_MAX_OUT } else { max_out }
+    let out = std.compress.gzip.decompress(body, cap) catch {
+        std.compress.gzip.Error.OutputTooLarge => { fail over_limit(cap) }
+        std.compress.gzip.Error.Truncated => { fail refused("unexpected EOF") }
+        // With the header checksum flag set, the mismatch is taken to be in the header.
+        std.compress.gzip.Error.ChecksumMismatch => { fail refused(if has_bad_gzip_header(body) { "gzip: invalid header" } else { "gzip: invalid checksum" }) }
+        std.compress.gzip.Error.BadMagic => { fail refused(gzip_tail_error(body, cap)) }
+        std.compress.gzip.Error.Corrupt => { fail refused(if has_bad_gzip_header(body) { "gzip: invalid header" } else { "flate: corrupt input" }) }
+    }
+    // Blood skips zero padding after a member. A body that ends in its own length has none: with
+    // padding, those four bytes would hold a smaller number.
+    let size = body.len()
+    let trailer = std.bytes.load_u32_le(body, size - 4).to_u64()
+    if out.len() > 0 && trailer == out.len() || body[size - 1] != 0 { return out }
+    let tail = gzip_tail_len(body, cap)
+    if tail == 0 { return out }
+    fail refused(if tail < 10 { "unexpected EOF" } else { "gzip: invalid header" })
+}
+
+/// A member header needs 10 bytes, so Go reports a shorter tail as cut off.
+priv fn gzip_tail_error(body: [u8], cap: u64) -> str {
+    if gzip_tail_len(body, cap) < 10 { "unexpected EOF" } else { "gzip: invalid header" }
+}
+
+/// How many bytes follow the last complete gzip member, counting at most 10.
+priv fn gzip_tail_len(body: [u8], cap: u64) -> u64 {
+    let decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: cap })
+    let scratch: Vec<u8> = []
+    let at: u64 = 0
+    let members: u64 = 0
+    let last: u64 = 0
+    let end = body.len()
+    while at < end {
+        // Large steps until the last 10 bytes, then one byte at a time.
+        let step = if end - at > 10 { std.num.min(end - at - 10, 65_536) } else { 1 }
+        let pushed = try decoder.push_bounded(body[at..at + step], 0, mut scratch)
+        scratch.clear()
+        if pushed is .Err(_) { break }
+        at += step
+        if decoder.members() > members {
+            members = decoder.members()
+            last = at
+        }
+    }
+    std.num.min(end - last, 10)
+}
+
+/// A compression method other than deflate, reserved flags, or a wrong header checksum.
+priv fn has_bad_gzip_header(body: [u8]) -> bool { body.len() > 3 && (body[2] != 8 || body[3] & 0xe2 != 0) }
+
+/// Decompresses zstd data of one or more frames (`decompressZstdPooled`). `max_out` caps the
+/// output and, up to 32 MB, the window a frame may declare; 0 means 100 MB.
+pub fn unzstd(body: [u8], max_out: u64) -> Vec<u8> fails { DecompressError } {
+    let cap = if max_out == 0 { DEFAULT_MAX_OUT } else { max_out }
+    check_zstd_windows(body, cap)?
+    std.compress.zstd.decompress(body, cap) catch {
+        std.compress.zstd.Error.OutputTooLarge => { fail over_limit(cap) }
+        e => { fail refused("failed to decompress zstd: ${zstd_error(e, body)}") }
+    }
+}
+
+priv fn zstd_error(e: std.compress.zstd.Error, body: [u8]) -> str {
+    if e is .Corrupt && body.len() > 4 && body[4] & 0x08 != 0 { return "reserved bit set on frame header" }
+    match e {
+        .Truncated => "unexpected EOF",
+        .ChecksumMismatch => "CRC check failed",
+        .BadMagic => "invalid input: magic number mismatch",
+        .UnsupportedDict | .DictMismatch => "unknown dictionary",
+        .WindowTooLarge => WINDOW_MESSAGE,
+        .Corrupt | .OutputTooLarge => "corrupt input",
+    }
+}
+
+const WINDOW_MESSAGE: str = "the frame's window is larger than 32 MB; compress with level 20 or lower, without --long"
+
+/// Refuses a frame that declares a window over the limits before anything is allocated for it.
+/// Other faults are left to the decoder.
+priv fn check_zstd_windows(body: [u8], cap: u64) fails { DecompressError } {
+    let at: u64 = 0
+    while at < body.len() {
+        let rest = body[at..]
+        if skippable_len(rest) is .Some(len) {
+            if len > rest.len() { return }
+            at += len
+            continue
+        }
+        let window = zstd_window(rest)
+        if window > std.num.min(cap, ZSTD_MAX_WINDOW) {
+            // A single-segment frame has no window: Go uses its size, and calls that the output.
+            if rest[4] & SINGLE_SEGMENT != 0 && window > cap { fail over_limit(cap) }
+            fail window_error(body, cap)
+        }
+        let .Ok((_, len)) = try std.compress.zstd.scan_frame(rest) else { return }
+        at += len
+    }
+}
+
+/// Go Arc reads the window of the first frame only, also when a later one is over the limit.
+priv fn window_error(body: [u8], cap: u64) -> DecompressError {
+    let first = zstd_window(body)
+    if cap < ZSTD_MAX_WINDOW && first > cap && first <= ZSTD_MAX_WINDOW {
+        return DecompressError {
+            too_large: true
+            message: "the zstd frame's ${format_bytes(first.to_i64())} window exceeds the ${format_bytes(cap.to_i64())} limit"
+        }
+    }
+    refused("failed to decompress zstd: $WINDOW_MESSAGE")
+}
+
+const SINGLE_SEGMENT: u8 = 0x20
+
+/// The window that the frame at the start of `data` declares, or its size if it is one segment.
+/// 0 if the header cannot be read. Read here because `inspect_frame_header` refuses the largest.
+priv fn zstd_window(data: [u8]) -> u64 {
+    if data.len() < 6 || !is_zstd(data) || data[4] & 0x08 != 0 { return 0 }
+    if data[4] & SINGLE_SEGMENT != 0 {
+        let .Ok(header) = try std.compress.zstd.inspect_frame_header(data) else { return 0 }
+        return header.content_size ?? 0
+    }
+    let base: u64 = 1024 << (data[5] >> 3).to_u64()
+    base + base / 8 * (data[5] & 7).to_u64()
+}
+
+/// The length of the skippable frame at the start of `data`, or `.None` if it is another frame.
+priv fn skippable_len(data: [u8]) -> Option<u64> {
+    if data.len() < 8 { return .None }
+    if !std.compress.zstd.is_skippable_magic(std.bytes.load_u32_le(data, 0).to_u64()) { return .None }
+    .Some(std.bytes.load_u32_le(data, 4).to_u64() + 8)
+}
