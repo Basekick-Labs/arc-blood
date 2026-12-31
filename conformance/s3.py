@@ -39,13 +39,15 @@ class Store:
         self.port = ports["s3.port"]
         self.log = Path(self.dir) / "weed.log"
         with open(self.log, "wb") as log:
-            # A bucket takes about seven volumes. With too few, uploads get a 500.
+            # One volume for a bucket, not seven: they are made during its first upload,
+            # and under load that took longer than the 10 s Go Arc waits.
             self.proc = subprocess.Popen(
                 [weed(), "server", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", f"-dir={self.dir}/data",
                  *(f"-{name}={port}" for name, port in ports.items()), "-s3", f"-s3.config={config}",
                  "-volume.max=1000", "-master.volumeSizeLimitMB=64", "-master.telemetry=false"],
-                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, cwd=self.dir)
-        end = time.monotonic() + 60                 # the first upload alone takes about nine seconds
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, cwd=self.dir,
+                env={**os.environ, "WEED_MASTER_VOLUME_GROWTH_COPY_1": "1", "WEED_MASTER_VOLUME_GROWTH_ALLOCATION_DEFERRAL": "0s"})
+        end = time.monotonic() + 60
         while True:
             try:
                 if self.call("PUT", "/warm")[0] in (200, 409) and self.call("PUT", "/warm/x", b"x")[0] == 200:
@@ -100,6 +102,8 @@ class Bucket:
         self.store, self.prefix, self.name = _store, prefix, "conf-" + os.urandom(6).hex()
         self.types = {}                             # {key: content type}
         self.call("PUT", "")
+        self.call("PUT", "warm", b"x")              # the volume is there before a server starts
+        self.call("DELETE", "warm")
         self.env = {
             "ARC_STORAGE_BACKEND": "s3", "ARC_STORAGE_S3_BUCKET": self.name, "ARC_STORAGE_S3_PREFIX": prefix,
             "ARC_STORAGE_S3_ENDPOINT": f"127.0.0.1:{self.store.port}", "ARC_STORAGE_S3_USE_SSL": "false",

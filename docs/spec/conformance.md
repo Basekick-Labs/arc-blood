@@ -114,8 +114,7 @@ Each unit owner adds cases to their own file and records them; the harness chang
 
 One SeaweedFS runs for the whole harness, and every server directory gets its own bucket. Before a server starts, the harness moves `data/arc` into the bucket. After it stops, the harness copies the bucket back. So the disk checks, `age`, `restart` and the swap cases work as they do on a local disk. A file that the server itself leaves in `data/arc` is a failure.
 
-- A new SeaweedFS takes about nine seconds for its first upload, so the harness makes one before any server starts.
-- A bucket takes about seven volumes. With `-volume.max=60`, uploads to the tenth bucket failed with status 500. The harness allows 1000.
+- SeaweedFS makes seven volumes for a new bucket, during its first upload. Under load that took up to 29 seconds, and Go Arc waits 10 for its write check at start. The harness sets this to one volume, and uploads and deletes one object before a server starts.
 - SeaweedFS creates a missing bucket on the first upload. AWS does not, so no case covers a missing bucket.
 - SeaweedFS keeps listing the empty directory of a measurement whose last object was deleted. S3 does not. So the cases leave an object in every measurement that they list later.
 - SeaweedFS accepts requests signed for any region, and nothing shows whether a server skipped the write check at start. The cases do not notice either.
