@@ -1400,7 +1400,7 @@ def compare_steps(want, got, label="", exceptions=(), used=None):
 
 
 # Notes of unfinished work: Go Arc and the port keep different ones. Only their empty directories may differ.
-NOTES = ("_delete_retired/", "_compaction_state/")
+NOTES = ("_delete_retired/", "_compaction_state/", "_continuous_queries/")
 
 
 def without_empty_notes(entries):
