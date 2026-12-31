@@ -1,0 +1,74 @@
+namespace query
+
+fn url_encoded(key: str) -> str {
+    let out = ""
+    for i: u64 in 0..key.len { out.push("%${std.text.fmt_hex_u64_upper(key.byte(i).to_u64(), 2)}") }
+    out
+}
+
+/// A bucket that lists `keys`, and nothing else.
+priv layer Lists(keys: Vec<str>): http.Client {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    let body: std.sync.Shared<std.sync.Mutex<Vec<u8>>> = std.sync.Shared.new_mutex(Vec<u8>.new())
+
+    fn open(_req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let text = "<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated>"
+        for key in keys { text.push("<Contents><Key>${url_encoded(key)}</Key><Size>5</Size><LastModified>2026-12-31T11:42:56.000Z</LastModified></Contents>") }
+        text.push("</ListBucketResult>")
+        body.with_mutex { mut b => b = std.bytes.of_str(text) }
+        http.OpenedResponse.new(200, http.ClientHeaders.new(), http.BodyHandle.mint(cap, 0, 1))
+    }
+    fn read_body(mut _handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        body.with_mutex { mut b =>
+            let data = b.clone()
+            b.truncate(0)
+            http.ClientBodyChunk { done: data.is_empty(), data }
+        }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { let _ = http.BodyHandle.unpack(cap, move handle) }
+    fn execute_all(_reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { [] }
+}
+
+/// What a query of `default.cpu` would read when the bucket holds `keys`.
+fn files_in_bucket(conn: duckdb.Conn, keys: Vec<str>) -> str needs { duckdb.Native, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { storage.Error, std.sys.IoError } {
+    provide { storage.Storage.Local([]), arc_s3.Keys.Fixed([(storage.StoreId.Hot, arc_s3.Credentials { key_id: "K", secret: "S" })]), Lists(keys) } {
+        provide { arc_s3.S3Storage([arc_s3.S3Store { id: .Hot, place: arc_s3.Place { bucket: "bucket", endpoint: "http://h:1" }, prefix: "p/" }], arc_s3.Pieces {}), compaction.OpenJobs.None } {
+            try { std.text.join(fixed_files(conn, "default/cpu/", { => .None }, || -> bool { false })?, " ") } catch {
+                duckdb.Error { message, .. } => message.clone(),
+                Undecided { why } => why.clone(),
+            }
+        }
+    }
+}
+
+test "a name that DuckDB would not take literally from S3 is an error, and no gap" {
+    provide { std.sys.Host, duckdb.Native, std.tasks.Tasks.Deterministic } {
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let conn = duckdb.acquire(db, .None)?
+        defer duckdb.release(move conn)
+        assert files_in_bucket(conn, [])? == ""
+        assert files_in_bucket(conn, ["p/default/cpu/2026/01/01/00/b+ %20#&;:@$$,!~()='.parquet", "p/default/cpu/a.parquet", "p/default/cpu/x?.txt"])? == "s3://bucket/p/default/cpu/2026/01/01/00/b+ %20#&;:@$$,!~()='.parquet s3://bucket/p/default/cpu/a.parquet"
+        for name in ["a.parquet?s3_region=x/b.parquet", "a?.parquet", "[?].parquet", "*.parquet", "[a].parquet", "x{1}.parquet"] {
+            assert files_in_bucket(conn, ["p/default/cpu/a.parquet", "p/default/cpu/$name"])?.starts_with("IO Error: a stored file of this table has a name that cannot be read from S3. Rename or remove it: storage: invalid path: contains the glob metacharacter ")
+        }
+        // No key can have these names, so storage leaves them out of every listing, as Go Arc does. A
+        // table with nothing else is not empty.
+        for name in ["x/../b.parquet", "../mem/b.parquet", "./b.parquet", "x//b.parquet", "x\\b.parquet"] {
+            assert files_in_bucket(conn, ["p/default/cpu/a.parquet", "p/default/cpu/$name"])? == "s3://bucket/p/default/cpu/a.parquet"
+            assert files_in_bucket(conn, ["p/default/cpu/$name"])? == "the files of this table cannot be read: their names are not allowed"
+            assert (try check_remote_names(["default/cpu/$name"])) is .Err(_)
+        }
+    }
+}
+
+fn gone(text: str) -> Missing { missing_files(duckdb.Error.of(text.clone()), "s3://bucket/p/") }
+
+test "a file that vanished from S3" {
+    let root = "s3://bucket/p/"
+    assert gone("HTTP Error: HTTP GET error reading 's3://bucket/p/a.parquet' in region 'us-east-1' (HTTP 404 Not Found)\n\nNoSuchKey: gone") is .Vanished
+    assert gone("IO Error: No files found that match the pattern \"s3://bucket/p/db/cpu/.none/**/*.parquet\"") is .Empty
+    for text in ["HTTP Error: HTTP GET error reading 's3://bucket/p/a.parquet' in region 'us-east-1' (HTTP 403 Forbidden)\n\n(HTTP 404", "Binder Error: (HTTP 404"] { assert gone(text) is .None }
+    assert missing_files(duckdb.Error.of("HTTP Error: (HTTP 404 Not Found)"), "/data/") is .None
+    assert is_remote(root) && !is_remote("/data/s3://")
+}

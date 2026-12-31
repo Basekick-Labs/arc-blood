@@ -92,9 +92,11 @@ pub shareable service FlushStore {
     fn sync(key: str) fails { storage.Error };
     /// True when the measurement certainly has no file but `keys`.
     fn has_only(database: str, measurement: str, keys: [str]) -> bool;
+    /// See [[newest_types]].
+    fn types(database: str, measurement: str) -> Vec<SchemaColumn> fails { storage.Error };
 }
 
-pub layer FlushStore.Hot: FlushStore needs { storage.Storage } {
+pub layer FlushStore.Hot: FlushStore needs { storage.Storage, std.Log } {
     fn put(key: str, body: [u8]) fails { storage.Error } {
         // A local write leaves no `.part` file behind, an upload would. In an object store only an upload
         // can be settled.
@@ -110,6 +112,7 @@ pub layer FlushStore.Hot: FlushStore needs { storage.Storage } {
     }
     fn sync(key: str) fails { storage.Error } { storage.Storage.sync(.Hot, key)? }
     fn has_only(database: str, measurement: str, keys: [str]) -> bool { has_only_objects(database, measurement, keys) }
+    fn types(database: str, measurement: str) -> Vec<SchemaColumn> fails { storage.Error } { newest_types(database, measurement)? }
 }
 
 priv fn is_local() -> bool needs { storage.Storage } { if storage.Storage.configured(.Hot) is .Some(info) { info.kind == .Local } else { true } }
@@ -145,6 +148,8 @@ pub enum WriteError {
     Sealed
     /// Too much waits to be stored: 503. Only at the start of a request, never part-way.
     Full
+    /// The stored types of the measurement's columns cannot be read now: 503. Other measurements are not affected.
+    TypesUnknown
     /// A disk is nearly full: 503. Only at the start of a request, never part-way.
     NoSpace(space.Place)
     /// The write-ahead log could not take the rows: 503. Nothing was buffered.
@@ -531,6 +536,13 @@ priv fn store(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: Buffe
     // Entries whose rows cannot be named one by one have no intent.
     let whole = !whole_tokens(runs).is_empty()
     let marks: Vec<wal.Token> = []
+    let .Some(fixed) = types_for_flush(db, measurement, merged) else {
+        // A file with another type could not be read together with the others.
+        out.error = UNKNOWN_TYPES.clone()
+        wal.Wal.flush_failed(tokens_of(runs))
+        return out
+    }
+    note_misfits(db, measurement, fit_types(mut merged, fixed))
     let columns = batch_fields(merged)
     let files = split_hours(move merged, o.sort_keys.of(measurement), o.file)
     let failures: u64 = 0
@@ -846,7 +858,8 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         if token is .Rows { from, to, .. } && to - std.num.min(from, to) != rows { return .Refused { why: "the entry has another number of rows" } }
         let db = fold_name(database)
         if !state.with_mutex({ mut s => s.enter(db) }) { return .Later { why: SEALED.clone() } }
-        let r: Replayed = match move (try check_batch(database, measurement, batch)) {
+        let r: Replayed = match move (try check_batch(database, measurement, batch, true)) {
+            .Err(.TypesUnknown) => .Later { why: UNKNOWN_TYPES.clone() },
             .Err(err) => .Refused { why: err.text() },
             .Ok(_) => if buffer_rows(state, l, wake, database, measurement, move batch, [Run { token: .Some(move token), rows, exact }], .None) is .Some(err) { .Later { why: err.text() } } else { .Buffered },
         }
@@ -940,6 +953,7 @@ pub fn WriteError.text(e: WriteError) -> str {
         .Churn => CHURN.clone(),
         .Sealed => SEALED.clone(),
         .Full => FULL.clone(),
+        .TypesUnknown => UNKNOWN_TYPES.clone(),
         .NoSpace(p) => p.refusal(),
         .NotLogged { message } | .Content { message } => message.clone(),
     }
@@ -948,7 +962,7 @@ pub fn WriteError.text(e: WriteError) -> str {
 priv fn write_rows(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, wake: std.sync.Channel<()>, database: str, measurement: str, move batch: Batch, import: Option<u64>)
     needs { FlushStore, Schemas, wal.Wal, std.sys.Clock, std.tasks.Tasks, std.Log } fails { WriteError } {
     if batch.rows() == 0 { return }
-    check_batch(database, measurement, batch)?
+    check_batch(database, measurement, batch, false)?
     if state.with_mutex({ mut s => s.refusal(database) }) is .Some(err) { fail err.clone() }
     // After every check, because what the log has can come back.
     let runs: Vec<Run> = if o.log { append_rows(state, PART_BYTES, database, measurement, batch)? } else { [Run { token: .None, rows: batch.rows(), exact: true }] }
@@ -967,21 +981,21 @@ pub fn WriteError.reason(e: WriteError) -> str {
 
 /// Seconds for the `Retry-After` header of a 503; 0 is none.
 pub fn WriteError.retry_after(e: WriteError) -> u64 {
-    match e { .Full | .NoSpace(_) | .NotLogged { .. } => 5, .Sealed => 1, _ => 0 }
+    match e { .Full | .TypesUnknown | .NoSpace(_) | .NotLogged { .. } => 5, .Sealed => 1, _ => 0 }
 }
 
 /// Why [[Buffer.write]] would refuse the content of a batch. Ask for all batches of a request before
-/// the first is written, so that a refusal leaves nothing of it behind.
-pub fn batch_fault(database: str, measurement: str, batch: Batch) -> Option<str> needs { FlushStore, Schemas } {
-    match move (try check_batch(database, measurement, batch)) { .Err(e) => .Some(e.text()), .Ok(_) => .None }
+/// the first is written, so that a refusal leaves nothing of it behind. `replay`: see [[type_fault]].
+pub fn batch_fault(database: str, measurement: str, batch: Batch, replay: bool) -> Option<WriteError> needs { FlushStore, Schemas } {
+    match move (try check_batch(database, measurement, batch, replay)) { .Err(e) => .Some(e), .Ok(_) => .None }
 }
 
-/// Fails with `Content` only.
-priv fn check_batch(database: str, measurement: str, batch: Batch) needs { FlushStore, Schemas } fails { WriteError } {
+/// Fails with `Content` or `TypesUnknown` only.
+priv fn check_batch(database: str, measurement: str, batch: Batch, replay: bool) needs { FlushStore, Schemas } fails { WriteError } {
     if batch.fault() is .Some(why) { fail .Content { message: "the write has $why" } }
     check_names(database, measurement)?
     admit(database, measurement)?
-    if kind_change(database, measurement, batch) is .Some(why) { fail .Content { message: why } }
+    if type_fault(database, measurement, batch, replay) is .Some(e) { fail e.clone() }
 }
 
 /// Puts the rows into a buffer. The error when that does not work: then none are.

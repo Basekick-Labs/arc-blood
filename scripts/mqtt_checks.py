@@ -77,6 +77,7 @@ class Fake:
     def __init__(self):
         self.srv = socket.create_server(("127.0.0.1", 0))
         self.port = self.srv.getsockname()[1]
+        self.buf = b""
 
     def accept(self, session=1, qos=1, seconds=20):
         self.srv.settimeout(seconds)
@@ -553,7 +554,106 @@ def accidents():
     ok("the end", p.quit(), p.lines[-3:])
 
 
-PARTS = {"basics": basics, "holding": holding, "reconnecting": reconnecting, "secured": secured, "accidents": accidents}
+def starts():
+    p = Probe("p6")
+    # Both answers come in time, but not both together.
+    f = Fake()
+    p.begin("late", f, "t/#")
+    begun = time.time()
+    f.srv.settimeout(20)
+    f.c, _ = f.srv.accept()
+    f.c.settimeout(20)
+    f.packet()
+    time.sleep(2)
+    f.c.sendall(frame(0x20, b"\0\0"))
+    s = p.until("late", "Ended")
+    ok("a first connection has one limit for all its steps", "connection timeout after 3 seconds" in s and time.time() - begun < 4.5, (time.time() - begun, s))
+
+    # Started again and stopped while the broker does not answer the first UNSUBSCRIBE.
+    f = Fake()
+    p.begin("again", f, "t/#")
+    f.accept()
+    p.until("again", "Connected")
+    p.begin("again", f, "t/#")
+    ok("a second start unsubscribes the first", f.packet()[0] == 0xA2)
+    s = p.status("again")
+    ok("and shows as starting", "Starting" in s, s)
+    p.order("stop again")
+    s = p.status("again")
+    ok("a stop shows at once", "Stopping" in s, s)
+    s = p.until("again", "Ended")
+    ok("a stopped restart ends too", "Ended error=[]" in s, s)
+    f.srv.settimeout(1.5)
+    try:
+        f.srv.accept()
+        ok("and does not connect any more", False)
+    except TimeoutError:
+        ok("and does not connect any more", True)
+
+    # What the first start does last does not show in the second one.
+    f = Fake()
+    p.begin("twice", f, "t/#")
+    f.accept()
+    p.until("twice", "Connected")
+    p.begin("twice", None, "t", url=f"tcp://127.0.0.1:{free_port()}")
+    f.packet()
+    f.c.close()
+    s = p.until("twice", "Ended")
+    ok("the second start reports its own end", "error=[]" not in s, s)
+
+    # The write in hand belongs to the first start, also when the second one is stopped before it begins.
+    f = Fake()
+    p.begin("write", f, "t/#")
+    f.accept()
+    p.until("write", "Connected")
+    open(os.path.join(p.dir, "slow"), "w").close()
+    f.c.sendall(message(b"in hand", 1, 5))
+    time.sleep(0.3)
+    p.begin("write", f, "t/#")
+    p.order("stop write")
+    s = p.until("write", "Ended")
+    os.remove(os.path.join(p.dir, "slow"))
+    ok("a write of the first start does not count for the second", p.stored("write") == ["in hand"] and "received=0 stored=0" in s, (p.stored("write"), s))
+
+    # Accepted and lost between two looks at the board.
+    f = Fake()
+    p.begin("lost", f, "t/#")
+    f.accept()
+    p.until("lost", "Connected")
+    f.srv.close()
+    f.c.close()
+    s = p.until("lost", "Trying")
+    ok("a lost connection has been up", "up=true" in s, s)
+    ok("the end", p.quit(), p.lines[-3:])
+
+    # A kept message that comes before SUBACK and has to wait for room is no fault of the broker.
+    p = Probe("p7", room=150)
+    a, b = Fake(), Fake()
+    p.begin("a", a, "t/#")
+    a.accept()
+    p.until("a", "Connected")
+    m = message(b"a" * 90, 1, 1)
+    a.c.sendall(m[:-10])
+    time.sleep(0.5)
+    p.begin("b", b, "t/#")
+    b.srv.settimeout(20)
+    b.c, _ = b.srv.accept()
+    b.c.settimeout(20)
+    b.packet()
+    b.c.sendall(b"\x20\x02\x01\0" + message(b"b" * 90, 1, 1))
+    subscribe = b.packet()
+    s = p.until("b", "Connected")
+    ok("connected while a message waits for room", "Connected" in s, s)
+    time.sleep(3.5)
+    s = p.status("b")
+    ok("and not ended by the limit of the first connection", "Connected" in s and not p.stored("b"), s)
+    a.c.sendall(m[-10:])
+    ok("it is stored when there is room", p.wait(lambda: p.stored("b") == ["b" * 90]), p.stored())
+    b.c.sendall(frame(0x90, subscribe[1][:2] + b"\1"))
+    ok("the end", p.quit(), p.lines[-3:])
+
+
+PARTS = {"basics": basics, "holding": holding, "reconnecting": reconnecting, "secured": secured, "accidents": accidents, "starts": starts}
 for name in sys.argv[2:] or PARTS:
     PARTS[name]()
 print(passed, "ok,", failed, "failed")

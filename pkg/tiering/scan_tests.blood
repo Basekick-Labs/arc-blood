@@ -1,0 +1,380 @@
+namespace tiering
+
+/// What the hot store has, and what happens while it is asked.
+priv struct Store {
+    files: Vec<storage.ObjectInfo>
+    /// There, but not in the listing.
+    unlisted: Vec<str>
+    list_fails: bool
+    exists_fails: bool
+    left_out: Vec<str> = []
+    /// Nobody can tell which files of the table count.
+    unsure: bool = false
+}
+
+priv layer HotFiles.Of(m: std.sync.Shared<std.sync.Mutex<Store>>): HotFiles {
+    fn ready() fails { NotListed } {}
+    fn tables() -> Tables fails { NotListed } { Tables { tables: ["d/m/"], strays: ["d/stray.parquet"] } }
+    fn list(_table: str) -> TableFiles fails { NotListed } {
+        let (fails, unsure) = m.with({ x => std.sync.Mutex.with(x, |mut s: Store| -> (bool, bool) { (s.list_fails, s.unsure) }) })
+        if fails || unsure { fail NotListed { why: "no disk", soon: unsure } }
+        let (files, left_out) = m.with({ x => std.sync.Mutex.with(x, |mut s: Store| -> (Vec<storage.ObjectInfo>, Vec<str>) { (s.files.clone(), s.left_out.clone()) }) })
+        TableFiles { files, left_out }
+    }
+    fn exists(path: str) -> bool fails { NotListed } {
+        let there = m.with({ x => std.sync.Mutex.with(x, |mut s: Store| -> Option<bool> { if s.exists_fails { .None } else { .Some(s.unlisted.contains(path)) } }) })
+        let .Some(b) = there else { fail NotListed { why: "no disk", soon: false } }
+        b
+    }
+}
+
+/// 2025-12-01T03:00:00Z.
+priv const NOW: i64 = 1_764_558_000_000_000_000
+
+priv layer At(now: i64): std.sys.Clock {
+    fn now() -> u64 { 1000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: now } }
+    fn sleep(_d: std.time.Duration) {}
+    fn zone_offset(_at: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+}
+
+priv fn object(path: str, size: u64) -> storage.ObjectInfo { storage.ObjectInfo { path: path.clone(), size, modified: std.time.Timestamp { ns: 1_700_000_000_123_456_000 } } }
+
+priv fn set(m: std.sync.Shared<std.sync.Mutex<Store>>, files: [(str, u64)], unlisted: [str]) {
+    let listed: Vec<storage.ObjectInfo> = []
+    for (p, n) in files { listed.push(object(p, n)) }
+    let others: Vec<str> = []
+    for p in unlisted { others.push(p.clone()) }
+    m.with({ x => std.sync.Mutex.with(x, |mut s: Store| {
+        s.files = listed.clone()
+        s.unlisted = others.clone()
+    }) })
+}
+
+priv fn add_row(path: str, tier: str, created: str, more: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO tier_files (path, database, measurement, partition_time, tier, size_bytes, created_at, quarantined_at) VALUES (?, 'd', 'm', '2025-01-02 03:00:00+00:00', ?, 5, ?, $more)", [sql.text(path), sql.text(tier), sql.text(created)])?
+}
+
+/// Path, tier and size of all rows.
+priv fn rows() -> str needs { sql.Db } fails { sql.Error } {
+    let out = ""
+    for r in rows_of("SELECT path, tier, size_bytes FROM tier_files ORDER BY path", [])? { out.push("${text_of(r.vals[0])} ${text_of(r.vals[1])} ${text_of(r.vals[2])};") }
+    out
+}
+
+priv const LATE: Budget = Budget { deadline: 2000 }
+
+priv fn run(budget: Budget, stop: || -> bool) -> (ScanResult, ScanEnd) needs { HotFiles, sql.Db, std.Log, std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let r = ScanResult {}
+    let end = scan(mut r, budget, std.crypto.SipKey.random()?, stop)
+    (r, end)
+}
+
+test "a scan brings the hot rows in line with the files, and leaves the others alone" {
+    let m: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex(Store { files: [], unlisted: [], list_fails: false, exists_fails: false })
+    defer m.release_mutex()
+    provide { std.sys.MemFs(), At(NOW), std.sys.Random.Fixed, std.tasks.PoolTasks, std.Log.Null, HotFiles.Of(m), sql.sqlite.Open("/arc.db", readers: 4, busy_ms: 5000) } {
+        migrate()?
+        // A second start with the same file.
+        migrate()?
+        let old = "2025-12-01 02:54:59+00:00"
+        add_row("d/m/2025/01/02/03/cold.parquet", "cold", old, "NULL")?
+        add_row("d/m/2025/01/02/03/both.parquet", "cold", old, "NULL")?
+        add_row("d/m/2025/01/02/03/gone.parquet", "hot", old, "NULL")?
+        add_row("d/m/2025/01/02/03/young.parquet", "hot", "2025-12-01 02:55:01+00:00", "NULL")?
+        add_row("d/m/2025/01/02/03/unlisted.parquet", "hot", old, "NULL")?
+        add_row("d/m/2025/01/02/03/aside.parquet", "hot", old, "'2025-12-01 00:00:00+00:00'")?
+        add_row("d/m/2025/01/02/03/aside2.parquet", "hot", old, "'2025-12-01 00:00:00+00:00'")?
+        add_row("d/m/2025/01/02/03/grown.parquet", "hot", old, "NULL")?
+        add_row("d/m/2025/01/02/03/same.parquet", "hot", old, "NULL")?
+        set(m, [("d/m/2025/01/02/03/both.parquet", 9), ("d/m/2025/01/02/03/aside2.parquet", 9), ("d/m/2025/01/02/03/grown.parquet", 9), ("d/m/2025/01/02/03/same.parquet", 5), ("d/m/2025/01/02/03/new.parquet", 7), ("d/m/odd.parquet", 7), ("_schema/m/2025/01/02/03/s.parquet", 7), ("d/m/2025/01/02/03/n.txt", 7)], ["d/m/2025/01/02/03/unlisted.parquet"])
+        let (r, end) = run(LATE, { => false })?
+        assert end == .Done
+        assert r == ScanResult { files_scanned: 7, files_registered: 4, files_skipped: 1, errors: 2, hot_retired: 1, hot_rows_written: 2 }
+        assert rows()?.replace("d/m/2025/01/02/03/", "").replace(".parquet", "") == "aside hot 5;aside2 hot 5;both cold 5;cold cold 5;grown hot 9;new hot 7;same hot 5;unlisted hot 5;young hot 5;"
+        let new = rows_of("SELECT database, measurement, partition_time, created_at, typeof(created_at) FROM tier_files WHERE path LIKE '%/new.parquet'", [])?[0].vals
+        assert "${text_of(new[0])} ${text_of(new[1])} ${text_of(new[2])} ${text_of(new[3])} ${text_of(new[4])}" == "d m 2025-01-02 03:00:00+00:00 2023-11-14 22:13:20.123456+00:00 text"
+        // Nothing is left to do.
+        assert run(LATE, { => false })?.0 == ScanResult { files_scanned: 7, files_registered: 4, files_skipped: 1, errors: 2 }
+    }
+}
+
+test "a scan that ends early or cannot see the store deletes no row" {
+    let m: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex(Store { files: [], unlisted: [], list_fails: false, exists_fails: false })
+    defer m.release_mutex()
+    provide { std.sys.MemFs(), At(NOW), std.sys.Random.Fixed, std.tasks.PoolTasks, std.Log.Null, HotFiles.Of(m), sql.sqlite.Open("/arc.db", readers: 4, busy_ms: 5000) } {
+        migrate()?
+        add_row("d/m/2025/01/02/03/gone.parquet", "hot", "2025-12-01 02:00:00+00:00", "NULL")?
+        assert run(Budget { deadline: 1000 }, { => false })? == (ScanResult { truncated: .Some(true) }, ScanEnd.OutOfTime)
+        assert run(LATE, { => true })? == (ScanResult { truncated: .Some(true) }, ScanEnd.Stopped)
+        m.with({ x => std.sync.Mutex.with(x, |mut s: Store| { s.list_fails = true }) })
+        assert run(LATE, { => false })? == (ScanResult {}, ScanEnd.Failed("failed to list objects: no disk"))
+        m.with({ x => std.sync.Mutex.with(x, |mut s: Store| {
+            s.list_fails = false
+            s.exists_fails = true
+        }) })
+        assert run(LATE, { => false })? == (ScanResult { files_scanned: 1, errors: 2 }, ScanEnd.Done)
+        assert rows()? == "d/m/2025/01/02/03/gone.parquet hot 5;"
+    }
+}
+
+test "more files than one statement and more rows than one page" {
+    let m: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex(Store { files: [], unlisted: [], list_fails: false, exists_fails: false })
+    defer m.release_mutex()
+    provide { std.sys.MemFs(), At(NOW), std.sys.Random.Fixed, std.tasks.PoolTasks, std.Log.Null, HotFiles.Of(m), sql.sqlite.Open("/arc.db", readers: 4, busy_ms: 5000) } {
+        migrate()?
+        let files: Vec<(str, u64)> = []
+        for i in 0..250 { files.push(("d/m/2025/01/02/03/$i.parquet", 1)) }
+        set(m, files, [])
+        assert run(LATE, { => false })?.0.hot_rows_written == 250
+        // The rows of these files come after a whole page of others, and the first ids are gone.
+        let _ = sql.exec("UPDATE tier_files SET id = id + 9000000000, created_at = '2025-01-01 00:00:00+00:00'", [])?
+        for n: i64 in 0..100 {
+            let q = "INSERT INTO tier_files (id, path, database, measurement, partition_time, tier, size_bytes) VALUES "
+            for i: i64 in 0..100 { q.push("${if i == 0 { "" } else { ", " }}(${n * 100 + i - 5000}, 'cold${n * 100 + i}', 'd', 'm', '', 'cold', 1)") }
+            let _ = sql.exec(q, [])?
+        }
+        for f in mut files { f.1 = 2 }
+        let _ = sql.exec("UPDATE tier_files SET tier = 'hot', created_at = '2025-01-01 00:00:00+00:00' WHERE id = -5000", [])?
+        set(m, files, ["cold0"])
+        assert run(LATE, { => false })?.0 == ScanResult { files_scanned: 251, files_registered: 250, errors: 1, hot_rows_written: 250 }
+        set(m, [], [])
+        assert run(LATE, { => false })?.0 == ScanResult { files_scanned: 1, errors: 1, hot_retired: 251 }
+        assert rows_of("SELECT 1 FROM tier_files WHERE tier = 'hot'", [])?.is_empty() && rows_of("SELECT 1 FROM tier_files", [])?.len() == 9999
+    }
+}
+
+test "a file from an older Go Arc gets the columns it lacks" {
+    provide { std.sys.MemFs(), At(NOW), std.sys.Random.Fixed, std.tasks.PoolTasks, sql.sqlite.Open("/arc.db", readers: 4, busy_ms: 5000) } {
+        sql.exec_script("CREATE TABLE tier_files (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE NOT NULL, database TEXT NOT NULL, measurement TEXT NOT NULL, partition_time TIMESTAMP NOT NULL, tier TEXT NOT NULL DEFAULT 'hot', size_bytes INTEGER NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, migrated_at TIMESTAMP)")?
+        migrate()?
+        migrate()?
+        add_row("p", "hot", "2025-01-01 00:00:00+00:00", "NULL")?
+        assert rows_of("SELECT quarantined_at, quarantine_reason FROM tier_files", [])?.len() == 1
+    }
+}
+
+test "what the key of a file says" {
+    let good: Vec<(str, str)> = [
+        ("d/m/2025/01/02/03/f", "d m 2025-01-02 03:00:00+00:00"), ("d/m/2025/1/2/3/f", "d m 2025-01-02 03:00:00+00:00"), ("d/m/2025/01/02/f", "d m 2025-01-02 00:00:00+00:00"),
+        // A sender in front: the first two parts count.
+        ("s/d/m/2025/01/02/f", "s d 2025-01-02 00:00:00+00:00"), ("s/d/m/2025/01/02/23/f", "s d 2025-01-02 23:00:00+00:00"),
+        ("d/m/2025/02/31/03/f", "d m 2025-03-03 03:00:00+00:00"), ("d/m/2024/02/30/03/f", "d m 2024-03-01 03:00:00+00:00"), ("d/m/2000/02/29/f", "d m 2000-02-29 00:00:00+00:00"),
+        // Beyond what nanoseconds in an `i64` can hold.
+        ("d/m/2300/01/01/00/f", "d m 2300-01-01 00:00:00+00:00"), ("d/m/9999/12/31/23/f", "d m 9999-12-31 23:00:00+00:00"),
+        ("d/m/2100/03/01/f", "d m 2100-03-01 00:00:00+00:00"), ("d/m/1970/01/01/00/f", "d m 1970-01-01 00:00:00+00:00"), ("d/m/2025/12/31/+5/f", "d m 2025-12-31 05:00:00+00:00"),
+    ]
+    for (path, want) in good {
+        let .Ok(k) = file_key(path) else { fail std.NotFound {} }
+        assert "${k.database} ${k.measurement} ${k.partition.sqlite()}" == want
+    }
+    for path in ["", "f", "d/2025/01/02/03/f", "d/m/2025/13/02/03/f", "d/m/2025/00/02/f", "d/m/2025/01/32/f", "d/m/2025/01/00/f", "d/m/1969/01/02/03/f", "d/m/25/01/02/03/f", "d/m/2025/01/02/24/f", "d/m/2025/01/02/-1/f", "d/m/x/01/02/03/f"] {
+        assert file_key(path) == Result<FileKey, str>.Err("no year/month/day[/hour] partition tail in path: $path")
+    }
+    assert file_key("a/b/c/e/2025/01/02/03/f") == Result<FileKey, str>.Err("unsupported path depth (4 prefix segments): a/b/c/e/2025/01/02/03/f")
+    assert file_key("d..x/m/2025/01/02/03/f") == Result<FileKey, str>.Err("invalid database name in path: d..x")
+    assert file_key("d/m\\/2025/01/02/03/f") == Result<FileKey, str>.Err("invalid measurement name in path: m\\")
+}
+
+test "the schedules that Go Arc takes" {
+    provide { std.sys.MemFs() } {
+        let now = std.time.Timestamp { ns: NOW }
+        let cases: Vec<(str, str)> = [
+            (plan_text(""), "2025-12-02T02:00:00Z"), ("*/5 * * * *", "2025-12-01T03:05:00Z"), ("@hourly", "2025-12-01T04:00:00Z"), ("@daily", "2025-12-02T00:00:00Z"), ("@midnight", "2025-12-02T00:00:00Z"),
+            ("@weekly", "2025-12-07T00:00:00Z"), ("@monthly", "2026-01-01T00:00:00Z"), ("@yearly", "2026-01-01T00:00:00Z"), ("@annually", "2026-01-01T00:00:00Z"),
+            ("@every 90s", "2025-12-01T03:01:30Z"), ("@every 1ms", "2025-12-01T03:00:01Z"), ("TZ=UTC @daily", "2025-12-02T00:00:00Z"), ("TZ=UTC @every 1h", "2025-12-01T04:00:00Z"),
+        ]
+        for (text, want) in cases {
+            let .Some(at) = plan_of(text)?.next(now) else { fail std.NotFound {} }
+            assert gocompat.rfc3339_nano(at * 1_000_000_000) == want
+        }
+        for (text, why) in [("nope", "expected exactly 5 fields, found 1: [nope]"), ("@bad", "unrecognized descriptor: @bad"), ("@daily ", "unrecognized descriptor: @daily "), ("@every x", "failed to parse duration @every x: time: invalid duration \"x\"")] {
+            let .Err(e) = try plan_of(text) else { fail std.NotFound {} }
+            assert e.message == why
+        }
+        for text in [" @daily", "@every 1h ", "TZ=No/Zone @every 1h"] { assert (try plan_of(text)) is .Err(_) }
+        // Such a day never comes.
+        assert plan_of("0 0 30 2 *")?.next(now) == .None
+    }
+}
+
+test "one scan at a time, and what the routes say about it" {
+    let m: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex(Store { files: [], unlisted: [], list_fails: false, exists_fails: false })
+    defer m.release_mutex()
+    provide { std.sys.MemFs(), At(NOW), std.sys.Random.Fixed, std.tasks.PoolTasks, std.Log.Null, HotFiles.Of(m), sql.sqlite.Open("/arc.db", readers: 4, busy_ms: 5000) } {
+        migrate()?
+        set(m, [("d/m/2025/01/02/03/f.parquet", 3_145_728)], [])
+        let .Some(req) = server.Request.parse("POST / HTTP/1.1\r\nHost: x\r\n\r\n", "") else { fail std.NotFound {} }
+        defer req.release()
+        let s = State.new(Settings {})
+        defer State.close(move s)
+        assert s.scanning.try_acquire(1)
+        let busy = s.scan_now(req)
+        assert busy.status == 409 && std.text.from_utf8_lossy(busy.body.view_of()).starts_with(r#"{"error":"A tier scan is already running on this node","message":"Wait"#)
+        assert !std.text.from_utf8_lossy(s.status().body.view_of()).contains("last_scan")
+        s.scanning.release(1)
+        let done = s.scan_now(req)
+        assert done.status == 200 && std.text.from_utf8_lossy(done.body.view_of()) == r#"{"files_scanned":2,"files_registered":1,"files_skipped":0,"errors":1,"cold_synced":0,"hot_retired":0,"hot_rows_written":1}"#
+        assert std.text.from_utf8_lossy(s.status().body.view_of()) == r#"{"enabled":true,"license_valid":true,"tiers":{"cold":{"tier":"","enabled":false,"backend":"s3","file_count":0,"total_size_mb":0},"hot":{"tier":"hot","enabled":true,"backend":"local","file_count":1,"total_size_mb":3}},"quarantined_files":0,"scheduler":{"running":true,"schedule":"0 2 * * *","next_run":"2025-12-02T02:00:00Z","role_gated":false},"last_scan":{"files_scanned":2,"files_registered":1,"files_skipped":0,"errors":1,"cold_synced":0,"hot_retired":0,"hot_rows_written":1},"last_scan_at":"2025-12-01T03:00:00Z"}"#
+        let short = State.new(Settings { scan_timeout_ns: 0, schedule: "nope" })
+        defer State.close(move short)
+        let late = short.scan_now(req)
+        assert late.status == 503 && std.text.from_utf8_lossy(late.body.view_of()).contains(r#""result":{"files_scanned":0,"#) && std.text.from_utf8_lossy(late.body.view_of()).contains(r#""truncated":true"#)
+        assert std.text.from_utf8_lossy(short.status().body.view_of()).contains(r#""scheduler":{"running":false,"schedule":"nope","role_gated":false}"#)
+        let never = State.new(Settings { schedule: "0 0 30 2 *" })
+        defer State.close(move never)
+        assert std.text.from_utf8_lossy(never.status().body.view_of()).contains(r#""scheduler":{"running":true,"schedule":"0 0 30 2 *","next_run":"0001-01-01T00:00:00Z","role_gated":false}"#)
+        m.with({ x => std.sync.Mutex.with(x, |mut st: Store| { st.list_fails = true }) })
+        assert s.scan_now(req).status == 500
+        // The place of a scan is free again after each end.
+        assert s.scanning.try_acquire(1)
+        s.scanning.release(1)
+    }
+}
+
+test "the lists of files and moves" {
+    provide { std.sys.MemFs(), At(NOW), std.sys.Random.Fixed, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Open("/arc.db", readers: 4, busy_ms: 5000) } {
+        migrate()?
+        assert std.text.from_utf8_lossy(stats().body.view_of()) == r#"{"recent_migrations":null,"tier_stats":{}}"#
+        assert std.text.from_utf8_lossy(list_files("limit=0").body.view_of()) == r#"{"count":0,"files":null}"#
+        add_row("a", "cold", "2025-01-01 00:00:00+00:00", "NULL")?
+        add_row("b", "hot", "2025-01-01 00:00:00.5+00:00", "'2025-01-03 00:00:00+00:00'")?
+        assert std.text.from_utf8_lossy(list_files("limit=0").body.view_of()) == r#"{"count":0,"files":[]}"#
+        assert std.text.from_utf8_lossy(list_files("limit=1").body.view_of()) == r#"{"count":1,"files":[{"id":2,"path":"b","database":"d","measurement":"m","partition_time":"2025-01-02T03:00:00Z","tier":"hot","size_bytes":5,"created_at":"2025-01-01T00:00:00.5Z","quarantined_at":"2025-01-03T00:00:00Z"}]}"#
+        assert std.text.from_utf8_lossy(list_files("tier=cold").body.view_of()).starts_with(r#"{"count":1,"files":[{"id":1,"path":"a","#)
+        assert std.text.from_utf8_lossy(list_files("database=e").body.view_of()) == r#"{"count":0,"files":null}"#
+        let _ = sql.exec("INSERT INTO tier_files (path, database, measurement, partition_time, size_bytes) VALUES ('later', 'o', 'm', '2025-01-02 04:00:00+00:00', 1), ('z', 'o', 'z', '2025-01-02 03:00:00+00:00', 1), ('y', 'o', 'm', '2025-01-02 03:00:00+00:00', 1)", [])?
+        for (query, want) in [("database=o", ["later", "y", "z"]), ("tier=hot&limit=9", ["b", "z", "y"])] {
+            let text = std.text.from_utf8_lossy(list_files(query).body.view_of())
+            assert text.find("\"path\":\"${want[0]}\"")? < text.find("\"path\":\"${want[1]}\"")? && text.find("\"path\":\"${want[1]}\"")? < text.find("\"path\":\"${want[2]}\"")?
+        }
+        let _ = sql.exec("DELETE FROM tier_files WHERE database = 'o'", [])?
+        for (query, why) in [("tier=x&limit=-1", "tier"), ("limit=-1", "limit"), ("limit=a", "limit"), ("limit=%201", "limit")] {
+            let r = list_files(query)
+            assert r.status == 400 && std.text.from_utf8_lossy(r.body.view_of()) == "{\"error\":\"invalid $why\"}"
+        }
+        for i in 1..13 { let _ = sql.exec("INSERT INTO tier_migrations (file_path, database, from_tier, to_tier, size_bytes, started_at, error) VALUES ('p$i', 'd', 'hot', 'cold', NULL, '2025-01-01 00:00:00+00:00', 'why')", [])? }
+        let text = std.text.from_utf8_lossy(stats().body.view_of())
+        assert text.starts_with(r#"{"recent_migrations":[{"id":12,"file_path":"p12","database":"d","from_tier":"hot","to_tier":"cold","size_bytes":0,"started_at":"2025-01-01T00:00:00Z","error":"why"},"#)
+        assert text.contains("\"p3\"") && !text.contains("\"p2\"") && text.ends_with(r#""tier_stats":{"cold":{"tier":"cold","enabled":false,"backend":"","file_count":1,"total_size_mb":0},"hot":{"tier":"hot","enabled":false,"backend":"","file_count":1,"total_size_mb":0}}}"#)
+    }
+}
+
+test "files that queries leave out have no row" {
+    let m: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex(Store { files: [], unlisted: [], list_fails: false, exists_fails: false })
+    defer m.release_mutex()
+    provide { std.sys.MemFs(), At(NOW), std.sys.Random.Fixed, std.tasks.PoolTasks, std.Log.Null, HotFiles.Of(m), sql.sqlite.Open("/arc.db", readers: 4, busy_ms: 5000) } {
+        migrate()?
+        set(m, [("d/m/2025/01/02/03/in.parquet", 1), ("d/m/2025/01/02/03/in2.parquet", 1)], ["d/m/2025/01/02/03/in.parquet", "d/m/2025/01/02/03/in2.parquet"])
+        assert run(LATE, { => false })?.0.hot_rows_written == 2
+        // One table cannot be read now: its rows stay.
+        m.with({ x => std.sync.Mutex.with(x, |mut s: Store| { s.unsure = true }) })
+        assert run(LATE, { => false })? == (ScanResult { files_scanned: 1, errors: 2 }, ScanEnd.Done)
+        assert rows()? == "d/m/2025/01/02/03/in.parquet hot 1;d/m/2025/01/02/03/in2.parquet hot 1;"
+        // A compaction has written its output, and the inputs are still there. The rows are young, too.
+        let _ = sql.exec("UPDATE tier_files SET created_at = '2025-12-01 02:59:59+00:00'", [])?
+        set(m, [("d/m/2025/01/02/03/out.parquet", 2)], ["d/m/2025/01/02/03/in.parquet", "d/m/2025/01/02/03/in2.parquet"])
+        m.with({ x => std.sync.Mutex.with(x, |mut s: Store| {
+            s.unsure = false
+            s.left_out = ["d/m/2025/01/02/03/in.parquet", "d/m/2025/01/02/03/in2.parquet"]
+        }) })
+        // Neither a cold row nor one put aside is taken away for that.
+        add_row("d/m/2025/01/02/03/aside.parquet", "hot", "2025-01-01 00:00:00+00:00", "'2025-12-01 00:00:00+00:00'")?
+        add_row("d/m/2025/01/02/03/cold.parquet", "cold", "2025-01-01 00:00:00+00:00", "NULL")?
+        m.with({ x => std.sync.Mutex.with(x, |mut s: Store| { for f in ["aside", "cold"] { s.left_out.push("d/m/2025/01/02/03/$f.parquet") } }) })
+        assert run(LATE, { => false })? == (ScanResult { files_scanned: 2, files_registered: 1, errors: 1, hot_rows_written: 1, hot_retired: 2 }, ScanEnd.Done)
+        assert rows()? == "d/m/2025/01/02/03/aside.parquet hot 5;d/m/2025/01/02/03/cold.parquet cold 5;d/m/2025/01/02/03/out.parquet hot 2;"
+    }
+}
+
+test "wherever a scan ends early, its numbers are those of the rows" {
+    let m: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex(Store { files: [], unlisted: [], list_fails: false, exists_fails: false })
+    defer m.release_mutex()
+    let files: Vec<(str, u64)> = []
+    for i in 0..50 { files.push(("d/m/2025/01/02/03/$i.txt", 1)) }
+    for i in 0..1050 { files.push(("d/m/2025/01/02/03/$i.parquet", 1)) }
+    let ends: Vec<ScanEnd> = []
+    let between = false
+    for after: i64 in 0..24 {
+        provide { std.sys.MemFs(), At(NOW), std.sys.Random.Fixed, std.tasks.PoolTasks, std.Log.Null, HotFiles.Of(m), sql.sqlite.Open("/arc.db", readers: 4, busy_ms: 5000) } {
+            migrate()?
+            for i in 0..3 { add_row("d/m/2025/01/02/03/gone$i.parquet", "hot", "2025-12-01 02:00:00+00:00", "NULL")? }
+            add_row("d/m/2025/01/02/03/7.parquet", "hot", "2025-12-01 02:00:00+00:00", "NULL")?
+            set(m, files, [])
+            let asked = std.sync.Atomic.new(0i64)
+            let (r, end) = run(LATE, { => asked.fetch_add(1, .SeqCst) >= after })?
+            let left = number_of(rows_of("SELECT COUNT(*) FROM tier_files", [])?[0].vals[0])?
+            assert left == 4 + std.num.max(r.files_registered - 1, 0) - r.hot_retired
+            assert (end == .Done) == (r.truncated is .None)
+            if end == .PartWay { assert r.files_registered == 1050 && r.hot_retired == 0 }
+            between = between || (r.files_registered > 200 && r.files_registered < 800)
+            if !ends.contains(end) { ends.push(move end) }
+        }
+    }
+    assert ends == [ScanEnd.Stopped, ScanEnd.PartWay, ScanEnd.Done] && between
+}
+
+/// A clock that the test sets, in seconds.
+priv layer Dial(at: std.sync.Shared<std.sync.Atomic<i64>>): std.sys.Clock {
+    fn now() -> u64 { 1000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: at.with({ a => a.load(.SeqCst) }) * 1_000_000_000 } }
+    fn sleep(_d: std.time.Duration) {}
+    fn zone_offset(_at: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+}
+
+/// Counts the scans. The first two questions come too early.
+priv layer Counting(scans: std.sync.Shared<std.sync.Atomic<i64>>, asked: std.sync.Shared<std.sync.Atomic<i64>>): HotFiles {
+    fn ready() fails { NotListed } { if asked.with({ a => a.fetch_add(1, .SeqCst) }) < 2 { fail NotListed { why: "not yet", soon: true } } }
+    fn tables() -> Tables fails { NotListed } {
+        scans.with({ a => { let _ = a.fetch_add(1, .SeqCst) } })
+        Tables { tables: [], strays: [] }
+    }
+    fn list(_table: str) -> TableFiles fails { NotListed } { TableFiles { files: [], left_out: [] } }
+    fn exists(_path: str) -> bool fails { NotListed } { false }
+}
+
+/// Waits for that many scans, and then for two more turns of the loop.
+priv fn settled(scans: std.sync.Shared<std.sync.Atomic<i64>>, want: i64) -> bool needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    for _ in 0..200 {
+        if scans.with({ a => a.load(.SeqCst) }) >= want { break }
+        std.tasks.sleep(std.time.millis(50))?
+    }
+    std.tasks.sleep(std.time.millis(1200))?
+    scans.with({ a => a.load(.SeqCst) }) == want
+}
+
+priv fn State.next_round(s: State) -> Option<i64> { std.sync.Mutex.with(s.kept, |mut k: Kept| -> Option<i64> { k.next }) }
+
+test "scans run at the start and by the schedule, while the license lasts" {
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    let scans = std.sync.Shared.new_atomic<i64>(0)
+    let asked = std.sync.Shared.new_atomic<i64>(0)
+    let start = NOW / 1_000_000_000
+    let at = std.sync.Shared.new_atomic<i64>(start)
+    defer { on.release_atomic(); scans.release_atomic(); asked.release_atomic(); at.release_atomic() }
+    provide { std.sys.MemFs(), Dial(at), std.sys.Random.Fixed, std.tasks.PoolTasks, std.Log.Null, Licensing(on), Counting(scans, asked), sql.sqlite.Open("/arc.db", readers: 4, busy_ms: 5000) } {
+        migrate()?
+        let s = State.new(Settings { schedule: "@hourly" })
+        defer State.close(move s)
+        scope {
+            let task = fork { scope { s.run(std.tasks.scope_token()) } }
+            defer {
+                std.tasks.scope_token().cancel()
+                task.join_ok()
+            }
+            assert settled(scans, 1)?
+            assert s.next_round() == .Some(start + 3600)
+            // Three hours pass at once: one round.
+            at.with({ a => a.store(start + 3 * 3600 + 5, .SeqCst) })
+            assert settled(scans, 2)? && s.next_round() == .Some(start + 4 * 3600)
+            at.with({ a => a.store(start, .SeqCst) })
+            assert settled(scans, 2)? && s.next_round() == .Some(start + 3600)
+            on.with({ a => a.store(0, .SeqCst) })
+            at.with({ a => a.store(start + 3600, .SeqCst) })
+            assert settled(scans, 2)? && s.next_round() == .Some(start + 2 * 3600)
+            on.with({ a => a.store(1, .SeqCst) })
+            at.with({ a => a.store(start + 2 * 3600, .SeqCst) })
+            assert settled(scans, 3)?
+        }
+    }
+}

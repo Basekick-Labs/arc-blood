@@ -2,7 +2,7 @@ namespace arc
 
 test "the routes of tiering exist only while it is on, for administrators" {
     provide { NoUnits, license.Time.Host, server.Gate.Open } {
-        for line in ["GET /api/v1/tiering/policies", "GET /api/v1/tiering/policies/d", "PUT /api/v1/tiering/policies/d", "DELETE /api/v1/tiering/policies/d", "GET /api/v1/tiering/policies/d/effective"] {
+        for line in ["GET /api/v1/tiering/policies", "GET /api/v1/tiering/policies/d", "PUT /api/v1/tiering/policies/d", "DELETE /api/v1/tiering/policies/d", "GET /api/v1/tiering/policies/d/effective", "GET /api/v1/tiering/status", "GET /api/v1/tiering/files", "GET /api/v1/tiering/stats", "POST /api/v1/tiering/scan"] {
             provide { App(0, units_on(true)) } { assert answer(line)?.0 == 404 }
             provide { App(0, Enabled { tiering: .Some(tiering.Settings {}), ..units_on(true) }) } { assert answer(line)?.0 == 599 }
         }
@@ -13,7 +13,7 @@ test "the routes of tiering exist only while it is on, for administrators" {
                 assert r.access is .Admin && !r.inline
                 found += 1
             }
-            assert found == 5
+            assert found == 9
         }
     }
 }
@@ -47,5 +47,48 @@ test "tiering needs its setting and its license, and never stops the start" {
         } }
         let said = std.sync.Shared.with(out, |m| -> Vec<str> { std.sync.Mutex.with(m, |mut v: Vec<str>| -> Vec<str> { v.clone() }) })
         assert if c.says.is_empty() { said.is_empty() } else { said.len() == 1 && said[0].ends_with(c.says) }
+    }
+}
+
+test "a scan takes the files that queries take" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = "${dir.path()}/data"
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), compaction.FileLocks.Live(""), compaction.OpenJobs.Live, tiering.HotFiles.OfStorage } {
+            let day = "db/cpu/2026/03/01"
+            for f in ["$day/05/a.parquet", "$day/06/b.parquet", "$day/07/c.parquet", "$day/out.parquet", "db/mem/2026/03/01/05/m.parquet", "db/stray.parquet", "top.parquet", "_schema/db/cpu.json"] { storage.Storage.write(.Hot, f, "12345")? }
+            // Before compaction has looked at what an earlier server left, nobody knows.
+            let .Err(early) = try tiering.HotFiles.ready() else { fail std.NotFound {} }
+            assert early.soon
+            // A job wrote its output, and its inputs are still there.
+            let manifest = compaction.write_manifest(compaction.Manifest {
+                output_path: "$day/out.parquet", output_size: 5, input_files: ["$day/05/a.parquet", "$day/06/b.parquet"], database: "db", measurement: "cpu",
+                partition_path: day.clone(), partition_time: std.time.Timestamp { ns: 0 }, tier: "daily", created_at: std.time.Timestamp { ns: 0 }, job_id: "job1",
+            })?
+            let hold = compaction.FileLocks.hold("", std.time.millis(0))?
+            defer compaction.FileLocks.release(move hold)
+            compaction.OpenJobs.sync(hold)
+            compaction.OpenJobs.let_queries_read()
+            tiering.HotFiles.ready()?
+            let all = tiering.HotFiles.tables()?
+            assert all.tables == ["db/cpu/", "db/mem/"] && all.strays == ["top.parquet", "db/stray.parquet"]
+            let cpu = tiering.HotFiles.list("db/cpu/")?
+            assert cpu.files.map({ f => f.path.clone() }) == ["$day/07/c.parquet", "$day/out.parquet"] && cpu.files[0].size == 5
+            assert cpu.left_out == ["$day/05/a.parquet", "$day/06/b.parquet"]
+            assert tiering.HotFiles.list("db/mem/")?.files.len() == 1
+            assert tiering.HotFiles.exists("$day/05/a.parquet")? && !tiering.HotFiles.exists("$day/05/z.parquet")?
+            compaction.OpenJobs.close("test", "db/mem/", "closed")
+            let .Err(closed) = try tiering.HotFiles.list("db/mem/") else { fail std.NotFound {} }
+            assert closed == tiering.NotListed { why: "closed", soon: true }
+            // The output is damaged: queries read the inputs.
+            storage.Storage.write(.Hot, "$day/out.parquet", "1234")?
+            compaction.OpenJobs.distrust("$day/out.parquet")
+            assert tiering.HotFiles.list("db/cpu/")?.left_out == ["$day/out.parquet"]
+            storage.Storage.delete(.Hot, manifest)?
+            // A disk that is not mounted is not an empty store.
+            std.sys.Fs.rename(root, "$root.away")?
+            assert (try tiering.HotFiles.tables()) is .Err(_)
+        }
     }
 }
