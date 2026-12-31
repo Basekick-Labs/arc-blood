@@ -1,0 +1,206 @@
+namespace iceberg
+
+/// The minute in which a file was written, from its name: `c7-m0.avro`, `00007-f7.metadata.json`, `v7.metadata.json`.
+/// `moved` says it otherwise for some. The hint has the time 0.
+priv fn minute_of(name: str, moved: [(str, i64)]) -> i64 {
+    for (n, at) in moved { if n == name { return at } }
+    let digits = ""
+    for b in std.bytes.of_str(name) { if b >= 48 && b <= 57 { digits = "$digits${b - 48}" } else if !digits.is_empty() { break } }
+    let n = std.text.parse_i64(digits) ?? 0
+    // A list has the number of its snapshot, and [[step]] counts these from 1000.
+    if name.starts_with("snap-") { n - 1000 } else { n }
+}
+
+priv layer Aged(moved: Vec<(str, i64)>): storage.Storage needs { storage.Storage } {
+    fn list_strict(on: storage.StoreId, prefix: str) -> Vec<storage.ObjectInfo> fails { storage.Error } {
+        let all = storage.Storage.list_strict(on, prefix)?
+        for i: u64 in 0..all.len() { all[i].modified.ns = minute_of(name_at_end(all[i].path), moved) * 60_000_000_000 }
+        all
+    }
+    ..
+}
+
+priv fn names(h: Home, end: str) -> Vec<str> needs { storage.Storage } fails { storage.Error } {
+    let out = [name_at_end(f) for f in storage.Storage.list_level(h.store, "${h.dir}/metadata/")?.files]
+    out = [n.clone() for n in out if n.ends_with(end)]
+    out.sort()
+    out
+}
+
+/// Two versions, five minutes, an hour.
+const KEEP: Keep = Keep { versions: 1, min_age_ms: 300_000, grace_ms: 3_600_000 }
+const MINUTE: i64 = 60_000
+
+priv fn cleaned(h: Home, keep: Keep, minute: i64) -> Cleaned needs { sql.Db, storage.Storage } fails { Trouble } {
+    let row = catalog_row(h.ident) catch { e => fail sql_trouble(e) }
+    clean(h, row, keep, minute * MINUTE)?
+}
+
+priv fn write_file(h: Home, name: str, text: str) needs { storage.Storage } fails { storage.Error } { storage.Storage.write(h.store, "${h.dir}/metadata/$name", std.bytes.of_str(text))? }
+
+test "a thousand commits" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } { provide { Aged([]) } {
+        create_catalog()?
+        let h = home("long")
+        let live: Vec<i64> = []
+        let (most, manifests) = (0u64, 0u64)
+        for n in 0i64..1000 {
+            let removes: Vec<i64> = []
+            // A compaction: the last twenty files become one.
+            if n % 50 == 49 { while live.len() > 0 && removes.len() < 20 { removes.push(live.pop() ?? 0) } }
+            let _ = step(h, n, [n], removes)?
+            live.push(n)
+            if n % 5 != 0 { continue }
+            let c = cleaned(h, KEEP, n)?
+            assert c.problems.is_empty()
+            most = std.num.max(most, storage.Storage.list_level(h.store, "${h.dir}/metadata/")?.files.len())
+            if n % 100 == 0 {
+                live.sort()
+                assert files_now(h)? == .Some(live.clone())
+                for name in names(h, SUFFIX)? { let _ = rows_of(h, name)? }
+                let why: Vec<str> = []
+                let .Some(w) = read_version(h, "v$n$SUFFIX", mut why)? else { fail Trouble.Damaged { text: "no version" } }
+                manifests = std.num.max(manifests, w.loaded.len())
+            }
+        }
+        // Without a cleanup there are more than 4,000.
+        assert most < 200 && manifests < 10
+        // A day later: two versions with their copies, what they and their snapshots name, and the hint.
+        let c = cleaned(h, KEEP, 3000)?
+        assert c.again_ms is .None && names(h, SUFFIX)?.len() < 12 && names(h, ".avro")?.len() < 40
+        for name in names(h, SUFFIX)? { let _ = rows_of(h, name)? }
+        let again = cleaned(h, KEEP, 3001)?
+        assert again.versions == 0 && again.manifests == 0 && again.again_ms is .None
+    } }
+}
+
+test "which versions stay" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } { provide { Aged([("v40.metadata.json", 500), ("00041-lost.metadata.json", 41)]) } {
+        create_catalog()?
+        let h = home("versions")
+        for n in 0i64..10 { let _ = step(h, n, [n], [])? }
+        let copies = ["v$n$SUFFIX" for n in 0..10]
+        // 0 keeps every version.
+        assert cleaned(h, Keep { versions: 0, min_age_ms: 0, grace_ms: 3_600_000 }, 20)?.versions == 0 && names(h, SUFFIX)?.len() == 20
+        // Version 5 was replaced in minute 6: four minutes ago. It can go in minute 11.
+        let c = cleaned(h, KEEP, 10)?
+        assert c.again_ms == .Some(11 * MINUTE) && c.problems.is_empty()
+        assert [n.clone() for n in names(h, SUFFIX)? if n.starts_with("v")] == copies[5..].to_vec()
+        // The log of version 9 names 5 to 8 of the other kind.
+        assert [n.clone() for n in names(h, SUFFIX)? if n.starts_with("0")] == ["0000$n-f$n$SUFFIX" for n in 4..10] || [n.clone() for n in names(h, SUFFIX)? if n.starts_with("0")] == ["0000$n-f$n$SUFFIX" for n in 5..10]
+        let _ = cleaned(h, KEEP, 14)?
+        assert [n.clone() for n in names(h, SUFFIX)? if n.starts_with("v")] == copies[8..].to_vec()
+        // A clock that went back removes nothing, and says a time that comes soon.
+        let before = state(h)?
+        let c = cleaned(h, Keep { versions: 1, min_age_ms: 0, grace_ms: 3_600_000 }, -5)?
+        assert state(h)? == before && c.versions == 0
+        // Commits that failed: their numbers do not push out what readers have.
+        for n in 41..60 { write_file(h, "000$n-lost$SUFFIX", "{}")? }
+        assert cleaned(h, KEEP, 45)?.versions == 0
+        let _ = cleaned(h, KEEP, 101)?
+        assert names(h, SUFFIX)?.all({ n => !(n == "00041-lost$SUFFIX") }) && names(h, SUFFIX)?.any({ n => n == "00042-lost$SUFFIX" }) && files_now(h)? == .Some([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+    } }
+}
+
+test "nothing goes when something is not sure" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } { provide { Aged([]) } {
+        create_catalog()?
+        let h = four("sure")?
+        write_file(h, "left-m0.avro", "x")?
+        write_file(h, "sub/left-m1.avro", "x")?
+        write_file(h, "left.parquet", "x")?
+        let only = Keep { versions: 0, min_age_ms: 0, grace_ms: 3_600_000 }
+        // Too new, or switched off.
+        let c = cleaned(h, only, 59)?
+        assert c.manifests == 0 && c.again_ms == .Some(60 * MINUTE)
+        assert cleaned(h, Keep { versions: 0, min_age_ms: 0, grace_ms: 3_600_000, sweep: false }, 9999)?.manifests == 0
+        // Every kind of metadata file that cannot be read, also as the first of all.
+        for text in ["", "{", "{}"] {
+            for name in ["00000-0$SUFFIX", "00099-x$SUFFIX", "x$SUFFIX", "v77$SUFFIX"] {
+                write_file(h, name, text)?
+                let c = cleaned(h, only, 9999)?
+                assert c.manifests == 0 && c.problems.any({ p => p.contains("no leftover is removed") && p.contains(name) })
+                drop_file(h, name)?
+            }
+        }
+        storage.Storage.write(h.store, "${h.dir}/metadata/00000-0$SUFFIX", [255, 254])?
+        assert cleaned(h, only, 9999)?.manifests == 0
+        drop_file(h, "00000-0$SUFFIX")?
+        provide { Large("v0$SUFFIX") } { assert cleaned(h, only, 9999)?.problems.any({ p => p.contains("too large") }) }
+        // A list that is missing or damaged.
+        let lists = [n.clone() for n in names(h, ".avro")? if !n.contains("-m")]
+        let list = storage.Storage.read(h.store, "${h.dir}/metadata/${lists[0]}")?
+        drop_file(h, lists[0])?
+        assert cleaned(h, only, 9999)?.manifests == 0
+        write_file(h, lists[0], "damaged")?
+        assert cleaned(h, only, 9999)?.manifests == 0
+        storage.Storage.write(h.store, "${h.dir}/metadata/${lists[0]}", list)?
+        // Another row, another hint, none: somebody is at work, or the version is not published.
+        let row = catalog_row(h.ident)?
+        assert clean(h, .None, only, 9999 * MINUTE)?.manifests == 0 && clean(h, .Some("${h.base()}/metadata/00002-f2$SUFFIX"), only, 9999 * MINUTE)?.manifests == 0
+        write_file(h, HINT, "2")?
+        assert clean(h, row, only, 9999 * MINUTE)?.problems == ["not cleaned: version 3 is not published"]
+        drop_file(h, HINT)?
+        assert clean(h, row, only, 9999 * MINUTE)?.manifests == 0
+        write_file(h, HINT, "3")?
+        // Now only the leftover goes.
+        let c = cleaned(h, only, 9999)?
+        assert c.manifests == 1 && c.problems.is_empty() && !storage.Storage.exists(h.store, "${h.dir}/metadata/left-m0.avro")?
+        assert storage.Storage.exists(h.store, "${h.dir}/metadata/sub/left-m1.avro")? && storage.Storage.exists(h.store, "${h.dir}/metadata/left.parquet")?
+        for name in names(h, SUFFIX)? { let _ = rows_of(h, name)? }
+        // The version of the row is not there.
+        let copy = storage.Storage.read(h.store, "${h.dir}/metadata/v3$SUFFIX")?
+        drop_file(h, "v3$SUFFIX")?
+        assert text_of_trouble(try cleaned(h, KEEP, 9999)).contains("v3$SUFFIX is missing")
+        storage.Storage.write(h.store, "${h.dir}/metadata/v3$SUFFIX", copy)?
+        assert files_now(h)? == .Some([1, 2, 3, 4])
+    } }
+}
+
+/// The hint changes when a list is read.
+priv layer HintMoves(list: str): storage.Storage needs { storage.Storage } {
+    fn read(on: storage.StoreId, key: str) -> Vec<u8> fails { storage.Error } {
+        let bytes = storage.Storage.read(on, key)?
+        if key.ends_with(list) { storage.Storage.write(on, "${key[..key.len() - list.len()]}$HINT", [50])? }
+        bytes
+    }
+    ..
+}
+
+/// The row changes before it is read for the second time.
+priv layer RowMoves(move done: std.sync.Shared<std.sync.Atomic<u64>>, to: str): sql.Db needs { sql.Db } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, q: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if q.starts_with("SELECT metadata_location") && count(done) == 2 { let _ = sql.Db.run(tx, .Exec, "UPDATE iceberg_tables SET metadata_location = ?", [sql.text(to)], 0)? }
+        sql.Db.run(tx, kind, q, params, stmt_id)?
+    }
+    ..
+}
+
+test "the row moves meanwhile, and a table that never was" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } { provide { Aged([]) } {
+        create_catalog()?
+        let h = four("moves")?
+        write_file(h, "left-m0.avro", "x")?
+        let only = Keep { versions: 0, min_age_ms: 0, grace_ms: 3_600_000 }
+        let lists = [n.clone() for n in names(h, ".avro")? if !n.contains("-m")]
+        let row = catalog_row(h.ident)?
+        provide { HintMoves(lists[0]) } { assert clean(h, row, only, 9999 * MINUTE)?.manifests == 0 }
+        write_file(h, HINT, "3")?
+        let calls = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move calls)
+        provide { RowMoves(calls.share(), "${h.base()}/metadata/00002-f2$SUFFIX") } { assert clean(h, row, only, 9999 * MINUTE)?.manifests == 0 }
+        assert !(catalog_row(h.ident)? == row)
+        assert storage.Storage.exists(h.store, "${h.dir}/metadata/left-m0.avro")?
+        // A first commit whose row was never written: metadata, list, manifest.
+        let h = four("never")?
+        put_row(h, .None)?
+        let before = state(h)?
+        assert cleaned(h, KEEP, 9999)?.versions == 0 && state(h)? == before
+        for n in 0..4 { drop_file(h, "v$n$SUFFIX")? }
+        assert cleaned(h, KEEP, 9999)?.versions == 0
+        drop_file(h, HINT)?
+        assert cleaned(h, KEEP, 59)?.versions == 0
+        let c = cleaned(h, KEEP, 9999)?
+        assert c.versions == 4 && c.manifests > 4 && names(h, "")?.is_empty()
+    } }
+}

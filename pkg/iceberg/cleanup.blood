@@ -1,0 +1,165 @@
+/// Takes away what no reader needs any more: old versions of the metadata, and manifests that no version names. Never a
+/// data file. Section 5 of the spec.
+namespace iceberg
+
+/// How long things stay. `versions` is `retain_snapshots`, and 0 keeps every version. A version stays at least
+/// `min_age_ms` after the next one was published: that is all that a slow reader can count on. A manifest that nothing
+/// names stays `grace_ms`, because a commit writes its manifests before the metadata that names them.
+pub struct Keep { pub versions: u64, pub min_age_ms: i64, pub grace_ms: i64, pub sweep: bool = true }
+
+/// What was removed. `again_ms`: when something that had to stay this time can go. Until then, and while the catalog
+/// names the same version, another call finds nothing to do. `problems`: for the log.
+pub struct Cleaned { pub versions: u64, pub manifests: u64, pub again_ms: Option<i64>, pub problems: Vec<str> }
+
+/// A file right in the metadata directory.
+struct There { name: str, at_ms: i64 }
+
+fn sooner(a: Option<i64>, b: i64) -> Option<i64> { if a is .Some(a) { .Some(std.num.min(a, b)) } else { .Some(b) } }
+
+fn files_there(h: Home) -> Vec<There> needs { storage.Storage } fails { Trouble } {
+    let base = "${h.dir}/metadata/"
+    let out: Vec<There> = []
+    for o in storage.Storage.list_strict(h.store, base) catch { e => fail store_trouble(e) } {
+        if !o.path.starts_with(base) { continue }
+        let name = o.path[base.len()..]
+        if !name.contains("/") { out.push(There { name: name.clone(), at_ms: o.modified.ns / 1_000_000 }) }
+    }
+    out
+}
+
+/// Removes files for good: their names do not come back after a power loss. Returns how many went.
+fn remove_all_of(h: Home, names: [str], mut problems: Vec<str>) -> u64 needs { storage.Storage } fails { Trouble } {
+    if names.is_empty() { return 0 }
+    let keys = ["${h.dir}/metadata/$name" for name in names]
+    let failed = storage.Storage.delete_batch(h.store, keys) catch { e => fail store_trouble(e) }
+    if !failed.is_empty() { problems.push("${failed.len()} files cannot be removed, ${failed[0].key}: ${failed[0].error.text}") }
+    storage.Storage.sync_removed(h.store, keys) catch { e => fail store_trouble(e) }
+    names.len() - failed.len()
+}
+
+/// Whether the catalog and the hint still say what they said. Another version means that somebody else is at work.
+fn unchanged(h: Home, row: Option<str>, hint: Option<Vec<u8>>) -> bool needs { sql.Db, storage.Storage } fails { Trouble } {
+    let now = catalog_row(h.ident) catch { e => fail sql_trouble(e) }
+    now == row && read_there(h, HINT)? == hint
+}
+
+/// Cleans the directory of a table. `row` is the location that [[open_table]] or [[write_commit]] returned, None when
+/// there is no table yet. The caller lets only one pass of a table run at a time, and none during a restore: the files
+/// of a backup have old times, and some can arrive before those that name them.
+pub fn clean(h: Home, row: Option<str>, keep: Keep, now_ms: i64) -> Cleaned needs { sql.Db, storage.Storage } fails { Trouble } {
+    let out = Cleaned { versions: 0, manifests: 0, again_ms: .None, problems: [] }
+    let hint = read_there(h, HINT)?
+    if !unchanged(h, row, hint)? { out.problems.push("not cleaned: the catalog names another version than before"); return out }
+    let first = files_there(h)?
+    let copies: Vec<(i64, There)> = []
+    let own: Vec<(i64, There)> = []
+    for f in first {
+        if !f.name.ends_with(SUFFIX) { continue }
+        if version_of(f.name) is .Some(v) { if v.copy { copies.push((v.number, f.clone())) } else { own.push((v.number, f.clone())) } } else { out.problems.push("${f.name} is no version of a table, and it stays") }
+    }
+    // The names that have to be there: without them the listing cannot be trusted.
+    let needed: Vec<str> = []
+    let go: Vec<str> = []
+    if row is .Some(at) {
+        let name = name_in(h, at)?
+        let .Some(v) = version_of(name) else { out.problems.push("not cleaned: $name has no number"); return out }
+        // Not published: the next pass puts that right first.
+        if hint != .Some(std.bytes.of_str("${v.number}")) { out.problems.push("not cleaned: version ${v.number} is not published"); return out }
+        needed = [name.clone(), "v${v.number}$SUFFIX"]
+        for one in needed { if !first.any({ f => f.name == one }) { fail .Damaged { text: "$one is missing" } } }
+        if keep.versions > 0 {
+            let .Some(bytes) = read_there(h, name)? else { fail .Damaged { text: "$name is missing" } }
+            let m = read_metadata(std.text.from_utf8(bytes) ?? "") catch { e => fail .Damaged { text: "$name: ${e.text}" } }
+            let named: Vec<str> = [name.clone(), name_at_end(previous_row(h.ident) catch { e => fail sql_trouble(e) })]
+            for (path, _) in m.metadata_log { named.push(name_at_end(path)) }
+            old_copies(copies, v.number, keep, now_ms, mut go, mut out)
+            old_own(own, v.number, named, keep, now_ms, mut go, mut out)
+        }
+    } else {
+        // A first commit that never got its row leaves these. With a published version there was a table.
+        if hint is .Some(_) || !copies.is_empty() { return out }
+        for (_, f) in own { if now_ms - f.at_ms >= keep.grace_ms { go.push(f.name.clone()) } else { out.again_ms = sooner(out.again_ms, wait(f.at_ms, keep.grace_ms, now_ms)) } }
+    }
+    out.versions = remove_all_of(h, go, mut out.problems)?
+    if keep.sweep { sweep(h, row, hint, needed, first, keep, now_ms, mut out)? }
+    out
+}
+
+/// When a file written at `at` is `age` old, but never later than one that is written now: its time can be ahead of
+/// the clock.
+fn wait(at: i64, age: i64, now: i64) -> i64 { std.num.min(at, now).saturating_add(age) }
+
+/// The copies `v<N>`, for readers that take the hint. The newest `versions` + 1 stay, and one that was replaced less than
+/// `min_age_ms` ago. Only copies are counted: a commit that failed has a number too, and no reader ever saw it.
+fn old_copies(all: [(i64, There)], current: i64, keep: Keep, now_ms: i64, mut go: Vec<str>, mut out: Cleaned) {
+    let sorted = all.to_vec()
+    sorted.sort_by({ a, b => b.0.cmp(a.0) })
+    for i: u64 in keep.versions.saturating_add(1)..sorted.len() {
+        let (n, f) = sorted[i].clone()
+        if n == current { continue }
+        let replaced = sorted[i - 1].1.at_ms
+        if now_ms - replaced >= keep.min_age_ms { go.push(f.name) } else { out.again_ms = sooner(out.again_ms, wait(replaced, keep.min_age_ms, now_ms)) }
+    }
+    go.reverse()
+}
+
+/// The files that the catalog named. Those in the log of the current version stay, and the one that the row had before.
+/// Another one below goes when the next one that stays is old enough. One above was never committed.
+fn old_own(all: [(i64, There)], current: i64, named: [str], keep: Keep, now_ms: i64, mut go: Vec<str>, mut out: Cleaned) {
+    let sorted = all.to_vec()
+    sorted.sort_by({ a, b => a.0.cmp(b.0) })
+    for i: u64 in 0..sorted.len() {
+        let (n, f) = sorted[i].clone()
+        if named.any({ x => x == f.name }) { continue }
+        let (since, age) = (f.at_ms, keep.grace_ms)
+        if n <= current {
+            age = keep.min_age_ms
+            for j: u64 in i + 1..sorted.len() { if named.any({ x => x == sorted[j].1.name }) { since = std.num.max(since, sorted[j].1.at_ms); break } }
+        }
+        if now_ms - since >= age { go.push(f.name) } else { out.again_ms = sooner(out.again_ms, wait(since, age, now_ms)) }
+    }
+}
+
+/// Removes the manifests and lists that no metadata file in the directory names.
+fn sweep(h: Home, row: Option<str>, hint: Option<Vec<u8>>, needed: [str], first: [There], keep: Keep, now_ms: i64, mut out: Cleaned) needs { sql.Db, storage.Storage } fails { Trouble } {
+    let old: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for f in first {
+        if !f.name.ends_with(".avro") { continue }
+        if now_ms - f.at_ms >= keep.grace_ms { old.insert(f.name.clone(), true) } else { out.again_ms = sooner(out.again_ms, wait(f.at_ms, keep.grace_ms, now_ms)) }
+    }
+    if old.is_empty() { return }
+    // What is there now, after the old versions went. A file that was not in the first listing is nobody's leftover.
+    let second = files_there(h)?
+    for one in needed { if !second.any({ f => f.name == one }) { fail .Damaged { text: "$one is missing" } } }
+    let used: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let before: Option<str> = .None
+    let metadata = [f.name.clone() for f in second if f.name.ends_with(SUFFIX)]
+    // A version and its copy have the same number of digits or not, so they are not neighbours by name.
+    metadata.sort_by({ a, b => number_of(a).cmp(number_of(b)) })
+    for name in metadata {
+        let bytes = read_there(h, name) catch { Trouble.Damaged { text } => { out.problems.push("no leftover is removed: $text"); return }, e => fail e }
+        let text: Option<str> = if bytes is .Some(b) { match try std.text.from_utf8(b) { .Ok(t) => .Some(t), .Err(_) => .None } } else { .None }
+        let .Some(text) = text else { out.problems.push("no leftover is removed, because $name is gone or is not text"); return }
+        if before == .Some(text.clone()) { continue }
+        let m = match try read_metadata(text) { .Ok(m) => m, .Err(e) => { out.problems.push("no leftover is removed, because $name cannot be read: ${e.text}"); return } }
+        before = .Some(text.clone())
+        for s in m.snapshots {
+            let list = name_at_end(s.manifest_list)
+            if used.contains(list) { continue }
+            used.insert(list.clone(), true)
+            let read: Option<Vec<Manifest>> = if list.contains("%") { .None } else if read_there(h, list)? is .Some(b) { try read_list(b, list) } else { .None }
+            let .Some(all) = read else { out.problems.push("no leftover is removed, because $name needs $list, which is missing or cannot be read"); return }
+            for one in all {
+                let file = name_at_end(one.path)
+                if file.contains("%") { out.problems.push("no leftover is removed, because the name $file is encoded"); return }
+                used.insert(file, true)
+            }
+        }
+    }
+    let go = [f.name.clone() for f in second if old.contains(f.name) && !used.contains(f.name) && now_ms - f.at_ms >= keep.grace_ms]
+    // Somebody else went on meanwhile: what is a leftover can have changed.
+    if !unchanged(h, row, hint)? { return }
+    out.manifests = remove_all_of(h, go, mut out.problems)?
+}
+
+fn number_of(name: str) -> i64 { if version_of(name) is .Some(v) { v.number } else { -1 } }
