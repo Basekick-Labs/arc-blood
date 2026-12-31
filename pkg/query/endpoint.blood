@@ -108,60 +108,63 @@ fn answer(db: duckdb.Db, mut req: server.Request, sql: str, timeout: std.time.Du
         if overflow(rows.columns, chunk, chunk.rows, 0) is .Some(why) { return failed(400, why, started) }
         if !all_decoded(chunk.columns) { return failed(500, "arrow query failed: a value could not be read", started) }
     }
-    send_answer(mut req, rows, first, timeout, cancel, started)
-}
-
-/// The answer from its start. `first` is the chunk that was read before.
-fn send_answer(mut req: server.Request, rows: duckdb.Rows, first: Option<duckdb.Chunk>, timeout: std.time.Duration, cancel: server.Cancel, started: Started) -> server.Response needs { duckdb.Native } {
     let out = ""
     push_head(mut out, rows.columns)
     let head = server.Response.json(200, out)
     head.add_header("Vary", "Accept-Encoding")
     let w = req.stream(move head, [])
-    let sent = try send_rows(mut w, rows, first, timeout, cancel, started)
-    match sent {
-        .Ok(_) => w.finish([]),
-        // The rest would not arrive, and what did must not look whole.
-        .Err(_) => w.abort(),
-    }
+    let whole = send_rows(rows, move first, started, { => reason_to_stop(timeout, cancel, started) }, { text => (try send_text(mut w, text)) is .Ok(_) })
+    if whole { w.finish([]) } else { w.abort() }
 }
 
-/// Sends every row and the end of the answer. A failure on the way is named there, as in Go Arc:
-/// `truncated` is true, with the reason.
-fn send_rows(mut w: server.Stream, rows: duckdb.Rows, first: Option<duckdb.Chunk>, timeout: std.time.Duration, cancel: server.Cancel, started: Started) needs { duckdb.Native } fails { server.ClientGone } {
+fn reason_to_stop(timeout: std.time.Duration, cancel: server.Cancel, started: Started) -> Option<str> needs { duckdb.Native } {
+    // Also when the client is gone: one that closed only its sending side still reads. When it
+    // is really gone, the next write fails.
+    if cancel.reason() is .Some(_) { return .Some("context canceled") }
+    if left(timeout, started) is .For(rest) && rest.ns <= 0 { return .Some("context deadline exceeded") }
+    .None
+}
+
+fn send_text(mut w: server.Stream, text: str) fails { server.ClientGone } {
+    w.write(std.bytes.of_str(text).view_of())?
+    w.flush()?
+}
+
+/// How much text is sent at a time. The time limit is checked in between, so that a client that
+/// reads slowly cannot keep the connection to DuckDB for longer.
+const SLICE: u64 = 65536
+
+/// Sends the rows and the end of the answer through `send`, which is false when the client is gone.
+/// The same goes for the result; what arrived must not look whole then. A failure on the way is named
+/// at the end, as in Go Arc: `truncated` is true, with the reason. `stop` gives the reason to end early.
+fn send_rows(rows: duckdb.Rows, move first: Option<duckdb.Chunk>, started: Started, stop: || -> Option<str>, send: str -> bool) -> bool needs { duckdb.Native } {
     let count: u64 = 0
     let cut: Option<str> = .None
-    if first is .Some(chunk) {
-        cut = send_chunk(mut w, rows, chunk, count, timeout, cancel, started)?
-        if cut is .None { count += chunk.rows }
-    }
-    while cut is .None && duckdb.next(rows) is .Some(chunk) {
-        cut = send_chunk(mut w, rows, chunk, count, timeout, cancel, started)?
-        if cut is .None { count += chunk.rows }
+    let next = move first
+    while cut is .None {
+        let .Some(chunk) = move next else { break }
+        // The caller has checked the first chunk.
+        if count > 0 && overflow(rows.columns, chunk, chunk.rows, count) is .Some(why) { cut = .Some(mask_quoted(why)) }
+        if count > 0 && !all_decoded(chunk.columns) { cut = .Some("a value could not be read after row $count") }
+        let row: u64 = 0
+        while cut is .None && row < chunk.rows {
+            if stop() is .Some(why) {
+                cut = .Some("stream cancelled at row $count: $why")
+                break
+            }
+            let out = ""
+            while row < chunk.rows && out.len < SLICE {
+                push_row(mut out, rows.columns, chunk, row, count == 0)
+                row += 1
+                count += 1
+            }
+            if !send(out) { return false }
+        }
+        next = if cut is .None { duckdb.next(rows) } else { .None }
     }
     let tail = ""
     push_tail(mut tail, count, started.elapsed_ms(), started.timestamp(), cut)
-    w.write(std.bytes.of_str(tail).view_of())?
-    w.flush()?
-}
-
-/// Sends the rows of one chunk, all or none. The answer is why it sent none. `count` is how many rows
-/// were sent before.
-fn send_chunk(mut w: server.Stream, rows: duckdb.Rows, chunk: duckdb.Chunk, count: u64, timeout: std.time.Duration, cancel: server.Cancel, started: Started) -> Option<str> needs { duckdb.Native } fails { server.ClientGone } {
-    match cancel.reason() {
-        .None => {}
-        .Some(.ClientGone) => fail server.ClientGone {}
-        .Some(.Stopping) => return .Some("stream cancelled at row $count: context canceled")
-    }
-    // The query itself has ended, but sending a large answer takes time too.
-    if left(timeout, started) is .For(rest) && rest.ns <= 0 { return .Some("stream cancelled at row $count: context deadline exceeded") }
-    if overflow(rows.columns, chunk, chunk.rows, count) is .Some(why) { return .Some(mask_quoted(why)) }
-    if !all_decoded(chunk.columns) { return .Some("a value could not be read after row $count") }
-    let out = ""
-    push_rows(mut out, rows.columns, chunk, count)
-    w.write(std.bytes.of_str(out).view_of())?
-    w.flush()?
-    .None
+    send(tail)
 }
 
 /// What is left of the one time limit for waiting and running.
