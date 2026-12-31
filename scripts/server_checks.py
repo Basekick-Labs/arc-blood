@@ -15,6 +15,7 @@ import select
 import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -341,6 +342,18 @@ def unknown_callers():
     lines = [x for x in s.lines if "status=401" in x or "without a valid" in x]
     ok("and the long ones have one together", len(lines) == 2 and lines[0].endswith("method=POST path=/echo content_length=500000 limit=1000"), lines)
     s.stop("wrong tokens")
+
+    # Clients that send a request and are gone before the server looks: none may run without an address.
+    s = Server()
+    for _ in range(300):
+        c = Client(s.port, shake=False)
+        c.send(b"GET /open" + HOST + b"X-Api-Key: bad\r\n\r\n")
+        c.socket.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        c.file.close()
+        c.socket.close()
+    s.ask("/open", extra="X-Api-Key: bad\r\n")
+    ok("a request of a client that is gone has its address or does not run", s.saw("ip=127.0.0.1") and not any(x.endswith("ip=") for x in s.lines), [x for x in s.lines if x.endswith("ip=")][:3])
+    s.stop("clients that are gone")
 
 
 def public_routes():
@@ -693,6 +706,7 @@ def log_lines():
     # The lines of Go Arc for the same requests, without the times.
     cases = [
         ("no route", b"GET /nope?q=1" + HOST + b"X-Api-Key: a\r\n\r\n", "error server: Request error error=Cannot GET /nope status=404 method=GET path=/nope"),
+        ("a token in the path", b"GET /x/" + b"k" * 40 + b"?p=1" + HOST + b"X-Api-Key: " + b"k" * 40 + b"\r\n\r\n", "error server: Request error error=Cannot GET /x/[redacted] status=404 method=GET path=/x/[redacted]"),
         ("wrong method", b"POST /open" + HOST + b"X-Api-Key: a\r\n" + plain, "error server: Request error error=Method Not Allowed status=405 method=POST path=/open"),
         ("too large", b"POST /echo" + HOST + b"Content-Length: 5000\r\n\r\n", "error server: Request error error=Request Entity Too Large status=413 method=POST path=/echo"),
         ("bad header", b"GET /x HTTP/1.1\r\nHost x\r\n\r\n", "error server: Request error error=error when reading request headers status=400 method=GET path=/"),
@@ -1199,6 +1213,15 @@ def addresses():
         if not HAS_IPV6:
             wanted = wanted.replace("6", "")
         ok(f"listens on {host or 'every address'}", got == wanted, got)
+        for name, address in (("4", "127.0.0.1"), ("6", "::1")):
+            if name in got:
+                c = Client(s.port, address)
+                # A client may write what it wants into these headers.
+                peers = [c.ask("/peer", extra=f"X-Forwarded-For: 192.0.2.{i}\r\nX-Real-IP: 192.0.2.9\r\nForwarded: for=192.0.2.9\r\n")[2] for i in range(3)]
+                c.ask("/open", extra="X-Api-Key: bad\r\n")
+                c.close()
+                ok(f"every request on {host or 'every address'} has its client's address {address}", peers == [address.encode()] * 3, peers)
+                ok("and so has its line in the log", s.saw(f"ip={address}"), s.lines)
         s.process.terminate()
         s.process.wait(10)
 

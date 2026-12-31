@@ -328,22 +328,21 @@ Differences to handle:
 7. An error of the database during a token check gives 401, as in Go, but the log text of the SQLite error differs.
 8. A leftover `-journal` file next to the database is set to 0600 too. Go does this for `-wal` and `-shm` only.
 9. `/api/v1/internal/cache/invalidate` is not public yet, so without a token it answers 401, where a standalone Go server answers 404. It comes with clustering.
-10. The warning about a token in `?p=` does not name the client's address.
-11. When a handler ignores its cancel flag until the time for the stop is over, the server ends at once with status 1, and up to 256 queued
+10. When a handler ignores its cancel flag until the time for the stop is over, the server ends at once with status 1, and up to 256 queued
    `last_used_at` times are lost. Go still writes them.
-12. `rfc3339` prints a year above 9999 or an offset of 24 hours. Go's JSON encoder fails on those.
+11. `rfc3339` prints a year above 9999 or an offset of 24 hours. Go's JSON encoder fails on those.
 
-13. `auth.enabled` has to be a clear yes or no. Any other text stops the start, instead of the usual conversion to `false`.
-14. An empty `auth.db_path` stops the start.
-15. When the last `last_used_at` times cannot be stored at the stop, because the database is locked, the first failure ends the attempts and
+12. `auth.enabled` has to be a clear yes or no. Any other text stops the start, instead of the usual conversion to `false`.
+13. An empty `auth.db_path` stops the start.
+14. When the last `last_used_at` times cannot be stored at the stop, because the database is locked, the first failure ends the attempts and
    the rest is dropped with a Warn. Go tries every one of them, up to 5 s each.
-16. A change of a token clears the cache even when SQLite reports an error, because the change may be stored all the same. Go clears it only
+15. A change of a token clears the cache even when SQLite reports an error, because the change may be stored all the same. Go clears it only
    after a success.
-17. A 500 of the token routes names the error in the words of the Blood SQLite package: `Error.Busy` for `database is locked`.
-18. Stored text that is not UTF-8 comes back with the character U+FFFD. Go writes it as the escape `\ufffd`. A bcrypt hash with such text fits no token.
-19. An `auth.cache_ttl` above 9,223,372,036 seconds is taken as it is. In Go the number wraps around.
-20. XML and multipart bodies, and a few repeated JSON keys, are refused: see `gocompat.md`.
-21. **Checks of `__legacy__` rows are limited.** Every unknown token is compared with each of those rows, at some tens of milliseconds for a row
+16. A 500 of the token routes names the error in the words of the Blood SQLite package: `Error.Busy` for `database is locked`.
+17. Stored text that is not UTF-8 comes back with the character U+FFFD. Go writes it as the escape `\ufffd`. A bcrypt hash with such text fits no token.
+18. An `auth.cache_ttl` above 9,223,372,036 seconds is taken as it is. In Go the number wraps around.
+19. XML and multipart bodies, and a few repeated JSON keys, are refused: see `gocompat.md`.
+20. **Checks of `__legacy__` rows are limited.** Every unknown token is compared with each of those rows, at some tens of milliseconds for a row
    with bcrypt or PBKDF2. Go checks bcrypt and SHA-256 rows one after the other, without a limit on how many requests wait, and PBKDF2 rows
    all at once. Here only `TokensConfig.slow_checks` requests check such rows at a time, and three times as many wait, for up to 2 s.
    The next one gets 503 with `Retry-After: 1`. A token that was valid at its last such check is not counted, so this can refuse a valid token
@@ -351,7 +350,7 @@ Differences to handle:
    Rotating such a token gives it a prefix, and the start warns while there are any.
    Rows with the token's own prefix, and SHA-256 rows, are checked first and have no limit. So when one token fits two rows, the order in
    the table no longer decides.
-22. An `auth.platform_token` in `arc.toml` is refused before its length and the bootstrap token are looked at; Go reports those first. One that
+21. An `auth.platform_token` in `arc.toml` is refused before its length and the bootstrap token are looked at; Go reports those first. One that
    is not UTF-8 stops the start. With `cluster.enabled` the refusal names clustering, which is not ported, and not the platform token.
 
 A token with empty or NULL permissions never falls back to `read,write`. Its access comes from memberships alone, so it has none until slice 8.
@@ -383,7 +382,7 @@ queued `last_used_at` times, then close the database.
 5. (done) **Token CRUD and cache routes**: all of section 7.
 6. (done) **Platform token**, recovery, the skipped-bootstrap logs and the banner.
 7. (done) **bcrypt legacy**: verification only, as loose as Go's (`bcrypt.blood` lists what it does not look at). Expensive checks of
-   `__legacy__` rows are limited, see difference 21.
+   `__legacy__` rows are limited, see difference 20.
 8. **RBAC enforcement**: manager, caches, resource doors, membership GET and DELETE. See deliberate difference 1.
 9. **RBAC management** behind the license gate, membership POST.
 10. Cluster seams, with the cluster unit.
