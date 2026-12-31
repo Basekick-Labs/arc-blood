@@ -1,0 +1,179 @@
+namespace arc_sql
+
+// Which times a statement asks for, read from DuckDB's own syntax tree. It is used to leave files out,
+// so a bound may be too wide but never too narrow: what is not understood is left out here.
+
+/// One use of a list variable in a statement, and the bounds that every row from it must meet.
+@derive(Eq, Show)
+pub struct Reading { pub list: str, pub bounds: Vec<Bound> }
+
+/// A bound on the column `time`.
+@derive(Eq, Show)
+pub struct Bound {
+    /// SQL without a table or a parameter. It gives a time, NULL, or an error.
+    pub value: str
+    /// `time >= value` or `time > value`; otherwise `time <= value` or `time < value`.
+    pub is_lower: bool
+    pub includes: bool
+    /// It uses `now()`. Worked out later, it gives the same time or a later one.
+    pub moves: bool = false
+}
+
+/// The most bounds that are read from a statement. The rest counts as not there.
+const MOST_BOUNDS: u64 = 32
+/// The most calls and casts inside each other in the value of a bound.
+const MOST_NESTED: u64 = 8
+
+/// Whether `from` is a table that alone feeds the WHERE clause around it, with all of its rows and names.
+fn is_plain_source(tree: Tree, from: u64) -> bool {
+    tree.text(from, "type") == "TABLE_FUNCTION" && tree.lacks(from, "sample") && tree.parts(tree.get(from, "column_name_alias")).is_empty() && tree.text(from, "with_ordinality") == "WITHOUT_ORDINALITY"
+}
+
+/// The bounds that the WHERE clause of `select` sets for `from`. Only parts that all must be true count.
+fn bounds_of(tree: Tree, select: u64, from: u64, mut room: u64) -> Vec<Bound> {
+    let out: Vec<Bound> = []
+    let clause = tree.get(select, "where_clause")
+    if clause == NONE || !tree.lacks(select, "sample") || !is_plain_source(tree, from) { return out }
+    let alias = ascii_lower(alias_of(tree, from))
+    let left: Vec<u64> = [clause]
+    while room > 0 && !left.is_empty() {
+        let node = left.pop() catch { std.NotFound { .. } => break }
+        match tree.text(node, "type") {
+            "CONJUNCTION_AND" => for part in tree.parts(tree.get(node, "children")) { left.push(part) },
+            "COMPARE_GREATERTHAN" => compared(tree, node, alias, true, false, mut out),
+            "COMPARE_GREATERTHANOREQUALTO" => compared(tree, node, alias, true, true, mut out),
+            "COMPARE_LESSTHAN" => compared(tree, node, alias, false, false, mut out),
+            "COMPARE_LESSTHANOREQUALTO" => compared(tree, node, alias, false, true, mut out),
+            "COMPARE_EQUAL" => {
+                compared(tree, node, alias, true, true, mut out)
+                compared(tree, node, alias, false, true, mut out)
+            },
+            "COMPARE_BETWEEN" => if is_time(tree, tree.get(node, "input"), alias) {
+                add(tree, tree.get(node, "lower"), true, true, mut out)
+                add(tree, tree.get(node, "upper"), false, true, mut out)
+            },
+            _ => {},
+        }
+        room = room.saturating_sub(1)
+    }
+    out
+}
+
+/// `time OP value`, or `value OP time`, where the sign points the other way.
+fn compared(tree: Tree, node: u64, alias: str, is_lower: bool, includes: bool, mut out: Vec<Bound>) {
+    let (a, b) = (tree.get(node, "left"), tree.get(node, "right"))
+    if is_time(tree, a, alias) { add(tree, b, is_lower, includes, mut out) } else if is_time(tree, b, alias) { add(tree, a, !is_lower, includes, mut out) }
+}
+
+fn add(tree: Tree, value: u64, is_lower: bool, includes: bool, mut out: Vec<Bound>) {
+    let moves = false
+    // A number alone is no time, and a comparison with it is an error.
+    if tree.text(value, "type") == "VALUE_CONSTANT" && type_id(tree, tree.get(tree.get(value, "value"), "type")) != "VARCHAR" { return }
+    if value_text(tree, value, 0, mut moves) is .Some(text) { out.push(Bound { value: text, is_lower, includes, moves }) }
+}
+
+/// The column `time` of the table, by itself or with the name that the table has here.
+fn is_time(tree: Tree, node: u64, alias: str) -> bool {
+    if node == NONE || tree.text(node, "type") != "COLUMN_REF" { return false }
+    let names = [ascii_lower(tree.value(n)) for n in tree.parts(tree.get(node, "column_names"))]
+    match names.len() {
+        1 => names[0] == "time",
+        2 => !alias.is_empty() && names[0] == alias && names[1] == "time",
+        _ => false,
+    }
+}
+
+/// `read_tree` keeps neither the alias of a source nor the name of a type, so both are read where the
+/// object begins. DuckDB always writes them in this order; "" for anything else.
+fn alias_of(tree: Tree, from: u64) -> str { after_lead(tree, from, "{\"type\":\"TABLE_FUNCTION\",\"alias\":") }
+fn type_id(tree: Tree, node: u64) -> str { after_lead(tree, node, "{\"id\":") }
+
+fn after_lead(tree: Tree, node: u64, lead: str) -> str {
+    if node == NONE || tree.nodes[node].form != .Object { return "" }
+    let from = tree.nodes[node].text.from.to_u64()
+    if !starts_at(tree.json, from, lead) { return "" }
+    let .Some(end) = string_end(tree.json, from + lead.len) else { return "" }
+    string_at(tree.json, from + lead.len, end) ?? ""
+}
+
+/// Functions of constants that have the same value for the whole statement.
+const FIXED_FUNCTIONS: [str; 14] = [
+    "date_trunc", "epoch_ms", "make_timestamp", "to_days", "to_hours", "to_microseconds", "to_milliseconds", "to_minutes",
+    "to_months", "to_seconds", "to_timestamp", "to_weeks", "to_years", "trunc",
+]
+const CASTS: [str; 7] = ["DATE", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE", "INTERVAL", "DOUBLE", "INTEGER", "BIGINT"]
+
+/// The expression at `node` as SQL, when it is made only of constants, `now()` and what is listed above.
+fn value_text(tree: Tree, node: u64, depth: u64, mut moves: bool) -> Option<str> {
+    if node == NONE || depth > MOST_NESTED { return .None }
+    match tree.text(node, "type") {
+        "VALUE_CONSTANT" => {
+            let value = tree.get(node, "value")
+            let id = type_id(tree, tree.get(value, "type"))
+            let at = tree.get(value, "value")
+            if at == NONE { return .None }
+            let text = tree.value(at)
+            if id == "VARCHAR" && tree.nodes[at].form == .Text && !text.contains("\0") && text.len <= 200 { return .Some("'${text.replace("'", "''")}'") }
+            if id is "INTEGER" | "BIGINT" && tree.nodes[at].form == .Bare { return .Some("($text)::$id") }
+            .None
+        },
+        "OPERATOR_CAST" => {
+            let id = type_id(tree, tree.get(node, "cast_type"))
+            if !is_listed(CASTS, id) { return .None }
+            let .Some(inner) = value_text(tree, tree.get(node, "child"), depth + 1, mut moves) else { return .None }
+            .Some("CAST($inner AS $id)")
+        },
+        "FUNCTION" => {
+            if tree.text(node, "schema") != "" || tree.text(node, "catalog") != "" { return .None }
+            let name = ascii_lower(tree.text(node, "function_name"))
+            let parts = tree.parts(tree.get(node, "children"))
+            if name == "now" && parts.is_empty() {
+                moves = true
+                return .Some("now()")
+            }
+            let is_sign = name is "+" | "-" && parts.len() == 2
+            if !is_sign && !is_listed(FIXED_FUNCTIONS, name) { return .None }
+            let texts: Vec<str> = []
+            for i: u64 in 0..parts.len() {
+                let part_moves = false
+                let .Some(text) = value_text(tree, parts[i], depth + 1, mut part_moves) else { return .None }
+                // Less of something that grows would fall.
+                if part_moves && name == "-" && i > 0 { return .None }
+                moves = moves || part_moves
+                texts.push(text)
+            }
+            if is_sign && moves && (tree.has_months(parts[0], 0) || tree.has_months(parts[1], 0)) {
+                // A month before March 28 to 31 is February 28 each time, so the clock's midnight takes
+                // up to a day away.
+                return .Some("((${texts[0]} $name ${texts[1]}) - to_days(1))")
+            }
+            .Some(if is_sign { "(${texts[0]} $name ${texts[1]})" } else { "$name(${std.text.join(texts, ", ")})" })
+        },
+        _ => .None,
+    }
+}
+
+/// Whether the constants at `node` can stand for months or years, which do not all have the same length.
+fn Tree.has_months(t: Tree, node: u64, depth: u64) -> bool {
+    if node == NONE { return false }
+    if depth > MOST_NESTED { return true }
+    match t.text(node, "type") {
+        "VALUE_CONSTANT" => {
+            let value = t.get(node, "value")
+            if type_id(t, t.get(value, "type")) != "VARCHAR" { return false }
+            for word in ascii_lower(t.text(value, "value")).split(" ") {
+                if std.bytes.of_str(word).any({ c => std.text.is_ascii_alpha(c) }) && !is_listed(EVEN_UNITS, word) { return true }
+            }
+            false
+        },
+        "OPERATOR_CAST" => t.has_months(t.get(node, "child"), depth + 1),
+        "FUNCTION" => {
+            if ascii_lower(t.text(node, "function_name")) is "to_months" | "to_years" { return true }
+            for part in t.parts(t.get(node, "children")) { if t.has_months(part, depth + 1) { return true } }
+            false
+        },
+        _ => true,
+    }
+}
+
+const EVEN_UNITS: [str; 10] = ["second", "seconds", "minute", "minutes", "hour", "hours", "day", "days", "week", "weeks"]

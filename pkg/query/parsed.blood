@@ -6,8 +6,8 @@ namespace query
 pub fn run_checked(conn: duckdb.Conn, statement: Statement, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Rows
     needs { duckdb.Native, std.sys.Poll, storage.Storage, compaction.OpenJobs, compaction.Readers } fails { duckdb.Error, Undecided }
 {
-    check_tables(conn, statement.sql, lists_of(statement), limit, stop)?
-    run_on_files(conn, statement, limit, stop)?
+    let readings = checked_readings(conn, statement.sql, lists_of(statement), limit, stop)?
+    run_on_files(conn, statement, readings, limit, stop)?
 }
 
 fn lists_of(statement: Statement) -> Vec<str> { [t.list.clone() for t in statement.tables] }
@@ -21,8 +21,8 @@ const CHECK_ROOM: u64 = 1_048_576
 
 /// A connection on which `check_tables` passed the statement: run exactly this text next. A long
 /// statement waits for its room before it takes a connection, so that short ones still get one.
-fn checked_connection(engine: Engine, statement: Statement, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Conn needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
-    if statement.sql.len <= LONG_STATEMENT { return connect_and_check(engine.db, statement, limit, stop)? }
+fn checked_connection(engine: Engine, statement: Statement, mut readings: Vec<arc_sql.Reading>, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Conn needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    if statement.sql.len <= LONG_STATEMENT { return connect_and_check(engine.db, statement, mut readings, limit, stop)? }
     let room = std.num.min(statement.sql.len, CHECK_ROOM)
     // One at a time waits for room, so that a large one is not passed by smaller ones for ever.
     take(engine.check_turn, 1, limit, stop)?
@@ -32,7 +32,7 @@ fn checked_connection(engine: Engine, statement: Statement, limit: || -> duckdb.
     } }
     engine.check_turn.release(1)
     defer engine.check_room.release(room)
-    connect_and_check(engine.db, statement, limit, stop)?
+    connect_and_check(engine.db, statement, mut readings, limit, stop)?
 }
 
 fn take(from: std.sync.Semaphore, n: u64, limit: || -> duckdb.Limit, stop: || -> bool from {}) needs { duckdb.Native } fails { duckdb.Error } {
@@ -41,10 +41,13 @@ fn take(from: std.sync.Semaphore, n: u64, limit: || -> duckdb.Limit, stop: || ->
     }
 }
 
-fn connect_and_check(db: duckdb.Db, statement: Statement, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Conn needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+fn connect_and_check(db: duckdb.Db, statement: Statement, mut readings: Vec<arc_sql.Reading>, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Conn needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
     let conn = duckdb.acquire_until(db, limit(), stop)?
-    match try check_tables(conn, statement.sql, lists_of(statement), limit, stop) {
-        .Ok(_) => conn,
+    match try checked_readings(conn, statement.sql, lists_of(statement), limit, stop) {
+        .Ok(found) => {
+            readings = found.clone()
+            conn
+        },
         .Err(e) => {
             duckdb.release(move conn)
             fail e
@@ -58,24 +61,30 @@ fn connect_and_check(db: duckdb.Db, statement: Statement, limit: || -> duckdb.Li
 /// which that rewriting wrote for tables that the caller may read. Fails with an error in DuckDB's form, for the same handling as one from
 /// running the statement. The limit and `stop` count for all of it.
 pub fn check_tables(conn: duckdb.Conn, sql: str, files: Vec<str>, limit: || -> duckdb.Limit, stop: || -> bool from {}) needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
-    if passes(conn, sql, files, limit, stop)? { return }
+    let _ = checked_readings(conn, sql, files, limit, stop)?
+}
+
+/// `check_tables`, which also tells how the statement uses each list variable. It is empty when nobody
+/// can tell.
+fn checked_readings(conn: duckdb.Conn, sql: str, files: Vec<str>, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> Vec<arc_sql.Reading> needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    if passes(conn, sql, files, limit, stop)? is .Some(readings) { return readings }
     // There is no tree. It can be an EXPLAIN, whose statement is checked, and then a PIVOT without a
     // list, whose source is checked.
     let text = sql.clone()
     if arc_sql.explained(sql) is .Some(statement) {
-        if passes(conn, statement, files, limit, stop)? { return }
+        if passes(conn, statement, files, limit, stop)? is .Some(readings) { return readings }
         text = statement
     }
-    if arc_sql.pivot_source(text) is .Some(source) && passes(conn, source, files, limit, stop)? { return }
+    if arc_sql.pivot_source(text) is .Some(source) && passes(conn, source, files, limit, stop)? is .Some(_) { return [] }
     fail duckdb.Error.of("Binder Error: this form of statement is not allowed; a PIVOT without an IN list must be the whole statement, without a query or a set operation after ON")
 }
 
-/// False when DuckDB makes no tree of the text.
-fn passes(conn: duckdb.Conn, sql: str, files: Vec<str>, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> bool needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+/// `.None` when DuckDB makes no tree of the text.
+fn passes(conn: duckdb.Conn, sql: str, files: Vec<str>, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> Option<Vec<arc_sql.Reading>> needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
     match arc_sql.check_tree(syntax_tree(conn, sql, limit(), stop)?, files, { => duckdb.ended(limit(), stop) is .Some(_) }) {
         .Stopped => fail duckdb.ended(limit(), stop) ?? duckdb.Error.of("Interrupt Error: the check of the statement ended early"),
-        .Allowed => true,
-        .NoTree => false,
+        .Allowed { readings } => .Some(readings.clone()),
+        .NoTree => .None,
         .Refused { why } => fail duckdb.Error.of(why.clone()),
         .Invalid { message } => fail duckdb.Error.of("Parser Error: $message"),
     }
