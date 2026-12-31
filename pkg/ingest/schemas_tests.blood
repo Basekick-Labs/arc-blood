@@ -42,9 +42,9 @@ priv layer FlushStore.Troubled: FlushStore needs { storage.Storage, Trouble, std
     fn settle(key: str) -> bool fails { storage.Error } { storage.Storage.settle(.Hot, key)?; false }
     fn sync(key: str) fails { storage.Error } { storage.Storage.sync(.Hot, key)? }
     fn has_only(database: str, measurement: str, keys: [str]) -> bool { has_only_objects(database, measurement, keys) }
-    fn types(database: str, measurement: str) -> Vec<SchemaColumn> fails { storage.Error } {
+    fn types(database: str, measurement: str, all: bool) -> FileTypes fails { storage.Error } {
         if Trouble.at() == "types" { fail storage.Error { kind: .Other, text: "disk on fire" } }
-        newest_types(database, measurement)?
+        newest_types(database, measurement, all)?
     }
 }
 
@@ -321,7 +321,7 @@ test "an earlier write of an anchor is ended before the next one" {
 }
 
 /// Reading an anchor takes a second, a write takes no time.
-priv layer FlushStore.SlowRead: FlushStore needs { storage.Storage, std.tasks.Tasks } {
+layer FlushStore.SlowRead: FlushStore needs { storage.Storage, std.tasks.Tasks } {
     fn put(key: str, body: [u8]) fails { storage.Error } { storage.Storage.write(.Hot, key, body)? }
     fn admit(_database: str, _measurement: str) fails { storage.Error } {}
     fn read(key: str) -> Option<Vec<u8>> fails { storage.Error } {
@@ -333,7 +333,7 @@ priv layer FlushStore.SlowRead: FlushStore needs { storage.Storage, std.tasks.Ta
     fn settle(key: str) -> bool fails { storage.Error } { storage.Storage.settle(.Hot, key)?; false }
     fn sync(key: str) fails { storage.Error } { storage.Storage.sync(.Hot, key)? }
     fn has_only(database: str, measurement: str, keys: [str]) -> bool { has_only_objects(database, measurement, keys) }
-    fn types(_database: str, _measurement: str) -> Vec<SchemaColumn> fails { storage.Error } { [] }
+    fn types(_database: str, _measurement: str, _all: bool) -> FileTypes fails { storage.Error } { FileTypes {} }
 }
 
 priv fn only_time(file: str) needs { Schemas } {
@@ -577,4 +577,63 @@ test "a stored type stays in the schema file after a write" {
             assert a.fields == types && fixed_of("v", .Double([])) == "DATE"
         }
     } }
+}
+
+/// Declares `v` as DATE and `z` as TIMESTAMP, with the schema file afterwards.
+priv fn declared(names: [str]) -> str needs { Schemas, storage.Storage } {
+    let columns: Vec<SchemaColumn> = []
+    for n in names { columns.push(column(n, if n == "z" { .Timestamp { unit: .Microsecond, timezone: .None } } else { .Date32 })) }
+    match move (try Schemas.declare("db", "cpu", columns, true)) { .Ok(todo) => "+${todo.len()} ${on_disk()}", .Err(e) => e.text() }
+}
+
+test "a declaration needs a schema file that knows every column" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, Trouble.Mem, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]) } { provide { FlushStore.Troubled } {
+        let time = column("time", utc_micros())
+        let unknown = "stored column types cannot be established: measurement \"cpu\" has files whose column types its field schema does not record; rebuild its field schema, or import without types=native"
+        provide { Schemas.Live(false) } { assert !Schemas.declares() && declared(["v"]).starts_with("native column types are unavailable: ") && on_disk() == "none" }
+        provide { Schemas.Live(true) } {
+            Trouble.set("write")
+            assert Schemas.declares() && declared(["v"]) == "native column types could not be recorded now; retry: the field schema could not be written"
+            assert fixed_of("v", .Int64([])) == "free" && on_disk() == "none"
+            Trouble.set("")
+            // A new file has `time` first, then the names in order. What is there already needs nothing.
+            assert declared(["z", "v"]) == "+2 time:t v:t z:t!" && declared(["V", "z"]) == "+0 time:t v:t z:t!"
+            assert fixed_of("v", .Double([])) == "DATE" && fixed_of("z", .Double([])) == "TIMESTAMP"
+            Trouble.set("read")
+            assert declared(["v"]).ends_with("retry: the stored field schema cannot be read")
+            Trouble.set("")
+            // The database is being deleted.
+            let _ = Schemas.hold("DB", 1)
+            assert declared(["w"]).ends_with("retry: the database is being deleted")
+            Schemas.release("db", false)
+        }
+        store_types("_schema/db/cpu.parquet", [time.clone(), column("i", .Int64)], true)?
+        store_types("db/cpu/2023/11/14/22/a.parquet", [time.clone(), column("old", .Float64), column("day", .Date32), column("both", .Date32)], false)?
+        store_types("db/cpu/2023/11/14/21/a.parquet", [time.clone(), column("both", .Utf8)], false)?
+        provide { Schemas.Live(true) } {
+            assert declared(["i"]).contains("column \"i\" is stored as BIGINT; import it without")
+            // Data files have a column that the schema file lacks.
+            assert declared(["old"]).contains("column \"old\" is stored as DOUBLE; import it without") && declared(["both"]).contains("column \"both\" is stored as VARCHAR;")
+            Trouble.set("types")
+            assert declared(["x"]).contains("retry: reading the data files of measurement \"cpu\": disk on fire")
+            Trouble.set("")
+            // It keeps the type that it has there.
+            let _ = Schemas.declare("db", "cpu", [column("day", .Timestamp { unit: .Microsecond, timezone: .None })], true)?
+            assert fixed_of("day", .Double([])) == "DATE" && on_disk() == "time:t i:i day:t!"
+        }
+        store_types("_schema/db/cpu.parquet", [time.clone(), column("v", .Date32)], false)?
+        provide { Schemas.Live(true) } { assert declared(["w"]) == unknown && declared(["v"]).starts_with("+0") }
+        storage.Storage.write(.Hot, "_schema/db/cpu.parquet", b"no parquet")?
+        provide { Schemas.Live(true) } { assert declared(["w"]) == unknown }
+        storage.Storage.delete(.Hot, "_schema/db/cpu.parquet")?
+        provide { Schemas.Live(true) } { assert declared(["day"]) == unknown && on_disk() == "none" }
+    } }
+}
+
+test "a column of a stored file is not forgotten, although another file with it failed" {
+    let k = Known {}
+    k.note("a", [column("v", .Int64), column("w", .Int64)], false, 0)
+    k.note("b", [column("v", .Int64)], true, 0)
+    assert k.take_late([column("v", .Date32), column("w", .Date32)]).map(|c| c.name.clone()) == ["v"]
+    assert k.waiting.len() == 1
 }

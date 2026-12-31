@@ -129,7 +129,7 @@ With `BufferOptions.log` (`wal.enabled`), a batch is appended after every check 
 - **The log does not take a batch**: with `wal.ack_mode` `durable` the write is refused, 503 with `Retry-After: 5`, and entries of the same batch are retracted. When measurements before it in the request are buffered already, the answer is the 500 of a write that stopped part-way, which names them; sending the whole request again stores them twice. A row that is too large for an entry, about 100 MiB, is refused with 400. With `queued` it is accepted and only in memory until its flush; counted and logged. Low disk space refuses in both modes.
 - An intent that cannot be written does not stop the flush: the file is then marked at once, and a crash in between stores its rows twice.
 - **A store on S3**: a file goes up as an upload with several requests, also a small one, because only that can be ended. An upload whose answer was lost could still appear after recovery has looked for the file and stored its rows again. So recovery ends all uploads to the name first (`settle`), and then looks. The same happens before a schema anchor is read and written, so that an older one cannot take the place of a newer one. A local store is written as before.
-- When such an upload fails and no intent has all its rows, the flush itself ends it and looks, for at most 5 s. A file that is there with its whole size counts as stored. In every other case its rows are replayed, and can be there twice when the store gave no answer to that either. A local store is not asked: what is there after an error need not survive a power loss. After three files in a row without a clear answer the flush gives up, as after three failures.
+- When such an upload fails and no intent has all its rows, the flush itself ends it and looks, for at most 5 s. A file that is there with its whole size counts as stored. The same goes for a file with rows that are not in the log at all, because its writer would send them again. It does so all the same when another file of the flush failed. In every other case the rows of the log are replayed and the others are lost, and they can be there after all when the store gave no answer to that either. A local store is not asked: what is there after an error need not survive a power loss. After three files in a row without a clear answer the flush gives up, as after three failures.
 - The keys need the rights to list and end uploads (`s3:ListBucketMultipartUploads`, `s3:AbortMultipartUpload`). Without them recovery waits and no anchor is written. **Open**: the server must check this at its start, before it stores on S3; and a database that is deleted must have its open uploads ended.
 - A flush waits at most 5 s for the log. After a call without an answer, nobody waits for 30 s: intents are left out, and marks are handed over without waiting for the disk. So a log that is stuck costs protection, not flushes.
 - Columns without any value in an entry are missing after a replay, except text.
@@ -188,6 +188,25 @@ Go makes such columns with `types=native` imports and with `ingest.decimal_colum
 - A data file whose footer is damaged is passed over with a warning.
 - **A replay** cannot ask anyone to send the row again. A value that a DATE or TIMESTAMP column cannot take becomes NULL, and an integer that is no midnight loses its time of day; an error in the log names the column and the number of values. An entry with a DECIMAL value is not stored: it stays in its log file, which is set aside after three attempts, and an error names the column and says what to do with the file. The other entries of the file are stored once, over any number of starts, and newer files are not held up. **[run]** Renaming the file back stores those again, so storing decimals needs a way to replay only what is missing. **[diff]**
 - **Not covered**: a DECIMAL column that already has files of another type where only older files, behind the 10, have the DECIMAL; a complete `_schema/` file that lacks a column whose files are all behind those 10; and a measurement without a `_schema/` file whose data is all in the cold tier.
+
+### New columns with these types
+
+`types=native` on a Parquet import stores the DATE and TIMESTAMP columns of the file with their types; all other imports store them as whole microseconds. `Buffer.declare` puts the types into the `_schema/` file before the first row is written, so every later flush uses them, also after a restart and for a replay. The columns stay there when the import fails afterwards. The answers were compared with Go's. **[run]**
+
+| Case | Answer |
+|---|---|
+| `query.stable_schema` is off | 409, before the file is looked at |
+| The column is stored as DATE or TIMESTAMP | Its type stays. A timestamp for a DATE column must be midnight UTC, else 400 |
+| It is stored with another type | 409 |
+| Data files are there, and the `_schema/` file is missing, damaged or not marked complete | 409, when the file brings a new column |
+| Rows cannot be stored first, the write-ahead log still has older rows of the database, a store call for the database ended without an answer in the last 30 s (`flush_timeout_seconds`), the `_schema/` file cannot be read or written, another import declares columns of the measurement, the database is being deleted, or the server stops | 503 |
+
+- The type of a new column is DATE, or TIMESTAMP in microseconds: in UTC when Arrow's type has a zone, which is so for INT96 and for files without a logical type, else without a zone.
+- Rows that were taken before are stored first, with their own types, and can so lead to the 409. With the log on, that is the whole database, because the log counts its rows by database.
+- A column that only a failed file would have had does not count: its rows are either lost, or in the log and lead to the 503. **[diff]**
+- While columns are declared, a write with one of them waits up to 5 s, then gets 503 with `Retry-After: 5`; a replay keeps its rows in the log. Afterwards the new types hold for it. So no accepted value meets a type that came later, and no file with the old type appears beside the new one. Writes of other columns go on. A request with several measurements that has stored some of them answers 500, as for every other late refusal. **[diff]**
+- A store that answers neither a write nor the question whether the file is there: after `flush_timeout_seconds` the write counts as ended, as for the delete of a database.
+- When the `_schema/` file is complete and lacks the column, up to 10 of the newest data files are asked too: a column that they have keeps its type, or leads to the 409. **[diff]**
 
 ## 6. Configuration (C:2937-2984)
 

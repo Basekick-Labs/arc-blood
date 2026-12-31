@@ -1,0 +1,202 @@
+/// A job whose files are in an object store. The child sees none of that: it merges copies.
+namespace compaction
+
+/// Reasons of failures that say nothing about the files, so that they are tried again in the next cycle.
+priv const STORE_FAILED: str = "store_error"
+priv const NO_ROOM: str = "no_space"
+priv const TEMP_FAILED: str = "temp_dir_error"
+priv const CHANGED: str = "changed"
+
+/// What stays free on the volume of the temporary directory, or a tenth of the volume if that is less: the write-ahead log
+/// can be on it too.
+priv const KEEP_FREE: u64 = 1_073_741_824
+
+priv struct CannotGo { why: str, reason: str }
+
+/// [[run_in_child]] for an object store. It copies the files into the job's own directory, lets a child merge them there
+/// as if that were the storage, and stores the result. So no other process than this one ever changes the store, and
+/// the child gets no credentials. The disk holds the files and the merged one while this runs.
+///
+/// The order is the same as on a disk: the manifest, the output, a wait, the old files, the manifest. It goes on
+/// only when the store has confirmed each step. Otherwise the manifest stays, and recovery finds out what happened.
+pub fn run_on_copies(program: str, job: ChildJob, limit: std.time.Duration, stop: || -> bool from {}) -> ChildReport
+    needs { storage.Storage, storage.NameTime, OpenJobs, Readers, space.Native, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    // It becomes the name of a directory.
+    if (try storage.validate_key_segment(job.spec.id)) is .Err(_) { return ChildReport { report: JobReport { outcome: .Failed { message: "the job has no usable id", open: false } }, reason: "permanent_error" } }
+    let job = job.clone()
+    if job.spec.output.is_empty() { job.spec.output = output_name(job.spec.measurement, job.spec.tier, job.spec.batch, next_stamp()) }
+    job.spec.leave_inputs = true
+    let output = "${job.spec.partition}/${job.spec.output}"
+    let record = manifest_key(tier_name(job.spec.tier), job.spec.database, job.spec.id)
+    // Queries know the output before it can be in storage.
+    OpenJobs.begin(output, record, job.spec.files)
+    defer OpenJobs.finish(output)
+    let listed = Readers.moment()
+    let deadline = std.sys.Clock.now().saturating_add(if limit.ns > 0 { limit.ns.to_u64() } else { 0 })
+    let out = run_over_copies(program, job, record, output, listed, deadline, stop)
+    remove_job_dir(job.spec, mut out.report.notes)
+    out
+}
+
+/// The time of the job, until `deadline`, does not count for the wait for queries.
+priv fn run_over_copies(program: str, job: ChildJob, record: str, output: str, listed: Moment, deadline: u64, stop: || -> bool from {}) -> ChildReport
+    needs { storage.Storage, OpenJobs, Readers, space.Native, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let dir = "${job.spec.temp_dir}/${job.spec.id}"
+    match try merge_copies(program, job, dir, || -> bool { is_over(deadline) || stop() }) {
+        .Err(e) => ChildReport { report: JobReport { outcome: .Failed { message: e.why.clone(), open: false } }, reason: e.reason.clone() },
+        .Ok(merged) => {
+            let done = merged.clone()
+            if merged.report.outcome == .Merged {
+                let problem = store_output(job.spec, "$dir/store", record, output, || -> bool { is_over(deadline) || stop() })
+                if problem is .None {
+                    problem = finish_deletes(record, job.spec, mut done.report, listed, stop)
+                }
+                if problem is .Some((message, reason)) {
+                    let open = left_open(job.spec)
+                    // Stopped before anything was stored: as if the job had not run.
+                    done = if reason == "cancelled" && !open { ChildReport { report: JobReport { outcome: .Stopped }, reason: STORE_FAILED } }
+                        else { ChildReport { report: JobReport { outcome: .Failed { message: message.clone(), open }, notes: done.report.notes.clone() }, reason: reason.clone() } }
+                }
+            }
+            done
+        },
+    }
+}
+
+priv fn is_over(deadline: u64) -> bool needs { std.sys.Clock } { std.sys.Clock.now() >= deadline || std.tasks.scope_cancelled() }
+
+/// Nothing in the store has changed when this returns or fails.
+priv fn merge_copies(program: str, job: ChildJob, dir: str, over: || -> bool from {}) -> ChildReport
+    needs { storage.Storage, space.Native, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CannotGo }
+{
+    // It says nothing about the size of the job when the time went by here. The same when the copies took longer than the merge.
+    let stopped = ChildReport { report: JobReport { outcome: .Stopped }, reason: STORE_FAILED }
+    let begun = std.sys.Clock.now()
+    let found = storage.Storage.list(.Hot, "${job.spec.partition}/") catch { storage.Error { text, .. } => fail CannotGo { why: "failed to list files: $text", reason: STORE_FAILED } }
+    let sizes: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for f in found { sizes.insert(f.path.clone(), f.size) }
+    // As on a disk, one that is gone is left out.
+    let files: Vec<str> = []
+    let left: u64 = 0
+    for f in job.spec.files {
+        let .Some(size) = sizes.get_cloned(f) else { continue }
+        if files.contains(f) { continue }
+        files.push(f.clone())
+        left = left.saturating_add(size)
+    }
+    let merged = left
+    let store = "$dir/store"
+    make_private_dir(store) catch { JobError { message } => fail CannotGo { why: message.clone(), reason: TEMP_FAILED } }
+    make_private_dir("$dir/work") catch { JobError { message } => fail CannotGo { why: message.clone(), reason: TEMP_FAILED } }
+    for f in files {
+        if over() { return stopped }
+        // Other jobs take room at the same time, so it is looked at before each file. The output can be as large as all of them.
+        let need = left.saturating_add(merged)
+        if room(dir) is .Some((size, free)) && !has_room(size, free, need) {
+            fail CannotGo { why: "not enough free disk space in ${job.spec.temp_dir}: $free bytes are free, the job needs up to $need, and some stay free for others", reason: NO_ROOM }
+        }
+        let size = sizes.get_cloned(f) ?? 0
+        if !fetch(f, size, "$store/$f", over)? { return stopped }
+        left -= size
+    }
+    let mine = job.clone()
+    mine.root = store
+    mine.spec.temp_dir = "$dir/work"
+    mine.spec.files = files
+    let copied = std.sys.Clock.now()
+    let end = run_child(program, mine, over)
+    // What it left in its own storage is nothing to recover.
+    let out = without_merge(end, false)
+    if out.report.outcome == .Stopped && copied - begun > std.sys.Clock.now() - copied { out.reason = STORE_FAILED }
+    if out.report.outcome is .Failed { message, .. } { out.report.outcome = .Failed { message: message.clone(), open: false } }
+    out
+}
+
+/// Copies an object to `path`. False when it was told to stop.
+priv fn fetch(key: str, size: u64, path: str, over: || -> bool from {}) -> bool needs { storage.Storage, std.sys.Fs } fails { CannotGo } {
+    let slash = path.rfind("/") catch { NotFound { .. } => 0 }
+    std.sys.Fs.make_dir_all(path[0..slash].clone()) catch { e => fail CannotGo { why: "failed to download files: ${e.path}: ${e.kind.message()}", reason: TEMP_FAILED } }
+    let file = std.sys.Fs.open(path, .CreateNew) catch { e => fail CannotGo { why: "failed to download files: ${e.path}: ${e.kind.message()}", reason: TEMP_FAILED } }
+    defer std.sys.Fs.close_quiet(move file)
+    let from = storage.Storage.open(.Hot, key, 0) catch { storage.Error { text, .. } => fail CannotGo { why: "failed to download files: $text", reason: STORE_FAILED } }
+    defer storage.Storage.close(move from)
+    let got: u64 = 0
+    loop {
+        if over() { return false }
+        let part = storage.Storage.next(mut from, COPY_CHUNK) catch { storage.Error { text, .. } => fail CannotGo { why: "failed to download files: $text", reason: STORE_FAILED } }
+        if part.is_empty() { break }
+        got += part.len()
+        std.sys.Fs.write_all(file, part) catch { e => fail CannotGo { why: "failed to download files: $path: ${e.kind.message()}", reason: TEMP_FAILED } }
+    }
+    if got != size { fail CannotGo { why: "failed to download files: $key had $size bytes in the listing and $got when it was read", reason: STORE_FAILED } }
+    true
+}
+
+priv fn has_room(size: u64, free: u64, need: u64) -> bool { free >= need.saturating_add(std.num.min(KEEP_FREE, size / 10)) }
+
+/// The size and the free bytes of the volume. `.None` when the system does not say.
+priv fn room(dir: str) -> Option<(u64, u64)> needs { space.Native } {
+    let out: Vec<u64> = [0, 0]
+    if space.Native.of(std.bytes.of_str(dir), mut out.slice_mut(0, 2)) == 0 && out[0] > 0 { .Some((out[0], out[1])) } else { .None }
+}
+
+/// Stores the manifest and the output that a child has left in `store`. The message and the reason when that fails;
+/// then a manifest is still there if anything can be.
+priv fn store_output(spec: JobSpec, store: str, record: str, output: str, over: || -> bool from {}) -> Option<(str, str)>
+    needs { storage.Storage, std.sys.Fs }
+{
+    // The child's manifest names the files that it merged.
+    let body = std.sys.Fs.read("$store/$record") catch { e => return .Some(("the merged file has no manifest: ${e.kind.message()}", "permanent_error")) }
+    let .Some(m) = Manifest.decode(body) else { return .Some(("the manifest of the merged file cannot be read", "permanent_error")) }
+    if m.output_path != output || m.output_size <= 0 || m.input_files.is_empty() || m.input_files.any({ f => !spec.files.contains(f) }) { return .Some(("the manifest of the merged file is not that of this job", "permanent_error")) }
+    if over() { return .Some(("stopped before the merged file was stored", "cancelled")) }
+    match try change_since(spec, store, m, record) {
+        .Ok(.None) => {},
+        .Ok(.Some(why)) => return .Some((why, CHANGED)),
+        .Err(e) => return .Some(("failed to look at the files again: ${e.text}", STORE_FAILED)),
+    }
+    // It must be there before the output can be: without it, all rows would count twice.
+    if (try storage.Storage.write(.Hot, record, body)) is .Err(e) {
+        if !((try read_if_there(record)) is .Ok(.Some(there)) && there == body) {
+            // It can still appear. Without an output it only keeps these files from other jobs, until the background task
+            // reads the manifests again and ends it.
+            let _ = try storage.Storage.delete(.Hot, record)
+            return .Some(("failed to write manifest: ${e.text}", STORE_FAILED))
+        }
+    }
+    let size = m.output_size.to_u64()
+    let failed = try copy_into("$store/$output", output, size, over)
+    // The answer can be lost although it is stored. After `settle` it does not appear any more.
+    if failed is .Err(_) && (try storage.Storage.settle(.Hot, output)) is .Err(e) {
+        return .Some(("failed to upload compacted file, and it is not clear whether it is there: ${e.text}", STORE_FAILED))
+    }
+    match try storage.Storage.size(.Hot, output) {
+        .Err(e) => .Some(("failed to look at the compacted file: ${e.text}", STORE_FAILED)),
+        .Ok(.Some(there)) => if there == size { .None } else { .Some(("$output has $there bytes in storage instead of $size", STORE_FAILED)) },
+        .Ok(.None) => {
+            // The store says two things. If the output is there after all, only the manifest keeps its rows from counting twice.
+            let .Err(e) = failed else { return .Some(("$output was stored, and is not there", STORE_FAILED)) }
+            let why = e.text.clone()
+            if (try storage.Storage.delete(.Hot, record)) is .Err(e) { why = "$why; its manifest is still there: ${e.text}" }
+            .Some(("failed to upload compacted file: $why", if over() { "cancelled" } else { STORE_FAILED }))
+        },
+    }
+}
+
+/// What has changed in the store since the copies were made, although nothing should. The merge took long
+/// enough for somebody who does not know the locks. Rows that were deleted meanwhile would come back with the output.
+priv fn change_since(spec: JobSpec, store: str, m: Manifest, record: str) -> Option<str> needs { storage.Storage, std.sys.Fs } fails { storage.Error } {
+    let held = files_in_manifests("${spec.database}/${spec.measurement}/")?
+    if storage.Storage.exists(.Hot, record)? { return .Some("there is a manifest $record already") }
+    let sizes: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for f in storage.Storage.list(.Hot, "${spec.partition}/")? { sizes.insert(f.path.clone(), f.size) }
+    if sizes.get_cloned(m.output_path) is .Some(_) { return .Some("${m.output_path} exists already") }
+    for f in m.input_files {
+        if (try held.binary_search(f)) is .Ok(_) { return .Some("another job has input $f") }
+        let copied = std.sys.Fs.stat("$store/$f") catch { e => return .Some("the copy of $f cannot be read: ${e.kind.message()}") }
+        if sizes.get_cloned(f) != .Some(copied.len) { return .Some("input $f changed during compaction") }
+    }
+    .None
+}

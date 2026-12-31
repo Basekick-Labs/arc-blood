@@ -1,0 +1,450 @@
+/// The lists of all tables, in memory and on the disk. `docs/spec/tiering.md`, section 1.
+namespace tiering
+
+/// A file whose rows are in the cold store.
+@derive(Eq, Show)
+pub struct ColdFile {
+    /// The key that the hot file had, and the one of the object.
+    pub key: str,
+    pub object: str,
+    pub size: i64,
+    pub rows: Option<i64>,
+    pub newest_us: Option<i64>,
+}
+
+/// What a query has to know about the cold files of a table.
+@derive(Eq, Show)
+pub struct ColdView {
+    pub files: Vec<ColdFile>,
+    /// Hot files with these keys do not count, if they are still there.
+    pub not_hot: Vec<str>,
+    /// Another number means that the files may be others. It never goes back.
+    pub changes: u64,
+    /// Nobody can tell which files count: do not answer the query.
+    pub refuse: Option<str>,
+}
+
+/// One change of an entry. It happens only if the entry is `from` now.
+struct Step { key: str, from: Option<Entry>, to: Option<Entry> }
+
+/// What becomes of a change whose write had an unknown outcome.
+@derive(Copy, Eq, Show)
+enum Unclear {
+    /// It is tried again until it is there.
+    Again,
+    /// The list goes back to what it was.
+    TakeBack,
+}
+
+@derive(Eq, Show)
+enum NotChanged {
+    /// The list is as before.
+    Refused(str),
+    /// It may be there, or the change before it, and may come or go until that is settled. Until then nothing
+    /// of the table is deleted. Asking for the same change again is right.
+    Unknown(str),
+}
+
+/// Which files are in the cold store. It is empty on a server that never moved a file.
+pub shareable service Cold {
+    /// Reads the lists that are not known yet. The caller has a hold of all files. The answer is "", or
+    /// why nobody can tell which tables have a list: then no stored table may be read. A list that cannot be
+    /// read only blocks its own table.
+    fn load() -> str;
+    /// `table` is `database/measurement/`.
+    fn view(table: str) -> ColdView;
+    /// The tables that have a list, also when it cannot be read, each as `database/measurement/`.
+    fn names() -> Vec<str>;
+    /// The hot files under `prefix` that nobody may rewrite, delete or copy.
+    fn keys(prefix: str) -> Vec<str>;
+    /// Why nobody may change files under `prefix`, be it a day, a table or a database.
+    fn blocked(prefix: str) -> Option<str>;
+    /// Before hot files are deleted, with their hold: forgets copies that do not count yet.
+    fn before_delete(files: Vec<str>) fails { storage.Error };
+    /// The tables that [[Cold.retry]] has to look at.
+    fn troubled() -> Vec<str>;
+    /// Reads the list again, or ends a write with an unknown outcome. The caller has a hold of the table.
+    fn retry(table: str);
+}
+
+/// Everything that is known. Its lock is only held for a moment. `writing` is held by whoever writes a
+/// list or reads one from the disk; it is taken first. Whoever needs a hold of files has it before.
+struct Lists {
+    all: std.sync.Mutex<AllLists>
+    writing: std.sync.Semaphore
+}
+
+priv struct AllLists {
+    /// `.Some` until the lists are known: what was logged last, or "".
+    unknown: Option<str>
+    /// By `database/measurement`. Nobody adds one by asking: only a list does.
+    tables: std.BTreeMap<str, TableState>
+    changes: u64
+}
+
+priv struct TableState {
+    /// What queries go by. It has survived a power loss.
+    list: TableList
+    /// Whether there is a file.
+    stored: bool
+    /// A write whose outcome is unknown.
+    pending: Option<Pending>
+    /// Why the list cannot be used.
+    trouble: Option<Trouble>
+    changes: u64
+}
+
+priv struct Pending { next: TableList, then: Unclear }
+
+/// `text` can go to a client. It names nothing but the table's own files; `detail` is for the log.
+@derive(Eq)
+priv struct Trouble { text: str, detail: str }
+
+pub const NOT_KNOWN: str = "the lists of files in cold storage cannot be read, and the server log says why"
+
+fn Lists.new() -> Lists {
+    Lists { all: std.sync.Mutex.new(AllLists { unknown: .Some(""), tables: std.BTreeMap.new(), changes: 0 }), writing: std.sync.Semaphore.new(1) }
+}
+
+fn Lists.close(move k: Lists) {
+    let Lists { all, .. } = move k
+    let _ = std.sync.Mutex.into_inner(move all)
+}
+
+priv fn Lists.table(k: Lists, table: str) -> Option<TableState> { std.sync.Mutex.with(k.all, |mut a: AllLists| -> Option<TableState> { a.tables.get_cloned(table) }) }
+
+/// Every new state gets a number that no state had before.
+priv fn Lists.put(k: Lists, table: str, move state: TableState) {
+    std.sync.Mutex.with(k.all, |mut a: AllLists| {
+        a.changes += 1
+        a.tables.insert(table.clone(), TableState { changes: a.changes, ..state.clone() })
+    })
+}
+
+priv fn Lists.is_unknown(k: Lists) -> bool { std.sync.Mutex.with(k.all, |mut a: AllLists| -> bool { a.unknown is .Some(_) }) }
+
+fn Lists.load(k: Lists) -> str needs { storage.Storage, std.sys.Fs, std.Log } {
+    k.writing.acquire(1)
+    defer k.writing.release(1)
+    if !k.is_unknown() { return "" }
+    match try find_lists() {
+        .Err(NotListed { why, .. }) => {
+            let first = std.sync.Mutex.with(k.all, |mut a: AllLists| -> bool { std.mem.replace(mut a.unknown, .Some(why.clone())) != .Some(why.clone()) })
+            if first { std.Log.error("No stored table can be read, because nobody can tell which files are in cold storage", [.Str("error", why)]) }
+            NOT_KNOWN.clone()
+        }
+        .Ok(found) => {
+            for table in found {
+                // A disk can be slow, and the caller looks why it ended.
+                if std.tasks.scope_cancelled() { return NOT_KNOWN.clone() }
+                let t = read_list(table, true)
+                if t.trouble is .Some(why) { tell_refused(table, why) }
+                k.put(table, move t)
+            }
+            std.sync.Mutex.with(k.all, |mut a: AllLists| { a.unknown = .None })
+            ""
+        }
+    }
+}
+
+/// The tables that have a list. It never leaves one out silently.
+priv fn find_lists() -> Vec<str> needs { storage.Storage, std.sys.Fs, std.Log } fails { NotListed } {
+    let out: Vec<str> = []
+    let strays: Vec<str> = []
+    let root = if storage.Storage.configured(.Hot) is .Some(i) { i.root.clone() } else { "" }
+    // The listing says nothing about a link to a disk that is not there.
+    for dir in ["_arc_tiering", "_arc_tiering/files"] {
+        let at = std.sys.Fs.stat("$root$dir") catch { e => {
+            if e.kind == .NotFound { return [] }
+            fail NotListed { why: "$dir: ${e.kind.message()}", soon: true }
+        } }
+        if at.kind != .Dir { fail NotListed { why: "$dir is not a directory, and there may be lists of files in cold storage behind it", soon: true } }
+    }
+    let found = storage.Storage.list_strict(.Hot, LISTS) catch { e => fail NotListed { why: e.text, soon: true } }
+    for f in found {
+        if table_of(f.path) is .Some(table) {
+            out.push(table)
+            continue
+        }
+        // A link in place of a directory hides the lists behind it.
+        let kind = std.sys.Fs.stat("$root${f.path}") catch { e => fail NotListed { why: "${f.path}: ${e.kind.message()}", soon: true } }
+        if kind.kind != .File { fail NotListed { why: "${f.path} is not a directory, and there may be lists of files in cold storage behind it", soon: true } }
+        strays.push(f.path.clone())
+    }
+    for path in strays { std.Log.warn("Not a list of files in cold storage, ignored", [.Str("path", path)]) }
+    out
+}
+
+/// The list of one table as it is on the disk, or why it cannot be used. Only for a table that has or had
+/// one: without its file nobody can tell what was in it.
+priv fn read_list(table: str, at_start: bool) -> TableState needs { storage.Storage, std.sys.Fs } {
+    let key = list_key(table)
+    let state = TableState { list: TableList.none(), stored: true, pending: .None, trouble: .None, changes: 0 }
+    let parts = table.split("/")
+    if parts.len() == 2 && (try storage.Storage.check_names(.Hot, parts[0], .Some(parts[1].clone()))) is .Err(e) { return state.troubled(table, LOG_KNOWS, e.text) }
+    // Reading a pipe would wait for ever.
+    let root = if storage.Storage.configured(.Hot) is .Some(i) { i.root.clone() } else { "" }
+    if (try std.sys.Fs.stat("$root$key")) is .Ok(at) {
+        if at.kind != .File { return state.troubled(table, "it is not a file", "") }
+        if at.len > MAX_LIST { return state.troubled(table, "it is larger than $MAX_LIST bytes", "") }
+    }
+    let body = storage.Storage.read(.Hot, key) catch { e => {
+        if e.kind == .ObjectNotFound { return state.troubled(table, "it is gone. Put it back. If nothing of this table is in cold storage, start the server again without it", "") }
+        return state.troubled(table, LOG_KNOWS, e.text)
+    } }
+    match decode_list(body) {
+        .Err(why) => return state.troubled(table, why, ""),
+        .Ok(l) => state.list = l,
+    }
+    if state.list.waits.clone() is .Some(why) { return state.troubled(table, why, "") }
+    for (key, e) in state.list.entries.entries_cloned() {
+        if e.state != .Copying { continue }
+        // The object may be the only copy of these rows.
+        match try storage.Storage.exists(.Hot, "$table/$key") {
+            .Ok(true) => {}
+            .Ok(false) => return state.troubled(table, "the file $key was being copied to cold storage, and is gone", "")
+            .Err(e) => return state.troubled(table, LOG_KNOWS, e.text)
+        }
+    }
+    // Whoever wrote it can have been killed before its last sync, or after that failed, and nothing may be
+    // deleted on the word of a list that a power loss takes back. After a failed sync only a new file helps.
+    let made = try storage.Storage.write(.Hot, key, state.list.encode())
+    // On a full disk only the case of a failed sync before a kill stays open.
+    if at_start && made is .Err(e) && e.kind == .NoSpace { made = try storage.Storage.sync(.Hot, key) }
+    if made is .Err(e) { return state.troubled(table, LOG_KNOWS, "it cannot be made durable: ${e.text}") }
+    state
+}
+
+priv fn TableState.troubled(move t: TableState, table: str, why: str, detail: str) -> TableState {
+    TableState { trouble: .Some(Trouble { text: "the list ${list_key(table)} of files in cold storage cannot be used: $why", detail: detail.clone() }), ..t }
+}
+
+priv const LOG_KNOWS: str = "the server log says why"
+
+priv fn tell_refused(table: str, why: Trouble) needs { std.Log } {
+    std.Log.error("Queries of a table are refused: nobody can tell which of its files are in cold storage", [.Str("table", table), .Str("error", if why.detail.is_empty() { why.text } else { why.detail })])
+}
+
+fn Lists.view(k: Lists, table: str) -> ColdView {
+    let name = if table.ends_with("/") { table[0..table.len() - 1].clone() } else { table.clone() }
+    let out = ColdView { files: [], not_hot: [], changes: 0, refuse: .None }
+    if k.is_unknown() { return ColdView { refuse: .Some(NOT_KNOWN.clone()), ..out } }
+    let found = k.table(name)
+    let .Some(t) = found else { return out }
+    out.changes = t.changes
+    if t.trouble is .Some(why) {
+        out.refuse = .Some(why.text.clone())
+        return out
+    }
+    for (key, e) in t.list.entries.entries_cloned() {
+        if e.state == .Copying { continue }
+        out.not_hot.push("$name/$key")
+        if e.state == .Cold { out.files.push(ColdFile { key: "$name/$key", object: "$name/${object_of(key, e.tag)}", size: e.size, rows: e.rows, newest_us: e.newest_us }) }
+    }
+    out
+}
+
+fn Lists.names(k: Lists) -> Vec<str> { k.those({ t => t.trouble is .Some(_) || t.pending is .Some(_) || !t.list.is_empty() }) }
+
+fn Lists.troubled(k: Lists) -> Vec<str> { k.those({ t => t.trouble is .Some(_) || t.pending is .Some(_) }) }
+
+priv fn Lists.those(k: Lists, which: (TableState) -> bool) -> Vec<str> {
+    std.sync.Mutex.with(k.all, |mut a: AllLists| -> Vec<str> {
+        let out: Vec<str> = []
+        a.tables.for_each { name, t => if which(t) { out.push("$name/") } }
+        out
+    })
+}
+
+/// The tables that `path` can be in: `db/m`, or `spoke/db/m`.
+priv fn tables_of_path(path: str) -> Vec<str> {
+    let parts = path.split("/")
+    let out: Vec<str> = []
+    for n: u64 in 2..4 { if parts.len() > n { out.push(std.text.join(parts[0..n].to_vec(), "/")) } }
+    out
+}
+
+/// Each table that `under` is in or that is in `under`, which is empty or ends with a slash.
+priv fn AllLists.each(a: AllLists, under: str, f: |str, TableState| -> ()) {
+    if under.is_empty() { return a.tables.for_each(f) }
+    for name in tables_of_path(under) { a.tables.for_each_range(.Included(name.clone()), .Included(name.clone()), f) }
+    // `0` comes right after the slash.
+    a.tables.for_each_range(.Included(under.clone()), .Excluded("${under[0..under.len() - 1]}0"), f)
+}
+
+priv fn with_end(prefix: str) -> str { if prefix.is_empty() || prefix.ends_with("/") { prefix.clone() } else { "$prefix/" } }
+
+fn Lists.blocked(k: Lists, prefix: str) -> Option<str> {
+    let under = with_end(prefix)
+    std.sync.Mutex.with(k.all, |mut a: AllLists| -> Option<str> {
+        if a.unknown is .Some(_) { return .Some(NOT_KNOWN.clone()) }
+        let out: Option<str> = .None
+        a.each(under) { name, t =>
+            if out is .None {
+                if t.trouble is .Some(why) { out = .Some(why.text.clone()) } else if t.pending is .Some(_) { out = .Some("it is not known yet whether the last change of ${list_key(name)} is stored, and $LOG_KNOWS") }
+            }
+        }
+        out
+    })
+}
+
+fn Lists.keys(k: Lists, prefix: str) -> Vec<str> {
+    let under = with_end(prefix)
+    let out: Vec<str> = []
+    std.sync.Mutex.with(k.all, |mut a: AllLists| {
+        a.each(under) { name, t =>
+            add_not_hot(name, t.list, under, mut out)
+            if t.pending is .Some(p) { add_not_hot(name, p.next, under, mut out) }
+        }
+    })
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn add_not_hot(name: str, l: TableList, under: str, mut out: Vec<str>) {
+    l.entries.for_each { key, e => if e.state != .Copying && "$name/$key".starts_with(under) { out.push("$name/$key") } }
+}
+
+/// Changes the entries of a table, all or none. The caller has a hold of the files, so that nobody deletes
+/// them meanwhile. `drop` are more objects that count no more. A change that is there already succeeds.
+fn Lists.change(k: Lists, _hold: compaction.Hold, table: str, steps: [Step], drop: [str], then: Unclear) needs { storage.Storage, std.Log } fails { NotChanged } {
+    k.writing.acquire(1)
+    defer k.writing.release(1)
+    if k.is_unknown() { fail NotChanged.Refused(NOT_KNOWN.clone()) }
+    let now = k.table(table) ?? TableState { list: TableList.none(), stored: false, pending: .None, trouble: .None, changes: 0 }
+    if now.trouble is .Some(why) { fail NotChanged.Refused(why.text.clone()) }
+    k.settle(table, mut now)?
+    // Somebody can have put one there.
+    if !now.stored { check_no_list(table)? }
+    let next = TableList { waits: now.list.waits.clone(), entries: now.list.entries.clone(), drop: now.list.drop.clone() }
+    if !steps.any({ s => next.entries.get_cloned(s.key) != s.to }) && !drop.any({ name => !next.drop.contains(name) }) { return }
+    for s in steps {
+        let is = next.entries.get_cloned(s.key)
+        if is != s.from { fail NotChanged.Refused("${s.key} is in another state than expected") }
+        if s.to is .Some(e) { next.entries.insert(s.key.clone(), e.clone()) } else { let _ = next.entries.remove(s.key) }
+    }
+    for name in drop { next.drop.push(name.clone()) }
+    k.write(table, now, next, then)?
+}
+
+/// For a table without a list so far.
+priv fn check_no_list(table: str) needs { storage.Storage } fails { NotChanged } {
+    if table_of(list_key(table)) != .Some(table.clone()) || (try storage.validate_key(list_key(table))) is .Err(_) { fail NotChanged.Refused("$table cannot have a list") }
+    // On a disk that ignores case, two spellings of a name share one file.
+    let there = storage.Storage.exists(.Hot, list_key(table)) catch { e => fail NotChanged.Refused(e.text) }
+    if there { fail NotChanged.Refused("${list_key(table)} is there already, perhaps for another spelling of the table") }
+}
+
+/// Ends a write with an unknown outcome, by another write that says what holds.
+priv fn Lists.settle(k: Lists, table: str, mut now: TableState) needs { storage.Storage, std.Log } fails { NotChanged } {
+    let .Some(p) = now.pending.clone() else { return }
+    let wanted = if p.then == .Again { p.next.clone() } else { now.list.clone() }
+    let stored = put_list(table, wanted) catch { e => fail NotChanged.Unknown(e.text) }
+    now = TableState { list: wanted.clone(), stored, pending: .None, trouble: .None, changes: 0 }
+    k.put(table, now.clone())
+    std.Log.info("The list of files in cold storage is settled", [.Str("table", table)])
+}
+
+priv fn Lists.write(k: Lists, table: str, now: TableState, next: TableList, then: Unclear) needs { storage.Storage, std.Log } fails { NotChanged } {
+    if next == now.list { return }
+    // What this server would not read again, it must not write.
+    let text = next.encode()
+    if text.len() > MAX_LIST { fail NotChanged.Refused("the new list would be larger than $MAX_LIST bytes") }
+    if decode_list(std.bytes.of_str(text)) is .Err(why) { fail NotChanged.Refused("the new list would not be usable: $why") }
+    match try put_list(table, next) {
+        .Ok(stored) => k.put(table, TableState { list: next.clone(), stored, pending: .None, trouble: .None, changes: 0 }),
+        .Err(e) => {
+            if e.kind != .OutcomeUnknown && is_unchanged(table, now) { fail NotChanged.Refused(e.text) }
+            std.Log.error("It is not known whether a change of the list of files in cold storage is stored", [.Str("table", table), .Str("error", e.text)])
+            k.put(table, TableState { pending: .Some(Pending { next: next.clone(), then }), ..now.clone() })
+            fail NotChanged.Unknown(e.text)
+        }
+    }
+}
+
+/// Whether there is a file afterwards. One with nothing in it is removed, once it is durable: whether the
+/// removal is does not matter then.
+priv fn put_list(table: str, l: TableList) -> bool needs { storage.Storage } fails { storage.Error } {
+    let key = list_key(table)
+    storage.Storage.write(.Hot, key, l.encode())?
+    !l.is_empty() || (try storage.Storage.delete(.Hot, key)) is .Err(_)
+}
+
+/// Whether a failed write has left the old file, which had survived a power loss already.
+priv fn is_unchanged(table: str, now: TableState) -> bool needs { storage.Storage } {
+    match try storage.Storage.read(.Hot, list_key(table)) {
+        .Ok(body) => now.stored && body == std.bytes.of_str(now.list.encode()),
+        .Err(e) => !now.stored && e.kind == .ObjectNotFound,
+    }
+}
+
+fn Lists.before_delete(k: Lists, files: [str]) needs { storage.Storage, std.Log } fails { storage.Error } {
+    // Most servers, and most tables, have no list.
+    let tables = std.sync.Mutex.with(k.all, |mut a: AllLists| -> Result<Vec<str>, str> {
+        if a.unknown is .Some(_) { return .Err(NOT_KNOWN.clone()) }
+        let out: Vec<str> = []
+        if !a.tables.is_empty() { for f in files { for name in tables_of_path(f) { if a.tables.contains(name) && !out.contains(name) { out.push(name.clone()) } } } }
+        .Ok(out)
+    })
+    let named = match tables { .Ok(t) => t, .Err(why) => fail busy(why) }
+    if named.is_empty() { return }
+    k.writing.acquire(1)
+    defer k.writing.release(1)
+    for table in named {
+        let .Some(now) = k.table(table) else { continue }
+        if now.trouble is .Some(why) { fail busy(why.text) }
+        k.settle(table, mut now) catch { e => fail busy(text_of_failure(e)) }
+        let next = TableList { waits: now.list.waits.clone(), entries: now.list.entries.clone(), drop: now.list.drop.clone() }
+        for f in files {
+            if !f.starts_with("$table/") { continue }
+            let key: str = f[table.len() + 1..f.len()].clone()
+            let .Some(e) = next.entries.get_cloned(key) else { continue }
+            // Nobody should ask for these: [[Cold.keys]] has them.
+            if e.state != .Copying { fail busy("$f does not count any more: its rows are in cold storage, or deleted") }
+            let _ = next.entries.remove(key)
+            next.drop.push(object_of(key, e.tag))
+        }
+        k.write(table, now, next, .Again) catch { e => fail busy(text_of_failure(e)) }
+    }
+}
+
+priv fn busy(why: str) -> storage.Error { storage.Error { kind: .Transient, text: why.clone() } }
+
+priv fn text_of_failure(e: NotChanged) -> str { match e { .Refused(why) | .Unknown(why) => why.clone() } }
+
+fn Lists.retry(k: Lists, table: str) needs { storage.Storage, std.sys.Fs, std.Log } {
+    k.writing.acquire(1)
+    defer k.writing.release(1)
+    let name: str = table[0..table.len() - 1].clone()
+    let .Some(now) = k.table(name) else { return }
+    if now.trouble is .None {
+        let _ = try k.settle(name, mut now)
+        return
+    }
+    let again = read_list(name, false)
+    if again.trouble == now.trouble { return }
+    if again.trouble is .Some(why) { tell_refused(name, why) } else { std.Log.info("The list of files in cold storage can be used again", [.Str("table", name)]) }
+    k.put(name, move again)
+}
+
+pub layer Cold.Lists: Cold needs { storage.Storage, std.sys.Fs, std.Log } {
+    let lists: Lists = Lists.new()
+    defer Lists.close(move lists)
+
+    fn load() -> str { lists.load() }
+    fn view(table: str) -> ColdView { lists.view(table) }
+    fn names() -> Vec<str> { lists.names() }
+    fn keys(prefix: str) -> Vec<str> { lists.keys(prefix) }
+    fn blocked(prefix: str) -> Option<str> { lists.blocked(prefix) }
+    fn before_delete(files: Vec<str>) fails { storage.Error } { lists.before_delete(files)? }
+    fn troubled() -> Vec<str> { lists.troubled() }
+    fn retry(table: str) { lists.retry(table) }
+}
+
+/// What the units that change hot files ask.
+pub layer compaction.Elsewhere.OfCold: compaction.Elsewhere needs { Cold } {
+    fn keys(prefix: str) -> Vec<str> { Cold.keys(prefix) }
+    fn blocked(prefix: str) -> Option<str> { Cold.blocked(prefix) }
+    fn before_delete(files: Vec<str>) fails { storage.Error } { Cold.before_delete(files)? }
+}
