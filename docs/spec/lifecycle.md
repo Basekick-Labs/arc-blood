@@ -163,7 +163,7 @@ Full table means the trimmed, upper-cased text, after an optional `WHERE `, is `
 ### 4.4 Which files
 
 - Take the time range of `SELECT * FROM t WHERE <where>` with the query unit's extractor, widen it by 1 h, keep files whose `YYYY/MM/DD/HH/` or `YYYY/MM/DD/` path overlaps. Unknown path shapes are kept (`delete_window.go:58-122`).
-- `now()` and friends are pinned once per request. `current_timestamp`, `localtimestamp`, `current_date`, `current_time`, `localtime` mean a **column** if any file or the schema anchor has one by that name, otherwise the pinned time (`delete_time_keywords.go`). If that cannot be decided: 503.
+- `now()` is pinned only on a cluster that records deletes; otherwise DuckDB reads it in each statement. `current_timestamp`, `localtimestamp`, `current_date`, `current_time`, `localtime` mean a **column** if any file or the schema anchor has one by that name, otherwise the pinned time (`delete_time_keywords.go`). If that cannot be decided: 503.
 - Count in groups of 64 files (`delete_window.go:212`): `SELECT filename, COUNT(*) FROM read_parquet([...], hive_partitioning=false, filename=true, union_by_name=true) WHERE ... GROUP BY filename HAVING COUNT(*)>0`. When a group fails to bind, retry it with one file that did bind added for its schema; with no such file, it matches nothing.
 - Use a connection with `parquet_metadata_cache=false` and discard it after.
 
@@ -183,6 +183,23 @@ A file too wide for the shared memory limit goes to a private one-thread DuckDB 
 - At start and every minute, delete each recorded old file still present, then its record (`delete_leftovers.go:632,705`).
 - Before counting, leave out journaled old files. Among files sharing one name apart from `_rewrite_N`, keep the one with the fewest rows; on a tie, keep all and warn (244-318).
 - After any change, clear the query caches: a cached file list naming a removed file breaks queries.
+
+**Differences** of the port (`pkg/lifecycle/delete_request.blood`, `delete_scan.blood`):
+
+- Only the dry run exists. A delete with `confirm` passes the same checks and is then a 501; so is `DELETE /databases/:name` with `delete.enabled`. Nothing is deleted.
+- A clause with a bare time word (`current_date` and so on) is a 501, because the port cannot tell yet whether it is a column.
+- It does not leave out files by the time in their path (`delete.time_pruning`). With `delete.time_pruning = false` both answer the same. With `true`, the default, the port reads files that Go skips, so that:
+  - a broken file outside the time range stops the delete here, and not in Go;
+  - a row in the range counts although its file is in the directory of another time;
+  - a column that only skipped files have still counts as known, so `extra IS NULL AND time < ...` matches here, and nothing in Go.
+
+  This stays: a delete concerns exactly the rows that match its condition.
+- A data file or a directory whose name is not UTF-8 stops the delete, with its own text. Go lists the file and then fails to count it.
+- A running count ends at once when the client leaves, but at a stop of the server only when the time for running requests is over.
+- Letters outside of ASCII next to a keyword: Go refuses `xſet = 1`, because its patterns read `ſ` as `s`, and the port refuses `set` followed by the Kelvin sign. DuckDB reads each as one ordinary name.
+- Replaced files are left out of the count, but not removed at the start.
+- A clause with a NUL byte is refused: DuckDB would read only the part before it. A clause with `?` or `$1` is a 500 with another text than Go's.
+- The count stops when the client leaves or the server stops.
 
 ## 5. Retention (`internal/api/retention.go`)
 
