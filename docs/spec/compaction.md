@@ -184,7 +184,7 @@ Optional: `error`, `misfiled_inputs`, `manifest_path`. The parent adds `metrics`
 
 **When the server dies and its child does not.** The hold in `FileLocks` died with the server. So a new server gives no hold, to anyone, until the lock file was free once. Recovery, jobs, DELETE and retention wait for the old child this way, and get `Busy` when it takes longer than they can wait. A child that hangs for ever blocks them for ever, and has to be killed by hand (`arc compact --job-stdin` in the list of processes); the reason in `Busy` names it. Two servers on one storage are not supported. Neither is a network file system without `flock`.
 
-Kills are tested on a real child in `pkg/compaction_crash`: at each call that writes, syncs, renames or removes a file; the same for the calls of the server itself, which deletes the inputs; and with a child that hangs in each of them until its server dies or its time is over. Every row is counted afterwards, and also as a query sees it: while the child hangs, and after a kill before recovery. CI runs these. Kills at random moments, which also hit DuckDB's own writes, are run by hand.
+Kills are tested on a real child in `pkg/compaction_crash`: at each call that writes, syncs, renames or removes a file; the same for the calls of the server itself, which deletes the inputs; while the server waits for a query; and with a child that hangs in each of them until its server dies or its time is over. Every row is counted afterwards, and also as a query sees it: while the child hangs, and after a kill before recovery. CI runs these. Kills at random moments, which also hit DuckDB's own writes, are run by hand.
 
 ## 6. The job
 
@@ -359,20 +359,22 @@ Role gate and compactor lease (503 bodies `A/compaction.go:100-116`, plus `role_
 - `sync(hold)` reads all manifests, at the start and after each recovery. It needs a hold because a child of an earlier server can still publish, and the first hold waits for such children. Until then queries of stored tables are refused. A child stops by itself soon after its server is gone, unless it hangs in a disk call.
 - `unread()` counts the manifests that cannot be read, for the metric `arc_compaction_open_jobs_unresolved`.
 
-**`Readers`** knows the queries that run, so that a job deletes no file that one of them reads. The app provides `Readers.Live(limit)` once, with the time limit of queries.
+**`Readers`** knows the queries that run, so that no compaction job deletes a file that one of them reads. The app provides `Readers.Live(limit)` once, with the time limit of queries.
 
 - A query calls `enter` with all its measurements, fixes its list of files as above, and gives DuckDB that list without the files in `excluded`. The names have to be listed one by one: DuckDB lists a pattern again when it executes. It calls `leave` when the last row is read, or when it ends in another way.
 - `wait_for_readers(prefix, stop)` waits for the queries that entered before the call and read files under the prefix. Later ones do not count, so a table that is always in use holds nothing up for ever. A job calls it after its output is published: whoever enters later finds the output and leaves the inputs out.
-- Recovery waits the same way before it deletes a file. After a start there are no queries.
-- The wait ends after the query limit and 5 s more, or after 5 minutes when queries have no limit. Then the files go all the same. A query that misses a file starts again, or answers 503.
-- The hold on the files lasts through the wait, so DELETE and retention of that measurement wait too.
+- Recovery waits the same way before it deletes a file. One moment counts for all manifests, so the waits do not add up. When it has to delete an output that queries read, it first marks the manifest, so that later queries read the inputs, and then waits again.
+- A job deletes the files that its manifest names, and only while the output has the recorded size. Otherwise, or when it is stopped during the wait, it ends as failed and `open`, and recovery settles it.
+- A query counts for the query limit and 5 s more, from `enter`, or for 5 minutes when queries have no limit. Then its files go all the same. If it misses one it starts again or answers 503; when a part of the answer was sent already, the answer ends there.
+- The hold on the files lasts through the wait, so whoever needs a hold that conflicts waits too. For a job that is its measurement. For recovery it is the whole database, or everything.
+- Whoever has a `Reading` must not wait for a hold: the one who has the hold may be waiting for that query.
 - `enter`, `leave` and the other methods never wait.
 
 Known limits:
 
-- **Failed publishing:** when the disk fails while the output is published, storage can remove it again. A query that listed it in that moment has rows twice.
+- **Failed publishing:** when the disk fails while the output is published, storage can remove it again. A query that listed it in that moment misses a file.
 - **Jobs by hand** (`arc compact`): a server does not know them. They only start while no hold exists, but a query can see their files twice.
-- **Open, before the server runs jobs:** the query unit has to use `OpenJobs` and `Readers`, and a job by hand must be refused as long as a server runs.
+- **Open, before the server runs jobs:** everything that reads stored tables (the query unit, continuous queries) has to use `OpenJobs` and `Readers`, and a job by hand must be refused as long as a server runs.
 
 #### A manifest that cannot be read
 

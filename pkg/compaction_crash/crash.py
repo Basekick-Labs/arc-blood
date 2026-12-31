@@ -118,7 +118,8 @@ def steps(seed_dir, total):
         c = Case(seed_dir, total); p = c.start(c.temp(), SERVER_CRASH_AT=own); out, err = p.communicate(timeout=120)
         if p.returncode == 0: c.check(True); c.drop(); break
         assert p.returncode == -signal.SIGKILL, (own, p.returncode, out, err)
-        seen[c.window()] += 1; c.run(c.temp()); c.check(True); c.drop()
+        w = c.window(); seen[w] += 1; out = c.run(c.temp(), READ=1); c.check(True); c.drop()
+        assert all(r == [str(total)] * 2 + ['sure=true'] for r in rows_read(out)) and rows_read(out), (own, w, out)
     for w in ('manifest=no output=no inputs=all', 'manifest=yes output=no inputs=all', 'manifest=yes output=yes inputs=all',
               'manifest=yes output=yes inputs=some', 'manifest=yes output=yes inputs=none', 'manifest=no output=yes inputs=none'):
         assert seen[w], ('no kill in the window', w, dict(seen))
@@ -176,7 +177,7 @@ def late(seed_dir, total):
             assert limit < 30000, out
             c.run(c.temp()); c.check(True); c.drop(); limit *= 2; continue
         w = c.window(); seen[w] += 1; end = verdicts(out)
-        want = 'open: true' if 'manifest=yes' in w else 'outcome=JobOutcome.Merged' if 'output=yes' in w else 'outcome=JobOutcome.Stopped'
+        want = 'open: true' if 'manifest=yes' in w else 'outcome=JobOutcome.Stopped'
         assert len(end) == 1 and want in end[0] and 'split=false' in end[0], (at, w, out)
         c.run(c.temp()); c.check(True); c.drop(); at += 1
     assert len(seen) >= 3, dict(seen)
@@ -255,6 +256,21 @@ def ends(seed_dir, total):
     c = Case(seed_dir, total); out = c.run(c.temp(), READ=2); c.check(True); c.drop()
     assert [l for l in out.splitlines() if l.startswith('long ')] == ['long %d %d' % (total, total)] * 3 and 'outcome=JobOutcome.Merged' in out, out
     print('a job waits for a query that began before it')
+
+    at = 0; w = ''
+    while w != 'manifest=yes output=no inputs=all':
+        at += 1; assert at < 40, w
+        c = Case(seed_dir, total); c.run(c.temp(), CRASH_AT=at); w = c.window(); c.drop()
+    c = Case(seed_dir, total); out = c.run(c.temp(), READ=4, CRASH_AT=at, CRASH_WAIT=c.dir + '/hangs'); c.check(True); c.drop()
+    assert [l for l in out.splitlines() if l.startswith('long ')] == ['long %d %d' % (total, total)] * 3 and 'outcome=JobOutcome.Merged' in out, out
+    print('a job waits for a query that began before its output was there')
+
+    c = Case(seed_dir, total); p = c.start(c.temp(), READ=2)
+    while not p.stdout.readline().startswith('long '): assert p.poll() is None
+    p.kill(); p.communicate(); assert c.window() == 'manifest=yes output=yes inputs=all', c.window()
+    out = c.run(c.temp(), READ=1); c.check(True); c.drop()
+    assert rows_read(out) == [[str(total)] * 2 + ['sure=true']], out
+    print('the server dies while a job waits for a query')
 
     c = Case(seed_dir, total); done = by_hand(c, c.temp())
     answer = json.loads(done.stdout)
