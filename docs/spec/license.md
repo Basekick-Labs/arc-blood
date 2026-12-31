@@ -35,14 +35,31 @@ A trial (`customer_id` starting `trial-`) ends at its signed expiry. A paid lice
 
 A route behind a gate checks authentication first, then the license. The refusal text belongs to the route's unit.
 
+## Signed licenses and the offline file (`verify.go`, `offline.go`)
+
+`load_offline(path, now)` reads the file of `license.file_path`: `{"license_file":B,"license_signature":B}`, both base64; other fields are ignored.
+The signature is RSA PKCS #1 v1.5 with SHA-256 over the decoded bytes of `license_file`, checked with the key of the license server that is
+built in. Only then is the JSON read. Names may have any capitals, and the last of two equal ones counts.
+
+- Any problem rejects the file, and Arc runs without a license. A file in its grace days loads.
+- A missing expiry is the year 1, so the license is expired. Expiries after 2262-04-11 count as that day.
+- The expiry is judged at the later of the license clock and the signed issue time.
+- An unknown tier becomes `Starter`; Go keeps the text. Logs show the tier, and in Go the cluster status does too.
+- **Difference:** a file with a `machine_fingerprint` is rejected, because the port does not compute a machine's fingerprint yet. Site licenses have none.
+- **Difference:** the reason names the field for a bad time (`expires_at is not a time`) and leaves out the byte at which base64 goes wrong. An expiry
+  before 1677-09-21, or none, is printed as that day. A `license.file_path` that is a folder, and a field of the wrong type, give other words too.
+- **Difference:** Go takes some odd times that the port refuses: hours of one digit, a comma before the fraction, offsets of 24 hours or 60 minutes. The
+  port takes a time with JSON escapes in it, and a bad time that a second field of the same name replaces. A null in a second `features` list
+  becomes an empty name. The license server writes none of these.
+
+Compared with Go's loader: 182 files signed with a key made for the test, damaged ones included. The same ones of these load, with the same values and
+the same phase on three days. The review compared 341 more.
+
 ## Still to port
 
-1. Signed license verification and the offline file (`license.file_path`, which wins over `license.key`).
+1. The fingerprint, and the start of the server with `license.file_path` (which wins over `license.key`). Nothing calls `load_offline` yet.
 2. The license clock (`clock.go`): a high-water mark in `license_clock.json` beside the auth database, which catches a host clock set back
    (deleting the file resets it, as in Go). Until then `Licensed` trusts the host clock; nothing builds a `Licensed` layer in the server yet.
 3. Activation, periodic validation and the cache. Tests use a fake server and keys made for the test. No license, key or response is committed.
 4. The watcher (`watcher.go`): phase change logs, the hourly warning, and the callback that pauses MQTT.
 5. `max_cores`, which limits CPU use, DuckDB and the workers (`main.go:146-240`), and the license fields of `/health` and cluster status.
-
-For slice 1: `std.time.parse_rfc3339` fails after 2262-04-11, and Go accepts later dates such as year 9999. Such a license must be read as far in
-the future, and an expiry that is not a date must reject the license.
