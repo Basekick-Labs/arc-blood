@@ -1,0 +1,157 @@
+namespace auth
+
+priv const PLATFORM: str = "platform-token-of-over-32-bytes-one"
+priv const ROTATED: str = "platform-token-of-over-32-bytes-two"
+priv const ROW: str = "SELECT id || '|' || enabled || '|' || permissions || '|' || ifnull(expires_at, '-') || '|' || description FROM api_tokens WHERE name = 'arc-platform'"
+priv const GOOD_ROW: str = "1|1|read,write,delete,admin|-|Platform admin token (auth.platform_token): set at every start, cannot be changed through the API"
+
+priv fn outcome(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> str {
+    log.with_mutex({ mut v =>
+        let out = ""
+        for l in v { if l.contains("outcome=") { out = l.split("outcome=")[1].clone() } }
+        v.clear()
+        out
+    })
+}
+
+priv layer Outcomes(st: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = msg.clone()
+        for f in fields { if f is .Str(k, v) { line = "$line $k=$v" } }
+        st.with_mutex({ mut v => v.push(line.clone()) })
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+test "the platform token is applied at every start" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer log.release_mutex()
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, Outcomes(log), sql.sqlite.Memory } {
+        migrate()?
+        assert apply_platform_token(PLATFORM, 1000)? == 1
+        assert outcome(log) == "created" && sql.scalar<str>(ROW, [])? == GOOD_ROW
+        let hash = sql.scalar<str>("SELECT token_hash FROM api_tokens", [])?
+        assert apply_platform_token(PLATFORM, 1000)? == 1
+        assert outcome(log) == "unchanged" && sql.scalar<str>("SELECT token_hash FROM api_tokens", [])? == hash
+
+        // Changed while the setting was off.
+        for change in ["enabled = 0", "permissions = 'read'", "expires_at = '2020-01-01'", "description = NULL"] {
+            let _ = sql.exec("UPDATE api_tokens SET $change", [])?
+            assert apply_platform_token(PLATFORM, 1000)? == 1
+            assert outcome(log) == "repaired" && sql.scalar<str>(ROW, [])? == GOOD_ROW
+        }
+        assert sql.scalar<str>("SELECT token_hash FROM api_tokens", [])? == hash
+        for change in ["token_prefix = 'x'", "token_prefix = '__legacy__'", "token_hash = 'x'"] {
+            let _ = sql.exec("UPDATE api_tokens SET $change", [])?
+            assert apply_platform_token(PLATFORM, 1000)? == 1
+            assert outcome(log) == "value replaced"
+        }
+
+        // A new value replaces the old one.
+        assert apply_platform_token(ROTATED, 1000)? == 1
+        assert outcome(log) == "value replaced" && sql.scalar<str>(ROW, [])? == GOOD_ROW
+        provide { Tokens.Database(TokensConfig {}) } { assert Tokens.verify(PLATFORM) is .None && Tokens.verify(ROTATED) is .Some(_) }
+
+        let short: Option<i64> = try apply_platform_token("short", 1000)
+        assert short is .None
+    }
+}
+
+test "only the platform token keeps its value and it is in no team" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer log.release_mutex()
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, Outcomes(log), sql.sqlite.Memory } {
+        migrate()?
+        add("admin", PLATFORM, "")?
+        add("other", ROTATED, "")?
+        add(" ARC-Platform ", "z", "")?
+        assert apply_platform_token(PLATFORM, 1000)? == 4
+        assert sql.scalar<str>("SELECT group_concat(id || ':' || enabled) FROM (SELECT * FROM api_tokens ORDER BY id)", [])? == "1:0,2:1,3:1,4:1"
+        assert log.with_mutex({ mut v => v.any({ l => l.starts_with("A token's name differs from arc-platform") }) && !v.any({ l => l.contains(PLATFORM) }) })
+        let _ = outcome(log)
+        let _ = sql.exec("INSERT INTO rbac_organizations(name) VALUES('o')", [])?
+        let _ = sql.exec("INSERT INTO rbac_teams(organization_id, name) VALUES(1, 't')", [])?
+        let _ = sql.exec("INSERT INTO rbac_token_memberships(token_id, team_id) VALUES(4, 1)", [])?
+        assert apply_platform_token(PLATFORM, 1000)? == 4
+        assert outcome(log) == "repaired" && sql.scalar<i64>("SELECT count(*) FROM rbac_token_memberships", [])? == 0
+    }
+}
+
+test "the first token next to a platform token" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory } {
+        migrate()?
+        let id = apply_platform_token(PLATFORM, 1000)?
+        assert ensure_first_token(TokenSettings {}, id, 1000)? == .Kept
+        assert ensure_first_token(TokenSettings { bootstrap_token: ROTATED }, id, 1000)? == .Configured
+        assert ensure_first_token(TokenSettings { bootstrap_token: ROTATED }, id, 1000)? == .Kept
+        assert sql.scalar<i64>("SELECT count(*) FROM api_tokens", [])? == 2
+    }
+}
+
+priv fn managed(what: str) -> str { "token 'arc-platform' is managed by the platform (auth.platform_token) and cannot be $what through the API" }
+
+priv fn problem_of(r: Result<(), ManageError>) -> str { match r { .Err(.Protected(text)) => text.clone(), _ => "" } }
+
+test "the API cannot change the platform token" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory } {
+        migrate()?
+        let id = apply_platform_token(PLATFORM, 1000)?
+        add("b", "b", "")?
+        provide { Tokens.Database(TokensConfig { platform_id: id }) } {
+            assert problem_of(try update_token(id, TokenChange {})) == managed("changed")
+            assert problem_of(try delete_token(id)) == managed("deleted")
+            assert problem_of(try revoke_token(id)) == managed("revoked")
+            assert problem_of(try { let _ = rotate_token(id, 1000)? }) == managed("rotated")
+            let reserved = "the token name 'arc-platform' is reserved for the platform token (auth.platform_token)"
+            for name in ["arc-platform", "\u{a0}ARC-Platform\n"] {
+                assert problem_of(try update_token(2, TokenChange { name: .Some(name.clone()) })) == reserved
+                assert problem_of(try { let _ = create_token(name, "", [], .None, 1000)? }) == reserved
+            }
+            assert Tokens.verify(PLATFORM) is .Some(_)
+            revoke_token(2)?
+        }
+        // Without the setting it is a token like any other.
+        provide { Tokens.Database(TokensConfig {}) } {
+            update_token(id, TokenChange { name: .Some("x") })?
+            let _ = create_token("arc-platform", "", [], .None, 1000)?
+        }
+    }
+}
+
+test "every other row that fits the platform token is disabled, with a warning" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer log.release_mutex()
+    // The value is the one of a bcrypt vector.
+    let value = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789chars after 72 are ignored"
+    let bcrypt = "$$2a$$05$$abcdefghijklmnopqrstuu5s2v8.iXieOjg/.AySBTTZIIVFJeBui"
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, Outcomes(log), sql.sqlite.Memory } {
+        migrate()?
+        add("legacy", value, "token_prefix = '__legacy__'")?
+        add("expired", value, "expires_at = '2020-01-01'")?
+        add("bcrypt", value, "token_hash = '$bcrypt'")?
+        add("old bcrypt", value, "token_hash = '$bcrypt', token_prefix = '__legacy__'")?
+        add("sha", value, "token_hash = '${cache_key(value)}', token_prefix = '__legacy__'")?
+        add("someone", ROTATED, "token_prefix = '__legacy__'")?
+        let id = apply_platform_token(value, 1000)?
+        assert sql.scalar<str>("SELECT group_concat(name) FROM (SELECT name FROM api_tokens WHERE enabled = 1 ORDER BY id)", [])? == "someone,arc-platform"
+        assert log.with_mutex({ mut v => v.filter({ l => l.starts_with("Disabled a token that held the auth.platform_token value") }).len() }) == 5
+        provide { Tokens.Database(TokensConfig {}) } { assert Tokens.verify(value) is .Some(t) && t.id == id }
+    }
+}
+
+test "the start applies the platform token, also when there can be no first token" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory } {
+        let settings = TokenSettings { platform_token: PLATFORM.clone(), bootstrap_token: ROTATED.clone() }
+        migrate()?
+        let _ = sql.exec("CREATE TRIGGER no_more BEFORE INSERT ON api_tokens WHEN NEW.name <> 'arc-platform' BEGIN SELECT RAISE(ABORT, 'no'); END", [])?
+        assert prepare(settings)?.platform_id == 1
+        assert sql.scalar<i64>("SELECT count(*) FROM api_tokens", [])? == 1
+        let _ = sql.exec("DROP TRIGGER no_more", [])?
+        assert prepare(settings)?.platform_id == 1
+        assert sql.scalar<i64>("SELECT count(*) FROM api_tokens", [])? == 2
+        // Without the setting nothing is protected.
+        assert prepare(TokenSettings { bootstrap_token: ROTATED.clone() })?.platform_id == 0
+    }
+}
