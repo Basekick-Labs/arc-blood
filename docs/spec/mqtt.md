@@ -1,6 +1,6 @@
 # MQTT subscriptions (pkg/mqtt)
 
-Reference: Go Arc `047188b2`. **[O]** = observed by running it with mosquitto 2. Sources: `internal/mqtt` and `internal/api/mqtt*.go`. Arc connects to brokers as a client, subscribes to topics, and writes what arrives as rows. This text states what the port does. Tables, stored passwords, routes and the JSON of requests and answers are Go Arc's, so each of the two servers can use the other's subscriptions.
+Reference: Go Arc `047188b2`, and arc#2175 for section 3. **[O]** = observed by running it with mosquitto 2. Sources: `internal/mqtt` and `internal/api/mqtt*.go`. Arc connects to brokers as a client, subscribes to topics, and writes what arrives as rows. This text states what the port does. Tables, stored passwords, routes and the JSON of requests and answers are Go Arc's, so each of the two servers can use the other's subscriptions.
 
 ## 1. The connection
 
@@ -38,9 +38,10 @@ A message is acknowledged after its rows are as safe as those of an HTTP write i
 ## 3. Stopping
 
 - `stop`, `pause` and `delete` unsubscribe from the subscription's topics, so the broker collects nothing more for them. With `clean_session=false` the broker's session itself stays until the broker lets it expire. When there is no accepted connection at that moment, the broker isn't told and goes on collecting.
-- When Arc itself stops it only disconnects. A broker keeps messages for a session with `clean_session=false`, and they arrive after the next start.
+- **When Arc itself stops**, it only disconnects a subscription with `clean_session=false` and `auto_start=true`: the broker keeps its messages, and they arrive after the next start. Any other one is unsubscribed, because the broker would collect for it without end. So is one that somebody has just stopped while its last message was being written. One that is being restarted at that moment only disconnects, if it still has the same broker, client id and topics and has not been unsubscribed for the restart yet. Topics with `$share/` or `$queue/` are always unsubscribed: otherwise the broker goes on giving this client its part of the group's messages. A group without another member loses what is published meanwhile. Without an accepted connection at that moment the broker isn't told.
+- At that moment all subscriptions stop beginning messages, also those that have arrived: one with QoS 0 or `clean_session=true` is lost then, the others stay with the broker. A write in hand ends and is acknowledged; a message whose write is refused then stays with the broker. Within one second for all together the broker answers UNSUBSCRIBE, or ends the connection after DISCONNECT. The port reads until then: a socket that is closed with unread bytes resets the connection, and the broker would forget acknowledgements that it has not read yet. A write that takes longer gets a quarter of a second more for its acknowledgement. So over a normal restart a subscription that only disconnects loses no message with QoS 1 and 2, as long as the broker has room for them (mosquitto keeps 1000 for a client by default), and stores none twice, unless its connection was lost just before (section 2).
 - MQTT stops after the last request and before the buffer's last flush, so that every acknowledged row is stored.
-- A message for a topic that no filter of the subscription matches (from an older session) is acknowledged, dropped and counted.
+- A message for a topic that the subscription does not have (the broker still holds it from an earlier session) is acknowledged, counted as failed and logged. Without an answer such messages would fill the number that the broker sends at once, and stop the others.
 
 ## 4. Tasks and memory
 
@@ -106,7 +107,6 @@ All are below `/api/v1/mqtt`, have the ids 1100 to 1111 and are only for adminis
 
 - `connected`, and `connection_error` with the reason, while it runs. `connected_since` is there only while it is connected.
 - `waiting`: why messages stay with the broker (section 2).
-- `messages_dropped`, when there are any: for no topic of the subscription.
 - `unencrypted`, also in the subscription itself: `tls_enabled` is stored, but the scheme of the URL is one without TLS.
 
 **Health** is always 200: `unhealthy` when there are subscriptions and none runs, else `degraded` when one has `error`, and in this server also when one that runs has no connection or holds a message it cannot store. `stopped` counts the paused ones too. 503 only when the table cannot be read. A row that is damaged counts here as one with an error; the list and the stats leave it out, and the log names it at the start of the server.
