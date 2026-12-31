@@ -1,0 +1,205 @@
+namespace arc_config
+
+/// Loads with `file` as `/home/u/.arc/arc.toml`, unless it is empty.
+fn loaded(file: str, env: [(str, str)]) -> Loaded fails { ConfigError, std.sys.IoError, std.Malformed } {
+    let pairs: Vec<(str, str)> = [("HOME", "/home/u")]
+    for (name, value) in env { pairs.push((name.clone(), value.clone())) }
+    let map = std.sys.EnvMap.from(pairs)?
+    provide { std.sys.Env.Fixed(map), std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/home/u/.arc")?
+        if !file.is_empty() { std.sys.Fs.write("/home/u/.arc/arc.toml", std.bytes.of_str(file))? }
+        load(14, "/srv")?
+    }
+}
+
+fn refusal(file: str, env: [(str, str)]) -> str fails { std.sys.IoError, std.Malformed } {
+    let _ = loaded(file, env) catch { ConfigError { message } => return message, _ => ? }
+    "accepted"
+}
+
+test "the key table is sorted and complete" {
+    for i in 1..KEYS.len() { assert KEYS[i - 1].0 < KEYS[i].0 }
+    assert KEYS.len() == 388
+}
+
+test "defaults" {
+    let l = loaded("", [])?
+    assert l.settings.file is .None
+    assert l.core.port == 8000
+    assert l.core.host == ""
+    assert l.core.max_payload_size == 1_073_741_824
+    assert l.core.write_timeout_s == 300
+    assert l.core.storage_path == "/srv/data/arc"
+    assert l.settings.int("database.max_connections") == 28
+    assert l.settings.int("ingest.flush_queue_size") == 112
+    assert l.settings.text("ingest.default_sort_keys") == "time"
+    assert l.settings.real("cluster.replication_catchup_queue_high_water") == 0.8
+    assert l.settings.list("cluster.seeds").is_empty()
+}
+
+test "the environment wins over the file, and the file over the default" {
+    let l = loaded("[server]\nport = 9001\nhost = \"10.0.0.1\"\n", [("ARC_SERVER_PORT", "9002"), ("ARC_LOG_LEVEL", "")])?
+    assert l.core.port == 9002
+    assert l.core.host == "10.0.0.1"
+    assert l.core.log_level == "info"
+    assert l.settings.file == .Some("/home/u/.arc/arc.toml")
+}
+
+// Observed on Go Arc.
+test "values of the wrong kind are converted" {
+    let l = loaded("[SERVER]\nPort = \"9001\"\nread_timeout = 12.9\nidle_timeout = \"x\"\n[wal]\nbuffer_size = true\n[cluster]\nseeds = [\"a\", 1]\n", [("ARC_AUTH_ENABLED", "yes"), ("ARC_INGEST_SORT_KEYS", "a,b c")])?
+    assert l.core.port == 9001
+    assert l.core.read_timeout_s == 12
+    assert l.core.idle_timeout_s == 0
+    assert l.settings.int("wal.buffer_size") == 1
+    assert !l.settings.flag("auth.enabled")
+    assert l.settings.list("ingest.sort_keys") == ["a,b", "c"]
+    assert l.settings.list("cluster.seeds") == ["a", "1"]
+    assert loaded("", [("ARC_SERVER_PORT", "abc")])?.core.port == 0
+}
+
+test "bad settings stop the start with Go Arc's text" {
+    assert refusal("", [("ARC_WAL_ACK_MODE", "bogus")])? == "wal.ack_mode must be auto, queued or durable, got \"bogus\""
+    assert refusal("", [("ARC_SERVER_MAX_PAYLOAD_SIZE", "5K")])? == "invalid server.max_payload_size: invalid size format: 5K (use e.g., '1GB', '500MB', '100KB')"
+    assert refusal("", [("ARC_SERVER_MAX_CONNECTIONS", "10k")])? == "invalid server.max_connections value \"10k\": must be a whole number >= 0 (0 = derived from the open-file limit)"
+    assert refusal("", [("ARC_QUERY_MAX_SQL_LENGTH", "10")])? == "query.max_sql_length is 10; it must be between 1000 and 1048576 bytes"
+    assert refusal("", [("ARC_SERVER_PORT", "70000")])?.contains("70000: invalid port")
+    assert refusal("", [("ARC_WAL_MAX_DIRECTORY_MB", "-1")])? == "invalid wal.max_directory_mb value: -1 (must be >= 0; 0 = no cap)"
+    assert refusal("[server\n", [])?.starts_with("failed to read config: While parsing config: toml: ")
+}
+
+test "a feature that is missing is refused by name" {
+    // One key per feature; `tiered_storage.cold` depends on its parent and is not in the list.
+    for key in NOT_PORTED {
+        let name = "ARC_${key.upper().replace(".", "_")}"
+        assert refusal("", [(name, "true")])?.starts_with("$key is on, but")
+    }
+    assert refusal("", [("ARC_STORAGE_BACKEND", "s3")])?.starts_with("storage.backend is \"s3\"")
+}
+
+test "features that are on by default give a warning" {
+    let l = loaded("", [("ARC_BACKUP_ENABLED", "false")])?
+    let keys: Vec<str> = []
+    for w in l.warnings { keys.push(w.key.clone()) }
+    assert keys == ["auth.enabled", "compaction.enabled", "continuous_query.enabled", "retention.enabled", "server.write_timeout"]
+}
+
+test "secrets are refused in the file, without showing them" {
+    let text = refusal("[auth]\nplatform_token = \"hunter2hunter2\"\n", [])?
+    assert text.starts_with("auth.platform_token must not be set in the configuration file; supply it via the ARC_AUTH_PLATFORM_TOKEN ")
+    assert !text.contains("hunter2")
+    assert !refusal("[auth]\nplatform_token = \"hunter2\" x\n", [])?.contains("hunter2")
+    assert refusal("[edge_sync.spoke]\nhub_token = \"x\"\n", [])?.contains("ARC_EDGE_SYNC_HUB_TOKEN")
+}
+
+test "data directories are absolute and not part of the system" {
+    assert loaded("", [("ARC_STORAGE_LOCAL_PATH", "/srv/x/../data/")])?.core.storage_path == "/srv/data"
+    assert loaded("", [("ARC_STORAGE_LOCAL_PATH", "/etcd-data")])?.core.storage_path == "/etcd-data"
+    assert refusal("", [("ARC_STORAGE_LOCAL_PATH", "/etc/arc")])?.contains("system directory /etc")
+    assert refusal("", [("ARC_STORAGE_LOCAL_PATH", "/")])?.contains("filesystem root")
+    assert refusal("", [("ARC_DATABASE_TEMP_DIRECTORY", "/data/\u{202e}x")])?.contains("control, formatting")
+}
+
+test "a file in the working directory comes first" {
+    let map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(map), std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/srv")?
+        std.sys.Fs.write("/srv/arc.toml", std.bytes.of_str("log.level = \"debug\"\n"))?
+        // A program called `arc` is not a configuration file.
+        std.sys.Fs.write("/srv/arc", std.bytes.of_str("\u{1}"))?
+        let l = load(4, "/srv")?
+        assert l.core.log_level == "debug"
+        assert l.settings.file == .Some("/srv/arc.toml")
+    }
+}
+
+test "limits that would do nothing give a warning" {
+    let l = loaded("", [("ARC_SERVER_MAX_PAYLOAD_SIZE", "0"), ("ARC_SERVER_MAX_UNAUTHENTICATED_PAYLOAD_SIZE", "0.5B")])?
+    assert l.core.max_payload_size == 1_073_741_824
+    assert l.core.max_unauthenticated_payload_size == 0
+    assert l.warnings[0].key == "server.max_payload_size"
+    assert l.warnings[1].key == "server.max_unauthenticated_payload_size"
+    assert loaded("", [("ARC_SERVER_MAX_UNAUTHENTICATED_PAYLOAD_SIZE", "64KB")])?.core.max_unauthenticated_payload_size == 65_536
+}
+
+test "a second file further down the search path gives a warning" {
+    let map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(map), std.sys.MemFs() } {
+        for dir in ["/etc/arc", "/home/u/.arc"] {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write("$dir/arc.toml", std.bytes.of_str("[server]\nhost = \"$dir\"\n"))?
+        }
+        let l = load(1, "/")?
+        assert l.core.host == "/etc/arc"
+        assert l.warnings[0].message.starts_with("Arc loaded /etc/arc/arc.toml; /home/u/.arc/arc.toml also exists and is ignored. ")
+        assert l.settings.int("database.max_connections") == 4
+    }
+}
+
+// Observed on Go Arc.
+test "names with dots, capitals and hidden sections" {
+    assert loaded("\"server.port\" = 9001\n", [])?.core.port == 9001
+    assert loaded("[server]\nPort = 1\nport = 2\n", [])?.core.port == 1
+    assert loaded("[server]\nport = 2\nPort = 1\n", [])?.core.port == 1
+    assert refusal("\"auth.platform_token\" = \"x\"\n", [])?.contains("ARC_AUTH_PLATFORM_TOKEN")
+    assert refusal("[edge_sync]\n\"spoke.secret\" = \"x\"\n", [])?.contains("ARC_EDGE_SYNC_SPOKE_SECRET")
+    assert refusal("[edge_sync.spoke]\nshared_secret = \"x\"\n", [])?.starts_with("edge_sync.spoke.secret must not")
+    for (file, env) in [("wal = 5\n", "ARC_X"), ("[[wal]]\nack_mode = \"auto\"\n", "ARC_X"), ("[wal]\nack_mode = \"auto\"\n", "ARC_WAL")] {
+        assert refusal(file, [(env.clone(), "x")])? == "wal.ack_mode must be auto, queued or durable, got \"\""
+    }
+}
+
+test "settings that Go Arc refuses or changes" {
+    assert loaded("", [("ARC_STORAGE_BACKEND", " LOCAL ")])?.core.port == 8000
+    assert refusal("", [("ARC_STORAGE_LOCAL_PATH", " ")])?.contains("is empty")
+    assert refusal("", [("ARC_STORAGE_LOCAL_PATH", "/data/a*b")])?.contains("contains *")
+    assert refusal("", [("ARC_WAL_ACK_TIMEOUT_SECONDS", "-1")])?.starts_with("wal.ack_timeout_seconds")
+    assert refusal("", [("ARC_WAL_DISK_MIN_FREE_MB", "-1")])?.starts_with("invalid wal.disk_min_free_mb")
+    assert refusal("", [("ARC_SERVER_MAX_PAYLOAD_SIZE", "9KB")])? == "query.max_sql_length (10000) must be smaller than server.max_payload_size (9216); the request body carrying the SQL is limited first"
+    let l = loaded("", [("ARC_WAL_MAX_DIRECTORY_MB", "399")])?
+    assert l.settings.int("wal.max_directory_mb") == 400
+    assert l.warnings[0].key == "wal.max_directory_mb"
+    assert loaded("", [("ARC_WAL_MAX_DIRECTORY_MB", "400")])?.settings.int("wal.max_directory_mb") == 400
+    assert loaded("[database]\ntemp_directory = \"\"\n", [])?.core.temp_directory == "/srv/.tmp"
+}
+
+test "a token that is not checked yet gives a warning that does not show it" {
+    let l = loaded("", [("ARC_AUTH_BOOTSTRAP_TOKEN", "hunter2")])?
+    let seen = false
+    for w in l.warnings {
+        if w.key == "auth.bootstrap_token" { seen = true }
+        assert !w.message.contains("hunter2") && !w.value.contains("hunter2")
+    }
+    assert seen
+}
+
+test "booleans, numbers and lists of every kind in the file" {
+    let l = loaded("[auth]\nenabled = 0\n[backup]\nenabled = 0.0\n[retention]\nenabled = \"T\"\n[server]\nread_timeout = 9.21e18\nidle_timeout = inf\n[cluster]\nseeds = \"a\u{a0}b\u{2003}c\"\n", [("ARC_CLUSTER_REPLICATION_CATCHUP_QUEUE_HIGH_WATER", "1e400")])?
+    assert !l.settings.flag("auth.enabled") && !l.settings.flag("backup.enabled") && l.settings.flag("retention.enabled")
+    assert l.settings.int("server.read_timeout") == 9_210_000_000_000_000_000
+    assert l.settings.text("server.idle_timeout") == "+Inf"
+    assert l.settings.int("server.idle_timeout") == std.i64.MAX
+    assert l.settings.list("cluster.seeds") == ["a", "b", "c"]
+    assert l.settings.real("cluster.replication_catchup_queue_high_water") == 0.0
+}
+
+test "bytes that are not text are refused by name" {
+    let map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    let map = map.set_bytes("ARC_STORAGE_LOCAL_PATH", [0x2f, 0xe9])?
+    provide { std.sys.Env.Fixed(map), std.sys.MemFs() } {
+        let r = try load(1, "/srv")
+        assert r is .Err(ConfigError { message: "ARC_STORAGE_LOCAL_PATH is not valid UTF-8" })
+    }
+}
+
+test "directories and links that lead nowhere are passed over" {
+    let map = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(map), std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/srv/arc.toml")?
+        std.sys.Fs.make_dir_all("/etc/arc")?
+        std.sys.Fs.symlink("/nowhere", "/etc/arc/arc.toml")?
+        std.sys.Fs.make_dir_all("/home/u/.arc")?
+        std.sys.Fs.write("/home/u/.arc/arc.toml", std.bytes.of_str("server.port = 7\n"))?
+        assert load(1, "/srv")?.core.port == 7
+    }
+}
