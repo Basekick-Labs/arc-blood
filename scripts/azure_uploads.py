@@ -13,7 +13,7 @@ import azure_probe as az
 ROUNDS, SEED = (sys.argv[2] if len(sys.argv) > 2 else "150"), (sys.argv[3] if len(sys.argv) > 3 else "1")
 # How often a request arrives late with no answer, arrives but its answer is lost, and arrives twice. Three tries of one
 # commit must often fail, because only then nobody knows what happened.
-FAULTS = {"commit": (.4, .2, .1), "block": (.15, .15, 0), "delete of a version": (.15, .15, .1), "": (0, 0, 0)}
+FAULTS = {"commit": (.5, .2, .1), "block": (.15, .15, 0), "delete of a version": (.15, .15, .1), "": (0, 0, 0)}
 chance, late, counts = random.Random(int(SEED)), [], {}
 
 
@@ -33,7 +33,7 @@ def later(what, *request):
     def send():
         s = forward(*request)[0]
         if s < 300: counts[what + " and had an effect"] = counts.get(what + " and had an effect", 0) + 1
-    t = threading.Timer(chance.random() ** 2 * 3, send)
+    t = threading.Timer(chance.random() * 2.5, send)
     late.append(t)
     t.start()
 
