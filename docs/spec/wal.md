@@ -77,9 +77,14 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 
 - An entry is replayed only when it has failed rows and no live ones. So rows that are appended but not yet buffered are never replayed.
 - A file is deleted only when all rows of all its entries are stored or retracted, whatever `flush_all` says. This also holds for entries of earlier processes, which are live once they are handed to `Replay`.
-- Entries without a number can have equal content and so equal tokens. Recovery counts them: each replay has to be settled, and a failed one is replayed again although a checkpoint names its content. After a crash in between, one of them can be lost, as in Go. Only versions before tracked entries wrote these.
+- Entries without a number can have equal content and so equal tokens. Recovery counts them: each replay has to be settled, and a failed one is replayed again although a checkpoint names its content. After a restart in between, one of them can be lost, as in Go. Only versions before tracked entries wrote these.
 
-**Rows stored twice:** ingest settles whole entries at first. If one hour file of a flush is stored and another fails, or a crash falls between them, the replay writes the stored hour again. `row_token` is there to avoid that later. Until then a flush of several files records no intent, because an intent for one file would drop the rows of the others.
+**Rows can be stored twice** in these cases:
+
+- Ingest settles whole entries at first. If one file of a flush is stored and another fails, or a crash comes before the checkpoint, the replay writes every stored file again. `row_token` is there to avoid that later. Until then a flush of several files records no intent, because an intent for one file would drop the rows of the others.
+- A crash after a flush of one file and before its checkpoint, when its intent was not written.
+- A storage write that was given up as failed arrives after all, after the replay has started.
+- A durable append times out, the client sends the write again, and a crash comes before the retraction is on the disk.
 
 Differences from Go:
 
