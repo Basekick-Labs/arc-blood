@@ -1,0 +1,201 @@
+/// Imports and the limit on buffered bytes, on simulated time.
+namespace ingest
+
+/// What one row of `rows_of` counts: 8 bytes of time and 8 of the value.
+const ROW: u64 = 16
+
+priv fn told(r: Result<(), FlushError>) -> str { match r { .Ok(_) => "ok", .Err(e) => e.message.clone() } }
+
+/// Opens an import, runs `body`, and ends it. What `body` and the end said.
+priv fn importing(allowance: u64, body: (Import) -> str) -> str needs { Buffer } {
+    let i = match move (try Buffer.open_import("db", allowance)) { .Ok(i) => i, .Err(e) => return e.text() }
+    let text = body(i)
+    let end = try Buffer.finish_import(move i, 600_000_000_000)
+    "$text; end ${told(end)}"
+}
+
+priv fn put_rows(i: Import, m: str, rows: u64) -> bool needs { Buffer } { (try Buffer.write_import(i, m, rows_of(rows, "v", 1))).is_ok() }
+
+test "a batch counts what it holds" {
+    let b = Batch { time: [1, 2], columns: [
+        Column { name: "a", values: .String(["xy", ""]) }, Column { name: "b", values: .Boolean([true, false]), valid: .Some([true, false]) },
+        Column { name: "c", values: .Binary([[1, 2, 3], []]) }, Column { name: "d", values: .Int64([1, 2]) },
+    ] }
+    assert b.bytes() == 16 + (32 + 2) + (2 + 2) + (48 + 3) + 16
+}
+
+test "all imports share one limit" {
+    assert import_limit([(100, 10)], 0) == 110 && import_limit([(100, 10), (50, 20), (300, 0)], 0) == 80
+    // The ceiling, but never below where the first of them began.
+    assert import_limit([(100, 50)], 120) == 120 && import_limit([(200, 50), (150, 50)], 120) == 150
+    assert import_limit([(1, std.u64.MAX), (2, std.u64.MAX)], 0) == std.u64.MAX
+    assert import_ceiling(0) == 0 && import_ceiling(1_048_576) == 943_650
+}
+
+test "requests are refused while too much waits to be stored" {
+    let o = BufferOptions { max_bytes: 100 * ROW }
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(o) } { with_workers({ =>
+        Spy.slow(1000)
+        let t0 = std.tasks.fiber_now()
+        Buffer.enter("db") ?? ()
+        let _ = write_line("cpu", rows_of(90, "v", 1), t0)
+        // Below the limit for requests, at that for imports.
+        let first = "${may_enter("db")} ${importing(1, { _ => "" })}"
+        // What was let in goes on.
+        let second = write_line("cpu", rows_of(10, "v", 1), t0)
+        Buffer.leave("db")
+        let w = write_entries("Test", "db", [Entry { measurement: "cpu", rows: 1, records: 1, content: .Ok(rows_of(1, "v", 1)) }], [], [])
+        // It waits to be stored until the store has answered.
+        scope {
+            let bg = fork { flush_line() }
+            nap(5)
+            let third = "${Buffer.buffered_bytes()} ${may_enter("db")}"
+            let flushed = bg.join_ok()
+            "$first; $second; ${w.status} ${w.retry_after} ${w.body}; $third; $flushed ${Buffer.buffered_bytes()} ${may_enter("db")} ${Buffer.stats().refused_full}"
+        }
+    }) } }
+    assert r == "true $FULL; 0 write cpu: ok; 503 5 {\"error\":\"Write rejected (retry): $FULL\"}; 1600 false; ok 0 true 3"
+}
+
+priv fn flush_line() -> str needs { Buffer } { told(try Buffer.flush_all(.All, 60_000_000_000)) }
+
+test "an import waits while it is ahead of the store, and stores what it wrote" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { max_buffer_age_ms: 3_600_000 }) } { with_workers({ =>
+        Spy.slow(1000)
+        let t0 = std.tasks.fiber_now()
+        importing(10 * ROW, { i =>
+            let a = put_rows(i, "a", 10)
+            let first = told(try Buffer.pace(i, 60_000_000_000))
+            let at = tenths(t0)
+            let b = put_rows(i, "a", 1)
+            let second = told(try Buffer.pace(i, 60_000_000_000))
+            "$a $first $at; $b $second ${tenths(t0)} ${Buffer.buffered_bytes()}"
+        })
+    }) } }
+    assert r == "true ok 0; true ok 10 0; end ok"
+}
+
+test "an import that the store cannot follow gives up in time" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions {}) } { with_workers({ =>
+        Spy.slow(20_000)
+        let t0 = std.tasks.fiber_now()
+        importing(ROW, { i =>
+            let _ = put_rows(i, "a", 2)
+            "${told(try Buffer.pace(i, 3_000_000_000))} ${tenths(t0)}"
+        })
+    }) } }
+    assert r == "buffered rows stayed above the limit for the whole wait: flushes are not keeping up 30; end ok"
+}
+
+test "an import that waits ends with its request" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions {}) } { with_workers({ =>
+        Spy.slow(20_000)
+        let t0 = std.tasks.fiber_now()
+        scope {
+            let waiting = fork { importing(0, { i => let _ = put_rows(i, "a", 1); told(try Buffer.pace(i, 60_000_000_000)) }) }
+            nap(5)
+            std.tasks.scope_token().cancel()
+            "${waiting.join_ok()} ${tenths(t0)}"
+        }
+    }) } }
+    // Its rows are still being stored, and nobody waits for that any more.
+    assert r == "the request ended; end flushes of 1 rows without a WAL copy are still running, so whether they are stored is not known 5"
+}
+
+test "an import fails for its own rows only" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions {}) } { with_workers({ =>
+        // The flush of another writer fails.
+        Spy.fail_calls(1, 2, 100)
+        let other = importing(1000, { i =>
+            let _ = write_line("other", rows_of(1, "v", 1), 0)
+            let f = flush_line()
+            let _ = put_rows(i, "a", 1)
+            f
+        })
+        Spy.fail_calls(3, 4, 100)
+        let own = importing(1000, { i =>
+            let _ = put_rows(i, "a", 2)
+            let _ = write_line("a", rows_of(5, "v", 1), 0)
+            "wrote"
+        })
+        Spy.fail_calls(4, 5, 100)
+        let paced = importing(0, { i => let _ = put_rows(i, "a", 3); told(try Buffer.pace(i, 60_000_000_000)) })
+        "$other | $own | $paced"
+    }) } }
+    let lost = "of this import's rows had no WAL copy and were in a flush that failed"
+    assert r == "failed to write to storage: disk on fire; end ok | wrote; end 2 $lost | 3 $lost; end 3 $lost"
+}
+
+test "with the log an import does not wait for its last flush" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { log: true }) } { with_workers({ =>
+        Spy.slow(1000)
+        let t0 = std.tasks.fiber_now()
+        let logged = importing(1000, { i => "${put_rows(i, "a", 1)}" })
+        let at = tenths(t0)
+        // The queue of the log is full, so the second batch is in memory only.
+        let _ = flush_line()
+        Ledger.refuse(3, .QueueFull)
+        let half = importing(1000, { i => "${put_rows(i, "a", 1)} ${put_rows(i, "b", 1)}" })
+        "$logged $at | $half ${tenths(t0)}"
+    }) } }
+    assert r == "true; end ok 0 | true true; end ok 20"
+}
+
+test "an import counts as a writer, and ends when the server stops" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions {}) } { with_workers({ =>
+        Spy.slow(1000)
+        let t0 = std.tasks.fiber_now()
+        let sealed = importing(1000, { _ => seal_line("DB", 1_000_000_000, t0) })
+        let after = seal_line("db", 60_000_000_000, t0)
+        let stopped = importing(0, { i =>
+            let _ = put_rows(i, "a", 1)
+            let _ = Buffer.close(0)
+            "${told(try Buffer.pace(i, 60_000_000_000))} ${put_rows(i, "a", 1)}"
+        })
+        "$sealed | $after | $stopped | ${importing(0, { _ => "" })}"
+    }) } }
+    assert r == "10 not sealed: requests are still writing to the database; end ok | 10 sealed, write 10 write cpu: sealed | $CLOSING false; end ok | $CLOSING"
+}
+
+test "an import that ends leaves its share to nobody" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions {}) } { with_workers({ =>
+        Spy.slow(1000)
+        let t0 = std.tasks.fiber_now()
+        scope {
+            let ending = fork { importing(100 * ROW, { i => "${put_rows(i, "a", 1)}" }) }
+            nap(1)
+            // The other one only waits for its last flush now.
+            let second = importing(2 * ROW, { i => let _ = put_rows(i, "b", 3); "${told(try Buffer.pace(i, 60_000_000_000))} ${tenths(t0)}" })
+            "${ending.join_ok()} | $second"
+        }
+    }) } }
+    assert r == "true; end ok | ok 10; end ok"
+}
+
+test "an import flushes again what others write to its measurements, and hears of a higher limit" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { max_buffer_age_ms: 3_600_000 }) } { with_workers({ =>
+        Spy.slow(1000)
+        let t0 = std.tasks.fiber_now()
+        let others = importing(10 * ROW, { i =>
+            let _ = put_rows(i, "a", 11)
+            scope {
+                let bg = fork { nap(5); write_line("a", rows_of(11, "v", 1), t0) }
+                let p = "${told(try Buffer.pace(i, 60_000_000_000))} ${tenths(t0)}"
+                let _ = bg.join_ok()
+                p
+            }
+        })
+        let t1 = std.tasks.fiber_now()
+        let higher = importing(10 * ROW, { i =>
+            let _ = try Buffer.write("other", "m", rows_of(20, "v", 1))
+            scope {
+                let bg = fork { nap(5); importing(100 * ROW, { _ => nap(100); "" }) }
+                let p = "${told(try Buffer.pace(i, 60_000_000_000))} ${tenths(t1)}"
+                let _ = bg.join_ok()
+                p
+            }
+        })
+        "$others | $higher"
+    }) } }
+    assert r == "ok 20; end ok | ok 5; end ok"
+}

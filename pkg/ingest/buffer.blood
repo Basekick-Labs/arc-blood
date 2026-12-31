@@ -18,6 +18,8 @@ pub struct BufferOptions {
     pub file: FileOptions = FileOptions {}
     /// `wal.enabled`: rows go into the write-ahead log before they are buffered.
     pub log: bool = false
+    /// `ingest.max_buffered_bytes`: requests are refused while so much waits to be stored. 0 is no limit.
+    pub max_bytes: u64 = 0
 }
 
 /// `share`: how many workers may store queued rows at a time, and how many aged ones.
@@ -124,6 +126,8 @@ pub enum WriteError {
     Churn
     /// The database is being deleted: 503. Nothing was buffered.
     Sealed
+    /// Too much waits to be stored: 503. Only at the start of a request, never part-way.
+    Full
     /// The write-ahead log could not take the rows: 503. Nothing was buffered.
     NotLogged { message: str }
     /// Never storable, whoever sends it: 400.
@@ -139,6 +143,8 @@ pub enum FlushScope {
     AnySpelling(str)
     /// Database, measurement.
     Measurement(str, str)
+    /// Database, measurements in byte order.
+    Measurements(str, Vec<str>)
 }
 
 priv fn FlushScope.has(f: FlushScope, key: str) -> bool {
@@ -147,6 +153,10 @@ priv fn FlushScope.has(f: FlushScope, key: str) -> bool {
         .Database(d) => names_of(key).0 == d,
         .AnySpelling(d) => fold_name(names_of(key).0) == fold_name(d),
         .Measurement(d, m) => key == "$d/$m",
+        .Measurements(d, names) => {
+            let (db, m) = names_of(key)
+            db == d && (try std.slice.binary_search_by(names, { n => std.bytes.cmp(n, m) })).is_ok()
+        }
     }
 }
 
@@ -174,6 +184,9 @@ pub struct BufferStats {
     /// Entries that the full queue of the write-ahead log did not take, and those that failed otherwise.
     pub log_dropped: u64 = 0
     pub log_errors: u64 = 0
+    /// What is held, as [[Batch.bytes]] counts it, and requests refused because of it.
+    pub held_bytes: u64 = 0
+    pub refused_full: u64 = 0
 }
 
 priv struct Buf {
@@ -183,6 +196,8 @@ priv struct Buf {
     /// Where the rows of all `batches` come from, in their order.
     runs: Vec<Run>
     rows: u64
+    bytes: u64
+    owners: Vec<(u64, u64)>
     signature: str
     /// Monotonic time of the first row.
     since: u64
@@ -200,6 +215,32 @@ priv struct Task {
     cause: Cause
 }
 
+/// A task that has not ended.
+priv struct Pending {
+    key: str
+    bytes: u64
+    /// By import: its rows here that the log does not have.
+    owners: Vec<(u64, u64)>
+}
+
+/// One import, from [[Buffer.open_import]] to [[Buffer.finish_import]], which must follow on every path.
+pub linear struct Import { priv id: u64, priv database: str }
+
+/// Only for a fake [[Buffer]] in a test: a live one does not know it, and one from a live buffer has to go
+/// to [[Buffer.finish_import]].
+pub fn Import.for_test(database: str) -> Import { Import { id: 0, database: database.clone() } }
+pub fn Import.end_for_test(move i: Import) { let Import { .. } = move i }
+
+priv struct Importing {
+    /// Bytes held when it began, and how many it may add.
+    base: u64
+    allowance: u64
+    measurements: std.BTreeMap<str, bool>
+    /// Rows that the log does not have: held now, and in a flush that failed.
+    unlogged: u64
+    at_risk: u64
+}
+
 /// A caller of `flush_all`: the tasks it still waits for, and how the others ended.
 priv struct Waiter {
     left: Map<u64, bool>
@@ -209,6 +250,10 @@ priv struct Waiter {
 
 /// A database that takes no rows. Give it back with [[Buffer.unseal]].
 pub linear struct Seal { priv database: str }
+
+/// For a fake [[Buffer]] in a test: a live one does not know it.
+pub fn Seal.for_test(database: str) -> Seal { Seal { database: database.clone() } }
+pub fn Seal.end_for_test(move s: Seal) { let Seal { .. } = move s }
 
 @derive(Copy, Eq)
 priv enum Phase { Open, Closing, Abandoned }
@@ -223,7 +268,8 @@ priv struct State {
     queue: std.VecDeque<Task>
     /// Keys that have a task in the queue beyond its limit.
     over: std.SecureMap<str, u64>
-    pending: Map<u64, str>
+    pending: Map<u64, Pending>
+    imports: Map<u64, Importing>
     /// Keys whose aged rows are being stored: a slow store must not collect many tasks of one key.
     aging: std.SecureMap<str, bool>
     waiters: Map<u64, Waiter>
@@ -242,6 +288,8 @@ priv struct State {
     /// Calls of `close` that still wait: the last one gives up what is left.
     closers: u64
     stats: BufferStats
+    /// When refused requests were last reported.
+    full_told: Option<u64>
     /// When trouble with the write-ahead log was last reported.
     log_told: Option<u64>
     /// Until then nobody waits for the log, because a call to it did not answer in time.
@@ -261,7 +309,7 @@ priv fn new_state() -> std.sync.Shared<std.sync.Mutex<State>> needs { std.sys.Ra
     std.sync.Shared.new_mutex(State {
         writing: move writing, sealed: move sealed, unclear: move unclear,
         buffers: move buffers, due: std.BTreeMap.new(), full: std.BTreeMap.new(), queue: std.VecDeque.new(), over: move over,
-        pending: Map.new(), aging: move aging, waiters: Map.new(), next_id: 0, phase: .Open,
+        pending: Map.new(), imports: Map.new(), full_told: .None, aging: move aging, waiters: Map.new(), next_id: 0, phase: .Open,
         workers: 0, queued_running: 0, aged_running: 0, closers: 0, log_told: .None, log_stuck_until: 0,
         stats: BufferStats {}, changed: std.sync.Shared.new(std.sync.WaitFlag.new()),
     })
@@ -284,7 +332,7 @@ priv fn State.detach(mut s: State, key: str, cause: Cause) -> Option<Task> {
     let _ = s.due.remove(b.id)
     let _ = s.full.remove(b.id)
     s.next_id += 1
-    s.pending.insert(s.next_id, key.clone())
+    s.pending.insert(s.next_id, Pending { key: key.clone(), bytes: b.bytes, owners: std.mem.take(mut b.owners) })
     s.stats.buffered_rows -= b.rows
     .Some(Task { id: s.next_id, key: key.clone(), batches: std.mem.take(mut b.batches), runs: std.mem.take(mut b.runs), rows: b.rows, cause })
 }
@@ -349,10 +397,20 @@ priv struct Outcome {
 
 /// The end of a task: its rows are stored or lost, and those who wait for it hear about it.
 priv fn State.end(mut s: State, id: u64, rows: u64, o: Outcome) {
-    let _ = s.pending.remove(id)
+    let failed = !o.error.is_empty()
+    if s.pending.remove(id) is .Some(p) {
+        s.stats.held_bytes -= p.bytes
+        for (import, n) in p.owners {
+            // It can have given up waiting.
+            let .Some(at) = s.imports.index_of_opt(import) else { continue }
+            let all = s.imports.values_view_mut()
+            all[at].unlogged -= n
+            // Which rows a failed flush did store is not known by import.
+            if failed { all[at].at_risk += n }
+        }
+    }
     s.stats.stored_rows += o.stored
     s.stats.stored_files += o.files
-    let failed = !o.error.is_empty()
     if failed {
         s.stats.failed_flushes += 1
         s.stats.lost_rows += rows - o.stored
@@ -567,7 +625,7 @@ priv fn put(path: str, body: [u8], ns: i64) -> str needs { FlushStore, std.tasks
 /// Rows of all write formats on their way to storage.
 pub shareable service Buffer {
     /// Counts a request as writing to the database until [[Buffer.leave]], which must follow. Call it
-    /// once per request, before anything of it is kept. Fails with `Sealed` only.
+    /// once per request, before anything of it is kept. Fails with `Sealed` or `Full`.
     fn enter(database: str) fails { WriteError };
     fn leave(database: str);
     /// Refuses new requests for the database in any ASCII spelling, waits for those that write, and
@@ -584,6 +642,20 @@ pub shareable service Buffer {
     /// when it is a range; the token of an entry is settled once, when all of `batch` is stored or
     /// some of it is not. So give a whole entry its range too when it is written in one step.
     fn write_replayed(database: str, measurement: str, move batch: Batch, move token: wal.Token) -> Replayed;
+    /// Begins a request with many batches; it counts as writing like after [[Buffer.enter]]. `allowance`:
+    /// how many bytes it may hold above the level at its start. Fails before anything is kept.
+    fn open_import(database: str, allowance: u64) -> Import fails { WriteError };
+    /// [[Buffer.write]] for an import. It never fails with `Full`.
+    fn write_import(i: Import, measurement: str, move batch: Batch) fails { WriteError };
+    /// Call it between batches: waits until all imports together hold no more than they may. Fails when
+    /// that takes too long, or when rows of this import were lost.
+    fn pace(i: Import, budget_ns: u64) fails { FlushError };
+    /// Hands what the import wrote to the workers. It does not wait for rows that the log took: with
+    /// `wal.ack_mode` `queued` that means, as for any write, that they are on their way to its file. For
+    /// others it waits, and fails when they are not stored. A failed flush of other writers does not count.
+    fn finish_import(move i: Import, budget_ns: u64) fails { FlushError };
+    /// The size of all rows that are not stored yet.
+    fn buffered_bytes() -> u64;
     /// Stores what was written before the call and waits for it, also for flushes that were
     /// already running.
     fn flush_all(which: FlushScope, budget_ns: u64) fails { FlushError };
@@ -610,6 +682,7 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
 
     fn enter(database: str) fails { WriteError } {
         let db = fold_name(database)
+        if is_full(state, o.max_bytes, true) { fail .Full }
         if !state.with_mutex({ mut s => s.enter(db) }) { fail .Sealed }
     }
 
@@ -644,17 +717,41 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
     }
 
     fn write(database: str, measurement: str, move batch: Batch) fails { WriteError } {
-        if batch.rows() == 0 { return }
-        check_batch(database, measurement, batch)?
-        if state.with_mutex({ mut s => s.refusal(database) }) is .Some(err) { fail err.clone() }
-        // After every check, because what the log has can come back.
-        let runs: Vec<Run> = if o.log { append_rows(state, PART_BYTES, database, measurement, batch)? } else { [Run { token: .None, rows: batch.rows(), exact: true }] }
-        let tokens = tokens_of(runs)
-        if buffer_rows(state, l, wake, database, measurement, move batch, move runs) is .Some(err) {
-            retract(state, database, measurement, tokens)
-            fail err.clone()
-        }
+        write_rows(state, l, o, wake, database, measurement, move batch, .None)?
     }
+
+    fn open_import(database: str, allowance: u64) -> Import fails { WriteError } {
+        let db = fold_name(database)
+        if state.with_mutex({ mut s => s.phase != .Open }) { fail .Closing }
+        if is_full(state, import_ceiling(o.max_bytes), false) { fail .Full }
+        let id: Option<u64> = state.with_mutex { mut s => if s.enter(db) { .Some(s.start_import(allowance)) } else { .None } }
+        let .Some(id) = id else { fail .Sealed }
+        // Its share raises the limit of those that wait.
+        announce(state.with_mutex { mut s => s.next_change() })
+        Import { id, database: database.clone() }
+    }
+
+    fn write_import(i: Import, measurement: str, move batch: Batch) fails { WriteError } {
+        write_rows(state, l, o, wake, i.database, measurement, move batch, .Some(i.id))?
+    }
+
+    fn pace(i: Import, budget_ns: u64) fails { FlushError } {
+        let why = hold_back(state, l, wake, i.id, i.database, import_ceiling(o.max_bytes), std.u64.saturating_add(std.sync.wait_clock_ns(), budget_ns))
+        if !why.is_empty() { fail FlushError { message: move why } }
+    }
+
+    fn finish_import(move i: Import, budget_ns: u64) fails { FlushError } {
+        let Import { id, database } = move i
+        let why = end_import(state, l, wake, id, database, std.u64.saturating_add(std.sync.wait_clock_ns(), budget_ns))
+        let db = fold_name(database)
+        announce(state.with_mutex { mut s =>
+            if s.imports.remove(id).is_some() { let _ = s.leave(db) }
+            s.next_change()
+        })
+        if !why.is_empty() { fail FlushError { message: move why } }
+    }
+
+    fn buffered_bytes() -> u64 { state.with_mutex { mut s => s.stats.held_bytes } }
 
     fn write_replayed(database: str, measurement: str, move batch: Batch, move token: wal.Token) -> Replayed {
         let rows = batch.rows()
@@ -665,7 +762,7 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         if !state.with_mutex({ mut s => s.enter(db) }) { return .Later { why: SEALED.clone() } }
         let r: Replayed = match move (try check_batch(database, measurement, batch)) {
             .Err(err) => .Refused { why: err.text() },
-            .Ok(_) => if buffer_rows(state, l, wake, database, measurement, move batch, [Run { token: .Some(move token), rows, exact }]) is .Some(err) { .Later { why: err.text() } } else { .Buffered },
+            .Ok(_) => if buffer_rows(state, l, wake, database, measurement, move batch, [Run { token: .Some(move token), rows, exact }], .None) is .Some(err) { .Later { why: err.text() } } else { .Buffered },
         }
         let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = state.with_mutex { mut s =>
             if s.leave(db) { .Some(s.next_change()) } else { .None }
@@ -745,8 +842,28 @@ pub fn WriteError.text(e: WriteError) -> str {
         .Closing => CLOSING.clone(),
         .Churn => CHURN.clone(),
         .Sealed => SEALED.clone(),
+        .Full => FULL.clone(),
         .NotLogged { message } | .Content { message } => message.clone(),
     }
+}
+
+priv fn write_rows(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, wake: std.sync.Channel<()>, database: str, measurement: str, move batch: Batch, import: Option<u64>)
+    needs { FlushStore, Schemas, wal.Wal, std.sys.Clock, std.tasks.Tasks, std.Log } fails { WriteError } {
+    if batch.rows() == 0 { return }
+    check_batch(database, measurement, batch)?
+    if state.with_mutex({ mut s => s.refusal(database) }) is .Some(err) { fail err.clone() }
+    // After every check, because what the log has can come back.
+    let runs: Vec<Run> = if o.log { append_rows(state, PART_BYTES, database, measurement, batch)? } else { [Run { token: .None, rows: batch.rows(), exact: true }] }
+    let tokens = tokens_of(runs)
+    if buffer_rows(state, l, wake, database, measurement, move batch, move runs, import) is .Some(err) {
+        retract(state, database, measurement, tokens)
+        fail err.clone()
+    }
+}
+
+/// Seconds for the `Retry-After` header of a 503; 0 is none.
+pub fn WriteError.retry_after(e: WriteError) -> u64 {
+    match e { .Full | .NotLogged { .. } => 5, .Sealed => 1, _ => 0 }
 }
 
 /// Why [[Buffer.write]] would refuse the content of a batch. Ask for all batches of a request before
@@ -764,16 +881,17 @@ priv fn check_batch(database: str, measurement: str, batch: Batch) needs { Flush
 }
 
 /// Puts the rows into a buffer. The error when that does not work: then none are.
-priv fn buffer_rows(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, wake: std.sync.Channel<()>, database: str, measurement: str, move batch: Batch, move runs: Vec<Run>) -> Option<WriteError>
+priv fn buffer_rows(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, wake: std.sync.Channel<()>, database: str, measurement: str, move batch: Batch, move runs: Vec<Run>, import: Option<u64>) -> Option<WriteError>
     needs { std.sys.Clock } {
     let signature = batch.signature()
+    let bytes = batch.bytes()
     let key = "$database/$measurement"
     // Short: a request that waits here holds up the end of a stopping server.
     let deadline = std.sync.wait_clock_ns() + std.num.min(l.file_ns.to_u64(), 5_000_000_000)
     let hold: Option<Batch> = .Some(move batch)
     loop {
         let now = std.sys.Clock.now()
-        let step = state.with_mutex { mut s => s.accept(l, key, signature, mut hold, mut runs, now) }
+        let step = state.with_mutex { mut s => s.accept(l, key, signature, bytes, mut hold, mut runs, import, now) }
         match move step {
             .Taken { wakes } => {
                 if wakes { let _ = wake.try_send(()) }
@@ -909,7 +1027,7 @@ priv fn State.refusal(s: State, database: str) -> Option<WriteError> {
 /// Puts the batch into its buffer. A buffer with other columns goes to the queue first, in the
 /// same step, so no other writer can get in between. It may go beyond the queue's limit once for
 /// each key: only writes that keep changing the columns of one measurement ever wait.
-priv fn State.accept(mut s: State, l: Limits, key: str, signature: str, mut hold: Option<Batch>, mut runs: Vec<Run>, now: u64) -> Accepted {
+priv fn State.accept(mut s: State, l: Limits, key: str, signature: str, bytes: u64, mut hold: Option<Batch>, mut runs: Vec<Run>, import: Option<u64>, now: u64) -> Accepted {
     match s.refusal(names_of(key).0) { .None => {}, .Some(.Sealed) => return .Sealed, .Some(_) => return .Closing }
     let wakes = false
     let other = if s.buffers.get_view_str(key) is .Some(b) { b.signature != signature } else { false }
@@ -924,22 +1042,34 @@ priv fn State.accept(mut s: State, l: Limits, key: str, signature: str, mut hold
     let rows = batch.rows()
     if !s.buffers.contains_str(key) {
         s.next_id += 1
-        s.buffers.insert(key.clone(), Buf { id: s.next_id, batches: [], runs: [], rows: 0, signature: signature.clone(), since: now })
+        s.buffers.insert(key.clone(), Buf { id: s.next_id, batches: [], runs: [], rows: 0, bytes: 0, owners: [], signature: signature.clone(), since: now })
         if !s.aging.contains_str(key) {
             // Later buffers have later deadlines, so one worker that watches the first is enough.
             if s.due.is_empty() { wakes = true }
             s.due.insert(s.next_id, key.clone())
         }
     }
-    let at = s.buffers.ensure_str(key, Buf { id: 0, batches: [], runs: [], rows: 0, signature: "", since: now })
+    let at = s.buffers.ensure_str(key, Buf { id: 0, batches: [], runs: [], rows: 0, bytes: 0, owners: [], signature: "", since: now })
     let bufs = s.buffers.values_view_mut()
     bufs[at].batches.push(move batch)
-    for r in move std.mem.take(mut runs) { add_run(mut bufs[at].runs, move r) }
+    let unlogged: u64 = 0
+    for r in move std.mem.take(mut runs) {
+        if r.token.is_none() { unlogged += r.rows }
+        add_run(mut bufs[at].runs, move r)
+    }
+    if import is .Some(id) && unlogged > 0 {
+        add_owner(mut bufs[at].owners, id, unlogged)
+    }
     bufs[at].rows += rows
+    bufs[at].bytes += bytes
+    s.stats.held_bytes += bytes
     s.stats.buffered_rows += rows
     s.stats.taken_rows += rows
-    if bufs[at].rows >= l.max_rows {
-        let id = bufs[at].id
+    let full = bufs[at].rows >= l.max_rows
+    let buf_id = bufs[at].id
+    if import is .Some(id) { s.note_import(id, key, unlogged) }
+    if full {
+        let id = buf_id
         if s.queue.len() < l.queue {
             s.detach_to_queue(key)
             wakes = true
@@ -951,16 +1081,38 @@ priv fn State.accept(mut s: State, l: Limits, key: str, signature: str, mut hold
     .Taken { wakes }
 }
 
-/// Puts the matching buffers in the queue, beyond its limit if need be, and starts waiting for
-/// them and for every matching task that is already pending.
-priv fn State.start_waiter(mut s: State, which: FlushScope) -> (u64, u64) {
+fn add_owner(mut owners: Vec<(u64, u64)>, id: u64, rows: u64) {
+    for i in 0..owners.len() {
+        if owners[i].0 == id { owners[i] = (id, owners[i].1 + rows); return }
+    }
+    owners.push((id, rows))
+}
+
+priv fn State.note_import(mut s: State, id: u64, key: str, unlogged: u64) {
+    let .Some(at) = s.imports.index_of_opt(id) else { return }
+    let name = names_of(key).1.clone()
+    s.imports.with_value_mut(at, { mut i =>
+        i.unlogged += unlogged
+        if !i.measurements.contains(name) { i.measurements.insert(name.clone(), true) }
+    })
+}
+
+/// Puts the matching buffers in the queue, beyond its limit if need be. How many.
+priv fn State.push_out(mut s: State, which: FlushScope) -> u64 {
     let tasks: u64 = 0
     for k in s.buffers.keys() {
         if which.has(k) { s.detach_to_queue(k); tasks += 1 }
     }
+    tasks
+}
+
+/// Puts the matching buffers in the queue and starts waiting for
+/// them and for every matching task that is already pending.
+priv fn State.start_waiter(mut s: State, which: FlushScope) -> (u64, u64) {
+    let tasks = s.push_out(which)
     let left: Map<u64, bool> = Map.new()
     for id in s.pending.keys() {
-        if s.pending.get_view(id) is .Some(k) && which.has(k) { left.insert(id, true) }
+        if s.pending.get_view(id) is .Some(p) && which.has(p.key) { left.insert(id, true) }
     }
     s.next_id += 1
     s.waiters.insert(s.next_id, Waiter { left: move left, failed: 0, error: "" })
@@ -1003,6 +1155,107 @@ priv fn State.end_close(mut s: State) -> Vec<Task> {
         left.push(move t)
     }
     left
+}
+
+/// How often refused requests are reported.
+const FULL_LOG_NS: u64 = 30_000_000_000
+
+/// Whether so much is held that a request has to be refused. `limit` 0 is none. An import is refused
+/// earlier than others, and its caller reports that.
+priv fn is_full(state: std.sync.Shared<std.sync.Mutex<State>>, limit: u64, report: bool) -> bool needs { std.sys.Clock, std.Log } {
+    if limit == 0 { return false }
+    let now = std.sys.Clock.now()
+    let (full, held, tell) = state.with_mutex { mut s =>
+        let held = s.stats.held_bytes
+        if held < limit { (false, held, false) } else {
+            s.stats.refused_full += 1
+            let quiet = !report || s.full_told is .Some(at) && now - std.num.min(now, at) < FULL_LOG_NS
+            if !quiet { s.full_told = .Some(now) }
+            (true, held, !quiet)
+        }
+    }
+    if tell { std.Log.warn("Writes are refused: rows waiting to be flushed reached ingest.max_buffered_bytes", [.Uint("buffered_bytes", held)]) }
+    full
+}
+
+priv fn State.start_import(mut s: State, allowance: u64) -> u64 {
+    s.next_id += 1
+    s.imports.insert(s.next_id, Importing { base: s.stats.held_bytes, allowance, measurements: std.BTreeMap.new(), unlogged: 0, at_risk: 0 })
+    s.next_id
+}
+
+/// What an import has to know: why it must end, or "", and whether it may go on.
+priv fn State.import_step(s: State, id: u64, ceiling: u64) -> (str, bool) {
+    let .Some(i) = s.imports.get_view(id) else { return ("", true) }
+    if i.at_risk > 0 { return (at_risk(i.at_risk), false) }
+    if s.phase != .Open { return (CLOSING.clone(), false) }
+    let all: Vec<(u64, u64)> = []
+    for (_, x) in s.imports.entries() { all.push((x.base, x.allowance)) }
+    ("", s.stats.held_bytes <= import_limit(all, ceiling))
+}
+
+fn at_risk(rows: u64) -> str { "$rows of this import's rows had no WAL copy and were in a flush that failed" }
+
+/// The buffers that an import wrote to.
+priv fn State.own_buffers(s: State, id: u64, database: str) -> FlushScope {
+    let names: Vec<str> = []
+    if s.imports.get_view(id) is .Some(i) { names = i.measurements.keys_cloned() }
+    .Measurements(database.clone(), move names)
+}
+
+/// How often an import that waits hands over its measurements again: others write to them too.
+const PUSH_AGAIN_NS: u64 = 1_000_000_000
+
+/// Waits until the import may write again. Why it must end, or "".
+priv fn hold_back(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, wake: std.sync.Channel<()>, id: u64, database: str, ceiling: u64, end: u64) -> str {
+    // Rows below the size of a full buffer would otherwise wait for their age.
+    let which: Option<FlushScope> = .Some(.Database(database.clone()))
+    let again: u64 = 0
+    loop {
+        let tasks: u64 = 0
+        let (why, flag): (str, Option<std.sync.Shared<std.sync.WaitFlag>>) = state.with_mutex { mut s =>
+            let (why, go) = s.import_step(id, ceiling)
+            if go || !why.is_empty() { (why, .None) } else {
+                if std.mem.take(mut which) is .Some(w) { tasks = s.push_out(w) }
+                (why, .Some(s.changed.share()))
+            }
+        }
+        let .Some(flag) = move flag else { return why }
+        for _ in 0..std.num.min(tasks, l.workers) { let _ = wake.try_send(()) }
+        let now = std.sync.wait_clock_ns()
+        if again <= now { again = now + PUSH_AGAIN_NS }
+        let until = std.num.min(end, again)
+        if wait_flag(move flag, until) { continue }
+        now = std.sync.wait_clock_ns()
+        if now < until { return "the request ended" }
+        if now >= end { return "buffered rows stayed above the limit for the whole wait: flushes are not keeping up" }
+        which = .Some(state.with_mutex { mut s => s.own_buffers(id, database) })
+    }
+}
+
+/// Hands over what the import wrote, and waits for the rows that the log does not have. Why they are
+/// not all stored, or "".
+priv fn end_import(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, wake: std.sync.Channel<()>, id: u64, database: str, end: u64) -> str {
+    let tasks = state.with_mutex { mut s =>
+        // Other imports may use its allowance from now on.
+        if s.imports.index_of_opt(id) is .Some(at) {
+            let all = s.imports.values_view_mut()
+            all[at].allowance = 0
+        }
+        s.push_out(s.own_buffers(id, database))
+    }
+    for _ in 0..std.num.min(tasks, l.workers) { let _ = wake.try_send(()) }
+    loop {
+        let (left, risk, flag) = state.with_mutex { mut s =>
+            let (left, risk): (u64, u64) = if s.imports.get_view(id) is .Some(i) { (i.unlogged, i.at_risk) } else { (0, 0) }
+            (left, risk, s.changed.share())
+        }
+        if left == 0 || risk > 0 {
+            std.sync.Shared.release(move flag)
+            return if risk > 0 { at_risk(risk) } else { "" }
+        }
+        if !wait_flag(move flag, end) { return "flushes of $left rows without a WAL copy are still running, so whether they are stored is not known" }
+    }
 }
 
 /// False when the time is over, or the caller's scope is cancelled, before the next change.
