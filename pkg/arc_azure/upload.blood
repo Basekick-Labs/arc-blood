@@ -1,0 +1,251 @@
+/// Uploads in blocks, which appear only with their last request, and the end of all that began earlier.
+///
+/// Azure has no id for an upload and no request that ends one. Whoever commits a list of open blocks makes the object,
+/// and then the store drops all other open blocks of that key. Three rules follow:
+/// - Every try of a block has a new id, and a commit names only blocks that the store has acknowledged, as
+///   `Uncommitted`. So a commit can work only once, and only while its blocks are open.
+/// - A commit always has a condition: that there is no object, or that it is the version from the beginning.
+/// - To end earlier uploads, one has to commit something. See [[settle]].
+namespace arc_azure
+
+/// An upload that has begun. It ends with [[Upload.complete]] or [[Upload.abort]]. Dropped without either, its blocks stay
+/// open for a week, but no object appears.
+@derive(Eq, Show)
+pub struct Upload {
+    pub key: str
+    content_type: str
+    /// Is in the object's metadata, so that it can be told from any other object at the same key.
+    mark: str
+    /// The version that this replaces, or "" when there is none.
+    over: str
+    ids: Vec<str> = []
+}
+
+pub const MAX_BLOCKS: u64 = 50_000
+
+/// For a block, which can be large.
+priv const BLOCK: http.ClientTimeout = store_http.TIMEOUT
+
+/// `mark` must be 32 random characters of a hexadecimal number. This looks at the store and changes nothing.
+pub fn begin(a: Access, key: str, content_type: str, mark: str) -> Upload needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
+    // The ids of the blocks are made of it. All of an object must have the same length.
+    if mark.len() != 32 { fail store_http.Failure { what: .BadAnswer, message: "an upload needs a mark of 32 characters" } }
+    let over = match see(a, key)? { .Some(s) => s.head.etag.clone(), .None => "" }
+    Upload { key: key.clone(), content_type: content_type.clone(), mark: mark.clone(), over }
+}
+
+/// Without the last request, nothing that was sent for an upload can be seen.
+priv fn harmless(f: store_http.Failure) -> store_http.Failure {
+    let sure = f.clone()
+    sure.unsure = false
+    sure
+}
+
+/// In base64, as Azure wants it. Different for each block and each try.
+priv fn block_id(mark: str, block: u64, failed: u64) -> str { std.enc.base64_str(std.bytes.of_str("$mark${10_000_000 + block * 10 + failed}"), .Standard) }
+
+/// Sends the next block.
+pub fn Upload.push(mut u: Upload, a: Access, body: [u8]) needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
+    if u.ids.len() == MAX_BLOCKS { fail store_http.Failure { what: .BadAnswer, message: "the object has more than $MAX_BLOCKS blocks" } }
+    let (path, mark, n) = (object_path(a, u.key)?, u.mark.clone(), u.ids.len())
+    let r = store_http.send(way(a), { at, failed =>
+        request(a, Call { method: "PUT", path: path.clone(), query: [("comp", "block"), ("blockid", block_id(mark, n, failed))], length: body.len() }, body, at)
+    }, store_http.MAX_ANSWER, BLOCK) catch { f => fail harmless(f) }
+    if r.status != 201 || !from_azure(r.headers) { fail strange(r.status, r.headers, false) }
+    u.ids.push(block_id(mark, n, r.failed))
+}
+
+/// Whether no block was sent yet. An upload needs at least one, also for an empty object.
+pub fn Upload.is_empty(u: Upload) -> bool { u.ids.is_empty() }
+
+/// Makes the object appear. When the store gives no clear answer, this upload is ended as in [[settle]] and the object is
+/// looked up. Success means that it is stored, or was: someone may have replaced or deleted it since.
+///
+/// Fails with the code [[CHANGED]] when somebody else wrote or deleted the object since [[begin]].
+///
+/// `alone` says that nobody else writes or deletes this key until this returns. Then an object that is not
+/// there was never there, and the failure is not `unsure`. Otherwise it could have been stored, read by
+/// someone and deleted. After a failure with `unsure`, ask [[settle]] before looking again.
+pub fn Upload.complete(u: Upload, a: Access, alone: bool) needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { store_http.Failure } {
+    if u.ids.is_empty() { fail store_http.Failure { what: .BadAnswer, message: "an upload needs a block" } }
+    let headers: Vec<(str, str)> = [("x-ms-blob-content-type", u.content_type.clone()), ("x-ms-meta-$UPLOAD_MARK", u.mark.clone()), condition(u.over)]
+    let why = match move (try commit(a, u.key, "Uncommitted", u.ids, headers)) { .Ok(_) => return, .Err(f) => f }
+    let late = is_changed(why)
+    // An earlier try can have done it, and then this one is refused.
+    if !why.unsure && !late { fail why }
+    if why.unsure {
+        // From here on the commit cannot happen any more.
+        if (try settle(a, u.key)) is .Err { fail why }
+    }
+    match move (try see(a, u.key)) {
+        .Ok(.Some(s)) => if s.head.mark == u.mark && !s.void { return }
+        .Ok(.None) => {}
+        .Err(_) => {
+            why.unsure = true
+            fail why
+        }
+    }
+    if why.unsure { why.unsure = !alone }
+    if late { why.code = CHANGED.clone() }
+    fail why
+}
+
+/// Somebody else was faster.
+pub const CHANGED: str = "ObjectChanged"
+
+/// Whether the store refused because of the condition, or because the blocks are gone.
+priv fn is_changed(f: store_http.Failure) -> bool { f.what == .Refused && (f.code == "BlobAlreadyExists" || f.code == "ConditionNotMet" || f.code == MISSING || f.code == "InvalidBlockList") }
+
+priv fn condition(etag: str) -> (str, str) { if etag.is_empty() { ("if-none-match", "*") } else { ("if-match", etag.clone()) } }
+
+/// Returns the new version.
+priv fn commit(a: Access, key: str, kind: str, ids: [str], headers: Vec<(str, str)>) -> str needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
+    let text = "<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList>"
+    for id in ids { text.push("<$kind>$id</$kind>") }
+    text.push("</BlockList>")
+    let all: Vec<(str, str)> = [("content-type", "application/xml")]
+    for (k, v) in headers { all.push((k.clone(), v.clone())) }
+    let r = send(a, 201, Call { method: "PUT", path: object_path(a, key)?, query: [("comp", "blocklist")], headers: all }, std.bytes.of_str(text), store_http.MAX_ANSWER, COMMIT)?
+    version_of(r) catch { f => {
+        f.unsure = true
+        fail f
+    } }
+}
+
+/// For a list of many blocks.
+priv const COMMIT: http.ClientTimeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 60_000, total_ms: 60_000, idle_ms: 15_000 }
+
+/// Ends the upload, and with it all others to the key, as [[settle]] does.
+pub fn Upload.abort(u: Upload, a: Access) needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { store_http.Failure } {
+    if !u.ids.is_empty() { settle(a, u.key)? }
+}
+
+/// Ends every upload to `key` that began earlier, so that none of them can appear any more, and what [[head]] says next is
+/// final. The caller must know that nobody is uploading to the key now. An object that is there stays as it is, with
+/// a new version and without its tags. Says nothing about [[put_if]].
+///
+/// Without an object, one with [[VOID_MARK]] is made for a moment. DuckDB lists the container itself and finds it, so
+/// at a key that ends in `.parquet` it is a file without rows. This is done also when the store lists no open block:
+/// after a delete the emulator lists none and still takes a commit of them.
+///
+/// A block that arrives a second time, long after it was acknowledged, can defeat this.
+pub fn settle(a: Access, key: str) needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { store_http.Failure } {
+    let _ = object_path(a, key)?
+    for _ in 0u64..MAX_ROUNDS {
+        if settle_once(a, key)? { return }
+    }
+    fail store_http.Failure { what: .BadAnswer, message: "somebody else goes on writing to the key" }
+}
+
+priv const MAX_ROUNDS: u64 = 10
+
+/// A Parquet file without rows. Its only column is `time`, in microseconds of UTC, as in the files of ingest.
+const NO_ROWS: str = "UEFSMRUCGSw1ABgNZHVja2RiX3NjaGVtYRUCABUEJQIYBHRpbWUlFEyMERwsAAAAAAAWABkMKChEdWNrREIgdmVyc2lvbiB2MS41LjYgKGJ1aWxkIDA2OWNjOWY5YjUpGRwcAAAAYgAAAFBBUjE="
+
+/// One attempt. False when something else changed the key meanwhile.
+priv fn settle_once(a: Access, key: str) -> bool needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { store_http.Failure } {
+    let seen = see(a, key)?
+    let blocks = blocks_of(a, key)?
+    if seen is .Some(s) && !s.void { return keep(a, key, s, blocks)? }
+    let etag = match seen { .Some(s) => s.head.etag.clone(), .None => "" }
+    let content = if key.ends_with(".parquet") { std.enc.base64_decode_vec(std.bytes.of_str(NO_ROWS), .Standard) catch { _ => std.bytes.of_str("-") } } else { std.bytes.of_str("-") }
+    let .Some(id) = stage(a, key, content, blocks)? else { return false }
+    let headers: Vec<(str, str)> = [("x-ms-meta-$VOID_MARK", "1"), condition(etag)]
+    let made = match move (try commit(a, key, "Uncommitted", [id], headers)) {
+        .Ok(v) => v
+        .Err(f) => {
+            // Also when an earlier try made it: the next round finds that.
+            if is_changed(f) { return false }
+            fail f
+        }
+    }
+    // From here on no earlier upload can appear. Without its object, nothing says so any more, and nothing has to.
+    match move (try send(a, 202, Call { method: "DELETE", path: object_path(a, key)?, headers: [condition(made)] })) {
+        .Ok(_) => true
+        .Err(f) => if is_missing(f) { true } else if is_changed(f) { false } else { fail f }
+    }
+}
+
+/// The list of an object is committed again, or is made from its content when it has none.
+priv fn keep(a: Access, key: str, s: Seen, blocks: Blocks) -> bool needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { store_http.Failure } {
+    if s.headers.get("x-ms-blob-type") != .Some("BlockBlob") { fail store_http.Failure { what: .BadAnswer, message: "the object is no block blob" } }
+    let ids = blocks.committed.clone()
+    let kind = if ids.is_empty() { "Uncommitted" } else { "Committed" }
+    let at: u64 = 0
+    while ids.len() < 1 || blocks.committed.is_empty() && at < s.head.size {
+        let data: Vec<u8> = []
+        if s.head.size > 0 {
+            match move (try get_piece(a, key, at, COPY, s.head.etag)) {
+                .Ok(p) => data = p.data.clone()
+                .Err(f) => {
+                    if is_changed(f) { return false }
+                    fail f
+                }
+            }
+        }
+        at += data.len()
+        let .Some(id) = stage(a, key, data, blocks)? else { return false }
+        ids.push(id)
+    }
+    match move (try commit(a, key, kind, ids, properties(s)?)) {
+        .Ok(_) => true
+        .Err(f) => if is_changed(f) { false } else { fail f }
+    }
+}
+
+/// How much of an object is copied at a time.
+priv const COPY: u64 = 8_388_608
+
+/// What a commit would otherwise reset. It does not name the tags, which need a right of their own.
+priv fn properties(s: Seen) -> Vec<(str, str)> fails { store_http.Failure } {
+    let out: Vec<(str, str)> = [condition(s.head.etag)]
+    for (from, to) in [
+        ("content-type", "x-ms-blob-content-type"), ("content-encoding", "x-ms-blob-content-encoding"), ("content-language", "x-ms-blob-content-language"),
+        ("content-disposition", "x-ms-blob-content-disposition"), ("cache-control", "x-ms-blob-cache-control"), ("content-md5", "x-ms-blob-content-md5"),
+    ] {
+        if s.headers.get(from) is .Some(v) && !v.is_empty() { out.push((to.clone(), v)) }
+    }
+    // A tier that nobody chose is not chosen here either.
+    if s.headers.get("x-ms-access-tier") is .Some(v) && s.headers.get("x-ms-access-tier-inferred") != .Some("true") { out.push(("x-ms-access-tier", v)) }
+    for h in s.headers.entries() {
+        let name = h.name.lower()
+        if name.starts_with("x-ms-meta-") { out.push((name, s.headers.get(h.name) ?? "")) }
+    }
+    out
+}
+
+/// Sends a block that is not part of an upload. `None` when its id does not fit to the open ones, because one with ids of
+/// another length has come meanwhile.
+priv fn stage(a: Access, key: str, body: [u8], blocks: Blocks) -> Option<str> needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { store_http.Failure } {
+    // The length before it is encoded.
+    let n = match blocks.any() { .Some(id) => (std.enc.base64_decode_vec(std.bytes.of_str(id), .Standard) catch { _ => [] }).len(), .None => ID_LEN }
+    if n == 0 { n = ID_LEN }
+    let bytes = std.sys.Random.bytes(n) catch { _ => fail store_http.Failure { what: .BadAnswer, message: "no random bytes" } }
+    let id = std.enc.base64_str(bytes, .Standard)
+    let call = Call { method: "PUT", path: object_path(a, key)?, query: [("comp", "block"), ("blockid", id.clone())] }
+    match move (try send(a, 201, call, body, store_http.MAX_ANSWER, BLOCK)) {
+        .Ok(_) => .Some(id)
+        .Err(f) => if f.code == "InvalidBlobOrBlock" { .None } else { fail harmless(f) }
+    }
+}
+
+/// Of the ids that [[block_id]] makes.
+priv const ID_LEN: u64 = 40
+
+/// The ids of the blocks of a key.
+struct Blocks { committed: Vec<str> = [], open: Vec<str> = [] }
+
+/// One whose length a new block needs.
+priv fn Blocks.any(b: Blocks) -> Option<str> { if !b.open.is_empty() { .Some(b.open[0].clone()) } else if !b.committed.is_empty() { .Some(b.committed[0].clone()) } else { .None } }
+
+priv fn blocks_of(a: Access, key: str) -> Blocks needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
+    let call = Call { method: "GET", path: object_path(a, key)?, query: [("comp", "blocklist"), ("blocklisttype", "all")] }
+    let r = match move (try send(a, 200, call, [], MAX_LISTING)) {
+        .Ok(r) => r
+        .Err(f) => {
+            if is_missing(f) { return Blocks {} }
+            fail f
+        }
+    }
+    read_blocks(r.body) catch { e => fail store_http.Failure { what: .BadAnswer, status: r.status, message: store_http.hide(e.why, way(a).secrets) } }
+}
