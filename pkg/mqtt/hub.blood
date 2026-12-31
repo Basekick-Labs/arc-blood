@@ -11,14 +11,17 @@ pub struct Plan {
     pub max_pause_s: u64 = 60
     /// Whether the first connection is tried again when it fails, as at the start of Arc.
     pub insist: bool = false
+    /// Without `insist`: how long the first connection may take, with the lookup of the name and the
+    /// broker's answer for every topic.
+    pub first_s: u64 = 30
+    /// Which start this is: [[Hub.start]] counts them.
+    run: u64 = 0
 }
 
-pub enum Order {
+enum Order {
     /// Takes the place of a running subscription with the same id.
     Start { plan: Plan }
-    /// Unsubscribes, so that the broker keeps nothing for it.
     Stop { id: str }
-    /// Ends the driver. The brokers keep the subscriptions.
     Quit
 }
 
@@ -30,13 +33,18 @@ pub enum Phase {
     /// Lost, or never reached, and tried again.
     Trying
     Stopping
-    /// It ended with an error, or because it was stopped.
+    /// With an error, or because it was stopped.
     Ended
 }
 
+pub fn Phase.is_running(p: Phase) -> bool { p != .Ended }
+
 @derive(Eq, Show)
 pub struct Status {
+    pub run: u64
     pub phase: Phase
+    /// It was connected at least once since this start.
+    pub was_up: bool = false
     /// Why it is not connected.
     pub error: str = ""
     /// Why a message cannot be stored for now.
@@ -52,16 +60,25 @@ pub struct Status {
     pub connected_since_ms: i64 = 0
 }
 
+priv struct Board {
+    subs: Map<str, Status>
+    runs: u64
+    /// No driver takes orders any more.
+    closed: bool
+}
+
+/// The order of the orders is the one in which the board changed, so the driver and the board never
+/// disagree about which start a stop was for.
 pub struct Hub {
     priv orders: std.sync.Channel<Order>
-    priv board: std.sync.Mutex<Map<str, Status>>
+    priv board: std.sync.Mutex<Board>
     /// Set while [[drive]] runs.
     priv waker: std.sync.Mutex<Option<std.sys.Waker>>
 }
 
 priv const WAKE: u64 = 0
 
-pub fn Hub.new() -> Hub { Hub { orders: std.sync.Channel.new(0), board: std.sync.Mutex.new(Map.new()), waker: std.sync.Mutex.new(.None) } }
+pub fn Hub.new() -> Hub { Hub { orders: std.sync.Channel.new(0), board: std.sync.Mutex.new(Board { subs: Map.new(), runs: 0, closed: false }), waker: std.sync.Mutex.new(.None) } }
 
 pub fn Hub.close(move h: Hub) {
     let Hub { orders, board, waker } = move h
@@ -76,35 +93,85 @@ fn Hub.attach(h: Hub, move waker: std.sys.Waker) {
     if move old is .Some(o) { o.release() }
 }
 
-/// Never waits. What it did shows in [[Hub.status]].
-pub fn Hub.tell(h: Hub, move o: Order) {
-    match o {
-        // At once, so that whoever asks next does not see how it ended before.
-        .Start { plan } => std.sync.Mutex.with(h.board, |mut b: Map<str, Status>| {
-            let s = b.remove(plan.id) ?? Status { phase: .Starting }
-            s.phase = .Starting
-            s.error = ""
-            b.insert(plan.id.clone(), move s)
-        })
-        .Stop { .. } | .Quit => {}
-    }
-    let _ = h.orders.try_send(move o)
-    std.sync.Mutex.with(h.waker, |mut w: Option<std.sys.Waker>| { if w is .Some(x) { x.wake() } })
+priv fn Hub.send(h: Hub, move o: Order) { let _ = h.orders.try_send(move o) }
+
+priv fn Hub.wake(h: Hub) { std.sync.Mutex.with(h.waker, |mut w: Option<std.sys.Waker>| { if w is .Some(x) { x.wake() } }) }
+
+/// Starts a subscription, in the place of a running one with the same id. It never waits: how it goes
+/// shows in [[Hub.status]] with the number that this returns. `.None`: the driver has ended.
+pub fn Hub.start(h: Hub, move plan: Plan) -> Option<u64> {
+    let run = std.sync.Mutex.with(h.board, |mut b: Board| -> Option<u64> {
+        if b.closed { return .None }
+        b.runs += 1
+        plan.run = b.runs
+        b.subs.insert(plan.id.clone(), Status { run: b.runs, phase: .Starting })
+        h.send(.Start { plan: move plan })
+        .Some(b.runs)
+    })
+    h.wake()
+    run
 }
 
-/// `.None`: it was not started since Arc runs.
-pub fn Hub.status(h: Hub, id: str) -> Option<Status> { std.sync.Mutex.with(h.board, |mut b: Map<str, Status>| -> Option<Status> {
-    try { .Some(b.get(id)?.clone()) } catch { std.NotFound {} => .None }
+/// Ends a subscription and tells the broker, so that it keeps nothing for it. It has ended when
+/// [[Hub.status]] says so. False when it was not running.
+pub fn Hub.stop(h: Hub, id: str) -> bool {
+    let done = std.sync.Mutex.with(h.board, |mut b: Board| -> bool {
+        let .Some(s) = b.subs.remove(id) else { return false }
+        let runs = s.phase.is_running()
+        if runs {
+            s.phase = .Stopping
+            h.send(.Stop { id: id.clone() })
+        }
+        b.subs.insert(id.clone(), move s)
+        runs
+    })
+    h.wake()
+    done
+}
+
+/// Ends the driver. The brokers keep the subscriptions.
+pub fn Hub.quit(h: Hub) {
+    std.sync.Mutex.with(h.board, |mut b: Board| {
+        b.closed = true
+        h.send(.Quit)
+    })
+    h.wake()
+}
+
+/// The driver has ended, and with it whatever still ran.
+fn Hub.ended(h: Hub) {
+    std.sync.Mutex.with(h.board, |mut b: Board| {
+        b.closed = true
+        let ids = [k.clone() for (k, _) in b.subs.entries()]
+        for id in ids {
+            let .Some(s) = b.subs.remove(id) else { continue }
+            if s.phase.is_running() {
+                s.phase = .Ended
+                s.waiting = ""
+                s.connected_since_ms = 0
+            }
+            b.subs.insert(id.clone(), move s)
+        }
+    })
+}
+
+/// `.None`: it was not started since Arc runs, or it was forgotten.
+pub fn Hub.status(h: Hub, id: str) -> Option<Status> { std.sync.Mutex.with(h.board, |mut b: Board| -> Option<Status> {
+    try { .Some(b.subs.get(id)?.clone()) } catch { std.NotFound {} => .None }
 }) }
 
-/// A deleted subscription.
-pub fn Hub.forget(h: Hub, id: str) { std.sync.Mutex.with(h.board, |mut b: Map<str, Status>| { let _ = b.remove(id) }) }
+/// Of a subscription that is deleted, or that failed before it could be started.
+pub fn Hub.forget(h: Hub, id: str) { std.sync.Mutex.with(h.board, |mut b: Board| { let _ = b.subs.remove(id) }) }
 
-/// Changes nothing for a subscription that was deleted.
-fn Hub.change(h: Hub, id: str, edit: |mut Status| -> ()) {
-    std.sync.Mutex.with(h.board, |mut b: Map<str, Status>| {
-        let .Some(s) = b.remove(id) else { return }
-        edit(mut s)
-        b.insert(id.clone(), move s)
+/// Changes nothing for a subscription that was deleted, or started again since. One that stops can only end.
+fn Hub.change(h: Hub, id: str, run: u64, edit: |mut Status| -> ()) {
+    std.sync.Mutex.with(h.board, |mut b: Board| {
+        let .Some(s) = b.subs.remove(id) else { return }
+        if s.run == run {
+            let stops = s.phase == .Stopping
+            edit(mut s)
+            if stops && s.phase != .Ended { s.phase = .Stopping }
+        }
+        b.subs.insert(id.clone(), move s)
     })
 }

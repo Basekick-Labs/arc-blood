@@ -42,6 +42,8 @@ priv struct Held {
 priv linear struct Peer {
     uid: u64
     plan: Plan
+    /// When the first connection must be there.
+    first_by: u64
     next: Option<Plan>
     halt: Halt
     stage: Stage
@@ -118,13 +120,15 @@ priv const TURN_NS: u64 = 1_000_000_000
 priv const SECOND: u64 = 1_000_000_000
 priv const TARGET: str = "mqtt"
 
-/// Serves the orders in `hub` until [[Order.Quit]], and returns when every message in hand is stored or given
+/// Serves the orders in `hub` until [[Hub.quit]], and returns when every message in hand is stored or given
 /// back. It needs a thread for itself and for each helper: start it before anything keeps the threads busy.
 /// It fails when the system has no thread for a helper.
 pub fn drive(hub: Hub, limits: Limits)
     needs { Intake, std.Log, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
+    // Also when it fails: nothing may look as if it still ran.
+    defer hub.ended()
     let poll = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poll) ?? () }
     let waker = poll.waker(std.sys.Token { raw: WAKE })?
@@ -200,26 +204,23 @@ priv fn run(hub: Hub, mut poll: std.sys.Poller, jobs: std.sync.Channel<Job>, res
                     for i in 0..peers.len() {
                         if peers[i].plan.id == id {
                             if peers[i].halt == .No { peers[i].halt = .Leave }
-                            peers[i].next = .None
-                            hub.change(id, |mut s: Status| { s.phase = .Stopping })
+                            // The board waits for the end of the last start.
+                            if std.mem.take(mut peers[i].next) is .Some(n) { peers[i].plan.run = n.run }
                         }
                     }
                 }
                 .Start { plan } => {
-                    if quit { continue }
                     let there = false
                     for i in 0..peers.len() {
                         if peers[i].plan.id == plan.id {
                             there = true
                             if peers[i].halt == .No { peers[i].halt = .Leave }
                             peers[i].next = .Some(plan.clone())
-                            hub.change(plan.id, |mut s: Status| { s.phase = .Starting })
                         }
                     }
                     if !there {
                         books.uid += 1
-                        fresh(hub, plan.id)
-                        peers.push_linear(new_peer(books.uid, move plan))
+                        peers.push_linear(new_peer(books.uid, move plan, now))
                     }
                 }
             }
@@ -235,8 +236,7 @@ priv fn run(hub: Hub, mut poll: std.sys.Poller, jobs: std.sync.Channel<Job>, res
             let gone = if i < peers.len() { std.mem.replace(mut peers[i], move p) } else { move p }
             if gone.next is .Some(plan) {
                 books.uid += 1
-                fresh(hub, plan.id)
-                peers.push_linear(new_peer(books.uid, plan.clone()))
+                peers.push_linear(new_peer(books.uid, plan.clone(), now))
             }
             books.leave_lines(gone.uid)
             drop_peer(move gone)
@@ -244,11 +244,10 @@ priv fn run(hub: Hub, mut poll: std.sys.Poller, jobs: std.sync.Channel<Job>, res
     }
 }
 
-/// Every start counts from 0.
-priv fn fresh(hub: Hub, id: str) { hub.change(id, |mut s: Status| { s = Status { phase: .Starting } }) }
-
-priv fn new_peer(uid: u64, move plan: Plan) -> Peer {
+priv fn new_peer(uid: u64, move plan: Plan, now: u64) -> Peer {
+    let first_by = if plan.insist { std.u64.MAX } else { std.u64.saturating_add(now, std.u64.saturating_mul(plan.first_s, SECOND)) }
     Peer {
+        first_by
         uid, plan: move plan, next: .None, halt: .No, stage: .Unnamed, at: [], which: 0, client: .None, line: .None, dead: Vec.new_linear(), session: .None, memory: Memory.new(), old: false,
         held: .None, asks: 0, granted: 0, pause_s: 1, hold_ns: FIRST_HOLD_NS, was_up: false, up: false, up_ns: 0, owed: false, leaving: false, told: false,
         fd: -1, stale: false, watched: std.sys.Interest.empty(), readable: false, writable: false, more: false, noted: Map.new(), sweep_ns: 0,
@@ -278,8 +277,11 @@ priv fn Peer.wakes_at(p: Peer, now: u64) -> u64 {
         .Unnamed | .Naming => std.u64.MAX
     }
     if p.may_retry() && p.held is .Some(h) { at = std.num.min(at, h.next_ns) }
+    if p.is_first() { at = std.num.min(at, p.first_by) }
     at
 }
+
+priv fn Peer.is_first(p: Peer) -> bool { p.halt == .No && !p.was_up && !p.plan.insist }
 
 priv fn whose(o: Outcome) -> u64 { match o { .Tried { peer, .. } | .Found { peer, .. } | .NotFound { peer, .. } => peer } }
 
@@ -319,7 +321,7 @@ priv fn Peer.step(mut p: Peer, mut poll: std.sys.Poller, mut books: Books, jobs:
     if p.halt == .No {
         if p.stage is .Resting { until } && now >= until {
             p.stage = .Unnamed
-            hub.change(p.plan.id, |mut s: Status| { s.reconnects += 1 })
+            hub.change(p.plan.id, p.plan.run, |mut s: Status| { s.reconnects += 1 })
         }
         // An address needs no name server.
         let slot = !is_ip(p.plan.address.host)
@@ -335,10 +337,11 @@ priv fn Peer.step(mut p: Peer, mut poll: std.sys.Poller, mut books: Books, jobs:
     }
     if p.stage is .Dialing { by } { p.go_on(by, mut books, hub, now) }
     if p.stage == .Talking { p.talk(mut books, jobs, hub, limits, now) }
+    if p.is_first() && p.stage is .Unnamed | .Naming | .Dialing { .. } | .Talking && now >= p.first_by { p.lose("connection timeout after ${p.plan.first_s} seconds", mut books, hub, now) }
     p.retry(jobs, now)
     p.readable = false
     p.writable = false
-    if p.stage is .Resting { .. } && p.halt == .No && !p.was_up && !p.plan.insist { return p.finish(mut poll, mut books, hub) }
+    if p.stage is .Resting { .. } && p.is_first() { return p.finish(mut poll, mut books, hub) }
     if !p.watch(mut poll) { p.lose("the system cannot watch the connection", mut books, hub, now) }
     true
 }
@@ -407,9 +410,9 @@ priv fn Peer.finish(mut p: Peer, mut poll: std.sys.Poller, mut books: Books, hub
     if !p.watched.is_empty() { std.sys.Poll.deregister(mut poll, p.fd) ?? () }
     p.watched = std.sys.Interest.empty()
     let stopped = p.halt != .No
-    let again = p.next is .Some(_)
-    hub.change(p.plan.id, |mut s: Status| {
-        s.phase = if again { .Starting } else { .Ended }
+    hub.change(p.plan.id, p.plan.run, |mut s: Status| {
+        s.phase = .Ended
+        s.connected_since_ms = 0
         s.waiting = ""
         if stopped { s.error = "" }
     })
@@ -425,7 +428,10 @@ priv fn Peer.dial(mut p: Peer, mut books: Books, hub: Hub, now: u64) needs { std
             .Ok(l) => {
                 p.put_line(move l)
                 p.stale = true
-                p.stage = .Dialing { by: std.u64.saturating_add(now, std.u64.saturating_mul(p.plan.options.answer_s, SECOND)) }
+                let most = std.u64.saturating_mul(p.plan.options.answer_s, SECOND)
+                // Every address gets its part of the time for a first connection.
+                if p.is_first() { most = std.num.min(most, std.u64.saturating_sub(p.first_by, now) / (p.at.len() - p.which)) }
+                p.stage = .Dialing { by: std.u64.saturating_add(now, most) }
                 return
             }
             .Err(e) => { why = e.kind.message() }
@@ -447,7 +453,7 @@ priv fn Peer.go_on(mut p: Peer, by: u64, mut books: Books, hub: Hub, now: u64) n
             .Coming => {}
         }
     }
-    if why.is_empty() && now >= by { why = "connection timeout after ${p.plan.options.answer_s} seconds" }
+    if why.is_empty() && now >= by { why = "connection timeout after ${if p.is_first() { p.plan.first_s } else { p.plan.options.answer_s }} seconds" }
     if why.is_empty() { return }
     if p.which + 1 < p.at.len() {
         p.which += 1
@@ -485,7 +491,7 @@ priv fn Peer.lose(mut p: Peer, why: str, mut books: Books, hub: Hub, now: u64) n
     let was_up = p.up
     p.up = false
     if p.halt == .No {
-        hub.change(p.plan.id, |mut s: Status| {
+        hub.change(p.plan.id, p.plan.run, |mut s: Status| {
             s.phase = .Trying
             s.error = why.clone()
             s.connected_since_ms = 0
@@ -562,8 +568,9 @@ priv fn Peer.pump(mut p: Peer, mut books: Books, jobs: std.sync.Channel<Job>, hu
         p.told = false
         p.up_ns = now
         let at = std.sys.Clock.wall().ns / 1_000_000
-        hub.change(p.plan.id, |mut s: Status| {
+        hub.change(p.plan.id, p.plan.run, |mut s: Status| {
             s.phase = .Connected
+            s.was_up = true
             s.error = ""
             s.connected_since_ms = at
         })
@@ -588,7 +595,7 @@ priv fn Peer.pump_session(mut p: Peer, mut s: Session, mut books: Books, jobs: s
             .Accepted { session } => {
                 // MQTT 3.1 doesn't say whether there is a session.
                 if std.mem.replace(mut p.owed, false) && !session && !p.old {
-                    hub.change(p.plan.id, |mut s: Status| { s.failed += 1 })
+                    hub.change(p.plan.id, p.plan.run, |mut s: Status| { s.failed += 1 })
                     std.Log.log(.Warn, TARGET, "The MQTT broker has lost its session, and with it a message that was given back", [.Str("subscription", p.plan.id.clone())])
                 }
                 let .Some(h) = std.mem.take(mut p.held) else { continue }
@@ -607,16 +614,16 @@ priv fn Peer.pump_session(mut p: Peer, mut s: Session, mut books: Books, jobs: s
                 let bytes = payload.len()
                 p.granted = 0
                 p.held = .Some(Held { topic: topic.clone(), payload: [], bytes, qos, busy: true, waits: false, next_ns: now, orphan: false })
-                count(hub, p.plan.id, bytes, false)
+                count(hub, p.plan, bytes, false)
                 let _ = jobs.try_send(.Store { peer: p.uid, id: p.plan.id.clone(), topic: topic.clone(), payload: payload.clone() })
             }
             .Repeated { .. } => p.give_back(mut books)
             .TooLarge { topic, bytes } => {
-                count(hub, p.plan.id, bytes, true)
+                count(hub, p.plan, bytes, true)
                 p.complain("An MQTT message was thrown away", topic, "$bytes bytes are more than mqtt.max_message_bytes allows", now)
             }
             .Stray { topic } => {
-                hub.change(p.plan.id, |mut s: Status| { s.dropped += 1 })
+                hub.change(p.plan.id, p.plan.run, |mut s: Status| { s.dropped += 1 })
                 p.complain("An MQTT message was thrown away", topic, "no topic of the subscription takes it", now)
             }
             .Left => {
@@ -627,9 +634,9 @@ priv fn Peer.pump_session(mut p: Peer, mut s: Session, mut books: Books, jobs: s
     }
 }
 
-priv fn count(hub: Hub, id: str, bytes: u64, failed: bool) needs { std.sys.Clock } {
+priv fn count(hub: Hub, plan: Plan, bytes: u64, failed: bool) needs { std.sys.Clock } {
     let at = std.sys.Clock.wall().ns / 1_000_000
-    hub.change(id, |mut s: Status| {
+    hub.change(plan.id, plan.run, |mut s: Status| {
         s.received += 1
         s.received_bytes += bytes
         s.last_message_ms = at
@@ -686,7 +693,7 @@ priv fn Peer.tried(mut p: Peer, move payload: Vec<u8>, v: Verdict, mut books: Bo
                 p.session = .Some(s)
             } else { p.memory.finish(topic, payload.view_of()) }
             let ok = v is .Stored
-            hub.change(p.plan.id, |mut s: Status| {
+            hub.change(p.plan.id, p.plan.run, |mut s: Status| {
                 s.waiting = ""
                 if ok { s.stored += 1 } else { s.failed += 1 }
             })
@@ -712,12 +719,12 @@ priv fn Peer.tried(mut p: Peer, move payload: Vec<u8>, v: Verdict, mut books: Bo
             let qos = h.qos
             p.hold_ns = std.num.min(p.hold_ns * 2, std.num.max(limits.max_hold_ms * 1_000_000, FIRST_HOLD_NS + 1))
             p.held = .Some(h)
-            hub.change(p.plan.id, |mut s: Status| { s.waiting = why.clone() })
+            hub.change(p.plan.id, p.plan.run, |mut s: Status| { s.waiting = why.clone() })
             if !room {
                 p.let_go(mut books)
                 let lost = p.loses(qos)
                 if !lost { p.owed = true }
-                hub.change(p.plan.id, |mut s: Status| {
+                hub.change(p.plan.id, p.plan.run, |mut s: Status| {
                     s.waiting = ""
                     if lost { s.failed += 1 }
                 })

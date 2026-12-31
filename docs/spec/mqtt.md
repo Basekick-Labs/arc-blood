@@ -8,7 +8,7 @@ Reference: Go Arc `047188b2`. **[O]** = observed by running it with mosquitto 2.
 - **Broker URL:** `tcp://` and `mqtt://` are plain, `ssl://` and `mqtts://` use TLS 1.3 with the system's roots or those of `tls_ca_path`. Without a port: 1883 and 8883. The scheme alone decides, so `tls_enabled` with a plain scheme is refused when a subscription is created or changed; a stored one runs without encryption, logs a warning, and says so in its status: `"unencrypted": true` in `stats`.
 - **Refused for now, with a reason:** `ws://`, `wss://`, `tls_insecure_skip_verify`, and `tls_cert_path` with `tls_key_path` (Blood's TLS client has neither an unchecked mode nor client certificates).
 - **Sizes are checked before memory is taken.** The first packet must be CONNACK. Any packet but PUBLISH may have at most 64 KiB. A payload above `mqtt.max_message_bytes` is read and thrown away in pieces, acknowledged, counted as failed and logged. A malformed packet closes the connection, which is then opened again.
-- **Answers** to CONNECT, SUBSCRIBE and UNSUBSCRIBE must come within `connect_timeout_seconds`. Time in which the port doesn't read doesn't count, and neither does the time of messages that come before SUBACK. Other packets don't extend it.
+- **Answers** to CONNECT and SUBSCRIBE must come within `connect_timeout_seconds`, and the one to UNSUBSCRIBE within 5 s, or sooner if that setting is lower. Time in which the port doesn't read doesn't count, and neither does the time of messages that come before SUBACK. Other packets don't extend it.
 - **Topics:** a stored subscription runs with 1 to 1000, each of 1 to 65535 bytes. The routes take at most 100 of up to 1024 bytes. `$share/<group>/` and `$queue/` in front are for the broker.
 - **A payload must arrive** within 30 s plus 1 s for each 64 KiB, because the room that it takes is missing for others. If not, the connection ends.
 - **Keep-alive:** PINGREQ when nothing was sent for `keep_alive_seconds`; no packet from the broker for 60 s after one ends the connection.
@@ -65,7 +65,8 @@ Table `mqtt_subscriptions` in `arc.db`, with Go's columns, so each of the two se
 
 - A name and password inside the broker URL are taken out when a subscription is created or changed, and stored in `username` and, encrypted, `password_encrypted`. 400 when the request has other values there. A stored URL with a password is used as it is and masked in every answer and log line.
 - **Routes**, ids 1100-1199, all `Admin`: `GET /api/v1/mqtt/stats`, `GET /api/v1/mqtt/health`, and under `/api/v1/mqtt/subscriptions` create, list, get, change, delete, `start`, `stop`, `pause`, `restart`, `stats`. With `mqtt.enabled=false` they answer as Go does: 503 `MQTT subsystem disabled`, and `disabled` from `health`.
-- `start` waits for the broker's answer for up to `connect_timeout_seconds`: 502 when it fails.
+- `start` waits until the broker has answered for every topic, for up to `connect_timeout_seconds`: 502 when it fails. That one limit covers all steps: the lookup of the name, each address, TLS, CONNECT and SUBSCRIBE.
+- **Every start has a number.** What an earlier start still reports changes nothing any more, and a subscription that stops can only end. So a stop is never undone by late news, and no subscription stays "starting" for ever.
 - `stats` of a subscription has the added field `connected`. The metric `arc_mqtt_connected` is 1 while at least one is connected.
 - **At the start of Arc** every subscription with `auto_start` is started in the background. One whose broker is not reachable has the status `error` with the reason, and is tried again like a lost connection.
 
