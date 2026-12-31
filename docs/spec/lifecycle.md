@@ -44,6 +44,7 @@ Env form is `ARC_` + key upper-cased with `.` as `_` (`ARC_DELETE_ENABLED`). (`i
 - Create-time database rule: `^[a-zA-Z][a-zA-Z0-9_-]*$`, max 64. Measurement: same pattern, max 128 (`lineprotocol.go:60-68`).
 - Path-segment rule (reads, delete, retention): no empty, `.`, `..`, NUL, `/`, `\`, no leading dot, at most 250 bytes (`storage/local.go:1397`, `api.isSafeStoragePathSegment`).
 - Glob rule, wherever a name reaches `read_parquet`: none of `* ? [ ] { }` (`storage/local.go:1431`).
+- **Difference:** a request to these routes whose path or body contains its own access token is a 400, because the handlers log and store such texts. Only tokens of 32 bytes or more count.
 - Roots starting with `_` or `.` are Arc's own and are never databases (`storage/util.go:220`). In use here: `_schema`, `_compaction_state`, `_delete_retired`.
 - On a volume that folds case, creating `DEMO` beside `demo` is 400 `database "DEMO" exists in storage as "demo": this storage volume does not distinguish names that differ only in case, so use the existing spelling`. [run]
 
