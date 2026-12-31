@@ -33,7 +33,7 @@ Until config and auth exist, almost every case stays `todo`: the bootstrap token
 
 ## Design choices
 
-- **One server per case.** Go Arc is ready in under a second and stops in under 0.1 s (*observed*), so 41 cases take about 5 s with 6 jobs. Token ids and counters need no masking.
+- **One server per case.** Go Arc is ready in under a second and stops in under 0.1 s (*observed*), so 45 cases take about 5 s with 6 jobs. Token ids and counters need no masking.
 - **Recorded answers are the default**, so contributors and CI need no Go toolchain. `--live` and `--reference` check the recordings themselves.
 - **Text comparison, not parsed JSON.** Go writes `fiber.Map` members in alphabetical order and structs in field order; parsing would hide that. When only the text differs the report says so.
 - **A separate HTTP client.** Python's drops trailers and tidies paths.
@@ -65,6 +65,7 @@ Things an implementer would probably get wrong:
 
 | File | Cases | Covers |
 |---|---:|---|
+| `milestone-1.toml` | 4 | the first shared target: bootstrap token, write, flush, query, JSON answer |
 | `health.toml` | 4 | health, readiness, routing, auth off |
 | `auth.toml` | 8 | credentials, verify, token routes, expiry, permissions, SQLite file shared by both engines |
 | `lineprotocol.toml` | 10 | types, escapes, partitions, the three routes, refusals, gzip, type conflicts, receive time, stats, shutdown flush |
@@ -76,7 +77,7 @@ Not covered yet: `/api/v1/query/msgpack` and Arrow IPC answers (they need a deco
 
 ## Slices
 
-1. Harness, tests of the harness, 41 cases and their recordings. **Done.**
+1. Harness, tests of the harness, 45 cases and their recordings. **Done.**
 2. CI: run `test_conform.py` and `check --bin target/arc` with the pinned DuckDB CLI.
 3. Decode MessagePack query answers; compare Arrow IPC answers by schema and rows.
 4. WAL cases with `restart = "kill"`; compaction and retention cases with their units.
