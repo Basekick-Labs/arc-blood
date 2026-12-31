@@ -8,10 +8,20 @@ pub struct NotListed {
     pub soon: bool,
 }
 
+pub struct Tables { pub tables: Vec<str>, pub strays: Vec<str> }
+
+pub struct TableFiles {
+    pub files: Vec<storage.ObjectInfo>
+    /// Queries do not read these: what an unfinished compaction holds twice, and what is about to be deleted.
+    pub left_out: Vec<str>
+}
+
 /// The files in the hot store. The app gives them, because which of them count is not decided here.
 pub service HotFiles {
-    /// All files with stored rows, without those that queries do not read yet or any more.
-    fn list() -> Vec<storage.ObjectInfo> fails { NotListed };
+    /// The tables, each as `database/name/`, and the files that lie outside of one.
+    fn tables() -> Tables fails { NotListed };
+    /// The files of one table.
+    fn list(table: str) -> TableFiles fails { NotListed };
     /// Whether the file is there now.
     /// Fails while the list cannot be given yet.
     fn ready() fails { NotListed };
@@ -37,6 +47,8 @@ pub struct ScanResult {
 enum ScanEnd {
     Done,
     OutOfTime,
+    /// The time was over, or the server stopped, when only old rows were left to delete.
+    PartWay,
     Stopped,
     Failed(str),
 }
@@ -60,7 +72,25 @@ priv struct Gone { id: i64, path: str }
 fn scan(mut result: ScanResult, budget: Budget, key: std.crypto.SipKey, stop: || -> bool) -> ScanEnd needs { HotFiles, sql.Db, std.Log, std.sys.Clock } {
     let started = std.sys.Clock.wall()
     std.Log.info("Starting file scan for tiering registration")
-    let files = HotFiles.list() catch { e => return .Failed("failed to list objects: ${e.why}") }
+    if (try HotFiles.ready()) is .Err(e) { return .Failed("failed to list objects: ${e.why}") }
+    let Tables { tables, strays } = HotFiles.tables() catch { e => return .Failed("failed to list objects: ${e.why}") }
+    let files = strays.map { path => storage.ObjectInfo { path: path.clone(), size: 0, modified: started } }
+    let left_out: std.SecureMap<str, bool> = std.SecureMap.with_key(key)
+    for table in tables {
+        if ending(mut result, budget, stop) is .Some(end) { return end }
+        match move (try HotFiles.list(table)) {
+            .Ok(found) => {
+                files.append_move(move found.files)
+                for path in found.left_out { left_out.insert(path.clone(), true) }
+            }
+            .Err(e) => {
+                if !e.soon { return .Failed("failed to list objects: ${e.why}") }
+                // Its rows stay as they are, because a file that is there keeps its row.
+                std.Log.warn("Could not tell which files of a table count; the next scan looks again", [.Str("table", table), .Str("error", e.why)])
+                result.errors += 1
+            }
+        }
+    }
     if ending(mut result, budget, stop) is .Some(end) { return end }
 
     let index: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
@@ -72,20 +102,25 @@ fn scan(mut result: ScanResult, budget: Budget, key: std.crypto.SipKey, stop: ||
     }
     let gone: Vec<Gone> = []
     let sizes: Vec<(i64, i64)> = []
-    let from: i64 = 0
-    let last = number_of(last_id() catch { e => return failed_scan(e) }) catch { e => return failed_scan(e) }
-    while from < last {
+    let twice: Vec<i64> = []
+    let from = std.i64.MIN
+    let more = true
+    while more {
         if ending(mut result, budget, stop) is .Some(end) { return end }
-        let rows = rows_of("SELECT id, CAST(path AS BLOB), CAST(tier AS TEXT) = 'cold', size_bytes, ${raw_column("created_at")}, quarantined_at IS NOT NULL FROM tier_files WHERE id > ? AND id <= ?", [.Int(from), .Int(from.saturating_add(PAGE))]) catch { e => return failed_scan(e) }
-        from = from.saturating_add(PAGE)
+        let rows = rows_of("SELECT id, CAST(path AS BLOB), CAST(tier AS TEXT) = 'cold', size_bytes, ${raw_column("created_at")}, quarantined_at IS NOT NULL FROM tier_files WHERE id > ? LIMIT $PAGE", [.Int(from)]) catch { e => return failed_scan(e) }
+        // SQLite follows the ids here: a test has more rows than one page.
+        more = rows.len() == PAGE.to_u64()
         for r in rows {
             let id = number_of(r.vals[0]) catch { e => return failed_scan(e) }
+            from = std.num.max(from, id)
             let path = text_of(r.vals[1])
             let (cold, put_aside) = (r.vals[2] == .Int(1), r.vals[5] == .Int(1))
             if index.get_cloned_str(path) is .Some(i) {
                 known[i] = if cold { 2 } else { 1 }
                 let size = files[i].size.to_i64()
                 if !cold && !put_aside && r.vals[3] != .Int(size) { sizes.push((id, size)) }
+            } else if left_out.get_cloned_str(path) is .Some(_) {
+                if !cold && !put_aside { twice.push(id) }
             } else if !cold && !put_aside && is_old(r.vals[4], started) {
                 gone.push(Gone { id, path })
             }
@@ -94,7 +129,11 @@ fn scan(mut result: ScanResult, budget: Budget, key: std.crypto.SipKey, stop: ||
 
     let fresh: Vec<(u64, FileKey)> = []
     for i in 0..files.len() {
-        if i % 1000 == 0 && ending(mut result, budget, stop) is .Some(end) { return end }
+        if (i % 1000 == 0 || fresh.len() == ROWS) && ending(mut result, budget, stop) is .Some(end) { return end }
+        if fresh.len() == ROWS {
+            add_rows(files, fresh, mut result)
+            fresh.clear()
+        }
         let path = files[i].path
         if !path.ends_with(".parquet") || storage.is_reserved_root_dir(path) { continue }
         result.files_scanned += 1
@@ -108,29 +147,34 @@ fn scan(mut result: ScanResult, budget: Budget, key: std.crypto.SipKey, stop: ||
                     result.files_skipped += 1
                     continue
                 }
-                result.files_registered += 1
-                if known[i] == 0 { fresh.push((i, k)) }
+                if known[i] == 0 { fresh.push((i, k)) } else { result.files_registered += 1 }
             }
         }
-        if fresh.len() == ROWS {
-            add_rows(files, fresh, mut result)
-            fresh.clear()
-        }
     }
+    if ending(mut result, budget, stop) is .Some(end) { return end }
     add_rows(files, fresh, mut result)
     let at: u64 = 0
     while at < sizes.len() {
         let to = std.num.min(at + ROWS, sizes.len())
         if ending(mut result, budget, stop) is .Some(end) { return end }
         let written = try write_sizes(sizes[at..to])
-        result.count_rows(written, "Failed to record file, skipping")
+        if written is .Err(_) { result.files_registered -= (to - at).to_i64() }
+        result.count_rows(written, to - at)
         at = to
     }
-    retire(gone, mut result, budget, stop)
+    let end = retire(twice, gone, mut result, budget, stop)
+    if end == .Done { end } else { .PartWay }
 }
 
-/// Deletes the rows of files that are not there any more.
-priv fn retire(gone: [Gone], mut result: ScanResult, budget: Budget, stop: || -> bool) -> ScanEnd needs { HotFiles, sql.Db, std.Log, std.sys.Clock } {
+/// Deletes the rows of files that do not count, and of those that are not there any more.
+priv fn retire(twice: [i64], gone: [Gone], mut result: ScanResult, budget: Budget, stop: || -> bool) -> ScanEnd needs { HotFiles, sql.Db, std.Log, std.sys.Clock } {
+    let at: u64 = 0
+    while at < twice.len {
+        if ending(mut result, budget, stop) is .Some(end) { return end }
+        let to = std.num.min(at + ROWS, twice.len)
+        result.delete(twice[at..to])
+        at = to
+    }
     let ids: Vec<i64> = []
     for i in 0..gone.len {
         if ending(mut result, budget, stop) is .Some(end) { return end }
@@ -143,17 +187,22 @@ priv fn retire(gone: [Gone], mut result: ScanResult, budget: Budget, stop: || ->
             }
         }
         if ids.len() == ROWS || i + 1 == gone.len {
-            match try delete_rows(ids) {
-                .Ok(n) => result.hot_retired += n,
-                .Err(e) => {
-                    std.Log.warn("Failed to retire hot row for a vanished file", [.Str("error", std.text.show(e))])
-                    result.errors += 1
-                }
-            }
+            result.delete(ids)
             ids.clear()
         }
     }
     .Done
+}
+
+priv fn ScanResult.delete(mut r: ScanResult, ids: [i64]) needs { sql.Db, std.Log } {
+    if ids.is_empty() { return }
+    match try delete_rows(ids) {
+        .Ok(n) => r.hot_retired += n,
+        .Err(e) => {
+            std.Log.warn("Failed to retire hot rows", [.Str("error", std.text.show(e)), .Uint("rows", ids.len)])
+            r.errors += ids.len.to_i64()
+        }
+    }
 }
 
 priv fn delete_rows(ids: [i64]) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -183,29 +232,24 @@ priv fn add_rows(files: [storage.ObjectInfo], fresh: [(u64, FileKey)], mut resul
         args.push(sql.text(files[i].path))
         args.push(sql.text(k.database))
         args.push(sql.text(k.measurement))
-        args.push(sql.text(stored_time(k.partition)))
+        args.push(sql.text(k.partition.sqlite()))
         args.push(.Int(files[i].size.to_i64()))
         args.push(sql.text(stored_time(files[i].modified)))
     }
     q.push(" ON CONFLICT(path) DO NOTHING")
     let written = try sql.exec(q, args)
-    if written is .Err(_) { result.files_registered -= fresh.len.to_i64() }
-    result.count_rows(written, "Failed to record file, skipping")
+    if written is .Ok(_) { result.files_registered += fresh.len.to_i64() }
+    result.count_rows(written, fresh.len)
 }
 
-priv fn ScanResult.count_rows(mut r: ScanResult, written: Result<i64, sql.Error>, message: str) needs { std.Log } {
+priv fn ScanResult.count_rows(mut r: ScanResult, written: Result<i64, sql.Error>, files: u64) needs { std.Log } {
     match written {
         .Ok(n) => r.hot_rows_written += n,
         .Err(e) => {
-            std.Log.warn(message, [.Str("error", std.text.show(e))])
-            r.errors += 1
+            std.Log.warn("Failed to record files, skipping", [.Str("error", std.text.show(e)), .Uint("files", files)])
+            r.errors += files.to_i64()
         }
     }
-}
-
-priv fn last_id() -> sql.Val needs { sql.Db } fails { sql.Error } {
-    let rows = rows_of("SELECT MAX(id) FROM tier_files", [])?
-    if rows.is_empty() { .Null } else { rows[0].vals[0].clone() }
 }
 
 priv fn failed_scan(e: sql.Error) -> ScanEnd { .Failed("failed to read the tier rows: ${std.text.show(e)}") }
