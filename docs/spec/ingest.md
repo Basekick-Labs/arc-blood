@@ -156,7 +156,7 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 | Difference | Reason and check |
 |---|---|
 | Column order is `time`, then byte order of names | Go's order comes from map iteration and varies between runs **[run]**. Readers match by name. |
-| Data page v1, not v2 | The Blood writer has only v1. DuckDB 1.5.6, arrow-go and a running Go Arc read the files; `union_by_name` with Go files works. **[run]** Go Arc's daily compaction of 12 writes, 9 stored by Blood and 3 by Go, gave the same rows as when Go stored all 12, repeated rows removed. **[run]** Hourly compaction found nothing to do in either copy and was not exercised. |
+| Data page v1, not v2 | The Blood writer has only v1. DuckDB 1.5.6, arrow-go and a running Go Arc read the files; `union_by_name` with Go files works. **[run]** Go Arc's hourly and daily compaction of 12 writes, 9 stored by Blood and 3 by Go, gave the same rows as when Go stored all 12, repeated rows removed. **[run]** |
 | No `ARROW:schema` footer key; `created_by` differs | Same types are read without it. **[run]** |
 | Equal rows keep arrival order | Go does the same except in a time-only sort of fewer than 4096 rows, whose order is unspecified. |
 | Bytes that are not UTF-8 become U+FFFD in every value | Blood text is always UTF-8. |
@@ -187,7 +187,7 @@ Needs:
 - core: the `ingest.*`, `server.max_payload_size` and `wal.*` keys.
 - `pkg/gocompat` (MessagePack unit): the JSON writer with Go's escapes and key order.
 - query: `file_published(db, measurement, hour)`, called when a file is stored and before `_schema/` changes, and `schema_changed(db, measurement)` after it did. In return query gets `resolve`, `is_complete` and `fields` for the `_schema/` file.
-- WAL: `append(db, measurement, batch)` before buffering, a release after the flush, and replay into `write`.
+- WAL: `append(db, payload)` before buffering returns tokens. Each is settled once: `mark_flushed` when every hour file of its flush is stored, `flush_failed` when one is not, `retract` when the write is refused. `record_intent` comes before a file is written. The WAL never replays an unsettled token of this process. This unit implements `flush_all` and `adopt_intent`, and exports `write_replayed(db, measurement, batch, token)`. Until row ranges are used, a flush that stores one hour and not another stores the first one again on replay; Go does not.
 - lifecycle: a stop step for the buffer that runs before the WAL's.
 
 `POST /api/v1/write/prometheus`, which Go registers with these routes (H:127), belongs to this unit and gets its own spec section with its slice. Imports, TLE included, belong to the MessagePack unit and use this unit's decoding.
