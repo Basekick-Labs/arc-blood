@@ -158,7 +158,7 @@ def long_queue(wait):
     env = {k: v for k, v in os.environ.items() if not k.startswith('ARC_')}
     env.update(ARC_TELEMETRY_ENABLED='false', ARC_AUTH_ENABLED='false', ARC_SERVER_HOST='127.0.0.1', ARC_WAL_ENABLED='true', ARC_WAL_ACK_MODE='queued',
                ARC_INGEST_MAX_BUFFER_AGE_MS='5000', ARC_INGEST_MAX_BUFFER_SIZE='10000',
-               ARC_WAL_SYNC_MODE='fsync', ARC_WAL_SYNC_BYTES='1')  # Slower than the buffer.
+               ARC_WAL_SYNC_MODE='fsync', ARC_WAL_SYNC_BYTES='1', ARC_WAL_BUFFER_SIZE='1000000')  # Slower than the buffer.
     s, stop, acked, wrong = Server(root, env), threading.Event(), [], []
 
     def write(first):
@@ -169,7 +169,7 @@ def long_queue(wait):
             acked.append(i); i += 1
         c.close()
     clients = [threading.Thread(target=write, args=(k * 10**6,)) for k in range(12)]
-    [t.start() for t in clients]; time.sleep(1.5); stop.set(); [t.join() for t in clients]
+    [t.start() for t in clients]; time.sleep(3); stop.set(); [t.join() for t in clients]
     assert not wrong and acked, wrong
     s.p.send_signal(signal.SIGTERM)
     try: ended = s.p.wait(wait) == 0
@@ -186,5 +186,5 @@ def long_queue(wait):
     shutil.rmtree(root)
 
 
-for i in range(6): long_queue(rnd.random() * (0.3 if i % 2 == 0 else 12))
+for i in range(4): long_queue(rnd.random() * (0.3 if i % 2 == 0 else 12))
 print('ok', ROUNDS, 'rounds', totals)

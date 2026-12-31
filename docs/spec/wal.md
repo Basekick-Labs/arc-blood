@@ -145,6 +145,9 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 
 - An entry is replayed only when it has failed rows and no live ones. So rows that are appended but not yet buffered are never replayed.
 - A file is deleted only when all rows of all its entries are stored or retracted, whatever `flush_all` says. This also holds for entries of earlier processes, which are live once they are handed to `Replay`.
+- An intent does not wait in the queue: the writer takes it before everything else, so it needs one write and one sync, however far the log is behind. Go queues it behind the entries.
+- So an intent can stand before the entries that it names, even in an older file. Its file is kept until they are finished. And recovery asks storage about the open intents of a file, and writes their checkpoints, before it deletes that file.
+- An entry whose rows were all stored or retracted while it waited in the queue is not written at all.
 - Stored rows count as open until their checkpoint is on the disk. A checkpoint that fails is kept in the ledger, and the maintenance writes it again; the rows are not replayed in the meantime.
 - `Replay` can buffer an entry in several parts under the token of the whole entry. So during a replay that token proves nothing when it is reported as stored; the entry is stored when a complete flush has ended and no part has failed. A `row_token` counts at once.
 - The number of rows of an entry from an earlier process is known after its first replay. Until then no checkpoint names the whole entry. A number that does not fit the entry keeps the file.
@@ -155,7 +158,7 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 
 **Rows can be stored twice** in these cases:
 
-- An intent could not be written, for example because the log was stuck, and a crash came after the file and before its checkpoint. The same for a replay under the token of a whole entry, for which ingest records no intent.
+- An intent was not on the disk within 5 s, so the disk needs that long for one write and one sync, and a crash came after the file and before its checkpoint. The rows are stored all the same, because they would fill the memory otherwise. It can happen at any time, not only at the end of the server. The log says so ("has no note of a file"), `log_unnoted` in the statistics of the buffer counts it, and for the next 30 s no intent is tried. The same for a replay under the token of a whole entry, for which ingest records no intent.
 - The file of an intent is there, but storage cannot sync it: a power loss could take it, so its rows are replayed.
 - A storage write that was given up as failed arrives after all, after the replay has started.
 - A durable append times out, the client sends the write again, and a crash comes before the retraction is on the disk.
