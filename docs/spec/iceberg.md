@@ -41,6 +41,7 @@ A pass compares two lists, by path and size: the files that a query of Arc would
 ```
 
 - Files have mode 0600. The hint is written last, and each file through a temporary name and `rename`, so a reader sees the old version or the new one.
+- The totals in a snapshot's summary are counted from its files, not carried on. Files that a snapshot removes stay in it as deleted entries, and go when their manifest is written again. When a snapshot is forgotten, its statistics go too.
 - Catalog: the SQLite tables of iceberg-go, `iceberg_tables` and `iceberg_namespace_properties`, catalog name `arc`. So PyIceberg's SQL catalog can open them too, and Go Arc can take over the directory, and the port Go's.
 - Locations are absolute, `file:///…`, percent-encoded as Go does. A directory that was moved needs new tables; the port says so and does not guess.
 
@@ -93,7 +94,7 @@ Names that are not data:
 | Database delete | the delete | the tables are dropped, see 7 |
 | Import, files put there by hand | nobody | the timed pass finds them |
 
-All additions and removals of one UTC day go into the same commit. Days that only get files may be spread over several commits, at most 256 files in each.
+All additions and removals of one UTC day go into the same commit. The new files of a commit are spread over manifests of at most 64 MiB in memory, and a commit whose metadata could not be read again fails before anything is written. Days that only get files may be spread over several commits, at most 256 files in each.
 
 ### Files that a snapshot names must not vanish
 
@@ -103,15 +104,15 @@ Go deletes first and exports afterwards. Between the two, an external query of t
 - A delete that a person ordered (rows, a database, retention by hand) never fails because of the export.
 - `arc_iceberg_removed_unpublished_total` counts the files that went without a published version **[diff]**, beside the line in the log.
 - **What it waits for**: a pass whose view was taken after the call; one that runs already does not count. The answer says whether the current snapshot is without the hidden files. A day that waits (section 3) is a no.
-- **Limits**: a budget for a whole run and not for a call, because retention hides and deletes day by day, and compaction batch by batch. A run asks as often as it needs, until 30 seconds are used up; then it no longer waits. Retention shares them with its wait for queries. The background task, and the end of a cycle, which finish the jobs of all tables, have 10 seconds for a round: a table that did not make it is tried in the next round, and 30 seconds after its first try its files go.
-- **Row delete**: files in which every row matches are hidden, then there is one call for the measurement, at most 5 seconds, then they go. A file that was replaced is left to the background task while the export is on, so a delete of thousands of files does not wait for each. Its limit is 10 seconds and not 30, counted from the moment when queries read the new file, whether the export came to this table or not: a second DELETE waits up to 30 seconds for such a job and would otherwise get a 503. With the 5 seconds between two looks of the task it should be gone after about 15; more than 20, once measured, is a reason to look at it again.
+- **Limits**: a budget for a whole run and not for a call, because retention hides and deletes day by day, and compaction batch by batch. A run asks as often as it needs, until 30 seconds are used up; then it no longer waits. Retention shares them with its wait for queries. The background task, which finishes the jobs of all tables, has 10 seconds for a round: a table that did not make it is tried in the next round, and 30 seconds after its first try its files go.
+- **Row delete**: files in which every row matches are hidden, then there is one call for the measurement, at most 5 seconds, then they go. A file that was replaced is left to the background task while the export is on, so a delete of thousands of files does not wait for each. Its limit is 10 seconds and not 30, counted from the first time that the export was asked. A second DELETE that needs such a file asks itself, for at most 10 of the 30 seconds that it waits, and then deletes it. With the 5 seconds between two looks of the task it should be gone after about 15, when no other table is slow; more than 20, once measured, is a reason to look at it again.
 - **Compaction**: a job runs in a child process that cannot ask. With the export on it leaves its old files, and the server deletes them after the wait, on the path that exists for files that the write-ahead log still needs. The export is told as soon as queries read the new file, so it has normally published before the background task looks again, which it does every 5 seconds. Until an old file is gone its job is open, and another DELETE on that file can be refused.
 - **Locks**: the caller may hold its files (`FileLocks`). A pass never takes such a hold, and it never asks ingest for anything, so nobody waits in a circle. A database delete does not wait here at all, because ingest is sealed during it.
 - A reader that has already planned its query with the older snapshot can still fail. Only keeping the files would help, and Arc does not keep deleted data.
 
 **History.** A pass that removes files also ends the history: only the new snapshot stays. Older ones would name files that are gone, or bring back deleted rows. Passes that only add files keep the last `retain_snapshots`. So time travel reaches back to the last removal at most. As in Go.
 
-**Metadata.** Versions beyond `retain_snapshots` + 1, both the `NNNNN-<uuid>.metadata.json` and its copy `v<N>`, are deleted once their successor is older than `min_version_age`; `metadata-log` and the table's two properties about it (`write.metadata.delete-after-commit.enabled`, `write.metadata.previous-versions-max`) say the same. Manifests that no metadata file on the disk names are deleted after max(1 h, 2 × `reconcile_interval`). If any metadata file cannot be read, nothing is swept. Data files are never deleted here.
+**Metadata.** Versions beyond `retain_snapshots` + 1, both the `NNNNN-<uuid>.metadata.json` and its copy `v<N>`, are deleted once their successor is older than `min_version_age`, but never the version of the row or the published one: commits that failed can leave higher numbers; `metadata-log` and the table's two properties about it (`write.metadata.delete-after-commit.enabled`, `write.metadata.previous-versions-max`) say the same. Manifests that no metadata file on the disk names are deleted after max(1 h, 2 × `reconcile_interval`). If any metadata file cannot be read, nothing is swept. Data files are never deleted here.
 
 ## 6. A commit, and a crash in it
 
@@ -127,17 +128,27 @@ Go deletes first and exports afterwards. Between the two, an external query of t
 
 **The catalog and the warehouse disagree** when one of them is restored from a backup:
 
+"Whole" is a version that can be read with its list and all its manifests. A file that is missing or damaged makes it not whole; a file that the disk does not give is an error, see the last lines. "Published" is `v<N>` when the hint names it and it is whole. A hint without its file means that nothing is published.
+
+The two lines about errors, at the end, are looked at first. Of the others the first that fits counts, from the top.
+
 | Catalog's row | Published in the warehouse | What happens |
 |---|---|---|
-| behind | newer, same `table-uuid` | the row moves to the published version |
-| its file is there | older or nothing | the row's version is published |
-| its file is there | the same number with other content, or another `table-uuid` | the published version wins, as in Go; the log names both |
-| its file is missing | any version that can be read, with its manifests | the row moves there. The next version's number is above both |
-| its file is missing | nothing | an error in the log at each pass, never a new table over the old one |
-| no row | a hint whose version and manifests can be read | the row is made from it |
-| no row | leftovers, all of them read and none usable | the directory is renamed aside, and then a new table is made. Nothing is deleted |
-| any | a read fails for another reason than a missing file | an error; nothing is touched |
-| any | the metadata has a location outside this warehouse | an error; nothing is touched. A copied directory would otherwise change the original |
+| behind, whole or not | newer, same `table-uuid` | the row moves to the published version |
+| its version is whole | older with the same `table-uuid`, or nothing | the row's version is published |
+| its version is whole | the same number with other content, or another `table-uuid` | the published version wins, as in Go; the log names both |
+| its file is missing, or it is not whole | the published version; without one the newest whole `v<N>`; without that the newest whole `NNNNN-<uuid>` | the row moves there, and it is published |
+| the same | no whole version at all | an error in the log at each pass, never a new table over the old one |
+| no row | a published version, or without one the newest whole `v<N>` | the row is made from it |
+| no row | no `v<N>`, only `NNNNN-<uuid>` files | leftovers of a first commit that never ended: a new table, and the sweep removes them |
+| no row | no metadata file, at most a hint or manifests | a new table |
+| no row | `v<N>` files, all of them read and none whole | the directory is renamed aside, and then a new table is made. Nothing is deleted |
+| any | a read fails for another reason than a missing file | an error; nothing is touched, and no other version is taken instead |
+| any | the row, or the version that would be chosen, has a table, list, manifest or metadata location outside this table's directory | an error; nothing is touched. Data files are never in it. A copied directory would otherwise change the original |
+
+- The number of the next version is above that of the row, the hint, and every file in the directory. When a repair leaves a `v<N>` above the chosen version, that one is written again above it: Go Arc would otherwise take the old one back.
+- A version that the row is moved to is on the disk, synced with its directory, before the row moves.
+- When the change of the row fails, it is rolled back and the row read again on a new connection. The files of that commit are left to the sweep, because the change can still turn out to have happened.
 
 The backup of the port leaves the warehouse out today. It has to copy the metadata, after the catalog, or a restored server has rows without files. A restore of the catalog pauses the export until the restart that it needs anyway.
 
@@ -146,9 +157,9 @@ The backup of the port leaves the warehouse out today. It has to copy the metada
 1. After all checks and before anything is deleted, a row in a table of its own next to the catalog says that the tables of this database are being dropped. No pass touches the database while it is there.
 2. The tables' rows leave the catalog, then the hint goes, then the other metadata. Readers now find no table, and not one with missing files.
 3. The data is deleted.
-4. The row of step 1 goes, whether step 3 deleted everything or not, but only when step 2 is complete. Otherwise it stays, and step 2 is repeated before the next pass.
+4. The row of step 1 goes, whether step 3 deleted everything or not, but only when step 2 is complete and the pass that was cancelled has really ended; step 2 is done once more right before. Otherwise it stays, and step 2 is repeated before the next pass.
 
-A running pass is cancelled and waited for at most 2 seconds, because ingest is sealed at that moment. When step 2 fails, the delete goes on all the same: the record of step 1 stays, no pass touches the database, and step 2 is repeated. When even the record cannot be written, the log says so, and the delete goes on too; then old metadata can be left, and the next pass of a table with that name treats it as section 6 says. The steps also run for a database without data (404) and with the export off, so that no old table waits for a new database of that name.
+A running pass is cancelled and waited for at most 2 seconds, because ingest is sealed at that moment. One that goes on longer can still put its row into the catalog, which is why step 4 waits for it. The record names the tables of the catalog and of the directory by their `table-uuid`. It is written in the transaction that reads the rows, and the transaction that changes a row fails when there is a record, so no table gets a row after it. While the process lives, step 2 takes everything that the directory has for this database, because no other pass can be there. After a restart it takes what the record names: a catalog restored from a backup can hold an old record, and must not drop a later table. What cannot be read then stays, with a line in the log. When step 2 fails, the delete goes on all the same: the record of step 1 stays, no pass touches the database, and step 2 is repeated. When even the record cannot be written, the log says so, and the delete goes on too; then old metadata can be left, and the next pass of a table with that name treats it as section 6 says. The steps also run for a database without data (404) and with the export off, so that no old table waits for a new database of that name.
 
 After a crash the start repeats step 2 and then does step 4. If data is left, because the delete stopped half-way, Arc still shows the database, and the next pass makes a new table from what is there. A database that is created again gets a new `table-uuid`, in a directory without old versions.
 
@@ -175,6 +186,7 @@ The reader of Avro follows the schema in the file and not our own, because Go's 
 service Export {
     fn added(database, measurement, path)         // after a flush; never waits
     fn changed(database, measurement)             // look again soon; never waits
+    fn publishes(database, measurement) -> bool   // whether a snapshot can name its files; true from before the first pass takes its view
     fn settle(database, measurement, limit_ns) -> bool  // a pass now, see 5
     fn begin_drop(database) fails { Error }       // steps 1 and 2 of section 7
     fn end_drop(database)                         // step 4

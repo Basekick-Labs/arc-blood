@@ -64,22 +64,31 @@ struct Written { files: u64 = 0 }
 fn remove_rows_held(o: DeleteOrder, prefix: str, mut done: Written, cancel: server.Cancel) -> server.Response
     needs { Store, RowCounts, RowRewrites, FileSwaps, Writers, query.Anchors, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, storage.NameTime, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
 {
+    let start = std.sys.Clock.now()
     FileSwaps.settle(prefix, SETTLE_WAIT)
     let hold = compaction.FileLocks.hold(prefix, o.wait) catch {
-        compaction.Busy { prefix: held, reason } => {
-            if held.is_empty() && reason.starts_with("cannot lock ") {
-                std.Log.error("Cannot delete rows without the lock on the files", [.Str("prefix", prefix), .Str("error", reason)])
-                return refuse_delete(503, "Delete rejected: the lock on the files cannot be taken; the server log says why", 0)
-            }
-            return refuse_delete(503, "Delete rejected: the files of ${o.table.measurement} are being compacted or deleted; retry shortly", 0)
-        }
+        compaction.Busy { prefix: held, reason } => return busy(o, prefix, held, reason),
         std.tasks.Cancelled {} => return refuse_delete(503, stopping().text, 0),
+    }
+    // Nobody can tell which files count.
+    let blocked = compaction.OpenJobs.blocked(prefix)
+    let unfinished: Result<Vec<str>, storage.Error> = if blocked is .Some(_) { .Ok([]) } else { try FileSwaps.unfinished(prefix) }
+    // A job that ran until now can have left its old files.
+    let left = SETTLE_WAIT.ns - std.num.min(std.sys.Clock.now().saturating_sub(start).to_i64(), SETTLE_WAIT.ns)
+    if left > 0 && !is_ending(cancel) && unfinished is .Ok(files) && !files.is_empty() {
+        compaction.FileLocks.release(move hold)
+        FileSwaps.settle(prefix, std.time.Duration { ns: left })
+        hold = compaction.FileLocks.hold(prefix, o.wait) catch {
+            compaction.Busy { prefix: held, reason } => return busy(o, prefix, held, reason),
+            std.tasks.Cancelled {} => return refuse_delete(503, stopping().text, 0),
+        }
+        blocked = compaction.OpenJobs.blocked(prefix)
+        unfinished = try FileSwaps.unfinished(prefix)
     }
     defer compaction.FileLocks.release(move hold)
     if is_ending(cancel) { return refuse_delete(503, stopping().text, 0) }
-    // Nobody can tell which files count.
-    if compaction.OpenJobs.blocked(prefix) is .Some(why) { return refuse_delete(503, "Delete rejected: ${client_text(why)}", 0) }
-    match try FileSwaps.unfinished(prefix) {
+    if blocked is .Some(why) { return refuse_delete(503, "Delete rejected: ${client_text(why)}", 0) }
+    match unfinished {
         .Ok(files) => if !files.is_empty() { return refuse_delete(503, "Delete rejected: an earlier compaction or delete of ${o.table.measurement} is not over; retry shortly", 0) },
         .Err(e) => return refuse_delete(503, "Delete rejected: cannot tell whether an earlier compaction or delete is over: ${client_text(e.text)}; retry shortly", 0),
     }
@@ -98,6 +107,15 @@ fn remove_rows_held(o: DeleteOrder, prefix: str, mut done: Written, cancel: serv
         std.Log.warn("Cannot remove the temporary directory of a delete", [.Str("path", e.path), .Str("error", why)])
     }
     move answer
+}
+
+/// The answer when the hold cannot be had.
+fn busy(o: DeleteOrder, prefix: str, held: str, reason: str) -> server.Response needs { std.Log } {
+    if held.is_empty() && reason.starts_with("cannot lock ") {
+        std.Log.error("Cannot delete rows without the lock on the files", [.Str("prefix", prefix), .Str("error", reason)])
+        return refuse_delete(503, "Delete rejected: the lock on the files cannot be taken; the server log says why", 0)
+    }
+    refuse_delete(503, "Delete rejected: the files of ${o.table.measurement} are being compacted or deleted; retry shortly", 0)
 }
 
 /// Creates a directory with mode 0700, and what is missing above it.
