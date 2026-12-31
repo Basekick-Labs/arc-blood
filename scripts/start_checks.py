@@ -78,12 +78,14 @@ with tempfile.TemporaryDirectory() as where:
 
 
 def served(where, **settings):
-    """Starts a server that must run, stops it when it answers, and returns its exit code and output."""
-    port = free_port()
+    """Starts a server that must run, stops it when it answers, and returns its exit code and output.
+    The answer of /health comes first in the output."""
+    port, health = free_port(), ""
     p = start(where, ARC_SERVER_PORT=port, **settings)
     for _ in range(300):
         try:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5).close()
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
+                health = r.read().decode()
             break
         except OSError:
             time.sleep(0.1)
@@ -93,13 +95,13 @@ def served(where, **settings):
     except subprocess.TimeoutExpired:
         p.kill()
         out, err = p.communicate()
-    return p.returncode, out, err
+    return p.returncode, health + "\n" + out, err
 
 
 # The same start without a mistake creates files and shows a token, so the checks above can fail.
 with tempfile.TemporaryDirectory() as where:
     code, out, err = served(where)
-    ok("a good start creates files and shows a token", code == 0 and os.listdir(where) and TOKEN.search(err), (code, os.listdir(where), len(err)))
+    ok("a good start creates files and shows a token", code == 0 and os.listdir(where) and TOKEN.search(err) and '"license"' not in out, (code, os.listdir(where), len(err)))
 
 # Reading a pipe would wait for ever: neither file may keep the server from starting.
 with tempfile.TemporaryDirectory() as where:
@@ -108,6 +110,12 @@ with tempfile.TemporaryDirectory() as where:
     os.mkfifo(os.path.join(where, "data", "license_clock.json"))
     code, out, err = served(where, ARC_LICENSE_FILE_PATH="l.json", ARC_AUTH_DB_PATH="data/arc.db")
     ok("a pipe as license file and license clock", code == 0 and "l.json is not a regular file" in out + err, (code, end_of(out + err)))
+
+UNLICENSED = '"license":{"tier":"oss","status":"unlicensed","source":"none"}'
+for auth in ["true", "false"]:
+    with tempfile.TemporaryDirectory() as where:
+        code, out, err = served(where, ARC_LICENSE_KEY="ARC-NO-KEY", ARC_AUTH_ENABLED=auth)
+        ok(f"/health says that a configured license is not used, auth.enabled={auth}", code == 0 and UNLICENSED in out and "ARC-NO-KEY" not in out + err, (code, end_of(out + err)))
 
 # The unit tests show that this license is good under the key made for tests. The server must trust only its own key.
 with tempfile.TemporaryDirectory() as where:
@@ -119,7 +127,7 @@ with tempfile.TemporaryDirectory() as where:
     log = out + err
     ok(
         "a license signed with the test key is refused, and the server runs without one",
-        code == 0 and "signature verification failed" in log and "enterprise features disabled" in log and "license loaded" not in log,
+        code == 0 and "signature verification failed" in log and "enterprise features disabled" in log and "license loaded" not in log and UNLICENSED in out,
         (code, end_of(log)),
     )
 
