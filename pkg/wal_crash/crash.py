@@ -5,6 +5,9 @@
     python3 pkg/wal_crash/crash.py target/wal_crash 60 1          # at random moments, seed 1
     python3 pkg/wal_crash/crash.py target/wal_crash 80 1 steps    # at the 1st, 2nd, ... disk call
 
+CI runs the second form with 40 rounds. Run the first one before a change to the WAL. A failure prints
+the seed, the round and the kill point, and leaves the files.
+
 The files are parsed here from the description in docs/spec/wal.md, without code of the WAL. A kill
 does not lose what the system holds in memory: the test for a power loss is in writer_tests.blood.
 """
@@ -12,6 +15,12 @@ import os, random, shutil, signal, struct, subprocess, sys, tempfile, time, zlib
 BIN, ROUNDS, SEED = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 STEPS = len(sys.argv) > 4
 rnd = random.Random(SEED)
+now = {}
+
+def explain(kind, error, trace):
+    sys.__excepthook__(kind, error, trace)
+    print('FAILED seed=%d %s' % (SEED, ' '.join('%s=%s' % i for i in now.items())), file=sys.stderr)
+sys.excepthook = explain
 
 def read(path):
     b = open(path, 'rb').read(); out = []; at = 7; torn = False
@@ -30,6 +39,7 @@ stats = dict(acks=0, done=0, files=0, torn=0, headerless=0, lost_queued=0)
 for r in range(ROUNDS):
     d = tempfile.mkdtemp(prefix='wal-crash-')
     durable = STEPS or r % 4 != 3
+    now = dict(round=r + 1, files=d + '/wal', durable=durable, kills=[])
     size = rnd.choice([10, 1000, 100000, 3000000])
     if STEPS: size = 1000
     limit = 600 if STEPS else rnd.choice([1, 600, 50000, 5000000])
@@ -39,8 +49,12 @@ for r in range(ROUNDS):
         p = subprocess.Popen([BIN, d + '/wal', '1' if durable else '0', str(limit), str(size)] + ([str(r + 1)] if STEPS and life == 0 else []), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if STEPS and life == 0:
             try: p.wait(20)
-            except subprocess.TimeoutExpired: p.kill(); p.communicate(); sys.exit('did not die at step %d' % (r + 1))
-        else: time.sleep(rnd.choice([0.005, 0.02, 0.05, 0.15]) * (0.5 + rnd.random()))
+            except subprocess.TimeoutExpired: p.kill(); p.communicate(); raise SystemError('did not die')
+            finally: now['kills'].append('disk_call_%d' % (r + 1))
+        else:
+            wait = rnd.choice([0.005, 0.02, 0.05, 0.15]) * (0.5 + rnd.random())
+            now['kills'].append('after_%.4fs' % wait)
+            time.sleep(wait)
         p.send_signal(signal.SIGKILL)
         out, err = p.communicate(timeout=20)
         assert p.returncode == -9, (p.returncode, err)
