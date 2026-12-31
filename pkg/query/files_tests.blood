@@ -1,0 +1,224 @@
+namespace query
+
+/// One answer after another from `views`, the last one again and again. Before the answers with an even
+/// number, `between` runs: the query has listed its files then.
+priv layer Jobs(views: Vec<compaction.OpenView>, gone: Vec<str>): compaction.OpenJobs needs { std.sys.Fs, compaction.Readers } {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let unregistered: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn view(measurement: str) -> compaction.OpenView {
+        if !(compaction.Readers.usage(measurement, compaction.Readers.moment()) is .Busy) { let _ = unregistered.fetch_add(1, .AcqRel) }
+        let n = asked.fetch_add(1, .AcqRel)
+        // After the listing of the first rounds, a file goes.
+        if n % 2 == 1 && n / 2 < gone.len() { let _ = try std.sys.Fs.remove(gone[n / 2]) }
+        views[std.num.min(n, views.len() - 1)].clone()
+    }
+    fn is_open(_measurement: str) -> bool { false }
+    fn generation() -> u64 { asked.load(.Acquire) }
+    fn begin(_output: str, _record: str, _inputs: Vec<str>) {}
+    fn finish(_output: str) {}
+    fn sync(_hold: compaction.Hold) {}
+    fn let_queries_read() {}
+    fn hide(_files: Vec<str>) {}
+    fn show(_files: Vec<str>) {}
+    fn removed(_files: Vec<str>) {}
+    fn hidden(_prefix: str) -> Vec<str> fails { compaction.Busy } { [] }
+    fn close(_owner: str, _prefix: str, _why: str) {}
+    fn open(_owner: str, _prefix: str) {}
+    fn not_ready(_why: str) {}
+    fn distrust(_output: str) {}
+    fn is_distrusted(_output: str) -> bool { false }
+    /// How often a view was asked by a query that had not entered.
+    fn unread() -> u64 { unregistered.load(.Acquire) }
+}
+
+fn quiet() -> compaction.OpenView { compaction.OpenView { excluded: [], changes: 0 } }
+
+fn sum_of(dir: str, db: duckdb.Db, table: str) -> str needs { duckdb.Native, std.sys.Poll, std.sys.Clock, storage.Storage, compaction.OpenJobs, compaction.Readers } {
+    provide { auth.Access.ByToken, Anchors.Stored(true) } {
+        let .Some(req) = server.Request.parse("POST /api/v1/query HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\n\r\n", sql_body("SELECT sum(v)::INTEGER AS s FROM $table")) else { return "no request" }
+        defer req.release()
+        req.route_id = QUERY
+        req.caller = .AuthOff
+        let r = handle(engine_of(db), mut req)
+        let wait = ""
+        for h in r.headers { if h.name == "Retry-After" { wait = " wait ${h.value}" } }
+        if r.status == 200 { result_of(r) } else { "${r.status} ${error_of(r)}$wait" }
+    }
+}
+
+fn answer_with(n: i64) -> str { "\"columns\":[\"s\"],\"types\":[\"int32\"],\"data\":[[$n]],\"row_count\":1" }
+
+test "a query leaves out the files that a job has merged, and looks again when that changes" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        put(d, db, "default/cpu/2024/01/01/00/a.parquet", "SELECT 1 AS v")?
+        put(d, db, "default/cpu/2024/01/01/00/b.parquet", "SELECT 10 AS v")?
+        put(d, db, "default/cpu/2024/01/01/out.parquet", "SELECT 11 AS v")?
+        put(d, db, "default/cpu/2024/01/02/00/c.parquet", "SELECT 100 AS v")?
+        // Another table whose name begins the same way.
+        put(d, db, "default/cpu2/2024/01/01/00/a.parquet", "SELECT 1000 AS v")?
+        let inputs = compaction.OpenView { excluded: ["default/cpu/2024/01/01/00/a.parquet", "default/cpu/2024/01/01/00/b.parquet"], changes: 0 }
+        let output = compaction.OpenView { excluded: ["default/cpu/2024/01/01/out.parquet"], changes: 0 }
+        let over = compaction.OpenView { excluded: [], changes: 1 }
+        let unsure = compaction.OpenView { excluded: [], changes: 0, refuse: .Some("the manifest x cannot be read") }
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$d/data" }]), compaction.Readers.Live(std.time.seconds(300)) } {
+            provide { Jobs([quiet()], []) } { assert sum_of(d, db, "cpu") == answer_with(122) }
+            provide { Jobs([inputs.clone()], []) } { assert sum_of(d, db, "cpu") == answer_with(111) && compaction.OpenJobs.generation() == 2 }
+            provide { Jobs([output], []) } { assert sum_of(d, db, "cpu") == answer_with(111) }
+            // Published, or over, between the two looks: only a list with equal views counts.
+            provide { Jobs([quiet(), inputs.clone()], []) } { assert sum_of(d, db, "cpu") == answer_with(111) && compaction.OpenJobs.generation() == 4 }
+            provide { Jobs([inputs, over], []) } { assert sum_of(d, db, "cpu") == answer_with(122) && compaction.OpenJobs.generation() == 4 }
+            // All files left out: no files, and not all of them again.
+            let all = compaction.OpenView { excluded: ["default/cpu2/2024/01/01/00/a.parquet"], changes: 0 }
+            provide { Jobs([all], []) } { assert sum_of(d, db, "cpu2") == "\"columns\":[],\"types\":[],\"data\":[],\"row_count\":0" }
+            provide { Jobs([quiet()], []) } {
+                let _ = sum_of(d, db, "cpu")
+                assert compaction.OpenJobs.unread() == 0 && compaction.Readers.usage("default/cpu/", compaction.Readers.moment()) is .Free
+            }
+            provide { Jobs([unsure.clone()], []) } { assert sum_of(d, db, "cpu") == "503 \"the manifest x cannot be read\"} wait 1" }
+            provide { Jobs([quiet(), unsure], []) } { assert sum_of(d, db, "cpu").starts_with("503 ") }
+        }
+    }
+}
+
+test "a query starts again when a file goes after it was listed, three times at most" {
+    provide { std.sys.Host, duckdb.Native } {
+        for (losses, want) in [(1u64, answer_with(30)), (2, answer_with(28)), (3, "503 \"data read by this query was removed while it ran (retention, compaction or a delete); retry the query\"} wait 1")] {
+            let dir = std.r#test.TempDir.new()?
+            defer { std.r#test.TempDir.close(move dir) ?? () }
+            let d = dir.path()
+            let db = opened(d, 1)?
+            defer duckdb.close(db)
+            for i: u64 in 0..5 { put(d, db, "default/cpu/2024/01/01/0$i/a.parquet", "SELECT ${1u64 << i} AS v")? }
+            let gone = [paths.clone() for paths in ["$d/data/default/cpu/2024/01/01/00/a.parquet", "$d/data/default/cpu/2024/01/01/01/a.parquet", "$d/data/default/cpu/2024/01/01/02/a.parquet"]]
+            while gone.len() > losses { let _ = gone.pop() ?? "" }
+            provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$d/data" }]), compaction.Readers.Live(std.time.seconds(300)), Jobs([quiet()], gone) } {
+                assert sum_of(d, db, "cpu") == want
+            }
+        }
+    }
+}
+
+test "each table has one list, which goes when the statement is done" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        put(d, db, "default/cpu/2024/01/01/00/a.parquet", "SELECT 1 AS v")?
+        put(d, db, "default/mem/2024/01/01/00/a.parquet", "SELECT 2 AS v")?
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$d/data" }]), Anchors.Stored(true), compaction.Readers.Live(std.time.seconds(300)), Jobs([quiet()], []) } {
+            let s = stored_tables(arc_sql.plan("SELECT * FROM cpu a, cpu b, mem, default.cpu c WHERE a.v IN (SELECT v FROM cpu)", ""))?
+            assert [t.prefix.clone() for t in s.tables] == ["default/cpu/", "default/mem/"] && !s.sql.contains(".parquet")
+            let conn = duckdb.acquire(db, .None)?
+            defer duckdb.release(move conn)
+            for sql in [
+                "SELECT * FROM cpu, mem", "PIVOT (SELECT * FROM cpu) ON v USING count(*) ORDER BY ALL", "EXPLAIN ANALYZE SELECT * FROM cpu JOIN mem ON (SELECT max(v) FROM cpu) = 1", "WITH RECURSIVE r AS (SELECT v FROM cpu UNION ALL SELECT r.v + 1 FROM r, mem WHERE r.v < 5) SELECT * FROM r",
+                "SELECT missing FROM cpu, mem",
+            ] {
+                let s = stored_tables(arc_sql.plan(sql, ""))?
+                // Each time it is asked whether to stop once the files are listed, the query is known as a reader.
+                let late: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+                let before = compaction.OpenJobs.generation()
+                let rows: Option<duckdb.Rows> = try {
+                    .Some(run_checked(conn, s, { => duckdb.Limit.None }, { =>
+                        if compaction.OpenJobs.generation() > before && !(compaction.Readers.usage("default/cpu/", compaction.Readers.moment()) is .Busy) { let _ = late.fetch_add(1, .AcqRel) }
+                        false
+                    })?)
+                } catch { duckdb.Error { .. } => .None, Undecided { .. } => .None }
+                assert (rows is .Some(_)) != sql.contains("missing") && late.load(.Acquire) == 0
+                if move rows is .Some(got) { duckdb.free(move got) }
+                assert compaction.Readers.usage("default/", compaction.Readers.moment()) is .Free
+                let left = duckdb.query(conn, "SELECT getvariable('arc_files_0') IS NULL AND getvariable('arc_files_1') IS NULL", .None)?
+                defer duckdb.free(move left)
+                let .Some(chunk) = duckdb.next(left)? else { assert false }
+                assert chunk.columns[0].data is .Ints(all) && all[0] == 1
+            }
+        }
+    }
+}
+
+test "a query that is stopped at any point leaves no reader and no list behind" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        put(d, db, "default/cpu/2024/01/01/00/a.parquet", "SELECT 1 AS v")?
+        put(d, db, "default/mem/2024/01/01/00/a.parquet", "SELECT 2 AS v")?
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$d/data" }]), Anchors.Stored(true), compaction.Readers.Live(std.time.seconds(300)), Jobs([quiet()], []) } {
+            let s = stored_tables(arc_sql.plan("SELECT * FROM cpu, mem", ""))?
+            let conn = duckdb.acquire(db, .None)?
+            defer duckdb.release(move conn)
+            let stopped: u64 = 0
+            for after: u64 in 0..60 {
+                let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+                let rows: Option<duckdb.Rows> = try { .Some(run_on_files(conn, s, { => duckdb.Limit.None }, { => asked.fetch_add(1, .AcqRel) >= after })?) } catch {
+                    duckdb.Error { kind, .. } => {
+                        assert kind is .Cancelled
+                        .None
+                    },
+                    Undecided { .. } => .None,
+                }
+                assert compaction.Readers.usage("default/", compaction.Readers.moment()) is .Free
+                if move rows is .Some(got) { duckdb.free(move got) } else { stopped += 1 }
+                let left = duckdb.query(conn, "SELECT getvariable('arc_files_0') IS NULL AND getvariable('arc_files_1') IS NULL", .None)?
+                defer duckdb.free(move left)
+                let .Some(chunk) = duckdb.next(left)? else { assert false }
+                assert chunk.columns[0].data is .Ints(all) && all[0] == 1
+            }
+            // It is asked at least once for each list, and once for the statement.
+            assert stopped >= 3
+        }
+    }
+}
+
+test "files that storage does not list are an error, and no empty table" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        put(d, db, "default/real/2024/01/01/00/a.parquet", "SELECT 1 AS v")?
+        put(d, db, "_schema/default/real.parquet", "SELECT 0::INTEGER AS w, 0 AS v WHERE false")?
+        put(d, db, "default/dotted/.a.parquet", "SELECT 1 AS v")?
+        std.sys.Fs.symlink("$d/data/default/real", "$d/data/default/linked")?
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$d/data" }]), compaction.Readers.Live(std.time.seconds(300)), Jobs([quiet()], []) } {
+            // The anchor's columns count, too.
+            assert sum_of(d, db, "real WHERE w IS NULL") == answer_with(1)
+            for table in ["linked", "dotted"] { assert sum_of(d, db, table).contains("500 \"arrow query failed: the files of this table cannot be listed: ") }
+            assert sum_of(d, db, "absent").contains("\"data\":[]")
+        }
+    }
+}
+
+test "a list variable is only for the calls that Arc writes" {
+    provide { std.sys.Host, duckdb.Native } {
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let conn = duckdb.acquire(db, .None)?
+        defer duckdb.release(move conn)
+        let mine: Vec<str> = ["arc_files_0"]
+        let call = "read_parquet(getvariable('arc_files_0'), hive_partitioning=false, union_by_name=true)"
+        for (sql, passes) in [
+            ("SELECT * FROM $call", true), ("SELECT * FROM $call a JOIN $call b USING (v)", true), ("PIVOT $call ON h USING sum(v)", true),
+            ("SELECT * FROM read_parquet(getvariable('arc_files_1'), union_by_name=true)", false), ("SELECT * FROM read_parquet(getvariable('arc_files_' || '0'), union_by_name=true)", false),
+            ("SELECT * FROM read_parquet([getvariable('arc_files_0')], union_by_name=true)", false), ("SELECT * FROM read_parquet(getvariable(), union_by_name=true)", false),
+            ("SELECT getvariable('arc_files_0') FROM $call", false), ("SELECT * FROM unnest(getvariable('arc_files_0'))", false), ("SELECT \"GetVariable\"('arc_files_0')", false),
+        ] {
+            let got = try check_tables(conn, sql, mine, { => duckdb.Limit.None }, { => false })
+            if (got is .Ok(_)) != passes { assert "$sql ${kind(got)}" == "$passes" }
+        }
+    }
+}
+
+test "a path with signs of a pattern matches only itself" {
+    for (path, want) in [("/a/b.parquet", "/a/b.parquet"), ("/a[1]/*b?.parquet", "/a[[]1]/[*]b[?].parquet"), ("[", "[[]")] { assert as_pattern(path) == want }
+}

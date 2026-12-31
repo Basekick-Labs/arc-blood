@@ -33,7 +33,7 @@ fn begin(req: server.Request) -> Started needs { duckdb.Native, std.sys.Clock } 
     Started { wall_ns: std.sys.Clock.wall().ns, ns: duckdb.Native.now_ns(), wire: if req.route_id == QUERY_MSGPACK { .MsgPack } else { .Json } }
 }
 
-pub fn handle(engine: Engine, mut req: server.Request) -> server.Response needs { duckdb.Native, std.sys.Poll, std.sys.Clock, storage.Storage, auth.Access, Anchors } {
+pub fn handle(engine: Engine, mut req: server.Request) -> server.Response needs { duckdb.Native, std.sys.Poll, std.sys.Clock, storage.Storage, auth.Access, Anchors, compaction.OpenJobs, compaction.Readers } {
     let started = begin(req)
     match req.route_id {
         QUERY | QUERY_MSGPACK => run_query(engine, mut req, started),
@@ -42,7 +42,7 @@ pub fn handle(engine: Engine, mut req: server.Request) -> server.Response needs 
 }
 
 /// `POST /api/v1/query` and `/api/v1/query/msgpack`. The checks are in Go Arc's order.
-fn run_query(engine: Engine, mut req: server.Request, started: Started) -> server.Response needs { duckdb.Native, std.sys.Clock, std.sys.Poll, storage.Storage, auth.Access, Anchors } {
+fn run_query(engine: Engine, mut req: server.Request, started: Started) -> server.Response needs { duckdb.Native, std.sys.Clock, std.sys.Poll, storage.Storage, auth.Access, Anchors, compaction.OpenJobs, compaction.Readers } {
     if refused_freshness(req.headers("x-arc-freshness")) is .Some(refusal) {
         let r = failed(refusal.status, refusal.message, started)
         r.add_header("X-Arc-Freshness", "false")
@@ -73,20 +73,24 @@ fn run_query(engine: Engine, mut req: server.Request, started: Started) -> serve
     }
     let cancel = req.cancel.share()
     defer cancel.release()
-    match try answer(engine, mut req, statement, cancel, started) {
-        .Ok(response) => response,
-        .Err(e) => match e.kind {
+    try { answer(engine, mut req, statement, cancel, started)? } catch {
+        // The log has it already.
+        Undecided { why } => again_later(why, started),
+        duckdb.Error { kind, message } => match kind {
             .Timeout => failed(504, "Query timed out", started),
             .Cancelled => if cancel.reason() is .Some(.Stopping) {
                 failed(503, "Server shutting down", started)
             } else {
                 failed(500, "arrow query failed: context canceled", started)
             },
-            _ => match missing_files(e, storage_root()) {
-                .None => failed(status_of(e), error_text(e), started),
-                // Nothing was written to the measurement yet.
-                .Empty => without_files(started),
-                .Vanished => vanished(started),
+            _ => {
+                let e = duckdb.Error { kind, message: message.clone() }
+                match missing_files(e, storage_root()) {
+                    .None => failed(status_of(e), error_text(e), started),
+                    // Nothing was written to the measurement yet.
+                    .Empty => without_files(started),
+                    .Vanished => vanished(started),
+                }
             },
         },
     }
@@ -113,11 +117,15 @@ fn reason_to_refuse(timeout: std.time.Duration, cancel: server.Cancel, started: 
     .None
 }
 
-/// The answer when as many queries run and wait as the server has room for.
-fn too_many(started: Started) -> server.Response needs { duckdb.Native } {
-    let r = failed(503, "too many queries are running or waiting; retry later", started)
+fn again_later(why: str, started: Started) -> server.Response needs { duckdb.Native } {
+    let r = failed(503, why, started)
     r.add_header("Retry-After", "1")
     r
+}
+
+/// The answer when as many queries run and wait as the server has room for.
+fn too_many(started: Started) -> server.Response needs { duckdb.Native } {
+    again_later("too many queries are running or waiting; retry later", started)
 }
 
 /// The answer for a measurement that has no files.
@@ -132,18 +140,16 @@ fn without_files(started: Started) -> server.Response needs { duckdb.Native } {
 }
 
 fn vanished(started: Started) -> server.Response needs { duckdb.Native } {
-    let r = failed(503, "data read by this query was removed while it ran (retention, compaction or a delete); retry the query", started)
-    r.add_header("Retry-After", "1")
-    r
+    again_later("data read by this query was removed while it ran (retention, compaction or a delete); retry the query", started)
 }
 
 /// Runs a checked statement and sends its rows as they are read. Until the first rows are known to be
 /// good, a failure still has its own status.
-fn answer(engine: Engine, mut req: server.Request, statement: Statement, cancel: server.Cancel, started: Started) -> server.Response needs { duckdb.Native, std.sys.Clock, std.sys.Poll } fails { duckdb.Error } {
+fn answer(engine: Engine, mut req: server.Request, statement: Statement, cancel: server.Cancel, started: Started) -> server.Response needs { duckdb.Native, std.sys.Clock, std.sys.Poll, storage.Storage, compaction.OpenJobs, compaction.Readers } fails { duckdb.Error, Undecided } {
     if started.wire == .MsgPack { return answer_packed(engine, mut req, statement, cancel, started)? }
     let conn = checked_connection(engine, statement, { => left(engine.timeout, started) }, || -> bool { cancel.reason() is .Some(_) })?
     defer duckdb.release(move conn)
-    let rows = duckdb.query_until(conn, statement.sql, left(engine.timeout, started), || -> bool { cancel.reason() is .Some(_) })?
+    let rows = run_on_files(conn, statement, { => left(engine.timeout, started) }, || -> bool { cancel.reason() is .Some(_) })?
     defer duckdb.free(move rows)
     if without_encoder(rows.columns) is .Some(refusal) {
         let (status, why) = refusal
@@ -225,7 +231,7 @@ const MSGPACK: str = "application/msgpack"
 
 /// The MessagePack answer. Each column stands whole in it, after its length, so all rows are read
 /// before the first byte is sent, as in Go Arc. A failure in any row then has its own status.
-fn answer_packed(engine: Engine, mut req: server.Request, statement: Statement, cancel: server.Cancel, started: Started) -> server.Response needs { duckdb.Native, std.sys.Clock, std.sys.Poll } fails { duckdb.Error } {
+fn answer_packed(engine: Engine, mut req: server.Request, statement: Statement, cancel: server.Cancel, started: Started) -> server.Response needs { duckdb.Native, std.sys.Clock, std.sys.Poll, storage.Storage, compaction.OpenJobs, compaction.Readers } fails { duckdb.Error, Undecided } {
     // The connection is free again before anything is sent.
     let packed = match pack_answer(engine, statement, cancel, started)? {
         .Ok(all) => all,
@@ -243,10 +249,10 @@ struct Packed { head: std.bytes.Bytes, columns: Vec<std.bytes.Bytes>, count: u64
 
 struct Refused { status: u16, why: str }
 
-fn pack_answer(engine: Engine, statement: Statement, cancel: server.Cancel, started: Started) -> Result<Packed, Refused> needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+fn pack_answer(engine: Engine, statement: Statement, cancel: server.Cancel, started: Started) -> Result<Packed, Refused> needs { duckdb.Native, std.sys.Poll, storage.Storage, compaction.OpenJobs, compaction.Readers } fails { duckdb.Error, Undecided } {
     let conn = checked_connection(engine, statement, { => left(engine.timeout, started) }, || -> bool { cancel.reason() is .Some(_) })?
     defer duckdb.release(move conn)
-    let rows = duckdb.query_until(conn, statement.sql, left(engine.timeout, started), || -> bool { cancel.reason() is .Some(_) })?
+    let rows = run_on_files(conn, statement, { => left(engine.timeout, started) }, || -> bool { cancel.reason() is .Some(_) })?
     defer duckdb.free(move rows)
     if without_encoder(rows.columns) is .Some(refusal) {
         let (status, why) = refusal

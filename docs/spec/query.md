@@ -175,7 +175,7 @@ Skipped if the SQL contains `read_parquet`, or has neither `from` nor `join`. St
 Emission [O]: `read_parquet('<glob>', hive_partitioning=false, union_by_name=true)`, or a list with the **schema anchor first**: `read_parquet(['<anchor>', '<path>', …], …)`.
 **Never drop `union_by_name`**: the anchor may hold the narrowest type, and without it DuckDB silently casts. Quotes in paths are doubled.
 A ref whose name is used as a qualifier gets `AS "name"` (comma joins: [O]).
-During a compaction, wrap as `(SELECT * EXCLUDE (__arc_file) FROM read_parquet(…, filename='__arc_file') WHERE __arc_file NOT IN (…))` [R].
+During a compaction, wrap as `(SELECT * EXCLUDE (__arc_file) FROM read_parquet(…, filename='__arc_file') WHERE __arc_file NOT IN (…))` [R]. The port does not: see section 8.1, "Files of a query".
 
 Glob: `<root><db>/<m>/**/*.parquet` (storage/util.go:178). `_`-prefixed databases are refused.
 
@@ -245,7 +245,7 @@ Disconnect (query.go:1243, query_disconnect.go:18) [R]: every 250 ms, a non-bloc
 `query.routes` and `query.handle(engine, mut req)` answer `POST /api/v1/query` and `POST /api/v1/query/msgpack`, with the same checks. `query.open_database(settings)` applies every setting and then the lockdown.
 `arc_sql.plan` finds the stored tables of a statement (section 5, steps 2 to 7), and `pkg/storage` gives the pattern of each.
 `app/units.blood` mounts the route and reads the `database.*` keys, `query.timeout` and `query.max_sql_length`.
-Not yet: partition pruning, the exclusion of files during a compaction, the transform cache, cold storage, profile, freshness, compression, metrics, slow-query log, governance's row cap, and the hooks of section 10.
+Not yet: partition pruning, the transform cache, cold storage, profile, freshness, compression, metrics, slow-query log, governance's row cap, and the hooks of section 10.
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
 
@@ -258,9 +258,9 @@ A MessagePack answer holds each column whole, so its rows are read and encoded b
 The JSON answer is sent as the rows are read, in pieces of about 64 KiB. A failure before the first rows has its own status. After that the answer stays a 200 and ends with `"truncated":true` and the reason: the time limit, a stopping server, a value that JSON cannot carry, or rows that DuckDB failed to give. The connection to DuckDB is held until the answer is sent, as in Go; `query.timeout` covers sending too and is checked between the pieces, so a slow reader holds it until the limit has passed and the client has then taken about one more piece, or taken nothing for `server.write_timeout`. Go has one write deadline for the whole answer instead. With `query.timeout` 0 there is no such limit. A client that takes nothing for `server.write_timeout`, or that left, is cut off without the last chunk.
 
 Tables are checked against DuckDB's parser before a statement runs (`query.check_tables`, `arc_sql.check_tree`). The text is the one that DuckDB runs, after all rewriting.
-Each source of rows in its syntax tree must be a name that WITH defines there, a `read_parquet` call with paths and options that Arc wrote, or one of the functions and catalog views listed in `pkg/arc_sql/parsed.blood`.
+Each source of rows in its syntax tree must be a name that WITH defines there, a `read_parquet` call with a list variable or paths, and options, that Arc wrote, or one of the functions and catalog views listed in `pkg/arc_sql/parsed.blood`.
 Everything else is a 400, in DuckDB's words where it has some. A test compares the list with what the linked DuckDB offers. `query.run_checked` does both steps; whatever else runs client SQL calls it or `check_tables`.
-Its cost grows with the text: milliseconds at the default `query.max_sql_length`, but up to about 1.4 GB of memory for a text of 1 MiB. So texts above 10,000 bytes are checked only while all of them together have at most 1 MiB; the others wait, without a DuckDB connection. Waiting and checking count for `query.timeout`, and end when the request is cancelled. The length is that of the text which is checked, after Arc's rewriting. Each name of a table becomes a `read_parquet` call of about 100 bytes, so a statement that names thousands of tables grows several times. A text longer than the whole budget is checked alone, and needs more: 2.5 GB was seen for a client's 1 MiB of `FROM a UNION ...`.
+Its cost grows with the text: milliseconds at the default `query.max_sql_length`, but up to about 1.4 GB of memory for a text of 1 MiB. So texts above 10,000 bytes are checked only while all of them together have at most 1 MiB; the others wait, without a DuckDB connection. Waiting and checking count for `query.timeout`, and end when the request is cancelled. The length is that of the text which is checked, after Arc's rewriting. Each name of a table becomes a `read_parquet` call of about 90 bytes, so a statement that names thousands of tables grows several times. A text longer than the whole budget is checked alone, and needs more: 2.5 GB was seen for a client's 1 MiB of `FROM a UNION ...`.
 The peak memory of the server while 1 MiB statements are checked, macOS arm64, with the budget and without it:
 
 | Statements at once | Without | With the budget |
@@ -270,6 +270,19 @@ The peak memory of the server while 1 MiB statements are checked, macOS arm64, w
 | 6 | 8.0 GB | 1.4 GB |
 
 The tree was also made smaller between the two. The server warns at the start when `query.max_sql_length` is above 150,000, with the memory that one statement can need.
+
+Files of a query (`pkg/query/files.blood`). DuckDB lists a pattern again when it executes, and while a compaction job is not over each row can be in storage twice. So a query fixes its files:
+
+1. It gets a connection, and the statement passes the check. The text names a list variable, `read_parquet(getvariable('arc_files_0'), …)`, one for each table however often the statement names it.
+2. It enters `compaction.Readers` with all its tables, so that no job deletes a file it reads.
+3. For each table it asks `compaction.OpenJobs` for the view, lists the files, and asks again; when the answers differ it repeats that. A view that refuses is a 503 with its text and `Retry-After: 1`.
+4. The variable gets the anchor, then the listed files without those that the view leaves out, sorted by path. A table without files, or with all of them left out, gets a pattern that matches nothing, so that DuckDB says that there are none, if it comes to read the table at all. Before a table counts as empty, DuckDB is asked whether it sees files there. If it does and storage still lists none, the query is a 500: the directory is a link, or no name in it is allowed.
+5. It runs, and leaves `Readers` once the result is complete, before anything is sent. A slow client holds up no job.
+
+A file can still go: a job waits only for the time limit of queries and 5 s, and deletes by others do not wait yet. Then the query starts again, three times in all and within its one time limit, and after that it is a 503 as before.
+Differences from the pattern: files with a name that storage does not list (it starts with a dot, or cannot be a key) are not read when others are there. A linked directory below that of the table is not followed; DuckDB's pattern skips it too. The order is that of the paths, where DuckDB's own is by directory level; it decides the order of columns without an anchor, and of rows without ORDER BY. The limit is not checked while one table is listed.
+At the start of the server queries of stored tables are a 503 until `compaction.run_background` has seen that no compaction job is left.
+Listed files cost about the same as the pattern up to 5,000 files of a table, and about 1.5 times as much at 20,000 (tiny files, one machine under load).
 
 Deliberate differences:
 
