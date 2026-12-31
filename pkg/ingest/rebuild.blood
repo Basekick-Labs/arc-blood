@@ -1,0 +1,332 @@
+/// Makes the schema file of a measurement from its data files: when an administrator orders it, and when a
+/// query finds a measurement without one. One measurement at a time; it only reads, so writes go on.
+namespace ingest
+
+/// What became of an order.
+@derive(Copy, Eq, Show)
+pub enum Rebuild {
+    Queued
+    /// It is queued or running already.
+    Running
+    /// Too many wait.
+    Full
+    /// `query.stable_schema` is off.
+    Off
+}
+
+pub struct RebuildOptions {
+    /// `query.stable_schema`
+    pub on: bool = true
+    /// `query.stable_schema_bootstrap`: whether [[Rebuilds.wanted]] does anything.
+    pub by_queries: bool = true
+    /// `query.stable_schema_bootstrap_max_files`: how many footers are read at most.
+    pub max_files: u64 = 500
+    /// Files can be in cold storage, where nobody looks. Then no schema is marked complete.
+    pub tiered: bool = false
+}
+
+pub shareable service Rebuilds {
+    /// An administrator's order. It also takes the place of a schema file that cannot be decoded; that file is
+    /// kept under another name. The names were checked before.
+    fn order(database: str, measurement: str) -> Rebuild;
+    /// A query has found no schema file. After a failure nothing happens for a while.
+    fn wanted(database: str, measurement: str);
+    /// Does the work until its scope is cancelled.
+    fn run();
+    /// Does what waits now, and returns.
+    fn run_waiting();
+}
+
+/// Orders that wait at most.
+const MOST_QUEUED: u64 = 256
+priv const MOST_JOBS: u64 = 10_000
+/// For all listings and footers of one measurement.
+priv const JOB_NS: u64 = 600_000_000_000
+const MINUTE_NS: u64 = 60_000_000_000
+/// How often the files are listed at most until no new one is there.
+priv const MOST_LISTINGS: u64 = 5
+
+struct Job {
+    database: str
+    measurement: str
+    /// It waits or runs.
+    busy: bool = false
+    /// By an administrator.
+    ordered: bool = false
+    failures: u64 = 0
+    /// Queries do not start it before.
+    next_at: u64 = 0
+}
+
+struct Jobs { known: std.SecureMap<str, Job>, queue: Vec<str> }
+
+priv fn new_jobs() -> std.sync.Shared<std.sync.Mutex<Jobs>> needs { std.sys.Random } fails { std.sys.IoError } {
+    let known: std.SecureMap<str, Job> = std.SecureMap.new()?
+    std.sync.Shared.new_mutex(Jobs { known: move known, queue: [] })
+}
+
+priv fn end_jobs(move s: std.sync.Shared<std.sync.Mutex<Jobs>>) { std.sync.Shared.release_mutex(move s) }
+
+fn Jobs.add(mut j: Jobs, database: str, measurement: str, ordered: bool, now: u64) -> Rebuild {
+    let id = "$database/$measurement"
+    if j.known.get_view_str(id) is .Some(k) {
+        if k.busy { return .Running }
+        if !ordered && now < k.next_at { return .Queued }
+    }
+    if j.queue.len() >= MOST_QUEUED { return .Full }
+    if j.known.len() >= MOST_JOBS && !j.known.contains_str(id) {
+        j.known.retain { _, k => k.busy || now < k.next_at }
+        // Forgetting these costs one more try each.
+        if j.known.len() >= MOST_JOBS { j.known.retain { _, k => k.busy } }
+    }
+    let i = j.known.ensure_str(id, Job { database: database.clone(), measurement: measurement.clone() })
+    let all = j.known.values_view_mut()
+    all[i].busy = true
+    all[i].ordered = ordered
+    if ordered { all[i].failures = 0 }
+    j.queue.push(move id)
+    .Queued
+}
+
+priv const UNDECODED: str = "the stored field schema cannot be decoded; POST .../schema/rebuild replaces it and keeps the old file"
+
+/// How a job ended.
+priv enum JobEnd {
+    Done
+    /// There is nothing to make a schema of.
+    Nothing { why: str }
+    Failed { why: str }
+}
+
+/// The wait after a failure: 1, 2, 4... minutes, at most an hour.
+fn retry_after(failures: u64) -> u64 {
+    let minutes: u64 = 1
+    for _ in 1..std.num.min(failures, 10) { minutes *= 2 }
+    std.num.min(minutes, 60) * MINUTE_NS
+}
+
+pub layer Rebuilds.Live(o: RebuildOptions): Rebuilds needs { Schemas, storage.Storage, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.Log } fails { std.sys.IoError } {
+    let jobs: std.sync.Shared<std.sync.Mutex<Jobs>> = new_jobs()?
+    defer end_jobs(move jobs)
+    let wake: std.sync.Channel<()> = new_wake()
+    defer end_wake(move wake)
+
+    fn order(database: str, measurement: str) -> Rebuild {
+        if !o.on { return .Off }
+        let now = std.sys.Clock.now()
+        let r = jobs.with_mutex { mut j => j.add(database, measurement, true, now) }
+        if r is .Queued { let _ = wake.try_send(()) }
+        r
+    }
+
+    fn wanted(database: str, measurement: str) {
+        if !o.on || !o.by_queries { return }
+        let now = std.sys.Clock.now()
+        if jobs.with_mutex({ mut j => j.add(database, measurement, false, now) }) is .Queued { let _ = wake.try_send(()) }
+    }
+
+    fn run() {
+        while !cancelled() {
+            work_off(jobs, o)
+            let _ = wake.recv_timeout(1_000_000_000)
+        }
+    }
+    fn run_waiting() { work_off(jobs, o) }
+}
+
+priv fn work_off(jobs: std.sync.Shared<std.sync.Mutex<Jobs>>, o: RebuildOptions) needs { Schemas, storage.Storage, std.tasks.Tasks, std.sys.Clock, std.Log } {
+    while !cancelled() {
+        let next: Option<Job> = jobs.with_mutex { mut j =>
+            if j.queue.is_empty() { .None } else {
+                let id = j.queue.remove(0) ?? ""
+                match j.known.get_view_str(id) { .Some(k) => .Some(k.to_owned()), .None => .None }
+            }
+        }
+        let .Some(job) = move next else { return }
+        let outcome = rebuild_schema(job, o)
+        let now = std.sys.Clock.now()
+        let id = "${job.database}/${job.measurement}"
+        let failures = match outcome { .Failed { .. } => job.failures + 1, _ => 0 }
+        let wait = match outcome { .Done => 0, .Nothing { .. } => 10 * MINUTE_NS, .Failed { .. } => retry_after(failures) }
+        jobs.with_mutex { mut j =>
+            let i = j.known.ensure_str(id, Job { database: job.database.clone(), measurement: job.measurement.clone() })
+            let all = j.known.values_view_mut()
+            all[i].busy = false
+            all[i].failures = failures
+            all[i].next_at = now.saturating_add(wait)
+        }
+        match outcome {
+            .Done => {}
+            .Nothing { why } => std.Log.debug("Field schema rebuild found nothing to register", [.Str("database", job.database), .Str("measurement", job.measurement), .Str("reason", why)])
+            .Failed { why } => std.Log.warn("Field schema rebuild failed", [
+                .Str("database", job.database), .Str("measurement", job.measurement), .Str("error", why), .Uint("failures", failures), .Uint("next_attempt_seconds", wait / 1_000_000_000),
+            ])
+        }
+    }
+}
+
+priv fn rebuild_schema(job: Job, o: RebuildOptions) -> JobEnd needs { Schemas, storage.Storage, std.tasks.Tasks, std.sys.Clock, std.Log } {
+    if storage.is_reserved_root_dir(job.database) { return .Failed { why: "the directory of that name has files of Arc's own" } }
+    // A data file under such a name was put there by somebody else: the names that Arc gives are longer still.
+    if job.measurement.len() + ".parquet".len() > storage.MAX_KEY_SEGMENT_LEN { return .Failed { why: "the measurement's name is too long for a schema file" } }
+    let deadline = std.sys.Clock.now().saturating_add(JOB_NS)
+    // A second time when a database was deleted meanwhile: it may have been another one.
+    for _ in 0..2 {
+        let since: u64 = match Schemas.rebuild_begins(job.database, job.measurement) {
+            .Go { since } => since,
+            // The columns that only this file knows would be lost, so a person decides.
+            .Damaged { since } => if job.ordered { since } else { return .Failed { why: UNDECODED.clone() } },
+            .Held => return .Failed { why: "the database is being deleted" },
+        }
+        let read = match move (try read_columns(job, o.max_files, deadline)) { .Ok(r) => move r, .Err(e) => return .Failed { why: e.text.clone() } }
+        if read.columns.is_empty() { return .Nothing { why: if read.files == 0 { "no files" } else { "no column with a type that a schema can have" } } }
+        for c in read.conflicts {
+            std.Log.warn("Field type conflict: files of the measurement disagree, and DuckDB decides per query", [
+                .Str("database", job.database), .Str("measurement", job.measurement), .Str("field", c.name),
+                .Str("registered_type", sql_name(c.stored)), .Str("incoming_type", sql_name(c.incoming)),
+            ])
+        }
+        let answer: Rebuilt = .Waiting
+        // Somebody else may be writing the schema file.
+        for i in 0..20 {
+            if i > 0 && (try std.tasks.sleep(std.time.millis(500))) is .Err { break }
+            answer = Schemas.rebuilt(job.database, job.measurement, since, read.columns, read.complete && !o.tiered, job.ordered)
+            if !(answer is .Waiting) { break }
+        }
+        match answer {
+            .Stored => {
+                std.Log.info("Field schema made from data files", [
+                    .Str("database", job.database), .Str("measurement", job.measurement), .Uint("files", read.files), .Uint("fields", read.columns.len()), .Bool("complete", read.complete && !o.tiered),
+                ])
+                return .Done
+            }
+            .Waiting => return .Failed { why: "the field schema could not be written" }
+            .Damaged => return .Failed { why: UNDECODED.clone() }
+            .Deleted => {}
+        }
+    }
+    .Failed { why: "a database was deleted meanwhile" }
+}
+
+/// What the data files say.
+priv struct ReadColumns {
+    /// `time` first, the others by name.
+    columns: Vec<SchemaColumn> = []
+    conflicts: Vec<TypeConflict> = []
+    files: u64 = 0
+    /// Every file was read, and each of their columns is in `columns`.
+    complete: bool = false
+}
+
+/// Reads the footers of the newest files. A damaged file is left out with a warning; an error of the store is one here.
+priv fn read_columns(job: Job, max_files: u64, deadline: u64) -> ReadColumns needs { storage.Storage, std.tasks.Tasks, std.sys.Clock, std.Log } fails { storage.Error } {
+    let out = ReadColumns {}
+    let prefix = "${job.database}/${job.measurement}/"
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    // How a column is spelled in the newest file that has it.
+    let spelled: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let exact = true
+    for _ in 0..MOST_LISTINGS {
+        // Again, because a compaction can move rows from a file that was not listed yet to one that was not there yet.
+        let (sample, all) = sample_files(prefix, storage.Storage.list_keys(.Hot, prefix)?, max_files)
+        let fresh = false
+        for key in sample {
+            if seen.contains(key) { continue }
+            fresh = true
+            if cancelled() { fail storage.Error { kind: .Other, text: "the server stops" } }
+            if std.sys.Clock.now() >= deadline { fail storage.Error { kind: .Other, text: "reading the data files took longer than 10 minutes" } }
+            let footer = match move (try read_footer(key)) {
+                .Ok(f) => move f,
+                // A compaction or a delete took it away; the next listing has what replaced it.
+                .Err(e) => if e.kind == .ObjectNotFound { continue } else { fail e.clone() },
+            }
+            seen.insert(key.clone(), true)
+            let found: Option<FooterColumns> = match footer { .Some(f) => footer_columns(f), .None => .None }
+            let .Some(columns) = move found else {
+                std.Log.warn("A data file has no readable footer; its columns are not in the field schema", [.Str("file", key)])
+                exact = false
+                continue
+            }
+            out.files += 1
+            for name in columns.unknown {
+                std.Log.warn("Field type has no place in a field schema; queries find it only where files have it", [.Str("database", job.database), .Str("measurement", job.measurement), .Str("field", name), .Str("file", key)])
+                exact = false
+            }
+            let list = columns.columns.clone()
+            let removed = clean_fields(mut list)
+            // A query can read a column without a name, but no schema file can have one.
+            if removed.contains("") { exact = false }
+            for i in 0..list.len() {
+                let fold = fold_name(list[i].name)
+                if spelled.get_cloned(fold) is .Some(name) { list[i].name = move name } else { spelled.insert(move fold, list[i].name.clone()) }
+            }
+            let _ = merge_fields(mut out.columns, list, mut out.conflicts)
+        }
+        if !all { break }
+        if !fresh { out.complete = exact && out.files > 0; break }
+    }
+    let _ = clean_fields(mut out.columns)
+    let sorted: Vec<SchemaColumn> = [c.clone() for c in out.columns if c.name == "time"]
+    let others: Vec<SchemaColumn> = [c.clone() for c in out.columns if c.name != "time"]
+    others.sort_by { x, y => x.name.cmp(y.name) }
+    sorted.append_move(move others)
+    out.columns = move sorted
+    out
+}
+
+/// The files that are asked, the newest first, and whether these are all. With more than `most`, a day has its daily
+/// files, else its compacted ones, and the newest other file of each hour.
+fn sample_files(prefix: str, keys: [str], most: u64) -> (Vec<str>, bool) {
+    let files: Vec<str> = [k.clone() for k in keys if k.ends_with(".parquet") && !last_part(k).starts_with(".")]
+    files.sort_by { x, y => y.cmp(x) }
+    if files.len() <= most { return (move files, true) }
+    let days: Vec<str> = []
+    let known_days: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let daily: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    let compacted: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    let others: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    let hours: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for k in files {
+        let rest = k[prefix.len()..k.len()].clone()
+        let slashes = std.bytes.count_byte(std.bytes.of_str(rest), '/')
+        let hour = if slashes >= 3 { rest[0..rest.len() - last_part(rest).len()].clone() } else { rest.clone() }
+        let day = if slashes >= 3 { first_parts(rest, 3) } else { rest.clone() }
+        if !known_days.contains(day) { known_days.insert(day.clone(), true); days.push(day.clone()) }
+        let name = last_part(k)
+        if name.contains("_daily") { add_to(mut daily, day, k) }
+        else if name.contains("_compacted") { add_to(mut compacted, day, k) }
+        else if !hours.contains(hour) {
+            hours.insert(move hour, true)
+            add_to(mut others, day, k)
+        }
+    }
+    days.sort_by { x, y => y.cmp(x) }
+    let out: Vec<str> = []
+    for day in days {
+        let merged = daily.get_cloned(day) ?? compacted.get_cloned(day) ?? []
+        for k in merged { out.push(k.clone()) }
+        for k in others.get_cloned(day) ?? [] { out.push(k.clone()) }
+        if out.len() >= most { break }
+    }
+    let every = out.len() == files.len()
+    out.truncate(most)
+    (move out, every && out.len() == files.len())
+}
+
+priv fn add_to(mut m: std.BTreeMap<str, Vec<str>>, day: str, key: str) {
+    let list = m.get_cloned(day) ?? []
+    list.push(key.clone())
+    m.insert(day.clone(), move list)
+}
+
+/// The first `n` components of a path.
+priv fn first_parts(path: str, n: u64) -> str {
+    let left = n
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            left -= 1
+            if left == 0 { return path[0..i].clone() }
+        }
+    }
+    path.clone()
+}

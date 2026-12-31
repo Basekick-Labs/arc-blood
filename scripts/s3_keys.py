@@ -4,7 +4,7 @@
     python3 scripts/s3_keys.py target/arc
 
 A service like that of ECS gives the keys, and a proxy before SeaweedFS (scripts/fetch-seaweedfs.sh) refuses those that
-have ended, as AWS does. The keys change while the server writes and queries, also in the middle of a query. Then the
+have ended, as AWS does. The keys change while the server writes and queries, also in the middle of a query and of a DELETE. Then the
 service fails until the keys have ended, and comes back: every acknowledged row has to be there once, without a
 start. No key may show up in the log or in an answer. SLOW=1 also waits for the start to give up.
 """
@@ -77,7 +77,7 @@ assert store.call('PUT', '/keys')[0] in (200, 409)
 service = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Service); threading.Thread(target=service.serve_forever, daemon=True).start()
 d = tempfile.mkdtemp(prefix='arc-s3-keys-'); port = free_port(); heard = []
 with open(d + '/proof', 'w') as f: f.write(PROOF + '\n')
-env = {'PATH': '/usr/bin:/bin', 'HOME': d, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_SERVER_PORT': str(port), 'ARC_AUTH_ENABLED': 'false', 'ARC_STORAGE_BACKEND': 's3', 'ARC_STORAGE_S3_BUCKET': 'keys', 'ARC_LOG_LEVEL': 'debug', 'ARC_DATABASE_THREAD_COUNT': '4',
+env = {'PATH': '/usr/bin:/bin', 'HOME': d, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_SERVER_PORT': str(port), 'ARC_AUTH_ENABLED': 'false', 'ARC_DELETE_ENABLED': 'true', 'ARC_STORAGE_BACKEND': 's3', 'ARC_STORAGE_S3_BUCKET': 'keys', 'ARC_LOG_LEVEL': 'debug', 'ARC_DATABASE_THREAD_COUNT': '4',
        'ARC_STORAGE_S3_ENDPOINT': 'http://127.0.0.1:%d' % proxy.port, 'ARC_STORAGE_S3_PATH_STYLE': 'true', 'ARC_WAL_ENABLED': 'true', 'ARC_WAL_RECOVERY_INTERVAL_SECONDS': '2', 'ARC_SERVER_STORAGE_CREDENTIALS_FAIL_READY': 'true',
        'AWS_CONTAINER_CREDENTIALS_FULL_URI': 'http://127.0.0.1:%d/keys' % service.server_port, 'AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE': d + '/proof'}
 log = open(d + '/log', 'ab'); live = None
@@ -94,6 +94,8 @@ def ask(method, path, body=None, headers={}):
 def query(sql): return ask('POST', '/api/v1/query', json.dumps({'sql': sql}), {'content-type': 'application/json'})
 def write(i, m='m'):
     status, text = ask('POST', '/api/v1/write/line-protocol', '%s id=%di %d\n' % (m, i, 1_700_000_000_000_000_000 + i * 3_600_000_000_000), {'x-arc-database': 'k'}); assert status == 204, (status, text)
+def delete(where): return ask('POST', '/api/v1/delete', json.dumps({'database': 'k', 'measurement': 'del', 'where': where, 'confirm': True}), {'content-type': 'application/json'})
+def left(): return query('SELECT count(*), sum(id) FROM k.del')[1].replace(' ', '')
 def flush(): return ask('POST', '/api/v1/write/line-protocol/flush')[0]
 def hot(): return json.loads(ask('GET', '/health')[1])['storage']['hot']
 def until(what, good, most=30):
@@ -137,6 +139,17 @@ print('a query of %.1f s, over %d changes of the keys: %d, with the keys %s' % (
 assert status == 200 and '[[20,190]]' in text and Service.given > before, text[:400]
 proxy.pause = 0
 
+# A DELETE that lasts longer than its first keys: of the rows below 100, one of the two in each file.
+for i in range(10):
+    status, text = ask('POST', '/api/v1/write/line-protocol', 'del id=%di %d\ndel id=%di %d\n' % (i, (t := 1_700_000_000_000_000_000 + i * 3_600_000_000_000), 100 + i, t + 1), {'x-arc-database': 'k'}); assert status == 204, text
+assert flush() == 200
+# The look for the rows is one statement, which has to end with the keys that it began with.
+seen = Service.given; until('new keys', lambda: Service.given > seen)
+proxy.pause, before, began = 0.25, Service.given, time.monotonic()
+status, text = delete('id < 100'); took = time.monotonic() - began; proxy.pause = 0
+print('a DELETE of %.1f s, over %d changes of the keys: %d' % (took, Service.given - before, status))
+assert status == 200 and json.loads(text)['deleted_count'] == 10 and took > LIFE and '[[10,%d]]' % sum(range(100, 110)) in left(), (took, text[:600], left())
+
 # No new keys until the old ones have ended.
 Service.status = 500; until('degraded', lambda: hot()['state'] == 'degraded'); assert flush() == 200 and ask('GET', '/ready')[0] == 200 and hot()['consecutive_errors'] >= 1
 # In the middle of a query: DuckDB itself meets the store's answer then, which has the key in it.
@@ -147,6 +160,7 @@ until('expired', lambda: hot()['state'] == 'expired'); time.sleep(1)
 for _ in range(5): write(n); n += 1
 assert flush() == 500
 status, text = query('SELECT count(*) FROM k.m'); print('with keys that have ended a query answers', status, text[:300]); assert status == 503, text
+status, text = delete('id >= 100'); print('and a DELETE', status, text[:300]); assert status in (500, 503), text
 status, text = ask('GET', '/ready'); assert status == 503 and json.loads(text)['reason'] == 'storage_credentials_expired' and json.loads(text)['tier'] == 'hot', text
 assert ask('GET', '/health')[0] == 200
 Service.status = 200; until('new keys', lambda: hot()['state'] == 'ok', 90)
@@ -154,6 +168,8 @@ assert ask('GET', '/ready')[0] == 200
 def all_there():
     status, text = query('SELECT count(*), count(DISTINCT id) FROM k.m'); return status == 200 and '[[%d,%d]]' % (n, n) in text.replace(' ', '')
 until('the rows that were acknowledged without keys', all_there, 60)
+assert '[[10,' in left()
+status, text = delete('id >= 104'); assert status == 200 and json.loads(text)['deleted_count'] == 6 and '[[4,' in left(), (text, left())
 # DuckDB does not tell its secrets.
 for sql in ('FROM duckdb_secrets()', 'SELECT * FROM duckdb_settings()'): assert query(sql)[0] == 400, sql
 live.send_signal(signal.SIGTERM); assert live.wait(60) == 0

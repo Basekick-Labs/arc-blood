@@ -99,7 +99,7 @@ priv fn Compact.skip(mut c: Compact, d: [u8], t: u8, item: bool, depth: u64) fai
     }
 }
 
-priv struct Element { name: str = "", physical: i64 = -1, children: i64 = 0, converted: i64 = -1, scale: i64 = 0, precision: i64 = 0, logical: Option<arrow.DataType> = .None, text: bool = false }
+priv struct Element { name: str = "", physical: i64 = -1, children: i64 = 0, converted: i64 = -1, scale: i64 = 0, precision: i64 = 0, logical: Option<arrow.DataType> = .None, text: bool = false, repeated: bool = false, logical_id: i64 = 0 }
 
 priv fn Compact.element(mut c: Compact, d: [u8]) -> Element fails { Damaged } {
     let e = Element {}
@@ -113,22 +113,24 @@ priv fn Compact.element(mut c: Compact, d: [u8]) -> Element fails { Damaged } {
             c.skip_bytes(d, n)?
             e.name = std.text.from_utf8_lossy(d[from..from + n])
         } else if t == 5 && last == 1 { e.physical = c.int(d)? }
+        else if t == 5 && last == 3 { e.repeated = c.int(d)? == 2 }
         else if t == 5 && last == 5 { e.children = c.int(d)? }
         else if t == 5 && last == 6 { e.converted = c.int(d)? }
         else if t == 5 && last == 7 { e.scale = c.int(d)? }
         else if t == 5 && last == 8 { e.precision = c.int(d)? }
-        else if t == T_STRUCT && last == 10 { e.logical = c.logical(d, mut e.text)? }
+        else if t == T_STRUCT && last == 10 { e.logical = c.logical(d, mut e.text, mut e.logical_id)? }
         else { c.skip(d, t, false, 0)? }
     }
 }
 
 /// The logical type, when it is one of the three. `text` becomes true for a string.
-priv fn Compact.logical(mut c: Compact, d: [u8], mut text: bool) -> Option<arrow.DataType> fails { Damaged } {
+priv fn Compact.logical(mut c: Compact, d: [u8], mut text: bool, mut id: i64) -> Option<arrow.DataType> fails { Damaged } {
     let out: Option<arrow.DataType> = .None
     let last: i64 = 0
     loop {
         let t = c.field(d, mut last)?
         if t == 0 { return out }
+        id = last
         if t == T_STRUCT && last == 1 { text = true }
         if t != T_STRUCT || !(last == 5 || last == 6 || last == 8) { c.skip(d, t, false, 0)?; continue }
         let which = last
@@ -192,7 +194,56 @@ priv fn Element.plain(e: Element) -> arrow.DataType {
 /// footer is damaged.
 fn footer_types(footer: [u8], all: bool) -> Option<Vec<SchemaColumn>> { match move (try schema_types(footer, all)) { .Ok(v) => .Some(move v), .Err(_) => .None } }
 
-priv fn schema_types(d: [u8], all: bool) -> Vec<SchemaColumn> fails { Damaged } {
+/// The columns of a data file with the types that a schema file can have, also `time`.
+struct FooterColumns {
+    columns: Vec<SchemaColumn> = []
+    /// Columns with other types, by name.
+    unknown: Vec<str> = []
+}
+
+/// `None` when the footer is damaged.
+fn footer_columns(footer: [u8]) -> Option<FooterColumns> {
+    let .Ok(elements) = try top_elements(footer) else { return .None }
+    let out = FooterColumns {}
+    for e in elements {
+        if e.exact() is .Some(t) { out.columns.push(SchemaColumn { name: e.name.clone(), data_type: move t }) } else { out.unknown.push(e.name.clone()) }
+    }
+    .Some(move out)
+}
+
+/// The type that DuckDB gives the column, when a schema file made from data files can have it. As in Go Arc no
+/// unsigned integers, times, nanoseconds without a zone, or nested types.
+priv fn Element.exact(e: Element) -> Option<arrow.DataType> {
+    if e.children > 0 || e.repeated { return .None }
+    if e.fixed() is .Some(t) {
+        return match t {
+            .Timestamp { unit, timezone } =>
+                if !no_zone(timezone) { .Some(utc_micros()) } else if unit is .Nanosecond { .None } else { .Some(.Timestamp { unit: .Microsecond, timezone: .None }) },
+            .Decimal128 { precision, scale } => if precision >= 1 && precision <= 38 && scale >= 0 && scale.to_i64() <= precision.to_i64() { .Some(t.clone()) } else { .None },
+            _ => .Some(t.clone()),
+        }
+    }
+    match e.converted {
+        4 => return .Some(.Utf8),
+        15 => return .Some(.Int8),
+        16 => return .Some(.Int16),
+        -1 | 0 | 17 | 18 | 20 => {}
+        _ => return .None,
+    }
+    match e.logical_id {
+        4 => return .Some(.Utf8),
+        // An integer without its older name, and what a schema file cannot have.
+        10 => if e.converted == -1 { return .None },
+        0 | 1 | 13 => {}
+        _ => return .None,
+    }
+    if e.physical == 7 { return .Some(.Binary) }
+    let t = e.plain()
+    if t is .Null { .None } else { .Some(move t) }
+}
+
+/// The columns of a file, without what is inside lists and structs.
+priv fn top_elements(d: [u8]) -> Vec<Element> fails { Damaged } {
     let c = Compact {}
     let last: i64 = 0
     loop {
@@ -202,7 +253,7 @@ priv fn schema_types(d: [u8], all: bool) -> Vec<SchemaColumn> fails { Damaged } 
         let (n, of) = c.list(d)?
         if n == 0 || of != T_STRUCT { fail Damaged {} }
         let _ = c.element(d)?
-        let out: Vec<SchemaColumn> = []
+        let out: Vec<Element> = []
         // Elements below a column that is a list or a struct.
         let below: i64 = 0
         for _ in 1..n {
@@ -211,10 +262,18 @@ priv fn schema_types(d: [u8], all: bool) -> Vec<SchemaColumn> fails { Damaged } 
             if !top { below -= 1 }
             if e.children < 0 { fail Damaged {} }
             below += e.children
-            if !top || fold_name(e.name) == "time" { continue }
-            let t: arrow.DataType = if e.children > 0 { .Null } else { e.fixed() ?? e.plain() }
-            if all || is_fixed(t) { out.push(SchemaColumn { name: e.name.clone(), data_type: move t }) }
+            if top { out.push(move e) }
         }
         return out
     }
+}
+
+priv fn schema_types(d: [u8], all: bool) -> Vec<SchemaColumn> fails { Damaged } {
+    let out: Vec<SchemaColumn> = []
+    for e in top_elements(d)? {
+        if fold_name(e.name) == "time" { continue }
+        let t: arrow.DataType = if e.children > 0 { .Null } else { e.fixed() ?? e.plain() }
+        if all || is_fixed(t) { out.push(SchemaColumn { name: e.name.clone(), data_type: move t }) }
+    }
+    out
 }

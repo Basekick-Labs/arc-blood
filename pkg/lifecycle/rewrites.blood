@@ -7,7 +7,7 @@ namespace lifecycle
 pub linear struct Rewriting {
     /// The files with rows to delete.
     pub found: Vec<FileRows>
-    /// Which of them have no other rows, by their position like `FileRows.file`.
+    /// Which of them have no other rows, by their position like `FileRows.file`. Empty for an object store.
     pub whole: Vec<u64>
     /// `.None` in tests without DuckDB.
     engine: Option<RewriteEngine>
@@ -41,12 +41,25 @@ pub shareable service RowRewrites {
     fn close(move r: Rewriting)
 }
 
+/// Data files in an object store, for the database of a delete.
+pub shareable service RemoteFiles {
+    /// How to read them, with the keys of this moment. Empty when the files are on a disk.
+    fn stores() -> Vec<query.ObjectStore>;
+    /// The only certificates to trust for them, as a file; empty for those of the system.
+    fn ca_cert_file() -> str;
+}
+
+pub layer RemoteFiles.None: RemoteFiles {
+    fn stores() -> Vec<query.ObjectStore> { [] }
+    fn ca_cert_file() -> str { "" }
+}
+
 /// Each delete has a database of its own. Only so can a wide file be written by one thread and any
 /// file in its order, without changing the queries that run meanwhile. It gets half of the memory of
-/// `main`, but at least 256 MiB. `root` is the storage directory. `idle` is a database that nobody uses
+/// `main`, but at least 256 MiB. `root` is the storage directory, and not used when `RemoteFiles` has stores. `idle` is a database that nobody uses
 /// and whose settings can be changed, see `close_private`. One delete at a time has such a database,
 /// because each comes with its own memory.
-pub layer RowRewrites.DuckDb(main: duckdb.Db, idle: duckdb.Db, root: str): RowRewrites needs { duckdb.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Process, std.Log } {
+pub layer RowRewrites.DuckDb(main: duckdb.Db, idle: duckdb.Db, root: str): RowRewrites needs { RemoteFiles, duckdb.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Process, std.Log } {
     let turn: std.sync.Semaphore = std.sync.Semaphore.new(1)
     fn find(table: Table, anchor: Option<str>, paths: [str], condition: str, most: i64, dir: str, cancel: server.Cancel) -> Rewriting fails { RewriteError } {
         let statement = match query.over_files("SELECT filename, file_row_number", table.database, table.measurement, condition, "\n\t\tLIMIT ${most.saturating_add(1)}", anchor, paths) {
@@ -56,8 +69,10 @@ pub layer RowRewrites.DuckDb(main: duckdb.Db, idle: duckdb.Db, root: str): RowRe
         take_turn(turn, cancel)?
         errdefer turn.release(1)
         let (memory, threads) = main_limits(main) catch { e => fail rewrite_error(e) }
+        let stores = RemoteFiles.stores()
+        let is_remote = !stores.is_empty()
         let settings = query.Settings {
-            max_connections: 1, memory_limit: "${memory}B", thread_count: threads.to_u32(), temp_directory: "$dir/spill", directories: [root.clone(), dir.clone()]
+            max_connections: 1, memory_limit: "${memory}B", thread_count: threads.to_u32(), temp_directory: "$dir/spill", directories: if is_remote { [dir.clone()] } else { [root.clone(), dir.clone()] }, object_stores: stores, ca_cert_file: RemoteFiles.ca_cert_file()
             preserve_insertion_order: true, allocator_background_threads: keeps_background_threads(main), external_file_cache: .Off,
             // `write` changes them for each file. The condition cannot: it was accepted as part of a query on `main`.
             lock_settings: false
@@ -78,7 +93,8 @@ pub layer RowRewrites.DuckDb(main: duckdb.Db, idle: duckdb.Db, root: str): RowRe
         if total > most { fail RewriteError.TooMany }
         found.sort_by(|a, b| a.file.cmp(b.file))
         let whole: Vec<u64> = []
-        if !found.is_empty() {
+        // Nobody uses it for an object store, and the keys that `hits` was made with may have ended.
+        if !found.is_empty() && !is_remote {
             let list = std.text.join([duckdb.literal(query.as_pattern(paths[f.file])) for f in found], ", ")
             let sizes = pairs_on(conn, "SELECT file_name, num_rows::BIGINT FROM parquet_file_metadata([$list])", cancel) catch { e => fail rewrite_error(e) }
             for size in by_position(sizes, paths) catch { why => fail RewriteError.Count { why } } {
@@ -89,6 +105,9 @@ pub layer RowRewrites.DuckDb(main: duckdb.Db, idle: duckdb.Db, root: str): RowRe
     }
     fn write(r: Rewriting, file: u64, output: str, cancel: server.Cancel) -> i64 fails { RewriteError } {
         let .Some(e) = r.engine else { fail RewriteError.Failed { text: "no database" } }
+        // The keys can end during a long delete, and a statement goes on with those that it began with.
+        let stores = RemoteFiles.stores()
+        for i in 0..stores.len() { query.set_secret(e.conn, i, stores[i], .For(std.time.seconds(30))) catch { failed => fail rewrite_error(failed) } }
         write_rest(e, file, output, cancel)?
     }
     fn close(move r: Rewriting) {

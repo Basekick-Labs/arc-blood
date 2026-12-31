@@ -33,6 +33,7 @@ twice, or fewer rows than the one before. At the end everything is compacted onc
 the same. No compaction may drop a row that repeats, because that would hide one that recovery stored twice.
 """
 import atexit, collections, glob, http.client, json, os, random, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
+import lossy_store
 
 BIN, MODE, ROUNDS, SEED = os.path.abspath(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 assert MODE in ('durable', 'queued', 'off'), MODE
@@ -64,55 +65,12 @@ def stopped(*_): raise RuntimeError('stopped by SIGTERM')
 signal.signal(signal.SIGTERM, stopped)
 atexit.register(lambda: live and live.poll() is None and live.kill())
 
-class Proxy:
-    """Between the server and the store. Its port is in the signed requests, and SeaweedFS takes what they say."""
-    def __init__(self, port):
-        self.to, self.faults, self.lost, self.lost_writes, self.dropped = port, False, 0, 0, 0
-        self.rnd, self.socket = random.Random(SEED), socket.create_server(('127.0.0.1', 0), backlog=100)
-        self.port = self.socket.getsockname()[1]
-        threading.Thread(target=self.run, daemon=True).start()
-    def run(self):
-        while True: threading.Thread(target=self.serve, args=(self.socket.accept()[0],), daemon=True).start()
-    def serve(self, client):
-        try:
-            with client:
-                data = b''
-                while b'\r\n\r\n' not in data:
-                    more = client.recv(65536)
-                    if not more: return
-                    data += more
-                head, body = data.split(b'\r\n\r\n', 1)
-                fields = dict(x.lower().split(b':', 1) for x in head.split(b'\r\n')[1:])
-                while len(body) < int(fields.get(b'content-length', 0)):
-                    more = client.recv(1 << 20)
-                    if not more: return
-                    body += more
-                chance = self.rnd.random() if self.faults else 1
-                if chance < 0.05: self.dropped += 1; return
-                lines = [x for x in head.split(b'\r\n') if not x.lower().startswith(b'connection:')]
-                with socket.create_connection(('127.0.0.1', self.to), timeout=60) as store:
-                    store.sendall(b'\r\n'.join(lines + [b'Connection: close', b'', b'']) + body)
-                    answer = b''.join(iter(lambda: store.recv(1 << 20), b''))
-                if chance < 0.15:
-                    self.lost += 1; self.lost_writes += head[:4] in (b'PUT ', b'POST')
-                    return
-                client.sendall(answer)
-        except OSError: pass
-
-if S3:
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'conformance'))
-    import s3
-    def free_port():
-        with socket.socket() as x: x.bind(('127.0.0.1', 0)); return x.getsockname()[1]
-    store = s3.Store(free_port); proxy = Proxy(store.port)
-    assert store.call('PUT', '/kill')[0] in (200, 409)
+if S3: far = lossy_store.LossyStore(SEED); proxy = far.proxy
 
 def keys(d):
     """The names of all files of the server."""
-    if not S3: return [os.path.relpath(x, d + '/data') for x in glob.glob(d + '/data/**/*', recursive=True) if os.path.isfile(x)]
-    bucket, prefix = s3.Bucket.__new__(s3.Bucket), os.path.basename(d) + '/'
-    bucket.store, bucket.name, bucket.prefix = store, 'kill', prefix[:-1]
-    return [k.removeprefix(prefix) for k in bucket.list() if k.startswith(prefix)]
+    if S3: return far.keys(os.path.basename(d) + '/')
+    return [os.path.relpath(x, d + '/data') for x in glob.glob(d + '/data/**/*', recursive=True) if os.path.isfile(x)]
 
 def open_jobs(d):
     if S3: return [k for k in keys(d) if k.startswith('_compaction_state/') and k.endswith('.json')]
@@ -124,8 +82,7 @@ def fetch(d):
     shutil.rmtree(d + '/data', ignore_errors=True)
     for key in keys(d):
         path = os.path.join(d, 'data', key); os.makedirs(os.path.dirname(path), exist_ok=True)
-        status, body = store.call('GET', '/kill/%s/%s' % (os.path.basename(d), key))[:2]; assert status == 200, (key, status)
-        with open(path, 'wb') as f: f.write(body)
+        with open(path, 'wb') as f: f.write(far.get(os.path.basename(d) + '/' + key))
 
 def free(d):
     if os.path.exists(d + '/ballast'): os.remove(d + '/ballast')
@@ -244,8 +201,7 @@ def start(d, port, settings, kill_after=None, may_fail=False):
         ARC_COMPACTION_ENABLED=str(COMPACT).lower(), ARC_COMPACTION_TEMP_DIRECTORY=d + '/jobs', ARC_COMPACTION_HOURLY_SCHEDULE='0 0 30 2 *', ARC_COMPACTION_DAILY_SCHEDULE='0 0 30 2 *', ARC_COMPACTION_HOURLY_MIN_FILES='2', ARC_COMPACTION_DAILY_MIN_FILES='2', ARC_WAL_ENABLED=str(MODE != 'off').lower(), **settings)
     if MODE != 'off': env['ARC_WAL_ACK_MODE'] = MODE
     if S3:
-        env.update(ARC_STORAGE_BACKEND='s3', ARC_STORAGE_S3_BUCKET='kill', ARC_STORAGE_S3_PREFIX=os.path.basename(d), ARC_STORAGE_S3_ENDPOINT='http://127.0.0.1:%d' % proxy.port,
-            ARC_STORAGE_S3_PATH_STYLE='true', ARC_STORAGE_S3_ACCESS_KEY=s3.KEY, ARC_STORAGE_S3_SECRET_KEY=s3.SECRET, ARC_WAL_RECOVERY_INTERVAL_SECONDS='1')
+        env.update(far.settings(os.path.basename(d)), ARC_WAL_RECOVERY_INTERVAL_SECONDS='1')
         # A start gives up when the store does not answer three times.
         proxy.faults = kill_after is not None
     live = subprocess.Popen([BIN], cwd=d, env=env, stdout=open(d + '/log', 'ab'), stderr=subprocess.STDOUT)
