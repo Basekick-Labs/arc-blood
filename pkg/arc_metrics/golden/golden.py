@@ -23,7 +23,7 @@ def record(checkout):
         tar = subprocess.run(["git", "-C", checkout, "archive", "047188b2", "go.mod", "go.sum", "internal/metrics"], check=True, capture_output=True).stdout
         subprocess.run(["tar", "xf", "-", "-C", d], input=tar, check=True)
         (Path(d) / "internal/metrics/golden_test.go").write_text((HERE / "golden_test.go").read_text())
-        subprocess.run(["go", "test", "-run", "TestWriteGolden", "./internal/metrics/"], cwd=d, check=True, env={**os.environ, "GOLDEN_OUT": d, "ARC_TELEMETRY_ENABLED": "false"}, stdout=subprocess.DEVNULL)
+        subprocess.run(["go", "test", "-run", "TestWriteGolden", "./internal/metrics/"], cwd=d, check=True, env={**os.environ, "GOLDEN_OUT": d, "ARC_TELEMETRY_ENABLED": "false", "GOPROXY": "off"}, stdout=subprocess.DEVNULL)
         return (Path(d) / "text").read_text(), json.loads((Path(d) / "json").read_text())
 
 
@@ -50,7 +50,7 @@ def main():
     for name, const in re.findall(r"`([^`\n]+)`.*\npub const (\w+)", source):
         value = RAW[const] if const in RAW else int(shown[name]) if name in shown else snap[name]
         sets.append(f"    Metrics.set({const}, {value})")
-    for name, h in re.findall(r"/// `(\w+)`\n    (\w+)\n", source):
+    for name, h in re.findall(r"/// `(\w+)`.*\n    (\w+)\n", source):
         total, before = [], 0
         for key, value in shown.items():
             if key.startswith(name + "_bucket"):
