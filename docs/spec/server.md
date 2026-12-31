@@ -120,6 +120,32 @@ While the setting is off and authentication is on, the port still holds public r
 - A server that does not get a thread for every worker does not start: exit 1 after at most 10 seconds.
 - **TLS**: 1.3 only, with Blood's `tls.awslc`; Go also accepts 1.2, which Blood does not offer (a 1.2 handshake was refused [O, with the other backend]). Clients that need 1.2 go through a reverse proxy. A certificate or key that cannot be used stops the start; the server never falls back to plain HTTP.
 
+### Certificate and key
+
+`server.tls_enabled`, `server.tls_cert_file` and `server.tls_key_file`. Both files are read before anything is created or a token is shown; a fault prints `TLS configuration error: <text>` and exits 1. As in Go, only the `CERTIFICATE` blocks of the one file and the first private key of the other count, so text around them, `EC PARAMETERS` and one file for both are fine [O]. A value for `server.tls_enabled` that is neither a clear yes nor a clear no, such as `yes`, `on`, `no` or `off`, stops the start; Go Arc reads each of them as off and serves plain HTTP. An empty environment variable counts as not set, as for every setting: then the file decides. A number other than 0 in the file is a yes. With TLS off, a path in one of the two file settings gives a warning. No text and no log line holds a part of the key. For the same reason the value of `tls_cert_file` or `tls_key_file` is shown only when that file exists: someone may have put the key there instead of a path. A pipe, a device and a file above 1 MiB are refused without being read.
+
+These work: RSA with 2048 to 4096 bits (a multiple of 8), P-256 (the fastest), P-384 and Ed25519; PKCS#8, PKCS#1 and SEC 1; the chain of a public CA with the server's certificate first. One that has expired or is not valid yet works too, as in Go, with a warning in the log. A self-signed one:
+
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout arc.key -out arc.crt -days 365 -subj /CN=arc.example.com \
+      -addext subjectAltName=DNS:arc.example.com -addext basicConstraints=critical,CA:FALSE
+
+These work with Go Arc and stop the start here, because Blood's library refuses them [O, each with both]:
+
+| Certificate | What to do |
+|---|---|
+| marked as a CA, which `openssl req -x509` does by default | make it with the line above |
+| X.509 version 1 | the same |
+| P-521, RSA below 2048 or, for the server's own, above 4096 bits, or RSA with the exponent 3 | another key |
+| signed with SHA-1, also a root at the end of the file | have it signed with SHA-256, or leave the root out |
+| the server's own with an extended key usage that is critical, names `anyExtendedKeyUsage` or does not name `serverAuth` | name `serverAuth` alone or with `clientAuth`, not critical, or leave the extension out |
+| the server's own with a key usage that lacks `digitalSignature` or has `keyCertSign` | correct it, or leave the extension out |
+| `CA:TRUE` that is not critical, a critical `subjectAltName` next to a subject, no issuer name, serial number 0 | correct it |
+| the server's own with name constraints | leave them out |
+| a critical extension that the library does not know | leave it out |
+| a file with a certificate that did not sign the one before it | leave it out |
+
+The certificate is read once: a new one needs a restart, as in Go Arc.
+
 ### TLS on a connection (`serve_tls`)
 
 As in Go Arc:
@@ -150,4 +176,4 @@ The port's own rules:
 2. Streaming writer, trailers, abort, client-gone cancel. Done.
 3. CORS, encoded bodies, unauthenticated limit, derived connection limit.
 4. Request logging (done; core.md, section 4) and counters for metrics (done; section 5 there).
-5. TLS 1.3 with `tls.awslc`.
+5. TLS 1.3 with `tls.awslc`. Done.
