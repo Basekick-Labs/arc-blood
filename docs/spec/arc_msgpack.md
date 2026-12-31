@@ -280,8 +280,8 @@ Open: the admission budget, `known_columns` (with the `_schema/` slice of ingest
 
 1. Framing walker and value decoder. Done.
 2. Columnar items, rows, arrays, batches, drops, name filter, both row readers. Done, without a route.
-3. The write route, `/spec` and `/stats`, with gzip and zstd. Done; the server mounts it when the shared write of `pkg/ingest` is there. Until later slices:
-   - `x-arc-wait: visible` always gets the 403 of a server that has the feature turned off, whatever `ingest.wait_visible_enabled` says.
+3. The write route, `/spec` and `/stats`, with gzip and zstd. Done. Until later slices:
+   - `x-arc-wait: visible` always gets the 403 of a server that has the feature turned off, because the server does not start with `ingest.wait_visible_enabled` on yet.
    - No name is reserved for the Iceberg warehouse, and known columns are not looked up. Metrics are not counted.
 4. A reader from columnar bodies straight into typed columns, which also decides hits and misses as Go does. Done.
 5. Raw WAL payloads and replay.
