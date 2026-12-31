@@ -1,0 +1,162 @@
+namespace lifecycle
+
+@derive(std.Json)
+struct ErrorBody { error: str }
+
+priv fn error_answer(status: u16, message: str) -> server.Response {
+    json_answer(status, ErrorBody { error: message.clone() })
+}
+
+priv fn json_answer<T: std.Json>(status: u16, value: T) -> server.Response {
+    server.Response.json(status, gocompat.encode(value))
+}
+
+/// The time all storage calls of one request may take together.
+const REQUEST_NS: u64 = 30_000_000_000
+
+priv fn request_deadline() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + REQUEST_NS }
+
+/// The reason without storage paths.
+priv fn shown(e: StoreError) -> str {
+    match e {
+        .Missing { shown, .. } | .Failed { shown, .. } => shown.clone(),
+    }
+}
+
+/// The full reason. Go Arc shows it to the administrator who creates a database.
+priv fn full(e: StoreError) -> str {
+    match e {
+        .Missing { text, .. } | .Failed { text, .. } => text.clone(),
+    }
+}
+
+/// The client often gets less than the reason, so the log has all of it.
+priv fn log_failure(what: str, database: str, e: StoreError) needs { std.Log } {
+    std.Log.error(what, [.Str("database", database), .Str("error", full(e))])
+}
+
+priv fn answer_list() -> server.Response needs { Store, Viewer, std.Log, std.sys.Clock, std.tasks.Tasks } {
+    let sight = Viewer.sight()
+    if sight == .Unavailable { return error_answer(503, "Permission store unavailable; retry later") }
+    match try list_databases(sight, request_deadline()) {
+        .Ok(databases) => {
+            let count = databases.len()
+            json_answer(200, DatabaseList { databases, count })
+        }
+        .Err(e) => {
+            log_failure("Failed to list databases", "", e)
+            error_answer(500, "Failed to list databases: ${shown(e)}")
+        }
+    }
+}
+
+/// The checks shared by the routes that name a database, in Go Arc's order. The name is the raw
+/// path segment: `%2F` is not decoded.
+priv fn refuse_name(name: str) -> Option<server.Response> needs { Viewer, std.Log } {
+    if name.is_empty() { return .Some(error_answer(400, "Database name is required")) }
+    if !is_safe_segment(name) { return .Some(error_answer(400, "invalid database name ${gocompat.quote(std.bytes.of_str(name))}")) }
+    if is_reserved_root(name) { return .Some(not_found(name)) }
+    if !Viewer.may_enter(name) {
+        std.Log.warn("RBAC denied listing", [.Str("database", name)])
+        return .Some(error_answer(403, "access denied: no read permission for database '$name'"))
+    }
+    .None
+}
+
+priv fn not_found(name: str) -> server.Response { error_answer(404, "Database '$name' not found") }
+
+/// Go Arc does not tell the client why a check failed.
+priv fn refuse_check(what: str, name: str, e: StoreError) -> server.Response needs { std.Log } {
+    log_failure(what, name, e)
+    error_answer(500, what)
+}
+
+priv fn refuse_measurements(name: str, e: StoreError) -> server.Response needs { std.Log } {
+    log_failure("Failed to list measurements", name, e)
+    error_answer(500, "Failed to list measurements: ${shown(e)}")
+}
+
+priv fn answer_get(name: str) -> server.Response needs { Store, Viewer, std.Log, std.sys.Clock } {
+    if refuse_name(name) is .Some(refusal) { return refusal }
+    let deadline = request_deadline()
+    if Store.spelling_error(name) is .Some(text) { return error_answer(400, text) }
+    match try database_exists(name, deadline) {
+        .Err(e) => return refuse_check("Failed to check database", name, e),
+        .Ok(false) => return not_found(name),
+        .Ok(true) => {}
+    }
+    match try list_measurements(name, deadline) {
+        .Err(e) => refuse_measurements(name, e),
+        .Ok(all) => json_answer(200, DatabaseInfo {
+            name: name.clone(),
+            measurement_count: Viewer.readable(name, all).len(),
+            created_at: "",
+        }),
+    }
+}
+
+/// Does not check the spelling of the name first, as `answer_get` does. The directory listing refuses
+/// it instead, so the same mistake is a 500 here and a 400 there, as in Go Arc.
+priv fn answer_measurements(name: str) -> server.Response needs { Store, Viewer, std.Log, std.sys.Clock } {
+    if refuse_name(name) is .Some(refusal) { return refusal }
+    let deadline = request_deadline()
+    let marked = match try marker_exists(name, deadline) {
+        .Ok(found) => found,
+        .Err(e) => return refuse_check("Failed to check database", name, e),
+    }
+    let all = match try list_measurements(name, deadline) {
+        .Ok(names) => names,
+        .Err(e) => return refuse_measurements(name, e),
+    }
+    // Decided on every name, so that a caller who may read none gets an empty list, not a 404.
+    if !marked {
+        if all.is_empty() { return not_found(name) }
+        match try has_content(name, deadline) {
+            .Err(e) => return refuse_check("Failed to check database", name, e),
+            .Ok(false) => return not_found(name),
+            .Ok(true) => {}
+        }
+    }
+    let measurements = [Measurement { name: n.clone() } for n in Viewer.readable(name, all)]
+    let count = measurements.len()
+    json_answer(200, MeasurementList { database: name.clone(), measurements, count })
+}
+
+const INVALID_NAME: str = "Invalid database name: must start with a letter and contain only alphanumeric characters, underscores, or hyphens (max 64 characters)"
+
+priv fn answer_create(req: server.Request) -> server.Response needs { Store, std.Log, std.sys.Clock } {
+    let name = match try requested_name(req) {
+        .Ok(n) => n,
+        .Err(e) => return error_answer(400, "Invalid request body: ${e.message}"),
+    }
+    if name.is_empty() { return error_answer(400, "Database name is required") }
+    if !gocompat.is_database_name(std.bytes.of_str(name)) { return error_answer(400, INVALID_NAME) }
+    if is_reserved_database(name) { return error_answer(400, "Database name '$name' is reserved") }
+    let deadline = request_deadline()
+    if Store.spelling_error(name) is .Some(text) { return error_answer(400, text) }
+    match try database_exists(name, deadline) {
+        .Err(e) => return refuse_check("Failed to check if database exists", name, e),
+        .Ok(true) => return error_answer(409, "Database '$name' already exists"),
+        .Ok(false) => {}
+    }
+    let marker = "{\"created_at\":\"${now_seconds()}\"}"
+    match try Store.write(marker_key(name), marker, deadline) {
+        .Err(e) => {
+            log_failure("Failed to create database", name, e)
+            return error_answer(500, "Failed to create database: ${full(e)}")
+        }
+        .Ok(_) => {}
+    }
+    // Read again, as Go Arc does: a slow write can make this later than the marker.
+    json_answer(201, DatabaseInfo { name, measurement_count: 0, created_at: now_seconds() })
+}
+
+/// UTC now, whole seconds.
+priv fn now_seconds() -> str needs { std.sys.Clock } { gocompat.rfc3339(std.sys.Clock.wall().ns) }
+
+/// The `name` of a create request, empty if the body has none.
+priv fn requested_name(req: server.Request) -> str fails { gocompat.BadBody } {
+    let fields = [gocompat.BodyField { name: "name", go_name: "Name", kind: .Str }]
+    let body = gocompat.parse_body(req.header("Content-Type") ?? "", req.body.view_of(), "api.CreateDatabaseRequest", fields)?
+    body.str("name") ?? ""
+}

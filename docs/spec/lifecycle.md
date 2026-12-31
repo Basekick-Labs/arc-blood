@@ -1,0 +1,314 @@
+# Lifecycle: databases, delete, retention, continuous queries, schedulers
+
+Reference: Go Arc at commit 047188b2. Paths are relative to that repo.
+**[run]** = observed by calling a build of that commit (local storage, single node, auth off and on). **[read]** = taken from the source only. Untagged lines are [read].
+
+Scope is a single node. Cluster and cold-tier behaviour is listed in section 9 and is not in the slices.
+
+## 1. Shared rules
+
+- Errors are `{"error":"..."}`, except `/api/v1/delete`, which always answers with its own struct (section 4). [run]
+- An unparsable body is 400 `Invalid request body: <Go parser text>`. The text comes from Go's encoding/json, e.g. `invalid character 'b' looking for beginning of object key string`. No body and no content type gives `Unprocessable Entity`; an empty JSON body gives `unexpected end of JSON input`. [run]
+- JSON is Go's encoding/json: keys match case-insensitively (`{"NAME":"x"}` works [run]), unknown keys are ignored, a repeated key keeps the last value, and `<`, `>`, `&` are written as `\u003c`, `\u003e`, `\u0026` [run].
+- Object key order: structs in declaration order, maps sorted by key. Bodies below show the real order. [run]
+- Routes ignore case and a trailing slash. A path parameter is **not** percent-decoded: `/databases/a%2Fb` answers 404 `Database 'a%2Fb' not found`. [run]
+- 405 body: `{"error":"Method Not Allowed"}`. Unregistered path: 404 `{"error":"Cannot GET /api/v1/retention"}`. [run]
+- Auth (when on): no token is 401 `{"error":"Authentication required","success":false}`; a token without admin is 403 `{"error":"Permission denied: admin required","success":false}`. [run]
+
+| Route group | Level |
+|---|---|
+| GET `/api/v1/databases` | any read grant (list is filtered by RBAC) |
+| GET `/api/v1/databases/:name`, `/:name/measurements` | read on that resource |
+| POST and DELETE `/api/v1/databases...` | admin |
+| `/api/v1/delete`, `/api/v1/delete/config` | admin |
+| `/api/v1/retention...`, `/api/v1/continuous_queries...` | admin |
+| GET `/api/v1/schedulers` | any valid token |
+| POST `/api/v1/schedulers/cq/reload`, `/retention/trigger` | admin |
+
+### Config
+
+| Key | Default | Effect |
+|---|---|---|
+| `delete.enabled` | false | gates row delete and DELETE database |
+| `delete.confirmation_threshold` | 10000 | see 4.2 |
+| `delete.max_rows_per_delete` | 1000000 | see 4.2 |
+| `delete.time_pruning` | true | read only the partitions the WHERE time range can touch |
+| `retention.enabled`, `continuous_query.enabled` | true | false: routes are not registered at all (404) [run] |
+| `retention.db_path`, `continuous_query.db_path` | `./data/arc.db` | same file as auth by default |
+| `scheduler.retention_schedule` | `0 3 * * *` | 5-field cron, local time |
+
+Env form is `ARC_` + key upper-cased with `.` as `_` (`ARC_DELETE_ENABLED`). (`internal/config/config.go:3117-3190`)
+
+### Names
+
+- Create-time database rule: `^[a-zA-Z][a-zA-Z0-9_-]*$`, max 64. Measurement: same pattern, max 128 (`lineprotocol.go:60-68`).
+- Path-segment rule (reads, delete, retention): no empty, `.`, `..`, NUL, `/`, `\`, no leading dot, at most 250 bytes (`storage/local.go:1397`, `api.isSafeStoragePathSegment`).
+- Glob rule, wherever a name reaches `read_parquet`: none of `* ? [ ] { }` (`storage/local.go:1431`).
+- Roots starting with `_` or `.` are Arc's own and are never databases (`storage/util.go:220`). In use here: `_schema`, `_compaction_state`, `_delete_retired`.
+- On a volume that folds case, creating `DEMO` beside `demo` is 400 `database "DEMO" exists in storage as "demo": this storage volume does not distinguish names that differ only in case, so use the existing spelling`. [run]
+
+## 2. SQLite tables
+
+Same handle as auth when the paths resolve to one file (`auth.go:2327`); otherwise a separate file opened with WAL, `busy_timeout=5000`, `foreign_keys=ON`, immediate transactions, directory mode 0700. The shared file is 0600; a separate file and its `-wal` and `-shm` get the process umask, typically 0644. [run] **Deliberate difference:** the port makes those 0600 too, also when they already exist with a looser mode.
+
+```sql
+CREATE TABLE retention_policies (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, database TEXT NOT NULL,
+  measurement TEXT, retention_days INTEGER NOT NULL, buffer_days INTEGER DEFAULT 7, is_active BOOLEAN DEFAULT TRUE,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE retention_executions (id INTEGER PRIMARY KEY AUTOINCREMENT, policy_id INTEGER NOT NULL,
+  execution_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP, status TEXT NOT NULL, deleted_count INTEGER DEFAULT 0,
+  cutoff_date TIMESTAMP, execution_duration_ms FLOAT, error_message TEXT,
+  FOREIGN KEY (policy_id) REFERENCES retention_policies (id));
+CREATE TABLE continuous_queries (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, description TEXT,
+  database TEXT NOT NULL, source_measurement TEXT NOT NULL, destination_measurement TEXT NOT NULL, query TEXT NOT NULL,
+  interval TEXT NOT NULL, tag_columns TEXT, retention_days INTEGER, delete_source_after_days INTEGER,
+  is_active BOOLEAN DEFAULT TRUE, last_processed_time TIMESTAMP,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE continuous_query_executions (id INTEGER PRIMARY KEY AUTOINCREMENT, query_id INTEGER NOT NULL,
+  execution_id TEXT NOT NULL, execution_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP, status TEXT NOT NULL,
+  start_time TIMESTAMP NOT NULL, end_time TIMESTAMP NOT NULL, records_read INTEGER, records_written INTEGER DEFAULT 0,
+  execution_duration_seconds FLOAT, error_message TEXT, FOREIGN KEY (query_id) REFERENCES continuous_queries (id));
+CREATE INDEX idx_cq_executions_query_id ON continuous_query_executions (query_id);
+```
+
+- `tag_columns` is a JSON array in text, or NULL. Older files lack it: run `ALTER TABLE continuous_queries ADD COLUMN tag_columns TEXT` and ignore "duplicate column".
+- Two text forms of time live in these tables: `CURRENT_TIMESTAMP` columns hold `2026-12-31 04:31:13`; values Arc binds (`start_time`, `end_time`, `last_processed_time`) hold `2026-12-31T04:31:13Z`. The API prints both as `2026-12-31T04:31:13Z`. [run] Accept both on read; never compare one form with the other in SQL.
+- Go Arc also creates, on every node: `retention_policies_dormant`, `retention_executions_dormant`, `retention_cluster_ids`, `retention_cluster_state`, `continuous_queries_dormant`, `continuous_query_executions_dormant`, `continuous_query_cluster_ids`, `cq_cluster_state` [run]. They are only used in a cluster (`retention.go:403`, `cq_cluster.go`). Leave them alone in an existing file; do not create them until the cluster port.
+
+## 3. Databases (`internal/api/databases.go`)
+
+A database exists if `<db>/.arc-database` exists or it holds at least one file (1957). The marker is `{"created_at":"2026-12-31T04:30:03Z"}`, mode 0600, no newline. [run]
+
+| Call | Answer |
+|---|---|
+| GET `/databases` | 200 `{"databases":[{"name":"demo","measurement_count":2}],"count":1}`, sorted; none: `[]` [run] |
+| POST `/databases` `{"name":"demo"}` | 201 `{"name":"demo","measurement_count":0,"created_at":"..."}` [run] |
+| GET `/databases/:name` | 200 `{"name":"demo","measurement_count":2}` [run] |
+| GET `/databases/:name/measurements` | 200 `{"database":"demo","measurements":[{"name":"cpu"}],"count":1}` [run] |
+| DELETE `/databases/:name?confirm=true` | 200, below |
+
+- Create errors, in order: `Database name is required`; `Invalid database name: must start with a letter and contain only alphanumeric characters, underscores, or hyphens (max 64 characters)`; `Database name 'System' is reserved` (`system` and `internal`, any case; `_internal` is on the list too, but the name rule refuses it first [run]); all 400. Then 409 `Database 'demo' already exists`. [run]
+- Get and measurements: leading dot is 400 `invalid database name ".x"`; `_schema` and unknown names are 404 `Database 'nope' not found`. [run]
+- A create also takes `application/x-www-form-urlencoded` (`name=demo`) and a content type with parameters; `text/plain` or none is `Unprocessable Entity`. `{"name":null}` and a `null` body count as an empty name. [run]
+- Without a read grant on the database, get and measurements are 403 `access denied: no read permission for database 'demo'`, decided after the name checks and before storage is asked. If the grants cannot be read, the list is 503 `Permission store unavailable; retry later`, and get and measurements are 403. These are the handler's own answers; the route check below normally answers first.
+- **Quirk:** on a volume that folds case, a name in another spelling is 400 for get, create and delete, but `/measurements` answers 500 `Failed to list measurements: invalid prefix: database "LIVE" exists in storage as "live": ...`. [run]
+- The route's own read check runs before the name check: a caller without access gets 403 `{"error":"Permission denied: read required","success":false}` even for a malformed name. If the grants cannot be read, a read-anything check is 503 `{"error":"Permission store unavailable; retry later","reason":"hub_unavailable","success":false}`. It also reads `x-arc-measurement` and `?measurement=` (`auth/middleware.go:289-337`).
+- Storage failures: list 500 `Failed to list databases: <text>`; get and measurements 500 `Failed to check database` or `Failed to list measurements: <text>`; create 500 `Failed to check if database exists` or `Failed to create database: <text>`. List, get and measurements replace storage paths by `<path>`; create shows them. [run] In the list, a database whose check fails is listed.
+- A bucket that does not exist yet reads as empty, except for the full file listing in the list call.
+- The local backend's listing leaves out dot-named files; the object stores return them, so there a database holding only `db/.foo` exists.
+- The list checks databases that hold no file 16 at a time (2087).
+- Iceberg: directories of the warehouse are hidden from every listing, and a database named after one is refused (68-125). Not in slice 1: the port has no Iceberg export yet. On a store that Go Arc exported to, the port lists the warehouse as databases until then.
+- **Quirk:** a file lying directly in a database directory counts as a measurement in the list, not in `/measurements`. [run]
+- **Quirk, the list counts files, get and measurements count directories.** After every `cpu` file is deleted its empty directories remain: `/databases/demo/measurements` still lists `cpu` (count 2) while `/databases` says `measurement_count` 1. [run]
+- A database without a marker disappears when its last file goes, even if directories remain. [run]
+- List walks the whole storage listing once to count (1714). All storage calls of one request share a 30 s limit.
+
+DELETE order (1068): 403 `Delete operations are disabled. Set delete.enabled=true in arc.toml to enable.`; name check; 400 `Confirmation required. Add ?confirm=true to delete the database.` (only the exact text `true`: `TRUE` fails); 403 `Cannot delete reserved database '_schema'`; 404. [run] Then:
+
+1. Flush the ingest buffer for the database. Failure: 503, `Retry-After: 30`, `database deletion rejected: <err>; retry shortly`.
+2. Delete all files (batch, then one by one), then staged partial uploads. Time limit 30 s x (files + 2).
+3. Only if nothing failed: drop the `_schema/<db>` anchors and the buffer's memory of the database, delete the marker, remove empty directories bottom-up (also `_schema/<db>` and `_compaction_state/<tier>/<db>`), clear query caches.
+4. 200 `{"cold_files_deleted":0,"files_deleted":2,"hot_files_deleted":1,"message":"Database 'demo' deleted successfully"}`. [run]
+   **Quirk:** `files_deleted` counts the marker and partials, `hot_files_deleted` does not.
+5. Any failure: 500 `{"error":"Partial deletion - some files could not be deleted","deleted_count":n,"errors":["file: err"]}`; the marker stays so a retry works.
+
+## 4. Row delete (`internal/api/delete*.go`)
+
+GET `/delete/config`: `{"enabled":true,"confirmation_threshold":10000,"max_rows_per_delete":1000000, "implementation":"rewrite-based","performance_impact":{"deletes":"expensive (file rewrites)","queries":"zero overhead","writes":"zero overhead"}}` [run]
+
+POST `/delete` takes `{database, measurement, where, dry_run, confirm}` (`allow_unreachable` is cluster only). It answers:
+
+```json
+{"success":true,"deleted_count":1,"affected_files":1,"rewritten_files":1,"execution_time_ms":26,"dry_run":false,"files_processed":["cpu_..._497785000.parquet"]}
+```
+
+Optional keys after `files_processed`, omitted when empty: `failed_files`, `unreachable_files`, `unflushed_nodes`, `cold_deleted_files`, `cold_files`, `cold_rows_not_deleted`, `cold_not_examined`, `error`.
+**Quirks [run]:** `files_processed` is `null` in errors and `[]` when nothing matched; an error from a dry run says `"dry_run":false`; a file deleted whole still counts in `rewritten_files`; names listed are the files before the rewrite.
+
+### 4.1 Checks, in order (444-1057)
+
+1. 403 disabled. 400 `database is required`, `measurement is required`, `database name contains invalid characters`, `database name is reserved for Arc's own storage`, `measurement name contains invalid characters`. [run]
+2. Turn Unicode spaces into ASCII; rewrite `cpu.host` to `host` (`delete_qualifier.go:31`).
+3. WHERE rules (4.3), 400.
+4. Full-table WHERE without `confirm`: 400 `Full table delete detected (WHERE 1=1). Set confirm=true to proceed.`
+   **Quirk:** this applies to dry runs too. [run]
+5. Real run without `confirm`: 400 `Confirmation required for delete operation. Set confirm=true or use dry_run=true to preview.` [run]
+6. Real run: flush this measurement first (`delete_records.go:80`); on failure 503, `Retry-After: 30`, `Delete rejected: ...; retry shortly`.
+
+### 4.2 Count, limits, answer
+
+- No matching rows, no such measurement or no such database: 200 with zeros and `[]`. [run]
+- Over `max_rows_per_delete`: 400 `Delete would affect %d rows, exceeding maximum of %d. Adjust delete.max_rows_per_delete in arc.toml or refine WHERE clause.`
+- Over the threshold without `confirm`: 400 `Delete would affect %d rows (threshold: %d). Set confirm=true to proceed.` Only a dry run can reach it, because of check 5.
+- Dry run: 200, `deleted_count` is what would go, `rewritten_files` 0. [run]
+- Some files failed: 207, `success:false`, `error` `%d of %d files failed to process`, `failed_files`.
+- A column no file has: matches nothing, 200. [run] DuckDB type, function and syntax errors: 500 `Failed to find affected files: could not count the rows of <key>: <DuckDB text>`. [run]
+- **Quirk:** `where: "WHERE 1=1"` with `confirm` passes the full-table check and then fails 500 with a parser error. [run]
+
+### 4.3 WHERE rules (`checkWhereClause`, 1092), first hit wins
+
+String literals are masked before pattern checks, except the parenthesis count, which sees them.
+
+1. Empty: `WHERE clause is required. To delete all data, use WHERE clause '1=1' with confirm=true` [run]
+2. Unquoted backtick; `__STR_`, `__IDENT_`, `__FROM_MASK_`; Unicode space (texts at `query.go:336-347`)
+3. `;`, `--`, `/*`: `WHERE clause contains forbidden pattern: ;` [run]
+4. Whole words, any case: DROP DELETE INSERT UPDATE EXEC EXECUTE UNION SELECT CREATE ALTER COPY ATTACH DETACH LOAD INSTALL PRAGMA CALL SET: `WHERE clause contains forbidden keyword: SELECT` [run]
+5. `U&` escapes; file functions `WHERE clause contains forbidden file I/O function: read_parquet()` [run]; dynamic SQL functions; side-effect functions; query-table macros; a string literal where a table goes (`query.go:3756-4025`)
+6. `WHERE clause has unmatched quotes`, `WHERE clause has unmatched parentheses` [run]
+
+Full table means the trimmed, upper-cased text, after an optional `WHERE `, is `1=1`, `TRUE` or `1`. `1 = 1` is not caught. Steps 2 and 5 are the query unit's validators. Reuse them; do not write a second copy.
+
+### 4.4 Which files
+
+- Take the time range of `SELECT * FROM t WHERE <where>` with the query unit's extractor, widen it by 1 h, keep files whose `YYYY/MM/DD/HH/` or `YYYY/MM/DD/` path overlaps. Unknown path shapes are kept (`delete_window.go:58-122`).
+- `now()` and friends are pinned once per request. `current_timestamp`, `localtimestamp`, `current_date`, `current_time`, `localtime` mean a **column** if any file or the schema anchor has one by that name, otherwise the pinned time (`delete_time_keywords.go`). If that cannot be decided: 503.
+- Count in groups of 64 files (`delete_window.go:212`): `SELECT filename, COUNT(*) FROM read_parquet([...], hive_partitioning=false, filename=true, union_by_name=true) WHERE ... GROUP BY filename HAVING COUNT(*)>0`. When a group fails to bind, retry it with one file that did bind added for its schema; with no such file, it matches nothing.
+- Use a connection with `parquet_metadata_cache=false` and discard it after.
+
+### 4.5 Rewrite (`delete.go:1452-1711`), one at a time per process
+
+1. Survivors are `WHERE NOT COALESCE((<where>), false)`: a row whose clause is NULL is **kept**.
+2. No survivors: delete the file. Otherwise COPY to `<dir>/.tmp/<name>.new`.
+3. Rename to `<name without any earlier _rewrite_N>_rewrite_<unix nanos>.parquet` and fsync. Repeated deletes replace the suffix rather than stacking it. [run] The nanos must be unique in the process (`storage/filename.go:70`).
+4. Write the journal record, delete the old file (retry after 100 ms and 400 ms), delete the record.
+
+COPY options: `FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL 3, ROW_GROUP_SIZE 122880`, insertion order preserved, and `KV_METADATA` carrying over only `arc:tags`, `arc:dedup_exact`, `arc:decimals`, `arc:dedup_time`.
+
+A file too wide for the shared memory limit goes to a private one-thread DuckDB instance with half the memory, at least 256 MB (`delete_rewrite_wide.go:84-252`). Its scratch directories `delete-rewrite-*` are removed at startup.
+
+**Journal.** Key `_delete_retired/<first 16 bytes of sha256(path), hex>.json`, body `{"v":1,"path":"<old key>", "replaced_by":"<new key>","at":"<RFC3339>"}`. A record counts only if it is stored under its own path's key and the path is a `.parquet` file at least three segments deep outside reserved roots (`storage/delete_retired.go`).
+
+- At start and every minute, delete each recorded old file still present, then its record (`delete_leftovers.go:632,705`).
+- Before counting, leave out journaled old files. Among files sharing one name apart from `_rewrite_N`, keep the one with the fewest rows; on a tie, keep all and warn (244-318).
+- After any change, clear the query caches: a cached file list naming a removed file breaks queries.
+
+## 5. Retention (`internal/api/retention.go`)
+
+```json
+{"id":2,"name":"p3","database":"auto","measurement":"old","retention_days":20,"buffer_days":5,"is_active":true,"last_execution_time":null,"last_execution_status":null,"last_deleted_count":null,"created_at":"2026-12-31T04:30:28Z","updated_at":"2026-12-31T04:30:28Z"}
+```
+
+| Call | Answer (all [run]) |
+|---|---|
+| GET `/retention` | array, newest first; **none: `null`** |
+| POST `/retention` | 201 policy; duplicate 400 `Retention policy with name 'p1' already exists` |
+| GET `/retention/:id` | 200; 404 `Retention policy not found`; 400 `Invalid policy ID` |
+| PUT `/retention/:id` | 200 policy; `{}` 400 `no fields to update`; duplicate 400 `... with name "p3" already exists` (double quotes) |
+| DELETE `/retention/:id` | 200 `{"message":"Retention policy deleted successfully"}`; also deletes its executions |
+| GET `/retention/:id/executions?limit=50` | 200 `{"executions":[],"policy_id":2}`, newest first |
+| POST `/retention/:id/execute` | below |
+
+- **Defaults on create are `buffer_days` 0 and `is_active` false**, not the column defaults 7 and TRUE. [run]
+- PUT changes only the keys present. `measurement: null` or `""` means the whole database. Other nulls are 400 `name may not be null`. An implementation must tell absent, null and value apart. [run]
+- Other 400 texts: `name is required`, `database is required`, `retention_days must be greater than 0`, `buffer_days may not be negative`, `retention_days must be greater than buffer_days` (also checked against stored values on PUT) [run], `invalid database name "a/b": may not be empty, contain a separator, or start with a dot` [run], `database name "_x" is reserved for Arc's own storage` [run], `invalid measurement name %q: may not contain a separator or start with a dot`.
+
+Execute takes `{dry_run, confirm}`: 400 `Confirmation required for retention policy execution. Set confirm=true`; 400 `Retention policy is not active`. A missing body is 400. **It works without a licence** (only the scheduler is gated).
+
+```json
+{"policy_id":2,"policy_name":"p3","deleted_count":1,"files_deleted":1,"execution_time_ms":2,"dry_run":true,"cutoff_date":"2026-12-06T04:30:28Z","affected_measurements":["old"]}
+```
+
+- Cutoff is now (UTC) minus `retention_days + buffer_days` days. A file goes only if its whole content is older: `MAX(time) < cutoff`, asked of DuckDB per file. `deleted_count` is rows. [run]
+- Files that cannot be read are logged and skipped. `affected_measurements` lists every measurement looked at, even if nothing was deleted [run]; its order is not fixed in Go. `skipped_files` and `skipped_reason` appear when keys were unusable.
+- Chunks of 1000 files; the policy is re-read before deleting, and a change gives 409. Other failures: 500 `retention aborted at measurement %q: ...`.
+- Empty directories are removed up to the measurement directory, which stays. [run]
+- Dry runs record nothing. Runs record `running`, then `completed`, `completed_with_errors` or `failed`; `error_message` is `""`, not null, on success. [run]
+
+## 6. Continuous queries (`internal/api/continuous_query.go`)
+
+```json
+{"id":3,"name":"ok","description":null,"database":"prod","source_measurement":"cpu","destination_measurement":"cpu_1h","query":"...","interval":"1h","tag_columns":["host"],"retention_days":null,"delete_source_after_days":null,"is_active":true,"last_execution_time":null,"last_execution_status":null,"last_processed_time":null,"last_records_written":null,"created_at":"...","updated_at":"..."}
+```
+
+The calls mirror retention, with `Continuous query not found`, `Invalid query ID`, `Continuous query deleted successfully` and `{"executions":[...],"query_id":2}`. Differences:
+
+- GET list takes `database` and `is_active` (anything but `true` means false). None: `null`. [run]
+- **`is_active` defaults to true.** `retention_days` and `delete_source_after_days` are stored; no code read here uses them.
+- **`interval` is not checked on create:** `"banana"` is accepted (201) and the job never starts. [run]
+- 400 texts [run]: `query must contain {start_time} and {end_time} placeholders`; `invalid query: Dangerous SQL operation not allowed` (query unit's `ValidateSQLRequest`); `invalid destination_measurement: must start with a letter and contain only alphanumeric characters, underscores, or hyphens`; `invalid source_measurement: ...` for a dot or glob character; the create-time database rule with a lower-case `invalid database name: must start...`; `tag column "time" is reserved: time is always part of the dedup key and must not be listed`; `invalid tag column "_a": names starting with an underscore are not stored`; `invalid tag column "a b": only alphanumeric, underscore, and hyphen are allowed`.
+
+Execute takes `{start_time, end_time, dry_run}`, no `confirm`, no licence:
+
+```json
+{"query_id":3,"query_name":"ok","execution_id":"cq-exec-70f66cc9","status":"completed","start_time":"2026-12-31T03:31:13Z","end_time":"2026-12-31T04:31:13Z","records_read":null,"records_written":2,"execution_time_seconds":0.0028645,"destination_measurement":"cpu_1h","dry_run":false,"executed_at":"2026-12-31T04:31:13Z"}
+```
+
+- Start: given, else the watermark (`last_processed_time`), else one hour ago. End: given, else now, cut to the second.
+- 400 [run]: `Invalid start_time format`, `start_time must be before end_time`, `end_time may not be more than a minute in the future`, `Continuous query is not active`.
+- Placeholders become `'2026-12-31T03:31:13Z'`, quotes included. Dry run: status `dry_run` plus `executed_query`. [run]
+- An empty window since the watermark: 200, 0 records, `execution_id` `""`, no history row. [run]
+- Failure: 500 `Execution failed: <reason>`, a `failed` history row, watermark unchanged. [run]
+- Success writes the history row and the watermark in one transaction. **Quirk:** an explicit older window moves the watermark **back**, so the next run covers everything since and writes those results again. [run]
+- One run at a time per query, 10-minute limit. Scheduled runs use `cq-sched-<8 hex>`.
+
+Running the query (1447-1740):
+
+1. Replace `FROM db.measurement` with `read_parquet(..., union_by_name=true)`, schema anchor first, skipping files an open compaction owns. JOIN and quoted names are not rewritten.
+2. No `time` column in the result: every row gets the window start. **Quirk:** the first run's default start keeps its microseconds (`03:31:13.041198Z`). [run]
+3. Types: UUID to text, DECIMAL to float64, DATE and TIMESTAMP to microseconds. A repeated column name: the last wins.
+   **Quirk:** `sum()` of an integer column is HUGEINT and fails: `failed to write records: column value cannot be stored: measurement "cpu_1h": unsupported column type for 'n': *big.Int`. Users must cast. [run]
+4. Write through the ingest buffer. `tag_columns` present in the result become `arc:tags` (`["host","ghost"]` gave `host` [run]); with none, the rows are marked `arc:dedup_exact`.
+
+## 7. Schedulers (`internal/scheduler/`, `internal/api/scheduler.go`) - licence required
+
+Keep these gates. Both schedulers need a valid licence, at startup and again on every tick, reload and trigger (`license.go:107-116`). Without one at startup they are never created. Go Arc also has the reason `License tier does not include CQ scheduler feature`; it cannot occur, because every valid licence opens both. This section is [read] except the unlicensed answers.
+
+- GET `/schedulers`, unlicensed: `{"cq_scheduler":{"enabled":false,"reason":"Enterprise license required"}, "retention_scheduler":{"enabled":false,"reason":"Enterprise license required"}}`. [run]
+- Reload and trigger, unlicensed: 403 `CQ scheduler is not running: Enterprise license required`, and `Retention scheduler is not running: ...`. [run] Not running for another reason: 503.
+- Running CQ status: `running`, `license_valid`, `job_count`, `jobs[{cq_id,cq_name,interval}]` (interval as a Go duration, `1h0m0s`). Retention: `running`, `schedule`, `license_valid`, `next_run`.
+- Reload: 200 `{"message":"CQ scheduler reloaded successfully","job_count":n}`. Trigger runs all policies before answering: 200 `Retention triggered successfully`, 409 if one is running, 500 `Retention trigger failed: ...` (other policies still run).
+- CQ jobs: one ticker per active query. Interval is a Go duration, raised to 10 s if shorter (`cq_scheduler.go:507`). First run after one interval. Create, update and delete adjust jobs at once; update waits for a run in progress.
+- Retention: cron in **local** time, 30-minute limit for the whole cycle, overlapping runs skipped.
+- Shutdown: a CQ run in progress is cancelled. In Go Arc a retention cycle is not cancelled; stopping waits for it. **Deliberate difference:** the port cancels the cycle, but only between steps that leave manifest, storage and history consistent. The execution is recorded as interrupted, never as completed or still running; the next run finishes the rest; the stop stays within the server's shutdown budget. Tests stop the cycle at each step.
+
+## 8. Needed from other units
+
+| Unit | Needs |
+|---|---|
+| server | Router matching section 1 (case, trailing slash, raw parameters, JSON 404/405); auth levels; RBAC filter |
+| server | One Go-compatible JSON decoder: case-insensitive keys, repeated keys, encoding/json error texts, absent/null/value |
+| storage | List, list directories, stat, read, write, delete, batch delete, rename, fsync, remove empty directory, staged partials; name rules; case-folding check |
+| ingest | Flush one database or measurement and wait; refuse while a flush failure or WAL recovery is pending; forget a database; write typed rows with tags |
+| query | Literal masking; `ValidateSQLRequest`; the WHERE validators; time-range extractor; `db.measurement` rewrite; cache clear; client-safe error text |
+| DuckDB | Dedicated connection, session settings, private instance, row iteration with types, **interrupt** for time limits, error class (binder or not) |
+| auth | Shared SQLite handle; licence client |
+| compaction | Files owned by an open compaction |
+| schema | Anchor lookup and removal under `_schema` |
+
+## 9. Cluster and cold tier, for later
+
+- Databases: forwarding create, delete and list to the primary; the replicated database registry; peer flush before delete.
+- Delete: 503 off the primary; compare-and-swap manifest changes; record-based delete; `allow_unreachable`; Raft batches of 1000.
+- Retention and CQ: definitions replicated through Raft, adoption of each node's rows (the `*_dormant` tables), primary-only runs, watermark confirmation, `can_run` and `gate_role` in scheduler status.
+- Cold tier (licensed): delete removes only cold files that match whole and reports the rest as 207 (`delete_cold.go`); retention removes expired cold files (`retention_cold.go`).
+- Also absent on a plain single node: edge-sync receipts, re-home claims, Iceberg catalog cleanup.
+
+## 10. Blood v0.0.28, tried in scratch packages
+
+| Need | Result |
+|---|---|
+| Open a database file written by Go Arc | Works with `sql.sqlite`: read, insert, AUTOINCREMENT, foreign keys, WAL; `sqlite3` then reports integrity `ok` |
+| Duplicate name | `sql.Error.UniqueViolation` |
+| Absent, null or value in JSON | Works: an enum with its own `std.Json` impl and a declared default of `.Absent` |
+| Case-insensitive JSON keys | **Gap:** `{"DAYS":7}` is read as absent. Repeated keys fail (documented, not tried) |
+| `0 3 * * *` in local time | `schedule.CronSchedule` gives the right next run at a fixed offset; DST needs `next_after_with_offset` (not tried) |
+| Keyword regex `(?i)\b(...)\b` | Works with `regex.is_match` |
+| `http` router | **Differs:** `/databases/` and `/API/V1/Databases` are 404, `a%2Fb` and a name ending in a dot (`foo.`) never reach the handler, 404/405 bodies are plain text. `a%20b` stays raw, as in Go |
+| Cancelling a DuckDB query | Not tried; the FFI shim needs `duckdb_interrupt` |
+
+Nothing blocks slices 1 to 3. The JSON and router gaps need one shared fix in the server unit.
+
+## 11. Slices
+
+1. **Databases read and create:** list, get, measurements, create, marker file. Needs storage and server.
+2. **Retention policies:** tables, create, read, update, delete, executions list. Needs SQLite only.
+3. **Continuous query definitions:** the same shape, plus validation.
+4. **Database delete.** Needs ingest flush.
+5. **Retention execute:** dry run, then real. Needs DuckDB.
+6. **Delete, dry run:** WHERE rules, time window, counting. Needs the query unit's validators.
+7. **Delete, real:** rewrite, journal, leftovers, one-minute drain. Test by killing the process between each step of 4.5.
+8. **CQ execute:** window, watermark, type mapping, write.
+9. **Schedulers:** status and unlicensed answers first, then the CQ tickers and retention cron behind the licence.
+10. **Wide-file rewrite and object storage rewrite.**
+
+Pin every line marked **Quirk** with a test. The Go tests to port first: `databases_test.go`, `retention_test.go`, `retention_partial_update_test.go`, `continuous_query_test.go`, `delete_validation_test.go`, `delete_window_test.go`, `delete_journal_test.go`, `delete_leftovers_test.go`, `scheduler_test.go` in `internal/api`, and `internal/scheduler/*_test.go`.
