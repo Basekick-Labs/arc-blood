@@ -1,17 +1,33 @@
 namespace storage
 
 @derive(Copy, Eq)
-enum WalkFor { Objects, Keys, Strict, Probe }
+enum WalkFor { Objects, Keys, Strict, Probe, Staged, Unusable }
 
 priv struct Step { path: str, name: str, kind: std.sys.FileKind }
 
 /// The files under `start` in the order of Go's `filepath.WalkDir`: entries of a directory by name,
 /// each subdirectory where its name comes. Links are listed and not followed, even as `start`.
 fn walk(root: Root, start: str, mode: WalkFor) -> Vec<ObjectInfo> needs { std.sys.Fs } fails { Error } {
+    let none: Vec<Unusable> = []
+    walk_into(root, start, mode, mut none)?
+}
+
+/// `list_unusable` below `start`.
+fn walk_unusable(root: Root, start: str) -> Vec<Unusable> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Unusable> = []
+    let _ = walk_into(root, start, .Unusable, mut out)?
+    out
+}
+
+/// `unusable` is filled in that mode only, and then nothing is returned.
+priv fn walk_into(root: Root, start: str, mode: WalkFor, mut unusable: Vec<Unusable>) -> Vec<ObjectInfo>
+    needs { std.sys.Fs } fails { Error } {
     let out: Vec<ObjectInfo> = []
     let what = match mode {
         .Keys => "failed to list files",
         .Probe => "failed to probe prefix",
+        .Staged => "failed to list staged files",
+        .Unusable => "failed to list unusable objects",
         _ => "failed to list objects",
     }
     let first = match (try std.sys.Fs.stat(start)) {
@@ -31,6 +47,9 @@ fn walk(root: Root, start: str, mode: WalkFor) -> Vec<ObjectInfo> needs { std.sy
                     if found.invalid.len() > 0 {
                         if mode == .Strict { fail not_utf8(what, at.path) }
                         unnamed = .Some(at.path.clone())
+                        if mode == .Unusable {
+                            for raw in found.invalid { add_unnamed(root, at.path, raw, mut unusable)? }
+                        }
                     }
                     let steps = found.entries.map({ e => Step { path: join(at.path, e.name), name: e.name.clone(), kind: e.kind } })
                     steps.sort_by({ a, b => std.Ord.cmp(b.name, a.name) })
@@ -43,24 +62,74 @@ fn walk(root: Root, start: str, mode: WalkFor) -> Vec<ObjectInfo> needs { std.sy
             }
             continue
         }
-        let key = if at.path.len() > root.prefix.len() { at.path[root.prefix.len()..at.path.len()].clone() } else { "." }
-        if is_hidden(at.name, key) { continue }
+        let key = key_of(root, at.path)
+        match mode {
+            .Staged => {
+                if !key.ends_with(PART_SUFFIX) { continue }
+                key = key[0..key.len() - PART_SUFFIX.len()].clone()
+                if (try validate_staged_key(key)).is_err() { continue }
+            },
+            .Unusable => if !is_hidden(at.name, key) || is_unfinished(root, at.name, key) { continue },
+            _ => if is_hidden(at.name, key) { continue },
+        }
         let info = ObjectInfo { path: key, size: 0, modified: std.time.Timestamp { ns: 0 } }
-        if mode == .Objects || mode == .Strict {
+        if mode != .Keys && mode != .Probe {
             match (try std.sys.Fs.stat(at.path)) {
                 .Ok(st) => { info.size = st.len; info.modified = st.modified },
                 .Err(e) => {
-                    if e.kind != .NotFound { fail os_error(what, "lstat", at.path, e.kind) }
+                    if e.kind != .NotFound && mode != .Staged { fail os_error(what, "lstat", at.path, e.kind) }
                     if mode == .Strict && at.path != start { fail changed(what) }
                     continue
                 },
             }
+        }
+        if mode == .Unusable {
+            unusable.push(Unusable { path: info.path.clone(), size: info.size, modified: info.modified, unchecked_dir: false, why: why_unusable(at.name, info.path) })
+            continue
         }
         out.push(move info)
         if mode == .Probe { return out }
     }
     if mode == .Probe && unnamed is .Some(dir) { fail not_utf8(what, dir) }
     out
+}
+
+/// An entry whose name is not UTF-8. Blood cannot list a directory with such a name.
+priv fn add_unnamed(root: Root, dir: str, name: [u8], mut unusable: Vec<Unusable>) needs { std.sys.Fs } fails { Error } {
+    let shown = join(dir, std.text.from_utf8_lossy(name))
+    match (try std.sys.Fs.stat_os(std.path.OsPath.join(std.path.OsPath.from_str(dir), name))) {
+        .Ok(st) => unusable.push(Unusable {
+            path: key_of(root, shown),
+            size: st.len,
+            modified: st.modified,
+            unchecked_dir: st.kind == .Dir,
+            why: Error { kind: .InvalidPath, text: "$INVALID: the name is not valid UTF-8" },
+        }),
+        .Err(e) => if e.kind != .NotFound { fail os_error("failed to list unusable objects", "lstat", shown, e.kind) },
+    }
+}
+
+priv fn key_of(root: Root, path: str) -> str {
+    if path.len() > root.prefix.len() { path[root.prefix.len()..path.len()].clone() } else { "." }
+}
+
+/// A write in progress, or what an upload to a valid key left behind. It is not the latter when a
+/// directory has the name of that key: no upload can be for it, so it is a file of its own.
+priv fn is_unfinished(root: Root, name: str, key: str) -> bool needs { std.sys.Fs } {
+    if name.starts_with(".arc-") && name.ends_with(".tmp") { return true }
+    if !key.ends_with(PART_SUFFIX) { return false }
+    let base = key[0..key.len() - PART_SUFFIX.len()].clone()
+    if (try validate_key(base)).is_err() { return false }
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("${root.prefix}$base"))) {
+        .Ok(st) => st.kind != .Dir,
+        .Err(_) => true,
+    }
+}
+
+/// Why listings leave out `key`, which `is_hidden`.
+priv fn why_unusable(name: str, key: str) -> Error {
+    if !name.starts_with(".") && (try validate_key(key)) is .Err(e) { return e.clone() }
+    Error { kind: .Other, text: "storage: name is dot-prefixed" }
 }
 
 priv fn not_utf8(what: str, dir: str) -> Error {
