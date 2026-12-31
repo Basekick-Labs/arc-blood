@@ -4,6 +4,7 @@ Runs the same requests against an engine and compares the answers, and the files
 
 ```sh
 export DUCKDB=/path/to/duckdb                                # CLI 1.5.x, for the disk checks
+./scripts/fetch-seaweedfs.sh                                # for the cases on S3; $WEED or weed on the PATH also work
 python3 conformance/conform.py check --bin target/arc        # against the recorded answers
 python3 conformance/conform.py check msgpack -v --bin target/arc    # one unit, and why todo cases differ
 python3 conformance/conform.py table                         # Markdown table of the last check
@@ -84,6 +85,8 @@ Without `status` there is only the live half, for cases that need something a re
 | `capture` | `{ tok = "token" }`: keep a member of the JSON answer as `${tok}` |
 | `normalise` | `{ "tokens.*.last_used_at" = "now_any" }`: extra masks for this step. A list of exact values instead of a kind accepts any of them, for the few answers that depend on Go map order |
 | `restart` | `"term"` or `"kill"`, then start again in the same directory |
+| `object` | put objects in the bucket: `{ "s/cpu/notes.txt" = "text" }`. Needs `s3` |
+| `copy` | copy every object whose key starts with the first text to the same key with the second text in its place: `["in/s/", "other/s/"]`. Needs `s3` |
 | `age` | `true`: stop, move the time in every data file's name back by two days, start. Compaction leaves young files alone. The mask shows it: `<flush-2d>` |
 | `wait` | seconds to wait before the request, for things a server does shortly after start |
 | `status` | what the author expects. `record` refuses an answer with another status, so a case cannot silently test something else |

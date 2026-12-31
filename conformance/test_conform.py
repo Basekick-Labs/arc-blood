@@ -303,6 +303,34 @@ class RemoteWrite(unittest.TestCase):
         self.assertEqual(c.snappy_stored(b), b"\x82\x01" + b"\xec" + b[:60] + b"\xec" + b[60:120] + b"\x24" + b[120:])
 
 
+@unittest.skipUnless(c.s3.weed(), "needs SeaweedFS")
+class Bucket(unittest.TestCase):
+    def test_bucket_is_a_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "arc"
+            names = ["_schema/s/m.parquet", "p/_schema/s/m.parquet", "p/s/m/2023/a b+ü%.parquet", "p/s/m/b.parquet", "p/s/n/.x", "p2/s/m/c.parquet"]
+            for n in names:
+                (root / n).parent.mkdir(parents=True, exist_ok=True)
+                (root / n).write_bytes(n.encode())
+            b = c.s3.Bucket(c.free_port, "p")
+            try:
+                b.call("PUT", "gone", b"x")
+                b.load(root)
+                self.assertFalse(root.exists())
+                self.assertEqual(sorted(b.list()), sorted(names))
+                self.assertEqual(b.sizes() - {len(names[5])}, {len((names[2] + names[3]).encode())})
+                b.copy("p/s/", "q/")
+                b.save(root)
+                files = {str(p.relative_to(root)): p.read_bytes().decode() for p in root.rglob("*") if p.is_file()}
+                self.assertEqual(files, {**{n: n for n in names}, **{"q/" + n[4:]: n for n in names if n.startswith("p/s/")}})
+                with self.assertRaises(OSError):
+                    b.copy("none", "x")
+            finally:
+                b.close()
+            with self.assertRaises(OSError):
+                b.list()
+
+
 class Swap(unittest.TestCase):
     CASE = {"id": "x", "name": "swap/x", "step": [], "cross": [], "back": [], "live": "todo"}
 
