@@ -229,19 +229,20 @@ def refusals():
     ok("a refusal does not reset a client that is still sending", not bad, bad)
     s.stop("early refusals")
 
-    # The token `once` is good for one check only, as if it were revoked after it.
-    revoked = post + b"X-Api-Key: once\r\nContent-Length: 5\r\n\r\n"
+    # The tokens `once` and `less` lose their rights after their first check. The server asks for
+    # the body only after that.
+    for token, path, name in (("once", "/echo", "is revoked"), ("less", "/own", "loses its rights")):
+        s = Server()
+        c = Client(s.port)
+        c.send(f"POST {path}".encode() + HOST + f"X-Api-Key: {token}\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n".encode())
+        asked = c.file.readline() + c.file.readline()
+        c.send(b"write" + HEALTH)
+        status = c.answer()[0]
+        ok(f"a token that {name} while the body arrives is refused", b" 100 " in asked and status == 401, (asked, status))
+        ok("and the connection goes on", c.answer()[0] == 200)
+        s.stop("late refusal")
     s = Server()
-    c = Client(s.port)
-    c.send(revoked + b"wri")
-    time.sleep(0.3)
-    c.send(b"te" + HEALTH)
-    status = c.answer()[0]
-    ok("a token that is revoked while the body arrives is refused", status == 401, status)
-    ok("and the connection goes on", c.answer()[0] == 200)
-    s.stop("revoked token")
-    s = Server()
-    ok("a body that is there at once needs one check", s.ask("/echo", method="POST", body=b"write", extra="X-Api-Key: once\r\n")[0] == 200)
+    ok("a body that is there at once needs one check", s.ask("/own", method="POST", body=b"write", extra="X-Api-Key: less\r\n")[0] == 200)
     s.stop("one check")
 
 
