@@ -99,39 +99,108 @@ test "a cycle that is stopped says so, leaves the other policies, and the next o
         c.halted.store(false, .SeqCst)
         scheduled_cycle(s, c)
         assert all_keys()?.is_empty() && !runs()?.contains("running")
-        // A server that was killed leaves this.
+        // A server that was killed leaves this, with or without a license.
         sql.exec("UPDATE retention_executions SET status = 'running', error_message = NULL WHERE id = 1", [])?
-        close_left_runs(s)
+        on.with({ a => a.store(0, .SeqCst) })
+        migrate(with_timer(""))?
         assert runs()?.starts_with("interrupted|0|") && runs()?.contains("the server ended during this run")
     }
 }
 
-test "the task runs a cycle at each time of its schedule, and ends when it is told" {
+test "only an administrator starts a cycle, and any token sees the state" {
     let on = std.sync.Shared.new_atomic<i64>(1)
     defer on.release_atomic()
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Fixed, compaction.FileLocks.Live(""), compaction.OpenJobs.None, compaction.Readers.None, Licensing(on) } {
+    provide { std.sys.MemFs, Licensing(on), std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, RowCounts.Named, RowRewrites.None, FileSwaps.None, storage.NameTime.Live, compaction.OpenJobs.None, compaction.Readers.None, Writers.None, Aggregations.Scripted(.None), RunSlots.Live, RowSink.None, query.Anchors.Stored(false), compaction.FileLocks.Live(""), auth.Access.ByToken, Tokens } {
+        migrate_retention()?
+        let settings = Settings { retention: true, continuous_queries: false, max_sql_length: 1000, retention_timer: retention_timer("", utc()) }
+        let out: Vec<str> = []
+        provide { Unit(settings) } {
+            for (method, path) in [("GET", "/api/v1/schedulers"), ("POST", "/api/v1/schedulers/cq/reload"), ("POST", "/api/v1/schedulers/retention/trigger")] {
+                for who in ["", "Authorization: reader\r\n", "Authorization: admin\r\n"] { out.push("${send(method, path, who, "").status}") }
+            }
+        }
+        assert std.text.join(out, " ") == "401 200 200 401 403 503 401 403 200"
+    }
+}
+
+/// Reading the age of one file takes 11 minutes.
+layer FileAges.Slow: FileAges needs { std.sys.Clock } {
+    fn of(_key: str) -> FileAge fails { NoAge } {
+        std.sys.Clock.sleep(std.time.seconds(660))
+        FileAge { newest_us: -2_208_988_800_000_000, rows: 1 }
+    }
+}
+
+test "a policy that takes longer than a cycle may ends its work, and the next cycle begins with the others" {
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    defer on.release_atomic()
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot } { provide { FileAges.Slow, compaction.FileLocks.Live(""), compaction.OpenJobs.None, compaction.Readers.None, Licensing(on) } {
         migrate_retention()?
         policy(1, "d", .None, 30)?
-        put(["d/a/2023/11/14/22/a.parquet"])?
-        let s = with_timer("0 3 * * *")
-        let c = Cycles.new()
-        let ended = scope {
-            let task = fork { follow_retention(s, c) }
-            let ended: Vec<i64> = []
-            // It takes its first time from the clock when it starts.
-            std.tasks.sleep(std.time.millis(300)) ?? ()
-            for step in 1..=9 {
-                std.sys.Clock.Test.advance(std.time.seconds(8 * 3600))
-                // The task looks at the clock twice in a second.
-                std.tasks.sleep(std.time.millis(700)) ?? ()
-                if step % 3 == 0 { ended.push(run_count() ?? -1) }
-                if step == 4 { let _ = try storage.Storage.write(.Hot, "d/a/2023/11/14/22/b.parquet", b"1") }
+        policy(2, "e", .None, 30)?
+        for db in ["d", "e"] { for n in 1..=4 { put(["$db/a/2023/11/14/22/$n.parquet"])? } }
+        let (s, c) = (with_timer(""), Cycles.new())
+        scheduled_cycle(s, c)
+        assert all_keys()?.len() == 4 && run_count()? == 1
+        scheduled_cycle(s, c)
+        assert all_keys()?.is_empty() && run_count()? == 2 && !runs()?.contains("interrupted")
+    } }
+}
+
+/// The wall clock is what the test sets, in seconds.
+layer WallAt(at: std.sync.Shared<std.sync.Atomic<i64>>): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: at.with({ a => a.load(.SeqCst) }) * 1_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+fn said(lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>, what: str) -> u64 { lines.with_mutex { l => l.filter({ x => x.contains(what) }).len() } }
+
+fn wait_for_line(lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>, what: str) needs { std.tasks.Tasks } {
+    while said(lines, what) == 0 { std.tasks.sleep(std.time.millis(20)) ?? () }
+}
+
+/// Time for a run that must not come: the task looks at the clock twice in a second.
+fn let_it_look() needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(1200)) ?? () }
+
+fn wait_for_runs(n: i64) -> i64 needs { sql.Db, std.tasks.Tasks } {
+    for _ in 0..200 {
+        if (run_count() ?? -1) >= n { break }
+        std.tasks.sleep(std.time.millis(50)) ?? ()
+    }
+    run_count() ?? -1
+}
+
+test "the task runs a cycle at each time of its schedule, once, and ends when it is told" {
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    defer on.release_atomic()
+    let day = 1_798_675_200i64
+    let at = std.sync.Shared.new_atomic<i64>(day)
+    defer at.release_atomic()
+    let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer lines.release_mutex()
+    provide { std.sys.MemFs, std.sys.Random.Live, WallAt(at), std.tasks.PoolTasks, std.Log.Kept(lines), sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, RowCounts.Named, RowRewrites.None, FileSwaps.None, storage.NameTime.Live, compaction.OpenJobs.None, compaction.Readers.None, Writers.None, Aggregations.Scripted(.None), RunSlots.Live, RowSink.None, query.Anchors.Stored(false), compaction.FileLocks.Live(""), auth.Access.ByToken, Tokens, Licensing(on) } {
+        migrate_retention()?
+        policy(1, "d", .None, 30)?
+        provide { Requests.Live(with_timer("0 3 * * *")) } {
+            let seen: Vec<i64> = []
+            scope {
+                let task = fork { Requests.run_background() }
+                // It takes its first time from the clock when it starts.
+                wait_for_line(lines, "Retention scheduler started")
+                // One second after its time. Three days later, after a sleep. Two seconds back, and past the time again:
+                // that is no new time. Two days back: it goes on from there.
+                for (seconds, runs) in [(10_801i64, 1i64), (4 * 86_400 + 10_801, 2), (4 * 86_400 + 10_799, 2), (4 * 86_400 + 10_802, 2), (2 * 86_400, 2), (2 * 86_400 + 10_800, 3)] {
+                    at.with({ a => a.store(day + seconds, .SeqCst) })
+                    let n = wait_for_runs(runs)
+                    let_it_look()
+                    seen.push(std.num.max(n, run_count() ?? -1))
+                }
+                Requests.halt()
+                task.join_ok()
             }
-            c.halted.store(true, .SeqCst)
-            task.join_ok()
-            ended
+            assert seen == [1, 2, 2, 2, 2, 3] && said(lines, "skipped") == 0
         }
-        assert std.text.join([std.text.show(n) for n in ended], ",") == "1,2,3"
-        assert all_keys()?.is_empty()
     }
 }
