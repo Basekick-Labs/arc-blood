@@ -39,9 +39,11 @@ fn age_of(db: duckdb.Db, path: str) -> FileAge needs { duckdb.Native, std.sys.Po
     let rows = duckdb.query(conn, "SELECT MAX(time), COUNT(*) FROM read_parquet(${duckdb.literal(path)}, hive_partitioning = false)", .None)?
     defer duckdb.free(move rows)
     let .Some(chunk) = duckdb.next(rows)? else { fail duckdb.Error.of("no answer") }
+    let .Ints(count) = chunk.columns[1].data else { fail duckdb.Error.of("no answer") }
+    // A delete of every row leaves such a file. Nothing in it can be too new.
+    if count[0] == 0 { return FileAge { newest_us: std.i64.MIN, rows: 0 } }
     if chunk.columns[0].is_null(0) { fail duckdb.Error.of("the file has no time") }
     let .Ints(newest) = chunk.columns[0].data else { fail duckdb.Error.of("the column time is no timestamp") }
-    let .Ints(count) = chunk.columns[1].data else { fail duckdb.Error.of("no answer") }
     let per_second = match rows.columns[0].ty {
         .Timestamp | .TimestampTz => 1_000_000i64,
         .TimestampNs => 1_000_000_000,
@@ -90,16 +92,17 @@ const POLICY_CHANGED: str = "the policy changed before the run started deleting 
 const NO_DEADLINE: u64 = 0xffff_ffff_ffff_ffff
 
 /// The counters of a run while it goes on.
-priv struct Progress { rows: i64 = 0, files: i64 = 0, skipped: i64 = 0, busy: Vec<str> = [], blocked: str = "", wait_left_ns: i64 = 0 }
+priv struct Progress { rows: i64 = 0, files: i64 = 0, skipped: i64 = 0, busy: Vec<str> = [], blocked: str = "", wait_left_ns: i64 = 0, readers_left_ns: i64 = 0 }
 
 /// Runs one policy: deletes every data file whose newest row is older than the policy keeps. A file
 /// goes as a whole or not at all. Go Arc: `handleExecute` and `ExecutePolicy` in `internal/api/retention.go`.
 ///
-/// It reads the files without a lock, then locks the old ones day by day, waiting up to `wait` in all. What is
-/// in use stays for the next run. When `stop` answers true, the run ends between two files, is recorded
-/// as `interrupted`, and the next run does the rest.
-pub fn run_retention(id: i64, dry_run: bool, wait: std.time.Duration, stop: || -> bool from {}) -> RetentionReport
-    needs { sql.Db, Store, FileAges, compaction.FileLocks, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
+/// It reads the files without a lock, then locks the old ones day by day, waiting up to `wait` in all.
+/// Queries that start from then on do not see them, and those that began before are waited for, up to
+/// `for_readers` in all. What is in use stays for the next run. When `stop` answers true, the run ends
+/// between two files, is recorded as `interrupted`, and the next run does the rest.
+pub fn run_retention(id: i64, dry_run: bool, wait: std.time.Duration, for_readers: std.time.Duration, stop: || -> bool from {}) -> RetentionReport
+    needs { sql.Db, Store, FileAges, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
 {
     let started = std.sys.Clock.now()
     let .Ok(.Some(policy)) = try retention_policy(id) else { fail RetentionStopped { status: 404, text: POLICY_NOT_FOUND } }
@@ -125,7 +128,7 @@ pub fn run_retention(id: i64, dry_run: bool, wait: std.time.Duration, stop: || -
         end_run(run, "failed", 0, elapsed_ms(started), POLICY_CHANGED)
         fail RetentionStopped { status: 409, text: POLICY_CHANGED }
     }
-    let done = Progress { skipped: hidden, wait_left_ns: wait.ns }
+    let done = Progress { skipped: hidden, wait_left_ns: wait.ns, readers_left_ns: for_readers.ns }
     for m in measurements {
         age_out(policy.database, m, cutoff_us, dry_run, stop, mut done) catch { e => {
             end_run(run, if e.interrupted { "interrupted" } else { "failed" }, done.rows, elapsed_ms(started), e.text)
@@ -213,7 +216,7 @@ priv fn is_parquet(key: str) -> bool { std.text.ascii_lower_str(key).ends_with("
 
 /// Deletes the old files of one measurement.
 priv fn age_out(database: str, measurement: str, cutoff_us: i64, dry_run: bool, stop: || -> bool from {}, mut done: Progress)
-    needs { Store, FileAges, compaction.FileLocks, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
+    needs { Store, FileAges, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
 {
     let prefix = "$database/$measurement/"
     let old = old_files(prefix, cutoff_us, dry_run, stop, mut done)?
@@ -226,7 +229,7 @@ priv fn age_out(database: str, measurement: str, cutoff_us: i64, dry_run: bool, 
         let day = lock_prefix(old[at].0, prefix)
         let end = at
         while end < old.len() && lock_prefix(old[end].0, prefix) == day { end += 1 }
-        if !delete_day(day, old[at..end], stop, mut done)? {
+        if !delete_day(day, prefix, old[at..end], stop, mut done)? {
             if !done.busy.contains(measurement) { done.busy.push(measurement.clone()) }
             std.Log.warn("Retention leaves old files that are in use for its next run", [.Str("prefix", day)])
         }
@@ -267,9 +270,9 @@ priv fn lock_day(day: str, stop: || -> bool from {}, mut done: Progress) -> Opti
     }
 }
 
-/// Deletes old files under one lock. False when some of them are in use.
-priv fn delete_day(day: str, old: [(str, i64)], stop: || -> bool from {}, mut done: Progress) -> bool
-    needs { Store, compaction.FileLocks, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
+/// Deletes old files under one lock. False when some of them are in use. `measurement` is `db/name/`.
+priv fn delete_day(day: str, measurement: str, old: [(str, i64)], stop: || -> bool from {}, mut done: Progress) -> bool
+    needs { Store, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
 {
     if stop() { fail interrupted() }
     let .Some(hold) = lock_day(day, stop, mut done)? else { return false }
@@ -284,13 +287,27 @@ priv fn delete_day(day: str, old: [(str, i64)], stop: || -> bool from {}, mut do
     let there = Store.list(day, NO_DEADLINE) catch { e => fail RetentionStopped { status: 500, text: "failed to list files: ${full(e)}" } }
     let present = std.Set.new()
     for key in there { present.insert(key.clone()) }
+    // What another task has hidden is deleted by that task.
+    let hidden = compaction.OpenJobs.hidden(day) catch { compaction.Busy { reason, .. } => {
+        done.blocked = reason.clone()
+        return false
+    } }
+    let old: Vec<(str, i64)> = [(key.clone(), rows) for (key, rows) in old if present.contains(key) && !hidden.contains(key)]
+    if old.is_empty() { return true }
+    // Queries that start from now on do not see these files, all of them at once. What is not deleted
+    // in the end counts again.
+    let keys: Vec<str> = [key.clone() for (key, _) in old]
+    compaction.OpenJobs.hide(keys)
+    defer compaction.OpenJobs.show(keys)
+    if !readers_are_gone(measurement, stop, mut done)? { return false }
     let dirs: Vec<str> = []
+    let gone: Vec<str> = []
     let stopped = false
     for (key, rows) in old {
         if stop() { stopped = true; break }
-        if !present.contains(key) { continue }
         match try Store.delete(key, NO_DEADLINE) {
             .Ok(_) => {
+                gone.push(key.clone())
                 done.rows += rows
                 done.files += 1
                 let dir = (std.path.parent(key) ?? "").clone()
@@ -300,9 +317,24 @@ priv fn delete_day(day: str, old: [(str, i64)], stop: || -> bool from {}, mut do
             .Err(e) => std.Log.warn("Failed to delete file from storage; skipping", [.Str("file", key), .Str("error", full(e))]),
         }
     }
+    // Once for all: with every call, queries of the table that have just begun list its files again.
+    compaction.OpenJobs.removed(gone)
     for d in dirs { remove_upwards(d) }
     if stopped { fail interrupted() }
     true
+}
+
+/// Waits for the queries that began before the files were hidden, with what is left of the time of the
+/// run. False when that is over.
+priv fn readers_are_gone(measurement: str, stop: || -> bool from {}, mut done: Progress) -> bool needs { compaction.Readers, std.sys.Clock } fails { RetentionStopped } {
+    let started = std.sys.Clock.now()
+    let most = std.num.max(done.readers_left_ns, 0).to_u64()
+    let waited = compaction.wait_for_readers(measurement, || stop() || std.sys.Clock.now().saturating_sub(started) >= most)
+    done.readers_left_ns -= std.sys.Clock.now().saturating_sub(started).to_i64()
+    if waited != .Stopped { return true }
+    if stop() || std.tasks.scope_cancelled() { fail interrupted() }
+    done.blocked = "a query still reads them"
+    false
 }
 
 /// The files under `prefix` with nothing newer than the cutoff, in the order of their keys, and their rows.
@@ -322,7 +354,7 @@ priv fn old_files(prefix: str, cutoff_us: i64, dry_run: bool, stop: || -> bool f
             }
             .Err(.Unreadable { text }) => std.Log.warn("Failed to read file metadata", [.Str("file", key), .Str("error", text)]),
             .Ok(age) => {
-                if age.newest_us >= cutoff_us { continue }
+                if age.rows > 0 && age.newest_us >= cutoff_us { continue }
                 std.Log.info("File eligible for deletion", [.Str("file", key), .Int("rows", age.rows), .Bool("dry_run", dry_run)])
                 old.push((key.clone(), age.rows))
             }
@@ -391,9 +423,12 @@ fn answer_text(r: RetentionReport) -> str {
 /// How long a run that a client started waits for locks, in all.
 const RUN_LOCK_WAIT: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
 
+/// How long such a run waits for queries that read old files, in all.
+const RUN_READER_WAIT: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+
 /// POST /api/v1/retention/{id}/execute
-fn execute_policy(id_text: str, content_type: str, body: [u8], wait: std.time.Duration, stop: || -> bool from {}) -> server.Response
-    needs { sql.Db, Store, FileAges, compaction.FileLocks, storage.Storage, std.Log, std.sys.Clock }
+fn execute_policy(id_text: str, content_type: str, body: [u8], wait: std.time.Duration, for_readers: std.time.Duration, stop: || -> bool from {}) -> server.Response
+    needs { sql.Db, Store, FileAges, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock }
 {
     let .Some(id) = atoi(id_text) else { return error_answer(400, "Invalid policy ID") }
     let fields = [
@@ -408,7 +443,7 @@ fn execute_policy(id_text: str, content_type: str, body: [u8], wait: std.time.Du
     if !dry_run && !(b.get("confirm") is .Bool(c) && c) {
         return error_answer(400, "Confirmation required for retention policy execution. Set confirm=true")
     }
-    match try run_retention(id, dry_run, wait, stop) {
+    match try run_retention(id, dry_run, wait, for_readers, stop) {
         .Err(e) => error_answer(e.status, e.text),
         .Ok(r) => server.Response.json(200, answer_text(r)),
     }
