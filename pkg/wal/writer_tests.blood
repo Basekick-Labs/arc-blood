@@ -271,7 +271,8 @@ test "a full queue drops a queued write and holds up a durable one" {
             let r = try append_entry(slow, "db", PAYLOAD, 1)
             assert r is .Err(e) && e.kind == .NotDurable && e.text == "WAL entry not durable: $TIMED_OUT"
         }
-        assert counts(slow).ack_timeouts == 3 && slow.state.with({ mut s => s.ledger.accounts.len() }) == 0
+        // The first one is in the queue, and so is its retraction. The others were never queued.
+        assert counts(slow).ack_timeouts == 3 && slow.state.with({ mut s => pending_in(s.ledger, "db") }) == 1
     }
 }
 
@@ -287,6 +288,7 @@ test "a write that timed out is retracted behind its entry" {
             run_writer(log)
             let id = token_text(Token.Entry { instance: log.instance, seq: 1 })
             assert contents(d, false, "/img")? == [id.clone(), "stored $id"]
+            assert pending_rows(log, "db") == 0
         }
     }
 }
@@ -340,7 +342,7 @@ test "limits" {
 fn sync_for(log: Log, target: u64) -> Option<bool> needs { std.sys.Fs, std.Log } {
     let answers: std.sync.Channel<Result<(), Failure>> = std.sync.Channel.new(1)
     defer std.sync.Channel.release(move answers)
-    log.state.with({ mut s => s.waiters.push(Waiter { target, answer: answers.sink() }) })
+    log.state.with({ mut s => s.waiters.push(Waiter { target, marks: [], answer: .Some(answers.sink()) }) })
     log.sync_side.with({ mut side => sync_now(log, side) })
     match answers.try_recv() { .Ok(a) => .Some(a.is_ok()), .Err(_) => .None }
 }
@@ -500,6 +502,8 @@ test "a checkpoint that was refused can be written later" {
         let a = append_entry(log, "db", PAYLOAD, 9)?
         let _ = append_entry(log, "db", PAYLOAD, 9)?
         for _ in 0..2 { assert (try mark(log, [row_token(a, 0, 4)?])) is .Err(e) && e.kind == .QueueFull }
+        // Stored rows whose checkpoint is not on the disk still count.
+        assert (try mark(log, [a.clone()])).is_err() && pending_rows(log, "db") == 2 && pending_rows(log, "other") == 0
         // Places are given back when the log is closed.
         log.places.release(1)
         stop(log)
@@ -621,6 +625,110 @@ test "a cancelled writer writes what is in the queue" {
             }
             assert accepted.len() > 1
             assert lines(d, "/img") == accepted
+        }
+    }
+}
+
+/// Does what the maintenance does, for up to five seconds, until nothing of the database could be
+/// replayed.
+fn settled_soon(log: Log) -> bool needs { std.sys.Clock } {
+    for _ in 0..1000 {
+        if pending_rows(log, "db") == 0 { return true }
+        if (try mark_again(log)) is .Err(e) { assert e.kind == .Io }
+        std.sys.Clock.sleep(std.time.nanos(5_000_000))
+    }
+    false
+}
+
+test "what a crash could replay for a database" {
+    let d = new_disk()
+    defer std.sync.Shared.release_mutex(move d)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        provide { PowerFs(std.sync.Shared.share(d)) } {
+            with_log(small(true), { log => try {
+                let a = append_entry(log, "db", PAYLOAD, 3)?
+                assert pending_rows(log, "db") == 1 && pending_rows(log, "d") == 0
+                // The checkpoint does not get to the disk.
+                break_it(d, "write", std.os.ENOSPC, 1, 0)
+                assert (try mark(log, [a.clone()])).is_err() && pending_rows(log, "db") == 1
+                mark_again(log)?
+                assert pending_rows(log, "db") == 0
+                // It is written, but the sync fails.
+                let b = append_entry(log, "db", PAYLOAD, 1)?
+                break_it(d, sync_name(), 5, 1, 0)
+                assert (try mark(log, [b.clone()])).is_err() && pending_rows(log, "db") == 1
+                assert settled_soon(log)
+                fail_tokens(log, [append_entry(log, "db", PAYLOAD, 1)?])
+                mark_again(log)?
+                assert pending_rows(log, "db") == 1
+            } })?
+            // Nobody has read the files of the earlier process.
+            let log = open(small(true))?
+            defer release(move log)
+            assert pending_rows(log, "db") > 0 && pending_rows(log, "never seen") > 0
+        }
+    }
+}
+
+/// Four callers settle their entries twice over while writes and syncs fail.
+fn storm(log: Log, d: std.sync.Shared<std.sync.Mutex<Disk>>) needs { std.sys.Clock, std.Log, std.tasks.Tasks } {
+    let who: Vec<u64> = [0, 1, 2, 3]
+    std.tasks.par_for(who, { w =>
+        for i in 0..60 {
+            if (i + w) % 11 == 0 { break_it(d, sync_name(), 5, 1, 0) }
+            if (i + w) % 13 == 0 { break_it(d, "write", 5, 1, 3) }
+            if (try append_entry(log, "db", PAYLOAD, 4)) is .Ok(t) {
+                let halves: Vec<Token> = []
+                if (try row_token(t, 0, 2)) is .Ok(h) { halves.push(h) }
+                if (try row_token(t, 2, 4)) is .Ok(h) { halves.push(h) }
+                // Two callers at once settle the same entry.
+                std.tasks.par_for(halves, { h => let _: Option<()> = try mark(log, [h.clone(), t.clone()]) })
+                let _: Option<()> = try mark(log, [t.clone()])
+            }
+        }
+    })
+}
+
+test "marks by many callers, small files, faults" {
+    for (mode, durable, queue_len) in [(SyncMode.Fdatasync, true, 10u64), (SyncMode.Async, true, 1), (SyncMode.Fsync, false, 1), (SyncMode.Async, false, 10)] {
+        let d = new_disk()
+        defer std.sync.Shared.release_mutex(move d)
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+            provide { PowerFs(std.sync.Shared.share(d)) } {
+                with_log(Config { directory: "/w/wal", durable, sync_mode: mode, queue_len, max_file_bytes: 150 }, { log =>
+                    storm(log, d)
+                    d.with_mutex { mut x => x.faults = [] }
+                    assert settled_soon(log)
+                    assert log.state.with({ mut s => s.ledger.open.len() }) == 0
+                    .Ok(())
+                })?
+            }
+        }
+    }
+}
+
+/// Whether nothing is left within a second, without any maintenance.
+fn retracted_soon(log: Log) -> bool needs { std.sys.Clock } {
+    for _ in 0..200 {
+        if pending_rows(log, "db") == 0 { return true }
+        std.sys.Clock.sleep(std.time.nanos(5_000_000))
+    }
+    false
+}
+
+test "the retraction of a refused write gets to the disk by itself, in a new file" {
+    for mode in [SyncMode.Async, SyncMode.Fdatasync] {
+        let d = new_disk()
+        defer std.sync.Shared.release_mutex(move d)
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+            provide { PowerFs(std.sync.Shared.share(d)) } {
+                with_log(Config { directory: "/w/wal", durable: true, sync_mode: mode }, { log =>
+                    break_it(d, sync_name(), 5, 1, 0)
+                    assert error_kind(try append_entry(log, "db", PAYLOAD, 1)) == .Some(.NotDurable)
+                    assert retracted_soon(log) && counts(log).rotations == 1
+                    .Ok(())
+                })?
+            }
         }
     }
 }

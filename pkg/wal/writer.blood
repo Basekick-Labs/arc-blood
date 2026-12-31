@@ -15,16 +15,21 @@ linear struct Item {
     bytes: Vec<u8>,
     /// Set for data.
     token: Option<Token>,
+    /// What this checkpoint settles.
+    marks: Vec<Token>,
     /// Told once the entry is on the disk, or cannot get there.
     answer: Option<std.sync.Sink<Result<(), Failure>>>,
     /// Sync soon, also when nobody waits.
     hurry: bool,
 }
 
-linear struct Waiter { target: u64, answer: std.sync.Sink<Result<(), Failure>> }
+/// Something that happens once `target` bytes are on the disk.
+linear struct Waiter { target: u64, marks: Vec<Token>, answer: Option<std.sync.Sink<Result<(), Failure>>> }
 
 linear struct State {
     ledger: Ledger,
+    /// Files of earlier processes that nobody has read to the end.
+    unread: u64,
     next_seq: u64,
     closed: bool,
     /// Bytes written since the start, over all files, and how many of them the last sync covered.
@@ -55,7 +60,7 @@ pub struct WriteCounts {
     /// Entries that were written to a new file after the active one failed.
     pub recovered_writes: u64,
     pub ack_timeouts: u64,
-    /// Refused writes that can come back after a restart.
+    /// Refused writes whose retraction found no place in the queue. They stay pending.
     pub failed_retractions: u64,
 }
 
@@ -82,6 +87,10 @@ pub fn open(move config: Config) -> Log needs { std.sys.Fs, std.sys.Clock, std.s
         .Ok(_) => {},
         .Err(e) => fail io_error("failed to create WAL directory", config.directory, e),
     }
+    let older = match (try std.sys.Fs.list(config.directory)) {
+        .Ok(found) => found.count({ e => e.name.ends_with(".wal") }),
+        .Err(e) => fail io_error("failed to list WAL directory", config.directory, e),
+    }
     let first = match move (try create_file(config.directory)) {
         .Ok(f) => move f,
         .Err(e) => fail io_error("failed to create initial WAL file", config.directory, e),
@@ -96,6 +105,7 @@ pub fn open(move config: Config) -> Log needs { std.sys.Fs, std.sys.Clock, std.s
         nudge: std.sync.Channel.new(1),
         state: std.sync.Mutex.new(State {
             ledger: new_ledger(),
+            unread: older,
             next_seq: 1,
             closed: false,
             written: FILE_HEADER_LEN,
@@ -145,7 +155,10 @@ pub fn release(move log: Log) needs { std.sys.Fs } {
     std.sync.Channel.close_drain(move queue, { move item => refuse(move item) })
     std.sync.Channel.release(move nudge)
     let State { waiters, .. } = std.sync.Mutex.into_inner(move state)
-    waiters.drain_with({ move w => { let Waiter { answer, .. } = move w; tell(move answer, .Err(Failure { why: CLOSED, written: true })) } })
+    waiters.drain_with({ move w => { 
+        let Waiter { target: _, marks: _, answer } = move w
+        match move answer { .Some(to) => tell(move to, .Err(Failure { why: CLOSED, written: true })), .None => {} }
+    } })
     let Active { fd, .. } = std.sync.Mutex.into_inner(move active)
     std.sys.Fs.close_quiet(move fd)
     let SyncSide { fd: sync_fd } = std.sync.Mutex.into_inner(move sync_side)
@@ -189,7 +202,7 @@ fn append_entry(log: Log, database: str, payload: [u8], rows: u64) -> Token need
     let seq = log.state.with({ mut s =>
         let n = s.next_seq
         s.next_seq += 1
-        open_account(mut s.ledger, .Entry { instance: log.instance, seq: n }, rows)
+        open_account(mut s.ledger, .Entry { instance: log.instance, seq: n }, database, .Some(rows))
         n
     })
     let token: Token = .Entry { instance: log.instance, seq }
@@ -199,7 +212,7 @@ fn append_entry(log: Log, database: str, payload: [u8], rows: u64) -> Token need
             log.state.with({ mut s => { close_account(mut s.ledger, token); s.counts.dropped += 1 } })
             fail append_error(false, .QueueFull, QUEUE_FULL)
         }
-        if !enqueue(log, Item { bytes, token: .Some(token.clone()), answer: .None, hurry: false }) {
+        if !enqueue(log, Item { bytes, token: .Some(token.clone()), marks: [], answer: .None, hurry: false }) {
             log.state.with({ mut s => close_account(mut s.ledger, token) })
             fail append_error(false, .Closed, CLOSED)
         }
@@ -207,24 +220,28 @@ fn append_entry(log: Log, database: str, payload: [u8], rows: u64) -> Token need
     }
     let deadline = deadline_of(log.config.ack_timeout_ns)
     let refused = if take_place(log, remaining(deadline)) {
-        match (try write_durably(log, bytes, .Some(token.clone()), deadline)) { .Ok(_) => return token, .Err(e) => e.clone() }
+        match (try write_durably(log, bytes, .Some(token.clone()), [], deadline)) { .Ok(_) => return token, .Err(e) => e.clone() }
     } else {
         Failure { why: TIMED_OUT, written: false }
     }
     let marks = log.state.with({ mut s => {
         if refused.why == TIMED_OUT { s.counts.ack_timeouts += 1 }
-        settle(mut s.ledger, token, .Stored)
+        if refused.written { settle(mut s.ledger, [token.clone()]) } else {
+            close_account(mut s.ledger, token)
+            []
+        }
     } })
-    // The entry can reach the disk although the write is refused.
-    let retracted = !refused.written || send_checkpoint(log, encode_checkpoint(marks), RETRACT_WAIT_NS, true)
+    // The entry can reach the disk although the write is refused. It stays in the ledger until the
+    // checkpoint is on the disk.
+    let queued = !refused.written || send_checkpoint(log, encode_checkpoint(marks), marks, RETRACT_WAIT_NS)
     let now = std.sys.Clock.now()
     let say = log.state.with({ mut s => {
-        if !retracted { s.counts.failed_retractions += 1 }
+        if !queued { s.counts.failed_retractions += 1 }
         let due = refused.why != CLOSED && now >= s.next_refusal_log
         if due { s.next_refusal_log = now + LOG_NS }
         due
     } })
-    if say { std.Log.error("Durable write refused", [.Str("error", refused.why), .Str("retracted", if retracted { "yes" } else { "no" })]) }
+    if say { std.Log.error("Durable write refused", [.Str("error", refused.why), .Str("retraction", if !refused.written { "not needed" } else if queued { "queued" } else { "not queued" })]) }
     fail append_error(true, if refused.why == CLOSED { .Closed } else { .NotDurable }, refused.why)
 }
 
@@ -267,12 +284,12 @@ const TIMED_OUT: str = "durable acknowledgement timed out (wal.ack_timeout_secon
 
 /// Returns when a sync that began after the entry was written has ended. The caller has taken a
 /// place in the queue.
-priv fn write_durably(log: Log, move bytes: Vec<u8>, move token: Option<Token>, deadline: Option<u64>)
+priv fn write_durably(log: Log, move bytes: Vec<u8>, move token: Option<Token>, marks: [Token], deadline: Option<u64>)
     needs { std.sys.Clock } fails { Failure }
 {
     let answers: std.sync.Channel<Result<(), Failure>> = std.sync.Channel.new(1)
     defer std.sync.Channel.release(move answers)
-    if !enqueue(log, Item { bytes, token, answer: .Some(answers.sink()), hurry: true }) { fail Failure { why: CLOSED, written: false } }
+    if !enqueue(log, Item { bytes, token, marks: marks.to_vec(), answer: .Some(answers.sink()), hurry: true }) { fail Failure { why: CLOSED, written: false } }
     let got: Option<Result<(), Failure>> = match answers.recv_timeout(remaining(deadline)) {
         .Ok(a) => .Some(a),
         // It may have come at the last moment: a durable entry must not be refused.
@@ -285,35 +302,49 @@ priv fn write_durably(log: Log, move bytes: Vec<u8>, move token: Option<Token>, 
     }
 }
 
-/// Queues a checkpoint without waiting for the disk.
-priv fn send_checkpoint(log: Log, payload: [u8], wait_ns: u64, hurry: bool) -> bool needs { std.sys.Clock } {
-    take_place(log, wait_ns) && enqueue(log, Item { bytes: encode_entry(wall_us(), payload), token: .None, answer: .None, hurry })
+/// Queues a checkpoint for `marks`, or an intent without any, and does not wait for the disk.
+priv fn send_checkpoint(log: Log, payload: [u8], marks: [Token], wait_ns: u64) -> bool needs { std.sys.Clock } {
+    take_place(log, wait_ns) && enqueue(log, Item { bytes: encode_entry(wall_us(), payload), token: .None, marks: marks.to_vec(), answer: .None, hurry: !marks.is_empty() })
 }
 
 /// The rows of `tokens` are stored or retracted.
 fn mark(log: Log, tokens: [Token]) needs { std.sys.Clock } fails { Error } {
-    let marks: Vec<Token> = []
-    log.state.with({ mut s => { for t in tokens { marks.append_move(settle(mut s.ledger, t, .Stored)) } } })
+    let marks = log.state.with({ mut s => settle(mut s.ledger, tokens).clone() })
+    // As in Go: queued writes never wait for a place, so neither does their checkpoint. Durable
+    // writers wait and take every free place at once, so there it has to wait as well.
+    write_marks(log, marks, if log.config.durable { NO_LIMIT_NS } else { 0 })?
+}
+
+/// Writes checkpoints for `marks` and waits until they are on the disk, but only `wait_ns` for each
+/// place in the queue. The ledger learns it from
+/// the sync. What fails stays in the ledger as `unmarked`.
+priv fn write_marks(log: Log, marks: [Token], wait_ns: u64) needs { std.sys.Clock } fails { Error } {
     let start: u64 = 0
     while start < marks.len() {
         let end = std.num.min(start + MAX_MARKS, marks.len())
-        // As in Go: queued writes never wait for a place, so neither does their checkpoint. Durable
-        // writers wait and take every free place at once, so there it has to wait as well.
-        if !take_place(log, if log.config.durable { NO_LIMIT_NS } else { 0 }) { fail Error { kind: .QueueFull, text: QUEUE_FULL } }
-        if (try write_durably(log, encode_entry(wall_us(), encode_checkpoint(marks[start..end])), .None, .None)) is .Err(e) {
+        if !take_place(log, wait_ns) { fail Error { kind: .QueueFull, text: QUEUE_FULL } }
+        if (try write_durably(log, encode_entry(wall_us(), encode_checkpoint(marks[start..end])), .None, marks[start..end], .None)) is .Err(e) {
             fail Error { kind: if e.why == CLOSED { .Closed } else { .Io }, text: "failed to persist WAL flush checkpoint: ${e.why}" }
         }
         start = end
     }
 }
 
+/// Writes the checkpoints again that did not get to the disk.
+fn mark_again(log: Log) needs { std.sys.Clock } fails { Error } {
+    let marks = log.state.with({ mut s => unmarked(s.ledger).clone() })
+    write_marks(log, marks, RETRACT_WAIT_NS)?
+}
+
+fn pending_rows(log: Log, database: str) -> u64 { log.state.with({ mut s => pending_in(s.ledger, database) + s.unread }) }
+
 fn fail_tokens(log: Log, tokens: [Token]) {
-    log.state.with({ mut s => { for t in tokens { let _ = settle(mut s.ledger, t, .Failed) } } })
+    log.state.with({ mut s => fail_rows(mut s.ledger, tokens) })
 }
 
 fn write_intent(log: Log, path: str, size: u64, tokens: [Token]) needs { std.sys.Clock } fails { Error } {
     let payload = encode_intent(Intent { path: path.clone(), size, tokens: tokens.to_vec() })?
-    if !send_checkpoint(log, payload, INTENT_WAIT_NS, false) { fail Error { kind: .QueueFull, text: QUEUE_FULL } }
+    if !send_checkpoint(log, payload, [], INTENT_WAIT_NS) { fail Error { kind: .QueueFull, text: QUEUE_FULL } }
 }
 
 // The writer task
@@ -349,11 +380,15 @@ pub fn run_writer(log: Log) needs { std.sys.Fs, std.sys.Clock, std.Log } {
 
 priv fn take_item(log: Log, move item: Item, mut asked: u64) needs { std.sys.Fs, std.sys.Clock, std.Log } {
     log.places.release(1)
-    log.active.with({ mut a => write_item(log, mut a, move item, mut asked) })
+    log.active.with({ mut a => {
+        // Nothing in a file whose sync failed counts as safe, so do not add to it.
+        if log.state.with({ mut s => s.sync_error.is_some() }) { rotate_or_log(log, mut a) }
+        write_item(log, mut a, move item, mut asked)
+    } })
 }
 
 priv fn write_item(log: Log, mut a: Active, move item: Item, mut asked: u64) needs { std.sys.Fs, std.sys.Clock, std.Log } {
-    let Item { bytes, token, answer, hurry } = move item
+    let Item { bytes, token, marks, answer, hurry } = move item
     if (try append_or_rotate(log, mut a, bytes)) is .Err(e) {
         // It is in no file, so nothing can replay it.
         let now = std.sys.Clock.now()
@@ -377,7 +412,11 @@ priv fn write_item(log: Log, mut a: Active, move item: Item, mut asked: u64) nee
         s.written += bytes.len()
         s.counts.entries += 1
         s.counts.bytes += bytes.len()
-        match move answer { .Some(to) => s.waiters.push(Waiter { target: s.written, answer: to }), .None => {} }
+        if answer.is_some() || !marks.is_empty() {
+            s.waiters.push(Waiter { target: s.written, marks, answer })
+        } else {
+            match move answer { .Some(to) => tell(move to, .Ok(())), .None => {} }
+        }
         s.written
     } })
     if hurry {
@@ -475,7 +514,11 @@ priv fn sync_now(log: Log, side: SyncSide) needs { std.sys.Fs, std.Log } {
         let all: Vec<Waiter> = []
         std.mem.swap(mut all, mut s.waiters)
         all.drain_with({ move w => {
-            if w.target > target { s.waiters.push(move w) } else { let Waiter { answer: to, .. } = move w; tell(move to, answer) }
+            if w.target > target { s.waiters.push(move w) } else { 
+                let Waiter { target: _, marks, answer: to } = move w
+                if answer.is_ok() { checkpointed(mut s.ledger, marks) }
+                match move to { .Some(sink) => tell(move sink, answer), .None => {} }
+            }
         } })
     } })
     if failure is .Some(why) { std.Log.error("WAL sync failed: entries in this file can be lost in a power loss", [.Str("error", why)]) }
@@ -495,6 +538,7 @@ pub layer Wal.Local(move log: std.sync.Shared<Log>): Wal needs { std.sys.Clock, 
     fn record_intent(path: str, size: u64, tokens: [Token]) fails { Error } {
         std.sync.Shared.with(own, { l => try write_intent(l, path, size, tokens) })?
     }
+    fn pending(database: str) -> u64 { std.sync.Shared.with(own, { l => pending_rows(l, database) }) }
 }
 
 /// Gives up one owner of a log.

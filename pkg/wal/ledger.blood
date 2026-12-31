@@ -2,31 +2,52 @@ namespace wal
 
 // Which rows still need their WAL file. Pure bookkeeping, without I/O.
 
+/// `Marking`: stored or retracted, but the checkpoint that says so is not on the disk yet. A crash
+/// would replay these rows, a replay in this process must not.
 @derive(Copy, Eq, Show)
-enum RowState { Live, Failed, Stored }
+enum RowState { Live, Failed, Marking, Stored }
 
 /// Consecutive rows in one state, up to, not including, `to`.
 @derive(Copy, Eq, Show)
 struct Span { to: u64, state: RowState }
 
-/// An entry with rows that are not stored.
+/// The end of an entry whose number of rows is not known yet.
+const UNKNOWN_END: u64 = 9_223_372_036_854_775_807
+
+/// `Direct`: a caller of `append` buffers the rows. `Replaying`: `Replay` has them, or still has to
+/// get them. It can write the entry in several parts under the token of the whole entry, so one
+/// stored part proves nothing. `Buffered`: `Replay` is done; a complete flush after that decides.
+@derive(Copy, Eq, Show)
+enum Phase { Direct, Replaying, Buffered }
+
+/// An entry with rows that are not `Stored`.
 struct Account {
-    rows: u64,
+    /// "" when it is not known: it counts for every database.
+    database: str,
+    /// `None` until its first replay has returned.
+    rows: Option<u64>,
     /// All rows in order. Neighbours have different states.
     spans: Vec<Span>,
     /// The file that holds the entry, once it is written.
     file: Option<u64>,
+    phase: Phase,
 }
 
-/// The entries that are not settled, and how many of them each file holds. An entry whose rows are
-/// all stored or retracted is not in here.
+/// One of several entries with the same payload and no number. It has no ranges, and nothing tells
+/// the copies apart: they fail together, and are stored when all flushes have ended without that.
+struct Copy { state: RowState, file: Option<u64>, phase: Phase }
+
+/// The entries that are not finished, and how many of them each file holds. An entry whose rows are
+/// all `Stored` is not in here.
 struct Ledger {
     accounts: Map<Token, Account>,
+    /// Entries without a number, by hash. A checkpoint names all copies at once.
+    copies: Map<Token, Vec<Copy>>,
     /// By file number.
     open: Map<u64, u64>,
 }
 
-fn new_ledger() -> Ledger { Ledger { accounts: Map.new(), open: Map.new() } }
+fn new_ledger() -> Ledger { Ledger { accounts: Map.new(), copies: Map.new(), open: Map.new() } }
 
 /// The entry a token belongs to.
 fn entry_of(t: Token) -> Token {
@@ -36,20 +57,48 @@ fn entry_of(t: Token) -> Token {
     }
 }
 
-/// Call it before the entry can reach a file or a buffer. `rows` is not 0.
-fn open_account(mut l: Ledger, token: Token, rows: u64) {
-    l.accounts.insert(token.clone(), Account { rows, spans: [Span { to: rows, state: .Live }], file: .None })
+/// Call it once, before the entry can reach a file or a buffer. `rows` is not 0. Entries without a
+/// number come only from earlier processes: open all of them, in all files, before the first replay.
+/// One checkpoint frees every copy after a crash, also one that is not in the ledger.
+fn open_account(mut l: Ledger, token: Token, database: str, rows: Option<u64>) {
+    if token is .Content { .. } {
+        let all = l.copies.lookup(token) ?? []
+        all.push(Copy { state: .Live, file: .None, phase: .Replaying })
+        l.copies.insert(token.clone(), all)
+        return
+    }
+    if l.accounts.contains(token) { return }
+    let to = rows ?? UNKNOWN_END
+    l.accounts.insert(token.clone(), Account { database: database.clone(), rows, spans: [Span { to, state: .Live }], file: .None, phase: if rows.is_some() { .Direct } else { .Replaying } })
 }
 
-/// The entry is in `file`. An entry that was settled while it waited in the queue holds no file.
+/// The entry is in `file`. An entry that was finished while it waited in the queue holds no file.
 fn note_written(mut l: Ledger, token: Token, file: u64) {
+    if token is .Content { .. } {
+        let .Some(all) = l.copies.lookup(token) else { return }
+        for c in mut all {
+            if c.file.is_none() {
+                c.file = .Some(file)
+                count_open(mut l, file, true)
+                break
+            }
+        }
+        l.copies.insert(token.clone(), all)
+        return
+    }
     let .Some(i) = l.accounts.index_of_opt(token) else { return }
+    if l.accounts.values_view()[i].file.is_some() { return }
     l.accounts.with_value_mut(i, { mut a => a.file = .Some(file) })
     count_open(mut l, file, true)
 }
 
-/// The entry is in no file, so nothing can replay it.
+/// The entry is in no file, or its file is gone for good: nothing can replay it.
 fn close_account(mut l: Ledger, token: Token) {
+    if token is .Content { .. } {
+        for c in l.copies.lookup(token) ?? [] { if c.file is .Some(f) { count_open(mut l, f, false) } }
+        let _ = l.copies.remove(token)
+        return
+    }
     let .Some(i) = l.accounts.index_of_opt(token) else { return }
     let file = l.accounts.values_view()[i].file
     let _ = l.accounts.remove(token)
@@ -63,51 +112,182 @@ priv fn count_open(mut l: Ledger, file: u64, more: bool) {
     if more { l.open.insert(file, n + 1) } else if n > 1 { l.open.insert(file, n - 1) } else { let _ = l.open.remove(file) }
 }
 
-/// Settles the live rows that `token` names. Returns what a checkpoint has to say about it: the
-/// whole entry once none of its rows needs the WAL, and until then only the rows that do not.
-/// Tokens of entries that are not in the ledger change nothing here and are returned as they are:
-/// the entry was written by an earlier process or is settled.
-fn settle(mut l: Ledger, token: Token, state: RowState) -> Vec<Token> {
-    let entry = entry_of(token)
-    let .Some(i) = l.accounts.index_of_opt(entry) else { return if state == .Stored { [token.clone()] } else { [] } }
-    let account = l.accounts.values_view()[i].clone()
-    let range = match token { .Rows { from, to, .. } => RowRange { from, to }, _ => RowRange { from: 0, to: account.rows } }
-    let spans = repaint(account.spans, range, state)
-    if state != .Stored {
-        l.accounts.with_value_mut(i, { mut a => a.spans = spans.clone() })
-        return []
-    }
-    if spans.len() == 1 && spans[0].state == .Stored {
-        close_account(mut l, entry)
-        return [entry]
-    }
-    l.accounts.with_value_mut(i, { mut a => a.spans = spans.clone() })
+/// The unfinished entries of a database. 0 means that a crash now would replay none of its rows.
+fn pending_in(l: Ledger, database: str) -> u64 {
+    // Entries without a number do not say to which database they belong.
+    let n = l.copies.len()
+    for a in l.accounts.values_view() { if a.database == database || a.database.is_empty() { n += 1 } }
+    n
+}
+
+/// The live rows that `tokens` name are in storage or retracted. Returns the tokens of the
+/// checkpoint that has to be written; call `checkpointed` with them once it is on the disk.
+///
+/// Rows that were stored before are named again, because their checkpoint may have failed. Tokens
+/// of entries that are not in the ledger are returned as they are: the entry was written by an
+/// earlier process or is finished. The token of a whole entry that is being replayed changes
+/// nothing: see `settle_replayed`.
+fn settle(mut l: Ledger, tokens: [Token]) -> Vec<Token> {
     let out: Vec<Token> = []
-    // Also the rows that were stored before: their checkpoint may have failed.
-    let first: u64 = 0
-    for s in spans {
-        let a = std.num.max(first, range.from)
-        let b = std.num.min(s.to, range.to)
-        if s.state == .Stored && a < b { if (try row_token(entry, a, b)) is .Ok(t) { out.push(t.clone()) } }
-        first = s.to
+    for g in group(tokens) {
+        let waits = match g.entry {
+            .Content { .. } => l.copies.contains(g.entry),
+            _ => g.all && (l.accounts.lookup(g.entry) is .Some(a)) && a.phase != .Direct,
+        }
+        if !waits { out.append_move(move_rows(mut l, g, .Live, .Marking)) }
     }
     out
 }
 
-/// Changes the live rows in `range` to `state`.
-priv fn repaint(spans: [Span], range: RowRange, state: RowState) -> Vec<Span> {
-    let out: Vec<Span> = []
+/// The live rows that `tokens` name are in no buffer and not in storage.
+fn fail_rows(mut l: Ledger, tokens: [Token]) { for g in group(tokens) { let _ = paint(mut l, g, .Live, .Failed) } }
+
+/// Failed rows turn out to be in storage. Refused, with `None`, while a row of `tokens` is live: a
+/// flush still decides about it. Also refused while the number of its rows is unknown.
+fn adopt_rows(mut l: Ledger, tokens: [Token]) -> Option<Vec<Token>> {
+    for t in tokens {
+        if has_state(l, t, .Live) || (l.accounts.lookup(entry_of(t)) is .Some(a) && a.rows.is_none()) { return .None }
+    }
+    let out: Vec<Token> = []
+    for g in group(tokens) { out.append_move(move_rows(mut l, g, .Failed, .Marking)) }
+    .Some(out)
+}
+
+/// A checkpoint with `tokens` is on the disk.
+fn checkpointed(mut l: Ledger, tokens: [Token]) {
+    for g in group(tokens) {
+        let _ = paint(mut l, g, .Marking, .Stored)
+        let entry = g.entry.clone()
+        let done = match entry {
+            .Content { .. } => l.copies.lookup(entry) is .Some(all) && all.all({ c => c.state == .Stored }),
+            _ => l.accounts.index_of_opt(entry) is .Some(i) && is_finished(l.accounts.values_view()[i]),
+        }
+        if done { close_account(mut l, entry) }
+    }
+}
+
+priv fn is_finished(a: Account) -> bool { a.rows.is_some() && a.spans.len() == 1 && a.spans[0].state == .Stored }
+
+/// Rows that are stored or retracted without a checkpoint on the disk. Also entries whose last
+/// range was on the disk before the number of their rows was known. Write one with these tokens.
+fn unmarked(l: Ledger) -> Vec<Token> {
+    let out: Vec<Token> = []
+    for (entry, a) in l.accounts.entries() { if is_finished(a) || a.spans.any({ s => s.state == .Marking }) { out.append_move(marks_of(entry, a, whole())) } }
+    for (hash, all) in l.copies.entries() { if all.any({ c => c.state == .Marking }) { out.append_move(copy_marks(hash, all)) } }
+    out
+}
+
+priv fn whole() -> RowRange { RowRange { from: 0, to: UNKNOWN_END } }
+
+priv fn range_of(t: Token) -> RowRange { match t { .Rows { from, to, .. } => RowRange { from, to }, _ => whole() } }
+
+/// Tokens of one entry, whose ranges neither overlap nor go back.
+struct Group {
+    entry: Token,
+    /// The token of the entry itself, which has one range.
+    all: bool,
+    ranges: Vec<RowRange>,
+}
+
+priv fn all_of(entry: Token) -> Group { Group { entry: entry.clone(), all: true, ranges: [whole()] } }
+
+/// An entry can come in a thousand parts, so its parts are handled together.
+priv fn group(tokens: [Token]) -> Vec<Group> {
+    let out: Vec<Group> = []
+    for t in tokens {
+        let entry = entry_of(t)
+        let range = range_of(t)
+        let n = out.len()
+        if n > 0 && out[n - 1].entry == entry && out[n - 1].ranges[out[n - 1].ranges.len() - 1].to <= range.from {
+            out[n - 1].ranges.push(range)
+        } else {
+            out.push(Group { entry, all: !(t is .Rows { .. }), ranges: [range] })
+        }
+    }
+    out
+}
+
+/// Changes the rows of `g` that are in state `was`. False when the entry is not in the ledger.
+priv fn paint(mut l: Ledger, g: Group, was: RowState, state: RowState) -> bool {
+    if g.entry is .Content { .. } {
+        let .Some(all) = l.copies.lookup(g.entry) else { return false }
+        for c in mut all { if c.state == was { c.state = state } }
+        l.copies.insert(g.entry.clone(), all)
+        return true
+    }
+    let .Some(i) = l.accounts.index_of_opt(g.entry) else { return false }
+    l.accounts.with_value_mut(i, { mut a => a.spans = repaint(a.spans, g.ranges, was, state) })
+    true
+}
+
+/// `paint`, and then what a checkpoint can say about these rows, and about others between them.
+priv fn move_rows(mut l: Ledger, g: Group, was: RowState, state: RowState) -> Vec<Token> {
+    if !paint(mut l, g, was, state) {
+        if g.all { return [g.entry.clone()] }
+        let same: Vec<Token> = []
+        for r in g.ranges { if (try row_token(g.entry, r.from, r.to)) is .Ok(t) { same.push(t.clone()) } }
+        return same
+    }
+    if g.entry is .Content { .. } { return copy_marks(g.entry, l.copies.lookup(g.entry) ?? []) }
+    let .Some(i) = l.accounts.index_of_opt(g.entry) else { return [] }
+    marks_of(g.entry, l.accounts.values_view()[i], RowRange { from: g.ranges[0].from, to: g.ranges[g.ranges.len() - 1].to })
+}
+
+/// After a restart, one checkpoint frees every copy. So there is none while a copy needs the WAL.
+priv fn copy_marks(entry: Token, all: Vec<Copy>) -> Vec<Token> {
+    if all.any({ c => c.state == .Live || c.state == .Failed }) { [] } else { [entry.clone()] }
+}
+
+/// What a checkpoint can say about the rows in `range`: the whole entry when all its rows are done,
+/// and otherwise the parts that are.
+priv fn marks_of(entry: Token, a: Account, range: RowRange) -> Vec<Token> {
+    if !a.spans.any({ s => s.state == .Live || s.state == .Failed }) && a.rows.is_some() { return [entry.clone()] }
+    let out: Vec<Token> = []
+    for r in done_rows(a.spans) {
+        let from = std.num.max(r.from, range.from)
+        let to = std.num.min(r.to, range.to)
+        // Rows up to an unknown end wait for `finish_replay`: a checkpoint for rows that do not
+        // exist would make the entry unreadable.
+        if from < to && (to < UNKNOWN_END) { if (try row_token(entry, from, to)) is .Ok(t) { out.push(t.clone()) } }
+    }
+    out
+}
+
+/// The rows that a replay leaves out: sorted, neither overlapping nor adjacent.
+priv fn done_rows(spans: [Span]) -> Vec<RowRange> {
+    let out: Vec<RowRange> = []
     let from: u64 = 0
     for s in spans {
-        let a = std.num.max(from, range.from)
-        let b = std.num.min(s.to, range.to)
-        if s.state == .Live && a < b {
-            add_span(mut out, from, Span { to: a, state: .Live })
-            add_span(mut out, a, Span { to: b, state })
-            add_span(mut out, b, Span { to: s.to, state: .Live })
-        } else {
-            add_span(mut out, from, s)
+        if s.state == .Marking || s.state == .Stored {
+            let n = out.len()
+            if n > 0 && out[n - 1].to == from { out[n - 1].to = s.to } else { out.push(RowRange { from, to: s.to }) }
         }
+        from = s.to
+    }
+    out
+}
+
+/// Changes the rows in `ranges`, which are in order, that are in state `was`.
+priv fn repaint(spans: [Span], ranges: [RowRange], was: RowState, state: RowState) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let from: u64 = 0
+    // The first range that does not end before this span.
+    let first: u64 = 0
+    for s in spans {
+        while first < ranges.len() && ranges[first].to <= from { first += 1 }
+        let at = from
+        if s.state == was {
+            for k in first..ranges.len() {
+                if ranges[k].from >= s.to { break }
+                let a = std.num.max(at, ranges[k].from)
+                let b = std.num.min(s.to, ranges[k].to)
+                if a >= b { continue }
+                add_span(mut out, at, Span { to: a, state: was })
+                add_span(mut out, a, Span { to: b, state })
+                at = b
+            }
+        }
+        add_span(mut out, at, s)
         from = s.to
     }
     out
@@ -119,9 +299,106 @@ priv fn add_span(mut out: Vec<Span>, from: u64, s: Span) {
     if n > 0 && out[n - 1].state == s.state { out[n - 1].to = s.to } else { out.push(s) }
 }
 
-/// Failed rows and no live ones: the entry can be replayed.
-fn is_replayable(l: Ledger, entry: Token) -> bool {
+/// Whether one of the rows that `token` names is in this state.
+priv fn has_state(l: Ledger, token: Token, state: RowState) -> bool {
+    let entry = entry_of(token)
+    if entry is .Content { .. } { return (l.copies.lookup(entry) ?? []).any({ c => c.state == state }) }
     let .Some(i) = l.accounts.index_of_opt(entry) else { return false }
-    let spans = l.accounts.values_view()[i].spans.view_of()
-    spans.any({ s => s.state == .Failed }) && !spans.any({ s => s.state == .Live })
+    let range = range_of(token)
+    let from: u64 = 0
+    for s in l.accounts.values_view()[i].spans {
+        if s.state == state && std.num.max(from, range.from) < std.num.min(s.to, range.to) { return true }
+        from = s.to
+    }
+    false
+}
+
+// Replaying. For each entry: `begin_replay`, then `Replay`, then `finish_replay` when it answered
+// `Applied` and `abandon_replay` for every other answer. After a complete flush that began later,
+// `settle_replayed`.
+
+/// Rows need a replay, and no flush decides about them.
+fn is_replayable(l: Ledger, entry: Token) -> bool {
+    // Copies are replayed one by one.
+    if entry is .Content { .. } { return (l.copies.lookup(entry) ?? []).any({ c => is_owed(c) }) }
+    has_state(l, entry, .Failed) && !has_state(l, entry, .Live)
+}
+
+priv fn is_owed(c: Copy) -> bool { c.state == .Failed || (c.state == .Live && c.phase == .Replaying) }
+
+/// Makes the failed rows of an entry live again. Returns the rows to leave out.
+fn begin_replay(mut l: Ledger, entry: Token) -> Vec<RowRange> {
+    if entry is .Content { .. } {
+        let all = l.copies.lookup(entry) ?? []
+        for c in mut all { if c.state == .Failed { c.state = .Live; c.phase = .Replaying } }
+        if !all.is_empty() { l.copies.insert(entry.clone(), all) }
+        return []
+    }
+    let _ = paint(mut l, all_of(entry), .Failed, .Live)
+    let .Some(i) = l.accounts.index_of_opt(entry) else { return [] }
+    l.accounts.with_value_mut(i, { mut a => a.phase = .Replaying })
+    done_rows(l.accounts.values_view()[i].spans)
+}
+
+/// `Replay` did not buffer everything: the entry has to be replayed again, after the next complete
+/// flush, because a part of it can be in the buffer.
+fn abandon_replay(mut l: Ledger, entry: Token) { fail_rows(mut l, [entry.clone()]) }
+
+/// `Replay` buffered `applied` rows and had been told to leave out `left_out`. Now the number of
+/// rows is known. Returns the tokens of a checkpoint, as `settle` does: a flush can have stored the
+/// rows already. When the numbers do not fit together it fails, and the replay is abandoned.
+fn finish_replay(mut l: Ledger, entry: Token, left_out: [RowRange], applied: u64) -> Vec<Token> fails { Error } {
+    if entry is .Content { .. } {
+        let all = l.copies.lookup(entry) ?? []
+        for c in mut all { if c.state == .Live && c.phase == .Replaying { c.phase = .Buffered; break } }
+        if !all.is_empty() { l.copies.insert(entry.clone(), all) }
+        return []
+    }
+    let .Some(i) = l.accounts.index_of_opt(entry) else { return [] }
+    let .Some(rows) = rows_after(l.accounts.values_view()[i], left_out, applied) else {
+        abandon_replay(mut l, entry)
+        fail Error { kind: .Other, text: "a replay of ${token_text(entry)} reported $applied rows, which does not fit the entry" }
+    }
+    l.accounts.with_value_mut(i, { mut a => {
+        let cut: Vec<Span> = []
+        let from: u64 = 0
+        for s in a.spans {
+            add_span(mut cut, from, Span { to: std.num.min(s.to, rows), state: s.state })
+            from = s.to
+        }
+        a.spans = cut
+        a.rows = .Some(rows)
+        a.phase = .Buffered
+    } })
+    marks_of(entry, l.accounts.values_view()[i], whole())
+}
+
+/// The number of rows of an entry, or `None` when what is known about it contradicts itself.
+priv fn rows_after(a: Account, left_out: [RowRange], applied: u64) -> Option<u64> {
+    let rows = applied
+    let end: u64 = 0
+    for r in left_out {
+        if r.from < end || r.to <= r.from { return .None }
+        rows = rows.saturating_add(r.to - r.from)
+        end = r.to
+    }
+    if rows == 0 || rows >= UNKNOWN_END || end > rows { return .None }
+    if a.rows is .Some(n) { if n != rows { return .None } }
+    // A flush or the replay itself named rows that do not exist, so more than `applied` was buffered.
+    // Only `abandon_replay` names all rows of an entry whose end is unknown.
+    if a.spans.any({ s => s.state != .Live && s.to > rows && !(s.state == .Failed && s.to == UNKNOWN_END) }) { return .None }
+    .Some(rows)
+}
+
+/// A complete flush that began after `finish_replay` has ended: rows that did not fail are in
+/// storage. Does nothing for an entry whose replay has not finished, and nothing for equal entries
+/// until each of them was replayed.
+fn settle_replayed(mut l: Ledger, entry: Token) -> Vec<Token> {
+    if entry is .Content { .. } {
+        if (l.copies.lookup(entry) ?? []).any({ c => is_owed(c) }) { return [] }
+        return move_rows(mut l, all_of(entry), .Live, .Marking)
+    }
+    let .Some(i) = l.accounts.index_of_opt(entry) else { return [] }
+    if l.accounts.values_view()[i].phase != .Buffered { return [] }
+    move_rows(mut l, all_of(entry), .Live, .Marking)
 }
