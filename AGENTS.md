@@ -23,11 +23,13 @@ A unit's PR adds a few lines to `app/units.blood` and its `Dep` to `app/package.
 
 1. `Enabled`: a flag, only if a setting turns the unit off. Turned off means that its routes do not exist, as in Go Arc.
 2. `unit_routes`: `unit.routes(mut b)?`.
-3. `unit_handle`: a line for its hundred of route ids, and its services in `needs`. Add the same services to `App` in `server.blood`.
-4. `with_units`: create its tables and turn a failure into `CannotStart` with a text for the operator, then put `provide { unit.Layer(...) } { ... }` around `App`. If the unit can be off, provide a layer that does nothing then, like `auth.Tokens.Off`, because `unit_handle` needs the service in both cases. The tests in `app/server_tests.blood` need a layer for it too.
+3. `unit_handle`: a line for its hundred of route ids, and the unit's service in `needs`. Add the same service to `App` in `server.blood`. **One service per unit**, like `query.Queries` or `lifecycle.Requests`: what the unit itself needs stays behind its layer.
+4. `serve_with_database` in `main.blood`: create its tables, before the first token is made, and turn a failure into `CannotStart` with a text for the operator. `with_units`: add its layers to the `provide` around `App`. Blood sorts them by what they need; only layers that wrap a service of the same name stack in the order of the list. If the unit can be off, provide a layer that does nothing then, like `auth.Tokens.Off`, because `unit_handle` needs the service in both cases. `NoUnits` in `app/server_tests.blood` needs such a layer too. The test that lists the routes without a token check changes when the unit has one.
 5. `serve_units`: fork its `run_background`, next to the one of auth and with `may_begin` around it. It gets a token that is cancelled after the last request has ended.
 6. `finish_units`: write what the unit still holds in memory, such as the ingest buffer.
 7. `pkg/arc_config/check.blood`: remove its keys from `NOT_PORTED` or `IDLE`.
+
+The units' services and layers stand **one per line, in the order of the route ids**, so that two units that are added at the same time rarely conflict.
 
 A route with the access `ReadAnywhere`, `WriteAnywhere` or `CheckedInHandler` asks `auth.Access.may(req.caller, "write", database, measurement)` for everything that it touches.
 
