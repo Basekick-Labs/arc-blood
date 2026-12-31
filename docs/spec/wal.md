@@ -73,9 +73,13 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 - **`Replay`**, implemented by `arc_msgpack`: decodes an entry and puts its rows back into the buffer.
 - **`Flusher`**, implemented by ingest: `flush_all` and `adopt_intent`.
 
-**Every token is settled once:** `mark_flushed`, `retract` or `flush_failed`, and only when none of its rows is in a buffer or a flush. While the process runs, recovery replays an entry of this process only after `flush_failed`. So rows that are appended but not yet buffered are never replayed. An unsettled token keeps its file until the next start. This replaces Go's failure generation.
+**Rows are live until their token is settled** with `mark_flushed`, `flush_failed` or `retract`; the exact rules are on the `Wal` service. They replace Go's failure generation:
 
-**Rows stored twice:** ingest settles whole entries at first. If one hour file of a flush is stored and another fails, or a crash falls between them, the replay writes the stored hour again. `row_token` is there to avoid that later.
+- An entry is replayed only when it has failed rows and no live ones. So rows that are appended but not yet buffered are never replayed.
+- A file is deleted only when all rows of all its entries are stored or retracted, whatever `flush_all` says. This also holds for entries of earlier processes, which are live once they are handed to `Replay`.
+- Entries without a number can have equal content and so equal tokens. Recovery counts them: each replay has to be settled, and a failed one is replayed again although a checkpoint names its content. After a crash in between, one of them can be lost, as in Go. Only versions before tracked entries wrote these.
+
+**Rows stored twice:** ingest settles whole entries at first. If one hour file of a flush is stored and another fails, or a crash falls between them, the replay writes the stored hour again. `row_token` is there to avoid that later. Until then a flush of several files records no intent, because an intent for one file would drop the rows of the others.
 
 Differences from Go:
 
@@ -83,6 +87,7 @@ Differences from Go:
 |---|---|---|
 | Payload that is too large | split by the WAL | refused; the caller splits it at `max_payload(database)` |
 | Read error in the middle of a file | logged, then tried again without end | ends the reading of that file |
+| Database name in an entry that is not UTF-8 | kept as bytes | contains U+FFFD, so `Replay` has to refuse it |
 | Entries with coverage (0x04) | written by clusters | read, never written |
 
 ## 9. Slices
