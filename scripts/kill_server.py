@@ -20,7 +20,7 @@ never ends by itself. A kill does not lose what the system holds in memory, so t
 nothing about a power loss.
 
 With FULL=1, and TMPDIR on a small file system of its own, that is filled up and freed again all the time. Then
-acknowledged rows have to be there after one more start (`durable`). Doubled rows, and gaps with `queued`, are
+acknowledged rows have to be there after one to three more starts (`durable`). Doubled rows, and gaps with `queued`, are
 only counted. Each round ends with free space and a write that has to succeed.
 """
 import atexit, collections, glob, http.client, json, os, random, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
@@ -167,7 +167,7 @@ def stored(d):
 
 total = dict(requests=0, rows=0, missing=0, unanswered_stored=0, killed_starts=0, killed_before_ready=0, killed_ends=0, filled=0, failed_starts=0, twice=0, refused_stored=0)
 refused, no, taken = collections.Counter(), set(), collections.Counter()
-longest, slowest, seen, parted, oldest_part = 0.0, 0.0, collections.Counter(), 0, 0.0
+longest, slowest, most, seen, parted, oldest_part = 0.0, 0.0, 0, collections.Counter(), 0, 0.0
 for number in range(ROUNDS):
     d = tempfile.mkdtemp(prefix='kill-server-')
     s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
@@ -220,8 +220,13 @@ for number in range(ROUNDS):
     if FULL:
         # Rows whose flush failed are in the log until the next start.
         time.sleep(0.2); lives.append((logs, time.monotonic()))
-        start(d, port, settings)
-        live.send_signal(signal.SIGTERM); code = live.wait(90); assert code == 0, code
+        # It stops right after its start. When a flush of replayed rows still writes its checkpoint then, the
+        # recovery leaves the file of the log to the maintenance, or to the start after this one.
+        for again in range(3):
+            start(d, port, settings); starts = again + 1
+            live.send_signal(signal.SIGTERM); code = live.wait(90); assert code == 0, code
+            if not any(f.endswith('.wal') for f in os.listdir(d + '/wal')): break
+        most = max(most, starts)
         left, disk = [f for f in os.listdir(d + '/wal') if f.endswith('.wal')], os.statvfs(d)
         assert not left, ('files of the log are left', left, 'free bytes', disk.f_bavail * disk.f_frsize, open(d + '/log', errors='replace').read()[-5000:])
     rows = stored(d)
@@ -277,4 +282,4 @@ assert not FULL or MODE != 'durable' or any(status == 503 for status, _ in refus
 print('ok', MODE, ROUNDS, 'rounds', total, 'oldest missing answer %.3f s before its kill' % longest)
 if MODE == 'queued' and not FULL: print('in part: %d requests, the oldest answered %.1f ms before its kill' % (parted, 1000 * oldest_part))
 print('acknowledged', dict(taken), 'recoveries', dict(seen))
-if FULL: print('writes again after %.2f s; refusals' % slowest, refused.most_common(12))
+if FULL: print('writes again after %.2f s; most starts until the log was empty: %d; refusals' % (slowest, most), refused.most_common(12))
