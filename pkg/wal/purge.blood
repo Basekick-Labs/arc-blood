@@ -1,0 +1,91 @@
+namespace wal
+
+// Files whose rows are all stored. The ledger decides: an entry is open until its checkpoint is on
+// the disk.
+
+/// Files of earlier processes have numbers from here on.
+const FOREIGN: u64 = 1 << 63
+
+/// Deletes the closed files that nobody needs any more. Returns how many.
+fn purge(log: Log) -> u64 needs { std.sys.Fs, std.Log } { log.recovery.with({ mut m => purge_files(log, mut m, false) }) }
+
+/// The last step of a clean end, after [[stop_cleanly]] and after the tasks of the log have ended:
+/// deletes the files, the last one too. What is not settled keeps its file, whatever the flushes said.
+/// Returns whether the directory is empty now.
+pub fn purge_at_end(log: Log) -> bool needs { std.sys.Fs, std.Log } {
+    let ended = log.state.with({ mut s => s.writer_ended })
+    // The writer could put an entry into a file that is gone.
+    if !ended { std.Log.error("WAL purge at the end was called while the writer runs; the last file is kept", []) }
+    let deleted = log.recovery.with({ mut m => purge_files(log, mut m, ended) })
+    let .Ok(found) = (try std.sys.Fs.list(log.config.directory)) else { return false }
+    let left = found.filter({ e => is_wal(e) }).len()
+    if left > 0 {
+        std.Log.error("WAL files are kept; the next start replays what is not stored in them", [.Uint("files", left)])
+    } else if deleted > 0 {
+        std.Log.info("Purged WAL files after a clean end", [.Uint("deleted", deleted)])
+    }
+    left == 0
+}
+
+/// Whether the oldest closed file of this process can go, as far as is known without a look at the
+/// directory.
+fn can_purge(log: Log) -> bool {
+    let active = log.active.with({ mut a => a.number })
+    log.state.with({ mut s => {
+        let oldest = active
+        let foreign = false
+        for (_, n) in s.numbers.entries() {
+            if s.ledger.away.contains(n) { continue }
+            if n >= FOREIGN { foreign = true } else { oldest = std.num.min(oldest, n) }
+        }
+        !foreign && oldest != active && s.unread.is_empty() && open_in(s.ledger, oldest) == 0
+    } })
+}
+
+/// In the order of the files, up to the first one that is needed: a later file can hold the only
+/// checkpoint of an entry in it.
+///
+/// Files of earlier processes are left to the recovery, because nobody knows what is behind the
+/// place where it stopped. Their checkpoints are in the files of this process, and their names do
+/// not always come first. So as long as there is one, nothing is deleted.
+priv fn purge_files(log: Log, mut m: Memory, last: bool) -> u64 needs { std.sys.Fs, std.Log } {
+    let dir = log.config.directory
+    let (listed, active) = log.active.with({ mut a => {
+        let listed: Option<Vec<str>> = match (try std.sys.Fs.list(dir)) { .Ok(found) => .Some(found.filter({ e => is_wal(e) }).map({ e => "$dir/${e.name}" })), .Err(_) => .None }
+        (listed, a.path.clone())
+    } })
+    let .Some(paths) = listed else {
+        std.Log.error("WAL purge failed: the directory cannot be listed", [.Str("directory", dir)])
+        return 0
+    }
+    let (foreign, own) = log.state.with({ mut s => {
+        let foreign: Vec<str> = []
+        for path in paths {
+            match s.numbers.lookup(path) {
+                .Some(n) => if n >= FOREIGN { foreign.push(path.clone()) },
+                .None => {
+                    // Somebody put it here while the server runs. The next pass reads it.
+                    s.unread.insert(path.clone(), true)
+                    foreign.push(path.clone())
+                },
+            }
+        }
+        // From the ledger, not from the list: one that somebody deleted is forgotten this way.
+        let own: Vec<(str, u64)> = []
+        for (path, n) in s.numbers.entries() { if n < FOREIGN && !s.ledger.away.contains(n) { own.push((path.clone(), n)) } }
+        (foreign, own)
+    } })
+    // The name of one that is away can still be in the list, when it is a link to nowhere.
+    if !foreign.all({ p => (try std.sys.Fs.exists(p)) is .Ok(there) && !there }) { return 0 }
+    let deleted: u64 = 0
+    own.sort_by({ (a: (str, u64), b: (str, u64)) -> Ordering => a.1.cmp(b.1) })
+    for (path, n) in own {
+        if (path == active && !last) || log.state.with({ mut s => open_in(s.ledger, n) }) > 0 { break }
+        if (try delete_file(log, mut m, path)) is .Err(e) {
+            std.Log.error("WAL purge failed; will retry", [.Str("file", path), .Str("error", e.text)])
+            break
+        }
+        deleted += 1
+    }
+    deleted
+}

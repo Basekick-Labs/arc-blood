@@ -80,6 +80,8 @@ A torn tail ends the file. A bad checksum skips the entry. An impossible length 
 - Entries are read one at a time. The checkpoints of all files are in memory during a pass, and so are the entries without a number.
 - The order of the files is that of their names. A new file gets a later name than every `arc-*` file in the directory, also when the clock went back. Names with a time after 2200 do not count.
 - `wal.recovery_batch_size` belongs to the implementation of `Replay`, which gets whole entries.
+- When storage does not say whether the file of an intent is there, `adopt_intent` fails, and the entry waits, as with `Later`. A replay could store its rows twice. Later files and the purge wait with it, without a limit, and each pass logs an error.
+- The files of earlier processes are finished before those of this one, whatever their names are, because their checkpoints are in the files of this one.
 - When the buffer cannot take rows for now, `Replay` answers `Later`: the file is kept, and that is no attempt. `SkipEntry` goes on with the next entry, `StopFile` does not.
 - When the count of attempts cannot be read, it starts again, with a warning.
 - An intent is asked also when one of its entries has a checkpoint: if the file is there, all its rows are. It is not used for two or more equal entries without a number, because they can be in different files.
@@ -89,9 +91,26 @@ Compared with Go in both directions: Go recovers directories that this port left
 
 Observed: after `kill -9`, a restart replayed the one entry that was not yet stored and deleted the file; after SIGTERM the WAL was purged.
 
-## 5. Maintenance (`main.go:1662-1870`) [R]
+## 5. Maintenance and the end (`main.go:1662-1870`) [R]
 
 Every `recovery_interval_seconds`. After a flush failure the order is fixed: read the failure generation, rotate, flush all and wait, read active checkpoints, purge, recover (files at least 5 s old, except the one just rotated), adopt kept files, and clear the failure only for the generation read and only when nothing was kept.
+
+**Here**: `run_maintenance(log, upkeep)` is a task.
+
+- Every `recovery_interval_seconds`: `recover_again`, then the purge. An interval below one second counts as one second; the server refuses 0 or less, as Go does.
+- Every second: writes checkpoints again that did not get to the disk, and purges when the oldest file can go.
+- The purge deletes the closed files whose entries are all finished, oldest first, and stops at the first one that is still needed: later files can hold its checkpoints.
+- While a file of an earlier process is there, the purge deletes nothing. The checkpoints for that file are in new files, and its name can sort anywhere. Recovery deletes such files or sets them aside. One that somebody moved away does not count. One that somebody puts there while the server runs is read by the next pass. If it is a file of this process that was set aside, nobody knows any more which of its entries are stored: it is kept with an error in the log, nothing is deleted, and the next start replays it.
+
+A clean end is a sequence, and the order matters:
+
+1. Cancel the maintenance and wait for it.
+2. Close the buffer, which flushes, and wait for its workers.
+3. `stop_cleanly(log, settled)`: replayed rows that did not fail count as stored, if `settled` says that nothing is in the buffer or in a flush any more. Then one last attempt for missing checkpoints, and no new entries.
+4. Wait for the writer and the syncer.
+5. `purge_at_end`: the same rules, for the last file too. It keeps that file if the writer has not ended.
+
+A directory is empty after a clean end only when all rows are stored. It is not always empty then: an old file that no pass has finished stays, and the next start deletes it. The flush does not decide it, the ledger does. Files that are left are replayed at the next start.
 
 ## 6. Disk space [R]
 
@@ -118,7 +137,7 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 
 - An entry is replayed only when it has failed rows and no live ones. So rows that are appended but not yet buffered are never replayed.
 - A file is deleted only when all rows of all its entries are stored or retracted, whatever `flush_all` says. This also holds for entries of earlier processes, which are live once they are handed to `Replay`.
-- Stored rows count as open until their checkpoint is on the disk. A checkpoint that fails is kept in the ledger, and `recover_again` writes it again; the rows are not replayed in the meantime.
+- Stored rows count as open until their checkpoint is on the disk. A checkpoint that fails is kept in the ledger, and the maintenance writes it again; the rows are not replayed in the meantime.
 - `Replay` can buffer an entry in several parts under the token of the whole entry. So during a replay that token proves nothing when it is reported as stored; the entry is stored when a complete flush has ended and no part has failed. A `row_token` counts at once.
 - The number of rows of an entry from an earlier process is known after its first replay. Until then no checkpoint names the whole entry. A number that does not fit the entry keeps the file.
 - Entries without a number can have equal content and so equal tokens, and one checkpoint frees all of them. So none is written before each of them was replayed and flushed: they fail together and are stored together, and recovery has to find all of them, in all files, before the first replay. After a crash they are all replayed again. Only versions before tracked entries wrote these.
@@ -129,6 +148,7 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 **Rows can be stored twice** in these cases:
 
 - An intent could not be written, for example because the log was stuck, and a crash came after the file and before its checkpoint. The same for a replay under the token of a whole entry, for which ingest records no intent.
+- The file of an intent is there, but storage cannot sync it: a power loss could take it, so its rows are replayed.
 - A storage write that was given up as failed arrives after all, after the replay has started.
 - A durable append times out, the client sends the write again, and a crash comes before the retraction is on the disk.
 
@@ -145,4 +165,5 @@ Differences from Go:
 1. Format: write, read, checksums, torn tails, fixtures from Go. **Done.**
 2. Writer with queue, sync modes, durable ack, rotation. **Done.** Still missing: metrics.
 3. Recovery with checkpoints, barriers and quarantine. **Done**, but not connected to the server.
-4. Purge and maintenance, then disk gate and reserve.
+4. Purge, maintenance and clean end. **Done**, but not connected to the server.
+5. Disk gate and reserve file.

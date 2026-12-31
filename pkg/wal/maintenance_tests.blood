@@ -1,0 +1,297 @@
+namespace wal
+
+// A log with its tasks, a store, and the maintenance.
+
+fn wal_names() -> Vec<str> needs { std.sys.Fs } {
+    let all: Option<Vec<str>> = try names_in("/life0/wal")
+    (all ?? []).filter({ n => n.ends_with(".wal") })
+}
+
+/// Up to five seconds until `ready`.
+fn soon(ready: () -> bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..1000 {
+        if ready() { return true }
+        std.sys.Clock.sleep(std.time.nanos(5_000_000))
+    }
+    false
+}
+
+enum Part { Purging, Foreign, Stubborn, Unclear, Marks, Ends, Appears, Vanishes, Returns }
+
+/// Files of so few bytes that each entry closes its file.
+fn keep_house(part: Part, files: [(str, Vec<u8>)], failures: [(str, u64)]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error, std.sys.IoError } {
+    let s = new_store(5)
+    defer std.sync.Shared.release_mutex(move s)
+    let d = disk_with(files)?
+    defer std.sync.Shared.release_mutex(move d)
+    let failed: Option<Error> = .None
+    let clean = false
+    provide { PowerFs(std.sync.Shared.share(d)) } {
+        let log = std.sync.Shared.new(open(Config { directory: "/life0/wal", durable: true, max_file_bytes: 1 })?)
+        scope {
+            let writer = fork { log.with({ l => run_writer(l) }) }
+            let syncer = fork { log.with({ l => run_syncer(l) }) }
+            provide { Wal.Local(std.sync.Shared.share(log)), Replay.Rows(std.sync.Shared.share(s)) } {
+                provide { Flusher.Rows(std.sync.Shared.share(s)) } {
+                    if log.with({ l => try house(part, l, s, d, failures) }) is .Err(e) { failed = .Some(e.clone()) }
+                }
+            }
+            log.with({ l => stop_cleanly(l, true) })
+            writer.join_ok()
+            syncer.join_ok()
+        }
+        clean = log.with({ l => purge_at_end(l) })
+        let_go(move log)
+    }
+    if failed is .Some(e) { fail e.clone() }
+    let kept = part is .Foreign || part is .Stubborn || part is .Unclear || part is .Returns
+    say_if(clean == kept || clean != wal_names().is_empty(), "clean: $clean, left: ${std.text.join(wal_names(), " ")}")?
+}
+
+fn house(part: Part, log: Log, s: std.sync.Shared<std.sync.Mutex<Store>>, d: std.sync.Shared<std.sync.Mutex<Disk>>, failures: [(str, u64)])
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log, Wal, Replay, Flusher } fails { Error }
+{
+    match part {
+        .Purging => {
+            for _ in 0..3 { add_rows(s) }
+            // Rows of the second entry are in the buffer still, so the third one is kept, too.
+            let last = s.with_mutex { mut x => x.buffer.clone() }
+            Wal.mark_flushed([last[0].token.clone()])?
+            Wal.mark_flushed([last[2].token.clone()])?
+            let before = wal_names().len()
+            say_if(!can_purge(log) || purge(log) != 1 || can_purge(log) || wal_names().len() != before - 1, "wrong files: $before, ${wal_names().len()}")?
+            Wal.mark_flushed([last[1].token.clone()])?
+            let _ = purge(log)
+            // The active file stays.
+            say_if(wal_names() != [name_of(log.active.with({ mut a => a.path.clone() }))], "more is left: ${std.text.join(wal_names(), " ")}")?
+        },
+        .Foreign => {
+            // The rows of the old file were stored, but recovery cannot finish it now.
+            s.with_mutex { mut x => x.sealed = true }
+            let _: Option<Report> = try recover_at_start(log, 50)
+            add_rows(s)
+            s.with_mutex { mut x => x.stored.append_move(x.buffer[0].ids.clone()) }
+            Wal.mark_flushed([s.with_mutex { mut x => x.buffer[0].token.clone() }])?
+            let before = wal_names().len()
+            say_if(purge(log) != 0 || wal_names().len() != before, "a checkpoint of an old file can be lost")?
+        },
+        .Stubborn => {
+            // Before anything was read.
+            add_rows(s)
+            Wal.mark_flushed([s.with_mutex { mut x => x.buffer[0].token.clone() }])?
+            say_if(can_purge(log) || purge(log) != 0, "nobody has read the old file")?
+        },
+        .Unclear => {
+            s.with_mutex { mut x => x.mute = true }
+            for _ in 0..5 { let _: Option<Option<Report>> = try recover_again(log, 50) }
+            say_if(s.with_mutex { mut x => x.replays } != 0 || wal_names().contains(OLD_1) == false, "replayed although storage gives no answer")?
+        },
+        .Appears => {
+            let _: Option<()> = try std.sys.Fs.write("/life0/wal/$OLD_1", joined([FILE_HEADER.to_vec(), old_entry(1, [11])]))
+            for _ in 0..2 { add_rows(s) }
+            Flusher.flush_all()?
+            say_if(purge(log) != 0 || Wal.pending("db") == 0, "nobody has read the new file")?
+            let _ = recover_again(log, 50)?
+            let _ = purge(log)
+            say_if(!s.with_mutex { mut x => x.stored.contains(11) } || wal_names().len() != 1, "not replayed, or not purged: ${std.text.join(wal_names(), " ")}")?
+        },
+        .Returns => {
+            let bad = payload_of([12])
+            bad.push(0)
+            Wal.flush_failed([Wal.append("db", bad, 1)?])
+            for _ in 0..4 { let _: Option<Option<Report>> = try recover_again(log, 50) }
+            let all: Option<Vec<str>> = try names_in("/life0/wal")
+            let aside = (all ?? []).filter({ n => n.ends_with(".failed") })
+            say_if(aside.len() != 1, "not set aside")?
+            let name = aside[0][0..aside[0].len() - 7].clone()
+            let _: Option<()> = try std.sys.Fs.rename("/life0/wal/${aside[0]}", "/life0/wal/$name")
+            for _ in 0..2 {
+                let _ = purge(log)
+                let _ = recover_again(log, 50)?
+            }
+            say_if(!wal_names().contains(name) || Wal.pending("db") == 0, "a file whose rows were never stored is gone")?
+            // The others are still replayed.
+            add_rows(s)
+            let t = s.with_mutex { mut x => x.buffer[0].token.clone() }
+            s.with_mutex { mut x => x.buffer = [] }
+            Wal.flush_failed([t.clone()])
+            let _ = recover_again(log, 50)?
+            say_if(s.with_mutex { mut x => x.stored.is_empty() }, "the replay stands still")?
+        },
+        .Vanishes => {
+            add_rows(s)
+            let _: Option<()> = try std.sys.Fs.remove("/life0/wal/${wal_names()[0]}")
+            Flusher.flush_all()?
+            let _ = purge(log)
+            say_if(can_purge(log), "a file that is gone is looked for again and again")?
+        },
+        .Marks => {
+            add_rows(s)
+            for (op, times) in failures { break_it(d, op, 5, times, 0) }
+            let _: Option<()> = try Wal.mark_flushed([s.with_mutex { mut x => x.buffer[0].token.clone() }])
+            say_if(Wal.pending("db") != 1, "the checkpoint is not missing")?
+            // The interval is an hour, so only the tick can write it.
+            say_if(!kept_house(log, Upkeep { interval_ns: 3_600_000_000_000, tick_ns: 1_000_000, max_rows: 50 }, { => log.state.with({ mut q => pending_in(q.ledger, "db") }) == 0 }), "the checkpoint is still missing")?
+        },
+        .Ends => {
+            add_rows(s)
+            s.with_mutex { mut x => x.failing = 10 }
+            Flusher.flush_all()?
+            s.with_mutex { mut x => x.failing = 0 }
+            say_if(!kept_house(log, Upkeep { interval_ns: 0, tick_ns: 0, max_rows: 50 }, { => s.with_mutex { mut x => !x.stored.is_empty() } && wal_names().len() == 1 }), "not replayed, or not purged")?
+        },
+    }
+}
+
+/// Runs the maintenance until `ready`, and then waits for its end.
+fn kept_house(log: Log, upkeep: Upkeep, ready: () -> bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log, Replay, Flusher } {
+    let done = false
+    scope {
+        let task = fork { run_maintenance(log, upkeep) }
+        done = soon(ready)
+        task.cancel()
+    }
+    done
+}
+
+fn name_of(path: str) -> str { path[parent(path).len() + 1..path.len()].clone() }
+
+test "a closed file goes when it and all older ones are finished" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } { keep_house(.Purging, [], [])? }
+}
+
+test "nothing goes while a file of an earlier process is there, also when its name comes last" {
+    for name in [OLD_1.clone(), "zzz.wal"] {
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } { keep_house(.Foreign, [(name.clone(), old_entry(1, [11]))], [])? }
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } { keep_house(.Stubborn, [(name.clone(), old_entry(1, [11]))], [])? }
+    }
+}
+
+test "without an answer from storage an entry with an intent waits" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let intent = Intent { path: "db/m/a.parquet", size: 7, tokens: [old(1)] }
+        keep_house(.Unclear, [(OLD_1.clone(), joined([old_entry(1, [11]), encode_entry(1, encode_intent(intent)?)]))], [])?
+    }
+}
+
+test "the maintenance writes a checkpoint again soon" {
+    for (op, times) in [("write", 2u64), (sync_name(), 1)] {
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } { keep_house(.Marks, [], [(op.clone(), times)])? }
+    }
+}
+
+test "the maintenance replays, deletes and ends" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } { keep_house(.Ends, [], [])? }
+}
+
+test "a checkpoint that found no place is written at a clean end" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let log = open(Config { directory: "/life0/wal", durable: true, ack_timeout_ns: .Some(20_000_000), queue_len: 1, mark_wait_ns: 20_000_000 })?
+        defer release(move log)
+        let a = Token.Entry { instance: log.instance, seq: 77 }
+        log.state.with({ mut s => open_account(mut s.ledger, a, "db", .Some(9)) })
+        // Nobody writes yet, so this entry takes the only place.
+        let _: Option<Token> = try append_entry(log, "other", PAYLOAD, 9)
+        log.state.with({ mut s => s.marks_due = false })
+        assert (try mark(log, [a.clone()])) is .Err(e) && e.kind == .QueueFull
+        assert log.state.with({ mut s => s.marks_due }) && pending_rows(log, "db") == 1
+        scope {
+            let writer = fork { run_writer(log) }
+            let syncer = fork { run_syncer(log) }
+            stop_cleanly(log, true)
+            writer.join_ok()
+            syncer.join_ok()
+        }
+        assert log.state.with({ mut s => unmarked(s.ledger).len() }) == 0 && pending_rows(log, "db") == 0
+        assert purge_at_end(log)
+    }
+}
+
+/// One start with an old file whose row the buffer still holds when the log ends.
+fn start_and_end(s: std.sync.Shared<std.sync.Mutex<Store>>, barrier_fails: bool, settled: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error, std.sys.IoError } {
+    let log = std.sync.Shared.new(open(Config { directory: "/life0/wal", durable: true })?)
+    let failed: Option<Error> = .None
+    scope {
+        let writer = fork { log.with({ l => run_writer(l) }) }
+        let syncer = fork { log.with({ l => run_syncer(l) }) }
+        provide { Wal.Local(std.sync.Shared.share(log)), Replay.Rows(std.sync.Shared.share(s)) } {
+            provide { Flusher.Rows(std.sync.Shared.share(s)) } {
+                if barrier_fails { s.with_mutex { mut x => x.refusing = 1 } }
+                let r: Result<Report, Error> = log.with({ l => try recover_at_start(l, 50) })
+                if r.is_err() != barrier_fails { failed = .Some(Error { kind: .Other, text: "unexpected end of the pass" }) }
+                // The end of the buffer.
+                if (try Flusher.flush_all()) is .Err(e) { failed = .Some(e.clone()) }
+            }
+        }
+        log.with({ l => stop_cleanly(l, settled) })
+        writer.join_ok()
+        syncer.join_ok()
+    }
+    let clean = log.with({ l => purge_at_end(l) })
+    let_go(move log)
+    if failed is .Some(e) { fail e.clone() }
+    clean
+}
+
+test "rows of a pass that failed are stored once when the buffer stores them at the end" {
+    for settled in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+            let s = new_store(5)
+            defer std.sync.Shared.release_mutex(move s)
+            let d = disk_with([(OLD_1.clone(), old_entry(1, [11]))])?
+            defer std.sync.Shared.release_mutex(move d)
+            // The old file stays, because only a pass deletes it.
+            assert !start_and_end(s, true, settled)?
+            assert start_and_end(s, false, true)?
+            // Nobody said that the rows are stored, so they come again.
+            assert stored_ids(s) == if settled { [11] } else { [11, 11] }
+        }
+    }
+}
+
+test "the checkpoints for an old file are kept while it is there, also when its name comes last" {
+    for name in [OLD_1.clone(), "zzz.wal"] {
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+            let s = new_store(7)
+            defer std.sync.Shared.release_mutex(move s)
+            let bad = payload_of([12])
+            bad.push(0)
+            let file = joined([old_entry(1, [11]), encode_entry(1, encode_data(9, 2, "db", bad))])
+            let first: Vec<Act> = [.Start, .Again]
+            let _ = lives_from(disk_with([(name.clone(), file)])?, s, [first, [Act.Start]], false, 1)?
+            assert counts_of(s).lookup(11) == .Some(1)
+        }
+    }
+}
+
+test "a file that appears while the server runs is replayed, and one that disappears is forgotten" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } { keep_house(.Appears, [], [])? }
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } { keep_house(.Vanishes, [], [])? }
+}
+
+test "marks behind a chunk that timed out are due" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let log = open(Config { directory: "/life0/wal", durable: true, mark_wait_ns: 20_000_000 })?
+        defer release(move log)
+        let all: Vec<Token> = []
+        for i in 0..MAX_MARKS + 1 { all.push(.Entry { instance: log.instance, seq: 1000 + i }) }
+        log.state.with({ mut s => { for t in all { open_account(mut s.ledger, t, "db", .Some(1)) } } })
+        assert (try mark(log, all)) is .Err(e) && e.kind == .Io
+        assert log.state.with({ mut s => s.marks_due })
+    }
+}
+
+test "the last file stays while the writer runs" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let log = open(Config { directory: "/life0/wal", durable: true })?
+        defer release(move log)
+        assert !purge_at_end(log) && wal_names().len() == 1
+        stop(log)
+        run_writer(log)
+        assert purge_at_end(log) && wal_names().is_empty()
+    }
+}
+
+test "a file of this process that was set aside and comes back is kept" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } { keep_house(.Returns, [], [])? }
+}
