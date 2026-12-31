@@ -231,7 +231,7 @@ The rows removed are exactly those that a query with the same condition returns,
 - With `delete.enabled` the server does not start when `compaction.temp_directory` has one of `* ? [ \` in it: DuckDB would read them as a pattern.
 - Each file keeps its own column types, also when those of the measurement differ. Only a time in milliseconds is written in microseconds.
 - A file whose row groups do not fit into the memory of that instance can take very long. After 30 minutes the file counts as failed, and is unchanged.
-- When some files fail, the answer is a 207 with `failed_files`, as in Go. `files_processed` names the files that are done, by their old names. A delete that a stop of the server or the end of the client interrupts is a 503 that says so.
+- When some files fail, the answer is a 207 with `failed_files`, as in Go. `files_processed` names the files that are done, by their old names. A delete that a stop of the server or the end of the client interrupts is a 503 that says so. So is one that cannot say yet what became of a file: `deleted_count` has only rows that are gone for certain, and the error says how many files are open.
 - A file outside of the directory of an hour or a day cannot be replaced. When only some of its rows match, it stays as it was, and the answer says that a retry does not help.
 - Before another server uses this directory, let this one start once and finish its open jobs.
 
@@ -282,7 +282,7 @@ Execute takes `{dry_run, confirm}`: 400 `Confirmation required for retention pol
 - Meanwhile the day stays locked, so deleting the database can be a 409.
 - A file without rows goes with the first run that deletes. It counts in `files_deleted`.
 - Until the server knows which compactions are not over, and so which files queries leave out, a run deletes nothing.
-- Rows are not deleted from files on S3 yet (501), because replacing one file with another is not built for an object store; a dry run works. Azure, GCS and wide files are not supported yet; retention only sees the hot store.
+- **Rows in files on S3** are deleted as on a disk, with these differences. A file in which every row matches is replaced by one without rows too, and never just deleted: a request to delete that got no answer can still arrive. The new files are written to `compaction.temp_directory` first, and no room is reserved there. New keys of the store are used from the next file on. The look for the rows is one statement: when it lasts longer than the keys that it began with, the DELETE fails and changes nothing. When the store does not answer, the DELETE fails, or ends with 503 while it is not known which file stays. Rows of a flush that failed without an answer can still appear later, and a DELETE in between does not cover them; the log names such a file. Azure, GCS and wide files are not supported yet; retention only sees the hot store.
 
 ## 6. Continuous queries (`internal/api/continuous_query.go`)
 

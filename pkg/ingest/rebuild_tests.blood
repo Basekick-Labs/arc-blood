@@ -202,7 +202,7 @@ test "a column that only the process knows stays when the schema file disappears
 /// A store that cannot take the new schema file.
 priv layer FlushStore.NoAnchors: FlushStore needs { FlushStore } {
     fn put(key: str, body: [u8]) fails { storage.Error } {
-        if key.ends_with(".parquet") { fail storage.Error { kind: .Other, text: "disk on fire" } }
+        if key.starts_with("_schema/") && key.ends_with(".parquet") { fail storage.Error { kind: .Other, text: "disk on fire" } }
         FlushStore.put(key, body)?
     }
     ..
@@ -265,4 +265,110 @@ test "a rebuild that cannot write says so, also when every column is known" {
         std.text.join(out, " ")
     } } }
     assert r == "Rebuilt.Waiting Rebuilt.Waiting damaged Rebuilt.Waiting Rebuilt.Waiting time TIMESTAMP WITH TIME ZONE, a BIGINT"
+}
+
+priv fn time_and(c: str) -> Vec<SchemaColumn> { [made("time", utc_micros()), made(c, .Int64)].to_vec() }
+
+test "a complete schema file gets new columns before the data file is stored" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Hot } { provide { FlushStore.HeldMeanwhile } { provide { Schemas.Live(true) } {
+        // Without a schema file, or without the mark, nothing is written early.
+        Schemas.storing("db", "cpu", "db/cpu/1.parquet")
+        assert Schemas.announce("db", "cpu", time_and("a")) && stored_schema("cpu") == "none"
+        storage.Storage.write(.Hot, "db/cpu/1.parquet", b"x")?
+        Schemas.written("db", "cpu", "db/cpu/1.parquet", time_and("a"), true)
+        Schemas.save("db", "cpu")
+        let first = stored_schema("cpu")
+        Schemas.storing("db", "cpu", "db/cpu/2.parquet")
+        assert Schemas.announce("db", "cpu", time_and("a")) && stored_schema("cpu") == first
+        let early = scope {
+            let bg = fork { Schemas.announce("db", "cpu", time_and("b")) }
+            nap(2)
+            // The writer of `b` is at work, so the flushes with `c` and `d` have to ask again. One write is for both.
+            let during = "${Schemas.announce("db", "cpu", time_and("c"))} ${Schemas.announce("db", "cpu", time_and("d"))}"
+            let first = bg.join_ok()
+            let alone = !stored_schema("cpu").contains("c BIGINT")
+            "$first $during $alone ${Schemas.announce("db", "cpu", time_and("c"))} ${stored_schema("cpu").contains("d BIGINT")}"
+        }
+        "$first | $early | ${stored_schema("cpu")}"
+    } } }
+    assert r == "time TIMESTAMP WITH TIME ZONE, a BIGINT complete | true false false true true true | time TIMESTAMP WITH TIME ZONE, a BIGINT, b BIGINT, c BIGINT, d BIGINT complete"
+}
+
+test "a new column costs one write of the schema file" {
+    let said: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move said)
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Hot } { provide { FlushStore.Ordered(said) } { provide { Schemas.Live(true) } {
+        storage.Storage.write(.Hot, anchor_key("db", "cpu"), encode_anchor(Anchor { fields: time_and("a"), complete: true })?)?
+        Schemas.storing("db", "cpu", "1")
+        let _ = Schemas.announce("db", "cpu", time_and("b"))
+        let early = said.with_mutex { mut s => s.filter({ l => l.starts_with("put") }).len() }
+        Schemas.written("db", "cpu", "1", time_and("b"), true)
+        Schemas.save("db", "cpu")
+        "$early ${said.with_mutex { mut s => s.filter({ l => l.starts_with("put") }).len() }} ${stored_schema("cpu")}"
+    } } }
+    assert r == "1 1 time TIMESTAMP WITH TIME ZONE, a BIGINT, b BIGINT complete"
+}
+
+test "a schema file that cannot be written stops no flush, and does not count as complete" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Hot } { provide { FlushStore.NoAnchors } { provide { Schemas.Live(true) } {
+        storage.Storage.write(.Hot, anchor_key("db", "cpu"), encode_anchor(Anchor { fields: time_and("a"), complete: true })?)?
+        provide { Buffer.Live(BufferOptions {}) } {
+            scope {
+                let bg = fork { run_background() }
+                let before = Schemas.anchor("db", "cpu") is .Some(b) && b.complete
+                let written = (try Buffer.write("db", "cpu", rows_of(3, "new", 1))).is_ok() && (try Buffer.flush_all(.All, 60_000_000_000)).is_ok()
+                let files = if (try storage.Storage.list_keys(.Hot, "db/cpu/")) is .Ok(l) { l.len() } else { 0 }
+                let text = "$written $files $before ${Schemas.anchor("db", "cpu") is .Some(a) && a.complete} ${stored_schema("cpu")}"
+                std.tasks.scope_token().cancel()
+                bg.join_ok()
+                text
+            }
+        }
+    } } }
+    assert r == "true 1 true false time TIMESTAMP WITH TIME ZONE, a BIGINT complete"
+}
+
+test "no schema file is made for a name that is too long, or from the schema files" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Hot } { provide { Schemas.Live(true) } { provide { Rebuilds.Live(RebuildOptions {}) } {
+        let out: Vec<str> = []
+        for n in [242u64, 243] {
+            let m = std.text.repeat("m", n)
+            data_file("db/$m/a.parquet", [made("k", .Int64)])?
+            let _ = Rebuilds.order("db", m)
+            let t0 = std.tasks.fiber_now()
+            Rebuilds.run_waiting()
+            out.push("${tenths(t0)} ${(try storage.Storage.list_keys(.Hot, "_schema/")) is .Ok(l) && l.len() == 1}")
+            let _ = try storage.Storage.delete(.Hot, anchor_key("db", m))
+        }
+        data_file("_schema/db/cpu.parquet", [made("k", .Int64)])?
+        let _ = Rebuilds.order("_schema", "db")
+        Rebuilds.run_waiting()
+        out.push("${(try storage.Storage.exists(.Hot, anchor_key("_schema", "db"))) is .Ok(true)}")
+        std.text.join(out, " ")
+    } } }
+    assert r == "0 true 0 false false"
+}
+
+test "a flush notes its columns once while it waits, also when another one has a narrower type" {
+    let said: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move said)
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Hot } { provide { FlushStore.HeldMeanwhile } { provide { FlushStore.Ordered(said) } { provide { Schemas.Live(true) } {
+        storage.Storage.write(.Hot, anchor_key("db", "cpu"), encode_anchor(Anchor { fields: time_and("a"), complete: true })?)?
+        let _ = Schemas.anchor("db", "cpu")
+        scope {
+            // It writes for 0.5 s, and goes on while columns come.
+            Schemas.written("db", "cpu", "db/cpu/0.parquet", time_and("x"), true)
+            let bg = fork { Schemas.save("db", "cpu") }
+            nap(1)
+            for _ in 0..150 {
+                let _ = Schemas.announce("db", "cpu", [made("x", .Float64), made("y", .Int64)])
+                let _ = Schemas.announce("db", "cpu", [made("y", .Float64)])
+                std.tasks.sleep(std.time.millis(5)) ?? ()
+            }
+            nap(10)
+            bg.join_ok()
+        }
+        "${said.with_mutex { mut s => s.filter({ l => l.starts_with("read") }).len() }} ${stored_schema("cpu")}"
+    } } } }
+    assert r == "3 time TIMESTAMP WITH TIME ZONE, a BIGINT, x BIGINT, y BIGINT complete"
 }
