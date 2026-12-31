@@ -1,6 +1,6 @@
 # Cold storage tiering
 
-**State: plan. Built are policies, `status`, `files`, `stats` and `scan` (section 6). `migrate` and `reconcile` answer 404, and no files are moved.** A licensed feature (`tiered_storage`): finished daily files move from the hot store (`storage.*`) to a cold object store, and queries read both.
+**State: plan. Built are policies, `status`, `files`, `stats` and `scan` (section 6), and the lists of section 1 with `Cold` and `Elsewhere`. `migrate` and `reconcile` answer 404, no files are moved, and nothing makes a list yet. Until queries read cold files, a table with a `cold` or `removing` entry answers 503.** A licensed feature (`tiered_storage`): finished daily files move from the hot store (`storage.*`) to a cold object store, and queries read both.
 
 **The rule:** at every moment, also after a crash or a power cut, each stored row counts exactly once. When the server cannot tell, the query answers 503. It never leaves rows out silently.
 
@@ -19,6 +19,15 @@ Scope: one server, a local hot store, S3 as the cold one. When the hot store is 
 
 It also has a list `drop`: names of objects that count no more and have to be deleted. No name is in an entry and in `drop`.
 
+```json
+{"version":1,"waits":"why the operator has to decide first","files":[{"key":"2026/03/01/x_daily.parquet","tag":"k3v9a2m1","state":"cold","size":123,"rows":10,"newest_us":1772323199000000,"since":1775000000,"refused":"why the last try was refused"}],"drop":["2026/03/01/y_daily-p0q1r2s3.parquet"]}
+```
+
+- `key` and `drop` are relative to the table, so a list can name nothing outside of it. The object is `{key without .parquet}-{tag}.parquet`, and with an empty `tag` it has the name of the key.
+- `waits`, `rows`, `newest_us` and `refused` can be missing. `newest_us` is the time of the newest row in microseconds, also before 1970. `since` is in Unix seconds.
+- It is read strictly. Another version, an unknown field or state, a field, key or object that is there twice, or a name that is no data file: the list cannot be read. It is never taken for a shorter or empty one.
+- A list without entries, `drop` and `waits` is no file. So a server that never moved a file writes nothing.
+
 **Each upload gets an object name that is used only once:** the hot key with random letters before `.parquet`. The entry keeps it. So a delete that takes effect late, or a clone of this server, can only hit a name that nobody counts, and no clock decides anything. Only for files that Go Arc moved is the name the same as the key.
 
 With each entry: size, number of rows, time of the newest row, and since when.
@@ -28,13 +37,14 @@ With each entry: size, number of rows, time of the newest row, and since when.
 **Why not in `arc.db`:** the list belongs to the files. Who copies, restores or loses the data directory does the same to the list, so the two always tell of the same moment. A name always means the same bytes, in both stores: a file is never changed, only replaced by one with another name. So what DuckDB remembers of an object stays right. An old or lost `arc.db` cannot make rows count twice or vanish. It is also how `arc compact` by hand knows.
 
 - **Changing a list** is one `Storage.write`: a new file, synced, renamed, and the directory synced. So a change is there as a whole or not at all, for all files of the table together.
-- **One lock per table.** Whoever changes an entry has the hold of the files first, except for recording `copying`, and then takes the lock, reads the entry, and names the state that it expects. If the entry has another one, nothing is changed. `Cold` changes inside the lock. Nobody has two of these locks.
-- **A change with an unknown outcome** (the last sync failed) makes the file *undecided*. Queries go on with what they read before: nothing of the file is deleted while it is undecided. Everybody else leaves the file alone. Each later write of the list names a value for every undecided entry, and `Cold` follows it: a switch and a move back are tried again, a removal is taken back to `cold`. Until that has succeeded, a DELETE answers that it is unclear and can still happen.
-- **At the start every list is written anew**, also one that has only `drop` or nothing, before queries may read. After a kill a list can be visible and still be lost in a power cut, and nothing may be deleted on its word. If this fails, the whole table waits as with a list that cannot be read, and nothing in its `drop` is deleted.
+- **One lock for the changes of all lists.** Whoever changes an entry has the hold of the files first, also for recording `copying`, and then takes the lock and names the whole entry that it expects, with its tag. If the entry is another one, nothing is changed. `Cold` changes inside the lock, and only after the write.
+- **A change with an unknown outcome** (the last sync failed) makes the table *undecided*. Queries go on with what they read before, and nobody deletes a file of the table. The first who wants to change the list, and a look every 5 seconds, end it with one more write: a switch and a move back are tried again, a removal is taken back to `cold`. Until that has succeeded, a DELETE answers that it is unclear and can still happen. When the store failed before anything changed, the old list still stands byte by byte, and the change is only refused.
+- **At the start every list is made durable** with `Storage.sync` before queries may read, and written anew when that fails. After a kill a list can be visible and still be lost in a power cut, and nothing may be deleted on its word. If both fail, the whole table waits as with a list that cannot be read, and nothing in its `drop` is deleted.
+- **When nobody can tell which tables have a list**, because the directory cannot be read or a link stands where a directory can be, queries of all stored tables answer 503 with the path, until it is put right. A file with another name is only reported.
 - **Before a hot file with a `copying` entry is removed**, by compaction, DELETE or retention, the entry goes away and its object into `drop`. From then on the other unit's own rules decide about the hot file, as without tiering. So `copying` without a hot file never happens by itself. If it is found, the object may be the only copy: the table answers 503 until the operator decides.
-- **`arc compact` by hand** refuses a table whose list has entries or cannot be read: the server compacts it.
+- **`arc compact` by hand** refuses a table that has a list, whatever it says: the server compacts it.
 - **A refusal is stored** in the entry with its reason, so that a restart does not forget it.
-- **A list that cannot be read:** queries of this table answer 503, and nobody changes its files.
+- **A list that cannot be read:** queries of this table answer 503, and nobody changes its files. Other tables work, and so do writes to this one. The server looks again every 5 seconds, so a repaired list needs no restart.
 - `tier_files` in `arc.db`, with Go Arc's columns, is a copy for the routes and for Go Arc. Nothing here decides by it. It may lag, but never names a file as cold that is not: a file that becomes cold is written to the list first and then to the copy, and one that leaves cold is taken out of the copy first. At the start it is made anew from the lists, after the comparison in section 5.
 
 **Queries do not read the lists.** `tiering.Cold` holds them in memory, as a map by table. It is filled before queries may read. `view("db/measurement/")` gives the files, a number that goes up with each change, and a reason to refuse. A query fixes its files as today, in a loop until nothing changed: both views, the hot list, both views again. A file in the view has key, object name, size, number of rows and the time of its newest row. `names()` gives all databases and measurements with cold files. The query adds the cold files before it decides that a table is empty.
@@ -42,8 +52,8 @@ So one change of `Cold` is the switch, in one step.
 
 **The other units** learn of it through one service, which `pkg/compaction` declares and this unit provides, so that compaction does not depend on tiering:
 
-- `Elsewhere.keys(prefix)`: hot files that never count, and undecided ones. `OpenJobs.hidden(prefix)` adds them to its own. Compaction, retention, DELETE and backup ask that already; the deletion of a database has to. `OpenJobs.view` does not name them, since queries still read undecided files and ask `Cold`.
-- `Elsewhere.blocked(prefix)`: why nobody may change files under it now.
+- `Elsewhere.keys(prefix)`: hot files that never count, and undecided ones. `OpenJobs.hidden(prefix)` adds them to its own. Compaction, retention and DELETE ask that already; section 7 says who else has to before files are moved. `OpenJobs.view` does not name them, since queries still read undecided files and ask `Cold`.
+- `Elsewhere.blocked(prefix)`: why nobody may change files under it now, be it a day, a table or a database. `OpenJobs.hidden(prefix)` fails with that reason, except for the empty prefix.
 - `Elsewhere.before_delete(files)`: called under the hold, right before hot files are deleted. It takes `copying` entries away, puts their objects into `drop`, and returns when that is on the disk. When it fails, also because the table is blocked, nothing is deleted. Compaction calls it at the end of a job and in recovery; `replace_file` leaves the old file to recovery. A move takes no file that an unfinished job names (`OpenJobs.may_name`).
 
 **One slot** for everything that uploads or deletes objects: rounds, `reconcile`, removals, moves back. A round gives it back after each batch, and then reads policies, `tier_stays` and the entries again. A `migrate` while another one runs gets 409.
@@ -76,7 +86,7 @@ Only files of finished days, `*_daily.parquet` or a DELETE's rewrite of one, old
 Used by DELETE, retention and the deletion of a database. It works for each `cold` file, also while a hot copy is left. An undecided file is settled first; if that fails, it is reported as not done.
 
 1. Under the hold, with one write: the object into `drop`, and the entry to `removing` when a hot copy is left, otherwise away. Then change `Cold`. Now it is done, and success may be reported.
-2. In the background: wait for the queries, delete the object and the hot copy, and take the `removing` entry away last.
+2. In the background: wait for the queries, delete the object and the hot copy, make the removal of the hot copy durable (`Storage.sync_removed`), and take the `removing` entry away last.
 
 For the units this is one call, `remove_cold(files)`, with the answers done, unclear and failed. After a kill at any point it can be repeated: a file without a `cold` entry counts as done.
 
@@ -223,11 +233,11 @@ Without a license at the start the routes do not exist, and when it ends later t
 | Unit | Needed |
 |---|---|
 | storage | the S3 layer for `.Cold` with `OutcomeUnknown` and `settle`; for `owner.json` a write on the condition of a version |
-| compaction | the service `Elsewhere` and its three uses; `wait_for_queries`; the refusal of a job by hand |
+| compaction | `wait_for_queries`. The service `Elsewhere`, its uses and the refusal of a job by hand are there |
 | query | the cold view in `fixed_files`; S3 names in the file list; `httpfs` in the build, and before the lockdown a secret and an allowed directory for the prefix alone; no key, bucket or endpoint in an answer or a log line. Without partition pruning, each query of a moved table reads the footer of every cold file |
-| lifecycle | section 3 in DELETE, retention, the deletion of a database and the lists of names |
+| lifecycle | before files are moved: retention, a DELETE that removes whole files and the deletion of a database call `before_delete` right before they delete, and the last one asks `blocked` first. Later section 3 in DELETE, retention, the deletion of a database and the lists of names |
 | ingest | the mark of a complete anchor; the types of columns also from cold files, when the hot store has none with an answer |
-| backup | the end of section 5 |
+| backup | before files are moved: it leaves out what `hidden` names. Later the end of section 5 |
 
 ## 8. Order of work
 
