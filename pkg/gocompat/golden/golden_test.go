@@ -208,6 +208,14 @@ func TestWriteGolden(t *testing.T) {
 	gzCases := [][]byte{g, gz("a", "", "bc"), gz(""), gz("", ""), named, gz(strings.Repeat("x", limit)), gz(strings.Repeat("x", limit+1)), gz(strings.Repeat("x", limit), "y"), gz(strings.Repeat("x", 100000)),
 		g[:2], g[:9], g[:10], g[:len(g)-9], g[:len(g)-8], g[:len(g)-1], set(g, 2, 7), set(g, 3, 0xe0), set(g, 3, 2), set(g, 10, 7), set(g, -8, g[len(g)-8]+1), set(g, -1, 9), named[:14],
 		cat(g, 0), cat(g, make([]byte, 9)...), cat(g, make([]byte, 10)...), cat(g, make([]byte, 600)...), cat(g, 'x'), cat(g, []byte("123456789")...), cat(g, []byte("1234567890")...), cat(g, 0x1f, 0x8b), cat(g, g[:10]...), cat(gz("a", "b"), 0), cat(gz("a", "b"), make([]byte, 10)...), cat(gz(""), 0, 0, 0, 0), cat(gz(""), make([]byte, 12)...), cat(gz(strings.Repeat("x", limit+2)), 'z'), set(g, 20, g[20]^0xff), set(g, 3, 1), set(g, 9, 255), set(set(g, 3, 1), -8, 0)}
+	// Zeros between members, faults in a later member, long names, and faults just past the limit.
+	gzNamed := func(n int) []byte {
+		return cat(append(cat(set(g, 3, 8)[:10], bytes.Repeat([]byte{'n'}, n)...), 0), g[10:]...)
+	}
+	over := gz(strings.Repeat("x", limit+1))
+	gzCases = append(gzCases, []byte{}, cat(gz("a"), append(make([]byte, 4), gz("abc")...)...), cat(gz(""), append(make([]byte, 4), gz("abc")...)...), cat(gz("a"), append(append(make([]byte, 4), gz("abc")...), 0, 0, 0)...),
+		cat(gz("a"), set(g, 2, 7)...), cat(gz("a"), set(g, 3, 0xe0)...), cat(gz("a"), set(g, 3, 2)...), cat(gz("a"), g[:len(g)-1]...), []byte{0x1f, 0x8b, 8, 0x80, 0x10, 0},
+		gzNamed(511), gzNamed(512), gzNamed(600), set(over, -8, over[len(over)-8]^1), set(over, -1, 9), over[:len(over)-1], cat(over, 'z'))
 	rows = nil
 	row := func(in, got []byte, err error) string {
 		msg, large := "", false
@@ -261,6 +269,9 @@ func TestWriteGolden(t *testing.T) {
 		unhex("28b52ffd 08 00 010000"), unhex("28b52ffd 00 00 070000"), unhex("28b52ffd 01 00 05 010000"), unhex("28b52ffd 00 00 0500 00"), set(z, len(z)/2, z[len(z)/2]^0xff)}
 	// A window and a declared size that are both over a limit.
 	zCases = append(zCases, unhex("28b52ffd 80 50 a0860100 010000"), unhex("28b52ffd 80 80 00000005 010000"), unhex("28b52ffd 80 50 00000005 010000"), unhex("28b52ffd 80 00 a0860100 010000"), cat(skip, rawFrame("50")...))
+	// The order of checks: an output over the limit before a bad later frame, cut-off and unknown-dictionary headers, a checksum fault before a later window.
+	zCases = append(zCases, []byte{}, cat(stream(strings.Repeat("ab", limit), small), rawFrame("80")...), unhex("28b52ffd 45 0075 00a9"), unhex("28b52ffd 44 23"), unhex("28b52ffd 02 80 00"), cat(set(z, -1, z[len(z)-1]+1), rawFrame("80")...),
+		cat(unhex("502a4d18 08000000 0808080808080808"), unhex("28b52ffd 00 00 070000")...), skip[:6], skip[:9], cat(z, skip[:9]...))
 	zCases = append(zCases, zs(strings.Repeat("x", 40<<20), zstd.WithSingleSegment(true)), zs(strings.Repeat("x", 65<<20), zstd.WithSingleSegment(true)))
 	for _, size := range []int{limit, 64 << 20} {
 		rows = nil

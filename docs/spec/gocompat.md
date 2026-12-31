@@ -37,13 +37,15 @@ The two kinds of name check differ on purpose: writes require a letter first and
 
 | Case | Go | Here |
 |---|---|---|
-| damaged deflate data | `flate: corrupt input before offset N` | `flate: corrupt input` |
-| damaged zstd blocks | several texts (`block too small`, `invalid input: ...`) | `corrupt input` |
-| damaged gzip data with the header checksum flag set | `gzip: invalid checksum` or `invalid header` | always `gzip: invalid header` |
-| gzip output exactly one byte over the limit, with bytes after it | 400 for the bytes | 413 for the size |
+| damaged deflate data | `flate: corrupt input before offset N`, or rarely another text | `flate: corrupt input` |
+| damaged zstd blocks | several texts (`block too small`, `invalid input: ...`), or the window text for a block larger than its window | `corrupt input` or `unexpected EOF` |
+| gzip data cut off when the output is exactly one byte over the limit | 400 | 413 |
+| a zstd frame that declares its size as 2^64-1 | read as unknown | 400 or 413 |
 | `encode` of NaN or infinity | an error, so a 500 | `null`; `JsonWriter.f64` fails with Go's text |
 
 The conformance suite should compare the first two after cutting ` before offset N`, and only the prefix `failed to decompress zstd: ` for damaged blocks.
+
+Both decompressors check in Go's order, member by member or frame by frame, because the order decides between 400 and 413.
 
 ## Later
 
