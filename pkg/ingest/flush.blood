@@ -28,10 +28,14 @@ priv fn take_blobs(mut v: parquet.Column.Values) -> Vec<Vec<u8>> {
     match move std.mem.replace(mut v, .Boolean([])) { .Binary(x) => x, _ => [] }
 }
 
+/// `merge` was given batches that disagree on this column's type.
+@derive(Show)
+pub struct TypeClash { pub column: str }
+
 /// Joins a buffer's batches in arrival order. A column a batch lacks is NULL for its rows, and a
 /// column is a tag if it is one in any batch. Columns that are never stored are left out.
-/// Batches of one buffer have one signature, so a name has one type.
-pub fn merge(move batches: Vec<Batch>) -> Batch {
+/// Fails when a column has two types: batches with different signatures must not share a buffer.
+pub fn merge(move batches: Vec<Batch>) -> Batch fails { TypeClash } {
     let total: u64 = 0
     for b in batches { total += b.rows() }
     let time: Vec<i64> = Vec.with_capacity(total)
@@ -71,7 +75,8 @@ pub fn merge(move batches: Vec<Batch>) -> Batch {
         for i in 0..batches.len() {
             let rows = batches[i].rows()
             let c = at[i]
-            let here = c < batches[i].columns.len() && batches[i].columns[c].name == name && batches[i].columns[c].kind() == kind
+            let here = c < batches[i].columns.len() && batches[i].columns[c].name == name
+            if here && batches[i].columns[c].kind() != kind { fail TypeClash { column: move name } }
             if !here {
                 match kind {
                     .Int => for _k in 0..rows { ints.push(0) },
@@ -125,12 +130,20 @@ priv fn cmp_rows(b: Batch, key: Option<u64>, x: u64, y: u64) -> Ordering {
     let .Some(c) = key else { return b.time[x].cmp(b.time[y]) }
     match b.columns[c].values {
         .Int64(v) => v[x].cmp(v[y]),
-        .Double(v) => if v[x] < v[y] { .Less } else if v[x] > v[y] { .Greater } else { .Equal },
+        .Double(v) => cmp_floats(v[x], v[y]),
         .String(v) => std.bytes.cmp(v[x], v[y]),
         .Boolean(v) => if v[x] == v[y] { .Equal } else if v[y] { .Less } else { .Greater },
         .Binary(v) => std.bytes.cmp(v[x], v[y]),
         _ => .Equal,
     }
+}
+
+/// NaN sorts after every number and equals itself, so that this is an order.
+priv fn cmp_floats(x: f64, y: f64) -> Ordering {
+    if x < y { return .Less }
+    if x > y { return .Greater }
+    let (a, b) = (std.f64.is_nan(x), std.f64.is_nan(y))
+    if a == b { .Equal } else if a { .Greater } else { .Less }
 }
 
 /// The keys a flush is sorted by: the configured ones it has a column for, matched exactly and
@@ -289,21 +302,37 @@ pub fn footer_tags(b: Batch) -> str {
     std.text.join(out, ",")
 }
 
-/// Splits a merged flush into one Parquet file per UTC hour of its data, hours ascending.
+/// A merged flush being written: one Parquet file per UTC hour of its data, hours ascending.
 /// Columns are `time`, then the others in ascending byte order of their names.
-pub fn encode_hours(
-    move b: Batch,
-    sort_keys: Vec<str>,
-    o: FileOptions,
-) -> Vec<HourFile> fails { parquet.Writer.Error } {
-    let keys = resolve_keys(b, sort_keys)
-    let hours = plan(b, keys)
+///
+/// Files come one at a time, so that a flush over many hours holds one of them in memory.
+pub struct HourFiles {
+    priv batch: Batch
+    priv hours: Vec<HourRows>
+    priv done: u64
+    priv schema: Vec<parquet.Field>
+    priv used: Vec<u64>
+    priv tags: str
+    priv options: FileOptions
+    priv stat_bytes: u64
+    priv max_groups: u64
+}
+
+/// Footer bytes shared by the statistics of a row group's text columns.
+const STAT_BUDGET: u64 = 16_777_216
+
+pub fn split_hours(move b: Batch, sort_keys: Vec<str>, o: FileOptions) -> HourFiles {
+    let hours = plan(b, resolve_keys(b, sort_keys))
     let tags = footer_tags(b)
     let schema: Vec<parquet.Field> = [field("time", .Timestamp { unit: .Micros, utc: true }, o)]
     let used: Vec<u64> = []
+    let texts: u64 = 0
+    let names: u64 = 4
     for i in 0..b.columns.len() {
         if !stored(b.columns[i].name) { continue }
         used.push(i)
+        names += b.columns[i].name.len()
+        if b.columns[i].kind() is .Str || b.columns[i].kind() is .Binary { texts += 1 }
         schema.push(field(b.columns[i].name, match b.columns[i].kind() {
             .Int => .Int64,
             .Float => .Double,
@@ -312,27 +341,57 @@ pub fn encode_hours(
             .Binary => .Binary,
         }, o))
     }
-    let files: Vec<HourFile> = Vec.with_capacity(hours.len())
-    for h in hours {
-        let w = parquet.Writer.new(schema, parquet.Writer.Options { codec: o.codec, dictionary: o.dictionary, statistics: o.statistics })?
-        if !tags.is_empty() { w.push_metadata("arc:tags", .Some(tags.clone()))? }
-        let out: Vec<u8> = []
-        let total = h.rows.len()
-        let step = if o.row_group_rows == 0 { total } else { o.row_group_rows }
-        let from: u64 = 0
-        while from < total {
-            let to = std.num.min(from + step, total)
-            let idx = h.rows.view_of()[from..to]
-            let cols: Vec<parquet.Column> = Vec.with_capacity(schema.len())
-            cols.push(parquet.Column { values: .Int64(pick_ints(b.time, idx)) })
-            for u in used { cols.push(gather(mut b.columns[u], idx)) }
-            w.write_row_group(cols, mut out)?
-            from = to
-        }
-        w.finish(mut out)?
-        files.push(HourFile { hour: h.hour, rows: total, bytes: move out })
+    // The writer refuses a footer over its limit, so wide files get shorter statistics and fewer
+    // row groups. The sizes are its own upper bounds for each part.
+    let stat_bytes = std.num.min(4096, STAT_BUDGET / std.num.max(texts, 1))
+    let fixed = 4096 + schema.len() * 67 + names + tags.len()
+    let group = 64 + names + schema.len() * 192 + texts * stat_bytes * 2
+    HourFiles {
+        batch: move b,
+        hours: move hours,
+        done: 0,
+        schema: move schema,
+        used: move used,
+        tags: move tags,
+        options: o,
+        stat_bytes: stat_bytes,
+        max_groups: std.num.max(1, std.u64.saturating_sub(parquet.MAX_FOOTER_BYTES, fixed) / group),
     }
-    files
+}
+
+/// Hours not yet encoded.
+pub fn HourFiles.left(f: HourFiles) -> u64 { f.hours.len() - f.done }
+
+/// Encodes the next hour. After an error the following hours can still be encoded.
+pub fn HourFiles.next(mut f: HourFiles) -> Option<HourFile> fails { parquet.Writer.Error } {
+    if f.done >= f.hours.len() { return .None }
+    let hour = f.hours[f.done].hour
+    let rows = std.mem.take(mut f.hours[f.done].rows)
+    f.done += 1
+    let o = f.options
+    let w = parquet.Writer.new(f.schema, parquet.Writer.Options {
+        codec: o.codec,
+        dictionary: o.dictionary,
+        statistics: o.statistics,
+        max_statistics_bytes: f.stat_bytes,
+    })?
+    if !f.tags.is_empty() { w.push_metadata("arc:tags", .Some(f.tags.clone()))? }
+    let out: Vec<u8> = []
+    let total = rows.len()
+    let step = if o.row_group_rows == 0 { total } else { o.row_group_rows }
+    step = std.num.max(step, (total + f.max_groups - 1) / f.max_groups)
+    let from: u64 = 0
+    while from < total {
+        let to = std.num.min(std.u64.saturating_add(from, step), total)
+        let idx = rows.view_of()[from..to]
+        let cols: Vec<parquet.Column> = Vec.with_capacity(f.schema.len())
+        cols.push(parquet.Column { values: .Int64(pick_ints(f.batch.time, idx)) })
+        for u in f.used { cols.push(gather(mut f.batch.columns[u], idx)) }
+        w.write_row_group(cols, mut out)?
+        from = to
+    }
+    w.finish(mut out)?
+    .Some(HourFile { hour: hour, rows: total, bytes: move out })
 }
 
 priv fn field(name: str, t: parquet.ColumnType, o: FileOptions) -> parquet.Field {

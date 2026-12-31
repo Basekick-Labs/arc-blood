@@ -198,10 +198,10 @@ test "a flush sorts by keys then time and splits by hour" {
 test "merging fills missing columns, joins tags and leaves out _ columns" {
     let p = parse(std.bytes.of_str("a,t=x v=1i,_h=1i 1000"))
     let q = parse(std.bytes.of_str("a t=\"y\",w=2i 2000"))
-    let m = merge([
+    let .Ok(m) = try merge([
         Batch { time: std.mem.take(mut p.built[0].batch.time), columns: std.mem.take(mut p.built[0].batch.columns) },
         Batch { time: std.mem.take(mut q.built[0].batch.time), columns: std.mem.take(mut q.built[0].batch.columns) },
-    ])
+    ]) else { assert false; return }
     assert show(Parsed { built: [Built { measurement: Name.of([97]), batch: m }], drops: [] })
         == "a time=1,2 | #t:string=x,y | v:integer=1,- | w:integer=-,2"
 }
@@ -215,4 +215,181 @@ test "each point without a timestamp reads the clock" {
 test "years outside four digits" {
     assert file_path("d", "m", hour_of(std.i64.MAX), 1).starts_with("d/m/294247/01/10/04/")
     assert file_path("d", "m", hour_of(std.i64.MIN), 1).starts_with("d/m/-290308/12/21/19/")
+}
+
+priv fn only(mut p: Parsed) -> Batch {
+    Batch { time: std.mem.take(mut p.built[0].batch.time), columns: std.mem.take(mut p.built[0].batch.columns) }
+}
+
+priv fn batch_of(body: str) -> Batch { only(mut parse(std.bytes.of_str(body))) }
+
+priv fn files_of(move b: Batch, keys: Vec<str>, o: FileOptions) -> Vec<HourFile> {
+    let out: Vec<HourFile> = []
+    let w = split_hours(move b, keys, o)
+    while w.left() > 0 {
+        let r = try w.next()
+        if r is .Ok(.Some(f)) { out.push(HourFile { hour: f.hour, rows: f.rows, bytes: f.bytes.clone() }) }
+    }
+    out
+}
+
+priv fn accepted(body: str) -> bool {
+    (try parse_write(std.bytes.of_str(body), .Ns, { => 7 }, std.crypto.SipKey.from_bytes(KEY), { _, _ => .None })) is .Ok(_)
+}
+
+/// `full` rows of 60 fields, then `thin` rows that each bring a new field, then `blank` lines.
+priv fn sparse(full: u64, thin: u64, blank: u64) -> str {
+    let s = std.bytes.Bytes.new()
+    for _i in 0..full {
+        s.push_str("m f0=1i")
+        for k in 1u64..60 { s.push_str(",f$k=1i") }
+        s.push_str(" 1\n")
+    }
+    for k in 0..thin { s.push_str("m k$k=1i 1\n") }
+    for _i in 0..blank { s.push_str("\n") }
+    std.bytes.to_str(s) ?? ""
+}
+
+test "the empty-cell limit is where Go Arc has it" {
+    assert accepted(sparse(0, 2048, 0))
+    assert !accepted(sparse(0, 2048 + 1, 0))
+    // Lines that are not points still count towards the rows reserved for the first columns.
+    assert accepted(sparse(0, 2047, 3000))
+    assert !accepted(sparse(0, 2047 + 1, 3000))
+    // Past the fixed allowance, eight empty cells for each filled one.
+    assert accepted(sparse(10_000, 456, 0))
+    assert !accepted(sparse(10_000, 456 + 1, 0))
+}
+
+test "a line after a wide one has only its own keys" {
+    let s = std.bytes.Bytes.new()
+    s.push_str("m")
+    for k in 0u64..100 { s.push_str(",t$k=x") }
+    s.push_str(" v=1i 1\nm")
+    for k in 0u64..20 { s.push_str(",t${19 - k}=y") }
+    s.push_str(" v=2i 2")
+    let l = Line.new(std.crypto.SipKey.from_bytes(KEY))
+    let b = s.view_of()
+    let end = std.bytes.find_byte(b, 0, b.len(), '\n')
+    assert lex_line(b, Range { from: 0, to: end }, .Ns, { => 7 }, mut l)
+    assert lex_line(b, Range { from: end + 1, to: b.len() }, .Ns, { => 7 }, mut l)
+    assert l.tags.len() == 20 && l.tags[19].value == "y"
+    assert l.tags[0].key.text == "t19"
+}
+
+test "a value or a column set that no file can hold drops its point" {
+    let big = std.text.repeat("x", MAX_VALUE_BYTES + 1)
+    let p = parse(std.bytes.of_str("m a=1i 1\nm s=\"$big\" 2\nm,t=$big a=2i 3\nm a=3i 4"))
+    assert show(p) == "m time=0,0 | a:integer=1,3"
+    assert p.drops.len() == 2 && p.drops[0].reason == .Large && p.drops[1].reason == .Large
+    let half = std.text.repeat("n", MAX_NAME_BYTES / 2)
+    let q = parse(std.bytes.of_str("m a=1i 1\nm x$half=1i 2\nm y$half=1i 3\nm a=4i 4"))
+    assert q.built[0].batch.rows() == 3
+    assert q.drops.len() == 1 && q.drops[0].reason == .Wide && q.drops[0].column.is_empty()
+    let s = std.bytes.Bytes.new()
+    s.push_str("m a=1i 1\nm c0=1i")
+    for k in 1u64..70_000 { s.push_str(",c$k=1i") }
+    let r = parse(s)
+    assert show(r) == "m time=0 | a:integer=1"
+    assert r.drops.len() == 1 && r.drops[0].reason == .Wide
+}
+
+test "NaN sorts last" {
+    let b = batch_of("m a=nan 1000\nm a=3 2000\nm a=nan 3000\nm a=inf 4000\nm a=-1 5000")
+    let h = plan(b, resolve_keys(b, ["a"]))
+    assert h[0].rows == [4, 1, 3, 0, 2]
+}
+
+test "equal rows keep arrival order" {
+    let b = batch_of("m,h=b v=1i 1\nm,h=a v=2i 1\nm,h=b v=3i 1\nm,h=a v=4i 1")
+    let h = plan(b, resolve_keys(b, ["h"]))
+    assert h[0].rows == [1, 3, 0, 2]
+}
+
+test "the signature tells types apart and leaves out what is not stored" {
+    assert batch_of("m b=1i,a=1,_x=1i,z=t,s=\"q\" 1").signature() == "a:f64,b:i64,s:str,time:i64,z:bool"
+    assert batch_of("m a=1i 1").signature() == "a:i64,time:i64"
+}
+
+test "a merge refuses one column with two types" {
+    let r = try merge([batch_of("m a=1i,b=1i 1"), batch_of("m a=1i,b=1 2")])
+    if r is .Err(e) { assert e.column == "b" } else { assert false }
+}
+
+test "a column is a tag when any batch has it as one, and a comma keeps it out of the footer" {
+    let r = try merge([batch_of("m,a\\,b=x,c=y v=1i 1"), batch_of("m,d=x c=\"z\",v=2i 2")])
+    if r is .Ok(m) { assert footer_tags(m) == "c,d" } else { assert false }
+}
+
+priv fn sum_of(file: Vec<u8>, name: str) -> i64 {
+    let .Ok(meta) = try parquet.read_metadata_slice(file) else { return -1 }
+    for i in 0..meta.leaves.len() {
+        if meta.leaves[i].name == name {
+            let .Ok(t) = try parquet.sum_column_slice(file, meta, i) else { return -2 }
+            let sum = std.bytes.Bytes.new()
+            t.sum.push_decimal(mut sum)
+            return std.text.parse_i64(std.bytes.to_str(sum) ?? "") ?? -3
+        }
+    }
+    -4
+}
+
+test "a file has the settings asked for, and every row once" {
+    let body = std.bytes.Bytes.new()
+    for i in 0u64..10 { body.push_str("m,host=h${i % 3} v=${i}i,_hidden=1i ${(i + 1) * 1000}\n") }
+    let text = std.bytes.to_str(body) ?? ""
+    let codecs: Vec<parquet.CompressionCodec> = [.Snappy, .Gzip, .Zstd, .Uncompressed]
+    for c in codecs {
+        for d in [false, true] {
+            for st in [false, true] {
+                let f = files_of(batch_of(text), ["host"], FileOptions { codec: c, dictionary: d, numeric_dictionary: d, statistics: st, row_group_rows: 4 })
+                assert f.len() == 1 && f[0].rows == 10
+                let .Ok(m) = try parquet.read_metadata_slice(f[0].bytes) else { assert false; return }
+                assert m.num_rows == 10
+                assert m.row_groups.len() == 3 && m.row_groups[0].num_rows == 4 && m.row_groups[2].num_rows == 2
+                assert m.leaves.len() == 3 && m.leaves[0].name == "time" && m.leaves[1].name == "host" && m.leaves[2].name == "v"
+                assert m.key_value_metadata[0].key == "arc:tags" && m.key_value_metadata[0].value == .Some("host")
+                for g in m.row_groups {
+                    for k in g.columns {
+                        let .Some(cm) = k.meta_data else { assert false; return }
+                        assert cm.codec == c
+                        assert (cm.dictionary_page_offset is .Some(_)) == d
+                        let has = if cm.statistics is .Some(x) { x.has_min_value && x.has_max_value && x.null_count == .Some(0) } else { false }
+                        assert has == st
+                    }
+                }
+                assert sum_of(f[0].bytes, "v") == 45
+            }
+        }
+    }
+}
+
+test "files come one hour at a time" {
+    let w = split_hours(batch_of("m v=1i 7200000000000\nm v=2i 0\nm v=3i 1"), [], FileOptions {})
+    assert w.left() == 2
+    let a = try w.next()
+    if a is .Ok(.Some(f)) { assert f.hour == 0 && f.rows == 2 && sum_of(f.bytes, "v") == 5 } else { assert false }
+    let b = try w.next()
+    if b is .Ok(.Some(f)) { assert f.hour == 2 && f.rows == 1 && sum_of(f.bytes, "v") == 1 } else { assert false }
+    assert (try w.next()) is .Ok(.None)
+}
+
+test "row groups grow when the footer would not fit" {
+    // 300 text columns with long values: one row group per row would pass the footer's limit.
+    let v = std.text.repeat("v", 4000)
+    let columns: Vec<Column> = []
+    for k in 100u64..400 {
+        columns.push(Column { name: "c$k", values: .String(Vec.from_fn(100, { _ => v.clone() })) })
+    }
+    let f = files_of(Batch { time: Vec.filled(100, 1), columns: move columns }, [], FileOptions { row_group_rows: 1 })
+    assert f.len() == 1 && f[0].rows == 100
+}
+
+test "a zstd window over the cap is 413, and one over 32MB is 400" {
+    let r = try decode_body([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x70, 1, 0, 0], 1_048_576)
+    if r is .Err(e) {
+        assert e.too_large && e.message.contains("the zstd frame's 16MB window exceeds the 1MB limit")
+    } else { assert false }
+    let q = try decode_body([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x88, 1, 0, 0], 1_048_576)
+    if q is .Err(e) { assert !e.too_large && e.message.contains("larger than 32 MB") } else { assert false }
 }

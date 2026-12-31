@@ -114,7 +114,7 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 1. Merge batches in arrival order: union of columns, NULL where a batch lacks one, tags joined. Leave out names that are empty or start with `_`: accepted, never stored, no error. **[run][diff]**
 2. Split by UTC hour of `time`, floor division, so -1 us is in 23:00 of 1969-12-31. One file per hour. **[run][diff]**
 3. Sort by the configured keys, then `time` (W:2200). A key is matched exactly, then ignoring case; one without a column is ignored; NULL sorts as the zero value. **[diff]** Equal rows keep arrival order; in Go that does not hold for a time-only sort of fewer than 4096 rows (W:7155-7174).
-4. Write the object, then tell in this order: query cache, field schema, tiering or manifest (W:6060-6200). Several hours: all are written before any is registered, except with WAL row maps.
+4. Write the object, then tell in this order: query cache, field schema, tiering or manifest (W:6180-6450). Several hours: each file is registered as it is stored, both without a WAL (the default) and with one. Only a WAL flush without row maps, or a file whose rows the checkpoint cannot name, waits for the last hour.
 
 **Path** (W:7779) **[run][diff]**: `{db}/{measurement}/{YYYY}/{MM}/{DD}/{HH}/{measurement}_{YYYYMMDD}_{HHMMSS}_{nanoseconds, 9 digits}.parquet`. Directory from the data's hour, file name from the flush time in UTC. A repeated or earlier time becomes the last one + 1 ns.
 
@@ -159,6 +159,9 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 | Data page v1, not v2 | The Blood writer has only v1. DuckDB 1.5.6, arrow-go and a running Go Arc read the files; `union_by_name` with Go files works. **[run]** Go Arc's hourly and daily compaction of 12 writes, 9 stored by Blood and 3 by Go, gave the same rows as when Go stored all 12, repeated rows removed. **[run]** |
 | No `ARROW:schema` footer key; `created_by` differs | Same types are read without it. **[run]** |
 | Equal rows keep arrival order | Go does the same except in a time-only sort of fewer than 4096 rows, whose order is unspecified. |
+| A point is dropped when it has a value over 32 MiB, or would give its measurement more than 65,534 columns or 16 MiB of column names in one write | One Parquet page holds 64 MiB and one footer 128 MiB. Go writes these. Here one such value would fail the flush of the whole buffer, with other clients' rows. The partial-write answer names the reason. Every format that builds a `Batch` must apply `MAX_VALUE_BYTES`, `MAX_COLUMNS` and `MAX_NAME_BYTES`. |
+| Row groups are larger than configured, and text statistics shorter than 4096 bytes, when a wide file's footer would pass its limit | Same limit. |
+| A sort key that starts with `_` is ignored | Go uses it when a flush holds a single batch. |
 | Bytes that are not UTF-8 become U+FFFD in every value | Blood text is always UTF-8. |
 | Text of corrupt gzip or zstd bodies can differ after `Failed to decompress ... data: `. A body both damaged and over the cap can get 400 where Go gives 413, or the reverse | Different decoders. Status and decoded length matched on 39,990 of 40,000 damaged or intact bodies. |
 
@@ -168,7 +171,8 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 - Quoted names: identical to Go's `%q` on 269,691 inputs.
 - A 600,000-row flush gave two row groups (524288 at most), sorted, with the right row count and sums.
 - Flush: 40 random sets of 1-4 writes, six sort-key settings, times before and after 1970: 304 files at the same paths, with the same rows in the same order, types and tags as Go's.
-- Speed on one machine, best of 10 (parse) and 7 (Parquet), single thread: parsing 200,000 lines (25 MB) 130 ms, Go 221 ms; encoding 1M rows x 8 columns 157 ms and 27.9 MB, Go 201 ms and 27.6 MB. The Parquet runs differ in row groups (1 against 2) and page version. These are parts, not a server's throughput.
+- The empty-cell limit is at the same row as Go's in three bodies: the fixed allowance, with reserved rows, and at 8 cells for each filled one.
+- A 20 MB body of 200,000 lines parses as fast after a line with 1,000,000 tags as without it. A flush over 4,000 hours with a 200 KB column name writes 1.6 GB in 4,000 files and holds one of them in memory.
 
 ## 10. Blood gaps
 
