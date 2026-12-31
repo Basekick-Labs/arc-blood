@@ -1,0 +1,131 @@
+namespace lifecycle
+
+pub const DELETE_ROWS: u32 = 830
+pub const DELETE_CONFIG: u32 = 831
+
+/// The section `[delete]` of the configuration.
+@derive(Copy)
+pub struct DeleteSettings {
+    /// Also for deleting a whole database.
+    pub enabled: bool = false
+    /// A delete of more rows needs `confirm`.
+    pub confirmation_threshold: i64 = 10_000
+    pub max_rows: i64 = 1_000_000
+}
+
+/// They exist also when deletes are turned off, and say so.
+pub fn delete_routes(mut b: server.Routes) fails { server.RouteError } {
+    b.add(.Post, "/api/v1/delete", DELETE_ROWS, .Admin)?
+    b.add(.Get, "/api/v1/delete/config", DELETE_CONFIG, .Admin)?
+}
+
+@derive(std.Json)
+struct DeleteCosts { deletes: str, queries: str, writes: str }
+
+@derive(std.Json)
+struct DeleteConfig { enabled: bool, confirmation_threshold: i64, max_rows_per_delete: i64, implementation: str, performance_impact: DeleteCosts }
+
+/// Go Arc: `internal/api/delete.go`.
+fn handle_delete(mut req: server.Request, s: DeleteSettings) -> server.Response
+    needs { Store, RowCounts, storage.Storage, std.Log, std.sys.Clock }
+{
+    match req.route_id {
+        DELETE_CONFIG => json_answer(200, DeleteConfig {
+            enabled: s.enabled, confirmation_threshold: s.confirmation_threshold, max_rows_per_delete: s.max_rows, implementation: "rewrite-based",
+            performance_impact: DeleteCosts { deletes: "expensive (file rewrites)", queries: "zero overhead", writes: "zero overhead" },
+        }),
+        DELETE_ROWS => delete_rows(req.header("content-type") ?? "", req.body.view_of(), s, req.cancel),
+        _ => error_answer(404, "Not Found"),
+    }
+}
+
+@derive(std.Json)
+struct DeleteResult {
+    success: bool = false
+    deleted_count: i64 = 0
+    affected_files: u64 = 0
+    rewritten_files: u64 = 0
+    execution_time_ms: i64 = 0
+    dry_run: bool = false
+    files_processed: Option<Vec<str>> = .None
+}
+
+/// A refusal says `"dry_run":false` also for a dry run, as in Go Arc.
+fn refuse_delete(status: u16, reason: str, took_ms: i64) -> server.Response {
+    let start = gocompat.encode(DeleteResult { execution_time_ms: took_ms })
+    let answer = server.Response.json(status, "${start[0..start.len() - 1]},\"error\":${gocompat.encode(reason)}}")
+    if status == 503 { answer.add_header("Retry-After", "30") }
+    answer
+}
+
+fn delete_rows(content_type: str, body: [u8], s: DeleteSettings, cancel: server.Cancel) -> server.Response
+    needs { Store, RowCounts, storage.Storage, std.Log, std.sys.Clock }
+{
+    let started = std.sys.Clock.now()
+    if !s.enabled { return refuse_delete(403, "Delete operations are disabled. Set delete.enabled=true in arc.toml to enable.", 0) }
+    let fields = [
+        gocompat.BodyField { name: "database", go_name: "Database", kind: .Str },
+        gocompat.BodyField { name: "measurement", go_name: "Measurement", kind: .Str },
+        gocompat.BodyField { name: "where", go_name: "Where", kind: .Str },
+        gocompat.BodyField { name: "dry_run", go_name: "DryRun", kind: .Bool },
+        gocompat.BodyField { name: "confirm", go_name: "Confirm", kind: .Bool },
+        gocompat.BodyField { name: "allow_unreachable", go_name: "AllowUnreachable", kind: .Bool },
+    ]
+    let b = match try gocompat.parse_body(content_type, body, "api.DeleteRequest", fields) {
+        .Ok(b) => b,
+        .Err(e) => return refuse_delete(400, "Invalid request body: ${e.message}", 0),
+    }
+    let database = b.str("database") ?? ""
+    let measurement = b.str("measurement") ?? ""
+    let dry_run = b.bool("dry_run") ?? false
+    let confirm = b.bool("confirm") ?? false
+    if database.is_empty() { return refuse_delete(400, "database is required", 0) }
+    if measurement.is_empty() { return refuse_delete(400, "measurement is required", 0) }
+    if !is_path_name(database) { return refuse_delete(400, "database name contains invalid characters", 0) }
+    if is_reserved_root(database) { return refuse_delete(400, "database name is reserved for Arc's own storage", 0) }
+    if !is_path_name(measurement) { return refuse_delete(400, "measurement name contains invalid characters", 0) }
+    let clause = match arc_sql.check_where(b.str("where") ?? "", measurement) {
+        .Ok(clause) => clause,
+        .Err(why) => return refuse_delete(400, why, 0),
+    }
+    if clause.whole_table && !confirm { return refuse_delete(400, "Full table delete detected (WHERE 1=1). Set confirm=true to proceed.", 0) }
+    if !dry_run && !confirm { return refuse_delete(400, "Confirmation required for delete operation. Set confirm=true or use dry_run=true to preview.", 0) }
+    let words = std.text.join(clause.time_words, ", ")
+    if !words.is_empty() && (b.bool("allow_unreachable") ?? false) {
+        return refuse_delete(400, "Delete rejected: allow_unreachable cannot be used with a bare $words, which means a column of that name if any file of the measurement has one and the time otherwise; files left unread could decide it; $TIME_WORD_HINT, or run it without allow_unreachable", 0)
+    }
+    std.Log.info("Processing delete request", [.Str("database", database), .Str("measurement", measurement), .Str("where", arc_sql.for_log(clause.text)), .Bool("dry_run", dry_run)])
+    if !dry_run { return refuse_delete(501, "Delete not run: this port of Arc cannot delete rows yet; dry_run=true shows what a delete would affect", 0) }
+    // Read as the time by mistake, such a word would delete rows by the clock.
+    if !words.is_empty() { return refuse_delete(501, "Delete rejected: this port of Arc cannot tell yet whether $words means a column or the time; $TIME_WORD_HINT", 0) }
+
+    let affected = affected_files(database, measurement, clause.text, cancel) catch { e => {
+        if e.status == 500 { std.Log.error("Failed to find affected files", [.Str("database", database), .Str("measurement", measurement), .Str("error", e.text)]) }
+        return refuse_delete(e.status, e.text, if e.status == 500 { elapsed_ms(started) } else { 0 })
+    } }
+    let rows: i64 = 0
+    for f in affected {
+        rows = rows.checked_add(f.rows) ?? return refuse_delete(500, "Failed to find affected files: the files have more matching rows than can be counted", elapsed_ms(started))
+    }
+    // Without a match no limit applies, also not a negative one.
+    if !affected.is_empty() && rows > s.max_rows {
+        return refuse_delete(400, "Delete would affect $rows rows, exceeding maximum of ${s.max_rows}. Adjust delete.max_rows_per_delete in arc.toml or refine WHERE clause.", 0)
+    }
+    if !affected.is_empty() && rows > s.confirmation_threshold && !confirm {
+        return refuse_delete(400, "Delete would affect $rows rows (threshold: ${s.confirmation_threshold}). Set confirm=true to proceed.", 0)
+    }
+    json_answer(200, DeleteResult {
+        success: true, deleted_count: rows, affected_files: affected.len(), execution_time_ms: elapsed_ms(started), dry_run: true,
+        files_processed: .Some([file_name(f.key) for f in affected]),
+    })
+}
+
+const TIME_WORD_HINT: str = "write now() for the current time"
+
+/// One directory name that a path for `read_parquet` can hold as it is.
+fn is_path_name(name: str) -> bool { is_safe_segment(name) && (try storage.validate_glob_safe(name)) is .Ok(_) }
+
+fn file_name(key: str) -> str {
+    let parts = key.split("/")
+    parts[parts.len() - 1].clone()
+}
