@@ -1,0 +1,87 @@
+namespace arc_tle
+
+/// Notes each write. The database `closing` refuses all of them.
+priv layer Noted(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): ingest.Buffer {
+    fn enter(database: str) fails { ingest.WriteError } { if database == "closing" { fail ingest.WriteError.Sealed } }
+    fn leave(_database: str) {}
+    fn seal(_database: str, _budget_ns: u64) -> ingest.Seal fails { ingest.FlushError } { fail ingest.FlushError { message: "not here" } }
+    fn unseal(move seal: ingest.Seal, _gone: bool) { ingest.Seal.end_for_test(move seal) }
+    fn write(database: str, measurement: str, move batch: ingest.Batch) fails { ingest.WriteError } { seen.with_mutex { mut s => s.push("$database.$measurement ${batch.rows()}") } }
+    fn write_replayed(_database: str, _measurement: str, move _batch: ingest.Batch, move _token: wal.Token) -> ingest.Replayed { .Buffered }
+    fn open_import(_database: str, _allowance: u64) -> ingest.Import fails { ingest.WriteError } { fail ingest.WriteError.Closing }
+    fn write_import(_i: ingest.Import, _measurement: str, move _batch: ingest.Batch) fails { ingest.WriteError } { fail ingest.WriteError.Closing }
+    fn pace(_i: ingest.Import, _budget_ns: u64) fails { ingest.FlushError } {}
+    fn finish_import(move i: ingest.Import, _budget_ns: u64) fails { ingest.FlushError } { ingest.Import.end_for_test(move i) }
+    fn buffered_bytes() -> u64 { 0 }
+    fn flush_all(_which: ingest.FlushScope, _budget_ns: u64) fails { ingest.FlushError } {}
+    fn close(_budget_ns: u64) -> bool { true }
+    fn stats() -> ingest.BufferStats { ingest.BufferStats {} }
+    fn worker_count() -> u64 { 0 }
+    fn worker() {}
+}
+
+priv layer Stored: ingest.Schemas {
+    fn storing(_database: str, _measurement: str, _key: str) {}
+    fn written(_database: str, _measurement: str, _key: str, _columns: [ingest.SchemaColumn], _sure: bool) {}
+    fn save(_database: str, _measurement: str) {}
+    fn spelling(_database: str, _measurement: str, _folded: str) -> Option<str> { .None }
+    fn column_type(_database: str, measurement: str, name: str) -> Option<arrow.DataType> { if measurement == "other" && name == "norad_id" { .Some(.Binary) } else { .None } }
+    fn anchor(_database: str, _measurement: str) -> Option<ingest.Anchor> { .None }
+    fn hold(_database: str, _window_ns: u64) -> ingest.Hold { .Free }
+    fn release(_database: str, _gone: bool) {}
+}
+
+priv layer NotSecret: ingest.WriteCheck {
+    fn may_write(_caller: server.Caller, _database: str, measurement: str) -> bool { measurement != "secret" }
+}
+
+priv layer Routed: server.Handler needs { Orbits } {
+    fn routes(mut b: server.Routes) fails { server.RouteError } { routes(mut b)? }
+    fn handle(mut req: server.Request) -> server.Response { Orbits.handle(mut req) }
+    fn handle_inline(mut _req: server.Request) -> server.Response { server.Response.empty(500) }
+}
+
+priv fn ask(line: str, headers: str, body: [u8]) -> (u16, str) needs { server.Handler, server.Gate } fails { server.RouteError, std.NotFound } {
+    let routes = server.collect_routes()?
+    let .Some(req) = server.Request.parse("$line HTTP/1.1\r\nHost: x\r\n$headers\r\n", "") else { fail std.NotFound {} }
+    defer req.release()
+    req.body.push_bytes(body)
+    let r = server.call(routes, mut req)
+    (r.status, std.text.from_utf8_lossy(r.body.view_of()))
+}
+
+priv const GOOD: str = "1 25544U 98067A   26048.50000000  .00016717  00000-0  10270-3 0  9002\n2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.72125391563537"
+
+test "writes are checked in Go Arc's order, and counted" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let cases: [(str, str, u16, str)] = [
+        ("", GOOD, 204, ""),
+        ("x-arc-database: a\r\nx-arc-measurement: sat\r\n", GOOD, 204, ""),
+        ("x-arc-wait: visible\r\nx-arc-database: ../a\r\n", GOOD, 400, "x-arc-wait is supported only on"),
+        ("x-arc-database: ../a\r\nx-arc-measurement: a.b\r\n", GOOD, 400, "invalid database name"),
+        ("x-arc-measurement: a.b\r\n", "", 400, "Empty request body"),
+        ("x-arc-measurement: a.b\r\n", GOOD, 400, "invalid measurement name \\\"a.b\\\""),
+        ("x-arc-measurement: secret\r\n", "x", 400, "No valid TLE records in request\""),
+        ("x-arc-measurement: secret\r\n", GOOD, 403, "access denied: no write permission for default.secret"),
+        ("x-arc-measurement: other\r\n", GOOD, 400, "column type change refused"),
+        ("x-arc-database: closing\r\n", GOOD, 503, "Write rejected (database is being deleted)"),
+    ]
+    provide { std.Log.Null, arc_metrics.Metrics.Live, Noted(seen), Stored, NotSecret, server.Gate.Open } {
+        provide { Orbits.Live(0) } {
+            provide { Routed } {
+                for (headers, body, status, text) in cases {
+                    let (s, b) = ask("POST /api/v1/write/tle", headers, std.bytes.of_str(body))?
+                    if s != status || !b.contains(text) {
+                        dbg("$headers: $s $b")
+                        assert false
+                    }
+                }
+                let sent = GOOD.len() * 6 + 1
+                assert ask("GET /api/v1/write/tle/stats", "", b"")?.1 == "{\"stats\":{\"total_bytes\":$sent,\"total_errors\":8,\"total_records\":5,\"total_requests\":10},\"status\":\"success\"}"
+            }
+        }
+        assert arc_metrics.Metrics.get(arc_metrics.INGEST_RECORDS_TOTAL) == 2
+    }
+    assert seen.with_mutex { mut s => s.clone() } == ["default.satellite_tle 1", "a.sat 1"]
+}

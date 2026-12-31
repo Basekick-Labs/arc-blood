@@ -1,0 +1,113 @@
+/// `/api/v1/write/tle` with its `/stats`.
+namespace arc_tle
+
+const WRITE: u32 = 420
+const STATS: u32 = 421
+
+pub fn routes(mut b: server.Routes) fails { server.RouteError } {
+    b.add(.Post, "/api/v1/write/tle", WRITE, .WriteAnywhere)?
+    b.add(.Get, "/api/v1/write/tle/stats", STATS, .Authenticated)?
+}
+
+/// The handlers of [[routes]].
+pub service Orbits {
+    fn handle(mut req: server.Request) -> server.Response;
+}
+
+priv struct Counters { requests: u64 = 0, records: u64 = 0, bytes: u64 = 0, errors: u64 = 0 }
+
+priv fn new_counters() -> std.sync.Shared<std.sync.Mutex<Counters>> { std.sync.Shared.new_mutex(Counters {}) }
+priv fn end_counters(move c: std.sync.Shared<std.sync.Mutex<Counters>>) { std.sync.Shared.release_mutex(move c) }
+
+/// `max_payload` is `server.max_payload_size` in bytes.
+pub layer Orbits.Live(max_payload: u64): Orbits needs { ingest.Buffer, ingest.Schemas, ingest.WriteCheck, arc_metrics.Metrics, std.Log } {
+    let counters: std.sync.Shared<std.sync.Mutex<Counters>> = new_counters()
+    defer end_counters(move counters)
+
+    fn handle(mut req: server.Request) -> server.Response {
+        if req.route_id == STATS {
+            let c = counters.with_mutex { mut c => (c.bytes, c.errors, c.records, c.requests) }
+            return server.Response.json(200, "{\"stats\":{\"total_bytes\":${c.0},\"total_errors\":${c.1},\"total_records\":${c.2},\"total_requests\":${c.3}},\"status\":\"success\"}")
+        }
+        let (records, bytes): (u64, u64) = (0, 0)
+        let w = match move (try write(req, max_payload, mut records, mut bytes)) {
+            .Ok(w) => w,
+            .Err(Refused { status, message }) => ingest.Written { status, body: ingest.error_json(message) },
+        }
+        counters.with_mutex { mut c =>
+            c.requests += 1
+            c.records += records
+            c.bytes += bytes
+            if w.status != 204 { c.errors += 1 }
+        }
+        let r = if w.status == 204 { server.Response.empty(204) } else { server.Response.json(w.status, w.body) }
+        if w.retry_after > 0 { r.add_header("Retry-After", "${w.retry_after}") }
+        r
+    }
+}
+
+/// Ends a write early.
+priv struct Refused { status: u16, message: str }
+
+priv fn refused(status: u16, message: str) -> Refused { Refused { status, message: message.clone() } }
+
+/// The measurement that the request names, or the usual one.
+pub fn measurement_of(req: server.Request) -> Result<str, str> {
+    let name = req.header("x-arc-measurement") ?? ""
+    if name.is_empty() { return .Ok(MEASUREMENT) }
+    if !gocompat.is_measurement_name(name) { return .Err(ingest.bad_measurement(ingest.Name.of(name))) }
+    .Ok(name.clone())
+}
+
+/// `start`, and why satellites were left out if any were.
+pub fn nothing_found(start: str, warnings: [str]) -> str {
+    if warnings.is_empty() { start.clone() } else { "$start (warnings: [${std.text.join(warnings.to_vec(), " ")}])" }
+}
+
+/// The checks are in Go Arc's order (docs/spec/arc_tle.md, section 1). `records` and `bytes` are for the
+/// statistics, which count them for some refused writes too.
+priv fn write(req: server.Request, max_payload: u64, mut records: u64, mut bytes: u64) -> ingest.Written
+    needs { ingest.Buffer, ingest.Schemas, ingest.WriteCheck, arc_metrics.Metrics, std.Log } fails { Refused } {
+    if !(req.header("x-arc-wait") ?? "").is_empty() {
+        fail refused(400, "x-arc-wait is supported only on /api/v1/write/msgpack and /api/v1/write/line-protocol; nothing was written")
+    }
+    let database = req.header("x-arc-database") ?? ""
+    if database.is_empty() { database = "default" }
+    if !gocompat.is_database_name(database) { fail refused(400, ingest.BAD_DATABASE) }
+    let raw = req.body.view_of()
+    bytes = raw.len()
+    let unpacked = ingest.decode_body(raw, max_payload) catch { e => {
+        std.Log.warn("TLE write refused", [.Str("error", e.message)])
+        fail refused(if e.too_large { 413 } else { 400 }, e.message)
+    } }
+    let size = if unpacked is .Some(b) { b.len() } else { raw.len() }
+    if size == 0 { fail refused(400, "Empty request body") }
+    let measurement = match measurement_of(req) { .Ok(m) => m, .Err(why) => fail refused(400, why) }
+    let (found, warnings) = match unpacked {
+        .Some(b) => parts(parse(b)),
+        .None => parts(parse(raw)),
+    }
+    if found.is_empty() { fail refused(400, nothing_found("No valid TLE records in request", warnings)) }
+    if !warnings.is_empty() { std.Log.warn("TLE parse warnings", [.Str("warnings", std.text.join(warnings, "; "))]) }
+    records = found.len()
+    if !ingest.WriteCheck.may_write(req.caller, database, measurement) {
+        std.Log.warn("RBAC denied write access", [.Int("token_id", if req.caller is .Token(identity) { identity.id } else { 0 }), .Str("database", database), .Str("measurement", measurement)])
+        fail refused(403, "access denied: no write permission for $database.$measurement")
+    }
+    let b = batch(found)
+    if ingest.kind_change(database, measurement, b) is .Some(why) { fail refused(400, why) }
+    let rows = found.len()
+    let w = ingest.write_entries("TLE", database, [ingest.Entry { measurement, rows, records: rows, content: .Ok(move b) }], [], [])
+    if w.failed { arc_metrics.Metrics.add(arc_metrics.INGEST_ERRORS_TOTAL, 1) }
+    if w.status == 204 {
+        arc_metrics.Metrics.add(arc_metrics.INGEST_RECORDS_TOTAL, rows)
+        arc_metrics.Metrics.add(arc_metrics.INGEST_BYTES_TOTAL, size)
+        arc_metrics.Metrics.add(arc_metrics.INGEST_BATCHES_TOTAL, 1)
+    }
+    w
+}
+
+priv fn parts(move e: Elements) -> (Vec<Element>, Vec<str>) {
+    let Elements { found, warnings } = move e
+    (move found, move warnings)
+}

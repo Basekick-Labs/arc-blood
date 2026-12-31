@@ -1,0 +1,60 @@
+/// A file of two-line elements. It is read as a whole and written in one step: all of it is accepted, or nothing.
+namespace arc_import
+
+struct ElementsJob { database: str, measurement: str, window: u64, found: Vec<arc_tle.Element> }
+
+/// A TLE import doesn't wait for a turn, as in Go Arc.
+layer Turns.Free: Turns {
+    fn take(_req: server.Request) fails { Failure } {}
+    fn give() {}
+}
+
+/// The most that a TLE file may unpack to: the smaller of two settings, where 0 stands for no limit.
+priv fn elements_cap(o: ImportOptions) -> u64 { if o.max_payload == 0 { o.max_size } else { std.num.min(o.max_payload, o.max_size) } }
+
+/// The checks are in Go Arc's order (docs/spec/arc_import.md, section 2b).
+fn import_elements(req: server.Request, options: ImportOptions) -> Done
+    needs { ingest.Buffer, ingest.Schemas, ingest.WriteCheck, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Failure } {
+    let started = std.sync.wait_clock_ns()
+    let database = database_of(req)?
+    let key = new_key()?
+    let body = req.body.view_of()
+    let (from, to, fault) = upload_of(req, options, key)?
+    match fault {
+        .Some(.TooLarge) => fail too_large(options.max_size),
+        .Some(.Cut) => fail failure(400, "failed to read uploaded file: unexpected EOF"),
+        .None => (),
+    }
+    let raw = body[from..to]
+    let cap = elements_cap(options)
+    let unpacked: Option<Vec<u8>> = if !gocompat.is_gzip(raw) { .None } else {
+        .Some(gocompat.gunzip(raw, cap) catch { e => {
+            if e.too_large { fail failure(413, "the TLE file decompresses past $cap bytes (${gocompat.format_bytes(cap.to_i64())}), the smaller of ingest.max_import_size and server.max_payload_size") }
+            fail failure(400, "failed to decompress gzip file: ${e.message}")
+        } })
+    }
+    if (if unpacked is .Some(u) { u.len() } else { raw.len() }) == 0 { fail failure(400, "file is empty") }
+    let measurement = match arc_tle.measurement_of(req) { .Ok(m) => m, .Err(why) => fail failure(400, why) }
+    let arc_tle.Elements { found, warnings } = match unpacked { .Some(u) => arc_tle.parse(u), .None => arc_tle.parse(raw) }
+    if found.is_empty() { fail failure(400, arc_tle.nothing_found("no valid TLE records found in file", warnings)) }
+    if !ingest.WriteCheck.may_write(req.caller, database, measurement) { fail denied(req, database, measurement) }
+    // Reading a large file takes a while, and the write below asks only now and then.
+    if req.cancel.server_stopping() { fail stopping() }
+    let satellites = found.len()
+    let job = ElementsJob { database: database.clone(), measurement: measurement.clone(), window: options.window_bytes, found: move found }
+    let done = provide { Turns.Free } { write_file(req, .Elements(move job), b"", .None, key, || req.cancel.server_stopping())? }
+    let ms = (std.sync.wait_clock_ns() - started) / 1_000_000
+    std.Log.info("TLE import completed", [
+        .Str("database", database), .Str("measurement", measurement), .Uint("satellites", satellites), .Uint("rows", done.rows), .Uint("warnings", warnings.len()), .Uint("duration_ms", ms),
+    ])
+    let texts: Vec<str> = []
+    for w in warnings { texts.push(gocompat.json_str(w)) }
+    let about = if texts.is_empty() { "" } else { "\"parse_warnings\":[${std.text.join(texts, ",")}]," }
+    Done { rows: done.rows, answer: "{\"result\":{\"database\":${gocompat.json_str(database)},\"measurement\":${gocompat.json_str(measurement)},\"satellite_count\":$satellites,\"rows_imported\":${done.rows},$about\"duration_ms\":$ms},\"status\":\"ok\"}" }
+}
+
+fn write_elements(i: ingest.Import, job: ElementsJob, mut w: Writer) needs { ingest.Buffer, ingest.Schemas, std.tasks.Tasks } fails { Failure } {
+    w.go_on()?
+    let rows = w.write(i, job.measurement, || arc_tle.batch(job.found))?
+    w.wrote(job.measurement, rows)
+}

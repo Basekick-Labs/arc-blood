@@ -1,7 +1,7 @@
 # Bulk imports
 
-Reference: Go Arc at 047188b2. Paths are relative to that tree. So far the port has CSV, line protocol
-and the statistics; Parquet and TLE files follow.
+Reference: Go Arc at 047188b2. Paths are relative to that tree. So far the port has CSV, line protocol,
+TLE and the statistics; Parquet files follow.
 **[O]** observed against a binary built from that commit; **[R]** read in the source only.
 `pkg/arc_import/golden_tests.blood` has recorded results of Go Arc's parsers; `golden/cases.py` and
 `golden/golden_test.go` make that file.
@@ -12,6 +12,7 @@ and the statistics; Parquet and TLE files follow.
 |---|---|---|
 | `POST /api/v1/import/csv` | admin | section 2 |
 | `POST /api/v1/import/lp` | admin | section 2a |
+| `POST /api/v1/import/tle` | admin | section 2b |
 | `GET /api/v1/import/stats` | any valid token | 200 `{"stats":{"total_errors":n,"total_records":n,"total_requests":n},"status":"success"}` |
 
 `total_requests` counts what reaches the handler, `total_errors` its refusals except the one for `x-arc-wait`,
@@ -78,6 +79,26 @@ The file is checked in pieces of about 4 MiB that end with a line: 10 in an earl
 A line that is no point is skipped, as in a write. The first value of a column in the file decides its type;
 integers fit into a float column, and floats lose their fraction in an integer column.
 
+## 2b. TLE
+
+The format and its warnings are in arc_tle.md. 1 to 4 and 8 of section 2 are the same. Then **[O]**:
+
+| # | Condition | Answer |
+|---|---|---|
+| 5 | the file is over `ingest.max_import_size`, or breaks off | 413 as in section 2; 400 `failed to read uploaded file: unexpected EOF` |
+| 6 | a gzip file unpacks to more than the smaller of `ingest.max_import_size` and `server.max_payload_size` | 413 `the TLE file decompresses past <n> bytes (<size>), the smaller of ingest.max_import_size and server.max_payload_size` |
+| 7 | its gzip data is damaged | 400 `failed to decompress gzip file: <why>` |
+| 8 | no bytes | 400 `file is empty` |
+| 9 | bad `x-arc-measurement` (`satellite_tle` without the header) | 400, the text of the write endpoints |
+| 10 | no satellite | 400 `no valid TLE records found in file`, with ` (warnings: [<w1> <w2> ...])` if there are any |
+| 11 | no write permission | 403 as in section 2 |
+| 12 | 18b to 18d of section 2; a TLE import does not wait for a write slot | the same |
+| 13 | a write fails before any row is written | 400 `<why>` for the content; 503 as 18 of section 2a when the database is being deleted or the log refuses it; else 500 `failed to ingest measurement "<m>": <why>` **[R]** |
+| 14 | 21 of section 2 | the same |
+| 15 | success | 200 `{"result":{"database","measurement","satellite_count","rows_imported","parse_warnings","duration_ms"},"status":"ok"}`; `parse_warnings` only if there are any |
+
+The file is parsed as a whole before anything is written, and all its rows are one write: it is accepted or refused as a whole.
+
 ## 3. A CSV file
 
 - The parameters are `time_column` (`time`), `time_format`, `delimiter` (`,`) and `skip_rows` (0, also for anything but a
@@ -105,6 +126,8 @@ A delete of the database waits until the import has ended, and an import that co
 When the server stops, an import ends at its next step, also while it waits for the store: 503 before a row is written,
 the answer of row 20 after, and that of row 21 once all rows are written and it waits for their files.
 
+A TLE import holds the upload, what it unpacks to, the satellites and the batch made from them.
+
 A line protocol file is read in the same two passes. A gzip file is unpacked piece by piece in both, so its content is never
 in memory as a whole. The first pass keeps the measurements and columns of the file, not its rows, and refuses
 more than 4,000,000 of them. It looks up what is stored for each measurement, so it also refuses text for a column that
@@ -125,4 +148,5 @@ holds binary values, and a spelling of a measurement that the storage cannot tak
 - The name of the Iceberg warehouse is not reserved yet. Requests are not forwarded in a cluster.
 - A number with underscores that is also out of range, such as `0x_1p2000000`, is named `invalid syntax` with an `epoch_*` format.
 - A fractional time beyond the range of 64-bit microseconds is stored as the nearest end of it.
+- TLE: a measurement whose name the storage cannot take beside a stored one is refused with 400 and the reason alone.
 - A batch that the log refuses gets no `X-Arc-Ingest-Refused`.
