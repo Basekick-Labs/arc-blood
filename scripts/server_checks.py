@@ -28,8 +28,8 @@ def ok(name, good, info=""):
 
 
 class Server:
-    def __init__(self, host="127.0.0.1", workers=8, read=3000, write=3000, idle=5000, stop=10000, body=1 << 30, connections=10000):
-        args = [host, workers, read, write, idle, stop, body, connections]
+    def __init__(self, host="127.0.0.1", workers=8, read=3000, write=3000, idle=5000, stop=10000, body=1 << 30, connections=10000, unknown=0):
+        args = [host, workers, read, write, idle, stop, body, connections, unknown]
         self.process = subprocess.Popen([BINARY, *map(str, args)], stderr=subprocess.PIPE, text=True)
         self.port = int(self.process.stderr.readline().split()[1])
         self.lines = []
@@ -228,6 +228,46 @@ def refusals():
             bad.append((data[:20], end))
     ok("a refusal does not reset a client that is still sending", not bad, bad)
     s.stop("early refusals")
+
+
+def unknown_callers():
+    s = Server(body=1 << 20, unknown=1000)
+    for path, name in (("/health", "an inline route"), ("/open", "a public route")):
+        for size, want in ((1000, 200), (1001, 401), (500000, 401)):
+            c = Client(s.port)
+            c.send(f"GET {path}".encode() + HOST + b"Content-Length: %d\r\n\r\n" % size)
+            # One of the refused bodies is there at once, the other never comes.
+            if size < 2000:
+                c.send(b"a" * size)
+            status, _, body = c.answer()
+            right = want == 200 or body == b'{"error":"Authentication required","success":false}' and c.closed()
+            ok(f"{name}, {size} bytes without a token: {want}", status == want and right, (status, body))
+            c.close()
+        for size, want in ((1000, 200), (1001, 413)):
+            c = Client(s.port)
+            c.send(f"GET {path}".encode() + HOST + b"Transfer-Encoding: chunked\r\n\r\n%x\r\n" % size + b"a" * size + b"\r\n0\r\n\r\n")
+            status = c.answer()[0]
+            ok(f"{name}, a chunk of {size} bytes without a token: {want}", status == want, status)
+            c.close()
+    c = Client(s.port)
+    big = b"a" * 500000
+    ok("a caller with a token may send more", c.ask("/echo", method="POST", body=big, extra="X-Api-Key: good\r\n")[2] == big)
+    ok("the limit ends with the request", c.ask("/health", body=b"a" * 1000)[0] == 200 and c.ask("/echo", method="POST", body=big, extra="X-Api-Key: good\r\n")[2] == big)
+    s.stop("unknown callers")
+
+
+def threads():
+    # Only Linux counts threads, and root is exempt.
+    if sys.platform != "linux" or os.getuid() == 0:
+        return
+    command = [BINARY, "127.0.0.1", "8", "3000", "3000", "3000", "3000", "1000", "10", "0"]
+    p = subprocess.Popen(["prlimit", "--nproc=1", *command], stderr=subprocess.PIPE, text=True)
+    try:
+        text = p.communicate(timeout=20)[1]
+        ok("without threads for its workers the server does not start", p.returncode == 1 and "worker threads" in text, (p.returncode, text))
+    except subprocess.TimeoutExpired:
+        p.kill()
+        ok("without threads for its workers the server does not start", False, "it hung")
 
 
 def times():
@@ -460,7 +500,7 @@ def has_ipv6():
         return False
 
 
-PARTS = [requests, refusals, times, workers, fairness, shutdown, limits]
+PARTS = [requests, refusals, unknown_callers, threads, times, workers, fairness, shutdown, limits]
 BINARY = os.path.abspath(sys.argv[1])
 HAS_IPV6 = has_ipv6()
 
