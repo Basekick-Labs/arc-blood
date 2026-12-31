@@ -59,7 +59,7 @@ priv fn declare_native(t: Target, columns: [ParquetColumn], time_at: u64) needs 
     let out: Vec<ingest.SchemaColumn> = []
     for i in 0..columns.len() {
         let name = std.text.from_utf8_lossy(columns[i].name)
-        if i == time_at || !ingest.stored(name) { continue }
+        if i == time_at || !ingest.stored(name) || columns[i].decimal is .Some(_) { continue }
         let ty: arrow.DataType = match columns[i].source {
             .Day => .Date32,
             // What Arrow calls the type, because DuckDB gives UTC times without a logical type no zone.
@@ -95,6 +95,10 @@ fn import_parquet(req: server.Request, t: Target, data: [u8], native: bool, opti
     let whole_days = check_stored(t, file.columns, time_at)?
     for c in file.columns { if c.scale() is .Some(s) && (s > 38 || s < -38) { fail failure(422, "unsupported parquet column ${gocompat.quote(c.name)}: decimal scale $s is outside the supported range -38..38") } }
     let columns = decide_bytes(db, path, t, file, key, stop)?
+    let names: Vec<str> = []
+    for i in 0..columns.len() { if i != time_at { names.push(std.text.from_utf8_lossy(columns[i].name)) } }
+    let found = decimals_for(t.database, t.measurement, names, "${Format.Parquet.what("")}: ")?
+    for k in 0..found.len() { columns[if k < time_at { k } else { k + 1 }].decimal = found[k] }
     let format = query_or(req, "time_format", "")
     let job = ParquetJob {
         target: t.clone(), window: options.window_bytes, seat, db, path: path.clone(), columns: move columns, time_at, rows: file.rows,
@@ -216,7 +220,7 @@ priv fn describe(db: duckdb.Db, path: str, stop: || -> bool) -> Described needs 
 
 priv fn ParquetColumn.scale(c: ParquetColumn) -> Option<i64> { if c.source is .Decimal { scale } { .Some(scale) } else { .None } }
 
-/// A column that is stored as DATE or TIMESTAMP takes no other type, and one that is stored as DECIMAL nothing yet.
+/// A column that is stored as DATE or TIMESTAMP takes no other type. For DECIMAL see [[ParquetColumn.decimal]].
 /// For each column, whether it is stored as DATE and its timestamps have to be whole days.
 priv fn check_stored(t: Target, columns: [ParquetColumn], time_at: u64) -> Vec<bool> needs { ingest.Schemas } fails { Failure } {
     let asked = ingest.Batch { time: [], columns: [] }
@@ -233,7 +237,7 @@ priv fn check_stored(t: Target, columns: [ParquetColumn], time_at: u64) -> Vec<b
         let c = columns[i]
         let name = std.text.from_utf8_lossy(c.name)
         let .Some(ty) = fixed.get_cloned(ingest.fold_name(name)) else { continue }
-        if ty is .Decimal128 { .. } { fail failure(400, "${Format.Parquet.what("")}: ${ingest.decimal_refusal(t.measurement, name, ty)}") }
+        if ty is .Decimal128 { .. } { continue }
         let stored = ingest.sql_name(ty)
         let q = gocompat.quote(c.name)
         if c.source is .Day | .Time { .. } {
@@ -396,7 +400,7 @@ priv fn check_values(mut job: ParquetJob, whole_days: [bool], stop: || -> bool) 
     let time = job.columns[job.time_at].source
     let which: Vec<u64> = []
     if !(time is .Refused) { which.push(job.time_at) }
-    for i in 0..job.columns.len() { if i != job.time_at && (!refused || job.columns[i].source is .Day || whole_days[i]) { which.push(i) } }
+    for i in 0..job.columns.len() { if i != job.time_at && (!refused || job.columns[i].source is .Day || whole_days[i] || job.columns[i].decimal is .Some(_)) && !(job.columns[i].source is .Refused) { which.push(i) } }
     let tally = Tally.new()
     if time is .Refused {
         if job.rows > 0 { fail failure(400, "failed to parse time column ${gocompat.quote(job.columns[job.time_at].name)}: ${job.place(0).0}: unsupported time column arrow type ${job.columns[job.time_at].ty}") }
@@ -411,10 +415,20 @@ priv fn check_values(mut job: ParquetJob, whole_days: [bool], stop: || -> bool) 
         loop {
             let chunk = match move (try s.next(|| stop())) { .Ok(.Some(c)) => move c, .Ok(.None) => break, .Err(e) => fail read_fault(CANNOT_READ, job.path, e) }
             tally.add(times(job, chunk.columns[0], rows)?)
+            for c in job.columns { if c.source is .Refused && c.decimal is .Some(d) { fail bad_decimal(c, d, "${job.place(rows).0}: ${no_decimal(c, d.spec)}") } }
             for k in 1..which.len() {
                 let i = which[k]
                 let c = job.columns[i]
                 let v = chunk.columns[k]
+                if c.decimal is .Some(d) {
+                    for r in 0..v.rows {
+                        if v.is_null(r) { continue }
+                        let .Err(why) = decimal_value(c, v, r, d.spec) else { continue }
+                        let (batch, row) = job.place(rows + r)
+                        fail bad_decimal(c, d, if why == no_decimal(c, d.spec) { "$batch: $why" } else { "$batch: row $row: $why" })
+                    }
+                    continue
+                }
                 if c.source is .Bytes | .Interval {
                     if c.bytes == .Undecided && !high[i] && has_bytes(v) { high[i] = true }
                     continue
@@ -440,6 +454,11 @@ priv fn check_values(mut job: ParquetJob, whole_days: [bool], stop: || -> bool) 
     let s = tally.end()
     for i in 0..job.columns.len() { s.columns.push(if i == job.time_at { std.bytes.of_str("time") } else { job.columns[i].name.clone() }) }
     s
+}
+
+priv fn bad_decimal(c: ParquetColumn, d: ingest.ImportDecimal, why: str) -> Failure {
+    let how = if d.configured { "configured as ${ingest.sql_name(d.spec.data_type())} (ingest.decimal_columns or ingest.default_decimal_columns)" } else { "stored as ${ingest.sql_name(d.spec.data_type())}" }
+    failure(400, "column ${gocompat.quote(c.name)} is $how and cannot hold the file's values: $why")
 }
 
 fn write_parquet(i: ingest.Import, job: ParquetJob, mut w: Writer)

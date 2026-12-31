@@ -42,6 +42,8 @@ struct ParquetColumn {
     geometry: bool = false
     /// DuckDB gives it as BLOB, not as VARCHAR.
     blob: bool = false
+    /// It is stored as these decimals.
+    decimal: Option<ingest.ImportDecimal> = .None
 }
 
 /// A row of DuckDB's `parquet_schema`.
@@ -225,8 +227,45 @@ fn chunk_times(c: ParquetColumn, v: duckdb.Vector, unit: Option<TimeUnit>, forma
     .Err(TimeFault { row: 0, what: .Type })
 }
 
+/// The decimal for the value of a row, or why there is none, in Go Arc's words. Decimals of the file must keep every digit;
+/// other values are rounded, as in a write.
+fn decimal_value(c: ParquetColumn, v: duckdb.Vector, i: u64, s: ingest.DecimalSpec) -> Result<Vec<u8>, str> {
+    let (p, d) = (s.precision, s.scale)
+    let r: Result<gocompat.Decimal, gocompat.DecimalError> = match (c.source, v.data) {
+        (.Decimal { scale }, .Ints(xs)) => return exact_decimal(gocompat.Decimal { hi: xs[i] >> 63, lo: xs[i].cast_unsigned() }, scale, s),
+        (.Decimal { scale }, .Wide(xs)) => return exact_decimal(gocompat.Decimal { hi: xs[2 * i + 1].cast_signed(), lo: xs[2 * i] }, scale, s),
+        (.Ints, .Ints(xs)) => try gocompat.Decimal.from_i64(xs[i], p, d),
+        (.BigUnsigned, .Ints(xs)) => try gocompat.Decimal.from_u64(xs[i].cast_unsigned(), p, d),
+        (.Floats, .Floats(xs)) => try gocompat.Decimal.from_f64(xs[i], p, d),
+        (.Text, .Text { offsets, bytes }) => try gocompat.Decimal.from_text(bytes.view_of()[offsets[i]..offsets[i + 1]], p, d),
+        _ => return .Err(no_decimal(c, s)),
+    }
+    match r { .Ok(x) => .Ok(s.value(x)), .Err(e) => .Err(e.text()) }
+}
+
+fn no_decimal(c: ParquetColumn, s: ingest.DecimalSpec) -> str { "a ${c.ty} column cannot be stored as ${ingest.sql_name(s.data_type())}" }
+
+priv fn exact_decimal(x: gocompat.Decimal, scale: i64, s: ingest.DecimalSpec) -> Result<Vec<u8>, str> {
+    let from = std.num.max(scale, 0).to_u8()
+    // A negative scale stands for zeros before the point.
+    let whole: Option<gocompat.Decimal> = if scale >= 0 { .Some(x) } else { x.rescale(0, (0 - scale).to_u8()) }
+    let shown = if whole is .Some(w) { w.to_text(from) } else { "${x.to_text(0)}e${0 - scale}" }
+    let .Some(w) = whole else { return .Err("$shown has more than ${s.precision} digits") }
+    if w.rescale(from, s.scale) is .Some(y) && y.fits(s.precision) { return .Ok(s.value(y)) }
+    .Err(if s.scale < from && w.rescale(from, s.scale) is .None { "$shown has more than ${s.scale} decimal places" } else { "$shown has more than ${s.precision} digits" })
+}
+
 /// The values that are stored for a chunk of the column. The first pass has checked them.
 fn chunk_values(c: ParquetColumn, v: duckdb.Vector) -> Option<ingest.Column> {
+    if c.decimal is .Some(d) {
+        let values: Vec<Vec<u8>> = Vec.with_capacity(v.rows)
+        for i in 0..v.rows {
+            if v.is_null(i) { values.push([]); continue }
+            let .Ok(b) = decimal_value(c, v, i, d.spec) else { return .None }
+            values.push(b.clone())
+        }
+        return .Some(d.spec.column(std.text.from_utf8_lossy(c.name), move values))
+    }
     let values: parquet.Column.Values = match (c.source, v.data) {
         (.Bool, .Ints(xs)) => .Boolean(xs.map(|x| x != 0)),
         (.Ints | .BigUnsigned, .Ints(xs)) => .Int64(xs.clone()),

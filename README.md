@@ -17,18 +17,19 @@ A feature counts as working only when the conformance tests get the same answers
 | Configuration, logging, metrics | Started: configuration, log, metrics that other units have yet to fill |
 | Authentication and tokens | In progress: tokens are checked and managed; no RBAC |
 | Enterprise license | In progress: a license file is loaded; no activation with `license.key`, and `max_cores` limits only the threads for queries |
-| Line protocol and MessagePack ingestion | In progress: line protocol and MessagePack writes; no reading of the memory limit of the process |
-| Queries: JSON, MessagePack, Arrow | In progress: `POST /api/v1/query`, `/api/v1/query/msgpack` and `/api/v1/query/arrow`; no pruning or response compression |
-| Local storage, then S3, Azure and GCS | In progress: local storage, and S3 with fixed keys for a single server, without compaction and deletes of rows there ([spec](docs/spec/storage.md)) |
+| Line protocol and MessagePack ingestion | In progress: line protocol and MessagePack writes, with decimal columns; no reading of the memory limit of the process |
+| Queries: JSON, MessagePack, Arrow | In progress: `POST /api/v1/query`, `/msgpack`, `/arrow` and `/estimate`, the measurement and schema routes; running queries can be listed and cancelled with a license; answers compressed with gzip or zstd; files outside the times of a query are left out; no schema rebuild |
+| Local storage, then S3, Azure and GCS | In progress: local storage, and S3 with fixed keys for a single server, without deletes of rows there ([spec](docs/spec/storage.md)) |
 | Write-ahead log | Works: writes, recovery, maintenance, free disk space, metrics |
-| Compaction | Works on local storage: hourly and daily files, both schedules, and the routes to start and follow a cycle; not on S3 yet |
+| Compaction | Works: hourly and daily files, both schedules, and the routes to start and follow a cycle; S3 works too |
 | Databases, delete, retention, continuous queries | In progress: databases, retention policies and continuous queries; an administrator can delete a database, delete rows, and run a retention policy or a continuous query; nothing runs by itself yet |
 | Imports | In progress: CSV, line protocol, TLE and Parquet files; no `types=native` and no `ingest.decimal_columns` for Parquet yet |
-| MQTT | In progress: the client, its connections to brokers, and the table of subscriptions ([spec](docs/spec/mqtt.md)); not in the server yet |
+| MQTT | In progress: connections to brokers, subscriptions and their routes, and messages to rows ([spec](docs/spec/mqtt.md)); not in the server yet |
 | Backup | In progress: backups while the server goes on, to a local directory; restoring them needs Go Arc for now |
-| Iceberg | In progress: the formats |
+| Iceberg | In progress: the table format, file entries and commits; not in the server yet |
 | Audit log (Enterprise) | Works over HTTP |
 | Cold storage tiering (Enterprise) | In progress: policies for each database, the list of files and scans; no files are moved yet |
+| Query governance (Enterprise) | In progress: limits per token and the routes for them; not in the server yet |
 | RBAC (Enterprise) | Started; not in the server yet |
 | Clustering, Flight SQL, edge sync | Not planned: this port is a single server with the HTTP API. Switching one of them on stops the start |
 

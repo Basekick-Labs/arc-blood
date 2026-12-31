@@ -1,10 +1,10 @@
 # Cold storage tiering
 
-**State: plan. Built are policies, `status`, `files`, `stats` and `scan` (section 6), and the lists of section 1 with `Cold` and `Elsewhere`. `migrate` and `reconcile` answer 404, no files are moved, and nothing makes a list yet. Until queries read cold files, a table with a `cold` or `removing` entry answers 503.** A licensed feature (`tiered_storage`): finished daily files move from the hot store (`storage.*`) to a cold object store, and queries read both.
+**State: plan. Built are policies, `status`, `files`, `stats` and `scan` (section 6), and the lists of section 1 with `Cold` and `Elsewhere`. `migrate` and `reconcile` answer 404, no files are moved, and nothing makes a list yet. Queries read cold files, but the server has no cold store yet, so a table with a `cold` entry answers 503.** A licensed feature (`tiered_storage`): finished daily files move from the hot store (`storage.*`) to a cold object store, and queries read both.
 
 **The rule:** at every moment, also after a crash or a power cut, each stored row counts exactly once. When the server cannot tell, the query answers 503. It never leaves rows out silently.
 
-Scope: one server, a local hot store, S3 as the cold one. When the hot store is an object store too, tiering stops the start with an error that names `tiered_storage.enabled` and `storage.backend`: a `write` there can take effect after a later one, and the lists of section 1 do not allow that. Azure and GCS need nothing here once `storage.Storage` has them.
+Scope: one server, a local hot store, S3 as the cold one. When the hot store is an object store too, tiering stops the start with an error that names `tiered_storage.enabled` and `storage.backend`: a `write` there can take effect after a later one, and the lists of section 1 do not allow that. The lists of a directory that somebody copied to an object store are not used either: queries of all stored tables answer 503, also with tiering off. Azure and GCS need nothing here once `storage.Storage` has them.
 
 ## 1. Who decides where a file is
 
@@ -48,12 +48,24 @@ With each entry: size, number of rows, time of the newest row, and since when.
 - **A list that cannot be read:** queries of this table answer 503, and nobody changes its files. Other tables work, and so do writes to this one. The server looks again every 5 seconds, so a repaired list needs no restart.
 - `tier_files` in `arc.db`, with Go Arc's columns, is a copy for the routes and for Go Arc. Nothing here decides by it. It may lag, but never names a file as cold that is not: a file that becomes cold is written to the list first and then to the copy, and one that leaves cold is taken out of the copy first. At the start it is made anew from the lists, after the comparison in section 5.
 
-**Queries do not read the lists.** `tiering.Cold` holds them in memory, as a map by table. It is filled before queries may read. `view("db/measurement/")` gives the files, a number that goes up with each change, and a reason to refuse. A query fixes its files as today, in a loop until nothing changed: both views, the hot list, both views again. A file in the view has key, object name, size, number of rows and the time of its newest row. `names()` gives all databases and measurements with cold files. The query adds the cold files before it decides that a table is empty.
+**Queries do not read the lists.** `tiering.Cold` holds them in memory, as a map by table. It is filled before queries may read. `view("db/measurement/")` gives the files, a number that goes up with each change, and a reason to refuse. It reaches everybody through `compaction.OpenJobs.view`: `elsewhere` has the cold files and the hot ones that never count, and `changes` counts both. A query fixes its files in a loop until nothing changed: the view, the hot list, the view again. A file in the view has key, object name, size, number of rows and the time of its newest row. `names()` gives the tables with cold files or with a list that cannot be used, or says that nobody can tell. The query adds the cold files before it decides that a table is empty.
 So one change of `Cold` is the switch, in one step.
+
+**Only queries read cold files yet.** With `elsewhere` the view also has `refuse`, and only a query passes over that. DELETE, backup and the scan do not look at `elsewhere`, so they refuse such a table and never take its hot files for all. That also holds for whoever asks about a whole database or everything. Retention deletes the old hot files and ends as `completed_with_errors` with the names of the tables whose cold files it does not reach. The deletion of a database that has cold files is a 409. Each of them gets its own step in section 8.
+
+What a query does with `.Cold`:
+
+- A table whose directory also holds another one (`spoke.db` above `spoke/db/m`) answers 503 when that one has files in cold storage or a list that cannot be used.
+- It chooses cold files by the times of the statement as hot ones, by the key that the file had.
+- Without a cold store in the server, a table with `cold` entries answers 503. One with only `removing` entries needs none.
+- A cold file that is missing makes the query start again with a new view, three starts in all. After that it is a 503. Any other failure of the store is a 503 at once, with the HTTP status if there was one. The answer names no file, bucket or host; the log has one line for each such query, with DuckDB's first line, which names them. Whoever may read the table can still see the places of its files in good answers, hot and cold, as DuckDB's column `filename` and in `EXPLAIN ANALYZE`, as in Go Arc. Keys of the store are in neither. It is never an answer without the rows.
+- A hot directory that is a link, or only has files with names that are not allowed, is an error as without cold files: the cold ones alone are not the table.
+- A cold file that is damaged is a 500, as a damaged hot file is.
+- SHOW DATABASES and SHOW TABLES list what is only in cold, for whoever may read it. While nobody can tell which tables that are, they answer 503. As in Go Arc, `file_count` and `total_size_mb` are those of the hot store.
 
 **The other units** learn of it through one service, which `pkg/compaction` declares and this unit provides, so that compaction does not depend on tiering:
 
-- `Elsewhere.keys(prefix)`: hot files that never count, and undecided ones. `OpenJobs.hidden(prefix)` adds them to its own. Compaction and retention ask that. DELETE and the deletion of a database ask `blocked`. Section 7 says what is still missing before files are moved. `OpenJobs.view` does not name them, since queries still read undecided files and ask `Cold`.
+- `Elsewhere.keys(prefix)`: hot files that never count, and undecided ones. `OpenJobs.hidden(prefix)` adds them to its own. Compaction and retention ask that. DELETE and the deletion of a database ask `blocked`. Section 7 says what is still missing before files are moved. `OpenJobs.view` does not count undecided files among them: queries still read those.
 - `Elsewhere.blocked(prefix)`: why nobody may change files under it now, be it a day, a table or a database. `OpenJobs.hidden(prefix)` fails with that reason, except for the empty prefix.
 - `Elsewhere.before_delete(files)`: called under the hold, right before hot files are deleted. It takes `copying` entries away, puts their objects into `drop`, and returns when that is on the disk. When it fails, also because the table is blocked, nothing is deleted. Compaction calls it at the end of a job and in recovery; `replace_file` leaves the old file to recovery. A move takes no file that an unfinished job names (`OpenJobs.may_name`).
 
@@ -137,7 +149,7 @@ A crash before 3: the object counts, and the hot copy is deleted later. After 3:
 | hot | moved | the hot file is back and counts. No list names the object |
 | hot | compacted, and the output moved | the old files count, the output does not |
 | `cold` | still there | counts |
-| `cold` | deleted, or moved back | the object is missing. A query whose object is gone starts again with new views, twice at most, since the file can have been taken out meanwhile. If it stays missing: 503 for this table, naming the files, until the operator gives them up with `POST /api/v1/tiering/reconcile` |
+| `cold` | deleted, or moved back | the object is missing. A query whose object is gone starts again with new views, twice at most, since the file can have been taken out meanwhile. If it stays missing: 503 for this table, until the operator gives the files up with `POST /api/v1/tiering/reconcile`, which also has to name them all: the log names the one that a query met first |
 
 An older or lost **`arc.db`** changes nothing about the files. Policies and `tier_stays` are then the old ones; the routes' copy is written anew.
 
@@ -235,7 +247,7 @@ Without a license at the start the routes do not exist, and when it ends later t
 |---|---|
 | storage | the S3 layer for `.Cold` with `OutcomeUnknown` and `settle`; for `owner.json` a write on the condition of a version |
 | compaction | `wait_for_queries`. The service `Elsewhere`, its uses and the refusal of a job by hand are there |
-| query | the cold view in `fixed_files`; S3 names in the file list; `httpfs` in the build, and before the lockdown a secret and an allowed directory for the prefix alone; no key, bucket or endpoint in an answer or a log line. Without partition pruning, each query of a moved table reads the footer of every cold file |
+| query | the cold view in `fixed_files` is there. Missing: `httpfs` in the build, and before the lockdown a secret and an allowed directory for the prefix alone; no key of the store in an answer or a log line, and no bucket or endpoint in an answer. Without partition pruning, each query of a moved table reads the footer of every cold file |
 | lifecycle | before files are moved: retention, a DELETE that removes whole files and the deletion of a database call `before_delete` right before they delete. Later section 3 in DELETE, retention, the deletion of a database and the lists of names |
 | ingest | the mark of a complete anchor; the types of columns also from cold files, when the hot store has none with an answer |
 | backup | a table that answers 503 stops a full backup, so that none lacks its rows. Before files are moved: it leaves out what `hidden` names. Later the end of section 5 |

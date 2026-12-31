@@ -1,0 +1,142 @@
+namespace arc_s3
+
+/// 2030-01-01T00:00:00Z is the time of these tests.
+priv const NOW_NS: i64 = 1_893_456_000_000_000_000
+
+priv layer At2030: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: NOW_NS } }
+}
+
+/// The keys and when they end in seconds from now, or the fault; then the requests.
+priv fn fetched(source: Source, next: Vec<Does>) -> (str, Vec<str>) needs { std.sys.Fs } {
+    let s = store(next)
+    defer std.sync.Shared.release_mutex(move s)
+    provide { Scripted(s), At2030 } {
+        let text = match move (try source.fetch()) {
+            .Ok(f) => "${f.keys.key_id}/${f.keys.secret}/${f.keys.token} ${match f.until { .Some(t) => "${(t - NOW_NS) / 1_000_000_000}", .None => "never" }}"
+            .Err(e) => "${if e.again { "AGAIN" } else { "NEVER" }} ${e.text}"
+        }
+        assert s.with_mutex { x => x.open } == 0
+        (text, s.with_mutex { x => x.seen.map({ r => shown(r) }) })
+    }
+}
+
+priv fn shown(r: http.ClientRequest) -> str {
+    let out = "${r.method} ${r.url}".replace("Method.", "").replace("http.", "")
+    for h in ["authorization", "x-aws-ec2-metadata-token", "x-aws-ec2-metadata-token-ttl-seconds", "content-type"] { if r.headers.get(h) is .Some(v) { out.push(" $h=$v") } }
+    match r.body { .Bytes { data } => "$out ${std.text.from_utf8_lossy(data)}", _ => out }
+}
+
+priv fn json(end: str) -> str { "{\"Code\":\"Success\",\"AccessKeyId\":\"A\",\"SecretAccessKey\":\"S\",\"Token\":\"T\",\"RoleArn\":\"r\",\"Nested\":{\"Token\":\"X\"}${if end.is_empty() { "" } else { ",\"Expiration\":\"$end\"" }}}" }
+
+priv fn sts(end: str) -> str { "<AssumeRoleWithWebIdentityResponse xmlns=\"x\"><AssumeRoleWithWebIdentityResult><AssumedRoleUser><Arn>a</Arn></AssumedRoleUser><Credentials><SessionToken>T+/=</SessionToken><SecretAccessKey>S</SecretAccessKey><Expiration>$end</Expiration><AccessKeyId>A</AccessKeyId></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>" }
+
+priv fn refused(status: u16, code: str) -> Does { Does.Says { status, headers: [], body: "<ErrorResponse><Error><Code>$code</Code><Message>WEB.CANARY</Message></Error></ErrorResponse>" } }
+
+test "a pod trades its token for keys" {
+    provide { std.sys.MemFs() } {
+        let source = Source.WebIdentity { url: "https://sts.local/", role: "arn:aws:iam::1:role/r", session: "arc", token_file: "/token" }
+        assert fetched(source, []) == ("AGAIN there is no file /token with the token", [])
+        std.sys.write_text("/token", " \n")?
+        assert fetched(source, []).0 == "AGAIN the file /token with the token is empty"
+        std.sys.write_text("/token", "WEB.CANARY&x=1\n")?
+        let (got, asked) = fetched(source, [ok(sts("2030-01-01T01:00:00Z"))])
+        assert got == "A/S/T+/= 3600"
+        assert asked == ["Post https://sts.local/ content-type=application/x-www-form-urlencoded Action=AssumeRoleWithWebIdentity&RoleArn=arn%3Aaws%3Aiam%3A%3A1%3Arole%2Fr&RoleSessionName=arc&Version=2011-06-15&WebIdentityToken=WEB.CANARY%26x%3D1"]
+        // The new token of the platform.
+        std.sys.write_text("/token", "NEXT")?
+        assert fetched(source, [ok(sts("2030-01-01T01:00:00Z"))]).1[0].ends_with("WebIdentityToken=NEXT")
+        let who = "the AWS service for roles (STS)"
+        for (does, want) in [
+            (refused(403, "AccessDenied"), "NEVER $who answered with status 403 AccessDenied"),
+            (refused(400, "ExpiredTokenException"), "AGAIN $who answered with status 400 ExpiredTokenException"),
+            (refused(400, "IDPCommunicationError"), "AGAIN $who answered with status 400 IDPCommunicationError"),
+            (refused(400, "Throttling"), "AGAIN $who answered with status 400 Throttling"),
+            (refused(400, "InvalidIdentityToken"), "AGAIN $who answered with status 400 InvalidIdentityToken"),
+            (refused(400, "MalformedPolicyDocument"), "NEVER $who answered with status 400 MalformedPolicyDocument"),
+            (refused(408, ""), "AGAIN $who answered with status 408"),
+            (refused(429, ""), "AGAIN $who answered with status 429"),
+            (Does.Breaks { kind: .Insecure }, "NEVER $who gave no answer: its address is not allowed"),
+            (Does.Breaks { kind: .InvalidUrl { detail: "WEB.CANARY" } }, "NEVER $who gave no answer: its address is not valid"),
+            (refused(503, "x WEB.CANARY"), "AGAIN $who answered with status 503"),
+            // It could send the token anywhere.
+            (Does.Says { status: 307, headers: [("location", "http://x.example/")], body: "" }, "NEVER $who answered with status 307"),
+            (Does.Breaks { kind: .Timeout { phase: .Header } }, "AGAIN $who gave no answer: it took too long"),
+            (Does.Breaks { kind: .Tls { kind: .UnknownCa, detail: "WEB.CANARY" } }, "AGAIN $who gave no answer: no secure connection (TLS 1.3 is needed, and a certificate that this system trusts)"),
+            (Does.Stops { body: "<x>" }, "AGAIN $who gave no answer: the connection broke"),
+            (ok("{}"), "AGAIN $who gave no keys"),
+            (ok(sts("soon")), "AGAIN $who did not say when the keys end"),
+            (ok(sts("2030-01-01T00:00:00Z")), "AGAIN WebIdentity gave keys that have ended already"),
+            (ok(sts("2029-12-31T23:59:59Z")), "AGAIN WebIdentity gave keys that have ended already"),
+            (ok(sts("2030-01-01T01:00:00Z").replace("T+/=", "T\r\nx")), "NEVER $who gave keys with a character that is not allowed"),
+        ] { let (got, seen) = fetched(source, [does.clone()]); assert got == want && seen.len() == 1 }
+    }
+}
+
+test "a container asks the service beside it" {
+    provide { std.sys.MemFs() } {
+        let url = "http://169.254.170.2/v2/x"
+        let plain = Source.Container { url: url.clone(), secret: "", secret_file: "" }
+        assert fetched(plain, [ok(json("2030-01-01T06:00:00Z"))]) == ("A/S/T 21600", ["Get $url"])
+        assert fetched(plain, [ok(json(""))]).0 == "A/S/T never"
+        assert fetched(Source.Container { url: url.clone(), secret: "tok", secret_file: "" }, [ok(json(""))]).1 == ["Get $url authorization=tok"]
+        // The file counts, and is read each time.
+        for t in ["one", "two"] {
+            std.sys.write_text("/auth", "$t\n")?
+            assert fetched(Source.Container { url: url.clone(), secret: "tok", secret_file: "/auth" }, [ok(json(""))]).1 == ["Get $url authorization=$t"]
+        }
+        std.sys.write_text("/auth", "a\nb: c")?
+        assert fetched(Source.Container { url: url.clone(), secret: "", secret_file: "/auth" }, []) == ("NEVER the token in /auth has a character that is not allowed", [])
+        let who = "the credential service of the container"
+        for (body, want) in [("[]", "AGAIN $who gave no keys"), ("{", "AGAIN $who gave an answer that makes no sense"), (json("").replace("\"S\"", "7"), "AGAIN $who gave no keys"), (json("").replace("Success", "Failed"), "AGAIN $who has no keys for the role")] { assert fetched(plain, [ok(body)]).0 == want }
+    }
+}
+
+test "a machine asks its metadata service, version 2" {
+    provide { std.sys.MemFs() } {
+        let source = Source.Machine { url: "http://169.254.169.254" }
+        let list = "http://169.254.169.254/latest/meta-data/iam/security-credentials/"
+        let (got, asked) = fetched(source, [ok("PROOF\n"), ok("my role/x\nother"), ok(json("2030-01-01T06:00:00Z"))])
+        // Asked again after an hour at the latest.
+        assert got == "A/S/T 3600"
+        assert asked == ["Put http://169.254.169.254/latest/api/token x-aws-ec2-metadata-token-ttl-seconds=300", "Get $list x-aws-ec2-metadata-token=PROOF", "Get ${list}my%20role%2Fx x-aws-ec2-metadata-token=PROOF"]
+        assert fetched(source, [ok("P"), ok("r"), ok(json("2030-01-01T00:20:00Z"))]).0 == "A/S/T 1200"
+        let who = "the metadata service of the machine"
+        // No way back to version 1.
+        assert fetched(source, [says(403, "")]) == ("NEVER $who, asked for a token of version 2, answered with status 403", [asked[0].clone()])
+        assert fetched(source, [ok("P"), says(404, "")]).0 == "AGAIN $who, asked for the role, answered with status 404"
+        assert fetched(source, [ok("P"), ok("\n")]).0 == "AGAIN the machine has no role"
+        assert fetched(source, [ok("P"), ok("r"), ok(json(""))]).0 == "AGAIN $who did not say when the keys end"
+        assert fetched(source, [Does.Breaks { kind: .Connect { detail: "refused" } }]).0 == "AGAIN $who, asked for a token of version 2, gave no answer: no connection"
+    }
+}
+
+priv fn with_token_at(path: str) -> Source { Source.WebIdentity { url: "https://sts.local/", role: "r", session: "arc", token_file: path.clone() } }
+
+test "a token behind a link is read, and a large file is not" {
+    provide { std.sys.MemFs() } {
+        // As Kubernetes mounts it.
+        std.sys.Fs.make_dir_all("/v/..1")?
+        std.sys.write_text("/v/..1/token", "NEXT")?
+        std.sys.Fs.symlink("..1", "/v/..data")?
+        std.sys.Fs.symlink("..data/token", "/v/token")?
+        assert fetched(with_token_at("/v/token"), [ok(sts("2030-01-01T01:00:00Z"))]).1[0].ends_with("WebIdentityToken=NEXT")
+        std.sys.write_text("/v/big", "x".repeat(MAX_KEYS_ANSWER + 1))?
+        for path in ["/v/big", "/v"] { assert fetched(with_token_at(path), []) == ("NEVER $path is not a file, or is too large", []) }
+    }
+}
+
+test "a request for keys has short limits" {
+    let s = store([ok(json(""))])
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.MemFs(), Scripted(s), At2030 } { let _ = Source.Container { url: "http://localhost/", secret: "", secret_file: "" }.fetch()? }
+    let r = s.with_mutex { x => x.seen[0].clone() }
+    assert r.timeout == NEAR && r.max_response_bytes == MAX_KEYS_ANSWER
+}
+
+test "fixed keys of a profile never end" {
+    provide { std.sys.MemFs() } { assert fetched(Source.Profile { keys: who() }, []) == ("$KEY/$SECRET/$TOKEN never", []) }
+}

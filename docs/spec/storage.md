@@ -126,6 +126,34 @@ Common rules:
 
 The requests for this are in `pkg/arc_s3` (`begin`, `push`, `complete`, `settle`), with the mark in `x-amz-meta-arc-upload`; `S3Storage` turns their `unsure` into `OutcomeUnknown`. On SeaweedFS, 60 last requests ran against an abort: whenever the abort succeeded and the object was missing, it stayed missing, and in 8 cases the abort succeeded although the object had been stored, which the look showed **[run]**. This needs a store where an abort and a last request exclude each other: SeaweedFS from 4.52 on. MinIO was not tried. AWS was not tried. Go sends one PUT up to 100 MiB. **[diff]**
 
+**Keys that are not in the settings** (`choose_source` and `Source.fetch` in `pkg/arc_s3`; the server does not use them yet). The first of these that is set up is taken, in the order of the AWS library after the keys in the environment, and nothing else is tried when it fails:
+
+| Source | Set up by | Request |
+|---|---|---|
+| Web identity (EKS) | `AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`, optional `AWS_ROLE_SESSION_NAME` | `AssumeRoleWithWebIdentity` to the STS of the store's region, or to `AWS_ENDPOINT_URL_STS` or `AWS_ENDPOINT_URL`. The file is read each time, also behind a link, as Kubernetes mounts it |
+| Profile | `~/.aws/credentials` and `~/.aws/config`, or `AWS_SHARED_CREDENTIALS_FILE` and `AWS_CONFIG_FILE`; `AWS_PROFILE` | none |
+| Container (ECS, EKS Pod Identity) | `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` or `_FULL_URI`, with `AWS_CONTAINER_AUTHORIZATION_TOKEN` or `_TOKEN_FILE` | GET to that address |
+| Machine (EC2) | nothing; off with `AWS_EC2_METADATA_DISABLED=true` | metadata service, version 2 |
+
+- **Version 2 of the metadata service only.** Go falls back to version 1, which gives the keys to anybody who can make the machine send a request. **[diff]**
+- **A profile gives fixed keys only.** One with a role, SSO or `credential_process` is an error that names the setting. **[diff]**
+- **Where secrets go**: over https anywhere, over http only to `localhost`, 127.0.0.0/8, `::1` and the fixed addresses of ECS, EKS and the metadata service. Go also takes a name that resolves to this machine. **[diff]** No request follows a redirect. An answer has at most 64 KiB and 10 s.
+- **Error texts** name the source, the status and the code of the error, never a message, a key or a token. When no source is set up, the text says for each why not.
+- **Files of a profile** are read as the AWS library reads them. A file that cannot be opened counts as none. The key, the secret and the token always come from the same file; Go can add the token of `config` to the keys of `credentials` **[diff]**. A profile named by `AWS_PROFILE` has to exist, but is not looked for when web identity is set up; Go then refuses the start **[diff]**. Without `HOME` only the files named by a variable are read; Go looks up the home of the user **[diff]**.
+- Keys of a machine count for an hour at most, as in the AWS library.
+- This was tested with made-up answers. AWS was not tried.
+
+**A write with a condition** is for a small object that several may change, such as a note of who owns a table. `read_version` gives the content and its version, and `write_if` stores new content only while the object still has that version, or while there is none.
+
+- On S3 the version is the `ETag`, and the conditions are `If-Match` and `If-None-Match: *`. 412, and 404 to `If-Match`, mean that somebody else was faster, unless the object has exactly the bytes that were sent: a proxy can send a request twice and give the answer to the second. So the object is read then, too. 409 `ConditionalRequestConflict` is tried again.
+- When an answer was lost, the object is read. If it has exactly the bytes that were sent, they are stored. Otherwise it is `OutcomeUnknown`: a late request can still take effect while the version it names is there.
+- Each content must have random bytes in it, new ones for each call. An `ETag` can come from the content alone: an object that gets back an older content has its old version again, and a late request would hit it. And two writers with equal bytes, such as the same next count, would both be told that theirs is stored.
+- Such an object must never be deleted: an older request to create it can still arrive and would succeed. A content that says "nobody" takes the place of a deletion.
+- A store that does not know these conditions refuses them with 501 (`Unsupported`), or ignores them and always writes. `keeps_conditions` tries it out with five writes, one after another, to an object of its own. It cannot find a store that looks first and writes later.
+- A local store answers `Unsupported`.
+
+On SeaweedFS, three tasks added five times each to one counter while others were faster six times, and none was lost; when two, three or eight wrote at once, exactly one succeeded in each of 12 rounds with `If-Match` and 15 with `If-None-Match` **[run]**. The refused ones waited up to 2 s. AWS was not tried.
+
 **The layer** (`S3Storage` in `pkg/arc_s3`) answers for the stores it was given and passes calls for all others on. The server uses it for the hot store, see section 9a.
 
 - The keys are asked for at the start of every operation and for each part and block (`Keys`), so they can change while the server runs. The tries of one request use the same.
@@ -193,7 +221,7 @@ GCS also refuses negative offsets.
 
 ## 8. Health, metrics and the unused circuit breaker
 
-`/health` has, in `storage.<tier>`: `last_write` (`ok` or `failed`), `consecutive_write_failures`, `last_write_ok_at`, `last_write_failed_at` (`internal/api/server.go:535`). They are absent until a write is recorded. A cancelled write, or one whose source body failed, is not counted. In the port `WriteOutcomes` keeps them. The tier also has `backend`, `credentials` and `state`; these are `local`, `none` and `ok` for the local store. The write of the startup check counts, writes of compaction jobs do not: they run in a process of their own. Failed writes never change `status` or an answer of `/ready`.
+`/health` has, in `storage.<tier>`: `last_write` (`ok` or `failed`), `consecutive_write_failures`, `last_write_ok_at`, `last_write_failed_at` (`internal/api/server.go:535`). They are absent until a write is recorded. A cancelled write, or one whose source body failed, is not counted. In the port `WriteOutcomes` keeps them. The tier also has `backend`, `credentials` and `state`; these are `local`, `none` and `ok` for the local store. The write of the startup check counts, writes of compaction jobs do not on a local disk, where they run in a process of their own. On S3 the server uploads for them, so they count. Failed writes never change `status` or an answer of `/ready`.
 
 Metrics: `arc_storage_writes_total`, `arc_storage_write_bytes_total`, `arc_storage_reads_total`, `arc_storage_read_bytes_total`, `arc_storage_errors_total`, `arc_storage_write_consecutive_failures{tier}`. In the port the layer `Storage.Watched` counts for every store below it, so that no backend counts by itself.
 
@@ -220,10 +248,11 @@ Metrics: `arc_storage_writes_total`, `arc_storage_write_bytes_total`, `arc_stora
 
 ## 9a. The server with its data on S3
 
-`storage.backend = "s3"` (or `"minio"`). The write-ahead log, the SQLite database and the locks of compaction stay on the local disk.
+`storage.backend = "s3"` (or `"minio"`). The write-ahead log, the SQLite database, and the locks and copies of compaction stay on the local disk.
 
 - **One server for each bucket and prefix.** Two servers that use the same one are not supported: nothing keeps them apart, and each would delete, replay or finish what the other is working on.
-- **Not on S3 yet**: compaction, deleting rows, and backups. With `backup.enabled` the start warns, `backup.local_path` is not touched, and the routes of backups are not there. With `compaction.enabled` the start warns, there are no jobs, and the routes of compaction are not there. A delete with `dry_run` works; a real one is refused with 501. The server leaves out of queries what an unfinished job of Go Arc would have them count twice, and changes nothing. Retention does not delete from a day that such a job is about.
+- **Compaction** works as on a local disk; what differs is in section 5.2 of `compaction.md`. Each job copies its files to `compaction.temp_directory`, which needs room for the old files and the new one, for as many jobs as `compaction.max_concurrent`. A job looks for that room before it begins, but not at what the others still need; one that finds too little fails and is tried in a later cycle. Jobs that an earlier server left unfinished, Go Arc too, are ended after the start.
+- **Not on S3 yet**: deleting rows, and backups. With `backup.enabled` the start warns, `backup.local_path` is not touched, and the routes of backups are not there. A delete with `dry_run` works; a real one is refused with 501.
 - **At the start** the server writes and reads a small object (`storage.startup_write_check`), and begins an upload and ends it, always. It does not start when one of these fails, when the certificate is not trusted, or when the bucket cannot be reached: later it would acknowledge rows that it cannot store. When the object of the check cannot be deleted, it only warns. Go does not try uploads **[diff]**.
 - **Rights** that the keys need: `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket`, `s3:ListBucketMultipartUploads` and `s3:AbortMultipartUpload`. Only SeaweedFS was tried, from 4.52 on; AWS and MinIO were not.
 - **Keys** come from `s3_access_key` and `s3_secret_key`, else from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. They are never mixed: one key without the other stops the start, and a token from the environment is not used with keys from the settings. Without keys the server does not start, because roles of machines and pods and AWS profiles are not supported yet **[diff]**. Keys from the environment that expire are not renewed: from then on flushes and queries fail with the store's answer, and rows stay in the log until a start with new keys.
@@ -250,7 +279,7 @@ Metrics: `arc_storage_writes_total`, `arc_storage_write_bytes_total`, `arc_stora
 | A request body must be in memory | one PUT cannot stream | hold up to 16 MiB for each part of a multipart upload |
 | TLS 1.3 only | a store or proxy that offers only TLS 1.2 cannot be used over HTTPS | recorded difference; Go Arc accepts 1.2 |
 | `tls.Unaudited` is marked not for production | the app must choose another TLS layer | `tls.awslc`, provided by `app`. It links and works in one binary with the static DuckDB, accepts a private CA and refuses an unknown one, on macOS arm64 and Linux arm64 **[run]**. x86-64 was not run. |
-| No credential chain (profiles, SSO, IMDS, web identity) | only explicit keys and `AWS_*` variables at first | IMDS and web identity in a later slice |
+| No credential chain | only explicit keys and `AWS_*` variables in the server | web identity, fixed keys of a profile, containers and IMDSv2 are in `pkg/arc_s3` (section 4); the server uses them in the next slice. No SSO |
 | No RS256 (RSA PKCS#1 v1.5) signing, in `crypto.awslc` either | a GCS service-account key file cannot sign its token request | GCS starts with metadata-server credentials. A configured key file stops the server at startup with a clear message |
 
 The `http` client defaults to an 8 MiB response limit and 60 s in total; both must be set for each request. It refuses private addresses and plain HTTP unless `allow_private_ips` and `allow_http` are set, which self-hosted S3 endpoints need.
@@ -270,7 +299,7 @@ SeaweedFS traps for tests **[run]**: with the default volume count it answers 50
 2. The service and the local layer: write, streamed write, read, size, exists, listings, delete, batch delete, name spelling, directory cache and races. **Slices 1 and 2 are done.**
 3. Startup write check, write health, metrics. **Done**, also in the server. Go Arc checks the destination of its backups too when it starts, which adds a write and a read to the metrics; here that comes with the backup unit.
 4. Local: if absent, resume and the other staging calls, move. (`adopt`, `remove_dir`, `sync`, `list_staged`, `delete_staged` and `list_unusable` are done.)
-5. S3, in small steps: signing and addresses (`pkg/arc_s3`, **done**); client, errors, retries, single put, reads, listings, deletes and multipart (**done**); the layer in `pkg/arc_s3`; private CA; DuckDB; the server (**done**). Open: roles of machines and pods, compaction on S3.
+5. S3, in small steps: signing and addresses (`pkg/arc_s3`, **done**); client, errors, retries, single put, reads, listings, deletes and multipart (**done**); the layer in `pkg/arc_s3`; private CA; DuckDB; the server (**done**). Open: roles of machines and pods, row deletes on S3.
 6. S3: server-side copy, if absent.
 7. Azure: shared key and SAS first, then connection string, then managed identity.
 8. GCS: metadata-server credentials. A key file fails at startup (section 10).
