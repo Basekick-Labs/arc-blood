@@ -1,0 +1,131 @@
+namespace arc
+
+/// After `n` more, writes to d/out fail.
+layer FullDisk(n: std.sync.Shared<std.sync.Atomic<u64>>): storage.Storage needs { storage.Storage } {
+    fn write(on: storage.StoreId, key: str, body: [u8]) fails { storage.Error } {
+        if key.starts_with("d/out/") {
+            if n.with({ b => b.load(.SeqCst) }) == 0 { fail storage.Error { kind: .NoSpace, text: "disk full" } }
+            let _ = n.with({ b => b.fetch_sub(1, .SeqCst) })
+        }
+        storage.Storage.write(on, key, body)?
+    }
+    ..
+}
+
+/// The `n`-th time that the log of SQLite is opened fails.
+layer BadLog(n: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.ends_with("-wal") && n.with({ b => b.fetch_sub(1, .SeqCst) }) == 1 { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+/// The rows of `d.src` for two hours, and the query `q` that copies them into `target`.
+fn make_source(db: duckdb.Db, root: str) needs { duckdb.Native, std.sys.Poll, std.sys.Fs } fails { duckdb.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/d/src/2026/01/01/00")?
+    copy_rows(db, "SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00' + INTERVAL (i) MINUTE AS time, i::BIGINT AS v FROM range(120) t(i)", "$root/d/src/2026/01/01/00/a.parquet")?
+}
+
+fn make_definition(target: str) needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { lifecycle.TablesError, sql.Error } {
+    lifecycle.migrate(lifecycle.Settings { retention: false, continuous_queries: true, max_sql_length: 1000 })?
+    sql.exec("INSERT INTO continuous_queries (name, database, source_measurement, destination_measurement, query, interval, is_active, last_processed_time) VALUES ('q', 'd', 'src', ?, 'SELECT time, v FROM d.src WHERE time >= {start_time} AND time < {end_time}', '1h', 1, ?)", [.Text(target.clone()), .Text(WINDOW_START)])?
+    ()
+}
+
+fn files_under(prefix: str) -> u64 needs { storage.Storage } { (storage.Storage.list_keys(.Hot, prefix) ?? []).len() }
+
+/// What queries see, what lies there, what is staged, the watermark, and the number of noted runs.
+fn seen() -> str needs { sql.Db, storage.Storage, compaction.OpenJobs } {
+    "${files_shown()} of ${files_under("d/out/")}, ${files_under("_continuous_queries/")} staged, ${mark_of().replace(WINDOW_START, "start").replace(WINDOW_END, "end")}"
+}
+
+test "a run that was cut off is published only by the SQLite file that knows it" {
+    provide { std.sys.Host, duckdb.Native, std.tasks.PoolTasks, std.Log.Null, storage.NameTime.Live, ingest.FlushEvents.Ignore, arc_metrics.Metrics.Live } {
+        let tmp = std.test.TempDir.with_prefix("arc-cq-")?
+        defer tmp.close() ?? ()
+        let db = query.open_database(query.Settings { max_connections: 2, memory_limit: "1GB", thread_count: 2, temp_directory: "${tmp.path()}/spill", directories: [tmp.path().clone()] })?
+        defer duckdb.close(db)
+        let room = std.sync.Shared.new_atomic<u64>(0)
+        defer room.release_atomic()
+        for (name, first, second) in [
+            // Nothing is known of the run until its own file is back.
+            ("another file at its path", "0 of 1, 3 staged, ?", "2 of 2, 0 staged, end 0"),
+            ("another spelling, and no room yet", "0 of 1, 3 staged, end 1", "2 of 2, 0 staged, end 0"),
+            ("the file was moved", "2 of 2, 0 staged, end 0", "2 of 2, 0 staged, end 0"),
+            // Its window comes again.
+            ("an older copy of it", "0 of 0, 0 staged, start 0", "0 of 0, 0 staged, start 0"),
+            ("unknown owner", "0 of 1, 3 staged, end 1", "2 of 2, 0 staged, end 0"),
+        ] {
+            let root = "${tmp.path()}/${name.len()}"
+            let (file, moved) = ("$root.db", "$root-moved.db")
+            make_source(db, root)?
+            provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), query.Anchors.Stored(false), compaction.OpenJobs.None, compaction.Readers.None, lifecycle.Aggregations.DuckDb(db) } {
+                provide { sql.sqlite.Open(file, readers: 1, busy_ms: 1000) } { make_definition("out")? }
+                std.sys.Fs.write("$root-old.db", std.sys.Fs.read(file)?)?
+                room.with({ b => b.store(1, .SeqCst) })
+                let written_as = if name.starts_with("another spelling") { "${tmp.path()}/./${name.len()}.db" } else { file.clone() }
+                provide { sql.sqlite.Open(file, readers: 1, busy_ms: 1000), FullDisk(room), ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}), compaction.OpenJobs.Live, compaction.FileLocks.Live(""), lifecycle.RunSlots.Live, lifecycle.RowSink.InStorage(written_as) } {
+                    assert run_window().contains("disk full") && seen() == "0 of 1, 3 staged, end 1"
+                }
+                room.with({ b => b.store(if name.contains("no room") { 0 } else { 100 }, .SeqCst) })
+                let now = file.clone()
+                if name.starts_with("another file") {
+                    std.sys.Fs.rename(file, moved)?
+                    provide { sql.sqlite.Open(file, readers: 1, busy_ms: 1000) } { lifecycle.migrate(lifecycle.Settings { retention: false, continuous_queries: true, max_sql_length: 1000 })? }
+                }
+                if name == "the file was moved" { std.sys.Fs.rename(file, moved)?; now = moved.clone() }
+                if name.starts_with("an older") { std.sys.Fs.write(file, std.sys.Fs.read("$root-old.db")?)? }
+                if name.starts_with("unknown") { for k in storage.Storage.list_keys(.Hot, "_continuous_queries/")? { if k.ends_with("/_owner") { storage.Storage.write(.Hot, k, std.bytes.of_str("nothing"))? } } }
+                let twice: Vec<str> = []
+                for i in 0..2 {
+                    if i == 1 {
+                        room.with({ b => b.store(100, .SeqCst) })
+                        if name.starts_with("another file") { std.sys.Fs.rename(moved, file)? }
+                    }
+                    let using = now.clone()
+                    provide { FullDisk(room), ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}), compaction.OpenJobs.Live } {
+                        // Turned off at first, so that no setting names the file.
+                        assert lifecycle.finish_left_runs(if name.starts_with("unknown") && i == 0 { .None } else { .Some(using.clone()) }) == ""
+                        provide { sql.sqlite.Open(using, readers: 1, busy_ms: 1000) } { twice.push(seen()) }
+                    }
+                }
+                assert "$name: ${twice[0]}" == "$name: $first"
+                assert "$name: ${twice[1]}" == "$name: $second"
+            }
+        }
+    }
+}
+
+test "rows show although the note of their run cannot be removed from the disk, and any table can be a destination" {
+    provide { std.sys.Host, duckdb.Native, std.tasks.PoolTasks, std.Log.Null, storage.NameTime.Live, ingest.FlushEvents.Ignore, arc_metrics.Metrics.Live } {
+        let tmp = std.test.TempDir.with_prefix("arc-cq-")?
+        defer tmp.close() ?? ()
+        let db = query.open_database(query.Settings { max_connections: 2, memory_limit: "1GB", thread_count: 2, temp_directory: "${tmp.path()}/spill", directories: [tmp.path().clone()] })?
+        defer duckdb.close(db)
+        let opened = std.sync.Shared.new_atomic<u64>(0)
+        defer opened.release_atomic()
+        for target in ["out", "owner", "published"] {
+            let root = "${tmp.path()}/$target"
+            let file = "$root.db"
+            make_source(db, root)?
+            provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), query.Anchors.Stored(false), compaction.OpenJobs.None, compaction.Readers.None, lifecycle.Aggregations.DuckDb(db) } {
+                provide { sql.sqlite.Open(file, readers: 1, busy_ms: 1000) } {
+                    make_definition(target)?
+                    opened.with({ b => b.store(if target == "out" { 2 } else { 0 }, .SeqCst) })
+                    provide { BadLog(opened), ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}), compaction.OpenJobs.Live, compaction.FileLocks.Live(""), lifecycle.RunSlots.Live, lifecycle.RowSink.InStorage(file) } {
+                        assert run_window() == "ok 120" && run_window() == "start_time must be before end_time"
+                        if target == "out" { assert seen() == "2 of 2, 4 staged, end 0" } else { assert storage.Storage.list_keys(.Hot, "d/$target/")?.len() == 2 && storage.Storage.list_keys(.Hot, "_continuous_queries/")?.is_empty() }
+                    }
+                    if target != "out" { continue }
+                    // The power is lost and the note is back, and a compaction has merged one of the files. It must not come twice.
+                    sql.exec("INSERT INTO continuous_query_outputs (execution_id, query_id, database, measurement, files, start_time, end_time) SELECT execution_id, query_id, 'd', 'out', 2, start_time, end_time FROM continuous_query_executions", [])?
+                    storage.Storage.delete(.Hot, storage.Storage.list_keys(.Hot, "d/out/")?[0])?
+                    provide { ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}), compaction.OpenJobs.Live } {
+                        assert lifecycle.finish_left_runs(.Some(file.clone())) == "" && seen() == "1 of 1, 0 staged, end 0"
+                    }
+                }
+            }
+        }
+    }
+}
