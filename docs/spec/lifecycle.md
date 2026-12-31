@@ -195,9 +195,7 @@ A file too wide for the shared memory limit goes to a private one-thread DuckDB 
 
 **Differences** of the port (`pkg/lifecycle/delete_request.blood`, `delete_scan.blood`):
 
-- Only the dry run exists. A delete with `confirm` passes the same checks and is then a 501. Nothing is deleted.
 - A delete concerns exactly the rows that a query with the same condition returns. So the port plans the condition as a query of the measurement (`query.over_files`) and runs one statement over the whole table: with the schema anchor, each column with the type it has in the table, NULL where a file lacks it, the measurement's name as a qualifier, and a bare time word (`current_date` and so on) as a column if the table has one.
-  - One exception: files that an earlier delete replaced are left out here, and queries still read them until they are gone.
   - A clause that fits single files but not the table is a 400. One that fits neither matches nothing, as in 4.2.
   - A measurement whose name no query can use, such as `café` or `a..b`, is a 400. A clause that a query could not have (one with `read_parquet` in it, also in a text), or that reads another measurement, a file or a setting, is a 400. Functions such as `range(3)` and lists of values are fine.
   - A table with a real column named `filename` or `file_row_number` is a 400: DuckDB uses these names to say where a row is. So is a clause with `file_index`, unless the table has such a column: the number of a file is another one in each statement.
@@ -210,9 +208,31 @@ A file too wide for the shared memory limit goes to a private one-thread DuckDB 
 - A directory whose name is not UTF-8 stops the delete.
 - A running count ends at once when the client leaves, but at a stop of the server only when the time for running requests is over.
 - Letters outside of ASCII next to a keyword: Go refuses `xſet = 1`, because its patterns read `ſ` as `s`, and the port refuses `set` followed by the Kelvin sign. DuckDB reads each as one ordinary name.
-- Replaced files are left out of the count, but not removed at the start.
+- Files that a journal record names count like the others, because queries read them. The port writes no records.
 - The count leaves out the files that a query leaves out: those of a compaction that is not over, and those about to be removed. When a query of the measurement would be refused because nobody can tell which files count, a dry run is a 503 with the same reason.
 - A clause with a NUL byte is refused: DuckDB would read only the part before it. A clause with `?` or `$1` is a 500 with another text than Go's.
+
+### 4.6 Deleting in the port (`pkg/lifecycle/delete_run.blood`, `rewrites.blood`)
+
+The rows removed are exactly those that a query with the same condition returns, and the dry run counts the same ones.
+
+1. End the jobs of an earlier compaction or delete of the measurement, waiting up to 30 s for queries that still read their files. Then lock its files. When a job is left or the lock is taken: 503 with `Retry-After`.
+2. Store the rows of the database that are in the buffer. **A delete covers every row whose write was answered before the delete arrived.** A row written meanwhile may stay. When they cannot be stored within 30 s, or a crash could still bring them back from the write-ahead log: 503, and nothing is deleted.
+3. Count over all files, and check the limits. Then find the rows once more, in one statement, on a DuckDB instance of its own with half of the memory. The limit counts these rows too. Until here no file has changed.
+4. Delete the files in which every row matches, all at once for queries. That waits up to 1 s for queries that read them. When one still does, these files are replaced like the others.
+5. For each other file with such rows: write the others to `compaction.temp_directory`, in their order and with the column types of that file, and let compaction put the new file in the place of the old one (`docs/spec/compaction.md`). Its name is `<name without _rewrite_N>_rewrite_<N>.parquet`, where N is the time in ns, and always higher than the last one.
+6. Remove the old files, now if no query reads them, or else in the background. Queries leave them out from the moment the new file counts.
+
+- **A kill at any moment** leaves each file as it was or done. No row counts twice, and deleted rows do not come back. The rest of the files stay as they were, so the same delete finishes it. The log names each file that is done. `pkg/delete_crash` tests this at every disk call, and at many moments of a server that takes writes with the write-ahead log on.
+- A file in which every row matches, but which a query was reading, is replaced by one without rows. Queries leave out both, and both are removed when no query reads the old one any more.
+- When the disk does not confirm that whole files are gone, the answer is a 207 that says so: after a power loss their rows could be back.
+- One delete at a time finds and writes rows, because each has memory of its own. Another one waits up to 30 s, and is then a 503. The same goes for two deletes of one measurement.
+- What a killed delete leaves in `compaction.temp_directory` holds rows. The next start removes it.
+- With `delete.enabled` the server does not start when `compaction.temp_directory` has one of `* ? [ \` in it: DuckDB would read them as a pattern.
+- A file whose row groups do not fit into the memory of that instance can take very long. After 30 minutes the file counts as failed, and is unchanged.
+- When some files fail, the answer is a 207 with `failed_files`, as in Go. `files_processed` names the files that are done, by their old names. A delete that a stop of the server or the end of the client interrupts is a 503 that says so.
+- A file outside of the directory of an hour or a day cannot be replaced. When only some of its rows match, it stays as it was, and the answer says that a retry does not help.
+- Before another server uses this directory, let this one start once and finish its open jobs.
 
 ## 5. Retention (`internal/api/retention.go`)
 

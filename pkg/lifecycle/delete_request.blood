@@ -25,16 +25,16 @@ struct DeleteCosts { deletes: str, queries: str, writes: str }
 @derive(std.Json)
 struct DeleteConfig { enabled: bool, confirmation_threshold: i64, max_rows_per_delete: i64, implementation: str, performance_impact: DeleteCosts }
 
-/// Go Arc: `internal/api/delete.go`.
-fn handle_delete(mut req: server.Request, s: DeleteSettings) -> server.Response
-    needs { Store, RowCounts, query.Anchors, storage.Storage, compaction.OpenJobs, compaction.Readers, std.Log, std.sys.Clock }
+/// `directory` is where files are written before they go to storage. Go Arc: `internal/api/delete.go`.
+fn handle_delete(mut req: server.Request, s: DeleteSettings, directory: str) -> server.Response
+    needs { Store, RowCounts, RowRewrites, FileSwaps, Writers, compaction.FileLocks, storage.NameTime, std.sys.Fs, std.tasks.Tasks, query.Anchors, storage.Storage, compaction.OpenJobs, compaction.Readers, std.Log, std.sys.Clock }
 {
     match req.route_id {
         DELETE_CONFIG => json_answer(200, DeleteConfig {
             enabled: s.enabled, confirmation_threshold: s.confirmation_threshold, max_rows_per_delete: s.max_rows, implementation: "rewrite-based",
             performance_impact: DeleteCosts { deletes: "expensive (file rewrites)", queries: "zero overhead", writes: "zero overhead" },
         }),
-        DELETE_ROWS => delete_rows(req.header("content-type") ?? "", req.body.view_of(), s, req.cancel),
+        DELETE_ROWS => delete_rows(req.header("content-type") ?? "", req.body.view_of(), s, directory, req.cancel),
         _ => error_answer(404, "Not Found"),
     }
 }
@@ -58,8 +58,8 @@ fn refuse_delete(status: u16, reason: str, took_ms: i64) -> server.Response {
     answer
 }
 
-fn delete_rows(content_type: str, body: [u8], s: DeleteSettings, cancel: server.Cancel) -> server.Response
-    needs { Store, RowCounts, query.Anchors, storage.Storage, compaction.OpenJobs, compaction.Readers, std.Log, std.sys.Clock }
+fn delete_rows(content_type: str, body: [u8], s: DeleteSettings, directory: str, cancel: server.Cancel) -> server.Response
+    needs { Store, RowCounts, RowRewrites, FileSwaps, Writers, compaction.FileLocks, storage.NameTime, std.sys.Fs, std.tasks.Tasks, query.Anchors, storage.Storage, compaction.OpenJobs, compaction.Readers, std.Log, std.sys.Clock }
 {
     let started = std.sys.Clock.now()
     if !s.enabled { return refuse_delete(403, "Delete operations are disabled. Set delete.enabled=true in arc.toml to enable.", 0) }
@@ -95,26 +95,41 @@ fn delete_rows(content_type: str, body: [u8], s: DeleteSettings, cancel: server.
         return refuse_delete(400, "Delete rejected: allow_unreachable cannot be used with a bare $words, which means a column of that name if any file of the measurement has one and the time otherwise; files left unread could decide it; $TIME_WORD_HINT, or run it without allow_unreachable", 0)
     }
     std.Log.info("Processing delete request", [.Str("database", database), .Str("measurement", measurement), .Str("where", arc_sql.for_log(clause.text)), .Bool("dry_run", dry_run)])
-    if !dry_run { return refuse_delete(501, "Delete not run: this port of Arc cannot delete rows yet; dry_run=true shows what a delete would affect", 0) }
-    let affected = affected_files(database, measurement, clause.text, cancel) catch { e => {
-        if e.status == 500 { std.Log.error("Failed to find affected files", [.Str("database", database), .Str("measurement", measurement), .Str("error", e.text)]) }
-        return refuse_delete(e.status, e.text, if e.status == 500 { elapsed_ms(started) } else { 0 })
-    } }
-    let rows: i64 = 0
-    for f in affected {
-        rows = rows.checked_add(f.rows) ?? return refuse_delete(500, "Failed to find affected files: the files have more matching rows than can be counted", elapsed_ms(started))
+    if !dry_run {
+        let dir = "$directory/${leftover_prefix()}${storage.NameTime.after(std.sys.Clock.wall()).ns}"
+        return remove_rows(DeleteOrder { table: Table { database, measurement }, condition: clause.text.clone(), confirm, limits: s, dir, started }, cancel)
     }
-    // Without a match no limit applies, also not a negative one.
-    if !affected.is_empty() && rows > s.max_rows {
-        return refuse_delete(400, "Delete would affect $rows rows, exceeding maximum of ${s.max_rows}. Adjust delete.max_rows_per_delete in arc.toml or refine WHERE clause.", 0)
-    }
-    if !affected.is_empty() && rows > s.confirmation_threshold && !confirm {
-        return refuse_delete(400, "Delete would affect $rows rows (threshold: ${s.confirmation_threshold}). Set confirm=true to proceed.", 0)
-    }
+    let affected = affected_files(database, measurement, clause.text, cancel) catch { e => return no_files(database, measurement, e, started) }
+    let rows = within_limits(affected, s, confirm) catch { e => return refusal(e, started) }
     json_answer(200, DeleteResult {
         success: true, deleted_count: rows, affected_files: affected.len(), execution_time_ms: elapsed_ms(started), dry_run: true,
         files_processed: .Some([file_name(f.key) for f in affected]),
     })
+}
+
+fn no_files(database: str, measurement: str, e: DeleteRefused, started: u64) -> server.Response needs { std.Log, std.sys.Clock } {
+    if e.status == 500 { std.Log.error("Failed to find affected files", [.Str("database", database), .Str("measurement", measurement), .Str("error", e.text)]) }
+    refusal(e, started)
+}
+
+/// As in Go Arc, only a failure says how long it took.
+fn refusal(e: DeleteRefused, started: u64) -> server.Response needs { std.sys.Clock } { refuse_delete(e.status, e.text, if e.status == 500 { elapsed_ms(started) } else { 0 }) }
+
+/// All rows of the files, when a delete may remove so many.
+fn within_limits(affected: Vec<AffectedFile>, s: DeleteSettings, confirm: bool) -> i64 fails { DeleteRefused } {
+    let rows: i64 = 0
+    for f in affected {
+        rows = rows.checked_add(f.rows) ?? fail DeleteRefused { status: 500, text: "Failed to find affected files: the files have more matching rows than can be counted" }
+    }
+    // Without a match no limit applies, also not a negative one.
+    if affected.is_empty() { return 0 }
+    if rows > s.max_rows {
+        fail DeleteRefused { status: 400, text: "Delete would affect $rows rows, exceeding maximum of ${s.max_rows}. Adjust delete.max_rows_per_delete in arc.toml or refine WHERE clause." }
+    }
+    if rows > s.confirmation_threshold && !confirm {
+        fail DeleteRefused { status: 400, text: "Delete would affect $rows rows (threshold: ${s.confirmation_threshold}). Set confirm=true to proceed." }
+    }
+    rows
 }
 
 const TIME_WORD_HINT: str = "write now() for the current time"

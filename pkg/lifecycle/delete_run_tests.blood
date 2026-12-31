@@ -1,0 +1,243 @@
+namespace lifecycle
+
+/// Finds what `RowCounts.Named` counts.
+layer RowRewrites.Traced(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, broken: str): RowRewrites needs { std.sys.Fs } {
+    fn find(table: Table, _anchor: Option<str>, paths: [str], condition: str, most: i64, dir: str, _cancel: server.Cancel) -> Rewriting fails { RewriteError } {
+        assert std.sys.Fs.exists(dir) ?? false
+        log.with_mutex { mut l => l.push("find ${table.database} ${table.measurement} $condition $most") }
+        if broken == "find" { fail RewriteError.Failed { text: "no memory" } }
+        if broken == "more" { fail RewriteError.TooMany }
+        let found: Vec<FileRows> = [f for f in numbers(paths, 0) if f.rows > 0]
+        Rewriting { found, whole: if broken.starts_with("whole") { [f.file for f in found if paths[f.file].contains("-${f.rows}of${f.rows}.")] } else { [] }, engine: .None }
+    }
+    fn write(r: Rewriting, file: u64, output: str, cancel: server.Cancel) -> i64 fails { RewriteError } {
+        assert r.found.any({ f => f.file == file })
+        log.with_mutex { mut l => l.push("write $output") }
+        if broken == "write $file" { fail RewriteError.Failed { text: "no space" } }
+        std.sys.write_text(output, "new") catch { std.sys.IoError { .. } => assert false }
+        if broken == "stop $file" { cancel.cancel(.Stopping) }
+        // Nothing is left of a file in which every row matches.
+        if r.whole.contains(file) { 0 } else { 1 }
+    }
+    fn close(move r: Rewriting) {
+        end_empty_rewriting(move r)
+        log.with_mutex { mut l => l.push("close") }
+    }
+}
+
+/// Ends one that was made without DuckDB.
+fn end_empty_rewriting(move r: Rewriting) {
+    let Rewriting { engine, .. } = move r
+    match move engine {
+        .None => {}
+        .Some(e) => {
+            let RewriteEngine { conn, .. } = move e
+            lost(move conn)
+        }
+    }
+}
+
+/// No test has a connection.
+fn lost(move conn: duckdb.Conn) { lost(move conn) }
+
+layer FileSwaps.Traced(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, broken: str): FileSwaps needs { std.sys.Fs, storage.Storage } {
+    fn settle(prefix: str, limit: std.time.Duration) { log.with_mutex { mut l => l.push("settle $prefix ${limit.ns / 1_000_000_000}") } }
+    fn unfinished(prefix: str) -> Vec<str> fails { storage.Error } {
+        log.with_mutex { mut l => l.push("unfinished $prefix") }
+        if broken == "manifest" { fail storage.Error { kind: .Other, text: "manifest x names no usable files" } }
+        if broken == "open" { ["${prefix}a.parquet"] } else { [] }
+    }
+    fn swap(_table: Table, key: str, made: str, name: str, empty: bool) -> Swap {
+        assert std.sys.Fs.exists(made) ?? false
+        log.with_mutex { mut l => l.push("swap $key $name${if empty { " empty" } else { "" }}") }
+        if broken == "swap $key" { return .Unchanged { why: "read-only" } }
+        if broken == "lost $key" { return .Undecided { why: "timed out" } }
+        let _ = try storage.Storage.write(.Hot, "${key[0..key.len() - file_name(key).len()]}$name", b"2")
+        let _ = try storage.Storage.delete(.Hot, key)
+        .Done
+    }
+}
+
+layer Writers.Traced(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, broken: str): Writers {
+    fn seal(_database: str, _budget_ns: u64) -> Sealed fails { Unsealed } { fail Unsealed { text: "not asked for" } }
+    fn unseal(move sealed: Sealed, _gone: bool) { end_empty(move sealed) }
+    fn flush(database: str, budget_ns: u64) fails { Unsealed } {
+        log.with_mutex { mut l => l.push("flush $database ${budget_ns / 1_000_000_000}") }
+        if broken == "flush" { fail Unsealed { text: "disk full" } }
+    }
+}
+
+/// One delete of `d.m` with these files. Returns the answer and what was done.
+fn removed(keys: [str], broken: str, limits: DeleteSettings) -> (str, str)
+    needs { std.sys.Fs, std.sys.Clock, std.Log, storage.Storage, Store, RowCounts, compaction.OpenJobs, compaction.Readers, query.Anchors, storage.NameTime, compaction.FileLocks, std.tasks.Tasks }
+{
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    let cancel = server.Cancel.new()
+    for old in storage.Storage.list_keys(.Hot, "") ?? [] { let _ = try storage.Storage.delete(.Hot, old) }
+    let answer = provide { RowRewrites.Traced(log, broken), FileSwaps.Traced(log, broken), Writers.Traced(log, broken) } {
+        for key in keys { let _ = try storage.Storage.write(.Hot, key, b"1") }
+        let _ = try std.sys.Fs.create_dir_mode("/tmp", 0o700)
+        if broken == "stopped" { cancel.cancel(.Stopping) }
+        let held: Option<compaction.Hold> = if broken == "busy" { try compaction.FileLocks.hold("d/m/", NOW) } else { .None }
+        let r = remove_rows(DeleteOrder { table: Table { database: "d", measurement: "m" }, condition: "v = 1", confirm: true, limits, dir: "/tmp/del", started: std.sys.Clock.now(), wait: NOW }, cancel)
+        match move held { .Some(h) => compaction.FileLocks.release(move h), .None => {} }
+        assert !(std.sys.Fs.exists("/tmp/del") ?? true)
+        let again = if !r.headers.is_empty() { " ${r.headers[0].name} ${r.headers[0].value}" } else { "" }
+        "${r.status}$again ${std.text.from_utf8_lossy(r.body.view_of())}"
+    }
+    let lines = log.with_mutex { l => std.text.join(l, "\n") }
+    std.sync.Shared.release_mutex<Vec<str>>(move log)
+    cancel.release()
+    (answer, lines)
+}
+
+/// The log without the number in a new name, which is a time.
+fn without_stamps(text: str) -> str {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        out.push(match try line.find("_rewrite_") { .Ok(at) if line.starts_with("swap") => "${line[0..at]}_rewrite_N", _ => line.clone() })
+    }
+    std.text.join(out, "\n")
+}
+
+const WIDE: DeleteSettings = DeleteSettings { enabled: true, confirmation_threshold: 10, max_rows: 100 }
+const TWO: [str; 3] = ["d/m/2026/01/02/03/a-3of5.parquet", "d/m/b-0of5.parquet", "d/m/2026/01/02/c-2of2.parquet"]
+
+test "a delete replaces each file that has such rows, one after the other" {
+    provide {
+        std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.Log.Null, storage.Storage.Local(hot("/s")), RowCounts.Named, compaction.OpenJobs.None, compaction.Readers.None,
+        query.Anchors.Stored(false), storage.NameTime.Live, compaction.FileLocks.Live(""), Store.Hot,
+    } {
+        let (answer, log) = removed(TWO, "", WIDE)
+        assert answer == r#"200 {"success":true,"deleted_count":5,"affected_files":2,"rewritten_files":2,"execution_time_ms":0,"dry_run":false,"files_processed":["a-3of5.parquet","c-2of2.parquet"]}"#
+        assert without_stamps(log) == "settle d/m/ 30\nunfinished d/m/\nflush d 30\nfind d m v = 1 100\nwrite /tmp/del/0.parquet\nswap d/m/2026/01/02/03/a-3of5.parquet a-3of5_rewrite_N\nwrite /tmp/del/1.parquet\nswap d/m/2026/01/02/c-2of2.parquet c-2of2_rewrite_N\nclose\nsettle d/m/ 0"
+        let (answer, log) = removed(["d/m/b-0of5.parquet"], "", WIDE)
+        assert answer == r#"200 {"success":true,"deleted_count":0,"affected_files":0,"rewritten_files":0,"execution_time_ms":0,"dry_run":false,"files_processed":[]}"#
+        assert log == "settle d/m/ 30\nunfinished d/m/\nflush d 30"
+    }
+}
+
+test "a file that fails leaves the others deleted" {
+    provide {
+        std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.Log.Null, storage.Storage.Local(hot("/s")), RowCounts.Named, compaction.OpenJobs.None, compaction.Readers.None,
+        query.Anchors.Stored(false), storage.NameTime.Live, compaction.FileLocks.Live(""), Store.Hot,
+    } {
+        let cases: Vec<(str, str, str, i64)> = [("write 0", "a-3of5", "c-2of2", 2), ("swap d/m/2026/01/02/03/a-3of5.parquet", "a-3of5", "c-2of2", 2), ("lost d/m/2026/01/02/c-2of2.parquet", "c-2of2", "a-3of5", 3)]
+        for (broken, failed, done, rows) in cases {
+            let (answer, _) = removed(TWO, broken, WIDE)
+            assert answer == "207 {\"success\":false,\"deleted_count\":$rows,\"affected_files\":2,\"rewritten_files\":1,\"execution_time_ms\":0,\"dry_run\":false,\"files_processed\":[\"$done.parquet\"],\"failed_files\":[\"$failed.parquet\"],\"error\":\"1 of 2 files failed to process\"}"
+        }
+        let (answer, log) = removed(["d/m/x-1of5.parquet", "d/m/2026/01/02/c-2of2.parquet"], "", WIDE)
+        assert answer.ends_with(r#""files_processed":["c-2of2.parquet"],"failed_files":["x-1of5.parquet"],"error":"1 of 2 files failed to process (1 of them cannot be changed, because they are not in the directory of an hour or a day; a retry does not help for those)"}"#)
+        assert !log.contains("swap d/m/x")
+        let (answer, log) = removed(TWO, "stop 0", WIDE)
+        assert answer == r#"503 Retry-After 30 {"success":false,"deleted_count":3,"affected_files":2,"rewritten_files":1,"execution_time_ms":0,"dry_run":false,"files_processed":["a-3of5.parquet"],"error":"Delete incomplete: the server is stopping or the client has left; the rows of the files in files_processed are deleted; retry to finish"}"#
+        assert log.ends_with("\nclose\nsettle d/m/ 0") && log.split("write ").len() == 2
+    }
+}
+
+/// Sees what queries see while a file is deleted, and cannot delete the one named `read-only`.
+layer WholeStore: Store needs { Store, compaction.OpenJobs } {
+    fn delete(key: str, deadline: u64) fails { StoreError } {
+        assert compaction.OpenJobs.view("d/m/").excluded == ["d/m/2026/01/02/c-2of2.parquet", "d/m/2026/01/02/read-only-1of1.parquet"]
+        if key.contains("read-only") { fail StoreError.Failed { text: "read-only", shown: "read-only" } }
+        Store.delete(key, deadline)?
+    }
+    ..
+}
+
+/// With `SleepClock` this takes no time.
+fn pass_time(seconds: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.seconds(seconds)) }
+
+test "a file in which every row matches is deleted, unless a query reads it" {
+    provide {
+        SleepClock, std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, storage.Storage.Local(hot("/s")), RowCounts.Named, compaction.OpenJobs.Live, compaction.Readers.Live(std.time.seconds(300)),
+        query.Anchors.Stored(false), storage.NameTime.Live, compaction.FileLocks.Live(""), Store.Hot,
+    } {
+        compaction.OpenJobs.let_queries_read()
+        // A deadline that is a length of time by mistake is over by now.
+        pass_time(100)
+        let keys = TWO.to_vec()
+        keys.push("d/m/2026/01/02/read-only-1of1.parquet")
+        for reads in [false, true] {
+            let reading = compaction.Readers.enter([if reads { "d/m/" } else { "d/other/" }])
+            let (answer, log) = provide { WholeStore } { removed(keys, "whole", WIDE) }
+            compaction.Readers.leave(move reading)
+            assert answer.starts_with("200 {\"success\":true,\"deleted_count\":6,\"affected_files\":3,\"rewritten_files\":3,") && answer.contains("[\"a-3of5.parquet\",\"c-2of2.parquet\",\"read-only-1of1.parquet\"]")
+            assert log.contains("swap d/m/2026/01/02/03/a-3of5") && log.contains("swap d/m/2026/01/02/read-only") && log.contains("swap d/m/2026/01/02/c-2of2") == reads
+            // A file that is replaced by one without rows says so, and only such a file.
+            assert [l.ends_with(" empty") for l in log.split("\n") if l.starts_with("swap")] == (if reads { [false, true, true] } else { [false, true] })
+            assert compaction.OpenJobs.view("d/m/").excluded.is_empty()
+            assert !(storage.Storage.list_keys(.Hot, "d/m/")?.contains("d/m/2026/01/02/c-2of2.parquet"))
+        }
+    }
+}
+
+/// The disk does not confirm that files are gone.
+layer Unconfirmed(tries: std.sync.Shared<std.sync.Atomic<u64>>, failures: u64): storage.Storage needs { storage.Storage } {
+    fn sync_removed(on: storage.StoreId, keys: [str]) fails { storage.Error } {
+        if tries.with({ t => t.fetch_add(1, .SeqCst) }) < failures { fail storage.Error { kind: .Other, text: "input/output error" } }
+        storage.Storage.sync_removed(on, keys)?
+    }
+    ..
+}
+
+test "deleted files that a power loss could bring back are no success" {
+    provide {
+        SleepClock, std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, storage.Storage.Local(hot("/s")), RowCounts.Named, compaction.OpenJobs.Live, compaction.Readers.Live(std.time.seconds(300)),
+        query.Anchors.Stored(false), storage.NameTime.Live, compaction.FileLocks.Live(""), Store.Hot,
+    } {
+        compaction.OpenJobs.let_queries_read()
+        for (failures, status) in [(0u64, "200"), (1u64, "200"), (2u64, "207")] {
+            let tries = std.sync.Shared.new_atomic<u64>(0)
+            let (answer, _) = provide { Unconfirmed(tries, failures) } { removed(["d/m/2026/01/02/c-2of2.parquet"], "whole", WIDE) }
+            assert answer.starts_with("$status {\"success\":${status == "200"},\"deleted_count\":2,")
+            assert answer.ends_with(r#""error":"1 files in files_processed are deleted, but the disk did not confirm it: after a power loss their rows could be back, so repeat the delete then"}"#) == (status == "207")
+            tries.release_atomic()
+        }
+    }
+}
+
+test "what a killed delete left in the temporary directory is removed, and nothing else" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.Log.Null, storage.Storage.Local(hot("/s")) } {
+        clear_leftovers("/nowhere")
+        let mine = "/tmp/${leftover_prefix()}5"
+        for dir in [mine.clone(), "/tmp/rewrite_5", "/tmp/rewrite_0000000000000000_5", "/tmp/job"] {
+            std.sys.Fs.make_dir_all("$dir/spill")?
+            std.sys.Fs.write("$dir/0.parquet", b"1")?
+        }
+        clear_leftovers("/tmp")
+        assert [std.sys.Fs.exists(d)? for d in [mine, "/tmp/rewrite_5", "/tmp/rewrite_0000000000000000_5/0.parquet", "/tmp/job"]] == [false, true, true, true]
+    }
+}
+
+test "a delete that cannot start changes nothing" {
+    provide {
+        std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.Log.Null, storage.Storage.Local(hot("/s")), RowCounts.Named, compaction.OpenJobs.None, compaction.Readers.None,
+        query.Anchors.Stored(false), storage.NameTime.Live, compaction.FileLocks.Live(""), Store.Hot,
+    } {
+        let small = DeleteSettings { enabled: true, confirmation_threshold: 10, max_rows: 4 }
+        for (broken, limits, status, text) in [
+            ("busy", small, "503 Retry-After 30", "Delete rejected: the files of m are being compacted or deleted; retry shortly"),
+            ("open", small, "503 Retry-After 30", "Delete rejected: an earlier compaction or delete of m is not over; retry shortly"),
+            ("manifest", small, "503 Retry-After 30", "Delete rejected: cannot tell whether an earlier compaction or delete is over: manifest x names no usable files; retry shortly"),
+            ("flush", small, "503 Retry-After 30", "Delete rejected: could not store the rows written before the delete: disk full; retry shortly"),
+            ("stopped", small, "503 Retry-After 30", "Delete rejected: the server is stopping; retry shortly"),
+            ("", small, "400", "Delete would affect 5 rows, exceeding maximum of 4. Adjust delete.max_rows_per_delete in arc.toml or refine WHERE clause."),
+            ("more", DeleteSettings { max_rows: 5, ..small }, "503 Retry-After 30", "Delete rejected: more rows match than when they were counted, and more than 5; retry shortly"),
+            ("find", DeleteSettings { max_rows: 5, ..small }, "500", "Failed to find affected files: no memory"),
+        ] {
+            let (answer, log) = removed(TWO, broken, limits)
+            assert answer == "$status $REFUSAL${gocompat.encode(text.clone())}}"
+            assert !log.contains("swap") && !log.contains("write")
+        }
+    }
+}
+
+test "the number of a rewrite goes up" {
+    assert next_name("a.parquet", 5) == "a_rewrite_5.parquet"
+    assert next_name("a_rewrite_4.parquet", 5) == "a_rewrite_5.parquet"
+    assert next_name("a_rewrite_5.parquet", 5) == "a_rewrite_6.parquet"
+    assert next_name("a_rewrite_900.parquet", 5) == "a_rewrite_901.parquet"
+    assert next_name("a_rewrite_x.parquet", 5) == "a_rewrite_x_rewrite_5.parquet"
+}

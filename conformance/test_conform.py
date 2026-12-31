@@ -159,7 +159,7 @@ class Damage(unittest.TestCase):
     def test_disk(self):
         seen = 0
         for path in GOLDEN:
-            disk = json.loads(path.read_text()).get("disk")
+            disk = c.without_empty_notes(json.loads(path.read_text()).get("disk") or [])
             if not disk:
                 continue
             self.assertEqual(c.compare_disk(disk, disk), ([], []))
@@ -685,6 +685,16 @@ class Backups(unittest.TestCase):
             with tempfile.TemporaryDirectory() as d:
                 self.rig(d, sql=sql)
                 self.assertEqual(self.unlike, [want])
+
+    def test_notes_of_unfinished_work(self):
+        file = {"path": "s/cpu/a_rewrite_<nanos>.parquet", "mode": "644"}
+        go = [{"path": "_delete_retired/", "mode": "700"}, file]
+        port = [{"path": "_compaction_state/", "mode": "700"}, {"path": "_compaction_state/hourly/", "mode": "700"}, {**file, "mode": "600"}]
+        self.assertEqual(c.compare_disk(go, port), ([], []))
+        # A manifest that is left, another mode, and the mode of a file that no delete wrote.
+        self.assertTrue(c.compare_disk(go, [*port[:2], {"path": "_compaction_state/hourly/x.json", "mode": "600", "text": "{}"}, port[2]])[0])
+        self.assertTrue(c.compare_disk(go, [{**file, "mode": "666"}])[0])
+        self.assertTrue(c.compare_disk([{"path": "s/a.parquet", "mode": "644"}], [{"path": "s/a.parquet", "mode": "600"}])[0])
 
     def test_the_owner_is_this_server(self):
         mine, other = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"

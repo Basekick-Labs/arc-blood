@@ -1,0 +1,267 @@
+namespace lifecycle
+
+// The part of a row delete that DuckDB does: it finds the rows, and writes each file again without
+// them. Nothing here changes a data file.
+
+/// A delete that has found its rows. End it with `RowRewrites.close`.
+pub linear struct Rewriting {
+    /// The files with rows to delete.
+    pub found: Vec<FileRows>
+    /// Which of them have no other rows, by their position like `FileRows.file`.
+    pub whole: Vec<u64>
+    /// `.None` in tests without DuckDB.
+    engine: Option<RewriteEngine>
+}
+
+linear struct RewriteEngine { db: duckdb.Db, conn: duckdb.Conn, paths: Vec<str>, memory: i64, threads: i64 }
+
+pub enum RewriteError {
+    Count { why: CountError },
+    /// More rows match than `most`, or than a moment ago.
+    TooMany,
+    /// Another delete did not end in time.
+    Busy,
+    Failed { text: str },
+}
+
+/// How long one file may take. DuckDB can work without end on a file whose rows do not fit into its
+/// memory, and fails only when it notices.
+const FILE_LIMIT: std.time.Duration = std.time.Duration { ns: 1_800_000_000_000 }
+
+/// Finds rows and writes files without them.
+pub shareable service RowRewrites {
+    /// Finds the rows as `RowCounts.matching` counts them. One statement decides which they are, so a
+    /// condition with the current time or a random number means the same for every file. `dir` is a
+    /// new directory for what DuckDB spills, and for the outputs.
+    fn find(table: Table, anchor: Option<str>, paths: [str], condition: str, most: i64, dir: str, cancel: server.Cancel) -> Rewriting fails { RewriteError }
+    /// Writes what is left of the file at position `file` to `output`, a path in `dir`: in the same
+    /// order and with the same columns, also when no row is left. Returns the number of rows left.
+    /// After a failure `output` may exist, incomplete.
+    fn write(r: Rewriting, file: u64, output: str, cancel: server.Cancel) -> i64 fails { RewriteError }
+    fn close(move r: Rewriting)
+}
+
+/// Each delete has a database of its own. Only so can a wide file be written by one thread and any
+/// file in its order, without changing the queries that run meanwhile. It gets half of the memory of
+/// `main`, but at least 256 MiB. `root` is the storage directory. `idle` is a database that nobody uses
+/// and whose settings can be changed, see `close_private`. One delete at a time has such a database,
+/// because each comes with its own memory.
+pub layer RowRewrites.DuckDb(main: duckdb.Db, idle: duckdb.Db, root: str): RowRewrites needs { duckdb.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.Log } {
+    let turn: std.sync.Semaphore = std.sync.Semaphore.new(1)
+    fn find(table: Table, anchor: Option<str>, paths: [str], condition: str, most: i64, dir: str, cancel: server.Cancel) -> Rewriting fails { RewriteError } {
+        let statement = match query.over_files("SELECT filename, file_row_number", table.database, table.measurement, condition, "\n\t\tLIMIT ${most.saturating_add(1)}", anchor, paths) {
+            .Ok(s) => s,
+            .Err(text) => fail RewriteError.Count { why: CountError.Refused { text } },
+        }
+        take_turn(turn, cancel)?
+        errdefer turn.release(1)
+        let (memory, threads) = main_limits(main) catch { e => fail rewrite_error(e) }
+        let settings = query.Settings {
+            max_connections: 1, memory_limit: "${memory}B", thread_count: threads.to_u32(), temp_directory: "$dir/spill", directories: [root.clone(), dir.clone()]
+            preserve_insertion_order: true, allocator_background_threads: keeps_background_threads(main), external_file_cache: .Off,
+            // `write` changes them for each file. The condition cannot: it was accepted as part of a query on `main`.
+            lock_settings: false
+        }
+        let db = query.open_database(settings) catch {
+            duckdb.Error { message, .. } => fail RewriteError.Failed { text: "cannot open a database for the delete: $message" },
+            std.sys.IoError { path, kind } => fail RewriteError.Failed { text: "cannot use $path: $kind" },
+        }
+        errdefer close_private(main, idle, db)
+        let conn = duckdb.connect(db) catch { e => fail rewrite_error(e) }
+        errdefer duckdb.release(move conn)
+        let _ = duckdb.exec(conn, "SET SESSION parquet_metadata_cache=false", .None) catch { e => fail rewrite_error(e) }
+        let _ = duckdb.exec_until(conn, "CREATE TEMP TABLE hits AS ${statement.sql}", .None, || is_ending(cancel)) catch { e => fail rewrite_error(e) }
+        let counted = pairs_on(conn, "SELECT filename, count(*) FROM hits GROUP BY filename", cancel) catch { e => fail rewrite_error(e) }
+        let found = by_position(counted, paths) catch { why => fail RewriteError.Count { why } }
+        let total: i64 = 0
+        for f in found { total = total.saturating_add(f.rows) }
+        if total > most { fail RewriteError.TooMany }
+        found.sort_by(|a, b| a.file.cmp(b.file))
+        let whole: Vec<u64> = []
+        if !found.is_empty() {
+            let list = std.text.join([duckdb.literal(query.as_pattern(paths[f.file])) for f in found], ", ")
+            let sizes = pairs_on(conn, "SELECT file_name, num_rows::BIGINT FROM parquet_file_metadata([$list])", cancel) catch { e => fail rewrite_error(e) }
+            for size in by_position(sizes, paths) catch { why => fail RewriteError.Count { why } } {
+                if found.any({ f => f == size }) { whole.push(size.file) }
+            }
+        }
+        Rewriting { found, whole, engine: .Some(RewriteEngine { db, conn, paths: paths.to_vec(), memory, threads }) }
+    }
+    fn write(r: Rewriting, file: u64, output: str, cancel: server.Cancel) -> i64 fails { RewriteError } {
+        let .Some(e) = r.engine else { fail RewriteError.Failed { text: "no database" } }
+        write_rest(e, file, output, cancel)?
+    }
+    fn close(move r: Rewriting) {
+        end_rewriting(move r, main, idle)
+        turn.release(1)
+    }
+}
+
+/// How long a delete waits for another one to end.
+const TURN_WAIT_NS: u64 = 30_000_000_000
+
+fn take_turn(turn: std.sync.Semaphore, cancel: server.Cancel) needs { std.sys.Clock } fails { RewriteError } {
+    let start = std.sys.Clock.now()
+    while !turn.acquire_timeout(1, std.time.millis(100)) {
+        if is_ending(cancel) { fail RewriteError.Count { why: .Stopped } }
+        if std.sys.Clock.now().saturating_sub(start) >= TURN_WAIT_NS { fail RewriteError.Busy }
+    }
+}
+
+fn end_rewriting(move r: Rewriting, main: duckdb.Db, idle: duckdb.Db) needs { duckdb.Native, std.sys.Poll, std.Log } {
+    let Rewriting { engine, .. } = move r
+    match move engine {
+        .Some(e) => {
+            let RewriteEngine { db, conn, .. } = move e
+            duckdb.release(move conn)
+            close_private(main, idle, db)
+        }
+        .None => {}
+    }
+}
+
+/// Whether DuckDB's threads that give memory back run is one setting for the whole process, and an
+/// instance that closes turns them off. `idle` turns them on again, because the settings of `main` are locked.
+fn close_private(main: duckdb.Db, idle: duckdb.Db, db: duckdb.Db) needs { duckdb.Native, std.sys.Poll, std.Log } {
+    duckdb.close(db)
+    if !keeps_background_threads(main) { return }
+    let done = try {
+        let conn = duckdb.connect(idle)?
+        defer duckdb.release(move conn)
+        duckdb.set_global(conn, "allocator_background_threads", "true")?
+    }
+    if done is .Err(e) { std.Log.warn("Cannot turn DuckDB's background threads on again after a delete; memory is given back later", [.Str("error", e.message)]) }
+}
+
+fn keeps_background_threads(main: duckdb.Db) -> bool needs { duckdb.Native, std.sys.Poll } {
+    (duckdb.scalar_text(main, "SELECT current_setting('allocator_background_threads')::VARCHAR") ?? "true") == "true"
+}
+
+const LEAST_MEMORY: i64 = 268_435_456
+
+/// Half of the memory that the queries may use, in bytes, and their threads.
+fn main_limits(main: duckdb.Db) -> (i64, i64) needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let text = duckdb.scalar_text(main, "SELECT current_setting('memory_limit')")?
+    let threads = duckdb.scalar_text(main, "SELECT current_setting('threads')::VARCHAR")?.parse_i64() ?? 1
+    let .Some(bytes) = size_in_bytes(text) else { fail duckdb.Error.of("DuckDB says its memory limit is $text") }
+    (std.num.max(bytes / 2, LEAST_MEMORY), std.num.max(threads, 1))
+}
+
+/// A size as DuckDB writes it: `3.7 GiB`.
+fn size_in_bytes(text: str) -> Option<i64> {
+    let parts = text.split(" ")
+    if parts.len() != 2 { return .None }
+    let .Ok(n) = (try std.num.parse_f64(parts[0])) else { return .None }
+    let unit = match parts[1] {
+        "bytes" | "byte" => 1.0,
+        "KiB" => 1024.0,
+        "MiB" => 1_048_576.0,
+        "GiB" => 1_073_741_824.0,
+        "TiB" => 1_099_511_627_776.0,
+        _ => return .None,
+    }
+    if n < 0.0 || n * unit > 9.0e18 { return .None }
+    .Some((n * unit).to_i64())
+}
+
+/// What the footer of a file says about the memory that a rewrite needs.
+@derive(Copy)
+struct FileShape { rows: i64, columns: i64, row_bytes: i64, groups: i64, largest_group: i64 }
+
+/// DuckDB's row group.
+const GROUP_ROWS: i64 = 122_880
+/// DuckDB fills row groups in whole vectors.
+const VECTOR_ROWS: i64 = 2048
+/// What DuckDB's writer keeps for each column, for each thread.
+const COLUMN_STATE: i64 = 153_600
+/// How large a row group is at most in memory when one thread writes.
+const GROUP_BYTES: i64 = 268_435_456
+
+/// Each thread has a row group in memory. Whether they all fit.
+fn FileShape.needs_one_thread(s: FileShape, memory: i64, threads: i64) -> bool {
+    let rows = std.num.max(std.num.min(s.rows, GROUP_ROWS), s.largest_group)
+    let each = s.row_bytes.saturating_mul(rows).saturating_add(COLUMN_STATE.saturating_mul(s.columns))
+    each.saturating_mul(std.num.max(std.num.min(threads, s.groups), 1)) > memory
+}
+
+/// The rows in a group when one thread writes: the group that is read is in memory as well.
+fn FileShape.group_rows(s: FileShape, memory: i64) -> i64 {
+    if s.row_bytes <= 0 { return GROUP_ROWS }
+    std.num.clamp(std.num.min(GROUP_BYTES, memory / 4) / s.row_bytes / VECTOR_ROWS * VECTOR_ROWS, VECTOR_ROWS, GROUP_ROWS)
+}
+
+fn write_rest(e: RewriteEngine, file: u64, output: str, cancel: server.Cancel) -> i64 needs { duckdb.Native, std.sys.Poll, std.Log } fails { RewriteError } {
+    let path = e.paths[file]
+    let source = duckdb.literal(query.as_pattern(path))
+    try {
+        let shape = file_shape(e.conn, source, cancel)?
+        let marks = kept_marks(e.conn, source, path, cancel)?
+        let hits = one_number(e.conn, "SELECT '', count(*) FROM hits WHERE filename = ${duckdb.literal(path)}", cancel)?
+        if hits > shape.rows { fail duckdb.Error.of("$hits rows to delete, but the file has ${shape.rows}") }
+        let one = shape.needs_one_thread(e.memory, e.threads)
+        duckdb.exec(e.conn, "SET threads = ${if one { 1 } else { e.threads }}", .None)?
+        let rest = "false"
+        if hits < shape.rows {
+            // One bit for each row of the file.
+            let bits = if hits == 0 { "SELECT NULL::BIT" } else { "SELECT bitstring_agg(file_row_number, 0, ${shape.rows - 1}) FROM hits WHERE filename = ${duckdb.literal(path)}" }
+            duckdb.exec_until(e.conn, "SET VARIABLE gone = ($bits)", .None, || is_ending(cancel))?
+            let marked = one_number(e.conn, "SELECT '', coalesce(bit_count(getvariable('gone')), 0)::BIGINT", cancel)?
+            if marked != hits { fail duckdb.Error.of("$hits rows to delete, but at $marked places") }
+            rest = if hits == 0 { "true" } else { "get_bit(getvariable('gone'), file_row_number::INTEGER) = 0" }
+        }
+        let group = if one { shape.group_rows(e.memory) } else { GROUP_ROWS }
+        let options = "FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL 3, ROW_GROUP_SIZE $group${if marks.is_empty() { "" } else { ", KV_METADATA {$marks}" }}"
+        duckdb.exec_until(e.conn, "COPY (SELECT * FROM read_parquet($source, hive_partitioning=false) WHERE $rest) TO ${duckdb.literal(output)} ($options)", .For(FILE_LIMIT), || is_ending(cancel))?
+        let left = file_shape(e.conn, duckdb.literal(query.as_pattern(output)), cancel)?
+        if left.rows != shape.rows - hits || left.columns != shape.columns {
+            fail duckdb.Error.of("the new file has ${left.rows} rows and ${left.columns} columns, not ${shape.rows - hits} and ${shape.columns}")
+        }
+        return left.rows
+    } catch { e => fail rewrite_error(e) }
+}
+
+fn file_shape(conn: duckdb.Conn, source: str, cancel: server.Cancel) -> FileShape needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let columns: i64 = 0
+    let row_bytes: i64 = 0
+    for (kind, n) in pairs_on(conn, "SELECT coalesce(type, ''), count(*) FROM parquet_schema($source) WHERE coalesce(num_children, 0) = 0 GROUP BY 1", cancel)? {
+        columns += n
+        row_bytes = row_bytes.saturating_add(n * if kind is "BYTE_ARRAY" | "FIXED_LEN_BYTE_ARRAY" { 16 } else { 9 })
+    }
+    FileShape {
+        columns, row_bytes
+        rows: one_number(conn, "SELECT '', num_rows::BIGINT FROM parquet_file_metadata($source)", cancel)?
+        groups: one_number(conn, "SELECT '', num_row_groups::BIGINT FROM parquet_file_metadata($source)", cancel)?
+        largest_group: one_number(conn, "SELECT '', coalesce(max(row_group_num_rows), 0)::BIGINT FROM parquet_metadata($source)", cancel)?
+    }
+}
+
+fn one_number(conn: duckdb.Conn, sql: str, cancel: server.Cancel) -> i64 needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let found = pairs_on(conn, sql, cancel)?
+    if found.len() != 1 { fail duckdb.Error.of("${found.len()} answers instead of one") }
+    found[0].1
+}
+
+/// What Arc wrote into the footer for later merges, as options of a COPY. A key can be there twice;
+/// the first counts, and DuckDB would refuse two.
+fn kept_marks(conn: duckdb.Conn, source: str, path: str, cancel: server.Cancel) -> str needs { duckdb.Native, std.sys.Poll, std.Log } fails { duckdb.Error } {
+    let sql = "SELECT decode(key) || '=' || coalesce(TRY(decode(value)), ''), (TRY(decode(value)) IS NULL)::BIGINT FROM parquet_kv_metadata($source) WHERE key IN ('arc:tags', 'arc:dedup_exact', 'arc:decimals', 'arc:dedup_time')"
+    let kept: Vec<str> = []
+    let seen: Vec<str> = []
+    for (text, broken) in pairs_on(conn, sql, cancel)? {
+        let .Ok(at) = (try text.find("=")) else { continue }
+        let key = text[0..at].clone()
+        if seen.contains(key) { continue }
+        if broken != 0 || text.contains("\0") {
+            std.Log.warn("Leaving out an entry of a file's metadata that is not text", [.Str("file", path), .Str("key", key)])
+            continue
+        }
+        kept.push("'$key': ${duckdb.literal(text[at + 1..text.len].clone())}")
+        seen.push(key)
+    }
+    std.text.join(kept, ", ")
+}
+
+fn rewrite_error(e: duckdb.Error) -> RewriteError {
+    if e.kind == .Cancelled { return .Count { why: .Stopped } }
+    .Failed { text: e.message.clone() }
+}
