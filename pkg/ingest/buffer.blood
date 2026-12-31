@@ -77,14 +77,27 @@ pub shareable service FlushStore {
     fn put(key: str, body: [u8]) fails { storage.Error };
     /// See `storage.Storage.admit_names`.
     fn admit(database: str, measurement: str) fails { storage.Error };
+    /// A small file, or `None` when there is none.
+    fn read(key: str) -> Option<Vec<u8>> fails { storage.Error };
+    /// True when the measurement certainly has no file but `keys`.
+    fn has_only(database: str, measurement: str, keys: [str]) -> bool;
 }
 
 pub layer FlushStore.Hot: FlushStore needs { storage.Storage } {
     fn put(key: str, body: [u8]) fails { storage.Error } { storage.Storage.write(.Hot, key, body)? }
     fn admit(database: str, measurement: str) fails { storage.Error } { storage.Storage.admit_names(.Hot, database, measurement)? }
+    fn read(key: str) -> Option<Vec<u8>> fails { storage.Error } { read_object(key)? }
+    fn has_only(database: str, measurement: str, keys: [str]) -> bool { has_only_objects(database, measurement, keys) }
 }
 
-/// Told about every flush; the app connects the query cache, the field schema and the log.
+fn read_object(key: str) -> Option<Vec<u8>> needs { storage.Storage } fails { storage.Error } {
+    try { .Some(storage.Storage.read(.Hot, key)?) } catch {
+        storage.Error { kind: .ObjectNotFound, .. } => .None,
+        _ => ?
+    }
+}
+
+/// Told about every flush; the app connects the query cache and the log.
 pub shareable service FlushEvents {
     fn stored(file: StoredFile);
     fn lost(rows: LostRows);
@@ -338,7 +351,7 @@ priv fn names_of(key: str) -> (str, str) {
 
 /// Stores a task's rows and settles it.
 priv fn run_task(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, move t: Task)
-    needs { FlushStore, storage.NameTime, std.sys.Clock, FlushEvents, std.tasks.Tasks } {
+    needs { FlushStore, Schemas, storage.NameTime, std.sys.Clock, FlushEvents, std.tasks.Tasks, std.Log } {
     let Task { id, key, batches, rows, cause } = move t
     let (db, measurement) = names_of(key)
     let out = store(state, l, o, db, measurement, move batches)
@@ -356,12 +369,13 @@ priv fn run_task(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: Bu
 const MAX_FAILURES: u64 = 3
 
 priv fn store(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, db: str, measurement: str, move batches: Vec<Batch>) -> Outcome
-    needs { FlushStore, storage.NameTime, std.sys.Clock, FlushEvents, std.tasks.Tasks } {
+    needs { FlushStore, Schemas, storage.NameTime, std.sys.Clock, FlushEvents, std.tasks.Tasks, std.Log } {
     let out = Outcome {}
     let merged = match move (try merge(move batches)) {
         .Ok(m) => m,
         .Err(e) => { out.error = "column ${gocompat.quote_name(e.column)} has two types"; return out },
     }
+    let columns = batch_fields(merged)
     let files = split_hours(move merged, o.sort_keys.of(measurement), o.file)
     let failures: u64 = 0
     while files.left() > 0 {
@@ -376,11 +390,19 @@ priv fn store(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: Buffe
         }
         let stamp = storage.NameTime.after(std.sys.Clock.wall())
         let path = file_path(db, measurement, f.hour, stamp.ns)
+        Schemas.storing(db, measurement, path)
         let failed = put(path, f.bytes, l.file_ns)
         FlushEvents.stored(StoredFile {
-            database: db.clone(), measurement: measurement.clone(), hour: f.hour, key: path,
+            database: db.clone(), measurement: measurement.clone(), hour: f.hour, key: path.clone(),
             bytes: f.bytes.len(), rows: f.rows, sure: failed.is_empty(),
         })
+        // Outside the time limit, so that the columns are noted even when nothing may wait any more.
+        Schemas.written(db, measurement, path, columns, failed.is_empty())
+        // A store that just failed gets little time, because a stopping server waits for this.
+        let limit = if failed.is_empty() { l.file_ns } else { std.num.min(l.file_ns, 5 * SECOND) }
+        if (try { with_timeout(std.time.Duration { ns: limit }) { Schemas.save(db, measurement) } }) is .Err {
+            std.Log.warn("Field schema not written in time; the next flush of the measurement writes it", [.Str("database", db), .Str("measurement", measurement)])
+        }
         if failed.is_empty() {
             failures = 0
             out.stored += f.rows
@@ -431,7 +453,7 @@ pub shareable service Buffer {
 }
 
 pub layer Buffer.Live(move o: BufferOptions): Buffer
-    needs { FlushStore, storage.NameTime, std.sys.Clock, std.sys.Random, FlushEvents, std.tasks.Tasks, std.Log } fails { std.sys.IoError } {
+    needs { FlushStore, Schemas, storage.NameTime, std.sys.Clock, std.sys.Random, FlushEvents, std.tasks.Tasks, std.Log } fails { std.sys.IoError } {
     let l: Limits = effective_limits(o)
     let state: std.sync.Shared<std.sync.Mutex<State>> = new_state()?
     defer end_state(move state)
@@ -443,6 +465,7 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         if batch.fault() is .Some(why) { fail .Content { message: "the write has $why" } }
         check_names(database, measurement)?
         admit(database, measurement)?
+        if kind_change(database, measurement, batch) is .Some(why) { fail .Content { message: why } }
         let signature = batch.signature()
         let key = "$database/$measurement"
         // Short: a request that waits here holds up the end of a stopping server.
@@ -539,7 +562,7 @@ priv fn cancelled() -> bool needs { std.tasks.Tasks } { scope { std.tasks.scope_
 
 /// The loop of a worker that is already counted in `State.workers`.
 priv fn work(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, wake: std.sync.Channel<()>)
-    needs { FlushStore, storage.NameTime, std.sys.Clock, FlushEvents, std.tasks.Tasks } {
+    needs { FlushStore, Schemas, storage.NameTime, std.sys.Clock, FlushEvents, std.tasks.Tasks, std.Log } {
     loop {
         if cancelled() { leave(state); return }
         let now = std.sys.Clock.now()
@@ -684,7 +707,7 @@ priv fn wait_for(state: std.sync.Shared<std.sync.Mutex<State>>, end: u64, id: u6
 
 /// Refuses names that cannot be one component of a path: `a/b` would share the files of another
 /// measurement, and `..` would fail every flush.
-priv fn check_names(database: str, measurement: str) fails { WriteError } {
+fn check_names(database: str, measurement: str) fails { WriteError } {
     if database.contains("/") { fail .Content { message: "database name cannot be stored: database ${gocompat.quote(std.bytes.of_str(database))} contains \"/\"" } }
     if measurement.contains("/") { fail .Content { message: "measurement name cannot be stored: measurement ${gocompat.quote(std.bytes.of_str(measurement))} contains \"/\"" } }
     if (try storage.validate_key_segment(database)) is .Err(e) { fail .Content { message: "database name cannot be stored: ${e.text}" } }

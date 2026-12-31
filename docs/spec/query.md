@@ -242,7 +242,7 @@ Not yet: partition pruning, the exclusion of files during a compaction, the tran
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
 
-The schema anchor `_schema/<db>/<measurement>.parquet` stands first in every `read_parquet` call when the file exists (`query.stable_schema`). Ingest writes it; the service `query.Anchors` finds it. Go gives DuckDB a cleaned copy in the temp directory. Here DuckDB reads the stored file, so until ingest's registry answers `Anchors`, a damaged anchor fails the queries of its measurement, and one from an old Go version is not cleaned. An anchor that Go wrote is also not narrowed yet when this server writes a column with a narrower type: if no file has the wider type any more, the column is read with the anchor's type, so a large integer can lose digits as a DOUBLE.
+The schema anchor `_schema/<db>/<measurement>.parquet` stands first in every `read_parquet` call when the file exists (`query.stable_schema`). Ingest writes it; the service `query.Anchors` finds it. Go gives DuckDB a cleaned copy in the temp directory. Here DuckDB reads the stored file, which ingest cleans in storage when it first reads it. The app answers `query.Anchors` from `ingest.Schemas`: a file that cannot be decoded counts as none, and a flush of a narrower type narrows the anchor.
 
 A measurement without files is a 200 with no columns and no rows. A stored file that vanished while the query ran is a 503 with `Retry-After: 1`.
 
