@@ -118,7 +118,9 @@ DELETE order (1068): 403 `Delete operations are disabled. Set delete.enabled=tru
 
 - It first takes the lock on the files of the database. After five seconds without it: 409 `database deletion rejected: ...`, and nothing is changed.
 - From the flush to the end no request can write to the database: a write gets 503 with `Retry-After: 1`. After the delete a write makes the database anew.
-- `_schema/<db>` is dropped in every ASCII spelling, unless a database has that spelling itself.
+- The flush comes before the check whether the database exists. So one whose rows are all still in memory is deleted; in Go it is a 404, and the rows are stored later.
+- A database without a marker gets one before its first file is deleted. So it stays listed until everything is gone, also when the server is killed, and a second delete finishes. In Go only databases made with POST have one.
+- `_schema/<db>` is dropped in every ASCII spelling, unless a database has that spelling itself, and also when the answer is 404: retention can delete the last file and leave it.
 - A server that stops ends the delete between two files, with the 500 of step 5 and `the server is stopping; repeat the delete to finish it`.
 
 ## 4. Row delete (`internal/api/delete*.go`)
