@@ -128,13 +128,13 @@ The requests for this are in `pkg/arc_s3` (`begin`, `push`, `complete`, `settle`
 
 **The layer** (`S3Storage` in `pkg/arc_s3`) answers for the stores it was given and passes calls for all others on. No server uses it yet.
 
-- The keys are asked for before every request (`Keys`), so they can change while the server runs.
-- An upload holds one part of 16 MiB in memory; the parts are larger when the declared size needs more than 10,000 of them. A size that is not the declared one is an error before the object appears. After a part that failed, the upload is over.
-- An object is read in blocks of 8 MiB, each a request of its own that is tried again as a whole. All blocks must be of the same version (`If-Match`): when the object is replaced meanwhile, the read ends with a `Transient` error. Go reads all in one request and gets the old version to its end **[diff]**. A negative offset is refused, as on a local store; Go reads from the start **[diff]**. An offset at or after the end is an error, as in Go.
-- After a 404 to `HEAD` the bucket is asked for, unless it answered in the last 60 s. If it is missing too, `size`, `exists` and `sync` fail with `StoreNotFound`. If that question gets no answer, the object counts as missing, as in Go.
-- Listings leave out objects whose name is not a valid key, such as `dir/`, and everything outside the configured prefix. `list_unusable` reports them, but not empty objects that end in `/`. A level leaves out directories that begin with a dot.
+- The keys are asked for at the start of every operation and for each part and block (`Keys`), so they can change while the server runs. The tries of one request use the same.
+- An upload sends parts of 16 MiB and holds what is left over, up to one part, besides the piece it was just given; the parts are larger when the declared size needs more than 10,000 of them. A size that is not the declared one is an error before the object appears. After a part that failed, the upload is over. When it ends early its parts are deleted, also when the task was cancelled. If that request fails, they stay and cost money until `settle` for this key; a rule of the bucket for incomplete uploads removes them, too.
+- An object is read in blocks of 8 MiB, each a request of its own that is tried again as a whole. All blocks must be of the same version (`If-Match`): and the version and size in each answer are compared, too. When the object is replaced or deleted meanwhile, the read ends with an error, and the caller must start from the beginning. Go reads all in one request **[diff]**. An object of more than one block is refused when the store sends no `ETag`. A negative offset is refused, as on a local store; Go reads from the start **[diff]**. From the end on there is nothing to read, as on a local store; Go fails with `InvalidRange` **[diff]**.
+- After a 404 to `HEAD` the bucket is asked for, unless it answered in the last 60 s. If it is missing too, `size`, `exists` and `sync` fail with `StoreNotFound`. If that question gets no answer, the object counts as missing, as in Go, and the next look asks again.
+- Listings leave out objects whose name is not a valid key, such as `dir/`, and everything outside the configured prefix. `list_unusable` reports the former, but not empty objects that end in `/`. A level leaves out directories that begin with a dot, and is an error when the store does not list by directory.
 - `sync` only checks that the object is there; `sync_removed`, `remove_dir`, `delete_staged`, `check_names` and `admit_names` do nothing, and `list_staged` is empty: an object store makes a change durable before it answers, has no directories, and keeps every spelling apart. `adopt` is refused with `Unsupported`.
-- Kinds of errors: `NoSuchKey` is `ObjectNotFound`, `NoSuchBucket` is `StoreNotFound`, 401 and 403 are `Denied`, 507 is `NoSpace`, a cancelled request is `Caller`, and what may work later is `Transient`.
+- Kinds of errors: `NoSuchKey` is `ObjectNotFound`, `NoSuchBucket` is `StoreNotFound`, 401 and 403 are `Denied`, 507 is `NoSpace`, a cancelled request is `Caller` unless it can have changed something (then `OutcomeUnknown`), and what may work later is `Transient`.
 
 **Deletes**: a missing object counts as deleted, a missing bucket is an error. Many are deleted with 1,000 names per request. Each name that the store refuses, or does not mention, is reported; Go asks in quiet mode and cannot notice the latter **[diff]**. After a request that failed as a whole, no other is sent. An empty key is refused by every request, because its address is the bucket. A name with a control character goes alone, because XML cannot hold it.
 
@@ -162,7 +162,7 @@ Each needs a pinning test.
 | File name that starts with `.` | hidden from list and level **[run]** | returned **[run]** |
 | Level of a key that is a file | error `not a directory` **[run]** | empty **[run]** |
 | Read from past the end | empty, no error **[run]** | error, status 416 **[run]** |
-| Read from offset -1 | `negative offset: -1` **[run]** | the whole object **[run]** |
+| Read from offset -1 | `negative offset: -1` **[run]** | Go: the whole object **[run]**; here refused |
 | Size and exists on a directory | directory size and true **[run]** | none and false **[run]** |
 | Missing object | `file not found: <key>` **[run]** | `failed to read from S3: ...` **[run]** |
 | `.part` names in `list_unusable` | left out | reported |

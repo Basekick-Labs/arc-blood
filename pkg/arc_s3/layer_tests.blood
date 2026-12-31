@@ -4,7 +4,13 @@ namespace arc_s3
 priv struct Shop {
     objects: std.BTreeMap<str, (str, str)>
     /// By id: the key, the mark and the parts.
-    uploads: std.BTreeMap<str, (str, str, Vec<str>)>
+    uploads: std.BTreeMap<str, (str, str, std.BTreeMap<u64, str>)>
+    /// Whether answers have an ETag, and whether `If-Match` is looked at.
+    tags: bool
+    strict: bool
+    /// Whether a refusal repeats the keys, as some do; and the signatures of all requests.
+    echo: bool
+    signed: Vec<str>
     next: u64
     /// `METHOD key` of requests that fail, each once, with what happens.
     trouble: Vec<(str, Trouble)>
@@ -18,7 +24,7 @@ priv struct Shop {
 priv enum Trouble { Lost, Refuse, Broken }
 
 priv fn shop() -> std.sync.Shared<std.sync.Mutex<Shop>> {
-    std.sync.Shared.new_mutex(Shop { objects: std.BTreeMap.new(), uploads: std.BTreeMap.new(), next: 1, trouble: [], log: [], types: [], bucket: true })
+    std.sync.Shared.new_mutex(Shop { objects: std.BTreeMap.new(), uploads: std.BTreeMap.new(), tags: true, strict: true, echo: false, signed: [], next: 1, trouble: [], log: [], types: [], bucket: true })
 }
 
 priv fn reply(status: u16, body: str, headers: Vec<(str, str)> = []) -> http.ClientResponse {
@@ -59,15 +65,16 @@ priv fn serve(mut s: Shop, req: http.ClientRequest) -> http.ClientResponse {
                 return reply(200, "")
             }
             let .Some((k, mark, parts)) = s.uploads.remove(id) else { return no(404, "NoSuchUpload") }
-            parts.push(body)
+            let n = std.num.parse_u64(field(query, "partNumber")) catch { _ => 0 }
+            parts.insert(n, body)
             s.uploads.insert(id, (k, mark, parts))
-            reply(200, "", [("etag", "\"p\"")])
+            reply(200, "", [("etag", "\"p$n\"")])
         }
         .Post => {
             if query == "uploads=" {
                 let id = "u${s.next}"
                 s.next += 1
-                s.uploads.insert(id.clone(), (key, req.headers.get(UPLOAD_MARK) ?? "", []))
+                s.uploads.insert(id.clone(), (key, req.headers.get(UPLOAD_MARK) ?? "", std.BTreeMap.new()))
                 return reply(200, "<InitiateMultipartUploadResult><UploadId>$id</UploadId></InitiateMultipartUploadResult>")
             }
             if query == "delete=" {
@@ -80,7 +87,15 @@ priv fn serve(mut s: Shop, req: http.ClientRequest) -> http.ClientResponse {
                 return reply(200, "$out</DeleteResult>")
             }
             let .Some((k, mark, parts)) = s.uploads.remove(id) else { return no(404, "NoSuchUpload") }
-            s.objects.insert(k, (std.text.join(parts, ""), mark))
+            let text = ""
+            for x in body.split("<PartNumber>") {
+                let .Ok(end) = (try x.find("</PartNumber>")) else { continue }
+                let n = std.num.parse_u64(x[..end]) catch { _ => 0 }
+                let .Some(part) = parts.get_cloned(n) else { return no(400, "InvalidPart") }
+                if !x.contains("p$n") { return no(400, "InvalidPart") }
+                text.push(part)
+            }
+            s.objects.insert(k, (text, mark))
             reply(200, "<CompleteMultipartUploadResult><ETag>e</ETag></CompleteMultipartUploadResult>")
         }
         .Delete => {
@@ -92,9 +107,9 @@ priv fn serve(mut s: Shop, req: http.ClientRequest) -> http.ClientResponse {
             if key.is_empty() && !query.is_empty() { return listing(s, query) }
             if key.is_empty() { return reply(200, "") }
             let .Some((text, mark)) = s.objects.get_cloned(key) else { return if req.method == .Head { reply(404, "") } else { no(404, "NoSuchKey") } }
-            let etag = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))
+            let etag = if s.tags { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))) } else { "" }
             if req.method == .Head { return reply(200, "", [("content-length", "${text.len()}"), ("etag", etag), (UPLOAD_MARK, if mark.is_empty() { "none" } else { mark.clone() })]) }
-            if (req.headers.get("if-match") ?? etag) != etag { return no(412, "PreconditionFailed") }
+            if s.strict && (req.headers.get("if-match") ?? etag) != etag { return no(412, "PreconditionFailed") }
             let range = (req.headers.get("range") ?? "bytes=0-").replace("bytes=", "").split("-")
             let from = std.num.parse_u64(range[0]) catch { _ => 0 }
             if from >= text.len() { return no(416, "InvalidRange") }
@@ -136,8 +151,9 @@ priv layer Open(s: std.sync.Shared<std.sync.Mutex<Shop>>): http.Client {
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
         let r = s.with_mutex { mut x =>
             let rest = req.url["http://arc-data.minio.local".len()..].clone()
-            let what = "${req.method} $rest".replace("Method.", "")
+            let what = if req.method == .Head && rest.len() <= 1 { "HeadBucket" } else { "${req.method} $rest".replace("Method.", "") }
             x.log.push(what.clone())
+            x.signed.push(req.headers.get("authorization") ?? "")
             if req.headers.get("content-type") is .Some(t) { x.types.push(t) }
             let trouble: Option<Trouble> = .None
             for i in 0..x.trouble.len() {
@@ -148,7 +164,7 @@ priv layer Open(s: std.sync.Shared<std.sync.Mutex<Shop>>): http.Client {
                 }
             }
             let answer: Option<http.ClientResponse> = match trouble {
-                .Some(.Refuse) => .Some(no(403, "AccessDenied"))
+                .Some(.Refuse) => .Some(if x.echo { reply(403, "<Error><Code>AccessDenied</Code><Message>KEYCANARY SECRETCANARY</Message></Error>") } else { no(403, "AccessDenied") })
                 .Some(.Broken) => .None
                 .Some(.Lost) => {
                     let _ = serve(mut x, req)
@@ -283,6 +299,10 @@ test "uploads on S3" {
                 // The answer to the last request is lost, but the object is there.
                 trouble(s, [("Post /pre/a?uploadId", .Lost)])
                 assert send_up("a", ["four"], storage.WriteOpts {}) == "ok" && text_of(.Cold, "a") == "four"
+                // A part whose answer was lost is sent again, and is there once.
+                trouble(s, [("Put /pre/a?partNumber=2", .Lost)])
+                assert send_up("a", ["0123", "4567", "89"], storage.WriteOpts {}) == "ok" && text_of(.Cold, "a") == "0123456789"
+                assert send_up("a", ["four"], storage.WriteOpts {}) == "ok"
                 // It never arrived.
                 let never: Vec<(str, Trouble)> = [("Post /pre/a?uploadId", .Broken), ("Post /pre/a?uploadId", .Broken), ("Post /pre/a?uploadId", .Broken)]
                 trouble(s, never)
@@ -292,6 +312,13 @@ test "uploads on S3" {
                 assert text_of(.Cold, "a") == "four"
                 trouble(s, [("Put /pre/a?part", .Refuse)])
                 assert send_up("a", ["five"], storage.WriteOpts {}) == "Denied"
+                // Nothing is completed after a part that failed, whatever the caller does.
+                let w = storage.Storage.begin(.Cold, "a", storage.WriteOpts {})?
+                trouble(s, [("Put /pre/a?part", .Refuse)])
+                let first = said(try storage.Storage.push(mut w, b"lost!"))
+                let second = said(try storage.Storage.push(mut w, b"more!"))
+                let last = said(try storage.Storage.commit(move w))
+                assert (first, second, last) == ("Denied", "Other", "Other") && text_of(.Cold, "a") == "four"
                 trouble(s, [("Post /pre/a?uploads", .Refuse)])
                 assert send_up("a", ["five"], storage.WriteOpts {}) == "Denied"
             }
@@ -359,6 +386,13 @@ test "a missing bucket is not a missing object" {
                 s.with_mutex { mut x => x.log = [] }
                 assert !storage.Storage.exists(.Cold, "k")?
                 assert s.with_mutex { x => x.log.clone() } == ["Head /pre/k"]
+                std.tasks.sleep(std.time.Duration { ns: 61_000_000_000 })?
+                s.with_mutex { mut x => x.log = [] }
+                // A question without an answer is not taken for "the bucket is there".
+                trouble(s, [("HeadBucket", .Broken), ("HeadBucket", .Broken), ("HeadBucket", .Broken)])
+                assert !storage.Storage.exists(.Cold, "k")?
+                s.with_mutex { mut x => { x.bucket = false; x.trouble = [] } }
+                assert said(try storage.Storage.exists(.Cold, "k")) == "StoreNotFound"
             }
         }
     }
@@ -418,16 +452,45 @@ test "reading piece by piece" {
                 let r = storage.Storage.open(.Cold, "big", 1)?
                 assert piece_of(mut r, 100) == "bcdef"
                 s.with_mutex { mut x => x.objects.insert("pre/big", ("other", "")) }
-                assert piece_of(mut r, 10) == "Transient"
+                assert piece_of(mut r, 10) == "Other" && piece_of(mut r, 10) == "Other"
                 storage.Storage.close(move r)
-                // As in Go, from the end on it is an error, but an empty object can be read.
-                match move (try storage.Storage.open(.Cold, "k", 11)) {
-                    .Ok(r) => {
-                        storage.Storage.close(move r)
-                        assert false
+                // The same with a store that does not look at the version: it is compared here, too.
+                for tags in [true, false] {
+                    s.with_mutex { mut x =>
+                        x.objects.insert("pre/big", ("abcdefghij", ""))
+                        x.strict = false
+                        x.tags = tags
                     }
-                    .Err(e) => assert e.text.contains("InvalidRange")
+                    if !tags {
+                        assert text_of(.Cold, "big") == "Other" && text_of(.Cold, "k") == "Other"
+                        continue
+                    }
+                    let r = storage.Storage.open(.Cold, "big", 0)?
+                    assert piece_of(mut r, 5) == "abcde"
+                    s.with_mutex { mut x => x.objects.insert("pre/big", ("0123456789", "")) }
+                    assert piece_of(mut r, 10) == "Other"
+                    storage.Storage.close(move r)
                 }
+                s.with_mutex { mut x =>
+                    x.objects.insert("pre/small", ("abc", ""))
+                    x.strict = true
+                }
+                assert text_of(.Cold, "small") == "abc"
+                s.with_mutex { mut x => x.tags = true }
+                // Deleted while it is read.
+                let r = storage.Storage.open(.Cold, "big", 0)?
+                assert piece_of(mut r, 5) == "abcde"
+                assert said(try storage.Storage.delete(.Cold, "big")) == "ok"
+                assert piece_of(mut r, 5) == "ObjectNotFound"
+                storage.Storage.close(move r)
+                // From the end on there is nothing, as on a local store.
+                for from in [11i64, 12, 1_000_000] {
+                    let r = storage.Storage.open(.Cold, "k", from)?
+                    assert piece_of(mut r, 4) == ""
+                    storage.Storage.close(move r)
+                }
+                trouble(s, [("Head /pre/k", .Refuse)])
+                assert opens(.Cold, "k", 11) == "Denied"
                 storage.Storage.write(.Cold, "e", b"")?
                 let r = storage.Storage.open(.Cold, "e", 0)?
                 assert piece_of(mut r, 4) == ""
@@ -443,7 +506,41 @@ test "the settings of a store" {
         let twice = at_shop()
         twice.push(at_shop()[0].clone())
         assert (try open_buckets(twice)) is .Err(e) && e.text == "storage: store StoreId.Cold is configured twice"
+        for (p, ok) in [(Pieces {}, true), (Pieces { part: 0 }, false), (Pieces { block: 0 }, false), (Pieces { part: 18_446_744_073_709_551_615 }, false), (Pieces { block: 18_446_744_073_709_551_615 }, false)] { assert (try check_pieces(p)) is .Ok(_) == ok }
         assert (try open_buckets([S3Store { id: .Hot, place: Place { bucket: "" } }])) is .Err(_)
         assert (try open_buckets([S3Store { id: .Hot, place: Place { bucket: "arc-data" }, prefix: "a b" }])) is .Err(_)
     }
+}
+
+test "no key in an error text, and keys that change" {
+    let s = shop()
+    defer std.sync.Shared.release_mutex(move s)
+    let secret: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("SECRETCANARY")
+    defer std.sync.Shared.release_mutex(move secret)
+    provide { std.sys.MemFs, Marks, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        provide { storage.Storage.Local([]), Turning(secret), Open(s) } {
+            provide { S3Storage(at_shop(), Pieces { part: 4, block: 5 }) } {
+                s.with_mutex { mut x => x.echo = true }
+                let all: Vec<(str, Trouble)> = []
+                for what in ["Put", "Get", "Delete", "Post", "Head"] { all.push((what.clone(), .Refuse)) }
+                trouble(s, all)
+                let texts = ""
+                for r in [try storage.Storage.write(.Cold, "k", b"x"), (try storage.Storage.read(.Cold, "k")).map({ move _ => () }), try storage.Storage.delete(.Cold, "k"), try storage.upload(.Cold, "k", storage.WriteOpts {}) { mut _w => .Ok(()) }, try storage.Storage.sync(.Cold, "k")] {
+                    if r is .Err(e) { texts.push("${e.text}\n") }
+                }
+                assert texts.split("StatusCode: 403").len() == 6 && !texts.contains("CANARY")
+                s.with_mutex { mut x => { x.signed = []; x.trouble = [] } }
+                storage.Storage.write(.Cold, "k", b"x")?
+                secret.with_mutex { mut x => x = "OTHER" }
+                storage.Storage.write(.Cold, "k", b"x")?
+                let signed = s.with_mutex { x => x.signed.clone() }
+                assert signed.len() == 2 && signed[0] != signed[1]
+            }
+        }
+    }
+}
+
+/// Keys that a test can change.
+priv layer Turning(secret: std.sync.Shared<std.sync.Mutex<str>>): Keys {
+    fn current(_on: storage.StoreId) -> Credentials { Credentials { key_id: "KEYCANARY", secret: secret.with_mutex { x => x.clone() } } }
 }
