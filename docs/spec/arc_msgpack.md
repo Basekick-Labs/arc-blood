@@ -239,28 +239,34 @@ body fails with `BadPayload`, 400), `Payload.check` (drops by name, plain rows a
 database, the name of every one of `Decoded.measurements` and then the permission for each, and calls `Decoded.parts`, which types the
 columns. This keeps Go's order of answers: a bad name or a missing permission wins over a value that does not fit.
 
-- Every payload is decoded once, by one decoder. Go's typed columnar decoder has no answers of its own, so only the choice between its two row readers is ported (`plain.blood`).
+- `read_direct` goes first. It reads a body whose items are all columnar straight into typed columns, and leaves any other body, and every bad one, to the steps above. It has no answers of its own, so it can only be faster, not different.
+- It takes all that Go's typed columnar decoder takes, and also columns of over 1,048,576 values, binary columns and items without times. `Direct.typed` says which of the two it was, for `typed_decode_hits` and `typed_decode_misses`.
+- Which of Go's two row readers takes a body is decided in `plain.blood`.
 - `Parts.late` are rows lost while rows become columns. Go sorts them together with refused batches, after the drops of `Decoded`.
 - Where Go's answer depends on map order, the port uses byte order: the column in a length or type error, the column of a clash, and the order in which measurements are written.
 
 **Check against Go**: 666 requests in the tests, and 150,000 random requests in a separate run (rows, columnar items, nested batches, odd
 types, timestamps over the whole range, damaged bytes). They match, apart from the differences listed in this document and requests whose answer in Go is random.
+Of 451,400 bodies, half of them bodies for the typed columnar decoder with bytes changed, the port counts exactly those as typed that Go does, and
+its two readers give the same for all 111,833 that `read_direct` takes.
 
-**Memory limit, for now.** A decoded value takes far more memory than its bytes in the body, so a write is refused when decoding it
-would take more than 256 MB (413), or when all writes being decoded would take more than 1 GB together (503 with `Retry-After: 1` and
+**Memory limit.** A decoded value takes far more memory than its bytes in the body, so a write is refused when reading it
+would take more than 512 MB (413), or when all writes being read would take more than 1 GB together (503 with `Retry-After: 1` and
 `X-Arc-Ingest-Refused: write_bytes_in_flight`). Go has no such limit: its `ingest.max_write_bytes_in_flight` counts body bytes and is off
-by default. The estimate (`memory.blood`):
+by default. The estimates (`memory.blood`):
 
-- for each byte of the body 2, for each value 72, for each map or array 512, for each nil 24 more;
-- for a text 48 and 3 for each of its bytes more, and 12 more for each byte of a text that is not UTF-8, because repair makes it longer;
-- for rows: 400 for each value of `f`, 5 for each byte of the text that a tag value of another type becomes, 200 for each key of the widest row, and
-  for the columns they make 25 for each cell (60 for text), 900 for each column and 1024 for each measurement;
-- a compressed body is decompressed into rooms that grow up to a quarter of the limit, each counted three times. A larger one gets the 413.
+- `read_direct`: for each value 18, for a text or nil 24 more, for each byte of a text 2 (3 in texts of 1 KB and more), for each column 560. A table of
+  numbers takes about 16 bytes for each value, so its memory follows its size.
+- Decoded values: for each byte of the body 2, for each value 72, for each map or array 512, for each nil 24 more, for a text 48 and 3 for each of its bytes more.
+- Both: 12 more for each byte of a text that is not UTF-8, because repair makes it longer.
+- Rows: 200 for each item, 400 for each value of `f`, 5 for each byte of the text that a tag value of another type becomes, 200 for each key of the widest row, and
+  for the columns they make 25 for each cell (60 for text), 900 for each column and 1024 for each measurement.
+- A compressed body is decompressed into rooms that grow up to an eighth of the limit (64 MB), each counted three times. A larger one gets the 413.
 
-It was compared with the peak that the process really reached, less the body as received (which is not counted) and 3 MB for the process, for about 90
-bodies, among them ones built to beat it: it was above that peak for each. The limit refuses, for example, a columnar body with more than about 2.9 million
-floats (27 MB), about 100,000 rows in one request, or one row with more than about 200,000 fields. Conformance cases stay far below it. A reader
-that writes columnar bodies straight into typed columns comes next; the limit is then raised for them.
+They were compared with the peak that the process really reached, less the body as received (which is not counted) and 3 MB for the process, for about 100
+bodies, among them ones built to beat them: they were above that peak for each. A columnar body of 99 MB passes, with numbers or with short texts. The limit refuses, for
+example, a columnar body with more than about 29 million numbers, about 200,000 rows in one request, one row with more than about 400,000 fields, or a compressed
+body of more than 64 MB decompressed. Conformance cases stay far below it.
 
 **Long names.** Answers quote at most the first 1,024 bytes of a measurement name, followed by `...`. Go quotes all of it, so that its answer can be five times the request.
 
@@ -275,8 +281,7 @@ Open: the admission budget, `known_columns` (with the `_schema/` slice of ingest
 3. The write route, `/spec` and `/stats`, with gzip and zstd. Done; the server mounts it when the shared write of `pkg/ingest` is there. Until later slices:
    - `x-arc-wait: visible` always gets the 403 of a server that has the feature turned off, whatever `ingest.wait_visible_enabled` says.
    - No name is reserved for the Iceberg warehouse, and known columns are not looked up. Metrics are not counted.
-   - `typed_decode_hits` counts every columnar body, also one whose values send Go to its generic reader.
-4. A reader from columnar bodies straight into typed columns, which also decides hits and misses as Go does.
+4. A reader from columnar bodies straight into typed columns, which also decides hits and misses as Go does. Done.
 5. Raw WAL payloads and replay.
 6. Stored-type conflicts and known columns.
 7. Sorted merge.
