@@ -149,7 +149,8 @@ fn go_arch() -> str { if std.os.host_arch_raw() is .Some(.X86_64) { "amd64" } el
 /// Opens the shared database `arc.db`, which every unit may use, also while authentication is off.
 /// Then it prepares authentication and hands over to the units. Everything is taken down in the
 /// reverse order: requests, what units hold in memory, background tasks, auth's last writes, the database.
-fn serve_with_database(start: Start, db: duckdb.Db, signals: std.sys.SignalWatcher) needs {
+fn serve_with_database(start: Start, licensed: Option<license.License>, db: duckdb.Db, signals: std.sys.SignalWatcher) needs {
+    license.Time,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
     std.tasks.Tasks, std.Log, arc_log.Recent, arc_metrics.Metrics, server.LastLines, duckdb.Native, storage.Storage,
 } fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, sql.Error } {
@@ -168,7 +169,7 @@ fn serve_with_database(start: Start, db: duckdb.Db, signals: std.sys.SignalWatch
         defer let_go_of_log(move own)
         if !start.tokens.enabled {
             std.Log.warn("Authentication is DISABLED - all endpoints are public")
-            let on = Enabled { monitor: move views, auth: false, lifecycle: move unit }
+            let on = Enabled { monitor: move views, auth: false, license: licensed.clone(), lifecycle: move unit }
             provide { auth.Tokens.Off, auth.Access.ByToken, server.Gate.Open } { with_log(start, own, db, signals, started_ns, on)? }
             return
         }
@@ -176,41 +177,57 @@ fn serve_with_database(start: Start, db: duckdb.Db, signals: std.sys.SignalWatch
         if !ready.banner.is_empty() { std.sys.Stdio.eprintln(ready.banner) }
         let (ttl, size) = (s.int("auth.cache_ttl"), s.int("auth.max_cache_size"))
         std.Log.info("Authentication enabled", [.Str("db_path", configured), .Int("cache_ttl", ttl), .Int("max_cache_size", size)])
-        let on = Enabled { monitor: move views, auth: true, lifecycle: move unit }
+        let on = Enabled { monitor: move views, auth: true, license: licensed.clone(), lifecycle: move unit }
         provide { auth.Tokens.Database(auth.TokensConfig { cache_ttl_seconds: ttl, max_cache_size: size, slow_checks: start.slow_checks, platform_id: ready.platform_id }) } {
             provide { auth.Gate(s.flag("auth.metrics_public")), auth.Access.ByToken } { with_log(start, own, db, signals, started_ns, on)? }
         }
     }
 }
 
-/// Opens the query engine and the storage, and serves. The log is ready, and writes what is waiting when this returns.
+/// Finds the license, then serves. The log is ready, and writes what is waiting when this returns.
 fn run_with_log(start: Start, signals: std.sys.SignalWatcher) needs {
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
+    std.tasks.Tasks, std.Log, arc_log.Recent, arc_metrics.Metrics, server.LastLines, duckdb.Native, machine.Native,
+} fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, duckdb.Error, sql.Error } {
+    log_start(start.loaded)
+    let path = clock_path(start.loaded.settings)
+    let mark = license.read_mark(path)
+    warn_clock_set_back(mark)
+    provide { license.Time.Kept(path, mark), license.Machine.This } { open_and_serve(start, find_license(start.loaded.settings, { path, now => try license.load_offline(path, now) }), signals)? }
+    std.Log.info("Graceful shutdown completed")
+}
+
+/// Opens the query engine and the storage, and serves.
+fn open_and_serve(start: Start, licensed: Option<license.License>, signals: std.sys.SignalWatcher) needs {
+    license.Time, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
     std.tasks.Tasks, std.Log, arc_log.Recent, arc_metrics.Metrics, server.LastLines, duckdb.Native,
 } fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, duckdb.Error, sql.Error } {
     let core = start.loaded.core
-    log_start(start.loaded)
-    let db = query.open_database(query_settings(start.loaded)?) catch {
+    let limit = thread_limit(licensed)
+    let db = query.open_database(query_settings(start.loaded, limit)?) catch {
         std.sys.IoError { path, kind } => fail CannotStart { text: "Cannot use database.temp_directory $path: ${kind.message()}" }
         e => fail e
     }
     defer duckdb.close(db)
     std.Log.info("DuckDB is open", [.Str("duckdb_version", duckdb.scalar_text(db, "SELECT version()")?)])
+    let asked = start.loaded.settings.int("database.thread_count")
+    if limit > 0 && (asked <= 0 || asked > limit.to_i64()) && duckdb.scalar_text(db, "SELECT current_setting('threads')::VARCHAR")? == "$limit" {
+        std.Log.info("License core limit applied to DuckDB threads", [.Uint("duckdb_threads", limit.to_u64())])
+    }
     // Before authentication: a start that fails here must not have created and shown the first token.
     try {
-        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: core.storage_path.clone() }]) } { serve_with_database(start, db, signals)? }
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: core.storage_path.clone() }]) } { serve_with_database(start, licensed, db, signals)? }
     } catch {
         storage.Error { text, .. } => fail CannotStart { text: "Cannot open storage.local_path ${core.storage_path}: $text" }
         _ => ?
     }
-    std.Log.info("Graceful shutdown completed")
 }
 
 layer RestOf(outlet: arc_log.Outlet): server.LastLines needs { std.sys.Clock } { fn write() { let _ = outlet.finish() } }
 
 fn run() needs {
     std.sys.Env, std.sys.Fs, std.sys.FsSys, std.os.Libc, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
-    std.sys.Process, std.sys.Random, std.tasks.Tasks, duckdb.Native,
+    std.sys.Process, std.sys.Random, std.tasks.Tasks, duckdb.Native, machine.Native,
 } fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, duckdb.Error, sql.Error } {
     let start = read_settings()?
     check_address(start.loaded.core)?
@@ -237,7 +254,7 @@ fn run() needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.tasks.PoolTasks, duckdb.Native } {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.tasks.PoolTasks, duckdb.Native, machine.Native } {
         // The server starts itself this way for each compaction job. It reads no settings.
         if std.sys.Env.arg(0) is .Some(word) && word == "compact" {
             let args: Vec<str> = []

@@ -8,6 +8,8 @@ pub struct Enabled {
     pub monitor: monitor.Settings
     /// `auth.enabled`.
     pub auth: bool
+    /// A license that was valid at the start. It can expire while the server runs.
+    pub license: Option<license.License>
     pub lifecycle: lifecycle.Settings
 }
 
@@ -64,7 +66,7 @@ layer query.Anchors.Known: query.Anchors needs { ingest.Schemas, storage.Storage
 /// Puts the write-ahead log below the units, or its stand-in when it is off.
 fn with_log(start: Start, own: Option<OwnLog>, db: duckdb.Db, signals: std.sys.SignalWatcher, started_ns: u64, on: Enabled)
     needs {
-        server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, auth.Access, sql.Db, std.Log, arc_log.Recent, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+        license.Time, server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, auth.Access, sql.Db, std.Log, arc_log.Recent, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
         std.sys.Process, std.sys.Fs, std.sys.Random, std.tasks.Tasks, duckdb.Native, storage.Storage,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost }
@@ -81,7 +83,7 @@ fn with_log(start: Start, own: Option<OwnLog>, db: duckdb.Db, signals: std.sys.S
 /// It creates its tables in `serve_with_database`, before the first token is made.
 fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: arc_import.ImportOptions, own: Option<OwnLog>, db: duckdb.Db, signals: std.sys.SignalWatcher, started_ns: u64, on: Enabled)
     needs {
-        server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, auth.Access, sql.Db, std.Log, arc_log.Recent, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+        license.Time, server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, auth.Access, sql.Db, std.Log, arc_log.Recent, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
         std.sys.Process, std.sys.Fs, std.sys.Random, std.tasks.Tasks, duckdb.Native, storage.Storage, wal.Wal,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost }
@@ -167,7 +169,7 @@ fn is_memory_size(text: str) -> bool {
 }
 
 /// The `database.*` settings for the query engine.
-fn query_settings(loaded: arc_config.Loaded) -> query.Settings fails { CannotStart } {
+fn query_settings(loaded: arc_config.Loaded, max_threads: u32) -> query.Settings fails { CannotStart } {
     let s = loaded.settings
     let cache: query.FileCache = match s.text("database.external_file_cache").trim().lower() {
         "auto" => .Auto
@@ -184,6 +186,7 @@ fn query_settings(loaded: arc_config.Loaded) -> query.Settings fails { CannotSta
         max_connections: database_connections(loaded.core.database_connections).to_u32()
         memory_limit: memory
         thread_count: std.num.clamp(s.int("database.thread_count"), 0, MAX_THREADS).to_u32()
+        max_threads
         temp_directory: loaded.core.temp_directory.clone()
         preserve_insertion_order: s.flag("database.preserve_insertion_order")
         allocator_background_threads: s.flag("database.allocator_background_threads")
@@ -236,7 +239,7 @@ fn may_begin(begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>) -> boo
 /// holds, the other tasks, and then the tasks of the log, because every flush reports to them.
 fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>)
     needs {
-        server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, wal.Replay, wal.Flusher, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        license.Time, server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, wal.Replay, wal.Flusher, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
@@ -263,7 +266,7 @@ fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, o
 fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>,
     begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>)
     needs {
-        server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, wal.Replay, wal.Flusher, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        license.Time, server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, wal.Replay, wal.Flusher, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
@@ -271,8 +274,11 @@ fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatch
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         // Before `serve`, because a task that is forked while others block may start late.
-        if on.auth { tasks.push_linear(fork { if may_begin(begin, refused) { scope { auth.run_background(std.tasks.scope_token()) } } }) }
         tasks.push_linear(fork { if may_begin(begin, refused) { ingest.run_background() } })
+        // Without a license it ends at once.
+        tasks.push_linear(fork { if may_begin(begin, refused) { scope { follow_license(on.license, std.tasks.scope_token()) } } })
+        // Last, and the only one with a condition: the compiler refuses a fork that follows it.
+        if on.auth { tasks.push_linear(fork { if may_begin(begin, refused) { scope { auth.run_background(std.tasks.scope_token()) } } }) }
         defer {
             std.tasks.scope_token().cancel()
             Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok<()>(move t) }

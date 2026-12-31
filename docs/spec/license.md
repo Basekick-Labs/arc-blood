@@ -31,7 +31,7 @@ A trial (`customer_id` starting `trial-`) ends at its signed expiry. A paid lice
 ## Interface
 
 `service license.Gate`: `allows(feature)`, `writes_stopped()`, `phase()`. Layers: `Unlicensed` (every gate closed) and
-`Licensed(license)`, which tests use with `Time.Host` and `std.sys.Clock.Fixed` or `Test`. The app provides `Unlicensed` until verification lands.
+`Licensed(license)`, which tests use with `Time.Host` and `std.sys.Clock.Fixed` or `Test`. The app does not provide a gate yet: the first route or unit behind one brings it.
 
 A route behind a gate checks authentication first, then the license. The refusal text belongs to the route's unit.
 
@@ -65,15 +65,27 @@ the same phase on three days. The review compared 341 more.
 - Only times that the host did not make raise the mark: the signed issue time of a license, later the `Date` of the license server. It moves on by the
   time that passes while the server runs, and is saved when it moved by a minute. A file that is missing or cannot be read is no mark.
 - The watcher looks every 30 s. It logs each new phase, repeats the warning every hour on grace days 4 to 6, and saves the mark. It says once that the
-  mark cannot be saved. With a saved mark more than five minutes ahead of the host's clock, the start logs a warning (`main.go:338`; not wired yet).
+  mark cannot be saved. With a saved mark more than five minutes ahead of the host's clock, the start logs a warning (`main.go:338`).
 - `license.Time` is the clock and `license.watch(license, component, stop)` the task. `Licensed` asks `Time`; tests provide `Time.Host`.
 - **Difference:** the file is also flushed to the disk before it replaces the old one, and keeps the permissions of the old one. A mark is read by the
   same rules for times as a license, above, so the same odd forms differ. `expires_at` in the log is in UTC; Go keeps the offset that was signed.
 
+## The start of the server (`app/license.blood`, `main.go:333-440`)
+
+- The license is looked for before DuckDB opens. No problem with it stops the start: Arc then runs without a license, and one warning ends with
+  `enterprise features disabled`. `license.file_path` wins over `license.key`, also when the file is rejected.
+- **Difference:** `license.file_path` and `license_clock.json` are read only when they are regular files, of at most 1 MiB and 4 KiB. A pipe would keep the start waiting,
+  and a stop signal could not end it. A network file system that does not answer still can.
+- `max_cores` lowers DuckDB's number of threads and never raises it: DuckDB is asked for its own choice, which follows the CPU limit of a container. A license that expires while the server runs keeps this limit until the restart, as in Go.
+- **Difference:** `license.key` alone has no effect yet, and the log says so without showing the key. Go's line that invites to try Arc Enterprise is
+  left out, and so is `offline license loaded and verified` (`site_license`). `features` is one text in the log instead of a list. The line about the thread
+  limit has only `duckdb_threads`.
+- **Difference, for now:** Go refuses writes with 503 on grace days 7 to 14 (`ingest/refusal.go`). The port takes them, so the texts of the watcher do not
+  announce a stop, and `writes_stop_at` is left out. The phase is still called `writes_stopped`.
+
 ## Still to port
 
-1. A layer in `app/` that gives `license.Machine` the value of `machine.fingerprint`, and the start of the server with `license.file_path` (which wins over `license.key`): `read_mark`, `load_offline`, then
-   `Time.advance(signed.issued_at)`, without which there is never a mark, then `watch`. Nothing calls them yet.
+1. The refusal of writes on grace days 7 to 14.
 2. Activation, periodic validation and the cache. `watch` follows one license; with a renewed one, end the old task before the next one starts. Tests use a fake server and keys made for the test. No license, key or response is committed.
 3. The callback of the watcher that pauses MQTT.
-4. `max_cores`, which limits CPU use, DuckDB and the workers (`main.go:146-240`), and the license fields of `/health` and cluster status.
+4. `max_cores` for the server's own threads, the flush workers and compaction (`main.go:146-240`), and the license fields of `/health` and cluster status.
