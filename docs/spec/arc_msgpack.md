@@ -274,7 +274,7 @@ body of more than 64 MB decompressed. One value of another type in a large colum
 
 **`x-arc-wait`** is compared with `visible` in ASCII letters only: Go also takes `viſible`, and drops Unicode spaces around it.
 
-Open: the admission budget, `known_columns` (with the `_schema/` slice of ingest).
+Open: the admission budget.
 
 ## 11. Slices
 
@@ -282,10 +282,11 @@ Open: the admission budget, `known_columns` (with the `_schema/` slice of ingest
 2. Columnar items, rows, arrays, batches, drops, name filter, both row readers. Done, without a route.
 3. The write route, `/spec` and `/stats`, with gzip and zstd. Done. Until later slices:
    - `x-arc-wait: visible` always gets the 403 of a server that has the feature turned off, because the server does not start with `ingest.wait_visible_enabled` on yet.
-   - No name is reserved for the Iceberg warehouse, and known columns are not looked up. Metrics are not counted.
+   - No name is reserved for the Iceberg warehouse. Metrics are not counted.
 4. A reader from columnar bodies straight into typed columns, which also decides hits and misses as Go does. Done.
 5. Raw WAL payloads and replay.
-6. Stored-type conflicts and known columns.
+6. Stored spellings, and columns stored as text or bytes. Done: spellings are looked up only for valid names and for measurements that the caller may write, and all batches are checked before the first is written.
+   A column with values of several types is refused for that first, so the other batches of the request are written, where Go refuses all of it if the first value changes the stored column. Conflicts with stored date and time types are open.
 7. Sorted merge.
 8. Admission budget, visible wait, cluster forwarding.
 
