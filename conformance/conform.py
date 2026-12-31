@@ -115,6 +115,7 @@ KINDS = {
     "ms": lambda v, raw, *_: raw.isdigit() and _number(0, 60000)(v, raw),
     "file_mb": lambda v, raw, _, clock: bool(_NUM.fullmatch(raw)) and float(raw) * 1048576 in clock.sizes,
     "token": _rx(r"[A-Za-z0-9_\-]{43}="),           # 32 random bytes, base64url
+    "cq_id": _rx(r"cq-exec-[0-9a-f]{8}"),
     "token_prefix": _rx(r"[0-9a-f]{16}"),
     "pbkdf2": _rx(r"\$pbkdf2-sha256\$600000\$[A-Za-z0-9+/]{22}\$[A-Za-z0-9+/]{43}"),
 }
@@ -127,12 +128,13 @@ DEFAULT_RULES = {
     "uptime_sec": "uptime", "execution_time_ms": "ms", "duration_ms": "ms",
     "last_write_ok_at": "now_any", "created_at": "now_any", "updated_at": "now_any",
     "last_execution_time": "now_any", "execution_time": "now_any", "execution_duration_ms": "number0",
+    "execution_id": "cq_id", "executed_at": "now_s", "execution_time_seconds": "number0", "execution_duration_seconds": "number0",
     "token": "token", "new_token": "token",
 }
 TRAILER_RULES = {"arc-execution-time-ms": "ms"}
 # Columns of arc.db, by name.
 SQL_RULES = {"created_at": "sql_any", "updated_at": "sql_any", "execution_time": "sql_any",
-             "execution_duration_ms": "sql_number", "cutoff_date": "days_ago", "last_used_at": "sql_any", "expires_at": "sql_any",
+             "execution_duration_ms": "sql_number", "execution_duration_seconds": "sql_number", "execution_id": "cq_id", "cutoff_date": "days_ago", "last_used_at": "sql_any", "expires_at": "sql_any",
              "token_hash": "pbkdf2", "token_prefix": "token_prefix"}
 # date is a clock; the rest describe framing, which the client checks instead.
 IGNORED_HEADERS = {"date", "content-length", "transfer-encoding", "connection", "keep-alive"}
