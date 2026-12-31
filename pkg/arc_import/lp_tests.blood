@@ -1,0 +1,220 @@
+namespace arc_import
+
+priv fn lines(query: str, file: [u8]) -> Ask {
+    let body = std.bytes.of_str("--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.lp\"\r\n\r\n")
+    body.append_copy(file.to_vec())
+    body.append_copy(std.bytes.of_str("\r\n--x--\r\n"))
+    Ask { line: "POST /api/v1/import/lp?$query", headers: HEAD, body: move body }
+}
+
+test "lines of several measurements are written hour by hour" {
+    let file = "# a comment\ncpu,Host=a v=1,n=2i 1700006400\nmem used=5 1700000000\n\ncpu,Host=b v=2i 1700000000\nnot a point\ncpu,Host=c,v=x v=3 1700006401"
+    let zipped = std.compress.gzip.compress(file)
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } {
+        run(quiet(), ImportOptions {}, [lines("precision=s", "cpu,Host=a v=1,n=2i 1700006400\nmem used=5 1700000000\ncpu,Host=b v=2i 1700000000\n"), lines("precision=s&measurement=mem", zipped), stats()])?
+    }
+    assert r.answers[0].status == 200
+    assert r.answers[0].body.starts_with(r#"{"result":{"database":"db","measurements":["cpu","mem"],"rows_imported":3,"precision":"s","duration_ms":"#)
+    assert r.answers[1].body.contains(r#""measurements":["mem"],"rows_imported":1,"#)
+    assert r.answers[2].body == r#"{"stats":{"total_errors":0,"total_records":4,"total_requests":2},"status":"success"}"#
+    // The type of `v` comes from the first line of the file, whatever the order of the writes.
+    assert r.log == [
+        "open db",
+        "cpu [1700000000000000] Host=[b] n=[0][false] v=[2.0]",
+        "cpu [1700006400000000] Host=[a] n=[2] v=[1.0]",
+        "mem [1700000000000000] used=[5.0]",
+        "finish",
+        "open db",
+        "mem [1700000000000000] used=[5.0]",
+        "finish",
+    ]
+}
+
+test "a refused line protocol file writes nothing, and says why" {
+    let long = "k".repeat(200)
+    let cases: Vec<(str, str, u16, str)> = [
+        ("", "", 400, "file is empty"),
+        ("", "\n\n# x\nbroken", 400, "no valid line protocol records found in file"),
+        ("measurement=disk", "cpu v=1", 400, "no records found for measurement \"disk\""),
+        ("measurement=a.b", "cpu v=1", 400, "invalid measurement name \"a.b\": must start with a letter and contain only alphanumeric characters, underscores, or hyphens"),
+        ("precision=h", "cpu v=1", 400, "invalid precision \"h\": must be ns, us, ms, or s"),
+        ("", "m,time=1 time=1", 400, "measurement \"m\" has a tag named \"time\"; time is the timestamp and cannot be a tag or field key"),
+        ("", "m time=1", 400, "measurement \"m\" has a field named \"time\"; time is the timestamp and cannot be a tag or field key"),
+        ("", "m,_measurement=1 v=1", 400, "measurement \"m\" has a tag named \"_measurement\", a name kept for internal use"),
+        ("", "m _database=1", 400, "measurement \"m\" has a field named \"_database\", a name kept for internal use"),
+        ("", "m,a=1 a=2,a_value=3", 400, "measurement \"m\" has two keys on one line that both go to column \"a_value\" (a field named like a tag goes to \"<name>_value\")"),
+        ("", "m v=1\n1a v=1", 400, "invalid measurement name \"1a\" in LP data: must start with a letter and contain only alphanumeric characters, underscores, or hyphens"),
+        ("", "m Time=1", 400, "measurement \"m\" has a key \"Time\" that cannot be stored: a tag or field named \"time\" in any letter case (time is the timestamp)"),
+        ("", "m a=1\nm A=1", 400, "measurement \"m\" has columns \"a\" and \"A\", which differ only in letter case; rename one of them"),
+        ("", "m HOST=1", 400, "measurement \"m\" has columns \"Host\" and \"HOST\", which differ only in letter case; rename one of them"),
+        ("", "m v=1\nm v=\"x\"", 400, "column \"v\" of measurement \"m\" has float values and a string value x that cannot be stored with them"),
+        ("", "m v=1i\nm v=1e+30", 400, "column \"v\" of measurement \"m\" has integer values and a float64 value 1e+30 that cannot be stored with them"),
+        ("", "m v=t\nm v=2i", 400, "column \"v\" of measurement \"m\" has boolean values and a int64 value 2 that cannot be stored with them"),
+        ("", "m v=\"a\"\nm v=f", 400, "column \"v\" of measurement \"m\" has string values and a bool value false that cannot be stored with them"),
+        ("", "m v=18446744073709551615u", 400, "column \"v\" of measurement \"m\" has integer values and a uint64 value 18446744073709551615 that cannot be stored with them"),
+        ("", "m v=1\nsecret v=1", 403, "access denied: no write permission for db.secret"),
+        // Another spelling of a stored column is not told to a caller who may not write there.
+        ("", "secret HOST=1", 403, "access denied: no write permission for db.secret"),
+        ("", "m blob=\"x\"", 400, "column type change refused"),
+        ("", "a v=1\nm z=\"x\",blob=\"x\",a=\"x\"", 400, "column type change refused"),
+        ("", "m a\0b=1", 400, "that cannot be stored: "),
+        ("", "m $long=1", 413, "file exceeds maximum import size of 100 bytes (100B)"),
+    ]
+    let asks: Vec<Ask> = []
+    for (query, file, _, _) in cases { asks.push(lines(query, file)) }
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(quiet(), ImportOptions { max_size: 100 }, asks)? }
+    let i: u64 = 0
+    for (query, file, status, why) in cases {
+        let a = r.answers[i].clone()
+        let quoted = gocompat.json_str(std.bytes.of_str(why))
+        if a.status != status || !a.body.contains(quoted[1..quoted.len() - 1]) {
+            dbg("$query $file: ${a.status} ${a.body}")
+            assert false
+        }
+        i += 1
+    }
+    assert r.log.is_empty()
+}
+
+test "lines whose columns differ too much are refused, or stop the import" {
+    let file = ""
+    for i in 0..3_000 { file.push("m f$i=1 $i\n") }
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(quiet(), ImportOptions {}, [lines("", file)])? }
+    assert r.answers[0].status == 413 && r.answers[0].body.contains("write refused: its points carry so many different")
+    // The first piece of the file, which is written before the next one is refused.
+    let many = "ok v=1 1\n".repeat(480_000)
+    many.push(file)
+    let p = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(counting(), ImportOptions { window_bytes: 1 }, [lines("", many)])? }
+    assert p.answers[0].status == 500 && p.answers[0].body.starts_with("{\"error\":\"import stopped after writing ") && p.answers[0].body.contains("write refused: its points carry so many different")
+    assert p.log[p.log.len() - 1] == "give up"
+}
+
+test "the answer to a write that fails" {
+    let cases: Vec<(ingest.WriteError, u16, str)> = [
+        (.Closing, 503, "import rejected (retry): "),
+        (.Content { message: "no" }, 400, "{\"error\":\"no\"}"),
+        (.NotLogged { message: "disk" }, 503, "Write rejected (retry): "),
+    ]
+    for (e, status, why) in cases {
+        let s = quiet()
+        s.fail = .Some(e.clone())
+        s.times = 1
+        let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(move s, ImportOptions {}, [lines("", "m v=1 1")])? }
+        assert r.answers[0].status == status && r.answers[0].body.contains(why) && r.log == ["open db", "give up"]
+    }
+}
+
+/// The content of a file as its pieces give it, and the refusal if there is one.
+priv fn all_pieces(data: [u8], fault: Option<Fault>, max: u64) -> (Vec<u64>, Vec<u8>, str) {
+    let sizes: Vec<u64> = []
+    let text: Vec<u8> = []
+    let why = match try { read_pieces(data, fault, max, mut sizes, mut text)? } { .Ok(_) => "", .Err(f) => "${f.status} ${f.message}" }
+    (sizes, text, why)
+}
+
+priv fn read_pieces(data: [u8], fault: Option<Fault>, max: u64, mut sizes: Vec<u64>, mut text: Vec<u8>) fails { Failure } {
+    let p = Pieces.open(data, fault, max)?
+    while p.next(data, max, { => false })? is .Some(r) {
+        sizes.push(r.to - r.from)
+        text.append_copy(p.text(data, r).to_vec())
+    }
+}
+
+test "a file is read in pieces of whole lines, zipped or not" {
+    let most = 1_000_000_000u64
+    let file = std.bytes.of_str("${"0123456789\n".repeat(400_000)}${"x".repeat(5_000_000)}\n0123456789\nend")
+    let (sizes, text, why) = all_pieces(file, .None, most)
+    assert why.is_empty() && text == file
+    // A piece is longer when it needs to be for one line.
+    assert sizes == [4_194_300, 205_700, 5_000_015]
+    let zipped = std.compress.gzip.compress(file)
+    let (z_sizes, z_text, z_why) = all_pieces(zipped, .None, most)
+    assert z_why.is_empty() && z_text == file && z_sizes == sizes
+    // Two members count as one file.
+    let twice = zipped.clone()
+    twice.append_copy(std.compress.gzip.compress(b"more\n"))
+    assert all_pieces(twice, .None, most).1.len() == file.len() + 5
+    assert all_pieces(b"", .None, most).0.is_empty() && all_pieces(std.compress.gzip.compress(b""), .None, most).0.is_empty()
+}
+
+test "what is wrong with a file is told after its whole pieces" {
+    let most = 1_000_000_000u64
+    let file = std.bytes.of_str("0123456789\n".repeat(400_000))
+    let zipped = std.compress.gzip.compress(file)
+    let cut = "400 failed to read the uploaded file: unexpected EOF"
+    let (sizes, _, why) = all_pieces(file, .Some(.Cut), most)
+    assert sizes == [4_194_300] && why == cut
+    assert all_pieces(file, .Some(.TooLarge), most).2.starts_with("413 file exceeds maximum import size of 1000000000 bytes")
+    let (z_sizes, _, z_why) = all_pieces(zipped[..zipped.len() - 9], .None, most)
+    assert z_sizes == [4_194_300] && z_why == cut
+    // A cut upload is told as such, and content over the limit too.
+    assert all_pieces(zipped[..zipped.len() - 3], .Some(.TooLarge), most).2.starts_with("413 ")
+    assert all_pieces(zipped, .None, 4_399_999).2.starts_with("413 ") && all_pieces(zipped, .None, 4_400_000).2.is_empty()
+    let small = std.compress.gzip.compress(b"m v=1\n")
+    let faults: Vec<(Vec<u8>, str)> = [
+        (std.bytes.of_str("\x1f"), ""),
+        (small[..2].to_vec(), "400 failed to decompress gzip file: unexpected EOF"),
+        (small[..small.len() - 1].to_vec(), cut.clone()),
+    ]
+    for (data, expected) in faults { assert all_pieces(data, .None, most).2 == expected }
+    let padded = small.clone()
+    for n in 1..20u64 {
+        padded.push(0)
+        assert all_pieces(padded, .None, most).2.starts_with("400 failed to read the uploaded file: ")
+        if n == 5 { assert all_pieces(padded, .None, most).2 == cut }
+    }
+    let wrong = small.clone()
+    wrong[small.len() - 8] = wrong[small.len() - 8] ^ 1
+    assert all_pieces(wrong, .None, most).2 == "400 failed to read the uploaded file: gzip: invalid checksum"
+    let junk = small.clone()
+    junk.append_copy(b"junkjunkjunk")
+    assert all_pieces(junk, .None, most).2 == "400 failed to read the uploaded file: gzip: invalid header"
+    let long: Vec<u8> = Vec.filled(67_108_864, 'x')
+    assert all_pieces(long, .None, most).2 == "400 a line is longer than 67108864 bytes"
+    long[67_108_863] = '\n'
+    assert all_pieces(long, .None, most).2.is_empty()
+}
+
+test "the first value of a column decides its type for the whole file" {
+    // The second piece has only whole numbers for `v`, and the first only a fraction.
+    let file = "m v=1.5 1\n"
+    file.push("n w=1i 2\n".repeat(480_000))
+    file.push("m v=2i 3\n")
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(quiet(), ImportOptions {}, [lines("measurement=m", file)])? }
+    assert r.answers[0].status == 200 && r.log == ["open db", "m [0, 0] v=[1.5, 2.0]", "finish"]
+}
+
+test "more than a file can hold is refused before anything is written" {
+    let wide = ""
+    for i in 0..ingest.MAX_COLUMNS + 1 { wide.push("m c$i=1 1\n") }
+    let large = "m s=\"${"x".repeat(ingest.MAX_VALUE_BYTES + 1)}\" 1\n"
+    let fits = "m s=\"${"x".repeat(ingest.MAX_VALUE_BYTES)}\" 1\n"
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(counting(), ImportOptions {}, [lines("", wide), lines("", large), lines("", fits)])? }
+    assert r.answers[0].status == 400 && r.answers[0].body.contains("measurement \\\"m\\\" has more columns than a file can hold")
+    assert r.answers[1].status == 400 && r.answers[1].body.contains("column \\\"s\\\" of measurement \\\"m\\\" has a value larger than 32MB")
+    assert r.answers[2].status == 200 && r.log == ["open db", "m 1 rows", "finish"]
+}
+
+test "a server that stops does not begin to write" {
+    let s = quiet()
+    s.stopped = true
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(move s, ImportOptions {}, [lines("", "m v=1 1"), upload("measurement=m", "time,v\n1,1\n")])? }
+    for a in r.answers { assert a.status == 503 && a.body.contains("the server is shutting down") }
+    assert r.log.is_empty()
+}
+
+test "a gzip file of several pieces is imported" {
+    let zipped = std.compress.gzip.compress("m v=1 1\n".repeat(1_200_000))
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(counting(), ImportOptions {}, [lines("", zipped)])? }
+    assert r.answers[0].status == 200 && r.answers[0].body.contains("\"rows_imported\":1200000,")
+}
+
+test "a gzip file without content ends when the server stops" {
+    let empty = std.compress.gzip.compress("")
+    let file: Vec<u8> = []
+    for _ in 0..200 { file.append_copy(empty) }
+    let p = Pieces.open(file, .None, 1000)?
+    let asked: u64 = 0
+    match move (try p.next(file, 1000, { => asked += 1; true })) { .Err(f) => assert f.status == 503, .Ok(_) => assert false }
+    assert asked == 1
+}
