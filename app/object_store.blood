@@ -73,3 +73,55 @@ priv fn keys_to(s: arc_config.Settings, section: str) -> arc_s3.Credentials need
 }
 
 priv fn from_env(name: str) -> str needs { std.sys.Env } { (std.sys.Env.var(name) ?? "").trim().clone() }
+
+/// The certificates in this file, instead of the system's.
+layer Roots(file: str): std.sys.TlsRoots needs { std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { .Pem { bytes: std.bytes.Bytes.from_vec(std.sys.Fs.read(file)?) } }
+}
+
+/// Opens the store on S3, tries it, and serves. `start.s3` is there.
+fn serve_on_s3(start: Start, licensed: Option<license.License>, db: duckdb.Db, signals: std.sys.SignalWatcher, tls_server: Option<tls.Server>) needs {
+    tls.Tls, license.Time, license.Gate, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
+    std.tasks.Tasks, std.Log, arc_log.Recent, arc_metrics.Metrics, server.LastLines, space.Native, duckdb.Native,
+} fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, sql.Error } {
+    let .Some(o) = start.s3 else { fail bad("there is no store on S3") }
+    if o.ca_file.is_empty() { return serve_with_store(start, o, licensed, db, signals, tls_server)? }
+    provide { Roots(o.ca_file) } { serve_with_store(start, o, licensed, db, signals, tls_server)? }
+}
+
+priv fn serve_with_store(start: Start, o: StoreOnS3, licensed: Option<license.License>, db: duckdb.Db, signals: std.sys.SignalWatcher, tls_server: Option<tls.Server>) needs {
+    tls.Tls, license.Time, license.Gate, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
+    std.tasks.Tasks, std.Log, arc_log.Recent, arc_metrics.Metrics, server.LastLines, space.Native, duckdb.Native,
+} fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, sql.Error } {
+    let place = o.store.place
+    // For the locks of compaction only.
+    let root = start.loaded.core.storage_path
+    std.sys.Fs.make_dir_all(root) catch { e => fail CannotStart { text: "Cannot use storage.local_path $root, where locks are kept: ${e.kind.message()}" } }
+    try {
+        provide { http.DnsLookup, storage.Storage.Local([]) } {
+            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: !o.duck.https, allow_private_ips: true }), arc_s3.Keys.Fixed([(o.store.id, o.keys.clone())]) } {
+                provide { arc_s3.S3Storage([o.store.clone()], arc_s3.Pieces {}) } {
+                    try_store(o.store.id, start.loaded.settings.flag("storage.startup_write_check"), "port=${start.loaded.core.port}")?
+                    std.Log.info("Storage backend initialized", [.Str("backend", "s3"), .Str("bucket", place.bucket), .Str("prefix", o.store.prefix), .Str("region", o.duck.aws_region), .Str("endpoint", o.duck.endpoint)])
+                    serve_with_database(start, licensed, db, signals, tls_server)?
+                }
+            }
+        }
+    } catch {
+        storage.Error { text, .. } => fail CannotStart { text: "Cannot use the bucket ${place.bucket}: $text" }
+        _ => ?
+    }
+}
+
+/// Before anything is acknowledged: whether the store takes writes and gives them back, and whether the
+/// keys may end uploads. Without that right recovery would wait for ever after a lost answer.
+fn try_store(id: storage.StoreId, write: bool, who: str) needs { storage.Storage, std.sys.Clock, std.sys.Random, std.Log } fails { CannotStart } {
+    if write {
+        let r = storage.check_writes(id, who)
+        if r.fault is .Some(f) { fail CannotStart { text: "The storage failed the write check at the ${f.step}: ${f.error.text}. storage.startup_write_check=false starts without it" } }
+        if r.kept is .Some(e) { std.Log.warn("The storage does not delete: the object of the write check is left", [.Str("error", e.text)]) }
+    }
+    storage.Storage.settle(id, "_arc_write_check/uploads.probe") catch { e =>
+        fail CannotStart { text: "The storage does not list open uploads, which Arc needs after a crash (s3:ListBucketMultipartUploads and s3:AbortMultipartUpload): ${e.text}" }
+    }
+}
