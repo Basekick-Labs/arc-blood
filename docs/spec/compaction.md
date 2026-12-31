@@ -233,7 +233,7 @@ Local: chmod 0600, fsync, rename into the storage root, fsync the directory. Fal
 - A key that is in the list twice, or a file with two names, is read once. Both names are deleted.
 - **Not for files with `arc:tags` or a dedup marker before slice 3:** the output would lose the mark for good.
 - On the same inputs (300,000 rows, text and timestamp times, missing and nested columns, a corrupt file, sorted by tag and time) the output had the same bytes as Go Arc's, and the same files were left.
-- Open: the hold itself (section 11) comes with the manager, the child process with slice 5.
+- The hold is `FileLocks` (section 11). Open: the manager takes it for each job, and the child process comes with slice 5.
 
 ## 7. Crash recovery [O unless marked]
 
@@ -308,6 +308,15 @@ Role gate and compactor lease (503 bodies `A/compaction.go:100-116`, plus `role_
 | metrics/log | the counters in §8; JSON log lines with levels |
 
 **Provided to other units**
+
+**`FileLocks`** keeps compaction, recovery, DELETE and retention apart. The app provides `FileLocks.Live` once.
+
+- `hold(prefix, limit)` holds the files under `db/measurement/`, `db/` or, with an empty prefix, everything. Two holds conflict when one prefix contains the other. Queries and ingest never take one.
+- Take it before listing files. Keep it until the last file is deleted and the manifest is closed.
+- Requests that conflict are served in the order they came. A request also waits behind an earlier one that is still waiting.
+- After `limit` it fails with `Busy`, which names the prefix in the way. With a limit of 0 it tries once. A cancelled wait fails with `Cancelled`. Either way it is out of the queue.
+- A task must not ask for a second hold that conflicts with its own.
+- It works within one process and is empty after a restart. So whoever rewrites or deletes files also asks `unfinished_files(prefix)`, once it has the hold, and leaves the files alone when that names one of them or fails. It names what crashed jobs left for recovery, and fails when a manifest of that database cannot be parsed.
 
 - Query and Iceberg: `OpenJobs.ExcludedFor(prefix)`, `Open(prefix)`, `Generation()`. Must be filled from surviving manifests **before** the first query (`cmd/arc/main.go:4421`), else interrupted jobs double count.
 - Query: a "compaction finished" callback to clear caches.
