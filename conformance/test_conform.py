@@ -4,7 +4,7 @@
 Needs no server and no DuckDB: it damages the recorded answers and checks that
 each damage is reported. Run: python3 test_conform.py
 """
-import copy, datetime, email.utils, gzip, json, re, socket, sqlite3, struct, tempfile, threading, time, unittest, unittest.mock
+import contextlib, copy, datetime, email.utils, gzip, json, re, shutil, socket, sqlite3, struct, tempfile, threading, time, unittest, unittest.mock
 from pathlib import Path
 
 import conform as c
@@ -547,6 +547,77 @@ class Folder(unittest.TestCase):
             self.assertEqual({oct(p.stat().st_mode & 0o777) for p in root.rglob("*") if p.is_dir()}, {"0o700"})
             with self.assertRaises(OSError):
                 f.copy("none/", "s/")
+
+
+class Backups(unittest.TestCase):
+    ID = "backup-" + now(fmt="%Y%m%d-%H%M%S") + "-0123abcd"
+
+    def test_ids(self):
+        old = "backup-20240101-000000-0123abcd"
+        self.assertEqual(c.normalise_json(f'{{"error":"no {self.ID}/x, no {old}"}}', {}), f'{{"error":"no backup-<now>-<hex>/x, no {old}"}}')
+        for wrong in (self.ID + "0", self.ID[:-1], self.ID.upper()):
+            self.assertEqual(c.mask_backup(wrong, c.Clock()), wrong)
+
+    def rig(self, d, change=None, sql=""):
+        """A backup with one file, as a server would leave it."""
+        data = Path(d) / "data/backups" / self.ID / "data/s/cpu"
+        data.mkdir(parents=True)
+        (data / "a.txt").write_bytes(b"12345")
+        row = {"path": "s/cpu/a.txt", "sha256": c.hashlib.sha256(b"12345").hexdigest(), "size_bytes": 5, **(change or {})}
+        text = json.dumps({"version": 1, "files": [row]}, separators=(",", ":"))
+        (data.parents[2] / "manifest-files.json").write_text(text)
+        (data.parents[2] / "manifest.json").write_text('{"total_size_bytes": 5, "size_bytes": 6}')
+        live = Path(d) / "data/arc.db"
+        with contextlib.closing(sqlite3.connect(live)) as db:
+            db.executescript("CREATE TABLE a (x); CREATE INDEX i ON a (x); CREATE TABLE b (y); INSERT INTO a VALUES (1)")
+        (data.parents[2] / "metadata").mkdir()
+        copy = shutil.copy(live, data.parents[2] / "metadata/arc.db")
+        with contextlib.closing(sqlite3.connect(copy)) as db:
+            db.executescript(sql)
+        got = c.snapshot_backups(d, None, c.Clock(), (), True)
+        self.unlike = [e["unlike the live one"] for e in got if e["path"].endswith("/metadata/arc.db")]
+        return {e["path"].split("/", 1)[1]: e.get("text") for e in got}
+
+    def test_a_copy_of_arc_db_has_everything(self):
+        for sql, want in (("", []), ("DROP INDEX i", ["index i"]), ("DELETE FROM a", ["rows of a"]), ("PRAGMA user_version = 3", ["user_version"]),
+                          ("DROP TABLE b", ["rows of b", "table b"])):
+            with tempfile.TemporaryDirectory() as d:
+                self.rig(d, sql=sql)
+                self.assertEqual(self.unlike, [want])
+
+    def test_the_owner_is_this_server(self):
+        mine, other = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+        text = f'{{"owner_instance_id":"{mine}"}}'
+        self.assertEqual(c.normalise_json(text, {}, c.Clock(instance=mine)), '{"owner_instance_id":"<this_server>"}')
+        self.assertEqual(c.normalise_json(text, {}, c.Clock(instance=other)), text)
+
+    def test_what_a_restore_leaves_is_expected_only_with_backups(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "data").mkdir()
+            for name in ("data/arc.db.before-restore", "arc.toml"):
+                (Path(d) / name).write_text("")
+            self.assertEqual(len(c.rig_problems(d)), 2)
+            self.assertEqual(c.rig_problems(d, backups=True), [])
+
+    def test_sizes_and_hashes_must_be_those_of_the_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            got = self.rig(d)
+            self.assertIn('"sha256":"<sha256>","size_bytes":"<size>"', got["manifest-files.json"])
+            self.assertEqual(got["manifest.json"], '{"total_size_bytes": "<backup_bytes>", "size_bytes": 6}')
+        for change in ({"sha256": "0" * 64}, {"size_bytes": 4}, {"path": "s/cpu/b.txt"}):
+            with tempfile.TemporaryDirectory() as d:
+                self.assertNotIn("<sha256>", self.rig(d, change)["manifest-files.json"])
+
+    def test_a_difference_in_a_backup_is_reported(self):
+        doc = json.loads((Path(__file__).parent / "golden/backup/make.json").read_text())
+        self.assertEqual(c.compare_backups(doc, doc), [])
+        for n, e in enumerate(doc["backups"]):
+            bad = copy.deepcopy(doc)
+            bad["backups"][n]["mode"] = "644"
+            self.assertEqual(len(c.compare_backups(doc, bad)), 1, e["path"])
+            del bad["backups"][n]
+            self.assertEqual(len(c.compare_backups(doc, bad)), 1, e["path"])
+        self.assertTrue(c.compare_backups(doc, {}))
 
 
 if __name__ == "__main__":
