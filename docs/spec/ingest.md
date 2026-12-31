@@ -241,6 +241,7 @@ Go makes such columns with `types=native` imports and with `ingest.decimal_colum
 - **Columns**: `time`, then the others by name; tags are not told apart. A `_schema/` file that is there keeps its columns and their order, and new ones go to its end. Unsigned integers, times, nanoseconds without a zone, UUIDs, JSON and nested types are left out with a warning.
 - **The mark** `arc:schema_complete` is set when every file was read and no column was left out. When this server is writing files at that moment, the last of them sets it. With tiered storage it is never set here, because a file in cold storage can have more columns. **[diff]**
 - **It only reads**, so writes go on. Files are listed again until no new one is there, because a compaction can move rows between two looks. When a database is deleted meanwhile, the result is dropped and the job begins once more.
+- **No `_schema/` file** is made for a measurement whose name has more than 242 bytes, because its file name would be too long for storage, or for a "database" whose name begins with `_` or `.`: there are files of Arc's own. The job fails at once. **[diff]**
 - **After a failure** queries start it again after 1, 2, 4... minutes, at most 60; after "no files" 10 minutes. An order does not wait.
 
 | Case | Go | Here |
