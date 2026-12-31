@@ -1,0 +1,87 @@
+namespace arc
+
+// The write-ahead log: its settings, its tasks, and the order in which they start and end.
+
+/// How the log works while `wal.enabled` is true.
+struct LogSettings { config: wal.Config, upkeep: wal.Upkeep }
+
+/// The `wal.*` settings. `arc_config` has checked the numbers that Go Arc checks. Anything that is 0 or
+/// negative beyond that stands for its default, as in Go Arc. For `wal.recovery_batch_size`, which is not
+/// read here, it stands for no limit.
+fn log_settings(s: arc_config.Settings, max_rows: u64) -> LogSettings fails { CannotStart } {
+    let mode: wal.SyncMode = match s.text("wal.sync_mode") {
+        "fsync" => .Fsync
+        "fdatasync" | "" => .Fdatasync
+        "async" => .Async
+        other => fail CannotStart { text: "Failed to load config: wal.sync_mode must be fsync, fdatasync or async, got ${gocompat.quote(std.bytes.of_str(other))}" }
+    }
+    let wait = above_zero(s, "wal.ack_timeout_seconds", SECOND_NS)
+    let config = wal.Config {
+        directory: s.text("wal.directory")
+        sync_mode: mode
+        // `auto` is `durable` on a server without a cluster.
+        durable: s.text("wal.ack_mode") != "queued"
+        ack_timeout_ns: if wait == 0 { .None } else { .Some(wait) }
+        sync_bytes: above_zero(s, "wal.sync_bytes", 1)
+        max_file_bytes: above_zero(s, "wal.max_size_mb", 1_048_576)
+        max_file_age_ns: above_zero(s, "wal.max_age_seconds", SECOND_NS)
+        queue_len: above_zero(s, "wal.buffer_size", 1)
+    }
+    LogSettings { config, upkeep: wal.Upkeep { interval_ns: above_zero(s, "wal.recovery_interval_seconds", SECOND_NS), max_rows } }
+}
+
+const SECOND_NS: u64 = 1_000_000_000
+
+fn above_zero(s: arc_config.Settings, key: str, unit: u64) -> u64 { std.u64.saturating_mul(std.num.max(s.int(key), 0).to_u64(), unit) }
+
+/// The open log, for its tasks.
+struct OwnLog { log: std.sync.Shared<wal.Log>, upkeep: wal.Upkeep }
+
+/// Opens the log. From here on a file of its own is in the directory; [[wal.purge_at_end]] deletes it.
+fn open_log(l: LogSettings) -> wal.Log needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { CannotStart } {
+    let c = l.config
+    let log = wal.open(c.clone()) catch { e => fail CannotStart { text: "Failed to initialize WAL writer: ${e.text}" } }
+    std.Log.info("WAL enabled", [
+        .Str("directory", c.directory), .Str("sync_mode", match c.sync_mode { .Fsync => "fsync", .Fdatasync => "fdatasync", .Async => "async" }),
+        .Str("ack_mode", if c.durable { "durable" } else { "queued" }),
+    ])
+    std.Log.warn("This port of Arc does not watch the free space of the WAL volume yet: wal.disk_pressure_enabled, wal.disk_min_free_mb and wal.max_directory_mb have no effect")
+    log
+}
+
+/// Replays what the last run left. Call it when the workers of the buffer and the tasks of the log
+/// run, and before the first request. What it cannot do now, the maintenance tries again.
+fn recover_log(o: OwnLog) needs { std.sys.Fs, std.sys.Clock, std.Log, wal.Replay, wal.Flusher } {
+    if o.log.with({ l => try wal.recover_at_start(l, o.upkeep.max_rows) }) is .Err(e) {
+        std.Log.error("WAL recovery failed; the server starts, and the maintenance goes on with it", [.Str("error", e.text)])
+    }
+}
+
+/// The recovery, and after it the maintenance until its scope is cancelled. A cancelled recovery stops
+/// after the entry it is at; what is not replayed then stays in its files. Closes `recovered` when
+/// requests can be answered.
+fn recover_and_maintain(own: OwnLog, recovered: std.sync.Channel<()>) needs { std.sys.Fs, std.sys.Clock, std.Log, wal.Replay, wal.Flusher } {
+    recover_log(own)
+    recovered.close()
+    own.log.with({ l => wal.run_maintenance(l, own.upkeep) })
+}
+
+fn keep_log(own: Option<OwnLog>, recovered: std.sync.Channel<()>) needs { std.sys.Fs, std.sys.Clock, std.Log, wal.Replay, wal.Flusher } {
+    if own is .Some(o) { recover_and_maintain(o, recovered) }
+}
+
+/// Waits for the end of the recovery. Whether it came before a signal to stop.
+fn is_recovered(recovered: std.sync.Channel<()>, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals, std.Log } fails { std.sys.IoError } {
+    while !recovered.is_closed() {
+        if std.sys.Signals.try_recv(signals)? is .Some(_) {
+            std.Log.info("Asked to stop during the WAL recovery; the next start goes on with it")
+            return false
+        }
+        let _ = recovered.recv_timeout(50_000_000)
+    }
+    true
+}
+
+fn let_go_of_log(move own: Option<OwnLog>) needs { std.sys.Fs } {
+    match move own { .Some(OwnLog { log, .. }) => wal.let_go(move log), .None => {} }
+}

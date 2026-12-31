@@ -61,7 +61,18 @@ with socket.socket() as taken:
 refused("a name as host", "server.host is not an address to listen on: example.org", ARC_SERVER_HOST="example.org")
 refused("an address of another machine", "Cannot listen on server.host \"192.0.2.1\"", ARC_SERVER_HOST="192.0.2.1", ARC_SERVER_PORT=free_port())
 refused("a port that does not exist", "server.port: address 70000: invalid port", ARC_SERVER_PORT="70000")
+refused("an unknown sync mode of the log", "wal.sync_mode must be fsync, fdatasync or async, got \"none\"", ARC_WAL_ENABLED="true", ARC_WAL_SYNC_MODE="none")
 refused("TLS, which is not here yet", "server.tls_enabled", ARC_SERVER_TLS_ENABLED="true")
+
+with tempfile.TemporaryDirectory() as where:
+    open(where + "/file", "w").close()
+    p = start(where, ARC_SERVER_PORT=free_port(), ARC_WAL_ENABLED="true", ARC_WAL_DIRECTORY="./file/wal")
+    try:
+        out, err = p.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out, err = p.communicate()
+    ok("a log that cannot be opened: the reason, and no token", p.returncode == 1 and "Failed to initialize WAL writer" in err and not TOKEN.search(err), (p.returncode, end_of(err)))
 
 # The same start without a mistake creates files and shows a token, so the checks above can fail.
 with tempfile.TemporaryDirectory() as where:

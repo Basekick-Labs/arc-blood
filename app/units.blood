@@ -61,13 +61,28 @@ layer query.Anchors.Known: query.Anchors needs { ingest.Schemas, storage.Storage
     fn is_complete(database: str, measurement: str) -> bool { if ingest.Schemas.anchor(database, measurement) is .Some(a) { a.complete } else { false } }
 }
 
+/// Puts the write-ahead log below the units, or its stand-in when it is off.
+fn with_log(start: Start, own: Option<OwnLog>, db: duckdb.Db, signals: std.sys.SignalWatcher, started_ns: u64, on: Enabled)
+    needs {
+        server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, auth.Access, sql.Db, std.Log, arc_log.Recent, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+        std.sys.Process, std.sys.Fs, std.sys.Random, std.tasks.Tasks, duckdb.Native, storage.Storage,
+    }
+    fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost }
+{
+    if own is .Some(o) {
+        provide { wal.Wal.Local(std.sync.Shared.share(o.log)) } { with_units(start.loaded, start.buffer, start.imports, own, db, signals, started_ns, on)? }
+    } else {
+        provide { wal.Wal.Off } { with_units(start.loaded, start.buffer, start.imports, own, db, signals, started_ns, on)? }
+    }
+}
+
 /// Provides the services of every unit, then opens the port and serves. `sql.Db` is `arc.db`, and
 /// authentication is ready. A unit provides its layers here, around `App`.
 /// It creates its tables in `serve_with_database`, before the first token is made.
-fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: arc_import.ImportOptions, db: duckdb.Db, signals: std.sys.SignalWatcher, started_ns: u64, on: Enabled)
+fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: arc_import.ImportOptions, own: Option<OwnLog>, db: duckdb.Db, signals: std.sys.SignalWatcher, started_ns: u64, on: Enabled)
     needs {
-        server.Gate, server.LastLines, auth.Tokens, auth.Access, sql.Db, std.Log, arc_log.Recent, arc_metrics.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
-        std.sys.Process, std.sys.Fs, std.sys.Random, std.tasks.Tasks, duckdb.Native, storage.Storage,
+        server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, auth.Access, sql.Db, std.Log, arc_log.Recent, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+        std.sys.Process, std.sys.Fs, std.sys.Random, std.tasks.Tasks, duckdb.Native, storage.Storage, wal.Wal,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost }
 {
@@ -78,7 +93,6 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         // 300: ingest
         storage.NameTime.Live,
         ingest.FlushEvents.Log,
-        wal.Wal.Off,
         ingest.FlushStore.Hot,
         ingest.WriteCheck.ByAuth,
         ingest.Schemas.Live(loaded.settings.flag("query.stable_schema")),
@@ -90,6 +104,10 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         arc_msgpack.MessagePack.Live(core.max_payload_size),
         // 410: arc_import
         arc_import.Imports.Live(imports.clone()),
+        // The replay of the write-ahead log
+        arc_msgpack.ReplayBuffer.ToBuffer,
+        wal.Replay.FromMessagePack(above_zero(loaded.settings, "wal.recovery_batch_size", 1)),
+        wal.Flusher.ToStorage,
         // 500: query
         query.Anchors.Known,
         query.Queries.On(query_engine(loaded.settings, db), query_requests(core)),
@@ -107,8 +125,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         // Two routes that conflict are found before the port opens.
         let _ = server.collect_routes()?
         let listener = server.listen(core.host, core.port)?
-        std.Log.info("Arc is ready!", [.Uint("port", listener.port.to_u64()), .Str("protocol", "HTTP"), .Str("version", VERSION)])
-        serve_units(move listener, signals, server_options(core), on)?
+        serve_units(move listener, signals, server_options(core), on, own)?
     }
 }
 
@@ -178,8 +195,12 @@ fn query_settings(loaded: arc_config.Loaded) -> query.Settings fails { CannotSta
 /// Runs after the last request has ended and before any background task is cancelled: here a unit
 /// writes what it still holds in memory. The order is the ingest buffer, then the WAL. `budget_ms` is
 /// `server.shutdown_timeout` in milliseconds; use at most half of it, because the requests may have used the other half.
-fn finish_units(budget_ms: u64) needs { ingest.Buffer, std.Log } {
+fn finish_units(budget_ms: u64, logged: bool) needs { ingest.Buffer, std.Log } {
     if ingest.Buffer.close(std.u64.saturating_mul(budget_ms, 500_000)) { return }
+    if logged {
+        std.Log.error("Some flushes have failed since the start. Rows that are in the write-ahead log are replayed, by the maintenance or by the next start; rows that the log had not taken are lost, and each of those cases was logged or counted at the time")
+        return
+    }
     std.Log.error("Rows were lost since the start; each failed flush has its own line")
 }
 
@@ -198,6 +219,7 @@ fn watch_metrics(stop: std.tasks.CancelToken) needs { ingest.Buffer, arc_metrics
 fn may_begin(begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>) -> bool needs { std.sys.Clock } {
     let deadline = std.sys.Clock.now().saturating_add(5_000_000_000)
     while !begin.is_closed() {
+        if refused.load(.SeqCst) { return false }
         if std.sys.Clock.now() >= deadline {
             refused.store(true, .SeqCst)
             return false
@@ -209,36 +231,93 @@ fn may_begin(begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>) -> boo
 
 /// Serves until a stop signal, with the background task of every unit that is turned on. When it
 /// returns, no handler and no background task runs any more.
-fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled)
+///
+/// The end goes from the outside in: the last request, the maintenance of the log, what the buffer
+/// holds, the other tasks, and then the tasks of the log, because every flush reports to them.
+fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>)
     needs {
-        server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
-        std.sys.Process, std.tasks.Tasks,
+        server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, wal.Replay, wal.Flusher, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
 {
     let begin: std.sync.Channel<()> = std.sync.Channel.new(1)
     defer begin.release()
     let refused = std.sync.Atomic.new<bool>(false)
+    let .Some(OwnLog { log, .. }) = own else { return serve_with_tasks(move listener, signals, options, on, own, begin, refused)? }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork { if may_begin(begin, refused) { log.with({ l => wal.run_writer(l) }) } })
+        tasks.push_linear(fork { if may_begin(begin, refused) { log.with({ l => wal.run_syncer(l) }) } })
+        defer {
+            // The workers of the buffer have ended, so each row is reported as stored or as failed.
+            log.with({ l => wal.stop_cleanly(l, true) })
+            Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok<()>(move t) }
+            if !refused.load(.SeqCst) { log.with({ l => { let _ = wal.purge_at_end(l) } }) }
+        }
+        serve_with_tasks(move listener, signals, options, on, own, begin, refused)?
+    }
+}
+
+/// The tasks of all units but the log. `begin` is closed when every task is forked.
+fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>,
+    begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>)
+    needs {
+        server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, wal.Replay, wal.Flusher, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks,
+    }
+    fails { CannotStart, std.sys.IoError, server.RouteError }
+{
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         // Before `serve`, because a task that is forked while others block may start late.
         if on.auth { tasks.push_linear(fork { if may_begin(begin, refused) { scope { auth.run_background(std.tasks.scope_token()) } } }) }
-        tasks.push_linear(fork { if may_begin(begin, refused) { scope { watch_metrics(std.tasks.scope_token()) } } })
         tasks.push_linear(fork { if may_begin(begin, refused) { ingest.run_background() } })
         defer {
             std.tasks.scope_token().cancel()
             Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok<()>(move t) }
+        }
+        // Also when the start or `serve` fails. A `defer` that comes later runs earlier.
+        defer {
+            std.Log.info("Requests have ended, stopping background tasks")
+            finish_units(if options.shutdown_ms == 0 { 30_000 } else { options.shutdown_ms }, own.is_some())
+        }
+        serve_and_maintain(move listener, signals, options, own, begin, refused)?
+    }
+}
+
+/// The innermost part. A scope of its own: the maintenance ends before the buffer is closed.
+fn serve_and_maintain(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, own: Option<OwnLog>,
+    begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>)
+    needs {
+        server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics, ingest.Buffer, wal.Replay, wal.Flusher, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks,
+    }
+    fails { CannotStart, std.sys.IoError, server.RouteError }
+{
+    let recovered: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer recovered.release()
+    scope {
+        let upkeep = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // Here and not with the task of the buffer: the compiler (0.0.28) refuses two forks that use
+        // `ingest.Buffer` in `serve_with_tasks`.
+        upkeep.push_linear(fork { if may_begin(begin, refused) { scope { watch_metrics(std.tasks.scope_token()) } } })
+        if own is .Some(_) { upkeep.push_linear(fork { if may_begin(begin, refused) { keep_log(own, recovered) } }) } else { recovered.close() }
+        defer {
+            std.tasks.scope_token().cancel()
+            Vec.drain_with(move upkeep) { move t => std.tasks.Task.join_ok<()>(move t) }
         }
         begin.close()
         if refused.load(.SeqCst) {
             server.Listener.close(move listener)
             fail CannotStart { text: "Cannot start the background tasks: the system refuses more threads" }
         }
-        // Also when `serve` fails. A `defer` that comes later runs earlier.
-        defer {
-            std.Log.info("Requests have ended, stopping background tasks")
-            finish_units(if options.shutdown_ms == 0 { 30_000 } else { options.shutdown_ms })
+        // This thread owns `signals`, so it looks for one while the other task recovers.
+        if !(is_recovered(recovered, signals) catch { e => { server.Listener.close(move listener); fail e } }) {
+            server.Listener.close(move listener)
+            return
         }
+        std.Log.info("Arc is ready!", [.Uint("port", listener.port.to_u64()), .Str("protocol", "HTTP"), .Str("version", VERSION)])
         server.serve(move listener, signals, options)?
     }
 }
