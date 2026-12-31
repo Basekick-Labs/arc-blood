@@ -1,0 +1,346 @@
+/// From buffered batches to Parquet files: merge, split by hour, sort, encode, name.
+namespace ingest
+
+const HOUR_US: i64 = 3_600_000_000
+
+/// Rows per row group (`ingest.max_row_group_rows`).
+pub const ROW_GROUP_ROWS: u64 = 524_288
+
+/// The hour that holds `us`, by floor division so times before 1970 land in their own hour.
+pub fn hour_of(us: i64) -> i64 {
+    let h = us / HOUR_US
+    if us < 0 && us % HOUR_US != 0 { h - 1 } else { h }
+}
+
+priv fn take_ints(mut v: parquet.Column.Values) -> Vec<i64> {
+    match move std.mem.replace(mut v, .Boolean([])) { .Int64(x) => x, _ => [] }
+}
+priv fn take_floats(mut v: parquet.Column.Values) -> Vec<f64> {
+    match move std.mem.replace(mut v, .Boolean([])) { .Double(x) => x, _ => [] }
+}
+priv fn take_strs(mut v: parquet.Column.Values) -> Vec<str> {
+    match move std.mem.replace(mut v, .Boolean([])) { .String(x) => x, _ => [] }
+}
+priv fn take_bools(mut v: parquet.Column.Values) -> Vec<bool> {
+    match move std.mem.replace(mut v, .Boolean([])) { .Boolean(x) => x, _ => [] }
+}
+priv fn take_blobs(mut v: parquet.Column.Values) -> Vec<Vec<u8>> {
+    match move std.mem.replace(mut v, .Boolean([])) { .Binary(x) => x, _ => [] }
+}
+
+/// Joins a buffer's batches in arrival order. A column a batch lacks is NULL for its rows, and a
+/// column is a tag if it is one in any batch. Columns that are never stored are left out.
+/// Batches of one buffer have one signature, so a name has one type.
+pub fn merge(move batches: Vec<Batch>) -> Batch {
+    let total: u64 = 0
+    for b in batches { total += b.rows() }
+    let time: Vec<i64> = Vec.with_capacity(total)
+    for b in batches { time.append_copy(b.time) }
+
+    let at: Vec<u64> = Vec.filled(batches.len(), 0)
+    let columns: Vec<Column> = []
+    loop {
+        // The smallest name not yet merged: every batch's columns are in name order.
+        let first: Option<(u64, u64)> = .None
+        for i in 0..batches.len() {
+            while at[i] < batches[i].columns.len() && !stored(batches[i].columns[at[i]].name) { at[i] += 1 }
+            if at[i] >= batches[i].columns.len() { continue }
+            if first is .Some(f) {
+                if !(std.bytes.cmp(batches[i].columns[at[i]].name, batches[f.0].columns[f.1].name) is .Less) { continue }
+            }
+            first = .Some((i, at[i]))
+        }
+        let .Some(f) = first else { break }
+        let name = batches[f.0].columns[f.1].name.clone()
+        let kind = batches[f.0].columns[f.1].kind()
+        let ints: Vec<i64> = []
+        let floats: Vec<f64> = []
+        let strs: Vec<str> = []
+        let bools: Vec<bool> = []
+        let blobs: Vec<Vec<u8>> = []
+        match kind {
+            .Int => ints.reserve(total),
+            .Float => floats.reserve(total),
+            .Str => strs.reserve(total),
+            .Bool => bools.reserve(total),
+            .Binary => blobs.reserve(total),
+        }
+        let tag = false
+        let nulls = false
+        let mask: Vec<bool> = Vec.with_capacity(total)
+        for i in 0..batches.len() {
+            let rows = batches[i].rows()
+            let c = at[i]
+            let here = c < batches[i].columns.len() && batches[i].columns[c].name == name && batches[i].columns[c].kind() == kind
+            if !here {
+                match kind {
+                    .Int => for _k in 0..rows { ints.push(0) },
+                    .Float => for _k in 0..rows { floats.push(0.0) },
+                    .Str => for _k in 0..rows { strs.push("") },
+                    .Bool => for _k in 0..rows { bools.push(false) },
+                    .Binary => for _k in 0..rows { blobs.push([]) },
+                }
+                for _k in 0..rows { mask.push(false) }
+                if rows > 0 { nulls = true }
+                continue
+            }
+            if batches[i].columns[c].tag { tag = true }
+            match kind {
+                .Int => ints.append_move(take_ints(mut batches[i].columns[c].values)),
+                .Float => floats.append_move(take_floats(mut batches[i].columns[c].values)),
+                .Str => strs.append_move(take_strs(mut batches[i].columns[c].values)),
+                .Bool => bools.append_move(take_bools(mut batches[i].columns[c].values)),
+                .Binary => blobs.append_move(take_blobs(mut batches[i].columns[c].values)),
+            }
+            if batches[i].columns[c].valid is .Some(v) {
+                for ok in v {
+                    mask.push(ok)
+                    if !ok { nulls = true }
+                }
+            } else {
+                for _k in 0..rows { mask.push(true) }
+            }
+            at[i] += 1
+        }
+        let values: parquet.Column.Values = match kind {
+            .Int => .Int64(move ints),
+            .Float => .Double(move floats),
+            .Str => .String(move strs),
+            .Bool => .Boolean(move bools),
+            .Binary => .Binary(move blobs),
+        }
+        columns.push(Column { name: move name, tag: tag, values: move values, valid: if nulls { .Some(move mask) } else { .None } })
+    }
+    Batch { time: move time, columns: move columns }
+}
+
+/// The rows of one hour, in the order they are written.
+priv struct HourRows {
+    hour: i64
+    rows: Vec<u64>
+}
+
+/// Compares two rows by a sort key's column. A NULL compares as the type's zero value.
+priv fn cmp_rows(b: Batch, key: Option<u64>, x: u64, y: u64) -> Ordering {
+    let .Some(c) = key else { return b.time[x].cmp(b.time[y]) }
+    match b.columns[c].values {
+        .Int64(v) => v[x].cmp(v[y]),
+        .Double(v) => if v[x] < v[y] { .Less } else if v[x] > v[y] { .Greater } else { .Equal },
+        .String(v) => std.bytes.cmp(v[x], v[y]),
+        .Boolean(v) => if v[x] == v[y] { .Equal } else if v[y] { .Less } else { .Greater },
+        .Binary(v) => std.bytes.cmp(v[x], v[y]),
+        _ => .Equal,
+    }
+}
+
+/// The keys a flush is sorted by: the configured ones it has a column for, matched exactly and
+/// then ignoring ASCII case, without repeats, then `time` (`.None`) unless it is already there.
+pub fn resolve_keys(b: Batch, configured: Vec<str>) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = []
+    for k in configured {
+        let hit: Option<Option<u64>> = .None
+        if k == "time" { hit = .Some(.None) }
+        for i in 0..b.columns.len() {
+            if b.columns[i].name == k { hit = .Some(.Some(i)) }
+        }
+        if hit is .None {
+            let f = fold_name(k)
+            if f == "time" { hit = .Some(.None) }
+            for i in 0..b.columns.len() {
+                if hit is .None && fold_name(b.columns[i].name) == f { hit = .Some(.Some(i)) }
+            }
+        }
+        if hit is .Some(h) {
+            if !out.contains(h) { out.push(h) }
+        }
+    }
+    if !out.contains(.None) { out.push(.None) }
+    out
+}
+
+/// Row numbers by hour, hours ascending, each sorted by `keys`; equal rows keep arrival order.
+priv fn plan(b: Batch, keys: Vec<Option<u64>>) -> Vec<HourRows> {
+    let out: Vec<HourRows> = []
+    let n = b.rows()
+    if n == 0 { return out }
+    let low = b.time[0]
+    let high = b.time[0]
+    for t in b.time {
+        low = std.num.min(low, t)
+        high = std.num.max(high, t)
+    }
+    if hour_of(low) == hour_of(high) {
+        out.push(HourRows { hour: hour_of(low), rows: Vec.from_fn(n, { i => i }) })
+    } else {
+        // Sorted, not hashed: the hours come from clients.
+        let pairs: Vec<(i64, u64)> = Vec.with_capacity(n)
+        for i in 0..n { pairs.push((hour_of(b.time[i]), i)) }
+        pairs.sort()
+        for p in pairs {
+            if out.len() == 0 || out[out.len() - 1].hour != p.0 { out.push(HourRows { hour: p.0, rows: [] }) }
+            let last = out.len() - 1
+            out[last].rows.push(p.1)
+        }
+    }
+    let by_time = keys.len() == 1
+    for i in 0..out.len() {
+        let sorted = for k in 1..out[i].rows.len() {
+            if row_order(b, keys, out[i].rows[k - 1], out[i].rows[k]) is .Greater { break false }
+        } else { true }
+        if sorted { continue }
+        if by_time {
+            let pairs: Vec<(i64, u64)> = Vec.with_capacity(out[i].rows.len())
+            for r in out[i].rows { pairs.push((b.time[r], r)) }
+            pairs.sort()
+            for k in 0..pairs.len() { out[i].rows[k] = pairs[k].1 }
+        } else {
+            let rows = std.mem.take(mut out[i].rows)
+            rows.sort_by { x, y =>
+                let c = row_order(b, keys, x, y)
+                if c is .Equal { x.cmp(y) } else { c }
+            }
+            out[i].rows = move rows
+        }
+    }
+    out
+}
+
+priv fn row_order(b: Batch, keys: Vec<Option<u64>>, x: u64, y: u64) -> Ordering {
+    for k in keys {
+        let c = cmp_rows(b, k, x, y)
+        if !(c is .Equal) { return c }
+    }
+    .Equal
+}
+
+/// Moves rows `idx` of `c` into a new column; a row is taken once.
+priv fn gather(mut c: Column, idx: [u64]) -> parquet.Column {
+    let valid: Option<Vec<bool>> = .None
+    if c.valid is .Some(v) {
+        valid = .Some(pick_bools(v, idx))
+    }
+    let values: parquet.Column.Values = match c.kind() {
+        .Str => {
+            let v = take_strs(mut c.values)
+            let o: Vec<str> = Vec.with_capacity(idx.len())
+            for i in idx { o.push(std.mem.take(mut v[i])) }
+            c.values = .String(move v)
+            .String(move o)
+        }
+        .Binary => {
+            let v = take_blobs(mut c.values)
+            let o: Vec<Vec<u8>> = Vec.with_capacity(idx.len())
+            for i in idx { o.push(std.mem.take(mut v[i])) }
+            c.values = .Binary(move v)
+            .Binary(move o)
+        }
+        _ => match c.values {
+            .Int64(v) => .Int64(pick_ints(v, idx)),
+            .Double(v) => .Double(pick_floats(v, idx)),
+            .Boolean(v) => .Boolean(pick_bools(v, idx)),
+            _ => .Boolean([]),
+        },
+    }
+    parquet.Column { values: move values, valid: move valid }
+}
+
+priv fn pick_ints(v: Vec<i64>, idx: [u64]) -> Vec<i64> {
+    let o: Vec<i64> = Vec.with_capacity(idx.len())
+    for i in idx { o.push(v[i]) }
+    o
+}
+
+priv fn pick_floats(v: Vec<f64>, idx: [u64]) -> Vec<f64> {
+    let o: Vec<f64> = Vec.with_capacity(idx.len())
+    for i in idx { o.push(v[i]) }
+    o
+}
+
+priv fn pick_bools(v: Vec<bool>, idx: [u64]) -> Vec<bool> {
+    let o: Vec<bool> = Vec.with_capacity(idx.len())
+    for i in idx { o.push(v[i]) }
+    o
+}
+
+/// Parquet settings from `ingest.*`.
+@derive(Copy)
+pub struct FileOptions {
+    pub codec: parquet.CompressionCodec = .Snappy
+    pub dictionary: bool = false
+    pub numeric_dictionary: bool = false
+    pub statistics: bool = true
+    /// 0 writes one row group per file.
+    pub row_group_rows: u64 = ROW_GROUP_ROWS
+}
+
+/// One encoded hour file.
+pub struct HourFile {
+    pub hour: i64
+    pub rows: u64
+    pub bytes: Vec<u8>
+}
+
+/// The tag names written to the footer's `arc:tags`: stored, not `time`, and without a comma.
+pub fn footer_tags(b: Batch) -> str {
+    let out: Vec<str> = []
+    for c in b.columns {
+        if c.tag && stored(c.name) && !c.name.contains(",") && fold_name(c.name) != "time" { out.push(c.name.clone()) }
+    }
+    std.text.join(out, ",")
+}
+
+/// Splits a merged flush into one Parquet file per UTC hour of its data, hours ascending.
+/// Columns are `time`, then the others in ascending byte order of their names.
+pub fn encode_hours(
+    move b: Batch,
+    sort_keys: Vec<str>,
+    o: FileOptions,
+) -> Vec<HourFile> fails { parquet.Writer.Error } {
+    let keys = resolve_keys(b, sort_keys)
+    let hours = plan(b, keys)
+    let tags = footer_tags(b)
+    let schema: Vec<parquet.Field> = [field("time", .Timestamp { unit: .Micros, utc: true }, o)]
+    let used: Vec<u64> = []
+    for i in 0..b.columns.len() {
+        if !stored(b.columns[i].name) { continue }
+        used.push(i)
+        schema.push(field(b.columns[i].name, match b.columns[i].kind() {
+            .Int => .Int64,
+            .Float => .Double,
+            .Str => .String,
+            .Bool => .Boolean,
+            .Binary => .Binary,
+        }, o))
+    }
+    let files: Vec<HourFile> = Vec.with_capacity(hours.len())
+    for h in hours {
+        let w = parquet.Writer.new(schema, parquet.Writer.Options { codec: o.codec, dictionary: o.dictionary, statistics: o.statistics })?
+        if !tags.is_empty() { w.push_metadata("arc:tags", .Some(tags.clone()))? }
+        let out: Vec<u8> = []
+        let total = h.rows.len()
+        let step = if o.row_group_rows == 0 { total } else { o.row_group_rows }
+        let from: u64 = 0
+        while from < total {
+            let to = std.num.min(from + step, total)
+            let idx = h.rows.view_of()[from..to]
+            let cols: Vec<parquet.Column> = Vec.with_capacity(schema.len())
+            cols.push(parquet.Column { values: .Int64(pick_ints(b.time, idx)) })
+            for u in used { cols.push(gather(mut b.columns[u], idx)) }
+            w.write_row_group(cols, mut out)?
+            from = to
+        }
+        w.finish(mut out)?
+        files.push(HourFile { hour: h.hour, rows: total, bytes: move out })
+    }
+    files
+}
+
+priv fn field(name: str, t: parquet.ColumnType, o: FileOptions) -> parquet.Field {
+    let text = t is .String || t is .Binary
+    parquet.Field {
+        name: name.clone(),
+        column_type: t,
+        nullable: true,
+        dictionary: .Some(o.dictionary && (text || o.numeric_dictionary)),
+    }
+}

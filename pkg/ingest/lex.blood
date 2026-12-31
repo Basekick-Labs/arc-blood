@@ -1,0 +1,272 @@
+/// Line-protocol lexer. It accepts what Arc's Go parser accepts, which is looser than InfluxDB's.
+namespace ingest
+
+/// A measurement, tag or field name. `text` is the name, or its lower-case hex when the bytes
+/// are not valid UTF-8 (`bad`); such a name is only ever compared and echoed in an error.
+@derive(Eq)
+pub struct Name {
+    pub text: str
+    pub bad: bool = false
+}
+
+pub fn Name.of(raw: [u8]) -> Name {
+    match try std.bytes.to_str(raw) {
+        .Ok(s) => Name { text: s },
+        .Err(_) => {
+            let hex: Vec<u8> = Vec.with_capacity(raw.len() * 2)
+            for b in raw { hex.push_hex(b.to_u64(), 2, .Lower) }
+            Name { text: std.bytes.to_str(hex) ?? "", bad: true }
+        }
+    }
+}
+
+/// The bytes the client sent.
+pub fn Name.raw(n: Name) -> Vec<u8> {
+    if !n.bad { return std.bytes.of_str(n.text) }
+    let out: Vec<u8> = []
+    let _ = try out.push_hex_decoded(n.text)
+    out
+}
+
+/// The name a field takes when its line has a tag of the same name.
+priv fn Name.value_name(n: Name) -> Name {
+    let base: view str = n.text
+    if n.bad { Name { text: "${base}5f76616c7565", bad: true } } else { Name { text: "${base}_value" } }
+}
+
+pub enum Value {
+    Int(i64)
+    Uint(u64)
+    Float(f64)
+    Str(str)
+    Bool(bool)
+}
+
+pub struct Tag {
+    pub key: Name
+    pub value: str
+}
+
+/// `column` is where the value is stored: the key, or `<key>_value` next to a tag of that name.
+pub struct Field {
+    pub key: Name
+    pub column: Name
+    pub value: Value
+}
+
+/// One parsed point. The buffers are reused from line to line.
+pub struct Line {
+    pub measurement: Name
+    pub tags: Vec<Tag>
+    pub fields: Vec<Field>
+    pub time: i64
+    priv parts: Vec<Range>
+    priv items: Vec<Range>
+    priv tag_at: std.SecureMap<str, u64>
+    priv field_at: std.SecureMap<str, u64>
+}
+
+pub fn Line.new(key: std.crypto.SipKey) -> Line {
+    Line {
+        measurement: Name { text: "" },
+        tags: [],
+        fields: [],
+        time: 0,
+        parts: [],
+        items: [],
+        tag_at: std.SecureMap.with_key(key),
+        field_at: std.SecureMap.with_key(key),
+    }
+}
+
+/// Keys a line may have before they are looked up in a map: a scan of a wider line is quadratic.
+const SCAN_KEYS: u64 = 16
+
+@derive(Copy, Eq)
+pub enum Precision { Ns, Us, Ms, S }
+
+pub fn Precision.parse(s: str) -> Option<Precision> {
+    match s {
+        "ns" => .Some(.Ns),
+        "us" => .Some(.Us),
+        "ms" => .Some(.Ms),
+        "s" => .Some(.S),
+        _ => .None,
+    }
+}
+
+/// Splits on `delim` outside quotes, skipping `\x` pairs and dropping empty parts.
+priv fn split(b: [u8], r: Range, delim: u8, mut out: Vec<Range>) {
+    out.clear()
+    let start = r.from
+    let quoted = false
+    let i = r.from
+    while i < r.to {
+        let c = b[i]
+        if c == '\\' && i + 1 < r.to {
+            i += 2
+            continue
+        }
+        if c == '"' {
+            quoted = !quoted
+        } else if c == delim && !quoted {
+            if i > start { out.push(Range { from: start, to: i }) }
+            start = i + 1
+        }
+        i += 1
+    }
+    if r.to > start { out.push(Range { from: start, to: r.to }) }
+}
+
+priv fn index_of(b: [u8], r: Range, c: u8) -> u64 {
+    for i in r.from..r.to {
+        if b[i] == c { return i }
+    }
+    r.to
+}
+
+/// Removes the backslash before `,`, space, `=`, `"` and `\`; any other backslash stays.
+priv fn unescape(b: [u8]) -> Option<Vec<u8>> {
+    if std.bytes.find_byte(b, 0, b.len(), '\\') == b.len() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' && i + 1 < b.len() {
+            let n = b[i + 1]
+            if n == ',' || n == ' ' || n == '=' || n == '"' || n == '\\' {
+                out.push(n)
+                i += 2
+                continue
+            }
+        }
+        out.push(b[i])
+        i += 1
+    }
+    .Some(move out)
+}
+
+priv fn name_at(b: [u8], from: u64, to: u64) -> Name {
+    let raw = b[from..to]
+    if unescape(raw) is .Some(u) { Name.of(u) } else { Name.of(raw) }
+}
+
+priv fn text_at(b: [u8], from: u64, to: u64) -> str {
+    let raw = b[from..to]
+    if unescape(raw) is .Some(u) { sanitize(u) } else { sanitize(raw) }
+}
+
+/// A field value: boolean, quoted string, `i`/`u` integer, float, and any other text as a string.
+/// `.None` for an empty value or a bad `i`/`u` number: the field is left out.
+pub fn parse_value(b: [u8], r: Range) -> Option<Value> {
+    let t = trim_space(b, r)
+    let v = b[t.from..t.to]
+    let n = v.len()
+    if n == 0 { return .None }
+    let c = v[0]
+    let last = v[n - 1]
+    if n == 1 {
+        if c == 't' || c == 'T' { return .Some(.Bool(true)) }
+        if c == 'f' || c == 'F' { return .Some(.Bool(false)) }
+    }
+    if n == 4 && equal_fold(v, "true") { return .Some(.Bool(true)) }
+    if n == 5 && equal_fold(v, "false") { return .Some(.Bool(false)) }
+    if c == '"' {
+        if n > 1 && last == '"' { return .Some(.Str(text_at(b, t.from + 1, t.to - 1))) }
+        let from = t.from
+        while from < t.to && b[from] == '"' { from += 1 }
+        return .Some(.Str(sanitize(b[from..t.to])))
+    }
+    if last == 'i' {
+        return if parse_int(v[0..n - 1]) is .Some(x) { .Some(.Int(x)) } else { .None }
+    }
+    if last == 'u' {
+        return if parse_uint(v[0..n - 1]) is .Some(x) { .Some(.Uint(x)) } else { .None }
+    }
+    if parse_float(v) is .Some(x) { return .Some(.Float(x)) }
+    .Some(.Str(sanitize(v)))
+}
+
+/// Microseconds for a raw timestamp; `now` when it does not parse or would overflow.
+pub fn to_micros(raw: [u8], p: Precision, now: || -> i64) -> i64 {
+    let .Some(t) = parse_int(raw) else { return now() }
+    match p {
+        .Us => t,
+        .Ns => t / 1000,
+        .Ms => if t <= std.i64.MAX / 1000 && t >= std.i64.MIN / 1000 { t * 1000 } else { now() },
+        .S => if t <= std.i64.MAX / 1_000_000 && t >= std.i64.MIN / 1_000_000 { t * 1_000_000 } else { now() },
+    }
+}
+
+/// Parses the line at `r` into `l`. False for a blank line, a comment, or text that is not a point.
+/// A repeated key keeps its first position and its last value.
+pub fn lex_line(b: [u8], r: Range, p: Precision, now: || -> i64, mut l: Line) -> bool {
+    let line = trim_space(b, r)
+    if line.from == line.to || b[line.from] == '#' { return false }
+    split(b, line, ' ', mut l.parts)
+    if l.parts.len() < 2 { return false }
+
+    split(b, l.parts[0], ',', mut l.items)
+    if l.items.len() == 0 { return false }
+    l.measurement = name_at(b, l.items[0].from, l.items[0].to)
+    if l.measurement.text.is_empty() { return false }
+    l.tags.clear()
+    if l.tag_at.len() > 0 { l.tag_at.clear() }
+    for k in 1..l.items.len() {
+        let it = l.items[k]
+        let eq = index_of(b, it, '=')
+        if eq == it.from || eq == it.to { continue }
+        let key = name_at(b, it.from, eq)
+        let value = text_at(b, eq + 1, it.to)
+        let at = tag_index(l.tags, l.tag_at, key)
+        if at < l.tags.len() {
+            l.tags[at].value = move value
+        } else {
+            if l.items.len() > SCAN_KEYS { l.tag_at.insert(name_key(key), at) }
+            l.tags.push(Tag { key: move key, value: move value })
+        }
+    }
+
+    split(b, l.parts[1], ',', mut l.items)
+    l.fields.clear()
+    if l.field_at.len() > 0 { l.field_at.clear() }
+    for k in 0..l.items.len() {
+        let it = l.items[k]
+        let eq = index_of(b, it, '=')
+        if eq == it.from || eq == it.to { continue }
+        let .Some(value) = parse_value(b, Range { from: eq + 1, to: it.to }) else { continue }
+        let key = name_at(b, it.from, eq)
+        let at = field_index(l.fields, l.field_at, key)
+        if at < l.fields.len() {
+            l.fields[at].value = move value
+        } else {
+            let column = if tag_index(l.tags, l.tag_at, key) < l.tags.len() { key.value_name() } else { key.clone() }
+            if l.items.len() > SCAN_KEYS { l.field_at.insert(name_key(key), at) }
+            l.fields.push(Field { key: move key, column: move column, value: move value })
+        }
+    }
+    if l.fields.len() == 0 { return false }
+
+    if l.parts.len() >= 3 {
+        let t = trim_space(b, l.parts[2])
+        l.time = to_micros(b[t.from..t.to], p, now)
+    } else {
+        l.time = now()
+    }
+    true
+}
+
+priv fn tag_index(tags: Vec<Tag>, wide: std.SecureMap<str, u64>, key: Name) -> u64 {
+    if wide.len() > 0 { return wide.get_cloned_str(name_key(key)) ?? tags.len() }
+    for i in 0..tags.len() {
+        if tags[i].key == key { return i }
+    }
+    tags.len()
+}
+
+priv fn field_index(fields: Vec<Field>, wide: std.SecureMap<str, u64>, key: Name) -> u64 {
+    if wide.len() > 0 { return wide.get_cloned_str(name_key(key)) ?? fields.len() }
+    for i in 0..fields.len() {
+        if fields[i].key == key { return i }
+    }
+    fields.len()
+}

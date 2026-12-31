@@ -1,0 +1,206 @@
+# Ingest: line protocol, buffer, flush, Parquet
+
+Reference: Go Arc `047188b2`. Marks: **[run]** seen by running Go Arc (server, parser or buffer); **[diff]** compared against the Blood code; unmarked was read only.
+Paths: H `internal/api/lineprotocol.go`, L `internal/ingest/lineprotocol.go`, T `internal/ingest/lp_typed.go`, W `internal/ingest/arrow_writer.go`, C `internal/config/config.go`, P `internal/api/partial_write.go`, D `internal/api/tle.go`, V `internal/api/wait_visible.go`, R `internal/api/routing.go`.
+
+Route ids 300-399. This unit also owns the typed batch, buffer and Parquet writer that MessagePack and later formats use.
+
+## 1. Endpoints (H:116-136)
+
+| Method, path | Permission | Database |
+|---|---|---|
+| POST `/write` | write on anything | `x-arc-database`, else `?db`, else `default` |
+| POST `/api/v2/write` | write on anything | `x-arc-database`, else `?bucket`, else `default` |
+| POST `/api/v1/write/line-protocol` | write on anything | `x-arc-database`, else `default`; query ignored |
+| POST `/api/v1/write/line-protocol/flush` | admin | - |
+| GET `/api/v1/write/line-protocol/stats`, `/health` | any token | - |
+
+- An empty `db`, `bucket` or `precision` counts as absent. `rp` and `org` are ignored. Paths ignore case and a trailing slash. **[run]**
+- `precision` is `ns` (default), `us`, `ms` or `s`.
+- Success is `204` with an empty body. It means buffered, not yet in Parquet. **[run]**
+- `flush`: `200 {"message":"All buffers flushed","status":"success"}`; failure `500 {"error":"Flush failed: ..."}`.
+- `health`: `200 {"service":"line_protocol_writer","status":"healthy"}`.
+- `stats`: `200 {"stats":{"total_bytes":0,"total_bytes_gzipped":0,"total_errors":0,"total_records":0,"total_requests":0},"status":"success"}`. `total_bytes` counts raw bodies; `total_bytes_gzipped` the raw size of gzip and zstd bodies. A partial write counts as an error. **[run]**
+- JSON objects have keys in alphabetical order, and `<`, `>`, `&`, U+2028 and U+2029 escaped (`\u003c`), as Go's `encoding/json` does. **[run]**
+
+### Order of checks and error bodies
+
+All bodies are `{"error": "<text>"}` unless noted. The first failing check answers. All marked **[run]** except where "read".
+
+| # | Check | Answer |
+|---|---|---|
+| 1 | no token / bad token | 401 `{"error":"Authentication required","success":false}` / `{"error":"Invalid or expired token","success":false}` |
+| 2 | permission (auth unit; read) | 403 `{"error":"Permission denied: write required","success":false}` |
+| 3 | `x-arc-wait` on `/write` or `/api/v2/write` | 400 `x-arc-wait is supported only on /api/v1/write/msgpack and /api/v1/write/line-protocol; nothing was written` |
+| 3 | native route, value is not `visible` | 400 `invalid x-arc-wait value: the only value is "visible"; nothing was written` |
+| 3 | native route, feature off (default) | 403 `x-arc-wait is disabled. Set ingest.wait_visible_enabled=true in arc.toml to enable it; nothing was written` |
+| 4 | database name | 400 `invalid database name: must start with a letter and contain only alphanumeric characters, underscores, or hyphens (max 64 characters)` |
+| 4 | Iceberg warehouse directory (read) | 400 `database name "x" is reserved for the Iceberg warehouse` |
+| 5 | precision | 400 `invalid precision "m": must be ns, us, ms, or s` |
+| 6 | cluster forwarding (cluster only; read) | R:590-766 |
+| 7 | body admission (section 7; read) | 503 |
+| 8 | body decoding | 413 or 400, below |
+| 9 | empty body | 400 `Empty request body` |
+| 10 | too many empty cells | 413 `write refused: its points carry so many different tag and field keys that the batch would hold too many empty cells; send points with different keys in separate writes, or as separate measurements` |
+| 11 | no point left, none dropped | 400 `No valid records in request` |
+| 12 | no point left, some dropped | 400 partial write, without the last clause |
+| 13 | RBAC per measurement, in name order (read) | 403 `access denied: no write permission for db.m` |
+| 14 | measurement name, max 128; refuses the whole request | 400 `invalid measurement name "cpu load": must start with a letter and contain only alphanumeric characters, underscores, or hyphens` |
+| 15 | string column stored as binary, or the reverse (read) | 400, `internal/ingest/column_kinds.go:40-49` |
+| 16 | gate, WAL disk, buffer full (read) | 503 |
+| 17 | a buffer write failed (read) | below |
+| 18 | some points dropped, rest written | 400 partial write |
+
+Text in quotes is Go's `%q`: `\a\b\f\n\r\t\v`, `\x01`, `\xff` for a bad byte, `\u200b` for an unprintable character.
+
+**Partial write** (P:56-83) **[run]**, drops in byte order of measurement, column, reason text:
+
+    partial write: 2 points dropped: 1 in "p" column "v": <reason>; 1 in "q": <reason>; the other points were written
+
+At most 5 reasons, then ` (and N more)`. The column part is missing when the key is exactly `time`. A column name is cut to 256 bytes, on a character boundary, and `…` added. One `error` log line per reason, 10 at most, then one that counts the rest (P:24-52).
+
+**Body decoding** (D:343-400, 510-578): gzip by `1f 8b`, zstd by `28 b5 2f fd`; `Content-Encoding` is not used. Cap = min(`server.max_payload_size`, 100 MiB), on the decoded size.
+- 413 `Failed to decompress gzip data: decompressed payload exceeds 1MB limit (server.max_payload_size). Consider batching into smaller requests.` **[run]**; `zstd` likewise.
+- 413 zstd window over the cap but at most 32 MiB: `...: the zstd frame's 2MB window exceeds the 1MB limit (server...`. Over 32 MiB: 400 `Failed to decompress zstd data: failed to decompress zstd: the frame's window is larger than 32 MB; compress with level 20 or lower, without --long`.
+- 413 plain body over the cap: `Failed to read request body: payload exceeds 1MB limit (server...`. A body over `server.max_payload_size` is refused earlier by the HTTP server: when a client is still sending, it can see a connection reset instead of the 413. **[run]**
+- 400 corrupt: `Failed to decompress gzip data: unexpected EOF`, `...: gzip: invalid header`, `...: gzip: invalid checksum`.
+- Sizes print as `1GB`, `1.5MB`, `10KB`, `12B`.
+
+**Failed buffer writes** (H:700-814). Measurements are written in name order, one buffer call each.
+- Nothing written yet: refusal 503; content refusal 400; `Write rejected (server shutting down): arrow buffer is closing: write refused` 503; `Write rejected (schema churn): ...` 503; else `Write failed: ...` 500.
+- Some written: 500 `{"error","rows_written","stopped_at_measurement","written_measurements"}`, plus `points_dropped` and `dropped` when points were dropped (P:90-122). Not 503, so a client does not believe nothing was stored.
+- A content refusal of one measurement drops it and the rest are written: a partial write.
+
+## 2. Line protocol (L:136-447) **[run][diff]**
+
+- Split at `\n` before quotes are looked at: a newline in a quoted string ends the point. Trim Unicode white space. Skip blank lines and `#`.
+- Split a line at unescaped spaces outside quotes into measurement+tags, fields, timestamp. Repeated separators collapse. Later parts are ignored. `"` toggles quoting anywhere, so an unbalanced quote in a tag loses the line.
+- `\` escapes `,` space `=` `"` `\`; before anything else it stays.
+- Key and value split at the first `=`, escaped or not. A tag without `=` is ignored; an empty tag value is kept. The last value of a repeated key wins.
+- A line with no valid field is skipped, without an error or count.
+
+Values, in this order: `t T f F true false` (any case) boolean; `"..."` string; ends in `i` int64; ends in `u` uint64; a Go float; else the text as a string.
+- A word ending in `i` or `u` that is not a number drops that field: `hi`, `menu`.
+- Go floats include `inf`, `+infinity`, `nan` (no sign), `1_000`, `0x1p4`, `0x_1p1`. Not `0x1`, `1__0`, `1_`. Out of range (`1e400`) becomes a string; underflow becomes 0.
+- `+5i` is valid, `+5u` is not.
+
+Timestamps become int64 microseconds. `ns` divides by 1000 toward zero. A missing, unparsable or overflowing one is the server's time, read per point.
+
+## 3. Typed columns (T) **[run][diff]**
+
+- One batch per measurement. A column's type is that of its first value: integer (int64; also for `u`), float, string, boolean. Tags are strings. Missing cells are NULL.
+- Later values: float into integer truncates; integer into float widens; anything else drops the point, as does an integer or float outside int64 for an integer column.
+- A field with the name of a tag on the same line is stored as `<name>_value`.
+- A column is a tag if any line had it as a tag.
+
+A dropped point adds no cells. Checks per point, in this order; the first that fails is the reason:
+1. two keys write one column: ``two keys of one point write one column (a field named like a tag is stored as "<name>_value")``
+2. each tag, then each field. For a new column: not UTF-8 `a tag or field name that is not valid UTF-8`; `time` in any case `a tag or field named "time" in any letter case (time is the timestamp)`; NUL `a tag or field name containing a NUL byte (query results cut a name at it)`. Then the type: `a value that does not fit its column's type (the column's first value decides it)`
+3. each new column against this write, stored columns and this point, ignoring ASCII case: `a tag or field name that differs only in letter case from another of the measurement`. Stored columns are only consulted for measurements the token may write.
+
+**Empty cells** (T:413-422, 566-600): refuse the body when `padding > max(4194304, 8 * filled)`. Padding counts cells made NULL, plus capacity reserved for the first measurement's first-row columns (hint `min(newlines + 1, 65536)` rows each) and not yet used. Checked after each new column and row.
+
+## 4. Buffer (W)
+
+- Key `db/measurement`, FNV-1a over `ingest.shard_count` shards (W:1679). A buffer holds batches with one signature: the sorted `name:type` list of stored columns.
+- **Size**: when rows >= `max_buffer_size` after an append, the whole buffer goes to the flush queue, so files can hold more. A full queue leaves the rows buffered, to be queued later; nothing is dropped (W:3095).
+- **Age**: `max_buffer_age_ms` after the buffer's first row (W:5415).
+- **Schema change**: a batch with another signature flushes the old buffer first, inline; after 8 tries 503 (W:3479, 3756). Writes with alternating column sets make many small files.
+- **Admin flush, shutdown**: all buffers, synchronously. Shutdown stops accepting, waits up to half of `flush_timeout_seconds` for running flushes, and uses the rest to flush what is left (W:8180).
+- A failed flush is logged and counted. Its rows leave memory: only the WAL still has them. Do not describe this as a retry.
+
+## 5. Flush and Parquet
+
+1. Merge batches in arrival order: union of columns, NULL where a batch lacks one, tags joined. Leave out names that are empty or start with `_`: accepted, never stored, no error. **[run][diff]**
+2. Split by UTC hour of `time`, floor division, so -1 us is in 23:00 of 1969-12-31. One file per hour. **[run][diff]**
+3. Sort by the configured keys, then `time` (W:2200). A key is matched exactly, then ignoring case; one without a column is ignored; NULL sorts as the zero value. **[diff]** Equal rows keep arrival order; in Go that does not hold for a time-only sort of fewer than 4096 rows (W:7155-7174).
+4. Write the object, then tell in this order: query cache, field schema, tiering or manifest (W:6060-6200). Several hours: all are written before any is registered, except with WAL row maps.
+
+**Path** (W:7779) **[run][diff]**: `{db}/{measurement}/{YYYY}/{MM}/{DD}/{HH}/{measurement}_{YYYYMMDD}_{HHMMSS}_{nanoseconds, 9 digits}.parquet`. Directory from the data's hour, file name from the flush time in UTC. A repeated or earlier time becomes the last one + 1 ns.
+
+**File** (W:227-283, 602-662) **[run][diff]**: snappy; no dictionary; min, max and null count for every column in every row group; row groups of 524288 rows. `time` INT64 TIMESTAMP(us, UTC); INT64; DOUBLE; UTF8; BOOLEAN; BYTE_ARRAY for binary. Every column is nullable, `time` too. Footer key `arc:tags`: tag names in byte order, comma-joined, absent without tags; it leaves out names with a comma, not stored, or equal to `time`.
+
+**Field schema** (`internal/fieldschema`) **[run]**: `_schema/{db}/{measurement}.parquet` has no rows and every column ever written, each with the narrowest type seen, and footer key `arc:schema_complete`, `true` only when it is known to hold every column (on creation: the new data file is the measurement's only one). Order: `time`, tags, other columns, each group in byte order; later columns go at the end. Queries list it first. Failure to write it never fails a flush. It is also the source of step 3's stored column names.
+
+## 6. Configuration (C:2937-2984)
+
+| Key `ingest.` | Default | Slice |
+|---|---|---|
+| `max_buffer_size` | 50000 rows | 2 |
+| `max_buffer_age_ms` | 5000 | 2 |
+| `shard_count` | 32 | 2 |
+| `flush_workers` | 2 x CPUs, 8 to 64 | 2 |
+| `flush_queue_size` | 4 x workers, at least 100 | 2 |
+| `flush_timeout_seconds` | 30 per file; <= 0 is 30 | 2 |
+| `compression` | `snappy` (`gzip`, `zstd`) | 4 |
+| `use_dictionary`, `numeric_dictionary` | false, false | 4 |
+| `write_statistics` | true; `time` keeps its min/max when false | 4, gap 3 |
+| `data_page_version` | `2.0` | gap 1 |
+| `max_row_group_rows` | 524288; 0 = one group; 1-1023 and negatives refused at start | 4 |
+| `write_page_index` | false | gap 2 |
+| `sort_keys`, `default_sort_keys` | `[]` of `measurement:col1,col2,time`; `time` | 4 |
+| `max_buffered_bytes` | `0` = off, `auto` | 6 |
+| `max_write_bytes_in_flight` | `0` = off, `auto` | 6 |
+| `write_admission_wait_ms` | 1000 | 6 |
+| `wait_visible_enabled` | false | 8 |
+| `wait_visible_min_interval_ms` | 5000 (1000 to 3600000) | 8 |
+| `decimal_columns`, `default_decimal_columns` | none | 9 |
+| `import_write_concurrency`, `import_queue_timeout_ms`, `max_import_size` | 0, 30000, 500MB | import unit |
+
+## 7. Refusals (R:690-745, `internal/ingest/refusal.go`; read)
+
+503 with `Retry-After: 5` and `X-Arc-Ingest-Refused: <reason>`, body `Write rejected (retry): <why>`. Reasons include `wal_disk`, `wal_not_durable`, `buffer_full`. `Retry-After` is 1 for bytes in flight, and 300 for an ended license grace period (`Write rejected: ...`). A fenced node adds `X-Arc-Ingest-Fenced: 1` instead: `Write rejected (not the available primary writer, retry): ...`. All refusals are decided before anything is buffered.
+
+## 8. Deliberate differences
+
+| Difference | Reason and check |
+|---|---|
+| Column order is `time`, then byte order of names | Go's order comes from map iteration and varies between runs **[run]**. Readers match by name. |
+| Data page v1, not v2 | The Blood writer has only v1. DuckDB 1.5.6, arrow-go and a running Go Arc read the files; `union_by_name` with Go files works. **[run]** Go Arc's daily compaction of 12 writes, 9 stored by Blood and 3 by Go, gave the same rows as when Go stored all 12, repeated rows removed. **[run]** Hourly compaction found nothing to do in either copy and was not exercised. |
+| No `ARROW:schema` footer key; `created_by` differs | Same types are read without it. **[run]** |
+| Equal rows keep arrival order | Go does the same except in a time-only sort of fewer than 4096 rows, whose order is unspecified. |
+| Bytes that are not UTF-8 become U+FFFD in every value | Blood text is always UTF-8. |
+| Text of corrupt gzip or zstd bodies can differ after `Failed to decompress ... data: `. A body both damaged and over the cap can get 400 where Go gives 413, or the reverse | Different decoders. Status and decoded length matched on 39,990 of 40,000 damaged or intact bodies. |
+
+## 9. Results so far
+
+- Parser and typed columns: identical to Go on 200,000 random bodies in all four precisions, plus 42 at the edge of the empty-cell limit.
+- Quoted names: identical to Go's `%q` on 269,691 inputs.
+- A 600,000-row flush gave two row groups (524288 at most), sorted, with the right row count and sums.
+- Flush: 40 random sets of 1-4 writes, six sort-key settings, times before and after 1970: 304 files at the same paths, with the same rows in the same order, types and tags as Go's.
+- Speed on one machine, best of 10 (parse) and 7 (Parquet), single thread: parsing 200,000 lines (25 MB) 130 ms, Go 221 ms; encoding 1M rows x 8 columns 157 ms and 27.9 MB, Go 201 ms and 27.6 MB. The Parquet runs differ in row groups (1 against 2) and page version. These are parts, not a server's throughput.
+
+## 10. Blood gaps
+
+1. `parquet` writes page v1 only: `ingest.data_page_version` cannot be honoured. Accept both values and log that v1 is written.
+2. `parquet` has no page index: refuse or log `ingest.write_page_index=true`. Go leaves it off by default.
+3. `parquet` turns statistics on or off for the whole file, not per column: `write_statistics=false` cannot keep `time`'s min/max. Keep all statistics and log it, since they only help readers.
+4. The writer takes owned column vectors, so a flush of more than one row group moves its values into new vectors. No blocker.
+
+## 11. Between units
+
+Exports: `Batch { time, columns }` and `Column { name, tag, values, valid }` (section 3; `values` is `parquet.Column.Values`, so a format that fills one depends on `parquet`); `write(db, measurement, batch)`, failing with refusal, content refusal, closing, schema churn or other; `flush_all`, `flush_scope(db, measurement)`, which waits; the answer texts, name checks and body decoding of section 1.
+
+Needs:
+- storage: `put(key, bytes)`, visible when it returns, never half written.
+- auth: write on anything, admin and any-token checks; `may_write(db, measurement)`, also used to hide stored column names.
+- core: the `ingest.*`, `server.max_payload_size` and `wal.*` keys.
+- `pkg/gocompat` (MessagePack unit): the JSON writer with Go's escapes and key order.
+- query: `file_published(db, measurement, hour)`, called when a file is stored and before `_schema/` changes, and `schema_changed(db, measurement)` after it did. In return query gets `resolve`, `is_complete` and `fields` for the `_schema/` file.
+- WAL: `append(db, measurement, batch)` before buffering, a release after the flush, and replay into `write`.
+- lifecycle: a stop step for the buffer that runs before the WAL's.
+
+`POST /api/v1/write/prometheus`, which Go registers with these routes (H:127), belongs to this unit and gets its own spec section with its slice. Imports, TLE included, belong to the MessagePack unit and use this unit's decoding.
+
+## 12. Slices
+
+1. **Pure package**: parser, columns, answers, body decoding, merge, sort, Parquet, paths, with tests. Written in scratch; needs nothing.
+2. **Buffer and flush**: shards, size, age and schema-change flushes, workers, `flush_all`, shutdown. Needs storage `put`.
+3. **Routes**: the three write routes, flush, stats, health; golden answers from section 1 replayed over HTTP. Needs auth and config.
+4. **Writer settings**: sort keys, compression, dictionary, statistics, row groups.
+5. **Field schema**: write `_schema/`, stored-name check, string/binary refusal.
+6. **Limits**: buffered bytes, bytes in flight, refusal headers.
+7. **WAL**: append before buffering, release after a flush, replay through the buffer.
+8. `x-arc-wait: visible`.
+9. Decimal columns.
+10. Prometheus remote write.

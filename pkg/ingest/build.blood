@@ -1,0 +1,468 @@
+/// Builds one typed batch per measurement from points, dropping a point that cannot be one row.
+namespace ingest
+
+/// Why a point was dropped.
+@derive(Copy, Eq)
+pub enum Reason { SameColumn, NotUtf8, Time, Nul, Case, Kind }
+
+pub fn Reason.text(r: Reason) -> str {
+    match r {
+        .SameColumn => "two keys of one point write one column (a field named like a tag is stored as \"<name>_value\")",
+        .NotUtf8 => "a tag or field name that is not valid UTF-8",
+        .Time => "a tag or field named \"time\" in any letter case (time is the timestamp)",
+        .Nul => "a tag or field name containing a NUL byte (query results cut a name at it)",
+        .Case => "a tag or field name that differs only in letter case from another of the measurement",
+        .Kind => "a value that does not fit its column's type (the column's first value decides it)",
+    }
+}
+
+/// Points dropped for one reason, measurement and column (empty for a key named exactly `time`).
+pub struct Drop {
+    pub measurement: Name
+    pub column: Vec<u8>
+    pub reason: Reason
+    pub points: u64
+    /// For `.Kind`, of the first point dropped: the column's type and the Go name of the value's.
+    pub kind: Kind = .Str
+    pub value_type: str = ""
+}
+
+/// The points would build too many empty cells: the whole write is refused with 413.
+@derive(Copy)
+pub struct TooSparse {}
+
+pub const TOO_SPARSE: str = "write refused: its points carry so many different tag and field keys that the batch would hold too many empty cells; send points with different keys in separate writes, or as separate measurements"
+
+pub struct Built {
+    pub measurement: Name
+    pub batch: Batch
+}
+
+/// The result of parsing a body: batches by measurement and drops, both in byte order.
+pub struct Parsed {
+    pub built: Vec<Built>
+    pub drops: Vec<Drop>
+}
+
+/// The most rows a new column reserves up front.
+const MAX_HINT: u64 = 65_536
+/// Empty cells a write may build whatever it carries.
+const MIN_PADDING: i64 = 4_194_304
+/// Empty cells allowed for each filled one past that.
+const PADDING_PER_FILLED: i64 = 8
+
+priv struct Col {
+    name: str
+    kind: Kind
+    tag: bool
+    ints: Vec<i64>
+    floats: Vec<f64>
+    strs: Vec<str>
+    bools: Vec<bool>
+    valid: Option<Vec<bool>>
+    n: u64
+}
+
+priv struct Group {
+    name: Name
+    time: Vec<i64>
+    cols: Vec<Col>
+    index: std.SecureMap<str, u64>
+    folds: std.SecureMap<str, str>
+    hint: u64
+}
+
+priv struct Builder {
+    key: std.crypto.SipKey
+    groups: Vec<Group>
+    by_name: std.SecureMap<str, u64>
+    drops: Vec<Drop>
+    drop_at: std.SecureMap<str, u64>
+    hint: u64
+    cells: i64
+    filled: i64
+    reserved_cols: i64
+    reserved_rows: i64
+    reserved_group: Option<u64>
+    slots: Vec<Option<u64>>
+}
+
+priv fn name_key(n: Name) -> str { if n.bad { "!${n.text}" } else { "=${n.text}" } }
+
+priv fn over_padded(padding: i64, filled: i64) -> bool {
+    padding > std.num.max(MIN_PADDING, PADDING_PER_FILLED * filled)
+}
+
+priv fn value_kind(v: Value) -> Kind {
+    match v {
+        .Int(_) | .Uint(_) => .Int,
+        .Float(_) => .Float,
+        .Str(_) => .Str,
+        .Bool(_) => .Bool,
+    }
+}
+
+/// Whether `v` can be stored in a column of kind `k`: a float in an integer column is truncated,
+/// an integer in a float column is widened.
+pub fn fits(k: Kind, v: Value) -> bool {
+    match k {
+        .Int => match v {
+            .Int(_) => true,
+            .Uint(x) => x <= 9_223_372_036_854_775_807,
+            .Float(x) => x < 9223372036854775808.0 && x >= -9223372036854775808.0,
+            _ => false,
+        },
+        .Float => match v {
+            .Int(_) | .Uint(_) | .Float(_) => true,
+            _ => false,
+        },
+        .Str => v is .Str(_),
+        .Bool => v is .Bool(_),
+        .Binary => false,
+    }
+}
+
+priv fn Col.new(name: str, kind: Kind, tag: bool, hint: u64) -> Col {
+    let c = Col { name: name.clone(), kind: kind, tag: tag, ints: [], floats: [], strs: [], bools: [], valid: .None, n: 0 }
+    match kind {
+        .Int => c.ints.reserve(hint),
+        .Float => c.floats.reserve(hint),
+        .Str => c.strs.reserve(hint),
+        _ => c.bools.reserve(hint),
+    }
+    c
+}
+
+/// Fills the rows before `row` with NULL.
+priv fn Col.pad(mut c: Col, row: u64) {
+    if c.n >= row { return }
+    let mask: Vec<bool> = match std.mem.take(mut c.valid) {
+        .Some(v) => move v,
+        .None => Vec.filled(c.n, true),
+    }
+    while c.n < row {
+        match c.kind {
+            .Int => c.ints.push(0),
+            .Float => c.floats.push(0.0),
+            .Str => c.strs.push(""),
+            _ => c.bools.push(false),
+        }
+        mask.push(false)
+        c.n += 1
+    }
+    c.valid = .Some(move mask)
+}
+
+priv fn Col.set(mut c: Col, row: u64, move v: Value) {
+    c.pad(row)
+    match move v {
+        .Int(x) => if c.kind == .Float { c.floats.push(x.to_f64()) } else { c.ints.push(x) },
+        .Uint(x) => if c.kind == .Float { c.floats.push(x.to_f64()) } else { c.ints.push(x.to_i64()) },
+        .Float(x) => if c.kind == .Int { c.ints.push(x.to_i64()) } else { c.floats.push(x) },
+        .Str(s) => c.strs.push(move s),
+        .Bool(x) => c.bools.push(x),
+    }
+    if c.valid is .Some(_) { push_valid(mut c.valid) }
+    c.n += 1
+}
+
+priv fn push_valid(mut valid: Option<Vec<bool>>) {
+    let .Some(m) = std.mem.take(mut valid) else { return }
+    m.push(true)
+    valid = .Some(move m)
+}
+
+priv fn Builder.unused(b: Builder) -> i64 {
+    let .Some(g) = b.reserved_group else { return 0 }
+    b.reserved_cols * std.num.max(0, b.reserved_rows - b.groups[g].time.len().to_i64())
+}
+
+priv fn Builder.add_cells(mut b: Builder, n: u64) fails { TooSparse } {
+    b.cells += n.to_i64()
+    if over_padded(b.cells - b.filled + b.unused(), b.filled) { fail TooSparse {} }
+}
+
+priv fn Builder.drop_point(mut b: Builder, m: Name, column: [u8], reason: Reason) {
+    let col = Name.of(column)
+    let r = reason.text()
+    let key = "${name_key(m)}\0${name_key(col)}\0$r"
+    if b.drop_at.get_cloned_str(key) is .Some(i) {
+        b.drops[i].points += 1
+        return
+    }
+    b.drop_at.insert(move key, b.drops.len())
+    b.drops.push(Drop { measurement: m.clone(), column: column.to_vec(), reason: reason, points: 1 })
+}
+
+priv fn Builder.drop_kind(mut b: Builder, m: Name, column: Name, kind: Kind, value: str) {
+    let n = b.drops.len()
+    b.drop_point(m, column.raw(), .Kind)
+    if b.drops.len() > n {
+        b.drops[n].kind = kind
+        b.drops[n].value_type = value.clone()
+    }
+}
+
+priv fn value_type(v: Value) -> str {
+    match v {
+        .Int(_) => "int64",
+        .Uint(_) => "uint64",
+        .Float(_) => "float64",
+        .Str(_) => "string",
+        .Bool(_) => "bool",
+    }
+}
+
+/// Checks a name that would become a new column. False when the point is dropped for it.
+priv fn Builder.name_ok(mut b: Builder, m: Name, key: Name) -> bool {
+    if key.bad {
+        b.drop_point(m, key.raw(), .NotUtf8)
+        return false
+    }
+    if key.text.len() == 4 && equal_fold(key.text, "time") {
+        b.drop_point(m, if key.text == "time" { "" } else { key.text }, .Time)
+        return false
+    }
+    let raw: [u8] = key.text
+    if std.bytes.find_byte(raw, 0, raw.len(), 0) < raw.len() {
+        b.drop_point(m, raw, .Nul)
+        return false
+    }
+    true
+}
+
+/// Finds the column of every key of `l` in `b.slots` (tags, then fields); false when the point is
+/// dropped. The checks and their order are Arc's: the first that fails names the drop.
+priv fn Builder.fit(
+    mut b: Builder,
+    l: Line,
+    g: Option<u64>,
+    known: (str, str) -> Option<str>,
+) -> bool {
+    if clash(l, b.key) is .Some(i) {
+        b.drop_point(l.measurement, l.fields[i].column.raw(), .SameColumn)
+        return false
+    }
+    b.slots.clear()
+    let fresh = false
+    for i in 0..l.tags.len() {
+        let slot = b.find(g, b.slots.len(), l.tags[i].key)
+        if slot is .Some(c) {
+            let k = b.kind_at(g, c)
+            if k != .Str {
+                b.drop_kind(l.measurement, l.tags[i].key, k, "string")
+                return false
+            }
+        } else {
+            if !b.name_ok(l.measurement, l.tags[i].key) { return false }
+            fresh = true
+        }
+        b.slots.push(slot)
+    }
+    for i in 0..l.fields.len() {
+        let slot = b.find(g, b.slots.len(), l.fields[i].column)
+        let kind = value_kind(l.fields[i].value)
+        if slot is .Some(c) {
+            kind = b.kind_at(g, c)
+        } else {
+            if !b.name_ok(l.measurement, l.fields[i].key) { return false }
+            fresh = true
+        }
+        if !fits(kind, l.fields[i].value) {
+            b.drop_kind(l.measurement, l.fields[i].column, kind, value_type(l.fields[i].value))
+            return false
+        }
+        b.slots.push(slot)
+    }
+    if !fresh { return true }
+
+    let seen: std.SecureMap<str, str> = std.SecureMap.with_key(b.key)
+    for i in 0..b.slots.len() {
+        if b.slots[i] is .Some(_) { continue }
+        let name = if i < l.tags.len() { l.tags[i].key.text.clone() } else { l.fields[i - l.tags.len()].column.text.clone() }
+        let f = fold_name(name)
+        let twin = false
+        if g is .Some(gi) {
+            if b.groups[gi].folds.get_view_str(f) is .Some(o) { twin = o != name }
+        }
+        if !twin && !l.measurement.bad {
+            if known(l.measurement.text, f) is .Some(o) { twin = o != name }
+        }
+        if !twin {
+            if seen.get_view_str(f) is .Some(o) { twin = o != name }
+        }
+        if twin {
+            b.drop_point(l.measurement, name, .Case)
+            return false
+        }
+        seen.insert(move f, move name)
+    }
+    true
+}
+
+/// The column `key` has in group `g`. `at` is where it was in the group's first line, which is
+/// where a regular writer's next lines have it too.
+priv fn Builder.find(b: Builder, g: Option<u64>, at: u64, key: Name) -> Option<u64> {
+    let .Some(gi) = g else { return .None }
+    if key.bad { return .None }
+    if at < b.groups[gi].cols.len() && b.groups[gi].cols[at].name == key.text { return .Some(at) }
+    b.groups[gi].index.get_cloned_str(key.text)
+}
+
+priv fn Builder.kind_at(b: Builder, g: Option<u64>, c: u64) -> Kind {
+    let .Some(gi) = g else { return .Str }
+    b.groups[gi].cols[c].kind
+}
+
+/// The first field whose column another key of the line also writes.
+priv fn clash(l: Line, key: std.crypto.SipKey) -> Option<u64> {
+    if l.tags.len() == 0 { return .None }
+    // Keys are already unique, so only a renamed field can meet another key.
+    let renamed = false
+    for f in l.fields {
+        if f.column != f.key { renamed = true }
+    }
+    if !renamed { return .None }
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(key)
+    for t in l.tags { seen.insert(name_key(t.key), true) }
+    for i in 0..l.fields.len() {
+        let k = name_key(l.fields[i].column)
+        if seen.contains_str(k) { return .Some(i) }
+        seen.insert(move k, true)
+    }
+    .None
+}
+
+priv fn Builder.column_for(mut b: Builder, g: u64, slot: Option<u64>, name: str, kind: Kind, tag: bool, row: u64) -> u64 fails { TooSparse } {
+    if slot is .Some(c) {
+        if tag { b.groups[g].cols[c].tag = true }
+        return c
+    }
+    b.add_cells(b.groups[g].time.len())?
+    // Only a column of the first row is reserved for the whole body.
+    let hint: u64 = 0
+    let want = b.groups[g].hint
+    if row == 0 && want > 0 && !over_padded(b.cells - b.filled + b.unused() + want.to_i64(), b.filled) {
+        hint = want
+        b.reserved_group = .Some(g)
+        b.reserved_rows = want.to_i64()
+        b.reserved_cols += 1
+    }
+    let c = b.groups[g].cols.len()
+    b.groups[g].cols.push(Col.new(name, kind, tag, hint))
+    b.groups[g].index.insert(name.clone(), c)
+    b.groups[g].folds.insert(fold_name(name), name.clone())
+    c
+}
+
+priv fn Builder.add(mut b: Builder, mut l: Line, known: (str, str) -> Option<str>) fails { TooSparse } {
+    let found = b.group_of(l.measurement)
+    if !b.fit(l, found, known) { return }
+    let g: u64 = 0
+    if found is .Some(i) {
+        g = i
+    } else {
+        g = b.groups.len()
+        b.by_name.insert(name_key(l.measurement), g)
+        b.groups.push(Group {
+            name: l.measurement.clone(),
+            time: Vec.with_capacity(b.hint),
+            cols: [],
+            index: std.SecureMap.with_key(b.key),
+            folds: std.SecureMap.with_key(b.key),
+            hint: b.hint,
+        })
+        b.hint = 0
+    }
+    let row = b.groups[g].time.len()
+    b.groups[g].time.push(l.time)
+    b.add_cells(b.groups[g].cols.len())?
+    let nt = l.tags.len()
+    for i in 0..nt {
+        let c = b.column_for(g, b.slots[i], l.tags[i].key.text, .Str, true, row)?
+        b.groups[g].cols[c].set(row, .Str(std.mem.take(mut l.tags[i].value)))
+        b.filled += 1
+    }
+    for i in 0..l.fields.len() {
+        let kind = value_kind(l.fields[i].value)
+        let c = b.column_for(g, b.slots[nt + i], l.fields[i].column.text, kind, false, row)?
+        b.groups[g].cols[c].set(row, std.mem.replace(mut l.fields[i].value, .Int(0)))
+        b.filled += 1
+    }
+}
+
+/// The measurement's group; consecutive points usually share one.
+priv fn Builder.group_of(b: Builder, m: Name) -> Option<u64> {
+    let n = b.groups.len()
+    if n > 0 && b.groups[n - 1].name == m { return .Some(n - 1) }
+    if n == 0 { return .None }
+    b.by_name.get_cloned_str(name_key(m))
+}
+
+/// Parses a line-protocol body for a write.
+///
+/// `now` reads the server time in microseconds. It is asked once for each point without a usable
+/// timestamp, as Go Arc does.
+/// `known(measurement, folded_name)` is the spelling a stored column has, if any: a new column
+/// that differs from it only in letter case drops its point. `key` seeds the hash maps, whose
+/// keys come from clients.
+pub fn parse_write(
+    body: [u8],
+    p: Precision,
+    now: || -> i64,
+    key: std.crypto.SipKey,
+    known: (str, str) -> Option<str>,
+) -> Parsed fails { TooSparse } {
+    let b = Builder {
+        key: key,
+        groups: [],
+        by_name: std.SecureMap.with_key(key),
+        drops: [],
+        drop_at: std.SecureMap.with_key(key),
+        hint: std.num.min(std.bytes.count_byte(body, '\n') + 1, MAX_HINT),
+        cells: 0,
+        filled: 0,
+        reserved_cols: 0,
+        reserved_rows: 0,
+        reserved_group: .None,
+        slots: [],
+    }
+    let l = Line.new(key)
+    let at: u64 = 0
+    while at < body.len() {
+        let end = std.bytes.find_byte(body, at, body.len(), '\n')
+        if lex_line(body, Range { from: at, to: end }, p, now, mut l) { b.add(mut l, known)? }
+        at = end + 1
+    }
+    b.finish()
+}
+
+priv fn Builder.finish(move b: Builder) -> Parsed {
+    let built: Vec<Built> = Vec.with_capacity(b.groups.len())
+    let drops = std.mem.take(mut b.drops)
+    for g in move b.groups {
+        let rows = g.time.len()
+        let columns: Vec<Column> = Vec.with_capacity(g.cols.len())
+        for c in move g.cols {
+            c.pad(rows)
+            let values: parquet.Column.Values = match c.kind {
+                .Int => .Int64(std.mem.take(mut c.ints)),
+                .Float => .Double(std.mem.take(mut c.floats)),
+                .Str => .String(std.mem.take(mut c.strs)),
+                _ => .Boolean(std.mem.take(mut c.bools)),
+            }
+            columns.push(Column { name: c.name.clone(), tag: c.tag, values: move values, valid: std.mem.take(mut c.valid) })
+        }
+        columns.sort_by { x, y => std.bytes.cmp(x.name, y.name) }
+        built.push(Built { measurement: g.name.clone(), batch: Batch { time: std.mem.take(mut g.time), columns: move columns } })
+    }
+    built.sort_by { x, y => std.bytes.cmp(x.measurement.raw(), y.measurement.raw()) }
+    drops.sort_by { x, y =>
+        let m = std.bytes.cmp(x.measurement.raw(), y.measurement.raw())
+        if !(m is .Equal) { m } else {
+            let c = std.bytes.cmp(x.column, y.column)
+            if !(c is .Equal) { c } else { std.bytes.cmp(x.reason.text(), y.reason.text()) }
+        }
+    }
+    Parsed { built: move built, drops: move drops }
+}
