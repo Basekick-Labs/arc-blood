@@ -189,6 +189,7 @@ GCS also refuses negative offsets.
 - Error: `storage write check: write failed (permission denied): <cause>` **[run]**.
 - In the port, `check_writes` finds these things and decides nothing; the app does. It leaves the 10 s for a step to the store: the local one has no limit, as a system call on a local disk cannot be given up.
 - A full local disk is tolerated. Any other failure stops the server with `Startup write check failed on the primary store. ` and a hint.
+- A stop signal during the check ends the process at once, also while a call into the store hangs. The line `Checking that the primary store takes writes` in the log says where the start is; Go Arc has no such line.
 
 ## 8. Health, metrics and the unused circuit breaker
 
