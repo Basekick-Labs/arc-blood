@@ -284,6 +284,13 @@ The pool opens all its connections at the start, so `arc_db_connections_open` is
 - Counters: `/query/:measurement` counts as a query. The other routes count no request and no success. Every refusal of an estimate counts as an error, except for the freshness header, which has its own counter as in Go; Go leaves out some, such as a statement that is not allowed **[diff]**. A refused listing counts as an error, the schema route never counts. A HEAD request for a measurement that succeeds counts as a success with its rows; Go books it as an error **[diff]**.
 - Neither an estimate nor a HEAD request is in the list of running queries, as in Go.
 
+**A store on S3 that does not answer** (`pkg/query/httpfs.blood`, `Engine.cold_reads`):
+
+- DuckDB's `http_timeout` is 5 seconds instead of 30 **[diff]**. It is the longest time without data, for the first byte too; a slow but steady answer can take longer. DuckDB tries four times, so a statement ends after about 20 seconds instead of 120. Nothing else ends such a request: not `query.timeout`, a cancel, or a client that has gone. With two minutes, the server could not end within `server.shutdown_timeout` and close its log in order. A store that needs more than 5 seconds for a first byte gives an error here and an answer in Go.
+- A query that has passed its limit or was cancelled says so, also when the request ends later with an error of its own.
+- At most half of the connections, and at least one, read files in cold storage at once **[diff]**. One more such query gets a 503 with `Retry-After`, without waiting, since it already has a connection. Only a query that needs a cold file after the choice by time counts. Continuous queries have one such place of their own.
+- A bucket that does not exist is named as the reason. A single missing file is a 503 too, and the log says which settings to look at when it is so for all files.
+
 Not yet: `schema/rebuild`, the transform cache, a cold store in the server, profile, freshness, slow-query log, governance's row cap, and the hooks of section 10. Until the rebuild is there, its route checks the names and `query.stable_schema` and then answers 503 `Schema rebuild is unavailable on this node`, Go's text for a node without a rebuild queue.
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
