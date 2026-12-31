@@ -87,7 +87,7 @@ Below `<local_path>/<id>/`, directories 0700 and files 0600 [run]:
 
 **Rows it cannot contain.** A log warning counts files of the write-ahead log that were set aside because they could not be replayed, and all of its files while the log is off.
 
-**At the start** the server removes what a killed backup left (links and partial copies of `arc.db`) and checks the destination once, as Go Arc does. With `backup.enabled = false` it only removes the leftovers. If `backup.local_path` cannot be created or is no directory, the server runs without backups. An empty one, or one that overlaps the data directory, stops the start, as in Go.
+**At the start** the server removes what a killed backup left (links and partial copies of `arc.db`) and checks the destination once, as Go Arc does. With `backup.enabled = false` it only removes the leftovers. If `backup.local_path` cannot be created or is no directory, the server runs without backups. The same holds when nobody set it and its default, `./data/backups`, overlaps the data directory, as with `storage.local_path = "./data"`; the server logs an error and does not create it. An empty one stops the start, as in Go. So does one that somebody set and that overlaps the data directory **[diff]**.
 
 **At the stop** a running backup gives up. If a system call of it hangs, for example on a network disk, the server waits 5 seconds, stores all rows, closes the log, and then ends without the backup, with exit code 1.
 
