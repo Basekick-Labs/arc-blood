@@ -36,6 +36,8 @@ priv struct Held {
     topic: str
     /// Empty while a helper has it.
     payload: Vec<u8>
+    /// The helper has the last one.
+    work: Work
     bytes: u64
     qos: u8
     busy: bool
@@ -139,7 +141,7 @@ priv const TARGET: str = "mqtt"
 /// back. It needs a thread for itself and for each helper: start it before anything keeps the threads busy.
 /// It fails when the system has no thread for a helper.
 pub fn drive(hub: Hub, limits: Limits)
-    needs { Intake, std.Log, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { Intake, arc_metrics.Metrics, std.Log, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     // Also when it fails: nothing may look as if it still ran.
@@ -156,6 +158,7 @@ pub fn drive(hub: Hub, limits: Limits)
     let home = std.perf.thread_id()
     let up = std.sync.Atomic.new<u64>(0)
     let refused = std.sync.Atomic.new<bool>(false)
+    let away = std.sync.Atomic.new<bool>(false)
     let count = std.num.max(limits.helpers, 1)
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -164,7 +167,7 @@ pub fn drive(hub: Hub, limits: Limits)
                 // Without a thread `fork` runs it here, where it would never end.
                 if std.perf.thread_id() == home { refused.store(true, .SeqCst) } else {
                     let _ = up.fetch_add(1, .SeqCst)
-                    help(jobs, results, waker)
+                    help(jobs, results, waker, away)
                 }
             })
         }
@@ -177,18 +180,20 @@ pub fn drive(hub: Hub, limits: Limits)
             if refused.load(.SeqCst) || std.sys.Clock.now() >= by { fail std.sys.IoError { path: "MQTT threads", kind: .Other { code: std.os.EAGAIN } } }
             std.sys.Clock.sleep(std.time.millis(1))
         }
-        run(hub, mut poll, jobs, results, limits)?
+        run(hub, mut poll, jobs, results, limits, away)?
     }
 }
 
-priv fn run(hub: Hub, mut poll: std.sys.Poller, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Outcome>, limits: Limits)
-    needs { std.Log, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+priv fn run(hub: Hub, mut poll: std.sys.Poller, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Outcome>, limits: Limits, away: std.sync.Atomic<bool>)
+    needs { arc_metrics.Metrics, std.Log, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError }
 {
     let peers = Vec.new_linear<Peer>()
     defer { Vec.drain_with(move peers) { move p => drop_peer(move p) } }
     let books = Books { queued: 0, waiting: 0, naming: 0, uid: 0, rooms: [], names: [], freed: false }
     let quit = false
+    let connected = false
+    defer arc_metrics.Metrics.set(arc_metrics.MQTT_CONNECTED, 0)
     let events: Vec<std.sys.PollEvent> = []
     while !quit || !peers.is_empty() {
         let now = std.sys.Clock.now()
@@ -210,6 +215,7 @@ priv fn run(hub: Hub, mut poll: std.sys.Poller, jobs: std.sync.Channel<Job>, res
             match move o {
                 .Quit => {
                     quit = true
+                    away.store(true, .SeqCst)
                     for i in 0..peers.len() {
                         match peers[i].halt {
                             .No => peers[i].halt = .Away { by: std.u64.saturating_add(now, AWAY_NS) }
@@ -265,6 +271,12 @@ priv fn run(hub: Hub, mut poll: std.sys.Poller, jobs: std.sync.Channel<Job>, res
             books.leave_lines(gone.uid)
             drop_peer(move gone)
         }
+        let any = false
+        for p in peers { any = any || p.up }
+        if any != connected {
+            connected = any
+            arc_metrics.Metrics.set(arc_metrics.MQTT_CONNECTED, if any { 1 } else { 0 })
+        }
     }
 }
 
@@ -315,7 +327,7 @@ priv fn whose(o: Outcome) -> u64 { match o { .Tried { peer, .. } | .Found { peer
 
 /// The answer of a helper.
 priv fn take(mut peers: Vec<Peer>, move o: Outcome, mut books: Books, hub: Hub, limits: Limits, now: u64)
-    needs { std.Log, tls.Tls, std.sys.Net, std.sys.Clock }
+    needs { arc_metrics.Metrics, std.Log, tls.Tls, std.sys.Net, std.sys.Clock }
 {
     let uid = whose(o)
     if o is .Found { slot, .. } | .NotFound { slot, .. } && slot {
@@ -325,8 +337,8 @@ priv fn take(mut peers: Vec<Peer>, move o: Outcome, mut books: Books, hub: Hub, 
     for i in 0..peers.len() {
         if peers[i].uid != uid { continue }
         match move o {
-            .Tried { payload, verdict, .. } => {
-                peers[i].tried(move payload, verdict, mut books, hub, limits, now)
+            .Tried { payload, work, verdict, .. } => {
+                peers[i].tried(move payload, move work, verdict, mut books, hub, limits, now)
                 if peers[i].halt is .Away { by } { peers[i].halt = .Away { by: std.num.max(by, std.u64.saturating_add(now, LATE_NS)) } }
             }
             .Found { at, client, .. } => {
@@ -344,7 +356,7 @@ priv fn take(mut peers: Vec<Peer>, move o: Outcome, mut books: Books, hub: Hub, 
 
 /// Goes on with one subscription as far as possible. False when it has ended.
 priv fn Peer.step(mut p: Peer, mut poll: std.sys.Poller, mut books: Books, jobs: std.sync.Channel<Job>, hub: Hub, limits: Limits, now: u64) -> bool
-    needs { std.Log, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { arc_metrics.Metrics, std.Log, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     // A place in a line is for those that go on.
     if p.halt != .No { books.leave_lines(p.uid) }
@@ -353,6 +365,7 @@ priv fn Peer.step(mut p: Peer, mut poll: std.sys.Poller, mut books: Books, jobs:
         if p.stage is .Resting { until } && now >= until {
             p.stage = .Unnamed
             hub.change(p.plan.id, p.plan.run, |mut s: Status| { s.reconnects += 1 })
+            arc_metrics.Metrics.add(arc_metrics.MQTT_RECONNECTS, 1)
         }
         // An address needs no name server.
         let slot = !is_ip(p.plan.address.host)
@@ -390,7 +403,7 @@ priv fn Peer.retry(mut p: Peer, jobs: std.sync.Channel<Job>, now: u64) {
     let .Some(h) = std.mem.take(mut p.held) else { return }
     if now >= h.next_ns {
         h.busy = true
-        let _ = jobs.try_send(.Store { peer: p.uid, id: p.plan.id.clone(), topic: h.topic.clone(), payload: std.mem.take(mut h.payload) })
+        let _ = jobs.try_send(.Store { peer: p.uid, id: p.plan.id.clone(), payload: std.mem.take(mut h.payload), work: h.work.clone() })
     }
     p.held = .Some(h)
 }
@@ -457,7 +470,7 @@ priv fn Peer.parts(mut p: Peer, now: u64) -> bool needs { std.sys.Net, tls.Tls }
 }
 
 /// Always false, for [[Peer.step]].
-priv fn Peer.finish(mut p: Peer, mut poll: std.sys.Poller, mut books: Books, hub: Hub) -> bool needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+priv fn Peer.finish(mut p: Peer, mut poll: std.sys.Poller, mut books: Books, hub: Hub) -> bool needs { arc_metrics.Metrics, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     p.give_back(mut books)
     p.let_go(mut books)
     if !p.bye && std.mem.take(mut p.session) is .Some(s) && std.mem.take(mut p.line) is .Some(l) {
@@ -481,7 +494,7 @@ priv fn Peer.finish(mut p: Peer, mut poll: std.sys.Poller, mut books: Books, hub
 }
 
 /// Tries the addresses from `which` on.
-priv fn Peer.dial(mut p: Peer, mut books: Books, hub: Hub, now: u64) needs { std.Log, std.sys.Net, std.sys.Clock, tls.Tls } {
+priv fn Peer.dial(mut p: Peer, mut books: Books, hub: Hub, now: u64) needs { arc_metrics.Metrics, std.Log, std.sys.Net, std.sys.Clock, tls.Tls } {
     let why = "the host has no address"
     while p.which < p.at.len() {
         match (try Line.dial(p.at[p.which])) {
@@ -501,7 +514,7 @@ priv fn Peer.dial(mut p: Peer, mut books: Books, hub: Hub, now: u64) needs { std
     p.lose(why, mut books, hub, now)
 }
 
-priv fn Peer.go_on(mut p: Peer, by: u64, limit_s: u64, mut books: Books, hub: Hub, now: u64) needs { std.Log, tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } {
+priv fn Peer.go_on(mut p: Peer, by: u64, limit_s: u64, mut books: Books, hub: Hub, now: u64) needs { arc_metrics.Metrics, std.Log, tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let why = ""
     if p.readable || p.writable {
         let .Some(l) = std.mem.take(mut p.line) else { return }
@@ -522,7 +535,7 @@ priv fn Peer.go_on(mut p: Peer, by: u64, limit_s: u64, mut books: Books, hub: Hu
 }
 
 /// TCP and TLS are up.
-priv fn Peer.begin(mut p: Peer, mut books: Books, hub: Hub, now: u64) needs { std.Log, tls.Tls, std.sys.Net, std.sys.Clock } {
+priv fn Peer.begin(mut p: Peer, mut books: Books, hub: Hub, now: u64) needs { arc_metrics.Metrics, std.Log, tls.Tls, std.sys.Net, std.sys.Clock } {
     match (try Session.new(p.plan.options.clone(), if p.old { .V31 } else { .V311 }, std.mem.replace(mut p.memory, Memory.new()), now)) {
         .Ok(s) => {
             p.session = .Some(move s)
@@ -534,7 +547,7 @@ priv fn Peer.begin(mut p: Peer, mut books: Books, hub: Hub, now: u64) needs { st
 }
 
 /// The connection has ended, or did not come about.
-priv fn Peer.lose(mut p: Peer, why: str, mut books: Books, hub: Hub, now: u64) needs { std.Log, std.sys.Net, std.sys.Clock, tls.Tls } {
+priv fn Peer.lose(mut p: Peer, why: str, mut books: Books, hub: Hub, now: u64) needs { arc_metrics.Metrics, std.Log, std.sys.Net, std.sys.Clock, tls.Tls } {
     let was_up = p.drop_line(mut books, now)
     if p.halt == .No {
         hub.change(p.plan.id, p.plan.run, |mut s: Status| {
@@ -572,7 +585,7 @@ priv fn Peer.put_line(mut p: Peer, move l: Line) needs { std.sys.Net, tls.Tls } 
 
 priv fn Peer.end_session(mut p: Peer) { if std.mem.take(mut p.session) is .Some(s) { p.memory = s.end() } }
 
-priv fn Peer.fault(mut p: Peer, f: Fault, mut books: Books, hub: Hub, now: u64) needs { std.Log, std.sys.Net, std.sys.Clock, tls.Tls } {
+priv fn Peer.fault(mut p: Peer, f: Fault, mut books: Books, hub: Hub, now: u64) needs { arc_metrics.Metrics, std.Log, std.sys.Net, std.sys.Clock, tls.Tls } {
     let too_new = f is .Refused { code } && code == 1
     if too_new && !p.old {
         // At once with the older version. That is no failure, so nobody hears of it.
@@ -586,7 +599,7 @@ priv fn Peer.fault(mut p: Peer, f: Fault, mut books: Books, hub: Hub, now: u64) 
     p.lose(f.text(), mut books, hub, now)
 }
 
-priv fn Peer.talk(mut p: Peer, mut books: Books, jobs: std.sync.Channel<Job>, hub: Hub, limits: Limits, now: u64) needs { std.Log, tls.Tls, std.sys.Net, std.sys.Clock } {
+priv fn Peer.talk(mut p: Peer, mut books: Books, jobs: std.sync.Channel<Job>, hub: Hub, limits: Limits, now: u64) needs { arc_metrics.Metrics, std.Log, tls.Tls, std.sys.Net, std.sys.Clock } {
     let ok = p.pump(mut books, jobs, hub, limits, now)
     if ok is .Err(f) { p.fault(f, mut books, hub, now); return }
     let end: Option<str> = .None
@@ -620,7 +633,7 @@ priv fn Peer.talk(mut p: Peer, mut books: Books, jobs: std.sync.Channel<Job>, hu
 }
 
 /// Handles what the session has to say until it needs more bytes, or room, or a write.
-priv fn Peer.pump(mut p: Peer, mut books: Books, jobs: std.sync.Channel<Job>, hub: Hub, limits: Limits, now: u64) -> std.Result<(), Fault> needs { std.Log, std.sys.Clock } {
+priv fn Peer.pump(mut p: Peer, mut books: Books, jobs: std.sync.Channel<Job>, hub: Hub, limits: Limits, now: u64) -> std.Result<(), Fault> needs { arc_metrics.Metrics, std.Log, std.sys.Clock } {
     let .Some(s) = std.mem.take(mut p.session) else { return .Ok(()) }
     let r = try p.pump_session(mut s, mut books, jobs, hub, limits, now)
     // A message can come before the answers to SUBSCRIBE, and while it or its room waits they are not read.
@@ -643,7 +656,7 @@ priv fn Peer.pump(mut p: Peer, mut books: Books, jobs: std.sync.Channel<Job>, hu
     r
 }
 
-priv fn Peer.pump_session(mut p: Peer, mut s: Session, mut books: Books, jobs: std.sync.Channel<Job>, hub: Hub, limits: Limits, now: u64) needs { std.Log, std.sys.Clock } fails { Fault } {
+priv fn Peer.pump_session(mut p: Peer, mut s: Session, mut books: Books, jobs: std.sync.Channel<Job>, hub: Hub, limits: Limits, now: u64) needs { arc_metrics.Metrics, std.Log, std.sys.Clock } fails { Fault } {
     loop {
         // One that is larger than all the room there is gets it when nothing else has any.
         if p.asks > 0 && is_next(mut books.rooms, p.uid) && (books.queued == 0 || books.queued + p.asks <= limits.max_queued_bytes) {
@@ -660,6 +673,7 @@ priv fn Peer.pump_session(mut p: Peer, mut s: Session, mut books: Books, jobs: s
                 // MQTT 3.1 doesn't say whether there is a session.
                 if std.mem.replace(mut p.owed, false) && !session && !p.old {
                     hub.change(p.plan.id, p.plan.run, |mut s: Status| { s.failed += 1 })
+                    arc_metrics.Metrics.add(arc_metrics.MQTT_MESSAGES_FAILED, 1)
                     std.Log.log(.Warn, TARGET, "The MQTT broker has lost its session, and with it a message that was given back", [.Str("subscription", p.plan.id.clone())])
                 }
                 let .Some(h) = std.mem.take(mut p.held) else { continue }
@@ -677,17 +691,18 @@ priv fn Peer.pump_session(mut p: Peer, mut s: Session, mut books: Books, jobs: s
             .Message { topic, payload, qos } => {
                 let bytes = payload.len()
                 p.granted = 0
-                p.held = .Some(Held { topic: topic.clone(), payload: [], bytes, qos, busy: true, waits: false, next_ns: now, orphan: false })
+                let work = Work { topic: topic.clone(), target: p.plan.targets.find(topic), at: std.sys.Clock.wall().ns.div_floor(1000) }
+                p.held = .Some(Held { topic: topic.clone(), payload: [], work: work.clone(), bytes, qos, busy: true, waits: false, next_ns: now, orphan: false })
                 count(hub, p.plan, bytes, false)
-                let _ = jobs.try_send(.Store { peer: p.uid, id: p.plan.id.clone(), topic: topic.clone(), payload: payload.clone() })
+                let _ = jobs.try_send(.Store { peer: p.uid, id: p.plan.id.clone(), payload: payload.clone(), work })
             }
             .Repeated { .. } => p.give_back(mut books)
             .TooLarge { topic, bytes } => {
                 count(hub, p.plan, bytes, true)
                 p.complain("An MQTT message was thrown away", topic, "$bytes bytes are more than mqtt.max_message_bytes allows", now)
             }
-            .Stray { topic } => {
-                hub.change(p.plan.id, p.plan.run, |mut s: Status| { s.failed += 1 })
+            .Stray { topic, bytes } => {
+                count(hub, p.plan, bytes, true)
                 p.complain("An MQTT message was thrown away", topic, "the subscription does not have this topic: the broker still holds it from an earlier session", now)
             }
             .Left => {
@@ -698,7 +713,7 @@ priv fn Peer.pump_session(mut p: Peer, mut s: Session, mut books: Books, jobs: s
     }
 }
 
-priv fn count(hub: Hub, plan: Plan, bytes: u64, failed: bool) needs { std.sys.Clock } {
+priv fn count(hub: Hub, plan: Plan, bytes: u64, failed: bool) needs { arc_metrics.Metrics, std.sys.Clock } {
     let at = std.sys.Clock.wall().ns / 1_000_000
     hub.change(plan.id, plan.run, |mut s: Status| {
         s.received += 1
@@ -706,6 +721,9 @@ priv fn count(hub: Hub, plan: Plan, bytes: u64, failed: bool) needs { std.sys.Cl
         s.last_message_ms = at
         if failed { s.failed += 1 }
     })
+    arc_metrics.Metrics.add(arc_metrics.MQTT_MESSAGES_RECEIVED, 1)
+    arc_metrics.Metrics.add(arc_metrics.MQTT_BYTES_RECEIVED, bytes)
+    if failed { arc_metrics.Metrics.add(arc_metrics.MQTT_MESSAGES_FAILED, 1) }
 }
 
 /// Each topic and reason at most once in ten minutes.
@@ -738,16 +756,19 @@ priv const TOPIC_SHOWN: u64 = 256
 
 priv const NOTE_NS: u64 = 600_000_000_000
 priv const NOTES_MAX: u64 = 1000
+/// For one message.
+priv const LEFT_OUT_SHOWN: u64 = 10
 
 /// The result of one attempt to store the message in hand.
-priv fn Peer.tried(mut p: Peer, move payload: Vec<u8>, v: Verdict, mut books: Books, hub: Hub, limits: Limits, now: u64) needs { std.Log, tls.Tls, std.sys.Net, std.sys.Clock } {
+priv fn Peer.tried(mut p: Peer, move payload: Vec<u8>, move work: Work, v: Verdict, mut books: Books, hub: Hub, limits: Limits, now: u64) needs { arc_metrics.Metrics, std.Log, tls.Tls, std.sys.Net, std.sys.Clock } {
     let .Some(h) = std.mem.take(mut p.held) else { return }
     h.busy = false
+    h.work = move work
     let waited = h.waits
     let topic = h.topic.clone()
     let orphan = h.orphan
     match v {
-        .Stored | .Never { .. } => {
+        .Stored { .. } | .Never { .. } => {
             p.held = .Some(h)
             p.let_go(mut books)
             p.hold_ns = FIRST_HOLD_NS
@@ -756,21 +777,24 @@ priv fn Peer.tried(mut p: Peer, move payload: Vec<u8>, v: Verdict, mut books: Bo
                 if orphan { s.finish(topic, payload.view_of(), now) } else { s.settle(now) }
                 p.session = .Some(s)
             } else { p.memory.finish(topic, payload.view_of()) }
-            let ok = v is .Stored
+            let ok = v is .Stored { .. }
             hub.change(p.plan.id, p.plan.run, |mut s: Status| {
                 s.waiting = ""
                 if ok { s.stored += 1 } else { s.failed += 1 }
             })
+            if !ok { arc_metrics.Metrics.add(arc_metrics.MQTT_MESSAGES_FAILED, 1) }
             if v is .Never { why } { p.complain("An MQTT message cannot be stored", topic, why, now) }
+            if v is .Stored { left_out } { for i in 0..std.num.min(left_out.len(), LEFT_OUT_SHOWN) { p.complain("A part of an MQTT message cannot be stored", topic, left_out[i], now) } }
             if waited && ok { std.Log.log(.Info, TARGET, "MQTT messages are stored again", [.Str("subscription", p.plan.id.clone())]) }
         }
         // It stops: [[Peer.may_end]] gives the message back and says goodbye.
         .Later { .. } if p.halt != .No => p.held = .Some(h)
         .Later { why } => {
             let bytes = h.bytes
-            // Without its connection the broker may not send it again, so it is never given up. It is the only
-            // one of its subscription, and the account of the others must get its room back.
-            let room = h.waits || orphan || books.waiting == 0 || books.waiting + bytes <= limits.max_queued_bytes
+            // Without its connection the broker may not send it again, so it is never given up; nor one of which a part
+            // is stored, because that part would come again with it. It is the only one of its subscription, and the
+            // account of the others must get its room back.
+            let room = h.waits || orphan || !h.work.done.is_empty() || books.waiting == 0 || books.waiting + bytes <= limits.max_queued_bytes
             if !h.waits && room {
                 books.queued -= bytes
                 books.waiting += bytes
@@ -792,6 +816,7 @@ priv fn Peer.tried(mut p: Peer, move payload: Vec<u8>, v: Verdict, mut books: Bo
                     s.waiting = ""
                     if lost { s.failed += 1 }
                 })
+                if lost { arc_metrics.Metrics.add(arc_metrics.MQTT_MESSAGES_FAILED, 1) }
                 p.lose("too many messages wait to be stored: $why", mut books, hub, now)
                 p.memory.forget()
             }

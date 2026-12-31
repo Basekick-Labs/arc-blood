@@ -66,6 +66,7 @@ Streamed success, chunked, with `Vary: Accept-Encoding` [O]:
   (also U+2028/2029 [R]). Streamed values escape only `"`, `\` and bytes below 0x20 (`\n \r \t \b \f`, else `\u00xx`); 0x7f, U+2028 and `<>&` stay raw [O].
 - Flush every 1000 rows. After two batches Go encodes in parallel, up to 4 in flight (query_arrow_json.go:330) [R].
 - Compression applies to streamed JSON and msgpack, never Arrow: zstd first, then gzip/x-gzip; `q=0` disables a coding [R; gzip O].
+  In the port (`pkg/query/compress.blood`): each piece of about 64 KiB leaves at once, so rows arrive while the query runs and the time limit counts as before. zstd comes from `std.compress`. It makes gzip only as a whole, and several members in a row are read to the first one's end by some clients. So the port writes one member itself, with the fixed codes of RFC 1951: the answer is larger than Go's (about a third of the plain JSON of a series of numbers), and the content is the same **[diff]**. When a JSON answer fails in the middle, its end says so as without compression. When the client is gone or a MessagePack answer runs out of time, the end of the compressed stream is missing, so that a part is not taken for the whole.
 
 Values (json_append.go:49):
 
@@ -242,12 +243,12 @@ Disconnect (query.go:1243, query_disconnect.go:18) [R]: every 250 ms, a non-bloc
 
 ### 8.1 `pkg/query`: what is there and what differs
 
-**Stores on S3** (`Settings.object_stores`; the server does not use it yet). DuckDB reads them with its extension `httpfs`, which is not part of the library.
+**Stores on S3** (`Settings.object_stores`). DuckDB reads them with its extension `httpfs`, which is not part of the library.
 
 - The extension is loaded before the lockdown, and only when there is such a store. The server never downloads it. It takes `httpfs.duckdb_extension` beside its own executable, which `scripts/fetch-httpfs.sh` makes, else the one that is installed in DuckDB's folder, and never one in the working directory. When that file cannot be loaded, or there is none, the start fails with a message that names the version, the platform, the file and the script. A broken file beside the server is not replaced by an installed one. DuckDB takes only a file with a signature of its makers; one changed byte is refused **[run]**. Go downloads it over plain HTTP when it is missing, and also loads `aws`, for keys from the environment and roles **[diff]**.
 - The keys are a secret in memory with the scope `s3://bucket/prefix/`. The longest scope wins, and two stores with the same one are refused. With `lock_configuration` the keys can still be replaced (`set_secret`). An error about them never repeats what DuckDB says.
 - `httpfs` copies keys from `AWS_*`, and the endpoint, the KMS key and "requester pays" from `DUCKDB_S3_*`, into settings, and takes a proxy with its password from `HTTP_PROXY`. All of these are emptied before the first query **[run]**. The secret names its own region, endpoint, style and TLS.
-- curl inside `httpfs` reads `http_proxy`, `HTTPS_PROXY` and `ALL_PROXY` by itself, and no setting stops that **[run]**. The server writes without a proxy, so it must not start with a store on S3 while one of them is set. That check comes with the server.
+- curl inside `httpfs` reads `http_proxy`, `HTTPS_PROXY` and `ALL_PROXY` by itself, and no setting stops that **[run]**. The server writes without a proxy, so it does not start with a store on S3 while one of them is set for its scheme.
 - Only the scope can be read: other prefixes, also one that starts with the same letters, other buckets and `https://` are refused **[run]**. This check of DuckDB does not see through `..`, and what follows a `?` in a name is taken for settings, so each name in a listing is checked before its path goes into a query. One with `* ? [ ] { }` is a 503 that says so, never a gap in the answer: Go puts a pattern of the whole table into the query and reads such files **[diff]**. Names that no key can have, such as one with `..`, are not in a listing at all ([storage.md](storage.md)), as with local storage; a table with only such files is an error and not empty.
 - A listed file that is gone when DuckDB opens it (HTTP 404) starts the query again, as with local storage, and after three starts it is a 503 with `Retry-After`. Other failures of the store are a 503 without its address, bucket or keys.
 - `duckdb_secrets()` shows the key id but not the secret or token. SQL of clients may not call it, nor `which_secret`, `duckdb_settings` and `current_setting`.
@@ -273,7 +274,7 @@ The pool opens all its connections at the start, so `arc_db_connections_open` is
 - When no file is left, all are read, as in Go: they give the answer its columns.
 - `query.file_time_pruning` of Go is not here: it also leaves out files of the current hour by their names, and then rows with a time ahead of the server's clock can be missing until the hour is over **[diff]**. This difference is open: a query for the last five minutes reads every file of the hour. The way to close it is to leave out a file only by its own first and last time. `query.file_time_pruning`, its margin and `query.empty_range_anchor_scan` have no effect, and the start says so when one of them is set.
 
-Not yet: the transform cache, cold storage, profile, freshness, compression, slow-query log, governance's row cap, and the hooks of section 10.
+Not yet: the transform cache, cold storage, profile, freshness, slow-query log, governance's row cap, and the hooks of section 10.
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
 
@@ -361,7 +362,7 @@ There is no comparison with a running Go Arc, because it needs a license.
 | database.memory_limit / thread_count | "" / 0 (DuckDB decides). In the port queries get less than a limit that is set: a quarter, at most 512 MB, is for Parquet imports ([arc_import.md](arc_import.md), section 4) |
 | database.temp_directory / extensions | `./.tmp` / [] |
 | database.preserve_insertion_order | false |
-| database.external_file_cache | `auto` (off when storage is local only) |
+| database.external_file_cache | `auto` (on with a store on S3, off otherwise) |
 | database.allocator_background_threads | true |
 | query.timeout | 300 s (0 = none) |
 | query.cancel_on_client_disconnect | true |

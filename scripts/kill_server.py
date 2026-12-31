@@ -22,6 +22,9 @@ nothing about a power loss.
 With FULL=1, and TMPDIR on a small file system of its own, that is filled up and freed again all the time. Then
 acknowledged rows have to be there after one to three more starts (`durable`). Doubled rows, and gaps with `queued`, are
 only counted. Each round ends with free space and a write that has to succeed.
+
+With S3=1 the files are in SeaweedFS (scripts/fetch-seaweedfs.sh), behind a proxy that loses one answer in ten
+after the store has done what was asked, and one request in twenty before. The rules are the same.
 """
 import atexit, collections, glob, http.client, json, os, random, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
@@ -29,7 +32,7 @@ BIN, MODE, ROUNDS, SEED = os.path.abspath(sys.argv[1]), sys.argv[2], int(sys.arg
 assert MODE in ('durable', 'queued', 'off'), MODE
 DUCKDB = os.path.abspath(os.environ.get('DUCKDB', 'target/duckdb-cli'))
 CONNECTIONS, IMPORTS, KILLS = 4, 1, 3
-FULL = bool(os.environ.get('FULL'))
+FULL, S3 = bool(os.environ.get('FULL')), bool(os.environ.get('S3'))
 # Answers with status 500 that a full disk may cause: a part was written, or the last flush failed.
 PARTWAY = b'write stopped part-way', b'import stopped after writing', b'failed to flush imported data'
 # `queued`: an acknowledged row that is missing was answered at most so many seconds before the kill.
@@ -38,6 +41,7 @@ LAST_MOMENT = 1.0
 # many. An older one means that a flush forgot something.
 PART_MOMENT = 0.25
 if FULL: assert shutil.disk_usage(tempfile.gettempdir()).total < 1 << 30, 'FULL=1 fills the file system of TMPDIR: use a small one'
+assert not (FULL and S3), 'FULL=1 is about a local disk'
 rnd = random.Random(SEED)
 now, live, lost = {}, None, []
 
@@ -53,6 +57,59 @@ sys.excepthook = explain
 def stopped(*_): raise RuntimeError('stopped by SIGTERM')
 signal.signal(signal.SIGTERM, stopped)
 atexit.register(lambda: live and live.poll() is None and live.kill())
+
+class Proxy:
+    """Between the server and the store. Its port is in the signed requests, and SeaweedFS takes what they say."""
+    def __init__(self, port):
+        self.to, self.faults, self.lost, self.lost_writes, self.dropped = port, False, 0, 0, 0
+        self.rnd, self.socket = random.Random(SEED), socket.create_server(('127.0.0.1', 0), backlog=100)
+        self.port = self.socket.getsockname()[1]
+        threading.Thread(target=self.run, daemon=True).start()
+    def run(self):
+        while True: threading.Thread(target=self.serve, args=(self.socket.accept()[0],), daemon=True).start()
+    def serve(self, client):
+        try:
+            with client:
+                data = b''
+                while b'\r\n\r\n' not in data:
+                    more = client.recv(65536)
+                    if not more: return
+                    data += more
+                head, body = data.split(b'\r\n\r\n', 1)
+                fields = dict(x.lower().split(b':', 1) for x in head.split(b'\r\n')[1:])
+                while len(body) < int(fields.get(b'content-length', 0)):
+                    more = client.recv(1 << 20)
+                    if not more: return
+                    body += more
+                chance = self.rnd.random() if self.faults else 1
+                if chance < 0.05: self.dropped += 1; return
+                lines = [x for x in head.split(b'\r\n') if not x.lower().startswith(b'connection:')]
+                with socket.create_connection(('127.0.0.1', self.to), timeout=60) as store:
+                    store.sendall(b'\r\n'.join(lines + [b'Connection: close', b'', b'']) + body)
+                    answer = b''.join(iter(lambda: store.recv(1 << 20), b''))
+                if chance < 0.15:
+                    self.lost += 1; self.lost_writes += head[:4] in (b'PUT ', b'POST')
+                    return
+                client.sendall(answer)
+        except OSError: pass
+
+if S3:
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'conformance'))
+    import s3
+    def free_port():
+        with socket.socket() as x: x.bind(('127.0.0.1', 0)); return x.getsockname()[1]
+    store = s3.Store(free_port); proxy = Proxy(store.port)
+    assert store.call('PUT', '/kill')[0] in (200, 409)
+
+def fetch(d):
+    """Puts the files of the store where they are without one."""
+    shutil.rmtree(d + '/data', ignore_errors=True)
+    bucket, prefix = s3.Bucket.__new__(s3.Bucket), os.path.basename(d)
+    bucket.store, bucket.name, bucket.prefix = store, 'kill', prefix
+    for key in (k for k in bucket.list() if k.startswith(prefix + '/')):
+        path = os.path.join(d, 'data', key.removeprefix(prefix + '/')); os.makedirs(os.path.dirname(path), exist_ok=True)
+        status, body = store.call('GET', '/kill/' + key)[:2]; assert status == 200, (key, status)
+        with open(path, 'wb') as f: f.write(body)
 
 def free(d):
     if os.path.exists(d + '/ballast'): os.remove(d + '/ballast')
@@ -132,11 +189,20 @@ def start(d, port, settings, kill_after=None, may_fail=False):
         ARC_STORAGE_LOCAL_PATH=d + '/data', ARC_AUTH_DB_PATH=d + '/arc.db', ARC_WAL_DIRECTORY=d + '/wal',
         ARC_COMPACTION_ENABLED='false', ARC_WAL_ENABLED=str(MODE != 'off').lower(), **settings)
     if MODE != 'off': env['ARC_WAL_ACK_MODE'] = MODE
+    if S3:
+        env.update(ARC_STORAGE_BACKEND='s3', ARC_STORAGE_S3_BUCKET='kill', ARC_STORAGE_S3_PREFIX=os.path.basename(d), ARC_STORAGE_S3_ENDPOINT='http://127.0.0.1:%d' % proxy.port,
+            ARC_STORAGE_S3_PATH_STYLE='true', ARC_STORAGE_S3_ACCESS_KEY=s3.KEY, ARC_STORAGE_S3_SECRET_KEY=s3.SECRET, ARC_WAL_RECOVERY_INTERVAL_SECONDS='1')
+        # A start gives up when the store does not answer three times.
+        proxy.faults = kill_after is not None
     live = subprocess.Popen([BIN], cwd=d, env=env, stdout=open(d + '/log', 'ab'), stderr=subprocess.STDOUT)
     began = time.monotonic(); end = began + 60
     while True:
         if kill_after is not None and time.monotonic() - began >= kill_after: live.kill(); live.wait(); return True
-        if may_fail and live.poll() is not None: total['failed_starts'] += 1; return True
+        if may_fail and live.poll() is not None:
+            # On S3 only for this reason, and not for a trap.
+            last = open(d + '/log').read()[-3000:]
+            assert not S3 or live.returncode == 1 and any(x in last for x in ('Cannot use the bucket', 'Startup write check failed', 'The storage does not let Arc list and end')), last
+            total['failed_starts'] += 1; return True
         assert live.poll() is None, ('ended by itself', live.returncode, open(d + '/log').read()[-2000:])
         assert time.monotonic() < end, 'not ready in 60 s'
         try:
@@ -181,6 +247,7 @@ for number in range(ROUNDS):
         threads = [threading.Thread(target=write, args=(port, c, life, rnd.random(), logs[c], begun), daemon=True) for c in range(CONNECTIONS + IMPORTS)]
         for t in threads: t.start()
         assert begun.wait(30), 'nothing acknowledged in 30 s'
+        if S3: proxy.faults = True
         quiet = threading.Event()
         filler = threading.Thread(target=trouble, args=(d, rnd.random(), quiet), daemon=True)
         if FULL: filler.start()
@@ -201,7 +268,7 @@ for number in range(ROUNDS):
         # Up to three starts that are killed as well, most of them during the recovery.
         for _ in range(rnd.choice([0, 1, 1, 3])):
             wait = 0.02 + rnd.random() * rnd.choice([0.1, 0.4]); now['kills'].append('start+%.3fs' % wait)
-            total['killed_starts'] += 1; total['killed_before_ready'] += start(d, port, settings, wait, FULL)
+            total['killed_starts'] += 1; total['killed_before_ready'] += start(d, port, settings, wait, FULL or S3)
         quiet.set()
         if FULL: filler.join()
     if FULL: free(d)
@@ -229,6 +296,7 @@ for number in range(ROUNDS):
         most = max(most, starts)
         left, disk = [f for f in os.listdir(d + '/wal') if f.endswith('.wal')], os.statvfs(d)
         assert not left, ('files of the log are left', left, 'free bytes', disk.f_bavail * disk.f_frsize, open(d + '/log', errors='replace').read()[-5000:])
+    if S3: fetch(d)
     rows = stored(d)
     twice = [i for i, x in rows.items() if x[0] > 1]
     total['twice'] += len(twice)
@@ -282,4 +350,5 @@ assert not FULL or MODE != 'durable' or any(status == 503 for status, _ in refus
 print('ok', MODE, ROUNDS, 'rounds', total, 'oldest missing answer %.3f s before its kill' % longest)
 if MODE == 'queued' and not FULL: print('in part: %d requests, the oldest answered %.1f ms before its kill' % (parted, 1000 * oldest_part))
 print('acknowledged', dict(taken), 'recoveries', dict(seen))
+if S3: print('the proxy lost %d answers, %d of them to writes, and %d requests' % (proxy.lost, proxy.lost_writes, proxy.dropped)); assert proxy.lost_writes > 0
 if FULL: print('writes again after %.2f s; most starts until the log was empty: %d; refusals' % (slowest, most), refused.most_common(12))
