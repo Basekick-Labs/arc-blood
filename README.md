@@ -41,6 +41,7 @@ There are no binary releases. You need macOS 15 or later on Apple Silicon, or Li
 git clone https://github.com/Basekick-Labs/arc-blood && cd arc-blood
 ./scripts/install-blood.sh          # Blood 0.0.28 into ~/.blood, checksum verified
 ./scripts/fetch-duckdb.sh           # DuckDB 1.5.6 static libraries, checksum verified
+./scripts/fetch-httpfs.sh           # DuckDB's signed httpfs extension for S3, checksum verified, into target/
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood test
