@@ -94,10 +94,10 @@ The format and its warnings are in arc_tle.md. 1 to 4 and 8 of section 2 are the
 | 11 | no write permission | 403 as in section 2 |
 | 12 | 18b to 18d of section 2; a TLE import does not wait for a write slot | the same |
 | 13 | a write fails before any row is written | 400 `<why>` for the content; 503 as 18 of section 2a when the database is being deleted or the log refuses it; else 500 `failed to ingest measurement "<m>": <why>` **[R]** |
-| 14 | 20 and 21 of section 2 | the same |
+| 14 | 21 of section 2 | the same |
 | 15 | success | 200 `{"result":{"database","measurement","satellite_count","rows_imported","parse_warnings","duration_ms"},"status":"ok"}`; `parse_warnings` only if there are any |
 
-The file is parsed as a whole before anything is written.
+The file is parsed as a whole before anything is written, and all its rows are one write: it is accepted or refused as a whole.
 
 ## 3. A CSV file
 
@@ -126,6 +126,8 @@ A delete of the database waits until the import has ended, and an import that co
 When the server stops, an import ends at its next step, also while it waits for the store: 503 before a row is written,
 the answer of row 20 after.
 
+A TLE import holds the upload, what it unpacks to, the satellites and the batch made from them.
+
 A line protocol file is read in the same two passes. A gzip file is unpacked piece by piece in both, so its content is never
 in memory as a whole. The first pass keeps the measurements and columns of the file, not its rows, and refuses
 more than 4,000,000 of them. It looks up what is stored for each measurement, so it also refuses text for a column that
@@ -146,4 +148,5 @@ holds binary values, and a spelling of a measurement that the storage cannot tak
 - The name of the Iceberg warehouse is not reserved yet. Requests are not forwarded in a cluster.
 - A number with underscores that is also out of range, such as `0x_1p2000000`, is named `invalid syntax` with an `epoch_*` format.
 - A fractional time beyond the range of 64-bit microseconds is stored as the nearest end of it.
+- TLE: a measurement whose name the storage cannot take beside a stored one is refused with 400 and the reason alone.
 - A batch that the log refuses gets no `X-Arc-Ingest-Refused`.

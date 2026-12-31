@@ -42,7 +42,7 @@ The server stops in this order: requests, `finish_units`, background tasks, the 
 | server, arc_config, monitor, wal | HTTP loop, configuration, logging, metrics, write-ahead log | 100-199, 900-999 |
 | auth, license | Tokens, RBAC, `arc.db`, license gates | 200-299 |
 | ingest | Line protocol, buffer, flush, Parquet, Prometheus remote write | 300-399 |
-| arc_msgpack, gocompat | MessagePack, imports; Go-style JSON, names, decompression | 400-499 |
+| arc_msgpack, arc_import, arc_tle, gocompat | MessagePack, imports, two-line elements; Go-style JSON, names, decompression | 400-499 |
 | query, duckdb | Queries, query management; the DuckDB pool | 500-599 |
 | storage | Local, S3, Azure, GCS | none |
 | backup | Backup and restore | 600-699 |

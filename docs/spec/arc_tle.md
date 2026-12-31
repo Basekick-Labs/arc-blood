@@ -36,6 +36,7 @@ writes that are refused then. `total_errors` counts every answer but 204.
 - An entry that can't be read is left out with a warning `entry <n> (<name>): <why>`. There are at most 100 of them, and then
   `... and <n> more warnings suppressed`.
 - Both lines need 69 characters. The checks are: length, the first character, the checksum, the numbers of line 1, the same satellite in both lines, the numbers of line 2.
+- The classification is one byte, taken as the character with that number.
 - Years 57 to 99 are 1957 to 1999. A revolution number that can't be read is 0.
 - One row for each satellite: 14 columns of numbers and 5 of text. `semi_major_axis_km`, `period_min`, `apogee_km`, `perigee_km` and `orbit_type`
   are computed from the mean motion; without a positive one they are 0 and empty.
@@ -45,4 +46,8 @@ writes that are refused then. `total_errors` counts every answer but 204.
 - `semi_major_axis_km`, `apogee_km` and `perigee_km` come from a cube root. The last digits of Go Arc's depend on the processor. The port has the same digits on all; they differ from Go Arc's by some units of the 15th digit.
 - Text that is not valid UTF-8 is stored, and shown in warnings, with U+FFFD for each bad byte.
 - A line that is shorter than its columns gets the warning about its length, wherever it ends.
+- A day of the epoch that is more than 292 years away counts as the nearest end of that time, on every processor.
+- A number with underscores that is also out of range is named `invalid syntax`.
+- A measurement whose name the storage cannot take beside a stored one, and text for a column that is stored as binary, are refused with 400 before the buffer is asked, so also while it is full.
+- The statistics count a request when it is answered.
 - Requests are not forwarded in a cluster.
