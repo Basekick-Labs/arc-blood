@@ -474,6 +474,9 @@ def duck(cli, statements):
     return cells
 
 
+# Empty files that only the port keeps in the storage root (see README.md).
+PORT_LOCKS = (".compaction-jobs.lock", ".compaction-jobs-held.lock")
+
 # What Go Arc leaves in its working directory outside data/arc. Each unit's spec
 # covers its own; the harness only refuses anything else.
 EXPECTED = re.compile(r"server\.log|\.tmp(/.*)?|data(/(arc|compaction|backups)(/.*)?|/arc\.db(-wal|-shm)?|/\.arc-backup-instance-id)?")
@@ -554,6 +557,8 @@ def snapshot(root, cli, clock=None):
     for p in sorted(Path(root).rglob("*")):
         name = str(p.relative_to(root))
         if name == "_arc_write_check":              # left by the startup write check
+            continue
+        if name in PORT_LOCKS and p.stat().st_size == 0:
             continue
         entry = {"path": mask_stamp(name, clock), "mode": f"{p.stat().st_mode & 0o777:o}"}
         if p.is_dir():

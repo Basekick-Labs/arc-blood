@@ -21,7 +21,7 @@ A feature counts as working only when the conformance tests get the same answers
 | Local storage, then S3, Azure and GCS | Started: local storage |
 | Write-ahead log | Started: file format, reader, writer |
 | Compaction | Started |
-| Databases, delete, retention, continuous queries | In progress: databases without delete, retention policies and continuous query definitions; nothing runs them yet |
+| Databases, delete, retention, continuous queries | In progress: databases without delete, retention policies and continuous query definitions; an administrator can run a retention policy; nothing runs by itself yet |
 | Import, MQTT, backup, Iceberg, Flight SQL | Not started |
 | Enterprise features: clustering, RBAC, tiering, audit log | Not started |
 

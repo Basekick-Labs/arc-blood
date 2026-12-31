@@ -1,0 +1,431 @@
+namespace lifecycle
+
+/// Takes the age from the name: `old-5.parquet` holds 5 rows from 2023, `new-2.parquet` 2 rows from 2100.
+layer FileAges.Named: FileAges {
+    fn of(key: str) -> FileAge fails { NoAge } {
+        let name = std.path.file_name(key) ?? ""
+        if name.contains("[") { fail NoAge.Unaddressable { text: "contains the glob metacharacter" } }
+        let dash = name.find("-") ?? fail NoAge.Unreadable { text: "no footer" }
+        let rows = atoi(name[dash + 1..name.find(".") ?? name.len()]) ?? 0
+        // `edge` is exactly 30 days before the run.
+        let newest_us: i64 = if name.starts_with("old") { 1_700_000_000_000_000 } else if name.starts_with("edge") { 1_796_108_406_500_000 } else { 4_102_444_800_000_000 }
+        FileAge { newest_us, rows }
+    }
+}
+
+/// Every file is from 1900, for a clock that starts in 1970.
+layer FileAges.Fixed: FileAges { fn of(_key: str) -> FileAge fails { NoAge } { FileAge { newest_us: -2_208_988_800_000_000, rows: 1 } } }
+
+/// Stands still at 2026-12-31T07:00:06.5Z.
+layer RunClock: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_798_700_406_500_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+const NO_WAIT: std.time.Duration = std.time.Duration { ns: 0 }
+
+fn put(keys: [str]) needs { storage.Storage } fails { storage.Error } {
+    for key in keys { storage.Storage.write(.Hot, key, b"1")? }
+}
+
+fn policy(id: i64, database: str, measurement: Option<str>, days: i64) needs { sql.Db } fails { sql.Error } {
+    let m = match measurement { .Some(m) => sql.Val.Text(m.clone()), .None => sql.Val.Null }
+    sql.exec("INSERT INTO retention_policies (id, name, database, measurement, retention_days, buffer_days, is_active) VALUES (?, ?, ?, ?, ?, 0, TRUE)",
+        [.Int(id), .Text("p$id"), .Text(database.clone()), m, .Int(days)])?
+    ()
+}
+
+/// The answer to an execute, without the time it took.
+fn execute(id: str, body: str) -> str needs { sql.Db, Store, FileAges, compaction.FileLocks, storage.Storage, std.Log, std.sys.Clock } {
+    let r = execute_policy(id, "application/json", std.bytes.of_str(body), NO_WAIT, || false)
+    "${r.status} ${std.text.from_utf8_lossy(r.body.view_of())}"
+}
+
+/// `status|deleted_count|cutoff_date|error_message` of every run, oldest first.
+fn runs() -> str needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<RunText>("SELECT status || '|' || deleted_count || '|' || cutoff_date || '|' || coalesce(error_message, '?') AS line FROM retention_executions ORDER BY id", [])?
+    std.text.join([r.line.clone() for r in rows], ";")
+}
+
+@derive(sql.Row)
+struct RunText { line: str }
+
+fn all_keys() -> Vec<str> needs { storage.Storage } fails { storage.Error } { storage.Storage.list_keys(.Hot, "")? }
+
+const CONFIRM: str = r#"{"confirm":true}"#
+
+// The answers of a run of Go Arc.
+test "what an execute refuses" {
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live("") } {
+        migrate_retention()?
+        policy(1, "nodb", .None, 30)?
+        policy(2, "nodb", .Some("m"), 30)?
+        policy(3, "x", .None, 30)?
+        sql.exec("UPDATE retention_policies SET is_active = FALSE WHERE id = 3", [])?
+        let cases = [
+            ("x", "{}", r#"400 {"error":"Invalid policy ID"}"#),
+            ("1.5", "{}", r#"400 {"error":"Invalid policy ID"}"#),
+            ("1", "", r#"400 {"error":"Invalid request body: unexpected end of JSON input"}"#),
+            ("99", "{", r#"400 {"error":"Invalid request body: unexpected end of JSON input"}"#),
+            ("1", r#"{"confirm":"yes"}"#, r#"400 {"error":"Invalid request body: json: cannot unmarshal string into Go struct field ExecuteRetentionRequest.confirm of type bool"}"#),
+            ("99", "{}", r#"400 {"error":"Confirmation required for retention policy execution. Set confirm=true"}"#),
+            ("99", CONFIRM, r#"404 {"error":"Retention policy not found"}"#),
+            ("3", r#"{"dry_run":true}"#, r#"400 {"error":"Retention policy is not active"}"#),
+        ]
+        for (id, body, answer) in cases { assert execute(id, body) == answer }
+        let r = execute_policy("1", "text/plain", std.bytes.of_str(CONFIRM), NO_WAIT, || false)
+        assert std.text.from_utf8_lossy(r.body.view_of()) == r#"{"error":"Invalid request body: Unprocessable Entity"}"#
+        assert runs()? == ""
+
+        // Nothing is there. A pinned measurement is still named, and no list is `null`.
+        let rest = r#""deleted_count":0,"files_deleted":0,"execution_time_ms":0,"dry_run":false,"cutoff_date":"2026-12-01T07:00:06Z","affected_measurements""#
+        assert execute("1", CONFIRM) == "200 {\"policy_id\":1,\"policy_name\":\"p1\",$rest:null}"
+        assert execute("2", CONFIRM) == "200 {\"policy_id\":2,\"policy_name\":\"p2\",$rest:[\"m\"]}"
+        assert execute("1", r#"{"dry_run":true,"confirm":true}"#).contains(r#""dry_run":true"#)
+        assert runs()? == "completed|0|2026-12-01T07:00:06Z|;completed|0|2026-12-01T07:00:06Z|"
+    }
+}
+
+fn four_files(dry: str) -> str {
+    "200 {\"policy_id\":4,\"policy_name\":\"p4\",\"deleted_count\":5,\"files_deleted\":4,\"skipped_files\":2,\"skipped_reason\":\"2 unaddressable storage files cannot be read or deleted; see the log for the keys\",\"execution_time_ms\":0,\"dry_run\":$dry,\"cutoff_date\":\"2026-12-01T07:00:06Z\",\"affected_measurements\":[\"a\",\"b\",\"old-1.parquet\"]}"
+}
+
+test "a dry run and a real run give the same counts" {
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live("") } {
+        migrate_retention()?
+        policy(4, "d", .None, 30)?
+        put(["d/a/2023/11/14/22/old-1.parquet", "d/a/2023/11/14/22/old-2.PARQUET", "d/a/2023/11/14/22/q'old-9.parquet", "d/a/2023/11/14/22/old-7.txt", "d/a/2023/11/14/22/bad.parquet",
+            "d/b/2023/11/14/22/old-1.parquet", "d/b/2100/01/01/00/new-1.parquet", "d/b/2026/12/01/07/edge-1.parquet", "d/old-1.parquet", "e/a/2023/11/14/22/old-1.parquet"])?
+        std.sys.Fs.write("/s/d/a/2023/11/14/22/x[1]-1.parquet", b"1")?
+        std.sys.Fs.write("/s/d/a/2023/11/14/22/.hid-1.parquet", b"1")?
+        let before = all_keys()?
+        assert execute("4", r#"{"dry_run":true}"#) == four_files("true")
+        assert all_keys()? == before && runs()? == ""
+
+        assert execute("4", CONFIRM) == four_files("false")
+        assert !std.sys.Fs.exists("/s/d/b/2023")? && std.sys.Fs.exists("/s/d/b/2100/01/01/00/new-1.parquet")? && std.sys.Fs.exists("/s/d/b/2026/12/01/07/edge-1.parquet")?
+        assert !std.sys.Fs.exists("/s/d/old-1.parquet")? && std.sys.Fs.exists("/s/e/a/2023/11/14/22/old-1.parquet")?
+        assert std.sys.Fs.exists("/s/d/a/2023/11/14/22/old-7.txt")? && std.sys.Fs.exists("/s/d/a/2023/11/14/22/bad.parquet")?
+        assert !std.sys.Fs.exists("/s/d/a/2023/11/14/22/old-1.parquet")? && !std.sys.Fs.exists("/s/d/a/2023/11/14/22/old-2.PARQUET")?
+        assert runs()? == "completed_with_errors|5|2026-12-01T07:00:06Z|2 unaddressable storage files cannot be read or deleted; see the log for the keys"
+        // The second run finds nothing more.
+        assert execute("4", CONFIRM).contains(r#""deleted_count":0,"files_deleted":0,"skipped_files":2,"#)
+    }
+}
+
+test "the buffer adds to the days that are kept" {
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live("") } {
+        migrate_retention()?
+        // The files are from 2023-11-14, 1142 days before the run.
+        policy(1, "d", .None, 1140)?
+        put(three_days())?
+        sql.exec("UPDATE retention_policies SET buffer_days = 7", [])?
+        assert execute("1", CONFIRM).contains(r#""files_deleted":0,"execution_time_ms":0,"dry_run":false,"cutoff_date":"2023-11-10T07:00:06Z""#)
+        sql.exec("UPDATE retention_policies SET buffer_days = 1", [])?
+        assert execute("1", CONFIRM).contains(r#""files_deleted":4,"#)
+    }
+}
+
+test "a run with a measurement leaves the others alone" {
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live("") } {
+        migrate_retention()?
+        policy(1, "d", .Some("a"), 30)?
+        put(["d/a/2023/11/14/22/old-1.parquet", "d/ab/2023/11/14/22/old-1.parquet"])?
+        assert execute("1", CONFIRM).contains(r#""deleted_count":1,"files_deleted":1,"#)
+        assert all_keys()? == ["d/ab/2023/11/14/22/old-1.parquet"]
+        // The directory of the measurement stays.
+        assert std.sys.Fs.list("/s/d/a")?.is_empty()
+    }
+}
+
+test "while a compaction of an earlier server runs, every file stays and the answer says why" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-retention-")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let lock = compaction.child_lock(root)
+        provide { sql.sqlite.Memory, storage.Storage.Local(hot("$root/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live(lock.clone()) } {
+            migrate_retention()?
+            policy(1, "d", .None, 30)?
+            put(three_days())?
+            let child = std.sys.Fs.lock_path(lock, .Shared)?
+            let answer = execute("1", CONFIRM)
+            std.sys.Fs.Lock.release(move child)
+            assert answer.contains(r#""deleted_count":0,"files_deleted":0,"skipped_reason":"left for the next run, because their files are in use: a, b (a compaction job of an earlier server is still running)","#)
+            assert execute("1", CONFIRM).contains(r#""deleted_count":15,"files_deleted":4,"execution_time_ms""#)
+        }
+    }
+}
+
+// A database file has separate connections for reads, which an in-memory one does not.
+test "a run is recorded in a database file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-retention-")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        provide { sql.sqlite.Open("$root/arc.db", readers: 4, busy_ms: 5000), storage.Storage.Local(hot("$root/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live("") } {
+            migrate_retention()?
+            policy(1, "d", .None, 30)?
+            put(three_days())?
+            assert run_retention(1, false, NO_WAIT, || false)?.files == 4
+            assert runs()?.starts_with("completed|15|")
+            let .Some(p) = retention_policy(1)? else { assert false; return }
+            assert p.last_execution_status == .Some("completed") && p.last_deleted_count == .Some(15)
+        }
+    }
+}
+
+test "names from before the check never become a path" {
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live("") } {
+        migrate_retention()?
+        put(["d/a/2023/11/14/22/old-1.parquet", "_schema/d/old-1.parquet"])?
+        let before = all_keys()?
+        let id: i64 = 0
+        for (database, m) in [("../s/d", ""), ("", ""), (".d", ""), ("_schema", ""), ("d", "../d/a"), ("d", "a/2023"), ("d", ".a")] {
+            id += 1
+            policy(id, database, .Some(m.clone()), 30)?
+            assert execute("$id", CONFIRM) == r#"500 {"error":"Failed to discover measurements: the policy has an unusable database or measurement name; update or delete it"}"#
+        }
+        assert all_keys()? == before && runs()? == ""
+    }
+}
+
+fn three_days() -> Vec<str> { ["d/a/2023/11/14/22/old-1.parquet", "d/a/2023/11/14/23/old-2.parquet", "d/a/2023/11/15/00/old-4.parquet", "d/b/2023/11/14/22/old-8.parquet"] }
+
+test "a run stopped at any step says so, and the next one finishes" {
+    let completed: u64 = 0
+    let partly: Vec<i64> = []
+    for n: u64 in 0..40 {
+        provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live("") } {
+            migrate_retention()?
+            policy(1, "d", .None, 30)?
+            put(three_days())?
+            let asked = std.sync.Atomic.new(0u64)
+            let first = try run_retention(1, false, NO_WAIT, || asked.fetch_add(1, .SeqCst) >= n)
+            let gone: i64 = 0
+            let left = all_keys()?
+            for (key, rows) in [(three_days()[0].clone(), 1i64), (three_days()[1].clone(), 2), (three_days()[2].clone(), 4), (three_days()[3].clone(), 8)] { if !left.contains(key) { gone += rows } }
+            match first {
+                .Ok(r) => {
+                    assert r.rows == 15 && gone == 15
+                    completed += 1
+                }
+                .Err(e) => {
+                    if !partly.contains(gone) { partly.push(gone) }
+                    assert e.status == 503 && e.interrupted && e.text.contains("the server is stopping")
+                    // What the record says was deleted is what is gone.
+                    assert runs()?.starts_with("interrupted|$gone|")
+                    assert run_retention(1, false, NO_WAIT, || false)?.rows == 15 - gone
+                }
+            }
+            assert all_keys()?.is_empty() && !runs()?.contains("running")
+        }
+    }
+    assert completed > 0 && completed < 30
+    // Nothing goes after the stop: it was seen between any two files.
+    assert partly == [0, 1, 3, 7]
+}
+
+test "files in use stay for the next run" {
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live("") } {
+        migrate_retention()?
+        policy(1, "d", .None, 30)?
+        put(three_days())?
+        let hold = compaction.FileLocks.hold("d/a/2023/11/14/", NO_WAIT)?
+        let answer = execute("1", CONFIRM)
+        // A dry run needs no lock.
+        assert execute("1", r#"{"dry_run":true}"#).contains(r#""deleted_count":3,"files_deleted":2,"execution_time_ms""#)
+        compaction.FileLocks.release(move hold)
+        assert answer.contains(r#""deleted_count":12,"files_deleted":2,"skipped_reason":"left for the next run, because their files are in use: a","execution_time_ms""#)
+        assert all_keys()? == ["d/a/2023/11/14/22/old-1.parquet", "d/a/2023/11/14/23/old-2.parquet"]
+        assert runs()? == "completed_with_errors|12|2026-12-01T07:00:06Z|left for the next run, because their files are in use: a"
+        // Every lock was given back.
+        let all = compaction.FileLocks.hold("", NO_WAIT)?
+        compaction.FileLocks.release(move all)
+        assert execute("1", CONFIRM).contains(r#""deleted_count":3,"files_deleted":2,"execution_time_ms""#)
+    }
+}
+
+test "files of an unfinished compaction stay" {
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live("") } {
+        migrate_retention()?
+        policy(1, "d", .None, 30)?
+        put(three_days())?
+        let day = std.time.Timestamp { ns: 0 }
+        let known = compaction.write_manifest(compaction.Manifest {
+            output_path: "d/a/2023/11/14/out.parquet", output_size: 1, input_files: [three_days()[0].clone()], database: "d", measurement: "a",
+            partition_path: "d/a/2023/11/14", partition_time: day, tier: "daily", created_at: day, job_id: "j",
+        })?
+        assert execute("1", CONFIRM).contains(r#""deleted_count":12,"files_deleted":2,"skipped_reason":"left for the next run, because their files are in use: a","#)
+        assert all_keys()? == [known.clone(), three_days()[0].clone(), three_days()[1].clone()]
+        storage.Storage.delete(.Hot, known)?
+        put(three_days())?
+        // It cannot be read, so nobody knows which files it names.
+        let manifest = "${compaction.MANIFEST_DIR}/hot/d/x.json"
+        storage.Storage.write(.Hot, manifest, b"{}")?
+        assert execute("1", CONFIRM).contains(r#""deleted_count":0,"files_deleted":0,"skipped_reason":"left for the next run, because their files are in use: a, b","#)
+        assert all_keys()?.len() == 5
+        storage.Storage.delete(.Hot, manifest)?
+        assert execute("1", CONFIRM).contains(r#""deleted_count":15,"files_deleted":4,"execution_time_ms""#)
+    }
+}
+
+test "a policy that changes before the first deletion deletes nothing" {
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live("") } {
+        migrate_retention()?
+        policy(1, "d", .None, 30)?
+        put(three_days())?
+        // Another request edits the policy at the moment the run is recorded.
+        sql.exec_script("CREATE TRIGGER edit AFTER INSERT ON retention_executions BEGIN UPDATE retention_policies SET retention_days = 3000; END")?
+        assert execute("1", CONFIRM) == "409 {\"error\":\"$POLICY_CHANGED\"}"
+        assert all_keys()?.len() == 4 && runs()? == "failed|0|2026-12-01T07:00:06Z|$POLICY_CHANGED"
+    }
+}
+
+/// While the ages are read, a compaction replaces one of the files.
+layer Replaced: FileAges needs { FileAges, storage.Storage } {
+    fn of(key: str) -> FileAge fails { NoAge } {
+        let age = FileAges.of(key)?
+        if key.ends_with("old-2.parquet") { storage.Storage.delete(.Hot, key) ?? assert false }
+        age
+    }
+}
+
+test "a file that went away is not counted" {
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live("") } {
+        migrate_retention()?
+        policy(1, "d", .None, 30)?
+        put(three_days())?
+        provide { Replaced } { assert execute("1", CONFIRM).contains(r#""deleted_count":13,"files_deleted":3,"execution_time_ms""#) }
+        assert all_keys()?.is_empty()
+    }
+}
+
+/// Fails a listing of one measurement.
+layer ListFails: Store needs { Store } {
+    fn list(prefix: str, deadline: u64) -> Vec<str> fails { StoreError } {
+        if prefix == "d/b/" { fail StoreError.Failed { text: "disk gone", shown: "disk gone" } }
+        Store.list(prefix, deadline)?
+    }
+    ..
+}
+
+test "a failed listing ends the run and is recorded" {
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live("") } {
+        migrate_retention()?
+        policy(1, "d", .None, 30)?
+        put(three_days())?
+        provide { ListFails } { assert execute("1", CONFIRM) == r#"500 {"error":"retention aborted at measurement \"b\": failed to list files: disk gone"}"# }
+        assert all_keys()? == ["d/b/2023/11/14/22/old-8.parquet"]
+        assert runs()? == "failed|7|2026-12-01T07:00:06Z|failed to list files: disk gone"
+    }
+}
+
+test "a policy that keeps nothing is refused" {
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live("") } {
+        migrate_retention()?
+        put(three_days())?
+        let id: i64 = 0
+        for (days, buffer) in [(0i64, 0i64), (-36_500, 0), (-200_000_000, 0), (std.i64.MIN, -1), (30, -60)] {
+            id += 1
+            policy(id, "d", .None, days)?
+            sql.exec("UPDATE retention_policies SET buffer_days = ? WHERE id = ?", [.Int(buffer), .Int(id)])?
+            for body in [CONFIRM, r#"{"dry_run":true}"#] {
+                assert execute("$id", body) == "500 {\"error\":\"the policy keeps $days days with a buffer of $buffer, which would delete current data; update or delete it\"}"
+            }
+        }
+        assert all_keys()?.len() == 4 && runs()? == ""
+    }
+}
+
+test "no name of a policy breaks the answer" {
+    for (name, shown) in [("execution_time_ms", r#""execution_time_ms""#), (r#"","execution_time_ms":1"#, r#""\",\"execution_time_ms\":1""#)] {
+        let r = RetentionReport { policy_id: 1, policy_name: name.clone(), rows: 2, files: 3, skipped: 4, detail: "why", duration_ms: 5, dry_run: false, cutoff: "T", measurements: [] }
+        let start = "{\"policy_id\":1,\"policy_name\":$shown,\"deleted_count\":2,\"files_deleted\":3,"
+        assert answer_text(r) == "$start\"skipped_files\":4,\"skipped_reason\":\"why\",\"execution_time_ms\":5,\"dry_run\":false,\"cutoff_date\":\"T\",\"affected_measurements\":null}"
+    }
+}
+
+test "a wait for a lock ends when the server stops, and is limited for the whole run" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Fixed, compaction.FileLocks.Live("") } {
+        // Each look at the clock takes 10 ms.
+        std.sys.Clock.Test.set_step(std.time.millis(10))
+        migrate_retention()?
+        policy(1, "d", .None, 30)?
+        put(three_days())?
+        let hold = compaction.FileLocks.hold("d/", NO_WAIT)?
+        defer compaction.FileLocks.release(move hold)
+        let asked = std.sync.Atomic.new(0u64)
+        // Files are read with one question each; the wait then asks again and again.
+        let e = try run_retention(1, false, std.time.Duration { ns: 3_600_000_000_000 }, || asked.fetch_add(1, .SeqCst) >= 8)
+        assert e is .Err(stopped) && stopped.interrupted
+        let before = std.sys.Clock.now()
+        let r = run_retention(1, false, std.time.Duration { ns: 1_000_000_000 }, || false)?
+        assert r.files == 0 && r.detail.ends_with("a, b")
+        // Three days wait, but one second in all.
+        assert std.sys.Clock.now() - before < 2_000_000_000
+    }
+}
+
+test "a cutoff is always in the past" {
+    // 2026-12-31T07:06:15Z, and the dates of a run of Go Arc.
+    let now: i64 = 1_798_700_775
+    for (days, date) in [(1i64, "2026-12-30T07:06:15Z"), (3650, "2017-01-02T07:06:15Z"), (20_454, "1970-12-31T07:06:15Z"), (36_500, "1927-01-25T07:06:15Z"), (106_752, "1734-09-21T07:06:15Z"),
+        (750_000, "-0027-07-27T07:06:15Z"), (4_000_000, "-8925-05-16T07:06:15Z"), (10_000_000_000_000, "-27379068043-02-11T07:06:15Z")] {
+        assert date_before(now, days) == date
+    }
+    assert date_before(now, std.i64.MAX).starts_with("-2737")
+    for day: i64 in 0..120_000 {
+        let at = now + day * 86_400 - 40_000 * 86_400
+        assert date_before(at, 0) == gocompat.rfc3339(at * 1_000_000_000)
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live("") } {
+        migrate_retention()?
+        put(three_days())?
+        let id: i64 = 0
+        for days in [106_752i64, 4_000_000, 200_000_000_000_000, 5_000_000_000_000_000_000, std.i64.MAX] {
+            id += 1
+            policy(id, "d", .None, days)?
+            sql.exec("UPDATE retention_policies SET buffer_days = 1 WHERE id = ?", [.Int(id)])?
+            assert run_retention(id, false, NO_WAIT, || false)?.files == 0
+        }
+    }
+}
+
+test "DuckDB tells how old a file is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, duckdb.Native } {
+        let tmp = std.test.TempDir.with_prefix("arc-retention-")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        for (name, time) in [("us", "TIMESTAMP '2023-11-14 22:13:20.000001'"), ("ns", "TIMESTAMP_NS '1960-01-01 00:00:00.000000001'"), ("ms", "TIMESTAMP_MS '2023-11-14 22:13:20.5'"), ("tz", "TIMESTAMPTZ '2023-11-14 22:13:20+00'"),
+            ("date", "DATE '1970-01-02'"), ("text", "'2023'"), ("null", "NULL::TIMESTAMP"), ("q'uote", "TIMESTAMP '1970-01-01'")] {
+            let conn = duckdb.acquire(db, .None)?
+            defer duckdb.release(move conn)
+            duckdb.exec(conn, "COPY (SELECT $time AS time FROM range(3)) TO ${duckdb.literal("$root/$name.parquet")} (FORMAT parquet)", .None)?
+        }
+        std.sys.Fs.write("$root/junk.parquet", b"junk")?
+        // The names of directories say nothing about the content.
+        std.sys.Fs.make_dir_all("$root/time=2001-01-01")?
+        for name in ["us", "none"] {
+            let conn = duckdb.acquire(db, .None)?
+            defer duckdb.release(move conn)
+            let column = if name == "us" { "TIMESTAMP '2100-01-01' AS time" } else { "1 AS v" }
+            duckdb.exec(conn, "COPY (SELECT $column) TO ${duckdb.literal("$root/time=2001-01-01/$name.parquet")} (FORMAT parquet)", .None)?
+        }
+        assert age_of(db, "$root/time=2001-01-01/us.parquet")?.newest_us == 4_102_444_800_000_000
+        assert (try age_of(db, "$root/time=2001-01-01/none.parquet")) is .Err(_)
+        for (name, us) in [("us", 1_700_000_000_000_001i64), ("ns", -315_619_200_000_000), ("ms", 1_700_000_000_500_000), ("tz", 1_700_000_000_000_000), ("date", 86_400_000_000), ("q'uote", 0)] {
+            let age = age_of(db, "$root/$name.parquet")?
+            assert age.newest_us == us && age.rows == 3
+        }
+        for name in ["text", "null", "junk", "absent"] { assert (try age_of(db, "$root/$name.parquet")) is .Err(_) }
+        provide { storage.Storage.Local(hot(root)) } {
+            assert query_path("d/a.parquet")? == "$root/d/a.parquet"
+            for key in ["x[1].parquet", "x*.parquet", "x?.parquet", "../x.parquet"] { assert (try query_path(key)) is .Err(_) }
+        }
+    }
+}
