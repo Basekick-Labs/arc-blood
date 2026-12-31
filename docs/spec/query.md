@@ -161,7 +161,7 @@ Skipped if the SQL contains `read_parquet`, or has neither `from` nor `join`. St
    `make_timestamptz(946857600000000 + ((epoch_us(time) - 946857600000000) // 3600000000 - CASE WHEN (epoch_us(time) - 946857600000000) % 3600000000 < 0 THEN 1 ELSE 0 END) * 3600000000)`. Months are left alone, as are columns containing `(`.
 3. The port passes the WHERE clause on unchanged.
 4. Mask literals, then mask `FROM` inside `extract/substring/trim/overlay` and `IS [NOT] DISTINCT FROM`; strip comments.
-5. Collect CTE names and aliases (458; table_alias.go).
+5. Collect CTE names and aliases (458; table_alias.go). The port also knows `AS [NOT] MATERIALIZED (`, and `"a"` and `a` are one name.
 6. Replace table refs in this order: comma joins, `FROM db.t`, `JOIN db.t`, `FROM t`, `JOIN t` (regexes at 84-104, verbatim). Skip CTE names, function calls,
    and `read_parquet*`, `information_schema*`, `pg_*`, `duckdb_*`. Each ref becomes a NUL sentinel and all are expanded at the end (deferred_refs.go), so emitted paths are never rescanned.
 7. Unmask.
@@ -239,6 +239,8 @@ Disconnect (query.go:1243, query_disconnect.go:18) [R]: every 250 ms, a non-bloc
 `arc_sql.plan` finds the stored tables of a statement (section 5, steps 2 to 7), and `pkg/storage` gives the pattern of each.
 Not yet: the schema anchor, partition pruning, the exclusion of files during a compaction, the transform cache, cold storage, SHOW (501), profile, freshness, compression, metrics, slow-query log, governance's row cap, and the hooks of section 10.
 
+Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
+
 A measurement without files is a 200 with no columns and no rows. A stored file that vanished while the query ran is a 503 with `Retry-After: 1`.
 
 Until the server can stream, the answer is built in memory. One of more than 256 MiB is a 501. The time limit and a cancelled request also end the writing: the rows so far, with `truncated:true` and `stream cancelled at row N: ...`.
@@ -251,6 +253,9 @@ Deliberate differences:
 - `open_database` refuses relative paths and zero connections. Go makes paths absolute first; here the unit that reads the configuration must do that, and refuse roots such as `/` and `/tmp` (main.go:679).
 - `database.allocator_background_threads` is DuckDB's setting of that name. Go also sets the allocator again later on (`allocator_purge`).
 
+- A table name with a character beyond ASCII is no measurement: it goes to DuckDB as it is, and so do all bytes after a comment.
+- A storage fault other than a bad name is a 400 without the path.
+- `open_database` refuses directories that hold one of the characters `*`, `?`, `[` and `\`.
 - A `time_bucket` width beyond 64 bits of microseconds stays a `time_bucket` call.
 - A value with more than 64 levels of lists, arrays, maps and structs is a 400. This limit is the port's own.
 

@@ -6,8 +6,9 @@ fn ask(dir: str, engine: Engine, headers: str, body: str) -> server.Response nee
     let .Some(req) = server.Request.parse(head, body) else { return server.Response.empty(0) }
     defer req.release()
     req.route_id = QUERY
+    req.caller = .AuthOff
     try {
-        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$dir/data" }]) } { handle(engine, mut req) }
+        provide { auth.Access.ByToken, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$dir/data" }]) } { handle(engine, mut req) }
     } catch {
         storage.Error { text, .. } => server.Response.error(599, text),
         std.sys.IoError { path, .. } => server.Response.error(599, path),
@@ -98,7 +99,7 @@ test "a time limit, a client that is gone and a shutdown end the query" {
             defer req.release()
             req.route_id = QUERY
             req.cancel.cancel(reason)
-            provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "${dir.path()}/data" }]) } { assert handle(engine_of(db), mut req).status == status }
+            provide { auth.Access.ByToken, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "${dir.path()}/data" }]) } { assert handle(engine_of(db), mut req).status == status }
         }
         // The one connection is free again.
         assert ask(dir.path(), engine_of(db), "", sql_body("SELECT 1 AS a")).status == 200
@@ -238,7 +239,7 @@ fn put(dir: str, db: duckdb.Db, key: str, select: str) needs { duckdb.Native, st
     std.sys.Fs.make_dir_all(path[0..(path.rfind("/") ?? 0)].clone())?
     let conn = duckdb.acquire(db, .None)?
     defer duckdb.release(move conn)
-    let _ = duckdb.exec(conn, "COPY ($select) TO '$path' (FORMAT parquet)", .None)?
+    let _ = duckdb.exec(conn, "COPY ($select) TO '${path.replace("'", "''")}' (FORMAT parquet)", .None)?
 }
 
 /// The columns, types, data and count of a good answer.
@@ -293,7 +294,7 @@ test "names, quotes in the root and faults of the store" {
         let db = opened(d, 1)?
         defer duckdb.close(db)
         // A directory with an equals sign is not a column.
-        put(dir.path(), db, "../it''s/data/default/cpu/k=5/a.parquet", "SELECT 1 AS v")?
+        put(d, db, "default/cpu/k=5/a.parquet", "SELECT 1 AS v")?
         assert result_of(ask(d, engine_of(db), "", sql_body("SELECT * FROM cpu"))) == "\"columns\":[\"v\"],\"types\":[\"int32\"],\"data\":[[1]],\"row_count\":1"
         // A name after LATERAL that is no path matches nothing.
         assert result_of(ask(d, engine_of(db), "", sql_body("SELECT 1 FROM cpu JOIN LATERAL \"../cpu\" ON true"))).ends_with("\"row_count\":0")
@@ -378,5 +379,32 @@ test "values that are nested very deeply are refused" {
         assert error_of(r) == "\"values nested more than 64 levels deep are not supported\"}"
         r = ask(dir.path(), engine_of(db), "", sql_body("SELECT MAP {1: ${"[".repeat(64)}1${"]".repeat(64)}} AS v"))
         assert r.status == 400
+    }
+}
+
+/// Allows only `a.cpu` and `b.mem`.
+layer OnlyTwo: auth.Access {
+    fn may(_caller: server.Caller, permission: str, database: str, measurement: str) -> bool { permission == "read" && "$database.$measurement" is "a.cpu" | "b.mem" }
+    fn may_in(_caller: server.Caller, _permission: str, _database: str) -> bool { false }
+}
+
+test "every table that is read is checked first" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        for (database, sql, denied) in [
+            ("", "SELECT * FROM a.cpu, b.mem", ""), ("a", "SELECT * FROM cpu", ""), ("", "SELECT 1", ""), ("", "WITH x AS (SELECT * FROM a.cpu) SELECT * FROM x", ""),
+            ("", "SELECT * FROM cpu", "default.cpu"), ("b", "SELECT * FROM cpu", "b.cpu"), ("", "SELECT * FROM a.cpu /* c */, /* d */ c.x", "c.x"), ("", "SELECT * FROM a.cpu JOIN \"b\".\"cpu\" ON true", "b.cpu"),
+            ("", "SELECT (SELECT max(v) FROM c.x) FROM a.cpu", "c.x"), ("", "WITH x AS (SELECT * FROM c.x) SELECT * FROM x", "c.x"), ("", "SELECT * FROM a.cpu UNION ALL FROM c.x", "c.x"),
+        ] {
+            let header = if database.is_empty() { "" } else { "x-arc-database: $database\r\n" }
+            let .Some(req) = server.Request.parse("POST /api/v1/query HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\n$header\r\n", sql_body(sql)) else { continue }
+            defer req.release()
+            req.route_id = QUERY
+            let r = provide { OnlyTwo, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "${dir.path()}/data" }]) } { handle(engine_of(db), mut req) }
+            if denied.is_empty() { assert r.status == 200 } else { assert r.status == 403 && error_of(r) == "\"access denied: no read permission for $denied\"}" }
+        }
     }
 }
