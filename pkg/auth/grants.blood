@@ -1,0 +1,133 @@
+namespace auth
+
+/// What a token asks to use.
+pub enum Target {
+    /// One measurement. An empty name, or `*`, asks for the whole database.
+    One { database: str, measurement: str },
+    /// At least one measurement of a database.
+    In(str),
+    /// At least one measurement of any database.
+    Anywhere,
+}
+
+/// The answer to [[Tokens.judge]].
+@derive(Copy, Eq, Show)
+pub enum Judged {
+    Allowed,
+    /// The token is in no team, and its own permissions do not include this.
+    Denied,
+    /// The token is in a team, and its teams do not allow this.
+    DeniedByTeams,
+    /// The rights could not be read, so the request has to be refused.
+    Unavailable,
+}
+
+/// Why the answer is no, for the client.
+pub fn Judged.reason(j: Judged, permission: str, database: str) -> str {
+    match j {
+        .Allowed => "",
+        .Denied => "token does not have '$permission' permission",
+        .DeniedByTeams => "no permission for $permission on database '$database'",
+        .Unavailable => "permission data unavailable",
+    }
+}
+
+/// A permission list for the names that match a pattern.
+struct Grant { pattern: str, permissions: Vec<str> }
+
+/// A role of a team. With measurement grants, only those count: its own list then gives nothing.
+struct Role { database: Grant, measurements: Vec<Grant> }
+
+/// What the RBAC teams of a token give it.
+struct Grants {
+    /// Whether it is in a team at all, if only in one that is turned off. Then its own permissions
+    /// no longer count. Also true for a token that is gone.
+    member: bool,
+    roles: Vec<Role>,
+}
+
+/// Whether a token whose own permissions are `own` may do this. Team members get only what their
+/// teams allow.
+fn Grants.judge(g: Grants, own: [str], permission: str, target: Target) -> Judged {
+    if g.member { return if g.allow(permission, target) { .Allowed } else { .DeniedByTeams } }
+    if has_permission(own, permission) { .Allowed } else { .Denied }
+}
+
+/// Whether the teams allow `permission` on `target`.
+fn Grants.allow(g: Grants, permission: str, target: Target) -> bool {
+    for role in g.roles {
+        let here = match target {
+            .One { database, .. } => matches_pattern(role.database.pattern, database),
+            .In(database) => matches_pattern(role.database.pattern, database),
+            .Anywhere => true,
+        }
+        if !here { continue }
+        if role.measurements.is_empty() {
+            if has_permission(role.database.permissions, permission) { return true }
+            continue
+        }
+        for m in role.measurements {
+            let matches = match target { .One { measurement, .. } => matches_pattern(m.pattern, measurement), _ => true }
+            if matches && has_permission(m.permissions, permission) { return true }
+        }
+    }
+    false
+}
+
+/// Whether `name` matches a pattern with at most one `*`, at its start or its end. Where a stored
+/// pattern has more of them, the first rule that fits counts, as in Go.
+fn matches_pattern(pattern: str, name: str) -> bool {
+    if pattern == "*" { return true }
+    // Go looks for `x_*` and `*_x` first, which matters for `*_*` only.
+    if pattern.ends_with("_*") { return name.starts_with(pattern[0..pattern.len() - 1]) }
+    if pattern.starts_with("*_") { return name.ends_with(pattern[1..pattern.len()]) }
+    if pattern.ends_with("*") { return name.starts_with(pattern[0..pattern.len() - 1]) }
+    if pattern.starts_with("*") { return name.ends_with(pattern[1..pattern.len()]) }
+    pattern == name
+}
+
+// One query, so that all rights come from the same moment. Texts are read as bytes and times that
+// Go could not read are errors, see `TOKEN_ROWS`.
+priv const GRANT_ROWS: str = "SELECT r.id, CAST(r.database_pattern AS BLOB), CAST(r.permissions AS BLOB),
+	p.id, CAST(p.measurement_pattern AS BLOB), CAST(p.permissions AS BLOB),
+	CASE typeof(t.enabled) WHEN 'text' THEN CAST(t.enabled AS BLOB) WHEN 'blob' THEN 0.5 ELSE t.enabled END,
+	CASE typeof(o.enabled) WHEN 'text' THEN CAST(o.enabled AS BLOB) WHEN 'blob' THEN 0.5 ELSE o.enabled END,
+	m.id IS NOT NULL AND (typeof(m.raft_materialised) <> 'integer' OR m.raft_materialised NOT IN (0, 1)
+		OR typeof(tok.raft_materialised) <> 'integer' OR tok.raft_materialised NOT IN (0, 1)
+		OR t.id IS NULL OR t.description IS NULL OR typeof(t.created_at) IN ('null', 'blob', 'real') OR typeof(t.updated_at) IN ('null', 'blob', 'real')
+		OR (r.id IS NOT NULL AND typeof(r.created_at) IN ('null', 'blob', 'real')) OR (p.id IS NOT NULL AND typeof(p.created_at) IN ('null', 'blob', 'real'))),
+	m.id
+	FROM api_tokens tok
+	LEFT JOIN rbac_token_memberships m ON m.token_id = tok.id AND NOT (m.raft_materialised IS 1 AND tok.raft_materialised IS 0)
+	LEFT JOIN rbac_teams t ON t.id = m.team_id
+	LEFT JOIN rbac_organizations o ON o.id = t.organization_id
+	LEFT JOIN rbac_roles r ON r.team_id = t.id
+	LEFT JOIN rbac_measurement_permissions p ON p.role_id = r.id
+	WHERE tok.id = ? AND tok.enabled = 1
+	ORDER BY r.id"
+
+/// Reads what the teams of a token give it. A row that cannot be read is an error, because without
+/// it the rest could give too much. So is a membership without its team, and a team without its
+/// organization. A token that was deleted or revoked meanwhile gets nothing, not even its own
+/// permissions.
+fn load_grants(token_id: i64) -> Grants needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.Auto, .Query, GRANT_ROWS, [sql.int(token_id)], 0)? else { fail sql.Error.Decode }
+    let out = Grants { member: true, roles: [] }
+    // Without a membership there is one row, for the token itself.
+    if rows.items.len() == 1 && rows.items[0].vals.len() == 10 && rows.items[0].vals[9] is .Null { out.member = false; return out }
+    let last: i64 = 0
+    for r in rows.items {
+        if r.vals.len() != 10 || r.vals[8] != .Int(0) { fail sql.Error.Decode }
+        let team_on = yes_or_no(r.vals[6])?
+        if !yes_or_no(r.vals[7])? || !team_on || r.vals[0] is .Null { continue }
+        let .Some(role) = r.vals[0].as_i64() else { fail sql.Error.Decode }
+        if role != last || out.roles.is_empty() {
+            out.roles.push(Role { database: Grant { pattern: text_or_empty(r.vals[1])?, permissions: split_permissions(text_or_empty(r.vals[2])?) }, measurements: [] })
+            last = role
+        }
+        if r.vals[3] is .Null { continue }
+        let at = out.roles.len() - 1
+        out.roles[at].measurements.push(Grant { pattern: text_or_empty(r.vals[4])?, permissions: split_permissions(text_or_empty(r.vals[5])?) })
+    }
+    out
+}

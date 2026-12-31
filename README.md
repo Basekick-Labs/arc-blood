@@ -15,7 +15,7 @@ A feature counts as working only when the conformance tests get the same answers
 |---|---|
 | Server, `/health`, `/ready` | In progress: routing, limits, timeouts and shutdown; no TLS |
 | Configuration, logging, metrics | Started: configuration, log, metrics that other units have yet to fill |
-| Authentication and tokens | In progress: tokens are checked and managed; no RBAC |
+| Authentication and tokens | In progress: tokens and RBAC teams are checked, tokens are managed; no RBAC routes |
 | Enterprise license | In progress: a license file is loaded; no activation with `license.key`, writes go on during grace days 7 to 14, and `max_cores` limits only the threads for queries |
 | Line protocol and MessagePack ingestion | In progress: line protocol and MessagePack writes; no reading of the memory limit of the process |
 | Queries: JSON, MessagePack, Arrow | In progress: `POST /api/v1/query` and `/api/v1/query/msgpack`; no SHOW, pruning, response compression or Arrow |
@@ -25,7 +25,7 @@ A feature counts as working only when the conformance tests get the same answers
 | Databases, delete, retention, continuous queries | In progress: databases, retention policies and continuous query definitions; an administrator can delete a database, run a retention policy, and see what a delete of rows would affect; nothing runs by itself yet |
 | Imports | Started: CSV and line protocol files |
 | MQTT, backup, Iceberg, Flight SQL | Not started |
-| Enterprise features: clustering, RBAC, tiering, audit log | Not started |
+| Enterprise features: clustering, tiering, audit log | Not started |
 
 This port sends no telemetry.
 
