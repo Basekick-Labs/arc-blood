@@ -17,9 +17,16 @@ pub shareable service Schemas {
     fn column_type(database: str, measurement: str, name: str) -> Option<arrow.DataType>;
     /// `None` when there is no anchor, or it cannot be read now.
     fn anchor(database: str, measurement: str) -> Option<Anchor>;
-    /// Forgets a deleted database.
-    fn forget(database: str);
+    /// From now on a question does not write an anchor of the database, in any ASCII spelling. Ask
+    /// again after `Busy`. `window_ns` is how long a write without an answer may still arrive.
+    fn hold(database: str, window_ns: u64) -> Hold;
+    /// Ends [[Schemas.hold]]. `gone`: the database was deleted, and is forgotten.
+    fn release(database: str, gone: bool);
 }
+
+/// Whether an anchor of a held database may still be written.
+@derive(Copy, Eq, Show)
+pub enum Hold { Free, Busy, Unclear }
 
 /// Measurements kept in memory. Dropping one costs a read of its anchor at its next use.
 const MAX_KNOWN: u64 = 10_000
@@ -58,6 +65,8 @@ priv struct Known {
     create: bool = false
     /// Files that were begun.
     starts: u64 = 0
+    /// When a write of the anchor last ended without success.
+    failed_at: Option<u64> = .None
     /// Grows when the database is deleted.
     epoch: u64 = 0
     /// Files whose columns went to `waiting`.
@@ -68,11 +77,13 @@ priv struct Registry {
     known: std.SecureMap<str, Known>
     /// Databases forgotten so far.
     forgotten: u64
+    /// Folded names of the databases that are held.
+    held: std.BTreeMap<str, bool>
 }
 
 priv fn new_registry() -> std.sync.Shared<std.sync.Mutex<Registry>> needs { std.sys.Random } fails { std.sys.IoError } {
     let known: std.SecureMap<str, Known> = std.SecureMap.new()?
-    std.sync.Shared.new_mutex(Registry { known: move known, forgotten: 0 })
+    std.sync.Shared.new_mutex(Registry { known: move known, forgotten: 0, held: std.BTreeMap.new() })
 }
 
 priv fn end_registry(move s: std.sync.Shared<std.sync.Mutex<Registry>>) { std.sync.Shared.release_mutex(move s) }
@@ -148,13 +159,33 @@ pub layer Schemas.Live(on: bool): Schemas needs { FlushStore, std.sys.Clock, std
         }
     }
 
-    fn forget(database: str) {
-        let prefix = "$database/"
+    fn hold(database: str, window_ns: u64) -> Hold {
+        let db = fold_name(database)
+        let prefix = "$db/"
+        let now = std.sys.Clock.now()
         state.with_mutex { mut r =>
-            r.forgotten += 1
-            r.known.retain { id, k => k.busy || !id.starts_with(prefix) }
+            r.held.insert(db.clone(), true)
+            let answer: Hold = .Free
             for i in 0..r.known.len() {
-                if !r.known.keys_view()[i].starts_with(prefix) { continue }
+                if !fold_name(r.known.keys_view()[i]).starts_with(prefix) { continue }
+                let k = r.known.values_view()[i]
+                if k.busy { answer = .Busy; break }
+                if k.failed_at is .Some(at) && now - std.num.min(now, at) < window_ns { answer = .Unclear }
+            }
+            answer
+        }
+    }
+
+    fn release(database: str, gone: bool) {
+        let db = fold_name(database)
+        let prefix = "$db/"
+        state.with_mutex { mut r =>
+            let _ = r.held.remove(db)
+            if !gone { return }
+            r.forgotten += 1
+            r.known.retain { id, k => k.busy || !fold_name(id).starts_with(prefix) }
+            for i in 0..r.known.len() {
+                if !fold_name(r.known.keys_view()[i]).starts_with(prefix) { continue }
                 // A task is writing this anchor: it sees the new epoch and drops what it knew.
                 let all = r.known.values_view_mut()
                 let epoch = all[i].epoch + 1
@@ -233,6 +264,7 @@ priv fn load(on: bool, state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str
     let found = read_anchor(database, measurement)
     let rewrite = match found { .Some(a) => a.unclean, .None => false }
     let mine = state.with_mutex { mut r =>
+        let held = r.held.contains(fold_name(database))
         let i = r.slot(id)
         let all = r.known.values_view_mut()
         // A flush that came first knows more, and what was read may belong to a deleted database.
@@ -246,7 +278,7 @@ priv fn load(on: bool, state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str
                 .None => all[i].retry_at = now + READ_AGAIN_NS,
             }
         }
-        let mine = rewrite && !all[i].busy && r.forgotten == forgotten
+        let mine = rewrite && !all[i].busy && r.forgotten == forgotten && !held
         if mine { all[i].busy = true }
         mine
     }
@@ -296,7 +328,7 @@ priv fn publish(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, datab
     needs { FlushStore, std.sys.Clock, std.Log } {
     let open = true
     // A flush that runs out of time ends here at any store call.
-    defer { if open { leave_anchor(state, id) } }
+    defer { if open { leave_anchor(state, id, std.sys.Clock.now()) } }
     while open {
         let seen = state.with_mutex { mut r =>
             let i = r.slot(id)
@@ -355,11 +387,12 @@ priv fn publish(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, datab
     }
 }
 
-priv fn leave_anchor(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str) {
+priv fn leave_anchor(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, now: u64) {
     state.with_mutex { mut r =>
         let i = r.slot(id)
         let all = r.known.values_view_mut()
         all[i].busy = false
+        all[i].failed_at = .Some(now)
     }
 }
 
