@@ -134,15 +134,17 @@ Writes are refused while a volume that they need is nearly full, so that rows wi
 | Also stop when | the files of the log reach `wal.max_directory_mb`; on again at `2 x max_size` less, at most a fifth less. `*.failed` files and the reserve file do not count | |
 | `X-Arc-Ingest-Refused` | `wal_disk` | `storage_disk` |
 
-- What the write buffer holds counts as written: it has been accepted **[diff]**. Between two looks, each accepted byte is taken off the space that the last look found, once for each watched volume.
-- A write to the log or to the storage that found the disk full stops writes at once, whatever the free space is.
-- Once stopped, writes stay stopped for at least 5 s. They go on by themselves when there is room.
+- What the write buffer holds counts as written: it has been accepted **[diff]**. Between two looks, each accepted byte is taken off the space that the last look found, once for each watched volume. The rows of a request need room before it begins, and so do those of all requests that write at that moment.
+- An import needs no room for its own size, because nobody knows that yet. It is answered when its rows are stored, so a disk that gets full on the way loses nothing that was accepted.
+- What waits in the queue of the log does not count for `wal.max_directory_mb`, so with `queued` and a slow disk the directory can get larger by that.
+- A write to the log or to the storage that found the disk full, or the quota of its user used up, stops writes at once, whatever the free space is.
+- Once stopped, writes stay stopped for at least 5 s. They go on by themselves when there is room. Checkpoints need room too: when something else has filled the volume of the log to the last byte, the files of the log can only go once somebody makes room, or after a restart, which gives up the reserve file.
 - The free space of a volume that cannot be read stops nothing. That is logged once, until it has worked again.
 - `wal.disk_pressure_enabled = false` turns all of this off, for the storage too.
 - The answer is 503 with `Retry-After: 5`. `/ready/write` stays 200. The log has one line when writes stop and one when they go on, none for each request. `arc_wal_disk_pressure` is 1 while writes are refused for either volume, and `arc_wal_disk_pressure_rejections_total` counts the refusals for both.
 - While writes are refused for the log, its active file is ended every 10 s, so that it can be deleted once its rows are stored.
 
-**Reserve file** `.arc-wal-reserve`, 64 MiB [O], in the directory of the log. It is written when the free space is that much above the level where writes go on. A start that finds less than 32 MiB free deletes it before anything else is written, and logs an error. When the log or the gate is off, the start deletes it.
+**Reserve file** `.arc-wal-reserve`, 64 MiB [O], in the directory of the log. A task of its own writes it when the free space is that much above the level where writes go on, so a slow disk holds up neither the start nor the gate. A start that finds less than 32 MiB free deletes it before anything else is written, and logs an error. When the log or the gate is off, the start deletes it.
 
 What the gate cannot do: when something else fills the disk faster than the buffer is flushed, the rows in the buffer cannot be stored. With the log off they are lost, and with the log on they are replayed later, if the log has them. With `queued`, entries that still wait in the queue at that moment are lost too when a kill follows. `scripts/kill_server.py` with `FULL=1` does that on purpose.
 

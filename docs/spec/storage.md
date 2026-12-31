@@ -251,4 +251,4 @@ Slices 7 and 8 need an emulator or a real account, and neither was tried. S3 run
 Start this server once and stop it cleanly. Then check two things:
 
 - `_compaction_state/` has no file that ends in `.json`. Such a file is an open job, which can leave rows in storage twice. The server finishes open jobs while it runs, not when it stops, and waits for running queries first. If one is left, let the server run longer. When it stays, the log says why.
-- The directory of the write-ahead log has no file that ends in `.wal`. Such a file has rows that are not in storage yet. The server stores them while it runs and when it stops. If one is left, the log says why. A file that ends in `.failed` was set aside because part of it cannot be read; rows can be only there.
+- The directory of the write-ahead log has no file that ends in `.wal`. Such a file has rows that are not in storage yet. The server stores them while it runs and when it stops. If one is left, start and stop the server again; when it stays, the log says why. A file that ends in `.failed` was set aside because part of it cannot be read; rows can be only there.
