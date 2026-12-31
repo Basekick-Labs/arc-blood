@@ -1,0 +1,252 @@
+/// Which partitions are due for compaction. The caller lists the files and passes the time.
+namespace compaction
+
+@derive(Copy, Eq, Show)
+pub enum Tier {
+    /// The files of one hour into that hour's directory.
+    Hourly,
+    /// The files of one day into that day's directory.
+    Daily,
+}
+
+pub fn Tier.name(t: Tier) -> str {
+    match t { .Hourly => "hourly", .Daily => "daily" }
+}
+
+/// When a tier compacts. Build it with [[Rules.hourly]] or [[Rules.daily]].
+@derive(Copy, Eq, Show)
+pub struct Rules {
+    pub tier: Tier,
+    pub min_age_hours: i64,
+    pub min_files: i64,
+    /// Daily only: a day older than this is assumed to have all its data.
+    pub skip_age_check_days: i64,
+}
+
+/// `min_age_hours` below 1 becomes 1: a younger hour may still be written to.
+pub fn Rules.hourly(min_age_hours: i64, min_files: i64) -> Rules {
+    Rules {
+        tier: .Hourly,
+        min_age_hours: if min_age_hours < 1 { 1 } else { min_age_hours },
+        min_files: if min_files == 0 { 10 } else { min_files },
+        skip_age_check_days: 0,
+    }
+}
+
+pub fn Rules.daily(min_age_hours: i64, min_files: i64, skip_age_check_days: i64) -> Rules {
+    Rules {
+        tier: .Daily,
+        min_age_hours: if min_age_hours <= 0 { 24 } else { min_age_hours },
+        min_files: if min_files == 0 { 12 } else { min_files },
+        skip_age_check_days: if skip_age_check_days <= 0 { 7 } else { skip_age_check_days },
+    }
+}
+
+/// Files of one partition to compact together.
+@derive(Eq, Show)
+pub struct Candidate {
+    pub database: str,
+    pub measurement: str,
+    /// `db/measurement/YYYY/MM/DD`, with `/HH` for the hourly tier.
+    pub partition: str,
+    pub files: Vec<str>,
+    pub tier: Tier,
+    /// Start of the partition in Unix seconds.
+    pub partition_secs: i64,
+    /// An old, quiet day: `files` has its hour-level files only, and one file is enough.
+    pub settled: bool = false,
+    /// From 1; 0 until [[Candidate.batches]] sets it.
+    pub batch: u64 = 0,
+    pub batches: u64 = 0,
+}
+
+/// The partitions of one measurement that are due, ordered by path. `keys` are storage keys under
+/// `database/measurement/`; others are ignored.
+///
+/// Leave misfiled files out of `keys` before the call. Dropping them from a candidate afterwards is
+/// not the same: a day left with too few files would be turned down every time, not settled.
+pub fn find_candidates(
+    rules: Rules,
+    database: str,
+    measurement: str,
+    keys: [str],
+    now: std.time.Timestamp,
+) -> Vec<Candidate> {
+    let clock = Limits.new(rules, now)
+    let out: Vec<Candidate> = []
+    for p in move group(rules.tier, database, measurement, keys, clock.cutoff) {
+        let newest = newest_file_time(p.files)
+        let recent = match newest { .Some(t) => t > clock.cutoff, .None => false }
+        // Past the backfill age, a day's files may be new: old data that has just been loaded.
+        let old = rules.tier == .Daily && p.partition_secs < clock.backfilled
+        if recent && !old { continue }
+        if old {
+            let has_daily = any_daily(p.files)
+            if settled_files(rules, p.files, has_daily) is .Some(files) {
+                if newest is .Some(_) && !recent {
+                    out.push(Candidate { files, settled: true, ..p })
+                    continue
+                }
+            }
+            // Its daily file is not rewritten. Late files wait until the day is quiet.
+            if has_daily { continue }
+        }
+        if should_compact(rules, p.files) { out.push(p) }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Limits {
+    /// A time after this is too recent.
+    cutoff: i64,
+    /// A partition that starts before this is past the backfill age.
+    backfilled: i64,
+}
+
+/// Ages above a million hours or days count as a million.
+priv fn Limits.new(rules: Rules, now: std.time.Timestamp) -> Limits {
+    let secs = floor_div(now.ns, 1_000_000_000)
+    let partial = now.ns % 1_000_000_000 != 0
+    let days = std.num.min(rules.skip_age_check_days, 1_000_000)
+    let backfilled = secs - days * 86_400
+    Limits {
+        cutoff: secs - std.num.min(rules.min_age_hours, 1_000_000) * 3600,
+        backfilled: if partial { backfilled + 1 } else { backfilled },
+    }
+}
+
+priv struct Placed {
+    partition: str,
+    start: i64,
+    at: u64,
+}
+
+/// The partitions that start at or before `cutoff`, with all their files in listing order. It sorts
+/// rather than hashes, because clients choose the names.
+priv fn group(tier: Tier, database: str, measurement: str, keys: [str], cutoff: i64) -> Vec<Candidate> {
+    let prefix = "$database/$measurement/"
+    let levels: u64 = match tier { .Hourly => 4, .Daily => 3 }
+    let placed: Vec<Placed> = []
+    for at in 0..keys.len() {
+        let key = keys[at]
+        if !key.starts_with(prefix) { continue }
+        let rel = key[prefix.len()..key.len()].clone()
+        let p = rel.split("/")
+        if p.len() < levels + 1 { continue }
+        let .Some(start) = partition_start(tier, p) else { continue }
+        if start > cutoff { continue }
+        placed.push(Placed { partition: "$prefix${std.text.join(p[0..levels].to_vec(), "/")}", start, at })
+    }
+    placed.sort_by { (a: Placed, b: Placed) -> std.Ordering =>
+        match a.partition.cmp(b.partition) { .Equal => a.at.cmp(b.at), other => other }
+    }
+    let out: Vec<Candidate> = []
+    for f in placed {
+        let last = out.len()
+        if last > 0 && out[last - 1].partition == f.partition {
+            out[last - 1].files.push(keys[f.at].clone())
+            continue
+        }
+        out.push(Candidate {
+            database: database.clone(),
+            measurement: measurement.clone(),
+            partition: f.partition.clone(),
+            files: [keys[f.at].clone()],
+            tier,
+            partition_secs: f.start,
+        })
+    }
+    out
+}
+
+/// The start of the partition that path parts name. The daily tier does not check the range of
+/// month and day: month 13 is January of the next year, as in Go.
+priv fn partition_start(tier: Tier, p: [str]) -> Option<i64> {
+    let .Some(year) = atoi(p[0]) else { return .None }
+    let .Some(month) = atoi(p[1]) else { return .None }
+    let .Some(day) = atoi(p[2]) else { return .None }
+    let hour: i64 = 0
+    if tier == .Hourly {
+        let .Some(h) = atoi(p[3]) else { return .None }
+        if h < 0 || h > 23 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+        hour = h
+    }
+    // Beyond this the arithmetic below could overflow.
+    if out_of_reach(year) || out_of_reach(month) || out_of_reach(day) { return .None }
+    .Some((days_to(year, month) + day - 1) * 86_400 + hour * 3600)
+}
+
+priv fn out_of_reach(n: i64) -> bool {
+    n > 1_000_000_000 || n < -1_000_000_000
+}
+
+priv fn any_daily(files: [str]) -> bool {
+    for f in files {
+        if is_daily_output(f) { return true }
+    }
+    false
+}
+
+/// The hour-level files of an old day, when they should go into a daily file of their own: the day
+/// has a daily file already, or too few files for a regular run.
+priv fn settled_files(rules: Rules, files: [str], has_daily: bool) -> Option<Vec<str>> {
+    let hour_level: Vec<str> = []
+    for f in files {
+        if is_hour_level(strip_rewrite_suffix(f)) { hour_level.push(f.clone()) }
+    }
+    let n = hour_level.len().to_i64()
+    if n == 0 || (!has_daily && n >= rules.min_files && n >= 2) { return .None }
+    .Some(hour_level)
+}
+
+/// Enough files in all, and enough of them not yet compacted by this tier.
+priv fn should_compact(rules: Rules, files: [str]) -> bool {
+    if files.len().to_i64() < rules.min_files { return false }
+    let fresh: i64 = 0
+    for f in files {
+        let logical = strip_rewrite_suffix(f)
+        let input = match rules.tier {
+            .Hourly => !strip_rewrite_suffix(logical).contains("_compacted.parquet"),
+            .Daily => !logical.ends_with("_daily.parquet") && is_hour_level(logical),
+        }
+        if input { fresh += 1 }
+    }
+    fresh >= rules.min_files
+}
+
+/// The number of files a candidate must keep when some of them are dropped.
+pub fn Candidate.min_files(c: Candidate, rules: Rules) -> i64 {
+    if c.settled { 1 } else { rules.min_files }
+}
+
+/// Whether a job may run on one file: a settled day's, unless it is a daily file already.
+pub fn Candidate.allows_single_file(c: Candidate, files: [str]) -> bool {
+    c.settled && files.len() == 1 && !is_daily_output(files[0])
+}
+
+/// `max_files_per_batch` within 2 to 500; below 2 it is the default, 30.
+pub fn batch_size(configured: i64) -> u64 {
+    if configured < 2 { 30 } else if configured > 500 { 500 } else { configured.to_u64() }
+}
+
+/// Splits into jobs of at most `max_files_per_batch` files. A single file left over joins the last
+/// job, because a job needs two.
+pub fn Candidate.batches(c: Candidate, max_files_per_batch: i64) -> Vec<Candidate> {
+    let size = batch_size(max_files_per_batch)
+    let total = c.files.len()
+    let count = (total + size - 1) / size
+    if count > 1 && total % size == 1 { count = count - 1 }
+    if count == 0 { count = 1 }
+    let out: Vec<Candidate> = []
+    for i in 0..count {
+        let end = if i + 1 == count { total } else { (i + 1) * size }
+        out.push(Candidate { files: c.files[i * size..end].to_vec(), batch: i + 1, batches: count, ..c.clone() })
+    }
+    out
+}
+
+/// Whether a top-level storage directory is a database compaction looks at.
+pub fn is_database_dir(name: str) -> bool {
+    !name.is_empty() && !name.starts_with("_") && !name.starts_with(".") && name != "compaction"
+}
