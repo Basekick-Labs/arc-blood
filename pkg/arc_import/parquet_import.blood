@@ -36,15 +36,42 @@ struct ParquetJob {
     format: Vec<u8>
 }
 
-/// The answer to a value of `types`, before anything else is looked at.
-fn check_types(req: server.Request) fails { Failure } {
+/// The answer to a value of `types`, before anything else is looked at. True for `native`.
+fn check_types(req: server.Request) -> bool needs { ingest.Schemas } fails { Failure } {
     let types = query_or(req, "types", "legacy")
-    if types == b"native".to_vec() { fail failure(400, "types=native is not supported yet; without it, DATE and TIMESTAMP columns are stored as whole microseconds since 1970") }
+    if types == b"native".to_vec() {
+        if !ingest.Schemas.declares() { fail native_failure(.Unavailable) }
+        return true
+    }
     if types != b"legacy".to_vec() { fail failure(400, "invalid types ${gocompat.quote(types)} (want native or legacy)") }
+    false
+}
+
+priv fn native_failure(e: ingest.NativeError) -> Failure { failure(if e is .Retry { .. } || e is .Busy { 503 } else { 409 }, e.text()) }
+
+/// How long an import waits until rows that were taken before it are stored.
+priv const DECLARE_NS: u64 = 60_000_000_000
+
+/// Puts the DATE and TIMESTAMP columns of the file that are new into the schema file.
+priv fn declare_native(t: Target, columns: [ParquetColumn], time_at: u64) needs { ingest.Buffer } fails { Failure } {
+    let out: Vec<ingest.SchemaColumn> = []
+    for i in 0..columns.len() {
+        let name = std.text.from_utf8_lossy(columns[i].name)
+        if i == time_at || !ingest.stored(name) { continue }
+        let ty: arrow.DataType = match columns[i].source {
+            .Day => .Date32,
+            // What Arrow calls the type, because DuckDB gives UTC times without a logical type no zone.
+            .Time { .. } => .Timestamp { unit: .Microsecond, timezone: if columns[i].ty.contains("tz=") { .Some("UTC") } else { .None } },
+            _ => continue,
+        }
+        out.push(ingest.SchemaColumn { name: move name, data_type: move ty })
+    }
+    if out.is_empty() { return }
+    ingest.Buffer.declare(t.database, t.measurement, out, DECLARE_NS) catch { e => fail native_failure(e) }
 }
 
 /// The checks are in Go Arc's order.
-fn import_parquet(req: server.Request, t: Target, data: [u8], options: ImportOptions, key: std.crypto.SipKey, stop: || -> bool) -> Summary
+fn import_parquet(req: server.Request, t: Target, data: [u8], native: bool, options: ImportOptions, key: std.crypto.SipKey, stop: || -> bool) -> Summary
     needs { Readers, Turns, ingest.Buffer, ingest.WriteStop, ingest.Schemas, std.sys.Clock, std.tasks.Tasks, duckdb.Native, std.sys.Poll } fails { Failure } {
     // Whether the buffer takes imports now: before the work of reading, and without a claim on it.
     give_up(move open_writes(t.database)?)
@@ -63,7 +90,7 @@ fn import_parquet(req: server.Request, t: Target, data: [u8], options: ImportOpt
         .Err(why) => fail failure(400, why),
     }
     if header.len() > ingest.MAX_COLUMNS + 1 { fail failure(400, "${Format.Parquet.what("")}: ${ingest.Reason.Wide.text()}") }
-    check_stored(t, file.columns, time_at)?
+    let whole_days = check_stored(t, file.columns, time_at)?
     for c in file.columns { if c.scale() is .Some(s) && (s > 38 || s < -38) { fail failure(422, "unsupported parquet column ${gocompat.quote(c.name)}: decimal scale $s is outside the supported range -38..38") } }
     let columns = decide_bytes(db, path, t, file, key, stop)?
     let format = query_or(req, "time_format", "")
@@ -71,8 +98,14 @@ fn import_parquet(req: server.Request, t: Target, data: [u8], options: ImportOpt
         target: t.clone(), window: options.window_bytes, seat, db, path: path.clone(), columns: move columns, time_at, rows: file.rows,
         unit: TimeUnit.parse(std.text.from_utf8_lossy(format)), format: move format,
     }
-    let s = check_values(mut job, stop)?
+    let s = check_values(mut job, whole_days, stop)?
     for c in job.columns { if c.source is .Refused { fail failure(422, "unsupported parquet column ${gocompat.quote(c.name)}: unsupported arrow type ${c.ty}") } }
+    if native {
+        declare_native(t, job.columns, time_at)?
+        // The types stay from now on. Another import can have been first, with DATE for a column of timestamps.
+        let days = check_stored(t, job.columns, time_at)?
+        for i in 0..days.len() { if days[i] && !whole_days[i] { fail native_failure(.Retry { why: "another import declared column ${gocompat.quote(job.columns[i].name)}" }) } }
+    }
     write_file(req, .Parquet(move job), b"", .None, key, stop)?
     s
 }
@@ -182,7 +215,8 @@ priv fn describe(db: duckdb.Db, path: str, stop: || -> bool) -> Described needs 
 priv fn ParquetColumn.scale(c: ParquetColumn) -> Option<i64> { if c.source is .Decimal { scale } { .Some(scale) } else { .None } }
 
 /// A column that is stored as DATE or TIMESTAMP takes no other type, and one that is stored as DECIMAL nothing yet.
-priv fn check_stored(t: Target, columns: [ParquetColumn], time_at: u64) needs { ingest.Schemas } fails { Failure } {
+/// For each column, whether it is stored as DATE and its timestamps have to be whole days.
+priv fn check_stored(t: Target, columns: [ParquetColumn], time_at: u64) -> Vec<bool> needs { ingest.Schemas } fails { Failure } {
     let asked = ingest.Batch { time: [], columns: [] }
     for i in 0..columns.len() { if i != time_at { asked.columns.push(ingest.Column { name: std.text.from_utf8_lossy(columns[i].name), values: .Int64([]) }) } }
     let .Some(fixed) = ingest.Schemas.fixed(t.database, t.measurement, asked, false) else {
@@ -191,6 +225,7 @@ priv fn check_stored(t: Target, columns: [ParquetColumn], time_at: u64) needs { 
         f.retry_after = e.retry_after()
         fail f
     }
+    let whole_days: Vec<bool> = Vec.filled(columns.len(), false)
     for i in 0..columns.len() {
         if i == time_at { continue }
         let c = columns[i]
@@ -199,9 +234,13 @@ priv fn check_stored(t: Target, columns: [ParquetColumn], time_at: u64) needs { 
         if ty is .Decimal128 { .. } { fail failure(400, "${Format.Parquet.what("")}: ${ingest.decimal_refusal(t.measurement, name, ty)}") }
         let stored = ingest.sql_name(ty)
         let q = gocompat.quote(c.name)
-        if c.source is .Day | .Time { .. } { fail failure(400, "column $q is stored as $stored in measurement ${gocompat.quote(std.bytes.of_str(t.measurement))}; an import cannot add to such a column yet") }
+        if c.source is .Day | .Time { .. } {
+            whole_days[i] = c.source is .Time { .. } && (ty is .Date32 || ty is .Date64)
+            continue
+        }
         fail failure(400, "column $q is stored as $stored in measurement ${gocompat.quote(std.bytes.of_str(t.measurement))}; the file holds it as ${c.ty}, which the column cannot take")
     }
+    whole_days
 }
 
 /// Which columns of bytes are stored as bytes whatever they hold.
@@ -349,13 +388,13 @@ priv fn times(job: ParquetJob, v: duckdb.Vector, first: u64) -> Vec<i64> fails {
 
 /// The first pass. Every value that will be stored is decoded here, so that a file with a fault has written
 /// nothing. With a column of a type that is refused, only what Go Arc looks at before it.
-priv fn check_values(mut job: ParquetJob, stop: || -> bool) -> Summary needs { Readers, duckdb.Native, std.sys.Poll } fails { Failure } {
+priv fn check_values(mut job: ParquetJob, whole_days: [bool], stop: || -> bool) -> Summary needs { Readers, duckdb.Native, std.sys.Poll } fails { Failure } {
     let refused = false
     for i in 0..job.columns.len() { if i != job.time_at && job.columns[i].source is .Refused { refused = true } }
     let time = job.columns[job.time_at].source
     let which: Vec<u64> = []
     if !(time is .Refused) { which.push(job.time_at) }
-    for i in 0..job.columns.len() { if i != job.time_at && (!refused || job.columns[i].source is .Day) { which.push(i) } }
+    for i in 0..job.columns.len() { if i != job.time_at && (!refused || job.columns[i].source is .Day || whole_days[i]) { which.push(i) } }
     let tally = Tally.new()
     if time is .Refused {
         if job.rows > 0 { fail failure(400, "failed to parse time column ${gocompat.quote(job.columns[job.time_at].name)}: ${job.place(0).0}: unsupported time column arrow type ${job.columns[job.time_at].ty}") }
@@ -379,10 +418,11 @@ priv fn check_values(mut job: ParquetJob, stop: || -> bool) -> Summary needs { R
                     continue
                 }
                 let .Ints(xs) = v.data else { continue }
-                if !(c.source is .Day | .BigUnsigned | .Time { nanos: true, zone: true }) { continue }
+                if !whole_days[i] && !(c.source is .Day | .BigUnsigned | .Time { nanos: true, zone: true }) { continue }
                 for r in 0..v.rows {
                     if v.is_null(r) { continue }
                     let why = c.source.fault(xs[r])
+                    if why.is_empty() && whole_days[i] && !is_midnight(micros(c.source, xs[r])) { why = "the column is stored as DATE and this timestamp is not midnight UTC" }
                     if why.is_empty() { continue }
                     let (batch, row) = job.place(rows + r)
                     fail failure(400, "column ${gocompat.quote(c.name)} cannot be imported: $batch: row $row: $why")
