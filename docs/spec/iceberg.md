@@ -41,6 +41,7 @@ A pass compares two lists, by path and size: the files that a query of Arc would
 ```
 
 - Files have mode 0600. The hint is written last, and each file through a temporary name and `rename`, so a reader sees the old version or the new one.
+- The totals in a snapshot's summary are counted from its files, not carried on. Files that a snapshot removes stay in it as deleted entries, and are left out of the next. When a snapshot is forgotten, its statistics go too.
 - Catalog: the SQLite tables of iceberg-go, `iceberg_tables` and `iceberg_namespace_properties`, catalog name `arc`. So PyIceberg's SQL catalog can open them too, and Go Arc can take over the directory, and the port Go's.
 - Locations are absolute, `file:///…`, percent-encoded as Go does. A directory that was moved needs new tables; the port says so and does not guess.
 
@@ -127,17 +128,24 @@ Go deletes first and exports afterwards. Between the two, an external query of t
 
 **The catalog and the warehouse disagree** when one of them is restored from a backup:
 
+"Whole" is a version that can be read with its list and all its manifests, and whose locations are all in this table's directory. "Published" is `v<N>` when the hint names it and it is whole. A hint without its file means that nothing is published.
+
 | Catalog's row | Published in the warehouse | What happens |
 |---|---|---|
 | behind | newer, same `table-uuid` | the row moves to the published version |
-| its file is there | older or nothing | the row's version is published |
-| its file is there | the same number with other content, or another `table-uuid` | the published version wins, as in Go; the log names both |
-| its file is missing | any version that can be read, with its manifests | the row moves there. The next version's number is above both |
-| its file is missing | nothing | an error in the log at each pass, never a new table over the old one |
-| no row | a hint whose version and manifests can be read | the row is made from it |
-| no row | leftovers, all of them read and none usable | the directory is renamed aside, and then a new table is made. Nothing is deleted |
-| any | a read fails for another reason than a missing file | an error; nothing is touched |
-| any | the metadata has a location outside this warehouse | an error; nothing is touched. A copied directory would otherwise change the original |
+| its version is whole | older or nothing | the row's version is published |
+| its version is whole | the same number with other content, or another `table-uuid` | the published version wins, as in Go; the log names both |
+| its file is missing, or it is not whole | the published version; without one the newest whole `v<N>`; without that the newest whole `NNNNN-<uuid>` | the row moves there, and it is published |
+| the same | no whole version at all | an error in the log at each pass, never a new table over the old one |
+| no row | a published version, or without one the newest whole `v<N>` | the row is made from it |
+| no row | no `v<N>`, only `NNNNN-<uuid>` files | leftovers of a first commit that never ended: a new table, and the sweep removes them |
+| no row | `v<N>` files, all of them read and none whole | the directory is renamed aside, and then a new table is made. Nothing is deleted |
+| any | a read fails for another reason than a missing file | an error; nothing is touched, and no other version is taken instead |
+| any | the row or the metadata has a location outside this table's directory | an error; nothing is touched. This is looked at first. A copied directory would otherwise change the original |
+
+- The number of the next version is above that of the row, the hint, and every file in the directory. When a repair leaves a `v<N>` above the chosen version, that one is written again above it: Go Arc would otherwise take the old one back.
+- A version that the row is moved to is on the disk, synced with its directory, before the row moves.
+- When the change of the row fails, it is rolled back and the row read again on a new connection. The files of that commit are left to the sweep, because the change can still turn out to have happened.
 
 The backup of the port leaves the warehouse out today. It has to copy the metadata, after the catalog, or a restored server has rows without files. A restore of the catalog pauses the export until the restart that it needs anyway.
 
@@ -146,9 +154,9 @@ The backup of the port leaves the warehouse out today. It has to copy the metada
 1. After all checks and before anything is deleted, a row in a table of its own next to the catalog says that the tables of this database are being dropped. No pass touches the database while it is there.
 2. The tables' rows leave the catalog, then the hint goes, then the other metadata. Readers now find no table, and not one with missing files.
 3. The data is deleted.
-4. The row of step 1 goes, whether step 3 deleted everything or not, but only when step 2 is complete. Otherwise it stays, and step 2 is repeated before the next pass.
+4. The row of step 1 goes, whether step 3 deleted everything or not, but only when step 2 is complete and the pass that was cancelled has really ended; step 2 is done once more right before. Otherwise it stays, and step 2 is repeated before the next pass.
 
-A running pass is cancelled and waited for at most 2 seconds, because ingest is sealed at that moment. When step 2 fails, the delete goes on all the same: the record of step 1 stays, no pass touches the database, and step 2 is repeated. When even the record cannot be written, the log says so, and the delete goes on too; then old metadata can be left, and the next pass of a table with that name treats it as section 6 says. The steps also run for a database without data (404) and with the export off, so that no old table waits for a new database of that name.
+A running pass is cancelled and waited for at most 2 seconds, because ingest is sealed at that moment. One that goes on longer can still put its row into the catalog, which is why step 4 waits for it. The tables of step 2 are those of the catalog and those of the directory, and the record names them by their `table-uuid`, so that a catalog restored from a backup does not drop a later table. When step 2 fails, the delete goes on all the same: the record of step 1 stays, no pass touches the database, and step 2 is repeated. When even the record cannot be written, the log says so, and the delete goes on too; then old metadata can be left, and the next pass of a table with that name treats it as section 6 says. The steps also run for a database without data (404) and with the export off, so that no old table waits for a new database of that name.
 
 After a crash the start repeats step 2 and then does step 4. If data is left, because the delete stopped half-way, Arc still shows the database, and the next pass makes a new table from what is there. A database that is created again gets a new `table-uuid`, in a directory without old versions.
 
