@@ -121,7 +121,7 @@ In the port no public path looks at the token, so a longer body gets 401 there e
 - Signals: INT, TERM, QUIT. Budget: `server.shutdown_timeout`, 30 s when not positive. Hooks run first, then components; each group by ascending priority; the first error makes the exit code 1.
 - Ready flag off (5), Flight SQL (9), HTTP server (10), then buffers (30), WAL (35 purge only after a clean flush, 40 close), schedulers (45), cluster and tiering (50), auth (70), storage (80), database (90).
 - HTTP: `force = budget/5`, clamped to 100 ms..2 s; `grace = budget - 2 x force`. Stop accepting; close idle connections; connections that never sent a request close when 5 s old or when grace ends. At the end of grace cancel running requests, wait `force`, close the connections, wait `force`, else fail with `server shutdown failed: requests still running after their queries were cancelled and their connections closed`.
-- A request that arrives whole after the cancel gets 503 `{"error":"Server shutting down"}`. `/ready*` answers 503 from the signal on.
+- A request that arrives whole after the cancel, or still waits for a worker then, gets 503 `{"error":"Server shutting down"}`. `/ready*` answers 503 from the signal on.
 - A client that closes only its sending side counts as gone: its request is cancelled, as in Go, and the answer is still written. Pipelined requests that had arrived whole are all served.
 - In the port, the app then cancels and joins background tasks, and closes the metadata database last.
 

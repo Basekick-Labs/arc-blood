@@ -460,6 +460,8 @@ def shutdown():
     s.begin_stop()
     ok("a handler without a client ends when the server stops", stays.answer()[0] == 200 and s.saw("alone ended, its client had left"))
     s.stop("handlers without clients")
+    began = sum("alone began" in x for x in s.lines)
+    ok("a request that waits for a worker then does not start any more", began == 2, began)
 
     s = Server(stop=2000)
     Client(s.port).request("/wait/60000")
