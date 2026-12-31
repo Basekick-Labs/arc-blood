@@ -1,0 +1,122 @@
+namespace query
+
+// Leaving out the files whose hour or day lies outside the times that a statement asks for. The times
+// come from `arc_sql.Reading`, and DuckDB itself works out their values.
+
+/// Times in microseconds since 1970: from `from` on, and before `to`. `.None` is open.
+@derive(Copy, Eq, Show)
+struct Times { from: Option<i64> = .None, to: Option<i64> = .None }
+
+const ALL_TIMES: Times = Times {}
+
+/// For each table, the times that all its uses in the statement need together. Anything unclear gives
+/// all times. A `now()` here comes before that of the statement, so as an end it does not count.
+fn times_of(conn: duckdb.Conn, tables: Vec<Table>, readings: Vec<arc_sql.Reading>, limit: duckdb.Limit, stop: || -> bool from {}) -> Vec<Times> needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let out: Vec<Times> = Vec.filled(tables.len(), ALL_TIMES)
+    let asked: Vec<str> = []
+    for r in readings { for b in r.bounds {
+        // The column can have a time zone or not, and a text with an offset is another time in each.
+        for ty in ["TIMESTAMP", "TIMESTAMPTZ"] { asked.push("epoch_us(TRY(CAST(${b.value} AS $ty)))") }
+    } }
+    if asked.is_empty() { return out }
+    let values = match move (try numbers(conn, "SELECT ${std.text.join(asked, ", ")}", limit, stop)) {
+        .Ok(v) => v,
+        // The statement has the same expression, and says what is wrong with it.
+        .Err(e) => {
+            if e.kind is .Timeout | .Cancelled { fail e }
+            return out
+        },
+    }
+    if values.len() != asked.len() { return out }
+    let at: u64 = 0
+    let known: Vec<Times> = []
+    for r in readings {
+        let t = ALL_TIMES
+        for b in r.bounds {
+            let (a, z) = (values[at], values[at + 1])
+            at += 2
+            let (.Some(a), .Some(z)) = (a, z) else { continue }
+            if b.is_lower {
+                let from = std.num.min(a, z)
+                t.from = .Some(if t.from is .Some(old) { std.num.max(old, from) } else { from })
+            } else if !b.moves {
+                let last = std.num.max(a, z)
+                let to = if b.includes { last.saturating_add(1) } else { last }
+                t.to = .Some(if t.to is .Some(old) { std.num.min(old, to) } else { to })
+            }
+        }
+        known.push(t)
+    }
+    for i: u64 in 0..tables.len() {
+        let all: Option<Times> = .None
+        for j: u64 in 0..readings.len() {
+            if readings[j].list == tables[i].list { all = .Some(if all is .Some(old) { both(old, known[j]) } else { known[j] }) }
+        }
+        // Without an anchor only the files say which columns there are, and so what a name means.
+        // Without a start Go Arc leaves nothing out, and so a damaged file is reported.
+        if tables[i].anchor is .Some(_) && all is .Some(t) && t.from is .Some(_) { out[i] = t }
+    }
+    out
+}
+
+/// The shortest times that hold both.
+fn both(a: Times, b: Times) -> Times {
+    let out = ALL_TIMES
+    if a.from is .Some(x) && b.from is .Some(y) { out.from = .Some(std.num.min(x, y)) }
+    if a.to is .Some(x) && b.to is .Some(y) { out.to = .Some(std.num.max(x, y)) }
+    out
+}
+
+/// The one row of a statement with BIGINT columns.
+fn numbers(conn: duckdb.Conn, sql: str, limit: duckdb.Limit, stop: || -> bool from {}) -> Vec<Option<i64>> needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let rows = duckdb.query_until(conn, sql, limit, stop)?
+    defer duckdb.free(move rows)
+    let .Some(chunk) = duckdb.next(rows)? else { return [] }
+    [if c.data is .Ints(n) && !c.is_null(0) { .Some(n[0]) } else { .None } for c in chunk.columns]
+}
+
+/// Whether the file at `key` can hold a row of these times. `prefix` is that of the table. A file with
+/// another place than `YYYY/MM/DD/HH/name` or `YYYY/MM/DD/name` can hold any.
+fn may_hold(key: str, prefix: str, t: Times) -> bool {
+    let .Some((from, to)) = hours_of(key[prefix.len..].clone()) else { return true }
+    if t.from is .Some(first) && to <= first { return false }
+    if t.to is .Some(end) && from >= end { return false }
+    true
+}
+
+const HOUR_US: i64 = 3_600_000_000
+
+/// The times that the directory of a file stands for. `place` begins with the year.
+fn hours_of(place: str) -> Option<(i64, i64)> {
+    let parts = place.split("/")
+    if parts.len() != 4 && parts.len() != 5 { return .None }
+    let year = digits(parts[0], 4)?
+    let month = digits(parts[1], 2)?
+    let day = digits(parts[2], 2)?
+    if year == 0 || month == 0 || month > 12 || day == 0 || first_of(year, month) + day > if month == 12 { first_of(year + 1, 1) } else { first_of(year, month + 1) } { return .None }
+    let from = (first_of(year, month) + day - 1) * 24 * HOUR_US
+    if parts.len() == 4 { return .Some((from, from + 24 * HOUR_US)) }
+    let hour = digits(parts[3], 2)?
+    if hour > 23 { return .None }
+    .Some((from + hour * HOUR_US, from + (hour + 1) * HOUR_US))
+}
+
+/// A number of exactly `n` digits.
+fn digits(s: str, n: u64) -> Option<i64> {
+    if s.len != n { return .None }
+    let out: i64 = 0
+    for i: u64 in 0..n {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        out = out * 10 + (c - '0').to_i64()
+    }
+    .Some(out)
+}
+
+/// The day number of the first of a month, counted from 1970-01-01.
+fn first_of(year: i64, month: i64) -> i64 {
+    // Years begin in March here, so the leap day is the last of one.
+    let y = if month <= 2 { year - 1 } else { year }
+    let m = if month <= 2 { month + 9 } else { month - 3 }
+    y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 - 719_468
+}

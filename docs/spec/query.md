@@ -261,7 +261,19 @@ Metrics (`pkg/query/outcome.blood`): each request counts once, when its answer i
 Differences from Go Arc: a SHOW whose storage fails is an error. A time limit that ends an answer does not count as a client that has gone. A client that goes counts once, under `arrow_json` while a JSON answer is sent, always under `arrow_ipc` on the Arrow route, and else under `sql_json`. A SHOW that the Arrow route refuses because it has no form for it is no error there either.
 The pool opens all its connections at the start, so `arc_db_connections_open` is always the maximum and the idle ones are more than in Go Arc, which opens them when they are needed. Connections outside the pool are not in it. A wait counts when it is over. The numbers are read at one moment, up to 250 ms before, and written one after the other, so a scrape in between can see two moments, as in Go Arc.
 
-Not yet: partition pruning, the transform cache, cold storage, profile, freshness, compression, slow-query log, governance's row cap, and the hooks of section 10.
+**Leaving out files by time** (`pkg/arc_sql/times.blood`, `pkg/query/times.blood`). A query lists the files of a table anyway, so nothing builds paths, looks for directories or keeps a list between queries: a file is left out when the hour or day that its directory stands for lies outside the times that the statement asks for.
+
+- The bounds come from DuckDB's own syntax tree of the text that runs, and DuckDB works out their values. They are `time` compared with `= > >= < <=` or BETWEEN to constants, casts, `now()`, intervals, `date_trunc`, `epoch_ms`, `make_timestamp` or `to_timestamp`, in the parts of a WHERE clause that all must be true.
+- They count for a table that alone stands in FROM, also inside a subquery, a WITH or one side of a UNION, where Go gives up **[diff]**. A table that is used more than once gets the times of all uses together. In a join nothing is left out yet, as in Go.
+- An end alone leaves nothing out, as in Go, where such a range begins in 1970 and has too many paths. A damaged file outside of it is then reported (golden `delete/time-in-the-path-off`).
+- A table without a schema anchor is read whole **[diff]**: its files alone say which columns there are. If one of them is left out, a name can stand for something else, and Go then gives another answer.
+- With `USING SAMPLE` or `TABLESAMPLE` nothing is left out: DuckDB takes the sample before it filters.
+- A text with an offset is another time for a column with a time zone than for one without, so both count. `now()` is asked before the statement runs, so as an end it does not count. As a start it can only be too early, except when months or years are taken from it: the same month before March 28 to 31 ends on February 28. Then the start is a day earlier. A server's clock that is set back between the two moments is not covered.
+- What is not understood reads more files, never fewer. A file in a directory of another form is always read. Rows are taken to be in the directory of their hour or day, as the server and compaction write them; Go relies on this too. `time` is taken to be a timestamp in microseconds, as both write it.
+- When no file is left, all are read, as in Go: they give the answer its columns.
+- `query.file_time_pruning` of Go is not here: it also leaves out files of the current hour by their names, and then rows with a time ahead of the server's clock can be missing until the hour is over **[diff]**. This difference is open: a query for the last five minutes reads every file of the hour. The way to close it is to leave out a file only by its own first and last time. `query.file_time_pruning`, its margin and `query.empty_range_anchor_scan` have no effect, and the start says so when one of them is set.
+
+Not yet: the transform cache, cold storage, profile, freshness, compression, slow-query log, governance's row cap, and the hooks of section 10.
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
 
