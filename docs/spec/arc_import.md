@@ -259,6 +259,8 @@ holds binary values, and a spelling of a measurement that the storage cannot tak
   | CSV | decimals, read from the text of the cell; an empty cell is NULL **[diff]** | 400 with the row **[diff]** |
   | TLE | decimals **[diff]** | 400 **[diff]** |
 
+  The types are asked before the first row is written. When the stored type of a column changes after that, the import can stop part-way.
+
   Go applies the setting to Parquet and line protocol, and does not look at the stored type of a column without a setting. **[diff]** Parquet text with a dictionary and durations are taken here for a decimal column too. **[diff]**
 - Integers of a CSV or line protocol file go to a DATE or TIMESTAMP column as in a write, see `ingest.md`, section 5a. What a stored column cannot take is found before the first row is written, also when a line protocol file has several measurements. **[diff]**
 - Parquet: what a damaged file is told is DuckDB's text, or `the file is damaged`; status and the text before it are Go Arc's. If several columns have a wrong `geo` encoding, the first in the file is told.
