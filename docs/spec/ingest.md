@@ -223,12 +223,13 @@ Go makes such columns with `types=native` imports and with `ingest.decimal_colum
 |---|---|---|
 | none | DECIMAL | gets the stored type, by the same rules. The log says it once for each column **[diff]** |
 | yes | another DECIMAL | gets the type of the setting. When both together need more than 38 digits, it is refused, because queries would cut decimals **[diff]** |
-| yes | BIGINT | the same, with 19 digits before the point **[diff]** |
+| yes | an integer type | the same; BIGINT counts as 19 digits before the point, INTEGER as 10, UBIGINT as 20 **[diff]** |
 | yes | DATE, TIMESTAMP or binary | 400 `column type change refused: ...` **[diff]** |
 | yes | DOUBLE | is stored as a decimal; a query over both gives DOUBLE, as in Go |
 | yes | text | is stored as a decimal; a query over both gives text, as in Go |
 
 - A column whose name differs from a decimal column only in letter case is refused, unless it is stored already. For MessagePack this is **[diff]**.
+- **Not covered:** rows that wait in the buffer. When a replay brings back decimals of an earlier setting, and a write with the new setting comes before they are stored, nothing compares the two types.
 - Imports do not write decimals yet, and are refused when they have a value for such a column. **[diff]**
 
 ## 6. Configuration (C:2937-2984)
