@@ -26,6 +26,11 @@ def ok(name, right, detail=""):
     print("ok   " if right else "FAIL ", name, "" if right else detail, flush=True)
 
 
+def end_of(text):
+    """The end of an output, without the tokens in it: CI logs are public."""
+    return TOKEN.sub("<token>", text)[-500:]
+
+
 def start(where, **settings):
     env = {"PATH": os.environ["PATH"], "HOME": where, "ARC_TELEMETRY_ENABLED": "false", "ARC_SERVER_HOST": "127.0.0.1", **settings}
     return subprocess.Popen([BINARY], env=env, cwd=where, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -39,8 +44,8 @@ def refused(name, want, **settings):
         except subprocess.TimeoutExpired:
             p.kill()
             out, err = p.communicate()
-        ok(f"{name}: exit code 1 and the reason", p.returncode == 1 and want in err, (p.returncode, err[-500:]))
-        ok(f"{name}: no file and no token", not os.listdir(where) and not TOKEN.search(out + err), (os.listdir(where), out[-500:], err[-500:]))
+        ok(f"{name}: exit code 1 and the reason", p.returncode == 1 and want in err, (p.returncode, end_of(err)))
+        ok(f"{name}: no file and no token", not os.listdir(where) and not TOKEN.search(out + err), (os.listdir(where), end_of(out), end_of(err)))
 
 
 def free_port():
@@ -69,7 +74,11 @@ with tempfile.TemporaryDirectory() as where:
         except OSError:
             time.sleep(0.1)
     p.send_signal(signal.SIGTERM)
-    out, err = p.communicate(timeout=60)
+    try:
+        out, err = p.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out, err = p.communicate()
     ok("a good start creates files and shows a token", p.returncode == 0 and os.listdir(where) and TOKEN.search(err), (p.returncode, os.listdir(where), len(err)))
 
 print(f"{failures} failed")
