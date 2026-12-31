@@ -1,0 +1,163 @@
+/// Columns that are stored as DECIMAL. In a batch such a column is binary: each value is the whole number behind the
+/// decimal, in as many bytes as Parquet needs for its digits, and `stored_as` has digits and decimals.
+namespace ingest
+
+/// Digits, and how many of them are decimals.
+@derive(Copy, Eq)
+pub struct DecimalSpec { pub precision: u8, pub scale: u8 }
+
+/// `ingest.decimal_columns` and `ingest.default_decimal_columns`.
+pub struct DecimalColumns {
+    /// By measurement and column.
+    priv by_measurement: std.BTreeMap<str, std.BTreeMap<str, DecimalSpec>> = std.BTreeMap.new()
+    /// For measurements that are not named.
+    priv defaults: std.BTreeMap<str, DecimalSpec> = std.BTreeMap.new()
+}
+
+pub fn DecimalColumns.is_empty(d: DecimalColumns) -> bool { d.by_measurement.is_empty() && d.defaults.is_empty() }
+
+/// The columns of a measurement. A measurement with a list of its own has no defaults.
+pub fn DecimalColumns.of(d: DecimalColumns, measurement: str) -> std.BTreeMap<str, DecimalSpec> {
+    d.by_measurement.get_cloned(measurement) ?? d.defaults.clone()
+}
+
+/// Reads the settings, or says what is wrong in Go Arc's words.
+pub fn parse_decimal_columns(entries: [str], defaults: str) -> DecimalColumns fails { DecimalSetting } {
+    let out = DecimalColumns {}
+    for entry in entries {
+        let halves = std.text.splitn(entry, ":", 2)
+        if halves.len() != 2 { fail wrong("invalid decimal column format: $entry (expected 'measurement:col=precision,scale')") }
+        let measurement = halves[0].trim()
+        if measurement.is_empty() { fail wrong("empty measurement name in decimal config: $entry") }
+        let specs = parse_specs(halves[1]) catch { e => fail wrong("invalid decimal config for measurement $measurement: ${e.why}") }
+        if specs.is_empty() { fail wrong("no decimal columns specified for measurement $measurement") }
+        out.by_measurement.insert(measurement.clone(), move specs)
+    }
+    out.defaults = parse_specs(defaults) catch { e => fail wrong("invalid default decimal config: ${e.why}") }
+    out
+}
+
+/// Why the settings cannot be used.
+pub struct DecimalSetting { pub why: str }
+
+priv fn wrong(why: str) -> DecimalSetting { DecimalSetting { why: why.clone() } }
+
+/// `col=precision,scale;col2=p,s`
+priv fn parse_specs(s: str) -> std.BTreeMap<str, DecimalSpec> fails { DecimalSetting } {
+    let out: std.BTreeMap<str, DecimalSpec> = std.BTreeMap.new()
+    for part in std.text.split(s, ";") {
+        let entry = part.trim()
+        if entry.is_empty() { continue }
+        let q = gocompat.quote(std.bytes.of_str(entry))
+        let halves = std.text.splitn(entry, "=", 2)
+        if halves.len() != 2 { fail wrong("invalid spec $q (expected 'column=precision,scale')") }
+        let name = halves[0].trim()
+        if name.is_empty() { fail wrong("empty column name in spec $q") }
+        let numbers = std.text.splitn(halves[1], ",", 2)
+        if numbers.len() != 2 { fail wrong("invalid precision,scale in spec $q (expected 'precision,scale')") }
+        let precision = whole_number("precision", numbers[0].trim(), q)?
+        let scale = whole_number("scale", numbers[1].trim(), q)?
+        if precision < 1 || precision > 38 { fail wrong("precision must be 1-38, got $precision in spec $q") }
+        if scale < 0 || scale > precision { fail wrong("scale must be 0-$precision, got $scale in spec $q") }
+        out.insert(name.clone(), DecimalSpec { precision: precision.to_u8(), scale: scale.to_u8() })
+    }
+    out
+}
+
+/// A number of 32 bits, with the errors of Go's `strconv.ParseInt`.
+priv fn whole_number(what: str, text: str, entry: str) -> i64 fails { DecimalSetting } {
+    let b = std.bytes.of_str(text)
+    let from: u64 = if b.len() > 0 && (b[0] == '-' || b[0] == '+') { 1 } else { 0 }
+    let size: i64 = 0
+    let why = if from == b.len() { "invalid syntax" } else { "" }
+    for i in from..b.len() {
+        if b[i] < '0' || b[i] > '9' { why = "invalid syntax"; break }
+        size = std.num.min(size * 10 + (b[i] - '0').to_i64(), 1 << 40)
+    }
+    let x = if text.starts_with("-") { -size } else { size }
+    if why.is_empty() && (x > 2_147_483_647 || x < -2_147_483_648) { why = "value out of range" }
+    if !why.is_empty() { fail wrong("invalid $what in spec $entry: strconv.ParseInt: parsing ${gocompat.quote(b)}: $why") }
+    x
+}
+
+pub fn DecimalSpec.data_type(s: DecimalSpec) -> arrow.DataType { .Decimal128 { precision: s.precision, scale: s.scale.to_i8() } }
+
+/// The digits of a column that holds decimals.
+pub fn Column.decimal(c: Column) -> Option<DecimalSpec> {
+    match c.stored_as {
+        .Some(.Decimal128 { precision, scale }) => if c.kind() is .Binary { .Some(DecimalSpec { precision, scale: scale.to_u8() }) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The value of a decimal column for a number.
+pub fn DecimalSpec.value(s: DecimalSpec, d: gocompat.Decimal) -> Vec<u8> {
+    let all = d.to_be_bytes()
+    all[16 - decimal_bytes(s.precision).to_u64()..].to_vec()
+}
+
+/// A value in the log, and what a user sees of it.
+pub fn DecimalSpec.text(s: DecimalSpec, value: [u8]) -> str { gocompat.Decimal.from_be_bytes(value).to_text(s.scale) }
+
+/// Compares two values of a decimal column. One without bytes is a missing one, and counts as zero.
+fn cmp_decimals(x: [u8], y: [u8]) -> Ordering { gocompat.Decimal.from_be_bytes(x).cmp(gocompat.Decimal.from_be_bytes(y)) }
+
+/// The footer's `arc:decimals`: `a:20,4;b:9,2`.
+fn footer_decimals(b: Batch, configured: std.BTreeMap<str, DecimalSpec>) -> str {
+    let all = configured.clone()
+    for c in b.columns { if c.decimal() is .Some(s) && stored(c.name) && !all.contains(c.name) { all.insert(c.name.clone(), s) } }
+    let out: Vec<str> = []
+    for (name, s) in all.entries_cloned() { out.push("$name:${s.precision},${s.scale}") }
+    // Go Arc sorts the whole parts, which can differ from the order of the names.
+    out.sort()
+    std.text.join(out, ";")
+}
+
+/// Why a column cannot be a decimal column, in Go Arc's words. Rows count from 0.
+pub struct BadDecimal { pub why: str }
+
+/// The column with decimals in place of its numbers or texts, and how many values became missing ones. `lenient` is for
+/// a replay: then a NaN or an infinity is a missing value and no error. Every other value that does not fit is one.
+pub fn decimal_column(move c: Column, s: DecimalSpec, lenient: bool) -> (Column, u64) fails { BadDecimal } {
+    let before = c.decimal()
+    if before == .Some(s) { return (move c, 0) }
+    let n = match c.values {
+        .Int64(v) => v.len(),
+        .Double(v) => v.len(),
+        .Boolean(v) => v.len(),
+        .String(v) => v.len(),
+        .Binary(v) => v.len(),
+        _ => 0,
+    }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(n)
+    let valid = c.valid.clone()
+    let lost: Vec<u64> = []
+    for i in 0..n {
+        if valid is .Some(v) && !v[i] { out.push([]); continue }
+        let (p, d) = (s.precision, s.scale)
+        let r: Result<gocompat.Decimal, gocompat.DecimalError> = match c.values {
+            .Int64(v) => try gocompat.Decimal.from_i64(v[i], p, d),
+            .Double(v) => try gocompat.Decimal.from_f64(v[i], p, d),
+            .String(v) => try gocompat.Decimal.from_text(std.bytes.of_str(v[i]), p, d),
+            .Binary(v) => match before {
+                .Some(old) => match gocompat.Decimal.from_be_bytes(v[i]).rescale(old.scale, d) {
+                    .Some(x) if x.fits(p) => .Ok(x),
+                    _ => .Err(.Refused("cannot convert ${old.text(v[i])} to decimal128(precision=$p, scale=$d) without loss")),
+                },
+                .None => fail BadDecimal { why: "cannot convert []uint8 to decimal128 at row $i" },
+            },
+            _ => fail BadDecimal { why: "cannot convert bool to decimal128 at row $i" },
+        }
+        match r {
+            .Ok(x) => out.push(s.value(x)),
+            .Err(.NotFinite(_)) if lenient => { out.push([]); lost.push(i) }
+            .Err(e) => fail BadDecimal { why: "row $i: ${e.text()}" },
+        }
+    }
+    if !lost.is_empty() {
+        let mask = valid ?? Vec.filled(n, true)
+        for i in lost { mask[i] = false }
+        valid = .Some(move mask)
+    }
+    (Column { name: c.name.clone(), tag: c.tag, values: .Binary(move out), valid: move valid, stored_as: .Some(s.data_type()) }, lost.len())
+}

@@ -1,0 +1,114 @@
+/// Decimal columns: the settings, the conversion, and the way through merge, sort, file and log.
+namespace ingest
+
+priv const D20: DecimalSpec = DecimalSpec { precision: 20, scale: 4 }
+
+fn settings_error(entries: [str], defaults: str) -> str {
+    match move (try parse_decimal_columns(entries, defaults)) { .Ok(_) => "ok", .Err(e) => e.why }
+}
+
+fn decimals_of(name: str, texts: [str], s: DecimalSpec) -> Column fails { BadDecimal } {
+    let valid = [!t.is_empty() for t in texts]
+    let c = Column { name: name.clone(), values: .String(texts.to_vec()), valid: .Some(move valid) }
+    let (out, _) = decimal_column(move c, s, false)?
+    out
+}
+
+fn texts_of(c: Column) -> str {
+    let s = c.decimal() ?? DecimalSpec { precision: 1, scale: 0 }
+    let out: Vec<str> = []
+    if c.values is .Binary(v) {
+        for i in 0..v.len() { out.push(if c.valid is .Some(m) && !m[i] { "-" } else { s.text(v[i]) }) }
+    }
+    std.text.join(out, " ")
+}
+
+fn as_decimal(move values: parquet.Column.Values, s: DecimalSpec) -> str {
+    match move (try decimal_column(Column { name: "p", values: move values }, s, false)) { .Ok((c, _)) => texts_of(c), .Err(e) => e.why }
+}
+
+fn listed_specs(d: DecimalColumns, measurement: str) -> str {
+    let out: Vec<str> = []
+    for (k, v) in d.of(measurement).entries_cloned() { out.push("$k ${v.precision},${v.scale}") }
+    std.text.join(out, "; ")
+}
+
+test "the decimal settings are read as Go Arc reads them" {
+    let d = parse_decimal_columns([" dm : price = 20 , 4 ; other=+9,2;", "zz:price=5,1", "dm2:a=1,0"], "price=10,2")?
+    assert listed_specs(d, "dm") == "other 9,2; price 20,4" && listed_specs(d, "zz") == "price 5,1" && listed_specs(d, "x") == "price 10,2"
+    assert !d.is_empty() && (parse_decimal_columns([], " ; ")?).is_empty()
+}
+
+test "a wrong decimal setting has Go Arc's words" {
+    assert settings_error(["dm"], "") == "invalid decimal column format: dm (expected 'measurement:col=precision,scale')"
+    assert settings_error([" :a=1,0"], "") == "empty measurement name in decimal config:  :a=1,0"
+    assert settings_error(["dm: ;"], "") == "no decimal columns specified for measurement dm"
+    assert settings_error(["dm:price"], "") == "invalid decimal config for measurement dm: invalid spec \"price\" (expected 'column=precision,scale')"
+    assert settings_error(["dm:=1,0"], "") == "invalid decimal config for measurement dm: empty column name in spec \"=1,0\""
+    assert settings_error(["dm:a=1"], "") == "invalid decimal config for measurement dm: invalid precision,scale in spec \"a=1\" (expected 'precision,scale')"
+    assert settings_error([], "a=x,1") == "invalid default decimal config: invalid precision in spec \"a=x,1\": strconv.ParseInt: parsing \"x\": invalid syntax"
+    assert settings_error([], "a=9,99999999999999999999") == "invalid default decimal config: invalid scale in spec \"a=9,99999999999999999999\": strconv.ParseInt: parsing \"99999999999999999999\": value out of range"
+    assert settings_error([], "a=39,1") == "invalid default decimal config: precision must be 1-38, got 39 in spec \"a=39,1\""
+    assert settings_error([], "a=5,6") == "invalid default decimal config: scale must be 0-5, got 6 in spec \"a=5,6\""
+}
+
+test "numbers and texts become decimals" {
+    assert as_decimal(.Int64([3, -4]), D20) == "3.0000 -4.0000"
+    assert as_decimal(.Double([1.5, -2.25]), D20) == "1.5000 -2.2500"
+    assert as_decimal(.String(["12345678901234.56785", "2"]), D20) == "12345678901234.5679 2.0000"
+    assert as_decimal(.String(["1", "abc"]), D20) == "row 1: number has no digits"
+    assert as_decimal(.Boolean([true]), D20) == "cannot convert bool to decimal128 at row 0"
+    assert as_decimal(.Binary([[1]]), D20) == "cannot convert []uint8 to decimal128 at row 0"
+    assert as_decimal(.Double([1.0, 1e30]), D20) == "row 1: cannot convert 10000000000000000608673814477275136.000000 to decimal128(precision=20, scale=4): overflow"
+    assert as_decimal(.Double([1.5, std.f64.NAN]), D20) == "row 1: NaN cannot be stored as a decimal"
+}
+
+test "a replay makes a NaN a missing value, and nothing else" {
+    let (c, lost) = decimal_column(Column { name: "p", values: .Double([1.5, std.f64.NAN, std.f64.INFINITY]) }, D20, true)?
+    assert lost == 2 && texts_of(c) == "1.5000 - -"
+    let r = try decimal_column(Column { name: "p", values: .Double([1e30]) }, D20, true)
+    assert r is .Err(_)
+}
+
+test "decimals get another scale only without loss" {
+    let c = decimals_of("p", ["1.5", "", "-3"], D20)?
+    let (wide, _) = decimal_column(c.clone(), DecimalSpec { precision: 38, scale: 10 }, false)?
+    assert texts_of(wide) == "1.5000000000 - -3.0000000000"
+    let r = try decimal_column(move c, DecimalSpec { precision: 20, scale: 0 }, false)
+    assert r is .Err(e) && e.why == "row 0: cannot convert 1.5000 to decimal128(precision=20, scale=0) without loss"
+}
+
+test "decimals keep their type through merge, sort and file" {
+    let one = Batch { time: [HOUR0, HOUR0 + 1], columns: [decimals_of("p", ["2", "-1.5"], D20)?] }
+    let two = Batch { time: [HOUR0 + 2], columns: [Column { name: "v", values: .Int64([7]) }] }
+    let three = Batch { time: [HOUR0 + 3], columns: [decimals_of("p", ["10000000000000000"], DecimalSpec { precision: 20, scale: 3 })?] }
+    assert one.signature() != three.signature()
+    let clash = try merge([one.clone(), move three])
+    assert clash is .Err(e) && e.column == "p"
+    let m = merge([one.clone(), move two])?
+    assert texts_of(m.columns[0]) == "2.0000 -1.5000 -"
+    let configured: std.BTreeMap<str, DecimalSpec> = std.BTreeMap.new()
+    configured.insert("other", DecimalSpec { precision: 9, scale: 2 })
+    assert footer_decimals(m, configured) == "other:9,2;p:20,4"
+    let files = split_hours(move m, ["p"], FileOptions { dictionary: true, numeric_dictionary: true }, configured)
+    let .Some(f) = files.next()? else { fail std.NotFound {} }
+    let meta = parquet.read_metadata_slice(f.bytes)?
+    let text = ""
+    for kv in meta.key_value_metadata { if kv.key == "arc:decimals" { text = kv.value ?? "" } }
+    assert text == "other:9,2;p:20,4"
+    let .Some(found) = footer_types(footer_of(f.bytes), true) else { fail std.NotFound {} }
+    assert listed(found).contains("p DECIMAL(20,4)")
+}
+
+test "decimals are in the log as text with every digit" {
+    let b = Batch { time: [1, 2], columns: [decimals_of("p", ["1234567890123456789012345678.0123456789", ""], DecimalSpec { precision: 38, scale: 10 })?] }
+    let log = std.text.from_utf8_lossy(log_payload("m", b, 0, 2))
+    assert log.contains("1234567890123456789012345678.0123456789")
+}
+
+test "a sort key with decimals goes by value" {
+    let b = Batch { time: [HOUR0, HOUR0 + 1, HOUR0 + 2, HOUR0 + 3], columns: [decimals_of("p", ["2", "-1.5", "", "-20"], D20)?] }
+    let order: Vec<u64> = [0, 1, 2, 3]
+    order.sort_by { x, y => cmp_rows(b, .Some(0), x, y) }
+    assert order == [3, 1, 2, 0]
+}

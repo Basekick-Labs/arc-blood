@@ -2,6 +2,7 @@
 """Kills the server while continuous queries run, and looks whether each window is stored exactly once.
 
     python3 scripts/cq_kill.py target/arc 40 1        # kills, seed
+    python3 scripts/cq_kill.py target/arc 40 1 s3     # with the data on a SeaweedFS of its own
 
 Each round writes three hours of rows, runs the query up to their end, and kills the server at a random moment
 of that. Every other time the server starts once with continuous queries turned off. From its first answer on,
@@ -24,6 +25,13 @@ env = {**{k: v for k, v in os.environ.items() if not k.startswith('ARC_')}, 'HOM
 # Half of the seeds keep the definitions in a file of their own.
 if SEED % 2: env['ARC_CONTINUOUS_QUERY_DB_PATH'] = root + '/data/queries.db'
 live = None
+ON_S3 = sys.argv[4:] == ['s3']
+if ON_S3:
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'conformance'))
+    import s3
+    def free_port():
+        with socket.socket() as s: s.bind(('127.0.0.1', 0)); return s.getsockname()[1]
+    bucket = s3.Bucket(free_port, ''); env.update(bucket.env); s3.give_extensions(root)
 stats = {'killed_in_a_run': 0, 'kept': 0, 'run_again': 0, 'left_at_the_kill': 0, 'published_by_a_start': 0, 'merges_of_output': 0, 'answers': 0}
 
 def ask(method, path, body=None, kind='application/json'):
@@ -68,6 +76,7 @@ def kill():
     live.kill(); live.wait()
 
 def left():
+    if ON_S3: return sum(k.startswith('_continuous_queries/') for k in bucket.list()) + bucket.call('GET', '', query=[('uploads', '')]).count(b'<Upload>')
     return sum(len(f) for _, _, f in os.walk(data + '/_continuous_queries'))
 
 def run(n):
@@ -105,7 +114,8 @@ try:
         n += 1
         fill(n)
         assert windows() == list(range(n))
-        if rnd.random() < .4: cycle()
+        # Compaction does not write to S3 yet.
+        if rnd.random() < .4 and not ON_S3: cycle()
         while kills < KILLS:
             answer = []
             t = threading.Thread(target=lambda: answer.append(run(n)))
@@ -134,7 +144,8 @@ try:
         status, body = run(n); assert status == 400, (status, body)
     stats['published_by_a_start'] = open(root + '/log').read().count('Published the rows of a continuous query that an earlier server had computed')
     assert stats['published_by_a_start'] and stats['run_again'], 'the kills were all too early or all too late'
-    assert stats['merges_of_output'], 'no compaction has merged output'
+    assert ON_S3 or stats['merges_of_output'], 'no compaction has merged output'
+    if ON_S3: print('ok', stats); sys.exit()
 
     # Files of a run that is on its way.
     source = next(os.path.join(d, f) for d, _, fs in os.walk(data + '/db/out') for f in fs if f.endswith('.parquet'))

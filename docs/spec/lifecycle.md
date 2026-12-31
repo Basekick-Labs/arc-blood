@@ -282,7 +282,7 @@ Execute takes `{dry_run, confirm}`: 400 `Confirmation required for retention pol
 - Meanwhile the day stays locked, so deleting the database can be a 409.
 - A file without rows goes with the first run that deletes. It counts in `files_deleted`.
 - Until the server knows which compactions are not over, and so which files queries leave out, a run deletes nothing.
-- Object stores and wide files are not supported yet; retention only sees the hot store.
+- Rows are not deleted from files on S3 yet (501), because an interrupted rewrite would never be finished there; a dry run works. Azure, GCS and wide files are not supported yet; retention only sees the hot store.
 
 ## 6. Continuous queries (`internal/api/continuous_query.go`)
 
@@ -332,7 +332,7 @@ Running the query (1447-1740):
 7. Make this transaction durable, hide the names of the files from queries, copy the files to their place, and write a marker beside the originals (`_published`). Then show all files at once, remove the note, make that durable, and remove the originals.
 
 - **Each window is stored exactly once, also when the server is killed or loses power.** Before the first query is answered and before a compaction begins, a start of the server settles the runs that were cut off; the table in `pkg/lifecycle/cq_start.blood` has the cases. It does so with `continuous_query.enabled` off too. Tests kill the server at every call of storage and SQLite (`app/cq_kill_tests.blood`), and a real one at random moments (`scripts/cq_kill.py`).
-- The file `_owner` of a run names the SQLite file with its note: a random identity, which that file keeps when it is moved or copied, and its path. A run counts when the file at that path, or the one that is used now, has its note. When a file that could have it is gone or cannot be read, nothing of a run without the marker shows, nothing is removed, and the log names the run at each start. If its SQLite file is gone for good, stop the server and delete its directory together with the files of the same names in the database: that can be a part of the window only.
+- The file `_owner` of a run names the SQLite file with its note: a random identity, which that file keeps when it is moved or copied, and its path. A run counts when the file at that path, or the one that is used now, has its note. When the file at that path is gone or another one, or either cannot be read, nothing of a run without the marker shows, nothing is removed, and the log names the run at each start. If its SQLite file is gone for good, stop the server and delete its directory together with the files of the same names in the database: that can be a part of the window only.
 - An older copy of the SQLite file that is put back does not know the later runs. The start removes what was published of a run that had not finished. Windows of runs that had finished come twice, because the watermark in the copy is older; restore data and SQLite file together.
 - When `_continuous_queries/{database}/` cannot be listed at a start, after five tries, queries of this database are refused until the next start, because half a run could show.
 - A long run that was cut off holds up the start: each hour of output is a file that is read, written and synced, and queries of stored tables get a 503 meanwhile.

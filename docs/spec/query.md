@@ -242,12 +242,12 @@ Disconnect (query.go:1243, query_disconnect.go:18) [R]: every 250 ms, a non-bloc
 
 ### 8.1 `pkg/query`: what is there and what differs
 
-**Stores on S3** (`Settings.object_stores`; the server does not use it yet). DuckDB reads them with its extension `httpfs`, which is not part of the library.
+**Stores on S3** (`Settings.object_stores`). DuckDB reads them with its extension `httpfs`, which is not part of the library.
 
 - The extension is loaded before the lockdown, and only when there is such a store. The server never downloads it. It takes `httpfs.duckdb_extension` beside its own executable, which `scripts/fetch-httpfs.sh` makes, else the one that is installed in DuckDB's folder, and never one in the working directory. When that file cannot be loaded, or there is none, the start fails with a message that names the version, the platform, the file and the script. A broken file beside the server is not replaced by an installed one. DuckDB takes only a file with a signature of its makers; one changed byte is refused **[run]**. Go downloads it over plain HTTP when it is missing, and also loads `aws`, for keys from the environment and roles **[diff]**.
 - The keys are a secret in memory with the scope `s3://bucket/prefix/`. The longest scope wins, and two stores with the same one are refused. With `lock_configuration` the keys can still be replaced (`set_secret`). An error about them never repeats what DuckDB says.
 - `httpfs` copies keys from `AWS_*`, and the endpoint, the KMS key and "requester pays" from `DUCKDB_S3_*`, into settings, and takes a proxy with its password from `HTTP_PROXY`. All of these are emptied before the first query **[run]**. The secret names its own region, endpoint, style and TLS.
-- curl inside `httpfs` reads `http_proxy`, `HTTPS_PROXY` and `ALL_PROXY` by itself, and no setting stops that **[run]**. The server writes without a proxy, so it must not start with a store on S3 while one of them is set. That check comes with the server.
+- curl inside `httpfs` reads `http_proxy`, `HTTPS_PROXY` and `ALL_PROXY` by itself, and no setting stops that **[run]**. The server writes without a proxy, so it does not start with a store on S3 while one of them is set for its scheme.
 - Only the scope can be read: other prefixes, also one that starts with the same letters, other buckets and `https://` are refused **[run]**. This check of DuckDB does not see through `..`, and what follows a `?` in a name is taken for settings, so each name in a listing is checked before its path goes into a query. One with `* ? [ ] { }` is a 503 that says so, never a gap in the answer: Go puts a pattern of the whole table into the query and reads such files **[diff]**. Names that no key can have, such as one with `..`, are not in a listing at all ([storage.md](storage.md)), as with local storage; a table with only such files is an error and not empty.
 - A listed file that is gone when DuckDB opens it (HTTP 404) starts the query again, as with local storage, and after three starts it is a 503 with `Retry-After`. Other failures of the store are a 503 without its address, bucket or keys.
 - `duckdb_secrets()` shows the key id but not the secret or token. SQL of clients may not call it, nor `which_secret`, `duckdb_settings` and `current_setting`.
@@ -261,7 +261,19 @@ Metrics (`pkg/query/outcome.blood`): each request counts once, when its answer i
 Differences from Go Arc: a SHOW whose storage fails is an error. A time limit that ends an answer does not count as a client that has gone. A client that goes counts once, under `arrow_json` while a JSON answer is sent, always under `arrow_ipc` on the Arrow route, and else under `sql_json`. A SHOW that the Arrow route refuses because it has no form for it is no error there either.
 The pool opens all its connections at the start, so `arc_db_connections_open` is always the maximum and the idle ones are more than in Go Arc, which opens them when they are needed. Connections outside the pool are not in it. A wait counts when it is over. The numbers are read at one moment, up to 250 ms before, and written one after the other, so a scrape in between can see two moments, as in Go Arc.
 
-Not yet: partition pruning, the transform cache, cold storage, profile, freshness, compression, slow-query log, governance's row cap, and the hooks of section 10.
+**Leaving out files by time** (`pkg/arc_sql/times.blood`, `pkg/query/times.blood`). A query lists the files of a table anyway, so nothing builds paths, looks for directories or keeps a list between queries: a file is left out when the hour or day that its directory stands for lies outside the times that the statement asks for.
+
+- The bounds come from DuckDB's own syntax tree of the text that runs, and DuckDB works out their values. They are `time` compared with `= > >= < <=` or BETWEEN to constants, casts, `now()`, intervals, `date_trunc`, `epoch_ms`, `make_timestamp` or `to_timestamp`, in the parts of a WHERE clause that all must be true.
+- They count for a table that alone stands in FROM, also inside a subquery, a WITH or one side of a UNION, where Go gives up **[diff]**. A table that is used more than once gets the times of all uses together. In a join nothing is left out yet, as in Go.
+- An end alone leaves nothing out, as in Go, where such a range begins in 1970 and has too many paths. A damaged file outside of it is then reported (golden `delete/time-in-the-path-off`).
+- A table without a schema anchor is read whole **[diff]**: its files alone say which columns there are. If one of them is left out, a name can stand for something else, and Go then gives another answer.
+- With `USING SAMPLE` or `TABLESAMPLE` nothing is left out: DuckDB takes the sample before it filters.
+- A text with an offset is another time for a column with a time zone than for one without, so both count. `now()` is asked before the statement runs, so as an end it does not count. As a start it can only be too early, except when months or years are taken from it: the same month before March 28 to 31 ends on February 28. Then the start is a day earlier. A server's clock that is set back between the two moments is not covered.
+- What is not understood reads more files, never fewer. A file in a directory of another form is always read. Rows are taken to be in the directory of their hour or day, as the server and compaction write them; Go relies on this too. `time` is taken to be a timestamp in microseconds, as both write it.
+- When no file is left, all are read, as in Go: they give the answer its columns.
+- `query.file_time_pruning` of Go is not here: it also leaves out files of the current hour by their names, and then rows with a time ahead of the server's clock can be missing until the hour is over **[diff]**. This difference is open: a query for the last five minutes reads every file of the hour. The way to close it is to leave out a file only by its own first and last time. `query.file_time_pruning`, its margin and `query.empty_range_anchor_scan` have no effect, and the start says so when one of them is set.
+
+Not yet: the transform cache, cold storage, profile, freshness, compression, slow-query log, governance's row cap, and the hooks of section 10.
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
 
@@ -349,7 +361,7 @@ There is no comparison with a running Go Arc, because it needs a license.
 | database.memory_limit / thread_count | "" / 0 (DuckDB decides). In the port queries get less than a limit that is set: a quarter, at most 512 MB, is for Parquet imports ([arc_import.md](arc_import.md), section 4) |
 | database.temp_directory / extensions | `./.tmp` / [] |
 | database.preserve_insertion_order | false |
-| database.external_file_cache | `auto` (off when storage is local only) |
+| database.external_file_cache | `auto` (on with a store on S3, off otherwise) |
 | database.allocator_background_threads | true |
 | query.timeout | 300 s (0 = none) |
 | query.cancel_on_client_disconnect | true |

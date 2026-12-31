@@ -61,6 +61,7 @@ pub fn merge(move batches: Vec<Batch>) -> Batch fails { TypeClash } {
         let .Some(f) = first else { break }
         let name = batches[f.0].columns[f.1].name.clone()
         let kind = batches[f.0].columns[f.1].kind()
+        let decimal = batches[f.0].columns[f.1].decimal()
         let ints: Vec<i64> = []
         let floats: Vec<f64> = []
         let strs: Vec<str> = []
@@ -80,7 +81,7 @@ pub fn merge(move batches: Vec<Batch>) -> Batch fails { TypeClash } {
             let rows = batches[i].rows()
             let c = at[i]
             let here = c < batches[i].columns.len() && batches[i].columns[c].name == name
-            if here && batches[i].columns[c].kind() != kind { fail TypeClash { column: move name } }
+            if here && (batches[i].columns[c].kind() != kind || batches[i].columns[c].decimal() != decimal) { fail TypeClash { column: move name } }
             if !here {
                 match kind {
                     .Int => for _k in 0..rows { ints.push(0) },
@@ -118,7 +119,10 @@ pub fn merge(move batches: Vec<Batch>) -> Batch fails { TypeClash } {
             .Bool => .Boolean(move bools),
             .Binary => .Binary(move blobs),
         }
-        columns.push(Column { name: move name, tag: tag, values: move values, valid: if nulls { .Some(move mask) } else { .None } })
+        columns.push(Column {
+            name: move name, tag: tag, values: move values, valid: if nulls { .Some(move mask) } else { .None },
+            stored_as: if decimal is .Some(s) { .Some(s.data_type()) } else { .None },
+        })
     }
     // Batches with and without the mark have different signatures.
     Batch { time: move time, columns: move columns, dedup_exact: exact }
@@ -131,14 +135,14 @@ priv struct HourRows {
 }
 
 /// Compares two rows by a sort key's column. A NULL compares as the type's zero value.
-priv fn cmp_rows(b: Batch, key: Option<u64>, x: u64, y: u64) -> Ordering {
+fn cmp_rows(b: Batch, key: Option<u64>, x: u64, y: u64) -> Ordering {
     let .Some(c) = key else { return b.time[x].cmp(b.time[y]) }
     match b.columns[c].values {
         .Int64(v) => v[x].cmp(v[y]),
         .Double(v) => cmp_floats(v[x], v[y]),
         .String(v) => std.bytes.cmp(v[x], v[y]),
         .Boolean(v) => if v[x] == v[y] { .Equal } else if v[y] { .Less } else { .Greater },
-        .Binary(v) => std.bytes.cmp(v[x], v[y]),
+        .Binary(v) => if b.columns[c].decimal().is_some() { cmp_decimals(v[x], v[y]) } else { std.bytes.cmp(v[x], v[y]) },
         _ => .Equal,
     }
 }
@@ -318,6 +322,7 @@ pub struct HourFiles {
     priv schema: Vec<parquet.Field>
     priv used: Vec<u64>
     priv tags: str
+    priv decimals: str
     /// The footer's `ARROW:schema`.
     priv types: str
     priv options: FileOptions
@@ -328,9 +333,11 @@ pub struct HourFiles {
 /// Footer bytes shared by the statistics of a row group's text columns.
 const STAT_BUDGET: u64 = 16_777_216
 
-pub fn split_hours(move b: Batch, sort_keys: Vec<str>, o: FileOptions) -> HourFiles {
+/// `decimals`: the measurement's columns of `ingest.decimal_columns`.
+pub fn split_hours(move b: Batch, sort_keys: Vec<str>, o: FileOptions, decimals: std.BTreeMap<str, DecimalSpec>) -> HourFiles {
     let hours = plan(b, resolve_keys(b, sort_keys))
     let tags = footer_tags(b)
+    let decimals = footer_decimals(b, decimals)
     let schema: Vec<parquet.Field> = [field("time", .Timestamp { unit: .Micros, utc: true }, o)]
     let types: Vec<SchemaColumn> = [SchemaColumn { name: "time", data_type: utc_micros() }]
     let used: Vec<u64> = []
@@ -351,14 +358,17 @@ pub fn split_hours(move b: Batch, sort_keys: Vec<str>, o: FileOptions) -> HourFi
             .Float => .Double,
             .Str => .String,
             .Bool => .Boolean,
-            .Binary => .Binary,
+            .Binary => if b.columns[i].decimal() is .Some(s) { .DecimalFixed { len: decimal_bytes(s.precision), precision: s.precision.to_u32(), scale: s.scale.to_u32() } } else { .Binary },
         }, o))
     }
     // The writer refuses a footer over its limit, so wide files get shorter statistics and fewer
     // row groups. The sizes are its own upper bounds for each part.
+    let keys: Vec<(str, str)> = []
+    if !tags.is_empty() { keys.push(("arc:tags", tags.clone())) }
+    if !decimals.is_empty() { keys.push(("arc:decimals", decimals.clone())) }
     let stat_bytes = std.num.min(4096, STAT_BUDGET / std.num.max(texts, 1))
-    let types = arrow_schema(types, if tags.is_empty() { "" } else { "arc:tags" }, tags)
-    let fixed = 4096 + schema.len() * 67 + names + tags.len() + types.len()
+    let types = arrow_schema(types, keys)
+    let fixed = 4096 + schema.len() * 67 + names + tags.len() + decimals.len() + types.len()
     let group = 64 + names + schema.len() * 192 + texts * stat_bytes * 2
     // Readers do without the exact types, but not without the rows.
     if fixed + group > parquet.MAX_FOOTER_BYTES {
@@ -372,6 +382,7 @@ pub fn split_hours(move b: Batch, sort_keys: Vec<str>, o: FileOptions) -> HourFi
         schema: move schema,
         used: move used,
         tags: move tags,
+        decimals: move decimals,
         types: move types,
         options: o,
         stat_bytes: stat_bytes,
@@ -409,6 +420,7 @@ pub fn HourFiles.next(mut f: HourFiles) -> Option<HourFile> fails { parquet.Writ
     if !f.types.is_empty() { w.push_metadata("ARROW:schema", .Some(f.types.clone()))? }
     if !f.tags.is_empty() { w.push_metadata("arc:tags", .Some(f.tags.clone()))? }
     if f.batch.dedup_exact { w.push_metadata("arc:dedup_exact", .Some("true"))? }
+    if !f.decimals.is_empty() { w.push_metadata("arc:decimals", .Some(f.decimals.clone()))? }
     let out: Vec<u8> = []
     let total = rows.len()
     let step = if o.row_group_rows == 0 { total } else { o.row_group_rows }
