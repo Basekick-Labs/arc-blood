@@ -22,7 +22,7 @@ A feature counts as working only when the conformance tests get the same answers
 | Local storage, then S3, Azure and GCS | In progress: local storage, and S3 for a single server ([spec](docs/spec/storage.md)) |
 | Write-ahead log | Works: writes, recovery, maintenance, free disk space, metrics |
 | Compaction | Works: hourly and daily files, both schedules, and the routes to start and follow a cycle; S3 works too |
-| Databases, delete, retention, continuous queries | In progress: databases, retention policies and continuous queries; an administrator can delete a database, delete rows, and run a retention policy or a continuous query. With a license, retention runs by its schedule; continuous queries do not run by themselves yet |
+| Databases, delete, retention, continuous queries | In progress: databases, retention policies and continuous queries; an administrator can delete a database, delete rows, and run a retention policy or a continuous query. With a license, retention runs by its schedule and continuous queries by their intervals |
 | Imports | In progress: CSV, line protocol, TLE and Parquet files |
 | MQTT | In progress: connections to brokers, subscriptions and their routes, and messages to rows ([spec](docs/spec/mqtt.md)); not in the server yet |
 | Backup | In progress: backups while the server goes on, to a local directory; restoring them needs Go Arc for now |
