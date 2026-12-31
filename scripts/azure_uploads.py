@@ -9,7 +9,6 @@ key must hold, and looks after each step, also when everything late has arrived.
 """
 import http.client, http.server, os, random, re, subprocess, sys, threading, time, urllib.parse
 import azure_probe as az
-from azure_steps import must
 
 ROUNDS, SEED = (sys.argv[2] if len(sys.argv) > 2 else "150"), (sys.argv[3] if len(sys.argv) > 3 else "1")
 chance, late, counts = random.Random(int(SEED)), [], {}
@@ -45,6 +44,7 @@ class Line(http.server.BaseHTTPRequestHandler):
         what = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query)).get("comp", "")
         kind = "commit" if self.command == "PUT" and what == "blocklist" else "block" if self.command == "PUT" and what == "block" else "delete of a version" if self.command == "DELETE" and self.headers.get("if-match") else ""
         dice = chance.random() if kind else 1
+        if os.environ.get("TRACE"): print(f"{time.time() % 1000:.3f} {self.command} {urllib.parse.urlsplit(self.path).path[-12:]} {kind or what} {dice:.2f}", flush=True)
         self.close_connection = True
         if dice < .15:
             later(f"late {kind}", *request)
@@ -69,26 +69,26 @@ class Line(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 
 
-def main():
-    if az.AT.scheme != "http": sys.exit("only for an emulator")
+def uploads():
     line = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Line)
     threading.Thread(target=line.serve_forever, daemon=True).start()
-    must(az.call("PUT", "", {"restype": "container"}), 201)
-    try:
-        env = {k: v for k, v in os.environ.items() if k.startswith("AZURE_STORAGE_")}
-        env["AZURE_STORAGE_ENDPOINT"] = f"http://127.0.0.1:{line.server_port}{az.AT.path}"
-        r = subprocess.run([os.path.abspath(sys.argv[1])], env={**env, "CONTAINER": az.BOX, "ROUNDS": ROUNDS, "SEED": SEED}, capture_output=True, text=True, timeout=400)
-        for t in late: t.join()
-        listed = az.call("GET", "", {"restype": "container", "comp": "list", "include": "metadata"})[2]
-    finally:
-        print(f"container deleted: {az.code(az.call('DELETE', '', {'restype': 'container'}))}")
-    print(r.stdout + r.stderr, end="")
+    env = {k: v for k, v in os.environ.items() if k.startswith("AZURE_STORAGE_")}
+    env["AZURE_STORAGE_ENDPOINT"] = f"http://127.0.0.1:{line.server_port}{az.AT.path}"
+    p = subprocess.Popen([os.path.abspath(sys.argv[1])], env={**env, "CONTAINER": az.BOX, "ROUNDS": ROUNDS, "SEED": SEED}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    stop = threading.Timer(400, p.kill)
+    stop.start()
+    lines = []
+    for text in p.stdout:
+        print(text, end="", flush=True)
+        lines.append(text.strip())
+    stop.cancel()
+    for t in late: t.join()
+    listed = az.call("GET", "", {"restype": "container", "comp": "list", "include": "metadata"})[2]
     for k in sorted(counts): print(f"{k}: {counts[k]}")
-    voids = len(re.findall(b"(?i)<arcvoid>", listed))
-    print(f"voids left: {voids}")
-    lines = r.stdout.splitlines()
-    return r.returncode != 0 or not lines or lines[-1] != "wrong: 0"
+    print(f"voids left: {len(re.findall(b'(?i)<arcvoid>', listed))}")
+    return p.wait() != 0 or not lines or lines[-1] != "wrong: 0"
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if az.AT.scheme != "http": sys.exit("only for an emulator")
+    sys.exit(az.own_container(uploads))
