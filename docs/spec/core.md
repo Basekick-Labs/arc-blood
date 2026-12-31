@@ -17,7 +17,7 @@ If a second file exists further down the search path, a warning names both (`con
 | integer variable: `0x10`, `010`, `1_000` | 16, 8 (octal), 1000 |
 | integer variable `-1` | -1 |
 | boolean variable: `T`, `1`, `true` | true (Go `ParseBool` list) |
-| boolean variable: `yes`, `TrUe`, `1.0` | **false** |
+| boolean variable: `yes`, `TrUe`, `1.0` | **false**; for `auth.enabled` the port stops instead |
 | list variable `a,b c` | split on whitespace, not commas: `a,b` and `c` |
 | file: `port = "9001"`, `read_timeout = 12.9`, `buffer_size = true` | 9001, 12, 1 |
 | file: `idle_timeout = "x"` | 0 |
@@ -31,7 +31,7 @@ Consequences worth a test: `ARC_SERVER_PORT=abc` starts on a random port, and `A
 Sizes (`ParseSize`): B, KB, MB, GB, base 1024, any case, fractions with a unit, no TB. `database.memory_limit` needs a unit and also takes TB (3770-3777). `server.max_payload_size` at or below 0 becomes 1 GB with a warning.
 
 Secrets: `ARC_EDGE_SYNC_SPOKE_SECRET` and `ARC_EDGE_SYNC_HUB_TOKEN` come only from the environment. `auth.platform_token` and those two are refused in the file (2530-2543).
-Tokens are trimmed with a warning, refused when only whitespace, and need at least 32 bytes (3433-3526). No message may contain a value of an `auth.*` key.
+`auth.validate` checks the other tokens: they are trimmed with a warning, refused when only whitespace, and need at least 32 bytes (3433-3526). No message may contain a value of an `auth.*` key.
 
 ## 2. Validation [R unless marked]
 
@@ -48,7 +48,7 @@ Paths that Go resolves from the working directory, such as `storage.local_path`,
 
 Compared with Go on about 680 settings, files and texts, these differ [O]: the port refuses sizes written with `_`, in hexadecimal, or as `nanMB`; decimal keys written in hexadecimal or with `_` read as 0; dates used as text are printed as written; TOML errors and a few size errors have other words; a secret in the file is refused before other errors; a variable that is not UTF-8 is refused instead of passed on.
 
-Features that Go turns on by default (`auth`, `backup`, `compaction`, `continuous_query`, `retention`) cannot be refused: the port warns that they do nothing yet.
+Features that Go turns on by default (`backup`, `compaction`, `continuous_query`, `retention`) cannot be refused: the port warns that they do nothing yet.
 
 `arc_config` checks `server.*`, `log.*`, the WAL numbers, `query.max_sql_length` and the three data directories (`storage.local_path`, `database.temp_directory`, `compaction.temp_directory`), which may not be `/` or lie in a system directory (`cmd/arc/main.go:700-735`). The checks of other sections still have to be ported.
 
@@ -58,7 +58,7 @@ Loading returns the config plus a list of warnings, logged after the logger exis
 
 `compact` subcommand → load and validate → logger → `Starting Arc...` → warnings → WAL space reserve (before anything writes) → pending database restores → licence → metrics → shutdown coordinator → DuckDB, storage, WAL writer, ingest buffer, WAL recovery, WAL maintenance → auth and other units → routes → ready flag → listen → `Arc is ready!`.
 
-In the port, `app/` adds the shared metadata database after validation, as agreed with auth: prepare the file, open it once, run each unit's migrations, fork each unit's background task, then listen. `retention.db_path` and `continuous_query.db_path` may name another file; then a second database is opened, one per distinct file.
+In the port, `app/` adds the shared metadata database after validation, as agreed with auth: prepare the file, open it once, run each unit's migrations, open the port, fork each unit's background task, then serve. `retention.db_path` and `continuous_query.db_path` may name another file; then a second database is opened, one per distinct file.
 
 ## 4. Logging (`logger/`)
 

@@ -211,7 +211,7 @@ priv fn State.look_up(s: State, token: str, key: str, generation: u64) -> Option
     let mono = std.sys.Clock.now()
     let out = sql.Db.run(.Auto, .Query, CANDIDATES, [sql.text(token_prefix(token))], 0) catch { e => {
         if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
-        std.Log.error("Failed to query tokens", [.Str("error", std.text.show(e))])
+        note(.Error, "Failed to query tokens", [.Str("error", std.text.show(e))])
         return .None
     } }
     let .Rows { rows } = out else { return .None }
@@ -219,32 +219,32 @@ priv fn State.look_up(s: State, token: str, key: str, generation: u64) -> Option
     for r in rows.items {
         match try candidate(r) {
             .Ok(c) => found.push(c),
-            .Err(_) => std.Log.error("Failed to scan token row"),
+            .Err(_) => note(.Error, "Failed to scan token row"),
         }
     }
     for c in found {
         if !verify_hash(token, c.stored) { continue }
         if c.info.expired(wall) {
-            std.Log.warn("Token has expired", [.Str("name", c.info.name)])
+            note(.Warn, "Token has expired", [.Str("name", c.info.name)])
             return .None
         }
         if c.in_teams {
             // Its access is what its teams grant, which nothing here enforces yet.
-            std.Log.error("Token refused: it is a member of an RBAC team, and RBAC is not supported yet", [.Str("name", c.info.name)])
+            note(.Error, "Token refused: it is a member of an RBAC team, and RBAC is not supported yet", [.Str("name", c.info.name)])
             return .None
         }
         s.record_use(c.info.id, wall)
         s.fill(key, c.info, generation, mono, wall)
         return .Some(c.info.clone())
     }
-    std.Log.debug("Authentication failed: invalid token")
+    note(.Debug, "Authentication failed: invalid token")
     .None
 }
 
 /// Queues the time a token was used. It never waits.
 priv fn State.record_use(s: State, id: i64, at: std.time.Timestamp) needs { std.Log } {
     if s.used.try_send(LastUsed { id, at }) is .Err(_) {
-        std.Log.debug("last_used_at update queue full, dropping update", [.Int("token_id", id)])
+        note(.Debug, "last_used_at update queue full, dropping update", [.Int("token_id", id)])
     }
 }
 
@@ -280,7 +280,7 @@ priv fn State.invalidate(s: State) needs { std.Log } {
         c.generation += 1
         n
     })
-    std.Log.info("Token cache invalidated", [.Uint("cleared", cleared)])
+    note(.Info, "Token cache invalidated", [.Uint("cleared", cleared)])
 }
 
 priv fn State.stats(s: State) -> CacheStats {
@@ -298,25 +298,33 @@ priv fn State.sweep(s: State) needs { std.sys.Clock, std.Log } {
         for key in old { let _ = c.entries.remove(key) }
         old.len()
     })
-    if expired > 0 { std.Log.debug("Cleaned up expired cache entries", [.Uint("expired_count", expired)]) }
+    if expired > 0 { note(.Debug, "Cleaned up expired cache entries", [.Uint("expired_count", expired)]) }
 }
 
-/// The time is stored with the offset of the server's time zone, as Go Arc does.
-priv fn State.write_use(s: State, u: LastUsed) needs { sql.Db, std.sys.Clock, std.Log } {
+/// The time is stored with the offset of the server's time zone, as Go Arc does. False when it
+/// could not be stored.
+priv fn State.write_use(s: State, u: LastUsed) -> bool needs { sql.Db, std.sys.Clock, std.Log } {
     let offset = std.sys.Clock.zone_offset(u.at) ?? 0
     let _ = sql.exec("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", [sql.text(Stamp.at(u.at, offset).sqlite()), sql.int(u.id)]) catch { e => {
         if std.tasks.scope_cancelled() {
             // [[State.close]] writes it.
             s.record_use(u.id, u.at)
-            return
+        } else {
+            note(.Error, "Failed to update last_used_at", [.Int("token_id", u.id), .Str("error", std.text.show(e))])
         }
-        std.Log.error("Failed to update last_used_at", [.Int("token_id", u.id), .Str("error", std.text.show(e))])
-        0i64
+        return false
     } }
+    true
 }
 
 priv fn write_queued(s: State) needs { sql.Db, std.sys.Clock, std.Log } {
-    while s.used.try_recv() is .Ok(u) { s.write_use(u) }
+    while s.used.try_recv() is .Ok(u) {
+        if s.write_use(u) { continue }
+        // Each write waits for a locked database, so that all of them could take many minutes.
+        let lost: u64 = 1
+        while s.used.try_recv() is .Ok(_) { lost += 1 }
+        note(.Warn, "Not all last_used_at times were stored before the stop", [.Uint("lost", lost)])
+    }
 }
 
 priv fn State.run(s: State, stop: std.tasks.CancelToken) needs { sql.Db, std.sys.Clock, std.Log, std.tasks.Tasks } {
@@ -332,7 +340,7 @@ priv fn State.run(s: State, stop: std.tasks.CancelToken) needs { sql.Db, std.sys
         }
         // Only a scope's own token ends this wait early. For a `CancelSource` it has to be short.
         let wait = if next - now < STOP_CHECK { next - now } else { STOP_CHECK }
-        if s.used.recv_timeout(wait) is .Ok(u) { s.write_use(u) }
+        if s.used.recv_timeout(wait) is .Ok(u) { let _ = s.write_use(u) }
     }
 }
 
@@ -345,4 +353,12 @@ pub layer Tokens.Database(config: TokensConfig): Tokens needs { sql.Db, std.sys.
     fn invalidate() { state.invalidate() }
     fn stats() -> CacheStats { state.stats() }
     fn run_background(stop: std.tasks.CancelToken) { state.run(stop) }
+}
+
+/// For `auth.enabled = false`: knows no token. The unit's routes are left out then.
+pub layer Tokens.Off: Tokens {
+    fn verify(_token: str) -> Option<TokenInfo> { .None }
+    fn invalidate() {}
+    fn stats() -> CacheStats { CacheStats { size: 0, hits: 0, misses: 0, evictions: 0, coalesced: 0 } }
+    fn run_background(_stop: std.tasks.CancelToken) {}
 }

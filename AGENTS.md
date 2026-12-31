@@ -13,9 +13,25 @@ A unit does not listen on sockets or read global state. It exports:
 - its routes: `routes(mut b: server.Routes)`, which calls `b.add(method, pattern, id, access)?` for each one and `fails { server.RouteError }`, with ids from its own range. The access class is a required argument (`server.Access`: `Public`, `Authenticated`, `Read`, `ReadAnywhere`, `WriteAnywhere`, `Admin`, `CheckedInHandler`). With the last one and both `Anywhere` classes, the handler checks the databases and measurements it touches;
 - a handler for those ids: `handle(mut req: server.Request) -> server.Response`. It runs on a worker, so it may block. Header values and path parameters are what the client sent, still encoded;
 - the `service` interfaces that other units call, with a `layer` for real use and, where useful, one for tests;
-- `run_background()`, if it needs one: one task at most, which returns promptly when the server stops.
+- `run_background(stop: std.tasks.CancelToken)`, if it needs one: one task at most, which returns promptly when `stop` is cancelled.
 
 `pkg/server` defines the exact handler interface; `server.call` runs a request through it in a test, without a socket. It also does, once for all units, what Go Arc's HTTP layer does: path matching (case, trailing slash, `%2F`), JSON bodies for 404 and 405, security headers, CORS, body limits, authentication hooks, streaming and shutdown. Blocking work, such as a DuckDB query, must never run on the thread that serves connections.
+
+### Adding a unit to the server
+
+A unit's PR adds a few lines to `app/units.blood` and its `Dep` to `app/package.blood`:
+
+1. `Enabled`: a flag, only if a setting turns the unit off. Turned off means that its routes do not exist, as in Go Arc.
+2. `unit_routes`: `unit.routes(mut b)?`.
+3. `unit_handle`: a line for its hundred of route ids, and its services in `needs`. Add the same services to `App` in `server.blood`.
+4. `with_units`: create its tables and turn a failure into `CannotStart` with a text for the operator, then put `provide { unit.Layer(...) } { ... }` around `App`. If the unit can be off, provide a layer that does nothing then, like `auth.Tokens.Off`, because `unit_handle` needs the service in both cases. The tests in `app/server_tests.blood` need a layer for it too.
+5. `serve_units`: fork its `run_background`, next to the one of auth and with `may_begin` around it. It gets a token that is cancelled after the last request has ended.
+6. `finish_units`: write what the unit still holds in memory, such as the ingest buffer.
+7. `pkg/arc_config/check.blood`: remove its keys from `NOT_PORTED` or `IDLE`.
+
+A route with the access `ReadAnywhere`, `WriteAnywhere` or `CheckedInHandler` asks `auth.Access.may(req.caller, "write", database, measurement)` for everything that it touches.
+
+The server stops in this order: requests, `finish_units`, background tasks, the units' layers (a `defer` in a layer can still use `arc.db`), auth's last writes, `arc.db`, DuckDB. A handler that ignores its cancel flag for longer than `server.shutdown_timeout` ends the process without these steps, so write what must survive before the answer is sent. Nothing else limits these steps, and a second signal does not end them, so each one has to end by itself within a few seconds, also when `arc.db` is locked: a write waits up to 5 s for that.
 
 | Unit | Contents | Route ids |
 |---|---|---|

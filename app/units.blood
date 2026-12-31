@@ -1,0 +1,96 @@
+namespace arc
+
+// Every unit is added here and nowhere else: its routes, its handler, its background task and its
+// services. AGENTS.md, "Adding a unit to the server", explains how.
+
+/// What the units need to know before they add their routes.
+@derive(Copy)
+pub struct Enabled {
+    /// `auth.enabled`.
+    pub auth: bool
+}
+
+/// Adds the routes of every unit that is turned on.
+fn unit_routes(mut b: server.Routes, on: Enabled) fails { server.RouteError } {
+    if on.auth { auth.routes(mut b)? }
+}
+
+/// Gives the request to the unit that owns the route's range of ids.
+fn unit_handle(mut req: server.Request) -> server.Response needs { auth.Tokens } {
+    match req.route_id / 100 {
+        2 => auth.handle(mut req)
+        _ => server.Response.error(500, "no handler for route ${req.route_id}")
+    }
+}
+
+/// Provides the services of every unit, then opens the port and serves. The first unit that uses
+/// `arc.db` adds `sql.Db` to `needs`; it is open here, and authentication is ready. A unit creates its tables and provides its layers here, around `App`.
+fn with_units(loaded: arc_config.Loaded, signals: std.sys.SignalWatcher, started_ns: u64, on: Enabled)
+    needs {
+        server.Gate, auth.Tokens, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+        std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
+    }
+    fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost }
+{
+    let core = loaded.core
+    provide { App(started_ns, on) } {
+        // Two routes that conflict are found before the port opens.
+        let _ = server.collect_routes()?
+        let listener = server.listen(core.host, core.port)?
+        std.Log.info("Arc is ready!", [.Uint("port", listener.port.to_u64()), .Str("protocol", "HTTP"), .Str("version", VERSION)])
+        serve_units(move listener, signals, server_options(core), on)?
+    }
+}
+
+/// Runs after the last request has ended and before any background task is cancelled: here a unit
+/// writes what it still holds in memory. The order is the ingest buffer, then the WAL. `budget_ms` is
+/// `server.shutdown_timeout` in milliseconds; use at most half of it, because the requests may have used the other half.
+fn finish_units(_budget_ms: u64) {}
+
+/// Waits until every background task is forked. When the system has no thread for a task, `fork`
+/// runs it here and now, where it would never end: then this gives up, and the start fails.
+fn may_begin(begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now().saturating_add(5_000_000_000)
+    while !begin.is_closed() {
+        if std.sys.Clock.now() >= deadline {
+            refused.store(true, .SeqCst)
+            return false
+        }
+        let _ = begin.recv_timeout(100_000_000)
+    }
+    true
+}
+
+/// Serves until a stop signal, with the background task of every unit that is turned on. When it
+/// returns, no handler and no background task runs any more.
+fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled)
+    needs {
+        server.Handler, server.Gate, auth.Tokens, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+        std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
+    }
+    fails { CannotStart, std.sys.IoError, server.RouteError }
+{
+    let begin: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer begin.release()
+    let refused = std.sync.Atomic.new<bool>(false)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // Before `serve`, because a task that is forked while others block may start late.
+        if on.auth { tasks.push_linear(fork { if may_begin(begin, refused) { scope { auth.run_background(std.tasks.scope_token()) } } }) }
+        defer {
+            std.tasks.scope_token().cancel()
+            Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok<()>(move t) }
+        }
+        begin.close()
+        if refused.load(.SeqCst) {
+            server.Listener.close(move listener)
+            fail CannotStart { text: "Cannot start the background tasks: the system refuses more threads" }
+        }
+        // Also when `serve` fails. A `defer` that comes later runs earlier.
+        defer {
+            std.Log.info("Requests have ended, stopping background tasks")
+            finish_units(if options.shutdown_ms == 0 { 30_000 } else { options.shutdown_ms })
+        }
+        server.serve(move listener, signals, options)?
+    }
+}
