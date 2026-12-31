@@ -15,7 +15,7 @@ TEMP_ROOT puts the temporary directory elsewhere, such as on another file system
 first five.
 A kill does not lose what the system holds in memory: recovery_tests.blood simulates a power loss.
 """
-import collections, fcntl, glob, json, os, random, select, shutil, signal, subprocess, sys, tempfile, time
+import collections, fcntl, glob, json, os, random, re, select, shutil, signal, subprocess, sys, tempfile, time
 
 BIN = os.path.abspath(sys.argv[1]); MODE = sys.argv[2]
 ROUNDS = int(sys.argv[3]) if len(sys.argv) > 3 else 0
@@ -71,7 +71,7 @@ class Case:
             assert not self.manifests() and len(self.parquet()) == 1, (self.manifests(), self.parquet())
             # `Storage` leaves these when it is killed: a small probe directory, and the start of a manifest.
             odd = [f for f in [os.path.join(d, n) for d, _, names in os.walk(self.root) for n in names]
-                   if not f.endswith('.parquet') and os.path.basename(f) not in LOCKS and '/.arc-namefold-' not in f
+                   if not f.endswith('.parquet') and os.path.basename(f) not in LOCKS and not re.fullmatch(r'\.compaction-jobs-\d+\.lock', os.path.basename(f)) and '/.arc-namefold-' not in f
                    and not ('/_compaction_state/' in f and os.path.basename(f).startswith('.arc-') and f.endswith('.tmp'))]
             assert not odd, odd
     def drop(self):
