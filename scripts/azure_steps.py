@@ -53,8 +53,13 @@ def steps():
     must(az.call("PUT", "void/real", {}, b"whole", az.WHOLE), 201)
     for name in ("v", "w"): must(az.call("PUT", f"void/{name}", {}, b"-", {**az.WHOLE, "x-ms-meta-arcvoid": "1"}), 201)
     # More than fit into one answer.
-    with concurrent.futures.ThreadPoolExecutor(16) as pool:
-        for r in pool.map(lambda i: az.call("PUT", f"many/{i:05}", {}, b"x", az.WHOLE), range(5003)): must(r, 201)
+    def fill(first):
+        c = az.connect()
+        try: return [az.call("PUT", f"many/{i:05}", {}, b"x", az.WHOLE, c) for i in range(first, 5003, 8)]
+        finally: c.close()
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for answers in pool.map(fill, range(8)):
+            for r in answers: must(r, 201)
     env = {k: v for k, v in os.environ.items() if k.startswith("AZURE_STORAGE_")}
     r = subprocess.run([os.path.abspath(sys.argv[1])], env={**env, "CONTAINER": az.BOX}, capture_output=True, text=True, timeout=120)
     got = [next((want for want, other in EMULATOR.items() if az.AT.scheme == "http" and line == other), line) for line in r.stdout.splitlines()]

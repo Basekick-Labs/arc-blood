@@ -231,6 +231,8 @@ Each needs a pinning test.
 
 GCS also refuses negative offsets.
 
+**One check for all of them**: `storage.broken_promises` in `pkg/storage/promises.blood` uses a store as the server does and returns what is wrong, in words. It covers whole objects or none, `settle`, reads that never mix two objects, listings, deletes, names and secrets in error texts. The local store and `S3Storage` pass it in memory, the local store also on disk, and `S3Storage` on SeaweedFS in CI (`scripts/store_promises.py`) **[run]**. A new store has to pass it too. It does not check `write_if` (the program for real stores asks `keeps_conditions`), `adopt`, a wrong size or listings of many pages, and it cannot see what a lost answer, a kill or another process does; the tests of each store do that.
+
 ## 6. Support by kind
 
 | | Local | S3, Azure, GCS |

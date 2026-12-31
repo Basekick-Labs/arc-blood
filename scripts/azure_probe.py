@@ -20,14 +20,18 @@ NEW, WHOLE = {"if-none-match": "*"}, {"x-ms-blob-type": "BlockBlob"}
 unexpected = 0
 
 
-def call(method, key="", query={}, body=b"", headers={}):
+def connect(): return (http.client.HTTPSConnection if AT.scheme == "https" else http.client.HTTPConnection)(AT.netloc, timeout=30)
+
+
+def call(method, key="", query={}, body=b"", headers={}, kept=None):
+    """Over a connection of its own, or over `kept`, which stays open."""
     path = AT.path.rstrip("/") + "/" + BOX + ("/" + urllib.parse.quote(key) if key else "")
     h = {**headers, "x-ms-date": email.utils.formatdate(usegmt=True), "x-ms-version": "2023-11-03"}
     places = ["", "", str(len(body)) if body else "", "", h.get("content-type", ""), "", "", h.get("if-match", ""), h.get("if-none-match", ""), "", ""]
     own = "".join(f"{k}:{h[k]}\n" for k in sorted((k for k in h if k.startswith("x-ms-")), key=lambda k: (k.replace("-", "").replace("_", "!"), k)))
     text = "\n".join([method, *places]) + "\n" + own + f"/{ACCOUNT}{path}" + "".join(f"\n{k}:{query[k]}" for k in sorted(query))
     h["authorization"] = f"SharedKey {ACCOUNT}:" + base64.b64encode(hmac.new(base64.b64decode(KEY), text.encode(), hashlib.sha256).digest()).decode()
-    c = (http.client.HTTPSConnection if AT.scheme == "https" else http.client.HTTPConnection)(AT.netloc, timeout=30)
+    c = kept or connect()
     try:
         c.request(method, path + ("?" + urllib.parse.urlencode(query) if query else ""), body, {**h, "content-length": str(len(body))})
         r = c.getresponse()
@@ -36,7 +40,7 @@ def call(method, key="", query={}, body=b"", headers={}):
         # As an answer, so that the other questions are still asked.
         return f"no answer ({type(e).__name__})", {}, b""
     finally:
-        c.close()
+        if not kept: c.close()
 
 
 def code(r): return f"{r[0]} {r[1].get('x-ms-error-code', '')}".strip()
