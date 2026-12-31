@@ -69,6 +69,11 @@ class Normalise(unittest.TestCase):
         for stamp in ("99999999_999999", now(19800, "%Y%m%d_%H%M%S")):
             self.assertEqual(c.mask_stamp(name % stamp, c.Clock()), name % stamp)
 
+    def test_days_ago(self):
+        for off, want in ((-86400 * 30, '{"a":"<days_ago>"}'), (-86400 * 30 + 7200, None), (0, None), (86400, None)):
+            text = '{"a":"%sZ"}' % now(off)
+            self.assertEqual(self.norm(text, a="days_ago"), want or text)
+
     def test_offset(self):
         rule = {"e": "now_s+86400"}
         self.assertIn("<now_s", self.norm(f'{{"e":"{now(86400)}Z"}}', **rule))
@@ -285,6 +290,14 @@ class Metrics(unittest.TestCase):
                     'arc_uptime_seconds 99999999.000000\n', 'arc_goroutines 0007\n', 'arc_a_seconds_sum 0.000000\n', 'garbage arcx not a metric at all\n'):
             with self.assertRaises(ValueError, msg=bad):
                 prom.prometheus(bad)
+
+    def test_durations(self):
+        for kind, good, bad in (("seconds", ["0", "0.0003"], ["4321.5", "-1", "1e-3"]), ("ms", ["0", "4"], ["4.25", "0.004", "60001"])):
+            for raw, want in [(r, True) for r in good] + [(r, False) for r in bad]:
+                self.assertEqual(c.KINDS[kind](float(raw), raw, 0, None), want, (kind, raw))
+        for kind, good, bad in (("sql_seconds", [0.0, 0.01], [61.0, -1.0, 1]), ("sql_ms", [0.0, 4.0], [0.004, 4, 60001.0])):
+            for v, want in [(v, True) for v in good] + [(v, False) for v in bad]:
+                self.assertEqual(c.KINDS[kind](v), want, (kind, v))
 
     def test_ready_polls(self):
         text = """arc_http_requests_total %d

@@ -62,6 +62,17 @@ def _clock(pattern):
     return ok
 
 
+def _days_ago(v, raw, _, clock):
+    """RFC 3339 in UTC, a whole number of days before now."""
+    if not isinstance(v, str) or not re.fullmatch(_RFC + "Z", v):
+        return False
+    with contextlib.suppress(ValueError):
+        t = datetime.datetime.fromisoformat(v[:19] + "+00:00").timestamp()
+        days = round((time.time() - t) / 86400)
+        return days > 0 and clock.near(t + days * 86400)
+    return False
+
+
 _NUM = re.compile(r"(0|[1-9]\d*)(\.\d*[1-9])?")    # Go's form for ordinary numbers
 
 
@@ -91,6 +102,10 @@ KINDS = {
     "sql_s": _clock(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d"),          # SQLite's CURRENT_TIMESTAMP
     "sql_frac": _clock(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d" + _FRAC + r"\+00:00"),
     "sql_local": _clock(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d" + _FRAC + re.escape(ZONE_OFFSET)),
+    "days_ago": _days_ago,
+    "sql_ms": lambda v, *_: isinstance(v, float) and v.is_integer() and 0 <= v <= 60000,
+    "sql_seconds": lambda v, *_: isinstance(v, float) and 0 <= v <= 60,
+    "seconds": _number(0, 60),
     "go_duration": _duration,
     "uptime": _number(1e-6, NOW_SLACK),
     "gc_time": lambda v, *a: v == "1970-01-01T00:00:00Z" or KINDS["now_s"](v, *a),        # the epoch: never
@@ -102,6 +117,7 @@ KINDS = {
     "ms": lambda v, raw, *_: raw.isdigit() and _number(0, 60000)(v, raw),
     "file_mb": lambda v, raw, _, clock: bool(_NUM.fullmatch(raw)) and float(raw) * 1048576 in clock.sizes,
     "token": _rx(r"[A-Za-z0-9_\-]{43}="),           # 32 random bytes, base64url
+    "cq_id": _rx(r"cq-exec-[0-9a-f]{8}"),
     "token_prefix": _rx(r"[0-9a-f]{16}"),
     "pbkdf2": _rx(r"\$pbkdf2-sha256\$600000\$[A-Za-z0-9+/]{22}\$[A-Za-z0-9+/]{43}"),
 }
@@ -112,12 +128,16 @@ ANY = {"now_any": ("now_s", "now_frac", "now_local"), "sql_any": ("sql_s", "sql_
 DEFAULT_RULES = {
     "time": "now_s", "timestamp": "now_s", "uptime": "go_duration",
     "uptime_sec": "uptime", "execution_time_ms": "ms", "duration_ms": "ms",
-    "last_write_ok_at": "now_any", "created_at": "now_any",
+    "last_write_ok_at": "now_any", "created_at": "now_any", "updated_at": "now_any",
+    "last_execution_time": "now_any", "execution_time": "now_any", "execution_duration_ms": "ms",
+    "execution_id": "cq_id", "executed_at": "now_s", "execution_time_seconds": "seconds", "execution_duration_seconds": "seconds",
     "token": "token", "new_token": "token",
 }
 TRAILER_RULES = {"arc-execution-time-ms": "ms"}
 # Columns of arc.db, by name.
-SQL_RULES = {"created_at": "sql_any", "last_used_at": "sql_any", "expires_at": "sql_any",
+SQL_RULES = {"created_at": "sql_any", "updated_at": "sql_any", "execution_time": "sql_any",
+             "execution_duration_ms": "sql_ms", "execution_duration_seconds": "sql_seconds",
+             "execution_id": "cq_id", "cutoff_date": "days_ago", "last_used_at": "sql_any", "expires_at": "sql_any",
              "token_hash": "pbkdf2", "token_prefix": "token_prefix"}
 # date is a clock; the rest describe framing, which the client checks instead.
 IGNORED_HEADERS = {"date", "content-length", "transfer-encoding", "connection", "keep-alive"}
@@ -477,6 +497,8 @@ def database(path, tables):
             cols = db.execute(f"PRAGMA table_info({t})").fetchall()
             names = [c[1] for c in cols]
             rows = [json.dumps(dict(zip(names, r)), ensure_ascii=False) for r in db.execute(f"SELECT * FROM {t} ORDER BY 1")]
+            if "execution_id" in names and len({json.loads(r)["execution_id"] for r in rows}) < len(rows):
+                raise ValueError(f"{t}: an execution_id occurs twice")
             out[t] = {
                 "columns": [list(c[1:]) for c in cols],
                 "indexes": sorted([i[2], [x[2] for x in db.execute(f"PRAGMA index_info({i[1]})")]]
@@ -713,7 +735,7 @@ def run_case(case, binary, rig, cli, strict, keep_data=None):
         if case.get("db"):
             try:
                 result["db"] = database(Path(rig) / "data/arc.db", case["db"])
-            except sqlite3.Error as e:
+            except (sqlite3.Error, ValueError) as e:
                 result["problems"].append(f"arc.db: {e}")
         if keep_data:
             copy_data(Path(rig) / "data", keep_data, case.get("db"))
