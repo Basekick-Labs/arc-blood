@@ -106,13 +106,14 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 
 ## 4. Buffer (W)
 
-- Key `db/measurement`. A buffer holds batches with one signature: the sorted `name:type` list of stored columns. Go spreads the keys over `ingest.shard_count` locks (W:1679); the port has one lock, held only to move batches, and accepts the key without effect.
+- Key `db/measurement`. A name that is not one component of a path is refused with 400. A buffer holds batches with one signature: the sorted `name:type` list of stored columns. Go spreads the keys over `ingest.shard_count` locks (W:1679); the port has one lock and accepts the key without effect. No storage call runs under it, and neither a write nor a deadline looks at the buffers of other measurements.
 - **Tasks**: rows leave a buffer as a task with an id, which is pending from that moment until its rows are stored or lost. Everything that waits for a flush waits for ids.
-- **Size**: when rows >= `max_buffer_size` after an append, the whole buffer goes to the flush queue, so files can hold more. When the queue is full the rows stay buffered, and the first free worker takes the oldest such buffer; nothing is dropped (W:3095).
-- **Age**: `max_buffer_age_ms` after the buffer's first row (W:5415). Workers of their own do this, so a backfill does not delay other measurements. One measurement has at most one aged flush at a time.
-- **Schema change**: a batch with other columns sends the old buffer to the queue. Writes with alternating columns make many small files.
-- **Admin flush**: all buffers, or those of one database or measurement, and every flush of them that already runs or waits. It answers when all have ended, and fails when one of them failed.
-- **Shutdown**, `close(budget)`: refuses writes, queues everything, waits for the workers. The budget is half of `server.shutdown_timeout` (`cmd/arc/main.go`, `SetCloseBudget`). When it ends, a running flush stops after its current file, and what has not started is lost. It says whether everything since the start was stored: only then may the WAL be purged.
+- **Workers**: `flush_workers`, at least 2 and at most a sixth of the task pool (42 on up to 16 CPUs), because each takes a task for good and a second one for the timeout of a file. A quarter of them, at least one, is kept for aged rows while the queue is long, so a backfill does not delay other measurements, and as many for the queue while aged rows are slow.
+- **Size**: when rows >= `max_buffer_size` after an append, the whole buffer goes to the flush queue, so files can hold more. When the queue is full the rows stay buffered, and full buffers take its free places in the order they were made; nothing is dropped (W:3095).
+- **Age**: `max_buffer_age_ms` after the buffer's first row (W:5415), at most a day. One measurement has at most one aged flush at a time.
+- **Schema change**: a batch with other columns sends the old buffer to the queue, once per measurement beyond its limit. Only when that one still waits does the next change wait for it. Writes with alternating columns make many small files.
+- **Admin flush**: all buffers, or those of one database or measurement, and every flush of them that already runs or waits. It answers when all have ended, and fails when one of them failed or was given up at shutdown.
+- **Shutdown**, `close(budget)`: refuses writes, queues everything, waits for the workers, or stores the rows itself when none runs. The budget is half of `server.shutdown_timeout` (`cmd/arc/main.go`, `SetCloseBudget`). When it ends, a running flush stops after its current file, and what has not started is lost. It says whether everything since the start was stored: only then may the WAL be purged. When the server ends without calling it, because a handler ignored its cancel for the whole shutdown time, buffered rows are lost unless the WAL has them.
 - **Failure**: each file has `flush_timeout_seconds`. An hour that fails does not stop the later ones; three failures in a row do. A failed flush is reported and counted, and its rows leave memory: only the WAL still has them. Do not describe this as a retry.
 
 ## 5. Flush and Parquet
@@ -135,7 +136,7 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 | `max_buffer_size` | 50000 rows | 2 |
 | `max_buffer_age_ms` | 5000 | 2 |
 | `shard_count` | 32; no effect | 2 |
-| `flush_workers` | 2 x CPUs, 8 to 64 | 2 |
+| `flush_workers` | 2 x CPUs, 8 to 64; see section 4 | 2 |
 | `flush_queue_size` | 4 x workers, at least 100 | 2 |
 | `flush_timeout_seconds` | 30 per file; <= 0 is 30 | 2 |
 | `compression` | `snappy` (`gzip`, `zstd`) | 4 |
@@ -164,8 +165,10 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 | Column order is `time`, then byte order of names | Go's order comes from map iteration and varies between runs **[run]**. Readers match by name. |
 | Data page v1, not v2 | The Blood writer has only v1. DuckDB 1.5.6, arrow-go and a running Go Arc read the files; `union_by_name` with Go files works. **[run]** Go Arc's hourly and daily compaction of 12 writes, 9 stored by Blood and 3 by Go, gave the same rows as when Go stored all 12, repeated rows removed. **[run]** |
 | No `ARROW:schema` footer key; `created_by` differs | Same types are read without it. **[run]** |
-| A schema change does not wait for the store: the old buffer is queued, and the write waits only while the queue is full, 503 after `flush_timeout_seconds` | Go flushes inside the request and answers 503 after 8 tries. |
+| A schema change does not wait for the store: the old buffer is queued, and a write waits only while the rows of the change before it are still in a full queue, 503 after `flush_timeout_seconds` | Go flushes inside the request and answers 503 after 8 tries. |
 | The admin flush also waits for flushes that were queued or running | Go waits only for the buffers it takes itself, so rows written before the call can still be missing after it. |
+| A flush goes on after an hour that failed, up to three in a row | Go stops at the first; the later hours are lost with it. |
+| `flush_workers` and `max_buffer_age_ms` have upper limits (section 4) | Go has none. Here waiting workers take threads from the HTTP server. |
 | Writes are refused from the start of the shutdown step | Go takes them until its buffer closes. |
 | Equal rows keep arrival order | Go does the same except in a time-only sort of fewer than 4096 rows, whose order is unspecified. |
 | A point is dropped when it has a value over 32 MiB, or would give its measurement more than 65,534 columns or 16 MiB of column names in one write | One Parquet page holds 64 MiB and one footer 128 MiB. Go writes these. Here one such value would fail the flush of the whole buffer, with other clients' rows. The partial-write answer names the reason. Every format that builds a `Batch` must apply `MAX_VALUE_BYTES`, `MAX_COLUMNS` and `MAX_NAME_BYTES`. |
