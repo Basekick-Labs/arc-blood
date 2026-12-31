@@ -1,0 +1,158 @@
+namespace auth
+
+/// Why a change to a token was refused.
+@derive(Eq, Show)
+pub enum ManageError {
+    NotFound,
+    /// Another token has this name.
+    NameTaken(str),
+    /// Revoking is final, so a new value could never be used.
+    Revoked,
+    Failed(str),
+}
+
+/// What a token looks like after a change. `.None` leaves a part as it is.
+pub struct TokenChange {
+    pub name: Option<str> = .None,
+    pub description: Option<str> = .None,
+    /// Empty takes every permission away.
+    pub permissions: Option<Vec<str>> = .None,
+    pub expires_at: Option<std.time.Timestamp> = .None,
+}
+
+priv fn failed(e: sql.Error) -> ManageError { .Failed(std.text.show(e)) }
+
+/// Every token, revoked ones too. One row that cannot be read fails the whole list, as in Go.
+pub fn list_tokens() -> Vec<TokenInfo> needs { sql.Db } fails { sql.Error } { read_tokens(TOKEN_ROWS, [])? }
+
+pub fn get_token(id: i64) -> Option<TokenInfo> needs { sql.Db } fails { sql.Error } {
+    for t in read_tokens("$TOKEN_ROWS WHERE id = ?", [sql.int(id)])? { return .Some(t.clone()) }
+    .None
+}
+
+priv fn read_tokens(query: str, args: [sql.Val]) -> Vec<TokenInfo> needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.Auto, .Query, query, args, 0)? else { fail sql.Error.Decode }
+    let out: Vec<TokenInfo> = []
+    for r in rows.items { out.push(candidate(r)?.info.clone()) }
+    out
+}
+
+priv fn stored_time(at: std.time.Timestamp) -> sql.Val { sql.text(Stamp.at(at, 0).sqlite()) }
+
+priv fn joined(parts: [str], between: str) -> str {
+    let out = ""
+    for i in 0..parts.len() { out = if i == 0 { parts[i].clone() } else { "$out$between${parts[i]}" } }
+    out
+}
+
+/// A new value and what is stored for it: value, hash and prefix.
+priv fn new_value(iterations: u32) -> (str, str, str) needs { std.sys.Random } fails { ManageError } {
+    let value = generate_token() catch { std.os.Errno { code } => fail ManageError.Failed("failed to generate token: errno $code") }
+    let hash = try { hash_token(value, iterations)? } catch {
+        std.os.Errno { code } => fail ManageError.Failed("failed to hash token: errno $code")
+        e => fail ManageError.Failed("failed to hash token: ${std.text.show(e)}")
+    }
+    let prefix = token_prefix(value)
+    (value, hash, prefix)
+}
+
+/// Creates a token and returns its value, which is stored nowhere. Pass [[ITERATIONS]], except in
+/// tests. Tokens that are cached stay so: none of them changed.
+pub fn create_token(name: str, description: str, permissions: [str], expires_at: Option<std.time.Timestamp>, iterations: u32) -> str
+    needs { sql.Db, std.sys.Random, std.Log } fails { ManageError }
+{
+    let (value, hash, prefix) = new_value(iterations)?
+    let stored = joined(permissions, ",")
+    let expiry = match expires_at { .Some(at) => stored_time(at), .None => sql.null() }
+    let added = sql.exec(
+        "INSERT INTO api_tokens (name, token_hash, token_prefix, description, permissions, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT DO NOTHING",
+        [sql.text(name), sql.text(hash), sql.text(prefix), sql.text(description), sql.text(stored), expiry],
+    ) catch { e => fail ManageError.Failed("failed to create token: ${std.text.show(e)}") }
+    if added == 0 { fail ManageError.NameTaken(name.clone()) }
+    note(.Info, "Created API token", [.Str("name", name), .Str("permissions", stored)])
+    value
+}
+
+priv fn exists(id: i64) -> bool needs { sql.Db } fails { ManageError } {
+    let n = sql.scalar<i64>("SELECT count(*) FROM api_tokens WHERE id = ?", [sql.int(id)]) catch { e => fail failed(e) }
+    n > 0
+}
+
+/// Changes a token, revoked or not. A change of nothing succeeds when the token exists.
+pub fn update_token(id: i64, change: TokenChange) needs { sql.Db, Tokens } fails { ManageError } {
+    let sets: Vec<str> = []
+    let args: Vec<sql.Val> = []
+    if change.name is .Some(v) {
+        sets.push("name = ?")
+        args.push(sql.text(v))
+    }
+    if change.description is .Some(v) {
+        sets.push("description = ?")
+        args.push(sql.text(v))
+    }
+    if change.permissions is .Some(v) {
+        sets.push("permissions = ?")
+        args.push(sql.text(joined(v, ",")))
+    }
+    if change.expires_at is .Some(v) {
+        sets.push("expires_at = ?")
+        args.push(stored_time(v))
+    }
+    if sets.is_empty() {
+        // Go reads the row here, so one that it cannot read is an error.
+        let found = get_token(id) catch { e => fail failed(e) }
+        if found is .None { fail ManageError.NotFound }
+        return
+    }
+    let query = "UPDATE api_tokens SET ${joined(sets, ", ")} WHERE id = ?"
+    args.push(sql.int(id))
+    if change.name is .Some(v) {
+        query = "$query AND NOT EXISTS (SELECT 1 FROM api_tokens WHERE name = ? AND id <> ?)"
+        args.push(sql.text(v))
+        args.push(sql.int(id))
+    }
+    let changed = write(query, args)?
+    if changed == 0 {
+        if change.name is .Some(v) { if exists(id)? { fail ManageError.NameTaken(v.clone()) } }
+        fail ManageError.NotFound
+    }
+}
+
+/// Runs a statement and returns how many rows it changed. The cache is cleared after it, whatever
+/// the result: a write that reports an error may be stored all the same.
+priv fn write(query: str, args: [sql.Val]) -> i64 needs { sql.Db, Tokens } fails { ManageError } {
+    defer Tokens.invalidate()
+    sql.exec(query, args) catch { e => fail failed(e) }
+}
+
+/// Runs a statement whose only argument is the token's id.
+priv fn write_one(query: str, id: i64) needs { sql.Db, Tokens } fails { ManageError } {
+    if write(query, [sql.int(id)])? == 0 { fail ManageError.NotFound }
+}
+
+/// Removes a token and its team memberships.
+pub fn delete_token(id: i64) needs { sql.Db, Tokens, std.Log } fails { ManageError } {
+    write_one("DELETE FROM api_tokens WHERE id = ?", id)?
+    note(.Info, "Deleted API token", [.Int("token_id", id)])
+}
+
+/// Disables a token for good. A second time succeeds too.
+pub fn revoke_token(id: i64) needs { sql.Db, Tokens, std.Log } fails { ManageError } {
+    write_one("UPDATE api_tokens SET enabled = 0 WHERE id = ?", id)?
+    note(.Info, "Revoked API token", [.Int("token_id", id)])
+}
+
+/// Gives a token a new value and returns it. The old one stops working at once.
+pub fn rotate_token(id: i64, iterations: u32) -> str needs { sql.Db, Tokens, std.sys.Random, std.Log } fails { ManageError } {
+    let before = get_token(id) catch { e => fail ManageError.Failed("failed to look up token: ${std.text.show(e)}") }
+    let .Some(t) = before else { fail ManageError.NotFound }
+    if !t.enabled { fail ManageError.Revoked }
+    let (value, hash, prefix) = new_value(iterations)?
+    // It may have been revoked or deleted while the hash was computed.
+    let changed = write("UPDATE api_tokens SET token_hash = ?, token_prefix = ? WHERE id = ? AND enabled = 1", [sql.text(hash), sql.text(prefix), sql.int(id)])?
+    if changed == 0 { fail if exists(id)? { ManageError.Revoked } else { ManageError.NotFound } }
+    note(.Info, "Rotated API token", [.Int("token_id", id)])
+    value
+}

@@ -1,0 +1,322 @@
+namespace auth
+
+priv const JSON: str = "Content-Type: application/json\r\n"
+
+/// The routes of this unit, on the real tables.
+priv layer Api: server.Handler needs { Tokens, sql.Db, std.sys.Clock, std.sys.Random, std.Log } {
+    fn routes(mut b: server.Routes) fails { server.RouteError } { routes(mut b)? }
+    fn handle(mut req: server.Request) -> server.Response { handle(mut req) }
+    fn handle_inline(mut _req: server.Request) -> server.Response { server.Response.empty(200) }
+}
+
+/// Status and body, sent by the admin token `boss`.
+priv fn send(line: str, headers: str, body: str) -> str needs { server.Gate, server.Handler } {
+    let .Ok(all) = try server.collect_routes() else { return "routes" }
+    let (method, path) = (line.split(" ")[0].clone(), line.split(" ")[1].clone())
+    let .Some(req) = server.Request.parse("$method /api/v1/auth$path HTTP/1.1\r\nHost: a\r\nx-api-key: boss\r\n$headers\r\n", body) else { return "head" }
+    let answer = server.call(all, mut req)
+    req.release()
+    "${answer.status} ${std.text.from_utf8_lossy(answer.body.view_of())}"
+}
+
+priv fn boss() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Pbkdf2Error } {
+    let _ = sql.exec("INSERT INTO api_tokens (name, token_hash, token_prefix, permissions, created_at) VALUES ('admin', ?, ?, 'admin', '2026-12-31 05:05:52')", [sql.text(hash_token("boss", 1000)?), sql.text(token_prefix("boss"))])?
+}
+
+/// The text after `key":"` in a JSON answer.
+priv fn text_after(answer: str, key: str) -> str {
+    let parts = answer.split("\"$key\":\"")
+    if parts.len() < 2 { "" } else { parts[1].split("\"")[0].clone() }
+}
+
+test "a token's life through the API" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        boss()?
+        provide { Tokens.Database(TokensConfig {}) } { provide { Gate(false), Api } {
+            let made = send("POST /tokens", JSON, r#"{"name":"r","description":"<d>","permissions":["read"]}"#)
+            assert made.starts_with("201 {\"message\":\"Token created successfully. Store this token securely - it cannot be retrieved again.\",\"success\":true,\"token\":\"")
+            let first = text_after(made, "token")
+            assert Tokens.verify(first) is .Some(t) && t.id == 2 && t.permissions == ["read"]
+            // A changed token is not served from the cache.
+            assert send("PATCH /tokens/2", JSON, r#"{"permissions":["write"],"name":"w"}"#) == r#"200 {"message":"Token updated successfully","success":true}"#
+            assert Tokens.verify(first) is .Some(t) && t.permissions == ["write"] && t.name == "w" && t.description == "<d>"
+            let rotated = send("POST /tokens/2/rotate", "", "")
+            let second = text_after(rotated, "new_token")
+            assert rotated == "200 {\"message\":\"Token rotated successfully. Store this new token securely - it cannot be retrieved again.\",\"new_token\":\"$second\",\"success\":true}"
+            assert Tokens.verify(first) is .None
+            assert Tokens.verify(second) is .Some(_)
+            for _ in 0..2 { assert send("POST /tokens/2/revoke", "", "") == r#"200 {"message":"Token revoked successfully","success":true}"# }
+            assert Tokens.verify(second) is .None
+            assert send("POST /tokens/2/rotate", "", "").starts_with("409 {\"error\":\"Token is revoked and cannot be rotated.")
+            assert send("GET /tokens/2", "", "").contains(r#""name":"w","description":"\u003cd\u003e","permissions":["write"],"#)
+            assert send("GET /tokens/2", "", "").contains(r#""enabled":false,"expires_at":null}}"#)
+            assert send("DELETE /tokens/2", "", "") == r#"200 {"message":"Token deleted successfully","success":true}"#
+            assert send("DELETE /tokens/2", "", "") == r#"404 {"error":"Token not found","success":false}"#
+        } }
+    }
+}
+
+test "a deleted token that is cached stops working" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        boss()?
+        provide { Tokens.Database(TokensConfig {}) } {
+            assert Tokens.verify("boss") is .Some(_)
+            delete_token(1)?
+            assert Tokens.verify("boss") is .None
+        }
+    }
+}
+
+// Observed on Go Arc.
+test "refusals of the token routes" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        boss()?
+        provide { Tokens.Database(TokensConfig {}) } { provide { Gate(false), Api } {
+            let cases: Vec<(str, str, str)> = [
+                ("POST /tokens", "{}", "400 Token name is required"),
+                ("POST /tokens", "", "400 Invalid request body: unexpected end of JSON input"),
+                ("POST /tokens", r#"{"name":5}"#, "400 Invalid request body: json: cannot unmarshal number into Go struct field CreateTokenRequest.name of type string"),
+                ("PATCH /tokens/1", r#"{"name":5}"#, "400 Invalid request body: json: cannot unmarshal number into Go struct field UpdateTokenRequest.name of type string"),
+                ("POST /tokens", r#"{"name":"x","permissions":["read",""]}"#, "400 Invalid permission: . Valid permissions are: read, write, delete, admin"),
+                ("POST /tokens", r#"{"name":"admin"}"#, "409 token with name 'admin' already exists"),
+                ("POST /tokens", r#"{"name":"x","expires_in":"0d"}"#, "400 expires_in must be positive"),
+                ("PATCH /tokens/1", r#"{"name":""}"#, "400 Token name cannot be empty"),
+                ("PATCH /tokens/1", r#"{"expires_in":""}"#, "400 Invalid expires_in format. Use duration like '24h' or '7d'"),
+                ("PATCH /tokens/1", r#"{"permissions":["root"]}"#, "400 Invalid permission: root. Valid permissions are: read, write, delete, admin"),
+                // The id is checked before the body, and the body before the token.
+                ("PATCH /tokens/x", "{bad", "400 Invalid token ID"),
+                ("PATCH /tokens/99", r#"{"name":""}"#, "400 Token name cannot be empty"),
+                ("PATCH /tokens/99", "{}", "404 Token not found"),
+                ("PATCH /tokens/99", r#"{"name":"admin"}"#, "404 Token not found"),
+                ("PATCH /tokens/99", r#"{"description":"d"}"#, "404 Token not found"),
+                ("GET /tokens/%31", "", "400 Invalid token ID"),
+                ("GET /tokens/-1", "", "404 Token not found"),
+                ("DELETE /tokens/9223372036854775808", "", "400 Invalid token ID"),
+                ("POST /tokens/99/rotate", "", "404 Token not found"),
+                ("POST /tokens/99/revoke", "", "404 Token not found"),
+            ]
+            for (line, body, want) in cases {
+                let status = want[0..3]
+                let got = send(line, JSON, body)
+                assert got == "$status {\"error\":\"${want[4..want.len()]}\",\"success\":false}"
+            }
+            // A form body, and one without a type.
+            assert send("POST /tokens", "Content-Type: application/x-www-form-urlencoded\r\n", "Name=f&Permissions=read&ExpiresIn=2h").starts_with("201 ")
+            assert send("POST /tokens", "", r#"{"name":"x"}"#) == r#"400 {"error":"Invalid request body: Unprocessable Entity","success":false}"#
+            // The refused duplicate used up id 2, as in Go Arc.
+            assert send("GET /tokens/3", "", "").contains(r#""name":"f""#)
+        } }
+    }
+}
+
+test "a missing list of permissions has defaults, and an empty one has none" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        boss()?
+        provide { Tokens.Database(TokensConfig {}) } { provide { Gate(false), Api } {
+            for body in [r#"{"name":"a"}"#, r#"{"name":"b","permissions":[]}"#, r#"{"name":"c","permissions":null}"#, r#"{"name":"d","permissions":["read","read"]}"#] {
+                assert send("POST /tokens", JSON, body).starts_with("201 ")
+            }
+            let stored = sql.scalar<str>("SELECT group_concat(permissions, '|') FROM (SELECT permissions FROM api_tokens WHERE id > 1 ORDER BY id)", [])?
+            assert stored == "read,write||read,write|read,read"
+            assert send("PATCH /tokens/2", JSON, r#"{"permissions":[]}"#).starts_with("200 ")
+            assert sql.scalar<str>("SELECT permissions FROM api_tokens WHERE id = 2", [])? == ""
+            let list = send("GET /tokens", "", "")
+            assert list.starts_with(r#"200 {"count":5,"success":true,"tokens":[{"id":1,"name":"admin","permissions":["admin"],"created_at":"2026-12-31T05:05:52Z","#)
+            assert list.contains(r#"{"id":3,"name":"b","permissions":[],"#)
+        } }
+    }
+}
+
+test "only an admin reaches the routes that manage tokens" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = sql.exec("INSERT INTO api_tokens (name, token_hash, token_prefix, permissions) VALUES ('most', ?, ?, 'read,write,delete')", [sql.text(hash_token("boss", 1000)?), sql.text(token_prefix("boss"))])?
+        provide { Tokens.Database(TokensConfig {}) } { provide { Gate(false), Api } {
+            for line in ["GET /tokens", "POST /tokens", "GET /tokens/1", "PATCH /tokens/1", "DELETE /tokens/1", "POST /tokens/1/rotate", "POST /tokens/1/revoke", "GET /cache/stats", "POST /cache/invalidate"] {
+                assert send(line, JSON, r#"{"name":"x"}"#) == r#"403 {"error":"Permission denied: admin required","success":false}"#
+            }
+        } }
+    }
+}
+
+// Observed on Go Arc.
+test "the forms of expires_in" {
+    let hour: i64 = 3_600_000_000_000
+    for (text, ns) in [("24h", 24 * hour), ("1.5h", hour + hour / 2), (".5h", hour / 2), ("7d", 168 * hour), ("+7d", 168 * hour), ("007d", 168 * hour), ("876000h", 876_000 * hour), ("36500d", 876_000 * hour)] {
+        assert parse_expires_in(text)? == ns
+    }
+    let bad: Vec<(str, str)> = [("0", NOT_POSITIVE), ("-5h", NOT_POSITIVE), ("0d", NOT_POSITIVE), ("-177004d", NOT_POSITIVE), ("36501d", TOO_LONG), ("876000h1ns", TOO_LONG), ("9223372036854775807d", TOO_LONG), ("99999999999999999999d", BAD_EXPIRY), ("5", BAD_EXPIRY), ("d", BAD_EXPIRY), ("+d", BAD_EXPIRY), (" 7d", BAD_EXPIRY), ("7D", BAD_EXPIRY), ("1_0d", BAD_EXPIRY), ("", BAD_EXPIRY)]
+    for (text, want) in bad {
+        let got = try { let _ = parse_expires_in(text)?; "" } catch { Refused { text, .. } => text }
+        assert got == want
+    }
+}
+
+test "ids are read like Go's ParseInt" {
+    assert parse_id("+01") == .Some(1)
+    assert parse_id("-9223372036854775808") == .Some(std.i64.MIN)
+    assert parse_id("9223372036854775807") == .Some(std.i64.MAX)
+    for bad in ["", "+", "-", "9223372036854775808", "-9223372036854775809", "1x", " 1", "1_0", "0x1", "99999999999999999999999"] { assert parse_id(bad) is .None }
+}
+
+test "the numbers of the cache" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        boss()?
+        provide { Tokens.Database(TokensConfig { cache_ttl_seconds: 77, max_cache_size: 3 }) } { provide { Gate(false), Api } {
+            assert send("GET /cache/stats", "", "") == r#"200 {"stats":{"cache_coalesced":0,"cache_evictions":0,"cache_hits":0,"cache_misses":1,"cache_size":1,"cache_ttl_seconds":77,"hit_rate_percent":0,"max_cache_size":3,"total_requests":1,"utilization_percent":33.33333333333333},"success":true}"#
+            assert send("POST /cache/invalidate", "", "") == r#"200 {"message":"Cache invalidated successfully","success":true}"#
+            assert Tokens.stats().size == 0
+        } }
+        provide { Tokens.Database(TokensConfig { max_cache_size: 0 }) } { provide { Gate(false), Api } {
+            assert send("GET /cache/stats", "", "") == r#"500 {"error":"json: unsupported value: +Inf"}"#
+        } }
+    }
+}
+
+test "deleting a token takes its team memberships with it" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        add("a", "t", "")?
+        let _ = sql.exec("INSERT INTO rbac_organizations(name) VALUES('o')", [])?
+        let _ = sql.exec("INSERT INTO rbac_teams(organization_id, name) VALUES(1, 't')", [])?
+        let _ = sql.exec("INSERT INTO rbac_token_memberships(token_id, team_id) VALUES(1, 1)", [])?
+        provide { Tokens.Database(TokensConfig {}) } { delete_token(1)? }
+        assert sql.scalar<i64>("SELECT count(*) FROM rbac_token_memberships", [])? == 0
+    }
+}
+
+/// Around each change of a token: first runs `before`, then the change, and reports an error
+/// after it when `fails` is set.
+priv layer Around(before: str, fails: bool): sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let change = s.starts_with("UPDATE api_tokens") || s.starts_with("DELETE FROM api_tokens")
+        if change && !before.is_empty() { let _ = sql.Db.run(.Auto, .Exec, before, [], 0)? }
+        let out = sql.Db.run(tx, kind, s, params, stmt_id)?
+        if change && fails { fail sql.Error.Decode }
+        out
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { sql.Db.run_batch(tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { sql.Db.run_savepoint(tx_id, op, seq)? }
+}
+
+test "a change that is stored but reports an error clears the cache too" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        for name in ["a", "b", "c", "d"] { add(name, name, "")? }
+        provide { Around("", true) } { provide { Tokens.Database(TokensConfig {}) } {
+            for name in ["a", "b", "c", "d"] { assert Tokens.verify(name) is .Some(_) }
+            let failed: [bool; 4] = [
+                (try revoke_token(1)) is .Err(.Failed(_)),
+                (try delete_token(2)) is .Err(.Failed(_)),
+                (try rotate_token(3, 1000)) is .Err(.Failed(_)),
+                (try update_token(4, TokenChange { permissions: .Some(["read"]) })) is .Err(.Failed(_)),
+            ]
+            assert failed == [true, true, true, true]
+            for name in ["a", "b", "c"] { assert Tokens.verify(name) is .None }
+            assert Tokens.verify("d") is .Some(t) && t.permissions == ["read"]
+        } }
+    }
+}
+
+test "a token that is revoked or deleted while its new value is made stays so" {
+    for (meanwhile, want) in [("UPDATE api_tokens SET enabled = 0", ManageError.Revoked), ("DELETE FROM api_tokens", ManageError.NotFound)] {
+        provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+            migrate()?
+            add("a", "a", "")?
+            let before = sql.scalar<str>("SELECT token_hash FROM api_tokens", [])?
+            provide { Around(meanwhile, false) } { provide { Tokens.Database(TokensConfig {}) } {
+                let got = try { let _ = rotate_token(1, 1000)?; ManageError.Failed("rotated") } catch { e => e.clone() }
+                assert got == want
+            } }
+            assert sql.scalar<i64>("SELECT count(*) FROM api_tokens WHERE enabled = 1 OR token_hash <> ?", [sql.text(before)])? == 0
+        }
+    }
+}
+
+test "changes are stored" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    defer ns.release_atomic()
+    provide { std.Log.Null, std.tasks.PoolTasks, Hand(ns), std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        boss()?
+        provide { Tokens.Database(TokensConfig {}) } { provide { Gate(false), Api } {
+            assert send("POST /tokens", JSON, r#"{"name":"a","expires_in":"1h"}"#).starts_with("201 ")
+            assert send("POST /tokens", JSON, r#"{"name":"b"}"#).starts_with("201 ")
+            assert send("PATCH /tokens/3", JSON, r#"{"description":"new","expires_in":"2d"}"#).starts_with("200 ")
+            assert send("PATCH /tokens/3", JSON, r#"{"name":"b"}"#).starts_with("200 ")
+            assert send("PATCH /tokens/3", JSON, r#"{"name":"a"}"#) == r#"409 {"error":"token with name 'a' already exists","success":false}"#
+            // Times are stored in UTC, whatever the server's time zone.
+            assert sql.scalar<str>("SELECT group_concat(name || '|' || ifnull(description, '-') || '|' || expires_at) FROM (SELECT * FROM api_tokens WHERE id > 1 ORDER BY id)", [])?
+                == "a||2027-01-01 01:00:00+00:00,b|new|2027-01-03 00:00:00+00:00"
+        } }
+    }
+}
+
+// Observed on Go Arc: `PATCH {}` reads the row too.
+test "a value of enabled that is no yes or no is an error" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        boss()?
+        add("a", "a", "")?
+        provide { Tokens.Database(TokensConfig {}) } { provide { Gate(false), Api } {
+            for value in ["NULL", "2", "-1", "0.5", "'no'", "x'31'"] {
+                let _ = sql.exec("UPDATE api_tokens SET enabled = $value WHERE id = 2", [])?
+                for line in ["GET /tokens", "GET /tokens/2", "PATCH /tokens/2", "POST /tokens/2/rotate"] { assert send(line, JSON, "{}").starts_with("500 ") }
+                assert Tokens.verify("a") is .None
+            }
+            for (value, shown) in [("'false'", "false"), ("'T'", "true"), ("0", "false")] {
+                let _ = sql.exec("UPDATE api_tokens SET enabled = $value WHERE id = 2", [])?
+                assert send("GET /tokens/2", "", "").contains("\"enabled\":$shown,")
+            }
+        } }
+    }
+}
+
+/// Stops each change of a token before it runs: it closes `reached`, then waits until `go` is closed.
+priv layer HoldChange(reached: std.sync.Channel<()>, go: std.sync.Channel<()>): sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if s.starts_with("UPDATE api_tokens SET enabled") {
+            reached.close()
+            let _ = go.recv_timeout(30_000_000_000)
+        }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { sql.Db.run_batch(tx, ops)? }
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { sql.Db.run_savepoint(tx_id, op, seq)? }
+}
+
+test "a token that is cached just before it is revoked stops working" {
+    let reached: std.sync.Channel<()> = std.sync.Channel.new(1)
+    let go: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer reached.release()
+    defer go.release()
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        add("a", "a", "")?
+        provide { HoldChange(reached, go) } { provide { Tokens.Database(TokensConfig {}) } {
+            scope {
+                let revoke = fork { (try revoke_token(1)).is_ok() }
+                let _ = reached.recv_timeout(30_000_000_000)
+                let before = reached.is_closed() && Tokens.verify("a") is .Some(_)
+                go.close()
+                assert (before, revoke.join_ok()) == (true, true)
+            }
+            assert Tokens.verify("a") is .None
+        } }
+    }
+}

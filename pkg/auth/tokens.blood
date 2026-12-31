@@ -1,6 +1,6 @@
 namespace auth
 
-/// A valid token's row, without its hash.
+/// A token's row, without its hash.
 @derive(Eq, Show)
 pub struct TokenInfo {
     pub id: i64,
@@ -11,6 +11,8 @@ pub struct TokenInfo {
     pub created_at: Stamp,
     pub last_used_at: Option<Stamp>,
     pub expires_at: Option<Stamp>,
+    /// False once it is revoked, which is final. [[Tokens.verify]] returns only enabled ones.
+    pub enabled: bool,
     /// Names the stored hash, see [[fingerprint]].
     pub fingerprint: str,
 }
@@ -55,6 +57,7 @@ pub service Tokens {
     /// Forgets every cached token. Call it after each write to `api_tokens` other than a create.
     fn invalidate();
     fn stats() -> CacheStats;
+    fn config() -> TokensConfig;
     /// Writes the queued `last_used_at` times and drops expired cache entries until `stop` is
     /// cancelled.
     fn run_background(stop: std.tasks.CancelToken);
@@ -158,11 +161,24 @@ priv fn stamp(v: sql.Val) -> Stamp fails { sql.Error } {
 
 priv fn stamp_or_null(v: sql.Val) -> Option<Stamp> fails { sql.Error } { if v is .Null { .None } else { .Some(stamp(v)?) } }
 
-/// A row that a token may match.
-priv struct Candidate { info: TokenInfo, stored: str, in_teams: bool }
+/// A cell as Go reads it into a bool: other numbers than 0 and 1 are an error, and so is NULL.
+priv fn yes_or_no(v: sql.Val) -> bool fails { sql.Error } {
+    match v {
+        .Int(i) => { if i != 0 && i != 1 { fail sql.Error.Decode }; i == 1 },
+        .Bytes(b) => match std.text.from_utf8_lossy(b) {
+            "t" | "T" | "true" | "TRUE" | "True" => true,
+            "f" | "F" | "false" | "FALSE" | "False" => false,
+            _ => fail sql.Error.Decode,
+        },
+        _ => fail sql.Error.Decode,
+    }
+}
 
-priv fn candidate(r: sql.Record) -> Candidate fails { sql.Error } {
-    if r.vals.len() != 9 { fail sql.Error.Decode }
+/// A row that a token may match.
+struct Candidate { info: TokenInfo, stored: str, in_teams: bool }
+
+fn candidate(r: sql.Record) -> Candidate fails { sql.Error } {
+    if r.vals.len() != 10 { fail sql.Error.Decode }
     let .Some(id) = r.vals[0].as_i64() else { fail sql.Error.Decode }
     if r.vals[2] is .Null { fail sql.Error.Decode }
     let stored = text_or_empty(r.vals[2])?
@@ -176,6 +192,7 @@ priv fn candidate(r: sql.Record) -> Candidate fails { sql.Error } {
             created_at: stamp(r.vals[5])?,
             last_used_at: stamp_or_null(r.vals[6])?,
             expires_at: stamp_or_null(r.vals[7])?,
+            enabled: yes_or_no(r.vals[9])?,
             fingerprint: fingerprint(stored),
         },
         stored,
@@ -193,12 +210,13 @@ priv fn split_permissions(stored: str) -> Vec<str> {
 // Text is read as bytes: one text that is not UTF-8 would make the whole query fail, and with a
 // `__legacy__` row that means every token. A time that is stored as bytes is an error in Go, which
 // the REAL stands for.
-priv const CANDIDATES: str = "SELECT id, CAST(name AS BLOB), CAST(token_hash AS BLOB), CAST(description AS BLOB), CAST(permissions AS BLOB),
+const TOKEN_ROWS: str = "SELECT id, CAST(name AS BLOB), CAST(token_hash AS BLOB), CAST(description AS BLOB), CAST(permissions AS BLOB),
 	CASE typeof(created_at) WHEN 'text' THEN CAST(created_at AS BLOB) WHEN 'blob' THEN 0.5 ELSE created_at END,
 	CASE typeof(last_used_at) WHEN 'text' THEN CAST(last_used_at AS BLOB) WHEN 'blob' THEN 0.5 ELSE last_used_at END,
 	CASE typeof(expires_at) WHEN 'text' THEN CAST(expires_at AS BLOB) WHEN 'blob' THEN 0.5 ELSE expires_at END,
-	EXISTS (SELECT 1 FROM rbac_token_memberships m WHERE m.token_id = api_tokens.id)
-	FROM api_tokens WHERE enabled = 1 AND (token_prefix = ? OR token_prefix = '__legacy__')"
+	EXISTS (SELECT 1 FROM rbac_token_memberships m WHERE m.token_id = api_tokens.id),
+	CASE typeof(enabled) WHEN 'text' THEN CAST(enabled AS BLOB) WHEN 'blob' THEN 0.5 ELSE enabled END
+	FROM api_tokens"
 
 /// Finds `token` in the database. All rows are read before the first hash is computed, so the
 /// database is not held meanwhile. A row that cannot be read is skipped: that can refuse a valid
@@ -209,7 +227,7 @@ priv const CANDIDATES: str = "SELECT id, CAST(name AS BLOB), CAST(token_hash AS 
 priv fn State.look_up(s: State, token: str, key: str, generation: u64) -> Option<TokenInfo> needs { sql.Db, std.sys.Clock, std.Log } fails { std.tasks.Cancelled } {
     let wall = std.sys.Clock.wall()
     let mono = std.sys.Clock.now()
-    let out = sql.Db.run(.Auto, .Query, CANDIDATES, [sql.text(token_prefix(token))], 0) catch { e => {
+    let out = sql.Db.run(.Auto, .Query, "$TOKEN_ROWS WHERE enabled = 1 AND (token_prefix = ? OR token_prefix = '__legacy__')", [sql.text(token_prefix(token))], 0) catch { e => {
         if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
         note(.Error, "Failed to query tokens", [.Str("error", std.text.show(e))])
         return .None
@@ -352,6 +370,7 @@ pub layer Tokens.Database(config: TokensConfig): Tokens needs { sql.Db, std.sys.
     fn verify(token: str) -> Option<TokenInfo> { state.verify(token) }
     fn invalidate() { state.invalidate() }
     fn stats() -> CacheStats { state.stats() }
+    fn config() -> TokensConfig { state.config }
     fn run_background(stop: std.tasks.CancelToken) { state.run(stop) }
 }
 
@@ -360,5 +379,6 @@ pub layer Tokens.Off: Tokens {
     fn verify(_token: str) -> Option<TokenInfo> { .None }
     fn invalidate() {}
     fn stats() -> CacheStats { CacheStats { size: 0, hits: 0, misses: 0, evictions: 0, coalesced: 0 } }
+    fn config() -> TokensConfig { TokensConfig {} }
     fn run_background(_stop: std.tasks.CancelToken) {}
 }
