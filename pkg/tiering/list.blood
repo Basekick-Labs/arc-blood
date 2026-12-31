@@ -1,0 +1,150 @@
+/// The list of a table: which of its files are not simply hot. `docs/spec/tiering.md`, section 1.
+namespace tiering
+
+pub const LISTS: str = "_arc_tiering/files/"
+
+@derive(Copy, Eq, Show)
+enum FileState {
+    /// The hot file counts. The object may exist, whole or not.
+    Copying,
+    /// The object counts, and never a hot file with this key.
+    Cold,
+    /// Neither counts. The hot file is still to be deleted.
+    Removing,
+}
+
+@derive(Eq, Show)
+struct Entry {
+    /// Letters that only this upload has. Empty for a file that Go Arc moved: its object has the name of the key.
+    tag: str
+    state: FileState
+    size: i64
+    /// Go Arc does not know these two.
+    rows: Option<i64>
+    newest_us: Option<i64>
+    /// Unix seconds.
+    since: i64
+    /// Why the last try to move the file was refused.
+    refused: Option<str>
+}
+
+/// All keys and names are relative to the table, so a list cannot name anything outside of it.
+@derive(Eq, Show)
+struct TableList {
+    /// Why the operator has to decide first.
+    waits: Option<str>
+    entries: std.BTreeMap<str, Entry>
+    /// Objects that count no more and have to be deleted.
+    drop: Vec<str>
+}
+
+fn TableList.none() -> TableList { TableList { waits: .None, entries: std.BTreeMap.new(), drop: [] } }
+
+fn TableList.is_empty(l: TableList) -> bool { l.waits is .None && l.entries.is_empty() && l.drop.is_empty() }
+
+/// The name of the object of a file.
+fn object_of(key: str, tag: str) -> str {
+    if tag.is_empty() { return key.clone() }
+    "${key[0..key.len() - PARQUET.len()]}-$tag$PARQUET"
+}
+
+priv const PARQUET: str = ".parquet"
+
+/// A later version can mean something else by the same words.
+priv const VERSION: i64 = 1
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StoredEntry {
+    key: str
+    tag: str
+    state: str
+    size: i64
+    @std.Json(omit_empty)
+    rows: Option<i64>
+    @std.Json(omit_empty)
+    newest_us: Option<i64>
+    since: i64
+    @std.Json(omit_empty)
+    refused: Option<str>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StoredList {
+    version: i64
+    @std.Json(omit_empty)
+    waits: Option<str>
+    files: Vec<StoredEntry>
+    drop: Vec<str>
+}
+
+/// The text of the list. The same list always gives the same text.
+fn TableList.encode(l: TableList) -> str {
+    let files: Vec<StoredEntry> = []
+    for (key, e) in l.entries.entries_cloned() {
+        let state = match e.state { .Copying => "copying", .Cold => "cold", .Removing => "removing" }
+        files.push(StoredEntry { key: key.clone(), tag: e.tag.clone(), state, size: e.size, rows: e.rows, newest_us: e.newest_us, since: e.since, refused: e.refused.clone() })
+    }
+    let drop = l.drop.clone()
+    drop.sort()
+    gocompat.encode(StoredList { version: VERSION, waits: l.waits.clone(), files, drop })
+}
+
+/// Reads a list. Whatever is not understood completely is an error: a list that is taken for a shorter
+/// one makes rows vanish, or count twice.
+fn decode_list(body: [u8]) -> Result<TableList, str> {
+    let text = std.text.from_utf8(body.to_vec()) catch { std.Malformed { .. } => return .Err("it is not UTF-8") }
+    let stored = try { std.json.decode<StoredList>(text)? } catch { e => return .Err("it cannot be read: ${std.text.show(e)}") }
+    if stored.version != VERSION { return .Err("it has version ${stored.version}, and this server knows only $VERSION") }
+    let out = TableList { waits: stored.waits.clone(), entries: std.BTreeMap.new(), drop: [] }
+    let objects: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for f in stored.files {
+        let shown = gocompat.quote(f.key)
+        let state = match f.state {
+            "copying" => FileState.Copying,
+            "cold" => FileState.Cold,
+            "removing" => FileState.Removing,
+            _ => return .Err("$shown has the unknown state ${gocompat.quote(f.state)}"),
+        }
+        if !is_data_key(f.key) { return .Err("$shown cannot be the key of a data file") }
+        if !is_tag(f.tag) { return .Err("$shown has an unusable tag") }
+        if f.size < 0 || (f.rows is .Some(n) && n < 0) { return .Err("$shown has a negative size or number of rows") }
+        if out.entries.contains(f.key) { return .Err("$shown is there twice") }
+        let object = object_of(f.key, f.tag)
+        if objects.contains(object) { return .Err("two files have the object ${gocompat.quote(object)}") }
+        objects.insert(object, true)
+        out.entries.insert(f.key.clone(), Entry { tag: f.tag.clone(), state, size: f.size, rows: f.rows, newest_us: f.newest_us, since: f.since, refused: f.refused.clone() })
+    }
+    for name in stored.drop {
+        if !is_data_key(name) { return .Err("${gocompat.quote(name)} cannot be the name of an object") }
+        if objects.contains(name) { return .Err("the object ${gocompat.quote(name)} is to be deleted and in use, or there twice") }
+        objects.insert(name.clone(), true)
+        out.drop.push(name.clone())
+    }
+    .Ok(out)
+}
+
+priv fn is_data_key(key: str) -> bool { key.len() > PARQUET.len() && key.ends_with(PARQUET) && !key.ends_with("/$PARQUET") && (try storage.validate_key(key)) is .Ok(_) }
+
+priv fn is_tag(tag: str) -> bool {
+    if tag.is_empty() { return true }
+    if tag.len() < 8 || tag.len() > 32 { return false }
+    for i in 0..tag.len() {
+        let c = tag.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { return false }
+    }
+    true
+}
+
+/// The key of a table's list. `table` is `database/measurement`, without a slash at the end.
+fn list_key(table: str) -> str { "$LISTS$table.json" }
+
+/// The table that a file under [[LISTS]] belongs to.
+fn table_of(key: str) -> Option<str> {
+    if !key.starts_with(LISTS) || !key.ends_with(".json") { return .None }
+    let table: str = key[LISTS.len()..key.len() - 5].clone()
+    let parts = table.split("/")
+    if parts.len() < 2 || parts.len() > 3 || parts.any({ p => p.is_empty() }) { return .None }
+    .Some(table)
+}
