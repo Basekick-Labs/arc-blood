@@ -1,0 +1,71 @@
+namespace compaction
+
+/// Another store that has the first input, and that says no as often as `refusals` tells.
+layer Cold(refusals: std.sync.Shared<std.sync.Atomic<i64>>, table_blocked: bool): Elsewhere {
+    fn keys(prefix: str) -> Vec<str> { if input_key(0).starts_with(prefix) { [input_key(0)] } else { [] } }
+    fn blocked(prefix: str) -> Option<str> { if table_blocked && prefix.starts_with("db/cpu/") { .Some("its list cannot be read") } else { .None } }
+    fn before_delete(files: Vec<str>) fails { storage.Error } {
+        if files.contains(input_key(1)) && refusals.with({ n => n.fetch_sub(1, .SeqCst) }) > 0 { fail storage.Error { kind: .Other, text: "the list cannot be written" } }
+    }
+}
+
+test "files that count in another store are left alone, and no old file is deleted before that store agrees" {
+    for by_job in [true, false] {
+        let refusals = std.sync.Shared.new_atomic<i64>(1)
+        defer refusals.release_atomic()
+        provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Readers.None } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close()?
+            provide { storage.Storage.Local(store_at(dir.path())), Cold(refusals, false) } { provide { FileLocks.Live(""), OpenJobs.Live } { provide { OpenJobs.AndElsewhere } {
+                assert (try OpenJobs.hidden("db/")) is .Err(_)
+                sync_now()?
+                OpenJobs.hide([input_key(1), input_key(0)])
+                let both = OpenJobs.hidden("db/")?
+                assert both == [input_key(0), input_key(1)] && OpenJobs.hidden("other/")?.is_empty()
+                OpenJobs.show(both)
+                assert OpenJobs.hidden("")? == [input_key(0)] && OpenJobs.view("db/cpu/").excluded.is_empty()
+
+                let spec = JobSpec { leave_inputs: true, ..spec_of("", [input_key(0), input_key(1)]) }
+                let record = list_after_record(5)?
+                put(input_key(0), 1)?
+                put(input_key(1), 1)?
+                put(OUT, 5)?
+                if by_job {
+                    let report = JobReport { outcome: .Merged, output: OUT, bytes_after: 5, inputs: spec.files.clone() }
+                    assert finish_deletes(record, spec, mut report, Readers.moment(), || -> bool { false }) is .None
+                    assert !report.inputs_deleted && report.notes == ["the old files are deleted later: the list cannot be written"]
+                } else {
+                    assert recover(Scope {}) { false }?[0].outcome is .Kept { .. }
+                }
+                assert storage.Storage.exists(.Hot, input_key(0))? && storage.Storage.exists(.Hot, input_key(1))? && list_manifests()?.len() == 1
+                assert recover(Scope {}) { false }?[0].outcome == .Finished
+                assert !storage.Storage.exists(.Hot, input_key(0))? && storage.Storage.exists(.Hot, OUT)? && list_manifests()?.is_empty()
+            } } }
+        }
+    }
+}
+
+test "no job begins in a table that another store has closed, nor by hand in one that it knows" {
+    let never = std.sync.Shared.new_atomic<i64>(0)
+    defer never.release_atomic()
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.path().clone()
+        provide { storage.Storage.Local(store_at(root)), Cold(never, true) } { provide { FileLocks.Live(""), OpenJobs.Live } { provide { OpenJobs.AndElsewhere } {
+            sync_now()?
+            for key in [input_key(0), input_key(1), "db/mem/2026/03/01/05/m.parquet"] { put(key, 1)? }
+            let why = ""
+            try { let _ = free_files("db/cpu/", [], Named { files: [] }, true)? } catch { Busy { reason, .. } => why = reason.clone(), storage.Error { text, .. } => why = "storage: $text" }
+            assert why == "its list cannot be read"
+            assert free_files("db/mem/", [], Named { files: [] }, true)?.len() == 1
+        } } }
+        let job = ChildJob { spec: spec_of("", []), root: root.clone(), memory_limit: "", threads: 0 }
+        check_not_elsewhere(job)?
+        std.sys.Fs.make_dir_all("$root/_arc_tiering/files/db")?
+        std.sys.Fs.write("$root/_arc_tiering/files/db/mem.json", [1u8])?
+        check_not_elsewhere(job)?
+        std.sys.Fs.write("$root/_arc_tiering/files/db/cpu.json", [1u8])?
+        assert (try check_not_elsewhere(job)) is .Err(e) && e.text.starts_with("files of this table are or were in cold storage")
+    }
+}
