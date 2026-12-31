@@ -229,6 +229,22 @@ def refusals():
     ok("a refusal does not reset a client that is still sending", not bad, bad)
     s.stop("early refusals")
 
+    # The tokens `once` and `less` lose their rights after their first check. The server asks for
+    # the body only after that.
+    for token, path, name in (("once", "/echo", "is revoked"), ("less", "/own", "loses its rights")):
+        s = Server()
+        c = Client(s.port)
+        c.send(f"POST {path}".encode() + HOST + f"X-Api-Key: {token}\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n".encode())
+        asked = c.file.readline() + c.file.readline()
+        c.send(b"write" + HEALTH)
+        status = c.answer()[0]
+        ok(f"a token that {name} while the body arrives is refused", b" 100 " in asked and status == 401, (asked, status))
+        ok("and the connection goes on", c.answer()[0] == 200)
+        s.stop("late refusal")
+    s = Server()
+    ok("a body that is there at once needs one check", s.ask("/own", method="POST", body=b"write", extra="X-Api-Key: less\r\n")[0] == 200)
+    s.stop("one check")
+
 
 def unknown_callers():
     s = Server(body=1 << 20, unknown=1000)

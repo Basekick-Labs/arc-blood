@@ -49,12 +49,15 @@ A unit exports `routes(mut b: server.Routes)` and `handle(...)` for its ids. Nam
 3. `Content-Encoding` check (section 7).
 4. `authenticate`, on a worker, for every path including unknown ones. An unknown path is 401 without a token and 404 with one [O].
 5. `server.max_unauthenticated_payload_size`, when there is no identity (section 8).
-6. Body read. 7. Routing: 404 or 405. 8. `authorize`. 9. Handler.
+6. Body read. Unless it was complete at step 4, `authenticate` runs again now, and this answer counts, so a token that was revoked or lost permissions in the meantime has no more rights than it would have in a new request. The token cache applies as always (auth.md). Go checks only here. The second check costs a cache hit, or a lookup when the entry has expired.
+7. Routing: 404 or 405.
+8. `authorize`.
+9. Handler.
 
 A wrong method on a public path is 405 without a token, since the path is public [O].
 
 **Deliberate differences from Go**, which reads the whole body before any middleware:
-- A bad token is refused before the body arrives. An oversized upload with a bad token gets 401 where Go says 413. The connection closes after such a refusal, because the body is unread.
+- A bad token is refused before the body arrives. An oversized upload with a bad token gets 401 where Go says 413. The connection closes after such a refusal, because the body is unread. A refusal by the second check leaves it open.
 - Go checks an admin group before it looks for the route, so a token without admin rights gets 403 for an unknown path or a wrong method there. The port answers 404 or 405.
 - Blood's parser refuses targets that RFC 9112 does not allow, such as raw spaces, quotes, `|`, `{}` or non-ASCII letters, with 400. Go accepts most of them. It also refuses the version strings `HTTP/2.0` and `HTTP/3.0`.
 
