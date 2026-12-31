@@ -5,7 +5,7 @@
 namespace compaction
 
 pub struct JobSpec {
-    /// Also names the job's directory in `temp_dir`. See `job_id`.
+    /// Names the manifest and the job's directory in `temp_dir`. Use `job_id`: two jobs never share one.
     pub id: str,
     pub database: str,
     pub measurement: str,
@@ -25,18 +25,17 @@ pub struct JobSpec {
 @derive(Eq, Show)
 pub enum JobOutcome {
     Merged,
-    /// The files are gone: another job was here first.
+    /// None of the files is there, or none has a usable key.
     NoFiles,
     /// No file has a column `time`. They were not written by ingest, and stay.
     NoTimeColumn,
     /// These files hold rows of another hour or day. Nothing was merged.
     Misfiled(Vec<Misfiled>),
-    /// An unfinished job owns `file`. Nothing can be done before the next recovery, and trying with
-    /// fewer files would store rows twice.
+    /// `file` belongs to an unfinished job, or is that job's manifest. Wait for the next recovery.
     Held { file: str },
-    /// `published` is false only when storage was not changed. Otherwise the manifest is there, and
-    /// the next recovery settles it; until then the files must not be tried again.
-    Failed { message: str, published: bool },
+    /// With `open`, there can be a manifest in storage, and perhaps the output. The next recovery
+    /// settles it. Otherwise storage was not changed.
+    Failed { message: str, open: bool },
 }
 
 @derive(Eq, Show)
@@ -51,7 +50,7 @@ pub struct Misfiled {
 @derive(Eq, Show)
 pub struct JobReport {
     pub outcome: JobOutcome,
-    /// The key of the output. Empty before there is one.
+    /// The key of the output, once it is published.
     pub output: str = "",
     /// The files whose rows are in the output.
     pub inputs: Vec<str> = [],
@@ -67,21 +66,22 @@ pub struct JobReport {
 priv struct JobError { message: str }
 
 /// An input that was read, and what it was when it was.
-priv struct Input { key: str, path: str, stat: std.sys.Stat }
+///
+/// `again` is another name of a file that comes earlier: its rows are read once, and both names go.
+priv struct Input { key: str, path: str, stat: std.sys.Stat, again: bool }
 
 /// Runs a job. `db` must have `TimeZone` UTC and `enable_geoparquet_conversion` false.
 ///
-/// The caller must hold off every other job, DELETE and recovery on these files.
+/// The caller holds off every other job, DELETE and recovery on these files, from listing them until
+/// the job is over. When a manifest stays (`open`, or `inputs_deleted` is false), nobody may rewrite
+/// the files it names before recovery has settled it. The caller also leaves out files that a DELETE
+/// has replaced and not yet removed.
 pub fn run_job(spec: JobSpec, db: duckdb.Db) -> JobReport
     needs { storage.Storage, storage.NameTime, duckdb.Native, std.sys.Fs, std.sys.Clock, std.sys.Poll }
 {
     let report = JobReport { outcome: .NoFiles }
-    let dir = "${spec.temp_dir}/${spec.id}"
-    let outcome = try { run_in(spec, db, dir, mut report)? } catch {
-        JobError { message } => JobOutcome.Failed { message, published: false },
-    }
-    if (try std.sys.Fs.remove_tree(dir)) is .Err(e) {
-        report.notes.push("failed to remove temporary directory ${e.path}: ${e.kind}")
+    let outcome = try { run_checked(spec, db, mut report)? } catch {
+        JobError { message } => JobOutcome.Failed { message, open: false },
     }
     // Nothing was merged, so nothing was saved either.
     if outcome is .NoTimeColumn || outcome is .Misfiled(_) { report.bytes_before = 0 }
@@ -89,15 +89,33 @@ pub fn run_job(spec: JobSpec, db: duckdb.Db) -> JobReport
     report
 }
 
+priv fn run_checked(spec: JobSpec, db: duckdb.Db, mut report: JobReport) -> JobOutcome
+    needs { storage.Storage, storage.NameTime, duckdb.Native, std.sys.Fs, std.sys.Clock, std.sys.Poll }
+    fails { JobError }
+{
+    // It becomes the name of a directory that is removed at the end.
+    if (try storage.validate_key_segment(spec.id)) is .Err(e) { fail JobError { message: "invalid job id: ${e.text}" } }
+    let checked = try {
+        let held = files_in_manifests()?
+        for f in spec.files { if (try held.binary_search(f)) is .Ok(_) { return .Held { file: f.clone() } } }
+        // Writing over it would leave its files without a manifest.
+        let record = manifest_key(tier_name(spec.tier), spec.database, spec.id)
+        if storage.Storage.exists(.Hot, record)? { return .Held { file: record } }
+    }
+    if checked is .Err(e) { fail JobError { message: "failed to read compaction manifests: ${e.text}" } }
+
+    let dir = "${spec.temp_dir}/${spec.id}"
+    let done = try run_in(spec, db, dir, mut report)
+    if (try std.sys.Fs.remove_tree(dir)) is .Err(e) {
+        report.notes.push("failed to remove temporary directory ${e.path}: ${e.kind}")
+    }
+    done?
+}
+
 priv fn run_in(spec: JobSpec, db: duckdb.Db, dir: str, mut report: JobReport) -> JobOutcome
     needs { storage.Storage, storage.NameTime, duckdb.Native, std.sys.Fs, std.sys.Clock, std.sys.Poll }
     fails { JobError }
 {
-    let held = files_in_manifests() catch {
-        storage.Error { text, .. } => fail JobError { message: "failed to read compaction manifests: $text" },
-    }
-    for f in spec.files { if (try held.binary_search(f)) is .Ok(_) { return .Held { file: f.clone() } } }
-
     make_private_dir(dir)?
     let found = find_inputs(spec.files, mut report)?
     if found.is_empty() { return .NoFiles }
@@ -133,12 +151,11 @@ priv fn run_in(spec: JobSpec, db: duckdb.Db, dir: str, mut report: JobReport) ->
         .Ok(true) => fail JobError { message: "failed to upload compacted file: $key already exists" },
         .Err(e) => fail JobError { message: "failed to upload compacted file: ${e.text}" },
     }
-    report.output = key.clone()
-    report.inputs = inputs.map({ i => i.key.clone() })
+    let keys = inputs.map({ i => i.key.clone() })
     let manifest = Manifest {
         output_path: key.clone(),
         output_size: size.len.to_i64(),
-        input_files: report.inputs.clone(),
+        input_files: keys.clone(),
         database: spec.database.clone(),
         measurement: spec.measurement.clone(),
         partition_path: spec.partition.clone(),
@@ -149,13 +166,15 @@ priv fn run_in(spec: JobSpec, db: duckdb.Db, dir: str, mut report: JobReport) ->
     }
     // If this fails the manifest can be there all the same. Recovery removes it: it has no output.
     let record = write_manifest(manifest) catch {
-        storage.Error { text, .. } => fail JobError { message: "failed to write manifest: $text" },
+        storage.Error { text, .. } => return .Failed { message: "failed to write manifest: $text", open: true },
     }
     // The output can be in place although the store reports a failure, and it can come and go with a
     // power loss. So the manifest stays, whatever storage shows now.
     if (try publish(made, key, size.len)) is .Err(e) {
-        return .Failed { message: "failed to upload compacted file: ${e.text}", published: true }
+        return .Failed { message: "failed to upload compacted file: ${e.text}", open: true }
     }
+    report.output = key
+    report.inputs = keys
     close_job(record, mut report)
     .Merged
 }
@@ -186,7 +205,8 @@ priv fn merge(spec: JobSpec, db: duckdb.Db, inputs: Vec<Input>, made: str, mut r
     }
     defer duckdb.release(move conn)
     if (try check_settings(conn)) is .Err(e) { fail JobError { message: "failed to compact files: ${e.message}" } }
-    let paths = inputs.map({ i => i.path.clone() })
+    let paths: Vec<str> = []
+    for i in inputs { if !i.again { paths.push(i.path.clone()) } }
 
     let columns: Option<Vec<str>> = .None
     match try columns_of(conn, paths) {
@@ -280,8 +300,10 @@ priv fn find_inputs(files: [str], mut report: JobReport) -> Vec<Input>
                 if stat.kind != .File {
                     fail JobError { message: "failed to download files: local compaction input $path is not a regular file" }
                 }
-                report.bytes_before += stat.len
-                out.push(Input { key: key.clone(), path, stat })
+                let again = false
+                for o in out { if stat.file_id() is .Some(id) && o.stat.file_id() == .Some(id) { again = true } }
+                if !again { report.bytes_before += stat.len }
+                out.push(Input { key: key.clone(), path, stat, again })
             },
             .Err(e) => if e.kind != .NotFound {
                 fail JobError { message: "failed to download files: failed to stat $path: ${e.kind}" }
@@ -343,7 +365,12 @@ priv fn publish(made: str, key: str, size: u64) needs { storage.Storage, std.sys
         .Ok(_) => {},
         .Err(e) => {
             if e.kind != .Unsupported { fail e }
-            copy_into(made, key, size)?
+            if (try copy_into(made, key, size)) is .Err(failed) {
+                // The store keeps the part that arrived, for a later attempt that never comes: the
+                // next job has another key.
+                let _ = try storage.Storage.delete(.Hot, key)
+                fail failed
+            }
         },
     }
     let stored = storage.Storage.size(.Hot, key)?
@@ -373,8 +400,8 @@ priv fn copy_into(made: str, key: str, size: u64) needs { storage.Storage, std.s
     }?
 }
 
-/// Removes the directories the inputs were in, and those above them, while they are empty. The
-/// directories of the measurement and the database stay.
+/// Removes the directories the inputs were in, and those above them, while they are empty. The top two
+/// levels stay: database and measurement, unless the database has a slash.
 priv fn remove_empty_dirs(files: [str]) needs { storage.Storage } {
     let dirs: Vec<str> = []
     for f in files {

@@ -85,7 +85,7 @@ test "a job merges a day into one sorted file" {
     }
 }
 
-/// Every row once, no manifest, nothing left in the job's directory.
+/// Every row once, and no manifest.
 fn settled(db: duckdb.Db, root: str) -> bool
     needs { storage.Storage, duckdb.Native, std.sys.Poll } fails { duckdb.Error, storage.Error } {
     ids(db, root)? == ALL_ONCE && list_manifests()?.is_empty()
@@ -118,7 +118,7 @@ test "a job that stops after any change loses or repeats no row" {
                     let report = run_job(spec_of(tmp, files), db)
                     done = power.with_mutex { mut s => s.left > 0 }
                     set_power(power, 1000, [])
-                    if report.outcome is .Failed { published, .. } && !published {
+                    if report.outcome is .Failed { open, .. } && !open {
                         assert ids(db, root)? == ALL_ONCE
                     }
                     // A second try before recovery must not touch the files of an open job.
@@ -173,7 +173,7 @@ test "files a job leaves alone" {
 
             std.sys.Fs.write("$root/$bad", b"PAR1 not a parquet file")?
             let none = run_job(spec_of(tmp, [bad.clone()]), db)
-            assert none.outcome == .Failed { message: "failed to compact files: no valid parquet files found", published: false }
+            assert none.outcome == .Failed { message: "failed to compact files: no valid parquet files found", open: false }
             assert none.bytes_before == 23
             assert run_job(spec_of(tmp, []), db).outcome == .NoFiles
             assert std.sys.Fs.list(tmp)?.is_empty()
@@ -291,8 +291,8 @@ test "names with quotes, and glob characters" {
             let glob = "db/cpu/2026/03/01/a*.parquet"
             std.sys.Fs.write("$root/$glob", b"x")?
             let refused = run_job(spec_of(tmp, [glob]), db)
-            assert refused.outcome is .Failed { message, published }
-                && message.contains("not safe to interpolate into read_parquet") && !published
+            assert refused.outcome is .Failed { message, open }
+                && message.contains("not safe to interpolate into read_parquet") && !open
         }
     }
 }
@@ -341,12 +341,12 @@ test "a job gives up when an input changes or its output exists" {
             // A DELETE took one row out of an input while the job was at work.
             run_sql(db, "COPY (SELECT * FROM '$root/${input_key(1)}' WHERE id <> 5) TO '$root/rewritten' (FORMAT PARQUET)")?
             let late = run_job(spec_of(tmp, [input_key(0), input_key(1)]), db)
-            assert late.outcome == .Failed { message: "failed to compact files: input ${input_key(1)} changed during compaction", published: false }
+            assert late.outcome == .Failed { message: "failed to compact files: input ${input_key(1)} changed during compaction", open: false }
             assert ids(db, root)? == ALL_ONCE.replace("5:1 ", "") && list_manifests()?.is_empty()
             let taken = "db/cpu/2026/03/01/cpu_20260302_030000_1772420400000000001_b1_daily.parquet"
             storage.Storage.write(.Hot, taken, b"rows")?
             let report = run_job(spec_of(tmp, [input_key(0), input_key(1)]), db)
-            assert report.outcome == .Failed { message: "failed to upload compacted file: $taken already exists", published: false }
+            assert report.outcome == .Failed { message: "failed to upload compacted file: $taken already exists", open: false }
             assert storage.Storage.read(.Hot, taken)? == b"rows" && list_manifests()?.is_empty()
             assert storage.Storage.exists(.Hot, input_key(0))?
         }
@@ -359,7 +359,7 @@ test "an input is the same file only while nothing about it changes" {
         defer dir.close()?
         let path = dir.join("a")?
         std.sys.Fs.write(path, b"one")?
-        let input = Input { key: "a", path: path.clone(), stat: stat_file(path)? }
+        let input = Input { key: "a", path: path.clone(), stat: stat_file(path)?, again: false }
         assert same_file(input)
         std.sys.Fs.write(dir.join("b")?, b"two")?
         std.sys.Fs.rename(dir.join("b")?, path)?
@@ -401,7 +401,6 @@ test "empty directories go, up to the measurement" {
         let dir = std.r#test.TempDir.new()?
         defer dir.close()?
         let root = "${std.sys.Fs.resolve(dir.path())?}/data"
-        let tmp = "${root}.jobs"
         let db = open_db()?
         defer duckdb.close(db)
         provide { storage.Storage.Local(store_at(root)), Unreliable(std.sync.Shared.share(power)), storage.NameTime.Live } {
@@ -412,6 +411,114 @@ test "empty directories go, up to the measurement" {
             assert std.sys.Fs.exists("$root/db/cpu/2026/04")? && !std.sys.Fs.exists("$root/db/cpu/2026/03")?
             remove_empty_dirs(["db/cpu/2026/04/x.parquet"])
             assert std.sys.Fs.exists("$root/db/cpu")? && !std.sys.Fs.exists("$root/db/cpu/2026")?
+        }
+    }
+}
+
+test "a job id is never used twice, and names one directory" {
+    let power = new_power()
+    defer std.sync.Shared.release_mutex(move power)
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = "${std.sys.Fs.resolve(dir.path())?}/data"
+        let tmp = "${root}.jobs"
+        let db = open_db()?
+        defer duckdb.close(db)
+        provide { storage.Storage.Local(store_at(root)), Unreliable(std.sync.Shared.share(power)), storage.NameTime.Live } {
+            for i in 0..3 { put_rows(db, root, i)? }
+            set_power(power, 1000, [input_key(0)])
+            assert !run_job(spec_of(tmp, [input_key(0)]), db).inputs_deleted
+            set_power(power, 1000, [])
+            let same = run_job(spec_of(tmp, [input_key(1), input_key(2)]), db)
+            assert same.outcome == .Held { file: "_compaction_state/daily/db/job1.json" }
+            let _ = recover(Scope {}) { never() }?
+            assert settled(db, root)?
+            std.sys.Fs.make_dir_all("$tmp/other")?
+            for id in ["", "..", "a/b"] {
+                let report = run_job(JobSpec { id: id.clone(), ..spec_of(tmp, [input_key(1)]) }, db)
+                assert report.outcome is .Failed { message, open } && message.starts_with("invalid job id") && !open
+                assert std.sys.Fs.exists("$tmp/other")?
+            }
+        }
+    }
+}
+
+test "a manifest that was stored and reported as failed is open" {
+    let power = new_power()
+    defer std.sync.Shared.release_mutex(move power)
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = "${std.sys.Fs.resolve(dir.path())?}/data"
+        let tmp = "${root}.jobs"
+        let db = open_db()?
+        defer duckdb.close(db)
+        provide { storage.Storage.Local(store_at(root)), Unreliable(std.sync.Shared.share(power)), storage.NameTime.Live } {
+            for i in 0..3 { put_rows(db, root, i)? }
+            power.with_mutex { mut s => s.after = "write" }
+            let report = run_job(spec_of(tmp, [input_key(0), input_key(1)]), db)
+            assert report.outcome == .Failed { message: "failed to write manifest: sync failed", open: true }
+            assert report.output.is_empty() && report.inputs.is_empty() && list_manifests()?.len() == 1
+            set_power(power, 1000, [])
+            let _ = recover(Scope {}) { never() }?
+            assert settled(db, root)?
+        }
+    }
+}
+
+test "a copy that is cut off leaves nothing behind" {
+    let power = new_power()
+    defer std.sync.Shared.release_mutex(move power)
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = "${std.sys.Fs.resolve(dir.path())?}/data"
+        let tmp = "${root}.jobs"
+        let db = open_db()?
+        defer duckdb.close(db)
+        provide { storage.Storage.Local(store_at(root)), Unreliable(std.sync.Shared.share(power)), storage.NameTime.Live } {
+            for i in 0..3 { put_rows(db, root, i)? }
+            power.with_mutex { mut s =>
+                s.apart = true
+                s.failing = ["output"]
+            }
+            let report = run_job(spec_of(tmp, [input_key(0), input_key(1)]), db)
+            assert report.outcome is .Failed { open, .. } && open
+            assert parts_in("$root/db/cpu/2026/03/01")? == 0
+            // The same when the process ended before it could clean up.
+            let left = "db/cpu/2026/03/01/half.parquet"
+            std.sys.Fs.write("$root/$left.part", b"PAR1")?
+            set_power(power, 1000, [])
+            write_manifest(Manifest { job_id: "j2", ..manifest_of(left, 12, [input_key(2)]) })?
+            let _ = recover(Scope {}) { never() }?
+            assert parts_in("$root/db/cpu/2026/03/01")? == 0 && settled(db, root)?
+        }
+    }
+}
+
+fn parts_in(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list(dir)? { if e.name.ends_with(".part") { n += 1 } }
+    n
+}
+
+test "a file with two names is read once" {
+    let power = new_power()
+    defer std.sync.Shared.release_mutex(move power)
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = "${std.sys.Fs.resolve(dir.path())?}/data"
+        let tmp = "${root}.jobs"
+        let db = open_db()?
+        defer duckdb.close(db)
+        provide { storage.Storage.Local(store_at(root)), Unreliable(std.sync.Shared.share(power)), storage.NameTime.Live } {
+            for i in 0..3 { put_rows(db, root, i)? }
+            let link = "db/cpu/2026/03/01/05/link.parquet"
+            std.sys.Fs.symlink("$root/${input_key(0)}", "$root/$link")?
+            let report = run_job(spec_of(tmp, [input_key(0), link, input_key(1), input_key(2)]), db)
+            assert report.outcome == .Merged && report.inputs.len() == 4 && settled(db, root)?
         }
     }
 }

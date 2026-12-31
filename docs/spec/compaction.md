@@ -221,15 +221,17 @@ Local: chmod 0600, fsync, rename into the storage root, fsync the directory. Fal
 
 `run_job(spec, db)` returns a `JobReport` and never fails: the outcome says how the job ended, and `notes` holds what the caller should log. It is for local storage and without removal of repeated rows so far.
 
-- The caller holds off every other job, DELETE and recovery on these files. The job checks what it can:
-  - A file that an unfinished job owns ends the job as `Held`. Such a job must not be tried again with fewer files.
-  - Every input must still be the same file, by id, size and time of change, just before the manifest is written.
+- The caller holds off every other job, DELETE and recovery on these files, from listing them until the job is over. While a manifest remains, nobody may rewrite the files it names before recovery has settled it. The caller also leaves out files that a DELETE has replaced and not yet removed. The job checks what it can:
+  - A file that an unfinished job owns ends the job as `Held`, and so does an unfinished job with the same id.
+  - Every input must still be the same file, by file id, size and modification time, just before the manifest is written.
   - The output must not exist yet.
 - Only files that were read are in the manifest, and only those are deleted. Corrupt files, and files whose key can never be valid, stay.
-- A failed publish keeps the manifest, whatever storage shows afterwards, and `Failed.published` is true. The next recovery settles it.
+- A failed publish keeps the manifest, whatever storage shows afterwards. `Failed.open` is true when a manifest can be in storage: the next recovery settles it.
+- A copy that fails removes the part that arrived. Recovery does the same for an output that is missing.
 - After the copy or move, the size in storage must be the size of the local file.
 - `db` must have `TimeZone` UTC and `enable_geoparquet_conversion` false, or the job fails: other settings would write other times and types.
-- A key that is in the list twice is read once.
+- A key that is in the list twice, or a file with two names, is read once. Both names are deleted.
+- **Not for files with `arc:tags` or a dedup marker before slice 3:** the output would lose the mark for good.
 - On the same inputs (300,000 rows, text and timestamp times, missing and nested columns, a corrupt file, sorted by tag and time) the output had the same bytes as Go Arc's, and the same files were left.
 - Open: the hold itself (section 11) comes with the manager, the child process with slice 5.
 
