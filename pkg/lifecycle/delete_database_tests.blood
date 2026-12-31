@@ -1,0 +1,381 @@
+namespace lifecycle
+
+/// A store in memory that writes down what is done to it. A directory is there while a key starts
+/// with it, or when it is an entry of its own that ends in `/`. `x.part` is an unfinished upload of `x`.
+struct Bin {
+    keys: Vec<str>
+    /// These cannot be deleted. With `times`, only the first so many tries fail.
+    stuck: Vec<str>
+    times: u64
+    /// Every change, and the calls of `Writers`.
+    log: Vec<str>
+    /// The calls that fail, by name.
+    broken: Vec<str>
+    /// With this change `stopped` becomes `why`.
+    stop_at: str
+    why: server.CancelReason
+    stopped: Option<server.CancelReason>
+    /// How long each deletion takes.
+    slow_ns: u64
+}
+
+fn bin(keys: [str]) -> Bin { Bin { keys: [k.clone() for k in keys], stuck: [], times: 1000, log: [], broken: [], stop_at: "", why: .Stopping, stopped: .None, slow_ns: 0 } }
+
+fn oops(move text: str) -> StoreError { StoreError.Failed { text, shown: "shown" } }
+
+fn check(state: std.sync.Shared<std.sync.Mutex<Bin>>, call: str, deadline: u64) needs { std.sys.Clock } fails { StoreError } {
+    if std.sys.Clock.now() >= deadline { fail oops("context deadline exceeded") }
+    let broken = state.with_mutex { b => b.broken.contains(call) }
+    if broken { fail oops("$call: broken") }
+}
+
+fn change(state: std.sync.Shared<std.sync.Mutex<Bin>>, what: str, key: str) needs { std.sys.Clock } fails { StoreError } {
+    let (ok, stop, slow) = state.with_mutex { mut b =>
+        b.log.push("$what $key")
+        let ok = !(b.stuck.contains(key) && b.times > 0)
+        if !ok { b.times -= 1 }
+        (ok, b.stop_at == "$what $key", b.slow_ns)
+    }
+    if stop { state.with_mutex { mut b => b.stopped = .Some(b.why) } }
+    if slow > 0 { std.sys.Clock.sleep(std.time.Duration { ns: slow.to_i64() }) }
+    if !ok { fail oops("failed to delete file: remove /s/$key: permission denied") }
+    state.with_mutex { mut b => b.keys = [k.clone() for k in b.keys if k != key] }
+}
+
+fn shown_files(state: std.sync.Shared<std.sync.Mutex<Bin>>, prefix: str) -> Vec<str> {
+    state.with_mutex { b => [k.clone() for k in files_under(disk(b.keys), prefix) if !k.ends_with(".part") && !k.contains("/.")] }
+}
+
+layer Store.Bin(state: std.sync.Shared<std.sync.Mutex<Bin>>): Store needs { std.sys.Clock } {
+    fn exists(key: str, deadline: u64) -> bool fails { StoreError } {
+        check(state, "exists", deadline)?
+        check(state, "exists $key", deadline)?
+        state.with_mutex { b => b.keys.contains(key) }
+    }
+    fn list_dirs(prefix: str, deadline: u64) -> Vec<str> fails { StoreError } {
+        check(state, "list_dirs", deadline)?
+        let keys = state.with_mutex { b => b.keys.clone() }
+        let out: Vec<str> = []
+        for key in keys {
+            if !key.starts_with(prefix) { continue }
+            let rest = key[prefix.len()..key.len()]
+            let slash = rest.find("/") ?? continue
+            if !out.contains(rest[0..slash]) { out.push(rest[0..slash].clone()) }
+        }
+        out
+    }
+    fn list(prefix: str, deadline: u64) -> Vec<str> fails { StoreError } {
+        check(state, "list", deadline)?
+        shown_files(state, prefix)
+    }
+    fn has_files(prefix: str, deadline: u64) -> bool fails { StoreError } {
+        check(state, "list", deadline)?
+        !shown_files(state, prefix).is_empty()
+    }
+    fn read(_key: str, _deadline: u64) -> Vec<u8> fails { StoreError } { fail oops("not read here") }
+    fn write(key: str, _bytes: [u8], deadline: u64) fails { StoreError } {
+        check(state, "write", deadline)?
+        state.with_mutex { mut b =>
+            b.log.push("write $key")
+            b.keys.push(key.clone())
+        }
+    }
+    fn delete(key: str, deadline: u64) fails { StoreError } {
+        check(state, "delete", deadline)?
+        change(state, "delete", key)?
+    }
+    fn list_staged(prefix: str, deadline: u64) -> Vec<str> fails { StoreError } {
+        check(state, "list_staged", deadline)?
+        state.with_mutex { b => [k[0..k.len() - 5].clone() for k in b.keys if k.starts_with(prefix) && k.ends_with(".part")] }
+    }
+    fn delete_staged(key: str, deadline: u64) fails { StoreError } {
+        check(state, "delete_staged", deadline)?
+        change(state, "unstage", "$key.part")?
+    }
+    fn list_unusable(prefix: str, deadline: u64) -> Vec<str> fails { StoreError } {
+        check(state, "list_unusable", deadline)?
+        state.with_mutex { b => [k.clone() for k in b.keys if k.starts_with(prefix) && k.ends_with("/.DS_Store")] }
+    }
+    fn remove_dir(path: str, deadline: u64) fails { StoreError } {
+        check(state, "remove_dir", deadline)?
+        state.with_mutex { mut b =>
+            b.keys = [k.clone() for k in b.keys if k != "$path/"]
+            let full = false
+            for k in b.keys { if k.starts_with("$path/") { full = true } }
+            if !full { b.log.push("rmdir $path") }
+        }
+    }
+    fn spelling_error(name: str) -> Option<str> { if name == "D" { .Some("database \"D\" exists in storage as \"d\"") } else { .None } }
+}
+
+/// Writes its calls down in the same log.
+layer Writers.Logged(state: std.sync.Shared<std.sync.Mutex<Bin>>): Writers {
+    fn seal(database: str, budget_ns: u64) -> Sealed fails { Unsealed } {
+        assert budget_ns == 30_000_000_000
+        let broken = state.with_mutex { mut b =>
+            b.log.push("seal $database")
+            b.broken.contains("seal")
+        }
+        if broken { fail Unsealed { text: "disk full" } }
+        // Rows that were still in memory.
+        state.with_mutex { mut b => if b.broken.contains("rows") { b.keys.push("$database/late/f.parquet") } }
+        Sealed { seal: .None }
+    }
+    fn unseal(move sealed: Sealed, gone: bool) {
+        end_empty(move sealed)
+        state.with_mutex { mut b => b.log.push("unseal $gone") }
+    }
+}
+
+const NOW: std.time.Duration = std.time.Duration { ns: 0 }
+
+/// One delete of `name` from `start`. Returns the answer, what is left, and what was done. `held` are
+/// files that another task has locked.
+fn run_delete(move start: Bin, name: str = "d", confirm: str = "true", on: bool = true, held: str = "") -> (str, Vec<str>, Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, compaction.FileLocks } {
+    let state = std.sync.Shared.new_mutex<Bin>(move start)
+    let answer = provide { std.Log.Null, Store.Bin(state), Writers.Logged(state) } {
+        let other: Option<compaction.Hold> = if held.is_empty() { .None } else { try compaction.FileLocks.hold(held, NOW) }
+        let r = answer_delete(name, confirm, on, NOW, || state.with_mutex { b => b.stopped })
+        if move other is .Some(h) { compaction.FileLocks.release(move h) }
+        // The lock is free again, whatever happened.
+        let free: Option<compaction.Hold> = try compaction.FileLocks.hold("", NOW)
+        let locked = if move free is .Some(h) { compaction.FileLocks.release(move h); "" } else { " and still locked" }
+        let after = ""
+        for h in r.headers { if h.name == "Retry-After" { after = " after ${h.value}" } }
+        "${r.status} ${std.text.from_utf8_lossy(r.body.view_of())}$after$locked"
+    }
+    let (left, log) = state.with_mutex { b => (b.keys.clone(), b.log.clone()) }
+    std.sync.Shared.release_mutex<Bin>(move state)
+    (answer, left, log)
+}
+
+const DELETED: str = "Database 'd' deleted successfully"
+
+fn success(files: u64, hot: u64) -> str {
+    "200 {\"cold_files_deleted\":0,\"files_deleted\":$files,\"hot_files_deleted\":$hot,\"message\":\"$DELETED\"}"
+}
+
+test "deleting a database removes everything of it, the marker last" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
+    let (answer, left, log) = run_delete(bin([
+        "d/.arc-database", "d/cpu/1/a.parquet", "d/cpu/1/b.parquet.part", "d/mem/2/", "_schema/d/cpu.parquet", "_compaction_state/hot/d/",
+        "d2/cpu/a.parquet", "_schema/d2/cpu.parquet", "_compaction_state/hot/d2/", "keep/d/a.parquet",
+    ]))
+    assert answer == success(3, 1)
+    assert left == ["d2/cpu/a.parquet", "_schema/d2/cpu.parquet", "_compaction_state/hot/d2/", "keep/d/a.parquet"]
+    assert log == [
+        "seal d", "delete d/cpu/1/a.parquet", "unstage d/cpu/1/b.parquet.part", "delete _schema/d/cpu.parquet", "delete d/.arc-database",
+        "rmdir d/mem/2", "rmdir d/mem", "rmdir d", "rmdir _schema/d", "rmdir _compaction_state/hot/d", "unseal true",
+    ]
+} }
+
+test "refusals come in Go Arc's order and change nothing" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
+    let long = "x".repeat(251)
+    for (name, confirm, on, want) in [
+        ("..", "", false, r#"403 {"error":"Delete operations are disabled. Set delete.enabled=true in arc.toml to enable."}"#),
+        ("..", "", true, r#"400 {"error":"invalid database name \"..\""}"#),
+        (".x", "true", true, r#"400 {"error":"invalid database name \".x\""}"#),
+        (long, "true", true, "400 {\"error\":\"invalid database name \\\"$long\\\"\"}"),
+        ("_schema", "", true, r#"400 {"error":"Confirmation required. Add ?confirm=true to delete the database."}"#),
+        ("d", "TRUE", true, r#"400 {"error":"Confirmation required. Add ?confirm=true to delete the database."}"#),
+        ("_schema", "true", true, r#"403 {"error":"Cannot delete reserved database '_schema'"}"#),
+        ("System", "true", true, r#"403 {"error":"Cannot delete reserved database 'System'"}"#),
+        ("D", "true", true, r#"400 {"error":"database \"D\" exists in storage as \"d\""}"#),
+        ("a%2Fb", "true", true, r#"404 {"error":"Database 'a%2Fb' not found"}"#),
+    ] {
+        let (answer, left, log) = run_delete(bin(["d/m/a.parquet", "_schema/d/m.parquet"]), name, confirm, on)
+        assert answer == want
+        assert left == ["d/m/a.parquet", "_schema/d/m.parquet"]
+        for step in log { assert step.starts_with("rmdir ") || step.contains("seal ") }
+    }
+} }
+
+test "files that another task has locked are not deleted" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
+    for (held, busy) in [("d/m/2026/", true), ("d/", true), ("", false), ("d2/", false)] {
+        let (answer, left, log) = run_delete(bin(["d/m/a.parquet"]), "d", "true", true, held)
+        if busy {
+            assert answer.starts_with("409 {\"error\":\"database deletion rejected: files of database 'd' are being")
+            assert left.len() == 1 && log.is_empty()
+        } else { assert answer.starts_with("200 ") }
+    }
+} }
+
+test "a database that is not there is a 404, and its empty directories go" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
+    let (answer, left, log) = run_delete(bin(["d/m/2026/", "_compaction_state/hot/d/", "e/", "_schema/d/m.parquet", "_schema/e/m.parquet"]))
+    assert answer == r#"404 {"error":"Database 'd' not found"}"#
+    // Column types too, which retention leaves: the next database of this name must not get them.
+    assert left == ["e/", "_schema/e/m.parquet"]
+    assert log[0] == "seal d" && log[log.len() - 1] == "unseal true"
+} }
+
+test "rows still in memory go with the database" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
+    let b = bin(["d/m/a.parquet"])
+    b.broken = ["rows"]
+    let (answer, left, _) = run_delete(move b)
+    assert answer == success(3, 2) && left.is_empty()
+    // Also when no file of it was ever stored.
+    let b = bin([])
+    b.broken = ["rows"]
+    let (answer, left, _) = run_delete(move b)
+    assert answer == success(2, 1) && left.is_empty()
+} }
+
+test "when rows cannot be stored first, nothing is deleted" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
+    let b = bin(["d/m/a.parquet", "d/.arc-database"])
+    b.broken = ["seal"]
+    let (answer, left, log) = run_delete(move b)
+    assert answer == r#"503 {"error":"database deletion rejected: could not flush the rows written before the delete: disk full; retry shortly"} after 30"#
+    assert left.len() == 2 && log == ["seal d"]
+} }
+
+test "a file that stays keeps the marker, and a second delete finishes" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
+    let b = bin(["d/.arc-database", "d/a/1.parquet", "d/b/", "d/b/2.parquet", "_schema/d/a.parquet"])
+    b.stuck = ["d/a/1.parquet"]
+    let (answer, left, log) = run_delete(move b)
+    assert answer == r#"500 {"deleted_count":1,"error":"Partial deletion - some files could not be deleted","errors":["d/a/1.parquet: failed to delete file: remove /s/d/a/1.parquet: permission denied"]}"#
+    assert left == ["d/.arc-database", "d/a/1.parquet", "_schema/d/a.parquet"]
+    // The empty directory next to it is gone, and the database takes rows again.
+    assert log.contains("rmdir d/b") && log[log.len() - 1] == "unseal false"
+    assert run_delete(bin(left)).0 == success(2, 1)
+    // One failure is tried again.
+    let once = bin(["d/a/1.parquet"])
+    once.stuck = ["d/a/1.parquet"]
+    once.times = 1
+    assert run_delete(move once).0 == success(2, 1)
+} }
+
+test "only data files and the marker decide whether the delete worked" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
+    for (key, files) in [("d/m/x.parquet.part", 2u64), ("_schema/d/m.parquet", 3)] {
+        let b = bin(["d/m/a.parquet", "d/m/x.parquet.part", "_schema/d/m.parquet"])
+        b.stuck = [key.clone()]
+        let (answer, left, _) = run_delete(move b)
+        assert answer == success(files, 1) && left.len() == 1 && left[0] == key
+    }
+    let b = bin(["d/.arc-database"])
+    b.stuck = ["d/.arc-database"]
+    let (answer, left, log) = run_delete(move b)
+    assert answer == r#"500 {"deleted_count":0,"error":"Partial deletion - some files could not be deleted","errors":["d/.arc-database: failed to delete file: remove /s/d/.arc-database: permission denied"]}"#
+    // The column types were deleted before it, so ingest must not count on them.
+    assert left.len() == 1 && log[log.len() - 1] == "unseal true"
+    // A file no key can name stays, and the delete still counts.
+    let (answer, left, _) = run_delete(bin(["d/m/a.parquet", "d/.DS_Store"]))
+    assert answer == success(2, 1) && left == ["d/.DS_Store"]
+} }
+
+test "listings that fail" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
+    for (call, want, all_gone) in [
+        ("exists", r#"500 {"error":"Failed to check database"}"#, false), ("list", r#"500 {"error":"Failed to list database files"}"#, false),
+        ("list_staged", success(2, 1), true), ("list_unusable", success(2, 1), true), ("list_dirs", success(2, 1), true), ("remove_dir", success(2, 1), true),
+    ] {
+        let b = bin(["d/m/a.parquet", "d/.arc-database"])
+        b.broken = [call.clone()]
+        let (answer, left, log) = run_delete(move b)
+        assert answer == want && left.is_empty() == all_gone
+        assert log.contains("seal d") == (log.contains("unseal true") || log.contains("unseal false"))
+    }
+} }
+
+test "a server that stops leaves a database that a second delete finishes" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
+    let keys = ["d/.arc-database", "d/a/1.parquet", "d/a/2.parquet", "d/a/3.parquet"]
+    let before = bin(keys)
+    before.stopped = .Some(.ClientGone)
+    let (answer, left, log) = run_delete(move before)
+    assert answer.starts_with("503 ") && left.len() == 4 && log.is_empty()
+    for i in 1..3 {
+        let b = bin(keys)
+        b.stop_at = "delete d/a/$i.parquet"
+        let (answer, left, log) = run_delete(move b)
+        assert answer == "500 {\"deleted_count\":$i,\"error\":\"Partial deletion - some files could not be deleted\",\"errors\":[\"the server is stopping; repeat the delete to finish it\"]}"
+        assert left.contains("d/.arc-database") && left.len() == 4 - i && log[log.len() - 1] == "unseal false"
+        assert run_delete(bin(left)).0.starts_with("200 ")
+    }
+    // Nobody reads the answer, but the delete goes on, as in Go Arc.
+    let gone = bin(keys)
+    gone.stop_at = "delete d/a/1.parquet"
+    gone.why = .ClientGone
+    assert run_delete(move gone).0 == success(4, 3)
+    // Unfinished uploads are left for the second delete too.
+    let staged = bin(["d/a/1.parquet", "d/a/2.parquet", "d/a/3.parquet.part"])
+    staged.stop_at = "delete d/a/1.parquet"
+    assert run_delete(move staged).1 == ["d/a/2.parquet", "d/a/3.parquet.part", "d/.arc-database"]
+    // After the last file there is nothing worth stopping for.
+    let last = bin(keys)
+    last.stop_at = "delete d/a/3.parquet"
+    assert run_delete(move last).0 == success(4, 3)
+} }
+
+test "a delete has 30 seconds for each file, and two more" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
+    let b = bin(["d/a/1.parquet", "d/a/2.parquet"])
+    b.slow_ns = 39_000_000_000
+    assert run_delete(move b).0 == success(3, 2)
+    let b = bin(["d/a/1.parquet", "d/a/2.parquet"])
+    b.slow_ns = 61_000_000_000
+    let (answer, left, _) = run_delete(move b)
+    assert answer.contains("d/.arc-database: context deadline exceeded") && left == ["d/.arc-database"]
+} }
+
+test "the answer names what outside this server uses the files" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("arc-lifecycle-")?
+        defer dir.close() ?? ()
+        let children = compaction.child_lock(dir.path())
+        provide { compaction.FileLocks.Live(children.clone()) } {
+            // A job by hand locks this file for itself.
+            let job = std.sys.Fs.lock_path("$children-held", .Exclusive)?
+            defer std.sys.Fs.Lock.release(move job)
+            let (answer, left, log) = run_delete(bin(["d/m/a.parquet"]))
+            assert answer.starts_with(r#"409 {"error":"database deletion rejected: a compaction job that was started by hand is running; retry when that finishes"}"#)
+            assert left.len() == 1 && log.is_empty()
+        }
+    }
+}
+
+test "column types go in every spelling that is not a database of its own" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
+    let (answer, left, _) = run_delete(bin(["abc/m/a.parquet", "_schema/abc/m.parquet", "_schema/Abc/m.parquet", "_schema/ABC/m.parquet", "ABC/m/a.parquet", "_schema/abcd/m.parquet"]), "abc")
+    assert answer.starts_with("200 ")
+    assert left == ["_schema/ABC/m.parquet", "ABC/m/a.parquet", "_schema/abcd/m.parquet"]
+} }
+
+test "column types of another database stay when it is unclear whether it exists" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
+    let b = bin(["abc/m/a.parquet", "_schema/abc/m.parquet", "_schema/ABC/m.parquet"])
+    b.broken = ["exists ABC/.arc-database"]
+    assert run_delete(move b, "abc").1 == ["_schema/ABC/m.parquet"]
+    // On a volume where both names are one directory, `D` cannot be another database.
+    let b = bin(["d/m/a.parquet", "_schema/D/m.parquet"])
+    b.broken = ["exists D/.arc-database"]
+    assert run_delete(move b).1.is_empty()
+} }
+
+test "a database without a marker gets one before its first file goes" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
+    let keys = ["d/m/a.parquet", "d/m/b.parquet", "_schema/d/m.parquet"]
+    let (_, _, log) = run_delete(bin(keys))
+    assert log[..4] == ["seal d", "write d/.arc-database", "delete d/m/a.parquet", "delete d/m/b.parquet"]
+    // Wherever it ends, what is left is a database or nothing.
+    for broken in ["d/m/a.parquet", "d/m/b.parquet", "d/.arc-database"] {
+        let b = bin(keys)
+        b.stuck = [broken.clone()]
+        let (answer, left, _) = run_delete(move b)
+        assert answer.starts_with("500 ") && left.contains("d/.arc-database")
+        let (again, left, _) = run_delete(bin(left))
+        assert again.starts_with("200 ") && left.is_empty()
+    }
+    // A full disk does not prevent the delete.
+    let full = bin(keys)
+    full.broken = ["write"]
+    let (answer, left, _) = run_delete(move full)
+    assert answer == success(3, 2) && left.is_empty()
+} }
+
+test "a lock that cannot be taken is no reason to show a path" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("arc-lifecycle-")?
+        defer dir.close() ?? ()
+        // A file where the directory should be.
+        std.sys.Fs.write("${dir.path()}/x", b"")?
+        let children = compaction.child_lock("${dir.path()}/x")
+        provide { compaction.FileLocks.Live(children.clone()) } {
+            let (answer, left, log) = run_delete(bin(["d/m/a.parquet"]))
+            assert answer.starts_with(r#"409 {"error":"database deletion rejected: the lock on the files cannot be taken; the server log says why"}"#)
+            assert left.len() == 1 && log.is_empty()
+        }
+    }
+}
