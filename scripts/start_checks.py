@@ -138,7 +138,7 @@ for tier, marker, index in [("cold", False, True), ("cold", False, False), ("hot
         if tier == "cold":
             ok(f"files in cold storage stop the start, without a token, index {index}", code == 1 and "says that 1 data files are in cold storage, for example of \"d/cpu\"" in err and not TOKEN.search(err), (code, end_of(err)))
         elif index:
-            ok(f"Go Arc's index stops the start and names the command, marker {marker}", code == 1 and ("may have gaps" in err) == marker and f"sqlite3 'a.db' 'DROP INDEX {INDEX}'" in err and not TOKEN.search(err.replace(INDEX, "")), (code, end_of(err)))
+            ok(f"Go Arc's index stops the start and names the command, marker {marker}", code == 1 and ("may have gaps" in err) == marker and "make a copy of it first" in err and "Go Arc makes it again" in err and f"sqlite3 'a.db' 'DROP INDEX {INDEX}'" in err and not TOKEN.search(err.replace(INDEX, "")), (code, end_of(err)))
             db = sqlite3.connect(os.path.join(where, "a.db"))
             db.execute(f"DROP INDEX {INDEX}")
             db.close()
