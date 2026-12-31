@@ -281,7 +281,7 @@ Config: section 2. License: `license.Gate.allows(.Rbac)`, asked per request. Met
 Audit: reads the token from the request. Shutdown: auth closes at priority 70, after HTTP, ingest and compaction, before storage.
 When auth is off, the unit that needs the database opens it with the same directory, mode and pragma rules.
 
-## 11. Cluster seams (not in this unit's slices)
+## 11. Clustering is not ported
 
 `RaftProposer`, `ClusterTokenView`, `NodeLocalTokenView`, `Apply*`, `TokenForForward`, `authenticateForwarded`, `?node=` and the `TokenCode*`
 errors (`token_node_local.go`: 409; `not_caught_up`, `node_id_unknown`, `not_materialised_here` 503 with `Retry-After: 5`; `invalid_node` 400).
@@ -327,7 +327,7 @@ Differences to handle:
 6. **In-memory databases are not supported** as `auth.db_path`: a file with that name would be created. Go passes `:memory:` through to SQLite.
 7. An error of the database during a token check gives 401, as in Go, but the log text of the SQLite error differs.
 8. A leftover `-journal` file next to the database is set to 0600 too. Go does this for `-wal` and `-shm` only.
-9. `/api/v1/internal/cache/invalidate` is not public yet, so without a token it answers 401, where a standalone Go server answers 404. It comes with clustering.
+9. `/api/v1/internal/cache/invalidate` is not public yet, so without a token it answers 401, where a standalone Go server answers 404. The route belongs to clustering, which is not ported.
 10. When a handler ignores its cancel flag until the time for the stop is over, the server ends at once with status 1, and up to 256 queued
    `last_used_at` times are lost. Go still writes them.
 11. `rfc3339` prints a year above 9999 or an offset of 24 hours. Go's JSON encoder fails on those.
@@ -385,4 +385,3 @@ queued `last_used_at` times, then close the database.
    `__legacy__` rows are limited, see difference 20.
 8. **RBAC enforcement**: manager, caches, resource doors, membership GET and DELETE. See deliberate difference 1.
 9. **RBAC management** behind the license gate, membership POST.
-10. Cluster seams, with the cluster unit.
