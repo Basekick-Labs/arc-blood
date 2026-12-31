@@ -1,0 +1,247 @@
+/// Runs the retention policies by a schedule, or when an administrator asks for it. Both need a license, at the start and again
+/// each time. Go Arc: `internal/scheduler/retention_scheduler.go` and `internal/api/scheduler.go`.
+namespace lifecycle
+
+pub const SCHEDULER_STATUS: u32 = 850
+pub const RELOAD_QUERIES: u32 = 851
+pub const TRIGGER_RETENTION: u32 = 852
+
+/// They exist also when both schedulers are off, and then say why.
+pub fn scheduler_routes(mut b: server.Routes) fails { server.RouteError } {
+    b.add(.Get, "/api/v1/schedulers", SCHEDULER_STATUS, .Authenticated)?
+    b.add(.Post, "/api/v1/schedulers/cq/reload", RELOAD_QUERIES, .Admin)?
+    b.add(.Post, "/api/v1/schedulers/retention/trigger", TRIGGER_RETENTION, .Admin)?
+}
+
+/// `text` is as configured, and `zone` the time zone of the server.
+pub struct RetentionTimer { pub text: str, pub schedule: cron.Schedule, pub zone: time.TimeZone }
+
+/// Call it once, at the start. `.None` without a license, or when the schedule cannot be read: then there is no scheduler until
+/// the next start, and the server starts all the same.
+pub fn retention_timer(given: str, zone: time.TimeZone) -> Option<RetentionTimer> needs { license.Gate, std.Log, std.sys.Fs } {
+    if !license.Gate.allows(.RetentionScheduler) {
+        std.Log.info("Retention automatic scheduling requires enterprise license")
+        return .None
+    }
+    let text = if given.is_empty() { "0 3 * * *" } else { given.clone() }
+    match try cron.load(text, zone) {
+        .Ok(schedule) => .Some(RetentionTimer { text, schedule, zone: zone.clone() }),
+        .Err(e) => {
+            std.Log.error("Failed to create retention scheduler", [.Str("schedule", text), .Str("error", e.message)])
+            .None
+        }
+    }
+}
+
+/// When it fires next, as Go writes a local time.
+priv fn RetentionTimer.next_run(t: RetentionTimer) -> str needs { std.sys.Clock } {
+    let .Some(f) = t.schedule.next(std.sys.Clock.wall(), t.zone) else { return "0001-01-01T00:00:00Z" }
+    gocompat.rfc3339_nano_at(f.unix_secs.saturating_mul(1_000_000_000), f.offset_secs)
+}
+
+/// In nanoseconds since 1970. `.None` for a schedule that never fires again.
+priv fn RetentionTimer.fire_after(t: RetentionTimer, ns: i64) -> Option<i64> {
+    let .Some(f) = t.schedule.next(std.time.Timestamp { ns }, t.zone) else { return .None }
+    .Some(f.unix_secs.saturating_mul(1_000_000_000))
+}
+
+/// `busy`: a cycle runs. `halted`: the server stops.
+struct Cycles { busy: std.sync.Atomic<bool>, halted: std.sync.Atomic<bool> }
+
+fn Cycles.new() -> Cycles { Cycles { busy: std.sync.Atomic.new(false), halted: std.sync.Atomic.new(false) } }
+
+/// False while another cycle runs.
+fn Cycles.claim(c: Cycles) -> bool { !c.busy.swap(true, .SeqCst) }
+fn Cycles.release(c: Cycles) { c.busy.store(false, .SeqCst) }
+
+/// The time that all policies of a scheduled cycle have together. A trigger has no limit.
+const CYCLE_LIMIT_NS: u64 = 1_800_000_000_000
+const LOOK_AT_CLOCK: std.time.Duration = std.time.Duration { ns: 500_000_000 }
+
+/// The background task. It ends when its scope is cancelled or `c.halted` is set, a running cycle between two files.
+fn follow_retention(s: Settings, c: Cycles)
+    needs { license.Gate, sql.Db, Store, FileAges, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+{
+    if !s.retention { return }
+    close_left_runs(s)
+    let .Some(t) = s.retention_timer else { return }
+    std.Log.info("Retention scheduler started", [.Str("schedule", t.text), .Str("next_run", t.next_run())])
+    let seen = std.sys.Clock.wall().ns
+    let due = t.fire_after(seen)
+    while (try std.tasks.sleep(LOOK_AT_CLOCK)) is .Ok(_) && !c.halted.load(.SeqCst) {
+        let now = std.sys.Clock.wall().ns
+        // The clock was set back: the next time may be far away without a reason.
+        if now < seen { due = t.fire_after(now) }
+        seen = now
+        let .Some(at) = due else { continue }
+        if now < at { continue }
+        scheduled_cycle(s, c)
+        let after = std.sys.Clock.wall().ns
+        if t.fire_after(at) is .Some(missed) && missed <= after { std.Log.warn("Retention tick skipped: previous cycle still running", [.Str("schedule", t.text)]) }
+        due = t.fire_after(after)
+        seen = after
+    }
+}
+
+fn scheduled_cycle(s: Settings, c: Cycles)
+    needs { license.Gate, sql.Db, Store, FileAges, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+{
+    if !license.Gate.allows(.RetentionScheduler) {
+        std.Log.warn("Valid enterprise license required, skipping retention execution")
+        return
+    }
+    if !c.claim() {
+        std.Log.warn("Retention tick skipped: previous cycle still running")
+        return
+    }
+    defer c.release()
+    std.Log.info("Triggering scheduled retention")
+    let end = std.sys.Clock.now().saturating_add(CYCLE_LIMIT_NS)
+    // Each policy has its own line about what went wrong.
+    let _ = run_all(s, { => c.halted.load(.SeqCst) || std.tasks.scope_cancelled() || std.sys.Clock.now() >= end })
+}
+
+/// Runs all active policies, in the SQLite file that has them. Returns the last failure, or "".
+fn run_all(s: Settings, stop: || -> bool from {}) -> str
+    needs { sql.Db, Store, FileAges, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
+{
+    let .Some(path) = s.retention_file else { return run_policies(stop) }
+    if missing_file(path) is .Some(_) { return "The database file is gone; see the log" }
+    try {
+        provide { sql.sqlite.Open(path, readers: 1, busy_ms: BUSY_MS) } { run_policies(stop) }
+    } catch { e => {
+        let why = std.text.show(e)
+        std.Log.error("Failed to get active retention policies", [.Str("error", why)])
+        why
+    } }
+}
+
+fn run_policies(stop: || -> bool from {}) -> str
+    needs { sql.Db, Store, FileAges, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock }
+{
+    let started = std.sys.Clock.now()
+    let policies = active_retention_policies() catch { e => {
+        let why = "$e"
+        std.Log.error("Failed to get active retention policies", [.Str("error", why)])
+        return why
+    } }
+    if policies.is_empty() {
+        std.Log.info("No active retention policies to execute")
+        return ""
+    }
+    std.Log.info("Executing retention policies", [.Uint("policy_count", policies.len())])
+    let last = ""
+    let (deleted, good, bad): (i64, u64, u64) = (0, 0, 0)
+    for p in policies {
+        match try run_retention(p.id, false, RUN_LOCK_WAIT, RUN_READER_WAIT, stop) {
+            .Ok(r) => {
+                good += 1
+                deleted = deleted.saturating_add(r.rows)
+            }
+            .Err(e) => {
+                bad += 1
+                last = e.text.clone()
+                std.Log.error("Retention policy execution failed", [.Int("policy_id", p.id), .Str("policy_name", p.name), .Str("error", e.text)])
+                // The next cycle does the rest.
+                if e.interrupted { break }
+            }
+        }
+    }
+    std.Log.info("Retention cycle completed", [.Uint("success_count", good), .Uint("error_count", bad), .Int("total_deleted", deleted), .Int("duration_ms", elapsed_ms(started))])
+    last
+}
+
+/// A server that was killed leaves its runs as `running`.
+fn close_left_runs(s: Settings) needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let why = match s.retention_file {
+        .None => match try end_left_runs() { .Ok(_) => "", .Err(e) => std.text.show(e) },
+        .Some(path) => if !(std.sys.Fs.exists(path) ?? true) { "" } else { try {
+            provide { sql.sqlite.Open(path, readers: 1, busy_ms: BUSY_MS) } { end_left_runs()? }
+            ""
+        } catch { e => std.text.show(e) } },
+    }
+    if !why.is_empty() { std.Log.warn("Cannot end the retention executions of an earlier server in the history", [.Str("error", why)]) }
+}
+
+/// Runs that began in this process end with a status of their own.
+fn end_left_runs() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE retention_executions SET status = 'interrupted', error_message = 'the server ended during this run; the next run finishes the rest' WHERE status = 'running'", [])?
+}
+
+@derive(std.Json)
+struct NotRunning { enabled: bool, reason: str }
+
+/// The fields are in the order of Go's map.
+@derive(std.Json)
+struct RetentionStatus { license_valid: bool, next_run: str, running: bool, schedule: str }
+
+@derive(std.Json)
+struct StatusOff { cq_scheduler: NotRunning, retention_scheduler: NotRunning }
+
+@derive(std.Json)
+struct StatusOn { cq_scheduler: NotRunning, retention_scheduler: RetentionStatus }
+
+@derive(std.Json)
+struct Done { message: str }
+
+const NO_LICENSE: str = "Enterprise license required"
+
+/// Why a scheduler does not run, and the status of a refusal.
+fn queries_not_running() -> (u16, str) needs { license.Gate } {
+    if !license.Gate.allows(.CqScheduler) { return (403, NO_LICENSE.clone()) }
+    (503, "CQ feature not enabled (continuous_query.enabled=false), or the scheduler failed to start (see the startup log)")
+}
+
+fn retention_not_running() -> (u16, str) needs { license.Gate } {
+    if !license.Gate.allows(.RetentionScheduler) { return (403, NO_LICENSE.clone()) }
+    (503, "Retention feature not enabled (retention.enabled=false), or the scheduler failed to start (see the startup log)")
+}
+
+/// Answers the routes above.
+fn handle_schedulers(req: server.Request, s: Settings, c: Cycles) -> server.Response
+    needs { license.Gate, sql.Db, Store, FileAges, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
+{
+    match req.route_id {
+        SCHEDULER_STATUS => scheduler_status(s),
+        RELOAD_QUERIES => {
+            let (status, reason) = queries_not_running()
+            std.Log.warn("CQ scheduler reload requested but the scheduler is not running", [.Str("reason", reason)])
+            error_answer(status, "CQ scheduler is not running: $reason")
+        }
+        // A client that leaves does not stop it, as with a single policy.
+        TRIGGER_RETENTION => trigger_retention(s, c, || c.halted.load(.SeqCst) || req.cancel.server_stopping()),
+        _ => error_answer(404, "Not Found"),
+    }
+}
+
+fn scheduler_status(s: Settings) -> server.Response needs { license.Gate, std.sys.Clock } {
+    let cq_scheduler = NotRunning { enabled: false, reason: queries_not_running().1 }
+    let .Some(t) = s.retention_timer else {
+        return json_answer(200, StatusOff { cq_scheduler, retention_scheduler: NotRunning { enabled: false, reason: retention_not_running().1 } })
+    }
+    json_answer(200, StatusOn { cq_scheduler, retention_scheduler: RetentionStatus { license_valid: license.Gate.allows(.RetentionScheduler), next_run: t.next_run(), running: true, schedule: t.text.clone() } })
+}
+
+fn trigger_retention(s: Settings, c: Cycles, stop: || -> bool from {}) -> server.Response
+    needs { license.Gate, sql.Db, Store, FileAges, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
+{
+    if s.retention_timer is .None {
+        let (status, reason) = retention_not_running()
+        std.Log.warn("Retention trigger requested but the scheduler is not running", [.Str("reason", reason)])
+        return error_answer(status, "Retention scheduler is not running: $reason")
+    }
+    // It can have ended since the start.
+    if !license.Gate.allows(.RetentionScheduler) {
+        std.Log.warn("Valid enterprise license required for retention trigger")
+        return error_answer(403, "Retention trigger refused: retention: the license does not include the retention scheduler")
+    }
+    if !c.claim() {
+        std.Log.warn("Manual retention trigger rejected: a cycle is already running")
+        return error_answer(409, "Retention trigger refused: retention: a cycle is already running")
+    }
+    defer c.release()
+    std.Log.info("Manual retention trigger")
+    let why = run_all(s, stop)
+    if !why.is_empty() { return error_answer(500, "Retention trigger failed: $why") }
+    json_answer(200, Done { message: "Retention triggered successfully" })
+}
