@@ -1,0 +1,92 @@
+# Core: configuration, logging, metrics
+
+Reference: Go Arc `047188b2`. **[O]** = observed by running it (or a Blood 0.0.28 program) on macOS arm64; **[R]** = read only. Paths are under `internal/` unless they start with `cmd/`.
+Every key with its variable and default: [config-keys.md](config-keys.md). The HTTP server is in [server.md](server.md), the WAL in [wal.md](wal.md).
+
+## 1. Loading configuration (`config/config.go:1430`)
+
+Order: environment, then file, then default. The file is `arc.toml`, searched in `.`, `/etc/arc/`, `$HOME/.arc/`; the first one found wins. Go also accepts other extensions but parses all of them as TOML. No file is fine; a broken file is fatal.
+If a second file exists further down the search path, a warning names both (`config/config_file.go:28-80`).
+
+**Bad values are not errors.** Go coerces them silently, and only the explicit checks in section 2 stop startup. Copy this table; Blood's `config` package is stricter, so read raw strings and convert here. All [O]:
+
+| Input | Result |
+|---|---|
+| empty variable | treated as not set |
+| integer variable: `abc`, `12.5`, ` 5000` (leading space), too large | 0 |
+| integer variable: `0x10`, `010`, `1_000` | 16, 8 (octal), 1000 |
+| integer variable `-1` | -1 |
+| boolean variable: `T`, `1`, `true` | true (Go `ParseBool` list) |
+| boolean variable: `yes`, `TrUe`, `1.0` | **false** |
+| list variable `a,b c` | split on whitespace, not commas: `a,b` and `c` |
+| file: `port = "9001"`, `read_timeout = 12.9`, `buffer_size = true` | 9001, 12, 1 |
+| file: `idle_timeout = "x"` | 0 |
+| file: table and key names in another case (`[Log] Level`) | accepted |
+| size `1.5gb` | 1610612736 |
+
+Consequences worth a test: `ARC_SERVER_PORT=abc` starts on a random port, and `ARC_WAL_ENABLED=yes` runs without a WAL.
+
+Sizes (`ParseSize`): B, KB, MB, GB, base 1024, any case, fractions with a unit, no TB. `database.memory_limit` needs a unit and also takes TB (3770-3777). `server.max_payload_size` at or below 0 becomes 1 GB with a warning.
+
+Secrets: `ARC_EDGE_SYNC_SPOKE_SECRET` and `ARC_EDGE_SYNC_HUB_TOKEN` come only from the environment. `auth.platform_token` and those two are refused in the file (2530-2543).
+Tokens are trimmed with a warning, refused when only whitespace, and need at least 32 bytes (3433-3526). No message may contain a value of an `auth.*` key.
+
+## 2. Validation [R unless marked]
+
+Failure prints `Failed to load config: <text>` on stderr and exits 1; TLS problems print `TLS configuration error: <text>` [first O]. Rules of this unit; the other rules in `config.go` (find them with `grep -n fmt.Errorf`) belong to the unit that owns the key.
+
+- `wal.ack_mode`: `wal.ack_mode must be auto, queued or durable, got "bogus"` [O]. `auto` is durable with the WAL on, queued with it off [O].
+- WAL numbers (2019-2087): `recovery_interval_seconds` > 0; `ack_timeout`, `disk_min_free_mb`, `max_directory_mb` >= 0; a non-zero `max_directory_mb` below 4 x `max_size_mb` is raised to that, with a warning.
+- `flight_sql.port` is 1..65535 and not `server.port` (2779-2782). `query.max_sql_length` has bounds (2762-2768). `telemetry.instance_id` must be a real UUID (3392-3398).
+- TLS (4013-4050): certificate and key set and readable.
+
+Paths that Go resolves from the working directory, such as `storage.local_path`, are made absolute while loading.
+
+**Features that are not ported.** Every section is parsed and validated as in Go. When a feature is enabled that the port does not have yet, startup fails with a message that names the key. The unit that adds the feature removes its refusal.
+
+Loading returns the config plus a list of warnings, logged after the logger exists.
+
+## 3. Startup order (`cmd/arc/main.go`) [R]
+
+`compact` subcommand → load and validate → logger → `Starting Arc...` → warnings → WAL space reserve (before anything writes) → pending database restores → licence → metrics → shutdown coordinator → DuckDB, storage, WAL writer, ingest buffer, WAL recovery, WAL maintenance → auth and other units → routes → ready flag → listen → `Arc is ready!`.
+
+In the port, `app/` adds the shared metadata database after validation, as agreed with auth: prepare the file, open it once, run each unit's migrations, fork each unit's background task, then listen. `retention.db_path` and `continuous_query.db_path` may name another file; then a second database is opened, one per distinct file.
+
+## 4. Logging (`logger/`)
+
+- `log.level`: debug, info, warn/warning, error, fatal, panic; anything else is info. `log.format`: `json` on stdout, or `console` (coloured text) [both O].
+- JSON line, in this order: `level`, fields, `time` (RFC 3339, whole seconds, local offset), `caller` (`file:line`), `message`. `component` can appear twice in one line, for example `"component":"server","component":"api-server"` [O]. The port writes it once, with the inner value, and leaves out `caller`, since Blood has no call-site value at run time [to confirm].
+- Requests are logged only for status 400 and up: Warn for 4xx, Error for 5xx.
+- The last 10,000 lines are kept for `GET /api/v1/logs` (admin). Query: `limit` 1..1000 (100), `since_minutes` 1..1440 (60), `level` ("at or above"); invalid values are ignored; newest first. Entries: `timestamp`, `level` (upper case), `component` and `caller` when set, `message` (`logger/buffer.go:12-16`). Go re-parses its own text, which cuts messages at an escaped quote and loses console lines; the port stores the fields instead.
+
+## 5. Metrics (`metrics/`)
+
+- `GET /metrics`: `text/plain; version=0.0.4; charset=utf-8`, or the JSON snapshot when `Accept` is exactly `application/json`. `GET /api/v1/metrics`: the snapshot plus `timestamp`. `/memory`, `/query-pool`, `/endpoints` and `/timeseries/:type` below it. All need a token unless `auth.metrics_public`, which opens the two prefixes.
+- Text form (`metrics.go:1800`, `appendMetric` 2719): `# HELP`, `# TYPE`, then `name value`. Numbers: integers without a point, otherwise six decimals, **cut, not rounded** (2764). What Go prints for NaN or infinity is untested.
+- Go has 240 metric families: 159 counters, 74 gauges, 7 histograms [O]. HTTP latency buckets: 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, +Inf seconds. Each unit registers its own families when its slice lands; names and help texts come from `PrometheusFormat`, verbatim.
+- Go runtime values (goroutines, GC, heap classes) have no Blood equivalent. The port keeps every field, so dashboards do not lose keys: resident memory where a field means "memory in use", 0 for the others.
+- Time series: one ring per type, `retention_minutes x 60 / interval_seconds` points (30 min, 5 s → 360). A point is `{"timestamp":...,"values":{...}}`; the key lists are in `timeseries.go:115-205`. An unknown type is 400; no data is `null` [O].
+
+## 6. Shared JSON rules
+
+Maps are written with sorted keys, structs in field order. `time` in `/health` and `/ready` is UTC with whole seconds; log and time-series times carry the local offset. `uptime` is a Go duration string (`5.062499958s`), `uptime_sec` a float. `<`, `>` and `&` are written as `\u003c`, `\u003e`, `\u0026`.
+
+`/health`: `{"status":"ok","storage":{"hot":{"backend":"local","credentials":"none","state":"ok","last_write":"ok","consecutive_write_failures":0,"last_write_ok_at":"..."}},"time":"...","uptime":"...","uptime_sec":5.06}` [O]; `license` and `tiering` appear when they apply [R]. `/ready`: `status`, `time`, `uptime_sec`; `/ready/write` and `/ready/read`: `status`, `time` [O]. Not ready is 503 `{"status":"not_ready","time","reason"[,"tier"]}` [R]. Reasons and their texts: `api/server.go`, readiness handlers.
+
+## 7. Telemetry (`telemetry/`): specified, not implemented
+
+Go sends a report at startup and every 24 h (`telemetry.enabled`, on by default) with an instance id kept in `<data_dir>/.instance_id`, version, OS, CPU, memory, enabled features and client installation ids. **The port sends nothing**, creates no id file, and accepts the `telemetry.*` keys without effect. When `telemetry.enabled` is true it logs once that this build has no telemetry.
+
+## 8. Needed from other units
+
+- **storage**: hot and cold state for `/health` and credential state for `/ready`.
+- **auth**: `validate`, the access check for the logs and metrics routes.
+- **query**: pool numbers for `/api/v1/metrics/query-pool`.
+- **every unit**: its config rules, its metric families, and `run_background()` where it has one.
+
+## 9. Slices
+
+1. Loader with the coercion table, warnings, the generated key list, server and log keys, TLS and token checks.
+2. Logger, request logging, `/api/v1/logs`.
+3. Metric registry, text and JSON forms, HTTP and process families, time series.
+4. Remaining rules as their units land.
