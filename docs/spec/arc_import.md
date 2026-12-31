@@ -193,17 +193,18 @@ A Parquet file is read by DuckDB, in an instance that only imports use:
   must be the number in the footer.
 - Statements have only the path that the port made and the positions of the columns, no name from the file.
 
-**Known limit, memory of the process.** The rows that an import has read, and those that wait in the buffer, take more memory than their
-text, and are not held to a limit of the process. Measured on Linux with 2 CPUs and glibc, with a file of 300,000 rows and
-300 text columns (45 MB as Parquet, 345 MB as CSV), the highest resident size of the server:
+**Known limit, memory of the process.** The rows that an import has read count against its window of 128 MB, and those that wait in the
+buffer against 256 MB for each import, or `ingest.max_buffered_bytes`; both with about what they take in memory. Beside them there are the
+upload, DuckDB's share, one batch, the files that are being written, and what the C library keeps, so there is no fixed limit for the
+process. Measured on Linux with glibc and 2 GB of memory, with a file of 300,000 rows and 300 text columns, the highest resident size of
+the server in three runs with 2 CPUs and three with 6:
 
-| Import | In 6 GB | In 2 GB |
+| Import | As it is | With `MALLOC_ARENA_MAX=2` |
 |---|---|---|
-| the Parquet file | 3.6 GB | the system ends the server |
-| the Parquet file twice at once | 4.9 GB | |
-| the CSV file | 1.6 GB | 1.5 GB |
+| Parquet, 45 MB | the system ends the server | 1.1 to 1.4 GB |
+| CSV, 345 MB | 1.6 GB | 1.1 to 1.2 GB |
 
-The heap of glibc is part of it: with `MALLOC_ARENA_MAX=1` the Parquet file takes 1.6 GB, and passes in 2 GB.
+glibc keeps up to eight heaps for each processor, and memory that is free in one of them is of no use to a thread with another.
 With 1 GB of memory imports get 102 MB for DuckDB; a file that needs more is answered with 413.
 
 A line protocol file is read in the same two passes. A gzip file is unpacked piece by piece in both, so its content is never
