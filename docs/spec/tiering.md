@@ -155,12 +155,25 @@ An older or lost **`arc.db`** changes nothing about the files. Policies and `tie
 
 **While the operator has to decide**, for one table or for all, it is as with a list that cannot be read: queries answer 503, and compaction, retention, DELETE, the deletion of a database, moves and backup leave the files alone. Writes go on.
 
-**The data directory is lost** and the bucket is not. `_arc_tiering/state.json` in the hot store says that this server has used the cold store, under which random id. When a cold store is in the settings and that file is missing, the server asks it once:
+**Who may change the store** (`pkg/tiering/owner.blood`; built, and used once files can move). Two servers must not change one store, because each would delete objects that the other one still counts. Each start takes the store with a new random token:
 
-- It is empty: write the file, and the same id to `_arc_tiering/owner.json` there.
-- It has an owner or data files, or cannot be reached: the server notes in `state.json` that it waits for a decision, and since when. The operator chooses with `reconcile`: **take over** the lists in the cold store, or **ignore** what is there. Taking over is possible while all hot files are newer than that note. Afterwards each table with objects that no list names waits for a decision of its own.
+1. It writes the token to `next` in `_arc_tiering/state.json` in the hot store, and syncs that.
+2. It writes the token to `_arc_tiering/owner.json` in the cold store, on the condition that this is still the version that it has read.
+3. It writes the token as `token` to `state.json`, and `next` is empty again.
 
-**Clones.** `state.json` and `owner.json` have a counter that goes up at each start, first noted in the one, then written to the other. Before each batch the server compares them. `owner.json` is written only if it is still the version that was read, so of two servers exactly one wins. When a clone or a restored copy starts, the numbers part, and the one that is behind neither uploads nor deletes, hot copies in step 7 included, and refuses to move back, until an operator claims the store. It still reads its cold files. Between the comparison and the next request there is a gap: an upload in it harms nobody, since its name is new; a delete in it can take an object that the other one still counts, which then answers 503. The hardware is not asked: it changes with a container and stays the same in a copied VM.
+A server may take the store when the token there is its `token` or one of `next`. Before each batch and each delete it asks whether the token is still the one of this process.
+
+| Then | |
+|---|---|
+| killed after 1 or 2, or the answer was lost | the next start knows both tokens again. Requests that were given up name an older version, so they come to nothing once the store is taken |
+| **a clone**, or an old copy that was put back | the one that started last has the store. The other finds another token: it neither uploads nor deletes, hot copies in step 7 included, and refuses to move back, until an operator claims the store. It still reads its cold files |
+| both start at once | one write wins |
+| the store has no owner, but this server had it | another bucket or prefix, or somebody has emptied it: the operator decides |
+| the store ignores conditions on a write | nothing is moved. It is tried out at each start, before 1, with small objects under `_arc_tiering/probe/`. A store that looks first and writes later is not found out |
+
+A counter would not do: two clones that start at once would both note the next number, and the one that loses would then find its own number there. Between the question and the next request there is a gap: an upload in it harms nobody, since its name is new; a delete in it can take an object that the other one still counts, which then answers 503. The hardware is not asked: it changes with a container and stays the same in a copied VM. `state.json` is in no backup. `owner.json` is never deleted.
+
+**The data directory is lost** and the bucket is not. The first start with a cold store in the settings notes the time in `state.json`, whether the store answers or not. An empty store is taken. One with an owner or with data waits for the operator, who chooses with `reconcile`: **take over** the lists in the cold store, or **ignore** what is there. Taking over is possible while all hot files are newer than that time. Afterwards each table with objects that no list names waits for a decision of its own.
 
 **Taking over from Go Arc:** Go Arc's tiering makes the index `idx_tier_migrations_started_normalized` on an expression, and Blood's SQLite does not write to a database with one. The start stops and names the command that removes it; Go Arc makes it again. Then, at each start, before the routes' copy is written, `tier_files` is compared with the lists, because Go Arc can have run in between.
 

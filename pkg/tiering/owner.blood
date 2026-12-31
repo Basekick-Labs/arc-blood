@@ -1,0 +1,125 @@
+/// Which server may change the cold store. `docs/spec/tiering.md`, section 5.
+///
+/// Two servers must not change one store: each would delete objects that the other one still counts. So each start takes
+/// the store with a new random token, noted here first and then written there. Whoever finds another token there has
+/// been replaced: it is a copy of the server that has it now, or was put back from an old copy.
+namespace tiering
+
+/// In the hot store.
+const STATE: str = "_arc_tiering/state.json"
+/// In the cold store. It is never deleted, because an older request to create it could still arrive then.
+const OWNER: str = "_arc_tiering/owner.json"
+priv const PROBES: str = "_arc_tiering/probe"
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+struct OwnState {
+    version: i64 = 1
+    /// When this server first saw the cold store in its settings, in Unix seconds.
+    since: i64
+    /// The token that the store had for certain, or "".
+    token: str = ""
+    /// Tokens whose write may have happened, or may still happen.
+    next: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StoredOwner {
+    version: i64
+    token: str
+    /// Other bytes for each write: equal ones would have the same version in the store.
+    salt: str
+}
+
+@derive(Eq, Show)
+enum NotOwner {
+    /// Only the operator can change that.
+    Refused(str),
+    /// Asking again later can succeed.
+    Later(str),
+}
+
+priv const OTHER: str = "another server has taken this cold store since, or this data directory is an older copy"
+priv const FULL: str = "the cold store has data already, and this data directory has never used it"
+priv const EMPTIED: str = "the cold store has no owner, although this server had taken it: it is another bucket or prefix, or somebody has emptied it"
+
+/// Notes when the cold store was first seen, once. The operator can take over the lists in it only while all hot files are
+/// newer than that, so this must happen before the first of them is written, whether the store answers or not.
+fn note_first_look() needs { storage.Storage, std.sys.Clock } fails { NotOwner } {
+    if read_state()? is .None { write_state(OwnState { since: std.sys.Clock.wall().ns / 1_000_000_000 })? }
+}
+
+/// Takes the store for this process, and returns its token for [[still_owner]]. `mine` is the token of an earlier try of
+/// this process, or "". `by_hand`: the operator says that the store belongs to this server, whatever is in it.
+fn take_store(mut mine: str, by_hand: bool) needs { storage.Storage, std.sys.Clock, std.sys.Random } fails { NotOwner } {
+    note_first_look()?
+    let state = read_state()? ?? fail NotOwner.Later("$STATE is gone")
+    let salt = random_text()?
+    // Two servers that ask at once would answer each other.
+    let keeps = storage.keeps_conditions(.Cold, "$PROBES/$salt") catch { e => fail NotOwner.Later(e.text) }
+    if !keeps { fail NotOwner.Refused("the cold store ignores the conditions If-Match and If-None-Match, so two servers could change it at once without knowing") }
+    // Again when an own write that was given up arrives in between.
+    for _ in 0..3 {
+        let found = storage.Storage.read_version(.Cold, OWNER) catch { e => fail NotOwner.Later(e.text) }
+        let there = if found is .Some(f) { decode_owner(f.data)? } else { "" }
+        if !by_hand { check_owner(state, there)? }
+        if mine.is_empty() { mine = random_text()? }
+        // Before the store has it: after a kill in between, this server must know it again. The others stay, because a
+        // request that was given up can still arrive.
+        if !state.next.contains(mine) { state.next.push(mine.clone()) }
+        write_state(state)?
+        let version: Option<str> = if found is .Some(f) { .Some(f.version.clone()) } else { .None }
+        let body = gocompat.encode(StoredOwner { version: 1, token: mine.clone(), salt: random_text()? })
+        let stored = storage.Storage.write_if(.Cold, OWNER, version, std.bytes.of_str(body)) catch { e => fail NotOwner.Later(e.text) }
+        if stored is .Some(_) {
+            write_state(OwnState { token: mine.clone(), next: [], ..state })?
+            return
+        }
+    }
+    fail NotOwner.Later("others change $OWNER in the cold store at the same time")
+}
+
+/// Whether `there`, the token in the store, lets this server go on.
+priv fn check_owner(s: OwnState, there: str) needs { storage.Storage } fails { NotOwner } {
+    if !there.is_empty() {
+        if there == s.token || s.next.contains(there) { return }
+        fail NotOwner.Refused(if s.token.is_empty() && s.next.is_empty() { FULL } else { OTHER })
+    }
+    if !s.token.is_empty() { fail NotOwner.Refused(EMPTIED) }
+    if has_data()? { fail NotOwner.Refused(FULL) }
+}
+
+/// Whether something is in the store that this server has not put there.
+priv fn has_data() -> bool needs { storage.Storage } fails { NotOwner } {
+    let top = storage.Storage.list_level(.Cold, "") catch { e => fail NotOwner.Later(e.text) }
+    if !top.files.is_empty() || top.dirs.any({ d => d != "_arc_tiering" && d != storage.WRITE_CHECK_ROOT }) { return true }
+    if !top.dirs.contains("_arc_tiering") { return false }
+    let own = storage.Storage.list_level(.Cold, "_arc_tiering/") catch { e => fail NotOwner.Later(e.text) }
+    own.dirs.any({ d => d != "probe" }) || own.files.any({ f => f != "owner.json" })
+}
+
+/// Asks before each batch and before each delete. Between the answer and the next request there is a gap: see the spec.
+fn still_owner(mine: str) needs { storage.Storage } fails { NotOwner } {
+    let found = storage.Storage.read_version(.Cold, OWNER) catch { e => fail NotOwner.Later(e.text) }
+    let .Some(f) = found else { fail NotOwner.Refused(EMPTIED) }
+    if mine.is_empty() || decode_owner(f.data)? != mine { fail NotOwner.Refused(OTHER) }
+}
+
+/// `.None` when this data directory has never had a cold store.
+fn read_state() -> Option<OwnState> needs { storage.Storage } fails { NotOwner } {
+    let body = storage.Storage.read(.Hot, STATE) catch { e => if e.kind == .ObjectNotFound { return .None } else { fail NotOwner.Later("$STATE: ${e.text}") } }
+    let s = try { std.json.decode<OwnState>(std.text.from_utf8(body)?)? } catch { _ => fail NotOwner.Refused("$STATE cannot be read. Nothing is known about the cold store without it") }
+    if s.version != 1 { fail NotOwner.Refused("$STATE has version ${s.version}, and this server knows only 1") }
+    .Some(s)
+}
+
+priv fn write_state(s: OwnState) needs { storage.Storage } fails { NotOwner } { storage.Storage.write(.Hot, STATE, std.bytes.of_str(gocompat.encode(s))) catch { e => fail NotOwner.Later("$STATE: ${e.text}") } }
+
+priv fn decode_owner(body: [u8]) -> str fails { NotOwner } {
+    let o = try { std.json.decode<StoredOwner>(std.text.from_utf8(body.to_vec())?)? } catch { _ => fail NotOwner.Refused("$OWNER in the cold store cannot be read") }
+    if o.version != 1 { fail NotOwner.Refused("$OWNER in the cold store has version ${o.version}, and this server knows only 1") }
+    o.token.clone()
+}
+
+priv fn random_text() -> str needs { std.sys.Random } fails { NotOwner } { std.enc.hex_str(std.sys.Random.bytes(16) catch { _ => fail NotOwner.Later("no random numbers from the system") }) }
