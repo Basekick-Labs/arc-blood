@@ -351,13 +351,35 @@ Role gate and compactor lease (503 bodies `A/compaction.go:100-116`, plus `role_
 - `view("db/measurement/")` gives an `OpenView`:
   - `excluded`: storage keys. Once a job's output is in storage, these are its inputs. When the output has another size than the manifest records and all inputs are there, it is the output, since recovery would delete it.
   - `changes`: goes up when a job of the measurement starts or ends.
-  - `failed`: storage did not answer, so rows may count twice. It passes.
-  - `unread`: a manifest of the database could not be read at the last `sync`. It lasts until a later one can.
+  - `failed`: storage did not answer, so rows may count twice. The query answers 503. It passes.
+  - `unread`: a manifest that may be about this measurement cannot be read. The query answers 503 with this text. See "A manifest that cannot be read" below.
 - A query takes the view before it runs, and again when DuckDB has listed the files. If they differ, it starts again. A job that publishes in between shows in the second view, because each view looks for the outputs in storage. Go Arc looks once.
 - `is_open` says that an answer must not be cached. `generation` is for a cache of planned statements.
 - `run_in_child` calls `begin` and `finish`. It chooses the name of the output and sends it as `output_name`, so that queries know it before the file exists.
 - `sync` reads all manifests. It runs before the first query, or else interrupted jobs count twice, and after each recovery.
+- `unread()` counts such manifests, for the metric `arc_compaction_open_jobs_unresolved`.
 - Open: the query unit does not use it yet. No job may run in the server before it does.
+
+#### A manifest that cannot be read
+
+Nobody knows then whether an output and its inputs are both in storage. So queries that read these tables are refused, and compaction, DELETE and retention leave them alone. Everything else goes on.
+
+- **Which tables:** the file name contains the job's id, and with it the database and the measurement. Only that measurement is refused. With a name of another form, or a cut one, it is the whole database; when the manifests cannot be listed, it is every table.
+- A read is tried three times, 20 ms apart. While something is unread, a query looks again, at most once a second. So it ends by itself.
+- The log has one error with the text that clients get, and one line when it is over.
+
+First make the file readable for the user that Arc runs as: its owner and mode, the mount, the disk. If the content is lost, find out what the job had done:
+
+1. Stop Arc, and make a copy of the partition's directory. Move files in the next steps, do not delete them.
+2. The name is `{database}_{partition with _ for /}_{time}_b{n}.json`. Look in the directory of that partition for a file whose name ends in `_b{n}_daily.parquet` (`_b{n}_compacted.parquet` for `_compaction_state/hourly/`) and whose time, the long number before `_b`, is not lower.
+3. If there is none, the job had published nothing. Go to step 6.
+4. If DuckDB cannot read that file, move it away and go to step 6. If inputs are missing too, restore them from a backup.
+5. Otherwise check each other Parquet file of the partition, for a day also those in the hours. When this gives 0, the output has all rows of `F`, so move `F` away:
+   ```sql
+   WITH a AS (FROM read_parquet(['F', 'OUTPUT'], union_by_name = true, filename = 'f'))
+   SELECT count(*) FROM (SELECT * EXCLUDE (f) FROM a WHERE f = 'F' EXCEPT SELECT * EXCLUDE (f) FROM a WHERE f = 'OUTPUT');
+   ```
+6. Move the manifest out of `_compaction_state/` and start Arc.
 
 - Query: a "compaction finished" callback to clear caches.
 - Iceberg: "measurement compacted" callback. Edge sync: eligibility check, consumed-inputs and output callbacks, namespace expander.

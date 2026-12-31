@@ -7,16 +7,18 @@ fn put(key: str, bytes: u64) needs { storage.Storage } fails { storage.Error } {
     storage.Storage.write(.Hot, key, Vec.filled(bytes, 1u8))?
 }
 
-fn record_of(size: i64) needs { storage.Storage } fails { storage.Error } {
+fn record_of(size: i64) needs { storage.Storage } fails { storage.Error } { record_named("job1", size)? }
+
+fn record_named(id: str, size: i64) needs { storage.Storage } fails { storage.Error } {
     let _ = write_manifest(Manifest {
         output_path: OUT, output_size: size, input_files: [input_key(0), input_key(1)], database: "db", measurement: "cpu",
         partition_path: "db/cpu/2026/03/01", partition_time: std.time.Timestamp { ns: 0 }, tier: "daily",
-        created_at: std.time.Timestamp { ns: 0 }, job_id: "job1",
+        created_at: std.time.Timestamp { ns: 0 }, job_id: id.clone(),
     })?
 }
 
 test "a view follows a job from its start to its end" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
         let dir = std.r#test.TempDir.new()?
         defer dir.close()?
         provide { storage.Storage.Local(store_at(dir.path())), OpenJobs.Live } {
@@ -28,12 +30,16 @@ test "a view follows a job from its start to its end" {
             assert OpenJobs.view("db/cpu/") == OpenView { excluded: [], changes: 1 } && OpenJobs.is_open("db/cpu/")
             // Another measurement, also one whose name begins the same way.
             assert OpenJobs.view("db/cpu2/").changes == 0 && !OpenJobs.is_open("db/cpu2/") && !OpenJobs.is_open("db/mem/")
+            // It has no manifest yet, and a sync does not forget it.
+            OpenJobs.sync()
+            assert OpenJobs.is_open("db/cpu/")
             record_of(5)?
             assert OpenJobs.view("db/cpu/").excluded.is_empty()
             put(OUT, 5)?
             assert OpenJobs.view("db/cpu/") == OpenView { excluded: [input_key(0), input_key(1)], changes: 1 }
             // A sync does not forget a job that runs.
-            assert OpenJobs.sync().is_empty() && OpenJobs.is_open("db/cpu/")
+            OpenJobs.sync()
+            assert OpenJobs.unread() == 0 && OpenJobs.is_open("db/cpu/")
             storage.Storage.delete(.Hot, input_key(0))?
             storage.Storage.delete(.Hot, input_key(1))?
             storage.Storage.delete(.Hot, REC)?
@@ -46,7 +52,7 @@ test "a view follows a job from its start to its end" {
 }
 
 test "a job that did not end well stays open until recovery" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
         let dir = std.r#test.TempDir.new()?
         defer dir.close()?
         provide { storage.Storage.Local(store_at(dir.path())), OpenJobs.Live } {
@@ -66,14 +72,15 @@ test "a job that did not end well stays open until recovery" {
             storage.Storage.delete(.Hot, input_key(0))?
             assert OpenJobs.view("db/cpu/").excluded == [input_key(0), input_key(1)]
             storage.Storage.delete(.Hot, REC)?
-            assert OpenJobs.sync().is_empty() && !OpenJobs.is_open("db/cpu/")
+            OpenJobs.sync()
+            assert OpenJobs.unread() == 0 && !OpenJobs.is_open("db/cpu/")
             assert OpenJobs.view("db/cpu/") == OpenView { excluded: [], changes: 3 }
         }
     }
 }
 
 test "a new process finds the jobs of the last one" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
         let dir = std.r#test.TempDir.new()?
         defer dir.close()?
         provide { storage.Storage.Local(store_at(dir.path())), OpenJobs.Live } {
@@ -81,40 +88,100 @@ test "a new process finds the jobs of the last one" {
             put(OUT, 5)?
             record_of(5)?
             put("_compaction_state/daily/db/broken.json", 3)?
-            assert OpenJobs.sync().is_empty()
+            OpenJobs.sync()
+            assert OpenJobs.unread() == 0
             assert OpenJobs.view("db/cpu/") == OpenView { excluded: [input_key(0), input_key(1)], changes: 1 }
             // Nothing has changed, so nothing counts as a change.
             let generation = OpenJobs.generation()
-            assert OpenJobs.sync().is_empty() && OpenJobs.generation() == generation
+            OpenJobs.sync()
+            assert OpenJobs.unread() == 0 && OpenJobs.generation() == generation
         }
     }
 }
 
-test "manifests that cannot be read leave their database open" {
-    provide { std.sys.Host } {
+test "a manifest that cannot be read" {
+    let bad: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex(["_compaction_state/daily/db/$ID.json"])
+    defer std.sync.Shared.release_mutex(move bad)
+    let lines: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move lines)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { std.sys.Clock.Test } { provide { storage.Storage.Local(store_at(dir.path())) } {
+            record_named(ID, 5)?
+            put(OUT, 5)?
+            provide { std.Log.Null } { provide { Unreadable(std.sync.Shared.share(bad)), Lines(std.sync.Shared.share(lines)) } { provide { OpenJobs.Live } {
+                OpenJobs.sync()
+                let text = "The compaction manifest _compaction_state/daily/db/$ID.json cannot be read, so rows may be stored twice and queries of these tables are refused. Make it readable for Arc again, for example by repairing its permissions. If it is lost, follow the steps under \"A manifest that cannot be read\" in docs/spec/compaction.md"
+                assert OpenJobs.view("db/cpu/") == OpenView { excluded: [], changes: 0, unread: .Some(text.clone()) } && OpenJobs.is_open("db/cpu/")
+                // Its name says that it is about cpu only.
+                for other in ["db/mem/", "db/cpu_load/", "db/cp/", "db2/cpu/"] {
+                    assert OpenJobs.view(other).unread is .None && !OpenJobs.is_open(other)
+                }
+                // The other tables can be compacted and rewritten, this one cannot.
+                assert (try unfinished_files("db/cpu/")).is_err() && (try files_in_manifests("db/cpu/")).is_err() && (try unfinished_files("db/")).is_err()
+                assert unfinished_files("db/mem/")?.is_empty() && files_in_manifests("db/mem/")?.is_empty()
+
+                // It can be read again. That is seen after a second, and not before.
+                bad.with_mutex { mut b => b = [] }
+                assert OpenJobs.view("db/cpu/").unread is .Some(_)
+                std.sys.Clock.Test.advance(std.time.millis(1000))
+                assert OpenJobs.view("db/cpu/") == OpenView { excluded: [input_key(0), input_key(1)], changes: 1 } && OpenJobs.unread() == 0
+                assert lines.with_mutex({ mut l => l.clone() }) == [text, "The compaction manifest can be read again, or is gone"]
+
+                // Not even the list of manifests: that can be about every table.
+                bad.with_mutex { mut b => b = [""] }
+                OpenJobs.sync()
+                let .Some(why) = OpenJobs.view("other/cpu/").unread else { fail std.NotFound {} }
+                assert why.starts_with("The compaction manifests in _compaction_state/ cannot be listed, so ") && OpenJobs.unread() == 1
+                // What was known before stays.
+                assert OpenJobs.view("db/cpu/").excluded == [input_key(0), input_key(1)]
+            } } }
+        } }
+    }
+}
+
+test "storage does not answer for a moment" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
         let dir = std.r#test.TempDir.new()?
         defer dir.close()?
         provide { storage.Storage.Local(store_at(dir.path())) } {
             record_of(5)?
             put(OUT, 5)?
-            provide { Unreadable(true), OpenJobs.Live } {
-                assert OpenJobs.sync().len() == 1
-                assert OpenJobs.is_open("db/cpu/") && OpenJobs.is_open("db/mem/") && !OpenJobs.is_open("db2/cpu/")
-                assert OpenJobs.view("db/cpu/") == OpenView { excluded: [], changes: 0, unread: true } && !OpenJobs.view("db2/cpu/").unread
-                // A job that starts now: its output is there, and its manifest cannot be read.
-                OpenJobs.begin(OUT, REC, [input_key(0)])
-                assert OpenJobs.view("db/cpu/") == OpenView { excluded: [input_key(0)], changes: 1, failed: true, unread: true }
-            }
-            provide { Unreadable(false), OpenJobs.Live } {
-                assert OpenJobs.sync().len() == 1 && OpenJobs.is_open("db2/cpu/") && OpenJobs.view("db2/cpu/").unread
-            }
-            provide { Silent, OpenJobs.Live } {
-                assert OpenJobs.sync().is_empty()
+            provide { Silent } { provide { OpenJobs.Live } {
+                OpenJobs.sync()
                 assert OpenJobs.view("db/cpu/") == OpenView { excluded: [], changes: 1, failed: true }
-            }
+            } }
         }
     }
 }
+
+test "what the name of a manifest says about its table" {
+    let cases: Vec<(str, str, bool)> = [
+        ("db/$ID", "", true), ("db/$ID", "db/", true), ("db/$ID", "db/cpu/", true),
+        ("db/$ID", "db/mem/", false), ("db/$ID", "d/cpu/", false), ("db/$ID", "db2/cpu/", false),
+        // Names that contain others, or look like dates.
+        ("db/db_db_cpu_load_2026_03_01_1_b1", "db/cpu/", false), ("db/db_db_cpu_load_2026_03_01_1_b1", "db/cpu_load/", true),
+        ("db/db_db_x_2025_01_01_2026_03_01_1_b1", "db/x_2025_01_01/", true),
+        // Other names say nothing about the table.
+        ("db/job1", "db/cpu/", true), ("db/db_db_cpu", "db/mem/", true), ("db/${"x".repeat(200)}", "db/cpu/", true),
+    ]
+    for (name, prefix, want) in cases { assert may_be_under("_compaction_state/daily/$name.json", prefix) == want }
+    assert may_be_under("_compaction_state/odd.json", "db/cpu/")
+    // The names that this package writes, also with a spoke's database.
+    let long = "m".repeat(120)
+    for db in ["db", "a-b_c", "spoke/db"] {
+        for m in ["cpu", "cpu_load", "x_2025_01_01", long.clone()] {
+            let key = manifest_key("daily", db, job_id(db, "$db/$m/2026/03/01/05", 1_772_323_200_000_000_000, 12))
+            assert may_be_under(key, "$db/$m/") && !may_be_under(key, "$db/other/")
+        }
+    }
+    // A name that was cut is about every table of the database.
+    let key = manifest_key("daily", "db", job_id("db", "db/${"n".repeat(190)}/2026/03/01", 1, 1))
+    assert may_be_under(key, "db/cpu/") && !may_be_under(key, "db2/cpu/")
+}
+
+const ID: str = "db_db_cpu_2026_03_01_1772323200000000000_b1"
 
 /// A store that does not say how large a file is.
 layer Silent: storage.Storage needs { storage.Storage } {
@@ -122,13 +189,25 @@ layer Silent: storage.Storage needs { storage.Storage } {
     ..
 }
 
-/// A store that cannot read any object, or, without `lists`, cannot even list them.
-layer Unreadable(lists: bool): storage.Storage needs { storage.Storage } {
+/// A store that cannot read the objects in `bad`, nor list anything when that has an empty name.
+layer Unreadable(move bad: std.sync.Shared<std.sync.Mutex<Vec<str>>>): storage.Storage needs { storage.Storage } {
     fn list_keys(on: storage.StoreId, prefix: str) -> Vec<str> fails { storage.Error } {
-        if !lists { fail storage.Error { kind: .Other, text: "no answer" } }
+        if bad.with_mutex({ mut b => b.contains("") }) { fail storage.Error { kind: .Other, text: "no answer" } }
         storage.Storage.list_keys(on, prefix)?
     }
-    fn read(_on: storage.StoreId, _key: str) -> Vec<u8> fails { storage.Error } { fail storage.Error { kind: .Other, text: "no answer" } }
+    fn read(on: storage.StoreId, key: str) -> Vec<u8> fails { storage.Error } {
+        if bad.with_mutex({ mut b => b.contains(key) }) { fail storage.Error { kind: .Other, text: "no answer" } }
+        storage.Storage.read(on, key)?
+    }
+    ..
+}
+
+/// Keeps the messages.
+layer Lines(move lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log needs { std.Log } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        lines.with_mutex { mut l => l.push(msg.clone()) }
+    }
     ..
 }
 
