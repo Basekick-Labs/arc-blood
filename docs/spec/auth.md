@@ -234,12 +234,14 @@ Decision (1500-1715, 2028): (1) token has coarse `admin`: allowed. (2) Token has
 permissions are ignored. (3) No memberships: coarse permissions decide. A role with measurement grants gives access
 only to those measurements, so `CheckPermission` for the whole database (`""` or `*`) is refused. The door in section 6 asks a weaker question
 for a request without a measurement, and admits such a token.
-Disabled teams grant nothing. A membership with `raft_materialised = 1` counts only if the token row has 1 too (`GetTokenTeams`, 1466).
+Disabled teams and organizations grant nothing, but a token in one is still a member. A membership with `raft_materialised = 1` counts only if the token row has 1 too (`GetTokenTeams`, 1466).
+A row with a NULL, a blob or a real where a time belongs cannot be read, and then the token gets nothing. The same holds for a membership without its team or with a `raft_materialised` other than 0 and 1, and for a token that was deleted or revoked meanwhile; the port also refuses a blob as `enabled`.
 Reasons: `no permission for read on database 'other'` [ran], `token does not have 'P' permission`, `permission data unavailable`.
 
 - Names: `^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`. Patterns: `^[a-zA-Z0-9_-]+\*?$|^\*[a-zA-Z0-9_-]*$|^\*$`.
   Match order (2238): `*`, `x_*`, `*_x`, `x*`, `*x`, exact.
 - Caches: permission results and token data, 30 s TTL, 10,000 entries, random eviction, swept each minute. Store errors are not cached.
+  The port keeps only the token's rights (30 s, 10,000 tokens). A change of a token through the API clears them before it is answered; so must every route that changes an RBAC table.
 - Consumers' denial texts [ran]: query 403 `access denied: no read permission for other.cpu` inside the query envelope;
   line protocol 403 `{"error":"access denied: no write permission for prod_a.cpu"}`, no `success` key (`internal/api/permissions.go:14`).
   `GET /api/v1/databases` lists only what the token may see [read].
@@ -313,14 +315,12 @@ Differences to handle:
 
 ## 13. Deliberate differences
 
-1. **Temporary, until slice 8:** the server refuses to start while `rbac_token_memberships` has rows, and `Tokens.verify` refuses every token
-   that has one, because another process can add rows later. So that this also reaches a cached token, no token stays cached for more than 30 s,
-   whatever `auth.cache_ttl` says; Go caches team memberships for 30 s. Without enforcement, those tokens would
-   be judged on coarse permissions that Go ignores, which could grant access Go denies.
+1. The RBAC rights of a token are read with one query, so they come from one moment; Go uses three. A team without its organization is an
+   error, which gives no access.
 2. A bcrypt hash with a cost above 16 is refused. Go Arc stored them with cost 10; Go accepts up to 31, which takes days to check.
 3. **Routes are denied by default.** A route cannot be added without an access class. In Go the token check is global, but each route
    adds its own permission check.
-4. While `auth.platform_token` is set, a start that is refused for team memberships (difference 1) has already applied the platform token.
+4. (none: this number is not used any more)
 
 5. **A migration that fails stops the start.** For some steps Go only logs the error and continues: the `ALTER TABLE` for `token_prefix`, the backfills of
    `token_prefix` and `raft_materialised` in `api_tokens`, and the indexes.
@@ -354,11 +354,11 @@ Differences to handle:
 22. An `auth.platform_token` in `arc.toml` is refused before its length and the bootstrap token are looked at; Go reports those first. One that
    is not UTF-8 stops the start. With `cluster.enabled` the refusal names clustering, which is not ported, and not the platform token.
 
-A token with empty or NULL permissions never falls back to `read,write`. Its access comes from memberships alone, so it has none until slice 8.
+A token with empty or NULL permissions never falls back to `read,write`. Its access comes from memberships alone.
 
 ### The start, in order
 
-`validate` (settings; before any file is created), `prepare_db_file`, open `sql.sqlite.Open` with 4 readers, `prepare` (`migrate`, `apply_platform_token`, `check_supported`,
+`validate` (settings; before any file is created), `prepare_db_file`, open `sql.sqlite.Open` with 4 readers, `prepare` (`migrate`, `apply_platform_token`,
 `ensure_first_token`; it returns the text for stderr), provide `Tokens.Database`, fork `run_background`, accept requests. A failure of `ensure_first_token` is logged and
 the start continues; every other failure ends it. Stop in the reverse order: cancel and join `run_background`, then leave `Tokens.Database`, which writes the
 queued `last_used_at` times, then close the database.
@@ -384,6 +384,7 @@ queued `last_used_at` times, then close the database.
 6. (done) **Platform token**, recovery, the skipped-bootstrap logs and the banner.
 7. (done) **bcrypt legacy**: verification only, as loose as Go's (`bcrypt.blood` lists what it does not look at). Expensive checks of
    `__legacy__` rows are limited, see difference 21.
-8. **RBAC enforcement**: manager, caches, resource doors, membership GET and DELETE. See deliberate difference 1.
+8. (done) **RBAC enforcement**: rights, their cache, the doors for any resource, `Access` for the handlers.
+   Membership GET and DELETE come next.
 9. **RBAC management** behind the license gate, membership POST.
 10. Cluster seams, with the cluster unit.

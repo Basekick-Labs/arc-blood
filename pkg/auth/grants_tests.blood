@@ -1,0 +1,266 @@
+namespace auth
+
+// Observed on Go Arc.
+test "patterns" {
+    let cases: Vec<(str, str, bool)> = [
+        ("*", "", true), ("*", "cpu", true), ("cpu", "cpu", true), ("cpu", "CPU", false), ("cpu", "cpu2", false), ("", "", true), ("", "a", false),
+        ("prod_*", "prod_a", true), ("prod_*", "prod_", true), ("prod_*", "prod", false), ("prod_*", "production", false),
+        ("prod*", "prod", true), ("prod*", "production", true), ("prod*", "aprod", false),
+        ("*_cpu", "a_cpu", true), ("*_cpu", "_cpu", true), ("*_cpu", "cpu", false), ("*cpu", "cpu", true), ("*cpu", "vcpu", true), ("*cpu", "cpus", false),
+        ("*_*", "*_a", true), ("*_*", "a_b", false), ("**", "*a", true), ("**", "a", false), ("a*b", "ab", false), ("a*b", "a*b", true), ("_*", "_a", true),
+    ]
+    for (pattern, name, want) in cases { assert "$pattern|$name|${matches_pattern(pattern, name)}" == "$pattern|$name|$want" }
+}
+
+priv fn one(database: str, measurement: str) -> Target { .One { database: database.clone(), measurement: measurement.clone() } }
+
+test "a role with measurement grants gives only those" {
+    let role = Role { database: Grant { pattern: "prod_*", permissions: ["read", "write"] }, measurements: [] }
+    let g = Grants { member: true, roles: [role] }
+    assert g.allow("read", one("prod_a", "cpu")) && g.allow("read", one("prod_a", "")) && g.allow("write", .Anywhere)
+    assert !g.allow("read", one("dev", "cpu")) && !g.allow("delete", one("prod_a", "cpu")) && !g.allow("read", .In("dev"))
+    g.roles[0].measurements.push(Grant { pattern: "cpu*", permissions: ["read"] })
+    assert g.allow("read", one("prod_a", "cpu1")) && g.allow("read", .In("prod_a")) && g.allow("read", .Anywhere)
+    assert !g.allow("read", one("prod_a", "mem")) && !g.allow("write", one("prod_a", "cpu1")) && !g.allow("write", .Anywhere)
+    // Neither the whole database nor an empty name is one of its measurements.
+    assert !g.allow("read", one("prod_a", "")) && !g.allow("read", one("prod_a", "*"))
+    // The permission `admin` of a role stands for every other one.
+    g.roles[0].measurements.push(Grant { pattern: "mem", permissions: ["admin"] })
+    assert g.allow("delete", one("prod_a", "mem"))
+    // A member gets nothing from its own permissions, and anybody else nothing but them.
+    assert g.judge(["read"], "read", one("dev", "cpu")) == .DeniedByTeams
+    assert Grants { member: false, roles: [] }.judge(["read"], "read", one("dev", "cpu")) == .Allowed
+    assert Grants { member: false, roles: [] }.judge(["read"], "write", .Anywhere) == .Denied
+}
+
+/// Tokens 1 to 3; token 1 is in the team `t`, which may read `prod_*`.
+priv fn seed() needs { sql.Db, std.Log } fails { sql.Error } {
+    migrate()?
+    for q in [
+        "INSERT INTO api_tokens(name, token_hash) VALUES('a', '1'), ('b', '2'), ('c', '3')",
+        "INSERT INTO rbac_organizations(name) VALUES('o')",
+        "INSERT INTO rbac_teams(organization_id, name, description) VALUES(1, 't', '')",
+        "INSERT INTO rbac_token_memberships(token_id, team_id) VALUES(1, 1)",
+        "INSERT INTO rbac_roles(team_id, database_pattern, permissions) VALUES(1, 'prod_*', 'read')",
+    ] { let _ = sql.exec(q, [])? }
+}
+
+priv fn someone(id: i64, permissions: Vec<str>) -> server.Identity { server.Identity { id, name: "n", permissions: permissions.clone() } }
+
+test "what a changed table means for a member" {
+    // The change, and whether token 1, whose own permission is `write`, may read and write.
+    let cases: Vec<(str, Judged, Judged)> = [
+        ("SELECT 1", .Allowed, .DeniedByTeams),
+        ("UPDATE rbac_teams SET enabled = 0", .DeniedByTeams, .DeniedByTeams),
+        ("DELETE FROM rbac_roles", .DeniedByTeams, .DeniedByTeams),
+        ("DELETE FROM rbac_token_memberships", .Denied, .Allowed),
+        ("DELETE FROM rbac_teams", .Denied, .Allowed),
+        ("UPDATE rbac_roles SET permissions = ''", .DeniedByTeams, .DeniedByTeams),
+        // The cluster gave this membership, but not to this token.
+        ("UPDATE rbac_token_memberships SET raft_materialised = 1", .Denied, .Allowed),
+        ("UPDATE rbac_token_memberships SET raft_materialised = 1; UPDATE api_tokens SET raft_materialised = 1", .Allowed, .DeniedByTeams),
+        ("UPDATE rbac_teams SET enabled = '1'", .Allowed, .DeniedByTeams),
+        // What cannot be read gives nothing.
+        ("UPDATE rbac_teams SET enabled = 2", .Unavailable, .Unavailable),
+        ("UPDATE rbac_teams SET description = NULL", .Unavailable, .Unavailable),
+        ("DROP TABLE rbac_roles", .Unavailable, .Unavailable),
+        ("UPDATE rbac_token_memberships SET raft_materialised = 2", .Unavailable, .Unavailable),
+        ("UPDATE rbac_token_memberships SET raft_materialised = 'x'", .Unavailable, .Unavailable),
+        ("UPDATE api_tokens SET raft_materialised = 2", .Unavailable, .Unavailable),
+        ("PRAGMA foreign_keys = OFF; DELETE FROM rbac_teams", .Unavailable, .Unavailable),
+        // A token that is gone does not get its own permissions back.
+        ("DELETE FROM api_tokens WHERE id = 1", .DeniedByTeams, .DeniedByTeams),
+        ("UPDATE api_tokens SET enabled = 0 WHERE id = 1", .DeniedByTeams, .DeniedByTeams),
+    ]
+    for time in ["NULL", "x'31'", "1.5"] {
+        for column in ["rbac_teams SET created_at", "rbac_teams SET updated_at", "rbac_roles SET created_at", "rbac_measurement_permissions SET created_at"] {
+            cases.push(("INSERT INTO rbac_measurement_permissions(role_id, measurement_pattern, permissions) VALUES(1, 'cpu', 'read'); UPDATE $column = $time", .Unavailable, .Unavailable))
+        }
+    }
+    for (change, read, write) in cases {
+        provide { arc_metrics.Metrics.Live, std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+            seed()?
+            for part in change.split("; ") { let _ = sql.exec(part, [])? }
+            provide { Tokens.Database(TokensConfig {}) } {
+                let who = someone(1, ["write"])
+                let got = (Tokens.judge(who, "read", one("prod_a", "cpu")), Tokens.judge(who, "write", one("prod_a", "cpu")))
+                assert "$change: ${std.text.show(got.0)} ${std.text.show(got.1)}" == "$change: ${std.text.show(read)} ${std.text.show(write)}"
+                assert Tokens.judge(someone(1, ["admin"]), "delete", one("dev", "x")) == .Allowed
+            }
+        }
+    }
+}
+
+test "each role keeps its own measurement grants" {
+    provide { arc_metrics.Metrics.Live, std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        seed()?
+        // The ids of the roles are not those of their team or of the grants.
+        for q in [
+            "DELETE FROM rbac_roles",
+            "INSERT INTO rbac_roles(id, team_id, database_pattern, permissions) VALUES(7, 1, 'narrow', 'read,write'), (9, 1, 'wide', 'write')",
+            "INSERT INTO rbac_measurement_permissions(role_id, measurement_pattern, permissions) VALUES(7, 'cpu', 'read'), (7, 'log_*', 'write')",
+        ] { let _ = sql.exec(q, [])? }
+        provide { Tokens.Database(TokensConfig {}) } {
+            let who = someone(1, [])
+            let cases: Vec<(str, str, str, bool)> = [
+                ("read", "narrow", "cpu", true), ("write", "narrow", "cpu", false), ("write", "narrow", "log_a", true), ("read", "narrow", "log_a", false),
+                ("read", "narrow", "mem", false), ("write", "narrow", "mem", false), ("read", "narrow", "*", false), ("read", "narrow", "narrow", false),
+                ("write", "wide", "mem", true), ("write", "wide", "*", true), ("read", "wide", "cpu", false),
+            ]
+            for (permission, database, measurement, want) in cases {
+                assert "$permission $database.$measurement ${Tokens.judge(who, permission, one(database, measurement)) == .Allowed}" == "$permission $database.$measurement $want"
+            }
+            assert Tokens.judge(who, "read", .In("narrow")) == .Allowed && Tokens.judge(who, "write", .In("narrow")) == .Allowed
+            assert Tokens.judge(who, "read", .In("wide")) == .DeniedByTeams && Tokens.judge(who, "read", .Anywhere) == .Allowed && Tokens.judge(who, "delete", .Anywhere) == .DeniedByTeams
+        }
+    }
+}
+
+test "a disabled organization gives no access through its teams" {
+    provide { arc_metrics.Metrics.Live, std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        seed()?
+        let _ = sql.exec("UPDATE rbac_organizations SET enabled = 0", [])?
+        provide { Tokens.Database(TokensConfig {}) } {
+            let member = someone(1, ["read", "write"])
+            for target in [one("prod_a", "cpu"), .In("prod_a"), .Anywhere] {
+                assert Tokens.judge(member, "read", target) == .DeniedByTeams && Tokens.judge(member, "write", target) == .DeniedByTeams
+            }
+            // The rights of a team in another organization stay.
+            let _ = sql.exec("INSERT INTO rbac_organizations(name) VALUES('p')", [])?
+            let _ = sql.exec("INSERT INTO rbac_teams(organization_id, name, description) VALUES(2, 't', '')", [])?
+            let _ = sql.exec("INSERT INTO rbac_token_memberships(token_id, team_id) VALUES(1, 2)", [])?
+            let _ = sql.exec("INSERT INTO rbac_roles(team_id, database_pattern, permissions) VALUES(2, 'dev', 'read')", [])?
+            Tokens.invalidate()
+            assert Tokens.judge(member, "read", one("dev", "cpu")) == .Allowed && Tokens.judge(member, "read", one("prod_a", "cpu")) == .DeniedByTeams
+        }
+    }
+}
+
+test "clearing the cache ends rights that were taken away" {
+    for change in [
+        "UPDATE rbac_organizations SET enabled = 0", "DELETE FROM rbac_organizations", "UPDATE rbac_teams SET enabled = 0",
+        "DELETE FROM rbac_teams", "DELETE FROM rbac_roles", "DELETE FROM rbac_token_memberships",
+    ] {
+        provide { arc_metrics.Metrics.Live, std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+            seed()?
+            provide { Tokens.Database(TokensConfig {}) } {
+                let member = someone(1, [])
+                assert Tokens.judge(member, "read", one("prod_a", "cpu")) == .Allowed
+                let _ = sql.exec("PRAGMA foreign_keys = ON", [])?
+                let _ = sql.exec(change, [])?
+                Tokens.invalidate()
+                assert "$change: ${Tokens.judge(member, "read", one("prod_a", "cpu")) is .Denied | .DeniedByTeams}" == "$change: true"
+            }
+        }
+    }
+}
+
+test "a team without its organization gives nothing" {
+    provide { arc_metrics.Metrics.Live, std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        seed()?
+        let _ = sql.exec("PRAGMA foreign_keys = OFF", [])?
+        let _ = sql.exec("DELETE FROM rbac_organizations", [])?
+        assert sql.scalar<i64>("SELECT count(*) FROM rbac_teams", [])? == 1
+        provide { Tokens.Database(TokensConfig {}) } { assert Tokens.judge(someone(1, ["read"]), "read", one("prod_a", "cpu")) == .Unavailable }
+    }
+}
+
+test "rights are kept for 30 seconds or until something changes" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    defer ns.release_atomic()
+    provide { arc_metrics.Metrics.Live, std.Log.Null, std.tasks.PoolTasks, Hand(ns), std.sys.Random.Live, sql.sqlite.Memory } {
+        seed()?
+        provide { Tokens.Database(TokensConfig {}) } {
+            let who = someone(1, [])
+            let ask = one("prod_a", "cpu")
+            assert Tokens.judge(who, "read", ask) == .Allowed
+            let _ = sql.exec("DELETE FROM rbac_roles", [])?
+            ns.with({ a => a.store(29_999_999_999, .SeqCst) })
+            assert Tokens.judge(who, "read", ask) == .Allowed
+            ns.with({ a => a.store(30_000_000_000, .SeqCst) })
+            assert Tokens.judge(who, "read", ask) == .DeniedByTeams
+            let _ = sql.exec("INSERT INTO rbac_roles(team_id, database_pattern, permissions) VALUES(1, '*', 'read')", [])?
+            assert Tokens.judge(who, "read", ask) == .DeniedByTeams
+            Tokens.invalidate()
+            assert Tokens.judge(who, "read", ask) == .Allowed
+            // An error is not kept.
+            Tokens.invalidate()
+            let _ = sql.exec("UPDATE rbac_teams SET enabled = 2", [])?
+            assert Tokens.judge(who, "read", ask) == .Unavailable
+            let _ = sql.exec("UPDATE rbac_teams SET enabled = 1", [])?
+            assert Tokens.judge(who, "read", ask) == .Allowed
+        }
+    }
+}
+
+test "the gate and the check of a handler ask for the rights of the teams" {
+    provide { arc_metrics.Metrics.Live, std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        seed()?
+        provide { Tokens.Database(TokensConfig {}) } { provide { Gate(false), Access.ByGrants } {
+            let member: server.Caller = .Token { identity: someone(1, ["write"]) }
+            assert Access.may(member, "read", "prod_a", "cpu") && !Access.may(member, "read", "dev", "cpu") && !Access.may(member, "write", "prod_a", "cpu")
+            assert Access.may_in(member, "read", "prod_a") && !Access.may_in(member, "read", "dev")
+            assert Access.may(.Token { identity: someone(2, ["write"]) }, "write", "dev", "cpu")
+            assert Access.judge(member, "read", "dev", "cpu").reason("read", "dev") == "no permission for read on database 'dev'"
+            assert Access.judge(.Token { identity: someone(2, []) }, "read", "dev", "cpu").reason("read", "dev") == "token does not have 'read' permission"
+            assert Access.may(.AuthOff, "write", "dev", "cpu") && !Access.may(.Anonymous, "read", "prod_a", "cpu")
+            let status = [door(1, .ReadAnywhere), door(1, .WriteAnywhere), door(2, .WriteAnywhere), door(2, .ReadAnywhere)]
+            assert status == [0u16, 403, 0, 403]
+            let _ = sql.exec("UPDATE rbac_teams SET enabled = 2", [])?
+            Tokens.invalidate()
+            assert Access.judge(member, "read", "dev", "cpu").reason("read", "dev") == "permission data unavailable"
+            assert door(1, .ReadAnywhere) == 503 && !Access.may(member, "read", "prod_a", "cpu") && !Access.may_in(member, "read", "prod_a")
+        } }
+    }
+    assert Refusal.NotHere("a\"b").body() == r#"{"error":"a\"b","success":false}"#
+    assert Refusal.NoRights.body() == r#"{"error":"Permission store unavailable; retry later","reason":"hub_unavailable","success":false}"#
+}
+
+/// The status with which the gate refuses token `id`, whose own permission is `write`, or 0.
+priv fn door(id: i64, access: server.Access) -> u16 needs { server.Gate } {
+    let .Some(req) = server.Request.parse("GET /x HTTP/1.1\r\nHost: a\r\n\r\n", "") else { return 1 }
+    req.caller = .Token { identity: someone(id, ["write"]) }
+    let refusal = server.Gate.authorize(access, req)
+    req.release()
+    match refusal { .Some(r) => r.status, .None => 0 }
+}
+
+test "the entry that is dropped from a full cache is the oldest" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    defer ns.release_atomic()
+    provide { arc_metrics.Metrics.Live, std.Log.Null, std.tasks.PoolTasks, Hand(ns), std.sys.Random.Live, sql.sqlite.Memory } {
+        seed()?
+        provide { Tokens.Database(TokensConfig {}) } {
+            let ask = one("prod_a", "cpu")
+            for id: i64 in 2..10_002 { assert Tokens.judge(someone(id, []), "read", ask) != .Allowed }
+            ns.with({ a => a.store(1, .SeqCst) })
+            for id in [1i64, 10_002, 10_003, 10_004] { assert (Tokens.judge(someone(id, []), "read", ask) == .Allowed) == (id == 1) }
+            let _ = sql.exec("DELETE FROM rbac_roles", [])?
+            assert Tokens.judge(someone(1, []), "read", ask) == .Allowed
+        }
+    }
+}
+
+test "rights that are taken away while they are loaded are not kept" {
+    let first = std.sync.Shared.new_atomic<bool>(true)
+    defer first.release_atomic()
+    let read: std.sync.Channel<()> = std.sync.Channel.new(1)
+    let go: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer read.release()
+    defer go.release()
+    provide { arc_metrics.Metrics.Live, std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        seed()?
+        provide { PauseAfterRead(first, read, go) } { provide { Tokens.Database(TokensConfig {}) } {
+            scope {
+                let old = fork { Tokens.judge(someone(1, []), "read", one("prod_a", "cpu")) == .Allowed }
+                let _ = read.recv_timeout(30_000_000_000)
+                let was_read = read.is_closed()
+                let deleted = (sql.exec("DELETE FROM rbac_roles", []) ?? 0) == 1
+                Tokens.invalidate()
+                go.close()
+                assert (was_read, deleted, old.join_ok()) == (true, true, true)
+            }
+            assert Tokens.judge(someone(1, []), "read", one("prod_a", "cpu")) == .DeniedByTeams
+        } }
+    }
+}
