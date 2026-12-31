@@ -17,7 +17,7 @@ A feature counts as working only when the conformance tests get the same answers
 | Configuration, logging, metrics | Started: configuration and log lines |
 | Authentication and tokens | In progress: tokens are checked and managed; no platform token, bcrypt hashes or RBAC |
 | Line protocol and MessagePack ingestion | In progress: line protocol writes; no write-ahead log, no memory limits |
-| Queries: JSON, MessagePack, Arrow | Not started |
+| Queries: JSON, MessagePack, Arrow | In progress: `POST /api/v1/query` with JSON answers; no SHOW, pruning, streaming, MessagePack or Arrow |
 | Local storage, then S3, Azure and GCS | Started: local storage |
 | Write-ahead log | Started: file format, reader, writer |
 | Compaction | Started |

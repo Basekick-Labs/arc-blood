@@ -14,13 +14,15 @@ pub struct Enabled {
 fn unit_routes(mut b: server.Routes, on: Enabled) fails { server.RouteError } {
     if on.auth { auth.routes(mut b)? }
     ingest.routes(mut b)?
+    query.routes(mut b)?
 }
 
 /// Gives the request to the unit that owns the route's range of ids.
-fn unit_handle(mut req: server.Request) -> server.Response needs { auth.Tokens, sql.Db, std.sys.Clock, std.sys.Random, std.Log, ingest.LineProtocol } {
+fn unit_handle(mut req: server.Request) -> server.Response needs { auth.Tokens, sql.Db, std.sys.Clock, std.sys.Random, std.Log, ingest.LineProtocol, query.Queries } {
     match req.route_id / 100 {
         2 => auth.handle(mut req)
         3 => ingest.LineProtocol.handle(mut req)
+        5 => query.Queries.answer(mut req)
         _ => server.Response.error(500, "no handler for route ${req.route_id}")
     }
 }
@@ -32,31 +34,89 @@ layer ingest.WriteCheck.ByAuth: ingest.WriteCheck needs { auth.Access } {
 
 /// Provides the services of every unit, then opens the port and serves. `sql.Db` is `arc.db`, and
 /// authentication is ready. A unit creates its tables and provides its layers here, around `App`.
-fn with_units(loaded: arc_config.Loaded, signals: std.sys.SignalWatcher, started_ns: u64, on: Enabled)
+fn with_units(loaded: arc_config.Loaded, db: duckdb.Db, signals: std.sys.SignalWatcher, started_ns: u64, on: Enabled)
     needs {
         server.Gate, auth.Tokens, auth.Access, sql.Db, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
-        std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.tasks.Tasks,
+        std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.tasks.Tasks, duckdb.Native, storage.Storage,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost }
 {
     let core = loaded.core
     let (buffer, warnings) = ingest.buffer_options(loaded.settings) catch { e => fail CannotStart { text: "Failed to load config: ${e.message}" } }
     for w in warnings { std.Log.warn(w.message, [.Str("key", w.key)]) }
-    try {
-        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: core.storage_path.clone() }]), storage.NameTime.Live, ingest.FlushEvents.Log } {
-            provide { ingest.FlushStore.Hot, ingest.WriteCheck.ByAuth } { provide { ingest.Buffer.Live(buffer) } {
-                provide { ingest.LineProtocol.Live(core.max_payload_size) } { provide { App(started_ns, on) } {
-                    // Two routes that conflict are found before the port opens.
-                    let _ = server.collect_routes()?
-                    let listener = server.listen(core.host, core.port)?
-                    std.Log.info("Arc is ready!", [.Uint("port", listener.port.to_u64()), .Str("protocol", "HTTP"), .Str("version", VERSION)])
-                    serve_units(move listener, signals, server_options(core), on)?
-                } }
+    provide { storage.NameTime.Live, ingest.FlushEvents.Log } {
+        provide { ingest.FlushStore.Hot, ingest.WriteCheck.ByAuth } { provide { ingest.Buffer.Live(buffer) } {
+            provide { ingest.LineProtocol.Live(core.max_payload_size), query.Queries.On(query_engine(loaded.settings, db), query_requests(core)) } { provide { App(started_ns, on) } {
+                // Two routes that conflict are found before the port opens.
+                let _ = server.collect_routes()?
+                let listener = server.listen(core.host, core.port)?
+                std.Log.info("Arc is ready!", [.Uint("port", listener.port.to_u64()), .Str("protocol", "HTTP"), .Str("version", VERSION)])
+                serve_units(move listener, signals, server_options(core), on)?
             } }
-        }
-    } catch {
-        storage.Error { text, .. } => fail CannotStart { text: "Cannot open storage.local_path ${core.storage_path}: $text" }
-        _ => ?
+        } }
+    }
+}
+
+/// The most DuckDB connections: each has a thread of its own and two descriptors, and all are opened at the start.
+const MAX_CONNECTIONS: u64 = 64
+
+const MAX_THREADS: i64 = 1024
+
+/// Zero stands for no limit in Go Arc.
+fn database_connections(asked: u64) -> u64 { if asked == 0 || asked > MAX_CONNECTIONS { MAX_CONNECTIONS } else { asked } }
+
+/// The `query.*` settings for the query engine.
+fn query_engine(s: arc_config.Settings, db: duckdb.Db) -> query.Engine {
+    query.Engine {
+        db, timeout: std.time.seconds(std.num.clamp(s.int("query.timeout"), 0, 1_000_000_000))
+        // Checked by `arc_config`: at most 1 MiB.
+        max_sql_length: s.int("query.max_sql_length").to_u64()
+    }
+}
+
+fn after_digits(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+    at
+}
+
+/// Whether Go Arc takes `text` as `database.memory_limit`: an amount and one of its units. DuckDB
+/// takes more, such as `-1` for no limit at all.
+fn is_memory_size(text: str) -> bool {
+    let i = after_digits(text, 0)
+    if i == 0 { return false }
+    if i < text.len && text.byte(i) == '.' {
+        let end = after_digits(text, i + 1)
+        if end == i + 1 { return false }
+        i = end
+    }
+    while i < text.len && text.byte(i) is ' ' | '\t' | '\n' | '\r' | 0x0c { i += 1 }
+    text[i..] is "B" | "KB" | "MB" | "GB" | "TB"
+}
+
+/// The `database.*` settings for the query engine.
+fn query_settings(loaded: arc_config.Loaded) -> query.Settings fails { CannotStart } {
+    let s = loaded.settings
+    let cache: query.FileCache = match s.text("database.external_file_cache").trim().lower() {
+        "auto" => .Auto
+        "true" => .On
+        "false" => .Off
+        other => fail CannotStart { text: "Failed to load config: database.external_file_cache must be auto, true or false, got ${gocompat.json_str(std.bytes.of_str(other).view_of())}" }
+    }
+    if !s.text("database.extensions").trim().is_empty() { fail CannotStart { text: "Failed to load config: database.extensions is set, but this port of Arc cannot load DuckDB extensions" } }
+    let memory = s.text("database.memory_limit")
+    if !memory.is_empty() && !is_memory_size(memory) {
+        fail CannotStart { text: "Failed to load config: invalid database.memory_limit value: ${gocompat.json_str(std.bytes.of_str(memory).view_of())} (needs an absolute size with one of these units: B, KB, MB, GB, TB — e.g. \"2GB\" or \"512MB\". Percent forms, unit-less numbers and binary units like MiB are not accepted)" }
+    }
+    query.Settings {
+        max_connections: database_connections(loaded.core.database_connections).to_u32()
+        memory_limit: memory
+        thread_count: std.num.clamp(s.int("database.thread_count"), 0, MAX_THREADS).to_u32()
+        temp_directory: loaded.core.temp_directory.clone()
+        preserve_insertion_order: s.flag("database.preserve_insertion_order")
+        allocator_background_threads: s.flag("database.allocator_background_threads")
+        external_file_cache: cache
+        directories: [loaded.core.storage_path.clone()]
     }
 }
 
