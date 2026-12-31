@@ -110,7 +110,7 @@ ANY = {"now_any": ("now_s", "now_frac", "now_local"), "sql_any": ("sql_s", "sql_
 # are positional, so a column called "time" is never touched.
 DEFAULT_RULES = {
     "time": "now_s", "timestamp": "now_s", "uptime": "go_duration",
-    "uptime_sec": "uptime", "execution_time_ms": "ms",
+    "uptime_sec": "uptime", "execution_time_ms": "ms", "duration_ms": "ms",
     "last_write_ok_at": "now_any", "created_at": "now_any",
     "token": "token", "new_token": "token",
 }
@@ -482,7 +482,14 @@ def database(path, tables):
 
 
 def parquet_sizes(rig):
-    return {p.stat().st_size for p in (Path(rig) / "data/arc").rglob("*.parquet") if "_schema" not in p.parts}
+    """The size of each data file, and of each measurement's files together."""
+    root, sizes, totals = Path(rig) / "data/arc", set(), {}
+    for p in root.rglob("*.parquet"):
+        if "_schema" not in p.parts:
+            size, table = p.stat().st_size, p.relative_to(root).parts[:2]
+            sizes.add(size)
+            totals[table] = totals.get(table, 0) + size
+    return sizes | set(totals.values())
 
 
 def snapshot(root, cli, clock=None):
@@ -542,7 +549,7 @@ def snapshot(root, cli, clock=None):
 # -------------------------------------------------------------------- cases
 
 STEP_KEYS = {"req", "auth", "headers", "body", "json", "msgpack", "hex", "gzip", "as", "status", "capture",
-             "normalise", "sql", "db", "lp", "flush", "restart", "note", "wait"}
+             "normalise", "sql", "db", "lp", "flush", "restart", "note", "wait", "upload"}
 CASE_KEYS = {"id", "status", "about", "env", "disk", "step", "cross", "db", "kill"}
 
 
@@ -595,7 +602,16 @@ def build_request(step):
         body = bytes.fromhex(step["hex"])
     elif "body" in step:
         body = step["body"].encode()
-    if step.get("gzip"):
+    if "upload" in step:                            # the body so far is not used
+        up = step["upload"]
+        data = (HERE / "files" / up["path"]).read_bytes() if "path" in up else up["text"].strip("\n").encode()
+        data = gzip_stored(data) if step.get("gzip") else data
+        name = up.get("name", "upload")
+        head = (f'--conformance\r\nContent-Disposition: form-data; name="{up.get("field", "file")}"'
+                + (f'; filename="{name}"' if name else "") + "\r\n\r\n")
+        headers["Content-Type"] = "multipart/form-data; boundary=conformance"
+        body = head.encode() + data + b"\r\n--conformance--\r\n"
+    elif step.get("gzip"):
         body = gzip_stored(body)
     auth = step.get("auth", "admin")
     if auth != "none":

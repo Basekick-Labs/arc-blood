@@ -23,7 +23,7 @@ A unit's behaviour counts as ported when its cases are marked `pass` and `confor
 | The rest of the working directory | no file that Go Arc does not leave, no file with the admin token in it (the log included), no process left behind | contents, such as `.tmp/` |
 | Reading each other's data | the engine under test on Go's directory, and that directory afterwards; Go on the engine's directory when `--go` is given | |
 
-A mask applies only to a value of the right form and range. Clocks must be within 15 minutes of now, plus a declared offset for expiry. Servers run in the zone `Asia/Kolkata`, so a local clock shows. A time that was already stored in Go's directory is compared exactly. A file size must be the size of one of the engine's own Parquet files.
+A mask applies only to a value of the right form and range. Clocks must be within 15 minutes of now, plus a declared offset for expiry. Servers run in the zone `Asia/Kolkata`, so a local clock shows. A time that was already stored in Go's directory is compared exactly. A file size must be that of one of the engine's own Parquet files, or of one measurement's files together.
 
 Known blind spots: a constant `execution_time_ms`, slow answers, fractions cut to milliseconds when Go's have more digits, panics that only reach the log, and connection reuse (every request has its own connection).
 
@@ -83,20 +83,21 @@ Things an implementer would probably get wrong:
 | `msgpack.toml` | 8 | columnar, row, batch, time units, refusals, gzip and zstd, default database, spec and stats |
 | `query.toml` | 6 | type rendering, refusals, SELECT shapes, SHOW, measurement routes, auth and gzip |
 | `query-formats.toml` | 5 | MessagePack and Arrow answers: types, nulls, batches, dictionaries, compression, refusals |
+| `imports.toml` | 5 | CSV, Parquet, line protocol and TLE files, streamed TLE, refusals, import statistics |
 | `wal.toml` | 5 | recovery after a kill, no row twice, a log handed to the other engine, clean stop, log off |
 | `metrics.toml` | 4 | Prometheus text, the JSON routes, who may read metrics and logs, `auth.metrics_public` |
 | `databases.toml` | 5 | create, list, names, deletion |
 
-Not covered yet: Prometheus remote write, imports, `/metrics`, `/api/v1/logs`, WAL recovery after a kill (the `restart = "kill"` step exists), compaction, retention, deletes by row, S3 and Azure, clusters, TLS, load and concurrency.
+Not covered yet: Prometheus remote write, the entries of `/api/v1/logs`, points of the metrics time series, a damaged or full WAL, compaction, retention, deletes by row, S3 and Azure, clusters, TLS, load and concurrency.
 
 ## Slices
 
 1. Harness, tests of the harness, the first cases and their recordings. **Done.**
 2. CI: `test_conform.py` and `check --strict --bin target/arc` with the pinned DuckDB CLI. **Done.**
 3. Decode MessagePack query answers; compare Arrow IPC answers by schema and rows. **Done**, except values in zstd answers.
-4. WAL cases with `restart = "kill"`; compaction and retention cases with their units.
+4. WAL recovery cases. **Done.** Compaction and retention cases with their units.
 5. S3 against a local SeaweedFS.
-6. Import, Prometheus remote write, metrics names.
+6. Imports and metrics. **Done.** Prometheus remote write.
 7. Generated line protocol and SQL, compared with `--live`.
 
 Each unit owner adds cases to their own file and records them; the harness changes only here.
