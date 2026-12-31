@@ -246,7 +246,7 @@ The schema anchor `_schema/<db>/<measurement>.parquet` stands first in every `re
 
 A measurement without files is a 200 with no columns and no rows. A stored file that vanished while the query ran is a 503 with `Retry-After: 1`.
 
-Until the server can stream, the answer is built in memory. One of more than 256 MiB is a 501. The time limit and a cancelled request also end the writing: the rows so far, with `truncated:true` and `stream cancelled at row N: ...`.
+The answer is sent as the rows are read, in pieces of about 64 KiB. A failure before the first rows has its own status. After that the answer stays a 200 and ends with `"truncated":true` and the reason: the time limit, a stopping server, or a value that JSON cannot carry. The connection to DuckDB is held until the answer is sent, as in Go; `query.timeout` covers sending too and is checked between the pieces, so a slow reader holds it until the limit has passed and the client has then taken about one more piece, or taken nothing for `server.write_timeout`. Go has one write deadline for the whole answer instead. With `query.timeout` 0 there is no such limit. A client that takes nothing for `server.write_timeout`, or that left, is cut off without the last chunk.
 
 Deliberate differences:
 
