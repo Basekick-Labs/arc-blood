@@ -1,0 +1,169 @@
+/// Memory for decoding. A decoded value takes far more memory than its bytes in the body, so a
+/// request is refused before it is decoded when it would take too much.
+namespace arc_msgpack
+
+/// An upper estimate, in bytes, for decoding a body and reading its items. `.None` for a body that decoding refuses.
+/// The factors come from measured peaks, see docs/spec/arc_msgpack.md, section 10.
+pub fn body_cost(body: [u8]) -> Option<u64> {
+    let .Some(s) = shape(body) else { return .None }
+    .Some(2 * body.len() + 72 * s.values + 48 * s.texts + 24 * s.nils + 512 * s.containers)
+}
+
+/// The columns of one measurement's rows.
+priv struct Tally {
+    rows: u64
+    names: std.SecureMap<Vec<u8>, bool>
+    /// Where its last row is in the items.
+    last: u64
+}
+
+const CELL: u64 = 25
+const COLUMN: u64 = 900
+const GROUP: u64 = 1024
+
+/// What the columns of the rows will take on top of [[body_cost]]. Rows with different names make
+/// columns that are mostly empty, so this can be much more than the body.
+pub fn Payload.cost(p: Payload, key: std.crypto.SipKey) -> u64 {
+    let ids: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key(key)
+    let groups: Vec<Tally> = []
+    let name_bytes: u64 = 0
+    let filled: u64 = 0
+    let rows: u64 = 0
+    for i in 0..p.read.items.len() {
+        let r = match p.read.items[i] {
+            .Columnar(c) => {
+                for raw in c.columns { name_bytes += raw.name.len() }
+                continue
+            }
+            .Row(r) => r,
+        }
+        rows += 1
+        filled += r.tags.len() + r.fields.len()
+        let id = number_of(mut ids, r.measurement)
+        if id == groups.len() {
+            groups.push(Tally { rows: 0, names: std.SecureMap.with_key(key), last: i })
+        } else if p.read.items[groups[id].last] is .Row(before) && same_names(before, r) {
+            groups[id].rows += 1
+            continue
+        }
+        groups[id].rows += 1
+        groups[id].last = i
+        for t in r.tags { add_name(mut groups[id].names, t.name, mut name_bytes) }
+        for f in r.fields { add_name(mut groups[id].names, f.key, mut name_bytes) }
+    }
+    let cells: u64 = 0
+    let columns: u64 = 0
+    for i in 0..groups.len() {
+        columns += groups[i].names.len()
+        // The builder reserves the columns of the first measurement for all rows of the request.
+        let height = if i == 0 { rows } else { groups[i].rows }
+        cells = cells.saturating_add(height.saturating_mul(groups[i].names.len()))
+    }
+    // Both row readers stop at this many cells, see `ingest.TOO_SPARSE`.
+    cells = std.num.min(cells, 9 * filled + 4_194_304)
+    CELL * cells + COLUMN * columns + GROUP * groups.len() + 8 * name_bytes
+}
+
+priv fn add_name(mut names: std.SecureMap<Vec<u8>, bool>, name: [u8], mut name_bytes: u64) {
+    if names.index_of_slice_opt(name) is .Some(_) { return }
+    names.insert(name.to_vec(), true)
+    name_bytes += name.len()
+}
+
+/// Whether two rows have the same names in the same order, as rows of one writer do.
+priv fn same_names(a: Row, b: Row) -> bool {
+    if a.tags.len() != b.tags.len() || a.fields.len() != b.fields.len() { return false }
+    for i in 0..a.tags.len() { if a.tags[i].name != b.tags[i].name { return false } }
+    for i in 0..a.fields.len() { if a.fields[i].key != b.fields[i].key { return false } }
+    true
+}
+
+/// How much memory decoding may take, in bytes.
+@derive(Copy)
+pub struct DecodeLimits {
+    pub request: u64 = 268_435_456
+    /// For all requests that are decoded at the same time.
+    pub total: u64 = 1_073_741_824
+}
+
+@derive(Copy, Eq, Show)
+pub enum NoRoom {
+    /// The request alone is over its limit: 413.
+    TooLarge
+    /// Other requests hold the memory: 503.
+    Busy
+}
+
+/// `decoder` in the answer of the stats route.
+@derive(Copy, Eq, Show)
+pub struct DecoderStats {
+    pub decoded: u64 = 0
+    pub errors: u64 = 0
+    pub typed_hits: u64 = 0
+    pub typed_misses: u64 = 0
+}
+
+/// What all requests share: the memory held for decoding, and the counters.
+pub shareable service Decoding {
+    /// Starts a request that holds nothing yet.
+    fn open() -> u64;
+    /// Sets what the request holds in total. After a refusal it holds what it held before.
+    fn hold(id: u64, bytes: u64) -> Option<NoRoom>;
+    fn close(id: u64);
+    fn count(more: DecoderStats);
+    fn stats() -> DecoderStats;
+}
+
+priv struct DecodingState {
+    held: Map<u64, u64>
+    total: u64
+    next_id: u64
+    stats: DecoderStats
+}
+
+priv fn new_decoding() -> std.sync.Shared<std.sync.Mutex<DecodingState>> {
+    std.sync.Shared.new_mutex(DecodingState { held: Map.new(), total: 0, next_id: 1, stats: DecoderStats {} })
+}
+
+priv fn end_decoding(move s: std.sync.Shared<std.sync.Mutex<DecodingState>>) { std.sync.Shared.release_mutex(move s) }
+
+pub layer Decoding.Live(limits: DecodeLimits): Decoding {
+    let state: std.sync.Shared<std.sync.Mutex<DecodingState>> = new_decoding()
+    defer end_decoding(move state)
+
+    fn open() -> u64 {
+        state.with_mutex { mut s =>
+            let id = s.next_id
+            s.next_id += 1
+            s.held.insert(id, 0)
+            id
+        }
+    }
+
+    fn hold(id: u64, bytes: u64) -> Option<NoRoom> {
+        if bytes > limits.request { return .Some(.TooLarge) }
+        state.with_mutex { mut s =>
+            let before = s.held.get_cloned(id) ?? 0
+            let total = s.total - before + bytes
+            if bytes > before && total > limits.total { return .Some(.Busy) }
+            s.total = total
+            s.held.insert(id, bytes)
+            .None
+        }
+    }
+
+    fn close(id: u64) {
+        state.with_mutex { mut s => if s.held.remove(id) is .Some(bytes) { s.total -= bytes } }
+    }
+
+    fn count(more: DecoderStats) {
+        state.with_mutex { mut s =>
+            s.stats.decoded += more.decoded
+            s.stats.errors += more.errors
+            s.stats.typed_hits += more.typed_hits
+            s.stats.typed_misses += more.typed_misses
+        }
+    }
+
+    fn stats() -> DecoderStats { state.with_mutex { mut s => s.stats } }
+}

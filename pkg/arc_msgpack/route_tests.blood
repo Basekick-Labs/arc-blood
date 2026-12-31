@@ -1,0 +1,152 @@
+namespace arc_msgpack
+
+/// Stands in for the buffer: answers as Go Arc does when every row can be stored, and notes what it was asked.
+priv layer FakeWrites(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Writes {
+    fn may_write(caller: server.Caller, _database: str, measurement: str) -> bool { caller is .AuthOff && measurement != "secret" }
+    fn write(database: str, move parts: Parts, move drops: Vec<ingest.Drop>) -> Written {
+        let wrote = false
+        let reason = ""
+        for p in parts.parts {
+            match p.content {
+                .Ok(_) => { wrote = true; seen.with_mutex { mut s => s.push("$database.${p.measurement} ${p.rows}") } }
+                .Err(why) => reason = ingest.sanitize(why)
+            }
+        }
+        if !reason.is_empty() { return Written { status: 400, body: ingest.error_json(reason) } }
+        let all = move drops
+        all.append_move(move parts.late)
+        if all.is_empty() { return Written { status: 204, body: "" } }
+        // Go claims this also when nothing was written.
+        let _ = wrote
+        Written { status: 400, body: ingest.error_json(ingest.partial_write(all, true)) }
+    }
+    fn log_drops(_database: str, _drops: [ingest.Drop]) {}
+    fn buffer_stats() -> str { "{}" }
+}
+
+priv layer Routed(max_payload: u64): server.Handler needs { Decoding, Writes, std.sys.Clock, std.sys.Random, std.Log } {
+    fn routes(mut b: server.Routes) fails { server.RouteError } { routes(mut b)? }
+    fn handle(mut req: server.Request) -> server.Response { handle(mut req, max_payload) }
+    fn handle_inline(mut _req: server.Request) -> server.Response { server.Response.empty(500) }
+}
+
+priv struct Answer { status: u16, body: str, headers: Vec<server.Header> }
+
+priv fn ask(line: str, headers: str, body: [u8]) -> Answer needs { server.Handler, server.Gate } fails { server.RouteError, std.NotFound } {
+    let routes = server.collect_routes()?
+    let .Some(req) = server.Request.parse("$line HTTP/1.1\r\nHost: x\r\n$headers\r\n", "") else { fail std.NotFound {} }
+    defer req.release()
+    req.body.push_bytes(body)
+    let r = server.call(routes, mut req)
+    Answer { status: r.status, body: std.text.from_utf8_lossy(r.body.view_of()), headers: r.headers.clone() }
+}
+
+const POST: str = "POST /api/v1/write/msgpack"
+
+/// Answers whose text is the port's own, or one of several that Go picks at random.
+priv fn own_text(name: str) -> bool {
+    for n in ["gzip_deflate_bad", "zstd_badblock", "zstd_reserved", "len_mismatch"] { if n == name { return true } }
+    false
+}
+
+test "the route answers as Go Arc" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let bad: u64 = 0
+    for c in route_cases() {
+        provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, FakeWrites(seen), Decoding.Live(DecodeLimits {}), server.Gate.Open } {
+            provide { Routed(c.mb * 1_048_576) } {
+                let a = ask(POST, c.headers, c.body)?
+                let s = Decoding.stats()
+                let same = a.status == c.status && (a.body == c.answer || own_text(c.name))
+                if !same || s.decoded != c.decoded || (s.errors == 1) != c.failed {
+                    dbg("${c.name} ${c.mb}: ${a.status} ${a.body} ${s.decoded} ${s.errors}, want ${c.status} ${c.answer} ${c.decoded} ${c.failed}")
+                    bad += 1
+                }
+            }
+        }
+    }
+    assert bad == 0
+}
+
+test "a write needs permission for each measurement, and stores nothing without it" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, FakeWrites(seen), Decoding.Live(DecodeLimits {}), server.Gate.Open } {
+        provide { Routed(0) } {
+            let a = ask(POST, "", b"\x92\x82\xa1m\xa2ok\xa7columns\x81\xa1v\x91\x01\x82\xa1m\xa6secret\xa7columns\x81\xa1v\x91\x01")?
+            assert a.status == 403
+            assert a.body == r#"{"error":"access denied: no write permission for default.secret"}"#
+            assert seen.with_mutex { mut s => s.is_empty() }
+        }
+    }
+}
+
+test "spec and stats" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, FakeWrites(seen), Decoding.Live(DecodeLimits {}), server.Gate.Open } {
+        provide { Routed(0) } {
+            assert ask("GET /api/v1/write/msgpack/spec", "", b"")?.body.len() == 4066
+            assert ask(POST, "", b"\xc1")?.status == 400
+            assert ask(POST, "", b"\x82\xa1m\xa1d\xa7columns\x82\xa4time\x92\x01\x02\xa1v\x92\x01\x02")?.status == 204
+            let a = ask("GET /api/v1/write/msgpack/stats", "", b"")?
+            assert a.body == r#"{"buffer":{},"decoder":{"error_rate":1,"total_decoded":1,"total_errors":1,"typed_decode_hits":1,"typed_decode_misses":1}}"#
+        }
+    }
+}
+
+test "without a token every route is refused" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, FakeWrites(seen), Decoding.Live(DecodeLimits {}), NoToken } {
+        provide { Routed(0) } {
+            for line in [POST, "GET /api/v1/write/msgpack/stats", "GET /api/v1/write/msgpack/spec"] { assert ask(line, "", b"\x90")?.status == 401 }
+        }
+    }
+}
+
+priv layer NoToken: server.Gate {
+    fn authenticate(_req: server.Request) -> server.Verdict { .Continue { caller: .Anonymous } }
+    fn authorize(_access: server.Access, _req: server.Request) -> Option<server.Response> { .None }
+}
+
+test "a write that needs too much memory is refused before it is decoded" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let limits = DecodeLimits { request: 200_000, total: 250_000 }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, FakeWrites(seen), Decoding.Live(limits), server.Gate.Open } {
+        provide { Routed(0) } {
+            let small = b"\x82\xa1m\xa1a\xa7columns\x81\xa1v\x91\x01"
+            // 3,000 values in one column.
+            let large = b"\x82\xa1m\xa1a\xa7columns\x81\xa1v\xdc\x0b\xb8".to_vec()
+            for _ in 0..3000 { large.push(1) }
+            assert ask(POST, "", small)?.status == 204
+            assert ask(POST, "", large)?.status == 413
+            // One row whose 600 fields each become a column: little to decode, much to build.
+            let wide = b"\x83\xa1m\xa1a\xa1t\x05\xa1f\xdc\x02\x58".to_vec()
+            for _ in 0..600 { wide.push(1) }
+            assert ask(POST, "", wide)?.status == 413
+
+            // A damaged body is refused for its damage, and does not ask for the most room first.
+            assert ask(POST, "", b"\x1f\x8b\x00\x00\x00\x00\x00\x00\x00\x00")?.status == 400
+
+            // Another request holds the rest.
+            let other = Decoding.open()
+            assert Decoding.hold(other, 199_000) is .None
+            let medium = b"\x82\xa1m\xa1a\xa7columns\x81\xa1v\xdc\x03\xe8".to_vec()
+            for _ in 0..1000 { medium.push(1) }
+            let a = ask(POST, "", medium)?
+            assert a.status == 503
+            assert a.headers.contains(server.Header { name: "Retry-After", value: "1" })
+            Decoding.close(other)
+            // Refused and finished requests hold nothing.
+            assert ask(POST, "", medium)?.status == 204
+            let whole = Decoding.open()
+            let second = Decoding.open()
+            assert Decoding.hold(whole, 200_000) is .None
+            assert Decoding.hold(second, 50_000) is .None
+            assert Decoding.hold(second, 50_001) is .Some(.Busy)
+        }
+    }
+}
