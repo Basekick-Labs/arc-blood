@@ -76,6 +76,9 @@ void arc_duck_text_take(uint64_t t, uint8_t *out, size_t cap) {
 /* --- databases, connections and the pool --- */
 
 typedef enum { IDLE, SUBMITTED, RUNNING, DONE, QUIT } state;
+/* What the connection's thread does next: a statement with its complete result, one whose chunks
+ * come later, the next chunk of that one, or its end. */
+typedef enum { RUN, STREAM, FETCH, END } job;
 
 typedef struct arc_db arc_db;
 
@@ -86,8 +89,11 @@ typedef struct arc_conn {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     state st;
+    job job;
     char *sql;
+    struct arc_result *stream; /* for FETCH and END; the caller owns it until END */
     struct arc_result *res;
+    uint64_t rows; /* of the chunk that FETCH got */
     uint64_t err;
     int fd[2]; /* readable once a statement is done */
     bool pooled;
@@ -122,6 +128,7 @@ typedef struct arc_result {
     uint32_t count, cap;
     buf types;
     uint64_t given; /* rows handed out so far */
+    bool ended;     /* a stream that gives no more chunks */
 } arc_result;
 
 static pthread_mutex_t dbs_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -256,6 +263,9 @@ static bool describe(arc_result *r, duckdb_logical_type t, const char *name, uin
     return !b->failed;
 }
 
+uint64_t arc_duck_next(uint64_t h);
+uint64_t arc_duck_result_error(uint64_t h);
+
 static void result_destroy(arc_result *r) {
     if (!r) return;
     if (r->chunk) duckdb_destroy_data_chunk(&r->chunk);
@@ -271,11 +281,11 @@ static bool has_inner_semicolon(const char *sql) {
     return s && s[strspn(s, "; \t\r\n")] != 0;
 }
 
-static arc_result *run_prepared(duckdb_prepared_statement st, uint64_t *err);
+static arc_result *run_prepared(duckdb_prepared_statement st, bool stream, uint64_t *err);
 
-/* Runs one statement to the end and refuses more than one. DuckDB itself turns a PIVOT without an
+/* Runs one statement, to its end unless it is to `stream`, and refuses more than one. DuckDB itself turns a PIVOT without an
  * IN list into several statements, of which the last one has the result. */
-static arc_result *run(duckdb_connection conn, const char *sql, uint64_t *err) {
+static arc_result *run(duckdb_connection conn, const char *sql, bool stream, uint64_t *err) {
     duckdb_extracted_statements all = NULL;
     arc_result *r = NULL;
     idx_t n = duckdb_extract_statements(conn, sql, &all);
@@ -292,7 +302,7 @@ static arc_result *run(duckdb_connection conn, const char *sql, uint64_t *err) {
             if (duckdb_prepare_extracted_statement(conn, all, i, &st) != DuckDBSuccess) {
                 *err = text_new(duckdb_prepare_error(st));
             } else {
-                r = run_prepared(st, err);
+                r = run_prepared(st, stream && i == n - 1, err);
             }
             if (st) duckdb_destroy_prepare(&st);
         }
@@ -301,12 +311,12 @@ static arc_result *run(duckdb_connection conn, const char *sql, uint64_t *err) {
     return r;
 }
 
-static arc_result *run_prepared(duckdb_prepared_statement st, uint64_t *err) {
+static arc_result *run_prepared(duckdb_prepared_statement st, bool stream, uint64_t *err) {
     arc_result *r = calloc(1, sizeof *r);
     if (!r) { *err = text_new("Out of Memory Error: result"); return NULL; }
     duckdb_pending_result p = NULL;
     bool ok = false;
-    if (duckdb_pending_prepared(st, &p) != DuckDBSuccess) {
+    if ((stream ? duckdb_pending_prepared_streaming(st, &p) : duckdb_pending_prepared(st, &p)) != DuckDBSuccess) {
         *err = text_new(duckdb_pending_error(p));
     } else if (duckdb_execute_pending(p, &r->r) != DuckDBSuccess) {
         *err = text_new(duckdb_result_error(&r->r));
@@ -325,6 +335,26 @@ static arc_result *run_prepared(duckdb_prepared_statement st, uint64_t *err) {
     return r;
 }
 
+/* The next chunk of a stream: its row count, or 0 at the end or with an error. DuckDB gives no
+ * chunk in both cases, and must not be asked again after either. */
+static uint64_t stream_next(arc_result *r, uint64_t *err) {
+    if (r->ended) { *err = text_new("Invalid Input Error: the stream has ended"); return 0; }
+    uint64_t rows = arc_duck_next((uint64_t)(uintptr_t)r);
+    if (rows == 0) {
+        r->ended = true;
+        *err = arc_duck_result_error((uint64_t)(uintptr_t)r);
+    }
+    return rows;
+}
+
+/* Ends a stream, also in its middle. The statement is over only when the connection starts the
+ * next one, so this starts one; without a transaction it is an error, which means nothing here. */
+static void stream_end(duckdb_connection conn, arc_result *r) {
+    duckdb_interrupt(conn);
+    result_destroy(r);
+    duckdb_query(conn, "ROLLBACK", NULL);
+}
+
 static void *conn_main(void *arg) {
     arc_conn *c = arg;
     pthread_mutex_lock(&c->mu);
@@ -335,11 +365,16 @@ static void *conn_main(void *arg) {
         char *sql = c->sql;
         c->sql = NULL;
         pthread_mutex_unlock(&c->mu);
-        uint64_t err = 0;
-        arc_result *r = run(c->conn, sql, &err);
+        uint64_t err = 0, rows = 0;
+        arc_result *r = NULL;
+        if (c->job == FETCH) rows = stream_next(c->stream, &err);
+        else if (c->job == END) stream_end(c->conn, c->stream);
+        else r = run(c->conn, sql, c->job == STREAM, &err);
         free(sql);
         pthread_mutex_lock(&c->mu);
         c->res = r;
+        c->rows = rows;
+        c->stream = NULL;
         c->err = err;
         c->st = DONE;
         pipe_put(c->fd[1]);
@@ -543,7 +578,26 @@ void arc_duck_release(uint64_t h) {
 
 int32_t arc_duck_conn_fd(uint64_t h) { return ((arc_conn *)(uintptr_t)h)->fd[0]; }
 
-int32_t arc_duck_submit(uint64_t h, const uint8_t *sql, size_t n, uint64_t *err) {
+/* Hands a job to the connection's thread. */
+static int32_t start(arc_conn *c, job j, char *sql, arc_result *stream, uint64_t *err) {
+    pthread_mutex_lock(&c->mu);
+    bool idle = c->st == IDLE;
+    if (idle) {
+        c->job = j;
+        c->sql = sql;
+        c->stream = stream;
+        c->st = SUBMITTED;
+        pthread_cond_signal(&c->cv);
+    }
+    pthread_mutex_unlock(&c->mu);
+    if (idle) return 0;
+    free(sql);
+    *err = text_new("Connection Error: the connection is running another statement");
+    return 1;
+}
+
+/* With `stream`, the result has no rows yet: arc_duck_fetch gets them. */
+int32_t arc_duck_submit(uint64_t h, const uint8_t *sql, size_t n, int32_t stream, uint64_t *err) {
     arc_conn *c = (arc_conn *)(uintptr_t)h;
     /* The C API takes C strings: text after a NUL byte would be dropped without a word. */
     if (n && memchr(sql, 0, n)) {
@@ -554,27 +608,27 @@ int32_t arc_duck_submit(uint64_t h, const uint8_t *sql, size_t n, uint64_t *err)
     if (!text) { *err = text_new("Out of Memory Error: SQL text"); return 1; }
     if (n) memcpy(text, sql, n);
     text[n] = 0;
-    pthread_mutex_lock(&c->mu);
-    bool idle = c->st == IDLE;
-    if (idle) {
-        c->sql = text;
-        c->st = SUBMITTED;
-        pthread_cond_signal(&c->cv);
-    }
-    pthread_mutex_unlock(&c->mu);
-    if (idle) return 0;
-    free(text);
-    *err = text_new("Connection Error: the connection is running another statement");
-    return 1;
+    return start(c, stream ? STREAM : RUN, text, NULL, err);
 }
 
-/* 1 while the statement runs; then 0, with either a result or an error, and the connection idle. */
+/* Moves a stream to its next chunk; arc_duck_collect gives the row count, 0 at the end. */
+int32_t arc_duck_fetch(uint64_t h, uint64_t stream, uint64_t *err) {
+    return start((arc_conn *)(uintptr_t)h, FETCH, NULL, (arc_result *)(uintptr_t)stream, err);
+}
+
+/* Ends a stream and frees it. arc_duck_interrupt leaves this job alone. */
+int32_t arc_duck_end(uint64_t h, uint64_t stream, uint64_t *err) {
+    return start((arc_conn *)(uintptr_t)h, END, NULL, (arc_result *)(uintptr_t)stream, err);
+}
+
+/* 1 while the job runs; then 0, with either a result (for a fetch, a row count) or an error, and
+ * the connection idle. */
 int32_t arc_duck_collect(uint64_t h, uint64_t *res, uint64_t *err) {
     arc_conn *c = (arc_conn *)(uintptr_t)h;
     pthread_mutex_lock(&c->mu);
     bool done = c->st == DONE;
     if (done) {
-        *res = (uint64_t)(uintptr_t)c->res;
+        *res = c->job == FETCH ? c->rows : (uint64_t)(uintptr_t)c->res;
         *err = c->err;
         c->res = NULL;
         c->err = 0;
@@ -590,11 +644,16 @@ int32_t arc_duck_collect(uint64_t h, uint64_t *res, uint64_t *err) {
 void arc_duck_interrupt(uint64_t h) {
     arc_conn *c = (arc_conn *)(uintptr_t)h;
     pthread_mutex_lock(&c->mu);
-    if (c->st == RUNNING) {
+    if (c->job == END) {
+        /* It interrupts by itself, and must run to free the stream. */
+    } else if (c->st == RUNNING) {
         duckdb_interrupt(c->conn);
     } else if (c->st == SUBMITTED) {
         free(c->sql);
         c->sql = NULL;
+        c->rows = 0;
+        if (c->job == FETCH) c->stream->ended = true;
+        c->stream = NULL;
         c->err = text_new("INTERRUPT Error: Interrupted!");
         c->st = DONE;
         pipe_put(c->fd[1]);
