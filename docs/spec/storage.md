@@ -192,15 +192,18 @@ S3 details: region defaults to `us-east-1`. A scheme written in the endpoint win
 
 **Requests** (`object.blood`; the parts that S3 has too are in `pkg/store_http`):
 
-- Three tries with pauses, time-outs, and failures that say whether something can have happened, as for S3. Tried again: 408, 429, 500, 502, 503, 504 and a broken connection. After any answer from 500 on a change counts as unknown.
+- Three tries with pauses, time-outs, and failures that say whether something can have happened, as for S3. Azure's library for Go makes four **[diff]**. Tried again: 408, 429, 500, 502, 503, 504 and a broken connection. A change counts as unknown after a broken connection, a 408, any answer from 500 on, and any answer without a code of Azure.
+- Only the one status that Azure documents for a request counts as success, and only with `x-ms-request-id`. Another good answer can be the page of something in between: it is an error, and a change counts as unknown.
 - An error is told by the code of Azure, never by the status alone: 404 `ContainerNotFound`, or a 404 without a code, is an error and not "no object". Go takes a missing container for "nothing to delete" **[diff]**.
-- The account key, the whole SAS and its signature are taken out of every message, also encoded.
-- An object with the metadata `arcvoid` counts as missing in every call; a listing names it apart. A listing of one level can show a name with `/` below which there are only such objects.
+- The account key, the whole SAS and its signature are taken out of every message, in every form that they can have in an address.
+- An object with the metadata `arcvoid` counts as missing in every call, also in one with an offset or a version; a write with the condition "no object" replaces it. A listing counts such objects apart. A listing of one level can show a name with `/` below which there are only such objects. Go Arc does not know the mark: on a container that it shares with the port it would list such an object while one is there.
 - A small object is replaced or created with a condition (`put_if`), and looked up when the answer is lost or a refusal can be the second of two.
+- A read must bring a version and, from an offset on, reach the end of the object that the answer names. A name in a listing that cannot be decoded is an error, not left out.
+- When Azure gives no length for an object, Go looks for it in a listing; here it is an error **[diff]**.
 - A range from the end of the object on is refused with 416 by Azure (documented); Azurite answers 206 with nothing **[run]**. Both are errors here, so a caller must not ask.
 - Not yet: deletes in one request for many objects, which Go has (256 at a time).
 
-`scripts/azure_steps.py` runs all of this on Azurite in CI, with names of other characters and a listing of more than one page.
+`scripts/azure_steps.py` runs the calls on Azurite in CI, with names of other characters and a listing of more than one page. Broken connections, refusals and strange answers are in the unit tests.
 
 **How an upload that failed is kept from appearing later** (planned). Azure has no id of an upload and no request that ends one: whoever commits a list of blocks makes the object. The rules:
 
