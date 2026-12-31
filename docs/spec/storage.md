@@ -79,7 +79,7 @@ The root is made absolute and created with mode 0700. Directories are 0700 and f
 
 | Case | Go | Here |
 |---|---|---|
-| Name on disk that is not UTF-8 | listed as a key | cannot be a key: left out of listings. `list_strict` fails, and so does `has_objects` when it finds nothing else. `list_unusable` returns it, without size and time |
+| Name on disk that is not UTF-8 | listed as a key | cannot be a key: left out of listings. `list_strict` fails, and so does `has_objects` when it finds nothing else. `list_unusable` returns it. It cannot look into a directory with such a name, where Go lists the files, and marks it `unchecked_dir`: a backup has to count that as incomplete |
 | `push` fails and the caller goes on | not possible: the copy ends | `commit` fails |
 | `check_names` with a name that can never be valid | callers check first | `InvalidPath` |
 | `admit_names` for a directory that was removed behind the server's back | the next write does not sync the new directory's name | it does |
