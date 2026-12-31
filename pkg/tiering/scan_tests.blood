@@ -135,11 +135,12 @@ test "more files than one statement and more rows than one page" {
             let _ = sql.exec(q, [])?
         }
         for f in mut files { f.1 = 2 }
-        set(m, files, [])
+        let _ = sql.exec("UPDATE tier_files SET tier = 'hot', created_at = '2025-01-01 00:00:00+00:00' WHERE id = -5000", [])?
+        set(m, files, ["cold0"])
         assert run(LATE, { => false })?.0 == ScanResult { files_scanned: 251, files_registered: 250, errors: 1, hot_rows_written: 250 }
         set(m, [], [])
-        assert run(LATE, { => false })?.0 == ScanResult { files_scanned: 1, errors: 1, hot_retired: 250 }
-        assert rows_of("SELECT 1 FROM tier_files WHERE tier = 'hot'", [])?.is_empty() && rows_of("SELECT 1 FROM tier_files", [])?.len() == 10_000
+        assert run(LATE, { => false })?.0 == ScanResult { files_scanned: 1, errors: 1, hot_retired: 251 }
+        assert rows_of("SELECT 1 FROM tier_files WHERE tier = 'hot'", [])?.is_empty() && rows_of("SELECT 1 FROM tier_files", [])?.len() == 9999
     }
 }
 
@@ -220,6 +221,9 @@ test "one scan at a time, and what the routes say about it" {
         let late = short.scan_now(req)
         assert late.status == 503 && std.text.from_utf8_lossy(late.body.view_of()).contains(r#""result":{"files_scanned":0,"#) && std.text.from_utf8_lossy(late.body.view_of()).contains(r#""truncated":true"#)
         assert std.text.from_utf8_lossy(short.status().body.view_of()).contains(r#""scheduler":{"running":false,"schedule":"nope","role_gated":false}"#)
+        let never = State.new(Settings { schedule: "0 0 30 2 *" })
+        defer State.close(move never)
+        assert std.text.from_utf8_lossy(never.status().body.view_of()).contains(r#""scheduler":{"running":true,"schedule":"0 0 30 2 *","next_run":"0001-01-01T00:00:00Z","role_gated":false}"#)
         m.with({ x => std.sync.Mutex.with(x, |mut st: Store| { st.list_fails = true }) })
         assert s.scan_now(req).status == 500
         // The place of a scan is free again after each end.
@@ -239,6 +243,12 @@ test "the lists of files and moves" {
         assert std.text.from_utf8_lossy(list_files("limit=1").body.view_of()) == r#"{"count":1,"files":[{"id":2,"path":"b","database":"d","measurement":"m","partition_time":"2025-01-02T03:00:00Z","tier":"hot","size_bytes":5,"created_at":"2025-01-01T00:00:00.5Z","quarantined_at":"2025-01-03T00:00:00Z"}]}"#
         assert std.text.from_utf8_lossy(list_files("tier=cold").body.view_of()).starts_with(r#"{"count":1,"files":[{"id":1,"path":"a","#)
         assert std.text.from_utf8_lossy(list_files("database=e").body.view_of()) == r#"{"count":0,"files":null}"#
+        let _ = sql.exec("INSERT INTO tier_files (path, database, measurement, partition_time, size_bytes) VALUES ('later', 'o', 'm', '2025-01-02 04:00:00+00:00', 1), ('z', 'o', 'z', '2025-01-02 03:00:00+00:00', 1), ('y', 'o', 'm', '2025-01-02 03:00:00+00:00', 1)", [])?
+        for (query, want) in [("database=o", ["later", "y", "z"]), ("tier=hot&limit=9", ["b", "z", "y"])] {
+            let text = std.text.from_utf8_lossy(list_files(query).body.view_of())
+            assert text.find("\"path\":\"${want[0]}\"")? < text.find("\"path\":\"${want[1]}\"")? && text.find("\"path\":\"${want[1]}\"")? < text.find("\"path\":\"${want[2]}\"")?
+        }
+        let _ = sql.exec("DELETE FROM tier_files WHERE database = 'o'", [])?
         for (query, why) in [("tier=x&limit=-1", "tier"), ("limit=-1", "limit"), ("limit=a", "limit"), ("limit=%201", "limit")] {
             let r = list_files(query)
             assert r.status == 400 && std.text.from_utf8_lossy(r.body.view_of()) == "{\"error\":\"invalid $why\"}"
@@ -280,6 +290,7 @@ test "wherever a scan ends early, its numbers are those of the rows" {
     for i in 0..50 { files.push(("d/m/2025/01/02/03/$i.txt", 1)) }
     for i in 0..1050 { files.push(("d/m/2025/01/02/03/$i.parquet", 1)) }
     let ends: Vec<ScanEnd> = []
+    let between = false
     for after: i64 in 0..24 {
         provide { std.sys.MemFs(), At(NOW), std.sys.Random.Fixed, std.tasks.PoolTasks, std.Log.Null, HotFiles.Of(m), sql.sqlite.Open("/arc.db", readers: 4, busy_ms: 5000) } {
             migrate()?
@@ -292,10 +303,11 @@ test "wherever a scan ends early, its numbers are those of the rows" {
             assert left == 4 + std.num.max(r.files_registered - 1, 0) - r.hot_retired
             assert (end == .Done) == (r.truncated is .None)
             if end == .PartWay { assert r.files_registered == 1050 && r.hot_retired == 0 }
+            between = between || (r.files_registered > 200 && r.files_registered < 800)
             if !ends.contains(end) { ends.push(move end) }
         }
     }
-    assert ends == [ScanEnd.Stopped, ScanEnd.PartWay, ScanEnd.Done]
+    assert ends == [ScanEnd.Stopped, ScanEnd.PartWay, ScanEnd.Done] && between
 }
 
 /// A clock that the test sets, in seconds.
@@ -306,9 +318,9 @@ priv layer Dial(at: std.sync.Shared<std.sync.Atomic<i64>>): std.sys.Clock {
     fn zone_offset(_at: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
 }
 
-/// Counts the scans. The first question comes too early.
+/// Counts the scans. The first two questions come too early.
 priv layer Counting(scans: std.sync.Shared<std.sync.Atomic<i64>>, asked: std.sync.Shared<std.sync.Atomic<i64>>): HotFiles {
-    fn ready() fails { NotListed } { if asked.with({ a => a.fetch_add(1, .SeqCst) }) == 0 { fail NotListed { why: "not yet", soon: true } } }
+    fn ready() fails { NotListed } { if asked.with({ a => a.fetch_add(1, .SeqCst) }) < 2 { fail NotListed { why: "not yet", soon: true } } }
     fn tables() -> Tables fails { NotListed } {
         scans.with({ a => { let _ = a.fetch_add(1, .SeqCst) } })
         Tables { tables: [], strays: [] }
