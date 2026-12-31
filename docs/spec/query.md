@@ -66,6 +66,7 @@ Streamed success, chunked, with `Vary: Accept-Encoding` [O]:
   (also U+2028/2029 [R]). Streamed values escape only `"`, `\` and bytes below 0x20 (`\n \r \t \b \f`, else `\u00xx`); 0x7f, U+2028 and `<>&` stay raw [O].
 - Flush every 1000 rows. After two batches Go encodes in parallel, up to 4 in flight (query_arrow_json.go:330) [R].
 - Compression applies to streamed JSON and msgpack, never Arrow: zstd first, then gzip/x-gzip; `q=0` disables a coding [R; gzip O].
+  In the port (`pkg/query/compress.blood`): each piece of about 64 KiB leaves at once, so rows arrive while the query runs and the time limit counts as before. zstd comes from `std.compress`. It makes gzip only as a whole, and several members in a row are read to the first one's end by some clients. So the port writes one member itself, with the fixed codes of RFC 1951: the answer is larger than Go's (about a third of the plain JSON of a series of numbers), and the content is the same **[diff]**. When a JSON answer fails in the middle, its end says so as without compression. When the client is gone or a MessagePack answer runs out of time, the end of the compressed stream is missing, so that a part is not taken for the whole.
 
 Values (json_append.go:49):
 
@@ -273,7 +274,7 @@ The pool opens all its connections at the start, so `arc_db_connections_open` is
 - When no file is left, all are read, as in Go: they give the answer its columns.
 - `query.file_time_pruning` of Go is not here: it also leaves out files of the current hour by their names, and then rows with a time ahead of the server's clock can be missing until the hour is over **[diff]**. This difference is open: a query for the last five minutes reads every file of the hour. The way to close it is to leave out a file only by its own first and last time. `query.file_time_pruning`, its margin and `query.empty_range_anchor_scan` have no effect, and the start says so when one of them is set.
 
-Not yet: the transform cache, a cold store in the server, profile, freshness, compression, slow-query log, governance's row cap, and the hooks of section 10.
+Not yet: the transform cache, a cold store in the server, profile, freshness, slow-query log, governance's row cap, and the hooks of section 10.
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
 
