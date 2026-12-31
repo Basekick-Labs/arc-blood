@@ -1,0 +1,241 @@
+namespace query
+
+layer NoLicense: license.Gate {
+    fn allows(_f: license.Feature) -> bool { false }
+    fn writes_stopped() -> bool { false }
+    fn phase() -> Option<license.Phase> { .None }
+}
+
+layer OnlyManagement: license.Gate {
+    fn allows(f: license.Feature) -> bool { f == .QueryManagement }
+    fn writes_stopped() -> bool { false }
+    fn phase() -> Option<license.Phase> { .None }
+}
+
+fn ask_management(line: str, route: u32, id: str) -> (u16, str) needs { Tracking, license.Gate, arc_metrics.Metrics } {
+    let .Some(req) = server.Request.parse("$line HTTP/1.1\r\nHost: a\r\n\r\n", "") else { return (0, "") }
+    defer req.release()
+    req.route_id = route
+    req.params = [server.Param { name: "id", value: id.clone() }]
+    let r = manage(req)
+    (r.status, text_of(r))
+}
+
+test "queries that end move to the history, the newest first" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { Tracking.Live(3) } {
+            let ids = [Tracking.begin("SELECT $i", .AuthOff, "") for i: u64 in 0..5]
+            for id in ids { assert id.len == 12 && id.byte(8) == '-' }
+            assert Tracking.running().len() == 5
+            Tracking.end(ids[1], .Completed, 7)
+            Tracking.note(ids[0], "first")
+            Tracking.note(ids[0], "last")
+            Tracking.end(ids[0], .Failed, 0)
+            assert [(q.id.clone(), q.error.clone(), q.rows) for q in Tracking.ended(9)] == [(ids[0].clone(), "last", 0u64), (ids[1].clone(), "", 7)]
+            // A second end changes nothing.
+            Tracking.end(ids[0], .Completed, 9)
+            assert Tracking.ended_count() == 2 && Tracking.find(ids[0]) is .Some(q) && q.status == .Failed
+            Tracking.end(ids[2], .TimedOut, 0)
+            assert Tracking.cancel(ids[3]) && !Tracking.cancel(ids[3]) && Tracking.is_cancelled(ids[3]) && !Tracking.is_cancelled(ids[4])
+            assert [q.id.clone() for q in Tracking.ended(9)] == [ids[3].clone(), ids[2].clone(), ids[0].clone()]
+            assert [q.id.clone() for q in Tracking.ended(1)] == [ids[3].clone()]
+            assert Tracking.find(ids[1]) is .None && Tracking.ended_count() == 3
+            assert [q.id.clone() for q in Tracking.running()] == [ids[4].clone()]
+        }
+        provide { Tracking.Live(0) } { assert Tracking.begin("SELECT 1", .AuthOff, "") == "" && !Tracking.is_cancelled("") }
+    }
+}
+
+/// Runs `sql` on a route. The answer's status and its query id.
+fn run_tracked(d: str, e: Engine, route: u32, sql: str, gone: Option<server.CancelReason>) -> (u16, str) needs { duckdb.Native, Tracking, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { storage.Error, std.sys.IoError } {
+    let .Some(req) = server.Request.parse("POST /q HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\n\r\n", sql_body(sql)) else { return (0, "") }
+    defer req.release()
+    req.route_id = route
+    req.peer = "10.0.0.7"
+    req.caller = .Token { identity: server.Identity { id: 4, name: "ops", permissions: ["admin"] } }
+    if gone is .Some(why) { req.cancel.cancel(why) }
+    provide { arc_metrics.Metrics.Live, NoLicense, compaction.OpenJobs.None, compaction.Readers.None, auth.Access.ByToken, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$d/data" }]), Anchors.Stored(true) } {
+        let r = handle(e, mut req)
+        let id = ""
+        for h in r.headers { if h.name == "X-Arc-Query-ID" { id = h.value.clone() } }
+        (r.status, id)
+    }
+}
+
+test "each way in which a query ends is in the history" {
+    provide { std.sys.Host, duckdb.Native, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        let e = engine_of(db)
+        let long = "SELECT count(*) FROM range(1000000000000)"
+        let short = Engine { db, timeout: std.time.millis(200), max_sql_length: 10000 }
+        for route in [QUERY, QUERY_MSGPACK, QUERY_ARROW] {
+            provide { Tracking.Live(100) } {
+                for (sql, late, gone, status, how, rows, why) in [
+                    ("SELECT * FROM range(3000)", false, Option<server.CancelReason>.None, 200u16, Status.Completed, 3000u64, ""),
+                    ("SELECT * FROM absent", false, .None, 200, .Completed, 0, ""),
+                    ("SELECT nope", false, .None, 400, .Failed, 0, "arrow query failed: Binder Error: Referenced column \"...\" was not found because the FROM clause is missing"),
+                    (long.clone(), true, .None, 504, .TimedOut, 0, "Query timed out"),
+                    (long.clone(), false, .Some(.ClientGone), 500, .Cancelled, 0, "client disconnected"),
+                    (long.clone(), false, .Some(.Stopping), 503, .Cancelled, 0, "server shutting down"),
+                ] {
+                    let (got, id) = if late { run_tracked(d, short, route, sql, gone)? } else { run_tracked(d, e, route, sql, gone)? }
+                    assert got == status && id.len == 12
+                    let .Some(q) = Tracking.find(id) else { assert "$sql is missing" == ""; return }
+                    assert q.error == why
+                    assert q.status == how && q.rows == rows && q.sql == sql && q.token_id == 4 && q.token_name == "ops" && q.remote_addr == "10.0.0.7"
+                }
+                // What is refused before it would run is not tracked, nor is SHOW.
+                let before = Tracking.ended_count()
+                for sql in ["DROP TABLE x", "SHOW TABLES"] { assert run_tracked(d, e, route, sql, .None)?.1 == "" }
+                assert Tracking.ended_count() == before && Tracking.running().is_empty()
+            }
+        }
+    }
+}
+
+fn tell(begun: std.sync.Shared<std.sync.Channel<u64>>) { begun.with({ c => { let _ = c.try_send(1) } }) }
+
+/// Tells `begun` of each query that begins.
+layer Announced(begun: std.sync.Shared<std.sync.Channel<u64>>): Tracking needs { Tracking } {
+    fn begin(sql: str, caller: server.Caller, peer: str) -> str {
+        let id = Tracking.begin(sql, caller, peer)
+        tell(begun)
+        id
+    }
+    fn is_cancelled(id: str) -> bool { Tracking.is_cancelled(id) }
+    fn note(id: str, why: str) { Tracking.note(id, why) }
+    fn end(id: str, status: Status, rows: u64) { Tracking.end(id, status, rows) }
+    fn running() -> Vec<Tracked> { Tracking.running() }
+    fn ended(most: u64) -> Vec<Tracked> { Tracking.ended(most) }
+    fn ended_count() -> u64 { Tracking.ended_count() }
+    fn find(id: str) -> Option<Tracked> { Tracking.find(id) }
+    fn cancel(id: str) -> bool { Tracking.cancel(id) }
+}
+
+test "a query that is cancelled through the API stops" {
+    provide { std.sys.Host, std.tasks.PoolTasks, duckdb.Native, std.Log.Null, arc_metrics.Metrics.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        let begun: std.sync.Shared<std.sync.Channel<u64>> = std.sync.Shared.new(std.sync.Channel.new(4))
+        defer { begun.release_with({ move c => c.release() }) }
+        provide { Tracking.Live(10), OnlyManagement } { provide { Announced(begun) } {
+            for route in [QUERY, QUERY_MSGPACK, QUERY_ARROW] {
+                scope {
+                    let query = fork { run_tracked(d, engine_of(db), route, "SELECT count(*) FROM range(1000000000000)", .None) ?? (0, "") }
+                    assert begun.with({ c => c.recv_timeout(20_000_000_000) is .Ok(_) })
+                    let id = Tracking.running()[0].id.clone()
+                    assert ask_management("DELETE /x", CANCEL_QUERY, id) == (200, "{\"message\":\"Query cancelled\",\"success\":true}")
+                    assert ask_management("DELETE /x", CANCEL_QUERY, id) == (409, "{\"error\":\"Query already cancelled\",\"success\":false}")
+                    let (status, seen) = std.tasks.Task.join_ok<(u16, str)>(move query)
+                    assert status == 500 && seen == id
+                    assert Tracking.find(id) is .Some(q) && q.status == .Cancelled && q.error == ""
+                }
+            }
+            assert arc_metrics.Metrics.get(arc_metrics.QUERY_MGMT_CANCELLED_TOTAL) == 3
+        } }
+    }
+}
+
+test "the lists and a single query have Go Arc's form" {
+    provide { std.sys.Host, std.Log.Null, arc_metrics.Metrics.Live } {
+        provide { Tracking.Live(100), OnlyManagement } {
+            assert ask_management("GET /x", LIST_RUNNING, "") == (200, "{\"count\":0,\"queries\":[],\"success\":true}")
+            assert ask_management("GET /x", LIST_ENDED, "") == (200, "{\"count\":0,\"queries\":[],\"success\":true}")
+            for route in [SHOW_QUERY, CANCEL_QUERY] { assert ask_management("GET /x", route, "zz") == (404, "{\"error\":\"Query not found\",\"success\":false}") }
+            let id = Tracking.begin("SELECT '${"x".repeat(300)}'", .Token { identity: server.Identity { id: 2, name: "a", permissions: [] } }, "1.2.3.4")
+            let text = ask_management("GET /x", LIST_RUNNING, "").1
+            assert text.starts_with("{\"count\":1,\"queries\":[{\"id\":\"$id\",\"sql\":\"SELECT '${"x".repeat(192)}...\",\"token_id\":2,\"token_name\":\"a\",\"remote_addr\":\"1.2.3.4\",\"status\":\"running\",\"start_time\":\"")
+            assert text.contains("Z\",\"duration_ms\":") && text.ends_with(",\"is_parallel\":false}],\"success\":true}")
+            Tracking.end(id, .Completed, 12)
+            text = ask_management("GET /x", SHOW_QUERY, id).1
+            assert text.starts_with("{\"query\":{\"id\":\"$id\",\"sql\":\"SELECT '${"x".repeat(300)}'\",") && text.contains("\"end_time\":\"") && text.ends_with("\"row_count\":12,\"is_parallel\":false},\"success\":true}")
+            for _ in 0..60 { Tracking.end(Tracking.begin("SELECT 1", .AuthOff, ""), .Completed, 0) }
+            for (limit, count) in [("", 50u64), ("?limit=7", 7), ("?limit=0", 50), ("?limit=-3", 50), ("?limit=x", 50), ("?limit=5000", 61), ("?limit=99999999999999999999", 50)] {
+                assert ask_management("GET /x$limit", LIST_ENDED, "").1.starts_with("{\"count\":$count,")
+            }
+            // The license ends while the server runs.
+            provide { NoLicense } { for route in [LIST_RUNNING, LIST_ENDED, SHOW_QUERY, CANCEL_QUERY] {
+                assert ask_management("GET /x", route, id) == (403, "{\"error\":\"Query management requires an enterprise license with the 'query_management' feature enabled\",\"success\":false}")
+            } }
+        }
+    }
+}
+
+/// Tracks one query, which is cancelled from question `after` on.
+layer CancelledAfter(after: u64): Tracking {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn begin(_sql: str, _caller: server.Caller, _peer: str) -> str { "one" }
+    fn is_cancelled(_id: str) -> bool { asked.fetch_add(1, .AcqRel) >= after }
+    fn note(_id: str, _why: str) {}
+    fn end(_id: str, _status: Status, _rows: u64) {}
+    fn running() -> Vec<Tracked> { [] }
+    fn ended(_most: u64) -> Vec<Tracked> { [] }
+    fn ended_count() -> u64 { 0 }
+    fn find(_id: str) -> Option<Tracked> { .None }
+    fn cancel(_id: str) -> bool { false }
+}
+
+test "a cancel is never a client that left, before the answer and in the middle of it" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        for route in [QUERY, QUERY_MSGPACK, QUERY_ARROW] {
+            let (refused, cut): (u64, u64) = (0, 0)
+            // MessagePack asks once for each of 49 chunks before it sends anything.
+            for after: u64 in 0..70 {
+                provide { CancelledAfter(after), arc_metrics.Metrics.Live, auth.Access.ByToken, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "${dir.path()}/data" }]) } {
+                    let .Some(req) = server.Request.parse("POST /q HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\n\r\n", sql_body("SELECT range AS a FROM range(100000)")) else { return }
+                    defer req.release()
+                    req.route_id = route
+                    req.caller = .AuthOff
+                    let r = provide { NoLicense, compaction.OpenJobs.None, compaction.Readers.None, Anchors.Stored(true) } { handle(engine_of(db), mut req) }
+                    if seen(arc_metrics.QUERY_ERRORS_TOTAL) == 1 { if r.status == 200 { cut += 1 } else { refused += 1 } }
+                    for v in [arc_metrics.QUERY_CLIENT_DISCONNECTS_SQL_JSON, arc_metrics.QUERY_CLIENT_DISCONNECTS_ARROW_JSON, arc_metrics.QUERY_CLIENT_DISCONNECTS_ARROW_IPC] { assert seen(v) == 0 }
+                }
+            }
+            if refused == 0 || cut == 0 { assert "route $route: refused $refused, cut $cut" == "" }
+        }
+    }
+}
+
+test "management needs an admin, and no room among the queries" {
+    let b = server.Routes.new()
+    management_routes(mut b)?
+    assert [(r.pattern.clone(), r.access == .Admin) for r in b.all()] == [("/api/v1/queries/active", true), ("/api/v1/queries/history", true), ("/api/v1/queries/:id", true), ("/api/v1/queries/:id", true)]
+    provide { std.sys.Host, duckdb.Native, Tracking.Off } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        provide { arc_metrics.Metrics.Live, OnlyManagement, compaction.OpenJobs.None, compaction.Readers.None, auth.Access.ByToken, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "${dir.path()}/data" }]), Anchors.Stored(true) } {
+            let inside = std.sync.Atomic.new(0u64)
+            let .Some(req) = server.Request.parse("GET /x HTTP/1.1\r\nHost: a\r\n\r\n", "") else { fail std.NotFound {} }
+            defer req.release()
+            req.route_id = LIST_RUNNING
+            assert handle_within(engine_of(db), inside, 0, mut req).status == 200
+        }
+    }
+}
+
+test "a cancel counts before a client that left, and a stop of the server before both" {
+    for (asked, gone, want) in [
+        (false, Option<server.CancelReason>.None, Option<HaltReason>.None), (true, .None, .Some(.Asked)), (false, .Some(.ClientGone), .Some(.ClientGone)),
+        (true, .Some(.ClientGone), .Some(.Asked)), (true, .Some(.Stopping), .Some(.Stopping)),
+    ] {
+        provide { CancelledAfter(if asked { 0 } else { 9 }) } {
+            let halt = Halt { cancel: server.Cancel.new(), id: "one" }
+            defer halt.release()
+            if gone is .Some(why) { halt.cancel.cancel(why) }
+            assert halt.reason() == want
+        }
+    }
+}

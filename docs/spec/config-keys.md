@@ -382,7 +382,7 @@ Keys of `backup.targets.*` are built per target and are not listed. Every variab
 | `query.stable_schema_bootstrap_max_files` | `ARC_QUERY_STABLE_SCHEMA_BOOTSTRAP_MAX_FILES` | int | `500` | 3173 |
 | `query.timeout` | `ARC_QUERY_TIMEOUT` | int | `300` | 3165 |
 
-## query_management (not assigned yet)
+## query_management (query)
 
 | Key | Variable | Type | Default | Line |
 |---|---|---|---|---|
