@@ -414,7 +414,9 @@ pub shareable service Buffer {
     fn flush_all(which: FlushScope, budget_ns: u64) fails { FlushError };
     /// Refuses new rows and stores the rest. True when nothing was lost since the start. Call it
     /// when no request runs any more, in a scope that is not cancelled: a store on the network
-    /// fails in a cancelled one. When no worker runs, it stores the rows itself.
+    /// fails in a cancelled one. When no worker runs, or the last one is cancelled, it stores
+    /// the rest itself. It may take longer than its time for one write to a local disk, or when
+    /// another `close` waits longer.
     fn close(budget_ns: u64) -> bool;
     fn stats() -> BufferStats;
     /// How many tasks [[run_background]] starts.
@@ -450,10 +452,7 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
                 }
                 .Closing => fail .Closing,
                 .Full(flag) => {
-                    let at = std.sync.wait_clock_ns()
-                    let woken = at < deadline && flag.with { f => f.wait_cancel(.Some(deadline - at)) }
-                    std.sync.Shared.release(move flag)
-                    if !woken { fail .Churn }
+                    if !wait_flag(move flag, deadline) { fail .Churn }
                 }
             }
         }
@@ -463,7 +462,7 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         let (id, tasks): (u64, u64) = state.with_mutex { mut s => s.start_waiter(which) }
         for _ in 0..std.num.min(tasks, l.workers) { let _ = wake.try_send(()) }
         let end = std.u64.saturating_add(std.sync.wait_clock_ns(), budget_ns)
-        let _ = wait_for(state, end, .Waiter(id))
+        wait_for(state, end, id)
         let w = state.with_mutex { mut s => s.waiters.remove(id) }
         let .Some(w) = move w else { return }
         if w.failed > 1 { fail FlushError { message: "${w.failed} flushes failed; the first: ${w.error}" } }
@@ -473,23 +472,27 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
 
     fn close(budget_ns: u64) -> bool {
         let end = std.u64.saturating_add(std.sync.wait_clock_ns(), budget_ns)
-        // Workers that see the phase change stay until the queue is empty; those that left before
-        // it are not counted any more.
-        let alone = std.sync.Atomic.new(0u64)
         announce(state.with_mutex { mut s =>
             if s.phase == .Open { s.phase = .Closing }
             s.closers += 1
             for k in s.buffers.keys() { s.detach_to_queue(k) }
-            if s.workers == 0 { alone.store(std.num.min(s.queue.len(), l.workers), .Release) }
             s.next_change()
         })
         wake.close()
         scope {
             let helpers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-            for _ in 0..alone.load(.Acquire) { helpers.push_linear(fork { work(state, l, o, wake) }) }
-            let _ = wait_for(state, end, .Everything)
+            loop {
+                let (n, flag): (u64, Option<std.sync.Shared<std.sync.WaitFlag>>) = state.with_mutex { mut s => s.close_step(l) }
+                for _ in 0..n { helpers.push_linear(fork { work(state, l, o, wake) }) }
+                let .Some(flag) = move flag else { break }
+                if !wait_flag(move flag, end) { break }
+            }
             let left = state.with_mutex { mut s => s.end_close() }
-            if !left.is_empty() { announce(state.with_mutex { mut s => s.next_change() }) }
+            if state.with_mutex({ mut s => s.phase == .Abandoned }) {
+                announce(state.with_mutex { mut s => s.next_change() })
+                // Ends a helper's write to the network now; one to a disk ends by itself.
+                std.tasks.scope_token().cancel()
+            }
             for t in move left {
                 let (db, measurement) = names_of(t.key)
                 FlushEvents.lost(LostRows {
@@ -514,15 +517,21 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
 
     fn worker_count() -> u64 { l.workers }
 
-    fn worker() { work(state, l, o, wake) }
+    fn worker() {
+        state.with_mutex { mut s => s.workers += 1 }
+        work(state, l, o, wake)
+    }
 }
 
+/// Whether the caller's scope is cancelled. `std.tasks.scope_cancelled` does not know it on simulated
+/// time.
+priv fn cancelled() -> bool needs { std.tasks.Tasks } { scope { std.tasks.scope_token().is_cancelled() } }
+
+/// The loop of a worker that is already counted in `State.workers`.
 priv fn work(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, wake: std.sync.Channel<()>)
     needs { FlushStore, storage.NameTime, std.sys.Clock, FlushEvents, std.tasks.Tasks } {
-    state.with_mutex { mut s => s.workers += 1 }
     loop {
-        // Always false on simulated time, where the wait below notices it.
-        if std.tasks.scope_cancelled() && leave(state) { return }
+        if cancelled() { leave(state); return }
         let now = std.sys.Clock.now()
         match move state.with_mutex({ mut s => s.next(l, now) }) {
             .Run(t, room) => {
@@ -533,20 +542,22 @@ priv fn work(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: Buffer
                 run_task(state, l, o, move t)
             }
             .Stop => return,
-            // Closed: by `close`, or because this scope is cancelled.
-            .Wait(ns) => if wake.recv_timeout(ns) is .Err(.Closed) && leave(state) { return },
+            .Wait(ns) => {
+                // `Closed` with the channel still open means that this scope is cancelled. When
+                // `close` has closed it, the queue may hold work.
+                if wake.recv_timeout(ns) is .Err(.Closed) && !wake.is_closed() { leave(state); return }
+            }
         }
     }
 }
 
-/// A worker whose scope is cancelled leaves its rows to `close`. When that has begun it stays: `close`
-/// counts on it.
-priv fn leave(state: std.sync.Shared<std.sync.Mutex<State>>) -> bool {
-    state.with_mutex { mut s =>
-        if s.phase != .Open { return false }
+/// A worker whose scope is cancelled leaves its rows to `close`: a store on the network would fail
+/// for it. A `close` that already waits has to hear that.
+priv fn leave(state: std.sync.Shared<std.sync.Mutex<State>>) {
+    announce(state.with_mutex { mut s =>
         s.workers -= 1
-        true
-    }
+        s.next_change()
+    })
 }
 
 priv enum Accepted {
@@ -616,17 +627,16 @@ priv fn State.start_waiter(mut s: State, which: FlushScope) -> (u64, u64) {
     (s.next_id, tasks)
 }
 
-@derive(Copy)
-priv enum Goal { Waiter(u64), Everything }
-
-priv fn State.reached(s: State, goal: Goal) -> bool {
-    match goal {
-        .Everything => s.pending.is_empty(),
-        .Waiter(id) => if s.waiters.get_view(id) is .Some(w) { w.left.is_empty() } else { true },
-    }
-}
-
 const STOPPED: str = "stopped: the time for the shutdown is over"
+
+/// What `close` waits for: nothing when every row is stored, else the next change. With no worker
+/// left it first has to start this many of its own, which count from now on.
+priv fn State.close_step(mut s: State, l: Limits) -> (u64, Option<std.sync.Shared<std.sync.WaitFlag>>) {
+    if s.pending.is_empty() { return (0, .None) }
+    let n = if s.workers == 0 { std.num.min(s.queue.len(), l.workers) } else { 0 }
+    s.workers += n
+    (n, .Some(s.changed.share()))
+}
 
 /// The end of one `close`. When something is left and no other `close` still waits for it, what no
 /// worker has started is given up, and the running flushes stop after their file.
@@ -642,18 +652,22 @@ priv fn State.end_close(mut s: State) -> Vec<Task> {
     left
 }
 
-/// Waits until `goal`, looking again whenever a task ends. False when the time is over or the
-/// caller's scope is cancelled before that.
-priv fn wait_for(state: std.sync.Shared<std.sync.Mutex<State>>, end: u64, goal: Goal) -> bool {
+/// False when the time is over, or the caller's scope is cancelled, before the next change.
+priv fn wait_flag(move flag: std.sync.Shared<std.sync.WaitFlag>, end: u64) -> bool {
+    let now = std.sync.wait_clock_ns()
+    let woken = now < end && flag.with { f => f.wait_cancel(.Some(end - now)) }
+    std.sync.Shared.release(move flag)
+    woken
+}
+
+/// Waits until no task is left for the waiter, as long as there is time.
+priv fn wait_for(state: std.sync.Shared<std.sync.Mutex<State>>, end: u64, id: u64) {
     loop {
         let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = state.with_mutex { mut s =>
-            if s.reached(goal) { .None } else { .Some(s.changed.share()) }
+            if s.waiters.get_view(id) is .Some(w) && !w.left.is_empty() { .Some(s.changed.share()) } else { .None }
         }
-        let .Some(flag) = move flag else { return true }
-        let now = std.sync.wait_clock_ns()
-        let woken = now < end && flag.with { f => f.wait_cancel(.Some(end - now)) }
-        std.sync.Shared.release(move flag)
-        if !woken { return false }
+        let .Some(flag) = move flag else { return }
+        if !wait_flag(move flag, end) { return }
     }
 }
 
@@ -678,7 +692,7 @@ priv fn admit(database: str, measurement: str) needs { FlushStore } fails { Writ
 }
 
 /// Runs the workers. It returns when [[Buffer.close]] has emptied the buffer, or soon after its scope
-/// is cancelled; [[Buffer.close]] then stores what is left.
+/// is cancelled; [[Buffer.close]] stores what is left, also when it has already begun.
 pub fn run_background() needs { Buffer, std.tasks.Tasks } {
     let n = Buffer.worker_count()
     scope {
