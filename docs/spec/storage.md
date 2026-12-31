@@ -171,17 +171,20 @@ GCS also refuses negative offsets.
 
 `write_check.go:196`. On by default (`storage.startup_write_check`). It runs before anything writes: write, read back, compare, delete `_arc_write_check/<unix nanoseconds>-<16 hex>.probe`. The body is `arc startup write check <RFC3339 nanoseconds> node=<id> host=<host>\n`.
 
-- 5 attempts, 10 s for each step, waiting 1 s more each time. Only transient failures are retried. A read that finds nothing counts as transient. The whole check has 2 minutes.
+- 5 attempts, 10 s for each step, waiting 1 s more each time. Only transient failures are retried: of a local disk every error of the system but a full disk, missing rights and a read-only volume. A read that finds nothing counts as transient. The whole check has 2 minutes.
 - A failed delete is only reported. Old probes (over 10 minutes) are swept, at most 100 in 15 s.
 - Classes: `permission denied`, `bucket or container does not exist`, `transient`, `no space left`, `error`.
 - Error: `storage write check: write failed (permission denied): <cause>` **[run]**.
+- In the port, `check_writes` finds these things and decides nothing; the app does. It leaves the 10 s for a step to the store: the local one has no limit, as a system call on a local disk cannot be given up.
 - A full local disk is tolerated. Any other failure stops the server with `Startup write check failed on the primary store. ` and a hint.
 
 ## 8. Health, metrics and the unused circuit breaker
 
-`/health` has, in `storage.<tier>`: `last_write` (`ok` or `failed`), `consecutive_write_failures`, `last_write_ok_at`, `last_write_failed_at` (`internal/api/server.go:535`). They are absent until a write is recorded. A cancelled write, or one whose source body failed, is not counted.
+`/health` has, in `storage.<tier>`: `last_write` (`ok` or `failed`), `consecutive_write_failures`, `last_write_ok_at`, `last_write_failed_at` (`internal/api/server.go:535`). They are absent until a write is recorded. A cancelled write, or one whose source body failed, is not counted. In the port `WriteOutcomes` keeps them.
 
-Metrics: `arc_storage_writes_total`, `arc_storage_write_bytes_total`, `arc_storage_reads_total`, `arc_storage_read_bytes_total`, `arc_storage_errors_total`, `arc_storage_write_consecutive_failures{tier}`.
+Metrics: `arc_storage_writes_total`, `arc_storage_write_bytes_total`, `arc_storage_reads_total`, `arc_storage_read_bytes_total`, `arc_storage_errors_total`, `arc_storage_write_consecutive_failures{tier}`. In the port the layer `Storage.Watched` counts for every store below it, so that no backend counts by itself.
+
+**The port's rule: every write that the store failed is an error in the metrics.** Go's local backend counts a `Write` that fails only from its sync on, so a full disk, the most common case, leaves `arc_storage_errors_total` at 0. As in Go, an upload that its caller gives up is an error there but not in `/health`, and `/health` leaves out files that are moved in (`adopt`). Not counted, as in Go: a name that is refused, and any listing, size or deletion except `delete_staged`. A failed read counts, also of a file that is not there. In the port a reader that is closed early counts as a read, because the store cannot tell why.
 
 **`internal/circuitbreaker` is left out.** Nothing in Go Arc imports it (`git grep` finds only the package itself).
 

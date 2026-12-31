@@ -1,0 +1,266 @@
+namespace storage
+
+// What is counted for each operation, and the write check.
+
+fn totals() -> str needs { arc_metrics.Metrics } {
+    "w${arc_metrics.Metrics.get(arc_metrics.STORAGE_WRITES_TOTAL)}/${arc_metrics.Metrics.get(arc_metrics.STORAGE_WRITE_BYTES_TOTAL)} r${arc_metrics.Metrics.get(arc_metrics.STORAGE_READS_TOTAL)}/${arc_metrics.Metrics.get(arc_metrics.STORAGE_READ_BYTES_TOTAL)} e${arc_metrics.Metrics.get(arc_metrics.STORAGE_ERRORS_TOTAL)} f${arc_metrics.Metrics.get(arc_metrics.STORAGE_WRITE_CONSECUTIVE_FAILURES_HOT)}"
+}
+
+fn second(s: i64) -> Option<std.time.Timestamp> { .Some(std.time.Timestamp { ns: s * 1_000_000_000 }) }
+
+const FULL: std.sys.IoKind = std.sys.IoKind.Other { code: std.os.ENOSPC }
+
+/// A write of one piece whose caller gives up after it.
+fn give_up(key: str) needs { Storage } fails { Error } {
+    let w = Storage.begin(.Hot, key, WriteOpts {})?
+    let r = try Storage.push(mut w, b"half")
+    Storage.abort(move w)
+    r?
+}
+
+test "every operation that works is counted" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, arc_metrics.Metrics.Live } {
+        provide { WriteOutcomes.Live, Storage.Local(stores("/s")) } { provide { Storage.Watched } {
+            assert WriteOutcomes.of(.Hot) == WriteHealth { failures: 0, last_ok: .None, last_failed: .None }
+            std.sys.Clock.Test.advance(std.time.seconds(5))
+            Storage.write(.Hot, "db/m/a", b"12345")?
+            assert totals() == "w1/5 r0/0 e0 f0"
+            assert WriteOutcomes.of(.Hot) == WriteHealth { failures: 0, last_ok: second(5), last_failed: .None }
+            upload(.Hot, "db/m/b", WriteOpts {}) { mut w => try { Storage.push(mut w, "123")?; Storage.push(mut w, "4567")? } }?
+            assert totals() == "w2/12 r0/0 e0 f0"
+            std.sys.Fs.write("/s/file", b"123456789")?
+            Storage.adopt(.Hot, "db/m/c", "/s/file")?
+            assert totals() == "w3/21 r0/0 e0 f0"
+            assert Storage.read(.Hot, "db/m/a")? == b"12345"
+            assert totals() == "w3/21 r1/5 e0 f0"
+            // A reader counts once, with what was taken from it, also when its user stops early.
+            let r = Storage.open(.Hot, "db/m/b", 0)?
+            let part = try Storage.next(mut r, 3)
+            let before = totals()
+            Storage.close(move r)
+            assert part? == b"123" && before == "w3/21 r1/8 e0 f0"
+            assert totals() == "w3/21 r2/8 e0 f0"
+            // Only reads and writes count, as in Go.
+            assert Storage.size(.Hot, "db/m/a")? == .Some(5) && Storage.list_keys(.Hot, "db/")?.len() == 3
+            Storage.delete(.Hot, "db/m/a")?
+            assert totals() == "w3/21 r2/8 e0 f0"
+            // An upload that is given up is an error, but the store did not fail.
+            give_up("db/m/d")?
+            assert totals() == "w3/21 r2/8 e1 f0"
+            assert WriteOutcomes.of(.Hot) == WriteHealth { failures: 0, last_ok: second(5), last_failed: .None }
+        } }
+    }
+}
+
+test "every failed write is counted, once, and a good one ends the row" {
+    let c = new_control()
+    defer std.sync.Shared.release_mutex(move c)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, arc_metrics.Metrics.Live } {
+        provide { FaultyFs(std.sync.Shared.share(c)), WriteOutcomes.Live } { provide { Storage.Local(stores("/s")) } { provide { Storage.Watched } {
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            Storage.write(.Hot, "db/m/a", b"1")?
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            // Go counts neither of the first two, although nothing was stored.
+            plan(c, "write", "", FULL, 1)
+            assert error_of(try Storage.write(.Hot, "db/m/a", b"2")).kind == .NoSpace
+            assert totals() == "w1/1 r0/0 e1 f1"
+            plan(c, "open", "", .Denied, 1)
+            assert error_of(try Storage.write(.Hot, "db/m/a", b"2")).kind == .Denied
+            assert totals() == "w1/1 r0/0 e2 f2"
+            plan(c, "write", "", FULL, 1)
+            assert error_of(try put("db/m/a", "2")).kind == .NoSpace
+            assert totals() == "w1/1 r0/0 e3 f3"
+            plan(c, "write", "", FULL, 1)
+            assert error_of(try give_up("db/m/a")).kind == .NoSpace
+            assert totals() == "w1/1 r0/0 e4 f4"
+            for step in ["sync", "rename"] {
+                plan(c, step, "", EIO, 1)
+                assert error_of(try put("db/m/a", "2")).kind == .Transient
+            }
+            assert totals() == "w1/1 r0/0 e6 f6"
+            assert WriteOutcomes.of(.Hot) == WriteHealth { failures: 6, last_ok: second(1), last_failed: second(2) }
+            // An upload that goes on after its first failure is still one failed write.
+            plan(c, "write", "", FULL, 2)
+            let w = Storage.begin(.Hot, "db/m/a", WriteOpts {})?
+            let first = try Storage.push(mut w, b"1")
+            let again = try Storage.push(mut w, b"2")
+            let end = try Storage.commit(move w)
+            assert first.is_err() && again.is_err() && end.is_err()
+            assert totals() == "w1/1 r0/0 e7 f7"
+            // Moving a file in says nothing about whether the store takes data.
+            std.sys.Fs.write("/s/file", b"123")?
+            Storage.adopt(.Hot, "db/m/b", "/s/file")?
+            assert totals() == "w2/4 r0/0 e7 f7"
+            std.sys.Fs.write("/s/file", b"123")?
+            plan(c, "sync", "", EIO, 1)
+            assert error_of(try Storage.adopt(.Hot, "db/m/b", "/s/file")).kind == .Transient
+            assert totals() == "w2/4 r0/0 e8 f7"
+            assert error_of(try Storage.adopt(.Hot, "db/m/b", "/s/none")).kind == .Caller
+            assert totals() == "w2/4 r0/0 e8 f7"
+            // A refused name says nothing about the store.
+            plan(c, "none", "", EIO, 0)
+            assert error_of(try Storage.write(.Hot, "../a", b"2")).kind == .InvalidPath
+            assert error_of(try Storage.write(.Backup(0), "a", b"2")).kind == .NotConfigured
+            assert totals() == "w2/4 r0/0 e8 f7"
+            Storage.write(.Hot, "db/m/a", b"22")?
+            assert totals() == "w3/6 r0/0 e8 f0"
+            assert WriteOutcomes.of(.Hot) == WriteHealth { failures: 0, last_ok: second(2), last_failed: second(2) }
+        } } }
+    }
+}
+
+test "a file that cannot be read is an error" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, arc_metrics.Metrics.Live } {
+        provide { WriteOutcomes.Live, Storage.Local(stores("/s")) } { provide { Storage.Watched } {
+            assert error_of(try Storage.read(.Hot, "db/m/a")).kind == .ObjectNotFound
+            assert totals() == "w0/0 r0/0 e1 f0"
+            let opened = try { Storage.close(Storage.open(.Hot, "db/m/a", 0)?); true } catch { Error { .. } => false }
+            assert !opened && totals() == "w0/0 r0/0 e2 f0"
+        } }
+    }
+}
+
+test "a read that breaks off is one error and no read" {
+    for (kind, errors) in [(ErrorKind.Transient, 1u64), (.Caller, 0)] {
+        let c = std.sync.Shared.new_mutex(Odd { op: "next", kind: .Some(kind), times: 2 })
+        defer std.sync.Shared.release_mutex(move c)
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, arc_metrics.Metrics.Live } {
+            provide { WriteOutcomes.Live, Storage.Local(stores("/s")) } { provide { OddStorage(std.sync.Shared.share(c)) } { provide { Storage.Watched } {
+                Storage.write(.Hot, "db/m/a", b"12345")?
+                let r = Storage.open(.Hot, "db/m/a", 0)?
+                let first = try Storage.next(mut r, 9)
+                let again = try Storage.next(mut r, 9)
+                Storage.close(move r)
+                assert first.is_err() && again.is_err()
+                assert totals() == "w1/5 r0/0 e$errors f0"
+            } } }
+        }
+    }
+}
+
+test "a read-only volume denies, and any other fault of a disk may pass" {
+    for (kind, want) in [(std.sys.IoKind.Other { code: std.os.EROFS }, ErrorKind.Denied), (.Denied, .Denied), (.NotPermitted, .Denied), (FULL, .NoSpace), (EIO, .Transient), (.TimedOut, .Transient), (.NotDir, .Transient)] {
+        assert os_error("x", "write", "/a", kind).kind == want
+    }
+}
+
+test "the two tiers are kept apart, and other stores are not kept" {
+    provide { std.sys.Clock.Test, arc_metrics.Metrics.Live } { provide { WriteOutcomes.Live } {
+        std.sys.Clock.Test.advance(std.time.seconds(3))
+        WriteOutcomes.record(.Cold, false)
+        WriteOutcomes.record(.Backup(0), false)
+        assert WriteOutcomes.of(.Hot) == WriteHealth { failures: 0, last_ok: .None, last_failed: .None }
+        assert WriteOutcomes.of(.Cold) == WriteHealth { failures: 1, last_ok: .None, last_failed: second(3) }
+        assert arc_metrics.Metrics.get(arc_metrics.STORAGE_WRITE_CONSECUTIVE_FAILURES_COLD) == 1
+        assert WriteOutcomes.of(.Backup(0)) == WriteHealth { failures: 0, last_ok: .None, last_failed: .None }
+    } }
+}
+
+/// A store with one fault: the first `times` calls of `op` fail with `kind`, or a read gives back something else.
+struct Odd { op: str, kind: Option<ErrorKind>, times: u64 }
+
+layer OddStorage(move c: std.sync.Shared<std.sync.Mutex<Odd>>): Storage needs { Storage } {
+    fn write(on: StoreId, key: str, body: [u8]) fails { Error } {
+        if strike(c, "write") is .Some(kind) { fail Error { kind, text: "odd write" } }
+        Storage.write(on, key, body)?
+    }
+    fn read(on: StoreId, key: str) -> Vec<u8> fails { Error } {
+        if strike(c, "read") is .Some(kind) {
+            if kind == .Other { return b"other".to_vec() }
+            fail Error { kind, text: "odd read" }
+        }
+        Storage.read(on, key)?
+    }
+    fn next(mut r: Reader, max: u64) -> Vec<u8> fails { Error } {
+        if strike(c, "next") is .Some(kind) { fail Error { kind, text: "odd next" } }
+        Storage.next(mut r, max)?
+    }
+    fn delete(on: StoreId, key: str) fails { Error } {
+        if strike(c, "delete") is .Some(kind) { fail Error { kind, text: "odd delete" } }
+        Storage.delete(on, key)?
+    }
+    ..
+}
+
+fn strike(c: std.sync.Shared<std.sync.Mutex<Odd>>, op: str) -> Option<ErrorKind> {
+    c.with_mutex { mut o =>
+        if o.op != op || o.times == 0 { .None } else { o.times -= 1; o.kind }
+    }
+}
+
+/// The check, the seconds that it slept, and the probes that are left.
+fn checked() -> (WriteCheck, u64, u64) needs { Storage, std.sys.Clock, std.sys.Random } fails { Error } {
+    let r = check_writes(.Hot, "node=n1 host=h1")
+    (r, std.sys.Clock.now() / 1_000_000_000, Storage.list_keys(.Hot, "$WRITE_CHECK_ROOT/")?.len())
+}
+
+test "a good write check leaves nothing behind" {
+    provide { std.sys.Random.Live } {
+        let c = std.sync.Shared.new_mutex(Odd { op: "", kind: .Some(.Other), times: 0 })
+        defer std.sync.Shared.release_mutex(move c)
+        let (r, slept, left) = provide { std.sys.MemFs, std.sys.Clock.Test } { provide { Storage.Local(stores("/s")) } { provide { OddStorage(std.sync.Shared.share(c)) } { checked()? } } }
+        assert r == WriteCheck { fault: .None, kept: .None, took_ns: 0, swept: 0, not_swept: 0, sweep_error: .None }
+        assert slept == 0 && left == 0
+    }
+}
+
+test "a write check that fails" {
+    provide { std.sys.Random.Live } {
+        for (op, kind, text) in [
+            ("write", ErrorKind.Denied, "storage write check: write failed (permission denied): odd write"),
+            ("write", ErrorKind.NoSpace, "storage write check: write failed (no space left): odd write"),
+            ("write", ErrorKind.StoreNotFound, "storage write check: write failed (bucket or container does not exist): odd write"),
+            ("write", ErrorKind.Caller, "storage write check: write failed (error): odd write"),
+            ("read", ErrorKind.Denied, "storage write check: read failed (permission denied): odd read"),
+            ("read", ErrorKind.Other, "storage write check: compare failed (error): read back 5 bytes that differ from the ${probe_length()} written"),
+        ] {
+            // One failure is enough: only a transient one is tried again.
+            let c = std.sync.Shared.new_mutex(Odd { op: op.clone(), kind: .Some(kind), times: 1 })
+            defer std.sync.Shared.release_mutex(move c)
+            let (r, slept, left) = provide { std.sys.MemFs, std.sys.Clock.Test } { provide { Storage.Local(stores("/s")) } { provide { OddStorage(std.sync.Shared.share(c)) } { checked()? } } }
+            assert r.fault is .Some(f) && f.text() == text
+            assert slept == 0 && left == 0
+        }
+    }
+}
+
+fn probe_length() -> u64 { "arc startup write check 1970-01-01T00:00:00Z node=n1 host=h1\n".len() }
+
+test "a transient failure is tried again, and so is a probe that does not show yet" {
+    provide { std.sys.Random.Live } {
+        for (op, kind, times) in [("write", ErrorKind.Transient, 4u64), ("read", ErrorKind.Transient, 4), ("read", ErrorKind.ObjectNotFound, 4), ("write", ErrorKind.Transient, 5), ("read", ErrorKind.ObjectNotFound, 5)] {
+            let c = std.sync.Shared.new_mutex(Odd { op: op.clone(), kind: .Some(kind), times })
+            defer std.sync.Shared.release_mutex(move c)
+            let (r, slept, left) = provide { std.sys.MemFs, std.sys.Clock.Test } { provide { Storage.Local(stores("/s")) } { provide { OddStorage(std.sync.Shared.share(c)) } { checked()? } } }
+            // 1 + 2 + 3 + 4 seconds.
+            assert if times == 4 { r.fault is .None && left == 0 } else { r.fault is .Some(f) && f.step == op }
+            assert slept == 10
+        }
+    }
+}
+
+test "a probe that cannot be deleted is reported and is no failure" {
+    provide { std.sys.Random.Live } {
+        let c = std.sync.Shared.new_mutex(Odd { op: "delete", kind: .Some(.Denied), times: 1 })
+        defer std.sync.Shared.release_mutex(move c)
+        let (r, _, left) = provide { std.sys.MemFs, std.sys.Clock.Test } { provide { Storage.Local(stores("/s")) } { provide { OddStorage(std.sync.Shared.share(c)) } { checked()? } } }
+        assert r.fault is .None && left == 1
+        assert r.kept is .Some(e) && e.text == "odd delete"
+    }
+}
+
+test "what old checks left is deleted, and nothing else" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } { provide { Storage.Local(stores("/s")) } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        // Written 601 and 599 seconds ago; without a time; another file; another database.
+        for name in ["_arc_write_check/399000000000-a.probe", "_arc_write_check/401000000000-b.probe", "_arc_write_check/x.probe", "_arc_write_check/1-c.txt", "db/m/1-d.probe"] {
+            Storage.write(.Hot, name, b"x")?
+        }
+        let r = check_writes(.Hot, "")
+        assert r.fault is .None && r.swept == 2 && r.not_swept == 0
+        assert Storage.list_keys(.Hot, "")? == ["_arc_write_check/1-c.txt", "_arc_write_check/401000000000-b.probe", "db/m/1-d.probe"]
+        for i in 0..150u64 { Storage.write(.Hot, "_arc_write_check/$i-e.probe", b"x")? }
+        assert check_writes(.Hot, "").swept == 100
+        assert check_writes(.Hot, "").swept == 50
+    } }
+}
