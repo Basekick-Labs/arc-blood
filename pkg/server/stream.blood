@@ -1,0 +1,131 @@
+namespace server
+
+/// The client left, was too slow, or the server cut the answer off. Nothing more can be sent.
+@derive(Copy, std.Eq, std.Show)
+pub struct ClientGone {}
+
+/// Pieces of an answer on their way from a worker to the loop.
+enum Part {
+    Start { response: Response, trailers: Vec<str> }
+    Data { bytes: std.bytes.Bytes }
+    End { trailers: Vec<Header> }
+    /// Close without the final chunk, so that the client sees that the answer is not whole.
+    Abort
+}
+
+/// How many pieces may wait in the loop for one connection.
+const PARTS: u64 = 4
+/// Writes are collected and split into pieces of this size. With the 8 bytes around it a piece has 64 KiB.
+const PIECE: u64 = 65_528
+
+/// A worker's way to the loop for one request.
+linear struct Port {
+    conn: u64
+    parts: std.sync.Sink<Part>
+    ready: std.sync.Sink<u64>
+    waker: std.sys.Waker
+}
+
+fn Port.close(move p: Port) {
+    let Port { parts, ready, waker, .. } = move p
+    parts.release()
+    ready.release()
+    waker.release()
+}
+
+/// Waits for room. False when the client is gone.
+priv fn Port.send(p: Port, move part: Part) -> bool {
+    if p.parts.send(move part) is .Err(_) { return false }
+    let _ = p.ready.try_send(p.conn)
+    p.waker.wake()
+    true
+}
+
+/// An answer that is sent while the handler still produces it. It must end with
+/// [[Stream.finish]] or [[Stream.abort]], and the handler returns what they give.
+pub linear struct Stream {
+    /// Missing in a test without a socket: the whole answer is then collected in `whole`.
+    priv port: Option<Port>
+    priv whole: Response
+    priv buffer: std.bytes.Bytes
+    /// The announced trailers.
+    priv names: Vec<str>
+}
+
+/// Sends the status and headers of `head`, whose body becomes the first bytes, and gives a writer
+/// for the rest. `trailers` names every trailer that [[Stream.finish]] may send. A handler that
+/// has not called this can still return any other answer; after it, anything but what [[Stream.finish]]
+/// or [[Stream.abort]] gives is dropped. Call it at most once for a request: a second stream goes nowhere.
+/// For HEAD, 204 and 304 sending soon gives [[ClientGone]].
+pub fn Request.stream(mut r: Request, move head: Response, trailers: [str]) -> Stream {
+    let first = std.mem.take(mut head.body)
+    let names: Vec<str> = []
+    for t in trailers { names.push(t.clone()) }
+    let port = std.mem.take(mut r.port)
+    let whole = Response { status: head.status, content_type: head.content_type.clone(), headers: head.headers.clone(), body: std.bytes.Bytes.new(), close: head.close, trailers: [] }
+    if port is .Some(p) {
+        // When the client is gone, the next write says so.
+        let _ = p.send(.Start { response: move head, trailers: names.clone() })
+    }
+    let s = Stream { port: move port, whole: move whole, buffer: std.bytes.Bytes.new(), names: move names }
+    let _ = s.add(first.view_of())
+    s
+}
+
+/// Adds bytes to the answer. Blocks while the client takes what was sent before.
+pub fn Stream.write(mut s: Stream, bytes: [u8]) fails { ClientGone } {
+    if !s.add(bytes) { fail ClientGone {} }
+}
+
+priv fn Stream.add(mut s: Stream, bytes: [u8]) -> bool {
+    let from: u64 = 0
+    while from < bytes.len() {
+        let n = std.num.min(PIECE - s.buffer.len(), bytes.len() - from)
+        s.buffer.push_bytes(bytes[from..from + n])
+        from += n
+        if s.buffer.len() == PIECE && !s.send_buffer() { return false }
+    }
+    true
+}
+
+/// Hands on what was written so far.
+pub fn Stream.flush(mut s: Stream) fails { ClientGone } { if !s.send_buffer() { fail ClientGone {} } }
+
+priv fn Stream.send_buffer(mut s: Stream) -> bool {
+    if s.buffer.is_empty() { return true }
+    let bytes = std.mem.take(mut s.buffer)
+    if s.port is .Some(p) { return p.send(.Data { bytes: move bytes }) }
+    s.whole.body.push_bytes(bytes.view_of())
+    true
+}
+
+/// Ends the answer. Trailers that were not announced are left out, also in tests.
+pub fn Stream.finish(move s: Stream, move trailers: Vec<Header>) -> Response {
+    let st = move s
+    let _ = st.send_buffer()
+    let Stream { port, whole, names, .. } = move st
+    let sent: Vec<Header> = []
+    for t in trailers { if (names.any { n => std.text.eq_ignore_ascii_case(n, t.name) }) { sent.push(t.clone()) } }
+    match move port {
+        .Some(p) => {
+            let _ = p.send(.End { trailers: move sent })
+            p.close()
+        }
+        .None => { whole.trailers = move sent }
+    }
+    whole
+}
+
+/// Sends what was written, and then ends the answer in a way that the client recognises as
+/// incomplete: the connection closes without the last chunk. An HTTP/1.0 client cannot tell.
+pub fn Stream.abort(move s: Stream) -> Response {
+    let st = move s
+    let _ = st.send_buffer()
+    let Stream { port, whole, .. } = move st
+    if move port is .Some(p) {
+        let _ = p.send(.Abort)
+        p.close()
+    }
+    whole.close = true
+    whole
+}

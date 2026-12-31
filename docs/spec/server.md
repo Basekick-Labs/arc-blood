@@ -25,7 +25,7 @@ A spike of the design below did all five [O]:
 - **Workers**: tasks of `std.tasks.PoolTasks`, all started before the loop. Never fork one per request: a task forked while others block may not start for seconds (query.md, section 11).
   `std.sys.Thread` is not usable, because its entry cannot use a stateful layer.
 - **Worker count**: `min(2 x database.max_connections + 16, 160)`. It is derived, not a config key. Requests waiting for a DuckDB connection hold a worker, so it must exceed `max_connections`. Go has no such limit; extra requests queue.
-- **Hand-over**: a bounded channel per request. A full channel blocks only that worker. The loop closes the channel when the client is gone or too slow, and the worker's next write fails with `ClientGone`.
+- **Hand-over**: each request has a channel for its answer and one, with 4 places, for the pieces of a stream (64 KiB each, or less after a flush). A full channel blocks only that worker. The loop closes the channel when the client is gone or too slow, and the worker's next write fails with `ClientGone`.
 - **Signals** are opened first in `main`, before DuckDB starts threads.
 
 Traps found while building the spike [O]: a poller refuses an empty interest with `EINVAL`, so deregister instead; at shutdown the listener must be closed, not just deregistered, or the kernel keeps accepting.
@@ -34,12 +34,12 @@ Traps found while building the spike [O]: a poller refuses an empty interest wit
 
 A unit exports `routes(mut b: server.Routes)` and `handle(...)` for its ids. Names may still change until the first PR merges.
 
-- `b.add(method, pattern, id, access)`; `access` is required: `Public`, `Authenticated`, `Read` (the token itself), `ReadAnywhere`, `WriteAnywhere`, `Admin` or `CheckedInHandler`. With the last one and the `Anywhere` classes the handler checks the resource. `b.add_inline(...)` is public and answered by `handle_inline` on the connection thread. `b.add_stream(...)`, for a streaming route, comes with streaming. A route that an earlier one hides fails at startup, and so do `*` and optional parameters. The server exposes the list of `Public` and `CheckedInHandler` routes for a test.
+- `b.add(method, pattern, id, access)`; `access` is required: `Public`, `Authenticated`, `Read` (the token itself), `ReadAnywhere`, `WriteAnywhere`, `Admin` or `CheckedInHandler`. With the last one and the `Anywhere` classes the handler checks the resource. `b.add_inline(...)` is public and answered by `handle_inline` on the connection thread. Any handler can stream; the route does not say so. A route that an earlier one hides fails at startup, and so do `*` and optional parameters. The server exposes the list of `Public` and `CheckedInHandler` routes for a test.
 - **Request**: `method`, `raw_path` and `raw_query` (as received; a whole-URL target gives its path), `query(name)` (decoded, first value), `param(name)`, `header(name)` and `headers(name)` (raw values), `body`, `peer` (empty for now: the standard library cannot name an IPv6 peer), `caller`, `identity()`, `cancel`.
 - `caller`: `AuthOff`, `Anonymous` or `Token { identity: { id: i64, name: str, permissions: Vec<str> } }`. It belongs to one request. An empty permission list is still an identity. The server answers 401 to `Anonymous` on any route that is not public, whatever auth decided.
 - `cancel`: readable from any thread without blocking; the reason is client gone or shutdown, whichever came first. `cancel.server_stopping()` also tells a handler that goes on without its client when it has to end.
 - **Buffered handler**: returns a `Response` (status, headers, body); the server adds `Content-Length`.
-- **Streaming handler**: gets a writer. `start(status, headers, trailer_names)`, `write`, `flush` (blocks while the client is slow), `finish(trailers)` (may send fewer than declared), `abort()` (no final chunk). Before `start` it can return a buffered response instead. After `ClientGone` its return value is ignored.
+- **Streaming**: `let w = req.stream(Response.json(200, "<first bytes>"), ["Arc-Rows-Capped"])` sends the status and headers and names the trailers. Then `w.write(bytes)` (sent in pieces of 64 KiB, blocks while the client is slow), `w.flush()`, and `return w.finish(trailers)` or `return w.abort()`. `finish` may send fewer trailers than announced; `abort` sends what was written and closes without the last chunk. Before `stream` the handler can return any other answer, and the connection stays open. After `ClientGone` return `w.abort()`. HTTP/1.0 clients get the bytes without chunks or trailers, ended by closing, so they cannot tell an aborted answer from a whole one. For HEAD, 204 and 304 the client gets its headers at once; then the handler's cancel flag is set and sending gives `ClientGone`. The connection's next request waits until the handler has ended. In tests without a socket the whole answer is collected in the returned `Response`, with its `trailers`.
 - **Auth** is a layer supplied by pkg/auth: `Gate.authenticate(request) -> Continue { caller } | Refuse { response }` and `Gate.authorize(access, request) -> Option<Response>`. pkg/server owns the types, since auth depends on it.
 
 ## 4. Order for one request
@@ -128,7 +128,7 @@ In the port no public path looks at the token, so a longer body gets 401 there e
 ## 11. Slices
 
 1. Loop, workers, routing, refusals, security headers, buffered responses, `authenticate`/`authorize` seams, `/health` and `/ready*`, shutdown. `app/` switches to it.
-2. Streaming writer, trailers, abort, client-gone cancel.
+2. Streaming writer, trailers, abort, client-gone cancel. Done.
 3. CORS, encoded bodies, unauthenticated limit, derived connection limit.
 4. Counters for metrics and request logging.
 5. TLS 1.3 with `tls.awslc`.

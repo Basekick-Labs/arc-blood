@@ -12,15 +12,17 @@ fn new_slot(fd: i32, gen: u32, now: u64, o: Options) -> Slot {
         fd, gen, stage: .Head, conn: http.Conn.open(http_config(o, o.max_body), now), max_body: o.max_body, req: .None, body: std.bytes.Bytes.new(), head: .None,
         head_end: 0, keep: true, http10: false, head_only: false, unread: false, watch: false, held: std.sys.Interest.empty(),
         tx: std.bytes.Bytes.new(), sent: 0, next: std.bytes.Bytes.new(), opened_ms: now, answered: false, quiet: true, until_ms: after(now, o.read_ms), write_until_ms: NEVER,
-        auth_from_ms: 0, pending: .None, due: false, ended: false,
+        auth_from_ms: 0, pending: .None, mute: false, over: false, due: false, ended: false,
     }
 }
 
 fn drop_pending(move p: Pending, reason: Option<CancelReason>) {
-    let Pending { done, cancel } = move p
+    let Pending { done, parts, cancel } = move p
     if reason is .Some(why) { cancel.cancel(why) }
     cancel.release()
     done.close_drain { move d => drop_done(move d) }
+    // A worker that waits for room gets `ClientGone`.
+    parts.close_drain { move _part => () }
 }
 
 /// Closes the connection and lets go of everything it holds. A running handler sees its cancel flag.
@@ -120,12 +122,18 @@ fn drive(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: Options) 
 }
 
 /// What one connection may do in one round: bytes to write, and stages to pass (two for an
-/// inline request, three for others).
+/// inline request, three for others, one for a piece of a stream).
 const MAX_BYTES: u64 = 1_048_576
 const MAX_STEPS: u64 = 48
 
-/// Takes what the worker finished. False while it is still busy.
+/// Takes the next thing from the worker. False while there is nothing.
 priv fn collect(mut s: Slot, t: Turn, o: Options) -> bool {
+    let part: Option<Part> = .None
+    if s.pending is .Some(p) { part = match p.parts.try_recv() { .Ok(x) => .Some(move x), .Err(_) => .None } }
+    if move part is .Some(p) {
+        if !s.mute { take_part(mut s, move p, t, o) }
+        return true
+    }
     let got: Option<Done> = .None
     if s.pending is .Some(p) {
         match p.done.try_recv() {
@@ -134,6 +142,13 @@ priv fn collect(mut s: Slot, t: Turn, o: Options) -> bool {
         }
     }
     let .Some(done) = move got else { return false }
+    if done is .Streamed {
+        drop_done(move done)
+        // All parts were sent before this, but the last look at them may have been earlier.
+        s.over = true
+        if s.mute { end_stream(mut s, s.keep, t, o) }
+        return true
+    }
     if std.mem.take(mut s.pending) is .Some(p) { drop_pending(move p, .None) }
     s.watch = false
     match move done {
@@ -146,6 +161,7 @@ priv fn collect(mut s: Slot, t: Turn, o: Options) -> bool {
             if s.stage is .Auth { s.unread = true }
             queue(mut s, response, t, o, false)
         }
+        .Streamed => {}
     }
     true
 }
@@ -162,6 +178,42 @@ priv fn unknown_caller(mut s: Slot, t: Turn, o: Options) -> bool {
     }
     s.max_body = limit
     true
+}
+
+/// Queues one piece of a stream. Everything before it has been written.
+priv fn take_part(mut s: Slot, move part: Part, t: Turn, o: Options) {
+    s.write_until_ms = after(t.now, o.write_ms)
+    match move part {
+        .Start { response, trailers } => {
+            // HTTP/1.0 has no chunks: the end of the connection ends the answer.
+            s.keep = s.keep && !response.close && !s.http10
+            write_stream_head(mut s.tx, response, trailers, t.date, Framing { keep: s.keep && !t.stopping, bare: false, head_only: s.head_only, http10: s.http10 })
+            s.answered = true
+            // A HEAD request has all it gets, and so has an answer without a body. The handler shall
+            // not work on for nobody: its writes fail from now on.
+            if s.head_only || response.status == 204 || response.status == 304 {
+                s.mute = true
+                if s.over { end_stream(mut s, s.keep, t, o) } else if s.pending is .Some(p) {
+                    p.parts.close()
+                    p.cancel.cancel(.ClientGone)
+                }
+            }
+        }
+        .Data { bytes } => if s.http10 { s.tx.push_bytes(bytes.view_of()) } else { write_chunk(mut s.tx, bytes.view_of()) }
+        .End { trailers } => {
+            if !s.http10 { write_end(mut s.tx, trailers) }
+            end_stream(mut s, s.keep, t, o)
+        }
+        .Abort => end_stream(mut s, false, t, o)
+    }
+}
+
+priv fn end_stream(mut s: Slot, keep: bool, t: Turn, o: Options) {
+    if std.mem.take(mut s.pending) is .Some(p) { drop_pending(move p, .None) }
+    s.watch = false
+    s.mute = false
+    s.over = false
+    if keep && !t.stopping { next_request(mut s, t, o) } else { s.stage = .Last }
 }
 
 priv fn put_request(mut s: Slot, move req: Request) {
@@ -252,10 +304,12 @@ priv fn hand_out(mut s: Slot, id: u64, shop: Shop, t: Turn, head_only: bool) {
     let done = std.sync.Channel.new<Done>(1)
     let out = done.sink()
     req.cancel.follow(shop.stop)
+    let parts = std.sync.Channel.new<Part>(PARTS)
+    if !head_only { if std.mem.replace(mut req.port, .Some(shop.port(id, parts))) is .Some(old) { old.close() } }
     let cancel = req.cancel.share()
     // The moment at which open requests are cancelled has passed.
     if t.cancelled { cancel.cancel(.Stopping) }
-    if std.mem.replace(mut s.pending, .Some(Pending { done: move done, cancel: move cancel })) is .Some(old) { drop_pending(move old, .None) }
+    if std.mem.replace(mut s.pending, .Some(Pending { done: move done, parts: move parts, cancel: move cancel })) is .Some(old) { drop_pending(move old, .None) }
     // Bytes that are already here belong to the next request: the client is still there.
     s.watch = !head_only && !s.conn.owed()
     shop.hand_out(Job { conn: id, head_only, req: move req, out: move out })
