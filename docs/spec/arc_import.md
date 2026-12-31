@@ -1,7 +1,7 @@
 # Bulk imports
 
-Reference: Go Arc at 047188b2. Paths are relative to that tree. So far the port has CSV and the statistics;
-line protocol, Parquet and TLE files follow.
+Reference: Go Arc at 047188b2. Paths are relative to that tree. So far the port has CSV, line protocol
+and the statistics; Parquet and TLE files follow.
 **[O]** observed against a binary built from that commit; **[R]** read in the source only.
 `pkg/arc_import/golden_tests.blood` has recorded results of Go Arc's parsers; `golden/cases.py` and
 `golden/golden_test.go` make that file.
@@ -11,6 +11,7 @@ line protocol, Parquet and TLE files follow.
 | Route | Auth when enabled | Answer |
 |---|---|---|
 | `POST /api/v1/import/csv` | admin | section 2 |
+| `POST /api/v1/import/lp` | admin | section 2a |
 | `GET /api/v1/import/stats` | any valid token | 200 `{"stats":{"total_errors":n,"total_records":n,"total_requests":n},"status":"success"}` |
 
 `total_requests` counts what reaches the handler, `total_errors` its refusals except the one for `x-arc-wait`,
@@ -23,7 +24,7 @@ The first match answers, as `{"error": ...}`. Nothing is written unless the row 
 
 | # | Condition | Answer |
 |---|---|---|
-| 1 | a `Content-Encoding` line other than `identity` | 415 `Content-Encoding is only accepted on write endpoints; send this request uncompressed` |
+| 1 | (the server, before the token is checked) a `Content-Encoding` line other than `identity` | 415 `Content-Encoding is only accepted on write endpoints; send this request uncompressed` |
 | 2 | `x-arc-wait` present | 400 `x-arc-wait is supported only on /api/v1/write/msgpack and /api/v1/write/line-protocol; nothing was written` |
 | 3 | no `x-arc-database` and no `db` | 400 `database is required (set x-arc-database header or db query param)` |
 | 4 | bad database name | 400, the text of the write endpoints |
@@ -51,7 +52,32 @@ The first match answers, as `{"error": ...}`. Nothing is written unless the row 
 
 Rows are checked in chunks of 100,000, fewer for wide files (1,000,000 cells): 15 in an earlier chunk wins over 16.
 
-## 3. The file
+## 2a. Line protocol
+
+1 to 4 and 8 of section 2 are the same. Then, all with 400 unless marked **[O]**:
+
+| # | Condition | Answer |
+|---|---|---|
+| 5 | bad `measurement`, which is optional: only its lines are taken | the text of the write endpoints |
+| 6 | `precision` is not `ns` (default), `us`, `ms` or `s`; before 8 | the text of the write endpoints |
+| 9 | the file starts like gzip and its header is bad | `failed to decompress gzip file: <why>` |
+| 10 | a line that is a point: a tag or field named `time`; `_measurement` or `_database`; two keys for one column; a bad measurement name; a name that can't be stored; names that differ in case, also from a stored column; a value that does not fit the type | import_lp_chunked.go `scanLPImport` |
+| 11 | a line of 64 MiB or more | `a line is longer than 67108864 bytes` |
+| 12 | the file, or what it unpacks to, is over `ingest.max_import_size` | 413 as in section 2 |
+| 13 | it breaks off, or its gzip data is damaged | `failed to read the uploaded file: <why>` |
+| 14 | no bytes; no point; no point of `measurement` | `file is empty`; `no valid line protocol records found in file`; `no records found for measurement %q` |
+| 15 | no write permission for a measurement of the file, the first one | 403 as in section 2 |
+| 16 | 18 to 18d of section 2 | the same |
+| 17 | the columns of a piece differ so much that it would be mostly empty | 413, the text of the write endpoints |
+| 18 | a write fails before any row is written | 400 `<why>` for the content; 503 `Write rejected (retry): <why>` when the log refuses it; else 503 `import rejected (retry): <why>` **[R]** |
+| 19 | 20 and 21 of section 2, also for 17 once rows are written | the same |
+| 20 | success | 200 `{"result":{"database","measurements","rows_imported","precision","duration_ms"},"status":"ok"}`, the measurements in the order of their first write |
+
+The file is checked in pieces of about 4 MiB that end with a line: 10 in an earlier piece wins over 11 to 13.
+A line that is no point is skipped, as in a write. The first value of a column in the file decides its type;
+integers fit into a float column, and floats lose their fraction in an integer column.
+
+## 3. A CSV file
 
 - The parameters are `time_column` (`time`), `time_format`, `delimiter` (`,`) and `skip_rows` (0, also for anything but a
   whole number). An empty value is the default.
@@ -78,8 +104,13 @@ A delete of the database waits until the import has ended, and an import that co
 When the server stops, an import ends at its next step, also while it waits for the store: 503 before a row is written,
 the answer of row 20 after.
 
+A line protocol file is read in the same two passes. A gzip file is unpacked piece by piece in both, so its content is never
+in memory as a whole. The first pass keeps the columns of the file and their types, not its rows.
+
 ## 5. Differences from Go Arc
 
+- Line protocol: a value larger than 32 MB, and a measurement with more than 65,534 columns or 16 MB of names, are refused with 400 before anything is written.
+- Damaged gzip data is `flate: corrupt input`, without the offset. When fewer than ten bytes other than zeros follow the last member, the text is `gzip: invalid header`.
 - A cell that is not valid UTF-8 or larger than 32 MB is refused: 400 `failed to ingest CSV data: column %q has a value that is not valid UTF-8 at row <n>`, or `... a value larger than 32MB ...`.
 - A file with more than 65,535 columns, or with more than 16 MB of names, is refused with 400 before anything is written.
 - A form part with `Content-Transfer-Encoding: quoted-printable` counts as no file.
