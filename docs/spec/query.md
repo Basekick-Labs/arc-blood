@@ -281,10 +281,10 @@ The pool opens all its connections at the start, so `arc_db_connections_open` is
 - The schema route reads the stored anchor each time and never writes one. On a volume that does not tell some spellings apart, a name in another spelling than the stored one is a 400, or a 404 when only the anchor is left; Go shows the columns **[diff]**.
 - All of these routes are under the rule for too many requests. An estimate is a 503 also while a compaction manifest is unreadable, and when a file is removed while it runs **[diff]**. Any other DuckDB error stays a 200.
 - An estimate of a PIVOT without an IN list is refused in a 200: such a statement can be checked only when it is the whole text **[diff]**.
-- Counters: `/query/:measurement` counts as a query. The other routes count no request and no success. Every refusal of an estimate counts as an error, except for the freshness header, which has its own counter as in Go; Go leaves out some, such as a statement that is not allowed **[diff]**. A refused listing counts as an error, the schema route never counts. A HEAD request for a measurement that succeeds counts as a success with its rows; Go books it as an error **[diff]**.
+- Counters: `/query/:measurement` counts as a query. The other routes count no request and no success. Every refusal of an estimate counts as an error, except for the freshness header, which has its own counter as in Go; Go leaves out some, such as a statement that is not allowed **[diff]**. A refused listing counts as an error, the schema route never counts. A HEAD request for a measurement that succeeds counts as a success with its rows; Go books it as an error **[diff]**, though nothing failed.
 - Neither an estimate nor a HEAD request is in the list of running queries, as in Go.
 
-Not yet: `schema/rebuild`, the transform cache, cold storage, profile, freshness, slow-query log, governance's row cap, and the hooks of section 10. Until the rebuild is there, its route checks the names and `query.stable_schema` and then answers 503 `Schema rebuild is unavailable on this node`, Go's text for a node without a rebuild queue.
+Not yet: `schema/rebuild`, the transform cache, cold storage, profile, freshness, slow-query log, and the hooks of section 10. Until the rebuild is there, its route checks the names and `query.stable_schema` and then answers 503 `Schema rebuild is unavailable on this node`, Go's text for a node without a rebuild queue.
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
 
@@ -361,7 +361,7 @@ The routes exist when `query_management.enabled` is set and the license has `que
 - `/history?limit=`: 50 by default and for anything that is no number above zero, at most 1000.
 - DELETE of a query that has ended is a 409 `Query already <status>`; of an unknown one a 404.
 
-Differences: `/active` is sorted by start. Times are in UTC. When a client leaves and a cancel comes before the query has stopped, the cancel is a 200; in Go it is a 409. `row_cap`, `forwarded_to` and `partition_count` never appear: the units behind them do not exist here.
+Differences: `/active` is sorted by start. Times are in UTC. When a client leaves and a cancel comes before the query has stopped, the cancel is a 200; in Go it is a 409. `forwarded_to` and `partition_count` never appear: the units behind them do not exist here.
 There is no comparison with a running Go Arc, because it needs a license.
 
 ## 9. Config (config.go:2853-3181) [R]
@@ -393,7 +393,7 @@ Freshness (fresh_flush.go): the only value is `flush`. When off → 403 with `X-
 - **Storage**: root and `GetStoragePath`, list one level (directories and files), recursive list, exists, name-folding guard, object-store settings and credential refresh for DuckDB secrets.
 - **Ingest**: `anchor(db, m) -> path?` (`_schema/<db>/<m>.parquet` [O]), field list, rebuild queue; `file_published(db, m, hour)`; `wait_keys_flushed(keys, interval)`; file-name time parser.
 - **Compaction/retention**: open-compactions generation and exclusion list; a read gate that delays deletes while queries run; cache invalidation calls.
-- **Tiering**: tiers per measurement, cold backend, "cold may hold data in range". **Cluster**: not ported, this is a single server. **Governance**: rate limit, row cap, timeout. **Registry**: register, finish, cancel.
+- **Tiering**: tiers per measurement, cold backend, "cold may hold data in range". **Cluster**: not ported, this is a single server. **Governance**: rate limit, row cap, timeout; done, see governance.md. **Registry**: register, finish, cancel.
 
 `/api/v1/queries/*` (query_management.go) is in this unit: section 8.2.
 
@@ -422,4 +422,4 @@ Linux is untested for all of this.
 8. MessagePack.
 9. Arrow IPC with trailers, dictionary, compression, exact decimals (needs the trailer and Map/Interval decisions).
 10. Object stores, open compactions, freshness, profile.
-11. Tiering and governance hooks, as those units land.
+11. Tiering hooks, as that unit lands.

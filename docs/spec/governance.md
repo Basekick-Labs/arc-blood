@@ -2,8 +2,6 @@
 
 Reference: Go Arc `047188b2`, `internal/governance` and `internal/api/governance.go`. **[O]** = observed by running it. **[diff]** = differs on purpose. An Enterprise feature: limits for the queries of each token, for their rate, their number, their rows and their time.
 
-**State:** the counting, the policies and the routes are here. `app/` does not use them yet, and no query asks: section 5 says what Go does there and the port still has to.
-
 ## 1. Policies
 
 One row per token in `governance_policies`, in the shared SQLite file. Table, index and statements are Go Arc's, so each of the two servers can use the other's policies.
@@ -55,14 +53,18 @@ All need an administrator, and each request asks the license: 403 without the fe
 - **[diff]** The list is sorted by token. Go's order changes from call to call.
 - **[diff]** Times are in UTC. Go writes the zone of the server, for the times of a policy only until a restart.
 
-## 5. Open: the queries
+## 5. The queries
 
-What Go does [O], for the change that connects this unit with `pkg/query` and `app/`:
+`pkg/query` asks `Governance.admit` for each query, and `app/limits.blood` decides at the start whether there is anything to ask. All of this is as in Go [O], unless marked.
 
 - A query is counted on `/api/v1/query` and `/api/v1/query/msgpack` before its body is read, so a bad body counts too, and on `/query/arrow`, `/query/estimate` and `/query/:measurement` after the checks of the statement and of the caller's rights. `SHOW` counts on the first two. `/api/v1/measurements` does not count.
-- A refused one is a 429 with `Retry-After`, and counts as a query error in the metrics.
-- An answer stops at the row limit and says so: `rows_capped` and `row_cap` after `row_count`, `Arc-Rows-Capped` as a trailer for Arrow, `row_cap` in the history. An answer with exactly as many rows as the limit says so too.
-- Rows and seconds can be as large as an `i64`: neither may be multiplied or added to without a check.
-- At the start Go warns when a stored policy belongs to the token of `auth.platform_token`.
+- A refused one is a 429 with `Retry-After` in the error form of its route. It counts as a query error in the metrics and is not in the history.
+- An answer stops at the row limit and says so: `rows_capped` and `row_cap` after `row_count`, `Arc-Rows-Capped` as a trailer for Arrow, `row_cap` in the history. An answer with exactly as many rows as the limit says so too. No row behind the limit is asked for, so an error there is never seen.
+- Each such answer counts in `arc_governance_queries_capped_total`, and a warning in the log names the token and the statement.
+- `max_scan_duration_sec` replaces `query.timeout` in both directions. More than 1,000,000,000 seconds count as that many **[diff]**: the time in nanoseconds must fit its type.
 - `/query/estimate` has the time limit and no row limit.
-- Without a token, or while the license lacks the feature, nothing is limited or counted.
+- Without a token, or while the license lacks the feature, nothing is limited or counted. The license is asked for each query.
+- The counters are in memory only. A restart begins them again; the policies stay.
+- At the start a warning tells when a stored policy belongs to the token of `auth.platform_token`. When the table cannot be prepared or read, the server starts without the limits and says so as an error.
+
+A time limit above `query.timeout` has a price **[diff]**. Compaction, retention and deletes keep replaced files for running queries until `query.timeout` and 5 seconds have passed (compaction.md). A query that runs longer than that, and opens such a file only then, is refused or cut off like any other whose file has gone; it never leaves out rows silently.
