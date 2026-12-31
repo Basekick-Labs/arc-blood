@@ -1,0 +1,119 @@
+namespace storage
+
+/// The directory of the write check. As every name that starts with `_`, it is never a database.
+pub const WRITE_CHECK_ROOT: str = "_arc_write_check"
+
+/// A failed write check.
+@derive(Eq, Show)
+pub struct WriteCheckFault {
+    /// `write`, `read` or `compare`.
+    pub step: str
+    pub error: Error
+}
+
+/// As in the log of Go Arc.
+pub fn WriteCheckFault.text(f: WriteCheckFault) -> str { "storage write check: ${f.step} failed (${class_of(f.error.kind)}): ${f.error.text}" }
+
+/// What `check_writes` found. It decides nothing.
+@derive(Eq, Show)
+pub struct WriteCheck {
+    pub fault: Option<WriteCheckFault>
+    /// The probe was written and read back but could not be deleted, as in a bucket that keeps everything.
+    pub kept: Option<Error>
+    pub took_ns: u64
+    /// Probes of earlier checks: deleted, and those that could not be.
+    pub swept: u64
+    pub not_swept: u64
+    pub sweep_error: Option<Error>
+}
+
+priv const CHECK_BUDGET_NS: u64 = 120_000_000_000
+priv const SWEEP_BUDGET_NS: u64 = 15_000_000_000
+priv const SWEEP_MOST: u64 = 100
+/// Another node or process may still read a younger probe back.
+priv const SWEEP_AGE_NS: i64 = 600_000_000_000
+priv const TRIES: u64 = 5
+
+/// Writes a small object, reads it back and deletes it, so that a store that refuses writes, or does
+/// not give back what was written, is found before anything is acknowledged. Before that it deletes
+/// what earlier checks left behind. `who` is written into the object, like `node=n1 host=h1`.
+///
+/// It tries again only after a transient failure. How long one step may take is up to the store.
+pub fn check_writes(on: StoreId, who: str) -> WriteCheck needs { Storage, std.sys.Clock, std.sys.Random } {
+    let begin = std.sys.Clock.now()
+    let (swept, not_swept, sweep_error) = sweep_probes(on, begin.saturating_add(SWEEP_BUDGET_NS))
+    let from = std.sys.Clock.now()
+    let until = begin.saturating_add(CHECK_BUDGET_NS)
+    let kept: Option<Error> = .None
+    let fault: Option<WriteCheckFault> = .None
+    for try_no in 1..TRIES + 1 {
+        match (try check_once(on, who)) {
+            .Ok(k) => { kept = k.clone(); fault = .None; break },
+            .Err(f) => fault = .Some(f.clone()),
+        }
+        if fault is .Some(f) && f.error.kind != .Transient { break }
+        let pause = try_no * 1_000_000_000
+        if try_no == TRIES || std.sys.Clock.now().saturating_add(pause) >= until { break }
+        std.sys.Clock.sleep(std.time.nanos(pause))
+    }
+    WriteCheck { fault, kept, took_ns: std.sys.Clock.now() - from, swept, not_swept, sweep_error }
+}
+
+/// The error of a failed deletion.
+priv fn check_once(on: StoreId, who: str) -> Option<Error> needs { Storage, std.sys.Clock, std.sys.Random } fails { WriteCheckFault } {
+    let now = std.sys.Clock.wall().ns
+    // Without random bytes the time alone has to do.
+    let salt = std.enc.hex_str((std.sys.Random.bytes(8) ?? [0, 0, 0, 0, 0, 0, 0, 0]).view_of())
+    let key = "$WRITE_CHECK_ROOT/$now-$salt$PROBE_SUFFIX"
+    let body = "arc startup write check ${gocompat.rfc3339_nano(now)} $who\n"
+    let bytes = std.bytes.of_str(body)
+    if (try Storage.write(on, key, bytes)) is .Err(e) { fail WriteCheckFault { step: "write", error: e.clone() } }
+    match (try Storage.read(on, key)) {
+        .Ok(got) => if got.view_of() != bytes {
+            let _ = try Storage.delete(on, key)
+            fail WriteCheckFault { step: "compare", error: Error { kind: .Other, text: "read back ${got.len()} bytes that differ from the ${bytes.len()} written" } }
+        },
+        .Err(e) => {
+            let _ = try Storage.delete(on, key)
+            // A store may need a moment until it shows a new object.
+            fail WriteCheckFault { step: "read", error: Error { kind: if e.kind == .ObjectNotFound { .Transient } else { e.kind }, text: e.text.clone() } }
+        },
+    }
+    match (try Storage.delete(on, key)) { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+}
+
+priv const PROBE_SUFFIX: str = ".probe"
+
+priv fn sweep_probes(on: StoreId, until: u64) -> (u64, u64, Option<Error>) needs { Storage, std.sys.Clock } {
+    let keys = match move (try Storage.list_keys(on, "$WRITE_CHECK_ROOT/")) {
+        .Ok(found) => move found,
+        // The check itself says that the store is not there.
+        .Err(e) => return (0, 0, if e.kind == .StoreNotFound { .None } else { .Some(e) }),
+    }
+    let old = std.sys.Clock.wall().ns.saturating_sub(SWEEP_AGE_NS)
+    let (gone, left): (u64, u64) = (0, 0)
+    for key in keys {
+        if gone + left >= SWEEP_MOST || std.sys.Clock.now() >= until { break }
+        if !key.ends_with(PROBE_SUFFIX) { continue }
+        if probe_time(key) is .Some(at) && at > old { continue }
+        if (try Storage.delete(on, key)).is_ok() { gone += 1 } else { left += 1 }
+    }
+    (gone, left, .None)
+}
+
+/// When a probe was written, by the clock of its writer. One without a time is old.
+priv fn probe_time(key: str) -> Option<i64> {
+    let name = key[(key.rfind("/") ?? return .None) + 1..key.len()]
+    let end = name.find("-") ?? return .None
+    (try std.num.parse_i64(name[0..end])).ok()
+}
+
+priv fn class_of(kind: ErrorKind) -> str {
+    match kind {
+        .Denied => "permission denied",
+        .StoreNotFound => "bucket or container does not exist",
+        .Transient => "transient",
+        .NoSpace => "no space left",
+        _ => "error",
+    }
+}

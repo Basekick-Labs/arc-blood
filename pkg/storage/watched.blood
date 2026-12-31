@@ -1,0 +1,174 @@
+namespace storage
+
+/// How the writes to one store went since the start. Nothing is set before the first one.
+@derive(Copy, Eq, Show)
+pub struct WriteHealth {
+    /// Failed writes since the last good one.
+    pub failures: u64
+    pub last_ok: Option<std.time.Timestamp>
+    pub last_failed: Option<std.time.Timestamp>
+}
+
+/// What the hot and the cold store answered to writes, for `/health`. Others are not kept.
+pub shareable service WriteOutcomes {
+    fn record(on: StoreId, ok: bool);
+    fn of(on: StoreId) -> WriteHealth;
+}
+
+/// The failures in a row are kept in their metric, so that both always say the same.
+pub layer WriteOutcomes.Live: WriteOutcomes needs { arc_metrics.Metrics, std.sys.Clock } {
+    // Hot and cold, in nanoseconds; 0 is never.
+    let ok_at: [std.sync.Atomic<i64>; 2] = [std.sync.Atomic.new<i64>(0), std.sync.Atomic.new<i64>(0)]
+    let failed_at: [std.sync.Atomic<i64>; 2] = [std.sync.Atomic.new<i64>(0), std.sync.Atomic.new<i64>(0)]
+
+    fn record(on: StoreId, ok: bool) {
+        let .Some(i) = tier_index(on) else { return }
+        let now = std.sys.Clock.wall().ns
+        if ok {
+            ok_at[i].store(now, .SeqCst)
+            arc_metrics.Metrics.set(failures_of(i), 0)
+        } else {
+            failed_at[i].store(now, .SeqCst)
+            arc_metrics.Metrics.add(failures_of(i), 1)
+        }
+    }
+    fn of(on: StoreId) -> WriteHealth {
+        let .Some(i) = tier_index(on) else { return WriteHealth { failures: 0, last_ok: .None, last_failed: .None } }
+        WriteHealth {
+            failures: arc_metrics.Metrics.get(failures_of(i)).to_u64(),
+            last_ok: time_at(ok_at[i].load(.SeqCst)),
+            last_failed: time_at(failed_at[i].load(.SeqCst)),
+        }
+    }
+}
+
+priv fn tier_index(on: StoreId) -> Option<u64> {
+    match on { .Hot => .Some(0), .Cold => .Some(1), _ => .None }
+}
+
+priv fn failures_of(tier: u64) -> arc_metrics.Value {
+    if tier == 0 { arc_metrics.STORAGE_WRITE_CONSECUTIVE_FAILURES_HOT } else { arc_metrics.STORAGE_WRITE_CONSECUTIVE_FAILURES_COLD }
+}
+
+priv fn time_at(ns: i64) -> Option<std.time.Timestamp> { if ns == 0 { .None } else { .Some(std.time.Timestamp { ns }) } }
+
+/// Counts what the stores below it read and write. Provide it around any other layer of `Storage`, once.
+///
+/// A write counts when it is complete. As in Go, an upload that its caller gives up is an error in the
+/// metrics but says nothing about the store in `WriteOutcomes`, and neither does `adopt`: it moves a file,
+/// which works on a full disk too. Listings, sizes and deletions are not counted. One rule is the port's
+/// own: every failed write is an error in the metrics, also one that failed before its sync, such as on
+/// a full disk.
+pub layer Storage.Watched: Storage needs { Storage, WriteOutcomes, arc_metrics.Metrics } {
+    fn write(on: StoreId, key: str, body: [u8]) fails { Error } {
+        match (try Storage.write(on, key, body)) {
+            .Ok(_) => wrote(on, body.len()),
+            .Err(e) => { write_failed(on, e); fail e.clone() },
+        }
+    }
+    fn begin(on: StoreId, key: str, opts: WriteOpts) -> Writer fails { Error } {
+        match move (try Storage.begin(on, key, opts)) {
+            .Ok(w) => move w,
+            .Err(e) => { write_failed(on, e); fail e },
+        }
+    }
+    fn push(mut w: Writer, chunk: [u8]) fails { Error } {
+        // Only the first failure of an upload counts.
+        let failed = w.failed
+        match (try Storage.push(mut w, chunk)) {
+            .Ok(_) => w.pushed += chunk.len(),
+            .Err(e) => {
+                w.failed = true
+                if !failed { write_failed(w.on, e) }
+                fail e.clone()
+            },
+        }
+    }
+    fn commit(move w: Writer) fails { Error } {
+        let (on, pushed, failed) = (w.on, w.pushed, w.failed)
+        match (try Storage.commit(move w)) {
+            .Ok(_) => wrote(on, pushed),
+            .Err(e) => { if !failed { write_failed(on, e) }; fail e.clone() },
+        }
+    }
+    fn abort(move w: Writer) {
+        if !w.failed { arc_metrics.Metrics.add(arc_metrics.STORAGE_ERRORS_TOTAL, 1) }
+        Storage.abort(move w)
+    }
+    fn adopt(on: StoreId, key: str, file: str) fails { Error } {
+        match (try Storage.adopt(on, key, file)) {
+            .Ok(_) => {
+                let size = Storage.size(on, key) catch { Error { .. } => .None }
+                count_write(size ?? 0)
+            },
+            .Err(e) => { count_error(e); fail e.clone() },
+        }
+    }
+
+    fn read(on: StoreId, key: str) -> Vec<u8> fails { Error } {
+        match move (try Storage.read(on, key)) {
+            .Ok(bytes) => {
+                arc_metrics.Metrics.add(arc_metrics.STORAGE_READ_BYTES_TOTAL, bytes.len())
+                arc_metrics.Metrics.add(arc_metrics.STORAGE_READS_TOTAL, 1)
+                move bytes
+            },
+            .Err(e) => { count_error(e); fail e },
+        }
+    }
+    fn open(on: StoreId, key: str, offset: i64) -> Reader fails { Error } {
+        match move (try Storage.open(on, key, offset)) {
+            .Ok(r) => move r,
+            .Err(e) => { count_error(e); fail e },
+        }
+    }
+    fn next(mut r: Reader, max: u64) -> Vec<u8> fails { Error } {
+        match move (try Storage.next(mut r, max)) {
+            .Ok(bytes) => {
+                arc_metrics.Metrics.add(arc_metrics.STORAGE_READ_BYTES_TOTAL, bytes.len())
+                move bytes
+            },
+            .Err(e) => {
+                if !r.failed { count_error(e) }
+                r.failed = true
+                fail e
+            },
+        }
+    }
+    fn close(move r: Reader) {
+        // Also when the caller stopped early, which a store cannot tell from a caller that failed.
+        if !r.failed { arc_metrics.Metrics.add(arc_metrics.STORAGE_READS_TOTAL, 1) }
+        Storage.close(move r)
+    }
+    fn delete_staged(on: StoreId, key: str) fails { Error } {
+        if (try Storage.delete_staged(on, key)) is .Err(e) { count_error(e); fail e.clone() }
+    }
+    ..
+}
+
+priv fn wrote(on: StoreId, bytes: u64) needs { WriteOutcomes, arc_metrics.Metrics } {
+    count_write(bytes)
+    WriteOutcomes.record(on, true)
+}
+
+priv fn count_write(bytes: u64) needs { arc_metrics.Metrics } {
+    arc_metrics.Metrics.add(arc_metrics.STORAGE_WRITES_TOTAL, 1)
+    arc_metrics.Metrics.add(arc_metrics.STORAGE_WRITE_BYTES_TOTAL, bytes)
+}
+
+priv fn write_failed(on: StoreId, e: Error) needs { WriteOutcomes, arc_metrics.Metrics } {
+    if !is_store_fault(e.kind) { return }
+    count_error(e)
+    WriteOutcomes.record(on, false)
+}
+
+priv fn count_error(e: Error) needs { arc_metrics.Metrics } {
+    if is_store_fault(e.kind) { arc_metrics.Metrics.add(arc_metrics.STORAGE_ERRORS_TOTAL, 1) }
+}
+
+/// Whether the store failed, and not the request: a name that is refused never reached it.
+priv fn is_store_fault(kind: ErrorKind) -> bool {
+    match kind {
+        .InvalidPath | .DatabaseSpelling | .MeasurementSpelling | .NotConfigured | .Unsupported | .Caller => false,
+        _ => true,
+    }
+}
