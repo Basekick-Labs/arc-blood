@@ -44,18 +44,19 @@ What an accepted write survives:
 
 A `queued` write is also lost, after it was accepted, when the disk refuses it later: a failed write or sync is logged and counted, but nobody waits for it.
 
+The directory is synced before a new file is used, and so is each directory above it at the start.
+
 Differences from Go:
 
 | Case | Go | Here |
 |---|---|---|
-| Name of a new file | not synced: after a power loss the file can be gone, with acknowledged entries | the directory is synced before the file is used, and so is each directory above it at the start |
 | Entry refused because its sync or write failed | the retraction is waited for | the retraction waits up to 5 s for a place in the queue, not for its sync. One that finds no place is counted and logged: the entry can come back after a restart |
 | The task of the writer is cancelled | not possible | the log closes, and what was accepted is still written |
 | State "acknowledgements are failing", with a probe sync each second | tells MQTT to wait | comes with MQTT |
 
 ## 3. Reading [R]
 
-A torn tail ends the file. A bad checksum skips the entry. An impossible length gets one repair attempt per file. An unknown version warns. Bad magic is an error.
+A torn tail ends the file. A bad checksum skips the entry. An impossible length gets one repair attempt per file. An unknown version warns. Bad magic is an error. A read error ends the reading of that file.
 
 ## 4. Recovery (`recovery.go`)
 
@@ -137,13 +138,12 @@ Differences from Go:
 | Case | Go | Here |
 |---|---|---|
 | Payload that is too large | split by the WAL | refused; the caller splits it at `max_payload(database)` |
-| Read error in the middle of a file | logged, then tried again without end | ends the reading of that file |
 | Database name in an entry that is not UTF-8 | kept as bytes | contains U+FFFD, so `Replay` has to refuse it |
 | Entries with coverage (0x04) | written by clusters | read, never written |
 
 ## 9. Slices
 
 1. Format: write, read, checksums, torn tails, fixtures from Go. **Done.**
-2. Writer with queue, sync modes, durable ack, rotation. **Done.** Still missing: metrics, rotation on request (with recovery).
-3. Recovery with checkpoints, barriers and quarantine.
+2. Writer with queue, sync modes, durable ack, rotation. **Done.** Still missing: metrics.
+3. Recovery with checkpoints, barriers and quarantine. **Done**, but not connected to the server.
 4. Purge and maintenance, then disk gate and reserve.
