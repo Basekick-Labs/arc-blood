@@ -1,0 +1,626 @@
+namespace wal
+
+// A disk that forgets what was not synced, and fails when told to.
+
+/// Fails the next `times` calls of `op`. A failing write leaves `torn` bytes of its data behind.
+struct Fault { op: str, code: i32, times: u64, torn: u64 }
+
+/// What a power loss leaves of a file.
+struct Kept { path: str, inode: u64, synced: u64, named: bool }
+
+/// A directory made here, and whether its own name survives.
+struct Made { path: str, named: bool }
+
+struct Disk { faults: Vec<Fault>, files: Vec<Kept>, dirs: Vec<Made>, calls: Vec<str> }
+
+fn new_disk() -> std.sync.Shared<std.sync.Mutex<Disk>> { std.sync.Shared.new_mutex(Disk { faults: [], files: [], dirs: [], calls: [] }) }
+
+/// What `Fdatasync` asks the system for.
+fn sync_name() -> str { if std.os.macos() { "sync" } else { "datasync" } }
+
+fn calls_of(d: std.sync.Shared<std.sync.Mutex<Disk>>, op: str) -> u64 { d.with_mutex { mut x => x.calls.count({ c => c == op }) } }
+
+fn break_it(d: std.sync.Shared<std.sync.Mutex<Disk>>, op: str, code: i32, times: u64, torn: u64) {
+    d.with_mutex { mut x => x.faults.push(Fault { op: op.clone(), code, times, torn }) }
+}
+
+/// Notes the call. Returns the bytes that a failing write leaves behind.
+fn strike(d: std.sync.Shared<std.sync.Mutex<Disk>>, op: str) -> Option<(i32, u64)> {
+    d.with_mutex { mut x =>
+        x.calls.push(op.clone())
+        let out: Option<(i32, u64)> = .None
+        for f in mut x.faults {
+            if f.op == op && f.times > 0 && out.is_none() {
+                f.times -= 1
+                out = .Some((f.code, f.torn))
+            }
+        }
+        out
+    }
+}
+
+fn check_op(d: std.sync.Shared<std.sync.Mutex<Disk>>, op: str) fails { std.sys.IoError } {
+    if strike(d, op) is .Some(f) { fail std.sys.IoError { kind: .Other { code: f.0 }, path: "" } }
+}
+
+fn parent(path: str) -> str { path[0..path.rfind("/") ?? 0].clone() }
+
+layer PowerFs(move d: std.sync.Shared<std.sync.Mutex<Disk>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        check_op(d, "create")?
+        let fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        let inode = match (try std.sys.Fs.stat(path.display_safe())) { .Ok(s) => s.inode, .Err(_) => 0 }
+        d.with_mutex { mut x => x.files.push(Kept { path: path.display_safe(), inode, synced: 0, named: false }) }
+        fd
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if strike(d, "write") is .Some(f) {
+            let _ = std.sys.Fs.write_at(fd, at, bytes[0..std.num.min(f.1, bytes.len())])?
+            fail std.sys.IoError { kind: .Other { code: f.0 }, path: "" }
+        }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        check_op(d, "truncate")?
+        std.sys.Fs.truncate(fd, len)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        // Only what was written before the sync began is safe.
+        let len = std.sys.Fs.size(fd)?
+        let inode = std.sys.Fs.stat_fd(fd)?.inode
+        check_op(d, if how is .Stable { "sync" } else { "datasync" })?
+        std.sys.Fs.sync(fd, how)?
+        d.with_mutex { mut x => for f in mut x.files { if f.inode == inode { f.synced = std.num.max(f.synced, len) } } }
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        check_op(d, "syncdir")?
+        std.sys.Fs.sync_dir_os(dir)?
+        let at = if dir.display_safe() == "/" { "" } else { dir.display_safe() }
+        d.with_mutex { mut x =>
+            for f in mut x.files { if parent(f.path) == at { f.named = true } }
+            for m in mut x.dirs { if parent(m.path) == at { m.named = true } }
+        }
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        check_op(d, "mkdir")?
+        std.sys.Fs.create_dir_mode(path, mode)?
+        d.with_mutex { mut x => x.dirs.push(Made { path: path.clone(), named: false }) }
+    }
+    ..
+}
+
+/// The entries and checkpoints of all files in order, as `show` prints them without the payload.
+/// `image` names a file of its own for each task.
+fn contents(d: std.sync.Shared<std.sync.Mutex<Disk>>, after_power_loss: bool, image: str) -> Vec<str>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    let (files, dirs_safe) = d.with_mutex { mut x => (x.files.clone(), !x.dirs.any({ m => !m.named })) }
+    let out: Vec<str> = []
+    for f in files {
+        if after_power_loss && !(f.named && dirs_safe) { continue }
+        let bytes = std.sys.Fs.read(f.path)?
+        let end = if after_power_loss { std.num.min(f.synced, bytes.len()) } else { bytes.len() }
+        std.sys.Fs.write(image, bytes[0..end].to_vec())?
+        let r = open_reader(image)?
+        loop {
+            match (try next(mut r)) {
+                .Ok(.Entry { body, .. }) => out.push(match body { .Data { token, .. } => token_text(token), .Checkpoint { .. } => show(body) }),
+                .Ok(.End) => break,
+                .Ok(.Damaged { why }) => out.push("damaged: $why"),
+                .Err(e) => { out.push("error: ${e.text}"); break },
+            }
+        }
+        close_reader(move r)
+    }
+    out
+}
+
+/// Runs `body` with both tasks, and stops them.
+@inline
+fn with_log(move config: Config, body: |Log| -> Result<(), Error>) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log
+} fails { Error } {
+    let log = open(move config)?
+    defer release(move log)
+    scope {
+        let writer = fork { run_writer(log) }
+        let syncer = fork { run_syncer(log) }
+        let done = body(log)
+        stop(log)
+        writer.join_ok()
+        syncer.join_ok()
+        if done is .Err(e) { fail e.clone() }
+    }
+}
+
+const PAYLOAD: [u8; 5] = [0x81, 0xa1, 0x61, 0x01, 0x00]
+
+fn small(durable: bool) -> Config { Config { directory: "/w/wal", durable } }
+
+/// What a power loss leaves.
+fn lines(d: std.sync.Shared<std.sync.Mutex<Disk>>, image: str) -> Vec<str> needs { std.sys.Fs } {
+    let all: Option<Vec<str>> = try contents(d, true, image)
+    all ?? ["unreadable"]
+}
+
+/// Appends 25 entries. Returns how many of them a power loss right after the answer would keep.
+fn append_and_check(log: Log, d: std.sync.Shared<std.sync.Mutex<Disk>>, who: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    let kept: u64 = 0
+    for _ in 0..25 {
+        if (try append_entry(log, "db", PAYLOAD, 1)) is .Ok(t) { if lines(d, "/img-$who").contains(token_text(t)) { kept += 1 } }
+    }
+    kept
+}
+
+fn append_in_parallel(log: Log, d: std.sync.Shared<std.sync.Mutex<Disk>>) -> Vec<u64> needs { std.sys.Fs, std.sys.Clock, std.Log, std.tasks.Tasks } {
+    let who: Vec<u64> = [0, 1, 2, 3]
+    std.tasks.par_map(who, { w => append_and_check(log, d, w) })
+}
+
+fn error_kind(r: Result<Token, Error>) -> Option<ErrorKind> { match r { .Ok(_) => .None, .Err(e) => .Some(e.kind) } }
+
+fn no_wait(durable: bool) -> Config { Config { directory: "/w/wal", durable, ack_timeout_ns: .Some(20_000_000), queue_len: 2 } }
+
+test "what was accepted is in the file after a stop, in order" {
+    let d = new_disk()
+    defer std.sync.Shared.release_mutex(move d)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        provide { PowerFs(std.sync.Shared.share(d)) } {
+            let want: Vec<str> = []
+            with_log(small(false), { log => try {
+                for _ in 0..300 { want.push(token_text(append_entry(log, "db", PAYLOAD, 1)?)) }
+            } })?
+            assert contents(d, true, "/img")? == want
+        }
+    }
+}
+
+test "a durable entry survives a power loss from the moment it is acknowledged" {
+    for mode in [SyncMode.Fsync, SyncMode.Fdatasync, SyncMode.Async] {
+        let d = new_disk()
+        defer std.sync.Shared.release_mutex(move d)
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+            provide { PowerFs(std.sync.Shared.share(d)) } {
+                // About ten entries for each file, so the writers meet many rotations.
+                let config = Config { directory: "/w/wal", durable: true, sync_mode: mode, max_file_bytes: 500, queue_len: 2, ack_timeout_ns: .Some(5_000_000_000) }
+                with_log(move config, { log =>
+                    assert append_in_parallel(log, d) == [25, 25, 25, 25]
+                    assert counts(log).rotations > 5
+                    .Ok(())
+                })?
+                assert contents(d, false, "/img")?.len() == 100
+            }
+        }
+    }
+}
+
+test "a failed sync refuses the write, and the next one goes to a new file" {
+    let d = new_disk()
+    defer std.sync.Shared.release_mutex(move d)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        provide { PowerFs(std.sync.Shared.share(d)) } {
+            with_log(small(true), { log => try {
+                let first = append_entry(log, "db", PAYLOAD, 1)?
+                break_it(d, sync_name(), 5, 1, 0)
+                assert error_kind(try append_entry(log, "db", PAYLOAD, 1)) == .Some(.NotDurable)
+                let second = append_entry(log, "db", PAYLOAD, 1)?
+                let kept = lines(d, "/img")
+                assert kept.contains(token_text(first)) && kept.contains(token_text(second))
+                // The refused one is retracted.
+                let refused: Token = .Entry { instance: log.instance, seq: 2 }
+                assert kept.contains("stored ${token_text(refused)}")
+                let c = counts(log)
+                assert c.failed_syncs == 1 && c.rotations == 1
+            } })?
+        }
+    }
+}
+
+test "a write that fails half-way leaves no trace" {
+    let d = new_disk()
+    defer std.sync.Shared.release_mutex(move d)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        provide { PowerFs(std.sync.Shared.share(d)) } {
+            with_log(small(true), { log => try {
+                let a = append_entry(log, "db", PAYLOAD, 1)?
+                // A full disk: this entry is lost, and no new file is made.
+                break_it(d, "write", std.os.ENOSPC, 1, 20)
+                assert error_kind(try append_entry(log, "db", PAYLOAD, 1)) == .Some(.NotDurable)
+                let b = append_entry(log, "db", PAYLOAD, 1)?
+                assert counts(log).rotations == 0 && counts(log).failed_writes == 1
+                // Another error: a second chance in a new file.
+                break_it(d, "write", 5, 1, 20)
+                let c = append_entry(log, "db", PAYLOAD, 1)?
+                assert counts(log).rotations == 1 && counts(log).recovered_writes == 1
+                let kept = lines(d, "/img")
+                for t in [a, b, c] { assert kept.contains(token_text(t)) }
+                assert !kept.any({ line => line.starts_with("damaged") })
+            } })?
+        }
+    }
+}
+
+test "nothing follows a torn end that cannot be cut off" {
+    let d = new_disk()
+    defer std.sync.Shared.release_mutex(move d)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        provide { PowerFs(std.sync.Shared.share(d)) } {
+            with_log(small(true), { log => try {
+                let a = append_entry(log, "db", PAYLOAD, 1)?
+                break_it(d, "write", std.os.ENOSPC, 1, 20)
+                break_it(d, "truncate", 5, 1, 0)
+                let b = append_entry(log, "db", PAYLOAD, 1)?
+                assert counts(log).rotations == 1
+                assert lines(d, "/img") == [token_text(a), token_text(b)]
+            } })?
+        }
+    }
+}
+
+test "a full queue drops a queued write and holds up a durable one" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        // Nobody empties the queue.
+        let log = open(no_wait(false))?
+        defer release(move log)
+        for _ in 0..2 { assert (try append_entry(log, "db", PAYLOAD, 1)).is_ok() }
+        assert error_kind(try append_entry(log, "db", PAYLOAD, 1)) == .Some(.QueueFull)
+        assert counts(log).dropped == 1 && log.state.with({ mut s => s.ledger.accounts.len() }) == 2
+        let slow = open(no_wait(true))?
+        defer release(move slow)
+        for _ in 0..3 {
+            let r = try append_entry(slow, "db", PAYLOAD, 1)
+            assert r is .Err(e) && e.kind == .NotDurable && e.text == "WAL entry not durable: $TIMED_OUT"
+        }
+        assert counts(slow).ack_timeouts == 3 && slow.state.with({ mut s => s.ledger.accounts.len() }) == 0
+    }
+}
+
+test "a write that timed out is retracted behind its entry" {
+    let d = new_disk()
+    defer std.sync.Shared.release_mutex(move d)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        provide { PowerFs(std.sync.Shared.share(d)) } {
+            let log = open(no_wait(true))?
+            defer release(move log)
+            assert (try append_entry(log, "db", PAYLOAD, 1)).is_err()
+            stop(log)
+            run_writer(log)
+            let id = token_text(Token.Entry { instance: log.instance, seq: 1 })
+            assert contents(d, false, "/img")? == [id.clone(), "stored $id"]
+        }
+    }
+}
+
+test "checkpoints, intents and a closed log" {
+    let d = new_disk()
+    defer std.sync.Shared.release_mutex(move d)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        provide { PowerFs(std.sync.Shared.share(d)) } {
+            with_log(small(false), { log => try {
+                let a = append_entry(log, "db", PAYLOAD, 10)?
+                write_intent(log, "db/m/x.parquet", 7, [a.clone()])?
+                mark(log, [row_token(a, 0, 4)?])?
+                fail_tokens(log, [a.clone()])
+                let id = token_text(a)
+                // A checkpoint is on the disk when `mark` returns, in every mode.
+                assert lines(d, "/img") == [id.clone(), "intent db/m/x.parquet 7 $id", "stored arc:rows:v1:$id:0:4"]
+                stop(log)
+                assert error_kind(try append_entry(log, "db", PAYLOAD, 1)) == .Some(.Closed)
+                assert (try mark(log, [a.clone()])) is .Err(e) && e.kind == .Closed
+            } })?
+        }
+    }
+}
+
+test "file names, and a clash" {
+    assert file_name(1_798_694_096_123_456_789) == "arc-20261231_051456.123456789.wal"
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let one = open(small(false))?
+        defer release(move one)
+        let two = open(small(false))?
+        defer release(move two)
+        let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("/w/wal")?]
+        let ns = std.sys.Clock.wall().ns
+        assert names == [file_name(ns), file_name(ns + 1000)]
+    }
+}
+
+test "limits" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let log = open(no_wait(true))?
+        defer release(move log)
+        let long = try append_entry(log, "x".repeat(256), PAYLOAD, 1)
+        assert long is .Err(e) && e.text == "WAL entry not durable: database name too long: 256 bytes"
+        let big: Vec<u8> = Vec.filled(max_payload("db") + 1, 0u8)
+        assert error_kind(try append_entry(log, "db", big, 1)) == .Some(.TooLarge)
+    }
+}
+
+/// Adds a waiter for `target` and syncs. Returns its answer, if it got one.
+fn sync_for(log: Log, target: u64) -> Option<bool> needs { std.sys.Fs, std.Log } {
+    let answers: std.sync.Channel<Result<(), Failure>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move answers)
+    log.state.with({ mut s => s.waiters.push(Waiter { target, answer: answers.sink() }) })
+    log.sync_side.with({ mut side => sync_now(log, side) })
+    match answers.try_recv() { .Ok(a) => .Some(a.is_ok()), .Err(_) => .None }
+}
+
+test "after a failed sync nobody is told that this file is safe" {
+    let d = new_disk()
+    defer std.sync.Shared.release_mutex(move d)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null } {
+        provide { PowerFs(std.sync.Shared.share(d)) } {
+            let log = open(small(true))?
+            defer release(move log)
+            assert sync_for(log, 7) == .Some(true)
+            // An entry that is not written yet has to wait for a later sync.
+            assert sync_for(log, 8) == .None
+            break_it(d, sync_name(), 5, 1, 0)
+            assert sync_for(log, 7) == .Some(false)
+            assert sync_for(log, 7) == .Some(false)
+            assert counts(log).failed_syncs == 1
+        }
+    }
+}
+
+test "a torn end that stays is cut off before the next entry" {
+    let d = new_disk()
+    defer std.sync.Shared.release_mutex(move d)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        provide { PowerFs(std.sync.Shared.share(d)) } {
+            with_log(small(true), { log => try {
+                break_it(d, "write", std.os.ENOSPC, 1, 150)
+                break_it(d, "truncate", 5, 1, 0)
+                break_it(d, "create", std.os.ENOSPC, 1, 0)
+                assert error_kind(try append_entry(log, "db", "x".repeat(200), 1)) == .Some(.NotDurable)
+                let a = append_entry(log, "db", PAYLOAD, 1)?
+                let kept = lines(d, "/img")
+                assert kept.contains(token_text(a)) && !kept.any({ line => line.starts_with("damaged") })
+                assert counts(log).rotations == 0
+            } })?
+        }
+    }
+}
+
+test "the service" {
+    let d = new_disk()
+    defer std.sync.Shared.release_mutex(move d)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        provide { PowerFs(std.sync.Shared.share(d)) } {
+            let log = std.sync.Shared.new(move open(small(true))?)
+            defer let_go(move log)
+            let want: Vec<str> = []
+            scope {
+                let writer = fork { log.with({ l => run_writer(l) }) }
+                let syncer = fork { log.with({ l => run_syncer(l) }) }
+                provide { Wal.Local(std.sync.Shared.share(log)) } {
+                    let a = Wal.append("db", PAYLOAD, 4) ?? Token.Content { hash: "" }
+                    let b = Wal.append("db", PAYLOAD, 4) ?? Token.Content { hash: "" }
+                    let _: Option<()> = try Wal.mark_flushed([a.clone()])
+                    Wal.flush_failed([b.clone()])
+                    let _: Option<()> = try Wal.retract([b.clone()])
+                    let _: Option<()> = try Wal.record_intent("db/x", 3, [b.clone()])
+                    want = [token_text(a), token_text(b), "stored ${token_text(a)}", "intent db/x 3 ${token_text(b)}"]
+                }
+                log.with({ l => stop(l) })
+                writer.join_ok()
+                syncer.join_ok()
+            }
+            assert lines(d, "/img") == want
+        }
+    }
+}
+
+/// Waits up to five seconds until a power loss would keep an entry.
+fn safe_soon(d: std.sync.Shared<std.sync.Mutex<Disk>>, t: Token) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..1000 {
+        if lines(d, "/img").contains(token_text(t)) { return true }
+        std.sys.Clock.sleep(std.time.nanos(5_000_000))
+    }
+    false
+}
+
+test "queued entries are synced after a while, or after enough bytes" {
+    let hour: u64 = 3_600_000_000_000
+    for (interval, bytes) in [(5_000_000u64, 1_000_000u64), (hour, 20)] {
+        let d = new_disk()
+        defer std.sync.Shared.release_mutex(move d)
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+            provide { PowerFs(std.sync.Shared.share(d)) } {
+                let config = Config { directory: "/w/wal", sync_interval_ns: interval, sync_bytes: bytes }
+                with_log(move config, { log => try { assert safe_soon(d, append_entry(log, "db", PAYLOAD, 1)?) } })?
+            }
+        }
+    }
+}
+
+test "each mode asks for its own sync" {
+    for (mode, full) in [(SyncMode.Fsync, true), (SyncMode.Fdatasync, std.os.macos()), (SyncMode.Async, std.os.macos())] {
+        let d = new_disk()
+        defer std.sync.Shared.release_mutex(move d)
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+            provide { PowerFs(std.sync.Shared.share(d)) } {
+                with_log(Config { directory: "/w/wal", durable: true, sync_mode: mode }, { log => try { let _ = append_entry(log, "db", PAYLOAD, 1)? } })?
+                assert (calls_of(d, "sync") > 0) == full && (calls_of(d, "datasync") > 0) == !full
+            }
+        }
+    }
+}
+
+test "rotation by age, and patience when it fails" {
+    let d = new_disk()
+    defer std.sync.Shared.release_mutex(move d)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        provide { PowerFs(std.sync.Shared.share(d)) } {
+            with_log(Config { directory: "/w/wal", durable: true, max_file_age_ns: 1 }, { log => try {
+                let a = append_entry(log, "db", PAYLOAD, 1)?
+                let b = append_entry(log, "db", PAYLOAD, 1)?
+                assert counts(log).rotations >= 1
+                // Each entry is counted for the file that holds it.
+                let (first, second) = log.state.with({ mut s => (open_in(s.ledger, 1), open_in(s.ledger, 2)) })
+                assert first == 1 && second == 1
+                break_it(d, "create", std.os.ENOSPC, 1000, 0)
+                let before = calls_of(d, "create")
+                for _ in 0..30 { let _ = append_entry(log, "db", PAYLOAD, 1)? }
+                assert calls_of(d, "create") - before <= 5
+                mark(log, [a.clone(), b.clone()])?
+                assert log.state.with({ mut s => open_in(s.ledger, 1) + open_in(s.ledger, 2) }) <= 30
+            } })?
+        }
+    }
+}
+
+test "an entry that could not be written is forgotten, not retracted" {
+    let d = new_disk()
+    defer std.sync.Shared.release_mutex(move d)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        provide { PowerFs(std.sync.Shared.share(d)) } {
+            with_log(small(false), { log => try {
+                break_it(d, "write", std.os.ENOSPC, 1, 0)
+                let _ = append_entry(log, "db", PAYLOAD, 1)?
+                let b = append_entry(log, "db", PAYLOAD, 1)?
+                assert safe_soon(d, b)
+                assert log.state.with({ mut s => s.ledger.accounts.len() }) == 1
+            } })?
+            with_log(small(true), { log => try {
+                break_it(d, "write", std.os.ENOSPC, 5, 0)
+                for _ in 0..5 { assert error_kind(try append_entry(log, "db", PAYLOAD, 1)) == .Some(.NotDurable) }
+                let _ = append_entry(log, "db", PAYLOAD, 1)?
+                assert counts(log).failed_writes == 5 && counts(log).entries == 1
+            } })?
+        }
+    }
+}
+
+test "a checkpoint that was refused can be written later" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        // Nobody empties the queue.
+        let log = open(no_wait(false))?
+        defer release(move log)
+        let a = append_entry(log, "db", PAYLOAD, 9)?
+        let _ = append_entry(log, "db", PAYLOAD, 9)?
+        for _ in 0..2 { assert (try mark(log, [row_token(a, 0, 4)?])) is .Err(e) && e.kind == .QueueFull }
+        // Places are given back when the log is closed.
+        log.places.release(1)
+        stop(log)
+        for _ in 0..3 { assert error_kind(try append_entry(log, "db", PAYLOAD, 1)) == .Some(.Closed) }
+        assert log.places.available_permits() == 1
+    }
+}
+
+test "a cancelled writer accepts nothing more and loses nothing" {
+    let d = new_disk()
+    defer std.sync.Shared.release_mutex(move d)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        provide { PowerFs(std.sync.Shared.share(d)) } {
+            let log = open(small(false))?
+            defer release(move log)
+            let accepted: Vec<str> = []
+            let refused = false
+            scope {
+                let writer = fork { run_writer(log) }
+                let syncer = fork { run_syncer(log) }
+                for _ in 0..50 { if (try append_entry(log, "db", PAYLOAD, 1)) is .Ok(t) { accepted.push(token_text(t)) } }
+                std.tasks.scope_token().cancel()
+                for _ in 0..20_000_000 {
+                    match (try append_entry(log, "db", PAYLOAD, 1)) {
+                        .Ok(t) => accepted.push(token_text(t)),
+                        .Err(e) => if e.kind == .Closed { refused = true; break },
+                    }
+                }
+                writer.join_ok()
+                syncer.join_ok()
+            }
+            assert refused
+            assert lines(d, "/img") == accepted
+        }
+    }
+}
+
+test "defaults for 0, and what is refused" {
+    let c = Config { directory: "x", ack_timeout_ns: .Some(0), sync_interval_ns: 0, sync_bytes: 0, max_file_bytes: 0, max_file_age_ns: 0, queue_len: 0 }
+    with_defaults(mut c)
+    assert c.ack_timeout_ns == .Some(30_000_000_000) && c.sync_interval_ns == 100_000_000 && c.sync_bytes == 1_048_576
+    assert c.max_file_bytes == 104_857_600 && c.max_file_age_ns == 3_600_000_000_000 && c.queue_len == 10_000
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        match move (try open(Config { directory: "" })) { .Ok(l) => { release(move l); assert false }, .Err(e) => assert e.text == "failed to create WAL directory: the path is empty" }
+        let log = open(no_wait(false))?
+        defer release(move log)
+        assert error_kind(try append_entry(log, "db", PAYLOAD, 0)) == .Some(.Other)
+    }
+}
+
+test "files and directories are for the owner only" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("wal")?
+        defer tmp.close() ?? ()
+        let dir = "${tmp.path()}/a/wal"
+        let log = open(Config { directory: dir.clone() })?
+        release(move log)
+        assert std.sys.Fs.stat("${tmp.path()}/a")?.mode & 0o777 == 0o700 && std.sys.Fs.stat(dir)?.mode & 0o777 == 0o700
+        for e in std.sys.Fs.list(dir)? { assert std.sys.Fs.stat("$dir/${e.name}")?.mode & 0o777 == 0o600 }
+    }
+}
+
+test "relative directories, and a slash at the end" {
+    provide { std.sys.Host } {
+        let base = "target/wal-relative-${std.sys.Clock.wall().ns}"
+        defer std.sys.Fs.remove_tree(base) ?? ()
+        for dir in ["$base/a/wal", "./$base/b/wal/"] {
+            let log = open(Config { directory: dir.clone() })?
+            release(move log)
+            assert std.sys.Fs.list(dir)?.len() == 1
+        }
+    }
+}
+
+fn rotated_soon(log: Log) -> bool needs { std.sys.Clock } {
+    for _ in 0..1000 {
+        if counts(log).rotations > 0 { return true }
+        std.sys.Clock.sleep(std.time.nanos(5_000_000))
+    }
+    false
+}
+
+test "a file is synced before the next one is used" {
+    let d = new_disk()
+    defer std.sync.Shared.release_mutex(move d)
+    let hour: u64 = 3_600_000_000_000
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        provide { PowerFs(std.sync.Shared.share(d)) } {
+            // Nothing else asks for a sync.
+            with_log(Config { directory: "/w/wal", sync_interval_ns: hour, max_file_bytes: 1 }, { log => try {
+                let t = append_entry(log, "db", PAYLOAD, 1)?
+                assert rotated_soon(log)
+                assert lines(d, "/img").contains(token_text(t))
+            } })?
+        }
+    }
+}
+
+test "a cancelled writer writes what is in the queue" {
+    let d = new_disk()
+    defer std.sync.Shared.release_mutex(move d)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        provide { PowerFs(std.sync.Shared.share(d)) } {
+            let log = open(small(false))?
+            defer release(move log)
+            let accepted: Vec<str> = []
+            scope {
+                let writer = fork { run_writer(log) }
+                let syncer = fork { run_syncer(log) }
+                // The writer cannot write while this is held, so the queue fills.
+                accepted = log.active.with({ mut _a => {
+                    let got: Vec<str> = []
+                    for _ in 0..50 { if (try append_entry(log, "db", PAYLOAD, 1)) is .Ok(t) { got.push(token_text(t)) } }
+                    std.tasks.scope_token().cancel()
+                    got
+                } })
+                writer.join_ok()
+                syncer.join_ok()
+            }
+            assert accepted.len() > 1
+            assert lines(d, "/img") == accepted
+        }
+    }
+}

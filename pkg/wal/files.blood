@@ -1,0 +1,102 @@
+namespace wal
+
+/// The file that the writer appends to. Only the writer task uses it.
+linear struct Active {
+    fd: std.os.Fd,
+    path: str,
+    /// Counts the files of this process from 1.
+    number: u64,
+    /// Up to the end of the last whole entry.
+    size: u64,
+    opened_ns: u64,
+    /// Why the file ends in part of an entry that could not be cut off. Nothing may follow it: a
+    /// reader would lose everything behind it.
+    torn: Option<std.sys.IoError>,
+    /// No rotation is tried before this time, so that a broken disk does not cost one per entry.
+    retry_ns: u64,
+}
+
+/// A second descriptor of the active file. Its lock is held during a sync and during the whole
+/// change to a new file, so a sync never meets a file that is being closed.
+linear struct SyncSide { fd: std.os.Fd }
+
+linear struct NewFile { fd: std.os.Fd, sync_fd: std.os.Fd, path: str }
+
+/// `EDQUOT`, which Blood does not name.
+priv fn quota_exceeded() -> i32 { if std.os.macos() { 69 } else { 122 } }
+
+fn is_disk_full(e: std.sys.IoError) -> bool {
+    match e.kind { .Other { code } => code == std.os.ENOSPC || code == quota_exceeded(), _ => false }
+}
+
+/// Creates the next file with its header, and makes its name durable.
+fn create_file(dir: str) -> NewFile needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let ns = std.sys.Clock.wall().ns
+    let tries: u64 = 0
+    loop {
+        let path = "$dir/${file_name(ns)}"
+        match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)) {
+            .Ok(fd) => return start_file(move fd, dir, path)?,
+            .Err(e) => if e.kind != .Exists || tries == 1000 { fail e },
+        }
+        // As in Go: later, so that the order of names is the order of files.
+        ns += 1000
+        tries += 1
+    }
+}
+
+fn file_name(ns: i64) -> str {
+    let t = std.time.at_offset(std.time.Timestamp { ns }, 0)
+    "arc-${std.time.format_civil(t, "%Y%m%d_%H%M%S.%N")}.wal"
+}
+
+priv fn start_file(move fd: std.os.Fd, dir: str, path: str) -> NewFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    let started = try {
+        let _ = std.sys.Fs.write_at(fd, 0, FILE_HEADER)?
+        sync_names(dir)?
+    }
+    if started is .Err(e) { discard_file(move fd, path); fail e.clone() }
+    match move (try std.sys.Fs.open(path, .Read)) {
+        .Ok(sync_fd) => NewFile { fd, sync_fd, path: path.clone() },
+        .Err(e) => { discard_file(move fd, path); fail e },
+    }
+}
+
+/// A file without a header would look like one of an earlier process.
+priv fn discard_file(move fd: std.os.Fd, path: str) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move fd)
+    let _: Option<()> = try std.sys.Fs.remove(path)
+}
+
+/// Go does not do this: after a power loss a new file could be gone, with entries that were
+/// acknowledged as durable. Some file systems cannot sync a directory.
+fn sync_names(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))) {
+        .Ok(_) => {},
+        .Err(e) => match e.kind {
+            .Invalid => {},
+            .Other { code } => if code != std.os.ENOTSUP && code != std.os.ENOSYS { fail e.clone() },
+            _ => fail e.clone(),
+        },
+    }
+}
+
+/// Appends a whole entry or nothing. When part of it stays in the file, `a.torn` is set.
+fn append_bytes(mut a: Active, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if a.torn is .Some(cause) {
+        let why = cause.clone()
+        if (try std.sys.Fs.truncate(a.fd, a.size)) is .Err(_) { fail why }
+        a.torn = .None
+    }
+    match (try std.sys.Fs.write_at(a.fd, a.size, bytes)) {
+        .Ok(_) => a.size += bytes.len(),
+        .Err(e) => {
+            if (try std.sys.Fs.truncate(a.fd, a.size)) is .Err(_) { a.torn = .Some(e.clone()) }
+            fail e.clone()
+        },
+    }
+}
+
+/// The sync of a mode. macOS has no `fdatasync`; its plain `fsync` leaves the data in the drive's
+/// cache, so Go and this port ask for a full flush there.
+fn sync_how(mode: SyncMode) -> std.os.SyncMode { if mode == .Fsync || std.os.macos() { .Stable } else { .Ordered } }

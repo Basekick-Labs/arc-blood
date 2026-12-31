@@ -26,10 +26,32 @@ Go and the port must read each other's files. `pkg/wal` has a test with a file w
 ## 2. Writing [R]
 
 - A queue of `wal.buffer_size` entries, one writer, a separate syncer. Sync every 100 ms or after `sync_bytes`.
-- `wal.sync_mode`: `fsync`, `fdatasync`, `async`. Off Linux both sync modes are a full fsync.
-- Ack `queued`: a full queue drops the entry and reports it. Ack `durable`: wait for the covering sync, at most `ack_timeout`; on timeout the caller gets an error and the entry is retracted with a checkpoint.
-- Rotate on size, age, failed sync, or request. A failed write cuts the torn tail; no space loses the entry; any other error rotates and retries once.
+- `wal.sync_mode`: `fsync`, `fdatasync`, `async`. Off Linux both sync modes are a full fsync; on macOS that is `F_FULLFSYNC`, because a plain fsync leaves the data in the cache of the drive.
+- Ack `queued`: a full queue drops the entry and reports it. Ack `durable`: wait for the covering sync, at most `ack_timeout`; on timeout the caller gets an error and the entry is retracted with a checkpoint. An entry that never reached a file needs no retraction.
+- The checkpoint of stored rows waits for its sync in every mode, `async` too. The one of a refused write does not.
+- 0 stands for the default in every size and time, as in Go. `wal.ack_timeout_seconds = 0` means no limit.
+- A failed sync counts for the whole file: nobody who waits for this file is answered with success any more, and the writer starts a new one. A later sync can succeed although data was lost.
+- Rotate on size, age, failed sync, or request. A failed write cuts the torn tail; no space loses the entry; any other error rotates and retries once. A failed rotation is tried again after a second.
 - `PurgeFlushed` deletes files whose entries are all stored, in rotation order. `PurgeAll` runs only after a clean shutdown; otherwise files stay.
+
+What an accepted write survives:
+
+| Ack | Sync mode | The process is killed | Power loss |
+|---|---|---|---|
+| `durable` | any | yes | yes |
+| `queued` | `fsync`, `fdatasync` | unless it was still in the queue | unless it was in the queue or not synced yet: about the last 100 ms, more when a sync takes longer |
+| `queued` | `async` | unless it was still in the queue | whatever the system had written by itself |
+
+A `queued` write is also lost, after it was accepted, when the disk refuses it later: a failed write or sync is logged and counted, but nobody waits for it.
+
+Differences from Go:
+
+| Case | Go | Here |
+|---|---|---|
+| Name of a new file | not synced: after a power loss the file can be gone, with acknowledged entries | the directory is synced before the file is used, and so is each directory above it at the start |
+| Entry refused because its sync or write failed | the retraction is waited for | the retraction waits up to 5 s for a place in the queue, not for its sync. One that finds no place is counted and logged: the entry can come back after a restart |
+| The task of the writer is cancelled | not possible | the log closes, and what was accepted is still written |
+| State "acknowledgements are failing", with a probe sync each second | tells MQTT to wait | comes with MQTT |
 
 ## 3. Reading [R]
 
@@ -98,6 +120,6 @@ Differences from Go:
 ## 9. Slices
 
 1. Format: write, read, checksums, torn tails, fixtures from Go. **Done.**
-2. Writer with queue, sync modes, durable ack, rotation.
+2. Writer with queue, sync modes, durable ack, rotation. **Done.** Still missing: metrics, rotation on request (with recovery).
 3. Recovery with checkpoints, barriers and quarantine.
 4. Purge and maintenance, then disk gate and reserve.
