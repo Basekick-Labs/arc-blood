@@ -1,0 +1,436 @@
+namespace auth
+
+priv const T0: i64 = 1_798_761_600_000_000_000 // 2027-01-01T00:00:00Z
+priv const TTL: i64 = 20_000_000_000
+
+/// As [[Hand]], but only the time of day moves.
+priv layer Skewed(ns: std.sync.Shared<std.sync.Atomic<i64>>): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: ns.with(|a| -> i64 { a.load(.SeqCst) }) + T0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// A clock that stands still until it is moved. The time zone is UTC-7.
+priv layer Hand(ns: std.sync.Shared<std.sync.Atomic<i64>>): std.sys.Clock {
+    fn now() -> u64 { ns.with(|a| -> u64 { a.load(.SeqCst).to_u64() }) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: ns.with(|a| -> i64 { a.load(.SeqCst) }) + T0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { -25200 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv layer Lines(st: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        let line = "${std.text.show(level)}: $msg"
+        st.with_mutex({ mut v => v.push(line.clone()) })
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move _open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move _open) }
+}
+
+priv fn add(name: str, token: str, more: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Pbkdf2Error } {
+    let _ = sql.exec("INSERT INTO api_tokens (name, token_hash, token_prefix) VALUES (?, ?, ?)", [sql.text(name), sql.text(hash_token(token, 1000)?), sql.text(token_prefix(token))])?
+    if !more.is_empty() { let _ = sql.exec("UPDATE api_tokens SET $more WHERE name = ?", [sql.text(name)])? }
+}
+
+test "a token is checked once, then cached" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    defer ns.release_atomic()
+    provide { std.Log.Null, std.tasks.PoolTasks, Hand(ns), std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        add("a", "token-a", "description='d', permissions='read,write'")?
+        provide { Tokens.Database(TokensConfig { cache_ttl_seconds: 20, max_cache_size: 2 }) } {
+            assert Tokens.verify("") is .None
+            assert Tokens.verify("token-b") is .None
+            assert Tokens.verify("token-b") is .None
+            let .Some(info) = Tokens.verify("token-a") else { fail std.NotFound {} }
+            assert info.id == 1 && info.name == "a" && info.description == "d"
+            assert info.permissions == ["read", "write"]
+            assert info.expires_at is .None && info.last_used_at is .None
+            assert Tokens.verify("token-a") == .Some(info)
+            // Wrong tokens are never cached.
+            assert Tokens.stats() == CacheStats { size: 1, hits: 1, misses: 3, evictions: 0, coalesced: 0 }
+
+            // The cache hides a change until it is cleared.
+            let _ = sql.exec("UPDATE api_tokens SET enabled = 0", [])?
+            assert Tokens.verify("token-a") is .Some(_)
+            Tokens.invalidate()
+            assert Tokens.verify("token-a") is .None
+            let _ = sql.exec("UPDATE api_tokens SET enabled = 1", [])?
+            assert Tokens.verify("token-a") is .Some(_)
+
+            // Its time is over at exactly the TTL.
+            let misses = Tokens.stats().misses
+            ns.with({ a => a.store(TTL - 1, .SeqCst) })
+            assert Tokens.verify("token-a") is .Some(_) && Tokens.stats().misses == misses
+            ns.with({ a => a.store(TTL, .SeqCst) })
+            assert Tokens.verify("token-a") is .Some(_) && Tokens.stats().misses == misses + 1
+        }
+    }
+}
+
+test "a full cache drops the entry that ends first" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    defer ns.release_atomic()
+    provide { std.Log.Null, std.tasks.PoolTasks, Hand(ns), std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        add("long", "t1", "")?
+        add("short", "t2", "expires_at='2027-01-01 00:00:10+00:00'")?
+        add("third", "t3", "")?
+        provide { Tokens.Database(TokensConfig { cache_ttl_seconds: 20, max_cache_size: 2 }) } {
+            for t in ["t1", "t2", "t3"] { assert Tokens.verify(t) is .Some(_) }
+            assert Tokens.stats().evictions == 1 && Tokens.stats().size == 2
+            let hits = Tokens.stats().hits
+            assert Tokens.verify("t1") is .Some(_) && Tokens.verify("t3") is .Some(_)
+            assert Tokens.stats().hits == hits + 2
+        }
+    }
+}
+
+test "an expired token is refused, cached or not" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer ns.release_atomic()
+    defer log.release_mutex()
+    provide { std.tasks.PoolTasks, Hand(ns), Lines(log), std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        add("a", "t", "expires_at='2026-12-31 17:00:10-07:00'")?
+        provide { Tokens.Database(TokensConfig {}) } {
+            assert Tokens.verify("t") is .Some(_)
+            // Not yet: Go wants the time to be past the expiry.
+            ns.with({ a => a.store(9_999_999_999, .SeqCst) })
+            assert Tokens.verify("t") is .Some(_)
+            ns.with({ a => a.store(10_000_000_001, .SeqCst) })
+            assert Tokens.verify("t") is .None
+            assert log.with_mutex({ mut v => v.contains("Level.Warn: Token has expired") })
+        }
+    }
+}
+
+test "unusual rows, as Go's VerifyToken treats them" {
+    // (change, permissions or .None when the token is refused)
+    let cases: Vec<(str, Option<str>)> = [
+        ("permissions=NULL", .Some("")),
+        ("permissions=''", .Some("")),
+        ("permissions='read, admin'", .Some("read| admin")),
+        ("description=NULL", .Some("read|write")),
+        ("created_at=NULL", .None),
+        ("created_at=1.5", .None),
+        ("created_at='garbage'", .Some("read|write")),
+        ("created_at=1767225600", .Some("read|write")),
+        ("expires_at='garbage'", .None),
+        ("expires_at=''", .None),
+        ("expires_at=1.5", .None),
+        ("expires_at=1798761601", .Some("read|write")),
+        ("expires_at=1798761599", .None),
+        ("expires_at='9999-12-31 00:00:00+00:00'", .Some("read|write")),
+        ("last_used_at=1.5", .None),
+        ("expires_at=10000000000000", .None),
+        ("expires_at=CAST('2030-01-01' AS BLOB)", .None),
+        ("permissions=CAST('read' AS BLOB)", .Some("read")),
+        ("description=CAST(x'ff41' AS TEXT)", .Some("read|write")),
+        ("name=CAST(x'ff41' AS TEXT)", .Some("read|write")),
+        ("enabled=0", .None),
+        ("enabled=NULL", .None),
+        ("enabled=2", .None),
+        ("token_prefix='0000000000000000'", .None),
+        ("token_prefix='__legacy__'", .Some("read|write")),
+        ("token_hash='$$2a$$10$$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy'", .None),
+        ("token_hash='e3b98a4da31a127d4bde6e43033f66ba274cab0eb7eb1c70ec41402bf6273dd8'", .Some("read|write")),
+    ]
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    defer ns.release_atomic()
+    for (change, want) in cases {
+        provide { std.Log.Null, std.tasks.PoolTasks, Hand(ns), std.sys.Random.Live, sql.sqlite.Memory } {
+            migrate()?
+            add("a", "t", change)?
+            provide { Tokens.Database(TokensConfig {}) } {
+                let got: Option<str> = match Tokens.verify("t") {
+                    .None => .None,
+                    .Some(info) => {
+                        let all = ""
+                        for p in info.permissions {
+                            if !all.is_empty() { all.push("|") }
+                            all.push(p)
+                        }
+                        .Some(all)
+                    },
+                }
+                assert (change.clone(), got) == (change.clone(), want.clone())
+            }
+        }
+    }
+}
+
+test "a bad row does not hide a good one" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        add("bad", "t", "created_at=NULL")?
+        // Every check reads this row.
+        add("bytes", "other", "token_prefix='__legacy__', description=CAST(x'ff41' AS TEXT)")?
+        add("good", "t", "")?
+        provide { Tokens.Database(TokensConfig {}) } {
+            let .Some(info) = Tokens.verify("t") else { fail std.NotFound {} }
+            assert info.name == "good"
+        }
+    }
+}
+
+test "a member of an RBAC team is refused while RBAC is missing" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer log.release_mutex()
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, Lines(log), std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        add("a", "t", "permissions='admin'")?
+        check_supported()?
+        provide { Tokens.Database(TokensConfig {}) } {
+            // Go Arc may add the row while this server runs.
+            let _ = sql.exec("INSERT INTO rbac_organizations(name) VALUES('o')", [])?
+            let _ = sql.exec("INSERT INTO rbac_teams(organization_id, name) VALUES(1, 't')", [])?
+            let _ = sql.exec("INSERT INTO rbac_token_memberships(token_id, team_id) VALUES(1, 1)", [])?
+            assert Tokens.verify("t") is .None
+        }
+        let refused = try { check_supported()?; false } catch { e => e is .TeamMemberships(1) }
+        assert refused
+        let _ = sql.exec("DELETE FROM rbac_organizations", [])?
+        add("b", "u", "token_hash='$$2b$$10$$x'")?
+        check_supported()?
+        assert log.with_mutex({ mut v => v[v.len() - 1].starts_with("Level.Warn: Tokens with a bcrypt hash are refused") })
+    }
+}
+
+test "last_used_at is written with the local offset, at the latest on close" {
+    let ns = std.sync.Shared.new_atomic<i64>(123_456_000)
+    defer ns.release_atomic()
+    provide { std.Log.Null, std.tasks.PoolTasks, Hand(ns), std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        add("a", "t", "")?
+        provide { Tokens.Database(TokensConfig {}) } {
+            assert Tokens.verify("t") is .Some(_)
+            assert sql.scalar<i64>("SELECT count(*) FROM api_tokens WHERE last_used_at IS NULL", [])? == 1
+        }
+        assert sql.scalar<str>("SELECT last_used_at FROM api_tokens", [])? == "2026-12-31 17:00:00.123456-07:00"
+    }
+}
+
+test "the same token is looked up once for all who wait" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let _ = sql.exec("INSERT INTO api_tokens (name, token_hash, token_prefix) VALUES ('a', ?, ?)", [sql.text(hash_token("t", ITERATIONS)?), sql.text(token_prefix("t"))])?
+        provide { Tokens.Database(TokensConfig {}) } {
+            scope {
+                let a = fork { Tokens.verify("t") is .Some(_) }
+                let b = fork { Tokens.verify("t") is .Some(_) }
+                let c = fork { Tokens.verify("t") is .Some(_) }
+                assert (a.join_ok(), b.join_ok(), c.join_ok()) == (true, true, true)
+            }
+            let s = Tokens.stats()
+            assert s.misses == 1 && s.hits + s.coalesced == 2
+        }
+    }
+}
+
+test "the background task writes, and stops when told" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        add("a", "t", "")?
+        provide { Tokens.Database(TokensConfig {}) } {
+            let source = std.tasks.CancelSource.new()
+            defer source.close()
+            let stop = source.token()
+            scope {
+                let task = fork { run_background(stop) }
+                assert Tokens.verify("t") is .Some(_)
+                for _ in 0..500 {
+                    if (sql.scalar<i64>("SELECT count(last_used_at) FROM api_tokens", []) ?? 0) == 1 { break }
+                    let _ = stop.wait_timeout(10_000_000)
+                }
+                let begin = std.sys.Clock.now()
+                source.cancel()
+                task.join_ok()
+                assert std.sys.Clock.now() - begin < 2_000_000_000
+            }
+            assert sql.scalar<i64>("SELECT count(last_used_at) FROM api_tokens", [])? == 1
+        }
+    }
+}
+
+test "a cached token that joins a team is refused after 30 seconds" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    defer ns.release_atomic()
+    provide { std.Log.Null, std.tasks.PoolTasks, Hand(ns), std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        add("a", "t", "permissions='admin'")?
+        provide { Tokens.Database(TokensConfig {}) } {
+            assert Tokens.verify("t") is .Some(_)
+            let _ = sql.exec("INSERT INTO rbac_organizations(name) VALUES('o')", [])?
+            let _ = sql.exec("INSERT INTO rbac_teams(organization_id, name) VALUES(1, 't')", [])?
+            let _ = sql.exec("INSERT INTO rbac_token_memberships(token_id, team_id) VALUES(1, 1)", [])?
+            ns.with({ a => a.store(30_000_000_000, .SeqCst) })
+            assert Tokens.verify("t") is .None
+        }
+    }
+}
+
+test "cache settings at and below zero" {
+    // (ttl, size): hits and cached tokens after the uses a a b a, as in Go.
+    let cases: Vec<(i64, i64, u64, u64)> = [(0, 1000, 0, 2), (-1, 1000, 0, 2), (20, 0, 1, 1), (20, -1, 1, 1), (20, 1, 1, 1)]
+    for (ttl, size, hits, cached) in cases {
+        provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+            migrate()?
+            add("a", "a", "")?
+            add("b", "b", "")?
+            provide { Tokens.Database(TokensConfig { cache_ttl_seconds: ttl, max_cache_size: size }) } {
+                for t in ["a", "a", "b", "a"] { assert Tokens.verify(t) is .Some(_) }
+                assert (Tokens.stats().hits, Tokens.stats().size) == (hits, cached)
+            }
+        }
+    }
+}
+
+test "the expiry of a cached token follows the time of day" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    defer ns.release_atomic()
+    provide { std.Log.Null, std.tasks.PoolTasks, Skewed(ns), std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        add("a", "t", "expires_at='2027-01-01 00:00:10+00:00'")?
+        provide { Tokens.Database(TokensConfig {}) } {
+            assert Tokens.verify("t") is .Some(_)
+            ns.with({ a => a.store(10_000_000_001, .SeqCst) })
+            assert Tokens.verify("t") is .None
+            assert Tokens.stats().size == 0
+        }
+    }
+}
+
+/// Adds the token `t` with a hash that takes some tenths of a second to check.
+priv fn add_slow(more: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, std.crypto.Pbkdf2Error } {
+    let _ = sql.exec("INSERT INTO api_tokens (name, token_hash, token_prefix) VALUES ('a', ?, ?)", [sql.text(hash_token("t", 4_000_000)?), sql.text(token_prefix("t"))])?
+    if !more.is_empty() { let _ = sql.exec("UPDATE api_tokens SET $more", [])? }
+}
+
+/// Waits until a check of a token has begun.
+priv fn await_check() needs { Tokens, std.tasks.Tasks } {
+    scope {
+        let end = std.tasks.scope_token()
+        while Tokens.stats().misses == 0 { let _ = end.wait_timeout(1_000_000) }
+    }
+}
+
+test "a check from before a revocation is neither cached nor joined" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        add_slow("")?
+        provide { Tokens.Database(TokensConfig {}) } {
+            scope {
+                let old = fork { Tokens.verify("t") is .Some(_) }
+                await_check()
+                let revoked = (sql.exec("UPDATE api_tokens SET enabled = 0", []) ?? 0) == 1
+                Tokens.invalidate()
+                let accepted = Tokens.verify("t") is .Some(_)
+                let before = old.join_ok()
+                assert revoked && !accepted && before
+            }
+            assert Tokens.stats().size == 0 && Tokens.stats().coalesced == 0
+        }
+    }
+}
+
+test "a token that expires during its check is refused" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    defer ns.release_atomic()
+    provide { std.Log.Null, std.tasks.PoolTasks, Hand(ns), std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        add_slow("expires_at='2027-01-01 00:00:10+00:00'")?
+        provide { Tokens.Database(TokensConfig {}) } {
+            scope {
+                let check = fork { Tokens.verify("t") is .Some(_) }
+                await_check()
+                // The rows are read by now, or the check sees the new time at once: refused either way.
+                ns.with({ a => a.store(11_000_000_000, .SeqCst) })
+                assert !check.join_ok()
+            }
+        }
+    }
+}
+
+test "the background task sweeps the cache" {
+    let ns = std.sync.Shared.new_atomic<i64>(0)
+    defer ns.release_atomic()
+    provide { std.Log.Null, std.tasks.PoolTasks, Hand(ns), std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        add("a", "t", "")?
+        provide { Tokens.Database(TokensConfig { cache_ttl_seconds: 5 }) } {
+            assert Tokens.verify("t") is .Some(_)
+            scope {
+                let stop = std.tasks.scope_token()
+                let task = fork { run_background(stop) }
+                // Moved again and again, because the task takes its first time when it starts.
+                for i in 1..500i64 {
+                    ns.with({ a => a.store(i * 11_000_000_000, .SeqCst) })
+                    if Tokens.stats().size == 0 { break }
+                    let _ = stop.wait_timeout(10_000_000)
+                }
+                stop.cancel()
+                task.join_ok()
+            }
+            assert Tokens.stats().size == 0
+        }
+    }
+}
+
+test "the background task ends with its scope, whatever its own token says" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        provide { Tokens.Database(TokensConfig {}) } {
+            let source = std.tasks.CancelSource.new()
+            defer source.close()
+            let stop = source.token()
+            scope {
+                let task = fork { run_background(stop) }
+                std.tasks.scope_token().cancel()
+                task.join_ok()
+            }
+        }
+    }
+}
+
+test "a cancelled request does not refuse those who wait for its check" {
+    provide { std.Log.Null, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        add("a", "t", "")?
+        provide { Tokens.Database(TokensConfig {}) } {
+            let held: std.sync.Channel<i64> = std.sync.Channel.new(1)
+            let free: std.sync.Channel<i64> = std.sync.Channel.new(1)
+            defer held.release()
+            defer free.release()
+            scope {
+                // The only connection is busy, so the first check waits for it.
+                let owner = fork { (try hold(held, free)).is_ok() }
+                let _ = held.recv_timeout(5_000_000_000)
+                let second = fork {
+                    await_check()
+                    Tokens.verify("t") is .Some(_)
+                }
+                let waiting = scope {
+                    let first = fork { Tokens.verify("t") is .Some(_) }
+                    await_check()
+                    // Time for the second one to join.
+                    let _ = std.tasks.scope_token().wait_timeout(200_000_000)
+                    std.tasks.scope_token().cancel()
+                    first.join_ok()
+                }
+                let _ = free.try_send(1)
+                assert (waiting, second.join_ok(), owner.join_ok()) == (false, true, true)
+            }
+        }
+    }
+}
+
+priv fn hold(held: std.sync.Channel<i64>, free: std.sync.Channel<i64>) needs { sql.Db } fails { sql.Error } {
+    let id = sql.Db.begin(.Immediate)?
+    let _ = held.try_send(1)
+    let _ = free.recv_timeout(5_000_000_000)
+    sql.Db.rollback(id)?
+}

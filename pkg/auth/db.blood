@@ -1,0 +1,205 @@
+namespace auth
+
+priv const PRIVATE_DIR: u32 = 448 // 0700
+priv const PRIVATE_FILE: u32 = 384 // 0600
+priv const MAX_LINKS: u64 = 40
+
+/// Where the file at `path` really is: a symbolic link leads to its target. SQLite keeps `-wal`
+/// and `-shm` next to the target.
+priv fn resolve_link(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = path.clone()
+    for _ in 0..MAX_LINKS {
+        if !std.sys.Fs.exists(at)? || std.sys.Fs.stat(at)?.kind != .Symlink { return at }
+        let target = std.sys.Fs.read_link(at)?
+        at = if target.starts_with("/") { target } else { std.path.join(std.path.parent(at) ?? ".", target) }
+    }
+    fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+}
+
+priv fn create_dirs(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() || std.sys.Fs.exists(path)? { return }
+    create_dirs(std.path.parent(path) ?? "")?
+    std.sys.Fs.create_dir_mode(path, PRIVATE_DIR) catch { e => {
+        // Another process may have made it meanwhile, and `a/.` exists once `a` does.
+        if !(e.kind is .Exists) { fail e }
+    } }
+}
+
+priv fn make_private(path: str, how: std.sys.OpenHow) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, PRIVATE_FILE)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, PRIVATE_FILE)?
+}
+
+/// Prepares the SQLite file at `path` and returns the path to open. Only its owner can read it:
+/// a missing directory is created with mode 0700 and a missing file with 0600, and an existing
+/// file and SQLite's files next to it are set to 0600. A link is followed, as in Go Arc. Call it
+/// before the database is opened, also while authentication is off.
+pub fn prepare_db_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    create_dirs(std.path.parent(path) ?? "")?
+    let real = resolve_link(path)?
+    make_private(real, .ReadWriteCreate)?
+    for suffix in ["-wal", "-shm", "-journal"] {
+        make_private("$real$suffix", .ReadWrite) catch { e => {
+            if !(e.kind is .NotFound) { fail e }
+        } }
+    }
+    real
+}
+
+@derive(sql.Row)
+priv struct Column { name: str }
+
+priv fn add_column(table: str, column: str, decl: str) needs { sql.Db } fails { sql.Error } {
+    // Table and column names are constants of this file.
+    if has_column(table, column)? { return }
+    let _ = sql.exec("ALTER TABLE $table ADD COLUMN $column $decl", []) catch { e => {
+        // Another process that starts at the same time may have added it.
+        if !has_column(table, column)? { fail e }
+        0i64
+    } }
+}
+
+priv fn has_column(table: str, column: str) -> bool needs { sql.Db } fails { sql.Error } {
+    for c in sql.query_as<Column>("PRAGMA table_info($table)", [])? { if c.name == column { return true } }
+    false
+}
+
+priv const CREATE_TOKENS: str = "CREATE TABLE IF NOT EXISTS api_tokens (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL UNIQUE,
+			token_hash TEXT NOT NULL,
+			description TEXT,
+			permissions TEXT DEFAULT 'read,write',
+			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			last_used_at TIMESTAMP,
+			expires_at TIMESTAMP,
+			enabled INTEGER DEFAULT 1
+		)"
+
+priv const CREATE_RBAC: [str; 6] = [
+    "CREATE TABLE IF NOT EXISTS rbac_organizations (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL UNIQUE,
+			description TEXT,
+			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			enabled INTEGER DEFAULT 1
+		)",
+    "CREATE TABLE IF NOT EXISTS rbac_teams (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			organization_id INTEGER NOT NULL,
+			name TEXT NOT NULL,
+			description TEXT,
+			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			enabled INTEGER DEFAULT 1,
+			FOREIGN KEY (organization_id) REFERENCES rbac_organizations(id) ON DELETE CASCADE,
+			UNIQUE(organization_id, name)
+		)",
+    "CREATE TABLE IF NOT EXISTS rbac_roles (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			team_id INTEGER NOT NULL,
+			database_pattern TEXT NOT NULL,
+			permissions TEXT NOT NULL,
+			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			FOREIGN KEY (team_id) REFERENCES rbac_teams(id) ON DELETE CASCADE
+		)",
+    "CREATE TABLE IF NOT EXISTS rbac_measurement_permissions (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			role_id INTEGER NOT NULL,
+			measurement_pattern TEXT NOT NULL,
+			permissions TEXT NOT NULL,
+			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			FOREIGN KEY (role_id) REFERENCES rbac_roles(id) ON DELETE CASCADE
+		)",
+    "CREATE TABLE IF NOT EXISTS rbac_token_memberships (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			token_id INTEGER NOT NULL,
+			team_id INTEGER NOT NULL,
+			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			FOREIGN KEY (token_id) REFERENCES api_tokens(id) ON DELETE CASCADE,
+			FOREIGN KEY (team_id) REFERENCES rbac_teams(id) ON DELETE CASCADE,
+			UNIQUE(token_id, team_id)
+		)",
+    "CREATE TABLE IF NOT EXISTS cluster_auth_reconcile_state (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			raft_term INTEGER NOT NULL,
+			applied_index INTEGER NOT NULL
+		)",
+]
+
+priv const RBAC_INDEXES: [str; 5] = [
+    "CREATE INDEX IF NOT EXISTS idx_rbac_teams_org ON rbac_teams(organization_id)",
+    "CREATE INDEX IF NOT EXISTS idx_rbac_roles_team ON rbac_roles(team_id)",
+    "CREATE INDEX IF NOT EXISTS idx_rbac_measurement_perms_role ON rbac_measurement_permissions(role_id)",
+    "CREATE INDEX IF NOT EXISTS idx_rbac_token_memberships_token ON rbac_token_memberships(token_id)",
+    "CREATE INDEX IF NOT EXISTS idx_rbac_token_memberships_team ON rbac_token_memberships(team_id)",
+]
+
+/// `created_at` as only a cluster writes it: with an offset.
+priv const CLUSTER_TIME_GLOB: str =
+    "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]*[+-][0-9][0-9]:[0-9][0-9]"
+
+/// Creates or updates the tables of tokens and RBAC, leaving the same schema as Go Arc. It can run
+/// again on any database, and Go Arc can use the result.
+pub fn migrate() needs { sql.Db, std.Log } fails { sql.Error } {
+    let _ = sql.exec(CREATE_TOKENS, [])?
+    let _ = sql.exec("CREATE INDEX IF NOT EXISTS idx_api_tokens_enabled ON api_tokens(enabled)", [])?
+    add_column("api_tokens", "expires_at", "TIMESTAMP")?
+    add_column("api_tokens", "token_prefix", "TEXT")?
+    let _ = sql.exec("CREATE INDEX IF NOT EXISTS idx_api_tokens_prefix ON api_tokens(token_prefix)", [])?
+    let old = sql.exec("UPDATE api_tokens SET token_prefix = ? WHERE token_prefix IS NULL OR token_prefix = ''", [sql.text(LEGACY_PREFIX)])?
+    if old > 0 { std.Log.info("Backfilling token_prefix for existing tokens", [.Int("count", old)]) }
+    add_column("api_tokens", "raft_materialised", "INTEGER NOT NULL DEFAULT 0")?
+    let marked = sql.exec(
+        "UPDATE api_tokens SET raft_materialised = 1 WHERE raft_materialised = 0 AND created_at GLOB ?",
+        [sql.text(CLUSTER_TIME_GLOB)],
+    )?
+    if marked > 0 { std.Log.info("Marked api_tokens rows written by the cluster before #1336", [.Int("rows", marked)]) }
+    for table in CREATE_RBAC { let _ = sql.exec(table, [])? }
+    for table in ["rbac_organizations", "rbac_teams", "rbac_roles", "rbac_measurement_permissions", "rbac_token_memberships"] {
+        add_column(table, "raft_materialised", "INTEGER NOT NULL DEFAULT 0")?
+    }
+    for index in RBAC_INDEXES { let _ = sql.exec(index, [])? }
+}
+
+/// Why this server must not serve an existing database yet.
+@derive(Copy, Show)
+pub enum StartError {
+    /// Tokens are members of RBAC teams, and RBAC is not enforced yet: they would get the wider
+    /// access of their own permissions.
+    TeamMemberships(i64),
+    Sql(sql.Error),
+}
+
+/// Refuses a database that needs what is not ported yet, and warns about tokens that will not
+/// work. Call it after [[migrate]].
+pub fn check_supported() needs { sql.Db, std.Log } fails { StartError } {
+    let members = sql.scalar<i64>("SELECT COUNT(*) FROM rbac_token_memberships", []) catch { e => fail StartError.Sql(e) }
+    if members > 0 { fail StartError.TeamMemberships(members) }
+    let bcrypt = sql.scalar<i64>("SELECT COUNT(*) FROM api_tokens WHERE enabled = 1 AND substr(token_hash, 1, 2) = '$$2'", []) catch { e => fail StartError.Sql(e) }
+    if bcrypt > 0 {
+        std.Log.warn("Tokens with a bcrypt hash are refused until bcrypt is supported: requests with them get 401. Rotate them with Go Arc first", [.Int("count", bcrypt)])
+    }
+}
+
+/// Whether two configured SQLite paths name the same file, so that it is opened only once. Links
+/// are followed, in directories too. An in-memory database is never shared.
+///
+/// Call it after [[prepare_db_file]] on one of the paths, because a file that does not exist is
+/// compared by its text only, and before that file is opened.
+pub fn same_db_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a.is_empty() || b.is_empty() || in_memory(a) || in_memory(b) { return false }
+    if std.path.normalize(a) == std.path.normalize(b) { return true }
+    file_id(a) is .Some(x) && file_id(b) == .Some(x)
+}
+
+priv fn in_memory(path: str) -> bool { path.starts_with(":memory:") || path.starts_with("file::memory:") }
+
+/// Device and inode of the file at `path`, or `.None` when it cannot be read.
+priv fn file_id(path: str) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let .Ok(real) = try resolve_link(path) else { return .None }
+    let .Ok(st) = try std.sys.Fs.stat(real) else { return .None }
+    .Some((st.dev, st.inode))
+}

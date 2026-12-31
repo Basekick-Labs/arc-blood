@@ -1,0 +1,348 @@
+namespace auth
+
+/// A valid token's row, without its hash.
+@derive(Eq, Show)
+pub struct TokenInfo {
+    pub id: i64,
+    pub name: str,
+    pub description: str,
+    /// Empty for a token whose access comes from RBAC alone. That is not the default of a new token.
+    pub permissions: Vec<str>,
+    pub created_at: Stamp,
+    pub last_used_at: Option<Stamp>,
+    pub expires_at: Option<Stamp>,
+    /// Names the stored hash, see [[fingerprint]].
+    pub fingerprint: str,
+}
+
+priv fn TokenInfo.expired(t: TokenInfo, now: std.time.Timestamp) -> bool {
+    match t.expires_at { .Some(at) => at.is_before(now), .None => false }
+}
+
+@derive(Copy)
+pub struct TokensConfig {
+    /// `auth.cache_ttl`. Nothing is served from the cache when it is zero or less.
+    pub cache_ttl_seconds: i64 = 300,
+    /// `auth.max_cache_size`. Below 1 it still holds one token, as in Go.
+    pub max_cache_size: i64 = 1000,
+}
+
+/// The longest time a token stays cached until RBAC is enforced, in nanoseconds. A token that
+/// joins a team has to be refused, and nothing clears this cache when another process adds it. Go
+/// Arc keeps team memberships this long too.
+priv const MAX_LIFE: u64 = 30_000_000_000
+
+/// `cache_ttl_seconds` in nanoseconds.
+priv fn TokensConfig.ttl(c: TokensConfig) -> u64 {
+    if c.cache_ttl_seconds <= 0 { 0 } else { c.cache_ttl_seconds.to_u64().saturating_mul(1_000_000_000) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CacheStats {
+    pub size: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    /// Requests that waited for another request's check of the same token.
+    pub coalesced: u64,
+}
+
+/// Checks tokens against `arc.db`, with a cache in front.
+pub service Tokens {
+    /// The row of `token`, or `.None` when it is unknown, revoked or expired. This can take tens
+    /// of milliseconds, so do not call it on the thread that serves connections.
+    fn verify(token: str) -> Option<TokenInfo>;
+    /// Forgets every cached token. Call it after each write to `api_tokens` other than a create.
+    fn invalidate();
+    fn stats() -> CacheStats;
+    /// Writes the queued `last_used_at` times and drops expired cache entries until `stop` is
+    /// cancelled.
+    fn run_background(stop: std.tasks.CancelToken);
+}
+
+/// The unit's background task: fork it before the server accepts requests, and cancel `stop` and
+/// join it before the database closes.
+pub fn run_background(stop: std.tasks.CancelToken) needs { Tokens } { Tokens.run_background(stop) }
+
+priv struct Entry { info: TokenInfo, deadline: u64 }
+
+priv struct Cache {
+    entries: std.SecureMap<str, Entry>,
+    /// Counts invalidations: a lookup that began before one must not fill the cache after it.
+    generation: u64,
+    counts: CacheStats,
+}
+
+@derive(Copy)
+priv struct LastUsed { id: i64, at: std.time.Timestamp }
+
+/// How many `last_used_at` writes may wait. More are dropped: the time is only informative.
+priv const LAST_USED_QUEUE: u64 = 256
+
+/// How often the background task looks whether it has to stop, in nanoseconds.
+priv const STOP_CHECK: u64 = 500_000_000
+
+/// The shortest time between two sweeps of the cache, in nanoseconds.
+priv const MIN_SWEEP: u64 = 10_000_000_000
+
+priv struct State {
+    config: TokensConfig,
+    cache: std.sync.Mutex<Cache>,
+    lookups: std.sync.SingleFlight<str, Option<TokenInfo>, ()>,
+    used: std.sync.Channel<LastUsed>,
+}
+
+priv fn State.new(config: TokensConfig) -> State needs { std.sys.Random } fails { std.sys.IoError } {
+    let entries: std.SecureMap<str, Entry> = std.SecureMap.new()?
+    State {
+        config,
+        cache: std.sync.Mutex.new(Cache { entries: move entries, generation: 0, counts: CacheStats { size: 0, hits: 0, misses: 0, evictions: 0, coalesced: 0 } }),
+        lookups: std.sync.SingleFlight.new(),
+        used: std.sync.Channel.new(LAST_USED_QUEUE),
+    }
+}
+
+/// Writes what is still queued, then frees the state.
+priv fn State.close(move s: State) needs { sql.Db, std.sys.Clock, std.Log } {
+    write_queued(s)
+    let State { cache, lookups, used, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move cache)
+    lookups.release()
+    used.release()
+}
+
+/// A cached token that is still valid. One whose own expiry has passed is dropped.
+priv fn State.cached(s: State, key: str) -> Option<TokenInfo> needs { std.sys.Clock } {
+    let mono = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall()
+    std.sync.Mutex.with(s.cache, |mut c: Cache| -> Option<TokenInfo> {
+        let .Some(entry) = c.entries.get_cloned_str(key) else { return .None }
+        if mono >= entry.deadline { return .None }
+        if entry.info.expired(wall) {
+            let _ = c.entries.remove(key)
+            return .None
+        }
+        c.counts.hits += 1
+        .Some(entry.info)
+    })
+}
+
+priv fn State.verify(s: State, token: str) -> Option<TokenInfo> needs { sql.Db, std.sys.Clock, std.Log } {
+    if token.is_empty() { return .None }
+    let key = cache_key(token)
+    if s.cached(key) is .Some(info) { return .Some(info) }
+    let generation = std.sync.Mutex.with(s.cache, |mut c: Cache| -> u64 { c.generation })
+    let led = std.cell.Cell.new(false)
+    // One check per token at a time. The generation is part of the name, so that a request which
+    // starts after a revocation never joins a check from before it.
+    let found = try { s.lookups.run_cloned("$key#$generation", || -> Result<Option<TokenInfo>, ()> {
+        led.set(true)
+        if s.cached(key) is .Some(info) { return .Ok(.Some(info)) }
+        std.sync.Mutex.with(s.cache, |mut c: Cache| { c.counts.misses += 1 })
+        .Ok(s.look_up(token, key, generation)?)
+    })? } catch { std.tasks.Cancelled {} => return .None }
+    if !led.get() { std.sync.Mutex.with(s.cache, |mut c: Cache| { c.counts.coalesced += 1 }) }
+    let .Ok(.Some(info)) = found else { return .None }
+    // The check used the time at which it began; this request may have joined it later.
+    if info.expired(std.sys.Clock.wall()) { .None } else { .Some(info) }
+}
+
+/// The nullable text of a cell that was read as bytes. Bytes that are no UTF-8 are replaced.
+priv fn text_or_empty(v: sql.Val) -> str fails { sql.Error } {
+    match v { .Null => "", .Bytes(b) => std.text.from_utf8_lossy(b), _ => fail sql.Error.Decode }
+}
+
+priv fn stamp(v: sql.Val) -> Stamp fails { sql.Error } {
+    match v { .Int(i) => Stamp.from_int(i), .Bytes(b) => Stamp.from_text(std.text.from_utf8_lossy(b)), _ => fail sql.Error.Decode }
+}
+
+priv fn stamp_or_null(v: sql.Val) -> Option<Stamp> fails { sql.Error } { if v is .Null { .None } else { .Some(stamp(v)?) } }
+
+/// A row that a token may match.
+priv struct Candidate { info: TokenInfo, stored: str, in_teams: bool }
+
+priv fn candidate(r: sql.Record) -> Candidate fails { sql.Error } {
+    if r.vals.len() != 9 { fail sql.Error.Decode }
+    let .Some(id) = r.vals[0].as_i64() else { fail sql.Error.Decode }
+    if r.vals[2] is .Null { fail sql.Error.Decode }
+    let stored = text_or_empty(r.vals[2])?
+    let permissions = text_or_empty(r.vals[4])?
+    Candidate {
+        info: TokenInfo {
+            id,
+            name: text_or_empty(r.vals[1])?,
+            description: text_or_empty(r.vals[3])?,
+            permissions: split_permissions(permissions),
+            created_at: stamp(r.vals[5])?,
+            last_used_at: stamp_or_null(r.vals[6])?,
+            expires_at: stamp_or_null(r.vals[7])?,
+            fingerprint: fingerprint(stored),
+        },
+        stored,
+        in_teams: r.vals[8] != .Int(0),
+    }
+}
+
+/// The stored list. An empty text is no permission at all, and blanks are kept, as in Go.
+priv fn split_permissions(stored: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !stored.is_empty() { for p in stored.split(",") { out.push(p.clone()) } }
+    out
+}
+
+// Text is read as bytes: one text that is not UTF-8 would make the whole query fail, and with a
+// `__legacy__` row that means every token. A time that is stored as bytes is an error in Go, which
+// the REAL stands for.
+priv const CANDIDATES: str = "SELECT id, CAST(name AS BLOB), CAST(token_hash AS BLOB), CAST(description AS BLOB), CAST(permissions AS BLOB),
+	CASE typeof(created_at) WHEN 'text' THEN CAST(created_at AS BLOB) WHEN 'blob' THEN 0.5 ELSE created_at END,
+	CASE typeof(last_used_at) WHEN 'text' THEN CAST(last_used_at AS BLOB) WHEN 'blob' THEN 0.5 ELSE last_used_at END,
+	CASE typeof(expires_at) WHEN 'text' THEN CAST(expires_at AS BLOB) WHEN 'blob' THEN 0.5 ELSE expires_at END,
+	EXISTS (SELECT 1 FROM rbac_token_memberships m WHERE m.token_id = api_tokens.id)
+	FROM api_tokens WHERE enabled = 1 AND (token_prefix = ? OR token_prefix = '__legacy__')"
+
+/// Finds `token` in the database. All rows are read before the first hash is computed, so the
+/// database is not held meanwhile. A row that cannot be read is skipped: that can refuse a valid
+/// token, but never accept a wrong one.
+///
+/// Fails when this request was cancelled. That ends only this request: one that waits for the
+/// result starts its own check.
+priv fn State.look_up(s: State, token: str, key: str, generation: u64) -> Option<TokenInfo> needs { sql.Db, std.sys.Clock, std.Log } fails { std.tasks.Cancelled } {
+    let wall = std.sys.Clock.wall()
+    let mono = std.sys.Clock.now()
+    let out = sql.Db.run(.Auto, .Query, CANDIDATES, [sql.text(token_prefix(token))], 0) catch { e => {
+        if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+        std.Log.error("Failed to query tokens", [.Str("error", std.text.show(e))])
+        return .None
+    } }
+    let .Rows { rows } = out else { return .None }
+    let found: Vec<Candidate> = []
+    for r in rows.items {
+        match try candidate(r) {
+            .Ok(c) => found.push(c),
+            .Err(_) => std.Log.error("Failed to scan token row"),
+        }
+    }
+    for c in found {
+        if !verify_hash(token, c.stored) { continue }
+        if c.info.expired(wall) {
+            std.Log.warn("Token has expired", [.Str("name", c.info.name)])
+            return .None
+        }
+        if c.in_teams {
+            // Its access is what its teams grant, which nothing here enforces yet.
+            std.Log.error("Token refused: it is a member of an RBAC team, and RBAC is not supported yet", [.Str("name", c.info.name)])
+            return .None
+        }
+        s.record_use(c.info.id, wall)
+        s.fill(key, c.info, generation, mono, wall)
+        return .Some(c.info.clone())
+    }
+    std.Log.debug("Authentication failed: invalid token")
+    .None
+}
+
+/// Queues the time a token was used. It never waits.
+priv fn State.record_use(s: State, id: i64, at: std.time.Timestamp) needs { std.Log } {
+    if s.used.try_send(LastUsed { id, at }) is .Err(_) {
+        std.Log.debug("last_used_at update queue full, dropping update", [.Int("token_id", id)])
+    }
+}
+
+/// Caches a checked token, unless the cache was cleared since the check began: the row may have
+/// been revoked meanwhile.
+priv fn State.fill(s: State, key: str, info: TokenInfo, generation: u64, mono: u64, wall: std.time.Timestamp) {
+    let life = s.config.ttl()
+    if life > MAX_LIFE { life = MAX_LIFE }
+    if info.expires_at is .Some(at) {
+        let left = at.nanos_after(wall)
+        if left < life { life = left }
+    }
+    let entry = Entry { info: info.clone(), deadline: mono.saturating_add(life) }
+    let max = if s.config.max_cache_size < 0 { 0u64 } else { s.config.max_cache_size.to_u64() }
+    std.sync.Mutex.with(s.cache, |mut c: Cache| {
+        if c.generation != generation { return }
+        if c.entries.len() >= max && !c.entries.is_empty() {
+            let oldest: u64 = 0
+            for i in 1..c.entries.len() {
+                if c.entries.values_view()[i].deadline < c.entries.values_view()[oldest].deadline { oldest = i }
+            }
+            let _ = c.entries.remove(c.entries.keys_view()[oldest].clone())
+            c.counts.evictions += 1
+        }
+        c.entries.insert(key.clone(), entry.clone())
+    })
+}
+
+priv fn State.invalidate(s: State) needs { std.Log } {
+    let cleared = std.sync.Mutex.with(s.cache, |mut c: Cache| -> u64 {
+        let n = c.entries.len()
+        c.entries.clear()
+        c.generation += 1
+        n
+    })
+    std.Log.info("Token cache invalidated", [.Uint("cleared", cleared)])
+}
+
+priv fn State.stats(s: State) -> CacheStats {
+    std.sync.Mutex.with(s.cache, |mut c: Cache| -> CacheStats { CacheStats { size: c.entries.len(), ..c.counts } })
+}
+
+/// Drops entries whose time is over.
+priv fn State.sweep(s: State) needs { std.sys.Clock, std.Log } {
+    let mono = std.sys.Clock.now()
+    let expired = std.sync.Mutex.with(s.cache, |mut c: Cache| -> u64 {
+        let old: Vec<str> = []
+        for i in 0..c.entries.len() {
+            if mono > c.entries.values_view()[i].deadline { old.push(c.entries.keys_view()[i].clone()) }
+        }
+        for key in old { let _ = c.entries.remove(key) }
+        old.len()
+    })
+    if expired > 0 { std.Log.debug("Cleaned up expired cache entries", [.Uint("expired_count", expired)]) }
+}
+
+/// The time is stored with the offset of the server's time zone, as Go Arc does.
+priv fn State.write_use(s: State, u: LastUsed) needs { sql.Db, std.sys.Clock, std.Log } {
+    let offset = std.sys.Clock.zone_offset(u.at) ?? 0
+    let _ = sql.exec("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", [sql.text(Stamp.at(u.at, offset).sqlite()), sql.int(u.id)]) catch { e => {
+        if std.tasks.scope_cancelled() {
+            // [[State.close]] writes it.
+            s.record_use(u.id, u.at)
+            return
+        }
+        std.Log.error("Failed to update last_used_at", [.Int("token_id", u.id), .Str("error", std.text.show(e))])
+        0i64
+    } }
+}
+
+priv fn write_queued(s: State) needs { sql.Db, std.sys.Clock, std.Log } {
+    while s.used.try_recv() is .Ok(u) { s.write_use(u) }
+}
+
+priv fn State.run(s: State, stop: std.tasks.CancelToken) needs { sql.Db, std.sys.Clock, std.Log, std.tasks.Tasks } {
+    let ttl = s.config.ttl()
+    let every = if ttl > MIN_SWEEP { ttl } else { MIN_SWEEP }
+    let next = std.sys.Clock.now().saturating_add(every)
+    while !stop.is_cancelled() && !std.tasks.scope_cancelled() {
+        let now = std.sys.Clock.now()
+        if now >= next {
+            s.sweep()
+            next = now.saturating_add(every)
+            continue
+        }
+        // Only a scope's own token ends this wait early. For a `CancelSource` it has to be short.
+        let wait = if next - now < STOP_CHECK { next - now } else { STOP_CHECK }
+        if s.used.recv_timeout(wait) is .Ok(u) { s.write_use(u) }
+    }
+}
+
+/// Tokens of the database that `sql.Db` provides. Run [[migrate]] and [[check_supported]] first.
+pub layer Tokens.Database(config: TokensConfig): Tokens needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log, std.tasks.Tasks } fails { std.sys.IoError } {
+    let state: State = State.new(config)?
+    defer State.close(move state)
+
+    fn verify(token: str) -> Option<TokenInfo> { state.verify(token) }
+    fn invalidate() { state.invalidate() }
+    fn stats() -> CacheStats { state.stats() }
+    fn run_background(stop: std.tasks.CancelToken) { state.run(stop) }
+}
