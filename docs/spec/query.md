@@ -30,7 +30,7 @@ Arrow also reads `x-arc-arrow-dictionary` (`true`/`1`) and `x-arc-arrow-compress
 
 `/query` and `/query/msgpack` (query.go:2612-3174) [R; every 400 below O unless noted]:
 
-1. Freshness header (section 9). 2. `x-arc-decimals`. 3. Cluster forward decision. 4. Governance (429 + `Retry-After`).
+1. Freshness header (section 9). 2. `x-arc-decimals`. 3. Cluster forward decision (not ported). 4. Governance (429 + `Retry-After`).
 5. Body parse. 6. SQL validation (section 4). 7. `x-arc-database` is a valid identifier. 8. No `db.table` when that header is set.
 9. SHOW with freshness is refused. 10. SHOW is answered here. 11. RBAC on the parsed refs (403). 12. Deadline = governance or
 `query.timeout`; **one deadline covers transform and execution**. 13. Freshness wait. 14. Enter the read gate. 15. Pin "now" (UTC, truncated to µs).
@@ -236,7 +236,7 @@ Text [O]: `arrow query failed: <DuckDB text>` with everything from `\n\nLINE 1:`
 | deadline / shutdown | 504 `Query timed out` / 503 `Server shutting down` |
 | cancelled, Arrow route | 500 `Query cancelled` |
 | transform (4532): timeout / cancelled / cold tier missing / provenance / other | 504 / 503 / 503 / 500 / 400 |
-| gate: `cluster_state_not_synced` / `replication_catch_up_in_progress` | 503, `Retry-After: 1` / `5` |
+| gate, only in a cluster, so not ported: `cluster_state_not_synced` / `replication_catch_up_in_progress` | 503, `Retry-After: 1` / `5` |
 
 Disconnect (query.go:1243, query_disconnect.go:18) [R]: every 250 ms, a non-blocking socket peek; EOF cancels the query, pending bytes stop the watch (pipelining).
 
@@ -327,6 +327,20 @@ Deliberate differences:
 
 Limit: DuckDB does not react to an interrupt while it plans, so a statement with hundreds of nested lists can answer its 504 some seconds late.
 
+### 8.2 Query management (`pkg/query/tracking.blood`, `management.blood`)
+
+`GET /api/v1/queries/active`, `/history` and `/:id`, and `DELETE /api/v1/queries/:id` (query_management.go, queryregistry/registry.go) [R]. All need an admin.
+The routes exist when `query_management.enabled` is set and the license has `query_management` at the start; else they are a 404, a warning says why, and nothing is tracked. When the license ends later they are a 403.
+- A query is tracked from the moment that it would run, so also while it waits for a connection: refusals before that and SHOW are not. Its answer has the header `X-Arc-Query-ID` on all three query routes, also when it fails.
+- An end is `completed`, `failed`, `timed_out` or `cancelled`. The error text has what stood in quotes as `...`. `client disconnected` and `server shutting down` stand with `cancelled`; a cancel through the API has no text.
+- A cancelled query answers like one whose client left: 500, or a stream that ends early. It does not count as a client that left, where Go counts it as one when the answer is already being sent: nobody has left, and the counter is there to find clients that do.
+- `query_management.history_size` ended queries are kept (default 100, also for zero and less), in memory, with their whole SQL.
+- `/history?limit=`: 50 by default and for anything that is no number above zero, at most 1000.
+- DELETE of a query that has ended is a 409 `Query already <status>`; of an unknown one a 404.
+
+Differences: `/active` is sorted by start. Times are in UTC. When a client leaves and a cancel comes before the query has stopped, the cancel is a 200; in Go it is a 409. `row_cap`, `forwarded_to` and `partition_count` never appear: the units behind them do not exist here.
+There is no comparison with a running Go Arc, because it needs a license.
+
 ## 9. Config (config.go:2853-3181) [R]
 
 | Key | Default |
@@ -356,9 +370,9 @@ Freshness (fresh_flush.go): the only value is `flush`. When off → 403 with `X-
 - **Storage**: root and `GetStoragePath`, list one level (directories and files), recursive list, exists, name-folding guard, object-store settings and credential refresh for DuckDB secrets.
 - **Ingest**: `anchor(db, m) -> path?` (`_schema/<db>/<m>.parquet` [O]), field list, rebuild queue; `file_published(db, m, hour)`; `wait_keys_flushed(keys, interval)`; file-name time parser.
 - **Compaction/retention**: open-compactions generation and exclusion list; a read gate that delays deletes while queries run; cache invalidation calls.
-- **Tiering**: tiers per measurement, cold backend, "cold may hold data in range". **Cluster**: forward decision, gate state. **Governance**: rate limit, row cap, timeout. **Registry**: register, finish, cancel.
+- **Tiering**: tiers per measurement, cold backend, "cold may hold data in range". **Cluster**: not ported, this is a single server. **Governance**: rate limit, row cap, timeout. **Registry**: register, finish, cancel.
 
-`/api/v1/queries/*` (query_management.go) is licence-gated and needs an owner.
+`/api/v1/queries/*` (query_management.go) is in this unit: section 8.2.
 
 ## 11. Blood findings (all [O] unless noted)
 
@@ -385,4 +399,4 @@ Linux is untested for all of this.
 8. MessagePack.
 9. Arrow IPC with trailers, dictionary, compression, exact decimals (needs the trailer and Map/Interval decisions).
 10. Object stores, open compactions, freshness, profile.
-11. Tiering, governance, registry and cluster hooks, as those units land.
+11. Tiering and governance hooks, as those units land.
