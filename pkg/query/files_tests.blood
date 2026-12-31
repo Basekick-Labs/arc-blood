@@ -23,6 +23,7 @@ priv layer Jobs(views: Vec<compaction.OpenView>, gone: Vec<str>): compaction.Ope
     fn removed(_files: Vec<str>) {}
     fn hidden(_prefix: str) -> Vec<str> fails { compaction.Busy } { [] }
     fn blocked(_prefix: str) -> Option<str> { .None }
+    fn tables_elsewhere() -> Vec<str> { ["default/cpu/", "far/away/"] }
     fn before_delete(_files: Vec<str>) fails { storage.Error } {}
     fn close(_owner: str, _prefix: str, _why: str) {}
     fn open(_owner: str, _prefix: str) {}
@@ -257,4 +258,100 @@ test "a list variable is only for the calls that Arc writes" {
 
 test "a path with signs of a pattern matches only itself" {
     for (path, want) in [("/a/b.parquet", "/a/b.parquet"), ("/a[1]/*b?.parquet", "/a[[]1]/[*]b[?].parquet"), ("[", "[[]")] { assert as_pattern(path) == want }
+}
+
+fn said(text: str) -> str { if cold_failure(duckdb.Error.of(text.clone()), "/data/", "s3://bucket/p/") is .Some(f) { if f.missing { "missing" } else { f.why.clone() } } else { "-" } }
+
+test "what a failure of cold storage says, without the bucket, the host or the file" {
+    let cold = "s3://bucket/p/"
+    let file = "'http://127.0.0.1:53340/bucket/p/db/a-abcd1234.parquet'"
+    let lead = "cold storage, which has files of this table, cannot be read"
+    // DuckDB 1.5.6 wrote these.
+    assert said("HTTP Error: HTTP GET error reading 's3://bucket/p/db/a-abcd1234.parquet' in region 'us-east-1' (HTTP 404 Not Found)") == "missing"
+    assert said("HTTP Error: HTTP GET error reading $file in region 'us-east-1' (HTTP 403 Forbidden)\n\nAuthentication Failure") == "$lead (HTTP 403)"
+    assert said("HTTP Error: Request returned HTTP 500 for HTTP HEAD to $file") == "$lead (HTTP 500)"
+    for text in ["Server returned nothing (no headers, no data)", "Timeout was reached", "Could not connect to server"] { assert said("IO Error: $text error for HTTP HEAD to $file") == lead }
+    // Not its fault: a file on the disk, a damaged file, the statement.
+    for text in ["IO Error: Cannot open file \"/data/db/a.parquet\": No such file or directory", "IO Error: No files found that match the pattern \"/data/db/cpu/.none/**/*.parquet\"", "Invalid Input Error: No magic bytes found at end of file 's3://bucket/p/db/a.parquet'", "Binder Error: s3://bucket/p/", "IO Error: x\ns3://bucket/p/ error for HTTP HEAD to y"] { assert said(text) == "-" }
+    // Without a cold store nothing changes, and with the hot one on S3 too only a text that names the cold one is clear.
+    assert cold_failure(duckdb.Error.of("HTTP Error: x (HTTP 403 Forbidden)"), "/data/", "") is .None && cold_failure(duckdb.Error.of("HTTP Error: x (HTTP 403 Forbidden)"), "s3://hot/", cold) is .None
+    assert cold_failure(duckdb.Error.of("IO Error: Could not connect to server error for HTTP HEAD to $file"), "/data/", "/cold/") is .None
+}
+
+fn far(files: Vec<(str, str)>, more: Vec<str>, changes: u64) -> compaction.OpenView {
+    let not_hot: Vec<str> = [f.0.clone() for f in files]
+    for key in more { not_hot.push(key.clone()) }
+    compaction.OpenView { excluded: [], changes, refuse: .Some("only queries can read them"), elsewhere: .Some(compaction.ElsewhereView { files: [compaction.ElsewhereFile { key: f.0.clone(), object: f.1.clone() } for f in files], not_hot, changes }) }
+}
+
+test "a query reads hot and cold files, each row once" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        let cpu = "default/cpu/2024/01"
+        put(d, db, "hot/$cpu/01/a_daily.parquet", "SELECT 1 AS v")?
+        put(d, db, "hot/$cpu/02/b_daily.parquet", "SELECT 10 AS v")?
+        put(d, db, "hot/$cpu/03/00/c.parquet", "SELECT 100 AS v")?
+        put(d, db, "far/$cpu/01/a_daily-t1.parquet", "SELECT 1 AS v, 5 AS w")?
+        put(d, db, "far/$cpu/02/b_daily-t2.parquet", "SELECT 10 AS v")?
+        // Nothing names these.
+        put(d, db, "far/$cpu/02/b_daily-old.parquet", "SELECT 1000 AS v")?
+        put(d, db, "far/default/cpu2/2024/01/01/a.parquet", "SELECT 5000 AS v")?
+        let one: Vec<(str, str)> = [("$cpu/01/a_daily.parquet", "$cpu/01/a_daily-t1.parquet")]
+        let both: Vec<(str, str)> = [("$cpu/01/a_daily.parquet", "$cpu/01/a_daily-t1.parquet"), ("$cpu/02/b_daily.parquet", "$cpu/02/b_daily-t2.parquet")]
+        let hot = storage.LocalStore { id: .Hot, path: "$d/data/hot" }
+        provide { storage.Storage.Local([hot.clone(), storage.LocalStore { id: .Cold, path: "$d/data/far" }]), Tracking.Off, NoLicense, compaction.Readers.Live(std.time.seconds(300)) } {
+            // In both stores, before and after the hot file counts no more.
+            provide { Jobs([quiet()], []) } { assert sum_of(d, db, "cpu") == answer_with(111) }
+            provide { Jobs([far(both, [], 1)], []) } { assert sum_of(d, db, "cpu") == answer_with(111) && compaction.OpenJobs.generation() == 2 && compaction.OpenJobs.unread() == 0 }
+            // Switched between the two looks, in either direction, or taken out.
+            provide { Jobs([quiet(), far(one, [], 1)], []) } { assert sum_of(d, db, "cpu") == answer_with(111) && compaction.OpenJobs.generation() == 4 }
+            provide { Jobs([far(one, [], 1), compaction.OpenView { excluded: [], changes: 2 }], []) } { assert sum_of(d, db, "cpu") == answer_with(111) && compaction.OpenJobs.generation() == 4 }
+            provide { Jobs([far(one, [], 1), far([], ["$cpu/01/a_daily.parquet"], 2)], []) } { assert sum_of(d, db, "cpu") == answer_with(110) }
+            // The hot copies are deleted while the query has them listed: it goes by the cold ones.
+            provide { Jobs([far(both, [], 1)], ["$d/data/hot/$cpu/01/a_daily.parquet"]) } { assert sum_of(d, db, "cpu") == answer_with(111) }
+            put(d, db, "hot/$cpu/01/a_daily.parquet", "SELECT 1 AS v")?
+            // What a job does counts as well.
+            let job = compaction.OpenView { excluded: ["$cpu/03/00/c.parquet"], ..far(both, [], 1) }
+            provide { Jobs([job], []) } { assert sum_of(d, db, "cpu") == answer_with(11) }
+            // The columns of a cold file count, also when no hot file is left.
+            provide { Jobs([far([("default/gone/2024/01/01/a.parquet", "$cpu/01/a_daily-t1.parquet")], [], 1)], []) } { assert sum_of(d, db, "gone") == answer_with(1) && sum_of(d, db, "(SELECT w AS v FROM gone)") == answer_with(5) }
+            // Without files anywhere it is an empty table.
+            provide { Jobs([far([], ["default/gone/2024/01/01/a.parquet"], 1)], []) } { assert sum_of(d, db, "gone") == "\"columns\":[],\"types\":[],\"data\":[],\"row_count\":0" }
+            // Never an answer that lacks a file. Taken out meanwhile is found out by the next start.
+            let lost = far([("$cpu/01/a_daily.parquet", "$cpu/01/not-there.parquet")], [], 1)
+            provide { Jobs([lost.clone()], []) } { assert sum_of(d, db, "cpu") == "503 \"a file of this table is missing in cold storage\"} wait 1" && compaction.OpenJobs.generation() == 6 }
+            provide { Jobs([lost.clone(), lost, compaction.OpenView { excluded: [], changes: 2 }], []) } { assert sum_of(d, db, "cpu") == answer_with(111) && compaction.OpenJobs.generation() == 4 }
+            // A link in place of the directory hides hot files. The cold ones alone are not the answer.
+            std.sys.Fs.symlink("$d/data/far/$cpu", "$d/data/hot/default/linked")?
+            provide { Jobs([far([("default/linked/2024/01/01/a.parquet", "$cpu/01/a_daily-t1.parquet")], [], 1)], []) } { assert sum_of(d, db, "linked").starts_with("500 \"arrow query failed: the files of this table cannot be listed") }
+        }
+        provide { storage.Storage.Local([hot]), Tracking.Off, NoLicense, compaction.Readers.Live(std.time.seconds(300)) } {
+            provide { Jobs([far(one, [], 1)], []) } { assert sum_of(d, db, "cpu") == "503 \"$NO_COLD_STORE\"} wait 1" }
+            // One that is only on its way out needs no cold store.
+            provide { Jobs([far([], ["$cpu/01/a_daily.parquet"], 1)], []) } { assert sum_of(d, db, "cpu") == answer_with(110) }
+        }
+    }
+}
+
+test "SHOW lists what is only in cold storage" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        provide { arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "${dir.path()}/data" }]), compaction.Readers.None, auth.Access.ByToken } { provide { Jobs([quiet()], []) } {
+            // Also before there is a hot store at all.
+            for _ in 0..2 {
+                assert [row.len() for row in show_databases(.AuthOff, || -> Option<NoListing> { .None })?.rows] == [1, 1]
+                let l = show_tables(.AuthOff, "far", || -> Option<NoListing> { .None })?
+                assert l.rows.len() == 1 && l.rows[0][1] is .Text(name) && name == "away" && l.rows[0][3] is .Count(n) && n == 0
+                assert show_tables(.AuthOff, "fa", || -> Option<NoListing> { .None })?.rows.is_empty()
+                storage.Storage.write(.Hot, "default/cpu/2024/01/01/00/a.parquet", [1u8])?
+            }
+        } }
+    }
 }

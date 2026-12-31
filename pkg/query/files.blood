@@ -21,6 +21,9 @@ pub struct Undecided { pub why: str }
 /// How often a query starts when files that it had listed are gone.
 const MOST_STARTS: u64 = 3
 
+/// Cold storage did not give a file. The text is for the client.
+struct ColdFailed { missing: bool, why: str }
+
 /// Runs a statement that `check_tables` passed, on the files that its tables have now. All of it
 /// counts for the limit. The result is complete, so the files are free again when it returns.
 /// `readings` tell which files it does not need.
@@ -36,6 +39,8 @@ fn run_on_files(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.R
                 // Compaction waits for this query, but not for ever, and neither does retention.
                 if start == MOST_STARTS || !(missing_files(e, storage_root()) is .Vanished) { fail e }
             },
+            // It can have been taken out of cold storage after it was listed.
+            ColdFailed { missing, why } => if !missing || start == MOST_STARTS { fail Undecided { why: why.clone() } },
             Undecided { why } => fail Undecided { why: why.clone() },
         }
         start += 1
@@ -43,7 +48,7 @@ fn run_on_files(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.R
 }
 
 fn run_once(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.Reading>, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Rows
-    needs { duckdb.Native, std.sys.Poll, storage.Storage, compaction.OpenJobs, compaction.Readers } fails { duckdb.Error, Undecided }
+    needs { duckdb.Native, std.sys.Poll, storage.Storage, compaction.OpenJobs, compaction.Readers } fails { duckdb.Error, Undecided, ColdFailed }
 {
     let reading = compaction.Readers.enter([t.prefix.clone() for t in statement.tables])
     defer compaction.Readers.leave(move reading)
@@ -65,11 +70,30 @@ fn run_once(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.Readi
     match move (try duckdb.query_until(conn, statement.sql, limit(), stop)) {
         .Ok(rows) => rows,
         .Err(e) => {
+            if cold_failure(e, storage_root(), cold_root()) is .Some(failed) { fail failed }
             // No rows at all would look like the answer.
             if any && missing_files(e, storage_root()) is .Empty { fail unwritten(statement.tables, e) }
             fail e
         },
     }
+}
+
+/// Whether cold storage is to blame. DuckDB's text names the bucket and the host, so only the status goes on.
+/// The hot store is on a disk when there is a cold one, so a request can only have gone to that.
+fn cold_failure(e: duckdb.Error, hot: str, cold: str) -> Option<ColdFailed> {
+    if cold.is_empty() { return .None }
+    let line = e.message.split("\n")[0].clone()
+    // Without an answer it is an I/O error that names the host and not the bucket.
+    let asked = e.kind is .Http | .Network | .Connection || e.kind == .Io && line.contains(" error for HTTP ")
+    if !(asked && is_remote(cold) && !is_remote(hot)) && !(e.kind is .Http | .Io && line.contains(cold)) { return .None }
+    if !(missing_files(e, cold) is .None) { return .Some(ColdFailed { missing: true, why: "a file of this table is missing in cold storage" }) }
+    let status = ""
+    for lead in ["(HTTP ", "Request returned HTTP "] {
+        let parts = line.split(lead)
+        let last = parts[parts.len() - 1].clone()
+        if parts.len() > 1 && last.len() > 3 && digits(last[0..3].clone(), 3) is .Some(n) { status = " (HTTP $n)" }
+    }
+    .Some(ColdFailed { missing: false, why: "cold storage, which has files of this table, cannot be read$status" })
 }
 
 /// The error for a statement that reads tables with files and one without, whose columns nobody knows.
@@ -85,43 +109,63 @@ fn unwritten(tables: Vec<Table>, e: duckdb.Error) -> duckdb.Error {
     duckdb.Error { kind: .Catalog, message: "Catalog Error: a table of this statement has no data, but others have. Write to it once, or leave it out" }
 }
 
-/// The paths of the files that hold each row of a table once, sorted. Those outside of `times` are left
+/// The paths of the files that hold each row of a table once, sorted, those in cold storage among them. Those outside of `times` are left
 /// out, unless that would leave none: then all are there, because they give the table its columns. No
 /// job began or ended to matter between the two views when they are equal.
 fn fixed_files(conn: duckdb.Conn, prefix: str, times: Times, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> Vec<str>
     needs { duckdb.Native, std.sys.Poll, storage.Storage, compaction.OpenJobs } fails { duckdb.Error, Undecided }
 {
-    let checked = false
+    let again = false
     loop {
         let view = compaction.OpenJobs.view(prefix)
-        if view.refuse is .Some(why) { fail Undecided { why: why.clone() } }
+        let far = view.elsewhere.clone() ?? compaction.ElsewhereView {}
+        if view.refuse is .Some(why) && view.elsewhere is .None { fail Undecided { why: why.clone() } }
+        let cold = cold_root()
+        if !far.files.is_empty() && cold.is_empty() { fail Undecided { why: NO_COLD_STORE } }
         let keys = try { storage.Storage.list_keys(.Hot, prefix)? } catch { storage.Error { text, .. } => fail duckdb.Error.of("IO Error: ${arc_sql.client_error(text)}") }
         let steady = compaction.OpenJobs.view(prefix) == view
         let root = storage_root()
         if steady && is_remote(root) { check_remote_names(keys)? }
-        if steady && !keys.any({ key => key.ends_with(".parquet") }) {
+        // Only a listing without files is checked, also when cold storage has some.
+        let found = keys.any({ key => key.ends_with(".parquet") })
+        if steady && !found {
             if is_remote(root) {
                 // DuckDB can read some names that storage takes for none. A table with only such files is not empty.
                 let others = try { storage.Storage.list_unusable(.Hot, prefix)? } catch { storage.Error { text, .. } => fail duckdb.Error.of("IO Error: ${arc_sql.client_error(text)}") }
                 if others.any({ o => o.path.ends_with(".parquet") }) { fail duckdb.Error { kind: .Unknown, message: "the files of this table cannot be read: their names are not allowed" } }
-                return []
+            } else if finds_files(conn, prefix, limit, stop)? {
+                // One can have come just now. The next listing has it then.
+                if again { fail duckdb.Error { kind: .Unknown, message: "the files of this table cannot be listed: its directory is a link, or their names are not allowed" } }
+                again = true
+                if duckdb.ended(limit(), stop) is .Some(why) { fail why }
+                continue
             }
-            if !finds_files(conn, prefix, limit, stop)? { return [] }
-            // One can have come just now. The next listing has it then.
-            if checked { fail duckdb.Error { kind: .Unknown, message: "the files of this table cannot be listed: its directory is a link, or their names are not allowed" } }
-            checked = true
-        } else if steady {
+        }
+        if steady {
             let left_out: Map<str, bool> = Map.new()
             for key in view.excluded { left_out.insert(key.clone(), true) }
+            for key in far.not_hot { left_out.insert(key.clone(), true) }
             let all: Vec<str> = [key.clone() for key in keys if key.ends_with(".parquet") && !((try left_out.get(key)) is .Ok(_))]
             let needed: Vec<str> = [key.clone() for key in all if may_hold(key, prefix, times)]
-            let paths: Vec<str> = [as_pattern("$root$key") for key in if needed.is_empty() { all } else { needed }]
+            let far_needed = [f.object.clone() for f in far.files if may_hold(f.key, prefix, times)]
+            if needed.is_empty() && far_needed.is_empty() {
+                needed = all
+                far_needed = [f.object.clone() for f in far.files]
+            }
+            if is_remote(cold) { check_remote_names(far_needed)? }
+            let paths: Vec<str> = [as_pattern("$root$key") for key in needed]
+            for object in far_needed { paths.push(as_pattern("$cold$object")) }
             paths.sort()
             return paths
         }
         if duckdb.ended(limit(), stop) is .Some(why) { fail why }
     }
 }
+
+const NO_COLD_STORE: str = "files of this table are in cold storage, and this server has none to read them from: see tiered_storage.cold in the settings"
+
+/// "" when there is none.
+fn cold_root() -> str needs { storage.Storage } { if storage.Storage.configured(.Cold) is .Some(info) { info.root.clone() } else { "" } }
 
 fn is_remote(root: str) -> bool { root.starts_with("s3://") }
 

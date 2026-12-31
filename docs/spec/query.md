@@ -132,7 +132,7 @@ Levels, with thousands separators [R]: >1,000,000 `high`, >100,000 `medium`, >10
   - A database name in another spelling than on disk is a 400, as in a query, where the volume treats both as one name.
   - A measurement whose files cannot be listed is a 500 that names it. Go Arc counts what it can read, and the numbers are then too low.
   - Files whose names start with a dot are not counted, because storage does not list them for anybody.
-  - Not yet: the `tier` column, cold-only and registered databases, the Iceberg warehouse, a 503 when permissions cannot be read, and log lines.
+  - Not yet: the `tier` column, registered databases, the Iceberg warehouse, a 503 when permissions cannot be read, and log lines.
 
 ## 4. SQL validation (query.go:3486-4044)
 
@@ -273,7 +273,7 @@ The pool opens all its connections at the start, so `arc_db_connections_open` is
 - When no file is left, all are read, as in Go: they give the answer its columns.
 - `query.file_time_pruning` of Go is not here: it also leaves out files of the current hour by their names, and then rows with a time ahead of the server's clock can be missing until the hour is over **[diff]**. This difference is open: a query for the last five minutes reads every file of the hour. The way to close it is to leave out a file only by its own first and last time. `query.file_time_pruning`, its margin and `query.empty_range_anchor_scan` have no effect, and the start says so when one of them is set.
 
-Not yet: the transform cache, cold storage, profile, freshness, compression, slow-query log, governance's row cap, and the hooks of section 10.
+Not yet: the transform cache, a cold store in the server, profile, freshness, compression, slow-query log, governance's row cap, and the hooks of section 10.
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
 
@@ -306,7 +306,7 @@ Files of a query (`pkg/query/files.blood`). DuckDB lists a pattern again when it
 
 1. It gets a connection, and the statement passes the check. The text names a list variable, `read_parquet(getvariable('arc_files_0'), …)`, one for each table however often the statement names it.
 2. It enters `compaction.Readers` with all its tables, so that no job deletes a file it reads.
-3. For each table it asks `compaction.OpenJobs` for the view, lists the files, and asks again; when the answers differ it repeats that. A view that refuses is a 503 with its text and `Retry-After: 1`.
+3. For each table it asks `compaction.OpenJobs` for the view, lists the files, and asks again; when the answers differ it repeats that. A view that refuses is a 503 with its text and `Retry-After: 1`. Files in cold storage come with the view: see `tiering.md`, section 1.
 4. The variable gets the anchor, then the listed files without those that the view leaves out, sorted by path. A table without files, or with all of them left out, gets a pattern that matches nothing, so that DuckDB says that there are none, if it comes to read the table at all. When only some tables of a statement are without files, an empty answer would be wrong. Such a table is read as its anchor alone, which has its columns and no rows; without an anchor the query is a 400 that names the table and says to write to it once or to leave it out. That comes after the permission check. A table counts here also when the statement does not use it. When no table has files, the answer is an empty 200, as in Go Arc, also when the statement has rows from elsewhere, such as `SELECT 1 UNION ALL …`. Before a table counts as empty, DuckDB is asked whether it sees files there. If it does and storage still lists none, the query is a 500: the directory is a link, or no name in it is allowed.
 5. It runs, and leaves `Readers` once the result is complete, before anything is sent. A slow client holds up no job.
 
