@@ -16,6 +16,10 @@ struct Plot {
     /// Of each copy, whether compaction had to wait.
     held: str = ""
     links: bool = true
+    /// `index.json` cannot be written a second time.
+    bad_index: bool = false
+    indexes: u64 = 0
+    limited: bool = false
     /// `backup.operation_timeout`.
     limit: std.time.Duration = std.time.seconds(3600)
     /// Where the backups go, below the directory of the test.
@@ -30,7 +34,9 @@ fn is_held() -> bool needs { compaction.FileLocks } {
 
 /// Rows are stored by each flush: a file, and then the schema anchor that knows its columns.
 layer Arriving(move p: std.sync.Shared<std.sync.Mutex<Plot>>): ingest.Buffer needs { ingest.Buffer, storage.Storage } {
-    fn flush_all(_which: ingest.FlushScope, _budget_ns: u64) fails { ingest.FlushError } {
+    fn flush_all(which: ingest.FlushScope, _budget_ns: u64) fails { ingest.FlushError } {
+        // Another database cannot be stored, which must not matter to a limited backup.
+        if p.with_mutex({ mut s => s.limited }) && which is .All { fail ingest.FlushError { message: "another database" } }
         let (n, bad) = p.with_mutex { mut s => { s.flushes += 1; (s.flushes, s.bad_flush == s.flushes) } }
         if bad { fail ingest.FlushError { message: "disk full" } }
         try { data("$DAY/f$n.parquet", 10 + n)?; storage.Storage.write(.Hot, "_schema/s/cpu.parquet", Vec.filled(n, 9u8))? } catch { storage.Error { text, .. } => fail ingest.FlushError { message: text } }
@@ -63,6 +69,7 @@ layer Copying(move p: std.sync.Shared<std.sync.Mutex<Plot>>): storage.Storage ne
             }
             if bad { fail storage.Error { kind: .NoSpace, text: "no space left on device" } }
         }
+        if key.ends_with("/index.json") && p.with_mutex({ mut s => { s.indexes += 1; s.bad_index && s.indexes == 2 } }) { fail storage.Error { kind: .NoSpace, text: "full" } }
         storage.Storage.begin(on, key, opts)?
     }
     ..
@@ -129,11 +136,20 @@ test "a backup has the rows of one moment, and the anchors that know their colum
     }
 }
 
+test "a backup with a manifest is complete, whatever its index says" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let (why, keys, _) = run(tmp.path(), Plot { bad_index: true }, ["t"], Waits {})?
+        assert why == "" && keys.contains("| 1 files 5 bytes") && std.sys.Fs.read_text("${tmp.path()}/b/$ID/index.json")?.contains("started")
+    }
+}
+
 test "a backup of one database" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
         let tmp = std.test.TempDir.with_prefix("arc-backup-")?
         defer tmp.close() ?? ()
-        let (why, keys, _) = run(tmp.path(), Plot {}, ["t"], Waits {})?
+        let (why, keys, _) = run(tmp.path(), Plot { limited: true }, ["t"], Waits {})?
         assert why == "" && keys == "data/t/net/2026/03/01/c.parquet index.json manifest-files.json manifest.json | 1 files 5 bytes 0 anchors 0 parked"
         let dir = "${tmp.path()}/b/$ID"
         let index = std.sys.Fs.read_text("$dir/index.json")?
@@ -150,6 +166,7 @@ test "a backup that fails leaves nothing behind" {
             (Plot { bad_copy: 1, links: false }, "$ID/data/$DAY/f1.parquet cannot be written: no space left on device"),
             (Plot { to: "arc/_b", held: "part" }, "must not be inside each other"),
             (Plot { limit: std.time.seconds(0) }, "it took longer than backup.operation_timeout"),
+            (Plot { limit: std.time.seconds(-1) }, "it took longer than backup.operation_timeout"),
             (Plot { pending: 1_000_000 }, "rows that were accepted earlier are only in the write-ahead log, and it could not store them in time. The log says why"),
         ]
         for (plot, want) in cases {
@@ -179,12 +196,54 @@ test "backups and data must not be inside each other" {
         let dir = tmp.path().clone()
         for d in ["a", "a/in", "a-b"] { std.sys.Fs.make_dir_all("$dir/$d")? }
         std.sys.Fs.symlink("$dir/a", "$dir/link")?
-        let ask = [("a", "a-b", true), ("a-b", "a", true), ("a", "a/in", false), ("a/in", "a", false), ("a", "a", false), ("link", "a/in", false), ("a", "link/in", false), ("link/in", "a-b", true)]
+        let ask: Vec<(str, str, bool)> = [("a", "a-b", true), ("a-b", "a", true), ("a", "a/in", false), ("a/in", "a", false), ("a", "a", false), ("link", "a/in", false), ("a", "link/in", false), ("link/in", "a-b", true)]
+        // A volume that ignores the case of letters.
+        if std.sys.Fs.exists("$dir/A") ?? false { ask.push(("a", "A/in", false)) }
         for (data, to, fine) in ask {
             provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$dir/$data" }, storage.LocalStore { id: STORE, path: "$dir/$to" }]) } {
                 assert (try check_places()).is_ok() == fine
             }
         }
-        assert is_under("/x", "/") && is_under("/x", "/x") && !is_under("/xy", "/x")
+    }
+}
+
+layer Refusing(move bad: std.sync.Shared<std.sync.Mutex<bool>>): ingest.FlushStore needs { ingest.FlushStore } {
+    fn put(key: str, body: [u8]) fails { storage.Error } {
+        if bad.with_mutex({ mut b => b }) { fail storage.Error { kind: .NoSpace, text: "full" } }
+        ingest.FlushStore.put(key, body)?
+    }
+    ..
+}
+
+/// Writes a data file with these columns, and their anchor.
+fn store_file(n: u64, names: Vec<str>) needs { storage.Storage, ingest.Schemas } fails { storage.Error } {
+    let key = "$DAY/$n.parquet"
+    ingest.Schemas.storing("s", "cpu", key)
+    data(key, 1)?
+    ingest.Schemas.written("s", "cpu", key, names.map({ c => ingest.SchemaColumn { name: c.clone(), data_type: .Float64 } }), true)
+    ingest.Schemas.save("s", "cpu")
+}
+
+test "columns that wait for their anchor are written before it is taken" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let bad: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(false)
+        defer std.sync.Shared.release_mutex(move bad)
+        provide { storage.Storage.Local(stores(tmp.path())), ingest.FlushStore.Hot, Refusing(std.sync.Shared.share(bad)), ingest.Schemas.Live(true) } {
+            store_file(1, ["a"])?
+            let anchor: Vec<storage.ObjectInfo> = [info("_schema/s/cpu.parquet", 1)]
+            let before = storage.Storage.read(.Hot, "_schema/s/cpu.parquet")?
+            assert ingest.says_complete(before)
+            settle_anchors(anchor, std.time.seconds(0), u64.MAX)?
+            bad.with_mutex { mut b => b = true }
+            store_file(2, ["a", "b"])?
+            let why = match try settle_anchors(anchor, std.time.millis(200), u64.MAX) { .Ok(_) => "", .Err(e) => e.text.clone() }
+            assert why == "the columns of s/cpu could not be written to _schema/s/cpu.parquet. The log says why"
+            assert storage.Storage.read(.Hot, "_schema/s/cpu.parquet")? == before
+            bad.with_mutex { mut b => b = false }
+            settle_anchors(anchor, std.time.seconds(5), u64.MAX)?
+            assert storage.Storage.read(.Hot, "_schema/s/cpu.parquet")? != before && ingest.Schemas.anchor("s", "cpu") is .Some(k) && k.complete && k.fields.len() >= 2
+        }
     }
 }

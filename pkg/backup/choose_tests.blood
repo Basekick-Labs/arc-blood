@@ -18,10 +18,10 @@ fn retire(old: str, new: str) needs { storage.Storage } fails { storage.Error } 
 }
 
 /// The names a backup would take now, or why there is none.
-fn chosen(databases: Vec<str>) -> str needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, std.Log } {
+fn chosen(databases: Vec<str>) -> str needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, std.Log, std.sys.Fs } {
     let hold = compaction.FileLocks.hold("", std.time.seconds(0)) catch { compaction.Busy { .. } => return "busy", std.tasks.Cancelled {} => return "cancelled" }
     defer compaction.FileLocks.release(move hold)
-    match try choose_files(hold, databases) { .Ok(c) => std.text.join(c.files.map({ f => f.path.clone() }), " "), .Err(e) => "no: ${e.text}" }
+    match try choose_files(hold, databases, { || .None }) { .Ok(c) => std.text.join(c.files.map({ f => f.path.clone() }), " "), .Err(e) => "no: ${e.text}" }
 }
 
 fn begin_reading() needs { compaction.OpenJobs, compaction.FileLocks } fails { compaction.Busy, std.tasks.Cancelled } {
@@ -42,7 +42,8 @@ test "a backup takes the files that a query reads" {
             begin_reading()?
             let all = "$DAY/a.parquet $DAY/b.parquet t/net/2026/03/01/c.parquet"
             assert chosen([]) == all
-            assert chosen(["t"]) == "t/net/2026/03/01/c.parquet" && chosen(["T"]) == "" && chosen(["_schema"]) == ""
+            assert chosen(["t"]) == "t/net/2026/03/01/c.parquet"
+            assert chosen(["T"]) == "no: the database T does not exist" && chosen(["_schema"]) == "no: the database _schema does not exist" && chosen(["t/net"]).starts_with("no: ")
 
             // A job that has written nothing yet, one that is open with its output, and one whose output has the wrong size.
             let out = "$DAY/ab_daily.parquet"
@@ -96,7 +97,7 @@ test "manifests that say nothing stop a backup, and those set aside do not" {
             storage.Storage.write(.Hot, "_compaction_state/daily/s/j.json.quarantined", std.bytes.of_str("{"))?
             let hold = compaction.FileLocks.hold("", std.time.seconds(0))?
             defer compaction.FileLocks.release(move hold)
-            let c = choose_files(hold, [])?
+            let c = choose_files(hold, [], { || .None })?
             assert c.files.len() == 1 && c.parked == ["_compaction_state/daily/s/j.json.quarantined"]
         }
     }
@@ -133,7 +134,7 @@ test "files that no key can address are named" {
             std.sys.Fs.write("$dir/arc/$DAY/back\\slash.txt", [1u8])?
             let hold = compaction.FileLocks.hold("", std.time.seconds(0))?
             defer compaction.FileLocks.release(move hold)
-            let c = choose_files(hold, [])?
+            let c = choose_files(hold, [], { || .None })?
             assert c.files.len() == 1 && c.unaddressable == ["$DAY/back\\slash.parquet"]
         }
     }
@@ -142,4 +143,60 @@ test "files that no key can address are named" {
 test "a key must have room for the name of the backup" {
     assert "$ID/data/".len() == DATA_PREFIX_LEN
     assert fits(std.text.repeat("a", storage.MAX_KEY_LEN - DATA_PREFIX_LEN)) && !fits(std.text.repeat("a", storage.MAX_KEY_LEN - DATA_PREFIX_LEN + 1))
+}
+
+test "links are followed where the server follows them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let dir = tmp.path().clone()
+        provide { storage.Storage.Local(stores(dir)), compaction.OpenJobs.Live, compaction.FileLocks.Live("") } {
+            begin_reading()?
+            data("$DAY/a.parquet", 1)?
+            std.sys.Fs.make_dir_all("$dir/far/m/2026")?
+            std.sys.Fs.write("$dir/far/m/2026/x.parquet", [1u8, 2, 3, 4])?
+            std.sys.Fs.symlink("$dir/far", "$dir/arc/big")?
+            std.sys.Fs.symlink("$dir/far/m/2026/x.parquet", "$dir/arc/$DAY/l.parquet")?
+            assert chosen([]) == "big/m/2026/x.parquet $DAY/a.parquet $DAY/l.parquet" && chosen(["big"]) == "big/m/2026/x.parquet"
+            let hold = compaction.FileLocks.hold("", std.time.seconds(0))?
+            let found = try choose_files(hold, ["s"], { || .None })
+            compaction.FileLocks.release(move hold)
+            let .Ok(c) = found else { assert false; return }
+            assert c.files.map({ f => f.size }) == [1u64, 4] && c.links.len() == 1
+            assert link_files(ID, c.files, c.links, 0, { || .None })?
+            assert std.sys.Fs.stat("$dir/arc/${link_key(ID, 1)}")?.kind == .File && copy_file("l", link_key(ID, 1), "$ID/data/l", .Some(4), { || .None })?.1 == 4
+            // Queries of such a table are refused, so its rows are not silently left out here either.
+            std.sys.Fs.symlink("$dir/far/m", "$dir/arc/s/linked")?
+            assert chosen([]) == "no: s/linked is a link to a directory; only the directory of a whole database can be one"
+            std.sys.Fs.remove("$dir/arc/s/linked")?
+            std.sys.Fs.symlink("$dir/far/m", "$dir/far/n")?
+            assert chosen(["big"]).starts_with("no: big/n is a link to a directory")
+            std.sys.Fs.remove("$dir/far/n")?
+            std.sys.Fs.symlink("$dir/nowhere", "$dir/arc/$DAY/m.parquet")?
+            assert chosen(["s"]).contains("m.parquet is a link and its target cannot be read") && chosen(["big"]) == "big/m/2026/x.parquet"
+        }
+    }
+}
+
+test "what a limited backup says about manifests and names" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let dir = tmp.path().clone()
+        provide { storage.Storage.Local(stores(dir)), compaction.OpenJobs.Live, compaction.FileLocks.Live("") } {
+            begin_reading()?
+            data("$DAY/a.parquet", 1)?
+            data("daily/m/2026/03/01/d.parquet", 1)?
+            storage.Storage.write(.Hot, "_compaction_state/daily/s/j.json.quarantined", std.bytes.of_str("{"))?
+            let hold = compaction.FileLocks.hold("", std.time.seconds(0))?
+            defer compaction.FileLocks.release(move hold)
+            assert choose_files(hold, ["daily"], { || .None })?.parked.is_empty() && choose_files(hold, ["s"], { || .None })?.parked.len() == 1
+            let why = match try choose_files(hold, [], { || .Some("enough") }) { .Ok(_) => "", .Err(e) => e.text.clone() }
+            assert why == "enough"
+            std.sys.Fs.make_dir_all("$dir/arc/odd/m")?
+            std.sys.Fs.write("$dir/arc/odd/m/back\\slash.parquet", [1u8])?
+            let odd = match try choose_files(hold, ["odd"], { || .None }) { .Ok(_) => "", .Err(e) => e.text.clone() }
+            assert odd.starts_with("no data file has a name that storage can use")
+        }
+    }
 }

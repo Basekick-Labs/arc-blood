@@ -17,6 +17,8 @@ struct Waits {
     hold: std.time.Duration = std.time.seconds(30)
     /// For the second flush, while others wait for the hold.
     flush: std.time.Duration = std.time.seconds(30)
+    /// For schema anchors that could not be written before.
+    anchors: std.time.Duration = std.time.seconds(10)
 }
 
 /// A new id. Go Arc makes the same.
@@ -30,10 +32,10 @@ fn new_id() -> str needs { std.sys.Clock, std.sys.Random } fails { CannotBackUp 
 /// stops there is no time to clean up, and what is there looks like after a kill: an incomplete run and
 /// links, which the next start removes.
 fn make_backup(w: Wanted, s: Settings, waits: Waits, version: str)
-    needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, ingest.Buffer, wal.Wal, Operations, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, ingest.Buffer, ingest.Schemas, wal.Wal, Operations, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
     fails { CannotBackUp }
 {
-    let end = std.sys.Clock.now().saturating_add(s.operation_timeout.ns.to_u64())
+    let end = std.sys.Clock.now().saturating_add(std.num.max(s.operation_timeout.ns, 0).to_u64())
     match try make(w, s, waits, version, end) {
         .Ok(_) => {}
         .Err(e) => {
@@ -56,13 +58,25 @@ fn check_places() needs { storage.Storage, std.sys.Fs } fails { CannotBackUp } {
     if to.kind != .Local { return }
     let data = std.path.resolve(hot.root) catch { e => fail CannotBackUp { text: "${hot.root}: ${e.kind.message()}" } }
     let backups = std.path.resolve(to.root) catch { e => fail CannotBackUp { text: "${to.root}: ${e.kind.message()}" } }
-    if is_under(data, backups) || is_under(backups, data) {
+    if is_inside(data, backups) || is_inside(backups, data) {
         fail CannotBackUp { text: "backup.local_path ($backups) and storage.local_path ($data) must not be inside each other" }
     }
 }
 
-/// Whether `path` is `dir` or below it.
-fn is_under(path: str, dir: str) -> bool { path == dir || path.starts_with(if dir.ends_with("/") { dir } else { "$dir/" }) }
+/// Whether `path` is `dir` or below it. The directories are compared and not their names, because a file
+/// system can ignore the case of letters.
+priv fn is_inside(path: str, dir: str) -> bool needs { std.sys.Fs } {
+    let top: Option<std.sys.Stat> = try std.sys.Fs.stat(dir)
+    let .Some(top) = top else { return false }
+    let at = path.clone()
+    loop {
+        let here: Option<std.sys.Stat> = try std.sys.Fs.stat(at)
+        if here is .Some(h) && h.dev == top.dev && h.inode == top.inode && h.inode_hi == top.inode_hi { return true }
+        let .Ok(up) = try std.path.parent(at) else { return false }
+        if up == at || up.is_empty() { return false }
+        at = up
+    }
+}
 
 /// Why a backup must not go on.
 priv fn halt(end: u64) -> Option<str> needs { std.sys.Clock } {
@@ -72,7 +86,7 @@ priv fn halt(end: u64) -> Option<str> needs { std.sys.Clock } {
 }
 
 priv fn make(w: Wanted, s: Settings, waits: Waits, version: str, end: u64)
-    needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, ingest.Buffer, wal.Wal, Operations, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, ingest.Buffer, ingest.Schemas, wal.Wal, Operations, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
     fails { CannotBackUp }
 {
     check_places()?
@@ -83,12 +97,12 @@ priv fn make(w: Wanted, s: Settings, waits: Waits, version: str, end: u64)
     let taken: Option<Taken> = .None
     let copied: Vec<Copied> = []
     {
-        let hold = compaction.FileLocks.hold("", waits.hold) catch {
+        let hold = compaction.FileLocks.hold("", at_most(waits.hold, end)) catch {
             compaction.Busy { reason, .. } => fail CannotBackUp { text: "compaction, a delete or retention did not end in time: $reason" }
             std.tasks.Cancelled {} => fail CannotBackUp { text: "the server stops" }
         }
         defer compaction.FileLocks.release(move hold)
-        let t = take(hold, w, waits)?
+        let t = take(hold, w, waits, end)?
         // Without links only the hold keeps the files.
         if !t.linked { copied = copy_all(w.id, t, end)? }
         taken = .Some(t)
@@ -125,6 +139,20 @@ priv fn make(w: Wanted, s: Settings, waits: Waits, version: str, end: u64)
     } };
 }
 
+/// `wait`, or what is left until `end`.
+priv fn at_most(wait: std.time.Duration, end: u64) -> std.time.Duration needs { std.sys.Clock } {
+    std.time.Duration { ns: std.num.min(wait.ns.to_u64(), end.saturating_sub(std.sys.Clock.now())).to_i64() }
+}
+
+/// Stores the rows in memory. Rows of other databases do not matter to a limited backup.
+priv fn flush(databases: Vec<str>, wait: std.time.Duration, end: u64) needs { ingest.Buffer, std.sys.Clock } fails { CannotBackUp } {
+    let scopes: Vec<ingest.FlushScope> = if databases.is_empty() { [.All] } else { databases.map { d => ingest.FlushScope.Database(d.clone()) } }
+    let until = std.sys.Clock.now().saturating_add(at_most(wait, end).ns.to_u64())
+    for f in scopes {
+        ingest.Buffer.flush_all(f, until.saturating_sub(std.sys.Clock.now())) catch { e => fail CannotBackUp { text: "the rows in memory cannot be stored: ${e.message}" } };
+    }
+}
+
 /// How many names go into the manifest, as in Go Arc.
 priv const SAMPLE: u64 = 32
 
@@ -134,33 +162,40 @@ priv fn store_rows(databases: Vec<str>, wait: std.time.Duration, end: u64) needs
     let until = std.num.min(end, std.sys.Clock.now().saturating_add(wait.ns.to_u64()))
     let position = wal.Wal.position()
     let names: Vec<str> = if databases.is_empty() { [""] } else { databases.clone() }
+    let pause: i64 = 1000
     loop {
-        ingest.Buffer.flush_all(.All, until.saturating_sub(std.sys.Clock.now())) catch { e => fail CannotBackUp { text: "the rows in memory cannot be stored: ${e.message}" } };
+        flush(databases, wait, until)?
         let left: u64 = 0
         for n in names { left += wal.Wal.pending_before(n, position) }
         if left == 0 { return }
         if halt(end) is .Some(why) { fail CannotBackUp { text: why } }
         if std.sys.Clock.now() >= until { fail CannotBackUp { text: "rows that were accepted earlier are only in the write-ahead log, and it could not store them in time. The log says why" } }
-        std.tasks.sleep(std.time.millis(200)) catch { _ => fail CannotBackUp { text: "the server stops" } };
+        // The next flush is for rows that were in the log and not yet in memory. Flushes make small files, so
+        // they become rare.
+        wal.Wal.replay_soon()
+        std.tasks.sleep(at_most(std.time.millis(pause), until)) catch { _ => fail CannotBackUp { text: "the server stops" } };
+        pause = std.num.min(pause * 2, 15_000)
     }
 }
 
 /// The files of a backup, held by links or, if there are none, by the hold.
 priv struct Taken { sources: Vec<Source>, linked: bool, parked: u64, unaddressable: Vec<str>, bytes: u64 }
 
-priv fn take(hold: compaction.Hold, w: Wanted, waits: Waits) -> Taken
-    needs { storage.Storage, compaction.OpenJobs, ingest.Buffer, std.Log, std.sys.Fs } fails { CannotBackUp }
+priv fn take(hold: compaction.Hold, w: Wanted, waits: Waits, end: u64) -> Taken
+    needs { storage.Storage, compaction.OpenJobs, ingest.Buffer, ingest.Schemas, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { CannotBackUp }
 {
-    let chosen = choose_files(hold, w.databases)?
+    let chosen = choose_files(hold, w.databases, { || halt(end) })?
     if !chosen.unaddressable.is_empty() {
         std.Log.warn("Data files with names that storage cannot use are not in the backup", [.Str("backup_id", w.id), .Uint("files", chosen.unaddressable.len()), .Str("first", chosen.unaddressable[0])])
     }
-    let linked = link_files(w.id, chosen.files, 0)?
+    let linked = link_files(w.id, chosen.files, chosen.links, 0, { || halt(end) })?
     // A file is stored before its anchor, so an anchor from before this flush can lack a column.
-    ingest.Buffer.flush_all(.All, waits.flush.ns.to_u64()) catch { e => fail CannotBackUp { text: "the rows in memory cannot be stored: ${e.message}" } };
+    flush(w.databases, waits.flush, end)?
     let more = anchors_of(w.databases)?
+    settle_anchors(more, waits.anchors, end)?
     for key in chosen.parked { more.push(storage.ObjectInfo { path: key.clone(), size: 0, modified: std.time.Timestamp { ns: 0 } }) }
-    if linked { linked = link_files(w.id, more, chosen.files.len())? }
+    for f in more { if !fits(f.path) { fail CannotBackUp { text: "the name of ${f.path} is too long for a backup" } } }
+    if linked { linked = link_files(w.id, more, Set.new(), chosen.files.len(), { || halt(end) })? }
     let out = Taken { sources: [], linked, parked: chosen.parked.len(), unaddressable: chosen.unaddressable.clone(), bytes: 0 }
     for f in chosen.files { out.bytes += f.size }
     let count = chosen.files.len()
@@ -175,6 +210,31 @@ priv fn take(hold: compaction.Hold, w: Wanted, waits: Waits) -> Taken
     out
 }
 
+/// A flush does not fail when it cannot write the anchor: the server remembers the columns that wait. A
+/// restored server would not, and would trust an anchor that says it has them all. So such columns are
+/// written now.
+fn settle_anchors(anchors: Vec<storage.ObjectInfo>, wait: std.time.Duration, end: u64)
+    needs { storage.Storage, ingest.Schemas, std.sys.Clock, std.tasks.Tasks } fails { CannotBackUp }
+{
+    let until = std.sys.Clock.now().saturating_add(at_most(wait, end).ns.to_u64())
+    for a in anchors {
+        // `_schema/<database>/<measurement>.parquet`, where the database of a spoke has a slash.
+        let name = a.path[ANCHOR_DIR.len() + 1..a.path.len()].clone()
+        if !name.ends_with(".parquet") { continue }
+        let .Ok(cut) = try name.rfind("/") else { continue }
+        let (database, table) = (name[0..cut].clone(), name[cut + 1..name.len() - 8].clone())
+        let body = storage.Storage.read(.Hot, a.path) catch { e => fail CannotBackUp { text: "${a.path} cannot be read: ${e.text}" } }
+        if !ingest.says_complete(body) { continue }
+        while ingest.Schemas.anchor(database, table) is .Some(known) && !known.complete {
+            if halt(end) is .Some(why) { fail CannotBackUp { text: why } }
+            if std.sys.Clock.now() >= until { fail CannotBackUp { text: "the columns of $database/$table could not be written to ${a.path}. The log says why" } }
+            ingest.Schemas.save(database, table)
+            if ingest.Schemas.anchor(database, table) is .Some(k) && k.complete { break }
+            std.tasks.sleep(std.time.millis(100)) catch { _ => fail CannotBackUp { text: "the server stops" } };
+        }
+    }
+}
+
 priv fn copy_all(id: str, t: Taken, end: u64) -> Vec<Copied> needs { storage.Storage, Operations, std.sys.Clock, std.tasks.Tasks } fails { CannotBackUp } {
     let out: Vec<Copied> = []
     let p = Operations.progress() ?? Progress { operation: "backup", backup_id: id.clone(), started_at: "" }
@@ -182,7 +242,7 @@ priv fn copy_all(id: str, t: Taken, end: u64) -> Vec<Copied> needs { storage.Sto
     p.total_bytes = t.bytes.to_i64()
     Operations.show(p)
     for s in t.sources {
-        let (sha256, size) = copy_file(s.from, "$id/data/${s.path}", s.size, { || halt(end) })?
+        let (sha256, size) = copy_file(s.path, s.from, "$id/data/${s.path}", s.size, { || halt(end) })?
         out.push(Copied { path: s.path.clone(), size, sha256, at: std.sys.Clock.wall() })
         p.processed_files += 1
         p.processed_bytes += size.to_i64()
