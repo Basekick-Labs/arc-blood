@@ -11,7 +11,7 @@ where the last one that counts has ended, leaves no window out. A compaction may
 
 At the end, files are put where runs keep their unpublished output: nothing may show or change them.
 """
-import http.client, json, os, random, shutil, socket, subprocess, sys, tempfile, threading, time
+import http.client, json, os, random, re, shutil, socket, subprocess, sys, tempfile, threading, time
 
 BIN, KILLS, SEED = os.path.realpath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 rnd = random.Random(SEED)
@@ -75,8 +75,10 @@ def start(queries=True):
 def kill():
     live.kill(); live.wait()
 
+def open_uploads(): return [k for k in re.findall(rb'<Key>([^<]*)', bucket.call('GET', '', query=[('uploads', '')])) if b'_continuous_queries/' in k]
+
 def left():
-    if ON_S3: return sum(k.startswith('_continuous_queries/') for k in bucket.list()) + bucket.call('GET', '', query=[('uploads', '')]).count(b'<Upload>')
+    if ON_S3: return sum(k.startswith('_continuous_queries/') for k in bucket.list()) + len(open_uploads())
     return sum(len(f) for _, _, f in os.walk(data + '/_continuous_queries'))
 
 def run(n):
@@ -128,7 +130,7 @@ try:
             stats['killed_in_a_run'] += answer[0][0] == 0
             stats['left_at_the_kill'] += left() > 0
             got = start(queries=kills % 2 == 0)
-            assert left() == 0, 'the start has left unpublished output'
+            assert left() == 0, ('the start has left unpublished output', open_uploads() if ON_S3 else '')
             if kills % 2: kill(); assert start() == got, 'an answer changed with a restart'
             assert got in (list(range(n)), list(range(n + 1))), (n, got)
             assert not (answer[0][0] == 200 and n not in got), 'a run that was answered is gone'
@@ -169,6 +171,7 @@ try:
     status, body = ask('DELETE', '/api/v1/databases/db?confirm=true'); assert status == 200, (status, body)
     assert not os.path.exists(data + '/_continuous_queries/db')
     print('ok', stats)
+except SystemExit: shutil.rmtree(root)
 except BaseException:
     print(open(root + '/log').read()[-4000:]); print('kept:', root, stats)
     raise
