@@ -1,0 +1,122 @@
+namespace query
+
+fn seen(v: arc_metrics.Value) -> i64 needs { arc_metrics.Metrics } { arc_metrics.Metrics.get(v) }
+
+/// Requests, successes, errors, timeouts, rows, runs that worked, runs that failed, clients gone.
+fn all_seen() -> Vec<i64> needs { arc_metrics.Metrics } {
+    [
+        seen(arc_metrics.QUERY_REQUESTS_TOTAL), seen(arc_metrics.QUERY_SUCCESS_TOTAL), seen(arc_metrics.QUERY_ERRORS_TOTAL), seen(arc_metrics.QUERY_TIMEOUTS_TOTAL),
+        seen(arc_metrics.QUERY_ROWS_TOTAL), seen(arc_metrics.QUERY_ENGINE_EXECUTIONS_SUCCESS), seen(arc_metrics.QUERY_ENGINE_EXECUTIONS_ERROR), seen(arc_metrics.QUERY_CLIENT_DISCONNECTS_ARROW_JSON),
+    ]
+}
+
+test "each request is counted once, by how it ended" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        put(d, db, "default/cpu/2024/01/01/00/a.parquet", "SELECT 1 AS v")?
+        for (sql, limit, want) in [
+            ("SELECT * FROM range(3000)", 300u64, [1i64, 1, 0, 0, 3000, 1, 0, 0]), ("SELECT * FROM cpu", 300, [1, 1, 0, 0, 1, 1, 0, 0]), ("SELECT * FROM absent", 300, [1, 1, 0, 0, 0, 1, 0, 0]),
+            ("SHOW TABLES", 300, [1, 0, 0, 0, 0, 0, 0, 0]), ("DROP TABLE x", 300, [1, 0, 1, 0, 0, 0, 0, 0]), ("SELECT nope", 300, [1, 0, 1, 0, 0, 0, 1, 0]), ("SELECT 1 +", 300, [1, 0, 1, 0, 0, 0, 1, 0]), ("SELECT * FROM duckdb_databases()", 300, [1, 0, 1, 0, 0, 0, 0, 0]),
+            ("SELECT count(*) FROM range(1000000000000)", 1, [1, 0, 1, 1, 0, 0, 1, 0]),
+        ] {
+            for route in [QUERY, QUERY_MSGPACK] {
+                provide { arc_metrics.Metrics.Live, compaction.OpenJobs.None, compaction.Readers.None, auth.Access.ByToken, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$d/data" }]) } {
+                    let _ = ask_show(Engine { db, timeout: std.time.seconds(limit.to_i64()), max_sql_length: 10000 }, route, "", sql)
+                    let got = all_seen()
+                    if got != want.to_vec() { assert "$sql $route $got" == "" }
+                    assert seen(arc_metrics.QUERY_LATENCY_COUNT) == want[1]
+                }
+            }
+        }
+    }
+}
+
+test "an answer that breaks off counts as failed" {
+    provide { std.sys.Host, duckdb.Native } {
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let conn = duckdb.acquire(db, .None)?
+        defer duckdb.release(move conn)
+        for (breaks, stops, chunks, why, want) in [
+            (0u64, 0u64, 1000u64, "", Outcome.Answered { rows: 9000 }), (1, 0, 1000, "", .Broken { late: false, gone: true }), (0, 2, 1000, "context deadline exceeded", .Broken { late: true, gone: false }),
+            (0, 2, 1000, "context canceled", .Broken { late: false, gone: true }), (0, 0, 1, "", .Broken { late: false, gone: false }),
+        ] {
+            let outcome = REFUSED
+            let (_, writes, _) = sent_with(conn, "SELECT range AS a FROM range(9000)", breaks, stops, chunks, why, mut outcome)?
+            assert outcome == want
+            // Only the end does not arrive.
+            if breaks == 0 && stops == 0 && chunks == 1000 {
+                let _ = sent_with(conn, "SELECT range AS a FROM range(9000)", writes, 0, 1000, "", mut outcome)?
+                assert outcome == .Broken { late: false, gone: true }
+            }
+        }
+    }
+}
+
+fn pool_seen() -> Vec<i64> needs { arc_metrics.Metrics } {
+    [seen(arc_metrics.DB_CONNECTIONS_MAX), seen(arc_metrics.DB_CONNECTIONS_OPEN), seen(arc_metrics.DB_CONNECTIONS_IN_USE), seen(arc_metrics.DB_CONNECTIONS_IDLE), seen(arc_metrics.DB_WAIT_COUNT)]
+}
+
+test "a client that goes and the freshness header have their own counters" {
+    provide { std.sys.Host, duckdb.Native } {
+        for (wire, outcome, v) in [
+            (Wire.Json, Outcome.Broken { late: false, gone: true }, arc_metrics.QUERY_CLIENT_DISCONNECTS_ARROW_JSON), (.MsgPack, .Broken { late: false, gone: true }, arc_metrics.QUERY_CLIENT_DISCONNECTS_SQL_JSON),
+            (.Json, .Failed { late: false, gone: true }, arc_metrics.QUERY_CLIENT_DISCONNECTS_SQL_JSON), (.MsgPack, .Refused { late: false, gone: true }, arc_metrics.QUERY_CLIENT_DISCONNECTS_SQL_JSON),
+            (.Json, .Refused { late: true, gone: false }, arc_metrics.QUERY_TIMEOUTS_TOTAL),
+        ] {
+            provide { arc_metrics.Metrics.Live } {
+                count(outcome, Started { wall_ns: 0, ns: duckdb.Native.now_ns(), wire })
+                assert seen(v) == 1 && seen(arc_metrics.QUERY_ERRORS_TOTAL) == 1 && seen(arc_metrics.QUERY_REQUESTS_TOTAL) == 1
+                assert seen(arc_metrics.QUERY_CLIENT_DISCONNECTS_ARROW_JSON) + seen(arc_metrics.QUERY_CLIENT_DISCONNECTS_SQL_JSON) + seen(arc_metrics.QUERY_TIMEOUTS_TOTAL) == 1
+            }
+        }
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        for (value, v) in [("flush", arc_metrics.QUERY_FRESH_FLUSH_DISABLED), ("other", arc_metrics.QUERY_FRESH_FLUSH_INVALID_VALUE)] {
+            let .Some(req) = server.Request.parse("POST /api/v1/query HTTP/1.1\r\nHost: a\r\nX-Arc-Freshness: $value\r\n\r\n", "") else { fail std.NotFound {} }
+            defer req.release()
+            req.route_id = QUERY
+            let db = duckdb.open()?
+            defer duckdb.close(db)
+            provide { arc_metrics.Metrics.Live, compaction.OpenJobs.None, compaction.Readers.None, auth.Access.ByToken, storage.Storage.Local([storage.LocalStore { id: .Hot, path: dir.path().clone() }]), Anchors.Stored(true) } {
+                let _ = handle(engine_of(db), mut req)
+                assert seen(v) == 1 && seen(arc_metrics.QUERY_REQUESTS_TOTAL) == 0 && seen(arc_metrics.QUERY_ERRORS_TOTAL) == 0
+            }
+        }
+    }
+}
+
+test "the state of the pool is in the metrics" {
+    provide { std.sys.Host, duckdb.Native, arc_metrics.Metrics.Live } {
+        let db = duckdb.open_with(duckdb.Options { connections: 2 })?
+        publish_pool(db)
+        assert pool_seen() == [2, 2, 0, 2, 0]
+        {
+            let a = duckdb.acquire(db, .None)?
+            defer duckdb.release(move a)
+            let b = duckdb.acquire(db, .None)?
+            defer duckdb.release(move b)
+            // Outside the pool.
+            let c = duckdb.connect(db)?
+            defer duckdb.release(move c)
+            match move (try duckdb.acquire(db, .For(std.time.millis(30)))) {
+                .Ok(more) => {
+                    duckdb.release(move more)
+                    assert false
+                },
+                .Err(e) => { assert e.kind is .Timeout },
+            }
+            publish_pool(db)
+            assert pool_seen() == [2, 2, 2, 0, 1] && seen(arc_metrics.DB_WAIT_MICROS) >= 20_000
+        }
+        publish_pool(db)
+        assert pool_seen() == [2, 2, 0, 2, 1]
+        duckdb.close(db)
+        publish_pool(db)
+        assert pool_seen() == [0, 0, 0, 0, 0]
+    }
+}

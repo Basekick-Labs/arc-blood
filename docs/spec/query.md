@@ -245,7 +245,11 @@ Disconnect (query.go:1243, query_disconnect.go:18) [R]: every 250 ms, a non-bloc
 `query.routes` and `query.handle(engine, mut req)` answer `POST /api/v1/query` and `POST /api/v1/query/msgpack`, with the same checks. `query.open_database(settings)` applies every setting and then the lockdown.
 `arc_sql.plan` finds the stored tables of a statement (section 5, steps 2 to 7), and `pkg/storage` gives the pattern of each.
 `app/units.blood` mounts the route and reads the `database.*` keys, `query.timeout` and `query.max_sql_length`.
-Not yet: partition pruning, the transform cache, cold storage, profile, freshness, compression, metrics, slow-query log, governance's row cap, and the hooks of section 10.
+Metrics (`pkg/query/outcome.blood`): each request counts once, when its answer is handed to the connection; what the system still holds then can get lost unseen. A refusal before DuckDB runs is an error only, and one because of the freshness header counts only under its reason. A run also counts as an execution, with its time; a statement that DuckDB cannot parse is a failed run. An answer that breaks off is a failed one. SHOW counts as a request, and as an error when it is refused. A request that finds no room is a request and an error.
+Differences from Go Arc: a SHOW whose storage fails is an error. A time limit that ends an answer does not count as a client that has gone. A client that goes counts once, under `arrow_json` while a JSON answer is sent and else under `sql_json`.
+The pool opens all its connections at the start, so `arc_db_connections_open` is always the maximum and the idle ones are more than in Go Arc, which opens them when they are needed. Connections outside the pool are not in it. A wait counts when it is over. The numbers are read at one moment, up to 250 ms before, and written one after the other, so a scrape in between can see two moments, as in Go Arc.
+
+Not yet: partition pruning, the transform cache, cold storage, profile, freshness, compression, slow-query log, governance's row cap, and the hooks of section 10.
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
 
