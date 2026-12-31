@@ -269,6 +269,8 @@ Metrics: `arc_storage_writes_total`, `arc_storage_write_bytes_total`, `arc_stora
 
 `internal/config/config.go:2901-2929`; validation at 2192-2240. Environment form: `ARC_STORAGE_<KEY>`. The core unit parses these; this unit takes a struct.
 
+Two settings are stricter here, for `storage.*` and `tiered_storage.cold.*`: `s3_ca_cert_file` together with plain HTTP is an error, since nothing would check a certificate, where Go Arc loads the file and sends everything in the clear **[diff]**. And what only DuckDB refuses, such as a control character in a key, is an error that names the section, before anything is opened.
+
 | Key | Default | Key | Default |
 |---|---|---|---|
 | `storage.backend` | `local` | `storage.azure_connection_string` | empty |

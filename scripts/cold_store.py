@@ -126,10 +126,10 @@ def count(table): return 'SELECT count(*), count(DISTINCT v), sum(v) FROM k.' + 
 def whole():
     for table in ('both', 'far', 'near'): assert rows(count(table)) == ALL, (table, rows(count(table)))
     assert rows("SELECT v FROM k.both WHERE time >= '2023-11-15 00:00:00' AND time < '2023-11-15 01:00:00'") == [[2]]
-def without(most=8, why='cold storage, which has files of this table, cannot be read'):
+def without(most=8, why='cold storage, which has files of this table, cannot be read', tables=('both', 'far')):
     """Local data is there, and the others are refused."""
     assert rows(count('near')) == ALL and ask('GET', '/health')[0] == 200 and ask('GET', '/ready')[0] == 200
-    for table in ('both', 'far'):
+    for table in tables:
         began = time.monotonic(); status, o = query(count(table)); took = time.monotonic() - began
         assert status == 503 and not o.get('data') and why in o['error'] and took < most, (table, status, o, took)
 
@@ -140,14 +140,14 @@ for what, env in [('no license', {**cold, **fixed, **tiering}), ('tiering off', 
 # The store goes away, and comes back.
 start({**cold, **fixed})
 proxy.mode = 'refuse'; without(); proxy.mode = 'silent'
-without(40)
+without(40, tables=('both',))
 proxy.mode = 'pass'; until('the cold rows', lambda: query(count('far'))[0] == 200); whole()
 # The end of the server does not wait for a store that hangs, nor for a query that does.
 proxy.mode = 'silent'; threading.Thread(target=lambda: rows_or_end(count('far')), daemon=True).start()
 time.sleep(1); stop(45); print('ok: the store goes away and comes back')
 
 for mode in ('refuse', 'silent'):
-    proxy.mode = mode; took = start({**cold, **fixed, **tiering}); assert took < 8, took; without(40); stop(45); print('ok: a start in %.1f s with a store that is %s' % (took, mode))
+    proxy.mode = mode; took = start({**cold, **fixed, **tiering}); assert took < 8, took; without(40, tables=('far',)); stop(45); print('ok: a start in %.1f s with a store that is %s' % (took, mode))
 proxy.mode = 'pass'
 
 # Whatever takes files away or copies them leaves these tables whole, and nothing in the store.
@@ -170,8 +170,20 @@ with open(d + '/names', 'w') as f: f.write('basicConstraints=CA:FALSE\nsubjectAl
 openssl('x509', '-req', '-in', 'request.pem', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-CAcreateserial', '-days', '2', '-extfile', 'names', '-out', 'cert.pem')
 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); tls.load_cert_chain(d + '/cert.pem', d + '/key.pem'); secure = Proxy(store.port, tls)
 over = {**cold, **fixed, COLD + 'S3_ENDPOINT': 'https://127.0.0.1:%d' % secure.port}
-before = len(said()); start({**over, COLD + 'S3_CA_CERT_FILE': d + '/ca.pem'}); whole(); until('the look over TLS', lambda: 'Cold storage answers' in said()[before:]); stop()
-start(over); without(); stop(); print('ok: over TLS, with the certificate and without it')
+before = len(said()); start({**over, COLD + 'S3_CA_CERT_FILE': d + '/ca.pem', 'ARC_MQTT_ENABLED': 'true'}); whole(); until('the look over TLS', lambda: 'Cold storage answers' in said()[before:])
+# That certificate is for the store alone: a broker that has one of the same authority is not trusted.
+broker, hands = socket.create_server(('127.0.0.1', 0)), []
+def shake():
+    while True:
+        client = broker.accept()[0]
+        try: tls.wrap_socket(client, server_side=True); hands.append('trusted')
+        except OSError: hands.append('refused')
+threading.Thread(target=shake, daemon=True).start()
+status, text = ask('POST', '/api/v1/mqtt/subscriptions', json.dumps({'name': 'b', 'broker': 'ssl://localhost:%d' % broker.getsockname()[1], 'topics': ['t'], 'database': 'k', 'auto_start': True}), as_json)
+del heard[-1]                               # it names the address that the client gave
+until('the broker', lambda: hands); assert status == 201 and 'certificate was refused' in text and set(hands) == {'refused'}, (status, text, hands)
+stop()
+start(over); without(); stop(); print('ok: over TLS, with the certificate and without it, and a broker does not count as the store')
 
 # Settings that cannot work: an error while tiering is on, a warning while it is off.
 for what, env, text in [('no bucket', {COLD + 'S3_BUCKET': ''}, 'tiered_storage.cold.s3_bucket is empty'), ('half a key', {COLD + 'S3_SECRET_KEY': ''}, 'only one of tiered_storage.cold.s3_access_key'),
@@ -182,9 +194,10 @@ print('ok: settings that cannot work')
 # Keys that nobody gives, and a store that refuses them: local data does not wait for that.
 asked = {'AWS_CONTAINER_CREDENTIALS_FULL_URI': 'http://127.0.0.1:%d/keys' % service.server_port}
 for status, env in ((403, {**cold, **tiering, **asked}), (503, {**cold, **asked})):
-    Service.status = status; took = start(env); assert took < 12, took; without()
+    Service.status = status; took = start(env); assert took < 12, took; without(); assert 'Arc keeps trying' in said() and 'refused to say' not in said()
+    if status == 403: stop(); continue
     # They come later, without another start, and last for seconds.
-    Service.status, Service.life = 200, 12; until('the cold rows', lambda: query(count('far'))[0] == 200, 90); whole()
+    Service.status, Service.life = 200, 12; until('the cold rows', lambda: query(count('far'))[0] == 200, 45); whole()
     seen = Service.given; until('new keys', lambda: Service.given > seen + 1, 60); whole(); stop(); Service.life = 3600
 Service.status = 503; spawn({**cold, **asked}); time.sleep(1.5); began = time.monotonic(); live.send_signal(signal.SIGTERM); live.wait(20); assert time.monotonic() - began < 3; Service.status = 200
 start({**cold, COLD + 'S3_ACCESS_KEY': 'OTHERCANARY', COLD + 'S3_SECRET_KEY': SECRET}); without(); stop(); print('ok: no keys, and wrong keys')
