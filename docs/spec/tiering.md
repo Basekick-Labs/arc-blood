@@ -8,105 +8,117 @@ Scope: one node, S3. Clusters come later. Azure and GCS need nothing here once `
 
 ## 1. Who decides where a file is
 
-The file name says nothing: a file has the same key in both stores. **The row in `arc.db` decides, and only that row.**
+The file name says nothing: a file has the same key in both stores. **A row in `arc.db` decides, and only that row.**
 
-| `tier_files` | `tier_moves` | Meaning | Queries read |
-|---|---|---|---|
-| none, or `hot` | none | Not moved | hot |
-| none, or `hot` | `copying` | A copy may be in cold, whole or not | hot |
-| `cold` | `switched` | Cold counts. The hot copy still has to go | cold |
-| `cold` | none | Moved | cold |
-| none | `removing` | Taken out of cold; the object still has to go | neither |
+| Row for the key | Queries read | Left to do |
+|---|---|---|
+| none, or `hot` | the hot file | |
+| `hot`, and `copying` | the hot file | a copy may be in cold, whole or not |
+| `cold` | the object, never a hot file | if a hot file with this key exists, delete it |
+| `removing` | neither | delete the object, and a hot file with this key |
 
-- `tier_files`, `tier_migrations`, `tier_state` and `tiering_policies` have Go Arc's columns and indexes. `tier_moves` is this server's own table: key, state, size, when.
-- Hot rows in `tier_files` are only for the routes. No query asks them; the listing of the hot store is the truth there.
-- An object in cold without a `cold` row never counts, and finding one never writes a row, except in section 5.
+**One rule carries the rest: a hot file whose key is `cold` or `removing` never counts**, wherever it comes from: a move that is not over, a restore, an old data directory. Queries leave it out, and so does everybody else who lists hot files to rewrite, delete or copy them.
 
-**Queries do not read SQLite.** `tiering.Cold` holds the cold rows in memory. It is filled before queries may read, and changed after each commit. `view("db/measurement/")` gives the cold files, a number that goes up with each change, and a reason to refuse.
+- `tier_files` (`hot` and `cold`), `tier_migrations`, `tier_state` and `tiering_policies` have Go Arc's columns and indexes. `tier_moves` is this server's own table: `copying` and `removing`, size, number of rows, time of the newest row.
+- Hot rows are only for the routes. The truth there is the listing of the hot store.
+- An object without a `cold` row never counts, and finding one never writes a row, except in section 5.
 
-A query fixes its files as it does today, with one more view: views, hot list, views again, and once more if one of them changed. A hot file whose key is in the cold view is left out. So adding a key to `Cold` is the switch, in one step.
+**Queries do not read SQLite.** `tiering.Cold` holds the `cold` and `removing` rows in memory, as a map by table. It is filled before queries may read, and changed after each commit. `view("db/measurement/")` gives the files, a number that goes up with each change, and a reason to refuse. A query fixes its files as today, in a loop until nothing changed: both views, the hot list, both views again. It adds the cold files before it decides that a table is empty.
+So one change of `Cold` is the switch, in one step. `OpenJobs.hidden(prefix)` names these keys too; compaction, retention, DELETE and backup ask it already, the deletion of a database has to.
+
+**One slot.** Rounds, `reconcile`, settling, removals of objects and receipts, and moves back take the same slot, one at a time. Whoever has it reads the row again before each delete.
 
 ## 2. A move
 
 Only files of finished days, `*_daily.parquet` or a DELETE's rewrite of one, older than the policy's age.
 
-1. **Record.** Write `copying`, and sync it. From here on a lost answer from S3 can be settled without a listing.
-2. **Copy**, without a hold. Upload the file as a stream. Then ask the cold store for its size: it must be the size that was sent. After `OutcomeUnknown`, call `settle` and look again.
-3. **Hold the day**, with a short limit. Busy: leave the files as they are, and come back.
-4. **Check** each file under the hold: it is still in the hot store with that size, and neither in `unfinished_files` nor in `hidden`. If not, others have taken it: delete the copy, then the `copying` row.
-5. **Switch.** One transaction for the files of the day: `tier_files` = `cold`, `tier_moves` = `switched`. Then sync it (see below).
-6. **Show it to queries:** `Cold.add(files)`, then `OpenJobs.hide(files)`, so that compaction, DELETE, retention and backup leave the hot copies alone. Release the hold.
-7. **Wait** with `wait_for_readers`. Go on only after `.Free` or `.Late`. Otherwise the files stay `switched`, and the next round tries again.
-8. **Look at the object once more**, then delete the hot copies, sync their directories and delete the `switched` rows. If the object is missing or has another size, the hot copy stays, the table is refused, and an error is logged.
+0. **Once per round:** raise the epoch (section 5).
+1. **Record** `copying`, for a batch. Not synced: if it is lost, an object without a row is left, and that never counts.
+2. **Copy**, without a hold, as a stream. Then ask the cold store for the size. After `OutcomeUnknown`, call `settle` and ask again.
+3. **Hold the day**, with a short limit. Busy: come back later.
+4. **Check** under the hold: the file is still in the hot store with that size, and neither in `unfinished_files` nor in `hidden`. If not, release the hold, and then delete the copy and the row.
+5. **Switch**, in one transaction for the files of the day: `cold`, and `copying` goes. Then `Cold.add`, and release the hold.
+6. **Sync** `arc.db`, once per batch.
+7. **Receipt:** write the empty object `_arc_tiering/moved/{key}`. It says that the hot copy may be gone from now on.
+8. **Wait** for the queries that began before the switch. Not for the write-ahead log: no flush writes a daily file.
+9. **Look** at the object once more, then delete the hot copies and sync their directories. If the object is missing or has another size, the row goes back to `hot`: the hot copy is whole.
 
-**Sync.** `arc.db` uses WAL with `synchronous=NORMAL`: a power cut can take back the last commits. A hot file must never go on the word of such a commit. So after steps 1 and 5 `PRAGMA wal_checkpoint(FULL)` has to succeed. If it is busy, the files stay `switched` until a later one succeeds. To be tested first: that bsqlite syncs there.
+When 6 or 7 fails, the hot copies stay, and later rounds go on from there. They count once all the same.
 
-**A commit with an unknown outcome** in step 5: both copies are whole and the same. Go on with step 6, but not with 7, until the row can be read. Whatever it says after a crash is right, because nobody changes either copy meanwhile.
+**Sync.** `arc.db` uses WAL with `synchronous=NORMAL`: a power cut can take back the last commits, and no file may be deleted on the word of such a commit. `Sqlite.wal_checkpoint_mode(.Full)` syncs the log and the main file. When busy it fails with `Error.Busy`, after up to 5 s in which nobody else can write to `arc.db`. A long read, such as a backup's copy, makes it busy. So: one per batch, and a growing pause after `Busy`. `log = -1` counts as a failure.
 
-### What a crash leaves
+**A commit with an unknown outcome** in step 5: both copies are whole, so `Cold.add` goes ahead. The files are *undecided*: the same transaction is repeated until it is known to have succeeded, and nothing of them is deleted before.
 
-| After | On disk | At the next start |
+| Crash after | On disk | At the next start |
 |---|---|---|
-| 1 | `copying`, no object or a part of one | hot counts; settled later |
-| 2, 3, 4 | `copying`, whole object | hot counts; settled later: moved again, or the copy is deleted |
-| 5, not synced | either row, both copies whole | what the row says |
-| 5, 6, 7 | `switched`, both copies | cold counts, the hot copy is hidden before queries read; then steps 7 and 8 |
-| 8, some deleted | `switched`, cold copy | the same; deleting a file that is gone is a success |
+| 1 to 4 | hot, perhaps an object | hot counts. The next move writes the object again; if the hot file is gone, the object is deleted |
+| 5, not synced | both | what the row says; both copies are whole |
+| 6 to 8 | both, `cold` | cold counts, the hot copy never does; then from 7 on |
+| 9, in part | `cold`, some hot copies | the same |
 
-**At the start**, `first` of `compaction.run_background` loads the cold rows and hides the hot copies of `switched` files. It uses no network. Everything else happens in the background.
+**At the start**, `first` of `compaction.run_background` checks the epoch and loads the rows. It uses no network and lists nothing. Leftover hot copies are found by the first round.
 
-**`copying` rows of an earlier run**: until they are settled, compaction, retention and DELETE must leave these hot files alone, although queries read them. This needs a new call in `OpenJobs`, `keep(files)`. Without it a compaction could take the file away, and nobody could tell later whether the object is a leftover or the only copy.
+**An unclear delete.** A delete that got no answer can still take effect later. So a leftover object is overwritten, not deleted, while its hot file exists. A key whose delete was unclear is not uploaded again: its `removing` row stays until a delete has succeeded.
 
 ## 3. Taking files out of cold
 
-Used by DELETE, retention and the deletion of a database.
+Used by DELETE, retention and the deletion of a database. It works for each `cold` file, also while a hot copy is left.
 
-1. Hold the prefix. Only files without a `switched` row; the others are for the next run.
-2. One transaction: delete the `cold` row, write `removing`. Sync it.
-3. `Cold.remove(files)`, release the hold, `wait_for_readers`.
-4. Delete the objects, then the `removing` rows. An error: try again in the next round.
+1. Under the hold: one transaction turns `cold` into `removing`. Then `Cold` is changed. After an unknown outcome the files are undecided, as above.
+2. Sync. Before that nothing is deleted.
+3. Delete the receipts, then report success. If that takes too long, the answer says that the removal goes on; the rows are out of all queries by then.
+4. In the background: wait for the queries, delete the object and the hot copy, then the row.
 
 | Who | Cold files |
 |---|---|
 | Query | reads them; a missing object is an error, never skipped |
-| `SHOW DATABASES`, `SHOW TABLES`, database routes | names from both tiers |
-| DELETE | removes a file when all of its rows match. A file with some matching rows stays: 207 with `cold_files` and `cold_rows_not_deleted`. Cold store unreachable: 207 with `cold_not_examined` |
-| Retention | removes a file when its newest row is older than the cutoff |
-| Deleting a database | removes all cold files first; `cold_files_deleted` counts them. If one cannot be recorded as `removing`, the database is not deleted, so that nothing comes back with a new one of the same name |
+| `SHOW DATABASES`, `SHOW TABLES`, database routes | names, numbers and sizes from both, each file once |
+| DELETE | fixes its files as a query does. A file whose rows all match is removed. One with some matching rows stays: 207 with `cold_files` and `cold_rows_not_deleted`. Cold store unreachable: 207 with `cold_not_examined` |
+| Retention | also tables that are only in cold; removes a file whose newest row, as recorded at the move, is older than the cutoff |
+| Deleting a database | exists also when it is only in cold. All its rows become `removing` in one transaction; if that fails, the database stays. `cold_files_deleted` counts them |
 | Compaction | hot files only. Late rows of a moved day become a new hot file |
-| Backup | does not copy cold objects. The manifest says so, with their number |
+| `arc compact` by hand | cannot read `arc.db`, so it refuses while `_arc_tiering/state.json` in the hot store says that files are in cold |
+| Column types (`_schema`) | an anchor is complete only when the cold files were read too |
 
 ## 4. Without a license, or turned off
 
 - **Moves and routes** need the license. It is checked at the start and before each round. The routes answer as Go Arc's do.
 - **Reading does not.** While there are cold rows and `tiered_storage.cold.*` names the store, queries read them, whatever the license or `tiered_storage.enabled` says.
 - Cold rows, but no usable cold store in the settings: queries of these tables answer 503 and name the setting. Other tables work.
-- A move that has reached `switched` is finished in any case.
+- A move that was switched is finished in any case, and so is a removal.
 - **Retention, DELETE and the deletion of a database** reach moved files as well, by section 3, with or without a license. When the cold store does not answer or is not in the settings, they say so and never report success while cold rows remain: DELETE with 207 and `cold_not_examined`, retention with an error in its run, and the deletion of a database is refused.
 - **At the start** the server warns when tiering is on without a license: no more files are moved, and how many are in cold.
 
 **Moving files back (proposal, needs a decision).** Go Arc has no such way: `migrate` takes only hot to cold, and `hot_only` leaves moved files where they are. Here `POST /api/v1/tiering/migrate` with `from_tier` `cold` and `to_tier` `hot` would do it, by admins and without a license, so that nobody depends on one to get their data back. It is a move in the other direction with the same steps:
-the state `returning`, the download to a file that a listing does not show, the check of its size, one transaction that deletes the `cold` row, and only then the object. It needs free disk space, so it asks the disk gate first, and the age rule must not move the file away again: the database has to be `hot_only`, or the request is refused.
+download to a file that no listing shows, check its size, sync; under the hold, put it in place, where it does not count yet, and sync the directory; one transaction turns `cold` into `hot` with the object as a leftover to delete; sync; then the receipt and the object go. It needs free disk space, so it asks the disk gate first. The age rule must not move the file away again: the database has to be `hot_only`, or the request is refused.
 
-## 5. When `arc.db` is not the one that made the objects
+## 5. When `arc.db`, the files and the objects do not belong together
 
-This happens after a restore, or when the file is lost. The signs: Go Arc's marker `arc.db.cold-metadata-unverified`, which our backup writes too; or no `tier_state` row for this cold store while the store has data files.
+After a restore, a copy by hand, or the loss of one of them. The listing of the cold store alone cannot tell what is right, so two proofs lie outside `arc.db`:
 
-Then queries of all tables wait with 503 until the cold store was listed. For each data file in it:
+- **The epoch**, in `tier_state` and in `_arc_tiering/state.json` in the hot store. Before the first switch or removal of a round: write the next number to `arc.db` as *prepared* and sync, write it to the file and sync, then *confirm* it in `arc.db` and sync.
+- **The receipt** in the cold store (section 2, step 7).
 
-| Row | Hot file with this key | Then |
-|---|---|---|
-| `cold` | any | nothing to do; the size is compared |
-| none or `hot` | yes | hot counts; the object is a leftover, and the next move writes it again |
-| none or `hot` | no | the object is the only copy: write a `cold` row |
-| `copying` | no | nobody can tell: this table answers 503 until the operator decides |
-| `removing` | no | delete the object |
+At the start they are compared. Fine is: the confirmed number equals the file's; or a prepared one, with the file at that number or the one before. Fine is also: no numbers and no file, as before the first move. Everything else, Go Arc's marker `arc.db.cold-metadata-unverified`, and `cold` rows of Go Arc without an epoch mean **check first**: queries of all tables answer 503 until the cold store was listed, also when it cannot be reached. Then, for each data file in it:
 
-A `cold` row without an object: the table answers 503 and the log names the file, until `POST /api/v1/tiering/reconcile` is told to give it up. At the end the marker is removed and the `tier_state` row is written.
+| Row | Hot file | Receipt | Then |
+|---|---|---|---|
+| `cold` | any | any | the row holds, if no hot file of that day is older than the time in the object's name |
+| `removing` | any | any | the removal goes on |
+| other | yes | any | hot counts |
+| other | no | yes | the only copy: write a `cold` row, under the same condition |
+| other | no | no | a leftover: it is not used and not deleted, and `status` names it |
 
-Only one server may write to a bucket and prefix. `tier_state` and an object `_arc_tiering/owner.json` hold the same random id; when they differ, nothing is moved or deleted.
+- **The condition:** hot files from before a compaction can be back beside its output. Such a table answers 503 until the operator chooses one side with `POST /api/v1/tiering/reconcile`.
+- **A `cold` row without an object:** 503 for this table, until the operator gives the file up in the same way.
+- Without a receipt nothing proves that rows are missing. So a server that takes over from Go Arc, whose objects have none, only trusts Go Arc's rows.
+- **Known limit:** when all of it comes from one older image of the disk, everything agrees. Then the operator has to start the check: `arc.db.cold-metadata-unverified` as an empty file does it.
 
-**Changing to Go Arc:** let this server finish first: `GET /api/v1/tiering/status` then shows no open moves. An object left by an unfinished move could count there as well.
+**One server for each bucket and prefix.** `state.json` and `_arc_tiering/owner.json` in the cold store hold the same random id. `state.json` is in no backup. So a restored or cloned server has none or another: it reads cold files, but moves and deletes nothing there until an operator claims the store. The object `owner.json` missing counts as another id.
+
+**Backup and restore.** No round and no removal runs meanwhile. A backup has `arc.db` and the number of cold files, not the objects. A restore starts only when nothing is `removing`, treats `cold` files as files of their day in its check for double rows, and `replace` takes the cold files of its databases out by section 3. Until the backup unit does this, it refuses both while there are cold rows, as its spec says today.
+
+**Changing to Go Arc:** let this server finish first; `GET /api/v1/tiering/status` then shows no open moves and no leftovers. An object left by an unfinished move could count there.
 
 ## 6. Settings and routes
 
@@ -121,27 +133,28 @@ All routes need admin and the license. Route ids 1100-1199.
 | `POST /api/v1/tiering/scan`, `/reconcile` | updates the hot rows; finishes open moves |
 | `GET /api/v1/tiering/policies`, `GET`, `PUT`, `DELETE .../{database}`, `GET .../{database}/effective` | age or `hot_only` for one database |
 
-`migrate` answers `kept_hot_copies` as Go Arc does. Here it counts files that are `switched`: they are read once.
+`migrate` answers `kept_hot_copies` as Go Arc does. Here they are still read once.
 
 ## 7. What others have to add
 
 | Unit | Needed |
 |---|---|
 | storage | the S3 layer for `.Cold` with `OutcomeUnknown` and `settle` |
-| compaction | `OpenJobs.keep(files)`; whether the hold may be released in step 6 |
+| compaction | keys that `hidden` names for good, fed by `Cold`; a wait for queries only; the refusal of a job by hand |
 | query | the cold view in `fixed_files`; S3 names in the file list; a DuckDB secret for the prefix. Without partition pruning, each query of a moved table reads the footer of every cold file |
-| lifecycle | cold files in DELETE, retention, database deletion and the lists of names |
-| backup | the number of cold files in the manifest; a file that moves during a backup |
+| lifecycle | section 3 in DELETE, retention, the deletion of a database and the lists of names |
+| ingest | the mark of a complete anchor |
+| backup | the end of section 5 |
 
 ## 8. Order of work
 
 Each step is a PR that changes nothing for a server without cold storage.
 
 1. Tables, policies and their routes, `status`, `files`, `stats`, `scan`.
-2. `Cold` and its use in queries, with 503 for tables that cannot be read. Tested with a second local store as `.Cold`.
-3. Moves and the start, with a process that is killed after each step.
-4. Taking out of cold: retention, DELETE, databases.
-5. Section 5.
+2. `Cold`, its use in queries and in `hidden`, and 503 for tables that cannot be read. Tested with a second local store as `.Cold`.
+3. Epoch, owner, and the check of section 5.
+4. Moves, with a process that is killed after each write.
+5. Taking out of cold: retention, DELETE, databases. Backup and restore.
 6. S3, then `tiered_storage.enabled` no longer stops the start.
 
-Tests that decide: every line of the crash table with a killed process; queries that count rows without a pause while files move; compaction, DELETE and retention against a move of the same day; an S3 that loses answers; a full disk and a locked `arc.db` in steps 1 and 5.
+Tests that decide: each line of the tables in sections 2 and 5; a crash model where every commit that was not synced is lost; queries that count rows without a pause while files move; compaction, DELETE, retention and the deletion of a database against a move of the same day; an S3 that loses answers of uploads and deletes; a full disk and a locked `arc.db`.
