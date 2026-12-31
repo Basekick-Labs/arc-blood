@@ -363,6 +363,13 @@ Not ported: the port is a single server. So there is no compactor lease, no role
 
 **Provided to other units**
 
+**`current_files(prefix, stop)`** lists the files that a query of `database/measurement/` would read now, with sizes and times, so that each row is in them once. It gives the listing without what `OpenJobs.view` leaves out, and only when the view is the same before and after it.
+
+- `files` is empty only when the table has no files. The call fails with `Undecided` when the view refuses, storage cannot be read, a directory on the way is a link behind which nothing is listed, or jobs begin and end for 30 s without a pause.
+- `unusable` has the files that no key can name. A query can read them all the same, so their caller decides what they mean.
+- `changes` is the number of the view. Another number later means that files went or came back. New files of ingest do not change it.
+- The caller holds the table in `Readers` or `FileLocks` while it reads the files. Under a hold of `FileLocks` no job changes them.
+
 **`FileLocks`** keeps compaction, recovery, DELETE and retention apart. The app provides `FileLocks.Live(child_lock(root))` once, with the directory of the local storage.
 
 - `hold(prefix, limit)` holds the files under a partition, `db/measurement/`, `db/` or, with an empty prefix, everything. Two holds conflict when one prefix contains the other. Queries and ingest never take one.
