@@ -286,7 +286,7 @@ Recovery runs at the start of every cycle, for all tiers, limited to the cycle's
 - The port keeps a manifest whose output is one of its own inputs or a manifest. No job writes one, and following it would delete the only copy.
 - A stop while inputs are being deleted ends the pass and keeps the manifest. Go calls that a cancelled cycle.
 - Manifests older than 7 days get a warning in Go. The port returns `created_at` for that.
-- **Power loss** (not a killed process): deletes do not sync their directory, so after a power loss a deleted input can return when its manifest does not, and its rows are stored twice. File systems with an ordered journal keep the order. The port also calls `Storage.sync` for the output before it deletes the first input, since the job can have ended before its own last sync. When a sync fails, or the job's own publish does, it sets `output_size` in the manifest to 9223372036854775807: a second sync can succeed although the bytes are lost, so every later recovery discards that output, or keeps it when an input is missing. Any error of the sync counts, so at worst a good output is made again. A discarded output's removal is made durable before the manifest goes. Not covered: a disk that also refuses the changed manifest, and volumes that cannot sync directories.
+- **Power loss** (not a killed process): the port calls `Storage.sync_removed` after it has deleted the inputs, and deletes the manifest only when that succeeds. Otherwise an input could be back without its manifest, and its rows would be stored twice. The port also calls `Storage.sync` for the output before it deletes the first input, since the job can have ended before its own last sync. When a sync fails, or the job's own publish does, it sets `output_size` in the manifest to 9223372036854775807: a second sync can succeed although the bytes are lost, so every later recovery discards that output, or keeps it when an input is missing. Any error of the sync counts, so at worst a good output is made again. The output of a job that replaces a file for a DELETE is kept when a sync fails, and tried again later: see `replace_file`. A discarded output's removal is made durable before the manifest goes, also when an earlier pass deleted it. Not covered: a disk that also refuses the changed manifest, and volumes that cannot sync directories.
 - Manifest bodies that only a damaged or foreign writer produces can be judged differently from Go: hours of one digit, offsets of 24:00, `output_size` of -2^63 and unknown fields nested hundreds of levels deep are parked here and accepted there.
 - The port looks at the manifests on every call of `files_in_manifests`. Go keeps the result for 30 seconds.
 - At startup every *directory* under `temp_directory` except `.completion` is removed; plain files, such as the two memos, stay (`C/manager.go:3172`) [R].
@@ -364,6 +364,21 @@ Role gate and compactor lease (503 bodies `A/compaction.go:100-116`, plus `role_
 
 **`run_background(root, first)`** is the background task of the server. It keeps jobs by hand away until the server ends, takes a hold of everything, calls `first`, `sync` and then `let_queries_read`. `first` settles what a DELETE has left, under that hold; when it gives a reason why it cannot, all of this is tried again. Nothing else lets queries read, so queries only read while no job by hand can start. While an earlier server's child or a job by hand still runs, or another task has files, it tries again, 0.2 s after each try. Queries of stored tables get 503 with the reason meanwhile, and the log has it each time it changes.
 
+Then, and every 5 s, it looks for open jobs that no process runs, those of an earlier server too, and ends each one once the queries that began before the first look are over. It does not wait for them with a hold. A job that cannot be ended is tried again after a minute, and the log has the reason each time it changes. A manifest that is broken is parked the same way. All this also happens when compaction is turned off.
+
+**`replace_file(replacement)`** puts a new file in the place of an old one, for a DELETE. It is a job with one input: manifest, output, and later the removal of the input. So a crash leaves the old file or the new one, never both and never neither. The caller has the hold of the file from before it reads it until `replace_file` returns.
+
+- `Merged`: queries read the new file only. The old file and the manifest are still there, and `run_background` removes them once no query reads the old file. When no row stays, the new file has the columns and no rows.
+- `Failed` with `open`: it is not known yet which file will stay. Recovery decides. Without `open`, nothing was changed.
+- Once queries read the new file, only one thing brings the old one back: the new file is found with another size than the manifest records, so the disk has damaged it. The rows that were to stay matter more. The log then has an error that names the table and says that deleted rows are visible again and the DELETE has to be repeated. That it cannot be synced again is no such reason: its bytes were synced before it got its name. The manifest says so with `"replaces": true`, which Go Arc ignores.
+- `Held`: an unfinished job has the file, or it is not known whether one has: ask `unfinished_files` once, under the hold, before the first file. The output of an open job must not be replaced or compacted: if that job were then undone, the old rows would return.
+- The new file is called `{old}_rewrite_{digits}.parquet`, without an earlier `_rewrite_{digits}` of the old name. Other names are refused, and so is a number that is not higher than that of the old name.
+- The tier in the manifest is `hourly` for a file in the directory of an hour and `daily` for one in the directory of a day. Other files are refused.
+
+**`settle(prefix, limit)`** ends the open jobs under the prefix now. It waits for queries without a hold, up to the limit, and then takes a short hold for each job. The work comes on top of the limit, and stops 5 s after it. The caller must not have a hold of these files, nor a `Reading` of them. Whoever rewrites files calls it first, then takes the hold, then asks `unfinished_files`.
+
+**Changing to another Arc server:** before another server uses this directory, let this one start once and finish its open jobs: `_compaction_state/` then has no manifests.
+
 **`Readers`** knows the queries that run, so that no compaction job deletes a file that one of them reads. The app provides `Readers.Live(limit)` once, with the time limit of queries.
 
 - A query calls `enter` with all its measurements, fixes its list of files as above, and gives DuckDB that list without the files in `excluded`. The names have to be listed one by one: DuckDB lists a pattern again when it executes. It calls `leave` when the last row is read, or when it ends in another way.
@@ -385,7 +400,7 @@ Known limits:
 Nobody knows then whether an output and its inputs are both in storage. So queries that read these tables are refused, and compaction, DELETE and retention leave them alone. Everything else goes on.
 
 - **Which tables:** the file name contains the job's id, and with it the database and the measurement. Only that measurement is refused. With a name of another form, or a cut one, it is the whole database; when the manifests cannot be listed, it is every table.
-- `sync` tries each read three times, 20 ms apart. While something is unread, a query looks again, at most once a second. So it ends by itself.
+- `sync` tries each read three times, 20 ms apart. While something is unread, a query, the background task and `settle` look again, at most once a second. So it ends by itself.
 - The log has one error with the text that clients get, and one line when it is over.
 
 **First** make the file readable for the user that Arc runs as: its owner and mode, the mount, the disk. Nothing else is needed.
@@ -393,6 +408,7 @@ Nobody knows then whether an output and its inputs are both in storage. So queri
 **If the content is lost**, these steps put things right, unless the job was killed between the first and the last delete of its inputs, or the name does not tell which file it made. Then they say stop, and only a backup of the manifest or of the partition tells which files are still doubled.
 
 1. Stop Arc, and copy the partition's directory. Move files in the next steps, never delete them.
+   Then look in that directory for two files whose names differ only in `_rewrite_{digits}`: a DELETE was replacing the one by the other. Move away the one without it, or with the lower number, and go to step 4. Do this for each such pair.
 2. The manifest's name is `{database}_{partition with _ for /}_{time}_b{n}.json`. In the directory of that partition (`PARTITION` below) look for files whose names end in `_b{n}_daily.parquet`, or `_b{n}_compacted.parquet` for a manifest under `hourly/`.
    - Leave out files from before the job: the long number before `_b{n}` must not be lower than `{time}`.
    - If the manifest's name has another form, or more than one file is left, stop.

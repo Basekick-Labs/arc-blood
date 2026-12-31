@@ -58,6 +58,19 @@ pub shareable service OpenJobs {
     /// the job is over, whatever the manifest says.
     fn distrust(output: str);
     fn is_distrusted(output: str) -> bool;
+    /// Queries from before this moment may read an output that is distrusted. That is `now` the first
+    /// time, and the same moment from then on, so that tries one after another come to an end.
+    fn distrusted_since(output: str, now: Moment) -> Moment;
+    /// The jobs under `prefix` that no process runs any more and that are not over: [[settle]] ends
+    /// them. A manifest that cannot be read or is broken counts as one. Those that could not be read
+    /// are tried again here, at most once a second.
+    fn unsettled(prefix: str) -> Vec<Unsettled>;
+    /// After such a job was dealt with: reads this one manifest again. True when the job is still
+    /// open. `hold` is one of its files.
+    fn still_open(hold: Hold, record: str) -> bool;
+    /// Whether an unfinished job names this file, or may name it. Ask with a hold of the file. It
+    /// reads nothing.
+    fn may_name(file: str) -> bool;
     /// Queries leave these files out from now on, although they are still in storage. Whoever hides a
     /// file removes it, after `wait_for_readers`, and keeps its hold until then. When it stops
     /// early, it calls `show` for what is left (best in a `defer`), or these rows are gone until a
@@ -80,6 +93,10 @@ pub shareable service OpenJobs {
     /// `arc_compaction_open_jobs_unresolved`.
     fn unread() -> u64;
 }
+
+/// `prefix` is one that all files of the job are under. `since` is set when its output is distrusted:
+/// then the queries from before that moment count.
+pub struct Unsettled { pub record: str, pub prefix: str, pub since: Option<Moment> = .None }
 
 priv struct OpenJob {
     output: str,
@@ -107,6 +124,11 @@ priv struct OpenSet {
     /// The outputs that storage did not answer about, to log each of them once.
     silent: Vec<str>,
     distrusted: Vec<str>,
+    since: Vec<(str, Moment)>,
+    /// Manifests that name no usable files. Queries need not care, but recovery has to park them.
+    broken: Vec<str>,
+    /// Whether the manifests were read at all.
+    known: bool,
     /// Files that are in storage and do not count.
     hidden: Vec<str>,
     /// How often a table was opened again.
@@ -124,6 +146,7 @@ priv const LOOK_AGAIN_NS: u64 = 1_000_000_000
 priv fn OpenSet.over(mut s: OpenSet, output: str) {
     s.generation += 1
     s.distrusted = s.distrusted.filter { o => o != output }
+    s.since = s.since.filter { d => d.0 != output }
     let parts = output.split("/")
     for n in [2u64, 3] {
         if parts.len() <= n { break }
@@ -139,12 +162,7 @@ pub layer OpenJobs.Live: OpenJobs needs { storage.Storage, std.Log, std.sys.Cloc
 
     fn view(measurement: str) -> OpenView {
         let now = std.sys.Clock.now()
-        let again = set.with_mutex { mut s =>
-            let due = !s.looking && s.unread_text(measurement) is .Some(_) && now.saturating_sub(s.looked) >= LOOK_AGAIN_NS
-            if due { s.looking = true }
-            due
-        }
-        if again { read_manifests(set, 1) }
+        if set.with_mutex({ mut s => s.look_now(measurement, now) }) { read_manifests(set, 1) }
         // Storage is asked without the lock.
         let (jobs, hidden, changes, refuse) = set.with_mutex { mut s =>
             let refuse: Option<str> = if s.ready { s.refusal(measurement) } else { .Some(waiting_text(s.waits_for)) }
@@ -222,6 +240,55 @@ pub layer OpenJobs.Live: OpenJobs needs { storage.Storage, std.Log, std.sys.Cloc
         }
     }
 
+    fn unsettled(prefix: str) -> Vec<Unsettled> {
+        let under = with_slash(prefix)
+        let now = std.sys.Clock.now()
+        if set.with_mutex({ mut s => s.look_now(under, now) }) { read_manifests(set, 1) }
+        set.with_mutex { mut s =>
+            let out: Vec<Unsettled> = []
+            for u in s.unread {
+                let database = database_in_key(u.record)
+                if may_be_under(u.record, under) { out.push(Unsettled { record: u.record.clone(), prefix: if database.is_empty() { "" } else { "$database/" } }) }
+            }
+            for j in s.jobs {
+                if j.running || !j.output.starts_with(under) || s.broken.contains(j.record) { continue }
+                let since: Option<Moment> = .None
+                for d in s.since { if d.0 == j.output { since = .Some(d.1) } }
+                out.push(Unsettled { record: j.record.clone(), prefix: j.common_prefix(), since })
+            }
+            for record in s.broken {
+                let database = database_in_key(record)
+                if may_be_under(record, under) { out.push(Unsettled { record: record.clone(), prefix: if database.is_empty() { "" } else { "$database/" } }) }
+            }
+            out
+        }
+    }
+
+    fn still_open(_hold: Hold, record: str) -> bool {
+        let body = try read_if_there(record)
+        let over = body is .Ok(.None)
+        let now: Option<OpenJob> = if body is .Ok(.Some(b)) { job_of(record, b) } else { .None }
+        set.with_mutex { mut s =>
+            for j in s.jobs.filter({ j => j.record == record && !j.running }) {
+                if over { s.over(j.output) }
+                if over || now is .Some(_) { s.jobs = s.jobs.filter { o => o.output != j.output } }
+            }
+            if now is .Some(job) && !has_output(s.jobs, job.output) { s.jobs.push(job.clone()) }
+            if over { s.broken = s.broken.filter { b => b != record } }
+            if over || now is .Some(_) { s.unread = s.unread.filter { u => u.record != record } }
+        }
+        !over
+    }
+
+    fn may_name(file: str) -> bool {
+        set.with_mutex { mut s =>
+            let named = !s.known || s.unread_text(file) is .Some(_)
+            for j in s.jobs { if j.output == file || j.inputs.contains(file) { named = true } }
+            for record in s.broken { if may_be_under(record, file) { named = true } }
+            named
+        }
+    }
+
     fn hide(files: Vec<str>) {
         set.with_mutex { mut s =>
             for f in files { if !s.hidden.contains(f) { s.hidden.push(f.clone()) } }
@@ -269,6 +336,14 @@ pub layer OpenJobs.Live: OpenJobs needs { storage.Storage, std.Log, std.sys.Cloc
 
     fn is_distrusted(output: str) -> bool { set.with_mutex { mut s => s.distrusted.contains(output) } }
 
+    fn distrusted_since(output: str, now: Moment) -> Moment {
+        set.with_mutex { mut s =>
+            for d in s.since { if d.0 == output { return d.1 } }
+            s.since.push((output.clone(), now))
+            now
+        }
+    }
+
     fn unread() -> u64 { set.with_mutex { mut s => s.unread.len() } }
 }
 
@@ -276,12 +351,15 @@ pub layer OpenJobs.Live: OpenJobs needs { storage.Storage, std.Log, std.sys.Cloc
 priv fn read_manifests(set: std.sync.Shared<std.sync.Mutex<OpenSet>>, tries: u64) needs { storage.Storage, std.Log, std.sys.Clock, std.tasks.Tasks } {
     let unread: Vec<Unread> = []
     let found: Vec<OpenJob> = []
+    let broken: Vec<str> = []
     match try list_manifests() {
         .Ok(keys) => for key in keys {
             match try read_patiently(key, tries) {
                 .Ok(.None) => {},
-                // One that is broken names no file. Recovery parks it.
-                .Ok(.Some(body)) => if job_of(key, body) is .Some(job) { found.push(job.clone()) },
+                .Ok(.Some(body)) => {
+                    if job_of(key, body) is .Some(job) { found.push(job.clone()) }
+                    if !names_usable_files(body) { broken.push(key.clone()) }
+                },
                 .Err(e) => unread.push(Unread { record: key.clone(), why: e.text.clone() }),
             }
         },
@@ -289,6 +367,7 @@ priv fn read_manifests(set: std.sync.Shared<std.sync.Mutex<OpenSet>>, tries: u64
             // Nothing is known about those that could not be read before.
             unread = set.with_mutex { mut s => s.unread.filter { u => !u.record.is_empty() } }
             unread.push(Unread { record: "", why: e.text.clone() })
+            broken = set.with_mutex { mut s => s.broken.clone() }
         },
     }
     let before = set.with_mutex { mut s => s.jobs.filter { j => !j.running } }
@@ -307,6 +386,8 @@ priv fn read_manifests(set: std.sync.Shared<std.sync.Mutex<OpenSet>>, tries: u64
         }
         let old = std.mem.replace(mut s.unread, unread.clone())
         if old.map({ u => u.record.clone() }) != unread.map({ u => u.record.clone() }) { s.generation += 1 }
+        s.broken = broken.clone()
+        s.known = true
         s.looked = std.sys.Clock.now()
         s.looking = false
         (added, old)
@@ -347,6 +428,14 @@ priv fn OpenSet.unread_text(s: OpenSet, measurement: str) -> Option<str> {
     .None
 }
 
+/// Whether the caller has to read the manifests again, because one of them could not be read. At most
+/// one does, and at most once a second.
+priv fn OpenSet.look_now(mut s: OpenSet, prefix: str, now: u64) -> bool {
+    if s.looking || s.unread_text(prefix) is .None || now.saturating_sub(s.looked) < LOOK_AGAIN_NS { return false }
+    s.looking = true
+    true
+}
+
 /// Why queries of a measurement are refused, besides what storage says about single files.
 priv fn OpenSet.refusal(s: OpenSet, measurement: str) -> Option<str> {
     for c in s.closed { if measurement.starts_with(c.prefix) || c.prefix.starts_with(measurement) { return .Some(c.why.clone()) } }
@@ -361,7 +450,7 @@ priv fn OpenSet.not_hidden(mut s: OpenSet, files: [str]) {
     }
 }
 
-priv fn new_open_set() -> OpenSet { OpenSet { jobs: [], changes: std.BTreeMap.new(), generation: 0, unread: [], looked: 0, looking: false, ready: false, waits_for: "", silent: [], distrusted: [], hidden: [], opened: 0, closed: [] } }
+priv fn new_open_set() -> OpenSet { OpenSet { jobs: [], changes: std.BTreeMap.new(), generation: 0, unread: [], looked: 0, looking: false, ready: false, waits_for: "", silent: [], distrusted: [], since: [], broken: [], known: false, hidden: [], opened: 0, closed: [] } }
 
 /// Keeps what the manifest says. The job can have ended since it was asked for.
 priv fn OpenSet.learn(mut s: OpenSet, output: str, m: Manifest) {
@@ -381,6 +470,14 @@ priv fn log_answer(set: std.sync.Shared<std.sync.Mutex<OpenSet>>, output: str, w
     } else {
         std.Log.error(silent_text(output), [.Str("output", output), .Str("error", why)])
     }
+}
+
+/// The directory of the output, or everything when an input is elsewhere.
+priv fn OpenJob.common_prefix(j: OpenJob) -> str {
+    let slash = j.output.rfind("/") catch { NotFound { .. } => return "" }
+    let dir = j.output[0..slash + 1].clone()
+    for f in j.inputs { if !f.starts_with(dir) { return "" } }
+    dir
 }
 
 /// Notes whether storage answered about this output. True when that is news.
@@ -427,6 +524,11 @@ priv fn files_to_skip(set: std.sync.Shared<std.sync.Mutex<OpenSet>>, given: Open
     if output_counts(job, size)? { job.inputs.filter { f => f != job.output } } else { [job.output.clone()] }
 }
 
+priv fn names_usable_files(body: [u8]) -> bool {
+    let .Some(m) = Manifest.decode(body) else { return false }
+    names_files(m)
+}
+
 priv fn has_output(jobs: [OpenJob], output: str) -> bool {
     for j in jobs { if j.output == output { return true } }
     false
@@ -461,6 +563,10 @@ pub layer OpenJobs.None: OpenJobs {
     fn let_queries_read() {}
     fn distrust(_output: str) {}
     fn is_distrusted(_output: str) -> bool { false }
+    fn distrusted_since(_output: str, now: Moment) -> Moment { now }
+    fn unsettled(_prefix: str) -> Vec<Unsettled> { [] }
+    fn still_open(_hold: Hold, _record: str) -> bool { false }
+    fn may_name(_file: str) -> bool { false }
     fn hide(_files: Vec<str>) {}
     fn show(_files: Vec<str>) {}
     fn removed(_files: Vec<str>) {}

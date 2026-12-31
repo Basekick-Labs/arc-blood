@@ -70,17 +70,27 @@ pub fn recover(scope: Scope, stop: || -> bool from { stop }) -> Vec<Recovered>
     let moment = Readers.moment()
     for key in list_manifests()? {
         if stop() { return out }
-        let undeletable: Vec<str> = []
-        let created_at: Option<std.time.Timestamp> = .None
-        let outcome = try { recover_one(key, scope, moment, mut created_at, mut undeletable, stop)? } catch {
-            storage.Error { text, .. } => .Some(Outcome.Kept { reason: text }),
-        }
-        let .Some(outcome) = outcome else { continue }
-        let stopped = outcome == .Stopped
-        out.push(Recovered { manifest: key.clone(), outcome, created_at, undeletable })
+        let .Some(found) = recover_noted(key, scope, moment, true, stop) else { continue }
+        let stopped = found.outcome == .Stopped
+        out.push(found)
         if stopped { return out }
     }
     out
+}
+
+/// `.None` when the manifest is out of scope. The queries that count are those from before `moment`.
+/// By then the output was in storage, if there will be one. Without `wait` it does not wait for them:
+/// the outcome is `Stopped`, and the same call works later.
+priv fn recover_noted(key: str, scope: Scope, moment: Moment, wait: bool, stop: || -> bool from { stop }) -> Option<Recovered>
+    needs { storage.Storage, OpenJobs, Readers, std.sys.Clock }
+{
+    let undeletable: Vec<str> = []
+    let created_at: Option<std.time.Timestamp> = .None
+    let outcome = try { recover_one(key, scope, moment, mut created_at, mut undeletable, wait, stop)? } catch {
+        storage.Error { text, .. } => .Some(Outcome.Kept { reason: text }),
+    }
+    let .Some(outcome) = outcome else { return .None }
+    .Some(Recovered { manifest: key.clone(), outcome, created_at, undeletable })
 }
 
 /// `.None` when the manifest is out of scope.
@@ -90,6 +100,7 @@ priv fn recover_one(
     moment: Moment,
     mut created_at: Option<std.time.Timestamp>,
     mut undeletable: Vec<str>,
+    wait: bool,
     stop: || -> bool from { stop },
 ) -> Option<Outcome> needs { storage.Storage, OpenJobs, Readers, std.sys.Clock } fails { storage.Error } {
     let .Some(body) = read_if_there(key)? else { return .Some(.Gone) }
@@ -116,6 +127,9 @@ priv fn recover_one(
         for f in m.input_files { if is_gone(f) { missing.push(f.clone()) } }
         // A copy that was cut off leaves a part of the output, which only this removes.
         storage.Storage.delete(.Hot, m.output_path)?
+        // An earlier pass can have deleted the output and then failed or died. Without the manifest it
+        // must not come back after a power loss.
+        storage.Storage.sync_removed(.Hot, [m.output_path.clone()])?
         storage.Storage.delete(.Hot, key)?
         return .Some(if missing.is_empty() { .NotPublished } else { .OutputGone { missing } })
     }
@@ -125,18 +139,20 @@ priv fn recover_one(
         return .Some(kept("output ${m.output_path} disappeared during the check"))
     }
     if OpenJobs.is_distrusted(m.output_path) {
-        return .Some(discard(key, m, "output ${m.output_path} could not be made durable before", stop)?)
+        return .Some(discard(key, m, "output ${m.output_path} could not be made durable before", wait, stop)?)
     }
     if size != m.output_size.to_u64() {
-        return .Some(discard(key, m, "output ${m.output_path} has size $size, manifest records ${m.output_size}", stop)?)
+        return .Some(discard(key, m, "output ${m.output_path} has size $size, manifest records ${m.output_size}", wait, stop)?)
     }
     // The job can have ended between giving the output its name and making it durable. After a power
     // loss the output would be gone, and the inputs with it.
     if (try storage.Storage.sync(.Hot, m.output_path)) is .Err(e) {
         if e.kind == .ObjectNotFound { return .Some(kept("output ${m.output_path} disappeared during the check")) }
-        return .Some(discard(key, m, "output ${m.output_path} could not be made durable: ${e.text}", stop)?)
+        // Its bytes were synced before it got its name, and a client may know that rows are deleted.
+        if m.replaces { return .Some(kept("output ${m.output_path} could not be made durable: ${e.text}")) }
+        return .Some(discard(key, m, "output ${m.output_path} could not be made durable: ${e.text}", wait, stop)?)
     }
-    if wait_since(moment, "${m.database}/${m.measurement}/", stop) == .Stopped { return .Some(.Stopped) }
+    if !free_since(moment, m, wait, stop) { return .Some(.Stopped) }
     let failed: u64 = 0
     for f in m.input_files {
         if stop() { return .Some(.Stopped) }
@@ -144,6 +160,11 @@ priv fn recover_one(
     }
     if failed > 0 {
         return .Some(kept("failed to delete $failed of ${m.input_files.len()} input files"))
+    }
+    // Or an input could be back after a power loss, and the manifest not.
+    let usable = m.input_files.filter { f => !undeletable.contains(f) }
+    if (try storage.Storage.sync_removed(.Hot, usable)) is .Err(e) {
+        return .Some(kept("the removal of the input files could not be made durable: ${e.text}"))
     }
     storage.Storage.delete(.Hot, key)?
     .Some(.Finished)
@@ -168,9 +189,19 @@ priv fn distrust(m: Manifest) needs { storage.Storage } {
     let _ = write_manifest(marked) catch { storage.Error { .. } => return }
 }
 
+/// Whether the queries from before `moment` are over. Without `wait` it only looks.
+priv fn free_since(moment: Moment, m: Manifest, wait: bool, stop: || -> bool from { stop }) -> bool needs { Readers, std.sys.Clock } {
+    let prefix = "${m.database}/${m.measurement}/"
+    if !wait { return Readers.usage(prefix, moment) != .Busy }
+    wait_since(moment, prefix, stop) != .Stopped
+}
+
+/// In the reason when an answered DELETE no longer holds. It is logged as an error.
+priv const UNDONE: str = "Deleted rows are visible again"
+
 /// Removes an output that cannot be trusted, so that the job runs again. When an input is missing, the
 /// output may hold the only copy of its rows, so nothing is deleted.
-priv fn discard(key: str, m: Manifest, why: str, stop: || -> bool from { stop }) -> Outcome
+priv fn discard(key: str, m: Manifest, why: str, wait: bool, stop: || -> bool from { stop }) -> Outcome
     needs { storage.Storage, OpenJobs, Readers, std.sys.Clock } fails { storage.Error } {
     let missing: Vec<str> = []
     for f in m.input_files {
@@ -186,17 +217,20 @@ priv fn discard(key: str, m: Manifest, why: str, stop: || -> bool from { stop })
         let first = if missing.is_empty() { "" } else { " (first: ${missing[0]})" }
         return kept("$why, and ${missing.len()} of ${m.input_files.len()} inputs are not in storage$first; nothing deleted")
     }
-    distrust(m)
+    // A replacement that had failed is marked, and no client was told that it worked. For any other
+    // the size on disk says enough, and the mark would hide that a DELETE is undone.
+    let undone = m.replaces && m.output_size != i64.MAX
+    if !undone { distrust(m) }
+    let why = if undone { "$why. $UNDONE: repeat the DELETE on ${m.database}.${m.measurement}. They were in ${m.input_files[0]}" } else { why.clone() }
     // Until now queries may have read the output.
     OpenJobs.distrust(m.output_path)
-    if wait_for_readers("${m.database}/${m.measurement}/", stop) == .Stopped { return .Stopped }
+    if !free_since(OpenJobs.distrusted_since(m.output_path, Readers.moment()), m, wait, stop) { return .Stopped }
     // The output first: without its manifest it would be compacted together with its inputs.
     if (try storage.Storage.delete(.Hot, m.output_path)) is .Err(_) && !is_gone(m.output_path) {
         return kept("$why; the output could not be deleted")
     }
-    // Its directory is above the inputs, so this makes the removal durable. Otherwise the output
-    // could return after a power loss, when the manifest does not.
-    if (try storage.Storage.sync(.Hot, m.input_files[0])) is .Err(e) {
+    // Otherwise the output could return after a power loss, when the manifest does not.
+    if (try storage.Storage.sync_removed(.Hot, [m.output_path.clone()])) is .Err(e) {
         return kept("$why; the removal of the output could not be made durable: ${e.text}")
     }
     storage.Storage.delete(.Hot, key)?

@@ -3,6 +3,9 @@ namespace compaction
 
 /// How long the start waits for the hold before it says why it has none.
 priv const FIRST_HOLD: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+/// How often it looks for open jobs. The look costs nothing when there are none.
+priv const SETTLE_EVERY: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+priv const TRY_AGAIN_NS: u64 = 60_000_000_000
 priv const AGAIN: std.time.Duration = std.time.Duration { ns: 200_000_000 }
 
 /// Run it once, as a background task from the start of the server to its end. `root` is the directory
@@ -14,7 +17,12 @@ priv const AGAIN: std.time.Duration = std.time.Duration { ns: 200_000_000 }
 ///
 /// `first` runs before queries can read, with a hold of all files, so it must not ask for one. It
 /// settles what a DELETE has left, and returns "" or why it could not. Then it runs again later.
-pub fn run_background(root: str, first: || -> str from {}) needs { FileLocks, OpenJobs, std.Log, std.sys.Fs, std.tasks.Tasks } {
+///
+/// Then it finishes the jobs of earlier servers, and those that a DELETE leaves open, also when
+/// compaction is turned off. Queries can read meanwhile: `OpenJobs` tells them what to leave out.
+pub fn run_background(root: str, first: || -> str from {})
+    needs { storage.Storage, FileLocks, OpenJobs, Readers, std.Log, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
     let children = child_lock(root)
     let said = ""
     loop {
@@ -34,7 +42,9 @@ pub fn run_background(root: str, first: || -> str from {}) needs { FileLocks, Op
 }
 
 /// Returns when the task is cancelled.
-priv fn sync_and_stay(mut said: str, first: || -> str from {}) needs { FileLocks, OpenJobs, std.Log, std.tasks.Tasks } {
+priv fn sync_and_stay(mut said: str, first: || -> str from {})
+    needs { storage.Storage, FileLocks, OpenJobs, Readers, std.Log, std.sys.Clock, std.tasks.Tasks }
+{
     loop {
         match try first_sync(first) {
             .Ok("") => break,
@@ -44,7 +54,52 @@ priv fn sync_and_stay(mut said: str, first: || -> str from {}) needs { FileLocks
         if (try std.tasks.sleep(AGAIN)) is .Err(_) { return }
     }
     if !said.is_empty() { std.Log.info("Queries can read stored tables again") }
-    while (try std.tasks.sleep(std.time.seconds(3600))) is .Ok(_) {}
+    let waiting: Vec<Waiting> = []
+    loop {
+        settle_free(mut waiting)
+        if (try std.tasks.sleep(SETTLE_EVERY)) is .Err(_) { return }
+    }
+}
+
+/// An open job, and since when it is known. Kept from look to look: with a new moment each time, a
+/// table that is always read would never be free. `said` is the reason that is in the log.
+priv struct Waiting { job: Unsettled, moment: Moment, tried: u64 = 0, said: str = "" }
+
+/// Ends the open jobs whose old files no query reads any more, without waiting for the others.
+priv fn settle_free(mut waiting: Vec<Waiting>)
+    needs { storage.Storage, FileLocks, OpenJobs, Readers, std.Log, std.sys.Clock, std.tasks.Tasks }
+{
+    let next: Vec<Waiting> = []
+    let moment: Option<Moment> = .None
+    for j in OpenJobs.unsettled("") {
+        let known: Option<Waiting> = .None
+        for w in waiting { if w.job.record == j.record { known = .Some(Waiting { job: j.clone(), ..w.clone() }) } }
+        // Later than the list of jobs, so their outputs are in storage.
+        let now = moment ?? Readers.moment()
+        moment = .Some(now)
+        next.push(known ?? Waiting { job: j.clone(), moment: now })
+    }
+    waiting = next
+    // Many jobs can be behind one hold. Only the first waits for it.
+    let limit = std.time.millis(100)
+    for i: u64 in 0..waiting.len() {
+        if std.tasks.scope_cancelled() { return }
+        let w = waiting[i].clone()
+        // One that could not be ended is not tried at every look.
+        if w.tried > 0 && std.sys.Clock.now().saturating_sub(w.tried) < TRY_AGAIN_NS { continue }
+        let since = w.job.since ?? w.moment
+        if Readers.usage(w.job.prefix, since) == .Busy { continue }
+        match end_job(w.job, since, limit) {
+            .InUse => limit = std.time.millis(0),
+            .Over | .Later => {},
+            .Kept(r) => {
+                waiting[i].tried = std.num.max(std.sys.Clock.now(), 1)
+                let why = std.text.show(r.outcome)
+                if why != w.said { log_recovered(r) }
+                waiting[i].said = why
+            },
+        }
+    }
 }
 
 /// Logs the reason when it is another one than before.
@@ -56,7 +111,9 @@ priv fn tell(mut said: str, why: str) needs { OpenJobs, std.Log } {
 }
 
 /// Why it could not be done now, or "".
-priv fn first_sync(first: || -> str from {}) -> str needs { FileLocks, OpenJobs } fails { std.tasks.Cancelled } {
+priv fn first_sync(first: || -> str from {}) -> str
+    needs { FileLocks, OpenJobs } fails { std.tasks.Cancelled }
+{
     let hold = FileLocks.hold("", FIRST_HOLD) catch {
         Busy { reason, .. } => return if reason == "in use" { "another task of this server has the files" } else { reason },
         std.tasks.Cancelled {} => fail std.tasks.Cancelled {},
@@ -70,4 +127,19 @@ priv fn first_sync(first: || -> str from {}) -> str needs { FileLocks, OpenJobs 
     OpenJobs.sync(hold)
     OpenJobs.let_queries_read()
     ""
+}
+
+priv fn log_recovered(r: Recovered) needs { std.Log } {
+    let of: std.log.Field = .Str("manifest", r.manifest)
+    match r.outcome {
+        .Finished => std.Log.info("Finished an open compaction job", [of]),
+        .Gone | .Stopped => {},
+        .Kept { reason } | .Discarded { reason } if reason.contains(UNDONE) => std.Log.error("$UNDONE, because the disk has damaged a file. Repeat the DELETE", [of, .Str("reason", reason)]),
+        .Kept { reason } => std.Log.warn("An open compaction job cannot be finished yet", [of, .Str("reason", reason)]),
+        _ => {
+            let outcome = std.text.show(r.outcome)
+            std.Log.warn("Settled an open compaction job", [of, .Str("outcome", outcome)])
+        },
+    }
+    for f in r.undeletable { std.Log.error("This file has a name that storage does not accept. Its rows are also in another file: remove it by hand", [of, .Str("file", f)]) }
 }

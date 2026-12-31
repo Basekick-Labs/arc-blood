@@ -1,0 +1,419 @@
+namespace compaction
+
+const FIRST: str = "db/cpu/2026/03/01/05/a.parquet"
+const SECOND: str = "db/mem/2026/03/01/b_daily.parquet"
+
+/// Replaces `input` by a file of `bytes` bytes called `output`.
+fn replaced(dir: str, input: str, output: str, bytes: u64) -> JobReport
+    needs { storage.Storage, storage.NameTime, OpenJobs, FileLocks, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, Busy, std.tasks.Cancelled }
+{
+    std.sys.Fs.write("$dir/made", Vec.filled(bytes, 2u8))?
+    let hold = FileLocks.hold("", std.time.seconds(1))?
+    defer FileLocks.release(move hold)
+    let p = input.split("/")
+    replace_file(Replacement { database: p[0].clone(), measurement: p[1].clone(), input: input.clone(), made: "$dir/made", output: output.clone() })
+}
+
+test "a replaced file is hidden at once and removed when no query reads it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.path().clone()
+        provide { storage.Storage.Local(store_at(root)), storage.NameTime.Live, FileLocks.Live("") } { provide { OpenJobs.Live, Readers.Live(std.time.seconds(0)) } {
+            put(FIRST, 5)?
+            sync_now()?
+            let report = replaced(root, FIRST, "a_rewrite_1.parquet", 3)?
+            let new = "db/cpu/2026/03/01/05/a_rewrite_1.parquet"
+            assert report.outcome == .Merged && report.output == new && report.inputs == [FIRST] && report.bytes_before == 5 && report.bytes_after == 3
+            assert OpenJobs.view("db/cpu/").excluded == [FIRST] && storage.Storage.exists(.Hot, FIRST)? && unfinished_files("db/cpu/")? == [FIRST, new.clone()].to_vec()
+            let m = Manifest.decode(storage.Storage.read(.Hot, list_manifests()?[0])?)
+            assert m is .Some(m) && m.tier == "hourly" && m.partition_path == "db/cpu/2026/03/01/05" && m.partition_time.ns == (DAY + 5 * 3600) * 1_000_000_000 && m.output_size == 3
+            // Neither file can be replaced again yet.
+            assert replaced(root, new, "a_rewrite_2.parquet", 2)?.outcome == .Held { file: new.clone() }
+            assert replaced(root, FIRST, "a_rewrite_2.parquet", 2)?.outcome == .Held { file: FIRST }
+            let r = Readers.enter(["db/cpu/"])
+            let busy = settle("db/cpu/", std.time.millis(10))
+            let kept = try storage.Storage.exists(.Hot, FIRST)
+            let other = settle("db/mem/", std.time.millis(0))
+            Readers.leave(move r)
+            assert !busy && kept is .Ok(true) && other
+            assert settle("db/cpu/", std.time.millis(0)) && settle("db/cpu/", std.time.millis(0))
+            assert !storage.Storage.exists(.Hot, FIRST)? && storage.Storage.size(.Hot, new)? == .Some(3) && list_manifests()?.is_empty()
+            assert OpenJobs.view("db/cpu/") == OpenView { excluded: [], changes: OpenJobs.view("db/cpu/").changes } && !OpenJobs.is_open("db/cpu/")
+            // And now it can, with a higher number. A file of a day has the other tier.
+            for low in ["a_rewrite_1.parquet", "a_rewrite_0.parquet", "a_rewrite_001.parquet"] { assert replaced(root, new, low, 2)?.outcome is .Failed { open: false, .. } }
+            assert rewrite_number("a_rewrite_9.parquet") < rewrite_number("a_rewrite_10.parquet") && rewrite_number("a_rewrite_10.parquet") == rewrite_number("a_rewrite_010.parquet") && rewrite_number("a.parquet") < rewrite_number("a_rewrite_0.parquet")
+            assert replaced(root, new, "a_rewrite_2.parquet", 2)?.outcome == .Merged
+            put(SECOND, 5)?
+            assert replaced(root, SECOND, "b_daily_rewrite_1.parquet", 2)?.outcome == .Merged
+            assert list_manifests()?.filter({ k => k.starts_with("_compaction_state/daily/") }).len() == 1
+        } }
+    }
+}
+
+/// Gives up after a minute, so that a failure does not hang.
+fn until_settled() needs { OpenJobs, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    while !OpenJobs.unsettled("").is_empty() && std.sys.Clock.now() - start < 60_000_000_000 { std.sys.Clock.sleep(std.time.millis(2)) }
+}
+
+fn can_hold() -> bool needs { FileLocks, std.tasks.Tasks } {
+    let hold = FileLocks.hold("db/cpu/", std.time.millis(0)) catch { Busy { .. } | std.tasks.Cancelled {} => return false }
+    FileLocks.release(move hold)
+    true
+}
+
+/// How often others could not get the files while `settle` waited for a query.
+fn refusals() -> u64 needs { storage.Storage, FileLocks, OpenJobs, Readers, std.Log, std.sys.Clock, std.tasks.Tasks } {
+    let done = std.sync.Atomic.new(false)
+    let refused: u64 = 0
+    scope {
+        let task = fork {
+            let _ = settle("db/cpu/", std.time.millis(200))
+            done.store(true, .SeqCst)
+        }
+        while !done.load(.SeqCst) {
+            if !can_hold() { refused += 1 }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        let _ = task.join()
+    }
+    refused
+}
+
+test "others can have the files while settle waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.path().clone()
+        provide { storage.Storage.Local(store_at(root)), storage.NameTime.Live, FileLocks.Live("") } { provide { OpenJobs.Live, Readers.Live(std.time.seconds(0)) } {
+            put(FIRST, 5)?
+            sync_now()?
+            assert replaced(root, FIRST, "a_rewrite_1.parquet", 3)?.outcome == .Merged
+            let r = Readers.enter(["db/cpu/"])
+            let refused = refusals()
+            Readers.leave(move r)
+            assert refused == 0 && storage.Storage.exists(.Hot, FIRST)?
+        } }
+    }
+}
+
+test "what cannot be replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.path().clone()
+        provide { storage.Storage.Local(store_at(root)), storage.NameTime.Live, FileLocks.Live("") } { provide { OpenJobs.Live, Readers.None } {
+            sync_now()?
+            for key in [FIRST, "db/cpu/2026/03/01/05/a_rewrite_3.parquet", "db/cpu/loose.parquet", "db/cpu/2026/03/x/05/a.parquet"] { put(key, 5)? }
+            let cases: Vec<(str, str, u64)> = [
+                (FIRST, "a_rewrite_3.parquet", 3), (FIRST, "b_rewrite_7.parquet", 3), (FIRST, "a_rewrite_x.parquet", 3), (FIRST, "there.parquet", 3), (FIRST, "a.parquet", 3), (FIRST, "x/y.parquet", 3), (FIRST, "../y.parquet", 3), (FIRST, "y.txt", 3), (FIRST, "a_rewrite_7.parquet", 0),
+                ("db/cpu/loose.parquet", "loose_rewrite_7.parquet", 3), ("db/cpu/2026/03/x/05/a.parquet", "a_rewrite_7.parquet", 3), ("db/cpu/../a.parquet", "a_rewrite_7.parquet", 3),
+            ]
+            for (input, output, bytes) in cases {
+                assert replaced(root, input, output, bytes)?.outcome is .Failed { open: false, .. }
+                assert list_manifests()?.is_empty() && storage.Storage.size(.Hot, FIRST)? == .Some(5) && !OpenJobs.is_open("db/cpu/")
+            }
+            assert replaced(root, "db/cpu/2026/03/01/05/gone.parquet", "gone_rewrite_7.parquet", 3)?.outcome == .NoFiles
+        } }
+    }
+}
+
+/// A store that puts the output into place and then says that it failed, or that cannot make removals durable.
+layer Failing(publish: bool): storage.Storage needs { storage.Storage } {
+    fn adopt(on: storage.StoreId, key: str, file: str) fails { storage.Error } {
+        storage.Storage.adopt(on, key, file)?
+        if publish { fail storage.Error { kind: .Other, text: "no sync" } }
+    }
+    fn sync_removed(on: storage.StoreId, keys: [str]) fails { storage.Error } {
+        if !publish { fail storage.Error { kind: .Other, text: "no sync of a removal" } }
+        storage.Storage.sync_removed(on, keys)?
+    }
+    ..
+}
+
+test "a replacement that failed gives the old file back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.path().clone()
+        provide { storage.Storage.Local(store_at(root)), storage.NameTime.Live } { provide { Failing(true) } { provide { FileLocks.Live(""), OpenJobs.Live, Readers.None } {
+            put(FIRST, 5)?
+            sync_now()?
+            assert replaced(root, FIRST, "a_rewrite_7.parquet", 3)?.outcome is .Failed { open: true, .. }
+            // The output is there, but nobody trusts it.
+            assert OpenJobs.view("db/cpu/").excluded == ["db/cpu/2026/03/01/05/a_rewrite_7.parquet"]
+            assert settle("", std.time.millis(0))
+            assert storage.Storage.list_keys(.Hot, "db/")? == [FIRST].to_vec() && list_manifests()?.is_empty() && OpenJobs.view("db/cpu/").excluded.is_empty()
+        } } }
+    }
+}
+
+test "a manifest stays until the removal of the old files is durable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.path().clone()
+        provide { storage.Storage.Local(store_at(root)), storage.NameTime.Live, FileLocks.Live(""), Readers.None } {
+            put(FIRST, 5)?
+            provide { Failing(false) } { provide { OpenJobs.Live } {
+                sync_now()?
+                assert replaced(root, FIRST, "a_rewrite_7.parquet", 3)?.outcome == .Merged
+                assert !settle("", std.time.millis(0))
+                assert !storage.Storage.exists(.Hot, FIRST)? && list_manifests()?.len() == 1 && OpenJobs.view("db/cpu/").excluded == [FIRST]
+                // The end of a normal job, too.
+                let report = JobReport { outcome: .Merged, inputs: [FIRST] }
+                close_job(list_manifests()?[0], mut report)
+                assert !report.inputs_deleted && report.notes.len() == 1 && list_manifests()?.len() == 1
+            } }
+            provide { OpenJobs.Live } {
+                sync_now()?
+                assert settle("", std.time.millis(0)) && list_manifests()?.is_empty()
+            }
+        }
+    }
+}
+
+test "the server ends open jobs by itself, also of a table that is always read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.path().clone()
+        provide { storage.Storage.Local(store_at(root)), storage.NameTime.Live, FileLocks.Live(child_lock(root)) } { provide { OpenJobs.Live, Readers.Live(std.time.seconds(0)) } {
+            put(FIRST, 5)?
+            put(SECOND, 5)?
+            sync_now()?
+            assert replaced(root, FIRST, "a_rewrite_1.parquet", 3)?.outcome == .Merged && replaced(root, SECOND, "b_daily_rewrite_1.parquet", 3)?.outcome == .Merged
+            let waiting: Vec<Waiting> = []
+            let one = Readers.enter(["db/cpu/"])
+            settle_free(mut waiting)
+            settle_free(mut waiting)
+            // The other table does not wait for this one.
+            let after_one = (try storage.Storage.exists(.Hot, FIRST), try storage.Storage.exists(.Hot, SECOND))
+            let two = Readers.enter(["db/cpu/"])
+            Readers.leave(move one)
+            settle_free(mut waiting)
+            let after_two = try storage.Storage.exists(.Hot, FIRST)
+            Readers.leave(move two)
+            assert after_one.0 is .Ok(true) && after_one.1 is .Ok(false) && after_two is .Ok(false)
+            settle_free(mut waiting)
+            assert waiting.is_empty() && list_manifests()?.is_empty()
+            // One of an earlier server is ended soon after queries can read.
+            put(FIRST, 5)?
+            assert replaced(root, FIRST, "a_rewrite_3.parquet", 3)?.outcome == .Merged
+            provide { OpenJobs.Live } {
+                scope {
+                    let task = fork { run_background(root) { "" } }
+                    until_refused_with("")
+                    until_settled()
+                    std.tasks.scope_token().cancel()
+                    let _ = task.join()
+                }
+                assert OpenJobs.view("db/cpu/").excluded.is_empty() && !storage.Storage.exists(.Hot, FIRST)? && list_manifests()?.is_empty()
+            }
+        } }
+    }
+}
+
+/// Fails as often as `left` says: the sync of an output, then that of a removal.
+layer Sick(move left: std.sync.Shared<std.sync.Mutex<(u64, u64)>>): storage.Storage needs { storage.Storage } {
+    fn sync(on: storage.StoreId, key: str) fails { storage.Error } {
+        let bad = left.with_mutex { mut n =>
+            let now = n.0 > 0
+            if now { n.0 -= 1 }
+            now
+        }
+        if bad { fail storage.Error { kind: .Other, text: "too many open files" } }
+        storage.Storage.sync(on, key)?
+    }
+    fn sync_removed(on: storage.StoreId, keys: [str]) fails { storage.Error } {
+        let bad = left.with_mutex { mut n =>
+            let now = n.1 > 0
+            if now { n.1 -= 1 }
+            now
+        }
+        if bad { fail storage.Error { kind: .Other, text: "no sync of a removal" } }
+        storage.Storage.sync_removed(on, keys)?
+    }
+    ..
+}
+
+test "deleted rows do not come back when the new file cannot be synced again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.path().clone()
+        let new = "db/cpu/2026/03/01/05/a_rewrite_7.parquet"
+        provide { storage.Storage.Local(store_at(root)), storage.NameTime.Live } { provide { Sick(std.sync.Shared.new_mutex((2u64, 0u64))) } { provide { FileLocks.Live(""), Readers.None } {
+            put(FIRST, 5)?
+            provide { OpenJobs.Live } {
+                sync_now()?
+                assert replaced(root, FIRST, "a_rewrite_7.parquet", 3)?.outcome == .Merged
+                assert !settle("", std.time.millis(0)) && OpenJobs.view("db/cpu/").excluded == [FIRST]
+            }
+            // After a restart too: the manifest says it.
+            provide { OpenJobs.Live } {
+                sync_now()?
+                assert !settle("", std.time.millis(0)) && storage.Storage.size(.Hot, new)? == .Some(3)
+                assert settle("", std.time.millis(0)) && storage.Storage.list_keys(.Hot, "db/")? == [new.clone()].to_vec()
+            }
+        } } }
+    }
+}
+
+layer CountErrors(move n: std.sync.Shared<std.sync.Atomic<u64>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, _msg: str, _fields: [std.log.Field]) {
+        if level == .Error { let _ = n.with({ c => c.fetch_add(1, .SeqCst) }) }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move _open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move _open) }
+}
+
+/// How many errors are logged for this outcome.
+fn errors_of(r: Recovered) -> u64 {
+    let n: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move n)
+    provide { CountErrors(std.sync.Shared.share(n)) } { log_recovered(r) }
+    n.with({ c => c.load(.SeqCst) })
+}
+
+test "a new file that the disk damaged gives the old one back, and says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.path().clone()
+        provide { storage.Storage.Local(store_at(root)), storage.NameTime.Live, FileLocks.Live("") } { provide { OpenJobs.Live, Readers.Live(std.time.seconds(0)) } {
+            put(FIRST, 5)?
+            sync_now()?
+            assert replaced(root, FIRST, "a_rewrite_7.parquet", 3)?.outcome == .Merged
+            put("db/cpu/2026/03/01/05/a_rewrite_7.parquet", 2)?
+            // Also when the first try has to wait for a query.
+            let record = list_manifests()?[0].clone()
+            let r = Readers.enter(["db/cpu/"])
+            let first = recover_noted(record, Scope {}, Readers.moment(), false) { false }
+            Readers.leave(move r)
+            assert first is .Some(f) && f.outcome == .Stopped
+            let found = recover(Scope {}) { false }?
+            assert errors_of(found[0]) == 1
+            let text = outcomes(found)
+            assert text.contains("Discarded") && text.contains("Deleted rows are visible again: repeat the DELETE on db.cpu. They were in $FIRST")
+            assert storage.Storage.list_keys(.Hot, "db/")? == [FIRST].to_vec() && list_manifests()?.is_empty()
+            // A DELETE that was answered with a failure is not undone.
+            let m = manifest_of("db/cpu/2026/03/01/05/a_rewrite_8.parquet", i64.MAX, [FIRST])
+            write_manifest(Manifest { replaces: true, ..m })?
+            put("db/cpu/2026/03/01/05/a_rewrite_8.parquet", 2)?
+            let failed = recover(Scope {}) { false }?
+            assert errors_of(failed[0]) == 0
+            let quiet = outcomes(failed)
+            assert quiet.contains("Discarded") && !quiet.contains("visible again")
+        } }
+    }
+}
+
+test "the manifest of a discarded output stays until its removal is durable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.path().clone()
+        provide { storage.Storage.Local(store_at(root)), storage.NameTime.Live } { provide { Sick(std.sync.Shared.new_mutex((0u64, 2u64))) } { provide { FileLocks.Live(""), OpenJobs.Live, Readers.None } {
+            put(FIRST, 5)?
+            put("db/cpu/2026/03/01/05/out.parquet", 4)?
+            write_manifest(manifest_of("db/cpu/2026/03/01/05/out.parquet", 9, [FIRST]))?
+            sync_now()?
+            // The first pass deletes the output, the second finds none. Both cannot sync that.
+            for want in [true, false] {
+                let before = try recover(Scope {}) { false }
+                assert before is .Ok(_) && list_manifests()?.is_empty() != want
+                if !want { break }
+                let again = try recover(Scope {}) { false }
+                assert again is .Ok(_) && list_manifests()?.len() == 1
+            }
+        } } }
+    }
+}
+
+test "an output that has to go is not waited for under the hold" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.path().clone()
+        let out = "db/cpu/2026/03/01/05/out.parquet"
+        provide { storage.Storage.Local(store_at(root)), storage.NameTime.Live, FileLocks.Live("") } { provide { OpenJobs.Live, Readers.Live(std.time.seconds(0)) } {
+            put(FIRST, 5)?
+            put(out, 9)?
+            sync_now()?
+            let waiting: Vec<Waiting> = []
+            write_manifest(manifest_of(out, 9, [FIRST]))?
+            sync_now()?
+            // It is damaged after a query has begun to read it.
+            std.sys.Fs.write("$root/$out", b"short".to_vec())?
+            let start = Readers.moment()
+            let first = Readers.enter(["db/cpu/"])
+            waiting.push(Waiting { job: OpenJobs.unsettled("")[0].clone(), moment: start })
+            settle_free(mut waiting)
+            let kept = try storage.Storage.exists(.Hot, out)
+            // One that enters now reads the input, so it does not count.
+            let second = Readers.enter(["db/cpu/"])
+            Readers.leave(move first)
+            settle_free(mut waiting)
+            let gone = try storage.Storage.exists(.Hot, out)
+            Readers.leave(move second)
+            assert kept is .Ok(true) && gone is .Ok(false) && list_manifests()?.is_empty() && storage.Storage.exists(.Hot, FIRST)?
+        } }
+    }
+}
+
+/// Reading a manifest fails while `bad` is set.
+layer NoReads(move bad: std.sync.Shared<std.sync.Atomic<bool>>): storage.Storage needs { storage.Storage } {
+    fn read(on: storage.StoreId, key: str) -> Vec<u8> fails { storage.Error } {
+        if key.starts_with("_compaction_state/") && bad.with({ b => b.load(.SeqCst) }) { fail storage.Error { kind: .Denied, text: "denied" } }
+        storage.Storage.read(on, key)?
+    }
+    ..
+}
+
+test "a manifest that can be read again is noticed without a query" {
+    let bad: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(true)
+    defer std.sync.Shared.release_atomic(move bad)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.path().clone()
+        let out = "db/cpu/2026/03/01/05/out.parquet"
+        provide { storage.Storage.Local(store_at(root)), storage.NameTime.Live } { provide { NoReads(std.sync.Shared.share(bad)) } { provide { FileLocks.Live(""), OpenJobs.Live, Readers.None } {
+            for key in [FIRST, SECOND] { put(key, 5)? }
+            put(out, 9)?
+            write_manifest(manifest_of(out, 9, [FIRST]))?
+            sync_now()?
+            assert !settle("db/cpu/", std.time.millis(0)) && settle("other/", std.time.millis(0))
+            assert replaced(root, FIRST, "a_rewrite_7.parquet", 3)?.outcome == .Held { file: FIRST }
+            bad.with({ b => b.store(false, .SeqCst) })
+            // Nobody asks for a view.
+            assert settle("db/cpu/", std.time.millis(0)) && list_manifests()?.is_empty() && OpenJobs.unread() == 0
+            assert !storage.Storage.exists(.Hot, FIRST)? && replaced(root, out, "out_rewrite_1.parquet", 3)?.outcome == .Merged
+        } } }
+    }
+}
+
+test "a broken manifest is parked without a restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.path().clone()
+        provide { storage.Storage.Local(store_at(root)), storage.NameTime.Live, FileLocks.Live("") } { provide { OpenJobs.Live, Readers.None } {
+            put(FIRST, 5)?
+            storage.Storage.write(.Hot, "_compaction_state/daily/db/x.json", "{}")?
+            storage.Storage.write(.Hot, "_compaction_state/daily/db/y.json", "")?
+            // Before the manifests were read nothing is known.
+            assert OpenJobs.may_name(FIRST)
+            sync_now()?
+            assert replaced(root, FIRST, "a_rewrite_7.parquet", 3)?.outcome == .Held { file: FIRST }
+            assert settle("other/", std.time.millis(0)) && list_manifests()?.len() == 2
+            let _ = settle("db/cpu/", std.time.millis(0))
+            assert unfinished_files("db/cpu/")?.is_empty() && settle("db/cpu/", std.time.millis(0))
+            assert replaced(root, FIRST, "a_rewrite_7.parquet", 3)?.outcome == .Merged
+        } }
+    }
+}
