@@ -1,0 +1,134 @@
+/// Sends requests, each up to three times.
+namespace arc_s3
+
+/// As the AWS library.
+priv const TRIES: u64 = 3
+priv const FIRST_PAUSE_NS: u64 = 200_000_000
+/// A store may ask for a longer pause, but not for more than this.
+priv const MAX_PAUSE_NS: u64 = 5_000_000_000
+/// The most that a listing or an error can take.
+const MAX_ANSWER: u64 = 16_777_216
+
+struct Answer { status: u16, headers: http.ClientHeaders, body: Vec<u8> }
+
+/// An object that is being read.
+pub linear struct Body {
+    handle: http.BodyHandle
+    /// What must still come, when the store said how much.
+    left: Option<u64>
+}
+
+/// Decides after each failure whether to try again.
+struct Tries { made: u64 = 0, unsure: bool = false }
+
+/// Waits before the next try, or fails for good.
+priv fn Tries.after(mut t: Tries, move f: Failure, wait_ns: u64) needs { std.tasks.Tasks } fails { Failure } {
+    t.made += 1
+    // A later refusal does not undo an earlier try that got no answer.
+    t.unsure = t.unsure || f.unsure
+    f.unsure = t.unsure
+    if !f.transient || t.made == TRIES { fail f }
+    let pause = std.num.min(std.num.max(wait_ns, FIRST_PAUSE_NS * (if t.made == 1 { 1 } else { 5 })), MAX_PAUSE_NS)
+    if (try std.tasks.sleep(std.time.Duration { ns: pause.to_i64() })) is .Err { fail Failure { what: .Cancelled, unsure: t.unsure } }
+}
+
+/// The request, signed for this moment.
+priv fn request(a: Address, c: Credentials, call: Call, body: [u8]) -> http.ClientRequest needs { std.sys.Clock } fails { Failure } {
+    let method: http.Method = match call.method {
+        "GET" => .Get
+        "HEAD" => .Head
+        "PUT" => .Put
+        "POST" => .Post
+        "DELETE" => .Delete
+        _ => fail Failure { what: .BadAnswer, message: "the method ${call.method} is not used here" }
+    }
+    let r = http.ClientRequest.new(method, a.url(call)).with_timeout(TIMEOUT).with_max_response_bytes(MAX_ANSWER)
+    for (k, v) in sign(a, c, call, std.sys.Clock.wall()) {
+        // The value stays out of the text: it can be the token.
+        if (try r.headers.set(k, v)) is .Err { fail Failure { what: .BadAnswer, message: "the header $k has a character that is not allowed" } }
+    }
+    if call.method == "PUT" || call.method == "POST" { r.body = .Bytes { data: body.to_vec() } }
+    r
+}
+
+/// A part of 16 MiB has ten minutes, which is slower than any network that is of use. A caller with less
+/// time cancels its scope.
+priv const TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 120_000, total_ms: 600_000, idle_ms: 60_000 }
+
+priv fn changes(call: Call) -> bool { call.method != "GET" && call.method != "HEAD" }
+
+/// A request with a small answer. Fails for every status but 2xx.
+fn send(a: Address, c: Credentials, call: Call, body: [u8]) -> Answer needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let t = Tries {}
+    loop {
+        match move (try http.Client.execute(request(a, c, call, body)?)) {
+            .Ok(r) => {
+                if r.status >= 200 && r.status < 300 { return Answer { status: r.status, headers: r.headers.clone(), body: r.body.clone() } }
+                t.after(refusal(r.status, r.headers, r.body, c, changes(call)), pause_of(r.headers))?
+            }
+            .Err(e) => t.after(no_answer(e, c, changes(call)), 0)?
+        }
+    }
+}
+
+priv fn pause_of(headers: http.ClientHeaders) -> u64 {
+    if number(headers, "retry-after") is .Some(s) { std.num.min(s, 60) * 1_000_000_000 } else { 0 }
+}
+
+/// A header that is a number, or `None`.
+fn number(headers: http.ClientHeaders, name: str) -> Option<u64> {
+    let .Some(v) = headers.get(name) else { return .None }
+    let n: Option<u64> = try std.num.parse_u64(v)
+    n
+}
+
+/// A request whose answer is read piece by piece with [[Body.next]]. Only the beginning is tried again.
+fn open(a: Address, c: Credentials, call: Call) -> Body needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let t = Tries {}
+    loop {
+        let r = match move (try http.Client.open(request(a, c, call, [])?)) {
+            .Ok(r) => r
+            .Err(e) => {
+                t.after(no_answer(e, c, false), 0)?
+                continue
+            }
+        }
+        let (status, headers, handle) = r.into_parts()
+        if status >= 200 && status < 300 {
+            return Body { handle, left: number(headers, "content-length") }
+        }
+        let text: Vec<u8> = []
+        while text.len() < 65_536 {
+            match move (try http.Client.read_body(mut handle, 16_384)) {
+                .Ok(chunk) => {
+                    text.push_bytes(chunk.data)
+                    if chunk.done { break }
+                }
+                .Err(_) => break
+            }
+        }
+        handle.close_quiet()
+        t.after(refusal(status, headers, text, c, false), pause_of(headers))?
+    }
+}
+
+/// The next bytes, at most `max` and never more than a piece of the network. Empty at the end. An object
+/// that ends too early is an error.
+pub fn Body.next(mut b: Body, c: Credentials, max: u64) -> Vec<u8> needs { http.Client } fails { Failure } {
+    loop {
+        if b.left == .Some(0) { return [] }
+        let chunk = http.Client.read_body(mut b.handle, std.num.max(max, 1)) catch { e => fail no_answer(e, c, false) }
+        if b.left is .Some(n) {
+            if chunk.data.len() > n || chunk.done && chunk.data.len() < n { fail Failure { what: .NoAnswer, message: "the object ended after another number of bytes than the store had said", transient: true } }
+            b.left = .Some(n - chunk.data.len())
+        } else if chunk.done {
+            b.left = .Some(0)
+        }
+        if !chunk.data.is_empty() { return chunk.data.clone() }
+    }
+}
+
+pub fn Body.close(move b: Body) needs { http.Client } {
+    let Body { handle, .. } = move b
+    handle.close_quiet()
+}

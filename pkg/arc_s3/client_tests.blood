@@ -1,0 +1,249 @@
+namespace arc_s3
+
+/// What the store does with the next request.
+priv enum Does {
+    Says { status: u16, headers: Vec<(str, str)>, body: str }
+    Breaks { kind: http.RequestError }
+    /// Sends the start of an answer, then the connection breaks.
+    Stops { body: str }
+}
+
+priv struct Store { next: Vec<Does>, seen: Vec<http.ClientRequest>, body: Vec<u8>, stops: bool, open: u64 }
+
+priv fn store(next: Vec<Does>) -> std.sync.Shared<std.sync.Mutex<Store>> {
+    std.sync.Shared.new_mutex(Store { next: next.clone(), seen: [], body: [], stops: false, open: 0 })
+}
+
+/// Answers in the order of the script, and with 599 after its end. Bodies come in pieces of 4 bytes.
+priv layer Scripted(s: std.sync.Shared<std.sync.Mutex<Store>>): http.Client {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let does = s.with_mutex { mut x =>
+            x.seen.push(req.clone())
+            if x.next.is_empty() { Does.Says { status: 599, headers: [], body: "" } } else { x.next.remove(0) ?? says(599, "") }
+        }
+        let (status, headers, body, stops): (u16, Vec<(str, str)>, str, bool) = match move does {
+            .Breaks { kind } => fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind }
+            .Says { status, headers, body } => (status, headers, body, false)
+            .Stops { body } => (200, [("content-length", "100")], body, true)
+        }
+        s.with_mutex { mut x =>
+            x.body = std.bytes.of_str(body)
+            x.stops = stops
+            x.open += 1
+        }
+        let h = http.ClientHeaders.new()
+        for (k, v) in headers { h.set(k, v) catch { e => fail http.ClientError.Request { method: req.method, url: "", kind: .InvalidHeader { err: e } } } }
+        http.OpenedResponse.new(status, h, http.BodyHandle.mint(cap, 0, 1))
+    }
+    fn read_body(mut _handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let (data, done, stops) = s.with_mutex { mut x =>
+            let n = std.num.min(std.num.min(max_bytes, 4), x.body.len())
+            let data = x.body[..n].to_vec()
+            x.body = x.body[n..].to_vec()
+            (data, n == 0, x.stops)
+        }
+        if done && stops { fail http.ClientError.Request { method: .Get, url: "", kind: .BodyRead { detail: "reset" } } }
+        http.ClientBodyChunk { data, done }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let _ = http.BodyHandle.unpack(cap, move handle)
+        s.with_mutex { mut x => x.open -= 1 }
+    }
+    fn execute_all(_reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { [] }
+}
+
+priv const KEY: str = "KEYCANARY"
+priv const SECRET: str = "SECRETCANARY"
+priv const TOKEN: str = "TOKENCANARY"
+
+priv fn who() -> Credentials { Credentials { key_id: KEY, secret: SECRET, token: TOKEN } }
+
+priv fn there() -> Address fails { BadPlace } { locate(Place { bucket: "arc-data", endpoint: "http://minio.local" })? }
+
+priv fn name(w: What) -> str { "$w".replace("What.", "") }
+
+priv fn says(status: u16, code: str) -> Does {
+    Does.Says { status, headers: [("x-amz-request-id", "R1")], body: if code.is_empty() { "" } else { "<Error><Code>$code</Code><Message>m</Message></Error>" } }
+}
+
+priv fn later(s: str) -> Does { Does.Says { status: 503, headers: [("retry-after", s.clone())], body: "" } }
+
+priv fn ok(body: str) -> Does { Does.Says { status: 200, headers: [("content-length", "${body.len()}")], body: body.clone() } }
+
+/// `outcome after N requests, S s`, for an upload of `hello`.
+priv fn putting(next: Vec<Does>) -> str fails { BadPlace } {
+    let s = store(next)
+    defer std.sync.Shared.release_mutex(move s)
+    let a = there()?
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Scripted(s) } {
+        let from = std.sys.Clock.now()
+        let r = try put(a, who(), "k", std.bytes.of_str("hello"), "text/plain")
+        let (n, open) = s.with_mutex { x => (x.seen.len(), x.open) }
+        let ms = (std.sys.Clock.now() - from) / 1_000_000
+        let text = match r { .Ok(_) => "ok", .Err(f) => "${name(f.what)} ${f.status} ${f.code}${if f.transient { " transient" } else { "" }}${if f.unsure { " unsure" } else { "" }}" }
+        "$text after $n, $ms ms, $open open"
+    }
+}
+
+test "which failures are tried again, and which leave it open what happened" {
+    assert putting([ok("")])? == "ok after 1, 0 ms, 0 open"
+    assert putting([says(503, "SlowDown"), says(500, "InternalError"), ok("")])? == "ok after 3, 1200 ms, 0 open"
+    assert putting([says(403, "AccessDenied")])? == "Refused 403 AccessDenied after 1, 0 ms, 0 open"
+    assert putting([says(400, "RequestTimeout"), ok("")])? == "ok after 2, 200 ms, 0 open"
+    // The store itself says that it did nothing; a proxy does not know.
+    assert putting([says(503, "SlowDown"), says(503, "SlowDown"), says(503, "SlowDown")])? == "Refused 503 SlowDown transient after 3, 1200 ms, 0 open"
+    assert putting([says(503, ""), says(503, ""), says(503, "")])? == "Refused 503 ServiceUnavailable transient unsure after 3, 1200 ms, 0 open"
+    assert putting([says(504, ""), says(503, "SlowDown"), says(503, "SlowDown")])? == "Refused 503 SlowDown transient unsure after 3, 1200 ms, 0 open"
+    // A refusal at last says nothing about the first try.
+    assert putting([Does.Breaks { kind: .Transport { detail: "reset" } }, says(403, "AccessDenied")])? == "Refused 403 AccessDenied unsure after 2, 200 ms, 0 open"
+    let refused = Does.Breaks { kind: .Connect { detail: "refused" } }
+    assert putting([refused.clone(), refused.clone(), refused.clone(), ok("")])? == "NoAnswer 0  transient after 3, 1200 ms, 0 open"
+    assert putting([Does.Breaks { kind: .Timeout { phase: .Connect } }, says(403, "AccessDenied")])? == "Refused 403 AccessDenied after 2, 200 ms, 0 open"
+    assert putting([Does.Breaks { kind: .Timeout { phase: .Header } }, says(403, "AccessDenied")])? == "Refused 403 AccessDenied unsure after 2, 200 ms, 0 open"
+    // Another certificate will not come.
+    assert putting([Does.Breaks { kind: .Tls { kind: .UnknownCa, detail: "x" } }])? == "NoAnswer 0  after 1, 0 ms, 0 open"
+    assert putting([Does.Breaks { kind: .Cancelled }])? == "Cancelled 0  unsure after 1, 0 ms, 0 open"
+    // The store may ask for a pause, but not for an hour.
+    assert putting([later("2"), later("3600"), ok("")])? == "ok after 3, 7000 ms, 0 open"
+    assert putting([later("99999999999999999999"), ok("")])? == "ok after 2, 200 ms, 0 open"
+}
+
+test "each try is signed for its own moment" {
+    let s = store([says(500, ""), says(500, ""), ok("")])
+    defer std.sync.Shared.release_mutex(move s)
+    let a = there()?
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Scripted(s) } {
+        assert (try put(a, who(), "a b", std.bytes.of_str("hello"), "text/plain")) is .Ok
+    }
+    let seen = s.with_mutex { x => x.seen.clone() }
+    let dates = seen.map({ r => r.headers.get("x-amz-date") ?? "none" })
+    assert dates[0] != dates[2]
+    assert seen[0].headers.get("authorization") != seen[2].headers.get("authorization")
+    let sent = match seen[2].body {
+        .Bytes { data } => std.text.from_utf8_lossy(data)
+        _ => "none"
+    }
+    assert sent == "hello"
+    assert (seen[2].url.clone(), seen[2].headers.get("content-type"), seen[2].headers.get("x-amz-content-sha256")) == ("http://arc-data.minio.local/a%20b", .Some("text/plain"), .Some("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"))
+}
+
+priv fn reading(next: Vec<Does>, offset: u64) -> str fails { BadPlace } {
+    let s = store(next)
+    defer std.sync.Shared.release_mutex(move s)
+    let a = there()?
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Scripted(s) } {
+        let text = match move (try get(a, who(), "k", offset)) {
+            .Err(f) => "${name(f.what)} ${f.status} ${f.code}"
+            .Ok(b) => {
+                let all: Vec<u8> = []
+                let end = loop {
+                    match move (try b.next(who(), 1000)) {
+                        .Ok(data) => {
+                            if data.is_empty() { break "end" }
+                            all.push_bytes(data)
+                        }
+                        .Err(f) => break "${name(f.what)}${if f.transient { " transient" } else { "" }}"
+                    }
+                }
+                b.close()
+                "${std.text.from_utf8_lossy(all)}, $end"
+            }
+        }
+        let (n, open) = s.with_mutex { x => (x.seen.len(), x.open) }
+        let range = s.with_mutex { x => x.seen[0].headers.get("range") ?? "all" }
+        "$text; $range, $n, $open open"
+    }
+}
+
+test "reading an object" {
+    assert reading([ok("hello world")], 0)? == "hello world, end; all, 1, 0 open"
+    assert reading([ok("")], 0)? == ", end; all, 1, 0 open"
+    assert reading([says(500, ""), ok("world")], 6)? == "world, end; bytes=6-, 2, 0 open"
+    assert reading([says(404, "NoSuchKey")], 0)? == "Refused 404 NoSuchKey; all, 1, 0 open"
+    assert reading([says(416, "InvalidRange")], 9)? == "Refused 416 InvalidRange; bytes=9-, 1, 0 open"
+    // A part is never taken for the whole.
+    assert reading([Does.Stops { body: "hello" }], 0)? == "hello, NoAnswer transient; all, 1, 0 open"
+    assert reading([Does.Says { status: 200, headers: [("content-length", "9")], body: "hello" }], 0)? == "hello, NoAnswer transient; all, 1, 0 open"
+    assert reading([Does.Says { status: 200, headers: [("content-length", "3")], body: "hello" }], 0)? == ", NoAnswer transient; all, 1, 0 open"
+}
+
+test "what is there" {
+    let a = there()?
+    let s = store([
+        Does.Says { status: 200, headers: [("content-length", "7"), ("etag", "\"e\""), (UPLOAD_MARK, "m")], body: "" },
+        says(404, ""), says(403, ""), Does.Says { status: 200, headers: [], body: "" },
+        ok(""), says(404, ""), says(403, ""), says(301, ""),
+    ])
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Scripted(s) } {
+        assert (try head(a, who(), "k")) == .Ok(.Some(Head { size: 7, etag: "\"e\"", mark: "m" }))
+        assert (try head(a, who(), "k")) == .Ok(.None)
+        // No right to look is not "not there", and neither is an answer without a size.
+        assert (try head(a, who(), "k")) == .Err(Failure { what: .Refused, status: 403, code: "Forbidden", message: "Forbidden", request_id: "R1" })
+        assert (try head(a, who(), "k")) is .Err(_)
+        assert (try has_bucket(a, who())) == .Ok(true)
+        assert (try has_bucket(a, who())) == .Ok(false)
+        assert (try has_bucket(a, who())) == .Ok(true)
+        assert (try has_bucket(a, who())) is .Err(_)
+    }
+}
+
+priv const EMPTY_PAGE: str = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+
+test "listings" {
+    let a = there()?
+    let more = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>t+/=</NextContinuationToken></ListBucketResult>"
+    let s = store([ok(more), ok(more), ok(EMPTY_PAGE), ok("<html>login</html>"), says(404, "NoSuchBucket")])
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Scripted(s) } {
+        assert (try list(a, who(), "a/b c", true, "")) == .Ok(Page { next: "t+/=" })
+        // The same page again would never end.
+        assert (try list(a, who(), "", false, "t+/=")) is .Err(_)
+        assert (try list(a, who(), "", false, "t+/=")) == .Ok(Page {})
+        for _ in 0..2 { assert (try list(a, who(), "", false, "")) is .Err(_) }
+    }
+    let urls = s.with_mutex { x => x.seen.map({ r => r.url.clone() }) }
+    assert urls[0] == "http://arc-data.minio.local/?delimiter=%2F&encoding-type=url&list-type=2&prefix=a%2Fb%20c"
+    assert urls[2] == "http://arc-data.minio.local/?continuation-token=t%2B%2F%3D&encoding-type=url&list-type=2&prefix="
+}
+
+/// Whether a text holds a secret, also a part of one.
+priv fn leaks(text: str) -> bool { text.contains("CANARY") }
+
+test "no text holds a secret" {
+    let a = there()?
+    let all = "$KEY $SECRET $TOKEN"
+    let error = "<Error><Code>$SECRET</Code><Message>signed $all</Message></Error>"
+    let next: Vec<Does> = [Does.Says { status: 403, headers: [("x-amz-request-id", all.clone())], body: error }]
+    let kinds: Vec<http.RequestError> = [
+        .Connect { detail: all.clone() }, .Dns { host: "h", detail: all.clone() }, .Tls { kind: .Handshake, detail: all.clone() }, .Transport { detail: all.clone() },
+        .BodyRead { detail: all.clone() }, .InvalidUrl { detail: all.clone() }, .BadRedirect { detail: all.clone() },
+    ]
+    for k in kinds { for _ in 0..3 { next.push(Does.Breaks { kind: k.clone() }) } }
+    let n = next.len()
+    let s = store(next)
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Scripted(s) } {
+        for _ in 0..n {
+            let r = try put(a, who(), "k", [], "text/plain")
+            if r is .Err(f) { assert !leaks(f.text("PutObject")) && !leaks("$f") }
+        }
+        // A token with a line break cannot be sent. The text names the header only.
+        let broken = Credentials { key_id: KEY, secret: SECRET, token: "TOKEN\nCANARY" }
+        let r = try put(a, broken, "k", [], "text/plain")
+        assert r is .Err(f) && !leaks("$f") && f.message == "the header x-amz-security-token has a character that is not allowed" && !f.unsure
+    }
+    // None of them is in an address either.
+    assert !s.with_mutex { x => x.seen.any({ r => leaks(r.url) }) }
+    assert leaks(SECRET)
+}
+
+test "the texts of failures" {
+    let f = Failure { what: .Refused, status: 403, code: "AccessDenied", message: "Access Denied", request_id: "R1" }
+    assert f.text("PutObject") == "operation error S3: PutObject, https response error StatusCode: 403, RequestID: R1, HostID: , api error AccessDenied: Access Denied"
+    assert Failure { what: .Cancelled }.text("GetObject") == "operation error S3: GetObject, canceled, context canceled"
+    // A long page of a proxy, cut between characters.
+    assert hide("é".repeat(2000), who()).len() == 1003
+}

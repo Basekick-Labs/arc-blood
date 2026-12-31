@@ -121,12 +121,21 @@ Common rules:
 
 - `upload` is always a multipart upload, also for small objects: nothing appears before its last request. The upload gets a random mark in the object's metadata when it begins. When the last request gets no clear answer, the upload is aborted, and whatever the store answers to that, the object is looked up: with this mark it is stored; without it, or when it is missing, it was not, because an aborted upload cannot be completed any more. If the abort or the look fails, the error is `OutcomeUnknown`. An older object at the same key is not mistaken for the new one.
 - When the first request gets no answer, an upload without a known id can stay. Nobody completes it, so nothing appears; `settle` removes it.
-- `write` is one request. It ends with `OutcomeUnknown` when the connection breaks or times out after the body was sent, and it can still take effect after that. So it is only for objects that do no harm when they appear late.
+- `write` is one request. It ends with `OutcomeUnknown` when the connection breaks or times out after the body was sent, and it can still take effect after that. The same is true of an earlier try when a later one succeeded. So it is only for objects that do no harm when they appear late.
 - `settle(on, key)` aborts all open uploads to a key. After it, no `upload` of an earlier process can appear at that key. It says nothing about `write`, and it would also abort an upload that is still running, so the caller must hold whatever keeps others from writing the key. It does nothing on a local store.
 
 This is planned, not written yet. That an abort settles a late last request is documented for AWS and has to be tested on SeaweedFS. Go sends one PUT up to 100 MiB. **[diff]**
 
 **Addresses** (`locate` in `pkg/arc_s3`): as the AWS library builds them, compared for nine groups of regions and with an endpoint **[run]**. `aws-global`, and on AWS a region with `_`, are refused. Host names are in lower case. The usual port of the scheme is left out. An endpoint with a user, a query or a fragment is refused, and the text does not repeat it. Directory buckets (`--x-s3`) and ARNs are refused. A store's answer never goes into an error text beyond its code and message, because a refused signature is answered with everything that was signed.
+
+**Requests** (`pkg/arc_s3`): each is signed again for every try, at most three tries, with pauses of 200 ms and 1 s. A store can ask for a longer pause with `Retry-After`, up to 5 s. Tried again are 408, 429, 500, 502, 503, 504, `SlowDown`, `RequestTimeout`, and connections that fail or break; not certificates that are refused. Limits: 10 s to connect, 2 minutes to the answer, 10 minutes in total, 16 MiB for a listing or an error. Reading an object is tried again only up to its first byte.
+
+- A failed change says whether it can have happened. It cannot when nothing was sent, or when the store itself refused it, also with 503. It can after a broken connection, a timeout, or a 5xx from something in between, and a later refusal does not take that back.
+- An object that ends before the size in `Content-Length` is an error, never a shorter object.
+- A listing with an object without name, size or time, without `IsTruncated`, or without a way on when it goes on, is an error, never a shorter listing. Names are asked for in URL encoding, so every character comes back.
+- 404 to `HEAD` means that the object or the bucket is missing. 403 is an error.
+- Key id, secret and token are taken out of every text that comes from the store or the client.
+- Seen on SeaweedFS **[run]**: names with spaces, `%`, `+`, `?`, `#`, quotes and non-ASCII letters, an empty object, 12 MB in one request, 1,005 names in two pages. SeaweedFS creates a missing bucket on the first write when the identity may do that.
 
 S3 details: region defaults to `us-east-1`. A scheme written in the endpoint wins over `s3_use_ssl`. Path style is forced for IP hosts and for buckets that are not a valid host label. `s3_ca_cert_file` replaces the system roots. Bodies of unknown size are accepted; an unseekable body of the wrong size fails with `s3: body length does not match the declared size: body ended after 3 of 10 bytes` or `...: body continues past the declared 10 bytes` **[run]**.
 
@@ -229,7 +238,7 @@ SeaweedFS traps for tests **[run]**: with the default volume count it answers 50
 2. The service and the local layer: write, streamed write, read, size, exists, listings, delete, batch delete, name spelling, directory cache and races. **Slices 1 and 2 are done.**
 3. Startup write check, write health, metrics.
 4. Local: if absent, resume and the other staging calls, move. (`adopt`, `remove_dir`, `sync`, `list_staged`, `delete_staged` and `list_unusable` are done.)
-5. S3, in small steps: signing and addresses (`pkg/arc_s3`, **done**); client, errors, retries, single put, reads, listings; deletes and multipart; private CA; DuckDB; the server.
+5. S3, in small steps: signing and addresses (`pkg/arc_s3`, **done**); client, errors, retries, single put, reads, listings (**done**); deletes and multipart; private CA; DuckDB; the server.
 6. S3: server-side copy, if absent.
 7. Azure: shared key and SAS first, then connection string, then managed identity.
 8. GCS: metadata-server credentials. A key file fails at startup (section 10).
