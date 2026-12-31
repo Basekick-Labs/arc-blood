@@ -163,7 +163,7 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 | Row groups are larger than configured, and text statistics shorter than 4096 bytes, when a wide file's footer would pass its limit | Same limit. |
 | A sort key that starts with `_` is ignored | Go uses it when a flush holds a single batch. |
 | Bytes that are not UTF-8 become U+FFFD in every value | Blood text is always UTF-8. |
-| Text of corrupt gzip or zstd bodies can differ after `Failed to decompress ... data: `. A body both damaged and over the cap can get 400 where Go gives 413, or the reverse | Different decoders. Status and decoded length matched on 39,990 of 40,000 damaged or intact bodies. |
+| Text of damaged gzip and zstd bodies can differ after `Failed to decompress ... data: ` | Decompression is `gocompat`'s; its spec lists the cases. |
 
 ## 9. Results so far
 
