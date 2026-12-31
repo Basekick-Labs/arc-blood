@@ -1,0 +1,308 @@
+/// The Parquet import, with DuckDB both to write the files and to read them.
+namespace arc_import
+
+priv fn node(name: str, physical: str, converted: str, logical: str, duck: str, children: u64) -> SchemaRow {
+    SchemaRow { name: std.bytes.of_str(name), physical: physical.clone(), length: "5", repeated: false, converted: converted.clone(), logical: logical.clone(), precision: 0, scale: 0, children, duck: duck.clone() }
+}
+
+test "the type of a column comes from its logical type, then the converted one, then the physical one" {
+    let zoned = "TimestampType(isAdjustedToUTC=1, unit=TimeUnit(MILLIS=<null>, MICROS=<null>, NANOS=NanoSeconds()))"
+    let naive = "TimestampType(isAdjustedToUTC=0, unit=TimeUnit(MILLIS=<null>, MICROS=MicroSeconds(), NANOS=<null>))"
+    let cases: Vec<(str, str, str, str, str, Source)> = [
+        ("INT64", "", "", "BIGINT", "int64", .Ints), ("INT32", "INT_8", "IntType(x)", "TINYINT", "int8", .Ints), ("INT32", "UINT_32", "", "UINTEGER", "uint32", .Ints),
+        ("INT64", "UINT_64", "IntType(x)", "UBIGINT", "uint64", .BigUnsigned), ("BOOLEAN", "", "", "BOOLEAN", "bool", .Bool), ("FLOAT", "", "", "FLOAT", "float32", .Floats),
+        ("INT64", "", zoned, "TIMESTAMP WITH TIME ZONE", "timestamp[ns, tz=UTC]", .Time { nanos: true, zone: true }), ("INT64", "TIMESTAMP_MICROS", naive, "TIMESTAMP", "timestamp[us]", .Time { nanos: false, zone: false }),
+        ("INT64", "TIMESTAMP_MILLIS", "", "TIMESTAMP WITH TIME ZONE", "timestamp[ms, tz=UTC]", .Time { nanos: false, zone: true }), ("INT96", "", "", "TIMESTAMP", "timestamp[ns]", .Time { nanos: false, zone: false }),
+        ("INT32", "TIME_MILLIS", "TimeType(isAdjustedToUTC=1, unit=TimeUnit(MILLIS=MilliSeconds()))", "TIME", "time32[ms]", .Refused), ("INT64", "TIME_MICROS", "", "TIME", "time64[us]", .Refused),
+        ("INT32", "DATE", "DateType()", "DATE", "date32", .Day), ("INT32", "", "NullType()", "NULL", "null", .Refused), ("FIXED_LEN_BYTE_ARRAY", "", "Float16Type()", "FLOAT", "float16", .Refused),
+        ("FIXED_LEN_BYTE_ARRAY", "", "UUIDType()", "UUID", "extension<arrow.uuid>", .Uuid), ("FIXED_LEN_BYTE_ARRAY", "INTERVAL", "", "INTERVAL", "fixed_size_binary[12]", .Interval),
+        ("FIXED_LEN_BYTE_ARRAY", "", "", "BLOB", "fixed_size_binary[5]", .Bytes), ("BYTE_ARRAY", "", "", "BLOB", "binary", .Bytes), ("BYTE_ARRAY", "JSON", "JsonType()", "JSON", "binary", .Bytes),
+        ("BYTE_ARRAY", "UTF8", "StringType()", "VARCHAR", "utf8", .Text), ("BYTE_ARRAY", "ENUM", "", "VARCHAR", "utf8", .Text), ("BYTE_ARRAY", "", "GeometryType(crs=<null>)", "GEOMETRY", "binary", .Bytes),
+    ]
+    for (physical, converted, logical, duck, ty, source) in cases {
+        let c = column_type(node("v", physical, converted, logical, duck, 0))
+        if c.ty != ty || c.source != source { assert "$physical $converted $logical: ${c.ty}" == ty }
+        assert c.geometry == logical.starts_with("Geometry") && (c.bytes == .AsBytes) == c.geometry && c.blob == (duck == "BLOB")
+    }
+    for (precision, scale, ty) in [(18i64, 4i64, "decimal(18, 4)"), (38, 10, "decimal(38, 10)"), (50, 2, "decimal256(50, 2)")] {
+        let r = node("v", "FIXED_LEN_BYTE_ARRAY", "DECIMAL", "DecimalType(x)", "DOUBLE", 0)
+        r.precision = precision
+        r.scale = scale
+        let c = column_type(r)
+        assert c.ty == ty && (c.source is .Refused) == (precision > 38)
+    }
+}
+
+test "nested columns are one column each, whatever they hold" {
+    let repeated = node("r", "INT64", "", "", "BIGINT", 0)
+    repeated.repeated = true
+    let rows = [
+        node("schema", "", "", "", "", 5), node("a", "INT64", "", "", "BIGINT", 0),
+        node("l", "", "LIST", "ListType()", "", 1), node("list", "", "", "", "", 1), node("element", "INT64", "", "", "BIGINT", 0),
+        node("s", "", "", "", "", 2), node("x", "INT64", "", "", "BIGINT", 0), node("m", "", "MAP", "MapType()", "", 1), node("key_value", "", "", "", "", 2), node("key", "BYTE_ARRAY", "UTF8", "", "VARCHAR", 0), node("value", "INT64", "", "", "BIGINT", 0),
+        move repeated, node("z", "DOUBLE", "", "", "DOUBLE", 0),
+    ]
+    let columns = columns_of(rows)
+    let shown: Vec<str> = []
+    for c in columns { shown.push("${std.text.from_utf8_lossy(c.name)} ${c.ty}") }
+    assert shown == ["a int64", "l list", "s struct", "r list", "z float64"]
+    // A node that promises more children than there are.
+    assert columns_of([node("schema", "", "", "", "", 9), node("s", "", "", "", "", 99), node("x", "INT64", "", "", "BIGINT", 0)]).len() == 1
+}
+
+test "a decimal is the nearest double, and a UUID is its usual text" {
+    let cases: Vec<(u64, u64, i64, f64)> = [
+        (12345u64, 0u64, 2i64, 123.45), (0, 0, 5, 0.0), (std.u64.MAX, std.u64.MAX, 1, -0.1), (9007199254740993, 0, 0, 9007199254740992.0), (9007199254740993, 0, 1, 900719925474099.2),
+        // 10^38 - 1, and its negative with 38 digits behind the point.
+        (687399551400673279, 5421010862427522170, 0, 1e38), (17759344522308878337, 13025733211282029445, 38, -1.0), (7, 0, 30, 7e-30), (7, 0, -3, 7000.0),
+    ]
+    for (low, high, scale, want) in cases {
+        let got = decimal_double(low, high, scale)
+        if got != want { assert "$low $high $scale $got" == "$want" }
+    }
+    assert uuid_text(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210) == "01234567-89ab-cdef-fedc-ba9876543210"
+}
+
+/// Files that DuckDB writes, one after the other, and what the server makes of them. A file has the query
+/// of its request, its SELECT, and more options of the COPY; with `OTHER` at their end another writer signs it.
+priv fn import_files(files: [(str, str, str)], options: ImportOptions, more: [Ask]) -> Ran needs { std.sys.Fs, std.sys.Env, OnFiles, ingest.Buffer, ingest.FlushStore } fails { duckdb.Error, std.sys.IoError, std.os.Errno, server.RouteError, std.NotFound } {
+    let tmp = std.test.TempDir.with_prefix("arc-import-")?
+    defer tmp.close() ?? ()
+    let dir = tmp.path()
+    let db = duckdb.open()?
+    defer duckdb.close(db)
+    let asks: Vec<Ask> = []
+    for (query, sql, more_options) in files {
+        let path = "$dir/made.parquet"
+        let _ = duckdb.scalar_text(db, "COPY ($sql) TO '$path' (FORMAT parquet${more_options.replace("OTHER", "")})")?
+        let file = std.sys.Fs.read(path)?
+        if more_options.ends_with("OTHER") { rename_writer(mut file) }
+        asks.push(parquet_upload(query, file))
+    }
+    for a in more { asks.push(Ask { line: a.line.clone(), headers: a.headers.clone(), body: a.body.clone() }) }
+    let o = options.clone()
+    o.temp_directory = dir.clone()
+    let r = provide { Readers.DuckDb(o) } { run(quiet(), o, asks)? }
+    // Nothing stays behind, also after a refusal.
+    if std.sys.Fs.exists("$dir/import")? { assert std.sys.Fs.list("$dir/import")?.is_empty() }
+    r
+}
+
+priv fn parquet_upload(query: str, file: [u8]) -> Ask {
+    let body = std.bytes.of_str("--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.parquet\"\r\n\r\n")
+    body.append_copy(file.to_vec())
+    body.push_bytes("\r\n--x--\r\n")
+    Ask { line: "POST /api/v1/import/parquet?$query", headers: HEAD, body: move body }
+}
+
+/// `DuckDB version` in the footer becomes `XuckDB version`.
+priv fn rename_writer(mut file: Vec<u8>) {
+    let mark = b"DuckDB version"
+    for i in 0..file.len() - mark.len() { if file.view_of()[i..i + mark.len()] == mark { file[i] = 'X' } }
+}
+
+test "every type that is stored keeps its value" {
+    let rows = "FROM (VALUES (TIMESTAMP '2023-11-14 22:13:20', 1), (TIMESTAMP '2023-11-14 23:13:20.5', NULL)) t(ts, n)"
+    let sql = "SELECT ts, n::TINYINT AS i8, n::UINTEGER AS u32, (n::HUGEINT * 9223372036854775807)::UBIGINT AS u64, n::FLOAT / 10 AS f32, n::DOUBLE / 10 AS f64, (n * 1.25)::DECIMAL(9, 2) AS dec, (n * -1.5)::DECIMAL(38, 1) AS wide, n = 1 AS b, 'é' || n AS s, (DATE '1969-12-31' + (n - 1)::INTEGER) AS d, CASE WHEN n = 1 THEN '2023-11-14 23:13:20+01'::TIMESTAMPTZ END AS tz, make_timestamp_ns(-1500 * n) AS ns, CASE WHEN n = 1 THEN '01234567-89ab-cdef-fedc-ba9876543210'::UUID END AS id $rows"
+    let r = provide { std.sys.Host } { provide { storage.Storage.Local([]), ingest.FlushStore.Hot, OnFiles, ingest.Buffer.Live(ingest.BufferOptions {}) } {
+        import_files([("measurement=m&time_column=ts", sql, "")], ImportOptions {}, [stats()])?
+    } }
+    let a = r.answers[0].clone()
+    if a.status != 200 { assert a.body == "" }
+    let start = r#"{"result":{"database":"db","measurement":"m","rows_imported":2,"partitions_created":2,"time_range_min":"2023-11-14T22:13:20Z","time_range_max":"2023-11-14T23:13:20.5Z","columns":["time","i8","u32","u64","f32","f64","dec","wide","b","s","d","tz","ns","id"],"duration_ms":"#
+    assert a.body.starts_with(start) && a.body.ends_with(r#"},"status":"ok"}"#)
+    assert r.answers[1].body == r#"{"stats":{"total_errors":0,"total_records":2,"total_requests":1},"status":"success"}"#
+    assert r.log[0] == "open db" && r.log[1] == "give up" && r.log[2] == "open db" && r.log[5] == "finish"
+    assert r.log[3] == "m [1700000000000000] b=[true] d=[-86400000000] dec=[1.25] f32=[0.10000000149011612] f64=[0.1] i8=[1] id=[01234567-89ab-cdef-fedc-ba9876543210] ns=[-1] s=[é1] tz=[1700000000000000] u32=[1] u64=[9223372036854775807] wide=[-1.5]"
+    assert r.log[4].contains("i8=[0][false]") && r.log[4].contains("s=[][false]")
+}
+
+test "text and bytes are told apart for the whole file, and names only by their place" {
+    // The one value that is no text is in the second hour.
+    let mixed = "SELECT 1700000000 + i AS time, CASE WHEN i < 3000 THEN 'a'::BLOB ELSE '\\xFF'::BLOB END AS late, 'é'::VARCHAR::JSON AS j, encode('é') AS plain FROM range(3001) t(i)".replace("'é'::VARCHAR::JSON", "'{}'::JSON")
+    let small = "SELECT 1700000000 AS time, encode('é') AS b, '{}'::JSON AS j"
+    let wkb = "encode('wkb')"
+    let r = provide { std.sys.Host } { provide { storage.Storage.Local([]), ingest.FlushStore.Hot, OnFiles, ingest.Buffer.Live(ingest.BufferOptions {}) } {
+        import_files([
+            ("measurement=text", small.clone(), "OTHER"), ("measurement=bytes", small, ""),
+            ("measurement=mixed", mixed, "OTHER"),
+            // DuckDB would rename the second of these.
+            ("measurement=case&time_column=T", "SELECT 1700000000 AS \"T\", 2 AS \"file_row_number\", 3 AS \"a\"\"b'\"", ""),
+            ("measurement=stored", "SELECT 1700000000 AS time, encode('x') AS blob", "OTHER"),
+            ("measurement=geo", "SELECT 1700000000 AS time, $wkb AS g", ", KV_METADATA { geo: '{\"columns\":{\"g\":{\"encoding\":\"wkb\"}}}' }OTHER"),
+            ("measurement=geo", "SELECT 1700000000 AS time, $wkb AS g", ", KV_METADATA { geo: '{\"columns\":{\"g\":{\"encoding\":\"point\"}}}' }"),
+            ("measurement=geo", "SELECT 1700000000 AS time, $wkb AS g", ", KV_METADATA { geo: 'no json' }"),
+        ], ImportOptions {}, [])?
+    } }
+    let statuses: Vec<u16> = r.answers.map(|a| a.status)
+    if statuses != [200, 200, 200, 200, 200, 200, 422, 200] { for a in r.answers { dbg("${a.status} ${a.body}") } }
+    assert statuses == [200, 200, 200, 200, 200, 200, 422, 200]
+    assert r.answers[6].body == r#"{"error":"parquet column \"g\" is a GeoParquet geometry with encoding \"point\"; only WKB is supported"}"#
+    let writes: Vec<str> = []
+    for l in r.log { if !(l is "open db" | "give up" | "finish") { writes.push(l.clone()) } }
+    assert writes[0] == "text [1700000000000000] b=[é] j=[{}]" && writes[1] == "bytes [1700000000000000] b=? j=?"
+    assert writes[2].starts_with("mixed ") && writes[2].contains(" late=? ") && writes[2].contains(" j=[{}, ") && writes[2].contains(" plain=[é, ")
+    assert writes[4] == "case [1700000000000000] a\"b'=[3] file_row_number=[2]"
+    assert writes[5] == "stored [1700000000000000] blob=?" && writes[6] == "geo [1700000000000000] g=?"
+}
+
+priv fn text(s: str) -> Ask { parquet_upload("measurement=m", std.bytes.of_str(s)) }
+
+test "a file that is refused writes nothing, and says which column and row" {
+    let place = "(row numbers below count from there)"
+    let rows = "FROM range(2) t(i)"
+    let cases: Vec<(str, str, str, u16, str)> = [
+        ("measurement=m", "SELECT i AS time, (i * 18446744073709551615)::UBIGINT AS u $rows", "", 400, "column \\\"u\\\" cannot be imported: in the 2 rows from row 1 $place: row 2: the unsigned value 18446744073709551615 is larger than the largest stored integer, 9223372036854775807"),
+        ("measurement=m", "SELECT i AS time, DATE 'infinity' AS d $rows", "", 400, "column \\\"d\\\" cannot be imported: in the 2 rows from row 1 $place: row 1: date value out of range"),
+        ("measurement=m", "SELECT CASE WHEN i = 0 THEN 1 END AS time $rows", "", 400, "failed to parse time column \\\"time\\\": in the 2 rows from row 1 $place: null value in time column at row 2"),
+        ("measurement=m", "SELECT 'inf'::DOUBLE AS time", "", 400, "invalid time value at row 1: NaN or Inf"),
+        ("measurement=m", "SELECT 'x' AS time", "", 400, "in the 1 rows from row 1 $place: row 1: unrecognized timestamp \\\"x\\\""),
+        ("measurement=m", "SELECT true AS time", "", 400, "unsupported time column arrow type bool"),
+        ("measurement=m", "SELECT 1::UTINYINT AS time", "", 400, "unsupported time column arrow type uint8"),
+        ("measurement=m", "SELECT 1 AS time, [1] AS l, TIME '01:00:00' AS t", "", 422, "unsupported parquet column \\\"l\\\": unsupported arrow type list"),
+        // What Go Arc looks at first is answered first.
+        ("measurement=m", "SELECT 'x' AS time, [1] AS l", "", 400, "unrecognized timestamp"),
+        ("measurement=m", "SELECT 1 AS time, [1] AS l WHERE false", "", 400, "file contains no rows"),
+        ("measurement=m", "SELECT 1 AS time WHERE false", "", 400, "file contains no rows"),
+        ("measurement=m", "SELECT 1 AS time, 2 AS \"HOST\"", "", 400, "column name \\\"HOST\\\" differs only in letter case from \\\"Host\\\" of this measurement"),
+        ("measurement=m", "SELECT 1 AS at", "", 400, "time column \\\"time\\\" not found in file; available columns: at"),
+        ("measurement=m", "SELECT 1 AS time, 'x' AS blob", "", 400, "failed to ingest parquet data: column type change refused"),
+        ("measurement=m", "SELECT 1 AS time, DATE '2020-01-01' AS day", "", 400, "column \\\"day\\\" is stored as DATE in measurement \\\"m\\\"; an import cannot add to such a column yet"),
+        ("measurement=m", "SELECT 1 AS time, 1.5::DOUBLE AS day", "", 400, "column \\\"day\\\" is stored as DATE in measurement \\\"m\\\"; the file holds it as float64, which the column cannot take"),
+        ("measurement=m&types=native", "SELECT 1 AS time", "", 400, "types=native is not supported yet"),
+        ("types=x", "SELECT 1 AS time", "", 400, "invalid types \\\"x\\\" (want native or legacy)"),
+        ("", "SELECT 1 AS time", "", 400, "measurement query parameter is required"),
+        ("measurement=secret", "SELECT 1 AS time", "", 403, "access denied"),
+        // Far more text than the file is large: one value, then many.
+        ("measurement=m", "SELECT 1 AS time, repeat('x', 40000000) AS s", ", COMPRESSION zstd", 400, "column \\\"s\\\" has a value larger than 32MB"),
+        ("measurement=m", "SELECT i AS time, repeat('x', 1000000) AS s FROM range(2000) t(i)", ", COMPRESSION zstd", 413, "2048 rows of it hold more than 128MB;"),
+    ]
+    let files: Vec<(str, str, str)> = []
+    for (query, sql, more, _, _) in cases { files.push((query.clone(), sql.clone(), more.clone())) }
+    let r = provide { std.sys.Host } { provide { storage.Storage.Local([]), ingest.FlushStore.Hot, OnFiles, ingest.Buffer.Live(ingest.BufferOptions {}) } {
+        import_files(files, ImportOptions {}, [text(""), text("not parquet"), text("PAR1xxxx\0\0\0\0PAR1"), text("PAR1xxxx\x7f\0\0\0PAR1"), text("PAR1xxxx\0\0\0\0PARX")])?
+    } }
+    let bad: u64 = 0
+    for k in 0..cases.len() {
+        let (_, sql, _, status, want) = cases[k].clone()
+        let a = r.answers[k].clone()
+        if a.status != status || !a.body.contains(want) {
+            dbg("$sql: ${a.status} ${a.body}")
+            bad += 1
+        }
+    }
+    assert bad == 0
+    let n = cases.len()
+    assert r.answers[n].status == 400 && r.answers[n].body == r#"{"error":"file is empty"}"#
+    let whys = ["parquet: file is smaller than indicated metadata size", "", "parquet: file is smaller than indicated metadata size", "the file does not end like a Parquet file"]
+    for k in 0..whys.len() { if !whys[k].is_empty() { assert r.answers[n + 1 + k].body.contains(whys[k]) } }
+    for k in n + 1..n + 5 { assert r.answers[k].status == 422 && r.answers[k].body.starts_with(r#"{"error":"failed to read parquet file"#) && !r.answers[k].body.contains("import/") }
+    // Each asks first whether imports are taken now. Only the type change gets as far as a write.
+    for l in r.log { assert l is "open db" | "give up" }
+}
+
+test "an instance that broke serves its users to the end, and is replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, duckdb.Native } {
+        let tmp = std.test.TempDir.with_prefix("arc-import-")?
+        defer tmp.close() ?? ()
+        let dir = "${tmp.path()}/import"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        std.sys.Fs.write("$dir/new.parquet", b"x")?
+        std.sys.Fs.write("$dir/other.txt", b"x")?
+        let o = ImportOptions { temp_directory: tmp.path().clone(), reader_memory: 64_000_000, slots: 2, queue_timeout_ms: 50 }
+        provide { Readers.DuckDb(o) } {
+            let .Some(req) = server.Request.parse("GET / HTTP/1.1\r\nHost: x\r\n\r\n", "") else { fail std.NotFound {} }
+            defer req.release()
+            let first = Readers.take(req)?
+            assert !Readers.shared() && Readers.memory() == 64_000_000
+            let second = Readers.take(req)?
+            assert Readers.shared()
+            // No third place: the wait ends with the answer of a busy node.
+            let .Err(busy) = (try Readers.take(req)) else { assert false; return }
+            assert busy.status == 503 && busy.reason == "import_queue" && busy.retry_after == 5
+            assert duckdb.scalar_text(first.db, "SELECT current_setting('threads') || ' ' || current_setting('memory_limit') || ' ' || current_setting('enable_external_access')")? == "1 61.0 MiB false"
+            for sql in ["SET threads = 2", "SELECT count(*) FROM read_text('/etc/hosts')", "INSTALL httpfs", "ATTACH '${tmp.path()}/x.db'", "COPY (SELECT 1) TO '${tmp.path()}/x.csv'"] {
+                assert (try duckdb.scalar_text(first.db, sql)) is .Err
+            }
+            // One user's file breaks the instance. The other did nothing wrong, and may send its file again.
+            let told = read_fault("reading", "x", duckdb.Error.of("INTERNAL Error: a file that can't be read"))
+            assert told.status == 422 && told.message == "reading: the file is damaged"
+            let again = read_fault("reading", "x", duckdb.Error.of("FATAL Error: Failed: the database has been invalidated because of an earlier error"))
+            assert again.status == 503 && again.retry_after == 1 && again.message.starts_with("import rejected (retry): ")
+            // Twice, and still only one place is free.
+            Readers.give(first)
+            Readers.give(first)
+            // The other user still has its place, so nobody new comes in.
+            assert (try Readers.take(req)) is .Err
+            Readers.give(second)
+            let third = Readers.take(req)?
+            assert duckdb.scalar_text(third.db, "SELECT '1'")? == "1"
+            Readers.give(third)
+
+            let path = Readers.write(b"abc")?
+            assert path.starts_with("$dir/") && std.sys.Fs.read(path)? == b"abc" && std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+            Readers.remove(path)
+            assert std.sys.Fs.list(dir)?.len() == 2
+        }
+    }
+}
+
+/// Timestamps with the converted type alone, as older writers make them: microseconds, and milliseconds.
+priv const OLD_MICROS: str = "504152311504152015244c15041504120000103c00f153650000000001f15365000000001500151215162c15041504150615061c180801f1536500000000180800f15365000000001600280801f1536500000000180800f1536500000000111100000009200200000004010103021504152015244c15041504120000103c050000000000000006000000000000001500151215162c15041504150615061c180806000000000000001808050000000000000016002808060000000000000018080500000000000000111100000009200200000004010103021502193c35001806736368656d6115040015042502180474696d650015042502180274732514001604191c192c26001c15041925040619180474696d651502160416cc0116d401264826081c180801f1536500000000180800f15365000000001600280801f1536500000000180800f1536500000000111100192c15041504150200150015041502003c29061926000400000026001c15041925040619180274731502160416cc0116d401269c0226dc011c180806000000000000001808050000000000000016002808060000000000000018080500000000000000111100192c15041504150200150015041502003c2906192600040000001698031604260816a8030028096f7468657220312e30192c1c00001c0000001801000050415231"
+priv const OLD_MILLIS: str = "504152311504152015244c15041504120000103c00f153650000000001f15365000000001500151215162c15041504150615061c180801f1536500000000180800f15365000000001600280801f1536500000000180800f1536500000000111100000009200200000004010103021504152015244c15041504120000103c050000000000000006000000000000001500151215162c15041504150615061c180806000000000000001808050000000000000016002808060000000000000018080500000000000000111100000009200200000004010103021502193c35001806736368656d6115040015042502180474696d650015042502180274732512001604191c192c26001c15041925040619180474696d651502160416cc0116d401264826081c180801f1536500000000180800f15365000000001600280801f1536500000000180800f1536500000000111100192c15041504150200150015041502003c29061926000400000026001c15041925040619180274731502160416cc0116d401269c0226dc011c180806000000000000001808050000000000000016002808060000000000000018080500000000000000111100192c15041504150200150015041502003c2906192600040000001698031604260816a8030028096f7468657220312e30192c1c00001c0000001801000050415231"
+
+test "short files, old timestamps and many columns" {
+    let texts: Vec<str> = ["1700000000 AS time"]
+    for i in 0..1100 { texts.push("'a$i' AS c$i") }
+    let wide: Vec<str> = ["1700000000 + i AS time"]
+    for i in 0..2000 { wide.push("uuid() AS c$i") }
+    let more: Vec<Ask> = []
+    for n: u64 in 9..12 {
+        let file = b"xxx\0\0\0\0PAR1".to_vec()
+        more.push(parquet_upload("measurement=short", file[11 - n..]))
+    }
+    more.push(parquet_upload("measurement=old", unhex(OLD_MICROS)))
+    more.push(parquet_upload("measurement=old", unhex(OLD_MILLIS)))
+    let r = provide { std.sys.Host } { provide { storage.Storage.Local([]), ingest.FlushStore.Hot, OnFiles, ingest.Buffer.Live(ingest.BufferOptions {}) } {
+        import_files([
+            ("measurement=many", "SELECT ${std.text.join(texts, ", ")}", ""),
+            ("measurement=many", "SELECT ${std.text.join(wide, ", ")} FROM range(2048) t(i)", ""),
+            ("measurement=span", "SELECT 1700000000 AS time, INTERVAL 200 DAY AS v", "OTHER"), ("measurement=span", "SELECT 1700000000 AS time, INTERVAL 5 MILLISECOND AS v", "OTHER"),
+        ], ImportOptions {}, more)?
+    } }
+    let statuses: Vec<u16> = r.answers.map(|a| a.status)
+    if statuses != [200, 413, 200, 200, 422, 422, 422, 200, 200] { for a in r.answers { dbg("${a.status} ${a.body}") } }
+    assert statuses == [200, 413, 200, 200, 422, 422, 422, 200, 200]
+    assert r.answers[1].body.contains("2048 rows of it hold more than 128MB")
+    for k in 4..7 { assert r.answers[k].body.contains("the file does not end like a Parquet file") }
+    let spans: Vec<str> = []
+    for l in r.log { if l.starts_with("span ") || l.starts_with("old ") { spans.push(l.clone()) } }
+    // A value that is no text makes the column BLOB; five milliseconds are text.
+    assert spans[0] == "span [1700000000000000] v=?" && spans[1].starts_with("span [1700000000000000] v=[")
+    assert spans[2] == "old [1700000000000000, 1700000001000000] ts=[5, 6]" && spans[3] == "old [1700000000000000, 1700000001000000] ts=[5000, 6000]"
+}
+
+test "what GeoParquet metadata says about the columns" {
+    let key = std.crypto.SipKey.from_bytes(KEY)
+    let of = "{\"columns\":{\"a\":{\"encoding\":\"WKB\"},\"b\":{},\"c\":null}}"
+    let .Some(found) = geo_encodings(std.bytes.of_str(of), key) else { assert false; return }
+    assert found.get_cloned(b"a".to_vec()) == .Some("WKB") && found.get_cloned(b"b".to_vec()) == .Some("") && found.get_cloned(b"c".to_vec()) == .Some("") && found.get_cloned(b"d".to_vec()) is .None
+    let .Some(last) = geo_encodings(b"{\"COLUMNS\":{\"a\":{\"encoding\":\"WKB\"},\"a\":{\"Encoding\":\"point\"}},\"columns\":null}", key) else { assert false; return }
+    assert last.get_cloned(b"a".to_vec()) == .Some("point")
+    for text in ["", "null", "[]", "{", "{\"columns\":[]}", "{\"columns\":{\"a\":1}}", "{\"columns\":{\"a\":{\"encoding\":\"WKB\"},\"b\":{\"encoding\":5}}}", "{} x"] {
+        if geo_encodings(std.bytes.of_str(text), key) is .Some(m) { assert m.len() == 0 && text == "null" }
+    }
+}
+
+test "an import that failed after some rows were written does not ask to be sent again" {
+    let w = Writer.new("d", .Parquet, 1_000, std.crypto.SipKey.from_bytes(KEY))
+    let again = failure(503, "import rejected (retry): reading: another file")
+    again.retry_after = 1
+    let whole = w.failed(again.clone())
+    assert whole.status == 503 && whole.retry_after == 1 && whole.partial is .None
+    w.rows = 5
+    let part = w.failed(again.clone())
+    assert part.status == 500 && part.retry_after == 0 && part.message.ends_with("writes them again: reading: another file")
+    let .Some(written) = part.partial else { assert false; return }
+    assert written.rows == 5
+}

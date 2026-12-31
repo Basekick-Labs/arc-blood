@@ -1,15 +1,17 @@
-/// `/api/v1/import/*`: files that an admin uploads. So far CSV, line protocol and TLE.
+/// `/api/v1/import/*`: files that an admin uploads. CSV, line protocol, TLE and Parquet.
 namespace arc_import
 
 const CSV: u32 = 410
 const LINES: u32 = 411
 const ELEMENTS: u32 = 412
+const PARQUET: u32 = 413
 const STATS: u32 = 414
 
 pub fn routes(mut b: server.Routes) fails { server.RouteError } {
     b.add(.Post, "/api/v1/import/csv", CSV, .Admin)?
     b.add(.Post, "/api/v1/import/lp", LINES, .Admin)?
     b.add(.Post, "/api/v1/import/tle", ELEMENTS, .Admin)?
+    b.add(.Post, "/api/v1/import/parquet", PARQUET, .Admin)?
     b.add(.Get, "/api/v1/import/stats", STATS, .Authenticated)?
 }
 
@@ -58,7 +60,7 @@ priv layer Turns.Counted(shared: std.sync.Shared<std.sync.Mutex<Shared>>, option
 }
 
 pub layer Imports.Live(options: ImportOptions): Imports
-    needs { ingest.FlushStore, ingest.Buffer, ingest.WriteStop, ingest.Schemas, ingest.WriteCheck, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    needs { Readers, duckdb.Native, std.sys.Poll, ingest.FlushStore, ingest.Buffer, ingest.WriteStop, ingest.Schemas, ingest.WriteCheck, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
     let shared: std.sync.Shared<std.sync.Mutex<Shared>> = new_shared()
     defer end_shared(move shared)
 
@@ -105,8 +107,8 @@ priv fn refusal(f: Failure) -> server.Response needs { std.Log } {
         let stopped = if p.stopped_at.is_empty() { "" } else { "\"stopped_at_measurement\":${gocompat.json_str(p.stopped_at)}," }
         return server.Response.json(500, "{\"error\":${gocompat.json_str(f.message)},\"rows_written\":${p.rows},$stopped\"written_measurements\":[${std.text.join(names, ",")}]}")
     }
-    // Refusals with a reason are logged where they come from, once in a while.
-    if f.reason.is_empty() {
+    // Refusals with another reason are logged where they come from, once in a while.
+    if f.reason.is_empty() || f.reason == "import_queue" {
         std.Log.warn("Import refused", [.Uint("status", f.status.to_u64()), .Str("error", f.message)])
     }
     let r = server.Response.json(f.status, ingest.error_json(f.message))
@@ -153,8 +155,10 @@ fn query_or(req: server.Request, name: str, otherwise: str) -> Vec<u8> {
 fn too_large(max: u64) -> Failure { failure(413, "file exceeds maximum import size of $max bytes (${gocompat.format_bytes(max.to_i64())})") }
 
 priv fn import(req: server.Request, options: ImportOptions) -> Done
-    needs { Turns, ingest.Buffer, ingest.WriteStop, ingest.Schemas, ingest.WriteCheck, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Failure } {
+    needs { Turns, Readers, duckdb.Native, std.sys.Poll, ingest.Buffer, ingest.WriteStop, ingest.Schemas, ingest.WriteCheck, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Failure } {
     let started = std.sync.wait_clock_ns()
+    let parquet = req.route_id == PARQUET
+    if parquet { check_types(req)? }
     let t = target_of(req)?
     let key = new_key()?
     let body = req.body.view_of()
@@ -164,9 +168,18 @@ priv fn import(req: server.Request, options: ImportOptions) -> Done
     // Before the file is read, as in Go Arc. Line protocol asks when its writes begin.
     ask_license()?
     let data = body[from..to]
-    let s = import_csv(req, t, data, fault, options, key, || req.cancel.server_stopping())?
+    let s = if parquet {
+        // Read from its end, so all of it must be there.
+        match fault {
+            .Some(.TooLarge) => fail too_large(options.max_size),
+            .Some(.Cut) => fail failure(400, "failed to read uploaded file: unexpected EOF"),
+            .None => (),
+        }
+        if data.is_empty() { fail failure(400, "file is empty") }
+        import_parquet(req, t, data, options, key, || req.cancel.server_stopping())?
+    } else { import_csv(req, t, data, fault, options, key, || req.cancel.server_stopping())? }
     let ms = (std.sync.wait_clock_ns() - started) / 1_000_000
-    std.Log.info("CSV import completed", [
+    std.Log.info(if parquet { "Parquet import completed" } else { "CSV import completed" }, [
         .Str("database", t.database), .Str("measurement", t.measurement), .Uint("rows", s.rows), .Uint("partitions", s.partitions), .Uint("duration_ms", ms),
     ])
     let names: Vec<str> = []
@@ -189,7 +202,7 @@ fn upload_of(req: server.Request, options: ImportOptions, key: std.crypto.SipKey
 }
 
 priv fn import_lines(req: server.Request, options: ImportOptions) -> Done
-    needs { Turns, ingest.FlushStore, ingest.Buffer, ingest.WriteStop, ingest.Schemas, ingest.WriteCheck, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Failure } {
+    needs { Turns, Readers, duckdb.Native, std.sys.Poll, ingest.FlushStore, ingest.Buffer, ingest.WriteStop, ingest.Schemas, ingest.WriteCheck, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Failure } {
     let started = std.sync.wait_clock_ns()
     let database = database_of(req)?
     let only = gocompat.query_bytes(req.raw_query(), "measurement")
