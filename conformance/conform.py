@@ -18,6 +18,7 @@ from pathlib import Path
 
 from formats import arrow_schema, arrow_stream, compact, mp_encode, mp_spans
 from prom import metrics_json, prometheus
+import s3
 
 HERE = Path(__file__).resolve().parent
 REFERENCE = "047188b2"
@@ -115,6 +116,7 @@ KINDS = {
     "number": lambda v, raw, *_: bool(_NUM.fullmatch(raw)) and float(raw) > 0,
     "text": lambda v, *_: isinstance(v, str) and v != "",
     "ms": lambda v, raw, *_: raw.isdigit() and _number(0, 60000)(v, raw),
+    "data_file": lambda v, raw, _, clock: bool(re.fullmatch(r"\w+_<flush>\.parquet", mask_stamp(v, clock))),
     "file_mb": lambda v, raw, _, clock: bool(_NUM.fullmatch(raw)) and float(raw) * 1048576 in clock.sizes,
     "token": _rx(r"[A-Za-z0-9_\-]{43}="),           # 32 random bytes, base64url
     "cq_id": _rx(r"cq-exec-[0-9a-f]{8}"),
@@ -352,16 +354,21 @@ class Engine:
     """One server process in its own directory; every path default is relative,
     so the directory isolates config, storage, SQLite and temp files."""
 
-    def __init__(self, binary, rig, env):
+    def __init__(self, binary, rig, env, prefix=None):
         self.binary, self.rig, self.proc = str(Path(binary).resolve()), Path(rig), None
         self.port, self.moved = free_port(), lambda names: None
         self.env = {
             "PATH": "/usr/bin:/bin", "HOME": str(rig), "TZ": ZONE, "LANG": "en_US.UTF-8",
             "ARC_TELEMETRY_ENABLED": "false", "ARC_SERVER_HOST": "127.0.0.1",
             "ARC_AUTH_BOOTSTRAP_TOKEN": ADMIN, **env, "ARC_SERVER_PORT": str(self.port)}
+        self.bucket = None if prefix is None else s3.Bucket(free_port, prefix)
+        self.env |= self.bucket.env if self.bucket else {}
         self.rig.mkdir(parents=True, exist_ok=True)
 
     def start(self, timeout=30):
+        if self.bucket:                             # while it stands still, a bucket is the directory data/arc
+            self.bucket.load(self.rig / "data/arc")
+            s3.give_extensions(self.rig)
         with open(self.rig / "server.log", "ab") as log:
             self.proc = subprocess.Popen([self.binary], cwd=self.rig, env=self.env, stdin=subprocess.DEVNULL,
                                          stdout=log, stderr=log, start_new_session=True, umask=0o022)
@@ -383,6 +390,28 @@ class Engine:
 
     def stop(self, sig=signal.SIGTERM):
         """Returns an error text if the server did not stop cleanly."""
+        ran = self.proc
+        err = self._stop(sig)
+        if ran and self.bucket:
+            local = [str(p.relative_to(self.rig)) for p in (self.rig / "data/arc").rglob("*") if p.is_file()]
+            err = err or (f"files in the local storage directory: {local}" if local else None)
+            try:
+                err = "; ".join(filter(None, (err, self.bucket.save(self.rig / "data/arc")))) or None
+            except (OSError, ValueError) as e:      # what the server did wrong first counts more
+                err = f"{err or 'server stopped'}; then: {e}"
+            if not err:
+                s3.keep_extensions(self.rig)
+        return err
+
+    def close(self):
+        """Stop it, and give up its bucket."""
+        try:
+            self.stop()
+        finally:
+            if self.bucket:
+                self.bucket.close()
+
+    def _stop(self, sig):
         p, self.proc = self.proc, None
         with LIVE_LOCK:
             LIVE.discard(self)
@@ -429,13 +458,18 @@ FLUSH_STAMP = re.compile(r"_(\d{8}_\d{6})_(\d{9}|\d{19})(?=[_.])")     # flushed
 AGED = 2 * 86400
 
 
+def data_files(root):
+    """Not the anchors under _schema and the like, also below a storage prefix."""
+    return [p for p in sorted(Path(root).rglob("*.parquet")) if not any(x.startswith("_") for x in p.relative_to(root).parts[:-1])]
+
+
 def age_files(root):
     """Move the times in data files' names back by two days: compaction leaves
     young files alone. Only while no server runs. Returns {old path: new path}."""
     def sub(m):
         t = datetime.datetime.strptime(m[1] + "+0000", "%Y%m%d_%H%M%S%z") - datetime.timedelta(seconds=AGED)
         return t.strftime("_%Y%m%d_%H%M%S_") + m[2]
-    moved = {p: p.with_name(FLUSH_STAMP.sub(sub, p.name)) for p in sorted(Path(root).glob("[!_]*/**/*.parquet"))}
+    moved = {p: p.with_name(FLUSH_STAMP.sub(sub, p.name)) for p in data_files(root)}
     for old, new in moved.items():
         old.rename(new)
     return moved
@@ -501,14 +535,17 @@ def wal_files(rig, clock):
         [name(f), f"{f.stat().st_mode & 0o7777:o}", size(f)] for f in root.iterdir())
 
 
-def rig_problems(rig, wal=False):
+def rig_problems(rig, wal=False, bucket=False, killed=False):
     out = []
     for p in sorted(Path(rig).rglob("*")):
         name = str(p.relative_to(rig))
-        if not EXPECTED.fullmatch(name) and not (wal and re.fullmatch(r"data/wal(/.*)?", name)):
+        if not EXPECTED.fullmatch(name) and not (wal and re.fullmatch(r"data/wal(/.*)?", name)) and not (bucket and re.fullmatch(r"\.duckdb(/.*)?", name)):
             out.append(f"unexpected file or directory {name}")
-        if p.is_file() and any(t.encode() in p.read_bytes() for t in (ADMIN, OTHER_ADMIN)):
-            out.append(f"an admin token is in {name}")
+        # Go Arc keeps copies of the schema anchors in arc-uploads/schema.
+        if re.match(r"\.tmp/(?!arc-uploads/schema/)", name) and p.is_file() and not killed:
+            out.append(f"temporary file {name}")
+        if p.is_file() and any(t.encode() in p.read_bytes() for t in (ADMIN, OTHER_ADMIN, s3.SECRET)):
+            out.append(f"an admin token or the S3 secret is in {name}")
     db = Path(rig) / "data/arc.db"
     if db.exists() and db.stat().st_mode & 0o777 != 0o600:
         out.append(f"data/arc.db has mode {db.stat().st_mode & 0o777:o}, not 600")
@@ -595,7 +632,7 @@ def snapshot(root, cli, clock=None):
                     kv["value"] = arrow_schema(kv["value"])
                 except Exception as e:              # any damage at all
                     kv["value"] = f"unreadable: {type(e).__name__}: {e}"
-        if not entry["path"].startswith("_schema/"):
+        if "_schema" not in entry["path"].split("/"):
             # Go Arc orders a data file's columns by map iteration, so it varies
             # from run to run. The anchors under _schema/ have a fixed order.
             if all(c["num_children"] is None for c in entry["schema"][1:]):
@@ -610,8 +647,9 @@ def snapshot(root, cli, clock=None):
 # -------------------------------------------------------------------- cases
 
 STEP_KEYS = {"req", "auth", "headers", "body", "json", "msgpack", "hex", "gzip", "as", "status", "capture",
-             "normalise", "sql", "db", "lp", "flush", "restart", "note", "wait", "upload", "age", "prom"}
-CASE_KEYS = {"id", "status", "about", "env", "disk", "step", "cross", "back", "live", "db", "kill"}
+             "normalise", "sql", "db", "lp", "flush", "restart", "note", "wait", "upload", "age", "prom", "object",
+             "copy"}
+CASE_KEYS = {"id", "status", "about", "env", "disk", "step", "cross", "back", "live", "db", "kill", "s3"}
 
 
 def load_cases(patterns):
@@ -632,6 +670,8 @@ def load_cases(patterns):
                     if "${" in s["prom"]:
                         sys.exit(f"{where}: no variables in prom, whose lengths are fixed before they are filled in")
                     remote_write(json.loads(s["prom"]))
+                if ({"object", "copy"} & set(s)) and "s3" not in c:
+                    sys.exit(f"{where}: object and copy need s3")
                 if set(s) - STEP_KEYS:
                     sys.exit(f"{where}: unknown step keys {sorted(set(s) - STEP_KEYS)}")
                 up = s.get("upload", {"text": ""})
@@ -784,6 +824,14 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
             out.append({"restart": step.get("restart", "age"), "error": err})
             continue
         time.sleep(step.get("wait", 0))
+        if "object" in step or "copy" in step:
+            if "copy" in step:
+                engine.bucket.copy(*step["copy"])
+            for key, text in step.get("object", {}).items():
+                for i in range(text if isinstance(text, int) else 1):
+                    engine.bucket.call("PUT", key.replace("{}", str(i)), b"x" if isinstance(text, int) else text.encode(), headers={"content-type": "text/plain"})
+            out.append({"bucket": {k: step[k] for k in ("copy", "object") if k in step}})
+            continue
         method, path, headers, body = build_request(step)
         rec = {"request": {"method": method, "path": path, "headers": headers, **text_or_b64("body", body)}}
         out.append(rec)
@@ -798,7 +846,7 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
             if strict:
                 raise Mismatch(f"step {n + 1}: {rec['error']}")
             continue
-        clock = Clock(since=since, sizes=parquet_sizes(rig))
+        clock = Clock(since=since, sizes=engine.bucket.sizes() if engine.bucket else parquet_sizes(rig))
         try:
             body_rec = decode_binary(dict(r.headers), r.body, step.get("normalise", {}), clock, str(rig), engine.polls)
             if body_rec is None and re.match(r"/(api/v1/)?metrics\b", path):
@@ -811,6 +859,8 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
         if "body" in body_rec:
             text = body_rec["body"].replace(str(rig), "${rig}")
             text = text.replace("proto:\u00a0", "proto: ")    # which space it is depends on the build of Go Arc
+            if engine.bucket:
+                text = text.replace(engine.bucket.name, "${bucket}")
             for name, path_ in step.get("capture", {}).items():
                 try:
                     v = json.loads(text)
@@ -833,7 +883,7 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
 def run_case(case, binary, rig, cli, strict, keep_data=None):
     """Steps on a fresh server, then stop it and read what it left on disk."""
     result = {"steps": [], "problems": []}
-    engine = Engine(binary, rig, case.get("env", {}))
+    engine = Engine(binary, rig, case.get("env", {}), case.get("s3"))
     try:
         engine.start()
         result["steps"] = run_steps(engine, case["step"], {"admin": ADMIN}, rig, strict)
@@ -848,7 +898,7 @@ def run_case(case, binary, rig, cli, strict, keep_data=None):
     except OSError as e:                            # keep the steps that did run
         result["problems"].append(clip(str(e), 700))
     finally:
-        engine.stop()
+        engine.close()
     return result
 
 
@@ -857,7 +907,7 @@ def finish(engine, case, rig, cli, result, clock=None, kill=False):
     wal = case.get("env", {}).get("ARC_WAL_ENABLED") == "true"
     if err:
         result["problems"].append(f"stop: {err}")
-    result["problems"] += rig_problems(rig, wal)
+    result["problems"] += rig_problems(rig, wal, bool(engine.bucket), kill)
     if wal:
         try:
             result["wal"] = wal_files(rig, clock or Clock())
@@ -866,6 +916,11 @@ def finish(engine, case, rig, cli, result, clock=None, kill=False):
     if case["disk"] and not kill:                   # how far a killed server got is chance
         try:
             result["disk"] = snapshot(Path(rig) / "data/arc", cli, clock)
+            if engine.bucket:                       # it has no directories and no modes
+                result["disk"] = [{k: v for k, v in e.items() if k != "mode"} for e in result["disk"] if not e["path"].endswith("/")]
+                types = {mask_stamp(k, clock or Clock()): t for k, t in engine.bucket.types.items()}
+                for e in result["disk"]:
+                    e["content_type"] = types[e["path"]]
         except (OSError, subprocess.SubprocessError, ValueError) as e:
             result["problems"].append(f"disk: {clip(str(e), 500)}")
 
@@ -894,7 +949,7 @@ def run_cross(case, binary, rig, data, cli, strict, recorded=None):
     time.sleep(1.1)                                 # so that no stored time is in the first second
     since = int(time.time()) if recorded else None
     result = {"steps": [], "problems": []}
-    engine = Engine(binary, rig, case.get("env", {}))
+    engine = Engine(binary, rig, case.get("env", {}), case.get("s3"))
     try:
         engine.start()
         result["steps"] = run_steps(engine, case["cross"], {"admin": ADMIN}, rig, strict, since)
@@ -902,7 +957,7 @@ def run_cross(case, binary, rig, data, cli, strict, recorded=None):
     except OSError as e:
         result["problems"].append(clip(str(e), 700))
     finally:
-        engine.stop()
+        engine.close()
     return result
 
 
@@ -924,7 +979,7 @@ class Stored:
 
     def data_files(self):
         root = self.data / "arc"
-        return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).digest() for p in root.glob("[!_]*/**/*.parquet")}
+        return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).digest() for p in data_files(root)}
 
     def rows(self):
         path = self.data / "arc.db"
@@ -980,7 +1035,7 @@ def run_swap(case, binaries, rig, cli, strict, seed=None, recorded=None, keep=No
             if recorded and since is None:
                 since = int(time.time())
         r = out[phase] = {"steps": [], "problems": []}
-        engine = Engine(binary, rig, env)
+        engine = Engine(binary, rig, env, case.get("s3"))
         try:
             if phase != "step":
                 stored = Stored(rig, case.get("db", ()), stored.recorded if stored else bool(recorded) or ())
@@ -1003,7 +1058,7 @@ def run_swap(case, binaries, rig, cli, strict, seed=None, recorded=None, keep=No
             r["problems"].append(clip(str(e), 700))
             break                                   # the next engine would get a half-written directory
         finally:
-            engine.stop()
+            engine.close()
         if keep and phase == "step":
             copy_data(Path(rig) / "data", keep, True)
             private(keep, rig, cli)
@@ -1024,7 +1079,7 @@ def copy_seed(seed, rig, empty=()):
 def private(data, rig, cli):
     """Refuse to record a directory that names this machine, its user or a path.
     Parquet pages are compressed, so disk contents are searched as text too."""
-    words = {str(rig), str(Path.home()), tempfile.gettempdir(), os.path.realpath(tempfile.gettempdir()), getpass.getuser(), socket.gethostname().split(".")[0], "arcx", ADMIN, OTHER_ADMIN}
+    words = {str(rig), str(Path.home()), tempfile.gettempdir(), os.path.realpath(tempfile.gettempdir()), getpass.getuser(), socket.gethostname().split(".")[0], "arcx", ADMIN, OTHER_ADMIN, s3.SECRET}
     for p in sorted(Path(data).rglob("*")):
         text = p.read_bytes() if p.is_file() else b""
         if p.suffix == ".parquet":
@@ -1114,6 +1169,10 @@ def compare_steps(want, got, label="", exceptions=(), used=None):
             if g.get("error") != w.get("error"):
                 diffs.append(f"{tag} restart: {g.get('error')}")
             continue
+        if "bucket" in w:
+            if w != g:
+                diffs.append(f"{tag}: the case changed since it was recorded; run record")
+            continue
         tag += f" {w['request']['method']} {w['request']['path']}"
         if w["request"] != g.get("request", w["request"]):
             diffs.append(f"{tag}: the case changed since it was recorded; run record")
@@ -1183,7 +1242,7 @@ def record_swap(case, go, root, cli, tmp):
     doc = {"case": case["name"], "about": case.get("about", ""), "reference": REFERENCE, "recorded_at": int(now),
            "env": case.get("env", {}), "seed": bool(kept),
            "empty": sorted(str(p.relative_to(kept)) for p in kept.rglob("*") if p.is_dir() and not any(p.iterdir())) if kept else [], **({"kill": True} if case.get("kill") else {}),
-           "phases": {k: {x: v for x, v in r[k].items() if x != "problems"} for k in PHASES}}
+           **({"s3": case["s3"]} if "s3" in case else {}), "phases": {k: {x: v for x, v in r[k].items() if x != "problems"} for k in PHASES}}
     old = json.loads(path.read_text()) if path.exists() else None
     try:
         same = old is not None and timeless_swap(case, old) == timeless_swap(case, doc)
@@ -1206,8 +1265,8 @@ def timeless_swap(case, doc):
 
 def check_swap(case, args, path, data, rig):
     want = json.loads(path.read_text())
-    if (want["env"], want["seed"], want.get("kill", False), sorted(want["phases"]["back"].get("db", {}))) != (
-            case.get("env", {}), data.is_dir(), case.get("kill", False), sorted(case.get("db", []))):
+    if (want["env"], want["seed"], want.get("kill", False), want.get("s3"), sorted(want["phases"]["back"].get("db", {}))) != (
+            case.get("env", {}), data.is_dir(), case.get("kill", False), case.get("s3"), sorted(case.get("db", []))):
         return ["the case changed since it was recorded; run record"], []
     masked, diffs = timeless_swap(case, want), []
     mine = [e for e in args.exceptions if e["case"] in (case["name"], case["name"].removesuffix("+live"))]
@@ -1245,7 +1304,7 @@ def record_case(case, go, root, cli, tmp):
         raise Mismatch("; ".join(r["problems"]))
     doc = {"case": case["name"], "about": case.get("about", ""), "reference": REFERENCE, "recorded_at": int(now),
            "env": case.get("env", {}), **{k: r[k] for k in ("steps", "disk", "db", "wal") if k in r},
-           **({"kill": True} if case.get("kill") else {})}
+           **({"kill": True} if case.get("kill") else {}), **({"s3": case["s3"]} if "s3" in case else {})}
     if kept:
         private(kept, rig, cli)
         x = run_cross(case, go, str(rig) + "-cross", kept, cli, True, now)
@@ -1281,8 +1340,8 @@ def check_case(case, args, root, tmp):
     if "half" in case:
         return check_swap(case, args, path, data, Path(tmp) / case["name"].replace("/", "-"))
     want = json.loads(path.read_text())
-    if (want["env"], "disk" in want, sorted(want.get("db", {})), "cross" in want, want.get("kill", False)) != (
-            case.get("env", {}), case["disk"] and not case.get("kill"), sorted(case.get("db", [])), "cross" in case, case.get("kill", False)):
+    if (want["env"], "disk" in want, sorted(want.get("db", {})), "cross" in want, want.get("kill", False), want.get("s3")) != (
+            case.get("env", {}), case["disk"] and not case.get("kill"), sorted(case.get("db", [])), "cross" in case, case.get("kill", False), case.get("s3")):
         return ["the case changed since it was recorded; run record"], []
     mine = [e for e in args.exceptions if e["case"] == case["name"]]
     rig = Path(tmp) / case["name"].replace("/", "-")
@@ -1353,6 +1412,9 @@ def cmd_check(args, cases):
         todo = [c for c in cases if c.get("half") != "live" or args.go]
         if len(todo) < len(cases):
             print(f"{len(cases) - len(todo)} live halves of swap cases are not run: they need --go")
+        if any("s3" in c for c in todo) and not s3.weed():
+            print(f"{sum('s3' in c for c in todo)} cases on S3 are not run: they need SeaweedFS (scripts/fetch-seaweedfs.sh)")
+            todo, exit_code = [c for c in todo if "s3" not in c], int(args.strict)
         for c, r, e in pooled(todo, args.jobs, lambda c: check_case(c, args, root, tmp)):
             diffs, notes = r if r else ([f"harness error: {type(e).__name__}: {e}"], [])
             expected = "pass" if args.reference else c["status"]

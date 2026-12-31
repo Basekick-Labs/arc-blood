@@ -4,7 +4,7 @@
 Needs no server and no DuckDB: it damages the recorded answers and checks that
 each damage is reported. Run: python3 test_conform.py
 """
-import copy, datetime, email.utils, gzip, json, re, socket, sqlite3, struct, tempfile, threading, time, unittest
+import copy, datetime, email.utils, gzip, json, re, socket, sqlite3, struct, tempfile, threading, time, unittest, unittest.mock
 from pathlib import Path
 
 import conform as c
@@ -301,6 +301,48 @@ class RemoteWrite(unittest.TestCase):
         self.assertEqual(c.snappy_stored(b""), b"\0")
         b = bytes(range(130))
         self.assertEqual(c.snappy_stored(b), b"\x82\x01" + b"\xec" + b[:60] + b"\xec" + b[60:120] + b"\x24" + b[120:])
+
+
+@unittest.skipUnless(c.s3.weed(), "needs SeaweedFS")
+class Bucket(unittest.TestCase):
+    def test_bucket_is_a_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "arc"
+            names = ["_schema/s/m.parquet", "p/_schema/s/m.parquet", "p/s/m/2023/a b+ü%.parquet", "p/s/m/b.parquet", "p/s/n/.x", "p2/s/m/c.parquet"]
+            for n in names:
+                (root / n).parent.mkdir(parents=True, exist_ok=True)
+                (root / n).write_bytes(n.encode())
+            b = c.s3.Bucket(c.free_port, "p")
+            try:
+                b.call("PUT", "gone", b"x")
+                b.load(root)
+                self.assertFalse(root.exists())
+                self.assertEqual(sorted(b.list()), sorted(names))
+                self.assertEqual(b.sizes() - {len(names[5])}, {len((names[2] + names[3]).encode())})
+                b.copy("p/s/", "q/")
+                self.assertIsNone(b.save(root))
+                files = {str(p.relative_to(root)): p.read_bytes().decode() for p in root.rglob("*") if p.is_file()}
+                self.assertEqual(files, {**{n: n for n in names}, **{"q/" + n[4:]: n for n in names if n.startswith("p/s/")}})
+                with self.assertRaises(OSError):
+                    b.copy("none", "x")
+                for method, key, query in (("PUT", "p/s/", ()), ("POST", "big", [("uploads", "")])):
+                    b.call(method, key, query=query)
+                self.assertIn("has no file name", b.save(root))
+                self.assertIn("neither completed nor aborted: [b'big']", b.save(root))
+            finally:
+                b.close()
+            with self.assertRaises(OSError):
+                b.list()
+
+
+class Extensions(unittest.TestCase):
+    def test_only_extensions_are_kept(self):
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(c.s3, "EXTENSIONS", Path(tmp) / "kept"):
+            for n in ("extensions/v1/os/httpfs.duckdb_extension", "stored_secrets/x", "extensions/v1/os/other"):
+                (Path(tmp) / "home/.duckdb" / n).parent.mkdir(parents=True, exist_ok=True)
+                (Path(tmp) / "home/.duckdb" / n).write_text(n)
+            c.s3.keep_extensions(Path(tmp) / "home")
+            self.assertEqual([p.name for p in (Path(tmp) / "kept").rglob("*") if p.is_file()], ["httpfs.duckdb_extension"])
 
 
 class Swap(unittest.TestCase):

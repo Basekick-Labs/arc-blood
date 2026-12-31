@@ -77,6 +77,7 @@ Things an implementer would probably get wrong:
 
 | File | Cases | Covers |
 |---|---:|---|
+| `s3.toml` | 7 | storage on S3: writes, queries, a restart, a prefix, names that start alike, objects Arc did not write, more than 1000 objects, a damaged object, and changing the binary on a compacted day |
 | `swap.toml` | 7 | changing the binary on the same data, there and back: rows, a kill, tokens, compacted days, late rows after compaction, retention, a continuous query |
 | `milestone-1.toml` | 4 | the first shared target: bootstrap token, write, flush, query, JSON answer |
 | `health.toml` | 4 | health, readiness, routing, auth off |
@@ -95,7 +96,7 @@ Things an implementer would probably get wrong:
 
 The history of a failed continuous query holds DuckDB's own message, and is compared exactly: both engines use DuckDB 1.5.6. Changing that version means recording again.
 
-Not covered yet: swapping with an Arc older than the reference, that a change moves `updated_at`, a continuous query on the Iceberg database, the remote write limits on series, samples, labels and cells, the entries of `/api/v1/logs`, points of the metrics time series, a damaged or full WAL, compaction beyond what the `swap` cases do, scheduled runs of retention and continuous queries, deletes by row, S3 and Azure, clusters, TLS, load and concurrency.
+Not covered yet: swapping with an Arc older than the reference, that a change moves `updated_at`, a continuous query on the Iceberg database, the remote write limits on series, samples, labels and cells, the entries of `/api/v1/logs`, points of the metrics time series, a damaged or full WAL, compaction beyond what the `swap` cases do, scheduled runs of retention and continuous queries, deletes by row, S3 failures (wrong keys, no bucket, an outage) and stores other than SeaweedFS, Azure, GCS, clusters, TLS, load and concurrency.
 
 ## Slices
 
@@ -103,8 +104,20 @@ Not covered yet: swapping with an Arc older than the reference, that a change mo
 2. CI: `test_conform.py` and `check --strict --bin target/arc` with the pinned DuckDB CLI. **Done.**
 3. Decode MessagePack query answers; compare Arrow IPC answers by schema and rows. **Done**, except values in zstd answers.
 4. WAL recovery cases. **Done.** Retention cases. **Done.** Compaction cases with their unit; the `swap` cases already run hourly, repeated and daily compactions.
-5. S3 against a local SeaweedFS.
+5. S3 against a local SeaweedFS. **Done.**
 6. Imports, metrics, Prometheus remote write. **Done.**
 7. Generated line protocol and SQL, compared with `--live`.
 
 Each unit owner adds cases to their own file and records them; the harness changes only here.
+
+## S3
+
+One SeaweedFS runs for the whole harness, and every server directory gets its own bucket. Before a server starts, the harness moves `data/arc` into the bucket. After it stops, the harness copies the bucket back. So the disk checks, `age`, `restart` and the swap cases work as they do on a local disk. A file that the server itself leaves in `data/arc` is a failure.
+
+- SeaweedFS makes seven volumes for a new bucket, during its first upload. Under load that took up to 29 seconds, and Go Arc waits 10 for its write check at start. The harness sets this to one volume, and uploads and deletes one object before a server starts.
+- SeaweedFS creates a missing bucket on the first upload. AWS does not, so no case covers a missing bucket.
+- SeaweedFS keeps listing the empty directory of a measurement whose last object was deleted. S3 does not. So the cases leave an object in every measurement that they list later.
+- SeaweedFS accepts requests signed for any region, and nothing shows whether a server skipped the write check at start. The cases do not notice either.
+- An upload that is neither completed nor aborted is a failure.
+- DuckDB downloads `httpfs` and `aws` into `$HOME/.duckdb`. The harness keeps it in `target/duckdb-extensions` and gives every later server a copy.
+- Without a `weed` binary the S3 cases do not run. `--strict` then fails.
