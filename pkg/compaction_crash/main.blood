@@ -63,10 +63,15 @@ fn number(name: str) -> u64 needs { std.sys.Env } { std.num.parse_u64(std.sys.En
 /// `compact --job-stdin` is the child, with `CRASH_AT` for the disk call to die at (or to hang at, with `CRASH_WAIT`), and `CRASH_PID`
 /// for a file that gets its process id. `server ROOT TEMP` is a server that starts, recovers and
 /// compacts `db/cpu/2026/03/01`. `PROGRAM` takes the place of the child, and `LIMIT_MS` is its time limit. With `READ` set to 1 it also
-/// counts the rows as a query would, after its start and while the child hangs.
+/// counts the rows as a query would, after its start and while the child hangs. With 2 a query begins
+/// before the job and still reads after the job has published. `SERVER_CRASH_AT` is the disk call of
+/// the server itself to die at.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, duckdb.Native, std.Log.Null } {
-        if (std.sys.Env.arg(0) ?? "") != "compact" { return server() }
+        if (std.sys.Env.arg(0) ?? "") != "compact" {
+            let own = std.sync.Shared.new_atomic<u64>(0)
+            return provide { CrashFs(number("SERVER_CRASH_AT"), "", move own) } { server() }
+        }
         if std.sys.Env.var("CRASH_PID") is .Some(path) {
             let _: Option<()> = try std.sys.Fs.write("$path.new", std.bytes.of_str("${std.sys.Process.pid()}"))
             let _: Option<()> = try std.sys.Fs.rename("$path.new", path)
@@ -84,7 +89,7 @@ fn server() -> u8 needs { std.Log, duckdb.Native, std.sys.Poll, std.sys.Env, std
     let text = try {
         provide {
             storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), storage.NameTime.Live,
-            compaction.FileLocks.Live(compaction.child_lock(root)), compaction.OpenJobs.Live,
+            compaction.FileLocks.Live(compaction.child_lock(root)), compaction.OpenJobs.Live, compaction.Readers.Live(std.time.millis(0)),
         } { cycle(root, temp)? }
         return 0
     } catch {
@@ -110,9 +115,35 @@ fn read_all(root: str) -> str needs { compaction.OpenJobs, duckdb.Native, std.sy
     } catch { duckdb.Error { message, .. } => "read failed: $message" }
 }
 
+/// A query that has listed its files before the output of a job is there. It reads them when it is, and
+/// again a while later. `amid`: it enters only when the job
+/// has its manifest.
+fn long_query(root: str, files: Vec<str>, amid: bool)
+    needs { storage.Storage, compaction.Readers, duckdb.Native, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+{
+    while amid && (storage.Storage.list_keys(.Hot, "_compaction_state/") ?? []).is_empty() { std.sys.Clock.sleep(std.time.millis(1)) }
+    let reading = compaction.Readers.enter(["db/cpu/"])
+    defer compaction.Readers.leave(move reading)
+    let paths = std.text.join(files.map({ f => duckdb.literal("$root/$f") }), ", ")
+    for _ in 0..2000 {
+        let now = storage.Storage.list_keys(.Hot, "db/cpu/2026/03/01/") ?? []
+        if now.filter({ f => f.ends_with("_daily.parquet") }).len() > 0 { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    for _ in 0..3 {
+        let text = try {
+            let db = duckdb.open()?
+            defer duckdb.close(db)
+            duckdb.scalar_text(db, "SELECT count(*) || ' ' || count(DISTINCT id) FROM read_parquet([$paths], union_by_name = true)")?
+        } catch { duckdb.Error { message, .. } => "failed: $message" }
+        say("long $text")
+        std.sys.Clock.sleep(std.time.millis(150))
+    }
+}
+
 /// One hold for recovery and for every part of a split job, as the real server does it.
 fn cycle(root: str, temp: str)
-    needs { storage.Storage, storage.NameTime, compaction.FileLocks, compaction.OpenJobs, duckdb.Native, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    needs { storage.Storage, storage.NameTime, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, duckdb.Native, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
     fails { storage.Error, compaction.Busy, std.tasks.Cancelled, std.sys.IoError }
 {
     let hold = compaction.FileLocks.hold("", std.time.seconds(30))?
@@ -124,6 +155,21 @@ fn cycle(root: str, temp: str)
     compaction.OpenJobs.sync(hold)
     let files = storage.Storage.list_keys(.Hot, "db/cpu/2026/03/01/")?
     if files.len() < 2 { return }
+    if number("READ") != 2 && number("READ") != 4 { return compact(root, temp, files)? }
+    let amid = number("READ") == 4
+    scope {
+        let query = fork { long_query(root, files, amid) }
+        while !amid && compaction.Readers.usage("db/cpu/", compaction.Readers.moment()) == .Free { std.sys.Clock.sleep(std.time.millis(1)) }
+        let done = try compact(root, temp, files)
+        query.join()
+        done?
+    }
+}
+
+fn compact(root: str, temp: str, files: Vec<str>)
+    needs { storage.Storage, storage.NameTime, compaction.OpenJobs, compaction.Readers, duckdb.Native, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
     let program = std.sys.Env.var("PROGRAM") ?? std.sys.Process.self_path()?
     let batch: u64 = 0
     let hangs = std.sys.Env.var("CRASH_WAIT") ?? "/nowhere"
@@ -142,6 +188,9 @@ fn cycle(root: str, temp: str)
             // The child hangs in a disk call. What does a query see now?
             if number("READ") == 1 && (std.sys.Fs.exists(hangs) ?? false) {
                 say(read_all(root))
+                let _: Option<()> = try std.sys.Fs.remove(hangs)
+            }
+            if number("READ") == 4 && compaction.Readers.usage("db/cpu/", compaction.Readers.moment()) != .Free {
                 let _: Option<()> = try std.sys.Fs.remove(hangs)
             }
             false

@@ -172,18 +172,19 @@ Optional: `error`, `misfiled_inputs`, `manifest_path`. The parent adds `metrics`
 
 `run_in_child` starts this binary, and `child_main` is what runs in it. Local storage only so far.
 
-- The request has the names above and one more, `stop_at_eof`: the parent keeps standard input open until the child has ended. Unknown names are ignored. Without `stop_at_eof` the end of the input means nothing, so a request can come from a file.
+- The request has the names above and two more. `stop_at_eof`: the parent keeps standard input open until the child has ended. `leave_inputs`: the child stops when its output is published, and the parent deletes the inputs and the manifest. Unknown names are ignored. Without `stop_at_eof` the end of the input means nothing, so a request can come from a file.
 - The result has the names above except `metrics` and `manifest_path`, with every field always present, and `outcome`, `held`, `open`, `repeated_rows` and `notes`. The child logs nothing: what is worth a line is in `notes`. Errors of the setup go to standard error with exit code 1. The text after `invalid job config:` is the port's own.
 - **By hand** (without `stop_at_eof`) a job runs only while no server has a hold and no other job runs, or it ends with `the storage is in use by a server or another compaction job` and exit code 1. It keeps them away in turn: a server gets `Busy` until it is over. For this every hold keeps `{storage}/.compaction-jobs-held.lock` locked (shared), and the job takes it exclusively.
 - **The child keeps `{storage}/.compaction-jobs.lock` locked (shared) while it runs.** The kernel frees the lock when it ends in any way. It is next to the data because the temporary directory can be another one after a restart.
 - **A stop** is SIGTERM, SIGINT, or, with `stop_at_eof`, the end of the input, which means that the parent is gone. It is heeded during the merge and before the manifest is written, and the outcome is `stopped`. After that the job goes on to its end.
 - **The parent kills the child** (SIGKILL) at the time limit or when it is told to stop. The limit also counts while the child does not read its request. That is not a failure to retry: the outcome is `Stopped`, or `Failed` with `open` when a manifest is there.
-- **After any end without a result the parent looks at storage.** If there is a manifest of this job or for one of its files, or storage cannot say, the job is `open`: its output may be there. An open job is never split or tried again before recovery. Without a manifest and without any of the files, the job had finished: the outcome is `Merged`, and the byte counts of the inputs are missing. The parent then removes the job's temporary directory.
+- **After any end without a result the parent looks at storage.** If there is a manifest of this job or for one of its files, or storage cannot say, the job is `open`: its output may be there. An open job is never split or tried again before recovery. The parent then removes the job's temporary directory.
+- **After a published output the parent deletes the inputs**, then the manifest. First it waits for the queries that began before the output was there (`Readers`, section 11). That time does not count for the job's limit, and the child has ended by then. When the parent is told to stop meanwhile, the inputs and the manifest stay for recovery.
 - `run_split` splits as section 8 says, under one hold for all parts. It ends at the first job that failed for good, was stopped, was held or is open.
 
 **When the server dies and its child does not.** The hold in `FileLocks` died with the server. So a new server gives no hold, to anyone, until the lock file was free once. Recovery, jobs, DELETE and retention wait for the old child this way, and get `Busy` when it takes longer than they can wait. A child that hangs for ever blocks them for ever, and has to be killed by hand (`arc compact --job-stdin` in the list of processes); the reason in `Busy` names it. Two servers on one storage are not supported. Neither is a network file system without `flock`.
 
-Kills are tested on a real child in `pkg/compaction_crash`: at each call that writes, syncs, renames or removes a file; and with a child that hangs in each of them until its server dies or its time is over. Every row is counted afterwards, and also as a query sees it: while the child hangs, and after a kill before recovery. CI runs these. Kills at random moments, which also hit DuckDB's own writes, are run by hand.
+Kills are tested on a real child in `pkg/compaction_crash`: at each call that writes, syncs, renames or removes a file; the same for the calls of the server itself, which deletes the inputs; while the server waits for a query; and with a child that hangs in each of them until its server dies or its time is over. Every row is counted afterwards, and also as a query sees it: while the child hangs, and after a kill before recovery. CI runs these. Kills at random moments, which also hit DuckDB's own writes, are run by hand.
 
 ## 6. The job
 
@@ -352,18 +353,28 @@ Role gate and compactor lease (503 bodies `A/compaction.go:100-116`, plus `role_
   - `excluded`: storage keys. Once a job's output is in storage, these are its inputs, until `finish`. A file that the job was given but did not merge is not among them. When the output has another size than the manifest records and all inputs are there, it is the output, since recovery would delete it.
   - `changes`: goes up when a job of the measurement is over.
   - `refuse`: set when rows may count twice and nobody can tell which. The query answers 503 with this text. It ends by itself, and the log has the text once. The reasons: `sync` has not run yet, a manifest cannot be read (see below), or storage does not answer about a job's files. The first of these is not logged here: whoever waits for the hold logs the reason that `Busy` gives, and keeps trying.
-- A query takes the view before it runs, and again when DuckDB has read the last row. If they differ, it starts again. It also starts again when DuckDB misses a file, since a job deletes inputs that were listed before.
+- A query takes the view, lists the files, and takes the view again. If they differ, it repeats that. See `Readers`.
 - `is_open` says that an answer must not be cached. `generation` is for a cache of planned statements.
 - `run_in_child` calls `begin` and `finish`. It chooses the name of the output and sends it as `output_name`, so that queries know it before the file exists.
 - `sync(hold)` reads all manifests, at the start and after each recovery. It needs a hold because a child of an earlier server can still publish, and the first hold waits for such children. Until then queries of stored tables are refused. A child stops by itself soon after its server is gone, unless it hangs in a disk call.
 - `unread()` counts the manifests that cannot be read, for the metric `arc_compaction_open_jobs_unresolved`.
 
+**`Readers`** knows the queries that run, so that no compaction job deletes a file that one of them reads. The app provides `Readers.Live(limit)` once, with the time limit of queries.
+
+- A query calls `enter` with all its measurements, fixes its list of files as above, and gives DuckDB that list without the files in `excluded`. The names have to be listed one by one: DuckDB lists a pattern again when it executes. It calls `leave` when the last row is read, or when it ends in another way.
+- `wait_for_readers(prefix, stop)` waits for the queries that entered before the call and read files under the prefix. Later ones do not count, so a table that is always in use holds nothing up for ever. A job calls it after its output is published: whoever enters later finds the output and leaves the inputs out.
+- Recovery waits the same way before it deletes a file. One moment counts for all manifests, so the waits do not add up. When it has to delete an output that queries read, it first marks the manifest and tells `OpenJobs.distrust`, so that later queries read the inputs, and then waits again. `OpenJobs` remembers this until the job is over, so a later recovery does not trust the output either when the mark could not be written.
+- A job deletes the files that its manifest names, and only while the output has the recorded size. Otherwise, or when it is stopped during the wait, it ends as failed and `open`, and recovery settles it.
+- A query counts for the query limit and 5 s more, from `enter`. Without a limit it counts for 5 minutes from the start of the wait. Then its files go all the same. If it misses one it starts again or answers 503; when a part of the answer was sent already, the answer ends there.
+- The hold on the files lasts through the wait, so whoever needs a hold that conflicts waits too. For a job that is its measurement. For recovery it is the whole database, or everything.
+- Whoever has a `Reading` must not wait for a hold: the one who has the hold may be waiting for that query.
+- `enter`, `leave` and the other methods never wait.
+
 Known limits:
 
-- **Long queries:** each job that ends in a measurement makes the queries that ran meanwhile start again. A query that takes longer than the time between two jobs can use up its tries and get a 503.
-- **Failed publishing:** when the disk fails while the output is published, storage can remove it again. A query that listed it in that moment has rows twice.
+- **Failed publishing:** when the disk fails while the output is published, storage can remove it again. A query that listed it in that moment misses a file.
 - **Jobs by hand** (`arc compact`): a server does not know them. They only start while no hold exists, but a query can see their files twice.
-- **Open, before the server runs jobs:** the query unit has to use `OpenJobs`, a job has to wait with its deletes for the queries that began before its output was there, which ends the first limit, and a job by hand must be refused as long as a server runs.
+- **Open, before the server runs jobs:** everything that reads stored tables (the query unit, continuous queries) has to use `OpenJobs` and `Readers`, and a job by hand must be refused as long as a server runs.
 
 #### A manifest that cannot be read
 

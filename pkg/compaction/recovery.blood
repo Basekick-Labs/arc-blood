@@ -55,18 +55,24 @@ pub fn Outcome.counts(o: Outcome) -> bool {
 /// Goes through the manifests in scope and returns what happened to each. Between steps it asks
 /// `stop`, and returns early when that says so. It fails only when the manifests cannot be listed.
 ///
+/// It waits for queries that may read a file it deletes, but not longer than a query may take. Tell
+/// `OpenJobs` first, with `sync`, or queries can go on to read what is deleted here.
+///
 /// No job may run meanwhile, in this process or another. Between writing its manifest and publishing,
 /// a job looks like one that was never published, and it would lose its manifest here.
 pub fn recover(scope: Scope, stop: || -> bool from { stop }) -> Vec<Recovered>
-    needs { storage.Storage } fails { storage.Error }
+    needs { storage.Storage, OpenJobs, Readers, std.sys.Clock } fails { storage.Error }
 {
     let out: Vec<Recovered> = []
     if scope.databases is .Some(d) && d.is_empty() { return out }
+    // No job runs, so every output that there will be is there, and queries that enter later leave the
+    // inputs out. One moment for all manifests: the waits do not add up.
+    let moment = Readers.moment()
     for key in list_manifests()? {
         if stop() { return out }
         let undeletable: Vec<str> = []
         let created_at: Option<std.time.Timestamp> = .None
-        let outcome = try { recover_one(key, scope, mut created_at, mut undeletable, stop)? } catch {
+        let outcome = try { recover_one(key, scope, moment, mut created_at, mut undeletable, stop)? } catch {
             storage.Error { text, .. } => .Some(Outcome.Kept { reason: text }),
         }
         let .Some(outcome) = outcome else { continue }
@@ -81,10 +87,11 @@ pub fn recover(scope: Scope, stop: || -> bool from { stop }) -> Vec<Recovered>
 priv fn recover_one(
     key: str,
     scope: Scope,
+    moment: Moment,
     mut created_at: Option<std.time.Timestamp>,
     mut undeletable: Vec<str>,
     stop: || -> bool from { stop },
-) -> Option<Outcome> needs { storage.Storage } fails { storage.Error } {
+) -> Option<Outcome> needs { storage.Storage, OpenJobs, Readers, std.sys.Clock } fails { storage.Error } {
     let .Some(body) = read_if_there(key)? else { return .Some(.Gone) }
     let .Some(m) = Manifest.decode(body) else {
         if !scope.has_database(database_in_key(key)) { return .None }
@@ -117,15 +124,19 @@ priv fn recover_one(
     let .Some(size) = storage.Storage.size(.Hot, m.output_path)? else {
         return .Some(kept("output ${m.output_path} disappeared during the check"))
     }
+    if OpenJobs.is_distrusted(m.output_path) {
+        return .Some(discard(key, m, "output ${m.output_path} could not be made durable before", stop)?)
+    }
     if size != m.output_size.to_u64() {
-        return .Some(discard(key, m, "output ${m.output_path} has size $size, manifest records ${m.output_size}")?)
+        return .Some(discard(key, m, "output ${m.output_path} has size $size, manifest records ${m.output_size}", stop)?)
     }
     // The job can have ended between giving the output its name and making it durable. After a power
     // loss the output would be gone, and the inputs with it.
     if (try storage.Storage.sync(.Hot, m.output_path)) is .Err(e) {
         if e.kind == .ObjectNotFound { return .Some(kept("output ${m.output_path} disappeared during the check")) }
-        return .Some(discard(key, m, "output ${m.output_path} could not be made durable: ${e.text}")?)
+        return .Some(discard(key, m, "output ${m.output_path} could not be made durable: ${e.text}", stop)?)
     }
+    if wait_since(moment, "${m.database}/${m.measurement}/", stop) == .Stopped { return .Some(.Stopped) }
     let failed: u64 = 0
     for f in m.input_files {
         if stop() { return .Some(.Stopped) }
@@ -151,7 +162,7 @@ priv fn Scope.has_database(s: Scope, name: str) -> bool {
 /// inputs. Without this it could make the output durable at the second try, which proves nothing:
 /// the system can have dropped the bytes after the first. Use it only while all inputs are there.
 ///
-/// When this fails too, nothing remembers the failure.
+/// When this fails too, only `OpenJobs` can remember the failure, until the process ends.
 priv fn distrust(m: Manifest) needs { storage.Storage } {
     let marked = Manifest { output_size: i64.MAX, ..m.clone() }
     let _ = write_manifest(marked) catch { storage.Error { .. } => return }
@@ -159,7 +170,8 @@ priv fn distrust(m: Manifest) needs { storage.Storage } {
 
 /// Removes an output that cannot be trusted, so that the job runs again. When an input is missing, the
 /// output may hold the only copy of its rows, so nothing is deleted.
-priv fn discard(key: str, m: Manifest, why: str) -> Outcome needs { storage.Storage } fails { storage.Error } {
+priv fn discard(key: str, m: Manifest, why: str, stop: || -> bool from { stop }) -> Outcome
+    needs { storage.Storage, OpenJobs, Readers, std.sys.Clock } fails { storage.Error } {
     let missing: Vec<str> = []
     for f in m.input_files {
         match try storage.Storage.exists(.Hot, f) {
@@ -175,6 +187,9 @@ priv fn discard(key: str, m: Manifest, why: str) -> Outcome needs { storage.Stor
         return kept("$why, and ${missing.len()} of ${m.input_files.len()} inputs are not in storage$first; nothing deleted")
     }
     distrust(m)
+    // Until now queries may have read the output.
+    OpenJobs.distrust(m.output_path)
+    if wait_for_readers("${m.database}/${m.measurement}/", stop) == .Stopped { return .Stopped }
     // The output first: without its manifest it would be compacted together with its inputs.
     if (try storage.Storage.delete(.Hot, m.output_path)) is .Err(_) && !is_gone(m.output_path) {
         return kept("$why; the output could not be deleted")

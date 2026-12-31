@@ -1,0 +1,178 @@
+namespace compaction
+
+test "a wait looks only at queries that entered before it, of the same files" {
+    provide { std.sys.Host, Readers.Live(std.time.seconds(0)) } {
+        let start = Readers.moment()
+        let first = Readers.enter(["db/cpu/", "db/mem/"])
+        let moment = Readers.moment()
+        let later = Readers.enter(["db/cpu/", "db/disk/"])
+        for p in ["db/cpu/", "db/mem/", "db/", "db/cpu/2026/03/01/", ""] { assert Readers.usage(p, moment) == .Busy }
+        for p in ["db/disk/", "db/cp", "db2/cpu/"] { assert Readers.usage(p, moment) == .Free }
+        assert Readers.usage("db/cpu/", start) == .Free && Readers.usage("db/disk/", Readers.moment()) == .Busy
+        Readers.leave(move first)
+        assert Readers.usage("db/cpu/", moment) == .Free && Readers.usage("db/cpu/", Readers.moment()) == .Busy
+        Readers.leave(move later)
+        assert Readers.usage("", Readers.moment()) == .Free
+    }
+}
+
+/// Reads until `done` is set.
+fn read_until(done: std.sync.Shared<std.sync.Atomic<bool>>) needs { Readers, std.sys.Clock } {
+    let r = Readers.enter(["db/cpu/"])
+    defer Readers.leave(move r)
+    while !done.with({ d => d.load(.SeqCst) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+fn until_reading() needs { Readers, std.sys.Clock } {
+    while Readers.usage("db/cpu/", Readers.moment()) == .Free { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+test "a wait ends when the query leaves, or when it is told to stop" {
+    let done: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move done)
+    provide { std.sys.Host, std.tasks.PoolTasks, Readers.Live(std.time.seconds(0)) } {
+        assert wait_for_readers("db/cpu/") { true } == .Free
+        let asked: u64 = 0
+        let ended = scope {
+            let query = fork { read_until(done) }
+            until_reading()
+            assert wait_for_readers("db/mem/") { true } == .Free && wait_for_readers("db/cpu/") { true } == .Stopped
+            let w = wait_for_readers("db/cpu/") {
+                asked += 1
+                if asked == 3 { done.with({ d => d.store(true, .SeqCst) }) }
+                false
+            }
+            let _ = query.join()
+            w
+        }
+        assert ended == .Free && asked >= 3
+    }
+}
+
+test "a query whose time is over holds nothing up" {
+    provide { std.sys.Clock.Test, Readers.Live(std.time.seconds(10)) } {
+        let r = Readers.enter(["db/cpu/"])
+        std.sys.Clock.Test.advance(std.time.millis(14_999))
+        let before = Readers.usage("db/cpu/", Readers.moment())
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        let after = Readers.usage("db/cpu/", Readers.moment())
+        let waited = wait_for_readers("db/cpu/") { false }
+        // One that still has time comes first.
+        let young = Readers.enter(["db/cpu/"])
+        let both = Readers.usage("db/cpu/", Readers.moment())
+        Readers.leave(move r)
+        Readers.leave(move young)
+        assert before == .Busy && after == .Late && waited == .Late && both == .Busy
+    }
+    // Without a limit its time only runs while somebody waits.
+    provide { std.sys.Clock.Test, Readers.Live(std.time.seconds(0)) } {
+        let r = Readers.enter(["db/cpu/"])
+        std.sys.Clock.Test.advance(std.time.seconds(900))
+        let moment = Readers.moment()
+        let before = Readers.usage("db/cpu/", moment)
+        std.sys.Clock.Test.advance(std.time.seconds(300))
+        let after = Readers.usage("db/cpu/", moment)
+        Readers.leave(move r)
+        assert before == .Busy && after == .Late
+    }
+    assert patience_ns(std.time.seconds(0)) == 300_000_000_000 && patience_ns(std.time.seconds(-1)) == 300_000_000_000
+}
+
+test "recovery deletes nothing that a query reads" {
+    provide { std.sys.Host, OpenJobs.None, Readers.Live(std.time.seconds(0)) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } {
+            put(input_key(0), 1)?
+            put(input_key(1), 1)?
+            put(OUT, 5)?
+            record_of(5)?
+            // Only the wait asks more than once before the first delete.
+            assert recover_beside_query()? == .Stopped
+            assert storage.Storage.exists(.Hot, input_key(0))? && storage.Storage.exists(.Hot, input_key(1))?
+            assert recover(Scope {}) { false }?[0].outcome == .Finished && !storage.Storage.exists(.Hot, input_key(0))?
+        }
+    }
+}
+
+fn recover_beside_query() -> Outcome needs { storage.Storage, OpenJobs, Readers, std.sys.Clock } fails { storage.Error } {
+    let r = Readers.enter(["db/cpu/"])
+    defer Readers.leave(move r)
+    let asked: u64 = 0
+    let done = recover(Scope {}) { asked += 1; asked > 3 }?
+    done[0].outcome.clone()
+}
+
+/// A store that cannot make an output durable.
+layer Unsynced(marks: bool): storage.Storage needs { storage.Storage } {
+    let failed: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(false)
+    fn write(on: storage.StoreId, key: str, body: [u8]) fails { storage.Error } {
+        if !marks && failed.with({ f => f.load(.SeqCst) }) && key.starts_with("_compaction_state/") { fail storage.Error { kind: .Other, text: "no mark" } }
+        storage.Storage.write(on, key, body)?
+    }
+    fn sync(on: storage.StoreId, key: str) fails { storage.Error } {
+        // Only the first time: the second success proves nothing.
+        if key == OUT && !failed.with({ f => f.swap(true, .SeqCst) }) { fail storage.Error { kind: .Other, text: "no sync" } }
+        storage.Storage.sync(on, key)?
+    }
+    ..
+}
+
+test "queries leave an output before recovery deletes it" {
+    for marks in [true, false] {
+        provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Readers.Live(std.time.seconds(0)) } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close()?
+            provide { storage.Storage.Local(store_at(dir.path())) } { provide { Unsynced(marks) } { provide { OpenJobs.Live, FileLocks.Live("") } {
+                put(input_key(0), 1)?
+                put(input_key(1), 1)?
+                put(OUT, 5)?
+                record_of(5)?
+                sync_now()?
+                assert OpenJobs.view("db/cpu/").excluded == [input_key(0), input_key(1)]
+                // The manifest cannot always be marked. This query reads the output, so it must stay. The next one reads the inputs already.
+                assert recover_beside_query()? == .Stopped && storage.Storage.exists(.Hot, OUT)?
+                assert OpenJobs.view("db/cpu/").excluded == [OUT]
+                assert recover(Scope {}) { false }?[0].outcome is .Discarded { .. } && !storage.Storage.exists(.Hot, OUT)?
+                assert OpenJobs.view("db/cpu/").excluded.is_empty() && storage.Storage.exists(.Hot, input_key(0))?
+            } } }
+        }
+    }
+}
+
+test "a job deletes its inputs only when the output is as recorded and nobody reads them" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, Readers.Live(std.time.seconds(10)) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } {
+            let spec = JobSpec { leave_inputs: true, ..spec_of("", [input_key(0), input_key(1)]) }
+            let record = list_after_record(5)?
+            put(input_key(0), 1)?
+            put(input_key(1), 1)?
+            // The child names no inputs, so they come from the manifest.
+            let report = JobReport { outcome: .Merged }
+            for size in [0u64, 4] {
+                if size > 0 { put(OUT, size)? }
+                assert finish_deletes(record, spec, mut report, || -> bool { false }) is .Some((_, "permanent_error"))
+                assert storage.Storage.exists(.Hot, input_key(0))? && storage.Storage.exists(.Hot, record)?
+            }
+            storage.Storage.delete(.Hot, OUT)?
+            put(OUT, 5)?
+            let r = Readers.enter(["db/cpu/"])
+            let stopped = finish_deletes(record, spec, mut report, || -> bool { true })
+            let kept = try storage.Storage.exists(.Hot, input_key(0))
+            std.sys.Clock.Test.advance(std.time.seconds(15))
+            let late = finish_deletes(record, spec, mut report, || -> bool { false })
+            Readers.leave(move r)
+            assert stopped is .Some((_, "cancelled")) && kept is .Ok(true)
+            assert late is .None && report.inputs_deleted && report.notes.len() == 1 && report.notes[0].contains("its time is over")
+            for k in [input_key(0), input_key(1), record] { assert !storage.Storage.exists(.Hot, k)? }
+            assert storage.Storage.exists(.Hot, OUT)?
+        }
+    } }
+}
+
+fn list_after_record(size: i64) -> str needs { storage.Storage } fails { storage.Error } {
+    record_of(size)?
+    list_manifests()?[0].clone()
+}

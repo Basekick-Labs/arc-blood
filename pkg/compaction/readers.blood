@@ -1,0 +1,138 @@
+/// The queries that run, so that no compaction job deletes a file that one of them still reads.
+namespace compaction
+
+/// A query that reads files. Give it back with `Readers.leave`, best with `defer`.
+pub linear struct Reading { priv id: u64 }
+
+/// A query fixes its list of files at the start, and keeps them until its last row is read:
+///
+/// 1. `enter` with all measurements it reads.
+/// 2. For each of them: ask `OpenJobs` for the `view`, list the files, ask again. When the answers
+///    differ, repeat this step.
+/// 3. Give DuckDB the listed files without those in `excluded`, by name and not as a pattern: DuckDB
+///    lists a pattern again when it executes.
+/// 4. `leave` when the last row is read, or the query ended in another way.
+///
+/// A job publishes its output first and then calls `wait_for_readers`. A query that entered before
+/// may read the inputs, so the job waits for it. One that enters later finds the output, and leaves
+/// the inputs out.
+///
+/// A query that takes longer than its limit is not waited for: it can miss a file.
+///
+/// No method waits for anything. Whoever has a `Reading` must not wait for a hold of `FileLocks`:
+/// the one who has the hold may be waiting for that query. Provide it once for the whole process.
+pub shareable service Readers {
+    /// Each prefix is `database/measurement/`.
+    fn enter(prefixes: Vec<str>) -> Reading;
+    fn leave(move r: Reading);
+    /// `usage` then looks only at queries that entered before this moment.
+    fn moment() -> Moment;
+    /// Whether queries that entered before `moment` still read files under `prefix`.
+    fn usage(prefix: str, moment: Moment) -> Usage;
+}
+
+@derive(Copy)
+pub struct Moment { priv last: u64, priv at: u64 }
+
+@derive(Eq, Show, Copy)
+pub enum Usage {
+    Free,
+    /// Only by queries whose time is over.
+    Late,
+    Busy,
+}
+
+priv struct Reader { id: u64, prefixes: Vec<str>, since: u64 }
+
+priv struct ReaderSet { last: u64, readers: Vec<Reader> }
+
+/// A query is asked to stop at its limit and needs a moment for it.
+priv const MARGIN_NS: i64 = 5_000_000_000
+/// For queries without a limit.
+priv const LONGEST_NS: i64 = 300_000_000_000
+
+priv fn patience_ns(limit: std.time.Duration) -> u64 {
+    if limit.ns <= 0 { LONGEST_NS.to_u64() } else { limit.ns.saturating_add(MARGIN_NS).to_u64() }
+}
+
+/// `query_limit` is the time that a query may take. Zero means that it has no limit; then its files
+/// are kept for five minutes from the moment that somebody waits for.
+pub layer Readers.Live(query_limit: std.time.Duration): Readers needs { std.sys.Clock } {
+    let patience: u64 = patience_ns(query_limit)
+    let set: std.sync.Shared<std.sync.Mutex<ReaderSet>> = std.sync.Shared.new_mutex(ReaderSet { last: 0, readers: [] })
+
+    fn enter(prefixes: Vec<str>) -> Reading {
+        let since = std.sys.Clock.now()
+        let id = set.with_mutex { mut s =>
+            s.last += 1
+            s.readers.push(Reader { id: s.last, prefixes: prefixes.clone(), since })
+            s.last
+        }
+        Reading { id }
+    }
+
+    fn leave(move r: Reading) {
+        let Reading { id } = move r
+        set.with_mutex { mut s => s.readers.retain { o => o.id != id } }
+    }
+
+    fn moment() -> Moment {
+        let at = std.sys.Clock.now()
+        set.with_mutex { mut s => Moment { last: s.last, at } }
+    }
+
+    fn usage(prefix: str, moment: Moment) -> Usage {
+        let now = std.sys.Clock.now()
+        // Without the slash `db/cp` would also be `db/cpu/`.
+        let under = if prefix.is_empty() || prefix.ends_with("/") { prefix.clone() } else { "$prefix/" }
+        set.with_mutex { mut s =>
+            let found: Usage = .Free
+            for r in s.readers {
+                if r.id > moment.last { continue }
+                for p in r.prefixes {
+                    if !p.starts_with(under) && !under.starts_with(p) { continue }
+                    if now.saturating_sub(if query_limit.ns <= 0 { moment.at } else { r.since }) < patience { return .Busy }
+                    found = .Late
+                }
+            }
+            found
+        }
+    }
+}
+
+/// For a process without queries.
+pub layer Readers.None: Readers {
+    fn enter(_prefixes: Vec<str>) -> Reading { Reading { id: 0 } }
+    fn leave(move r: Reading) { let Reading { id: _ } = move r }
+    fn moment() -> Moment { Moment { last: 0, at: 0 } }
+    fn usage(_prefix: str, _moment: Moment) -> Usage { .Free }
+}
+
+/// How a wait for queries ended.
+@derive(Eq, Show, Copy)
+pub enum Waited {
+    /// Nobody reads the files any more.
+    Free,
+    /// Only a query whose time is over still reads them. It can miss a file.
+    Late,
+    /// `stop` said so, or the task was cancelled.
+    Stopped,
+}
+
+/// Waits until every query that has entered by now has left the files under `prefix`, or its time is
+/// over. Queries that enter later do not matter, so this ends also when there is always one.
+///
+/// The time is measured with `Clock`, so it never passes on a clock that stands still.
+pub fn wait_for_readers(prefix: str, stop: || -> bool from { stop }) -> Waited needs { Readers, std.sys.Clock } {
+    wait_since(Readers.moment(), prefix, stop)
+}
+
+/// The same for the queries that had entered at `moment`. Several waits for one moment take no longer
+/// than one.
+priv fn wait_since(moment: Moment, prefix: str, stop: || -> bool from { stop }) -> Waited needs { Readers, std.sys.Clock } {
+    loop {
+        match Readers.usage(prefix, moment) { .Free => return .Free, .Late => return .Late, .Busy => {} }
+        if stop() || std.tasks.scope_cancelled() { return .Stopped }
+        std.sys.Clock.sleep(LOOK)
+    }
+}

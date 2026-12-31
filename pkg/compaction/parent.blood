@@ -19,32 +19,40 @@ priv const LOOK_AT_PIPE_NS: u64 = 5_000_000
 ///
 /// When `limit` passes, `stop` says so or the task is cancelled, the child is killed. That can be at
 /// any point of the job, so the report tells from storage whether something is left to recover.
+///
+/// The child only merges and publishes. Then this waits for the queries that may read the old files,
+/// which does not count for `limit`, and deletes them.
 pub fn run_in_child(program: str, job: ChildJob, limit: std.time.Duration, stop: || -> bool from {}) -> ChildReport
-    needs { storage.Storage, storage.NameTime, OpenJobs, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    needs { storage.Storage, storage.NameTime, OpenJobs, Readers, std.sys.Fs, std.sys.Process, std.sys.Clock }
 {
+    // The child would make one up, and nobody here would know its manifest.
+    if job.spec.id.is_empty() { return ChildReport { report: JobReport { outcome: .Failed { message: "the job has no id", open: false } }, reason: "permanent_error" } }
     let job = job.clone()
     // Chosen here, so that queries know the output before it can be in storage.
     if job.spec.output.is_empty() { job.spec.output = output_name(job.spec.measurement, job.spec.tier, job.spec.batch, next_stamp()) }
     let output = "${job.spec.partition}/${job.spec.output}"
-    OpenJobs.begin(output, manifest_key(tier_name(job.spec.tier), job.spec.database, job.spec.id), job.spec.files)
+    job.spec.leave_inputs = true
+    let record = manifest_key(tier_name(job.spec.tier), job.spec.database, job.spec.id)
+    OpenJobs.begin(output, record, job.spec.files)
     defer OpenJobs.finish(output)
     let deadline = std.sys.Clock.now().saturating_add(if limit.ns > 0 { limit.ns.to_u64() } else { 0 })
     let end = run_child(program, job, || -> bool { std.sys.Clock.now() >= deadline || stop() || std.tasks.scope_cancelled() })
     // Only now, when the child cannot change it any more.
     let silent = !(end is .Result { .. })
     let open = silent && left_open(job.spec)
-    let out: ChildReport = if silent && !open && all_gone(job.spec) {
-        // It was killed after its last step. The holder of the files knows that nobody else deleted them.
-        ChildReport { report: JobReport {
-            outcome: .Merged, output: output.clone(), inputs: job.spec.files.clone(), inputs_deleted: true,
-            bytes_after: (storage.Storage.size(.Hot, output) ?? .None) ?? 0,
-            notes: ["the job was over when its process was killed, so its counts are not complete"],
-        } }
-    } else { match end {
+    let out: ChildReport = match end {
         .Result { report } => match report.outcome {
             .Failed { message, open } => {
                 let (again, reason) = classify(message, "")
                 ChildReport { split: again && !open, reason: reason.clone(), report: report.clone() }
+            },
+            .Merged => {
+                let done = report.clone()
+                let problem = finish_deletes(record, job.spec, mut done, stop)
+                if problem is .Some((message, reason)) {
+                    done.outcome = .Failed { message: message.clone(), open: left_open(job.spec) }
+                    ChildReport { report: done, reason: reason.clone() }
+                } else { ChildReport { report: done } }
             },
             _ => ChildReport { report: report.clone() },
         },
@@ -57,7 +65,7 @@ pub fn run_in_child(program: str, job: ChildJob, limit: std.time.Duration, stop:
             let (again, reason) = classify(message, stderr)
             ChildReport { report: JobReport { outcome: .Failed { message: message.clone(), open } }, split: again && !open, reason: reason.clone() }
         },
-    } }
+    }
     // A kill leaves the job's directory, with a merged file that can be large.
     if (try storage.validate_key_segment(job.spec.id)) is .Ok(_) {
         if (try std.sys.Fs.remove_tree("${job.spec.temp_dir}/${job.spec.id}")) is .Err(e) && e.kind != .NotFound {
@@ -160,10 +168,30 @@ priv fn left_open(spec: JobSpec) -> bool needs { storage.Storage } {
     false
 }
 
-/// Whether none of the files is left. With no manifest, that means the job did all it had to.
-priv fn all_gone(spec: JobSpec) -> bool needs { storage.Storage } {
-    for f in spec.files { if storage.Storage.exists(.Hot, f) ?? true { return false } }
-    !spec.files.is_empty()
+/// Deletes the inputs of a job whose output is in place, and its manifest, once no query that began
+/// before that reads them. When it is told to stop, or something is not as the child said, they
+/// stay, and recovery settles it. Then this returns the message and the reason in one word.
+priv fn finish_deletes(record: str, spec: JobSpec, mut report: JobReport, stop: || -> bool from {}) -> Option<(str, str)> needs { storage.Storage, Readers, std.sys.Clock } {
+    match wait_for_readers("${spec.database}/${spec.measurement}/", stop) {
+        .Free => {},
+        .Late => report.notes.push("a query still reads the old files although its time is over; they are deleted all the same"),
+        .Stopped => return .Some(("stopped while a query still reads the old files; recovery deletes them", "cancelled")),
+    }
+    match try is_as_recorded(record, mut report) {
+        .Ok(true) => {
+            close_job(record, mut report)
+            .None
+        },
+        _ => .Some(("the output or its manifest is not as it should be; nothing is deleted before recovery", "permanent_error")),
+    }
+}
+
+/// The manifest says what to delete, and which size the output must have.
+priv fn is_as_recorded(record: str, mut report: JobReport) -> bool needs { storage.Storage } fails { storage.Error } {
+    let .Some(body) = read_if_there(record)? else { return false }
+    let .Some(m) = Manifest.decode(body) else { return false }
+    report.inputs = m.input_files.clone()
+    m.output_size > 0 && storage.Storage.size(.Hot, m.output_path)? == .Some(m.output_size.to_u64())
 }
 
 /// Whether a smaller job may succeed after this failure, and the reason in one word. The rules and
