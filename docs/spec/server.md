@@ -49,7 +49,10 @@ A unit exports `routes(mut b: server.Routes)` and `handle(...)` for its ids. Nam
 3. `Content-Encoding` check (section 7).
 4. `authenticate`, on a worker, for every path including unknown ones. An unknown path is 401 without a token and 404 with one [O].
 5. `server.max_unauthenticated_payload_size`, when there is no identity (section 8).
-6. Body read. 7. Routing: 404 or 405. 8. `authorize`. 9. Handler.
+6. Body read. When it was still on its way at step 4, `authenticate` runs again now, so a token that was revoked or changed in the meantime counts as it is now. Go checks only here.
+7. Routing: 404 or 405.
+8. `authorize`.
+9. Handler.
 
 A wrong method on a public path is 405 without a token, since the path is public [O].
 

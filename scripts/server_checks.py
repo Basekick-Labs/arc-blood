@@ -229,6 +229,21 @@ def refusals():
     ok("a refusal does not reset a client that is still sending", not bad, bad)
     s.stop("early refusals")
 
+    # The token `once` is good for one check only, as if it were revoked after it.
+    revoked = post + b"X-Api-Key: once\r\nContent-Length: 5\r\n\r\n"
+    s = Server()
+    c = Client(s.port)
+    c.send(revoked + b"wri")
+    time.sleep(0.3)
+    c.send(b"te" + HEALTH)
+    status = c.answer()[0]
+    ok("a token that is revoked while the body arrives is refused", status == 401, status)
+    ok("and the connection goes on", c.answer()[0] == 200)
+    s.stop("revoked token")
+    s = Server()
+    ok("a body that is there at once needs one check", s.ask("/echo", method="POST", body=b"write", extra="X-Api-Key: once\r\n")[0] == 200)
+    s.stop("one check")
+
 
 def unknown_callers():
     s = Server(body=1 << 20, unknown=1000)
