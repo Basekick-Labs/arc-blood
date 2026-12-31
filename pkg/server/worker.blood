@@ -1,0 +1,107 @@
+namespace server
+
+/// One request on its way to a worker.
+linear struct Job {
+    conn: u64
+    /// Only authenticate: the body has not been read yet.
+    head_only: bool
+    /// Authentication already ran.
+    known: bool
+    req: Request
+    out: std.sync.Sink<Done>
+}
+
+/// What a worker gives back. Every job ends with exactly one.
+linear enum Done {
+    /// The request may go on, with its caller set; its body comes next.
+    Known { req: Request }
+    Answer { response: Response }
+}
+
+/// The loop's side of the workers.
+linear struct Shop {
+    jobs: std.sync.Sink<Job>
+    /// Jobs handed out and not finished.
+    running: std.sync.Shared<std.sync.Atomic<u64>>
+    /// Connections that have something for the loop.
+    ready: std.sync.Sink<u64>
+    waker: std.sys.Waker
+}
+
+fn Shop.close(move s: Shop) {
+    let Shop { jobs, running, ready, waker } = move s
+    jobs.release()
+    ready.release()
+    waker.release()
+    std.sync.Shared.release_atomic<u64>(move running)
+}
+
+fn Shop.busy(s: Shop) -> u64 { std.sync.Shared.with(s.running, { a => a.load(.Acquire) }) }
+
+/// Has the loop look at this connection again, after the others.
+fn Shop.again(s: Shop, conn: u64) {
+    let _ = s.ready.try_send(conn)
+    s.waker.wake()
+}
+
+fn Shop.hand_out(s: Shop, move job: Job) {
+    std.sync.Shared.with(s.running, { a => { let _ = a.fetch_add(1, .AcqRel) } })
+    match s.jobs.try_send(move job) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => drop_job(move item)
+        .Err(.Closed { item }) => drop_job(move item)
+    }
+}
+
+fn drop_job(move job: Job) {
+    let Job { req, out, .. } = move job
+    req.release()
+    out.release()
+}
+
+fn drop_done(move d: Done) {
+    match move d {
+        .Known { req } => req.release()
+        .Answer { .. } => {}
+    }
+}
+
+/// Serves jobs until the channel closes. `ready` gets the connection of each finished job.
+fn work(jobs: std.sync.Channel<Job>, ready: std.sync.Channel<u64>, running: std.sync.Shared<std.sync.Atomic<u64>>, routes: Routes, waker: std.sys.Waker)
+    needs { Handler, Gate } {
+    while true {
+        let Job { conn, head_only, known, req, out } = jobs.recv() catch { std.sync.ChannelClosed {} => return }
+        let done = run_job(move req, head_only, known, routes)
+        // The loop has dropped the connection when nobody takes the result.
+        match out.try_send(move done) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => drop_done(move item)
+            .Err(.Closed { item }) => drop_done(move item)
+        }
+        out.release()
+        std.sync.Shared.with(running, { a => { let _ = a.fetch_sub(1, .AcqRel) } })
+        let _ = ready.try_send(conn)
+        waker.wake()
+    }
+}
+
+priv fn run_job(move req: Request, head_only: bool, known: bool, routes: Routes) -> Done needs { Handler, Gate } {
+    // A request whose client is gone still runs: a write that arrived whole must not be lost.
+    if req.cancel.reason() == .Some(.Stopping) {
+        req.release()
+        return .Answer { response: Response.error(503, "Server shutting down") }
+    }
+    if !known {
+        match Gate.authenticate(req) {
+            .Refuse { response } => {
+                req.release()
+                return .Answer { response }
+            }
+            .Continue { caller } => { req.caller = caller }
+        }
+    }
+    if head_only { return .Known { req: move req } }
+    let response = respond(routes, mut req)
+    req.release()
+    .Answer { response }
+}
