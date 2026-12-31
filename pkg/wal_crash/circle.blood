@@ -62,9 +62,14 @@ layer wal.Replay.Held(move held: std.sync.Shared<std.sync.Mutex<Held>>): wal.Rep
     }
 }
 
-layer wal.Flusher.Files(move held: std.sync.Shared<std.sync.Mutex<Held>>, store: str, life: str): wal.Flusher needs { wal.Wal, std.sys.Fs } {
-    /// All rows go into one file. Every fourth flush fails.
-    fn flush_all() fails { wal.Error } {
+layer wal.Flusher.Files(move held: std.sync.Shared<std.sync.Mutex<Held>>, move one: std.sync.Shared<std.sync.Mutex<u64>>, store: str, life: str): wal.Flusher needs { wal.Wal, std.sys.Fs } {
+    /// All rows go into one file. Every fourth flush fails. One flush at a time: whoever calls has to
+    /// wait for the rows that another task is flushing.
+    fn flush_all() fails { wal.Error } { one.with_mutex { mut n => { n += 1; flush_held(held, store, life) } } }
+    fn adopt_intent(path: str, size: u64) -> bool { (try std.sys.Fs.stat(path)) is .Ok(at) && at.len == size }
+}
+
+priv fn flush_held(held: std.sync.Shared<std.sync.Mutex<Held>>, store: str, life: str) needs { wal.Wal, std.sys.Fs } {
         let (batches, n) = held.with_mutex { mut h => {
             let all = h.batches.clone()
             h.batches = []
@@ -80,8 +85,6 @@ layer wal.Flusher.Files(move held: std.sync.Shared<std.sync.Mutex<Held>>, store:
         let _: Option<()> = try wal.Wal.record_intent(path, bytes.len(), tokens)
         if (try std.sys.Fs.write(path, bytes)).is_err() { wal.Wal.flush_failed(tokens); return }
         let _: Option<()> = try wal.Wal.mark_flushed(tokens)
-    }
-    fn adopt_intent(path: str, size: u64) -> bool { (try std.sys.Fs.stat(path)) is .Ok(at) && at.len == size }
 }
 
 /// Recovers, and then writes rows until it is killed. With `last` it ends when nothing is left that
@@ -91,17 +94,26 @@ fn run_circle(log: std.sync.Shared<wal.Log>, store: str, life: str, last: bool) 
 {
     let held = std.sync.Shared.new_mutex(Held { batches: [], flushes: 0 })
     defer std.sync.Shared.release_mutex(move held)
+    let one = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move one)
     let code: u8 = 0
     scope {
         let writer = fork { log.with({ l => wal.run_writer(l) }) }
         let syncer = fork { log.with({ l => wal.run_syncer(l) }) }
         provide { wal.Wal.Local(std.sync.Shared.share(log)), wal.Replay.Held(std.sync.Shared.share(held)) } {
-            provide { wal.Flusher.Files(std.sync.Shared.share(held), store, life) } {
+            provide { wal.Flusher.Files(std.sync.Shared.share(held), std.sync.Shared.share(one), store, life) } {
                 match log.with({ l => try wal.recover_at_start(l, 20) }) {
                     .Ok(r) => say("recovered ${r.entries}\n"),
                     .Err(e) => { say("failed ${e.text}\n"); code = 1 },
                 }
-                if last { if !settle(log) { code = 2 } } else { write_rows(log, held, std.num.parse_u64(life) ?? 0) }
+                if last { if !settle(log) { code = 2 } } else {
+                    // The maintenance runs beside the requests, and the two flush at the same time.
+                    scope {
+                        let upkeep = fork { maintain(log) }
+                        write_rows(log, held, std.num.parse_u64(life) ?? 0)
+                        upkeep.cancel()
+                    }
+                }
             }
         }
         log.with({ l => wal.stop(l) })
@@ -120,6 +132,13 @@ fn settle(log: std.sync.Shared<wal.Log>) -> bool needs { std.sys.Fs, std.sys.Clo
     false
 }
 
+fn maintain(log: std.sync.Shared<wal.Log>) needs { std.sys.Fs, std.sys.Clock, std.Log, std.tasks.Tasks, wal.Wal, wal.Replay, wal.Flusher, std.sys.Stdio } {
+    while !std.tasks.scope_cancelled() {
+        std.sys.Clock.sleep(std.time.millis(2))
+        if log.with({ l => try wal.recover_again(l, 20) }) is .Err(e) { say("failed ${e.text}\n") }
+    }
+}
+
 fn write_rows(log: std.sync.Shared<wal.Log>, held: std.sync.Shared<std.sync.Mutex<Held>>, life: u64)
     needs { std.sys.Fs, std.sys.Clock, std.Log, wal.Wal, wal.Replay, wal.Flusher, std.sys.Stdio }
 {
@@ -136,6 +155,5 @@ fn write_rows(log: std.sync.Shared<wal.Log>, held: std.sync.Shared<std.sync.Mute
             .Err(e) => say("refused ${e.text}\n"),
         }
         if i % 5 == 0 { let _: Option<()> = try wal.Flusher.flush_all() }
-        if i % 25 == 0 { if log.with({ l => try wal.recover_again(l, 20) }) is .Err(e) { say("failed ${e.text}\n") } }
     }
 }
