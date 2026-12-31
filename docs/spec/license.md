@@ -44,7 +44,7 @@ built in. Only then is the JSON read. Names may have any capitals, and the last 
 - Any problem rejects the file, and Arc runs without a license. A file in its grace days loads.
 - A missing expiry is the year 1, so the license is expired. Expiries after 2262-04-11 count as that day.
 - The expiry is judged at the later of the license clock and the signed issue time.
-- An unknown tier becomes `Starter`; Go keeps the text. Logs and `/health` show the tier, and in Go the cluster status does too.
+- An unknown tier becomes `Starter`; Go keeps the text. Logs and `/health` show the tier.
 - A file with a `machine_fingerprint` loads only on that machine; site licenses have none. The fingerprint (`pkg/machine`) is `sha256:` and the hex
   digest of `cpu:cores:N|hostname:H|macs:A,B|os:linux/amd64`: the hardware addresses are sorted, without the loopback, IP tunnels, addresses of
   zeros, and interfaces whose names begin like those of containers, bridges, VPNs and some of Apple's. A part that the system does not give is left
@@ -105,4 +105,4 @@ The field `license` is there when `license.file_path` or `license.key` is set, a
 
 1. Activation, periodic validation and the cache. `watch` follows one license; with a renewed one, end the old task before the next one starts. Tests use a fake server and keys made for the test. No license, key or response is committed.
 2. The callback of the watcher that pauses MQTT.
-3. `max_cores` for the server's own threads, the flush workers and compaction (`main.go:146-240`), and the license fields of cluster status.
+3. `max_cores` for the server's own threads, the flush workers and compaction (`main.go:146-240`).

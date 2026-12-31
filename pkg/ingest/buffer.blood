@@ -77,7 +77,7 @@ pub struct LostRows {
 
 /// What the buffer asks of storage: few calls, so tests can make them slow or let them fail.
 pub shareable service FlushStore {
-    /// Writes one whole file.
+    /// Writes one whole file. After an error it can still appear, until [[FlushStore.settle]].
     fn put(key: str, body: [u8]) fails { storage.Error };
     /// See `storage.Storage.admit_names`.
     fn admit(database: str, measurement: str) fails { storage.Error };
@@ -85,6 +85,9 @@ pub shareable service FlushStore {
     fn read(key: str) -> Option<Vec<u8>> fails { storage.Error };
     /// The bytes of a file; `None` when there is none.
     fn size(key: str) -> Option<u64> fails { storage.Error };
+    /// Afterwards no earlier `put` of the key can take effect any more. Call it only while nobody writes the key.
+    /// True when a file that is there then is also durable. Not so in a local store.
+    fn settle(key: str) -> bool fails { storage.Error };
     /// Makes a file durable that was perhaps not finished. See `storage.Storage.sync`.
     fn sync(key: str) fails { storage.Error };
     /// True when the measurement certainly has no file but `keys`.
@@ -92,13 +95,24 @@ pub shareable service FlushStore {
 }
 
 pub layer FlushStore.Hot: FlushStore needs { storage.Storage } {
-    fn put(key: str, body: [u8]) fails { storage.Error } { storage.Storage.write(.Hot, key, body)? }
+    fn put(key: str, body: [u8]) fails { storage.Error } {
+        // A local write leaves no `.part` file behind, an upload would. In an object store only an upload
+        // can be settled.
+        if is_local() { return storage.Storage.write(.Hot, key, body)? }
+        storage.upload(.Hot, key, storage.WriteOpts { size: .Some(body.len()) }) { mut w => try { storage.Storage.push(mut w, body)? } }?
+    }
     fn admit(database: str, measurement: str) fails { storage.Error } { storage.Storage.admit_names(.Hot, database, measurement)? }
     fn read(key: str) -> Option<Vec<u8>> fails { storage.Error } { read_object(key)? }
     fn size(key: str) -> Option<u64> fails { storage.Error } { storage.Storage.size(.Hot, key)? }
+    fn settle(key: str) -> bool fails { storage.Error } {
+        storage.Storage.settle(.Hot, key)?
+        !is_local()
+    }
     fn sync(key: str) fails { storage.Error } { storage.Storage.sync(.Hot, key)? }
     fn has_only(database: str, measurement: str, keys: [str]) -> bool { has_only_objects(database, measurement, keys) }
 }
+
+priv fn is_local() -> bool needs { storage.Storage } { if storage.Storage.configured(.Hot) is .Some(info) { info.kind == .Local } else { true } }
 
 /// Looks first, as Go does: a read of an object that does not exist counts as an error of the storage, and
 /// every new measurement begins without one.
@@ -191,6 +205,14 @@ pub struct BufferStats {
     pub log_errors: u64 = 0
     /// Files that were stored without an intent in the log, because it was stuck.
     pub log_unnoted: u64 = 0
+    pub log_noted: u64 = 0
+    /// Checkpoints for parts of entries, as each flush over several hours writes them, and those that failed.
+    pub log_marks: u64 = 0
+    pub log_unmarked: u64 = 0
+    /// Writes refused because the log could not make them durable.
+    pub refused_log: u64 = 0
+    /// Rows that a stopping server did not store and that the log has.
+    pub preserved_rows: u64 = 0
     /// What is held, as [[Batch.bytes]] counts it, and requests refused because of it.
     pub held_bytes: u64 = 0
     pub refused_full: u64 = 0
@@ -445,6 +467,7 @@ priv fn State.end(mut s: State, id: u64, rows: u64, unlogged: u64, o: Outcome) {
         s.stats.failed_flushes += 1
         s.stats.lost_rows += rows - o.stored
         s.stats.dropped_rows += unlogged - o.stored_unlogged
+        if o.error == STOPPED { s.stats.preserved_rows += (rows - o.stored) - (unlogged - o.stored_unlogged) }
     }
     let waiting = s.waiters.values_view_mut()
     for i in 0..waiting.len() {
@@ -505,6 +528,8 @@ priv fn store(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: Buffe
         .Err(e) => { out.error = "column ${gocompat.quote_name(e.column)} has two types"; wal.Wal.flush_failed(tokens_of(runs)); return out },
     }
     let logged = runs.any({ r => r.token.is_some() })
+    // Entries whose rows cannot be named one by one have no intent.
+    let whole = !whole_tokens(runs).is_empty()
     let marks: Vec<wal.Token> = []
     let columns = batch_fields(merged)
     let files = split_hours(move merged, o.sort_keys.of(measurement), o.file)
@@ -530,6 +555,9 @@ priv fn store(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: Buffe
         Schemas.storing(db, measurement, path)
         let guarded = tokens.is_empty() || note_intent(state, path, f.bytes.len(), tokens)
         let (failed, full) = put(path, f.bytes, l.file_ns)
+        // Rows without a note in the log are replayed without a question about the file.
+        let rescued = !failed.is_empty() && logged && (!guarded || tokens.is_empty() || whole) && is_stored(state, path, f.bytes.len(), l.file_ns)
+        if rescued { failed = "" }
         if full { state.with_mutex { mut s => s.stats.full_disk += 1 } }
         FlushEvents.stored(StoredFile {
             database: db.clone(), measurement: measurement.clone(), hour: f.hour, key: path.clone(),
@@ -550,20 +578,22 @@ priv fn store(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: Buffe
             marks.clear()
         }
         // A store that just failed gets little time, because a stopping server waits for this.
-        let limit = if failed.is_empty() { l.file_ns } else { std.num.min(l.file_ns, 5 * SECOND) }
+        let limit = if failed.is_empty() && !rescued { l.file_ns } else { std.num.min(l.file_ns, 5 * SECOND) }
         if (try { with_timeout(std.time.Duration { ns: limit }) { Schemas.save(db, measurement) } }) is .Err {
             std.Log.warn("Field schema not written in time; the next flush of the measurement writes it", [.Str("database", db), .Str("measurement", measurement)])
         }
         if failed.is_empty() {
-            failures = 0
+            if !rescued { failures = 0 }
             out.stored += f.rows
             out.stored_unlogged += if logged { unlogged_of(runs, numbers) } else { f.rows }
             out.files += 1
-            continue
-        }
-        out.error = "failed to write to storage: $failed"
+            if !rescued { continue }
+        } else { out.error = "failed to write to storage: $failed" }
         failures += 1
-        if failures == MAX_FAILURES { break }
+        if failures == MAX_FAILURES {
+            if out.error.is_empty() && files.left() > 0 { out.error = "failed to write to storage: no clear answer to $MAX_FAILURES files in a row" }
+            break
+        }
     }
     if logged {
         mark(state, db, measurement, marks)
@@ -594,6 +624,7 @@ priv fn note_intent(state: std.sync.Shared<std.sync.Mutex<State>>, path: str, si
     let start = std.sys.Clock.now()
     let why = try {
         with_timeout(std.time.Duration { ns: LOG_WAIT_NS }) { wal.Wal.record_intent(path, size, tokens)? }
+        state.with_mutex { mut s => s.stats.log_noted += 1 }
         return true
     } catch { wal.Error { text, .. } => text.clone(), std.tasks.Timeout { .. } => "no answer in time" }
     if note_trouble(state, std.sys.Clock.now().saturating_sub(start)) {
@@ -610,11 +641,14 @@ priv fn count_unnoted(state: std.sync.Shared<std.sync.Mutex<State>>) { state.wit
 priv fn mark(state: std.sync.Shared<std.sync.Mutex<State>>, db: str, measurement: str, tokens: [wal.Token])
     needs { wal.Wal, std.sys.Clock, std.tasks.Tasks, std.Log } {
     if tokens.is_empty() { return }
+    let parts = tokens.any({ t => t is .Rows { .. } })
     let start = std.sys.Clock.now()
     let why = try {
         with_timeout(std.time.Duration { ns: log_wait(state) }) { wal.Wal.mark_flushed(tokens)? }
+        if parts { state.with_mutex { mut s => s.stats.log_marks += 1 } }
         return
     } catch { wal.Error { text, .. } => text.clone(), std.tasks.Timeout { .. } => "no answer in time" }
+    if parts { state.with_mutex { mut s => s.stats.log_unmarked += 1 } }
     if note_trouble(state, std.sys.Clock.now().saturating_sub(start)) {
         std.Log.warn("The write-ahead log has not confirmed that rows are stored: a crash can store them twice", [.Str("database", db), .Str("measurement", measurement), .Str("error", why)])
     }
@@ -657,6 +691,17 @@ priv fn put(path: str, body: [u8], ns: i64) -> (str, bool) needs { FlushStore, s
         storage.Error { text, kind, .. } => (text.clone(), kind == .NoSpace),
         std.tasks.Timeout { .. } => (if done.load(.Acquire) == 1 { "" } else { "no answer within ${ns / SECOND} s" }, false),
     }
+}
+
+/// Whether a file is there after all, whole and durable, although its write failed. A local store cannot
+/// tell: what a sync that failed did not write is not written by the next one either.
+priv fn is_stored(state: std.sync.Shared<std.sync.Mutex<State>>, path: str, size: u64, ns: i64) -> bool needs { FlushStore, std.tasks.Tasks, std.Log } {
+    if state.with_mutex({ mut s => s.phase == .Abandoned }) { return false }
+    let why = try {
+        return with_timeout(std.time.Duration { ns: std.num.min(ns, 5 * SECOND) }) { FlushStore.settle(path)? && FlushStore.size(path)? == .Some(size) }
+    } catch { storage.Error { text, .. } => text.clone(), std.tasks.Timeout { .. } => "no answer in time" }
+    std.Log.error("Cannot tell whether a file is stored: its rows are replayed, and can be there twice", [.Str("path", path), .Str("error", why)])
+    false
 }
 
 /// Rows of all write formats on their way to storage.
@@ -986,6 +1031,7 @@ priv fn append_rows(state: std.sync.Shared<std.sync.Mutex<State>>, limit: u64, d
                 note_unlogged(state, e, database, measurement, to - from, refused)
                 if !refused { add_run(mut runs, Run { token: .None, rows: to - from, exact: true }); continue }
                 retract(state, database, measurement, tokens)
+                if e.kind != .DiskPressure { state.with_mutex { mut s => s.stats.refused_log += 1 } }
                 fail .NotLogged { message: if e.kind == .DiskPressure {
                     "write refused: the WAL volume is low on free space (WAL volume disk pressure); nothing was written, retry"
                 } else {

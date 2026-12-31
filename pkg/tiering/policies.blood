@@ -1,0 +1,230 @@
+/// The policies: from which age on the files of a database may move, or that they never do.
+namespace tiering
+
+pub const LIST_POLICIES: u32 = 1200
+pub const GET_POLICY: u32 = 1201
+pub const SET_POLICY: u32 = 1202
+pub const DELETE_POLICY: u32 = 1203
+pub const GET_EFFECTIVE: u32 = 1204
+
+pub struct Settings {
+    /// `tiered_storage.default_hot_max_age_days`.
+    pub hot_max_age_days: i64 = 30
+}
+
+/// Also the reads are for administrators, as in Go Arc.
+pub fn routes(mut b: server.Routes) fails { server.RouteError } {
+    b.add(.Get, "/api/v1/tiering/policies", LIST_POLICIES, .Admin)?
+    b.add(.Get, "/api/v1/tiering/policies/:database", GET_POLICY, .Admin)?
+    b.add(.Put, "/api/v1/tiering/policies/:database", SET_POLICY, .Admin)?
+    b.add(.Delete, "/api/v1/tiering/policies/:database", DELETE_POLICY, .Admin)?
+    b.add(.Get, "/api/v1/tiering/policies/:database/effective", GET_EFFECTIVE, .Admin)?
+}
+
+@derive(Eq, Show)
+pub enum Known {
+    Yes,
+    No,
+    /// A name that no database can have.
+    Invalid,
+    /// Another database has this name in other letters, on a disk that takes both for the same.
+    Misspelled(str),
+    /// The storage did not answer. The reason is in the log.
+    Failed,
+}
+
+/// Whether a database exists. The app gives the answer of the unit that owns databases, so that this
+/// one does not depend on it.
+pub service Databases {
+    fn known(name: str) -> Known;
+}
+
+/// Answers the routes of this unit.
+pub service Requests {
+    fn handle(mut req: server.Request) -> server.Response;
+}
+
+pub layer Requests.Live(settings: Settings): Requests needs { Databases, license.Gate, sql.Db, std.Log } {
+    fn handle(mut req: server.Request) -> server.Response {
+        // Asked each time, because the license can end while the server runs.
+        if !license.Gate.allows(.TieredStorage) { return json(403, Refused { error: "Tiered storage requires an enterprise license with the 'tiering' feature enabled", success: false }) }
+        let name = req.param("database") ?? ""
+        match req.route_id {
+            LIST_POLICIES => list_policies(),
+            GET_POLICY => get_policy(name),
+            SET_POLICY => set_policy(name, req.header("Content-Type") ?? "", req.body.view_of()),
+            DELETE_POLICY => delete_policy(name),
+            GET_EFFECTIVE => get_effective(name, settings.hot_max_age_days),
+            _ => failure(404, "Not Found"),
+        }
+    }
+}
+
+/// Creates this unit's table, with Go Arc's text, so that either server can open the other's file.
+pub fn migrate() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("CREATE TABLE IF NOT EXISTS tiering_policies (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		database TEXT UNIQUE NOT NULL,
+		hot_only BOOLEAN DEFAULT FALSE,
+		hot_max_age_days INTEGER,
+		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+		updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+	)", [])?
+    let _ = sql.exec("CREATE INDEX IF NOT EXISTS idx_tiering_policies_database ON tiering_policies(database)", [])?
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Policy {
+    pub id: i64
+    pub database: str
+    /// The files of this database never move.
+    pub hot_only: bool
+    /// `.None`: the default of the settings.
+    pub hot_max_age_days: Option<i64>
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// What holds for a database.
+@derive(std.Json, Eq, Show)
+pub struct Effective {
+    pub database: str
+    pub hot_only: bool
+    pub hot_max_age_days: i64
+    /// `custom` or `global`.
+    pub source: str
+}
+
+@derive(std.Json)
+struct Refused { error: str, success: bool }
+@derive(std.Json)
+struct Failure { error: str }
+@derive(std.Json)
+struct Absent { error: str, message: str }
+@derive(std.Json)
+struct PolicyList { count: u64, policies: Vec<Policy> }
+@derive(std.Json)
+struct Deleted { database: str, message: str }
+@derive(std.Json)
+struct ColdFiles { note: str, recorded_before_update: i64, scope: str }
+@derive(std.Json)
+struct Updated {
+    @std.Json(omit_empty)
+    cold_files: Option<ColdFiles>
+    database: str
+    message: str
+    policy: Policy
+}
+
+priv fn json<T: std.Json>(status: u16, value: T) -> server.Response { server.Response.json(status, gocompat.encode(value)) }
+
+priv fn failure(status: u16, message: str) -> server.Response { json(status, Failure { error: message.clone() }) }
+
+priv fn failed(what: str, database: str, e: sql.Error) -> server.Response needs { std.Log } {
+    std.Log.error(what, [.Str("database", database), .Str("error", std.text.show(e))])
+    failure(500, what)
+}
+
+/// The columns of [[policy_of]]. Text comes as bytes, because text that is not UTF-8 fails the query.
+priv const COLUMNS: str = "id, CAST(database AS BLOB), CASE typeof(hot_only) WHEN 'text' THEN CAST(hot_only AS BLOB) ELSE hot_only END, CASE typeof(hot_max_age_days) WHEN 'text' THEN CAST(hot_max_age_days AS BLOB) ELSE hot_max_age_days END, CASE typeof(created_at) WHEN 'text' THEN CAST(created_at AS BLOB) ELSE created_at END, CASE typeof(updated_at) WHEN 'text' THEN CAST(updated_at AS BLOB) ELSE updated_at END"
+
+/// A row with an unreadable age or `hot_only` is an error: what it says about moving files is not known.
+priv fn policy_of(r: sql.Record) -> Policy fails { sql.Error } {
+    let .Int(id) = r.vals[0] else { fail sql.Error.Decode }
+    let .Bytes(database) = r.vals[1] else { fail sql.Error.Decode }
+    let hot_only = match r.vals[2] {
+        .Int(n) => n > 0,
+        .Bytes(b) => match std.text.from_utf8_lossy(b) {
+            "t" | "T" | "true" | "True" | "TRUE" => true,
+            "f" | "F" | "false" | "False" | "FALSE" => false,
+            _ => fail sql.Error.Decode,
+        },
+        _ => fail sql.Error.Decode,
+    }
+    let hot_max_age_days: Option<i64> = match r.vals[3] { .Null => .None, .Int(n) => .Some(n), _ => fail sql.Error.Decode }
+    Policy { id, database: std.text.from_utf8_lossy(database), hot_only, hot_max_age_days, created_at: time_of(r.vals[4]), updated_at: time_of(r.vals[5]) }
+}
+
+/// A damaged date is the zero time and no error: it says nothing about moving files, and a policy that
+/// was just stored must not be answered with an error.
+priv fn time_of(v: sql.Val) -> str {
+    match v { .Bytes(b) => gocompat.sqlite_time(std.text.from_utf8_lossy(b)), .Int(n) => gocompat.unix_time(n), _ => gocompat.ZERO_TIME }
+}
+
+priv fn policies_of(kind: sql.BatchKind, q: str, args: [sql.Val]) -> Vec<Policy> needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.Auto, kind, q, args, 0)? else { fail sql.Error.Decode }
+    let all: Vec<Policy> = []
+    for r in rows.items { all.push(policy_of(r)?) }
+    all
+}
+
+priv fn policy(database: str) -> Option<Policy> needs { sql.Db } fails { sql.Error } {
+    let found = policies_of(.Query, "SELECT $COLUMNS FROM tiering_policies WHERE database = ?", [sql.text(database)])?
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+/// What holds for `database`. An error is not the default: the policy could say that nothing moves.
+pub fn effective(database: str, default_days: i64) -> Effective needs { sql.Db } fails { sql.Error } {
+    match policy(database)? {
+        .Some(p) => Effective { database: database.clone(), hot_only: p.hot_only, hot_max_age_days: p.hot_max_age_days ?? default_days, source: "custom" },
+        .None => Effective { database: database.clone(), hot_only: false, hot_max_age_days: default_days, source: "global" },
+    }
+}
+
+fn list_policies() -> server.Response needs { sql.Db, std.Log } {
+    let policies = policies_of(.Query, "SELECT $COLUMNS FROM tiering_policies ORDER BY database", []) catch { e => return failed("Failed to list tiering policies", "all", e) }
+    let count = policies.len()
+    json(200, PolicyList { count, policies })
+}
+
+fn get_policy(database: str) -> server.Response needs { sql.Db, std.Log } {
+    let found = policy(database) catch { e => return failed("Failed to get tiering policy", database, e) }
+    match found {
+        .Some(p) => json(200, p),
+        .None => json(404, Absent { error: "No custom policy for this database", message: "Using global defaults" }),
+    }
+}
+
+fn get_effective(database: str, default_days: i64) -> server.Response needs { sql.Db, std.Log } {
+    let e = effective(database, default_days) catch { e => return failed("Failed to get tiering policy", database, e) }
+    json(200, e)
+}
+
+/// Replaces the whole policy: a field that the body leaves out goes back to its default.
+fn set_policy(database: str, content_type: str, body: [u8]) -> server.Response needs { Databases, sql.Db, std.Log } {
+    let fields = [
+        gocompat.BodyField { name: "hot_only", go_name: "HotOnly", kind: .Bool },
+        gocompat.BodyField { name: "hot_max_age_days", go_name: "HotMaxAgeDays", kind: .Int, form: .Pointer },
+    ]
+    let b = gocompat.parse_body(content_type, body, "api.PolicyRequest", fields) catch { gocompat.BadBody { .. } => return failure(400, "Invalid request body") }
+    match Databases.known(database) {
+        .Yes => {}
+        .No => return failure(404, "Database '$database' not found")
+        .Invalid => return failure(400, "invalid database name ${gocompat.quote(std.bytes.of_str(database))}")
+        .Misspelled(text) => return failure(400, text)
+        .Failed => return failure(500, "Failed to check database")
+    }
+    let hot_only = b.bool("hot_only") ?? false
+    let days: sql.Val = match b.i64("hot_max_age_days") { .Some(n) => .Int(n), .None => .Null }
+    // Not `.Query`: that goes to a connection that only reads.
+    let stored = policies_of(.Returning, "INSERT INTO tiering_policies (database, hot_only, hot_max_age_days, updated_at)
+		VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(database) DO UPDATE SET
+			hot_only = excluded.hot_only,
+			hot_max_age_days = excluded.hot_max_age_days,
+			updated_at = CURRENT_TIMESTAMP
+		RETURNING $COLUMNS", [sql.text(database), .Int(if hot_only { 1 } else { 0 }), days]) catch { e => return failed("Failed to set tiering policy", database, e) }
+    if stored.is_empty() { return failure(500, "Failed to set tiering policy") }
+    let p = stored[0].clone()
+    std.Log.info("Tiering policy updated", [.Str("database", database), .Bool("hot_only", hot_only)])
+    // None is in cold storage yet: with such files the server does not start.
+    let cold_files: Option<ColdFiles> = if hot_only { .Some(ColdFiles { note: "hot_only affects future tiering only; it does not restore existing cold files.", recorded_before_update: 0, scope: "node_local_metadata" }) } else { .None }
+    json(200, Updated { cold_files, database: database.clone(), message: "Policy updated successfully", policy: p })
+}
+
+fn delete_policy(database: str) -> server.Response needs { sql.Db, std.Log } {
+    let deleted = sql.exec("DELETE FROM tiering_policies WHERE database = ?", [sql.text(database)]) catch { e => return failed("Failed to delete tiering policy", database, e) }
+    if deleted == 0 { return failure(404, "policy not found for database: $database: policy not found") }
+    std.Log.info("Tiering policy deleted, reverting to global defaults", [.Str("database", database)])
+    json(200, Deleted { database: database.clone(), message: "Policy deleted, database now uses global defaults" })
+}
