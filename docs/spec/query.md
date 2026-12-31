@@ -133,7 +133,7 @@ Levels, with thousands separators [R]: >1,000,000 `high`, >100,000 `medium`, >10
   - A database name in another spelling than on disk is a 400, as in a query, where the volume treats both as one name.
   - A measurement whose files cannot be listed is a 500 that names it. Go Arc counts what it can read, and the numbers are then too low.
   - Files whose names start with a dot are not counted, because storage does not list them for anybody.
-  - Not yet: the `tier` column, cold-only and registered databases, the Iceberg warehouse, a 503 when permissions cannot be read, and log lines.
+  - Not yet: the `tier` column, registered databases, the Iceberg warehouse, a 503 when permissions cannot be read, and log lines.
 
 ## 4. SQL validation (query.go:3486-4044)
 
@@ -277,14 +277,14 @@ The pool opens all its connections at the start, so `arc_db_connections_open` is
 **Estimate, measurements and schemas** (`pkg/query/measurements.blood`, `pkg/arc_sql/clauses.blood`), as in sections 3.4 and 3.5, with these differences:
 
 - `/query/:measurement` and the estimate go the way of every other statement: the text that runs is the one that is checked. An estimate is wrapped before that check. The `where` of a measurement can hold a query of its own, and each table in it needs the permission.
-- `/measurements` lists an object store too, where Go answers with an empty list **[diff]**. When storage fails for one database or measurement, the whole answer is an error; Go leaves it out or says that it has no files **[diff]**. `query.timeout` holds here too **[diff]**.
+- `/measurements` lists an object store too, where Go answers with an empty list **[diff]**. When storage fails for one database or measurement, the whole answer is an error; Go leaves it out or says that it has no files **[diff]**. A measurement that is only in cold storage is listed as in SHOW TABLES, and while nobody can tell which ones have files there the answer is a 503. `query.timeout` holds here too **[diff]**.
 - The schema route reads the stored anchor each time and never writes one. On a volume that does not tell some spellings apart, a name in another spelling than the stored one is a 400, or a 404 when only the anchor is left; Go shows the columns **[diff]**.
 - All of these routes are under the rule for too many requests. An estimate is a 503 also while a compaction manifest is unreadable, and when a file is removed while it runs **[diff]**. Any other DuckDB error stays a 200.
 - An estimate of a PIVOT without an IN list is refused in a 200: such a statement can be checked only when it is the whole text **[diff]**.
 - Counters: `/query/:measurement` counts as a query. The other routes count no request and no success. Every refusal of an estimate counts as an error, except for the freshness header, which has its own counter as in Go; Go leaves out some, such as a statement that is not allowed **[diff]**. A refused listing counts as an error, the schema route never counts. A HEAD request for a measurement that succeeds counts as a success with its rows; Go books it as an error **[diff]**.
 - Neither an estimate nor a HEAD request is in the list of running queries, as in Go.
 
-Not yet: `schema/rebuild`, the transform cache, cold storage, profile, freshness, slow-query log, governance's row cap, and the hooks of section 10. Until the rebuild is there, its route checks the names and `query.stable_schema` and then answers 503 `Schema rebuild is unavailable on this node`, Go's text for a node without a rebuild queue.
+Not yet: `schema/rebuild`, the transform cache, a cold store in the server, profile, freshness, slow-query log, governance's row cap, and the hooks of section 10. Until the rebuild is there, its route checks the names and `query.stable_schema` and then answers 503 `Schema rebuild is unavailable on this node`, Go's text for a node without a rebuild queue.
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
 
@@ -317,7 +317,7 @@ Files of a query (`pkg/query/files.blood`). DuckDB lists a pattern again when it
 
 1. It gets a connection, and the statement passes the check. The text names a list variable, `read_parquet(getvariable('arc_files_0'), …)`, one for each table however often the statement names it.
 2. It enters `compaction.Readers` with all its tables, so that no job deletes a file it reads.
-3. For each table it asks `compaction.OpenJobs` for the view, lists the files, and asks again; when the answers differ it repeats that. A view that refuses is a 503 with its text and `Retry-After: 1`.
+3. For each table it asks `compaction.OpenJobs` for the view, lists the files, and asks again; when the answers differ it repeats that. A view that refuses is a 503 with its text and `Retry-After: 1`. Files in cold storage come with the view: see `tiering.md`, section 1.
 4. The variable gets the anchor, then the listed files without those that the view leaves out, sorted by path. A table without files, or with all of them left out, gets a pattern that matches nothing, so that DuckDB says that there are none, if it comes to read the table at all. When only some tables of a statement are without files, an empty answer would be wrong. Such a table is read as its anchor alone, which has its columns and no rows; without an anchor the query is a 400 that names the table and says to write to it once or to leave it out. That comes after the permission check. A table counts here also when the statement does not use it. When no table has files, the answer is an empty 200, as in Go Arc, also when the statement has rows from elsewhere, such as `SELECT 1 UNION ALL …`. Before a table counts as empty, DuckDB is asked whether it sees files there. If it does and storage still lists none, the query is a 500: the directory is a link, or no name in it is allowed.
 5. It runs, and leaves `Readers` once the result is complete, before anything is sent. A slow client holds up no job.
 

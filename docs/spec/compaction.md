@@ -415,8 +415,10 @@ Not ported: the port is a single server. So there is no compactor lease, no role
 
 **`Elsewhere`** is what the unit for cold storage says about hot files. Compaction declares it, and that unit provides it together with `OpenJobs.AndElsewhere` on top of `OpenJobs.Live`; without tiering neither is there. Whoever changes files then learns of it from `OpenJobs`:
 
-- `hidden(prefix)` also has the files that count in the other store, or of which that is not decided. No job takes them. Queries do not learn of them by `view`. It fails with `Busy` when `blocked(prefix)` has a reason, because nobody can name these files then. Only for the empty prefix it does not: one table must not stop all others.
+- `hidden(prefix)` also has the files that count in the other store, or of which that is not decided. No job takes them. It fails with `Busy` when `blocked(prefix)` has a reason, because nobody can name these files then. Only for the empty prefix it does not: one table must not stop all others.
 - `blocked(prefix)` tells why nobody may change the files under the prefix now: a day, a table, or a database, which is blocked as soon as one of its tables is. A cycle leaves the table out with one discovery error.
+- `view(table)` has the files in the other store as `elsewhere`, and then `refuse` as well, so that whoever only reads hot files stops. It is `.Some` only when no job and no other owner refuses. Who reads these files too, and leaves out `not_hot`, may pass over that one refusal; queries do. `changes` also counts the changes there.
+- `tables_elsewhere()` names the tables that have files there or may have some. It fails while nobody can tell.
 - `before_delete(files)` comes right before the old files of a job or a replacement are deleted, under the hold, also when recovery does that. When it fails, the old files and the manifest stay, and the next try asks again.
 
 A job by hand is refused when `_arc_tiering/files/{database}/{measurement}.json` is there, whatever it says.
