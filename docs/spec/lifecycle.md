@@ -94,6 +94,8 @@ A database exists if `<db>/.arc-database` exists or it holds at least one file (
 - **Quirk:** on a volume that folds case, a name in another spelling is 400 for get, create and delete, but `/measurements` answers 500 `Failed to list measurements: invalid prefix: database "LIVE" exists in storage as "live": ...`. [run]
 - The route's own read check runs before the name check: a caller without access gets 403 `{"error":"Permission denied: read required","success":false}` even for a malformed name. If the grants cannot be read, a read-anything check is 503 `{"error":"Permission store unavailable; retry later","reason":"hub_unavailable","success":false}`. It also reads `x-arc-measurement` and `?measurement=` (`auth/middleware.go:289-337`).
 - Storage failures: list 500 `Failed to list databases: <text>`; get and measurements 500 `Failed to check database` or `Failed to list measurements: <text>`; create 500 `Failed to check if database exists` or `Failed to create database: <text>`. List, get and measurements replace storage paths by `<path>`; create shows them. [run] In the list, a database whose check fails is listed.
+- **Difference:** a name that is not UTF-8 makes its database exist, also when it is that of an empty directory or starts with a dot; Go Arc counts only files without a leading dot.
+- **Difference:** Go Arc stops a local listing at the 30 s limit; the port lets it end and then answers the same 500.
 - A bucket that does not exist yet reads as empty, except for the full file listing in the list call.
 - The local backend's listing leaves out dot-named files; the object stores return them, so there a database holding only `db/.foo` exists.
 - The list checks databases that hold no file 16 at a time (2087).
