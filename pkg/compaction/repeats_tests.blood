@@ -1,0 +1,128 @@
+namespace compaction
+
+/// Writes one file per entry of `files`, a query and its marks, and merges them all into one.
+fn merge_all(db: duckdb.Db, root: str, files: [(str, str)], id: str) -> JobReport
+    needs { storage.Storage, storage.NameTime, duckdb.Native, std.sys.Fs, std.sys.Clock, std.sys.Poll }
+    fails { duckdb.Error, std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all("$root/db/cpu/2026/03/01/05")?
+    let names: Vec<str> = []
+    for (rows, marks) in files {
+        let name = "db/cpu/2026/03/01/05/${id}_${names.len()}.parquet"
+        let kv = if marks.is_empty() { "" } else { ", KV_METADATA {$marks}" }
+        run_sql(db, "COPY ($rows) TO '$root/$name' (FORMAT PARQUET$kv)")?
+        names.push(name)
+    }
+    run_job(JobSpec { id: id.clone(), ..spec_of("${root}.jobs", names) }, db)
+}
+
+/// The marks in the footer of `key`.
+fn marks_of(db: duckdb.Db, root: str, key: str) -> str needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    duckdb.scalar_text(db, "SELECT coalesce(string_agg(key::VARCHAR || '=' || value::VARCHAR, ' '), '') FROM parquet_kv_metadata('$root/$key')")?
+}
+
+fn count_in(db: duckdb.Db, root: str, key: str) -> str needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    duckdb.scalar_text(db, "SELECT count(*) FROM '$root/$key'")?
+}
+
+/// A row at 05:00 with the columns `more`.
+fn at_five(more: str) -> str { "SELECT to_timestamp(${DAY + 5 * 3600}) AS time, $more" }
+
+test "compacted files carry arc:tags, so later passes deduplicate them" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = "${std.sys.Fs.resolve(dir.path())?}/data"
+        let db = open_db()?
+        defer duckdb.close(db)
+        provide { storage.Storage.Local(store_at(root)), storage.NameTime.Live } {
+            let row = at_five("'a' AS host, 1.5 AS v")
+            let tags = "'arc:tags': 'host'"
+            let first = merge_all(db, root, [(row.clone(), tags.clone()), (row.clone(), tags.clone()), (at_five("'b' AS host, 2.5 AS v"), tags.clone())], "one")?
+            let second = merge_all(db, root, [(row.clone(), tags.clone()), (at_five("'a' AS host, 1.5 AS v, 'r1' AS rack"), "'arc:tags': 'host,rack'")], "two")?
+            assert first.repeated_rows == 1 && second.repeated_rows == 0
+            assert marks_of(db, root, first.output)? == "arc:tags=host" && marks_of(db, root, second.output)? == "arc:tags=host,rack"
+            // The row is in both files, and each came from a different batch.
+            let last = run_job(JobSpec { id: "three", ..spec_of("${root}.jobs", [first.output, second.output]) }, db)
+            assert last.outcome == .Merged && last.repeated_rows == 1 && count_in(db, root, last.output)? == "3"
+            assert marks_of(db, root, last.output)? == "arc:tags=host,rack"
+        }
+    }
+}
+
+test "which rows are repeats" {
+    let host = "'arc:tags': 'host'"
+    let five = (DAY + 5 * 3600) * 1_000_000
+    let one = at_five("'a' AS host, 1 AS v")
+    // The files, how many rows are left out, how many stay, the marks of the output, and a note.
+    let cases: Vec<(str, Vec<(str, str)>, u64, str, str, str)> = [
+        ("another value is another row", [(one.clone(), host.clone()), (at_five("'a' AS host, 2 AS v"), host.clone()), (one.clone(), host.clone())], 1, "2", "arc:tags=host", ""),
+        ("no tag", [(at_five("NULL::VARCHAR AS host, 1 AS v"), host.clone()), (at_five("1 AS v"), host.clone()), (one.clone(), "")], 1, "2", "arc:tags=host", ""),
+        ("no value", [(at_five("'a' AS host, NULL::INT AS v"), host.clone()), (at_five("'a' AS host, NULL::INT AS v"), host.clone())], 1, "1", "arc:tags=host", ""),
+        ("time as text", [(one.clone(), host.clone()), ("SELECT '$five' AS time, 'a' AS host, 1 AS v", host.clone())], 1, "1", "arc:tags=host", ""),
+        ("one marked file is enough", [(one.clone(), ""), (one.clone(), ""), (one.clone(), host.clone())], 2, "1", "arc:tags=host", ""),
+        ("the case of a column", [(one.clone(), "'arc:tags': 'HOST,host,time'"), (one.clone(), "")], 1, "1", "arc:tags=HOST", ""),
+        ("a tag without a column", [(one.clone(), "'arc:tags': 'gone,host'"), (one.clone(), "")], 1, "1", "arc:tags=host", "tag metadata names 1 columns that the files do not have: gone"),
+        ("only tags without a column", [(one.clone(), "'arc:tags': 'gone'"), (one.clone(), "")], 0, "2", "", "tag metadata names 1 columns that the files do not have: gone"),
+        ("a bad tag name", [(one.clone(), host.clone()), (one.clone(), "'arc:tags': 'a b'")], 0, "2", "", "failed to read tag metadata, repeated rows are kept: invalid tag column name \"a b\""),
+        ("an empty tag name", [(one.clone(), "'arc:tags': 'host,'"), (one.clone(), host.clone())], 0, "2", "", "failed to read tag metadata, repeated rows are kept: invalid tag column name \"\""),
+        ("no tags in the mark", [(one.clone(), "'arc:tags': ''"), (one.clone(), "")], 0, "2", "", ""),
+        ("no mark", [(one.clone(), ""), (one.clone(), "")], 0, "2", "", ""),
+        ("a continuous query", [(one.clone(), "'arc:dedup_exact': 'true'"), (one.clone(), ""), (at_five("'b' AS host, 1 AS v"), "")], 1, "2", "arc:dedup_exact=true", ""),
+        ("an old continuous query", [(one.clone(), "'arc:dedup_time': 'true'"), (one.clone(), "")], 1, "1", "arc:dedup_exact=true", ""),
+        ("a mark that is off", [(one.clone(), "'arc:dedup_exact': 'false'"), (one.clone(), "")], 0, "2", "", ""),
+        ("only the tag time", [(one.clone(), "'arc:tags': 'time'"), (one.clone(), "")], 1, "1", "arc:dedup_exact=true", ""),
+        ("columns named like the aliases", [("$one, {'x': 1} AS s, {'x': 1} AS k", "'arc:tags': 'host,k,s'"), ("$one, {'x': 1} AS s, {'x': 1} AS k", "")], 1, "1", "arc:tags=host,k,s", ""),
+        // As DuckDB compares them.
+        ("minus zero", [(at_five("'a' AS host, 0.0::DOUBLE AS v"), host.clone()), (at_five("'a' AS host, '-0.0'::DOUBLE AS v"), "")], 1, "1", "arc:tags=host", ""),
+        ("times that cannot be read", [("SELECT 'x' AS time, 'a' AS host, 1 AS v", host.clone()), ("SELECT 'y' AS time, 'a' AS host, 1 AS v", "")], 1, "1", "arc:tags=host", ""),
+        ("tags and a continuous query", [(one.clone(), "'arc:dedup_exact': 'true'"), (one.clone(), host.clone())], 1, "1", "arc:tags=host", ""),
+    ]
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = "${std.sys.Fs.resolve(dir.path())?}/data"
+        let db = open_db()?
+        defer duckdb.close(db)
+        provide { storage.Storage.Local(store_at(root)), storage.NameTime.Live } {
+            let n: u64 = 0
+            for (what, files, repeated, left, marks, note) in cases {
+                n += 1
+                let r = merge_all(db, root, files, "c$n")?
+                let found = "$what: ${r.outcome == .Merged} ${r.repeated_rows} ${count_in(db, root, r.output)?} ${marks_of(db, root, r.output)?} ${std.text.join(r.notes, "; ")}"
+                assert found == "$what: true $repeated $left $marks $note"
+            }
+        }
+    }
+}
+
+test "the output without repeats is sorted" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = "${std.sys.Fs.resolve(dir.path())?}/data"
+        let db = open_db()?
+        defer duckdb.close(db)
+        provide { storage.Storage.Local(store_at(root)), storage.NameTime.Live } {
+            let start = DAY + 5 * 3600
+            let orders: Vec<Vec<str>> = [[], ["host", "time"]]
+            for keys in orders {
+                let id = "s${keys.len()}"
+                std.sys.Fs.make_dir_all("$root/db/cpu/2026/03/01/05")?
+                let names: Vec<str> = []
+                for f in 0..2 {
+                    let name = "db/cpu/2026/03/01/05/${id}_$f.parquet"
+                    // Rows 50 to 99 are in both files, and times fall.
+                    run_sql(db, "COPY (SELECT to_timestamp($start + 7000 - 60 * r) AS time, 'h' || (r % 7) AS host, r AS id FROM range(${50 * f}, ${100 + 50 * f}) t(r)) TO '$root/$name' (FORMAT PARQUET, KV_METADATA {'arc:tags': 'host'})")?
+                    names.push(name)
+                }
+                let r = run_job(JobSpec { id, sort_keys: keys.clone(), ..spec_of("${root}.jobs", names) }, db)
+                assert r.outcome == .Merged && r.repeated_rows == 50 && count_in(db, root, r.output)? == "150"
+                // The rows are of two hours.
+                let by = if keys.is_empty() { "time" } else { "date_trunc('hour', time), host, time" }
+                let wrong = "SELECT count(*) FROM (SELECT file_row_number AS n, row_number() OVER (ORDER BY $by) - 1 AS want FROM read_parquet('$root/${r.output}', file_row_number=true)) WHERE n <> want"
+                assert duckdb.scalar_text(db, wrong)? == "0"
+            }
+        }
+    }
+}
