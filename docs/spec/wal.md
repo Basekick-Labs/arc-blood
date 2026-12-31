@@ -44,55 +44,11 @@ What an accepted write survives:
 
 A `queued` write is also lost, after it was accepted, when the disk refuses it later: a failed write or sync is logged and counted, but nobody waits for it.
 
-Differences from Go:
-
-| Case | Go | Here |
-|---|---|---|
-| Name of a new file | not synced: after a power loss the file can be gone, with acknowledged entries | the directory is synced before the file is used, and so is each directory above it at the start |
-| Entry refused because its sync or write failed | the retraction is waited for | the retraction waits up to 5 s for a place in the queue, not for its sync. One that finds no place is counted and logged: the entry can come back after a restart |
-| The task of the writer is cancelled | not possible | the log closes, and what was accepted is still written |
-| State "acknowledgements are failing", with a probe sync each second | tells MQTT to wait | comes with MQTT |
-
-## 3. Reading [R]
-
-A torn tail ends the file. A bad checksum skips the entry. An impossible length gets one repair attempt per file. An unknown version warns. Bad magic is an error.
-
-## 4. Recovery (`recovery.go`)
-
-1. Remove stale temporary files. List `*.wal` by name.
-2. Scan every file, including `*.wal*.failed`, for checkpoints. Skip the active file.
-3. Replay each file, leaving out stored entries and stored row ranges.
-4. Barrier after 16 files or `ingest.max_buffer_size` rows: flush, checkpoint, then delete the files.
-
-- Columnar entry fails: go on. Row entry fails: stop that file. A file that is kept stops the pass, so later files wait.
-- Only checksum damage: store the good entries and quarantine at once. Other failures: quarantine after 3 attempts, counted in `<file>.recovery` (JSON: `version`, `attempts`, `size`, `modified_unix_nano`, tail CRC). The count restarts when size, time or tail change.
-- Quarantine name: `<file>.failed`, or `<file>.<unix nanoseconds>.failed` when that exists.
-
-**Here**: `recover_at_start(log, max_rows)` before requests are served, while the tasks of the log and the workers of the buffer run; `recover_again(log, max_rows)` in the maintenance, which first closes the active file, if that holds failed rows, and flushes. `max_rows` is `ingest.max_buffer_size`. Both need `Replay` and `Flusher`.
-
-- A file is deleted only when each of its entries is stored and has a checkpoint on the disk. What `flush_all` answers does not decide it. The files go oldest first, and the name of each one is gone for good before the next one goes, because later files hold the checkpoints of earlier ones.
-- Before a file is set aside, its intact entries are stored in the same way. If their flush fails, the pass does not count as an attempt. Only entries that `Replay` refused, and those behind a `StopFile`, go with the file.
-- A file that the system cannot read now (no file descriptors, a bad block) keeps the others waiting, because it can hold their checkpoints. An attempt counts at most once a minute, and only while the active file can be read. The last attempt stores what can be read.
-- A pass waits up to 5 s for the intents in the queue. Otherwise it would store the rows of a flush again that failed after its file had arrived.
-- A file that somebody removed is forgotten, with an error in the log: nothing can replay its rows.
-- A pass that keeps a file is repeated by the next `recover_again`, also without a new failure.
-- Entries are read one at a time. The checkpoints of all files are in memory during a pass, and so are the entries without a number.
-- The order of the files is that of their names. A new file gets a later name than every `arc-*` file in the directory, also when the clock went back. Names with a time after 2200 do not count.
-
-Differences from Go:
-
-| Case | Go | Here |
-|---|---|---|
-| `wal.recovery_batch_size` | recovery splits a row entry into calls of so many rows | `Replay` gets the whole entry and splits it; the key belongs to its implementation |
-| The buffer cannot take rows for now | a failed attempt; three of those set the file aside | the file is kept, and that is no attempt |
-| Files younger than 5 s | left out by the maintenance | not needed: the list is made under the lock of the active file |
-| The count of attempts cannot be read | the pass ends, and later files wait | the count starts again, with a warning |
-| An intent of which one entry has a checkpoint | not asked | asked: if the file is there, all its rows are |
-| A file cannot be read | an attempt in each pass | an attempt at most once a minute |
-| Count of attempts after a replay without a fault | removed | the same |
-| An intent for equal entries without a number | the file counts for all of them | not adopted when there are two or more, because the file can hold only one; they can be stored twice |
-| A directory or a pipe named `*.wal` | read like a file | skipped |
-| Payload of a columnar or a row entry fails | go on, or stop the file | `Replay` decides with `SkipEntry` or `StopFile` |
+- `wal.recovery_batch_size` belongs to the implementation of `Replay`, which gets whole entries.
+- When the buffer cannot take rows for now, `Replay` answers `Later`: the file is kept, and that is no attempt. `SkipEntry` goes on with the next entry, `StopFile` does not.
+- When the count of attempts cannot be read, it starts again, with a warning.
+- An intent is asked also when one of its entries has a checkpoint: if the file is there, all its rows are. It is not used for two or more equal entries without a number, because they can be in different files.
+- No age limit for the files of a pass: the list is made under the lock of the active file.
 
 Compared with Go in both directions: Go recovers directories that this port left when it was killed, and this port recovers one that Go wrote, with checkpoints, row ranges, and equal entries without a number.
 
