@@ -1,0 +1,173 @@
+namespace iceberg
+
+/// A table in memory, with all the files that its commits wrote.
+priv struct Disk { m: Metadata, files: std.BTreeMap<str, Vec<u8>>, commits: i64 }
+
+priv fn new_disk(by_day: bool = true) -> Disk fails { Error } {
+    let columns = some_columns()
+    if !by_day { columns[0].name = "when" }
+    Disk { m: new_metadata("11111111-2222-4333-8444-555555555555", "file:///data/arc_a.db/m", columns, 1000)?, files: std.BTreeMap.new(), commits: 0 }
+}
+
+priv fn Disk.load(d: Disk, s: Snapshot) -> Vec<Loaded> fails { Error } {
+    let out: Vec<Loaded> = []
+    let .Some(list) = d.files.get_cloned(s.manifest_list) else { fail bad("no list") }
+    for one in read_list(list, "list")? {
+        let .Some(bytes) = d.files.get_cloned(one.path) else { fail bad("no manifest") }
+        out.push(Loaded { manifest: one.clone(), entries: read_manifest(bytes, one)? })
+    }
+    out
+}
+
+priv fn Disk.loaded(d: Disk) -> Vec<Loaded> fails { Error } { if d.m.snapshot() is .Some(s) { d.load(s)? } else { [] } }
+
+priv fn a_change(adds: [i64], removes: [i64]) -> Change {
+    Change { adds: [a_file(n, .Some(19000 + n / 10)) for n in adds], removes: [a_file(n, .None).path.clone() for n in removes], keep_snapshots: 3, keep_versions: 4 }
+}
+
+priv fn Disk.next(d: Disk, change: Change, now: i64) -> Commit fails { Error } {
+    let previous: Option<str> = if d.commits == 0 { .None } else { .Some("version ${d.commits - 1}") }
+    commit(d.m, previous, d.loaded()?, change, Fresh { snapshot: 500 - d.commits, name: "u${d.commits}", now_ms: now, sync: SYNC })?
+}
+
+/// Commits, and reads the metadata back as the next pass would.
+priv fn Disk.put(mut d: Disk, change: Change, now: i64 = 2000) fails { Error } {
+    let c = d.next(change, now)?
+    for f in c.files {
+        if d.files.contains(f.path) { fail bad("${f.path} is written twice") }
+        d.files.insert(f.path.clone(), f.bytes.clone())
+    }
+    d.m = read_metadata(write_metadata(c.metadata))?
+    if !(d.m == c.metadata) { fail bad("the metadata does not come back") }
+    d.commits += 1
+}
+
+/// The live files of a snapshot by number of rows, in order, and that the summary says the same.
+priv fn Disk.live(d: Disk, s: Snapshot) -> Vec<i64> fails { Error } {
+    let out: Vec<i64> = []
+    let sum = 0i64
+    for l in d.load(s)? { for e in l.entries { if e.status != .Deleted { out.push(e.file.rows - 10); sum += e.file.rows } } }
+    out.sort()
+    if said(s, "total-records") != "$sum" || said(s, "total-data-files") != "${out.len()}" { fail bad("the summary is wrong") }
+    out
+}
+
+priv fn Disk.now(d: Disk) -> Vec<i64> fails { Error } { if d.m.snapshot() is .Some(s) { d.live(s)? } else { fail bad("no snapshot") } }
+
+priv fn said(s: Snapshot, key: str) -> str {
+    for (k, v) in s.summary { if k == key { return v.clone() } }
+    "-"
+}
+
+test "files come and go" {
+    let d = new_disk()?
+    d.put(a_change([1, 2], []))?
+    d.put(a_change([12], []))?
+    assert d.now()? == [1, 2, 12] && d.m.snapshots.len() == 2 && d.m.last_sequence == 2
+    // The first one still reads as it was.
+    assert d.live(d.m.snapshots[0])? == [1, 2]
+    let .Some(s) = d.m.snapshot() else { fail bad("no snapshot") }
+    assert s.parent == .Some(500) && s.id == 499 && s.manifest_list == "file:///data/arc_a.db/m/metadata/snap-499-0-u1.avro"
+    assert said(s, "operation") == "append" && said(s, "added-records") == "22" && said(s, "deleted-records") == "-" && said(s, "changed-partition-count") == "1"
+    // The output of a compaction for its inputs, in one snapshot.
+    d.put(a_change([5], [1, 2]))?
+    let .Some(s) = d.m.snapshot() else { fail bad("no snapshot") }
+    assert d.now()? == [5, 12] && said(s, "operation") == "overwrite" && said(s, "deleted-records") == "23" && said(s, "removed-files-size") == "2003" && said(s, "total-files-size") == "2017"
+    // The older snapshots name files that will be gone.
+    assert d.m.snapshots.len() == 1 && d.m.snapshot_log.len() == 1 && s.parent == .Some(499)
+    // What was not touched keeps its manifest and its number.
+    let all = d.loaded()?
+    assert std.text.join([l.manifest.path.replace("file:///data/arc_a.db/m/metadata/", "") for l in all], " ") == "u2-m0.avro u1-m0.avro u2-m1.avro"
+    assert all[1].manifest.sequence == 2 && all[2].entries.all({ e => e.status == .Deleted && e.snapshot == 498 && e.sequence == .Some(1) && e.file_sequence == .Some(1) })
+    // The next one leaves out what was removed before.
+    d.put(a_change([6], []))?
+    assert d.now()? == [5, 6, 12] && d.loaded()?.len() == 3
+}
+
+test "one of several files in a manifest goes" {
+    let d = new_disk()?
+    d.put(a_change([1, 2, 13], []))?
+    d.put(a_change([], [2]))?
+    let all = d.loaded()?
+    assert d.now()? == [1, 13] && all.len() == 1 && (all[0].manifest.existing_files, all[0].manifest.deleted_files, all[0].manifest.added_files) == (2, 1, 0)
+    // Those that stay keep the number under which they came.
+    for e in all[0].entries { assert e.sequence == .Some(1) && e.snapshot == (if e.status == .Deleted { 499i64 } else { 500 }) }
+    assert all[0].manifest.least_sequence == 1 && all[0].manifest.sequence == 2
+    // Then all of them: a table without rows, and with a snapshot.
+    d.put(a_change([], [1, 13]))?
+    assert d.now()? == [] && d.m.current == .Some(498)
+    d.put(a_change([1], []))?
+    assert d.now()? == [1] && d.loaded()?.len() == 1
+}
+
+test "a file is entered again" {
+    // An older Go Arc knew no day for it.
+    let d = new_disk()?
+    d.put(a_change([1, 2], []))?
+    let again = a_change([1], [1])
+    again.adds[0].day = .Some(20000)
+    d.put(again)?
+    let days: Vec<Option<i64>> = []
+    for l in d.loaded()? { for e in l.entries { if e.status == .Added { days.push(e.file.day) } } }
+    assert d.now()? == [1, 2] && days == [.Some(20000)]
+    // A file that is there twice goes with both entries.
+    let two = d.loaded()?
+    two.push(Loaded { manifest: two[0].manifest.clone(), entries: two[0].entries.clone() })
+    let c = commit(d.m, .None, two, a_change([], [1]), Fresh { snapshot: 7, name: "twice", now_ms: 1, sync: SYNC })?
+    assert c.metadata.snapshots[0].summary[1] == ("deleted-data-files", "2") && said(c.metadata.snapshots[0], "total-records") == "12"
+}
+
+test "commits that would be wrong" {
+    let d = new_disk()?
+    d.put(a_change([1], []))?
+    assert text_of(try d.next(a_change([], []), 1)) == "iceberg: a commit without a change"
+    assert text_of(try d.next(a_change([1], []), 1)) == "iceberg: file:///data/m/1.parquet is in the table already"
+    assert text_of(try d.next(a_change([2, 2], []), 1)) == "iceberg: file:///data/m/2.parquet is added twice"
+    assert text_of(try d.next(a_change([2], [3]), 1)) == "iceberg: file:///data/m/3.parquet is not in the table"
+    for id in [500i64, 0, -1] {
+        assert text_of(try commit(d.m, .None, d.loaded()?, a_change([2], []), Fresh { snapshot: id, name: "x", now_ms: 1, sync: SYNC })).contains("the number of the snapshot")
+    }
+    d.m.last_sequence = std.i64.MAX
+    assert text_of(try d.next(a_change([2], []), 1)) == "iceberg: too many commits"
+}
+
+test "history and times" {
+    let d = new_disk()?
+    for n in 1i64..7 { d.put(a_change([n], []), 10_000 - n)? }
+    // The clock goes back, the times do not.
+    assert [s.id for s in d.m.snapshots] == [497, 496, 495] && [s.at_ms for s in d.m.snapshots] == [9999, 9999, 9999] && d.m.updated_ms == 9999
+    assert d.m.snapshot_log == [(497, 9999), (496, 9999), (495, 9999)]
+    assert std.text.join([path.clone() for (path, _) in d.m.metadata_log], ",") == "version 1,version 2,version 3,version 4" && d.now()? == [1, 2, 3, 4, 5, 6]
+    let all = a_change([7], [])
+    all.keep_snapshots = 0
+    all.keep_versions = 0
+    d.put(all, 20_000)?
+    assert d.m.snapshots.len() == 4 && d.m.metadata_log.len() == 5 && d.m.metadata_log[4] == ("version 5", 9999) && d.m.updated_ms == 20_000
+}
+
+priv fn extra(m: Metadata, key: str) -> str {
+    for (k, v) in m.more { if k == key { return std.json.encode(v.clone()) } }
+    "-"
+}
+
+test "what others said about a snapshot goes with it" {
+    let d = new_disk()?
+    d.put(a_change([1], []))?
+    d.m.more.push(("statistics", decoded("[{\"snapshot-id\":500,\"a\":1},{\"snapshot-id\":499,\"a\":2}]")?))
+    d.m.more.push(("other", decoded("[{\"snapshot-id\":500}]")?))
+    d.put(a_change([2], []))?
+    assert extra(d.m, "statistics").contains("500")
+    d.put(a_change([], [1]))?
+    assert extra(d.m, "statistics") == "[]" && extra(d.m, "other") == "[{\"snapshot-id\":500}]"
+}
+
+test "a table without days, and one with a new column" {
+    let d = new_disk(false)?
+    let change = a_change([1, 2], [])
+    for i: u64 in 0..2 { change.adds[i].day = .None }
+    d.put(change)?
+    add_columns(mut d.m, [("extra", .Long)])?
+    d.put(a_change([], [1]))?
+    let .Some(s) = d.m.snapshot() else { fail bad("no snapshot") }
+    assert d.now()? == [2] && s.schema_id == .Some(1) && said(s, "changed-partition-count") == "0" && d.loaded()?[0].manifest.days is .None
+}
