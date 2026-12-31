@@ -598,12 +598,20 @@ def database(path, tables, clock=None):
     return out
 
 
+def sizes_below(root):
+    """Each file with its size. The server goes on meanwhile: a name can be gone after the listing."""
+    for where, _, names in os.walk(root):           # leaves out a directory that is gone
+        for p in (Path(where) / n for n in names):
+            with contextlib.suppress(FileNotFoundError):
+                yield p, p.stat().st_size
+
+
 def parquet_sizes(rig):
     """The size of each measurement's data files together."""
     root, totals = Path(rig) / "data/arc", {}
-    for p in root.rglob("*.parquet"):
-        if "_schema" not in p.parts:
-            size, table = p.stat().st_size, p.relative_to(root).parts[:2]
+    for p, size in sizes_below(root):
+        if p.suffix == ".parquet" and "_schema" not in p.parts:
+            table = p.relative_to(root).parts[:2]
             totals[table] = totals.get(table, 0) + size
     return set(totals.values())
 
@@ -613,12 +621,11 @@ def backup_sizes(rig):
     sizes = set()
     for data in (Path(rig) / "data/backups").glob("backup-*/data"):
         sums = collections.Counter()
-        for p in data.rglob("*"):
-            if p.is_file():
-                parts = p.relative_to(data).parts
-                sums[()] += p.stat().st_size
-                sums[parts[:1]] += p.stat().st_size
-                sums[parts[:2]] += p.stat().st_size
+        for p, size in sizes_below(data):
+            parts = p.relative_to(data).parts
+            sums[()] += size
+            sums[parts[:1]] += size
+            sums[parts[:2]] += size
         sizes |= set(sums.values())
     return sizes
 
