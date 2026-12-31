@@ -1,34 +1,108 @@
 namespace compaction_crash
 
-/// The local store as if it were an object store. The change with the number `lose` fails for the caller: it was made and its
-/// answer is lost, or with `before` it was not made.
-layer Far(on: bool, lose: u64, before: bool): storage.Storage needs { storage.Storage } {
-    let changes: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+/// What an object store does with a request whose answer is lost.
+@derive(Eq, Copy)
+enum Lost { Done, NotDone, Late }
+
+/// A request that takes effect when the store gets its call number `due`. `body` is `.None` for a delete.
+struct Late { key: str, body: Option<Vec<u8>>, upload: bool, due: u64 }
+struct Upload { slot: u64, key: str, body: Vec<u8> }
+struct FarState { calls: u64 = 0, changes: u64 = 0, slots: u64 = 0, uploads: Vec<Upload> = [], late: Vec<Late> = [] }
+
+/// How many calls fail in an outage, and after how many a late request arrives.
+const OUTAGE: u64 = 40
+const LATER: u64 = 15
+
+/// The local store as if it were an object store, with `on`. The change with the number `lose` fails for its caller, and `how`
+/// says what became of it. From the call number `down` on, 40 calls fail, whatever they ask.
+layer Far(on: bool, lose: u64, how: Lost, down: u64): storage.Storage needs { storage.Storage } {
+    let state: std.sync.Shared<std.sync.Mutex<FarState>> = std.sync.Shared.new_mutex(FarState {})
+
     fn configured(id: storage.StoreId) -> Option<storage.StoreInfo> {
         let .Some(info) = storage.Storage.configured(id) else { return .None }
         .Some(if on { storage.StoreInfo { kind: .S3, ..info.clone() } } else { info.clone() })
     }
     fn write(id: storage.StoreId, key: str, body: [u8]) fails { storage.Error } {
-        let lost = on && changes.fetch_add(1, .AcqRel) + 1 == lose
-        if !(lost && before) { storage.Storage.write(id, key, body)? }
-        if lost { fail unknown(key) }
-    }
-    fn commit(move w: storage.Writer) fails { storage.Error } {
-        let lost = on && changes.fetch_add(1, .AcqRel) + 1 == lose
-        if lost && before { storage.Storage.abort(move w) } else { storage.Storage.commit(move w)? }
-        if lost { fail unknown("an upload") }
+        if on { call(state, down)?; change(state, lose, how, key, .Some(body.to_vec()), false)? } else { storage.Storage.write(id, key, body)? }
     }
     fn delete(id: storage.StoreId, key: str) fails { storage.Error } {
-        let lost = on && changes.fetch_add(1, .AcqRel) + 1 == lose
-        if !(lost && before) { storage.Storage.delete(id, key)? }
-        if lost { fail unknown(key) }
+        if on { call(state, down)?; change(state, lose, how, key, .None, false)? } else { storage.Storage.delete(id, key)? }
+    }
+    fn begin(id: storage.StoreId, key: str, opts: storage.WriteOpts) -> storage.Writer fails { storage.Error } {
+        if !on { return storage.Storage.begin(id, key, opts)? }
+        call(state, down)?
+        let slot = state.with_mutex { mut s =>
+            s.slots += 1
+            s.uploads.push(Upload { slot: s.slots, key: key.clone(), body: [] })
+            s.slots
+        }
+        storage.Writer.remote(id, key, slot)
+    }
+    fn push(mut w: storage.Writer, chunk: [u8]) fails { storage.Error } {
+        let .Some(slot) = w.slot() else { return storage.Storage.push(mut w, chunk)? }
+        call(state, down)?
+        state.with_mutex { mut s => for i: u64 in 0..s.uploads.len() { if s.uploads[i].slot == slot { for b in chunk { s.uploads[i].body.push(b) } } } }
+    }
+    fn commit(move w: storage.Writer) fails { storage.Error } {
+        let .Some(slot) = w.slot() else { return storage.Storage.commit(move w)? }
+        storage.Storage.abort(move w)
+        let found = state.with_mutex { mut s =>
+            let mine = s.uploads.filter { u => u.slot == slot }
+            s.uploads = s.uploads.filter { u => u.slot != slot }
+            mine
+        }
+        call(state, down)?
+        change(state, lose, how, found[0].key, .Some(found[0].body.clone()), true)?
     }
     fn adopt(id: storage.StoreId, key: str, file: str) fails { storage.Error } {
         if on { fail storage.Error { kind: .Unsupported, text: "an object store" } }
         storage.Storage.adopt(id, key, file)?
     }
-    fn settle(id: storage.StoreId, key: str) fails { storage.Error } { if on { storage.Storage.delete_staged(id, key)? } else { storage.Storage.settle(id, key)? } }
+    fn settle(id: storage.StoreId, key: str) fails { storage.Error } {
+        if !on { return storage.Storage.settle(id, key)? }
+        call(state, down)?
+        state.with_mutex { mut s => s.late = s.late.filter { l => !(l.upload && l.key == key) } }
+    }
+    fn sync(id: storage.StoreId, key: str) fails { storage.Error } { if on { call(state, down)? }; storage.Storage.sync(id, key)? }
+    fn read(id: storage.StoreId, key: str) -> Vec<u8> fails { storage.Error } { if on { call(state, down)? }; storage.Storage.read(id, key)? }
+    fn open(id: storage.StoreId, key: str, offset: i64) -> storage.Reader fails { storage.Error } { if on { call(state, down)? }; storage.Storage.open(id, key, offset)? }
+    fn next(mut r: storage.Reader, max: u64) -> Vec<u8> fails { storage.Error } { if on { call(state, down)? }; storage.Storage.next(mut r, max)? }
+    fn size(id: storage.StoreId, key: str) -> Option<u64> fails { storage.Error } { if on { call(state, down)? }; storage.Storage.size(id, key)? }
+    fn exists(id: storage.StoreId, key: str) -> bool fails { storage.Error } { if on { call(state, down)? }; storage.Storage.exists(id, key)? }
+    fn list(id: storage.StoreId, prefix: str) -> Vec<storage.ObjectInfo> fails { storage.Error } { if on { call(state, down)? }; storage.Storage.list(id, prefix)? }
+    fn list_strict(id: storage.StoreId, prefix: str) -> Vec<storage.ObjectInfo> fails { storage.Error } { if on { call(state, down)? }; storage.Storage.list_strict(id, prefix)? }
+    fn list_keys(id: storage.StoreId, prefix: str) -> Vec<str> fails { storage.Error } { if on { call(state, down)? }; storage.Storage.list_keys(id, prefix)? }
+    fn list_level(id: storage.StoreId, prefix: str) -> storage.Level fails { storage.Error } { if on { call(state, down)? }; storage.Storage.list_level(id, prefix)? }
     ..
 }
 
-fn unknown(key: str) -> storage.Error { storage.Error { kind: .OutcomeUnknown, text: "no answer about $key" } }
+/// Counts a call. What arrives late arrives now, before it.
+fn call(state: std.sync.Shared<std.sync.Mutex<FarState>>, down: u64) needs { storage.Storage } fails { storage.Error } {
+    let (n, due) = state.with_mutex { mut s =>
+        s.calls += 1
+        let n = s.calls
+        let due = s.late.filter { l => l.due <= n }
+        s.late = s.late.filter { l => l.due > n }
+        (n, due)
+    }
+    for l in due { put_or_delete(l.key, l.body)? }
+    if down > 0 && n >= down && n < down + OUTAGE { fail storage.Error { kind: .Transient, text: "the store is down" } }
+}
+
+fn change(state: std.sync.Shared<std.sync.Mutex<FarState>>, lose: u64, how: Lost, key: str, body: Option<Vec<u8>>, upload: bool) needs { storage.Storage } fails { storage.Error } {
+    let lost = state.with_mutex { mut s =>
+        s.changes += 1
+        let lost = s.changes == lose
+        if lost && how == .Late { s.late.push(Late { key: key.clone(), body: body.clone(), upload, due: s.calls + LATER }) }
+        lost
+    }
+    if !lost || how == .Done { put_or_delete(key, body)? }
+    if lost { fail storage.Error { kind: .OutcomeUnknown, text: "no answer about $key" } }
+}
+
+fn put_or_delete(key: str, body: Option<Vec<u8>>) needs { storage.Storage } fails { storage.Error } {
+    match body {
+        .Some(b) => storage.Storage.write(.Hot, key, b)?,
+        .None => storage.Storage.delete(.Hot, key)?,
+    }
+}

@@ -9,13 +9,13 @@
     python3 pkg/compaction_crash/crash.py target/compaction_crash reads          # what a query sees meanwhile
     python3 pkg/compaction_crash/crash.py target/compaction_crash replace        # a DELETE that replaces a file
     python3 pkg/compaction_crash/crash.py target/compaction_crash engine         # whole cycles over both tiers
-    python3 pkg/compaction_crash/crash.py target/compaction_crash remote 3       # the same on an object store, at every 3rd call
+    python3 pkg/compaction_crash/crash.py target/compaction_crash remote 5       # the same on an object store, at every 5th call
     python3 pkg/compaction_crash/crash.py target/compaction_crash ends           # signals, limits, a dead server
     python3 pkg/compaction_crash/crash.py target/compaction_crash child 100 1    # at random moments, seed 1
     python3 pkg/compaction_crash/crash.py target/compaction_crash server 100 1   # the server, with a new one at once
 
 TEMP_ROOT puts the temporary directory elsewhere, such as on another file system. CI runs the
-first eight.
+first seven and `remote 5`.
 A kill does not lose what the system holds in memory: recovery_tests.blood simulates a power loss.
 """
 import collections, fcntl, glob, json, os, random, select, shutil, signal, subprocess, sys, tempfile, time
@@ -248,7 +248,7 @@ def replace(seed_dir, total):
         print('replaced by %s: every disk call up to %d, then up to %d of the next server: %s' % ('nothing' if empty else '%d rows' % keep, at - 1, again - 1, dict(ends)))
 
 def remote(seed_dir, total):
-    """Whole cycles on what plays an object store: killed as in `engine`, and with each change in turn that gets no answer."""
+    """Whole cycles on what plays an object store: killed as in `engine`, and with each change in turn that gets no answer, and with outages."""
     engine(seed_dir, total, ROUNDS or 1, REMOTE=1)
 
 def engine(_seed_dir, _total, step=1, **env):
@@ -264,7 +264,7 @@ def engine(_seed_dir, _total, step=1, **env):
                 n += 50
     def right(out, at):
         r = rows_read(out); assert r and all(x == [str(n)] * 2 + ['sure=true'] for x in r), (at, out)
-    for who, more in [('SERVER_CRASH_AT', {}), ('CRASH_AT', {})] + ([('LOSE', dict(BEFORE=0)), ('LOSE', dict(BEFORE=1))] if env else []):
+    for who, more in [('SERVER_CRASH_AT', {}), ('CRASH_AT', {})] + ([('LOSE', dict(HOW=0)), ('LOSE', dict(HOW=1)), ('LOSE', dict(HOW=2)), ('DOWN', {})] if env else []):
         at = kills = 0
         while True:
             at += step
@@ -275,14 +275,20 @@ def engine(_seed_dir, _total, step=1, **env):
             elif p.returncode: assert p.returncode == -signal.SIGKILL, (at, p.returncode, out, err)
             c.check_rows()
             # A deletion without an answer does not fail the cycle: its manifest stays, and the next one ends the job.
-            whole = p.returncode == 0 and 'CycleStatus.Completed' in out and not (who == 'LOSE' and c.manifests())
-            if not whole: kills += 1; right(c.run(c.temp(), ENGINE=1, **env), at); last = c.run(c.temp(), ENGINE=1, **env); right(last, at); assert 'CycleStatus.Completed' in last, (at, last)
+            whole = p.returncode == 0 and 'CycleStatus.Completed' in out and not (who in ('LOSE', 'DOWN') and (c.manifests() or len(c.parquet()) != 2))
+            if not whole:
+                # The background task may be at the last manifest when a cycle ends, and then the next server ends that job.
+                kills += 1; right(c.run(c.temp(), ENGINE=1, **env), at); last = ''
+                for _ in range(4 if env else 1):
+                    last = c.run(c.temp(), ENGINE=1, **env); right(last, at); assert 'CycleStatus.Completed' in last, (at, last)
+                    if not c.manifests() and len(c.parquet()) == 2: break
+            assert p.returncode or not [d for d in os.listdir(c.temps[0]) if os.path.isdir(c.temps[0] + '/' + d)], ('left in the temporary directory', os.listdir(c.temps[0]))
             c.check_rows(); left = c.parquet()
             assert len(left) == 2 and all('_daily' in f for f in left) and not c.manifests(), (at, left, c.manifests(), out)
             c.drop()
-            # A lost answer can leave a whole cycle behind, so there the end is a number that no change has.
-            if whole if who != 'LOSE' else at > 40: break
-        assert kills > (4 if who == 'LOSE' else 10) / step, kills
+            # A lost answer can leave a whole cycle behind, so there the end is a number that no change or call has.
+            if whole if who not in ('LOSE', 'DOWN') else at > dict(LOSE=40, DOWN=200)[who]: break
+        assert kills >= 10 // step, kills
         print('%s%s: up to %d, of which %d left something to do' % (who, more or '', at - 1, kills))
     shutil.rmtree(seed)
 

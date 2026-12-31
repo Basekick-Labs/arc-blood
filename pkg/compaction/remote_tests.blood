@@ -27,3 +27,131 @@ test "only whole files are copied, and one that is gone is left out" {
         }
     }
 }
+
+/// The local store under the name of an object store. While `quiet` is set, `sync` cannot reach it, and a delete of
+/// input 0 gets no answer: it can still arrive.
+layer Shop(move quiet: std.sync.Shared<std.sync.Atomic<bool>>): storage.Storage needs { storage.Storage } {
+    fn configured(on: storage.StoreId) -> Option<storage.StoreInfo> {
+        let .Some(info) = storage.Storage.configured(on) else { return .None }
+        .Some(storage.StoreInfo { kind: .S3, ..info.clone() })
+    }
+    fn delete(on: storage.StoreId, key: str) fails { storage.Error } {
+        if key == input_key(0) && quiet.with({ q => q.load(.SeqCst) }) { fail storage.Error { kind: .Transient, text: "no answer" } }
+        storage.Storage.delete(on, key)?
+    }
+    fn sync(on: storage.StoreId, key: str) fails { storage.Error } {
+        if quiet.with({ q => q.load(.SeqCst) }) { fail storage.Error { kind: .Transient, text: "503" } }
+        storage.Storage.sync(on, key)?
+    }
+    ..
+}
+
+test "recovery in an object store never takes an output back, as a delete of its inputs can still arrive" {
+    let quiet = std.sync.Shared.new_atomic(true)
+    defer std.sync.Shared.release_atomic(move quiet)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Readers.Live(std.time.seconds(0)) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } { provide { Shop(std.sync.Shared.share(quiet)) } { provide { OpenJobs.Live, FileLocks.Live("") } {
+            put(input_key(0), 1)?
+            put(input_key(1), 1)?
+            put(OUT, 5)?
+            record_of(5)?
+            sync_now()?
+            assert recover(Scope {}) { false }?[0].outcome is .Kept { .. }
+            assert storage.Storage.exists(.Hot, OUT)? && storage.Storage.exists(.Hot, input_key(1))?
+            quiet.with({ q => q.store(false, .SeqCst) })
+            // Another size than the manifest says is not from this job.
+            put(OUT, 6)?
+            assert recover(Scope {}) { false }?[0].outcome is .Kept { .. }
+            assert storage.Storage.exists(.Hot, OUT)? && storage.Storage.exists(.Hot, input_key(0))? && list_manifests()?.len() == 1
+            put(OUT, 5)?
+            assert recover(Scope {}) { false }?[0].outcome == .Finished
+            assert storage.Storage.exists(.Hot, OUT)? && is_gone(input_key(0)) && is_gone(input_key(1)) && list_manifests()?.is_empty()
+        } } }
+    }
+}
+
+test "queries that began before an upload of an earlier server ended keep the inputs" {
+    let quiet = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move quiet)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live, Readers.Live(std.time.seconds(0)) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } { provide { Shop(std.sync.Shared.share(quiet)) } { provide { OpenJobs.Live, FileLocks.Live("") } {
+            put(input_key(0), 1)?
+            put(input_key(1), 1)?
+            record_of(5)?
+            sync_now()?
+            let waiting: Vec<Waiting> = []
+            let first = Readers.enter(["db/cpu/"])
+            settle_free(mut waiting)
+            let second = Readers.enter(["db/cpu/"])
+            assert OpenJobs.view("db/cpu/").excluded.is_empty()
+            put(OUT, 5) ?? ()
+            Readers.leave(move first)
+            settle_free(mut waiting)
+            assert !is_gone(input_key(0)) && !is_gone(input_key(1))
+            // One that enters now reads the output.
+            let third = Readers.enter(["db/cpu/"])
+            assert OpenJobs.view("db/cpu/").excluded == [input_key(0), input_key(1)]
+            Readers.leave(move second)
+            settle_free(mut waiting)
+            // It is not waited for.
+            let done = is_gone(input_key(0)) && is_gone(input_key(1)) && !is_gone(OUT)
+            Readers.leave(move third)
+            assert done && list_manifests()?.is_empty()
+        } } }
+    }
+}
+
+test "a manifest that arrives after its job was given up is ended" {
+    let quiet = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move quiet)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, storage.NameTime.Live, arc_metrics.Metrics.Live, Readers.Live(std.time.seconds(0)) } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } { provide { Shop(std.sync.Shared.share(quiet)) } { provide { OpenJobs.Live, FileLocks.Live("") } {
+            put(input_key(0), 1)?
+            put(input_key(1), 1)?
+            sync_now()?
+            OpenJobs.begin(OUT, REC, [input_key(0), input_key(1)])
+            OpenJobs.finish(OUT)
+            record_of(5)?
+            let waiting: Vec<Waiting> = []
+            // Also while a job has files.
+            let hold = FileLocks.hold("db/cpu/", NOW)?
+            read_late_manifests()
+            FileLocks.release(move hold)
+            settle_free(mut waiting)
+            assert list_manifests()?.is_empty() && !is_gone(input_key(0)) && !is_gone(input_key(1))
+            // Its caller would tell a client that rows are deleted.
+            let dead = Replacement { database: "db", measurement: "cpu", input: input_key(0), made: "/none", output: "cpu_0_rewrite_1.parquet" }
+            assert replace_file(dead).outcome is .Failed { message, .. } && message.contains("object store")
+        } } }
+    }
+}
+
+test "what changed in the store during the merge ends the job" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let copies = "${dir.path()}/copies"
+        provide { storage.Storage.Local(store_at("${dir.path()}/data")) } {
+            for i in 0u64..2 { put(input_key(i), 100)?; let _ = fetch(input_key(i), 100, "$copies/${input_key(i)}", || -> bool { false })? }
+            let spec = spec_of("", [input_key(0), input_key(1)])
+            let m = Manifest { output_path: OUT, output_size: 5, input_files: spec.files.clone(), database: "db", measurement: "cpu", partition_path: spec.partition.clone(),
+                partition_time: std.time.Timestamp { ns: 0 }, tier: "daily", created_at: std.time.Timestamp { ns: 0 }, job_id: "job2" }
+            let record = manifest_key("daily", "db", "job2")
+            assert change_since(spec, copies, m, record)? is .None
+            put(OUT, 1)?
+            assert change_since(spec, copies, m, record)? is .Some(why) && why.ends_with("exists already")
+            storage.Storage.delete(.Hot, OUT)?
+            record_of(5)?
+            assert change_since(spec, copies, m, record)? is .Some(why) && why.starts_with("another job has input")
+            storage.Storage.delete(.Hot, REC)?
+            storage.Storage.delete(.Hot, input_key(1))?
+            assert change_since(spec, copies, m, record)? is .Some(why) && why.ends_with("changed during compaction")
+        }
+    }
+}
