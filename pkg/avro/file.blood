@@ -1,0 +1,161 @@
+namespace avro
+
+const MAGIC: [u8; 4] = [0x4f, 0x62, 0x6a, 1]
+const SYNC_LEN: u64 = 16
+/// A block is closed once it has this many bytes before compression.
+const BLOCK_BYTES: u64 = 65_536
+
+@derive(Copy, Eq, Show)
+pub enum Codec { Null, Deflate }
+
+/// The key and value pairs of a file's header, besides those of Avro.
+@derive(Eq, Show)
+pub struct Note { pub key: str, pub value: Vec<u8> }
+
+/// A file that is read row by row, because the values of all rows together take many times the memory of
+/// the file. See [[open]].
+pub struct Rows {
+    pub schema: Schema
+    pub notes: Vec<Note>
+    priv bytes: Vec<u8>
+    priv codec: Codec
+    priv sync: Vec<u8>
+    priv limits: Limits
+    /// Where the next block begins in `bytes`.
+    priv next: u64
+    /// The block that is being read, where its next row begins, and how many are left in it.
+    priv block: Vec<u8>
+    priv at: u64
+    priv count: u64
+}
+
+/// What may be in memory at the same time, besides the file itself and its header.
+@derive(Copy)
+pub struct Limits {
+    /// Bytes of one block after decompression. iceberg-go writes a whole manifest as one block.
+    pub block: u64 = 268_435_456
+    /// The values of one row.
+    pub row: u64 = 67_108_864
+}
+
+/// A header has a schema of some kilobytes and a few notes. The notes of a manifest repeat the schema of the table.
+const HEADER_BYTES: u64 = 16_777_216
+
+/// `sync` are 16 random bytes that stand between the blocks. `schema` goes into the file as it is.
+pub fn write_file(schema: str, notes: [Note], codec: Codec, sync: [u8], rows: [Value]) -> Vec<u8> fails { Error } {
+    if sync.len() != SYNC_LEN { fail bad("the mark between blocks needs 16 bytes") }
+    let of = parse_schema(schema)?
+    let out = MAGIC.to_vec()
+    put_long(mut out, notes.len().to_i64() + 2)
+    for n in notes {
+        if n.key.starts_with("avro.") { fail bad("the key ${n.key} is Avro's own") }
+        put_text(mut out, n.key)
+        put_bytes(mut out, n.value)
+    }
+    put_text(mut out, "avro.schema")
+    put_text(mut out, schema)
+    put_text(mut out, "avro.codec")
+    put_text(mut out, if codec == .Null { "null" } else { "deflate" })
+    put_long(mut out, 0)
+    out.append_move(sync.to_vec())
+    let block: Vec<u8> = []
+    let count: i64 = 0
+    for i: u64 in 0..rows.len() {
+        let before = block.len()
+        encode(mut block, of, rows[i])?
+        if block.len() == before { fail bad(NO_BYTES) }
+        count += 1
+        if block.len() < BLOCK_BYTES && i + 1 < rows.len() { continue }
+        put_long(mut out, count)
+        if codec == .Null { put_bytes(mut out, block) } else { put_bytes(mut out, std.compress.deflate.deflate(block)) }
+        out.append_move(sync.to_vec())
+        block = []
+        count = 0
+    }
+    out
+}
+
+/// Reads the header. [[next]] gives the rows. A file that ends in the middle of a block is an error, but one
+/// that was cut off exactly behind a block looks whole: whoever reads a manifest compares its length and its
+/// number of rows with what the manifest list says, and stops when there are more.
+pub fn open(move bytes: Vec<u8>, limits: Limits = Limits {}) -> Rows fails { Error } {
+    let h = read_header(bytes)?
+    Rows { schema: h.schema, notes: h.notes, codec: h.codec, sync: h.sync, limits, next: h.end, bytes, block: [], at: 0, count: 0 }
+}
+
+priv struct Header { schema: Schema, notes: Vec<Note>, codec: Codec, sync: Vec<u8>, end: u64 }
+
+priv fn read_header(bytes: [u8]) -> Header fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    if r.take(4) is .Some(m) && m == MAGIC {} else { fail bad("this is no Avro file") }
+    let notes: Vec<Note> = []
+    let schema: Option<Schema> = .None
+    let codec: Option<Codec> = .None
+    let left = HEADER_BYTES
+    loop {
+        let n = get_count(mut r)?
+        if n == 0 { break }
+        for _ in 0..n {
+            pay(mut left, 2 * VALUE_BYTES)?
+            let key = get_text(mut r, mut left)?
+            let value = get_bytes(mut r, mut left)?
+            match key {
+                "avro.schema" => {
+                    if schema.is_some() { fail bad("the file has two schemas") }
+                    let text = text_of_bytes(value, "the schema")?
+                    schema = .Some(parse_schema(text)?)
+                },
+                "avro.codec" => {
+                    if codec.is_some() { fail bad("the file has two codecs") }
+                    codec = .Some(if value.view_of().eq("deflate") { .Deflate } else if value.is_empty() || value.view_of().eq("null") { .Null } else { fail bad("the file is compressed in a way that is not supported") })
+                },
+                _ => notes.push(Note { key, value }),
+            }
+        }
+    }
+    let .Some(schema) = schema else { fail bad("the file has no schema") }
+    let .Some(sync) = r.take(SYNC_LEN) else { fail bad(ENDS) }
+    Header { schema, notes, codec: codec ?? .Null, sync: sync.to_vec(), end: bytes.len() - r.remaining() }
+}
+
+/// The next row, or `None` at the end of the file. After an error there is nothing more to read.
+pub fn next(mut f: Rows) -> Option<Value> fails { Error } {
+    while f.count == 0 {
+        if f.at < f.block.len() { fail bad("a block is longer than its rows") }
+        if f.next == f.bytes.len() { return .None }
+        next_block(mut f)?
+    }
+    let r = std.bytes.Reader.new(f.block[f.at..])
+    let left = f.limits.row
+    let v = decode(mut r, mut left, f.schema)?
+    let at = f.block.len() - r.remaining()
+    if at == f.at { fail bad(NO_BYTES) }
+    f.at = at
+    f.count -= 1
+    .Some(v)
+}
+
+priv fn next_block(mut f: Rows) fails { Error } {
+    // Not two blocks at a time.
+    f.block = []
+    f.at = 0
+    let r = std.bytes.Reader.new(f.bytes[f.next..])
+    let count = get_long(mut r)?
+    if count < 0 { fail bad("a negative length") }
+    let n = get_length(mut r)?
+    let .Some(body) = r.take(n) else { fail bad(ENDS) }
+    let plain: Vec<u8> = if f.codec == .Null { if n > f.limits.block { fail bad(TOO_LARGE) }; body.to_vec() } else {
+        std.compress.deflate.inflate(body, std.compress.deflate.Options { max_out: f.limits.block }) catch {
+            std.compress.deflate.Error.OutputTooLarge => fail bad(TOO_LARGE)
+            _ => fail bad("a block cannot be decompressed")
+        }
+    }
+    if !(r.take(SYNC_LEN) is .Some(mark) && mark == f.sync) { fail bad("the mark after a block is not that of the file") }
+    f.next = f.bytes.len() - r.remaining()
+    f.block = plain
+    f.count = count.to_u64()
+}
+
+const TOO_LARGE: str = "the file needs too much memory"
+/// Such rows could be there in any number.
+const NO_BYTES: str = "a row that takes no bytes"
