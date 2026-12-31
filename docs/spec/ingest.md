@@ -193,7 +193,7 @@ A store call that was given up and still puts its file in place after the replay
 
 ## 7. Refusals (R:690-745, `internal/ingest/refusal.go`; read)
 
-503 with `Retry-After: 5` and `X-Arc-Ingest-Refused: <reason>`, body `Write rejected (retry): <why>`. Reasons include `wal_disk`, `wal_not_durable`, `buffer_full`; the port does not send the two of the log yet. `Retry-After` is 1 for bytes in flight, and 300 for an ended license grace period (`Write rejected: ...`). A fenced node adds `X-Arc-Ingest-Fenced: 1` instead: `Write rejected (not the available primary writer, retry): ...`. All refusals are decided before anything is buffered.
+503 with `Retry-After: 5` and `X-Arc-Ingest-Refused: <reason>`, body `Write rejected (retry): <why>`. Reasons include `wal_disk`, `wal_not_durable`, `buffer_full`, and in the port `storage_disk` ([wal.md](wal.md#6-disk-space-r)). A write that the log did not take has `wal_not_durable`; a batch of an import has no reason then. `Retry-After` is 1 for bytes in flight, and 300 for an ended license grace period (`Write rejected: ...`). A fenced node adds `X-Arc-Ingest-Fenced: 1` instead: `Write rejected (not the available primary writer, retry): ...`. All refusals are decided before anything is buffered.
 
 ## 8. Deliberate differences
 

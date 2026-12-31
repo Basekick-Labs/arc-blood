@@ -1,0 +1,102 @@
+namespace space
+
+const GIB: u64 = 1_073_741_824
+
+fn log_volume(cap: u64 = 0) -> Volume { Volume { place: .Log, path: "/w", reserve: 512 * MIB, band: 200 * MIB, cap } }
+
+test "the levels of a volume" {
+    // As in Go Arc: `DiskPressureLevels` with files of 100 MiB.
+    let cases: Vec<(u64, u64, u64)> = [(100 * GIB, 512 * MIB, 712 * MIB), (GIB, GIB / 5, GIB / 5 + 200 * MIB), (500 * MIB, 100 * MIB, 200 * MIB), (0, 0, 0)]
+    for (size, shut, open) in cases { assert levels(log_volume(), size) == Levels { shut, open } }
+}
+
+fn at(free: u64) -> Option<Seen> { .Some(Seen { size: 100 * GIB, free }) }
+
+test "when writes are refused, and when they are taken again" {
+    let v = log_volume()
+    let w = Watched {}
+    let s = 1_000_000_000u64
+    // What is held counts as written.
+    assert judge(v, mut w, at(600 * MIB), .None, 0, 0, s) == .Some(88 * MIB)
+    assert judge(v, mut w, at(600 * MIB), .None, 80 * MIB, 0, s) == .Some(8 * MIB)
+    assert judge(v, mut w, at(600 * MIB), .None, 88 * MIB, 0, s) == .None
+    // Above the upper level, but not for five seconds yet. Then below it.
+    assert judge(v, mut w, at(800 * MIB), .None, 0, 0, 5 * s) == .None
+    assert judge(v, mut w, at(711 * MIB), .None, 0, 0, 6 * s) == .None
+    assert judge(v, mut w, at(712 * MIB), .None, 0, 0, 6 * s) == .Some(200 * MIB)
+    // A write that found the disk full, once.
+    assert judge(v, mut w, at(GIB), .None, 0, 1, 10 * s) == .None
+    assert judge(v, mut w, at(GIB), .None, 0, 1, 14 * s) == .None
+    assert judge(v, mut w, at(GIB), .None, 0, 2, 14 * s) == .None
+    assert judge(v, mut w, at(GIB), .None, 0, 2, 18 * s) == .None
+    assert judge(v, mut w, at(GIB), .None, 0, 2, 19 * s) == .Some(512 * MIB)
+    // A volume that cannot be measured refuses nothing, also when it did before.
+    assert judge(v, mut w, at(0), .None, 0, 2, 20 * s) == .None
+    assert judge(v, mut w, .None, .None, 0, 2, 25 * s) == .Some(std.u64.MAX)
+}
+
+test "the limit of the log's directory" {
+    let v = log_volume(1000 * MIB)
+    let w = Watched {}
+    let s = 1_000_000_000u64
+    let seen: Option<Seen> = .Some(Seen { size: 100 * GIB, free: 90 * GIB })
+    assert judge(v, mut w, seen, .Some(990 * MIB), 0, 0, 0) == .Some(10 * MIB)
+    assert judge(v, mut w, seen, .Some(1000 * MIB), 0, 0, 0) == .None
+    assert judge(v, mut w, seen, .Some(801 * MIB), 0, 0, 9 * s) == .None
+    assert judge(v, mut w, seen, .Some(800 * MIB), 0, 0, 9 * s) == .Some(200 * MIB)
+    // Nobody can say how large it is.
+    assert judge(v, mut w, seen, .None, 0, 0, 9 * s) is .Some(_)
+}
+
+/// What a write of `bytes` gets that ends at once.
+fn once(g: std.sync.Shared<Gate>, taken: u64, bytes: u64 = 0) -> Option<Place> {
+    g.with({ x => {
+        let out = x.ask(taken, bytes)
+        if out.is_none() { x.done(bytes) }
+        out
+    } })
+}
+
+test "requests share the room until the next look" {
+    let g = std.sync.Shared.new(new_gate([]))
+    defer let_go(move g)
+    assert once(g, 7, std.u64.MAX / 2) is .None
+    g.with({ x => x.set(1000, .Storage) })
+    assert once(g, 900, 100) is .None && once(g, 900, 101) == .Some(.Storage) && once(g, 999) is .None && once(g, 1000) == .Some(.Storage)
+    // Two at once: the second one only has what the first one leaves, until that has ended.
+    assert g.with({ x => x.ask(900, 60) }) is .None
+    assert once(g, 900, 41) == .Some(.Storage) && once(g, 900, 40) is .None
+    g.with({ x => x.done(60) })
+    assert once(g, 900, 41) is .None
+}
+
+test "the kept file, and a gate on this disk" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, Native, std.Log.Null, arc_metrics.Metrics.Live } {
+        let dir = "/tmp/arc-space-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let g = std.sync.Shared.new(new_gate([Volume { place: .Log, path: dir.clone(), reserve: 1, band: 1, keep: 3 * MIB / 2 }, Volume { place: .Storage, path: "$dir/none", reserve: 1, band: 1 }]))
+        defer let_go(move g)
+        assert once(g, 7) is .None
+        assert !look_at(g, Load { taken: 7, held: 0 })
+        let tried: std.sync.Channel<()> = std.sync.Channel.new(1)
+        defer tried.release()
+        g.with({ x => keep_room(x, tried) })
+        assert tried.is_closed()
+        assert std.sys.Fs.stat("$dir/$KEPT")?.len == 3 * MIB / 2 && std.sys.Fs.list(dir)?.len() == 1
+        assert log_bytes(dir) == .Some(0) && once(g, 1000) is .None
+        // From the look on, what is taken is held against the free space that it found.
+        assert once(g, std.u64.MAX - 1) == .Some(.Log)
+        // A storage that was full, and then a log.
+        assert !look_at(g, Load { taken: 7, held: 0, storage_full: 1 }) && once(g, 7) == .Some(.Storage)
+        assert look_at(g, Load { taken: 7, held: 0, log_full: 1, storage_full: 1 }) && once(g, 7) == .Some(.Log)
+        assert arc_metrics.Metrics.get(arc_metrics.WAL_DISK_PRESSURE) == 1
+        // More free space than the start needs: it stays while it is wanted.
+        prepare(dir, true)
+        assert std.sys.Fs.exists("$dir/$KEPT")?
+        prepare(dir, false)
+        assert !std.sys.Fs.exists("$dir/$KEPT")?
+    }
+}
+
+fn look_at(g: std.sync.Shared<Gate>, load: Load) -> bool needs { Native, std.sys.Fs, std.sys.Clock, std.Log, arc_metrics.Metrics } { g.with({ x => look(x, load) }) }
