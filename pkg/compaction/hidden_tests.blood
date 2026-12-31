@@ -1,0 +1,120 @@
+namespace compaction
+
+const OLD: str = "db/cpu/2026/04/01/05/a.parquet"
+const NEW: str = "db/cpu/2026/04/01/05/a_rewrite_1.parquet"
+
+enum DeleteStep { Replace, Rename, Hide, Remove, Removed, Undo, Show }
+
+fn take(step: DeleteStep) needs { storage.Storage, OpenJobs } fails { storage.Error } {
+    match step {
+        .Replace => OpenJobs.replace(OLD, NEW),
+        .Rename => put(NEW, 1)?,
+        .Hide => OpenJobs.hide([OLD]),
+        .Remove => storage.Storage.delete(.Hot, OLD)?,
+        .Removed => OpenJobs.removed([OLD]),
+        .Undo => storage.Storage.delete(.Hot, NEW)?,
+        .Show => OpenJobs.show([OLD]),
+    }
+}
+
+test "a query reads the old file or the new one, never both, at any moments of a DELETE" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } {
+            let lives: Vec<Vec<DeleteStep>> = [
+                [.Replace, .Rename, .Hide, .Remove, .Removed],
+                [.Replace, .Rename, .Undo, .Show],
+                [.Replace, .Show],
+            ]
+            let answered: u64 = 0
+            for steps in lives {
+                for first: u64 in 0..steps.len() + 1 {
+                    for last: u64 in first..steps.len() + 1 {
+                        let files: std.sync.Shared<std.sync.Mutex<std.BTreeMap<str, Vec<u8>>>> = std.sync.Shared.new_mutex(std.BTreeMap.new())
+                        defer std.sync.Shared.release_mutex(move files)
+                        provide { Shelf(std.sync.Shared.share(files)) } { provide { OpenJobs.Live, FileLocks.Live("") } {
+                            put(OLD, 1)?
+                            sync_now()?
+                            for i: u64 in 0..first { take(steps[i])? }
+                            let before = OpenJobs.view("db/cpu/")
+                            let (old, new) = (storage.Storage.exists(.Hot, OLD)?, storage.Storage.exists(.Hot, NEW)?)
+                            let (old_all, new_all) = (old, new)
+                            for i: u64 in first..last {
+                                take(steps[i])?
+                                let (o, n) = (storage.Storage.exists(.Hot, OLD)?, storage.Storage.exists(.Hot, NEW)?)
+                                old = old || o
+                                new = new || n
+                                old_all = old_all && o
+                                new_all = new_all && n
+                            }
+                            if OpenJobs.view("db/cpu/") == before {
+                                answered += 1
+                                assert before.refuse is .None
+                                let (no_old, no_new) = (before.excluded.contains(OLD), before.excluded.contains(NEW))
+                                // One of them for sure, and not the other one.
+                                assert (old_all && !no_old && (no_new || !new)) || (new_all && !no_new && (no_old || !old))
+                            }
+                        } }
+                    }
+                }
+            }
+            assert answered >= 16
+        }
+    }
+}
+
+test "hidden files stay hidden until they are removed or shown" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())), OpenJobs.Live, FileLocks.Live("") } {
+            put(OLD, 1)?
+            sync_now()?
+            OpenJobs.replace(OLD, NEW)
+            assert OpenJobs.is_open("db/cpu/") && OpenJobs.view("db/cpu/").excluded == [NEW]
+            put(NEW, 1)?
+            OpenJobs.hide([OLD, input_key(0)])
+            // The new file can be compacted or rewritten again. The old one must not come back then.
+            storage.Storage.delete(.Hot, NEW)?
+            let seen = OpenJobs.view("db/cpu/")
+            assert seen.excluded.len() == 2 && seen.excluded.contains(OLD) && seen.excluded.contains(input_key(0)) && seen.changes == 0 && !OpenJobs.is_open("db/cpu/")
+            assert OpenJobs.view("db/cpu2/").excluded.is_empty()
+            assert OpenJobs.hidden("").len() == 2 && OpenJobs.hidden("db/cpu/2026/04/01/05/") == [OLD] && OpenJobs.hidden("db/mem/").is_empty()
+            // A sync reads manifests only.
+            sync_now()?
+            assert OpenJobs.hidden("").len() == 2
+            let generation = OpenJobs.generation()
+            OpenJobs.removed([OLD])
+            OpenJobs.show([input_key(0)])
+            assert OpenJobs.view("db/cpu/") == OpenView { excluded: [], changes: 2 } && OpenJobs.generation() > generation
+        }
+    }
+}
+
+test "a closed table is refused until each owner has opened it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())), OpenJobs.Live, FileLocks.Live("") } {
+            sync_now()?
+            OpenJobs.close("restore", "db/", "a restore runs")
+            OpenJobs.close("row delete", "db/cpu/", "a note cannot be read")
+            OpenJobs.close("restore", "db/", "a restore failed")
+            assert refusal_of("db/cpu/") == "a restore failed" && refusal_of("db/mem/") == "a restore failed" && refusal_of("db2/cpu/") == ""
+            assert OpenJobs.is_open("db/cpu/") && !OpenJobs.is_open("db2/cpu/")
+            // Another prefix or another owner opens nothing.
+            OpenJobs.open("restore", "db/cpu/")
+            OpenJobs.open("row delete", "db/")
+            assert refusal_of("db/cpu/") == "a restore failed"
+            OpenJobs.open("restore", "db/")
+            assert refusal_of("db/cpu/") == "a note cannot be read" && refusal_of("db/mem/") == ""
+            OpenJobs.open("row delete", "db/cpu/")
+            assert refusal_of("db/cpu/") == ""
+            OpenJobs.close("restore", "", "everything")
+            assert refusal_of("db/cpu/") == "everything"
+        }
+    }
+}
+
+fn refusal_of(measurement: str) -> str needs { OpenJobs } { OpenJobs.view(measurement).refuse ?? "" }
