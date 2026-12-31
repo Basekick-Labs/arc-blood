@@ -1,5 +1,5 @@
 """One SeaweedFS for a run of the harness, and a bucket on it for each server directory."""
-import atexit, contextlib, datetime, hashlib, hmac, http.client, os, re, shutil, signal, socket, subprocess, tempfile, threading, time
+import atexit, contextlib, datetime, hashlib, hmac, http.client, json, os, re, shutil, signal, socket, subprocess, tempfile, threading, time
 import urllib.parse, xml.etree.ElementTree
 from pathlib import Path
 
@@ -18,7 +18,9 @@ def weed():
 
 
 class Store:
-    def __init__(self, free_port):
+    def __init__(self, free_port, more=()):
+        """more: other keys that the store takes, each with its secret."""
+        self.keys = [(KEY, SECRET), *more]
         if not weed():
             raise OSError("cases on S3 need SeaweedFS: run scripts/fetch-seaweedfs.sh")
         self.dir, self.proc = tempfile.mkdtemp(prefix="arc-conf-s3-"), None
@@ -31,8 +33,9 @@ class Store:
 
     def start(self, free_port):
         config = Path(self.dir) / "s3.json"
-        config.write_text('{"identities":[{"name":"t","credentials":[{"accessKey":"%s","secretKey":"%s"}],'
-                          '"actions":["Admin","Read","Write","List"]}]}' % (KEY, SECRET))
+        config.write_text(json.dumps({"identities": [
+            {"name": f"t{i}", "credentials": [{"accessKey": key, "secretKey": secret}], "actions": ["Admin", "Read", "Write", "List"]}
+            for i, (key, secret) in enumerate(self.keys)]}))
         (Path(self.dir) / "data").mkdir()
         ports = {name: free_port() for name in ("master.port", "volume.port", "filer.port", "s3.port")}
         ports |= {f"{name}.grpc": free_port() for name in list(ports)} | {"s3.port.iceberg": 0, "s3.port.lance": 0}
