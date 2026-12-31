@@ -1,0 +1,118 @@
+/// Asks a [[Source]] for keys.
+namespace arc_s3
+
+/// Keys and when they end, in nanoseconds since 1970; `None` for never. No `Show`, as for [[Credentials]].
+pub struct Found { pub keys: Credentials, pub until: Option<i64> = .None }
+
+/// All these answers are small, and the services are near.
+priv const NEAR: http.ClientTimeout = http.ClientTimeout { connect_ms: 2_000, headers_ms: 5_000, total_ms: 10_000, idle_ms: 5_000 }
+priv const MAX_KEYS_ANSWER: u64 = 65_536
+/// The keys of a machine are asked for again after an hour at the latest, as in the AWS library.
+priv const HOUR_NS: i64 = 3_600_000_000_000
+
+/// One try. Redirects are errors, because the requests carry secrets.
+pub fn Source.fetch(s: Source) -> Found needs { http.Client, std.sys.Fs, std.sys.Clock } fails { KeyFault } {
+    let found = match s {
+        .Profile { keys } => Found { keys: keys.clone() }
+        .WebIdentity { url, role, session, token_file } => ask_sts(url, role, session, token_file)?
+        .Container { url, secret, secret_file } => {
+            let secret = if secret_file.is_empty() { secret.clone() } else { secret_in(secret_file)? }
+            read_keys(ask(.Get, url, if secret.is_empty() { [] } else { [("authorization", secret)] }, "", "the credential service of the container")?, "the credential service of the container")?
+        }
+        .Machine { url } => ask_machine(url)?
+    }
+    if found.until is .Some(end) && end <= std.sys.Clock.wall().ns { fail KeyFault { text: "${s.label()} gave keys that have ended already", again: true } }
+    found
+}
+
+/// A token in a file, which the platform replaces from time to time. It can also come late.
+priv fn secret_in(path: str) -> str needs { std.sys.Fs } fails { KeyFault } {
+    let .Some(text) = read_small(path, MAX_KEYS_ANSWER)? else { fail KeyFault { text: "there is no file $path with the token", again: true } }
+    let token = text.trim().clone()
+    if token.is_empty() { fail KeyFault { text: "the file $path with the token is empty", again: true } }
+    if !std.bytes.of_str(token).all({ b => b >= ' ' && b < 127 }) { fail KeyFault { text: "the token in $path has a character that is not allowed" } }
+    token
+}
+
+/// The body of an answer with status 200.
+priv fn ask(method: http.Method, url: str, headers: Vec<(str, str)>, body: str, who: str) -> str needs { http.Client } fails { KeyFault } {
+    let r = http.ClientRequest.new(method, url).with_timeout(NEAR).with_max_response_bytes(MAX_KEYS_ANSWER)
+    for (k, v) in headers { if (try r.headers.set(k, v)) is .Err { fail KeyFault { text: "the header $k for $who has a character that is not allowed" } } }
+    if !body.is_empty() { r.body = .Bytes { data: std.bytes.of_str(body) } }
+    match move (try http.Client.execute(r)) {
+        .Ok(a) => {
+            if a.status == 200 { return std.text.from_utf8(a.body) catch { _ => fail KeyFault { text: "$who gave an answer that is not text", again: true } } }
+            // Only the code: a message can repeat what was sent.
+            let code = read_error(a.body).0
+            let known = !code.is_empty() && code.len() <= 64 && std.bytes.of_str(code).all({ b => b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' })
+            // The last two can go away with the next token of the platform, because the file is read again.
+            let later = ["Throttling", "ThrottlingException", "IDPCommunicationError", "ExpiredTokenException", "InvalidIdentityToken"].any({ c => c == code })
+            fail KeyFault { text: "$who answered with status ${a.status}${if known { " $code" } else { "" }}", again: later || a.status == 404 || a.status == 408 || a.status == 429 || a.status >= 500 }
+        }
+        .Err(e) => {
+            let (why, again) = reason(e)
+            fail KeyFault { text: "$who gave no answer: $why", again }
+        }
+    }
+}
+
+/// In a few words, without the address; and whether another try can go better.
+priv fn reason(e: http.ClientError) -> (str, bool) {
+    match e {
+        .Response { .. } => ("the answer is broken or too large", true)
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => ("it took too long", true)
+            .Dns { .. } => ("its name was not found", true)
+            .Connect { .. } => ("no connection", true)
+            .Tls { .. } => ("no secure connection (TLS 1.3 is needed, and a certificate that this system trusts)", true)
+            .Cancelled => ("stopped", true)
+            .InvalidUrl { .. } => ("its address is not valid", false)
+            .Insecure | .PrivateAddress { .. } | .Downgrade { .. } => ("its address is not allowed", false)
+            _ => ("the connection broke", true)
+        }
+    }
+}
+
+priv fn ask_sts(url: str, role: str, session: str, token_file: str) -> Found needs { http.Client, std.sys.Fs } fails { KeyFault } {
+    let who = "the AWS service for roles (STS)"
+    let token = secret_in(token_file)?
+    // Not signed: the token is the proof.
+    let form = query_text([("Action", "AssumeRoleWithWebIdentity"), ("Version", "2011-06-15"), ("RoleArn", role.clone()), ("RoleSessionName", session.clone()), ("WebIdentityToken", token)])
+    let answer = ask(.Post, url, [("content-type", "application/x-www-form-urlencoded")], form, who)?
+    let body = std.bytes.of_str(answer)
+    let keys = checked(Credentials { key_id: read_field(body, "Credentials", "AccessKeyId"), secret: read_field(body, "Credentials", "SecretAccessKey"), token: read_field(body, "Credentials", "SessionToken") }, who)?
+    Found { keys, until: .Some(time_in(read_field(body, "Credentials", "Expiration"), who)?) }
+}
+
+priv fn time_in(text: str, who: str) -> i64 fails { KeyFault } {
+    let t = std.time.parse_rfc3339(text) catch { _ => fail KeyFault { text: "$who did not say when the keys end", again: true } }
+    t.ns
+}
+
+priv fn text_at(doc: std.json.Value, name: str) -> str { match std.json.Value.get_view(doc, name) { .Some(.Str { value }) => value.clone(), _ => "" } }
+
+/// The JSON that containers and machines answer.
+priv fn read_keys(answer: str, who: str) -> Found fails { KeyFault } {
+    let bad = KeyFault { text: "$who gave an answer that makes no sense", again: true }
+    let doc: std.json.Value = std.json.decode(answer) catch { _ => fail bad }
+    let code = text_at(doc, "Code")
+    if !code.is_empty() && std.text.ascii_lower_str(code) != "success" { fail KeyFault { text: "$who has no keys for the role", again: true } }
+    let keys = checked(Credentials { key_id: text_at(doc, "AccessKeyId"), secret: text_at(doc, "SecretAccessKey"), token: text_at(doc, "Token") }, who)?
+    let end = text_at(doc, "Expiration")
+    Found { keys, until: if end.is_empty() { .None } else { .Some(time_in(end, who)?) } }
+}
+
+/// Version 2 only: version 1 answers anybody who can make this machine send a request.
+priv fn ask_machine(url: str) -> Found needs { http.Client, std.sys.Clock } fails { KeyFault } {
+    let who = "the metadata service of the machine"
+    let token = ask(.Put, "$url/latest/api/token", [("x-aws-ec2-metadata-token-ttl-seconds", "300")], "", "$who, asked for a token of version 2,")?
+    let proof: Vec<(str, str)> = [("x-aws-ec2-metadata-token", token.trim().clone())]
+    let list = "$url/latest/meta-data/iam/security-credentials/"
+    let role = ask(.Get, list, proof, "", "$who, asked for the role,")?.split("\n")[0].trim().clone()
+    if role.is_empty() { fail KeyFault { text: "the machine has no role", again: true } }
+    let name = ""
+    encode(mut name, role, true)
+    let found = read_keys(ask(.Get, "$list$name", proof, "", "$who, asked for keys,")?, who)?
+    let .Some(end) = found.until else { fail KeyFault { text: "$who did not say when the keys end", again: true } }
+    Found { keys: found.keys, until: .Some(std.num.min(end, std.sys.Clock.wall().ns + HOUR_NS)) }
+}

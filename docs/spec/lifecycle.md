@@ -282,7 +282,7 @@ Execute takes `{dry_run, confirm}`: 400 `Confirmation required for retention pol
 - Meanwhile the day stays locked, so deleting the database can be a 409.
 - A file without rows goes with the first run that deletes. It counts in `files_deleted`.
 - Until the server knows which compactions are not over, and so which files queries leave out, a run deletes nothing.
-- Rows are not deleted from files on S3 yet (501), because an interrupted rewrite would never be finished there; a dry run works. Azure, GCS and wide files are not supported yet; retention only sees the hot store.
+- Rows are not deleted from files on S3 yet (501), because replacing one file with another is not built for an object store; a dry run works. Azure, GCS and wide files are not supported yet; retention only sees the hot store.
 
 ## 6. Continuous queries (`internal/api/continuous_query.go`)
 
