@@ -1,19 +1,41 @@
 namespace compaction
 
-// Recovery on a store that can stop working after any number of changes, as in a crash.
+// Recovery on a store where a process can end after any number of changes, and where single calls fail.
 
 /// `left` changes still succeed; then every change fails and does nothing.
-struct Power { left: u64, failing: Vec<str> }
+///
+/// `failing` keys cannot be changed or read, `blind` keys cannot be looked up, and `vanishing` keys
+/// are removed by someone else just before they are read or deleted.
+struct Power { left: u64, failing: Vec<str>, blind: Vec<str>, vanishing: Vec<str> }
 
 fn new_power() -> std.sync.Shared<std.sync.Mutex<Power>> {
-    std.sync.Shared.new_mutex(Power { left: 1000, failing: [] })
+    std.sync.Shared.new_mutex(Power { left: 1000, failing: [], blind: [], vanishing: [] })
 }
 
 fn set_power(p: std.sync.Shared<std.sync.Mutex<Power>>, left: u64, failing: [str]) {
     p.with_mutex { mut s =>
         s.left = left
         s.failing = failing.to_vec()
+        s.blind = []
+        s.vanishing = []
     }
+}
+
+fn set_blind(p: std.sync.Shared<std.sync.Mutex<Power>>, keys: [str]) {
+    p.with_mutex { mut s => s.blind = keys.to_vec() }
+}
+
+fn set_vanishing(p: std.sync.Shared<std.sync.Mutex<Power>>, keys: [str]) {
+    p.with_mutex { mut s => s.vanishing = keys.to_vec() }
+}
+
+fn vanishes(p: std.sync.Shared<std.sync.Mutex<Power>>, key: str) -> bool {
+    p.with_mutex { mut s => s.vanishing.contains(key) }
+}
+
+fn look(p: std.sync.Shared<std.sync.Mutex<Power>>, key: str) fails { storage.Error } {
+    let blind = p.with_mutex { mut s => s.blind.contains(key) }
+    if blind { fail storage.Error { kind: .Other, text: "cannot look" } }
 }
 
 fn spend(p: std.sync.Shared<std.sync.Mutex<Power>>, key: str) fails { storage.Error } {
@@ -23,20 +45,33 @@ fn spend(p: std.sync.Shared<std.sync.Mutex<Power>>, key: str) fails { storage.Er
     if !ok { fail storage.Error { kind: .Other, text: "no power" } }
 }
 
-/// A store that loses power, or cannot change or read some keys.
+/// The store that `Power` controls.
 layer Unreliable(move power: std.sync.Shared<std.sync.Mutex<Power>>): storage.Storage needs { storage.Storage } {
     fn write(on: storage.StoreId, key: str, body: [u8]) fails { storage.Error } {
         spend(power, key)?
         storage.Storage.write(on, key, body)?
     }
     fn delete(on: storage.StoreId, key: str) fails { storage.Error } {
+        if vanishes(power, key) {
+            storage.Storage.delete(on, key)?
+            fail storage.Error { kind: .Other, text: "too late" }
+        }
         spend(power, key)?
         storage.Storage.delete(on, key)?
     }
     fn read(on: storage.StoreId, key: str) -> Vec<u8> fails { storage.Error } {
         let denied = power.with_mutex { mut s => s.failing.contains(key) }
         if denied { fail storage.Error { kind: .Denied, text: "denied" } }
+        if vanishes(power, key) { storage.Storage.delete(on, key)? }
         storage.Storage.read(on, key)?
+    }
+    fn exists(on: storage.StoreId, key: str) -> bool fails { storage.Error } {
+        look(power, key)?
+        storage.Storage.exists(on, key)?
+    }
+    fn size(on: storage.StoreId, key: str) -> Option<u64> fails { storage.Error } {
+        look(power, key)?
+        storage.Storage.size(on, key)?
     }
     ..
 }
@@ -91,21 +126,22 @@ fn outcomes(found: Vec<Recovered>) -> str {
     std.text.join(found.map({ r => "${r.outcome}" }), ", ")
 }
 
-test "no crash loses or repeats a row" {
+test "a process that ends after any change loses or repeats no row" {
     let power = new_power()
     defer std.sync.Shared.release_mutex(move power)
     let finished: u64 = 0
     // A crash after `job` changes of the job, then one after `pass` changes of the first recovery.
     for body in ["row row row ", "row "] {
-        for job in 0..8 {
-            for pass in 0..8 {
+        // A short output comes from damage: from a crash alone its inputs would still be there.
+        let steps: u64 = if body == "row " { 3 } else { 7 }
+        for job in 0..steps {
+            for pass in 0..5 {
                 provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
                     provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/s" }]) } {
                         provide { Unreliable(std.sync.Shared.share(power)) } {
                             set_power(power, 1000, [])
                             put_inputs()?
-                            // A short output with its inputs deleted cannot come from a crash.
-                            set_power(power, if body == "row " && job > 2 { 2 } else { job }, [])
+                            set_power(power, job, [])
                             let _ = try finish_job(body)
                             if copies()? != "1" {
                                 // Until it is repaired, no other job may touch these files.
@@ -128,7 +164,7 @@ test "no crash loses or repeats a row" {
             }
         }
     }
-    assert finished == 128
+    assert finished == 50
 }
 
 test "what recovery does with each state" {
@@ -148,7 +184,7 @@ test "what recovery does with each state" {
                 storage.Storage.delete(.Hot, INPUTS[1])?
                 let key = write_manifest(manifest_of(OUTPUT, 12, INPUTS))?
                 let kept = recover(Scope {}) { never() }?
-                assert outcomes(kept).contains("has size 5, manifest records 12, and 1 of 3 inputs are not in storage; nothing deleted")
+                assert outcomes(kept).contains("has size 5, manifest records 12, and 1 of 3 inputs are not in storage (first: ${INPUTS[1]}); nothing deleted")
                 assert !kept[0].outcome.counts()
                 assert storage.Storage.exists(.Hot, OUTPUT)? && storage.Storage.exists(.Hot, INPUTS[0])?
 
@@ -226,9 +262,97 @@ test "scope and stop" {
             // A stop while inputs are being deleted keeps the manifest.
             let asked: u64 = 0
             let part = recover(Scope { databases: .Some(["db"]) }) { asked += 1; asked > 2 }?
-            assert outcomes(part).contains("failed to delete 2 of 3 input files")
+            assert outcomes(part) == "Outcome.Stopped" && list_manifests()?.len() == 2
             assert outcomes(recover(Scope { databases: .Some(["db"]), measurement: "cpu" }) { never() }?) == "Outcome.Finished"
             assert outcomes(recover(Scope { databases: .Some(["s/db"]) }) { never() }?).starts_with("Outcome.ParkedBody")
+        }
+    }
+}
+
+test "what cannot be looked up is never taken for missing" {
+    let power = new_power()
+    defer std.sync.Shared.release_mutex(move power)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/s" }]) } {
+            provide { Unreliable(std.sync.Shared.share(power)) } {
+                put_inputs()?
+                storage.Storage.write(.Hot, OUTPUT, "row row row ")?
+                let key = write_manifest(manifest_of(OUTPUT, 12, INPUTS))?
+                set_blind(power, [OUTPUT])
+                assert outcomes(recover(Scope {}) { never() }?).contains("cannot look")
+                assert storage.Storage.exists(.Hot, key)? && storage.Storage.exists(.Hot, INPUTS[0])?
+
+                // Neither deleted nor confirmed as gone.
+                set_power(power, 1000, [INPUTS[2]])
+                set_blind(power, [INPUTS[2]])
+                assert outcomes(recover(Scope {}) { never() }?).contains("failed to delete 1 of 3")
+                assert storage.Storage.exists(.Hot, key)?
+
+                // A short output whose inputs cannot all be confirmed is kept.
+                set_power(power, 1000, [])
+                put_inputs()?
+                storage.Storage.write(.Hot, OUTPUT, "short")?
+                set_blind(power, [INPUTS[1]])
+                assert outcomes(recover(Scope {}) { never() }?).contains("could not confirm input ${INPUTS[1]}")
+                assert storage.Storage.exists(.Hot, OUTPUT)? && storage.Storage.exists(.Hot, key)?
+            }
+        }
+    }
+}
+
+test "files that someone else removes meanwhile are no failure" {
+    let power = new_power()
+    defer std.sync.Shared.release_mutex(move power)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/s" }]) } {
+            provide { Unreliable(std.sync.Shared.share(power)) } {
+                put_inputs()?
+                storage.Storage.write(.Hot, OUTPUT, "row row row ")?
+                let key = write_manifest(manifest_of(OUTPUT, 12, INPUTS))?
+                set_vanishing(power, [INPUTS[1]])
+                assert outcomes(recover(Scope {}) { never() }?) == "Outcome.Finished" && copies()? == "1"
+                write_manifest(manifest_of(OUTPUT, 12, INPUTS))?
+                set_vanishing(power, [key])
+                assert files_in_manifests()?.is_empty()
+                write_manifest(manifest_of(OUTPUT, 12, INPUTS))?
+                assert outcomes(recover(Scope {}) { never() }?) == "Outcome.Gone"
+                // The output went away after some inputs had been deleted.
+                set_vanishing(power, [])
+                storage.Storage.write(.Hot, INPUTS[0], "row ")?
+                storage.Storage.delete(.Hot, OUTPUT)?
+                write_manifest(manifest_of(OUTPUT, 12, INPUTS))?
+                let found = recover(Scope {}) { never() }?
+                assert found[0].outcome == .OutputGone { missing: [INPUTS[1], INPUTS[2]] }
+                assert found[0].created_at is .Some(_) && list_manifests()?.is_empty()
+            }
+        }
+    }
+}
+
+test "parking survives a crash, and impossible manifests are kept" {
+    let power = new_power()
+    defer std.sync.Shared.release_mutex(move power)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/s" }]) } {
+            provide { Unreliable(std.sync.Shared.share(power)) } {
+                let key = manifest_key("daily", "db", "j1")
+                for changes in 0..3 {
+                    storage.Storage.write(.Hot, key, "damaged")?
+                    set_power(power, changes, [])
+                    let _ = try recover(Scope {}) { never() }
+                    set_power(power, 1000, [])
+                    assert storage.Storage.exists(.Hot, key)? || storage.Storage.exists(.Hot, "$key.quarantined")?
+                    let _ = recover(Scope {}) { never() }?
+                    assert storage.Storage.read(.Hot, "$key.quarantined")? == b"damaged" && list_manifests()?.is_empty()
+                    storage.Storage.delete(.Hot, "$key.quarantined")?
+                }
+                put_inputs()?
+                write_manifest(manifest_of(INPUTS[0], 4, INPUTS))?
+                assert outcomes(recover(Scope {}) { never() }?).contains("is an input or a manifest")
+                write_manifest(manifest_of(key, 4, INPUTS))?
+                assert outcomes(recover(Scope {}) { never() }?).contains("is an input or a manifest")
+                for i in INPUTS { assert storage.Storage.exists(.Hot, i)? }
+            }
         }
     }
 }

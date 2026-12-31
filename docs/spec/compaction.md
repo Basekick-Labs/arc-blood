@@ -229,7 +229,7 @@ Recovery runs at the start of every cycle, for all tiers, limited to the cycle's
 |---|---|
 | Body does not parse | copy to `<name>.quarantined`, delete the original |
 | Output key invalid | same |
-| Output missing | delete the manifest; inputs compact again |
+| Output missing | delete the manifest; inputs compact again. The port reports inputs that are missing too |
 | Recorded size ≤ 0 | error, kept [R] |
 | Size differs, all inputs present | delete the output, then the manifest |
 | Size differs, an input is missing | **delete nothing**, keep the manifest, log an error; the cycle ends `failed` with `discovery_errors:1`, every cycle, until someone resolves it. Other partitions still compact |
@@ -239,6 +239,12 @@ Recovery runs at the start of every cycle, for all tiers, limited to the cycle's
 - When deletes fail after publishing, the job still reports success and the manifest stays. With 12 undeletable inputs and the output all present, `count(*)` returned the right 13, because queries leave the inputs out (`OpenJobs`). The next cycle finished the job.
 - A parked manifest, or an input whose key can never be valid, needs an operator: its rows may be in the output and in the inputs.
 - In the port, `recover` returns what happened to each manifest and the caller logs it. Go's hooks for edge sync and clusters are not ported yet. They belong between the size check and the deletes, and before the manifest is removed.
+- Recovery must not run while a job runs, in this process or another: a job that has written its manifest and not yet published looks like one that never will.
+- The port keeps a manifest whose output is one of its own inputs or a manifest. No job writes one, and following it would delete the only copy.
+- A stop while inputs are being deleted ends the pass and keeps the manifest. Go calls that a cancelled cycle.
+- Manifests older than 7 days get a warning in Go. The port returns `created_at` for that.
+- **Power loss** (not a killed process): deletes do not sync their directory, so after a power loss a deleted input can return when its manifest does not, and its rows are stored twice. File systems with an ordered journal keep the order. The other direction needs a sync of the output's directory before its inputs are deleted; that waits for `Storage.sync`.
+- Manifest bodies that only a damaged or foreign writer produces can be judged differently from Go: hours of one digit, offsets of 24:00, `output_size` of -2^63 and unknown fields nested hundreds of levels deep are parked here and accepted there.
 - The port looks at the manifests on every call of `files_in_manifests`. Go keeps the result for 30 seconds.
 - At startup every *directory* under `temp_directory` except `.completion` is removed; plain files, such as the two memos, stay (`C/manager.go:3172`) [R].
 
