@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Tests of the harness itself: it must notice differences, not only pass.
+
+Needs no server and no DuckDB: it damages the recorded answers and checks that
+each damage is reported. Run: python3 test_conform.py
+"""
+import copy, datetime, email.utils, gzip, json, re, socket, threading, time, unittest
+from pathlib import Path
+
+import conform as c
+
+GOLDEN = sorted((Path(__file__).parent / "golden").glob("*/*.json"))
+
+
+def now(offset=0, fmt="%Y-%m-%dT%H:%M:%S"):
+    return (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=offset)).strftime(fmt)
+
+
+class Normalise(unittest.TestCase):
+    def norm(self, text, **rules):
+        return c.normalise_json(text, rules)
+
+    def test_masks_only_the_value(self):
+        self.assertEqual(self.norm('{"b": 1.50,"uptime_sec":0.5 ,"a":"\\u003c"}'),
+                         '{"b": 1.50,"uptime_sec":"<uptime>" ,"a":"\\u003c"}')
+
+    def test_wrong_form_stays(self):
+        for v in (f'"{now()}.123Z"', f'"{now()}+00:00"', f'"{now(-7200)}Z"', f'"{now(19800)}Z"', "5", "null", '""',
+                  '"\\u0032' + now()[1:] + 'Z"', f'"{now()[:11]}25:00:00Z"'):
+            text = f'{{"time":{v}}}'
+            self.assertEqual(self.norm(text), text)
+        self.assertEqual(self.norm(f'{{"time":"{now()}Z"}}'), '{"time":"<now_s>"}')
+
+    def test_number_is_not_a_string_or_negative(self):
+        for v in ('"1"', "-1", "true", "null", "Infinity", "1e1", "1.50", "0", "99999"):
+            text = f'{{"uptime_sec":{v}}}'
+            self.assertEqual(self.norm(text), text)
+
+    def test_duration(self):
+        for v, ok in (("177.909583ms", 1), ("1.5s", 1), ("2m3.25s", 1), ("812µs", 1), ("99999999ms", 0), ("1.50s", 0), ("75s", 0),
+                      ("0:00:01", 0), ("1.5", 0), ("3h0m0s", 0)):
+            self.assertEqual("<go_duration>" in self.norm(json.dumps({"uptime": v}, ensure_ascii=False)), bool(ok), v)
+
+    def test_milliseconds_are_whole(self):
+        for v, ok in (("3", 1), ("0", 1), ("3.5", 0), ("3.0", 0), ("99999999", 0)):
+            self.assertEqual("<ms>" in self.norm(f'{{"execution_time_ms":{v}}}'), bool(ok), v)
+
+    def test_file_size(self):
+        clock = c.Clock(sizes={719})
+        for v, ok in ((719 / 1048576, 1), (720 / 1048576, 0), (777777, 0)):
+            self.assertEqual("<file_mb>" in c.normalise_json(json.dumps({"m": v}), {"m": "file_mb"}, clock), bool(ok))
+
+    def test_stored_times_are_exact(self):
+        text = f'{{"created_at":"{now(-5)}Z"}}'
+        self.assertEqual(c.normalise_json(text, {}, c.Clock(since=time.time() - 2)), text)
+        old = '{"created_at":"2020-01-02T03:04:05Z"}'
+        self.assertEqual(c.normalise_json(old, {}), old)
+        self.assertIn("<now_s>", c.normalise_json(old, {}, c.Clock([1577934245])))
+
+    def test_local_time_is_a_different_form(self):
+        zone = f'{{"created_at":"{now(19800)}.5{c.ZONE_OFFSET}"}}'
+        self.assertEqual(self.norm(zone), '{"created_at":"<now_local>"}')
+
+    def test_flush_stamp(self):
+        name = "m_%s_123456789.parquet"
+        self.assertEqual(c.mask_stamp(name % now(fmt="%Y%m%d_%H%M%S"), c.Clock()), "m_<flush>.parquet")
+        for stamp in ("99999999_999999", now(19800, "%Y%m%d_%H%M%S")):
+            self.assertEqual(c.mask_stamp(name % stamp, c.Clock()), name % stamp)
+
+    def test_offset(self):
+        rule = {"e": "now_s+86400"}
+        self.assertIn("<now_s", self.norm(f'{{"e":"{now(86400)}Z"}}', **rule))
+        self.assertNotIn("<now_s", self.norm(f'{{"e":"{now()}Z"}}', **rule))
+
+    def test_query_cells_are_not_masked_by_name(self):
+        text = f'{{"columns":["time"],"data":[["{now()}Z"]]}}'
+        self.assertEqual(self.norm(text), text)
+
+    def test_wildcard_and_nesting(self):
+        self.assertEqual(self.norm('{"d":[[1,2],[3,4]]}', **{"d.*.1": "uptime"}), '{"d":[[1,"<uptime>"],[3,"<uptime>"]]}')
+
+    def test_not_json(self):
+        for text in ("", "plain", '{"time":1', '{"a":1} x', "[1,]"):
+            self.assertEqual(self.norm(text), text)
+
+
+class Damage(unittest.TestCase):
+    """Every golden answer, damaged in one way at a time."""
+
+    def each(self, damage):
+        tried = 0
+        for path in GOLDEN:
+            doc = json.loads(path.read_text())
+            self.assertEqual(c.compare_steps(doc["steps"], doc["steps"]), [])
+            for i, s in enumerate(doc["steps"]):
+                if "response" not in s:
+                    continue
+                steps = copy.deepcopy(doc["steps"])
+                if damage(steps[i]["response"]) is False:
+                    continue
+                tried += 1
+                self.assertTrue(c.compare_steps(doc["steps"], steps), f"{path.name} step {i + 1}")
+        self.assertGreater(tried, 50)
+
+    def test_status(self):
+        self.each(lambda r: r.update(status=r["status"] + 1))
+
+    def test_reason(self):
+        self.each(lambda r: r.update(reason="Other"))
+
+    def test_missing_header(self):
+        self.each(lambda r: r["headers"].pop() and None)
+
+    def test_extra_header(self):
+        self.each(lambda r: r["headers"].append(["server", "x"]))
+
+    def test_repeated_header(self):
+        self.each(lambda r: r["headers"].append(list(r["headers"][0])))
+
+    def test_header_value(self):
+        self.each(lambda r: r["headers"][0].__setitem__(1, "other"))
+
+    def test_trailer(self):
+        self.each(lambda r: r["trailers"].append(["arc-stream-truncated", "1"]))
+
+    def test_body_byte(self):
+        self.each(lambda r: r.update(body=r["body"] + "\n") if "body" in r else False)
+
+    def test_member_order(self):
+        def swap(r):
+            try:
+                v = json.loads(r.get("body", ""))
+            except ValueError:
+                return False
+            if not isinstance(v, dict) or len(v) < 2:
+                return False
+            r["body"] = json.dumps(dict(reversed(v.items())), separators=(",", ":"), ensure_ascii=False)
+        self.each(swap)
+
+    def test_no_answer(self):
+        def lose(steps):
+            return steps[:-1]
+        for path in GOLDEN:
+            steps = json.loads(path.read_text())["steps"]
+            self.assertTrue(c.compare_steps(steps, lose(steps)))
+
+    def test_disk(self):
+        seen = 0
+        for path in GOLDEN:
+            disk = json.loads(path.read_text()).get("disk")
+            if not disk:
+                continue
+            self.assertEqual(c.compare_disk(disk, disk), ([], []))
+            self.assertTrue(c.compare_disk(disk, disk[1:])[0])
+            for i, f in enumerate(disk):
+                for key in f:
+                    if key == "path":
+                        continue
+                    bad = copy.deepcopy(disk)
+                    bad[i][key] = "damaged"
+                    diffs, notes = c.compare_disk(disk, bad)
+                    self.assertTrue(notes if key == "info" else diffs)
+                    seen += 1
+        self.assertGreater(seen, 50)
+
+
+class Exceptions(unittest.TestCase):
+    E = [{"id": 0, "case": "x", "step": 1, "go": "bad 'b'", "blood": "wrong \"b\""}]
+
+    def steps(self, body, status=400):
+        return [{"request": {"method": "GET", "path": "/"},
+                 "response": {"status": status, "reason": "", "headers": [], "trailers": [], "body": body}}]
+
+    def test_only_the_listed_words_in_an_error(self):
+        want = self.steps('{"error":"Invalid: bad \'b\'","m":"bad \'b\'"}')
+        used = set()
+        good = self.steps('{"error":"Invalid: wrong \\"b\\"","m":"bad \'b\'"}')
+        self.assertEqual(c.compare_steps(want, good, "", self.E, used), [])
+        self.assertEqual(used, {0})
+        self.assertTrue(c.compare_steps(want, good))
+        self.assertTrue(c.compare_steps(want, good, "", [{**self.E[0], "step": 2}]))
+        for body in ('{"error":"Other: wrong \\"b\\"","m":"bad \'b\'"}', '{"error":"Invalid: wrong \\"b\\"","m":"wrong \\"b\\""}'):
+            self.assertTrue(c.compare_steps(want, self.steps(body), "", self.E))
+        self.assertTrue(c.compare_steps(want, self.steps(good[0]["response"]["body"], 500), "", self.E))
+
+
+class Golden(unittest.TestCase):
+    def test_every_case_is_recorded(self):
+        want = {case["name"] for case in c.load_cases([])}
+        self.assertEqual(want, {f"{p.parent.name}/{p.stem}" for p in GOLDEN})
+
+    def test_no_local_paths_or_tokens(self):
+        for p in (Path(__file__).parent / "golden").rglob("*"):
+            if not p.is_file():
+                continue
+            data = p.read_bytes()
+            for bad in (b"/Users/", b"/home/", b"/private/", b"/var/folders", b"/tmp/", b"arc-conf-"):
+                self.assertNotIn(bad, data, p)
+            if p.suffix == ".json":                 # request bodies in base64 are not tokens
+                text = re.sub(rb'"body_b64": "[^"]*"', b"", data)
+                self.assertNotIn(b"pbkdf2-sha256", text, p)
+                self.assertIsNone(re.search(rb"(?<![\w-])[\w-]{43}=", text), p)
+
+
+class Client(unittest.TestCase):
+    def ask(self, raw):
+        srv = socket.create_server(("127.0.0.1", 0))
+
+        def serve():
+            s, _ = srv.accept()
+            with s:
+                s.recv(65536)
+                s.sendall(raw)
+        threading.Thread(target=serve, daemon=True).start()
+        try:
+            return c.http(srv.getsockname()[1], "GET", "/", {}, b"", 5)
+        finally:
+            srv.close()
+
+    DATE = b"Date: %s\r\n" % email.utils.formatdate(usegmt=True).encode()
+    OK = b"HTTP/1.1 200 OK\r\n" + DATE
+
+    def test_chunked_with_trailer(self):
+        r = self.ask(self.OK + b"Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n1\r\nd\r\n0\r\nX-T: 1\r\n\r\n")
+        self.assertEqual((r.body, r.trailers), (b"abcd", [("x-t", "1")]))
+        self.assertEqual(self.ask(self.OK + b"Content-Length: 2\r\n\r\nok").body, b"ok")
+
+    def test_bad_framing_is_an_error(self):
+        for raw in (self.OK + b"Content-Length: 5\r\n\r\nabc",
+                    self.OK + b"Content-Length: 2\r\n\r\nabc",
+                    self.OK + b"Content-Length: 3\r\nContent-Length: 4\r\n\r\nabc",
+                    self.OK + b"Transfer-Encoding: chunked\r\n\r\n3\r\nab",
+                    self.OK + b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\nextra",
+                    self.OK + b"Content-Encoding: gzip\r\nContent-Length: 3\r\n\r\nabc",
+                    b"HTTP/1.1 204 No Content\r\n" + self.DATE + b"\r\nbody",
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+                    b"HTTP/1.0 200 OK\r\n" + self.DATE + b"\r\n",
+                    b"HTTP/1.1 200 OK\r\nX: 1\r\n", b"nonsense\r\n\r\n", b""):
+            with self.assertRaises((OSError, ValueError), msg=raw):
+                self.ask(raw)
+
+
+class Msgpack(unittest.TestCase):
+    def test_gzip(self):
+        self.assertEqual(gzip.decompress(c.gzip_stored(b"abc")), b"abc")
+
+    def test_widths(self):
+        for v, want in ((127, "7f"), (128, "cc80"), (65536, "ce00010000"), (-32, "e0"), (-33, "d0df"), (-129, "d1ff7f"),
+                        (-(1 << 63), "d38000000000000000"), (1.5, "cb3ff8000000000000"), (None, "c0"), ("é", "a2c3a9"),
+                        ([True, False], "92c3c2"), ({"a": 1}, "81a16101"), ({"$bin": "00ff"}, "c40200ff")):
+            self.assertEqual(c.mp_encode(v).hex(), want)
+
+
+if __name__ == "__main__":
+    unittest.main()

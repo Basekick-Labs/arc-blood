@@ -1,0 +1,78 @@
+# Conformance harness
+
+Runs the same requests against an engine and compares the answers, and the files it leaves on disk, with those of Go Arc at commit `047188b2`. A case that passes here is what "ported" means.
+
+```sh
+export DUCKDB=/path/to/duckdb                                # CLI 1.5.x, for the disk checks
+python3 conformance/conform.py check --bin target/arc        # against the recorded answers
+python3 conformance/conform.py check msgpack -v --bin target/arc    # one unit, and why todo cases differ
+python3 conformance/conform.py table                         # Markdown table of the last check
+python3 conformance/test_conform.py                          # tests of the harness; no server, no DuckDB
+```
+
+Python 3.11 or later, standard library only.
+
+With a Go Arc binary (`go build -tags=duckdb_arrow -o arc-go ./cmd/arc` in a checkout of `047188b2`):
+
+```sh
+conform.py record --go arc-go [filter]                       # write golden/ (unchanged answers are not rewritten)
+conform.py check --bin target/arc --go arc-go                # Go Arc also reads the data that --bin wrote
+conform.py check --bin target/arc --go arc-go --live         # compare with a Go run made now, not with golden/
+conform.py check --bin arc-go --go arc-go --reference        # Go Arc against its own answers: all must pass
+```
+
+## Verdicts
+
+| Verdict | Case is marked | Result | Exit status |
+|---|---|---|---|
+| `ok` | `pass` | same | 0 |
+| `FAIL` | `pass` | differs | 1 |
+| `todo` | `todo` | differs: not ported yet | 0 |
+| `PROMOTE` | `todo` | same: change the mark to `pass` in the PR that ported it | 0, or 1 with `--strict` |
+
+**Unit owners change their own cases from `todo` to `pass`, in the PR that implements them.** CI runs with `--strict`, so it fails when a `pass` case differs and when a `todo` case no longer does.
+
+## Deliberate differences
+
+`exceptions.toml` is the whole list. Arc's own messages, status codes and JSON shape match exactly; only wording from Go's runtime or a third-party library may differ, only inside an `error` member, and only when the unit's spec records it and names the case. An entry that is no longer needed fails the check.
+
+## Cases
+
+`cases/<unit>.toml`. Each case gets its own server and an empty directory, so ids and counts are exact. Steps run in order.
+
+```toml
+unit = "lineprotocol"
+
+[[case]]
+id = "example"
+status = "todo"                     # or "pass"
+about = "what it shows"
+env = { ARC_DELETE_ENABLED = "true" }
+disk = false                        # do not compare data/arc (default true); say why in a comment
+db = ["api_tokens"]                 # compare these arc.db tables; cross steps then start with the file
+step = [
+  { db = "d", lp = "m v=1 1700000000000000000", status = 204 },
+  { flush = true },
+  { sql = "SELECT * FROM d.m" },
+]
+cross = [ { sql = "SELECT * FROM d.m" } ]   # run by one engine on the data directory the other left
+```
+
+| Step key | Meaning |
+|---|---|
+| `req` | `"METHOD /path"`, sent as written |
+| `sql`, `lp`, `msgpack`, `flush` | shorthand for the query, line protocol, MessagePack and flush routes; `req` overrides the route. `msgpack` is JSON text to encode; `{"$bin":"00ff"}` is a bin value |
+| `json`, `body`, `hex` | other bodies; only `json` sets a Content-Type |
+| `gzip` | wrap the body in gzip, as one stored block (set `Content-Encoding` yourself, or not); use `hex` for a really compressed one |
+| `db`, `headers` | `x-arc-database`; any headers |
+| `auth` | `"admin"` (default), `"none"`, or a token such as `"${tok}"` |
+| `capture` | `{ tok = "token" }`: keep a member of the JSON answer as `${tok}` |
+| `normalise` | `{ "tokens.*.last_used_at" = "now_any" }`: extra masks for this step. A list of exact values instead of a kind accepts any of them, for the few answers that depend on Go map order |
+| `restart` | `"term"` or `"kill"`, then start again in the same directory |
+| `status` | what the author expects. `record` refuses an answer with another status, so a case cannot silently test something else |
+
+Give rows fixed timestamps, and flush before you query: Arc does not query its write buffer.
+
+## Using the answers without a server
+
+`golden/<unit>/<case>.json` holds each request (`body`, or `body_b64` when it is not UTF-8) and its answer, so a unit test can feed the request to `handle()` and compare. `<kind>` marks a masked value. `golden/<unit>/<case>.data/` is a data directory Go Arc wrote: real Parquet files and, for `auth/persist`, a real `arc.db`.

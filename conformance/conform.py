@@ -1,0 +1,1072 @@
+#!/usr/bin/env python3
+"""Conformance harness: is the Blood port of Arc the same as Go Arc?
+
+  conform.py record --go BIN              write golden answers from Go Arc
+  conform.py check  --bin BIN             compare an engine with the golden answers
+  conform.py check  --bin BIN --go BIN    ... and have Go Arc read what BIN wrote
+  conform.py check  --bin BIN --go BIN --live   compare with a fresh Go run, not the files
+  conform.py table                        Markdown table of the last check
+  conform.py list                         the cases
+
+Python 3.11+, standard library only. Disk checks need a DuckDB 1.5.x CLI
+($DUCKDB or --duckdb). See README.md for the case format.
+"""
+import argparse, atexit, base64, concurrent.futures, contextlib, datetime, email.utils, gzip
+import io, json, os, random, re, shutil, signal, socket, sqlite3, struct, subprocess, sys
+import tempfile, threading, time, tomllib, zlib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REFERENCE = "047188b2"
+ADMIN = "conformance-admin-token-0123456789abcdef"
+
+# ------------------------------------------------------------ normalisation
+#
+# A rule replaces a value by <kind> only when the value has the right FORM (and,
+# for clocks, is near now). A value of the wrong form stays, and so differs.
+
+NOW_SLACK = 900
+ZONE, ZONE_OFFSET = "Asia/Kolkata", "+05:30"    # servers run here, so a local clock shows as one
+_RFC = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d"
+_FRAC = r"\.\d{0,8}[1-9]"                         # Go drops trailing zeros
+
+
+class Clock:
+    """What "now" means for a comparison. refs: a time must be near one of them.
+    since: earlier times are stored data, which is compared exactly, not masked.
+    sizes: the Parquet files' sizes, for answers that report them."""
+
+    def __init__(self, refs=None, since=None, sizes=()):
+        self.refs, self.since, self.sizes = refs, since, sizes
+
+    def near(self, t):
+        if self.since is not None and t < self.since:
+            return False
+        return any(abs(t - r) < NOW_SLACK for r in (self.refs or [time.time()]))
+
+
+def _clock(pattern):
+    rx = re.compile(pattern)
+
+    def ok(v, raw, offset, clock):
+        if not isinstance(v, str) or not rx.fullmatch(v) or raw != f'"{v}"':
+            return False
+        zone = "+00:00" if v[-1] == "Z" or v.endswith("+00:00") or len(v) == 19 else v[-6:]
+        try:
+            return clock.near(datetime.datetime.fromisoformat(v[:19] + zone).timestamp() - offset)
+        except ValueError:
+            return False
+    return ok
+
+
+_NUM = re.compile(r"(0|[1-9]\d*)(\.\d*[1-9])?")    # Go's form for ordinary numbers
+
+
+def _number(low, high):
+    return lambda v, raw, *_: bool(_NUM.fullmatch(raw)) and low <= float(raw) <= high
+
+
+_DUR = re.compile(r"(?:(\d+)m)?(?:([1-9]\d{0,2}|[1-5]\d|0)(\.\d*[1-9])?)(ms|s|µs)")
+
+
+def _duration(v, raw, *_):
+    m = _DUR.fullmatch(v) if isinstance(v, str) and raw == f'"{v}"' else None
+    if not m or (m[4] == "s" and int(m[2]) > 59) or (m[1] and m[4] != "s"):
+        return False
+    return int(m[1] or 0) * 60 + float(m[2] + (m[3] or "")) * {"s": 1, "ms": 1e-3, "µs": 1e-6}[m[4]] < NOW_SLACK
+
+
+def _rx(pattern):
+    rx = re.compile(pattern)
+    return lambda v, *_: isinstance(v, str) and bool(rx.fullmatch(v))
+
+
+KINDS = {
+    "now_s": _clock(_RFC + "Z"),                    # RFC 3339 in UTC, whole seconds
+    "now_frac": _clock(_RFC + _FRAC + "Z"),         # ... with a fraction
+    "now_local": _clock(_RFC + _FRAC + re.escape(ZONE_OFFSET)),     # ... in the server's zone
+    "sql_s": _clock(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d"),          # SQLite's CURRENT_TIMESTAMP
+    "sql_frac": _clock(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d" + _FRAC + r"\+00:00"),
+    "sql_local": _clock(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d" + _FRAC + re.escape(ZONE_OFFSET)),
+    "go_duration": _duration,
+    "uptime": _number(1e-6, NOW_SLACK),
+    "ms": lambda v, raw, *_: raw.isdigit() and _number(0, 60000)(v, raw),
+    "file_mb": lambda v, raw, _, clock: bool(_NUM.fullmatch(raw)) and float(raw) * 1048576 in clock.sizes,
+    "token": _rx(r"[A-Za-z0-9_\-]{43}="),           # 32 random bytes, base64url
+    "token_prefix": _rx(r"[0-9a-f]{16}"),
+    "pbkdf2": _rx(r"\$pbkdf2-sha256\$600000\$[A-Za-z0-9+/]{22}\$[A-Za-z0-9+/]{43}"),
+}
+# now_any accepts each of these and is recorded as the one it was, so a change of form shows.
+ANY = {"now_any": ("now_s", "now_frac", "now_local"), "sql_any": ("sql_s", "sql_frac", "sql_local")}
+# Applied to any JSON member with this name, at any depth. Query result cells
+# are positional, so a column called "time" is never touched.
+DEFAULT_RULES = {
+    "time": "now_s", "timestamp": "now_s", "uptime": "go_duration",
+    "uptime_sec": "uptime", "execution_time_ms": "ms",
+    "last_write_ok_at": "now_any", "created_at": "now_any",
+    "token": "token", "new_token": "token",
+}
+# Columns of arc.db, by name.
+SQL_RULES = {"created_at": "sql_any", "last_used_at": "sql_any", "expires_at": "sql_any",
+             "token_hash": "pbkdf2", "token_prefix": "token_prefix"}
+# date is a clock; the rest describe framing, which the client checks instead.
+IGNORED_HEADERS = {"date", "content-length", "transfer-encoding", "connection", "keep-alive"}
+
+
+def json_spans(text):
+    """Yield (path, start, end, value) for every scalar member of a JSON text."""
+    dec, ws, out = json.JSONDecoder(), re.compile(r"[ \t\r\n]*"), []
+
+    def skip(i):
+        return ws.match(text, i).end()
+
+    def value(i, path):
+        i = skip(i)
+        c = text[i:i + 1]
+        if c in ("{", "["):
+            close, n, i = ("}" if c == "{" else "]"), 0, skip(i + 1)
+            if text[i:i + 1] == close:
+                return i + 1
+            while True:
+                if c == "{":
+                    key, i = dec.raw_decode(text, skip(i))
+                    if not isinstance(key, str):
+                        raise ValueError("member name is not a string")
+                    i = skip(i)
+                    if text[i:i + 1] != ":":
+                        raise ValueError("expected ':'")
+                    i = value(i + 1, path + (key,))
+                else:
+                    i, n = value(i, path + (str(n),)), n + 1
+                i = skip(i)
+                if text[i:i + 1] == close:
+                    return i + 1
+                if text[i:i + 1] != ",":
+                    raise ValueError("expected ','")
+                i += 1
+        v, end = dec.raw_decode(text, i)
+        out.append((path, i, end, v))
+        return end
+
+    if skip(value(0, ())) != len(text):
+        raise ValueError("trailing data")
+    return out
+
+
+def rule_for(path, rules):
+    for pat, kind in rules.items():
+        parts = pat.split(".")
+        if len(parts) == len(path) and all(p in ("*", q) for p, q in zip(parts, path)):
+            return kind
+    return DEFAULT_RULES.get(path[-1]) if path else None
+
+
+def normalise_json(text, rules, clock=None):
+    """Mask declared values in place: everything else stays byte for byte."""
+    try:
+        spans = json_spans(text)
+    except (ValueError, RecursionError):
+        return text
+    parts, at, clock = [], 0, clock or Clock()
+    for path, start, end, v in spans:
+        kind = rule_for(path, rules)
+        if not kind:
+            continue
+        if isinstance(kind, list):                  # Go's answer depends on map order
+            if v in kind:
+                parts += [text[at:start], json.dumps(f"<one of {json.dumps(kind)}>")]
+                at = end
+            continue
+        name, plus, offset = kind.partition("+")
+        for form in ANY.get(name, (name,)):
+            if KINDS[form](v, text[start:end], int(offset or 0), clock):
+                parts += [text[at:start], f'"<{form}{plus}{offset}>"']
+                at = end
+                break
+    return "".join(parts) + text[at:]
+
+
+# ----------------------------------------------------------------- msgpack
+
+def mp_encode(v):
+    if v is None: return b"\xc0"
+    if v is True: return b"\xc3"
+    if v is False: return b"\xc2"
+    if isinstance(v, int):
+        if 0 <= v < 128: return struct.pack("B", v)
+        if -32 <= v < 0: return struct.pack("b", v)
+        if v >= 0:
+            for lim, tag, f in ((1 << 8, b"\xcc", ">B"), (1 << 16, b"\xcd", ">H"),
+                                (1 << 32, b"\xce", ">I"), (1 << 64, b"\xcf", ">Q")):
+                if v < lim: return tag + struct.pack(f, v)
+        for lim, tag, f in ((1 << 7, b"\xd0", ">b"), (1 << 15, b"\xd1", ">h"),
+                            (1 << 31, b"\xd2", ">i"), (1 << 63, b"\xd3", ">q")):
+            if -lim <= v: return tag + struct.pack(f, v)
+    if isinstance(v, float): return b"\xcb" + struct.pack(">d", v)
+    if isinstance(v, str):
+        b = v.encode()
+        n = len(b)
+        head = (bytes([0xa0 | n]) if n < 32 else b"\xd9" + struct.pack(">B", n) if n < 256
+                else b"\xda" + struct.pack(">H", n) if n < 65536 else b"\xdb" + struct.pack(">I", n))
+        return head + b
+    if isinstance(v, list):
+        n = len(v)
+        head = bytes([0x90 | n]) if n < 16 else b"\xdc" + struct.pack(">H", n) if n < 65536 else b"\xdd" + struct.pack(">I", n)
+        return head + b"".join(map(mp_encode, v))
+    if isinstance(v, dict):
+        if set(v) == {"$bin"}:                      # {"$bin": "00ff"} -> msgpack bin
+            b = bytes.fromhex(v["$bin"])
+            return b"\xc4" + struct.pack(">B", len(b)) + b
+        n = len(v)
+        head = bytes([0x80 | n]) if n < 16 else b"\xde" + struct.pack(">H", n)
+        return head + b"".join(mp_encode(k) + mp_encode(x) for k, x in v.items())
+    raise ValueError(f"cannot encode {v!r}")
+
+
+# -------------------------------------------------------------------- HTTP
+
+class Response:
+    def __init__(self, status, reason, headers, body, trailers, framing):
+        self.status, self.reason, self.headers, self.body = status, reason, headers, body
+        self.trailers, self.framing = trailers, framing
+
+
+def _header_lines(f):
+    out = []
+    while True:
+        line = f.readline()
+        if not line:
+            raise OSError("connection closed inside the headers")
+        line = line.rstrip(b"\r\n")
+        if not line:
+            return out
+        name, sep, val = line.partition(b":")
+        if not sep:
+            raise OSError(f"malformed header line {line!r}")
+        out.append((name.decode("latin-1").strip().lower(), val.decode("latin-1").strip()))
+
+
+def _exactly(f, n):
+    b = f.read(n)
+    if len(b) != n:
+        raise OSError(f"body is short: {len(b)} of {n} bytes")
+    return b
+
+
+def http(port, method, path, headers, body, timeout=30):
+    """One request on its own connection; the path is sent as written."""
+    lines = [f"{method} {path} HTTP/1.1", f"Host: 127.0.0.1:{port}", "Connection: close"]
+    lines += [f"{k}: {v}" for k, v in headers.items()]
+    if body or method in ("POST", "PUT", "PATCH"):
+        lines.append(f"Content-Length: {len(body)}")
+    # Read to the end first: the deadline covers the whole answer, and bytes after it show.
+    end, got = time.monotonic() + timeout, []
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+        s.sendall("\r\n".join(lines).encode() + b"\r\n\r\n" + body)
+        while True:
+            s.settimeout(max(0.001, end - time.monotonic()))
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            got.append(chunk)
+    with io.BytesIO(b"".join(got)) as f:
+        first = f.readline().decode("latin-1").rstrip("\r\n").split(" ", 2)
+        if len(first) < 3 or first[0] != "HTTP/1.1":
+            raise OSError(f"malformed status line {first!r}")
+        status, hs, trailers = int(first[1]), _header_lines(f), []
+        h = dict(hs)
+        for name in ("content-length", "transfer-encoding", "date"):
+            if sum(k == name for k, _ in hs) > 1:
+                raise OSError(f"repeated {name} header")
+        if "content-length" in h and "transfer-encoding" in h:
+            raise OSError("both Content-Length and Transfer-Encoding")
+        sent = email.utils.parsedate_to_datetime(h.get("date", ""))     # ValueError if absent or malformed
+        if not h["date"].endswith(" GMT") or abs(sent.timestamp() - time.time()) > 60:
+            raise OSError(f"Date is not now: {h['date']}")
+        if method == "HEAD" or status in (204, 304):
+            data = b""
+            framing = "length" if h.get("content-length", "").isdigit() else "none"
+        elif h.get("transfer-encoding", "").lower() == "chunked":
+            framing, chunks = "chunked", []
+            while True:
+                n = int(f.readline().split(b";")[0], 16)
+                if n == 0:
+                    break
+                chunks.append(_exactly(f, n))
+                if f.readline().strip():
+                    raise OSError("chunk is longer than its size")
+            data, trailers = b"".join(chunks), _header_lines(f)
+        elif "content-length" in h:
+            data, framing = _exactly(f, int(h["content-length"])), "length"
+        else:
+            data, framing = f.read(), "close"
+        if f.read(1):
+            raise OSError("bytes after the end of the answer")
+    if h.get("content-encoding") == "gzip":
+        try:
+            data = gzip.decompress(data)
+        except zlib.error as e:
+            raise OSError(f"corrupt gzip body: {e}") from None
+    return Response(status, first[2], hs, data, trailers, framing)
+
+
+# ------------------------------------------------------------------ engines
+
+LIVE, LIVE_LOCK = set(), threading.Lock()
+HANDED_OUT = set()
+
+
+def free_port():
+    """Below the ephemeral ranges, so that no client connection can take it first."""
+    with LIVE_LOCK:
+        while True:
+            p = random.randrange(20000, 30000)
+            if p in HANDED_OUT:
+                continue
+            HANDED_OUT.add(p)
+            with socket.socket() as s, contextlib.suppress(OSError):
+                s.bind(("127.0.0.1", p))
+                return p
+
+
+class Engine:
+    """One server process in its own directory; every path default is relative,
+    so the directory isolates config, storage, SQLite and temp files."""
+
+    def __init__(self, binary, rig, env):
+        self.binary, self.rig, self.proc = str(Path(binary).resolve()), Path(rig), None
+        self.port = free_port()
+        self.env = {
+            "PATH": "/usr/bin:/bin", "HOME": str(rig), "TZ": ZONE, "LANG": "en_US.UTF-8",
+            "ARC_TELEMETRY_ENABLED": "false", "ARC_SERVER_HOST": "127.0.0.1",
+            "ARC_AUTH_BOOTSTRAP_TOKEN": ADMIN, **env, "ARC_SERVER_PORT": str(self.port)}
+        self.rig.mkdir(parents=True, exist_ok=True)
+
+    def start(self, timeout=30):
+        with open(self.rig / "server.log", "ab") as log:
+            self.proc = subprocess.Popen([self.binary], cwd=self.rig, env=self.env, stdin=subprocess.DEVNULL,
+                                         stdout=log, stderr=log, start_new_session=True, umask=0o022)
+        with LIVE_LOCK:
+            LIVE.add(self)
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if self.proc.poll() is not None:
+                raise OSError(f"server exited with {self.proc.returncode} at startup: {self.log_tail()}")
+            try:
+                if http(self.port, "GET", "/ready", {}, b"", 2).status == 200:
+                    return self
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.03)
+        self.stop()
+        raise OSError(f"GET /ready did not answer 200 within {timeout}s: {self.log_tail()}")
+
+    def stop(self, sig=signal.SIGTERM):
+        """Returns an error text if the server did not stop cleanly."""
+        p, self.proc = self.proc, None
+        with LIVE_LOCK:
+            LIVE.discard(self)
+        if p is None:
+            return None
+        if p.poll() is not None:
+            return f"server had already exited with {p.returncode}: {self.log_tail()}"
+        p.send_signal(sig)
+        try:
+            p.wait(45)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+            return "server ignored SIGTERM for 45s"
+        try:                                        # its own session, so its own group
+            os.killpg(p.pid, signal.SIGKILL)
+            return "server left a child process running"
+        except (ProcessLookupError, PermissionError):
+            pass
+        if sig == signal.SIGTERM and p.returncode != 0:
+            return f"exit status {p.returncode} after SIGTERM: {self.log_tail()}"
+        return None
+
+    def log_tail(self):
+        try:
+            return (self.rig / "server.log").read_bytes()[-600:].decode(errors="replace").strip()
+        except OSError:
+            return ""
+
+
+@atexit.register
+def _reap():
+    for e in list(LIVE):
+        if e.proc:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(e.proc.pid, signal.SIGKILL)
+
+
+# --------------------------------------------------------------------- disk
+
+FLUSH_STAMP = re.compile(r"_(\d{8}_\d{6})_\d{9}(?=[_.])")
+
+
+def mask_stamp(name, clock):
+    """The flush time in a data file's name, UTC, masked when it is about now."""
+    def sub(m):
+        with contextlib.suppress(ValueError):
+            t = datetime.datetime.strptime(m[1] + "+0000", "%Y%m%d_%H%M%S%z")
+            return "_<flush>" if clock.near(t.timestamp()) else m[0]
+        return m[0]
+    return FLUSH_STAMP.sub(sub, name)
+
+
+Q = lambda s: "'" + str(s).replace("'", "''") + "'"
+
+
+def duck(cli, statements):
+    """Run statements that each return one JSON cell; one process for all."""
+    r = subprocess.run([cli, "-init", "/dev/null", "-noheader", "-list", "-nullvalue", "null", ":memory:"],
+                       input=";\n".join(statements) + ";\n", capture_output=True, text=True, timeout=60,
+                       env={"PATH": "/usr/bin:/bin", "TZ": "UTC"})
+    if r.returncode or r.stderr.strip():
+        raise OSError(f"duckdb: {r.stderr.strip()[:500]}")
+    cells = [json.loads(x) for x in r.stdout.splitlines() if x.strip()]
+    if len(cells) != len(statements):
+        raise OSError(f"duckdb: {len(cells)} results for {len(statements)} statements")
+    return cells
+
+
+def arrow_fields(b64):
+    """The ARROW:schema value: an IPC message holding a FlatBuffers Schema."""
+    b = base64.b64decode(b64, validate=True)
+    u = lambda f, at: struct.unpack_from("<" + f, b, at)[0]
+    at = 8 if u("I", 0) == 0xFFFFFFFF else 4        # continuation marker, then length
+
+    def field(table, n):                            # position of field n, or None
+        vt = table - u("i", table)
+        return table + u("H", vt + 4 + 2 * n) if 4 + 2 * n < u("H", vt) and u("H", vt + 4 + 2 * n) else None
+
+    ref = lambda pos: pos + u("I", pos)
+    text = lambda pos: b[ref(pos) + 4:ref(pos) + 4 + u("I", ref(pos))].decode()
+    schema, out = ref(field(ref(at), 2)), []
+    fields = ref(field(schema, 1))
+    for i in range(u("I", fields)):
+        f = ref(fields + 4 + 4 * i)
+        name, nullable, kind, typ = (field(f, n) for n in range(4))
+        entry = {"name": text(name), "nullable": bool(nullable and b[nullable]), "type": b[kind], "dictionary": field(f, 4) is not None}
+        t = ref(typ)
+        if entry["type"] == 2:                      # Int: width, signed
+            entry["int"] = [u("i", field(t, 0)), bool(field(t, 1) and b[field(t, 1)])]
+        elif entry["type"] == 3:                    # FloatingPoint: precision
+            entry["float"] = u("h", field(t, 0)) if field(t, 0) else 0
+        elif entry["type"] == 10:                   # Timestamp: unit, zone
+            entry["timestamp"] = [u("h", field(t, 0)) if field(t, 0) else 0, text(field(t, 1)) if field(t, 1) else None]
+        elif entry["type"] == 7:                    # Decimal: precision, scale
+            entry["decimal"] = [u("i", field(t, n)) if field(t, n) else 0 for n in (0, 1)]
+        out.append(entry)
+    return out
+
+
+# What Go Arc leaves in its working directory outside data/arc. Each unit's spec
+# covers its own; the harness only refuses anything else.
+EXPECTED = re.compile(r"server\.log|\.tmp(/.*)?|data(/(arc|compaction|backups)(/.*)?|/arc\.db(-wal|-shm)?|/\.arc-backup-instance-id)?")
+
+
+def rig_problems(rig):
+    out = []
+    for p in sorted(Path(rig).rglob("*")):
+        name = str(p.relative_to(rig))
+        if not EXPECTED.fullmatch(name):
+            out.append(f"unexpected file or directory {name}")
+        if p.is_file() and ADMIN.encode() in p.read_bytes():
+            out.append(f"the admin token is in {name}")
+    db = Path(rig) / "data/arc.db"
+    if db.exists() and db.stat().st_mode & 0o777 != 0o600:
+        out.append(f"data/arc.db has mode {db.stat().st_mode & 0o777:o}, not 600")
+    return out
+
+
+def database(path, tables):
+    """Definition and rows of SQLite tables."""
+    out = {}
+    with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+        for t in tables:
+            cols = db.execute(f"PRAGMA table_info({t})").fetchall()
+            names = [c[1] for c in cols]
+            rows = [json.dumps(dict(zip(names, r)), ensure_ascii=False) for r in db.execute(f"SELECT * FROM {t} ORDER BY 1")]
+            out[t] = {
+                "columns": [list(c[1:]) for c in cols],
+                "indexes": sorted([i[2], [x[2] for x in db.execute(f"PRAGMA index_info({i[1]})")]]
+                                  for i in db.execute(f"PRAGMA index_list({t})").fetchall()),
+                "autoincrement": bool(db.execute("SELECT 1 FROM sqlite_master WHERE name=? AND sql LIKE '%AUTOINCREMENT%'", (t,)).fetchone()),
+                "rows": [json.loads(normalise_json(r, SQL_RULES)) for r in rows]}
+    return out
+
+
+def parquet_sizes(rig):
+    return {p.stat().st_size for p in (Path(rig) / "data/arc").rglob("*.parquet") if "_schema" not in p.parts}
+
+
+def snapshot(root, cli, clock=None):
+    """Everything under the storage root: Parquet by content, the rest as text."""
+    files, stmts, parquet, clock = [], [], [], clock or Clock()
+    for p in sorted(Path(root).rglob("*")):
+        name = str(p.relative_to(root))
+        if name == "_arc_write_check":              # left by the startup write check
+            continue
+        entry = {"path": mask_stamp(name, clock), "mode": f"{p.stat().st_mode & 0o777:o}"}
+        if p.is_dir():
+            entry["path"] += "/"
+            files.append(entry)
+            continue
+        files.append(entry)
+        if p.suffix != ".parquet":
+            entry["text"] = normalise_json(p.read_bytes().decode(errors="backslashreplace"), {}, clock)
+            continue
+        f = Q(p)
+        parquet.append(entry)
+        stmts += [
+            f"SELECT to_json(list(s)) FROM (SELECT name, type, type_length, repetition_type, num_children, "
+            f"converted_type, scale, precision, field_id, logical_type FROM parquet_schema({f})) s",
+            # VARCHAR: to_json would turn decimals and large integers into doubles.
+            f"SELECT to_json(list(r)) FROM (SELECT COLUMNS(* EXCLUDE file_row_number)::VARCHAR "
+            f"FROM read_parquet({f}, file_row_number=true, hive_partitioning=false) ORDER BY file_row_number) r",
+            f"SELECT to_json(list(m)) FROM (SELECT row_group_id, path_in_schema, num_values, compression, "
+            f"stats_min_value, stats_max_value, stats_null_count FROM parquet_metadata({f}) "
+            f"ORDER BY row_group_id, column_id) m",
+            f"SELECT to_json(list(k)) FROM (SELECT decode(key) AS key, "
+            f"decode(value) AS value FROM parquet_kv_metadata({f}) ORDER BY 1) k",
+            f"SELECT to_json(list(i)) FROM (SELECT created_by, format_version, (SELECT list(DISTINCT encodings "
+            f"ORDER BY encodings) FROM parquet_metadata({f})) AS encodings FROM parquet_file_metadata({f})) i",
+        ]
+    cells = duck(cli, stmts) if stmts else []
+    for n, entry in enumerate(parquet):
+        for i, key in enumerate(("schema", "rows", "columns", "key_value", "info")):
+            entry[key] = cells[n * 5 + i]
+        for kv in entry["key_value"] or []:
+            if kv["key"] == "ARROW:schema":
+                try:
+                    kv["value"] = arrow_fields(kv["value"])
+                except (ValueError, TypeError, IndexError, struct.error) as e:
+                    kv["value"] = f"unreadable: {type(e).__name__}: {e}"
+        if not entry["path"].startswith("_schema/"):
+            # Go Arc orders a data file's columns by map iteration, so it varies
+            # from run to run. The anchors under _schema/ have a fixed order.
+            if all(c["num_children"] is None for c in entry["schema"][1:]):
+                entry["schema"][1:] = sorted(entry["schema"][1:], key=lambda c: c["name"])
+            for kv in entry["key_value"] or []:
+                if isinstance(kv["value"], list):
+                    kv["value"].sort(key=lambda f: f["name"])
+            entry["columns"].sort(key=lambda c: (c["row_group_id"], c["path_in_schema"]))
+    return sorted(files, key=lambda e: (e["path"], json.dumps(e, sort_keys=True)))
+
+
+# -------------------------------------------------------------------- cases
+
+STEP_KEYS = {"req", "auth", "headers", "body", "json", "msgpack", "hex", "gzip", "status", "capture",
+             "normalise", "sql", "db", "lp", "flush", "restart", "note"}
+CASE_KEYS = {"id", "status", "about", "env", "disk", "step", "cross", "db"}
+
+
+def load_cases(patterns):
+    cases = []
+    for path in sorted((HERE / "cases").glob("*.toml")):
+        doc = tomllib.loads(path.read_text())
+        for c in doc["case"]:
+            where = f"{path.name}: {c.get('id')}"
+            c["unit"] = doc["unit"]
+            c["name"] = f"{c['unit']}/{c['id']}"
+            c.setdefault("disk", True)
+            if set(c) - CASE_KEYS - {"unit", "name"} or c.get("status") not in ("pass", "todo"):
+                sys.exit(f"{where}: bad keys or status {sorted(set(c) - CASE_KEYS)}")
+            for s in c["step"] + c.get("cross", []):
+                if set(s) - STEP_KEYS:
+                    sys.exit(f"{where}: unknown step keys {sorted(set(s) - STEP_KEYS)}")
+                for kind in s.get("normalise", {}).values():
+                    if not isinstance(kind, list) and kind.partition("+")[0] not in {**KINDS, **ANY}:
+                        sys.exit(f"{where}: unknown normaliser {kind}")
+            if any(c["name"] == o["name"] for o in cases):
+                sys.exit(f"{where}: duplicate id")
+            cases.append(c)
+    return [c for c in cases if not patterns or any(p in c["name"] for p in patterns)]
+
+
+def build_request(step):
+    """The step's request with ${variables} unresolved."""
+    headers, body = {}, b""
+    if "db" in step:
+        headers["x-arc-database"] = step["db"]
+    req = step.get("req")
+    if "sql" in step:
+        req = req or "POST /api/v1/query"
+        headers["Content-Type"] = "application/json"
+        body = json.dumps({"sql": step["sql"]}, ensure_ascii=False).encode()
+    elif "lp" in step:
+        req, body = req or "POST /api/v1/write/line-protocol", step["lp"].strip("\n").encode()
+    elif step.get("flush"):
+        req = "POST /api/v1/write/line-protocol/flush"
+    elif "msgpack" in step:
+        req = req or "POST /api/v1/write/msgpack"
+        headers["Content-Type"] = "application/msgpack"
+        body = mp_encode(json.loads(step["msgpack"]))
+    elif "json" in step:
+        headers["Content-Type"], body = "application/json", step["json"].encode()
+    elif "hex" in step:
+        body = bytes.fromhex(step["hex"])
+    elif "body" in step:
+        body = step["body"].encode()
+    if step.get("gzip"):
+        body = gzip_stored(body)
+    auth = step.get("auth", "admin")
+    if auth != "none":
+        headers["Authorization"] = "Bearer " + ("${admin}" if auth == "admin" else auth)
+    headers.update(step.get("headers", {}))
+    method, _, path = req.partition(" ")
+    return method, path, headers, body
+
+
+def gzip_stored(b):
+    """gzip with one stored block: zlib's own output differs between versions."""
+    if len(b) > 0xFFFF:
+        raise ValueError("gzip = true takes at most 65535 bytes")
+    return (bytes.fromhex("1f8b08000000000000ff01") + struct.pack("<HH", len(b), len(b) ^ 0xFFFF) + b
+            + struct.pack("<II", zlib.crc32(b), len(b)))
+
+
+def text_or_b64(prefix, b):
+    try:
+        return {prefix: b.decode()}
+    except UnicodeDecodeError:
+        return {prefix + "_b64": base64.b64encode(b).decode()}
+
+
+class Mismatch(Exception):
+    """The step's own `status` did not hold: the case does not test what it says."""
+
+
+def run_steps(engine, steps, variables, rig, strict, since=None):
+    out = []
+    subst = lambda s: re.sub(r"\$\{(\w+)\}", lambda m: str(variables.get(m[1], m[0])), s)
+    for n, step in enumerate(steps):
+        if "restart" in step:
+            err = engine.stop(signal.SIGKILL if step["restart"] == "kill" else signal.SIGTERM)
+            engine.start()
+            out.append({"restart": step["restart"], "error": err})
+            continue
+        method, path, headers, body = build_request(step)
+        rec = {"request": {"method": method, "path": path, "headers": headers, **text_or_b64("body", body)}}
+        out.append(rec)
+        try:
+            sent = subst(body.decode()).encode()
+        except UnicodeDecodeError:
+            sent = body
+        try:
+            r = http(engine.port, method, subst(path), {k: subst(v) for k, v in headers.items()}, sent)
+        except (OSError, ValueError, EOFError) as e:
+            rec["error"] = f"{type(e).__name__}: {e}"
+            if strict:
+                raise Mismatch(f"step {n + 1}: {rec['error']}")
+            continue
+        body_rec = text_or_b64("body", r.body)
+        if "body" in body_rec:
+            text = body_rec["body"].replace(str(rig), "${rig}")
+            for name, path_ in step.get("capture", {}).items():
+                try:
+                    v = json.loads(text)
+                    for part in path_.split("."):
+                        v = v[int(part)] if isinstance(v, list) else v[part]
+                    variables[name] = v
+                except (ValueError, KeyError, IndexError, TypeError):
+                    pass                            # the diff reports the body
+            body_rec["body"] = normalise_json(text, step.get("normalise", {}), Clock(since=since, sizes=parquet_sizes(rig)))
+        rec["response"] = {
+            "status": r.status, "reason": r.reason,
+            "headers": sorted([k, v] for k, v in r.headers if k not in IGNORED_HEADERS),
+            "trailers": sorted(map(list, r.trailers)), "framing": r.framing, **body_rec}
+        if strict and "status" in step and r.status != step["status"]:
+            raise Mismatch(f"step {n + 1} {method} {path}: expected {step['status']}, got {r.status}: {r.body[:300]!r}")
+    return out
+
+
+def run_case(case, binary, rig, cli, strict, keep_data=None):
+    """Steps on a fresh server, then stop it and read what it left on disk."""
+    result = {"steps": [], "problems": []}
+    engine = Engine(binary, rig, case.get("env", {}))
+    try:
+        engine.start()
+        result["steps"] = run_steps(engine, case["step"], {"admin": ADMIN}, rig, strict)
+        finish(engine, case, rig, cli, result)
+        if case.get("db"):
+            try:
+                result["db"] = database(Path(rig) / "data/arc.db", case["db"])
+            except sqlite3.Error as e:
+                result["problems"].append(f"arc.db: {e}")
+        if keep_data:
+            copy_data(Path(rig) / "data", keep_data, case.get("db"))
+    except OSError as e:                            # keep the steps that did run
+        result["problems"].append(clip(str(e), 700))
+    finally:
+        engine.stop()
+    return result
+
+
+def finish(engine, case, rig, cli, result, clock=None):
+    err = engine.stop()
+    if err:
+        result["problems"].append(f"stop: {err}")
+    result["problems"] += rig_problems(rig)
+    if case["disk"]:
+        try:
+            result["disk"] = snapshot(Path(rig) / "data/arc", cli, clock)
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            result["problems"].append(f"disk: {clip(str(e), 500)}")
+
+
+def copy_data(src, dst, db):
+    shutil.rmtree(dst, ignore_errors=True)
+    if (src / "arc").is_dir():
+        shutil.copytree(src / "arc", Path(dst) / "arc")
+    for f in src.glob("arc.db*") if db else ():
+        Path(dst).mkdir(parents=True, exist_ok=True)
+        shutil.copy2(f, dst)
+
+
+def run_cross(case, binary, rig, data, cli, strict, recorded=None):
+    """The case's cross steps on a data directory some engine left behind.
+
+    recorded: when the directory was recorded. Times stored in it are then
+    compared exactly, and only later ones are masked."""
+    shutil.copytree(data, Path(rig) / "data")
+    if recorded:                                    # git keeps no modes; Go's are always these
+        for p in (Path(rig) / "data").rglob("*"):
+            p.chmod(0o700 if p.is_dir() else 0o600)
+    time.sleep(1.1)                                 # so that no stored time is in the first second
+    since = int(time.time()) if recorded else None
+    result = {"steps": [], "problems": []}
+    engine = Engine(binary, rig, case.get("env", {}))
+    try:
+        engine.start()
+        result["steps"] = run_steps(engine, case["cross"], {"admin": ADMIN}, rig, strict, since)
+        finish(engine, case, rig, cli, result, Clock([time.time(), recorded or time.time()]))
+    except OSError as e:
+        result["problems"].append(clip(str(e), 700))
+    finally:
+        engine.stop()
+    return result
+
+
+def mask_stored(steps, recorded, rules):
+    """Recorded cross answers with stored times masked too: for a directory of
+    another age, and to see whether a new recording really changed."""
+    out = json.loads(json.dumps(steps))
+    for s, r in zip(out, rules):
+        if "body" in s.get("response", {}):
+            s["response"]["body"] = normalise_json(s["response"]["body"], r.get("normalise", {}), Clock([recorded]))
+    return out
+
+
+# --------------------------------------------------------------- comparison
+
+def clip(s, n=160):
+    s = s if isinstance(s, str) else json.dumps(s, ensure_ascii=False)
+    s = s.strip()
+    return s if len(s) <= n else s[:n] + "…"
+
+
+def body_diff(want, got):
+    at = next((i for i, (a, b) in enumerate(zip(want, got)) if a != b), min(len(want), len(got)))
+    lo = max(0, at - 40)
+    msg = f"body differs at byte {at}: want …{want[lo:at + 80]!r}, got …{got[lo:at + 80]!r}"
+    try:
+        if json.loads(want) == json.loads(got):
+            msg = "same JSON value, different text (order, number form or escaping); " + msg
+    except ValueError:
+        pass
+    return msg
+
+
+def load_exceptions(cases):
+    """exceptions.toml: the only place where an engine may word an error unlike Go Arc."""
+    path = HERE / "exceptions.toml"
+    out = tomllib.loads(path.read_text()).get("exception", []) if path.exists() else []
+    names = {c["name"] for c in cases}
+    for n, e in enumerate(out):
+        where = f"exceptions.toml #{n + 1}"
+        if set(e) != {"case", "step", "go", "blood", "spec", "reason"} or not all(e.values()):
+            sys.exit(f"{where}: needs case, step, go, blood, spec and reason")
+        if e["case"] not in names:
+            sys.exit(f"{where}: no case {e['case']}")
+        spec = (HERE.parent / e["spec"]).resolve()
+        if spec.parent != HERE.parent / "docs/spec" or spec.name == "conformance.md" or not spec.is_file():
+            sys.exit(f"{where}: spec must be the owning unit's file in docs/spec")
+        text = spec.read_text()
+        if not all(e[k] in text for k in ("case", "go", "blood")):
+            sys.exit(f"{where}: {e['spec']} must name the case and quote both wordings")
+        e["id"] = n
+    return out
+
+
+def allow(want, exceptions):
+    """Go's body with the excepted wording, inside string members called "error" only."""
+    try:
+        spans = [(a, b) for path, a, b, v in json_spans(want) if path and path[-1] == "error" and isinstance(v, str)]
+    except (ValueError, RecursionError):
+        return want, []
+    used = []
+    for a, b in reversed(spans):
+        for e in exceptions:
+            go, blood = (json.dumps(e[k], ensure_ascii=False)[1:-1] for k in ("go", "blood"))
+            if go in want[a:b]:
+                want = want[:a] + want[a:b].replace(go, blood) + want[b:]
+                used.append(e["id"])
+                break
+    return want, used
+
+
+def compare_steps(want, got, label="", exceptions=(), used=None):
+    diffs, used = [], set() if used is None else used
+    if len(want) != len(got):
+        diffs.append(f"{label}{len(want)} steps recorded, {len(got)} run")
+    for n, w in enumerate(want):
+        g = got[n] if n < len(got) else {"error": "step did not run"}
+        tag = f"{label}step {n + 1}"
+        if "restart" in w:
+            if g.get("error") != w.get("error"):
+                diffs.append(f"{tag} restart: {g.get('error')}")
+            continue
+        tag += f" {w['request']['method']} {w['request']['path']}"
+        if w["request"] != g.get("request", w["request"]):
+            diffs.append(f"{tag}: the case changed since it was recorded; run record")
+            continue
+        if "response" not in g:
+            diffs.append(f"{tag}: {g.get('error')}")
+            continue
+        a, b = w["response"], g["response"]
+        if (a["status"], a["reason"]) != (b["status"], b["reason"]):
+            diffs.append(f"{tag}: status want {a['status']} {a['reason']}, got {b['status']} {b['reason']}: {clip(b.get('body', ''))}")
+            continue
+        for part in ("headers", "trailers"):
+            left, right = list(a[part]), list(b[part])      # repeated headers count
+            for item in a[part]:
+                if item in right:
+                    left.remove(item)
+                    right.remove(item)
+            diffs += [f"{tag}: {part[:-1]} want {k}: {v}" for k, v in left]
+            diffs += [f"{tag}: {part[:-1]} got {k}: {v}" for k, v in right]
+        if w["request"]["method"] == "HEAD" and a["framing"] != b["framing"]:
+            diffs.append(f"{tag}: Content-Length want {a['framing']}, got {b['framing']}")
+        x, y = (r.get("body", r.get("body_b64")) for r in (a, b))
+        if x != y:
+            allowed, used_now = allow(x, [e for e in exceptions if e["step"] == n + 1]) if "body" in a else (x, [])
+            if allowed == y:
+                used.update(used_now)
+            else:
+                diffs.append(f"{tag}: {body_diff(x, y)}")
+    return diffs
+
+
+def compare_disk(want, got):
+    diffs, notes = [], []
+    a, b = [e["path"] for e in want], [e["path"] for e in got]
+    if a != b:
+        return [f"disk: files want {clip(a, 400)}, got {clip(b, 400)}"], notes
+    for w, g in zip(want, got):
+        for key in w:
+            if w[key] == g.get(key):
+                continue
+            text = f"disk {w['path']}: {key} want {clip(w[key], 300)}, got {clip(g.get(key), 300)}"
+            (notes if key == "info" else diffs).append(text)
+    return diffs, notes
+
+
+# ----------------------------------------------------------------- commands
+
+def golden_paths(root, case):
+    base = Path(root) / case["unit"] / case["id"]
+    return base.with_suffix(".json"), Path(str(base) + ".data")
+
+
+def record_case(case, go, root, cli, tmp):
+    rig = Path(tmp) / case["name"].replace("/", "-")
+    path, data = golden_paths(root, case)
+    kept = Path(str(rig) + "-kept") if case.get("cross") else None
+    now = time.time()
+    r = run_case(case, go, rig, cli, True, kept)
+    if r["problems"]:
+        raise Mismatch("; ".join(r["problems"]))
+    doc = {"case": case["name"], "about": case.get("about", ""), "reference": REFERENCE, "recorded_at": int(now),
+           "env": case.get("env", {}), **{k: r[k] for k in ("steps", "disk", "db") if k in r}}
+    if kept:
+        x = run_cross(case, go, str(rig) + "-cross", kept, cli, True, now)
+        if x["problems"]:
+            raise Mismatch("cross: " + "; ".join(x["problems"]))
+        doc["cross"] = {k: x[k] for k in ("steps", "disk") if k in x}
+    old = json.loads(path.read_text()) if path.exists() else None
+
+    def timeless(d):
+        d = {k: v for k, v in d.items() if k != "recorded_at"} | {"at": d.get("recorded_at", 0)}
+        at = d.pop("at")
+        if "cross" in d:
+            d["cross"] = {**d["cross"], "steps": mask_stored(d["cross"]["steps"], at, case["cross"])}
+        return d
+
+    try:
+        same = old is not None and timeless(old) == timeless(doc)
+    except (KeyError, TypeError):                   # an older format
+        same = False
+    if same and (not kept or data.is_dir()):
+        return "unchanged"                          # keep timestamps out of the git history
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n")
+    if kept:
+        copy_data(kept, data, case.get("db"))
+    return "changed" if old else "new"
+
+
+def check_case(case, args, root, tmp):
+    path, data = golden_paths(root, case)
+    if not path.exists():
+        return ["no golden answer; run record"], []
+    want = json.loads(path.read_text())
+    if (want["env"], "disk" in want, sorted(want.get("db", {})), "cross" in want) != (
+            case.get("env", {}), case["disk"], sorted(case.get("db", [])), "cross" in case):
+        return ["the case changed since it was recorded; run record"], []
+    mine = [e for e in args.exceptions if e["case"] == case["name"]]
+    rig = Path(tmp) / case["name"].replace("/", "-")
+    kept = Path(str(rig) + "-kept") if case.get("cross") and args.go else None
+    r = run_case(case, args.bin, rig, args.duckdb, False, kept)
+    diffs = r["problems"] + compare_steps(want["steps"], r["steps"], "", mine, args.used)
+    notes = []
+    if "disk" in want and "disk" in r:
+        d, notes = compare_disk(want["disk"], r["disk"])
+        diffs += d
+    if "db" in want and want["db"] != r.get("db"):
+        diffs.append("arc.db " + body_diff(*(json.dumps(d, ensure_ascii=False) for d in (want["db"], r.get("db")))))
+    if case.get("cross"):
+        x = want["cross"]
+        runs = [("reads Go's data: ", args.bin, data, x["steps"], want["recorded_at"], mine)]
+        if kept and kept.is_dir():
+            runs.append(("Go reads its data: ", args.go, kept, mask_stored(x["steps"], want["recorded_at"], case["cross"]), None, ()))
+        for i, (label, binary, src, steps, recorded, allowed) in enumerate(runs):
+            g = run_cross(case, binary, f"{rig}-cross{i}", src, args.duckdb, False, recorded)
+            diffs += [label + p for p in g["problems"]] + compare_steps(steps, g["steps"], label, allowed, args.used)
+            if "disk" in x and "disk" in g:
+                diffs += [label + d for d in compare_disk(x["disk"], g["disk"])[0]]
+    return diffs, notes
+
+
+def pooled(cases, jobs, fn):
+    pool = concurrent.futures.ThreadPoolExecutor(jobs)
+    try:
+        futures = [(c, pool.submit(fn, c)) for c in cases]
+        for c, f in futures:
+            try:
+                yield c, f.result(), None
+            except Exception as e:                  # one broken case must not hide the others
+                yield c, None, e
+    except BaseException:                           # interrupted: do not start the rest
+        pool.shutdown(wait=False, cancel_futures=True)
+        _reap()
+        raise
+    pool.shutdown()
+
+
+def cmd_record(args, cases, root):
+    bad = 0
+    with tempfile.TemporaryDirectory(prefix="arc-conf-") as tmp:
+        tmp = os.path.realpath(tmp)
+        for c, r, e in pooled(cases, args.jobs, lambda c: record_case(c, args.go, root, args.duckdb, tmp)):
+            bad += e is not None
+            print(f"{'ERROR' if e else r:<10}{c['name']}{f'  {type(e).__name__}: {e}' if e else ''}")
+    return bad
+
+
+def cmd_check(args, cases):
+    results, exit_code = {}, 0
+    args.exceptions = [] if args.reference else load_exceptions(load_cases([]))
+    args.used = set()
+    with tempfile.TemporaryDirectory(prefix="arc-conf-") as tmp:
+        tmp = os.path.realpath(tmp)
+        root = args.golden
+        if args.live:
+            root = Path(tmp) / "live"
+            if cmd_record(args, cases, root):
+                sys.exit("the live Go run failed")
+        for c, r, e in pooled(cases, args.jobs, lambda c: check_case(c, args, root, tmp)):
+            diffs, notes = r if r else ([f"harness error: {type(e).__name__}: {e}"], [])
+            expected = "pass" if args.reference else c["status"]
+            verdict = (("ok" if expected == "pass" else "PROMOTE") if not diffs
+                       else ("FAIL" if expected == "pass" else "todo"))
+            exit_code |= verdict == "FAIL" or (args.strict and verdict == "PROMOTE") or e is not None
+            results[c["name"]] = {"verdict": verdict, "diffs": diffs, "notes": notes}
+            print(f"{verdict:<9}{c['name']}")
+            if diffs and (verdict == "FAIL" or args.verbose):
+                print("".join(f"           {d}\n" for d in diffs[:20]), end="")
+            if notes and args.verbose:
+                print("".join(f"           note: {d}\n" for d in notes[:20]), end="")
+    for e in args.exceptions:
+        if results.get(e["case"], {}).get("verdict") in ("ok", "PROMOTE") and e["id"] not in args.used:
+            print(f"UNUSED   exceptions.toml #{e['id'] + 1} ({e['case']}): the answer is already the same; remove it")
+            exit_code = 1
+    if not args.reference:
+        Path(args.results).write_text(json.dumps(results, indent=1, ensure_ascii=False) + "\n")
+    counts = {v: sum(r["verdict"] == v for r in results.values()) for v in ("ok", "FAIL", "PROMOTE", "todo")}
+    print(f"\n{counts['ok']} ok, {counts['FAIL']} FAIL, {counts['PROMOTE']} pass but are marked todo, {counts['todo']} not ported")
+    return exit_code
+
+
+def cmd_table(args, cases):
+    try:
+        results = json.loads(Path(args.results).read_text())
+    except FileNotFoundError:
+        results = {}
+    print(f"| Unit | Cases | Same as Go Arc | Regressed | Not yet ported | Not run |\n|---|---:|---:|---:|---:|---:|")
+    total = [0] * 5
+    for unit in sorted({c["unit"] for c in cases}):
+        vs = [results.get(c["name"], {}).get("verdict") for c in cases if c["unit"] == unit]
+        row = [len(vs), sum(v in ("ok", "PROMOTE") for v in vs), vs.count("FAIL"), vs.count("todo"), vs.count(None)]
+        total = [a + b for a, b in zip(total, row)]
+        print(f"| {unit} | " + " | ".join(map(str, row)) + " |")
+    print("| **All** | " + " | ".join(f"**{n}**" for n in total) + " |")
+    print(f"\nReference: Go Arc `{REFERENCE}`.")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("command", choices=["record", "check", "table", "list"])
+    p.add_argument("filter", nargs="*", help="substrings of unit/case")
+    p.add_argument("--bin", help="the engine under test")
+    p.add_argument("--go", help="Go Arc, the reference")
+    p.add_argument("--live", action="store_true", help="compare with a fresh Go run")
+    p.add_argument("--reference", action="store_true", help="--bin is Go Arc itself: every case must pass")
+    p.add_argument("--strict", action="store_true", help="fail when a todo case passes")
+    p.add_argument("--duckdb", default=os.environ.get("DUCKDB") or shutil.which("duckdb"))
+    p.add_argument("--golden", default=HERE / "golden")
+    p.add_argument("--results", default=HERE / "results.json")
+    p.add_argument("-j", "--jobs", type=int, default=4)
+    p.add_argument("-v", "--verbose", action="store_true", help="also show why todo cases differ")
+    args = p.parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    cases = load_cases(args.filter)
+    if args.command == "list":
+        for c in cases:
+            print(f"{c['status']:<6}{c['name']:<40}{c.get('about', '')}")
+        return 0
+    if args.command == "table":
+        return cmd_table(args, cases)
+    if not cases:
+        sys.exit("no case matches")
+    if (args.command == "record" or args.live) and not args.go:
+        sys.exit("--go is required")
+    if args.command == "check" and not args.bin:
+        sys.exit("--bin is required")
+    for what, path in (("--bin", args.bin), ("--go", args.go), ("--duckdb (or $DUCKDB)", args.duckdb or "")):
+        if path is not None and not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            sys.exit(f"{what}: not an executable file: {path!r}")
+    version = subprocess.run([args.duckdb, "--version"], capture_output=True, text=True, timeout=20).stdout
+    if not version.startswith("v1.5."):
+        sys.exit(f"DuckDB CLI 1.5.x is required, not {version.strip()!r}")
+    for conf in ("/etc/arc/arc.toml",):
+        if os.path.exists(conf):
+            sys.exit(f"{conf} exists and would change every engine's configuration")
+    return (cmd_record(args, cases, args.golden) if args.command == "record" else cmd_check(args, cases))
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)
