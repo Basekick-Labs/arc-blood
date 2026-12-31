@@ -6,9 +6,6 @@ priv const CHUNK_ROWS: u64 = 100_000
 priv const CHUNK_CELLS: u64 = 1_000_000
 /// A chunk ends with the row that reaches this many bytes.
 priv const CHUNK_BYTES: u64 = 33_554_432
-/// How often an import looks whether the server stops.
-priv const STOP_POLL_NS: u64 = 50_000_000
-priv const WHAT: str = "failed to ingest CSV data"
 
 /// What the answer to an import says.
 struct Summary {
@@ -22,7 +19,7 @@ struct Summary {
 }
 
 /// The parameters of the request.
-priv struct CsvOptions {
+struct CsvOptions {
     comma: Vec<u8>
     skip: i64
     time_column: Vec<u8>
@@ -130,7 +127,7 @@ priv fn cell_fault(cell: [u8]) -> str {
 }
 
 fn import_csv(req: server.Request, t: Target, data: [u8], fault: Option<Fault>, options: ImportOptions, key: std.crypto.SipKey, stop: || -> bool) -> Summary
-    needs { Turns, ingest.Buffer, ingest.Schemas, std.tasks.Tasks } fails { Failure } {
+    needs { Turns, ingest.Buffer, ingest.Schemas, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
     let max = options.max_size
     let o = csv_options(req)?
     let file = open_csv(data, fault, o, max)?
@@ -139,7 +136,7 @@ fn import_csv(req: server.Request, t: Target, data: [u8], fault: Option<Fault>, 
         .Err(why) => fail failure(400, why),
     }
     let columns = file.header.len()
-    if columns > ingest.MAX_COLUMNS + 1 { fail failure(400, "$WHAT: ${ingest.Reason.Wide.text()}") }
+    if columns > ingest.MAX_COLUMNS + 1 { fail failure(400, "${Format.Csv.what()}: ${ingest.Reason.Wide.text()}") }
     let most = std.num.max(1, std.num.min(CHUNK_ROWS, CHUNK_CELLS / columns))
     let fits: Vec<Fits> = []
     for _ in 0..columns { fits.push(Fits {}) }
@@ -159,7 +156,7 @@ fn import_csv(req: server.Request, t: Target, data: [u8], fault: Option<Fault>, 
                 fits[c].observe(cell)
                 let why = cell_fault(cell)
                 if !why.is_empty() {
-                    fail failure(400, "$WHAT: column ${gocompat.quote(gocompat.truncate_name(file.header[c]))} has $why at row ${s.rows + i + 1}")
+                    fail failure(400, "${Format.Csv.what()}: column ${gocompat.quote(gocompat.truncate_name(file.header[c]))} has $why at row ${s.rows + i + 1}")
                 }
             }
         }
@@ -183,56 +180,14 @@ fn import_csv(req: server.Request, t: Target, data: [u8], fault: Option<Fault>, 
     s.partitions = hours.len()
     for i in 0..columns { s.columns.push(if i == time_at { std.bytes.of_str("time") } else { file.header[i].clone() }) }
 
-    Turns.take(req)?
-    let job = CsvJob { target: t.clone(), options: o.clone(), max_size: max, window: options.window_bytes, time_at, most }
-    // The import waits for the store in a task of its own. When the server stops, that wait has to end, or
-    // the process ends by force and what others have buffered is lost.
-    let done: std.sync.Channel<()> = std.sync.Channel.new(1)
-    let r = scope {
-        let work = fork {
-            let r = try write_file(job, data, fault, fits)
-            let _ = done.try_send(())
-            r
-        }
-        while done.recv_timeout(STOP_POLL_NS) is .Err {
-            if stop() {
-                std.tasks.scope_token().cancel()
-                break
-            }
-        }
-        work.join_ok()
-    }
-    std.sync.Channel.release(move done)
-    r?
+    write_file(req, .Csv(CsvJob { target: t.clone(), options: o.clone(), max_size: max, window: options.window_bytes, time_at, most, fits: move fits }), data, fault, key, stop)?
     s
 }
 
 /// What the second pass needs.
-priv struct CsvJob { target: Target, options: CsvOptions, max_size: u64, window: u64, time_at: u64, most: u64 }
+struct CsvJob { target: Target, options: CsvOptions, max_size: u64, window: u64, time_at: u64, most: u64, fits: Vec<Fits> }
 
-/// The second pass, with the turn that the caller took. It gives it back.
-priv fn write_file(job: CsvJob, data: [u8], fault: Option<Fault>, fits: [Fits]) needs { Turns, ingest.Buffer, ingest.Schemas, std.tasks.Tasks } fails { Failure } {
-    let i = match move (try open_writes(job.target.database)) {
-        .Ok(i) => i,
-        .Err(f) => {
-            Turns.give()
-            fail f
-        }
-    }
-    let w = Writer.new(job.target.database, WHAT, job.window)
-    let r = try write_csv(i, job, data, fault, fits, mut w)
-    // The next import can write while this one waits for the store.
-    Turns.give()
-    match move r {
-        .Ok(_) => finish(move i)?,
-        .Err(f) => {
-            give_up(move i)
-            fail w.failed(move f)
-        }
-    }
-}
-
-priv fn write_csv(i: ingest.Import, job: CsvJob, data: [u8], fault: Option<Fault>, fits: [Fits], mut w: Writer)
+fn write_csv(i: ingest.Import, job: CsvJob, data: [u8], fault: Option<Fault>, mut w: Writer)
     needs { ingest.Buffer, ingest.Schemas, std.tasks.Tasks } fails { Failure } {
     let file = open_csv(data, fault, job.options, job.max_size)?
     let columns = file.header.len()
@@ -246,7 +201,7 @@ priv fn write_csv(i: ingest.Import, job: CsvJob, data: [u8], fault: Option<Fault
         if n == 0 { break }
         let time = times_of(rows, n, columns, job.time_at, first, job.options)?
         let out: Vec<ingest.Column> = Vec.with_capacity(order.len())
-        for c in order { out.push(column_of(rows, n, columns, c, file.header[c], fits[c].kind())) }
+        for c in order { out.push(column_of(rows, n, columns, c, file.header[c], job.fits[c].kind())) }
         w.add(i, job.target.measurement, ingest.Batch { time: move time, columns: move out })?
         first += n
         w.go_on()?

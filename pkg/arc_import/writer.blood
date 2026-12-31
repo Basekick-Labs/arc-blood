@@ -38,12 +38,19 @@ priv const STOPPING: str = "the server is shutting down"
 
 struct Writer {
     database: str
-    /// What Go Arc puts before the reason when a write fails.
-    what: str
+    format: Format
     window: Window
     rows: u64
     measurements: Vec<str>
+    seen: std.SecureMap<str, bool>
 }
+
+/// The answers to a write that fails differ between the formats.
+@derive(Copy, Eq)
+enum Format { Csv, Lines }
+
+/// What Go Arc puts before the reason.
+fn Format.what(f: Format) -> str { if f == .Csv { "failed to ingest CSV data" } else { "failed to ingest line protocol" } }
 
 /// Begins the writes of an import. End them with [[Writer.finish]] or [[Writer.give_up]].
 fn open_writes(database: str) -> ingest.Import needs { ingest.Buffer } fails { Failure } {
@@ -59,8 +66,8 @@ fn open_writes(database: str) -> ingest.Import needs { ingest.Buffer } fails { F
     } }
 }
 
-fn Writer.new(database: str, what: str, budget: u64) -> Writer {
-    Writer { database: database.clone(), what: what.clone(), window: Window.new(budget), rows: 0, measurements: [] }
+fn Writer.new(database: str, format: Format, budget: u64, key: std.crypto.SipKey) -> Writer {
+    Writer { database: database.clone(), format, window: Window.new(budget, key), rows: 0, measurements: [], seen: std.SecureMap.with_key(key) }
 }
 
 /// Takes the rows. They are written once the window is full, or by [[Writer.drain]].
@@ -101,11 +108,14 @@ fn Writer.drain(mut w: Writer, i: ingest.Import) needs { ingest.Buffer, ingest.S
     let groups = w.window.take()
     for g in move groups {
         let Group { measurement, batches } = move g
-        let hours = match move Hours.of(move batches) { .Ok(h) => h, .Err(why) => fail w.refused(measurement, 500, why) }
+        let hours = match move Hours.of(move batches) { .Ok(h) => h, .Err(why) => fail w.refused(measurement, why) }
         while hours.has_more() {
             let rows = w.write(i, measurement, hours)?
             hours.step(rows)
-            if !w.measurements.contains(measurement) { w.measurements.push(measurement.clone()) }
+            if !w.seen.contains_str(measurement) {
+                w.seen.insert(measurement.clone(), true)
+                w.measurements.push(measurement.clone())
+            }
             w.rows += rows
             ingest.Buffer.pace(i, PACE_NS) catch { e => {
                 w.go_on()?
@@ -116,8 +126,27 @@ fn Writer.drain(mut w: Writer, i: ingest.Import) needs { ingest.Buffer, ingest.S
     }
 }
 
-priv fn Writer.refused(w: Writer, measurement: str, status: u16, why: str) -> Failure {
-    if w.rows > 0 { w.partial(why, measurement) } else { failure(status, "${w.what}: $why") }
+/// The failure of rows that can't be written. `measurement` is empty when it was no write.
+fn Writer.refused(w: Writer, measurement: str, why: str) -> Failure {
+    if w.rows > 0 { w.partial(why, measurement) } else { failure(500, "${w.format.what()}: $why") }
+}
+
+/// The columns of the lines differ so much that a batch would be mostly empty.
+fn Writer.too_sparse(w: Writer) -> Failure { if w.rows > 0 { w.partial(ingest.TOO_SPARSE, "") } else { failure(413, ingest.TOO_SPARSE) } }
+
+priv fn Writer.not_written(w: Writer, measurement: str, e: ingest.WriteError) -> Failure {
+    let why = e.text()
+    if w.rows > 0 { return w.partial(why, measurement) }
+    let status: u16 = if e is .Content { .. } { 400 } else { 503 }
+    let f = failure(status, if w.format == .Csv { "${w.format.what()}: $why" } else {
+        match e {
+            .Content { .. } => why.clone(),
+            .NotLogged { .. } => "Write rejected (retry): $why",
+            _ => "import rejected (retry): $why",
+        }
+    })
+    f.retry_after = e.retry_after()
+    f
 }
 
 /// Writes the next hour and returns how many rows it has. The batch is made again for another try, which
@@ -135,8 +164,6 @@ priv fn Writer.write(w: Writer, i: ingest.Import, measurement: str, hours: Hours
             continue
         }
         w.go_on()?
-        let f = w.refused(measurement, if e is .Content { .. } { 400 } else { 503 }, e.text())
-        if f.partial is .None { f.retry_after = e.retry_after() }
-        fail f
+        fail w.not_written(measurement, e)
     }
 }

@@ -1,0 +1,111 @@
+/// Reads a file in pieces of whole lines, and decompresses a gzip file on the way.
+namespace arc_import
+
+/// A piece has about this many bytes.
+priv const PIECE_BYTES: u64 = 4_194_304
+/// A line must be shorter.
+priv const MOST_LINE_BYTES: u64 = 67_108_864
+/// How much of a gzip file is taken at once, and how much of its content.
+priv const GZIP_IN: u64 = 65_536
+priv const GZIP_OUT: u64 = 1_048_576
+
+/// Go through the pieces with [[Pieces.next]], and read each with [[Pieces.text]] before the next.
+struct Pieces {
+    /// How far the file is read.
+    at: u64
+    gzip: bool
+    decoder: std.compress.gzip.Decoder
+    /// The content of a gzip file that is not given out yet, behind the first `used` bytes.
+    out: Vec<u8>
+    used: u64
+    ended: bool
+    /// What is wrong behind the last byte.
+    fault: Option<Failure>
+}
+
+fn Pieces.open(data: [u8], fault: Option<Fault>, max: u64) -> Pieces fails { Failure } {
+    let gzip = gocompat.is_gzip(data)
+    if gzip { gocompat.check_gzip_header(data) catch { e => fail failure(400, "failed to decompress gzip file: ${e.message}") } }
+    Pieces {
+        at: 0, gzip, out: [], used: 0, ended: false,
+        decoder: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: max }),
+        fault: match fault {
+            .Some(.TooLarge) => .Some(too_large(max)),
+            .Some(.Cut) => .Some(unreadable("unexpected EOF")),
+            .None => .None,
+        },
+    }
+}
+
+priv fn unreadable(why: str) -> Failure { failure(400, "failed to read the uploaded file: $why") }
+
+fn Pieces.text(p: Pieces, data: [u8], r: ingest.Range) -> [u8] { if p.gzip { p.out.view_of()[r.from..r.to] } else { data[r.from..r.to] } }
+
+/// The next piece. It ends with a line, except the last one, whose line may not be ended.
+fn Pieces.next(mut p: Pieces, data: [u8], max: u64) -> Option<ingest.Range> fails { Failure } {
+    let want = PIECE_BYTES
+    loop {
+        if p.gzip { p.fill(data, want, max) }
+        let from = if p.gzip { p.used } else { p.at }
+        let all = if p.gzip { p.out.len() } else { data.len() }
+        let have = std.num.min(all - from, want)
+        let whole = ingest.Range { from, to: from + have }
+        if have < want {
+            if p.fault is .Some(f) { fail f.clone() }
+            if have == 0 { return .None }
+            p.skip(whole.to)
+            return .Some(whole)
+        }
+        if std.bytes.rfind_byte(p.text(data, whole), '\n') is .Some(i) {
+            p.skip(from + i + 1)
+            return .Some(ingest.Range { from, to: from + i + 1 })
+        }
+        if want >= MOST_LINE_BYTES { fail failure(400, "a line is longer than $MOST_LINE_BYTES bytes") }
+        want = want * 2
+    }
+}
+
+priv fn Pieces.skip(mut p: Pieces, to: u64) { if p.gzip { p.used = to } else { p.at = to } }
+
+/// Decompresses until `want` bytes wait or the file ends.
+priv fn Pieces.fill(mut p: Pieces, data: [u8], want: u64, max: u64) {
+    if p.out.len() - p.used >= want { return }
+    if p.used > 0 {
+        let rest = p.out.view_of()[p.used..].to_vec()
+        p.out = move rest
+        p.used = 0
+    }
+    while p.out.len() < want && !p.ended {
+        match try p.step(data) {
+            .Ok(_) => (),
+            .Err(e) => {
+                p.ended = true
+                p.fault = .Some(match e {
+                    .OutputTooLarge => too_large(max),
+                    .Truncated => unreadable("unexpected EOF"),
+                    .BadMagic => unreadable("gzip: invalid header"),
+                    .ChecksumMismatch => unreadable("gzip: invalid checksum"),
+                    .Corrupt => unreadable("flate: corrupt input"),
+                })
+            }
+        }
+    }
+}
+
+priv fn Pieces.step(mut p: Pieces, data: [u8]) fails { std.compress.gzip.Error } {
+    // What the decoder still holds comes before more input, so a small file can't fill the memory.
+    let nothing: [u8] = b""
+    let (_, held) = p.decoder.push_bounded(nothing, GZIP_OUT, mut p.out)?
+    if held > 0 { return }
+    if p.at < data.len() {
+        let to = std.num.min(data.len(), p.at + GZIP_IN)
+        let _ = p.decoder.push_bounded(data[p.at..to], GZIP_OUT, mut p.out)?
+        p.at = to
+        return
+    }
+    // The upload itself was cut: that is the fault, not what the decoder misses.
+    if p.fault is .Some { p.ended = true } else {
+        let _ = p.decoder.finish_bounded(GZIP_OUT, mut p.out)?
+        p.ended = p.decoder.is_finished()
+    }
+}
