@@ -240,7 +240,8 @@ database, the name of every one of `Decoded.measurements` and then the permissio
 columns. This keeps Go's order of answers: a bad name or a missing permission wins over a value that does not fit.
 
 - `read_direct` goes first. It reads a body whose items are all columnar straight into typed columns, and leaves any other body, and every bad one, to the steps above. It has no answers of its own, so it can only be faster, not different.
-- It takes all that Go's typed columnar decoder takes, and also columns of over 1,048,576 values, binary columns and items without times. `Direct.typed` says which of the two it was, for `typed_decode_hits` and `typed_decode_misses`.
+- It takes what Go's typed columnar decoder takes, and also columns of over 1,048,576 values, binary columns and items without times. `Direct.typed` says which of the two it was, for `typed_decode_hits` and `typed_decode_misses`.
+  One exception: a body with a value over 32 MiB (also after repair of its UTF-8), or with more than 256 `tag_keys`, goes to the steps above and counts as a miss, where Go may count a hit.
 - Which of Go's two row readers takes a body is decided in `plain.blood`.
 - `Parts.late` are rows lost while rows become columns. Go sorts them together with refused batches, after the drops of `Decoded`.
 - Where Go's answer depends on map order, the port uses byte order: the column in a length or type error, the column of a clash, and the order in which measurements are written.
@@ -255,7 +256,7 @@ would take more than 512 MB (413), or when all writes being read would take more
 `X-Arc-Ingest-Refused: write_bytes_in_flight`). Go has no such limit: its `ingest.max_write_bytes_in_flight` counts body bytes and is off
 by default. The estimates (`memory.blood`):
 
-- `read_direct`: for each value 18, for a text or nil 24 more, for each byte of a text 2 (3 in texts of 1 KB and more), for each column 560. A table of
+- `read_direct`: for each value 18, for a text or nil 36 more, for each byte of a text 2 (3 in texts of 1 KB and more), for each column 560. Then, for the checks of names, 8 for each byte of a name. A table of
   numbers takes about 16 bytes for each value, so its memory follows its size.
 - Decoded values: for each byte of the body 2, for each value 72, for each map or array 512, for each nil 24 more, for a text 48 and 3 for each of its bytes more.
 - Both: 12 more for each byte of a text that is not UTF-8, because repair makes it longer.
@@ -263,10 +264,11 @@ by default. The estimates (`memory.blood`):
   for the columns they make 25 for each cell (60 for text), 900 for each column and 1024 for each measurement.
 - A compressed body is decompressed into rooms that grow up to an eighth of the limit (64 MB), each counted three times. A larger one gets the 413.
 
-They were compared with the peak that the process really reached, less the body as received (which is not counted) and 3 MB for the process, for about 100
+They were compared with the peak that the process really reached, less the body as received (which is not counted) and 3 MB for the process, for about 130
 bodies, among them ones built to beat them: they were above that peak for each. A columnar body of 99 MB passes, with numbers or with short texts. The limit refuses, for
 example, a columnar body with more than about 29 million numbers, about 200,000 rows in one request, one row with more than about 400,000 fields, or a compressed
-body of more than 64 MB decompressed. Conformance cases stay far below it.
+body of more than 64 MB decompressed. One value of another type in a large columnar body sends all of it through decoded values, so with more than about
+7 million values the answer is the 413 and not the 400 that names the column. Conformance cases stay far below it.
 
 **Long names.** Answers quote at most the first 1,024 bytes of a measurement name, followed by `...`. Go quotes all of it, so that its answer can be five times the request.
 
