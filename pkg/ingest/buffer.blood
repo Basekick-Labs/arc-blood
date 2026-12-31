@@ -73,7 +73,7 @@ pub struct LostRows {
     pub error: str
 }
 
-/// What the buffer asks of storage: two calls, so tests can make them slow or let them fail.
+/// What the buffer asks of storage: few calls, so tests can make them slow or let them fail.
 pub shareable service FlushStore {
     /// Writes one whole file.
     fn put(key: str, body: [u8]) fails { storage.Error };
@@ -81,6 +81,10 @@ pub shareable service FlushStore {
     fn admit(database: str, measurement: str) fails { storage.Error };
     /// A small file, or `None` when there is none.
     fn read(key: str) -> Option<Vec<u8>> fails { storage.Error };
+    /// The bytes of a file; `None` when there is none.
+    fn size(key: str) -> Option<u64> fails { storage.Error };
+    /// Makes a file durable that was perhaps not finished. See `storage.Storage.sync`.
+    fn sync(key: str) fails { storage.Error };
     /// True when the measurement certainly has no file but `keys`.
     fn has_only(database: str, measurement: str, keys: [str]) -> bool;
 }
@@ -89,6 +93,8 @@ pub layer FlushStore.Hot: FlushStore needs { storage.Storage } {
     fn put(key: str, body: [u8]) fails { storage.Error } { storage.Storage.write(.Hot, key, body)? }
     fn admit(database: str, measurement: str) fails { storage.Error } { storage.Storage.admit_names(.Hot, database, measurement)? }
     fn read(key: str) -> Option<Vec<u8>> fails { storage.Error } { read_object(key)? }
+    fn size(key: str) -> Option<u64> fails { storage.Error } { storage.Storage.size(.Hot, key)? }
+    fn sync(key: str) fails { storage.Error } { storage.Storage.sync(.Hot, key)? }
     fn has_only(database: str, measurement: str, keys: [str]) -> bool { has_only_objects(database, measurement, keys) }
 }
 
@@ -676,12 +682,7 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
 
     fn close(budget_ns: u64) -> bool {
         let end = std.u64.saturating_add(std.sync.wait_clock_ns(), budget_ns)
-        announce(state.with_mutex { mut s =>
-            if s.phase == .Open { s.phase = .Closing }
-            s.closers += 1
-            for k in s.buffers.keys() { s.detach_to_queue(k) }
-            s.next_change()
-        })
+        begin_close(state)
         wake.close()
         scope {
             let helpers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
@@ -691,7 +692,7 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
                 let .Some(flag) = move flag else { break }
                 if !wait_flag(move flag, end) { break }
             }
-            let left = state.with_mutex { mut s => s.end_close() }
+            let left = give_up(state)
             if state.with_mutex({ mut s => s.phase == .Abandoned }) {
                 announce(state.with_mutex { mut s => s.next_change() })
                 // Ends a helper's write to the network now; one to a disk ends by itself.
@@ -977,6 +978,19 @@ priv fn State.close_step(mut s: State, l: Limits) -> (u64, Option<std.sync.Share
     (n, .Some(s.changed.share()))
 }
 
+/// Refuses new rows and queues all that is buffered.
+priv fn begin_close(state: std.sync.Shared<std.sync.Mutex<State>>) {
+    announce(state.with_mutex { mut s =>
+        if s.phase == .Open { s.phase = .Closing }
+        s.closers += 1
+        for k in s.buffers.keys() { s.detach_to_queue(k) }
+        s.next_change()
+    })
+}
+
+/// The tasks that nobody will store. The log still has to hear about them.
+priv fn give_up(state: std.sync.Shared<std.sync.Mutex<State>>) -> Vec<Task> { state.with_mutex { mut s => s.end_close() } }
+
 /// The end of one `close`. When something is left and no other `close` still waits for it, what no
 /// worker has started is given up, and the running flushes stop after their file.
 priv fn State.end_close(mut s: State) -> Vec<Task> {
@@ -1012,7 +1026,9 @@ priv fn wait_for(state: std.sync.Shared<std.sync.Mutex<State>>, end: u64, id: u6
 
 /// Stores the matching rows. Why some are not stored, or "".
 priv fn flush_until(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, wake: std.sync.Channel<()>, which: FlushScope, end: u64) -> str {
-    let (id, tasks): (u64, u64) = state.with_mutex { mut s => s.start_waiter(which) }
+    // What `close` gave up is no longer pending, but it is not stored either.
+    let started: Option<(u64, u64)> = state.with_mutex { mut s => if s.phase == .Abandoned { .None } else { .Some(s.start_waiter(which)) } }
+    let .Some((id, tasks)) = started else { return STOPPED.clone() }
     for _ in 0..std.num.min(tasks, l.workers) { let _ = wake.try_send(()) }
     wait_for(state, end, id)
     let w = state.with_mutex { mut s => s.waiters.remove(id) }
