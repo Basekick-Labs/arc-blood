@@ -1,0 +1,251 @@
+/// A job in a child process: `arc compact --job-stdin`. Its memory goes back to the system when it
+/// ends, and running out of memory ends only the child.
+namespace compaction
+
+/// A job and what the child needs to run it on local storage.
+pub struct ChildJob {
+    pub spec: JobSpec,
+    /// The directory of the storage.
+    pub root: str,
+    /// DuckDB's `memory_limit`, such as "1GB". Empty keeps its default.
+    pub memory_limit: str = "",
+    /// Zero keeps DuckDB's default.
+    pub threads: u64 = 0,
+}
+
+/// `ChildJob` on standard input, with the names of Go Arc.
+@derive(std.Json)
+priv struct WireJob {
+    database: str, measurement: str, partition_path: str, files: Vec<str>, tier: str, temp_directory: str,
+    batch_number: u64 = 1, sort_keys: Vec<str> = [], memory_limit: str = "", threads: u64 = 0,
+    storage_type: str, storage_config: str, job_id: str = "", partition_time: str, check_input_window: bool = false,
+    /// The parent keeps standard input open as long as it lives.
+    stop_at_eof: bool = false,
+}
+
+@derive(std.Json)
+priv struct WireRoot { base_path: str }
+
+@derive(std.Json)
+priv struct WireMisfiled { path: str, min_time: str, max_time: str, outside_day: bool }
+
+/// What the child prints. The names are Go Arc's; from `outcome` on they are the port's own.
+@derive(std.Json)
+priv struct WireResult {
+    success: bool, error: str = "", files_compacted: u64 = 0, bytes_before: u64 = 0, bytes_after: u64 = 0,
+    output_file: str = "", compacted_inputs: Vec<str> = [], misfiled_inputs: Vec<WireMisfiled> = [], sources_deleted: bool = false,
+    outcome: str, held: str = "", open: bool = false, repeated_rows: u64 = 0, notes: Vec<str> = [],
+}
+
+/// Why a child could not begin, for standard error.
+pub struct CannotRun { pub text: str }
+
+priv fn job_text(j: ChildJob) -> str {
+    let s = j.spec
+    gocompat.encode(WireJob {
+        database: s.database.clone(), measurement: s.measurement.clone(), partition_path: s.partition.clone(),
+        files: s.files.clone(), tier: tier_name(s.tier), temp_directory: s.temp_dir.clone(), batch_number: s.batch,
+        sort_keys: s.sort_keys.clone(), memory_limit: j.memory_limit.clone(), threads: j.threads, storage_type: "local",
+        storage_config: gocompat.encode(WireRoot { base_path: j.root.clone() }), job_id: s.id.clone(),
+        partition_time: gocompat.rfc3339_nano(s.partition_time.ns), check_input_window: s.check_window, stop_at_eof: true,
+    })
+}
+
+/// The job in `body`, and whether the parent keeps standard input open.
+priv fn read_job(body: [u8]) -> (ChildJob, bool) needs { storage.NameTime, std.sys.Clock } fails { CannotRun } {
+    let w = std.json.decode_bytes<WireJob>(body) catch { e => fail CannotRun { text: "invalid job config: ${e.format()}" } }
+    if w.storage_type != "local" {
+        fail CannotRun { text: "failed to create storage backend: unsupported storage type: ${w.storage_type}" }
+    }
+    let root = std.json.decode<WireRoot>(w.storage_config) catch { e =>
+        fail CannotRun { text: "failed to create storage backend: failed to parse local storage config: ${e.format()}" }
+    }
+    let at = std.time.parse_rfc3339(w.partition_time) catch { _ =>
+        fail CannotRun { text: "invalid job config: partition_time ${w.partition_time}" }
+    }
+    let tier: Tier = match w.tier {
+        "hourly" => .Hourly,
+        "daily" => .Daily,
+        other => fail CannotRun { text: "invalid job config: tier $other" },
+    }
+    let id = if w.job_id.is_empty() { job_id(w.database, w.partition_path, next_stamp(), w.batch_number) } else { w.job_id.clone() }
+    let spec = JobSpec {
+        id, database: w.database.clone(), measurement: w.measurement.clone(), partition: w.partition_path.clone(),
+        partition_time: at, tier, files: w.files.clone(), batch: w.batch_number, temp_dir: w.temp_directory.clone(),
+        sort_keys: w.sort_keys.clone(), check_window: w.check_input_window,
+    }
+    (ChildJob { spec, root: root.base_path.clone(), memory_limit: w.memory_limit.clone(), threads: w.threads }, w.stop_at_eof)
+}
+
+/// Runs `arc compact` with the arguments that follow the word. Returns the exit code: 0 also for a
+/// job that failed, since the result says so; 1 when no job was run.
+pub fn child_main(args: [str]) -> u8 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Signals, duckdb.Native,
+} {
+    let known = false
+    for a in args { if a == "--job-stdin" { known = true } }
+    if !known {
+        std.sys.Stdio.eprintln("error: --job-stdin flag required")
+        return 1
+    }
+    provide { storage.NameTime.Live } {
+        let report = child_job() catch { CannotRun { text } => {
+            std.sys.Stdio.eprintln("error: $text")
+            return 1
+        } }
+        // The job is over. Nobody may be there to read this.
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("${report_text(report)}\n")) ?? false
+    }
+    0
+}
+
+priv fn child_job() -> JobReport needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Signals, duckdb.Native, storage.NameTime,
+} fails { CannotRun } {
+    let (job, watched) = read_job(read_request()?)?
+    // First this lock, then a look at the parent. In the other order the parent could end in between,
+    // and a new server would see no child.
+    //
+    // A job by hand has no server that holds the files for it. So it runs only while no server has a
+    // hold and no other job runs, and it keeps both away until it is over.
+    let children = child_lock(job.root)
+    let mine = lock_file(children, if watched { .Shared } else { .Exclusive })?
+    defer std.sys.Fs.Lock.release(move mine)
+    let alone: Option<std.sys.Fs.Lock> = if watched { .None } else { .Some(lock_file(hold_lock(children), .Exclusive)?) }
+    defer match move alone { .Some(file) => std.sys.Fs.Lock.release(move file), .None => {} }
+    // Before DuckDB starts its threads: on Linux they inherit the blocked signals.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail CannotRun { text: "failed to watch signals: ${e.kind.message()}" } }
+    defer signals.close() ?? ()
+    let told: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move told)
+    let spill = "${job.spec.temp_dir}/${job.spec.id}/duckdb-spill"
+    let ignored: Vec<str> = []
+    let db = open_job_db(job, spill, mut ignored)?
+    defer duckdb.close(db)
+    try {
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: job.root.clone() }]) } {
+            let report = run_job(job.spec, db, || -> bool {
+                // A signal is seen once, so it is kept.
+                if (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) { told.with_mutex { mut t => t = true } }
+                told.with_mutex({ mut t => t }) || watched && parent_gone()
+            })
+            for n in ignored { report.notes.push(n.clone()) }
+            report
+        }
+    } catch {
+        storage.Error { text, .. } => fail CannotRun { text: "failed to create storage backend: $text" },
+        std.sys.IoError { kind, path } => fail CannotRun { text: "failed to create storage backend: $path: ${kind.message()}" },
+    }
+}
+
+priv fn lock_file(path: str, kind: std.sys.Fs.Lock.Kind) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { CannotRun } {
+    let lock = std.sys.Fs.try_lock_path(path, kind) catch {
+        std.sys.IoError { kind, path } => fail CannotRun { text: "failed to lock $path: ${kind.message()}" },
+    }
+    match move lock {
+        .Some(file) => file,
+        .None => fail CannotRun { text: "the storage is in use by a server or another compaction job" },
+    }
+}
+
+/// The request is the first line, or everything when there is no line end.
+priv fn read_request() -> Vec<u8> needs { std.sys.Stdio } fails { CannotRun } {
+    let body = std.bytes.Bytes.new()
+    loop {
+        let from = body.len()
+        let n = std.sys.Stdio.read_in(mut body) catch { e => fail CannotRun { text: "failed to read job config: ${e.kind.message()}" } }
+        if n == 0 { break }
+        for b in body.view_of()[from..body.len()] { if b == '\n' { return body.view_of().to_vec() } }
+    }
+    body.view_of().to_vec()
+}
+
+/// Whether the other end of standard input is closed, which happens when the parent ends in any way.
+/// The parent sends nothing after the request.
+priv fn parent_gone() -> bool needs { std.sys.Stdio, std.sys.Poll } {
+    let ready = try {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.wait(mut poller, mut events, .Some(0))? > 0
+    } catch { std.sys.IoError { .. } => return true }
+    if !ready { return false }
+    let rest = std.bytes.Bytes.new()
+    (std.sys.Stdio.read_in(mut rest) ?? 0) == 0
+}
+
+priv fn open_job_db(job: ChildJob, spill: str, mut ignored: Vec<str>) -> duckdb.Db
+    needs { duckdb.Native, std.sys.Poll } fails { CannotRun }
+{
+    let db = duckdb.open_with(duckdb.Options { settings: [("TimeZone", "UTC"), ("enable_geoparquet_conversion", "false")] }) catch {
+        duckdb.Error { message, .. } => fail CannotRun { text: "failed to open duckdb: $message" },
+    }
+    // As in Go Arc, a wrong value here is no reason to stop: DuckDB keeps its default.
+    let wanted: Vec<(str, str)> = []
+    if !job.memory_limit.is_empty() { wanted.push(("memory_limit", job.memory_limit.clone())) }
+    if job.threads > 0 { wanted.push(("threads", "${job.threads}")) }
+    wanted.push(("temp_directory", spill.clone()))
+    let conn = duckdb.acquire(db, .None) catch {
+        duckdb.Error { message, .. } => fail CannotRun { text: "failed to open duckdb: $message" },
+    }
+    for (name, value) in wanted {
+        if (try duckdb.set_global(conn, name, value)) is .Err(e) { ignored.push("ignored $name = $value: ${e.message}") }
+    }
+    duckdb.release(move conn)
+    db
+}
+
+priv fn report_text(r: JobReport) -> str {
+    let w = WireResult {
+        success: !(r.outcome is .Failed { .. } || r.outcome is .Held { .. } || r.outcome is .Stopped), outcome: "",
+        bytes_before: r.bytes_before, bytes_after: r.bytes_after, output_file: r.output.clone(),
+        files_compacted: r.inputs.len(), compacted_inputs: r.inputs.clone(), sources_deleted: r.inputs_deleted,
+        repeated_rows: r.repeated_rows, notes: r.notes.clone(),
+    }
+    match r.outcome {
+        .Merged => w.outcome = "merged",
+        .NoFiles => w.outcome = "no_files",
+        .NoTimeColumn => w.outcome = "no_time_column",
+        .Stopped => { w.outcome = "stopped"; w.error = "compaction cancelled" },
+        .Held { file } => { w.outcome = "held"; w.held = file.clone(); w.error = "$file belongs to an unfinished job" },
+        .Failed { message, open } => { w.outcome = "failed"; w.error = message.clone(); w.open = open },
+        .Misfiled(files) => {
+            w.outcome = "misfiled"
+            for m in files {
+                w.misfiled_inputs.push(WireMisfiled {
+                    path: m.file.clone(), min_time: gocompat.rfc3339_nano(m.first.ns), max_time: gocompat.rfc3339_nano(m.last.ns),
+                    outside_day: m.outside_day,
+                })
+            }
+        },
+    }
+    gocompat.encode(w)
+}
+
+/// `.None` for anything but a complete result.
+priv fn read_report(text: str) -> Option<JobReport> {
+    let w = std.json.decode<WireResult>(text) catch { std.json.Bad { .. } => return .None }
+    let outcome: JobOutcome = match w.outcome {
+        "merged" => .Merged,
+        "no_files" => .NoFiles,
+        "no_time_column" => .NoTimeColumn,
+        "stopped" => .Stopped,
+        "held" => .Held { file: w.held.clone() },
+        "failed" => .Failed { message: w.error.clone(), open: w.open },
+        "misfiled" => {
+            let files: Vec<Misfiled> = []
+            for m in w.misfiled_inputs {
+                let first = std.time.parse_rfc3339(m.min_time) catch { std.Malformed { .. } => return .None }
+                let last = std.time.parse_rfc3339(m.max_time) catch { std.Malformed { .. } => return .None }
+                files.push(Misfiled { file: m.path.clone(), first, last, outside_day: m.outside_day })
+            }
+            .Misfiled(files)
+        },
+        _ => return .None,
+    }
+    .Some(JobReport {
+        outcome, output: w.output_file.clone(), inputs: w.compacted_inputs.clone(), bytes_before: w.bytes_before,
+        bytes_after: w.bytes_after, repeated_rows: w.repeated_rows, inputs_deleted: w.sources_deleted, notes: w.notes.clone(),
+    })
+}

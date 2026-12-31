@@ -1,0 +1,122 @@
+namespace compaction
+
+test "which failures a smaller job may survive" {
+    let cases: Vec<(str, str, bool, str)> = [
+        ("subprocess failed: signal: killed (stderr: )", "", true, "killed"),
+        ("subprocess failed: signal: segmentation fault (stderr: )", "", true, "segfault"),
+        ("subprocess failed: signal: aborted (stderr: )", "", true, "aborted"),
+        // DuckDB aborts when it finds no memory while it handles an error.
+        ("subprocess failed: signal: aborted (stderr: x)", "std::bad_alloc", true, "memory_error"),
+        ("Out of Memory Error: failed to pin block", "", true, "memory_error"),
+        ("failed", "Cannot allocate memory", true, "memory_error"),
+        ("Binder Error: column", "", false, "sql_error"),
+        ("Parser Error: x", "", false, "sql_error"),
+        ("IO Error: No files found that match the pattern", "", false, "permanent_error"),
+        ("open: permission denied", "", false, "permanent_error"),
+        ("subprocess failed: exit status 1 (stderr: )", "", true, "unknown"),
+        // Text that the child logged before it crashed decides too, but after the signal.
+        ("subprocess failed: exit status 2 (stderr: )", "file not found", false, "permanent_error"),
+        ("subprocess failed: signal: killed (stderr: )", "file not found", true, "killed"),
+        // Memory comes before the rest.
+        ("Binder Error", "out of memory", true, "memory_error"),
+    ]
+    for (message, stderr, again, reason) in cases {
+        let (got, why) = classify(message, stderr)
+        assert got == again && why == reason
+    }
+}
+
+priv fn failed(split: bool, open: bool) -> ChildReport {
+    ChildReport { report: JobReport { outcome: .Failed { message: "m", open } }, split }
+}
+
+priv fn numbered(n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..n { out.push("$i") }
+    out
+}
+
+/// The files of each attempt of `n` files, when attempts with more than `most` files fail.
+priv fn attempts(n: u64, most: u64) -> str {
+    let log: Vec<str> = []
+    let _ = run_split(numbered(n), |part, depth| -> ChildReport {
+        log.push("$depth:${std.text.join(part, ",")}")
+        if part.len() > most { failed(true, false) } else { ChildReport { report: JobReport { outcome: .Merged } } }
+    })
+    std.text.join(log, " ")
+}
+
+test "a failed job is split into halves, in order" {
+    assert attempts(5, 9) == "0:0,1,2,3,4"
+    assert attempts(5, 3) == "0:0,1,2,3,4 1:0,1 1:2,3,4"
+    assert attempts(8, 2) == "0:0,1,2,3,4,5,6,7 1:0,1,2,3 2:0,1 2:2,3 1:4,5,6,7 2:4,5 2:6,7"
+    // Fewer than four files are not split. The rest is not tried then.
+    assert attempts(3, 1) == "0:0,1,2"
+    assert attempts(6, 1) == "0:0,1,2,3,4,5 1:0,1,2"
+    // Not more than four times.
+    let deepest: u64 = 0
+    let reports = run_split(numbered(200), |_part, depth| -> ChildReport { deepest = depth; failed(true, false) })
+    assert deepest == 4 && reports.len() == 5
+}
+
+test "nothing follows a job that may still own its files" {
+    let ends: Vec<ChildReport> = [
+        failed(false, true), failed(false, false), ChildReport { report: JobReport { outcome: .Stopped } },
+        ChildReport { report: JobReport { outcome: .Held { file: "f" } } },
+    ]
+    for last in ends {
+        let calls: u64 = 0
+        let reports = run_split(numbered(8), |_part, depth| -> ChildReport {
+            calls += 1
+            if depth == 0 { failed(true, false) } else { last.clone() }
+        })
+        assert calls == 2 && reports.len() == 2
+    }
+}
+
+test "a program that is not there, or is another one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = "${std.sys.Fs.resolve(dir.path())?}/data"
+        provide { storage.Storage.Local(store_at(root)) } {
+            let cases: Vec<(str, str)> = [("/nowhere/arc", "subprocess failed: "), ("/usr/bin/true", "failed to parse subprocess result"), ("/usr/bin/false", "subprocess failed: exit status 1 (stderr: )")]
+            for (program, want) in cases {
+                let r = run_in_child(program, ChildJob { spec: spec_of(dir.path(), []), root: root.clone() }, std.time.seconds(20), || -> bool { false })
+                let .Failed { message, open } = r.report.outcome else { fail std.NotFound {} }
+                assert message.starts_with(want) && !open
+            }
+        }
+    }
+}
+
+fn broken_child(tmp: str, root: str, files: [str]) -> JobOutcome
+    needs { storage.Storage, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let job = ChildJob { spec: spec_of(tmp, files), root: root.clone() }
+    run_in_child("/usr/bin/false", job, std.time.seconds(20), || -> bool { false }).report.outcome
+}
+
+test "what a child without a result has left behind" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = "${std.sys.Fs.resolve(dir.path())?}/data"
+        provide { storage.Storage.Local(store_at(root)) } {
+            let files = [input_key(0), input_key(1)]
+            // No manifest and no file: it had finished.
+            assert broken_child(dir.path(), root, files) == .Merged
+            storage.Storage.write(.Hot, input_key(1), [1])?
+            let message = "subprocess failed: exit status 1 (stderr: )"
+            assert broken_child(dir.path(), root, files) == .Failed { message: message.clone(), open: false }
+            // The manifest of another job that has one of the files.
+            let m = Manifest {
+                output_path: "db/cpu/2026/03/01/o.parquet", output_size: 1, input_files: [input_key(1)], database: "db", measurement: "cpu",
+                partition_path: "db/cpu/2026/03/01", partition_time: std.time.Timestamp { ns: 0 }, tier: "daily",
+                created_at: std.time.Timestamp { ns: 0 }, job_id: "another",
+            }
+            let _ = write_manifest(m)?
+            assert broken_child(dir.path(), root, files) == .Failed { message, open: true }
+        }
+    }
+}

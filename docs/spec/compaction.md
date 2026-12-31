@@ -168,6 +168,23 @@ Optional: `error`, `misfiled_inputs`, `manifest_path`. The parent adds `metrics`
 - SIGTERM/SIGINT cancels the job. The parent cancels with SIGKILL.
 - Parent error text matters, because it is shown and classified: `subprocess failed: signal: killed (stderr: ...)`, `subprocess failed: exit status 1 (stderr: ...)`.
 
+### 5.1 The child in the port
+
+`run_in_child` starts this binary, and `child_main` is what runs in it. Local storage only so far.
+
+- The request has the names above and one more, `stop_at_eof`: the parent keeps standard input open until the child has ended. Unknown names are ignored. Without `stop_at_eof` the end of the input means nothing, so a request can come from a file.
+- The result has the names above except `metrics` and `manifest_path`, with every field always present, and `outcome`, `held`, `open`, `repeated_rows` and `notes`. The child logs nothing: what is worth a line is in `notes`. Errors of the setup go to standard error with exit code 1. The text after `invalid job config:` is the port's own.
+- **By hand** (without `stop_at_eof`) a job runs only while no server has a hold and no other job runs, or it ends with `the storage is in use by a server or another compaction job` and exit code 1. It keeps them away in turn: a server gets `Busy` until it is over. For this every hold keeps `{storage}/.compaction-jobs-held.lock` locked (shared), and the job takes it exclusively.
+- **The child keeps `{storage}/.compaction-jobs.lock` locked (shared) while it runs.** The kernel frees the lock when it ends in any way. It is next to the data because the temporary directory can be another one after a restart.
+- **A stop** is SIGTERM, SIGINT, or, with `stop_at_eof`, the end of the input, which means that the parent is gone. It is heeded during the merge and before the manifest is written, and the outcome is `stopped`. After that the job goes on to its end.
+- **The parent kills the child** (SIGKILL) at the time limit or when it is told to stop. The limit also counts while the child does not read its request. That is not a failure to retry: the outcome is `Stopped`, or `Failed` with `open` when a manifest is there.
+- **After any end without a result the parent looks at storage.** If there is a manifest of this job or for one of its files, or storage cannot say, the job is `open`: its output may be there. An open job is never split or tried again before recovery. Without a manifest and without any of the files, the job had finished: the outcome is `Merged`, with the output and the sizes unknown. The parent then removes the job's temporary directory.
+- `run_split` splits as section 8 says, under one hold for all parts. It ends at the first job that failed for good, was stopped, was held or is open.
+
+**When the server dies and its child does not.** The hold in `FileLocks` died with the server. So a new server gives no hold, to anyone, until the lock file was free once. Recovery, jobs, DELETE and retention wait for the old child this way, and get `Busy` when it takes longer than they can wait. A child that hangs for ever blocks them for ever, and has to be killed by hand (`arc compact --job-stdin` in the list of processes); the reason in `Busy` names it. Two servers on one storage are not supported. Neither is a network file system without `flock`.
+
+Kills are tested on a real child in `pkg/compaction_crash`: at each call that writes, syncs, renames or removes a file; and with a child that hangs in each of them until its server dies or its time is over. Every row is counted afterwards. CI runs these. Kills at random moments, which also hit DuckDB's own writes, are run by hand.
+
 ## 6. The job
 
 Order (`C/job.go:361`): temp dir `{temp}/{jobID}` (0700) → get inputs → validate → DuckDB → write manifest → publish output → delete inputs → delete manifest → remove empty directories up to the measurement → remove temp dir.
@@ -239,7 +256,7 @@ Local: chmod 0600, fsync, rename into the storage root, fsync the directory. Fal
   - When the marks or the columns of the inputs cannot be read, the job fails and the inputs stay.
   - On the same four inputs (240,000 rows, 73,461 repeats, missing tags and columns, text times) the output had the same rows in the same order of time and tag as Go Arc's. Go Arc can query and compact these files. Checked by hand, not in a committed test.
 - On the same inputs (300,000 rows, text and timestamp times, missing and nested columns, a corrupt file, sorted by tag and time) the output had the same bytes as Go Arc's, and the same files were left.
-- The hold is `FileLocks` (section 11). Open: the manager takes it for each job, and the child process comes with slice 5.
+- The hold is `FileLocks` (section 11). Open: the manager takes it for each job.
 
 ## 7. Crash recovery [O unless marked]
 
@@ -278,7 +295,7 @@ Recovery runs at the start of every cycle, for all tiers, limited to the cycle's
 - One cycle at a time per process. Ids start at 1 per process; `boot_id` is 16 hex digits. In memory: 500 cycles, 100 attempts, 200 failed partitions per cycle. Error text is cut at 512 bytes + `... (truncated)`. [R except ids and boot_id]
 - Status: `running`, `completed`, `failed`, `timed_out`, `cancelled`, `paused`, `stopped`. Source: `api`, `scheduler`.
 - Up to `max_concurrent` partitions at once; batches of one partition run in order; a tier finishes before the next starts [R].
-- **Splitting** (`C/manager.go:1704`) [O]: on a recoverable failure, halve the files and run the halves in order; stop below 4 files or at depth 4. If the first half fails, the second is not tried. A killed child with 12 files gave two outputs of 6 and a `completed` cycle.
+- **Splitting** (`C/manager.go:1704`) [O]: on a recoverable failure, halve the files and run the halves in order; stop below 4 files or at depth 4. If the first half fails, the second is not tried. 12 files give two outputs of 6 when the first try fails.
 - **Classification** (`C/subprocess.go:616`), first match wins; rule 1 tests the error text as it is, the others test lower-cased text:
   1. text has `signal:` and `segmentation fault` → segfault; `killed` → killed; `aborted` without a memory marker → aborted (all recoverable)
   2. `out of memory`, `cannot allocate`, `memory allocation failed`, `bad_alloc` → recoverable, `memory_error`
@@ -316,12 +333,12 @@ Role gate and compactor lease (503 bodies `A/compaction.go:100-116`, plus `role_
 
 **Provided to other units**
 
-**`FileLocks`** keeps compaction, recovery, DELETE and retention apart. The app provides `FileLocks.Live` once.
+**`FileLocks`** keeps compaction, recovery, DELETE and retention apart. The app provides `FileLocks.Live(child_lock(root))` once, with the directory of the local storage.
 
 - `hold(prefix, limit)` holds the files under `db/measurement/`, `db/` or, with an empty prefix, everything. Two holds conflict when one prefix contains the other. Queries and ingest never take one.
 - Take it before listing files. Keep it until the last file is deleted and the manifest is closed.
 - Requests that conflict are served in the order they came. A request also waits behind an earlier one that is still waiting.
-- After `limit` it fails with `Busy`, which names the prefix in the way. With a limit of 0 it tries once. A cancelled wait fails with `Cancelled`. Either way it is out of the queue.
+- After `limit` it fails with `Busy`, which names the prefix in the way, or gives the reason when it is a child of an earlier server (section 5.1). With a limit of 0 it tries once. A cancelled wait fails with `Cancelled`. Either way it is out of the queue.
 - A task that has a hold must not ask for another one, not even for other files: with a third task in the queue, each can wait for the other.
 - The names in the prefix must have passed `Storage.check_names`, since prefixes are compared as text.
 - Only a cancelled task scope ends a wait early, and not inside a `defer`. A handler passes a short limit and looks at its request's cancel flag afterwards.
