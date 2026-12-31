@@ -126,6 +126,22 @@ Common rules:
 
 The requests for this are in `pkg/arc_s3` (`begin`, `push`, `complete`, `settle`), with the mark in `x-amz-meta-arc-upload`; `S3Storage` turns their `unsure` into `OutcomeUnknown`. On SeaweedFS, 60 last requests ran against an abort: whenever the abort succeeded and the object was missing, it stayed missing, and in 8 cases the abort succeeded although the object had been stored, which the look showed **[run]**. This needs a store where an abort and a last request exclude each other: SeaweedFS from 4.52 on. MinIO was not tried. AWS was not tried. Go sends one PUT up to 100 MiB. **[diff]**
 
+**Keys that are not in the settings** (`choose_source` and `Source.fetch` in `pkg/arc_s3`; the server does not use them yet). The first of these that is set up is taken, in the order of the AWS library, and nothing else is tried when it fails:
+
+| Source | Set up by | Request |
+|---|---|---|
+| Web identity (EKS) | `AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`, optional `AWS_ROLE_SESSION_NAME` | `AssumeRoleWithWebIdentity` to the STS of the store's region, or to `AWS_ENDPOINT_URL_STS` or `AWS_ENDPOINT_URL`. The file is read each time |
+| Profile | `~/.aws/credentials` and `~/.aws/config`, or `AWS_SHARED_CREDENTIALS_FILE` and `AWS_CONFIG_FILE`; `AWS_PROFILE` | none |
+| Container (ECS, EKS Pod Identity) | `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` or `_FULL_URI`, with `AWS_CONTAINER_AUTHORIZATION_TOKEN` or `_TOKEN_FILE` | GET to that address |
+| Machine (EC2) | nothing; off with `AWS_EC2_METADATA_DISABLED=true` | metadata service, version 2 |
+
+- **Version 2 of the metadata service only.** Go falls back to version 1, which gives the keys to anybody who can make the machine send a request. **[diff]**
+- **A profile gives fixed keys only.** One with a role, SSO or `credential_process` is an error that names the setting. **[diff]**
+- **Where secrets go**: over https anywhere, over http only to `localhost`, 127.0.0.0/8, `::1` and the fixed addresses of ECS, EKS and the metadata service. Go also takes a name that resolves to this machine. **[diff]** No request follows a redirect. An answer has at most 64 KiB and 10 s.
+- **Error texts** name the source, the status and the code of the error, never a message, a key or a token. When no source is set up, the text says for each why not.
+- Keys of a machine count for an hour at most, as in the AWS library.
+- This was tested with made-up answers. AWS was not tried.
+
 **The layer** (`S3Storage` in `pkg/arc_s3`) answers for the stores it was given and passes calls for all others on. The server uses it for the hot store, see section 9a.
 
 - The keys are asked for at the start of every operation and for each part and block (`Keys`), so they can change while the server runs. The tries of one request use the same.
@@ -250,7 +266,7 @@ Metrics: `arc_storage_writes_total`, `arc_storage_write_bytes_total`, `arc_stora
 | A request body must be in memory | one PUT cannot stream | hold up to 16 MiB for each part of a multipart upload |
 | TLS 1.3 only | a store or proxy that offers only TLS 1.2 cannot be used over HTTPS | recorded difference; Go Arc accepts 1.2 |
 | `tls.Unaudited` is marked not for production | the app must choose another TLS layer | `tls.awslc`, provided by `app`. It links and works in one binary with the static DuckDB, accepts a private CA and refuses an unknown one, on macOS arm64 and Linux arm64 **[run]**. x86-64 was not run. |
-| No credential chain (profiles, SSO, IMDS, web identity) | only explicit keys and `AWS_*` variables at first | IMDS and web identity in a later slice |
+| No credential chain | only explicit keys and `AWS_*` variables in the server | web identity, fixed keys of a profile, containers and IMDSv2 are in `pkg/arc_s3` (section 4); the server uses them in the next slice. No SSO |
 | No RS256 (RSA PKCS#1 v1.5) signing, in `crypto.awslc` either | a GCS service-account key file cannot sign its token request | GCS starts with metadata-server credentials. A configured key file stops the server at startup with a clear message |
 
 The `http` client defaults to an 8 MiB response limit and 60 s in total; both must be set for each request. It refuses private addresses and plain HTTP unless `allow_private_ips` and `allow_http` are set, which self-hosted S3 endpoints need.
