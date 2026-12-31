@@ -87,7 +87,7 @@ Things an implementer would probably get wrong:
 | `query-formats.toml` | 5 | MessagePack and Arrow answers: types, nulls, batches, dictionaries, compression, refusals |
 | `continuous-queries.toml` | 5 | definitions and their refusals, unsafe SQL, a run over a given window, history, who may use them, switched off |
 | `retention.toml` | 4 | policies, refusals, dry run and execution, history, retention switched off |
-| `prometheus.toml` | 5 | remote write: values and labels, dropped series, refused headers and bodies, access, counters, types stored by line protocol |
+| `prometheus.toml` | 7 | remote write: values and labels, dropped series, refused headers and bodies, size limits, access, counters, types stored by line protocol, rows only in the log after a kill |
 | `imports.toml` | 5 | CSV, Parquet, line protocol and TLE files, streamed TLE, refusals, import statistics |
 | `wal.toml` | 5 | recovery after a kill, no row twice, a log handed to the other engine, clean stop, log off |
 | `metrics.toml` | 4 | Prometheus text, the JSON routes, who may read metrics and logs, `auth.metrics_public` |
@@ -95,7 +95,7 @@ Things an implementer would probably get wrong:
 
 The history of a failed continuous query holds DuckDB's own message, and is compared exactly: both engines use DuckDB 1.5.6. Changing that version means recording again.
 
-Not covered yet: swapping with an Arc older than the reference, that a change moves `updated_at`, a continuous query on the Iceberg database, the size limits of Prometheus remote write, the entries of `/api/v1/logs`, points of the metrics time series, a damaged or full WAL, compaction beyond what the `swap` cases do, scheduled runs of retention and continuous queries, deletes by row, S3 and Azure, clusters, TLS, load and concurrency.
+Not covered yet: swapping with an Arc older than the reference, that a change moves `updated_at`, a continuous query on the Iceberg database, the remote write limits on series, samples, labels and cells, the entries of `/api/v1/logs`, points of the metrics time series, a damaged or full WAL, compaction beyond what the `swap` cases do, scheduled runs of retention and continuous queries, deletes by row, S3 and Azure, clusters, TLS, load and concurrency.
 
 ## Slices
 

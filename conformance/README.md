@@ -72,7 +72,7 @@ Without `status` there is only the live half, for cases that need something a re
 |---|---|
 | `req` | `"METHOD /path"`, sent as written |
 | `sql`, `lp`, `msgpack`, `flush` | shorthand for the query, line protocol, MessagePack and flush routes; `req` overrides the route. `msgpack` is JSON text to encode; `{"$bin":"00ff"}` is a bin value |
-| `prom` | a Prometheus Remote Write 1.0 request with its four headers, from JSON: `[{"labels":[["__name__","up"],["job","a"]],"samples":[[1.5,1700000000000]],"exemplars":0,"histograms":0}]`. A value may be text, such as `"NaN"`, or `"stale"` for a staleness marker; a label may be `{"$bin":"ff"}`. The Snappy block has literals only |
+| `prom` | a Prometheus Remote Write 1.0 request with its four headers, from JSON: `[{"labels":[["__name__","up"],["job","a"]],"samples":[[1.5,1700000000000]],"exemplars":0,"histograms":0}]`. A value may be text, such as `"NaN"`, or `"stale"` for a staleness marker; a label or its name may be `{"$bin":"ff"}`. Variables are not allowed. The Snappy block has literals only |
 | `as` | with `sql`: `"msgpack"` or `"arrow"`, the answer format; it picks the route, so not with `req` |
 | `upload` | a multipart form with one file: `{ text = "..." }` or `{ path = "types.parquet" }` from `files/`; also `field` (default `file`) and `name` (`""` leaves the file name out). With `gzip` the file is compressed, not the request. `text` is sent as written, final newline included. DuckDB 1.5.6 wrote `files/*.parquet`; `types.parquet` has a zoned time, text, a double with a null, an int, a boolean and a date in 3 rows |
 | `json`, `body`, `hex` | other bodies; only `json` sets a Content-Type |
