@@ -735,7 +735,7 @@ def run_case(case, binary, rig, cli, strict, keep_data=None):
         if case.get("db"):
             try:
                 result["db"] = database(Path(rig) / "data/arc.db", case["db"])
-            except sqlite3.Error as e:
+            except (sqlite3.Error, ValueError) as e:
                 result["problems"].append(f"arc.db: {e}")
         if keep_data:
             copy_data(Path(rig) / "data", keep_data, case.get("db"))
