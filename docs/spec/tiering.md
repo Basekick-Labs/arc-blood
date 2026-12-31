@@ -27,14 +27,21 @@ With each entry: size, number of rows, time of the newest row, and since when.
 - **Changing a list** is one `Storage.write`: a new file, synced, renamed, and the directory synced. So a change is there as a whole or not at all, for all files of the table together.
 - **One lock per table.** Whoever changes an entry has the hold of the files first and then takes the lock, reads the entry, and names the state that it expects. If the entry has another one, nothing is changed. `Cold` changes inside the lock. Nobody has two of these locks.
 - **A change with an unknown outcome** (the last sync failed) makes the file *undecided*. Queries go on with what they read before: both copies are still there. Everybody else leaves the file alone, and nothing of it is deleted. Each later write of the list names a value for every undecided entry, and `Cold` follows it: a switch and a move back are tried again, a removal is taken back to `cold`. Until that has succeeded, a DELETE answers that it is unclear and can still happen.
-- **At the start each list with entries is written anew**, before queries may read, and by `arc compact` before it touches a table. After a kill a list can be visible and still be lost in a power cut, and nothing may be deleted on its word. If this fails, all entries of the table are undecided.
+- **At the start each list with entries is written anew**, before queries may read. After a kill a list can be visible and still be lost in a power cut, and nothing may be deleted on its word. If this fails, all entries of the table are undecided.
 - **Before a hot file with a `copying` entry is removed**, by compaction, DELETE or retention, the entry becomes `removing`. So `copying` without a hot file never happens by itself. If it is found, the object may be the only copy: the table answers 503 until the operator decides.
+- **`arc compact` by hand** refuses a table whose list has entries or cannot be read: the server compacts it.
 - **A refusal is stored** in the entry with its reason, so that a restart does not forget it.
 - **A list that cannot be read:** queries of this table answer 503, and nobody changes its files.
 - `tier_files` in `arc.db`, with Go Arc's columns, is a copy for the routes and for Go Arc. Nothing here decides by it. It may lag, but never names a file as cold that is not: a file that becomes cold is written to the list first and then to the copy, and one that leaves cold is taken out of the copy first. At the start it is made anew from the lists, after the comparison in section 5.
 
 **Queries do not read the lists.** `tiering.Cold` holds them in memory, as a map by table. It is filled before queries may read. `view("db/measurement/")` gives the files, a number that goes up with each change, and a reason to refuse. A query fixes its files as today, in a loop until nothing changed: both views, the hot list, both views again. It adds the cold files before it decides that a table is empty.
-So one change of `Cold` is the switch, in one step. `OpenJobs.hidden(prefix)` names the keys that never count, and the undecided ones; compaction, retention, DELETE and backup ask it already, the deletion of a database has to.
+So one change of `Cold` is the switch, in one step.
+
+**The other units** learn of it through one service, which `pkg/compaction` declares and this unit provides, so that compaction does not depend on tiering:
+
+- `Elsewhere.keys(prefix)`: hot files that never count, and undecided ones. `OpenJobs.hidden(prefix)` adds them to its own. Compaction, retention, DELETE and backup ask that already; the deletion of a database has to. `OpenJobs.view` does not name them, since queries still read undecided files and ask `Cold`.
+- `Elsewhere.blocked(prefix)`: why nobody may change files under it now.
+- `Elsewhere.before_delete(files)`: called under the hold, right before hot files are deleted. It turns `copying` into `removing` and returns when that is on the disk. When it fails, also because the table is blocked, nothing is deleted. Compaction calls it at the end of a job and in recovery, `replace_file` calls it inside.
 
 **One slot** for everything that uploads or deletes objects: rounds, `reconcile`, removals, moves back. A round gives it back after each batch, and then reads policies, `tier_stays` and the entries again. A `migrate` while another one runs gets 409.
 
@@ -55,6 +62,7 @@ Only files of finished days, `*_daily.parquet` or a DELETE's rewrite of one, old
 | 1 to 4 | hot, perhaps an object, `copying` | hot counts. The next move writes the object again |
 | 5, 6 | both, `cold` | cold counts, the hot copy never does; the first round goes on with 7 |
 | 7, in part | `cold`, some hot copies | the same |
+| a compaction of the file: after `before_delete`, before the old file is deleted | the output, the old file, `removing` | the output counts, and recovery deletes the old file. If the output is damaged, recovery would let the old files count again; but one of them never counts now. So it deletes nothing, keeps the manifest and logs an error |
 
 **At the start**, `first` of `compaction.run_background` loads the lists. It uses no network. Leftovers of a crash are cleaned up by the first round, also without a license and whatever `tier_stays` says.
 
@@ -76,7 +84,7 @@ For the units this is one call, `remove_cold(files)`, with the answers done, unc
 | DELETE | fixes its files as a query does. A file whose rows all match is removed. One with some matching rows stays: 207 with `cold_files` and `cold_rows_not_deleted`, and the text says that a retry does not help. Cold store unreachable: the hot rows are deleted, and 207 with `cold_not_examined`. Unclear: 207, repeat the DELETE. `max_rows_per_delete` counts cold rows too, so everything is counted before the first change. A dry run gives the same three results |
 | Retention | also tables that are only in cold; removes a file whose newest row, as recorded at the move, is older than the cutoff. Where it is not recorded, it reads the file's footer first |
 | Deleting a database | exists also when it is only in cold. All its entries become `removing` first, table by table, also when the cold store cannot be reached; the objects go later. If an entry cannot be changed, the answer says so and the database stays. `cold_files_deleted` counts them. The lists stay until the objects are gone, and a new database of the same name goes on with them |
-| Compaction, also by hand | hot files that count. Late rows of a moved day become a new hot file |
+| Compaction | hot files that count. Late rows of a moved day become a new hot file |
 | Column types (`_schema`) | an anchor is complete only when the cold files were read too |
 
 ## 4. Without a license, or turned off
@@ -164,7 +172,7 @@ All routes need admin and the license, except for moving back and `status`, whic
 | Unit | Needed |
 |---|---|
 | storage | the S3 layer for `.Cold` with `OutcomeUnknown` and `settle` |
-| compaction | keys that `hidden` names for good, fed by `Cold`; a wait for queries only; a job by hand reads the lists |
+| compaction | the service `Elsewhere` and its three uses; `wait_for_queries`; recovery when an old file is in `keys`; the refusal of a job by hand |
 | query | the cold view in `fixed_files`; S3 names in the file list; a DuckDB secret for the prefix. Without partition pruning, each query of a moved table reads the footer of every cold file |
 | lifecycle | section 3 in DELETE, retention, the deletion of a database and the lists of names |
 | ingest | the mark of a complete anchor |
