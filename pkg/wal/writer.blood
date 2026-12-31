@@ -57,6 +57,10 @@ linear struct State {
     /// The first failed sync of the active file. A later sync of it can succeed although data was
     /// lost, so nobody who waits for this file is told that an entry is safe any more.
     sync_error: Option<str>,
+    /// The next sync is due although nothing asks for it, to see whether the disk works again.
+    probe: bool,
+    /// Files that were found by their intent since the start.
+    adopted: Map<str, bool>,
     counts: WriteCounts,
     /// When the next line about failed writes, and about refused ones, may be logged.
     next_write_log: u64,
@@ -79,7 +83,7 @@ pub struct WriteCounts {
     /// Entries that were written to a new file after the active one failed.
     pub recovered_writes: u64,
     pub ack_timeouts: u64,
-    /// Refused writes whose retraction found no place in the queue. They stay pending.
+    /// Retractions of refused writes that did not get to the disk, or not in time. They stay pending.
     pub failed_retractions: u64,
     /// Entries refused because their payload was too large.
     pub oversized: u64,
@@ -173,6 +177,8 @@ pub fn open(move config: Config) -> Log needs { std.sys.Fs, std.sys.Clock, std.s
             synced: FILE_HEADER_LEN,
             waiters: [],
             sync_error: .None,
+            probe: false,
+            adopted: Map.new(),
             counts: std.Default.default(),
             next_write_log: 0,
             next_refusal_log: 0,
@@ -482,12 +488,16 @@ fn write_intent(log: Log, path: str, size: u64, tokens: [Token]) needs { std.sys
 
 // The writer task
 
+/// Between two syncs that only find out whether the disk works again.
+const PROBE_NS: u64 = 1_000_000_000
+
 /// Writes until `stop`, and then what is left in the queue. When its scope is cancelled, it stops
 /// the log itself: nothing may be accepted that nobody writes.
 pub fn run_writer(log: Log) needs { std.sys.Fs, std.sys.Clock, std.Log } {
     let tick = std.sys.Clock.now()
     // Bytes at the last sync that was asked for because of `sync_bytes`.
     let asked: u64 = 0
+    let probed: u64 = 0
     loop {
         match move log.queue.recv_timeout(log.config.sync_interval_ns) {
             .Ok(item) => { take_front(log, mut asked); take_item(log, move item, mut asked) },
@@ -501,6 +511,11 @@ pub fn run_writer(log: Log) needs { std.sys.Fs, std.sys.Clock, std.Log } {
             if unsynced && log.config.sync_mode != .Async { let _ = log.nudge.try_send(()) }
         }
         if broken { log.active.with({ mut a => rotate_or_log(log, mut a) }) }
+        // Without a write nothing else would find out that the disk works again.
+        if !broken && now.saturating_sub(probed) >= PROBE_NS && log.state.with({ mut s => { s.probe = s.counts.ack_failing; s.probe } }) {
+            probed = now
+            let _ = log.nudge.try_send(())
+        }
         // `recv_timeout` tells it only when the queue is empty, which it never is under load.
         if std.tasks.scope_cancelled() { break }
     }
@@ -549,7 +564,7 @@ priv fn write_item(log: Log, mut a: Active, move item: Item, mut asked: u64) nee
             if token is .Some(t) { close_account(mut s.ledger, t) }
             s.counts.failed_writes += 1
             if is_disk_full(e) { s.counts.full_writes += 1 }
-            if !marks.is_empty() { s.marks_due = true }
+            if !marks.is_empty() { s.marks_due = true; if answer.is_none() { s.counts.failed_retractions += 1 } }
             let due = now >= s.next_write_log
             if due { s.next_write_log = now + LOG_NS }
             (s.counts.failed_writes, due)
@@ -664,7 +679,7 @@ pub fn run_syncer(log: Log) needs { std.sys.Fs, std.sys.Clock, std.Log } {
 /// side, so the file cannot change in between.
 priv fn sync_now(log: Log, side: SyncSide) needs { std.sys.Fs, std.Log } {
     let (target, needed) = log.state.with({ mut s => {
-        let waiting = !s.waiters.is_empty()
+        let waiting = !s.waiters.is_empty() || std.mem.replace(mut s.probe, false)
         (s.written, waiting || (s.written > s.synced && log.config.sync_mode != .Async))
     } })
     if !needed { return }
@@ -686,7 +701,11 @@ priv fn sync_now(log: Log, side: SyncSide) needs { std.sys.Fs, std.Log } {
         all.drain_with({ move w => {
             if w.target > target { s.waiters.push(move w) } else { 
                 let Waiter { target: _, marks, answer: to } = move w
-                if answer.is_ok() { checkpointed(mut s.ledger, marks) } else if !marks.is_empty() { s.marks_due = true }
+                if answer.is_ok() { checkpointed(mut s.ledger, marks) } else if !marks.is_empty() {
+                    s.marks_due = true
+                    // Only a retraction has nobody who waits for it.
+                    if to.is_none() { s.counts.failed_retractions += 1 }
+                }
                 match move to { .Some(sink) => tell(move sink, answer), .None => {} }
             }
         } })

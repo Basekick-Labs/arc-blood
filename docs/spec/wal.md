@@ -201,27 +201,27 @@ Differences from Go:
 
 ### Metrics
 
-Names and types are Go's, and `/metrics` is at most 250 ms behind. The service `Wal` has no call for them: the server reads `counts(log)`, and `ingest.publish_log_metrics` puts it into the metrics.
+Names and types are Go's, and `/metrics` is at most 250 ms behind, `dir_bytes` without `wal.max_directory_mb` about a second. The service `Wal` has no call for them: the server reads `counts(log)`, and `ingest.publish_log_metrics` puts it into the metrics.
 
 | `arc_wal_…` | Counts |
 |---|---|
 | `dropped_entries_total` | entries that the full queue did not take (`queued` only) |
 | `failed_writes_total`, `disk_full_writes_total`, `recovered_writes_total` | entries in no file; those of them because of a full disk or quota; those that went to a new file instead |
 | `failed_syncs_total`, `durable_ack_timeouts_total` | failed syncs; durable writes that waited longer than `wal.ack_timeout_seconds` |
-| `durable_ack_failing` | 1 from a durable write refused because of the disk until the next sync that works |
+| `durable_ack_failing` | 1 from a durable write refused because of the disk until the next sync that works. Without writes the log tries one each second. A sync can work while the disk is still full, so then it is 1 for at most about a second after each refused write |
 | `not_durable_rejections_total` | writes answered 503 `wal_not_durable`. A request with several measurements ends at the first |
 | `oversized_payloads_total` | payloads refused for their size |
-| `retractions_failed_total` | refused writes whose retraction was not on the disk in time. The maintenance writes it later |
-| `flush_intents_written_total`, `flush_intents_dropped_total` | stored files with an intent, and without one |
+| `retractions_failed_total` | retractions of refused writes that did not get to the disk, or not in time. The maintenance writes them later |
+| `flush_intents_written_total`, `flush_intents_dropped_total` | files of a flush with an intent and without one, also when the store does not take the file afterwards. The replay stores entries as a whole without an intent, and does not count here |
 | `row_checkpoints_written_total`, `row_checkpoints_dropped_total` | checkpoints that name parts of entries. The files of one flush share a checkpoint **[diff]**, so there are fewer than files |
-| `recovery_total` | passes that ended without an error and replayed an entry or deleted a file |
+| `recovery_total` | passes that ended without an error and replayed an entry or deleted a file. Go counts its pass at the start also with an error **[diff]** |
 | `recovery_records_total` | rows that were put back into the buffer. Those of a flush that fails count again when they are replayed again **[diff]** |
-| `flush_intents_adopted_total` | files found by their intent, so that their rows were not replayed |
+| `flush_intents_adopted_total` | files found by their intent, so that their rows were not replayed, each once |
 | `quarantined_files_total`, `damaged_entries_total` | files set aside; damaged entries in those that were set aside for nothing else |
 | `quarantine_released_entries_total` | open entries of this process in files that were set aside |
 | `repaired_length_entries_total` | entries read in spite of a damaged length, each time their file is read |
 | `partial_row_recovery_pending` | 1 when the last pass left a file with an entry of which it replayed only some rows, because the others were stored |
-| `records_preserved_total` | rows that a stopping server did not store and that the log has |
+| `records_preserved_total` | rows of flushes that a stopping server gave up and that the log has. It stops after the last answer to `/metrics`, so there it is always 0, and the last line of the server's log has the number. Rows of a flush that failed for another reason do not count |
 | `dir_bytes`, `disk_free_bytes`, `disk_pressure`, `disk_pressure_rejections_total`, `disk_stat_errors_total` | see the disk gate. When `wal.disk_pressure_enabled` is false, only `dir_bytes` is kept |
 
 `registered_floor_lag`, `held_files`, `parked_files`, `parked_bytes`, `coverage_lost_total` and `coverage_refused_total` belong to clusters and stay 0.
