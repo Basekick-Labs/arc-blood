@@ -1,0 +1,204 @@
+/// Power losses in the worst way that POSIX allows. Every name of a directory that was not synced since it changed is on
+/// the disk as it was or as it is, each for itself: a file that was renamed into another directory can have both names.
+/// Only a file with none is left out, see [[swap]]. (`std.sim` always lands both sides of a rename together.) The contents of files count as synced here.
+///
+/// A state is every path below the root with its text, `/` for a directory. Two files with the same short text are one
+/// file with two names.
+namespace backup
+
+struct Step {
+    state: Map<str, str>
+    /// The directory that was synced, or "".
+    synced: str
+}
+
+/// Notes the state after every call that changes something.
+layer Recorder(move steps: std.sync.Shared<std.sync.Mutex<Vec<Step>>>): std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(from, to)?; record(steps, "")? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)?; record(steps, "")? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)?; record(steps, "")? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)?; record(steps, "")? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)?; record(steps, "")? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.sync_dir_os(dir)?
+        record(steps, dir.to_str() ?? "")?
+    }
+    ..
+}
+
+fn record(steps: std.sync.Shared<std.sync.Mutex<Vec<Step>>>, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let synced = if dir.is_empty() { "" } else if dir.ends_with("/") { dir.clone() } else { "$dir/" }
+    let step = Step { state: disk_state()?, synced }
+    steps.with_mutex({ mut all => all.push(step.clone()) })
+}
+
+fn taken(move steps: std.sync.Shared<std.sync.Mutex<Vec<Step>>>) -> Vec<Step> {
+    let all = steps.with_mutex({ mut all => std.mem.take(mut all) })
+    std.sync.Shared.release_mutex(move steps)
+    all
+}
+
+fn disk_state() -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Map<str, str> = Map.new()
+    let open: Vec<str> = ["/r"]
+    while (try open.pop()) is .Ok(d) {
+        for e in std.sys.Fs.list(d)? {
+            let path = "$d/${e.name}"
+            if e.kind == .Dir { open.push(path.clone()); out.insert(path.clone(), "/") } else { out.insert(path.clone(), std.text.from_utf8_lossy(std.sys.Fs.read(path)?)) }
+        }
+    }
+    out
+}
+
+fn sorted_keys(m: Map<str, str>) -> Vec<str> { let k = m.keys(); k.sort(); k }
+
+fn state_text(m: Map<str, str>) -> str { std.text.join([ "$k=${m.get_cloned(k) ?? ""}" for k in sorted_keys(m) ], "\n") }
+
+fn build_state(m: Map<str, str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/r")?
+    let names: Map<str, str> = Map.new()
+    for path in sorted_keys(m) {
+        let text = m.get_cloned(path) ?? ""
+        if text == "/" { std.sys.Fs.create_dir_mode(path, 0o700)?; continue }
+        if text.len() < 10 && names.get_cloned(text) is .Some(other) {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(other), std.path.OsPath.from_str(path))?
+            continue
+        }
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        names.insert(text, path.clone())
+    }
+}
+
+fn above_with_slash(path: str) -> str { path[0..(path.rfind("/") ?? 0) + 1].clone() }
+
+/// Brings the names of a directory that was synced to the disk.
+fn land(mut disk: Map<str, str>, step: Step) {
+    if !step.synced.is_empty() {
+        for path in disk.keys() { if above_with_slash(path) == step.synced && !step.state.contains(path) { disk.remove(path) } }
+        for path in step.state.keys() { if above_with_slash(path) == step.synced { disk.insert(path.clone(), step.state.get_cloned(path) ?? "") } }
+    }
+}
+
+/// What can be on the disk when the power fails after any of the steps.
+fn after_power_loss(before: Map<str, str>, steps: Vec<Step>) -> Vec<Map<str, str>> {
+    let out: Vec<Map<str, str>> = []
+    let disk = before.clone()
+    for step in steps {
+        land(mut disk, step)
+        let differ: Vec<str> = []
+        for path in step.state.keys() { if disk.get_cloned(path) != step.state.get_cloned(path) { differ.push(path.clone()) } }
+        for path in disk.keys() { if !step.state.contains(path) { differ.push(path.clone()) } }
+        differ.sort()
+        // None of them, all, each one alone, and all but one.
+        let n = differ.len()
+        for choice in 0..2 * n + 2 {
+            let m = disk.clone()
+            for i in 0..n {
+                let landed = if choice < n { i == choice } else if choice < 2 * n { i != choice - n } else { choice == 2 * n }
+                if !landed { continue }
+                match step.state.get_cloned(differ[i]) { .Some(t) => { m.insert(differ[i].clone(), t) }, .None => { m.remove(differ[i]) } }
+            }
+            // A renamed file keeps one of its names.
+            for path in disk.keys() {
+                let text = disk.get_cloned(path) ?? ""
+                if text != "/" && !step.state.contains(path) && !m.values().contains(text) && step.state.values().contains(text) { m.insert(path.clone(), text) }
+            }
+            // What is in a directory that is not there is gone too. The upper ones come first.
+            for path in sorted_keys(m) {
+                let up = above_with_slash(path)
+                if up != "/r/" && m.get_cloned(up[0..up.len() - 1].clone()) != .Some("/") { m.remove(path) }
+            }
+            out.push(m)
+        }
+    }
+    out
+}
+
+const FIRST: str = "/r/_restore_state/journal"
+const SECOND: str = "/r/_restore_old/journal"
+const ASKED: str = "/r/_restore_state/undo"
+
+/// What a start can find: what is on the disk, and what the system shows, which is more after a mere kill.
+struct Found { disk: Map<str, str>, live: Map<str, str> }
+
+/// A restore up to the end of its exchange, where the disk calls from the `at`th on fail, or only that one. The new files
+/// are synced, but not their names. The caller goes on with the old files when it may.
+fn restore_with(at: u64, only: bool) needs { std.sys.Fs, std.Log } fails { std.sys.IoError } {
+    let _ = as_io(move try prepare_swap(ROOT))?
+    for (n, text) in [(0u64, "added"), (1, "newest"), (3, "x..x")] { std.sys.Fs.write(staged_path(ROOT, n), std.bytes.of_str(text))? }
+    if exchange_with(at, only) is .Some(e) && !e.begun { let _ = as_io(move try clear_swap(ROOT))? }
+}
+
+/// The files before, and every step of such a restore.
+fn steps_of(at: u64, only: bool) -> (Map<str, str>, Vec<Step>) needs { std.sys.Fs, std.Log } fails { std.sys.IoError } {
+    start_new()?
+    let _ = as_io(move try clear_swap(ROOT))?
+    let before = disk_state()?
+    let steps = std.sync.Shared.new_mutex<Vec<Step>>([])
+    let done = provide { Recorder(std.sync.Shared.share(steps)) } { try restore_with(at, only) }
+    let all = taken(move steps)
+    done?
+    (before, all)
+}
+
+/// Everything that a kill after any of the steps leaves.
+fn after_kill(before: Map<str, str>, steps: Vec<Step>) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let disk = before.clone()
+    for step in steps {
+        land(mut disk, step)
+        out.push(Found { disk: disk.clone(), live: step.state.clone() })
+    }
+    out
+}
+
+test "after kills and power losses at any steps, again and again, the start ends an exchange one way or the other" {
+    let (before, after): (str, str) = ("", "")
+    let open: Vec<Found> = []
+    // `at` = 0: nothing fails. Else one call fails, and the restore gives up before it has begun.
+    for at in 0..40u64 {
+        provide { std.sys.MemFs, std.Log.Null } {
+            let (first, steps) = steps_of(at, true)?
+            before = state_text(first)
+            if at == 0 {
+                after = state_text(disk_state()?)
+                for f in after_kill(first, steps) { open.push(f.clone()) }
+            }
+            for m in after_power_loss(first, steps) { open.push(Found { disk: m.clone(), live: m.clone() }) }
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let (completed, taken_back, nothing): (u64, u64, u64) = (0, 0, 0)
+    while (try open.pop()) is .Ok(f) {
+        let m = f.live
+        if !seen.insert("${state_text(m)}\n-\n${state_text(f.disk)}") { continue }
+        // The operator can ask for it, or change their mind, before any start.
+        if m.contains("/r/_restore_state") {
+            let other = m.clone()
+            if other.contains(ASKED) { other.remove(ASKED) } else { other.insert(ASKED.clone(), "") }
+            open.push(Found { disk: f.disk.clone(), live: other })
+        }
+        let steps = std.sync.Shared.new_mutex<Vec<Step>>([])
+        let (what, now) = ("", "")
+        provide { std.sys.MemFs, std.Log.Null } {
+            let done = try {
+                build_state(m)?
+                what = provide { Recorder(std.sync.Shared.share(steps)) } { match try settle_swap(ROOT) {
+                    .Ok(.Completed(_)) => "completed", .Ok(.TakenBack(_)) => "taken back", .Ok(.Nothing) => "nothing", .Err(e) => e.text.clone()
+                } }
+                now = state_text(disk_state()?)
+            }
+            let next = taken(move steps)
+            done?
+            for n in after_power_loss(f.disk, next) { open.push(Found { disk: n.clone(), live: n.clone() }) }
+        }
+        let right = match what {
+            "completed" => { completed += 1; m.contains(FIRST) && !m.contains(ASKED) && now == after }
+            "taken back" => { taken_back += 1; m.contains(FIRST) && m.contains(ASKED) && now == before }
+            "nothing" => { nothing += 1; !m.contains(FIRST) && (now == before || now == after && !m.contains(SECOND)) }
+            _ => false
+        }
+        if !right { assert "$what\nFROM\n${state_text(m)}\nTO\n$now" == "" }
+    }
+    assert completed > 300 && taken_back > 300 && nothing > 100
+}

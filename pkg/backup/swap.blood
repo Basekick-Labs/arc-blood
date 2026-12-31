@@ -1,0 +1,442 @@
+/// Exchanges many files at once, so that after a kill or a power loss at any moment the next start can either
+/// complete the exchange or take it back. A restore uses it for everything it changes.
+///
+/// The new files wait in `_restore_staging/`, the old ones go to `_restore_old/`, both with the number of
+/// their entry as the name. The journal `_restore_state/journal` says what belongs where. While it exists, the
+/// exchange has begun and not ended.
+///
+/// Until the exchange has ended a file is only renamed, never copied or deleted, so this needs no room and each step can
+/// be repeated.
+/// After a power loss a renamed file may have its old name, its new one or both, but not none: that is what file systems
+/// with a journal, or that copy on write, give.
+/// While a new file is still in `_restore_staging/`, it has not been put in its place.
+namespace backup
+
+const STAGING_DIR: str = "_restore_staging"
+const OLD_DIR: str = "_restore_old"
+const STATE_DIR: str = "_restore_state"
+const JOURNAL: str = "journal"
+/// A file that the operator creates in `_restore_state/`, to have the exchange taken back at the next start.
+const UNDO: str = "undo"
+
+/// What happens under one key. An entry has a new file, an old one, or both.
+@derive(Eq, Show)
+struct Change {
+    key: str
+    /// The size of the new file.
+    new: Option<u64> = .None
+    /// A file is there now and goes away.
+    old: bool = false
+}
+
+@derive(Eq, Show)
+struct Journal {
+    backup_id: str
+    changes: Vec<Change>
+    /// The directories that the exchange makes, the upper ones first. [[swap]] fills this in.
+    made: Vec<str> = []
+}
+
+/// `begun`: the journal is or could be there, so nothing may use the files until the next start. Otherwise the old files
+/// are all in their places.
+@derive(Eq, Show)
+struct SwapFailed { text: str, begun: bool }
+
+/// What the start of the server found.
+@derive(Eq, Show)
+enum Unfinished {
+    Nothing
+    Completed(Journal)
+    TakenBack(Journal)
+}
+
+priv fn io_failed(e: std.sys.IoError, begun: bool) -> SwapFailed { SwapFailed { text: "${e.path}: ${e.kind.message()}", begun } }
+
+fn staged_path(root: str, number: u64) -> str { "$root$STAGING_DIR/$number" }
+fn old_path(root: str, number: u64) -> str { "$root$OLD_DIR/$number" }
+
+/// Makes the directories for an exchange. The caller then puts the new files into `_restore_staging/`, and syncs each.
+/// `root` ends with a slash.
+fn prepare_swap(root: str) needs { std.sys.Fs } fails { SwapFailed } {
+    try {
+        if kind_of("$root$STATE_DIR/$JOURNAL")? is .Some(_) { fail SwapFailed { text: UNENDED, begun: true } }
+        for name in [STAGING_DIR, OLD_DIR, STATE_DIR] {
+            // What an earlier attempt left.
+            if kind_of("$root$name")? is .Some(.Dir) { std.sys.Fs.remove_tree("$root$name")? }
+            // Not through a link: what is in there is deleted later.
+            if kind_of("$root$name")? is .Some(kind) && kind != .Dir { fail SwapFailed { text: "$root$name is not a directory", begun: false } }
+            make_dir("$root$name")?
+        }
+        sync_dir(root)?
+    } catch { std.sys.IoError { kind, path, .. } => fail io_failed(std.sys.IoError { kind, path }, false), SwapFailed { text, begun } => fail SwapFailed { text, begun } }
+}
+
+/// Begins the exchange and completes it, except for [[end_swap]]. When this fails without `begun`, the old files
+/// are all in their places; otherwise the next start continues.
+fn swap(root: str, given: Journal) needs { std.sys.Fs } fails { SwapFailed } {
+    let j = given.clone()
+    try { j.made = missing_dirs(root, j.changes)? } catch { e => fail io_failed(e, false) }
+    let body = encode_journal(j)
+    check_changes(root, j, body)?
+    try {
+        sync_dir("$root$STAGING_DIR")?
+        // The second copy first: with only that one, nothing has begun, but the directories may be there.
+        write_synced("$root$OLD_DIR", JOURNAL, body)?
+        make_dirs(root, j)?
+        write_synced("$root$STATE_DIR", JOURNAL, body)?
+    } catch { e => {
+        let gone = try {
+            if kind_of("$root$STATE_DIR/$JOURNAL")? is .Some(_) { std.sys.Fs.remove("$root$STATE_DIR/$JOURNAL")? }
+            sync_dir("$root$STATE_DIR")?
+        }
+        if gone is .Ok(_) { remove_made(root, j) }
+        fail io_failed(e, gone is .Err(_))
+    } }
+    complete(root, j)?
+}
+
+/// The directories above new files that are not there, the upper ones first.
+priv fn missing_dirs(root: str, changes: Vec<Change>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for c in changes {
+        if c.new is .None { continue }
+        for i in 0..c.key.len() {
+            if c.key.byte(i) != '/' { continue }
+            let d = c.key[0..i].clone()
+            if !seen.insert(d.clone()) { continue }
+            if kind_of("$root$d")? is .None { out.push(d) }
+        }
+    }
+    out
+}
+
+priv fn make_dirs(root: str, j: Journal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for d in j.made {
+        make_dir("$root$d")?
+        sync_dir(above_of("$root$d"))?
+    }
+}
+
+/// Removes the directories that the exchange made, if nothing is in them.
+priv fn remove_made(root: str, j: Journal) needs { std.sys.Fs } {
+    for i in 0..j.made.len() {
+        let d = "$root${j.made[j.made.len() - 1 - i]}"
+        // One that stays is only an empty measurement in a list.
+        if (try std.sys.Fs.list(d)) is .Ok(inside) && inside.is_empty() { let _ = try { std.sys.Fs.remove(d)?; sync_dir(above_of(d))? } }
+    }
+}
+
+/// Refuses an exchange that could begin but not be completed: then the server would not start any more.
+priv fn check_changes(root: str, j: Journal, body: Vec<u8>) needs { std.sys.Fs } fails { SwapFailed } {
+    // A line break in a name, for example.
+    if decode_journal(body) != .Some(j.clone()) { fail SwapFailed { text: "the journal of the restore cannot hold its name or the name of a file", begun: false } }
+    let keys: Set<str> = Set.new()
+    for c in j.changes { let _ = keys.insert(c.key.clone()) }
+    if keys.len() != j.changes.len() { fail SwapFailed { text: "a file is in the list of the restore twice", begun: false } }
+    for n in 0..j.changes.len() {
+        let c = j.changes[n]
+        let why = try {
+            let there = kind_of("$root${c.key}")?
+            if c.new is .None && !c.old { "nothing would change" }
+            else if [STAGING_DIR, OLD_DIR, STATE_DIR].any({ d => c.key.starts_with("$d/") }) { "it is a file of the restore itself" }
+            else if is_below_one(c.key, keys) { "another file is in the place of its directory" }
+            else if there == .Some(.Dir) { "a directory is in its place" }
+            else if there.is_some() != c.old { if c.old { "the file to replace is missing" } else { "a file is in its place" } }
+            else if c.new is .Some(size) && size_of(staged_path(root, n))? != .Some(size) { "the restored file is missing or has another size" }
+            else { "" }
+        } catch { e => fail io_failed(e, false) }
+        if !why.is_empty() { fail SwapFailed { text: "$root${c.key}: $why", begun: false } }
+    }
+}
+
+priv fn is_below_one(key: str, keys: Set<str>) -> bool {
+    for i in 0..key.len() { if key.byte(i) == '/' && keys.contains(key[0..i].clone()) { return true } }
+    false
+}
+
+/// Ends an exchange that is complete or was taken back: removes the journal and what is left. The files are right
+/// even when this fails.
+fn end_swap(root: str) needs { std.sys.Fs, std.Log } fails { SwapFailed } {
+    try {
+        remove_journal(root, OLD_DIR)?
+        remove_journal(root, STATE_DIR)?
+    } catch { e => fail io_failed(e, true) }
+    tidy(root)
+}
+
+priv fn remove_journal(root: str, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if kind_of("$root$dir/$JOURNAL")? is .Some(_) { std.sys.Fs.remove("$root$dir/$JOURNAL")? }
+    if kind_of("$root$dir")? is .Some(.Dir) { sync_dir("$root$dir")? }
+}
+
+/// Removes everything of an exchange that has not begun or has ended. While the first copy of the journal is there it
+/// deletes nothing, because the only copy of an old file can be in `_restore_old/`.
+fn clear_swap(root: str) needs { std.sys.Fs } fails { SwapFailed } {
+    try {
+        if kind_of("$root$STATE_DIR/$JOURNAL")? is .Some(_) { fail SwapFailed { text: UNENDED, begun: true } }
+        // Before the files that it names.
+        remove_journal(root, OLD_DIR)?
+        for name in [STAGING_DIR, OLD_DIR, STATE_DIR] {
+            if kind_of("$root$name")? is .Some(_) { std.sys.Fs.remove_tree("$root$name")? }
+        }
+    } catch { std.sys.IoError { kind, path, .. } => fail io_failed(std.sys.IoError { kind, path }, false), SwapFailed { text, begun } => fail SwapFailed { text, begun } }
+}
+
+priv const UNENDED: str = "an earlier restore has not ended; restart the server"
+
+/// For when the files are right already: what cannot be deleted is only named.
+priv fn tidy(root: str) needs { std.sys.Fs, std.Log } {
+    if (try clear_swap(root)) is .Err(e) { std.Log.warn("What a restore has left cannot be removed", [.Str("error", e.text)]) }
+}
+
+/// For the start of the server, before anything reads the files: completes an exchange that was cut off, or takes
+/// it back when the operator asks for that. Fails when that is not possible; then the server must not start.
+fn settle_swap(root: str) -> Unfinished needs { std.sys.Fs, std.Log } fails { SwapFailed } {
+    let first: Option<Vec<u8>> = .None
+    let second: Option<Vec<u8>> = .None
+    let undo = false
+    try {
+        // The run before may have written or removed the journal without making that permanent. After a power loss it
+        // must not be gone when files were moved, nor come back when they were deleted.
+        if kind_of("$root$STATE_DIR")? is .Some(.Dir) { sync_dir("$root$STATE_DIR")? }
+        undo = kind_of("$root$STATE_DIR/$UNDO")? is .Some(_)
+        first = read_file("$root$STATE_DIR/$JOURNAL")?
+        second = read_file("$root$OLD_DIR/$JOURNAL")?
+    } catch { e => fail io_failed(e, true) }
+    let copy = decode_journal(second ?? [])
+    if first is .None {
+        // It has not begun, or it has ended. With the second copy it has not begun, so nothing was moved.
+        if copy is .Some(j) {
+            let moved = try { has_moved(root, j)? } catch { e => fail io_failed(e, true) }
+            if moved { fail SwapFailed { text: "the journal $root$STATE_DIR/$JOURNAL of a restore is missing. Copy it back from $root$OLD_DIR/$JOURNAL and start again", begun: true } }
+            remove_made(root, j)
+        }
+        let asked = "$root$STATE_DIR/$UNDO"
+        if undo { std.Log.warn("There is no restore to take back: it had not begun, or it had ended", [.Str("path", asked)]) }
+        tidy(root)
+        return .Nothing
+    }
+    let j = match decode_journal(first ?? []) { .Some(j) => j, .None => match copy {
+        .Some(j) => j
+        .None => fail SwapFailed { text: "both copies of the journal of a restore are damaged: $root$STATE_DIR/$JOURNAL and $root$OLD_DIR/$JOURNAL", begun: true }
+    } }
+    if undo { take_back(root, j)? } else { complete(root, j)? }
+    end_swap(root)?
+    if undo { .TakenBack(j) } else { .Completed(j) }
+}
+
+/// Whether a file of the exchange is no longer where it was before.
+priv fn has_moved(root: str, j: Journal) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for n in 0..j.changes.len() {
+        if kind_of(old_path(root, n))? is .Some(_) { return true }
+        if j.changes[n].new is .Some(_) && kind_of(staged_path(root, n))? is .None { return true }
+    }
+    false
+}
+
+/// Moves the old files away and then puts the new ones in their places. It can be repeated after every step.
+priv fn complete(root: str, j: Journal) needs { std.sys.Fs } fails { SwapFailed } {
+    try {
+        let (sources, targets): (Set<str>, Set<str>) = (Set.new(), Set.new())
+        // All of them before the first is moved.
+        for n in 0..j.changes.len() {
+            let c = j.changes[n]
+            let .Some(size) = c.new else { continue }
+            let there = size_of(staged_path(root, n))?
+            if there != .Some(size) && !(there is .None && size_of("$root${c.key}")? == .Some(size)) { fail lost(root, c.key, "the restored file is missing or has another size. Copy it from the backup ${j.backup_id} to ${staged_path(root, n)}") }
+        }
+        for n in 0..j.changes.len() {
+            let c = j.changes[n]
+            if !c.old { continue }
+            let _ = sources.insert(above_of("$root${c.key}"))
+            // It was moved before, and what is there now is the new file.
+            if kind_of(old_path(root, n))? is .Some(_) { drop_second_name("$root${c.key}", old_path(root, n))?; continue }
+            if kind_of("$root${c.key}")? is .None { fail lost(root, c.key, "the file that the restore replaces is missing") }
+            std.sys.Fs.rename("$root${c.key}", old_path(root, n))?
+        }
+        // Again, because a start that took the exchange back can have removed them before it was cut off.
+        make_dirs(root, j)?
+        // First where the files are now: a power loss must not leave one without a name.
+        sync_dir("$root$OLD_DIR")?
+        for d in sources.items_view() { sync_dir(d)? }
+        for n in 0..j.changes.len() {
+            let c = j.changes[n]
+            let .Some(size) = c.new else { continue }
+            let _ = targets.insert(above_of("$root${c.key}"))
+            if kind_of(staged_path(root, n))? is .None {
+                if size_of("$root${c.key}")? != .Some(size) { fail lost(root, c.key, "the restored file is missing or has another size. Copy it from the backup ${j.backup_id} to ${staged_path(root, n)}") }
+                continue
+            }
+            if drop_second_name(staged_path(root, n), "$root${c.key}")? { continue }
+            if kind_of("$root${c.key}")? is .Some(_) { fail lost(root, c.key, "a file that the restore does not know is in the place of a restored one") }
+            std.sys.Fs.rename(staged_path(root, n), "$root${c.key}")?
+        }
+        for d in targets.items_view() { sync_dir(d)? }
+        sync_dir("$root$STAGING_DIR")?
+    } catch { std.sys.IoError { kind, path, .. } => fail io_failed(std.sys.IoError { kind, path }, true), SwapFailed { text, begun } => fail SwapFailed { text: "$text. To take the restore back instead, create the empty file $root$STATE_DIR/$UNDO and start again", begun } }
+}
+
+/// The reverse, from any state that [[complete]] can leave, and from its own. It needs only the old files: whether the
+/// new ones are complete does not matter.
+priv fn take_back(root: str, j: Journal) needs { std.sys.Fs } fails { SwapFailed } {
+    try {
+        let (targets, sources): (Set<str>, Set<str>) = (Set.new(), Set.new())
+        for n in 0..j.changes.len() {
+            let c = j.changes[n]
+            if c.new is .None || kind_of("$root${c.key}")? is .None { continue }
+            // Not moved away yet, or back again: this is the old file.
+            if c.old && kind_of(old_path(root, n))? is .None { continue }
+            if c.old && is_same_file("$root${c.key}", old_path(root, n))? { continue }
+            let _ = targets.insert(above_of("$root${c.key}"))
+            if kind_of(staged_path(root, n))? is .Some(_) {
+                if drop_second_name("$root${c.key}", staged_path(root, n))? { continue }
+                fail lost(root, c.key, "a file that the restore does not know is in the place of a restored one")
+            }
+            std.sys.Fs.rename("$root${c.key}", staged_path(root, n))?
+        }
+        if kind_of("$root$STAGING_DIR")? is .Some(.Dir) { sync_dir("$root$STAGING_DIR")? }
+        for d in targets.items_view() { sync_dir(d)? }
+        for n in 0..j.changes.len() {
+            let c = j.changes[n]
+            if !c.old { continue }
+            let _ = sources.insert(above_of("$root${c.key}"))
+            let there = kind_of("$root${c.key}")? is .Some(_)
+            if kind_of(old_path(root, n))? is .None {
+                if !there { fail lost(root, c.key, "the file from before the restore is missing") }
+                continue
+            }
+            if drop_second_name(old_path(root, n), "$root${c.key}")? { continue }
+            if there { fail lost(root, c.key, "a file that the restore does not know is in the place of an old one") }
+            std.sys.Fs.rename(old_path(root, n), "$root${c.key}")?
+        }
+        for d in sources.items_view() { sync_dir(d)? }
+        sync_dir("$root$OLD_DIR")?
+        remove_made(root, j)
+    } catch { std.sys.IoError { kind, path, .. } => fail io_failed(std.sys.IoError { kind, path }, true), SwapFailed { text, begun } => fail SwapFailed { text, begun } }
+}
+
+/// After a power loss a file that was renamed into another directory can have both names. Removes the one that it should
+/// not have, if both are the same file.
+priv fn drop_second_name(extra: str, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_same_file(extra, name)? { return false }
+    // The other one could be only in memory.
+    sync_dir(above_of(name))?
+    std.sys.Fs.remove(extra)?
+    true
+}
+
+priv fn is_same_file(a: str, b: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if kind_of(a)? is .None || kind_of(b)? is .None { return false }
+    let (x, y) = (std.sys.Fs.stat(a)?, std.sys.Fs.stat(b)?)
+    x.dev == y.dev && x.inode == y.inode && x.inode_hi == y.inode_hi
+}
+
+priv fn lost(root: str, key: str, what: str) -> SwapFailed { SwapFailed { text: "$root$key: $what", begun: true } }
+
+/// One line for each change, after the checksum of all that follows.
+fn encode_journal(j: Journal) -> Vec<u8> {
+    let body = ""
+    body.push("1 ${j.changes.len()} ${j.made.len()} ${j.backup_id}\n")
+    for c in j.changes {
+        let new = if c.new is .Some(size) { "$size" } else { "-" }
+        body.push("$new ${if c.old { "old" } else { "-" }} ${c.key}\n")
+    }
+    for d in j.made { body.push("$d\n") }
+    std.bytes.of_str("${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(body).view_of()))}\n$body")
+}
+
+fn decode_journal(bytes: Vec<u8>) -> Option<Journal> {
+    if bytes.len() < 65 || bytes[64] != '\n' { return .None }
+    let .Ok(sum) = (try std.bytes.to_str(bytes.view_of()[0..64])) else { return .None }
+    let .Ok(body) = (try std.bytes.to_str(bytes.view_of()[65..bytes.len()])) else { return .None }
+    if std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(body).view_of())) != sum { return .None }
+    let lines = body.split("\n")
+    // The last line ends too.
+    if lines.len() < 2 || !lines[lines.len() - 1].is_empty() { return .None }
+    let .Some((version, rest)) = cut_word(lines[0]) else { return .None }
+    let .Some((count, rest)) = cut_word(rest) else { return .None }
+    let .Some((dirs, id)) = cut_word(rest) else { return .None }
+    let (count, dirs): (Option<u64>, Option<u64>) = (try std.num.parse_u64(count), try std.num.parse_u64(dirs))
+    let (.Some(count), .Some(dirs)) = (count, dirs) else { return .None }
+    if version != "1" || count > lines.len() || dirs > lines.len() || count + dirs != lines.len() - 2 { return .None }
+    let out: Vec<Change> = []
+    for i in 1..count + 1 {
+        let .Some((new, rest)) = cut_word(lines[i]) else { return .None }
+        let .Some((old, key)) = cut_word(rest) else { return .None }
+        if (try storage.validate_key(key)) is .Err(_) || old != "old" && old != "-" { return .None }
+        let size: Option<u64> = .None
+        if new != "-" {
+            let n: Option<u64> = try std.num.parse_u64(new)
+            if n is .None { return .None }
+            size = n
+        }
+        out.push(Change { key, new: size, old: old == "old" })
+    }
+    let made = lines[count + 1..lines.len() - 1].to_vec()
+    if made.any({ d => (try storage.validate_key(d)) is .Err(_) }) { return .None }
+    .Some(Journal { backup_id: id, changes: out, made })
+}
+
+priv fn cut_word(line: str) -> Option<(str, str)> {
+    let .Ok(at) = (try line.find(" ")) else { return .None }
+    .Some((line[0..at].clone(), line[at + 1..line.len()].clone()))
+}
+
+priv fn os(path: str) -> std.path.OsPath { std.path.OsPath.from_str(path) }
+
+priv fn sync_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(os(path))? }
+
+/// What is at `path` itself, also when it is a link.
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(s) => .Some(s.kind)
+        .Err(e) => { if e.kind == .NotFound { return .None }; fail e.clone() }
+    }
+}
+
+/// The size of a regular file.
+priv fn size_of(path: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(s) => if s.kind == .File { .Some(s.len) } else { .None }
+        .Err(e) => { if e.kind == .NotFound { return .None }; fail e.clone() }
+    }
+}
+
+priv fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match move (try std.sys.Fs.read(path)) {
+        .Ok(b) => .Some(b)
+        .Err(e) => { if e.kind == .NotFound { return .None }; fail e.clone() }
+    }
+}
+
+priv fn above_of(path: str) -> str {
+    let at = path.rfind("/") ?? 0
+    path[0..at].clone()
+}
+
+priv fn make_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.create_dir_mode(path, 0o700) {
+        .Ok(_) => {}
+        .Err(e) => {
+            // A database can be behind a link.
+            if (try std.sys.Fs.stat_follow_os(os(path))) is .Ok(s) && s.kind == .Dir { return }
+            fail e.clone()
+        }
+    }
+}
+
+/// Writes a file that is complete or not there under its name, also after a power loss.
+priv fn write_synced(dir: str, name: str, body: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fresh = "$dir/$name.new"
+    if kind_of(fresh)? is .Some(_) { std.sys.Fs.remove(fresh)? }
+    let fd = std.sys.Fs.open_mode_os(os(fresh), .CreateNew, 0o600)?
+    let done = try {
+        std.sys.Fs.write_all(fd, body)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if done is .Err(e) { fail e.clone() }
+    std.sys.Fs.rename(fresh, "$dir/$name")?
+    sync_dir(dir)?
+}

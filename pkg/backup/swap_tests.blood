@@ -1,0 +1,359 @@
+namespace backup
+
+const ROOT: str = "/r/"
+
+/// One file is added, one replaced, one removed, one stays, and one comes to a new directory.
+fn some_changes() -> Journal {
+    Journal { backup_id: RID_, changes: [
+        Change { key: "d/m/2026/03/01/10/add 1.parquet", new: .Some(5) }, Change { key: "d/m/2026/03/01/10/both.parquet", new: .Some(6), old: true },
+        Change { key: "d/m/2026/03/01/10/gone.parquet", old: true }, Change { key: "new/m/2026/03/02/x.parquet", new: .Some(4) },
+        Change { key: "_delete_retired/note.json", old: true },
+    ], made: ["new", "new/m", "new/m/2026", "new/m/2026/03", "new/m/2026/03/02"] }
+}
+const RID_: str = "backup-20260301-100000-0a1b2c3d"
+
+const BEFORE: str = "_delete_retired/note.json=note d/m/2026/03/01/10/both.parquet=older d/m/2026/03/01/10/gone.parquet=gone d/m/2026/03/01/10/stay.parquet=stay"
+const AFTER: str = "d/m/2026/03/01/10/add 1.parquet=added d/m/2026/03/01/10/both.parquet=newest d/m/2026/03/01/10/stay.parquet=stay new/m/2026/03/02/x.parquet=x..x"
+
+fn save(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = path.rfind("/") ?? 0
+    std.sys.Fs.make_dir_all(path[0..at].clone())?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    let done = try { std.sys.Fs.write_all(fd, std.bytes.of_str(text))?; std.sys.Fs.sync(fd, .Stable)? }
+    std.sys.Fs.close_quiet(move fd)
+    if done is .Err(e) { fail e.clone() }
+    // Its name and those of all directories above it.
+    let dir = path[0..at].clone()
+    loop {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if dir.is_empty() { "/" } else { dir }))?
+        if dir.is_empty() { return }
+        let up = dir.rfind("/") ?? 0
+        dir = dir[0..up].clone()
+    }
+}
+
+fn set_up() needs { std.sys.Fs } fails { std.sys.IoError, SwapFailed } {
+    for pair in BEFORE.split(" ") { let at = pair.find("=") ?? 0; save("$ROOT${pair[0..at]}", pair[at + 1..pair.len()].clone())? }
+    prepare_swap(ROOT)?
+    for (n, text) in [(0u64, "added"), (1, "newest"), (3, "x..x")] { save(staged_path(ROOT, n), text)? }
+}
+
+/// Every file below `dir` with its content, sorted.
+fn contents(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let open: Vec<str> = [dir[0..dir.len() - 1].clone()]
+    while (try open.pop()) is .Ok(d) {
+        for e in std.sys.Fs.list(d)? {
+            let path = "$d/${e.name}"
+            if e.kind == .Dir { open.push(path) } else { out.push("${path[dir.len()..path.len()]}=${std.text.from_utf8_lossy(std.sys.Fs.read(path)?)}") }
+        }
+    }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+fn as_io<T>(move r: Result<T, SwapFailed>) -> T fails { std.sys.IoError } {
+    match move r { .Ok(v) => v, .Err(e) => fail std.sys.IoError { kind: .Other { code: 5 }, path: e.text } }
+}
+
+fn start_new() needs { std.sys.Fs } fails { std.sys.IoError } {
+    set_up() catch { SwapFailed { text, .. } => fail std.sys.IoError { kind: .Other { code: 5 }, path: text }, e => fail e.clone() }
+}
+
+test "files are exchanged, and nothing is left beside them" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        set_up()?
+        swap(ROOT, some_changes())?
+        end_swap(ROOT)?
+        assert contents(ROOT)? == AFTER
+        assert settle_swap(ROOT)? == .Nothing && contents(ROOT)? == AFTER
+    }
+}
+
+test "an exchange that has not begun leaves everything as it was" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        set_up()?
+        assert settle_swap(ROOT)? == .Nothing && contents(ROOT)? == BEFORE
+        // What is left of an earlier attempt is not used.
+        set_up_again()?
+        assert contents(ROOT)? == BEFORE
+    }
+}
+fn set_up_again() needs { std.sys.Fs } fails { std.sys.IoError, SwapFailed } {
+    prepare_swap(ROOT)?
+    save(staged_path(ROOT, 7), "rest")?
+    prepare_swap(ROOT)?
+}
+
+/// The run is cut at each step, with several outcomes of a power loss each. The next start must find
+/// everything as before or everything exchanged.
+layer Exchange: std.sim.CutSweepTarget needs { std.sys.Fs, std.Log } {
+    fn setup() fails { std.sys.IoError } { start_new()? }
+    fn run() fails { std.sys.IoError } {
+        as_io(move try swap(ROOT, some_changes()))?
+        as_io(move try end_swap(ROOT))?
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let found = as_io(move try settle_swap(ROOT))?
+        let now = contents(ROOT)?
+        if found is .Nothing { now == BEFORE || now == AFTER } else { now == AFTER }
+    }
+}
+
+/// Every call that changes something fails from the `at`th on, or only that one. The number stands for
+/// the calls so far.
+layer Failing(at: u64, only: bool, move calls: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } { count_call(at, only, calls, from)?; std.sys.Fs.rename(from, to)? }
+    fn remove(path: str) fails { std.sys.IoError } { count_call(at, only, calls, path)?; std.sys.Fs.remove(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { count_call(at, only, calls, path)?; std.sys.Fs.remove_tree(path)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { count_call(at, only, calls, path)?; std.sys.Fs.create_dir_mode(path, mode)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { count_call(at, only, calls, "file")?; std.sys.Fs.sync(fd, how)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { count_call(at, only, calls, "file")?; std.sys.Fs.write_all(fd, bytes)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        // One failure alone comes late: the names are on the disk, and the caller is told that they are not.
+        if only { std.sys.Fs.sync_dir_os(dir)? }
+        count_call(at, only, calls, "dir")?
+        if !only { std.sys.Fs.sync_dir_os(dir)? }
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { count_call(at, only, calls, "new file")?; std.sys.Fs.open_mode_os(path, how, mode)? }
+    ..
+}
+
+fn count_call(at: u64, only: bool, calls: std.sync.Shared<std.sync.Atomic<u64>>, path: str) fails { std.sys.IoError } {
+    let n = calls.with({ c => c.fetch_add(1, .SeqCst) }) + 1
+    if at != 0 && (n == at || n > at && !only) { fail std.sys.IoError { kind: .Other { code: 5 }, path: path.clone() } }
+}
+
+/// The whole exchange with such calls: "" or why it failed.
+fn exchange_with(at: u64, only: bool) -> Option<SwapFailed> needs { std.sys.Fs, std.Log } {
+    let calls = std.sync.Shared.new_atomic<u64>(0)
+    provide { Failing(at, only, move calls) } {
+        if (try swap(ROOT, some_changes())) is .Err(e) { return .Some(e.clone()) }
+        if (try end_swap(ROOT)) is .Err(e) { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// "" when every cut of the target ended well.
+fn swept() -> str needs { std.sim.Disk, std.sim.CutSweepTarget } fails { std.sys.IoError } {
+    let sweep = std.sim.sim_fs_cut_sweep()?
+    if sweep.baseline() && sweep.passed() && sweep.edges() > 0 { "" } else { "baseline ${sweep.baseline()}, first at ${sweep.first_bad().0}" }
+}
+
+test "after a kill at any disk call, the start ends it one way or takes it back" {
+    for undo in [false, true] {
+        let (completed, taken_back, not_begun): (u64, u64, u64) = (0, 0, 0)
+        for at in 1..200u64 {
+            provide { std.sys.MemFs, std.Log.Null } {
+                set_up()?
+                if exchange_with(at, false) is .None { break }
+                if undo { save("$ROOT$STATE_DIR/$UNDO", "")? }
+                match settle_swap(ROOT)? {
+                    .Completed(j) => { assert j == some_changes() && contents(ROOT)? == AFTER && !undo; completed += 1 }
+                    .TakenBack(j) => { assert j == some_changes() && contents(ROOT)? == BEFORE && undo; taken_back += 1 }
+                    .Nothing => { let now = contents(ROOT)?; assert now == BEFORE || now == AFTER; not_begun += 1 }
+                }
+                assert settle_swap(ROOT)? == .Nothing
+            }
+        }
+        assert not_begun > 10 && (if undo { taken_back > 10 && completed == 0 } else { completed > 10 && taken_back == 0 })
+    }
+}
+
+test "one failing disk call either changes nothing or leaves the rest to the next start" {
+    let (early, late): (u64, u64) = (0, 0)
+    for at in 1..60u64 {
+        provide { std.sys.MemFs, std.Log.Null } {
+            set_up()?
+            // Some calls may fail, such as the one that creates a directory that is there.
+            let .Some(e) = exchange_with(at, true) else { continue }
+            if !e.begun {
+                // The caller goes on at once, with the old files.
+                early += 1
+                let _ = try clear_swap(ROOT)
+                assert contents(ROOT)? == BEFORE && !std.sys.Fs.exists("${ROOT}new")?
+            } else {
+                late += 1
+                // Without the journal the exchange had ended, and only that was not yet permanent.
+                let ended = !std.sys.Fs.exists("$ROOT$STATE_DIR/$JOURNAL")?
+                assert (settle_swap(ROOT)? is .Nothing) == ended && contents(ROOT)? == AFTER
+            }
+        }
+    }
+    assert early > 5 && late > 10
+}
+
+test "a journal that is damaged, missing or does not fit stops the start" {
+    let body = encode_journal(some_changes())
+    assert decode_journal(body) == .Some(some_changes())
+    for i in 0..body.len() {
+        let bad = body.clone()
+        bad[i] ^= 1
+        assert decode_journal(bad) is .None && decode_journal(body.view_of()[0..i].to_vec()) is .None
+    }
+    // In the middle of the exchange, with one or both copies damaged.
+    for (first, second, works) in [(true, false, true), (false, true, true), (true, true, false)] {
+        provide { std.sys.MemFs, std.Log.Null } {
+            stop_in_the_middle()?
+            for (damage, dir) in [(first, STATE_DIR), (second, OLD_DIR)] { if damage { std.sys.Fs.write("$ROOT$dir/$JOURNAL", b"junk")? } }
+            match try settle_swap(ROOT) {
+                .Ok(_) => assert works && contents(ROOT)? == AFTER
+                .Err(e) => assert !works && e.begun && e.text.contains("both copies of the journal")
+            }
+        }
+    }
+    provide { std.sys.MemFs, std.Log.Null } {
+        stop_in_the_middle()?
+        std.sys.Fs.remove("$ROOT$STATE_DIR/$JOURNAL")?
+        assert why_not().contains("Copy it back")
+        // Somebody has put a file where a restored one belongs.
+        stop_again()?
+        std.sys.Fs.write("${ROOT}new/m/2026/03/02/x.parquet", b"other")?
+        assert why_not().contains("a file that the restore does not know")
+        std.sys.Fs.remove("${ROOT}new/m/2026/03/02/x.parquet")?
+        std.sys.Fs.remove(staged_path(ROOT, 3))?
+        assert why_not().contains("the restored file is missing")
+    }
+}
+
+fn why_not() -> str needs { std.sys.Fs, std.Log } {
+    match try settle_swap(ROOT) { .Ok(_) => "it worked", .Err(e) => if e.begun { e.text.clone() } else { "not begun" } }
+}
+
+/// The old files are away, and no new one is in its place.
+fn stop_in_the_middle() needs { std.sys.Fs, std.Log } fails { std.sys.IoError, SwapFailed } {
+    set_up()?
+    for at in 1..200u64 {
+        let _ = exchange_with(at, false)
+        if std.sys.Fs.exists(old_path(ROOT, 4))? { return }
+        std.sys.Fs.remove_tree("/r")?
+        set_up()?
+    }
+}
+fn stop_again() needs { std.sys.Fs, std.Log } fails { std.sys.IoError, SwapFailed } {
+    std.sys.Fs.remove_tree("/r")?
+    stop_in_the_middle()?
+}
+
+test "an exchange that could not be completed does not begin" {
+    let good = "d/m/2026/03/01/10/"
+    for (number, change, why) in [
+        (0u64, Change { key: "$good\nx.parquet", new: .Some(5) }, "cannot hold its name"),
+        (0, Change { key: "../x.parquet", new: .Some(5) }, "cannot hold its name"),
+        (0, Change { key: "${good}add 1.parquet", new: .Some(6) }, "another size"),
+        (0, Change { key: "${good}add 1.parquet" }, "nothing would change"),
+        (0, Change { key: "${good}add 1.parquet", old: true }, "to replace is missing"),
+        (0, Change { key: "${good}stay.parquet", new: .Some(5) }, "a file is in its place"),
+        (0, Change { key: "d/m/2026", new: .Some(5), old: true }, "a directory is in its place"),
+        (3, Change { key: "${good}gone.parquet", new: .Some(4), old: true }, "in the list of the restore twice"),
+        (3, Change { key: "${good}add 1.parquet/x.parquet", new: .Some(4) }, "in the place of its directory"),
+        (3, Change { key: "$STATE_DIR/x", new: .Some(4) }, "a file of the restore itself"),
+        (2, Change { key: "${good}gone.parquet", new: .Some(4), old: true }, "missing or has another size"),
+    ] {
+        provide { std.sys.MemFs, std.Log.Null } {
+            set_up()?
+            let j = some_changes()
+            j.changes[number] = change.clone()
+            match try swap(ROOT, j) {
+                .Ok(_) => assert why == "it was refused"
+                .Err(e) => assert e.text.contains(why) && !e.begun
+            }
+            assert settle_swap(ROOT)? == .Nothing && contents(ROOT)? == BEFORE
+        }
+    }
+}
+
+test "what an exchange needs is not made through a link, nor over an exchange that has not ended" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/elsewhere")?
+        std.sys.Fs.make_dir_all("/r")?
+        std.sys.Fs.symlink("/elsewhere", "$ROOT$OLD_DIR")?
+        let done = try prepare_swap(ROOT)
+        assert done is .Err(e) && e.text.contains("is not a directory") && !e.begun
+    }
+    provide { std.sys.MemFs, std.Log.Null } {
+        stop_in_the_middle()?
+        // Nothing is deleted: the old files are nowhere else.
+        for done in [try prepare_swap(ROOT), try clear_swap(ROOT)] { assert done is .Err(e) && e.text.contains("has not ended") && e.begun }
+        assert settle_swap(ROOT)? is .Completed(_) && contents(ROOT)? == AFTER
+    }
+}
+
+test "a power loss at any step of an exchange leaves the old files or the new ones" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.Log.Null, Exchange } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 30
+        assert sweep.first_bad() == (0, false) && sweep.passed()
+    }
+}
+
+test "the old files come back whatever has happened to the new ones" {
+    for at in 34..70u64 { for damage in ["lost", "longer"] { for n in [0u64, 1, 3] {
+        provide { std.sys.MemFs, std.Log.Null } {
+            set_up()?
+            if exchange_with(at, false) is .None || !std.sys.Fs.exists("$ROOT$STATE_DIR/$JOURNAL")? { continue }
+            let key = "$ROOT${some_changes().changes[n].key}"
+            let at_place = !std.sys.Fs.exists(staged_path(ROOT, n))?
+            let path = if at_place { key } else { staged_path(ROOT, n) }
+            if damage == "lost" { std.sys.Fs.remove(path)? } else { std.sys.Fs.write(path, b"another text")? }
+            let stuck = why_not()
+            // Everything that was to be moved may have been moved already.
+            assert stuck.contains("$STATE_DIR/$UNDO") && stuck.contains("the restored file is missing or has another size")
+            save("$ROOT$STATE_DIR/$UNDO", "")?
+            assert settle_swap(ROOT)? is .TakenBack(_) && contents(ROOT)? == BEFORE
+        }
+    } } }
+}
+
+test "a journal that is lost is missed also when the restore only adds files" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        prepare_new_root()?
+        let j = Journal { backup_id: RID_, changes: [Change { key: "a/b/1", new: .Some(3) }, Change { key: "a/b/2", new: .Some(3) }] }
+        swap(ROOT, j)?
+        std.sys.Fs.remove("$ROOT$STATE_DIR/$JOURNAL")?
+        assert why_not().contains("Copy it back")
+        assert contents("${ROOT}a/")? == "b/1=one b/2=two"
+    }
+}
+fn prepare_new_root() needs { std.sys.Fs } fails { std.sys.IoError, SwapFailed } {
+    std.sys.Fs.make_dir_all("/r")?
+    prepare_swap(ROOT)?
+    save(staged_path(ROOT, 0), "one")?
+    save(staged_path(ROOT, 1), "two")?
+}
+
+test "a start where one disk call fails can be repeated" {
+    for undo in [false, true] { for at in 1..80u64 {
+        provide { std.sys.MemFs, std.Log.Null } {
+            set_up()?
+            let _ = exchange_with(42, false)
+            if undo { save("$ROOT$STATE_DIR/$UNDO", "")? }
+            let calls = std.sync.Shared.new_atomic<u64>(0)
+            let _ = provide { Failing(at, true, move calls) } { try settle_swap(ROOT) }
+            let _ = settle_swap(ROOT)?
+            assert contents(ROOT)? == (if undo { BEFORE } else { AFTER })
+        }
+    } }
+}
+
+test "an exchange works on the file system of this machine" {
+    for undo in [false, true] {
+        provide { std.sys.Host, std.Log.Null } {
+            let tmp = std.test.TempDir.with_prefix("arc-swap-")?
+            defer tmp.close() ?? ()
+            let root = "${tmp.path()}/"
+            save("${root}d/old", "old")?
+            save("${root}d/both", "before")?
+            prepare_swap(root)?
+            save(staged_path(root, 0), "after")?
+            save(staged_path(root, 2), "new")?
+            let j = Journal { backup_id: RID_, changes: [Change { key: "d/both", new: .Some(5), old: true }, Change { key: "d/old", old: true }, Change { key: "n/m/x", new: .Some(3) }] }
+            swap(root, j)?
+            assert contents("${root}d/")? == "both=after" && contents("${root}n/")? == "m/x=new"
+            if undo { save("$root$STATE_DIR/$UNDO", "")? }
+            let ended = settle_swap(root)?
+            assert (ended is .TakenBack(_)) == undo && contents(root)? == (if undo { "d/both=before d/old=old" } else { "d/both=after n/m/x=new" })
+            assert std.sys.Fs.exists("${root}n")? != undo && !std.sys.Fs.exists("$root$OLD_DIR")?
+        }
+    }
+}
