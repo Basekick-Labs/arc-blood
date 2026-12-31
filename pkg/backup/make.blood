@@ -1,5 +1,4 @@
-/// Making a backup: the data in it is the state of one moment, while the server goes on. `arc.db` is a
-/// little older.
+/// Making a backup: the data in it and `arc.db` are the state of one moment, while the server goes on.
 namespace backup
 
 /// What was asked for.
@@ -24,6 +23,23 @@ struct Waits {
     flush: std.time.Duration = std.time.seconds(30)
     /// For schema anchors that could not be written before.
     anchors: std.time.Duration = std.time.seconds(10)
+    /// For runs of continuous queries whose rows could not be published before.
+    runs: std.time.Duration = std.time.seconds(30)
+}
+
+/// Runs of continuous queries that `arc.db` counts as done although their rows are not in their database yet.
+pub service UnpublishedRuns {
+    /// Whether one writes to these databases. None means all.
+    fn any(databases: Vec<str>) -> bool fails { sql.Error };
+    /// Publishes them. Why that did not work, with the name of the query, or "".
+    /// From `end` on it begins no further one.
+    fn publish(databases: Vec<str>, end: u64) -> str;
+}
+
+/// For a server without continuous queries.
+pub layer UnpublishedRuns.None: UnpublishedRuns {
+    fn any(_databases: Vec<str>) -> bool fails { sql.Error } { false }
+    fn publish(_databases: Vec<str>, _end: u64) -> str { "" }
 }
 
 /// A new id. Go Arc makes the same.
@@ -37,7 +53,7 @@ fn new_id() -> str needs { std.sys.Clock, std.sys.Random } fails { CannotBackUp 
 /// stops there is no time to clean up, and what is there looks like after a kill: an incomplete run and
 /// links, which the next start removes.
 fn make_backup(w: Wanted, s: Settings, waits: Waits, version: str)
-    needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, ingest.Buffer, ingest.Schemas, wal.Wal, Operations, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, ingest.Buffer, ingest.Schemas, wal.Wal, Operations, UnpublishedRuns, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
     fails { CannotBackUp }
 {
     let end = std.sys.Clock.now().saturating_add(std.num.max(s.operation_timeout.ns, 0).to_u64())
@@ -91,37 +107,27 @@ priv fn halt(end: u64) -> Option<str> needs { std.sys.Clock } {
 }
 
 priv fn make(w: Wanted, s: Settings, waits: Waits, version: str, end: u64)
-    needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, ingest.Buffer, ingest.Schemas, wal.Wal, Operations, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, ingest.Buffer, ingest.Schemas, wal.Wal, Operations, UnpublishedRuns, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
     fails { CannotBackUp }
 {
     check_places()?
     let created_at = gocompat.rfc3339_nano(std.sys.Clock.wall().ns)
     write_index(w, s, created_at, "started") catch { e => fail CannotBackUp { text: "the destination takes no files: ${e.text}" } };
-    // Before the data: a continuous query that runs now writes its rows and then how far it is. An arc.db
-    // that is newer than the data would make a restored server leave those rows out.
-    if w.metadata {
-        copy_db(w.id, s.db_path, IMAGE_LIMIT, { || halt(end) })?
-        for path in s.other_dbs { std.Log.warn("This SQLite file is not in the backup, which only contains the one of auth.db_path", [.Str("backup_id", w.id), .Str("path", path)]) }
-    }
+    // Before anything is stored for it.
+    let real = if w.metadata { db_to_copy(s.db_path)? } else { "" }
+    if w.metadata { for path in s.other_dbs { std.Log.warn("This SQLite file is not in the backup, which only contains the one of auth.db_path", [.Str("backup_id", w.id), .Str("path", path)]) } }
     let config = w.config && !s.config_path.is_empty()
     if config { copy_config(w.id, s.config_path, { || halt(end) })? }
     store_rows(w.databases, waits.rows, end)?
-
-    let taken: Option<Taken> = .None
-    let copied: Vec<Copied> = []
-    {
-        let hold = compaction.FileLocks.hold("", at_most(waits.hold, end)) catch {
-            compaction.Busy { reason, .. } => fail CannotBackUp { text: "compaction, a delete or retention did not end in time: $reason" }
-            std.tasks.Cancelled {} => fail CannotBackUp { text: "the server stops" }
+    let (t, copied) = if !w.metadata { copy_data(w, waits, end)? } else {
+        try {
+            provide { sql.sqlite.Open(real, readers: 0, busy_ms: 5000) } { copy_with_db(w, real, waits, end)? }
+        } catch {
+            CannotBackUp { text } => fail CannotBackUp { text }
+            std.sys.IoError { kind, path: at } => fail CannotBackUp { text: "arc.db cannot be copied: $at: ${kind.message()}" }
+            e => fail CannotBackUp { text: "arc.db cannot be copied: $e" }
         }
-        defer compaction.FileLocks.release(move hold)
-        let t = take(hold, w, waits, end)?
-        // Without links only the hold keeps the files.
-        if !t.linked { copied = copy_all(w.id, t, end)? }
-        taken = .Some(t)
     }
-    let .Some(t) = taken else { return }
-    if t.linked { copied = copy_all(w.id, t, end)? }
     remove_links(w.id)
 
     let files = copied.filter { c => !storage.is_reserved_root_dir(table_of(c.path).0) }
@@ -152,6 +158,70 @@ priv fn make(w: Wanted, s: Settings, waits: Waits, version: str, end: u64)
     write_index(w, s, created_at, "complete") catch { e => {
         std.Log.warn("The backup is complete, but its index.json still says \"started\"", [.Str("backup_id", w.id), .Str("error", e.text)])
     } };
+}
+
+/// Keeps compactions, deletes, retention and the publishing of continuous queries away.
+priv fn hold_files(waits: Waits, end: u64) -> compaction.Hold needs { compaction.FileLocks, std.sys.Clock } fails { CannotBackUp } {
+    compaction.FileLocks.hold("", at_most(waits.hold, end)) catch {
+        compaction.Busy { reason, .. } => fail CannotBackUp { text: "compaction, a delete or retention did not end in time: $reason" }
+        std.tasks.Cancelled {} => fail CannotBackUp { text: "the server stops" }
+    }
+}
+
+priv fn copy_data(w: Wanted, waits: Waits, end: u64) -> (Taken, Vec<Copied>)
+    needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, ingest.Buffer, ingest.Schemas, Operations, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { CannotBackUp }
+{
+    let hold = hold_files(waits, end)?
+    let (t, copied) = {
+        defer compaction.FileLocks.release(move hold)
+        take_data(hold, w, waits, end)?
+    }
+    if t.linked { copied = copy_all(w.id, t, end)? }
+    (t, copied)
+}
+
+/// Without links only the hold keeps the files, so then they are copied here.
+priv fn take_data(hold: compaction.Hold, w: Wanted, waits: Waits, end: u64) -> (Taken, Vec<Copied>)
+    needs { storage.Storage, compaction.OpenJobs, ingest.Buffer, ingest.Schemas, Operations, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { CannotBackUp }
+{
+    let t = take(hold, w, waits, end)?
+    let copied: Vec<Copied> = if t.linked { [] } else { copy_all(w.id, t, end)? }
+    (t, copied)
+}
+
+/// The files and the open `arc.db`, both from under one hold. A run of a continuous query notes in `arc.db` that its rows are to
+/// be published, and has the lock of its destination from before that until they are. So under the hold only a run whose
+/// publishing failed can be noted. A restored server would not find its rows, so it is published first, or there is no backup.
+priv fn copy_with_db(w: Wanted, real: str, waits: Waits, end: u64) -> (Taken, Vec<Copied>)
+    needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, ingest.Buffer, ingest.Schemas, Operations, UnpublishedRuns, sql.Db, sql.sqlite.Sqlite, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    fails { CannotBackUp, sql.Error, std.sys.IoError }
+{
+    let until = std.num.min(end, std.sys.Clock.now().saturating_add(waits.runs.ns.to_u64()))
+    let why = ""
+    loop {
+        let db = DbState { image: .None, transaction: .None }
+        let got: Option<(Taken, Vec<Copied>)> = .None
+        {
+            let hold = hold_files(waits, end)?
+            defer compaction.FileLocks.release(move hold)
+            db = take_db(IMAGE_LIMIT)?
+            // After the state was taken: what is noted in it is still noted now.
+            if !UnpublishedRuns.any(w.databases)? { got = .Some(take_data(hold, w, waits, end)?) }
+        }
+        if move got is .Some((t, copied)) {
+            write_db(w.id, real, move db, { || halt(end) })?
+            if t.linked { copied = copy_all(w.id, t, end)? }
+            return (t, copied)
+        }
+        drop_db(move db)
+        // The reason of the last try, and not that no time was left for another one.
+        if !why.is_empty() && std.sys.Clock.now() >= until { fail CannotBackUp { text: "$why. A backup would lack them. The next run of the query and the next start of Arc try again; a backup without arc.db (include_metadata=false) can be made now" } }
+        // Without the hold, because it takes the lock of the destination.
+        why = UnpublishedRuns.publish(w.databases, until)
+        if why.is_empty() { continue }
+        if std.tasks.scope_cancelled() { fail CannotBackUp { text: "the server stops" } }
+        std.tasks.sleep(at_most(std.time.millis(500), until)) catch { _ => fail CannotBackUp { text: "the server stops" } };
+    }
 }
 
 /// `wait`, or what is left until `end`.
