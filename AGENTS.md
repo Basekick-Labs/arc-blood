@@ -76,7 +76,7 @@ Not assigned yet: MQTT, backup, Iceberg, Flight SQL, tiering, audit log, cluster
 3. Write the two review tables: which configurations reach the new code (including each new key at a non-default value), and what the change altered that other code relied on. Then get one deep review with those tables, and fix what it finds.
 4. Run `blood check`, `blood lint`, `blood test --all-reaching`, build the binary and exercise the change in it.
 5. Open the PR with the tables and test results. Squash-merge it when CI is green.
-   - The branch does not have to contain the newest commit of main. Rebase and wait for CI again only when main has since changed a package that your PR changes or depends on, or `app/`, `conformance/`, `workspace.blood` or `.github/` while your PR touches the same one. `package.lock` alone does not count, unless it conflicts.
+   - The branch does not have to contain the newest commit of main. When all three jobs are green and GitHub reports no conflict, merge, also when main has moved since. Rebase and wait for CI again only when there is a conflict, or when you know that a merged PR changed something yours calls.
    - After merging, watch the CI run of your commit on main. If it fails, fixing or reverting it comes before other work.
 
 Branches: `feat/...`, `fix/...`, `docs/...`. Commits: `feat(scope): description`. No attribution lines.
