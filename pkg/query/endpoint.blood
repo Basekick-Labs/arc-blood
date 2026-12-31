@@ -12,10 +12,6 @@ pub struct Engine {
 
 const QUERY: u32 = 500
 
-/// The answer is held in memory until the server can stream it, and one value can take many times
-/// its size in DuckDB.
-const MAX_ANSWER: u64 = 268435456
-
 pub fn routes(mut b: server.Routes) fails { server.RouteError } {
     b.add(.Post, "/api/v1/query", QUERY, .ReadAnywhere)?
 }
@@ -64,7 +60,7 @@ fn run_query(engine: Engine, mut req: server.Request, started: Started) -> serve
     }
     let cancel = req.cancel.share()
     defer cancel.release()
-    match try answer(engine.db, sql, engine.timeout, cancel, started) {
+    match try answer(engine.db, mut req, sql, engine.timeout, cancel, started) {
         .Ok(response) => response,
         .Err(e) => match e.kind {
             .Timeout => failed(504, "Query timed out", started),
@@ -96,8 +92,9 @@ fn vanished(started: Started) -> server.Response needs { duckdb.Native } {
     r
 }
 
-/// Runs a checked statement and writes the whole answer.
-fn answer(db: duckdb.Db, sql: str, timeout: std.time.Duration, cancel: server.Cancel, started: Started) -> server.Response needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+/// Runs a checked statement and sends its rows as they are read. Until the first rows are known to be
+/// good, a failure still has its own status.
+fn answer(db: duckdb.Db, mut req: server.Request, sql: str, timeout: std.time.Duration, cancel: server.Cancel, started: Started) -> server.Response needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
     let conn = duckdb.acquire_until(db, left(timeout, started), || -> bool { cancel.reason() is .Some(_) })?
     defer duckdb.release(move conn)
     let rows = duckdb.query_until(conn, sql, left(timeout, started), || -> bool { cancel.reason() is .Some(_) })?
@@ -106,34 +103,65 @@ fn answer(db: duckdb.Db, sql: str, timeout: std.time.Duration, cancel: server.Ca
         let (status, why) = refusal
         return failed(status, why, started)
     }
+    let first = duckdb.next(rows)
+    if first is .Some(chunk) {
+        if overflow(rows.columns, chunk, chunk.rows, 0) is .Some(why) { return failed(400, why, started) }
+        if !all_decoded(chunk.columns) { return failed(500, "arrow query failed: a value could not be read", started) }
+    }
+    send_answer(mut req, rows, first, timeout, cancel, started)
+}
+
+/// The answer from its start. `first` is the chunk that was read before.
+fn send_answer(mut req: server.Request, rows: duckdb.Rows, first: Option<duckdb.Chunk>, timeout: std.time.Duration, cancel: server.Cancel, started: Started) -> server.Response needs { duckdb.Native } {
     let out = ""
     push_head(mut out, rows.columns)
+    let head = server.Response.json(200, out)
+    head.add_header("Vary", "Accept-Encoding")
+    let w = req.stream(move head, [])
+    let sent = try send_rows(mut w, rows, first, timeout, cancel, started)
+    match sent {
+        .Ok(_) => w.finish([]),
+        // The rest would not arrive, and what did must not look whole.
+        .Err(_) => w.abort(),
+    }
+}
+
+/// Sends every row and the end of the answer. A failure on the way is named there, as in Go Arc:
+/// `truncated` is true, with the reason.
+fn send_rows(mut w: server.Stream, rows: duckdb.Rows, first: Option<duckdb.Chunk>, timeout: std.time.Duration, cancel: server.Cancel, started: Started) needs { duckdb.Native } fails { server.ClientGone } {
     let count: u64 = 0
     let cut: Option<str> = .None
-    while duckdb.next(rows) is .Some(chunk) {
-        if overflow(rows.columns, chunk, chunk.rows, count) is .Some(why) {
-            if count == 0 { return failed(400, why, started) }
-            cut = .Some(mask_quoted(why))
-            break
-        }
-        if !all_decoded(chunk.columns) { return failed(500, "arrow query failed: a value could not be read", started) }
-        // The query itself has ended, but writing a large answer takes time too.
-        if left(timeout, started) is .For(rest) && rest.ns <= 0 {
-            cut = .Some("stream cancelled at row $count: context deadline exceeded")
-            break
-        }
-        if cancel.reason() is .Some(_) {
-            cut = .Some("stream cancelled at row $count: context canceled")
-            break
-        }
-        if out.len > MAX_ANSWER { return failed(501, "answers of more than ${MAX_ANSWER >> 20} MiB are not available yet", started) }
-        push_rows(mut out, rows.columns, chunk, count)
-        count += chunk.rows
+    if first is .Some(chunk) {
+        cut = send_chunk(mut w, rows, chunk, count, timeout, cancel, started)?
+        if cut is .None { count += chunk.rows }
     }
-    push_tail(mut out, count, started.elapsed_ms(), started.timestamp(), cut)
-    let r = server.Response.json(200, out)
-    r.add_header("Vary", "Accept-Encoding")
-    r
+    while cut is .None && duckdb.next(rows) is .Some(chunk) {
+        cut = send_chunk(mut w, rows, chunk, count, timeout, cancel, started)?
+        if cut is .None { count += chunk.rows }
+    }
+    let tail = ""
+    push_tail(mut tail, count, started.elapsed_ms(), started.timestamp(), cut)
+    w.write(std.bytes.of_str(tail).view_of())?
+    w.flush()?
+}
+
+/// Sends the rows of one chunk, all or none. The answer is why it sent none. `count` is how many rows
+/// were sent before.
+fn send_chunk(mut w: server.Stream, rows: duckdb.Rows, chunk: duckdb.Chunk, count: u64, timeout: std.time.Duration, cancel: server.Cancel, started: Started) -> Option<str> needs { duckdb.Native } fails { server.ClientGone } {
+    match cancel.reason() {
+        .None => {}
+        .Some(.ClientGone) => fail server.ClientGone {}
+        .Some(.Stopping) => return .Some("stream cancelled at row $count: context canceled")
+    }
+    // The query itself has ended, but sending a large answer takes time too.
+    if left(timeout, started) is .For(rest) && rest.ns <= 0 { return .Some("stream cancelled at row $count: context deadline exceeded") }
+    if overflow(rows.columns, chunk, chunk.rows, count) is .Some(why) { return .Some(mask_quoted(why)) }
+    if !all_decoded(chunk.columns) { return .Some("a value could not be read after row $count") }
+    let out = ""
+    push_rows(mut out, rows.columns, chunk, count)
+    w.write(std.bytes.of_str(out).view_of())?
+    w.flush()?
+    .None
 }
 
 /// What is left of the one time limit for waiting and running.
