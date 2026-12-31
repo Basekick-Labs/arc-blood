@@ -174,7 +174,7 @@ Full table means the trimmed, upper-cased text, after an optional `WHERE `, is `
 - Take the time range of `SELECT * FROM t WHERE <where>` with the query unit's extractor, widen it by 1 h, keep files whose `YYYY/MM/DD/HH/` or `YYYY/MM/DD/` path overlaps. Unknown path shapes are kept (`delete_window.go:58-122`).
 - `now()` is pinned only on a cluster that records deletes; otherwise DuckDB reads it in each statement. `current_timestamp`, `localtimestamp`, `current_date`, `current_time`, `localtime` mean a **column** if any file or the schema anchor has one by that name, otherwise the pinned time (`delete_time_keywords.go`). If that cannot be decided: 503.
 - Count in groups of 64 files (`delete_window.go:212`): `SELECT filename, COUNT(*) FROM read_parquet([...], hive_partitioning=false, filename=true, union_by_name=true) WHERE ... GROUP BY filename HAVING COUNT(*)>0`. When a group fails to bind, retry it with one file that did bind added for its schema; with no such file, it matches nothing.
-- Use a connection with `parquet_metadata_cache=false` and discard it after.
+- Use a connection with `parquet_metadata_cache=false` and discard it after. The port leaves the setting out for the counts: the settings of its database are locked. The footers then stay in DuckDB's cache, inside its `memory_limit`, until it needs the memory.
 
 ### 4.5 Rewrite (`delete.go:1452-1711`), one at a time per process
 
