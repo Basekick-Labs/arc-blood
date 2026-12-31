@@ -1,0 +1,85 @@
+# Conformance harness: spec
+
+Status: written, and recorded from Go Arc `047188b2`. Everything marked *observed* was seen by running it. Paths are in the Go repository unless they start with `conformance/`.
+
+## What it decides
+
+A unit's behaviour counts as ported when its cases are marked `pass` and `conform.py check` exits 0 in CI. The harness compares:
+
+| Part | Compared | Not compared |
+|---|---|---|
+| Status | exactly | |
+| Headers | every header, names without case, values exactly, extras reported | `Date`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive` |
+| Framing | the client rejects bad lengths and chunks; the golden file records `length` or `chunked` | which of the two is used |
+| Trailers | exactly | |
+| Body | byte for byte after masking, so member order, number form and escaping count | masked values (their form is checked) |
+| Files under `data/arc` | names (flush time masked), and for others than Parquet their text | |
+| Parquet | schema, rows in file order, compression, per-column statistics and null counts, row groups, key-value metadata | column order in data files; the `ARROW:schema` value (presence only); `created_by`, format version and encodings are shown as notes with `-v` |
+| Reading each other's data | the engine under test on Go's directory; Go on the engine's directory when `--go` is given | |
+
+A mask applies only to a value of the right form, and clocks must be within 15 minutes of now (plus a declared offset, for expiry). A timestamp with extra digits, a local-time clock or a number sent as a string therefore shows as a difference.
+
+## What an engine must do
+
+1. Read `ARC_*` environment variables as Go does: prefix `ARC_`, dots to underscores (`internal/config/config.go:1437`).
+2. Use the relative path defaults, from the working directory: `./data/arc`, `./data/arc.db`, `./.tmp` (`config.go:2902`, `:2992`, `:2894`). The harness sets no path, so each case is isolated by its directory.
+3. Answer `GET /ready` with 200 within 30 s of the start.
+4. Install `ARC_AUTH_BOOTSTRAP_TOKEN` as the admin token, id 1 (`cmd/arc/main.go:1916`).
+5. On SIGTERM flush what it buffered and exit with status 0 within 45 s.
+
+Until config and auth exist, almost every case stays `todo`: the bootstrap token and `POST /api/v1/write/line-protocol/flush` are used everywhere.
+
+## Design choices
+
+- **One server per case.** Go Arc is ready in under a second and stops in under 0.1 s (*observed*), so 41 cases take about 5 s with 6 jobs. Token ids and counters need no masking.
+- **Recorded answers are the default**, so contributors and CI need no Go toolchain. `--live` and `--reference` check the recordings themselves.
+- **Text comparison, not parsed JSON.** Go writes `fiber.Map` members in alphabetical order and structs in field order; parsing would hide that. When only the text differs the report says so.
+- **A separate HTTP client.** Python's drops trailers and tidies paths.
+- **DuckDB CLI as the neutral Parquet reader**, with values cast to text, because its JSON output rounds decimals and large integers.
+
+## Behaviour the recordings pinned (*observed*)
+
+Things an implementer would probably get wrong:
+
+1. Six security headers are on every answer, errors and 204 included; HSTS only with TLS (`internal/api/server.go:1196`). Query answers built by the Arrow path add `Vary: Accept-Encoding`; query errors do not.
+2. An unknown path is 401 without a token and 404 `{"error":"Cannot GET /nope"}` with one. A wrong method is 405 `{"error":"Method Not Allowed"}` with `Allow: GET, HEAD`, before any authentication on `/health`.
+3. Paths ignore case and a trailing slash (`/HEALTH`, `/health/` are 200); `//health` is 404.
+4. `Bearer` and `Token` are matched with their exact case. Any other `Authorization` value is itself the token, so `bearer x` is 401. An `Authorization` header wins over `x-api-key` and `?p=` (`internal/auth/middleware.go:234`).
+5. A JSON body without a Content-Type is 400 `Invalid request body: Unprocessable Entity`. Go's JSON error texts reach the client (`invalid character 'b' looking for beginning of object key string`), and so does the struct name in `cannot unmarshal number into Go struct field QueryRequest.sql of type string`.
+6. Query errors keep the answer's shape: `"success":false,"columns":null,"data":null,"row_count":0`, no `types`, `error` last.
+7. A table that does not exist is 200 with no columns and no rows, not an error.
+8. A HUGEINT or DECIMAL beyond int64 is 400, not a rounded number. NaN and infinities are `null`; `-0.0` is `-0`; `1e300` is written in full digits. DATE is `2024-02-29T00:00:00Z`; an INTERVAL is a JSON object inside a string; lists, structs and maps are strings too.
+9. Query cells do not escape `<`, `>` and `&`; error texts written by the other JSON path do (`\u003cnil\u003e`).
+10. Line protocol: an unparseable line is skipped and the rest is written with 204. Only a body with no valid line is 400. A timestamp that is not a number is replaced by the receive time.
+11. `v=1i` followed by `v=1.5` in one request stores 1 and 1, silently. In separate requests each type gets its own file, and a query returns the widest type.
+12. A backslash before `=` in a tag key is kept: `k\=2=a` is the key `k\` with the value `2=a`.
+13. The `u` suffix is stored as a signed INT64.
+14. A MessagePack batch with one bad item is 400 `partial write`, and the others are written.
+15. The first flush of a measurement also writes `_schema/<db>/<measurement>.parquet`: no rows, `time` first, then tags, then fields by name, and the key `arc:schema_complete` = `true`.
+16. Data files order their columns by Go map iteration: it changes from run to run, so any order is conforming.
+17. `POST /api/v1/databases` leaves `<name>/.arc-database`, containing `{"created_at":"..."}`.
+
+## Coverage
+
+| File | Cases | Covers |
+|---|---:|---|
+| `health.toml` | 4 | health, readiness, routing, auth off |
+| `auth.toml` | 8 | credentials, verify, token routes, expiry, permissions, SQLite file shared by both engines |
+| `lineprotocol.toml` | 10 | types, escapes, partitions, the three routes, refusals, gzip, type conflicts, receive time, stats, shutdown flush |
+| `msgpack.toml` | 8 | columnar, row, batch, time units, refusals, gzip and zstd, default database, spec and stats |
+| `query.toml` | 6 | type rendering, refusals, SELECT shapes, SHOW, measurement routes, auth and gzip |
+| `databases.toml` | 5 | create, list, names, deletion |
+
+Not covered yet: `/api/v1/query/msgpack` and Arrow IPC answers (they need a decoder), Prometheus remote write, imports, `/metrics`, `/api/v1/logs`, WAL recovery after a kill (the `restart = "kill"` step exists), compaction, retention, deletes by row, S3 and Azure, clusters, TLS, load and concurrency.
+
+## Slices
+
+1. Harness, tests of the harness, 41 cases and their recordings. **Done.**
+2. CI: run `test_conform.py` and `check --bin target/arc` with the pinned DuckDB CLI.
+3. Decode MessagePack query answers; compare Arrow IPC answers by schema and rows.
+4. WAL cases with `restart = "kill"`; compaction and retention cases with their units.
+5. S3 against a local SeaweedFS.
+6. Import, Prometheus remote write, metrics names.
+7. Generated line protocol and SQL, compared with `--live`.
+
+Each unit owner adds cases to their own file and records them; the harness changes only here.
