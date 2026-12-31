@@ -82,6 +82,11 @@ Used by DELETE, retention and the deletion of a database.
 - **Reading does not.** While there are cold rows and `tiered_storage.cold.*` names the store, queries read them, whatever the license or `tiered_storage.enabled` says.
 - Cold rows, but no usable cold store in the settings: queries of these tables answer 503 and name the setting. Other tables work.
 - A move that has reached `switched` is finished in any case.
+- **Retention, DELETE and the deletion of a database** reach moved files as well, by section 3, with or without a license. When the cold store does not answer or is not in the settings, they say so and never report success while cold rows remain: DELETE with 207 and `cold_not_examined`, retention with an error in its run, and the deletion of a database is refused.
+- **At the start** the server warns when tiering is on without a license: no more files are moved, and how many are in cold.
+
+**Moving files back (proposal, needs a decision).** Go Arc has no such way: `migrate` takes only hot to cold, and `hot_only` leaves moved files where they are. Here `POST /api/v1/tiering/migrate` with `from_tier` `cold` and `to_tier` `hot` would do it, by admins and without a license, so that nobody depends on one to get their data back. It is a move in the other direction with the same steps:
+the state `returning`, the download to a file that a listing does not show, the check of its size, one transaction that deletes the `cold` row, and only then the object. It needs free disk space, so it asks the disk gate first, and the age rule must not move the file away again: the database has to be `hot_only`, or the request is refused.
 
 ## 5. When `arc.db` is not the one that made the objects
 
