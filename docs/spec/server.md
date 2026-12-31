@@ -120,9 +120,9 @@ In the port no public path looks at the token, so a longer body gets 401 there e
 
 - Signals: INT, TERM, QUIT. Budget: `server.shutdown_timeout`, 30 s when not positive. Hooks run first, then components; each group by ascending priority; the first error makes the exit code 1.
 - Ready flag off (5), Flight SQL (9), HTTP server (10), then buffers (30), WAL (35 purge only after a clean flush, 40 close), schedulers (45), cluster and tiering (50), auth (70), storage (80), database (90).
-- HTTP: `force = budget/5`, clamped to 100 ms..2 s; `grace = budget - 2 x force`. Stop accepting; close idle connections; connections that never sent a request close when 5 s old or when grace ends. At the end of grace cancel running requests, wait `force`, close the connections, wait `force`, else fail with `server shutdown failed: requests still running after their queries were cancelled and their connections closed`.
+- HTTP: `force = budget/5`, clamped to 100 ms..2 s; `grace = budget - 2 x force`. Stop accepting; close idle connections; connections that never sent a request close when 5 s old or when grace ends. At the end of grace cancel running requests, wait `force`, close the connections, wait `force`, else log that requests were still running and what is lost, and end with exit code 1.
 - A request that arrives whole after the cancel, or still waits for a worker then, gets 503 `{"error":"Server shutting down"}`. `/ready*` answers 503 from the signal on.
-- A client that closes only its sending side counts as gone: its request is cancelled, as in Go, and the answer is still written. Pipelined requests that had arrived whole are all served.
+- A client that closes only its sending side counts as gone: its request is cancelled, as in Go, and the answer is still written. Pipelined requests that had arrived whole are all served; one that breaks off gets 400.
 - In the port, the app then cancels and joins background tasks, and closes the metadata database last.
 
 ## 11. Slices
@@ -130,5 +130,5 @@ In the port no public path looks at the token, so a longer body gets 401 there e
 1. Loop, workers, routing, refusals, security headers, buffered responses, `authenticate`/`authorize` seams, `/health` and `/ready*`, shutdown. `app/` switches to it.
 2. Streaming writer, trailers, abort, client-gone cancel. Done.
 3. CORS, encoded bodies, unauthenticated limit, derived connection limit.
-4. Counters for metrics and request logging.
+4. Request logging (done; core.md, section 4) and counters for metrics.
 5. TLS 1.3 with `tls.awslc`.

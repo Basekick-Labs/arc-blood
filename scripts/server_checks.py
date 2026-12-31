@@ -7,6 +7,7 @@
 The parts run at the same time, each with its own server. Latency limits are wide, so that a busy
 machine passes; they catch a loop that waits for a client or a worker.
 """
+import json
 import os
 import resource
 import signal
@@ -28,17 +29,26 @@ def ok(name, good, info=""):
 
 
 class Server:
-    def __init__(self, host="127.0.0.1", workers=8, read=3000, write=3000, idle=5000, stop=10000, body=1 << 30, connections=10000, unknown=0):
+    def __init__(self, host="127.0.0.1", workers=8, read=3000, write=3000, idle=5000, stop=10000, body=1 << 30, connections=10000, unknown=0, silent_log=False):
         args = [host, workers, read, write, idle, stop, body, connections, unknown]
-        self.process = subprocess.Popen([BINARY, *map(str, args)], stderr=subprocess.PIPE, text=True)
+        self.process = subprocess.Popen([BINARY, *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.port = int(self.process.stderr.readline().split()[1])
         self.lines = []
         self.signalled = False
         threading.Thread(target=self._read, daemon=True).start()
+        if not silent_log:
+            threading.Thread(target=self._read_log, daemon=True).start()
 
     def _read(self):
         for line in self.process.stderr:
             self.lines.append(line.strip())
+
+    def _read_log(self):
+        """Log lines as `log LEVEL COMPONENT: MESSAGE key=value ...`."""
+        for line in self.process.stdout:
+            e = json.loads(line)
+            fields = "".join(f" {k}={v}" for k, v in e.items() if k not in ("level", "component", "message", "time"))
+            self.lines.append(f"log {e['level']} {e['component']}: {e['message']}{fields}")
 
     def saw(self, text, seconds=5):
         end = time.time() + seconds
@@ -266,6 +276,8 @@ def unknown_callers():
     c = Client(s.port)
     big = b"a" * 500000
     ok("a caller with a token may send more", c.ask("/echo", method="POST", body=big, extra="X-Api-Key: good\r\n")[2] == big)
+    lines = [x for x in s.lines if "without a valid credential" in x]
+    ok("bodies refused for their length get one line a minute", len(lines) == 1 and lines[0].endswith("method=GET path=/health content_length=1001 limit=1000") and not s.saw("status=401", 0.1), s.lines)
     ok("the limit ends with the request", c.ask("/health", body=b"a" * 1000)[0] == 200 and c.ask("/echo", method="POST", body=big, extra="X-Api-Key: good\r\n")[2] == big)
     s.stop("unknown callers")
 
@@ -275,8 +287,8 @@ def threads():
     if sys.platform != "linux" or os.getuid() == 0:
         return
     command = [BINARY, "127.0.0.1", "8", "3000", "3000", "3000", "3000", "1000", "10", "0"]
-    # Eight workers and the main thread need nine.
-    for most in (1, 4, 8):
+    # Eight workers, the writer of the log and the main thread need ten.
+    for most in (1, 4, 9):
         p = subprocess.Popen(["prlimit", f"--nproc={most}", *command], stderr=subprocess.PIPE, text=True)
         try:
             text = p.communicate(timeout=20)[1]
@@ -479,6 +491,114 @@ def streams():
     s.stop("endless stream")
 
 
+def log_lines():
+    s = Server(body=1000, read=700, connections=6, workers=2, stop=1000)
+    plain = b"Content-Length: 0\r\n\r\n"
+    late = b"POST /own" + HOST + b"X-Api-Key: less\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n"
+    # The lines of Go Arc for the same requests, without the times.
+    cases = [
+        ("no route", b"GET /nope?q=1" + HOST + b"X-Api-Key: a\r\n\r\n", "error server: Request error error=Cannot GET /nope status=404 method=GET path=/nope"),
+        ("wrong method", b"POST /open" + HOST + b"X-Api-Key: a\r\n" + plain, "error server: Request error error=Method Not Allowed status=405 method=POST path=/open"),
+        ("too large", b"POST /echo" + HOST + b"Content-Length: 5000\r\n\r\n", "error server: Request error error=Request Entity Too Large status=413 method=POST path=/echo"),
+        ("bad header", b"GET /x HTTP/1.1\r\nHost x\r\n\r\n", "error server: Request error error=error when reading request headers status=400 method=GET path=/"),
+        ("half a request", b"GET /hea", "error server: Request error error=Request Timeout status=408 method=GET path=/"),
+        ("no token", b"POST /own" + HOST + plain, "warn server: HTTP request error method=POST path=/own status=401 duration_ms="),
+        ("bad token", b"GET /open?x=1" + HOST + b"X-Api-Key: bad\r\n\r\n", "warn server: HTTP request error method=GET path=/open status=401 duration_ms="),
+        ("late refusal", late, "warn server: HTTP request error method=POST path=/own status=401 duration_ms="),
+    ]
+    head = b"GET /hea"
+    body = b"POST /echo" + HOST + b"Content-Length: 10\r\n\r\nabc"
+    chunk = b"POST /echo" + HOST + b"Transfer-Encoding: chunked\r\n\r\n5\r\nab"
+    broken = "error server: Request error error=%s status=400 method=%s path=%s"
+    cases += [
+        ("broken off in the head", head, broken % ("error when reading request headers", "GET", "/")),
+        ("broken off in the body", body, broken % ("unexpected EOF", "POST", "/echo")),
+        ("broken off in a chunk", chunk, broken % ("unexpected EOF", "POST", "/echo")),
+    ]
+    for name, data, line in cases:
+        s.lines.clear()
+        c = Client(s.port)
+        c.send(data)
+        if data is late:
+            c.file.readline(), c.file.readline()
+            c.send(b"write")
+        if name.startswith("broken"):
+            c.socket.shutdown(socket.SHUT_WR)
+        status = c.answer()[0]
+        ok(f"answer: {name}", str(status) in line, status)
+        c.close()
+        ok(f"log: {name}", s.saw("log " + line) and len([x for x in s.lines if x.startswith("log ")]) == 1, s.lines)
+    s.lines.clear()
+    s.ask("/open")
+    ok("no line for a good answer", not s.lines, s.lines)
+    for name, data in (("nothing", b""), ("an empty line", b"\r\n")):
+        c = Client(s.port)
+        c.send(data)
+        c.socket.shutdown(socket.SHUT_WR)
+        ok(f"a connection that ends after {name} is only closed", c.closed() and not s.lines, s.lines)
+    c = Client(s.port)
+    ok("a silent connection is only counted", c.answer()[0] == 408 and s.saw("without sending a request") and s.saw("timed_out=1") and not s.saw("Request error", 0.1), s.lines)
+    held = [Client(s.port) for _ in range(6)]
+    [c.ask("/health") for c in held]
+    ok("and so is one above the limit", Client(s.port).answer()[0] == 503)
+    held[0].request("/wait/60000")
+    time.sleep(0.2)
+    s.stop("log lines", 1)
+    ok("the end with a running handler is in the log", s.saw("log error server: Shutdown time is over"), s.lines)
+
+    s = Server(connections=2)
+    held = [Client(s.port) for _ in range(2)]
+    [c.ask("/health") for c in held]
+    for _ in range(3):
+        Client(s.port).answer()
+    s.stop("counts at the end")
+    ok("connections above the limit are counted", sum(int(x.rsplit("=", 1)[1]) for x in s.lines if "refused=" in x) == 3, s.lines)
+
+    # Nobody reads the log: its pipe is full after some hundred lines.
+    s = Server(silent_log=True)
+    c = Client(s.port)
+    for _ in range(3000):
+        Client(s.port).send(b"GET /x HTTP/1.1\r\nHost x\r\n\r\n")
+    ok("a log that nobody reads does not stop the connections", c.ask("/health")[0] == 200)
+    start = time.time()
+    s.stop("a log that nobody reads")
+    ok("and does not hold up the end", time.time() - start < 3, time.time() - start)
+    # A reader that takes each line slowly, with thousands of them waiting: half of them come from
+    # the workers, half from the connections.
+    s = Server(silent_log=True, workers=2)
+    for _ in range(1500):
+        s.ask("/own", method="POST", body=b"")
+        Client(s.port).send(b"GET /x HTTP/1.1\r\nHost x\r\n\r\n")
+
+    def slowly():
+        while os.read(s.process.stdout.fileno(), 512):
+            time.sleep(0.4)
+
+    threading.Thread(target=slowly, daemon=True).start()
+    start = time.time()
+    s.stop("a log that is read slowly")
+    ok("nor does a slow reader", time.time() - start < 3, time.time() - start)
+    # Standard error shares the full pipe, and a handler never ends.
+    reads, writes = os.pipe()
+    args = ["127.0.0.1", 2, 3000, 3000, 3000, 1500, 1000, 100, 0]
+    p = subprocess.Popen([BINARY, *map(str, args)], stdout=writes, stderr=writes)
+    port = int(os.read(reads, 100).split()[1])
+    c = Client(port)
+    c.request("/wait/60000")
+    for _ in range(3000):
+        Client(port).send(b"GET /x HTTP/1.1\r\nHost x\r\n\r\n")
+    start = time.time()
+    p.send_signal(signal.SIGTERM)
+    try:
+        code = p.wait(20)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        code = "it hung"
+    ok("the forced end works with a log that nobody reads", code == 1 and time.time() - start < 7, (code, time.time() - start))
+    os.close(reads)
+    os.close(writes)
+
+
 def fairness():
     s = Server()
     until = time.time() + 2.5
@@ -555,6 +675,7 @@ def shutdown():
         ok("no new connections while stopping", True)
     ok("an idle connection is closed at once", idle.closed())
     ok("a new request on an open connection sees that the server stops", fresh.ask("/health")[0] == 503)
+    ok("and that has a line too", s.saw("log error server: HTTP request error method=GET path=/health status=503"), s.lines)
     status, headers, body = running.answer()
     ok("a running request ends normally", (status, body, headers.get("Connection")) == (200, b"waited", "close"))
     ok("then the others are cancelled", endless.answer()[0] == 499 and s.saw("cancelled: stopping"))
@@ -570,6 +691,7 @@ def shutdown():
     time.sleep(2.7)
     late.send(b"\r\n")
     ok("a request that comes after the cancel gets 503", late.answer()[0] == 503)
+    ok("and a line in the log", s.saw("log error server: HTTP request error method=GET path=/cancel status=503"), s.lines)
     s.stop("late request")
 
     # One client stays, one leaves, and one leaves before its request gets a worker.
@@ -659,7 +781,7 @@ def has_ipv6():
         return False
 
 
-PARTS = [requests, refusals, unknown_callers, threads, times, workers, streams, fairness, shutdown, limits]
+PARTS = [requests, refusals, unknown_callers, threads, times, workers, streams, log_lines, fairness, shutdown, limits]
 BINARY = os.path.abspath(sys.argv[1])
 HAS_IPV6 = has_ipv6()
 

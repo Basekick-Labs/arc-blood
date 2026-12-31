@@ -101,6 +101,8 @@ linear struct Slot {
     mute: bool
     /// The handler of this stream has ended; its parts may still be waiting.
     over: bool
+    /// What the log should say about this connection's requests.
+    notes: Vec<Report>
     /// Already in this round's list.
     due: bool
     /// The client has closed its sending side.
@@ -127,8 +129,9 @@ struct Turn {
 ///
 /// A handler that ignores its cancel flag cannot be stopped. When one is still running after
 /// `shutdown_ms`, this ends the process with status 1, because waiting for it might never end.
+/// The `std.Log` layer must not wait for whoever reads the log: the connection loop writes to it.
 pub fn serve(move listener: Listener, signals: std.sys.SignalWatcher, options: Options)
-    needs { Handler, Gate, LastLines, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    needs { Handler, Gate, LastLines, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
     fails { std.sys.IoError, RouteError }
 {
     let Listener { fd, .. } = move listener
@@ -153,7 +156,9 @@ pub fn serve(move listener: Listener, signals: std.sys.SignalWatcher, options: O
     let count = std.num.max(options.workers, 1)
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..count { tasks.push_linear(fork { if report_in(muster, begin) { work(jobs, ready, running, routes, waker) } }) }
+        for _ in 0..count {
+            tasks.push_linear(fork { if report_in(muster, begin) { work(jobs, ready, running, routes, waker) } })
+        }
         defer {
             jobs.close()
             Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok<()>(move t) }
@@ -167,7 +172,8 @@ pub fn serve(move listener: Listener, signals: std.sys.SignalWatcher, options: O
         run_loop(mut lfd, signals, mut poll, shop, ready, routes, o) catch { std.sys.IoError { path, kind } => {
             // Leaving this scope waits for the handlers, and one of them may never end.
             if shop.busy() > 0 {
-                std.sys.Stdio.eprintln("server failed: ${kind.message()} $path")
+                let why = "${kind.message()} $path"
+                std.Log.log(.Error, TARGET, "The server failed with requests still running", [.Str("error", why)])
                 LastLines.write()
                 std.sys.Process.exit(1)
             }
@@ -217,12 +223,13 @@ priv fn Table.remove(mut c: Table, i: u64, mut poll: std.sys.Poller, o: Options)
 }
 
 /// Runs one connection and tells the poller what it waits for now.
-priv fn Table.step(mut c: Table, i: u64, readable: bool, mut poll: std.sys.Poller, shop: Shop, routes: Routes, t: Turn, o: Options)
-    needs { Handler, Gate, std.sys.Net, std.sys.Poll }
+priv fn Table.step(mut c: Table, i: u64, readable: bool, mut poll: std.sys.Poller, shop: Shop, mut tally: Tally, routes: Routes, t: Turn, o: Options)
+    needs { Handler, Gate, std.Log, std.sys.Net, std.sys.Poll }
 {
     let id = token(i, c.slots[i].gen)
     let ok = !readable || on_readable(mut c.slots[i], t, o)
     ok = ok && drive(mut c.slots[i], id, shop, routes, t, o) && watch(mut c.slots[i], id, mut poll)
+    if !c.slots[i].notes.is_empty() { for r in std.mem.take(mut c.slots[i].notes) { tally.line(t.now, r) } }
     if !ok { c.remove(i, mut poll, o) }
 }
 
@@ -241,9 +248,10 @@ priv fn watch(mut s: Slot, id: u64, mut poll: std.sys.Poller) -> bool needs { st
 const TOO_MANY: str = "The connection cannot be served because Server.Concurrency limit exceeded"
 
 fn run_loop(mut lfd: i32, signals: std.sys.SignalWatcher, mut poll: std.sys.Poller, shop: Shop, ready: std.sync.Channel<u64>, routes: Routes, o: Options)
-    needs { Handler, Gate, LastLines, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Stdio }
+    needs { Handler, Gate, LastLines, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process }
     fails { std.sys.IoError }
 {
+    let tally = Tally { counts: NO_COUNTS, next_ms: 0, unread_ms: 0 }
     let table = Table { slots: Vec.new_linear<Slot>(), free: [], open: 0, gen: 0 }
     defer Table.close(move table)
     std.sys.Poll.register(mut poll, lfd, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
@@ -267,7 +275,7 @@ fn run_loop(mut lfd: i32, signals: std.sys.SignalWatcher, mut poll: std.sys.Poll
         for e in events {
             let raw = e.token.raw
             if raw == LISTENER {
-                if lfd >= 0 && !accept_all(mut table, lfd, mut poll, t, o) {
+                if lfd >= 0 && !accept_all(mut table, lfd, mut poll, mut tally, t, o) {
                     std.sys.Poll.deregister(mut poll, lfd)?
                     accept_from = t.now + 100
                 }
@@ -275,7 +283,7 @@ fn run_loop(mut lfd: i32, signals: std.sys.SignalWatcher, mut poll: std.sys.Poll
                 while std.sys.Signals.try_recv(signals)? is .Some(_) { if !t.stopping { begin_stop(mut t, o) } }
                 next_tick = t.now
             } else if raw != WAKE && table.lookup(raw) is .Some(i) {
-                table.step(i, e.readable || e.hangup || e.error, mut poll, shop, routes, t, o)
+                table.step(i, e.readable || e.hangup || e.error, mut poll, shop, mut tally, routes, t, o)
             }
         }
         // A stream reports every piece, so its connection is often in here many times. Each one gets
@@ -289,7 +297,7 @@ fn run_loop(mut lfd: i32, signals: std.sys.SignalWatcher, mut poll: std.sys.Poll
         for id in due {
             if table.lookup(id) is .Some(i) {
                 table.slots[i].due = false
-                table.step(i, false, mut poll, shop, routes, t, o)
+                table.step(i, false, mut poll, shop, mut tally, routes, t, o)
             }
         }
         due.clear()
@@ -304,12 +312,17 @@ fn run_loop(mut lfd: i32, signals: std.sys.SignalWatcher, mut poll: std.sys.Poll
         }
         if t.now >= next_tick {
             next_tick = t.now + if t.stopping { 20 } else { TICK_MS }
-            sweep(mut table, mut poll, shop, routes, mut t, o)
+            sweep(mut table, mut poll, shop, mut tally, routes, mut t, o)
+            tally.tell(t.now, false)
         }
         if t.stopping {
-            if table.open == 0 && shop.busy() == 0 { break }
+            if table.open == 0 && shop.busy() == 0 {
+                tally.tell(t.now, true)
+                break
+            }
             if t.now >= t.close_until {
-                std.sys.Stdio.eprintln("server shutdown failed: requests still running after their queries were cancelled and their connections closed")
+                tally.tell(t.now, true)
+                log_abandoned()
                 LastLines.write()
                 std.sys.Process.exit(1)
             }
@@ -333,7 +346,7 @@ priv fn exhausted(kind: std.sys.IoKind) -> bool {
 }
 
 /// False when accepting must pause, because the system refuses more connections for now.
-priv fn accept_all(mut table: Table, lfd: i32, mut poll: std.sys.Poller, t: Turn, o: Options) -> bool needs { std.sys.Net, std.sys.Poll } {
+priv fn accept_all(mut table: Table, lfd: i32, mut poll: std.sys.Poller, mut tally: Tally, t: Turn, o: Options) -> bool needs { std.sys.Net, std.sys.Poll } {
     // Bounded, so that a flood of new connections leaves time for the open ones.
     let failed: u64 = 0
     for _ in 0..256 {
@@ -352,6 +365,7 @@ priv fn accept_all(mut table: Table, lfd: i32, mut poll: std.sys.Poller, t: Turn
             let _ = write_answer(mut tx, Response.text(503, TOO_MANY), t.date, Framing { keep: false, bare: true, head_only: false, http10: false })
             let _ = write_raw(fd, tx, 0)
             close_raw(fd)
+            tally.counts.turned_away += 1
             continue
         }
         let i = table.add(fd, t, o)
@@ -362,8 +376,8 @@ priv fn accept_all(mut table: Table, lfd: i32, mut poll: std.sys.Poller, t: Turn
 }
 
 /// Closes what is out of time, and drives a shutdown.
-priv fn sweep(mut table: Table, mut poll: std.sys.Poller, shop: Shop, routes: Routes, mut t: Turn, o: Options)
-    needs { Handler, Gate, std.sys.Net, std.sys.Poll }
+priv fn sweep(mut table: Table, mut poll: std.sys.Poller, shop: Shop, mut tally: Tally, routes: Routes, mut t: Turn, o: Options)
+    needs { Handler, Gate, std.Log, std.sys.Net, std.sys.Poll }
 {
     let cancel_now = t.stopping && !t.cancelled && t.now >= t.grace_until
     if cancel_now {
@@ -381,8 +395,13 @@ priv fn sweep(mut table: Table, mut poll: std.sys.Poller, shop: Shop, routes: Ro
             .No => {}
             .Close => table.remove(i, mut poll, o)
             .Timeout => {
+                let silent = table.slots[i].quiet && !table.slots[i].answered
                 refuse(mut table.slots[i], 408, t, o)
-                table.step(i, false, mut poll, shop, routes, t, o)
+                if silent {
+                    table.slots[i].notes.clear()
+                    tally.counts.silent += 1
+                }
+                table.step(i, false, mut poll, shop, mut tally, routes, t, o)
             }
         }
     }
