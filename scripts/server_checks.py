@@ -293,6 +293,48 @@ def unknown_callers():
     s.stop("wrong tokens")
 
 
+def counts():
+    """What Go Arc counts as a request, a failure and a check of a token."""
+    s = Server(body=1 << 20, unknown=1000)
+    big = b"a" * 500000
+
+    def send(raw):
+        c = Client(s.port)
+        c.send(raw)
+        status = c.answer()[0]
+        c.close()
+        return status
+
+    answers = [
+        s.ask("/health")[0], s.ask("/wait/20")[0], s.ask("/health", method="HEAD", head_only=True)[0], s.ask("/nope")[0], s.ask("/health", method="POST", body=b"")[0],
+        # Its token is checked before the body and after it, but it counts once.
+        s.ask("/echo", method="POST", body=big, extra="X-Api-Key: good\r\n")[0],
+        s.ask("/own", method="POST", body=b"", extra="X-Api-Key: bad\r\n")[0],
+    ]
+    # The server refuses these before any handler.
+    answers += [
+        send(b"GARBAGE\r\n\r\n"),
+        send(b"GET /health" + HOST + b"Content-Length: 1001\r\n\r\n"),
+        send(b"POST /echo" + HOST + b"X-Api-Key: bad\r\nContent-Length: 500000\r\n\r\n"),
+        send(b"POST /echo" + HOST + b"Content-Length: 2000000\r\nX-Api-Key: good\r\n\r\n"),
+    ]
+    ok("the requests to count", answers == [200, 200, 200, 404, 405, 200, 401, 400, 401, 401, 413], answers)
+    got = json.loads(s.ask("/counts")[2])
+    http, auth = got["http"], got["auth"]
+    ok("requests, successes with 404 and 405, and errors", [http[k] for k in ("requests_total", "requests_success", "requests_error", "latency_count")] == [7, 6, 1, 7], http)
+    ok("the latency", http["latency_sum_us"] >= 20000, http)
+    ok("checks of a token and failures", [auth[k] for k in ("requests_total", "failures_total")] == [4, 3], auth)
+    # Five lines, 200 ms apart. A stream is counted just after its last byte.
+    c = Client(s.port)
+    c.request("/drip/5", extra="Connection: close\r\n")
+    ok("a stream", b"4\n" in c.rest()[0])
+    time.sleep(0.5)
+    later = json.loads(s.ask("/counts")[2])["http"]
+    ok("a stream counts until it begins", later["requests_total"] == 9 and later["latency_sum_us"] - http["latency_sum_us"] < 500000, later)
+    ok("an answer is not in its own numbers, but in the next", json.loads(s.ask("/counts")[2])["http"]["requests_total"] == 10)
+    s.stop("counts")
+
+
 def threads():
     # Only Linux counts threads, and root is exempt.
     if sys.platform != "linux" or os.getuid() == 0:
@@ -792,7 +834,7 @@ def has_ipv6():
         return False
 
 
-PARTS = [requests, refusals, unknown_callers, threads, times, workers, streams, log_lines, fairness, shutdown, limits]
+PARTS = [requests, refusals, unknown_callers, counts, threads, times, workers, streams, log_lines, fairness, shutdown, limits]
 BINARY = os.path.abspath(sys.argv[1])
 HAS_IPV6 = has_ipv6()
 

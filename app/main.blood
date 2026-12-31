@@ -7,7 +7,7 @@ const VERSION: str = "dev"
 struct CannotStart { text: str }
 
 /// The settings, checked by `arc_config` and by each unit for its own section.
-struct Start { loaded: arc_config.Loaded, tokens: auth.TokenSettings, slow_checks: u64, buffer: ingest.BufferOptions }
+struct Start { loaded: arc_config.Loaded, tokens: auth.TokenSettings, slow_checks: u64, buffer: ingest.BufferOptions, cpus: u64 }
 
 /// Whether authentication is on. Only a clear "off" turns it off: other text that reads as false
 /// stops the start, so that a typing mistake cannot open the server to everyone.
@@ -20,7 +20,8 @@ fn auth_enabled(on: bool, text: str) -> bool fails { CannotStart } {
 /// Reads and checks every setting. Nothing is written and no file is created before this is done.
 fn read_settings() -> Start needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.os.Libc } fails { CannotStart } {
     let cwd = std.sys.cwd() catch { e => fail CannotStart { text: "Failed to load config: working directory: ${e.kind.message()}" } }
-    let loaded = arc_config.load(std.os.cpu_count(), cwd) catch { e => fail CannotStart { text: "Failed to load config: ${e.message}" } }
+    let cpus = std.os.cpu_count()
+    let loaded = arc_config.load(cpus, cwd) catch { e => fail CannotStart { text: "Failed to load config: ${e.message}" } }
     let s = loaded.settings
     let enabled = auth_enabled(s.flag("auth.enabled"), s.text("auth.enabled"))?
     let (tokens, warnings) = auth.validate(auth.TokenSettings {
@@ -37,7 +38,7 @@ fn read_settings() -> Start needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.
     if s.int("database.thread_count") > MAX_THREADS {
         loaded.warnings.push(arc_config.Warning { key: "database.thread_count", value: s.text("database.thread_count"), message: "database.thread_count is above the limit of this port of Arc: using $MAX_THREADS" })
     }
-    Start { slow_checks: slow_checks(std.os.cpu_count(), server_options(loaded.core).workers), loaded, tokens, buffer }
+    Start { cpus, slow_checks: slow_checks(cpus, server_options(loaded.core).workers), loaded, tokens, buffer }
 }
 
 /// Stops the start when the server could not listen, before anything is created or a token is shown.
@@ -139,12 +140,15 @@ fn is_new_or_starts_with(path: str, text: str) -> bool needs { std.sys.Fs } fail
     n == 0 || start.view_of().starts_with(std.bytes.of_str(text))
 }
 
+/// The processor's name in Go.
+fn go_arch() -> str { if std.os.host_arch_raw() is .Some(.X86_64) { "amd64" } else { "arm64" } }
+
 /// Opens the shared database `arc.db`, which every unit may use, also while authentication is off.
 /// Then it prepares authentication and hands over to the units. Everything is taken down in the
 /// reverse order: requests, what units hold in memory, background tasks, auth's last writes, the database.
 fn serve_with_database(start: Start, db: duckdb.Db, signals: std.sys.SignalWatcher) needs {
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
-    std.tasks.Tasks, std.Log, arc_log.Recent, server.LastLines, duckdb.Native, storage.Storage,
+    std.tasks.Tasks, std.Log, arc_log.Recent, arc_metrics.Metrics, server.LastLines, duckdb.Native, storage.Storage,
 } fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, sql.Error } {
     let s = start.loaded.settings
     let configured = s.text("auth.db_path")
@@ -153,12 +157,13 @@ fn serve_with_database(start: Start, db: duckdb.Db, signals: std.sys.SignalWatch
     // Before the first token is made and shown: these settings can stop the start.
     let unit = lifecycle_settings(s, configured)?
     let started_ns = std.sys.Clock.now()
+    let views = monitor.Settings { metrics_public: s.flag("auth.metrics_public"), cpus: start.cpus, arch: go_arch(), started_ns }
     // Whatever can refuse the start comes before `auth.prepare`: the first token is shown only once.
     provide { sql.sqlite.Open(path, readers: 4, busy_ms: 5000) } {
         lifecycle.migrate(unit) catch { e => fail CannotStart { text: "Cannot prepare the tables in ${e.path ?? configured}: ${e.reason}" } }
         if !start.tokens.enabled {
             std.Log.warn("Authentication is DISABLED - all endpoints are public")
-            let on = Enabled { auth: false, lifecycle: move unit }
+            let on = Enabled { monitor: move views, auth: false, lifecycle: move unit }
             provide { auth.Tokens.Off, auth.Access.ByToken, server.Gate.Open } { with_units(start.loaded, start.buffer, db, signals, started_ns, on)? }
             return
         }
@@ -166,7 +171,7 @@ fn serve_with_database(start: Start, db: duckdb.Db, signals: std.sys.SignalWatch
         if !ready.banner.is_empty() { std.sys.Stdio.eprintln(ready.banner) }
         let (ttl, size) = (s.int("auth.cache_ttl"), s.int("auth.max_cache_size"))
         std.Log.info("Authentication enabled", [.Str("db_path", configured), .Int("cache_ttl", ttl), .Int("max_cache_size", size)])
-        let on = Enabled { auth: true, lifecycle: move unit }
+        let on = Enabled { monitor: move views, auth: true, lifecycle: move unit }
         provide { auth.Tokens.Database(auth.TokensConfig { cache_ttl_seconds: ttl, max_cache_size: size, slow_checks: start.slow_checks, platform_id: ready.platform_id }) } {
             provide { auth.Gate(s.flag("auth.metrics_public")), auth.Access.ByToken } { with_units(start.loaded, start.buffer, db, signals, started_ns, on)? }
         }
@@ -176,7 +181,7 @@ fn serve_with_database(start: Start, db: duckdb.Db, signals: std.sys.SignalWatch
 /// Opens the query engine and the storage, and serves. The log is ready, and writes what is waiting when this returns.
 fn run_with_log(start: Start, signals: std.sys.SignalWatcher) needs {
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
-    std.tasks.Tasks, std.Log, arc_log.Recent, server.LastLines, duckdb.Native,
+    std.tasks.Tasks, std.Log, arc_log.Recent, arc_metrics.Metrics, server.LastLines, duckdb.Native,
 } fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, duckdb.Error, sql.Error } {
     let core = start.loaded.core
     log_start(start.loaded)
@@ -220,7 +225,7 @@ fn run() needs {
             std.tasks.Task.join_ok<()>(move writer)
         }
         if !outlet.is_up() { fail CannotStart { text: "Cannot start the log: the system refuses more threads or descriptors" } }
-        provide { arc_log.Lines(arc_log.min_level(core.log_level), outlet), RestOf(outlet) } {
+        provide { arc_metrics.Metrics.Live, arc_log.Lines(arc_log.min_level(core.log_level), outlet), RestOf(outlet) } {
             run_with_log(start, signals)?
         }
     }

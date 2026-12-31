@@ -57,6 +57,8 @@ Not assigned yet: MQTT, Iceberg, Flight SQL, tiering, audit log, clustering.
 - **`arc.db`:** the app opens each distinct SQLite path once, with 4 reader connections, and provides `sql.Db`. Units create their own tables. Keep write transactions short, with no file, network or DuckDB work inside.
 - **JSON:** use `gocompat`, not `std.json`, for response bodies. Go prints `1`, not `1.0`, sorts map keys and escapes `<`, `>` and `&`.
 - **Error text:** Arc's own messages, status codes and JSON shape match exactly. Text from Go's runtime or its libraries may differ when the spec records it.
+- **Metrics:** count with `arc_metrics.Metrics.add(arc_metrics.INGEST_RECORDS_TOTAL, n)`; `needs { arc_metrics.Metrics }`, and `arc_metrics.Metrics.Live` in tests. A call is one atomic step. `pkg/arc_metrics/values.blood` has every name of Go Arc, and one that nobody sets stays 0. The server counts requests, their time and token checks.
+- **Log:** `std.Log` calls do not wait for standard output. `std.sys.Process.exit` skips lines that still wait, so call `server.LastLines.write()` before it. An answer with the header `X-Arc-Ingest-Refused` gets no request line, as in Go, so log the reason where you set it.
 - **Uptime and timeouts** use the monotonic clock.
 
 ## Rules

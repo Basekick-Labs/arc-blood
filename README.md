@@ -14,7 +14,7 @@ A feature counts as working only when the conformance tests get the same answers
 | Area | State |
 |---|---|
 | Server, `/health`, `/ready` | In progress: routing, limits, timeouts and shutdown; no TLS, CORS or streaming |
-| Configuration, logging, metrics | Started: configuration, log and its route, the catalogue of metrics |
+| Configuration, logging, metrics | Started: configuration, log, metrics that other units have yet to fill |
 | Authentication and tokens | In progress: tokens are checked and managed; no RBAC |
 | Line protocol and MessagePack ingestion | In progress: line protocol and MessagePack writes; no write-ahead log, no memory limits |
 | Queries: JSON, MessagePack, Arrow | In progress: `POST /api/v1/query` and `/api/v1/query/msgpack`; no SHOW, pruning, response compression or Arrow |
