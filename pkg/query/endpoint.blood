@@ -24,7 +24,7 @@ pub fn routes(mut b: server.Routes) fails { server.RouteError } {
 @derive(Copy)
 struct Started { wall_ns: i64, ns: u64 }
 
-pub fn handle(engine: Engine, mut req: server.Request) -> server.Response needs { duckdb.Native, std.sys.Poll, std.sys.Clock } {
+pub fn handle(engine: Engine, mut req: server.Request) -> server.Response needs { duckdb.Native, std.sys.Poll, std.sys.Clock, storage.Storage, auth.Access } {
     let started = Started { wall_ns: std.sys.Clock.wall().ns, ns: duckdb.Native.now_ns() }
     match req.route_id {
         QUERY => run_query(engine, mut req, started),
@@ -33,7 +33,7 @@ pub fn handle(engine: Engine, mut req: server.Request) -> server.Response needs 
 }
 
 /// `POST /api/v1/query`. The checks are in Go Arc's order.
-fn run_query(engine: Engine, mut req: server.Request, started: Started) -> server.Response needs { duckdb.Native, std.sys.Poll } {
+fn run_query(engine: Engine, mut req: server.Request, started: Started) -> server.Response needs { duckdb.Native, std.sys.Poll, storage.Storage, auth.Access } {
     if refused_freshness(req.headers("x-arc-freshness")) is .Some(refusal) {
         let r = failed(refusal.status, refusal.message, started)
         r.add_header("X-Arc-Freshness", "false")
@@ -57,6 +57,11 @@ fn run_query(engine: Engine, mut req: server.Request, started: Started) -> serve
     }
     // DuckDB would answer these with its own catalog.
     if arc_sql.show_query(sql) is .Some(_) { return failed(501, "SHOW is not available yet", started) }
+    let plan = arc_sql.plan(sql, database)
+    if refused_table(req.caller, plan) is .Some(why) { return failed(403, why, started) }
+    let sql = try { stored_tables(plan)? } catch {
+        storage.Error { kind, text } => return failed(400, if kind is .InvalidPath | .DatabaseSpelling | .MeasurementSpelling { text } else { arc_sql.client_error(text) }, started),
+    }
     let cancel = req.cancel.share()
     defer cancel.release()
     match try answer(engine.db, sql, engine.timeout, cancel, started) {
@@ -68,9 +73,20 @@ fn run_query(engine: Engine, mut req: server.Request, started: Started) -> serve
             } else {
                 failed(500, "arrow query failed: context canceled", started)
             },
-            _ => failed(status_of(e), error_text(e), started),
+            _ => match missing_files(e, storage_root()) {
+                .None => failed(status_of(e), error_text(e), started),
+                // Nothing was written to the measurement yet.
+                .Empty => server.Response.json(200, "{\"success\":true,\"columns\":[],\"types\":[],\"data\":[],\"row_count\":0,\"execution_time_ms\":${started.elapsed_ms()},\"timestamp\":\"${started.timestamp()}\"}"),
+                .Vanished => vanished(started),
+            },
         },
     }
+}
+
+fn vanished(started: Started) -> server.Response needs { duckdb.Native } {
+    let r = failed(503, "data read by this query was removed while it ran (retention, compaction or a delete); retry the query", started)
+    r.add_header("Retry-After", "1")
+    r
 }
 
 /// Runs a checked statement and writes the whole answer.

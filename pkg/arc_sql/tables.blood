@@ -1,0 +1,625 @@
+namespace arc_sql
+
+/// A stored table that a statement reads.
+pub struct Read {
+    /// What stands in front of the table: `FROM`, a comma, or the whole join operator.
+    pub keyword: str
+    pub database: str
+    pub table: str
+    /// The name the table gets when the statement gives it none but refers to it by its own.
+    pub alias: Option<str> = .None
+    /// Go Arc looks tables up kind by kind, not from left to right. The lowest `order` that fails is
+    /// the error of the statement.
+    pub order: u64 = 0
+}
+
+/// A statement cut at its stored tables: `texts[0] reads[0] texts[1] reads[1] ... texts[n]`.
+pub struct Plan { pub texts: Vec<str>, pub reads: Vec<Read> }
+
+/// The database of a table without one, when the request names no database.
+const DEFAULT_DATABASE: str = "default"
+
+/// A quoted name that is not a valid identifier becomes this one. No measurement has it, so it
+/// matches no file.
+const INVALID_NAME: str = ".arc-invalid-quoted-identifier"
+
+/// Stands for a table in the text between the passes. `validate` refuses it in statements.
+const MARK: u8 = 0
+
+/// Words that cannot be an alias after a table (`duckdbNonAliasKeywords`).
+const NOT_AN_ALIAS: [str; 110] = [
+    "all", "analyse", "analyze", "and", "anti", "any", "array", "as", "asc", "asof", "asymmetric",
+    "at", "authorization", "binary", "both", "by", "case", "cast", "check", "collate", "collation",
+    "column", "columns", "concurrently", "constraint", "create", "cross", "default", "deferrable",
+    "desc", "describe", "distinct", "do", "else", "end", "except", "false", "fetch", "for",
+    "foreign", "freeze", "from", "full", "generated", "glob", "group", "having", "ilike", "in",
+    "initially", "inner", "intersect", "into", "is", "isnull", "join", "lambda", "lateral",
+    "leading", "left", "like", "limit", "map", "natural", "not", "notnull", "null", "offset", "on",
+    "only", "or", "order", "outer", "overlaps", "pivot", "pivot_longer", "pivot_wider", "placing",
+    "positional", "primary", "qualify", "references", "returning", "right", "select", "semi",
+    "show", "similar", "some", "struct", "summarize", "symmetric", "table", "tablesample", "then",
+    "to", "trailing", "true", "try_cast", "union", "unique", "unpack", "unpivot", "using",
+    "variadic", "verbose", "when", "where", "window", "with",
+]
+
+/// Finds the stored tables of a statement that `validate` accepted. `database` is the one of the
+/// `x-arc-database` header, or empty. Common table expressions, functions, subqueries and DuckDB's
+/// own catalogs are not stored tables. A port of `convertSQLToStoragePaths` and its variant for a
+/// header database.
+pub fn plan(sql: str, database: str) -> Plan {
+    let lower = ascii_lower(sql)
+    if lower.contains("read_parquet") || (!lower.contains("from") && !lower.contains("join")) { return Plan { texts: [sql.clone()], reads: [] } }
+    if !database.is_empty() && is_single_table(sql, lower) { return single_table(sql, lower, database) }
+    let m = mask(rewrite_buckets(sql))
+    let f = mask_from_keywords(m.sql)
+    let text = strip_comments(f.sql)
+    let words = located_words(text)
+    let p = Passes {
+        names: identifier_names(m.masks), ctes: cte_names(text), database: database.clone(), next: 0,
+        qualifiers: std.BTreeMap.new(), aliases: std.BTreeMap.new(), bare: std.BTreeMap.new(), rewritten: std.BTreeMap.new(),
+        reads: [],
+    }
+    // `"a"` and `a` are one name in DuckDB, so a quoted one counts under what it stands for too.
+    for name in p.ctes.keys_cloned() {
+        let resolved = p.resolve(name.upper())
+        if resolved.valid { count(mut p.ctes, ascii_lower(resolved.text)) }
+    }
+    p.collect_names(text, words)
+    // Every pass writes a mark for each table, so that none reads what another one wrote.
+    text = p.commas(text)
+    if database.is_empty() {
+        text = p.replace(text, from_tables(text, true))
+        text = p.replace(text, join_tables(text, true))
+    }
+    text = p.replace(text, from_tables(text, false))
+    text = p.replace(text, join_tables(text, false))
+    p.name_the_rest(text)
+    // In one go, because each call reads all masks. What comes back holds no mark: `validate` refuses
+    // NUL in the statement.
+    text = unmask(unmask_from_keywords(text, f.masks), m.masks)
+    let texts: Vec<str> = []
+    for part in text.split("\0") { texts.push(part.clone()) }
+    let reads: Vec<Read> = []
+    for found in p.reads { reads.push(found.read.clone()) }
+    Plan { texts, reads }
+}
+
+struct Name { text: str, valid: bool }
+
+/// A table as one of the passes found it.
+struct Found {
+    start: u64
+    end: u64
+    keyword: str
+    database: Option<str>
+    table: str
+}
+
+struct Passes {
+    names: Map<str, str>
+    /// The keys of these come from the client, so they are ordered maps. All are in lower case.
+    ctes: std.BTreeMap<str, u64>
+    /// Names that stand before a dot, and names that the statement gives to a relation.
+    qualifiers: std.BTreeMap<str, u64>
+    aliases: std.BTreeMap<str, u64>
+    /// How often a name stands without a dot, and how often that was a stored table.
+    bare: std.BTreeMap<str, u64>
+    rewritten: std.BTreeMap<str, u64>
+    database: str
+    next: u64
+    /// One for each mark in the text, in its order.
+    reads: Vec<Pending>
+}
+
+struct Pending {
+    read: Read
+    /// The name for the alias that the read gets when another table shares its scope.
+    name: Option<str>
+}
+
+/// The name that a word of masked SQL stands for (`makeIdentResolver`).
+fn Passes.resolve(p: Passes, word: str) -> Name {
+    if (try p.names.get(word)) is .Ok(name) { return if is_table_name(name) { Name { text: name.clone(), valid: true } } else { Name { text: INVALID_NAME, valid: false } } }
+    if has_reserved_placeholder(word) { Name { text: INVALID_NAME, valid: false } } else { Name { text: word.clone(), valid: true } }
+}
+
+fn count(mut in: std.BTreeMap<str, u64>, name: str) {
+    let n = in.get_cloned(name) ?? 0
+    in.insert(name.clone(), n + 1)
+}
+
+/// `qualifierAndAliasNames` and `bareNameCounts`.
+fn Passes.collect_names(mut p: Passes, sql: str, words: Vec<Located>) {
+    for w in words {
+        let word = sql[w.start..w.end].clone()
+        let j = skip_blank(sql, w.end)
+        let dotted = at(sql, j) == '.'
+        let k = if dotted { skip_blank(sql, j + 1) } else { j }
+        let qualifier = dotted && (is_ident(at(sql, k)) || at(sql, k) == '*')
+        let before = previous_blank(sql, w.start)
+        let resolved = p.resolve(word)
+        let lower = ascii_lower(resolved.text)
+        if resolved.valid && !dotted && !is_digit(sql.byte(w.start)) && !(before > 0 && sql.byte(before - 1) == '.') { count(mut p.bare, lower) }
+        if qualifier && starts_table(sql, w, before) { continue }
+        if !qualifier && !(w.in_tables && may_be_alias(sql, before)) { continue }
+        if !resolved.valid { continue }
+        if qualifier { count(mut p.qualifiers, lower) } else { count(mut p.aliases, lower) }
+    }
+    for name in p.aliases.keys_cloned() { let _ = p.qualifiers.remove(name) }
+}
+
+/// The tables after a comma. A name with a database stays when the request names one.
+fn Passes.commas(mut p: Passes, sql: str) -> str {
+    let found: Vec<Found> = []
+    for r in comma_refs(sql) {
+        if r.db is .Some(_) && !p.database.is_empty() { continue }
+        found.push(Found { start: r.start, end: r.end, keyword: ",", database: r.db.clone(), table: r.table.clone() })
+    }
+    p.replace(sql, found)
+}
+
+/// Writes a mark over each table of `found` that is stored.
+fn Passes.replace(mut p: Passes, sql: str, found: Vec<Found>) -> str {
+    if found.is_empty() { return sql.clone() }
+    let out = ""
+    let reads: Vec<Pending> = []
+    let from: u64 = 0
+    let taken: u64 = 0
+    for f in found {
+        let .Some(read) = p.pending(sql, f) else { continue }
+        let before = sql[from..f.start]
+        for _ in 0..marks_in(before) {
+            reads.push(p.reads[taken].clone())
+            taken += 1
+        }
+        out.push(before)
+        out.push("\0")
+        reads.push(read)
+        from = f.end
+    }
+    while taken < p.reads.len() {
+        reads.push(p.reads[taken].clone())
+        taken += 1
+    }
+    out.push(sql[from..])
+    p.reads = reads
+    out
+}
+
+fn marks_in(s: view str) -> u64 {
+    let n: u64 = 0
+    for i: u64 in 0..s.len { if s.byte(i) == MARK { n += 1 } }
+    n
+}
+
+/// The read for a table, or `.None` when it is not a stored one.
+fn Passes.pending(mut p: Passes, sql: str, f: Found) -> Option<Pending> {
+    let name = p.resolve(f.table)
+    let lower = ascii_lower(name.text)
+    let bare = f.database is .None
+    if bare {
+        if p.ctes.contains(ascii_lower(f.table)) || p.ctes.contains(lower) || is_catalog(lower) { return .None }
+        // A database in front of a dot, or a table function. `comma_refs` leaves these out itself.
+        if f.keyword != "," && at(sql, skip_blank(sql, f.end)) is '.' | '(' { return .None }
+        if name.valid { count(mut p.rewritten, lower) }
+    }
+    let database = match f.database {
+        .Some(db) => p.resolve(db).text,
+        .None => if p.database.is_empty() { DEFAULT_DATABASE } else { p.database.clone() },
+    }
+    let named = !name.valid || keeps_own_name(sql, f.end)
+    let read = Read { keyword: f.keyword.clone(), database, table: name.text.clone(), order: p.next }
+    p.next += 1
+    if !named && p.qualifiers.contains(lower) {
+        read.alias = .Some(name.text)
+        return .Some(Pending { read, name: .None })
+    }
+    let candidate = !named && !p.ctes.contains(lower) && !p.aliases.contains(lower)
+    .Some(Pending { read, name: if candidate { .Some(name.text) } else { .None } })
+}
+
+/// Gives a table its own name when others share its scope and nothing else has that name.
+fn Passes.name_the_rest(mut p: Passes, sql: str) {
+    let scopes = mark_scopes(sql)
+    let tables: Map<u64, u64> = Map.new()
+    for s in scopes { tables.insert(s, (tables.get(s) ?? 0) + 1) }
+    for i: u64 in 0..p.reads.len() {
+        let .Some(name) = p.reads[i].name.clone() else { continue }
+        let lower = ascii_lower(name)
+        let only_table = (p.bare.get_cloned(lower) ?? 0) == (p.rewritten.get_cloned(lower) ?? 0)
+        if (tables.get(scopes[i]) ?? 0) > 1 && only_table { p.reads[i].read.alias = .Some(name) }
+    }
+}
+
+/// The scope of each mark: a parenthesis opens one, and so does each SELECT or set operation.
+fn mark_scopes(sql: str) -> Vec<u64> {
+    let scopes: Vec<u64> = []
+    let next: u64 = 0
+    let stack: Vec<u64> = [0]
+    let i: u64 = 0
+    while i < sql.len {
+        let c = sql.byte(i)
+        if is_ident(c) {
+            let start = i
+            while is_ident(at(sql, i)) { i += 1 }
+            if i - start <= 9 && ascii_lower(sql[start..i]) is "select" | "union" | "except" | "intersect" {
+                next += 1
+                stack[stack.len() - 1] = next
+            }
+            continue
+        }
+        if c == MARK { scopes.push(stack[stack.len() - 1]) }
+        if c == '(' {
+            next += 1
+            stack.push(next)
+        }
+        if c == ')' && stack.len() > 1 { let _ = stack.pop() ?? 0 }
+        i += 1
+    }
+    scopes
+}
+
+fn is_catalog(lower: str) -> bool {
+    lower.starts_with("read_parquet") || lower.starts_with("information_schema") || lower.starts_with("pg_") || lower.starts_with("duckdb_")
+}
+
+/// A word, and whether it stands in the table list of a FROM or JOIN.
+@derive(Copy)
+struct Located { start: u64, end: u64, in_tables: bool, comma_in_tables: bool }
+
+/// The words of `sql` with the clause they stand in (`inRelationList`), in one pass.
+fn located_words(sql: str) -> Vec<Located> {
+    let words: Vec<Located> = []
+    let stack: Vec<bool> = [false]
+    let i: u64 = 0
+    // The state at the last comma.
+    let at_comma = false
+    while i < sql.len {
+        let c = sql.byte(i)
+        let top = stack.len() - 1
+        if is_ident(c) {
+            let start = i
+            while is_ident(at(sql, i)) { i += 1 }
+            words.push(Located { start, end: i, in_tables: stack[top], comma_in_tables: at_comma })
+            if start > 0 && sql.byte(start - 1) == '.' { continue }
+            let lower = ascii_lower(sql[start..i])
+            if lower == "from" || lower == "join" { stack[top] = true } else if starts_clause(lower) { stack[top] = false }
+            continue
+        }
+        if c == '(' { stack.push(false) }
+        if c == ')' { if top > 0 { let _ = stack.pop() ?? false } else { stack[0] = false } }
+        if c == ';' { stack[top] = false }
+        if c == ',' { at_comma = stack[top] }
+        i += 1
+    }
+    words
+}
+
+fn starts_clause(lower: str) -> bool {
+    lower is "select" | "where" | "group" | "having" | "qualify" | "window" | "order" | "limit" | "offset" | "union"
+        | "intersect" | "except" | "returning" | "with" | "values" | "set" | "into"
+}
+
+/// Past the last byte before `i` that is not a blank.
+fn previous_blank(s: str, i: u64) -> u64 {
+    let j = i
+    while j > 0 && s.byte(j - 1) is ' ' | '\t' | '\n' | '\r' { j -= 1 }
+    j
+}
+
+/// The start of the word that ends at `end`.
+fn word_start(s: str, end: u64) -> u64 {
+    let i = end
+    while i > 0 && is_ident(s.byte(i - 1)) { i -= 1 }
+    i
+}
+
+/// Whether the word names a table or its database (`startsRelationRef`).
+fn starts_table(sql: str, w: Located, before: u64) -> bool {
+    if before == 0 { return false }
+    if sql.byte(before - 1) == ',' { return w.comma_in_tables }
+    ascii_lower(sql[word_start(sql, before)..before]) is "from" | "join" | "lateral" | "only"
+}
+
+/// Whether the text up to `before` can be followed by an alias. The word must also be in a table
+/// list (`inAliasPosition`).
+fn may_be_alias(sql: str, before: u64) -> bool {
+    if before == 0 { return false }
+    let c = sql.byte(before - 1)
+    if c == ')' { return true }
+    if !is_ident(c) { return false }
+    let start = word_start(sql, before)
+    if start > 0 && sql.byte(start - 1) == '.' { return true }
+    let lower = ascii_lower(sql[start..before])
+    lower == "as" || !is_listed(NOT_AN_ALIAS, lower)
+}
+
+/// Whether the table that ends at `end` has an alias.
+fn keeps_own_name(sql: str, end: u64) -> bool {
+    let i = skip_blank(sql, end)
+    let j = i
+    while is_ident(at(sql, j)) { j += 1 }
+    if j == i { return false }
+    let lower = ascii_lower(sql[i..j])
+    if lower == "as" { return true }
+    if lower == "with" {
+        let k = skip_blank(sql, j)
+        let e = k
+        while is_ident(at(sql, e)) { e += 1 }
+        return ascii_lower(sql[k..e]) == "ordinality"
+    }
+    !is_listed(NOT_AN_ALIAS, lower)
+}
+
+fn has_word(lower: str, word: view str) -> bool {
+    for i: u64 in 0..lower.len {
+        if starts_at(lower, i, word) && (i == 0 || !is_ident(lower.byte(i - 1))) && !is_ident(at(lower, i + word.len)) { return true }
+    }
+    false
+}
+
+/// The word at `i` in lower case, and where it ends.
+fn word_at(sql: str, i: u64) -> (str, u64) {
+    let j = i
+    while is_ident(at(sql, j)) { j += 1 }
+    (ascii_lower(sql[i..j]), j)
+}
+
+/// The names of common table expressions, in lower case.
+fn cte_names(sql: str) -> std.BTreeMap<str, u64> {
+    let names: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    if !has_word(ascii_lower(sql), "with") { return names }
+    let close = Close { from: 0, at: 0 }
+    let i: u64 = 0
+    while i < sql.len {
+        if sql.byte(i) == ',' {
+            if cte_at(sql, skip_spaces(sql, i + 1), mut close) is .Some((name, end)) {
+                count(mut names, name)
+                i = end
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if !is_ident(sql.byte(i)) {
+            i += 1
+            continue
+        }
+        let (word, end) = word_at(sql, i)
+        i = end
+        let first = skip_spaces(sql, end)
+        if word != "with" || first == end { continue }
+        let (recursive, r) = word_at(sql, first)
+        let second = skip_spaces(sql, r)
+        let found: Option<(str, u64)> = if recursive == "recursive" && second > r { cte_at(sql, second, mut close) } else { .None }
+        if found is .None { found = cte_at(sql, first, mut close) }
+        if found is .Some((name, stop)) {
+            count(mut names, name)
+            i = stop
+        }
+    }
+    names
+}
+
+/// The first `)` at or after `from`. It is kept, so that many open lists do not each read to the end.
+@derive(Copy)
+struct Close {
+    from: u64
+    at: u64
+    /// The place that `as_list` was last asked about, plus one, and its answer.
+    asked: u64 = 0
+    list: Option<u64> = .None
+}
+
+/// Where the text of a common table expression starts, when `AS (` stands at `i`. The answer is
+/// kept: many open lists end at one `)`.
+fn Close.as_list(mut c: Close, sql: str, i: u64) -> Option<u64> {
+    if c.asked != i + 1 {
+        c.asked = i + 1
+        c.list = as_list(sql, skip_spaces(sql, i))
+    }
+    c.list
+}
+
+/// Past `AS (`, `AS MATERIALIZED (` or `AS NOT MATERIALIZED (` at `i`.
+fn as_list(sql: str, i: u64) -> Option<u64> {
+    let (keyword, end) = word_at(sql, i)
+    if keyword != "as" { return .None }
+    let open = skip_spaces(sql, end)
+    let (word, e) = word_at(sql, open)
+    if word == "not" {
+        let next = skip_spaces(sql, e)
+        let (second, s) = word_at(sql, next)
+        word = second
+        e = s
+    }
+    if word == "materialized" { open = skip_spaces(sql, e) }
+    if at(sql, open) == '(' { .Some(open + 1) } else { .None }
+}
+
+fn Close.after(mut c: Close, sql: str, i: u64) -> u64 {
+    if i < c.from || i > c.at {
+        let j = i
+        while j < sql.len && sql.byte(j) != ')' { j += 1 }
+        c = Close { from: i, at: j }
+    }
+    c.at
+}
+
+/// `name AS (` or `name (columns) AS (` at `i`: the name, and where the text ends.
+fn cte_at(sql: str, i: u64, mut close: Close) -> Option<(str, u64)> {
+    let (name, end) = word_at(sql, i)
+    if end == i { return .None }
+    let j = skip_spaces(sql, end)
+    if at(sql, j) == '(' {
+        j = close.after(sql, j)
+        if j == sql.len { return .None }
+        return if close.as_list(sql, j + 1) is .Some(text) { .Some((name, text)) } else { .None }
+    }
+    if j == end { return .None }
+    if as_list(sql, j) is .Some(text) { .Some((name, text)) } else { .None }
+}
+
+/// A table name at `i`, or with `dotted` a database and a table. A name with a character beyond ASCII
+/// is no measurement and stays, so that its first part is not read as one.
+fn table_at(sql: str, i: u64, dotted: bool) -> Option<(Option<str>, str, u64)> {
+    let end = i
+    while is_ident(at(sql, end)) { end += 1 }
+    if end == i || at(sql, end) >= 0x80 { return .None }
+    if !dotted { return if is_digit(sql.byte(i)) { .None } else { .Some((.None, sql[i..end].clone(), end)) } }
+    if at(sql, end) != '.' { return .None }
+    let stop = end + 1
+    while is_ident(at(sql, stop)) { stop += 1 }
+    if stop == end + 1 || at(sql, stop) >= 0x80 { .None } else { .Some((.Some(sql[i..end].clone()), sql[end + 1..stop].clone(), stop)) }
+}
+
+/// Every `FROM table`, or with `dotted` every `FROM database.table`.
+fn from_tables(sql: str, dotted: bool) -> Vec<Found> {
+    let found: Vec<Found> = []
+    let i: u64 = 0
+    while i < sql.len {
+        if !is_ident(sql.byte(i)) {
+            i += 1
+            continue
+        }
+        let start = i
+        let (word, end) = word_at(sql, i)
+        i = end
+        let name = skip_spaces(sql, end)
+        if word != "from" || name == end { continue }
+        let .Some((database, table, stop)) = table_at(sql, name, dotted) else { continue }
+        found.push(Found { start, end: stop, keyword: "FROM", database, table })
+        i = stop
+    }
+    found
+}
+
+fn is_join_modifier(lower: str) -> bool {
+    lower is "left" | "right" | "full" | "inner" | "outer" | "cross" | "natural" | "semi" | "anti" | "asof" | "positional"
+}
+
+/// Every join of a table, with the words that make up its operator.
+fn join_tables(sql: str, dotted: bool) -> Vec<Found> {
+    let found: Vec<Found> = []
+    // Where the operator starts, when only its words and white space came since.
+    let operator: Option<u64> = .None
+    let i: u64 = 0
+    while i < sql.len {
+        if !is_ident(sql.byte(i)) {
+            operator = .None
+            i += 1
+            continue
+        }
+        let start = i
+        let (word, end) = word_at(sql, i)
+        i = end
+        let next = skip_spaces(sql, end)
+        let from = operator ?? start
+        operator = .None
+        if next == end { continue }
+        if is_join_modifier(word) || word == "lateral" {
+            // LATERAL can only stand right before JOIN.
+            operator = .Some(if last_is_lateral(sql, from, start) { start } else { from })
+            i = next
+            continue
+        }
+        if word != "join" { continue }
+        let (lateral, l) = word_at(sql, next)
+        let after = skip_spaces(sql, l)
+        let name = next
+        let target: Option<(Option<str>, str, u64)> = if lateral == "lateral" && after > l { table_at(sql, after, dotted) } else { .None }
+        if target is .Some(_) { name = after } else { target = table_at(sql, next, dotted) }
+        let .Some((database, table, stop)) = target else { continue }
+        found.push(Found { start: from, end: stop, keyword: one_line(sql[from..name].clone()), database, table })
+        i = stop
+    }
+    found
+}
+
+/// Whether the last word of `sql[from..to]` is LATERAL.
+fn last_is_lateral(sql: str, from: u64, to: u64) -> bool {
+    let end = to
+    while end > from && !is_ident(sql.byte(end - 1)) { end -= 1 }
+    ascii_lower(sql[std.num.max(word_start(sql, end), from)..end]) == "lateral"
+}
+
+/// The words of a join operator with one space between them.
+fn one_line(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len {
+        let start = i
+        while is_ident(at(s, i)) { i += 1 }
+        if i == start {
+            i += 1
+            continue
+        }
+        if !out.is_empty() { out.push(" ") }
+        out.push(s[start..i])
+    }
+    out
+}
+
+/// Where the first `from ` that starts a word is, and how many there are.
+fn from_words(lower: str) -> (u64, u64) {
+    let first = lower.len
+    let n: u64 = 0
+    for i: u64 in 0..lower.len {
+        if !starts_at(lower, i, "from ") || (i > 0 && is_ident(lower.byte(i - 1))) { continue }
+        if n == 0 { first = i }
+        n += 1
+    }
+    (first, n)
+}
+
+/// Whether Go Arc's short way applies: one `from `, no other table and nothing to mask.
+fn is_single_table(sql: str, lower: str) -> bool {
+    let (first, n) = from_words(lower)
+    if n != 1 || has_word(lower, "join") || has_word(lower, "with") { return false }
+    let i = first + 5
+    while at(lower, i) is ' ' | '\t' | '\n' { i += 1 }
+    if at(lower, i) == '(' || table_list_goes_on(lower, first + 5) { return false }
+    for k: u64 in 0..sql.len {
+        if sql.byte(k) is '\'' | '"' | '$' || is_pair(sql, k, '-', '-') || is_pair(sql, k, '/', '*') { return false }
+    }
+    mask_from_keywords(sql).masks.is_empty()
+}
+
+/// Whether more than one table, a function or a sample clause follows FROM (`fromTableListContinues`).
+fn table_list_goes_on(lower: str, from: u64) -> bool {
+    let (table, end) = word_at(lower, skip_blank(lower, from))
+    if table.is_empty() { return false }
+    let i = skip_blank(lower, end)
+    if at(lower, i) is ',' | '(' { return true }
+    let (alias, a) = word_at(lower, i)
+    if alias.is_empty() || ends_table_list(alias) { return false }
+    if alias == "tablesample" || alias == "using" { return true }
+    if alias == "as" {
+        let (name, e) = word_at(lower, skip_blank(lower, a))
+        if name.is_empty() { return false }
+        a = e
+    }
+    let j = skip_blank(lower, a)
+    if at(lower, j) is ',' | '(' { return true }
+    let (last, _) = word_at(lower, j)
+    last == "tablesample" || last == "using"
+}
+
+/// `convertSingleTableQuery`. Only the first `from ` counts: a table after a FROM with a line break
+/// stays as it is.
+fn single_table(sql: str, lower: str, database: str) -> Plan {
+    let (first, _) = from_words(lower)
+    let start = first + 5
+    while at(sql, start) is ' ' | '\t' | '\n' { start += 1 }
+    let (name, end) = word_at(sql, start)
+    if name.is_empty() || is_catalog(name) || at(sql, end) >= 0x80 { return Plan { texts: [sql.clone()], reads: [] } }
+    let table = sql[start..end].clone()
+    let read = Read { keyword: "FROM", database: database.clone(), table: table.clone() }
+    let p = Passes {
+        names: Map.new(), ctes: std.BTreeMap.new(), database: database.clone(), next: 0, qualifiers: std.BTreeMap.new(),
+        aliases: std.BTreeMap.new(), bare: std.BTreeMap.new(), rewritten: std.BTreeMap.new(), reads: [],
+    }
+    p.collect_names(sql, located_words(sql))
+    if p.qualifiers.contains(name) && !keeps_own_name(sql, end) && !has_reserved_placeholder(table) { read.alias = .Some(table) }
+    Plan { texts: [sql[0..first].clone(), sql[end..].clone()], reads: [read] }
+}
