@@ -60,17 +60,17 @@ struct Watched {
     /// The size of the files of the log, and when to ask again.
     files: Option<u64> = .None
     files_at: u64 = 0
-    /// The kept file is there.
-    kept: bool = false
-    /// When making the kept file may be tried again.
-    keep_at: u64 = 0
 }
 
 pub struct Gate {
     volumes: Vec<Volume>
     /// Writes are taken while the buffer has taken less than this since the start.
     until: std.sync.Atomic<u64>
-    /// The volume that sets it.
+    /// What requests that write now will take. A part of it can be in what was taken already.
+    asked: std.sync.Atomic<u64>
+    /// There is room for the kept file.
+    roomy: std.sync.Atomic<bool>
+    /// The volume that sets `until`.
     tight: std.sync.Atomic<u32>
     watched: std.sync.Mutex<Vec<Watched>>
 }
@@ -78,7 +78,7 @@ pub struct Gate {
 /// A gate that is open until the first [[look]].
 pub fn new_gate(volumes: Vec<Volume>) -> Gate {
     let watched: Vec<Watched> = volumes.map({ _ => Watched {} })
-    Gate { volumes: volumes.clone(), until: std.sync.Atomic.new(std.u64.MAX), tight: std.sync.Atomic.new(0u32), watched: std.sync.Mutex.new(watched) }
+    Gate { volumes: volumes.clone(), until: std.sync.Atomic.new(std.u64.MAX), asked: std.sync.Atomic.new(0u64), roomy: std.sync.Atomic.new(false), tight: std.sync.Atomic.new(0u32), watched: std.sync.Mutex.new(watched) }
 }
 
 /// Refuses writes for `place` once the buffer has taken `until` bytes since the start.
@@ -95,11 +95,18 @@ pub fn let_go(move gate: std.sync.Shared<Gate>) {
     }
 }
 
-/// Which volume has no room for another write. `taken` is [[Load.taken]] now.
-pub fn Gate.lacks(g: Gate, taken: u64) -> Option<Place> {
-    if taken < g.until.load(.Acquire) { return .None }
+/// Asks for room for a request of `bytes`, beside the others that write now. `taken` is
+/// [[Load.taken]] now. Returns the volume that has no room. Otherwise [[Gate.done]] must follow.
+pub fn Gate.ask(g: Gate, taken: u64, bytes: u64) -> Option<Place> {
+    let until = g.until.load(.Acquire)
+    let others = g.asked.fetch_add(bytes, .AcqRel)
+    if taken < until && (until == std.u64.MAX || taken.saturating_add(others).saturating_add(bytes) <= until) { return .None }
+    g.done(bytes)
     .Some(if g.tight.load(.Acquire) == 0 { .Log } else { .Storage })
 }
+
+/// The request has ended: what it wrote is in what was taken.
+pub fn Gate.done(g: Gate, bytes: u64) { let _ = g.asked.fetch_sub(bytes, .AcqRel) }
 
 pub fn Place.refusal(p: Place) -> str {
     match p {
@@ -147,8 +154,9 @@ fn judge(v: Volume, mut w: Watched, seen: Option<Seen>, files: Option<u64>, held
 }
 
 /// Looks at every volume and sets the gate. Take `load` just before. Call it many times a second,
-/// from one task: what is written between two looks can be too much for the disk. Returns whether the log should give back the space of its active file, because
-/// nothing else ends that file while writes are refused.
+/// from one task: what is written between two looks can be too much for the disk. Returns whether the
+/// log should give back the space of its active file, because nothing else ends that file while writes
+/// are refused.
 pub fn look(g: Gate, load: Load) -> bool needs { Native, std.sys.Fs, std.sys.Clock, std.Log, arc_metrics.Metrics } {
     let now = std.sys.Clock.now()
     let until = std.u64.MAX
@@ -178,17 +186,7 @@ pub fn look(g: Gate, load: Load) -> bool needs { Native, std.sys.Fs, std.sys.Clo
             // A row can need its size in the log and in the storage, on the same volume.
             let ends = if room is .Some(n) { if n == std.u64.MAX { n } else { load.taken.saturating_add(n / g.volumes.len()) } } else { 0 }
             if ends < until { until = ends; tight = if v.place == .Log { 0 } else { 1 } }
-            if !shut && v.keep > 0 && !all[i].kept && now >= all[i].keep_at && seen is .Some(s) && s.free.saturating_sub(load.held) >= levels(v, s.size).open.saturating_add(v.keep) {
-                let file = "${v.path}/$KEPT"
-                if (try std.sys.Fs.exists(file)) is .Ok(true) { all[i].kept = true; continue }
-                match (try make_kept(v.path, v.keep)) {
-                    .Ok(_) => { all[i].kept = true; std.Log.info("Space reserved on the WAL volume: a start on a full disk gives it up to have room", [.Str("file", file), .Uint("bytes", v.keep)]) },
-                    .Err(e) => {
-                        all[i].keep_at = now.saturating_add(60_000_000_000)
-                        std.Log.warn("Cannot reserve space on the WAL volume; tried again in a minute", [.Str("file", file), .Str("error", e.kind.message())])
-                    },
-                }
-            }
+            if v.keep > 0 { g.roomy.store(!shut && seen is .Some(x) && x.free.saturating_sub(load.held) >= levels(v, x.size).open.saturating_add(v.keep), .Release) }
         }
     } })
     g.set(until, if tight == 0 { .Log } else { .Storage })
@@ -243,6 +241,26 @@ fn log_bytes(directory: str) -> Option<u64> needs { std.sys.Fs } {
     .Some(sum)
 }
 
+/// Makes the kept file once there is room for it. In a task of its own, because a slow disk needs
+/// long for it. It ends when the file is there, or with its scope.
+pub fn keep_room(g: Gate) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    let next = 0u64
+    while !std.tasks.scope_cancelled() {
+        std.sys.Clock.sleep(std.time.nanos(100_000_000))
+        if !g.roomy.load(.Acquire) || std.sys.Clock.now() < next { continue }
+        let .Some(v) = g.volumes.find({ v => v.keep > 0 }) else { return }
+        let file = "${v.path}/$KEPT"
+        if (try std.sys.Fs.exists(file)) is .Ok(true) { return }
+        match (try make_kept(v.path, v.keep)) {
+            .Ok(_) => { std.Log.info("Space reserved on the WAL volume: a start on a full disk gives it up to have room", [.Str("file", file), .Uint("bytes", v.keep)]); return },
+            .Err(e) => {
+                next = std.sys.Clock.now().saturating_add(60_000_000_000)
+                if !std.tasks.scope_cancelled() { std.Log.warn("Cannot reserve space on the WAL volume; tried again in a minute", [.Str("file", file), .Str("error", e.kind.message())]) }
+            },
+        }
+    }
+}
+
 /// Writes bytes that no file system can make smaller, under another name first.
 fn make_kept(directory: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = "$directory/$KEPT"
@@ -263,6 +281,7 @@ fn fill(fd: std.os.Fd, size: u64) needs { std.sys.Fs } fails { std.sys.IoError }
     let x: u64 = 0x9E37_79B9_7F4A_7C15
     let at: u64 = 0
     while at < size {
+        if std.tasks.scope_cancelled() { fail std.sys.IoError { path: KEPT.clone(), kind: .TimedOut } }
         let n = std.num.min(size - at, MIB)
         let block = std.bytes.Bytes.with_capacity(n)
         while block.len() < n {
