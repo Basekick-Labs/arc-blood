@@ -205,6 +205,7 @@ Go makes such columns with `types=native` imports and with `ingest.decimal_colum
 - Rows that were taken before are stored first, with their own types, and can so lead to the 409. With the log on, that is the whole database, because the log counts its rows by database.
 - A column that only a failed file would have had does not count: its rows are either lost, or in the log and lead to the 503. **[diff]**
 - While columns are declared, a write with one of them waits up to 5 s, then gets 503 with `Retry-After: 5`; a replay keeps its rows in the log. Afterwards the new types hold for it. So no accepted value meets a type that came later, and no file with the old type appears beside the new one. Writes of other columns go on. A request with several measurements that has stored some of them answers 500, as for every other late refusal. **[diff]**
+- A store that answers neither a write nor the question whether the file is there: after `flush_timeout_seconds` the write counts as ended, as for the delete of a database.
 - When the `_schema/` file is complete and lacks the column, up to 10 of the newest data files are asked too: a column that they have keeps its type, or leads to the 409. **[diff]**
 
 ## 6. Configuration (C:2937-2984)
