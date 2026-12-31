@@ -43,7 +43,7 @@ The first match answers, as `{"error": ...}`. Nothing is written unless the row 
 | 18 | no write slot within `ingest.import_queue_timeout_ms` | 503 `import rejected (retry): import refused: every import write slot on this node stayed busy for ingest.import_queue_timeout_ms; nothing was written, retry`, `X-Arc-Ingest-Refused: import_queue`, `Retry-After: 5` **[R]** |
 | 18b | the database is being deleted | 503 `import rejected (database is being deleted): nothing was written; send it again in a moment`, `Retry-After: 1` |
 | 18c | the buffer is full (`ingest.max_buffered_bytes`), or closing | 503 `import rejected (retry): <why>`; when full, `X-Arc-Ingest-Refused: buffer_full` and `Retry-After: 5` **[R]** |
-| 19 | a write fails before any row is written | 400 for the content, 503 while closing or under schema churn, else 500: `failed to ingest CSV data: <why>` **[R]** |
+| 19 | a write fails before any row is written | 400 for the content, else 503: `failed to ingest CSV data: <why>`; with `Retry-After: 5` when the log refuses it **[R]** |
 | 20 | a write fails after that | 500 `import stopped after writing <n> rows; running the whole file again writes them again: <why>` with `rows_written`, `stopped_at_measurement` and `written_measurements`. The rows stay **[R]** |
 | 21 | the last flush fails | 500 `failed to flush imported data; the rows were accepted and may still be stored, check before running the file again: <why>` **[R]** |
 | 22 | success | 200 `{"result":{"columns","database","duration_ms","measurement","partitions_created","rows_imported","time_range_max","time_range_min"},"status":"ok"}`, keys in Go's struct order |
@@ -86,4 +86,5 @@ the answer of row 20 after.
 - A chunk also ends at 32 MB of text. With such large rows, a time that can't be read wins over a later fault of the file more often.
 - The name of the Iceberg warehouse is not reserved yet. Requests are not forwarded in a cluster.
 - A number with underscores that is also out of range, such as `0x_1p2000000`, is named `invalid syntax` with an `epoch_*` format.
-- A fractional time beyond the range of 64-bit microseconds is stored as the nearest end of it, as Go Arc does on arm64. What Go does there depends on the processor.
+- A fractional time beyond the range of 64-bit microseconds is stored as the nearest end of it.
+- A batch that the log refuses gets no `X-Arc-Ingest-Refused`.
