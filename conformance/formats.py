@@ -344,7 +344,10 @@ def arrow_columns(fields, batch, body, dictionaries):
         if codec == "zstd":                 # not in the standard library: sizes only
             if any(size > 0 and p[8:12] != b"\x28\xb5\x2f\xfd" for p, size in zip(parts, sizes)):
                 raise ValueError("Arrow buffer is not zstd")
-            return {"codec": codec, "nodes": batch.structs(1, "qq"), "sizes": sizes}
+            nodes = batch.structs(1, "qq")
+            if fields and (not nodes or nodes[0][0] != batch.get(0, "q")):
+                raise ValueError("Arrow column length differs from the batch length")
+            return {"codec": codec, "nodes": nodes, "sizes": sizes}
         parts = [p[8:] if size == -1 else lz4_frame(p[8:], size) if p else p for p, size in zip(parts, sizes)]
     nodes, buffers = iter(batch.structs(1, "qq")), iter(parts)
 
