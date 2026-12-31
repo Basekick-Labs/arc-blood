@@ -180,7 +180,7 @@ Go makes such columns with `types=native` imports and with `ingest.decimal_colum
 | DATE | an integer that is midnight UTC in microseconds | stored as DATE |
 | DATE | another integer | 400 `column type change refused: ...` |
 | either | a value of another kind | 400, the same start |
-| DECIMAL | a number, a text or a boolean | stored as a decimal, see section 5b; from an import 400, because imports cannot write decimals yet **[diff]** |
+| DECIMAL | a number, or a text with one | stored as a decimal, see section 5b |
 | any | no value | NULL. A column without any value in a flush is left out of the file when it is DECIMAL |
 
 - A request with such a value is refused as a whole, and nothing of it is written or logged, as in Go. It holds for every way in, because the buffer checks each batch.
@@ -211,9 +211,9 @@ Go makes such columns with `types=native` imports and with `ingest.decimal_colum
 
 ## 5b. Decimal columns
 
-`ingest.decimal_columns` (`measurement:column=precision,scale;...`) and `ingest.default_decimal_columns` name the columns. Their values become DECIMAL in line protocol and MessagePack writes. The answers and the files were compared with Go's. **[run]** TLE writes follow the settings too, where Go stores DOUBLE, so that a column has one type whichever way its values come. **[diff]** MQTT messages use the same code; that was not compared with Go.
+`ingest.decimal_columns` (`measurement:column=precision,scale;...`) and `ingest.default_decimal_columns` name the columns. Their values become DECIMAL in line protocol and MessagePack writes. The answers and the files were compared with Go's. **[run]** TLE writes follow the settings too, so that a column has one type whichever way its values come. **[diff]** MQTT messages use the same code; that was not compared with Go.
 
-- Numbers, texts and booleans of MessagePack, and numbers and texts of line protocol, can be mixed in one column. A tag with a configured name becomes a decimal and stays a tag. Rounding and the texts of errors are Go's (`pkg/gocompat`).
+- Numbers and texts can be mixed in one column. A boolean is refused. A tag with a configured name becomes a decimal and stays a tag. Rounding and the texts of errors are Go's (`pkg/gocompat`).
 - **A value that does not fit** (NaN, infinity, no number, too many digits) refuses all rows of its measurement: 400 `partial write: ...` when others were written, else 400 `column value cannot be stored: ...`.
 - **With any decimal column configured**, a value that does not fit an ordinary column refuses the whole measurement too, in every measurement, as in Go.
 - The file has `FIXED_LEN_BYTE_ARRAY` of the shortest length, with statistics, and `arc:decimals` in its footer.
@@ -230,7 +230,7 @@ Go makes such columns with `types=native` imports and with `ingest.decimal_colum
 
 - A column whose name differs from a decimal column only in letter case is refused, unless it is stored already. For MessagePack this is **[diff]**.
 - **Not covered:** rows that wait in the buffer. When a replay brings back decimals of an earlier setting, and a write with the new setting comes before they are stored, nothing compares the two types.
-- Imports do not write decimals yet, and are refused when they have a value for such a column. **[diff]**
+- Imports: see `arc_import.md`, section 5.
 
 ## 6. Configuration (C:2937-2984)
 
