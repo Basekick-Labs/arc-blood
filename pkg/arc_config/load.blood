@@ -1,0 +1,127 @@
+namespace arc_config
+
+/// Settings that were read and checked.
+pub struct Loaded {
+    pub settings: Settings
+    pub core: Core
+    /// To log once the logger exists.
+    pub warnings: Vec<Warning>
+}
+
+/// The endings that Go Arc looks for, in its order. It parses every one of them as TOML.
+priv const ENDINGS: [str; 12] = ["json", "toml", "yaml", "yml", "properties", "props", "prop", "hcl", "tfvars", "dotenv", "env", "ini"]
+
+/// Three keys that may only come from the environment, with the text that refuses them.
+priv const NOT_IN_FILE: [(str, str, str); 4] = [
+    ("edge_sync.spoke.secret", "ARC_EDGE_SYNC_SPOKE_SECRET", "a write credential"),
+    ("edge_sync.spoke.shared_secret", "ARC_EDGE_SYNC_SPOKE_SECRET", "a write credential"),
+    ("auth.platform_token", "ARC_AUTH_PLATFORM_TOKEN", "an admin credential"),
+    ("edge_sync.spoke.hub_token", "ARC_EDGE_SYNC_HUB_TOKEN", "a write credential"),
+]
+
+/// Reads the settings: the environment wins over `arc.toml`, and that over the defaults.
+/// `cores` sets three defaults, as in Go Arc. `cwd` is the absolute working directory, where
+/// relative paths start.
+pub fn load(cores: u64, cwd: str) -> Loaded needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let warnings: Vec<Warning> = []
+    let file: Option<str> = .None
+    let tree: Option<toml.Value> = .None
+    let dirs = search_dirs(cwd)
+    for dir in dirs {
+        if find_in(dir) is .Some(path) {
+            tree = .Some(read_file(path)?)
+            if shadowed(path, dirs) is .Some(w) { warnings.push(w) }
+            file = .Some(path)
+            break
+        }
+    }
+    let list: Vec<Setting> = []
+    for (key, default) in KEYS {
+        list.push(Setting { key: key.clone(), raw: raw_of(key, default, tree, cores) })
+    }
+    if tree is .Some(top) { refuse_secrets(top)? }
+    let settings = Settings { list, file }
+    let core = check(settings, cwd, mut warnings)?
+    Loaded { settings, core, warnings }
+}
+
+/// `.`, `/etc/arc` and `$HOME/.arc`, as absolute paths.
+priv fn search_dirs(cwd: str) -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    [cwd.clone(), "/etc/arc", "$home/.arc"]
+}
+
+priv fn find_in(dir: str) -> Option<str> needs { std.sys.Fs } {
+    for ending in ENDINGS {
+        let path = "${if dir == "/" { "" } else { dir }}/arc.$ending"
+        if is_file(path) { return .Some(path) }
+    }
+    .None
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    !(st.kind is .Dir)
+}
+
+priv fn read_file(path: str) -> toml.Value needs { std.sys.Fs } fails { ConfigError } {
+    let bytes = std.sys.Fs.read(path) catch { e => fail ConfigError { message: "failed to read config: open $path: ${e.kind.message().lower()}" } }
+    toml.parse_bytes(bytes) catch { e => fail ConfigError { message: "failed to read config: While parsing config: toml: line ${e.line}, column ${e.col}: ${e.msg}" } }
+}
+
+/// Warns about files that lose to `used`, which may be an old copy.
+priv fn shadowed(used: str, dirs: Vec<str>) -> Option<Warning> needs { std.sys.Fs } {
+    let others: Vec<str> = []
+    let real = std.sys.Fs.resolve(used) catch { std.sys.IoError { .. } => used.clone() }
+    for i in 0..dirs.len() {
+        let seen = false
+        for j in 0..i { if dirs[j] == dirs[i] { seen = true } }
+        if seen { continue }
+        for ending in ENDINGS {
+            let path = "${if dirs[i] == "/" { "" } else { dirs[i] }}/arc.$ending"
+            if is_file(path) && (std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() }) != real { others.push(path) }
+        }
+    }
+    if others.is_empty() { return .None }
+    let verb = if others.len() == 1 { "also exists and is ignored" } else { "also exist and are ignored" }
+    .Some(Warning {
+        key: "config file", value: used.clone(),
+        message: "Arc loaded $used; ${std.text.join(others, ", ")} $verb. A restore_config before 27.01.1 wrote arc.toml into the working directory, where it takes precedence (#1466): if that is how $used got there, merge what you need into the file you maintain and remove $used",
+    })
+}
+
+/// `ARC_` and the key in upper case with `_` for each dot. An empty variable counts as not set.
+priv fn raw_of(key: str, default: str, tree: Option<toml.Value>, cores: u64) -> Raw needs { std.sys.Env } {
+    let text = std.sys.Env.var("ARC_${key.upper().replace(".", "_")}") ?? ""
+    if !text.is_empty() { return .Text { text } }
+    if tree is .Some(top) {
+        if lookup(top, key) is .Some(value) { return .File { value } }
+    }
+    let workers = std.num.clamp(cores * 2, 8, 64)
+    .Text { text: match key {
+        "database.max_connections" => "${std.num.clamp(cores * 2, 4, 64)}"
+        "ingest.flush_workers" => "$workers"
+        "ingest.flush_queue_size" => "${std.num.max(workers * 4, 100)}"
+        _ => default.clone()
+    } }
+}
+
+/// The value at a dotted key. Letter case does not matter, and the last of two spellings wins.
+priv fn lookup(top: toml.Value, key: str) -> Option<toml.Value> {
+    let found: Option<toml.Value> = .Some(top.clone())
+    for part in key.split(".") {
+        let .Some(.Table { entries }) = found else { return .None }
+        found = .None
+        for e in entries { if std.text.eq_ignore_ascii_case(e.key, part) { found = .Some(e.value.clone()) } }
+    }
+    found
+}
+
+priv fn refuse_secrets(top: toml.Value) fails { ConfigError } {
+    for (key, variable, what) in NOT_IN_FILE {
+        if lookup(top, key) is .Some(_) {
+            let name = if key == "edge_sync.spoke.shared_secret" { "edge_sync.spoke.secret" } else { key.clone() }
+            fail ConfigError { message: "$name must not be set in the configuration file; supply it via the $variable environment variable so $what is not stored in a file that gets copied, backed up, and committed" }
+        }
+    }
+}
