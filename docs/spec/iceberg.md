@@ -51,6 +51,14 @@ A pass compares two lists, by path and size: the files that a query of Arc would
 - The type of a column comes from the footer of each file, never from `_schema/`: Go Arc writes BOOLEAN there for a column whose files disagree, and can name DECIMAL although one file has DOUBLE.
 - Types: Int64 `long`, Int32 `int`, Float64 `double`, Float32 `float`, String `string`, Binary `binary`, Boolean `boolean`, Timestamp with a zone `timestamptz`, without `timestamp`, Date32 `date`, Decimal128 `decimal(p,s)`. Any other type, or two files with different types for a column, fails the measurement: an error in the log, and the table stays at its last snapshot. `int` to `long` and `float` to `double` are not promoted, as in Go.
 
+### Reading what is there
+- Fields of a manifest are found by their ids, because Go and Java write them in different orders. A manifest has to have the length and the numbers of files and rows that its list names, and its days must lie within the list's; otherwise it is refused, because a damaged file would lose rows without an error.
+- Members of the metadata that the port does not know are written again as they were: statistics, a column's comment, what `main` says about keeping snapshots. Not kept: anything beyond the two members of an entry in the snapshot log and the metadata log, and `distinct_counts` of a data file, which the format has given up.
+- An older Go Arc entered files without statistics under no day at all. They are read, and kept or removed as they are; the pass enters them again with their day, as Go does.
+- An old file whose own sequence number of the file is missing keeps it missing.
+- Refused, with the reason, and never changed: a format version other than 2, another partition than ours or a second one, a branch or tag besides `main`, a current schema with a type that Arc does not write, manifests with deleted rows, files that are not Parquet or are encrypted, metadata that contradicts itself.
+- Limits, because a small file can hold millions of equal rows: 64 MiB and a million values for the metadata, 512 MiB in memory for one manifest or one list.
+
 ### A data file's entry
 Path, size, number of rows, day, and for each column the number of values and nulls and the bounds, from the footer. A string bound is cut to 16 characters, an upper one is raised after the cut, and left out where that is impossible. A wrong bound makes a reader skip rows, so a missing one is always the better choice. A footer does not say whether a column has NaN, so `float` and `double` have no bounds unless our own writer guarantees it; a bound of zero is -0.0 below and +0.0 above. The old `min` and `max` of the footer are ignored for strings.
 
