@@ -13,7 +13,7 @@ A feature counts as working only when the conformance tests get the same answers
 
 | Area | State |
 |---|---|
-| Server, `/health`, `/ready` | In progress: routing, limits, timeouts and shutdown; no TLS |
+| Server, `/health`, `/ready` | In progress: routing, limits, timeouts, shutdown, and TLS 1.3 |
 | Configuration, logging, metrics | Started: configuration, log, metrics that other units have yet to fill |
 | Authentication and tokens | In progress: tokens are checked and managed; no RBAC |
 | Enterprise license | In progress: a license file is loaded; no activation with `license.key`, and `max_cores` limits only the threads for queries |
