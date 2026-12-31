@@ -28,8 +28,12 @@ linear struct Waiter { target: u64, marks: Vec<Token>, answer: Option<std.sync.S
 
 linear struct State {
     ledger: Ledger,
-    /// Files of earlier processes that nobody has read to the end.
-    unread: u64,
+    /// Files of earlier processes that nobody has read to the end, by path.
+    unread: Map<str, bool>,
+    /// The number of each file that is not deleted, by path.
+    numbers: Map<str, u64>,
+    /// Failed rows wait for a replay, or a file was kept.
+    replay_due: bool,
     next_seq: u64,
     closed: bool,
     /// Bytes written since the start, over all files, and how many of them the last sync covered.
@@ -76,6 +80,8 @@ pub struct Log {
     state: std.sync.Mutex<State>,
     active: std.sync.Mutex<Active>,
     sync_side: std.sync.Mutex<SyncSide>,
+    /// Held during a whole pass, so there is one at a time.
+    recovery: std.sync.Mutex<Memory>,
 }
 
 /// Creates the directory and the first file.
@@ -88,14 +94,24 @@ pub fn open(move config: Config) -> Log needs { std.sys.Fs, std.sys.Clock, std.s
         .Err(e) => fail io_error("failed to create WAL directory", config.directory, e),
     }
     let older = match (try std.sys.Fs.list(config.directory)) {
-        .Ok(found) => found.count({ e => e.name.ends_with(".wal") }),
+        .Ok(found) => found.filter({ e => e.name.starts_with("arc-") || is_wal(e) }).map({ e => (e.name.clone(), is_wal(e)) }),
         .Err(e) => fail io_error("failed to list WAL directory", config.directory, e),
     }
-    let first = match move (try create_file(config.directory)) {
+    let unread: Map<str, bool> = Map.new()
+    let last = i64.MIN
+    for (name, wal) in older {
+        if wal { unread.insert("${config.directory}/$name", true) }
+        last = std.num.max(last, stamp_of(name) ?? 0)
+    }
+    let first = match move (try create_file(config.directory, last)) {
         .Ok(f) => move f,
         .Err(e) => fail io_error("failed to create initial WAL file", config.directory, e),
     }
-    let NewFile { fd, sync_fd, path } = move first
+    let NewFile { fd, sync_fd, path, stamp } = move first
+    let ledger = new_ledger()
+    ledger.own = instance
+    let numbers: Map<str, u64> = Map.new()
+    numbers.insert(path.clone(), 1)
     let places = config.queue_len
     Log {
         config,
@@ -104,8 +120,10 @@ pub fn open(move config: Config) -> Log needs { std.sys.Fs, std.sys.Clock, std.s
         places: std.sync.Semaphore.new(places),
         nudge: std.sync.Channel.new(1),
         state: std.sync.Mutex.new(State {
-            ledger: new_ledger(),
-            unread: older,
+            ledger,
+            unread,
+            numbers,
+            replay_due: false,
             next_seq: 1,
             closed: false,
             written: FILE_HEADER_LEN,
@@ -117,9 +135,10 @@ pub fn open(move config: Config) -> Log needs { std.sys.Fs, std.sys.Clock, std.s
             next_refusal_log: 0,
         }),
         active: std.sync.Mutex.new(Active {
-            fd, path, number: 1, size: FILE_HEADER_LEN, opened_ns: std.sys.Clock.now(), torn: .None, retry_ns: 0,
+            fd, path, stamp, number: 1, size: FILE_HEADER_LEN, opened_ns: std.sys.Clock.now(), torn: .None, retry_ns: 0,
         }),
         sync_side: std.sync.Mutex.new(SyncSide { fd: sync_fd }),
+        recovery: std.sync.Mutex.new(new_memory()),
     }
 }
 
@@ -151,7 +170,8 @@ priv fn new_instance() -> u64 needs { std.sys.Random } fails { Error } {
 
 /// Closes the files. Call it after both tasks have ended.
 pub fn release(move log: Log) needs { std.sys.Fs } {
-    let Log { queue, nudge, state, active, sync_side, .. } = move log
+    let Log { queue, nudge, state, active, sync_side, recovery, .. } = move log
+    let _ = std.sync.Mutex.into_inner(move recovery)
     std.sync.Channel.close_drain(move queue, { move item => refuse(move item) })
     std.sync.Channel.release(move nudge)
     let State { waiters, .. } = std.sync.Mutex.into_inner(move state)
@@ -302,7 +322,7 @@ priv fn write_durably(log: Log, move bytes: Vec<u8>, move token: Option<Token>, 
     }
 }
 
-/// Queues a checkpoint for `marks`, or an intent without any, and does not wait for the disk.
+/// Queues a checkpoint for `marks`, and does not wait for the disk.
 priv fn send_checkpoint(log: Log, payload: [u8], marks: [Token], wait_ns: u64) -> bool needs { std.sys.Clock } {
     take_place(log, wait_ns) && enqueue(log, Item { bytes: encode_entry(wall_us(), payload), token: .None, marks: marks.to_vec(), answer: .None, hurry: !marks.is_empty() })
 }
@@ -316,8 +336,7 @@ fn mark(log: Log, tokens: [Token]) needs { std.sys.Clock } fails { Error } {
 }
 
 /// Writes checkpoints for `marks` and waits until they are on the disk, but only `wait_ns` for each
-/// place in the queue. The ledger learns it from
-/// the sync. What fails stays in the ledger as `unmarked`.
+/// place in the queue. The ledger learns it from the sync. What fails stays in the ledger as `unmarked`.
 priv fn write_marks(log: Log, marks: [Token], wait_ns: u64) needs { std.sys.Clock } fails { Error } {
     let start: u64 = 0
     while start < marks.len() {
@@ -336,15 +355,24 @@ fn mark_again(log: Log) needs { std.sys.Clock } fails { Error } {
     write_marks(log, marks, RETRACT_WAIT_NS)?
 }
 
-fn pending_rows(log: Log, database: str) -> u64 { log.state.with({ mut s => pending_in(s.ledger, database) + s.unread }) }
+fn pending_rows(log: Log, database: str) -> u64 { log.state.with({ mut s => pending_in(s.ledger, database) + s.unread.len() }) }
 
 fn fail_tokens(log: Log, tokens: [Token]) {
-    log.state.with({ mut s => fail_rows(mut s.ledger, tokens) })
+    log.state.with({ mut s => { fail_rows(mut s.ledger, tokens); s.replay_due = true } })
 }
 
 fn write_intent(log: Log, path: str, size: u64, tokens: [Token]) needs { std.sys.Clock } fails { Error } {
-    let payload = encode_intent(Intent { path: path.clone(), size, tokens: tokens.to_vec() })?
-    if !send_checkpoint(log, payload, [], INTENT_WAIT_NS) { fail Error { kind: .QueueFull, text: QUEUE_FULL } }
+    // Each part holds true by itself: the file has all rows that it names.
+    let start: u64 = 0
+    while start < tokens.len() {
+        let end = std.num.min(start + MAX_INTENT_TOKENS, tokens.len())
+        let payload = encode_intent(Intent { path: path.clone(), size, tokens: tokens[start..end].to_vec() })?
+        if !take_place(log, INTENT_WAIT_NS) { fail Error { kind: .QueueFull, text: QUEUE_FULL } }
+        if (try write_durably(log, encode_entry(wall_us(), payload), .None, [], deadline_of(.Some(RETRACT_WAIT_NS)))) is .Err(e) {
+            fail Error { kind: if e.why == CLOSED { .Closed } else { .Io }, text: "failed to persist WAL flush intent: ${e.why}" }
+        }
+        start = end
+    }
 }
 
 // The writer task
@@ -455,7 +483,7 @@ priv fn rotate_or_log(log: Log, mut a: Active) needs { std.sys.Fs, std.sys.Clock
 /// Starts a new file. The old one stays in use when that fails. Whoever waits for the old file is
 /// answered before the new one is used.
 priv fn rotate(log: Log, mut a: Active) needs { std.sys.Fs, std.sys.Clock, std.Log } fails { std.sys.IoError } {
-    let NewFile { fd, sync_fd, path } = create_file(log.config.directory)?
+    let NewFile { fd, sync_fd, path, stamp } = create_file(log.config.directory, a.stamp)?
     log.sync_side.with({ mut side => {
         sync_now(log, side)
         let old = std.mem.replace(mut side.fd, move sync_fd)
@@ -470,7 +498,9 @@ priv fn rotate(log: Log, mut a: Active) needs { std.sys.Fs, std.sys.Clock, std.L
     let old = std.mem.replace(mut a.fd, move fd)
     std.sys.Fs.close_quiet(move old)
     a.path = path
+    a.stamp = stamp
     a.number += 1
+    log.state.with({ mut s => s.numbers.insert(a.path.clone(), a.number) })
     a.size = FILE_HEADER_LEN
     a.opened_ns = std.sys.Clock.now()
     a.torn = .None
@@ -538,6 +568,7 @@ pub layer Wal.Local(move log: std.sync.Shared<Log>): Wal needs { std.sys.Clock, 
     fn record_intent(path: str, size: u64, tokens: [Token]) fails { Error } {
         std.sync.Shared.with(own, { l => try write_intent(l, path, size, tokens) })?
     }
+    fn durable() -> bool { std.sync.Shared.with(own, { l => l.config.durable }) }
     fn pending(database: str) -> u64 { std.sync.Shared.with(own, { l => pending_rows(l, database) }) }
 }
 

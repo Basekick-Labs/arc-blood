@@ -44,18 +44,19 @@ What an accepted write survives:
 
 A `queued` write is also lost, after it was accepted, when the disk refuses it later: a failed write or sync is logged and counted, but nobody waits for it.
 
+The directory is synced before a new file is used, and so is each directory above it at the start.
+
 Differences from Go:
 
 | Case | Go | Here |
 |---|---|---|
-| Name of a new file | not synced: after a power loss the file can be gone, with acknowledged entries | the directory is synced before the file is used, and so is each directory above it at the start |
 | Entry refused because its sync or write failed | the retraction is waited for | the retraction waits up to 5 s for a place in the queue, not for its sync. One that finds no place is counted and logged: the entry can come back after a restart |
 | The task of the writer is cancelled | not possible | the log closes, and what was accepted is still written |
 | State "acknowledgements are failing", with a probe sync each second | tells MQTT to wait | comes with MQTT |
 
 ## 3. Reading [R]
 
-A torn tail ends the file. A bad checksum skips the entry. An impossible length gets one repair attempt per file. An unknown version warns. Bad magic is an error.
+A torn tail ends the file. A bad checksum skips the entry. An impossible length gets one repair attempt per file. An unknown version warns. Bad magic is an error. A read error ends the reading of that file.
 
 ## 4. Recovery (`recovery.go`)
 
@@ -67,6 +68,24 @@ A torn tail ends the file. A bad checksum skips the entry. An impossible length 
 - Columnar entry fails: go on. Row entry fails: stop that file. A file that is kept stops the pass, so later files wait.
 - Only checksum damage: store the good entries and quarantine at once. Other failures: quarantine after 3 attempts, counted in `<file>.recovery` (JSON: `version`, `attempts`, `size`, `modified_unix_nano`, tail CRC). The count restarts when size, time or tail change.
 - Quarantine name: `<file>.failed`, or `<file>.<unix nanoseconds>.failed` when that exists.
+
+**Here**: `recover_at_start(log, max_rows)` before requests are served, while the tasks of the log and the workers of the buffer run; `recover_again(log, max_rows)` in the maintenance, which first closes the active file, if that holds failed rows, and flushes. `max_rows` is `ingest.max_buffer_size`. Both need `Replay` and `Flusher`.
+
+- A file is deleted only when each of its entries is stored and has a checkpoint on the disk. What `flush_all` answers does not decide it. The files go oldest first, and the name of each one is gone for good before the next one goes, because later files hold the checkpoints of earlier ones.
+- Before a file is set aside, its intact entries are stored in the same way. If their flush fails, the pass does not count as an attempt. Only entries that `Replay` refused, and those behind a `StopFile`, go with the file.
+- A file that the system cannot read now (no file descriptors, a bad block) keeps the others waiting, because it can hold their checkpoints. An attempt counts at most once a minute, and only while the active file can be read. The last attempt stores what can be read.
+- A file that is gone does not count any more, with an error in the log. If it comes back, its rows are replayed. An exception is an entry without a number (from an old version of Go Arc) that has an equal one in another file: if that one was stored in the meantime, both count as stored.
+- Equal entries without a number get one checkpoint, after each of them was stored. A file that only waits for that does not end the pass, but nothing is deleted behind it.
+- A pass that keeps a file is repeated by the next `recover_again`, also without a new failure.
+- Entries are read one at a time. The checkpoints of all files are in memory during a pass, and so are the entries without a number.
+- The order of the files is that of their names. A new file gets a later name than every `arc-*` file in the directory, also when the clock went back. Names with a time after 2200 do not count.
+- `wal.recovery_batch_size` belongs to the implementation of `Replay`, which gets whole entries.
+- When the buffer cannot take rows for now, `Replay` answers `Later`: the file is kept, and that is no attempt. `SkipEntry` goes on with the next entry, `StopFile` does not.
+- When the count of attempts cannot be read, it starts again, with a warning.
+- An intent is asked also when one of its entries has a checkpoint: if the file is there, all its rows are. It is not used for two or more equal entries without a number, because they can be in different files.
+- No age limit for the files of a pass: the list is made under the lock of the active file.
+
+Compared with Go in both directions: Go recovers directories that this port left when it was killed, and this port recovers one that Go wrote, with checkpoints, row ranges, and equal entries without a number.
 
 Observed: after `kill -9`, a restart replayed the one entry that was not yet stored and deleted the file; after SIGTERM the WAL was purged.
 
@@ -99,7 +118,7 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 
 - An entry is replayed only when it has failed rows and no live ones. So rows that are appended but not yet buffered are never replayed.
 - A file is deleted only when all rows of all its entries are stored or retracted, whatever `flush_all` says. This also holds for entries of earlier processes, which are live once they are handed to `Replay`.
-- Stored rows count as open until their checkpoint is on the disk. A checkpoint that fails is kept in the ledger, so that the maintenance can write it again; the rows are not replayed in the meantime.
+- Stored rows count as open until their checkpoint is on the disk. A checkpoint that fails is kept in the ledger, and `recover_again` writes it again; the rows are not replayed in the meantime.
 - `Replay` can buffer an entry in several parts under the token of the whole entry. So during a replay that token proves nothing when it is reported as stored; the entry is stored when a complete flush has ended and no part has failed. A `row_token` counts at once.
 - The number of rows of an entry from an earlier process is known after its first replay. Until then no checkpoint names the whole entry. A number that does not fit the entry keeps the file.
 - Entries without a number can have equal content and so equal tokens, and one checkpoint frees all of them. So none is written before each of them was replayed and flushed: they fail together and are stored together, and recovery has to find all of them, in all files, before the first replay. After a crash they are all replayed again. Only versions before tracked entries wrote these.
@@ -110,7 +129,7 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 **Rows can be stored twice** in these cases:
 
 - Ingest settles whole entries at first. If one file of a flush is stored and another fails, or a crash comes before the checkpoint, the replay writes every stored file again. `row_token` is there to avoid that later. Until then a flush of several files records no intent, because an intent for one file would drop the rows of the others.
-- A crash after a flush of one file and before its checkpoint, when its intent was not written.
+- A crash after a flush of one file and before its checkpoint, when `record_intent` had failed. It returns only once the intent is on the disk.
 - A storage write that was given up as failed arrives after all, after the replay has started.
 - A durable append times out, the client sends the write again, and a crash comes before the retraction is on the disk.
 
@@ -119,13 +138,12 @@ Differences from Go:
 | Case | Go | Here |
 |---|---|---|
 | Payload that is too large | split by the WAL | refused; the caller splits it at `max_payload(database)` |
-| Read error in the middle of a file | logged, then tried again without end | ends the reading of that file |
 | Database name in an entry that is not UTF-8 | kept as bytes | contains U+FFFD, so `Replay` has to refuse it |
 | Entries with coverage (0x04) | written by clusters | read, never written |
 
 ## 9. Slices
 
 1. Format: write, read, checksums, torn tails, fixtures from Go. **Done.**
-2. Writer with queue, sync modes, durable ack, rotation. **Done.** Still missing: metrics, rotation on request (with recovery).
-3. Recovery with checkpoints, barriers and quarantine.
+2. Writer with queue, sync modes, durable ack, rotation. **Done.** Still missing: metrics.
+3. Recovery with checkpoints, barriers and quarantine. **Done**, but not connected to the server.
 4. Purge and maintenance, then disk gate and reserve.

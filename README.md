@@ -19,7 +19,7 @@ A feature counts as working only when the conformance tests get the same answers
 | Line protocol and MessagePack ingestion | In progress: line protocol and MessagePack writes; no write-ahead log, no memory limits |
 | Queries: JSON, MessagePack, Arrow | In progress: `POST /api/v1/query` with JSON answers; no SHOW, pruning, MessagePack or Arrow |
 | Local storage, then S3, Azure and GCS | Started: local storage |
-| Write-ahead log | Started: file format, reader, writer |
+| Write-ahead log | In progress: writer and recovery, not connected to the server yet; no purge, no disk checks |
 | Compaction | Started |
 | Databases, delete, retention, continuous queries | In progress: databases without delete, retention policies and continuous query definitions; an administrator can run a retention policy; nothing runs by itself yet |
 | Import, MQTT, backup, Iceberg, Flight SQL | Not started |

@@ -1,0 +1,159 @@
+namespace wal_crash
+
+// The whole circle: rows are written, flushed into files, lost by a crash, and recovered. The
+// buffer and the storage are the smallest ones that keep the contract of the WAL.
+
+struct Batch { token: wal.Token, ids: Vec<u64> }
+
+struct Held { batches: Vec<Batch>, flushes: u64 }
+
+/// `{"m":"cpu","columns":{"time":[` and the start of an array with a length of 4 bytes.
+const PREFIX: [u8; 22] = [0x82, 0xa1, 0x6d, 0xa3, 0x63, 0x70, 0x75, 0xa7, 0x63, 0x6f, 0x6c, 0x75, 0x6d, 0x6e, 0x73, 0x81, 0xa4, 0x74, 0x69, 0x6d, 0x65, 0xdd]
+
+priv fn put(mut out: Vec<u8>, x: u64, bytes: u64) { for i in 0..bytes { out.push(((x >> ((bytes - 1 - i) * 8)) & 0xff).to_u8()) } }
+
+priv fn get(b: [u8], at: u64, bytes: u64) -> u64 {
+    let x: u64 = 0
+    for i in 0..bytes { x = (x << 8) | b[at + i].to_u64() }
+    x
+}
+
+fn encode(ids: [u64]) -> Vec<u8> {
+    let out = PREFIX.to_vec()
+    put(mut out, ids.len(), 4)
+    for i in ids { out.push(0xcf); put(mut out, i, 8) }
+    out
+}
+
+fn decode(b: [u8]) -> Option<Vec<u64>> {
+    let start = PREFIX.len() + 4
+    if b.len() < start || b[0..PREFIX.len()] != PREFIX[0..PREFIX.len()] { return .None }
+    let n = get(b, PREFIX.len(), 4)
+    if b.len() != start + n * 9 { return .None }
+    let out: Vec<u64> = []
+    for i in 0..n { out.push(get(b, start + i * 9 + 1, 8)) }
+    .Some(out)
+}
+
+layer wal.Replay.Held(move held: std.sync.Shared<std.sync.Mutex<Held>>): wal.Replay {
+    fn replay(entry: wal.Replayed) -> wal.Outcome {
+        let .Some(ids) = decode(entry.payload) else { return .StopFile { why: "not an entry of this program" } }
+        if entry.stored.any({ r => r.to > ids.len() }) { return .StopFile { why: "more stored rows than rows" } }
+        if entry.stored.is_empty() {
+            // All of it in one step, so it needs no ranges. An entry without a number has none.
+            held.with_mutex { mut h => h.batches.push(Batch { token: entry.token.clone(), ids: ids.clone() }) }
+            return .Applied { rows: ids.len() }
+        }
+        let rows: u64 = 0
+        let from: u64 = 0
+        let ends = entry.stored.clone()
+        ends.push(wal.RowRange { from: ids.len(), to: ids.len() })
+        for gap in ends {
+            if gap.from > from {
+                match (try wal.row_token(entry.token, from, gap.from)) {
+                    .Ok(t) => held.with_mutex { mut h => h.batches.push(Batch { token: t.clone(), ids: ids[from..gap.from].to_vec() }) },
+                    .Err(e) => return .StopFile { why: e.text.clone() },
+                }
+                rows += gap.from - from
+            }
+            from = gap.to
+        }
+        .Applied { rows }
+    }
+}
+
+layer wal.Flusher.Files(move held: std.sync.Shared<std.sync.Mutex<Held>>, move one: std.sync.Shared<std.sync.Mutex<u64>>, store: str, life: str): wal.Flusher needs { wal.Wal, std.sys.Fs } {
+    /// All rows go into one file. Every fourth flush fails. One flush at a time: whoever calls has to
+    /// wait for the rows that another task is flushing.
+    fn flush_all() fails { wal.Error } { one.with_mutex { mut n => { n += 1; flush_held(held, store, life) } } }
+    fn adopt_intent(path: str, size: u64) -> bool { (try std.sys.Fs.stat(path)) is .Ok(at) && at.len == size }
+}
+
+priv fn flush_held(held: std.sync.Shared<std.sync.Mutex<Held>>, store: str, life: str) needs { wal.Wal, std.sys.Fs } {
+        let (batches, n) = held.with_mutex { mut h => {
+            let all = h.batches.clone()
+            h.batches = []
+            if !all.is_empty() { h.flushes += 1 }
+            (all, h.flushes)
+        } }
+        if batches.is_empty() { return }
+        let tokens: Vec<wal.Token> = batches.map({ b => b.token.clone() })
+        if n % 4 == 0 { wal.Wal.flush_failed(tokens); return }
+        let bytes: Vec<u8> = []
+        for b in batches { for i in b.ids { put(mut bytes, i, 8) } }
+        let path = "$store/$life-$n"
+        let _: Option<()> = try wal.Wal.record_intent(path, bytes.len(), tokens)
+        if (try std.sys.Fs.write(path, bytes)).is_err() { wal.Wal.flush_failed(tokens); return }
+        let _: Option<()> = try wal.Wal.mark_flushed(tokens)
+}
+
+/// Recovers, and then writes rows until it is killed. With `last` it ends when nothing is left that
+/// a crash could replay.
+fn run_circle(log: std.sync.Shared<wal.Log>, store: str, life: str, last: bool) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.Log, std.tasks.Tasks, std.sys.Stdio }
+{
+    let held = std.sync.Shared.new_mutex(Held { batches: [], flushes: 0 })
+    defer std.sync.Shared.release_mutex(move held)
+    let one = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move one)
+    let code: u8 = 0
+    scope {
+        let writer = fork { log.with({ l => wal.run_writer(l) }) }
+        let syncer = fork { log.with({ l => wal.run_syncer(l) }) }
+        provide { wal.Wal.Local(std.sync.Shared.share(log)), wal.Replay.Held(std.sync.Shared.share(held)) } {
+            provide { wal.Flusher.Files(std.sync.Shared.share(held), std.sync.Shared.share(one), store, life) } {
+                match log.with({ l => try wal.recover_at_start(l, 20) }) {
+                    .Ok(r) => say("recovered ${r.entries}\n"),
+                    .Err(e) => { say("failed ${e.text}\n"); code = 1 },
+                }
+                if last { if !settle(log) { code = 2 } } else {
+                    // The maintenance runs beside the requests, and the two flush at the same time.
+                    scope {
+                        let upkeep = fork { maintain(log) }
+                        write_rows(log, held, std.num.parse_u64(life) ?? 0)
+                        upkeep.cancel()
+                    }
+                }
+            }
+        }
+        log.with({ l => wal.stop(l) })
+        writer.join_ok()
+        syncer.join_ok()
+    }
+    code
+}
+
+fn settle(log: std.sync.Shared<wal.Log>) -> bool needs { std.sys.Fs, std.sys.Clock, std.Log, wal.Wal, wal.Replay, wal.Flusher, std.sys.Stdio } {
+    for _ in 0..20 {
+        if wal.Wal.pending("db") == 0 { return true }
+        if log.with({ l => try wal.recover_again(l, 20) }) is .Err(e) { say("failed ${e.text}\n") }
+        let _: Option<()> = try wal.Flusher.flush_all()
+    }
+    false
+}
+
+fn maintain(log: std.sync.Shared<wal.Log>) needs { std.sys.Fs, std.sys.Clock, std.Log, std.tasks.Tasks, wal.Wal, wal.Replay, wal.Flusher, std.sys.Stdio } {
+    while !std.tasks.scope_cancelled() {
+        std.sys.Clock.sleep(std.time.millis(2))
+        if log.with({ l => try wal.recover_again(l, 20) }) is .Err(e) { say("failed ${e.text}\n") }
+    }
+}
+
+fn write_rows(log: std.sync.Shared<wal.Log>, held: std.sync.Shared<std.sync.Mutex<Held>>, life: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.Log, wal.Wal, wal.Replay, wal.Flusher, std.sys.Stdio }
+{
+    let i: u64 = 0
+    while true {
+        i += 1
+        let ids: Vec<u64> = []
+        for k in 0..1 + i % 3 { ids.push((life << 40) | (i << 4) | k) }
+        match (try wal.Wal.append("db", encode(ids), ids.len())) {
+            .Ok(t) => {
+                for id in ids { say("ack $id\n") }
+                held.with_mutex { mut h => h.batches.push(Batch { token: t.clone(), ids }) }
+            },
+            .Err(e) => say("refused ${e.text}\n"),
+        }
+        if i % 5 == 0 { let _: Option<()> = try wal.Flusher.flush_all() }
+    }
+}

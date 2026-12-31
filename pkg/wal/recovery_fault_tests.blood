@@ -1,0 +1,532 @@
+namespace wal
+
+// Recovery beside live traffic, and on a disk or a directory that is not as it should be.
+
+/// What `flush_all` does before it flushes, once.
+enum Hook { Nothing, AddAndFail, LateStore(Token, str, Vec<u64>), FailToken(Token), Full, Refuse }
+
+layer Flusher.Hooked(move s: std.sync.Shared<std.sync.Mutex<Store>>, move d: std.sync.Shared<std.sync.Mutex<Disk>>, move hook: std.sync.Shared<std.sync.Mutex<Vec<Hook>>>): Flusher needs { Flusher, Wal } {
+    fn flush_all() fails { Error } {
+        let h = hook.with_mutex { mut x => if x.is_empty() { Hook.Nothing } else { let first = x[0].clone(); x = x[1..x.len()].to_vec(); first } }
+        match h {
+            .Nothing => {},
+            .Refuse => fail Error { kind: .Other, text: "no flush now" },
+            .AddAndFail => {
+                add_rows(s)
+                s.with_mutex { mut x => x.failing = 10 }
+                Flusher.flush_all()?
+                s.with_mutex { mut x => x.failing = 0 }
+            },
+            .LateStore(t, path, ids) => {
+                Wal.record_intent(path, 7, [t.clone()])?
+                s.with_mutex { mut x => { x.buffer = []; x.stored.append_move(ids.clone()); x.files.push(path.clone()) } }
+                Wal.flush_failed([t.clone()])
+            },
+            .Full => break_it(d, "write", 28, 1, 0),
+            .FailToken(t) => Wal.flush_failed([t.clone()]),
+        }
+        Flusher.flush_all()?
+    }
+    fn adopt_intent(path: str, size: u64) -> bool { Flusher.adopt_intent(path, size) }
+}
+
+fn no_hooks() -> Vec<Hook> { [] }
+
+/// Opening for reading a path that contains `part` fails `times` times. Reads behind `bad_from` fail.
+/// The clock is `later` nanoseconds ahead.
+struct NoOpen { part: str, times: u64, bad_from: u64, later: u64 }
+
+layer OpenFs(move o: std.sync.Shared<std.sync.Mutex<NoOpen>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let no = o.with_mutex { mut x => { let n = x.times > 0 && path.contains(x.part); if n { x.times -= 1 }; n } }
+        if no { fail std.sys.IoError { kind: .Other { code: 24 }, path: "" } }
+        std.sys.Fs.open(path, how)?
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let bad = o.with_mutex { mut x => x.bad_from }
+        if at + len > bad { fail std.sys.IoError { kind: .Other { code: 5 }, path: "" } }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+layer LaterClock(move o: std.sync.Shared<std.sync.Mutex<NoOpen>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() + o.with_mutex { mut x => x.later } }
+    ..
+}
+
+fn world(n: u64, files: [(str, Vec<u8>)]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { Error, std.sys.IoError } {
+    let s = new_store(5)
+    defer std.sync.Shared.release_mutex(move s)
+    let hook = std.sync.Shared.new_mutex(no_hooks())
+    defer std.sync.Shared.release_mutex(move hook)
+    let o = std.sync.Shared.new_mutex(NoOpen { part: "", times: 0, bad_from: NO_LIMIT_NS, later: 0 })
+    defer std.sync.Shared.release_mutex(move o)
+    let d = disk_with(files)?
+    defer std.sync.Shared.release_mutex(move d)
+    let failed: Option<Error> = .None
+    provide { PowerFs(std.sync.Shared.share(d)) } {
+        provide { OpenFs(std.sync.Shared.share(o)), LaterClock(std.sync.Shared.share(o)) } {
+            let log = std.sync.Shared.new(open(Config { directory: "/life0/wal", durable: true })?)
+            scope {
+                let writer = fork { log.with({ l => run_writer(l) }) }
+                let syncer = fork { log.with({ l => run_syncer(l) }) }
+                provide { Wal.Local(std.sync.Shared.share(log)), Replay.Rows(std.sync.Shared.share(s)) } {
+                    provide { Flusher.Rows(std.sync.Shared.share(s)) } {
+                        provide { Flusher.Hooked(std.sync.Shared.share(s), std.sync.Shared.share(d), std.sync.Shared.share(hook)) } {
+                            if log.with({ l => try play(n, l, s, hook, o, d) }) is .Err(e) { failed = .Some(e.clone()) }
+                        }
+                    }
+                }
+                log.with({ l => stop(l) })
+                writer.join_ok()
+                syncer.join_ok()
+            }
+            let_go(move log)
+        }
+    }
+    if failed is .Some(e) { fail e.clone() }
+}
+
+fn content(id: u64) -> Token { .Content { hash: std.enc.hex_32(std.crypto.sha256(payload_of([id]))) } }
+
+fn say_if(bad: bool, what: str) fails { Error } { if bad { fail Error { kind: .Other, text: what.clone() } } }
+
+fn state_of(log: Log, s: std.sync.Shared<std.sync.Mutex<Store>>) -> str needs { std.sys.Fs, Wal } {
+    let names: Option<Vec<str>> = try names_in("/life0/wal")
+    let ids = ""
+    for i in stored_ids(s) { ids = "$ids $i" }
+    let files = ""
+    for f in names ?? [] { files = "$files $f" }
+    let pending = Wal.pending("db")
+    let replays = s.with_mutex { mut x => x.replays }
+    let due = if log.state.with({ mut q => q.replay_due }) { "due" } else { "not due" }
+    let rotations = counts(log).rotations
+    "stored [$ids], pending $pending, replays $replays, $due, rotations $rotations, files$files"
+}
+
+fn again(log: Log, s: std.sync.Shared<std.sync.Mutex<Store>>, times: u64) needs { std.sys.Fs, std.sys.Clock, std.Log, Wal, Replay, Flusher } {
+    for _ in 0..times { let _: Option<Option<Report>> = try recover_again(log, 50) }
+}
+
+fn play(n: u64, log: Log, s: std.sync.Shared<std.sync.Mutex<Store>>, hook: std.sync.Shared<std.sync.Mutex<Vec<Hook>>>, o: std.sync.Shared<std.sync.Mutex<NoOpen>>, d: std.sync.Shared<std.sync.Mutex<Disk>>)
+    needs { std.sys.Fs, std.sys.Clock, std.Log, Wal, Replay, Flusher } fails { Error }
+{
+    if n == 2 { hook.with_mutex { mut h => h.push(.LateStore(old(1), "db/m/p.parquet", [11])) } }
+    if n == 4 { o.with_mutex { mut x => { x.part = OLD_1.clone(); x.times = 1 } } }
+    if n == 5 { break_it(d, "write", 28, 1, 0) }
+    if n == 7 { let _: Option<()> = try std.sys.Fs.remove("/life0/wal/$OLD_1") }
+    if n == 10 { s.with_mutex { mut x => x.sealed = true } }
+    if n == 12 {
+        o.with_mutex { mut x => { x.part = OLD_1.clone(); x.times = 1 } }
+        hook.with_mutex { mut h => h.append_move([Hook.Nothing, Hook.Nothing, Hook.FailToken(content(21))]) }
+    }
+    if n == 13 { s.with_mutex { mut x => x.sealed = true } }
+    if n == 16 { o.with_mutex { mut x => x.bad_from = 4096 } }
+    if n == 14 || n == 18 { s.with_mutex { mut x => x.files.push("db/m/a.parquet") } }
+    if n == 30 || n == 34 || n == 35 {
+        // Two attempts that failed for its content, or for an earlier fault of the disk.
+        let counted: Map<str, u64> = Map.new()
+        for _ in 0..2 { let _ = note_attempt("/life0/wal", "/life0/wal/$OLD_2", mut counted) }
+        o.with_mutex { mut x => { x.part = OLD_2.clone(); x.times = 1 } }
+    }
+    if n == 31 { o.with_mutex { mut x => { x.part = OLD_1.clone(); x.times = 1 } } }
+    let _: Option<Report> = try recover_at_start(log, 50)
+    let name = log.active.with({ mut a => a.path.clone() })
+    match n {
+        1 => {
+            add_rows(s)
+            s.with_mutex { mut x => x.failing = 10 }
+            Flusher.flush_all()?
+            s.with_mutex { mut x => x.failing = 0 }
+            hook.with_mutex { mut h => h.push(.AddAndFail) }
+            again(log, s, 10)
+            say_if(Wal.pending("db") != 0 || !once_each(s), state_of(log, s))?
+        },
+        2 => { again(log, s, 3); say_if(stored_ids(s) != [11], state_of(log, s))? },
+        3 => { again(log, s, 20); say_if(!stored_ids(s).contains(11), state_of(log, s))? },
+        4 => { again(log, s, 3); say_if(stored_ids(s) != [21], state_of(log, s))? },
+        5 => {
+            let before = state_of(log, s)
+            break_it(d, "write", 28, 1, 0)
+            hook.with_mutex { mut h => h.push(.Full) }
+            let _: Option<Option<Report>> = try recover_again(log, 0)
+            again(log, s, 2)
+            say_if(stored_ids(s) != [11, 12], "$before; then ${state_of(log, s)}")?
+        },
+        6 | 7 => { again(log, s, 10); say_if(Wal.pending("db") != 0, state_of(log, s))? },
+        8 => {
+            add_rows(s)
+            let live = Wal.append("db", payload_of([99]), 1)?
+            // The checkpoint of 98 is the last entry of the file, and gets damaged.
+            Wal.mark_flushed([Wal.append("db", payload_of([98]), 1)?])?
+            let b: Vec<u8> = match (try std.sys.Fs.read(name)) { .Ok(x) => x.clone(), .Err(_) => [] }
+            b[b.len() - 1] = b[b.len() - 1] ^ 1
+            let _: Option<()> = try std.sys.Fs.write(name, b)
+            Wal.flush_failed([row_token(s.with_mutex { mut x => x.last[0].clone() }, 0, 1)?])
+            hook.with_mutex { mut h => { h.push(.Nothing); h.push(.FailToken(live)) } }
+            again(log, s, 5)
+            say_if(!stored_ids(s).contains(99), state_of(log, s))?
+        },
+        9 => {
+            add_rows(s)
+            s.with_mutex { mut x => x.failing = 10 }
+            Flusher.flush_all()?
+            s.with_mutex { mut x => x.failing = 0 }
+            o.with_mutex { mut x => { x.part = name.clone(); x.times = 1000 } }
+            again(log, s, 3)
+            o.with_mutex { mut x => x.times = 0 }
+            again(log, s, 3)
+            say_if(!once_each(s), state_of(log, s))?
+        },
+        10 => {
+            again(log, s, 30)
+            let files: Option<Vec<str>> = try names_in("/life0/wal")
+            say_if((files ?? []).len() > 5, "${(files ?? []).len()} files")?
+        },
+        11 => say_if(Wal.pending("db") != 0 || s.with_mutex { mut x => !x.stored.is_empty() }, state_of(log, s))?,
+        12 => { again(log, s, 4); say_if(stored_ids(s) != [11, 21], state_of(log, s))? },
+        13 => {
+            let _: Option<()> = try std.sys.Fs.remove("/life0/wal/$OLD_1")
+            again(log, s, 2)
+            say_if(Wal.pending("db") != 0 || log.state.with({ mut q => q.replay_due }), state_of(log, s))?
+        },
+        14 => say_if(Wal.pending("db") != 0 || !stored_ids(s).is_empty(), state_of(log, s))?,
+        15 => { again(log, s, 4); say_if(Wal.pending("db") != 0 || stored_ids(s) != Vec.filled(9, 21), state_of(log, s))? },
+        16 => {
+            // Hours in which only that file cannot be read. Nothing of it is replayed too early.
+            for i in 0..4 {
+                if i < 2 { again(log, s, 6); say_if(!stored_ids(s).is_empty(), "early: ${state_of(log, s)}")? }
+                o.with_mutex { mut x => x.later += UNREADABLE_NS }
+                again(log, s, 2)
+            }
+            say_if(stored_ids(s) != [11, 12, 21] || Wal.pending("db") != 0, state_of(log, s))?
+        },
+        17 => {
+            add_rows(s)
+            s.with_mutex { mut x => x.failing = 10 }
+            Flusher.flush_all()?
+            s.with_mutex { mut x => x.failing = 0 }
+            hook.with_mutex { mut h => h.push(.Refuse) }
+            again(log, s, 3)
+            say_if(!once_each(s), state_of(log, s))?
+        },
+        18 => { again(log, s, 3); say_if(stored_ids(s) != [21, 21], state_of(log, s))? },
+        30 => { again(log, s, 4); say_if(stored_ids(s) != [12], state_of(log, s))? },
+        35 => {
+            // The scan fails on the last attempt, too, and then the file can be read.
+            o.with_mutex { mut x => { x.later += UNREADABLE_NS; x.times = 1 } }
+            again(log, s, 4)
+            say_if(stored_ids(s) != [12], state_of(log, s))?
+        },
+        31 | 34 => { again(log, s, 20); say_if(stored_ids(s) != [21, 21] || Wal.pending("db") != 0, state_of(log, s))? },
+        32 => {
+            add_rows(s)
+            // This one is stored, and its checkpoint is in the file.
+            Flusher.flush_all()?
+            add_rows(s)
+            s.with_mutex { mut x => x.failing = 10 }
+            Flusher.flush_all()?
+            s.with_mutex { mut x => { x.failing = 0; x.sealed = true } }
+            again(log, s, 1)
+            let away = "/life0/away"
+            let _: Option<()> = try std.sys.Fs.rename(name, away)
+            again(log, s, 1)
+            let _: Option<()> = try std.sys.Fs.rename(away, name)
+            // Something else makes the next pass due.
+            s.with_mutex { mut x => x.failing = 10 }
+            add_rows(s)
+            Flusher.flush_all()?
+            s.with_mutex { mut x => x.failing = 0 }
+            again(log, s, 1)
+            say_if(Wal.pending("db") != 2, "back: ${state_of(log, s)}")?
+            s.with_mutex { mut x => x.sealed = false }
+            again(log, s, 3)
+            say_if(!once_each(s), state_of(log, s))?
+        },
+        33 => {
+            s.with_mutex { mut x => x.failing = 10 }
+            add_rows(s)
+            add_rows(s)
+            Flusher.flush_all()?
+            s.with_mutex { mut x => x.failing = 0 }
+            let b: Vec<u8> = match (try std.sys.Fs.read(name)) { .Ok(x) => x.clone(), .Err(_) => [] }
+            let _: Option<()> = try std.sys.Fs.write(name, b[0..b.len() - 1].to_vec())
+            again(log, s, 1)
+            s.with_mutex { mut x => x.failing = 10 }
+            add_rows(s)
+            Flusher.flush_all()?
+            s.with_mutex { mut x => x.failing = 0 }
+            again(log, s, 20)
+            say_if(Wal.pending("db") != 0, state_of(log, s))?
+        },
+        43 => { again(log, s, 8); say_if(stored_ids(s) != [21] || Wal.pending("db") != 0, state_of(log, s))? },
+        44 => {
+            let left: Option<Vec<str>> = try names_in("/life0/wal")
+            say_if((left ?? []).contains(OLD_1) && !(left ?? []).contains(OLD_2), state_of(log, s))?
+            again(log, s, 3)
+            say_if(stored_ids(s).contains(13) || Wal.pending("db") != 0, state_of(log, s))?
+        },
+        50 => {
+            add_rows(s)
+            s.with_mutex { mut x => { x.failing = 10; x.sealed = true } }
+            Flusher.flush_all()?
+            s.with_mutex { mut x => { x.failing = 0 } }
+            again(log, s, 1)
+            let _: Option<()> = try std.sys.Fs.rename(name, "/life0/away")
+            s.with_mutex { mut x => x.sealed = false }
+            again(log, s, 3)
+            say_if(Wal.pending("db") != 0, "away: ${state_of(log, s)}")?
+            let _: Option<()> = try std.sys.Fs.rename("/life0/away", name)
+            again(log, s, 2)
+            say_if(!once_each(s) || Wal.pending("db") != 0, state_of(log, s))?
+        },
+        40 | 41 => {
+            again(log, s, 20)
+            let ids = stored_ids(s)
+            say_if(ids.count({ i => i == 21 }) != 2 || !ids.contains(12) || Wal.pending("db") != 0, state_of(log, s))?
+        },
+        42 => {
+            s.with_mutex { mut x => x.sealed = true }
+            add_rows(s)
+            s.with_mutex { mut x => x.failing = 10 }
+            Flusher.flush_all()?
+            s.with_mutex { mut x => x.failing = 0 }
+            // Stored by the next pass, with its checkpoint in the second file.
+            add_rows(s)
+            again(log, s, 1)
+            let _: Option<()> = try std.sys.Fs.rename(name, "/life0/away")
+            s.with_mutex { mut x => x.sealed = false }
+            add_rows(s)
+            s.with_mutex { mut x => x.failing = 10 }
+            Flusher.flush_all()?
+            s.with_mutex { mut x => x.failing = 0 }
+            again(log, s, 2)
+            let _: Option<()> = try std.sys.Fs.rename("/life0/away", name)
+            add_rows(s)
+            s.with_mutex { mut x => x.failing = 10 }
+            Flusher.flush_all()?
+            s.with_mutex { mut x => x.failing = 0 }
+            again(log, s, 3)
+            say_if(!once_each(s), state_of(log, s))?
+        },
+        _ => say_if(true, "?")?,
+    }
+}
+
+test "rows that fail between the rotation and the pass are replayed" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(1, [])?
+    }
+}
+
+test "an adopted entry of an earlier process is not replayed" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(2, [(OLD_1.clone(), old_entry(1, [11]))])?
+    }
+}
+
+test "an entry without a number behind a bad one does not block for ever" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(3, [(OLD_1.clone(), joined([encode_entry(1, encode_data(5, 7, "db", Vec.filled(10, 0u8))), encode_entry(1, payload_of([21]))])), (OLD_2.clone(), old_entry(1, [11]))])?
+    }
+}
+
+test "entries without a number survive a file that cannot be opened once" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(4, [(OLD_1.clone(), encode_entry(1, payload_of([21])))])?
+    }
+}
+
+test "checkpoints that succeed in the middle of a pass" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(5, [(OLD_1.clone(), old_entry(1, [11])), (OLD_2.clone(), old_entry(2, [12]))])?
+    }
+}
+
+test "a directory named x.wal" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/life0/wal/x.wal")?
+        world(6, [])?
+    }
+}
+
+test "a file that vanished before the first pass" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(7, [(OLD_1.clone(), old_entry(1, [11]))])?
+    }
+}
+
+test "live rows in a damaged file that fail in the last flush" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(8, [])?
+    }
+}
+
+test "no descriptors for three passes" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(9, [])?
+    }
+}
+
+test "a sealed database does not pile up files" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(10, [(OLD_1.clone(), old_entry(1, [11]))])?
+    }
+}
+
+test "an entry without rows" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(11, [(OLD_1.clone(), old_entry(1, []))])?
+    }
+}
+
+test "a file that cannot be read once keeps the entries of the others" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(12, [(OLD_1.clone(), old_entry(1, [11])), (OLD_2.clone(), encode_entry(1, payload_of([21])))])?
+    }
+}
+
+test "a file that somebody removed is forgotten" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(13, [(OLD_1.clone(), old_entry(1, [11]))])?
+    }
+}
+
+test "a file with a bad block is stored as far as it can be read" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(16, [(OLD_1.clone(), joined([old_entry(1, [11]), encode_entry(1, payload_of([21])), encode_entry(1, encode_data(5, 3, "db", Vec.filled(5000, 0u8)))])), (OLD_2.clone(), old_entry(2, [12]))])?
+    }
+}
+
+test "an intent for an entry without a number" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(14, [(OLD_1.clone(), joined([encode_entry(1, payload_of([21])), encode_entry(1, encode_intent(Intent { path: "db/m/a.parquet", size: 7, tokens: [content(21)] })?)]))])?
+    }
+}
+
+test "equal entries behind a bad file" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(15, [(OLD_1.clone(), joined([encode_entry(1, payload_of([21])), encode_entry(1, encode_data(5, 7, "db", Vec.filled(9, 0u8)))])), (OLD_2.clone(), joined([encode_entry(1, payload_of([21])), encode_entry(1, payload_of([21])), encode_entry(1, payload_of([21])), encode_entry(1, payload_of([21])), encode_entry(1, payload_of([21])), encode_entry(1, payload_of([21])), encode_entry(1, payload_of([21])), encode_entry(1, payload_of([21]))]))])?
+    }
+}
+
+test "names that are not ASCII or far away" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/w/wal")?
+        for name in ["arc-2026010é_030405.000000000.wal", "arc-éééééééééééééééééé.wal", "arc-99991231_235959.999999999.wal", "arc-20260102_0304é.000000000.wal", "arc-20260102_030405.0000000é0.wal", "arc-20260102_030405.00000000é.wal"] { std.sys.Fs.write("/w/wal/$name", FILE_HEADER.to_vec())? }
+        let log = open(small(true))?
+        release(move log)
+    }
+}
+
+test "the last time there is" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/w/wal")?
+        std.sys.Fs.write("/w/wal/arc-22620411_234716.854775807.wal", FILE_HEADER.to_vec())?
+        let r = move (try open(small(true)))
+        match move r { .Ok(log) => release(move log), .Err(_) => {} }
+    }
+}
+
+test "the longest name part, one at a time" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/w/wal")?
+        std.sys.Fs.write("/w/wal/arc-99991231_235959.999999999.wal", FILE_HEADER.to_vec())?
+        release(open(small(true))?)
+        assert stamp_of("arc-99991231_235959.999999999.wal") == .None
+    }
+}
+
+test "a flush that is refused is tried again" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(17, [])?
+    }
+}
+
+test "an intent stands for one of two equal entries, so both are stored again" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let intent = encode_entry(1, encode_intent(Intent { path: "db/m/a.parquet", size: 7, tokens: [content(21)] })?)
+        world(18, [(OLD_1.clone(), joined([encode_entry(1, payload_of([21])), encode_entry(1, payload_of([21])), intent]))])?
+    }
+}
+
+test "a later file is not deleted before an older one" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(30, [(OLD_1.clone(), old_entry(1, [11])), (OLD_2.clone(), joined([old_mark([old(1)]), old_entry(2, [12])]))])?
+    }
+}
+
+test "equal entries, a late scan and a damaged entry" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let hurt = encode_entry(1, payload_of([77]))
+        hurt[hurt.len() - 1] = 0
+        world(31, [(OLD_1.clone(), joined([encode_entry(1, payload_of([21])), hurt])), (OLD_2.clone(), encode_entry(1, payload_of([21])))])?
+    }
+}
+
+test "a file that was away for one pass" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(32, [])?
+    }
+}
+
+test "a closed file that lost its end" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(33, [])?
+    }
+}
+
+test "equal entries and a scan that failed on the last attempt" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(34, [(OLD_1.clone(), encode_entry(1, payload_of([21]))), (OLD_2.clone(), encode_entry(1, payload_of([21])))])?
+    }
+}
+
+test "a file that can be read again at the last moment" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(35, [(OLD_1.clone(), old_entry(1, [11])), (OLD_2.clone(), joined([old_mark([old(1)]), old_entry(2, [12])]))])?
+    }
+}
+
+test "equal entries before and behind a bad file" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(40, [(OLD_1.clone(), encode_entry(1, payload_of([21]))), (OLD_2.clone(), encode_entry(1, encode_data(5, 7, "db", Vec.filled(10, 0u8)))), ("arc-20260101_000002.000000000.wal", joined([encode_entry(1, payload_of([21])), old_entry(2, [12])]))])?
+    }
+}
+
+test "equal entries more than 16 files apart" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let files: Vec<(str, Vec<u8>)> = [(OLD_1.clone(), encode_entry(1, payload_of([21])))]
+        for i in 10u64..30 { files.push(("arc-20260101_0000$i.000000000.wal", old_entry(i + 100, [i + 100]))) }
+        files.push(("arc-20260101_000100.000000000.wal", joined([encode_entry(1, payload_of([21])), old_entry(2, [12])])))
+        world(41, files)?
+    }
+}
+
+test "a checkpoint that was deleted while its file was away" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(42, [])?
+    }
+}
+
+test "an entry whose equal went with a bad file" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(43, [(OLD_1.clone(), encode_entry(1, payload_of([21]))), (OLD_2.clone(), joined([encode_entry(1, encode_data(5, 7, "db", Vec.filled(10, 0u8))), encode_entry(1, payload_of([21]))]))])?
+    }
+}
+
+test "nothing is deleted behind a file that waits" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let files: Vec<(str, Vec<u8>)> = [(OLD_1.clone(), joined([encode_entry(1, payload_of([21])), old_entry(3, [13])])), (OLD_2.clone(), old_mark([old(3)]))]
+        for i in 10u64..30 { files.push(("arc-20260101_0000$i.000000000.wal", old_entry(i + 100, [i + 100]))) }
+        files.push(("arc-20260101_000100.000000000.wal", encode_entry(1, payload_of([21]))))
+        world(44, files)?
+    }
+}
+
+test "a file that comes back is noticed without another failure" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        world(50, [])?
+    }
+}
