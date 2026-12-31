@@ -1,0 +1,412 @@
+namespace wal
+
+// Puts the rows that a crash or a failed flush left behind back into the buffer, and deletes the
+// files that nobody needs any more.
+
+/// A flush in between keeps the number of files that a crash replays again small.
+const FILES_PER_FLUSH: u64 = 16
+
+@derive(Eq, Show, Default)
+pub struct Report {
+    pub entries: u64,
+    pub rows: u64,
+    /// Entries that could not be read.
+    pub damaged: u64,
+    pub deleted: u64,
+    pub set_aside: u64,
+    /// Nothing is left that needs a replay.
+    pub complete: bool,
+}
+
+/// What recovery remembers from one pass to the next.
+struct Memory {
+    /// Replayed entries that no complete flush has covered yet.
+    buffered: Vec<Token>,
+    /// Failed attempts that could not be written to the disk.
+    attempts: Map<str, u64>,
+    next_number: u64,
+}
+
+fn new_memory() -> Memory { Memory { buffered: [], attempts: Map.new(), next_number: 1 << 63 } }
+
+struct File { path: str, number: u64, new: bool }
+
+/// The checkpoints of all files.
+struct Marks {
+    rows: Map<Token, Vec<RowRange>>,
+    hashes: Map<Token, bool>,
+    intents: Vec<Intent>,
+    /// Which intents name an entry.
+    intended: Map<Token, Vec<u64>>,
+    asked: Map<u64, bool>,
+}
+
+/// How the replay of a file ended.
+@derive(Eq)
+enum End {
+    /// Read to the end.
+    Whole,
+    /// Read to the end, but some checksums did not match. Another attempt would not help.
+    Damaged,
+    /// It counts as a failed attempt.
+    Failed { why: str },
+    /// The rest has to wait.
+    Later { why: str },
+}
+
+struct Done { file: File, applied: Vec<Token>, damaged: u64, end: End }
+
+/// Replays what earlier processes left. Call it once, before requests are served, while the tasks
+/// of the log and of the buffer run. What it cannot finish is left to [[recover_again]].
+/// `max_rows` is the number of rows after which it flushes.
+pub fn recover_at_start(log: Log, max_rows: u64) -> Report needs { std.sys.Fs, std.sys.Clock, std.Log, Replay, Flusher } fails { Error } {
+    log.recovery.with({ mut m => run_pass(log, mut m, max_rows)? })
+}
+
+/// The part of the maintenance that replays: failed flushes of this process, and what is left of
+/// earlier ones. `None` when there is nothing to do.
+pub fn recover_again(log: Log, max_rows: u64) -> Option<Report> needs { std.sys.Fs, std.sys.Clock, std.Log, Replay, Flusher } fails { Error } {
+    if log.state.with({ mut s => unmarked(s.ledger).len() }) > 0 {
+        if (try mark_again(log)) is .Err(e) { std.Log.error("WAL checkpoints could not be written; will retry", [.Str("error", e.text)]) }
+    }
+    if !log.state.with({ mut s => s.replay_due || !s.unread.is_empty() }) { return .None }
+    log.recovery.with({ mut m => {
+        // The active file is not replayed, so the failed rows need a closed one.
+        if log.active.with({ mut a => try rotate(log, mut a) }) is .Err(e) { fail io_error("failed to rotate WAL", log.config.directory, e) }
+        // The rows of an entry can be in the buffer still, beside those that failed.
+        flush(log, mut m)?
+        .Some(run_pass(log, mut m, max_rows)?)
+    } })
+}
+
+/// Flushes everything, and then settles the replayed entries that were buffered before.
+priv fn flush(log: Log, mut m: Memory) needs { std.sys.Clock, std.Log, Flusher } fails { Error } {
+    Flusher.flush_all()?
+    let marks = log.state.with({ mut s => {
+        for t in m.buffered { let _ = settle_replayed(mut s.ledger, t) }
+        unmarked(s.ledger).clone()
+    } })
+    m.buffered = []
+    // Without its checkpoint an entry stays open, and so its file is kept.
+    if (try write_marks(log, marks, RETRACT_WAIT_NS)) is .Err(e) { std.Log.error("WAL checkpoints could not be written; will retry", [.Str("error", e.text)]) }
+}
+
+priv fn run_pass(log: Log, mut m: Memory, max_rows: u64) -> Report needs { std.sys.Fs, std.sys.Clock, std.Log, Replay, Flusher } fails { Error } {
+    // Rows that fail from now on need another pass.
+    log.state.with({ mut s => s.replay_due = false })
+    let report: Report = std.Default.default()
+    let done = try pass_over(log, mut m, max_rows, mut report)
+    report.complete = done is .Ok(all) && all
+    if !report.complete { log.state.with({ mut s => s.replay_due = true }) }
+    if report.entries + report.deleted + report.set_aside + report.damaged > 0 || !report.complete {
+        std.Log.info("WAL recovery ended", [
+            .Uint("entries", report.entries), .Uint("rows", report.rows), .Uint("deleted_files", report.deleted),
+            .Uint("damaged_entries", report.damaged), .Uint("files_set_aside", report.set_aside),
+            .Str("complete", if report.complete { "yes" } else { "no" }),
+        ])
+    }
+    if done is .Err(e) { fail e.clone() }
+    report
+}
+
+/// Returns false when a file is kept.
+priv fn pass_over(log: Log, mut m: Memory, max_rows: u64, mut report: Report) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.Log, Replay, Flusher } fails { Error }
+{
+    let dir = log.config.directory
+    // Under the lock of the active file, so that no other file can become the active one between.
+    let (names, active, active_size) = log.active.with({ mut a => match (try std.sys.Fs.list(dir)) {
+        .Ok(found) => (found.filter({ e => e.kind != .Dir }).map({ e => e.name.clone() }), a.path.clone(), a.size),
+        .Err(e) => fail io_error("failed to list WAL directory", dir, e),
+    } })
+    names.sort()
+    sweep_attempts(dir, names)
+    let files: Vec<File> = []
+    let marks = Marks { rows: Map.new(), hashes: Map.new(), intents: [], intended: Map.new(), asked: Map.new() }
+    let copies: Vec<(Token, str, u64)> = []
+    for name in names {
+        let path = "$dir/$name"
+        let set_aside = name.contains(".wal") && name.ends_with(".failed")
+        if !name.ends_with(".wal") && !set_aside { continue }
+        if path == active || set_aside {
+            read_marks(log, path, if path == active { active_size } else { NO_LIMIT_NS }, mut marks, .None, mut copies)
+            continue
+        }
+        let known = log.state.with({ mut s => s.numbers.lookup(path) })
+        let file = File { path: path.clone(), number: known ?? m.next_number, new: known.is_none() }
+        if file.new { m.next_number += 1 }
+        read_marks(log, path, NO_LIMIT_NS, mut marks, if file.new { .Some(file.number) } else { .None }, mut copies)
+        files.push(file)
+    }
+    log.state.with({ mut s => {
+        for f in files { s.numbers.insert(f.path.clone(), f.number) }
+        // All of them before the first replay: see `open_account`.
+        for (hash, database, number) in copies {
+            if marks.hashes.contains(hash) { continue }
+            open_account(mut s.ledger, hash, database, .None)
+            note_written(mut s.ledger, hash, number)
+        }
+    } })
+    let batch: Vec<Done> = []
+    let rows: u64 = 0
+    for f in files {
+        let done = replay_file(log, mut m, f, mut marks, mut report)
+        rows = rows.saturating_add(done.1)
+        let stop = done.0.end != .Whole
+        batch.push(done.0)
+        if stop || batch.len() >= FILES_PER_FLUSH || rows >= max_rows {
+            if !finish(log, mut m, batch, mut report)? { return false }
+            batch = []
+            rows = 0
+        }
+    }
+    finish(log, mut m, batch, mut report)?
+}
+
+/// Collects the checkpoints of a file, and with `number` also its entries without a number. What
+/// cannot be read is left to the replay of the file: without a checkpoint, rows are stored twice.
+priv fn read_marks(log: Log, path: str, size: u64, mut marks: Marks, number: Option<u64>, mut copies: Vec<(Token, str, u64)>)
+    needs { std.sys.Fs, std.Log }
+{
+    let r = match move (try open_reader(path)) {
+        .Ok(opened) => move opened,
+        .Err(e) => {
+            std.Log.warn("The checkpoints of a WAL file cannot be read; its rows can be stored twice", [.Str("file", path), .Str("error", e.text)])
+            return
+        },
+    }
+    // The writer can be in the middle of an entry behind that.
+    r.size = std.num.min(r.size, size)
+    loop {
+        match (try next(mut r)) {
+            .Ok(.Entry { body: .Checkpoint { marks: found, .. }, .. }) => for k in found { add_mark(mut marks, k, log.instance) },
+            .Ok(.Entry { body: .Data { token, database, .. }, .. }) => {
+                if token is .Content { .. } { if number is .Some(n) { copies.push((token.clone(), database.clone(), n)) } }
+            },
+            .Ok(.Damaged { .. }) => {},
+            .Ok(.End) | .Err(_) => break,
+        }
+    }
+    close_reader(move r)
+}
+
+priv fn add_mark(mut marks: Marks, k: Mark, own: u64) {
+    match k {
+        .Stored { token } => match token {
+            .Content { .. } => marks.hashes.insert(token.clone(), true),
+            .Entry { instance, .. } | .Rows { instance, .. } => {
+                // The ledger knows more about the entries of this process.
+                if instance == own { return }
+                let entry = entry_of(token)
+                let ranges = marks.rows.lookup(entry) ?? []
+                ranges.push(range_of(token))
+                marks.rows.insert(entry, ranges)
+            },
+        },
+        .Intended { intent } => {
+            let at = marks.intents.len()
+            for t in intent.tokens {
+                let entry = entry_of(t)
+                let all = marks.intended.lookup(entry) ?? []
+                if !all.contains(at) { all.push(at) }
+                marks.intended.insert(entry, all)
+            }
+            marks.intents.push(intent.clone())
+        },
+    }
+}
+
+/// In order, without overlaps.
+fn union(ranges: Vec<RowRange>) -> Vec<RowRange> {
+    let sorted = ranges.clone()
+    sorted.sort_by({ a, b => a.from.cmp(b.from) })
+    let out: Vec<RowRange> = []
+    for r in sorted {
+        let n = out.len()
+        if n > 0 && out[n - 1].to >= r.from { out[n - 1].to = std.num.max(out[n - 1].to, r.to) } else { out.push(r) }
+    }
+    out
+}
+
+/// The rows of an entry that is not in the ledger and that a checkpoint names.
+priv fn marked(marks: Marks, entry: Token) -> Vec<RowRange> {
+    if marks.hashes.contains(entry) { [whole()] } else { union(marks.rows.lookup(entry) ?? []) }
+}
+
+/// Also returns how many rows it put into the buffer.
+priv fn replay_file(log: Log, mut m: Memory, file: File, mut marks: Marks, mut report: Report) -> (Done, u64)
+    needs { std.sys.Fs, std.sys.Clock, std.Log, Replay, Flusher }
+{
+    let done = Done { file: file.clone(), applied: [], damaged: 0, end: .Whole }
+    let rows: u64 = 0
+    let r = match move (try open_reader(file.path)) {
+        .Ok(opened) => move opened,
+        .Err(e) => {
+            done.end = .Failed { why: e.text.clone() }
+            return (done, 0)
+        },
+    }
+    // An entry that was skipped. The file is read on.
+    let skipped: Option<str> = .None
+    loop {
+        if std.tasks.scope_cancelled() {
+            done.end = .Later { why: "stopping" }
+            break
+        }
+        match (try next(mut r)) {
+            .Err(e) => { done.end = .Failed { why: e.text.clone() }; break },
+            .Ok(.End) => break,
+            .Ok(.Damaged { why }) => std.Log.error("Damaged WAL entry", [.Str("file", file.path), .Str("error", why)]),
+            .Ok(.Entry { body: .Checkpoint { .. }, .. }) => {},
+            .Ok(.Entry { body: .Data { token, database, payload, .. }, .. }) => {
+                adopt(log, mut marks, token)
+                let .Some(stored) = begin(log, marks, file.number, token, database) else { continue }
+                match Replay.replay(Replayed { database, payload, token: token.clone(), stored: stored.clone() }) {
+                    .Applied { rows: n } => match log.state.with({ mut s => try finish_replay(mut s.ledger, token, stored, n) }) {
+                        .Ok(_) => {
+                            done.applied.push(token.clone())
+                            m.buffered.push(token.clone())
+                            rows = rows.saturating_add(n)
+                            report.entries += 1
+                            report.rows = report.rows.saturating_add(n)
+                        },
+                        .Err(e) => skipped = .Some(e.text.clone()),
+                    },
+                    .SkipEntry { why } => { give_up(log, token); skipped = .Some(why) },
+                    .StopFile { why } => { give_up(log, token); done.end = .Failed { why }; break },
+                    .Later { why } => { give_up(log, token); done.end = .Later { why }; break },
+                }
+            },
+        }
+    }
+    done.damaged = r.counts.damaged
+    report.damaged += r.counts.damaged
+    let only_sums = r.counts.damaged == r.counts.mismatches
+    close_reader(move r)
+    if done.end == .Whole {
+        log.state.with({ mut s => { let _ = s.unread.remove(file.path) } })
+        if skipped is .Some(why) { done.end = .Failed { why } } else if done.damaged > 0 {
+            done.end = if only_sums { .Damaged } else { .Failed { why: "entries that make no sense" } }
+        }
+    }
+    (done, rows)
+}
+
+priv fn give_up(log: Log, entry: Token) { log.state.with({ mut s => abandon_replay(mut s.ledger, entry) }) }
+
+/// Whether the entry can be replayed, as far as is known now.
+priv fn is_wanted(l: Ledger, marks: Marks, own: u64, entry: Token) -> bool {
+    if l.accounts.contains(entry) || entry is .Content { .. } { return is_replayable(l, entry) }
+    if entry is .Entry { instance, .. } && instance == own { return false }
+    marked(marks, entry) != [whole()]
+}
+
+/// Prepares the replay of an entry. Returns the rows to leave out, or `None` when it needs no replay
+/// or a flush still decides about it.
+priv fn begin(log: Log, marks: Marks, number: u64, entry: Token, database: str) -> Option<Vec<RowRange>> {
+    log.state.with({ mut s => {
+        if !is_wanted(s.ledger, marks, log.instance, entry) { return .None }
+        if !(entry is .Content { .. }) && !s.ledger.accounts.contains(entry) {
+            open_account(mut s.ledger, entry, database, .None)
+            note_written(mut s.ledger, entry, number)
+            note_stored(mut s.ledger, entry, marked(marks, entry))
+        }
+        .Some(begin_replay(mut s.ledger, entry))
+    } })
+}
+
+/// A crash can come after a flush has written its file and before the checkpoint. Then the file is
+/// complete, and all rows that its intent names are in storage.
+priv fn adopt(log: Log, mut marks: Marks, entry: Token) needs { std.sys.Clock, std.Log, Flusher } {
+    let .Some(all) = marks.intended.lookup(entry) else { return }
+    for at in all {
+        if marks.asked.contains(at) || !log.state.with({ mut s => is_wanted(s.ledger, marks, log.instance, entry) }) { continue }
+        marks.asked.insert(at, true)
+        let intent = marks.intents[at].clone()
+        // One checkpoint names all of them. If it was written, the flush went on after the intent.
+        if intent.tokens.any({ t => has_mark(marks, t) }) || !Flusher.adopt_intent(intent.path, intent.size) { continue }
+        let mine: Vec<Token> = []
+        let others: Vec<Token> = []
+        let tokens = log.state.with({ mut s => {
+            for t in intent.tokens {
+                let e = entry_of(t)
+                if s.ledger.accounts.contains(e) || s.ledger.copies.contains(e) { mine.push(t.clone()) } else { others.push(t.clone()) }
+            }
+            adopt_rows(mut s.ledger, mine)
+        } })
+        let .Some(known) = tokens else { continue }
+        let out = known.clone()
+        out.append_move(others.clone())
+        match (try write_marks(log, out, RETRACT_WAIT_NS)) {
+            .Ok(_) => for t in others { add_mark(mut marks, .Stored { token: t.clone() }, log.instance) },
+            .Err(e) => std.Log.error("The checkpoint of a stored file could not be written; its rows can be stored twice", [.Str("file", intent.path), .Str("error", e.text)]),
+        }
+    }
+}
+
+priv fn has_mark(marks: Marks, t: Token) -> bool {
+    let range = range_of(t)
+    marked(marks, entry_of(t)).any({ r => std.num.max(r.from, range.from) < std.num.min(r.to, range.to) })
+}
+
+/// Flushes, and then deletes or sets aside the files of `batch`, oldest first, up to the first one
+/// that is still needed: later files can hold its checkpoints. Returns false when one is kept.
+priv fn finish(log: Log, mut m: Memory, batch: [Done], mut report: Report) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.Log, Flusher } fails { Error }
+{
+    if batch.is_empty() { return true }
+    flush(log, mut m)?
+    for d in batch {
+        let path = d.file.path
+        let n = d.file.number
+        match d.end {
+            .Later { why } => {
+                std.Log.info("WAL replay will go on later", [.Str("file", path), .Str("reason", why)])
+                return false
+            },
+            .Whole => {
+                if log.state.with({ mut s => open_in(s.ledger, n) }) > 0 { return false }
+                delete_file(log, mut m, path)?
+                report.deleted += 1
+            },
+            .Damaged | .Failed { .. } => {
+                // Intact entries first: nothing reads the file again.
+                if log.state.with({ mut s => holds_good_rows(s.ledger, n, d.applied) }) { return false }
+                if d.end is .Failed { why } {
+                    if (try std.sys.Fs.exists(path)) is .Ok(false) { forget(log, mut m, path, n); continue }
+                    let tries = note_attempt(log.config.directory, path, mut m.attempts)
+                    std.Log.error("WAL file could not be replayed", [.Str("file", path), .Str("error", why), .Uint("attempts", tries)])
+                    if tries < MAX_ATTEMPTS { return false }
+                }
+                match (try set_aside(log.config.directory, path)) {
+                    .Ok(to) => std.Log.error("WAL file set aside; keep it for inspection", [.Str("file", to), .Uint("damaged_entries", d.damaged)]),
+                    .Err(e) => fail io_error("failed to set WAL file aside", path, e),
+                }
+                forget(log, mut m, path, n)
+                report.set_aside += 1
+            },
+        }
+    }
+    true
+}
+
+priv fn forget(log: Log, mut m: Memory, path: str, number: u64) {
+    let _ = m.attempts.remove(path)
+    log.state.with({ mut s => {
+        drop_file(mut s.ledger, number)
+        let _ = s.numbers.remove(path)
+        let _ = s.unread.remove(path)
+    } })
+}
+
+/// The name has to be gone for good before the next file goes, which can hold its checkpoints.
+priv fn delete_file(log: Log, mut m: Memory, path: str) needs { std.sys.Fs } fails { Error } {
+    let gone = try {
+        std.sys.Fs.remove(path)?
+        sync_names(log.config.directory)?
+    }
+    if gone is .Err(e) { if e.kind != .NotFound { fail io_error("failed to delete WAL file", path, e) } }
+    clear_attempts(path)
+    let _ = m.attempts.remove(path)
+    log.state.with({ mut s => { let _ = s.numbers.remove(path) } })
+}
