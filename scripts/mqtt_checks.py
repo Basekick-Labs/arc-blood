@@ -2,7 +2,7 @@
 """Checks the driver of pkg/mqtt with a real broker: python3 scripts/mqtt_checks.py target/mqtt_probe
 
 Starts mosquitto on free ports of 127.0.0.1 with files in a new folder, and stops only what it started."""
-import atexit, os, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
+import atexit, json, os, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
 PROBE = os.path.abspath(sys.argv[1])
 BROKER = shutil.which("mosquitto", path=os.environ["PATH"] + ":/usr/sbin:/opt/homebrew/sbin") or sys.exit("mosquitto is not installed")
@@ -653,7 +653,69 @@ def starts():
     ok("the end", p.quit(), p.lines[-3:])
 
 
-PARTS = {"basics": basics, "holding": holding, "reconnecting": reconnecting, "secured": secured, "accidents": accidents, "starts": starts}
+def routed():
+    b, p = Broker("eight"), Probe("p8")
+    n = 0
+
+    def ask(method, path, body=None):
+        nonlocal n
+        p.order(f"ask {method} {path}" + (" " + json.dumps(body, separators=(",", ":")) if body else ""))
+        p.wait(lambda: p.logged("answer ") > n, 40)
+        n += 1
+        w = [x for x in p.lines if x.startswith("answer ")][-1].split(" ", 2)
+        return int(w[1]), json.loads(w[2])
+
+    def new(name, port, **more):
+        return ask("POST", "/subscriptions", {"name": name, "broker": f"tcp://127.0.0.1:{port}", "topics": [name + "/#"], "database": "d"} | more)[1]["subscription"]["id"]
+
+    a = new("a", b.port)
+    r = ask("POST", f"/subscriptions/{a}/start")
+    ok("a start answers when the broker has", r == (200, {"message": "Subscription started", "success": True}), r)
+    b.publish("a/x", "one", "never two")
+    ok("messages arrive", p.got("one", id=a), p.lines[-5:])
+    p.until(a, "failed=1")
+    r = ask("GET", f"/subscriptions/{a}/stats")[1]["stats"]
+    ok("they are in the numbers", (r["status"], r["messages_received"], r["messages_failed"], r["bytes_received"], r["connected"]) == ("running", 2, 1, 12, True) and "last_message_at" in r, r)
+    r = ask("GET", "/health")[1]
+    ok("healthy", r["healthy"] and r["subscriptions"] == {"errors": 0, "running": 1, "stopped": 0, "total": 1}, r)
+    r = ask("POST", f"/subscriptions/{a}/restart")
+    ok("a restart answers when the new connection is there", r[0] == 200 and "Connected" in p.status(a), (r, p.status(a)))
+    r = ask("POST", f"/subscriptions/{a}/pause")
+    ok("a pause answers after the end", r[0] == 200 and "Ended" in p.status(a), (r, p.status(a)))
+    b.publish("a/x", "while paused")
+    r = ask("POST", f"/subscriptions/{a}/start")
+    b.publish("a/x", "three")
+    ok("what comes during a pause is not kept", p.got("one", "three", id=a), p.stored(a))
+    b.stop()
+    p.until(a, "Trying")
+    r = ask("GET", f"/subscriptions/{a}/stats")[1]["stats"], ask("GET", "/health")[1]
+    ok("without its broker it still counts as running, but not as connected", r[0]["status"] == "running" and not r[0]["connected"] and bool(r[0]["connection_error"]) and r[1]["status"] == "degraded", r)
+    r = ask("POST", f"/subscriptions/{a}/restart")
+    ok("a restart without the broker is refused with the reason", r[0] == 502 and r[1]["error"].startswith("could not connect to the broker: "), r)
+    f = Fake()
+    c = new("c", f.port, connect_timeout_seconds=1)
+    begun = time.time()
+    r = ask("POST", f"/subscriptions/{c}/start")
+    ok("nor does it wait for a silent one longer than it should", r == (502, {"error": "could not connect to the broker: connection timeout after 1 seconds", "success": False}) and time.time() - begun < 10, (r, time.time() - begun))
+    r = ask("DELETE", f"/subscriptions/{c}")[0], ask("GET", f"/subscriptions/{c}")[0], p.status(c)
+    ok("a deleted one is gone", r == (200, 404, f"status {c} none"), r)
+    d = new("d", free_port(), auto_start=True)
+    r = ask("GET", f"/subscriptions/{d}")[1]["subscription"]
+    ok("a create with a failed start is stored and says why", r["status"] == "error" and "could not connect" in r["error_message"], r)
+    ok("the end", p.quit(), p.lines[-3:])
+
+    # The next server starts what should start, and nothing counts as running that does not.
+    p, n = Probe("p8"), 0
+    p.order("auto")
+    p.until(d, "Trying")
+    r = [(x["name"], x["status"]) for x in ask("GET", "/subscriptions")[1]["subscriptions"]]
+    ok("what starts with the server is tried again", r == [("a", "error"), ("d", "error")], r)
+    r = ask("POST", f"/subscriptions/{d}/stop")[0], ask("GET", f"/subscriptions/{d}")[1]["subscription"]["status"]
+    ok("until it is stopped", r == (200, "stopped"), r)
+    ok("the end", p.quit(), p.lines[-3:])
+
+
+PARTS = {"routed": routed, "basics": basics, "holding": holding, "reconnecting": reconnecting, "secured": secured, "accidents": accidents, "starts": starts}
 for name in sys.argv[2:] or PARTS:
     PARTS[name]()
 print(passed, "ok,", failed, "failed")

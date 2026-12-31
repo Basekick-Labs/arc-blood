@@ -61,16 +61,13 @@ So a subscription holds one message at a time, there is no queue, and one that w
 
 ## 5. Subscriptions
 
-Table `mqtt_subscriptions` in `arc.db`, with Go's columns, so each of the two servers reads the other's rows. A table without `tls_insecure_skip_verify` and `clean_session` gets these columns. A subscription's status in the table is the one of its last change. Times are stored in whole seconds; the answer to a create or a change has nanoseconds [O]. A row that cannot be read (damaged JSON, a text in place of a number) is an error for the routes, and the start of Arc skips it with a log line.
+Table `mqtt_subscriptions` in `arc.db`, with Go's columns, so each of the two servers reads the other's rows. A table without `tls_insecure_skip_verify` and `clean_session` gets these columns. A subscription's status in the table is the one of its last change. Times are stored in whole seconds; the answer to a create or a change has nanoseconds [O]. A row that cannot be read (damaged JSON, a text in place of a number) is an error for the routes with an id, and the start of Arc skips it with a log line.
 
 - **Passwords:** AES-256-GCM with the key in `ARC_ENCRYPTION_KEY` (32 bytes in base64); stored as base64 of the nonce (12 bytes), the encrypted bytes and the tag. A key that is set and cannot be read stops the start. Without a key a password is refused: 400. `has_password` is all that answers say.
 
 - A name and password inside the broker URL are taken out when a subscription is created or changed, and stored in `username` and, encrypted, `password_encrypted`. 400 when the request has other values there, when an `@` follows the host (an unescaped `/`, `?` or `#` in a password puts it there), and for a query or a fragment. A stored URL with a password is used as it is until the subscription is changed; without a key a change leaves it there. Every answer and log line shows `REDACTED` for the password, nothing after the path, and `(unparsable broker URL)` for one that cannot be taken apart. A client that sends exactly such a masked URL back leaves the stored one as it is; another URL with `REDACTED` as the password is refused. A URL sent without its password leaves the one in the `password` field, which can be an older one.
 - **Checks** have Go's order and texts [O]; those of section 1 for what this server cannot do come with the check of the URL and before the filters of the topics. With several mistakes in one JSON body the one that is named can be another than Go's. A change checks topics and the filters of topic rules only when it has some, because Go Arc has stored ones that it would refuse today. A `null` leaves a field alone. A create sets 60, 30 and 60 for a keep-alive, connect timeout or longest pause of 0 or none; a change stores the 0. Without a `client_id` it is `arc-` and eight random hex digits. The names of Iceberg's warehouse are not refused, because this server writes no Iceberg tables.
-- **Routes**, ids 1100-1199, all `Admin`: `GET /api/v1/mqtt/stats`, `GET /api/v1/mqtt/health`, and under `/api/v1/mqtt/subscriptions` create, list, get, change, delete, `start`, `stop`, `pause`, `restart`, `stats`. With `mqtt.enabled=false` they answer as Go does: 503 `MQTT subsystem disabled`, and `disabled` from `health`.
-- `start` waits until the subscription is connected (section 1), for up to `connect_timeout_seconds`: 502 when it fails. That one limit covers all steps: the lookup of the name, each address, TLS, CONNECT and SUBSCRIBE. In a restart it begins when the old connection has ended: after the write in hand and up to 5 s for the answer to UNSUBSCRIBE.
 - **Every start has a number.** What an earlier start still reports changes nothing any more, and a subscription that stops can only end. So a stop is never undone by late news, and no subscription stays "starting" for ever.
-- `stats` of a subscription has the added field `connected`. The metric `arc_mqtt_connected` is 1 while at least one is connected.
 - **At the start of Arc** every subscription with `auto_start` is started in the background. One whose broker is not reachable has the status `error` with the reason, and is tried again like a lost connection.
 
 ## 6. From message to rows
@@ -86,9 +83,39 @@ MessagePack first, then JSON; a map, or an array of maps (other items are skippe
 - A field whose name cannot be stored is left out with a warning, and the rest is written.
 - **Topic rules:** an exact topic first; then the filter with more literal levels, then more `+`, then without `#`, then by text. `+` and `#` at the front do not match a topic that starts with `$`.
 
-## 7. Parts
+## 7. The routes
+
+All are below `/api/v1/mqtt`, have the ids 1100 to 1111 and are only for administrators, the reads too. An answer that is no error has `"success":true`, except health. While `mqtt.enabled` is off they answer 503 `MQTT subsystem disabled`, and health 200 `{"healthy":false,"status":"disabled"}`.
+
+| Route | Answer |
+|---|---|
+| `GET subscriptions` | `count` and `subscriptions` by name, `null` without any |
+| `POST subscriptions` | 201 and the subscription. With `auto_start` it is started before the answer; how that went is in `status` and `error_message`, not in the status code. While 4 others are being started the answer does not wait for it |
+| `GET`, `PUT`, `DELETE subscriptions/:id` | 200, or 404 `Subscription not found` |
+| `POST subscriptions/:id/start`, `stop`, `pause`, `restart` | 200 `Subscription started` and so on |
+| `GET subscriptions/:id/stats`, `GET stats`, `GET health` | below |
+
+- **Order of the checks.** Start and restart: 404, then 409 `subscription already running`. Stop and pause: 404, then 409 `subscription not running`. Change: 400 for a body that is no JSON, 404, then 409 `cannot update running subscription - stop it first`, then the checks of the values. A restart also starts one that does not run, and stops the old one also when the new one cannot be started.
+- **Waiting.** A start answers when the broker has accepted the connection and the subscription: at the latest after `connect_timeout_seconds` (300 at most) and the time for the table; that one limit covers the lookup of the name, each address, TLS, CONNECT and SUBSCRIBE. In a restart it begins when the old connection has ended: after the write in hand and up to 5 s for the answer to UNSUBSCRIBE. A stop, a pause and a delete answer when the subscription stores no more messages, at the latest after 7 s and the time for the table, for which SQLite waits up to 5 s when another process has locked it. Orders use the table one after the other. At most 4 starts and 4 stops wait at the same time: one more start is answered 503 at once, and one more stop 200 before the end. Nobody waits for a client that has gone or for a server that stops; what was ordered goes on.
+- **Overlap.** The last order counts. A start that waits while the subscription is stopped or deleted answers 409 or 404 and changes nothing in the table. A restart while a start waits answers 409.
+- **Failures.** 502 `could not connect to the broker: ` with the reason, or `the broker refused the connection: ` with its reason. 400 for what this server cannot do yet (section 1). 500 with the name of the request only, for a stored subscription that cannot run and for a fault of the table; the reason is in the log and, for the subscription, in `error_message`. A stop and a pause end the subscription also when the table cannot be read or written, and answer 500 then.
+
+**`status`** is what the last request left (`stopped`, `paused`, `error`), but `running` while the subscription runs. It stays `running` while a lost connection is tried again. One that starts with the server and has not reached its broker yet has `error` and the reason, is tried again until it is stopped, and can be started by a request in between: when that fails, the server goes on trying. To change it, stop it first. After the end of the server without a clean stop no row counts as running.
+
+**Stats** have `messages_received` (with the failed ones), `messages_failed`, `bytes_received`, `last_message_at`, `connected_since` and `reconnects` since the last start; all 0 when it does not run. This server adds:
+
+- `connected`, and `connection_error` with the reason, while it runs. `connected_since` is there only while it is connected.
+- `waiting`: why messages stay with the broker (section 2).
+- `messages_dropped`, when there are any: for no topic of the subscription.
+- `unencrypted`, also in the subscription itself: `tls_enabled` is stored, but the scheme of the URL is one without TLS.
+
+**Health** is always 200: `unhealthy` when there are subscriptions and none runs, else `degraded` when one has `error`, and in this server also when one that runs has no connection or holds a message it cannot store. `stopped` counts the paused ones too. 503 only when the table cannot be read. A row that is damaged counts here as one with an error; the list and the stats leave it out, and the log names it at the start of the server.
+
+**What is checked at every start**, because a row can come from Go Arc or from a person: the targets, what is not supported, the URL, the client id and the user name (no NUL), QoS, the topics, the password (it has to open with this server's key), and with TLS the name of the host and `tls_ca_path` (a regular file of at most 1 MiB with at least one certificate; its content is in no answer). Times of 0 or less count as the defaults, `keep_alive_seconds` above 65535 as 65535, `reconnect_max_seconds` above a day as a day. Keys of `topic_mapping` that are no valid filters are logged and match nothing.
+
+## 8. Parts
 
 1. The client's state machine: packets, sizes, acknowledgement, keep-alive. Nothing in the server uses it yet.
 2. The driver: the loop, its helpers, TLS, reconnect; tests with mosquitto in CI.
-3. Subscriptions: the table, passwords and checks; then the routes, and the manager that starts and stops clients.
+3. Subscriptions: the table, passwords and checks; the routes, and the manager that starts and stops clients. Not in the server yet.
 4. Messages into the buffer, the limits, the stop order. Only with this part does `arc_config` stop refusing `mqtt.enabled=true`.

@@ -1,0 +1,366 @@
+/// What the routes ask for: rows and running subscriptions in step.
+namespace mqtt
+
+/// How often a request that waits looks at the board.
+const LOOK_NS: u64 = 25_000_000
+/// So many starts and restarts may wait for a broker at once: each one holds a worker of the server.
+const START_PLACES: u64 = 4
+const STOP_PLACES: u64 = 4
+/// The driver gives up sooner: it leaves within 5 s, and a write in hand is a short one.
+const STOP_WAIT_NS: u64 = 7_000_000_000
+
+pub struct Desk {
+    pub hub: Hub
+    priv vault: Vault
+    priv max_payload: u64
+    /// Held while a row and the orders for it change together. Nobody waits for a broker with it.
+    priv turn: std.sync.Semaphore
+    priv starts: std.sync.Semaphore
+    priv stops: std.sync.Semaphore
+}
+
+pub fn Desk.new(move vault: Vault, max_payload: u64) -> Desk {
+    Desk { hub: Hub.new(), vault, max_payload, turn: std.sync.Semaphore.new(1), starts: std.sync.Semaphore.new(START_PLACES), stops: std.sync.Semaphore.new(STOP_PLACES) }
+}
+
+pub fn Desk.close(move d: Desk) {
+    let Desk { hub, .. } = move d
+    hub.close()
+}
+
+/// Why a request got nothing done.
+@derive(Eq, Show)
+pub enum Refusal {
+    Unknown
+    /// Its name is taken.
+    Taken { name: str }
+    Wrong { why: str }
+    /// It runs, or it doesn't.
+    Conflict { why: str }
+    /// It is stored, but cannot run.
+    Broken { why: str }
+    /// The broker did not take it. This is what the row says too.
+    NoBroker { why: str }
+    Busy { why: str }
+    /// The reason is in the log.
+    Failed
+}
+
+const NOT_RUNNING: str = "subscription not running"
+const RUNNING: str = "subscription already running"
+
+priv enum Waited { Up, Down { why: str }, Stopped, Replaced, Gone, Left, Late }
+
+/// Whether Go Arc would call it running: one from the start of Arc that never reached its broker is not.
+priv fn Status.holds(s: Status) -> bool {
+    match s.phase { .Ended | .Stopping => false, .Trying => s.was_up, .Starting | .Connected => true }
+}
+
+/// What went wrong with a connection, in Go Arc's words.
+fn connect_text(why: str) -> str { if why.starts_with("the broker refused the connection") { why.clone() } else { "could not connect to the broker: $why" } }
+
+/// Shows how a subscription does now. The row has the status of the last request.
+fn Desk.live(d: Desk, mut s: Subscription) {
+    let runs = false
+    if d.hub.status(s.id) is .Some(st) {
+        match st.phase {
+            .Ended | .Trying if !st.error.is_empty() && (st.phase == .Ended || !st.was_up) => {
+                s.status = "error"
+                s.error = connect_text(st.error)
+            }
+            .Connected | .Trying => {
+                runs = true
+                s.status = "running"
+                s.error = ""
+            }
+            .Starting | .Stopping | .Ended => {}
+        }
+    }
+    // Left by a server that did not stop cleanly.
+    if !runs && s.status == "running" { s.status = "stopped" }
+}
+
+priv fn Desk.row(_d: Desk, id: str) -> Subscription needs { sql.Db, std.Log } fails { Refusal } {
+    match stored(id) catch { e => fail broke(id, e) } {
+        .None => fail .Unknown
+        .Some(.Ok(s)) => s.clone()
+        .Some(.Err(b)) => {
+            note(.Error, "An MQTT subscription cannot be read", id, b.why)
+            fail .Failed
+        }
+    }
+}
+
+pub fn Desk.get(d: Desk, id: str) -> Subscription needs { sql.Db, std.Log } fails { Refusal } {
+    let s = d.row(id)?
+    d.live(mut s)
+    s
+}
+
+/// By name, and how many rows cannot be read. The start of the server has named those in the log.
+pub fn Desk.list(d: Desk) -> (Vec<Subscription>, u64) needs { sql.Db, std.Log } fails { Refusal } {
+    let out: Vec<Subscription> = []
+    let damaged: u64 = 0
+    for r in all_stored() catch { e => fail broke("", e) } {
+        match r {
+            .Ok(s) => {
+                let shown = s.clone()
+                d.live(mut shown)
+                out.push(move shown)
+            }
+            .Err(_) => damaged += 1
+        }
+    }
+    (out, damaged)
+}
+
+pub fn Desk.create(d: Desk, r: Request, on: server.Cancel) -> Subscription
+    needs { sql.Db, std.Log, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Refusal }
+{
+    let s = r.create(d.vault) catch { Invalid { why } => fail Refusal.Wrong { why }, std.os.Errno { .. } => fail Refusal.Failed }
+    store_new(mut s) catch { sql.Error.UniqueViolation { .. } => fail Refusal.Taken { name: s.name.clone() }, std.os.Errno { .. } => fail Refusal.Failed, e => fail broke("", e) }
+    note(.Info, "Created MQTT subscription", s.id, "")
+    if !s.auto_start { return s }
+    // It is stored either way, and its status says how the start went. When too many wait for a broker already,
+    // it starts without anyone who waits.
+    let r: std.Result<(), Refusal> = if d.starts.try_acquire_one() {
+        defer d.starts.release(1)
+        try d.start_held(s.id, false, on)
+    } else {
+        match (try d.begin(s.id, false)) { .Ok(_) => .Ok(()), .Err(e) => .Err(e.clone()) }
+    }
+    if r is .Err(e) {
+        note(.Warn, "Created MQTT subscription with auto_start, but it failed to start", s.id, match e { .NoBroker { why } | .Broken { why } | .Wrong { why } | .Busy { why } | .Conflict { why } => why.clone(), _ => "" })
+        if e == .Unknown { fail .Unknown }
+    }
+    d.get(s.id)?
+}
+
+pub fn Desk.change(d: Desk, id: str, r: Request) -> Subscription
+    needs { sql.Db, std.Log, std.sys.Clock, std.sys.Random } fails { Refusal }
+{
+    d.turn.acquire(1)
+    defer d.turn.release(1)
+    let s = d.row(id)?
+    // Also one that never reached its broker: it is tried again with what it was started with.
+    if d.hub.status(id) is .Some(st) && st.phase.is_running() && st.phase != .Stopping { fail Refusal.Conflict { why: "cannot update running subscription - stop it first" } }
+    r.change(mut s, d.vault) catch { Invalid { why } => fail Refusal.Wrong { why }, std.os.Errno { .. } => fail Refusal.Failed }
+    if !(store_change(mut s) catch { sql.Error.UniqueViolation { .. } => fail Refusal.Taken { name: s.name.clone() }, e => fail broke(id, e) }) { fail .Unknown }
+    note(.Info, "Updated MQTT subscription", id, "")
+    d.live(mut s)
+    s
+}
+
+/// Starts it and waits for the broker. `again`: a running one is stopped first.
+pub fn Desk.start(d: Desk, id: str, again: bool, on: server.Cancel) needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs } fails { Refusal } {
+    // Before a place is taken: this answer needs none.
+    let _ = d.row(id)?
+    if d.is_taken(id, again) { fail Refusal.Conflict { why: RUNNING.clone() } }
+    if !d.starts.try_acquire_one() { fail Refusal.Busy { why: "too many subscriptions are being started: try again" } }
+    defer d.starts.release(1)
+    d.start_held(id, again, on)?
+}
+
+/// The caller has one of the places.
+priv fn Desk.start_held(d: Desk, id: str, again: bool, on: server.Cancel) needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs } fails { Refusal } {
+    let Ordered { run, first_s, retry } = d.begin(id, again)?
+    match d.wait(id, run, first_s, on) {
+        .Up => settle(d, id, run, "running", "", .None)?
+        .Down { why } => {
+            let text = connect_text(why)
+            settle(d, id, run, "error", text, retry)?
+            fail Refusal.NoBroker { why: text }
+        }
+        .Stopped | .Replaced => fail Refusal.Conflict { why: NOT_RUNNING.clone() }
+        .Gone => fail .Unknown
+        // The client has gone, or this server stops. The start goes on.
+        .Left => fail Refusal.Busy { why: "the request was given up" }
+        .Late => fail Refusal.Busy { why: "the subscription is still being started" }
+    }
+}
+
+/// What a start needs, made without the turn: the file of the certificates can be on a disk that hangs.
+struct Prepared { row: Subscription, plan: std.Result<Plan, Unrunnable> }
+
+fn Desk.prepare(d: Desk, row: Subscription, insist: bool) -> Prepared needs { std.sys.Fs } { Prepared { row: row.clone(), plan: try plan_of(row, d.vault, d.max_payload, insist) } }
+
+/// Whether a start, or with `again` a restart, comes too late.
+priv fn Desk.is_taken(d: Desk, id: str, again: bool) -> bool { d.hub.status(id) is .Some(st) && st.holds() && (!again || st.phase == .Starting) }
+
+/// Gives the order for a start.
+priv fn Desk.begin(d: Desk, id: str, again: bool) -> Ordered needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs } fails { Refusal } {
+    let row = d.row(id)?
+    if d.is_taken(id, again) { fail Refusal.Conflict { why: RUNNING.clone() } }
+    give_order(d, id, again, d.prepare(row, false))?
+}
+
+struct Ordered {
+    run: u64
+    first_s: u64
+    /// The server was trying this one again and again. When the client's start fails, that goes on.
+    retry: Option<Plan>
+}
+
+fn give_order(d: Desk, id: str, again: bool, move ready: Prepared) -> Ordered needs { sql.Db, std.Log, std.sys.Clock } fails { Refusal } {
+    d.turn.acquire(1)
+    defer d.turn.release(1)
+    // Meanwhile others can have changed or started it.
+    if d.is_taken(id, again) { fail Refusal.Conflict { why: RUNNING.clone() } }
+    if !d.row(id)?.runs_as(ready.row) { fail Refusal.Conflict { why: "the subscription was changed meanwhile: try again" } }
+    let plan = match move ready.plan {
+        .Ok(p) => p
+        .Err(u) => {
+            // As in Go Arc, the old one of a restart is stopped by then.
+            if d.hub.status(id) is .Some(st) {
+                // What an earlier start ended with would hide the reason of this one.
+                if st.phase == .Ended { d.hub.forget(id, st.run) } else { let _ = d.hub.stop(id) }
+            }
+            if !(store_status(id, "error", u.why) catch { e => fail broke(id, e) }) { fail .Unknown }
+            note(.Error, "Failed to start subscription", id, u.why)
+            if u.here_only { fail Refusal.Wrong { why: u.why.clone() } }
+            fail Refusal.Broken { why: u.why.clone() }
+        }
+    }
+    say_odd(ready.row)
+    let first_s = plan.first_s
+    let retry: Option<Plan> = if d.hub.status(id) is .Some(st) && st.phase == .Trying && !st.was_up { .Some(Plan { insist: true, ..plan.clone() }) } else { .None }
+    let .Some(run) = d.hub.start(move plan) else { fail Refusal.Busy { why: "MQTT is stopping" } }
+    Ordered { run, first_s, retry }
+}
+
+/// Until it is known how the start went.
+priv fn Desk.wait(d: Desk, id: str, run: u64, first_s: u64, on: server.Cancel) -> Waited needs { std.sys.Clock } {
+    // The driver ends it in time. This is for the case that the driver is stuck: it may still leave the connection before.
+    let by = std.u64.saturating_add(std.sys.Clock.now(), (first_s + 15) * 1_000_000_000)
+    loop {
+        let .Some(st) = d.hub.status(id) else { return .Gone }
+        if st.run != run { return .Replaced }
+        match st.phase {
+            .Connected => return .Up
+            .Trying if st.was_up => return .Up
+            .Stopping => return .Stopped
+            .Ended => return if st.error.is_empty() { .Stopped } else { .Down { why: st.error.clone() } }
+            .Starting | .Trying => {}
+        }
+        if on.reason() is .Some(_) || on.server_stopping() { return .Left }
+        if std.sys.Clock.now() >= by { return .Late }
+        std.sys.Clock.sleep(std.time.nanos(LOOK_NS))
+    }
+}
+
+/// Writes how the start went, unless someone has stopped it or started it again meanwhile.
+fn settle(d: Desk, id: str, run: u64, status: str, error: str, move retry: Option<Plan>) needs { sql.Db, std.Log, std.sys.Clock } fails { Refusal } {
+    d.turn.acquire(1)
+    defer d.turn.release(1)
+    let .Some(st) = d.hub.status(id) else { fail .Unknown }
+    if st.run != run || st.phase == .Stopping || (st.phase == .Ended && st.error.is_empty()) { fail Refusal.Conflict { why: NOT_RUNNING.clone() } }
+    if !(store_status(id, status, error) catch { e => fail broke(id, e) }) {
+        // Deleted by another server that has the same file.
+        let _ = d.hub.stop(id)
+        fail .Unknown
+    }
+    if move retry is .Some(plan) { let _ = d.hub.start(move plan) }
+}
+
+/// Stops it, and waits until it stores no more messages. `status`: `stopped` or `paused`. It stops also when the
+/// table cannot be used, and says so afterwards.
+pub fn Desk.stop(d: Desk, id: str, status: str, on: server.Cancel) needs { sql.Db, std.Log, std.sys.Clock } fails { Refusal } {
+    let (run, stored) = d.order_stop(id, status)
+    if run is .Some(n) { d.wait_end(id, n, on) }
+    stored?
+}
+
+priv fn Desk.order_stop(d: Desk, id: str, status: str) -> (Option<u64>, std.Result<(), Refusal>) needs { sql.Db, std.Log, std.sys.Clock } {
+    d.turn.acquire(1)
+    defer d.turn.release(1)
+    let runs = d.hub.status(id) is .Some(st) && st.phase.is_running() && st.phase != .Stopping
+    if !runs { return (.None, match (try d.row(id)) { .Ok(_) => .Err(Refusal.Conflict { why: NOT_RUNNING.clone() }), .Err(e) => .Err(e.clone()) }) }
+    // Also one that has not reached its broker yet, or has just failed.
+    let run = d.hub.stop(id)
+    (run, match (try store_status(id, status, "")) { .Ok(there) => if there { .Ok(()) } else { .Err(.Unknown) }, .Err(e) => .Err(broke(id, e)) })
+}
+
+/// The row goes first, so that nothing starts it again.
+pub fn Desk.delete(d: Desk, id: str, on: server.Cancel) needs { sql.Db, std.Log, std.sys.Clock } fails { Refusal } {
+    d.turn.acquire(1)
+    let gone = try unstore(id)
+    let last = d.hub.status(id)
+    if gone is .Ok(_) && last is .Some(st) {
+        let _ = d.hub.stop(id)
+        // Nobody asks for it any more, however long its end takes.
+        d.hub.forget(id, st.run)
+    }
+    d.turn.release(1)
+    let there = match gone { .Ok(t) => t, .Err(e) => fail broke(id, e) }
+    if last is .Some(st) { d.wait_end(id, st.run, on) }
+    if !there { fail .Unknown }
+    note(.Info, "Deleted MQTT subscription", id, "")
+}
+
+priv fn Desk.wait_end(d: Desk, id: str, run: u64, on: server.Cancel) needs { std.sys.Clock } {
+    // Then the answer comes at once, and the end soon after.
+    if !d.stops.try_acquire_one() { return }
+    defer d.stops.release(1)
+    let by = std.u64.saturating_add(std.sys.Clock.now(), STOP_WAIT_NS)
+    while d.hub.status(id) is .Some(st) && st.run == run && st.phase == .Stopping && std.sys.Clock.now() < by && on.reason() is .None && !on.server_stopping() { std.sys.Clock.sleep(std.time.nanos(LOOK_NS)) }
+}
+
+/// Starts what starts with Arc. Nothing waits for a broker here, and what goes wrong stops nothing else.
+pub fn Desk.auto_start(d: Desk) needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    // Those that need a file come last: its disk can hang.
+    let first: Vec<Subscription> = []
+    let last: Vec<Subscription> = []
+    for r in all_stored()? {
+        match r {
+            .Err(b) => note(.Error, "An MQTT subscription cannot be read", b.id, b.why)
+            .Ok(s) => if s.auto_start { if s.tls_ca_path.is_empty() { first.push(s.clone()) } else { last.push(s.clone()) } }
+        }
+    }
+    first.append_move(move last)
+    std.Log.log(.Info, TARGET, "Starting MQTT subscriptions", [.Uint("count", first.len())])
+    for s in first {
+        if (try d.begin_auto(s)) is .Err(e) { note(.Error, "Failed to start auto-start subscription", s.id, std.text.show(e)) }
+    }
+}
+
+fn Desk.begin_auto(d: Desk, s: Subscription) needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs } fails { Refusal } {
+    let ready = d.prepare(s, true)
+    d.turn.acquire(1)
+    defer d.turn.release(1)
+    // A client was faster: it has started, changed or deleted it.
+    if d.hub.status(s.id) is .Some(_) || !d.row(s.id)?.runs_as(s) { return }
+    match move ready.plan {
+        .Ok(plan) => {
+            say_odd(s)
+            let _ = d.hub.start(move plan)
+        }
+        .Err(u) => {
+            note(.Error, "Failed to start auto-start subscription", s.id, u.why)
+            let _ = store_status(s.id, "error", u.why) catch { e => fail broke(s.id, e) }
+        }
+    }
+}
+
+/// After the driver has ended: no row says any more that it runs.
+pub fn Desk.sign_off(_d: Desk) needs { sql.Db, std.sys.Clock } fails { sql.Error } { all_stopped()? }
+
+/// What works in another way than its owner may think.
+priv fn say_odd(s: Subscription) needs { std.Log } {
+    if s.is_unencrypted() { note(.Warn, "This MQTT subscription is not encrypted: tls_enabled is set, but the scheme of the broker URL is one without TLS", s.id, "") }
+    for r in s.rules {
+        if filter_problem(r.filter) is .Some(why) {
+            std.Log.log(.Warn, TARGET, "Ignoring a topic_mapping key that is not a valid MQTT topic filter: no message can match it; replace topic_mapping to remove it", [.Str("subscription", s.id.clone()), .Str("topic_filter", r.filter.clone()), .Str("reason", why)])
+        }
+    }
+}
+
+priv fn broke(id: str, e: sql.Error) -> Refusal needs { std.Log } {
+    note(.Error, "The table of MQTT subscriptions cannot be used", id, std.text.show(e))
+    .Failed
+}
+
+fn note(level: std.log.Level, message: str, id: str, error: str) needs { std.Log } {
+    let fields: Vec<std.log.Field> = [.Str("subscription", id.clone())]
+    if !error.is_empty() { fields.push(.Str("error", error.clone())) }
+    std.Log.log(level, TARGET, message, fields)
+}
