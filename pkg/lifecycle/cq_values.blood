@@ -1,0 +1,277 @@
+namespace lifecycle
+
+/// The rows that a continuous query has computed, not yet as a batch.
+pub struct Computed { pub columns: Vec<duckdb.Column>, pub chunks: Vec<duckdb.Chunk> }
+
+/// Why the result cannot be stored.
+struct Unstorable { text: str }
+
+/// The rows as they are stored in `measurement`. Of columns with the same name the last one counts.
+/// Without a `time` column every row gets `start_us`. The columns in `tags` become tags; a name that
+/// is no column is left out.
+/// Go Arc: `scanCQRecords`, `cqStorableValue` and `convertColumnsToTyped`.
+fn storable(measurement: str, r: Computed, start_us: i64, tags: [str]) -> ingest.Batch fails { Unstorable } {
+    let last: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i: u64 in 0..r.columns.len() { last.insert(r.columns[i].name.clone(), i) }
+    let rows: u64 = 0
+    for c in r.chunks { rows += c.rows }
+    let time: Vec<i64> = []
+    let columns: Vec<ingest.Column> = []
+    // Names that differ only in ASCII case are one name to DuckDB, so a file must not have both.
+    let folded: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for name in last.keys_cloned() {
+        let i = last.get_cloned(name) ?? 0
+        let parts: Vec<duckdb.Vector> = [c.columns[i].clone() for c in r.chunks]
+        if name == "time" {
+            time = times(measurement, r.columns[i].ty, parts)?
+            continue
+        }
+        let fold = std.text.ascii_lower_str(name)
+        let why = if fold == "time" { ingest.Reason.Time.text() } else if folded.contains(fold) { ingest.Reason.Case.text() } else { "" }
+        if !why.is_empty() {
+            fail Unstorable { text: "output column ${gocompat.quote(std.bytes.of_str(name).view_of())} of measurement ${gocompat.quote(std.bytes.of_str(measurement).view_of())} cannot be stored: $why; rename it in the query (AS ...)" }
+        }
+        folded.insert(fold, name.clone())
+        columns.push(ingest.Column { name: name.clone(), tag: tags.any({ t => t == name }), ..column_of(measurement, name, r.columns[i].ty, parts, rows)? })
+    }
+    if !last.contains("time") { time = Vec.filled(rows, start_us) }
+    let tagged = columns.any({ c => c.tag })
+    ingest.Batch { time, columns, dedup_exact: !tagged }
+}
+
+fn cannot_store(measurement: str, why: str) -> Unstorable {
+    Unstorable { text: "failed to write records: column value cannot be stored: measurement ${gocompat.quote(std.bytes.of_str(measurement).view_of())}: $why" }
+}
+
+fn times(measurement: str, ty: duckdb.Type, parts: Vec<duckdb.Vector>) -> Vec<i64> fails { Unstorable } {
+    let out: Vec<i64> = []
+    let nulls: u64 = 0
+    let rows: u64 = 0
+    for v in parts {
+        for r: u64 in 0..v.rows {
+            rows += 1
+            if v.is_null(r) {
+                nulls += 1
+                continue
+            }
+            let value: Option<i64> = match v.data {
+                .Ints(x) => match ty {
+                    .Boolean | .Enum { .. } => .None,
+                    .UBigInt => if x[r] < 0 { .None } else { .Some(x[r]) },
+                    .Decimal { scale, .. } => whole(query.decimal_to_f64(x[r].cast_unsigned(), (x[r] >> 63).cast_unsigned(), scale)),
+                    .TinyInt | .SmallInt | .Integer | .BigInt | .UTinyInt | .USmallInt | .UInteger => .Some(x[r]),
+                    _ => micros(ty, x[r]),
+                },
+                .Floats(x) => whole(x[r]),
+                .Wide(x) => if ty is .Decimal { scale, .. } { whole(query.decimal_to_f64(x[r * 2], x[r * 2 + 1], scale)) } else { .None },
+                .Text { offsets, bytes } => if ty is .Varchar { match go_time(std.text.from_utf8_lossy(bytes.view_of()[offsets[r]..offsets[r + 1]])) { .Some(t) => .Some(t.micros()), .None => .None } } else { .None },
+                _ => .None,
+            }
+            let .Some(us) = value else {
+                let kind = go_type(ty)
+                if kind == "string" { fail cannot_store(measurement, "time column must be numeric epoch, got string in measurement '$measurement' (writer must send an integer/float timestamp, not a string)") }
+                fail cannot_store(measurement, "time column value $kind not convertible to int64 in measurement '$measurement'")
+            }
+            out.push(us)
+        }
+    }
+    if nulls > 0 && nulls == rows { fail cannot_store(measurement, "time column contains only null values in measurement '$measurement' (writer must send an integer/float timestamp)") }
+    if nulls > 0 { fail cannot_store(measurement, "time column cannot contain null values in measurement '$measurement'") }
+    out
+}
+
+/// The whole part, when it fits.
+fn whole(x: f64) -> Option<i64> {
+    if x >= -9223372036854775808.0 && x < 9223372036854775808.0 { .Some(x.to_i64()) } else { .None }
+}
+
+/// The start of the year 1 in microseconds.
+const YEAR_ONE_US: i64 = -62_135_596_800_000_000
+/// DuckDB stores the offset of a TIMETZ as its distance from this one.
+const MAX_ZONE_S: i64 = 57_599
+
+/// A date, a time or a timestamp in microseconds since the epoch.
+fn micros(ty: duckdb.Type, x: i64) -> Option<i64> {
+    match ty {
+        .Date => times_or_none(x, 86_400_000_000),
+        .TimestampS => times_or_none(x, 1_000_000),
+        .TimestampMs => times_or_none(x, 1000),
+        .Timestamp | .TimestampTz => .Some(x),
+        .TimestampNs => .Some(x.div_floor(1000)),
+        // Go reads a time of day as one in the year 1.
+        .Time => .Some(YEAR_ONE_US + x),
+        .TimeTz => .Some(YEAR_ONE_US + (x >> 24) - (MAX_ZONE_S - (x & 0xff_ffff)) * 1_000_000),
+        _ => .None,
+    }
+}
+
+fn times_or_none(x: i64, by: i64) -> Option<i64> { match try x.checked_mul(by) { .Ok(n) => .Some(n), .Err(_) => .None } }
+
+fn column_of(measurement: str, name: str, ty: duckdb.Type, parts: Vec<duckdb.Vector>, rows: u64) -> ingest.Column fails { Unstorable } {
+    let valid: Vec<bool> = Vec.with_capacity(rows)
+    for v in parts { for r: u64 in 0..v.rows { valid.push(!v.is_null(r)) } }
+    let any = valid.contains(true)
+    let ints: Vec<i64> = []
+    let floats: Vec<f64> = []
+    let texts: Vec<str> = []
+    let flags: Vec<bool> = []
+    let blobs: Vec<Vec<u8>> = []
+    // A column of NULLs has no type of its own.
+    let kind: ingest.Kind = if !any { .Str } else { kind_of(ty) ?? fail cannot_store(measurement, "unsupported column type for '$name': ${go_type(ty)}") }
+    for v in parts {
+        for r: u64 in 0..v.rows {
+            let null = v.is_null(r)
+            match kind {
+                .Int => {
+                    let .Ints(x) = v.data else { continue }
+                    let n: Option<i64> = if null { .Some(0) } else { match ty {
+                        .Date | .Timestamp | .TimestampS | .TimestampMs | .TimestampNs | .TimestampTz | .Time | .TimeTz => micros(ty, x[r]),
+                        .UBigInt => if x[r] < 0 { .None } else { .Some(x[r]) },
+                        _ => .Some(x[r]),
+                    } }
+                    ints.push(n ?? fail cannot_store(measurement, "cannot convert ${go_type(ty)} to int64 in column '$name'"))
+                }
+                .Float => floats.push(if null { 0.0 } else { match v.data {
+                    .Floats(x) => x[r],
+                    .Ints(x) => if ty is .Decimal { scale, .. } { query.decimal_to_f64(x[r].cast_unsigned(), (x[r] >> 63).cast_unsigned(), scale) } else { 0.0 },
+                    .Wide(x) => if ty is .Decimal { scale, .. } { query.decimal_to_f64(x[r * 2], x[r * 2 + 1], scale) } else { 0.0 },
+                    _ => 0.0,
+                } }),
+                .Bool => flags.push(if v.data is .Ints(x) { !null && x[r] != 0 } else { false }),
+                .Binary => blobs.push(if v.data is .Text { offsets, bytes } && !null { bytes.view_of()[offsets[r]..offsets[r + 1]].to_vec() } else { [] }),
+                .Str => texts.push(if null { "" } else { match v.data {
+                    .Text { offsets, bytes } => if ty is .Bit { bit_text(bytes.view_of()[offsets[r]..offsets[r + 1]]) } else { std.text.from_utf8_lossy(bytes.view_of()[offsets[r]..offsets[r + 1]]) },
+                    .Ints(x) => if ty is .Enum { values } { values[x[r].to_u64()].clone() } else { "" },
+                    .Wide(x) => uuid_text(x[r * 2], x[r * 2 + 1]),
+                    _ => "",
+                } }),
+            }
+        }
+    }
+    let values: parquet.Column.Values = match kind {
+        .Int => .Int64(ints),
+        .Float => .Double(floats),
+        .Str => .String(texts),
+        .Bool => .Boolean(flags),
+        .Binary => .Binary(blobs),
+    }
+    ingest.Column { name: name.clone(), values, valid: if valid.contains(false) { .Some(valid) } else { .None } }
+}
+
+/// How a type is stored; `.None` when it is not.
+fn kind_of(ty: duckdb.Type) -> Option<ingest.Kind> {
+    match ty {
+        .Boolean => .Some(.Bool),
+        .TinyInt | .SmallInt | .Integer | .BigInt | .UTinyInt | .USmallInt | .UInteger | .UBigInt => .Some(.Int),
+        .Date | .Timestamp | .TimestampS | .TimestampMs | .TimestampNs | .TimestampTz | .Time | .TimeTz => .Some(.Int),
+        .Float | .Double | .Decimal { .. } => .Some(.Float),
+        .Varchar | .Enum { .. } | .Uuid | .Bit => .Some(.Str),
+        .Blob => .Some(.Binary),
+        _ => .None,
+    }
+}
+
+/// The name of the type in Go Arc's messages.
+fn go_type(ty: duckdb.Type) -> str {
+    match ty {
+        .Boolean => "bool",
+        .TinyInt => "int8",
+        .SmallInt => "int16",
+        .Integer => "int32",
+        .BigInt => "int64",
+        .UTinyInt => "uint8",
+        .USmallInt => "uint16",
+        .UInteger => "uint32",
+        .UBigInt => "uint64",
+        // 35 is BIGNUM.
+        .HugeInt | .UHugeInt | .Other { id: 35 } => "*big.Int",
+        .Float => "float32",
+        .Double | .Decimal { .. } => "float64",
+        .Varchar | .Enum { .. } | .Uuid | .Bit => "string",
+        .Blob => "[]uint8",
+        .Interval => "duckdb.Interval",
+        .Map { .. } => "duckdb.OrderedMap",
+        .Struct { .. } => "map[string]interface {}",
+        .List { .. } | .Array { .. } => "[]interface {}",
+        _ => "time.Time",
+    }
+}
+
+/// DuckDB's BIT: the number of unused bits at the start, then all bits.
+fn bit_text(raw: [u8]) -> str {
+    let out = ""
+    if raw.is_empty() { return out }
+    for i in raw[0].to_u64()..(raw.len() - 1) * 8 { out.push(if (raw[1 + i / 8] >> (7 - i % 8).to_u8()) & 1 == 1 { "1" } else { "0" }) }
+    out
+}
+
+fn uuid_text(low: u64, high: u64) -> str {
+    let digits = ""
+    for half in [high ^ 0x8000_0000_0000_0000, low] {
+        for k: u64 in 0..16 { digits.push("0123456789abcdef"[((half >> (60 - k * 4)) & 15)..((half >> (60 - k * 4)) & 15) + 1]) }
+    }
+    "${digits[0..8]}-${digits[8..12]}-${digits[12..16]}-${digits[16..20]}-${digits[20..32]}"
+}
+
+/// A moment: seconds since the epoch, and nanoseconds after them.
+@derive(Copy, Eq, Show)
+struct GoTime { seconds: i64, nanos: i64 }
+
+fn GoTime.micros(t: GoTime) -> i64 { t.seconds * 1_000_000 + t.nanos / 1000 }
+fn GoTime.is_before(a: GoTime, b: GoTime) -> bool { a.seconds < b.seconds || a.seconds == b.seconds && a.nanos < b.nanos }
+fn GoTime.at(wall_ns: i64) -> GoTime { GoTime { seconds: wall_ns.div_floor(1_000_000_000), nanos: wall_ns.rem_floor(1_000_000_000) } }
+
+/// The moment in UTC without its fraction.
+fn GoTime.text(t: GoTime) -> str { date_before(t.seconds, 0) }
+
+/// Reads RFC 3339 as Go's `time.Parse` does: an hour may have one digit, and a comma may stand for the point.
+fn go_time(text: str) -> Option<GoTime> {
+    let b = std.bytes.of_str(text)
+    if b.len() < 19 || b[10] != 'T' { return .None }
+    let colons: u64 = 0
+    for i in 10..b.len() { if b[i] == ':' { colons += 1 } }
+    let zulu = b[b.len() - 1] == 'Z'
+    // Seconds and a zone must be there.
+    if colons != (if zulu { 2 } else { 3 }) { return .None }
+    // `read_time` leaves out a zone of zero and the last zeros of the fraction.
+    let whole_text = gocompat.read_time(b)?
+    let s = std.bytes.of_str(whole_text)
+    let days = days_from_civil(digits(s, 0, 4)?.to_i64(), digits(s, 5, 2)?.to_i64(), digits(s, 8, 2)?.to_i64())
+    let seconds = days * 86400 + (digits(s, 11, 2)? * 3600 + digits(s, 14, 2)? * 60 + digits(s, 17, 2)?).to_i64()
+    let at: u64 = 19
+    let nanos: i64 = 0
+    if s[at] == '.' {
+        at += 1
+        let unit: i64 = 100_000_000
+        while is_digit(s[at]) {
+            nanos += (s[at] - '0').to_i64() * unit
+            unit = unit / 10
+            at += 1
+        }
+    }
+    if s[at] != 'Z' {
+        let east = (digits(s, at + 1, 2)? * 3600 + digits(s, at + 4, 2)? * 60).to_i64()
+        seconds += if s[at] == '-' { east } else { -east }
+    }
+    .Some(GoTime { seconds, nanos })
+}
+
+/// The number in `len` digits from `from`.
+fn digits(s: [u8], from: u64, len: u64) -> Option<u64> {
+    if from + len > s.len() { return .None }
+    let n: u64 = 0
+    for c in s[from..from + len] {
+        if !is_digit(c) { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Days since the epoch of a date of the Gregorian calendar.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y.div_floor(400)
+    let of_era = y - era * 400
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}

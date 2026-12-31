@@ -47,6 +47,16 @@ Defaults: `internal/config/config.go:3070-3091` [R]. Env form `ARC_COMPACTION_<K
 - Also reads `ingest.sort_keys` (per measurement) and `ingest.default_sort_keys` (default `time`). `time` is appended when absent (`C/manager.go:2973`).
 - A bad cron expression is fatal at startup: `expected exactly 5 fields, found 1: [bad]` [O].
 
+In the port (`compaction_api.unit_settings`):
+- Detected memory is what DuckDB takes by itself for the server, which is 80% of the memory or of the container's limit. When DuckDB does not say, a job gets no limit of its own.
+- `max_concurrent` above 64 becomes 64, with a warning.
+- The start fails with `Failed to load config: invalid compaction.<tier>_schedule: ...`, but only for a tier that is on.
+- `exclude_databases`: spaces around a name are cut, and empty and repeated ones dropped. A name that no database can have gives a warning.
+- `temp_directory` is made at the start with mode 0700, and the start fails when that is not possible.
+- `completion_*` is not read.
+- An empty schedule is `5 * * * *` for both tiers.
+- A license with `max_cores` lowers `threads` to that number, also when it was set by hand.
+
 ## 3. HTTP API
 
 Group `/api/v1/compaction`, admin token on every route (`A/compaction.go:127-165`); no auth check when auth is disabled. The handlers' 503 `{"error":"Compaction not initialized"}` cannot be reached from `main`, which registers no routes without a manager [R]. JSON object keys are emitted in **sorted order** (Go maps), whole floats print as `1` and `0`, and `<`, `>`, `&` are escaped as `\u003c`, `\u003e`, `\u0026`. No token: 401 `{"error":"Authentication required","success":false}` [O].
@@ -313,10 +323,10 @@ Recovery runs at the start of every cycle, for all tiers, limited to the cycle's
 
 ### 8.1 The cycle in the port
 
-`Cycles` holds the right to run a cycle, the counters and the records. `run_cycle(claim, settings)` runs one and returns when no job of it runs any more. Nothing calls it yet: the routes and the schedule come next.
+`Cycles` holds the right to run a cycle, the counters and the records. `run_cycle(claim, settings)` runs one and returns when no job of it runs any more. `compaction_api` calls it (section 9.1).
 
 1. While queries cannot read stored files, nobody knows what an earlier server left, so the cycle ends as `failed` with the reason.
-2. It ends the open jobs of its databases, as the background task does (section 7). One that cannot be ended makes one discovery error for all of them. One whose files are in use, or that waits for a query or the write-ahead log, is no error. This happens also when none of the tiers is on.
+2. It ends the open jobs of its databases, as the background task does (section 7). One that cannot be ended makes one discovery error for all of them. One whose files are in use, or that waits for a query or the write-ahead log, is no error. This happens also when none of the wanted tiers is on, but not in a cycle without any tier.
 3. Tier by tier it reads all manifests once, lists each measurement and finds candidates. This first look has no hold, so it is only a hint.
 4. One of `max_concurrent` tasks takes a hold on the partition alone, waits at most 5 s for it, and looks again. What it finds then is what it compacts. A partition whose files are not free counts as unstarted, and the others of that database are not waited for any more. The number of discovered batches is corrected to the second look.
    More than 64 count as 64.
@@ -335,14 +345,26 @@ Recovery runs at the start of every cycle, for all tiers, limited to the cycle's
   - A partition that is too wide or left alone as settled takes none of the 500 places.
   - A cycle over everything, without an error or work left out, forgets the too wide partitions that are not due any more.
   - A list that cannot be read is empty, and one that cannot be written holds until the restart. Both are logged.
-- **Metrics.** Each job counts once in `jobs_total` and in one of `jobs_success_total`, `jobs_failed_total` and `jobs_interrupted_total`; a halved batch is several jobs, and one that met a file of another job is none. `manifests_recovered_total` counts what the background task ends too. Not there yet: `scheduled_skips_total`, which comes with the schedule.
+- **Metrics.** Each job counts once in `jobs_total` and in one of `jobs_success_total`, `jobs_failed_total` and `jobs_interrupted_total`; a halved batch is several jobs, and one that met a file of another job is none. `manifests_recovered_total` counts what the background task ends too. `scheduled_skips_total` has the tiers `hourly` and `daily`.
 
 ## 9. Schedule and shutdown
 
 - Two cron schedulers, hourly and daily, sharing one cycle claim. A real tick was observed (`"source":"scheduler"`).
 - A tick that finds a cycle running waits for it and runs once; at the scheduler's next tick it gives up, warns and counts a skip [R].
 - Cron grammar is robfig v3, 5 fields. Observed: `@daily` and `@every` rejected; day-of-week `7` rejected; `?` accepted; a `TZ=`/`CRON_TZ=` prefix accepted; `0 0 30 2 *` accepted but never fires.
-- Shutdown (`cmd/arc/compaction_shutdown.go`): first, no new cycles, and the running one stops at its next batch. After the ingest flush and WAL close, wait for it. At `server.shutdown_timeout` minus a fifth, SIGKILL the child, then continue. Observed with a 6 s timeout: exit after 5 s, no child left, inputs intact.
+- Shutdown in Go Arc (`cmd/arc/compaction_shutdown.go`): first, no new cycles, and the running one stops at its next batch. After the ingest flush and WAL close, wait for it. At `server.shutdown_timeout` minus a fifth, SIGKILL the child, then continue. Observed with a 6 s timeout: exit after 5 s, no child left, inputs intact.
+
+### 9.1 In the port
+
+`compaction_api.run_cycles` is one background task. It looks at the clock and for a request's cycle ten times a second, and runs one cycle after another.
+
+- A trigger claims the cycle and leaves it to this task, because a request handler cannot start one that goes on after its answer. So `cycle_id` is known at once, and a second trigger gets the 409.
+- A schedule whose time comes while another cycle runs gets one cycle after it. Times that pass meanwhile are skips: they are counted and logged together. A clock that jumps by more than 7 days is no skip.
+- With the same time for both, the hourly cycle comes first and then the daily one. Both `running` fields in `/status` are true until the server stops.
+- A trigger with `wait` holds a worker of the server. At most 4 wait at a time; the next one gets its 202 `running` at once. A client that has left, or a server that stops, ends the wait.
+- **Stop.** With the signal to stop, no other job, cycle or trigger begins, and a trigger that waits is answered at once, with 202 when its cycle still runs. Once the last request has ended, `finish_units` writes the ingest buffer and then waits for the running jobs. Both together have half of `server.shutdown_timeout`. A job that still runs then is killed, and the next start settles what it left. A job that is over but whose old files are still in use or in the write-ahead log leaves its manifest. That is in order: the next server goes on with it.
+- **The clock.** When it is set back, the next times are found again from there.
+- **At the start**, while no job can run, directories in `temp_directory` that are named like a job are removed. Everything else there stays.
 
 ## 10. Clusters
 
@@ -518,7 +540,7 @@ Each lands with tests; the Go tests to mirror are in `C/`.
 3. **Dedup.** (`dedup_*_test`)
 4. **Manifest and recovery**: every row of §7. (`manifest_*_test`, `issue1155_*_test`)
 5. **Child process, classification, splitter.** (`subprocess_*_test`, `cycle_subprocess_recovery_test`)
-6. **Manager and routes**: claim, history, stats, trigger and wait. (`cycle_*_test`, `A/compaction_*_test`)
+6. **Manager and routes**: claim, history, stats, trigger and wait. (`cycle_*_test`, `A/compaction_*_test`) Done, with 8 and 9.
 7. **OpenJobs** and startup seeding, with the query unit. (`open_jobs_*_test`)
 8. **Scheduler and shutdown.** (`scheduler_test`, `scheduled_tick_deferred_220_test`, `compaction_shutdown_1887_test`)
 9. **Memos**: too-wide, misfiled. (`too_wide_test`, `misfiled_1825_test`)

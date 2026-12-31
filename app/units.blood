@@ -19,6 +19,10 @@ pub struct Enabled {
     pub tiering: Option<tiering.Settings>
     /// The directory of the local storage.
     pub storage_path: str
+    /// `.None` with `compaction.enabled = false`.
+    pub compaction: Option<compaction_api.UnitSettings>
+    /// This binary, which runs each compaction job in a process of its own.
+    pub program: str
     /// Temporary files of queries of an earlier server that may still be in use.
     pub spilled: Vec<query.SpillFile> = []
 }
@@ -32,6 +36,7 @@ fn unit_routes(mut b: server.Routes, on: Enabled) fails { server.RouteError } {
     arc_import.routes(mut b)?
     arc_tle.routes(mut b)?
     query.routes(mut b)?
+    if on.compaction is .Some(_) { compaction_api.routes(mut b)? }
     lifecycle.unit_routes(mut b, on.lifecycle)?
     if on.audit is .Some(_) { audit.routes(mut b)? }
     if on.tiering is .Some(_) { tiering.routes(mut b)? }
@@ -47,6 +52,7 @@ fn unit_handle(mut req: server.Request) -> server.Response
         arc_import.Imports,
         arc_tle.Orbits,
         query.Queries,
+        compaction_api.Requests,
         lifecycle.Requests,
         audit.Trail,
         tiering.Requests,
@@ -59,6 +65,7 @@ fn unit_handle(mut req: server.Request) -> server.Response
         3 => ingest.LineProtocol.handle(mut req)
         4 => if req.route_id < 410 { arc_msgpack.MessagePack.handle(mut req) } else if req.route_id < 420 { arc_import.Imports.handle(mut req) } else { arc_tle.Orbits.handle(mut req) }
         5 => query.Queries.answer(mut req)
+        7 => compaction_api.Requests.handle(mut req)
         8 => lifecycle.Requests.handle(mut req)
         10 => audit.Trail.handle(mut req)
         12 => tiering.Requests.handle(mut req)
@@ -114,9 +121,10 @@ layer tiering.HotFiles.OfStorage: tiering.HotFiles needs { storage.Storage, comp
     fn exists(path: str) -> bool fails { tiering.NotListed } { storage.Storage.exists(.Hot, path) catch { e => fail tiering.NotListed { why: e.text, soon: false } } }
 }
 
-/// Tells the audit log of each answered request.
-layer server.Observer.Audit: server.Observer needs { audit.Trail } {
+/// Tells the audit log of each answered request, and compaction to begin no more jobs once the server stops.
+layer server.Observer.OfUnits: server.Observer needs { audit.Trail, compaction.Cycles } {
     fn answered(req: server.Request, status: u16, at: std.time.Timestamp, took_ns: u64) { audit.Trail.answered(req, status, at, took_ns) }
+    fn stopping() { compaction.Cycles.halt(.Stop) }
 }
 
 /// The anchors that ingest knows and can read. A file that it cannot decode is not among them, because
@@ -205,6 +213,11 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         compaction.OpenJobs.AndElsewhere,
         compaction.Readers.Live(query_timeout(loaded.settings)),
         compaction.Readers.AfterLog,
+        compaction.Cycles.Live,
+        compaction.Attempts.Child(on.program),
+        // It keeps its lists in the directory of the jobs.
+        compaction.LeftAlone.Kept(core.compaction_temp_directory, job_sizes(on)),
+        compaction_api.Requests.Live(on.compaction.clone()),
         // 800: lifecycle
         lifecycle.Store.Hot,
         lifecycle.FileAges.DuckDb(db),
@@ -212,10 +225,13 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         lifecycle.RowRewrites.DuckDb(db, idle, core.storage_path),
         lifecycle.FileSwaps.OfCompaction,
         lifecycle.Writers.OfBuffer,
+        lifecycle.Aggregations.DuckDb(db),
+        lifecycle.RunSlots.Live,
+        lifecycle.RowSink.OfBuffer,
         lifecycle.Requests.Live(on.lifecycle.clone()),
         // 1000: audit
         audit.Trail.Database(on.audit),
-        server.Observer.Audit,
+        server.Observer.OfUnits,
         // 1200: tiering
         tiering.Databases.OfLifecycle,
         tiering.HotFiles.OfStorage,
@@ -330,11 +346,25 @@ fn query_settings(loaded: arc_config.Loaded, max_threads: u32) -> query.Settings
     }
 }
 
+/// What decides about the size of a compaction job, as text.
+fn job_sizes(on: Enabled) -> str { if on.compaction is .Some(c) { c.cycle.sizes() } else { "" } }
+
 /// Runs after the last request has ended and before any background task is cancelled: here a unit
-/// writes what it still holds in memory. The order is the ingest buffer, then the WAL. `budget_ms` is
-/// `server.shutdown_timeout` in milliseconds; use at most half of it, because the requests may have used the other half.
-fn finish_units(budget_ms: u64, logged: bool) needs { ingest.Buffer, std.Log } {
-    if ingest.Buffer.close(std.u64.saturating_mul(budget_ms, 500_000)) { return }
+/// writes what it still holds in memory. The order is the ingest buffer, then compaction. The WAL ends after
+/// this. `budget_ms` is `server.shutdown_timeout` in milliseconds; use at most half of it, because the
+/// requests may have used the other half.
+fn finish_units(budget_ms: u64, logged: bool) needs { ingest.Buffer, compaction.Cycles, std.Log, std.sys.Clock } {
+    let half = std.u64.saturating_mul(budget_ms, 500_000)
+    let deadline = std.sys.Clock.now().saturating_add(half)
+    // Also when no signal has come, such as after an error of the server.
+    compaction.Cycles.halt(.Stop)
+    finish_buffer(half, logged)
+    // A job that is killed loses nothing, so it gets what is left of the time.
+    compaction_api.stop_cycles(std.time.Duration { ns: std.u64.saturating_sub(deadline, std.sys.Clock.now()).to_i64() })
+}
+
+fn finish_buffer(limit_ns: u64, logged: bool) needs { ingest.Buffer, std.Log } {
+    if ingest.Buffer.close(limit_ns) { return }
     if logged {
         std.Log.error("Some flushes have failed since the start. Rows that are in the write-ahead log are replayed, by the maintenance or by the next start; rows that the log had not taken are lost, and each of those cases was logged or counted at the time", [.Uint("rows_kept_by_the_log", ingest.Buffer.stats().preserved_rows)])
         return
@@ -418,7 +448,7 @@ fn has_looked(looked: std.sync.Channel<()>, signals: std.sys.SignalWatcher, limi
 fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>, gate: std.sync.Shared<space.Gate>, tls_server: Option<tls.Server>)
     needs {
         tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, tiering.Requests, tiering.Cold, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
-        std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage,
+        std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
 {
@@ -445,7 +475,7 @@ fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatch
     begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>)
     needs {
         tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, tiering.Requests, tiering.Cold, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
-        std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage,
+        std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
 {
@@ -457,7 +487,13 @@ fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatch
         tasks.push_linear(fork { if may_begin(begin, refused) { ingest.run_background() } })
         // Queries of stored tables are refused until it has read which files are in cold storage, and has
         // seen that no compaction job is left. A DELETE leaves nothing to settle first, as there is none yet.
-        tasks.push_linear(fork { if may_begin(begin, refused) { compaction.run_background(on.storage_path, looked, { => load_cold() }) } })
+        tasks.push_linear(fork { if may_begin(begin, refused) { compaction.run_background(on.storage_path, looked, {
+            => let why = load_cold()
+            if why.is_empty() && on.compaction is .Some(c) { compaction.clear_job_dirs(c.cycle.temp_dir) }
+            why
+        }) } })
+        // With compaction off it ends at once.
+        tasks.push_linear(fork { if may_begin(begin, refused) { compaction_api.run_cycles(on.compaction.clone()) } })
         // Without a license it ends at once.
         tasks.push_linear(fork { if may_begin(begin, refused) { scope { follow_license(on.license, std.tasks.scope_token()) } } })
         // Without the audit log it ends at once.
