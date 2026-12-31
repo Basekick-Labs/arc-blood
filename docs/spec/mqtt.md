@@ -14,7 +14,7 @@ Reference: Go Arc `047188b2`. **[O]** = observed by running it with mosquitto 2.
 - **Keep-alive:** PINGREQ when nothing was sent for `keep_alive_seconds`; no packet from the broker for 60 s after one ends the connection.
 - **Reconnect:** after 1 s, then twice as long each time, up to `reconnect_max_seconds`, until it works or the subscription is stopped. Only a connection that lasted for 30 s brings the pause back to 1 s: two clients with one id push each other out for ever. Each try counts in `reconnects`.
 - **Messages can arrive before SUBACK**, right after CONNACK, when the broker kept them for the session. They are stored like all others.
-- A subscription is connected when the broker has accepted CONNECT and has answered every SUBSCRIBE or, before that, while a message is in hand. A topic that the broker refuses (0x80) is an error in the log and the others go on. One that gets a lower QoS than asked for is a warning: with QoS 0 nothing is acknowledged.
+- A subscription is connected when the broker has accepted CONNECT and has answered every SUBSCRIBE or, before that, while a message is in hand or waits for room (section 4), because until then the answers are not read. A start that has seen this counts as done, also when every topic is refused afterwards. A topic that the broker refuses (0x80) is an error in the log and the others go on. One that gets a lower QoS than asked for is a warning: with QoS 0 nothing is acknowledged.
 
 ## 2. Acknowledgement
 
@@ -65,7 +65,7 @@ Table `mqtt_subscriptions` in `arc.db`, with Go's columns, so each of the two se
 
 - A name and password inside the broker URL are taken out when a subscription is created or changed, and stored in `username` and, encrypted, `password_encrypted`. 400 when the request has other values there. A stored URL with a password is used as it is and masked in every answer and log line.
 - **Routes**, ids 1100-1199, all `Admin`: `GET /api/v1/mqtt/stats`, `GET /api/v1/mqtt/health`, and under `/api/v1/mqtt/subscriptions` create, list, get, change, delete, `start`, `stop`, `pause`, `restart`, `stats`. With `mqtt.enabled=false` they answer as Go does: 503 `MQTT subsystem disabled`, and `disabled` from `health`.
-- `start` waits until the broker has answered for every topic, for up to `connect_timeout_seconds`: 502 when it fails. That one limit covers all steps: the lookup of the name, each address, TLS, CONNECT and SUBSCRIBE.
+- `start` waits until the subscription is connected (section 1), for up to `connect_timeout_seconds`: 502 when it fails. That one limit covers all steps: the lookup of the name, each address, TLS, CONNECT and SUBSCRIBE. In a restart it begins when the old connection has ended: after the write in hand and up to 5 s for the answer to UNSUBSCRIBE.
 - **Every start has a number.** What an earlier start still reports changes nothing any more, and a subscription that stops can only end. So a stop is never undone by late news, and no subscription stays "starting" for ever.
 - `stats` of a subscription has the added field `connected`. The metric `arc_mqtt_connected` is 1 while at least one is connected.
 - **At the start of Arc** every subscription with `auto_start` is started in the background. One whose broker is not reachable has the status `error` with the reason, and is tried again like a lost connection.

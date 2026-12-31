@@ -17,7 +17,8 @@ priv enum Stage {
     /// Needs the addresses of its broker.
     Unnamed
     Naming
-    Dialing { by: u64 }
+    /// With the limit in whole seconds, for the text.
+    Dialing { by: u64, s: u64 }
     Talking
 }
 
@@ -42,6 +43,8 @@ priv struct Held {
 priv linear struct Peer {
     uid: u64
     plan: Plan
+    /// The start whose end the end of this one is. Another one than the plan's after a stop during a restart.
+    ends: u64
     /// When the first connection must be there.
     first_by: u64
     next: Option<Plan>
@@ -205,7 +208,7 @@ priv fn run(hub: Hub, mut poll: std.sys.Poller, jobs: std.sync.Channel<Job>, res
                         if peers[i].plan.id == id {
                             if peers[i].halt == .No { peers[i].halt = .Leave }
                             // The board waits for the end of the last start.
-                            if std.mem.take(mut peers[i].next) is .Some(n) { peers[i].plan.run = n.run }
+                            if std.mem.take(mut peers[i].next) is .Some(n) { peers[i].ends = n.run }
                         }
                     }
                 }
@@ -248,7 +251,7 @@ priv fn new_peer(uid: u64, move plan: Plan, now: u64) -> Peer {
     let first_by = if plan.insist { std.u64.MAX } else { std.u64.saturating_add(now, std.u64.saturating_mul(plan.first_s, SECOND)) }
     Peer {
         first_by
-        uid, plan: move plan, next: .None, halt: .No, stage: .Unnamed, at: [], which: 0, client: .None, line: .None, dead: Vec.new_linear(), session: .None, memory: Memory.new(), old: false,
+        uid, ends: plan.run, plan: move plan, next: .None, halt: .No, stage: .Unnamed, at: [], which: 0, client: .None, line: .None, dead: Vec.new_linear(), session: .None, memory: Memory.new(), old: false,
         held: .None, asks: 0, granted: 0, pause_s: 1, hold_ns: FIRST_HOLD_NS, was_up: false, up: false, up_ns: 0, owed: false, leaving: false, told: false,
         fd: -1, stale: false, watched: std.sys.Interest.empty(), readable: false, writable: false, more: false, noted: Map.new(), sweep_ns: 0,
     }
@@ -272,7 +275,7 @@ priv fn Peer.wakes_at(p: Peer, now: u64) -> u64 {
     let at = match p.stage {
         // One that stops only waits for the write.
         .Resting { until } => if p.halt == .No { until } else { std.u64.MAX }
-        .Dialing { by } => by
+        .Dialing { by, .. } => by
         .Talking => match p.session { .Some(s) => s.wakes_at(), .None => std.u64.MAX }
         .Unnamed | .Naming => std.u64.MAX
     }
@@ -335,14 +338,14 @@ priv fn Peer.step(mut p: Peer, mut poll: std.sys.Poller, mut books: Books, jobs:
             let _ = jobs.try_send(.Find { peer: p.uid, address: p.plan.address.clone(), roots: p.plan.roots.clone(), slot })
         }
     }
-    if p.stage is .Dialing { by } { p.go_on(by, mut books, hub, now) }
+    if p.stage is .Dialing { by, s } { p.go_on(by, s, mut books, hub, now) }
     if p.stage == .Talking { p.talk(mut books, jobs, hub, limits, now) }
     if p.is_first() && p.stage is .Unnamed | .Naming | .Dialing { .. } | .Talking && now >= p.first_by { p.lose("connection timeout after ${p.plan.first_s} seconds", mut books, hub, now) }
     p.retry(jobs, now)
     p.readable = false
     p.writable = false
+    if !(p.stage is .Resting { .. } && p.is_first()) && !p.watch(mut poll) { p.lose("the system cannot watch the connection", mut books, hub, now) }
     if p.stage is .Resting { .. } && p.is_first() { return p.finish(mut poll, mut books, hub) }
-    if !p.watch(mut poll) { p.lose("the system cannot watch the connection", mut books, hub, now) }
     true
 }
 
@@ -410,7 +413,7 @@ priv fn Peer.finish(mut p: Peer, mut poll: std.sys.Poller, mut books: Books, hub
     if !p.watched.is_empty() { std.sys.Poll.deregister(mut poll, p.fd) ?? () }
     p.watched = std.sys.Interest.empty()
     let stopped = p.halt != .No
-    hub.change(p.plan.id, p.plan.run, |mut s: Status| {
+    hub.change(p.plan.id, p.ends, |mut s: Status| {
         s.phase = .Ended
         s.connected_since_ms = 0
         s.waiting = ""
@@ -431,7 +434,7 @@ priv fn Peer.dial(mut p: Peer, mut books: Books, hub: Hub, now: u64) needs { std
                 let most = std.u64.saturating_mul(p.plan.options.answer_s, SECOND)
                 // Every address gets its part of the time for a first connection.
                 if p.is_first() { most = std.num.min(most, std.u64.saturating_sub(p.first_by, now) / (p.at.len() - p.which)) }
-                p.stage = .Dialing { by: std.u64.saturating_add(now, most) }
+                p.stage = .Dialing { by: std.u64.saturating_add(now, most), s: most / SECOND + (if most % SECOND == 0 { 0 } else { 1 }) }
                 return
             }
             .Err(e) => { why = e.kind.message() }
@@ -441,7 +444,7 @@ priv fn Peer.dial(mut p: Peer, mut books: Books, hub: Hub, now: u64) needs { std
     p.lose(why, mut books, hub, now)
 }
 
-priv fn Peer.go_on(mut p: Peer, by: u64, mut books: Books, hub: Hub, now: u64) needs { std.Log, tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } {
+priv fn Peer.go_on(mut p: Peer, by: u64, limit_s: u64, mut books: Books, hub: Hub, now: u64) needs { std.Log, tls.Tls, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let why = ""
     if p.readable || p.writable {
         let .Some(l) = std.mem.take(mut p.line) else { return }
@@ -453,7 +456,7 @@ priv fn Peer.go_on(mut p: Peer, by: u64, mut books: Books, hub: Hub, now: u64) n
             .Coming => {}
         }
     }
-    if why.is_empty() && now >= by { why = "connection timeout after ${if p.is_first() { p.plan.first_s } else { p.plan.options.answer_s }} seconds" }
+    if why.is_empty() && now >= by { why = "connection timeout after $limit_s seconds" }
     if why.is_empty() { return }
     if p.which + 1 < p.at.len() {
         p.which += 1
@@ -559,8 +562,8 @@ priv fn Peer.talk(mut p: Peer, mut books: Books, jobs: std.sync.Channel<Job>, hu
 priv fn Peer.pump(mut p: Peer, mut books: Books, jobs: std.sync.Channel<Job>, hub: Hub, limits: Limits, now: u64) -> std.Result<(), Fault> needs { std.Log, std.sys.Clock } {
     let .Some(s) = std.mem.take(mut p.session) else { return .Ok(()) }
     let r = try p.pump_session(mut s, mut books, jobs, hub, limits, now)
-    // A message can come before the answers to SUBSCRIBE, and while it waits they are not read.
-    let up = r.is_ok() && (s.is_ready() || (s.is_accepted() && p.held is .Some(_)))
+    // A message can come before the answers to SUBSCRIBE, and while it or its room waits they are not read.
+    let up = r.is_ok() && (s.is_ready() || (s.is_accepted() && (p.held is .Some(_) || p.asks > 0)))
     p.session = .Some(move s)
     if up && !p.up {
         p.up = true
