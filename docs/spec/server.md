@@ -20,6 +20,8 @@ A spike of the design below did all five [O]:
 ## 2. Design
 
 - **Loop**: the main thread owns the listener, the poller and every socket. It reads heads and bodies, writes responses, and answers inline routes (`/health`, `/ready*`). It never blocks on anything but the poller.
+- **Fairness**: in one round a connection gets one turn of at most 1 MiB written (256 KiB per send) and 16 requests, then it waits behind the others. While 4 KiB or more of pipelined requests wait, the loop does not read further from that client; otherwise a client that pipelines without pause fills the memory.
+- **Accept errors**: accepting pauses for 100 ms when descriptors or memory run out, or after 16 errors in one round. One client that went away before `accept` does not pause it.
 - **Workers**: tasks of `std.tasks.PoolTasks`, all started before the loop. Never fork one per request: a task forked while others block may not start for seconds (query.md, section 11).
   `std.sys.Thread` is not usable, because its entry cannot use a stateful layer.
 - **Worker count**: `min(2 x database.max_connections + 16, 160)`. It is derived, not a config key. Requests waiting for a DuckDB connection hold a worker, so it must exceed `max_connections`. Go has no such limit; extra requests queue.
@@ -74,7 +76,7 @@ Security headers are on every response except the CORS preflight and answers giv
 | head over 4096 bytes | 431 `{"error":"Request Header Fields Too Large"}`, bare, close. 3000 bytes and 40 headers are fine |
 | body over `server.max_payload_size` | 413 `{"error":"Request Entity Too Large"}`, bare, close. Go sends `100 Continue` first; we refuse at once |
 | request not complete within `server.read_timeout` | 408 `{"error":"Request Timeout"}`, bare, close. One deadline for head and body; arriving bytes do not extend it. A new connection that sends nothing gets it too |
-| no complete request within `server.idle_timeout` after a response | closed without a word |
+| no complete request within `server.idle_timeout` after a response | closed without a word. `0` means `read_timeout` |
 | bad chunk size | 400 `{"error":"empty hex number"}`, bare, close |
 | malformed request line | 400 `{"error":"error when reading request headers: cannot find http request method in \"GARBAGE\\r\\n\\r\\n\": buffer size=11, contents: ..."}`, bare, close |
 | HTTP/1.1 without `Host` | 400 `{"error":"error when reading request headers: missing required host header in request: buffer size=24, contents: ..."}`, bare, close |
@@ -83,7 +85,7 @@ Security headers are on every response except the CORS preflight and answers giv
 | HTTP/1.0 | answered as HTTP/1.1 with `Connection: close` |
 
 For the two texts that quote the input we keep the status and the text up to the first colon, and leave out the quoted bytes.
-The port answers 400 and closes when a request has both `Transfer-Encoding` and `Content-Length`, or several `Content-Length` values that differ. RFC 9112, section 6.3, allows this and it leaves no doubt about where a request ends.
+The port answers 400 and closes when a request has both `Transfer-Encoding` and `Content-Length`, or more than one `Content-Length`, even when they are equal. RFC 9112, section 6.3, allows this and it leaves no doubt about where a request ends.
 
 `server.write_timeout` bounds writing; `cmd/arc/main.go:2976` raises it to `query.timeout` when that is higher, with a warning. In the port the deadline restarts whenever the client takes bytes.
 Body ceiling: Blood refuses a `Content-Length` above 4 GiB - 1, so a larger `max_payload_size` is capped there with a warning.
@@ -114,6 +116,8 @@ Off when the key is 0, not below `max_payload_size`, or auth is off. Otherwise a
 - Signals: INT, TERM, QUIT. Budget: `server.shutdown_timeout`, 30 s when not positive. Hooks run first, then components; each group by ascending priority; the first error makes the exit code 1.
 - Ready flag off (5), Flight SQL (9), HTTP server (10), then buffers (30), WAL (35 purge only after a clean flush, 40 close), schedulers (45), cluster and tiering (50), auth (70), storage (80), database (90).
 - HTTP: `force = budget/5`, clamped to 100 ms..2 s; `grace = budget - 2 x force`. Stop accepting; close idle connections; connections that never sent a request close when 5 s old or when grace ends. At the end of grace cancel running requests, wait `force`, close the connections, wait `force`, else fail with `server shutdown failed: requests still running after their queries were cancelled and their connections closed`.
+- A request that arrives whole after the cancel gets 503 `{"error":"Server shutting down"}`. `/ready*` answers 503 from the signal on.
+- A client that closes only its sending side counts as gone: its request is cancelled, as in Go, and the answer is still written.
 - In the port, the app then cancels and joins background tasks, and closes the metadata database last.
 
 ## 11. Slices
