@@ -605,7 +605,7 @@ def snapshot(root, cli, clock=None):
 # -------------------------------------------------------------------- cases
 
 STEP_KEYS = {"req", "auth", "headers", "body", "json", "msgpack", "hex", "gzip", "as", "status", "capture",
-             "normalise", "sql", "db", "lp", "flush", "restart", "note", "wait", "upload", "age"}
+             "normalise", "sql", "db", "lp", "flush", "restart", "note", "wait", "upload", "age", "prom"}
 CASE_KEYS = {"id", "status", "about", "env", "disk", "step", "cross", "back", "live", "db", "kill"}
 
 
@@ -670,6 +670,11 @@ def build_request(step):
         req = req or "POST /api/v1/write/msgpack"
         headers["Content-Type"] = "application/msgpack"
         body = mp_encode(json.loads(step["msgpack"]))
+    elif "prom" in step:
+        req = req or "POST /api/v1/write/prometheus"
+        headers.update({"Content-Encoding": "snappy", "Content-Type": "application/x-protobuf",
+                        "X-Prometheus-Remote-Write-Version": "0.1.0", "User-Agent": "Prometheus/3.0.0"})
+        body = snappy_stored(remote_write(json.loads(step["prom"])))
     elif "json" in step:
         headers["Content-Type"], body = "application/json", step["json"].encode()
     elif "hex" in step:
@@ -701,6 +706,39 @@ def gzip_stored(b):
         raise ValueError("gzip = true takes at most 65535 bytes")
     return (bytes.fromhex("1f8b08000000000000ff01") + struct.pack("<HH", len(b), len(b) ^ 0xFFFF) + b
             + struct.pack("<II", zlib.crc32(b), len(b)))
+
+
+def varint(n):
+    n &= (1 << 64) - 1                              # a negative int64 takes ten bytes
+    out = bytearray()
+    while n > 0x7F:
+        out.append(n & 0x7F | 0x80)
+        n >>= 7
+    return bytes(out) + bytes([n])
+
+
+def remote_write(series):
+    """A Remote Write 1.0 request. Each series: labels as [name, value] pairs,
+    samples as [value, milliseconds]; a value may be the text of a float or "stale"."""
+    part = lambda number, b: varint(number << 3 | 2) + varint(len(b)) + b
+    text = lambda v: bytes.fromhex(v["$bin"]) if isinstance(v, dict) else v.encode()
+    bits = lambda v: bytes.fromhex("020000000000f07f") if v == "stale" else struct.pack("<d", float(v))
+    out = b""
+    for s in series:
+        body = b"".join(part(1, part(1, text(n)) + part(2, text(v))) for n, v in s.get("labels", []))
+        body += b"".join(part(2, b"\x09" + bits(v) + b"\x10" + varint(t)) for v, t in s.get("samples", []))
+        body += part(3, b"") * s.get("exemplars", 0) + part(4, b"") * s.get("histograms", 0)
+        out += part(1, body)
+    return out
+
+
+def snappy_stored(b):
+    """A Snappy block of literals only: encoders differ in what they compress."""
+    out = varint(len(b))
+    for i in range(0, len(b), 60):
+        chunk = b[i:i + 60]
+        out += bytes([len(chunk) - 1 << 2]) + chunk
+    return out
 
 
 def text_or_b64(prefix, b):

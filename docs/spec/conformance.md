@@ -87,6 +87,7 @@ Things an implementer would probably get wrong:
 | `query-formats.toml` | 5 | MessagePack and Arrow answers: types, nulls, batches, dictionaries, compression, refusals |
 | `continuous-queries.toml` | 5 | definitions and their refusals, unsafe SQL, a run over a given window, history, who may use them, switched off |
 | `retention.toml` | 4 | policies, refusals, dry run and execution, history, retention switched off |
+| `prometheus.toml` | 5 | remote write: values and labels, dropped series, refused headers and bodies, access, counters, types stored by line protocol |
 | `imports.toml` | 5 | CSV, Parquet, line protocol and TLE files, streamed TLE, refusals, import statistics |
 | `wal.toml` | 5 | recovery after a kill, no row twice, a log handed to the other engine, clean stop, log off |
 | `metrics.toml` | 4 | Prometheus text, the JSON routes, who may read metrics and logs, `auth.metrics_public` |
@@ -94,7 +95,7 @@ Things an implementer would probably get wrong:
 
 The history of a failed continuous query holds DuckDB's own message, and is compared exactly: both engines use DuckDB 1.5.6. Changing that version means recording again.
 
-Not covered yet: swapping with an Arc older than the reference, that a change moves `updated_at`, a continuous query on the Iceberg database, Prometheus remote write, the entries of `/api/v1/logs`, points of the metrics time series, a damaged or full WAL, compaction beyond what the `swap` cases do, scheduled runs of retention and continuous queries, deletes by row, S3 and Azure, clusters, TLS, load and concurrency.
+Not covered yet: swapping with an Arc older than the reference, that a change moves `updated_at`, a continuous query on the Iceberg database, the size limits of Prometheus remote write, the entries of `/api/v1/logs`, points of the metrics time series, a damaged or full WAL, compaction beyond what the `swap` cases do, scheduled runs of retention and continuous queries, deletes by row, S3 and Azure, clusters, TLS, load and concurrency.
 
 ## Slices
 
@@ -103,7 +104,7 @@ Not covered yet: swapping with an Arc older than the reference, that a change mo
 3. Decode MessagePack query answers; compare Arrow IPC answers by schema and rows. **Done**, except values in zstd answers.
 4. WAL recovery cases. **Done.** Retention cases. **Done.** Compaction cases with their unit; the `swap` cases already run hourly, repeated and daily compactions.
 5. S3 against a local SeaweedFS.
-6. Imports and metrics. **Done.** Prometheus remote write.
+6. Imports, metrics, Prometheus remote write. **Done.**
 7. Generated line protocol and SQL, compared with `--live`.
 
 Each unit owner adds cases to their own file and records them; the harness changes only here.

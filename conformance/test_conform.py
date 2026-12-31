@@ -282,6 +282,19 @@ class Msgpack(unittest.TestCase):
         self.assertNotEqual(wide["wire"], want["wire"])
 
 
+class RemoteWrite(unittest.TestCase):
+    def test_request(self):
+        self.assertEqual(c.varint(300), b"\xac\x02")
+        self.assertEqual(c.varint(-1), b"\xff" * 9 + b"\x01")
+        got = c.remote_write([{"labels": [["a", {"$bin": "ff"}]], "samples": [[1, 5], ["stale", 0]], "exemplars": 1}])
+        self.assertEqual(got.hex(), "0a24" "0a06" "0a0161" "1201ff" "120b" "09000000000000f03f" "1005" "120b" "09020000000000f07f" "1000" "1a00")
+
+    def test_snappy(self):
+        self.assertEqual(c.snappy_stored(b""), b"\0")
+        b = bytes(range(130))
+        self.assertEqual(c.snappy_stored(b), b"\x82\x01" + b"\xec" + b[:60] + b"\xec" + b[60:120] + b"\x24" + b[120:])
+
+
 class Swap(unittest.TestCase):
     CASE = {"id": "x", "name": "swap/x", "step": [], "cross": [], "back": [], "live": "todo"}
 
