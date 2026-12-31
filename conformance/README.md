@@ -59,6 +59,15 @@ step = [
 cross = [ { sql = "SELECT * FROM d.m" } ]   # run by one engine on the data directory the other left
 ```
 
+A **swap case** (`cases/swap.toml`) changes the binary on the same data. It also has `back`, run by the first engine again, and two verdicts:
+
+| Key | Verdict on | Runs |
+|---|---|---|
+| `status` | `cross` and `back` by the engine under test, on the directory Go Arc left when `step` was recorded. `step` itself is not run | always, in CI too |
+| `live`, listed as `<case>+live` | all three phases in one directory, in both orders: engine, Go, engine and Go, engine, Go | only with `--go` |
+
+Without `status` there is only the live half, for cases that need something a recording cannot hold, such as the value of a token Go Arc made. Later phases start with another bootstrap token, so the admin token must be found in `arc.db`, and the new one must be refused. An exception for `<case>` counts for both halves, and for its step number in each phase. A phase also fails when it touches what was there before without a request asking for it: a data file renamed or rewritten, a table missing, a row in a table that `db` does not name, or a creation or run time in one that it does. `record` refuses a directory that names the machine, its user or a local path.
+
 | Step key | Meaning |
 |---|---|
 | `req` | `"METHOD /path"`, sent as written |
@@ -72,6 +81,7 @@ cross = [ { sql = "SELECT * FROM d.m" } ]   # run by one engine on the data dire
 | `capture` | `{ tok = "token" }`: keep a member of the JSON answer as `${tok}` |
 | `normalise` | `{ "tokens.*.last_used_at" = "now_any" }`: extra masks for this step. A list of exact values instead of a kind accepts any of them, for the few answers that depend on Go map order |
 | `restart` | `"term"` or `"kill"`, then start again in the same directory |
+| `age` | `true`: stop, move the time in every data file's name back by two days, start. Compaction leaves young files alone. The mask shows it: `<flush-2d>` |
 | `wait` | seconds to wait before the request, for things a server does shortly after start |
 | `status` | what the author expects. `record` refuses an answer with another status, so a case cannot silently test something else |
 
@@ -79,4 +89,4 @@ Give rows fixed timestamps, and flush before you query: Arc does not query its w
 
 ## Using the answers without a server
 
-`golden/<unit>/<case>.json` holds each request (`body`, or `body_b64` when it is not UTF-8) and its answer, so a unit test can feed the request to `handle()` and compare. `<kind>` marks a masked value. `golden/<unit>/<case>.data/` is a data directory Go Arc wrote: real Parquet files and, for `auth/persist`, a real `arc.db`.
+`golden/<unit>/<case>.json` holds each request (`body`, or `body_b64` when it is not UTF-8) and its answer, so a unit test can feed the request to `handle()` and compare. `<kind>` marks a masked value. `golden/<unit>/<case>.data/` is a data directory Go Arc wrote: real Parquet files and, for `auth/persist` and `swap`, a real `arc.db`.

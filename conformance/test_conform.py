@@ -4,12 +4,17 @@
 Needs no server and no DuckDB: it damages the recorded answers and checks that
 each damage is reported. Run: python3 test_conform.py
 """
-import copy, datetime, email.utils, gzip, json, re, socket, struct, threading, time, unittest
+import copy, datetime, email.utils, gzip, json, re, socket, sqlite3, struct, tempfile, threading, time, unittest
 from pathlib import Path
 
 import conform as c
 import formats as f
 import prom
+
+def recorded_steps(doc):
+    """Its steps; those of all phases for a swap case."""
+    return doc["steps"] if "steps" in doc else [s for phase in doc["phases"].values() for s in phase["steps"]]
+
 
 GOLDEN = sorted((Path(__file__).parent / "golden").glob("*/*.json"))
 
@@ -98,15 +103,15 @@ class Damage(unittest.TestCase):
         tried = 0
         for path in GOLDEN:
             doc = json.loads(path.read_text())
-            self.assertEqual(c.compare_steps(doc["steps"], doc["steps"]), [])
-            for i, s in enumerate(doc["steps"]):
+            self.assertEqual(c.compare_steps(recorded_steps(doc), recorded_steps(doc)), [])
+            for i, s in enumerate(recorded_steps(doc)):
                 if "response" not in s:
                     continue
-                steps = copy.deepcopy(doc["steps"])
+                steps = copy.deepcopy(recorded_steps(doc))
                 if damage(steps[i]["response"]) is False:
                     continue
                 tried += 1
-                self.assertTrue(c.compare_steps(doc["steps"], steps), f"{path.name} step {i + 1}")
+                self.assertTrue(c.compare_steps(recorded_steps(doc), steps), f"{path.name} step {i + 1}")
         self.assertGreater(tried, 50)
 
     def test_status(self):
@@ -148,7 +153,7 @@ class Damage(unittest.TestCase):
         def lose(steps):
             return steps[:-1]
         for path in GOLDEN:
-            steps = json.loads(path.read_text())["steps"]
+            steps = recorded_steps(json.loads(path.read_text()))
             self.assertTrue(c.compare_steps(steps, lose(steps)))
 
     def test_disk(self):
@@ -275,6 +280,76 @@ class Msgpack(unittest.TestCase):
         wide = decode(now() + "Z", one=b"\xcc\x01")     # the same number in more bytes
         self.assertEqual(wide["msgpack"], want["msgpack"])
         self.assertNotEqual(wide["wire"], want["wire"])
+
+
+class Swap(unittest.TestCase):
+    CASE = {"id": "x", "name": "swap/x", "step": [], "cross": [], "back": [], "live": "todo"}
+
+    def test_halves(self):
+        got = lambda **k: [(h["name"], h["half"], h["status"]) for h in c.halves([{**self.CASE, **k}])]
+        self.assertEqual(got(status="pass"), [("swap/x", "recorded", "pass"), ("swap/x+live", "live", "todo")])
+        self.assertEqual(got(), [("swap/x+live", "live", "todo")])
+
+    def test_age_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = time.time()
+            name = lambda t, rest: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("a_%Y%m%d_%H%M%S_") + rest
+            for d in ("db/m", "_schema/db"):
+                (Path(tmp) / d).mkdir(parents=True)
+                for t, rest in ((now, "123456789.parquet"), (now, "1234567890123456789_b1_daily.parquet"), (now - 5 * 86400, "1.parquet"), (now - 5 * 86400, "123456789.parquet")):
+                    (Path(tmp) / d / name(t, rest)).touch()
+            schema = sorted(p.name for p in (Path(tmp) / "_schema").rglob("*.parquet"))
+            c.age_files(tmp)
+            self.assertEqual({p.name for p in (Path(tmp) / "db").rglob("*.parquet")}, {
+                name(now - c.AGED, "123456789.parquet"), name(now - c.AGED, "1234567890123456789_b1_daily.parquet"),
+                name(now - 5 * 86400, "1.parquet"), name(now - 7 * 86400, "123456789.parquet")})
+            self.assertEqual(sorted(p.name for p in (Path(tmp) / "_schema").rglob("*.parquet")), schema)
+            clock = c.Clock([now])
+            self.assertEqual(c.mask_stamp(name(now - c.AGED, "1234567890123456789_b1_daily.parquet"), clock), "a_<compacted-2d>_b1_daily.parquet")
+            two = c.Clock([now, now - c.AGED], stored={"x"})      # a recording exactly two days old
+            self.assertEqual(c.mask_stamp(name(now - c.AGED, "123456789.parquet"), two), "a_<flush-2d>.parquet")
+            self.assertEqual(c.mask_stamp(name(now, "123456789.parquet"), clock), "a_<flush>.parquet")
+            self.assertNotIn("<", c.mask_stamp(name(now - 5 * 86400, "123456789.parquet"), clock))
+
+    def test_stored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "data/arc/db/m"
+            d.mkdir(parents=True)
+            for n in "abc":
+                (d / f"{n}.parquet").write_text(n)
+            db = sqlite3.connect(Path(tmp) / "data/arc.db")
+            db.executescript("""CREATE TABLE named (id INTEGER PRIMARY KEY, name TEXT, created_at TEXT);
+                INSERT INTO named VALUES (1, 'a', 'then'), (2, 'b', 'then');
+                CREATE TABLE other (id INTEGER PRIMARY KEY, x TEXT, last_used_at TEXT); INSERT INTO other VALUES (1, 'x', 'then');""")
+            was = c.Stored(tmp, ["named"])
+            self.assertEqual((was.kept(), was.problems()), ({"db/m": 3}, []))
+            db.executescript("UPDATE named SET name = 'c'; DELETE FROM named WHERE id = 2; INSERT INTO named VALUES (3, 'n', 'now'); UPDATE other SET last_used_at = 'now'; CREATE TABLE new (x)")
+            self.assertEqual(was.problems(), [])
+            (d / "a.parquet").write_text("changed")
+            (d / "b.parquet").rename(d / "b2.parquet")
+            self.assertEqual(was.kept(), {"db/m": 1})
+            for sql in ("UPDATE named SET created_at = 'now'", "INSERT INTO other VALUES (2, '', '')", "DROP TABLE other"):
+                before = c.Stored(tmp, ["named"])
+                db.executescript(sql)
+                self.assertEqual(len(before.problems()), 1, sql)
+            db.close()
+
+    def test_days_ago_in_an_old_recording(self):
+        now, day = time.time(), 86400
+        at = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        recorded = now - 60.4 * day
+        self.assertTrue(c.KINDS["days_ago"](at(recorded - 30 * day), "", 0, c.Clock([now, recorded])))
+        self.assertFalse(c.KINDS["days_ago"](at(recorded - 30 * day), "", 0, c.Clock([now])))
+
+    def test_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "arc.db"
+            f.write_bytes(b"nothing here")
+            c.private(tmp, "/some/rig", None)
+            for word in ("/some/rig", str(Path.home()), c.ADMIN):
+                f.write_bytes(b"x" + word.encode())
+                with self.assertRaises(c.Mismatch):
+                    c.private(tmp, "/some/rig", None)
 
 
 class Metrics(unittest.TestCase):
