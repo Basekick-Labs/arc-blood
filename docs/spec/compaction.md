@@ -370,6 +370,16 @@ Not ported: the port is a single server. So there is no compactor lease, no role
 - `changes` is the number of the view. Another number later means that files went or came back. New files of ingest do not change it.
 - The caller holds the table in `Readers` or `FileLocks` while it reads the files. Under a hold of `FileLocks` no job changes them.
 
+**`Elsewhere`** is what the unit for cold storage says about hot files. Compaction declares it, and that unit provides it together with `OpenJobs.AndElsewhere` on top of `OpenJobs.Live`; without tiering neither is there. Whoever changes files then learns of it from `OpenJobs`:
+
+- `hidden(prefix)` also has the files that count in the other store, or of which that is not decided. No job takes them. Queries do not learn of them by `view`.
+- `blocked(prefix)` tells why nobody may change the files of a table now. A cycle leaves the table out with one discovery error.
+- `before_delete(files)` comes right before the old files of a job or a replacement are deleted, under the hold, also when recovery does that. When it fails, the old files and the manifest stay, and the next try asks again.
+
+A job by hand is refused when `_arc_tiering/files/{database}/{measurement}.json` is there, whatever it says.
+
+`wait_for_queries(prefix, stop)` is `wait_for_readers` without the write-ahead log, for files that no flush has written.
+
 **`FileLocks`** keeps compaction, recovery, DELETE and retention apart. The app provides `FileLocks.Live(child_lock(root))` once, with the directory of the local storage.
 
 - `hold(prefix, limit)` holds the files under a partition, `db/measurement/`, `db/` or, with an empty prefix, everything. Two holds conflict when one prefix contains the other. Queries and ingest never take one.
