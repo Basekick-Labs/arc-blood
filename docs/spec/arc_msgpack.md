@@ -294,10 +294,12 @@ Open: the admission budget, `known_columns` (with the `_schema/` slice of ingest
   - `Applied { rows }`.
   - `SkipEntry { why }`: the WAL goes on with the next entry. For a payload in neither form, a columnar entry the write refuses, and columns of different lengths when stored ranges must be left out.
   - `StopFile { why }`: the WAL reads nothing more from the file. For a row entry that is invalid or refused, and a stored range beyond the entry's rows, in either form.
+  - `Later { why }` (comes with the next change of the wal unit): the file is kept, and this is no failed attempt. For every refusal of the buffer that can pass: a sealed database, closing, churn, no space.
+- Several writes for one entry each need a `row_token`, also when `stored` is empty; `entry.token` is only for one write that takes all rows or none. Rows of several measurements are written in runs of neighbours with the same measurement.
 - An entry of either form is checked whole before any of it is buffered: `SkipEntry` and `StopFile` mean that nothing was.
 - The entry comes from a disk. A stored range can reach past the last row (`StopFile`; never slice with it unchecked), and the database can be invalid, with U+FFFD for bytes that were not UTF-8: check it like a client's.
 - `row_token` can fail. If some rows cannot be buffered after others were, their range goes to `Wal.flush_failed`, and they still count in `Applied`. An entry whose token is `Content` has no ranges: all of it is buffered, or nothing.
-- `Applied.rows` counts the rows that were not stored already.
+- `Applied.rows` is exactly the number of rows that were not in `stored`; any other number is a failed attempt.
 - Stored ranges are half-open, sorted, neither overlapping nor adjacent, and count rows in payload order. Without any, call `write_replayed(database, measurement, batch, entry.token)`. With some, call it once per missing range, with `row_token(entry.token, from, to)` from `pkg/wal`.
 - `tag_keys` of a columnar entry mark its tag columns again.
 - A columnar payload over 100 MiB is split by row range into chunks of about 32 MiB before `wal.append`, every other key unchanged (internal/wal/wal.go:97). One that cannot be split is passed on whole, and the WAL refuses it by size.
