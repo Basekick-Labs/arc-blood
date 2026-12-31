@@ -233,6 +233,17 @@ Text [O]: `arrow query failed: <DuckDB text>` with everything from `\n\nLINE 1:`
 
 Disconnect (query.go:1243, query_disconnect.go:18) [R]: every 250 ms, a non-blocking socket peek; EOF cancels the query, pending bytes stop the watch (pipelining).
 
+### 8.1 `pkg/query`: what is there and what differs
+
+`query.routes` and `query.handle(engine, mut req)` answer `POST /api/v1/query` for SQL without tables. The answer is buffered until the server can stream.
+Not yet: tables, SHOW (501), profile, freshness, compression, metrics, slow-query log, governance's row cap, and the hooks of section 10.
+
+Deliberate differences:
+
+- `'-infinity'::TIMESTAMP_S` is written as DuckDB's infinity, not as the year that Go's overflow gives.
+- UNION, BIGNUM and GEOMETRY values are refused; the pool does not decode them (section 7.1).
+- `database.extensions` is not supported: the linked DuckDB has no `spatial`.
+
 ## 9. Config (config.go:2853-3181) [R]
 
 | Key | Default |

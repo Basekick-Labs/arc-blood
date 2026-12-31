@@ -1,0 +1,113 @@
+namespace query
+
+/// What the query routes need to run. Every task may use it.
+@derive(Copy)
+pub struct Engine {
+    pub db: duckdb.Db
+    /// `query.timeout`; zero or less means no limit.
+    pub timeout: std.time.Duration
+    /// `query.max_sql_length`, in bytes.
+    pub max_sql_length: u64
+}
+
+const QUERY: u32 = 500
+
+pub fn routes(mut b: server.Routes) fails { server.RouteError } {
+    b.add(.Post, "/api/v1/query", QUERY, .ReadAnywhere)?
+}
+
+/// When a request came in, for the fields that every answer has.
+@derive(Copy)
+struct Started { wall_ns: i64, ns: u64 }
+
+pub fn handle(engine: Engine, mut req: server.Request) -> server.Response needs { duckdb.Native, std.sys.Poll, std.sys.Clock } {
+    let started = Started { wall_ns: std.sys.Clock.wall().ns, ns: duckdb.Native.now_ns() }
+    match req.route_id {
+        QUERY => run_query(engine, mut req, started),
+        _ => server.Response.error(404, "Not Found"),
+    }
+}
+
+/// `POST /api/v1/query`. The checks are in Go Arc's order.
+fn run_query(engine: Engine, mut req: server.Request, started: Started) -> server.Response needs { duckdb.Native, std.sys.Poll } {
+    if refused_freshness(req.headers("x-arc-freshness")) is .Some(refusal) {
+        let r = failed(refusal.status, refusal.message, started)
+        r.add_header("X-Arc-Freshness", "false")
+        r.add_header("X-Arc-Freshness-Reason", refusal.reason)
+        return r
+    }
+    if refused_decimals(req.headers("x-arc-decimals")) is .Some(why) { return failed(400, why, started) }
+    let body = try {
+        gocompat.parse_body(req.header("content-type") ?? "", req.body.view_of(), "api.QueryRequest", [gocompat.BodyField { name: "sql", go_name: "SQL", kind: .Str }])?
+    } catch { gocompat.BadBody { message } => return failed(400, "Invalid request body: $message", started) }
+    let sql = match arc_sql.validate(body.str("sql") ?? "", engine.max_sql_length) {
+        .Ok(checked) => checked,
+        .Err(why) => return failed(400, why, started),
+    }
+    let database = req.header("x-arc-database") ?? ""
+    try { gocompat.validate_header_database(std.bytes.of_str(database))? } catch {
+        gocompat.InvalidName { message } => return failed(400, "invalid x-arc-database header: $message", started),
+    }
+    if !database.is_empty() && arc_sql.has_database_names(sql) {
+        return failed(400, "Cross-database queries (db.table syntax) not allowed when x-arc-database header is set", started)
+    }
+    // DuckDB would answer these with its own catalog.
+    if arc_sql.show_query(sql) is .Some(_) { return failed(501, "SHOW is not available yet", started) }
+    let cancel = req.cancel.share()
+    defer cancel.release()
+    match try answer(engine.db, sql, engine.timeout, cancel, started) {
+        .Ok(response) => response,
+        .Err(e) => match e.kind {
+            .Timeout => failed(504, "Query timed out", started),
+            .Cancelled => if cancel.reason() is .Some(.Stopping) {
+                failed(503, "Server shutting down", started)
+            } else {
+                failed(500, "arrow query failed: context canceled", started)
+            },
+            _ => failed(status_of(e), error_text(e), started),
+        },
+    }
+}
+
+/// Runs a checked statement and writes the whole answer.
+fn answer(db: duckdb.Db, sql: str, timeout: std.time.Duration, cancel: server.Cancel, started: Started) -> server.Response needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let conn = duckdb.acquire_until(db, left(timeout, started), || -> bool { cancel.reason() is .Some(_) })?
+    defer duckdb.release(move conn)
+    let rows = duckdb.query_until(conn, sql, left(timeout, started), || -> bool { cancel.reason() is .Some(_) })?
+    defer duckdb.free(move rows)
+    let out = ""
+    push_head(mut out, rows.columns)
+    let count: u64 = 0
+    let cut: Option<str> = .None
+    while duckdb.next(rows) is .Some(chunk) {
+        if overflow(rows.columns, chunk, chunk.rows, count) is .Some(why) {
+            if count == 0 { return failed(400, why, started) }
+            cut = .Some(why)
+            break
+        }
+        push_rows(mut out, rows.columns, chunk, count)
+        count += chunk.rows
+    }
+    push_tail(mut out, count, started.elapsed_ms(), started.timestamp(), cut)
+    let r = server.Response.json(200, out)
+    r.add_header("Vary", "Accept-Encoding")
+    r
+}
+
+/// What is left of the one time limit for waiting and running.
+fn left(timeout: std.time.Duration, started: Started) -> duckdb.Limit needs { duckdb.Native } {
+    if timeout.ns <= 0 { return .None }
+    let total = timeout.ns.to_u64()
+    let used = duckdb.Native.now_ns() - started.ns
+    .For(std.time.nanos(if used < total { total - used } else { 0 }))
+}
+
+fn Started.elapsed_ms(s: Started) -> u64 needs { duckdb.Native } { (duckdb.Native.now_ns() - s.ns) / 1_000_000 }
+
+fn Started.timestamp(s: Started) -> str { gocompat.rfc3339(s.wall_ns) }
+
+/// An error answer of the query routes.
+fn failed(status: u16, message: str, started: Started) -> server.Response needs { duckdb.Native } {
+    let text = gocompat.json_str(std.bytes.of_str(message).view_of())
+    server.Response.json(status, "{\"success\":false,\"columns\":null,\"data\":null,\"row_count\":0,\"execution_time_ms\":${started.elapsed_ms()},\"timestamp\":\"${started.timestamp()}\",\"error\":$text}")
+}
