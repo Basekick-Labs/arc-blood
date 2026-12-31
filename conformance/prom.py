@@ -42,7 +42,7 @@ def prometheus(text, polls=0):
 
     polls: how often /ready was answered before it said 200. They count as
     failed requests, and Go Arc, which listens only once ready, has none."""
-    out, buckets, sums = [], {}, {}
+    out, buckets, sums, pool = [], {}, {}, {}
     if not text.endswith("\n"):
         raise ValueError("the last metrics line has no line end")
     for line in text.split("\n")[:-1]:
@@ -75,9 +75,14 @@ def prometheus(text, polls=0):
             for bucket, n, at in rows[:-1]:
                 if count:                           # which bucket is a matter of speed
                     out[at] = f"{name[:-6]}_bucket{bucket} <count>"
+        if name.startswith("arc_db_connections_"):
+            pool[name[19:]] = whole(name, raw)
         if RUNTIME.fullmatch(name):
             raw = "<int0>" if whole(name, raw) >= 0 else raw
         out.append(f"{name}{labels} {form(name, raw) if VARY.fullmatch(name) else raw}")
+    # A missing line shows in the comparison.
+    if len(pool) == 4 and not pool["open"] == pool["in_use"] + pool["idle"] <= pool["max"]:
+        raise ValueError(f"the connections do not add up: {pool}")
     if buckets:
         raise ValueError(f"histograms without a count: {sorted(buckets)}")
     return "\n".join(out) + "\n"
