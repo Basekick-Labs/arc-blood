@@ -83,6 +83,7 @@ Things an implementer would probably get wrong:
 | `msgpack.toml` | 8 | columnar, row, batch, time units, refusals, gzip and zstd, default database, spec and stats |
 | `query.toml` | 6 | type rendering, refusals, SELECT shapes, SHOW, measurement routes, auth and gzip |
 | `query-formats.toml` | 5 | MessagePack and Arrow answers: types, nulls, batches, dictionaries, compression, refusals |
+| `retention.toml` | 4 | policies, refusals, dry run and execution, history, retention switched off |
 | `imports.toml` | 5 | CSV, Parquet, line protocol and TLE files, streamed TLE, refusals, import statistics |
 | `wal.toml` | 5 | recovery after a kill, no row twice, a log handed to the other engine, clean stop, log off |
 | `metrics.toml` | 4 | Prometheus text, the JSON routes, who may read metrics and logs, `auth.metrics_public` |

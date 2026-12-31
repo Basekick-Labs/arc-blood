@@ -62,6 +62,17 @@ def _clock(pattern):
     return ok
 
 
+def _days_ago(v, raw, _, clock):
+    """RFC 3339 in UTC, a whole number of days before now."""
+    if not isinstance(v, str) or not re.fullmatch(_RFC + "Z", v):
+        return False
+    with contextlib.suppress(ValueError):
+        t = datetime.datetime.fromisoformat(v[:19] + "+00:00").timestamp()
+        days = round((time.time() - t) / 86400)
+        return days > 0 and clock.near(t + days * 86400)
+    return False
+
+
 _NUM = re.compile(r"(0|[1-9]\d*)(\.\d*[1-9])?")    # Go's form for ordinary numbers
 
 
@@ -91,6 +102,8 @@ KINDS = {
     "sql_s": _clock(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d"),          # SQLite's CURRENT_TIMESTAMP
     "sql_frac": _clock(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d" + _FRAC + r"\+00:00"),
     "sql_local": _clock(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d" + _FRAC + re.escape(ZONE_OFFSET)),
+    "days_ago": _days_ago,
+    "sql_number": lambda v, *_: isinstance(v, float) and v >= 0,
     "go_duration": _duration,
     "uptime": _number(1e-6, NOW_SLACK),
     "gc_time": lambda v, *a: v == "1970-01-01T00:00:00Z" or KINDS["now_s"](v, *a),        # the epoch: never
@@ -112,12 +125,14 @@ ANY = {"now_any": ("now_s", "now_frac", "now_local"), "sql_any": ("sql_s", "sql_
 DEFAULT_RULES = {
     "time": "now_s", "timestamp": "now_s", "uptime": "go_duration",
     "uptime_sec": "uptime", "execution_time_ms": "ms", "duration_ms": "ms",
-    "last_write_ok_at": "now_any", "created_at": "now_any",
+    "last_write_ok_at": "now_any", "created_at": "now_any", "updated_at": "now_any",
+    "last_execution_time": "now_any", "execution_time": "now_any", "execution_duration_ms": "number0",
     "token": "token", "new_token": "token",
 }
 TRAILER_RULES = {"arc-execution-time-ms": "ms"}
 # Columns of arc.db, by name.
-SQL_RULES = {"created_at": "sql_any", "last_used_at": "sql_any", "expires_at": "sql_any",
+SQL_RULES = {"created_at": "sql_any", "updated_at": "sql_any", "execution_time": "sql_any",
+             "execution_duration_ms": "sql_number", "cutoff_date": "days_ago", "last_used_at": "sql_any", "expires_at": "sql_any",
              "token_hash": "pbkdf2", "token_prefix": "token_prefix"}
 # date is a clock; the rest describe framing, which the client checks instead.
 IGNORED_HEADERS = {"date", "content-length", "transfer-encoding", "connection", "keep-alive"}
