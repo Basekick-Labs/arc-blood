@@ -274,6 +274,7 @@ Quirks: an empty PATCH is 200 even for an unknown ID; empty lists are `null`.
 **Provided:** the functions and the `Tokens` service of section 13, "The start, in order"; planned:
 doors `require_{read,write,delete,admin}`, `require_resource_*`, `require_any_resource`; `check_permission`, `check_permissions_batch`,
 `can_access_anything_in`, `check_write_permissions`; `platform_token_id`.
+`Access` for handlers: `may` and `may_in` say yes or no. `judge`, `judge_in` and `judge_anywhere` also say why not, so that rights which cannot be read become 503 and not a refusal. `may` is yes exactly when `judge` is `Allowed`. Until slice 8 the token's own permissions decide, so `DeniedByTeams` and `Unavailable` do not occur yet; a token without any permissions gets no.
 
 **Needed:** HTTP: middleware before routing, raw path and raw headers, request-scoped values, security headers on 401s, and a JSON/form body
 binder that reproduces Go's error texts. Encoding: a Go-compatible JSON encoder (sorted maps, HTML escaping, floats).
