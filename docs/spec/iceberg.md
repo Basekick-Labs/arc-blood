@@ -134,10 +134,10 @@ The two lines about errors, at the end, are looked at first. Of the others the f
 
 | Catalog's row | Published in the warehouse | What happens |
 |---|---|---|
-| behind, whole or not | newer, same `table-uuid` | the row moves to the published version. When there is a row, this is the newest whole `v<N>` with the `table-uuid` of the row, or of the hinted version if the row cannot be read, also when the hint names an older one: a process that ended before the hint, and then a restored catalog. As in Go |
+| behind, whole or not | newer, same `table-uuid` | the row moves to the published version. When there is a row, this is the newest whole `v<N>` with the `table-uuid` of the row, or when its file cannot be read of the version it had before, then of the `v<N>` with its number, then of the hinted one, also when the hint names an older one: a process that ended before the hint, and then a restored catalog. As in Go |
 | its version is whole | older with the same `table-uuid`, or nothing | the row's version is published |
 | its version is whole | the same number with other content, or another `table-uuid` with the same or a higher number | the published version wins, as in Go; the log names both. With a lower number the row wins, also as in Go |
-| its file is missing, or it is not whole | the published version; without one the newest whole one of the `v<N>` and of the version that the row had before; without that the newest whole `NNNNN-<uuid>` | the row moves there, and it is published |
+| its file is missing, or it is not whole | the published version; a version that the row had before and that is newer; without them the newest whole `v<N>`; without that the newest whole `NNNNN-<uuid>` | the row moves there, and it is published |
 | the same | no whole version at all | an error in the log at each pass, never a new table over the old one |
 | no row | a published version, or without one the newest whole `v<N>` | the row is made from it |
 | no row | no `v<N>`, only `NNNNN-<uuid>` files | leftovers of a first commit that never ended: a new table, and the sweep removes them |
@@ -148,7 +148,8 @@ The two lines about errors, at the end, are looked at first. Of the others the f
 
 - The number of the next version is above that of the row, the hint, and every file in the directory. When a repair leaves a `v<N>` above the chosen version, that one is written again above it: Go Arc would otherwise take the old one back.
 - A version that the row is moved to is on the disk, synced with its directory, before the row moves.
-- Limits: a file of 256 MiB, 2 GiB in memory for all files of a table, 100 versions tried when none is whole, and version numbers below 10^12. Above them the table stays as it is, with an error.
+- Limits: a file of 256 MiB, 2 GiB in memory for all files of a table, 100 versions tried beyond those that the row and the hint name, and version numbers below 10^12; files with higher ones are not looked at. Above the limits the table stays as it is, with an error. A commit that adds files fails at three quarters of the 2 GiB, or at seven eighths when it also removes some, so that no commit makes a table that cannot be read; to remove is always possible.
+- A damaged byte can also make a file look like one that is not for Arc, or that belongs elsewhere. Then the table stops too, although an older version is whole: the safe side.
 - Before the hint the row is read again: when another process moved it on, the hint is left to that one. Only one process may write to a table all the same; with two, the hint can be behind until the next pass.
 - The first catalogs of iceberg-go have no column `iceberg_type`; new rows go in without it.
 - When the change of the row fails, it is rolled back and the row read again. The files of that commit are left to the sweep, because the change can still turn out to have happened.
