@@ -254,12 +254,21 @@ The JSON answer is sent as the rows are read, in pieces of about 64 KiB. A failu
 Tables are checked against DuckDB's parser before a statement runs (`query.check_tables`, `arc_sql.check_tree`). The text is the one that DuckDB runs, after all rewriting.
 Each source of rows in its syntax tree must be a name that WITH defines there, a `read_parquet` call with paths and options that Arc wrote, or one of the functions and catalog views listed in `pkg/arc_sql/parsed.blood`.
 Everything else is a 400, in DuckDB's words where it has some. A test compares the list with what the linked DuckDB offers. `query.run_checked` does both steps; whatever else runs client SQL calls it or `check_tables`.
-Its cost grows with the text: milliseconds at the default `query.max_sql_length`, but for a statement of 1 MiB that is all expressions the tree is up to 130 MB of text, and the check takes seconds and more than 1 GB of memory.
+Its cost grows with the text: milliseconds at the default `query.max_sql_length`, but up to about 1.4 GB of memory for a text of 1 MiB. So texts above 10,000 bytes are checked only while all of them together have at most 1 MiB; the others wait, without a DuckDB connection. Waiting and checking count for `query.timeout`, and end when the request is cancelled. The length is that of the text which is checked, after Arc's rewriting. Each name of a table becomes a `read_parquet` call of about 100 bytes, so a statement that names thousands of tables grows several times. A text longer than the whole budget is checked alone, and needs more: 2.5 GB was seen for a client's 1 MiB of `FROM a UNION ...`.
+The peak memory of the server while 1 MiB statements are checked, macOS arm64, with the budget and without it:
+
+| Statements at once | Without | With the budget |
+|---|---|---|
+| 1 | 2.1 GB | 1.4 GB |
+| 2 | 4.2 GB | 1.4 GB |
+| 6 | 8.0 GB | 1.4 GB |
+
+The tree was also made smaller between the two. The server warns at the start when `query.max_sql_length` is above 150,000, with the memory that one statement can need.
 
 Deliberate differences:
 
 - DuckDB has no syntax tree for a PIVOT without an IN list. It is taken when it is the whole statement, also after WITH or EXPLAIN, its source is one table or subquery, and no query or set operation stands after ON. Anywhere else it is a 400.
-- Catalog views and functions about databases, indexes, settings, the version, time zones and the optimizer are a 400 (`pg_database`, `pg_am`, `duckdb_databases()`, `pragma_version()`): the list has only what describes tables, columns, types, functions and keywords.
+- Catalog views and functions about databases, indexes, settings, time zones and the optimizer are a 400 (`duckdb_databases()`, `duckdb_indexes()`, `duckdb_settings()`): one is on the list only when no column shows anything about stored data, settings, paths, secrets, connections or other queries. `pg_database`, `pg_am` and `pragma_version()` are, because clients ask for them when they connect.
 - An unknown table is refused in DuckDB's words, but without its "Did you mean" line, and also in a WITH query that nothing uses.
 - Tables that stand after thousands of WITH names are a 400 once they need 5,000,000 comparisons.
 - UNION, BIGNUM and GEOMETRY, at any depth, are a 501 that names the type, because the pool does not decode them (section 7.1). VARIANT is a 400, as in Go.

@@ -2,7 +2,7 @@ namespace query
 
 fn verdict(conn: duckdb.Conn, sql: str) -> str needs { duckdb.Native, std.sys.Poll } {
     let files: Vec<str> = ["/r/a/cpu/**/*.parquet", "/r/_schema/a/cpu.parquet"]
-    match try check_tables(conn, sql, files, .None) {
+    match try check_tables(conn, sql, files, { => duckdb.Limit.None }, { => false }) {
         .Ok(_) => "ok",
         .Err(e) => e.message,
     }
@@ -176,5 +176,130 @@ test "WITH names far from their use end the check, not the server" {
             sql.push(" FROM a")
             assert verdict(conn, sql) == want
         }
+    }
+}
+
+/// About 120 KB, and one column, because DuckDB is slow with thousands of them.
+fn long_sql() -> str { "SELECT len([${std.text.join(Vec.filled(60000, "1"), ",")}]) AS n" }
+
+test "a long statement waits for its room, and no longer than its time limit" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        let engine = Engine { db, timeout: std.time.millis(300), max_sql_length: 1_000_000 }
+        // Not enough is left for this one.
+        assert engine.check_room.try_acquire(CHECK_ROOM - 100_000)
+        let r = ask(dir.path(), engine, "", sql_body(long_sql()))
+        assert r.status == 504 && error_of(r) == "\"Query timed out\"}"
+        // A short one needs no room, and the waiting one held no connection.
+        assert ask(dir.path(), engine, "", sql_body("SELECT 1 AS a")).status == 200
+        engine.check_room.release(CHECK_ROOM - 100_000)
+        // Each way out gives the room back: refused, and passed.
+        let patient = Engine { db, timeout: std.time.seconds(60), max_sql_length: 1_000_000 }
+        for i: u64 in 0..10 { assert ask(dir.path(), patient, "", sql_body("${long_sql()} FROM duckdb_databases()")).status == 400 }
+        assert ask(dir.path(), patient, "", sql_body(long_sql())).status == 200
+        assert patient.check_room.try_acquire(CHECK_ROOM)
+    }
+}
+
+fn kind(r: Result<(), duckdb.Error>) -> str { match r { .Ok(_) => "ok", .Err(e) => e.message.clone() } }
+
+test "a check ends when the client is gone or the time is over" {
+    provide { std.sys.Host, duckdb.Native } {
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let conn = duckdb.acquire(db, .None)?
+        defer duckdb.release(move conn)
+        // The first question for the limit is for making the tree, and the later ones are of the walk.
+        let walks: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        assert kind(try check_tables(conn, long_sql(), Vec.new(), { => { let _ = walks.fetch_add(1, .AcqRel); duckdb.Limit.None } }, { => walks.load(.Acquire) > 3 })) == "cancelled"
+        let limits: u64 = 0
+        assert kind(try check_tables(conn, long_sql(), Vec.new(), { => { limits += 1; if limits > 3 { duckdb.Limit.For(std.time.nanos(0)) } else { duckdb.Limit.None } } }, { => false })) == "the time limit passed"
+    }
+}
+
+test "pg_database shows only the three databases of DuckDB, also while other queries run" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 2)?
+        defer duckdb.close(db)
+        std.sys.Fs.make_dir_all("${dir.path()}/data/secret/cpu/2026/01/01/00")?
+        let other = duckdb.acquire(db, .None)?
+        defer duckdb.release(move other)
+        // A second connection with a table of its own and an open transaction.
+        duckdb.exec(other, "CREATE TEMP TABLE private_name AS SELECT 1 AS v", .None)?
+        duckdb.exec(other, "BEGIN", .None)?
+        let rows = duckdb.query(other, "SELECT * FROM private_name", .None)?
+        defer duckdb.free(move rows)
+        let r = ask(dir.path(), engine_of(db), "", sql_body("SELECT * EXCLUDE (oid) FROM pg_database ORDER BY datname"))
+        assert r.status == 200 && text_of(r).contains("\"data\":[[\"memory\",true,false],[\"system\",true,false],[\"temp\",true,false]],")
+        let columns = ask(dir.path(), engine_of(db), "", sql_body("SELECT * FROM pg_database LIMIT 0"))
+        assert text_of(columns).contains("\"columns\":[\"oid\",\"datname\",\"datallowconn\",\"datistemplate\"]")
+        assert text_of(ask(dir.path(), engine_of(db), "", sql_body("SELECT * FROM pg_am"))).contains("\"columns\":[\"oid\",\"amname\",\"amhandler\",\"amtype\"]")
+        assert text_of(ask(dir.path(), engine_of(db), "", sql_body("SELECT * FROM pragma_version()"))).contains("\"columns\":[\"library_version\",\"source_id\",\"codename\"]")
+    }
+}
+
+test "a text longer than all the room is checked alone" {
+    provide { std.sys.Host, duckdb.Native } {
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let engine = Engine { db, timeout: std.time.seconds(20), max_sql_length: 10_000 }
+        // As when Arc's rewriting makes a text longer than any that a client may send.
+        let sql = "SELECT len(['${"x".repeat(CHECK_ROOM)}'])"
+        assert sql.len > CHECK_ROOM
+        for i: u64 in 0..2 {
+            let conn = checked_connection(engine, Statement { sql: sql.clone(), files: Vec.new() }, { => duckdb.Limit.For(std.time.seconds(20)) }, { => false })?
+            duckdb.release(move conn)
+        }
+        assert engine.check_room.try_acquire(CHECK_ROOM)
+        // It waits for all of the room, and its time limit ends that.
+        match try checked_connection(engine, Statement { sql: sql.clone(), files: Vec.new() }, { => duckdb.Limit.For(std.time.nanos(0)) }, { => false }) {
+            .Ok(conn) => {
+                duckdb.release(move conn)
+                assert false
+            },
+            .Err(e) => { assert e.kind is .Timeout },
+        }
+    }
+}
+
+test "while a long statement waits, connections are free and it has its turn" {
+    provide { std.sys.Host, duckdb.Native } {
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let engine = Engine { db, timeout: std.time.seconds(20), max_sql_length: 1_000_000 }
+        assert engine.check_room.try_acquire(CHECK_ROOM)
+        let statement = Statement { sql: long_sql(), files: Vec.new() }
+        // `stop` is asked while it waits. The pool has one connection.
+        let free: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        let waited = try checked_connection(engine, statement, { => duckdb.Limit.None }, { => {
+            match try duckdb.acquire(db, .For(std.time.millis(1))) {
+                .Ok(conn) => {
+                    duckdb.release(move conn)
+                    // Another one does not pass it.
+                    if !engine.check_turn.try_acquire(1) { free.store(1, .Release) }
+                },
+                .Err(_) => {},
+            }
+            true
+        } })
+        match waited {
+            .Ok(conn) => {
+                duckdb.release(move conn)
+                assert false
+            },
+            .Err(e) => { assert e.kind is .Cancelled },
+        }
+        assert free.load(.Acquire) == 1
+        assert engine.check_turn.try_acquire(1)
+        engine.check_turn.release(1)
+        engine.check_room.release(CHECK_ROOM)
+        let conn = checked_connection(engine, statement, { => duckdb.Limit.None }, { => false })?
+        duckdb.release(move conn)
+        assert engine.check_turn.try_acquire(1) && engine.check_room.try_acquire(CHECK_ROOM)
     }
 }
