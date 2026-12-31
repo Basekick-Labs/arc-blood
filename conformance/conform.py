@@ -1399,6 +1399,15 @@ def compare_steps(want, got, label="", exceptions=(), used=None):
     return diffs
 
 
+# Notes of unfinished work: Go Arc and the port keep different ones. Only their empty directories may differ.
+NOTES = ("_delete_retired/", "_compaction_state/")
+
+
+def without_empty_notes(entries):
+    used = {root for root in NOTES for e in entries if e["path"].startswith(root) and not e["path"].endswith("/")}
+    return [e for e in entries if not any(e["path"].startswith(root) and root not in used for root in NOTES)]
+
+
 def without_metadata(want, got, exceptions, used):
     """got, where a file that is a recorded one but for an entry in its metadata that
     exceptions.toml has is without that entry. Several files can have the same name."""
@@ -1422,6 +1431,7 @@ def without_metadata(want, got, exceptions, used):
 
 def compare_disk(want, got, exceptions=(), used=None):
     diffs, notes = [], []
+    want, got = without_empty_notes(want), without_empty_notes(got)
     got = without_metadata(want, got, exceptions, set() if used is None else used)
     a, b = [e["path"] for e in want], [e["path"] for e in got]
     if a != b:
@@ -1430,6 +1440,8 @@ def compare_disk(want, got, exceptions=(), used=None):
         for key in [*w, *(k for k in g if k not in w)]:
             if key in w and key in g and w[key] == g[key]:
                 continue
+            if key == "mode" and "_rewrite_" in w["path"] and (w[key], g[key]) == ("644", "600"):
+                continue                            # see README.md
             text = f"disk {w['path']}: {key} want {clip(w.get(key), 300)}, got {clip(g.get(key), 300)}"
             (notes if key == "info" else diffs).append(text)
     return diffs, notes

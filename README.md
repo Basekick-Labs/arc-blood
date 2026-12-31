@@ -22,7 +22,7 @@ A feature counts as working only when the conformance tests get the same answers
 | Local storage, then S3, Azure and GCS | Started: local storage |
 | Write-ahead log | Works: writes, recovery, maintenance, free disk space, metrics |
 | Compaction | Started |
-| Databases, delete, retention, continuous queries | In progress: databases, retention policies and continuous query definitions; an administrator can delete a database, run a retention policy, and see what a delete of rows would affect; nothing runs by itself yet |
+| Databases, delete, retention, continuous queries | In progress: databases, retention policies and continuous query definitions; an administrator can delete a database, delete rows, and run a retention policy; nothing runs by itself yet |
 | Imports | In progress: CSV, line protocol, TLE and Parquet files; no `types=native` and no `ingest.decimal_columns` for Parquet yet |
 | MQTT | In progress: the client's protocol ([spec](docs/spec/mqtt.md)); not in the server yet |
 | Backup | Started; not in the server yet |

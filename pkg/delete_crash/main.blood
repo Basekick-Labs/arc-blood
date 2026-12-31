@@ -1,0 +1,93 @@
+namespace delete_crash
+
+/// The delete routes and nothing else.
+layer Routes: server.Handler needs { lifecycle.Requests } {
+    fn routes(mut b: server.Routes) fails { server.RouteError } {
+        lifecycle.unit_routes(mut b, lifecycle.Settings { retention: false, continuous_queries: false, max_sql_length: 1000 })?
+    }
+    fn handle(mut req: server.Request) -> server.Response { lifecycle.Requests.handle(mut req) }
+    fn handle_inline(mut _req: server.Request) -> server.Response { server.Response.empty(597) }
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _: Option<()> = try std.sys.Stdio.write_out("$line\n") }
+
+/// `delete_crash ROOT TEMP CONDITION` starts as the server does, says which rows a query finds in
+/// `db.cpu`, deletes those with the condition, says again which are left, and ends when nothing is left
+/// to clean up. Without a condition it deletes nothing. It kills itself at disk call `CRASH_AT`.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, duckdb.Native, std.Log.Null } {
+        let (root, temp, condition) = (std.sys.Env.arg(0) ?? "", std.sys.Env.arg(1) ?? "", std.sys.Env.arg(2) ?? "")
+        let calls = std.sync.Shared.new_atomic<u64>(0)
+        let at = std.num.parse_u64(std.sys.Env.var("CRASH_AT") ?? "") ?? 0
+        provide { crash_fs.CrashFs(at, "", move calls) } {
+            let settings = query.Settings { max_connections: 4, memory_limit: "1GB", thread_count: 2, temp_directory: "$temp/spill", directories: [root.clone()] }
+            let db = query.open_database(settings) catch {
+                duckdb.Error { message, .. } => return failed(message)
+                std.sys.IoError { path, .. } => return failed("cannot use $path")
+            }
+            defer duckdb.close(db)
+            let done: Option<()> = try { provide {
+                storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), storage.NameTime.Live, sql.sqlite.Memory, arc_metrics.Metrics.Live,
+                compaction.FileLocks.Live(compaction.child_lock(root)), compaction.OpenJobs.Live, compaction.Readers.Live(std.time.millis(0)),
+                query.Anchors.Stored(false), lifecycle.Store.Hot, lifecycle.FileAges.DuckDb(db), lifecycle.RowCounts.DuckDb(db), lifecycle.RowRewrites.DuckDb(db, db, root), lifecycle.FileSwaps.OfCompaction,
+                lifecycle.Writers.None, auth.Access.ByToken, server.Gate.Open,
+                lifecycle.Requests.Live(lifecycle.Settings { delete: lifecycle.DeleteSettings { enabled: true }, retention: false, continuous_queries: false, rewrite_directory: temp.clone(), max_sql_length: 1000 }),
+                Routes,
+            } { run(db, root, temp, condition) } }
+            if done is .None { 1 } else { 0 }
+        }
+    }
+}
+
+fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+fn run(db: duckdb.Db, root: str, temp: str, condition: str)
+    needs { server.Handler, server.Gate, storage.Storage, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, arc_metrics.Metrics, duckdb.Native, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
+{
+    scope {
+        let looked: std.sync.Channel<()> = std.sync.Channel.new(1)
+        defer looked.release()
+        let task = fork { compaction.run_background(root, looked) { "" } }
+        lifecycle.clear_leftovers(temp)
+        while compaction.OpenJobs.view("db/cpu/").refuse is .Some(_) { std.sys.Clock.sleep(std.time.millis(1)) }
+        say("rows ${rows_of(db, root)}")
+        if !condition.is_empty() {
+            say("answer ${delete_where(condition)}")
+            say("rows ${rows_of(db, root)}")
+        }
+        // The background task ends the jobs. The time is only for a failure.
+        let start = std.sys.Clock.now()
+        while !(storage.Storage.list_keys(.Hot, "_compaction_state/") ?? [""]).is_empty() && std.sys.Clock.now() - start < 60_000_000_000 { std.sys.Clock.sleep(std.time.millis(2)) }
+        say("rows ${rows_of(db, root)}")
+        std.tasks.scope_token().cancel()
+        let _ = task.join()
+    }
+}
+
+fn delete_where(condition: str) -> str needs { server.Handler, server.Gate, std.sys.Clock } {
+    let body = "{\"database\":\"db\",\"measurement\":\"cpu\",\"where\":\"$condition\",\"confirm\":true}"
+    try {
+        let routes = server.collect_routes()?
+        let .Some(req) = server.Request.parse("POST /api/v1/delete HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n", body) else { return "no request" }
+        defer req.release()
+        let r = server.call(routes, mut req)
+        "${r.status} ${std.text.from_utf8_lossy(r.body.view_of())}"
+    } catch { server.RouteError.Unreachable { .. } | server.RouteError.DuplicateId { .. } | server.RouteError.BadPattern { .. } => "the routes do not fit together" }
+}
+
+/// The ids of the rows that a query finds. Like a query it lists the files between two equal views, and
+/// does not touch those that `OpenJobs` leaves out: they can go at any moment.
+fn rows_of(db: duckdb.Db, root: str) -> str needs { storage.Storage, compaction.OpenJobs, compaction.Readers, arc_metrics.Metrics, duckdb.Native, std.sys.Poll } {
+    let reading = compaction.Readers.enter(["db/cpu/"])
+    defer compaction.Readers.leave(move reading)
+    loop {
+        let seen = compaction.OpenJobs.view("db/cpu/")
+        let keys = storage.Storage.list_keys(.Hot, "db/cpu/") ?? []
+        if compaction.OpenJobs.view("db/cpu/") != seen { continue }
+        let paths: Vec<str> = [duckdb.literal("$root/$k") for k in keys if k.ends_with(".parquet") && !seen.excluded.contains(k)]
+        return duckdb.scalar_text(db, "SELECT coalesce(string_agg(id::VARCHAR, ',' ORDER BY id), 'none') FROM read_parquet([${std.text.join(paths, ", ")}])") catch { e => "failed: ${e.message}" }
+    }
+}

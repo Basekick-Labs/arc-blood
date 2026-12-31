@@ -39,7 +39,7 @@ conform.py check --bin arc-go --go arc-go --reference        # Go Arc against it
 
 A `[[metadata]]` entry there allows one more entry in the metadata of a Parquet file: this file, this key, this value. Everything else in the file must still be the same. At most one per file, and only in `data/arc`, not in backups. When only the live half of a swap case needs it, `case` is `<case>+live`.
 
-On disk there is one more: the storage root can hold `.compaction-jobs.lock` and `.compaction-jobs-held.lock`, which Go Arc does not have. With them a server notices a compaction job that an earlier server left running (`docs/spec/compaction.md`, section 5.1). The check skips these two names there, and only while the files are empty.
+On disk there are three more. A file that a row delete wrote again has mode 600, like every other data file, and 644 in Go Arc. The empty directories below `_delete_retired/` and `_compaction_state/` are not compared, because Go Arc and the port note unfinished deletes in different places; a file in them is compared. And the storage root can hold `.compaction-jobs.lock` and `.compaction-jobs-held.lock`, which Go Arc does not have. With them a server notices a compaction job that an earlier server left running (`docs/spec/compaction.md`, section 5.1). The check skips these two names there, and only while the files are empty.
 
 `delete/time-in-the-path` stays `todo` for good. Go Arc leaves out files whose path is outside the time range of a delete, and so misses rows that lie under another time. The port reads every file and deletes exactly the rows that match (`docs/spec/lifecycle.md`, section 4).
 
