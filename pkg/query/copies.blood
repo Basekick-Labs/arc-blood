@@ -1,0 +1,112 @@
+namespace query
+
+// Schema files of a store on S3, for DuckDB. They are the only stored files that the server replaces under their names, and
+// DuckDB reads a file a part at a time, so it could get parts of two versions: see [[skips_checks]]. So the
+// server gets the whole file in one request, and gives DuckDB a file on its disk that is named after its content and never changes.
+
+/// The directory for them in `database.temp_directory`.
+const COPIES: str = "arc_schemas"
+
+/// A copy that is not the current one of its table stays at least this long, for whoever still reads it.
+const LEAST_KEEP_NS: u64 = 3_600_000_000_000
+
+struct RetiredCopy { path: str, at: u64 }
+
+struct CopyState {
+    /// For each key of a schema file its copy.
+    current: Map<str, str>
+    retired: Vec<RetiredCopy>
+    parts: u64
+}
+
+pub struct SchemaCopies { dir: str, keep_ns: u64, state: std.sync.Shared<std.sync.Mutex<CopyState>> }
+
+/// `temp_directory` is that of [[Settings]], after [[open_schema_copies]]. `query_ns` is the longest time for a query, 0 for no limit.
+pub fn SchemaCopies.of(temp_directory: str, query_ns: u64) -> SchemaCopies {
+    SchemaCopies { dir: "$temp_directory/$COPIES", keep_ns: std.num.max(LEAST_KEEP_NS, query_ns.saturating_add(5_000_000_000)), state: std.sync.Shared.new_mutex(CopyState { current: Map.new(), retired: [], parts: 0 }) }
+}
+
+pub fn SchemaCopies.close(move c: SchemaCopies) {
+    let SchemaCopies { state, .. } = move c
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Makes the directory, or empties the one of an earlier server: after a power loss its files can be incomplete.
+/// Another server that uses the same directory makes its files again.
+pub fn open_schema_copies(temp_directory: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "$temp_directory/$COPIES"
+    if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+    make_private_dir(dir)?
+}
+
+/// The path for DuckDB of the schema file `key` as it is now, or `.None` when there is none. One request to the store. When
+/// it fails, or the disk is full, the query must not go on: without the file its columns could be others.
+pub fn SchemaCopies.current(c: SchemaCopies, key: str) -> Option<str> needs { storage.Storage, std.sys.Fs, std.sys.Clock, std.Log } fails { Undecided } {
+    let found = storage.Storage.read_version(.Hot, key) catch { e => {
+        std.Log.error("A query is refused: the schema file of its table cannot be read", [.Str("key", key), .Str("error", e.text)])
+        fail Undecided { why: "the columns of this table cannot be read from storage now. Try again" }
+    } }
+    let file: Option<str> = match found { .Some(v) => .Some("${c.dir}/${std.enc.hex_32(std.crypto.sha256(v.data))}.parquet"), .None => .None }
+    // First this, then the file: nobody removes it from now on.
+    c.enter(key, file)
+    let (.Some(v), .Some(path)) = (found, file) else { return .None }
+    let made = try { c.store(path, v.data)? }
+    if made is .Err(e) {
+        std.Log.error("A query is refused: the schema file of its table cannot be written to database.temp_directory", [.Str("path", e.path), .Str("error", e.kind.message())])
+        fail Undecided { why: "the server cannot write to its temporary directory: ${e.kind.message()}" }
+    }
+    .Some(as_pattern(path))
+}
+
+/// Notes the copy of `key`, and removes those that nobody can be reading any more.
+priv fn SchemaCopies.enter(c: SchemaCopies, key: str, file: Option<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    c.state.with_mutex { mut s =>
+        let before = s.current.get_cloned(key)
+        if before != file {
+            if before is .Some(old) {
+                s.retired.retain({ r => r.path != old })
+                s.retired.push(RetiredCopy { path: old.clone(), at: now })
+            }
+            if file is .Some(path) { s.current.insert(key.clone(), path.clone()) } else { let _ = s.current.remove(key) }
+        }
+        let kept: Vec<RetiredCopy> = []
+        for r in s.retired {
+            if now.saturating_sub(r.at) < c.keep_ns {
+                kept.push(RetiredCopy { path: r.path.clone(), at: r.at })
+                continue
+            }
+            // Tables with the same columns share one.
+            if !s.current.values().any({ p => p == r.path }) { std.sys.Fs.remove(r.path) ?? () }
+        }
+        s.retired = kept
+    }
+}
+
+/// The name says what is in the file, so one that is there with the right length is complete: it got its name last.
+priv fn SchemaCopies.store(c: SchemaCopies, path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.stat(path)) is .Ok(info) && info.len == data.len() { return }
+    // A cleaner of temporary files can have removed the directory.
+    make_private_dir(c.dir)?
+    let part = "$path.${c.state.with_mutex { mut s =>
+        s.parts += 1
+        s.parts
+    }}.part"
+    // Of a process that was killed, when another one emptied the directory.
+    std.sys.Fs.remove(part) ?? ()
+    let written = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, 0o600)?
+        let done = try std.sys.Fs.write_all(fd, data)
+        let closed = try std.sys.Fs.close(move fd)
+        if done is .Err(e) { fail e }
+        if closed is .Err(e) { fail e }
+        std.sys.Fs.rename(part, path)?
+    }
+    if written is .Err(e) {
+        std.sys.Fs.remove(part) ?? ()
+        fail e
+    }
+}
+
+/// The directory of a path that [[SchemaCopies.current]] gave, for the settings of another database that reads it.
+pub fn directory_of_copy(path: str) -> str { path[..path.rfind("/") ?? 0].clone().replace("[*]", "*").replace("[?]", "?").replace("[[]", "[") }

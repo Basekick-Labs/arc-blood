@@ -1,0 +1,83 @@
+namespace query
+
+/// A store that answers every GET with the same content, or with 404 when that is empty, or with 403.
+priv layer Holds(content: std.sync.Shared<std.sync.Mutex<str>>): http.Client {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    let rest: std.sync.Shared<std.sync.Mutex<Vec<u8>>> = std.sync.Shared.new_mutex(Vec<u8>.new())
+
+    fn open(_req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let text = content.with_mutex { mut c => c.clone() }
+        let status: u16 = if text.is_empty() { 404 } else if text == "no" { 403 } else { 200 }
+        if status != 200 { text = "<Error><Code>${if status == 404 { "NoSuchKey" } else { "AccessDenied" }}</Code><Message>x</Message></Error>" }
+        rest.with_mutex { mut b => b = std.bytes.of_str(text) }
+        let headers = http.ClientHeaders.new()
+        headers.set("etag", "\"${text.len}\"") catch { _ => assert false }
+        headers.set("content-length", "${text.len}") catch { _ => assert false }
+        http.OpenedResponse.new(status, headers, http.BodyHandle.mint(cap, 0, 1))
+    }
+    fn read_body(mut _handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        rest.with_mutex { mut b =>
+            let data = b.clone()
+            b.truncate(0)
+            http.ClientBodyChunk { done: data.is_empty(), data }
+        }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { let _ = http.BodyHandle.unpack(cap, move handle) }
+    fn execute_all(_reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { [] }
+}
+
+fn raw(path: str) -> str { path.replace("[[]", "[") }
+
+fn copy_of(c: SchemaCopies, key: str) -> str needs { storage.Storage, std.sys.Fs, std.sys.Clock, std.Log } {
+    match try c.current(key) { .Ok(.Some(path)) => path.clone(), .Ok(.None) => "none", .Err(e) => "refused: ${e.why}" }
+}
+
+test "a schema file on S3 is read from a copy that never changes" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.Tasks.Deterministic } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let dir = "${tmp.path()}/a[b"
+        let content = std.sync.Shared.new_mutex("one")
+        defer std.sync.Shared.release_mutex(move content)
+        open_schema_copies(dir)?
+        assert std.sys.Fs.stat("$dir/$COPIES")?.mode & 0o777 == 0o700
+        provide { storage.Storage.Local([]), arc_s3.Keys.Fixed([(storage.StoreId.Hot, arc_s3.Credentials { key_id: "key-1", secret: "secret-1" })]), Holds(content) } { provide {
+            arc_s3.S3Storage([arc_s3.S3Store { id: .Hot, place: arc_s3.Place { bucket: "bucket", endpoint: "http://h:1" }, prefix: "" }], arc_s3.Pieces {})
+        } {
+            let c = SchemaCopies.of(dir, 0)
+            defer SchemaCopies.close(move c)
+            let one = copy_of(c, "_schema/d/m.parquet")
+            assert directory_of_copy(one) == "$dir/$COPIES" && std.sys.Fs.read(raw(one))? == b"one" && std.sys.Fs.stat(raw(one))?.mode & 0o777 == 0o600
+            content.with_mutex { mut t => t = "two!" }
+            let two = copy_of(c, "_schema/d/m.parquet")
+            // A query that began before still reads the first.
+            assert two != one && std.sys.Fs.read(raw(one))? == b"one" && std.sys.Fs.read(raw(two))? == b"two!" && std.sys.Fs.list("$dir/$COPIES")?.len() == 2
+            // Another table with the same columns, and a copy that a cleaner removed with its directory.
+            std.sys.Fs.remove_tree("$dir/$COPIES")?
+            assert copy_of(c, "_schema/d/n.parquet") == two && std.sys.Fs.read(raw(two))? == b"two!"
+
+            // Never without the file, and never from the store itself.
+            content.with_mutex { mut t => t = "no" }
+            assert copy_of(c, "_schema/d/m.parquet") == "refused: the columns of this table cannot be read from storage now. Try again"
+            content.with_mutex { mut t => t = "four" }
+            std.sys.Fs.remove_tree("$dir/$COPIES")?
+            std.sys.Fs.write("$dir/$COPIES", b"a file in its place")?
+            assert copy_of(c, "_schema/d/m.parquet").starts_with("refused: the server cannot write to its temporary directory: ")
+            std.sys.Fs.remove("$dir/$COPIES")?
+
+            // Without a time to keep them, those that no table has any more go; one that a table still has stays.
+            c.keep_ns = 0
+            content.with_mutex { mut t => t = "two!" }
+            assert copy_of(c, "_schema/d/m.parquet") == two && copy_of(c, "_schema/d/n.parquet") == two
+            content.with_mutex { mut t => t = "three" }
+            let three = copy_of(c, "_schema/d/m.parquet")
+            assert std.sys.Fs.exists(raw(two))?
+            assert copy_of(c, "_schema/d/n.parquet") == three && !std.sys.Fs.exists(raw(two))?
+            content.with_mutex { mut t => t = "" }
+            assert copy_of(c, "_schema/d/m.parquet") == "none"
+            assert std.sys.Fs.exists(raw(three))?
+            assert copy_of(c, "_schema/d/n.parquet") == "none"
+            assert !std.sys.Fs.exists(raw(three))?
+        } }
+    }
+}

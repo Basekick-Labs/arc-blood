@@ -59,11 +59,11 @@ def ask(method, path, body=None, headers={}):
     try: c.request(method, path, body, headers); r = c.getresponse(); return r.status, r.read().decode()
     finally: c.close()
 def query(sql, want=200):
-    """The columns and the rows, and how many requests for data and schema files the query sent."""
+    """The columns and the rows, and how many requests for data files the query sent. Of the schema file it gets the whole, once."""
     proxy.seen.clear(); status, text = ask('POST', '/api/v1/query', json.dumps({'sql': sql}), {'content-type': 'application/json'})
     assert status == want, (sql, status, text)
     assert 's3_requester_pays' not in text or 'filename' in sql, text
-    asked = [x for x in proxy.seen if x[1].split('?')[0].endswith('.parquet')]; assert not [x for x in proxy.seen if 'requester' in x[1]], proxy.seen
+    asked = [x for x in proxy.seen if x[1].split('?')[0].endswith('.parquet')]; schemas = [x for x in asked if '/_schema/' in x[1]]; asked = [x for x in asked if x not in schemas]; assert not schemas or len(schemas) == 1 and schemas[0][0] == 'GET', schemas; assert not [x for x in proxy.seen if 'requester' in x[1]], proxy.seen
     a = json.loads(text); return (a['columns'], a['data'], len(asked)) if want == 200 else text
 def write(lines):
     status, text = ask('POST', '/api/v1/write/line-protocol', lines, {'x-arc-database': 'k'}); assert status == 204, (status, text)
@@ -86,13 +86,13 @@ for i in range(3): write('m v=%d %d' % (i, HOUR + i))
 keys = sorted(re.findall('<Key>(p/k/m/[^<]+)</Key>', store.call('GET', '/versions', query=[('list-type', '2')])[1].decode())); assert len(keys) == 3, keys
 
 ALL = 'SELECT * FROM k.m ORDER BY v'
-columns, rows, first = query(ALL); assert [r[columns.index('v')] for r in rows] == [0, 1, 2] and first >= 8, (rows, first)
+columns, rows, first = query(ALL); assert [r[columns.index('v')] for r in rows] == [0, 1, 2] and first == 6, (rows, first)
 assert query(ALL) == (columns, rows, 0), query(ALL)
 assert query('SELECT sum(v) FROM k.m')[1:] == ([[3]], 0)
 
 # A new column: another schema file under its old name.
 write('m v=3,w=7 %d' % (HOUR + 3)); columns, rows, n = query(ALL)
-assert columns[-1] == 'w' and [r[-1] for r in rows] == [None, None, None, 7] and 0 < n <= 4, (columns, rows, n)
+assert columns[-1] == 'w' and [r[-1] for r in rows] == [None, None, None, 7] and n == 2, (columns, rows, n)
 assert query(ALL)[2] == 0
 
 # Somebody else replaces a file, with as many bytes and with more.
