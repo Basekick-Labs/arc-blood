@@ -1,0 +1,282 @@
+namespace storage
+
+// Order of the system calls, and what is left when one of them fails.
+
+/// Fails calls of `op` whose path ends in `suffix`, `times` times.
+struct Rule { op: str, suffix: str, kind: std.sys.IoKind, times: u64 }
+
+struct Faults { log: Vec<str>, rules: Vec<Rule> }
+
+fn new_control() -> std.sync.Shared<std.sync.Mutex<Faults>> { std.sync.Shared.new_mutex(Faults { log: [], rules: [] }) }
+
+fn plan(c: std.sync.Shared<std.sync.Mutex<Faults>>, op: str, suffix: str, kind: std.sys.IoKind, times: u64) {
+    c.with_mutex { mut f =>
+        f.log = []
+        f.rules = [Rule { op: op.clone(), suffix: suffix.clone(), kind, times }]
+    }
+}
+
+fn hit(c: std.sync.Shared<std.sync.Mutex<Faults>>, op: str, path: str) fails { std.sys.IoError } {
+    let failed: Option<std.sys.IoKind> = c.with_mutex { mut f =>
+        f.log.push(op.clone())
+        let out: Option<std.sys.IoKind> = .None
+        for r in mut f.rules {
+            if r.times > 0 && r.op == op && path.ends_with(r.suffix) {
+                r.times -= 1
+                out = .Some(r.kind)
+            }
+        }
+        out
+    }
+    if failed is .Some(kind) { fail std.sys.IoError { kind, path: path.clone() } }
+}
+
+layer FaultyFs(move c: std.sync.Shared<std.sync.Mutex<Faults>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        hit(c, "open", path.display_safe())?
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        hit(c, "write", "")?
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        hit(c, "sync", "")?
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } {
+        hit(c, "rename", to)?
+        std.sys.Fs.rename(r#from, to)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        hit(c, "mkdir", path)?
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        hit(c, "syncdir", dir.display_safe())?
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+        hit(c, "list", dir)?
+        std.sys.Fs.list_lossless(dir)?
+    }
+    ..
+}
+
+const EIO: std.sys.IoKind = std.sys.IoKind.Other { code: 5 }
+
+fn log_of(c: std.sync.Shared<std.sync.Mutex<Faults>>) -> str { c.with_mutex { mut f => std.text.join(f.log, " ") } }
+
+fn put(key: str, body: str) needs { Storage } fails { Error } {
+    upload(.Hot, key, WriteOpts {}) { mut w => try { Storage.push(mut w, body)? } }?
+}
+
+fn names_in(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = std.sys.Fs.list(dir)?.map({ e => e.name.clone() })
+    names.sort()
+    std.text.join(names, " ")
+}
+
+test "a write syncs new directories, the file, and then its name" {
+    let c = new_control()
+    defer std.sync.Shared.release_mutex(move c)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        provide { FaultyFs(std.sync.Shared.share(c)) } {
+            provide { Storage.Local(stores("/s")) } {
+                plan(c, "none", "", .Exists, 0)
+                Storage.write(.Hot, "db/m/a", b"1")?
+                assert log_of(c) == "mkdir syncdir mkdir syncdir open write sync rename syncdir"
+                plan(c, "none", "", .Exists, 0)
+                Storage.write(.Hot, "db/m/a", b"2")?
+                assert log_of(c) == "open write sync rename syncdir"
+                plan(c, "none", "", .Exists, 0)
+                put("db/m/b", "3")?
+                assert log_of(c) == "open write sync rename syncdir"
+            }
+        }
+    }
+}
+
+test "failures of a write" {
+    let c = new_control()
+    defer std.sync.Shared.release_mutex(move c)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        provide { FaultyFs(std.sync.Shared.share(c)) } {
+            provide { Storage.Local(stores("/s")) } {
+                Storage.write(.Hot, "db/m/a", b"old")?
+                plan(c, "write", "", .Other { code: std.os.ENOSPC }, 1)
+                let full = error_of(try Storage.write(.Hot, "db/m/a", b"new"))
+                assert full.kind == .NoSpace && full.text == "failed to write temp file: write /s/db/m/.arc-0-0-0.tmp: no space left on device"
+                plan(c, "sync", "", EIO, 1)
+                assert error_of(try Storage.write(.Hot, "db/m/a", b"new")).text == "failed to sync temp file: sync /s/db/m/.arc-0-0-0.tmp: input/output error"
+                plan(c, "rename", "/a", EIO, 1)
+                assert error_of(try Storage.write(.Hot, "db/m/a", b"new")).text == "failed to rename temp file: rename /s/db/m/.arc-0-0-0.tmp /s/db/m/a: input/output error"
+                // Nothing changed and nothing is left behind.
+                assert text_at("db/m/a")? == "old" && names_in("/s/db/m")? == "a"
+                // Once renamed, the file stays: it may be the only copy.
+                plan(c, "syncdir", "/m", EIO, 1)
+                assert error_of(try Storage.write(.Hot, "db/m/n", b"new")).text == "failed to sync directory /s/db/m: sync /s/db/m: input/output error"
+                assert text_at("db/m/n")? == "new"
+                // Volumes that cannot sync directories are accepted.
+                for kind in [std.sys.IoKind.Invalid, std.sys.IoKind.Other { code: std.os.ENOTSUP }, std.sys.IoKind.Other { code: std.os.ENOSYS }] {
+                    plan(c, "syncdir", "", kind, 100)
+                    Storage.write(.Hot, "db/m/n", b"newer")?
+                }
+            }
+        }
+    }
+}
+
+test "failures of an upload" {
+    let c = new_control()
+    defer std.sync.Shared.release_mutex(move c)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        provide { FaultyFs(std.sync.Shared.share(c)) } {
+            provide { Storage.Local(stores("/s")) } {
+                Storage.write(.Hot, "db/m/a", b"old")?
+                // A failed write keeps the partial, a failed sync does not.
+                plan(c, "write", "", EIO, 1)
+                assert error_of(try put("db/m/a", "new")).text == "failed to write data: write /s/db/m/a.part: input/output error"
+                assert names_in("/s/db/m")? == "a a.part"
+                plan(c, "sync", "", EIO, 1)
+                assert error_of(try put("db/m/a", "new")).text == "failed to sync staging file: sync /s/db/m/a.part: input/output error"
+                assert text_at("db/m/a")? == "old" && names_in("/s/db/m")? == "a"
+                // Without a durable name a new object goes away and a replaced one stays.
+                plan(c, "syncdir", "/m", EIO, 1)
+                assert (try put("db/m/n", "new")).is_err() && !Storage.exists(.Hot, "db/m/n")?
+                plan(c, "syncdir", "/m", EIO, 1)
+                assert (try put("db/m/a", "new")).is_err() && text_at("db/m/a")? == "new"
+            }
+        }
+    }
+}
+
+test "directories that vanish during a write" {
+    let c = new_control()
+    defer std.sync.Shared.release_mutex(move c)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        provide { FaultyFs(std.sync.Shared.share(c)) } {
+            provide { Storage.Local(stores("/s")) } {
+                plan(c, "open", "", .NotFound, 1)
+                Storage.write(.Hot, "a/b/c/1", b"1")?
+                plan(c, "open", "", .NotFound, 1)
+                put("a/b/c/2", "2")?
+                plan(c, "open", "", .NotFound, 2)
+                assert error_of(try Storage.write(.Hot, "a/b/c/1", b"1")).text == "failed to create temp file: open /s/a/b/c/.arc-0-0-0.tmp: no such file or directory"
+                // Three levels: the first walk and three more.
+                plan(c, "mkdir", "/z", .NotFound, 3)
+                Storage.write(.Hot, "x/y/z/1", b"1")?
+                plan(c, "syncdir", "/q", .NotFound, 3)
+                Storage.write(.Hot, "p/q/r/1", b"1")?
+                plan(c, "mkdir", "/w", .NotFound, 4)
+                assert error_of(try Storage.write(.Hot, "u/v/w/1", b"1")).text == "failed to create directory: mkdir /s/u/v/w: no such file or directory"
+                plan(c, "mkdir", "/w", .Denied, 1)
+                let denied = error_of(try Storage.write(.Hot, "u/v/w/1", b"1"))
+                assert denied.kind == .Denied && denied.text == "failed to create directory: mkdir /s/u/v/w: permission denied"
+            }
+        }
+    }
+}
+
+test "a directory that vanishes during a listing" {
+    let c = new_control()
+    defer std.sync.Shared.release_mutex(move c)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        provide { FaultyFs(std.sync.Shared.share(c)) } {
+            provide { Storage.Local(stores("/s")) } {
+                put_sample()?
+                plan(c, "list", "/a-b", .NotFound, 1)
+                assert Storage.list_keys(.Hot, "db")? == ["db/a/x.parquet", "db/a.txt", "db/b"]
+                plan(c, "list", "/a-b", .NotFound, 1)
+                let e = error_of(try Storage.list_strict(.Hot, "db"))
+                assert e.kind == .ListingChanged && e.text == "failed to list objects: storage changed during the listing"
+                plan(c, "list", "/a-b", .Denied, 1)
+                let denied = error_of(try Storage.list_keys(.Hot, "db"))
+                assert denied.kind == .Denied && denied.text == "failed to list files: open /s/db/a-b: permission denied"
+            }
+        }
+    }
+}
+
+// Names that the volume treats as one.
+
+fn low(p: std.path.OsPath) -> std.path.OsPath {
+    std.path.OsPath.from_str(std.text.ascii_lower_str(p.display_safe()))
+}
+
+/// A volume that ignores letter case (and, unlike a real one, stores names in lower case).
+layer FoldingFs: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(std.text.ascii_lower_str(path))? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(low(path))? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.open_mode_os(low(path), how, mode)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(std.text.ascii_lower_str(path), mode)? }
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(std.text.ascii_lower_str(r#from), std.text.ascii_lower_str(to))? }
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } { std.sys.Fs.list_lossless(std.text.ascii_lower_str(dir))? }
+    ..
+}
+
+fn check_folding() needs { Storage } fails { Error } {
+    Storage.admit_names(.Hot, "db", "cpu")?
+    Storage.write(.Hot, "db/cpu/1.parquet", b"1")?
+    for _ in 0..2 {
+        Storage.check_names(.Hot, "db", "cpu")?
+        Storage.check_names(.Hot, "db", "mem")?
+        Storage.check_names(.Hot, "other", "CPU")?
+        for refused in [try Storage.check_names(.Hot, "db", "CPU"), try Storage.admit_names(.Hot, "db", "CPU")] {
+            let e = error_of(refused)
+            assert e.kind == .MeasurementSpelling
+            assert e.text == "measurement \"CPU\" exists in storage as \"cpu\": this storage volume does not distinguish names that differ only in case, so use the existing spelling"
+        }
+        for refused in [try Storage.check_names(.Hot, "DB", "cpu"), try Storage.admit_names(.Hot, "DB", "new")] {
+            let e = error_of(refused)
+            assert e.kind == .DatabaseSpelling
+            assert e.text.starts_with("database \"DB\" exists in storage as \"db\": ")
+        }
+    }
+    // Queries, listings and probes reach data only in its own spelling.
+    assert error_of(try storage_glob(.Hot, "db", "CPU")).kind == .MeasurementSpelling
+    assert error_of(try Storage.list(.Hot, "db/CPU/")).text.starts_with("invalid prefix: measurement \"CPU\"")
+    assert error_of(try Storage.list_keys(.Hot, "DB")).kind == .DatabaseSpelling
+    assert error_of(try Storage.list_strict(.Hot, "DB/cpu")).kind == .DatabaseSpelling
+    assert error_of(try Storage.list_level(.Hot, "db/CPU")).kind == .MeasurementSpelling
+    assert error_of(try Storage.has_objects(.Hot, "db/CPU")).kind == .MeasurementSpelling
+    assert Storage.list_keys(.Hot, "db/cpu")? == ["db/cpu/1.parquet"]
+    assert error_of(try Storage.admit_names(.Hot, "..", "x")).kind == .InvalidPath
+    assert error_of(try Storage.admit_names(.Hot, "db", "../x")).kind == .InvalidPath
+}
+
+test "names on a volume that folds case" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        provide { FoldingFs } {
+            provide { Storage.Local(stores("/s")) } {
+                assert (Storage.configured(.Hot) is .Some(info)) && info.folds_case
+                check_folding()?
+            }
+        }
+    }
+}
+
+test "names on this machine's volume" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("arc-storage-")?
+        defer tmp.close() ?? ()
+        provide { Storage.Local(stores(tmp.path())) } {
+            let .Some(info) = Storage.configured(.Hot) else { assert false; return }
+            if info.folds_case {
+                check_folding()?
+                // A database made in one spelling, deleted, and made in the other.
+                std.sys.Fs.remove_tree("${tmp.path()}/db")?
+                Storage.admit_names(.Hot, "DB", "Cpu")?
+                assert error_of(try Storage.check_names(.Hot, "db", "Cpu")).kind == .DatabaseSpelling
+            } else {
+                Storage.admit_names(.Hot, "db", "cpu")?
+                Storage.write(.Hot, "db/cpu/1", b"1")?
+                Storage.write(.Hot, "db/CPU/1", b"2")?
+                Storage.check_names(.Hot, "db", "CPU")?
+                assert text_at("db/cpu/1")? == "1" && text_at("db/CPU/1")? == "2"
+            }
+        }
+    }
+}

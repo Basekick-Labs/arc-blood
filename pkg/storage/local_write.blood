@@ -1,0 +1,235 @@
+namespace storage
+
+/// What the local stores remember between calls. Paths are absolute, so one cache serves all
+/// stores. Clients choose the names in it, hence `SecureMap`.
+struct Cache {
+    /// Directories known to exist and to be durable.
+    dirs: std.SecureMap<str, bool>,
+    /// Counts forgotten directories, so a chain made while one vanished is not cached.
+    gen: u64,
+    listings: std.SecureMap<str, Listing>,
+}
+
+const MAX_CACHED_DIRS: u64 = 8192
+
+fn new_cache() -> std.sync.Shared<std.sync.Mutex<Cache>> needs { std.sys.Random } fails { std.sys.IoError } {
+    std.sync.Shared.new_mutex(Cache { dirs: std.SecureMap.new()?, gen: 0, listings: std.SecureMap.new()? })
+}
+
+/// Whether creating an entry failed because its directory was removed meanwhile. macOS also
+/// reports `Invalid` for that.
+fn dir_gone(kind: std.sys.IoKind) -> bool { kind == .NotFound || (std.os.macos() && kind == .Invalid) }
+
+/// `gone` means that a directory of the path vanished and walking it again can help.
+priv struct DirError { error: Error, gone: bool }
+
+fn parent_of(path: str) -> str { std.path.parent(path) ?? "/" }
+
+/// Writes through a temporary file, a rename and a directory sync.
+fn local_write(cache: std.sync.Shared<std.sync.Mutex<Cache>>, root: Root, path: str, body: [u8])
+    needs { std.sys.Fs } fails { Error } {
+    let dir = parent_of(path)
+    ensure_dir(cache, root, dir)?
+    let (tmp, fd) = open_temp(cache, root, dir)?
+    errdefer remove_quiet(tmp)
+    let wrote = try std.sys.Fs.write_all(fd, body)
+    if wrote is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail os_error("failed to write temp file", "write", tmp, e.kind)
+    }
+    sync_and_close(move fd, tmp, "temp file")?
+    if (try std.sys.Fs.rename(tmp, path)) is .Err(e) {
+        fail os_error("failed to rename temp file", "rename $tmp", path, e.kind)
+    }
+    // The rename took the temporary name away, so the cleanup above finds nothing. The file stays:
+    // it can be the only copy of the rows, or have replaced an older version.
+    sync_dir(dir)?
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? () }
+
+priv fn open_temp(cache: std.sync.Shared<std.sync.Mutex<Cache>>, root: Root, dir: str) -> (str, std.os.Fd)
+    needs { std.sys.Fs } fails { Error } {
+    match move (try create_temp(dir)) {
+        .Ok(made) => return move made,
+        .Err(e) => if !dir_gone(e.kind) { fail os_error("failed to create temp file", "open", e.path, e.kind) },
+    }
+    forget_dir(cache, root, dir)
+    ensure_dir(cache, root, dir)?
+    match move (try create_temp(dir)) {
+        .Ok(made) => move made,
+        .Err(e) => fail os_error("failed to create temp file", "open", e.path, e.kind),
+    }
+}
+
+/// A new `.arc-*.tmp` file, readable by the owner only.
+priv fn create_temp(dir: str) -> (str, std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tries: u64 = 0
+    loop {
+        let (pid, nonce) = std.sys.Fs.temp_seed(dir)
+        let path = "$dir/.arc-$pid-$nonce-$tries.tmp"
+        match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)) {
+            .Ok(fd) => return (path, move fd),
+            .Err(e) => {
+                tries += 1
+                if e.kind != .Exists || tries == 10000 { fail std.sys.IoError { kind: e.kind, path } }
+            },
+        }
+    }
+}
+
+priv fn sync_and_close(move fd: std.os.Fd, path: str, what: str) needs { std.sys.Fs } fails { Error } {
+    let synced = try std.sys.Fs.sync(fd, .Stable)
+    let closed = try std.sys.Fs.close(move fd)
+    if synced is .Err(e) { fail os_error("failed to sync $what", "sync", path, e.kind) }
+    if closed is .Err(e) { fail os_error("failed to close $what", "close", path, e.kind) }
+}
+
+/// Opens `<path>.part`, empty.
+fn open_staging(cache: std.sync.Shared<std.sync.Mutex<Cache>>, root: Root, path: str) -> std.os.Fd
+    needs { std.sys.Fs } fails { Error } {
+    let dir = parent_of(path)
+    let part = "$path$PART_SUFFIX"
+    ensure_dir(cache, root, dir)?
+    match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .Truncate, 0o600)) {
+        .Ok(fd) => return move fd,
+        .Err(e) => if !dir_gone(e.kind) { fail os_error("failed to create staging file", "open", part, e.kind) },
+    }
+    forget_dir(cache, root, dir)
+    ensure_dir(cache, root, dir)?
+    match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .Truncate, 0o600)) {
+        .Ok(fd) => move fd,
+        .Err(e) => fail os_error("failed to create staging file", "open", part, e.kind),
+    }
+}
+
+/// Publishes a staged file. The caller still has the source, so when the name cannot be made
+/// durable a new object is removed again; one that replaced an older version stays.
+fn commit_staging(path: str, move fd: std.os.Fd) needs { std.sys.Fs } fails { Error } {
+    let part = "$path$PART_SUFFIX"
+    let synced = try std.sys.Fs.sync(fd, .Stable)
+    let closed = try std.sys.Fs.close(move fd)
+    if synced is .Err(e) {
+        // After a failed sync the bytes read back may not be the bytes on disk: no resume.
+        remove_quiet(part)
+        fail os_error("failed to sync staging file", "sync", part, e.kind)
+    }
+    if closed is .Err(e) { fail os_error("failed to close staging file", "close", part, e.kind) }
+    // Looked up as late as possible: another writer may have committed the key meanwhile.
+    let existed = (try std.sys.Fs.stat(path)).is_ok()
+    if (try std.sys.Fs.rename(part, path)) is .Err(e) {
+        fail os_error("failed to promote staging file", "rename $part", path, e.kind)
+    }
+    if (try sync_dir(parent_of(path))) is .Err(e) {
+        if !existed { remove_quiet(path) }
+        fail e.clone()
+    }
+}
+
+/// Makes the names in `dir` durable. Some network mounts cannot sync a directory at all; there is
+/// nothing to wait for on those.
+priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { Error } {
+    if (try sync_dir_io(dir)) is .Err(e) { fail sync_dir_error(dir, e.kind) }
+}
+
+priv fn sync_dir_io(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))) {
+        .Ok(_) => {},
+        .Err(e) => match e.kind {
+            .Invalid => {},
+            .Other { code } => if code != std.os.ENOTSUP && code != std.os.ENOSYS { fail e.clone() },
+            _ => fail e.clone(),
+        },
+    }
+}
+
+priv fn sync_dir_error(dir: str, kind: std.sys.IoKind) -> Error {
+    os_error("failed to sync directory $dir", if kind == .NotFound { "open" } else { "sync" }, dir, kind)
+}
+
+/// Creates `dir` below the root, durably, unless it is known to be there.
+///
+/// Removers climb from the leaf to the root and take each level once, so walking the path again
+/// once per level outlasts one of them.
+fn ensure_dir(cache: std.sync.Shared<std.sync.Mutex<Cache>>, root: Root, dir: str)
+    needs { std.sys.Fs } fails { Error } {
+    let left = levels_below(root, dir)
+    loop {
+        match (try create_durable(cache, root, dir)) {
+            .Ok(_) => return,
+            .Err(e) => {
+                if !e.gone || left == 0 { fail e.error.clone() }
+                left -= 1
+                forget_dir(cache, root, dir)
+            },
+        }
+    }
+}
+
+priv fn levels_below(root: Root, dir: str) -> u64 {
+    let n: u64 = 1
+    for i in root.prefix.len()..dir.len() { if dir.byte(i) == '/' { n += 1 } }
+    n
+}
+
+/// Creates each missing level from the top and syncs its parent, also for a level that exists:
+/// another process may have made it without that sync.
+priv fn create_durable(cache: std.sync.Shared<std.sync.Mutex<Cache>>, root: Root, dir: str)
+    needs { std.sys.Fs } fails { DirError } {
+    let chain: Vec<str> = []
+    let gen = cache.with_mutex { mut c =>
+        let d = dir.clone()
+        while d.len() > root.dir.len() && !c.dirs.contains(d) {
+            chain.push(d.clone())
+            d = parent_of(d)
+        }
+        c.gen
+    }
+    for i in 0..chain.len() {
+        let d = chain[chain.len() - 1 - i]
+        make_level(d)?
+        let up = parent_of(d)
+        if (try sync_dir_io(up)) is .Err(e) {
+            fail DirError { error: sync_dir_error(up, e.kind), gone: dir_gone(e.kind) }
+        }
+    }
+    cache.with_mutex { mut c =>
+        if c.gen == gen {
+            for d in chain {
+                if c.dirs.len() >= MAX_CACHED_DIRS { c.dirs.clear() }
+                c.dirs.insert(d.clone(), true)
+            }
+        }
+    }
+}
+
+priv fn make_level(d: str) needs { std.sys.Fs } fails { DirError } {
+    let .Err(made) = try std.sys.Fs.create_dir_mode(d, 0o700) else { return }
+    if made.kind != .Exists {
+        fail DirError { error: os_error("failed to create directory", "mkdir", d, made.kind), gone: dir_gone(made.kind) }
+    }
+    let not_a_dir = DirError {
+        error: Error { kind: .Other, text: "failed to create directory: $d exists and is not a directory" },
+        gone: false,
+    }
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(d))) {
+        .Ok(st) => if st.kind != .Dir { fail not_a_dir },
+        .Err(e) => {
+            // A link to nothing stays a failure. Otherwise the directory went away just now.
+            if (try std.sys.Fs.stat(d)) is .Ok(l) { if l.kind != .Dir { fail not_a_dir } }
+            fail DirError { error: os_error("failed to create directory", "stat", d, e.kind), gone: dir_gone(e.kind) }
+        },
+    }
+}
+
+/// Drops `dir` and its parents from the cache: any of them may be the one that vanished.
+priv fn forget_dir(cache: std.sync.Shared<std.sync.Mutex<Cache>>, root: Root, dir: str) {
+    cache.with_mutex { mut c =>
+        let d = dir.clone()
+        while d.len() > root.dir.len() {
+            let _ = c.dirs.remove(d)
+            d = parent_of(d)
+        }
+        c.gen += 1
+    }
+}

@@ -1,0 +1,150 @@
+namespace storage
+
+// macOS volumes, among others, treat `cpu` and `CPU` as one directory. A write, query or delete
+// under either name would then act on the same files, while permissions compare names exactly. So
+// a name is accepted only in the spelling it has on disk. The volume decides whether two names are
+// the same; nothing here folds names itself.
+
+/// The names in a directory, sorted, and when they were read.
+struct Listing { modified: std.time.Timestamp, taken: std.time.Timestamp, names: Vec<str> }
+
+const MAX_LISTINGS: u64 = 4096
+
+/// A listing is trusted only if it was read this long after the directory last changed: a removal
+/// and a creation within one tick of the volume's clock leave the time unchanged.
+const LISTING_TRUST_NS: i64 = 2_000_000_000
+
+/// Whether the volume of `dir` folds letter case and Unicode forms. Both when it cannot tell: the
+/// check never refuses anything on a volume that folds nothing.
+fn probe_folding(dir: str) -> (bool, bool) needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(dir)
+    let scratch = join(dir, ".arc-namefold-$pid-$nonce")
+    let probed = try {
+        std.sys.Fs.create_dir_mode(scratch, 0o700)?
+        (folds(scratch, "case-probe", "CASE-PROBE")?, folds(scratch, "norm-\u{e9}", "norm-e\u{301}")?)
+    }
+    std.sys.Fs.remove_tree(scratch) ?? ()
+    match probed {
+        .Ok(r) => r,
+        .Err(_) => (true, true),
+    }
+}
+
+priv fn folds(dir: str, made: str, other: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/$made"), .CreateNew, 0o600)?
+    std.sys.Fs.close(move fd)?
+    match (try std.sys.Fs.stat("$dir/$other")) {
+        .Ok(_) => true,
+        .Err(e) => if e.kind == .NotFound { false } else { fail e.clone() },
+    }
+}
+
+/// Checks database and measurement from the root down. The result says whether one of them does
+/// not exist; nothing below that one is checked.
+fn check_spelling(cache: std.sync.Shared<std.sync.Mutex<Cache>>, root: Root, segments: Vec<str>) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let parent = root.dir.clone()
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        let found = match (try spelling_on_disk(cache, parent, seg)) {
+            .Ok(f) => f.clone(),
+            .Err(e) => fail Error { kind: .Other, text: os_text("open", e.path, e.kind) },
+        }
+        let .Some(on_disk) = found else { return true }
+        if on_disk != seg {
+            let what = if i == 0 { "database" } else { "measurement" }
+            fail Error {
+                kind: if i == 0 { .DatabaseSpelling } else { .MeasurementSpelling },
+                text: "$what ${quoted(seg)} exists in storage as ${quoted(on_disk)}: this storage volume does not distinguish names that differ only in case, so use the existing spelling",
+            }
+        }
+        parent = join(parent, seg)
+    }
+    false
+}
+
+priv fn quoted(s: str) -> str { std.json.encode(s) }
+
+/// The name of the entry the volume finds for `seg`, or `None`.
+priv fn spelling_on_disk(cache: std.sync.Shared<std.sync.Mutex<Cache>>, parent: str, seg: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    // Another first write can create the entry between the listing and the lookup, so look twice.
+    for _ in 0..2 {
+        match list_and_find(cache, parent, seg)? {
+            .Absent => return .None,
+            .Named(name) => return .Some(name),
+            .Unlisted => {},
+        }
+    }
+    .Some("(another spelling)")
+}
+
+priv enum Found { Absent, Named(str), Unlisted }
+
+priv fn list_and_find(cache: std.sync.Shared<std.sync.Mutex<Cache>>, parent: str, seg: str) -> Found
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    // Followed: the time of a link never changes.
+    let modified = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(parent))) {
+        .Ok(st) => st.modified,
+        .Err(e) => { if e.kind == .NotFound { return .Absent }; fail e.clone() },
+    }
+    let known = cache.with_mutex { mut c =>
+        match c.listings.get_view(parent) {
+            .Some(l) => l.modified == modified && l.taken.ns - modified.ns >= LISTING_TRUST_NS && has_name(l.names, seg),
+            .None => false,
+        }
+    }
+    if known { return .Named(seg.clone()) }
+    let taken = std.sys.Clock.wall()
+    let names = match (try std.sys.Fs.list_lossless(parent)) {
+        .Ok(found) => found.entries.map({ e => e.name.clone() }),
+        .Err(e) => { if e.kind == .NotFound { return .Absent }; fail e.clone() },
+    }
+    names.sort()
+    let listed = has_name(names, seg)
+    let found = if listed { Found.Named(seg.clone()) } else { find_alias(parent, seg, names)? }
+    cache.with_mutex { mut c =>
+        if c.listings.len() >= MAX_LISTINGS { c.listings.clear() }
+        c.listings.insert(parent.clone(), Listing { modified, taken, names: names.clone() })
+    }
+    found
+}
+
+priv fn has_name(names: Vec<str>, seg: str) -> bool {
+    (try std.slice.binary_search_by(names, { n => std.Ord.cmp(n, seg) })).is_ok()
+}
+
+/// The entry that is the same file as `parent/seg`. Likely candidates come first.
+priv fn find_alias(parent: str, seg: str, names: Vec<str>) -> Found needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = match (try std.sys.Fs.stat(join(parent, seg))) {
+        .Ok(st) => st.file_id(),
+        .Err(e) => { if e.kind == .NotFound { return .Absent }; fail e.clone() },
+    }
+    for likely in [true, false] {
+        for name in names {
+            if std.text.eq_ignore_ascii_case(name, seg) != likely { continue }
+            if (try std.sys.Fs.stat(join(parent, name))) is .Ok(st) {
+                if st.file_id() == target { return .Named(name.clone()) }
+            }
+        }
+    }
+    .Unlisted
+}
+
+/// Lets the volume decide which spelling exists: creates both directories, then checks again. They
+/// are not remembered as durable; the write that follows takes care of that.
+fn admit_spelling(cache: std.sync.Shared<std.sync.Mutex<Cache>>, root: Root, database: str, measurement: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    validate_key_segment(database)?
+    validate_key_segment(measurement)?
+    let names: Vec<str> = [database.clone(), measurement.clone()]
+    if !check_spelling(cache, root, names)? { return }
+    let dir = "${root.prefix}$database/$measurement"
+    if (try make_dirs(dir)) is .Err(first) {
+        let what = "create $database/$measurement"
+        if !dir_gone(first.kind) { fail os_error(what, "mkdir", first.path, first.kind) }
+        // A database delete removed a level meanwhile. Once more; the check below still runs.
+        if (try make_dirs(dir)) is .Err(e) { fail os_error(what, "mkdir", e.path, e.kind) }
+    }
+    let _ = check_spelling(cache, root, names)?
+}
