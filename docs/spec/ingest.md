@@ -188,7 +188,7 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 
 ## 11. Between units
 
-Exports: `Batch { time, columns }` and `Column { name, tag, values, valid }`, `Points` for formats that make points (section 3), `Drop.other` for a reason of their own (section 3; `values` is `parquet.Column.Values`, so a format that fills one depends on `parquet`); `write(db, measurement, batch)`, failing with refusal, content refusal, closing, schema churn or other; `flush_all`, `flush_scope(db, measurement)`, which waits; the answer texts, the measurement check and the body decoding of section 1.
+Exports: `Batch { time, columns }` and `Column { name, tag, values, valid }` (section 3; `values` is `parquet.Column.Values`, so a format that fills one depends on `parquet`); `Points`, for formats that make points (section 3), and `Drop.other`, for a reason in their own words; `write(db, measurement, batch)`, failing with refusal, content refusal, closing, schema churn or other; `flush_all`, `flush_scope(db, measurement)`, which waits; the answer texts, the measurement check and the body decoding of section 1.
 
 Needs:
 - storage: `put(key, bytes)`, visible when it returns, never half written.
