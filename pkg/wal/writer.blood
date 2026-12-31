@@ -81,6 +81,25 @@ pub struct WriteCounts {
     pub ack_timeouts: u64,
     /// Refused writes whose retraction found no place in the queue. They stay pending.
     pub failed_retractions: u64,
+    /// Entries refused because their payload was too large.
+    pub oversized: u64,
+    /// A durable write was refused because of the disk, and no sync has worked since.
+    pub ack_failing: bool,
+    /// Passes of the recovery that replayed an entry or deleted a file, and the rows they handed back.
+    /// Rows count again when their flush fails and they are replayed once more.
+    pub recoveries: u64,
+    pub recovered_rows: u64,
+    /// Files that an intent named and that were in storage, so their rows were not replayed.
+    pub adopted: u64,
+    /// Files set aside; the entries that this process wrote to them and that were not finished; and the
+    /// damaged entries of files that were set aside because of those alone.
+    pub set_aside: u64,
+    pub released: u64,
+    pub damaged: u64,
+    /// Entries read in spite of a damaged length, each time their file is read.
+    pub repaired: u64,
+    /// The last pass left a file with an entry of which some rows were stored.
+    pub partly_stored: bool,
 }
 
 /// The log of one directory. `open` makes one, `run_writer` and `run_syncer` do its work in two
@@ -225,6 +244,7 @@ priv fn tell(move to: std.sync.Sink<Result<(), Failure>>, answer: Result<(), Fai
 }
 
 const CLOSED: str = "WAL writer is closed"
+const UNNEEDED: str = "not needed any more"
 
 /// Nobody will write the item.
 priv fn refuse(move item: Item) {
@@ -240,6 +260,7 @@ fn append_entry(log: Log, database: str, payload: [u8], rows: u64) -> Token need
         fail append_error(durable, .Other, "database name too long: ${database.len()} bytes")
     }
     if payload.len() > max_payload(database) {
+        log.state.with({ mut s => s.counts.oversized += 1 })
         let size = TRACKED_LEN + 3 + database.len() + payload.len()
         fail append_error(durable, .TooLarge, "WAL payload exceeds maximum allowed size: tracked size $size exceeds limit $MAX_PAYLOAD")
     }
@@ -272,6 +293,7 @@ fn append_entry(log: Log, database: str, payload: [u8], rows: u64) -> Token need
     }
     let marks = log.state.with({ mut s => {
         if refused.why == TIMED_OUT { s.counts.ack_timeouts += 1 }
+        if refused.why != CLOSED && refused.why != UNNEEDED { s.counts.ack_failing = true }
         if refused.written { settle(mut s.ledger, [token.clone()]) } else {
             close_account(mut s.ledger, token)
             []
@@ -515,7 +537,7 @@ priv fn write_item(log: Log, mut a: Active, move item: Item, mut asked: u64) nee
     // Stored or refused while it waited in the queue. In a file it could only do harm: a crash before
     // its checkpoint would store the rows twice. And the checkpoints behind it get to the disk sooner.
     if token is .Some(t) && log.state.with({ mut s => is_over(s.ledger, t) }) {
-        match move answer { .Some(to) => tell(move to, .Err(Failure { why: "not needed any more", written: false })), .None => {} }
+        match move answer { .Some(to) => tell(move to, .Err(Failure { why: UNNEEDED, written: false })), .None => {} }
         return
     }
     if (try append_or_rotate(log, mut a, bytes)) is .Err(e) {
@@ -655,6 +677,7 @@ priv fn sync_now(log: Log, side: SyncSide) needs { std.sys.Fs, std.Log } {
             s.counts.failed_syncs += 1
             if s.sync_error.is_none() { s.sync_error = failure.clone() }
         }
+        if s.sync_error.is_none() { s.counts.ack_failing = false }
         let answer: Result<(), Failure> = match s.sync_error { .Some(why) => .Err(Failure { why: why.clone(), written: true }), .None => .Ok(()) }
         let all: Vec<Waiter> = []
         std.mem.swap(mut all, mut s.waiters)
@@ -679,7 +702,16 @@ pub layer Wal.Local(move log: std.sync.Shared<Log>): Wal needs { std.sys.Clock, 
     }
     fn mark_flushed(tokens: [Token]) fails { Error } { std.sync.Shared.with(own, { l => try mark(l, tokens) })? }
     fn flush_failed(tokens: [Token]) { std.sync.Shared.with(own, { l => fail_tokens(l, tokens) }) }
-    fn retract(tokens: [Token]) fails { Error } { std.sync.Shared.with(own, { l => try mark(l, tokens) })? }
+    fn retract(tokens: [Token]) fails { Error } {
+        std.sync.Shared.with(own, { l =>
+            // A caller that stops waiting counts too.
+            let done = false
+            defer if !done { l.state.with({ mut s => s.counts.failed_retractions += 1 }) }
+            let r = try mark(l, tokens)
+            done = r.is_ok()
+            r
+        })?
+    }
     fn record_intent(path: str, size: u64, tokens: [Token]) fails { Error } {
         std.sync.Shared.with(own, { l => try write_intent(l, path, size, tokens) })?
     }
