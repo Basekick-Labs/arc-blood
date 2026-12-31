@@ -101,7 +101,10 @@ Blood cannot recover from a trap: it ends the process (exit 101), where Go answe
 ## 7. CORS and encoded bodies
 
 - Preflight: 204, `Vary: Access-Control-Request-Method, Access-Control-Request-Headers, Origin`, no security headers [O]. Header lists: `server.go`, CORS config, verbatim. `Access-Control-Expose-Headers: X-Arc-Visible,X-Arc-Visible-Reason,X-Arc-Freshness,X-Arc-Freshness-Reason,X-Arc-Freshness-Wait-Ms` [O].
-- A `Content-Encoding` other than `identity` is 415, except on `/write`, `/api/v2/write` and `/api/v1/write/{line-protocol,prometheus,msgpack,tle}` (`request_encoding.go`) [R; one 415 O].
+- A `Content-Encoding` other than `identity` is 415, except on `/write`, `/api/v2/write` and `/api/v1/write/{line-protocol,prometheus,msgpack,tle}` (`request_encoding.go`) [O]. Letter case and one slash at the end do not matter; every `Content-Encoding` line counts, and `identity, identity` is refused [O].
+- Both come before the token and are neither counted nor logged [O]. A body over the limit of section 8 needs a valid token first, so without one it gets 401 [O].
+- Other answers to a request with `Origin` have `Access-Control-Allow-Origin: *` and the exposed headers, or only `Vary: Origin` for an `OPTIONS` that names no method. A request that could not be read (400, 413, 431) gets none [O].
+- In the port both answers come at once when the body is chunked or longer than 64 KiB. The rest of it is thrown away for up to 2 s, then the connection closes, and requests after it are dropped. A client that reads only after it has sent everything may see an error instead of the answer. Go reads the body first and keeps the connection. A body that needs a token (see above) is read after the token was checked.
 
 ## 8. Unauthenticated body limit (`unauth_body_limit.go`) [R]
 
