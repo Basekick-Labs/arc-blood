@@ -24,6 +24,8 @@ pub struct Upload {
     ids: Vec<str> = []
     /// How many ids of blocks are used up. It never goes back, also after a failure.
     used: u64 = 0
+    /// Whether the last request can have been sent.
+    sent: bool = false
 }
 
 pub const MAX_BLOCKS: u64 = 50_000
@@ -39,7 +41,8 @@ pub fn begin(a: Access, key: str, content_type: str, mark: str) -> Upload needs 
     Upload { key: key.clone(), content_type: content_type.clone(), mark: mark.clone(), over }
 }
 
-/// For requests after which no content can be seen: a block, or a void.
+/// For requests after which no content can be seen: a block, or a void. A void that comes late can still end an upload that
+/// has begun since; that one then fails as if somebody else had written.
 fn harmless(f: store_http.Failure) -> store_http.Failure {
     let sure = f.clone()
     sure.unsure = false
@@ -66,34 +69,31 @@ pub fn Upload.push(mut u: Upload, a: Access, body: [u8]) needs { http.Client, st
 /// Whether no block is stored yet.
 pub fn Upload.is_empty(u: Upload) -> bool { u.ids.is_empty() }
 
-/// Makes the object appear. When the store gives no clear answer, this upload is ended as in [[settle]] and the object is
-/// looked up. Success means that it is stored, or was: someone may have replaced or deleted it since.
+/// Makes the object appear. After every other answer this upload is ended as in [[settle]], and the object is looked up.
+/// Success means that it is stored, or was: someone may have replaced or deleted it since.
 ///
 /// Fails with the code [[CHANGED]] when the key is not as it was at [[begin]]: somebody else wrote or deleted the object, or
-/// ended all uploads.
+/// ended all uploads. Ending this one gives the object of the other a new version, see [[settle]].
 ///
 /// `alone` says that nobody else writes or deletes this key until this returns. Then an object that is not
 /// there was never there, and the failure is not `unsure`. Otherwise it could have been stored, read by
-/// someone and deleted or replaced, also with the code [[CHANGED]]. After a failure with `unsure`, ask [[settle]] before looking again.
-pub fn Upload.complete(u: Upload, a: Access, alone: bool) needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { store_http.Failure } {
-    let over = u.over.clone()
-    if u.ids.is_empty() && over.is_empty() {
-        let blocks = blocks_of(a, u.key) catch { f => fail harmless(f) }
-        let made = make_void(a, u.key, "", mut blocks) catch { f => fail harmless(f) }
-        let .Some(v) = made else { fail changed() }
-        over = v
-    }
-    let headers: Vec<(str, str)> = [("x-ms-blob-content-type", u.content_type.clone()), ("x-ms-meta-$UPLOAD_MARK", u.mark.clone()), condition(over)]
-    let why = match move (try commit(a, u.key, "Uncommitted", u.ids, headers)) { .Ok(_) => return, .Err(f) => f }
-    let late = is_changed(why)
-    // The store would refuse a second copy of the request for the same reason.
-    if !why.unsure && !late { fail why }
-    // An earlier try can have done it, and then this one is refused. And when the condition was not met now, it can be
-    // later, while the blocks are open. From here on the commit cannot happen any more.
+/// someone and deleted or replaced, also with the code [[CHANGED]]. After a failure with `unsure`, ask [[settle]] before
+/// looking again.
+pub fn Upload.complete(mut u: Upload, a: Access, alone: bool) needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { store_http.Failure } {
+    let before = u.sent
+    let why = match move (try u.finish(a)) { .Ok(_) => return, .Err(f) => f }
+    if is_changed(why) { why.code = CHANGED.clone() }
+    // A copy of a request that was refused can work later: once a lease ends or a right is given, or when the object of
+    // somebody else is gone.
+    let open = before || u.sent && (why.unsure || why.what == .Refused || why.what == .BadAnswer)
+    // Nothing was sent, not even a void.
+    if !open && !u.ids.is_empty() { fail why }
     if (try settle(a, u.key)) is .Err {
-        why.unsure = true
+        why.unsure = open
         fail why
     }
+    if !open { fail why }
+    // From here on the last request cannot work any more.
     match move (try see(a, u.key)) {
         .Ok(.Some(s)) => if s.head.mark == u.mark { return }
         .Ok(.None) => {}
@@ -103,8 +103,29 @@ pub fn Upload.complete(u: Upload, a: Access, alone: bool) needs { http.Client, s
         }
     }
     why.unsure = !alone
-    if late { why.code = CHANGED.clone() }
     fail why
+}
+
+/// The last request. For an empty object at a key without one, a void is made before.
+priv fn Upload.finish(mut u: Upload, a: Access) needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { store_http.Failure } {
+    let over = if u.ids.is_empty() && u.over.is_empty() { void_at(a, u.key) catch { f => fail harmless(f) } } else { u.over.clone() }
+    let headers: Vec<(str, str)> = [("x-ms-blob-content-type", u.content_type.clone()), ("x-ms-meta-$UPLOAD_MARK", u.mark.clone()), condition(over)]
+    u.sent = true
+    let _ = commit(a, u.key, "Uncommitted", u.ids, headers)?
+}
+
+/// The version of a void at a key without an object. It can be one that is there already.
+fn void_at(a: Access, key: str) -> str needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { store_http.Failure } {
+    for _ in 0u64..MAX_ROUNDS {
+        let blocks = blocks_of(a, key)?
+        if make_void(a, key, "", mut blocks)? is .Some(v) { return v }
+        // An earlier try can have made it, and its answer was lost.
+        if see(a, key)? is .Some(s) {
+            if !s.void { fail changed() }
+            return s.head.etag.clone()
+        }
+    }
+    fail restless()
 }
 
 /// Somebody else was faster.
@@ -136,7 +157,7 @@ priv const COMMIT: http.ClientTimeout = http.ClientTimeout { connect_ms: 5_000, 
 
 /// Ends the upload, and with it all others to the key, as [[settle]] does.
 pub fn Upload.abort(u: Upload, a: Access) needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { store_http.Failure } {
-    if u.used > 0 { settle(a, u.key)? }
+    if u.used > 0 || u.sent { settle(a, u.key)? }
 }
 
 /// Ends every upload to `key` that began earlier, so that none of them can appear any more, and what [[head]] says next is
@@ -155,8 +176,10 @@ pub fn settle(a: Access, key: str) needs { http.Client, std.sys.Clock, std.sys.R
     for _ in 0u64..MAX_ROUNDS {
         if settle_once(a, key)? { return }
     }
-    fail store_http.Failure { what: .BadAnswer, message: "somebody else goes on writing to the key" }
+    fail restless()
 }
+
+fn restless() -> store_http.Failure { store_http.Failure { what: .BadAnswer, message: "somebody else goes on writing to the key, or its open blocks have ids of different lengths" } }
 
 /// A Parquet file without rows. Its only column is `time`, in microseconds of UTC, as in the files of ingest.
 const NO_ROWS: str = "UEFSMRUCGSw1ABgNZHVja2RiX3NjaGVtYRUCABUEJQIYBHRpbWUlFEyMERwsAAAAAAAWABkMKChEdWNrREIgdmVyc2lvbiB2MS41LjYgKGJ1aWxkIDA2OWNjOWY5YjUpGRwcAAAAYgAAAFBBUjE="
