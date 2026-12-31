@@ -1,0 +1,210 @@
+/// The line-protocol endpoints: `/write` (InfluxDB 1.x), `/api/v2/write` (2.x) and Arc's own, with
+/// flush, stats and health.
+namespace ingest
+
+const WRITE_V1: u32 = 300
+const WRITE_V2: u32 = 301
+const WRITE_NATIVE: u32 = 302
+const FLUSH: u32 = 303
+const STATS: u32 = 304
+const HEALTH: u32 = 305
+
+pub const FIRST_ROUTE: u32 = WRITE_V1
+pub const LAST_ROUTE: u32 = HEALTH
+
+pub fn routes(mut b: server.Routes) fails { server.RouteError } {
+    b.add(.Post, "/write", WRITE_V1, .WriteAnywhere)?
+    b.add(.Post, "/api/v2/write", WRITE_V2, .WriteAnywhere)?
+    b.add(.Post, "/api/v1/write/line-protocol", WRITE_NATIVE, .WriteAnywhere)?
+    b.add(.Post, "/api/v1/write/line-protocol/flush", FLUSH, .Admin)?
+    b.add(.Get, "/api/v1/write/line-protocol/stats", STATS, .Authenticated)?
+    b.add(.Get, "/api/v1/write/line-protocol/health", HEALTH, .Authenticated)?
+}
+
+/// Whether a caller may write to one measurement. The route only asked whether it may write to
+/// anything. Supplied by the app from `pkg/auth`; there is no default on purpose.
+pub shareable service WriteCheck {
+    fn may_write(caller: server.Caller, database: str, measurement: str) -> bool;
+}
+
+/// Lets everything through: for `auth.enabled = false` and for tests.
+pub layer WriteCheck.Open: WriteCheck {
+    fn may_write(_caller: server.Caller, _database: str, _measurement: str) -> bool { true }
+}
+
+/// The handlers of [[routes]].
+pub shareable service LineProtocol {
+    fn handle(mut req: server.Request) -> server.Response;
+}
+
+@derive(Copy)
+priv struct Counters { requests: u64 = 0, records: u64 = 0, bytes: u64 = 0, compressed: u64 = 0, errors: u64 = 0 }
+
+priv fn new_counters() -> std.sync.Shared<std.sync.Mutex<Counters>> { std.sync.Shared.new_mutex(Counters {}) }
+
+priv fn end_counters(move c: std.sync.Shared<std.sync.Mutex<Counters>>) { std.sync.Shared.release_mutex(move c) }
+
+/// How long the flush route waits; Go's bound for a flush barrier.
+const FLUSH_WAIT_NS: u64 = 30_000_000_000
+
+/// `max_payload` is `server.max_payload_size` in bytes.
+pub layer LineProtocol.Live(max_payload: u64): LineProtocol needs { Buffer, WriteCheck, std.sys.Clock, std.sys.Random, std.Log } {
+    let counters: std.sync.Shared<std.sync.Mutex<Counters>> = new_counters()
+    defer end_counters(move counters)
+
+    fn handle(mut req: server.Request) -> server.Response {
+        match req.route_id {
+            WRITE_V1 | WRITE_V2 | WRITE_NATIVE => {
+                let r = write_request(req, body_cap(max_payload))
+                counters.with_mutex { mut c =>
+                    c.requests += 1
+                    c.records += r.records
+                    c.bytes += r.bytes
+                    c.compressed += r.compressed
+                    if r.status != 204 { c.errors += 1 }
+                }
+                if r.status == 204 { server.Response.empty(204) } else { server.Response.json(r.status, r.body) }
+            }
+            FLUSH => match move (try Buffer.flush_all(.All, FLUSH_WAIT_NS)) {
+                .Ok(_) => server.Response.json(200, r#"{"message":"All buffers flushed","status":"success"}"#),
+                .Err(e) => server.Response.json(500, error_json("Flush failed: ${e.message}")),
+            },
+            STATS => {
+                let text = counters.with_mutex { mut c =>
+                    "{\"stats\":{\"total_bytes\":${c.bytes},\"total_bytes_gzipped\":${c.compressed},\"total_errors\":${c.errors},\"total_records\":${c.records},\"total_requests\":${c.requests}},\"status\":\"success\"}"
+                }
+                server.Response.json(200, text)
+            }
+            _ => server.Response.json(200, r#"{"service":"line_protocol_writer","status":"healthy"}"#),
+        }
+    }
+}
+
+/// An answer and what it adds to the counters.
+priv struct Answer {
+    status: u16
+    body: str = ""
+    bytes: u64 = 0
+    compressed: u64 = 0
+    records: u64 = 0
+}
+
+priv fn refuse(status: u16, message: str) -> Answer { Answer { status, body: error_json(message) } }
+
+const WAIT_ELSEWHERE: str = "x-arc-wait is supported only on /api/v1/write/msgpack and /api/v1/write/line-protocol; nothing was written"
+const WAIT_VALUE: str = "invalid x-arc-wait value: the only value is \"visible\"; nothing was written"
+const WAIT_OFF: str = "x-arc-wait is disabled. Set ingest.wait_visible_enabled=true in arc.toml to enable it; nothing was written"
+
+const PROTOCOL: str = "Line protocol"
+
+/// Checks in Go Arc's order (docs/spec/ingest.md, section 1); the first that fails answers.
+priv fn write_request(req: server.Request, cap: u64) -> Answer needs { Buffer, WriteCheck, std.sys.Clock, std.sys.Random, std.Log } {
+    let native = req.route_id == WRITE_NATIVE
+    let wait = req.header("x-arc-wait") ?? ""
+    if !wait.is_empty() {
+        if !native { return refuse(400, WAIT_ELSEWHERE) }
+        return if wait == "visible" { refuse(403, WAIT_OFF) } else { refuse(400, WAIT_VALUE) }
+    }
+    let query = req.raw_query()
+    let database = req.header("x-arc-database") ?? ""
+    if database.is_empty() && !native {
+        database = std.text.from_utf8_lossy(query_value(query, if req.route_id == WRITE_V1 { "db" } else { "bucket" }))
+    }
+    if database.is_empty() { database = "default" }
+    if !gocompat.is_database_name(database) { return refuse(400, BAD_DATABASE) }
+    let given = query_value(query, "precision")
+    let precision: Precision = .Ns
+    if given.len() > 0 {
+        let .Some(p) = Precision.parse(std.text.from_utf8_lossy(given)) else { return refuse(400, bad_precision(given)) }
+        precision = p
+    }
+    let raw = req.body.view_of()
+    let packed = raw.len() >= 4 && (raw[0] == 0x1f && raw[1] == 0x8b || raw[0] == 0x28 && raw[1] == 0xb5 && raw[2] == 0x2f && raw[3] == 0xfd)
+    let decoded = match move (try decode_body(raw, cap)) {
+        .Ok(d) => d,
+        .Err(e) => { let a = refuse(if e.too_large { 413 } else { 400 }, e.message); a.bytes = raw.len(); return a },
+    }
+    let a = match move decoded {
+        .Some(body) => write_body(req.caller, database, precision, body),
+        .None => write_body(req.caller, database, precision, raw),
+    }
+    a.bytes = raw.len()
+    if packed { a.compressed = raw.len() }
+    a
+}
+
+/// The first value of a query parameter as fasthttp reads it: `+` is a space, and a `%` without
+/// two hex digits stays. Bytes, because the answer quotes what is not UTF-8.
+priv fn query_value(query: str, name: str) -> Vec<u8> {
+    for part in query.split("&") {
+        let eq = part.find("=") ?? part.len()
+        if query_unescape(part[0..eq]) == std.bytes.of_str(name) {
+            return if eq < part.len() { query_unescape(part[eq + 1..]) } else { [] }
+        }
+    }
+    []
+}
+
+priv fn query_unescape(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() && hex_digit(b[i + 1]) is .Some(h) && hex_digit(b[i + 2]) is .Some(l) {
+            out.push(h * 16 + l)
+            i += 3
+            continue
+        }
+        out.push(if b[i] == '+' { ' ' } else { b[i] })
+        i += 1
+    }
+    out
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let low = c | 0x20
+    if low >= 'a' && low <= 'f' { .Some(low - 'a' + 10) } else { .None }
+}
+
+priv fn write_body(caller: server.Caller, database: str, precision: Precision, body: [u8]) -> Answer
+    needs { Buffer, WriteCheck, std.sys.Clock, std.sys.Random, std.Log } {
+    if body.len() == 0 { return refuse(400, "Empty request body") }
+    let key = match move (try std.crypto.SipKey.random()) { .Ok(k) => k, .Err(_) => return refuse(500, "Write failed: no random numbers") }
+    let parsed = match move (try parse_write(body, precision, { => std.sys.Clock.wall().ns / 1000 }, key, { _, _ => .None })) {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.Log.warn("Line protocol write refused", [.Str("database", database), .Str("error", TOO_SPARSE)])
+            return refuse(413, TOO_SPARSE)
+        }
+    }
+    let Parsed { built, drops } = move parsed
+    if built.is_empty() {
+        if drops.is_empty() { return refuse(400, "No valid records in request") }
+        log_drops(PROTOCOL, database, drops)
+        return refuse(400, partial_write(drops, false))
+    }
+    let rows: u64 = 0
+    for m in built { rows += m.batch.rows() }
+    let a = write_built(caller, database, move built, move drops)
+    a.records = rows
+    a
+}
+
+priv fn write_built(caller: server.Caller, database: str, move built: Vec<Built>, move drops: Vec<Drop>) -> Answer needs { Buffer, WriteCheck, std.Log } {
+    for m in built {
+        if !WriteCheck.may_write(caller, database, m.measurement.text) {
+            std.Log.warn("RBAC denied write access", [.Str("database", database), .Str("measurement", m.measurement.text)])
+            return refuse(403, "access denied: no write permission for $database.${m.measurement.text}")
+        }
+    }
+    for m in built { if !valid_measurement(m.measurement) { return refuse(400, bad_measurement(m.measurement)) } }
+    let entries: Vec<Entry> = Vec.with_capacity(built.len())
+    for m in move built {
+        let Built { measurement, batch } = move m
+        let rows = batch.rows()
+        entries.push(Entry { measurement: measurement.text.clone(), rows, records: rows, content: .Ok(move batch) })
+    }
+    let w = write_entries(PROTOCOL, database, move entries, move drops, [])
+    Answer { status: w.status, body: w.body.clone() }
+}

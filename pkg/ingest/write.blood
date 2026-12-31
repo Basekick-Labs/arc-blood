@@ -1,0 +1,133 @@
+/// Hands the batches of one request to the buffer, and says what was stored when not all was.
+namespace ingest
+
+/// One batch of a request.
+pub struct Entry {
+    pub measurement: str
+    pub rows: u64
+    /// What the format's `records` metric counts for it.
+    pub records: u64
+    /// The batch, or why its content cannot be stored: then it is dropped like one that the buffer
+    /// refuses.
+    pub content: Result<Batch, Vec<u8>>
+}
+
+/// The answer to a write, and what reached the buffer.
+pub struct Written {
+    pub status: u16
+    /// JSON; empty with 204.
+    pub body: str = ""
+    pub rows: u64 = 0
+    pub records: u64 = 0
+}
+
+const CLOSING: str = "arrow buffer is closing: write refused"
+const CHURN: str = "schema-evolution loop exceeded max iterations: sustained concurrent schema churn against the same (database, measurement)"
+
+/// Writes the entries in their order. `protocol` names the format in the log. `drops` are points
+/// that the format left out before; `late` are rows it left out while it built the entries, which
+/// are listed among the refused entries. Check permissions and names first.
+pub fn write_entries(protocol: str, database: str, move entries: Vec<Entry>, move drops: Vec<Drop>, move late: Vec<Drop>) -> Written
+    needs { Buffer, std.Log } {
+    let done = Written { status: 204 }
+    let names: Vec<str> = []
+    let first_refusal: Option<Vec<u8>> = .None
+    for e in move entries {
+        let Entry { measurement, rows, records, content } = move e
+        let result: Result<(), WriteError> = .Ok(())
+        let refusal: Option<Vec<u8>> = .None
+        match move content {
+            .Err(why) => refusal = .Some(move why),
+            .Ok(batch) => match move (try Buffer.write(database, measurement, move batch)) {
+                .Ok(_) => {
+                    done.rows += rows
+                    done.records += records
+                    names.push(measurement.clone())
+                }
+                .Err(err) => match move err {
+                    .Content { message } => refusal = .Some(std.bytes.of_str(message)),
+                    .Closing => result = .Err(.Closing),
+                    .Churn => result = .Err(.Churn),
+                },
+            },
+        }
+        if result is .Err(err) {
+            drops.append_move(move late)
+            return stopped(protocol, database, measurement, err is .Closing, move done, move names, drops)
+        }
+        if move refusal is .Some(why) {
+            if first_refusal is .None { first_refusal = .Some(why.clone()) }
+            late.push(Drop { measurement: Name { text: move measurement }, column: [], reason: .Kind, points: rows, other: move why })
+        }
+    }
+    if names.is_empty() && first_refusal is .Some(why) {
+        done.status = 400
+        done.body = error_json(sanitize(why))
+        return done
+    }
+    late.sort_by { x, y =>
+        let m = std.bytes.cmp(x.measurement.raw(), y.measurement.raw())
+        if !(m is .Equal) { m } else { std.bytes.cmp(x.text(), y.text()) }
+    }
+    drops.append_move(move late)
+    if drops.is_empty() { return done }
+    log_drops(protocol, database, drops)
+    done.status = 400
+    done.body = error_json(partial_write(drops, true))
+    done
+}
+
+/// A write that cannot go on. 503 while nothing is buffered. After that 500, with what is: a client
+/// that reads "nothing was written" would send the buffered part again.
+priv fn stopped(protocol: str, database: str, at: str, closing: bool, move done: Written, move names: Vec<str>, drops: Vec<Drop>) -> Written needs { std.Log } {
+    let why = if closing { CLOSING } else { CHURN }
+    if names.is_empty() {
+        std.Log.error("Failed to write to Arrow buffer", [.Str("database", database), .Str("measurement", at), .Str("error", why)])
+        done.status = 503
+        done.body = error_json("Write rejected (${if closing { "server shutting down" } else { "schema churn" }}): $why")
+        return done
+    }
+    if !drops.is_empty() { log_drops(protocol, database, drops) }
+    names.sort()
+    names.dedup()
+    let list = std.text.join(names, ", ")
+    std.Log.error("$protocol write stopped part-way: the measurements before it are stored", [
+        .Str("database", database), .Str("stopped_at", at), .Str("written", list), .Str("error", why),
+    ])
+    let message = "write stopped part-way at measurement ${gocompat.quote(std.bytes.of_str(at))}: $why. ${done.rows} rows of $list were written; the part of the request it stopped at, and every part after it, were not buffered (with the WAL enabled, the part it stopped at may still come back from the WAL at the next start). Resending the whole request writes the written rows again"
+    let out = "{"
+    let lost: u64 = 0
+    for d in drops { lost += d.points }
+    if lost > 0 { out.push("\"dropped\":${gocompat.json_str(partial_write(drops, false))},") }
+    out.push("\"error\":${gocompat.json_str(message)}")
+    if lost > 0 { out.push(",\"points_dropped\":$lost") }
+    let quoted: Vec<str> = []
+    for n in names { quoted.push(gocompat.json_str(n)) }
+    out.push(",\"rows_written\":${done.rows},\"stopped_at_measurement\":${gocompat.json_str(at)},\"written_measurements\":[${std.text.join(quoted, ",")}]}")
+    done.status = 500
+    done.body = move out
+    done
+}
+
+/// Lines per write; one more counts the rest.
+const MAX_DROP_LINES: u64 = 10
+
+/// Dropped points are data that a client sent and Arc did not store: errors, one per reason.
+pub fn log_drops(protocol: str, database: str, drops: [Drop]) needs { std.Log } {
+    for i in 0..drops.len() {
+        if i == MAX_DROP_LINES {
+            let rest: u64 = 0
+            for k in i..drops.len() { rest += drops[k].points }
+            std.Log.error("$protocol points dropped (partial write): more measurements and columns", [
+                .Str("database", database), .Int("points_dropped", rest.to_i64()), .Int("reasons", (drops.len() - i).to_i64()),
+            ])
+            return
+        }
+        let measurement = sanitize(drops[i].measurement.raw())
+        let column = if drops[i].column.is_empty() { "" } else { gocompat.quote(gocompat.truncate_name(drops[i].column)) }
+        std.Log.error("$protocol points dropped (partial write)", [
+            .Str("database", database), .Str("measurement", measurement), .Str("column", column),
+            .Int("points_dropped", drops[i].points.to_i64()), .Str("reason", sanitize(drops[i].text())),
+        ])
+    }
+}

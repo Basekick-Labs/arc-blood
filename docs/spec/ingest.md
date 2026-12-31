@@ -66,10 +66,11 @@ At most 5 reasons, then ` (and N more)`. The column part is missing when the key
 - 400 corrupt: `Failed to decompress gzip data: unexpected EOF`, `...: gzip: invalid header`, `...: gzip: invalid checksum`, `...: flate: corrupt input`. Zstd: `Failed to decompress zstd data: failed to decompress zstd: ` and the fault.
 - Sizes print as `1GB`, `1.5MB`, `10KB`, `12B`.
 
-**Failed buffer writes** (H:700-814). Measurements are written in name order, one buffer call each.
+**Failed buffer writes** (H:700-814; W:2761-2839 for MessagePack). `write_entries` does this for every format. Batches are written in the order given, which for line protocol is name order, one buffer call each.
 - Nothing written yet: refusal 503; content refusal 400; `Write rejected (server shutting down): arrow buffer is closing: write refused` 503; `Write rejected (schema churn): ...` 503; else `Write failed: ...` 500.
 - Some written: 500 `{"error","rows_written","stopped_at_measurement","written_measurements"}`, plus `points_dropped` and `dropped` when points were dropped (P:90-122). Not 503, so a client does not believe nothing was stored.
-- A content refusal of one measurement drops it and the rest are written: a partial write.
+- A content refusal of one measurement drops it and the rest are written: a partial write. Drops of the parser come first; those of the write follow, sorted by measurement and reason. When a write stops part-way they stay in write order.
+- When every batch was refused for its content and nothing is written, the answer is the first refusal alone.
 
 ## 2. Line protocol (L:136-447) **[run][diff]**
 
