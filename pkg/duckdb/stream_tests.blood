@@ -1,0 +1,145 @@
+namespace duckdb
+
+fn never() -> bool { false }
+
+/// The rows and the error of a stream that is read to its end.
+fn read_all(db: Db, sql: str, limit: Limit) -> (u64, str) needs { Native, std.sys.Poll } {
+    let rows: u64 = 0
+    try {
+        let s = stream(move acquire(db, .None)?, sql, limit, never)?
+        defer s.free()
+        while s.next(never)? is .Some(chunk) { rows = rows + chunk.rows }
+        (rows, "")
+    } catch { Error { message, .. } => (rows, message) }
+}
+
+test "a stream gives the same rows, types and NULLs as a complete result, in order" {
+    provide { Native, std.sys.Poll.Live } {
+        let db = open_with(Options { connections: 2, settings: [("threads", "1")] })?
+        defer close(db)
+        let sql = "SELECT range AS i, CASE WHEN range % 3 = 0 THEN NULL ELSE 'v' || range END AS s, [range, 1] AS l, range::DECIMAL(20, 2) AS d FROM range(10000)"
+        let conn = acquire(db, .None)?
+        defer release(move conn)
+        let rows = query(conn, sql, .None)?
+        defer free(move rows)
+        let s = stream(move acquire(db, .None)?, sql, .None, never)?
+        defer s.free()
+        assert s.columns.map(|c| c.name.clone()) == ["i", "s", "l", "d"]
+        let seen: i64 = 0
+        while next(rows)? is .Some(want) {
+            let .Some(got) = s.next(never)? else { fail Error.of("the stream is too short") }
+            assert got.columns[0].data is .Ints(values) && values[0] == seen
+            assert same(got, want)
+            seen = seen + got.rows.to_i64()
+        }
+        assert s.next(never)? is .None
+        assert seen == 10000
+    }
+}
+
+test "an error in a late row comes after the rows before it and is never an end" {
+    provide { Native, std.sys.Poll.Live } {
+        let db = open_with(Options { connections: 2, settings: [("threads", "1")] })?
+        defer close(db)
+        let (rows, message) = read_all(db, "SELECT CASE WHEN range = 900000 THEN error('late') ELSE range END FROM range(1000000)", .None)
+        assert rows > 0 && rows <= 900000
+        assert message == "Invalid Input Error: late"
+        // Reading on is a failure too, after an error and after the end.
+        for (sql, first) in [("SELECT error('now') FROM range(3)", false), ("SELECT 1 WHERE false", true)] {
+            let answer = try {
+                let s = stream(move acquire(db, .None)?, sql, .None, never)?
+                defer s.free()
+                let ended = (try s.next(never)) is .Ok(.None)
+                let again = try s.next(never)
+                assert again is .Err(e) && e.message == "Invalid Input Error: the stream has ended"
+                ended
+            } catch { Error { .. } => false }
+            assert answer == first
+        }
+        assert read_all(db, "SELECT nope", .None).1.starts_with("Binder Error")
+        assert read_all(db, "SELECT 1; SELECT 2", .None) == (0, "Invalid Input Error: only one statement is allowed")
+        assert read_all(db, "SELECT range FROM range(5000)", .None) == (5000, "")
+    }
+}
+
+test "free in the middle ends the statement, and the database can be closed or used" {
+    provide { Native, std.sys.Poll.Live } {
+        let db = open_with(Options { connections: 2, settings: [("threads", "2")] })?
+        let start = Native.now_ns()
+        for _i: u64 in 0..20 {
+            let s = stream(move acquire(db, .None)?, "SELECT range FROM range(100000000000)", .None, never)?
+            defer s.free()
+            assert s.next(never)? is .Some(_)
+        }
+        // One that nobody has read from.
+        let unread = stream(move acquire(db, .None)?, "SELECT range FROM range(100000000000)", .None, never)?
+        unread.free()
+        assert scalar_text(db, "SELECT 'usable'")? == "usable"
+        // A stream outlives the close of its database, as a connection does.
+        let last = stream(move acquire(db, .None)?, "SELECT range FROM range(5000)", .None, never)?
+        defer last.free()
+        close(db)
+        assert last.next(never)? is .Some(_)
+        assert Native.now_ns() - start < 20_000 * MS
+    }
+}
+
+test "the limit and stop end a wait for the next chunk" {
+    provide { Native, std.sys.Poll.Live } {
+        let db = open_with(Options { connections: 2, settings: [("threads", "1")], session: [("streaming_buffer_size", "1B")] })?
+        defer close(db)
+        // The first rows come at once; then no row passes the filter any more.
+        let stuck = "SELECT a.range FROM range(10000000) a, range(10000000) b WHERE a.range = 0 AND b.range < 5000 OR hash(a.range + b.range) = 7"
+        let start = Native.now_ns()
+        let (rows, message) = read_all(db, stuck, .For(std.time.millis(400)))
+        assert message == "the time limit passed"
+        assert rows > 0 && rows <= 10000
+        let begun = Native.now_ns()
+        let s = stream(move acquire(db, .None)?, stuck, .None, never)?
+        defer s.free()
+        let kind: Option<Kind> = .None
+        while kind is .None {
+            match try s.next(|| -> bool { Native.now_ns() - begun > 400 * MS }) {
+                .Ok(.Some(_)) => {},
+                .Ok(.None) => { kind = .Some(.Unknown) },
+                .Err(e) => { kind = .Some(e.kind) },
+            }
+        }
+        assert kind == .Some(.Cancelled)
+        assert read_all(db, "SELECT 1", .For(std.time.millis(0))) == (0, "the time limit passed")
+        assert Native.now_ns() - start < 10_000 * MS
+    }
+}
+
+fn same(a: Chunk, b: Chunk) -> bool {
+    if a.rows != b.rows || a.columns.len() != b.columns.len() { return false }
+    for i: u64 in 0..a.columns.len() { if !same_vector(a.columns[i], b.columns[i]) { return false } }
+    true
+}
+
+fn same_vector(a: Vector, b: Vector) -> bool {
+    a.rows == b.rows && a.valid == b.valid && match (a.data, b.data) {
+        (.Ints(x), .Ints(y)) => x == y,
+        (.Wide(x), .Wide(y)) => x == y,
+        (.Text { offsets: o, bytes: x }, .Text { offsets: p, bytes: y }) => o == p && x == y,
+        (.List { starts: s, lengths: l, items: x }, .List { starts: t, lengths: m, items: y }) => s == t && l == m && same_vector(x[0], y[0]),
+        _ => false,
+    }
+}
+
+test "session settings reach every pooled connection, also with a locked configuration" {
+    provide { Native, std.sys.Poll.Live } {
+        let db = open_with(Options { connections: 3, session: [("streaming_buffer_size", "1B")] })?
+        defer close(db)
+        let _ = scalar_text(db, "SET GLOBAL lock_configuration = true")?
+        let ask = "SELECT current_setting('streaming_buffer_size')"
+        let one = acquire(db, .None)?
+        defer release(move one)
+        let two = acquire(db, .None)?
+        defer release(move two)
+        assert scalar_on(one, ask)? == "1 byte"
+        assert scalar_on(two, ask)? == "1 byte"
+        assert scalar_text(db, ask)? == "1 byte"
+        assert (try open_with(Options { session: [("no_such_setting", "1")] })) is .Err(_)
+    }
+}

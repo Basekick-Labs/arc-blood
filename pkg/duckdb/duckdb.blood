@@ -14,7 +14,9 @@ pub shareable extern service Native {
     fn connect(db: u64, mut out: u64, mut err: u64) -> i32 = "arc_duck_connect"
     fn release(conn: u64) = "arc_duck_release"
     fn conn_fd(conn: u64) -> i32 = "arc_duck_conn_fd"
-    fn submit(conn: u64, sql: [u8], mut err: u64) -> i32 = "arc_duck_submit"
+    fn submit(conn: u64, sql: [u8], stream: i32, mut err: u64) -> i32 = "arc_duck_submit"
+    fn fetch(conn: u64, stream: u64, mut err: u64) -> i32 = "arc_duck_fetch"
+    fn end(conn: u64, stream: u64, mut err: u64) -> i32 = "arc_duck_end"
     fn collect(conn: u64, mut res: u64, mut err: u64) -> i32 = "arc_duck_collect"
     fn interrupt(conn: u64) = "arc_duck_interrupt"
     fn now_ns() -> u64 = "arc_duck_now_ns"
@@ -50,6 +52,9 @@ pub struct Options {
     startup: Vec<(str, str)> = []
     /// Applied with `SET GLOBAL` in this order. The first failure closes the database and fails.
     settings: Vec<(str, str)> = []
+    /// Applied with `SET` on each pooled connection: for settings that DuckDB keeps per connection,
+    /// such as `streaming_buffer_size`. Connections from `connect` don't have them.
+    session: Vec<(str, str)> = []
 }
 
 /// A connection for one task at a time. End it with `release`, also after an error.
@@ -72,7 +77,7 @@ fn take_text(text: u64) -> str needs { Native } {
     std.text.from_utf8_lossy(out)
 }
 
-priv fn native_error(text: u64) -> Error needs { Native } { Error.of(take_text(text)) }
+fn native_error(text: u64) -> Error needs { Native } { Error.of(take_text(text)) }
 
 pub fn open() -> Db needs { Native, std.sys.Poll } fails { Error } { open_with(Options {})? }
 
@@ -92,6 +97,7 @@ pub fn open_with(options: Options) -> Db needs { Native, std.sys.Poll } fails { 
     let db = Db { handle }
     errdefer close(db)
     apply(db, options.settings)?
+    if !options.session.is_empty() { apply_session(db, options.connections, options.session)? }
     db
 }
 
@@ -107,6 +113,18 @@ priv fn apply(db: Db, settings: Vec<(str, str)>) needs { Native, std.sys.Poll } 
         let (name, value) = pair
         set_global(conn, name, value)?
     }
+}
+
+/// Sets `settings` on `left` connections: it holds each while it takes the next, so none comes twice.
+priv fn apply_session(db: Db, left: u32, settings: Vec<(str, str)>) needs { Native, std.sys.Poll } fails { Error } {
+    if left == 0 { return }
+    let conn = acquire(db, .None)?
+    defer release(move conn)
+    for pair in settings {
+        let (name, value) = pair
+        let _ = exec(conn, "SET SESSION ${identifier(name)} = ${literal(value)}", .None)?
+    }
+    apply_session(db, left - 1, settings)?
 }
 
 /// `SET GLOBAL name = 'value'`, for every connection of the database.
@@ -214,9 +232,17 @@ pub fn query(conn: Conn, sql: str, limit: Limit) -> Rows needs { Native, std.sys
 pub fn query_until(conn: Conn, sql: str, limit: Limit, stop: || -> bool from {}) -> Rows needs { Native, std.sys.Poll } fails { Error } {
     let watch = Watch.start(limit)
     if watch.ended(stop) is .Some(why) { fail why }
+    let err: u64 = 0
+    if Native.submit(conn.handle, sql, 0, mut err) != 0 { fail native_error(err) }
+    let res = finish(conn, watch, stop)?
+    Rows { handle: res, total: Native.result_rows(res), columns: read_columns(res) }
+}
+
+/// Waits until the connection's thread has done its job, and returns what it gave. When `watch` or
+/// `stop` ends the wait, the job is interrupted, and this returns after it has ended.
+fn finish(conn: Conn, watch: Watch, stop: || -> bool from {}) -> u64 needs { Native, std.sys.Poll } fails { Error } {
     let res: u64 = 0
     let err: u64 = 0
-    if Native.submit(conn.handle, sql, mut err) != 0 { fail native_error(err) }
     let why: Option<Error> = .None
     let interrupted_at: u64 = 0
     while Native.collect(conn.handle, mut res, mut err) != 0 {
@@ -237,7 +263,7 @@ pub fn query_until(conn: Conn, sql: str, limit: Limit, stop: || -> bool from {})
         if error.kind == .Interrupt && why is .Some(reason) { fail reason }
         fail error
     }
-    Rows { handle: res, total: Native.result_rows(res), columns: read_columns(res) }
+    res
 }
 
 /// The first value of the first row as text. NULL and no rows both give "".
@@ -248,7 +274,7 @@ pub fn scalar_text(db: Db, sql: str) -> str needs { Native, std.sys.Poll } fails
     scalar_on(conn, sql)?
 }
 
-priv fn scalar_on(conn: Conn, sql: str) -> str needs { Native, std.sys.Poll } fails { Error } {
+fn scalar_on(conn: Conn, sql: str) -> str needs { Native, std.sys.Poll } fails { Error } {
     let rows = query(conn, sql, .None)?
     defer free(move rows)
     let .Some(chunk) = next(rows)? else { return "" }
@@ -266,9 +292,9 @@ priv fn scalar_on(conn: Conn, sql: str) -> str needs { Native, std.sys.Poll } fa
 
 /// When a wait must end.
 @derive(Copy)
-priv struct Watch { deadline: Option<u64> }
+struct Watch { deadline: Option<u64> }
 
-priv fn Watch.start(limit: Limit) -> Watch needs { Native } {
+fn Watch.start(limit: Limit) -> Watch needs { Native } {
     match limit {
         .None => Watch { deadline: .None },
         .For(d) => {
@@ -279,7 +305,7 @@ priv fn Watch.start(limit: Limit) -> Watch needs { Native } {
     }
 }
 
-priv fn Watch.ended(w: Watch, stop: || -> bool from {}) -> Option<Error> needs { Native } {
+fn Watch.ended(w: Watch, stop: || -> bool from {}) -> Option<Error> needs { Native } {
     if w.deadline is .Some(at) && Native.now_ns() >= at { return .Some(Error { kind: .Timeout, message: "the time limit passed" }) }
     if std.tasks.scope_cancelled() || stop() { return .Some(Error { kind: .Cancelled, message: "cancelled" }) }
     .None
@@ -289,14 +315,14 @@ priv fn Watch.ended(w: Watch, stop: || -> bool from {}) -> Option<Error> needs {
 pub fn ended(limit: Limit, stop: || -> bool from {}) -> Option<Error> needs { Native } { Watch.start(limit).ended(stop) }
 
 /// `most`, or the time left when that is less.
-priv fn Watch.slice(w: Watch, most: u64) -> u64 needs { Native } {
+fn Watch.slice(w: Watch, most: u64) -> u64 needs { Native } {
     let .Some(at) = w.deadline else { return most }
     let now = Native.now_ns()
     if now >= at { 1 } else { std.num.min(at - now, most) }
 }
 
 /// Waits until `fd` is readable or `ns` pass, without holding a task slot. May return early.
-priv fn wait_readable(fd: i32, ns: u64) needs { Native, std.sys.Poll } {
+fn wait_readable(fd: i32, ns: u64) needs { Native, std.sys.Poll } {
     try {
         let poller = std.sys.Poll.open()?
         defer std.sys.Poll.close(mut poller) ?? ()
