@@ -1,0 +1,158 @@
+/// Which files a backup takes, so that it holds what queries read at one moment.
+namespace backup
+
+/// Why a backup cannot be made. `text` is for the log and for the status.
+@derive(Eq, Show)
+pub struct CannotBackUp { pub text: str }
+
+/// The files that a backup takes, sorted by key.
+struct Chosen {
+    files: Vec<storage.ObjectInfo>
+    /// Those of `files` that are symbolic links. Their size is that of the target.
+    links: Set<str>
+    /// Files that no key can address: the backup is made without them, and its manifest names some.
+    unaddressable: Vec<str>
+    /// Manifests that recovery has set aside. If inputs and output of such a job are both there, queries
+    /// read both, and so does whoever restores the backup.
+    parked: Vec<str>
+}
+
+/// `<id>/data/`, which stands before every key at the destination.
+const DATA_PREFIX_LEN: u64 = 37
+
+/// Lists the data files of `databases`, or of all when that is empty. The caller has a hold of
+/// everything, so nothing but a flush changes the files meanwhile, and a flush only adds some.
+///
+/// While a job is open, its inputs and its output are both in storage. Like a query, this takes
+/// those that count, so nothing is left to finish after a restore. It asks `stop` for each database.
+fn choose_files(hold: compaction.Hold, databases: Vec<str>, stop: || -> Option<str>) -> Chosen
+    needs { storage.Storage, compaction.OpenJobs, std.Log, std.sys.Fs } fails { CannotBackUp }
+{
+    // It fails until the server has seen what an earlier one left.
+    compaction.OpenJobs.hidden("") catch { compaction.Busy { reason, .. } => fail CannotBackUp { text: reason } };
+    compaction.OpenJobs.sync(hold)
+    let left_out: Set<str> = Set.new()
+    // Trouble in another database does not stop the backup of these.
+    let prefixes: Vec<str> = if databases.is_empty() { [""] } else { databases.map { d => "$d/" } }
+    for prefix in prefixes {
+        compaction.unfinished_files(prefix) catch { e => fail CannotBackUp { text: "a compaction manifest is not usable, try again in a minute: ${e.text}" } };
+        let view = compaction.OpenJobs.view(prefix)
+        if view.refuse is .Some(why) { fail CannotBackUp { text: why.clone() } }
+        for f in view.excluded { left_out.insert(f.clone()) }
+    }
+
+    let level = storage.Storage.list_level(.Hot, "") catch { e => fail unlisted(e) }
+    let root = if storage.Storage.configured(.Hot) is .Some(i) { i.root.clone() } else { "" }
+    // A database can be on another disk, behind a link, which the listing shows as a file.
+    let present = level.dirs.filter { d => !storage.is_reserved_root_dir(d) }
+    for name in level.files { if !storage.is_reserved_root_dir(name) && leads_to_dir("$root$name") { present.push(name.clone()) } }
+    for d in databases { if !present.contains(d) { fail CannotBackUp { text: "the database $d does not exist" } } }
+    let out = Chosen { files: [], links: Set.new(), unaddressable: [], parked: [] }
+    let notes = retired_files()?
+    for database in present {
+        if stop() is .Some(why) { fail CannotBackUp { text: why } }
+        if !databases.is_empty() && !databases.contains(database) { continue }
+        // A listing does not go through a link, only through what is below it.
+        let parts: Vec<str> = ["$database/"]
+        if leads_to_dir("$root$database") {
+            let tables = storage.Storage.list_level(.Hot, "$database/") catch { e => fail unlisted(e) }
+            for t in tables.files { refuse_link(root, "$database/$t")? }
+            parts = tables.dirs.map { t => "$database/$t/" }
+        }
+        for under in parts {
+            for f in storage.Storage.list_strict(.Hot, under) catch { e => fail unlisted(e) } {
+                if !f.path.ends_with(".parquet") {
+                    refuse_link(root, f.path)?
+                    continue
+                }
+                if left_out.contains(f.path) { continue }
+                if notes.contains(f.path) {
+                    std.Log.info("The backup leaves out a file that a DELETE has replaced", [.Str("file", f.path)])
+                    continue
+                }
+                if !fits(f.path) { fail CannotBackUp { text: "the name of ${f.path} is too long for a backup" } }
+                let file = f.clone()
+                // The size in the listing is the length of the link, and that is below 1024.
+                if f.size < 1024 && size_behind("$root${f.path}")? is .Some(size) { file.size = size; out.links.insert(f.path.clone()) }
+                out.files.push(move file)
+            }
+            for u in storage.Storage.list_unusable(.Hot, under) catch { e => fail unlisted(e) } {
+                if u.unchecked_dir || u.path.ends_with(".parquet") { out.unaddressable.push(u.path.clone()) }
+            }
+        }
+    }
+    for key in storage.Storage.list_keys(.Hot, "${compaction.MANIFEST_DIR}/") catch { e => fail unlisted(e) } {
+        // `_compaction_state/<tier>/<database>/<job>`
+        let rest = key[compaction.MANIFEST_DIR.len() + 1..key.len()].clone()
+        let owned = if (try rest.find("/")) is .Ok(i) { rest[i + 1..rest.len()].clone() } else { "" }
+        let wanted = databases.is_empty() || databases.any({ d => owned.starts_with("$d/") })
+        if wanted && key.ends_with(compaction.PARKED_SUFFIX) { out.parked.push(key.clone()) }
+    }
+    if !out.parked.is_empty() {
+        std.Log.error("Compaction manifests were set aside because they are damaged. If the files of such a job are all there, queries count rows twice, and so will the restored backup", [.Str("manifests", std.text.join(out.parked, ", "))])
+    }
+    if out.files.is_empty() && !out.unaddressable.is_empty() { fail CannotBackUp { text: "no data file has a name that storage can use, for example ${out.unaddressable[0]}" } }
+    out.files.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+/// The listing does not look behind such a link, and a query of the table is refused.
+priv fn refuse_link(root: str, key: str) needs { std.sys.Fs } fails { CannotBackUp } {
+    if leads_to_dir("$root$key") { fail CannotBackUp { text: "$key is a link to a directory; only the directory of a whole database can be one" } }
+}
+
+/// Whether there is a symbolic link at `path` that leads to a directory.
+priv fn leads_to_dir(path: str) -> bool needs { std.sys.Fs } {
+    let at = std.path.OsPath.from_str(path)
+    let here: Option<std.sys.Stat> = try std.sys.Fs.stat_os(at)
+    let there: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(at)
+    here is .Some(h) && h.kind == .Symlink && there is .Some(t) && t.kind == .Dir
+}
+
+/// The size of the target when `path` is a symbolic link.
+priv fn size_behind(path: str) -> Option<u64> needs { std.sys.Fs } fails { CannotBackUp } {
+    let at = std.path.OsPath.from_str(path)
+    let here: Option<std.sys.Stat> = try std.sys.Fs.stat_os(at)
+    if !(here is .Some(h) && h.kind == .Symlink) { return .None }
+    let there = std.sys.Fs.stat_follow_os(at) catch { e => fail CannotBackUp { text: "$path is a link and its target cannot be read: ${e.kind.message()}" } }
+    .Some(there.len)
+}
+
+/// Whether `<id>/data/<key>` is still a key.
+fn fits(key: str) -> bool { key.len() + DATA_PREFIX_LEN <= storage.MAX_KEY_LEN }
+
+/// The schema anchors of these databases. List them after a flush: the anchor of a file is written after it.
+fn anchors_of(databases: Vec<str>) -> Vec<storage.ObjectInfo> needs { storage.Storage } fails { CannotBackUp } {
+    let out: Vec<storage.ObjectInfo> = []
+    for f in storage.Storage.list(.Hot, "$ANCHOR_DIR/") catch { e => fail unlisted(e) } {
+        if databases.is_empty() || databases.any({ d => f.path.starts_with("$ANCHOR_DIR/$d/") }) { out.push(f.clone()) }
+    }
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+const ANCHOR_DIR: str = "_schema"
+
+priv fn unlisted(e: storage.Error) -> CannotBackUp { CannotBackUp { text: "the data files cannot be listed: ${e.text}" } }
+
+/// The files that a row delete of Go Arc has replaced and not removed yet. Its note is written when the
+/// new file is stored, so in the storage of a single server the old one never counts again, also when the new one is gone: compaction can
+/// have merged it.
+priv fn retired_files() -> Set<str> needs { storage.Storage, std.Log } fails { CannotBackUp } {
+    let out: Set<str> = Set.new()
+    for note in storage.Storage.list_keys(.Hot, "${storage.RETIRED_ROOT}/") catch { e => fail unlisted(e) } {
+        let body = match move (try storage.Storage.read(.Hot, note)) {
+            .Ok(b) => move b
+            .Err(e) => {
+                if e.kind == .ObjectNotFound { continue }
+                fail CannotBackUp { text: "$note cannot be read, and it names a file that must not be in a backup: ${e.text}" }
+            }
+        }
+        let .Some(r) = storage.parse_retired(note, body) else { continue }
+        if !r.replaced_by.is_empty() && !(storage.Storage.exists(.Hot, r.replaced_by) catch { e => fail unlisted(e) }) {
+            std.Log.warn("The file that replaced another one in a DELETE is gone; the backup leaves out the old one", [.Str("file", r.path), .Str("replaced_by", r.replaced_by)])
+        }
+        out.insert(r.path)
+    }
+    out
+}
