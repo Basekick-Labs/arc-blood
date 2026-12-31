@@ -1,0 +1,186 @@
+namespace lifecycle
+
+/// Answers every statement with these rows; `.None` for a result without rows. A statement with
+/// `broken` fails, and one with `busy` cannot run now.
+layer Aggregations.Scripted(rows: Option<Computed>): Aggregations {
+    fn compute(statement: query.Statement, _deadline: u64, _cancel: server.Cancel) -> Computed fails { ComputeError } { rows.clone() ?? Computed { columns: [], chunks: [] } }
+}
+
+/// Notes what is stored. A measurement called `refused` or `broken` cannot be written, and the database
+/// `full` takes nothing.
+layer RowSink.Noted(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): RowSink {
+    fn ready(database: str) fails { SinkError } { if database == "full" { fail SinkError.Refused { why: "no room", retry: Retry { after: 5, reason: "storage_disk" } } } }
+    fn store(database: str, measurement: str, move batch: ingest.Batch, _cancel: server.Cancel) fails { SinkError } {
+        let columns = std.text.join(["${c.name}${if c.tag { "*" } else { "" }}" for c in batch.columns], ",")
+        log.with_mutex { mut l => l.push("$database.$measurement ${batch.time.len()} $columns ${batch.dedup_exact}") }
+        if measurement == "refused" { fail SinkError.Refused { why: "the write buffer is full", retry: Retry { after: 5, reason: "buffer_full" } } }
+        if measurement == "broken" { fail SinkError.Failed { why: "disk full" } }
+    }
+}
+
+/// Notes each statement and answers with `rows` rows of `host` and `v`. A source called `bad` fails, and
+/// one called `later` cannot be read now.
+layer Aggregations.Noted(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, rows: u64): Aggregations {
+    fn compute(statement: query.Statement, _deadline: u64, _cancel: server.Cancel) -> Computed fails { ComputeError } {
+        log.with_mutex { mut l => l.push(statement.sql.clone()) }
+        if statement.sql.contains("GROUP BY bad.host") { fail ComputeError.Failed { text: "Binder Error: no" } }
+        if statement.sql.contains("GROUP BY later.host") { fail ComputeError.NotNow { why: "files are changing" } }
+        let hosts = duckdb.Vector { rows, valid: [], data: .Text { offsets: [i for i: u64 in 0..rows + 1], bytes: Vec.filled(rows, 97u8) } }
+        let values = duckdb.Vector { rows, valid: [], data: .Floats(Vec.filled(rows, 1.5)) }
+        Computed { columns: [duckdb.Column { name: "host", ty: .Varchar }, duckdb.Column { name: "v", ty: .Double }], chunks: if rows == 0 { [] } else { [duckdb.Chunk { rows, columns: [hosts, values] }] } }
+    }
+}
+
+const RUN_QUERY_SQL: str = "SELECT host, avg(v) AS v FROM d.SOURCE WHERE time >= {start_time} AND time < {end_time} GROUP BY SOURCE.host"
+const WINDOW: str = r#"{"start_time":"2020-01-01T00:00:00Z","end_time":"2020-01-01T01:00:00.9Z"}"#
+
+/// Makes the query `name` from `source` into `target`.
+fn make_query(name: str, source: str, target: str, tags: str = "null", active: bool = true) needs { server.Handler, server.Gate } {
+    let sql = RUN_QUERY_SQL.replace("SOURCE", source)
+    let (status, text) = cq_call("POST", "", "{\"name\":\"$name\",\"database\":\"d\",\"source_measurement\":\"$source\",\"destination_measurement\":\"$target\",\"query\":\"$sql\",\"interval\":\"1m\",\"tag_columns\":$tags,\"is_active\":$active}")
+    assert status == 201
+}
+
+/// A query's watermark, and the state and rows of its runs.
+fn state_of(id: i64) -> str needs { sql.Db } {
+    let mark = (sql.scalar<str>("SELECT coalesce(last_processed_time, '-') FROM continuous_queries WHERE id = ?", [.Int(id)])) ?? "?"
+    let runs = (sql.scalar<str>("SELECT coalesce(group_concat(status || ' ' || start_time || ' ' || end_time || ' ' || records_written || ' ' || coalesce(error_message, '-'), '; '), '') FROM continuous_query_executions WHERE query_id = ?", [.Int(id)])) ?? "?"
+    "$mark | $runs"
+}
+
+/// The answers of a server whose queries find `rows` rows.
+layer RunApp(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, rows: u64): server.Handler needs { sql.Db, std.Log, std.sys.Random, std.sys.Clock, storage.Storage, RunSlots } {
+    fn routes(mut b: server.Routes) fails { server.RouteError } { continuous_query_routes(mut b)? }
+    fn handle(mut req: server.Request) -> server.Response {
+        provide { Aggregations.Noted(log, rows), RowSink.Noted(log), query.Anchors.Stored(false) } { handle_continuous_queries(mut req, 2000) }
+    }
+    fn handle_inline(mut _req: server.Request) -> server.Response { server.Response.empty(597) }
+}
+
+fn taken(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<str> {
+    log.with_mutex { mut l => {
+        let all = l.clone()
+        l.clear()
+        all
+    } }
+}
+
+test "a run stores its window and moves the start of the next one" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer log.release_mutex()
+    provide { SleepClock, std.sys.MemFs, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), RunSlots.Live, server.Gate.Open } {
+        migrate_continuous_queries()?
+        provide { RunApp(log, 2) } {
+            make_query("a", "cpu", "hourly", "[\"host\",\"none\"]")
+            let (status, text) = cq_call("POST", "/1/execute", WINDOW)
+            assert status == 200 && text.contains("\"records_written\":2") && text.contains("\"execution_id\":\"cq-exec-")
+            // Whole seconds, and the condition of the window has them too.
+            assert state_of(1) == "2020-01-01T01:00:00Z | completed 2020-01-01T00:00:00Z 2020-01-01T01:00:00Z 2 -"
+            let did = taken(log)
+            assert did.len() == 2 && did[0].contains("time >= '2020-01-01T00:00:00Z' AND time < '2020-01-01T01:00:00Z'") && did[1] == "d.hourly 2 host*,v false"
+            // The next one begins there and ends now. Then there is nothing to do.
+            assert cq_call("POST", "/1/execute", "{}").0 == 200
+            assert taken(log)[0].contains("time >= '2020-01-01T01:00:00Z' AND time < '2026-12-31T07:00:06Z'")
+            let (status, text) = cq_call("POST", "/1/execute", "{}")
+            assert status == 200 && text.contains("\"records_written\":0") && taken(log).is_empty()
+            assert state_of(1).split("; ").len() == 2
+            // Without tags the rows are marked: only equal ones may be merged.
+            make_query("b", "cpu", "plain")
+            assert cq_call("POST", "/2/execute", WINDOW).0 == 200 && taken(log)[1] == "d.plain 2 host,v true"
+        }
+        provide { RunApp(log, 0) } {
+            make_query("empty", "cpu", "hourly")
+            assert cq_call("POST", "/3/execute", WINDOW).0 == 200 && taken(log).len() == 1
+            assert state_of(3) == "2020-01-01T01:00:00Z | completed 2020-01-01T00:00:00Z 2020-01-01T01:00:00Z 0 -"
+        }
+    }
+}
+
+test "a run that fails leaves the window to the next one" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer log.release_mutex()
+    provide { SleepClock, std.sys.MemFs, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), RunSlots.Live, server.Gate.Open, RunApp(log, 1) } {
+        migrate_continuous_queries()?
+        for (name, source, target, status, want) in [
+            ("1", "cpu", "refused", 503i64, "- | failed 2020-01-01T00:00:00Z 2020-01-01T01:00:00Z 0 the write buffer is full"),
+            ("2", "cpu", "broken", 500i64, "- | failed 2020-01-01T00:00:00Z 2020-01-01T01:00:00Z 0 disk full"),
+            ("3", "bad", "x", 500i64, "- | failed 2020-01-01T00:00:00Z 2020-01-01T01:00:00Z 0 Binder Error: no"),
+            // Nothing was tried.
+            ("4", "later", "x", 503i64, "- | "),
+        ] {
+            make_query(name, source, target)
+            assert cq_call("POST", "/$name/execute", WINDOW).0 == status
+            assert state_of(name.parse_i64()?) == want
+        }
+        // The rows are stored, but the note fails: the client has its rows, and the window comes again.
+        make_query("5", "cpu", "twice")
+        sql.exec("CREATE TRIGGER no_note BEFORE UPDATE OF last_processed_time ON continuous_queries BEGIN SELECT RAISE(ABORT, 'full'); END", [])?
+        let _ = taken(log)
+        for _ in 0..2 { assert cq_call("POST", "/5/execute", "{\"end_time\":\"2026-12-31T07:00:06Z\"}").0 == 200 }
+        assert state_of(5) == "- | "
+        let did = taken(log)
+        assert did.len() == 4 && did[0] == did[2] && did[1] == did[3] && did[1] == "d.twice 1 host,v true"
+    }
+}
+
+test "a run needs an active query and a window that makes sense" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer log.release_mutex()
+    provide { SleepClock, std.sys.MemFs, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), RunSlots.Live, server.Gate.Open, RunApp(log, 1) } {
+        migrate_continuous_queries()?
+        make_query("a", "cpu", "x")
+        make_query("off", "cpu", "x", "null", false)
+        for (path, body, status, text) in [
+            ("/9/execute", "{}", 404i64, "Continuous query not found"),
+            ("/x/execute", "{}", 400i64, "Invalid query ID"),
+            ("/2/execute", "{}", 400i64, "Continuous query is not active"),
+            ("/1/execute", r#"{"start_time":"yesterday"}"#, 400i64, "Invalid start_time format"),
+            ("/1/execute", r#"{"end_time":"2020"}"#, 400i64, "Invalid end_time format"),
+            ("/1/execute", r#"{"end_time":"2026-12-31T07:01:08Z"}"#, 400i64, "end_time may not be more than a minute in the future"),
+            ("/1/execute", r#"{"start_time":"2020-01-01T00:00:00Z","end_time":"2020-01-01T00:00:00Z"}"#, 400i64, "start_time must be before end_time"),
+        ] { assert cq_call("POST", path, body) == (status, "{\"error\":\"$text\"}") }
+        assert taken(log).is_empty() && state_of(1) == "- | "
+        // A dry run shows the statement and does nothing.
+        let (status, text) = cq_call("POST", "/1/execute", WINDOW.replace("{\"start", "{\"dry_run\":true,\"start"))
+        assert status == 200 && text.contains("\"dry_run\":true")
+        assert taken(log).is_empty() && state_of(1) == "- | "
+        // A second run waits for the first one, and gives up after a while.
+        assert RunSlots.take(1) && !RunSlots.take(1) && RunSlots.take(2)
+        let (status, text) = cq_call("POST", "/1/execute", WINDOW)
+        assert status == 503 && text.contains("another run of this continuous query has not ended")
+        assert taken(log).is_empty()
+        RunSlots.give(1)
+        assert cq_call("POST", "/1/execute", WINDOW).0 == 200 && RunSlots.take(1)
+    }
+}
+
+test "a run asks for room before it computes anything" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer log.release_mutex()
+    provide { SleepClock, std.sys.MemFs, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), RunSlots.Live, server.Gate.Open } {
+        migrate_continuous_queries()?
+        provide { RunApp(log, 1) } {
+            make_query("a", "cpu", "x")
+            let _ = sql.exec("UPDATE continuous_queries SET database = 'full', query = replace(query, 'd.cpu', 'full.cpu')", [])?
+            let r = send("POST", "/api/v1/continuous_queries/1/execute", "Content-Type: application/json\r\n", WINDOW)
+            assert r.status == 503 && r.headers.contains(server.Header { name: "Retry-After", value: "5" }) && r.headers.contains(server.Header { name: "X-Arc-Ingest-Refused", value: "storage_disk" })
+            assert std.text.from_utf8_lossy(r.body.view_of()) == r#"{"error":"Write rejected (retry): no room"}"#
+            // Nothing was computed.
+            assert taken(log).is_empty() && state_of(1).contains("failed")
+        }
+    }
+}
+
+test "a stored definition may be as long as one that is created" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer log.release_mutex()
+    provide { SleepClock, std.sys.MemFs, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), RunSlots.Live, server.Gate.Open, RunApp(log, 1) } {
+        migrate_continuous_queries()?
+        make_query("a", "cpu", "x")
+        for (length, status) in [(2000i64, 200i64), (2001, 500)] {
+            let _ = sql.exec("UPDATE continuous_queries SET query = query || ' ORDER BY ' || printf('%.*c', ? - length(query) - 10, '1')", [.Int(length)])?
+            assert cq_call("POST", "/1/execute", WINDOW).0 == status
+            let _ = sql.exec("UPDATE continuous_queries SET query = substr(query, 1, instr(query, ' ORDER BY ') - 1)", [])?
+        }
+    }
+}

@@ -26,7 +26,7 @@ priv layer Trouble.Mem: Trouble {
     }
 }
 
-priv layer FlushStore.Troubled: FlushStore needs { storage.Storage, Trouble } {
+priv layer FlushStore.Troubled: FlushStore needs { storage.Storage, Trouble, std.Log } {
     fn put(key: str, body: [u8]) fails { storage.Error } {
         let _ = Trouble.count("write")
         if Trouble.at() == "write" { fail storage.Error { kind: .Other, text: "disk on fire" } }
@@ -42,6 +42,10 @@ priv layer FlushStore.Troubled: FlushStore needs { storage.Storage, Trouble } {
     fn settle(key: str) -> bool fails { storage.Error } { storage.Storage.settle(.Hot, key)?; false }
     fn sync(key: str) fails { storage.Error } { storage.Storage.sync(.Hot, key)? }
     fn has_only(database: str, measurement: str, keys: [str]) -> bool { has_only_objects(database, measurement, keys) }
+    fn types(database: str, measurement: str) -> Vec<SchemaColumn> fails { storage.Error } {
+        if Trouble.at() == "types" { fail storage.Error { kind: .Other, text: "disk on fire" } }
+        newest_types(database, measurement)?
+    }
 }
 
 priv fn put_file(key: str) needs { storage.Storage } fails { storage.Error } { storage.Storage.write(.Hot, key, [1])? }
@@ -156,14 +160,14 @@ test "an anchor that cannot be decoded is never replaced" {
     } } }
 }
 
-test "a read that failed is repeated after 30 seconds, and a flush looks again after five minutes" {
+test "a read that failed is repeated after five seconds, and a flush looks again after five minutes" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.MemFs(), std.sys.Random.Fixed, std.Log.Null, Trouble.Mem, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]) } { provide { FlushStore.Troubled } { provide { Schemas.Live(true) } {
         let time = column("time", utc_micros())
         storage.Storage.write(.Hot, "_schema/db/cpu.parquet", encode_anchor(Anchor { fields: [time.clone(), column("a", .Int64)] })?)?
         Trouble.set("read")
         assert Schemas.anchor("db", "cpu") is .None
         Trouble.set("")
-        nap(299)
+        nap(49)
         assert Schemas.anchor("db", "cpu") is .None && Trouble.count("reads") == 1
         nap(2)
         assert Schemas.anchor("db", "cpu").is_some() && Trouble.count("reads") == 2
@@ -329,6 +333,7 @@ priv layer FlushStore.SlowRead: FlushStore needs { storage.Storage, std.tasks.Ta
     fn settle(key: str) -> bool fails { storage.Error } { storage.Storage.settle(.Hot, key)?; false }
     fn sync(key: str) fails { storage.Error } { storage.Storage.sync(.Hot, key)? }
     fn has_only(database: str, measurement: str, keys: [str]) -> bool { has_only_objects(database, measurement, keys) }
+    fn types(_database: str, _measurement: str) -> Vec<SchemaColumn> fails { storage.Error } { [] }
 }
 
 priv fn only_time(file: str) needs { Schemas } {
@@ -476,4 +481,100 @@ test "a database is held only when no anchor of it is being written" {
         }
     } }
     assert r.contains("Busy") && r.contains("Free")
+}
+
+priv fn fixed_of(name: str, move values: parquet.Column.Values) -> str needs { Schemas } {
+    let b = Batch { time: [], columns: [Column { name: name.clone(), values: move values }] }
+    let .Some(m) = Schemas.fixed("db", "cpu", b, false) else { return "unknown" }
+    if m.get_cloned(fold_name(name)) is .Some(t) { sql_name(t) } else { "free" }
+}
+
+priv fn store_types(key: str, columns: [SchemaColumn], complete: bool) needs { storage.Storage } fails { storage.Error, parquet.Writer.Error } {
+    let a = Anchor { complete }
+    for c in columns { a.fields.push(c.clone()) }
+    storage.Storage.write(.Hot, key, encode_anchor(a)?)?
+}
+
+priv fn ask_value(name: str, move values: parquet.Column.Values) -> str needs { Schemas } {
+    match type_fault("db", "cpu", Batch { time: [0], columns: [Column { name: name.clone(), values: move values }] }, false) { .None => "fits", .Some(e) => e.text() }
+}
+
+test "stored types come from the schema file, or from the newest data files" {
+    let decimal: arrow.DataType = .Decimal128 { precision: 20, scale: 4 }
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, Trouble.Mem, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]) } { provide { FlushStore.Troubled } {
+        // The schema file alone answers, also with `query.stable_schema` off.
+        store_types("_schema/db/cpu.parquet", [column("time", utc_micros()), column("v", .Date32), column("p", decimal.clone())], true)?
+        for on in [true, false] {
+            provide { Schemas.Live(on) } {
+                Trouble.set("types")
+                assert fixed_of("v", .Int64([])) == "DATE" && fixed_of("V", .Int64([])) == "DATE" && fixed_of("p", .Int64([])) == "DECIMAL(20,4)"
+                Trouble.set("")
+                assert fixed_of("x", .Int64([])) == "free"
+                assert ask_value("v", .Double([1.0])) == r#"column type change refused: measurement "cpu" column "v" is stored as DATE; a float value cannot be written to it (send epoch microseconds as an integer, or no value)"#
+                assert ask_value("v", .Int64([1])) == r#"column type change refused: measurement "cpu" column "v" is stored as DATE; an integer written to it must be epoch microseconds at midnight UTC"#
+                assert ask_value("v", .Int64([-DAY_US])) == "fits" && ask_value("w", .Int64([1])) == "fits"
+                assert ask_value("p", .Int64([1])).contains("is stored as DECIMAL(20,4), which this server cannot write yet")
+            }
+        }
+        // BOOLEAN is also how it says that the files disagree.
+        store_types("_schema/db/cpu.parquet", [column("time", utc_micros()), column("v", .Boolean)], true)?
+        store_types("db/cpu/2023/11/14/22/a.parquet", [column("time", utc_micros()), column("v", decimal.clone())], false)?
+        store_types("db/cpu/2023/11/14/23/b.parquet", [column("time", utc_micros()), column("v", .Int64)], false)?
+        provide { Schemas.Live(true) } {
+            Trouble.set("types")
+            assert fixed_of("v", .Boolean([])) == "free" && fixed_of("v", .Double([])) == "unknown"
+            Trouble.set("")
+            // It is not asked again at once.
+            assert fixed_of("v", .Double([])) == "unknown"
+        }
+        provide { Schemas.Live(true) } { assert fixed_of("v", .Double([])) == "DECIMAL(20,4)" }
+        // The file is marked complete and lacks a column: nobody added it while `query.stable_schema` was off.
+        store_types("_schema/db/cpu.parquet", [column("time", utc_micros()), column("w", .Int64)], true)?
+        provide { Schemas.Live(true) } {
+            Trouble.set("types")
+            assert fixed_of("w", .Double([])) == "free" && fixed_of("v", .Double([])) == "unknown"
+            Trouble.set("")
+            // A flush asks at once, a write only later.
+            let b = Batch { time: [], columns: [Column { name: "v", values: .Double([]) }] }
+            assert Schemas.fixed("db", "cpu", b, false) is .None && Schemas.fixed("db", "cpu", b, true) is .Some(m) && m.contains("v")
+        }
+        // Without a schema file, or with one that is damaged.
+        storage.Storage.write(.Hot, "_schema/db/cpu.parquet", b"no parquet")?
+        provide { Schemas.Live(true) } { assert fixed_of("v", .Int64([])) == "DECIMAL(20,4)" }
+        storage.Storage.write(.Hot, "db/cpu/2023/11/15/00/junk.parquet", b"PAR1 but not more")?
+        storage.Storage.delete(.Hot, "_schema/db/cpu.parquet")?
+        provide { Schemas.Live(false) } { assert fixed_of("v", .Int64([])) == "DECIMAL(20,4)" && Schemas.anchor("db", "cpu") is .None }
+        // The newest file with the column decides, by hour and then by name, and nobody asks twice.
+        store_types("db/cpu/2023/11/14/23/c.parquet", [column("time", utc_micros()), column("v", .Date32)], false)?
+        store_types("db/cpu/2023/11/14/23/d.parquet", [column("time", utc_micros()), column("v", utc_micros())], false)?
+        provide { Schemas.Live(true) } {
+            assert fixed_of("v", .Int64([])) == "TIMESTAMP WITH TIME ZONE"
+            Trouble.set("types")
+            assert fixed_of("v", .Int64([])) == "TIMESTAMP WITH TIME ZONE"
+            Trouble.set("")
+        }
+        // A schema file that cannot be read stops the writes to its measurement only.
+        provide { Schemas.Live(true) } {
+            Trouble.set("read")
+            assert fixed_of("v", .Int64([])) == "unknown" && ask_value("v", .Int64([1])) == UNKNOWN_TYPES
+            Trouble.set("")
+            assert Schemas.fixed("db", "other", Batch { time: [], columns: [] }, false) is .Some(m) && m.is_empty()
+        }
+    } }
+}
+
+test "a stored type stays in the schema file after a write" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, Trouble.Mem, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]) } { provide { FlushStore.Troubled } {
+        let types: Vec<SchemaColumn> = [column("time", utc_micros()), column("v", .Date32), column("z", .Timestamp { unit: .Millisecond, timezone: .Some("UTC") })]
+        store_types("_schema/db/cpu.parquet", types, true)?
+        provide { Schemas.Live(true) } {
+            let b = Batch { time: [0], columns: [Column { name: "v", values: .Int64([DAY_US]) }, Column { name: "w", values: .Int64([1]) }, Column { name: "z", values: .Int64([1]) }] }
+            let .Some(fixed) = Schemas.fixed("db", "cpu", b, false) else { fail std.NotFound {} }
+            assert fit_types(mut b, fixed).is_empty()
+            record("cpu", batch_fields(b))
+            let .Some(a) = decode_anchor(storage.Storage.read(.Hot, "_schema/db/cpu.parquet")?) else { fail std.NotFound {} }
+            types.push(column("w", .Int64))
+            assert a.fields == types && fixed_of("v", .Double([])) == "DATE"
+        }
+    } }
 }

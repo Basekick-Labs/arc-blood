@@ -22,13 +22,13 @@ A feature counts as working only when the conformance tests get the same answers
 | Local storage, then S3, Azure and GCS | In progress: local storage, and S3 with fixed keys for a single server, without compaction and deletes of rows there ([spec](docs/spec/storage.md)) |
 | Write-ahead log | Works: writes, recovery, maintenance, free disk space, metrics |
 | Compaction | Started |
-| Databases, delete, retention, continuous queries | In progress: databases, retention policies and continuous query definitions; an administrator can delete a database, delete rows, and run a retention policy; nothing runs by itself yet |
+| Databases, delete, retention, continuous queries | In progress: databases, retention policies and continuous queries; an administrator can delete a database, delete rows, and run a retention policy or a continuous query; nothing runs by itself yet |
 | Imports | In progress: CSV, line protocol, TLE and Parquet files; no `types=native` and no `ingest.decimal_columns` for Parquet yet |
 | MQTT | In progress: the client, its connections to brokers, and the table of subscriptions ([spec](docs/spec/mqtt.md)); not in the server yet |
 | Backup | Started; not in the server yet |
 | Iceberg | Not started |
 | Audit log (Enterprise) | Works over HTTP |
-| Cold storage tiering (Enterprise) | In progress: policies for each database; no files are moved yet |
+| Cold storage tiering (Enterprise) | In progress: policies for each database, the list of files and scans; no files are moved yet |
 | RBAC (Enterprise) | Started; not in the server yet |
 | Clustering, Flight SQL, edge sync | Not planned: this port is a single server with the HTTP API. Switching one of them on stops the start |
 
