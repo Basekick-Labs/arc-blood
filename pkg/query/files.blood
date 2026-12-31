@@ -27,13 +27,13 @@ struct ColdFailed { missing: bool, why: str, detail: str }
 /// Runs a statement that `check_tables` passed, on the files that its tables have now. All of it
 /// counts for the limit. The result is complete, so the files are free again when it returns.
 /// `readings` tell which files it does not need.
-fn run_on_files(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.Reading>, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Rows
+fn run_on_files(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.Reading>, cold_reads: std.sync.Semaphore, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Rows
     needs { duckdb.Native, std.sys.Poll, storage.Storage, compaction.OpenJobs, compaction.Readers, std.Log } fails { duckdb.Error, Undecided }
 {
     if statement.tables.is_empty() { return duckdb.query_until(conn, statement.sql, limit(), stop)? }
     let start: u64 = 1
     loop {
-        try { return run_once(conn, statement, readings, limit, stop)? } catch {
+        try { return run_once(conn, statement, readings, cold_reads, limit, stop)? } catch {
             duckdb.Error { kind, message } => {
                 let e = duckdb.Error { kind, message: message.clone() }
                 // Compaction waits for this query, but not for ever, and neither does retention.
@@ -41,7 +41,7 @@ fn run_on_files(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.R
             },
             // It can have been taken out of cold storage after it was listed.
             ColdFailed { missing, why, detail } => if !missing || start == MOST_STARTS {
-                std.Log.error("A query failed: cold storage did not give a file", [.Str("error", detail)])
+                std.Log.error("A query failed: cold storage did not give a file", [.Str("error", detail), .Str("hint", if missing { "When this is so for every file, tiered_storage.cold.s3_bucket or tiered_storage.cold.s3_prefix has changed since the files were moved" } else { "" })])
                 fail Undecided { why: why.clone() }
             },
             Undecided { why } => fail Undecided { why: why.clone() },
@@ -50,8 +50,8 @@ fn run_on_files(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.R
     }
 }
 
-fn run_once(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.Reading>, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Rows
-    needs { duckdb.Native, std.sys.Poll, storage.Storage, compaction.OpenJobs, compaction.Readers } fails { duckdb.Error, Undecided, ColdFailed }
+fn run_once(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.Reading>, cold_reads: std.sync.Semaphore, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Rows
+    needs { duckdb.Native, std.sys.Poll, storage.Storage, compaction.OpenJobs, compaction.Readers, std.Log } fails { duckdb.Error, Undecided, ColdFailed }
 {
     let reading = compaction.Readers.enter([t.prefix.clone() for t in statement.tables])
     defer compaction.Readers.leave(move reading)
@@ -62,6 +62,15 @@ fn run_once(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.Readi
     let found: Vec<Vec<str>> = []
     for i: u64 in 0..statement.tables.len() { found.push(fixed_files(conn, statement.tables[i].prefix, times[i], limit, stop)?) }
     let any = found.any({ paths => !paths.is_empty() })
+    let cold = cold_root()
+    let lead = as_pattern(cold)
+    // Only now it is known whether this query needs one. It has a connection, so it must not wait for its turn.
+    let taken = !cold.is_empty() && found.any({ paths => paths.any({ p => p.starts_with(lead) }) })
+    if taken && !cold_reads.try_acquire(1) {
+        std.Log.warn("A query is refused: too many others are reading files in cold storage")
+        fail Undecided { why: COLD_BUSY }
+    }
+    defer { if taken { cold_reads.release(1) } }
     for i: u64 in 0..statement.tables.len() {
         let t = statement.tables[i]
         let paths = found[i].clone()
@@ -73,6 +82,8 @@ fn run_once(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.Readi
     match move (try duckdb.query_until(conn, statement.sql, limit(), stop)) {
         .Ok(rows) => rows,
         .Err(e) => {
+            // A store that does not answer shows only here when the limit is shorter than its last attempt.
+            if taken && e.kind is .Timeout { std.Log.warn("A query that reads files in cold storage has passed its time limit") }
             if cold_failure(e, storage_root(), cold_root()) is .Some(failed) { fail failed }
             // No rows at all would look like the answer.
             if any && missing_files(e, storage_root()) is .Empty { fail unwritten(statement.tables, e) }
@@ -89,6 +100,8 @@ fn cold_failure(e: duckdb.Error, hot: str, cold: str) -> Option<ColdFailed> {
     // Without an answer it is an I/O error that names the host and not the bucket.
     let asked = e.kind is .Http | .Network | .Connection || e.kind == .Io && line.contains(" error for HTTP ")
     if !(asked && is_remote(cold) && !is_remote(hot)) && !(e.kind is .Http | .Io && (line.contains("'$cold") || line.contains("\"${as_pattern(cold)}"))) { return .None }
+    // What the store said comes after the first line, which can name a table of any name.
+    if e.message[line.len..].contains("NoSuchBucket") { return .Some(ColdFailed { missing: false, why: "cold storage, which has files of this table, cannot be read: its bucket does not exist", detail: "NoSuchBucket: $line" }) }
     if !(missing_files(e, cold) is .None) { return .Some(ColdFailed { missing: true, why: "a file of this table is missing in cold storage", detail: line.clone() }) }
     let status = ""
     for lead in ["(HTTP ", "Request returned HTTP "] {
@@ -137,7 +150,7 @@ fn fixed_files(conn: duckdb.Conn, prefix: str, times: Times, limit: || -> duckdb
         let cold = cold_root()
         if !far.files.is_empty() && cold.is_empty() { fail Undecided { why: NO_COLD_STORE } }
         let keys = try { storage.Storage.list_keys(.Hot, prefix)? } catch { storage.Error { text, .. } => fail duckdb.Error.of("IO Error: ${arc_sql.client_error(text)}") }
-        let steady = compaction.OpenJobs.view(prefix) == view
+        let steady = is_same(compaction.OpenJobs.view(prefix), view)
         let root = storage_root()
         if steady && is_remote(root) { check_remote_names(keys)? }
         // Only a listing without files is checked, also when cold storage has some.
@@ -175,6 +188,12 @@ fn fixed_files(conn: duckdb.Conn, prefix: str, times: Times, limit: || -> duckdb
         if duckdb.ended(limit(), stop) is .Some(why) { fail why }
     }
 }
+
+/// Whether nothing has changed between two looks. The number stands for the files in cold storage, which
+/// can be many. A refusal can come without a new number.
+fn is_same(a: compaction.OpenView, b: compaction.OpenView) -> bool { a.changes == b.changes && a.refuse == b.refuse && a.excluded == b.excluded }
+
+const COLD_BUSY: str = "too many queries are reading files in cold storage"
 
 const NO_COLD_STORE: str = "files of this table are in cold storage, and this server has none to read them from: see tiered_storage.cold in the settings"
 

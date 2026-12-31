@@ -1,6 +1,6 @@
 # Iceberg export: spec and plan
 
-Reference: Go Arc at 047188b2, `internal/iceberg/`, `cmd/arc/main.go`, `internal/config/config.go`. Everything about Go here is read in the source, not run. The port's side is a plan; nothing of it is written yet.
+Reference: Go Arc at 047188b2, `internal/iceberg/`, `cmd/arc/main.go`, `internal/config/config.go`. Most about Go here is read in the source; its tables were made by running it. Of the port, the format, the commits and their recovery are written (`pkg/iceberg`), and nothing in the server uses them yet.
 
 Scope: one server, data on the local disk, no cluster. Later or never: S3, the REST catalog, Glue, the cold tier, `iceberg.layout=colocated`, edge sync.
 
@@ -43,7 +43,7 @@ A pass compares two lists, by path and size: the files that a query of Arc would
 - Files have mode 0600. The hint is written last, and each file through a temporary name and `rename`, so a reader sees the old version or the new one.
 - The totals in a snapshot's summary are counted from its files, not carried on. Files that a snapshot removes stay in it as deleted entries, and go when their manifest is written again. When a snapshot is forgotten, its statistics go too.
 - Catalog: the SQLite tables of iceberg-go, `iceberg_tables` and `iceberg_namespace_properties`, catalog name `arc`. So PyIceberg's SQL catalog can open them too, and Go Arc can take over the directory, and the port Go's.
-- Locations are absolute, `file:///…`, percent-encoded as Go does. A directory that was moved needs new tables; the port says so and does not guess.
+- Locations are absolute, `file:///…`, percent-encoded as Go does. DuckDB 1.5.6 and PyIceberg 0.12 do not decode them, so neither can read a table whose path has a space, `%` or a letter outside ASCII. Names of new databases and measurements have none of these; the storage root can. A directory that was moved needs new tables; the port says so and does not guess.
 
 ### The table
 - Format version 2. Fields 1 to N in the order of the first schema, all optional. New columns are added at the end with the next id, never renamed or removed.
@@ -128,27 +128,31 @@ Go deletes first and exports afterwards. Between the two, an external query of t
 
 **The catalog and the warehouse disagree** when one of them is restored from a backup:
 
-"Whole" is a version that can be read with its list and all its manifests. A file that is missing or damaged makes it not whole; a file that the disk does not give is an error, see the last lines. "Published" is `v<N>` when the hint names it and it is whole. A hint without its file means that nothing is published.
+"Whole" is a version that can be read with its list and all its manifests. A file that is missing or damaged makes it not whole; a file that the disk does not give is an error, see the last lines. A file that is whole and not for Arc is neither: another compression, another format version, files with deleted rows, a branch, or above a limit. The table then stays as it is, with an error, because an older version would hide a committed one. What is no metadata at all (`{}`) is damage. "Published" is `v<N>` when the hint names it and it is whole. A hint without its file means that nothing is published.
 
 The two lines about errors, at the end, are looked at first. Of the others the first that fits counts, from the top.
 
 | Catalog's row | Published in the warehouse | What happens |
 |---|---|---|
-| behind, whole or not | newer, same `table-uuid` | the row moves to the published version |
+| behind, whole or not | newer, same `table-uuid` | the row moves to the published version. When there is a row, this is the newest whole `v<N>` with the `table-uuid` of the row, or when its file cannot be read of the version it had before, then of the `v<N>` with its number, then of the hinted one, also when the hint names an older one: a process that ended before the hint, and then a restored catalog. As in Go |
 | its version is whole | older with the same `table-uuid`, or nothing | the row's version is published |
-| its version is whole | the same number with other content, or another `table-uuid` | the published version wins, as in Go; the log names both |
-| its file is missing, or it is not whole | the published version; without one the newest whole `v<N>`; without that the newest whole `NNNNN-<uuid>` | the row moves there, and it is published |
+| its version is whole | the same number with other content, or another `table-uuid` with the same or a higher number | the published version wins, as in Go; the log names both. With a lower number the row wins, also as in Go |
+| its file is missing, or it is not whole | the published version; a version that the row had before and that is newer; without them the newest whole `v<N>`; without that the newest whole `NNNNN-<uuid>` | the row moves there, and it is published |
 | the same | no whole version at all | an error in the log at each pass, never a new table over the old one |
 | no row | a published version, or without one the newest whole `v<N>` | the row is made from it |
 | no row | no `v<N>`, only `NNNNN-<uuid>` files | leftovers of a first commit that never ended: a new table, and the sweep removes them |
 | no row | no metadata file, at most a hint or manifests | a new table |
-| no row | `v<N>` files, all of them read and none whole | the directory is renamed aside, and then a new table is made. Nothing is deleted |
+| no row | `v<N>` files, all of them read and none whole | a new table with a number above all of them. The old files stay; the log names them |
 | any | a read fails for another reason than a missing file | an error; nothing is touched, and no other version is taken instead |
 | any | the row, or the version that would be chosen, has a table, list, manifest or metadata location outside this table's directory | an error; nothing is touched. Data files are never in it. A copied directory would otherwise change the original |
 
 - The number of the next version is above that of the row, the hint, and every file in the directory. When a repair leaves a `v<N>` above the chosen version, that one is written again above it: Go Arc would otherwise take the old one back.
 - A version that the row is moved to is on the disk, synced with its directory, before the row moves.
-- When the change of the row fails, it is rolled back and the row read again on a new connection. The files of that commit are left to the sweep, because the change can still turn out to have happened.
+- Limits: a file of 256 MiB, 2 GiB in memory for all files of a table, 100 versions tried beyond those that the row and the hint name, and version numbers below 10^12; files with higher ones are not looked at. Above the limits the table stays as it is, with an error. A commit that adds files fails at three quarters of the 2 GiB, or at seven eighths when it also removes some, so that no commit makes a table that cannot be read; to remove is always possible.
+- A damaged byte can also make a file look like one that is not for Arc, or that belongs elsewhere. Then the table stops too, although an older version is whole: the safe side.
+- Before the hint the row is read again: when another process moved it on, the hint is left to that one. Only one process may write to a table all the same; with two, the hint can be behind until the next pass.
+- The first catalogs of iceberg-go have no column `iceberg_type`; new rows go in without it.
+- When the change of the row fails, it is rolled back and the row read again. The files of that commit are left to the sweep, because the change can still turn out to have happened.
 
 The backup of the port leaves the warehouse out today. It has to copy the metadata, after the catalog, or a restored server has rows without files. A restore of the catalog pauses the export until the restart that it needs anyway.
 
