@@ -20,6 +20,8 @@ pub struct BufferOptions {
     pub log: bool = false
     /// `ingest.max_buffered_bytes`: requests are refused while so much waits to be stored. 0 is no limit.
     pub max_bytes: u64 = 0
+    /// Whether [[Buffer.expect]] works. It costs a little for each flush.
+    pub early_flushes: bool = false
 }
 
 /// `share`: how many workers may store queued rows at a time, and how many aged ones.
@@ -231,6 +233,14 @@ pub struct BufferStats {
     pub running_rows: u64 = 0
     /// How long the oldest rows that are not stored have been here.
     pub oldest_ns: u64 = 0
+    /// How often [[Buffer.await_stored]] had a buffer stored before its time, and why it did not: the last flush of the
+    /// measurement was too short ago, or there was too much to store.
+    pub early: u64 = 0
+    pub early_not_due: u64 = 0
+    pub early_over_budget: u64 = 0
+    /// Buffers that are being stored before their time, and calls of [[Buffer.expect]] that [[Buffer.forget]] has not ended.
+    pub early_running: u64 = 0
+    pub expected: u64 = 0
 }
 
 priv struct Buf {
@@ -268,6 +278,8 @@ priv struct Pending {
     bytes: u64
     /// The rows of imports here.
     owners: Vec<Owned>
+    /// It was handed over before its time, and counts in `State.early_running`.
+    early: bool
 }
 
 /// One import, from [[Buffer.open_import]] to [[Buffer.finish_import]], which must follow on every path.
@@ -302,6 +314,41 @@ priv struct Waiter {
     error: str
 }
 
+/// What [[Buffer.expect]] found. Give it back with [[Buffer.forget]].
+pub linear struct Expected { priv id: u64 }
+
+/// For a fake [[Buffer]] in a test: a live one does not know it.
+pub fn Expected.for_test() -> Expected { Expected { id: 0 } }
+pub fn Expected.end_for_test(move e: Expected) { let Expected { .. } = move e }
+
+/// Why nobody can say that all the rows are stored.
+@derive(Eq, Show)
+pub enum NotStored {
+    /// `BufferOptions.early_flushes` is off.
+    Unavailable
+    /// The server is stopping.
+    Closing
+    /// A flush failed, and its rows wait for their replay from the write-ahead log. The maintenance of the log does it after
+    /// `wal.recovery_interval_seconds`, so it gets better by itself, but not at once.
+    WaitsForReplay
+    /// Files of an earlier process are not read to their end. It gets better by itself, or not before somebody repairs the files.
+    WaitsForRecovery
+    /// A flush that this waited for failed.
+    Failed { why: str }
+    /// The caller's scope is cancelled.
+    Cancelled
+    /// Only from [[store_tables]].
+    Late
+}
+
+/// Buffered rows that somebody expects: when to try again to have them stored before their time, or `None` for never.
+priv struct Expecting {
+    tasks: Map<u64, bool>
+    buffers: Map<str, Option<u64>>
+    interval_ns: u64
+    error: str
+}
+
 /// A database that takes no rows. Give it back with [[Buffer.unseal]].
 pub linear struct Seal { priv database: str }
 
@@ -329,6 +376,15 @@ priv struct State {
     /// Keys whose aged rows are being stored: a slow store must not collect many tasks of one key.
     aging: std.SecureMap<str, bool>
     waiters: Map<u64, Waiter>
+    expecting: Map<u64, Expecting>
+    early_running: u64
+    /// `BufferOptions.early_flushes`.
+    early: bool
+    /// When the rows of a key last left their buffer, for an hour. Empty when `early` is false.
+    handed: std.SecureMap<str, u64>
+    handed_swept: u64
+    /// When a full buffer last found no room in the queue.
+    deferred_at: Option<u64>
     declaring: Declaring
     next_id: u64
     /// Requests that write now, by folded database name.
@@ -356,7 +412,7 @@ priv struct State {
     changed: std.sync.Shared<std.sync.WaitFlag>
 }
 
-priv fn new_state() -> std.sync.Shared<std.sync.Mutex<State>> needs { std.sys.Random } fails { std.sys.IoError } {
+priv fn new_state(o: BufferOptions) -> std.sync.Shared<std.sync.Mutex<State>> needs { std.sys.Random } fails { std.sys.IoError } {
     let buffers: std.SecureMap<str, Buf> = std.SecureMap.new()?
     let over: std.SecureMap<str, u64> = std.SecureMap.new()?
     let aging: std.SecureMap<str, bool> = std.SecureMap.new()?
@@ -364,7 +420,9 @@ priv fn new_state() -> std.sync.Shared<std.sync.Mutex<State>> needs { std.sys.Ra
     let sealed: std.SecureMap<str, bool> = std.SecureMap.new()?
     let unclear: std.SecureMap<str, u64> = std.SecureMap.new()?
     let told: std.SecureMap<str, bool> = std.SecureMap.new()?
+    let handed: std.SecureMap<str, u64> = std.SecureMap.new()?
     std.sync.Shared.new_mutex(State {
+        expecting: Map.new(), early_running: 0, early: o.early_flushes, handed: move handed, handed_swept: 0, deferred_at: .None,
         writing: move writing, sealed: move sealed, unclear: move unclear, told: move told,
         buffers: move buffers, due: std.BTreeMap.new(), full: std.BTreeMap.new(), queue: std.VecDeque.new(), over: move over,
         pending: Map.new(), imports: Map.new(), full_told: .None, aging: move aging, waiters: Map.new(), declaring: Declaring {}, next_id: 0, phase: .Open,
@@ -385,14 +443,33 @@ priv fn new_wake() -> std.sync.Channel<()> { std.sync.Channel.new(1024) }
 priv fn end_wake(move c: std.sync.Channel<()>) { std.sync.Channel.release(move c) }
 
 /// Takes a buffer's rows out as a task that is pending from now on.
-priv fn State.detach(mut s: State, key: str, cause: Cause) -> Option<Task> {
+priv fn State.detach(mut s: State, key: str, cause: Cause) -> Option<Task> { s.detach_as(key, cause, false) }
+
+priv fn State.detach_as(mut s: State, key: str, cause: Cause, early: bool) -> Option<Task> {
     let .Some(b) = s.buffers.remove(key) else { return .None }
     let _ = s.due.remove(b.id)
     let _ = s.full.remove(b.id)
     s.next_id += 1
-    s.pending.insert(s.next_id, Pending { key: key.clone(), rows: b.rows, since: b.since, bytes: b.bytes, owners: std.mem.take(mut b.owners) })
+    s.pending.insert(s.next_id, Pending { key: key.clone(), rows: b.rows, since: b.since, bytes: b.bytes, owners: std.mem.take(mut b.owners), early })
+    s.note_handed(key, s.next_id)
     s.stats.buffered_rows -= b.rows
     .Some(Task { id: s.next_id, key: key.clone(), batches: std.mem.take(mut b.batches), runs: std.mem.take(mut b.runs), rows: b.rows, cause })
+}
+
+/// How long the last flush of a measurement is remembered: at least as long as any interval between early ones.
+const HANDED_KEPT_NS: u64 = 3_600_000_000_000
+priv const SWEEP_HANDED_NS: u64 = 60_000_000_000
+
+/// The rows of `key` left their buffer as task `id`: those who expect them wait for the task from now on.
+priv fn State.note_handed(mut s: State, key: str, id: u64) {
+    for i in 0..s.expecting.len() { s.expecting.with_value_mut(i, { mut x => if x.buffers.remove(key) is .Some(_) { x.tasks.insert(id, true) } }) }
+    if !s.early { return }
+    let now = std.sync.wait_clock_ns()
+    if now.saturating_sub(s.handed_swept) >= SWEEP_HANDED_NS {
+        s.handed_swept = now
+        s.handed.retain({ _, at => now.saturating_sub(at) < HANDED_KEPT_NS })
+    }
+    s.handed.insert(key.clone(), now)
 }
 
 priv fn State.detach_to_queue(mut s: State, key: str) {
@@ -460,6 +537,7 @@ priv fn State.end(mut s: State, id: u64, rows: u64, unlogged: u64, o: Outcome) {
     let failed = !o.error.is_empty()
     if s.pending.remove(id) is .Some(p) {
         s.stats.held_bytes -= p.bytes
+        if p.early { s.early_running -= 1 }
         for x in p.owners {
             // It can have given up waiting.
             let .Some(at) = s.imports.index_of_opt(x.import) else { continue }
@@ -484,6 +562,10 @@ priv fn State.end(mut s: State, id: u64, rows: u64, unlogged: u64, o: Outcome) {
         if !failed { continue }
         if waiting[i].failed == 0 { waiting[i].error = o.error.clone() }
         waiting[i].failed += 1
+    }
+    let expecting = s.expecting.values_view_mut()
+    for i in 0..expecting.len() {
+        if expecting[i].tasks.remove(id) is .Some(_) && failed && expecting[i].error.is_empty() { expecting[i].error = o.error.clone() }
     }
 }
 
@@ -846,6 +928,19 @@ pub shareable service Buffer {
     /// Stores what was written before the call and waits for it, also for flushes that were
     /// already running.
     fn flush_all(which: FlushScope, budget_ns: u64) fails { FlushError };
+    /// Notes which rows of these tables, each a database and a measurement, are not stored yet. Rows that are accepted later do not count.
+    ///
+    /// [[Buffer.await_stored]] then has the buffered ones stored before their time, but a measurement at most once in
+    /// `interval_ns` and only while there is little else to store. The other ones are stored when their buffer is full
+    /// or old enough: when `ingest.max_buffer_age_ms` is more than you can wait, you may have to give up.
+    ///
+    /// Call [[Buffer.forget]] on every path.
+    fn expect(_tables: [(str, str)], _interval_ns: u64) -> Expected fails { NotStored } { fail .Unavailable }
+    /// Waits up to `ns` until all those rows are stored. False when some are not yet: then call it again, or give up.
+    /// With a failure there is nothing more to wait for.
+    fn await_stored(_e: Expected, _ns: u64) -> bool fails { NotStored } { fail .Unavailable }
+    /// Leaves nothing behind. A flush that a worker has already goes on.
+    fn forget(move e: Expected) { let Expected { .. } = move e }
     /// Refuses new rows and stores the rest. True when nothing was lost since the start. Call it
     /// when no request runs any more, in a scope that is not cancelled: a store on the network
     /// fails in a cancelled one. When no worker runs, or the last one is cancelled, it stores
@@ -862,7 +957,7 @@ pub shareable service Buffer {
 pub layer Buffer.Live(move o: BufferOptions): Buffer
     needs { FlushStore, Schemas, storage.NameTime, std.sys.Clock, std.sys.Random, FlushEvents, wal.Wal, std.tasks.Tasks, std.Log } fails { std.sys.IoError } {
     let l: Limits = effective_limits(o)
-    let state: std.sync.Shared<std.sync.Mutex<State>> = new_state()?
+    let state: std.sync.Shared<std.sync.Mutex<State>> = new_state(o)?
     defer end_state(move state)
     let wake: std.sync.Channel<()> = new_wake()
     defer end_wake(move wake)
@@ -995,6 +1090,28 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         if !why.is_empty() { fail FlushError { message: move why } }
     }
 
+    fn expect(tables: [(str, str)], interval_ns: u64) -> Expected fails { NotStored } {
+        // See `Wal.owed` for why it is asked twice.
+        let before = if o.log { still_owed(wal.Wal.owed())? } else { 0 }
+        let id = state.with_mutex({ mut s => try s.expect(tables, interval_ns) })?
+        if o.log {
+            let owed = wal.Wal.owed()
+            let why = try { if still_owed(owed)? != before { fail NotStored.WaitsForReplay } }
+            if why is .Err(e) {
+                state.with_mutex { mut s => let _ = s.expecting.remove(id) }
+                fail e.clone()
+            }
+        }
+        Expected { id }
+    }
+
+    fn await_stored(e: Expected, ns: u64) -> bool fails { NotStored } { await_until(state, l, o.max_bytes, wake, e.id, std.u64.saturating_add(std.sync.wait_clock_ns(), ns))? }
+
+    fn forget(move e: Expected) {
+        let Expected { id } = move e
+        state.with_mutex { mut s => let _ = s.expecting.remove(id) }
+    }
+
     fn close(budget_ns: u64) -> bool {
         let end = std.u64.saturating_add(std.sync.wait_clock_ns(), budget_ns)
         begin_close(state)
@@ -1034,6 +1151,8 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
             r.queued_tasks = s.queue.len()
             r.pending_tasks = s.pending.len()
             r.deferred_buffers = s.full.len()
+            r.early_running = s.early_running
+            r.expected = s.expecting.len()
             for i in 0..s.queue.len() { if s.queue.get(i) is .Some(t) { r.queued_rows += t.rows } }
             let first = now
             for p in s.pending.values_view() {
@@ -1433,6 +1552,7 @@ priv fn State.accept(mut s: State, l: Limits, key: str, signature: str, bytes: u
         } else if !s.full.contains(id) {
             s.full.insert(id, key.clone())
             s.stats.deferred += 1
+            s.deferred_at = .Some(std.sync.wait_clock_ns())
         }
     }
     .Taken { wakes }
@@ -1657,6 +1777,103 @@ priv fn flush_until(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, wa
     if w.failed == 1 { return w.error.clone() }
     if !w.left.is_empty() { return "flushes are still running" }
     ""
+}
+
+priv fn still_owed(o: wal.Owed) -> u64 fails { NotStored } {
+    if o.rows { fail .WaitsForReplay }
+    if o.files { fail .WaitsForRecovery }
+    o.failures
+}
+
+/// The buffered rows and the running tasks of the tables, in one step: a row that was accepted is in one of them, or stored,
+/// or a flush of it has failed.
+priv fn State.expect(mut s: State, tables: [(str, str)], interval_ns: u64) -> u64 fails { NotStored } {
+    if !s.early { fail .Unavailable }
+    if s.phase != .Open { fail .Closing }
+    let keys: Map<str, bool> = Map.new()
+    for (db, m) in tables { keys.insert(fold_name("$db/$m"), true) }
+    let tasks: Map<u64, bool> = Map.new()
+    for (id, p) in s.pending.entries() { if keys.contains(p.key) { tasks.insert(id, true) } }
+    let buffers: Map<str, Option<u64>> = Map.new()
+    for k in keys.keys() { if s.buffers.contains_str(k) { buffers.insert(k.clone(), .Some(0)) } }
+    s.next_id += 1
+    s.expecting.insert(s.next_id, Expecting { tasks: move tasks, buffers: move buffers, interval_ns, error: "" })
+    s.next_id
+}
+
+/// Whether a buffer may be stored before its time now: others would wait for their flush because of it.
+priv fn State.has_early_room(s: State, l: Limits, max_bytes: u64, now: u64) -> bool {
+    if s.queue.len() >= std.num.max(l.queue / 2, 1) || s.early_running >= std.num.max(l.workers / 4, 1) { return false }
+    if s.deferred_at is .Some(at) && now.saturating_sub(at) < std.num.max(l.age_ns, 1_000_000_000) { return false }
+    max_bytes == 0 || s.stats.held_bytes < max_bytes / 2
+}
+
+/// Has the expected buffers stored that may be now. How many, and when to try the next one.
+priv fn State.store_early(mut s: State, l: Limits, max_bytes: u64, id: u64, now: u64) -> (u64, Option<u64>) {
+    let .Some(x) = s.expecting.get_view(id) else { return (0, .None) }
+    let interval = x.interval_ns
+    let due: Vec<str> = []
+    let next: Option<u64> = .None
+    for (k, at) in x.buffers.entries() {
+        let .Some(at) = at else { continue }
+        if at <= now { due.push(k.clone()) } else { next = .Some(std.num.min(next ?? at, at)) }
+    }
+    let n: u64 = 0
+    for k in due {
+        let last = s.handed.get_cloned_str(k)
+        let again: Option<u64> = .None
+        if last is .Some(at) && now < std.u64.saturating_add(at, interval) {
+            s.stats.early_not_due += 1
+            again = .Some(std.u64.saturating_add(at, interval))
+            next = .Some(std.num.min(next ?? at + interval, at + interval))
+        } else if s.has_early_room(l, max_bytes, now) {
+            // With its task in `pending`, `end` gives the place back, whatever becomes of it.
+            s.early_running += 1
+            s.stats.early += 1
+            if s.detach_as(k, .Queued, true) is .Some(t) { s.queue.push_back(move t) }
+            n += 1
+            continue
+        } else { s.stats.early_over_budget += 1 }
+        // Not tried again after a refusal: its normal flush comes.
+        if s.expecting.index_of_opt(id) is .Some(i) { s.expecting.with_value_mut(i, { mut x => x.buffers.insert(k.clone(), again) }) }
+    }
+    (n, next)
+}
+
+/// See [[Buffer.await_stored]].
+priv fn await_until(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, max_bytes: u64, wake: std.sync.Channel<()>, id: u64, end: u64) -> bool fails { NotStored } {
+    loop {
+        let now = std.sync.wait_clock_ns()
+        let tasks: u64 = 0
+        let until = end
+        let (r, flag): (Option<Result<bool, NotStored>>, Option<std.sync.Shared<std.sync.WaitFlag>>) = state.with_mutex { mut s =>
+            let r: Option<Result<bool, NotStored>> = match s.expecting.get_view(id) {
+                .None => .Some(.Err(.Unavailable)),
+                .Some(x) => if !x.error.is_empty() { .Some(.Err(if x.error == STOPPED { .Closing } else { .Failed { why: x.error.clone() } })) }
+                    else if x.tasks.is_empty() && x.buffers.is_empty() { .Some(.Ok(true)) } else { .None },
+            }
+            if r is .None && s.phase != .Open { r = .Some(.Err(.Closing)) }
+            if r is .Some(_) { return (r, .None) }
+            let (n, next) = s.store_early(l, max_bytes, id, now)
+            tasks = n
+            if next is .Some(at) { until = std.num.min(end, at) }
+            (.None, .Some(s.changed.share()))
+        }
+        let .Some(flag) = move flag else { return (r ?? .Ok(false))? }
+        for _ in 0..std.num.min(tasks, l.workers) { let _ = wake.try_send(()) }
+        if wait_flag(move flag, until) { continue }
+        let after = std.sync.wait_clock_ns()
+        if after < until { fail .Cancelled }
+        if after >= end { return false }
+    }
+}
+
+/// [[Buffer.expect]] and [[Buffer.await_stored]] in one, for a caller that has nothing to look at in between.
+pub fn store_tables(tables: [(str, str)], interval_ns: u64, budget_ns: u64) needs { Buffer } fails { NotStored } {
+    let e = Buffer.expect(tables, interval_ns)?
+    let r = try Buffer.await_stored(e, budget_ns)
+    Buffer.forget(move e)
+    if !r? { fail .Late }
 }
 
 const STOPPING: str = "the server is stopping"

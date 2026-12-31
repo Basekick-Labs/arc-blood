@@ -1,0 +1,276 @@
+/// [[Buffer.expect]] and [[Buffer.await_stored]], on simulated time.
+namespace ingest
+
+const EARLY: BufferOptions = BufferOptions { early_flushes: true }
+const TENTH: u64 = 100_000_000
+
+priv fn said(e: NotStored) -> str { std.text.replace("$e", "NotStored.", "") }
+
+/// `interval` and `most` are in tenths of a second. The time it was over at, and what came of it.
+priv fn awaited(tables: [str], interval: u64, most: u64, t0: u64) -> str needs { Buffer } {
+    let all: Vec<(str, str)> = [("db", "$m") for m in tables]
+    match try Buffer.expect(all, interval * TENTH) {
+        .Err(e) => "${tenths(t0)} ${said(e)}",
+        .Ok(e) => {
+            let r = try Buffer.await_stored(e, most * TENTH)
+            Buffer.forget(move e)
+            match r { .Ok(true) => "${tenths(t0)} stored", .Ok(false) => "${tenths(t0)} not yet", .Err(e) => "${tenths(t0)} ${said(e)}" }
+        }
+    }
+}
+
+/// Runs `body` beside the workers; every store write takes `ms`.
+priv fn beside<T>(ms: i64, body: |u64| -> T) -> T needs { Buffer, Spy, std.tasks.Tasks } {
+    Spy.slow(ms)
+    scope {
+        let t0 = std.tasks.fiber_now()
+        let bg = fork { run_background() }
+        let r = body(t0)
+        let _ = Buffer.close(0)
+        std.tasks.scope_token().cancel()
+        bg.join_ok()
+        move r
+    }
+}
+
+priv fn write_ones(m: str, n: u64) needs { Buffer } { let _ = try Buffer.write("db", m, rows_of(n, "v", 1)) }
+
+test "a buffer is stored before its time, once in the interval" {
+    provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { max_buffer_age_ms: 9000, ..EARLY }) } {
+        let r: Vec<str> = beside(1000) { t0 =>
+            let out: Vec<str> = [awaited(["a"], 50, 300, t0)]
+            write_ones("a", 1)
+            // Spelled as the first write did not.
+            out.push(awaited(["A", "a"], 50, 300, t0))
+            write_ones("a", 1)
+            // The interval began when the rows were handed over.
+            out.push(awaited(["a"], 50, 300, t0))
+            write_ones("a", 1)
+            // The buffer is old enough before the interval is over.
+            out.push(awaited(["a"], 5000, 300, t0))
+            write_ones("a", 1)
+            out.push(awaited(["a"], 5000, 20, t0))
+            // Rows that a worker has already.
+            nap(75)
+            out.push(awaited(["a"], 5000, 300, t0))
+            out
+        }
+        assert std.text.join(r, ", ") == "0 stored, 10 stored, 60 stored, 160 stored, 180 not yet, 260 stored"
+        let s = Buffer.stats()
+        assert "${s.early} ${s.early_not_due} ${s.early_over_budget} ${s.lost_rows}" == "2 3 0 0"
+    } }
+}
+
+test "few are stored before their time at once, and the others wait for theirs" {
+    provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { flush_workers: 2, ..EARLY }) } {
+        let r: Vec<str> = beside(1000) { t0 =>
+            let names: Vec<str> = ["m$i" for i in 0..6]
+            for m in names { write_ones(m, 1) }
+            let out: Vec<str> = [awaited(names, 50, 300, t0)]
+            // Their places are free again.
+            for m in ["x", "y", "z"] { write_ones(m, 1) }
+            out.push(awaited(["x", "y", "z"], 50, 300, t0))
+            out
+        }
+        assert std.text.join(r, ", ") == "100 stored, 170 stored"
+        let s = Buffer.stats()
+        assert "${s.early} ${s.early_over_budget}" == "2 7"
+    } }
+}
+
+test "nothing is stored before its time while there is much to store" {
+    for o in [BufferOptions { max_bytes: 100, ..EARLY }, BufferOptions { flush_queue_size: 1, flush_workers: 2, max_buffer_size: 2, ..EARLY }] {
+        provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(o.clone()) } {
+            let _: str = beside(1000) { t0 =>
+                // One of these waits in the queue, and with the small one another finds no room there.
+                for m in ["b", "c", "d", "e"] { write_ones(m, 2) }
+                nap(1)
+                write_ones("a", 1)
+                awaited(["a"], 10, 300, t0)
+            }
+            let s = Buffer.stats()
+            assert ("${o.max_bytes}", s.early, s.early_over_budget, s.stored_rows) == ("${o.max_bytes}", 0u64, 1u64, 9u64)
+        } }
+    }
+}
+
+test "rows that come later are not waited for" {
+    provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(EARLY.clone()) } {
+        let r: Vec<str> = beside(1000) { t0 =>
+            write_ones("a", 1)
+            let out: Vec<str> = []
+            scope {
+                let writer = fork { for _ in 0..40 { write_ones("a", 1); nap(1) } }
+                nap(5)
+                out.push(awaited(["a"], 10, 300, t0))
+                writer.join_ok()
+            }
+            out.push("${Buffer.stats().stored_rows < Buffer.stats().taken_rows}")
+            out
+        }
+        assert r == ["15 stored", "true"]
+    } }
+}
+
+test "a flush that fails is an answer, and its rows are asked about in the log from then on" {
+    for log in [false, true] {
+        provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { log, flush_workers: 2, ..EARLY }) } {
+            let r: Vec<str> = beside(1000) { t0 =>
+                Spy.fail_calls(1, 2, 100)
+                write_ones("a", 1)
+                write_ones("b", 1)
+                let out: Vec<str> = [awaited(["a", "b"], 10, 300, t0)]
+                // Without a log its rows are gone, and nothing will bring them back. The place of the failed flush is free.
+                write_ones("c", 1)
+                out.push(awaited(["c"], 10, 300, t0))
+                out
+            }
+            assert r[0] == "10 Failed { why: failed to write to storage: disk on fire }"
+            assert r[1] == if log { "10 WaitsForReplay" } else { "20 stored" }
+        } }
+    }
+}
+
+test "a server that stops, and one without early flushes" {
+    provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(EARLY.clone()) } {
+        let r: Vec<str> = beside(1000) { t0 =>
+            write_ones("a", 1)
+            let out: Vec<str> = []
+            scope {
+                let waits = fork { awaited(["a"], 10, 300, t0) }
+                nap(3)
+                let closes = fork { Buffer.close(50 * TENTH) }
+                out.push(waits.join_ok())
+                let _ = closes.join_ok()
+            }
+            out.push(awaited(["a"], 10, 300, t0))
+            out
+        }
+        assert r == ["3 Closing", "10 Closing"]
+    } }
+    provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions {}) } {
+        assert beside(0, { t0 => awaited(["a"], 10, 300, t0) }) == "0 Unavailable"
+    } }
+}
+
+test "the blocking form says when the time is over" {
+    provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(EARLY.clone()) } {
+        let r = beside(1000) { _ =>
+            write_ones("a", 1)
+            (try store_tables([("db", "a")], TENTH, 3 * TENTH), try store_tables([("db", "a")], TENTH, 30 * TENTH))
+        }
+        assert r == (.Err(.Late), .Ok(()))
+    } }
+}
+
+/// A log whose rows are owed as the script says, one answer for each question.
+priv layer OwedInTurn(asked: std.sync.Shared<std.sync.Mutex<Vec<wal.Owed>>>): wal.Wal needs { wal.Wal } {
+    fn owed() -> wal.Owed { asked.with_mutex { mut a => if a.is_empty() { wal.Owed {} } else { a.remove(0) ?? wal.Owed {} } } }
+    ..
+}
+
+test "rows that a replay moves between the questions are noticed" {
+    let clean = wal.Owed { failures: 4 }
+    let cases: Vec<(Vec<wal.Owed>, str)> = [
+        ([clean, clean], "0 stored"),
+        ([wal.Owed { rows: true, ..clean }], "0 WaitsForReplay"), ([wal.Owed { files: true, ..clean }], "0 WaitsForRecovery"),
+        ([clean, wal.Owed { rows: true, failures: 5 }], "0 WaitsForReplay"), ([clean, wal.Owed { files: true, failures: 5 }], "0 WaitsForRecovery"),
+        // Failed and back in the buffer after the look: both answers say that nothing is owed.
+        ([clean, wal.Owed { failures: 5 }], "0 WaitsForReplay"),
+    ]
+    for (answers, what) in cases {
+        let asked: std.sync.Shared<std.sync.Mutex<Vec<wal.Owed>>> = std.sync.Shared.new_mutex(answers.clone())
+        defer asked.release_mutex()
+        provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { OwedInTurn(asked) } { provide { Buffer.Live(BufferOptions { log: true, ..EARLY }) } {
+            assert ("${answers.len()}", beside(0, { t0 => awaited(["a"], 10, 300, t0) })) == ("${answers.len()}", "$what")
+        } } }
+    }
+}
+
+priv fn left_now(what: str) -> str needs { Buffer } {
+    let s = Buffer.stats()
+    "$what: expected ${s.expected}, early ${s.early_running}"
+}
+
+test "nothing is left behind, however a wait ends" {
+    provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { flush_workers: 2, ..EARLY }) } {
+        let r: Vec<str> = beside(1000) { t0 =>
+            let out: Vec<str> = []
+            write_ones("a", 1)
+            out.push(awaited(["a"], 10, 3, t0))
+            out.push(left_now("given up"))
+            nap(10)
+            out.push(left_now("flushed"))
+            Spy.fail_calls(2, 3, 100)
+            write_ones("b", 1)
+            out.push(awaited(["b"], 10, 300, t0))
+            out.push(left_now("failed"))
+            write_ones("c", 1)
+            write_ones("d", 1)
+            scope {
+                let waits = fork { awaited(["c", "d"], 10, 300, t0) }
+                nap(1)
+                let _ = Buffer.close(0)
+                out.push(waits.join_ok())
+            }
+            nap(20)
+            out.push(left_now("stopped"))
+            out
+        }
+        assert r[0] == "3 not yet" && r[1] == "given up: expected 0, early 1" && r[2] == "flushed: expected 0, early 0"
+        assert r[3].contains("disk on fire") && r[4] == "failed: expected 0, early 0"
+        assert r[5].contains("Closing") && r[6] == "stopped: expected 0, early 0"
+    } }
+}
+
+/// Adds the values in the files of a measurement that `read` does not have yet. The files have one row in each group.
+priv fn read_values(m: str, mut read: Map<str, bool>, mut values: Map<str, bool>) needs { storage.Storage } {
+    for k in storage.Storage.list_keys(.Hot, "db/$m/") ?? [] {
+        if read.contains(k) { continue }
+        read.insert(k.clone(), true)
+        for t in std.text.split(ints(storage.Storage.read(.Hot, k) ?? []) ?? "", ",") { values.insert("$m $t", true) }
+    }
+}
+
+test "every row that was accepted before is in a file afterwards, with many writers" {
+    provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { flush_workers: 4, flush_queue_size: 3, max_buffer_size: 7, max_buffer_age_ms: 700, file: FileOptions { row_group_rows: 1 }, ..EARLY }) } {
+        let accepted: std.sync.Shared<std.sync.Mutex<Map<str, i64>>> = std.sync.Shared.new_mutex(Map.new())
+        defer accepted.release_mutex()
+        let (waits, missing): (u64, Vec<str>) = beside(130) { _ =>
+            let waits: u64 = 0
+            let missing: Vec<str> = []
+            let read: Map<str, bool> = Map.new()
+            let values: Map<str, bool> = Map.new()
+            scope {
+                let writers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                for w: u64 in 0..3 {
+                    writers.push_linear(fork {
+                        for i: i64 in 1..81 {
+                            // A change of columns hands a buffer over too.
+                            let extra = if i % 11 == 0 { "x" } else { "w" }
+                            let b = Batch { time: [HOUR0 + i], columns: [Column { name: "v", values: .Int64([i]) }, Column { name: extra, values: .Int64([0]) }] }
+                            let ok = (try Buffer.write("db", "m$w", move b)).is_ok()
+                            // A gap would hide that a row is missing.
+                            accepted.with_mutex { mut a => a.insert("m$w", if ok { i } else { 1000 }) }
+                            let _ = try std.tasks.sleep(std.time.Duration { ns: 17_000_000 * (1 + (i + w.to_i64()) % 5) })
+                        }
+                    })
+                }
+                for round in 0..25 {
+                    let m = "m${round % 3}"
+                    let before = accepted.with_mutex({ mut a => a.get_cloned(m) ?? 0 })
+                    if (try store_tables([("db", m.clone())], 300_000_000, 60_000_000_000)) is .Err(e) { missing.push("$e"); continue }
+                    waits += 1
+                    read_values(m, mut read, mut values)
+                    for i in 1..before + 1 { if !values.contains("$m $i") { missing.push("$m $i of $before") } }
+                    let _ = try std.tasks.sleep(std.time.Duration { ns: 41_000_000 })
+                }
+                Vec.drain_with(move writers) { move t => t.join_ok() }
+            }
+            (waits, move missing)
+        }
+        assert std.text.join(missing, "; ") == ""
+        assert "$waits" == "25"
+        assert Buffer.stats().early > 5
+    } }
+}
