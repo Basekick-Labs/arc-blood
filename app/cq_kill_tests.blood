@@ -1,0 +1,183 @@
+namespace arc
+
+/// When the process dies: at the call number `at` of storage or SQLite, before or after it takes effect. From then
+/// on every call fails, so nothing that the code does afterwards has an effect, as if it had been killed there.
+struct Death { calls: u64, at: u64, after: bool }
+
+const KILLED: str = "killed"
+
+/// Whether this call has an effect, and whether it is answered.
+fn alive(death: std.sync.Shared<std.sync.Mutex<Death>>) -> (bool, bool) {
+    death.with_mutex { mut d =>
+        d.calls += 1
+        (d.calls < d.at || d.calls == d.at && d.after, d.calls < d.at)
+    }
+}
+
+fn killed() -> storage.Error { storage.Error { kind: .Other, text: KILLED } }
+
+layer DyingStorage(death: std.sync.Shared<std.sync.Mutex<Death>>): storage.Storage needs { storage.Storage } {
+    fn write(on: storage.StoreId, key: str, body: [u8]) fails { storage.Error } {
+        let (acts, answers) = alive(death)
+        if acts { storage.Storage.write(on, key, body)? }
+        if !answers { fail killed() }
+    }
+    fn begin(on: storage.StoreId, key: str, opts: storage.WriteOpts) -> storage.Writer fails { storage.Error } {
+        if !alive(death).1 { fail killed() }
+        storage.Storage.begin(on, key, opts)?
+    }
+    fn commit(move w: storage.Writer) fails { storage.Error } {
+        let (acts, answers) = alive(death)
+        if acts { storage.Storage.commit(move w)? } else { storage.Storage.abort(move w) }
+        if !answers { fail killed() }
+    }
+    fn delete_staged(on: storage.StoreId, key: str) fails { storage.Error } {
+        let (acts, answers) = alive(death)
+        if acts { storage.Storage.delete_staged(on, key)? }
+        if !answers { fail killed() }
+    }
+    fn delete(on: storage.StoreId, key: str) fails { storage.Error } {
+        let (acts, answers) = alive(death)
+        if acts { storage.Storage.delete(on, key)? }
+        if !answers { fail killed() }
+    }
+    fn remove_dir(on: storage.StoreId, path: str) fails { storage.Error } {
+        let (acts, answers) = alive(death)
+        if acts { storage.Storage.remove_dir(on, path)? }
+        if !answers { fail killed() }
+    }
+    fn read(on: storage.StoreId, key: str) -> Vec<u8> fails { storage.Error } {
+        if !alive(death).1 { fail killed() }
+        storage.Storage.read(on, key)?
+    }
+    fn list_keys(on: storage.StoreId, prefix: str) -> Vec<str> fails { storage.Error } {
+        if !alive(death).1 { fail killed() }
+        storage.Storage.list_keys(on, prefix)?
+    }
+    ..
+}
+
+layer DyingDb(death: std.sync.Shared<std.sync.Mutex<Death>>): sql.Db needs { sql.Db } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let (acts, answers) = alive(death)
+        if !acts { fail sql.Error.Connection }
+        let r = sql.Db.run(tx, kind, s, params, stmt_id)?
+        if !answers { fail sql.Error.Connection }
+        r
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        if !alive(death).1 { fail sql.Error.Connection }
+        sql.Db.begin(mode)?
+    }
+    /// SQLite undoes a transaction whose process is gone, so `rollback` always works.
+    fn commit(tx_id: u64) fails { sql.Error } {
+        let (acts, answers) = alive(death)
+        if acts { sql.Db.commit(tx_id)? }
+        if !answers { fail sql.Error.Connection }
+    }
+    ..
+}
+
+/// How many files of `d.out` a query would read now.
+fn files_shown() -> u64 needs { storage.Storage, compaction.OpenJobs } {
+    let hidden = compaction.OpenJobs.view("d/out/").excluded
+    let keys = storage.Storage.list_keys(.Hot, "d/out/") ?? []
+    keys.filter({ k => !hidden.contains(k) }).len()
+}
+
+/// The watermark, and how many runs are noted as not published.
+fn mark_of() -> str needs { sql.Db } { (sql.scalar<str>("SELECT coalesce(last_processed_time, '') || ' ' || (SELECT count(*) FROM continuous_query_outputs) FROM continuous_queries", [])) ?? "?" }
+
+const WINDOW_START: str = "2026-01-01T00:00:00Z"
+const WINDOW_END: str = "2026-01-01T02:00:00Z"
+
+fn death_at(at: u64, after: bool) -> Death { Death { calls: 0, at, after } }
+
+fn put_death(death: std.sync.Shared<std.sync.Mutex<Death>>, move d: Death) { death.with_mutex { mut x => x = d.clone() } }
+
+fn run_window() -> str needs { sql.Db, lifecycle.Aggregations, lifecycle.RunSlots, lifecycle.RowSink, compaction.FileLocks, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Random } {
+    let cancel = server.Cancel.new()
+    defer cancel.release()
+    match try lifecycle.run_continuous_query(1, lifecycle.RunRequest { start: .None, end: .Some(WINDOW_END) }, "x-", 1000, cancel) { .Ok(r) => "ok ${r.records}", .Err(e) => e.text.clone() }
+}
+
+test "a window is stored exactly once, wherever the server is killed" {
+    provide { std.sys.Host, duckdb.Native, std.tasks.PoolTasks, std.Log.Null, storage.NameTime.Live, ingest.FlushEvents.Ignore, arc_metrics.Metrics.Live } {
+        let tmp = std.test.TempDir.with_prefix("arc-cq-kill-")?
+        defer tmp.close() ?? ()
+        let db = query.open_database(query.Settings { max_connections: 2, memory_limit: "1GB", thread_count: 2, temp_directory: "${tmp.path()}/spill", directories: [tmp.path().clone()] })?
+        defer duckdb.close(db)
+        // Two hours, so that the output is two files.
+        copy_rows(db, "SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00' + INTERVAL (i) MINUTE AS time, i::BIGINT AS v FROM range(120) t(i)", "${tmp.path()}/src.parquet")?
+        let source = std.sys.Fs.read("${tmp.path()}/src.parquet")?
+        let death = std.sync.Shared.new_mutex<Death>(death_at(0, false))
+        defer death.release_mutex()
+        for after in [false, true] {
+            for at in 1u64..500 {
+                let root = "${tmp.path()}/$after$at"
+                let file = "$root.db"
+                std.sys.Fs.make_dir_all("$root/d/src/2026/01/01/00")?
+                std.sys.Fs.write("$root/d/src/2026/01/01/00/a.parquet", source)?
+                let done = false
+                provide { sql.sqlite.Open(file, readers: 1, busy_ms: 1000), storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), compaction.OpenJobs.None, compaction.Readers.None, query.Anchors.Stored(false), lifecycle.Aggregations.DuckDb(db) } {
+                    lifecycle.migrate(lifecycle.Settings { retention: false, continuous_queries: true, max_sql_length: 1000 })?
+                    let _ = sql.exec("INSERT INTO continuous_queries (name, database, source_measurement, destination_measurement, query, interval, is_active, last_processed_time) VALUES ('q', 'd', 'src', 'out', 'SELECT time, v FROM d.src WHERE time >= {start_time} AND time < {end_time}', '1h', 1, ?)", [.Text(WINDOW_START)])?
+                    put_death(death, death_at(at, after))
+                    provide { DyingStorage(death), DyingDb(death), ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}), compaction.OpenJobs.Live, compaction.FileLocks.Live(""), lifecycle.RunSlots.Live, lifecycle.RowSink.InStorage(file) } {
+                        let end = run_window()
+                        done = death.with_mutex { mut d => d.calls < d.at }
+                        put_death(death, death_at(1_000_000, false))
+                        assert !done || end == "ok 120"
+                        // A query that comes now sees all or nothing.
+                        let n = files_shown()
+                        assert n == 0 || n == 2
+                    }
+                    // A server that is killed while it starts, at another place each time.
+                    put_death(death, death_at(at % 11 + 1, after))
+                    provide { DyingStorage(death), ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}), compaction.OpenJobs.Live } {
+                        let _ = lifecycle.finish_left_runs(.Some(file.clone()))
+                        put_death(death, death_at(1_000_000, false))
+                        let n = files_shown()
+                        assert n == 0 || n == 2
+                    }
+                    provide { ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}), compaction.OpenJobs.Live, compaction.FileLocks.Live(""), lifecycle.RunSlots.Live, lifecycle.RowSink.InStorage(file) } {
+                        // Also when continuous queries are turned off meanwhile.
+                        assert lifecycle.finish_left_runs(if at % 2 == 0 { .Some(file.clone()) } else { .None }) == ""
+                        let counts = mark_of() == "$WINDOW_END 0"
+                        assert counts || mark_of() == "$WINDOW_START 0"
+                        assert files_shown() == (if counts { 2 } else { 0 })
+                        assert storage.Storage.list_keys(.Hot, "_continuous_queries/")?.is_empty() && storage.Storage.list_staged(.Hot, "_continuous_queries/")?.is_empty()
+                        let end = run_window()
+                        assert end == (if counts { "start_time must be before end_time" } else { "ok 120" })
+                        assert mark_of() == "$WINDOW_END 0" && files_shown() == 2
+                    }
+                    assert summed(db, "SELECT count(*) || ' ' || count(DISTINCT v) || ' ' || sum(v) FROM read_parquet('$root/d/out/**/*.parquet')") == "120 120 7140"
+                }
+                if done { break }
+                assert at < 499
+            }
+        }
+    }
+}
+
+test "a start keeps and hides a run whose note cannot be read, and removes one that never counted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, storage.NameTime.Live, ingest.FlushEvents.Ignore } {
+        let tmp = std.test.TempDir.with_prefix("arc-cq-start-")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}), compaction.OpenJobs.Live } {
+            for (key, body) in [
+                // Half published by a server that is gone.
+                ("_continuous_queries/d/r1/owner", "$root/gone.db"), ("_continuous_queries/d/r1/out/1/a.parquet", "a"), ("_continuous_queries/d/r1/out/1/b.parquet", "b"), ("d/out/1/a.parquet", "a"),
+                ("_continuous_queries/d/r2/out/1/c.parquet", "c"), ("d/out/1/other.parquet", "o"),
+            ] { storage.Storage.write(.Hot, key, std.bytes.of_str(body))? }
+            for _ in 0..2 {
+                assert lifecycle.finish_left_runs(.None) == ""
+                assert storage.Storage.list_keys(.Hot, "_continuous_queries/")?.len() == 3 && storage.Storage.list_keys(.Hot, "_continuous_queries/d/r2/")?.is_empty()
+                assert files_shown() == 1 && !std.sys.Fs.exists("$root/gone.db")?
+            }
+            std.sys.Fs.write("$root/gone.db", b"this is not a database, but it is long enough to be read as one")?
+            assert lifecycle.finish_left_runs(.None) == "" && files_shown() == 1 && storage.Storage.list_keys(.Hot, "_continuous_queries/")?.len() == 3
+        }
+    }
+}

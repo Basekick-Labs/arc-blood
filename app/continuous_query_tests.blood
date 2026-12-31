@@ -30,7 +30,7 @@ test "computed rows are stored at once, past the log, and never share a file wit
         let cancel = server.Cancel.new()
         defer cancel.release()
         provide {
-            storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off, CountedLog(entries), ingest.Buffer.Live(ingest.BufferOptions { log: true }), lifecycle.RowSink.OfBuffer,
+            storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off, CountedLog(entries), ingest.Buffer.Live(ingest.BufferOptions { log: true }), compaction.OpenJobs.None, lifecycle.RowSink.InStorage(""),
         } {
             scope {
                 let workers = fork { ingest.run_background() }
@@ -38,7 +38,7 @@ test "computed rows are stored at once, past the log, and never share a file wit
                 // The same measurement, columns and hour: one waits in the buffer when the other comes.
                 ingest.Buffer.write("d", "out", one_row(1_700_000_000_000_000, false))?
                 let before = entries.with({ e => e.load(.SeqCst) })
-                lifecycle.RowSink.store("d", "out", one_row(1_700_000_000_000_001, true), cancel)?
+                assert stored(1_700_000_000_000_001, "out", cancel) == "stored"
                 assert entries.with({ e => e.load(.SeqCst) }) == before
                 assert marks(db, root).contains("1 true")
                 ingest.Buffer.flush_all(.All, 10_000_000_000)?
@@ -48,56 +48,59 @@ test "computed rows are stored at once, past the log, and never share a file wit
     }
 }
 
-/// Files with `bad` in their name fail. The others are stored once `open` is not 0.
-layer Gated(open: std.sync.Shared<std.sync.Atomic<u32>>, bad: str): ingest.FlushStore needs { ingest.FlushStore, std.sys.Clock } {
+/// Files with `bad` in their name fail.
+layer Broken(bad: str): ingest.FlushStore needs { ingest.FlushStore } {
     fn put(key: str, body: [u8]) fails { storage.Error } {
-        while open.with({ o => o.load(.SeqCst) }) == 0 { std.sys.Clock.sleep(std.time.millis(2)) }
         if key.contains(bad) { fail storage.Error { kind: .Other, text: "disk on fire" } }
         ingest.FlushStore.put(key, body)?
     }
     ..
 }
 
-fn stored(us: i64, measurement: str, cancel: server.Cancel) -> str needs { lifecycle.RowSink } {
-    match try lifecycle.RowSink.store("d", measurement, one_row(us, true), cancel) {
-        .Ok(_) => "stored",
-        .Err(.Refused { why, retry }) => "refused, ${retry.after}: $why",
-        .Err(.Failed { why }) => "failed: $why",
+fn told(e: lifecycle.SinkError) -> str {
+    match e {
+        .Refused { why, retry } => "refused, ${retry.after}: $why",
+        .Failed { why } => "failed: $why",
     }
 }
 
-test "rows count as stored only when they are in files, and only a stop of the server ends the wait" {
+/// All steps of a run that has rows.
+fn stored(us: i64, measurement: str, cancel: server.Cancel) -> str needs { lifecycle.RowSink } {
+    let o = lifecycle.Output { database: "d", measurement: measurement.clone(), run: "r$us" }
+    let s = lifecycle.RowSink.stage(o, one_row(us, true), cancel) catch { e => return told(e) }
+    lifecycle.RowSink.admit(o, s) catch { e => return told(e) }
+    lifecycle.RowSink.publish(o, s.files, cancel) catch { e => return "late, ${told(e)}" }
+    lifecycle.RowSink.show(o)
+    lifecycle.RowSink.drop(o)
+    "stored"
+}
+
+test "computed rows are refused like others, and leave nothing behind then" {
     provide { std.sys.Host, duckdb.Native, std.tasks.PoolTasks, std.Log.Null, storage.NameTime.Live, ingest.FlushEvents.Ignore } {
         let tmp = std.test.TempDir.with_prefix("arc-cq-")?
         defer tmp.close() ?? ()
-        let open = std.sync.Shared.new_atomic<u32>(1)
-        defer open.release_atomic()
-        let (gone, stop) = (server.Cancel.new(), server.Cancel.new())
-        defer { gone.release(); stop.release() }
+        let (go, gone, stop) = (server.Cancel.new(), server.Cancel.new(), server.Cancel.new())
+        defer { go.release(); gone.release(); stop.release() }
         gone.cancel(.ClientGone)
         stop.cancel(.Stopping)
         provide {
-            storage.Storage.Local([storage.LocalStore { id: .Hot, path: tmp.path().clone() }]), ingest.FlushStore.Hot, Gated(open, "d/broken/"), ingest.Schemas.Live(true), wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}), lifecycle.RowSink.OfBuffer,
+            storage.Storage.Local([storage.LocalStore { id: .Hot, path: tmp.path().clone() }]), ingest.FlushStore.Hot, Broken("d/broken/"), ingest.Schemas.Live(true), wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}), compaction.OpenJobs.None, lifecycle.RowSink.InStorage(""),
         } {
-            scope {
-                let workers = fork { ingest.run_background() }
-                defer workers.cancel()
-                assert stored(1_700_000_000_000_000, "out", gone) == "stored"
-                assert storage.Storage.list_keys(.Hot, "d/out/")?.len() == 1
-                let seal = ingest.Buffer.seal("d", 10_000_000_000)?
-                let closed = stored(1_700_000_000_000_000, "out", gone)
-                let ready = try lifecycle.RowSink.ready("d")
-                ingest.Buffer.unseal(move seal, false)
-                assert closed == "refused, 1: failed to write records: the database is being deleted" && ready.is_err()
-                assert (try lifecycle.RowSink.ready("d")).is_ok()
-                assert stored(1_700_000_000_000_000, "broken", gone).starts_with("failed: failed to write records: ")
-                assert stored(1_700_000_000_000_000, "a/b", gone).starts_with("failed: failed to write records: ")
-                // No file can be written now.
-                open.with({ o => o.store(0, .SeqCst) })
-                let text = stored(1_700_000_000_000_000, "late", stop)
-                open.with({ o => o.store(1, .SeqCst) })
-                assert text == "failed: failed to write records: flushes of 1 rows without a WAL copy are still running, so whether they are stored is not known"
-            }
+            assert stored(1_700_000_000_000_000, "out", go) == "stored"
+            assert storage.Storage.list_keys(.Hot, "d/out/")?.len() == 1
+            let seal = ingest.Buffer.seal("d", 10_000_000_000)?
+            let closed = stored(1_700_000_000_000_000, "out", go)
+            let ready = try lifecycle.RowSink.ready("d")
+            ingest.Buffer.unseal(move seal, false)
+            assert closed == "refused, 1: failed to write records: the database is being deleted" && ready.is_err()
+            assert (try lifecycle.RowSink.ready("d")).is_ok()
+            assert stored(1_700_000_000_000_000, "a/b", go).starts_with("failed: failed to write records: ")
+            assert stored(1_700_000_000_000_000, "out", gone) == "failed: the request was cancelled"
+            assert stored(1_700_000_000_000_000, "out", stop) == "failed: the server is stopping"
+            assert storage.Storage.list_keys(.Hot, "_continuous_queries/")?.is_empty()
+            assert stored(1_700_000_000_000_000, "broken", go).starts_with("late, failed: failed to write records: ")
+            // Those that count stay.
+            assert storage.Storage.list_keys(.Hot, "_continuous_queries/")?.len() == 2
         }
     }
 }
@@ -123,8 +126,8 @@ test "a run stores every row of a large result, and one that is cancelled stores
         defer { go.release(); stop.release() }
         stop.cancel(.ClientGone)
         provide {
-            storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}), lifecycle.RowSink.OfBuffer,
-            compaction.OpenJobs.None, compaction.Readers.None, query.Anchors.Stored(false), lifecycle.Aggregations.DuckDb(db), lifecycle.RunSlots.Live,
+            storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}), compaction.OpenJobs.None, lifecycle.RowSink.InStorage(""), compaction.FileLocks.Live(""),
+            compaction.Readers.None, query.Anchors.Stored(false), lifecycle.Aggregations.DuckDb(db), lifecycle.RunSlots.Live,
         } {
             lifecycle.migrate(lifecycle.Settings { retention: false, continuous_queries: true, max_sql_length: 1000 })?
             let _ = sql.exec("INSERT INTO continuous_queries (name, database, source_measurement, destination_measurement, query, interval, is_active) VALUES ('q', 'd', 'src', 'out', 'SELECT time, v, host FROM d.src WHERE time >= {start_time} AND time < {end_time}', '1h', 1)", [])?

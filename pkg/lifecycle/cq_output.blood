@@ -1,0 +1,220 @@
+/// How the rows of a continuous query get into storage exactly once, also when the server is killed.
+///
+/// A run writes its files under `_continuous_queries/`, where nobody looks for data. One transaction then notes
+/// the run, the start of the next one, and that the files are to be published: from that moment the run
+/// counts. Then the files are copied to where queries find them, and the note is removed. A start of the
+/// server removes the files of runs without a note, and publishes those of the others before a query reads.
+namespace lifecycle
+
+/// The top directory of files that are not published yet.
+pub const OUTPUT_ROOT: str = "_continuous_queries"
+
+/// The output of one run.
+pub struct Output {
+    pub database: str
+    pub measurement: str
+    pub run: str
+}
+
+/// `_continuous_queries/db/run/`.
+fn Output.place(o: Output) -> str { "$OUTPUT_ROOT/${o.database}/${o.run}/" }
+
+/// What a run has written but not published.
+pub struct Staged { pub files: u64, pub columns: Vec<ingest.SchemaColumn> }
+
+/// Why computed rows are not stored, or not for certain.
+pub enum SinkError {
+    /// The server takes no rows now, and none is stored.
+    Refused { why: str, retry: Retry },
+    Failed { why: str },
+}
+
+/// The headers of a refused write.
+pub struct Retry { pub after: u64 = 0, pub reason: str = "" }
+
+/// Stores what continuous queries compute, in the order of these calls. All but the first two need the lock on
+/// the files of the destination.
+pub shareable service RowSink {
+    /// Fails when rows would be refused now. Ask before the work of computing them.
+    fn ready(database: str) fails { SinkError }
+    /// Writes the files where nobody reads them. After an error nothing is left of them.
+    fn stage(o: Output, move batch: ingest.Batch, cancel: server.Cancel) -> Staged fails { SinkError }
+    /// Fails when they are not there any more, because the database was deleted. Otherwise it notes their columns.
+    fn admit(o: Output, s: Staged) fails { SinkError }
+    /// Makes every commit so far in the file of the definitions outlast a power loss.
+    fn keep_commits() fails { SinkError }
+    /// Copies the files to where queries find them, but they do not count yet. It can be repeated.
+    fn publish(o: Output, files: u64, cancel: server.Cancel) fails { SinkError }
+    /// How many files of the run wait to be published.
+    fn left(o: Output) -> u64 fails { SinkError }
+    /// From now on they count.
+    fn show(o: Output)
+    /// Removes what [[RowSink.stage]] wrote.
+    fn drop(o: Output)
+}
+
+/// `file` is the SQLite file of the definitions, or "" for one in memory.
+pub layer RowSink.InStorage(file: str): RowSink
+    needs { ingest.Buffer, ingest.Schemas, ingest.FlushStore, storage.Storage, storage.NameTime, compaction.OpenJobs, std.Log, std.sys.Clock, std.sys.Fs }
+{
+    fn ready(database: str) fails { SinkError } {
+        let import = ingest.Buffer.open_import(database, 0) catch { e => fail sink_error(e) }
+        let _ = try ingest.Buffer.finish_import(move import, 0)
+    }
+
+    fn stage(o: Output, move batch: ingest.Batch, cancel: server.Cancel) -> Staged fails { SinkError } {
+        // As long as it is open, the database is not deleted.
+        let import = ingest.Buffer.open_import(o.database, batch.bytes()) catch { e => fail sink_error(e) }
+        let r = try write_staged(import, o, file, move batch, cancel)
+        let _ = try ingest.Buffer.finish_import(move import, 0)
+        match move r {
+            .Ok(s) => s,
+            .Err(e) => {
+                drop_staged(o)
+                fail e.clone()
+            }
+        }
+    }
+
+    fn admit(o: Output, s: Staged) fails { SinkError } {
+        let keys = staged_files(o)?
+        if keys.len() != s.files { fail SinkError.Failed { why: "the database was deleted during the run" } }
+        // Before the run counts: after a kill nobody would know these columns.
+        let key = final_key(o, keys[0])
+        ingest.Schemas.storing(o.database, o.measurement, key)
+        ingest.Schemas.written(o.database, o.measurement, key, s.columns, true)
+        ingest.Schemas.save(o.database, o.measurement)
+    }
+
+    fn keep_commits() fails { SinkError } { keep_commits_of(file)? }
+
+    fn publish(o: Output, files: u64, cancel: server.Cancel) fails { SinkError } {
+        publish_staged(o, files, || cancel.server_stopping())?
+    }
+
+    fn left(o: Output) -> u64 fails { SinkError } { staged_files(o)?.len() }
+    fn show(o: Output) { show_published(o) }
+    fn drop(o: Output) { drop_staged(o) }
+}
+
+/// For a server without ingest: nothing can be stored.
+pub layer RowSink.None: RowSink {
+    fn ready(_database: str) fails { SinkError } {}
+    fn stage(_o: Output, move _batch: ingest.Batch, _cancel: server.Cancel) -> Staged fails { SinkError } { fail SinkError.Failed { why: "nothing is stored here" } }
+    fn admit(_o: Output, _s: Staged) fails { SinkError } {}
+    fn keep_commits() fails { SinkError } {}
+    fn publish(_o: Output, _files: u64, _cancel: server.Cancel) fails { SinkError } {}
+    fn left(_o: Output) -> u64 fails { SinkError } { 0 }
+    fn show(_o: Output) {}
+    fn drop(_o: Output) {}
+}
+
+fn sink_error(e: ingest.WriteError) -> SinkError {
+    let why = "failed to write records: ${e.text()}"
+    if e is .Content { .. } | .Churn { .Failed { why } } else { .Refused { why, retry: Retry { after: e.retry_after(), reason: e.reason() } } }
+}
+
+fn storage_trouble(what: str, e: storage.Error) -> SinkError {
+    let why = "failed to write records: $what: ${e.text}"
+    if e.kind == .NoSpace { .Refused { why, retry: Retry { after: 5, reason: "storage_disk" } } } else { .Failed { why } }
+}
+
+const STOPS: str = "the server is stopping"
+
+/// The file beside the data files that says which SQLite file has the note.
+const OWNER_FILE: str = "owner"
+
+fn write_staged(import: ingest.Import, o: Output, file: str, move batch: ingest.Batch, cancel: server.Cancel) -> Staged
+    needs { ingest.Buffer, storage.Storage, storage.NameTime, std.sys.Clock } fails { SinkError }
+{
+    let prepared = ingest.Buffer.prepare(import, o.measurement, move batch) catch { e => fail sink_error(e) }
+    let files: u64 = 0
+    let place = o.place()
+    put_staged("$place$OWNER_FILE", std.bytes.of_str(file))?
+    loop {
+        // Nothing counts yet, so that any reason to end is a good one.
+        if is_ending(cancel) { fail SinkError.Failed { why: if cancel.server_stopping() { STOPS } else { "the request was cancelled" } } }
+        let next = ingest.PreparedFiles.next(mut prepared) catch { e => fail SinkError.Failed { why: "failed to write records: ${e.message}" } }
+        let .Some(f) = move next else { break }
+        put_staged("$place${f.key[o.database.len() + 1..f.key.len()]}", f.bytes)?
+        files += 1
+    }
+    Staged { files, columns: prepared.columns.clone() }
+}
+
+/// The data files of a run that are not published, sorted.
+fn staged_files(o: Output) -> Vec<str> needs { storage.Storage } fails { SinkError } {
+    let keys = storage.Storage.list_keys(.Hot, "${o.place()}${o.measurement}/") catch { e => fail storage_trouble("the output of the run", e) }
+    keys.sort()
+    keys
+}
+
+/// Where queries find a file of the run.
+fn final_key(o: Output, staged: str) -> str { "${o.database}/${staged[o.place().len()..staged.len()]}" }
+
+/// The files are hidden from queries before the first of them is there, and stay so.
+fn publish_staged(o: Output, files: u64, stop: || -> bool from {}) needs { storage.Storage, ingest.FlushStore, compaction.OpenJobs } fails { SinkError } {
+    let staged = staged_files(o)?
+    if staged.len() != files { fail SinkError.Failed { why: "${staged.len()} of $files files of the run are there" } }
+    compaction.OpenJobs.hide([final_key(o, key) for key in staged])
+    for key in staged {
+        if stop() { fail SinkError.Failed { why: STOPS } }
+        let bytes = storage.Storage.read(.Hot, key) catch { e => fail storage_trouble(key, e) }
+        // One that is there already is the same, from a try that did not end.
+        ingest.FlushStore.put(final_key(o, key), bytes) catch { e => fail storage_trouble(key, e) }
+    }
+}
+
+fn show_published(o: Output) needs { storage.Storage, compaction.OpenJobs, std.Log } {
+    let staged = staged_files(o) catch { e => {
+        let why = sink_text(e)
+        std.Log.error("Rows of a continuous query are stored, but queries leave them out until a restart", [.Str("execution_id", o.run), .Str("error", why)])
+        return
+    } }
+    compaction.OpenJobs.show([final_key(o, key) for key in staged])
+}
+
+/// What is left after an error is removed at the next start.
+fn drop_staged(o: Output) needs { storage.Storage, std.Log } { drop_under(o.place()) }
+
+/// `place` ends in `/`.
+fn drop_under(place: str) needs { storage.Storage, std.Log } {
+    let why = try {
+        // The end of a killed server leaves half a file.
+        for f in storage.Storage.list_staged(.Hot, place)? { storage.Storage.delete_staged(.Hot, f.path)? }
+        let keys = storage.Storage.list_keys(.Hot, place)?
+        // The owner goes last: with it, what is left still says whose it is.
+        for key in keys { if !key.ends_with("/$OWNER_FILE") { storage.Storage.delete(.Hot, key)? } }
+        for key in keys { if key.ends_with("/$OWNER_FILE") { storage.Storage.delete(.Hot, key)? } }
+        remove_directories_of(place)?
+        return
+    } catch { storage.Error { text, .. } => text.clone() }
+    std.Log.warn("The unpublished output of a continuous query is still there", [.Str("path", place), .Str("error", why)])
+}
+
+fn remove_directories_of(place: str) needs { storage.Storage } fails { storage.Error } {
+    for d in storage.Storage.list_level(.Hot, place)?.dirs { remove_directories_of("$place$d/")? }
+    storage.Storage.remove_dir(.Hot, place[0..place.len() - 1].clone())?
+}
+
+/// Not `Storage.write`: when the server is killed during that, a file is left that no key can name.
+fn put_staged(key: str, bytes: [u8]) needs { storage.Storage } fails { SinkError } {
+    storage.upload(.Hot, key, storage.WriteOpts { size: .Some(bytes.len()), alone: true }) { mut w => try { storage.Storage.push(mut w, bytes)? } } catch { e => fail storage_trouble("the output of the run", e) }
+}
+
+fn sink_text(e: SinkError) -> str { match e { .Refused { why, .. } | .Failed { why } => why.clone() } }
+
+/// A commit of SQLite's log is in the file system then, but not on the disk. Only this file may be opened here:
+/// closing the database file itself would end SQLite's locks on it.
+fn keep_commits_of(file: str) needs { std.sys.Fs } fails { SinkError } {
+    if file.is_empty() { return }
+    let why = try {
+        // Without that log each commit has waited for the disk.
+        if !std.sys.Fs.exists("$file-wal")? { return }
+        let fd = std.sys.Fs.open("$file-wal", .ReadWrite)?
+        defer std.sys.Fs.close(move fd) ?? ()
+        std.sys.Fs.sync(fd, .Stable)?
+        return
+    } catch { std.sys.IoError { kind, .. } => kind.message() }
+    fail SinkError.Failed { why: "cannot make the note of the run durable: $why" }
+}

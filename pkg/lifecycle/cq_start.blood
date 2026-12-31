@@ -1,0 +1,104 @@
+/// What a start of the server does about runs of continuous queries that an earlier server left.
+namespace lifecycle
+
+/// Publishes the runs that are noted, and removes the files of the others. Call it before any query reads and any
+/// compaction runs, with a hold of all files, also when `continuous_query.enabled` is off: a run that counts must
+/// not be missing. `definitions` is the SQLite file of the queries, when they are turned on.
+///
+/// A run whose note cannot be read, or whose files cannot be published now, does not stop the start: its rows do not show,
+/// not even those that an earlier server had published, and the log says so. The next run of the query or the next start
+/// tries again. When nobody can tell which runs are left, it gives the reason, and has to be called again.
+pub fn finish_left_runs(definitions: Option<str>) -> str
+    needs { ingest.Buffer, ingest.Schemas, ingest.FlushStore, storage.Storage, storage.NameTime, compaction.OpenJobs, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
+{
+    let left = left_runs() catch { e => return "cannot look for unpublished output of continuous queries: ${e.text}" }
+    // One that was killed while it published must not show half of its files.
+    for r in left { compaction.OpenJobs.hide(r.published) }
+    let files: Vec<str> = []
+    for r in left { if !r.file.is_empty() && !files.contains(r.file) { files.push(r.file.clone()) } }
+    for r in left { if r.file.is_empty() { drop_under(r.place) } }
+    if definitions is .Some(f) { if !f.is_empty() && !files.contains(f) { files.push(f.clone()) } }
+    for listed in files {
+        let file = listed.clone()
+        let current = definitions == .Some(file.clone())
+        let mine = [r.clone() for r in left if r.file == file]
+        // Opening it would make an empty one, and then every run would seem to have no note.
+        if !(std.sys.Fs.exists(file) ?? false) {
+            if !mine.is_empty() { std.Log.error("Output of continuous queries is not published, because the file that says whether it counts is not there", [.Str("path", file), .Uint("runs", mine.len())]) }
+            continue
+        }
+        try {
+            provide { sql.sqlite.Open(file, readers: 1, busy_ms: BUSY_MS), RowSink.InStorage(file) } { finish_runs_of(mine, current)? }
+        } catch { e => {
+            let why = "$e"
+            std.Log.error("Output of continuous queries is not published", [.Str("path", file), .Str("error", why)])
+        } }
+    }
+    ""
+}
+
+/// Files under `place` that no run of this server wrote. `file` is the SQLite file that knows the run; "" when the run
+/// ended before it could count. `published` are the names that its files get.
+priv struct LeftRun { place: str, run: str, file: str, published: Vec<str> }
+
+priv fn left_runs() -> Vec<LeftRun> needs { storage.Storage } fails { storage.Error } {
+    let out: Vec<LeftRun> = []
+    for database in storage.Storage.list_level(.Hot, "$OUTPUT_ROOT/")?.dirs {
+        for run in storage.Storage.list_level(.Hot, "$OUTPUT_ROOT/$database/")?.dirs {
+            let place = "$OUTPUT_ROOT/$database/$run/"
+            let file = match try storage.Storage.read(.Hot, "$place$OWNER_FILE") {
+                .Ok(b) => std.text.from_utf8_lossy(b.view_of()),
+                .Err(e) => if e.kind == .ObjectNotFound { "" } else { fail e },
+            }
+            let keys = storage.Storage.list_keys(.Hot, place)?
+            let published = ["$database/${k[place.len()..k.len()]}" for k in keys if k != "$place$OWNER_FILE"]
+            out.push(LeftRun { place, run: run.clone(), file, published })
+        }
+    }
+    out
+}
+
+priv fn finish_runs_of(left: Vec<LeftRun>, current: bool) needs { sql.Db, RowSink, storage.Storage, compaction.OpenJobs, std.Log } fails { sql.Error } {
+    sql.exec(OUTPUTS_TABLE, [])?
+    let noted = sql.query_as<Unpublished>("$LEFT_RUNS ORDER BY rowid", [])?
+    // The note of a run may be gone here but not yet on the disk. Without its files, it must not come back.
+    if (try RowSink.keep_commits()) is .Err(e) {
+        std.Log.error("Output of continuous queries is not published", [.Str("error", sink_text(e))])
+        return
+    }
+    for r in left {
+        if noted.any({ u => u.execution_id == r.run }) { continue }
+        // The note goes last but one: then all its files are published.
+        compaction.OpenJobs.show(r.published)
+        drop_under(r.place)
+    }
+    let cancel = server.Cancel.new()
+    defer cancel.release()
+    for u in noted {
+        let here = left.any({ r => r.run == u.execution_id })
+        if !here {
+            // Another file has the current definitions, so nothing is known about its data.
+            if current { compute_again(u)? }
+            continue
+        }
+        match try finish_or_give_up(u, cancel) {
+            .Ok(false) => {}
+            .Ok(true) => std.Log.info("Published the rows of a continuous query that an earlier server had computed", [.Str("execution_id", u.execution_id), .Int("files", u.files)]),
+            .Err(e) => {
+                let why = sink_text(e)
+                std.Log.error("The rows of a continuous query do not show yet; its next run or the next start tries again", [.Str("execution_id", u.execution_id), .Str("error", why)])
+            }
+        }
+    }
+}
+
+/// The files of a noted run are gone, as after a restored backup or a deleted database. The next run begins at
+/// its start again, unless there was a later one.
+fn compute_again(u: Unpublished) needs { sql.Db, std.Log } fails { sql.Error } {
+    sql.tx_write(|mut t: sql.Tx| -> i64 {
+        t.exec(sql.join_queries([sql.frag("UPDATE continuous_queries SET last_processed_time = "), sql.bind(u.start_time), sql.frag(" WHERE id = "), sql.bind(u.query_id), sql.frag(" AND last_processed_time = "), sql.bind(u.end_time)], ""))?
+        t.exec(sql.join_queries([sql.frag("UPDATE continuous_query_executions SET status = 'failed', records_written = 0, error_message = 'the computed rows were lost before they showed' WHERE execution_id = "), sql.bind(u.execution_id)], ""))?
+        t.exec(sql.join_queries([sql.frag("DELETE FROM continuous_query_outputs WHERE execution_id = "), sql.bind(u.execution_id)], ""))?
+    })?
+    std.Log.warn("The rows of a continuous query are gone before they showed; its next run computes them again", [.Str("execution_id", u.execution_id), .Str("start_time", u.start_time), .Str("end_time", u.end_time)])
+}
