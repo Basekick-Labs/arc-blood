@@ -139,11 +139,13 @@ What a client can rely on after the process is killed, when the store and the lo
 | `durable` | each exactly once |
 | `queued` | none twice. Missing can be what still waited in the queue of the log, at most `wal.buffer_size` entries, and entries that a full queue or a failing disk did not take, which are logged |
 
+With `queued`, a request can be there in part after a kill, in whole files: a flush writes one file for each measurement and hour, and it does not wait until the log has written the entry, only for the note of the file, which goes ahead of the queue. So a kill between two files can leave the rows of one hour stored while those of another were only in memory. Nothing in the server's log tells of it. It can only be a request that was answered in the last moments before the kill; `scripts/kill_server.py` refuses one older than 250 ms and prints the age of the oldest. Within a measurement and hour the rows of a request are there together. Flushes run side by side, so in those moments a later request of a connection can also be there while an earlier one is not.
+
 `scripts/kill_server.py` checks this table with line protocol, MessagePack and CSV imports, with kills under load, during the recovery and during an end in order. **[run]**
 
 After a power loss `durable` is meant to hold too, because the answer waits for the disk. **That is not tested.**
 
-While the disk is full, `durable` refuses writes and keeps every acknowledged row; when there is space again it takes writes, and the maintenance or the next start replays what could not be stored. The script checks that as well, with `FULL=1`. **[run]** With the WAL off, writes are accepted while the disk is full, and their rows are lost when the flush fails: an error in the log for each flush, and `arc_buffer_records_dropped_total` and `arc_buffer_flush_failures_total` count them. **[run]** `queued` too still accepts writes while neither the log nor the store has space, and loses them, each with an error in the log. Refusing them is the task of the gate in `wal.md`, section 6, which is not written yet.
+While the disk is full, `durable` refuses writes and keeps every acknowledged row; when there is space again it takes writes, and the maintenance or the next start replays what could not be stored. The script checks that as well, with `FULL=1`. **[run]** With the WAL off, writes are accepted while the disk is full, and their rows are lost when the flush fails: an error in the log for each flush, and `arc_buffer_records_dropped_total` and `arc_buffer_flush_failures_total` count them. **[run]** The gate in `wal.md`, section 6, refuses writes before that point. What it cannot do is written there.
 
 A store call that was given up and still puts its file in place after the replay began can double rows.
 

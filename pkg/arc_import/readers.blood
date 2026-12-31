@@ -1,0 +1,208 @@
+/// DuckDB reads the Parquet files, in an instance of its own: a damaged file can end an instance, and that
+/// must not be the one that answers queries.
+namespace arc_import
+
+/// How many Parquet files are read at once: as many as may write. They share the instance's memory.
+priv fn ImportOptions.readers(o: ImportOptions) -> u32 { std.num.clamp(o.slots, 1, 64).to_u32() }
+
+/// A place at the instance.
+@derive(Copy)
+pub struct Seat { pub db: duckdb.Db, id: u64 }
+
+/// The instance. It is opened for the first Parquet file, and again after one has broken it.
+pub service Readers {
+    /// Waits for a free place. End it with `give`.
+    fn take(req: server.Request) -> Seat fails { Failure };
+    /// Nothing happens when the place was given back before.
+    fn give(seat: Seat);
+    /// The instance can't be used any more. What its other users have started may still end well, and
+    /// their next statement fails.
+    fn broken();
+    /// A new file with `data`, for DuckDB to read. Remove it with `remove`.
+    fn write(data: [u8]) -> str fails { Failure };
+    fn remove(path: str);
+    /// The instance's memory limit, in bytes.
+    fn memory() -> u64;
+    /// Whether another import reads now.
+    fn shared() -> bool;
+}
+
+/// Uploads lie here while they are read.
+priv fn ImportOptions.directory(o: ImportOptions) -> str { "${o.temp_directory}/import" }
+
+priv struct State {
+    db: Option<duckdb.Db> = .None
+    /// The places that are taken.
+    users: Vec<u64> = []
+    next: u64 = 0
+    opening: bool = false
+    broken: bool = false
+}
+
+priv enum Turn { Use(Seat), Open(Option<duckdb.Db>), Wait }
+
+/// Takes a place at `db`.
+priv fn State.seat(mut s: State, db: duckdb.Db) -> Seat {
+    s.next += 1
+    s.users.push(s.next)
+    Seat { db, id: s.next }
+}
+
+priv fn new_state(o: ImportOptions) -> std.sync.Shared<std.sync.Mutex<State>> needs { std.sys.Fs, std.sys.Clock } {
+    remove_old_files(o.directory())
+    std.sync.Shared.new_mutex(State {})
+}
+priv fn end_state(move s: std.sync.Shared<std.sync.Mutex<State>>) needs { duckdb.Native } {
+    let db = s.with_mutex { mut s => s.db }
+    if db is .Some(db) { duckdb.close(db) }
+    std.sync.Shared.release_mutex(move s)
+}
+
+pub layer Readers.DuckDb(o: ImportOptions): Readers needs { duckdb.Native, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = new_state(o)
+    defer end_state(move state)
+
+    fn take(req: server.Request) -> Seat fails { Failure } {
+        let end = if o.queue_timeout_ms == 0 { std.u64.MAX } else { std.sync.wait_clock_ns().saturating_add(o.queue_timeout_ms.saturating_mul(1_000_000)) }
+        loop {
+            let turn = state.with_mutex { mut s =>
+                if s.opening || (s.broken && !s.users.is_empty()) || s.users.len() >= o.readers().to_u64() { Turn.Wait } else if s.broken || s.db is .None {
+                    let old = s.db
+                    s.db = .None
+                    s.opening = true
+                    Turn.Open(old)
+                } else {
+                    match s.db { .Some(db) => Turn.Use(s.seat(db)), .None => Turn.Wait }
+                }
+            }
+            match turn {
+                .Use(seat) => return seat,
+                .Open(old) => {
+                    if (try make_directory(o.directory())) is .Err(e) {
+                        state.with_mutex { mut s =>
+                            s.opening = false
+                            s.db = old
+                        }
+                        fail no_file(e)
+                    }
+                    // The old one first: closing an instance ends the allocator's background cleanup
+                    // for the whole process, and opening one starts it again.
+                    if old is .Some(db) { duckdb.close(db) }
+                    let opened = try open_reader(o)
+                    match move opened {
+                        .Ok(db) => return state.with_mutex { mut s =>
+                            s.opening = false
+                            s.db = .Some(db)
+                            s.broken = false
+                            s.seat(db)
+                        },
+                        .Err(e) => {
+                            state.with_mutex { mut s => s.opening = false }
+                            std.Log.error("Cannot open DuckDB for a Parquet import", [.Str("error", e.message)])
+                            fail failure(503, "import rejected (retry): the reader of Parquet files cannot be started; nothing was written")
+                        },
+                    }
+                },
+                .Wait => {
+                    if req.cancel.server_stopping() { fail stopping() }
+                    if std.sync.wait_clock_ns() >= end || (try std.tasks.sleep(std.time.Duration { ns: 20_000_000 })) is .Err {
+                        let f = failure(503, "import rejected (retry): other Parquet imports kept the reader busy for ingest.import_queue_timeout_ms; nothing was written, retry")
+                        f.reason = "import_queue"
+                        f.retry_after = 5
+                        fail f
+                    }
+                },
+            }
+        }
+    }
+    fn give(seat: Seat) { state.with_mutex { mut s => s.users.retain({ id => id != seat.id }) } }
+    fn broken() { state.with_mutex { mut s => s.broken = true } }
+    fn memory() -> u64 { o.reader_memory }
+    fn shared() -> bool { state.with_mutex { mut s => s.users.len() > 1 } }
+    fn write(data: [u8]) -> str fails { Failure } {
+        write_upload(o.directory(), data) catch { e => fail no_file(e) }
+    }
+    fn remove(path: str) {
+        std.sys.Fs.remove(path) catch { e => std.Log.warn("Cannot remove the temporary file of a Parquet import", [.Str("path", path), .Str("error", e.kind.message())]) }
+    }
+}
+
+priv fn no_file(e: std.sys.IoError) -> Failure needs { std.Log } {
+    std.Log.error("Cannot write the temporary file of a Parquet import", [.Str("path", e.path), .Str("error", e.kind.message())])
+    failure(503, "import rejected (retry): cannot write the temporary file: ${e.kind.message()}; nothing was imported")
+}
+
+priv fn open_reader(o: ImportOptions) -> duckdb.Db needs { duckdb.Native, std.sys.Fs, std.sys.Poll } fails { duckdb.Error } {
+    let settings = [
+        ("memory_limit", "${o.reader_memory}B"),
+        // One thread gives the rows in the order of the file.
+        ("threads", "1"),
+        ("preserve_insertion_order", "true"),
+        ("temp_directory", o.directory().clone()),
+        ("TimeZone", "UTC"),
+        ("enable_geoparquet_conversion", "false"),
+        ("enable_external_file_cache", "false"),
+        ("allocator_background_threads", if o.allocator_background_threads { "true" } else { "false" }),
+    ]
+    let db = duckdb.open_with(duckdb.Options {
+        connections: o.readers(), startup: [("allow_persistent_secrets", "false")], settings: settings.to_vec(),
+        // Without it a file of many tiny row groups fills the buffer with one large chunk for each.
+        session: [("streaming_buffer_size", "1B")],
+    })?
+    errdefer duckdb.close(db)
+    duckdb.lock_down(db, [o.directory().clone()])?
+    let _ = duckdb.scalar_text(db, "SET GLOBAL lock_configuration = true")?
+    if duckdb.scalar_text(db, "SELECT current_setting('lock_configuration')::VARCHAR")? != "true" { fail duckdb.Error.of("Settings Error: the configuration is not locked") }
+    db
+}
+
+priv fn make_directory(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, 0o700)? }
+}
+
+priv const STEP: u64 = 1_048_576
+
+priv fn random_bytes() -> Vec<u8> needs { std.sys.Random } fails { std.sys.IoError } {
+    std.sys.Random.bytes(16) catch { e => fail std.sys.IoError { path: "random numbers", kind: .Other(e.code) } }
+}
+
+/// The name comes from nothing that a client sends, and only this process can read the file.
+priv fn write_upload(directory: str, data: [u8]) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    make_directory(directory)?
+    let name = ""
+    for b in random_bytes()? { name.push("${b.to_u64() + 256}") }
+    let path = "$directory/$name.parquet"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    let written = try {
+        let at: u64 = 0
+        while at < data.len() {
+            let to = std.num.min(at + STEP, data.len())
+            std.sys.Fs.write_all(fd, data[at..to])?
+            at = to
+        }
+    }
+    let closed = try std.sys.Fs.close(move fd)
+    if written is .Err(e) {
+        std.sys.Fs.remove(path) ?? ()
+        fail e
+    }
+    if closed is .Err(e) {
+        std.sys.Fs.remove(path) ?? ()
+        fail e
+    }
+    path
+}
+
+/// What a killed process left behind. Files of the last minute stay, in case another process uses them.
+priv fn remove_old_files(directory: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let entries = std.sys.Fs.list(directory) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        // Uploads, and what DuckDB put on the disk.
+        if e.kind == .Dir || !(e.name.ends_with(".parquet") || e.name.ends_with(".tmp")) { continue }
+        let path = "$directory/${e.name}"
+        let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        if info.modified.ns > now - 60_000_000_000 { continue }
+        std.sys.Fs.remove(path) ?? ()
+    }
+}

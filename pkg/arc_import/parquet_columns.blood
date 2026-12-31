@@ -1,0 +1,346 @@
+/// The columns of a Parquet file: what its footer says they are, and the values that are stored for them.
+namespace arc_import
+
+/// How the values of a column come from DuckDB.
+@derive(Copy, Eq)
+enum Source {
+    Bool
+    /// Integers that an `i64` holds.
+    Ints
+    /// UINT_64. A value above the largest `i64` is refused.
+    BigUnsigned
+    Floats
+    Decimal { scale: i64 }
+    /// `nanos` when DuckDB leaves a TIMESTAMP in nanoseconds, else microseconds.
+    Time { nanos: bool, zone: bool }
+    Day
+    Text
+    /// Text or bytes, see [[Bytes]].
+    Bytes
+    Uuid
+    /// Twelve bytes: months, days and milliseconds.
+    Interval
+    Refused
+}
+
+/// How a column of bytes is stored.
+@derive(Copy, Eq)
+enum Bytes {
+    /// As text if all values of the file are UTF-8, else as bytes.
+    Undecided
+    AsText
+    AsBytes
+}
+
+struct ParquetColumn {
+    name: Vec<u8>
+    /// The type as Go Arc's messages name it.
+    ty: str
+    source: Source
+    bytes: Bytes = .Undecided
+    /// A GEOMETRY or GEOGRAPHY, which DuckDB gives as such.
+    geometry: bool = false
+    /// DuckDB gives it as BLOB, not as VARCHAR.
+    blob: bool = false
+}
+
+/// A row of DuckDB's `parquet_schema`.
+struct SchemaRow {
+    name: Vec<u8>
+    physical: str
+    length: str
+    repeated: bool
+    converted: str
+    logical: str
+    precision: i64
+    scale: i64
+    children: u64
+    duck: str
+}
+
+/// The top-level columns. `rows` has every node of the schema, each before its children, the root first.
+fn columns_of(rows: [SchemaRow]) -> Vec<ParquetColumn> {
+    let out: Vec<ParquetColumn> = []
+    let at: u64 = 1
+    while at < rows.len() {
+        out.push(column_type(rows[at]))
+        // Behind the node and all that belongs to it.
+        let left: u64 = 1
+        while left > 0 && at < rows.len() {
+            left = left - 1 + rows[at].children
+            at += 1
+        }
+    }
+    out
+}
+
+fn column_type(r: SchemaRow) -> ParquetColumn {
+    let (ty, source): (str, Source) = if r.repeated { ("list", .Refused) } else if r.children > 0 {
+        (if r.logical.starts_with("List") || r.converted == "LIST" { "list" } else if r.logical.starts_with("Map") || r.converted.starts_with("MAP") { "map" } else { "struct" }, .Refused)
+    } else { leaf_type(r) }
+    let geometry = r.logical.starts_with("Geometry") || r.logical.starts_with("Geography")
+    ParquetColumn { name: r.name.clone(), ty: ty.clone(), source, geometry, blob: r.duck == "BLOB", bytes: if geometry { .AsBytes } else { .Undecided } }
+}
+
+priv fn leaf_type(r: SchemaRow) -> (str, Source) {
+    let l = r.logical
+    if l.starts_with("Decimal") || r.converted == "DECIMAL" {
+        if r.precision > 38 { return ("decimal256(${r.precision}, ${r.scale})", .Refused) }
+        return ("decimal(${r.precision}, ${r.scale})", .Decimal { scale: r.scale })
+    }
+    if l.starts_with("Timestamp") || r.converted.starts_with("TIMESTAMP") {
+        // Without a logical type the values are UTC, but DuckDB's type for them has no zone.
+        let zone = if l.is_empty() { true } else { l.contains("isAdjustedToUTC=1") }
+        let nanos = l.contains("NANOS=NanoSeconds")
+        let unit = if nanos { "ns" } else if l.contains("MILLIS=MilliSeconds") || r.converted == "TIMESTAMP_MILLIS" { "ms" } else { "us" }
+        return (if zone { "timestamp[$unit, tz=UTC]" } else { "timestamp[$unit]" }, .Time { nanos, zone: r.duck.contains("TIME ZONE") })
+    }
+    // Before the converted types: TIME_MILLIS starts like TIMESTAMP_MILLIS.
+    if l.starts_with("Time") || r.converted.starts_with("TIME_") {
+        let unit = if r.physical == "INT32" { "time32[ms]" } else if l.contains("NANOS=NanoSeconds") { "time64[ns]" } else { "time64[us]" }
+        return (unit, .Refused)
+    }
+    if l.starts_with("Date") || r.converted == "DATE" { return ("date32", .Day) }
+    if l.starts_with("Null") { return ("null", .Refused) }
+    if l.starts_with("Float16") { return ("float16", .Refused) }
+    if l.starts_with("UUID") { return ("extension<arrow.uuid>", .Uuid) }
+    if l.starts_with("Json") || r.converted == "JSON" || l.starts_with("Bson") || r.converted == "BSON" { return ("binary", .Bytes) }
+    if l.starts_with("String") || l.starts_with("Enum") || r.converted == "UTF8" || r.converted == "ENUM" { return ("utf8", .Text) }
+    if r.converted == "INTERVAL" { return ("fixed_size_binary[12]", .Interval) }
+    match r.physical {
+        "BOOLEAN" => ("bool", .Bool),
+        // The width of an integer is only in DuckDB's type for it.
+        "INT32" | "INT64" => match r.duck {
+            "TINYINT" => ("int8", .Ints),
+            "SMALLINT" => ("int16", .Ints),
+            "INTEGER" => ("int32", .Ints),
+            "BIGINT" => ("int64", .Ints),
+            "UTINYINT" => ("uint8", .Ints),
+            "USMALLINT" => ("uint16", .Ints),
+            "UINTEGER" => ("uint32", .Ints),
+            "UBIGINT" => ("uint64", .BigUnsigned),
+            other => (other.lower(), .Refused),
+        },
+        "INT96" => ("timestamp[ns]", .Time { nanos: false, zone: false }),
+        "FLOAT" => ("float32", .Floats),
+        "DOUBLE" => ("float64", .Floats),
+        "BYTE_ARRAY" => ("binary", .Bytes),
+        "FIXED_LEN_BYTE_ARRAY" => ("fixed_size_binary[${r.length}]", .Bytes),
+        other => (other.lower(), .Refused),
+    }
+}
+
+/// Whether the values in `v` have the form that the footer promised, so that nothing is read as another type.
+fn Source.fits(s: Source, ty: duckdb.Type, geometry: bool) -> bool {
+    match s {
+        .Bool => ty is .Boolean,
+        .Ints => ty is .TinyInt | .SmallInt | .Integer | .BigInt | .UTinyInt | .USmallInt | .UInteger,
+        .BigUnsigned => ty is .UBigInt,
+        .Floats => ty is .Float | .Double,
+        .Decimal { scale } => if ty is .Decimal { width: _, scale: other } { other.to_i64() == scale } else { false },
+        .Time { nanos, zone } => if nanos && !zone { ty is .TimestampNs } else if zone { ty is .TimestampTz } else { ty is .Timestamp },
+        .Day => ty is .Date,
+        .Text => ty is .Varchar,
+        .Bytes => ty is .Varchar | .Blob && (!geometry || ty is .Blob),
+        .Uuid => ty is .Uuid,
+        .Interval => ty is .Interval,
+        .Refused => false,
+    }
+}
+
+/// Days whose microseconds an `i64` holds, on both sides of 1970.
+priv const MOST_DAYS: i64 = 106_751_991
+const DAY_US: i64 = 86_400_000_000
+
+/// DuckDB's infinite dates and timestamps.
+priv const INFINITE: i64 = std.i64.MAX
+
+/// Why a value of the column can't be stored, or "". `x` is what DuckDB gave.
+fn Source.fault(s: Source, x: i64) -> str {
+    match s {
+        .Day => if x > MOST_DAYS || x < -MOST_DAYS { "date value out of range" } else { "" },
+        // Bits above the sign: DuckDB's UBIGINT keeps them.
+        .BigUnsigned => if x < 0 { "the unsigned value ${x.cast_unsigned()} is larger than the largest stored integer, 9223372036854775807" } else { "" },
+        // DuckDB counts it in microseconds, and then has no value for the ends of the range.
+        .Time { nanos: true, zone: true } => if x == INFINITE || x == -INFINITE { "a timestamp in nanoseconds at the end of its range" } else { "" },
+        _ => "",
+    }
+}
+
+/// Microseconds since the epoch.
+priv fn micros(s: Source, x: i64) -> i64 {
+    match s {
+        .Time { nanos: true, zone: false } => x / 1_000,
+        .Day => x * DAY_US,
+        _ => x,
+    }
+}
+
+/// Why a time column is refused. `Type`: no value of it can be a time.
+enum NoTime { Type, Null, Range, NotFinite, Text(str) }
+
+/// `row` counts from the start of the chunk, from 0.
+struct TimeFault { row: u64, what: NoTime }
+
+/// The time column of a chunk.
+fn chunk_times(c: ParquetColumn, v: duckdb.Vector, unit: Option<TimeUnit>, format: [u8]) -> Result<Vec<i64>, TimeFault> {
+    let out: Vec<i64> = Vec.with_capacity(v.rows)
+    if !(c.ty is "int8" | "uint8" | "uint16") {
+        match (c.source, v.data) {
+            (.Ints | .BigUnsigned | .Time { .. } | .Day, .Ints(xs)) => {
+                for i in 0..v.rows {
+                    if v.is_null(i) { return .Err(TimeFault { row: i, what: .Null }) }
+                    let x = xs[i]
+                    let why = c.source.fault(x)
+                    if c.source is .Day && !why.is_empty() { return .Err(TimeFault { row: i, what: .Range }) }
+                    if !why.is_empty() { return .Err(TimeFault { row: i, what: .Text(why) }) }
+                    // An unknown `time_format` counts as none for a number.
+                    out.push(if c.source is .Ints | .BigUnsigned { int_time(x, unit ?? .Auto) } else { micros(c.source, x) })
+                }
+                return .Ok(out)
+            },
+            (.Floats, .Floats(xs)) => {
+                for i in 0..v.rows {
+                    if v.is_null(i) { return .Err(TimeFault { row: i, what: .Null }) }
+                    if !xs[i].is_finite() { return .Err(TimeFault { row: i, what: .NotFinite }) }
+                    // Other than for integers, an unknown `time_format` means microseconds.
+                    out.push(float_time(xs[i], unit ?? .Micros))
+                }
+                return .Ok(out)
+            },
+            (.Text | .Bytes, .Text { offsets, bytes }) => {
+                if c.geometry { return .Err(TimeFault { row: 0, what: .Type }) }
+                for i in 0..v.rows {
+                    if v.is_null(i) { return .Err(TimeFault { row: i, what: .Null }) }
+                    match text_time(bytes.view_of()[offsets[i]..offsets[i + 1]], unit, format) {
+                        .Ok(us) => out.push(us),
+                        .Err(why) => return .Err(TimeFault { row: i, what: .Text(why) }),
+                    }
+                }
+                return .Ok(out)
+            },
+            _ => {},
+        }
+    }
+    .Err(TimeFault { row: 0, what: .Type })
+}
+
+/// The values that are stored for a chunk of the column. The first pass has checked them.
+fn chunk_values(c: ParquetColumn, v: duckdb.Vector) -> Option<ingest.Column> {
+    let values: parquet.Column.Values = match (c.source, v.data) {
+        (.Bool, .Ints(xs)) => .Boolean(xs.map(|x| x != 0)),
+        (.Ints | .BigUnsigned, .Ints(xs)) => .Int64(xs.clone()),
+        (.Time { .. } | .Day, .Ints(xs)) => .Int64(xs.map(|x| micros(c.source, x))),
+        (.Floats, .Floats(xs)) => .Double(xs.clone()),
+        (.Decimal { scale }, .Ints(xs)) => .Double(xs.map(|x| decimal_double(x.cast_unsigned(), (x >> 63).cast_unsigned(), scale))),
+        (.Decimal { scale }, .Wide(xs)) => {
+            let out: Vec<f64> = Vec.with_capacity(v.rows)
+            for i in 0..v.rows { out.push(decimal_double(xs[2 * i], xs[2 * i + 1], scale)) }
+            .Double(move out)
+        },
+        (.Uuid, .Wide(xs)) => {
+            let out: Vec<str> = Vec.with_capacity(v.rows)
+            for i in 0..v.rows { out.push(if v.is_null(i) { "" } else { uuid_text(xs[2 * i + 1] ^ 0x8000_0000_0000_0000, xs[2 * i]) }) }
+            .String(move out)
+        },
+        (.Text | .Bytes, .Text { offsets, bytes }) => cells(c, offsets, bytes),
+        (.Interval, .Intervals(xs)) => {
+            let (offsets, bytes) = interval_bytes(xs, v.rows)
+            cells(c, offsets, bytes)
+        },
+        _ => return .None,
+    }
+    let valid: Option<Vec<bool>> = if v.valid.is_empty() { .None } else { .Some(v.valid.map(|b| b != 0)) }
+    .Some(ingest.Column { name: std.text.from_utf8_lossy(c.name), values: move values, valid: move valid })
+}
+
+/// Months, days and milliseconds, as the file has them: DuckDB gives the last in microseconds.
+priv fn interval_bytes(xs: [i64], rows: u64) -> (Vec<u64>, Vec<u8>) {
+    let bytes: Vec<u8> = Vec.with_capacity(rows * 12)
+    let offsets: Vec<u64> = [0]
+    for i in 0..rows {
+        push_u32(mut bytes, xs[3 * i])
+        push_u32(mut bytes, xs[3 * i + 1])
+        push_u32(mut bytes, xs[3 * i + 2] / 1_000)
+        offsets.push(bytes.len())
+    }
+    (move offsets, move bytes)
+}
+
+/// Whether a chunk has a value that is no text.
+fn has_bytes(v: duckdb.Vector) -> bool {
+    if v.data is .Intervals(xs) {
+        let (offsets, bytes) = interval_bytes(xs, v.rows)
+        for i in 0..v.rows { if !v.is_null(i) && (try std.text.from_utf8_slice(bytes.view_of()[offsets[i]..offsets[i + 1]])) is .Err { return true } }
+        return false
+    }
+    let .Text { offsets: _, bytes } = v.data else { return false }
+    let high = false
+    for b in bytes { if b >= 0x80 { high = true } }
+    if !high { return false }
+    let .Text { offsets, bytes: all } = v.data else { return false }
+    for i in 0..v.rows { if (try std.text.from_utf8_slice(all.view_of()[offsets[i]..offsets[i + 1]])) is .Err { return true } }
+    false
+}
+
+priv fn cells(c: ParquetColumn, offsets: Vec<u64>, bytes: Vec<u8>) -> parquet.Column.Values {
+    let rows = offsets.len() - 1
+    if c.source is .Text || c.bytes == .AsText {
+        let out: Vec<str> = Vec.with_capacity(rows)
+        for i in 0..rows { out.push(std.text.from_utf8_lossy(bytes.view_of()[offsets[i]..offsets[i + 1]])) }
+        return .String(move out)
+    }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(rows)
+    for i in 0..rows { out.push(bytes.view_of()[offsets[i]..offsets[i + 1]].to_vec()) }
+    .Binary(move out)
+}
+
+priv fn push_u32(mut out: Vec<u8>, x: i64) {
+    let n = x.cast_unsigned()
+    for shift in [0u64, 8, 16, 24] { out.push((n >> shift & 0xff).to_u8()) }
+}
+
+priv const POWERS: [f64; 23] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+
+/// The double nearest to `n / 10^scale`, for the signed 128-bit integer `n` in two halves.
+fn decimal_double(low: u64, high: u64, scale: i64) -> f64 {
+    let negative = high >> 63 == 1
+    let lo = if negative { (~low).wrapping_add(1) } else { low }
+    let hi = if negative { (~high).wrapping_add(if lo == 0 { 1 } else { 0 }) } else { high }
+    let size = if hi == 0 && lo <= 9_007_199_254_740_992 && scale >= 0 && scale <= 22 {
+        // Both numbers are exact doubles, so the division rounds once.
+        lo.to_f64() / POWERS[scale.to_u64()]
+    } else {
+        ingest.parse_float(std.bytes.of_str("${wide_text(lo, hi)}e${0 - scale}")) ?? 0.0
+    }
+    if negative { -size } else { size }
+}
+
+/// The decimal digits of an unsigned 128-bit integer.
+priv fn wide_text(low: u64, high: u64) -> str {
+    let limbs: [u64; 4] = [high >> 32, high & 0xffff_ffff, low >> 32, low & 0xffff_ffff]
+    let digits: Vec<u8> = []
+    while digits.is_empty() || limbs[0] | limbs[1] | limbs[2] | limbs[3] != 0 {
+        let rest: u64 = 0
+        for k: u64 in 0..4 {
+            let n = rest << 32 | limbs[k]
+            limbs[k] = n / 10
+            rest = n % 10
+        }
+        digits.push('0' + rest.to_u8())
+    }
+    digits.reverse()
+    std.text.from_utf8_lossy(digits)
+}
+
+fn uuid_text(high: u64, low: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for i: u64 in 0..32 {
+        if i is 8 | 12 | 16 | 20 { out.push("-") }
+        let x = if i < 16 { high } else { low }
+        let at = x >> ((15 - i % 16) * 4) & 0xf
+        out.push(digits[at..at + 1])
+    }
+    out
+}

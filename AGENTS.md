@@ -53,7 +53,9 @@ The server stops in this order: requests, `finish_units`, background tasks, the 
 | tiering | Cold storage | 1200-1299 |
 | conformance | Comparison with Go Arc | none |
 
-Not assigned yet: Iceberg, Flight SQL, clustering.
+Assigned, without a row above yet: Iceberg (ssw5).
+
+**Clustering, Flight SQL and edge sync are not part of this port.** It is a single server with the HTTP API: switching one of them on stops the start, and no unit prepares for them. Values and fields about the cluster keep what Go Arc answers without one.
 
 ## Shared conventions
 

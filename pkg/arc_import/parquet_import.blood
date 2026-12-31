@@ -1,0 +1,427 @@
+/// A Parquet file is read twice, like a CSV file: first every value that will be stored, then again to write.
+/// DuckDB decodes it, from a temporary file; docs/spec/arc_import.md, section 2c.
+namespace arc_import
+
+/// The batches in which Go Arc reads: its messages name them.
+priv const BATCH_ROWS: u64 = 100_000
+priv const BATCH_CELLS: u64 = 2_000_000
+/// The most that the footer of a file may have, in bytes.
+priv const MAX_FOOTER: u64 = 33_554_432
+/// The most column chunks: columns times row groups. DuckDB holds up to 6 KB for each, so its memory limit can refuse fewer.
+priv const MAX_CHUNKS: u64 = 200_000
+/// The most bytes of text in a block of rows, however small the file is.
+priv const MAX_BLOCK: u64 = 134_217_728
+/// What a value of a type with a fixed size counts there.
+priv fn Source.width(s: Source) -> u64 { match s { .Text | .Bytes | .Refused => 0, .Uuid => 36, .Decimal { .. } | .Interval => 16, _ => 8 } }
+/// The rows of a block: no fewer than DuckDB gives at once.
+priv const BLOCK_ROWS: u64 = 2_048
+/// How long one reading of a file may take.
+priv const READ_SECONDS: i64 = 3_600
+
+priv const CANNOT_OPEN: str = "failed to read parquet file"
+priv const CANNOT_READ: str = "failed to read parquet table"
+
+/// What the second pass needs.
+struct ParquetJob {
+    target: Target
+    window: u64
+    seat: Seat
+    db: duckdb.Db
+    path: str
+    columns: Vec<ParquetColumn>
+    time_at: u64
+    /// What the footer says, and what the first pass has found.
+    rows: u64
+    unit: Option<TimeUnit>
+    format: Vec<u8>
+}
+
+/// The answer to a value of `types`, before anything else is looked at.
+fn check_types(req: server.Request) fails { Failure } {
+    let types = query_or(req, "types", "legacy")
+    if types == b"native".to_vec() { fail failure(400, "types=native is not supported yet; without it, DATE and TIMESTAMP columns are stored as whole microseconds since 1970") }
+    if types != b"legacy".to_vec() { fail failure(400, "invalid types ${gocompat.quote(types)} (want native or legacy)") }
+}
+
+/// The checks are in Go Arc's order.
+fn import_parquet(req: server.Request, t: Target, data: [u8], options: ImportOptions, key: std.crypto.SipKey, stop: || -> bool) -> Summary
+    needs { Readers, Turns, ingest.Buffer, ingest.WriteStop, ingest.Schemas, std.sys.Clock, std.tasks.Tasks, duckdb.Native, std.sys.Poll } fails { Failure } {
+    // Whether the buffer takes imports now: before the work of reading, and without a claim on it.
+    give_up(move open_writes(t.database)?)
+    check_footer(data)?
+    let seat = Readers.take(req)?
+    defer Readers.give(seat)
+    let db = seat.db
+    let path = Readers.write(data)?
+    defer Readers.remove(path)
+
+    let file = describe(db, path, stop)?
+    let header: Vec<Vec<u8>> = file.columns.map(|c| c.name.clone())
+    let time_column = query_or(req, "time_column", "time")
+    let time_at = match check_header(header, time_column, key, { fold => ingest.Schemas.spelling(t.database, t.measurement, fold) }) {
+        .Ok(i) => i,
+        .Err(why) => fail failure(400, why),
+    }
+    if header.len() > ingest.MAX_COLUMNS + 1 { fail failure(400, "${Format.Parquet.what("")}: ${ingest.Reason.Wide.text()}") }
+    check_stored(t, file.columns, time_at)?
+    for c in file.columns { if c.scale() is .Some(s) && (s > 38 || s < -38) { fail failure(422, "unsupported parquet column ${gocompat.quote(c.name)}: decimal scale $s is outside the supported range -38..38") } }
+    let columns = decide_bytes(db, path, t, file, key, stop)?
+    let format = query_or(req, "time_format", "")
+    let job = ParquetJob {
+        target: t.clone(), window: options.window_bytes, seat, db, path: path.clone(), columns: move columns, time_at, rows: file.rows,
+        unit: TimeUnit.parse(std.text.from_utf8_lossy(format)), format: move format,
+    }
+    let s = check_values(mut job, stop)?
+    for c in job.columns { if c.source is .Refused { fail failure(422, "unsupported parquet column ${gocompat.quote(c.name)}: unsupported arrow type ${c.ty}") } }
+    write_file(req, .Parquet(move job), b"", .None, key, stop)?
+    s
+}
+
+priv fn check_footer(data: [u8]) fails { Failure } {
+    let n = data.len()
+    // The first two texts, and their order, are those of the reader that Go Arc uses.
+    if n <= 8 { fail failure(422, "$CANNOT_OPEN: parquet: file too small (size=$n)") }
+    let size: u64 = 0
+    for i: u64 in 0..4 { size = size << 8 | data[n - 5 - i].to_u64() }
+    if size > n - 8 { fail failure(422, "$CANNOT_OPEN: parquet: file is smaller than indicated metadata size") }
+    if n < 12 || size > n - 12 || data[n - 4..] != b"PAR1" { fail failure(422, "$CANNOT_OPEN: the file does not end like a Parquet file") }
+    if size > MAX_FOOTER { fail failure(413, "$CANNOT_OPEN: the footer has $size bytes, more than the $MAX_FOOTER that an import reads; write the file with larger row groups") }
+}
+
+priv fn time_limit() -> duckdb.Limit { .For(std.time.seconds(READ_SECONDS)) }
+
+/// The answer to a file that DuckDB can't read. Its text without the path, and without what only a developer needs.
+fn read_fault(what: str, path: str, e: duckdb.Error) -> Failure needs { Readers } {
+    if e.kind == .Internal || e.kind == .Fatal {
+        Readers.broken()
+        // What every other statement gets after the one that broke the instance.
+        if e.message.contains("has been invalidated") {
+            let f = failure(503, "import rejected (retry): $what: another file made the reader of Parquet files start again")
+            f.retry_after = 1
+            return f
+        }
+        return failure(422, "$what: the file is damaged")
+    }
+    if e.kind == .Cancelled || e.kind == .Interrupt { return stopping() }
+    if e.kind == .Timeout { return failure(413, "$what: reading it takes more than $READ_SECONDS seconds") }
+    if e.kind == .OutOfMemory {
+        if Readers.shared() {
+            let f = failure(503, "import rejected (retry): $what: the Parquet imports that run now need more than ${gocompat.format_bytes(Readers.memory().to_i64())} together")
+            f.retry_after = 5
+            return f
+        }
+        return failure(413, "$what: it needs more than the ${gocompat.format_bytes(Readers.memory().to_i64())} that a Parquet import may use; write the file with smaller pages, or import fewer columns at once")
+    }
+    let text = e.message.replace(path, "file")
+    let end: u64 = 0
+    while end < text.len() && text.byte(end) != '\n' { end += 1 }
+    failure(422, "$what: ${std.text.from_utf8_lossy(gocompat.truncate_name(std.bytes.of_str(text[..end])))}")
+}
+
+/// All rows of a short answer.
+priv fn ask(db: duckdb.Db, sql: str, stop: || -> bool) -> Vec<duckdb.Chunk> needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let conn = duckdb.acquire_until(db, time_limit(), || stop())?
+    defer duckdb.release(move conn)
+    let rows = duckdb.query_until(conn, sql, time_limit(), || stop())?
+    defer duckdb.free(move rows)
+    let out: Vec<duckdb.Chunk> = []
+    while duckdb.next(rows)? is .Some(chunk) { out.push(move chunk) }
+    out
+}
+
+/// NULL is 0.
+priv fn int_at(c: duckdb.Chunk, column: u64, row: u64) -> i64 { if c.columns[column].data is .Ints(x) { x[row] } else { 0 } }
+/// NULL is empty.
+priv fn bytes_at(c: duckdb.Chunk, column: u64, row: u64) -> Vec<u8> {
+    let .Text { offsets, bytes } = c.columns[column].data else { return [] }
+    bytes.view_of()[offsets[row]..offsets[row + 1]].to_vec()
+}
+priv fn text_at(c: duckdb.Chunk, column: u64, row: u64) -> str { std.text.from_utf8_lossy(bytes_at(c, column, row)) }
+
+priv struct Described {
+    columns: Vec<ParquetColumn>
+    rows: u64
+    /// The writer says of every text that it is one, so other bytes are bytes.
+    marks_text: bool
+    geo: bool
+}
+
+/// Writers that mark every text column, by the start of `created_by`.
+priv const MARKING_WRITERS: [str; 3] = ["parquet-go ", "parquet-cpp-arrow ", "duckdb "]
+
+priv fn describe(db: duckdb.Db, path: str, stop: || -> bool) -> Described needs { Readers, duckdb.Native, std.sys.Poll } fails { Failure } {
+    let file = duckdb.literal(path)
+    let parts = try {
+        let about = ask(db, "SELECT num_rows, num_row_groups, lower(created_by), encryption_algorithm IS NOT NULL FROM parquet_file_metadata($file)", stop)?
+        let nodes = ask(db, "SELECT name, type, type_length, repetition_type, converted_type, logical_type, precision, scale, num_children, duckdb_type FROM parquet_schema($file) LIMIT ${MAX_CHUNKS + 1}", stop)?
+        let keys = ask(db, "SELECT count(*) FILTER (key = 'ARROW:schema'::BLOB), count(*) FILTER (key = 'geo'::BLOB) FROM parquet_kv_metadata($file)", stop)?
+        (move about, move nodes, move keys)
+    }
+    let (about, nodes, keys) = match move parts { .Ok(p) => move p, .Err(e) => fail read_fault(CANNOT_OPEN, path, e) }
+    if about.is_empty() || keys.is_empty() { fail failure(422, "$CANNOT_OPEN: it has no metadata") }
+    if int_at(about[0], 3, 0) != 0 { fail failure(422, "$CANNOT_OPEN: the file is encrypted") }
+    let (rows, groups) = (int_at(about[0], 0, 0), int_at(about[0], 1, 0))
+    if rows < 0 || groups < 0 { fail failure(422, "$CANNOT_OPEN: the footer has negative counts") }
+    let list: Vec<SchemaRow> = []
+    for c in nodes {
+        for i in 0..c.rows {
+            list.push(SchemaRow {
+                name: bytes_at(c, 0, i), physical: text_at(c, 1, i), length: text_at(c, 2, i), repeated: text_at(c, 3, i) == "REPEATED", converted: text_at(c, 4, i),
+                logical: text_at(c, 5, i), precision: int_at(c, 6, i), scale: int_at(c, 7, i), children: std.num.max(0, int_at(c, 8, i)).to_u64(), duck: text_at(c, 9, i),
+            })
+        }
+    }
+    let chunks = list.len().saturating_mul(std.num.max(1, groups.to_u64()))
+    if chunks > MAX_CHUNKS { fail failure(413, "$CANNOT_OPEN: its columns times its row groups are more than the $MAX_CHUNKS that an import reads; write the file with larger row groups") }
+    let writer = text_at(about[0], 2, 0)
+    let marks = int_at(keys[0], 0, 0) > 0
+    for w in MARKING_WRITERS { if writer.starts_with(w) { marks = true } }
+    Described { columns: columns_of(list), rows: rows.to_u64(), marks_text: marks, geo: int_at(keys[0], 1, 0) > 0 }
+}
+
+priv fn ParquetColumn.scale(c: ParquetColumn) -> Option<i64> { if c.source is .Decimal { scale } { .Some(scale) } else { .None } }
+
+/// A column that is stored as DATE or TIMESTAMP takes no other type.
+priv fn check_stored(t: Target, columns: [ParquetColumn], time_at: u64) needs { ingest.Schemas } fails { Failure } {
+    for i in 0..columns.len() {
+        if i == time_at { continue }
+        let c = columns[i]
+        let stored = match ingest.Schemas.column_type(t.database, t.measurement, std.text.from_utf8_lossy(c.name)) {
+            .Some(.Date32) | .Some(.Date64) => "DATE",
+            .Some(.Timestamp { unit: _, timezone }) => if timezone is .Some(_) { "TIMESTAMP WITH TIME ZONE" } else { "TIMESTAMP" },
+            _ => continue,
+        }
+        let q = gocompat.quote(c.name)
+        if c.source is .Day | .Time { .. } { fail failure(400, "column $q is stored as $stored in measurement ${gocompat.quote(std.bytes.of_str(t.measurement))}; an import cannot add to such a column yet") }
+        fail failure(400, "column $q is stored as $stored in measurement ${gocompat.quote(std.bytes.of_str(t.measurement))}; the file holds it as ${c.ty}, which the column cannot take")
+    }
+}
+
+/// Which columns of bytes are stored as bytes whatever they hold.
+priv fn decide_bytes(db: duckdb.Db, path: str, t: Target, file: Described, key: std.crypto.SipKey, stop: || -> bool) -> Vec<ParquetColumn>
+    needs { Readers, ingest.Schemas, duckdb.Native, std.sys.Poll } fails { Failure } {
+    let columns = file.columns.clone()
+    let any = false
+    for i in 0..columns.len() {
+        if !(columns[i].source is .Bytes | .Interval) { continue }
+        any = true
+        let stored = ingest.Schemas.column_type(t.database, t.measurement, std.text.from_utf8_lossy(columns[i].name))
+        if file.marks_text || stored is .Some(.Binary) || stored is .Some(.LargeBinary) { columns[i].bytes = .AsBytes }
+    }
+    if !file.geo || !any { return columns }
+    // Metadata that is no such JSON says nothing.
+    let found = match move (try ask(db, "SELECT value FROM parquet_kv_metadata(${duckdb.literal(path)}) WHERE key = 'geo'::BLOB LIMIT 1", stop)) { .Ok(c) => move c, .Err(e) => fail read_fault(CANNOT_OPEN, path, e) }
+    if found.is_empty() { return columns }
+    let .Some(encodings) = geo_encodings(bytes_at(found[0], 0, 0), key) else { return columns }
+    for i in 0..columns.len() {
+        if !(columns[i].source is .Bytes | .Interval) { continue }
+        let .Some(encoding) = encodings.get_cloned(columns[i].name) else { continue }
+        if !ingest.equal_fold(std.bytes.of_str(encoding), "wkb") {
+            fail failure(422, "parquet column ${gocompat.quote(columns[i].name)} is a GeoParquet geometry with encoding ${gocompat.quote(std.bytes.of_str(encoding))}; only WKB is supported")
+        }
+        columns[i].bytes = .AsBytes
+    }
+    columns
+}
+
+/// The encoding of each column that GeoParquet metadata names, "" when it has none. Read as Go reads it:
+/// one value of the wrong type, and it says nothing about any column.
+fn geo_encodings(text: [u8], key: std.crypto.SipKey) -> Option<std.SecureMap<Vec<u8>, str>> {
+    let doc = try { std.json.Doc.parse(std.text.from_utf8_lossy(text))? } catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let out: std.SecureMap<Vec<u8>, str> = std.SecureMap.with_key(key)
+    let members = root.fields()
+    while members.next(root) is .Some(m) {
+        if !gocompat.json_key_matches(m.key_str(), "columns") || m.value.is_null() { continue }
+        if !m.value.is_object() { return .None }
+        let columns = m.value.fields()
+        while columns.next(m.value) is .Some(c) {
+            let encoding = ""
+            if !c.value.is_null() {
+                if !c.value.is_object() { return .None }
+                let about = c.value.fields()
+                while about.next(c.value) is .Some(f) {
+                    if !gocompat.json_key_matches(f.key_str(), "encoding") || f.value.is_null() { continue }
+                    let .Some(text) = f.value.as_str() else { return .None }
+                    encoding = text
+                }
+            }
+            out.insert(std.bytes.of_str(c.key_str()), encoding)
+        }
+    }
+    .Some(out)
+}
+
+/// `FROM` the file, with its columns named `c0`, `c1` and so on: DuckDB renames those that differ only in
+/// letter case, and no name of the file gets into a statement.
+priv fn from_file(job: ParquetJob) -> str {
+    let names: Vec<str> = []
+    for i in 0..job.columns.len() { names.push("c$i") }
+    "read_parquet(${duckdb.literal(job.path)}, hive_partitioning=false, union_by_name=false) AS x(${std.text.join(names, ", ")})"
+}
+
+priv fn expression(c: ParquetColumn, at: u64) -> str { if c.geometry { "ST_AsWKB(c$at)" } else { "c$at" } }
+
+/// A stream of the columns in `which`.
+priv fn open_stream(job: ParquetJob, which: [u64], limit: duckdb.Limit, stop: || -> bool) -> duckdb.Stream needs { Readers, duckdb.Native, std.sys.Poll } fails { Failure } {
+    let items: Vec<str> = []
+    for i in which { items.push(expression(job.columns[i], i)) }
+    let made = try {
+        let conn = duckdb.acquire_until(job.db, limit, || stop())?
+        duckdb.stream(move conn, "SELECT ${std.text.join(items, ", ")} FROM ${from_file(job)}", limit, || stop())?
+    }
+    let s = match move made { .Ok(s) => move s, .Err(e) => fail read_fault(CANNOT_READ, job.path, e) }
+    for k in 0..which.len() {
+        let c = job.columns[which[k]]
+        if c.source.fits(s.columns[k].ty, c.geometry) { continue }
+        s.free()
+        fail failure(422, "unsupported parquet column ${gocompat.quote(c.name)}: its type ${c.ty} cannot be read")
+    }
+    s
+}
+
+/// Stops a file that would unpack to far more than a server can hold, before its values are taken.
+priv fn check_sizes(job: ParquetJob, which: [u64], stop: || -> bool) needs { Readers, duckdb.Native, std.sys.Poll } fails { Failure } {
+    let limit = std.num.min(MAX_BLOCK, std.num.max(Readers.memory(), ingest.MAX_VALUE_BYTES))
+    let too_much = "$CANNOT_READ: $BLOCK_ROWS rows of it hold more than ${gocompat.format_bytes(limit.to_i64())}; import it in parts with shorter values or fewer columns"
+    let fixed: u64 = 0
+    for i in which { fixed += job.columns[i].source.width() * std.num.min(job.rows, BLOCK_ROWS) }
+    if fixed > limit { fail failure(413, too_much) }
+    let inner: Vec<str> = []
+    let sums: Vec<str> = []
+    let most: Vec<str> = []
+    let outer: Vec<str> = []
+    let texts: Vec<u64> = []
+    for i in which {
+        let c = job.columns[i]
+        if !(c.source is .Text | .Bytes) { continue }
+        let n = texts.len()
+        inner.push("coalesce(${if c.geometry { "octet_length(ST_AsWKB(c$i))" } else if c.blob { "octet_length(c$i)" } else { "strlen(c$i)" }}, 0) AS l$n")
+        sums.push("l$n")
+        most.push("max(l$n) AS m$n")
+        outer.push("max(m$n)")
+        texts.push(i)
+    }
+    if texts.is_empty() { return }
+    let sql = "SELECT max(s)::BIGINT, ${std.text.join(outer, ", ")} FROM (SELECT sum(list_sum([${std.text.join(sums, ", ")}])) AS s, ${std.text.join(most, ", ")} FROM (SELECT (row_number() OVER () - 1) // $BLOCK_ROWS AS b, ${std.text.join(inner, ", ")} FROM ${from_file(job)}) GROUP BY b)"
+    let found = match move (try ask(job.db, sql, stop)) { .Ok(c) => move c, .Err(e) => fail read_fault(CANNOT_READ, job.path, e) }
+    if found.is_empty() { return }
+    for n in 0..texts.len() {
+        if int_at(found[0], n + 1, 0) > ingest.MAX_VALUE_BYTES.to_i64() {
+            fail failure(400, "${Format.Parquet.what("")}: column ${gocompat.quote(job.columns[texts[n]].name)} has a value larger than 32MB")
+        }
+    }
+    if int_at(found[0], 0, 0) > (limit - fixed).to_i64() { fail failure(413, too_much) }
+}
+
+/// Where a row stands in the answer: Go Arc counts it from the start of its batch.
+priv fn ParquetJob.place(job: ParquetJob, row: u64) -> (str, u64) {
+    let most = std.num.max(1, std.num.min(BATCH_ROWS, BATCH_CELLS / job.columns.len()))
+    let first = row / most * most
+    ("in the ${std.num.min(most, std.num.max(job.rows, row + 1) - first)} rows from row ${first + 1} (row numbers below count from there)", row - first + 1)
+}
+
+priv fn times(job: ParquetJob, v: duckdb.Vector, first: u64) -> Vec<i64> fails { Failure } {
+    let c = job.columns[job.time_at]
+    match chunk_times(c, v, job.unit, job.format) {
+        .Ok(t) => t,
+        .Err(f) => {
+            let (batch, row) = job.place(first + f.row)
+            let why = match f.what {
+                .Type => "unsupported time column arrow type ${c.ty}",
+                .Null => "null value in time column at row $row",
+                .Range => "time value out of range at row $row",
+                .NotFinite => "invalid time value at row $row: NaN or Inf",
+                .Text(text) => "row $row: $text",
+            }
+            fail failure(400, "failed to parse time column ${gocompat.quote(c.name)}: $batch: $why")
+        },
+    }
+}
+
+/// The first pass. Every value that will be stored is decoded here, so that a file with a fault has written
+/// nothing. With a column of a type that is refused, only what Go Arc looks at before it.
+priv fn check_values(mut job: ParquetJob, stop: || -> bool) -> Summary needs { Readers, duckdb.Native, std.sys.Poll } fails { Failure } {
+    let refused = false
+    for i in 0..job.columns.len() { if i != job.time_at && job.columns[i].source is .Refused { refused = true } }
+    let time = job.columns[job.time_at].source
+    let which: Vec<u64> = []
+    if !(time is .Refused) { which.push(job.time_at) }
+    for i in 0..job.columns.len() { if i != job.time_at && (!refused || job.columns[i].source is .Day) { which.push(i) } }
+    let tally = Tally.new()
+    if time is .Refused {
+        if job.rows > 0 { fail failure(400, "failed to parse time column ${gocompat.quote(job.columns[job.time_at].name)}: ${job.place(0).0}: unsupported time column arrow type ${job.columns[job.time_at].ty}") }
+        fail failure(400, "file contains no rows")
+    }
+    check_sizes(job, which, stop)?
+    let high: Vec<bool> = Vec.filled(job.columns.len(), false)
+    let rows: u64 = 0
+    {
+        let s = open_stream(job, which, time_limit(), stop)?
+        defer s.free()
+        loop {
+            let chunk = match move (try s.next(|| stop())) { .Ok(.Some(c)) => move c, .Ok(.None) => break, .Err(e) => fail read_fault(CANNOT_READ, job.path, e) }
+            tally.add(times(job, chunk.columns[0], rows)?)
+            for k in 1..which.len() {
+                let i = which[k]
+                let c = job.columns[i]
+                let v = chunk.columns[k]
+                if c.source is .Bytes | .Interval {
+                    if c.bytes == .Undecided && !high[i] && has_bytes(v) { high[i] = true }
+                    continue
+                }
+                let .Ints(xs) = v.data else { continue }
+                if !(c.source is .Day | .BigUnsigned | .Time { nanos: true, zone: true }) { continue }
+                for r in 0..v.rows {
+                    if v.is_null(r) { continue }
+                    let why = c.source.fault(xs[r])
+                    if why.is_empty() { continue }
+                    let (batch, row) = job.place(rows + r)
+                    fail failure(400, "column ${gocompat.quote(c.name)} cannot be imported: $batch: row $row: $why")
+                }
+            }
+            rows += chunk.rows
+        }
+    }
+    // DuckDB's word for the end is no chunk and no error, so its rows are counted against the footer.
+    if rows != job.rows { fail failure(422, "$CANNOT_READ: it has $rows rows, and its footer says ${job.rows}") }
+    if rows == 0 { fail failure(400, "file contains no rows") }
+    for i in 0..job.columns.len() { if job.columns[i].bytes == .Undecided { job.columns[i].bytes = if high[i] { .AsBytes } else { .AsText } } }
+    let s = tally.end()
+    for i in 0..job.columns.len() { s.columns.push(if i == job.time_at { std.bytes.of_str("time") } else { job.columns[i].name.clone() }) }
+    s
+}
+
+fn write_parquet(i: ingest.Import, job: ParquetJob, mut w: Writer)
+    needs { Readers, ingest.Buffer, ingest.Schemas, std.tasks.Tasks, duckdb.Native, std.sys.Poll } fails { Failure } {
+    let which: Vec<u64> = []
+    for c in 0..job.columns.len() { if c != job.time_at { which.push(c) } }
+    which.sort_by { a, b => std.bytes.cmp(job.columns[a].name, job.columns[b].name) }
+    which.push(job.time_at)
+    let last = which.len() - 1
+    let s = open_stream(job, which, .None, || false)?
+    defer s.free()
+    let rows: u64 = 0
+    loop {
+        let chunk = match move (try s.next(|| false)) {
+            .Ok(.Some(c)) => move c,
+            .Ok(.None) => break,
+            .Err(e) => {
+                w.go_on()?
+                fail read_fault(CANNOT_READ, job.path, e)
+            },
+        }
+        let time = times(job, chunk.columns[last], rows)?
+        let out: Vec<ingest.Column> = Vec.with_capacity(last)
+        for k in 0..last {
+            let .Some(c) = chunk_values(job.columns[which[k]], chunk.columns[k]) else { fail failure(422, "$CANNOT_READ: a column changed its type") }
+            out.push(move c)
+        }
+        rows += chunk.rows
+        w.add(i, job.target.measurement, ingest.Batch { time: move time, columns: move out })?
+        w.go_on()?
+    }
+    if rows != job.rows { fail failure(422, "$CANNOT_READ: it has $rows rows, and its footer says ${job.rows}") }
+    w.drain(i)?
+}

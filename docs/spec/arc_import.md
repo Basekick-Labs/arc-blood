@@ -1,7 +1,7 @@
 # Bulk imports
 
-Reference: Go Arc at 047188b2. Paths are relative to that tree. So far the port has CSV, line protocol,
-TLE and the statistics; Parquet files follow.
+Reference: Go Arc at 047188b2. Paths are relative to that tree. The port has all four formats and the
+statistics; for Parquet files, `types=native` and `ingest.decimal_columns` follow.
 **[O]** observed against a binary built from that commit; **[R]** read in the source only.
 `pkg/arc_import/golden_tests.blood` has recorded results of Go Arc's parsers; `golden/cases.py` and
 `golden/golden_test.go` make that file.
@@ -13,6 +13,7 @@ TLE and the statistics; Parquet files follow.
 | `POST /api/v1/import/csv` | admin | section 2 |
 | `POST /api/v1/import/lp` | admin | section 2a |
 | `POST /api/v1/import/tle` | admin | section 2b |
+| `POST /api/v1/import/parquet` | admin | section 2c |
 | `GET /api/v1/import/stats` | any valid token | 200 `{"stats":{"total_errors":n,"total_records":n,"total_requests":n},"status":"success"}` |
 
 `total_requests` counts what reaches the handler, `total_errors` its refusals except the one for `x-arc-wait`,
@@ -100,6 +101,53 @@ The format and its warnings are in arc_tle.md. 1 to 4 and 8 of section 2 are the
 
 The file is parsed as a whole before anything is written, and all its rows are one write: it is accepted or refused as a whole.
 
+## 2c. Parquet
+
+1 to 9b of section 2 are the same, with row 2b between 2 and 3. Then **[O]**:
+
+| # | Condition | Answer |
+|---|---|---|
+| 2b | `types` is not empty, `legacy` or `native` | 400 `invalid types %q (want native or legacy)` |
+| 5 | the file is over `ingest.max_import_size`, or breaks off | 413 as in section 2; 400 `failed to read uploaded file: unexpected EOF` |
+| 6 | no bytes | 400 `file is empty` |
+| 7 | the database is being deleted, or the buffer takes no imports now: 18b to 18d of section 2, before the work of reading | the same |
+| 7b | as many Parquet files are read as may write at once, for longer than `ingest.import_queue_timeout_ms` | 503 `import rejected (retry): other Parquet imports kept the reader busy for ingest.import_queue_timeout_ms; nothing was written, retry`, `X-Arc-Ingest-Refused: import_queue`, `Retry-After: 5` |
+| 7c | the upload can't be written to the disk, or DuckDB does not start | 503 `import rejected (retry): cannot write the temporary file: <why>; nothing was imported`, or `...: the reader of Parquet files cannot be started; nothing was written` |
+| 8 | it does not end with a Parquet footer that can be read | 422 `failed to read parquet file: <why>` |
+| 9 | the names of its columns | 14 of section 2 |
+| 10 | a column that is stored as DATE or as a timestamp | 400, see section 5 |
+| 11 | its `geo` metadata names a column of bytes with another encoding than WKB, in any letter case | 422 `parquet column %q is a GeoParquet geometry with encoding %q; only WKB is supported` |
+| 12 | a time that is NULL, not finite, not in a readable form or out of range; a DATE that is out of range | 400 `failed to parse time column %q: in the <n> rows from row <k> (row numbers below count from there): <why>`; for a DATE `column %q cannot be imported: ...` |
+| 13 | no rows | 400 `file contains no rows` |
+| 14 | a column of a type that is not stored | 422 `unsupported parquet column %q: unsupported arrow type <type>` |
+| 15 | the data can't be read | 422 `failed to read parquet table: <why>` |
+| 16 | 18 to 18d of section 2 | the same |
+| 17 | a write fails, or a flush | 19 to 21 of section 2, with `failed to ingest parquet data: <why>` |
+| 18 | success | 22 of section 2 |
+
+A row is named by its batch and its place in that batch. A batch has 100,000 rows, or fewer in a wide file: 2,000,000 cells.
+
+What a column is stored as. The type comes from the schema of the file; of the Arrow schema that some writers add only its presence counts.
+
+| In the file | Stored as | Value |
+|---|---|---|
+| signed and unsigned integers of 8 to 64 bits | BIGINT | the number; an unsigned one above 2^63-1 is refused, 400 |
+| FLOAT, DOUBLE | DOUBLE | the number, also NaN and the infinities |
+| DECIMAL with up to 38 digits | DOUBLE | the nearest double |
+| BOOLEAN | BOOLEAN | |
+| text, ENUM | VARCHAR | the text; it must be valid UTF-8, else 422 |
+| UUID | VARCHAR | `01234567-89ab-cdef-fedc-ba9876543210` |
+| DATE | BIGINT | microseconds since 1970 at midnight UTC |
+| timestamps in ms, us or ns, and INT96, with or without a zone | BIGINT | microseconds since 1970; nanoseconds are cut toward 1970 |
+| bytes of fixed or any length, JSON, BSON, INTERVAL | BLOB or VARCHAR | see below |
+| GEOMETRY, GEOGRAPHY | BLOB | little-endian WKB |
+| lists, maps, structs, repeated columns, TIME, half floats, DECIMAL with more digits, the NULL type | | refused, 14 |
+
+- Large text, text with a dictionary, and durations are stored like the plain types that the file holds them as: VARCHAR, and the whole number.
+- Bytes are stored as BLOB if a writer that marks its text wrote the file (by `created_by`: `parquet-cpp-arrow`, `parquet-go` or DuckDB; or the file has an Arrow schema), if the column is already stored as BLOB, if `geo` names it, or if one value of the file is not valid UTF-8. Otherwise they are text.
+- `geo` metadata that is no JSON, or has a value of the wrong type for a column, counts as none.
+- The time column can be any integer but INT8, UINT8 and UINT16, a float, text, bytes, a DATE or a timestamp. `time_format` is for numbers and text, as with CSV. An unknown one counts as none for integers, and as `epoch_us` for floats.
+
 ## 3. A CSV file
 
 - The parameters are `time_column` (`time`), `time_format`, `delimiter` (`,`) and `skip_rows` (0, also for anything but a
@@ -129,6 +177,35 @@ the answer of row 20 after, and that of row 21 once all rows are written and it 
 
 A TLE import holds the upload, what it unpacks to, the satellites and the batch made from them.
 
+A Parquet file is read by DuckDB, in an instance that only imports use:
+
+- It opens at the first import. It has one thread of its own, no network, no extensions, no access to files but the
+  directory of the uploads, and a locked configuration. One thread also when `database.thread_count` or the license
+  allows only one for queries.
+- Its memory comes out of `database.memory_limit`: a quarter of it, at most 512 MB, and queries get the rest from the start.
+  Without that setting it is an eighth of what DuckDB takes for queries, at most 512 MB. The log names both values at the start.
+  Imports that run at the same time share it. Rows that are read and not written yet are outside of it, as with CSV.
+- The upload is written to `<database.temp_directory>/import/<random>.parquet`, mode 0600 in a directory of mode 0700, and removed
+  when the import ends. What a killed server left there is removed at the next start.
+- As many files are read at once as imports may write at once. The check of a file counts, the wait for the store does not.
+- After an internal error DuckDB can't be used any more: the instance is closed when its last import has ended, and the next one gets a new one. An import that then needs another statement gets 503 `import rejected (retry): <what>: another file made the reader of Parquet files start again`, `Retry-After: 1`.
+- Before the two passes the size of each block of 2,048 rows is looked at: the text with a query, and what other types take. The number of rows in each pass
+  must be the number in the footer.
+- Statements have only the path that the port made and the positions of the columns, no name from the file.
+
+**Known limit, memory of the process.** The rows that an import has read, and those that wait in the buffer, take more memory than their
+text, and are not held to a limit of the process. Measured on Linux with 2 CPUs and glibc, with a file of 300,000 rows and
+300 text columns (45 MB as Parquet, 345 MB as CSV), the highest resident size of the server:
+
+| Import | In 6 GB | In 2 GB |
+|---|---|---|
+| the Parquet file | 3.6 GB | the system ends the server |
+| the Parquet file twice at once | 4.9 GB | |
+| the CSV file | 1.6 GB | 1.5 GB |
+
+The heap of glibc is part of it: with `MALLOC_ARENA_MAX=1` the Parquet file takes 1.6 GB, and passes in 2 GB.
+With 1 GB of memory imports get 102 MB for DuckDB; a file that needs more is answered with 413.
+
 A line protocol file is read in the same two passes. A gzip file is unpacked piece by piece in both, so its content is never
 in memory as a whole. The first pass keeps the measurements and columns of the file, not its rows, and refuses
 more than 4,000,000 of them. It looks up what is stored for each measurement, so it also refuses text for a column that
@@ -151,3 +228,8 @@ holds binary values, and a spelling of a measurement that the storage cannot tak
 - A fractional time beyond the range of 64-bit microseconds is stored as the nearest end of it.
 - TLE: a measurement whose name the storage cannot take beside a stored one is refused with 400 and the reason alone.
 - A batch that the log refuses gets no `X-Arc-Ingest-Refused`. An import that is refused at its start has it, for the same reasons as other writes: `buffer_full`, `wal_disk`, `storage_disk`.
+- Parquet: these are refused before a row is written: a value larger than 32 MB (400); blocks of 2,048 rows that hold more than 128 MB, or than an import may use if that is less, but at least 32 MB (413), where a number counts 8 bytes and a UUID 36; a footer over 32 MB, or more than 200,000 column chunks (413); a page, a dictionary or a number of columns that needs more memory than an import may use (413; 503 with `Retry-After: 5` while another import runs); more than an hour for one reading (413).
+- Parquet: unsigned integers above 2^63-1 (400), and timestamps that microseconds can't hold (422, or 400 for nanoseconds with a zone), are refused, and so is text that is not valid UTF-8 (422).
+- Parquet: large text, text with a dictionary and durations are accepted. Nested types are named without what they hold: `list`, `map`, `struct`.
+- Parquet: `types=native` is refused with 400, and `ingest.decimal_columns` is not looked at. A column that is stored as DATE or as a timestamp is refused with 400 in every import.
+- Parquet: what a damaged file is told is DuckDB's text, or `the file is damaged`; status and the text before it are Go Arc's. If several columns have a wrong `geo` encoding, the first in the file is told.

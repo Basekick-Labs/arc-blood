@@ -13,7 +13,8 @@ prints the seed, the round and the moments of its kills, and leaves the files. T
 requests and moments, but not the same timing in the server.
 
 durable: each acknowledged row is there once. queued: no row is there twice, and what is missing are the last
-requests of each connection, answered less than a second before a kill. In both, a request without an answer is there once or not at all,
+requests of each connection, answered less than a second before a kill. A flush writes a file for each hour
+and may be ahead of the log, so there a request answered in the last moments can lack whole hours, or be missing while a later one is there. In both, a request without an answer is there once or not at all,
 and never in part of a measurement and hour. Every row has its measurement, hour, time and values. The server
 never ends by itself. A kill does not lose what the system holds in memory, so this says
 nothing about a power loss.
@@ -33,13 +34,21 @@ FULL = bool(os.environ.get('FULL'))
 PARTWAY = b'write stopped part-way', b'import stopped after writing', b'failed to flush imported data'
 # `queued`: an acknowledged row that is missing was answered at most so many seconds before the kill.
 LAST_MOMENT = 1.0
+# And one that is there without some of its hours, or that is missing while a later one is there, at most so
+# many. An older one means that a flush forgot something.
+PART_MOMENT = 0.25
 if FULL: assert shutil.disk_usage(tempfile.gettempdir()).total < 1 << 30, 'FULL=1 fills the file system of TMPDIR: use a small one'
 rnd = random.Random(SEED)
-now, live = {}, None
+now, live, lost = {}, None, []
 
 def explain(kind, error, trace):
     sys.__excepthook__(kind, error, trace)
     print('FAILED mode=%s seed=%d %s' % (MODE, SEED, ' '.join('%s=%s' % i for i in now.items())), file=sys.stderr)
+    for i, x in enumerate(lost): print('life %d: %d answered writes lack rows; the oldest, by the time from the answer to the kill: %s' % (i, len(x), ', '.join('%.1f ms (%d of %d rows, from %d)' % (1000 * age, there, n, first) for age, first, n, there in sorted(x, reverse=True)[:5])), file=sys.stderr)
+    try: said = open(str(now.get('files')) + '/log', errors='replace').read().splitlines()
+    except OSError: return
+    bad = [x for x in said if '"level":"info"' not in x]
+    print('the server logged %d warnings and errors, the last of them:' % len(bad), *bad[-30:], 'and at the end:', *said[-30:], sep='\n', file=sys.stderr)
 sys.excepthook = explain
 def stopped(*_): raise RuntimeError('stopped by SIGTERM')
 signal.signal(signal.SIGTERM, stopped)
@@ -158,7 +167,7 @@ def stored(d):
 
 total = dict(requests=0, rows=0, missing=0, unanswered_stored=0, killed_starts=0, killed_before_ready=0, killed_ends=0, filled=0, failed_starts=0, twice=0, refused_stored=0)
 refused, no, taken = collections.Counter(), set(), collections.Counter()
-longest, slowest, seen = 0.0, 0.0, collections.Counter()
+longest, slowest, seen, parted, oldest_part = 0.0, 0.0, collections.Counter(), 0, 0.0
 for number in range(ROUNDS):
     d = tempfile.mkdtemp(prefix='kill-server-')
     s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
@@ -220,10 +229,18 @@ for number in range(ROUNDS):
     total['twice'] += len(twice)
     assert not twice or FULL, ('rows are there more than once', len(twice), sorted(twice)[:5])
     known = 0
+    # What the queue of the log held at each kill, as far as its rows are in no file.
+    lost[:] = [[(killed - e[1], ids[0], len(ids), sum(i in rows for i in ids)) for log in logs for e in log if e[1] for m, ids in e[0] if not all(i in rows for i in ids)] for logs, killed in lives]
+    if MODE == 'queued' and not FULL:
+        for age, first, n, there in (x for life in lost for x in life if x[3]):
+            parted, oldest_part = parted + 1, max(oldest_part, age)
+            assert age <= PART_MOMENT, ('a request that was answered %.1f ms before the kill is there in part' % (1000 * age), first, n, there)
     for logs, killed in lives:
         for log in logs:
-            gone = None
-            for (m, ids), answered in [(part, e[1]) for e in log for part in e[0]]:
+            gone, parts = None, [(part, e[1]) for e in log for part in e[0]]
+            # A kill between two files of a flush, or of two flushes, while the entry still waits in the queue of the log.
+            if MODE == 'queued': parts = [((m, x), answered) for (m, ids), answered in parts for x in (ids_of(ids, h) for h in (0, 1, 2)) if x]
+            for (m, ids), answered in parts:
                 first, n = ids[0], len(ids)
                 conn = first // 10_000_000 % (CONNECTIONS + IMPORTS)
                 c = 'csv%d' % conn if conn >= CONNECTIONS else str(conn)
@@ -237,9 +254,9 @@ for number in range(ROUNDS):
                 total['requests'] += 1; total['rows'] += n
                 total['missing'] += n - there
                 if there:
-                    assert gone is None or MODE == 'off' or FULL and MODE == 'queued', ('a later request is there, an earlier one is not', gone, first)
+                    assert gone is None or MODE == 'off' or MODE == 'queued' and (FULL or killed - gone[1] <= PART_MOMENT), ('a later request is there, an earlier one is not', gone[0], first, 'answered %.1f ms before the kill' % (1000 * (killed - gone[1])))
                     continue
-                if gone is None: gone = first; longest = max(longest, killed - answered)
+                if gone is None: gone = first, answered; longest = max(longest, killed - answered)
     assert known == len(rows), 'rows that nobody wrote'
     assert MODE != 'durable' or total['missing'] == 0, ('acknowledged rows are missing', total)
     for line in open(d + '/log', errors='replace'):
@@ -258,5 +275,6 @@ assert MODE != 'queued' or FULL or longest < LAST_MOMENT, ('a row is missing tha
 assert len(taken) == 3, ('not every kind of write was acknowledged', dict(taken))
 assert not FULL or MODE != 'durable' or any(status == 503 for status, _ in refused), 'no write was refused, so the disk was never full'
 print('ok', MODE, ROUNDS, 'rounds', total, 'oldest missing answer %.3f s before its kill' % longest)
+if MODE == 'queued' and not FULL: print('in part: %d requests, the oldest answered %.1f ms before its kill' % (parted, 1000 * oldest_part))
 print('acknowledged', dict(taken), 'recoveries', dict(seen))
 if FULL: print('writes again after %.2f s; refusals' % slowest, refused.most_common(12))

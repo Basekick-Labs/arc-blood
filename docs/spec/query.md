@@ -242,6 +242,16 @@ Disconnect (query.go:1243, query_disconnect.go:18) [R]: every 250 ms, a non-bloc
 
 ### 8.1 `pkg/query`: what is there and what differs
 
+**Stores on S3** (`Settings.object_stores`; the server does not use it yet). DuckDB reads them with its extension `httpfs`, which is not part of the library.
+
+- The extension is loaded before the lockdown, and only when there is such a store. The server never downloads it: when it cannot be loaded, the start fails with a message that names the version, the platform, the file and the script to get it. DuckDB takes only a file with a signature of its makers; one changed byte is refused **[run]**. Go downloads it over plain HTTP when it is missing, and also loads `aws`, for keys from the environment and roles **[diff]**.
+- The keys are a secret in memory with the scope `s3://bucket/prefix/`. The longest scope wins, and two stores with the same one are refused. With `lock_configuration` the keys can still be replaced (`set_secret`). An error about them never repeats what DuckDB says.
+- `httpfs` copies keys from `AWS_*`, and the endpoint, the KMS key and "requester pays" from `DUCKDB_S3_*`, into settings, and takes a proxy with its password from `HTTP_PROXY`. All of these are emptied before the first query **[run]**. The secret names its own region, endpoint, style and TLS.
+- curl inside `httpfs` reads `http_proxy`, `HTTPS_PROXY` and `ALL_PROXY` by itself, and no setting stops that **[run]**. The server writes without a proxy, so it must not start with a store on S3 while one of them is set. That check comes with the server.
+- Only the scope can be read: other prefixes, also one that starts with the same letters, other buckets and `https://` are refused **[run]**. This check of DuckDB does not see through `..`, and what follows a `?` in a name is taken for settings, so names must pass the key contract first ([storage.md](storage.md)).
+- `duckdb_secrets()` shows the key id but not the secret or token. SQL of clients may not call it, nor `which_secret`, `duckdb_settings` and `current_setting`.
+- `ca_cert_file` replaces the certificates of the system for all of these stores. It must be an absolute path to a file with certificates in PEM form and nothing else. Certificates are always checked: one from an unknown authority or for another host is refused **[run]**.
+
 `query.routes` and `query.handle(engine, mut req)` answer `POST /api/v1/query`, `/api/v1/query/msgpack` and `/api/v1/query/arrow`, with the same checks. `query.open_database(settings)` applies every setting, then the lockdown, and then `lock_configuration`: from then on DuckDB refuses SET and RESET of a setting, on every connection, also those of the server itself. It is a second barrier behind the check of the statement, not a replacement: USE, some PRAGMAs and `enable_logging()` still work under it. `Settings.lock_settings` turns it off for a database that runs no SQL of clients. The list variables still work.
 `arc_sql.plan` finds the stored tables of a statement (section 5, steps 2 to 7), and `pkg/storage` gives the pattern of each.
 `app/units.blood` mounts the route and reads the `database.*` keys, `query.timeout` and `query.max_sql_length`.
@@ -320,7 +330,7 @@ Limit: DuckDB does not react to an interrupt while it plans, so a statement with
 | Key | Default |
 |---|---|
 | database.max_connections | 2 × CPUs, clamped to 4..64 |
-| database.memory_limit / thread_count | "" / 0 (DuckDB decides) |
+| database.memory_limit / thread_count | "" / 0 (DuckDB decides). In the port queries get less than a limit that is set: a quarter, at most 512 MB, is for Parquet imports ([arc_import.md](arc_import.md), section 4) |
 | database.temp_directory / extensions | `./.tmp` / [] |
 | database.preserve_insertion_order | false |
 | database.external_file_cache | `auto` (off when storage is local only) |
