@@ -98,19 +98,25 @@ Below `<local_path>/<id>/`, directories 0700 and files 0600 [run]:
 | `append` | The same without that check |
 | `replace` | The databases of the backup contain exactly the backup's files afterwards. Other databases are not touched |
 
-**When rows could be stored twice.** This is decided for each measurement and UTC day, because compaction never crosses a day. A day is a risk if files would be added to it, and it has a live file that is not among those left after settling (below) and is not certainly new. Certainly new is only a file with exactly the name that ingest gives, with a time later than the start of the backup. A compacted file is never certainly new, nor is one with a rewrite suffix, although `ingest_file_time` gives a time for it. A file is also a risk if it would be added and has a row outside the hour of its directory, by the time range in its Parquet footer: Go's re-home job moves such rows into new files with ordinary names, maybe on another day. The refusal names the measurements and days, and says what `append` and `replace` would do.
+**When rows could be stored twice.** This is decided for each table by the times of the rows, never by the names of files. A name does not say where rows came from: files are compacted, rewritten by row deletes, replayed from the write-ahead log under a new name, and moved to another hour. For each table that would get files and also has files that are not in the backup, the lowest and highest `time` of all these files is read. If a file to add and a file that is not in the backup have a moment in common, the merge is refused. A row that is in two files has the same time in both, so without a common moment no row is there twice. A file whose times cannot be told, because it is damaged or a row has no time, has every moment in common. A file without rows has none. Nanoseconds and microseconds are compared with the coarser of the two. If the backup has a `.quarantined` compaction manifest, its files that are here already are compared too: such a job can have left a row in two files.
 
-No check of names can see two cases, so the log mentions them when a `merge` starts: `merge` brings back rows that were deleted since the backup, and rows that a client sent again are there twice.
+This refuses some merges that would be safe, for example when rows arrived late. The refusal names one table and two files, how many tables there are, and what `append` and `replace` would do.
+
+This check cannot see that rows were deleted since the backup and nothing is left of them, so the log says when a `merge` starts that it brings such rows back. When a backup lacks files, `merge` and `append` restore the rest, and the log says how many are missing. A continuous query that runs again for an old window can also write rows that a merge has brought back; `replace` together with `arc.db` avoids that.
 
 **Always refused**, before anything changes:
 
-- a file of the same name with another size or content;
+- with `merge` and `append`, a file of the same name with another size. The content of files that are there already is not compared; the log says so;
+- two names that differ only in the case of letters, in the backup or between it and the storage, if the file system does not tell them apart;
+- files of this server in cold storage, until this port can restore beside them;
+- with `merge` and `replace`, data files here whose names storage cannot use: nothing is known about their rows;
 - a file that is missing in the backup or differs from its SHA-256 (anchors and compaction manifests have none in the backup; for them only readability is checked);
 - a manifest that cannot be read, or not enough room;
-- `replace`, if the backup says that it lacks something (`skipped_files`, `unaddressable_files` and similar are above 0), or if one of its databases has no data files. It would remove rows that the backup cannot give back;
+- a backup whose files are not as many as its manifest says (`total_files` without `skipped_files`, `compaction_state_files`), or that has a link, or a file that is none of its kinds;
+- `replace`, if the backup says that it lacks something (`skipped_files` that are not in `skipped_reconciled`, `unaddressable_files`, `manifest_only_files`, `cold_files_excluded`, or more than a tenth in `unregistered_skipped`), or if one of its databases has no data files. It would remove rows that the backup cannot give back;
 - `replace`, while the WAL is off and its directory has files: they would be replayed once it is on again.
 
-**Compaction manifests in the backup are settled, never restored.** If the output is in the backup with the size in the manifest, its inputs are left out. Otherwise the output is left out and all inputs must be there. Refused is anything else, and a manifest whose input is the missing output of another one. A `.quarantined` manifest is put back under its name with all files, and the log names it: queries then count what they counted before the backup. "The backup's files" are always those that are left after this.
+**Compaction manifests in the backup are settled, never restored.** If the output is in the backup with the size in the manifest, its inputs are left out. An output without rows also counts with another size, as in recovery: otherwise deleted rows would come back. Otherwise the output is left out and all inputs must be there. Refused is anything else, and a manifest whose input is the missing output of another one. A `.quarantined` manifest is put back under its name with all files, and the log names it: queries then count what they counted before the backup. "The backup's files" are always those that are left after this.
 
 Steps:
 
