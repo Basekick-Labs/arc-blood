@@ -306,6 +306,11 @@ for number in range(ROUNDS):
         if COMPACT: wait += rnd.choice([0, 1, 3]) * rnd.random()
         now['kills'].append('%.3fs' % wait)
         time.sleep(wait)
+        if COMPACT and life % 2:
+            # Chance alone seldom hits a job on a slow machine.
+            until = time.monotonic() + 20
+            while not open_jobs(d) and time.monotonic() < until: time.sleep(0.002)
+            time.sleep(rnd.choice([0, 0.05, 0.3]) * rnd.random())
         if COMPACT: stopping.set()
         if rnd.random() < 0.35:
             # In the middle of an end in order.
@@ -343,7 +348,10 @@ for number in range(ROUNDS):
     a = c.getresponse(); assert a.status == 200, a.read()
     if COMPACT:
         for tier in ('hourly', 'daily'):
-            status, a = ask(port, '/api/v1/compaction/trigger?wait=90s&tier=' + tier, ''); assert (status, a.get('status')) == (200, 'completed'), (status, a)
+            status, a = ask(port, '/api/v1/compaction/trigger?wait=90s&tier=' + tier, '')
+            until = time.monotonic() + 240
+            while a.get('status') == 'running' and time.monotonic() < until: status, a = ask(port, '/api/v1/compaction/cycles/%s?boot_id=%s' % (a['cycle_id'], a['boot_id'])); time.sleep(0.2)
+            assert (status, a.get('status')) == (200, 'completed'), (status, a)
         # What a killed server left: the server looks every five seconds, and queries leave the old files out until then.
         end = time.monotonic() + 60
         while left := open_jobs(d): assert time.monotonic() < end, ('jobs stay open', left); time.sleep(0.2)
