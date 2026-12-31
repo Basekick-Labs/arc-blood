@@ -1,0 +1,166 @@
+namespace query
+
+/// The answer to a SHOW statement: rows of fixed columns, which come from storage and not from DuckDB.
+struct Listing { columns: Vec<ListedColumn>, rows: Vec<Vec<Cell>> }
+
+struct ListedColumn { name: str, ty: str }
+
+enum Cell { Text(str), Count(u64), Number(f64) }
+
+/// Why a SHOW statement has no rows to give.
+struct NoListing { status: u16, why: str }
+
+/// `SHOW DATABASES`: the databases in which the caller may read something, sorted. A directory
+/// without a file is one only when it has the marker.
+fn show_databases(caller: server.Caller, stop: || -> Option<NoListing>) -> Listing needs { storage.Storage, auth.Access } fails { NoListing } {
+    let every = auth.Access.may(caller, "read", "*", "*")
+    let rows: Vec<Vec<Cell>> = []
+    for name in listed_dirs("", "Failed to read storage: ")? {
+        if stop() is .Some(why) { fail why }
+        // Before storage is asked about it, so that the time taken tells nothing about hidden ones.
+        if !every && !auth.Access.may_in(caller, "read", name) { continue }
+        if holds_a_database(name) { rows.push([.Text(name.clone())]) }
+    }
+    if stop() is .Some(why) { fail why }
+    Listing { columns: [ListedColumn { name: "database", ty: "utf8" }], rows }
+}
+
+/// One that cannot be checked is listed.
+fn holds_a_database(name: str) -> bool needs { storage.Storage } {
+    let found = try { storage.Storage.has_objects(.Hot, "$name/")? || storage.Storage.exists(.Hot, "$name/.arc-database")? }
+    match found {
+        .Ok(yes) => yes,
+        .Err(_) => true,
+    }
+}
+
+/// `SHOW TABLES`: the measurements of a database that the caller may read, sorted. A database that
+/// does not exist has none.
+fn show_tables(caller: server.Caller, database: str, stop: || -> Option<NoListing>) -> Listing needs { storage.Storage, auth.Access } fails { NoListing } {
+    try { gocompat.validate_identifier(std.bytes.of_str(database))? } catch {
+        gocompat.InvalidName { message } => fail NoListing { status: 400, why: "invalid database name: $message" },
+    }
+    if !auth.Access.may_in(caller, "read", database) {
+        fail NoListing { status: 403, why: "access denied: no read permission for database '$database'" }
+    }
+    // The permission holds for this spelling, and some volumes would open another one's directory.
+    try { storage.Storage.check_names(.Hot, database, .None)? } catch {
+        storage.Error { kind, text } => fail if kind is .DatabaseSpelling { NoListing { status: 400, why: text } } else { unreadable("Failed to read database: ", text) },
+    }
+    let rows: Vec<Vec<Cell>> = []
+    for table in listed_dirs("$database/", "Failed to read database: ")? {
+        if stop() is .Some(why) { fail why }
+        if !auth.Access.may(caller, "read", database, table) { continue }
+        let path = match try storage.storage_glob(.Hot, database, table) {
+            .Ok(pattern) => pattern,
+            .Err(_) => "",
+        }
+        let files = try { storage.Storage.list(.Hot, "$database/$table/")? } catch {
+            storage.Error { text, .. } => fail unreadable("Failed to read database: measurement $table: ", text),
+        }
+        let count: u64 = 0
+        let size: u64 = 0
+        for f in files {
+            if !is_parquet(f.path) { continue }
+            count += 1
+            size += f.size
+        }
+        rows.push([.Text(database.clone()), .Text(table.clone()), .Text(path), .Count(count), .Number(size.to_f64() / 1048576.0)])
+    }
+    if stop() is .Some(why) { fail why }
+    let columns: Vec<ListedColumn> = [
+        ListedColumn { name: "database", ty: "utf8" }, ListedColumn { name: "table_name", ty: "utf8" }, ListedColumn { name: "storage_path", ty: "utf8" },
+        ListedColumn { name: "file_count", ty: "int64" }, ListedColumn { name: "total_size_mb", ty: "float64" },
+    ]
+    Listing { columns, rows }
+}
+
+/// In any letter case, as in Go Arc's count.
+fn is_parquet(path: str) -> bool {
+    let end = ".parquet"
+    if path.len < end.len { return false }
+    for i: u64 in 0..end.len { if path.byte(path.len - end.len + i) | 0x20 != end.byte(i) | 0x20 { return false } }
+    true
+}
+
+/// The directories directly under `prefix`, sorted, without those that Arc keeps for itself. A store
+/// that does not exist yet has none.
+fn listed_dirs(prefix: str, what: str) -> Vec<str> needs { storage.Storage } fails { NoListing } {
+    let level = try { storage.Storage.list_level(.Hot, prefix)? } catch {
+        storage.Error { kind, text } => {
+            if kind is .StoreNotFound { return [] }
+            fail unreadable(what, text)
+        },
+    }
+    let names = [d.clone() for d in level.dirs if !d.starts_with(".") && !d.starts_with("_")]
+    names.sort()
+    names
+}
+
+fn unreadable(what: str, text: str) -> NoListing { NoListing { status: 500, why: "$what${arc_sql.client_error(text)}" } }
+
+fn listing_response(l: Listing, started: Started) -> server.Response needs { duckdb.Native } {
+    if started.wire == .MsgPack {
+        return server.Response.bytes(200, MSGPACK, packed_listing(l, started.elapsed_ms(), started.timestamp()))
+    }
+    server.Response.json(200, listing_json(l, started.elapsed_ms(), started.timestamp()))
+}
+
+/// Strings are written as Go's `encoding/json` does, unlike the values of a query.
+fn listing_json(l: Listing, elapsed_ms: u64, timestamp: str) -> str {
+    let w = gocompat.JsonWriter.new()
+    w.begin_object()
+    push_key(mut w, "success")
+    w.bool(true)
+    push_key(mut w, "columns")
+    w.begin_array()
+    for c in l.columns { w.str(std.bytes.of_str(c.name).view_of()) }
+    w.end_array()
+    push_key(mut w, "types")
+    w.begin_array()
+    for c in l.columns { w.str(std.bytes.of_str(c.ty).view_of()) }
+    w.end_array()
+    push_key(mut w, "data")
+    w.begin_array()
+    for row in l.rows {
+        w.begin_array()
+        for cell in row {
+            match cell {
+                .Text(text) => w.str(std.bytes.of_str(text).view_of()),
+                .Count(n) => w.u64(n),
+                // A size is always finite.
+                .Number(x) => { let _ = try w.f64(x) },
+            }
+        }
+        w.end_array()
+    }
+    w.end_array()
+    push_key(mut w, "row_count")
+    w.u64(l.rows.len())
+    push_key(mut w, "execution_time_ms")
+    w.u64(elapsed_ms)
+    push_key(mut w, "timestamp")
+    w.str(std.bytes.of_str(timestamp).view_of())
+    w.end_object()
+    (move w).finish()
+}
+
+fn push_key(mut w: gocompat.JsonWriter, name: str) { w.key(std.bytes.of_str(name).view_of()) }
+
+/// Each column stands whole in it, as in the answer to a query.
+fn packed_listing(l: Listing, elapsed_ms: u64, timestamp: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    pack_names(mut out, [c.name.clone() for c in l.columns], [c.ty.clone() for c in l.columns])
+    for k: u64 in 0..l.columns.len() {
+        pack_array(mut out, l.rows.len())
+        for row in l.rows {
+            match row[k] {
+                .Text(text) => pack_str(mut out, text),
+                .Count(n) => pack_uint(mut out, n),
+                .Number(x) => pack_double(mut out, x),
+            }
+        }
+    }
+    pack_tail(mut out, l.rows.len(), elapsed_ms, timestamp)
+    out
+}
