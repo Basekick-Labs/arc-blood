@@ -235,14 +235,20 @@ Disconnect (query.go:1243, query_disconnect.go:18) [R]: every 250 ms, a non-bloc
 
 ### 8.1 `pkg/query`: what is there and what differs
 
-`query.routes` and `query.handle(engine, mut req)` answer `POST /api/v1/query` for SQL without tables. The answer is buffered until the server can stream.
-Not yet: tables, SHOW (501), profile, freshness, compression, metrics, slow-query log, governance's row cap, and the hooks of section 10.
+`query.routes` and `query.handle(engine, mut req)` answer `POST /api/v1/query` for SQL without tables. `query.open_database(settings)` applies every setting and then the lockdown.
+Not yet: stored tables (a name goes to DuckDB's own catalog), the `time_bucket` and `date_trunc` rewrites, SHOW (501), profile, freshness, compression, metrics, slow-query log, governance's row cap, and the hooks of section 10.
+
+Until the server can stream, the answer is built in memory. One of more than 256 MiB is a 501. The time limit and a cancelled request also end the writing: the rows so far, with `truncated:true` and `stream cancelled at row N: ...`.
 
 Deliberate differences:
 
+- UNION, BIGNUM and GEOMETRY, at any depth, are a 501 that names the type, because the pool does not decode them (section 7.1). VARIANT is a 400, as in Go.
 - `'-infinity'::TIMESTAMP_S` is written as DuckDB's infinity, not as the year that Go's overflow gives.
-- UNION, BIGNUM and GEOMETRY values are refused; the pool does not decode them (section 7.1).
 - `database.extensions` is not supported: the linked DuckDB has no `spatial`.
+- `open_database` refuses relative paths and zero connections. Go makes paths absolute first; here the unit that reads the configuration must do that, and refuse roots such as `/` and `/tmp` (main.go:679).
+- `database.allocator_background_threads` is DuckDB's setting of that name. Go also sets the allocator again later on (`allocator_purge`).
+
+Limit: DuckDB does not react to an interrupt while it plans, so a statement with hundreds of nested lists can answer its 504 some seconds late.
 
 ## 9. Config (config.go:2853-3181) [R]
 
