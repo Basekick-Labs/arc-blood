@@ -143,7 +143,7 @@ What a client can rely on after the process is killed, when the store and the lo
 
 After a power loss `durable` is meant to hold too, because the answer waits for the disk. **That is not tested.**
 
-While the disk is full, `durable` refuses writes and keeps every acknowledged row; when there is space again it takes writes, and the maintenance or the next start replays what could not be stored. The script checks that as well, with `FULL=1`. **[run]** `queued` still accepts writes while neither the log nor the store has space, and loses them, each with an error in the log. Refusing them is the task of the gate in `wal.md`, section 6, which is not written yet.
+While the disk is full, `durable` refuses writes and keeps every acknowledged row; when there is space again it takes writes, and the maintenance or the next start replays what could not be stored. The script checks that as well, with `FULL=1`. **[run]** With the WAL off, writes are accepted while the disk is full, and their rows are lost when the flush fails: an error in the log for each flush, and `arc_buffer_records_dropped_total` and `arc_buffer_flush_failures_total` count them. **[run]** `queued` too still accepts writes while neither the log nor the store has space, and loses them, each with an error in the log. Refusing them is the task of the gate in `wal.md`, section 6, which is not written yet.
 
 A store call that was given up and still puts its file in place after the replay began can double rows.
 
@@ -254,7 +254,7 @@ Needs:
 - imports: `open_import(database, allowance)`, then `write_import` for each batch with `pace` between them, and `finish_import` on every path.
   - It counts as one write request for the database. It is refused from 90 % of `max_buffered_bytes`.
   - `pace` waits while more is held than all open imports together may: the lowest level at the start of one of them plus the allowance of each, but at most those 90 %. At the start of the wait it flushes the database, and then the measurements of the import once a second, because others write to them too.
-  - `finish_import` gives up the allowance and flushes what the import wrote. When the WAL took every row it does not wait; with `queued` that says as little about the disk as the answer to any write. Else it waits for the flushes with rows that the WAL does not have, and fails when one of them failed, also when that flush stored a part. Flushes without rows of the import do not count.
+  - `finish_import` gives up the allowance, flushes what the import wrote and waits until all of it is in files, with a WAL too, so a query after the answer finds the rows. It fails when a flush with rows of the import failed, also an earlier one, also when that flush stored a part; the text says whether the WAL accepted the rows. That does not promise that they are stored later: with `queued` the WAL can still fail to write them. `pace` fails early only for rows that the WAL does not have. Flushes without rows of the import do not count. Go waits for flushes that were queued before only when the import wrote rows without a WAL copy. **[diff]**
   - An import belongs to one task. The write slots (`import_write_concurrency`) are the import unit's.
 - lifecycle: the app calls `Buffer.close` when no request runs any more, before the WAL's stop and before it cancels any task. A store on the network fails in a cancelled scope.
 

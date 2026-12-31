@@ -3,7 +3,7 @@
 Reference: Go Arc at commit 047188b2 (`internal/backup`, `internal/api/backup_routes.go`, `cmd/arc/main.go`).
 **[run]** = observed by calling a build of that commit (local storage, single node). Untagged lines about Go are taken from the source only.
 
-Sections 1 to 3 describe Go's interface and files, which this port keeps so that each server can restore the other's backups. Sections 4 to 7 are the rules of this port. Nothing here is implemented yet.
+Sections 1 to 3 describe Go's interface and files, which this port keeps so that each server can restore the other's backups. Sections 4 to 7 are the rules of this port. Implemented so far, and not part of the server yet: listing, reading and deleting backups, their status, and the write check (slice 2).
 
 ## 1. API
 
@@ -61,7 +61,7 @@ Below `<local_path>/<id>/`, directories 0700 and files 0600 [run]:
 1. Take the only slot, choose the id, and check that the destination has room for everything.
 2. Flush the ingest buffer. Rows that were acknowledged before the request are in the backup; if the flush fails, so does the backup.
 3. Take `FileLocks.hold("")`, with a limit. Read and decode every compaction manifest, **then** finish interrupted compactions, with `OpenJobs.sync` before and after. (Recovery sets a damaged manifest aside, and a check after it would find nothing wrong.)
-4. List the data files, leave out those in `OpenJobs.hidden("")` (a delete has replaced them but not removed them yet) and the notes about them in `_delete_retired/`, and hard-link the others into `_backup_links/<id>/`. Then flush again and link the schema anchors: ingest stores a file before its anchor, so an anchor taken first could lack a column. Copy the manifests that are left. Release the hold.
+4. List the data files, leave out those in `OpenJobs.hidden("")` (a delete has replaced them, or retention is removing them; it fails with `Busy` until the server lets queries read, and then so does the backup) and the notes about them in `_delete_retired/`, and hard-link the others into `_backup_links/<id>/`. Then flush again and link the schema anchors: ingest stores a file before its anchor, so an anchor taken first could lack a column. Copy the manifests that are left. Release the hold.
 5. Copy from the links, computing SHA-256, and compare each size with the listing. Remove the links.
 6. Copy `arc.db` and the configuration.
 7. Sync every file and directory. Write `manifest-files.json`, then `manifest.json` (to a temporary name, synced, renamed), then `index.json` with `"complete"`.
@@ -81,7 +81,7 @@ Below `<local_path>/<id>/`, directories 0700 and files 0600 [run]:
 
 **Failure.** The backup fails if any requested part is missing: a file that cannot be read, `arc.db`, or the configuration file when the server was started with one. It then removes its own directory, so nothing is left to list or restore. After a kill there is a directory with `index.json` at `"started"` and no manifest; it appears in `incomplete_runs`, cannot be restored, and can be deleted. Links are removed at the next start.
 
-**Delete** removes `manifest.json` first, so a delete that stops half way leaves no backup that looks complete.
+**Delete** removes `manifest.json` first and makes that durable, so a delete that stops half way leaves no backup that looks complete. `index.json` goes last, so that the list shows what a delete left as an incomplete run. It also removes what an unfinished upload left (`*.part`), and the empty directories. It never follows a link out of the backup. As in Go Arc, the list hides a backup directory that is a link, but its detail can be read by id: whoever can put a link there can also change the manifest. A file that listings hide stays, and the log names the backup: so a backup writes its files as uploads, never with `Storage.write`, whose `.arc-*.tmp` nothing can list.
 
 ## 5. Restoring data
 
@@ -116,7 +116,7 @@ Steps:
 5. **List the files again**, because ingest went on until step 3. Repeat the check for duplicates, and decide now what to remove and what happens to the anchors. Copy the anchors and notes that will change to `_restore_old/<id>/`.
 6. Write the journal `_restore_state/<id>.json`, and a second copy of it in `_restore_old/<id>/`, both with a checksum: files to publish, `arc.db` and the configuration, each with path, size and SHA-256; files to remove; notes in `_delete_retired/` to remove; anchors. Write it under a temporary name, sync, rename, sync the directory. If that fails, remove it and sync before anything is undone; if this fails too, it counts as an error after the journal. **From here on the restore will be completed; before this point it has changed nothing.**
 7. Remove the notes, rename the staged files into place, write the anchors, move the old files to `_restore_old/<id>/` (`replace`), rename the staged `arc.db`, and replace the configuration last. Sync.
-8. Remove the journal and sync its directory. Only then: `unseal(seal, true)`, `OpenJobs.sync`, `OpenJobs.open`, release the hold, and remove the staging directory and `_restore_old/<id>/`. Queries come after `unseal`, which makes ingest read the anchors again.
+8. Remove the journal and sync its directory. Only then: `unseal(seal, true)`, `OpenJobs.show` for the published files (a stopped retention run can have hidden them), `OpenJobs.sync`, `OpenJobs.open`, release the hold, and remove the staging directory and `_restore_old/<id>/`. Queries come after `unseal`, which makes ingest read the anchors again.
 
 **Notes.** One in `_delete_retired/` names a file that a finished row delete still has to remove, and hides it from queries. It is removed only if its file is published by this restore or kept by `replace`: otherwise that task would delete a restored file. With `merge` and `append`, a hidden file that is still there keeps its note, or its rows would come back beside those of its replacement. Its functions are lifecycle's (`pkg/storage/retired.blood`).
 
@@ -193,6 +193,8 @@ The current file is kept as `arc.toml.before-restore-<id>`, created with mode 06
 | `append` | 400 | available |
 | Text of the 400 for another `mode` | names `merge`, and `replace` for cluster nodes only | names the three modes |
 | Delete of a backup | leaves its empty directories [run] | removes them |
+| JSON nested deeper than 128 in a manifest | read, up to 10,000 | cannot be read, so the list fails |
+| Delete that stops half way | the list may show nothing of what is left | shown as an incomplete run |
 | Compaction manifests of a backup | restored | settled during the restore |
 | Staged `arc.db` that is damaged | set aside, the old one is used | the server does not start |
 | `arc.db` check | `quick_check` | `integrity_check` |

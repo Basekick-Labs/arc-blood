@@ -1,0 +1,125 @@
+// What a delete does in which order, and what it leaves when a step fails.
+namespace backup
+
+struct Calls { log: Vec<str>, broken: str }
+
+fn note(c: std.sync.Shared<std.sync.Mutex<Calls>>, call: str) fails { storage.Error } {
+    let broken = c.with_mutex { mut s => { s.log.push(call.clone()); s.broken == call } }
+    if broken { fail storage.Error { kind: .Denied, text: "$call: permission denied" } }
+}
+
+fn calls_of(c: std.sync.Shared<std.sync.Mutex<Calls>>) -> str { c.with_mutex { mut s => { let out = std.text.join(s.log, " "); s.log = []; out } } }
+
+/// Writes down the calls that change something, and fails the one that is `broken`.
+layer Watched(move c: std.sync.Shared<std.sync.Mutex<Calls>>): storage.Storage needs { storage.Storage } {
+    fn delete(on: storage.StoreId, key: str) fails { storage.Error } { note(c, "delete:${short(key)}")?; storage.Storage.delete(on, key)? }
+    fn sync_removed(on: storage.StoreId, keys: [str]) fails { storage.Error } { note(c, "sync:${short(keys[0])}")?; storage.Storage.sync_removed(on, keys)? }
+    fn delete_staged(on: storage.StoreId, key: str) fails { storage.Error } { note(c, "staged:${short(key)}")?; storage.Storage.delete_staged(on, key)? }
+    fn delete_batch(on: storage.StoreId, keys: [str]) -> Vec<storage.KeyFailure> fails { storage.Error } {
+        let failed: Vec<storage.KeyFailure> = []
+        for k in keys {
+            match try note(c, "batch:${short(k)}") {
+                .Ok(_) => storage.Storage.delete(on, k)?
+                .Err(e) => failed.push(storage.KeyFailure { key: k.clone(), error: e.clone() })
+            }
+        }
+        failed
+    }
+    fn read(on: storage.StoreId, key: str) -> Vec<u8> fails { storage.Error } {
+        if (try note(c, "read:${short(key)}")).is_err() { return std.bytes.of_str("garbled") }
+        storage.Storage.read(on, key)?
+    }
+    ..
+}
+
+fn short(key: str) -> str { if key.starts_with(ID) { key[ID.len() + 1..key.len()].clone() } else { "probe" } }
+
+fn lines(out: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> str { out.with_mutex { mut l => std.text.join(l, "\n") } }
+
+layer Lines(out: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        if level == .Warn { out.with_mutex { mut l => l.push(msg.clone()) } }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move _open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move _open) }
+}
+
+test "a delete removes the manifest first and the index last, and can go on after a failure" {
+    provide { std.sys.Host, std.Log.Null } {
+        let steps: Vec<str> = ["delete:manifest.json", "sync:manifest.json", "batch:data/s/cpu/x.parquet", "batch:manifest-files.json", "batch:metadata/arc.db", "staged:data/s/cpu/y.parquet", "delete:index.json"]
+        for i in 0..steps.len() + 1 {
+            let broken = if i == 0 { "" } else { steps[i - 1].clone() }
+            let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+            defer tmp.close() ?? ()
+            let dir = tmp.path().clone()
+            let c: std.sync.Shared<std.sync.Mutex<Calls>> = std.sync.Shared.new_mutex(Calls { log: [], broken: broken.clone() })
+            defer std.sync.Shared.release_mutex(move c)
+            provide { storage.Storage.Local(local(dir)), Watched(std.sync.Shared.share(c)), Operations.Live, server.Gate.Open, Unit } {
+                for f in ["data/s/cpu/x.parquet", "manifest-files.json", "metadata/arc.db"] { put("$ID/$f", "x")? }
+                put("$ID/index.json", "{\"backup_id\":\"$ID\",\"created_at\":\"2024-01-01T00:00:00Z\"}")?
+                put("$ID/manifest.json", manifest(ID, ""))?
+                std.sys.write_text("$dir/$ID/data/s/cpu/y.parquet.part", "x")?
+                let answer = ask("DELETE", "/$ID")
+                if broken.is_empty() {
+                    assert answer.starts_with("200") && calls_of(c) == "read:manifest.json ${std.text.join(steps, " ")}"
+                } else {
+                    assert answer == "503 {\"error\":\"could not delete backup $ID from the backup destination (unreachable, or a file could not be deleted); run the delete again\",\"target\":\"\",\"targets\":[\"\"]}"
+                    // It is in the list still: complete, or as a run that did not finish.
+                    let list = ask("GET", "")
+                    assert list.contains(ID) && list.contains("incomplete_runs") == (broken != steps[0])
+                    c.with_mutex { mut s => s.broken = "" }
+                    assert ask("DELETE", "/$ID").starts_with("200")
+                }
+                assert !std.sys.Fs.exists("$dir/$ID")?
+            }
+        }
+    }
+}
+
+test "a file that nobody lists keeps the directory, and the log says so" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let dir = tmp.path().clone()
+        let out: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+        defer { out.release_mutex() }
+        provide { Lines(out), storage.Storage.Local(local(dir)), Operations.Live, server.Gate.Open, Unit } {
+            put("$ID/manifest.json", manifest(ID, r#","owner_instance_id":"11111111-1111-4111-8111-111111111111""#))?
+            std.sys.write_text("$dir/$ID/.arc-1-2-0.tmp", "x")?
+            assert ask("DELETE", "/$ID").starts_with("200") && std.sys.Fs.exists("$dir/$ID/.arc-1-2-0.tmp")?
+            assert lines(out).contains("written by a different Arc instance") && lines(out).contains("its directory still has files")
+        }
+    }
+}
+
+test "every route is for administrators" {
+    provide { std.sys.MemFs, std.sys.Random.Live, NewYear, std.Log.Null, storage.Storage.Local(local("/b")), Operations.Live, Unit } {
+        let routes = server.collect_routes()?
+        assert routes.all().len() == 6
+        for r in routes.all() { assert r.access == .Admin && !r.inline }
+    }
+}
+
+test "the write check compares what it reads, and says when it cannot delete" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (broken, want) in [("", r#""status":"ok","checked_at""#), ("delete:probe", r#""status":"ok","delete_refused":true"#), ("read:probe", r#""status":"failed","class":"error","error":"compare failed (error)""#)] {
+            let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+            defer tmp.close() ?? ()
+            let dir = tmp.path().clone()
+            let c: std.sync.Shared<std.sync.Mutex<Calls>> = std.sync.Shared.new_mutex(Calls { log: [], broken: broken.clone() })
+            defer std.sync.Shared.release_mutex(move c)
+            provide { storage.Storage.Local(local(dir)), Watched(std.sync.Shared.share(c)), Operations.Live, server.Gate.Open, Unit } {
+                assert ask("POST", "/targets/check").contains(want)
+                assert std.sys.Fs.exists("$dir/$CHECK_DIR")? == (broken == "delete:probe")
+            }
+        }
+    }
+}
+
+test "a write check removes at most 100 old files" {
+    provide { std.sys.MemFs, std.sys.Random.Live, NewYear, std.Log.Null, storage.Storage.Local(local("/b")), Operations.Live } {
+        for i in 0..103 { put("$CHECK_DIR/$i-x.probe", "x")? }
+        assert check_destination().status == "ok" && storage.Storage.list_keys(STORE, "$CHECK_DIR/")?.len() == 3
+    }
+}

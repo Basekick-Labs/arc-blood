@@ -1,11 +1,5 @@
 namespace lifecycle
 
-/// Files that one statement counts. A wide file costs memory for its columns, however few rows it has.
-const COUNT_GROUP: u64 = 64
-
-/// Where earlier row deletes note the files that they replaced.
-const RETIRED_ROOT: str = "_delete_retired"
-
 /// Why a row delete ended before it changed anything: the answer to the client.
 pub struct DeleteRefused { pub status: u16, pub text: str }
 
@@ -19,26 +13,46 @@ struct DataFile { key: str, path: str }
 /// `scanFiles` in `internal/api/delete.go`. Unlike Go Arc it does not leave out files by the time in
 /// their path, so it reads more files. It can also find more rows; `docs/spec/lifecycle.md` says when.
 pub fn affected_files(database: str, measurement: str, condition: str, cancel: server.Cancel) -> Vec<AffectedFile>
-    needs { Store, RowCounts, storage.Storage, std.Log } fails { DeleteRefused }
+    needs { Store, RowCounts, query.Anchors, storage.Storage, compaction.OpenJobs, compaction.Readers, std.Log } fails { DeleteRefused }
 {
-    let keys = Store.list("$database/$measurement/", NO_DEADLINE) catch { e => fail not_found_files("failed to list files: ${full(e)}") }
-    // Leaving one out would leave rows behind that the answer calls deleted.
-    let unusable = Store.list_unusable("$database/$measurement/", NO_DEADLINE) catch { e => fail not_found_files("failed to list files: ${full(e)}") }
-    for path in unusable { if is_lost_data(path) { fail not_found_files("the name of ${gocompat.quote(path)} is not valid UTF-8") } }
-    let files: Vec<DataFile> = []
-    for key in keys {
-        if !is_parquet(key) { continue }
-        let path = query_path(key) catch { e => fail not_found_files("listed file ${gocompat.quote(std.bytes.of_str(key).view_of())} has no usable storage path: ${e.text}") }
-        files.push(DataFile { key: key.clone(), path })
-    }
-    let current = without_replaced(files, cancel)?
-    [AffectedFile { key: current[f.file].key.clone(), rows: f.rows } for f in count_matching(current, condition, cancel)?]
+    // Like a query: no job removes a file that is being counted.
+    let reading = compaction.Readers.enter(["$database/$measurement/"])
+    defer compaction.Readers.leave(move reading)
+    let files = current_files(database, measurement, cancel)?
+    [AffectedFile { key: files[f.file].key.clone(), rows: f.rows } for f in count_matching(Table { database: database.clone(), measurement: measurement.clone() }, query.Anchors.resolve(database, measurement), files, condition, cancel)?]
 }
 
-/// Whether `Store.list` left this out although Go Arc lists it: a data file whose name is not UTF-8,
-/// or a directory with such a name, which can hold some. Both servers skip the other unusable files,
-/// such as hidden ones. The bytes that are not UTF-8 are shown as U+FFFD.
-fn is_lost_data(path: str) -> bool { path.contains("\u{fffd}") && (is_parquet(path) || path.ends_with(UNLISTED_DIR)) }
+/// The files that hold each row of the measurement once.
+fn current_files(database: str, measurement: str, cancel: server.Cancel) -> Vec<DataFile>
+    needs { Store, RowCounts, storage.Storage, compaction.OpenJobs, std.Log } fails { DeleteRefused }
+{
+    let prefix = "$database/$measurement/"
+    loop {
+        let view = compaction.OpenJobs.view(prefix)
+        if view.refuse is .Some(why) { fail DeleteRefused { status: 503, text: "Delete rejected: $why" } }
+        let keys = Store.list(prefix, NO_DEADLINE) catch { e => fail not_found_files("failed to list files: ${full(e)}") }
+        // Leaving one out would leave rows behind that the answer calls deleted.
+        let unusable = Store.list_unusable(prefix, NO_DEADLINE) catch { e => fail not_found_files("failed to list files: ${full(e)}") }
+        for path in unusable { if is_out_of_reach(path) { fail not_found_files("queries read ${gocompat.quote(path)}, but a delete cannot change a file with this name") } }
+        if compaction.OpenJobs.view(prefix) == view {
+            let files: Vec<DataFile> = []
+            for key in keys {
+                // DuckDB finds no file whose name ends with `.PARQUET`.
+                if !key.ends_with(".parquet") || view.excluded.contains(key) { continue }
+                let path = query_path(key) catch { e => fail not_found_files("listed file ${gocompat.quote(std.bytes.of_str(key).view_of())} has no usable storage path: ${e.text}") }
+                files.push(DataFile { key: key.clone(), path })
+            }
+            return without_replaced(files, cancel)?
+        }
+        // A job began or ended meanwhile.
+        if is_ending(cancel) { fail stopping() }
+    }
+}
+
+/// Whether a query reads this, or could, although `Store.list` left it out: DuckDB also finds hidden
+/// files. Of a directory whose name is not UTF-8 nobody can tell. The bytes that are not UTF-8 are
+/// shown as U+FFFD.
+fn is_out_of_reach(path: str) -> bool { path.ends_with(".parquet") || (path.contains("\u{fffd}") && path.ends_with(UNLISTED_DIR)) }
 
 fn not_found_files(reason: str) -> DeleteRefused needs { storage.Storage } {
     DeleteRefused { status: 500, text: "Failed to find affected files: ${client_text(reason)}" }
@@ -55,26 +69,6 @@ fn client_text(reason: str) -> str needs { storage.Storage } {
     if root.is_empty() { text } else { text.replace(root, "") }
 }
 
-/// The key of the note that `key` was replaced.
-fn retired_key(key: str) -> str {
-    let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(key).view_of()))
-    "$RETIRED_ROOT/${hash[0..32]}.json"
-}
-
-/// Whether the note is about this file. Another text in its place must not hide data, so a field of
-/// another type spoils it, as in Go Arc (`ParseRetiredRecord` and `retiredRecords`).
-fn names_file(note: [u8], key: str) -> bool {
-    let fields = [
-        gocompat.BodyField { name: "v", go_name: "Version", kind: .Int }, gocompat.BodyField { name: "path", go_name: "Path", kind: .Str },
-        gocompat.BodyField { name: "replaced_by", go_name: "ReplacedBy", kind: .Str }, gocompat.BodyField { name: "at", go_name: "At", kind: .Str },
-    ]
-    if !key.ends_with(".parquet") || key.contains("\\") { return false }
-    match try gocompat.parse_body("application/json", note, "retiredRecord", fields) {
-        .Ok(b) => b.str("path") == .Some(key.clone()) && match b.str("at") { .Some(at) => (try std.time.parse_rfc3339(at)) is .Ok(_), .None => true },
-        .Err(_) => false,
-    }
-}
-
 /// Leaves out files that an earlier delete replaced and could not remove: their rows would count
 /// twice, and deleted ones would come back. Such a file has a note, or a rewrite with fewer rows
 /// next to it.
@@ -82,16 +76,16 @@ fn without_replaced(files: Vec<DataFile>, cancel: server.Cancel) -> Vec<DataFile
     needs { Store, RowCounts, storage.Storage, std.Log } fails { DeleteRefused }
 {
     let notes: Set<str> = Set.new()
-    match try Store.list("$RETIRED_ROOT/", NO_DEADLINE) {
+    match try Store.list("${storage.RETIRED_ROOT}/", NO_DEADLINE) {
         .Ok(keys) => for key in keys { notes.insert(key.clone()) },
         .Err(e) => std.Log.warn("Cannot read the list of replaced files; only their names tell them apart", [.Str("error", full(e))]),
     }
     let kept: Vec<DataFile> = []
     for f in files {
-        let note = retired_key(f.key)
+        let note = storage.retired_key(f.key)
         if notes.contains(note) {
             let about_it = match try Store.read(note, NO_DEADLINE) {
-                .Ok(text) => names_file(text, f.key),
+                .Ok(text) => storage.parse_retired(note, text) is .Some(_),
                 .Err(e) => {
                     std.Log.warn("Cannot read the note about a replaced file; only its name tells", [.Str("record", note), .Str("error", full(e))])
                     false
@@ -119,8 +113,8 @@ fn without_replaced(files: Vec<DataFile>, cancel: server.Cancel) -> Vec<DataFile
         let family = storage.strip_rewrite_suffix(kept[members[0]].key)
         let counted = RowCounts.stored([kept[i].path.clone() for i in members], cancel) catch {
             CountError.Stopped => fail stopping(),
-            CountError.Binder { text } => fail not_found_files("count the rows of $family and its rewrites: $text"),
             CountError.Failed { text } => fail not_found_files("count the rows of $family and its rewrites: $text"),
+            _ => fail not_found_files("count the rows of $family and its rewrites"),
         }
         let rows: Vec<i64> = Vec.filled(members.len(), -1)
         for c in counted { rows[c.file] = c.rows }
@@ -144,98 +138,52 @@ fn without_replaced(files: Vec<DataFile>, cancel: server.Cancel) -> Vec<DataFile
     current
 }
 
-/// The state of `count_matching`. `donor` are files that fit the condition: read together with
-/// them, a file without one of its columns has NULL there.
-struct Counting { found: Vec<FileRows> = [], donor: Vec<u64> = [], unfit: Vec<u64> = [] }
-
-/// Counts in groups. A group that does not fit the condition is counted again together with a donor.
-/// When no file fits at all, nothing matches. Go Arc: `countInChunks` in `internal/api/delete_window.go`.
-fn count_matching(files: Vec<DataFile>, condition: str, cancel: server.Cancel) -> Vec<FileRows>
+/// The rows of each file that a query with the same condition returns. A condition that fits no file,
+/// such as one with a column that none has, matches nothing.
+fn count_matching(table: Table, anchor: Option<str>, files: Vec<DataFile>, condition: str, cancel: server.Cancel) -> Vec<FileRows>
     needs { Store, RowCounts, storage.Storage } fails { DeleteRefused }
 {
-    let c = Counting {}
-    let all: Vec<u64> = [i for i: u64 in 0..files.len()]
-    for group in groups_of(all) {
-        match try count_group(files, group, [], condition, cancel) {
-            .Ok(found) => {
-                c.found.append_cloned(found)
-                if c.donor.is_empty() { c.donor = group.clone() }
+    if files.is_empty() { return [] }
+    let found = RowCounts.matching(table, anchor, [f.path.clone() for f in files], condition, cancel) catch {
+        CountError.NoColumn => return [],
+        CountError.Stopped => fail stopping(),
+        CountError.Refused { text } => fail refused(400, "the WHERE clause cannot be used: $text"),
+        CountError.Hidden { column } => fail refused(400, "a column of the table is named ${gocompat.quote(std.bytes.of_str(column).view_of())}, which is DuckDB's own name for the place of a row; such a table cannot be deleted from by rows"),
+        CountError.Binder { text } => {
+            let kinds = RowCounts.one_per_schema([f.path.clone() for f in files], cancel) catch {
+                CountError.Stopped => fail stopping(),
+                CountError.Failed { text } => fail not_found_files("could not read the columns of the table: $text"),
+                _ => fail not_found_files("could not read the columns of the table"),
             }
-            .Err(.Binder { .. }) => c.unfit.append_cloned(group),
-            .Err(.Stopped) => fail stopping(),
-            // One bad file fails the whole group: find it.
-            .Err(.Failed { .. }) => count_each(files, group, false, condition, cancel, mut c)?,
-        }
-    }
-    if c.donor.is_empty() && !c.unfit.is_empty() {
-        let left = std.mem.replace(mut c.unfit, [])
-        count_each(files, left, false, condition, cancel, mut c)?
-    }
-    if !c.donor.is_empty() {
-        for group in groups_of(c.unfit) {
-            match try count_group(files, group, c.donor, condition, cancel) {
-                .Ok(found) => c.found.append_cloned(found),
-                .Err(.Stopped) => fail stopping(),
-                .Err(_) => count_each(files, group, true, condition, cancel, mut c)?,
-            }
-        }
-    }
-    c.found.sort_by(|a, b| a.file.cmp(b.file))
-    c.found
-}
-
-/// Counts files one by one, with the donor or without.
-fn count_each(files: Vec<DataFile>, group: [u64], with_donor: bool, condition: str, cancel: server.Cancel, mut c: Counting)
-    needs { Store, RowCounts, storage.Storage } fails { DeleteRefused }
-{
-    let donor: Vec<u64> = if with_donor { c.donor.clone() } else { [] }
-    for i in group {
-        match try count_group(files, [i], donor, condition, cancel) {
-            .Ok(found) => {
-                c.found.append_cloned(found)
-                if c.donor.is_empty() { c.donor = [i] }
-            }
-            .Err(.Stopped) => fail stopping(),
-            .Err(.Binder { text }) => {
-                if with_donor { fail refused(400, "the WHERE clause cannot be applied to ${files[i].key}, even read together with files it can be applied to: $text") }
-                c.unfit.push(i)
-            }
-            .Err(.Failed { text }) => {
-                // The donor may be what broke.
-                if with_donor {
-                    match try count_group(files, c.donor, [], condition, cancel) {
-                        .Err(.Failed { text }) => fail uncounted(files[c.donor[0]].key, text),
-                        .Err(.Stopped) => fail stopping(),
-                        _ => {}
-                    }
+            for kind in kinds {
+                let f = files[kind.file]
+                match try RowCounts.matching(table, .None, [f.path.clone()], condition, cancel) {
+                    .Err(.NoColumn) | .Err(.Binder { .. }) => {}
+                    .Err(.Stopped) => fail stopping(),
+                    .Err(.Failed { text }) => fail uncounted(f.key, text),
+                    _ => fail refused(400, "the WHERE clause fits ${f.key}, but not the table, whose columns have the types of all files: $text"),
                 }
-                fail uncounted(files[i].key, text)
             }
+            return []
+        }
+        CountError.Failed { text } => {
+            // The message does not always say which file it is.
+            for f in files {
+                match try RowCounts.matching(table, .None, [f.path.clone()], condition, cancel) {
+                    .Err(.Failed { text }) => fail uncounted(f.key, text),
+                    .Err(.Stopped) => fail stopping(),
+                    _ => {}
+                }
+            }
+            fail not_found_files("could not count the rows of the table: $text")
         }
     }
+    found.sort_by(|a, b| a.file.cmp(b.file))
+    found
 }
 
 /// A file that cannot be read stops the delete: it could hold rows that match.
 fn uncounted(key: str, text: str) -> DeleteRefused needs { Store, storage.Storage } {
     if !(Store.exists(key, NO_DEADLINE) ?? true) { return refused(503, "files changed under the delete while it counted them: $key; retry shortly") }
     not_found_files("could not count the rows of $key: $text")
-}
-
-fn groups_of(files: [u64]) -> Vec<Vec<u64>> {
-    let groups: Vec<Vec<u64>> = []
-    let from: u64 = 0
-    while from < files.len() {
-        let end = std.num.min(from + COUNT_GROUP, files.len())
-        groups.push([f for f in files[from..end]])
-        from = end
-    }
-    groups
-}
-
-/// The matching rows of `wanted`, read together with `donor`, whose own rows do not count here.
-fn count_group(files: Vec<DataFile>, wanted: [u64], donor: [u64], condition: str, cancel: server.Cancel) -> Vec<FileRows> needs { RowCounts } fails { CountError } {
-    let read: Vec<u64> = [f for f in wanted]
-    for f in donor { read.push(f) }
-    let answer = RowCounts.matching([files[i].path.clone() for i in read], condition, cancel)?
-    [FileRows { file: read[r.file], rows: r.rows } for r in answer if r.file < wanted.len()]
 }
