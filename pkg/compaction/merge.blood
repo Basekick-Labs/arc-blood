@@ -1,0 +1,81 @@
+/// The DuckDB side of a job: what its inputs hold, and the statement that merges them.
+namespace compaction
+
+/// Text and epoch microseconds in "time" become TIMESTAMPTZ, the type ingest writes. A partition
+/// can hold files of both kinds, and they would not merge otherwise.
+priv const TIME: str = "COALESCE(TRY_CAST(\"time\" AS TIMESTAMPTZ), make_timestamptz(TRY_CAST(\"time\" AS BIGINT)))"
+
+/// The same rows in the same form for every reader: names decide the columns, and directory names
+/// such as `a=b` add none.
+priv fn read_files(paths: [str]) -> str {
+    let quoted: Vec<str> = []
+    for p in paths { quoted.push(duckdb.literal(p)) }
+    "read_parquet([${std.text.join(quoted, ", ")}], hive_partitioning=false, union_by_name=true)"
+}
+
+/// The merge without removal of repeated rows. `keys` may be empty: rows then keep the order of the
+/// files. Otherwise they are sorted as ingest sorts them, by the keys within each hour.
+pub fn merge_statement(paths: [str], keys: [str], output: str) -> str {
+    let order: Vec<str> = []
+    if !keys.is_empty() && keys[0] != "time" { order.push("epoch_us(\"time\") // 3600000000") }
+    for k in keys { order.push(duckdb.identifier(k)) }
+    let by = if order.is_empty() { "" } else { " ORDER BY ${std.text.join(order, ", ")}" }
+    let rows = "SELECT * FROM (SELECT * REPLACE ($TIME AS \"time\") FROM ${read_files(paths)})$by"
+    "COPY ($rows) TO ${duckdb.literal(output)} (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL 3, ROW_GROUP_SIZE 122880)"
+}
+
+/// The columns of the merged files, as they are written.
+priv fn columns_of(conn: duckdb.Conn, paths: [str]) -> Vec<str>
+    needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error }
+{
+    let out: Vec<str> = []
+    let rows = duckdb.query(conn, "SELECT column_name FROM (DESCRIBE SELECT * FROM ${read_files(paths)})", .None)?
+    while duckdb.next(rows) is .Some(chunk) {
+        if chunk.columns[0].data is .Text { offsets, bytes } {
+            for i in 0..chunk.rows { out.push(std.text.from_utf8_lossy(bytes[offsets[i]..offsets[i + 1]])) }
+        }
+    }
+    duckdb.free(move rows)
+    out
+}
+
+/// DuckDB ignores the case of ASCII letters in column names.
+priv fn has_column(columns: [str], name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    for c in columns { if std.text.ascii_lower_str(c) == low { return true } }
+    false
+}
+
+/// The first and last time in a file, in microseconds, as the merge would write them. `.None` when
+/// it has no usable time, and so no row in the wrong place.
+priv fn time_range(conn: duckdb.Conn, path: str) -> Option<(i64, i64)>
+    needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error }
+{
+    if !has_column(columns_of(conn, [path.clone()])?, "time") { return .None }
+    // Not from the footers: a column of text has no times there.
+    let sql = "SELECT min(epoch_us(t)), max(epoch_us(t)) FROM (SELECT $TIME AS t FROM ${read_files([path.clone()])})"
+    let rows = duckdb.query(conn, sql, .None)?
+    let found: Option<(i64, i64)> = .None
+    while duckdb.next(rows) is .Some(chunk) {
+        if chunk.columns[0].is_null(0) || chunk.columns[1].is_null(0) { continue }
+        if chunk.columns[0].data is .Ints(first) && chunk.columns[1].data is .Ints(last) {
+            found = .Some((first[0], last[0]))
+        }
+    }
+    duckdb.free(move rows)
+    found
+}
+
+/// Refuses a database that would write other times or types than ingest does.
+priv fn check_settings(conn: duckdb.Conn) needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let sql = "SELECT 1 WHERE current_setting('TimeZone') = 'UTC' AND NOT current_setting('enable_geoparquet_conversion')::BOOLEAN"
+    let rows = duckdb.query(conn, sql, .None)?
+    let right = duckdb.next(rows) is .Some(_)
+    duckdb.free(move rows)
+    if !right {
+        fail duckdb.Error {
+            kind: .Invalid,
+            message: "the compaction database needs TimeZone = UTC and enable_geoparquet_conversion = false",
+        }
+    }
+}

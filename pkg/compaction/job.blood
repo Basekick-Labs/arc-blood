@@ -1,0 +1,397 @@
+/// One compaction job: merges files of a partition into one and deletes them.
+///
+/// The process can end at any point. Until the manifest is written nothing has changed; from then on
+/// `recover` finishes or undoes the job.
+namespace compaction
+
+pub struct JobSpec {
+    /// Also names the job's directory in `temp_dir`. See `job_id`.
+    pub id: str,
+    pub database: str,
+    pub measurement: str,
+    pub partition: str,
+    pub partition_time: std.time.Timestamp,
+    pub tier: Tier,
+    pub files: Vec<str>,
+    pub batch: u64,
+    /// On the same file system as the storage, the output is moved there instead of copied.
+    pub temp_dir: str,
+    /// Empty keeps the order of the files.
+    pub sort_keys: Vec<str> = ["time"],
+    /// Refuse files with rows outside the partition's hour or day.
+    pub check_window: bool = true,
+}
+
+@derive(Eq, Show)
+pub enum JobOutcome {
+    Merged,
+    /// The files are gone: another job was here first.
+    NoFiles,
+    /// No file has a column `time`. They were not written by ingest, and stay.
+    NoTimeColumn,
+    /// These files hold rows of another hour or day. Nothing was merged.
+    Misfiled(Vec<Misfiled>),
+    /// An unfinished job owns `file`. Nothing can be done before the next recovery, and trying with
+    /// fewer files would store rows twice.
+    Held { file: str },
+    /// `published` is false only when storage was not changed. Otherwise the manifest is there, and
+    /// the next recovery settles it; until then the files must not be tried again.
+    Failed { message: str, published: bool },
+}
+
+@derive(Eq, Show)
+pub struct Misfiled {
+    pub file: str,
+    pub first: std.time.Timestamp,
+    pub last: std.time.Timestamp,
+    /// The daily tier would refuse it too.
+    pub outside_day: bool,
+}
+
+@derive(Eq, Show)
+pub struct JobReport {
+    pub outcome: JobOutcome,
+    /// The key of the output. Empty before there is one.
+    pub output: str = "",
+    /// The files whose rows are in the output.
+    pub inputs: Vec<str> = [],
+    pub bytes_before: u64 = 0,
+    pub bytes_after: u64 = 0,
+    /// All inputs are deleted. When not, the manifest is still there.
+    pub inputs_deleted: bool = false,
+    /// What an operator should know although the job went on, for the log.
+    pub notes: Vec<str> = [],
+}
+
+/// What a failed step says.
+priv struct JobError { message: str }
+
+/// An input that was read, and what it was when it was.
+priv struct Input { key: str, path: str, stat: std.sys.Stat }
+
+/// Runs a job. `db` must have `TimeZone` UTC and `enable_geoparquet_conversion` false.
+///
+/// The caller must hold off every other job, DELETE and recovery on these files.
+pub fn run_job(spec: JobSpec, db: duckdb.Db) -> JobReport
+    needs { storage.Storage, storage.NameTime, duckdb.Native, std.sys.Fs, std.sys.Clock, std.sys.Poll }
+{
+    let report = JobReport { outcome: .NoFiles }
+    let dir = "${spec.temp_dir}/${spec.id}"
+    let outcome = try { run_in(spec, db, dir, mut report)? } catch {
+        JobError { message } => JobOutcome.Failed { message, published: false },
+    }
+    if (try std.sys.Fs.remove_tree(dir)) is .Err(e) {
+        report.notes.push("failed to remove temporary directory ${e.path}: ${e.kind}")
+    }
+    // Nothing was merged, so nothing was saved either.
+    if outcome is .NoTimeColumn || outcome is .Misfiled(_) { report.bytes_before = 0 }
+    report.outcome = outcome
+    report
+}
+
+priv fn run_in(spec: JobSpec, db: duckdb.Db, dir: str, mut report: JobReport) -> JobOutcome
+    needs { storage.Storage, storage.NameTime, duckdb.Native, std.sys.Fs, std.sys.Clock, std.sys.Poll }
+    fails { JobError }
+{
+    let held = files_in_manifests() catch {
+        storage.Error { text, .. } => fail JobError { message: "failed to read compaction manifests: $text" },
+    }
+    for f in spec.files { if (try held.binary_search(f)) is .Ok(_) { return .Held { file: f.clone() } } }
+
+    make_private_dir(dir)?
+    let found = find_inputs(spec.files, mut report)?
+    if found.is_empty() { return .NoFiles }
+    let inputs: Vec<Input> = []
+    for i in found {
+        if (try storage.validate_glob_safe(i.path)) is .Err(e) {
+            fail JobError {
+                message: "failed to compact files: compaction input path is not safe to interpolate into read_parquet: ${e.text}",
+            }
+        }
+        match parquet_fault(i.path) {
+            .Some(why) => report.notes.push("skipping corrupted file ${i.key}: $why"),
+            .None => inputs.push(i.clone()),
+        }
+    }
+    if inputs.is_empty() { fail JobError { message: "failed to compact files: no valid parquet files found" } }
+
+    let key = "${spec.partition}/${output_name(spec.measurement, spec.tier, spec.batch, next_stamp())}"
+    let made = "$dir/output.parquet"
+    if merge(spec, db, inputs, made, mut report)? is .Some(outcome) { return outcome }
+    let size = std.sys.Fs.stat(made) catch {
+        std.sys.IoError { kind, .. } => fail JobError { message: "failed to stat compacted file: $kind" },
+    }
+    report.bytes_after = size.len
+
+    // From here to the manifest nothing slow happens. The merge took long enough for a DELETE that
+    // did not wait: its rows would come back with the output.
+    for i in inputs {
+        if !same_file(i) { fail JobError { message: "failed to compact files: input ${i.key} changed during compaction" } }
+    }
+    match try storage.Storage.exists(.Hot, key) {
+        .Ok(false) => {},
+        .Ok(true) => fail JobError { message: "failed to upload compacted file: $key already exists" },
+        .Err(e) => fail JobError { message: "failed to upload compacted file: ${e.text}" },
+    }
+    report.output = key.clone()
+    report.inputs = inputs.map({ i => i.key.clone() })
+    let manifest = Manifest {
+        output_path: key.clone(),
+        output_size: size.len.to_i64(),
+        input_files: report.inputs.clone(),
+        database: spec.database.clone(),
+        measurement: spec.measurement.clone(),
+        partition_path: spec.partition.clone(),
+        partition_time: spec.partition_time,
+        tier: tier_name(spec.tier),
+        created_at: std.sys.Clock.wall(),
+        job_id: spec.id.clone(),
+    }
+    // If this fails the manifest can be there all the same. Recovery removes it: it has no output.
+    let record = write_manifest(manifest) catch {
+        storage.Error { text, .. } => fail JobError { message: "failed to write manifest: $text" },
+    }
+    // The output can be in place although the store reports a failure, and it can come and go with a
+    // power loss. So the manifest stays, whatever storage shows now.
+    if (try publish(made, key, size.len)) is .Err(e) {
+        return .Failed { message: "failed to upload compacted file: ${e.text}", published: true }
+    }
+    close_job(record, mut report)
+    .Merged
+}
+
+/// What follows a published output. A failure here is repaired by recovery, so the job succeeded.
+priv fn close_job(record: str, mut report: JobReport) needs { storage.Storage } {
+    let left: u64 = 0
+    for f in report.inputs {
+        if (try storage.Storage.delete(.Hot, f)) is .Err(e) {
+            report.notes.push("failed to delete old file $f: ${e.text}")
+            left += 1
+        }
+    }
+    report.inputs_deleted = left == 0
+    if left == 0 && (try storage.Storage.delete(.Hot, record)) is .Err(e) {
+        report.notes.push("failed to delete manifest after successful deletion: ${e.text}")
+    }
+    remove_empty_dirs(report.inputs)
+}
+
+/// Merges `inputs` into the local file `made`. `.Some` when the job ends without doing so.
+priv fn merge(spec: JobSpec, db: duckdb.Db, inputs: Vec<Input>, made: str, mut report: JobReport) -> Option<JobOutcome>
+    needs { duckdb.Native, std.sys.Poll } fails { JobError }
+{
+    // Its own connection, so that a setting made here ends with it.
+    let conn = duckdb.connect(db) catch {
+        duckdb.Error { message, .. } => fail JobError { message: "failed to compact files: failed to acquire compaction connection: $message" },
+    }
+    defer duckdb.release(move conn)
+    if (try check_settings(conn)) is .Err(e) { fail JobError { message: "failed to compact files: ${e.message}" } }
+    let paths = inputs.map({ i => i.path.clone() })
+
+    let columns: Option<Vec<str>> = .None
+    match try columns_of(conn, paths) {
+        .Ok(names) => {
+            // The exact name, as ingest writes it.
+            if !names.contains("time") { return .Some(.NoTimeColumn) }
+            columns = .Some(names)
+        },
+        // The merge will fail as well, and say why.
+        .Err(e) => report.notes.push("failed to read the columns of the inputs: ${e.message}"),
+    }
+    if spec.check_window {
+        let misfiled = misfiled_inputs(conn, spec, inputs) catch {
+            duckdb.Error { message, .. } => fail JobError {
+                message: "failed to compact files: check that the inputs belong to the partition: $message",
+            },
+        }
+        if !misfiled.is_empty() { return .Some(.Misfiled(misfiled)) }
+    }
+    let keys: Vec<str> = []
+    for k in spec.sort_keys {
+        if columns is .Some(names) && k != "time" && !has_column(names, k) {
+            report.notes.push("compacting without sort key $k: the files have no such column")
+        } else {
+            keys.push(k.clone())
+        }
+    }
+    let done = try {
+        if keys.is_empty() { let _ = duckdb.exec(conn, "SET SESSION preserve_insertion_order = true", .None)? }
+        let _ = duckdb.exec(conn, merge_statement(paths, keys, made), .None)?
+    }
+    if done is .Err(e) { fail JobError { message: "failed to compact files: failed to execute compaction query: ${e.message}" } }
+    .None
+}
+
+priv fn misfiled_inputs(conn: duckdb.Conn, spec: JobSpec, inputs: Vec<Input>) -> Vec<Misfiled>
+    needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error }
+{
+    let hour: i64 = 3_600_000_000
+    let start = spec.partition_time.ns / 1000
+    let end = start + (match spec.tier { .Hourly => hour, .Daily => 24 * hour })
+    let day = std.i64.div_floor(start, 24 * hour) * 24 * hour
+    let out: Vec<Misfiled> = []
+    for i in inputs {
+        let .Some((first, last)) = time_range(conn, i.path)? else { continue }
+        if first >= start && last < end { continue }
+        out.push(Misfiled {
+            file: i.key.clone(),
+            first: from_micros(first),
+            last: from_micros(last),
+            outside_day: first < day || last >= day + 24 * hour,
+        })
+    }
+    out
+}
+
+/// Times before 1677 or after 2262 become the nearest one a timestamp can hold.
+priv fn from_micros(us: i64) -> std.time.Timestamp {
+    let ns = us.checked_mul(1000) catch { std.Overflow { .. } => if us < 0 { i64.MIN } else { i64.MAX } }
+    std.time.Timestamp { ns }
+}
+
+priv fn tier_name(tier: Tier) -> str { match tier { .Hourly => "hourly", .Daily => "daily" } }
+
+priv fn next_stamp() -> i64 needs { storage.NameTime, std.sys.Clock } {
+    storage.NameTime.after(std.sys.Clock.wall()).ns
+}
+
+/// The files that are there, in the order given. A key that occurs twice is read once.
+priv fn find_inputs(files: [str], mut report: JobReport) -> Vec<Input>
+    needs { storage.Storage, std.sys.Fs } fails { JobError }
+{
+    let out: Vec<Input> = []
+    let sorted = files.to_vec()
+    sorted.sort()
+    let seen: Vec<bool> = Vec.filled(sorted.len(), false)
+    for key in files {
+        let at = sorted.binary_search(key) ?? 0
+        if seen[at] { continue }
+        seen[at] = true
+        let path = match try storage.object_uri(.Hot, key) {
+            .Ok(p) => p,
+            .Err(e) => {
+                if e.kind != .InvalidPath { fail JobError { message: "failed to download files: ${e.text}" } }
+                report.notes.push("skipping an input whose key can never be used: ${e.text}")
+                continue
+            },
+        }
+        match try stat_file(path) {
+            .Ok(stat) => {
+                if stat.kind != .File {
+                    fail JobError { message: "failed to download files: local compaction input $path is not a regular file" }
+                }
+                report.bytes_before += stat.len
+                out.push(Input { key: key.clone(), path, stat })
+            },
+            .Err(e) => if e.kind != .NotFound {
+                fail JobError { message: "failed to download files: failed to stat $path: ${e.kind}" }
+            },
+        }
+    }
+    out
+}
+
+/// Follows a link, as DuckDB does when it reads the file.
+priv fn stat_file(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+priv fn same_file(i: Input) -> bool needs { std.sys.Fs } {
+    (try stat_file(i.path)) is .Ok(now) && now.file_id() == i.stat.file_id() && now.len == i.stat.len
+        && now.modified == i.stat.modified
+}
+
+/// Why a file is no Parquet file, from its first and last bytes: reading all of it would take as much
+/// memory as the merge.
+priv fn parquet_fault(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let len = std.sys.Fs.size(fd)?
+        if len < 12 { return .Some("file too small to be valid parquet ($len bytes)") }
+        let head = std.sys.Fs.read_exact_at(fd, 0, 4)?
+        if head != b"PAR1" { return .Some("invalid parquet magic header: got ${gocompat.quote(head)}") }
+        let foot = std.sys.Fs.read_exact_at(fd, len - 4, 4)?
+        if foot != b"PAR1" { return .Some("invalid parquet magic footer: got ${gocompat.quote(foot)}") }
+        .None
+    } catch { std.sys.IoError { kind, .. } => .Some("failed to read file: $kind") }
+}
+
+priv fn make_private_dir(dir: str) needs { std.sys.Fs } fails { JobError } {
+    let made = try {
+        for i in 1..dir.len() {
+            if dir.byte(i) == '/' { private_dir(dir[0..i])? }
+        }
+        private_dir(dir)?
+    }
+    if made is .Err(e) { fail JobError { message: "failed to create temp directory: mkdir ${e.path}: ${e.kind}" } }
+}
+
+priv fn private_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(e) {
+        if (try stat_file(dir)) is .Ok(st) && st.kind == .Dir { return }
+        fail e
+    }
+}
+
+priv const COPY_CHUNK: u64 = 1_048_576
+
+/// Moves the output into storage, or copies it when it is on another file system, and checks that all
+/// of it arrived.
+priv fn publish(made: str, key: str, size: u64) needs { storage.Storage, std.sys.Fs } fails { storage.Error } {
+    match try storage.Storage.adopt(.Hot, key, made) {
+        .Ok(_) => {},
+        .Err(e) => {
+            if e.kind != .Unsupported { fail e }
+            copy_into(made, key, size)?
+        },
+    }
+    let stored = storage.Storage.size(.Hot, key)?
+    if stored != .Some(size) {
+        fail storage.Error { kind: .Other, text: "$key has ${stored ?? 0} bytes in storage instead of $size" }
+    }
+}
+
+priv fn copy_into(made: str, key: str, size: u64) needs { storage.Storage, std.sys.Fs } fails { storage.Error } {
+    let opened = try std.sys.Fs.open(made, .Read)
+    let fd = match move opened {
+        .Ok(fd) => move fd,
+        .Err(e) => fail storage.Error { kind: .Other, text: "failed to open local file: ${e.kind}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    storage.upload(.Hot, key, storage.WriteOpts { size: .Some(size) }) { mut w =>
+        try {
+            let at: u64 = 0
+            while at < size {
+                let part = std.sys.Fs.read_exact_at(fd, at, std.num.min(COPY_CHUNK, size - at)) catch {
+                    std.sys.IoError { kind, .. } => fail storage.Error { kind: .Other, text: "failed to read local file: $kind" },
+                }
+                storage.Storage.push(mut w, part)?
+                at += part.len()
+            }
+        }
+    }?
+}
+
+/// Removes the directories the inputs were in, and those above them, while they are empty. The
+/// directories of the measurement and the database stay.
+priv fn remove_empty_dirs(files: [str]) needs { storage.Storage } {
+    let dirs: Vec<str> = []
+    for f in files {
+        let slash = f.rfind("/") catch { NotFound { .. } => continue }
+        dirs.push(f[0..slash].clone())
+    }
+    dirs.sort()
+    let last = ""
+    for d in dirs {
+        if d == last { continue }
+        last = d.clone()
+        let parts = d.split("/")
+        let n = parts.len()
+        while n > 2 {
+            // It fails while something is in the directory.
+            if (try storage.Storage.remove_dir(.Hot, std.text.join(parts[0..n].to_vec(), "/"))) is .Err(_) { break }
+            n -= 1
+        }
+    }
+}
