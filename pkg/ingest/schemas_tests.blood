@@ -1,0 +1,199 @@
+/// `_schema/` files, against storage in memory.
+namespace ingest
+
+const DATA_KEY: str = "db/cpu/2023/11/14/22/a.parquet"
+
+priv shareable service Trouble {
+    /// Store calls that start with this text fail; "" is none of them.
+    fn at() -> str;
+    fn set(what: str);
+    fn count(what: str) -> u64;
+}
+
+priv struct Troubles { at: str, reads: u64, writes: u64 }
+
+priv fn no_trouble() -> std.sync.Shared<std.sync.Mutex<Troubles>> { std.sync.Shared.new_mutex(Troubles { at: "", reads: 0, writes: 0 }) }
+
+priv layer Trouble.Mem: Trouble {
+    let s: std.sync.Shared<std.sync.Mutex<Troubles>> = no_trouble()
+    fn at() -> str { s.with_mutex { mut t => t.at.clone() } }
+    fn set(what: str) { s.with_mutex { mut t => t.at = what.clone() } }
+    fn count(what: str) -> u64 {
+        s.with_mutex { mut t =>
+            if what == "read" { t.reads += 1 } else if what == "write" { t.writes += 1 }
+            if what == "reads" { t.reads } else { t.writes }
+        }
+    }
+}
+
+priv layer FlushStore.Troubled: FlushStore needs { storage.Storage, Trouble } {
+    fn put(key: str, body: [u8]) fails { storage.Error } {
+        let _ = Trouble.count("write")
+        if Trouble.at() == "write" { fail storage.Error { kind: .Other, text: "disk on fire" } }
+        storage.Storage.write(.Hot, key, body)?
+    }
+    fn admit(_database: str, _measurement: str) fails { storage.Error } {}
+    fn read(key: str) -> Option<Vec<u8>> fails { storage.Error } {
+        let _ = Trouble.count("read")
+        if Trouble.at() == "read" { fail storage.Error { kind: .Other, text: "disk on fire" } }
+        read_object(key)?
+    }
+    fn has_only(database: str, measurement: str, keys: [str]) -> bool { has_only_objects(database, measurement, keys) }
+}
+
+priv fn put_file(key: str) needs { storage.Storage } fails { storage.Error } { storage.Storage.write(.Hot, key, [1])? }
+
+priv fn column(name: str, move t: arrow.DataType) -> SchemaColumn { SchemaColumn { name: name.clone(), data_type: move t } }
+
+/// The anchor of `db/cpu` in storage: names with their types, and `!` when it is complete.
+priv fn on_disk() -> str needs { storage.Storage } {
+    let .Ok(.Some(bytes)) = try read_object("_schema/db/cpu.parquet") else { return "none" }
+    let .Some(a) = decode_anchor(bytes) else { return "damaged" }
+    let out: Vec<str> = []
+    for f in a.fields { out.push("${f.name}:${match f.data_type { .Int64 => "i", .Float64 => "d", .Utf8 => "s", .Binary => "x", .Boolean => "b", _ => "t" }}") }
+    "${std.text.join(out, " ")}${if a.complete { "!" } else { "" }}"
+}
+
+test "the first file makes a complete anchor, and later columns go to its end" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, Trouble.Mem, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]) } { provide { FlushStore.Troubled } { provide { Schemas.Live(true) } {
+        let time = column("time", utc_micros())
+        assert Schemas.anchor("db", "cpu") is .None
+        Schemas.storing("db", "cpu", DATA_KEY)
+        put_file(DATA_KEY)?
+        Schemas.stored("db", "cpu", [time.clone(), column("v", .Float64)])
+        assert on_disk() == "time:t v:d!"
+        assert Schemas.spelling("db", "cpu", "v") == .Some("v") && Schemas.column_type("db", "cpu", "V") is .None
+        let writes = Trouble.count("writes")
+        let reads = Trouble.count("reads")
+        Schemas.stored("db", "cpu", [time.clone(), column("v", .Float64)])
+        assert Trouble.count("writes") == writes && Trouble.count("reads") == reads
+        Schemas.stored("db", "cpu", [time.clone(), column("host", .Utf8), column("v", .Int64)])
+        assert on_disk() == "time:t v:i host:s!"
+        Schemas.forget("db")
+        assert Schemas.anchor("db", "cpu").is_some() && Schemas.anchor("d", "cpu") is .None
+    } } }
+}
+
+test "an anchor made beside other files is not complete" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, Trouble.Mem, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]) } { provide { FlushStore.Troubled } { provide { Schemas.Live(true) } {
+        put_file("db/cpu/2023/11/13/05/old.parquet")?
+        Schemas.storing("db", "cpu", DATA_KEY)
+        put_file(DATA_KEY)?
+        Schemas.stored("db", "cpu", [column("time", utc_micros())])
+        assert on_disk() == "time:t"
+        put_file("db/mem/2023/11/14/22/a.parquet")?
+        put_file("db/mem/metadata/v1.json")?
+        let (a, b) = ("db/mem/2023/11/14/22/a.parquet", "db/mem/2023/11/14/22/b.parquet")
+        assert has_only_objects("db", "mem", [a.clone(), b.clone()]) && !has_only_objects("db", "mem", [b.clone()]) && !has_only_objects("db", "mem", [])
+        put_file("db/mem/2023/11/14/22/b.parquet")?
+        assert !has_only_objects("db", "mem", [a.clone()]) && has_only_objects("db", "mem", [b.clone(), a.clone()])
+        put_file("db/mem/2023/11/15/00/c.parquet")?
+        assert !has_only_objects("db", "mem", [a, b])
+    } } }
+}
+
+test "files that this process writes at the same time do not make an anchor incomplete" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, Trouble.Mem, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]) } { provide { FlushStore.Troubled } { provide { Schemas.Live(true) } {
+        let time = column("time", utc_micros())
+        for m in ["cpu", "mem"] {
+            for f in ["a", "b"] { Schemas.storing("db", m, "db/$m/2023/11/14/22/$f"); put_file("db/$m/2023/11/14/22/$f")? }
+        }
+        Schemas.stored("db", "cpu", [time.clone()])
+        assert on_disk() == "time:t!"
+        // It is not known whether this one is there, nor what its columns are.
+        Schemas.failed("db", "mem", "db/mem/2023/11/14/22/b")
+        Schemas.stored("db", "mem", [time.clone()])
+        assert !(Schemas.anchor("db", "mem") ?? Anchor { complete: true }).complete
+    } } }
+}
+
+test "columns that could not be written go with the next file" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, Trouble.Mem, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]) } { provide { FlushStore.Troubled } { provide { Schemas.Live(true) } {
+        Schemas.storing("db", "cpu", DATA_KEY)
+        put_file(DATA_KEY)?
+        let time = column("time", utc_micros())
+        for trouble in ["read", "write"] {
+            Trouble.set(trouble)
+            Schemas.stored("db", "cpu", [time.clone(), column(trouble, .Int64)])
+            assert on_disk() == "none"
+        }
+        Trouble.set("")
+        Schemas.stored("db", "cpu", [time.clone()])
+        assert on_disk() == "time:t read:i write:i!"
+    } } }
+}
+
+test "what another process wrote stays, and a deleted anchor starts again" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, Trouble.Mem, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]) } { provide { FlushStore.Troubled } { provide { Schemas.Live(true) } {
+        Schemas.storing("db", "cpu", DATA_KEY)
+        put_file(DATA_KEY)?
+        let time = column("time", utc_micros())
+        Schemas.stored("db", "cpu", [time.clone(), column("a", .Int64)])
+        let other = Anchor { fields: [time.clone(), column("z", .Int64), column("a", .Int64)], complete: true }
+        storage.Storage.write(.Hot, "_schema/db/cpu.parquet", encode_anchor(other)?)?
+        Schemas.stored("db", "cpu", [time.clone(), column("b", .Int64)])
+        assert on_disk() == "time:t z:i a:i b:i!"
+        storage.Storage.delete(.Hot, "_schema/db/cpu.parquet")?
+        Schemas.stored("db", "cpu", [time.clone(), column("c", .Int64)])
+        // The data file is not known to be this process's own any more.
+        assert on_disk() == "time:t c:i"
+        storage.Storage.write(.Hot, "_schema/db/cpu.parquet", [1, 2, 3])?
+        Schemas.stored("db", "cpu", [time.clone(), column("d", .Int64)])
+        assert on_disk() == "time:t d:i"
+    } } }
+}
+
+priv fn one(name: str, move v: parquet.Column.Values) -> Option<str> needs { Schemas } {
+    kind_change("db", "cpu", Batch { time: [0], columns: [Column { name: name.clone(), values: move v }] })
+}
+
+test "a stored column keeps its spelling, and text and bytes do not mix" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, Trouble.Mem, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]) } { provide { FlushStore.Troubled } { provide { Schemas.Live(true) } {
+        let a = Anchor { fields: [column("time", utc_micros()), column("Host", .Utf8), column("raw", .Binary), column("n", .Int64)] }
+        storage.Storage.write(.Hot, "_schema/db/cpu.parquet", encode_anchor(a)?)?
+        assert Schemas.spelling("db", "cpu", "host") == .Some("Host") && Schemas.spelling("db", "a/b", "host") is .None
+        assert one("Host", .String(["x"])) is .None && one("n", .String(["x"])) is .None && one("new", .Binary([[1]])) is .None && one("Host", .Int64([1])) is .None
+        assert one("raw", .String(["x"])) == .Some("column type change refused: measurement \"cpu\" column \"raw\" is stored as binary; a string value would change it for every row already written")
+        assert (one("Host", .Binary([[1]])) ?? "").ends_with("so write the binary values to a new column")
+    } } }
+}
+
+test "with query.stable_schema off nothing is read or written" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, Trouble.Mem, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]) } { provide { FlushStore.Troubled } { provide { Schemas.Live(false) } {
+        Schemas.stored("db", "cpu", [column("time", utc_micros())])
+        assert Schemas.anchor("db", "cpu") is .None && Trouble.count("reads") == 0 && Trouble.count("writes") == 0
+    } } }
+}
+
+test "files that are stored while the anchor is written leave their columns to that write" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } { provide { Schemas.Live(true) } {
+        Schemas.storing("db", "cpu", DATA_KEY)
+        put_file(DATA_KEY)?
+        Spy.slow(1000)
+        let t0 = std.tasks.fiber_now()
+        let time = column("time", utc_micros())
+        let ends = scope {
+            let first = fork { Schemas.stored("db", "cpu", [time.clone(), column("a", .Int64)]); tenths(t0) }
+            let second = fork { nap(5); Schemas.stored("db", "cpu", [time.clone(), column("b", .Int64)]); tenths(t0) }
+            // A flush that runs out of time leaves its columns too.
+            let third = fork {
+                nap(25)
+                let _ = try { with_timeout(std.time.Duration { ns: 500_000_000 }) { Schemas.stored("db", "cpu", [time.clone(), column("c", .Int64)]) } }
+                tenths(t0)
+            }
+            "${first.join_ok()} ${second.join_ok()} ${third.join_ok()}"
+        }
+        let before = on_disk()
+        Schemas.stored("db", "cpu", [time.clone()])
+        "$ends $before, then ${on_disk()}"
+    } }
+    assert r == "20 5 30 time:t a:i b:i!, then time:t a:i b:i c:i!"
+}
+
+test "an anchor with columns that break queries is cleaned in storage at its first use" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, Trouble.Mem, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]) } { provide { FlushStore.Troubled } { provide { Schemas.Live(true) } {
+        let a = Anchor { fields: [column("time", utc_micros()), column("cpu", .Int64), column("CPU", .Utf8)], complete: true }
+        storage.Storage.write(.Hot, "_schema/db/cpu.parquet", encode_anchor(a)?)?
+        assert (Schemas.anchor("db", "cpu") ?? Anchor {}).fields.len() == 2 && on_disk() == "time:t cpu:i!"
+    } } }
+}

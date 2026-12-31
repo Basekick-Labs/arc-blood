@@ -1,0 +1,364 @@
+/// What the process knows of every measurement's columns, and the writer of `_schema/`.
+namespace ingest
+
+/// The columns of the stored measurements. An anchor is read when it is first asked for.
+pub shareable service Schemas {
+    /// Call it before a data file is written to `key`, and then [[Schemas.stored]] or
+    /// [[Schemas.failed]]: a new anchor is complete when no other file is there.
+    fn storing(database: str, measurement: str, key: str);
+    /// Records the columns of the data file. It never fails: what could not be written goes with
+    /// the measurement's next file.
+    fn stored(database: str, measurement: str, columns: [SchemaColumn]);
+    /// The data file is not there, or it is not known whether it is.
+    fn failed(database: str, measurement: str, key: str);
+    /// How a stored column is spelled whose folded name is `folded`. `None` also when the anchor
+    /// cannot be read now.
+    fn spelling(database: str, measurement: str, folded: str) -> Option<str>;
+    fn column_type(database: str, measurement: str, name: str) -> Option<arrow.DataType>;
+    /// `None` when there is no anchor, or it cannot be read now.
+    fn anchor(database: str, measurement: str) -> Option<Anchor>;
+    /// Forgets a deleted database.
+    fn forget(database: str);
+}
+
+/// Measurements kept in memory. Dropping one costs a read of its anchor at its next use.
+const MAX_KNOWN: u64 = 10_000
+/// How long a failed read is not repeated for a question; a flush reads again at once.
+const READ_AGAIN_NS: u64 = 30_000_000_000
+/// How long a flush trusts what the process knows, before it reads the file again.
+const TRUST_NS: u64 = 300_000_000_000
+
+priv struct Known {
+    /// The anchor was read or written. `fields` is empty when there is none.
+    loaded: bool = false
+    fields: Vec<SchemaColumn> = []
+    complete: bool = false
+    /// Columns by folded name.
+    at: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    checked: u64 = 0
+    /// Reads for a question wait until then.
+    retry_at: u64 = 0
+    /// One task at a time writes the anchor. Files that are stored meanwhile leave their columns
+    /// in `waiting`, and it writes those too.
+    busy: bool = false
+    waiting: Vec<SchemaColumn> = []
+    /// Data files that this process writes or wrote while the measurement has no anchor.
+    own: Vec<str> = []
+    /// Files whose columns went to `waiting`.
+    arrivals: u64 = 0
+}
+
+priv struct Registry { known: std.SecureMap<str, Known> }
+
+priv fn new_registry() -> std.sync.Shared<std.sync.Mutex<Registry>> needs { std.sys.Random } fails { std.sys.IoError } {
+    let known: std.SecureMap<str, Known> = std.SecureMap.new()?
+    std.sync.Shared.new_mutex(Registry { known: move known })
+}
+
+priv fn end_registry(move s: std.sync.Shared<std.sync.Mutex<Registry>>) { std.sync.Shared.release_mutex(move s) }
+
+/// `on` is `query.stable_schema`. When it is false nothing is read or written.
+pub layer Schemas.Live(on: bool): Schemas needs { FlushStore, std.sys.Clock, std.sys.Random, std.Log } fails { std.sys.IoError } {
+    let state: std.sync.Shared<std.sync.Mutex<Registry>> = new_registry()?
+    defer end_registry(move state)
+
+    fn storing(database: str, measurement: str, key: str) {
+        if !on { return }
+        let id = "$database/$measurement"
+        state.with_mutex { mut r =>
+            let i = r.slot(id)
+            let all = r.known.values_view_mut()
+            if all[i].fields.is_empty() { all[i].own.push(key.clone()) }
+        }
+    }
+
+    fn stored(database: str, measurement: str, columns: [SchemaColumn]) {
+        if !on { return }
+        let id = "$database/$measurement"
+        let now = std.sys.Clock.now()
+        if state.with_mutex({ mut r => r.arrive(id, columns, now) }) { publish(state, id, database, measurement) }
+    }
+
+    fn failed(database: str, measurement: str, key: str) {
+        let id = "$database/$measurement"
+        state.with_mutex { mut r =>
+            let i = r.slot(id)
+            let all = r.known.values_view_mut()
+            all[i].own.retain { k => k != key }
+        }
+    }
+
+    fn spelling(database: str, measurement: str, folded: str) -> Option<str> {
+        let id = "$database/$measurement"
+        load(on, state, id, database, measurement)
+        state.with_mutex { mut r =>
+            match r.known.get_view_str(id) {
+                .Some(k) => if k.at.get_cloned(folded) is .Some(i) { .Some(k.fields[i].name.clone()) } else { .None },
+                .None => .None,
+            }
+        }
+    }
+
+    fn column_type(database: str, measurement: str, name: str) -> Option<arrow.DataType> {
+        let id = "$database/$measurement"
+        load(on, state, id, database, measurement)
+        state.with_mutex { mut r => match r.known.get_view_str(id) { .Some(k) => k.type_of(name), .None => .None } }
+    }
+
+    fn anchor(database: str, measurement: str) -> Option<Anchor> {
+        let id = "$database/$measurement"
+        load(on, state, id, database, measurement)
+        state.with_mutex { mut r =>
+            match r.known.get_view_str(id) {
+                .Some(k) => if k.fields.is_empty() { .None } else {
+                    // Columns that wait to be written are in files already.
+                    .Some(Anchor { fields: k.fields.clone(), complete: k.complete && k.waiting.is_empty() })
+                },
+                .None => .None,
+            }
+        }
+    }
+
+    fn forget(database: str) {
+        let prefix = "$database/"
+        state.with_mutex { mut r => r.known.retain { id, _ => !id.starts_with(prefix) } }
+    }
+}
+
+priv fn Known.type_of(k: Known, name: str) -> Option<arrow.DataType> {
+    let .Some(i) = k.at.get_cloned(fold_name(name)) else { return .None }
+    if k.fields[i].name == name { .Some(k.fields[i].data_type.clone()) } else { .None }
+}
+
+priv fn Known.set(mut k: Known, move fields: Vec<SchemaColumn>, complete: bool) {
+    k.at.clear()
+    for i in 0..fields.len() {
+        let fold = fold_name(fields[i].name)
+        if !k.at.contains(fold) { k.at.insert(move fold, i) }
+    }
+    k.fields = move fields
+    k.complete = complete
+    k.loaded = true
+}
+
+/// Every column is there with its type or a narrower one, so [[merge_fields]] would change nothing.
+priv fn Known.covers(k: Known, columns: [SchemaColumn]) -> bool {
+    for c in columns {
+        let .Some(t) = k.type_of(c.name) else { return false }
+        if t != c.data_type && (narrower(t, c.data_type) ?? .Boolean) != t { return false }
+    }
+    true
+}
+
+/// The place of a measurement in `known.values_view_mut()`.
+priv fn Registry.slot(mut r: Registry, id: str) -> u64 {
+    if r.known.len() >= MAX_KNOWN && !r.known.contains_str(id) {
+        let drop = MAX_KNOWN / 10
+        r.known.retain { _, k =>
+            let keep = k.busy || !k.waiting.is_empty() || !k.own.is_empty() || drop == 0
+            if !keep { drop -= 1 }
+            keep
+        }
+    }
+    r.known.ensure_str(id, Known {})
+}
+
+/// Takes the columns of a stored file. True when the caller has to write the anchor.
+priv fn Registry.arrive(mut r: Registry, id: str, columns: [SchemaColumn], now: u64) -> bool {
+    let i = r.slot(id)
+    let all = r.known.values_view_mut()
+    if all[i].loaded && all[i].waiting.is_empty() && now - std.num.min(now, all[i].checked) < TRUST_NS && all[i].covers(columns) { return false }
+    let ignored: Vec<TypeConflict> = []
+    let _ = merge_fields(mut all[i].waiting, columns, mut ignored)
+    all[i].arrivals += 1
+    if all[i].busy { return false }
+    all[i].busy = true
+    true
+}
+
+/// Reads the anchor for a question, unless it is known, being written, or was unreadable just now.
+priv fn load(on: bool, state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, database: str, measurement: str)
+    needs { FlushStore, std.sys.Clock, std.Log } {
+    if !on || (try check_names(database, measurement)) is .Err { return }
+    let now = std.sys.Clock.now()
+    let wanted = state.with_mutex { mut r =>
+        match r.known.get_view_str(id) { .Some(k) => !k.loaded && !k.busy && now >= k.retry_at, .None => true }
+    }
+    if !wanted { return }
+    let found = read_anchor(database, measurement)
+    let rewrite = match found { .Ok(a) => a.unclean, .Err(_) => false }
+    let mine = state.with_mutex { mut r =>
+        let i = r.slot(id)
+        let all = r.known.values_view_mut()
+        // A flush that came first knows more.
+        if !all[i].loaded {
+            match move found {
+                .Ok(a) => {
+                    let Anchor { fields, complete } = move a.anchor
+                    all[i].set(move fields, complete)
+                }
+                .Err(_) => all[i].retry_at = now + READ_AGAIN_NS,
+            }
+        }
+        let mine = rewrite && !all[i].busy
+        if mine { all[i].busy = true }
+        mine
+    }
+    // Queries read the stored file, so it is cleaned at once.
+    if mine { publish(state, id, database, measurement) }
+}
+
+priv struct Found {
+    /// Without columns when there is no anchor.
+    anchor: Anchor
+    /// The file has columns that no query can read back.
+    unclean: bool = false
+}
+
+/// The stored anchor. An error is already logged.
+priv fn read_anchor(database: str, measurement: str) -> Result<Found, storage.Error> needs { FlushStore, std.Log } {
+    let key = anchor_key(database, measurement)
+    let bytes = match move (try FlushStore.read(key)) {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => return .Ok(Found { anchor: Anchor {} }),
+        .Err(e) => {
+            std.Log.warn("Field schema anchor unavailable", [.Str("anchor", key), .Str("error", e.text)])
+            return .Err(move e)
+        }
+    }
+    let .Some(a) = decode_anchor(bytes) else {
+        std.Log.warn("Stored field schema anchor cannot be decoded; ignoring it", [.Str("anchor", key)])
+        return .Ok(Found { anchor: Anchor {} })
+    }
+    let removed = clean_fields(mut a.fields)
+    if !removed.is_empty() {
+        std.Log.warn("Field schema anchor holds field names Arc cannot read back; they are left out of every query", [
+            .Str("anchor", key), .Str("fields", std.text.join(removed, ", ")),
+        ])
+    }
+    .Ok(Found { anchor: move a, unclean: !removed.is_empty() })
+}
+
+/// Writes the waiting columns to the anchor until none wait. The stored file is the base, because
+/// another process may have written it: its order and types stay.
+priv fn publish(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, database: str, measurement: str)
+    needs { FlushStore, std.sys.Clock, std.Log } {
+    let open = true
+    // A flush that runs out of time ends here at any store call.
+    defer { if open { leave_anchor(state, id) } }
+    while open {
+        let (waiting, before, own, arrivals) = state.with_mutex { mut r =>
+            let i = r.slot(id)
+            let all = r.known.values_view_mut()
+            (all[i].waiting.clone(), all[i].fields.clone(), all[i].own.clone(), all[i].arrivals)
+        }
+        let .Ok(found) = read_anchor(database, measurement) else { return }
+        let Found { anchor, unclean } = move found
+        let there = !anchor.fields.is_empty()
+        let next = anchor.clone()
+        let conflicts: Vec<TypeConflict> = []
+        // Without a file, what the process knew belongs to a database that was deleted.
+        if there { let _ = merge_fields(mut next.fields, before, mut conflicts) }
+        let _ = merge_fields(mut next.fields, waiting, mut conflicts)
+        let _ = clean_fields(mut next.fields)
+        for c in conflicts {
+            std.Log.warn("Field type conflict: files of the measurement disagree, and DuckDB decides per query", [
+                .Str("database", database), .Str("measurement", measurement), .Str("field", c.name),
+                .Str("registered_type", std.text.show(c.stored)), .Str("incoming_type", std.text.show(c.incoming)),
+            ])
+        }
+        if !there { next.complete = FlushStore.has_only(database, measurement, own) }
+        if (unclean || next != anchor) && !write_anchor(database, measurement, next) { return }
+        let now = std.sys.Clock.now()
+        open = state.with_mutex { mut r =>
+            let i = r.slot(id)
+            let all = r.known.values_view_mut()
+            all[i].set(std.mem.take(mut next.fields), next.complete)
+            all[i].checked = now
+            all[i].own.clear()
+            let more = all[i].arrivals != arrivals
+            if !more {
+                all[i].waiting.clear()
+                all[i].busy = false
+            }
+            more
+        }
+    }
+}
+
+priv fn leave_anchor(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str) {
+    state.with_mutex { mut r =>
+        let i = r.slot(id)
+        let all = r.known.values_view_mut()
+        all[i].busy = false
+    }
+}
+
+priv fn write_anchor(database: str, measurement: str, a: Anchor) -> bool needs { FlushStore, std.Log } {
+    let key = anchor_key(database, measurement)
+    let error = try {
+        let bytes = encode_anchor(a)?
+        FlushStore.put(key, bytes)?
+        ""
+    } catch {
+        storage.Error { text, .. } => text.clone(),
+        e => "$e",
+    }
+    if !error.is_empty() {
+        std.Log.warn("Failed to write field schema anchor; will retry on the next flush", [.Str("anchor", key), .Str("error", error)])
+        return false
+    }
+    std.Log.info("Field schema anchor updated", [.Str("database", database), .Str("measurement", measurement), .Uint("fields", a.fields.len())])
+    true
+}
+
+/// True when the measurement has no object but `keys`. It opens only directories on the way to
+/// them, so that a large measurement costs a few small listings.
+fn has_only_objects(database: str, measurement: str, keys: [str]) -> bool needs { storage.Storage } {
+    let dirs: Vec<str> = ["$database/$measurement/"]
+    let at: u64 = 0
+    while at < dirs.len() {
+        let .Ok(level) = try storage.Storage.list_level(.Hot, dirs[at]) else { return false }
+        for f in level.files {
+            let ours = false
+            for k in keys { if k == "${dirs[at]}${last_part(f)}" { ours = true } }
+            if !ours { return false }
+        }
+        for d in level.dirs {
+            // Iceberg's own directory of a table that lies with its data.
+            if at == 0 && last_part(d) == "metadata" { continue }
+            let dir = "${dirs[at]}${last_part(d)}/"
+            let ours = false
+            for k in keys { if k.starts_with(dir) { ours = true } }
+            if !ours { return false }
+            dirs.push(move dir)
+        }
+        at += 1
+    }
+    !keys.is_empty()
+}
+
+/// The last component of a key or directory.
+priv fn last_part(path: str) -> str {
+    let end = if path.ends_with("/") { path.len() - 1 } else { path.len() }
+    let from: u64 = 0
+    for i in 0..end { if path.byte(i) == '/' { from = i + 1 } }
+    path[from..end].clone()
+}
+
+/// Why a batch would change a stored column between text and bytes, which would turn the column
+/// into bytes for every query. Ask before a request's first batch is written: a refused request
+/// must write nothing.
+pub fn kind_change(database: str, measurement: str, b: Batch) -> Option<str> needs { Schemas } {
+    for c in b.columns {
+        let binary = c.kind() is .Binary
+        if !binary && !(c.kind() is .Str) { continue }
+        let .Some(t) = Schemas.column_type(database, measurement, c.name) else { continue }
+        let was_binary = t is .Binary || t is .LargeBinary
+        if !was_binary && !(t is .Utf8 || t is .LargeUtf8) || was_binary == binary { continue }
+        let (stored, given) = if was_binary { ("binary", "string") } else { ("string", "binary") }
+        let hint = if was_binary { "" } else { "; if the column holds binary data stored as text it cannot be read, so write the binary values to a new column" }
+        return .Some("column type change refused: measurement ${gocompat.quote(std.bytes.of_str(measurement))} column ${gocompat.quote(std.bytes.of_str(c.name))} is stored as $stored; a $given value would change it for every row already written$hint")
+    }
+    .None
+}

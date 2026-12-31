@@ -115,7 +115,7 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 - **Schema change**: a batch with other columns sends the old buffer to the queue, once per measurement beyond its limit. Only when that one still waits does the next change wait for it. Writes with alternating columns make many small files.
 - **Admin flush**: all buffers, or those of one database or measurement, and every flush of them that already runs or waits. It answers when all have ended, and fails when one of them failed or was given up at shutdown.
 - **Shutdown**, `close(budget)`: refuses writes, queues everything, waits for the workers, and stores the rows itself when none runs or the last one is cancelled. The budget is half of `server.shutdown_timeout` (`cmd/arc/main.go`, `SetCloseBudget`). When it ends, a running flush stops after its current file, and what has not started is lost. It says whether everything since the start was stored: only then may the WAL be purged. When the server ends without calling it, because a handler ignored its cancel for the whole shutdown time, buffered rows are lost unless the WAL has them.
-- **Not yet checked between writes**, until the `_schema/` slice: a field name that differs from a stored one only in letter case, and a column that changes between text or binary and another type. Go refuses both.
+- **Checks between writes**: a field name that differs from a stored one only in letter case, and a column that changes between text and binary, are refused as in Go. The stored columns are read at the first write to a measurement; Go does not check until a flush or a query has read them. **[diff]**
 - **Failure**: each file has `flush_timeout_seconds`. An hour that fails does not stop the later ones; three failures in a row do. A failed flush is reported and counted, and its rows leave memory: only the WAL still has them. Do not describe this as a retry.
 
 ## 5. Flush and Parquet
@@ -129,7 +129,7 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 
 **File** (W:227-283, 602-662) **[run][diff]**: snappy; no dictionary; min, max and null count for every column in every row group; row groups of 524288 rows. `time` INT64 TIMESTAMP(us, UTC); INT64; DOUBLE; UTF8; BOOLEAN; BYTE_ARRAY for binary. Every column is nullable, `time` too. Footer key `arc:tags`: tag names in byte order, comma-joined, absent without tags; it leaves out names with a comma, not stored, or equal to `time`.
 
-**Field schema** (`internal/fieldschema`) **[run]**: `_schema/{db}/{measurement}.parquet` has no rows and every column ever written, each with the narrowest type seen, and footer key `arc:schema_complete`, `true` only when it is known to hold every column (on creation: the new data file is the measurement's only one). Order: `time`, tags, other columns, each group in byte order; later columns go at the end. Queries list it first. Failure to write it never fails a flush. It is also the source of step 3's stored column names.
+**Field schema** (`internal/fieldschema`) **[run]**: `_schema/{db}/{measurement}.parquet` has no rows and every column ever written, each with the narrowest type seen, and footer key `arc:schema_complete`, `true` only when it is known to hold every column (on creation: the new data file is the measurement's only one). Order: `time`, tags, other columns, each group in byte order; later columns go at the end. Types that DuckDB cannot order become BOOLEAN, which it widens to any other. When several flushes make a measurement's first files at once, which columns come first is chance, as in Go. Queries list it first. Failure to write it never fails a flush. Go Arc reads `arc:schema_complete` from the metadata inside `ARROW:schema`, not from the footer, so it is in both. **[run]** Go and this port took turns on one directory: each kept the other's columns, order and completeness, and refused another spelling of them. It is also the source of step 3's stored column names.
 
 ## 6. Configuration (C:2937-2984)
 
@@ -168,7 +168,7 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 |---|---|
 | Column order is `time`, then byte order of names | Go's order comes from map iteration and varies between runs **[run]**. Readers match by name. |
 | Data page v1, not v2 | The Blood writer has only v1. DuckDB 1.5.6, arrow-go and a running Go Arc read the files; `union_by_name` with Go files works. **[run]** Go Arc's hourly and daily compaction of 12 writes, 9 stored by Blood and 3 by Go, gave the same rows as when Go stored all 12, repeated rows removed. **[run]** |
-| No `ARROW:schema` footer key; `created_by` differs | Same types are read without it. **[run]** |
+| `created_by` differs | Same types are read. **[run]** |
 | A schema change does not wait for the store: the old buffer is queued, and a write waits only while the rows of the change before it are still in a full queue, 503 after `flush_timeout_seconds` | Go flushes inside the request and answers 503 after 8 tries. |
 | The admin flush also waits for flushes that were queued or running | Go waits only for the buffers it takes itself, so rows written before the call can still be missing after it. |
 | A flush goes on after an hour that failed, up to three in a row | Go stops at the first; the later hours are lost with it. |
@@ -191,7 +191,7 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 - The empty-cell limit is at the same row as Go's in three bodies: the fixed allowance, with reserved rows, and at 8 cells for each filled one.
 - A 20 MB body of 200,000 lines parses as fast after a line with 1,000,000 tags as without it. A flush over 4,000 hours with a 200 KB column name writes 1.6 GB in 4,000 files and holds one of them in memory.
 - Points with NULLs and renamed fields: 100,000 random sets of 1-6 points give the same batches and drops as Go's builder, and 1-column points of NULLs are refused at the same point, the 2049th.
-- 61 requests recorded from a running Go Arc, with authentication off and on, get the same status, headers and body from the Blood server, except three. A field that differs only in letter case from one of an earlier write is taken until the `_schema/` slice, which also changes the numbers of `stats`. A body over the limit gets 413 where Go resets the connection.
+- 61 requests recorded from a running Go Arc, with authentication off and on, get the same status, headers and body from the Blood server, except one: a body over the limit gets 413 where Go resets the connection.
 
 ## 10. Blood gaps
 
@@ -211,6 +211,7 @@ Needs:
 - `pkg/gocompat` (MessagePack unit): JSON with Go's escapes and key order, quoting, name checks, decompression.
 - query: `file_published(db, measurement, hour)`, called when a file is stored, or may have been, and before `_schema/` changes, and `schema_changed(db, measurement)` after it did. In return query gets `resolve`, `is_complete` and `fields` for the `_schema/` file.
 - WAL: `append(db, payload)` before buffering returns tokens. Each is settled once: `mark_flushed` when every hour file of its flush is stored, `flush_failed` when one is not, `retract` when the write is refused. `record_intent` names a file that holds every row of its tokens, because recovery drops all of them when it finds the file; a flush of several hours records none until row ranges are used. The WAL never replays an unsettled token of this process. This unit implements `flush_all` and `adopt_intent`, and exports `write_replayed(db, measurement, batch, token)`. Until row ranges are used, a flush that stores one hour and not another stores the first one again on replay; Go does not.
+- Not written yet for `_schema/`: making it for a measurement that has files but none, rebuilding it, and keeping stored DATE and zone-free TIMESTAMP columns, which only native imports make.
 - database delete (agreed, not written yet): `seal(database, budget) -> Seal` stops new rows for a database and stores those already taken; `unseal(seal, gone)` ends that. **[diff]**: Go accepts writes during a delete.
   - A write request registers once for its database, before `Wal.append`. While the database is sealed it gets 503 with `Retry-After: 1`, and nothing of it reaches the WAL. `seal` waits for the requests that registered before it. Names are compared without ASCII case.
   - `seal` fails, and opens the database again, when rows were not stored, when a store call for it ended unclear less than `flush_timeout_seconds` before, when `Wal.mark_flushed` failed for one of its tokens (the next seal marks them again), when `Wal.pending(database)` is not 0, when the budget is over, or at shutdown.

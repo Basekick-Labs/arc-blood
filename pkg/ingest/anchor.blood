@@ -1,0 +1,243 @@
+/// The field schema of a measurement: `_schema/{database}/{measurement}.parquet`, a Parquet file
+/// without rows that has every column the measurement ever had. Queries list it first, so that a
+/// column exists also where no file of the asked time has it.
+namespace ingest
+
+/// The key of the file in storage.
+pub fn anchor_key(database: str, measurement: str) -> str { "_schema/$database/$measurement.parquet" }
+
+/// Footer key: `true` when the file is known to have every column that the data files have.
+const COMPLETE_KEY: str = "arc:schema_complete"
+
+@derive(Eq, Show)
+pub struct SchemaColumn { pub name: str, pub data_type: arrow.DataType }
+
+@derive(Eq, Show)
+pub struct Anchor {
+    pub fields: Vec<SchemaColumn> = []
+    pub complete: bool = false
+}
+
+/// Two types of one column where neither is below the other.
+@derive(Eq, Show)
+pub struct TypeConflict { pub name: str, pub stored: arrow.DataType, pub incoming: arrow.DataType }
+
+/// The columns of a batch's files in the order of a new anchor: `time`, tags, the others, each
+/// group in byte order.
+fn batch_fields(b: Batch) -> Vec<SchemaColumn> {
+    let tags: Vec<SchemaColumn> = []
+    let others: Vec<SchemaColumn> = []
+    for c in b.columns {
+        if !stored(c.name) { continue }
+        let f = SchemaColumn { name: c.name.clone(), data_type: arrow_type(c) }
+        if c.tag { tags.push(move f) } else { others.push(move f) }
+    }
+    tags.sort_by { x, y => x.name.cmp(y.name) }
+    others.sort_by { x, y => x.name.cmp(y.name) }
+    let out: Vec<SchemaColumn> = [SchemaColumn { name: "time", data_type: utc_micros() }]
+    out.append_move(move tags)
+    out.append_move(move others)
+    out
+}
+
+fn arrow_type(c: Column) -> arrow.DataType {
+    match c.kind() { .Int => .Int64, .Float => .Float64, .Str => .Utf8, .Bool => .Boolean, .Binary => .Binary }
+}
+
+fn utc_micros() -> arrow.DataType { .Timestamp { unit: .Microsecond, timezone: .Some("UTC") } }
+
+/// Adds `incoming` to `into`: a new column goes to the end, and a column that both have keeps the
+/// narrower type, so that the anchor never widens what a query reads. True when `into` changed.
+fn merge_fields(mut into: Vec<SchemaColumn>, incoming: [SchemaColumn], mut conflicts: Vec<TypeConflict>) -> bool {
+    let at: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..into.len() { at.insert(into[i].name.clone(), i) }
+    let changed = false
+    for f in incoming {
+        let .Some(i) = at.get_cloned(f.name) else {
+            at.insert(f.name.clone(), into.len())
+            into.push(f.clone())
+            changed = true
+            continue
+        }
+        if into[i].data_type == f.data_type { continue }
+        let narrow = narrower(into[i].data_type, f.data_type) ?? {
+            conflicts.push(TypeConflict { name: f.name.clone(), stored: into[i].data_type.clone(), incoming: f.data_type.clone() })
+            // DuckDB turns a BOOLEAN into any other type when it unites files.
+            arrow.DataType.Boolean
+        }
+        if narrow != into[i].data_type {
+            into[i].data_type = move narrow
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Where a type stands on the way DuckDB widens types when it unites files.
+priv fn rank(t: arrow.DataType) -> Option<u8> {
+    match t {
+        .Boolean => .Some(0),
+        .Int8 => .Some(1),
+        .Int16 => .Some(2),
+        .Int32 => .Some(3),
+        .Int64 => .Some(4),
+        .Float32 => .Some(5),
+        .Float64 => .Some(6),
+        .Utf8 | .LargeUtf8 => .Some(7),
+        _ => .None,
+    }
+}
+
+/// The type that DuckDB would widen to the other one; `None` when there is none.
+fn narrower(a: arrow.DataType, b: arrow.DataType) -> Option<arrow.DataType> {
+    if a == b || a is .Boolean { return .Some(a.clone()) }
+    if b is .Boolean { return .Some(b.clone()) }
+    if rank(a) is .Some(x) && rank(b) is .Some(y) { return .Some(if x <= y { a.clone() } else { b.clone() }) }
+    match a {
+        .Decimal128 { precision, scale } => match b {
+            .Float32 | .Float64 => .Some(a.clone()),
+            .Decimal128 { precision: p, scale: s } =>
+                if precision <= p && scale <= s { .Some(a.clone()) } else if p <= precision && s <= scale { .Some(b.clone()) } else { .None },
+            _ => .None,
+        },
+        .Float32 | .Float64 => if b is .Decimal128 { .Some(b.clone()) } else { .None },
+        .Timestamp { unit, timezone } => match b {
+            .Timestamp { unit: u, timezone: z } =>
+                if unit != u { .None } else if no_zone(timezone) { .Some(a.clone()) } else if no_zone(z) { .Some(b.clone()) } else { .None },
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn no_zone(z: Option<str>) -> bool { match z { .Some(name) => name.is_empty(), .None => true } }
+
+/// Removes columns that no query can read back, which old versions of Go Arc could write: another
+/// spelling of `time` or of an earlier column, and `time_1` next to such a `time`, which is how
+/// DuckDB renames the real one. `time` itself is never lost. Returns the removed names.
+fn clean_fields(mut fields: Vec<SchemaColumn>) -> Vec<str> {
+    let removed: Vec<str> = []
+    let times: Vec<str> = []
+    for f in fields { if fold_name(f.name) == "time" { times.push(f.name.clone()) } }
+    let has_time = times.contains("time")
+    let real_time: Option<arrow.DataType> = .None
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let kept: Vec<SchemaColumn> = Vec.with_capacity(fields.len())
+    for f in move std.mem.take(mut fields) {
+        let fold = fold_name(f.name)
+        let renamed = renamed_time(f.name, times)
+        if renamed && real_time is .None { real_time = .Some(f.data_type.clone()) }
+        if renamed || fold == "time" && f.name != "time" || seen.contains(fold) {
+            removed.push(f.name.clone())
+            continue
+        }
+        seen.insert(move fold, true)
+        kept.push(move f)
+    }
+    if !has_time && (!times.is_empty() || real_time is .Some) {
+        fields.push(SchemaColumn { name: "time", data_type: move real_time ?? utc_micros() })
+    }
+    fields.append_move(move kept)
+    removed
+}
+
+/// `<spelling of time>_<digits>` while another spelling of `time` is a column too.
+priv fn renamed_time(name: str, times: [str]) -> bool {
+    if name.len() < 6 || !fold_name(name).starts_with("time_") { return false }
+    for i in 5..name.len() { if name.byte(i) < '0' || name.byte(i) > '9' { return false } }
+    for t in times { if !name.starts_with("${t}_") { return true } }
+    false
+}
+
+/// The file's bytes.
+fn encode_anchor(a: Anchor) -> Vec<u8> fails { parquet.Writer.Error } {
+    let schema: Vec<parquet.Field> = []
+    let columns: Vec<parquet.Column> = []
+    let fields: Vec<SchemaColumn> = []
+    for f in a.fields {
+        let (t, values, kept) = as_parquet(f.data_type)
+        schema.push(parquet.Field { name: f.name.clone(), column_type: t, nullable: true })
+        columns.push(parquet.Column { values: move values })
+        fields.push(SchemaColumn { name: f.name.clone(), data_type: if kept { f.data_type.clone() } else { .Boolean } })
+    }
+    let w = parquet.Writer.new(schema, parquet.Writer.Options { codec: .Uncompressed, statistics: false })?
+    let types = if a.complete { arrow_schema(fields, COMPLETE_KEY, "true") } else { arrow_schema(fields, "", "") }
+    if !types.is_empty() { w.push_metadata("ARROW:schema", .Some(move types))? }
+    if a.complete { w.push_metadata(COMPLETE_KEY, .Some("true"))? }
+    let out: Vec<u8> = []
+    w.write_row_group(columns, mut out)?
+    w.finish(mut out)?
+    out
+}
+
+/// A type for the Parquet writer, and an empty column of it. The last part is false when Parquet
+/// has no such type here: BOOLEAN takes its place, which is safe (see [[merge_fields]]).
+priv fn as_parquet(t: arrow.DataType) -> (parquet.ColumnType, parquet.Column.Values, bool) {
+    match t {
+        .Boolean => (.Boolean, .Boolean([]), true),
+        .Int8 => (.Int8, .Int32([]), true),
+        .Int16 => (.Int16, .Int32([]), true),
+        .Int32 => (.Int32, .Int32([]), true),
+        .Int64 => (.Int64, .Int64([]), true),
+        .UInt8 => (.Uint8, .Uint32([]), true),
+        .UInt16 => (.Uint16, .Uint32([]), true),
+        .UInt32 => (.Uint32, .Uint32([]), true),
+        .UInt64 => (.Uint64, .Uint64([]), true),
+        .Float32 => (.Float, .Float([]), true),
+        .Float64 => (.Double, .Double([]), true),
+        .Utf8 | .LargeUtf8 => (.String, .String([]), true),
+        .Binary | .LargeBinary => (.Binary, .Binary([]), true),
+        .Date32 => (.Date, .Int32([]), true),
+        .Time32 { unit: .Millisecond } => (.Time { unit: .Millis, utc: false }, .Int32([]), true),
+        .Time64 { unit: .Microsecond } => (.Time { unit: .Micros, utc: false }, .Int64([]), true),
+        .Time64 { unit: .Nanosecond } => (.Time { unit: .Nanos, utc: false }, .Int64([]), true),
+        .Timestamp { unit: .Millisecond, timezone } => (.Timestamp { unit: .Millis, utc: !no_zone(timezone) }, .Int64([]), true),
+        .Timestamp { unit: .Microsecond, timezone } => (.Timestamp { unit: .Micros, utc: !no_zone(timezone) }, .Int64([]), true),
+        .Timestamp { unit: .Nanosecond, timezone } => (.Timestamp { unit: .Nanos, utc: !no_zone(timezone) }, .Int64([]), true),
+        .Decimal128 { precision, scale } =>
+            if precision >= 1 && precision <= 38 && scale >= 0 && scale.to_i64() <= precision.to_i64() {
+                (.DecimalFixed { len: decimal_bytes(precision), precision: precision.to_u32(), scale: scale.to_u32() }, .Binary([]), true)
+            } else { (.Boolean, .Boolean([]), false) },
+        _ => (.Boolean, .Boolean([]), false),
+    }
+}
+
+/// The most digits that a signed number of 1, 2, 3... bytes holds.
+priv const DIGITS: [u8; 16] = [2, 4, 6, 9, 11, 14, 16, 18, 21, 23, 26, 28, 31, 33, 35, 38]
+
+/// The fewest bytes that hold a signed number of `precision` digits.
+priv fn decimal_bytes(precision: u8) -> u32 {
+    for i in 0..DIGITS.len() { if precision <= DIGITS[i] { return i.to_u32() + 1 } }
+    16
+}
+
+/// The footer's `ARROW:schema`: exact types for readers that work with Arrow. "" when it cannot be
+/// made; the file is readable without it. `key` is a footer key that Go Arc looks for in here, not in
+/// the footer; "" is none.
+fn arrow_schema(fields: [SchemaColumn], key: str, value: str) -> str {
+    let list: Vec<arrow.Field> = Vec.with_capacity(fields.len())
+    for f in fields { list.push(arrow.Field.new(f.name, f.data_type.clone(), true)) }
+    let metadata: Vec<arrow.MetadataEntry> = []
+    if !key.is_empty() { metadata.push(arrow.MetadataEntry { key: key.clone(), value: value.clone() }) }
+    match move (try arrow.StreamWriter.new(arrow.Schema.with_metadata(move list, move metadata))) {
+        .Ok(w) => std.enc.base64_str(w.finish().view_of(), .Standard),
+        .Err(_) => "",
+    }
+}
+
+/// Reads an anchor, also one of Go Arc's. `None` when it is damaged or has no exact types.
+fn decode_anchor(file: [u8]) -> Option<Anchor> {
+    let .Ok(meta) = try parquet.read_metadata_slice(file) else { return .None }
+    let out = Anchor {}
+    let types: Option<str> = .None
+    for kv in meta.key_value_metadata {
+        if kv.key == COMPLETE_KEY && kv.value is .Some(v) && v == "true" { out.complete = true }
+        if kv.key == "ARROW:schema" { types = kv.value.clone() }
+    }
+    let .Some(text) = types else { return .None }
+    let .Ok(raw) = try std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) else { return .None }
+    let .Ok(reader) = try arrow.StreamReader.new(raw) else { return .None }
+    for f in reader.schema().fields { out.fields.push(SchemaColumn { name: f.name.clone(), data_type: f.data_type.clone() }) }
+    if out.fields.is_empty() { return .None }
+    .Some(move out)
+}
