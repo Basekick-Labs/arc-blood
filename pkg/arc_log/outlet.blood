@@ -1,18 +1,139 @@
 namespace arc_log
 
-// Callers put their lines into a queue, and one caller at a time writes. So nobody waits behind
-// another, whatever the reader does.
+// Callers put their lines into a queue, and one task writes them. Only that task touches standard
+// output, so whatever its reader does, a call takes no longer than putting a line into memory.
 
-struct Queue {
-    bytes: std.bytes.Bytes
+/// Where the writer is.
+priv const COMING: u32 = 0
+priv const WRITING: u32 = 1
+priv const REFUSED: u32 = 2
+priv const LEFT: u32 = 3
+
+priv struct Inner {
+    format: Format
+    /// The thread that made this.
+    home: u64
+    writer: std.sync.Atomic<u32>
+    queue: std.sync.Mutex<std.bytes.Bytes>
+    /// The queue takes nothing until the writer has emptied it. Callers see this without the lock,
+    /// which is not fair: the writer could wait long for it among many callers.
+    full: std.sync.Atomic<bool>
     /// Lines that were dropped and not yet reported.
-    lost: u64
+    lost: std.sync.Atomic<u64>
+    /// When the writer has to end, on the clock.
+    until: std.sync.Atomic<u64>
+    /// Has something in it when the writer should look into the queue.
+    bell: std.sync.Channel<()>
 }
 
-/// Whoever holds this lock writes.
+/// The way to standard output for [[Lines]]. Its owner forks [[Outlet.run]].
+pub struct Outlet { priv inner: std.sync.Shared<Inner> }
+
+/// A pipe that takes anything takes this much at once, on every system.
+priv const PART: u64 = 512
+/// How long the writer has after the end.
+priv const CLOSING_NS: u64 = 1_000_000_000
+/// A line is taken while less than this is in the queue, whatever its length. As much again can be on its way out.
+const QUEUED: u64 = 1_048_576
+/// How long the writer waits for room before it looks at `until` again.
+priv const LOOK_NS: u64 = 50_000_000
+priv const NEVER: u64 = 0xffff_ffff_ffff_ffff
+
+pub fn Outlet.new(format: Format) -> Outlet {
+    Outlet { inner: std.sync.Shared.new(Inner {
+        format, home: std.perf.thread_id(), writer: std.sync.Atomic.new<u32>(COMING), queue: std.sync.Mutex.new(std.bytes.Bytes.new())
+        full: std.sync.Atomic.new<bool>(false), lost: std.sync.Atomic.new<u64>(0), until: std.sync.Atomic.new<u64>(NEVER), bell: std.sync.Channel.new(1)
+    }) }
+}
+
+pub fn Outlet.release(move o: Outlet) {
+    let Outlet { inner } = move o
+    std.sync.Shared.release_with<Inner>(move inner, |move i: Inner| {
+        let Inner { queue, bell, .. } = move i
+        let _ = queue.into_inner()
+        bell.release()
+    })
+}
+
+priv fn Outlet.with<T>(o: Outlet, body: |Inner| -> T) -> T { std.sync.Shared.with<Inner, T>(o.inner, body) }
+
+fn Outlet.format(o: Outlet) -> Format { o.with(|i: Inner| -> Format { i.format }) }
+
+priv fn Outlet.ring(o: Outlet) { o.with(|i: Inner| -> () { let _ = i.bell.try_send(()) }) }
+
+priv fn Outlet.post(o: Outlet) -> u32 { o.with(|i: Inner| -> u32 { i.writer.load(.SeqCst) }) }
+
+priv fn Outlet.until(o: Outlet) -> u64 { o.with(|i: Inner| -> u64 { i.until.load(.SeqCst) }) }
+
+/// Whether the writer runs. When the system has no thread for it, `fork` runs it on the thread that
+/// calls, where it would never end; then it gives up at once.
+pub fn Outlet.is_up(o: Outlet) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now().saturating_add(10_000_000_000)
+    while true {
+        match o.post() {
+            WRITING | LEFT => return true
+            REFUSED => return false
+            _ => if std.sys.Clock.now() >= deadline { return false }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// Takes a line, or drops and counts it when the queue is full.
+fn Outlet.put(o: Outlet, line: [u8]) {
+    o.with(|i: Inner| -> () {
+        if i.full.load(.SeqCst) {
+            let _ = i.lost.fetch_add(1, .SeqCst)
+        } else {
+            std.sync.Mutex.with(i.queue, |mut q: std.bytes.Bytes| -> () {
+                q.push_bytes(line)
+                if q.len() >= QUEUED { i.full.store(true, .SeqCst) }
+            })
+        }
+    })
+    o.ring()
+}
+
+/// Lets the writer write for a second more, and then end. Lines that come later may be lost.
+pub fn Outlet.close(o: Outlet) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now().saturating_add(CLOSING_NS)
+    o.with(|i: Inner| -> () { if i.until.load(.SeqCst) == NEVER { i.until.store(until, .SeqCst) } })
+    o.ring()
+}
+
+/// For a process that is about to exit without leaving the scope of the writer: closes, and waits
+/// until the writer has left. A write to a file can take without end, so there is a limit.
+pub fn Outlet.finish(o: Outlet) needs { std.sys.Clock } {
+    o.close()
+    let deadline = std.sys.Clock.now().saturating_add(2 * CLOSING_NS)
+    while o.post() == WRITING && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+/// Writes until [[Outlet.close]]. Runs as a task of its own.
+pub fn Outlet.run(o: Outlet) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+    let home = o.with(|i: Inner| -> u64 { i.home })
+    let post = if std.perf.thread_id() == home { REFUSED } else { WRITING }
+    o.with(|i: Inner| -> () { i.writer.store(post, .SeqCst) })
+    if post == REFUSED { return }
+    let w = Writer.open()
+    while true {
+        match w.step(o) {
+            .Going => {}
+            .Idle => o.with(|i: Inner| -> () { let _ = i.bell.recv_timeout(1_000_000_000) })
+            // Not again at once. The queue takes lines meanwhile.
+            .Failed => for _ in 0..20 { if o.until() == NEVER { std.sys.Clock.sleep(std.time.millis(50)) } }
+            .Over => break
+        }
+    }
+    Writer.close(move w)
+    o.with(|i: Inner| -> () { i.writer.store(LEFT, .SeqCst) })
+}
+
 linear struct Writer {
-    /// Tells whether standard output takes more. Missing for a file, which always does.
-    gate: Option<std.sys.Poller>
+    /// Tell whether an output takes more. Missing for a file, which always does.
+    out: Option<std.sys.Poller>
+    err: Option<std.sys.Poller>
     /// What was taken from the queue, and how much of it is written.
     rest: std.bytes.Bytes
     done: u64
@@ -20,161 +141,76 @@ linear struct Writer {
     reported: u64
     /// Lines that a failed write lost, not yet reported.
     missed: u64
-    /// Something was left the last time, so the next writers do not wait for it.
-    behind: bool
-    /// Standard output took nothing for a second, so nobody waits at all.
-    stuck: bool
     /// A write failed, perhaps in the middle of a line.
     torn: bool
     /// The failure is on standard error.
     told: bool
 }
 
-/// A pipe that takes anything takes this much at once, on every system.
-priv const PART: u64 = 512
-/// How long a call waits for room, all in all.
-priv const PATIENCE_NS: u64 = 1_000_000_000
-/// How much may be in the queue. As much again can be in `rest`. A caller that has waited for half of
-/// its time may go up to twice as much, or others could always be faster.
-priv const QUEUED: u64 = 131_072
-/// How long a caller sleeps who needs room in the queue while another one writes.
-priv const NAP_NS: i64 = 1_000_000
+@derive(std.Copy, std.Eq, std.Show)
+enum Step { Going, Idle, Failed, Over }
 
-fn new_queue() -> std.sync.Mutex<Queue> { std.sync.Mutex.new(Queue { bytes: std.bytes.Bytes.new(), lost: 0 }) }
-
-fn drop_queue(move queue: std.sync.Mutex<Queue>) { let _ = queue.into_inner() }
-
-fn new_writer() -> std.sync.Mutex<Writer> needs { std.sys.Poll } {
-    std.sync.Mutex.new(Writer { gate: open_gate(), rest: std.bytes.Bytes.new(), done: 0, reported: 0, missed: 0, behind: false, stuck: false, torn: false, told: false })
+fn Writer.open() -> Writer needs { std.sys.Poll } {
+    Writer { out: open_gate(1), err: open_gate(2), rest: std.bytes.Bytes.new(), done: 0, reported: 0, missed: 0, torn: false, told: false }
 }
 
-priv fn open_gate() -> Option<std.sys.Poller> needs { std.sys.Poll } {
+fn Writer.close(move w: Writer) needs { std.sys.Poll } {
+    let Writer { out, err, .. } = move w
+    if move out is .Some(p) { std.sys.Poll.close(mut p) ?? () }
+    if move err is .Some(p) { std.sys.Poll.close(mut p) ?? () }
+}
+
+priv fn open_gate(fd: i32) -> Option<std.sys.Poller> needs { std.sys.Poll } {
     let p = std.sys.Poll.open() catch { std.sys.IoError { .. } => return .None }
-    if (try std.sys.Poll.register(mut p, 1, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))) is .Ok(_) { return .Some(move p) }
+    if (try std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))) is .Ok(_) { return .Some(move p) }
     std.sys.Poll.close(mut p) ?? ()
     .None
 }
 
-/// Has another second for what is left. What a reader does not take by then is lost.
-fn close_writer(move writer: std.sync.Mutex<Writer>, queue: std.sync.Mutex<Queue>, format: Format) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
-    let until = patience()
-    let w = writer.into_inner()
-    let _ = w.drain(queue, format, until)
-    let Writer { gate, .. } = move w
-    if move gate is .Some(p) { std.sys.Poll.close(mut p) ?? () }
-}
-
-priv fn patience() -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_add(PATIENCE_NS) }
-
-/// Takes a line and writes what it can. A line that finds no room in the queue within a second, or
-/// at once when standard output is stuck, is dropped and counted.
-fn write_line(queue: std.sync.Mutex<Queue>, writer: std.sync.Mutex<Writer>, format: Format, line: [u8]) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
-    let until = patience()
-    let queued = queue_line(queue, line, QUEUED)
-    while true {
-        match write_some(queue, writer, format, until, !queued) {
-            // That writer looks into the queue once more when it has left the lock.
-            .Busy => if queued { return }
-            .Empty => if queued && is_empty(queue) { return }
-            .Left { stuck } => if queued {
-                return
-            } else if stuck {
-                if !queue_line(queue, line, QUEUED) { count_lost(queue) }
-                return
-            }
-        }
-        if queued { continue }
-        let left = until.saturating_sub(std.sys.Clock.now())
-        queued = queue_line(queue, line, if left < PATIENCE_NS / 2 { 2 * QUEUED } else { QUEUED })
-        if queued { continue }
-        if left == 0 {
-            count_lost(queue)
-            return
-        }
-        std.sys.Clock.sleep(std.time.Duration { ns: NAP_NS })
-    }
-}
-
-priv fn queue_line(queue: std.sync.Mutex<Queue>, line: [u8], most: u64) -> bool {
-    std.sync.Mutex.with(queue, |mut q: Queue| -> bool {
-        let fits = q.bytes.is_empty() || q.bytes.len() + line.len() <= most
-        if fits { q.bytes.push_bytes(line) }
-        fits
-    })
-}
-
-priv fn is_empty(queue: std.sync.Mutex<Queue>) -> bool { std.sync.Mutex.with(queue, |mut q: Queue| -> bool { q.bytes.is_empty() }) }
-
-priv fn count_lost(queue: std.sync.Mutex<Queue>) { std.sync.Mutex.with(queue, |mut q: Queue| -> () { q.lost += 1 }) }
-
-@derive(std.Copy)
-priv enum Turn {
-    /// Somebody else is writing.
-    Busy
-    Empty
-    Left { stuck: bool }
-}
-
-/// Writes what is there. Waits for room, at the latest until `until`, unless an earlier writer has
-/// already done so in vain; `needed` says that the caller cannot go on without room.
-priv fn write_some(queue: std.sync.Mutex<Queue>, writer: std.sync.Mutex<Writer>, format: Format, until: u64, needed: bool) -> Turn needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
-    let result = std.sync.Mutex.try_with(writer, |mut w: Writer| -> Turn {
-        let waits = !w.stuck && (needed || !w.behind)
-        if w.drain(queue, format, if waits { until } else { 0 }) { .Empty } else { .Left { stuck: w.stuck } }
-    })
-    result ?? .Busy
-}
-
-/// False when something is left.
-priv fn Writer.drain(mut w: Writer, queue: std.sync.Mutex<Queue>, format: Format, until: u64) -> bool needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
-    let moved = false
-    while true {
-        if w.done == w.rest.len() && !w.take(queue, format) {
-            w.behind = false
-            return true
-        }
-        if !w.room(until) {
-            w.behind = true
-            // Without a wait nothing is known about the reader.
-            if until > 0 && !moved { w.stuck = true }
-            return false
-        }
-        if !w.put_part() {
-            // Nobody waits for an output that fails.
-            w.missed += w.unwritten()
-            w.done = w.rest.len()
-            return true
-        }
-        moved = true
-        w.stuck = false
-        // One caller must not write for all the others without end.
-        if until > 0 && std.sys.Clock.now() >= until {
-            w.behind = w.done < w.rest.len()
-            return false
-        }
-    }
-    true
+/// Writes one part, or waits for room for a short time.
+fn Writer.step(mut w: Writer, o: Outlet) -> Step needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+    // Read before the queue: what was queued before the end is written.
+    let until = o.until()
+    if w.done == w.rest.len() && !w.take(o) { return if until == NEVER { .Idle } else { .Over } }
+    let now = std.sys.Clock.now()
+    if now >= until { return .Over }
+    let room = has_room(mut w.out, std.num.min(now.saturating_add(LOOK_NS), until)) catch { std.sys.IoError { kind, .. } => return w.give_up(until, kind.message()) }
+    if room { w.put_part() catch { std.sys.IoError { kind, .. } => return w.give_up(until, kind.message()) } }
+    .Going
 }
 
 /// Moves the queue into `rest`, with a report of what was dropped after it. What a failed write lost
 /// was before it, and is reported first. False when there is nothing.
-priv fn Writer.take(mut w: Writer, queue: std.sync.Mutex<Queue>, format: Format) -> bool needs { std.sys.Clock } {
+priv fn Writer.take(mut w: Writer, o: Outlet) -> bool needs { std.sys.Clock } {
     w.rest.clear()
     w.done = 0
     w.reported = 0
     if w.missed > 0 {
         std.mem.swap(mut w.reported, mut w.missed)
     } else {
-        std.sync.Mutex.with(queue, |mut q: Queue| -> () {
-            std.mem.swap(mut w.rest, mut q.bytes)
-            std.mem.swap(mut w.reported, mut q.lost)
+        o.with(|i: Inner| -> () {
+            std.sync.Mutex.with(i.queue, |mut q: std.bytes.Bytes| -> () {
+                std.mem.swap(mut w.rest, mut q)
+                i.full.store(false, .SeqCst)
+            })
+            w.reported = i.lost.swap(0, .SeqCst)
         })
     }
     if w.reported > 0 {
         let time = local_time(std.sys.Clock.wall().ns)
-        w.rest.push_bytes(formatted(format, time, .Warn, "log", "Log lines before this one are missing: standard output did not take them", [.Uint("missing", w.reported)]).view_of())
+        w.rest.push_bytes(formatted(o.format(), time, .Warn, "log", "Log lines before this one are missing: standard output did not take them", [.Uint("missing", w.reported)]).view_of())
     }
     !w.rest.is_empty()
+}
+
+/// Counts the rest of what was taken as lost. The first failure is reported on standard error.
+priv fn Writer.give_up(mut w: Writer, until: u64, why: str) -> Step needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+    w.missed = w.unwritten()
+    w.done = w.rest.len()
+    w.torn = true
+    if !w.told && (has_room(mut w.err, 0) catch { std.sys.IoError { .. } => false }) { std.sys.Stdio.eprintln("arc: log lines are being lost: cannot write to standard output: $why") }
+    w.told = true
+    if until == NEVER { .Failed } else { .Over }
 }
 
 /// How many lines a failure loses: all whose end is not written, and those that the report counts.
@@ -184,47 +220,21 @@ priv fn Writer.unwritten(w: Writer) -> u64 {
     if w.reported > 0 { n - 1 + w.reported } else { n }
 }
 
-/// Whether there is room, at the latest at `until`.
-priv fn Writer.room(mut w: Writer, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
-    let .Some(p) = std.mem.take(mut w.gate) else { return true }
+/// Whether there is room, at the latest at `until`. Without an answer nothing may be written, because the write could block.
+priv fn has_room(mut gate: Option<std.sys.Poller>, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(p) = std.mem.take(mut gate) else { return true }
     let events: Vec<std.sys.PollEvent> = []
-    let found = false
-    while true {
-        let left = until.saturating_sub(std.sys.Clock.now())
-        // When asking fails, the write itself will say what is wrong.
-        found = match (try std.sys.Poll.wait(mut p, mut events, .Some(left))) {
-            .Ok(n) => n > 0
-            .Err(_) => true
-        }
-        // A signal ends a wait early, and in a cancelled task none is longer than 20 ms.
-        if found || left == 0 { break }
-    }
-    w.gate = .Some(move p)
-    found
+    let answer = try std.sys.Poll.wait(mut p, mut events, .Some(until.saturating_sub(std.sys.Clock.now())))
+    gate = .Some(move p)
+    answer? > 0
 }
 
-priv fn Writer.put_part(mut w: Writer) -> bool needs { std.sys.Stdio } {
+priv fn Writer.put_part(mut w: Writer) needs { std.sys.Stdio } fails { std.sys.IoError } {
     // Begins a new line after a failure. It can be an empty one, when nothing had been written.
-    if w.torn && !w.put([10u8]) { return false }
-    let to = std.num.min(w.done + PART, w.rest.len())
+    if w.torn { std.sys.Stdio.write_out_no_sigpipe([10u8])? }
+    w.torn = false
+    let to = if w.out is .None { w.rest.len() } else { std.num.min(w.done + PART, w.rest.len()) }
     let part = w.rest.view_range(w.done, to).to_vec()
-    if !w.put(part) { return false }
+    std.sys.Stdio.write_out_no_sigpipe(part)?
     w.done = to
-    true
-}
-
-/// The first failure is reported on standard error.
-priv fn Writer.put(mut w: Writer, part: [u8]) -> bool needs { std.sys.Stdio } {
-    match (try std.sys.Stdio.write_out_no_sigpipe(part)) {
-        .Ok(_) => {
-            w.torn = false
-            true
-        }
-        .Err(e) => {
-            if !w.told { std.sys.Stdio.eprintln("arc: log lines are being lost: cannot write to standard output: ${e.kind.message()}") }
-            w.told = true
-            w.torn = true
-            false
-        }
-    }
 }
