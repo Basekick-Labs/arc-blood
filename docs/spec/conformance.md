@@ -13,15 +13,17 @@ A unit's behaviour counts as ported when its cases are marked `pass` and `confor
 | Framing | the client rejects bad lengths and chunks, repeated lengths, bytes after the answer, HTTP versions other than 1.1, and a `Date` that is absent or not now | `Content-Length` or chunked; the length in an answer to HEAD (only that there is one) |
 | Trailers | exactly, after masking | |
 | Body | byte for byte after masking, so member order, number form and escaping count | masked values (their form and range are checked) |
+| `/metrics` | every line in order: names, labels, help texts, types, counters, histogram counts | uptime, memory, goroutines, garbage collections, latency sums and buckets (they must rise to the count), sizes: only the form; everything named `arcx` is left out, because that engine is not part of arc-blood |
 | MessagePack answer | the decoded value (`msgpack`) and the bytes (`wire`), so member order and the width of each number count | how a masked value is encoded |
 | Arrow answer | field names, types, nullability, every dictionary as it is sent, metadata, batch sizes, null counts and every value (`arrow`); a message that other readers would refuse as invalid FlatBuffers fails | padding, the bytes under a null, FlatBuffers layout; the values in zstd answers, which Python cannot read (codec, null counts and uncompressed buffer sizes are compared); how an LZ4 answer is cut into LZ4 blocks |
-| Files under `data/arc` | names, with a flush time that is about now; modes; directories, empty ones too; the text of files that are not Parquet | `_arc_write_check/` |
+| Files under `data/arc` | names, with a flush time that is about now; modes; directories, empty ones too; the text of files that are not Parquet | `_arc_write_check/`; what a server had written when a case ends with a kill (it is compared after recovery) |
 | Parquet | schema, rows in file order, compression, per-column statistics and null counts, row groups, key-value metadata, the fields inside `ARROW:schema` | column order in data files; `created_by`, format version and encodings are notes, shown with `-v` |
+| `data/wal`, with `ARC_WAL_ENABLED` | names, modes and the size of the reserve file, after the last stop; whether a log has entries | the bytes of a log. That Go Arc can read the engine's log is checked only with `--go`, so not in CI |
 | `arc.db` | mode 0600; for tables a case names in `db`: columns, indexes, AUTOINCREMENT and rows | tables no case names |
 | The rest of the working directory | no file that Go Arc does not leave, no file with the admin token in it (the log included), no process left behind | contents, such as `.tmp/` |
 | Reading each other's data | the engine under test on Go's directory, and that directory afterwards; Go on the engine's directory when `--go` is given | |
 
-A mask applies only to a value of the right form and range. Clocks must be within 15 minutes of now, plus a declared offset for expiry. Servers run in the zone `Asia/Kolkata`, so a local clock shows. A time that was already stored in Go's directory is compared exactly. A file size must be the size of one of the engine's own Parquet files.
+A mask applies only to a value of the right form and range. Clocks must be within 15 minutes of now, plus a declared offset for expiry. Servers run in the zone `Asia/Kolkata`, so a local clock shows. A time that was already stored in Go's directory is compared exactly. A file size must be that of one measurement's own Parquet files together.
 
 Known blind spots: a constant `execution_time_ms`, slow answers, fractions cut to milliseconds when Go's have more digits, panics that only reach the log, and connection reuse (every request has its own connection).
 
@@ -31,7 +33,7 @@ Wording that comes from Go's runtime or a library may differ when the owning uni
 
 1. Read `ARC_*` environment variables as Go does: prefix `ARC_`, dots to underscores (`internal/config/config.go:1437`).
 2. Use the relative path defaults, from the working directory: `./data/arc`, `./data/arc.db`, `./.tmp` (`config.go:2902`, `:2992`, `:2894`). The harness sets no path, so each case is isolated by its directory.
-3. Answer `GET /ready` with 200 within 30 s of the start.
+3. Answer `GET /ready` with 200 within 30 s of the start. Other answers before that are allowed; the harness takes them out of the HTTP metrics.
 4. Install `ARC_AUTH_BOOTSTRAP_TOKEN` as the admin token, id 1 (`cmd/arc/main.go:1916`).
 5. On SIGTERM flush what it buffered and exit with status 0 within 45 s, leaving no child process. Death by the signal itself is not a clean stop.
 
@@ -43,7 +45,7 @@ Until config and auth exist, almost every case stays `todo`: the bootstrap token
 - **Recorded answers are the default**, so contributors and CI need no Go toolchain. `--live` and `--reference` check the recordings themselves.
 - **Text comparison, not parsed JSON.** Go writes `fiber.Map` members in alphabetical order and structs in field order; parsing would hide that. When only the text differs the report says so.
 - **A separate HTTP client.** Python's drops trailers and tidies paths.
-- **Everything on disk is compared in every case**, so a request that is refused but still takes effect is noticed.
+- **Everything on disk is compared**, except after a case that ends with a kill, so a request that is refused but still takes effect is noticed.
 - **DuckDB CLI as the neutral Parquet reader**, with values cast to text, because its JSON output rounds decimals and large integers.
 
 ## Behaviour the recordings pinned (*observed*)
@@ -81,18 +83,21 @@ Things an implementer would probably get wrong:
 | `msgpack.toml` | 8 | columnar, row, batch, time units, refusals, gzip and zstd, default database, spec and stats |
 | `query.toml` | 6 | type rendering, refusals, SELECT shapes, SHOW, measurement routes, auth and gzip |
 | `query-formats.toml` | 5 | MessagePack and Arrow answers: types, nulls, batches, dictionaries, compression, refusals |
+| `imports.toml` | 5 | CSV, Parquet, line protocol and TLE files, streamed TLE, refusals, import statistics |
+| `wal.toml` | 5 | recovery after a kill, no row twice, a log handed to the other engine, clean stop, log off |
+| `metrics.toml` | 4 | Prometheus text, the JSON routes, who may read metrics and logs, `auth.metrics_public` |
 | `databases.toml` | 5 | create, list, names, deletion |
 
-Not covered yet: Prometheus remote write, imports, `/metrics`, `/api/v1/logs`, WAL recovery after a kill (the `restart = "kill"` step exists), compaction, retention, deletes by row, S3 and Azure, clusters, TLS, load and concurrency.
+Not covered yet: Prometheus remote write, the entries of `/api/v1/logs`, points of the metrics time series, a damaged or full WAL, compaction, retention, deletes by row, S3 and Azure, clusters, TLS, load and concurrency.
 
 ## Slices
 
 1. Harness, tests of the harness, the first cases and their recordings. **Done.**
 2. CI: `test_conform.py` and `check --strict --bin target/arc` with the pinned DuckDB CLI. **Done.**
 3. Decode MessagePack query answers; compare Arrow IPC answers by schema and rows. **Done**, except values in zstd answers.
-4. WAL cases with `restart = "kill"`; compaction and retention cases with their units.
+4. WAL recovery cases. **Done.** Compaction and retention cases with their units.
 5. S3 against a local SeaweedFS.
-6. Import, Prometheus remote write, metrics names.
+6. Imports and metrics. **Done.** Prometheus remote write.
 7. Generated line protocol and SQL, compared with `--live`.
 
 Each unit owner adds cases to their own file and records them; the harness changes only here.

@@ -17,6 +17,7 @@ import tempfile, threading, time, tomllib, zlib
 from pathlib import Path
 
 from formats import arrow_schema, arrow_stream, compact, mp_encode, mp_spans
+from prom import metrics_json, prometheus
 
 HERE = Path(__file__).resolve().parent
 REFERENCE = "047188b2"
@@ -92,6 +93,12 @@ KINDS = {
     "sql_local": _clock(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d" + _FRAC + re.escape(ZONE_OFFSET)),
     "go_duration": _duration,
     "uptime": _number(1e-6, NOW_SLACK),
+    "gc_time": lambda v, *a: v == "1970-01-01T00:00:00Z" or KINDS["now_s"](v, *a),        # the epoch: never
+    "int": lambda v, raw, *_: bool(re.fullmatch(r"[1-9]\d*", raw)),         # 0 is never masked
+    "int0": lambda v, raw, *_: bool(re.fullmatch(r"0|[1-9]\d*", raw)),      # for what a runtime may not have
+    "number0": lambda v, raw, *_: bool(_NUM.fullmatch(raw)) and float(raw) >= 0,
+    "number": lambda v, raw, *_: bool(_NUM.fullmatch(raw)) and float(raw) > 0,
+    "text": lambda v, *_: isinstance(v, str) and v != "",
     "ms": lambda v, raw, *_: raw.isdigit() and _number(0, 60000)(v, raw),
     "file_mb": lambda v, raw, _, clock: bool(_NUM.fullmatch(raw)) and float(raw) * 1048576 in clock.sizes,
     "token": _rx(r"[A-Za-z0-9_\-]{43}="),           # 32 random bytes, base64url
@@ -104,7 +111,7 @@ ANY = {"now_any": ("now_s", "now_frac", "now_local"), "sql_any": ("sql_s", "sql_
 # are positional, so a column called "time" is never touched.
 DEFAULT_RULES = {
     "time": "now_s", "timestamp": "now_s", "uptime": "go_duration",
-    "uptime_sec": "uptime", "execution_time_ms": "ms",
+    "uptime_sec": "uptime", "execution_time_ms": "ms", "duration_ms": "ms",
     "last_write_ok_at": "now_any", "created_at": "now_any",
     "token": "token", "new_token": "token",
 }
@@ -189,7 +196,7 @@ def normalise_json(text, rules, clock=None):
     return "".join(parts) + text[at:]
 
 
-def decode_binary(headers, body, rules, clock, rig=None):
+def decode_binary(headers, body, rules, clock, rig=None, polls=0):
     """Readable text of a MessagePack or Arrow answer, and for MessagePack the
     bytes with masked values cut out: how a value is encoded matters too."""
     content_type = headers.get("content-type")
@@ -197,6 +204,8 @@ def decode_binary(headers, body, rules, clock, rig=None):
         return None
     if content_type == "application/vnd.apache.arrow.stream":
         return {"arrow": compact(arrow_stream(body))}
+    if content_type and content_type.startswith("text/plain; version=0.0.4"):
+        return {"body": prometheus(body.decode(), polls)}
     if content_type != "application/msgpack":
         return None
     value, spans = mp_spans(body)
@@ -337,13 +346,14 @@ class Engine:
                                          stdout=log, stderr=log, start_new_session=True, umask=0o022)
         with LIVE_LOCK:
             LIVE.add(self)
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
+        end, self.polls = time.monotonic() + timeout, 0        # polls: /ready answers before the 200 one
+        while (left := end - time.monotonic()) > 0:
             if self.proc.poll() is not None:
                 raise OSError(f"server exited with {self.proc.returncode} at startup: {self.log_tail()}")
             try:
-                if http(self.port, "GET", "/ready", {}, b"", 2).status == 200:
+                if http(self.port, "GET", "/ready", {}, b"", left).status == 200:
                     return self
+                self.polls += 1
             except (OSError, ValueError):
                 pass
             time.sleep(0.03)
@@ -426,11 +436,30 @@ def duck(cli, statements):
 EXPECTED = re.compile(r"server\.log|\.tmp(/.*)?|data(/(arc|compaction|backups)(/.*)?|/arc\.db(-wal|-shm)?|/\.arc-backup-instance-id)?")
 
 
-def rig_problems(rig):
+WAL_FILE = re.compile(r"arc-(\d{8}_\d{6})\.\d{9}\.wal")
+
+
+def wal_files(rig, clock):
+    """The default WAL directory and what is in it. Of a log only this is
+    compared: does it hold more than a header. The other engine has to recover
+    its rows instead, which needs --go."""
+    def name(f):
+        m = WAL_FILE.fullmatch(f.name)
+        with contextlib.suppress(ValueError):
+            if m and clock.near(datetime.datetime.strptime(m[1] + "+0000", "%Y%m%d_%H%M%S%z").timestamp()):
+                return "arc-<opened>.wal"
+        return f.name
+    root = Path(rig) / "data/wal"
+    size = lambda f: f.stat().st_size if f.suffix != ".wal" else "entries" if f.stat().st_size > 32 else "no entries"
+    return [[".", f"{root.stat().st_mode & 0o7777:o}", ""]] + sorted(
+        [name(f), f"{f.stat().st_mode & 0o7777:o}", size(f)] for f in root.iterdir())
+
+
+def rig_problems(rig, wal=False):
     out = []
     for p in sorted(Path(rig).rglob("*")):
         name = str(p.relative_to(rig))
-        if not EXPECTED.fullmatch(name):
+        if not EXPECTED.fullmatch(name) and not (wal and re.fullmatch(r"data/wal(/.*)?", name)):
             out.append(f"unexpected file or directory {name}")
         if p.is_file() and ADMIN.encode() in p.read_bytes():
             out.append(f"the admin token is in {name}")
@@ -458,7 +487,13 @@ def database(path, tables):
 
 
 def parquet_sizes(rig):
-    return {p.stat().st_size for p in (Path(rig) / "data/arc").rglob("*.parquet") if "_schema" not in p.parts}
+    """The size of each measurement's data files together."""
+    root, totals = Path(rig) / "data/arc", {}
+    for p in root.rglob("*.parquet"):
+        if "_schema" not in p.parts:
+            size, table = p.stat().st_size, p.relative_to(root).parts[:2]
+            totals[table] = totals.get(table, 0) + size
+    return set(totals.values())
 
 
 def snapshot(root, cli, clock=None):
@@ -518,8 +553,8 @@ def snapshot(root, cli, clock=None):
 # -------------------------------------------------------------------- cases
 
 STEP_KEYS = {"req", "auth", "headers", "body", "json", "msgpack", "hex", "gzip", "as", "status", "capture",
-             "normalise", "sql", "db", "lp", "flush", "restart", "note"}
-CASE_KEYS = {"id", "status", "about", "env", "disk", "step", "cross", "db"}
+             "normalise", "sql", "db", "lp", "flush", "restart", "note", "wait", "upload"}
+CASE_KEYS = {"id", "status", "about", "env", "disk", "step", "cross", "db", "kill"}
 
 
 def load_cases(patterns):
@@ -536,6 +571,9 @@ def load_cases(patterns):
             for s in c["step"] + c.get("cross", []):
                 if set(s) - STEP_KEYS:
                     sys.exit(f"{where}: unknown step keys {sorted(set(s) - STEP_KEYS)}")
+                up = s.get("upload", {"text": ""})
+                if set(up) - {"text", "path", "field", "name"} or len({"text", "path"} & set(up)) != 1:
+                    sys.exit(f"{where}: upload takes text or path, and field and name")
                 for kind in s.get("normalise", {}).values():
                     if not isinstance(kind, list) and kind.partition("+")[0] not in {**KINDS, **ANY}:
                         sys.exit(f"{where}: unknown normaliser {kind}")
@@ -571,7 +609,16 @@ def build_request(step):
         body = bytes.fromhex(step["hex"])
     elif "body" in step:
         body = step["body"].encode()
-    if step.get("gzip"):
+    if "upload" in step:                            # the body so far is not used
+        up = step["upload"]
+        data = (HERE / "files" / up["path"]).read_bytes() if "path" in up else up["text"].encode()
+        data = gzip_stored(data) if step.get("gzip") else data
+        name = up.get("name", "upload")
+        head = (f'--conformance\r\nContent-Disposition: form-data; name="{up.get("field", "file")}"'
+                + (f'; filename="{name}"' if name else "") + "\r\n\r\n")
+        headers["Content-Type"] = "multipart/form-data; boundary=conformance"
+        body = head.encode() + data + b"\r\n--conformance--\r\n"
+    elif step.get("gzip"):
         body = gzip_stored(body)
     auth = step.get("auth", "admin")
     if auth != "none":
@@ -609,6 +656,7 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
             engine.start()
             out.append({"restart": step["restart"], "error": err})
             continue
+        time.sleep(step.get("wait", 0))
         method, path, headers, body = build_request(step)
         rec = {"request": {"method": method, "path": path, "headers": headers, **text_or_b64("body", body)}}
         out.append(rec)
@@ -625,7 +673,9 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
             continue
         clock = Clock(since=since, sizes=parquet_sizes(rig))
         try:
-            body_rec = decode_binary(dict(r.headers), r.body, step.get("normalise", {}), clock, str(rig))
+            body_rec = decode_binary(dict(r.headers), r.body, step.get("normalise", {}), clock, str(rig), engine.polls)
+            if body_rec is None and re.match(r"/(api/v1/)?metrics\b", path):
+                body_rec = {"body": metrics_json(r.body.decode(), engine.polls)}
         except Exception as e:                      # any damage at all: this case fails, not the run
             body_rec = {"unreadable": f"{type(e).__name__}: {e}"}
             if strict:
@@ -659,7 +709,7 @@ def run_case(case, binary, rig, cli, strict, keep_data=None):
     try:
         engine.start()
         result["steps"] = run_steps(engine, case["step"], {"admin": ADMIN}, rig, strict)
-        finish(engine, case, rig, cli, result)
+        finish(engine, case, rig, cli, result, kill=case.get("kill", False))
         if case.get("db"):
             try:
                 result["db"] = database(Path(rig) / "data/arc.db", case["db"])
@@ -674,12 +724,18 @@ def run_case(case, binary, rig, cli, strict, keep_data=None):
     return result
 
 
-def finish(engine, case, rig, cli, result, clock=None):
-    err = engine.stop()
+def finish(engine, case, rig, cli, result, clock=None, kill=False):
+    err = engine.stop(signal.SIGKILL if kill else signal.SIGTERM)
+    wal = case.get("env", {}).get("ARC_WAL_ENABLED") == "true"
     if err:
         result["problems"].append(f"stop: {err}")
-    result["problems"] += rig_problems(rig)
-    if case["disk"]:
+    result["problems"] += rig_problems(rig, wal)
+    if wal:
+        try:
+            result["wal"] = wal_files(rig, clock or Clock())
+        except OSError as e:
+            result["problems"].append(f"wal: {e}")
+    if case["disk"] and not kill:                   # how far a killed server got is chance
         try:
             result["disk"] = snapshot(Path(rig) / "data/arc", cli, clock)
         except (OSError, subprocess.SubprocessError, ValueError) as e:
@@ -690,6 +746,9 @@ def copy_data(src, dst, db):
     shutil.rmtree(dst, ignore_errors=True)
     if (src / "arc").is_dir():
         shutil.copytree(src / "arc", Path(dst) / "arc")
+    for f in src.glob("wal/*.wal"):
+        (Path(dst) / "wal").mkdir(0o700, parents=True, exist_ok=True)
+        shutil.copy2(f, Path(dst) / "wal")
     for f in src.glob("arc.db*") if db else ():
         Path(dst).mkdir(parents=True, exist_ok=True)
         shutil.copy2(f, dst)
@@ -863,12 +922,13 @@ def record_case(case, go, root, cli, tmp):
     if r["problems"]:
         raise Mismatch("; ".join(r["problems"]))
     doc = {"case": case["name"], "about": case.get("about", ""), "reference": REFERENCE, "recorded_at": int(now),
-           "env": case.get("env", {}), **{k: r[k] for k in ("steps", "disk", "db") if k in r}}
+           "env": case.get("env", {}), **{k: r[k] for k in ("steps", "disk", "db", "wal") if k in r},
+           **({"kill": True} if case.get("kill") else {})}
     if kept:
         x = run_cross(case, go, str(rig) + "-cross", kept, cli, True, now)
         if x["problems"]:
             raise Mismatch("cross: " + "; ".join(x["problems"]))
-        doc["cross"] = {k: x[k] for k in ("steps", "disk") if k in x}
+        doc["cross"] = {k: x[k] for k in ("steps", "disk", "wal") if k in x}
     old = json.loads(path.read_text()) if path.exists() else None
 
     def timeless(d):
@@ -896,8 +956,8 @@ def check_case(case, args, root, tmp):
     if not path.exists():
         return ["no golden answer; run record"], []
     want = json.loads(path.read_text())
-    if (want["env"], "disk" in want, sorted(want.get("db", {})), "cross" in want) != (
-            case.get("env", {}), case["disk"], sorted(case.get("db", [])), "cross" in case):
+    if (want["env"], "disk" in want, sorted(want.get("db", {})), "cross" in want, want.get("kill", False)) != (
+            case.get("env", {}), case["disk"] and not case.get("kill"), sorted(case.get("db", [])), "cross" in case, case.get("kill", False)):
         return ["the case changed since it was recorded; run record"], []
     mine = [e for e in args.exceptions if e["case"] == case["name"]]
     rig = Path(tmp) / case["name"].replace("/", "-")
@@ -908,6 +968,8 @@ def check_case(case, args, root, tmp):
     if "disk" in want and "disk" in r:
         d, notes = compare_disk(want["disk"], r["disk"])
         diffs += d
+    if want.get("wal") != r.get("wal"):
+        diffs.append(f"data/wal: want {clip(want.get('wal'), 400)}, got {clip(r.get('wal'), 400)}")
     if "db" in want and want["db"] != r.get("db"):
         diffs.append("arc.db " + body_diff(*(json.dumps(d, ensure_ascii=False) for d in (want["db"], r.get("db")))))
     if case.get("cross"):
@@ -918,6 +980,8 @@ def check_case(case, args, root, tmp):
         for i, (label, binary, src, steps, recorded, allowed) in enumerate(runs):
             g = run_cross(case, binary, f"{rig}-cross{i}", src, args.duckdb, False, recorded)
             diffs += [label + p for p in g["problems"]] + compare_steps(steps, g["steps"], label, allowed, args.used)
+            if x.get("wal") != g.get("wal"):
+                diffs.append(f"{label}data/wal: want {clip(x.get('wal'), 400)}, got {clip(g.get('wal'), 400)}")
             if "disk" in x and "disk" in g:
                 diffs += [label + d for d in compare_disk(x["disk"], g["disk"])[0]]
     return diffs, notes

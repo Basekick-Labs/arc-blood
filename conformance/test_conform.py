@@ -9,6 +9,7 @@ from pathlib import Path
 
 import conform as c
 import formats as f
+import prom
 
 GOLDEN = sorted((Path(__file__).parent / "golden").glob("*/*.json"))
 
@@ -269,6 +270,39 @@ class Msgpack(unittest.TestCase):
         wide = decode(now() + "Z", one=b"\xcc\x01")     # the same number in more bytes
         self.assertEqual(wide["msgpack"], want["msgpack"])
         self.assertNotEqual(wide["wire"], want["wire"])
+
+
+class Metrics(unittest.TestCase):
+    HIST = 'h_bucket{le="1"} %s\nh_bucket{le="+Inf"} %s\nh_sum %s\nh_count %s\n'
+
+    def test_prometheus(self):
+        self.assertEqual(prom.prometheus('# HELP a b\n\na{x="y z"} 3\narc_uptime_seconds 1.250000\narc_goroutines 0\narc_arcx_x 1\n'),
+                         '# HELP a b\n\na{x="y z"} 3\narc_uptime_seconds <6 decimals>\narc_goroutines <int0>\n')
+        self.assertIn('h_bucket{le="1"} <count>\nh_bucket{le="+Inf"} 2\n', prom.prometheus(self.HIST % (1, 2, '0.500000', 2)))
+        self.assertIn('h_bucket{le="1"} 0\n', prom.prometheus(self.HIST % (0, 0, 0, 0)))
+        for bad in ("a 1", "a  1\n", "a b c\n", "arc_uptime_seconds 1.25\n", self.HIST % (3, 2, '0.500000', 2), self.HIST % (1, 1, '0.500000', 2),
+                    self.HIST % (1, 2, 0, 2), self.HIST % (0, 2, '0.500000', 2), self.HIST % ('01', 2, '0.500000', 2), self.HIST % (-1, 2, '0.500000', 2),
+                    'arc_uptime_seconds 99999999.000000\n', 'arc_goroutines 0007\n', 'arc_a_seconds_sum 0.000000\n', 'garbage arcx not a metric at all\n'):
+            with self.assertRaises(ValueError, msg=bad):
+                prom.prometheus(bad)
+
+    def test_ready_polls(self):
+        text = """arc_http_requests_total %d
+arc_http_requests_error_total %d
+arc_http_latency_seconds_bucket{le="1"} %d
+arc_http_latency_seconds_bucket{le="+Inf"} %d
+arc_http_latency_seconds_sum 0.100000
+arc_http_latency_seconds_count %d
+"""
+        self.assertEqual(prom.prometheus(text % (5, 1, 5, 5, 5)), prom.prometheus(text % (8, 4, 8, 8, 8), 3))
+        self.assertNotEqual(prom.prometheus(text % (5, 1, 5, 5, 5)), prom.prometheus(text % (8, 4, 8, 8, 8), 2))
+        self.assertEqual(prom.metrics_json('{"http_requests_total":5,"http":{"requests_error":3},"query":{"requests_total":2}}', 3),
+                         '{"http_requests_total":2,"http":{"requests_error":0},"query":{"requests_total":2}}')
+
+    def test_metrics_json(self):
+        for text, want in (('{"a":1,"arcx_p":{"b":[1,{"c":2}]},"z":2}', '{"a":1,"z":2}'), ('{"arcx":1}', "{}"),
+                           ('{"a":{"arcx":{},"d":1}}', '{"a":{"d":1}}'), ('{"a":1,"arcx_q":2}', '{"a":1}')):
+            self.assertEqual(prom.metrics_json(text), want)
 
 
 class Arrow(unittest.TestCase):
