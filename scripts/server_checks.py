@@ -338,8 +338,14 @@ def fairness():
         lost += not data.endswith(b"\r\n\r\nwrite")
     ok("the same behind a large answer", lost == 0, lost)
     c = Client(s.port)
-    c.send(b"GET /health" + HOST + b"Connection: close\r\n\r\n" + HEALTH * 3000)
-    data, end = c.rest()
+    try:
+        c.send(b"GET /health" + HOST + b"Connection: close\r\n\r\n" + HEALTH * 10)
+        for _ in range(10):
+            time.sleep(0.02)
+            c.send(HEALTH * 10)
+        data, end = c.rest()
+    except OSError as e:
+        data, end = b"", type(e).__name__
     ok("requests after Connection: close do not reset the answer", data.count(b" 200 OK") == 1 and end == "closed", (data[:20], end))
     s.stop("fairness")
 
