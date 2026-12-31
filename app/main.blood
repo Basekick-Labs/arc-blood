@@ -7,7 +7,7 @@ const VERSION: str = "dev"
 struct CannotStart { text: str }
 
 /// The settings, checked by `arc_config` and by each unit for its own section.
-struct Start { loaded: arc_config.Loaded, tokens: auth.TokenSettings, slow_checks: u64, buffer: ingest.BufferOptions, imports: arc_import.ImportOptions, cpus: u64, log: Option<LogSettings>, compaction: Option<compaction_api.UnitSettings>, s3: Option<StoreOnS3>, spilled: Vec<query.SpillFile> = [] }
+struct Start { loaded: arc_config.Loaded, tokens: auth.TokenSettings, slow_checks: u64, buffer: ingest.BufferOptions, imports: arc_import.ImportOptions, cpus: u64, log: Option<LogSettings>, compaction: Option<compaction_api.UnitSettings>, s3: Option<StoreOnS3>, spilled: Vec<query.SpillFile> = [], mqtt: mqtt.Settings }
 
 /// Whether authentication or TLS is on. Only a clear "off" turns it off: other text that reads as false
 /// stops the start, so that a typing mistake cannot open the server to everyone or send tokens in the clear.
@@ -48,7 +48,14 @@ fn read_settings() -> Start needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.
     }
     let s3: Option<StoreOnS3> = if s.text("storage.backend").trim().lower() == "local" { .None } else { .Some(store_on_s3(s, "storage", .Hot, cwd)?) }
     warn_no_backups_on_s3(s, s3 is .Some(_), mut loaded.warnings)
-    Start { s3, cpus, slow_checks: slow_checks(cpus, server_options(loaded.core).workers), loaded, tokens, buffer, imports, log, compaction: move files }
+    Start { s3, cpus, slow_checks: slow_checks(cpus, server_options(loaded.core).workers), loaded, tokens, buffer, imports, log, compaction: move files, mqtt: mqtt_settings(s)? }
+}
+
+/// `arc_config` has checked the sizes.
+fn mqtt_settings(s: arc_config.Settings) -> mqtt.Settings needs { std.sys.Env } fails { CannotStart } {
+    if !s.flag("mqtt.enabled") { return mqtt.Settings.off() }
+    let vault = mqtt.Vault.new(std.sys.Env.var("ARC_ENCRYPTION_KEY") ?? "") catch { mqtt.BadSecret { why } => fail CannotStart { text: "Failed to load config: $why" } }
+    mqtt.Settings { on: true, vault, max_message_bytes: std.num.max(s.size("mqtt.max_message_bytes") ?? 0, 0).to_u64(), max_queued_bytes: std.num.max(s.size("mqtt.max_queued_bytes") ?? 0, 0).to_u64(), max_decode_bytes: std.num.max(s.size("mqtt.max_decode_bytes") ?? 0, 0).to_u64() }
 }
 
 /// Stops the start when the server could not listen, before anything is created or a token is shown.
@@ -252,7 +259,7 @@ fn may_track_queries(s: arc_config.Settings, licensed: bool) -> bool needs { lic
 /// reverse order: requests, what units hold in memory, background tasks, auth's last writes, the database.
 fn serve_with_database(start: Start, licensed: Option<license.License>, db: duckdb.Db, signals: std.sys.SignalWatcher, tls_server: Option<tls.Server>) needs {
     tls.Tls, license.Time, license.Gate,
-    std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
+    std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
     std.tasks.Tasks, std.Log, arc_log.Recent, arc_metrics.Metrics, server.LastLines, space.Native, duckdb.Native, storage.Storage, storage.WriteOutcomes,
 } fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, sql.Error } {
     let s = start.loaded.settings
@@ -272,13 +279,17 @@ fn serve_with_database(start: Start, licensed: Option<license.License>, db: duck
     // Whatever can refuse the start comes before `auth.prepare`: the first token is shown only once.
     provide { sql.sqlite.Open(path, readers: 4, busy_ms: 5000) } {
         lifecycle.migrate(unit) catch { e => fail CannotStart { text: "Cannot prepare the tables in ${e.path ?? configured}: ${e.reason}" } }
+        if start.mqtt.on {
+            mqtt.migrate() catch { e => fail CannotStart { text: "Cannot prepare the table of MQTT subscriptions in $configured: ${std.text.show(e)}" } }
+            if !start.mqtt.vault.has_key() { std.Log.warn("ARC_ENCRYPTION_KEY not set - MQTT subscriptions with passwords will be rejected") }
+        }
         let own: Option<OwnLog> = match start.log { .Some(l) => .Some(OwnLog { log: std.sync.Shared.new(open_log(l)?), upkeep: l.upkeep }), .None => .None }
         defer let_go_of_log(move own)
         let trail = audit_settings(s, licensed.is_some())
         let tiers = tiering_settings(s, licensed.is_some())
         if !start.tokens.enabled {
             std.Log.warn("Authentication is DISABLED - all endpoints are public")
-            let on = Enabled { monitor: move views, auth: false, license: licensed.clone(), license_configured: has_license_setting(start.loaded.settings), lifecycle: move unit, audit: trail, tiering: tiers, storage_path: local_root(start.loaded.core, start.s3.is_some()), on_s3: start.s3.is_some(), compaction: start.compaction.clone(), program, query_management: tracked, spilled: start.spilled.clone(), backup: backup_settings(s, path) }
+            let on = Enabled { monitor: move views, auth: false, license: licensed.clone(), license_configured: has_license_setting(start.loaded.settings), lifecycle: move unit, audit: trail, tiering: tiers, storage_path: local_root(start.loaded.core, start.s3.is_some()), on_s3: start.s3.is_some(), compaction: start.compaction.clone(), mqtt: start.mqtt.clone(), program, query_management: tracked, spilled: start.spilled.clone(), backup: backup_settings(s, path) }
             provide { auth.Tokens.Off, auth.Access.ByToken, server.Gate.Open } { with_log(start, own, db, signals, started_ns, on, tls_server)? }
             return
         }
@@ -286,7 +297,7 @@ fn serve_with_database(start: Start, licensed: Option<license.License>, db: duck
         if !ready.banner.is_empty() { std.sys.Stdio.eprintln(ready.banner) }
         let (ttl, size) = (s.int("auth.cache_ttl"), s.int("auth.max_cache_size"))
         std.Log.info("Authentication enabled", [.Str("db_path", configured), .Int("cache_ttl", ttl), .Int("max_cache_size", size)])
-        let on = Enabled { monitor: move views, auth: true, license: licensed.clone(), license_configured: has_license_setting(start.loaded.settings), lifecycle: move unit, audit: trail, tiering: tiers, storage_path: local_root(start.loaded.core, start.s3.is_some()), on_s3: start.s3.is_some(), compaction: start.compaction.clone(), program, query_management: tracked, spilled: start.spilled.clone(), backup: backup_settings(s, path) }
+        let on = Enabled { monitor: move views, auth: true, license: licensed.clone(), license_configured: has_license_setting(start.loaded.settings), lifecycle: move unit, audit: trail, tiering: tiers, storage_path: local_root(start.loaded.core, start.s3.is_some()), on_s3: start.s3.is_some(), compaction: start.compaction.clone(), mqtt: start.mqtt.clone(), program, query_management: tracked, spilled: start.spilled.clone(), backup: backup_settings(s, path) }
         provide { auth.Tokens.Database(auth.TokensConfig { cache_ttl_seconds: ttl, max_cache_size: size, slow_checks: start.slow_checks, platform_id: ready.platform_id }) } {
             provide { auth.Gate(s.flag("auth.metrics_public")), auth.Access.ByToken } { with_log(start, own, db, signals, started_ns, on, tls_server)? }
         }
