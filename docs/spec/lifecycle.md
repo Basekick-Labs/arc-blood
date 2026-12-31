@@ -255,7 +255,10 @@ Execute takes `{dry_run, confirm}`: 400 `Confirmation required for retention pol
 - When the server stops, a run ends between two files. The first part of `server.shutdown_timeout` lets it finish. The record says `interrupted` with the rows that are gone, the answer is 503, and the next run does the rest. After a crash the record stays `running`, as in Go.
 - A stored policy with a name that no create accepts is a 500 `Failed to discover measurements: the policy has an unusable database or measurement name; update or delete it`. Go gives 500 for some of them and looks at files for others.
 - The cutoff is never later than the start of the run, whatever the number of days. A stored policy with fewer than 1 day or a negative buffer is a 500; no create accepts one.
-- A run waits at most 10 seconds for locks, in all.
+- A run that a client started waits at most 10 seconds for locks, in all.
+- The old files of a day disappear from queries together, before the first of them is deleted. Queries that began before are waited for, at most 30 seconds in all. When one of them still reads the files then, the files count again and stay for the next run, and `skipped_reason` says so. A file that cannot be deleted counts again too.
+- A file without rows goes with the first run that deletes. It counts in `files_deleted`.
+- Until the server knows which compactions are not over, and so which files queries leave out, a run deletes nothing.
 - Object stores and wide files are not supported yet; retention only sees the hot store.
 
 ## 6. Continuous queries (`internal/api/continuous_query.go`)
