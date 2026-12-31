@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 
 BINARY = os.path.abspath(sys.argv[1])
@@ -118,6 +119,48 @@ with tempfile.TemporaryDirectory() as where:
     os.mkfifo(os.path.join(where, "data", "license_clock.json"))
     code, out, err = served(where, ARC_LICENSE_FILE_PATH="l.json", ARC_AUTH_DB_PATH="data/arc.db")
     ok("a pipe as license file and license clock", code == 0 and "l.json is not a regular file" in out + err, (code, end_of(out + err)))
+
+# This port's own list of the files of a table in cold storage. One that cannot be read must not look like an empty table.
+with tempfile.TemporaryDirectory() as where:
+    port, root = free_port(), os.path.join(where, "data")
+    lists = os.path.join(root, "_arc_tiering", "files", "d")
+    os.makedirs(lists)
+    with open(os.path.join(lists, "cpu.json"), "w") as f:
+        f.write("{")
+    p = start(where, ARC_SERVER_PORT=port, ARC_AUTH_ENABLED="false", ARC_STORAGE_LOCAL_PATH=root)
+
+    def rows(table):
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/query", json.dumps({"sql": f"SELECT * FROM d.{table}"}).encode(), {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=10) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+        except OSError:
+            return 0, ""
+
+    def becomes(table, right):
+        got = 0, ""
+        for _ in range(200):
+            got = rows(table)
+            if right(got) or p.poll() is not None:
+                break
+            time.sleep(0.1)
+        return got
+
+    first = becomes("cpu", lambda got: got[0] != 0)
+    ok("a list of cold files that cannot be read: 503 for its table, without a path", first[0] == 503 and "cpu.json" in first[1] and where not in first[1], first)
+    ok("and no other table", rows("mem")[0] != 503, rows("mem"))
+    os.rename(os.path.join(lists, "cpu.json"), os.path.join(where, "cpu.json"))
+    gone = becomes("cpu", lambda got: "is gone" in got[1])
+    ok("a list that is away: still 503", gone[0] == 503 and "is gone" in gone[1], gone)
+    with open(os.path.join(where, "cpu.json"), "w") as f:
+        f.write('{"version":1,"files":[],"drop":["2025/01/01/x.parquet"]}')
+    os.rename(os.path.join(where, "cpu.json"), os.path.join(lists, "cpu.json"))
+    after = becomes("cpu", lambda got: got[0] != 503)
+    ok("a repaired list opens the table without a restart", after[0] not in (0, 503), after)
+    p.send_signal(signal.SIGTERM)
+    ok("that server ends", p.wait(timeout=60) == 0)
 
 # Go Arc's list of files in cold storage. Nothing here can read those files, so their rows would be left out without a word.
 INDEX = "idx_tier_migrations_started_normalized"

@@ -12,9 +12,10 @@ priv struct Disk {
     kind: storage.ErrorKind
     sync_fails: bool
     list_fails: bool
+    read_fails: bool
 }
 
-priv fn Disk.new() -> Disk { Disk { seen: std.BTreeMap.new(), safe: std.BTreeMap.new(), fails_at: 0, half: false, done: 0, kind: .Other, sync_fails: false, list_fails: false } }
+priv fn Disk.new() -> Disk { Disk { seen: std.BTreeMap.new(), safe: std.BTreeMap.new(), fails_at: 0, half: false, done: 0, kind: .Other, sync_fails: false, list_fails: false, read_fails: false } }
 
 /// One change of the disk. `body` is `.None` for a delete.
 priv fn turn(d: std.sync.Shared<std.sync.Mutex<Disk>>, key: str, body: Option<str>) fails { storage.Error } {
@@ -48,6 +49,7 @@ priv layer OnDisk(d: std.sync.Shared<std.sync.Mutex<Disk>>): storage.Storage nee
         if !ok { fail storage.Error { kind: .Other, text: "cannot sync" } }
     }
     fn read(_on: storage.StoreId, key: str) -> Vec<u8> fails { storage.Error } {
+        if d.with_mutex({ mut x => x.read_fails }) { fail storage.Error { kind: .Other, text: "cannot read" } }
         let .Some(b) = d.with_mutex({ mut x => x.seen.get_cloned(key) }) else { fail storage.Error { kind: .ObjectNotFound, text: "not there" } }
         std.bytes.of_str(b)
     }
@@ -57,12 +59,16 @@ priv layer OnDisk(d: std.sync.Shared<std.sync.Mutex<Disk>>): storage.Storage nee
         let keys = d.with_mutex({ mut x => x.seen.keys_cloned() })
         [storage.ObjectInfo { path: k.clone(), size: 1, modified: std.time.Timestamp { ns: 0 } } for k in keys if k.starts_with(prefix)]
     }
+    fn check_names(_on: storage.StoreId, _database: str, _measurement: Option<str>) fails { storage.Error } {}
     ..
 }
 
 priv fn cut_power(d: std.sync.Shared<std.sync.Mutex<Disk>>) { d.with_mutex { mut x => { x.seen = x.safe.clone() } } }
 
 priv fn fail_at(d: std.sync.Shared<std.sync.Mutex<Disk>>, n: i64, half: bool) { d.with_mutex { mut x => { x.fails_at = x.done + n; x.half = half } } }
+
+/// Durable, while the removal of the file is not.
+priv const NOTHING: str = r#"{"version":1,"files":[],"drop":[]}"#
 
 priv const TABLE: str = "d/m"
 priv const FILE: str = "2025/01/02/a_daily.parquet"
@@ -82,25 +88,28 @@ priv fn state_of(l: Lists) -> i64 needs {} {
 test "each change survives a power cut, and a failed one is there completely or not at all" {
     let checked: i64 = 0
     // The change that fails, whether it can be seen, what is wanted then, and whether the power goes off.
-    for at: i64 in 1..5 { for half in [false, true] { for then in [Unclear.Again, Unclear.TakeBack] { for power in [false, true] { for lost in [false, true] {
+    for at: i64 in 1..6 { for half in [false, true] { for then in [Unclear.Again, Unclear.TakeBack] { for power in [false, true] { for lost in [false, true] {
         let d: std.sync.Shared<std.sync.Mutex<Disk>> = std.sync.Shared.new_mutex(Disk.new())
         defer d.release_mutex()
         provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Fixed, std.Log.Null, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]) } { provide { OnDisk(d), compaction.FileLocks.Live("") } {
+            std.sys.Fs.make_dir_all("/data/_arc_tiering/files")?
             let hold = compaction.FileLocks.hold("", std.time.millis(0))?
             defer compaction.FileLocks.release(move hold)
             let l = Lists.new()
             defer Lists.close(move l)
             assert l.load() == ""
             storage.Storage.write(.Hot, "$TABLE/$FILE", "rows")?
-            for n in 1..at { l.change(hold, TABLE, [Step { key: FILE, from: step_to(n - 1), to: step_to(n) }], [], .Again)? }
-            if at > 1 { assert state_of(l) == at - 1 }
+            // 4 and 5 take the last entry away. 4 leaves an object to delete, 5 leaves nothing.
+            let last = std.num.min(at, 4)
+            for n in 1..last { l.change(hold, TABLE, [Step { key: FILE, from: step_to(n - 1), to: step_to(n) }], [], .Again)? }
+            if at > 1 { assert state_of(l) == last - 1 }
             let before = listed(d)
             fail_at(d, 1, half)
             let drop: Vec<str> = if at == 4 { [object_of(FILE, "abcd1234")] } else { [] }
-            let end = try l.change(hold, TABLE, [Step { key: FILE, from: step_to(at - 1), to: step_to(at % 4) }], drop, then)
+            let end = try l.change(hold, TABLE, [Step { key: FILE, from: step_to(last - 1), to: step_to(last % 4) }], drop, then)
             assert if half { end is .Err(.Unknown(_)) } else { end is .Err(.Refused(_)) }
             // Queries go by what is safe.
-            assert state_of(l) == at - 1 && (l.blocked("d/m/2025/01/02/") is .Some(_)) == half
+            assert state_of(l) == last - 1 && (l.blocked("d/m/2025/01/02/") is .Some(_)) == half
             if half { assert l.troubled() == ["d/m/"] && l.keys("d/").len() == if at == 1 { 0 } else { 1 } }
             checked += 1
             if power {
@@ -111,28 +120,29 @@ test "each change survives a power cut, and a failed one is there completely or 
                 defer Lists.close(move after)
                 assert after.load() == ""
                 let now = state_of(after)
-                assert now == if half && !lost { at % 4 } else { at - 1 }
+                assert now == if half && !lost { last % 4 } else { last - 1 }
                 assert after.blocked("") is .None && (half && !lost || listed(d) == before)
                 cut_power(d)
                 after.change(hold, TABLE, [Step { key: "b.parquet", from: .None, to: .Some(Entry { tag: "zzzz1234", ..upload(.Cold) }) }], [], .Again)?
             } else {
                 l.retry("d/m/")
-                let wanted = if half && then == .Again { at % 4 } else { at - 1 }
+                let wanted = if half && then == .Again { last % 4 } else { last - 1 }
                 assert state_of(l) == wanted && l.blocked("") is .None && l.troubled() == []
                 cut_power(d)
                 let after = Lists.new()
                 defer Lists.close(move after)
-                assert after.load() == "" && state_of(after) == wanted && (wanted != 0 || at == 4 || listed(d) == "")
+                assert after.load() == "" && state_of(after) == wanted && (wanted != 0 || at == 4 || listed(d) == NOTHING || listed(d) == "")
             }
         } }
     } } } } }
-    assert checked == 64
+    assert checked == 80
 }
 
 test "a hot file whose copy does not count yet can be deleted, and no other" {
     let d: std.sync.Shared<std.sync.Mutex<Disk>> = std.sync.Shared.new_mutex(Disk.new())
     defer d.release_mutex()
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Fixed, std.Log.Null, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]) } { provide { OnDisk(d), compaction.FileLocks.Live("") } {
+        std.sys.Fs.make_dir_all("/data/_arc_tiering/files")?
         let hold = compaction.FileLocks.hold("", std.time.millis(0))?
         defer compaction.FileLocks.release(move hold)
         let l = Lists.new()
@@ -162,6 +172,8 @@ test "a hot file whose copy does not count yet can be deleted, and no other" {
         // By whole names, with and without a slash.
         for prefix in ["", "d", "d/", "d/m", "d/m/"] { assert l.keys(prefix) == ["d/m/c.parquet", "d/m/r.parquet"] }
         for prefix in ["d/m2", "d/m/2025/", "e/", "d/mm/"] { assert l.keys(prefix) == [] }
+        for t in ["d/m2", "d/m/x", "d/m-1"] { l.change(hold, t, [Step { key: FILE, from: .None, to: step_to(2) }], [], .Again)? }
+        assert l.keys("d/m") == ["d/m/c.parquet", "d/m/r.parquet", "d/m/x/$FILE"] && l.keys("d/m2") == ["d/m2/$FILE"] && l.keys("d/m/x/2025/01/") == ["d/m/x/$FILE"] && l.keys("d").len() == 5
         // Another number each time, also after the last entry is gone.
         l.change(hold, TABLE, [Step { key: "c.parquet", from: .Some(Entry { tag: "", ..upload(.Cold) }), to: .None }, Step { key: "r.parquet", from: .Some(Entry { tag: "", ..upload(.Removing) }), to: .None }], [], .Again)?
         assert l.view("d/m/").changes > v.changes && l.view("d/m/").files == []
@@ -172,6 +184,7 @@ test "a change of something else than expected changes nothing" {
     let d: std.sync.Shared<std.sync.Mutex<Disk>> = std.sync.Shared.new_mutex(Disk.new())
     defer d.release_mutex()
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Fixed, std.Log.Null, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]) } { provide { OnDisk(d), compaction.FileLocks.Live("") } {
+        std.sys.Fs.make_dir_all("/data/_arc_tiering/files")?
         let hold = compaction.FileLocks.hold("", std.time.millis(0))?
         defer compaction.FileLocks.release(move hold)
         let l = Lists.new()
@@ -193,13 +206,79 @@ test "a change of something else than expected changes nothing" {
         // The last write is a removal, and the file goes with the last entry.
         l.change(hold, TABLE, [Step { key: FILE, from: step_to(1), to: .None }], [], .Again)?
         assert listed(d) == "" && l.names() == []
+        // Nothing to change is no write.
+        let asked = d.with_mutex({ mut x => x.done })
+        l.change(hold, TABLE, [], [], .Again)?
+        assert d.with_mutex({ mut x => x.done }) == asked
+        cut_power(d)
+        assert listed(d) == NOTHING
+        let after = Lists.new()
+        defer Lists.close(move after)
+        assert after.load() == "" && after.names() == [] && after.blocked("") is .None
+        // It goes away again. When that fails, nothing is wrong.
+        for fails in [true, false] {
+            l.change(hold, "d/e", [Step { key: FILE, from: .None, to: step_to(1) }], [], .Again)?
+            if fails { fail_at(d, 2, false) }
+            l.change(hold, "d/e", [Step { key: FILE, from: step_to(1), to: .None }], [], .Again)?
+            assert d.with_mutex({ mut x => x.seen.contains(list_key("d/e")) }) == fails && l.names() == [] && l.blocked("") is .None
+        }
     } }
+}
+
+test "a list that somebody put there later is not written over" {
+    let d: std.sync.Shared<std.sync.Mutex<Disk>> = std.sync.Shared.new_mutex(Disk.new())
+    defer d.release_mutex()
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Fixed, std.Log.Null, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]) } { provide { OnDisk(d), compaction.FileLocks.Live("") } {
+        let hold = compaction.FileLocks.hold("", std.time.millis(0))?
+        defer compaction.FileLocks.release(move hold)
+        let l = Lists.new()
+        defer Lists.close(move l)
+        assert l.load() == ""
+        l.change(hold, TABLE, [Step { key: FILE, from: .None, to: step_to(1) }], [], .Again)?
+        l.change(hold, TABLE, [Step { key: FILE, from: step_to(1), to: .None }], [], .Again)?
+        d.with_mutex { mut x => { x.seen.insert(list_key(TABLE), "theirs") } }
+        assert (try l.change(hold, TABLE, [Step { key: FILE, from: .None, to: step_to(1) }], [], .Again)) is .Err(.Refused(_))
+        assert listed(d) == "theirs"
+    } }
+}
+
+test "whoever changes a list first ends the change before" {
+    for then in [Unclear.Again, Unclear.TakeBack] {
+        let d: std.sync.Shared<std.sync.Mutex<Disk>> = std.sync.Shared.new_mutex(Disk.new())
+        defer d.release_mutex()
+        provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Fixed, std.Log.Null, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]) } { provide { OnDisk(d), compaction.FileLocks.Live("") } {
+            std.sys.Fs.make_dir_all("/data/_arc_tiering/files")?
+            let hold = compaction.FileLocks.hold("", std.time.millis(0))?
+            defer compaction.FileLocks.release(move hold)
+            let l = Lists.new()
+            defer Lists.close(move l)
+            assert l.load() == ""
+            fail_at(d, 1, true)
+            assert (try l.change(hold, TABLE, [Step { key: FILE, from: .None, to: step_to(1) }], [], then)) is .Err(.Unknown(_))
+            let other = Entry { tag: "zzzz1234", ..upload(.Copying) }
+            // The disk fails once more, and it is still not known.
+            fail_at(d, 1, false)
+            assert (try l.change(hold, TABLE, [Step { key: "b.parquet", from: .None, to: .Some(other.clone()) }], [], .Again)) is .Err(.Unknown(_))
+            l.change(hold, TABLE, [Step { key: "b.parquet", from: .None, to: .Some(other) }], [], .Again)?
+            assert state_of(l) == if then == .Again { 1 } else { 0 }
+            // The same once more is fine, and is no write.
+            let asked = d.with_mutex({ mut x => x.done })
+            l.change(hold, TABLE, [Step { key: "b.parquet", from: .None, to: .Some(Entry { tag: "zzzz1234", ..upload(.Copying) }) }], [], .Again)?
+            assert d.with_mutex({ mut x => x.done }) == asked
+            assert listed(d).contains("b.parquet") && listed(d).contains(FILE) == (then == .Again) && l.troubled() == []
+            // A failed write whose file cannot be read back is not known either.
+            fail_at(d, 1, false)
+            d.with_mutex { mut x => { x.read_fails = true } }
+            assert (try l.change(hold, "d/new", [Step { key: FILE, from: .None, to: step_to(1) }], [], .Again)) is .Err(.Unknown(_))
+        } }
+    }
 }
 
 test "a list that cannot be used blocks its own table until it can" {
     let d: std.sync.Shared<std.sync.Mutex<Disk>> = std.sync.Shared.new_mutex(Disk.new())
     defer d.release_mutex()
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Fixed, std.Log.Null, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]) } { provide { OnDisk(d), compaction.FileLocks.Live("") } {
+        std.sys.Fs.make_dir_all("/data/_arc_tiering/files")?
         let hold = compaction.FileLocks.hold("", std.time.millis(0))?
         defer compaction.FileLocks.release(move hold)
         let good = TableList.none()
@@ -213,7 +292,7 @@ test "a list that cannot be used blocks its own table until it can" {
         } }
         let l = Lists.new()
         defer Lists.close(move l)
-        assert l.load().contains("cannot list") && l.view("d/good/").refuse is .Some(_) && l.view("e/x/").refuse is .Some(_) && l.blocked("e/") is .Some(_)
+        assert l.load() == NOT_KNOWN && l.view("d/good/").refuse is .Some(_) && l.view("e/x/").refuse is .Some(_) && l.blocked("e/") is .Some(_)
         d.with_mutex { mut x => { x.list_fails = false } }
         assert l.load() == ""
         for (t, why) in [("d/broken/", "cannot be read"), ("d/empty/", "cannot be read"), ("d/lost/", "is gone"), ("d/waits/", "two servers")] {
@@ -232,6 +311,10 @@ test "a list that cannot be used blocks its own table until it can" {
         assert l.view("d/broken/").changes == changes
         d.with_mutex { mut x => { x.seen.insert(list_key("d/broken"), good.encode()) } }
         l.retry("d/broken/")
+        // A list that is away for a moment said something, so its table stays closed.
+        d.with_mutex { mut x => { let _ = x.seen.remove(list_key("d/empty")) } }
+        l.retry("d/empty/")
+        assert (l.view("d/empty/").refuse ?? "").contains("is gone") && l.blocked("d/empty/") is .Some(_) && l.troubled().contains("d/empty/")
         assert l.view("d/broken/").files.len() == 1 && l.view("d/broken/").changes > changes && l.view("d/broken/").refuse is .None
     } }
 }
@@ -240,20 +323,25 @@ test "a full disk at the start keeps nobody from a list that is there" {
     let d: std.sync.Shared<std.sync.Mutex<Disk>> = std.sync.Shared.new_mutex(Disk.new())
     defer d.release_mutex()
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Fixed, std.Log.Null, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]) } { provide { OnDisk(d), compaction.FileLocks.Live("") } {
+        std.sys.Fs.make_dir_all("/data/_arc_tiering/files")?
         let good = TableList.none()
         good.entries.insert(FILE.clone(), upload(.Cold))
         d.with_mutex { mut x => { x.seen.insert(list_key(TABLE), good.encode()) } }
-        fail_at(d, 1, false)
-        let l = Lists.new()
-        defer Lists.close(move l)
-        assert l.load() == "" && l.view("d/m/").files.len() == 1
-        // When the sync fails, the list is written again, and that fails here.
-        d.with_mutex { mut x => { x.sync_fails = true } }
-        let other = Lists.new()
-        defer Lists.close(move other)
-        assert other.load() == "" && (other.view("d/m/").refuse ?? "").contains("cannot be made durable")
-        other.retry("d/m/")
-        assert other.view("d/m/").refuse is .None
+        for (kind, sync_fails, opens) in [(storage.ErrorKind.NoSpace, false, true), (storage.ErrorKind.NoSpace, true, false), (storage.ErrorKind.Other, false, false)] {
+            d.with_mutex { mut x => { x.kind = kind; x.sync_fails = sync_fails } }
+            fail_at(d, 1, false)
+            let l = Lists.new()
+            defer Lists.close(move l)
+            assert l.load() == "" && (l.view("d/m/").refuse is .None) == opens
+            if opens { continue }
+            // A later sync that works says nothing about the one that failed: only a new file does.
+            d.with_mutex { mut x => { x.sync_fails = false } }
+            fail_at(d, 1, false)
+            l.retry("d/m/")
+            assert (l.view("d/m/").refuse ?? "").contains(LOG_KNOWS)
+            l.retry("d/m/")
+            assert l.view("d/m/").refuse is .None && l.view("d/m/").files.len() == 1
+        }
     } }
 }
 
@@ -261,6 +349,7 @@ test "an outcome that the store calls unknown is never taken for a failure" {
     let d: std.sync.Shared<std.sync.Mutex<Disk>> = std.sync.Shared.new_mutex(Disk { kind: .OutcomeUnknown, ..Disk.new() })
     defer d.release_mutex()
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Fixed, std.Log.Null, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]) } { provide { OnDisk(d), compaction.FileLocks.Live("") } {
+        std.sys.Fs.make_dir_all("/data/_arc_tiering/files")?
         let hold = compaction.FileLocks.hold("", std.time.millis(0))?
         defer compaction.FileLocks.release(move hold)
         let l = Lists.new()

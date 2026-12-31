@@ -23,10 +23,10 @@ It also has a list `drop`: names of objects that count no more and have to be de
 {"version":1,"waits":"why the operator has to decide first","files":[{"key":"2026/03/01/x_daily.parquet","tag":"k3v9a2m1","state":"cold","size":123,"rows":10,"newest_us":1772323199000000,"since":1775000000,"refused":"why the last try was refused"}],"drop":["2026/03/01/y_daily-p0q1r2s3.parquet"]}
 ```
 
-- `key` and `drop` are relative to the table, so a list can name nothing outside of it. The object is `{key without .parquet}-{tag}.parquet`, and with an empty `tag` it has the name of the key.
+- `key` and `drop` are relative to the table, so a list can name nothing outside of its directory. The object is `{key without .parquet}-{tag}.parquet`, and with an empty `tag` it has the name of the key.
 - `waits`, `rows`, `newest_us` and `refused` can be missing. `newest_us` is the time of the newest row in microseconds, also before 1970. `since` is in Unix seconds.
-- It is read strictly. Another version, an unknown field or state, a field, key or object that is there twice, or a name that is no data file: the list cannot be read. It is never taken for a shorter or empty one.
-- A list without entries, `drop` and `waits` is no file. So a server that never moved a file writes nothing.
+- It is read strictly. Another version, an unknown field or state, a field, key or object that is there twice, a name that is no data file or that DuckDB would read as a pattern, more than 64 MiB: the list cannot be read. It is never taken for a shorter or empty one, and the server never writes one that it would not read.
+- A list without entries, `drop` and `waits` is removed, after it was written once more with nothing in it: so a removal that a power cut takes back does no harm. A server that never moved a file writes nothing.
 
 **Each upload gets an object name that is used only once:** the hot key with random letters before `.parquet`. The entry keeps it. So a delete that takes effect late, or a clone of this server, can only hit a name that nobody counts, and no clock decides anything. Only for files that Go Arc moved is the name the same as the key.
 
@@ -37,10 +37,11 @@ With each entry: size, number of rows, time of the newest row, and since when.
 **Why not in `arc.db`:** the list belongs to the files. Who copies, restores or loses the data directory does the same to the list, so the two always tell of the same moment. A name always means the same bytes, in both stores: a file is never changed, only replaced by one with another name. So what DuckDB remembers of an object stays right. An old or lost `arc.db` cannot make rows count twice or vanish. It is also how `arc compact` by hand knows.
 
 - **Changing a list** is one `Storage.write`: a new file, synced, renamed, and the directory synced. So a change is there as a whole or not at all, for all files of the table together.
-- **One lock for the changes of all lists.** Whoever changes an entry has the hold of the files first, also for recording `copying`, and then takes the lock and names the whole entry that it expects, with its tag. If the entry is another one, nothing is changed. `Cold` changes inside the lock, and only after the write.
+- **One lock for the changes of all lists.** Whoever changes an entry has the hold of the files first, also for recording `copying`, and then takes the lock and names the whole entry that it expects, with its tag. If the entry is another one, nothing is changed; a change that is there already succeeds. `Cold` changes inside the lock, and only after the write.
 - **A change with an unknown outcome** (the last sync failed) makes the table *undecided*. Queries go on with what they read before, and nobody deletes a file of the table. The first who wants to change the list, and a look every 5 seconds, end it with one more write: a switch and a move back are tried again, a removal is taken back to `cold`. Until that has succeeded, a DELETE answers that it is unclear and can still happen. When the store failed before anything changed, the old list still stands byte by byte, and the change is only refused.
-- **At the start every list is made durable** with `Storage.sync` before queries may read, and written anew when that fails. After a kill a list can be visible and still be lost in a power cut, and nothing may be deleted on its word. If both fail, the whole table waits as with a list that cannot be read, and nothing in its `drop` is deleted.
-- **When nobody can tell which tables have a list**, because the directory cannot be read or a link stands where a directory can be, queries of all stored tables answer 503 with the path, until it is put right. A file with another name is only reported.
+- **At the start every list is written anew** before queries may read. After a kill a list can be visible and still be lost in a power cut, and nothing may be deleted on its word. A sync alone proves nothing when an earlier one has failed; only on a full disk it has to do. If this fails, the whole table waits as with a list that cannot be read, and nothing in its `drop` is deleted. This takes a few syncs per list, so with thousands of lists the start takes longer, and queries wait for it.
+- **A list that disappears** while the server runs, or whose name is a link that leads nowhere, is not an empty one: its table answers 503 until it is back. Without cold files, start the server again without it.
+- **When nobody can tell which tables have a list**, because the directory cannot be read or a link stands where a directory can be (`_arc_tiering` and `files` included), queries of all stored tables answer 503 until it is put right. The answer has no path and no name of another table; the log has. A file with another name is only reported.
 - **Before a hot file with a `copying` entry is removed**, by compaction, DELETE or retention, the entry goes away and its object into `drop`. From then on the other unit's own rules decide about the hot file, as without tiering. So `copying` without a hot file never happens by itself. If it is found, the object may be the only copy: the table answers 503 until the operator decides.
 - **`arc compact` by hand** refuses a table that has a list, whatever it says: the server compacts it.
 - **A refusal is stored** in the entry with its reason, so that a restart does not forget it.
@@ -52,7 +53,7 @@ So one change of `Cold` is the switch, in one step.
 
 **The other units** learn of it through one service, which `pkg/compaction` declares and this unit provides, so that compaction does not depend on tiering:
 
-- `Elsewhere.keys(prefix)`: hot files that never count, and undecided ones. `OpenJobs.hidden(prefix)` adds them to its own. Compaction, retention and DELETE ask that already; section 7 says who else has to before files are moved. `OpenJobs.view` does not name them, since queries still read undecided files and ask `Cold`.
+- `Elsewhere.keys(prefix)`: hot files that never count, and undecided ones. `OpenJobs.hidden(prefix)` adds them to its own. Compaction and retention ask that. DELETE and the deletion of a database ask `blocked`. Section 7 says what is still missing before files are moved. `OpenJobs.view` does not name them, since queries still read undecided files and ask `Cold`.
 - `Elsewhere.blocked(prefix)`: why nobody may change files under it now, be it a day, a table or a database. `OpenJobs.hidden(prefix)` fails with that reason, except for the empty prefix.
 - `Elsewhere.before_delete(files)`: called under the hold, right before hot files are deleted. It takes `copying` entries away, puts their objects into `drop`, and returns when that is on the disk. When it fails, also because the table is blocked, nothing is deleted. Compaction calls it at the end of a job and in recovery; `replace_file` leaves the old file to recovery. A move takes no file that an unfinished job names (`OpenJobs.may_name`).
 
@@ -235,9 +236,9 @@ Without a license at the start the routes do not exist, and when it ends later t
 | storage | the S3 layer for `.Cold` with `OutcomeUnknown` and `settle`; for `owner.json` a write on the condition of a version |
 | compaction | `wait_for_queries`. The service `Elsewhere`, its uses and the refusal of a job by hand are there |
 | query | the cold view in `fixed_files`; S3 names in the file list; `httpfs` in the build, and before the lockdown a secret and an allowed directory for the prefix alone; no key, bucket or endpoint in an answer or a log line. Without partition pruning, each query of a moved table reads the footer of every cold file |
-| lifecycle | before files are moved: retention, a DELETE that removes whole files and the deletion of a database call `before_delete` right before they delete, and the last one asks `blocked` first. Later section 3 in DELETE, retention, the deletion of a database and the lists of names |
+| lifecycle | before files are moved: retention, a DELETE that removes whole files and the deletion of a database call `before_delete` right before they delete. Later section 3 in DELETE, retention, the deletion of a database and the lists of names |
 | ingest | the mark of a complete anchor; the types of columns also from cold files, when the hot store has none with an answer |
-| backup | before files are moved: it leaves out what `hidden` names. Later the end of section 5 |
+| backup | a table that answers 503 stops a full backup, so that none lacks its rows. Before files are moved: it leaves out what `hidden` names. Later the end of section 5 |
 
 ## 8. Order of work
 

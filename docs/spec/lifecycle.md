@@ -116,7 +116,7 @@ DELETE order (1068): 403 `Delete operations are disabled. Set delete.enabled=tru
 
 **Differences** of the port (`pkg/lifecycle/delete_database.blood`):
 
-- It first takes the lock on the files of the database. After five seconds without it: 409 `database deletion rejected: ...`, and nothing is changed.
+- It first takes the lock on the files of the database. After five seconds without it: 409 `database deletion rejected: ...`, and nothing is changed. When nobody can tell which files of one of its tables count, because of cold storage (`OpenJobs.blocked`), it is a 503 with `Retry-After`.
 - From the flush to the end no request can write to the database: a write gets 503 with `Retry-After: 1`. After the delete a write makes the database anew.
 - The flush comes before the check whether the database exists. So one whose rows are all still in memory is deleted; in Go it is a 404, and the rows are stored later.
 - A database without a marker gets one before its first file is deleted. So it stays listed until everything is gone, also when the server is killed, and a second delete finishes. In Go only databases made with POST have one.
@@ -209,7 +209,7 @@ A file too wide for the shared memory limit goes to a private one-thread DuckDB 
 - A running count ends at once when the client leaves, but at a stop of the server only when the time for running requests is over.
 - Letters outside of ASCII next to a keyword: Go refuses `xſet = 1`, because its patterns read `ſ` as `s`, and the port refuses `set` followed by the Kelvin sign. DuckDB reads each as one ordinary name.
 - Files that a journal record names count like the others, because queries read them. The port writes no records.
-- The count leaves out the files that a query leaves out: those of a compaction that is not over, and those about to be removed. When a query of the measurement would be refused because nobody can tell which files count, a dry run is a 503 with the same reason.
+- The count leaves out the files that a query leaves out: those of a compaction that is not over, and those about to be removed. When a query of the measurement would be refused because nobody can tell which files count, a dry run is a 503 with the same reason. The delete itself asks `OpenJobs.blocked` too, once it has the lock.
 - A clause with a NUL byte is refused: DuckDB would read only the part before it. A clause with `?` or `$1` is a 500 with another text than Go's.
 
 ### 4.6 Deleting in the port (`pkg/lifecycle/delete_run.blood`, `rewrites.blood`)
