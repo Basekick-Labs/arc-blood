@@ -204,7 +204,7 @@ priv struct Buf {
     runs: Vec<Run>
     rows: u64
     bytes: u64
-    owners: Vec<(u64, u64)>
+    owners: Vec<Owned>
     signature: str
     /// Monotonic time of the first row.
     since: u64
@@ -229,8 +229,8 @@ priv struct Pending {
     /// When its first rows came.
     since: u64
     bytes: u64
-    /// By import: its rows here that the log does not have.
-    owners: Vec<(u64, u64)>
+    /// The rows of imports here.
+    owners: Vec<Owned>
 }
 
 /// One import, from [[Buffer.open_import]] to [[Buffer.finish_import]], which must follow on every path.
@@ -241,6 +241,10 @@ pub linear struct Import { priv id: u64, priv database: str }
 pub fn Import.for_test(database: str) -> Import { Import { id: 0, database: database.clone() } }
 pub fn Import.end_for_test(move i: Import) { let Import { .. } = move i }
 
+/// Rows of one import in a buffer or task, and how many of them the log does not have.
+@derive(Copy)
+priv struct Owned { import: u64, rows: u64, unlogged: u64 }
+
 priv struct Importing {
     /// Bytes held when it began, and how many it may add.
     base: u64
@@ -249,6 +253,9 @@ priv struct Importing {
     /// Rows that the log does not have: held now, and in a flush that failed.
     unlogged: u64
     at_risk: u64
+    /// All rows that are held now, and those in a flush that failed.
+    held: u64
+    failed: u64
 }
 
 /// A caller of `flush_all`: the tasks it still waits for, and how the others ended.
@@ -412,13 +419,14 @@ priv fn State.end(mut s: State, id: u64, rows: u64, unlogged: u64, o: Outcome) {
     let failed = !o.error.is_empty()
     if s.pending.remove(id) is .Some(p) {
         s.stats.held_bytes -= p.bytes
-        for (import, n) in p.owners {
+        for x in p.owners {
             // It can have given up waiting.
-            let .Some(at) = s.imports.index_of_opt(import) else { continue }
+            let .Some(at) = s.imports.index_of_opt(x.import) else { continue }
             let all = s.imports.values_view_mut()
-            all[at].unlogged -= n
+            all[at].unlogged -= x.unlogged
+            all[at].held -= x.rows
             // Which rows a failed flush did store is not known by import.
-            if failed { all[at].at_risk += n }
+            if failed { all[at].at_risk += x.unlogged; all[at].failed += x.rows }
         }
     }
     s.stats.stored_rows += o.stored
@@ -665,9 +673,9 @@ pub shareable service Buffer {
     /// Call it between batches: waits until all imports together hold no more than they may. Fails when
     /// that takes too long, or when rows of this import were lost.
     fn pace(i: Import, budget_ns: u64) fails { FlushError };
-    /// Hands what the import wrote to the workers. It does not wait for rows that the log took: with
-    /// `wal.ack_mode` `queued` that means, as for any write, that they are on their way to its file. For
-    /// others it waits, and fails when they are not stored. A failed flush of other writers does not count.
+    /// Stores what the import wrote and waits for it, so that a query finds the rows afterwards. Fails when a
+    /// flush with rows of the import failed, now or earlier, and says whether the log has them. A failed
+    /// flush of other writers does not count.
     fn finish_import(move i: Import, budget_ns: u64) fails { FlushError };
     /// The size of all rows that are not stored yet.
     fn buffered_bytes() -> u64;
@@ -1083,8 +1091,8 @@ priv fn State.accept(mut s: State, l: Limits, key: str, signature: str, bytes: u
         if r.token.is_none() { unlogged += r.rows }
         add_run(mut bufs[at].runs, move r)
     }
-    if import is .Some(id) && unlogged > 0 {
-        add_owner(mut bufs[at].owners, id, unlogged)
+    if import is .Some(id) {
+        add_owner(mut bufs[at].owners, Owned { import: id, rows, unlogged })
     }
     bufs[at].rows += rows
     bufs[at].bytes += bytes
@@ -1093,7 +1101,7 @@ priv fn State.accept(mut s: State, l: Limits, key: str, signature: str, bytes: u
     s.stats.taken_rows += rows
     let full = bufs[at].rows >= l.max_rows
     let buf_id = bufs[at].id
-    if import is .Some(id) { s.note_import(id, key, unlogged) }
+    if import is .Some(id) { s.note_import(id, key, rows, unlogged) }
     if full {
         let id = buf_id
         if s.queue.len() < l.queue {
@@ -1107,18 +1115,20 @@ priv fn State.accept(mut s: State, l: Limits, key: str, signature: str, bytes: u
     .Taken { wakes }
 }
 
-fn add_owner(mut owners: Vec<(u64, u64)>, id: u64, rows: u64) {
+fn add_owner(mut owners: Vec<Owned>, x: Owned) {
     for i in 0..owners.len() {
-        if owners[i].0 == id { owners[i] = (id, owners[i].1 + rows); return }
+        let o = owners[i]
+        if o.import == x.import { owners[i] = Owned { import: o.import, rows: o.rows + x.rows, unlogged: o.unlogged + x.unlogged }; return }
     }
-    owners.push((id, rows))
+    owners.push(x)
 }
 
-priv fn State.note_import(mut s: State, id: u64, key: str, unlogged: u64) {
+priv fn State.note_import(mut s: State, id: u64, key: str, rows: u64, unlogged: u64) {
     let .Some(at) = s.imports.index_of_opt(id) else { return }
     let name = names_of(key).1.clone()
     s.imports.with_value_mut(at, { mut i =>
         i.unlogged += unlogged
+        i.held += rows
         if !i.measurements.contains(name) { i.measurements.insert(name.clone(), true) }
     })
 }
@@ -1211,7 +1221,7 @@ priv fn is_full(state: std.sync.Shared<std.sync.Mutex<State>>, limit: u64, repor
 
 priv fn State.start_import(mut s: State, allowance: u64) -> u64 {
     s.next_id += 1
-    s.imports.insert(s.next_id, Importing { base: s.stats.held_bytes, allowance, measurements: std.BTreeMap.new(), unlogged: 0, at_risk: 0 })
+    s.imports.insert(s.next_id, Importing { base: s.stats.held_bytes, allowance, measurements: std.BTreeMap.new(), unlogged: 0, at_risk: 0, held: 0, failed: 0 })
     s.next_id
 }
 
@@ -1264,8 +1274,7 @@ priv fn hold_back(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, wake
     }
 }
 
-/// Hands over what the import wrote, and waits for the rows that the log does not have. Why they are
-/// not all stored, or "".
+/// Hands over what the import wrote, and waits until it is in files. Why it is not all there, or "".
 priv fn end_import(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, wake: std.sync.Channel<()>, id: u64, database: str, end: u64) -> str {
     let tasks = state.with_mutex { mut s =>
         // Other imports may use its allowance from now on.
@@ -1277,15 +1286,18 @@ priv fn end_import(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, wak
     }
     for _ in 0..std.num.min(tasks, l.workers) { let _ = wake.try_send(()) }
     loop {
-        let (left, risk, flag) = state.with_mutex { mut s =>
-            let (left, risk): (u64, u64) = if s.imports.get_view(id) is .Some(i) { (i.unlogged, i.at_risk) } else { (0, 0) }
-            (left, risk, s.changed.share())
+        let (left, risk, failed, unlogged, flag) = state.with_mutex { mut s =>
+            let (left, risk, failed, unlogged): (u64, u64, u64, u64) = if s.imports.get_view(id) is .Some(i) { (i.held, i.at_risk, i.failed, i.unlogged) } else { (0, 0, 0, 0) }
+            (left, risk, failed, unlogged, s.changed.share())
         }
-        if left == 0 || risk > 0 {
+        // While rows without a WAL copy are on their way, another failure can still be the worse one.
+        if left == 0 || risk > 0 || failed > 0 && unlogged == 0 {
             std.sync.Shared.release(move flag)
-            return if risk > 0 { at_risk(risk) } else { "" }
+            return if risk > 0 { at_risk(risk) } else if failed > 0 { "$failed of this import's rows were in a flush that failed; the WAL has them and they are stored later" } else { "" }
         }
-        if !wait_flag(move flag, end) { return "flushes of $left rows without a WAL copy are still running, so whether they are stored is not known" }
+        if !wait_flag(move flag, end) {
+            return if unlogged > 0 { "flushes of $unlogged rows without a WAL copy are still running, so whether they are stored is not known" } else { "flushes of $left rows are still running; the WAL has them" }
+        }
     }
 }
 
