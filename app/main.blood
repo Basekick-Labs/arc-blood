@@ -138,6 +138,23 @@ fn audit_settings(s: arc_config.Settings, licensed: bool) -> Option<audit.Settin
     .Some(settings)
 }
 
+/// The settings of tiering, with its table ready, or `.None` when there is none. Nothing about it stops
+/// the start.
+fn tiering_settings(s: arc_config.Settings, licensed: bool) -> Option<tiering.Settings> needs { license.Gate, sql.Db, std.Log } {
+    if !s.flag("tiered_storage.enabled") { return .None }
+    if !license.Gate.allows(.TieredStorage) {
+        std.Log.warn(if licensed { "License does not include tiered_storage feature - feature disabled" } else { "Tiered storage requires enterprise license - feature disabled" })
+        return .None
+    }
+    tiering.migrate() catch { e => {
+        std.Log.error("Failed to create tiering manager - feature disabled", [.Str("error", std.text.show(e))])
+        return .None
+    } }
+    let settings = tiering.Settings { hot_max_age_days: s.int("tiered_storage.default_hot_max_age_days") }
+    std.Log.info("Tiered storage enabled", [.Str("schedule", s.text("tiered_storage.migration_schedule")), .Bool("cold_enabled", false), .Int("default_hot_days", settings.hot_max_age_days)])
+    .Some(settings)
+}
+
 /// Stops the start when Go Arc's tiering left something in `arc.db` that this port cannot serve yet.
 /// With files in cold storage queries would leave out their rows without a word, and a delete would say
 /// that they are gone. It asks no setting and no license, and changes no data. `opened` is the file
@@ -227,9 +244,10 @@ fn serve_with_database(start: Start, licensed: Option<license.License>, db: duck
         let own: Option<OwnLog> = match start.log { .Some(l) => .Some(OwnLog { log: std.sync.Shared.new(open_log(l)?), upkeep: l.upkeep }), .None => .None }
         defer let_go_of_log(move own)
         let trail = audit_settings(s, licensed.is_some())
+        let tiers = tiering_settings(s, licensed.is_some())
         if !start.tokens.enabled {
             std.Log.warn("Authentication is DISABLED - all endpoints are public")
-            let on = Enabled { monitor: move views, auth: false, license: licensed.clone(), license_configured: has_license_setting(start.loaded.settings), lifecycle: move unit, audit: trail, storage_path: start.loaded.core.storage_path.clone() }
+            let on = Enabled { monitor: move views, auth: false, license: licensed.clone(), license_configured: has_license_setting(start.loaded.settings), lifecycle: move unit, audit: trail, tiering: tiers, storage_path: start.loaded.core.storage_path.clone() }
             provide { auth.Tokens.Off, auth.Access.ByToken, server.Gate.Open } { with_log(start, own, db, signals, started_ns, on, tls_server)? }
             return
         }
@@ -237,7 +255,7 @@ fn serve_with_database(start: Start, licensed: Option<license.License>, db: duck
         if !ready.banner.is_empty() { std.sys.Stdio.eprintln(ready.banner) }
         let (ttl, size) = (s.int("auth.cache_ttl"), s.int("auth.max_cache_size"))
         std.Log.info("Authentication enabled", [.Str("db_path", configured), .Int("cache_ttl", ttl), .Int("max_cache_size", size)])
-        let on = Enabled { monitor: move views, auth: true, license: licensed.clone(), license_configured: has_license_setting(start.loaded.settings), lifecycle: move unit, audit: trail, storage_path: start.loaded.core.storage_path.clone() }
+        let on = Enabled { monitor: move views, auth: true, license: licensed.clone(), license_configured: has_license_setting(start.loaded.settings), lifecycle: move unit, audit: trail, tiering: tiers, storage_path: start.loaded.core.storage_path.clone() }
         provide { auth.Tokens.Database(auth.TokensConfig { cache_ttl_seconds: ttl, max_cache_size: size, slow_checks: start.slow_checks, platform_id: ready.platform_id }) } {
             provide { auth.Gate(s.flag("auth.metrics_public")), auth.Access.ByToken } { with_log(start, own, db, signals, started_ns, on, tls_server)? }
         }
@@ -304,7 +322,7 @@ fn open_and_serve(given: Start, licensed: Option<license.License>, signals: std.
 
 layer RestOf(outlet: arc_log.Outlet): server.LastLines needs { std.sys.Clock } { fn write() { let _ = outlet.finish() } }
 
-fn run() needs {
+fn run(heaps: machine.Heaps) needs {
     tls.Tls, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.os.Libc, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
     std.sys.Process, std.sys.Random, std.tasks.Tasks, duckdb.Native, machine.Native, space.Native,
 } fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, duckdb.Error, sql.Error } {
@@ -330,6 +348,8 @@ fn run() needs {
         }
         if !outlet.is_up() { fail CannotStart { text: "Cannot start the log: the system refuses more threads or descriptors" } }
         provide { arc_metrics.Metrics.Live, arc_log.Lines(arc_log.min_level(core.log_level), outlet), RestOf(outlet) } {
+            // A limit of 0 is none of ours.
+            std.Log.info("Heaps of the C library", [.Int("limit", heaps.count.to_i64()), .Str("reason", heaps.why), .Int("memory_bytes", heaps.memory)])
             run_with_log(start, signals, tls_server)?
         }
     }
@@ -337,13 +357,14 @@ fn run() needs {
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.tasks.PoolTasks, duckdb.Native, machine.Native, space.Native } {
+        let heaps = machine.limit_heaps()
         // The server starts itself this way for each compaction job. It reads no settings.
         if std.sys.Env.arg(0) is .Some(word) && word == "compact" {
             let args: Vec<str> = []
             while std.sys.Env.arg(args.len() + 1) is .Some(a) { args.push(a) }
             return compaction.child_main(args)
         }
-        let text = try { provide { tls.awslc.Sys, tls.awslc.Live } { run()? }; return 0 } catch {
+        let text = try { provide { tls.awslc.Sys, tls.awslc.Live } { run(heaps)? }; return 0 } catch {
             CannotStart { text } => text
             server.BadHost { host } => "server.host is not an address to listen on: $host"
             std.sys.IoError { path, kind } => "Cannot serve: ${kind.message()} $path"

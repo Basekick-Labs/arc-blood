@@ -28,7 +28,8 @@ A feature counts as working only when the conformance tests get the same answers
 | Backup | Started; not in the server yet |
 | Iceberg | Not started |
 | Audit log (Enterprise) | Works over HTTP |
-| Enterprise features: RBAC, tiering | Started; not in the server yet |
+| Cold storage tiering (Enterprise) | In progress: policies for each database; no files are moved yet |
+| RBAC (Enterprise) | Started; not in the server yet |
 | Clustering, Flight SQL, edge sync | Not planned: this port is a single server with the HTTP API. Switching one of them on stops the start |
 
 This port sends no telemetry.
@@ -41,6 +42,7 @@ There are no binary releases. You need macOS 15 or later on Apple Silicon, or Li
 git clone https://github.com/Basekick-Labs/arc-blood && cd arc-blood
 ./scripts/install-blood.sh          # Blood 0.0.28 into ~/.blood, checksum verified
 ./scripts/fetch-duckdb.sh           # DuckDB 1.5.6 static libraries, checksum verified
+./scripts/fetch-httpfs.sh           # DuckDB's signed httpfs extension for S3, checksum verified, into target/
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood test
