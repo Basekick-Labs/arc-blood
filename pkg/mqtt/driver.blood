@@ -23,7 +23,13 @@ priv enum Stage {
 }
 
 @derive(Eq, Copy)
-priv enum Halt { No, Leave, Quit }
+priv enum Halt {
+    No
+    Leave
+    /// The server stops. The answer to UNSUBSCRIBE is awaited only until then.
+    Away { by: u64 }
+    Quit
+}
 
 /// The one message that a subscription has in hand.
 priv struct Held {
@@ -73,6 +79,8 @@ priv linear struct Peer {
     /// A message was given back that the broker has to send again.
     owed: bool
     leaving: bool
+    /// DISCONNECT is on its way, and the broker's end of the connection is awaited.
+    bye: bool
     /// The log has the reason already.
     told: bool
     /// The descriptor that the poller knows, and what for. `stale`: it has been closed since.
@@ -119,6 +127,10 @@ priv const FIRST_HOLD_NS: u64 = 250_000_000
 priv const NAMING_MAX: u64 = 2
 /// A connection that ends sooner doesn't shorten the pauses: two clients with one id push each other out for ever.
 priv const STEADY_NS: u64 = 30_000_000_000
+/// For all subscriptions together, when the server stops. A write in hand ends in any case.
+priv const AWAY_NS: u64 = 1_000_000_000
+/// For the acknowledgement of a write that ends when that time is nearly over or past.
+priv const LATE_NS: u64 = 250_000_000
 priv const TURN_NS: u64 = 1_000_000_000
 priv const SECOND: u64 = 1_000_000_000
 priv const TARGET: str = "mqtt"
@@ -199,7 +211,16 @@ priv fn run(hub: Hub, mut poll: std.sys.Poller, jobs: std.sync.Channel<Job>, res
                 .Quit => {
                     quit = true
                     for i in 0..peers.len() {
-                        peers[i].halt = .Quit
+                        match peers[i].halt {
+                            .No => peers[i].halt = .Away { by: std.u64.saturating_add(now, AWAY_NS) }
+                            // Somebody stopped it before, so the broker keeps nothing for it either. A restart comes back
+                            // with Arc, but only as the same client can it get what the broker keeps.
+                            .Leave => {
+                                peers[i].plan.returns = peers[i].next is .Some(n) && n.returns && n.collects_like(peers[i].plan)
+                                peers[i].halt = .Away { by: std.u64.saturating_add(now, AWAY_NS) }
+                            }
+                            .Away { .. } | .Quit => {}
+                        }
                         peers[i].next = .None
                     }
                 }
@@ -247,12 +268,15 @@ priv fn run(hub: Hub, mut poll: std.sys.Poller, jobs: std.sync.Channel<Job>, res
     }
 }
 
+/// Whether the broker sees the same client with the same topics.
+priv fn Plan.collects_like(p: Plan, other: Plan) -> bool { p.address == other.address && p.options.client_id == other.options.client_id && p.options.topics == other.options.topics }
+
 priv fn new_peer(uid: u64, move plan: Plan, now: u64) -> Peer {
     let first_by = if plan.insist { std.u64.MAX } else { std.u64.saturating_add(now, std.u64.saturating_mul(plan.first_s, SECOND)) }
     Peer {
         first_by
         uid, ends: plan.run, plan: move plan, next: .None, halt: .No, stage: .Unnamed, at: [], which: 0, client: .None, line: .None, dead: Vec.new_linear(), session: .None, memory: Memory.new(), old: false,
-        held: .None, asks: 0, granted: 0, pause_s: 1, hold_ns: FIRST_HOLD_NS, was_up: false, up: false, up_ns: 0, owed: false, leaving: false, told: false,
+        held: .None, asks: 0, granted: 0, pause_s: 1, hold_ns: FIRST_HOLD_NS, was_up: false, up: false, up_ns: 0, owed: false, leaving: false, bye: false, told: false,
         fd: -1, stale: false, watched: std.sys.Interest.empty(), readable: false, writable: false, more: false, noted: Map.new(), sweep_ns: 0,
     }
 }
@@ -271,16 +295,17 @@ priv fn Peer.reads(p: Peer) -> bool {
 }
 
 priv fn Peer.wakes_at(p: Peer, now: u64) -> u64 {
-    if (p.more && p.reads()) || (p.halt == .Quit && !p.is_storing()) { return now }
+    if (p.more && (p.bye || p.reads())) || (p.halt == .Quit && !p.is_storing()) { return now }
     let at = match p.stage {
         // One that stops only waits for the write.
         .Resting { until } => if p.halt == .No { until } else { std.u64.MAX }
         .Dialing { by, .. } => by
-        .Talking => match p.session { .Some(s) => s.wakes_at(), .None => std.u64.MAX }
+        .Talking => match p.session { .Some(s) => if p.bye { std.u64.MAX } else { s.wakes_at() }, .None => std.u64.MAX }
         .Unnamed | .Naming => std.u64.MAX
     }
     if p.may_retry() && p.held is .Some(h) { at = std.num.min(at, h.next_ns) }
     if p.is_first() { at = std.num.min(at, p.first_by) }
+    if p.halt is .Away { by } && !p.is_storing() { at = std.num.min(at, by) }
     at
 }
 
@@ -300,7 +325,10 @@ priv fn take(mut peers: Vec<Peer>, move o: Outcome, mut books: Books, hub: Hub, 
     for i in 0..peers.len() {
         if peers[i].uid != uid { continue }
         match move o {
-            .Tried { payload, verdict, .. } => peers[i].tried(move payload, verdict, mut books, hub, limits, now)
+            .Tried { payload, verdict, .. } => {
+                peers[i].tried(move payload, verdict, mut books, hub, limits, now)
+                if peers[i].halt is .Away { by } { peers[i].halt = .Away { by: std.num.max(by, std.u64.saturating_add(now, LATE_NS)) } }
+            }
             .Found { at, client, .. } => {
                 if std.mem.replace(mut peers[i].client, move client) is .Some(old) { old.close() }
                 peers[i].at = at
@@ -320,7 +348,7 @@ priv fn Peer.step(mut p: Peer, mut poll: std.sys.Poller, mut books: Books, jobs:
 {
     // A place in a line is for those that go on.
     if p.halt != .No { books.leave_lines(p.uid) }
-    if p.halt != .No && p.may_end(mut books, now) { return p.finish(mut poll, mut books, hub) }
+    if p.halt != .No && p.may_end(mut books, now) { return (p.parts(now) && p.watch(mut poll)) || p.finish(mut poll, mut books, hub) }
     if p.halt == .No {
         if p.stage is .Resting { until } && now >= until {
             p.stage = .Unnamed
@@ -391,19 +419,48 @@ priv fn Peer.may_end(mut p: Peer, mut books: Books, now: u64) -> bool {
     if p.is_storing() { return false }
     p.let_go(mut books)
     if p.halt == .Quit || p.stage != .Talking { return true }
-    if p.leaving { return false }
+    let late = p.halt is .Away { by } && now >= by
+    if p.leaving { return late }
     let .Some(s) = std.mem.take(mut p.session) else { return true }
-    p.leaving = s.leave(now)
+    p.leaving = s.leave(now, p.halt is .Away { .. } && p.plan.returns)
     p.session = .Some(move s)
     p.give_back(mut books)
-    !p.leaving
+    // Then [[Peer.finish]] still sends it.
+    !p.leaving || late
+}
+
+/// Says goodbye when the server stops, and reads until the broker has ended the connection. A socket that is
+/// closed with bytes that nobody has read resets the connection, and then the broker forgets the
+/// acknowledgements that it has not read yet: those messages would come twice. False: there is nothing to wait for.
+priv fn Peer.parts(mut p: Peer, now: u64) -> bool needs { std.sys.Net, tls.Tls } {
+    let .Away { by } = p.halt else { return false }
+    if now >= by || p.stage != .Talking { return false }
+    let .Some(s) = std.mem.take(mut p.session) else { return false }
+    let accepted = s.is_accepted()
+    let .Some(l) = std.mem.take(mut p.line) else {
+        p.session = .Some(move s)
+        return false
+    }
+    if accepted && !p.bye {
+        p.bye = true
+        s.disconnect()
+        l.send(s.take_output(now))
+    }
+    p.session = .Some(move s)
+    let thrown_away = std.bytes.Bytes.new()
+    let there = accepted && !(l.flush() is .Lost { .. }) && !(l.receive(mut thrown_away) is .Lost { .. })
+    p.more = !thrown_away.is_empty()
+    p.readable = false
+    p.writable = false
+    p.put_line(move l)
+    there
 }
 
 /// Always false, for [[Peer.step]].
 priv fn Peer.finish(mut p: Peer, mut poll: std.sys.Poller, mut books: Books, hub: Hub) -> bool needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     p.give_back(mut books)
     p.let_go(mut books)
-    if std.mem.take(mut p.session) is .Some(s) && std.mem.take(mut p.line) is .Some(l) {
+    if !p.bye && std.mem.take(mut p.session) is .Some(s) && std.mem.take(mut p.line) is .Some(l) {
         s.disconnect()
         l.send(s.take_output(0))
         // One attempt: a broker that takes nothing now is told by the end of the connection.
@@ -630,8 +687,8 @@ priv fn Peer.pump_session(mut p: Peer, mut s: Session, mut books: Books, jobs: s
                 p.complain("An MQTT message was thrown away", topic, "$bytes bytes are more than mqtt.max_message_bytes allows", now)
             }
             .Stray { topic } => {
-                hub.change(p.plan.id, p.plan.run, |mut s: Status| { s.dropped += 1 })
-                p.complain("An MQTT message was thrown away", topic, "no topic of the subscription takes it", now)
+                hub.change(p.plan.id, p.plan.run, |mut s: Status| { s.failed += 1 })
+                p.complain("An MQTT message was thrown away", topic, "the subscription does not have this topic: the broker still holds it from an earlier session", now)
             }
             .Left => {
                 p.halt = .Quit
@@ -751,7 +808,7 @@ priv fn Peer.watch(mut p: Peer, mut poll: std.sys.Poller) -> bool needs { std.sy
         p.stale = false
     }
     let want = std.sys.Interest.empty()
-    let reads = if p.stage == .Talking { p.reads() } else { true }
+    let reads = if p.stage == .Talking { p.bye || p.reads() } else { true }
     let .Some(l) = p.line else { return true }
     if l.raw() < 0 { return true }
     if l.wants_read() && reads { want = want.with(.Readable) }

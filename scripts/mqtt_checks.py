@@ -203,7 +203,7 @@ def basics():
     b.publish("q1/a", raw=b"y" * 100_000)
     ok("a message that can never be stored, or is too large, does not hold up the others", p.got("one", "two", "", "after", "100000 bytes", id="q1"), p.lines[-5:])
     s = p.until("q1", "stored=5")
-    ok("they count as failed", "received=7 stored=5 failed=2 dropped=0 reconnects=0" in s, s)
+    ok("they count as failed", "received=7 stored=5 failed=2 reconnects=0" in s, s)
     p.order("stop q1")
     s = p.until("q1", "Ended")
     b.publish("q1/a", "while stopped")
@@ -717,7 +717,143 @@ def routed():
     ok("the end", p.quit(), p.lines[-3:])
 
 
-PARTS = {"routed": routed, "basics": basics, "holding": holding, "reconnecting": reconnecting, "secured": secured, "accidents": accidents, "starts": starts}
+def away():
+    """What the broker keeps when the server stops."""
+    # Without its own limit of 1000 messages.
+    b = Broker("away", "allow_anonymous true", "max_queued_messages 0")
+    for qos in (1, 2):
+        total, got = 4000, []
+        p = Probe(f"p9{qos}")
+        p.up("many", b, "many/#", qos=qos)
+        out = subprocess.Popen(["mosquitto_pub", "-h", "127.0.0.1", "-p", str(b.port), "-t", "many/x", "-q", str(qos), "-l"], stdin=subprocess.PIPE, text=True)
+        running.append(out)
+
+        def feed():
+            for i in range(total):
+                out.stdin.write(f"m{i}\n")
+                if i % 40 == 0:
+                    out.stdin.flush()
+                    time.sleep(0.02)
+            out.stdin.flush()
+
+        threading.Thread(target=feed, daemon=True).start()
+        clean = True
+        for _ in range(5):
+            time.sleep(0.3)
+            clean = p.quit() and clean
+            got += p.stored()
+            p = Probe(f"p9{qos}")
+            p.up("many", b, "many/#", qos=qos)
+        p.wait(lambda: len(got) + len(p.stored()) >= total, 60)
+        # It leaves at the end of its input, also with messages that it has not sent yet.
+        out.stdin.close()
+        time.sleep(0.5)
+        got += p.stored()
+        ok(f"QoS {qos}: five restarts while messages are published lose none and double none", clean and len(got) == total and len(set(got)) == total, (len(got), len(set(got))))
+        p.quit()
+
+    p, other = Probe("pa"), Probe("pb")
+    p.up("mine", b, "$share/g/s/#")
+    other.up("theirs", b, "$share/g/s/#")
+    p.up("once", b, "once/#")
+    p.up("stays", b, "stays/#")
+    ok("the end", p.quit(), p.lines[-3:])
+    b.publish("s/x", *[str(i) for i in range(40)])
+    ok("the rest of a group gets every message meanwhile", other.wait(lambda: len(other.stored()) == 40), len(other.stored()))
+    b.publish("once/x", "nobody wants this")
+    b.publish("stays/x", "kept")
+    p = Probe("pa")
+    p.up("once", b, "once/#")
+    p.up("stays", b, "stays/#")
+    ok("what does not start again is not kept, the rest is", p.got("kept"), p.stored())
+    p.quit()
+    other.quit()
+
+    # The broker still has a session with a topic that the subscription has no more.
+    p = Probe("pc")
+    p.up("less", b, "gone/#")
+    p.quit()
+    b.publish("gone/x", *["old"] * 60)
+    p = Probe("pc")
+    p.up("less", b, "left/#")
+    b.publish("left/x", *[str(i) for i in range(50)])
+    ok("messages for a topic that was removed do not hold up the others", p.got(*[str(i) for i in range(50)]), len(p.stored()))
+    s = p.until("less", "failed=60")
+    ok("they count as failed", "failed=60" in s and p.logged("does not have this topic") == 1, s)
+    p.quit()
+
+    # Somebody stops it while a message is being written, and then the server stops.
+    p = Probe("pe")
+    p.up("ended", b, "ended/#")
+    p.flag("slow")
+    b.publish("ended/x", "one")
+    time.sleep(0.3)
+    p.order("stop ended")
+    p.quit()
+    b.publish("ended/x", "nobody wants this")
+    p.flag("slow", False)
+    p = Probe("pe")
+    p.up("ended", b, "ended/#")
+    b.publish("ended/x", "new")
+    ok("a server stop does not undo a stop that waits for a write", p.got("new") and p.stored() == ["new"], p.stored())
+    p.quit()
+
+    # The same with a restart, which comes back with the server.
+    p = Probe("pg")
+    p.up("again", b, "again/#")
+    p.flag("slow")
+    b.publish("again/x", "one")
+    time.sleep(0.3)
+    p.begin("again", b, "again/#")
+    p.quit()
+    b.publish("again/x", "meanwhile")
+    p.flag("slow", False)
+    p = Probe("pg")
+    p.up("again", b, "again/#")
+    ok("a restart that a server stop overtakes loses nothing", p.got("meanwhile"), p.stored())
+    p.quit()
+
+    # A silent broker holds up the end for a second only, and none of what it sends is stored.
+    for name, first in (("once", 0xA2), ("stays", 0xE0)):
+        p, f = Probe("pd" + name), Fake()
+        p.begin(name, f, "t/#")
+        f.accept()
+        p.until(name, "Connected")
+        p.p.stdin.close()
+        begun = time.time()
+        ok(f"a server stop {'unsubscribes what does not start again' if name == 'once' else 'only disconnects the rest'}", f.packet()[0] == first)
+        f.c.sendall(message(b"late", 1, 9))
+        try:
+            p.p.wait(20)
+        except subprocess.TimeoutExpired:
+            pass
+        ok("but waits a second at most", 0.5 < time.time() - begun < 3 and not p.stored(), (time.time() - begun, p.stored()))
+
+    # The write in hand takes longer than that, and more messages wait unread behind it.
+    p, f = Probe("pf"), Fake()
+    p.flag("slower")
+    p.begin("stays", f, "t/#")
+    f.accept()
+    p.until("stays", "Connected")
+    f.c.sendall(message(b"one", 1, 1))
+    time.sleep(0.5)
+    f.c.sendall(b"".join(message(b"z" * 2000, 1, i) for i in range(2, 20)))
+    p.p.stdin.close()
+    seen = []
+    while not seen or seen[-1] != 0xE0:
+        seen.append(f.packet()[0])
+    end = b""
+    try:
+        f.c.sendall(b"\xd0\0")
+        end = f.c.recv(100)
+    except OSError as e:
+        end = e
+    ok("the acknowledgement of a late write arrives, and the connection ends in order", seen == [0x40, 0xE0] and end == b"", (seen, end))
+    p.p.wait(20)
+    b.stop()
+
+
+PARTS = {"routed": routed, "away": away, "basics": basics, "holding": holding, "reconnecting": reconnecting, "secured": secured, "accidents": accidents, "starts": starts}
 for name in sys.argv[2:] or PARTS:
     PARTS[name]()
 print(passed, "ok,", failed, "failed")
