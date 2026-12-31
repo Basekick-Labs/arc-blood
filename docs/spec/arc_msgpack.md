@@ -134,7 +134,7 @@ Go type names leak into messages, so the port must keep the wire width: fixint `
 `map[string]interface {}`, ext -1 `time.Time`. A map is keyed by its first key's type: `{1:2}` is
 `map[int8]interface {}` **[O]**. Later keys are converted to that type, and one that cannot be is refused by its
 first byte (`msgpack: invalid code=c7 decoding int64`, `cannot decode fractional float 1.5 into int64`,
-`float -1 overflows uint64`, `got ext type=5, wanted -1`). If the first value of such a map is nil, its entry is lost **[O]**.
+`float -1 overflows uint64`, `got ext type=5, wanted -1`). A first entry whose value is nil is left out.
 Other ext ids: `msgpack: unknown ext id=N`, even under an ignored key **[O]**; id -128 gives
 `interned string at index=N does not exist`, or `unsupported ext len=N decoding interned string`.
 A nil key that Go cannot use gives `malformed payload: ` and a decoder text; the port's is `map key must not be nil`, so compare only the prefix.
@@ -210,7 +210,7 @@ counted over all measurements. 2200 rows with one distinct key each are refused;
 
 **What a file can hold** (the port only): more than 65,534 columns or 16 MiB of names in one batch, or a value over
 32 MiB, is `column value cannot be stored: measurement "m": ` plus the text line protocol uses for the same limit,
-and `in column 'c'` for a value. Go accepts these and loses the rows when it writes the file. An item without rows is accepted.
+and `in column 'c'` for a value. The write is refused and nothing of the item is stored. An item without rows is accepted.
 
 **Floats in `time` and `t`** outside the int64 range become the nearest int64, NaN becomes 0. That is Go on arm64; on amd64 Go gives the lowest int64.
 
@@ -243,7 +243,7 @@ columns. This keeps Go's order of answers: a bad name or a missing permission wi
 - It takes what Go's typed columnar decoder takes, and also columns of over 1,048,576 values, binary columns and items without times. `Direct.typed` says which of the two it was, for `typed_decode_hits` and `typed_decode_misses`.
   One exception: a body with a value over 32 MiB (also after repair of its UTF-8), or with more than 256 `tag_keys`, goes to the steps above and counts as a miss, where Go may count a hit.
 - Which of Go's two row readers takes a body is decided in `plain.blood`.
-- `Parts.late` are rows lost while rows become columns. Go sorts them together with refused batches, after the drops of `Decoded`.
+- `Parts.late` are rows left out while rows become columns. Go sorts them together with refused batches, after the drops of `Decoded`.
 - Where Go's answer depends on map order, the port uses byte order: the column in a length or type error, the column of a clash, and the order in which measurements are written.
 
 **Check against Go**: 666 requests in the tests, and 150,000 random requests in a separate run (rows, columnar items, nested batches, odd
@@ -296,7 +296,7 @@ Open: the admission budget.
 their target, or a columnar item. It has rules of its own, because its rows were accepted once:
 
 - Rows must all name the same measurement and database (`_measurement`, `_database`; without the first also `measurement` or `m`, and `database`). Otherwise the entry is refused whole, as in Go.
-- Columns that are no arrays and tag keys that are no texts are ignored. Of a repeated name the last value counts. Names that are not UTF-8, or like `time` in another case, lose their column, with an error in the log. `tag_keys` mark the tag columns again.
+- Columns that are no arrays and tag keys that are no texts are ignored. Of a repeated name the last value counts. Names that are not UTF-8, or like `time` in another case, are left out with their column, with an error in the log. `tag_keys` mark the tag columns again.
 - With `_arc_time_unit: "us"` the times are microseconds. This port writes it, so that a time of January 1970 is not taken for seconds; an entry of Go Arc never has it. It is not `time_unit`, because Go logs what a client sent, unknown keys included.
 - Without it, the first time of each of Go's batches decides the unit: of `wal.recovery_batch_size` rows, or of a columnar entry's rows up to the next stored range. The type of a column comes from the values of each part.
 
