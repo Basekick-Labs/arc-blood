@@ -104,7 +104,7 @@ Not covered yet: swapping with an Arc older than the reference, that a change mo
 ## Slices
 
 1. Harness, tests of the harness, the first cases and their recordings. **Done.**
-2. CI: `test_conform.py` and `check --strict --bin target/arc` with the pinned DuckDB CLI. **Done.**
+2. CI: `test_conform.py` and `check --strict --bin target/arc` with the pinned DuckDB CLI. A `todo` case that passes is a warning there, not a failure. **Done.**
 3. Decode MessagePack query answers; compare Arrow IPC answers by schema and rows. **Done**, except values in zstd answers.
 4. WAL recovery cases. **Done.** Retention cases. **Done.** Compaction cases with their unit; the `swap` cases already run hourly, repeated and daily compactions.
 5. S3 against a local SeaweedFS. **Done.**
