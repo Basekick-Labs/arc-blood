@@ -44,7 +44,7 @@ Keys of `backup.targets.*` are built per target and are not listed. Every variab
 | `cache.enabled` | `ARC_CACHE_ENABLED` | bool | `true` | 2932 |
 | `cache.max_size_mb` | `ARC_CACHE_MAX_SIZE_MB` | int | `1024` | 2933 |
 
-## cluster (not assigned yet)
+## cluster (not part of this port)
 
 | Key | Variable | Type | Default | Line |
 |---|---|---|---|---|
@@ -166,7 +166,7 @@ Keys of `backup.targets.*` are built per target and are not listed. Every variab
 | `delete.max_rows_per_delete` | `ARC_DELETE_MAX_ROWS_PER_DELETE` | int | `1000000` | 3119 |
 | `delete.time_pruning` | `ARC_DELETE_TIME_PRUNING` | bool | `true` | 3120 |
 
-## edge_sync (not assigned yet)
+## edge_sync (not part of this port)
 
 | Key | Variable | Type | Default | Line |
 |---|---|---|---|---|
@@ -256,7 +256,7 @@ Keys of `backup.targets.*` are built per target and are not listed. Every variab
 | `edge_sync.spoke.sync_timeout` | `ARC_EDGE_SYNC_SPOKE_SYNC_TIMEOUT` | string | `"2h"` | 3023 |
 | `edge_sync.staging_sweep_max_age_hours` | `ARC_EDGE_SYNC_STAGING_SWEEP_MAX_AGE_HOURS` | int | `72` | 3012 |
 
-## flight_sql (not assigned yet)
+## flight_sql (not part of this port)
 
 | Key | Variable | Type | Default | Line |
 |---|---|---|---|---|
