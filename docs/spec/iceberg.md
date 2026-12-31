@@ -79,7 +79,7 @@ Names that are not data:
 |---|---|---|
 | Flush | the buffer, after the file is in place | adds the file; at most one each `ingest_export_interval` for a table |
 | Compaction | the job, once queries read the output; also recovery, when it finishes or discards an output | adds the output and removes the inputs, together, or the other way round |
-| Row delete | the job, once queries read the new file | adds the new file and removes the old one, together. A confirmed row delete does not exist in the port yet |
+| Row delete | the job, once queries read the new file | adds the new file and removes the old one, together. |
 | Retention | the run, once it has hidden the files | removes them. Those that it shows again, because it gave up, come back with the next pass |
 | Database delete | the delete | the tables are dropped, see 7 |
 | Import, files put there by hand | nobody | the timed pass finds them |
@@ -95,6 +95,7 @@ Go deletes first and exports afterwards. Between the two, an external query of t
 - `arc_iceberg_removed_unpublished_total` counts the files that went without a published version **[diff]**, beside the line in the log.
 - **What it waits for**: a pass whose view was taken after the call; one that runs already does not count. The answer says whether the current snapshot is without the hidden files. A day that waits (section 3) is a no.
 - **Limits**: a budget for a whole run and not for a call, because retention hides and deletes day by day, and compaction batch by batch. A run asks as often as it needs, until 30 seconds are used up; then it no longer waits. Retention shares them with its wait for queries. The background task, and the end of a cycle, which finish the jobs of all tables, have 10 seconds for a round: a table that did not make it is tried in the next round, and 30 seconds after its first try its files go.
+- **Row delete**: files in which every row matches are hidden, then there is one call for the measurement, at most 5 seconds, then they go. A file that was replaced is left to the background task while the export is on, so a delete of thousands of files does not wait for each.
 - **Locks**: the caller may hold its files (`FileLocks`). A pass never takes such a hold, and it never asks ingest for anything, so nobody waits in a circle. A database delete does not wait here at all, because ingest is sealed during it.
 - A reader that has already planned its query with the older snapshot can still fail. Only keeping the files would help, and Arc does not keep deleted data.
 
@@ -137,7 +138,7 @@ The backup of the port leaves the warehouse out today. It has to copy the metada
 3. The data is deleted.
 4. The row of step 1 goes, whether step 3 deleted everything or not, but only when step 2 is complete. Otherwise it stays, and step 2 is repeated before the next pass.
 
-A running pass is cancelled and not waited for beyond 10 seconds. When step 2 fails, the delete goes on all the same: the record of step 1 stays, no pass touches the database, and step 2 is repeated. When even the record cannot be written, the log says so, and the delete goes on too; then old metadata can be left, and the next pass of a table with that name treats it as section 6 says. The steps also run for a database without data (404) and with the export off, so that no old table waits for a new database of that name.
+A running pass is cancelled and waited for at most 2 seconds, because ingest is sealed at that moment. When step 2 fails, the delete goes on all the same: the record of step 1 stays, no pass touches the database, and step 2 is repeated. When even the record cannot be written, the log says so, and the delete goes on too; then old metadata can be left, and the next pass of a table with that name treats it as section 6 says. The steps also run for a database without data (404) and with the export off, so that no old table waits for a new database of that name.
 
 After a crash the start repeats step 2 and then does step 4. If data is left, because the delete stopped half-way, Arc still shows the database, and the next pass makes a new table from what is there. A database that is created again gets a new `table-uuid`, in a directory without old versions.
 
