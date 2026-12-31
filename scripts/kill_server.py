@@ -25,6 +25,11 @@ only counted. Each round ends with free space and a write that has to succeed.
 
 With S3=1 the files are in SeaweedFS (scripts/fetch-seaweedfs.sh), behind a proxy that loses one answer in ten
 after the store has done what was asked, and one request in twenty before. The rules are the same.
+
+With COMPACT=1 compaction runs all the time while the clients write, and is killed with the server: in
+every second life while a job is open. Meanwhile a client counts: every query has to succeed, and none may see a row
+twice, or fewer rows than the one before. At the end everything is compacted once more, and the rules for the rows are
+the same. No compaction may drop a row that repeats, because that would hide one that recovery stored twice.
 """
 import atexit, collections, glob, http.client, json, os, random, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
@@ -32,7 +37,7 @@ BIN, MODE, ROUNDS, SEED = os.path.abspath(sys.argv[1]), sys.argv[2], int(sys.arg
 assert MODE in ('durable', 'queued', 'off'), MODE
 DUCKDB = os.path.abspath(os.environ.get('DUCKDB', 'target/duckdb-cli'))
 CONNECTIONS, IMPORTS, KILLS = 4, 1, 3
-FULL, S3 = bool(os.environ.get('FULL')), bool(os.environ.get('S3'))
+FULL, S3, COMPACT = (bool(os.environ.get(x)) for x in ('FULL', 'S3', 'COMPACT'))
 # Answers with status 500 that a full disk may cause: a part was written, or the last flush failed.
 PARTWAY = b'write stopped part-way', b'import stopped after writing', b'failed to flush imported data'
 # `queued`: an acknowledged row that is missing was answered at most so many seconds before the kill.
@@ -41,7 +46,8 @@ LAST_MOMENT = 1.0
 # many. An older one means that a flush forgot something.
 PART_MOMENT = 0.25
 if FULL: assert shutil.disk_usage(tempfile.gettempdir()).total < 1 << 30, 'FULL=1 fills the file system of TMPDIR: use a small one'
-assert not (FULL and S3), 'FULL=1 is about a local disk'
+assert not (FULL and (S3 or COMPACT)), 'FULL=1 goes with nothing else'
+assert not (S3 and COMPACT), 'the server does not compact files on S3 yet'
 rnd = random.Random(SEED)
 now, live, lost = {}, None, []
 
@@ -101,14 +107,23 @@ if S3:
     store = s3.Store(free_port); proxy = Proxy(store.port)
     assert store.call('PUT', '/kill')[0] in (200, 409)
 
+def keys(d):
+    """The names of all files of the server."""
+    if not S3: return [os.path.relpath(x, d + '/data') for x in glob.glob(d + '/data/**/*', recursive=True) if os.path.isfile(x)]
+    bucket, prefix = s3.Bucket.__new__(s3.Bucket), os.path.basename(d) + '/'
+    bucket.store, bucket.name, bucket.prefix = store, 'kill', prefix[:-1]
+    return [k.removeprefix(prefix) for k in bucket.list() if k.startswith(prefix)]
+
+def open_jobs(d):
+    # Not all keys: a job can be over before they are read.
+    return [f for _, _, files in os.walk(d + '/data/_compaction_state') for f in files if f.endswith('.json')]
+
 def fetch(d):
     """Puts the files of the store where they are without one."""
     shutil.rmtree(d + '/data', ignore_errors=True)
-    bucket, prefix = s3.Bucket.__new__(s3.Bucket), os.path.basename(d)
-    bucket.store, bucket.name, bucket.prefix = store, 'kill', prefix
-    for key in (k for k in bucket.list() if k.startswith(prefix + '/')):
-        path = os.path.join(d, 'data', key.removeprefix(prefix + '/')); os.makedirs(os.path.dirname(path), exist_ok=True)
-        status, body = store.call('GET', '/kill/' + key)[:2]; assert status == 200, (key, status)
+    for key in keys(d):
+        path = os.path.join(d, 'data', key); os.makedirs(os.path.dirname(path), exist_ok=True)
+        status, body = store.call('GET', '/kill/%s/%s' % (os.path.basename(d), key))[:2]; assert status == 200, (key, status)
         with open(path, 'wb') as f: f.write(body)
 
 def free(d):
@@ -138,7 +153,9 @@ def pack(x):
 
 def at(i):
     """The time of a row in microseconds: three hours, so that a flush can end between two files."""
-    return 1_700_000_000_000_000 + i % 3 * 3_600_000_000 + i
+    # With compaction from 00:13 on, so that the three hours are in one day.
+    first = 1_699_920_800_000_000 + i // 10_000_000 % 5 * 86_400_000_000 if COMPACT else 1_700_000_000_000_000
+    return first + i % 3 * 3_600_000_000 + i
 
 def ids_of(ids, hour): return [i for i in ids if i % 3 == hour]
 
@@ -155,7 +172,8 @@ def request(conn, first, r):
     parts, names = [], sorted(r.sample(['m0', 'm1', 'm2', 'm3'], r.choice([1, 1, 3])))
     for _ in names: parts.append(list(range(first, first + r.choice([1, 3, 40])))); first = parts[-1][-1] + 1
     if r.random() < 0.5:
-        body = '\n'.join('%s,c=%d id=%di %d' % (m, conn, i, at(i) * 1000) for m, ids in zip(names, parts) for i in ids).encode()
+        # Without a tag, because compaction drops rows that repeat in files with tags: a doubled one would not show.
+        body = '\n'.join(('%s c="%d",id=%di %d' if COMPACT else '%s,c=%d id=%di %d') % (m, conn, i, at(i) * 1000) for m, ids in zip(names, parts) for i in ids).encode()
         return '/write?db=d', {}, body, list(zip(names, parts))
     items = [{'m': m, 'columns': {'time': [at(i) for i in ids], 'id': ids, 'c': [str(conn)] * len(ids)}} for m, ids in zip(names, parts)]
     body = pack({'batch': items} if len(items) > 1 else items[0])
@@ -182,12 +200,43 @@ def write(port, conn, life, seed, log, begun):
         elif a.status != 503: entry.append((a.status, text)); return
         time.sleep(r.choice([0, 0, 0.002]))
 
+def ask(port, path, body=None):
+    c = http.client.HTTPConnection('127.0.0.1', port, timeout=100)
+    c.request('GET' if body is None else 'POST', path, body or None, {'Content-Type': 'application/json'})
+    a = c.getresponse(); return a.status, json.loads(a.read())
+
+def compact(port, seed, end):
+    """One cycle after another until the server is gone."""
+    r = random.Random(seed)
+    while not end.is_set():
+        try: status, a = ask(port, '/api/v1/compaction/trigger?wait=20s&tier=' + r.choice(['hourly', 'hourly', 'daily']), '')
+        except (OSError, http.client.HTTPException, ValueError): return
+        cycles[status, a.get('status') or a.get('error', '')[:60]] += 1
+        time.sleep(r.random() * 0.05)
+
+def count(port, end, stopping, wrong):
+    """Every query has to succeed until the server is told to end."""
+    before = {}
+    while not end.is_set():
+        for m in ('m0', 'm1', 'm2', 'm3'):
+            try: status, a = ask(port, '/api/v1/query', json.dumps({'sql': 'SELECT count(*), count(DISTINCT id) FROM d.' + m}))
+            except (OSError, http.client.HTTPException, ValueError) as e:
+                if not stopping.is_set(): wrong.append(('a query got no answer', m, repr(e)))
+                return
+            if stopping.is_set() and status != 200: return
+            # A measurement without a file yet.
+            if status == 200 and not a.get('data') and not a.get('error') and m not in before: reads['no table'] += 1; continue
+            if status != 200 or not a.get('data'): wrong.append(('a query failed', m, status, str(a)[:300])); return
+            n, ids = a['data'][0]; reads['ok'] += 1
+            if n != ids or n < before.get(m, 0): wrong.append(('a query saw rows twice or lost some', m, n, ids, 'before', before.get(m)))
+            before[m] = n
+
 def start(d, port, settings, kill_after=None, may_fail=False):
     """Starts the server and waits until it is ready, or kills it after so many seconds. True when it was not ready then."""
     global live
     env = dict(os.environ, ARC_TELEMETRY_ENABLED='false', ARC_AUTH_ENABLED='false', ARC_SERVER_HOST='127.0.0.1', ARC_SERVER_PORT=str(port),
         ARC_STORAGE_LOCAL_PATH=d + '/data', ARC_AUTH_DB_PATH=d + '/arc.db', ARC_WAL_DIRECTORY=d + '/wal',
-        ARC_COMPACTION_ENABLED='false', ARC_WAL_ENABLED=str(MODE != 'off').lower(), **settings)
+        ARC_COMPACTION_ENABLED=str(COMPACT).lower(), ARC_COMPACTION_TEMP_DIRECTORY=d + '/jobs', ARC_COMPACTION_HOURLY_SCHEDULE='0 0 30 2 *', ARC_COMPACTION_DAILY_SCHEDULE='0 0 30 2 *', ARC_COMPACTION_HOURLY_MIN_FILES='2', ARC_COMPACTION_DAILY_MIN_FILES='2', ARC_WAL_ENABLED=str(MODE != 'off').lower(), **settings)
     if MODE != 'off': env['ARC_WAL_ACK_MODE'] = MODE
     if S3:
         env.update(ARC_STORAGE_BACKEND='s3', ARC_STORAGE_S3_BUCKET='kill', ARC_STORAGE_S3_PREFIX=os.path.basename(d), ARC_STORAGE_S3_ENDPOINT='http://127.0.0.1:%d' % proxy.port,
@@ -219,8 +268,8 @@ def start(d, port, settings, kill_after=None, may_fail=False):
 def stored(d):
     """How often each id is in the files, and its measurement, time and column c. The hour in the path has to be that of the time."""
     sql = """SELECT id, count(*), min(m), max(m), min(t), max(t), min(c), max(c), bool_and(hour) FROM (
-        SELECT id, c, epoch_us(time) AS t, split_part(p, '/', 1) AS m, starts_with(p, m || strftime(time, '/%Y/%m/%d/%H/')) AS hour FROM (
-            SELECT id, c, time, filename[len('{0}/data/d/') + 1:] AS p FROM read_parquet('{0}/data/d/*/*/*/*/*/*.parquet', union_by_name = true, filename = true))) GROUP BY id""".replace('{0}', d)
+        SELECT id, c, epoch_us(time) AS t, split_part(p, '/', 1) AS m, starts_with(p, m || strftime(time, '/%Y/%m/%d/%H/')) OR starts_with(p, m || strftime(time, '/%Y/%m/%d/')) AND p LIKE '%_daily.parquet' AS hour FROM (
+            SELECT id, c, time, filename[len('{0}/data/d/') + 1:] AS p FROM read_parquet('{0}/data/d/**/*.parquet', union_by_name = true, filename = true))) GROUP BY id""".replace('{0}', d)
     out = subprocess.run([DUCKDB, '-csv', '-noheader', '-c', sql], capture_output=True, text=True, timeout=120, env=dict(os.environ, TZ='UTC'))
     if 'No files found' in out.stderr: return {}
     assert out.returncode == 0, out.stderr
@@ -231,8 +280,9 @@ def stored(d):
         found[int(i)] = int(n), m, int(t), c
     return found
 
-total = dict(requests=0, rows=0, missing=0, unanswered_stored=0, killed_starts=0, killed_before_ready=0, killed_ends=0, filled=0, failed_starts=0, twice=0, refused_stored=0)
+total = dict(requests=0, rows=0, missing=0, unanswered_stored=0, killed_starts=0, killed_before_ready=0, killed_ends=0, filled=0, failed_starts=0, twice=0, refused_stored=0, kills_amid_jobs=0)
 refused, no, taken = collections.Counter(), set(), collections.Counter()
+cycles, reads, jobs = collections.Counter(), collections.Counter(), 0
 longest, slowest, most, seen, parted, oldest_part = 0.0, 0.0, 0, collections.Counter(), 0, 0.0
 for number in range(ROUNDS):
     d = tempfile.mkdtemp(prefix='kill-server-')
@@ -247,14 +297,30 @@ for number in range(ROUNDS):
         threads = [threading.Thread(target=write, args=(port, c, life, rnd.random(), logs[c], begun), daemon=True) for c in range(CONNECTIONS + IMPORTS)]
         for t in threads: t.start()
         assert begun.wait(30), 'nothing acknowledged in 30 s'
+        # An import takes longer than a write. In a short run every kill could come before the first answer to one.
+        until = time.monotonic() + 60
+        while not taken['/api/v1/import/csv'] and live.poll() is None:
+            assert time.monotonic() < until, 'no import acknowledged in 60 s'
+            time.sleep(0.01)
         if S3: proxy.faults = True
         quiet = threading.Event()
         filler = threading.Thread(target=trouble, args=(d, rnd.random(), quiet), daemon=True)
         if FULL: filler.start()
+        if COMPACT:
+            seen_wrong, stopping = [], threading.Event()
+            others = [threading.Thread(target=compact, args=(port, rnd.random(), quiet), daemon=True), threading.Thread(target=count, args=(port, quiet, stopping, seen_wrong), daemon=True)]
+            for t in others: t.start()
         wait = rnd.choice([0.01, 0.1, 0.5, 2 if FULL else 0.5]) * (0.5 + rnd.random())
+        if COMPACT: wait += rnd.choice([0, 1, 3]) * rnd.random()
         now['kills'].append('%.3fs' % wait)
         time.sleep(wait)
-        if rnd.random() < 0.35:
+        if COMPACT and life % 2:
+            # Chance alone seldom hits a job on a slow machine.
+            until = time.monotonic() + 20
+            while not open_jobs(d) and time.monotonic() < until: time.sleep(0.002)
+            time.sleep(rnd.choice([0, 0, 0.1]) * rnd.random())
+        if COMPACT: stopping.set()
+        if rnd.random() < 0.35 and not (COMPACT and life % 2):
             # In the middle of an end in order.
             live.send_signal(signal.SIGTERM); wait = rnd.choice([0.03, 0.3]) * rnd.random(); now['kills'].append('end+%.3fs' % wait)
             time.sleep(wait); total['killed_ends'] += live.poll() is None
@@ -262,6 +328,11 @@ for number in range(ROUNDS):
         live.kill(); killed = time.monotonic(); live.wait()
         assert ended is None or ended == 0 and now['kills'][-1].startswith('end'), ('ended by itself', ended, open(d + '/log', errors='replace').read()[-2000:])
         for t in threads: t.join(40); assert not t.is_alive()
+        if COMPACT:
+            quiet.set()
+            for t in others: t.join(100); assert not t.is_alive()
+            assert not seen_wrong, seen_wrong[:3]
+            total['kills_amid_jobs'] += bool(open_jobs(d))
         wrong = [e for log in logs for e in log if len(e) > 2]
         assert not wrong, wrong[:2]
         lives.append((logs, killed))
@@ -283,6 +354,19 @@ for number in range(ROUNDS):
         slowest = max(slowest, time.monotonic() - freed)
     c = http.client.HTTPConnection('127.0.0.1', port, timeout=120); c.request('POST', '/api/v1/write/line-protocol/flush')
     a = c.getresponse(); assert a.status == 200, a.read()
+    if COMPACT:
+        for tier in ('hourly', 'daily'):
+            until = time.monotonic() + 240
+            while True:
+                status, a = ask(port, '/api/v1/compaction/trigger?wait=90s&tier=' + tier, '')
+                while a.get('status') == 'running' and time.monotonic() < until: status, a = ask(port, '/api/v1/compaction/cycles/%s?boot_id=%s' % (a['cycle_id'], a['boot_id'])); time.sleep(0.2)
+                if 'the server has just started' not in str(a.get('error')) or time.monotonic() > until: break
+                time.sleep(0.2)
+            assert (status, a.get('status')) == (200, 'completed'), (status, a)
+        # What a killed server left: the server looks every five seconds, and queries leave the old files out until then.
+        end = time.monotonic() + 60
+        while left := open_jobs(d): assert time.monotonic() < end, ('jobs stay open', left); time.sleep(0.2)
+        jobs += sum(k.endswith(('_daily.parquet', '_compacted.parquet')) for k in keys(d))
     live.send_signal(signal.SIGTERM); code = live.wait(90); assert code == 0 or FULL, code
     if FULL:
         # Rows whose flush failed are in the log until the next start.
@@ -296,6 +380,9 @@ for number in range(ROUNDS):
         most = max(most, starts)
         left, disk = [f for f in os.listdir(d + '/wal') if f.endswith('.wal')], os.statvfs(d)
         assert not left, ('files of the log are left', left, 'free bytes', disk.f_bavail * disk.f_frsize, open(d + '/log', errors='replace').read()[-5000:])
+    if COMPACT:
+        merged = [json.loads(x) for x in open(d + '/log', errors='replace') if '"Compacted files"' in x and x.startswith('{') and x.endswith('}\n')]
+        assert merged and not any(x['repeated_rows'] for x in merged), ('compaction dropped rows that were there twice', [x for x in merged if x['repeated_rows']][:3])
     if S3: fetch(d)
     rows = stored(d)
     twice = [i for i, x in rows.items() if x[0] > 1]
@@ -338,8 +425,8 @@ for number in range(ROUNDS):
             except ValueError: assert FULL, line  # Cut off, because the disk was full.
     if number == ROUNDS - 1 and rows:
         # This script has to notice a row that is there twice.
-        some = sorted(glob.glob(d + '/data/d/*/*/*/*/*/*.parquet'))[0]
-        shutil.copy(some, some[:-8] + '-copy.parquet')
+        some = sorted(glob.glob(d + '/data/d/**/*.parquet', recursive=True))[0]
+        shutil.copy(some, os.path.join(os.path.dirname(some), 'copy-' + os.path.basename(some)))
         assert any(x[0] > 1 for x in stored(d).values()), 'this test does not see doubled rows'
     shutil.rmtree(d)
 assert total['rows'] > ROUNDS * KILLS, total
@@ -351,4 +438,5 @@ print('ok', MODE, ROUNDS, 'rounds', total, 'oldest missing answer %.3f s before 
 if MODE == 'queued' and not FULL: print('in part: %d requests, the oldest answered %.1f ms before its kill' % (parted, 1000 * oldest_part))
 print('acknowledged', dict(taken), 'recoveries', dict(seen))
 if S3: print('the proxy lost %d answers, %d of them to writes, and %d requests' % (proxy.lost, proxy.lost_writes, proxy.dropped)); assert proxy.lost_writes > 0
+if COMPACT: print('compacted files at the ends', jobs, 'cycles', dict(cycles), 'reads', dict(reads)); assert jobs > ROUNDS and reads['ok'] > 0 and total['kills_amid_jobs'] > 0
 if FULL: print('writes again after %.2f s; most starts until the log was empty: %d; refusals' % (slowest, most), refused.most_common(12))

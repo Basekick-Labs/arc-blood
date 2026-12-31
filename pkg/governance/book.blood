@@ -1,0 +1,114 @@
+namespace governance
+
+@derive(Copy)
+pub struct Settings {
+    /// `governance.default_*`: for every token without a policy.
+    pub defaults: Limits,
+    /// The token of `auth.platform_token`, or 0. The API gives it no policy.
+    pub platform_id: i64 = 0,
+}
+
+/// The policies and what is used of them. Nobody waits for the database while they hold `kept`.
+pub struct Book {
+    priv settings: Settings,
+    priv kept: std.sync.Mutex<Kept>,
+    /// One change at a time, from its row to its place in `kept`: else two could end in another order here
+    /// than in the database.
+    priv turn: std.sync.Semaphore,
+}
+
+priv struct Kept { policies: std.BTreeMap<i64, Policy>, meters: std.BTreeMap<i64, Meters> }
+
+fn Book.of(move settings: Settings, stored: Vec<Policy>) -> Book {
+    let policies: std.BTreeMap<i64, Policy> = std.BTreeMap.new()
+    for p in stored { policies.insert(p.token_id, p.clone()) }
+    Book { settings, kept: std.sync.Mutex.new(Kept { policies: move policies, meters: std.BTreeMap.new() }), turn: std.sync.Semaphore.new(1) }
+}
+
+/// The defaults, or `.None` when all of them are zero.
+priv fn Book.default_policy(b: Book, token_id: i64) -> Option<Policy> {
+    if b.settings.defaults.is_none() { return .None }
+    .Some(Policy { id: 0, token_id, limits: b.settings.defaults, created_at: gocompat.ZERO_TIME.clone(), updated_at: gocompat.ZERO_TIME.clone() })
+}
+
+fn Book.admit(b: Book, token_id: i64, now: i64) -> Verdict {
+    b.kept.with(|mut k: Kept| -> Verdict {
+        // Taken out and put back, not copied: the name in it can be long, and everybody waits here.
+        let limits = b.settings.defaults
+        if k.policies.remove(token_id) is .Some(p) { limits = p.limits; k.policies.insert(token_id, move p) }
+        if limits.is_none() { return .Go { rows: 0, seconds: 0 } }
+        let m = k.meters.remove(token_id) ?? Meters {}
+        let v = m.admit(limits, now)
+        k.meters.insert(token_id, move m)
+        v
+    })
+}
+
+fn Book.policy(b: Book, token_id: i64) -> Option<Policy> { b.kept.with(|mut k: Kept| -> Option<Policy> { k.policies.get_cloned(token_id) }) }
+
+/// By token.
+fn Book.policies(b: Book) -> Vec<Policy> { b.kept.with(|mut k: Kept| -> Vec<Policy> { [e.1.clone() for e in k.policies.entries_cloned()] }) }
+
+/// What holds for a token, and what it has used of that.
+fn Book.usage(b: Book, token_id: i64, now: i64) -> (Option<Policy>, Usage) {
+    b.kept.with(|mut k: Kept| -> (Option<Policy>, Usage) {
+        let holds = if k.policies.get_cloned(token_id) is .Some(p) { Option<Policy>.Some(p) } else { b.default_policy(token_id) }
+        let limits = if holds is .Some(p) { p.limits } else { Limits {} }
+        // A token that ran no query gets no entry: anybody's number can stand in the path.
+        let .Some(m) = k.meters.remove(token_id) else {
+            let none = Meters {}
+            return (holds, none.usage(limits, now))
+        }
+        let u = m.usage(limits, now)
+        k.meters.insert(token_id, move m)
+        (holds, u)
+    })
+}
+
+priv fn Book.publish(b: Book, p: Policy) needs { arc_metrics.Metrics } {
+    let n = b.kept.with(|mut k: Kept| -> u64 {
+        k.policies.insert(p.token_id, p.clone())
+        k.policies.len()
+    })
+    arc_metrics.Metrics.set(arc_metrics.GOVERNANCE_POLICIES_ACTIVE, n.to_i64())
+}
+
+/// `.None` when the token has a policy.
+fn Book.create(b: Book, move asked: Policy) -> Option<Policy> needs { sql.Db, std.sys.Clock, std.Log, arc_metrics.Metrics } fails { sql.Error } {
+    b.turn.acquire(1)
+    defer b.turn.release(1)
+    let .Some(id) = store_new(asked.token_id, asked.limits)? else { return .None }
+    let now = gocompat.rfc3339_nano(std.sys.Clock.wall().ns)
+    let p = Policy { id, created_at: now.clone(), updated_at: now, ..asked }
+    b.publish(p)
+    std.Log.info("Governance policy created", [.Int("token_id", p.token_id)])
+    .Some(p)
+}
+
+/// `.None` when the token has no policy.
+fn Book.change(b: Book, move asked: Policy) -> Option<Policy> needs { sql.Db, std.sys.Clock, std.Log, arc_metrics.Metrics } fails { sql.Error } {
+    b.turn.acquire(1)
+    defer b.turn.release(1)
+    let .Some(old) = b.policy(asked.token_id) else { return .None }
+    if !store_change(asked.token_id, asked.limits)? { return .None }
+    let p = Policy { id: old.id, created_at: old.created_at.clone(), updated_at: gocompat.rfc3339_nano(std.sys.Clock.wall().ns), ..asked }
+    b.publish(p)
+    std.Log.info("Governance policy updated", [.Int("token_id", p.token_id)])
+    .Some(p)
+}
+
+/// Whether there was one. What the token has used is forgotten with it, also when only the server knew it.
+fn Book.delete(b: Book, token_id: i64) -> bool needs { sql.Db, std.Log, arc_metrics.Metrics } fails { sql.Error } {
+    b.turn.acquire(1)
+    defer b.turn.release(1)
+    let stored = unstore(token_id)?
+    let (known, n) = b.kept.with(|mut k: Kept| -> (bool, u64) {
+        let known = k.policies.remove(token_id) is .Some(_)
+        let _ = k.meters.remove(token_id)
+        (known, k.policies.len())
+    })
+    arc_metrics.Metrics.set(arc_metrics.GOVERNANCE_POLICIES_ACTIVE, n.to_i64())
+    if !stored && known { std.Log.warn("Governance policy was enforced from the cache with no stored row; cleared", [.Int("token_id", token_id)]) }
+    if stored { std.Log.info("Governance policy deleted", [.Int("token_id", token_id)]) }
+    stored
+}

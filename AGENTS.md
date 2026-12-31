@@ -26,7 +26,7 @@ A unit's PR adds a few lines to `app/units.blood` and its `Dep` to `app/package.
 3. `unit_handle`: a line for its hundred of route ids, and the unit's service in `needs`. Add the same service to `App` in `server.blood`. **One service per unit**, like `query.Queries` or `lifecycle.Requests`: what the unit itself needs stays behind its layer.
 4. `read_settings` in `main.blood`: check its settings there, so that a wrong value stops the start before a file is created or a token is shown.
 5. `serve_with_database` in `main.blood`: create its tables, before the first token is made, and turn a failure into `CannotStart` with a text for the operator. `with_units`: add its layers to the `provide` around `App`. Blood sorts them by what they need; only layers that wrap a service of the same name stack in the order of the list. If the unit can be off, provide a layer that does nothing then, like `auth.Tokens.Off`, because `unit_handle` needs the service in both cases. `NoUnits` in `app/server_tests.blood` needs such a layer too. The test that lists the routes without a token check changes when the unit has one.
-6. `serve_units`: fork its `run_background`, next to the one of auth and with `may_begin` around it. It gets a token that is cancelled after the last request has ended. Put it before the fork of auth, and without an `if` around it: let a task that has nothing to do return at once. Compiler 0.0.28 refuses other orders, and only `blood build arc.main` shows it, not `blood check`.
+6. `serve_units`: fork its `run_background`, next to the one of auth and with `may_begin` around it. It gets a token that is cancelled after the last request has ended. Put it before the fork of auth, and without an `if` around it: let a task that has nothing to do return at once. A task that can hang on a disk other than that of the data goes outside, as in `serve_with_backups`. Compiler 0.0.28 refuses other orders, and only `blood build arc.main` shows it, not `blood check`.
 7. `finish_units`: write what the unit still holds in memory, such as the ingest buffer.
 8. `pkg/arc_config/check.blood`: remove its keys from `NOT_PORTED` or `IDLE`.
 
@@ -51,6 +51,7 @@ The server stops in this order: requests, `finish_units`, background tasks, the 
 | audit | The audit log | 1000-1099 |
 | mqtt | Subscriptions to MQTT brokers | 1100-1199 |
 | tiering | Cold storage | 1200-1299 |
+| governance | Query limits per token | 1300-1399 |
 | conformance | Comparison with Go Arc | none |
 
 Assigned, without a row above yet: Iceberg (ssw5).
