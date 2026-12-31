@@ -186,11 +186,11 @@ def late(seed_dir, total):
     assert len(seen) >= 3, dict(seen)
     print('every disk call up to %d' % (at - 1))
 
-def by_hand(c, temp):
+def by_hand(c, temp, **more):
     """A job that somebody starts from a file: the end of the file is not the end of the server."""
     job = dict(database='db', measurement='cpu', partition_path=PART, tier='daily', temp_directory=temp, storage_type='local',
                files=sorted(os.path.relpath(f, c.root) for f in c.parquet() if '_daily' not in f), storage_config=json.dumps(dict(base_path=c.root)),
-               partition_time='2026-03-01T00:00:00Z', sort_keys=['time'])
+               partition_time='2026-03-01T00:00:00Z', sort_keys=['time'], **more)
     return subprocess.run([BIN, 'compact', '--job-stdin'], input=json.dumps(job), capture_output=True, text=True, timeout=120)
 
 def replace(seed_dir, total):
@@ -320,7 +320,22 @@ def ends(seed_dir, total):
     assert rows_read(out) == [[str(total)] * 2 + ['sure=true']], out
     print('the server dies while a job waits for a query')
 
-    c = Case(seed_dir, total); done = by_hand(c, c.temp())
+    # The log of the server can still need the old files, unless its directory is empty or not there.
+    log = os.path.join(c.dir + '-log'); os.makedirs(log)
+    for name in ['arc-20260102_030405.000000000.wal', None]:
+        if name: open(log + '/' + name, 'w').close()
+        c = Case(seed_dir, total); done = by_hand(c, c.temp(), **(dict(wal_directory=log) if name else {}))
+        assert done.returncode == 0 and json.loads(done.stdout)['success'] and 'the next start of the server deletes them' in done.stderr, done
+        assert c.window() == 'manifest=yes output=yes inputs=all', c.window()
+        c.run(c.temp()); c.check(True); c.drop()
+        if name: os.remove(log + '/' + name)
+    c = Case(seed_dir, total); done = by_hand(c, c.temp(), wal_directory=log + '/none')
+    assert done.returncode == 0 and done.stderr == '', done
+    c.check(True); c.drop()
+    print('a job by hand leaves the old files when the log may need them')
+
+    c = Case(seed_dir, total); done = by_hand(c, c.temp(), wal_directory=log)
+    os.rmdir(log)
     answer = json.loads(done.stdout)
     assert done.returncode == 0 and answer['success'] and answer['files_compacted'] == c.inputs, (done, answer)
     c.check(True)

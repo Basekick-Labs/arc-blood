@@ -1,0 +1,101 @@
+namespace compaction
+
+/// A log in which the database `db` has this many rows that are not recorded as stored.
+priv layer wal.Wal.Behind(move left: std.sync.Shared<std.sync.Atomic<u64>>): wal.Wal {
+    fn append(_database: str, _payload: [u8], _rows: u64) -> wal.Token fails { wal.Error } { fail wal.Error { kind: .Closed, text: "not here" } }
+    fn mark_flushed(_tokens: [wal.Token]) fails { wal.Error } {}
+    fn flush_failed(_tokens: [wal.Token]) {}
+    fn retract(_tokens: [wal.Token]) fails { wal.Error } {}
+    fn record_intent(_path: str, _size: u64, _tokens: [wal.Token]) fails { wal.Error } {}
+    fn durable() -> bool { true }
+    fn pending(database: str) -> u64 { if database == "db" { left.with({ l => l.load(.SeqCst) }) } else { 0 } }
+    fn position() -> u64 { 7 }
+    // Rows from after 7 are not in it, so an answer for another position would be wrong.
+    fn pending_before(database: str, position: u64) -> u64 { if database == "db" && position == 7 { left.with({ l => l.load(.SeqCst) }) } else { 0 } }
+}
+
+priv fn waiting_for_log() -> i64 needs { arc_metrics.Metrics } { arc_metrics.Metrics.get(arc_metrics.COMPACTION_JOBS_WAITING_FOR_LOG) }
+
+test "queries are asked first, then the log of that database" {
+    let left: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(3)
+    defer std.sync.Shared.release_atomic(move left)
+    provide { std.sys.Clock.Test, wal.Wal.Behind(std.sync.Shared.share(left)), Readers.Live(std.time.seconds(10)) } { provide { Readers.AfterLog } {
+        let moment = Readers.moment()
+        for p in ["db/cpu/", "db/mem/", "db/", "db"] { assert Readers.usage(p, moment) == .InLog }
+        for p in ["db2/cpu/", ""] { assert Readers.usage(p, moment) == .Free }
+        let r = Readers.enter(["db/cpu/"])
+        let later = Readers.moment()
+        let busy = Readers.usage("db/cpu/", later)
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        // The time of a query ends, that of the log does not.
+        let late = Readers.usage("db/cpu/", later)
+        left.with({ l => l.store(0, .SeqCst) })
+        let done = Readers.usage("db/cpu/", later)
+        Readers.leave(move r)
+        assert busy == .Busy && late == .InLog && done == .Late && Readers.usage("db/cpu/", later) == .Free
+    } }
+}
+
+test "a wait for the log ends after 30 s without a leave to delete" {
+    let left: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(1)
+    defer std.sync.Shared.release_atomic(move left)
+    provide { std.sys.Clock.Test, wal.Wal.Behind(std.sync.Shared.share(left)), Readers.None } { provide { Readers.AfterLog } {
+        let start = std.sys.Clock.now()
+        assert wait_for_readers("db/cpu/", || -> bool { false }) == .InLog && std.sys.Clock.now() - start >= LOG_PATIENCE_NS
+        assert wait_for_readers("db/cpu/", || -> bool { true }) == .Stopped
+        assert wait_for_readers("db2/cpu/", || -> bool { false }) == .Free
+    } }
+}
+
+test "a finished job leaves its files to the background task while the log needs them" {
+    let left: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(1)
+    defer std.sync.Shared.release_atomic(move left)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live } { provide { std.sys.Clock.Test, wal.Wal.Behind(std.sync.Shared.share(left)), Readers.None } { provide { Readers.AfterLog } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())), FileLocks.Live("") } { provide { OpenJobs.Live } {
+            let inputs = [input_key(0), input_key(1)].to_vec()
+            sync_now()?
+            let record = list_after_record(5)?
+            OpenJobs.begin(OUT, record, inputs)
+            for k in inputs { put(k, 1)? }
+            put(OUT, 5)?
+            let report = JobReport { outcome: .Merged }
+            assert finish_deletes(record, JobSpec { leave_inputs: true, ..spec_of("", inputs) }, mut report, Readers.moment(), || -> bool { false }) is .None
+            OpenJobs.finish(OUT)
+            assert !report.inputs_deleted && report.notes.len() == 1 && report.notes[0].contains("write-ahead log")
+            let waiting: Vec<Waiting> = []
+            for _ in 0..3 {
+                settle_free(mut waiting)
+                std.sys.Clock.Test.advance(std.time.seconds(40))
+                assert waiting_for_log() == 1 && OpenJobs.view("db/cpu/").excluded == inputs
+                for k in [input_key(0), input_key(1), OUT, record.clone()] { assert storage.Storage.exists(.Hot, k)? }
+            }
+            assert waiting[0].said == LOG_LATE
+            left.with({ l => l.store(0, .SeqCst) })
+            settle_free(mut waiting)
+            assert waiting_for_log() == 0 && OpenJobs.view("db/cpu/").excluded.is_empty() && storage.Storage.exists(.Hot, OUT)?
+            for k in [input_key(0), input_key(1), record] { assert !storage.Storage.exists(.Hot, k)? }
+        } }
+    } } }
+}
+
+test "a replaced file and a job of an earlier process wait for the log too" {
+    let left: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(1)
+    defer std.sync.Shared.release_atomic(move left)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } { provide { std.sys.Clock.Test, wal.Wal.Behind(std.sync.Shared.share(left)), Readers.None } { provide { Readers.AfterLog } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.path().clone()
+        provide { storage.Storage.Local(store_at(root)), storage.NameTime.Live, FileLocks.Live("") } { provide { OpenJobs.Live } {
+            put(FIRST, 5)?
+            sync_now()?
+            assert replaced(root, FIRST, "a_rewrite_1.parquet", 3)?.outcome == .Merged
+            assert !settle("db/cpu/", std.time.millis(20)) && storage.Storage.exists(.Hot, FIRST)? && OpenJobs.view("db/cpu/").excluded == [FIRST]
+            // Recovery goes on with the next manifest.
+            assert recover(Scope {}) { false }?[0].outcome is .Kept { .. } && storage.Storage.exists(.Hot, FIRST)?
+            left.with({ l => l.store(0, .SeqCst) })
+            assert settle("db/cpu/", std.time.seconds(5)) && !storage.Storage.exists(.Hot, FIRST)? && list_manifests()?.is_empty()
+        } }
+    } } }
+}

@@ -1,4 +1,5 @@
-/// The queries that run, so that no compaction job deletes a file that one of them still reads.
+/// Who still needs an old file, so that nobody deletes it too early: queries that read it, and the
+/// write-ahead log.
 namespace compaction
 
 /// A query that reads files. Give it back with `Readers.leave`, best with `defer`.
@@ -20,19 +21,25 @@ pub linear struct Reading { priv id: u64 }
 /// A query that takes longer than its limit is not waited for: it can miss a file.
 ///
 /// No method waits for anything. Whoever has a `Reading` must not wait for a hold of `FileLocks`:
-/// the one who has the hold may be waiting for that query. Provide it once for the whole process.
+/// the one who has the hold may be waiting for that query. Provide it once for the whole process, and
+/// [[Readers.AfterLog]] on top when the process takes writes.
 pub shareable service Readers {
     /// Each prefix is `database/measurement/`.
     fn enter(prefixes: Vec<str>) -> Reading;
     fn leave(move r: Reading);
     /// `usage` then looks only at queries that entered before this moment.
     fn moment() -> Moment;
-    /// Whether queries that entered before `moment` still read files under `prefix`.
+    /// Whether somebody needs the files under `prefix` that were in storage at `moment`: queries that
+    /// entered before it, or the log. With an empty prefix nobody is asked about the log.
     fn usage(prefix: str, moment: Moment) -> Usage;
 }
 
 @derive(Copy)
-pub struct Moment { priv last: u64, priv at: u64 }
+pub struct Moment { priv last: u64, priv at: u64, priv logged: u64 = 0 }
+
+/// The same moment for queries, and the earlier one for the log. The log needs only what was in storage
+/// when the caller listed the files, and has more time to finish with it.
+pub fn Moment.with_log_of(m: Moment, earlier: Moment) -> Moment { Moment { logged: earlier.logged, ..m } }
 
 @derive(Eq, Show, Copy)
 pub enum Usage {
@@ -40,6 +47,10 @@ pub enum Usage {
     /// Only by queries whose time is over.
     Late,
     Busy,
+    /// No query, but the log has not recorded yet that all rows of the database are stored. After a
+    /// crash the next start would look for the file, not find it, and store its rows again. However long
+    /// it takes, the file must stay.
+    InLog,
 }
 
 priv struct Reader { id: u64, prefixes: Vec<str>, since: u64 }
@@ -99,6 +110,19 @@ pub layer Readers.Live(query_limit: std.time.Duration): Readers needs { std.sys.
     }
 }
 
+/// Asks the log too, which it does for the whole database.
+pub layer Readers.AfterLog: Readers needs { Readers, wal.Wal } {
+    fn enter(prefixes: Vec<str>) -> Reading { Readers.enter(prefixes) }
+    fn leave(move r: Reading) { Readers.leave(move r) }
+    fn moment() -> Moment { Moment { logged: wal.Wal.position(), ..Readers.moment() } }
+    fn usage(prefix: str, moment: Moment) -> Usage {
+        let queries = Readers.usage(prefix, moment)
+        if queries == .Busy { return .Busy }
+        let database = prefix[0..prefix.find("/") ?? prefix.len()].clone()
+        if database.is_empty() || wal.Wal.pending_before(database, moment.logged) == 0 { queries } else { .InLog }
+    }
+}
+
 /// For a process without queries.
 pub layer Readers.None: Readers {
     fn enter(_prefixes: Vec<str>) -> Reading { Reading { id: 0 } }
@@ -107,7 +131,7 @@ pub layer Readers.None: Readers {
     fn usage(_prefix: str, _moment: Moment) -> Usage { .Free }
 }
 
-/// How a wait for queries ended.
+/// How a wait for queries and the log ended.
 @derive(Eq, Show, Copy)
 pub enum Waited {
     /// Nobody reads the files any more.
@@ -116,21 +140,40 @@ pub enum Waited {
     Late,
     /// `stop` said so, or the task was cancelled.
     Stopped,
+    /// The log was not done after 30 s, for example because its disk is full. Leave the files where they
+    /// are, and try again later.
+    InLog,
 }
 
+priv const LOG_PATIENCE_NS: u64 = 30_000_000_000
+
 /// Waits until every query that has entered by now has left the files under `prefix`, or its time is
-/// over. Queries that enter later do not matter, so this ends also when there is always one.
+/// over, and until the log is done with them. Queries that enter later and rows that are written later do
+/// not matter, so this ends also when there is always one.
+///
+/// Call it after listing the files, and delete them only after `Free` or `Late`.
 ///
 /// The time is measured with `Clock`, so it never passes on a clock that stands still.
 pub fn wait_for_readers(prefix: str, stop: || -> bool from { stop }) -> Waited needs { Readers, std.sys.Clock } {
     wait_since(Readers.moment(), prefix, stop)
 }
 
-/// The same for the queries that had entered at `moment`. Several waits for one moment take no longer
+/// The same for `moment`. Several waits for one moment take no longer
 /// than one.
 priv fn wait_since(moment: Moment, prefix: str, stop: || -> bool from { stop }) -> Waited needs { Readers, std.sys.Clock } {
+    let log_since: Option<u64> = .None
     loop {
-        match Readers.usage(prefix, moment) { .Free => return .Free, .Late => return .Late, .Busy => {} }
+        match Readers.usage(prefix, moment) {
+            .Free => return .Free,
+            .Late => return .Late,
+            .Busy => {},
+            .InLog => {
+                let now = std.sys.Clock.now()
+                let since = log_since ?? now
+                if now.saturating_sub(since) >= LOG_PATIENCE_NS { return .InLog }
+                log_since = .Some(since)
+            },
+        }
         if stop() || std.tasks.scope_cancelled() { return .Stopped }
         std.sys.Clock.sleep(LOOK)
     }
