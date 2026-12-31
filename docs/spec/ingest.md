@@ -211,7 +211,7 @@ Go makes such columns with `types=native` imports and with `ingest.decimal_colum
 
 ## 5b. Decimal columns
 
-`ingest.decimal_columns` (`measurement:column=precision,scale;...`) and `ingest.default_decimal_columns` name the columns. Their values become DECIMAL in line protocol and MessagePack writes. The answers and the files were compared with Go's. **[run]** TLE writes follow the settings too, so that a column has one type whichever way its values come. **[diff]** MQTT messages use the same code; that was not compared with Go.
+`ingest.decimal_columns` (`measurement:column=precision,scale;...`) and `ingest.default_decimal_columns` name the columns. Their values become DECIMAL in line protocol and MessagePack writes and in MQTT messages. The answers and the files were compared with Go's, for MQTT the stored values and the counts of failed messages, in JSON and MessagePack. **[run]** TLE writes follow the settings too, so that a column has one type whichever way its values come. **[diff]** MQTT messages use the same code; that was not compared with Go.
 
 - Numbers and texts can be mixed in one column. A boolean is refused. A tag with a configured name becomes a decimal and stays a tag. Rounding and the texts of errors are Go's (`pkg/gocompat`).
 - **A value that does not fit** (NaN, infinity, no number, too many digits) refuses all rows of its measurement: 400 `partial write: ...` when others were written, else 400 `column value cannot be stored: ...`.
@@ -228,7 +228,7 @@ Go makes such columns with `types=native` imports and with `ingest.decimal_colum
 | yes | DOUBLE | is stored as a decimal; a query over both gives DOUBLE, as in Go |
 | yes | text | is stored as a decimal; a query over both gives text, as in Go |
 
-- A column whose name differs from a decimal column only in letter case is refused, unless it is stored already. For MessagePack this is **[diff]**.
+- A column whose name differs from a decimal column only in letter case is refused, unless it is stored already. For MessagePack and MQTT this is **[diff]**.
 - **Not covered:** rows that wait in the buffer. When a replay brings back decimals of an earlier setting, and a write with the new setting comes before they are stored, nothing compares the two types.
 - Imports: see `arc_import.md`, section 5.
 
