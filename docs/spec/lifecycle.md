@@ -34,7 +34,7 @@ Scope is a single node. Cluster and cold-tier behaviour is listed in section 9 a
 | `delete.max_rows_per_delete` | 1000000 | see 4.2 |
 | `delete.time_pruning` | true | read only the partitions the WHERE time range can touch |
 | `retention.enabled`, `continuous_query.enabled` | true | false: routes are not registered at all (404) [run] |
-| `retention.db_path`, `continuous_query.db_path` | `./data/arc.db` | same file as auth by default |
+| `retention.db_path`, `continuous_query.db_path` | `./data/arc.db` | same file as auth by default. The port opens another file for each request, and does not start with `:memory:`, `file:...` or an empty path, or when the file is not a SQLite database. When that file disappears while the server runs, requests answer 500 and no new file is made |
 | `scheduler.retention_schedule` | `0 3 * * *` | 5-field cron, local time |
 
 Env form is `ARC_` + key upper-cased with `.` as `_` (`ARC_DELETE_ENABLED`). (`internal/config/config.go:3117-3190`)
@@ -198,7 +198,7 @@ A file too wide for the shared memory limit goes to a private one-thread DuckDB 
 | PUT `/retention/:id` | 200 policy; `{}` 400 `no fields to update`; duplicate 400 `... with name "p3" already exists` (double quotes) |
 | DELETE `/retention/:id` | 200 `{"message":"Retention policy deleted successfully"}`; also deletes its executions |
 | GET `/retention/:id/executions?limit=50` | 200 `{"executions":[],"policy_id":2}`, newest first |
-| POST `/retention/:id/execute` | below |
+| POST `/retention/:id/execute` | below; the port answers 501 until it is ported, also for continuous queries |
 
 - **Defaults on create are `buffer_days` 0 and `is_active` false**, not the column defaults 7 and TRUE. [run]
 - PUT changes only the keys present. `measurement: null` or `""` means the whole database. Other nulls are 400 `name may not be null`. An implementation must tell absent, null and value apart. [run]

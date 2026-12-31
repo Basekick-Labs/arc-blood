@@ -1,0 +1,87 @@
+namespace lifecycle
+
+/// The whole unit, as the server uses it.
+layer Unit(settings: Settings): server.Handler
+    needs { sql.Db, Store, auth.Access, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    fn routes(mut b: server.Routes) fails { server.RouteError } { unit_routes(mut b, settings)? }
+    fn handle(mut req: server.Request) -> server.Response { unit_handle(mut req, settings) }
+    fn handle_inline(mut _req: server.Request) -> server.Response { server.Response.empty(597) }
+}
+
+/// Lets in every caller, with the permissions named in the header.
+layer Permitted: server.Gate {
+    fn authenticate(req: server.Request) -> server.Verdict {
+        let permissions = [p.clone() for p in (req.header("Authorization") ?? "").split(",")]
+        .Continue { caller: .Token(server.Identity { id: 1, name: "t", permissions }) }
+    }
+    fn authorize(_access: server.Access, _req: server.Request) -> Option<server.Response> { .None }
+}
+
+/// Reads anything in `d`, but there only `cpu`.
+layer OnlyCpu: auth.Access {
+    fn may(_caller: server.Caller, permission: str, database: str, measurement: str) -> bool {
+        permission == "read" && database == "d" && measurement == "cpu"
+    }
+    fn may_in(_caller: server.Caller, permission: str, database: str) -> bool { permission == "read" && database == "d" }
+}
+
+fn get(path: str, permissions: str) -> str needs { server.Handler, server.Gate } {
+    let r = send("GET", "/api/v1/databases$path", "Authorization: $permissions\r\n", "")
+    "${r.status} ${std.text.from_utf8_lossy(r.body.view_of())}"
+}
+
+const DENIED: str = r#"403 {"error":"Permission denied: read required","success":false}"#
+
+test "a database is only shown to a caller who may read it" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot } {
+        for key in ["d/cpu/a.parquet", "d/mem/a.parquet", "e/cpu/a.parquet"] { storage.Storage.write(.Hot, key, b"1")? }
+        let settings = Settings { retention: false, continuous_queries: false, max_sql_length: 1000 }
+        provide { auth.Access.ByToken } { provide { Permitted, Unit(settings) } {
+            assert get("/d", "read") == r#"200 {"name":"d","measurement_count":2}"#
+            assert get("/d", "write") == DENIED && get("/..", "write") == DENIED && get("/d/measurements", "") == DENIED
+        } }
+        provide { OnlyCpu } { provide { Permitted, Unit(settings) } {
+            assert get("", "") == r#"200 {"databases":[{"name":"d","measurement_count":1}],"count":1}"#
+            assert get("/d/measurements", "") == r#"200 {"database":"d","measurements":[{"name":"cpu"}],"count":1}"#
+            assert get("/e", "") == DENIED
+            // A named measurement is asked about too.
+            assert get("/d?measurement=mem", "") == DENIED && get("/d?measurement=cpu", "").starts_with("200")
+        } }
+    }
+}
+
+test "what is turned off has no routes and no tables" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local([]), Store.Hot, auth.Access.ByToken, server.Gate.Open } {
+        for (retention, queries, tables) in [(false, false, 0i64), (true, false, 2), (false, true, 4)] {
+            let settings = Settings { retention, continuous_queries: queries, max_sql_length: 1000 }
+            migrate(settings)?
+            assert sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite%'", [])? == tables
+            provide { Unit(settings) } {
+                assert (send("GET", "/api/v1/retention", "", "").status == 200) == retention
+                assert (send("GET", "/api/v1/continuous_queries", "", "").status == 200) == queries
+            }
+        }
+    }
+}
+
+test "policies and queries can have files of their own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local([]), Store.Hot, auth.Access.ByToken, server.Gate.Open } {
+        let tmp = std.test.TempDir.with_prefix("arc-lifecycle-")?
+        defer tmp.close() ?? ()
+        let (policies, queries) = ("${tmp.path()}/p.db", "${tmp.path()}/q.db")
+        let settings = Settings { retention: true, continuous_queries: true, retention_file: .Some(policies.clone()), query_file: .Some(queries), max_sql_length: 1000 }
+        migrate(settings)?
+        provide { Unit(settings) } {
+            assert retention_call("POST", "", POLICY).0 == 201 && retention_call("GET", "/1").0 == 200
+            assert cq_call("POST", "", GOOD).0 == 201 && cq_call("GET", "/1").0 == 200
+            assert sql.scalar<i64>("SELECT count(*) FROM sqlite_master", [])? == 0
+            std.sys.Fs.write(policies, b"this is not a database, but it is long enough to be read as one")?
+            assert retention_call("GET", "").0 == 500
+            // A file that is gone is not made again: it would have no tables and any mode.
+            std.sys.Fs.remove(policies)?
+            assert retention_call("GET", "") == (500i64, r#"{"error":"The database file is gone; see the log"}"#)
+            assert !std.sys.Fs.exists(policies)?
+            assert retention_call("POST", "/1/execute").0 == 500 && cq_call("POST", "/1/execute").0 == 501
+        }
+    }
+}
