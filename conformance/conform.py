@@ -605,7 +605,7 @@ def snapshot(root, cli, clock=None):
 # -------------------------------------------------------------------- cases
 
 STEP_KEYS = {"req", "auth", "headers", "body", "json", "msgpack", "hex", "gzip", "as", "status", "capture",
-             "normalise", "sql", "db", "lp", "flush", "restart", "note", "wait", "upload", "age"}
+             "normalise", "sql", "db", "lp", "flush", "restart", "note", "wait", "upload", "age", "prom"}
 CASE_KEYS = {"id", "status", "about", "env", "disk", "step", "cross", "back", "live", "db", "kill"}
 
 
@@ -623,6 +623,10 @@ def load_cases(patterns):
             if ("back" in c, c.get("live") in ("pass", "todo")) not in ((True, True), (False, False)) or "back" in c and "cross" not in c:
                 sys.exit(f"{where}: back and live go together, and need cross")
             for s in c["step"] + c.get("cross", []) + c.get("back", []):
+                if "prom" in s:
+                    if "${" in s["prom"]:
+                        sys.exit(f"{where}: no variables in prom, whose lengths are fixed before they are filled in")
+                    remote_write(json.loads(s["prom"]))
                 if set(s) - STEP_KEYS:
                     sys.exit(f"{where}: unknown step keys {sorted(set(s) - STEP_KEYS)}")
                 up = s.get("upload", {"text": ""})
@@ -670,6 +674,11 @@ def build_request(step):
         req = req or "POST /api/v1/write/msgpack"
         headers["Content-Type"] = "application/msgpack"
         body = mp_encode(json.loads(step["msgpack"]))
+    elif "prom" in step:
+        req = req or "POST /api/v1/write/prometheus"
+        headers.update({"Content-Encoding": "snappy", "Content-Type": "application/x-protobuf",
+                        "X-Prometheus-Remote-Write-Version": "0.1.0", "User-Agent": "Prometheus/3.0.0"})
+        body = snappy_stored(remote_write(json.loads(step["prom"])))
     elif "json" in step:
         headers["Content-Type"], body = "application/json", step["json"].encode()
     elif "hex" in step:
@@ -690,7 +699,10 @@ def build_request(step):
     auth = step.get("auth", "admin")
     if auth != "none":
         headers["Authorization"] = "Bearer " + ("${admin}" if auth == "admin" else auth)
-    headers.update(step.get("headers", {}))
+    for k, v in step.get("headers", {}).items():
+        for old in [o for o in headers if o.lower() == k.lower()]:
+            del headers[old]
+        headers[k] = v
     method, _, path = req.partition(" ")
     return method, path, headers, body
 
@@ -701,6 +713,47 @@ def gzip_stored(b):
         raise ValueError("gzip = true takes at most 65535 bytes")
     return (bytes.fromhex("1f8b08000000000000ff01") + struct.pack("<HH", len(b), len(b) ^ 0xFFFF) + b
             + struct.pack("<II", zlib.crc32(b), len(b)))
+
+
+def varint(n):
+    n &= (1 << 64) - 1                              # a negative int64 takes ten bytes
+    out = bytearray()
+    while n > 0x7F:
+        out.append(n & 0x7F | 0x80)
+        n >>= 7
+    return bytes(out) + bytes([n])
+
+
+def remote_write(series):
+    """A Remote Write 1.0 request. Each series: labels as [name, value] pairs,
+    samples as [value, milliseconds]; a value may be the text of a float or "stale".
+    As in Prometheus, a zero value or time is left out."""
+    for s in series:
+        if set(s) - {"labels", "samples", "exemplars", "histograms"} or not set(s) & {"labels", "samples"}:
+            raise ValueError(f"prom: a series has labels, samples, exemplars and histograms, not {sorted(s)}")
+        if any(len(x) != 2 for x in s.get("labels", []) + s.get("samples", [])):
+            raise ValueError("prom: labels and samples are pairs")
+        if any(type(t) is not int or not -1 << 63 <= t < 1 << 63 for _, t in s.get("samples", [])):
+            raise ValueError("prom: a time is an integer of 64 bits")
+    part = lambda number, b: varint(number << 3 | 2) + varint(len(b)) + b
+    text = lambda v: bytes.fromhex(v["$bin"]) if isinstance(v, dict) else v.encode()
+    bits = lambda v: bytes.fromhex("020000000000f07f") if v == "stale" else struct.pack("<d", float(v))
+    out = b""
+    for s in series:
+        body = b"".join(part(1, part(1, text(n)) + part(2, text(v))) for n, v in s.get("labels", []))
+        body += b"".join(part(2, (b"\x09" + bits(v) if any(bits(v)) else b"") + (b"\x10" + varint(t) if t else b"")) for v, t in s.get("samples", []))
+        body += part(3, b"") * s.get("exemplars", 0) + part(4, b"") * s.get("histograms", 0)
+        out += part(1, body)
+    return out
+
+
+def snappy_stored(b):
+    """A Snappy block of literals only: encoders differ in what they compress."""
+    out = varint(len(b))
+    for i in range(0, len(b), 60):
+        chunk = b[i:i + 60]
+        out += bytes([len(chunk) - 1 << 2]) + chunk
+    return out
 
 
 def text_or_b64(prefix, b):
@@ -752,6 +805,7 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
         body_rec = body_rec or text_or_b64("body", r.body)
         if "body" in body_rec:
             text = body_rec["body"].replace(str(rig), "${rig}")
+            text = text.replace("proto:\u00a0", "proto: ")    # which space it is depends on the build of Go Arc
             for name, path_ in step.get("capture", {}).items():
                 try:
                     v = json.loads(text)

@@ -282,6 +282,27 @@ class Msgpack(unittest.TestCase):
         self.assertNotEqual(wide["wire"], want["wire"])
 
 
+class RemoteWrite(unittest.TestCase):
+    def test_request(self):
+        self.assertEqual(c.varint(300), b"\xac\x02")
+        self.assertEqual(c.varint(-1), b"\xff" * 9 + b"\x01")
+        got = c.remote_write([{"labels": [["a", {"$bin": "ff"}]], "samples": [[1, 5], ["stale", 0]], "exemplars": 1}])
+        self.assertEqual(got.hex(), "0a22" "0a06" "0a0161" "1201ff" "120b" "09000000000000f03f" "1005" "1209" "09020000000000f07f" "1a00")
+        self.assertEqual(c.remote_write([{"samples": [[0, 0], ["-0.0", 0]]}]).hex(), "0a0d" "1200" "1209" "090000000000000080")
+        for bad in ({}, {"label": []}, {"labels": [["a"]]}, {"samples": [[1, 1 << 63]]}):
+            with self.assertRaises(ValueError):
+                c.remote_write([bad])
+
+    def test_header_in_other_case(self):
+        headers = c.build_request({"prom": "[]", "headers": {"content-encoding": "gzip"}})[2]
+        self.assertEqual([v for k, v in headers.items() if k.lower() == "content-encoding"], ["gzip"])
+
+    def test_snappy(self):
+        self.assertEqual(c.snappy_stored(b""), b"\0")
+        b = bytes(range(130))
+        self.assertEqual(c.snappy_stored(b), b"\x82\x01" + b"\xec" + b[:60] + b"\xec" + b[60:120] + b"\x24" + b[120:])
+
+
 class Swap(unittest.TestCase):
     CASE = {"id": "x", "name": "swap/x", "step": [], "cross": [], "back": [], "live": "todo"}
 
