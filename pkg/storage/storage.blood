@@ -26,6 +26,10 @@ pub enum ErrorKind {
     Transient,
     /// The store did not fail: the caller's own file is missing or unfit, or the caller gave up.
     Caller,
+    /// It is not known whether the write happened, and it can still happen. `settle` ends that for an
+    /// `upload`, and nothing ends it for a `write`. Do not take it for "not stored": the rows would be
+    /// there twice after a second try.
+    OutcomeUnknown,
     NotConfigured,
     /// This store cannot do it this way. The contents are untouched; use the general operation.
     Unsupported,
@@ -76,15 +80,70 @@ pub struct StoreInfo {
 pub struct WriteOpts {
     /// The length of the body when known. A local store does not check it, as in Go.
     pub size: Option<u64> = .None,
+    /// Nobody else writes or deletes this key until the upload has ended. Then an object store can tell
+    /// "not stored" from `OutcomeUnknown` more often. Without it, an object that is missing after a lost
+    /// answer could have been stored, read by someone and deleted.
+    ///
+    /// Locks of this server are not enough when a second server, or a child of an old one on another
+    /// machine, uses the same bucket and prefix.
+    pub alone: bool = false,
 }
 
 /// An upload in progress. Nothing is visible at the key before `Storage.commit`.
 /// `pushed` counts the bytes for `Storage.Watched`; a layer starts it at 0.
-pub linear struct Writer { on: StoreId, path: str, fd: std.os.Fd, failed: bool, pushed: u64 }
+pub linear struct Writer { on: StoreId, path: str, at: Place, failed: bool, pushed: u64 }
 
 /// An open object. It keeps reading the object it opened, even if the key is replaced or deleted.
 /// `Storage.Watched` sets `failed`; a layer starts it at `false`.
-pub linear struct Reader { on: StoreId, path: str, fd: std.os.Fd, at: u64, failed: bool }
+pub linear struct Reader { on: StoreId, path: str, from: Place, at: u64, failed: bool }
+
+/// A file, or a number that the layer of an object store gave out.
+linear enum Place { File { fd: std.os.Fd }, Remote { slot: u64 } }
+
+/// For the layer of an object store. It keeps what belongs to the upload under `slot`, and it must take
+/// every call with such a value itself: the local store cannot free what is behind the number.
+pub fn Writer.remote(on: StoreId, path: str, slot: u64) -> Writer { Writer { on, path: path.clone(), at: Place.Remote { slot }, failed: false, pushed: 0 } }
+
+pub fn Reader.remote(on: StoreId, path: str, slot: u64) -> Reader { Reader { on, path: path.clone(), from: Place.Remote { slot }, at: 0, failed: false } }
+
+pub fn Writer.store(w: Writer) -> StoreId { w.on }
+
+pub fn Reader.store(r: Reader) -> StoreId { r.on }
+
+/// The number, or `None` for a file.
+pub fn Writer.slot(w: Writer) -> Option<u64> { w.at.slot() }
+
+pub fn Reader.slot(r: Reader) -> Option<u64> { r.from.slot() }
+
+/// Ends the value and returns the number. A file is closed, and what was written to it is not published.
+pub fn Writer.into_slot(move w: Writer) -> Option<u64> needs { std.sys.Fs } {
+    let Writer { on: _, path: _, at, failed: _, pushed: _ } = move w
+    match move at {
+        .Remote { slot } => .Some(slot)
+        .File { fd } => {
+            std.sys.Fs.close_quiet(move fd)
+            .None
+        }
+    }
+}
+
+pub fn Reader.into_slot(move r: Reader) -> Option<u64> needs { std.sys.Fs } {
+    let Reader { on: _, path: _, from, at: _, failed: _ } = move r
+    match move from {
+        .Remote { slot } => .Some(slot)
+        .File { fd } => {
+            std.sys.Fs.close_quiet(move fd)
+            .None
+        }
+    }
+}
+
+fn Place.slot(p: Place) -> Option<u64> {
+    match p {
+        .Remote { slot } => .Some(slot)
+        .File { .. } => .None
+    }
+}
 
 /// The stores of this server. Keys are relative and `/`-separated; see `validate_key`.
 ///
@@ -95,6 +154,8 @@ pub shareable service Storage {
 
     /// Replaces the object. If only the final directory sync fails, the object stays in place and
     /// the call still fails: it may be the only copy of the rows.
+    ///
+    /// On an object store it can still take effect after an error. Where that does harm, use `upload`.
     fn write(on: StoreId, key: str, body: [u8]) fails { Error };
     /// Prefer `upload`, which commits and aborts for you.
     fn begin(on: StoreId, key: str, opts: WriteOpts) -> Writer fails { Error };
@@ -118,6 +179,14 @@ pub shareable service Storage {
     /// After a failure, a second call that succeeds proves nothing: the system can have dropped the
     /// bytes. Make the object again. As for a write, a volume that cannot sync directories passes.
     fn sync(on: StoreId, key: str) fails { Error };
+
+    /// Ends the uploads to the key in an object store that began earlier, also those of a process that
+    /// was killed: none of them can appear any more, and the next look at the key is final. For recovery,
+    /// and after `OutcomeUnknown`. The caller must hold what keeps others from writing the key.
+    ///
+    /// It says nothing about `write`. A local store has nothing to do: what a killed process had not
+    /// finished stays unfinished. An upload of this process that is still running goes on there.
+    fn settle(on: StoreId, key: str) fails { Error };
 
     fn read(on: StoreId, key: str) -> Vec<u8> fails { Error };
     /// Starts at byte `offset`. An offset at or past the end reads nothing.

@@ -18,7 +18,7 @@ provide { Storage.Local([LocalStore { id: .Hot, path: "/var/lib/arc/data" }]) } 
 ```
 
 - **Tests of other units:** use the same layer on memory: `provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } { provide { Storage.Local(..) } { .. } }`. There is no separate in-memory store that could behave differently.
-- Layers for S3, Azure and GCS will wrap this one: each answers for its own stores and passes the rest on.
+- Layers for S3, Azure and GCS will wrap this one: each answers for its own stores and passes the rest on. The layer for S3 will be in `pkg/arc_s3`, so that only the app needs the rights to use the network. `Writer.remote` and `Reader.remote` make the values that such a layer returns; it keeps its own state under their number.
 - A store that is not configured fails with `NotConfigured`. Go has a nil pointer there.
 - `admit_names` before the first write to a measurement; `check_names` before a query or delete, with `.None` for the measurement when there is only a database. `storage_glob` and every listing check by themselves.
 - `NameTime.after(now)` stamps new file names. Provide `NameTime.Live` once for the whole process.
