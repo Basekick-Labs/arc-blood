@@ -244,6 +244,38 @@ fn may_begin(begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>) -> boo
     true
 }
 
+/// How long the server waits for the first look of the compaction unit. It takes milliseconds, or a second
+/// when a job of an earlier server is left.
+const FIRST_LOOK_NS: u64 = 10_000_000_000
+
+/// Waits for everything that has to be known before the first request. False when a signal to stop came first.
+fn may_serve(recovered: std.sync.Channel<()>, looked: std.sync.Channel<()>, signals: std.sys.SignalWatcher, limit_ns: u64) -> bool
+    needs { std.sys.Signals, std.sys.Clock, std.Log } fails { std.sys.IoError }
+{
+    is_recovered(recovered, signals)? && has_looked(looked, signals, limit_ns)?
+}
+
+/// Waits until it is known whether compaction jobs are left that queries have to wait for. Without this
+/// the first query after a start could be refused for nothing. Not for ever: the disk may hang, and
+/// writes do not need the answer.
+fn has_looked(looked: std.sync.Channel<()>, signals: std.sys.SignalWatcher, limit_ns: u64) -> bool
+    needs { std.sys.Signals, std.sys.Clock, std.Log } fails { std.sys.IoError }
+{
+    let deadline = std.sys.Clock.now().saturating_add(limit_ns)
+    while !looked.is_closed() {
+        if std.sys.Signals.try_recv(signals)? is .Some(_) {
+            std.Log.info("Asked to stop before the server was ready")
+            return false
+        }
+        if std.sys.Clock.now() >= deadline {
+            std.Log.warn("The look for compaction jobs of an earlier server takes too long. The server starts, and queries of stored tables are refused until it is over")
+            return true
+        }
+        let _ = looked.recv_timeout(50_000_000)
+    }
+    true
+}
+
 /// Serves until a stop signal, with the background task of every unit that is turned on. When it
 /// returns, no handler and no background task runs any more.
 ///
@@ -283,13 +315,15 @@ fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatch
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
 {
+    let looked: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer looked.release()
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         // Before `serve`, because a task that is forked while others block may start late.
         tasks.push_linear(fork { if may_begin(begin, refused) { ingest.run_background() } })
         // Queries of stored tables are refused until it has seen that no compaction job is left. A DELETE
         // leaves nothing to settle first, as there is none yet.
-        tasks.push_linear(fork { if may_begin(begin, refused) { compaction.run_background(on.storage_path, { => "" }) } })
+        tasks.push_linear(fork { if may_begin(begin, refused) { compaction.run_background(on.storage_path, looked, { => "" }) } })
         // Without a license it ends at once.
         tasks.push_linear(fork { if may_begin(begin, refused) { scope { follow_license(on.license, std.tasks.scope_token()) } } })
         // Last, and the only one with a condition: the compiler refuses a fork that follows it.
@@ -303,13 +337,13 @@ fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatch
             std.Log.info("Requests have ended, stopping background tasks")
             finish_units(if options.shutdown_ms == 0 { 30_000 } else { options.shutdown_ms }, own.is_some())
         }
-        serve_and_maintain(move listener, signals, options, own, begin, refused)?
+        serve_and_maintain(move listener, signals, options, own, begin, refused, looked)?
     }
 }
 
 /// The innermost part. A scope of its own: the maintenance ends before the buffer is closed.
 fn serve_and_maintain(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, own: Option<OwnLog>,
-    begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>)
+    begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>, looked: std.sync.Channel<()>)
     needs {
         server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics, ingest.Buffer, wal.Replay, wal.Flusher, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks,
@@ -333,8 +367,8 @@ fn serve_and_maintain(move listener: server.Listener, signals: std.sys.SignalWat
             server.Listener.close(move listener)
             fail CannotStart { text: "Cannot start the background tasks: the system refuses more threads" }
         }
-        // This thread owns `signals`, so it looks for one while the other task recovers.
-        if !(is_recovered(recovered, signals) catch { e => { server.Listener.close(move listener); fail e } }) {
+        // This thread owns `signals`, so it looks for one while the other tasks get ready.
+        if !(may_serve(recovered, looked, signals, FIRST_LOOK_NS) catch { e => { server.Listener.close(move listener); fail e } }) {
             server.Listener.close(move listener)
             return
         }
