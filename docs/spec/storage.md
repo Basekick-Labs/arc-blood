@@ -2,7 +2,7 @@
 
 Reference: Go Arc `047188b2`, `internal/storage`, `cmd/arc/startup_write_check.go`. Paths without a folder are in `internal/storage`.
 
-**[run]** = observed by running Go Arc or Blood 0.0.28 on macOS arm64. Everything else was only read. S3 results are from SeaweedFS 4.53, not AWS. Azure and GCS were read only.
+**[run]** = observed by running Go Arc or Blood 0.0.28 on macOS arm64. Everything else was only read. S3 results are from SeaweedFS 4.53, not AWS. Azure results are from the emulator Azurite 3.38 (section 4a). GCS was read only.
 
 This unit has no HTTP routes. It gives `/health` and `/metrics` their storage values.
 
@@ -179,6 +179,26 @@ On SeaweedFS, three tasks added five times each to one counter while others were
 
 S3 details: region defaults to `us-east-1`. A scheme written in the endpoint wins over `s3_use_ssl`. Path style is forced for IP hosts and for buckets that are not a valid host label. `s3_ca_cert_file` replaces the system roots. Bodies of unknown size are accepted; an unseekable body of the wrong size fails with `s3: body length does not match the declared size: body ended after 3 of 10 bytes` or `...: body continues past the declared 10 bytes` **[run]**.
 
+## 4a. Azure Blob storage
+
+`pkg/arc_azure`. So far it has addresses, logins and signatures; the server does not use it yet. The package has not sent a request yet. What is marked **[run]** about answers comes from `scripts/azure_probe.py` on the emulator Azurite 3.38. The script is ready to ask a real account the same, and nobody has done that yet.
+
+**Logins** (`find`). The first that is set counts, as in Go: connection string, SAS token, account key, managed identity. The last one is refused, because it is not supported yet **[diff]**.
+
+- A connection string is read as the Azure library for Go does it. 13 of 15 texts give the same **[run]**; the other two are a `?` before the SAS token (next point) and the wording for a key that is not base64. So names are case-sensitive, of a name that is there twice the last one counts, `BlobEndpoint` wins over `DefaultEndpointsProtocol` and `EndpointSuffix`, an account key over a SAS (but with an empty `AccountName=` the key is not used, where Go would **[diff]**), and `UseDevelopmentStorage` is refused. `azure_endpoint` is not used with it.
+- A `?` before a SAS token is dropped; Go does so only for `azure_sas_token` **[diff]**.
+- `find` refuses more than Go **[diff]**. Most of it would fail at the first request: a container name that does not follow the rule of Azure for ordinary containers, so `$root` and `$web` too; an account name with other characters than letters and digits; an empty account key, which Go sends without a signature; a SAS without `sig`, or with a character that a SAS never has; an endpoint without `http://` or `https://`, with a user, a query, a fragment or a `%`, or with a port that is not 1 to 65535. A host can have `_`, as in Docker Compose, but cannot be an IPv6 address, because the HTTP client of Blood does not connect to those. No text repeats the value.
+
+**Signatures** (`sign`): Shared Key, with the results of `azblob` 1.8.0 for twelve requests **[run]**. The `x-ms-` headers are sorted without their hyphens, and `_` comes before digits and letters. The date is only in `x-ms-date`. A signed request is good for 15 minutes, so each try has to be signed again. A SAS goes into the query as it is, so such a URL is a secret.
+
+**How an upload that failed is kept from appearing later** (planned). Azure has no id of an upload and no request that ends one: whoever commits a list of blocks makes the object. The rules:
+
+- Every try of a block has a new id. A commit names only blocks that the store has acknowledged, as `Uncommitted`, and always has a condition: that there is no object, or that it has the version that was seen when the upload began. So a commit that is still under way can only work while its blocks are open.
+- `settle` stores a block of its own and commits only that one; Azure then drops all others. The object that this makes has a mark, counts as missing everywhere, and is deleted. Where there is an object already, its own blocks are committed again with its properties, which also drops the open ones.
+- It does so also when no open block is listed. After a DELETE, Azurite lists none and still takes a late commit of them, but no longer after the fence **[run]**. Whether Azure does the same is not documented.
+- A block is refused when its id has another length than the open ones **[run]**. So the block of `settle` takes the length of those that are listed. After a DELETE none are listed; Azurite then takes any length, and the fence still works **[run]**, but Azure's documentation does not say. If it is refused all the same, the outcome is unknown and is reported so.
+- A block that arrives twice, long after it was acknowledged, can defeat this. Only something between Arc and Azure that repeats requests can do that. The client of Blood (`http.ClientFetch`) sends a PUT once, also when the connection ends without an answer **[run, without TLS]**. By its source it repeats only a GET or HEAD, once, when nothing of an answer came.
+
 ## 5. Differences between backends to keep
 
 Each needs a pinning test.
@@ -301,11 +321,11 @@ SeaweedFS traps for tests **[run]**: with the default volume count it answers 50
 4. Local: if absent, resume and the other staging calls, move. (`adopt`, `remove_dir`, `sync`, `list_staged`, `delete_staged` and `list_unusable` are done.)
 5. S3, in small steps: signing and addresses (`pkg/arc_s3`, **done**); client, errors, retries, single put, reads, listings, deletes and multipart (**done**); the layer in `pkg/arc_s3`; private CA; DuckDB; the server (**done**). Open: roles of machines and pods, row deletes on S3.
 6. S3: server-side copy, if absent.
-7. Azure: shared key and SAS first, then connection string, then managed identity.
+7. Azure (section 4a): logins, addresses and signatures (`pkg/arc_azure`, **done**); then the client, uploads that cannot appear later, the layer, queries, the server; managed identity last.
 8. GCS: metadata-server credentials. A key file fails at startup (section 10).
 9. Overlap check and the retired-file delete journal, when backup and compaction need them.
 
-Slices 7 and 8 need an emulator or a real account, and neither was tried. S3 runs in CI against SeaweedFS, as in Go Arc.
+Slice 7 will be tested with the emulator Azurite, not with a real account; slice 8 needs a fake of its own. S3 runs in CI against SeaweedFS, as in Go Arc.
 
 ## Before another server uses this directory
 
