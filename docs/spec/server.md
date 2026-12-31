@@ -130,5 +130,5 @@ In the port no public path looks at the token, so a longer body gets 401 there e
 1. Loop, workers, routing, refusals, security headers, buffered responses, `authenticate`/`authorize` seams, `/health` and `/ready*`, shutdown. `app/` switches to it.
 2. Streaming writer, trailers, abort, client-gone cancel. Done.
 3. CORS, encoded bodies, unauthenticated limit, derived connection limit.
-4. Request logging (done; core.md, section 4) and counters for metrics.
+4. Request logging (done; core.md, section 4) and counters for metrics (done; section 5 there).
 5. TLS 1.3 with `tls.awslc`.
