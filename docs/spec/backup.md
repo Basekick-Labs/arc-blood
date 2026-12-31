@@ -205,7 +205,7 @@ The current file is kept as `arc.toml.before-restore-<id>`, created with mode 06
 | `arc.db` check | `quick_check` | `integrity_check` |
 | Restored configuration | written as it is | refused if this port cannot start with it |
 
-Not ported yet: named targets, object stores as source or destination, the cold tier, Iceberg, clusters. A backup that needs one of them is refused with a clear error, never restored in part.
+Not ported yet: named targets, object stores as source or destination, the cold tier, Iceberg. Clusters are not ported at all. A backup that needs one of these, or that was made on a cluster and cannot be restored completely, is refused with a clear error, never restored in part.
 
 ## 9. Slices
 
