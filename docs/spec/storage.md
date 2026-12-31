@@ -128,13 +128,14 @@ The requests for this are in `pkg/arc_s3` (`begin`, `push`, `complete`, `settle`
 
 **A write with a condition** is for a small object that several may change, such as a note of who owns a table. `read_version` gives the content and its version, and `write_if` stores new content only while the object still has that version, or while there is none.
 
-- On S3 the version is the `ETag`, and the conditions are `If-Match` and `If-None-Match: *`. 412, and 404 to `If-Match`, mean that somebody else was faster: the answer is "no", and nothing was stored. 409 `ConditionalRequestConflict` is tried again.
+- On S3 the version is the `ETag`, and the conditions are `If-Match` and `If-None-Match: *`. 412, and 404 to `If-Match`, mean that somebody else was faster, unless the object has exactly the bytes that were sent: a proxy can send a request twice and give the answer to the second. So the object is read then, too. 409 `ConditionalRequestConflict` is tried again.
 - When an answer was lost, the object is read. If it has exactly the bytes that were sent, they are stored. Otherwise it is `OutcomeUnknown`: a late request can still take effect while the version it names is there.
-- An `ETag` can come from the content alone. When an object gets back the content that it had before, it has its old version again, and a late request would hit it. So each content must have something new in it, such as a counter or random bytes.
-- A store that does not know these conditions ignores them and always writes. `keeps_conditions` tries it out with four writes to an object of its own.
+- Each content must have random bytes in it, new ones for each call. An `ETag` can come from the content alone: an object that gets back an older content has its old version again, and a late request would hit it. And two writers with equal bytes, such as the same next count, would both be told that theirs is stored.
+- Such an object must never be deleted: an older request to create it can still arrive and would succeed. A content that says "nobody" takes the place of a deletion.
+- A store that does not know these conditions refuses them with 501 (`Unsupported`), or ignores them and always writes. `keeps_conditions` tries it out with five writes, one after another, to an object of its own. It cannot find a store that looks first and writes later.
 - A local store answers `Unsupported`.
 
-On SeaweedFS, three tasks added five times each to one counter while others were faster six times, and none was lost; of eight that wrote at once, exactly one succeeded in each of 12 rounds **[run]**. AWS was not tried.
+On SeaweedFS, three tasks added five times each to one counter while others were faster six times, and none was lost; when two, three or eight wrote at once, exactly one succeeded in each of 12 rounds with `If-Match` and 15 with `If-None-Match` **[run]**. The refused ones waited up to 2 s. AWS was not tried.
 
 **The layer** (`S3Storage` in `pkg/arc_s3`) answers for the stores it was given and passes calls for all others on. The server uses it for the hot store, see section 9a.
 
