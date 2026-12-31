@@ -13,6 +13,8 @@ pub struct Enabled {
     /// Whether `license.file_path` or `license.key` is set.
     pub license_configured: bool = false
     pub lifecycle: lifecycle.Settings
+    /// `.None` while the audit log is off, or has no license.
+    pub audit: Option<audit.Settings>
     /// The directory of the local storage.
     pub storage_path: str
 }
@@ -27,6 +29,7 @@ fn unit_routes(mut b: server.Routes, on: Enabled) fails { server.RouteError } {
     arc_tle.routes(mut b)?
     query.routes(mut b)?
     lifecycle.unit_routes(mut b, on.lifecycle)?
+    if on.audit is .Some(_) { audit.routes(mut b)? }
 }
 
 /// Gives the request to the unit that owns the route's range of ids.
@@ -40,6 +43,7 @@ fn unit_handle(mut req: server.Request) -> server.Response
         arc_tle.Orbits,
         query.Queries,
         lifecycle.Requests,
+        audit.Trail,
         sql.Db, std.Log, std.sys.Clock, std.sys.Random,
     }
 {
@@ -50,6 +54,7 @@ fn unit_handle(mut req: server.Request) -> server.Response
         4 => if req.route_id < 410 { arc_msgpack.MessagePack.handle(mut req) } else if req.route_id < 420 { arc_import.Imports.handle(mut req) } else { arc_tle.Orbits.handle(mut req) }
         5 => query.Queries.answer(mut req)
         8 => lifecycle.Requests.handle(mut req)
+        10 => audit.Trail.handle(mut req)
         _ => server.Response.error(500, "no handler for route ${req.route_id}")
     }
 }
@@ -57,6 +62,11 @@ fn unit_handle(mut req: server.Request) -> server.Response
 /// Asks `auth` whether a caller may write to a measurement.
 layer ingest.WriteCheck.ByAuth: ingest.WriteCheck needs { auth.Access } {
     fn may_write(caller: server.Caller, database: str, measurement: str) -> bool { auth.Access.may(caller, "write", database, measurement) }
+}
+
+/// Tells the audit log of each answered request.
+layer server.Observer.Audit: server.Observer needs { audit.Trail } {
+    fn answered(req: server.Request, status: u16, at: std.time.Timestamp, took_ns: u64) { audit.Trail.answered(req, status, at, took_ns) }
 }
 
 /// The anchors that ingest knows and can read. A file that it cannot decode is not among them, because
@@ -139,6 +149,9 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         lifecycle.RowCounts.DuckDb(db),
         lifecycle.Writers.OfBuffer,
         lifecycle.Requests.Live(on.lifecycle.clone()),
+        // 1000: audit
+        audit.Trail.Database(on.audit),
+        server.Observer.Audit,
         App(started_ns, on),
     } {
         // Two routes that conflict are found before the port opens.
@@ -304,7 +317,7 @@ fn has_looked(looked: std.sync.Channel<()>, signals: std.sys.SignalWatcher, limi
 /// holds, the other tasks, and then the tasks of the log, because every flush reports to them.
 fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>)
     needs {
-        arc_metrics.Series, license.Time, server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, query.Queries, wal.Replay, wal.Flusher, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, query.Queries, wal.Replay, wal.Flusher, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
@@ -331,7 +344,7 @@ fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, o
 fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>,
     begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>)
     needs {
-        arc_metrics.Series, license.Time, server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, query.Queries, wal.Replay, wal.Flusher, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, query.Queries, wal.Replay, wal.Flusher, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
@@ -347,6 +360,8 @@ fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatch
         tasks.push_linear(fork { if may_begin(begin, refused) { compaction.run_background(on.storage_path, looked, { => "" }) } })
         // Without a license it ends at once.
         tasks.push_linear(fork { if may_begin(begin, refused) { scope { follow_license(on.license, std.tasks.scope_token()) } } })
+        // Without the audit log it ends at once.
+        tasks.push_linear(fork { if may_begin(begin, refused) { scope { audit.Trail.run_background(std.tasks.scope_token()) } } })
         // Last, and the only one with a condition: the compiler refuses a fork that follows it.
         if on.auth { tasks.push_linear(fork { if may_begin(begin, refused) { scope { auth.run_background(std.tasks.scope_token()) } } }) }
         defer {
@@ -366,7 +381,7 @@ fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatch
 fn serve_and_maintain(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, own: Option<OwnLog>, interval_s: u64,
     begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>, looked: std.sync.Channel<()>)
     needs {
-        arc_metrics.Series, server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics, ingest.Buffer, query.Queries, wal.Replay, wal.Flusher, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        arc_metrics.Series, server.Handler, server.Gate, server.Observer, server.LastLines, arc_metrics.Metrics, ingest.Buffer, query.Queries, wal.Replay, wal.Flusher, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }

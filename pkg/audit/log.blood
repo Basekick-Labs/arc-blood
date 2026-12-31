@@ -1,0 +1,271 @@
+/// Entries wait in memory, and one background task writes them to `audit_logs` in `arc.db`.
+namespace audit
+
+/// What an answered request leaves behind. Its texts are cut, and hold no token of the request.
+pub struct Event {
+    pub at: std.time.Timestamp,
+    pub kind: str,
+    pub actor: str,
+    pub method: str,
+    pub path: str,
+    pub database: str,
+    pub measurement: str,
+    pub status: u16,
+    pub ip: str,
+    pub agent: str,
+    pub took_ms: u64,
+}
+
+@derive(Copy)
+pub struct Settings {
+    /// `audit_log.retention_days`: 0 or less keeps every entry.
+    pub retention_days: i64 = 90,
+    /// `audit_log.include_reads`.
+    pub include_reads: bool = false,
+}
+
+/// How many entries wait at most. When the database is that far behind, more are dropped: a request never waits.
+priv const QUEUE: u64 = 1000
+
+/// Entries that are written together.
+priv const BATCH: u64 = 100
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// How often entries that were dropped are reported.
+priv const TELL: u64 = 30 * SECOND
+
+/// How long the last entries may take when the server stops, before the wait of one more write.
+priv const LAST: u64 = 5 * SECOND
+
+/// Rows that one cleanup statement deletes, so that writes to `arc.db` get their turn between two.
+priv const CLEAN: i64 = 1000
+
+priv const DAY: i64 = 86400
+
+/// The wait after a cleanup that failed.
+priv const CLEAN_AGAIN: u64 = 600 * SECOND
+
+struct State {
+    settings: Settings,
+    queue: std.sync.Channel<Event>,
+    /// A batch that the stop interrupted. [[State.close]] writes it.
+    kept: std.sync.Mutex<Vec<Event>>,
+    dropped: std.sync.Mutex<Untold>,
+    /// Batches that could not be written.
+    failed: std.sync.Mutex<Untold>,
+    /// One question to the log at a time: each can read all of it, and the check of a token needs the same connections.
+    reading: std.sync.Semaphore,
+    /// The one that reads, and those that wait for it.
+    asking: std.sync.Semaphore,
+}
+
+/// What happened since the last line about it, and when that was.
+@derive(Copy)
+priv struct Untold { count: u64, told: Option<u64> }
+
+/// How many to report now: 0 for none, and for what a line of the last [[TELL]] stands for.
+priv fn due_of(m: std.sync.Mutex<Untold>, more: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    std.sync.Mutex.with(m, |mut u: Untold| -> u64 {
+        u.count += more
+        if u.count == 0 || u.told is .Some(at) && now.saturating_sub(at) < TELL { return 0 }
+        u.told = .Some(now)
+        std.mem.replace(mut u.count, 0)
+    })
+}
+
+fn State.new(settings: Settings) -> State {
+    State { settings, queue: std.sync.Channel.new(QUEUE), kept: std.sync.Mutex.new([]), dropped: std.sync.Mutex.new(Untold { count: 0, told: .None }), failed: std.sync.Mutex.new(Untold { count: 0, told: .None }), reading: std.sync.Semaphore.new(1), asking: std.sync.Semaphore.new(3) }
+}
+
+/// Go Arc's table, also of a database that Go Arc made.
+pub fn migrate() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS audit_logs (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+	event_type TEXT NOT NULL,
+	actor TEXT,
+	method TEXT NOT NULL,
+	path TEXT NOT NULL,
+	database_name TEXT,
+	measurement TEXT,
+	status_code INTEGER,
+	ip_address TEXT,
+	user_agent TEXT,
+	duration_ms INTEGER,
+	detail TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_logs(timestamp);
+CREATE INDEX IF NOT EXISTS idx_audit_event_type ON audit_logs(event_type);
+CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_logs(actor);
+CREATE INDEX IF NOT EXISTS idx_audit_database ON audit_logs(database_name);")?
+}
+
+/// Takes an entry, or drops it when too many wait.
+fn State.add(s: State, move e: Event) needs { arc_metrics.Metrics, std.sys.Clock, std.Log } {
+    if s.queue.try_send(move e) is .Ok(_) { return }
+    arc_metrics.Metrics.add(arc_metrics.AUDIT_EVENTS_DROPPED, 1)
+    tell_dropped(due_of(s.dropped, 1))
+}
+
+priv fn tell_dropped(n: u64) needs { std.Log } {
+    if n > 0 { note(.Warn, "Audit event channel full, dropping events; logged once every 30s", [.Uint("dropped", n)]) }
+}
+
+/// How a batch ended.
+@derive(Copy)
+priv enum Stored { Yes, No(sql.Error), Interrupted }
+
+/// Writes a batch as one statement: all of it or nothing.
+priv fn store(batch: [Event]) -> Stored needs { arc_metrics.Metrics, sql.Db } {
+    if batch.is_empty() { return .Yes }
+    let q = "INSERT INTO audit_logs (timestamp, event_type, actor, method, path, database_name, measurement, status_code, ip_address, user_agent, duration_ms, detail) VALUES "
+    let args: Vec<sql.Val> = []
+    for e in batch {
+        q.push(if args.is_empty() { "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')" } else { ", (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')" })
+        args.push(sql.text(auth.Stamp.at(e.at, 0).sqlite()))
+        args.push(sql.text(e.kind))
+        args.push(sql.text(e.actor))
+        args.push(sql.text(e.method))
+        args.push(sql.text(e.path))
+        args.push(sql.text(e.database))
+        args.push(sql.text(e.measurement))
+        args.push(sql.int(e.status.to_i64()))
+        args.push(sql.text(e.ip))
+        args.push(sql.text(e.agent))
+        args.push(sql.int(e.took_ms.to_i64()))
+    }
+    let _ = sql.exec(q, args) catch { e => {
+        if std.tasks.scope_cancelled() { return .Interrupted }
+        arc_metrics.Metrics.add(arc_metrics.AUDIT_WRITE_ERRORS, batch.len())
+        return .No(e)
+    } }
+    arc_metrics.Metrics.add(arc_metrics.AUDIT_EVENTS_TOTAL, batch.len())
+    .Yes
+}
+
+/// Fills `batch` with what waits, writes it and empties it. False when the stop interrupted it: `batch` is kept then.
+priv fn State.write(s: State, mut batch: Vec<Event>) -> bool needs { arc_metrics.Metrics, sql.Db, std.sys.Clock, std.Log } {
+    while batch.len() < BATCH && s.queue.try_recv() is .Ok(e) { batch.push(move e) }
+    match store(batch) {
+        .Interrupted => return false,
+        .No(e) => {
+            let n = due_of(s.failed, 1)
+            if n > 0 { note(.Error, "Failed to write audit batch", [.Uint("batch_size", batch.len()), .Str("error", std.text.show(e)), .Uint("batches", n)]) }
+        },
+        .Yes => {},
+    }
+    batch.clear()
+    true
+}
+
+/// Writes entries once a second or by the hundred, and deletes old ones at the start and once a day.
+fn State.run(s: State, stop: std.tasks.CancelToken) needs { arc_metrics.Metrics, sql.Db, std.sys.Clock, std.Log, std.tasks.Tasks } {
+    let batch: Vec<Event> = []
+    let due = std.sys.Clock.now().saturating_add(SECOND)
+    let clean_at = std.sys.Clock.now()
+    let deleted: i64 = 0
+    while !stop.is_cancelled() && !std.tasks.scope_cancelled() {
+        let now = std.sys.Clock.now()
+        if batch.len() >= BATCH || now >= due {
+            if !s.write(mut batch) { break }
+            due = std.sys.Clock.now().saturating_add(SECOND)
+            tell_dropped(due_of(s.dropped, 0))
+        }
+        if now >= clean_at {
+            let step = delete_old(s.settings.retention_days)
+            let n = step ?? 0
+            deleted += n
+            if n < CLEAN {
+                if deleted > 0 { note(.Info, "Cleaned up old audit entries", [.Int("deleted", deleted), .Int("retention_days", s.settings.retention_days)]) }
+                deleted = 0
+                clean_at = now.saturating_add(if step is .Some(_) { DAY.to_u64() * SECOND } else { CLEAN_AGAIN })
+            }
+            // Between two steps, all that came meanwhile: as much as fits into the queue, so that the cleanup goes on too.
+            let whole = true
+            for _ in 0..QUEUE / BATCH {
+                whole = s.write(mut batch)
+                if !whole || s.queue.len() == 0 { break }
+            }
+            if !whole { break }
+            continue
+        }
+        if s.queue.recv_timeout(std.num.min(due - std.num.min(now, due), SECOND / 2)) is .Ok(e) { batch.push(move e) }
+    }
+    std.sync.Mutex.with(s.kept, |mut k: Vec<Event>| { k.append_move(move batch) })
+}
+
+/// Deletes up to [[CLEAN]] entries that are too old, and returns how many, or `.None` when it failed. The ids are read first,
+/// so the one writer of `arc.db` is held only for the rows that go.
+priv fn delete_old(days: i64) -> Option<i64> needs { sql.Db, std.sys.Clock, std.Log } {
+    if days <= 0 { return .Some(0) }
+    let now = auth.Stamp.at(std.sys.Clock.wall(), 0)
+    // More days than this would be before the year 0.
+    let cutoff = auth.Stamp { secs: now.secs - std.num.min(days, 700_000) * DAY, nanos: now.nanos, offset: 0 }
+    try {
+        let ids: Vec<i64> = []
+        // Without ORDER BY: SQLite as Blood has it sorts all that match before it takes the first ones. The index gives the
+        // oldest first anyway, which a test checks.
+        for r in rows_of("SELECT id FROM audit_logs WHERE timestamp < ? LIMIT $CLEAN", [sql.text(cutoff.sqlite())])? { ids.push(number_of(r.vals[0])?) }
+        if ids.is_empty() { return .Some(0) }
+        ids.sort()
+        let runs = runs_of(ids)
+        // SQLite as Blood has it finds a range of ids at once, but reads the whole table for `IN`.
+        sql.tx_write(|mut t: sql.Tx| -> i64 {
+            for (from, to) in runs { let _ = t.exec(sql.join_queries([sql.frag("DELETE FROM audit_logs WHERE id >= "), sql.bind(from), sql.frag(" AND id <= "), sql.bind(to)], ""))? }
+            0
+        })?
+        .Some(ids.len().to_i64())
+    } catch { e => {
+        if !std.tasks.scope_cancelled() { note(.Error, "Failed to cleanup old audit entries", [.Str("error", std.text.show(e))]) }
+        .None
+    } }
+}
+
+/// The first and last number of each run of consecutive numbers in `ids`, which are sorted.
+fn runs_of(ids: [i64]) -> Vec<(i64, i64)> {
+    let runs: Vec<(i64, i64)> = []
+    if ids.is_empty() { return runs }
+    let (from, to) = (ids[0], ids[0])
+    for id in ids[1..ids.len] {
+        if id != to + 1 {
+            runs.push((from, to))
+            from = id
+        }
+        to = id
+    }
+    runs.push((from, to))
+    runs
+}
+
+/// Writes what still waits, then frees the state. A database that is busy costs one wait.
+fn State.close(move s: State) needs { arc_metrics.Metrics, sql.Db, std.sys.Clock, std.Log, std.tasks.Tasks } {
+    let State { queue, kept, dropped, failed, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move failed)
+    tell_dropped(std.sync.Mutex.into_inner(move dropped).count)
+    let batch = std.sync.Mutex.into_inner(move kept)
+    let end = std.sys.Clock.now().saturating_add(LAST)
+    let (lost, busy) = (0u64, false)
+    let why = ""
+    loop {
+        while batch.len() < BATCH && queue.try_recv() is .Ok(e) { batch.push(move e) }
+        if batch.is_empty() { break }
+        if busy || std.sys.Clock.now() >= end {
+            lost += batch.len()
+        } else {
+            let done = store(batch)
+            if !(done is .Yes) { lost += batch.len() }
+            if done is .No(e) {
+                why = std.text.show(e)
+                busy = e is .Busy | .Timeout
+            }
+            if done is .Interrupted { busy = true }
+        }
+        batch.clear()
+    }
+    if lost > 0 { note(.Error, "Not all audit entries were written before the stop", [.Uint("lost", lost), .Str("error", why)]) }
+    queue.release()
+}
+
+priv fn note(level: std.log.Level, text: str, fields: [std.log.Field]) needs { std.Log } { std.Log.log(level, "audit", text, fields) }
