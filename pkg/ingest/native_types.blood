@@ -1,0 +1,103 @@
+/// New columns that a Parquet import with `types=native` stores as DATE or TIMESTAMP. Their types are in the
+/// schema file before the first row is, so that every flush, also after a restart, writes them the same way.
+namespace ingest
+
+/// Why columns cannot be stored as DATE or TIMESTAMP. The texts are those of Go Arc.
+pub enum NativeError {
+    /// `query.stable_schema` is off.
+    Unavailable
+    /// A column is stored with another type.
+    Conflict { measurement: str, column: str, stored: arrow.DataType }
+    /// Data files are there, and the schema file does not say what they hold.
+    Unknown { measurement: str }
+    /// The same import can work later.
+    Retry { why: str }
+    /// Another task writes the schema file at this moment.
+    Busy
+}
+
+pub fn NativeError.text(e: NativeError) -> str {
+    match e {
+        .Unavailable => "native column types are unavailable: types=native needs the field schema registry (query.stable_schema)",
+        .Conflict { measurement, column, stored } => "native column types conflict with the stored types: measurement ${quoted(measurement)} column ${quoted(column)} is stored as ${sql_name(stored)}; import it without types=native",
+        .Unknown { measurement } => "stored column types cannot be established: measurement ${quoted(measurement)} has files whose column types its field schema does not record; rebuild its field schema, or import without types=native",
+        .Retry { why } => "native column types could not be recorded now; retry: $why",
+        .Busy => "native column types could not be recorded now; retry: the field schema of the measurement is being written",
+    }
+}
+
+fn is_temporal(t: arrow.DataType) -> bool { t is .Date32 || t is .Date64 || t is .Timestamp { .. } }
+
+/// Which of `wanted` the measurement does not have yet, in the order of their names. `stored`: the columns of the
+/// schema file. A column that is stored as DATE or TIMESTAMP keeps its type.
+fn lacking(measurement: str, wanted: [SchemaColumn], stored: [SchemaColumn]) -> Vec<SchemaColumn> fails { NativeError } {
+    let types: std.BTreeMap<str, arrow.DataType> = std.BTreeMap.new()
+    for c in stored { types.insert(fold_name(c.name), c.data_type.clone()) }
+    let names = wanted.to_vec()
+    names.sort_by { x, y => x.name.cmp(y.name) }
+    let out: Vec<SchemaColumn> = []
+    for c in names {
+        let .Some(t) = types.get_cloned(fold_name(c.name)) else { out.push(c.clone()); continue }
+        if !is_temporal(t) { fail .Conflict { measurement: measurement.clone(), column: c.name.clone(), stored: move t } }
+    }
+    out
+}
+
+/// Gives the columns that the schema file lacks the type that data files have, if one has the column. The first in
+/// `files` decides; every other one has to be DATE or TIMESTAMP too.
+fn as_in_files(measurement: str, mut columns: Vec<SchemaColumn>, files: [SchemaColumn]) fails { NativeError } {
+    let at: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..columns.len() { at.insert(fold_name(columns[i].name), i) }
+    let given: Vec<bool> = Vec.filled(columns.len(), false)
+    for f in files {
+        if at.get_cloned(fold_name(f.name)) is .Some(i) {
+            if !is_temporal(f.data_type) { fail .Conflict { measurement: measurement.clone(), column: columns[i].name.clone(), stored: f.data_type.clone() } }
+            if !given[i] { columns[i].data_type = f.data_type.clone(); given[i] = true }
+        }
+    }
+}
+
+/// Writes that have asked for the stored types and are not in a buffer yet, and the columns that are being declared.
+/// Both by `database/measurement`, folded.
+struct Declaring {
+    /// The number of those writes, by the round in which they began.
+    passing: std.BTreeMap<str, std.BTreeMap<u64, u64>> = std.BTreeMap.new()
+    round: u64 = 0
+    /// Folded names of the columns.
+    columns: std.BTreeMap<str, std.BTreeMap<str, bool>> = std.BTreeMap.new()
+}
+
+/// The round of a write that may ask for the types now; `None` while one of its columns is being declared.
+fn Declaring.begin(mut d: Declaring, key: str, b: Batch) -> Option<u64> {
+    if !d.columns.is_empty() && d.columns.get_view(key) is .Some(names) && b.columns.any({ c => names.contains(fold_name(c.name)) }) { return .None }
+    let rounds = d.passing.remove(key) ?? std.BTreeMap.new()
+    rounds.insert(d.round, (rounds.get_cloned(d.round) ?? 0) + 1)
+    d.passing.insert(key.clone(), move rounds)
+    .Some(d.round)
+}
+
+/// True when somebody may wait for the end of this round.
+fn Declaring.end(mut d: Declaring, key: str, round: u64) -> bool {
+    let .Some(rounds) = d.passing.remove(key) else { return false }
+    let n = rounds.get_cloned(round) ?? 1
+    if n > 1 { rounds.insert(round, n - 1) } else { let _ = rounds.remove(round) }
+    if !rounds.is_empty() { d.passing.insert(key.clone(), move rounds) }
+    n == 1 && round < d.round
+}
+
+/// False when columns of the measurement are being declared already. Writes with one of these columns wait from
+/// now on, and a new round begins.
+fn Declaring.reserve(mut d: Declaring, key: str, columns: [SchemaColumn]) -> bool {
+    if d.columns.contains(key) { return false }
+    let names: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for c in columns { names.insert(fold_name(c.name), true) }
+    d.columns.insert(key.clone(), move names)
+    d.round += 1
+    true
+}
+
+/// Whether a write to the measurement from an earlier round is still on its way.
+fn Declaring.waits(d: Declaring, key: str, round: u64) -> bool {
+    let .Some(rounds) = d.passing.get_view(key) else { return false }
+    rounds.first_key_value_cloned() is .Some((oldest, _)) && oldest < round
+}

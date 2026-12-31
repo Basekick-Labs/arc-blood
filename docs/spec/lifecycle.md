@@ -116,7 +116,7 @@ DELETE order (1068): 403 `Delete operations are disabled. Set delete.enabled=tru
 
 **Differences** of the port (`pkg/lifecycle/delete_database.blood`):
 
-- It first takes the lock on the files of the database. After five seconds without it: 409 `database deletion rejected: ...`, and nothing is changed.
+- It first takes the lock on the files of the database. After five seconds without it: 409 `database deletion rejected: ...`, and nothing is changed. When nobody can tell which files of one of its tables count, because of cold storage (`OpenJobs.blocked`), it is a 503 with `Retry-After`.
 - From the flush to the end no request can write to the database: a write gets 503 with `Retry-After: 1`. After the delete a write makes the database anew.
 - The flush comes before the check whether the database exists. So one whose rows are all still in memory is deleted; in Go it is a 404, and the rows are stored later.
 - A database without a marker gets one before its first file is deleted. So it stays listed until everything is gone, also when the server is killed, and a second delete finishes. In Go only databases made with POST have one.
@@ -209,7 +209,7 @@ A file too wide for the shared memory limit goes to a private one-thread DuckDB 
 - A running count ends at once when the client leaves, but at a stop of the server only when the time for running requests is over.
 - Letters outside of ASCII next to a keyword: Go refuses `xſet = 1`, because its patterns read `ſ` as `s`, and the port refuses `set` followed by the Kelvin sign. DuckDB reads each as one ordinary name.
 - Files that a journal record names count like the others, because queries read them. The port writes no records.
-- The count leaves out the files that a query leaves out: those of a compaction that is not over, and those about to be removed. When a query of the measurement would be refused because nobody can tell which files count, a dry run is a 503 with the same reason.
+- The count leaves out the files that a query leaves out: those of a compaction that is not over, and those about to be removed. When a query of the measurement would be refused because nobody can tell which files count, a dry run is a 503 with the same reason. The delete itself asks `OpenJobs.blocked` too, once it has the lock.
 - A clause with a NUL byte is refused: DuckDB would read only the part before it. A clause with `?` or `$1` is a 500 with another text than Go's.
 
 ### 4.6 Deleting in the port (`pkg/lifecycle/delete_run.blood`, `rewrites.blood`)
@@ -332,12 +332,13 @@ Running the query (1447-1740):
 7. Make this transaction durable, hide the names of the files from queries, copy the files to their place, and write a marker beside the originals (`_published`). Then show all files at once, remove the note, make that durable, and remove the originals.
 
 - **Each window is stored exactly once, also when the server is killed or loses power.** Before the first query is answered and before a compaction begins, a start of the server settles the runs that were cut off; the table in `pkg/lifecycle/cq_start.blood` has the cases. It does so with `continuous_query.enabled` off too. Tests kill the server at every call of storage and SQLite (`app/cq_kill_tests.blood`), and a real one at random moments (`scripts/cq_kill.py`).
-- The file `_owner` of a run names the SQLite file with its note: a random identity, which that file keeps when it is moved, and its path. When no file with this identity is found, or it cannot be read, nothing of the run shows and nothing is removed, and the log names the run at each start. If its SQLite file is gone for good, stop the server and delete its directory together with the files of the same names in the database: that can be a part of the window only.
+- The file `_owner` of a run names the SQLite file with its note: a random identity, which that file keeps when it is moved or copied, and its path. The file at that path decides; when it is gone, a copy that is used now does. When neither can, nothing of a run without the marker shows and nothing is removed, and the log names the run at each start. If its SQLite file is gone for good, stop the server and delete its directory together with the files of the same names in the database: that can be a part of the window only.
 - An older copy of the SQLite file that is put back does not know the later runs. The start removes what was published of a run that had not finished. Windows of runs that had finished come twice, because the watermark in the copy is older; restore data and SQLite file together.
+- When `_continuous_queries/{database}/` cannot be listed at a start, after five tries, queries of this database are refused until the next start, because half a run could show.
 - A long run that was cut off holds up the start: each hour of output is a file that is read, written and synced, and queries of stored tables get a 503 meanwhile.
 - A query sees all files of a run or none. A statement of several parts, or a query that reads its files while the last step happens, sees them as they were when it began.
 - **When step 7 fails**, for example on a full disk, the answer is a 500 that says so, and the history has the run as `completed`. The rows do not show until the next run of this query, or the next start, has finished the step. Until then no other run of this query begins, and a row delete does not see these rows. When the query is deleted before that, the next start publishes them. When it is not known whether step 6 took effect, the answer is a 500 that says this; the next run finds out.
-- When the files of a noted run are gone, because the database was deleted, its row in the history becomes `failed` and the next run begins at the same start again.
+- When the files of a noted run are gone, because the database was deleted, its row in the history becomes `failed`, and the log names the time range. The next run does not begin earlier: the run counted, and its rows went with the database. After a restored backup, run the query again for this range if its rows are missing.
 - The column types of the output are saved before the run counts, because after a kill nobody would know them. When the run is dropped after that, queries show its new columns with NULL only, and a later write of text to a column that would have been a number is refused.
 - `arc compact` by hand refuses a database that has output here: it cannot tell which files count.
 - **Before another server uses this directory, let this one start once and finish its open jobs.** The files under `_continuous_queries/` need the SQLite file with their notes, so move or copy both together.

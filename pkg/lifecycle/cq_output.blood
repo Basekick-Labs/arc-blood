@@ -22,7 +22,7 @@ pub struct Output {
 fn Output.place(o: Output) -> str { "$OUTPUT_ROOT/${o.database}/${o.run}/" }
 
 /// What a run has written but not published.
-pub struct Staged { pub files: u64, pub columns: Vec<ingest.SchemaColumn> }
+pub struct Staged { pub files: u64 }
 
 /// Why computed rows are not stored, or not for certain.
 pub enum SinkError {
@@ -41,7 +41,7 @@ pub shareable service RowSink {
     fn ready(database: str) fails { SinkError }
     /// Writes the files where nobody reads them. After an error nothing is left of them.
     fn stage(o: Output, move batch: ingest.Batch, cancel: server.Cancel) -> Staged fails { SinkError }
-    /// Fails when they are not there any more, because the database was deleted. Otherwise it notes their columns.
+    /// Fails when they are not there any more, because the database was deleted.
     fn admit(o: Output, s: Staged) fails { SinkError }
     /// Makes every commit so far in the file of the definitions outlast a power loss.
     fn keep_commits() fails { SinkError }
@@ -82,11 +82,6 @@ pub layer RowSink.InStorage(file: str): RowSink
     fn admit(o: Output, s: Staged) fails { SinkError } {
         let keys = staged_files(o)?
         if keys.len() != s.files { fail SinkError.Failed { why: "the database was deleted during the run" } }
-        // Before the run counts: after a kill nobody would know these columns.
-        let key = final_key(o, keys[0])
-        ingest.Schemas.storing(o.database, o.measurement, key)
-        ingest.Schemas.written(o.database, o.measurement, key, s.columns, true)
-        ingest.Schemas.save(o.database, o.measurement)
     }
 
     fn keep_commits() fails { SinkError } { keep_commits_of(file)? }
@@ -131,10 +126,13 @@ const OWNER_FILE: str = "_owner"
 const PUBLISHED_FILE: str = "_published"
 
 fn write_staged(import: ingest.Import, o: Output, file: str, move batch: ingest.Batch, cancel: server.Cancel) -> Staged
-    needs { ingest.Buffer, storage.Storage, storage.NameTime, std.sys.Clock, std.sys.Fs } fails { SinkError }
+    needs { ingest.Buffer, ingest.Schemas, storage.Storage, storage.NameTime, std.sys.Clock, std.sys.Fs } fails { SinkError }
 {
     let prepared = ingest.Buffer.prepare(import, o.measurement, move batch) catch { e => fail sink_error(e) }
+    // Also after an error: then none of these files will count.
+    defer ingest.Buffer.end_prepared(move prepared)
     let files: u64 = 0
+    let first = ""
     let place = o.place()
     // The next server can have another working directory.
     let path = if file.is_empty() { "" } else { std.sys.Fs.resolve(file) catch { e => fail SinkError.Failed { why: "cannot find $file: ${e.kind.message()}" } } }
@@ -145,9 +143,15 @@ fn write_staged(import: ingest.Import, o: Output, file: str, move batch: ingest.
         let next = ingest.PreparedFiles.next(mut prepared) catch { e => fail SinkError.Failed { why: "failed to write records: ${e.message}" } }
         let .Some(f) = move next else { break }
         put_staged("$place${f.key[o.database.len() + 1..f.key.len()]}", f.bytes)?
+        if files == 0 { first = f.key.clone() }
         files += 1
     }
-    Staged { files, columns: prepared.columns.clone() }
+    // Before the run counts: after a kill nobody would know these columns. And before the end of `prepared`: from then on an
+    // import may declare columns with other types, unless the measurement has them.
+    ingest.Schemas.storing(o.database, o.measurement, first)
+    ingest.Schemas.written(o.database, o.measurement, first, prepared.columns, true)
+    ingest.Schemas.save(o.database, o.measurement)
+    Staged { files }
 }
 
 /// The data files of a run that are not published, sorted.
@@ -166,7 +170,10 @@ fn publish_staged(o: Output, files: u64, stop: || -> bool from {}) -> Vec<str> n
     if staged.len() != files { fail SinkError.Failed { why: "${staged.len()} of $files files of the run are there" } }
     let names = [final_key(o, key) for key in staged]
     let marker = "${o.place()}$PUBLISHED_FILE"
-    if storage.Storage.exists(.Hot, marker) catch { e => fail storage_trouble("the output of the run", e) } { return names }
+    if storage.Storage.exists(.Hot, marker) catch { e => fail storage_trouble("the output of the run", e) } {
+        make_marker_durable(marker)?
+        return names
+    }
     compaction.OpenJobs.hide(names)
     for key in staged {
         if stop() { fail SinkError.Failed { why: STOPS } }
@@ -176,6 +183,13 @@ fn publish_staged(o: Output, files: u64, stop: || -> bool from {}) -> Vec<str> n
     }
     put_staged(marker, [])?
     names
+}
+
+/// A killed server may have written it without a sync. Without the marker, but with the owner, the files in the database would
+/// be taken for a part of the run.
+fn make_marker_durable(marker: str) needs { storage.Storage } fails { SinkError } {
+    // After a sync that failed, only a new file counts.
+    if (try storage.Storage.sync(.Hot, marker)) is .Err(_) { put_staged(marker, [])? }
 }
 
 /// What is left after an error is removed at the next start.
@@ -190,10 +204,9 @@ fn drop_under(place: str) needs { storage.Storage, std.Log } {
         // The owner goes first, also from the disk. With an owner and without the marker, the files in the database would be
         // taken for the half of a run.
         let owner = "$place$OWNER_FILE"
-        if keys.contains(owner) {
-            storage.Storage.delete(.Hot, owner)?
-            storage.Storage.sync_removed(.Hot, [owner.clone()])?
-        }
+        if keys.contains(owner) { storage.Storage.delete(.Hot, owner)? }
+        // Also when it is gone: a killed server may not have come to this.
+        storage.Storage.sync_removed(.Hot, [owner.clone()])?
         for key in keys { if key != owner { storage.Storage.delete(.Hot, key)? } }
         remove_directories_of(place)?
         return

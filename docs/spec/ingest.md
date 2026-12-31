@@ -189,6 +189,25 @@ Go makes such columns with `types=native` imports and with `ingest.decimal_colum
 - **A replay** cannot ask anyone to send the row again. A value that a DATE or TIMESTAMP column cannot take becomes NULL, and an integer that is no midnight loses its time of day; an error in the log names the column and the number of values. An entry with a DECIMAL value is not stored: it stays in its log file, which is set aside after three attempts, and an error names the column and says what to do with the file. The other entries of the file are stored once, over any number of starts, and newer files are not held up. **[run]** Renaming the file back stores those again, so storing decimals needs a way to replay only what is missing. **[diff]**
 - **Not covered**: a DECIMAL column that already has files of another type where only older files, behind the 10, have the DECIMAL; a complete `_schema/` file that lacks a column whose files are all behind those 10; and a measurement without a `_schema/` file whose data is all in the cold tier.
 
+### New columns with these types
+
+`types=native` on a Parquet import stores the DATE and TIMESTAMP columns of the file with their types; all other imports store them as whole microseconds. `Buffer.declare` puts the types into the `_schema/` file before the first row is written, so every later flush uses them, also after a restart and for a replay. The columns stay there when the import fails afterwards. The answers were compared with Go's. **[run]**
+
+| Case | Answer |
+|---|---|
+| `query.stable_schema` is off | 409, before the file is looked at |
+| The column is stored as DATE or TIMESTAMP | Its type stays. A timestamp for a DATE column must be midnight UTC, else 400 |
+| It is stored with another type | 409 |
+| Data files are there, and the `_schema/` file is missing, damaged or not marked complete | 409, when the file brings a new column |
+| Rows cannot be stored first, the write-ahead log still has older rows of the database, a store call for the database ended without an answer in the last 30 s (`flush_timeout_seconds`), the `_schema/` file cannot be read or written, another import declares columns of the measurement, the database is being deleted, or the server stops | 503 |
+
+- The type of a new column is DATE, or TIMESTAMP in microseconds: in UTC when Arrow's type has a zone, which is so for INT96 and for files without a logical type, else without a zone.
+- Rows that were taken before are stored first, with their own types, and can so lead to the 409. With the log on, that is the whole database, because the log counts its rows by database.
+- A column that only a failed file would have had does not count: its rows are either lost, or in the log and lead to the 503. **[diff]**
+- While columns are declared, a write with one of them waits up to 5 s, then gets 503 with `Retry-After: 5`; a replay keeps its rows in the log. Afterwards the new types hold for it. So no accepted value meets a type that came later, and no file with the old type appears beside the new one. Writes of other columns go on. A request with several measurements that has stored some of them answers 500, as for every other late refusal. **[diff]**
+- A store that answers neither a write nor the question whether the file is there: after `flush_timeout_seconds` the write counts as ended, as for the delete of a database.
+- When the `_schema/` file is complete and lacks the column, up to 10 of the newest data files are asked too: a column that they have keeps its type, or leads to the 409. **[diff]**
+
 ## 6. Configuration (C:2937-2984)
 
 | Key `ingest.` | Default | Slice |
@@ -280,7 +299,7 @@ Needs:
   - It counts as one write request for the database. It is refused from 90 % of `max_buffered_bytes`.
   - `pace` waits while more is held than all open imports together may: the lowest level at the start of one of them plus the allowance of each, but at most those 90 %. At the start of the wait it flushes the database, and then the measurements of the import once a second, because others write to them too.
   - `finish_import` gives up the allowance, flushes what the import wrote and waits until all of it is in files, with a WAL too, so a query after the answer finds the rows. It fails when a flush with rows of the import failed, also an earlier one, also when that flush stored a part; the text says whether the WAL accepted the rows. That does not promise that they are stored later: with `queued` the WAL can still fail to write them. `pace` fails early only for rows that the WAL does not have. Flushes without rows of the import do not count. Go waits for flushes that were queued before only when the import wrote rows without a WAL copy. **[diff]**
-  - `prepare` checks a batch as `write_import` does and gives the files that would store it, one at a time, instead of storing them: neither the buffer nor the WAL has these rows. It is for the output of continuous queries (lifecycle 6.1), which must count exactly once. Import and buffer share the code that lays out the files.
+  - `prepare` checks a batch as `write_import` does and gives the files that would store it, one at a time, instead of storing them: neither the buffer nor the WAL has these rows. It is for the output of continuous queries (lifecycle 6.1), which must count exactly once. Import and buffer share the code that lays out the files. The caller saves the column types and then calls `end_prepared`. Until that, a declaration of `types=native` for this measurement waits, as it does for a write.
   - A buffer and a file can hold rows with and without a log entry.
   - An import belongs to one task. The write slots (`import_write_concurrency`) are the import unit's.
 - lifecycle: the app calls `Buffer.close` when no request runs any more, before the WAL's stop and before it cancels any task. A store on the network fails in a cancelled scope.

@@ -1,7 +1,7 @@
 # Bulk imports
 
 Reference: Go Arc at 047188b2. Paths are relative to that tree. The port has all four formats and the
-statistics; for Parquet files, `types=native` and `ingest.decimal_columns` follow.
+statistics; for Parquet files, `ingest.decimal_columns` follows.
 **[O]** observed against a binary built from that commit; **[R]** read in the source only.
 `pkg/arc_import/golden_tests.blood` has recorded results of Go Arc's parsers; `golden/cases.py` and
 `golden/golden_test.go` make that file.
@@ -108,6 +108,7 @@ The file is parsed as a whole before anything is written, and all its rows are o
 | # | Condition | Answer |
 |---|---|---|
 | 2b | `types` is not empty, `legacy` or `native` | 400 `invalid types %q (want native or legacy)` |
+| 2c | `types=native` with `query.stable_schema` off | 409 `native column types are unavailable: types=native needs the field schema registry (query.stable_schema)` |
 | 5 | the file is over `ingest.max_import_size`, or breaks off | 413 as in section 2; 400 `failed to read uploaded file: unexpected EOF` |
 | 6 | no bytes | 400 `file is empty` |
 | 7 | the database is being deleted, or the buffer takes no imports now: 18b to 18d of section 2, before the work of reading | the same |
@@ -115,11 +116,12 @@ The file is parsed as a whole before anything is written, and all its rows are o
 | 7c | the upload can't be written to the disk, or DuckDB does not start | 503 `import rejected (retry): cannot write the temporary file: <why>; nothing was imported`, or `...: the reader of Parquet files cannot be started; nothing was written` |
 | 8 | it does not end with a Parquet footer that can be read | 422 `failed to read parquet file: <why>` |
 | 9 | the names of its columns | 14 of section 2 |
-| 10 | a column that is stored as DATE or as a timestamp | 400, see section 5 |
+| 10 | a column that is stored as DATE or as a timestamp, and has another type in the file | 400 `column %q is stored as <type> in measurement %q; the file holds it as <type>, which the column cannot take` |
 | 11 | its `geo` metadata names a column of bytes with another encoding than WKB, in any letter case | 422 `parquet column %q is a GeoParquet geometry with encoding %q; only WKB is supported` |
 | 12 | a time that is NULL, not finite, not in a readable form or out of range; a DATE that is out of range | 400 `failed to parse time column %q: in the <n> rows from row <k> (row numbers below count from there): <why>`; for a DATE `column %q cannot be imported: ...` |
 | 13 | no rows | 400 `file contains no rows` |
 | 14 | a column of a type that is not stored | 422 `unsupported parquet column %q: unsupported arrow type <type>` |
+| 14b | `types=native`: new DATE and TIMESTAMP columns cannot be declared | 409 or 503, see `ingest.md`, section 5a |
 | 15 | the data can't be read | 422 `failed to read parquet table: <why>` |
 | 16 | 18 to 18d of section 2 | the same |
 | 17 | a write fails, or a flush | 19 to 21 of section 2, with `failed to ingest parquet data: <why>` |
@@ -137,12 +139,13 @@ What a column is stored as. The type comes from the schema of the file; of the A
 | BOOLEAN | BOOLEAN | |
 | text, ENUM | VARCHAR | the text; it must be valid UTF-8, else 422 |
 | UUID | VARCHAR | `01234567-89ab-cdef-fedc-ba9876543210` |
-| DATE | BIGINT | microseconds since 1970 at midnight UTC |
-| timestamps in ms, us or ns, and INT96, with or without a zone | BIGINT | microseconds since 1970; nanoseconds are cut toward 1970 |
+| DATE | BIGINT; DATE with `types=native` | microseconds since 1970 at midnight UTC; the date |
+| timestamps in ms, us or ns, and INT96, with or without a zone | BIGINT; TIMESTAMP with `types=native` | microseconds since 1970; nanoseconds are cut toward 1970 |
 | bytes of fixed or any length, JSON, BSON, INTERVAL | BLOB or VARCHAR | see below |
 | GEOMETRY, GEOGRAPHY | BLOB | little-endian WKB |
 | lists, maps, structs, repeated columns, TIME, half floats, DECIMAL with more digits, the NULL type | | refused, 14 |
 
+- A DATE or timestamp goes into a column that is stored as DATE or as a timestamp with the type of that column, also without `types=native`. A timestamp for a DATE column must be midnight UTC, else 400 as in row 12.
 - Large text, text with a dictionary, and durations are stored like the plain types that the file holds them as: VARCHAR, and the whole number.
 - Bytes are stored as BLOB if a writer that marks its text wrote the file (by `created_by`: `parquet-cpp-arrow`, `parquet-go` or DuckDB; or the file has an Arrow schema), if the column is already stored as BLOB, if `geo` names it, or if one value of the file is not valid UTF-8. Otherwise they are text.
 - `geo` metadata that is no JSON, or has a value of the wrong type for a column, counts as none.
@@ -246,5 +249,5 @@ holds binary values, and a spelling of a measurement that the storage cannot tak
 - Parquet: these are refused before a row is written: a value larger than 32 MB (400); blocks of 2,048 rows that hold more than 128 MB, or than an import may use if that is less, but at least 32 MB (413), where a number counts 8 bytes and a UUID 36; a footer over 32 MB, or more than 200,000 column chunks (413); a page, a dictionary or a number of columns that needs more memory than an import may use (413; 503 with `Retry-After: 5` while another import runs); more than an hour for one reading (413).
 - Parquet: unsigned integers above 2^63-1 (400), and timestamps that microseconds can't hold (422, or 400 for nanoseconds with a zone), are refused, and so is text that is not valid UTF-8 (422).
 - Parquet: large text, text with a dictionary and durations are accepted. Nested types are named without what they hold: `list`, `map`, `struct`.
-- Parquet: `types=native` is refused with 400, and `ingest.decimal_columns` is not looked at. A DATE or timestamp of the file is refused with 400 when its column is stored as DATE or as a timestamp. Integers of a CSV or line protocol file go to such a column as in a write, see `ingest.md`, section 5a. What a stored column cannot take is found before the first row is written, also when a line protocol file has several measurements. **[diff]**
+- Parquet: `ingest.decimal_columns` is not looked at. `types=native` is not refused with tiered storage, which the server does not have yet; Go answers 409 then. Integers of a CSV or line protocol file go to such a column as in a write, see `ingest.md`, section 5a. What a stored column cannot take is found before the first row is written, also when a line protocol file has several measurements. **[diff]**
 - Parquet: what a damaged file is told is DuckDB's text, or `the file is damaged`; status and the text before it are Go Arc's. If several columns have a wrong `geo` encoding, the first in the file is told.

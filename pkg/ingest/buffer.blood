@@ -93,7 +93,7 @@ pub shareable service FlushStore {
     /// True when the measurement certainly has no file but `keys`.
     fn has_only(database: str, measurement: str, keys: [str]) -> bool;
     /// See [[newest_types]].
-    fn types(database: str, measurement: str) -> Vec<SchemaColumn> fails { storage.Error };
+    fn types(database: str, measurement: str, all: bool) -> FileTypes fails { storage.Error };
 }
 
 pub layer FlushStore.Hot: FlushStore needs { storage.Storage, std.Log } {
@@ -112,7 +112,7 @@ pub layer FlushStore.Hot: FlushStore needs { storage.Storage, std.Log } {
     }
     fn sync(key: str) fails { storage.Error } { storage.Storage.sync(.Hot, key)? }
     fn has_only(database: str, measurement: str, keys: [str]) -> bool { has_only_objects(database, measurement, keys) }
-    fn types(database: str, measurement: str) -> Vec<SchemaColumn> fails { storage.Error } { newest_types(database, measurement)? }
+    fn types(database: str, measurement: str, all: bool) -> FileTypes fails { storage.Error } { newest_types(database, measurement, all)? }
 }
 
 priv fn is_local() -> bool needs { storage.Storage } { if storage.Storage.configured(.Hot) is .Some(info) { info.kind == .Local } else { true } }
@@ -327,6 +327,7 @@ priv struct State {
     /// Keys whose aged rows are being stored: a slow store must not collect many tasks of one key.
     aging: std.SecureMap<str, bool>
     waiters: Map<u64, Waiter>
+    declaring: Declaring
     next_id: u64
     /// Requests that write now, by folded database name.
     writing: std.SecureMap<str, u64>
@@ -363,7 +364,7 @@ priv fn new_state() -> std.sync.Shared<std.sync.Mutex<State>> needs { std.sys.Ra
     std.sync.Shared.new_mutex(State {
         writing: move writing, sealed: move sealed, unclear: move unclear,
         buffers: move buffers, due: std.BTreeMap.new(), full: std.BTreeMap.new(), queue: std.VecDeque.new(), over: move over,
-        pending: Map.new(), imports: Map.new(), full_told: .None, aging: move aging, waiters: Map.new(), next_id: 0, phase: .Open,
+        pending: Map.new(), imports: Map.new(), full_told: .None, aging: move aging, waiters: Map.new(), declaring: Declaring {}, next_id: 0, phase: .Open,
         workers: 0, queued_running: 0, aged_running: 0, closers: 0, log_told: .None, log_stuck_until: 0,
         stats: BufferStats {}, changed: std.sync.Shared.new(std.sync.WaitFlag.new()),
     })
@@ -536,13 +537,25 @@ priv fn lay_out(o: BufferOptions, db: str, measurement: str, move batches: Vec<B
     (split_hours(move merged, o.sort_keys.of(measurement), o.file), columns)
 }
 
-/// Data files that the caller stores itself. See [[Buffer.prepare]].
-pub struct PreparedFiles {
+priv fn prepared(state: std.sync.Shared<std.sync.Mutex<State>>, o: BufferOptions, db: str, measurement: str, move batch: Batch, round: u64) -> PreparedFiles
+    needs { FlushStore, Schemas, storage.NameTime, std.sys.Clock, std.tasks.Tasks, std.Log } fails { WriteError } {
+    check_batch(db, measurement, batch, false)?
+    if state.with_mutex({ mut s => s.refusal(db) }) is .Some(err) { fail err.clone() }
+    let (files, columns) = lay_out(o, db, measurement, [move batch]) catch { e => if e.message == UNKNOWN_TYPES { fail .TypesUnknown } else { fail .Content { message: e.message.clone() } } }
+    PreparedFiles { files: move files, columns, database: db.clone(), measurement: measurement.clone(), round }
+}
+
+/// Only for a fake [[Buffer]] in a test: one from a live buffer has to go to [[Buffer.end_prepared]].
+pub fn PreparedFiles.end_for_test(move p: PreparedFiles) { let PreparedFiles { .. } = move p }
+
+/// Data files that the caller stores itself. See [[Buffer.prepare]]. End it with [[Buffer.end_prepared]].
+pub linear struct PreparedFiles {
     priv files: HourFiles
     /// For [[Schemas.written]].
     pub columns: Vec<SchemaColumn>
     priv database: str
     priv measurement: str
+    priv round: u64
 }
 
 pub struct PreparedFile {
@@ -781,6 +794,9 @@ pub shareable service Buffer {
     /// file lock, because a delete holds that and waits for the import; then look whether the database is still
     /// yours. Around storing a file, call [[Schemas.storing]] before and [[Schemas.written]] and [[Schemas.save]] after.
     fn prepare(i: Import, measurement: str, move batch: Batch) -> PreparedFiles fails { WriteError };
+    /// Until this, [[Buffer.declare]] waits, because these files have the types that were stored before. Call it once
+    /// [[Schemas.save]] has stored their types, or when no file of them will count.
+    fn end_prepared(move p: PreparedFiles);
     /// Call it between batches: waits until all imports together hold no more than they may. Fails when
     /// that takes too long, or when rows of this import were lost.
     fn pace(i: Import, budget_ns: u64) fails { FlushError };
@@ -788,6 +804,11 @@ pub shareable service Buffer {
     /// flush with rows of the import failed, now or earlier, and says whether the log accepted them. A failed
     /// flush of other writers does not count.
     fn finish_import(move i: Import, budget_ns: u64) fails { FlushError };
+    /// Puts DATE and TIMESTAMP columns that the measurement does not have yet into its schema file, before a row
+    /// with them is written. Rows that were taken before are stored first, with their own types. Writes with one
+    /// of the columns wait for the end. When it fails, no row with these types was written; the schema file can
+    /// have them all the same.
+    fn declare(database: str, measurement: str, columns: [SchemaColumn], budget_ns: u64) fails { NativeError };
     /// The size of all rows that are not stored yet.
     fn buffered_bytes() -> u64;
     /// The size of all rows taken since the start.
@@ -872,10 +893,20 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
     }
 
     fn prepare(i: Import, measurement: str, move batch: Batch) -> PreparedFiles fails { WriteError } {
-        check_batch(i.database, measurement, batch, false)?
-        if state.with_mutex({ mut s => s.refusal(i.database) }) is .Some(err) { fail err.clone() }
-        let (files, columns) = lay_out(o, i.database, measurement, [move batch]) catch { e => if e.message == UNKNOWN_TYPES { fail .TypesUnknown } else { fail .Content { message: e.message.clone() } } }
-        PreparedFiles { files: move files, columns, database: i.database.clone(), measurement: measurement.clone() }
+        let key = fold_name("${i.database}/$measurement")
+        let round = begin_round(state, key, batch)?
+        match move (try prepared(state, o, i.database, measurement, move batch, round)) {
+            .Ok(p) => move p,
+            .Err(e) => {
+                end_round(state, key, round)
+                fail e
+            }
+        }
+    }
+
+    fn end_prepared(move p: PreparedFiles) {
+        let PreparedFiles { files: _, columns: _, database, measurement, round } = move p
+        end_round(state, fold_name("$database/$measurement"), round)
     }
 
     fn pace(i: Import, budget_ns: u64) fails { FlushError } {
@@ -894,6 +925,19 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         if !why.is_empty() { fail FlushError { message: move why } }
     }
 
+    fn declare(database: str, measurement: str, columns: [SchemaColumn], budget_ns: u64) fails { NativeError } {
+        let end = std.u64.saturating_add(std.sync.wait_clock_ns(), budget_ns)
+        let todo = Schemas.declare(database, measurement, columns, false)?
+        if todo.is_empty() { return }
+        let db = fold_name(database)
+        // A delete of the database waits for this.
+        if !state.with_mutex({ mut s => s.phase == .Open && s.enter(db) }) { fail .Retry { why: if state.with_mutex({ mut s => s.phase != .Open }) { STOPPING.clone() } else { SEALED.clone() } } }
+        let r = try declare_types(state, l, o.log, wake, database, measurement, columns, end)
+        let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = state.with_mutex { mut s => if s.leave(db) { .Some(s.next_change()) } else { .None } }
+        if move flag is .Some(f) { announce(move f) }
+        r?
+    }
+
     fn buffered_bytes() -> u64 { state.with_mutex { mut s => s.stats.held_bytes } }
     fn taken_bytes() -> u64 { state.with_mutex { mut s => s.stats.taken_bytes } }
 
@@ -904,11 +948,14 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         if token is .Rows { from, to, .. } && to - std.num.min(from, to) != rows { return .Refused { why: "the entry has another number of rows" } }
         let db = fold_name(database)
         if !state.with_mutex({ mut s => s.enter(db) }) { return .Later { why: SEALED.clone() } }
-        let r: Replayed = match move (try check_batch(database, measurement, batch, true)) {
+        let key = fold_name("$database/$measurement")
+        let round: Option<u64> = state.with_mutex { mut s => s.declaring.begin(key, batch) }
+        let r: Replayed = if round is .None { .Later { why: UNKNOWN_TYPES.clone() } } else { match move (try check_batch(database, measurement, batch, true)) {
             .Err(.TypesUnknown) => .Later { why: UNKNOWN_TYPES.clone() },
             .Err(err) => .Refused { why: err.text() },
             .Ok(_) => if buffer_rows(state, l, wake, database, measurement, move batch, [Run { token: .Some(move token), rows, exact }], .None) is .Some(err) { .Later { why: err.text() } } else { .Buffered },
-        }
+        } }
+        if round is .Some(n) { end_round(state, key, n) }
         let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = state.with_mutex { mut s =>
             if s.leave(db) { .Some(s.next_change()) } else { .None }
         }
@@ -1005,9 +1052,91 @@ pub fn WriteError.text(e: WriteError) -> str {
     }
 }
 
+/// How long a write waits for the declaration of one of its columns.
+priv const DECLARE_WAIT_NS: u64 = 5_000_000_000
+
+/// Until [[end_round]], what the write learns about stored types stays true.
+priv fn begin_round(state: std.sync.Shared<std.sync.Mutex<State>>, key: str, batch: Batch) -> u64 fails { WriteError } {
+    let end = std.sync.wait_clock_ns() + DECLARE_WAIT_NS
+    loop {
+        let (round, flag): (Option<u64>, Option<std.sync.Shared<std.sync.WaitFlag>>) = state.with_mutex { mut s =>
+            let n = s.declaring.begin(key, batch)
+            if n is .Some(_) { (n, .None) } else { (.None, .Some(s.changed.share())) }
+        }
+        let .Some(flag) = move flag else { return round ?? 0 }
+        if !wait_flag(move flag, end) { fail .TypesUnknown }
+    }
+}
+
+priv fn end_round(state: std.sync.Shared<std.sync.Mutex<State>>, key: str, round: u64) {
+    let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = state.with_mutex { mut s => if s.declaring.end(key, round) { .Some(s.next_change()) } else { .None } }
+    if move flag is .Some(f) { announce(move f) }
+}
+
+/// How often a declaration asks whether the log has rows left, and how long it waits in between.
+priv const LOG_ASKS: u64 = 50
+priv const ASK_LOG_NS: i64 = 20_000_000
+
+/// See [[Buffer.declare]].
+priv fn declare_types(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, log: bool, wake: std.sync.Channel<()>, database: str, measurement: str, columns: [SchemaColumn], end: u64)
+    needs { Schemas, wal.Wal, std.sys.Clock, std.tasks.Tasks } fails { NativeError } {
+    let key = fold_name("$database/$measurement")
+    let db = fold_name(database)
+    let round: Option<u64> = state.with_mutex { mut s => if s.declaring.reserve(key, columns) { .Some(s.declaring.round) } else { .None } }
+    let .Some(round) = round else { fail .Retry { why: "another import declares columns of measurement ${gocompat.quote(std.bytes.of_str(measurement))}" } }
+    defer {
+        let flag = state.with_mutex { mut s =>
+            let _ = s.declaring.columns.remove(key)
+            s.next_change()
+        }
+        announce(move flag)
+    }
+    // Writes that asked for the types before are in a buffer or refused after this, and then in a file.
+    loop {
+        let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = state.with_mutex { mut s => if s.declaring.waits(key, round) { .Some(s.changed.share()) } else { .None } }
+        let .Some(flag) = move flag else { break }
+        if !wait_flag(move flag, end) { fail .Retry { why: "writes that began before are still running" } }
+    }
+    // The log counts by database, so all of it is stored. A replay would bring rows after the types.
+    let logged = if log { wal.Wal.position() } else { 0 }
+    let left: u64 = 0
+    for i in 0..LOG_ASKS {
+        // More than once, because a write to another measurement can be in the log and not in a buffer yet.
+        if i < 2 || i % 10 == 0 {
+            let why = flush_until(state, l, wake, if log { .AnySpelling(db.clone()) } else { .Measurement(database.clone(), measurement.clone()) }, end)
+            if !why.is_empty() { fail .Retry { why: "flushing measurement ${gocompat.quote(std.bytes.of_str(measurement))} before declaring its column types: $why" } }
+        } else if (try std.tasks.sleep(std.time.Duration { ns: ASK_LOG_NS })) is .Err { break }
+        // A stored row counts until the log has noted it.
+        left = if log { wal.Wal.pending_before(db, logged) } else { 0 }
+        if left == 0 { break }
+    }
+    if left > 0 {
+        // Not waited for here: the replay itself waits for the end of the declaration.
+        wal.Wal.replay_soon()
+        fail .Retry { why: "the write-ahead log still has rows of the database" }
+    }
+    if is_unclear(state, l, db) { fail .Retry { why: UNCLEAR.clone() } }
+    loop {
+        let now = std.sync.wait_clock_ns()
+        let ns = std.num.min(end - std.num.min(now, end), l.file_ns.to_u64()).to_i64()
+        let e: NativeError = try {
+            with_timeout(std.time.Duration { ns }) { let _ = Schemas.declare(database, measurement, columns, true)? }
+            return
+        } catch {
+            std.tasks.Timeout { .. } => .Retry { why: "the field schema was not written in time" },
+            e => e.clone(),
+        }
+        // A flush of other columns writes the file now.
+        if !(e is .Busy) || std.sync.wait_clock_ns() >= end || (try std.tasks.sleep(std.time.Duration { ns: 10_000_000 })) is .Err { fail e.clone() }
+    }
+}
+
 priv fn write_rows(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, wake: std.sync.Channel<()>, database: str, measurement: str, move batch: Batch, import: Option<u64>, logged: bool)
     needs { FlushStore, Schemas, wal.Wal, std.sys.Clock, std.tasks.Tasks, std.Log } fails { WriteError } {
     if batch.rows() == 0 { return }
+    let key = fold_name("$database/$measurement")
+    let round = begin_round(state, key, batch)?
+    defer end_round(state, key, round)
     check_batch(database, measurement, batch, false)?
     if state.with_mutex({ mut s => s.refusal(database) }) is .Some(err) { fail err.clone() }
     // After every check, because what the log has can come back.
@@ -1506,8 +1635,7 @@ priv fn empty_database(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits,
     if state.with_mutex({ mut s => s.phase != .Open }) { return STOPPING.clone() }
     let why = flush_until(state, l, wake, .AnySpelling(db.clone()), end)
     if !why.is_empty() { return why }
-    let now = std.sys.Clock.now()
-    if state.with_mutex({ mut s => s.unclear.get_cloned_str(db) }) is .Some(at) && now - std.num.min(now, at) < l.file_ns.to_u64() { return UNCLEAR.clone() }
+    if is_unclear(state, l, db) { return UNCLEAR.clone() }
     loop {
         match Schemas.hold(db, l.file_ns.to_u64()) {
             .Free => break,
@@ -1517,6 +1645,12 @@ priv fn empty_database(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits,
         if std.sync.wait_clock_ns() >= end || (try std.tasks.sleep(std.time.Duration { ns: 20_000_000 })) is .Err { return "the field schema is still being written" }
     }
     if state.with_mutex({ mut s => s.phase != .Open }) { STOPPING.clone() } else { "" }
+}
+
+/// Whether a file of the database may still appear, although its write failed.
+priv fn is_unclear(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, db: str) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    state.with_mutex({ mut s => s.unclear.get_cloned_str(db) }) is .Some(at) && now - std.num.min(now, at) < l.file_ns.to_u64()
 }
 
 const UNCLEAR: str = "a store call for the database ended without an answer a moment ago, so a file may still appear"

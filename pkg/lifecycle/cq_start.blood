@@ -7,6 +7,12 @@
 /// | yes | no | yes | some | they are published |
 /// | yes | no | no | none, or some when an older SQLite file was put back | they go, and what is staged |
 /// | yes | no | nobody knows | some | nothing shows and nothing is removed |
+/// | nothing is staged | | yes | none, or all | the note goes |
+/// | the database cannot be listed | | any | any | its queries are refused, and nothing changes |
+///
+/// Whether there is a note is up to the SQLite file that the owner names. Only when that one is gone, or is another one, a
+/// copy with the same identity decides. In no case does the start of the next run move back: rows that count and are gone
+/// were deleted with their database, or are in a backup.
 namespace lifecycle
 
 /// Call it before any query reads and any compaction runs, with a hold of all files, also when `continuous_query.enabled` is off:
@@ -18,50 +24,70 @@ namespace lifecycle
 pub fn finish_left_runs(definitions: Option<str>) -> str
     needs { ingest.Buffer, ingest.Schemas, ingest.FlushStore, storage.Storage, storage.NameTime, compaction.OpenJobs, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
 {
-    let left = left_runs() catch { e => return "cannot look for unpublished output of continuous queries: ${e.text}" }
+    let unlisted: Vec<str> = []
+    let left = left_runs(mut unlisted) catch { e => return "cannot look for unpublished output of continuous queries: ${e.text}" }
+    let current = match definitions { .Some(f) => std.sys.Fs.resolve(f) ?? f.clone(), .None => "" }
     let paths: Vec<str> = []
     for r in left {
-        match r.owner {
-            .Nobody => drop_under(r.place),
-            .Unreadable => compaction.OpenJobs.hide(r.names),
-            .Store { path, .. } => {
-                if !r.published { compaction.OpenJobs.hide(r.names) }
-                if !paths.contains(path) { paths.push(path.clone()) }
-            }
-        }
+        if r.owner is .Nobody { drop_under(r.place); continue }
+        if !r.published { compaction.OpenJobs.hide(r.names) }
+        if r.owner is .Store { path, .. } && path != current && !paths.contains(path) { paths.push(path.clone()) }
     }
-    let current = match definitions { .Some(f) => std.sys.Fs.resolve(f) ?? f.clone(), .None => "" }
-    if !current.is_empty() && !paths.contains(current) { paths.push(current.clone()) }
+    // The last one, because it decides about the runs whose own file is gone.
+    if !current.is_empty() { paths.push(current.clone()) }
     let settled: Vec<str> = []
+    let unread: Vec<str> = []
     for listed in paths {
         let path = listed.clone()
         // Opening it would make an empty one.
-        if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) { continue }
-        let is_current = path == current
-        try {
-            provide { sql.sqlite.Open(path, readers: 1, busy_ms: BUSY_MS), RowSink.InStorage(path) } { finish_runs_of(left, is_current, mut settled)? }
+        if path.is_empty() || !(std.sys.Fs.exists(path) ?? true) { continue }
+        let which = NoteFile { path: path.clone(), is_current: path == current, unlisted: unlisted.clone(), unread: unread.clone() }
+        let read = try {
+            provide { sql.sqlite.Open(path, readers: 1, busy_ms: BUSY_MS), RowSink.InStorage(path) } { finish_runs_of(left, which, mut settled)? }
         } catch { e => {
             let why = std.text.show(e)
             std.Log.error("The notes of continuous queries cannot be read", [.Str("path", path), .Str("error", why)])
+            false
         } }
+        if !read { unread.push(path) }
     }
     for r in left {
         if r.owner is .Nobody || settled.contains(r.run) { continue }
         let file = if r.owner is .Store { path, .. } { path.clone() } else { "" }
-        std.Log.error("Output of a continuous query does not show, because the SQLite file with its note is not there or cannot be read", [.Str("path", r.place), .Str("database_file", file)])
+        std.Log.error("A run of a continuous query is not settled, because the SQLite file with its note is not there or cannot be used", [.Str("path", r.place), .Bool("rows_show", r.published), .Str("database_file", file)])
     }
     ""
 }
 
 /// Files under `place` that no run of this server wrote. `names` are those that they get in the database.
-priv struct LeftRun { place: str, run: str, owner: Owner, published: bool, names: Vec<str> }
+struct LeftRun { place: str, run: str, owner: Owner, published: bool, names: Vec<str> }
 
-priv enum Owner { Nobody, Unreadable, Store { id: str, path: str } }
+/// A SQLite file with notes. `is_current`: new runs are noted here. `unlisted` are the databases that cannot be listed, and
+/// `unread` the SQLite files that cannot be used.
+struct NoteFile { path: str, is_current: bool, unlisted: Vec<str>, unread: Vec<str> }
 
-priv fn left_runs() -> Vec<LeftRun> needs { storage.Storage, compaction.OpenJobs, std.Log } fails { storage.Error } {
+/// Whether this file, whose identity is `id`, says if the run counts.
+fn NoteFile.decides(f: NoteFile, r: LeftRun, id: str) -> bool {
+    let .Store { id: theirs, path } = r.owner else { return false }
+    theirs == id && (path == f.path || f.is_current && !f.unread.contains(path))
+}
+
+enum Owner { Nobody, Unreadable, Store { id: str, path: str } }
+
+/// How often a database is listed before its queries are refused until the next start, and the time in between.
+priv const LIST_TRIES: u64 = 5
+priv const LIST_AGAIN: std.time.Duration = std.time.Duration { ns: 200_000_000 }
+
+priv fn left_runs(mut unlisted: Vec<str>) -> Vec<LeftRun> needs { storage.Storage, compaction.OpenJobs, std.Log, std.sys.Clock } fails { storage.Error } {
     let out: Vec<LeftRun> = []
     for database in storage.Storage.list_level(.Hot, "$OUTPUT_ROOT/")?.dirs {
-        match try left_runs_of(database) {
+        let listed = try left_runs_of(database)
+        for _ in 1..LIST_TRIES {
+            if listed is .Ok(_) { break }
+            std.sys.Clock.sleep(LIST_AGAIN)
+            listed = try left_runs_of(database)
+        }
+        match listed {
             .Ok(runs) => {
                 for r in runs { out.push(r.clone()) }
                 // An earlier call may have failed here.
@@ -69,6 +95,7 @@ priv fn left_runs() -> Vec<LeftRun> needs { storage.Storage, compaction.OpenJobs
             }
             // Half a run could show, and nobody knows of which tables.
             .Err(e) => {
+                unlisted.push(database.clone())
                 std.Log.error("Queries of a database are refused, because the output of its continuous queries cannot be listed", [.Str("database", database), .Str("error", e.text)])
                 compaction.OpenJobs.close("continuous queries", "$database/", "the unpublished output of its continuous queries cannot be listed; see the log")
             }
@@ -99,29 +126,32 @@ priv fn owner_of(text: str) -> Owner {
     .Store { id: parts.before.clone(), path: parts.after.clone() }
 }
 
-/// Settles the runs whose note is in this file, and adds them to `settled`.
-priv fn finish_runs_of(left: Vec<LeftRun>, current: bool, mut settled: Vec<str>) needs { sql.Db, RowSink, storage.Storage, compaction.OpenJobs, std.Log } fails { sql.Error } {
+/// Settles the runs that this file decides about, and adds them to `settled`. False when the file cannot be used now.
+priv fn finish_runs_of(left: Vec<LeftRun>, f: NoteFile, mut settled: Vec<str>) -> bool needs { sql.Db, RowSink, storage.Storage, compaction.OpenJobs, std.Log } fails { sql.Error } {
     prepare_outputs()?
     let id = store_id()?
     let noted = sql.query_as<Unpublished>("$LEFT_RUNS ORDER BY rowid", [])?
     // The note of a run may be gone here but not yet on the disk. Without its files, it must not come back.
     if (try RowSink.keep_commits()) is .Err(e) {
         std.Log.error("Output of continuous queries is not published", [.Str("error", sink_text(e))])
-        return
+        return false
     }
+    // This file is a copy of the one that has settled them.
+    let elsewhere = settled.clone()
     for r in left {
-        if !(r.owner is .Store { id: theirs, .. } && theirs == id) || settled.contains(r.run) { continue }
+        if !f.decides(r, id) || settled.contains(r.run) { continue }
         settled.push(r.run.clone())
         if noted.any({ u => u.execution_id == r.run }) { continue }
-        if !r.published && !remove_published(r) { continue }
-        drop_under(r.place)
+        if (if r.published { keep_marker(r.place) } else { remove_published(r) }) { drop_under(r.place) }
     }
     let cancel = server.Cancel.new()
     defer cancel.release()
     for u in noted {
+        if f.unlisted.contains(u.database) { continue }
+        if elsewhere.contains(u.execution_id) { forget_note(u, false)?; continue }
         if !left.any({ r => r.run == u.execution_id }) {
             // Nothing is known about the data of an earlier setting.
-            if current { compute_again(u)? }
+            if f.is_current { forget_note(u, true)? }
             continue
         }
         if !settled.contains(u.execution_id) { settled.push(u.execution_id.clone()) }
@@ -134,6 +164,7 @@ priv fn finish_runs_of(left: Vec<LeftRun>, current: bool, mut settled: Vec<str>)
             }
         }
     }
+    true
 }
 
 /// The part of a run that is in the database although the run does not count: an older SQLite file was put back. The next
@@ -145,17 +176,28 @@ priv fn remove_published(r: LeftRun) -> bool needs { storage.Storage, compaction
             return false
         }
     }
+    // While the owner is there, the next start removes them again. Without it they would show.
+    if !r.names.is_empty() && (try storage.Storage.sync_removed(.Hot, r.names)) is .Err(e) {
+        std.Log.error("The removal of files of a continuous query that does not count is not durable yet", [.Str("path", r.place), .Str("error", e.text)])
+        return false
+    }
     compaction.OpenJobs.removed(r.names)
     true
 }
 
-/// The files of a noted run are gone, as after a restored backup or a deleted database. The next run begins at
-/// its start again, unless there was a later one.
-fn compute_again(u: Unpublished) needs { sql.Db, std.Log } fails { sql.Error } {
+/// [[make_marker_durable]], for a run without a note. When it fails, the run stays as it is, and its rows show.
+priv fn keep_marker(place: str) -> bool needs { storage.Storage, std.Log } {
+    let .Err(e) = try make_marker_durable("$place$PUBLISHED_FILE") else { return true }
+    std.Log.warn("The unpublished output of a continuous query is still there", [.Str("path", place), .Str("error", sink_text(e))])
+    false
+}
+
+/// Removes the note of a run that has nothing staged. `lost`: nor does anything say that its rows were published. A database
+/// that is deleted takes them with it, so that the next run does not begin earlier.
+fn forget_note(u: Unpublished, lost: bool) needs { sql.Db, std.Log } fails { sql.Error } {
     sql.tx_write(|mut t: sql.Tx| -> i64 {
-        t.exec(sql.join_queries([sql.frag("UPDATE continuous_queries SET last_processed_time = "), sql.bind(u.start_time), sql.frag(" WHERE id = "), sql.bind(u.query_id), sql.frag(" AND last_processed_time = "), sql.bind(u.end_time)], ""))?
-        t.exec(sql.join_queries([sql.frag("UPDATE continuous_query_executions SET status = 'failed', records_written = 0, error_message = 'the computed rows were lost before they showed' WHERE execution_id = "), sql.bind(u.execution_id)], ""))?
+        if lost { t.exec(sql.join_queries([sql.frag("UPDATE continuous_query_executions SET status = 'failed', records_written = 0, error_message = 'the computed rows were deleted before they showed' WHERE execution_id = "), sql.bind(u.execution_id)], ""))? }
         t.exec(sql.join_queries([sql.frag("DELETE FROM continuous_query_outputs WHERE execution_id = "), sql.bind(u.execution_id)], ""))?
     })?
-    std.Log.warn("The rows of a continuous query are gone before they showed; its next run computes them again", [.Str("execution_id", u.execution_id), .Str("start_time", u.start_time), .Str("end_time", u.end_time)])
+    if lost { std.Log.warn("The computed rows of a continuous query were deleted before they showed. If the database was not deleted, run the query again for this time", [.Str("execution_id", u.execution_id), .Str("database", u.database), .Str("start_time", u.start_time), .Str("end_time", u.end_time)]) }
 }
