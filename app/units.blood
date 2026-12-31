@@ -13,39 +13,60 @@ pub struct Enabled {
 /// Adds the routes of every unit that is turned on.
 fn unit_routes(mut b: server.Routes, on: Enabled) fails { server.RouteError } {
     if on.auth { auth.routes(mut b)? }
+    ingest.routes(mut b)?
 }
 
 /// Gives the request to the unit that owns the route's range of ids.
-fn unit_handle(mut req: server.Request) -> server.Response needs { auth.Tokens } {
+fn unit_handle(mut req: server.Request) -> server.Response needs { auth.Tokens, ingest.LineProtocol } {
     match req.route_id / 100 {
         2 => auth.handle(mut req)
+        3 => ingest.LineProtocol.handle(mut req)
         _ => server.Response.error(500, "no handler for route ${req.route_id}")
     }
+}
+
+/// Asks `auth` whether a caller may write to a measurement.
+layer ingest.WriteCheck.ByAuth: ingest.WriteCheck needs { auth.Access } {
+    fn may_write(caller: server.Caller, database: str, measurement: str) -> bool { auth.Access.may(caller, "write", database, measurement) }
 }
 
 /// Provides the services of every unit, then opens the port and serves. The first unit that uses
 /// `arc.db` adds `sql.Db` to `needs`; it is open here, and authentication is ready. A unit creates its tables and provides its layers here, around `App`.
 fn with_units(loaded: arc_config.Loaded, signals: std.sys.SignalWatcher, started_ns: u64, on: Enabled)
     needs {
-        server.Gate, auth.Tokens, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
-        std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
+        server.Gate, auth.Tokens, auth.Access, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+        std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.tasks.Tasks,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost }
 {
     let core = loaded.core
-    provide { App(started_ns, on) } {
-        // Two routes that conflict are found before the port opens.
-        let _ = server.collect_routes()?
-        let listener = server.listen(core.host, core.port)?
-        std.Log.info("Arc is ready!", [.Uint("port", listener.port.to_u64()), .Str("protocol", "HTTP"), .Str("version", VERSION)])
-        serve_units(move listener, signals, server_options(core), on)?
+    let (buffer, warnings) = ingest.buffer_options(loaded.settings) catch { e => fail CannotStart { text: "Failed to load config: ${e.message}" } }
+    for w in warnings { std.Log.warn(w.message, [.Str("key", w.key)]) }
+    try {
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: core.storage_path.clone() }]), storage.NameTime.Live, ingest.FlushEvents.Log } {
+            provide { ingest.FlushStore.Hot, ingest.WriteCheck.ByAuth } { provide { ingest.Buffer.Live(buffer) } {
+                provide { ingest.LineProtocol.Live(core.max_payload_size) } { provide { App(started_ns, on) } {
+                    // Two routes that conflict are found before the port opens.
+                    let _ = server.collect_routes()?
+                    let listener = server.listen(core.host, core.port)?
+                    std.Log.info("Arc is ready!", [.Uint("port", listener.port.to_u64()), .Str("protocol", "HTTP"), .Str("version", VERSION)])
+                    serve_units(move listener, signals, server_options(core), on)?
+                } }
+            } }
+        }
+    } catch {
+        storage.Error { text, .. } => fail CannotStart { text: "Cannot open storage.local_path ${core.storage_path}: $text" }
+        _ => ?
     }
 }
 
 /// Runs after the last request has ended and before any background task is cancelled: here a unit
 /// writes what it still holds in memory. The order is the ingest buffer, then the WAL. `budget_ms` is
 /// `server.shutdown_timeout` in milliseconds; use at most half of it, because the requests may have used the other half.
-fn finish_units(_budget_ms: u64) {}
+fn finish_units(budget_ms: u64) needs { ingest.Buffer, std.Log } {
+    if ingest.Buffer.close(std.u64.saturating_mul(budget_ms, 500_000)) { return }
+    std.Log.error("Rows were lost since the start; each failed flush has its own line")
+}
 
 /// Waits until every background task is forked. When the system has no thread for a task, `fork`
 /// runs it here and now, where it would never end: then this gives up, and the start fails.
@@ -65,7 +86,7 @@ fn may_begin(begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>) -> boo
 /// returns, no handler and no background task runs any more.
 fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled)
     needs {
-        server.Handler, server.Gate, auth.Tokens, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+        server.Handler, server.Gate, auth.Tokens, ingest.Buffer, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
         std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
@@ -77,6 +98,7 @@ fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, o
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         // Before `serve`, because a task that is forked while others block may start late.
         if on.auth { tasks.push_linear(fork { if may_begin(begin, refused) { scope { auth.run_background(std.tasks.scope_token()) } } }) }
+        tasks.push_linear(fork { if may_begin(begin, refused) { ingest.run_background() } })
         defer {
             std.tasks.scope_token().cancel()
             Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok<()>(move t) }

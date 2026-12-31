@@ -1,0 +1,182 @@
+/// The line-protocol routes, against a buffer that refuses what its name says.
+namespace ingest
+
+/// Writes to the measurements `closing`, `churn` and `refused` fail; the others are taken.
+priv layer Buffer.Fake: Buffer {
+    fn write(_database: str, measurement: str, move _batch: Batch) fails { WriteError } {
+        match measurement {
+            "closing" => fail .Closing,
+            "churn" => fail .Churn,
+            "refused" => fail .Content { message: "not <this>" },
+            _ => return,
+        }
+    }
+    fn flush_all(_which: FlushScope, _budget_ns: u64) fails { FlushError } { fail FlushError { message: "disk on fire" } }
+    fn close(_budget_ns: u64) -> bool { true }
+    fn stats() -> BufferStats { BufferStats {} }
+    fn worker_count() -> u64 { 0 }
+    fn worker() {}
+}
+
+/// Nobody may write to `secret`.
+priv layer WriteCheck.Secret: WriteCheck {
+    fn may_write(_caller: server.Caller, _database: str, measurement: str) -> bool { measurement != "secret" }
+}
+
+priv layer server.Handler.OnlyWrites: server.Handler needs { LineProtocol } {
+    fn routes(mut b: server.Routes) fails { server.RouteError } { routes(mut b)? }
+    fn handle(mut req: server.Request) -> server.Response { LineProtocol.handle(mut req) }
+    fn handle_inline(mut _req: server.Request) -> server.Response { server.Response.empty(500) }
+}
+
+priv layer Fakes = { std.tasks.PoolTasks, std.Log.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed, server.Gate.Open, Buffer.Fake, WriteCheck.Secret }
+
+@derive(Eq, Show)
+priv struct Mismatch { name: str, got: str }
+
+priv fn ask(method: str, target: str, headers: str, body: [u8]) -> server.Response
+    needs { server.Handler, server.Gate } fails { server.RouteError, std.NotFound } {
+    let routes = server.collect_routes()?
+    let .Some(req) = server.Request.parse("$method $target HTTP/1.1\r\nHost: a\r\n$headers\r\n", "") else { fail std.NotFound {} }
+    req.body.push_bytes(body)
+    let r = server.call(routes, mut req)
+    req.release()
+    r
+}
+
+priv fn expect(name: str, target: str, headers: str, body: str, status: u16, answer: str)
+    needs { server.Handler, server.Gate } fails { Mismatch, server.RouteError, std.NotFound } {
+    let r = ask("POST", target, headers, std.bytes.of_str(body))?
+    let got = "${r.status} ${std.bytes.to_str(r.body.view_of()) ?? "?"}"
+    if got != "$status $answer" { fail Mismatch { name: name.clone(), got } }
+}
+
+// Answers recorded from Go Arc 047188b2.
+test "write answers are Go Arc's" {
+    provide { Fakes } { provide { LineProtocol.Live(1_048_576) } { provide { server.Handler.OnlyWrites } {
+        expect("ok v1", "/write?db=d1", "", "cpu,host=a v=1 1700000000000000000", 204, "")?
+        expect("ok v2", "/api/v2/write?bucket=d1&org=x&precision=s", "", "cpu,host=a v=2 1700000000", 204, "")?
+        expect("ok native", "/api/v1/write/line-protocol", "x-arc-database: d1\r\n", "cpu,host=a v=3 1700000000000000000", 204, "")?
+        expect("native ignores db", "/api/v1/write/line-protocol?db=1bad", "", "cpu v=3 1700000000000000000", 204, "")?
+        expect("header beats query", "/write?db=1bad", "x-arc-database: d1\r\n", "cpu v=3 1700000000000000000", 204, "")?
+        expect("bad db", "/write?db=1bad", "", "cpu v=1", 400, "{\"error\":\"invalid database name: must start with a letter and contain only alphanumeric characters, underscores, or hyphens (max 64 characters)\"}")?
+        expect("empty db param", "/write?db=", "", "cpu v=1", 204, "")?
+        expect("bad precision", "/write?precision=m", "", "cpu v=1", 400, "{\"error\":\"invalid precision \\\"m\\\": must be ns, us, ms, or s\"}")?
+        expect("precision quote", "/write?precision=%22%3C%C3%A9%00", "", "cpu v=1", 400, "{\"error\":\"invalid precision \\\"\\\\\\\"\\u003cé\\\\x00\\\": must be ns, us, ms, or s\"}")?
+        expect("empty precision", "/write?precision=", "", "cpu v=1", 204, "")?
+        expect("empty", "/write", "", "", 400, "{\"error\":\"Empty request body\"}")?
+        expect("no records", "/write", "", "# c\n\nfoo\n", 400, "{\"error\":\"No valid records in request\"}")?
+        expect("bad measurement", "/write", "", "ok v=1\ncpu\\ load v=1", 400, "{\"error\":\"invalid measurement name \\\"cpu load\\\": must start with a letter and contain only alphanumeric characters, underscores, or hyphens\"}")?
+        expect("partial type", "/write?db=d1", "", "p,host=a v=1i 1700000000000000000\np,host=a v=\"x\" 1700000000000000000", 400, "{\"error\":\"partial write: 1 points dropped: 1 in \\\"p\\\" column \\\"v\\\": a value that does not fit its column's type (the column's first value decides it); the other points were written\"}")?
+        expect("partial time only", "/write?db=d1", "", "p time=1 1", 400, "{\"error\":\"partial write: 1 points dropped: 1 in \\\"p\\\": a tag or field named \\\"time\\\" in any letter case (time is the timestamp);\"}")?
+        expect("partial Time", "/write?db=d1", "", "p Time=1 1\np v=2i 1700000000000000000", 400, "{\"error\":\"partial write: 1 points dropped: 1 in \\\"p\\\" column \\\"Time\\\": a tag or field named \\\"time\\\" in any letter case (time is the timestamp); the other points were written\"}")?
+        expect("partial clash", "/write?db=d1", "", "p,a=1 a=1,a_value=2 1\n", 400, "{\"error\":\"partial write: 1 points dropped: 1 in \\\"p\\\" column \\\"a_value\\\": two keys of one point write one column (a field named like a tag is stored as \\\"\\u003cname\\u003e_value\\\");\"}")?
+        expect("partial nul", "/write?db=d1", "", "p a\u{0}b=1 1\n", 400, "{\"error\":\"partial write: 1 points dropped: 1 in \\\"p\\\" column \\\"a\\\\x00b\\\": a tag or field name containing a NUL byte (query results cut a name at it);\"}")?
+        expect("wait bad", "/api/v1/write/line-protocol", "x-arc-wait: foo\r\n", "cpu v=1", 400, "{\"error\":\"invalid x-arc-wait value: the only value is \\\"visible\\\"; nothing was written\"}")?
+        expect("wait off", "/api/v1/write/line-protocol", "x-arc-wait: visible\r\n", "cpu v=1", 403, "{\"error\":\"x-arc-wait is disabled. Set ingest.wait_visible_enabled=true in arc.toml to enable it; nothing was written\"}")?
+        expect("wait v1", "/write", "x-arc-wait: visible\r\n", "cpu v=1", 400, "{\"error\":\"x-arc-wait is supported only on /api/v1/write/msgpack and /api/v1/write/line-protocol; nothing was written\"}")?
+        expect("trailing slash", "/WRITE/?db=d1", "", "cpu,host=a v=1 1700000000000000000", 204, "")?
+    } } }
+}
+
+test "writes the buffer or the permissions refuse" {
+    provide { Fakes } { provide { LineProtocol.Live(1_048_576) } { provide { server.Handler.OnlyWrites } {
+        let closing = "Write rejected (server shutting down): arrow buffer is closing: write refused"
+        expect("closing", "/write", "", "closing v=1 1", 503, "{\"error\":\"$closing\"}")?
+        expect("churn", "/write", "", "churn v=1 1", 503, error_json("Write rejected (schema churn): $CHURN"))?
+        expect("content", "/write", "", "refused v=1 1", 400, "{\"error\":\"not \\u003cthis\\u003e\"}")?
+        expect("content of one", "/write", "", "a v=1 1\nrefused v=1 1\nrefused v=1 2", 400, error_json("partial write: 2 points dropped: 2 in \"refused\": not <this>; the other points were written"))?
+        expect("no permission", "/write?db=d", "", "a v=1 1\nsecret v=1 1\nbad\\ name v=1 1", 403, "{\"error\":\"access denied: no write permission for d.secret\"}")?
+        let r = ask("POST", "/write", "", b"a v=1 1\na v=1 2\nb v=1 1\nb time=1 1\nclosing v=1 1\nz v=1 1")?
+        assert r.status == 500
+        assert (std.bytes.to_str(r.body.view_of()) ?? "") == r#"{"dropped":"partial write: 1 points dropped: 1 in \"b\": a tag or field named \"time\" in any letter case (time is the timestamp);","error":"write stopped part-way at measurement \"closing\": arrow buffer is closing: write refused. 3 rows of a, b were written; the part of the request it stopped at, and every part after it, were not buffered (with the WAL enabled, the part it stopped at may still come back from the WAL at the next start). Resending the whole request writes the written rows again","points_dropped":1,"rows_written":3,"stopped_at_measurement":"closing","written_measurements":["a","b"]}"#
+    } } }
+}
+
+test "flush, health and stats" {
+    provide { Fakes } { provide { LineProtocol.Live(1_048_576) } { provide { server.Handler.OnlyWrites } {
+        expect("flush", "/api/v1/write/line-protocol/flush", "", "", 500, "{\"error\":\"Flush failed: disk on fire\"}")?
+        assert ask("POST", "/write", "", b"a v=1 1\na v=1 2")?.status == 204
+        assert ask("POST", "/write", "", std.compress.gzip.compress(b"a v=1 1"))?.status == 204
+        assert ask("POST", "/write", "", b"\x1f\x8bxxxx")?.status == 400
+        assert ask("POST", "/write?precision=q", "", b"a v=1 1")?.status == 400
+        let h = ask("GET", "/api/v1/write/line-protocol/health", "", b"")?
+        assert h.body.view_of() == b"{\"service\":\"line_protocol_writer\",\"status\":\"healthy\"}"
+        let s = std.bytes.to_str(ask("GET", "/api/v1/write/line-protocol/stats", "", b"")?.body.view_of())?
+        let packed = std.compress.gzip.compress(b"a v=1 1").len()
+        assert s == "{\"stats\":{\"total_bytes\":${21 + packed},\"total_bytes_gzipped\":$packed,\"total_errors\":2,\"total_records\":3,\"total_requests\":4},\"status\":\"success\"}"
+    } } }
+}
+
+test "query values are read as fasthttp reads them" {
+    assert query_value("db=a&db=b", "db") == b"a" && query_value("x=1&%64b=a%2fb+c%2", "db") == b"a/b c%2"
+    assert query_value("db", "db").len() == 0 && query_value("", "db").len() == 0 && query_value("a=%zz%4", "a") == b"%zz%4"
+}
+
+test "every write route asks for a permission" {
+    let b = server.Routes.new()
+    routes(mut b)?
+    assert b.all().len() == 6
+    for r in b.all() {
+        let want: server.Access = if r.method is .Get { .Authenticated } else if r.pattern.ends_with("/flush") { .Admin } else { .WriteAnywhere }
+        assert r.access == want && !r.inline
+    }
+}
+
+priv fn entry(name: str, rows: u64, bad: str) -> Entry {
+    let b = Batch { time: Vec.filled(rows, 1), columns: [] }
+    Entry { measurement: name.clone(), rows, records: 1, content: if bad.is_empty() { .Ok(move b) } else { .Err(std.bytes.of_str(bad)) } }
+}
+
+priv fn late(name: str, points: u64) -> Drop { Drop { measurement: Name { text: name.clone() }, column: [], reason: .Time, points } }
+
+priv fn summary(w: Written) -> str { "${w.status} ${w.rows} ${w.records} ${w.body}" }
+
+// The rules of Go Arc's ArrowBuffer.Write, which MessagePack uses.
+test "a request's batches: order, repeats and refusals" {
+    provide { Fakes } {
+        let time = Reason.Time.text()
+        let tail = "the other points were written"
+        assert summary(write_entries("MessagePack", "d", [entry("b", 2, ""), entry("a", 3, ""), entry("b", 1, "")], [], [])) == "204 6 3 "
+        // Drops of the decoder stay first; the write's own are sorted by measurement, then reason.
+        let mixed = write_entries("MessagePack", "d", [entry("z", 2, "no z"), entry("a", 3, ""), entry("refused", 4, ""), entry("k", 1, "b"), entry("k", 5, "a")], [late("y", 9)], [late("m", 7)])
+        assert summary(mixed) == "400 3 1 ${error_json("partial write: 28 points dropped: 9 in \"y\": $time; 5 in \"k\": a; 1 in \"k\": b; 7 in \"m\": $time; 4 in \"refused\": not <this>; (and 1 more) $tail")}"
+        // Nothing written: the first refusal alone.
+        assert summary(write_entries("MessagePack", "d", [entry("z", 2, "no z"), entry("refused", 3, "")], [late("y", 9)], [])) == "400 0 0 ${error_json("no z")}"
+        // Every row dropped while the entries were built.
+        assert summary(write_entries("MessagePack", "d", [], [], [late("m", 7)])) == "400 0 0 ${error_json("partial write: 7 points dropped: 7 in \"m\": $time; $tail")}"
+        // Stopped: names once and sorted; the drops keep the order they happened in.
+        let part = write_entries("MessagePack", "d", [entry("b", 2, ""), entry("z", 1, "no z"), entry("a", 3, ""), entry("k", 1, "no k"), entry("b", 1, ""), entry("churn", 1, ""), entry("c", 1, "")], [], [])
+        assert part.status == 500 && part.rows == 6 && part.records == 3
+        assert part.body.contains("6 rows of a, b were written") && part.body.contains("\"written_measurements\":[\"a\",\"b\"]")
+        assert part.body.contains("2 points dropped: 1 in \\\"z\\\": no z; 1 in \\\"k\\\": no k;\"")
+        // Stopped before anything was written.
+        let none = write_entries("MessagePack", "d", [entry("z", 1, "no z"), entry("closing", 1, "")], [], [])
+        assert none.status == 503 && none.body.contains("server shutting down")
+    }
+}
+
+/// A store that does not answer: a flush ends when its scope is cancelled.
+priv layer Buffer.Stuck: Buffer needs { std.tasks.Tasks } {
+    fn write(_database: str, _measurement: str, move _batch: Batch) fails { WriteError } {}
+    fn flush_all(_which: FlushScope, _budget_ns: u64) fails { FlushError } {
+        if (try std.tasks.sleep(std.time.Duration { ns: 60_000_000_000 })) is .Err { fail FlushError { message: "flushes are still running" } }
+    }
+    fn close(_budget_ns: u64) -> bool { true }
+    fn stats() -> BufferStats { BufferStats {} }
+    fn worker_count() -> u64 { 0 }
+    fn worker() {}
+}
+
+test "a flush gives up when the server stops, so that the rest can be stored" {
+    let waited = provide { std.tasks.Tasks.Deterministic } { provide { Buffer.Stuck } {
+        let .Some(req) = server.Request.parse("POST /flush HTTP/1.1\r\nHost: a\r\n\r\n", "") else { fail std.NotFound {} }
+        let t0 = std.tasks.fiber_now()
+        req.cancel.cancel(.Stopping)
+        let r = try flush_for(req)
+        req.release()
+        assert r == .Err(FlushError { message: "flushes are still running" })
+        (std.tasks.fiber_now() - t0) / 1_000_000
+    } }
+    assert waited == 50
+}
