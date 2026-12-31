@@ -1,0 +1,128 @@
+/// The lock that keeps everything that rewrites or deletes data files apart.
+namespace compaction
+
+/// How often a waiting task looks again.
+priv const LOOK: std.time.Duration = std.time.Duration { ns: 20_000_000 }
+
+/// Another task has these files, or waits for them and was first.
+@derive(Eq, Show)
+pub struct Busy {
+    /// What that task asked for. It can be more or less than what was asked for here.
+    pub prefix: str,
+}
+
+/// The right to rewrite and delete the files under one prefix. Give it back with
+/// `FileLocks.release`, best with `defer`.
+pub linear struct Hold { priv id: u64 }
+
+/// Compaction, recovery, DELETE and retention take a hold before they list files, and keep it until
+/// the last file is deleted and the manifest is closed. Queries and ingest never take one.
+///
+/// A task that has a hold must not ask for another one, nor wait for a task that does, not even for
+/// other files: with a third task in the queue, each can wait for the other. Take one prefix that
+/// covers everything.
+///
+/// Provide it once for the whole process. Other processes are not kept out.
+pub shareable service FileLocks {
+    /// Holds the files under `prefix`: `db/measurement/`, `db/` or, with "", everything. Two holds
+    /// conflict when one prefix contains the other. Prefixes are compared as text, so pass names
+    /// that `Storage.check_names` accepts: on some disks `DB/` and `db/` are the same files.
+    ///
+    /// Waits up to `limit`, behind everyone who came first and conflicts. With no time left it
+    /// tries once. Cancelling the task's scope ends the wait, except inside a `defer`. A request's
+    /// own cancel flag does not: a handler passes a short limit and looks at the flag afterwards.
+    ///
+    /// The limit is measured with `Clock`, so it never passes on a clock that stands still.
+    fn hold(prefix: str, limit: std.time.Duration) -> Hold fails { Busy, std.tasks.Cancelled };
+    fn release(move hold: Hold);
+}
+
+/// A request, granted or waiting. It is granted once no earlier request conflicts with it. Requests
+/// that come later never change that, so nothing else needs to be stored.
+priv struct Request { id: u64, prefix: str }
+
+priv struct Queue { last: u64, requests: Vec<Request> }
+
+pub layer FileLocks.Live: FileLocks needs { std.sys.Clock, std.tasks.Tasks } {
+    let queue: std.sync.Shared<std.sync.Mutex<Queue>> = std.sync.Shared.new_mutex(Queue { last: 0, requests: [] })
+
+    fn hold(prefix: str, limit: std.time.Duration) -> Hold fails { Busy, std.tasks.Cancelled } {
+        let start = std.sys.Clock.now()
+        let most: u64 = if limit.ns > 0 { limit.ns.to_u64() } else { 0 }
+        // Without the slash `db` would also hold `db2/`.
+        let wanted = if prefix.is_empty() || prefix.ends_with("/") { prefix.clone() } else { "$prefix/" }
+        let id = queue.with_mutex { mut q =>
+            q.last += 1
+            q.requests.push(Request { id: q.last, prefix: wanted.clone() })
+            q.last
+        }
+        loop {
+            let spent = std.sys.Clock.now().saturating_sub(start)
+            let over = spent >= most
+            let blocker = queue.with_mutex { mut q =>
+                let found = q.blocker(id, wanted)
+                if over && found is .Some(_) { q.remove(id) }
+                found
+            }
+            let .Some(other) = blocker else { return Hold { id } }
+            if over { fail Busy { prefix: other } }
+            let left = std.time.Duration { ns: (most - spent).to_i64() }
+            if (try std.tasks.sleep(if left.ns < LOOK.ns { left } else { LOOK })) is .Err(e) {
+                queue.with_mutex { mut q => q.remove(id) }
+                fail e
+            }
+        }
+    }
+
+    fn release(move hold: Hold) {
+        let Hold { id } = move hold
+        queue.with_mutex { mut q => q.remove(id) }
+    }
+}
+
+/// The first request before `id` that conflicts with it.
+priv fn Queue.blocker(q: Queue, id: u64, prefix: str) -> Option<str> {
+    for r in q.requests {
+        if r.id == id { return .None }
+        if r.prefix.starts_with(prefix) || prefix.starts_with(r.prefix) { return .Some(r.prefix.clone()) }
+    }
+    .None
+}
+
+priv fn Queue.remove(mut q: Queue, id: u64) {
+    q.requests.retain { r => r.id != id }
+}
+
+/// False for a damaged manifest that still parses, such as `{}`.
+priv fn Manifest.names_files(m: Manifest) -> bool {
+    if (try storage.validate_key(m.output_path)) is .Err(_) { return false }
+    for f in m.input_files { if (try storage.validate_key(f)) is .Err(_) { return false } }
+    true
+}
+
+/// The files under `prefix` that unfinished jobs name, inputs and outputs, sorted. After a crash they
+/// can hold the same rows twice, so nobody may rewrite or delete one before recovery is done.
+///
+/// Take the hold first: the answer is only good while no job can start. Fails when a manifest of the
+/// database cannot be read, or names no usable files, since its files are then unknown. This ends
+/// when recovery parks the manifest. `files_in_manifests` leaves such manifests out instead.
+pub fn unfinished_files(prefix: str) -> Vec<str> needs { storage.Storage } fails { storage.Error } {
+    let under = if prefix.is_empty() || prefix.ends_with("/") { prefix.clone() } else { "$prefix/" }
+    let out: Vec<str> = []
+    for key in list_manifests()? {
+        let .Some(body) = read_if_there(key)? else { continue }
+        let m = Manifest.decode(body)
+        if m is .None || m is .Some(known) && !known.names_files() {
+            let database = "${database_in_key(key)}/"
+            // "/" is a key of another shape: the manifest can be about any database.
+            if database != "/" && !database.starts_with(under) && !under.starts_with(database) { continue }
+            fail storage.Error { kind: .Other, text: "compaction manifest $key names no usable files" }
+        }
+        let .Some(m) = m else { continue }
+        for f in m.input_files { if f.starts_with(under) { out.push(f.clone()) } }
+        if m.output_path.starts_with(under) { out.push(m.output_path.clone()) }
+    }
+    out.sort()
+    out.dedup()
+    out
+}

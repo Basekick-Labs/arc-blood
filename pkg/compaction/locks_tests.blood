@@ -1,0 +1,163 @@
+namespace compaction
+
+priv const NOW: std.time.Duration = std.time.Duration { ns: 0 }
+/// Longer than a test may run, so that a wait that does not end fails the test.
+priv const LONG: std.time.Duration = std.time.Duration { ns: i64.MAX }
+
+/// Takes a hold, runs `body` and gives it back. Answers "", or why there was no hold: the prefix in
+/// the way or "cancelled".
+fn with_hold(prefix: str, limit: std.time.Duration, body: || -> () from {}) -> str needs { FileLocks } {
+    let h = FileLocks.hold(prefix, limit) catch {
+        Busy { prefix: other } => return other,
+        std.tasks.Cancelled {} => return "cancelled",
+    }
+    defer FileLocks.release(move h)
+    body()
+    ""
+}
+
+/// The prefix in the way of `prefix`, or "" when it is free.
+fn in_the_way(prefix: str) -> str needs { FileLocks } { with_hold(prefix, NOW, || {}) }
+
+/// Returns when `waiting` is in the way of `prefix`.
+fn until_waiting(prefix: str, waiting: str) needs { FileLocks, std.sys.Clock } {
+    while in_the_way(prefix) != waiting { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
+}
+
+test "prefixes that contain each other conflict" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, FileLocks.Live } {
+        let cases: Vec<(str, str, bool)> = [
+            ("db/cpu/", "db/cpu/", true), ("db/cpu/", "db/", true), ("db/", "db/cpu/", true), ("", "db/", true), ("db/", "", true),
+            ("db/cpu/", "db/mem/", false), ("db/", "db2/", false), ("db/cpu/", "db/cpu2/", false), ("db/cpu2/", "db/cpu/", false),
+            // Without the slash it means the same.
+            ("db", "db2/", false), ("db2/", "db", false), ("db", "db/cpu/", true), ("spoke/db/", "spoke/", true),
+        ]
+        for (first, second, conflict) in cases {
+            let h = FileLocks.hold(first, NOW)?
+            let found = in_the_way(second)
+            FileLocks.release(move h)
+            let slash = if first.is_empty() || first.ends_with("/") { first } else { "$first/" }
+            assert found == (if conflict { slash } else { "" })
+            assert in_the_way(second) == ""
+        }
+    }
+}
+
+test "a hold comes back when its owner fails" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, FileLocks.Live } {
+        let done: Option<()> = try fail_with_hold()
+        assert done is .None && in_the_way("db/") == ""
+    }
+}
+
+fn fail_with_hold() needs { FileLocks } fails { Busy, std.tasks.Cancelled, storage.Error } {
+    let h = FileLocks.hold("db/", NOW)?
+    defer FileLocks.release(move h)
+    fail storage.Error { kind: .Other, text: "disk full" }
+}
+
+test "a request that gives up is no longer in the way" {
+    let ended = std.sync.Shared.new_mutex<u64>(0)
+    defer ended.release_mutex()
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, FileLocks.Live } {
+        let h = FileLocks.hold("db/cpu/", NOW)?
+        // Its time runs out.
+        let begin = std.sys.Clock.now()
+        assert with_hold("db/", std.time.Duration { ns: 60_000_000 }, || {}) == "db/cpu/"
+        assert std.sys.Clock.now() - begin >= 60_000_000
+        assert in_the_way("db/mem/") == ""
+        assert with_hold("db/", std.time.Duration { ns: i64.MIN }, || {}) == "db/cpu/"
+        // It is cancelled.
+        scope {
+            let waiter = fork {
+                if with_hold("db/", LONG, || {}) == "cancelled" { ended.with_mutex { mut n => n += 1 } }
+            }
+            until_waiting("db/mem/", "db/")
+            waiter.cancel()
+        }
+        assert ended.with_mutex({ mut n => n }) == 1 && in_the_way("db/mem/") == "" && in_the_way("db/") == "db/cpu/"
+        FileLocks.release(move h)
+        assert in_the_way("db/") == ""
+    }
+}
+
+test "requests are served in the order they came" {
+    let order = std.sync.Shared.new_mutex<Vec<u64>>([])
+    defer order.release_mutex()
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, FileLocks.Live } {
+        let h = FileLocks.hold("db/cpu/", NOW)?
+        scope {
+            let first = fork { take_turn("db/", 1, order) }
+            until_waiting("db/mem/", "db/")
+            // Nobody is in the way of this one.
+            let third = fork { take_turn("db2/", 3, order) }
+            third.join_ok()
+            let second = fork { take_turn("", 2, order) }
+            until_waiting("db3/", "")
+            assert order.with_mutex({ mut o => o.clone() }) == [3]
+            FileLocks.release(move h)
+            first.join_ok()
+            second.join_ok()
+        }
+        assert order.with_mutex({ mut o => o.clone() }) == [3, 1, 2]
+    }
+}
+
+fn take_turn(prefix: str, n: u64, order: std.sync.Shared<std.sync.Mutex<Vec<u64>>>) needs { FileLocks } {
+    let _ = with_hold(prefix, LONG, || order.with_mutex({ mut o => o.push(n) }))
+}
+
+/// How many are inside now, how often there was more than one, and how many came.
+@derive(Copy)
+priv struct Count { inside: u64, overlaps: u64, turns: u64 }
+
+test "conflicting holds never overlap" {
+    let count = std.sync.Shared.new_mutex(Count { inside: 0, overlaps: 0, turns: 0 })
+    defer count.release_mutex()
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, FileLocks.Live } {
+        std.tasks.parallel_for(8) { w =>
+            for i in 0..10 {
+                let prefix = if (w + i) % 3 == 0 { "db/" } else { "db/cpu/" }
+                let _ = with_hold(prefix, LONG, || {
+                    count.with_mutex { mut c =>
+                        c.inside += 1
+                        if c.inside > 1 { c.overlaps += 1 }
+                    }
+                    // Long enough for the others to come in, if they could.
+                    let end = std.sys.Clock.now() + 200_000
+                    while std.sys.Clock.now() < end {}
+                    count.with_mutex { mut c =>
+                        c.inside -= 1
+                        c.turns += 1
+                    }
+                })
+            }
+        }
+    }
+    let c = count.with_mutex { mut c => c }
+    assert c.overlaps == 0 && c.turns == 80
+}
+
+test "the files of unfinished jobs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = std.sys.Fs.resolve(dir.path())?
+        provide { storage.Storage.Local(store_at(root)) } {
+            assert unfinished_files("db/")?.is_empty()
+            write_manifest(manifest_of("db/cpu/out.parquet", 9, ["db/cpu/b.parquet", "db/cpu/a.parquet", "db/cpu/a.parquet"]))?
+            let all: Vec<str> = ["db/cpu/a.parquet", "db/cpu/b.parquet", "db/cpu/out.parquet"]
+            assert unfinished_files("db/cpu/")? == all && unfinished_files("db")? == all && unfinished_files("")? == all
+            assert unfinished_files("db/cp")?.is_empty() && unfinished_files("db2/")?.is_empty()
+            // Whose files a broken manifest names is unknown, except that they are of its database.
+            storage.Storage.write(.Hot, "$MANIFEST_DIR/daily/other/x.json", b"{")?
+            assert (try unfinished_files("other/cpu/")) is .Err(_) && (try unfinished_files("")) is .Err(_)
+            assert unfinished_files("db/cpu/")? == all
+            // It parses, but names nothing.
+            storage.Storage.write(.Hot, "$MANIFEST_DIR/daily/other/x.json", b"{}")?
+            assert (try unfinished_files("other/cpu/")) is .Err(_)
+            storage.Storage.write(.Hot, "$MANIFEST_DIR/x.json", b"{")?
+            assert (try unfinished_files("db/cpu/")) is .Err(_)
+        }
+    }
+}
