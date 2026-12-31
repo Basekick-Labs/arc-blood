@@ -276,7 +276,7 @@ Recovery runs at the start of every cycle, for all tiers, limited to the cycle's
 | Size differs, all inputs present | delete the output, then the manifest |
 | Size differs, an input is missing | **delete nothing**, keep the manifest, log an error; the cycle ends `failed` with `discovery_errors:1`, every cycle, until someone resolves it. Other partitions still compact |
 | Size matches | the port makes the output durable first. Then delete the inputs, then the manifest. A failed delete keeps the manifest |
-| Size matches, `empty` is set (port) | the same, but after the inputs are gone for good the output goes too, and then the manifest |
+| `empty` is set (port), whatever the size | as when the size matches, but after the inputs are gone for good the output goes too, and then the manifest |
 | No output, `empty` is set and no input is there (port) | the last pass came as far as the output: delete the manifest, nothing is reported as missing |
 | The output cannot be made durable (port) | as when the size differs |
 
@@ -352,7 +352,7 @@ Role gate and compactor lease (503 bodies `A/compaction.go:100-116`, plus `role_
 **`OpenJobs`** tells queries which files to leave out while a job is not over. The app provides `OpenJobs.Live` once, also when compaction is off, since an earlier server can have left jobs. `OpenJobs.None` is for tests.
 
 - `view("db/measurement/")` gives an `OpenView`:
-  - `excluded`: storage keys. Once a job's output is in storage, these are its inputs, until `finish`. A file that the job was given but did not merge is not among them. When the output has another size than the manifest records and all inputs are there, it is the output, since recovery would delete it.
+  - `excluded`: storage keys. Once a job's output is in storage, these are its inputs, until `finish`, and the output too when it has no rows (`empty`). A file that the job was given but did not merge is not among them. When the output has another size than the manifest records and all inputs are there, it is the output, since recovery would delete it.
   - `changes`: goes up when files of the measurement have come or gone: a job is over, a hidden file is removed or shown, a table is opened again.
   - `refuse`: set when rows may count twice and nobody can tell which. The query answers 503 with this text. Except for a closed table it ends by itself, and the log has the text once. The reasons: `run_background` has not let queries read yet, a manifest cannot be read (see below), the table is closed, or storage does not answer about a job's files. The first of these is logged by `run_background`, which gives the reason with `not_ready`.
 - A query takes the view, lists the files, and takes the view again. If they differ, it repeats that. See `Readers`.
@@ -368,11 +368,12 @@ Role gate and compactor lease (503 bodies `A/compaction.go:100-116`, plus `role_
 
 Then, and every 5 s, it looks for open jobs that no process runs, those of an earlier server too, and ends each one once the queries that began before the first look are over. It does not wait for them with a hold. A job that cannot be ended is tried again after a minute, and the log has the reason each time it changes. A manifest that is broken is parked the same way. All this also happens when compaction is turned off.
 
-**`replace_file(replacement)`** puts a new file in the place of an old one, for a DELETE. It is a job with one input: manifest, output, and later the removal of the input. So a crash leaves the old file or the new one, never both and never neither. The caller has the hold of the file from before it reads it until `replace_file` returns.
+**`replace_file(replacement)`** puts a new file in the place of an old one, for a DELETE. It is a job with one input: manifest, output, and later the removal of the input. So a crash leaves the old file or the new one, never both and never neither, unless no row stays. The caller has the hold of the file from before it reads it until `replace_file` returns.
 
 - `Merged`: queries read the new file only. The old file and the manifest are still there, and `run_background` removes them once no query reads the old file. When no row stays, the new file has the columns and no rows.
 - `Failed` with `open`: it is not known yet which file will stay. Recovery decides. Without `open`, nothing was changed.
-- When no row stays, `Replacement.empty` says so, and the manifest has `"empty": true`. The new file is published all the same: a job without an output looks like one that never published, and the old file would count again. Queries leave out both files. Once the old one is gone for good, the empty one goes too, with the directories that are empty then. A reader that does not know the field keeps the empty file.
+- When no row stays, `Replacement.empty` says so, and the manifest has `"empty": true`. The new file is published all the same: a job without an output looks like one that never published, and the old file would count again. Queries leave out both files. Once the old one is gone for good, the empty one goes too, with the directories that are empty then. A reader that does not know the field keeps the empty file. The field counts only in a manifest with `replaces` and one input. A damaged file without rows does not bring the old one back.
+  - When this was the last file of a table, the table has no files. A query of it then gives no columns and no rows, as after retention, and not a row with a count of 0.
 - Once queries read the new file, only one thing brings the old one back: the new file is found with another size than the manifest records, so the disk has damaged it. The rows that were to stay matter more. The log then has an error that names the table and says that deleted rows are visible again and the DELETE has to be repeated. That it cannot be synced again is no such reason: its bytes were synced before it got its name. The manifest says so with `"replaces": true`, which Go Arc ignores.
 - `Held`: an unfinished job has the file, or it is not known whether one has: ask `unfinished_files` once, under the hold, before the first file. The output of an open job must not be replaced or compacted: if that job were then undone, the old rows would return.
 - The new file is called `{old}_rewrite_{digits}.parquet`, without an earlier `_rewrite_{digits}` of the old name. Other names are refused, and so is a number that is not higher than that of the old name.
