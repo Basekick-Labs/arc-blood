@@ -34,7 +34,7 @@ Scope is a single node. Cluster and cold-tier behaviour is listed in section 9 a
 | `delete.max_rows_per_delete` | 1000000 | see 4.2 |
 | `delete.time_pruning` | true | read only the partitions the WHERE time range can touch |
 | `retention.enabled`, `continuous_query.enabled` | true | false: routes are not registered at all (404) [run] |
-| `retention.db_path`, `continuous_query.db_path` | `./data/arc.db` | same file as auth by default. The port opens another file for each request, and does not start with `:memory:`, `file:...` or an empty path, or when the file is not a SQLite database. When that file disappears while the server runs, requests answer 500 and no new file is made |
+| `retention.db_path`, `continuous_query.db_path` | `./data/arc.db` | same file as auth by default. The port opens another file for each request, and does not start with `:memory:`, `file:...` or an empty path, when the path cannot be opened, or when the file is not a SQLite database. It finds that out before it creates anything. When that file disappears while the server runs, requests answer 500 and no new file is made |
 | `scheduler.retention_schedule` | `0 3 * * *` | 5-field cron, local time |
 
 Env form is `ARC_` + key upper-cased with `.` as `_` (`ARC_DELETE_ENABLED`). (`internal/config/config.go:3117-3190`)
