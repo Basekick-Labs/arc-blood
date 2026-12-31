@@ -196,6 +196,23 @@ Optional: `error`, `misfiled_inputs`, `manifest_path`. The parent adds `metrics`
 
 Kills are tested on a real child in `pkg/compaction_crash`: at each call that writes, syncs, renames or removes a file; the same for the calls of the server itself, which deletes the inputs; while the server waits for a query; and with a child that hangs in each of them until its server dies or its time is over. Every row is counted afterwards, and also as a query sees it: while the child hangs, and after a kill before recovery. CI runs these. Kills at random moments, which also hit DuckDB's own writes, are run by hand.
 
+### 5.2 Files in an object store
+
+`run_on_copies` instead of `run_in_child`, when the hot store is no local directory. The child sees nothing of the store:
+
+1. The server copies the inputs into `{temp_directory}/{job id}/store/`, under their keys. A size other than in the listing ends the job. A file that is gone is left out.
+2. The child of section 5.1 merges them there, as if that were the storage. So no other process than the server changes the store, and the child gets no credentials.
+3. The server stores the child's manifest and then uploads the output. Both are under the names that the child gave them.
+4. From there it is as on a disk: wait for queries and the log, delete the inputs, delete the manifest.
+
+- **Each step is confirmed before the next.** A manifest whose write got no answer is read back, and without it no upload begins. After an upload that failed or got no answer, `settle` makes sure that it cannot appear any more, and the size of what is there decides. When `settle` or the look fails, the manifest stays, and recovery does the same.
+- **Recovery** calls `settle` before it takes an output for missing and before it deletes one.
+- **No mark in the manifest** of an output that is not to be trusted (section 7): a store that has confirmed a write does not lose it, and an old manifest that arrives late could take the place of the marked one.
+- **Room.** Before each copy the volume of `temp_directory` must have room for the files that are missing and once more for all of them, and keep 1 GiB, or a tenth of the volume if that is less. Otherwise the job fails and changes nothing.
+- A failure of the store or a lack of room is no reason to halve the job, and a settled day is tried again in the next cycle.
+
+Not on an object store: `arc compact` by hand and `replace_file`. Two servers on one bucket and prefix are not supported.
+
 ## 6. The job
 
 Order (`C/job.go:361`): temp dir `{temp}/{jobID}` (0700) → get inputs → validate → DuckDB → write manifest → publish output → delete inputs → delete manifest → remove empty directories up to the measurement → remove temp dir.

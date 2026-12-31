@@ -9,12 +9,13 @@
     python3 pkg/compaction_crash/crash.py target/compaction_crash reads          # what a query sees meanwhile
     python3 pkg/compaction_crash/crash.py target/compaction_crash replace        # a DELETE that replaces a file
     python3 pkg/compaction_crash/crash.py target/compaction_crash engine         # whole cycles over both tiers
+    python3 pkg/compaction_crash/crash.py target/compaction_crash remote 3       # the same on an object store, at every 3rd call
     python3 pkg/compaction_crash/crash.py target/compaction_crash ends           # signals, limits, a dead server
     python3 pkg/compaction_crash/crash.py target/compaction_crash child 100 1    # at random moments, seed 1
     python3 pkg/compaction_crash/crash.py target/compaction_crash server 100 1   # the server, with a new one at once
 
 TEMP_ROOT puts the temporary directory elsewhere, such as on another file system. CI runs the
-first seven.
+first eight.
 A kill does not lose what the system holds in memory: recovery_tests.blood simulates a power loss.
 """
 import collections, fcntl, glob, json, os, random, select, shutil, signal, subprocess, sys, tempfile, time
@@ -246,7 +247,11 @@ def replace(seed_dir, total):
         assert again > 1 and ends['old'] and ends['new after the answer'] and ends['new before the answer'], ends
         print('replaced by %s: every disk call up to %d, then up to %d of the next server: %s' % ('nothing' if empty else '%d rows' % keep, at - 1, again - 1, dict(ends)))
 
-def engine(_seed_dir, _total):
+def remote(seed_dir, total):
+    """Whole cycles on what plays an object store: killed as in `engine`, and with each change in turn that gets no answer."""
+    engine(seed_dir, total, ROUNDS or 1, REMOTE=1)
+
+def engine(_seed_dir, _total, step=1, **env):
     """A whole cycle, two partitions at a time. The server dies at each of its own disk calls, and in other rounds every
     child at each of its. The next cycle leaves one file per day, with every row once. What a query sees is right at any time."""
     seed = tempfile.mkdtemp(prefix='compaction-crash-'); n = 0
@@ -259,24 +264,26 @@ def engine(_seed_dir, _total):
                 n += 50
     def right(out, at):
         r = rows_read(out); assert r and all(x == [str(n)] * 2 + ['sure=true'] for x in r), (at, out)
-    for who in ('SERVER_CRASH_AT', 'CRASH_AT'):
+    for who, more in [('SERVER_CRASH_AT', {}), ('CRASH_AT', {})] + ([('LOSE', dict(BEFORE=0)), ('LOSE', dict(BEFORE=1))] if env else []):
         at = kills = 0
         while True:
-            at += 1
-            c = Case(seed + '/data', n); p = c.start(c.temp(), ENGINE=1, **{who: at}); out, err = p.communicate(timeout=120)
-            if who == 'CRASH_AT':
+            at += step
+            c = Case(seed + '/data', n); p = c.start(c.temp(), ENGINE=1, **{**env, **more, who: at}); out, err = p.communicate(timeout=120)
+            if who != 'SERVER_CRASH_AT':
                 assert p.returncode == 0, (at, p.returncode, out, err)
                 right(out, at)
             elif p.returncode: assert p.returncode == -signal.SIGKILL, (at, p.returncode, out, err)
             c.check_rows()
-            whole = p.returncode == 0 and 'CycleStatus.Completed' in out
-            if not whole: kills += 1; right(c.run(c.temp(), ENGINE=1), at); last = c.run(c.temp(), ENGINE=1); right(last, at); assert 'CycleStatus.Completed' in last, (at, last)
+            # A deletion without an answer does not fail the cycle: its manifest stays, and the next one ends the job.
+            whole = p.returncode == 0 and 'CycleStatus.Completed' in out and not (who == 'LOSE' and c.manifests())
+            if not whole: kills += 1; right(c.run(c.temp(), ENGINE=1, **env), at); last = c.run(c.temp(), ENGINE=1, **env); right(last, at); assert 'CycleStatus.Completed' in last, (at, last)
             c.check_rows(); left = c.parquet()
             assert len(left) == 2 and all('_daily' in f for f in left) and not c.manifests(), (at, left, c.manifests(), out)
             c.drop()
-            if whole: break
-        assert kills > 10, kills
-        print('%s: every disk call up to %d' % (who, at - 1))
+            # A lost answer can leave a whole cycle behind, so there the end is a number that no change has.
+            if whole if who != 'LOSE' else at > 40: break
+        assert kills > (4 if who == 'LOSE' else 10) / step, kills
+        print('%s%s: up to %d, of which %d left something to do' % (who, more or '', at - 1, kills))
     shutil.rmtree(seed)
 
 def random_kills(seed_dir, total):
@@ -388,9 +395,9 @@ def alive(pid):
 
 base = tempfile.mkdtemp(prefix='compaction-seed-')
 try:
-    files, rows = (6, 200) if MODE in ('steps', 'frozen', 'late', 'reads', 'replace', 'engine') else (40, 40000)
+    files, rows = (6, 200) if MODE in ('steps', 'frozen', 'late', 'reads', 'replace', 'engine', 'remote') else (40, 40000)
     make(base + '/data', files, rows)
-    dict(steps=steps, frozen=frozen, late=late, reads=reads, ends=ends, replace=replace, engine=engine).get(MODE, random_kills)(base + '/data', files * rows)
+    dict(steps=steps, frozen=frozen, late=late, reads=reads, ends=ends, replace=replace, engine=engine, remote=remote).get(MODE, random_kills)(base + '/data', files * rows)
     for w, n in sorted(seen.items()): print('%5d  %s' % (n, w))
     print('ok')
 finally:
