@@ -1,0 +1,221 @@
+namespace ingest
+
+const STAMP: arrow.DataType = .Timestamp { unit: .Microsecond, timezone: .None }
+
+priv fn told_native(r: Result<(), NativeError>) -> str { match r { .Ok(_) => "ok", .Err(e) => e.text() } }
+
+/// Declares `name` as DATE for db.cpu.
+priv fn declare_day(name: str) -> str needs { Buffer } {
+    told_native(try Buffer.declare("db", "cpu", [SchemaColumn { name: name.clone(), data_type: .Date32 }], 600_000_000_000))
+}
+
+priv fn write_one(name: str, move values: parquet.Column.Values) -> str needs { Buffer } {
+    match move (try Buffer.write("db", "cpu", Batch { time: [1], columns: [Column { name: name.clone(), values: move values }] })) { .Ok(_) => "taken", .Err(e) => e.text() }
+}
+
+/// The columns of the schema file and of each data file.
+priv fn stored_types() -> str needs { storage.Storage, Spy } {
+    let out: Vec<str> = []
+    let keys = Spy.keys()
+    for k in keys {
+        if k.starts_with("_schema/") { continue }
+        let .Ok(bytes) = try storage.Storage.read(.Hot, k) else { continue }
+        let n = bytes.len()
+        let len: u64 = 0
+        for i: u64 in 0..4 { len = len << 8 | bytes[n - 5 - i].to_u64() }
+        out.push(std.text.join((footer_types(bytes[n - 8 - len..n - 8], true) ?? []).map(|c| "${c.name} ${sql_name(c.data_type)}"), ", "))
+    }
+    // Flushes run side by side.
+    out.sort()
+    if (try read_object("_schema/db/cpu.parquet")) is .Ok(.Some(bytes)) && decode_anchor(bytes) is .Some(a) {
+        out.push("schema ${std.text.join(a.fields.map(|c| "${c.name} ${sql_name(c.data_type)}"), ", ")}")
+    }
+    std.text.join(out, "; ")
+}
+
+test "rows that were taken before a declaration are stored with their own types" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } { provide { Schemas.Live(true) } { provide { Buffer.Live(BufferOptions {}) } { with_workers({ =>
+        let _ = write_one("v", .Double([1.5]))
+        "${declare_day("v")} | ${declare_day("w")} | ${write_one("w", .Int64([DAY_US]))} | ${told(try Buffer.flush_all(.All, 60_000_000_000))} | ${stored_types()}"
+    }) } } }
+    assert r == r#"native column types conflict with the stored types: measurement "cpu" column "v" is stored as DOUBLE; import it without types=native | ok | taken | ok | v DOUBLE; w DATE; schema time TIMESTAMP WITH TIME ZONE, v DOUBLE, w DATE"#
+}
+
+test "a write with a column that is being declared waits, and then gets the new type" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } { provide { Schemas.Live(true) } { provide { Buffer.Live(BufferOptions { log: true }) } { with_workers({ =>
+        let _ = write_one("o", .Int64([1]))
+        Spy.slow(300)
+        let t0 = std.tasks.fiber_now()
+        scope {
+            let first = fork { declare_day("v") }
+            nap(1)
+            let second = declare_day("v")
+            // From a flush that failed during the declaration.
+            let entry = Ledger.append(1) ?? .Content { hash: "" }
+            let other = write_one("o", .Int64([2]))
+            let replayed = Buffer.write_replayed("db", "cpu", Batch { time: [1], columns: [Column { name: "V", values: .Int64([1]) }] }, move entry)
+            let early = std.tasks.fiber_now() - t0 < 200_000_000
+            let wrong = write_one("v", .Double([1.5]))
+            let late = first.join_ok()
+            let good = write_one("v", .Int64([DAY_US]))
+            Spy.slow(0)
+            let _ = try Buffer.flush_all(.All, 60_000_000_000)
+            "$early | $second | $other | ${std.text.show(replayed)} | $wrong | $late | $good | ${stored_types()}"
+        }
+    }) } } }
+    assert r == "true | native column types could not be recorded now; retry: another import declares columns of measurement \"cpu\" | taken | Replayed.Later { why: $UNKNOWN_TYPES } | column type change refused: measurement \"cpu\" column \"v\" is stored as DATE; a float value cannot be written to it (send epoch microseconds as an integer, or no value) | ok | taken | o BIGINT; o BIGINT; v DATE; schema time TIMESTAMP WITH TIME ZONE, o BIGINT, v DATE"
+}
+
+test "a write waits five seconds for a declaration, not longer" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } { provide { Schemas.Live(true) } { provide { Buffer.Live(BufferOptions {}) } { with_workers({ =>
+        let _ = write_one("o", .Int64([1]))
+        Spy.slow(8_000)
+        scope {
+            let first = fork { declare_day("v") }
+            nap(1)
+            let t0 = std.tasks.fiber_now()
+            let r = write_one("v", .Int64([1]))
+            let waited = (std.tasks.fiber_now() - t0) / 100_000_000
+            Spy.slow(0)
+            "$waited $r ${first.join_ok()}"
+        }
+    }) } } }
+    assert r == "50 $UNKNOWN_TYPES ok"
+}
+
+test "a declaration that fails records nothing" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } { provide { Schemas.Live(true) } { provide { Buffer.Live(BufferOptions {}) } { with_workers({ =>
+        let _ = write_one("o", .Int64([1]))
+        Spy.fail_calls(1, 2, 100)
+        let failed = declare_day("v")
+        "$failed | ${write_one("v", .Double([1.5]))} | ${told(try Buffer.flush_all(.All, 60_000_000_000))} | ${stored_types()}"
+    }) } } }
+    assert r == "native column types could not be recorded now; retry: flushing measurement \"cpu\" before declaring its column types: failed to write to storage: disk on fire | taken | ok | v DOUBLE; schema time TIMESTAMP WITH TIME ZONE, o BIGINT, v DOUBLE"
+    let closed = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } { provide { Schemas.Live(true) } { provide { Buffer.Live(BufferOptions {}) } {
+        let _ = with_workers({ => "" })
+        declare_day("v")
+    } } }
+    assert closed == "native column types could not be recorded now; retry: $STOPPING"
+}
+
+test "a declaration waits only for writes that began before it" {
+    let d = Declaring {}
+    let b = Batch { time: [1], columns: [Column { name: "V", values: .Int64([1]) }] }
+    let other = Batch { time: [1], columns: [Column { name: "x", values: .Int64([1]) }] }
+    assert d.begin("db/cpu", b) == .Some(0) && d.begin("db/mem", b) == .Some(0)
+    assert d.reserve("db/cpu", [SchemaColumn { name: "v", data_type: STAMP }]) && !d.reserve("db/cpu", [])
+    assert d.waits("db/cpu", 1) && d.begin("db/cpu", b) is .None && d.begin("db/mem", b) == .Some(1) && d.begin("db/cpu", other) == .Some(1)
+    // The write to another measurement does not count.
+    assert d.end("db/cpu", 0) && !d.waits("db/cpu", 1) && d.waits("db/mem", 1) && d.end("db/mem", 0)
+    // Nobody waits for the newest round.
+    assert !d.end("db/cpu", 1) && !d.end("db/mem", 1) && d.passing.is_empty()
+}
+
+/// Declares `v` after a write of it for which the store calls `from..to` failed, at once and 31 s later.
+priv fn after_failure(from: u64, to: u64) -> str needs { Buffer, Spy, storage.Storage, std.tasks.Tasks } {
+    Spy.fail_calls(from, to, 100)
+    let _ = write_one("v", .Int64([5]))
+    let _ = try Buffer.flush_all(.All, 60_000_000_000)
+    let early = declare_day("v")
+    nap(310)
+    "$early | ${declare_day("v")} | ${stored_types()}"
+}
+
+priv fn write_day() -> str needs { Buffer, Spy, storage.Storage } {
+    let _ = write_one("v", .Int64([DAY_US]))
+    let _ = try Buffer.flush_all(.All, 60_000_000_000)
+    stored_types()
+}
+
+test "a file that was never stored does not decide the type" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        let first = provide { Schemas.Live(true) } { provide { Buffer.Live(BufferOptions { log: false }) } { with_workers({ => after_failure(1, 2) }) } }
+        // The server starts again.
+        let then = provide { Schemas.Live(true) } { provide { Buffer.Live(BufferOptions {}) } { with_workers({ => write_day() }) } }
+        "$first || $then"
+    }
+    assert r == "native column types could not be recorded now; retry: $UNCLEAR | ok | schema time TIMESTAMP WITH TIME ZONE, v DATE || v DATE; schema time TIMESTAMP WITH TIME ZONE, v DATE"
+}
+
+test "a stored file decides the type before the schema file has it" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        let first = provide { Schemas.Live(true) } { provide { Buffer.Live(BufferOptions { log: false }) } { with_workers({ => after_failure(2, 3) }) } }
+        // The server starts again.
+        let then = provide { Schemas.Live(true) } { provide { Buffer.Live(BufferOptions {}) } { with_workers({ => write_day() }) } }
+        "$first || $then"
+    }
+    assert r == "native column types conflict with the stored types: measurement \"cpu\" column \"v\" is stored as BIGINT; import it without types=native | native column types conflict with the stored types: measurement \"cpu\" column \"v\" is stored as BIGINT; import it without types=native | v BIGINT; schema time TIMESTAMP WITH TIME ZONE, v BIGINT || v BIGINT; v BIGINT; schema time TIMESTAMP WITH TIME ZONE, v BIGINT"
+}
+
+test "no type is declared while the log still has rows" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } {
+        let first = provide { Schemas.Live(true) } { provide { Buffer.Live(BufferOptions { log: true }) } { with_workers({ => after_failure(1, 2) }) } }
+        // The server starts again.
+        let then = provide { Schemas.Live(true) } { provide { Buffer.Live(BufferOptions {}) } { with_workers({ => write_day() }) } }
+        "$first || $then"
+    }
+    assert r == "native column types could not be recorded now; retry: the write-ahead log still has rows of the database | native column types could not be recorded now; retry: the write-ahead log still has rows of the database |  || v BIGINT; schema time TIMESTAMP WITH TIME ZONE, v BIGINT"
+}
+
+test "a schema file that is made while a file is written is complete only afterwards" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } { provide { Schemas.Live(true) } {
+        Schemas.storing("db", "cpu", DATA_KEY)
+        let _ = Schemas.declare("db", "cpu", [SchemaColumn { name: "v", data_type: .Date32 }], true)?
+        let before = on_disk()
+        put_file(DATA_KEY)?
+        record("cpu", [column("time", utc_micros()), column("x", .Int64)])
+        "$before, then ${on_disk()}"
+    } }
+    assert r == "time:t v:t, then time:t v:t x:i!"
+}
+
+/// A store whose first answer to a write is lost. The file appears after the next read, or when the write is settled.
+priv layer FlushStore.LateFile(open: std.sync.Shared<std.sync.Mutex<std.BTreeMap<str, Vec<u8>>>>): FlushStore needs { FlushStore } {
+    fn put(key: str, body: [u8]) fails { storage.Error } {
+        open.with_mutex { mut m => m.insert(key.clone(), body.to_vec()) }
+        fail storage.Error { kind: .OutcomeUnknown, text: "no answer" }
+    }
+    fn read(key: str) -> Option<Vec<u8>> fails { storage.Error } {
+        let found = FlushStore.read(key)?
+        let _ = FlushStore.settle(key)?
+        found
+    }
+    fn settle(key: str) -> bool fails { storage.Error } {
+        if open.with_mutex({ mut m => m.remove(key) }) is .Some(b) { FlushStore.put(key, b)? }
+        false
+    }
+    ..
+}
+
+test "a schema file that appears late is found by the next write" {
+    let open: std.sync.Shared<std.sync.Mutex<std.BTreeMap<str, Vec<u8>>>> = std.sync.Shared.new_mutex(std.BTreeMap.new())
+    defer std.sync.Shared.release_mutex(move open)
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]) } { provide { FlushStore.Slow } { provide { FlushStore.LateFile(open) } { provide { Schemas.Live(true) } {
+        let first = match (try Schemas.declare("db", "cpu", [SchemaColumn { name: "v", data_type: .Date32 }], true)) { .Ok(_) => "ok", .Err(e) => e.text() }
+        let b = Batch { time: [1], columns: [Column { name: "v", values: .Int64([5]) }] }
+        let then = match type_fault("db", "cpu", b, false) { .Some(e) => e.text(), .None => "taken" }
+        "$first | $then"
+    } } } }
+    assert r == "native column types could not be recorded now; retry: the field schema could not be written | column type change refused: measurement \"cpu\" column \"v\" is stored as DATE; an integer written to it must be epoch microseconds at midnight UTC"
+}
+
+test "the newest file decides, and every file has to agree that it is a day or a time" {
+    let c = [column("v", STAMP.clone())].to_vec()
+    as_in_files("cpu", mut c, [column("o", .Int64), column("V", .Date32), column("v", STAMP.clone())])?
+    assert c[0].data_type == .Date32
+    let refused = try as_in_files("cpu", mut c, [column("v", .Date32), column("v", .Decimal128 { precision: 9, scale: 2 })])
+    assert refused is .Err(e) && e.text().contains("stored as DECIMAL(9,2)")
+}
+
+test "a declaration waits for a write that asked for the types before it" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.SlowRead } { provide { Schemas.Live(true) } { provide { Buffer.Live(BufferOptions {}) } { with_workers({ =>
+        scope {
+            // A read of the schema file takes a second.
+            let day = fork { declare_day("v") }
+            nap(5)
+            let taken = write_one("v", .Int64([5]))
+            "$taken | ${day.join_ok()}"
+        }
+    }) } } }
+    assert r == r#"taken | native column types conflict with the stored types: measurement "cpu" column "v" is stored as BIGINT; import it without types=native"#
+}

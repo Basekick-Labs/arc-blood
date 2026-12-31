@@ -19,6 +19,11 @@ pub shareable service Schemas {
     /// `None` when that cannot be found out now. Also with `query.stable_schema` off. `insist`: storage is
     /// asked again although it failed a moment ago.
     fn fixed(database: str, measurement: str, b: Batch, insist: bool) -> Option<std.BTreeMap<str, arrow.DataType>>;
+    /// Which of these DATE and TIMESTAMP columns the measurement does not have yet; with `write` they are in the
+    /// anchor afterwards. Call it with `write` when no file can appear that has one of them, see [[Buffer.declare]].
+    fn declare(database: str, measurement: str, columns: [SchemaColumn], write: bool) -> Vec<SchemaColumn> fails { NativeError };
+    /// Whether [[Schemas.declare]] can work: `query.stable_schema` is on.
+    fn declares() -> bool;
     /// `None` when there is no anchor, or it cannot be read now.
     fn anchor(database: str, measurement: str) -> Option<Anchor>;
     /// From now on a question does not write an anchor of the database, in any ASCII spelling. Ask
@@ -45,7 +50,7 @@ const MAX_FILES: u64 = 1000
 /// How long a flush trusts what the process knows, before it reads the file again.
 const TRUST_NS: u64 = 300_000_000_000
 
-priv struct Known {
+struct Known {
     /// The anchor was read or written. `fields` is empty when there is none.
     loaded: bool = false
     fields: Vec<SchemaColumn> = []
@@ -59,6 +64,10 @@ priv struct Known {
     /// in `waiting`, and it writes those too.
     busy: bool = false
     waiting: Vec<SchemaColumn> = []
+    /// Folded names of waiting columns that only files have whose write failed.
+    doubtful: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    /// A write of the anchor ended without success, and may still appear.
+    unsettled: bool = false
     /// Data files that this process writes now.
     writing: Vec<str> = []
     /// Data files that it wrote and whose columns are noted, while that can still show that no
@@ -134,16 +143,7 @@ pub layer Schemas.Live(on: bool): Schemas needs { FlushStore, std.sys.Clock, std
     }
 
     fn save(database: str, measurement: str) {
-        if !on { return }
-        let id = "$database/$measurement"
-        let mine = state.with_mutex { mut r =>
-            let i = r.slot(id)
-            let all = r.known.values_view_mut()
-            let mine = !all[i].busy && all[i].wants_save()
-            if mine { all[i].busy = true }
-            mine
-        }
-        if mine { publish(state, id, database, measurement) }
+        if on { save_waiting(state, "$database/$measurement", database, measurement) }
     }
 
     fn spelling(database: str, measurement: str, folded: str) -> Option<str> {
@@ -168,6 +168,18 @@ pub layer Schemas.Live(on: bool): Schemas needs { FlushStore, std.sys.Clock, std
             if found.is_some() || state.with_mutex({ mut r => r.forgotten }) == before { return found }
         }
         .None
+    }
+
+    fn declares() -> bool { on }
+
+    fn declare(database: str, measurement: str, columns: [SchemaColumn], write: bool) -> Vec<SchemaColumn> fails { NativeError } {
+        if !on { fail .Unavailable }
+        if write { declare_columns(state, "$database/$measurement", database, measurement, columns)? } else {
+            // Columns of files that were stored while the schema file could not be written.
+            save_waiting(state, "$database/$measurement", database, measurement)
+            let .Some(found) = read_anchor(database, measurement) else { fail .Retry { why: UNREADABLE.clone() } }
+            to_declare(database, measurement, columns, found)?
+        }
     }
 
     fn column_type(database: str, measurement: str, name: str) -> Option<arrow.DataType> {
@@ -244,6 +256,7 @@ priv fn Known.set(mut k: Known, move fields: Vec<SchemaColumn>, complete: bool) 
     k.fields = move fields
     k.complete = complete
     k.loaded = true
+    k.unsettled = false
 }
 
 /// Every column is there with its type or a narrower one, so [[merge_fields]] would change nothing.
@@ -269,7 +282,7 @@ priv fn Registry.slot(mut r: Registry, id: str) -> u64 {
 }
 
 /// Takes the columns of a file that was written.
-priv fn Known.note(mut k: Known, key: str, columns: [SchemaColumn], sure: bool, now: u64) {
+fn Known.note(mut k: Known, key: str, columns: [SchemaColumn], sure: bool, now: u64) {
     k.writing.retain { w => w != key }
     if k.fields.is_empty() || k.young {
         if k.recorded.len() < MAX_FILES { k.recorded.push(key.clone()) } else { k.many = true }
@@ -277,6 +290,11 @@ priv fn Known.note(mut k: Known, key: str, columns: [SchemaColumn], sure: bool, 
     if sure { k.create = true }
     let fresh = now - std.num.min(now, k.checked) < TRUST_NS
     if k.loaded && k.waiting.is_empty() && fresh && k.covers(columns) { return }
+    if sure { for c in columns { let _ = k.doubtful.remove(fold_name(c.name)) } } else {
+        let known: std.BTreeMap<str, bool> = std.BTreeMap.new()
+        for c in k.waiting { known.insert(fold_name(c.name), true) }
+        for c in columns { let fold = fold_name(c.name); if !known.contains(fold) { k.doubtful.insert(move fold, true) } }
+    }
     let ignored: Vec<TypeConflict> = []
     let _ = merge_fields(mut k.waiting, columns, mut ignored)
     k.arrivals += 1
@@ -315,7 +333,7 @@ priv fn fixed_types(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, d
         .Known(t) => return .Some(move t),
         .Files => {},
     }
-    let found = try FlushStore.types(database, measurement)
+    let found = try FlushStore.types(database, measurement, false)
     if found is .Err(e) { std.Log.warn("Cannot read the types of stored columns from the data files; writes to the measurement are refused until it works", [.Str("database", database), .Str("measurement", measurement), .Str("error", e.text)]) }
     state.with_mutex { mut r =>
         // The answer may belong to a database that was deleted.
@@ -325,7 +343,7 @@ priv fn fixed_types(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, d
         match move found {
             .Ok(list) => {
                 let types = std.mem.take(mut all[i].fixed)
-                for c in list { let fold = fold_name(c.name); if !types.contains(fold) { types.insert(move fold, c.data_type.clone()) } }
+                for c in list.columns { let fold = fold_name(c.name); if !types.contains(fold) { types.insert(move fold, c.data_type.clone()) } }
                 all[i].fixed = types.clone()
                 all[i].asked = true
                 .Some(move types)
@@ -340,11 +358,13 @@ priv fn load(on: bool, state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str
     needs { FlushStore, std.sys.Clock, std.Log } {
     if (try check_names(database, measurement)) is .Err { return }
     let now = std.sys.Clock.now()
-    let (wanted, forgotten) = state.with_mutex { mut r =>
-        (match r.known.get_view_str(id) { .Some(k) => !k.loaded && !k.busy && (insist || now >= k.retry_at), .None => true }, r.forgotten)
+    let (wanted, unsettled, forgotten) = state.with_mutex { mut r =>
+        let (wanted, unsettled) = match r.known.get_view_str(id) { .Some(k) => (!k.loaded && !k.busy && (insist || now >= k.retry_at), k.unsettled), .None => (true, false) }
+        (wanted, unsettled, r.forgotten)
     }
     if !wanted { return }
-    let found = read_anchor(database, measurement)
+    let clear = !unsettled || (try FlushStore.settle(anchor_key(database, measurement))).is_ok()
+    let found: Option<Found> = if clear { read_anchor(database, measurement) } else { .None }
     let rewrite = on && (match found { .Some(a) => a.unclean, .None => false })
     let mine = state.with_mutex { mut r =>
         let held = r.held.contains(fold_name(database))
@@ -412,6 +432,19 @@ priv fn read_anchor(database: str, measurement: str) -> Option<Found> needs { Fl
     .Some(Found { anchor: move a, unclean: !removed.is_empty() })
 }
 
+/// Writes the anchor if a noted column is missing in it and nobody writes it now.
+priv fn save_waiting(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, database: str, measurement: str)
+    needs { FlushStore, std.sys.Clock, std.Log } {
+    let mine = state.with_mutex { mut r =>
+        let i = r.slot(id)
+        let all = r.known.values_view_mut()
+        let mine = !all[i].busy && all[i].wants_save()
+        if mine { all[i].busy = true }
+        mine
+    }
+    if mine { publish(state, id, database, measurement) }
+}
+
 /// Writes the waiting columns to the anchor until none wait. The stored file is the base, because
 /// another process may have written it: its order and types stay.
 priv fn publish(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, database: str, measurement: str)
@@ -419,7 +452,7 @@ priv fn publish(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, datab
     let open = true
     let putting = false
     // A flush that runs out of time ends here at any store call.
-    defer { if open { leave_anchor(state, id, if putting { .Some(std.sys.Clock.now()) } else { .None }) } }
+    defer { if open { leave_anchor(state, id, if putting { .Some(std.sys.Clock.now()) } else { .None }, false) } }
     while open {
         let seen = state.with_mutex { mut r =>
             let i = r.slot(id)
@@ -479,7 +512,7 @@ priv fn publish(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, datab
                     all[i].many = false
                 }
                 let arrived = all[i].arrivals != seen.arrivals
-                if make && !arrived { all[i].waiting.clear() }
+                if make && !arrived { all[i].waiting.clear(); all[i].doubtful.clear() }
                 arrived || all[i].young && all[i].writing.is_empty()
             }
             if !more { all[i].busy = false }
@@ -488,12 +521,110 @@ priv fn publish(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, datab
     }
 }
 
-priv fn leave_anchor(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, failed_at: Option<u64>) {
+const UNREADABLE: str = "the stored field schema cannot be read"
+
+/// What of `columns` has to go into the anchor that was found.
+priv fn to_declare(database: str, measurement: str, columns: [SchemaColumn], found: Found) -> Vec<SchemaColumn> needs { FlushStore } fails { NativeError } {
+    let todo = lacking(measurement, columns, found.anchor.fields)?
+    if todo.is_empty() { return todo }
+    let there = !found.anchor.fields.is_empty()
+    if found.damaged || there && !found.anchor.complete { fail .Unknown { measurement: measurement.clone() } }
+    let files = match move (try FlushStore.types(database, measurement, true)) { .Ok(f) => move f, .Err(e) => fail .Retry { why: "reading the data files of measurement ${gocompat.quote(std.bytes.of_str(measurement))}: ${e.text}" } }
+    if !there && files.files > 0 { fail .Unknown { measurement: measurement.clone() } }
+    // Nobody adds a column to the anchor while `query.stable_schema` is off.
+    as_in_files(measurement, mut todo, files.columns)?
+    todo
+}
+
+priv fn declare_columns(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, database: str, measurement: str, columns: [SchemaColumn]) -> Vec<SchemaColumn>
+    needs { FlushStore, std.sys.Clock, std.Log } fails { NativeError } {
+    let epoch: u64 = 0
+    let (mine, held) = state.with_mutex { mut r =>
+        let held = r.held.contains(fold_name(database))
+        let i = r.slot(id)
+        let all = r.known.values_view_mut()
+        let mine = !held && !all[i].busy
+        if mine { all[i].busy = true; epoch = all[i].epoch }
+        (mine, held)
+    }
+    if held { fail .Retry { why: "the database is being deleted" } }
+    if !mine { fail .Busy }
+    let putting = false
+    let done = false
+    defer {
+        // What was being written may be there all the same: the next question reads it.
+        if !done { leave_anchor(state, id, if putting { .Some(std.sys.Clock.now()) } else { .None }, true) }
+        // Columns of files that were stored meanwhile.
+        save_waiting(state, id, database, measurement)
+    }
+    if (try FlushStore.settle(anchor_key(database, measurement))) is .Err(e) { fail .Retry { why: e.text.clone() } }
+    let .Some(found) = read_anchor(database, measurement) else { fail .Retry { why: UNREADABLE.clone() } }
+    let todo = to_declare(database, measurement, columns, found)?
+    if todo.is_empty() { return todo }
+    // Columns of files whose schema is not saved yet.
+    let (late, writing): (Vec<SchemaColumn>, bool) = state.with_mutex { mut r =>
+        let i = r.slot(id)
+        let all = r.known.values_view_mut()
+        (all[i].take_late(todo), !all[i].writing.is_empty())
+    }
+    as_in_files(measurement, mut todo, late)?
+    let next = found.anchor.clone()
+    let made = next.fields.is_empty()
+    if made {
+        // While other files are written, it lacks their columns. The last of them settles it, see [[publish]].
+        next.complete = !writing
+        next.fields.push(SchemaColumn { name: "time", data_type: utc_micros() })
+    }
+    for c in todo { next.fields.push(c.clone()) }
+    if state.with_mutex({ mut r => { let i = r.slot(id); r.known.values_view()[i].epoch } }) != epoch { fail .Retry { why: "the database was deleted" } }
+    putting = true
+    if !write_anchor(database, measurement, next) { fail .Retry { why: "the field schema could not be written" } }
+    done = true
+    let now = std.sys.Clock.now()
+    state.with_mutex { mut r =>
+        let i = r.slot(id)
+        let all = r.known.values_view_mut()
+        if all[i].epoch == epoch {
+            all[i].set(std.mem.take(mut next.fields), next.complete)
+            all[i].checked = now
+            if made {
+                all[i].young = writing
+                if !writing { all[i].recorded.clear(); all[i].many = false }
+            }
+        }
+        all[i].busy = false
+    }
+    todo
+}
+
+/// The waiting columns with one of these names. Those that no stored file has are forgotten: call it when no
+/// file with one of the names can appear any more.
+fn Known.take_late(mut k: Known, columns: [SchemaColumn]) -> Vec<SchemaColumn> {
+    let out: Vec<SchemaColumn> = []
+    if k.waiting.is_empty() { return out }
+    let names: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for c in columns { names.insert(fold_name(c.name), true) }
+    let kept: Vec<SchemaColumn> = []
+    for c in move std.mem.take(mut k.waiting) {
+        let fold = fold_name(c.name)
+        if names.contains(fold) {
+            if k.doubtful.remove(fold).is_some() { continue }
+            out.push(c.clone())
+        }
+        kept.push(move c)
+    }
+    k.waiting = move kept
+    out
+}
+
+priv fn leave_anchor(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, failed_at: Option<u64>, forget: bool) {
     state.with_mutex { mut r =>
         let i = r.slot(id)
         let all = r.known.values_view_mut()
         all[i].busy = false
         let .Some(now) = failed_at else { return }
+        all[i].unsettled = true
+        if forget { all[i].loaded = false; all[i].retry_at = 0 }
         let db = fold_name(id[0..id.find("/") ?? id.len()].clone())
         if r.unclear.len() >= MAX_KNOWN { r.unclear.clear(); r.all_unclear = .Some(now) }
         r.unclear.insert(db, now)
