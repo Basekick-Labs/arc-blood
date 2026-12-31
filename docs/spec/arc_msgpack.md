@@ -234,10 +234,10 @@ Decompression, Go-style JSON and text come from `pkg/gocompat`. The wire decoder
 
 ## 10. The port's reader (`pkg/arc_msgpack`)
 
-`read_write(body, now, known, key)` decodes, picks the row reader, and drops items and names; it fails with
-`Malformed` (400) or `TooSparse` (413). The handler then checks the database, `Decoded.measurements` and the
-permissions, and calls `Decoded.parts`, which types the columns. This keeps Go's order of answers: a bad name or
-a missing permission wins over a value that does not fit.
+A write is read in steps, and the handler asks for the memory of each step before it: `decode_body` (values), `Body.read` (items; a bad
+body fails with `BadPayload`, 400), `Payload.check` (drops by name, plain rows as columns; `TooSparse`, 413). The handler then checks the
+database, the name of every one of `Decoded.measurements` and then the permission for each, and calls `Decoded.parts`, which types the
+columns. This keeps Go's order of answers: a bad name or a missing permission wins over a value that does not fit.
 
 - Every payload is decoded once, by one decoder. Go's typed columnar decoder has no answers of its own, so only the choice between its two row readers is ported (`plain.blood`).
 - `Parts.late` are rows lost while rows become columns. Go sorts them together with refused batches, after the drops of `Decoded`.
@@ -249,14 +249,24 @@ types, timestamps over the whole range, damaged bytes). They match, apart from t
 **Memory limit, for now.** A decoded value takes far more memory than its bytes in the body, so a write is refused when decoding it
 would take more than 256 MB (413), or when all writes being decoded would take more than 1 GB together (503 with `Retry-After: 1` and
 `X-Arc-Ingest-Refused: write_bytes_in_flight`). Go has no such limit: its `ingest.max_write_bytes_in_flight` counts body bytes and is off
-by default. The estimate (`memory.blood`) is 2 bytes for each byte of the body, 72 for each value, 48 more for a text, 24 more for a nil
-and 512 for each map or array; for rows also 25 for each cell of the columns they make, 900 for each column and 1024 for each measurement.
-It was compared with the measured peak for 38 shapes of bodies: always above it, up to 2.7 times for ordinary ones.
-It refuses, for example, a columnar body with more than about 2.9 million floats (27 MB), about 100,000 rows with one field in one request, or
-one row with more than about 240,000 fields. Conformance cases stay far below it. A reader that writes columnar bodies straight into typed columns comes
-next; the limit is then raised or removed for them. The body as it was received is not counted, only what it decompresses to.
+by default. The estimate (`memory.blood`):
 
-Open: the admission budget, `known_columns` (with the `_schema/` slice of ingest), stats.
+- for each byte of the body 2, for each value 72, for each map or array 512, for each nil 24 more;
+- for a text 48 and 3 for each of its bytes more, and 12 more for each byte of a text that is not UTF-8, because repair makes it longer;
+- for rows: 400 for each value of `f`, 5 for each byte of the text that a tag value of another type becomes, 200 for each key of the widest row, and
+  for the columns they make 25 for each cell (60 for text), 900 for each column and 1024 for each measurement;
+- a compressed body is decompressed into rooms that grow up to a quarter of the limit, each counted three times. A larger one gets the 413.
+
+It was compared with the peak that the process really reached, less the body as received (which is not counted) and 3 MB for the process, for about 90
+bodies, among them ones built to beat it: it was above that peak for each. The limit refuses, for example, a columnar body with more than about 2.9 million
+floats (27 MB), about 100,000 rows in one request, or one row with more than about 200,000 fields. Conformance cases stay far below it. A reader
+that writes columnar bodies straight into typed columns comes next; the limit is then raised for them.
+
+**Long names.** Answers quote at most the first 1,024 bytes of a measurement name, followed by `...`. Go quotes all of it, so that its answer can be five times the request.
+
+**`x-arc-wait`** is compared with `visible` in ASCII letters only: Go also takes `viſible`, and drops Unicode spaces around it.
+
+Open: the admission budget, `known_columns` (with the `_schema/` slice of ingest).
 
 ## 11. Slices
 

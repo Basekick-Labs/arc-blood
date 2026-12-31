@@ -22,7 +22,8 @@ pub struct Written {
 pub service Writes {
     /// Whether the caller may write this measurement. The route asks for each one in a request.
     fn may_write(caller: server.Caller, database: str, measurement: str) -> bool;
-    /// Writes the parts and answers for them. `drops` are the points that were left out before.
+    /// Writes the parts and answers for them: 204, unless a row was refused or a point dropped.
+    /// `drops` were left out before; one can have 0 points, which do not count.
     fn write(database: str, move parts: Parts, move drops: Vec<ingest.Drop>) -> Written;
     /// Logs drops of a request that has nothing left to write.
     fn log_drops(database: str, drops: [ingest.Drop]);
@@ -30,7 +31,8 @@ pub service Writes {
     fn buffer_stats() -> str;
 }
 
-/// `max_payload` is `server.max_payload_size`: also the most that a compressed body may decode to.
+/// `max_payload` is `server.max_payload_size`: also the most that a compressed body may decompress to, if
+/// there is memory for it.
 pub fn handle(mut req: server.Request, max_payload: u64) -> server.Response
     needs { Decoding, Writes, std.sys.Clock, std.sys.Random, std.Log } {
     match req.route_id {
@@ -66,22 +68,27 @@ priv fn write(mut req: server.Request, id: u64, max_payload: u64) -> server.Resp
         fail refused(500, "Failed to write records: no random numbers from the system")
     } }
     let d = match expand(raw.view_of(), id, max_payload)? {
-        .Some(body) => decode_body(body, id, body.len(), key)?,
-        .None => decode_body(raw.view_of(), id, 0, key)?,
+        .Some(body) => read_body(body, id, body.len(), key)?,
+        .None => read_body(raw.view_of(), id, 0, key)?,
     }
 
     let database = req.header("x-arc-database") ?? ""
     if database.is_empty() { database = "default" }
     if !gocompat.is_database_name(database) { fail refused(400, ingest.BAD_DATABASE) }
-    if d.records == 0 && !d.drops.is_empty() {
+    let dropped: u64 = 0
+    for x in d.drops { dropped += x.points }
+    if d.records == 0 && dropped > 0 {
         Writes.log_drops(database, d.drops)
         fail refused(400, ingest.partial_write(d.drops, false))
     }
-    for m in d.measurements(key) {
+    let measurements = d.measurements(key)
+    for m in measurements {
         if !gocompat.is_measurement_name(m) { fail refused(400, ingest.bad_measurement(ingest.Name.of(m))) }
+    }
+    for m in measurements {
         let name = ingest.sanitize(m)
         if !Writes.may_write(req.caller, database, name) {
-            std.Log.warn("RBAC denied write access", [.Str("database", database), .Str("measurement", name)])
+            std.Log.warn("RBAC denied write access", [.Int("token_id", if req.caller is .Token(identity) { identity.id } else { 0 }), .Str("database", database), .Str("measurement", name)])
             fail refused(403, "access denied: no write permission for $database.$name")
         }
     }
@@ -96,24 +103,29 @@ priv fn too_sparse_answer() -> Refused needs { std.Log } {
     refused(413, ingest.TOO_SPARSE)
 }
 
-/// Decodes and counts. `held` is what the request already holds in memory for its body.
-priv fn decode_body(body: [u8], id: u64, held: u64, key: std.crypto.SipKey) -> Decoded
+/// Decodes and counts. `held` is the size of a decompressed body; the body as received is not counted.
+priv fn read_body(body: [u8], id: u64, held: u64, key: std.crypto.SipKey) -> Decoded
     needs { Decoding, std.sys.Clock, std.Log } fails { Refused } {
     // A body without a cost is one that decoding refuses at once.
     let cost = held.saturating_add(body_cost(body) ?? 0)
     hold(id, cost)?
-    let p = read_body(body, || std.sys.Clock.wall().ns.div_floor(1000), key) catch { e => {
-        Decoding.count(DecoderStats { errors: 1, typed_misses: if body.is_empty() { 0 } else { 1 } })
-        std.Log.error("Failed to decode MessagePack", [.Str("error", ingest.sanitize(e.message))])
-        let message = std.bytes.of_str("Invalid MessagePack payload: ")
-        message.push_bytes(e.message)
-        fail Refused { response: server.Response.json(400, "{\"error\":${gocompat.json_str(message)}}") }
-    } }
+    let b = decode_body(body) catch { e => fail bad_payload(e, body) }
+    cost = cost.saturating_add(b.cost())
+    hold(id, cost)?
+    let p = (move b).read(|| std.sys.Clock.wall().ns.div_floor(1000), key) catch { e => fail bad_payload(e, body) }
     hold(id, cost.saturating_add(p.cost(key)))?
     let (records, typed) = (p.records, p.typed)
     let d = (move p).check({ _, _ => .None }, key) catch { ingest.TooSparse {} => fail too_sparse_answer() }
     Decoding.count(DecoderStats { decoded: records, typed_hits: if typed { 1 } else { 0 }, typed_misses: if typed { 0 } else { 1 } })
     d
+}
+
+priv fn bad_payload(e: BadPayload, body: [u8]) -> Refused needs { Decoding, std.Log } {
+    Decoding.count(DecoderStats { errors: 1, typed_misses: if body.is_empty() { 0 } else { 1 } })
+    std.Log.error("Failed to decode MessagePack", [.Str("error", ingest.sanitize(e.message))])
+    let message = std.bytes.of_str("Invalid MessagePack payload: ")
+    message.push_bytes(e.message)
+    Refused { response: server.Response.json(400, "{\"error\":${gocompat.json_str(message)}}") }
 }
 
 /// Sets what the request holds, or refuses it. This limit is the port's own; Go Arc has none.
@@ -136,22 +148,22 @@ priv fn too_much_memory() -> Refused needs { std.Log } {
     refused(413, "write refused: decoding it would take more memory than this server allows for one write; split the batch and retry")
 }
 
-/// The most that a first attempt decompresses to. Most bodies need no second one.
+/// The room of the first attempt. Most bodies need no second one.
 const FIRST_ROOM: u64 = 65_536
 
 /// The decompressed body, or `.None` when `raw` is not compressed.
 ///
 /// A small body can claim any size. So it is decompressed into a small room first, and again into
-/// a larger one that was asked for, until it fits.
+/// a larger one, until it fits. While it grows, the output takes up to three times its size.
 priv fn expand(raw: [u8], id: u64, max_payload: u64) -> Option<Vec<u8>> needs { Decoding, std.Log } fails { Refused } {
     let gzip = gocompat.is_gzip(raw)
     if !gzip && !gocompat.is_zstd(raw) { return .None }
     let max = if max_payload == 0 { ingest.MAX_BODY } else { max_payload }
-    // More than one request may hold cannot be decoded anyway.
-    let cap = std.num.min(max, MOST_EXPANDED)
+    // Reading a body takes several times its size, so a larger one is refused anyway.
+    let cap = std.num.min(max, Decoding.limits().request / 4)
     let room = std.num.min(cap, std.num.max(FIRST_ROOM, raw.len().saturating_mul(4)))
     loop {
-        hold(id, room)?
+        hold(id, 3 * room)?
         let result = if gzip { try gocompat.gunzip(raw, room) } else { try gocompat.unzstd(raw, room) }
         match move result {
             .Ok(body) => {
@@ -159,13 +171,12 @@ priv fn expand(raw: [u8], id: u64, max_payload: u64) -> Option<Vec<u8>> needs { 
                 return .Some(move body)
             }
             .Err(e) => {
-                // A fault other than size stays one in a larger room. Only a window that zstd asks for is judged by the room.
-                if room < cap && (e.too_large || !gzip && e.message.contains("window")) {
-                    room = std.num.min(cap, room.saturating_mul(8))
+                if room < cap && e.over_cap {
+                    room = std.num.min(cap, room.saturating_mul(4))
                     continue
                 }
+                if cap < max && e.over_cap { fail too_much_memory() }
                 if e.too_large {
-                    if cap < max { fail too_much_memory() }
                     fail refused(413, "Payload too large: ${e.message}. Consider batching into smaller requests.")
                 }
                 let kind = if gzip { "gzip" } else { "zstd" }
@@ -175,9 +186,6 @@ priv fn expand(raw: [u8], id: u64, max_payload: u64) -> Option<Vec<u8>> needs { 
         }
     }
 }
-
-/// The default of `DecodeLimits.request`.
-const MOST_EXPANDED: u64 = 268_435_456
 
 priv fn stats_json(s: DecoderStats) -> str {
     let rate = if s.decoded == 0 { 0.0 } else { s.errors.to_f64() / s.decoded.to_f64() }
