@@ -3,7 +3,7 @@
 Reference: Go Arc at commit 047188b2 (`internal/backup`, `internal/api/backup_routes.go`, `cmd/arc/main.go`).
 **[run]** = observed by calling a build of that commit (local storage, single node). Untagged lines about Go are taken from the source only.
 
-Sections 1 to 3 describe Go's interface and files, which this port keeps so that each server can restore the other's backups. Sections 4 to 7 are the rules of this port. Nothing here is implemented yet.
+Sections 1 to 3 describe Go's interface and files, which this port keeps so that each server can restore the other's backups. Sections 4 to 7 are the rules of this port. Implemented so far, and not part of the server yet: listing, reading and deleting backups, their status, and the write check (slice 2).
 
 ## 1. API
 
@@ -81,7 +81,7 @@ Below `<local_path>/<id>/`, directories 0700 and files 0600 [run]:
 
 **Failure.** The backup fails if any requested part is missing: a file that cannot be read, `arc.db`, or the configuration file when the server was started with one. It then removes its own directory, so nothing is left to list or restore. After a kill there is a directory with `index.json` at `"started"` and no manifest; it appears in `incomplete_runs`, cannot be restored, and can be deleted. Links are removed at the next start.
 
-**Delete** removes `manifest.json` first, so a delete that stops half way leaves no backup that looks complete.
+**Delete** removes `manifest.json` first and makes that durable, so a delete that stops half way leaves no backup that looks complete. It also removes what an unfinished upload left, and the empty directories. It never follows a link.
 
 ## 5. Restoring data
 
