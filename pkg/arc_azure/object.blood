@@ -29,10 +29,11 @@ pub fn way(a: Access) -> store_http.Way {
         .Key { key, .. } => secrets.push(std.enc.base64_str(key, .Standard))
         .Signature { query } => {
             // The errors of the client have the whole address in them.
-            secrets.push(query.clone())
+            let whole = ""
+            std.enc.push_percent_decode_lossy(mut whole, query)
+            secrets.push(whole)
             for part in query.split("&") {
                 if !part.starts_with("sig=") { continue }
-                secrets.push(part[4..].clone())
                 let plain = ""
                 std.enc.push_percent_decode_lossy(mut plain, part[4..])
                 secrets.push(plain)
@@ -60,13 +61,20 @@ priv fn request(a: Access, call: Call, body: [u8], at: std.time.Timestamp) -> Re
     .Ok(r)
 }
 
-/// A request with a small answer. Fails for every status but 2xx.
-fn send(a: Access, call: Call, body: [u8] = [], max: u64 = store_http.MAX_ANSWER, limits: http.ClientTimeout = store_http.SMALL, tries: u64 = store_http.TRIES) -> store_http.Answer
+/// A request with a small answer. Fails for every status but `want`: another good one, or one without the id that Azure
+/// gives to each request, can come from something in between, and then nobody knows what happened.
+fn send(a: Access, want: u16, call: Call, body: [u8] = [], max: u64 = store_http.MAX_ANSWER, limits: http.ClientTimeout = store_http.SMALL, tries: u64 = store_http.TRIES) -> store_http.Answer
     needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
     let whole = call.clone()
     whole.length = body.len()
-    store_http.send(way(a), { at => request(a, whole, body, at) }, max, limits, tries)?
+    let r = store_http.send(way(a), { at => request(a, whole, body, at) }, max, limits, tries)?
+    if r.status != want || !from_azure(r.headers) { fail strange(r.status, call.method == "PUT" || call.method == "DELETE") }
+    r
 }
+
+priv fn from_azure(headers: http.ClientHeaders) -> bool { headers.contains("x-ms-request-id") }
+
+priv fn strange(status: u16, changes: bool) -> store_http.Failure { store_http.Failure { what: .BadAnswer, status, message: "the answer is not one that Azure gives", unsure: changes } }
 
 fn is_void(headers: http.ClientHeaders) -> bool { headers.get("x-ms-meta-$VOID_MARK") is .Some(_) }
 
@@ -80,7 +88,7 @@ pub fn is_missing(f: store_http.Failure) -> bool { f.what == .Refused && f.code 
 priv struct Seen { head: Head, void: bool }
 
 priv fn see(a: Access, key: str) -> Option<Seen> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
-    let r = match move (try send(a, Call { method: "HEAD", path: object_path(a, key)? })) {
+    let r = match move (try send(a, 200, Call { method: "HEAD", path: object_path(a, key)? })) {
         .Ok(r) => r
         .Err(f) => {
             if is_missing(f) { return .None }
@@ -110,7 +118,12 @@ pub struct Whole { pub data: Vec<u8>, pub etag: str }
 
 /// A small object in one answer, or `None` when it is not there.
 pub fn get_whole(a: Access, key: str) -> Option<Whole> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
-    let r = match move (try send(a, Call { method: "GET", path: object_path(a, key)? })) {
+    match see_whole(a, key)? { .Some((w, false)) => .Some(w.clone()), _ => .None }
+}
+
+/// Also a void, and whether it is one.
+priv fn see_whole(a: Access, key: str) -> Option<(Whole, bool)> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
+    let r = match move (try send(a, 200, Call { method: "GET", path: object_path(a, key)? })) {
         .Ok(r) => r
         .Err(f) => {
             if is_missing(f) { return .None }
@@ -118,10 +131,9 @@ pub fn get_whole(a: Access, key: str) -> Option<Whole> needs { http.Client, std.
         }
     }
     if store_http.number(r.headers, "content-length") != .Some(r.body.len()) { fail store_http.Failure { what: .BadAnswer, status: r.status, message: "the store did not say how large the object is, or sent another number of bytes" } }
-    if is_void(r.headers) { return .None }
-    let etag = version_of(r)?
+    let (etag, void) = (version_of(r)?, is_void(r.headers))
     let store_http.Answer { body, .. } = move r
-    .Some(Whole { data: body, etag })
+    .Some((Whole { data: body, etag }, void))
 }
 
 /// Stores a small object in one request, but only while it still has the version `etag`, or with "" while there is none.
@@ -131,21 +143,37 @@ pub fn get_whole(a: Access, key: str) -> Option<Whole> needs { http.Client, std.
 /// with these bytes, it is stored. Something in between can have sent the request twice, and then the refusal is only for
 /// the second. When the look does not settle it, the failure is `unsure`.
 pub fn put_if(a: Access, key: str, etag: str, body: [u8], content_type: str) -> Option<str> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
+    match put_over(a, key, etag, body, content_type)? {
+        .Stored { etag } => .Some(etag)
+        .Other => .None
+        // No object is there, only a void, and that is replaced.
+        .Void { etag: void } => if etag.is_empty() {
+            match put_over(a, key, void, body, content_type)? { .Stored { etag } => .Some(etag), _ => .None }
+        } else {
+            .None
+        }
+    }
+}
+
+/// What is at the key after a write with a condition.
+priv enum Put { Stored { etag: str }, Other, Void { etag: str } }
+
+priv fn put_over(a: Access, key: str, etag: str, body: [u8], content_type: str) -> Put needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
     let when = if etag.is_empty() { ("if-none-match", "*") } else { ("if-match", etag.clone()) }
     let call = Call { method: "PUT", path: object_path(a, key)?, headers: [("content-type", content_type.clone()), ("x-ms-blob-type", "BlockBlob"), when] }
-    let f = match move (try send(a, call, body)) {
+    let f = match move (try send(a, 201, call, body)) {
         .Ok(r) => {
-            if r.headers.get("etag") is .Some(new) && !new.is_empty() { return .Some(new) }
+            if r.headers.get("etag") is .Some(new) && !new.is_empty() { return .Stored { etag: new } }
             store_http.Failure { what: .BadAnswer, status: r.status, message: "the store did not say which version of the object this is", unsure: true }
         }
         .Err(f) => f
     }
     let late = !f.unsure && f.what == .Refused && (f.code == "BlobAlreadyExists" || f.code == "ConditionNotMet" || !etag.is_empty() && f.code == MISSING)
     if !f.unsure && !late { fail f }
-    match move (try get_whole(a, key)) {
+    match move (try see_whole(a, key)) {
         .Ok(now) => {
-            if now is .Some(w) && w.data.view_of() == body { return .Some(w.etag.clone()) }
-            if late { return .None }
+            if now is .Some((w, false)) && w.data.view_of() == body { return .Stored { etag: w.etag.clone() } }
+            if late { return if now is .Some((w, true)) { .Void { etag: w.etag.clone() } } else { .Other } }
         }
         .Err(_) => f.unsure = true
     }
@@ -156,12 +184,19 @@ pub fn put_if(a: Access, key: str, etag: str, body: [u8], content_type: str) -> 
 /// the store refuses with 412 when the object is another one by now.
 pub fn get(a: Access, key: str, offset: u64, etag: str) -> store_http.Body needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
     let call = Call { method: "GET", path: object_path(a, key)?, headers: conditions(if offset > 0 { "bytes=$offset-" } else { "" }, etag) }
-    let (body, headers) = store_http.open(way(a), { at => request(a, call, [], at) }, offset)?
-    if is_void(headers) {
+    let (body, headers) = store_http.open(way(a), { at => request(a, call, [], at) }, offset) catch { f => fail or_missing(a, key, f) }
+    // Without a version, nobody could read on after a break.
+    let wrong: Option<store_http.Failure> = if is_void(headers) { .Some(missing()) } else if !from_azure(headers) || body.etag().is_empty() { .Some(strange(200, false)) } else { .None }
+    if wrong is .Some(f) {
         body.close()
-        fail missing()
+        fail f.clone()
     }
     body
+}
+
+/// A refusal of the range or the version can be about a void, and then there is no object.
+priv fn or_missing(a: Access, key: str, f: store_http.Failure) -> store_http.Failure needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    if f.what == .Refused && (f.status == 416 || f.status == 412) && (try see(a, key)) is .Ok(.Some(s)) && s.void { missing() } else { f.clone() }
 }
 
 priv fn conditions(range: str, etag: str) -> Vec<(str, str)> {
@@ -183,11 +218,11 @@ priv const PIECE: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, 
 pub fn get_piece(a: Access, key: str, offset: u64, len: u64, etag: str) -> Piece needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
     if len == 0 { fail store_http.Failure { what: .BadAnswer, message: "a range of 0 bytes" } }
     let last = offset.checked_add(len) catch { _ => fail store_http.Failure { what: .BadAnswer, message: "the range is too large" } }
-    let r = send(a, Call { method: "GET", path: object_path(a, key)?, headers: conditions("bytes=$offset-${last - 1}", etag) }, [], len.saturating_add(65_536), PIECE)?
+    let r = send(a, 206, Call { method: "GET", path: object_path(a, key)?, headers: conditions("bytes=$offset-${last - 1}", etag) }, [], len.saturating_add(65_536), PIECE) catch { f => fail or_missing(a, key, f) }
     if is_void(r.headers) { fail missing() }
     let total = store_http.whole_of(r.headers.get("content-range") ?? "", offset)
     let wrong = store_http.Failure { what: .BadAnswer, status: r.status, message: "the store did not send the part of the object that was asked for, or not its size" }
-    if total is .Some(n) && r.status == 206 && n > offset && r.body.len() == std.num.min(len, n - offset) {
+    if total is .Some(n) && n > offset && r.body.len() == std.num.min(len, n - offset) {
         let etag = version_of(r)?
         let store_http.Answer { body, .. } = move r
         return Piece { data: body, total: n, etag }
@@ -198,10 +233,10 @@ pub fn get_piece(a: Access, key: str, offset: u64, len: u64, etag: str) -> Piece
 /// An object that does not exist is as good as deleted. With an `etag` that is not "", only that version is deleted.
 /// Blocks of an upload that is still open can appear later all the same: that is for `settle`.
 pub fn delete(a: Access, key: str, etag: str = "") needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
-    match move (try send(a, Call { method: "DELETE", path: object_path(a, key)?, headers: conditions("", etag) })) {
-        .Ok(_) => {}
-        .Err(f) => if !is_missing(f) { fail f }
-    }
+    let _ = send(a, 202, Call { method: "DELETE", path: object_path(a, key)?, headers: conditions("", etag) }) catch { f => {
+        if is_missing(f) || is_missing(or_missing(a, key, f)) { return }
+        fail f
+    } }
 }
 
 /// A listing on its way.
@@ -228,7 +263,7 @@ pub fn Listing.next(mut l: Listing, a: Access) -> Option<Page> needs { http.Clie
     if l.level { query.push(("delimiter", "/")) }
     if !l.after.is_empty() { query.push(("marker", l.after.clone())) }
     let w = way(a)
-    let r = send(a, Call { method: "GET", path: a.address.path_of(""), query }, [], MAX_LISTING)?
+    let r = send(a, 200, Call { method: "GET", path: a.address.path_of(""), query }, [], MAX_LISTING)?
     let page = read_page(r.body) catch { e => fail store_http.Failure { what: .BadAnswer, status: r.status, message: store_http.hide(e.why, w.secrets) } }
     if !page.objects.all({ o => o.key.starts_with(l.prefix) }) || !page.voids.all({ k => k.starts_with(l.prefix) }) || !page.prefixes.all({ p => p.starts_with(l.prefix) }) {
         fail store_http.Failure { what: .BadAnswer, status: r.status, message: "the listing has names that were not asked for" }
@@ -248,5 +283,5 @@ pub fn Listing.next(mut l: Listing, a: Access) -> Option<Page> needs { http.Clie
     .Some(page)
 }
 
-/// 5,000 names of 1,024 characters, each encoded, with their properties and metadata.
+/// 5,000 names of 1,024 characters, with their properties and metadata.
 priv const MAX_LISTING: u64 = 67_108_864

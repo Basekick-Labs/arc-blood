@@ -159,24 +159,31 @@ def account():
     say("kind", f"{code(r)} {r[1].get('x-ms-sku-name')} {r[1].get('x-ms-account-kind')}, hierarchical namespace {r[1].get('x-ms-is-hns-enabled')}")
 
 
-def main():
+def own_container(work):
+    """Runs `work` with a container that is made for it and deleted afterwards. True when something was wrong."""
     for s in (signal.SIGTERM, signal.SIGHUP): signal.signal(s, lambda *_: sys.exit("stopped"))
     print(f"container {BOX}", flush=True)
-    made, gone = "not asked", ""
+    made, gone, wrong = "not asked", "", True
     try:
         # Without an answer it can be there all the same, so it is deleted then too.
         made = code(call("PUT", "", {"restype": "container"}))
-        if made == "201":
-            account()
-            probe()
+        if made == "201": wrong = work()
     finally:
         # A refusal means that nothing was made, or that the name is taken: by somebody, or by a request that was repeated.
         refused = made.startswith("4")
         gone = "not asked" if refused else code(call("DELETE", "", {"restype": "container"}))
         print(f"container made: {made}, deleted: {gone}")
         if gone != "202" and (not refused or made[:3] in ("408", "409")): print(f"look for {BOX} in the account and delete it by hand if it is there")
-    print(f"{unexpected} answers differ from what the port expects")
-    sys.exit(unexpected > 0 or made != "201" or gone != "202")
+    return wrong or made != "201" or gone != "202"
+
+
+def main():
+    def ask():
+        account()
+        probe()
+        print(f"{unexpected} answers differ from what the port expects")
+        return unexpected > 0
+    sys.exit(own_container(ask))
 
 
 if __name__ == "__main__":
