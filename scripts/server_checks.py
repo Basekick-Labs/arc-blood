@@ -387,6 +387,12 @@ def streams():
     ok("each flush arrives at once", len(parts) >= 4 and parts[0][1] < 0.3 and parts[-1][1] > 0.5, parts)
     status, headers, _ = c.ask("/stream/2", method="HEAD", head_only=True)
     ok("HEAD of a stream has no body", status == 200 and c.ask("/health")[0] == 200)
+    c.request("/large/2")
+    _, parts, _ = chunks(c)
+    ok("a large write arrives in order and in pieces", b"".join(p for p, _ in parts) == b"".join(b"%07x\n" % i for i in range(1 << 18)) and max(len(p) for p, _ in parts) <= 65536)
+    c.request("/burst/2000")
+    _, parts, _ = chunks(c)
+    ok("many small pieces do not wait for the end", b"".join(p for p, _ in parts).count(b"\n") == 2000 and parts[-1][1] < 1.4, parts[-1][1])
     c.close()
     c = Client(s.port)
     c.request("/stream/2", version="1.0")
@@ -401,11 +407,18 @@ def streams():
     c.close()
     ok("a lost client ends the handler", s.saw("drip lost its client"))
 
+    for _ in range(8):
+        c = Client(s.port)
+        c.ask("/stream/1000000", method="HEAD", head_only=True)
+        c.close()
+    c = Client(s.port, seconds=3)
+    ok("HEAD of a long stream does not keep its worker", c.ask("/none")[0] == 204)
+
     stalled = []
     for _ in range(8):
         c = Client(s.port)
         c.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
-        c.request("/stream/200")
+        c.request("/stream/200" if len(stalled) < 7 else "/large/32")
         stalled.append(c)
     time.sleep(0.5)
     slowest, memory = s.latency(20)[1], s.memory_mb()
