@@ -211,6 +211,7 @@ A file too wide for the shared memory limit goes to a private one-thread DuckDB 
 - A running count ends at once when the client leaves, but at a stop of the server only when the time for running requests is over.
 - Letters outside of ASCII next to a keyword: Go refuses `xſet = 1`, because its patterns read `ſ` as `s`, and the port refuses `set` followed by the Kelvin sign. DuckDB reads each as one ordinary name.
 - Replaced files are left out of the count, but not removed at the start.
+- The count leaves out the files that a query leaves out: those of a compaction that is not over, and those about to be removed. When a query of the measurement would be refused because nobody can tell which files count, a dry run is a 503 with the same reason.
 - A clause with a NUL byte is refused: DuckDB would read only the part before it. A clause with `?` or `$1` is a 500 with another text than Go's.
 
 ## 5. Retention (`internal/api/retention.go`)
