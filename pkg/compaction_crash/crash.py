@@ -267,7 +267,8 @@ def engine(_seed_dir, _total, step=1, **env):
     for who, more in [('SERVER_CRASH_AT', {}), ('CRASH_AT', {})] + ([('LOSE', dict(HOW=0)), ('LOSE', dict(HOW=1)), ('LOSE', dict(HOW=2)), ('DOWN', {})] if env else []):
         at = kills = 0
         while True:
-            at += step
+            # A late answer does harm only at a few of the calls, so none is left out.
+            at += 1 if more.get('HOW') == 2 else step
             c = Case(seed + '/data', n); p = c.start(c.temp(), ENGINE=1, **{**env, **more, who: at}); out, err = p.communicate(timeout=120)
             if who != 'SERVER_CRASH_AT':
                 assert p.returncode == 0, (at, p.returncode, out, err)
