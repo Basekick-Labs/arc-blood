@@ -4,7 +4,7 @@
 Needs no server and no DuckDB: it damages the recorded answers and checks that
 each damage is reported. Run: python3 test_conform.py
 """
-import copy, datetime, email.utils, gzip, json, re, socket, struct, threading, time, unittest
+import copy, datetime, email.utils, gzip, json, re, socket, struct, tempfile, threading, time, unittest
 from pathlib import Path
 
 import conform as c
@@ -275,6 +275,51 @@ class Msgpack(unittest.TestCase):
         wide = decode(now() + "Z", one=b"\xcc\x01")     # the same number in more bytes
         self.assertEqual(wide["msgpack"], want["msgpack"])
         self.assertNotEqual(wide["wire"], want["wire"])
+
+
+class Swap(unittest.TestCase):
+    CASE = {"id": "x", "name": "swap/x", "step": [], "cross": [], "back": [], "live": "todo"}
+
+    def test_halves(self):
+        got = lambda **k: [(h["name"], h["half"], h["status"]) for h in c.halves([{**self.CASE, **k}])]
+        self.assertEqual(got(status="pass"), [("swap/x", "recorded", "pass"), ("swap/x+live", "live", "todo")])
+        self.assertEqual(got(), [("swap/x+live", "live", "todo")])
+
+    def test_age_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = time.time()
+            name = lambda t, rest: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("a_%Y%m%d_%H%M%S_") + rest
+            for d in ("db/m", "_schema/db"):
+                (Path(tmp) / d).mkdir(parents=True)
+                for t, rest in ((now, "123456789.parquet"), (now, "1234567890123456789_b1_daily.parquet"), (now - 5 * 86400, "1.parquet"), (now - 5 * 86400, "123456789.parquet")):
+                    (Path(tmp) / d / name(t, rest)).touch()
+            schema = sorted(p.name for p in (Path(tmp) / "_schema").rglob("*.parquet"))
+            c.age_files(tmp)
+            self.assertEqual({p.name for p in (Path(tmp) / "db").rglob("*.parquet")}, {
+                name(now - c.AGED, "123456789.parquet"), name(now - c.AGED, "1234567890123456789_b1_daily.parquet"),
+                name(now - 5 * 86400, "1.parquet"), name(now - 5 * 86400, "123456789.parquet")})
+            self.assertEqual(sorted(p.name for p in (Path(tmp) / "_schema").rglob("*.parquet")), schema)
+            clock = c.Clock([now])
+            self.assertEqual(c.mask_stamp(name(now - c.AGED, "1234567890123456789_b1_daily.parquet"), clock), "a_<compacted>_b1_daily.parquet")
+            self.assertEqual(c.mask_stamp(name(now, "123456789.parquet"), clock), "a_<flush>.parquet")
+            self.assertNotIn("<", c.mask_stamp(name(now - 5 * 86400, "123456789.parquet"), clock))
+
+    def test_days_ago_in_an_old_recording(self):
+        now, day = time.time(), 86400
+        at = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        recorded = now - 60.4 * day
+        self.assertTrue(c.KINDS["days_ago"](at(recorded - 30 * day), "", 0, c.Clock([now, recorded])))
+        self.assertFalse(c.KINDS["days_ago"](at(recorded - 30 * day), "", 0, c.Clock([now])))
+
+    def test_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "arc.db"
+            f.write_bytes(b"nothing here")
+            c.private(tmp, "/some/rig", None)
+            for word in ("/some/rig", str(Path.home()), c.ADMIN):
+                f.write_bytes(b"x" + word.encode())
+                with self.assertRaises(c.Mismatch):
+                    c.private(tmp, "/some/rig", None)
 
 
 class Metrics(unittest.TestCase):

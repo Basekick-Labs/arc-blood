@@ -21,7 +21,7 @@ A unit's behaviour counts as ported when its cases are marked `pass` and `confor
 | `data/wal`, with `ARC_WAL_ENABLED` | names, modes and the size of the reserve file, after the last stop; whether a log has entries | the bytes of a log. That Go Arc can read the engine's log is checked only with `--go`, so not in CI |
 | `arc.db` | mode 0600; for tables a case names in `db`: columns, indexes, AUTOINCREMENT and rows | tables no case names |
 | The rest of the working directory | no file that Go Arc does not leave, no file with the admin token in it (the log included), no process left behind | contents, such as `.tmp/` |
-| Reading each other's data | the engine under test on Go's directory, and that directory afterwards; Go on the engine's directory when `--go` is given | |
+| Reading each other's data | the engine under test on Go's directory, and that directory afterwards; Go on the engine's directory when `--go` is given. The `swap` cases do this there and back in one directory | what a token made by Go Arc is worth to the engine, and everything the engine wrote and Go must read, are checked only with `--go`, so not in CI |
 
 A mask applies only to a value of the right form and range. Clocks must be within 15 minutes of now, plus a declared offset for expiry. In `arc.db` a retention cutoff may be any whole number of days ago; the API answer checks which. Servers run in the zone `Asia/Kolkata`, so a local clock shows. A time that was already stored in Go's directory is compared exactly. A file size must be that of one measurement's own Parquet files together.
 
@@ -71,11 +71,13 @@ Things an implementer would probably get wrong:
 17. `POST /api/v1/databases` leaves `<name>/.arc-database`, containing `{"created_at":"..."}`.
 18. A token's `last_used_at` is in the server's local zone with nanosecond digits (`…+05:30`), in answers and in `arc.db`; `created_at` is UTC in whole seconds.
 19. A create refused because the token name exists uses up an id: after ids 1 to 3 and one refusal, the next token is 5.
+20. Compaction judges a file's age by the time in its name. The hourly tier leaves an hour alone while a file is younger than one hour, whatever `hourly_min_age_hours` says. A day older than a week that already has a daily file gets a second one, once its newest file is older than `daily_min_age_hours`; the first is not rewritten.
 
 ## Coverage
 
 | File | Cases | Covers |
 |---|---:|---|
+| `swap.toml` | 7 | changing the binary on the same data, there and back: rows, a kill, tokens, compacted days, late rows after compaction, retention, a continuous query |
 | `milestone-1.toml` | 4 | the first shared target: bootstrap token, write, flush, query, JSON answer |
 | `health.toml` | 4 | health, readiness, routing, auth off |
 | `auth.toml` | 8 | credentials, verify, token routes, expiry, permissions, SQLite file shared by both engines |
@@ -92,14 +94,14 @@ Things an implementer would probably get wrong:
 
 The history of a failed continuous query holds DuckDB's own message, and is compared exactly: both engines use DuckDB 1.5.6. Changing that version means recording again.
 
-Not covered yet: that a change moves `updated_at`, a continuous query on the Iceberg database, Prometheus remote write, the entries of `/api/v1/logs`, points of the metrics time series, a damaged or full WAL, compaction, scheduled runs of retention and continuous queries, deletes by row, S3 and Azure, clusters, TLS, load and concurrency.
+Not covered yet: swapping with an Arc older than the reference, that a change moves `updated_at`, a continuous query on the Iceberg database, Prometheus remote write, the entries of `/api/v1/logs`, points of the metrics time series, a damaged or full WAL, compaction, scheduled runs of retention and continuous queries, deletes by row, S3 and Azure, clusters, TLS, load and concurrency.
 
 ## Slices
 
 1. Harness, tests of the harness, the first cases and their recordings. **Done.**
 2. CI: `test_conform.py` and `check --strict --bin target/arc` with the pinned DuckDB CLI. **Done.**
 3. Decode MessagePack query answers; compare Arrow IPC answers by schema and rows. **Done**, except values in zstd answers.
-4. WAL recovery cases. **Done.** Retention cases. **Done.** Compaction cases with their unit.
+4. WAL recovery cases. **Done.** Retention cases. **Done.** Compaction cases with their unit; the `swap` cases already run hourly, repeated and daily compactions.
 5. S3 against a local SeaweedFS.
 6. Imports and metrics. **Done.** Prometheus remote write.
 7. Generated line protocol and SQL, compared with `--live`.
