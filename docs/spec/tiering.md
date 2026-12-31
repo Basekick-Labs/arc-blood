@@ -4,7 +4,7 @@
 
 **The rule:** at every moment, also after a crash or a power cut, each stored row counts exactly once. When the server cannot tell, the query answers 503. It never leaves rows out silently.
 
-Scope: one node, a local hot store, S3 as the cold one. When the hot store is an object store too, tiering stops the start: a `write` there can take effect after a later one, and the lists of section 1 do not allow that. Clusters come later. Azure and GCS need nothing here once `storage.Storage` has them.
+Scope: one node, a local hot store, S3 as the cold one. When the hot store is an object store too, tiering stops the start with an error that names `tiered_storage.enabled` and `storage.backend`: a `write` there can take effect after a later one, and the lists of section 1 do not allow that. Clusters come later. Azure and GCS need nothing here once `storage.Storage` has them.
 
 ## 1. Who decides where a file is
 
@@ -31,7 +31,7 @@ With each entry: size, number of rows, time of the newest row, and since when.
 - **Before a hot file with a `copying` entry is removed**, by compaction, DELETE or retention, the entry becomes `removing`. So `copying` without a hot file never happens by itself. If it is found, the object may be the only copy: the table answers 503 until the operator decides.
 - **A refusal is stored** in the entry with its reason, so that a restart does not forget it.
 - **A list that cannot be read:** queries of this table answer 503, and nobody changes its files.
-- `tier_files` in `arc.db`, with Go Arc's columns, is a copy for the routes and for Go Arc. It is written after the list, and nothing here decides by it.
+- `tier_files` in `arc.db`, with Go Arc's columns, is a copy for the routes and for Go Arc. Nothing here decides by it. It may lag, but never names a file as cold that is not: a file that becomes cold is written to the list first and then to the copy, and one that leaves cold is taken out of the copy first. At the start it is made anew from the lists, after the comparison in section 5.
 
 **Queries do not read the lists.** `tiering.Cold` holds them in memory, as a map by table. It is filled before queries may read. `view("db/measurement/")` gives the files, a number that goes up with each change, and a reason to refuse. A query fixes its files as today, in a loop until nothing changed: both views, the hot list, both views again. It adds the cold files before it decides that a table is empty.
 So one change of `Cold` is the switch, in one step. `OpenJobs.hidden(prefix)` names the keys that never count, and the undecided ones; compaction, retention, DELETE and backup ask it already, the deletion of a database has to.
@@ -67,11 +67,13 @@ Used by DELETE, retention and the deletion of a database. It works for each `col
 1. Under the hold: `cold` to `removing` in the list. Then change `Cold`. Now it is done, and success may be reported.
 2. In the background: wait for the queries, delete the object and the hot copy, then the entry.
 
+For the units this is one call, `remove_cold(files)`, with the answers done, unclear and failed. After a kill at any point it can be repeated: a file that is `removing` or gone counts as done.
+
 | Who | Cold files |
 |---|---|
 | Query | reads them; a missing object is an error, never skipped |
-| `SHOW DATABASES`, `SHOW TABLES`, database routes | names, numbers and sizes from both, each file once |
-| DELETE | fixes its files as a query does. A file whose rows all match is removed. One with some matching rows stays: 207 with `cold_files` and `cold_rows_not_deleted`. Cold store unreachable: 207 with `cold_not_examined` |
+| `SHOW DATABASES`, `SHOW TABLES`, database routes | names, numbers and sizes from both, each file once. The names are known also when a list cannot be read, from the name of its file |
+| DELETE | fixes its files as a query does. A file whose rows all match is removed. One with some matching rows stays: 207 with `cold_files` and `cold_rows_not_deleted`, and the text says that a retry does not help. Cold store unreachable: the hot rows are deleted, and 207 with `cold_not_examined`. Unclear: 207, repeat the DELETE. `max_rows_per_delete` counts cold rows too, so everything is counted before the first change. A dry run gives the same three results |
 | Retention | also tables that are only in cold; removes a file whose newest row, as recorded at the move, is older than the cutoff. Where it is not recorded, it reads the file's footer first |
 | Deleting a database | exists also when it is only in cold. All its entries become `removing` first, table by table, also when the cold store cannot be reached; the objects go later. If an entry cannot be changed, the answer says so and the database stays. `cold_files_deleted` counts them. The lists stay until the objects are gone, and a new database of the same name goes on with them |
 | Compaction, also by hand | hot files that count. Late rows of a moved day become a new hot file |
@@ -136,7 +138,7 @@ An older or lost **`arc.db`** changes nothing about the files. Policies and `tie
 
 A newer `arc.db` beside an older data directory can ask for a decision that is not needed.
 
-**Changing to Go Arc:** move everything back first. Otherwise wait until `status` shows no open moves and no leftovers.
+**Changing to Go Arc:** best move everything back first. Otherwise Go Arc can take over the directory after a clean stop, when `status` showed no open moves, no leftovers and no table that waits for a decision; the copy in `arc.db` is then up to date. The stop writes to the log whether that is so. After a kill, start this server once more and stop it cleanly. To be tested with Go Arc once files are moved.
 
 **Backup and restore.** No round and no removal runs meanwhile. A backup copies the lists of a database under the same hold as its files, and names the number of cold files, which it does not contain. A restore with `replace` puts the backup's lists in place with its files; objects that are in no list any more get a `removing` entry. `merge` treats `cold` files as files of their day in its check for double rows. `merge` and `append` skip a file whose key is `cold`, refuse one whose key is `removing` or undecided, and name the `cold` files of the backup whose object is missing. Until the backup unit does this, it refuses both while there are lists with `cold` entries.
 
@@ -144,7 +146,7 @@ A newer `arc.db` beside an older data directory can ask for a decision that is n
 
 ## 6. Settings and routes
 
-All keys of `tiered_storage.*` with Go Arc's defaults: a move at 02:00 UTC every day, files older than 30 days, 4 at once, 100 in a batch, `scan_timeout` and `migration_timeout` 2 h, history for 90 days. `azure` and `gcs` as backend stop the start until they are ported.
+All keys of `tiered_storage.*` with Go Arc's defaults: a move at 02:00 UTC every day, files older than 30 days, 4 at once, 100 in a batch, `scan_timeout` and `migration_timeout` 2 h, history for 90 days. `azure` and `gcs` as `tiered_storage.cold.backend` stop the start until they are ported.
 
 All routes need admin and the license, except for moving back and `status`, which work without one. Route ids 1100-1199.
 
