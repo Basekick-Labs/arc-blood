@@ -1,10 +1,10 @@
 # Cold storage tiering
 
-**State: plan. Nothing of this is built.** A licensed feature (`tiered_storage`): finished daily files move from the hot store (`storage.*`) to a cold object store, and queries read both.
+**State: plan. Only the policies are built (section 6); the other routes answer 404, and no files are moved.** A licensed feature (`tiered_storage`): finished daily files move from the hot store (`storage.*`) to a cold object store, and queries read both.
 
 **The rule:** at every moment, also after a crash or a power cut, each stored row counts exactly once. When the server cannot tell, the query answers 503. It never leaves rows out silently.
 
-Scope: one node, a local hot store, S3 as the cold one. When the hot store is an object store too, tiering stops the start with an error that names `tiered_storage.enabled` and `storage.backend`: a `write` there can take effect after a later one, and the lists of section 1 do not allow that. Clusters come later. Azure and GCS need nothing here once `storage.Storage` has them.
+Scope: one server, a local hot store, S3 as the cold one. When the hot store is an object store too, tiering stops the start with an error that names `tiered_storage.enabled` and `storage.backend`: a `write` there can take effect after a later one, and the lists of section 1 do not allow that. Azure and GCS need nothing here once `storage.Storage` has them.
 
 ## 1. Who decides where a file is
 
@@ -180,6 +180,18 @@ All routes need admin and the license, except for moving back and `status`, whic
 | `GET /api/v1/tiering/policies`, `GET`, `PUT`, `DELETE .../{database}`, `GET .../{database}/effective` | age or `hot_only` for one database |
 
 `migrate` answers `kept_hot_copies` as Go Arc does. Here they are still read once.
+
+### Policies (built)
+
+Table `tiering_policies` in `arc.db`, with Go Arc's columns. The routes answer as Go Arc's do: status codes, texts, the body as JSON or as a form.
+
+- `PUT` replaces the whole policy: without `hot_only` it is false, without `hot_max_age_days` the default of the settings holds. The database must exist. Any whole number of days is stored, also a negative one, as in Go Arc.
+- The routes exist only when `tiered_storage.enabled` is on and the license covers tiering at the start. When the license ends later, they answer 403.
+- A stored policy that cannot be read is an error 500 for that database, and for the list. Only its dates do not matter: a damaged one is shown as `0001-01-01T00:00:00Z`. The other databases are not affected.
+- **Difference:** the list is in the order of the databases; Go Arc's has no fixed order.
+- **In the log:** a change of a policy is one line; Go Arc writes two. A failed check of the database is logged as `Failed to check database`, and there are no lines about the tables.
+- `cold_files.recorded_before_update` is 0 until files can move.
+- A policy stays when its database is deleted.
 
 ## 7. What others have to add
 

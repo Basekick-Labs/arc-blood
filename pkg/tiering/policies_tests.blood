@@ -1,0 +1,128 @@
+namespace tiering
+
+/// Has the license for tiering while `on` is 1.
+priv layer Licensing(on: std.sync.Shared<std.sync.Atomic<i64>>): license.Gate {
+    fn allows(feature: license.Feature) -> bool { feature == .TieredStorage && on.with({ a => a.load(.SeqCst) }) == 1 }
+    fn writes_stopped() -> bool { false }
+    fn phase() -> Option<license.Phase> { .None }
+}
+
+priv layer Databases.Some: Databases {
+    fn known(name: str) -> Known {
+        match name { "d1" | "d2" | "d<3" => .Yes, ".." => .Invalid, "D1" => .Misspelled("say d1"), "broken" => .Failed, _ => .No }
+    }
+}
+
+/// The answer to a request, with the times of the policy as `T`.
+priv fn ask(method: http.Method, path: str, body: str) -> (u16, str) needs { Requests, server.Gate } fails { server.RouteError, std.NotFound } {
+    let head = "${http.method_name(method)} /api/v1/tiering/policies$path HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n"
+    let .Some(req) = server.Request.parse(head, body) else { fail std.NotFound {} }
+    defer req.release()
+    let r = provide { Unit } { server.call(server.collect_routes()?, mut req) }
+    (r.status, std.text.from_utf8_lossy(r.body.view_of()).replace("1970-01-01T00:00:00Z", "T"))
+}
+
+priv layer Unit: server.Handler needs { Requests } {
+    fn routes(mut b: server.Routes) fails { server.RouteError } { routes(mut b)? }
+    fn handle_inline(mut _req: server.Request) -> server.Response { server.Response.empty(599) }
+    fn handle(mut req: server.Request) -> server.Response { Requests.handle(mut req) }
+}
+
+// Recorded from Go Arc 047188b2.
+test "policies are set, shown and deleted as in Go Arc" {
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    defer on.release_atomic()
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, std.Log.Null, server.Gate.Open, Licensing(on), Databases.Some, sql.sqlite.Open("/arc.db", readers: 4, busy_ms: 5000) } { provide { Requests.Live(Settings {}) } {
+        migrate()?
+        assert ask(.Get, "", "")? == (200u16, r#"{"count":0,"policies":[]}"#)
+        assert ask(.Get, "/d1", "")? == (404u16, r#"{"error":"No custom policy for this database","message":"Using global defaults"}"#)
+        assert ask(.Get, "/d1/effective", "")? == (200u16, r#"{"database":"d1","hot_only":false,"hot_max_age_days":30,"source":"global"}"#)
+        assert ask(.Put, "/d1", r#"{"hot_max_age_days":7}"#)? == (200u16, r#"{"database":"d1","message":"Policy updated successfully","policy":{"id":1,"database":"d1","hot_only":false,"hot_max_age_days":7,"created_at":"T","updated_at":"T"}}"#)
+        assert ask(.Get, "/d1", "")? == (200u16, r#"{"id":1,"database":"d1","hot_only":false,"hot_max_age_days":7,"created_at":"T","updated_at":"T"}"#)
+        assert ask(.Get, "/d1/effective", "")? == (200u16, r#"{"database":"d1","hot_only":false,"hot_max_age_days":7,"source":"custom"}"#)
+        // A field that is left out goes back to its default.
+        assert ask(.Put, "/d1", r#"{"hot_only":true}"#)? == (200u16, r#"{"cold_files":{"note":"hot_only affects future tiering only; it does not restore existing cold files.","recorded_before_update":0,"scope":"node_local_metadata"},"database":"d1","message":"Policy updated successfully","policy":{"id":1,"database":"d1","hot_only":true,"hot_max_age_days":null,"created_at":"T","updated_at":"T"}}"#)
+        assert ask(.Get, "/d1/effective", "")? == (200u16, r#"{"database":"d1","hot_only":true,"hot_max_age_days":30,"source":"custom"}"#)
+        for days in ["-5", "0", "9223372036854775807"] {
+            assert ask(.Put, "/d1", "{\"hot_max_age_days\":$days}")?.0 == 200
+            assert ask(.Get, "/d1/effective", "")?.1 == "{\"database\":\"d1\",\"hot_only\":false,\"hot_max_age_days\":$days,\"source\":\"custom\"}"
+        }
+        assert ask(.Put, "/d1", r#"{"hot_max_age_days":null,"hot_only":null}"#)?.0 == 200
+        let _ = sql.exec("UPDATE tiering_policies SET created_at = NULL", [])?
+        assert ask(.Put, "/d1", "{}")? == (200u16, r#"{"database":"d1","message":"Policy updated successfully","policy":{"id":1,"database":"d1","hot_only":false,"hot_max_age_days":null,"created_at":"0001-01-01T00:00:00Z","updated_at":"T"}}"#)
+        let _ = sql.exec("UPDATE tiering_policies SET created_at = 1764558000", [])?
+        assert ask(.Get, "/d1", "")?.1.contains(r#""created_at":"2025-12-01T03:00:00Z""#)
+        assert ask(.Put, "/d%3C3", "{}")?.0 == 404
+        assert ask(.Get, "", "")?.1.starts_with(r#"{"count":1,"policies":[{"id":1,"database":"d1","hot_only":false,"hot_max_age_days":null,"#)
+        assert ask(.Delete, "/d1", "")? == (200u16, r#"{"database":"d1","message":"Policy deleted, database now uses global defaults"}"#)
+        assert ask(.Delete, "/d1", "")? == (404u16, r#"{"error":"policy not found for database: d1: policy not found"}"#)
+        let _ = sql.exec("INSERT INTO tiering_policies (database) VALUES ('d2'), ('d1')", [])?
+        let list = ask(.Get, "", "")?.1
+        assert list.starts_with(r#"{"count":2,"#) && list.find("\"d1\"")? < list.find("\"d2\"")?
+        assert ask(.Get, "/%20x/effective", "")? == (200u16, r#"{"database":"%20x","hot_only":false,"hot_max_age_days":30,"source":"global"}"#)
+    } }
+}
+
+test "what a policy cannot be set with" {
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    defer on.release_atomic()
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, std.Log.Null, server.Gate.Open, Licensing(on), Databases.Some, sql.sqlite.Open("/arc.db", readers: 4, busy_ms: 5000) } { provide { Requests.Live(Settings {}) } {
+        migrate()?
+        // The body comes first, as in Go Arc.
+        for (name, body, status, error) in [
+            ("nope", r#"{"hot_only":true}"#, 404u16, "Database 'nope' not found"),
+            ("..", "{}", 400, r#"invalid database name \"..\""#),
+            ("D1", "{}", 400, "say d1"),
+            ("broken", "{}", 500, "Failed to check database"),
+            ("nope", "{bad", 400, "Invalid request body"),
+            ("d1", "", 400, "Invalid request body"),
+            ("d1", r#"{"hot_max_age_days":1.5}"#, 400, "Invalid request body"),
+        ] {
+            assert ask(.Put, "/$name", body)? == (status, "{\"error\":\"$error\"}")
+        }
+        assert ask(.Get, "", "")?.1 == r#"{"count":0,"policies":[]}"#
+    } }
+}
+
+test "without the license nothing is answered, also when it ends later" {
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    defer on.release_atomic()
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, std.Log.Null, server.Gate.Open, Licensing(on), Databases.Some, sql.sqlite.Open("/arc.db", readers: 4, busy_ms: 5000) } { provide { Requests.Live(Settings {}) } {
+        migrate()?
+        assert ask(.Put, "/d1", "{}")?.0 == 200
+        on.with({ a => a.store(0, .SeqCst) })
+        for (method, path) in [(http.Method.Get, ""), (.Get, "/d1"), (.Put, "/d1"), (.Delete, "/d1"), (.Get, "/d1/effective")] {
+            assert ask(method, path, "{}")? == (403u16, r#"{"error":"Tiered storage requires an enterprise license with the 'tiering' feature enabled","success":false}"#)
+        }
+        on.with({ a => a.store(1, .SeqCst) })
+        assert ask(.Get, "/d1", "")?.0 == 200
+    } }
+}
+
+/// The effective policy of a row that something else wrote.
+priv fn stored(columns: str, values: str) -> Effective needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM tiering_policies", [])?
+    let _ = sql.exec("INSERT INTO tiering_policies (database, $columns) VALUES ('d1', $values)", [])?
+    effective("d1", 30)?
+}
+
+// What a policy says must be known, so the second group is an error. A damaged date is none.
+test "rows that something else wrote" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        for (columns, values, hot_only, days) in [
+            ("hot_only", "5", true, 30i64),
+            ("hot_only", "'true'", true, 30),
+            ("hot_only", "'f'", false, 30),
+            ("hot_only, hot_max_age_days", "0, 2.0", false, 2),
+            ("hot_only, hot_max_age_days", "0, '12'", false, 12),
+            ("created_at", "'zzz'", false, 30),
+            ("created_at", "NULL", false, 30),
+        ] {
+            assert stored(columns, values)? == Effective { database: "d1", hot_only, hot_max_age_days: days, source: "custom" }
+        }
+        for (columns, values) in [("hot_only", "NULL"), ("hot_only", "'yes'"), ("hot_max_age_days", "2.5"), ("hot_max_age_days", "'abc'")] {
+            assert (try stored(columns, values)).is_err()
+        }
+    }
+}
