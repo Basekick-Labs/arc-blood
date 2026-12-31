@@ -20,14 +20,18 @@ NEW, WHOLE = {"if-none-match": "*"}, {"x-ms-blob-type": "BlockBlob"}
 unexpected = 0
 
 
-def call(method, key="", query={}, body=b"", headers={}):
+def connect(): return (http.client.HTTPSConnection if AT.scheme == "https" else http.client.HTTPConnection)(AT.netloc, timeout=30)
+
+
+def call(method, key="", query={}, body=b"", headers={}, kept=None):
+    """Over a connection of its own, or over `kept`, which stays open."""
     path = AT.path.rstrip("/") + "/" + BOX + ("/" + urllib.parse.quote(key) if key else "")
     h = {**headers, "x-ms-date": email.utils.formatdate(usegmt=True), "x-ms-version": "2023-11-03"}
     places = ["", "", str(len(body)) if body else "", "", h.get("content-type", ""), "", "", h.get("if-match", ""), h.get("if-none-match", ""), "", ""]
     own = "".join(f"{k}:{h[k]}\n" for k in sorted((k for k in h if k.startswith("x-ms-")), key=lambda k: (k.replace("-", "").replace("_", "!"), k)))
     text = "\n".join([method, *places]) + "\n" + own + f"/{ACCOUNT}{path}" + "".join(f"\n{k}:{query[k]}" for k in sorted(query))
     h["authorization"] = f"SharedKey {ACCOUNT}:" + base64.b64encode(hmac.new(base64.b64decode(KEY), text.encode(), hashlib.sha256).digest()).decode()
-    c = (http.client.HTTPSConnection if AT.scheme == "https" else http.client.HTTPConnection)(AT.netloc, timeout=30)
+    c = kept or connect()
     try:
         c.request(method, path + ("?" + urllib.parse.urlencode(query) if query else ""), body, {**h, "content-length": str(len(body))})
         r = c.getresponse()
@@ -36,7 +40,7 @@ def call(method, key="", query={}, body=b"", headers={}):
         # As an answer, so that the other questions are still asked.
         return f"no answer ({type(e).__name__})", {}, b""
     finally:
-        c.close()
+        if not kept: c.close()
 
 
 def code(r): return f"{r[0]} {r[1].get('x-ms-error-code', '')}".strip()
@@ -159,20 +163,33 @@ def account():
     say("kind", f"{code(r)} {r[1].get('x-ms-sku-name')} {r[1].get('x-ms-account-kind')}, hierarchical namespace {r[1].get('x-ms-is-hns-enabled')}")
 
 
-for s in (signal.SIGTERM, signal.SIGHUP): signal.signal(s, lambda *_: sys.exit("stopped"))
-print(f"container {BOX}", flush=True)
-made, gone = "not asked", ""
-try:
-    # Without an answer it can be there all the same, so it is deleted then too.
-    made = code(call("PUT", "", {"restype": "container"}))
-    if made == "201":
+def own_container(work):
+    """Runs `work` with a container that is made for it and deleted afterwards. True when something was wrong."""
+    for s in (signal.SIGTERM, signal.SIGHUP): signal.signal(s, lambda *_: sys.exit("stopped"))
+    print(f"container {BOX}", flush=True)
+    made, gone, wrong = "not asked", "", True
+    try:
+        # Without an answer it can be there all the same, so it is deleted then too.
+        made = code(call("PUT", "", {"restype": "container"}))
+        if made == "201": wrong = work()
+    finally:
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP): signal.signal(s, signal.SIG_IGN)
+        # A refusal means that nothing was made, or that the name is taken: by somebody, or by a request that was repeated.
+        refused = made.startswith("4")
+        gone = "not asked" if refused else code(call("DELETE", "", {"restype": "container"}))
+        print(f"container made: {made}, deleted: {gone}")
+        if gone != "202" and (not refused or made[:3] in ("408", "409")): print(f"look for {BOX} in the account and delete it by hand if it is there")
+    return wrong or made != "201" or gone != "202"
+
+
+def main():
+    def ask():
         account()
         probe()
-finally:
-    # A refusal means that nothing was made, or that the name is taken: by somebody, or by a request that was repeated.
-    refused = made.startswith("4")
-    gone = "not asked" if refused else code(call("DELETE", "", {"restype": "container"}))
-    print(f"container made: {made}, deleted: {gone}")
-    if gone != "202" and (not refused or made[:3] in ("408", "409")): print(f"look for {BOX} in the account and delete it by hand if it is there")
-print(f"{unexpected} answers differ from what the port expects")
-sys.exit(unexpected > 0 or made != "201" or gone != "202")
+        print(f"{unexpected} answers differ from what the port expects")
+        return unexpected > 0
+    sys.exit(own_container(ask))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Runs the server with local data and files of the same tables in a cold store on S3.
+
+    python3 scripts/cold_store.py target/arc
+
+SeaweedFS (scripts/fetch-seaweedfs.sh) is the store, behind a proxy that can refuse, or accept and stay silent. No files
+are moved by the server yet, so this script moves them as docs/spec/tiering.md says. Every row has to be there once, also
+without a license and with tiering off. Without the store local data stays available, and a table with cold files is
+refused and never answered in part. No key, bucket or address may show up in an answer, and no key in the log.
+"""
+import atexit, http.client, http.server, json, os, signal, socket, subprocess, sys, tempfile, threading, time
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'conformance'))
+import s3
+
+BIN = os.path.abspath(sys.argv[1])
+BUCKET, PREFIX = 'coldcanary', 'arc/x'
+KEY, SECRET = 'KEYCANARY', 'SECRETCANARY'
+
+def free_port():
+    with socket.socket() as x: x.bind(('127.0.0.1', 0)); return x.getsockname()[1]
+
+class Proxy:
+    """mode: pass, refuse (closes at once) or silent (takes the request and says nothing)."""
+    def __init__(self, to):
+        self.to, self.mode, self.held, self.paths = to, 'pass', [], []
+        self.socket = socket.create_server(('127.0.0.1', 0), backlog=100); self.port = self.socket.getsockname()[1]
+        threading.Thread(target=self.run, daemon=True).start()
+    def run(self):
+        while True: threading.Thread(target=self.serve, args=(self.socket.accept()[0],), daemon=True).start()
+    def serve(self, client):
+        try:
+            if self.mode == 'silent': self.held.append(client); return
+            with client:
+                if self.mode == 'refuse': return
+                data = b''
+                while b'\r\n\r\n' not in data:
+                    more = client.recv(65536)
+                    if not more: return
+                    data += more
+                head = data.split(b'\r\n\r\n', 1)[0]; self.paths.append(head.split(b'\r\n')[0].decode())
+                lines = [x for x in head.split(b'\r\n') if not x.lower().startswith(b'connection:')]
+                with socket.create_connection(('127.0.0.1', self.to), timeout=60) as store:
+                    store.sendall(b'\r\n'.join(lines + [b'Connection: close', b'', b'']))
+                    client.sendall(b''.join(iter(lambda: store.recv(1 << 20), b'')))
+        except OSError: pass
+
+class Service(http.server.BaseHTTPRequestHandler):
+    """Gives keys as the credential service of a container does, or refuses."""
+    status = 200
+    def do_GET(self):
+        body = json.dumps({'AccessKeyId': KEY, 'SecretAccessKey': SECRET, 'Token': '', 'Expiration': '2099-01-01T00:00:00Z'} if self.status == 200 else {}).encode()
+        self.send_response(self.status); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *_): pass
+
+store = s3.Store(free_port, [(KEY, SECRET)]); proxy = Proxy(store.port)
+assert store.call('PUT', '/' + BUCKET)[0] in (200, 409)
+service = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Service); threading.Thread(target=service.serve_forever, daemon=True).start()
+d = tempfile.mkdtemp(prefix='arc-cold-'); data = d + '/data'; port = free_port(); live = None; heard = []
+base = {'PATH': '/usr/bin:/bin', 'HOME': d, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_SERVER_PORT': str(port), 'ARC_AUTH_ENABLED': 'false', 'ARC_STORAGE_LOCAL_PATH': data, 'ARC_DATABASE_THREAD_COUNT': '4'}
+COLD = 'ARC_TIERED_STORAGE_COLD_'
+cold = {COLD + 'ENABLED': 'true', COLD + 'S3_BUCKET': BUCKET, COLD + 'S3_PREFIX': PREFIX, COLD + 'S3_ENDPOINT': 'http://127.0.0.1:%d' % proxy.port, COLD + 'S3_PATH_STYLE': 'true'}
+fixed = {COLD + 'S3_ACCESS_KEY': KEY, COLD + 'S3_SECRET_KEY': SECRET}
+tiering = {'ARC_TIERED_STORAGE_ENABLED': 'true'}
+atexit.register(lambda: live and live.poll() is None and live.kill())
+
+def ask(method, path, body=None, headers={}):
+    c = http.client.HTTPConnection('127.0.0.1', port, timeout=60)
+    try:
+        c.request(method, path, body, headers); r = c.getresponse(); text = r.read().decode(errors='replace'); heard.append(text); return r.status, text
+    finally: c.close()
+def query(sql):
+    status, text = ask('POST', '/api/v1/query', json.dumps({'sql': sql}), {'content-type': 'application/json'})
+    return status, json.loads(text)
+def rows_or_end(sql):
+    try: query(sql)
+    except (OSError, http.client.HTTPException, ValueError): pass
+def rows(sql):
+    status, o = query(sql); assert status == 200, (status, o); return o['data']
+def spawn(env):
+    global live
+    live = subprocess.Popen([BIN], cwd=d, env={**base, **env}, stdin=subprocess.DEVNULL, stdout=open(d + '/log', 'ab'), stderr=subprocess.STDOUT)
+def start(env):
+    """Starts the server, and returns how long it took."""
+    spawn(env); began = time.monotonic()
+    while True:
+        assert live.poll() is None and time.monotonic() < began + 60, said()[-3000:]
+        try:
+            if ask('GET', '/ready')[0] == 200: return time.monotonic() - began
+        except OSError: pass
+        time.sleep(0.05)
+def stop(most=10):
+    began = time.monotonic(); live.send_signal(signal.SIGTERM); assert live.wait(60) == 0; took = time.monotonic() - began
+    assert took < most, 'the server took %.1f s to end' % took
+def said(): return open(d + '/log', errors='replace').read()
+def until(what, good, most=30):
+    end = time.monotonic() + most
+    while not good():
+        assert time.monotonic() < end and live.poll() is None, 'waited for: ' + what
+        time.sleep(0.1)
+def files(table): return sorted(os.path.relpath(os.path.join(r, x), '%s/k/%s' % (data, table)) for r, _, fs in os.walk('%s/k/%s' % (data, table)) for x in fs if x.endswith('.parquet'))
+
+# Six hours in "both", of which four become cold, and in "far", all of them. "near" stays.
+start({})
+for i in range(6):
+    for table in ('both', 'far', 'near'): assert ask('POST', '/api/v1/write/line-protocol', '%s v=%di %d\n' % (table, i, 1_700_000_000_000_000_000 + i * 3_600_000_000_000), {'x-arc-database': 'k'})[0] == 204
+    assert ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
+stop()
+os.makedirs(data + '/_arc_tiering/files/k')
+for table, count in (('both', 4), ('far', 6)):
+    entries = []
+    for n, key in enumerate(files(table)[:count]):
+        path = '%s/k/%s/%s' % (data, table, key); body = open(path, 'rb').read()
+        name = 'k/%s/%s-abcd1234.parquet' % (table, key[:-len('.parquet')])
+        assert store.call('PUT', '/%s/%s/%s' % (BUCKET, PREFIX, name), body)[0] == 200
+        # Another program's files, whose prefix starts with ours.
+        assert store.call('PUT', '/%s/%sy/%s' % (BUCKET, PREFIX, name), b'not parquet')[0] == 200
+        if n: os.remove(path)               # the first hot copy is left, as after a kill
+        entries.append({'key': key, 'tag': 'abcd1234', 'state': 'cold', 'size': len(body), 'since': 0})
+    json.dump({'version': 1, 'files': entries, 'drop': []}, open('%s/_arc_tiering/files/k/%s.json' % (data, table), 'w'))
+
+ALL = [[6, 6, 15]]
+def count(table): return 'SELECT count(*), count(DISTINCT v), sum(v) FROM k.' + table
+def whole():
+    for table in ('both', 'far', 'near'): assert rows(count(table)) == ALL, (table, rows(count(table)))
+    assert rows("SELECT v FROM k.both WHERE time >= '2023-11-15 00:00:00' AND time < '2023-11-15 01:00:00'") == [[2]]
+def without(most=8):
+    """Local data is there, and the others are refused."""
+    assert rows(count('near')) == ALL and ask('GET', '/health')[0] == 200 and ask('GET', '/ready')[0] == 200
+    for table in ('both', 'far'):
+        began = time.monotonic(); status, o = query(count(table)); took = time.monotonic() - began
+        assert status == 503 and 'data' not in o and took < most, (table, status, o, took)
+
+for what, env in [('no license', {**cold, **fixed, **tiering}), ('tiering off', {**cold, **fixed}), ('keys from the environment', {**cold, 'AWS_ACCESS_KEY_ID': KEY, 'AWS_SECRET_ACCESS_KEY': SECRET}),
+                  ('keys from a service', {**cold, 'AWS_CONTAINER_CREDENTIALS_FULL_URI': 'http://127.0.0.1:%d/keys' % service.server_port})]:
+    before = len(said()); start(env); whole(); until('the look', lambda: 'Cold storage answers' in said()[before:]); stop(); print('ok:', what)
+assert proxy.paths and not [p for p in proxy.paths if '/%sy' % PREFIX in p or not p.startswith(('GET ', 'HEAD '))]
+
+# The store goes away, and comes back.
+start({**cold, **fixed})
+proxy.mode = 'refuse'; without(); proxy.mode = 'silent'
+without(40)
+proxy.mode = 'pass'; until('the cold rows', lambda: query(count('far'))[0] == 200); whole()
+# The end of the server does not wait for a store that hangs, nor for a query that does.
+proxy.mode = 'silent'; threading.Thread(target=lambda: rows_or_end(count('far')), daemon=True).start()
+time.sleep(1); stop(45); print('ok: the store goes away and comes back')
+
+for mode in ('refuse', 'silent'):
+    proxy.mode = mode; took = start({**cold, **fixed, **tiering}); assert took < 8, took; without(40); stop(45); print('ok: a start in %.1f s with a store that is %s' % (took, mode))
+proxy.mode = 'pass'
+
+# Settings that cannot work: an error while tiering is on, a warning while it is off.
+for what, env, text in [('no bucket', {COLD + 'S3_BUCKET': ''}, 'tiered_storage.cold.s3_bucket is empty'), ('half a key', {COLD + 'S3_SECRET_KEY': ''}, 'only one of tiered_storage.cold.s3_access_key'),
+                        ('no such certificate', {COLD + 'S3_CA_CERT_FILE': '/nowhere.pem'}, '/nowhere.pem'), ('azure', {COLD + 'BACKEND': 'azure'}, 'tiered_storage.cold.backend is')]:
+    before = len(said()); spawn({**cold, **fixed, **tiering, **env}); assert live.wait(20) != 0 and text in said()[before:], (what, said()[before:])
+    before = len(said()); start({**cold, **fixed, **env}); assert text in said()[before:], (what, said()[before:]); without(); stop()
+print('ok: settings that cannot work')
+# Keys that nobody gives, and a store that refuses them: local data does not wait for that.
+Service.status = 403; start({**cold, **tiering, 'AWS_CONTAINER_CREDENTIALS_FULL_URI': 'http://127.0.0.1:%d/keys' % service.server_port}); without(); stop()
+Service.status = 503; took = start({**cold, 'AWS_CONTAINER_CREDENTIALS_FULL_URI': 'http://127.0.0.1:%d/keys' % service.server_port}); assert took < 25, took; without(); stop()
+start({**cold, COLD + 'S3_ACCESS_KEY': 'OTHERCANARY', COLD + 'S3_SECRET_KEY': SECRET}); without(); stop(); print('ok: no keys, and wrong keys')
+
+# A file that is gone, and a wrong prefix.
+start({**cold, **fixed, COLD + 'S3_PREFIX': 'arc'}); without(); stop()
+print('ok: a wrong prefix')
+text = said()
+for secret in (SECRET, KEY): assert secret not in text, text[max(0, text.find(secret) - 200):][:400]
+for x in heard:
+    for name in ('CANARY', BUCKET, str(proxy.port), 'abcd1234', '127.0.0.1'): assert name not in x, (name, x[:600])
+print('ok: %d answers name no key, bucket or address' % len(heard))

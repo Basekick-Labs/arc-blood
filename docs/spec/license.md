@@ -104,5 +104,4 @@ The field `license` is there when `license.file_path` or `license.key` is set, a
 ## Still to port
 
 1. Activation, periodic validation and the cache. `watch` follows one license; with a renewed one, end the old task before the next one starts. Tests use a fake server and keys made for the test. No license, key or response is committed.
-2. The callback of the watcher that pauses MQTT.
-3. `max_cores` for the server's own threads, the flush workers and compaction (`main.go:146-240`).
+2. `max_cores` for the server's own threads, the flush workers and compaction (`main.go:146-240`).
