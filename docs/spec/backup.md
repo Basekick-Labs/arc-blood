@@ -53,24 +53,26 @@ Below `<local_path>/<id>/`, directories 0700 and files 0600 [run]:
 - JSON is Go's `encoding/json`. `manifest.json` and `index.json` are indented by 2 spaces; `manifest-files.json` is `{"version":1,"from_cluster_manifest":false,"files":[...]}` with a line break after each file, and the commas at the start of the next line.
 - `total_files` also counts files that Go skipped, so `total_files - skipped_files` are there. `total_files` and `total_size_bytes` include schema anchors, which are also counted in `auxiliary_files`; `databases` counts data files only [run].
 - `owner_instance_id` comes from `.arc-backup-instance-id`, a UUID in a 0600 file beside `arc.db`, created when it is missing.
-- Left out: `_compaction_staged/`, `_rehome_staged/`, `_delete_retired/`, and files that a note there calls replaced, if the replacement is there.
+- Left out: `_compaction_staged/`, `_rehome_staged/`, `_delete_retired/`, and every file that a note there calls replaced, also when the replacement is gone: compaction can have merged it since. A log line names each such file. Go Arc keeps the file in the last case. Other files that do not end in `.parquet` are left out too, as in Go.
 - `_arc_write_check/` in the destination belongs to the write check and is no backup.
 
 ## 4. Making a backup
 
-1. Take the only slot, choose the id, and check that the destination has room for everything.
-2. Flush the ingest buffer. Rows that were acknowledged before the request are in the backup; if the flush fails, so does the backup.
-3. Take `FileLocks.hold("")`, with a limit. Read and decode every compaction manifest, **then** finish interrupted compactions, with `OpenJobs.sync` before and after. (Recovery sets a damaged manifest aside, and a check after it would find nothing wrong.)
-4. List the data files, leave out those in `OpenJobs.hidden("")` (a delete has replaced them, or retention is removing them; it fails with `Busy` until the server lets queries read, and then so does the backup) and the notes about them in `_delete_retired/`, and hard-link the others into `_backup_links/<id>/`. Then flush again and link the schema anchors: ingest stores a file before its anchor, so an anchor taken first could lack a column. Copy the manifests that are left. Release the hold.
+1. Take the only slot and choose the id. Refuse a destination inside the data directory, or the reverse. Write `index.json` with `"started"`.
+2. Store the rows that were accepted before the request: take `Wal.position()`, flush the ingest buffer, and repeat until `Wal.pending_before` is 0 for that position, for at most 120 s. The repetition is for rows whose flush failed earlier: they are only in the write-ahead log until its maintenance replays them. If this fails, so does the backup.
+3. Take `FileLocks.hold("")`, for at most 30 s, because everyone who comes later waits behind it. The backup reads like a query and finishes no compaction itself. It fails, and can be tried again, while the server does not know yet what an earlier one left (`OpenJobs.hidden`), while a manifest is damaged or cannot be read (`unfinished_files`), and while queries are refused (`OpenJobs.view`). In a limited backup only the chosen databases count.
+4. List the `.parquet` files, leave out those that a query leaves out, and hard-link the others into `_backup_links/<id>/`. A listed file that is missing fails the backup: under the hold nobody in the server removes one. Then flush again and link the schema anchors: ingest stores a file before its anchor, so an anchor taken first could lack a column. Link the manifests that were set aside. Release the hold.
 5. Copy from the links, computing SHA-256, and compare each size with the listing. Remove the links.
 6. Copy `arc.db` and the configuration.
-7. Sync every file and directory. Write `manifest-files.json`, then `manifest.json` (to a temporary name, synced, renamed), then `index.json` with `"complete"`.
+7. Write `manifest-files.json`, then `manifest.json`. From here on the backup is complete, whatever happens. Then write `index.json` with `"complete"`; if that fails, the log has a warning. Every file is written as an upload: synced, then renamed.
 
-**Why links.** Ingest, compaction, delete and retention never change a published file in place: they write a new one, rename it, and remove names. So the links are one consistent state, and the server works normally during the copy. Compaction manifests can be rewritten under their name and are copied under the hold. If a link is refused, for whatever reason, the hold is kept until the copy is done; writes and queries go on, compaction and retention wait, and a delete gets 503.
+**Why links.** Ingest, compaction, delete and retention never change a published file in place: they write a new one, rename it, and remove names. So the links are one consistent state, and the server works normally during the copy. The links keep the space of files that are deleted meanwhile until the copy is done. If a link is refused, for whatever reason, the hold is kept until the copy is done; writes and queries go on, compaction and retention wait, and a delete gets 503.
 
 **Names of links and staged files** are numbers without an extension, with a list beside them. Go Arc's own backup copies every `.parquet` file below the storage root, and a long key would not fit below another directory.
 
-**Compaction manifests.** The backup fails before anything is copied if a manifest cannot be read or decoded, if recovery sets one aside or leaves one for later, or if a `.quarantined` one is there: nobody can tell then whether inputs and output hold the same rows. The error names the manifest and the table, and points to "A manifest that cannot be read" in [compaction.md](compaction.md). When the hold is kept, manifests are read again after the copy, and a difference fails the backup.
+**Compaction manifests.** While a compaction is open, its inputs and its output are both in storage. The backup takes those that count, so it holds no open manifest and a restore has nothing to finish. A manifest that recovery has set aside (`.quarantined`) does not fail the backup: queries read all files of such a job, so rows that are there twice are counted twice before and after a restore. The backup contains the manifest, and an error in the log names it. "A manifest that cannot be read" in [compaction.md](compaction.md) says what to do.
+
+**Room.** There is no check before the start: Blood's standard library does not say how much space is free. A full disk fails the backup, which then removes what it wrote. A destination on the same disk can fill the disk of the data, so use another one.
 
 **`arc.db`.** Blood's SQLite has no `VACUUM INTO`. The live file is never copied directly.
 
@@ -79,7 +81,7 @@ Below `<local_path>/<id>/`, directories 0700 and files 0600 [run]:
 - Every copy has mode 0600 from its first byte and is checked: same schema, `PRAGMA integrity_check` is `ok`, and for the row copy the same number of rows per table as in the read transaction.
 - `retention.db_path` and `continuous_query.db_path` can name other files than `auth.db_path`. Like Go, a backup contains only the last one; a log warning names each file that is left out.
 
-**Failure.** The backup fails if any requested part is missing: a file that cannot be read, `arc.db`, or the configuration file when the server was started with one. It then removes its own directory, so nothing is left to list or restore. After a kill there is a directory with `index.json` at `"started"` and no manifest; it appears in `incomplete_runs`, cannot be restored, and can be deleted. Links are removed at the next start.
+**Failure.** The backup fails if any requested part is missing: a file that cannot be read, `arc.db`, or the configuration file when the server was started with one. It then removes its own directory, so nothing is left to list or restore. After a kill there is a directory with `index.json` at `"started"` and no manifest; it appears in `incomplete_runs`, cannot be restored, and can be deleted. Links are removed at the next start. A stop of the server ends a backup in the same way: at the next piece of 1 MiB, without cleaning up.
 
 **Delete** removes `manifest.json` first and makes that durable, so a delete that stops half way leaves no backup that looks complete. `index.json` goes last, so that the list shows what a delete left as an incomplete run. It also removes what an unfinished upload left (`*.part`), and the empty directories. It never follows a link out of the backup. As in Go Arc, the list hides a backup directory that is a link, but its detail can be read by id: whoever can put a link there can also change the manifest. A file that listings hide stays, and the log names the backup: so a backup writes its files as uploads, never with `Storage.write`, whose `.arc-*.tmp` nothing can list.
 
@@ -105,7 +107,7 @@ No check of names can see two cases, so the log mentions them when a `merge` sta
 - `replace`, if the backup says that it lacks something (`skipped_files`, `unaddressable_files` and similar are above 0), or if one of its databases has no data files. It would remove rows that the backup cannot give back;
 - `replace`, while the WAL is off and its directory has files: they would be replayed once it is on again.
 
-**Compaction manifests in the backup are settled, never restored.** If the output is in the backup with the size in the manifest, its inputs are left out. Otherwise the output is left out and all inputs must be there. Refused is anything else, a manifest whose input is the missing output of another one, and a backup with a `.quarantined` manifest. "The backup's files" are always those that are left after this.
+**Compaction manifests in the backup are settled, never restored.** If the output is in the backup with the size in the manifest, its inputs are left out. Otherwise the output is left out and all inputs must be there. Refused is anything else, and a manifest whose input is the missing output of another one. A `.quarantined` manifest is put back under its name with all files, and the log names it: queries then count what they counted before the backup. "The backup's files" are always those that are left after this.
 
 Steps:
 
@@ -176,7 +178,7 @@ The current file is kept as `arc.toml.before-restore-<id>`, created with mode 06
 - Only database data and `_schema/` are restored, and `_compaction_state/` is read. Any other key that starts with `_` or `.` is refused.
 - The destination must not be inside the storage directory, or the reverse.
 - Numbers from a manifest are checked before any arithmetic. `manifest-files.json` can have hundreds of megabytes and is read as a stream, with a limit for each entry. Older backups of Go do not have it; then only sizes from the listing are known, and the log says that no checksum was compared.
-- A stop of the server ends a backup at the next file, and it then counts as failed. A restore stops before step 6 or completes.
+- A stop of the server ends a backup, see section 4. A restore stops before step 6 or completes.
 - `_backup_links/`, `_restore_staging/`, `_restore_state/` and `_restore_old/` begin with `_`, which Go Arc and this port do not treat as databases. Each of them is removed when it is empty.
 
 ## 8. Differences from Go
