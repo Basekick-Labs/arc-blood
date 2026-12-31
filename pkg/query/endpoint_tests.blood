@@ -1,0 +1,228 @@
+namespace query
+
+/// Answers one request to `POST /api/v1/query`, without a socket.
+fn ask(engine: Engine, headers: str, body: str) -> server.Response needs { duckdb.Native, std.sys.Poll, std.sys.Clock } {
+    let head = "POST /api/v1/query HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\n$headers\r\n"
+    let .Some(req) = server.Request.parse(head, body) else { return server.Response.empty(0) }
+    defer req.release()
+    req.route_id = QUERY
+    handle(engine, mut req)
+}
+
+fn sql_body(sql: str) -> str { "{\"sql\":${gocompat.json_str(std.bytes.of_str(sql).view_of())}}" }
+
+fn text_of(r: server.Response) -> str { std.text.from_utf8_lossy(r.body.view_of()) }
+
+/// What stands after `"error":` in the answer.
+fn error_of(r: server.Response) -> str {
+    let t = text_of(r)
+    let from = t.find("\"error\":") ?? t.len
+    t[std.num.min(from + 8, t.len)..].clone()
+}
+
+fn opened(dir: str, connections: u32) -> duckdb.Db needs { duckdb.Native, std.sys.Poll, std.sys.Fs } fails { duckdb.Error, std.sys.IoError } {
+    open_database(Settings { max_connections: connections, memory_limit: "1GiB", thread_count: 3, temp_directory: "$dir/spill/x", directories: ["$dir/data"] })?
+}
+
+fn engine_of(db: duckdb.Db) -> Engine { Engine { db, timeout: std.time.seconds(300), max_sql_length: 10000 } }
+
+test "the engine opens with Go Arc's settings and stays inside its directories" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 2)?
+        defer duckdb.close(db)
+        let sql = "SELECT concat_ws(' ', current_setting('TimeZone'), current_setting('parquet_metadata_cache'), current_setting('enable_external_file_cache'), current_setting('preserve_insertion_order'), current_setting('allow_persistent_secrets'), current_setting('enable_external_access'), current_setting('enable_geoparquet_conversion'), current_setting('allocator_background_threads'), current_setting('threads'), current_setting('memory_limit'))"
+        assert duckdb.scalar_text(db, sql)? == "UTC true false false false false false true 3 1.0 GiB"
+        assert duckdb.scalar_text(db, "SELECT current_setting('temp_directory')")? == "${dir.path()}/spill/x"
+        assert std.sys.Fs.exists("${dir.path()}/spill/x")?
+        let outside = try { duckdb.scalar_text(db, "SELECT content FROM read_text('/etc/hosts')")? } catch { duckdb.Error { message, .. } => message }
+        assert outside.starts_with("Permission Error")
+    }
+}
+
+test "requests are checked in Go Arc's order" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        let e = engine_of(db)
+        let r = ask(e, "x-arc-freshness: \r\nx-arc-freshness: now\r\n", "")
+        assert r.status == 400 && r.headers[1].value == "invalid_value"
+        r = ask(e, "x-arc-freshness: Flush\r\nx-arc-decimals: zz\r\n", "")
+        assert r.status == 403 && r.headers[0].value == "false" && r.headers[1].value == "disabled"
+        r = ask(e, "x-arc-decimals: zz\r\n", "")
+        assert r.status == 400 && error_of(r) == "\"invalid x-arc-decimals header \\\"zz\\\": use \\\"exact\\\" or \\\"default\\\"\"}"
+        assert error_of(ask(e, "x-arc-decimals: exact\r\n", "")).starts_with("\"x-arc-decimals=exact is supported only")
+        assert error_of(ask(e, "x-arc-decimals: default\r\nx-arc-decimals: default\r\n", "")).starts_with("\"the x-arc-decimals header was sent more than once")
+        assert error_of(ask(e, "x-arc-database: a/b\r\n", "{}")) == "\"SQL query is required\"}"
+        assert error_of(ask(e, "x-arc-database: a/b\r\n", sql_body("SELECT 1"))).starts_with("\"invalid x-arc-database header: name contains")
+        r = ask(e, "x-arc-database: a\r\n", sql_body("SELECT * FROM t, b.c"))
+        assert r.status == 400 && error_of(r).starts_with("\"Cross-database queries")
+        assert ask(e, "x-arc-database: a\r\nx-arc-decimals: default\r\n", sql_body("SELECT extract(year FROM t.d) AS y FROM (SELECT DATE '2024-01-01' AS d) t")).status == 200
+        assert ask(e, "", sql_body("SHOW DATABASES")).status == 501
+    }
+}
+
+test "SQL that is refused never reaches DuckDB" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        for sql in ["CREATE TABLE t(i INTEGER)", "SELECT 1; SELECT 2", "SET threads = 1", "SELECT * FROM read_text('/etc/hosts')", "SELECT * FROM '/etc/hosts'"] {
+            let r = ask(engine_of(db), "", sql_body(sql))
+            assert r.status == 400 && !error_of(r).contains("arrow query failed")
+        }
+    }
+}
+
+test "a time limit, a client that is gone and a shutdown end the query" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        let slow = sql_body("SELECT count(*) FROM range(10000000) a(i), range(10000000) b(j) WHERE hash(i + j) = 7")
+        let short = Engine { db, timeout: std.time.millis(150), max_sql_length: 10000 }
+        let r = ask(short, "", slow)
+        assert r.status == 504 && error_of(r) == "\"Query timed out\"}"
+        for (reason, status) in [(server.CancelReason.Stopping, 503u16), (server.CancelReason.ClientGone, 500u16)] {
+            let .Some(req) = server.Request.parse("POST /api/v1/query HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\n\r\n", slow) else { assert false }
+            defer req.release()
+            req.route_id = QUERY
+            req.cancel.cancel(reason)
+            assert handle(engine_of(db), mut req).status == status
+        }
+        // The one connection is free again.
+        assert ask(engine_of(db), "", sql_body("SELECT 1 AS a")).status == 200
+    }
+}
+
+test "a value beyond 64 bits is a 400 at first and cuts the answer later" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        assert ask(engine_of(db), "", sql_body("SELECT 170141183460469231731687303715884105727::HUGEINT AS c")).status == 400
+        let r = ask(engine_of(db), "", sql_body("SELECT CASE WHEN i = 5000 THEN 170141183460469231731687303715884105727 ELSE i::HUGEINT END AS c FROM range(9000) t(i) ORDER BY i"))
+        assert r.status == 200
+        assert text_of(r).contains("\"row_count\":4096,") && text_of(r).contains("\"truncated\":true,\"truncation_reason\":\"decimal value beyond the int64 range: column \\\"...\\\" (DECIMAL(38,0)/HUGEINT) at row 5000;")
+    }
+}
+
+fn status(message: str) -> u16 { status_of(duckdb.Error.of(message.clone())) }
+
+test "the status follows the kind of failure" {
+    assert status("Binder Error: x") == 400 && status("Permission Error: x") == 400
+    assert status("IO Error: x") == 503 && status("Out of Memory Error: x") == 503 && status("HTTP Error: x") == 503
+    assert status("INTERNAL Error: x") == 500 && status("no prefix") == 500
+    assert status("IO Error: x, the file might be corrupted.\n") == 500
+    assert status("Invalid Input Error: Failed to read file \"a\": x") == 500 && status("Invalid Input Error: x") == 400
+    assert status("Conversion Error: Error while reading file \"a\"") == 500
+    assert error_text(duckdb.Error.of("HTTP Error: HTTP GET error on 'https://b/k' (HTTP 403)")).ends_with("kms:Decrypt on its key.")
+    assert error_text(duckdb.Error.of("Binder Error: x\n\nLINE 1: SELECT")) == "arrow query failed: Binder Error: x"
+}
+
+test "settings that would open another directory or no connection are refused" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        for s in [
+            Settings { max_connections: 1, temp_directory: "", directories: [] },
+            Settings { max_connections: 1, temp_directory: "~", directories: [] },
+            Settings { max_connections: 1, temp_directory: "$d/t", directories: ["data"] },
+            Settings { max_connections: 0, temp_directory: "$d/t", directories: [] },
+        ] {
+            let refused = try {
+                duckdb.close(open_database(s)?)
+                false
+            } catch { duckdb.Error { message, .. } => message.starts_with("Settings Error: "), _ => ? }
+            assert refused
+        }
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        for part in ["$d/spill", "$d/spill/x"] { assert std.sys.Fs.stat(part)?.mode & 0o777 == 0o700 }
+    }
+}
+
+test "types without an encoder are refused, never answered as null" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        for (value, status) in [
+            ("union_value(k := 1)", 501u16), ("[union_value(k := 1)]", 501), ("{'a': 1, 'b': union_value(k := 1)}", 501), ("MAP {1: union_value(k := 1)}", 501),
+            ("123::BIGNUM", 501), ("1::VARIANT", 400), ("[1::VARIANT]", 400),
+        ] {
+            let r = ask(engine_of(db), "", sql_body("SELECT $value AS v"))
+            assert r.status == status && error_of(r) != ""
+        }
+        assert error_of(ask(engine_of(db), "", sql_body("SELECT 1::VARIANT"))) == "\"arrow query failed: Unsupported Arrow type VARIANT\"}"
+    }
+}
+
+test "statement parameters have no values" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        for (sql, n) in [("SELECT ?", 1u64), ("SELECT $$1 + $$2", 2), ("SELECT $$a", 1)] {
+            let r = ask(engine_of(db), "", sql_body(sql))
+            assert r.status == 500 && error_of(r) == "\"arrow query failed: incorrect argument count for command: have 0 want $n\"}"
+        }
+    }
+}
+
+test "the time limit and the size limit hold while the answer is written" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        let wide = sql_body("SELECT 1.7976931348623157e308::DOUBLE + 0 * i AS d FROM range(2000000) t(i)")
+        let r = ask(engine_of(db), "", wide)
+        assert r.status == 501 && error_of(r) == "\"answers of more than 256 MiB are not available yet\"}"
+        r = ask(Engine { db, timeout: std.time.millis(400), max_sql_length: 10000 }, "", wide)
+        assert r.status == 504 || text_of(r).ends_with(": context deadline exceeded\"}")
+    }
+}
+
+test "waiting for a connection counts toward the time limit" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        let held = duckdb.acquire(db, .None)?
+        defer duckdb.release(move held)
+        let r = ask(Engine { db, timeout: std.time.millis(100), max_sql_length: 10000 }, "", sql_body("SELECT 1"))
+        assert r.status == 504 && error_of(r) == "\"Query timed out\"}"
+    }
+}
+
+test "limits and headers of a good answer" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        // Zero and less mean no time limit.
+        for ns in [0i64, -5] { assert ask(Engine { db, timeout: std.time.Duration { ns }, max_sql_length: 8 }, "", sql_body("SELECT 1")).status == 200 }
+        let r = ask(Engine { db, timeout: std.time.seconds(9), max_sql_length: 7 }, "", sql_body("SELECT 1"))
+        assert r.status == 400 && error_of(r).contains("(7 characters")
+        r = ask(engine_of(db), "x-arc-decimals: \r\nx-arc-decimals: default\r\n", sql_body("SELECT i FROM range(150000) t(i)"))
+        assert r.status == 200 && text_of(r).contains("[149999]],\"row_count\":150000,") && r.headers[0].name == "Vary"
+        assert ask(engine_of(db), "", sql_body("SELECT * FROM (SELECT 1 AS b) x, x.b")).status == 400
+    }
+}
+
+test "the reason of a cut answer hides what is in quotes" {
+    assert mask_quoted("column \"a'b\" and 'c' x") == "column \"...\" and '...' x"
+    assert mask_quoted("a \"b\nc") == "a \"...\"" && mask_quoted("plain é") == "plain é"
+}

@@ -1,0 +1,347 @@
+namespace query
+
+const HEX: str = "0123456789abcdef"
+
+/// Appends `text` as a JSON string. Result values escape only what JSON requires. `nested` text is
+/// JSON inside a string and also escapes `<`, `>`, `&`, U+2028 and U+2029, but has no `\b` or `\f`.
+fn push_string(mut out: str, text: str, nested: bool) {
+    out.push("\"")
+    let from: u64 = 0
+    for i: u64 in 0..text.len {
+        let c = text.byte(i)
+        let html = nested && (c == '<' || c == '>' || c == '&')
+        if c == 0xE2 && nested && i + 2 < text.len && text.byte(i + 1) == 0x80 && (text.byte(i + 2) == 0xA8 || text.byte(i + 2) == 0xA9) {
+            out.push(text[from..i])
+            out.push(if text.byte(i + 2) == 0xA8 { "\\u2028" } else { "\\u2029" })
+            from = i + 3
+            continue
+        }
+        if c >= 0x20 && c != '"' && c != '\\' && !html { continue }
+        out.push(text[from..i])
+        from = i + 1
+        match c {
+            '"' => out.push("\\\""),
+            '\\' => out.push("\\\\"),
+            '\n' => out.push("\\n"),
+            '\r' => out.push("\\r"),
+            '\t' => out.push("\\t"),
+            8 if !nested => out.push("\\b"),
+            12 if !nested => out.push("\\f"),
+            _ => {
+                let at = (c >> 4).to_u64()
+                let low = (c & 15).to_u64()
+                out.push("\\u00")
+                out.push(HEX[at..at + 1])
+                out.push(HEX[low..low + 1])
+            },
+        }
+    }
+    out.push(text[from..])
+    out.push("\"")
+}
+
+@derive(Copy)
+struct Moment { year: i64, month: i64, day: i64, seconds: i64, nanos: i64 }
+
+/// The UTC date and time of `value` units since 1970, for the full range of i64. `per_second` is
+/// how many units a second has.
+fn moment(value: i64, per_second: i64) -> Moment {
+    let seconds = value.div_floor(per_second)
+    let nanos = value.rem_floor(per_second) * (1_000_000_000 / per_second)
+    let days = seconds.div_floor(86400)
+    // Days are counted from 0000-03-01, in eras of 400 years, so that a leap day ends its year.
+    let z = days + 719468
+    let era = z.div_floor(146097)
+    let day_of_era = z.rem_floor(146097)
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let m = (5 * day_of_year + 2) / 153
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    let year = year_of_era + era * 400 + (if month <= 2 { 1 } else { 0 })
+    Moment { year, month, day: day_of_year - (153 * m + 2) / 5 + 1, seconds: seconds.rem_floor(86400), nanos }
+}
+
+fn push_padded(mut out: str, x: i64, width: u64) { std.text.push_u64_pad_start(mut out, x.unsigned_abs(), width, ZERO) }
+
+fn push_date(mut out: str, m: Moment) {
+    if m.year < 0 { out.push("-") }
+    push_padded(mut out, m.year, 4)
+    out.push("-")
+    push_padded(mut out, m.month, 2)
+    out.push("-")
+    push_padded(mut out, m.day, 2)
+}
+
+fn push_clock(mut out: str, seconds: i64) {
+    push_padded(mut out, seconds / 3600, 2)
+    out.push(":")
+    push_padded(mut out, seconds / 60 % 60, 2)
+    out.push(":")
+    push_padded(mut out, seconds % 60, 2)
+}
+
+/// `.5`: the fraction without trailing zeros, or nothing.
+fn push_fraction(mut out: str, nanos: i64) {
+    if nanos == 0 { return }
+    let digits = ""
+    push_padded(mut digits, nanos, 9)
+    let end: u64 = 9
+    while digits.byte(end - 1) == '0' { end -= 1 }
+    out.push(".")
+    out.push(digits[0..end])
+}
+
+fn push_time(mut out: str, m: Moment) {
+    push_date(mut out, m)
+    out.push("T")
+    push_clock(mut out, m.seconds)
+    push_fraction(mut out, m.nanos)
+}
+
+fn units_per_second(ty: duckdb.Type) -> i64 {
+    match ty { .TimestampS => 1, .TimestampMs => 1000, .TimestampNs | .TimeNs => 1_000_000_000, _ => 1_000_000 }
+}
+
+/// The time of day of a TIME, in its units. A TIMETZ holds its offset in the low 24 bits, which Go
+/// Arc does not show. DuckDB's 24:00 shows as 00:00.
+fn time_of_day(ty: duckdb.Type, value: i64) -> i64 {
+    let units = if ty is .TimeTz { value >> 24 } else { value }
+    units % (86400 * units_per_second(ty))
+}
+
+fn text_at(offsets: Vec<u64>, bytes: Vec<u8>, row: u64) -> [u8] from { bytes } { bytes.view_of()[offsets[row]..offsets[row + 1]] }
+
+fn push_uuid(mut out: str, low: u64, high: u64) {
+    let hex = std.text.fmt_hex_u64(high ^ (1 << 63), 16)
+    hex.push(std.text.fmt_hex_u64(low, 16))
+    let from: u64 = 0
+    for to in [8u64, 12, 16, 20, 32] {
+        if from > 0 { out.push("-") }
+        out.push(hex[from..to])
+        from = to
+    }
+}
+
+/// The two halves of a decimal, HUGEINT or UHUGEINT.
+fn wide_at(data: duckdb.Data, row: u64) -> (u64, u64) {
+    match data {
+        .Wide(halves) => (halves[row * 2], halves[row * 2 + 1]),
+        .Ints(v) => (v[row].cast_unsigned(), (v[row] >> 63).cast_unsigned()),
+        _ => (0, 0),
+    }
+}
+
+/// The value of one row as JSON. A nested value is a string that holds JSON. A decimal without
+/// fraction digits must fit in 64 bits: see `overflow`.
+fn push_value(mut out: str, ty: duckdb.Type, v: duckdb.Vector, row: u64) {
+    if v.is_null(row) {
+        out.push("null")
+        return
+    }
+    match ty {
+        .Float | .Double => { if v.data is .Floats(x) { push_float(mut out, x[row]) } },
+        .Decimal { width: _, scale } if scale > 0 => {
+            let (low, high) = wide_at(v.data, row)
+            push_float(mut out, decimal_to_f64(low, high, scale))
+        },
+        .Decimal { .. } | .HugeInt | .UHugeInt => {
+            let (low, _) = wide_at(v.data, row)
+            std.text.push_i64(mut out, low.cast_signed())
+        },
+        .Varchar => { if v.data is .Text { offsets, bytes } { push_string(mut out, std.text.from_utf8_lossy(text_at(offsets, bytes, row)), false) } },
+        .Enum { values } => { if v.data is .Ints(x) { push_string(mut out, values[x[row].to_u64()], false) } },
+        .Date | .Timestamp | .TimestampS | .TimestampMs | .TimestampNs | .TimestampTz => {
+            let .Ints(x) = v.data else { return }
+            out.push("\"")
+            push_time(mut out, if ty is .Date { moment(x[row] * 86400, 1) } else { moment(x[row], units_per_second(ty)) })
+            out.push("Z\"")
+        },
+        .Time | .TimeTz | .TimeNs => {
+            let .Ints(x) = v.data else { return }
+            let units = units_per_second(ty)
+            let time = time_of_day(ty, x[row])
+            out.push("\"")
+            push_clock(mut out, time / units)
+            out.push(".")
+            push_padded(mut out, time % units, if ty is .TimeNs { 9 } else { 6 })
+            out.push("\"")
+        },
+        .Interval | .List { .. } | .Array { .. } | .Map { .. } | .Struct { .. } => {
+            let nested = ""
+            push_nested(mut nested, ty, v, row)
+            push_string(mut out, nested, false)
+        },
+        _ => push_nested(mut out, ty, v, row),
+    }
+}
+
+/// The value of one row inside a nested value. Go Arc prints these with another library, so floats,
+/// decimals, times and some characters differ from `push_value`.
+fn push_nested(mut out: str, ty: duckdb.Type, v: duckdb.Vector, row: u64) {
+    if v.is_null(row) {
+        out.push("null")
+        return
+    }
+    match v.data {
+        .Null | .Unsupported => out.push("null"),
+        .Floats(x) => push_nested_float(mut out, x[row], ty is .Float),
+        .Text { offsets, bytes } => {
+            let text = text_at(offsets, bytes, row)
+            if ty is .Varchar {
+                push_string(mut out, std.text.from_utf8_lossy(text), true)
+            } else {
+                out.push("\"")
+                std.enc.push_base64(mut out, text, text.len, .Standard)
+                out.push("\"")
+            }
+        },
+        .Intervals(x) => {
+            let nanos = x[row * 3 + 2].wrapping_mul(1000)
+            out.push("{\"months\":${x[row * 3]},\"days\":${x[row * 3 + 1]},\"nanoseconds\":$nanos}")
+        },
+        .Wide(halves) => {
+            let low = halves[row * 2]
+            let high = halves[row * 2 + 1]
+            match ty {
+                .Uuid => {
+                    out.push("\"")
+                    push_uuid(mut out, low, high)
+                    out.push("\"")
+                },
+                .Decimal { width, scale } => push_nested_decimal(mut out, wide_digits(low, high, scale), width),
+                _ => push_nested_decimal(mut out, wide_digits(low, high, 0), 38),
+            }
+        },
+        .Ints(x) => push_nested_int(mut out, ty, x[row]),
+        .List { starts, lengths, items } => push_items(mut out, ty, items, starts[row], lengths[row]),
+        .Array { size, items } => push_items(mut out, ty, items, row * size, size),
+        .Struct(items) => {
+            let .Struct { fields } = ty else { return }
+            push_fields(mut out, fields, items, row)
+        },
+    }
+}
+
+fn push_nested_int(mut out: str, ty: duckdb.Type, x: i64) {
+    match ty {
+        .Boolean => out.push(if x != 0 { "true" } else { "false" }),
+        .UBigInt => std.text.push_u64(mut out, x.cast_unsigned()),
+        .Enum { values } => push_string(mut out, values[x.to_u64()], true),
+        .Decimal { width, scale } => push_nested_decimal(mut out, wide_digits(x.cast_unsigned(), (x >> 63).cast_unsigned(), scale), width),
+        .Date => {
+            out.push("\"")
+            push_date(mut out, moment(x * 86400, 1))
+            out.push("\"")
+        },
+        .Timestamp | .TimestampS | .TimestampMs | .TimestampNs | .TimestampTz => {
+            let m = moment(x, units_per_second(ty))
+            out.push("\"")
+            if m.year < 0 || m.year > 9999 {
+                std.text.push_i64(mut out, x)
+            } else {
+                push_time(mut out, m)
+                if ty is .TimestampTz { out.push("Z") }
+            }
+            out.push("\"")
+        },
+        .Time | .TimeTz | .TimeNs => {
+            let units = units_per_second(ty)
+            let time = time_of_day(ty, x)
+            out.push("\"")
+            push_clock(mut out, time / units)
+            push_fraction(mut out, time % units * (1_000_000_000 / units))
+            out.push("\"")
+        },
+        _ => std.text.push_i64(mut out, x),
+    }
+}
+
+/// The items of a list, or the entries of a map.
+fn push_items(mut out: str, ty: duckdb.Type, items: Vec<duckdb.Vector>, start: u64, count: u64) {
+    out.push("[")
+    for i: u64 in start..start + count {
+        if i > start { out.push(",") }
+        match ty {
+            .Map { key, value } => {
+                out.push("{\"key\":")
+                push_nested(mut out, key, items[0], i)
+                out.push(",\"value\":")
+                push_nested(mut out, value, items[1], i)
+                out.push("}")
+            },
+            .List { item } | .Array { item, size: _ } => push_nested(mut out, item, items[0], i),
+            _ => {},
+        }
+    }
+    out.push("]")
+}
+
+/// A struct in the byte order of its field names. Of fields with one name the last counts.
+fn push_fields(mut out: str, fields: Vec<duckdb.Column>, items: Vec<duckdb.Vector>, row: u64) {
+    let order: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i: u64 in 0..fields.len() { order.insert(fields[i].name.clone(), i) }
+    out.push("{")
+    let first = true
+    for (name, i) in order.entries_cloned() {
+        if !first { out.push(",") }
+        first = false
+        push_string(mut out, name, true)
+        out.push(":")
+        push_nested(mut out, fields[i].ty, items[i], row)
+    }
+    out.push("}")
+}
+
+/// The name of a column's type in the answer: the Arrow type that Go Arc receives from DuckDB,
+/// after its cast of decimals.
+fn type_name(ty: duckdb.Type) -> str {
+    match ty {
+        .Boolean => "bool",
+        .TinyInt => "int8",
+        .SmallInt => "int16",
+        .Integer | .Null => "int32",
+        .BigInt | .HugeInt | .UHugeInt => "int64",
+        .UTinyInt => "uint8",
+        .USmallInt => "uint16",
+        .UInteger => "uint32",
+        .UBigInt => "uint64",
+        .Float => "float32",
+        .Double => "float64",
+        .Decimal { width: _, scale } => if scale == 0 { "int64" } else { "float64" },
+        .Date => "date32",
+        .TimestampS => "timestamp[s]",
+        .TimestampMs => "timestamp[ms]",
+        .TimestampNs => "timestamp[ns]",
+        .Timestamp | .TimestampTz => "timestamp[us]",
+        .Time | .TimeNs | .TimeTz | .Interval => "string_encoded",
+        .Uuid | .Varchar => "utf8",
+        .Blob | .Bit | .Other { .. } => "binary",
+        .Enum { values } => {
+            let index = if values.len() <= 255 { "uint8" } else if values.len() <= 65535 { "uint16" } else { "uint32" }
+            "unknown:dictionary<values=utf8, indices=$index, ordered=false>"
+        },
+        .List { .. } | .Array { .. } => "list",
+        .Map { .. } => "map",
+        .Struct { .. } => "struct",
+    }
+}
+
+/// The message for the first value of a chunk that is outside 64 bits in a column without fraction
+/// digits. `before` is the number of rows before the chunk.
+fn overflow(columns: Vec<duckdb.Column>, chunk: duckdb.Chunk, rows: u64, before: u64) -> Option<str> {
+    for c: u64 in 0..columns.len() {
+        let width: u32 = match columns[c].ty {
+            // UHUGEINT too: DuckDB hands it to Go Arc as a signed number.
+            .HugeInt | .UHugeInt => 38,
+            .Decimal { width, scale } if scale == 0 && width > 18 => width,
+            _ => continue,
+        }
+        for row: u64 in 0..rows {
+            if chunk.columns[c].is_null(row) { continue }
+            let (low, high) = wide_at(chunk.columns[c].data, row)
+            if high == (low.cast_signed() >> 63).cast_unsigned() { continue }
+            return .Some("decimal value beyond the int64 range: column \"${columns[c].name}\" (DECIMAL($width,0)/HUGEINT) at row ${before + row}; cast it in SQL: ::DOUBLE (approximate) or ::VARCHAR (exact digits)")
+        }
+    }
+    .None
+}
