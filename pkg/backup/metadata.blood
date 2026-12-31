@@ -1,0 +1,181 @@
+/// The copies of `arc.db` and of the configuration file. Both hold secrets: `arc.db` the hashes of tokens,
+/// `arc.toml` often keys of object stores.
+namespace backup
+
+const DB_FILE: str = "metadata/arc.db"
+const CONFIG_FILE: str = "config/arc.toml"
+/// `Sqlite.export_bytes` makes no larger image.
+const IMAGE_LIMIT: u64 = 134_217_728
+/// A larger configuration file is a mistake.
+const CONFIG_LIMIT: u64 = 16_777_216
+
+/// Where a copy that does not fit into memory is made, beside `arc.db`: `.arc-snapshot-<id>/snapshot.db`.
+const SNAPSHOT_PREFIX: str = ".arc-snapshot-"
+
+/// Copies the SQLite file at `path` into the backup, as it is at one moment, while others write to it. The
+/// live file is never read directly: a checkpoint could change it meanwhile. `most` is the size up to
+/// which the copy is made in memory.
+fn copy_db(id: str, path: str, most: u64, stop: || -> Option<str>) needs { storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { CannotBackUp } {
+    try {
+        provide { sql.sqlite.Open(path, readers: 0, busy_ms: 5000) } {
+            let size = sql.scalar<i64>("PRAGMA page_count", [])? * sql.scalar<i64>("PRAGMA page_size", [])?
+            if size <= most.to_i64() {
+                let image = sql.sqlite.Sqlite.export_bytes()?
+                check_image(image.clone())?
+                upload_bytes("$id/$DB_FILE", image) catch { e => fail CannotBackUp { text: "arc.db cannot be written: ${e.text}" } };
+            } else {
+                let dir = "${std.path.parent(path) ?? "."}/$SNAPSHOT_PREFIX$id"
+                defer remove_snapshot(dir)
+                std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(dir), 0o700)?
+                let file = "$dir/snapshot.db"
+                std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 0o600)?)?
+                copy_rows(file, stop)?
+                upload_file("$id/$DB_FILE", file, stop)?
+            }
+        }
+    } catch {
+        CannotBackUp { text } => fail CannotBackUp { text }
+        std.sys.IoError { kind, path: at } => fail CannotBackUp { text: "arc.db cannot be copied: $at: ${kind.message()}" }
+        e => fail CannotBackUp { text: "arc.db cannot be copied: $e" }
+    }
+}
+
+/// Removes what a copy left, with SQLite's own files.
+fn remove_snapshot(dir: str) needs { std.sys.Fs, std.Log } {
+    for f in ["snapshot.db", "snapshot.db-wal", "snapshot.db-shm", "snapshot.db-journal"] { let _: Option<()> = try std.sys.Fs.remove("$dir/$f") }
+    if (try std.sys.Fs.remove(dir)) is .Err(e) && e.kind != .NotFound {
+        std.Log.warn("A copy of arc.db could not be removed. It holds the hashes of tokens", [.Str("path", dir), .Str("error", e.kind.message())])
+    }
+}
+
+priv fn check_image(move image: Vec<u8>) needs { std.sys.Clock, std.sys.Random } fails { sql.Error, CannotBackUp } {
+    provide { sql.sqlite.OpenBytes(move image, .{}) } { check_integrity()? }
+}
+
+priv fn check_integrity() needs { sql.Db } fails { sql.Error, CannotBackUp } {
+    let said = sql.scalar<str>("PRAGMA integrity_check", [])?
+    if said != "ok" { fail CannotBackUp { text: "the copy of arc.db is damaged: $said" } }
+}
+
+priv fn upload_bytes(key: str, body: Vec<u8>) needs { storage.Storage } fails { storage.Error } {
+    storage.upload(STORE, key, storage.WriteOpts { size: .Some(body.len()) }) { mut out => try {
+        let at: u64 = 0
+        while at < body.len() {
+            let to = std.num.min(at + CHUNK, body.len())
+            storage.Storage.push(mut out, body[at..to])?
+            at = to
+        }
+    } }?
+}
+
+priv fn upload_file(key: str, path: str, stop: || -> Option<str>) needs { storage.Storage, std.sys.Fs } fails { CannotBackUp, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let done = try storage.upload(STORE, key, storage.WriteOpts {}) { mut out => try {
+        let buf = std.bytes.Bytes.new()
+        loop {
+            if stop() is .Some(why) { fail storage.Error { kind: .Other, text: why } }
+            buf.clear()
+            let n = std.sys.Fs.read_some(fd, mut buf) catch { e => fail storage.Error { kind: .Other, text: "$path: ${e.kind.message()}" } }
+            if n == 0 { break }
+            storage.Storage.push(mut out, buf.view_of())?
+        }
+    } }
+    if done is .Err(e) { fail CannotBackUp { text: "arc.db cannot be written: ${e.text}" } }
+}
+
+/// The rows of the live database, all from one moment.
+service Live { fn rows(q: str, params: [sql.Val]) -> Vec<sql.Record> fails { sql.Error }; }
+
+layer Live.InTransaction(id: u64): Live needs { sql.Db } {
+    fn rows(q: str, params: [sql.Val]) -> Vec<sql.Record> fails { sql.Error } {
+        rows_in(.In(id), q, params)?
+    }
+}
+
+priv fn rows_in(tx: sql.TxScope, q: str, params: [sql.Val]) -> Vec<sql.Record> needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(tx, .Query, q, params, 0)? { .Rows { rows } => rows.items.clone(), .Exec { .. } => fail sql.Error.Internal }
+}
+
+/// Copies the open database to the empty file at `to`, row by row inside one read transaction.
+priv fn copy_rows(to: str, stop: || -> Option<str>) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { sql.Error, CannotBackUp } {
+    let id = sql.Db.begin(.Deferred)?
+    defer { let _: Option<()> = try sql.Db.rollback(id) }
+    provide { Live.InTransaction(id) } { fill(to, stop)? }
+}
+
+priv fn text_of(v: sql.Val) -> str { match v { .Text(t) => t.clone(), _ => "" } }
+priv fn whole_of(v: sql.Val) -> i64 { match v { .Int(n) => n, _ => 0 } }
+
+/// A name inside SQL.
+priv fn quoted(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+const PAGE: u64 = 1000
+
+priv fn fill(to: str, stop: || -> Option<str>) needs { Live, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { sql.Error, CannotBackUp } {
+    let schema = Live.rows("SELECT type, name, COALESCE(sql, '') FROM sqlite_master ORDER BY rowid", [])?
+    let own = schema.filter { i => !text_of(i.vals[1]).starts_with("sqlite_") }
+    provide { sql.sqlite.Open(to, readers: 0, busy_ms: 5000) } {
+        sql.exec("PRAGMA foreign_keys = OFF", [])?;
+        for i in own { if text_of(i.vals[0]) == "table" { sql.exec(text_of(i.vals[2]), [])?; } }
+        for i in own { if text_of(i.vals[0]) == "table" { copy_table(text_of(i.vals[1]), text_of(i.vals[2]), stop)? } }
+        if schema.any({ i => text_of(i.vals[1]) == "sqlite_sequence" }) {
+            sql.exec("DELETE FROM sqlite_sequence", [])?;
+            for r in Live.rows("SELECT name, seq FROM sqlite_sequence", [])? { sql.exec("INSERT INTO sqlite_sequence(name, seq) VALUES (?, ?)", r.vals)?; }
+        }
+        // Triggers last, so that they do not fire for the copied rows.
+        for i in own { if text_of(i.vals[0]) != "table" { sql.exec(text_of(i.vals[2]), [])?; } }
+        for p in ["user_version", "application_id"] { sql.exec("PRAGMA $p = ${whole_of(Live.rows("PRAGMA $p", [])?[0].vals[0])}", [])?; }
+        check_integrity()?
+        let made = rows_in(.Auto, "SELECT type, name, COALESCE(sql, '') FROM sqlite_master ORDER BY rowid", [])?
+        if made.len() != schema.len() { fail CannotBackUp { text: "the copy of arc.db has ${made.len()} tables and indexes instead of ${schema.len()}" } }
+        let _ = rows_in(.Auto, "PRAGMA wal_checkpoint(TRUNCATE)", [])?
+    }
+}
+
+priv fn copy_table(name: str, made_by: str, stop: || -> Option<str>) needs { Live, sql.Db } fails { sql.Error, CannotBackUp } {
+    // Not those that SQLite computes.
+    let info = Live.rows("PRAGMA table_xinfo(${quoted(name)})", [])?.filter { r => r.vals[6] == .Int(0) }
+    let columns = info.map { r => text_of(r.vals[1]) }
+    // Such a column is the rowid itself, and Blood's SQLite does not take both in one INSERT.
+    let keys = info.filter { r => r.vals[5] != .Int(0) }
+    let numbered = keys.len() == 1 && std.text.ascii_lower_str(text_of(keys[0].vals[2])) == "integer"
+    // A row is found again by its rowid. Arc makes no table without one.
+    let made = std.text.ascii_lower_str(made_by)
+    if made.contains("virtual table") || made.contains("without rowid") || columns.any({ c => std.text.ascii_lower_str(c) == "rowid" }) {
+        fail CannotBackUp { text: "arc.db is larger than 128 MiB and its table $name cannot be copied by rows" }
+    }
+    let list = std.text.join(columns.map({ c => quoted(c) }), ", ")
+    let skip: u64 = if numbered { 1 } else { 0 }
+    let into = if numbered { list.clone() } else { "rowid, $list" }
+    let marks = std.text.join(["?" for _ in skip..columns.len() + 1], ", ")
+    let last: i64 = i64.MIN
+    let first = true
+    let count: i64 = 0
+    loop {
+        if stop() is .Some(why) { fail CannotBackUp { text: why } }
+        let page = Live.rows("SELECT rowid, $list FROM ${quoted(name)} WHERE rowid ${if first { ">=" } else { ">" }} ? ORDER BY rowid LIMIT $PAGE", [sql.int(last)])?
+        if page.is_empty() { break }
+        first = false
+        let tx = sql.Db.begin(.Immediate)?
+        errdefer { let _: Option<()> = try sql.Db.rollback(tx) }
+        for r in page { sql.Db.run(.In(tx), .Exec, "INSERT INTO ${quoted(name)}($into) VALUES ($marks)", r.vals[skip..r.vals.len()], 0)?; }
+        sql.Db.commit(tx)?
+        last = whole_of(page[page.len() - 1].vals[0])
+        count += page.len().to_i64()
+    }
+    let want = whole_of(Live.rows("SELECT COUNT(*) FROM ${quoted(name)}", [])?[0].vals[0])
+    if count != want { fail CannotBackUp { text: "the copy of arc.db has $count rows of $name instead of $want" } }
+}
+
+/// Copies the configuration file, as it is.
+fn copy_config(id: str, path: str) needs { storage.Storage, std.sys.Fs } fails { CannotBackUp } {
+    let body = try {
+        if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.len > CONFIG_LIMIT { fail CannotBackUp { text: "the configuration file $path is larger than 16 MiB" } }
+        std.sys.Fs.read(path)?
+    } catch {
+        CannotBackUp { text } => fail CannotBackUp { text }
+        std.sys.IoError { kind, .. } => fail CannotBackUp { text: "the configuration file $path cannot be read: ${kind.message()}" }
+    }
+    upload_bytes("$id/$CONFIG_FILE", body) catch { e => fail CannotBackUp { text: "the configuration cannot be written: ${e.text}" } };
+}
