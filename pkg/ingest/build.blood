@@ -27,7 +27,12 @@ pub struct Drop {
     /// For `.Kind`, of the first point dropped: the column's type and the Go name of the value's.
     pub kind: Kind = .Str
     pub value_type: str = ""
+    /// When not empty, the text to answer instead of the reason's. It may hold bytes that are not UTF-8.
+    pub other: Vec<u8> = []
 }
+
+/// The text a client reads for this drop.
+pub fn Drop.text(d: Drop) -> Vec<u8> { if d.other.is_empty() { std.bytes.of_str(d.reason.text()) } else { d.other.clone() } }
 
 /// The points would build too many empty cells: the whole write is refused with 413.
 @derive(Copy)
@@ -71,6 +76,8 @@ priv struct Group {
     cols: Vec<Col>
     index: std.SecureMap<str, u64>
     folds: std.SecureMap<str, str>
+    /// Columns that have only had NULLs: no type yet, but a cell in every row.
+    nulls: std.SecureMap<str, bool>
     name_bytes: u64
     hint: u64
 }
@@ -102,12 +109,14 @@ priv fn value_kind(v: Value) -> Kind {
         .Float(_) => .Float,
         .Str(_) => .Str,
         .Bool(_) => .Bool,
+        .Null => .Str,
     }
 }
 
 /// Whether `v` can be stored in a column of kind `k`: a float in an integer column is truncated,
-/// an integer in a float column is widened.
+/// an integer in a float column is widened. A NULL fits any column.
 pub fn fits(k: Kind, v: Value) -> bool {
+    if v is .Null { return true }
     match k {
         .Int => match v {
             .Int(_) => true,
@@ -164,6 +173,7 @@ priv fn Col.set(mut c: Col, row: u64, move v: Value) {
         .Float(x) => if c.kind == .Int { c.ints.push(x.to_i64()) } else { c.floats.push(x) },
         .Str(s) => c.strs.push(move s),
         .Bool(x) => c.bools.push(x),
+        .Null => return,
     }
     if c.valid is .Some(_) { push_valid(mut c.valid) }
     c.n += 1
@@ -213,6 +223,7 @@ priv fn value_type(v: Value) -> str {
         .Float(_) => "float64",
         .Str(_) => "string",
         .Bool(_) => "bool",
+        .Null => "<nil>",
     }
 }
 
@@ -281,7 +292,7 @@ priv fn Builder.fit(
     if !fresh { return true }
 
     let (columns, name_bytes): (u64, u64) = match g {
-        .Some(gi) => (b.groups[gi].cols.len(), b.groups[gi].name_bytes),
+        .Some(gi) => (b.groups[gi].cols.len() + b.groups[gi].nulls.len(), b.groups[gi].name_bytes),
         .None => (0, 0),
     }
     let seen: std.SecureMap<str, str> = std.SecureMap.with_key(b.key)
@@ -303,8 +314,11 @@ priv fn Builder.fit(
             b.drop_point(l.measurement, name, .Case)
             return false
         }
-        columns += 1
-        name_bytes += name.len()
+        let counted = if g is .Some(gi) { b.groups[gi].nulls.contains_str(name) } else { false }
+        if !counted {
+            columns += 1
+            name_bytes += name.len()
+        }
         if columns > MAX_COLUMNS || name_bytes > MAX_NAME_BYTES {
             // Without the name: it can be megabytes, and the limit is not about one column.
             b.drop_point(l.measurement, "", .Wide)
@@ -350,8 +364,8 @@ priv fn Builder.kind_at(b: Builder, g: Option<u64>, c: u64) -> Kind {
 
 /// The first field whose column another key of the line also writes.
 priv fn clash(l: Line, key: std.crypto.SipKey) -> Option<u64> {
-    if l.tags.len() == 0 { return .None }
-    // Keys are already unique, so only a renamed field can meet another key.
+    // Keys are already unique, so only a renamed field can meet another key. In MessagePack rows
+    // it can be renamed for another point's tag, so a point without tags is checked too.
     let renamed = false
     for f in l.fields {
         if f.column != f.key { renamed = true }
@@ -372,7 +386,10 @@ priv fn Builder.column_for(mut b: Builder, g: u64, slot: Option<u64>, name: str,
         if tag { b.groups[g].cols[c].tag = true }
         return c
     }
-    b.add_cells(b.groups[g].time.len())?
+    if b.groups[g].nulls.remove(name) is .None {
+        b.add_cells(b.groups[g].time.len())?
+        b.groups[g].name_bytes += name.len()
+    }
     // Only a column of the first row is reserved for the whole body.
     let hint: u64 = 0
     let want = b.groups[g].hint
@@ -383,7 +400,6 @@ priv fn Builder.column_for(mut b: Builder, g: u64, slot: Option<u64>, name: str,
         b.reserved_cols += 1
     }
     let c = b.groups[g].cols.len()
-    b.groups[g].name_bytes += name.len()
     b.groups[g].cols.push(Col.new(name, kind, tag, hint))
     b.groups[g].index.insert(name.clone(), c)
     b.groups[g].folds.insert(fold_name(name), name.clone())
@@ -405,6 +421,7 @@ priv fn Builder.add(mut b: Builder, mut l: Line, known: (str, str) -> Option<str
             cols: [],
             index: std.SecureMap.with_key(b.key),
             folds: std.SecureMap.with_key(b.key),
+            nulls: std.SecureMap.with_key(b.key),
             name_bytes: 0,
             hint: b.hint,
         })
@@ -412,7 +429,7 @@ priv fn Builder.add(mut b: Builder, mut l: Line, known: (str, str) -> Option<str
     }
     let row = b.groups[g].time.len()
     b.groups[g].time.push(l.time)
-    b.add_cells(b.groups[g].cols.len())?
+    b.add_cells(b.groups[g].cols.len() + b.groups[g].nulls.len())?
     let nt = l.tags.len()
     for i in 0..nt {
         let c = b.column_for(g, b.slots[i], l.tags[i].key.text, .Str, true, row)?
@@ -420,11 +437,24 @@ priv fn Builder.add(mut b: Builder, mut l: Line, known: (str, str) -> Option<str
         b.filled += 1
     }
     for i in 0..l.fields.len() {
+        if l.fields[i].value is .Null {
+            if b.slots[nt + i] is .None { b.add_null(g, l.fields[i].column.text)? }
+            continue
+        }
         let kind = value_kind(l.fields[i].value)
         let c = b.column_for(g, b.slots[nt + i], l.fields[i].column.text, kind, false, row)?
         b.groups[g].cols[c].set(row, std.mem.replace(mut l.fields[i].value, .Int(0)))
         b.filled += 1
     }
+}
+
+/// A NULL for a column without a type: the row's cell stays empty, and counts as one.
+priv fn Builder.add_null(mut b: Builder, g: u64, name: str) fails { TooSparse } {
+    if b.groups[g].nulls.contains_str(name) { return }
+    b.add_cells(b.groups[g].time.len())?
+    b.groups[g].name_bytes += name.len()
+    b.groups[g].nulls.insert(name.clone(), true)
+    b.groups[g].folds.insert(fold_name(name), name.clone())
 }
 
 /// The measurement's group; consecutive points usually share one.
@@ -433,6 +463,39 @@ priv fn Builder.group_of(b: Builder, m: Name) -> Option<u64> {
     if n > 0 && b.groups[n - 1].name == m { return .Some(n - 1) }
     if n == 0 { return .None }
     b.by_name.get_cloned_str(name_key(m))
+}
+
+priv fn Builder.new(key: std.crypto.SipKey, rows: u64) -> Builder {
+    Builder {
+        key: key,
+        groups: [],
+        by_name: std.SecureMap.with_key(key),
+        drops: [],
+        drop_at: std.SecureMap.with_key(key),
+        hint: std.num.min(rows, MAX_HINT),
+        cells: 0,
+        filled: 0,
+        reserved_cols: 0,
+        reserved_rows: 0,
+        reserved_group: .None,
+        slots: [],
+    }
+}
+
+/// The builder behind [[parse_write]], for a format that makes its own points.
+pub struct Points { priv b: Builder }
+
+/// `key` seeds the hash maps; `rows` is how many points to expect.
+pub fn Points.new(key: std.crypto.SipKey, rows: u64) -> Points { Points { b: Builder.new(key, rows) } }
+
+/// Adds a point, or drops and counts it. Of `l` it reads the measurement, time, tags and fields,
+/// and takes their values out. Tag keys must be unique, and field keys too. A field's `column` is
+/// its key, or `<key>_value` when a tag has that key. `known` is that of [[parse_write]].
+pub fn Points.add(mut p: Points, mut l: Line, known: (str, str) -> Option<str>) fails { TooSparse } { p.b.add(mut l, known)? }
+
+pub fn Points.finish(move p: Points) -> Parsed {
+    let Points { b } = move p
+    Builder.finish(move b)
 }
 
 /// Parses a line-protocol body for a write.
@@ -449,20 +512,7 @@ pub fn parse_write(
     key: std.crypto.SipKey,
     known: (str, str) -> Option<str>,
 ) -> Parsed fails { TooSparse } {
-    let b = Builder {
-        key: key,
-        groups: [],
-        by_name: std.SecureMap.with_key(key),
-        drops: [],
-        drop_at: std.SecureMap.with_key(key),
-        hint: std.num.min(std.bytes.count_byte(body, '\n') + 1, MAX_HINT),
-        cells: 0,
-        filled: 0,
-        reserved_cols: 0,
-        reserved_rows: 0,
-        reserved_group: .None,
-        slots: [],
-    }
+    let b = Builder.new(key, std.bytes.count_byte(body, '\n') + 1)
     let l = Line.new(key)
     let at: u64 = 0
     while at < body.len() {
@@ -478,7 +528,9 @@ priv fn Builder.finish(move b: Builder) -> Parsed {
     let drops = std.mem.take(mut b.drops)
     for g in move b.groups {
         let rows = g.time.len()
-        let columns: Vec<Column> = Vec.with_capacity(g.cols.len())
+        let columns: Vec<Column> = Vec.with_capacity(g.cols.len() + g.nulls.len())
+        // A column that never had a value is stored as text, as in Go Arc.
+        for name in g.nulls.keys() { g.cols.push(Col.new(name, .Str, false, 0)) }
         for c in move g.cols {
             c.pad(rows)
             let values: parquet.Column.Values = match c.kind {
