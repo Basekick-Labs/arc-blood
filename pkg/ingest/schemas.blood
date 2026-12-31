@@ -15,6 +15,10 @@ pub shareable service Schemas {
     /// cannot be read now.
     fn spelling(database: str, measurement: str, folded: str) -> Option<str>;
     fn column_type(database: str, measurement: str, name: str) -> Option<arrow.DataType>;
+    /// The columns that are stored as DATE, TIMESTAMP or DECIMAL, by their folded names; `b` is what is to be written.
+    /// `None` when that cannot be found out now. Also with `query.stable_schema` off. `insist`: storage is
+    /// asked again although it failed a moment ago.
+    fn fixed(database: str, measurement: str, b: Batch, insist: bool) -> Option<std.BTreeMap<str, arrow.DataType>>;
     /// `None` when there is no anchor, or it cannot be read now.
     fn anchor(database: str, measurement: str) -> Option<Anchor>;
     /// From now on a question does not write an anchor of the database, in any ASCII spelling. Ask
@@ -30,8 +34,11 @@ pub enum Hold { Free, Busy, Unclear }
 
 /// Measurements kept in memory. Dropping one costs a read of its anchor at its next use.
 const MAX_KNOWN: u64 = 10_000
-/// How long a failed read is not repeated for a question; a flush reads again at once.
-const READ_AGAIN_NS: u64 = 30_000_000_000
+/// How long a failed read is not repeated for a question; a flush reads again at once. Writes are refused
+/// for as long, so it is what their `Retry-After` says.
+const READ_AGAIN_NS: u64 = 5_000_000_000
+/// The same for a file that is damaged.
+const DECODE_AGAIN_NS: u64 = 30_000_000_000
 /// Files that are remembered while a measurement has no complete anchor of its own making. With
 /// more, the anchor is not marked complete.
 const MAX_FILES: u64 = 1000
@@ -69,6 +76,15 @@ priv struct Known {
     epoch: u64 = 0
     /// Files whose columns went to `waiting`.
     arrivals: u64 = 0
+    /// What the anchor said about columns with these types. One that the anchor calls BOOLEAN later, because
+    /// files disagree, stays here.
+    fixed: std.BTreeMap<str, arrow.DataType> = std.BTreeMap.new()
+    /// The anchor is there and cannot be decoded.
+    broken: bool = false
+    /// The data files were asked too, and `fixed` has what they said.
+    asked: bool = false
+    /// They are not asked again until then.
+    ask_at: u64 = 0
 }
 
 priv struct Registry {
@@ -90,7 +106,7 @@ priv fn new_registry() -> std.sync.Shared<std.sync.Mutex<Registry>> needs { std.
 
 priv fn end_registry(move s: std.sync.Shared<std.sync.Mutex<Registry>>) { std.sync.Shared.release_mutex(move s) }
 
-/// `on` is `query.stable_schema`. When it is false nothing is read or written.
+/// `on` is `query.stable_schema`. When it is false nothing is written, and only [[Schemas.fixed]] answers.
 pub layer Schemas.Live(on: bool): Schemas needs { FlushStore, std.sys.Clock, std.sys.Random, std.Log } fails { std.sys.IoError } {
     let state: std.sync.Shared<std.sync.Mutex<Registry>> = new_registry()?
     defer end_registry(move state)
@@ -131,8 +147,9 @@ pub layer Schemas.Live(on: bool): Schemas needs { FlushStore, std.sys.Clock, std
     }
 
     fn spelling(database: str, measurement: str, folded: str) -> Option<str> {
+        if !on { return .None }
         let id = "$database/$measurement"
-        load(on, state, id, database, measurement)
+        load(on, state, id, database, measurement, false)
         state.with_mutex { mut r =>
             match r.known.get_view_str(id) {
                 .Some(k) => if k.at.get_cloned(folded) is .Some(i) { .Some(k.fields[i].name.clone()) } else { .None },
@@ -141,15 +158,29 @@ pub layer Schemas.Live(on: bool): Schemas needs { FlushStore, std.sys.Clock, std
         }
     }
 
-    fn column_type(database: str, measurement: str, name: str) -> Option<arrow.DataType> {
+    fn fixed(database: str, measurement: str, b: Batch, insist: bool) -> Option<std.BTreeMap<str, arrow.DataType>> {
         let id = "$database/$measurement"
-        load(on, state, id, database, measurement)
+        // An answer that came while any database was deleted does not count, and is asked for once more.
+        for _ in 0..2 {
+            let before = state.with_mutex { mut r => r.forgotten }
+            load(on, state, id, database, measurement, insist)
+            let found = fixed_types(state, id, database, measurement, b, insist)
+            if found.is_some() || state.with_mutex({ mut r => r.forgotten }) == before { return found }
+        }
+        .None
+    }
+
+    fn column_type(database: str, measurement: str, name: str) -> Option<arrow.DataType> {
+        if !on { return .None }
+        let id = "$database/$measurement"
+        load(on, state, id, database, measurement, false)
         state.with_mutex { mut r => match r.known.get_view_str(id) { .Some(k) => k.type_of(name), .None => .None } }
     }
 
     fn anchor(database: str, measurement: str) -> Option<Anchor> {
+        if !on { return .None }
         let id = "$database/$measurement"
-        load(on, state, id, database, measurement)
+        load(on, state, id, database, measurement, false)
         state.with_mutex { mut r =>
             match r.known.get_view_str(id) {
                 .Some(k) => if k.fields.is_empty() { .None } else {
@@ -207,6 +238,7 @@ priv fn Known.set(mut k: Known, move fields: Vec<SchemaColumn>, complete: bool) 
     k.at.clear()
     for i in 0..fields.len() {
         let fold = fold_name(fields[i].name)
+        if is_fixed(fields[i].data_type) && fold != "time" { k.fixed.insert(fold.clone(), fields[i].data_type.clone()) }
         if !k.at.contains(fold) { k.at.insert(move fold, i) }
     }
     k.fields = move fields
@@ -255,17 +287,65 @@ priv fn Known.wants_save(k: Known) -> bool {
     !k.waiting.is_empty() || k.young && k.writing.is_empty()
 }
 
-/// Reads the anchor for a question, unless it is known, being written, or was unreadable just now.
-priv fn load(on: bool, state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, database: str, measurement: str)
+priv enum Ask { Unknown, Known(std.BTreeMap<str, arrow.DataType>), Files }
+
+/// Whether the anchor answers for the columns of `b`, or the data files have to.
+priv fn Known.ask(k: Known, b: Batch, now: u64, insist: bool) -> Ask {
+    if !k.loaded && !k.broken { return .Unknown }
+    if k.asked { return .Known(k.fixed.clone()) }
+    let sure = k.loaded && !k.fields.is_empty() && k.complete
+    if sure {
+        for c in b.columns {
+            // While `query.stable_schema` is off nobody adds a column, and the anchor still says that it is complete.
+            let .Some(i) = k.at.get_cloned(fold_name(c.name)) else { sure = false; break }
+            // Either the column is BOOLEAN, or this is the mark that its files disagree.
+            if k.fields[i].data_type is .Boolean && !(c.kind() is .Bool) { sure = false }
+        }
+    }
+    if sure { return .Known(k.fixed.clone()) }
+    if now < k.ask_at && !insist { .Unknown } else { .Files }
+}
+
+priv fn fixed_types(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, database: str, measurement: str, b: Batch, insist: bool) -> Option<std.BTreeMap<str, arrow.DataType>>
     needs { FlushStore, std.sys.Clock, std.Log } {
-    if !on || (try check_names(database, measurement)) is .Err { return }
+    let now = std.sys.Clock.now()
+    let (step, forgotten): (Ask, u64) = state.with_mutex { mut r => (match r.known.get_view_str(id) { .Some(k) => k.ask(b, now, insist), .None => .Unknown }, r.forgotten) }
+    match move step {
+        .Unknown => return .None,
+        .Known(t) => return .Some(move t),
+        .Files => {},
+    }
+    let found = try FlushStore.types(database, measurement)
+    if found is .Err(e) { std.Log.warn("Cannot read the types of stored columns from the data files; writes to the measurement are refused until it works", [.Str("database", database), .Str("measurement", measurement), .Str("error", e.text)]) }
+    state.with_mutex { mut r =>
+        // The answer may belong to a database that was deleted.
+        if r.forgotten != forgotten { return .None }
+        let i = r.slot(id)
+        let all = r.known.values_view_mut()
+        match move found {
+            .Ok(list) => {
+                let types = std.mem.take(mut all[i].fixed)
+                for c in list { let fold = fold_name(c.name); if !types.contains(fold) { types.insert(move fold, c.data_type.clone()) } }
+                all[i].fixed = types.clone()
+                all[i].asked = true
+                .Some(move types)
+            }
+            .Err(_) => { all[i].ask_at = std.sys.Clock.now() + READ_AGAIN_NS; .None }
+        }
+    }
+}
+
+/// Reads the anchor for a question, unless it is known, being written, or was unreadable just now.
+priv fn load(on: bool, state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, database: str, measurement: str, insist: bool)
+    needs { FlushStore, std.sys.Clock, std.Log } {
+    if (try check_names(database, measurement)) is .Err { return }
     let now = std.sys.Clock.now()
     let (wanted, forgotten) = state.with_mutex { mut r =>
-        (match r.known.get_view_str(id) { .Some(k) => !k.loaded && !k.busy && now >= k.retry_at, .None => true }, r.forgotten)
+        (match r.known.get_view_str(id) { .Some(k) => !k.loaded && !k.busy && (insist || now >= k.retry_at), .None => true }, r.forgotten)
     }
     if !wanted { return }
     let found = read_anchor(database, measurement)
-    let rewrite = match found { .Some(a) => a.unclean, .None => false }
+    let rewrite = on && (match found { .Some(a) => a.unclean, .None => false })
     let mine = state.with_mutex { mut r =>
         let held = r.held.contains(fold_name(database))
         let i = r.slot(id)
@@ -273,7 +353,10 @@ priv fn load(on: bool, state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str
         // A flush that came first knows more, and what was read may belong to a deleted database.
         if !all[i].loaded && r.forgotten == forgotten {
             match move found {
-                .Some(a) => {
+                .Some(a) => if a.damaged {
+                    all[i].broken = true
+                    all[i].retry_at = now + DECODE_AGAIN_NS
+                } else {
                     let Anchor { fields, complete } = move a.anchor
                     all[i].set(move fields, complete)
                     all[i].checked = now
@@ -296,6 +379,8 @@ priv struct Found {
     anchor: Anchor
     /// The file has columns that no query can read back.
     unclean: bool = false
+    /// There is one that cannot be decoded; that is already logged.
+    damaged: bool = false
 }
 
 /// The stored anchor. `None` when there is one that cannot be used now; that is already logged.
@@ -314,7 +399,7 @@ priv fn read_anchor(database: str, measurement: str) -> Option<Found> needs { Fl
     }
     let .Some(a) = decode_anchor(bytes) else {
         std.Log.error("Stored field schema anchor cannot be decoded; it stays as it is, and the measurement works without it", [.Str("anchor", key)])
-        return .None
+        return .Some(Found { anchor: Anchor {}, damaged: true })
     }
     let removed = clean_fields(mut a.fields)
     if !removed.is_empty() {
@@ -347,7 +432,8 @@ priv fn publish(state: std.sync.Shared<std.sync.Mutex<Registry>>, id: str, datab
             return
         }
         let .Some(found) = read_anchor(database, measurement) else { return }
-        let Found { anchor, unclean } = move found
+        let Found { anchor, unclean, damaged } = move found
+        if damaged { return }
         let there = !anchor.fields.is_empty()
         let next = anchor.clone()
         let conflicts: Vec<TypeConflict> = []

@@ -1,0 +1,231 @@
+/// Columns that are stored as DATE, TIMESTAMP or DECIMAL. No write has such values, and a file with
+/// another type beside them makes the column unreadable, or changes it for every row. So a write is
+/// checked before it is accepted, and a flush gives its files the stored type.
+namespace ingest
+
+const DAY_US: i64 = 86_400_000_000
+
+pub fn is_fixed(t: arrow.DataType) -> bool { t is .Date32 || t is .Date64 || t is .Timestamp { .. } || t is .Decimal128 { .. } }
+
+/// The type that a file gets for such a column: Go Arc writes no other unit.
+fn written_type(t: arrow.DataType) -> arrow.DataType {
+    match t {
+        .Date64 => .Date32,
+        .Timestamp { unit: _, timezone } => .Timestamp { unit: .Microsecond, timezone: timezone.clone() },
+        _ => t.clone(),
+    }
+}
+
+/// The type's name in SQL.
+pub fn sql_name(t: arrow.DataType) -> str {
+    match t {
+        .Date32 | .Date64 => "DATE",
+        .Timestamp { unit: _, timezone } => if no_zone(timezone) { "TIMESTAMP" } else { "TIMESTAMP WITH TIME ZONE" },
+        .Decimal128 { precision, scale } => "DECIMAL($precision,$scale)",
+        _ => std.text.show(t),
+    }
+}
+
+/// Why nothing can be written to a column that is stored as DECIMAL.
+pub fn decimal_refusal(measurement: str, column: str, t: arrow.DataType) -> str {
+    "column type change refused: measurement ${quoted(measurement)} column ${quoted(column)} is stored as ${sql_name(t)}, which this server cannot write yet; leave the column out"
+}
+
+priv fn quoted(s: str) -> str { gocompat.quote(std.bytes.of_str(s)) }
+
+/// Why the stored columns cannot take the values of a batch: `Content` or `TypesUnknown`. Ask before a
+/// request's first batch is written: a refused request must write nothing.
+///
+/// `replay`: the rows were accepted before. A value that a DATE or TIMESTAMP column cannot take is then
+/// left to the flush, which stores NULL and says so, because nobody can send the row again.
+pub fn type_fault(database: str, measurement: str, b: Batch, replay: bool) -> Option<WriteError> needs { Schemas } {
+    if kind_change(database, measurement, b) is .Some(message) { return .Some(.Content { message }) }
+    let .Some(fixed) = Schemas.fixed(database, measurement, b, false) else { return .Some(.TypesUnknown) }
+    if fixed.is_empty() { return .None }
+    for c in b.columns {
+        let .Some(t) = fixed.get_cloned(fold_name(c.name)) else { continue }
+        if !stored(c.name) || c.values_left() == 0 { continue }
+        if t is .Decimal128 { .. } { return .Some(.Content { message: decimal_refusal(measurement, c.name, t) }) }
+        if replay { continue }
+        let start = "column type change refused: measurement ${quoted(measurement)} column ${quoted(c.name)} is stored as ${sql_name(t)};"
+        if !(c.kind() is .Int) { return .Some(.Content { message: "$start a ${c.kind().label()} value cannot be written to it (send epoch microseconds as an integer, or no value)" }) }
+        if is_day(t) && c.parts_of_days() > 0 { return .Some(.Content { message: "$start an integer written to it must be epoch microseconds at midnight UTC" }) }
+    }
+    .None
+}
+
+/// Names in the log the columns for which the replay of an entry is refused. An error text in the log hides names.
+pub fn note_decimals(database: str, measurement: str, b: Batch) needs { Schemas, std.Log } {
+    let .Some(fixed) = Schemas.fixed(database, measurement, b, false) else { return }
+    for c in b.columns {
+        let .Some(t) = fixed.get_cloned(fold_name(c.name)) else { continue }
+        if !(t is .Decimal128 { .. }) || c.values_left() == 0 { continue }
+        std.Log.error("Rows of the write-ahead log are not stored: a column is stored as DECIMAL, which this server cannot write yet. After three attempts their file gets the ending .failed. Keep it, because only it has these rows, and do not rename it back: its other rows are stored, and would be stored again", [
+            .Str("database", database), .Str("measurement", measurement), .Str("column", c.name), .Str("stored_type", sql_name(t)), .Uint("values", c.values_left()),
+        ])
+    }
+}
+
+priv fn is_day(t: arrow.DataType) -> bool { t is .Date32 || t is .Date64 }
+
+/// How many rows have a value.
+priv fn Column.values_left(c: Column) -> u64 {
+    let .Some(v) = c.valid else { return match c.values {
+        .Int64(x) => x.len(), .Double(x) => x.len(), .String(x) => x.len(), .Boolean(x) => x.len(), .Binary(x) => x.len(), _ => 0,
+    } }
+    let n: u64 = 0
+    for ok in v { if ok { n += 1 } }
+    n
+}
+
+/// How many values of an integer column are not midnight UTC.
+priv fn Column.parts_of_days(c: Column) -> u64 {
+    let .Int64(v) = c.values else { return 0 }
+    let n: u64 = 0
+    for i in 0..v.len() {
+        if v[i] % DAY_US == 0 { continue }
+        if c.valid is .Some(ok) { if !ok[i] { continue } }
+        n += 1
+    }
+    n
+}
+
+/// What a flush could not store as it came.
+struct Misfit { column: str, stored: str, kind: Kind, nulled: u64, cut: u64 }
+
+/// How often a flush asks for the stored types, and how long it waits in between.
+priv const FLUSH_ASKS: u64 = 4
+priv const ASK_PAUSE_NS: i64 = 500_000_000
+
+/// The stored types for a flush. Nearly always they are in memory, because the write asked for them.
+/// Not under a time limit, which fails at once when the server stops.
+priv fn types_for_flush(database: str, measurement: str, b: Batch) -> Option<std.BTreeMap<str, arrow.DataType>> needs { Schemas, std.tasks.Tasks } {
+    for i in 0..FLUSH_ASKS {
+        if i > 0 { let _ = try std.tasks.sleep(std.time.Duration { ns: ASK_PAUSE_NS }) }
+        if Schemas.fixed(database, measurement, b, i > 0) is .Some(t) { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// Gives the columns of a flush their stored types. A value that does not fit becomes NULL, and a column that
+/// is stored as DECIMAL is left out. [[type_fault]] refuses such values, so only a replay has them.
+fn fit_types(mut b: Batch, fixed: std.BTreeMap<str, arrow.DataType>) -> Vec<Misfit> {
+    let out: Vec<Misfit> = []
+    if fixed.is_empty() { return out }
+    let kept: Vec<Column> = Vec.with_capacity(b.columns.len())
+    for c in move std.mem.take(mut b.columns) {
+        let .Some(t) = fixed.get_cloned(fold_name(c.name)) else { kept.push(move c); continue }
+        let decimal = t is .Decimal128 { .. }
+        let fits = !decimal && c.kind() is .Int
+        let m = Misfit { column: c.name.clone(), stored: sql_name(t), kind: c.kind(), nulled: if fits { 0 } else { c.values_left() }, cut: if fits && is_day(t) { c.parts_of_days() } else { 0 } }
+        if m.nulled > 0 || m.cut > 0 { out.push(move m) }
+        if decimal { continue }
+        if !fits {
+            c.values = .Int64(Vec.filled(b.time.len(), 0))
+            c.valid = .Some(Vec.filled(b.time.len(), false))
+        }
+        c.stored_as = .Some(move t)
+        kept.push(move c)
+    }
+    b.columns = move kept
+    out
+}
+
+priv fn note_misfits(database: str, measurement: str, list: [Misfit]) needs { std.Log } {
+    for m in list {
+        let fields: Vec<std.log.Field> = [.Str("database", database), .Str("measurement", measurement), .Str("column", m.column), .Str("stored_type", m.stored)]
+        if m.nulled > 0 {
+            fields.push(.Str("value_type", m.kind.label()))
+            fields.push(.Uint("values_nulled", m.nulled))
+            std.Log.error("Values that the column's stored type cannot hold are stored as NULL", fields)
+        } else {
+            fields.push(.Uint("values_truncated", m.cut))
+            std.Log.error("Values that are not midnight UTC go to a DATE column, which keeps only their day", fields)
+        }
+    }
+}
+
+/// Days since 1970 of a time in microseconds.
+fn day_of(us: i64) -> i32 { us.div_floor(DAY_US).to_i32() }
+
+/// Files that are asked for their types when the measurement has no usable schema file.
+priv const MOST_ASKED: u64 = 10
+/// What is read first of a file's end. Most footers are shorter.
+priv const TAIL_BYTES: u64 = 65_536
+priv const MOST_FOOTER: u64 = 134_217_728
+
+/// DATE, TIMESTAMP and DECIMAL columns of the newest data files. The newest one that has a column decides its type.
+fn newest_types(database: str, measurement: str) -> Vec<SchemaColumn> needs { storage.Storage, std.Log } fails { storage.Error } {
+    let tries: u64 = 0
+    loop {
+        match move (try look_for_types(database, measurement)) {
+            .Ok(v) => return v,
+            // A compaction or a delete took a file away.
+            .Err(e) => if e.kind == .ObjectNotFound && tries < 3 { tries += 1 } else { fail e },
+        }
+    }
+}
+
+priv fn look_for_types(database: str, measurement: str) -> Vec<SchemaColumn> needs { storage.Storage, std.Log } fails { storage.Error } {
+    let out: Vec<SchemaColumn> = []
+    let asked: u64 = 0
+    // Directories not yet looked at, the newest last.
+    let dirs: Vec<str> = ["$database/$measurement/"]
+    while !dirs.is_empty() {
+        let dir = dirs[dirs.len() - 1].clone()
+        dirs.truncate(dirs.len() - 1)
+        let level = storage.Storage.list_level(.Hot, dir)?
+        let files: Vec<str> = []
+        for f in level.files { if f.ends_with(".parquet") { files.push("$dir${last_part(f)}") } }
+        files.sort_by { x, y => y.cmp(x) }
+        for key in files {
+            if asked == MOST_ASKED { return out }
+            asked += 1
+            let types: Option<Vec<SchemaColumn>> = match read_footer(key)? { .Some(footer) => footer_types(footer), .None => .None }
+            let .Some(types) = move types else {
+                std.Log.warn("A data file has no readable footer; the types of its columns are not known", [.Str("file", key)])
+                continue
+            }
+            for t in types { if !out.any({ o => fold_name(o.name) == fold_name(t.name) }) { out.push(t.clone()) } }
+        }
+        let below: Vec<str> = []
+        for d in level.dirs {
+            let name = last_part(d)
+            // Only years, months, days and hours have data files.
+            if !name.is_empty() && !std.bytes.of_str(name).any({ b => b < '0' || b > '9' }) { below.push("$dir$name/") }
+        }
+        below.sort()
+        dirs.append_move(move below)
+    }
+    out
+}
+
+/// The footer of a Parquet file; `None` when it has none.
+priv fn read_footer(key: str) -> Option<Vec<u8>> needs { storage.Storage } fails { storage.Error } {
+    let .Some(size) = storage.Storage.size(.Hot, key)? else { fail storage.Error { kind: .ObjectNotFound, text: "$key is gone" } }
+    if size < 12 { return .None }
+    let tail = read_part(key, size - std.num.min(size, TAIL_BYTES), size)?
+    let n = tail.len()
+    if n < 8 || tail[n - 4..n] != b"PAR1" { return .None }
+    let len: u64 = 0
+    for i: u64 in 0..4 { len = len << 8 | tail[n - 5 - i].to_u64() }
+    if len > size - 12 || len > MOST_FOOTER { return .None }
+    if len + 8 <= n { return .Some(tail[n - 8 - len..n - 8].to_vec()) }
+    let whole = read_part(key, size - 8 - len, size - 8)?
+    if whole.len() == len { .Some(move whole) } else { .None }
+}
+
+priv fn read_part(key: str, from: u64, to: u64) -> Vec<u8> needs { storage.Storage } fails { storage.Error } {
+    let r = storage.Storage.open(.Hot, key, from.to_i64())?
+    let done = try {
+        let out: Vec<u8> = []
+        while out.len() < to - from {
+            let part = storage.Storage.next(mut r, to - from - out.len())?
+            if part.is_empty() { break }
+            out.append_move(move part)
+        }
+        out
+    }
+    storage.Storage.close(move r)
+    done?
+}
