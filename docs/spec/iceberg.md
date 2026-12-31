@@ -61,7 +61,7 @@ Entries that a commit takes over from an older manifest, and those it marks as d
 
 ## 4. Which files count
 
-The list has to be the one of Arc's queries. The loop that makes it is private in `pkg/query` today, and row delete and backup have copies that differ. So before slice 3 there is one public call in `pkg/compaction`, `current_files(prefix)`, which queries use as well: the listing, without what `OpenJobs.view` excludes (inputs of a compaction whose output is in place, files that a row delete has replaced, hidden files, outputs that are not valid yet), and with the same view before and after the listing.
+The list has to be the one of Arc's queries. The loop that makes it is private in `pkg/query` today, and row delete and backup have copies that differ. So before slice 4 there is one public call in `pkg/compaction`, `current_files(prefix)`, first for the export; queries, row delete and backup move to it later, one at a time: the listing, without what `OpenJobs.view` excludes (inputs of a compaction whose output is in place, files that a row delete has replaced, hidden files, outputs that are not valid yet), and with the same view before and after the listing.
 
 It fails, and the pass ends without a commit, when the view refuses and when storage lists nothing although there are files, for example behind a link. A name that cannot be a data file is reported beside the list, and for its day section 3 applies. None of these is ever read as "the files are gone".
 
@@ -90,7 +90,9 @@ All additions and removals of one UTC day go into the same commit. Days that onl
 
 Go deletes first and exports afterwards. Between the two, an external query of the current snapshot fails because a file is missing. The port turns that around **[diff]**: whoever removes files calls `Export.settle(measurement, limit)` when Arc's own queries no longer see them, and removes them afterwards. The call means only "run a pass of this measurement now and wait for it". It takes no list of paths: what counts is what the view says, so files that are shown again come back by themselves.
 
-- **The export must never keep Arc from freeing space or from obeying a delete.** The wait has a limit, after which the files are removed all the same and a line in the log names the table. The next pass repairs it. The call returns at once when the export is off, when the last pass of the table failed (a type conflict, a full disk), or when the disk gate is closed.
+- **The export must never keep Arc from freeing space or from obeying a delete.** The wait has a limit, after which the files are removed all the same and a line in the log names the table. The next pass repairs it. The call returns at once when the export is off, when the table is not exported, when its last pass failed (a type conflict, a full disk), when the disk gate is closed, and after a stop signal. A table that used up the time is remembered as failing until a pass of it works, so in the next run it takes no time from the others.
+- A delete that a person ordered (rows, a database, retention by hand) never fails because of the export.
+- `arc_iceberg_removed_unpublished_total` counts the files that went without a published version **[diff]**, beside the line in the log.
 - **What it waits for**: a pass whose view was taken after the call; one that runs already does not count. The answer says whether the current snapshot is without the hidden files. A day that waits (section 3) is a no.
 - **Limits**: a budget for a whole run and not for a call, because retention hides and deletes day by day, and compaction batch by batch. A run asks as often as it needs, until 30 seconds are used up; then it no longer waits. Retention shares them with its wait for queries. The background task, and the end of a cycle, which finish the jobs of all tables, have 10 seconds for a round: a table that did not make it is tried in the next round, and 30 seconds after its first try its files go.
 - **Locks**: the caller may hold its files (`FileLocks`). A pass never takes such a hold, and it never asks ingest for anything, so nobody waits in a circle. A database delete does not wait here at all, because ingest is sealed during it.
@@ -135,7 +137,7 @@ The backup of the port leaves the warehouse out today. It has to copy the metada
 3. The data is deleted.
 4. The row of step 1 goes, whether step 3 deleted everything or not, but only when step 2 is complete. Otherwise it stays, and step 2 is repeated before the next pass.
 
-When step 1 or 2 fails, or a running pass does not end in time, the delete is refused before ingest is sealed. The steps also run for a database without data (404) and with the export off, so that no old table waits for a new database of that name.
+A running pass is cancelled and not waited for beyond 10 seconds. When step 2 fails, the delete goes on all the same: the record of step 1 stays, no pass touches the database, and step 2 is repeated. When even the record cannot be written, the log says so, and the delete goes on too; then old metadata can be left, and the next pass of a table with that name treats it as section 6 says. The steps also run for a database without data (404) and with the export off, so that no old table waits for a new database of that name.
 
 After a crash the start repeats step 2 and then does step 4. If data is left, because the delete stopped half-way, Arc still shows the database, and the next pass makes a new table from what is there. A database that is created again gets a new `table-uuid`, in a directory without old versions.
 
@@ -177,9 +179,9 @@ service Export {
 
 1. **Format.** Avro, metadata, manifests, bounds. Fixtures: tables that Go Arc wrote, read by the port; tables that the port wrote, read by DuckDB and PyIceberg. Nothing in the server. This one decides whether the plan holds, so it comes first.
 2. **One table, with its whole life.** Create, add, remove, history, publishing, catalog rows, deleting old versions, sweeping and merging manifests, dropping, the table in section 6, and a crash at every step. Nothing in the server.
-3. **`current_files`**, one call for queries, export, row delete and backup. Agreed with the owners first.
-4. **The export in the server.** Config, timed pass, reserved names, database delete, metrics, and the calls of the flush. From here on it can be used. Removals still have Go's gap, which is an error for the reader and never wrong rows.
-5. **`settle`** in compaction, recovery and retention, and in row delete once it exists.
+3. **`current_files`** in `pkg/compaction`, built by its owner after the compaction's own work.
+4. **The export in the server.** Config, timed pass, reserved names, database delete, metrics, and the calls of the flush. From here on it can be used. Removals still have Go's gap, which is an error for the reader and never wrong rows. So `app/` does not offer it yet: `iceberg.enabled = true` stops the start with a text that says so.
+5. **`settle`** in compaction, recovery, retention and row delete. The server switches the export on when both readers have read a table after ingest, compaction, retention and a row delete.
 6. **Backup** of the metadata, and the pause after a restore. Until then the spec of the backup says that it is missing.
 
 ## 11. Tests
@@ -196,9 +198,9 @@ service Export {
 - Go Arc on the port's directory, and the port on Go's: the same table goes on, with the same `table-uuid`.
 - Damaged Avro and JSON files, with random bytes: an error, never the end of the server.
 
-## 12. Open questions
+## 12. Decided, and open
 
-1. `settle` (section 5) makes compaction and retention wait for the export. Is that fine for their owners, and are the limits right?
-2. `current_files` in `pkg/compaction`, used by queries too: who builds it?
-3. PyIceberg as the second reader, in a container and from PyPI. It is not a dependency of the server. In CI too, or only by hand? How strict DuckDB, PyIceberg, Spark and Trino are is not known yet; slice 1 finds out for the first two. The Java library behind Spark and Trino should read a table once before slice 4 is merged.
-4. DuckDB's extension comes from its extension server. May CI load it, pinned by version and checksum?
+- Publish first, then delete, with the limits of section 5.
+- PyIceberg is the second reader, in CI too, with pinned versions and hashes. DuckDB's extension is loaded by a script with a fixed SHA-256. Both only for tests.
+- A directory whose tables Go exported goes on with the same `table-uuid` and history. Where that is not possible, the start says why.
+- Open: how strict DuckDB, PyIceberg, Spark and Trino are. Slice 1 finds out for the first two. The Java library behind Spark and Trino should read a table once before slice 4 is merged.
