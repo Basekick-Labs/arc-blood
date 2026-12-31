@@ -1,0 +1,146 @@
+namespace arc
+
+/// One store on S3 from the settings, as the writes and as DuckDB need it. Both come from the same address,
+/// so a query cannot read in another place than the writes went to.
+///
+/// It has no `Show`: the keys are in it.
+struct StoreOnS3 {
+    store: arc_s3.S3Store
+    keys: arc_s3.Credentials
+    duck: query.ObjectStore
+    /// The certificates to trust instead of the system's, as an absolute path, or "".
+    ca_file: str
+}
+
+/// Reads the settings `<section>.s3_*`. Everything that shows without a network stops the start here.
+fn store_on_s3(s: arc_config.Settings, section: str, id: storage.StoreId, cwd: str) -> StoreOnS3 needs { std.sys.Env } fails { CannotStart } {
+    let bucket = trimmed(s, "$section.s3_bucket")
+    if bucket.is_empty() { fail bad("$section.s3_bucket is empty; set $section.s3_bucket") }
+    let prefix = storage.validate_object_prefix(s.text("$section.s3_prefix")) catch { e => fail bad("invalid $section.s3_prefix: ${e.text}") }
+    let place = arc_s3.Place {
+        bucket: bucket.clone(), aws_region: trimmed(s, "$section.s3_region"), endpoint: trimmed(s, "$section.s3_endpoint")
+        ssl: clear_switch("$section.s3_use_ssl", s.flag("$section.s3_use_ssl"), s.text("$section.s3_use_ssl"))?
+        path_style: s.flag("$section.s3_path_style")
+    }
+    let at = arc_s3.locate(place) catch { e => fail bad("$section: ${e.text}") }
+    let endpoint = duck_endpoint(at, bucket)
+    if endpoint.is_empty() { fail bad("$section.s3_endpoint has a path after the host, which queries cannot use") }
+    if proxy_for(at.https) is .Some(name) {
+        fail bad("the environment variable $name is set, and $section is on S3: queries would go through that proxy, and writes would not. Start the server without it")
+    }
+    let keys = keys_to(s, section)?
+    let ca = trimmed(s, "$section.s3_ca_cert_file")
+    let duck = query.ObjectStore {
+        scope: "s3://$bucket/$prefix", endpoint, aws_region: at.aws_region.clone(), https: at.https, in_path: at.in_path,
+        key_id: keys.key_id.clone(), secret: keys.secret.clone(), token: keys.token.clone(),
+    }
+    StoreOnS3 { store: arc_s3.S3Store { id, place, prefix }, keys, duck, ca_file: if ca.is_empty() || ca.starts_with("/") { ca } else { std.path.normalize("$cwd/$ca") } }
+}
+
+/// With one full stop.
+priv fn ended(text: str) -> str { if text.ends_with(".") { text.clone() } else { "$text." } }
+
+priv fn bad(text: str) -> CannotStart { CannotStart { text: "Failed to load config: $text" } }
+
+priv fn trimmed(s: arc_config.Settings, key: str) -> str { s.text(key).trim().clone() }
+
+/// The endpoint for DuckDB, which adds the bucket itself. "" when the address has more in its path.
+priv fn duck_endpoint(at: arc_s3.Address, bucket: str) -> str {
+    if at.in_path { return if at.base == "/$bucket" { at.host.clone() } else { "" } }
+    let first = "$bucket."
+    if at.base.is_empty() && at.host.starts_with(first) { at.host[first.len()..].clone() } else { "" }
+}
+
+/// The variable that names a proxy for these requests of DuckDB. It takes the names that curl knows; it can
+/// leave out `HTTP_PROXY`, because `query` empties that one.
+priv fn proxy_for(https: bool) -> Option<str> needs { std.sys.Env } {
+    let names: Vec<str> = if https { ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] } else { ["http_proxy", "all_proxy", "ALL_PROXY"] }
+    for name in names {
+        if std.sys.Env.var(name) is .Some(v) && !v.is_empty() { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// The keys, all from the settings or all from the environment: a token of one pair with the keys of
+/// another would only be refused by the store, much later.
+priv fn keys_to(s: arc_config.Settings, section: str) -> arc_s3.Credentials needs { std.sys.Env } fails { CannotStart } {
+    let (id, secret) = (trimmed(s, "$section.s3_access_key"), trimmed(s, "$section.s3_secret_key"))
+    if id.is_empty() != secret.is_empty() { fail bad("only one of $section.s3_access_key and $section.s3_secret_key is set; set both") }
+    if !id.is_empty() { return arc_s3.Credentials { key_id: id, secret } }
+    let (id, secret, token) = (from_env("AWS_ACCESS_KEY_ID"), from_env("AWS_SECRET_ACCESS_KEY"), from_env("AWS_SESSION_TOKEN"))
+    if id.is_empty() != secret.is_empty() { fail bad("only one of the environment variables AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY is set; set both") }
+    if id.is_empty() {
+        fail bad("there are no keys for $section: set $section.s3_access_key and $section.s3_secret_key, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment. This port of Arc cannot use the role of a machine or a pod, or an AWS profile, yet")
+    }
+    arc_s3.Credentials { key_id: id, secret, token }
+}
+
+priv fn from_env(name: str) -> str needs { std.sys.Env } { (std.sys.Env.var(name) ?? "").trim().clone() }
+
+/// The directory of the local storage. With the data on S3 there is none, and the locks of compaction are in
+/// its own directory.
+fn local_root(core: arc_config.Core, on_s3: bool) -> str { if on_s3 { core.compaction_temp_directory.clone() } else { core.storage_path.clone() } }
+
+/// The certificates in this file, instead of the system's.
+layer Roots(file: str): std.sys.TlsRoots needs { std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { .Pem { bytes: std.bytes.Bytes.from_vec(std.sys.Fs.read(file)?) } }
+}
+
+/// Opens the store on S3, tries it, and serves. `start.s3` is there.
+fn serve_on_s3(start: Start, licensed: Option<license.License>, db: duckdb.Db, signals: std.sys.SignalWatcher, tls_server: Option<tls.Server>) needs {
+    tls.Tls, license.Time, license.Gate, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
+    std.tasks.Tasks, std.Log, arc_log.Recent, arc_metrics.Metrics, server.LastLines, space.Native, duckdb.Native,
+} fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, sql.Error } {
+    let .Some(o) = start.s3 else { fail bad("there is no store on S3") }
+    if o.ca_file.is_empty() { return serve_with_store(start, o, licensed, db, signals, tls_server)? }
+    provide { Roots(o.ca_file) } { serve_with_store(start, o, licensed, db, signals, tls_server)? }
+}
+
+priv fn serve_with_store(start: Start, o: StoreOnS3, licensed: Option<license.License>, db: duckdb.Db, signals: std.sys.SignalWatcher, tls_server: Option<tls.Server>) needs {
+    tls.Tls, license.Time, license.Gate, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
+    std.tasks.Tasks, std.Log, arc_log.Recent, arc_metrics.Metrics, server.LastLines, space.Native, duckdb.Native,
+} fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, sql.Error } {
+    let place = o.store.place
+    // For the locks of compaction only.
+    let root = local_root(start.loaded.core, true)
+    std.sys.Fs.make_dir_all(root) catch { e => fail CannotStart { text: "Cannot use compaction.temp_directory $root, where locks are kept: ${e.kind.message()}" } }
+    try {
+        provide { http.DnsLookup, storage.Storage.Local([]) } {
+            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: !o.duck.https, allow_private_ips: true }), arc_s3.Keys.Fixed([(o.store.id, o.keys.clone())]) } {
+                provide { arc_s3.S3Storage([o.store.clone()], arc_s3.Pieces {}) } {
+                    std.Log.info("Storage backend initialized", [.Str("backend", "s3"), .Str("bucket", place.bucket), .Str("prefix", o.store.prefix), .Str("region", o.duck.aws_region), .Str("endpoint", o.duck.endpoint)])
+                    provide { storage.WriteOutcomes.Live } {
+                        provide { storage.Storage.Watched } { check_store_or_stop(signals, start.loaded.settings)? }
+                        // Below `Watched`, which would count the end of the upload as an error of the store.
+                        or_stop(signals, .Uploads, start.loaded.settings)?
+                        provide { storage.Storage.Watched } { serve_with_database(start, licensed, db, signals, tls_server)? }
+                    }
+                }
+            }
+        }
+    } catch {
+        storage.Error { text, .. } => fail CannotStart { text: "Cannot use the bucket ${place.bucket}: ${ended(text)}" }
+        _ => ?
+    }
+}
+
+/// Compaction with the data on S3 is not there yet: a job could lose rows when the store gives no clear answer.
+fn off_on_s3(move jobs: Option<compaction_api.UnitSettings>, on_s3: bool, mut warnings: Vec<arc_config.Warning>) -> Option<compaction_api.UnitSettings> {
+    if !on_s3 || jobs is .None { return move jobs }
+    warnings.push(arc_config.Warning { key: "compaction.enabled", value: "true", message: "compaction.enabled is on, but this port of Arc cannot compact files on S3 yet: files stay as they were written" })
+    .None
+}
+
+/// Whether the keys may list and end uploads. Without that right recovery would wait for ever after a lost answer.
+fn check_uploads(id: storage.StoreId) needs { storage.Storage } fails { CannotStart } {
+    let key = "${storage.WRITE_CHECK_ROOT}/uploads.probe"
+    try {
+        // With one that is open, so that it has to be ended.
+        let open = storage.Storage.begin(id, key, storage.WriteOpts {})?
+        let settled = try storage.Storage.settle(id, key)
+        storage.Storage.abort(move open)
+        settled?
+    } catch { storage.Error { text, .. } =>
+        fail CannotStart { text: "The storage does not let Arc list and end open uploads, which it needs after a crash (s3:PutObject, s3:ListBucketMultipartUploads and s3:AbortMultipartUpload): ${ended(text)}" }
+    }
+}
