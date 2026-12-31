@@ -29,7 +29,7 @@ This port sends no telemetry.
 
 ## Build
 
-There are no binary releases. You need macOS 15 or later on Apple Silicon, or Linux on x86-64 or arm64 with glibc, Clang 16 or later and the libstdc++ development files (`apt install clang libstdc++-13-dev unzip` on Ubuntu 24.04). On macOS, install the Xcode Command Line Tools.
+There are no binary releases. You need macOS 15 or later on Apple Silicon, or Linux with glibc 2.27 or later on x86-64 (Intel Haswell, AMD Zen or newer) or arm64, Clang 16 or later and the libstdc++ development files (`apt install clang libstdc++-13-dev unzip` on Ubuntu 24.04). On macOS, install the Xcode Command Line Tools.
 
 ```sh
 git clone https://github.com/Basekick-Labs/arc-blood && cd arc-blood
@@ -56,7 +56,7 @@ curl localhost:8000/health
 |---|---|
 | `app/` | The server: wiring, routes and the HTTP listener |
 | `pkg/` | One package per unit, such as `pkg/duckdb` |
-| `docs/spec/` | What each unit must do, taken from Go Arc |
+| `docs/spec/` | What each unit must do, taken from Go Arc (added with each unit) |
 | `scripts/` | Toolchain and library downloads, smoke test |
 
 [AGENTS.md](AGENTS.md) describes how the work is organised. It is written mostly by coding agents.
