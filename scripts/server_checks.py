@@ -7,6 +7,7 @@
 The parts run at the same time, each with its own server. Latency limits are wide, so that a busy
 machine passes; they catch a loop that waits for a client or a worker.
 """
+import atexit
 import json
 import os
 import resource
@@ -35,6 +36,8 @@ class Server:
     def __init__(self, host="127.0.0.1", workers=8, read=3000, write=3000, idle=5000, stop=10000, body=1 << 30, connections=10000, unknown=0, silent_log=False):
         args = [host, workers, read, write, idle, stop, body, connections, unknown] + ([CERTIFICATES] if TLS else [])
         self.process = subprocess.Popen([BINARY, *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # A check that fails must not leave its server behind.
+        atexit.register(self.process.kill)
         self.port = int(self.process.stderr.readline().split()[1])
         self.lines = []
         self.signalled = False
@@ -1107,6 +1110,20 @@ def tls_only():
     c = Client(s.port)
     c.request("/abort")
     ok("an answer that breaks off has no orderly end", c.rest()[1] == "SSLEOFError")
+    before = s.memory_mb()
+    c = Records(s.port)
+    c.write(b"GET /abort" + HOST + b"\r\n" + b"x")
+    c.write(*[b"x" * 16384] * 2000)
+    try:
+        c.push()
+    except OSError:
+        pass
+    grown = s.memory_mb() - before
+    ok("what follows a broken answer does not pile up", grown < 15, grown)
+    c = Records(s.port)
+    c.write(b"POST /echo HTTP/1.1\r\nHost: x\r\nX-Api-Key: good\r\nContent-Length: 20000\r\nConnection: close\r\n\r\n", *[b"%d" % (i % 10) for i in range(20000)])
+    c.push()
+    ok("a body with one byte in each record", c.rest()[0].endswith(b"0123456789" * 2000))
     c = Client(s.port)
     c.request("/drip/1", version="1.0")
     ok("a whole one over HTTP/1.0 has", c.rest()[1] == "closed")

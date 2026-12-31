@@ -131,6 +131,7 @@ The port's own rules:
 - What the client sent is decrypted only when the plain side would read it. Whole records that wait cause no event of the poller, so the loop asks for them before it waits.
 - An end in order sends `close_notify`. After half an answer it is left out, so that the client can tell; this matters most for HTTP/1.0, where the end of the connection ends the answer.
 - A `close_notify` from the client counts as the end of its side: requests that arrived before it are answered, and a running one is cancelled. Go Arc lets that one go on, although it cancels for the same end over plain HTTP.
+- A quiet connection keeps about 70 KB with TLS after a large answer, most of it in the library, and about 25 KB without TLS.
 - The key for writing changes after 2^23 records (RFC 8446, 5.5).
 
 ## 10. Shutdown (`server_shutdown.go`, `internal/shutdown/shutdown.go`)
