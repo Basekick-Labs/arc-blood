@@ -1,0 +1,275 @@
+/// `/api/v1/governance/*`, and the services of this unit.
+namespace governance
+
+const CREATE_POLICY: u32 = 1300
+const LIST_POLICIES: u32 = 1301
+const SHOW_POLICY: u32 = 1302
+const CHANGE_POLICY: u32 = 1303
+const DELETE_POLICY: u32 = 1304
+const SHOW_USAGE: u32 = 1305
+
+/// Go Arc has them only when `governance.enabled` is set and the license had the feature at the start.
+pub fn routes(mut b: server.Routes) fails { server.RouteError } {
+    b.add(.Post, "/api/v1/governance/policies", CREATE_POLICY, .Admin)?
+    b.add(.Get, "/api/v1/governance/policies", LIST_POLICIES, .Admin)?
+    b.add(.Get, "/api/v1/governance/policies/:token_id", SHOW_POLICY, .Admin)?
+    b.add(.Put, "/api/v1/governance/policies/:token_id", CHANGE_POLICY, .Admin)?
+    b.add(.Delete, "/api/v1/governance/policies/:token_id", DELETE_POLICY, .Admin)?
+    b.add(.Get, "/api/v1/governance/usage/:token_id", SHOW_USAGE, .Admin)?
+}
+
+/// The policies in `stored`, from [[stored_policies]] after [[migrate]], for the layers below. Open it once
+/// for the whole process: it counts.
+pub fn open_book(move settings: Settings, stored: Vec<Policy>) -> std.sync.Shared<Book> needs { arc_metrics.Metrics } {
+    arc_metrics.Metrics.set(arc_metrics.GOVERNANCE_POLICIES_ACTIVE, stored.len().to_i64())
+    std.sync.Shared.new(Book.of(move settings, stored))
+}
+
+/// When the layers have ended.
+pub fn close_book(move book: std.sync.Shared<Book>) {
+    std.sync.Shared.release_with(move book) { move b =>
+        let Book { kept, .. } = move b
+        let _ = std.sync.Mutex.into_inner(move kept)
+    }
+}
+
+pub shareable service Governance {
+    /// Whether `caller` may run a query now, which is counted then. Everything is allowed without a token
+    /// and while the license does not have the feature; nothing is counted then.
+    fn admit(caller: server.Caller) -> Verdict;
+}
+
+/// For a server without the feature.
+pub layer Governance.Off: Governance {
+    fn admit(_caller: server.Caller) -> Verdict { .Go { rows: 0, seconds: 0 } }
+}
+
+pub layer Governance.Live(book: std.sync.Shared<Book>): Governance needs { license.Gate, std.sys.Clock, std.Log, arc_metrics.Metrics } {
+    fn admit(caller: server.Caller) -> Verdict {
+        let .Token { identity } = caller else { return .Go { rows: 0, seconds: 0 } }
+        // Asked each time, because the license can end while the server runs.
+        if !license.Gate.allows(.QueryGovernance) { return .Go { rows: 0, seconds: 0 } }
+        let v = book.with(|b: Book| -> Verdict { b.admit(identity.id, std.sys.Clock.wall().ns) })
+        if v is .Wait { why, seconds, quota } {
+            arc_metrics.Metrics.add(if quota { arc_metrics.GOVERNANCE_QUOTA_EXHAUSTED } else { arc_metrics.GOVERNANCE_RATE_LIMITED }, 1)
+            std.Log.warn(if quota { "Query rejected: quota exhausted" } else { "Query rejected: rate limit exceeded" }, [.Int("token_id", identity.id), .Str("token_name", identity.name), .Str("reason", why), .Int("retry_after_sec", seconds)])
+        }
+        v
+    }
+}
+
+pub service Requests { fn handle(mut req: server.Request) -> server.Response; }
+
+/// For a server without the feature, which has none of the routes.
+pub layer Requests.Off: Requests { fn handle(mut _req: server.Request) -> server.Response { server.Response.error(404, "Not Found") } }
+
+pub layer Requests.Live(book: std.sync.Shared<Book>): Requests needs { license.Gate, sql.Db, std.sys.Clock, std.Log, arc_metrics.Metrics } {
+    fn handle(mut req: server.Request) -> server.Response {
+        if !license.Gate.allows(.QueryGovernance) { return refusal(403, "Query governance requires an enterprise license with the 'query_governance' feature enabled") }
+        book.with(|b: Book| -> server.Response { b.answer(req) })
+    }
+}
+
+priv fn refusal(status: u16, why: str) -> server.Response { server.Response.json(status, "{\"error\":${gocompat.json_str(std.bytes.of_str(why).view_of())},\"success\":false}") }
+
+priv const NO_POLICY: str = "No policy found for this token"
+
+priv fn Book.answer(b: Book, req: server.Request) -> server.Response needs { sql.Db, std.sys.Clock, std.Log, arc_metrics.Metrics } {
+    if req.route_id == LIST_POLICIES { return listed(b.policies()) }
+    if req.route_id == CREATE_POLICY { return b.answer_create(req) }
+    let .Some(id) = gocompat.atoi(req.param("token_id") ?? "") else { return refusal(400, "Invalid token_id") }
+    match req.route_id {
+        SHOW_POLICY => if b.policy(id) is .Some(p) { with_policy(200, p, true) } else { refusal(404, NO_POLICY) },
+        CHANGE_POLICY => b.answer_change(req, id),
+        DELETE_POLICY => match try b.delete(id) {
+            .Ok(true) => server.Response.json(200, "{\"message\":\"Policy deleted\",\"success\":true}"),
+            .Ok(false) => refusal(404, NO_POLICY),
+            .Err(e) => broke("delete", "Failed to delete policy", id, e),
+        },
+        _ => {
+            let (holds, used) = b.usage(id, std.sys.Clock.wall().ns)
+            let w = gocompat.JsonWriter.new()
+            w.begin_object()
+            w.key(b"policy")
+            if holds is .Some(p) { put_policy(mut w, p) } else { w.null() }
+            end_scoped(mut w, { mut w => {
+                w.key(b"usage")
+                put_usage(mut w, id, used)
+            } })
+            server.Response.json(200, w.finish())
+        },
+    }
+}
+
+priv fn broke(what: str, shown: str, id: i64, e: sql.Error) -> server.Response needs { std.Log } {
+    std.Log.error("Failed to $what governance policy", [.Str("error", std.text.show(e)), .Int("token_id", id)])
+    refusal(500, shown)
+}
+
+priv fn Book.answer_create(b: Book, req: server.Request) -> server.Response needs { sql.Db, std.sys.Clock, std.Log, arc_metrics.Metrics } {
+    let asked = asked_policy(req) catch { gocompat.BadBody { message } => return refusal(400, "Invalid request body: $message") }
+    if asked.token_id <= 0 { return refusal(400, "token_id is required and must be positive") }
+    if b.is_platform(asked.token_id) { return refusal(403, FOR_THE_PLATFORM) }
+    if asked.limits.has_negative() { return refusal(400, BELOW_ZERO) }
+    match try b.create(asked.clone()) {
+        .Ok(.Some(p)) => with_policy(201, p, false),
+        .Ok(.None) => refusal(409, "A policy already exists for this token"),
+        .Err(e) => broke("create", "Failed to create policy", asked.token_id, e),
+    }
+}
+
+/// A token without a policy is a 404 also when the body is wrong.
+priv fn Book.answer_change(b: Book, req: server.Request, id: i64) -> server.Response needs { sql.Db, std.sys.Clock, std.Log, arc_metrics.Metrics } {
+    if b.is_platform(id) { return refusal(403, FOR_THE_PLATFORM) }
+    if b.policy(id) is .None { return refusal(404, NO_POLICY) }
+    let asked = asked_policy(req) catch { gocompat.BadBody { message } => return refusal(400, "Invalid request body: $message") }
+    if asked.limits.has_negative() { return refusal(400, BELOW_ZERO) }
+    match try b.change(Policy { token_id: id, ..asked }) {
+        .Ok(.Some(p)) => with_policy(200, p, false),
+        .Ok(.None) => refusal(404, NO_POLICY),
+        .Err(e) => broke("update", "Failed to update policy", id, e),
+    }
+}
+
+priv const FOR_THE_PLATFORM: str = "token 'arc-platform' is managed by the platform (auth.platform_token) and cannot be given a governance policy through the API"
+priv const BELOW_ZERO: str = "Limit values must be non-negative (0 = unlimited)"
+
+priv fn Book.is_platform(b: Book, id: i64) -> bool { b.settings.platform_id != 0 && id == b.settings.platform_id }
+
+fn Limits.has_negative(l: Limits) -> bool { l.per_minute < 0 || l.per_hour < 0 || l.queries_per_hour < 0 || l.queries_per_day < 0 || l.rows < 0 || l.seconds < 0 }
+
+/// The policy in a body. Its times count for nothing, but they have to be times.
+priv fn asked_policy(req: server.Request) -> Policy fails { gocompat.BadBody } {
+    let body = gocompat.parse_body(req.header("content-type") ?? "", req.body.view_of(), "governance.Policy", [
+        gocompat.BodyField { name: "id", go_name: "ID", kind: .Int64 },
+        gocompat.BodyField { name: "token_id", go_name: "TokenID", kind: .Int64 },
+        gocompat.BodyField { name: "token_name", go_name: "TokenName", kind: .Str },
+        gocompat.BodyField { name: "rate_limit_per_minute", go_name: "RateLimitPerMinute", kind: .Int },
+        gocompat.BodyField { name: "rate_limit_per_hour", go_name: "RateLimitPerHour", kind: .Int },
+        gocompat.BodyField { name: "max_queries_per_hour", go_name: "MaxQueriesPerHour", kind: .Int },
+        gocompat.BodyField { name: "max_queries_per_day", go_name: "MaxQueriesPerDay", kind: .Int },
+        gocompat.BodyField { name: "max_rows_per_query", go_name: "MaxRowsPerQuery", kind: .Int },
+        gocompat.BodyField { name: "max_scan_duration_sec", go_name: "MaxScanDurationSec", kind: .Int },
+    ])?
+    check_times(std.text.from_utf8_lossy(req.body.view_of()))?
+    Policy {
+        id: 0, token_id: whole(body, "token_id"), token_name: body.str("token_name") ?? "", created_at: "", updated_at: "",
+        limits: Limits { per_minute: whole(body, "rate_limit_per_minute"), per_hour: whole(body, "rate_limit_per_hour"), queries_per_hour: whole(body, "max_queries_per_hour"), queries_per_day: whole(body, "max_queries_per_day"), rows: whole(body, "max_rows_per_query"), seconds: whole(body, "max_scan_duration_sec") },
+    }
+}
+
+priv fn whole(b: gocompat.Body, name: str) -> i64 { b.i64(name) ?? 0 }
+
+/// For a body that [[gocompat.parse_body]] took. A form has no times that Go would read.
+priv fn check_times(body: str) fails { gocompat.BadBody } {
+    let json = body.trim()
+    if !json.starts_with("{") { return }
+    for (key, value) in gocompat.json_parts(json) {
+        let name = std.bytes.of_str(key)
+        if !(gocompat.json_key_matches(name.view_of(), b"created_at") || gocompat.json_key_matches(name.view_of(), b"updated_at")) || value == "null" { continue }
+        if !value.starts_with("\"") { fail gocompat.BadBody { message: "Time.UnmarshalJSON: input is not a JSON string" } }
+        let text = value[1..value.len() - 1].clone()
+        if !is_rfc3339(text) { fail gocompat.BadBody { message: "parsing time \"$text\" as \"2006-01-02T15:04:05Z07:00\": cannot parse \"$text\" as \"2006\"" } }
+    }
+}
+
+/// Whether Go takes a text in JSON for a time.
+fn is_rfc3339(text: str) -> bool {
+    let b = std.bytes.of_str(text)
+    if b.len() < 20 || b[4] != '-' || b[7] != '-' || b[10] != 'T' || b[13] != ':' || b[16] != ':' { return false }
+    let (century, year, month, day) = (two_digits(text, 0), two_digits(text, 2), two_digits(text, 5), two_digits(text, 8))
+    if century < 0 || year < 0 || month < 1 || month > 12 || day < 1 { return false }
+    let leap = year % 4 == 0 && (year != 0 || century % 4 == 0)
+    let days = match month { 2 => if leap { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+    if day > days || !is_below(two_digits(text, 11), 24) || !is_below(two_digits(text, 14), 60) || !is_below(two_digits(text, 17), 60) { return false }
+    let at: u64 = 19
+    if b[at] == '.' {
+        at += 1
+        while at < b.len() && b[at] >= '0' && b[at] <= '9' { at += 1 }
+        if at == 20 { return false }
+    }
+    if at + 1 == b.len() { return b[at] == 'Z' }
+    at + 6 == b.len() && (b[at] == '+' || b[at] == '-') && b[at + 3] == ':' && is_below(two_digits(text, at + 1), 24) && is_below(two_digits(text, at + 4), 60)
+}
+
+priv fn is_below(n: i64, end: i64) -> bool { n >= 0 && n < end }
+
+/// The number of two digits at `at`, or -1.
+priv fn two_digits(text: str, at: u64) -> i64 {
+    let (a, b) = (text.byte(at), text.byte(at + 1))
+    if a < '0' || a > '9' || b < '0' || b > '9' { return -1 }
+    ((a - '0') * 10 + (b - '0')).to_i64()
+}
+
+/// Ends an object that says whose policies these are: this server's, as there is no cluster.
+priv fn end_scoped(mut w: gocompat.JsonWriter, more: |mut gocompat.JsonWriter| -> ()) {
+    w.key(b"scope")
+    w.str(b"node")
+    w.key(b"success")
+    w.bool(true)
+    more(mut w)
+    w.end_object()
+}
+
+priv fn listed(all: Vec<Policy>) -> server.Response {
+    let w = gocompat.JsonWriter.new()
+    w.begin_object()
+    w.key(b"count")
+    w.u64(all.len())
+    w.key(b"policies")
+    w.begin_array()
+    for p in all { put_policy(mut w, p) }
+    w.end_array()
+    end_scoped(mut w, { mut _w => {} })
+    server.Response.json(200, w.finish())
+}
+
+priv fn with_policy(status: u16, p: Policy, scoped: bool) -> server.Response {
+    let w = gocompat.JsonWriter.new()
+    w.begin_object()
+    w.key(b"policy")
+    put_policy(mut w, p)
+    if scoped { end_scoped(mut w, { mut _w => {} }) } else {
+        w.key(b"success")
+        w.bool(true)
+        w.end_object()
+    }
+    server.Response.json(status, w.finish())
+}
+
+priv fn put_policy(mut w: gocompat.JsonWriter, p: Policy) {
+    let l = p.limits
+    w.begin_object()
+    w.key(b"id")
+    w.i64(p.id)
+    w.key(b"token_id")
+    w.i64(p.token_id)
+    if !p.token_name.is_empty() { put_text(mut w, b"token_name", p.token_name) }
+    for (name, n) in [("rate_limit_per_minute", l.per_minute), ("rate_limit_per_hour", l.per_hour), ("max_queries_per_hour", l.queries_per_hour), ("max_queries_per_day", l.queries_per_day), ("max_rows_per_query", l.rows), ("max_scan_duration_sec", l.seconds)] {
+        w.key(std.bytes.of_str(name).view_of())
+        w.i64(n)
+    }
+    put_text(mut w, b"created_at", p.created_at)
+    put_text(mut w, b"updated_at", p.updated_at)
+    w.end_object()
+}
+
+priv fn put_usage(mut w: gocompat.JsonWriter, id: i64, u: Usage) {
+    w.begin_object()
+    for (name, n) in [("token_id", id), ("queries_this_hour", u.hour_used), ("queries_this_day", u.day_used)] {
+        w.key(std.bytes.of_str(name).view_of())
+        w.i64(n)
+    }
+    put_text(mut w, b"hour_reset_at", gocompat.rfc3339_nano(u.hour_ends))
+    put_text(mut w, b"day_reset_at", gocompat.rfc3339_nano(u.day_ends))
+    w.key(b"rate_limit_remaining_per_minute")
+    w.i64(u.minute_left)
+    w.key(b"rate_limit_remaining_per_hour")
+    w.i64(u.hour_left)
+    w.end_object()
+}
+
+priv fn put_text(mut w: gocompat.JsonWriter, key: [u8], text: str) {
+    w.key(key)
+    w.str(std.bytes.of_str(text).view_of())
+}

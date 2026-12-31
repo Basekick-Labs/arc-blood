@@ -1,0 +1,180 @@
+namespace governance
+
+layer server.Handler.Limits: server.Handler needs { Requests } {
+    fn routes(mut b: server.Routes) fails { server.RouteError } { routes(mut b)? }
+    fn handle_inline(mut _req: server.Request) -> server.Response { server.Response.empty(599) }
+    fn handle(mut req: server.Request) -> server.Response { Requests.handle(mut req) }
+}
+
+/// Has the license for this unit while `on` is 1.
+priv layer Licensed(on: std.sync.Shared<std.sync.Atomic<i64>>): license.Gate {
+    fn allows(feature: license.Feature) -> bool { feature == .QueryGovernance && on.with({ a => a.load(.SeqCst) }) == 1 }
+    fn writes_stopped() -> bool { false }
+    fn phase() -> Option<license.Phase> { .None }
+}
+
+priv fn asked(method: str, path: str, kind: str, body: str) -> (i64, str) needs { server.Handler, server.Gate } fails { server.RouteError, std.NotFound } {
+    let all = server.collect_routes()?
+    let type_line = if kind.is_empty() { "" } else { "Content-Type: $kind\r\n" }
+    let .Some(req) = server.Request.parse("$method /api/v1/governance$path HTTP/1.1\r\nHost: x\r\n${type_line}Content-Length: ${body.len()}\r\n\r\n", body) else { fail std.NotFound {} }
+    defer req.release()
+    let r = server.call(all, mut req)
+    (r.status.to_i64(), std.text.from_utf8_lossy(r.body.view_of()))
+}
+
+/// The answer with `T` for each time.
+priv fn timeless(text: str) -> str {
+    let out = ""
+    let first = true
+    for part in std.text.split(text, ":\"20") {
+        if first { out.push(part) } else { out.push(":\"T${part[(part.find("\"") ?? part.len())..]}") }
+        first = false
+    }
+    out
+}
+
+test "the routes answer as Go does" {
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    defer on.release_atomic()
+    provide { std.sys.Host, std.Log.Null, arc_metrics.Metrics.Live, sql.sqlite.Memory, server.Gate.Open, Licensed(on) } {
+        migrate()?
+        migrate()?
+        let book = open_book(Settings { defaults: Limits {} }, stored_policies()?)
+        defer close_book(move book)
+        provide { Requests.Live(book), server.Handler.Limits } {
+            for (method, path, body, kind, status, answer) in governance_golden() {
+                let (is, text) = asked(method, path, kind, body)?
+                assert ("$method $path $body", is, timeless(text)) == ("$method $path $body", status, answer.clone())
+            }
+            // A new start reads what was stored.
+            let _ = asked("POST", "/policies", "application/json", "{\"token_id\":7,\"token_name\":\"n\",\"max_rows_per_query\":2}")?
+            assert [(p.token_id, p.token_name.clone(), p.limits.rows) for p in stored_policies()?] == [(51, "", 0), (7, "", 2)]
+            assert arc_metrics.Metrics.get(arc_metrics.GOVERNANCE_POLICIES_ACTIVE) == 2
+            let (_, listed) = asked("GET", "/policies", "", "")?
+            assert listed.starts_with("{\"count\":2,\"policies\":[{\"id\":7,\"token_id\":7,\"token_name\":\"n\",") && listed.ends_with("}],\"scope\":\"node\",\"success\":true}")
+            // The license ends: every route says so, and nothing changes.
+            on.with({ a => a.store(0, .SeqCst) })
+            for (method, path) in [("GET", "/policies"), ("POST", "/policies"), ("GET", "/policies/7"), ("PUT", "/policies/7"), ("DELETE", "/policies/7"), ("GET", "/usage/7")] {
+                assert asked(method, path, "application/json", "{\"token_id\":8}")? == (403, "{\"error\":\"Query governance requires an enterprise license with the 'query_governance' feature enabled\",\"success\":false}")
+            }
+            assert stored_policies()?.len() == 2
+        }
+    }
+}
+
+/// Lets nobody in who has to be an administrator.
+layer server.Gate.NoLimitAdmin: server.Gate {
+    fn authenticate(_req: server.Request) -> server.Verdict { .Continue { caller: .AuthOff } }
+    fn authorize(access: server.Access, _req: server.Request) -> Option<server.Response> { if access is .Admin { .Some(server.Response.empty(403)) } else { .None } }
+}
+
+test "every route is for administrators" {
+    provide { server.Gate.NoLimitAdmin, Requests.Off } { provide { server.Handler.Limits } {
+        for (method, path) in [("GET", "/policies"), ("POST", "/policies"), ("GET", "/policies/7"), ("PUT", "/policies/7"), ("DELETE", "/policies/7"), ("GET", "/usage/7")] { assert ("$method $path", asked(method, path, "", "")?.0) == ("$method $path", 403) }
+    } }
+}
+
+test "the token of the platform gets no policy, and its stored one can go" {
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    defer on.release_atomic()
+    provide { std.sys.Host, std.Log.Null, arc_metrics.Metrics.Live, sql.sqlite.Memory, server.Gate.Open, Licensed(on) } {
+        migrate()?
+        assert store_new(3, Limits { rows: 1 })? == .Some(1) && store_new(3, Limits {})? is .None
+        let book = open_book(Settings { defaults: Limits { rows: 5 }, platform_id: 3 }, stored_policies()?)
+        defer close_book(move book)
+        provide { Requests.Live(book), server.Handler.Limits } {
+            let no = "{\"error\":\"token 'arc-platform' is managed by the platform (auth.platform_token) and cannot be given a governance policy through the API\",\"success\":false}"
+            assert asked("POST", "/policies", "application/json", "{\"token_id\":3}")? == (403, no.clone())
+            assert asked("POST", "/policies", "application/json", "{\"token_id\":3,\"max_rows_per_query\":-1}")? == (403, no.clone())
+            assert asked("PUT", "/policies/3", "application/json", "{")? == (403, no.clone())
+            assert asked("DELETE", "/policies/3", "", "")?.0 == 200
+            assert asked("DELETE", "/policies/3", "", "")?.0 == 404
+            let (_, text) = asked("GET", "/usage/3", "", "")?
+            assert text.starts_with("{\"policy\":{\"id\":0,\"token_id\":3,\"rate_limit_per_minute\":0,\"rate_limit_per_hour\":0,\"max_queries_per_hour\":0,\"max_queries_per_day\":0,\"max_rows_per_query\":5,\"max_scan_duration_sec\":0,\"created_at\":\"0001-01-01T00:00:00Z\",\"updated_at\":\"0001-01-01T00:00:00Z\"},")
+        }
+    }
+}
+
+priv fn token(id: i64) -> server.Caller { .Token { identity: server.Identity { id, name: "t$id", permissions: ["read"] } } }
+
+test "a query counts only with a license, a token and a limit" {
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    defer on.release_atomic()
+    let free: Verdict = .Go { rows: 0, seconds: 0 }
+    provide { std.sys.Host, std.Log.Null, arc_metrics.Metrics.Live, sql.sqlite.Memory, Licensed(on) } {
+        migrate()?
+        let _ = store_new(1, Limits {})?
+        let _ = store_new(2, Limits { per_minute: 1, seconds: 9 })?
+        let book = open_book(Settings { defaults: Limits { queries_per_day: 1, rows: 4 } }, stored_policies()?)
+        defer close_book(move book)
+        provide { Governance.Live(book) } {
+            on.with({ a => a.store(0, .SeqCst) })
+            for id: i64 in 1..4 { assert Governance.admit(token(id)) == free }
+            on.with({ a => a.store(1, .SeqCst) })
+            for _ in 0..3 { assert Governance.admit(.AuthOff) == free && Governance.admit(.Anonymous) == free && Governance.admit(token(1)) == free }
+            assert Governance.admit(token(2)) == .Go { rows: 0, seconds: 9 } && Governance.admit(token(2)) is .Wait { .. }
+            // The defaults are for each token on its own.
+            for id: i64 in 3..5 { assert Governance.admit(token(id)) == .Go { rows: 4, seconds: 0 } && Governance.admit(token(id)) is .Wait { .. } }
+            assert arc_metrics.Metrics.get(arc_metrics.GOVERNANCE_RATE_LIMITED) == 1 && arc_metrics.Metrics.get(arc_metrics.GOVERNANCE_QUOTA_EXHAUSTED) == 2
+            // Asking for the use of a token keeps nothing about it.
+            let _ = book.with(|b: Book| -> (Option<Policy>, Usage) { b.usage(77, 0) })
+            assert book.with(|b: Book| -> u64 { b.kept.with(|mut k: Kept| -> u64 { k.meters.len() }) }) == 3
+            // Without its policy it starts again.
+            assert book.with(|b: Book| -> bool { (try b.delete(2)) is .Ok(true) })
+            assert Governance.admit(token(2)) == .Go { rows: 4, seconds: 0 }
+        }
+    }
+}
+
+priv fn count_allowed(tries: i64) -> i64 needs { Governance } {
+    let n: i64 = 0
+    for _ in 0..tries { if Governance.admit(token(1)) is .Go { .. } { n += 1 } }
+    n
+}
+
+test "queries at the same time are counted one by one" {
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    defer on.release_atomic()
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live, Licensed(on) } {
+        let book = open_book(Settings { defaults: Limits { per_hour: 30 } }, [])
+        defer close_book(move book)
+        provide { Governance.Live(book) } {
+            let sum = scope {
+                let (a, b, c, d) = (fork { count_allowed(50) }, fork { count_allowed(50) }, fork { count_allowed(50) }, fork { count_allowed(50) })
+                a.join_ok() + b.join_ok() + c.join_ok() + d.join_ok()
+            }
+            assert sum == 30
+        }
+    }
+}
+
+test "a policy that the database does not take is not used" {
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    defer on.release_atomic()
+    provide { std.sys.Host, std.Log.Null, arc_metrics.Metrics.Live, sql.sqlite.Memory, server.Gate.Open, Licensed(on) } {
+        migrate()?
+        let _ = store_new(1, Limits { rows: 1 })?
+        let book = open_book(Settings { defaults: Limits {} }, stored_policies()?)
+        defer close_book(move book)
+        sql.exec_script("ALTER TABLE governance_policies RENAME TO away")?
+        provide { Requests.Live(book), server.Handler.Limits } {
+            for (method, path, what) in [("POST", "/policies", "create"), ("PUT", "/policies/1", "update"), ("DELETE", "/policies/1", "delete")] {
+                assert asked(method, path, "application/json", "{\"token_id\":2,\"max_rows_per_query\":9}")? == (500, "{\"error\":\"Failed to $what policy\",\"success\":false}")
+            }
+            assert [(p.token_id, p.limits.rows) for p in book.with(|b: Book| -> Vec<Policy> { b.policies() })] == [(1, 1)]
+            // A row that is gone: no change, and the server forgets its copy when asked to delete it.
+            sql.exec_script("ALTER TABLE away RENAME TO governance_policies; DELETE FROM governance_policies")?
+            assert asked("PUT", "/policies/1", "application/json", "{\"max_rows_per_query\":9}")?.0 == 404
+            assert asked("DELETE", "/policies/1", "", "")?.0 == 404
+            assert asked("GET", "/policies/1", "", "")?.0 == 404
+        }
+        // Go stores such numbers too, and then does not start the feature.
+        sql.exec_script("INSERT INTO governance_policies (token_id, max_rows_per_query) VALUES (5, 'many')")?
+        assert (try stored_policies()) is .Err(_)
+    }
+}
+
+test "times in a body have to be times" {
+    for t in ["2020-01-01T00:00:00Z", "2020-02-29T23:59:59.5+14:00", "2000-02-29T00:00:00-00:00", "0000-01-01T00:00:00Z", "9999-12-31T23:59:59.123456789123Z"] { assert ("$t", is_rfc3339(t)) == ("$t", true) }
+    for t in ["", "x", "2020-01-01", "2020-01-01T00:00:00", "2020-01-01 00:00:00Z", "2021-02-29T00:00:00Z", "1900-02-29T00:00:00Z", "2020-13-01T00:00:00Z", "2020-00-01T00:00:00Z", "2020-04-31T00:00:00Z", "2020-01-00T00:00:00Z", "2020-01-01T24:00:00Z", "2020-01-01T00:60:00Z", "2020-01-01T00:00:60Z", "2020-01-01T00:00:00.Z", "2020-01-01T00:00:00z", "2020-01-01T00:00:00+24:00", "2020-01-01T00:00:00+0100", "2020-01-01T00:00:00Z ", "é020-01-01T00:00:00Z", "2020-01-01T00:00:00+01:60"] { assert ("$t", is_rfc3339(t)) == ("$t", false) }
+}
