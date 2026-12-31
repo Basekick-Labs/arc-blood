@@ -93,7 +93,7 @@ The format and its warnings are in arc_tle.md. 1 to 4 and 8 of section 2 are the
 | 10 | no satellite | 400 `no valid TLE records found in file`, with ` (warnings: [<w1> <w2> ...])` if there are any |
 | 11 | no write permission | 403 as in section 2 |
 | 12 | 18b to 18d of section 2; a TLE import does not wait for a write slot | the same |
-| 13 | a write fails before any row is written | 18 of section 2a; the prefix for other failures is `failed to ingest measurement "<m>": ` **[R]** |
+| 13 | a write fails before any row is written | 400 `<why>` for the content; 503 as 18 of section 2a when the database is being deleted or the log refuses it; else 500 `failed to ingest measurement "<m>": <why>` **[R]** |
 | 14 | 20 and 21 of section 2 | the same |
 | 15 | success | 200 `{"result":{"database","measurement","satellite_count","rows_imported","parse_warnings","duration_ms"},"status":"ok"}`; `parse_warnings` only if there are any |
 
