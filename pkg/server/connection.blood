@@ -7,9 +7,9 @@ fn http_config(o: Options, max_body: u64) -> http.Config {
     http.Config { max_body, max_head: MAX_HEAD, max_headers: MAX_HEAD, idle_ms: 1_000_000_000_000 }
 }
 
-fn new_slot(fd: i32, gen: u32, now: u64, o: Options) -> Slot {
+fn new_slot(fd: i32, gen: u32, now: u64, o: Options, locked: bool) -> Slot {
     Slot {
-        fd, gen, stage: .Head, conn: http.Conn.open(http_config(o, o.max_body), now), max_body: o.max_body, req: .None, body: std.bytes.Bytes.new(), head: .None,
+        fd, gen, stage: if locked { .Shaking } else { .Head }, secure: new_secure(if locked { .Shaking } else { .Plain }), cut: false, conn: http.Conn.open(http_config(o, o.max_body), now), max_body: o.max_body, req: .None, body: std.bytes.Bytes.new(), head: .None,
         head_end: 0, keep: true, http10: false, head_only: false, cors: .Off, early: false, unread: false, watch: false, held: std.sys.Interest.empty(),
         tx: std.bytes.Bytes.new(), sent: 0, next: std.bytes.Bytes.new(), opened_ms: now, answered: false, quiet: true, until_ms: after(now, o.read_ms), write_until_ms: NEVER,
         auth_from_ms: 0, pending: .None, mute: false, over: false, notes: [], due: false, ended: false,
@@ -26,18 +26,19 @@ fn drop_pending(move p: Pending, reason: Option<CancelReason>) {
 }
 
 /// Closes the connection and lets go of everything it holds. A running handler sees its cancel flag.
-fn drop_slot(move s: Slot) needs { std.sys.Net } {
-    let Slot { fd, req, pending, .. } = move s
+fn drop_slot(move s: Slot) needs { std.sys.Net, tls.Tls } {
+    let Slot { fd, req, pending, secure, .. } = move s
     if move req is .Some(r) { r.release() }
     if move pending is .Some(p) { drop_pending(move p, .Some(.ClientGone)) }
+    drop_secure(move secure)
     if fd >= 0 { close_raw(fd) }
 }
 
 /// Queues an answer. The connection stays open only when the request and the answer allow it.
 fn queue(mut s: Slot, move r: Response, t: Turn, o: Options, bare: bool) {
     let keep = s.keep && !r.close && !s.unread && !t.stopping
-    if s.tx.len() == s.sent { s.write_until_ms = after(t.now, o.write_ms) }
-    s.next = write_answer(mut s.tx, move r, t.date, Framing { keep, bare, head_only: s.head_only, http10: s.http10, cors: s.cors })
+    if !s.unsent() { s.write_until_ms = after(t.now, o.write_ms) }
+    s.next = write_answer(mut s.tx, move r, t.date, Framing { keep, bare, head_only: s.head_only, http10: s.http10, secure: s.secure.shield != .Plain, cors: s.cors })
     s.answered = true
     if keep { next_request(mut s, t, o) } else { s.stage = .Last }
 }
@@ -66,7 +67,12 @@ priv fn forget_request(mut s: Slot) { if std.mem.take(mut s.req) is .Some(r) { r
 
 priv fn next_request(mut s: Slot, t: Turn, o: Options) {
     s.stage = .Head
-    s.quiet = !s.conn.owed()
+    s.quiet = !s.owed()
+    // Many quiet connections must not each keep the buffer of a large body.
+    if s.conn.rx.cap() > 16_384 && !s.conn.owed() {
+        s.conn.rx = std.bytes.Bytes.new()
+        s.conn.at = 0
+    }
     s.until_ms = after(t.now, if s.quiet { o.idle_ms } else { o.read_ms })
     s.head_only = false
     s.http10 = false
@@ -75,18 +81,19 @@ priv fn next_request(mut s: Slot, t: Turn, o: Options) {
 }
 
 /// Moves a connection as far as it can go now. False means it must be closed.
-fn drive(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: Options) -> bool needs { Handler, Gate, arc_metrics.Metrics, std.sys.Clock, std.sys.Net } {
+fn drive(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: Options) -> bool
+    needs { Handler, Gate, arc_metrics.Metrics, Door, tls.Tls, std.sys.Clock, std.sys.Net }
+{
     // One connection may not keep the loop from the others, however fast its client is.
     let bytes: u64 = 0
     let steps: u64 = 0
     while true {
-        while s.sent < s.tx.len() {
-            match write_raw(s.fd, s.tx, s.sent) {
+        while s.unsent() {
+            match send(mut s) {
                 .Moved { n } => {
-                    s.sent += n
                     bytes += n
                     s.write_until_ms = after(t.now, o.write_ms)
-                    if bytes >= MAX_BYTES && s.sent < s.tx.len() {
+                    if bytes >= MAX_BYTES && s.unsent() {
                         shop.again(id)
                         return true
                     }
@@ -109,9 +116,25 @@ fn drive(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: Options) 
         }
         steps += 1
         match s.stage {
+            .Shaking => match shake(mut s.secure) {
+                .More => if !s.unsent() { return !s.ended }
+                .Done => {
+                    // The handshake had its own time, as in Go Arc.
+                    s.stage = .Head
+                    s.quiet = s.secure.raw.is_empty()
+                    s.until_ms = after(t.now, o.read_ms)
+                }
+                .Failed => {
+                    // The client gets time to read the alert.
+                    s.unread = true
+                    s.stage = .Last
+                }
+            }
             .Last => {
+                // An answer that broke off ends without this, so that the client can tell.
+                if !s.cut && say_goodbye(mut s.secure) { continue }
                 // Closing with bytes unread would reset the connection, and the client could lose the answer.
-                if !s.unread && !s.conn.owed() { return false }
+                if !s.unread && !s.owed() { return false }
                 shut_raw(s.fd)
                 s.stage = .Linger
                 s.until_ms = t.now + LINGER_MS
@@ -122,6 +145,11 @@ fn drive(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: Options) 
             .Working => if !collect(mut s, t, o) { return true }
             // After the end of input, what has arrived is still served, but nothing can follow it.
             .Head => if !read_head(mut s, id, shop, routes, t, o) {
+                match more(mut s, t, o) {
+                    .Yes => continue
+                    .Broken => return false
+                    .No => {}
+                }
                 if !s.ended { return true }
                 // Empty lines alone are no request.
                 if only_breaks(s.conn.rx.view_range(s.conn.at, s.conn.rx.len())) { return false }
@@ -129,6 +157,11 @@ fn drive(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: Options) 
             }
             .Body => match s.conn.take_body_chunk(http_config(o, s.max_body), mut s.body, t.now) {
                 .NeedMore => {
+                    match more(mut s, t, o) {
+                        .Yes => continue
+                        .Broken => return false
+                        .No => {}
+                    }
                     if !s.ended { return true }
                     refuse_with(mut s, fault(400, "unexpected EOF"), t, o)
                 }
@@ -139,6 +172,25 @@ fn drive(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: Options) 
         }
     }
     true
+}
+
+@derive(Copy)
+priv enum More { Yes, No, Broken }
+
+/// Decrypts what has arrived but was held back. No event tells about it.
+priv fn more(mut s: Slot, t: Turn, o: Options) -> More needs { std.sys.Net, tls.Tls } {
+    let got = unseal(mut s)
+    if got.failed { return .Broken }
+    if got.plain && s.stage is .Head { begin_reading(mut s, t, o) }
+    if got.ended { s.ended = true }
+    if got.plain || got.ended { .Yes } else { .No }
+}
+
+/// The first bytes of a request are here: it has to be whole within the read time.
+priv fn begin_reading(mut s: Slot, t: Turn, o: Options) {
+    if !s.quiet { return }
+    if s.answered { s.until_ms = after(t.now, o.read_ms) }
+    s.quiet = false
 }
 
 priv fn only_breaks(bytes: [u8]) -> bool {
@@ -230,7 +282,7 @@ priv fn take_part(mut s: Slot, move part: Part, t: Turn, o: Options) {
         .Start { response, trailers } => {
             // HTTP/1.0 has no chunks: the end of the connection ends the answer.
             s.keep = s.keep && !response.close && !s.http10
-            write_stream_head(mut s.tx, response, trailers, t.date, Framing { keep: s.keep && !t.stopping, bare: false, head_only: s.head_only, http10: s.http10, cors: s.cors })
+            write_stream_head(mut s.tx, response, trailers, t.date, Framing { keep: s.keep && !t.stopping, bare: false, head_only: s.head_only, http10: s.http10, secure: s.secure.shield != .Plain, cors: s.cors })
             s.answered = true
             // A HEAD request has all it gets, and so has an answer without a body. The handler shall
             // not work on for nobody: its writes fail from now on.
@@ -247,7 +299,10 @@ priv fn take_part(mut s: Slot, move part: Part, t: Turn, o: Options) {
             if !s.http10 { write_end(mut s.tx, trailers) }
             end_stream(mut s, s.keep, t, o)
         }
-        .Abort => end_stream(mut s, false, t, o)
+        .Abort => {
+            s.cut = true
+            end_stream(mut s, false, t, o)
+        }
     }
 }
 
@@ -327,7 +382,7 @@ priv fn start_body(mut s: Slot, id: u64, shop: Shop, t: Turn, o: Options) {
     let .Some(head) = s.head else { return }
     // The time a worker needed for the token is not the client's.
     if s.stage is .Auth && s.until_ms != NEVER { s.until_ms = std.u64.saturating_add(s.until_ms, t.now - s.auth_from_ms) }
-    let nothing_yet = s.conn.rx.len() - s.conn.at == s.head_end
+    let nothing_yet = s.secure.raw.is_empty() && s.conn.rx.len() - s.conn.at == s.head_end
     s.body = std.bytes.Bytes.new()
     s.stage = .Body
     match s.conn.begin_body_stream(http_config(o, s.max_body), head, s.head_end, t.now) {
@@ -390,17 +445,17 @@ priv fn hand_out(mut s: Slot, id: u64, shop: Shop, t: Turn, head_only: bool, too
     if t.cancelled { cancel.cancel(.Stopping) }
     if std.mem.replace(mut s.pending, .Some(Pending { done: move done, parts: move parts, cancel: move cancel })) is .Some(old) { drop_pending(move old, .None) }
     // Bytes that are already here belong to the next request: the client is still there.
-    s.watch = !head_only && !s.conn.owed()
+    s.watch = !head_only && !s.owed()
     shop.hand_out(Job { conn: id, head_only, too_long, req: move req, out: move out })
 }
 
 fn wants(s: Slot) -> std.sys.Interest {
-    let writing = s.sent < s.tx.len()
+    let writing = s.unsent()
     let reading = match s.stage {
         // Not while requests that have arrived still wait for their turn, or the client could fill
         // the memory with them. What is left of one head is shorter than this.
         .Head => !writing && !s.ended && s.conn.rx.len() - s.conn.at < MAX_HEAD
-        .Body => !writing && !s.ended
+        .Body | .Shaking => !writing && !s.ended
         .Working => s.watch
         .Linger => true
         .Auth => false
@@ -413,16 +468,13 @@ fn wants(s: Slot) -> std.sys.Interest {
 }
 
 /// Reads once. False when the connection is over.
-fn on_readable(mut s: Slot, t: Turn, o: Options) -> bool needs { std.sys.Net } {
-    match read_raw(s.fd, mut s.conn.rx, READ_MAX) {
+fn on_readable(mut s: Slot, t: Turn, o: Options) -> bool needs { std.sys.Net, tls.Tls } {
+    match receive(mut s) {
         .Moved { .. } => {
             match s.stage {
                 .Working => { s.watch = false }
                 .Linger => { s.conn.rx.truncate(s.conn.at) }
-                .Head => if s.quiet {
-                    if s.answered { s.until_ms = after(t.now, o.read_ms) }
-                    s.quiet = false
-                }
+                .Head => begin_reading(mut s, t, o)
                 _ => {}
             }
             true
@@ -452,14 +504,14 @@ const SEND_MAX: u64 = 262_144
 enum Late { No, Close, Timeout }
 
 fn lateness(s: Slot, t: Turn) -> Late {
-    if s.sent < s.tx.len() { return if t.now >= s.write_until_ms { .Close } else { .No } }
+    if s.unsent() { return if t.now >= s.write_until_ms { .Close } else { .No } }
     match s.stage {
-        .Head => {
+        .Head | .Shaking => {
             if t.stopping {
                 // A client that has never sent anything may be about to: it gets 5 seconds.
                 if s.quiet && (s.answered || t.now >= s.opened_ms + 5_000 || t.now >= t.grace_until) { return .Close }
             }
-            if t.now < s.until_ms { .No } else if s.quiet && s.answered { .Close } else { .Timeout }
+            if t.now < s.until_ms { .No } else if s.quiet && s.answered || s.stage is .Shaking { .Close } else { .Timeout }
         }
         .Body => if t.now >= s.until_ms { .Timeout } else { .No }
         .Linger => if t.now >= s.until_ms { .Close } else { .No }
