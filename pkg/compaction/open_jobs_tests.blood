@@ -1,0 +1,138 @@
+namespace compaction
+
+const OUT: str = "db/cpu/2026/03/01/out.parquet"
+const REC: str = "_compaction_state/daily/db/job1.json"
+
+fn put(key: str, bytes: u64) needs { storage.Storage } fails { storage.Error } {
+    storage.Storage.write(.Hot, key, Vec.filled(bytes, 1u8))?
+}
+
+fn record_of(size: i64) needs { storage.Storage } fails { storage.Error } {
+    let _ = write_manifest(Manifest {
+        output_path: OUT, output_size: size, input_files: [input_key(0), input_key(1)], database: "db", measurement: "cpu",
+        partition_path: "db/cpu/2026/03/01", partition_time: std.time.Timestamp { ns: 0 }, tier: "daily",
+        created_at: std.time.Timestamp { ns: 0 }, job_id: "job1",
+    })?
+}
+
+test "a view follows a job from its start to its end" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())), OpenJobs.Live } {
+            put(input_key(0), 1)?
+            put(input_key(1), 1)?
+            assert OpenJobs.view("db/cpu/") == OpenView { excluded: [], changes: 0 } && !OpenJobs.is_open("db/cpu/")
+            // The job was given a third file, which it did not merge.
+            OpenJobs.begin(OUT, REC, [input_key(0), input_key(1), input_key(2)])
+            assert OpenJobs.view("db/cpu/") == OpenView { excluded: [], changes: 1 } && OpenJobs.is_open("db/cpu/")
+            // Another measurement, also one whose name begins the same way.
+            assert OpenJobs.view("db/cpu2/").changes == 0 && !OpenJobs.is_open("db/cpu2/") && !OpenJobs.is_open("db/mem/")
+            record_of(5)?
+            assert OpenJobs.view("db/cpu/").excluded.is_empty()
+            put(OUT, 5)?
+            assert OpenJobs.view("db/cpu/") == OpenView { excluded: [input_key(0), input_key(1)], changes: 1 }
+            // A sync does not forget a job that runs.
+            assert OpenJobs.sync().is_empty() && OpenJobs.is_open("db/cpu/")
+            storage.Storage.delete(.Hot, input_key(0))?
+            storage.Storage.delete(.Hot, input_key(1))?
+            storage.Storage.delete(.Hot, REC)?
+            let generation = OpenJobs.generation()
+            OpenJobs.finish(OUT)
+            assert OpenJobs.view("db/cpu/") == OpenView { excluded: [], changes: 2 } && !OpenJobs.is_open("db/cpu/")
+            assert OpenJobs.generation() > generation
+        }
+    }
+}
+
+test "a job that did not end well stays open until recovery" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())), OpenJobs.Live } {
+            put(input_key(0), 1)?
+            put(input_key(1), 1)?
+            OpenJobs.begin(OUT, REC, [input_key(0), input_key(1)])
+            record_of(5)?
+            put(OUT, 5)?
+            assert OpenJobs.view("db/cpu/").excluded == [input_key(0), input_key(1)]
+            // It could not make the output durable, and wrote that down. Recovery would delete the output.
+            record_of(i64.MAX)?
+            OpenJobs.finish(OUT)
+            assert OpenJobs.view("db/cpu/") == OpenView { excluded: [OUT], changes: 2 }
+            // Whether the inputs are all there decides, so without an answer to that nothing is sure.
+            provide { Blind } { assert output_counts(OpenJob { output: OUT, record: REC, inputs: [input_key(0)], size: .Some(4), running: false }, 5) is .None }
+            // With an input gone, only the output has its rows.
+            storage.Storage.delete(.Hot, input_key(0))?
+            assert OpenJobs.view("db/cpu/").excluded == [input_key(0), input_key(1)]
+            storage.Storage.delete(.Hot, REC)?
+            assert OpenJobs.sync().is_empty() && !OpenJobs.is_open("db/cpu/")
+            assert OpenJobs.view("db/cpu/") == OpenView { excluded: [], changes: 3 }
+        }
+    }
+}
+
+test "a new process finds the jobs of the last one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())), OpenJobs.Live } {
+            put(input_key(0), 1)?
+            put(OUT, 5)?
+            record_of(5)?
+            put("_compaction_state/daily/db/broken.json", 3)?
+            assert OpenJobs.sync().is_empty()
+            assert OpenJobs.view("db/cpu/") == OpenView { excluded: [input_key(0), input_key(1)], changes: 1 }
+            // Nothing has changed, so nothing counts as a change.
+            let generation = OpenJobs.generation()
+            assert OpenJobs.sync().is_empty() && OpenJobs.generation() == generation
+        }
+    }
+}
+
+test "manifests that cannot be read leave their database open" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local(store_at(dir.path())) } {
+            record_of(5)?
+            put(OUT, 5)?
+            provide { Unreadable(true), OpenJobs.Live } {
+                assert OpenJobs.sync().len() == 1
+                assert OpenJobs.is_open("db/cpu/") && OpenJobs.is_open("db/mem/") && !OpenJobs.is_open("db2/cpu/")
+                assert OpenJobs.view("db/cpu/") == OpenView { excluded: [], changes: 0, unread: true } && !OpenJobs.view("db2/cpu/").unread
+                // A job that starts now: its output is there, and its manifest cannot be read.
+                OpenJobs.begin(OUT, REC, [input_key(0)])
+                assert OpenJobs.view("db/cpu/") == OpenView { excluded: [input_key(0)], changes: 1, failed: true, unread: true }
+            }
+            provide { Unreadable(false), OpenJobs.Live } {
+                assert OpenJobs.sync().len() == 1 && OpenJobs.is_open("db2/cpu/") && OpenJobs.view("db2/cpu/").unread
+            }
+            provide { Silent, OpenJobs.Live } {
+                assert OpenJobs.sync().is_empty()
+                assert OpenJobs.view("db/cpu/") == OpenView { excluded: [], changes: 1, failed: true }
+            }
+        }
+    }
+}
+
+/// A store that does not say how large a file is.
+layer Silent: storage.Storage needs { storage.Storage } {
+    fn size(_on: storage.StoreId, _key: str) -> Option<u64> fails { storage.Error } { fail storage.Error { kind: .Other, text: "no answer" } }
+    ..
+}
+
+/// A store that cannot read any object, or, without `lists`, cannot even list them.
+layer Unreadable(lists: bool): storage.Storage needs { storage.Storage } {
+    fn list_keys(on: storage.StoreId, prefix: str) -> Vec<str> fails { storage.Error } {
+        if !lists { fail storage.Error { kind: .Other, text: "no answer" } }
+        storage.Storage.list_keys(on, prefix)?
+    }
+    fn read(_on: storage.StoreId, _key: str) -> Vec<u8> fails { storage.Error } { fail storage.Error { kind: .Other, text: "no answer" } }
+    ..
+}
+
+layer Blind: storage.Storage needs { storage.Storage } {
+    fn exists(_on: storage.StoreId, _key: str) -> bool fails { storage.Error } { fail storage.Error { kind: .Other, text: "no answer" } }
+    ..
+}

@@ -178,12 +178,12 @@ Optional: `error`, `misfiled_inputs`, `manifest_path`. The parent adds `metrics`
 - **The child keeps `{storage}/.compaction-jobs.lock` locked (shared) while it runs.** The kernel frees the lock when it ends in any way. It is next to the data because the temporary directory can be another one after a restart.
 - **A stop** is SIGTERM, SIGINT, or, with `stop_at_eof`, the end of the input, which means that the parent is gone. It is heeded during the merge and before the manifest is written, and the outcome is `stopped`. After that the job goes on to its end.
 - **The parent kills the child** (SIGKILL) at the time limit or when it is told to stop. The limit also counts while the child does not read its request. That is not a failure to retry: the outcome is `Stopped`, or `Failed` with `open` when a manifest is there.
-- **After any end without a result the parent looks at storage.** If there is a manifest of this job or for one of its files, or storage cannot say, the job is `open`: its output may be there. An open job is never split or tried again before recovery. Without a manifest and without any of the files, the job had finished: the outcome is `Merged`, with the output and the sizes unknown. The parent then removes the job's temporary directory.
+- **After any end without a result the parent looks at storage.** If there is a manifest of this job or for one of its files, or storage cannot say, the job is `open`: its output may be there. An open job is never split or tried again before recovery. Without a manifest and without any of the files, the job had finished: the outcome is `Merged`, and the byte counts of the inputs are missing. The parent then removes the job's temporary directory.
 - `run_split` splits as section 8 says, under one hold for all parts. It ends at the first job that failed for good, was stopped, was held or is open.
 
 **When the server dies and its child does not.** The hold in `FileLocks` died with the server. So a new server gives no hold, to anyone, until the lock file was free once. Recovery, jobs, DELETE and retention wait for the old child this way, and get `Busy` when it takes longer than they can wait. A child that hangs for ever blocks them for ever, and has to be killed by hand (`arc compact --job-stdin` in the list of processes); the reason in `Busy` names it. Two servers on one storage are not supported. Neither is a network file system without `flock`.
 
-Kills are tested on a real child in `pkg/compaction_crash`: at each call that writes, syncs, renames or removes a file; and with a child that hangs in each of them until its server dies or its time is over. Every row is counted afterwards. CI runs these. Kills at random moments, which also hit DuckDB's own writes, are run by hand.
+Kills are tested on a real child in `pkg/compaction_crash`: at each call that writes, syncs, renames or removes a file; and with a child that hangs in each of them until its server dies or its time is over. Every row is counted afterwards, and also as a query sees it: while the child hangs, and after a kill before recovery. CI runs these. Kills at random moments, which also hit DuckDB's own writes, are run by hand.
 
 ## 6. The job
 
@@ -346,7 +346,19 @@ Role gate and compactor lease (503 bodies `A/compaction.go:100-116`, plus `role_
 - It works within one process and is empty after a restart. So whoever rewrites or deletes files also asks `unfinished_files(prefix)`, once it has the hold, and leaves the files alone when that names one of them or fails. It names what crashed jobs left for recovery, and fails when a manifest of that database cannot be parsed or names no usable files.
 - That failure ends when recovery parks the manifest. A broken manifest directly under `_compaction_state/` belongs to no database: it fails the call for all of them until a recovery without a list of databases parks it.
 
-- Query and Iceberg: `OpenJobs.ExcludedFor(prefix)`, `Open(prefix)`, `Generation()`. Must be filled from surviving manifests **before** the first query (`cmd/arc/main.go:4421`), else interrupted jobs double count.
+**`OpenJobs`** tells queries which files to leave out while a job is not over. The app provides `OpenJobs.Live` once, or `OpenJobs.None` when compaction is off.
+
+- `view("db/measurement/")` gives an `OpenView`:
+  - `excluded`: storage keys. Once a job's output is in storage, these are its inputs. When the output has another size than the manifest records and all inputs are there, it is the output, since recovery would delete it.
+  - `changes`: goes up when a job of the measurement starts or ends.
+  - `failed`: storage did not answer, so rows may count twice. It passes.
+  - `unread`: a manifest of the database could not be read at the last `sync`. It lasts until a later one can.
+- A query takes the view before it runs, and again when DuckDB has listed the files. If they differ, it starts again. A job that publishes in between shows in the second view, because each view looks for the outputs in storage. Go Arc looks once.
+- `is_open` says that an answer must not be cached. `generation` is for a cache of planned statements.
+- `run_in_child` calls `begin` and `finish`. It chooses the name of the output and sends it as `output_name`, so that queries know it before the file exists.
+- `sync` reads all manifests. It runs before the first query, or else interrupted jobs count twice, and after each recovery.
+- Open: the query unit does not use it yet. No job may run in the server before it does.
+
 - Query: a "compaction finished" callback to clear caches.
 - Iceberg: "measurement compacted" callback. Edge sync: eligibility check, consumed-inputs and output callbacks, namespace expander.
 
@@ -368,7 +380,7 @@ Role gate and compactor lease (503 bodies `A/compaction.go:100-116`, plus `role_
 - **JSON:** the shared encoder is `pkg/gocompat`.
 - **Cron:** `schedule` differs from robfig (`?`, `@daily`, Sunday as 7, day matching, `TZ=`), so the port has its own `pkg/cron`, with time zones read from the system. See `cron.md`.
 - **DuckDB:** each job opens its own database through `pkg/duckdb`, outside the query sandbox.
-- **OpenJobs**, agreed with the query unit: `excluded_for(prefix)`, `is_open(prefix)`, `generation()`. The prefix is `db/measurement/`, and keys are storage keys. `excluded_for` names a job's inputs only once its output is in storage, so `is_open` can be true while it returns nothing.
+- **OpenJobs**, agreed with the query unit: section 11.
 
 ## 13. Slices
 

@@ -1,0 +1,242 @@
+/// Which files a query has to leave out while a job is not over.
+namespace compaction
+
+/// What a query over one measurement has to know about its unfinished jobs.
+@derive(Eq, Show)
+pub struct OpenView {
+    /// Storage keys to leave out. Usually none.
+    pub excluded: Vec<str>,
+    /// Counts the changes of the measurement's jobs.
+    pub changes: u64,
+    /// Storage did not answer, so `excluded` can be wrong and rows can count twice. Try again later.
+    pub failed: bool = false,
+    /// The last `sync` could not read a manifest of this database, or not list them. It may be that
+    /// of a job whose rows are there twice. This lasts until a `sync` can read it.
+    pub unread: bool = false,
+}
+
+/// An output is in storage before the inputs are deleted, so for a moment, or until recovery after a
+/// crash, each row is there twice. A query gets every row once when it does this:
+///
+/// 1. Ask for the `view` of each measurement it reads, and leave out the files in `excluded`.
+/// 2. Once DuckDB has listed the files, ask again. When an answer is another one, start again.
+///
+/// The second look is needed because a job can publish between the first one and DuckDB's listing.
+/// Two equal views mean that this did not happen: each view looks for the outputs in storage itself.
+/// A job deletes its first input only after its output is there, and an entry goes, with a higher
+/// `changes`, only after the last input has gone. `changes` never goes down while the process runs.
+///
+/// When a view cannot be sure, it says so in `failed` or `unread`, and `is_open` is true.
+///
+/// Provide it once for the whole process.
+pub shareable service OpenJobs {
+    /// `measurement` is `database/name/`.
+    fn view(measurement: str) -> OpenView;
+    /// Whether a job of this measurement is not over, or may not be. An answer read now must not be
+    /// cached: files appear and disappear without any other sign.
+    fn is_open(measurement: str) -> bool;
+    /// Changes with every change of the set of jobs, for a cache of planned statements.
+    fn generation() -> u64;
+
+    /// Before a job can write anything: `output` is the key it will publish under, `record` that of
+    /// its manifest.
+    fn begin(output: str, record: str, inputs: Vec<str>);
+    /// When the job has ended in any way and no process of it runs any more.
+    fn finish(output: str);
+    /// Reads all manifests, and forgets the jobs that recovery has settled. Call it before the first
+    /// query, and after each recovery. Returns the manifests that could not be read, with the reason:
+    /// their databases count as open until a later call can read them. No job may end meanwhile, so
+    /// call it with a hold on everything, or before the first job.
+    fn sync() -> Vec<str>;
+}
+
+priv struct OpenJob {
+    output: str,
+    record: str,
+    /// Until the manifest is read these are all files that the job was given.
+    inputs: Vec<str>,
+    /// From the manifest. `.None` until it is read.
+    size: Option<i64> = .None,
+    running: bool,
+}
+
+priv struct OpenSet {
+    jobs: Vec<OpenJob>,
+    changes: std.BTreeMap<str, u64>,
+    generation: u64,
+    /// The databases of manifests that could not be read. An empty name stands for all.
+    unknown: Vec<str>,
+}
+
+priv fn OpenSet.changed(mut s: OpenSet, output: str) {
+    s.generation += 1
+    let m = measurement_of(output)
+    let n = (s.changes.get_cloned(m) ?? 0) + 1
+    s.changes.insert(m, n)
+}
+
+/// `database/name/` of a key.
+priv fn measurement_of(key: str) -> str {
+    let parts = key.split("/")
+    if parts.len() < 2 { return key.clone() }
+    "${parts[0]}/${parts[1]}/"
+}
+
+pub layer OpenJobs.Live: OpenJobs needs { storage.Storage } {
+    let set: std.sync.Shared<std.sync.Mutex<OpenSet>> = std.sync.Shared.new_mutex(new_open_set())
+
+    fn view(measurement: str) -> OpenView {
+        // Storage is asked without the lock.
+        let (jobs, changes, unread) = set.with_mutex { mut s =>
+            (s.jobs.filter { j => j.output.starts_with(measurement) }, s.changes.get_cloned(measurement) ?? 0, s.is_unread(measurement))
+        }
+        let failed = false
+        let excluded: Vec<str> = []
+        for j in jobs {
+            let job = j.clone()
+            let size: u64 = match try storage.Storage.size(.Hot, job.output) {
+                .Ok(.Some(n)) => n,
+                // Then the inputs are read.
+                .Ok(.None) => continue,
+                .Err(_) => {
+                    failed = true
+                    continue
+                },
+            }
+            if job.size is .None {
+                match try read_if_there(job.record) {
+                    // The inputs are gone too.
+                    .Ok(.None) => continue,
+                    .Ok(.Some(body)) => if Manifest.decode(body) is .Some(m) {
+                        job.inputs = m.input_files.clone()
+                        job.size = .Some(m.output_size)
+                        set.with_mutex { mut s => s.replace(job) }
+                    },
+                    .Err(_) => failed = true,
+                }
+            }
+            match output_counts(job, size) {
+                .Some(true) => for f in job.inputs { excluded.push(f.clone()) },
+                .Some(false) => excluded.push(job.output.clone()),
+                .None => failed = true,
+            }
+        }
+        excluded.sort()
+        OpenView { excluded, changes, failed, unread }
+    }
+
+    fn is_open(measurement: str) -> bool {
+        set.with_mutex { mut s =>
+            let open = s.is_unread(measurement)
+            for j in s.jobs { if j.output.starts_with(measurement) { open = true } }
+            open
+        }
+    }
+
+    fn generation() -> u64 { set.with_mutex { mut s => s.generation } }
+
+    fn begin(output: str, record: str, inputs: Vec<str>) {
+        set.with_mutex { mut s =>
+            s.jobs.push(OpenJob { output: output.clone(), record: record.clone(), inputs: inputs.clone(), running: true })
+            s.changed(output)
+        }
+    }
+
+    fn finish(output: str) {
+        let found = set.with_mutex { mut s => s.jobs.filter { j => j.output == output } }
+        for j in found {
+            // Read again: a job that could not publish safely has changed its manifest.
+            let left: Option<OpenJob> = match try read_if_there(j.record) {
+                .Ok(.None) => .None,
+                .Ok(.Some(body)) => .Some(job_of(j.record, body) ?? OpenJob { running: false, ..j.clone() }),
+                .Err(_) => .Some(OpenJob { running: false, ..j.clone() }),
+            }
+            set.with_mutex { mut s =>
+                s.jobs = s.jobs.filter { o => o.output != output }
+                if left is .Some(job) { s.jobs.push(job.clone()) }
+                s.changed(output)
+            }
+        }
+    }
+
+    fn sync() -> Vec<str> {
+        let failed: Vec<str> = []
+        let unknown: Vec<str> = []
+        let found: Vec<OpenJob> = []
+        let keys = list_manifests() catch { storage.Error { text, .. } => {
+            set.with_mutex { mut s => s.unknown = [""]; s.generation += 1 }
+            return ["$MANIFEST_DIR/: $text"]
+        } }
+        for key in keys {
+            match try read_if_there(key) {
+                .Ok(.None) => {},
+                // One that is broken names no file. Recovery parks it.
+                .Ok(.Some(body)) => if job_of(key, body) is .Some(job) { found.push(job.clone()) },
+                .Err(e) => {
+                    failed.push("$key: ${e.text}")
+                    unknown.push(database_in_key(key))
+                },
+            }
+        }
+        set.with_mutex { mut s =>
+            let kept = s.jobs.filter { j => j.running || unknown.contains(database_in_key(j.record)) }
+            for j in s.jobs { if !has_output(kept, j.output) && !has_output(found, j.output) { s.changed(j.output) } }
+            for f in found {
+                if has_output(kept, f.output) { continue }
+                if !has_output(s.jobs, f.output) { s.changed(f.output) }
+                kept.push(f.clone())
+            }
+            if s.unknown != unknown { s.generation += 1 }
+            s.jobs = kept
+            s.unknown = unknown
+        }
+        failed
+    }
+}
+
+priv fn OpenSet.is_unread(s: OpenSet, measurement: str) -> bool {
+    for d in s.unknown { if d.is_empty() || measurement.starts_with("$d/") { return true } }
+    false
+}
+
+priv fn new_open_set() -> OpenSet { OpenSet { jobs: [], changes: std.BTreeMap.new(), generation: 0, unknown: [] } }
+
+priv fn OpenSet.replace(mut s: OpenSet, job: OpenJob) {
+    for i: u64 in 0..s.jobs.len() { if s.jobs[i].output == job.output && s.jobs[i].size is .None { s.jobs[i] = job.clone() } }
+}
+
+priv fn has_output(jobs: [OpenJob], output: str) -> bool {
+    for j in jobs { if j.output == output { return true } }
+    false
+}
+
+priv fn job_of(record: str, body: [u8]) -> Option<OpenJob> {
+    let .Some(m) = Manifest.decode(body) else { return .None }
+    .Some(OpenJob { output: m.output_path.clone(), record: record.clone(), inputs: m.input_files.clone(), size: .Some(m.output_size), running: false })
+}
+
+/// Whether the output stands for the inputs, by the rule of recovery: with another size than the
+/// manifest records, recovery deletes it while all inputs are there. Once one is gone, only the
+/// output can have its rows. `.None` when storage does not tell.
+priv fn output_counts(job: OpenJob, size: u64) -> Option<bool> needs { storage.Storage } {
+    // Not read, or broken: the files that the job was given hold all that it merged.
+    let .Some(recorded) = job.size else { return .Some(true) }
+    if recorded <= 0 || size.to_i64() == recorded { return .Some(true) }
+    for f in job.inputs {
+        match try storage.Storage.exists(.Hot, f) {
+            .Ok(there) => if !there { return .Some(true) },
+            .Err(_) => return .None,
+        }
+    }
+    .Some(false)
+}
+
+/// For a server that runs no jobs.
+pub layer OpenJobs.None: OpenJobs {
+    fn view(_measurement: str) -> OpenView { OpenView { excluded: [], changes: 0 } }
+    fn is_open(_measurement: str) -> bool { false }
+    fn generation() -> u64 { 0 }
+    fn begin(_output: str, _record: str, _inputs: Vec<str>) {}
+    fn finish(_output: str) {}
+    fn sync() -> Vec<str> { [] }
+}
