@@ -291,6 +291,14 @@ class Metrics(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 prom.prometheus(bad)
 
+    def test_durations(self):
+        for kind, good, bad in (("seconds", ["0", "0.0003"], ["4321.5", "-1", "1e-3"]), ("ms", ["0", "4"], ["4.25", "0.004", "60001"])):
+            for raw, want in [(r, True) for r in good] + [(r, False) for r in bad]:
+                self.assertEqual(conform.KINDS[kind](float(raw), raw, 0, None), want, (kind, raw))
+        for kind, good, bad in (("sql_seconds", [0.0, 0.01], [61.0, -1.0, 1]), ("sql_ms", [0.0, 4.0], [0.004, 4, 60001.0])):
+            for v, want in [(v, True) for v in good] + [(v, False) for v in bad]:
+                self.assertEqual(conform.KINDS[kind](v), want, (kind, v))
+
     def test_ready_polls(self):
         text = """arc_http_requests_total %d
 arc_http_requests_error_total %d
