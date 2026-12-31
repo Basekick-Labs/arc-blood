@@ -1,0 +1,462 @@
+namespace arc_import
+
+/// What the scripted buffer saw, and what it does.
+priv struct Script {
+    log: Vec<str>
+    /// Writes that pass before `fail` happens, `times` times.
+    after: u64
+    times: u64
+    fail: Option<ingest.WriteError>
+    flush: Option<str>
+    pace: Option<str> = .None
+    /// `pace` does not return by itself, and `waits` says that it was called.
+    hold: bool = false
+    waits: bool = false
+    /// Notes only how many rows a write has.
+    short: bool = false
+}
+
+
+priv fn quiet() -> Script { Script { log: [], after: 0, times: 0, fail: .None, flush: .None } }
+
+priv fn counting() -> Script {
+    let s = quiet()
+    s.short = true
+    s
+}
+
+priv fn described(b: ingest.Batch) -> str {
+    let out = "${b.time}"
+    for c in b.columns {
+        let v = match c.values { .Int64(v) => "$v", .Double(v) => "$v", .Boolean(v) => "$v", .String(v) => "$v", _ => "?" }
+        out.push(" ${c.name}=$v")
+        if c.valid is .Some(m) { out.push("$m") }
+    }
+    out
+}
+
+/// Notes what an import does, and fails as the script says.
+priv layer Scripted(seen: std.sync.Shared<std.sync.Mutex<Script>>): ingest.Buffer needs { ingest.Schemas, std.tasks.Tasks } {
+    fn enter(_database: str) fails { ingest.WriteError } { fail ingest.WriteError.Closing }
+    fn leave(_database: str) {}
+    fn seal(_database: str, _budget_ns: u64) -> ingest.Seal fails { ingest.FlushError } { fail ingest.FlushError { message: "not here" } }
+    fn unseal(move seal: ingest.Seal, _gone: bool) { ingest.Seal.end_for_test(move seal) }
+    fn write(_database: str, _measurement: str, move _batch: ingest.Batch) fails { ingest.WriteError } { fail ingest.WriteError.Closing }
+    fn write_replayed(_database: str, _measurement: str, move _batch: ingest.Batch, move _token: wal.Token) -> ingest.Replayed { .Buffered }
+    fn open_import(database: str, _allowance: u64) -> ingest.Import fails { ingest.WriteError } {
+        if database == "sealed" { fail ingest.WriteError.Sealed }
+        if database == "full" { fail ingest.WriteError.Full }
+        seen.with_mutex { mut s => s.log.push("open $database") }
+        ingest.Import.for_test(database)
+    }
+    fn write_import(_i: ingest.Import, measurement: str, move batch: ingest.Batch) fails { ingest.WriteError } {
+        if ingest.kind_change("db", measurement, batch) is .Some(message) { fail ingest.WriteError.Content { message } }
+        let e = seen.with_mutex { mut s =>
+            if s.after == 0 && s.times > 0 {
+                s.times -= 1
+                s.fail.clone()
+            } else {
+                if s.after > 0 { s.after -= 1 }
+                s.log.push("$measurement ${if s.short { "${batch.rows()} rows" } else { described(batch) }}")
+                Option<ingest.WriteError>.None
+            }
+        }
+        if move e is .Some(e) { fail move e }
+    }
+    fn pace(_i: ingest.Import, budget_ns: u64) fails { ingest.FlushError } {
+        let (why, wait) = seen.with_mutex { mut s =>
+            s.waits = s.hold
+            (s.pace.clone(), s.hold)
+        }
+        if wait && (try std.tasks.sleep(std.time.Duration { ns: budget_ns.to_i64() })) is .Err { fail ingest.FlushError { message: "the request ended" } }
+        if why is .Some(message) { fail ingest.FlushError { message } }
+    }
+    fn finish_import(move i: ingest.Import, budget_ns: u64) fails { ingest.FlushError } {
+        ingest.Import.end_for_test(move i)
+        let e = seen.with_mutex { mut s =>
+            s.log.push(if budget_ns == 0 { "give up" } else { "finish" })
+            s.flush.clone()
+        }
+        if e is .Some(message) { fail ingest.FlushError { message } }
+    }
+    fn buffered_bytes() -> u64 { 0 }
+    fn flush_all(_which: ingest.FlushScope, _budget_ns: u64) fails { ingest.FlushError } {}
+    fn close(_budget_ns: u64) -> bool { true }
+    fn stats() -> ingest.BufferStats { ingest.BufferStats {} }
+    fn worker_count() -> u64 { 0 }
+    fn worker() {}
+}
+
+/// `Host` is stored in that spelling, and `blob` as bytes.
+priv layer Stored: ingest.Schemas {
+    fn storing(_database: str, _measurement: str, _key: str) {}
+    fn written(_database: str, _measurement: str, _key: str, _columns: [ingest.SchemaColumn], _sure: bool) {}
+    fn save(_database: str, _measurement: str) {}
+    fn spelling(_database: str, _measurement: str, folded: str) -> Option<str> { if folded == "host" { .Some("Host") } else { .None } }
+    fn column_type(_database: str, _measurement: str, name: str) -> Option<arrow.DataType> { if name == "blob" { .Some(.Binary) } else { .None } }
+    fn anchor(_database: str, _measurement: str) -> Option<ingest.Anchor> { .None }
+    fn hold(_database: str, _window_ns: u64) -> ingest.Hold { .Free }
+    fn release(_database: str, _gone: bool) {}
+}
+
+priv layer NotSecret: ingest.WriteCheck {
+    fn may_write(_caller: server.Caller, _database: str, measurement: str) -> bool { measurement != "secret" }
+}
+
+priv layer Routed: server.Handler needs { Imports } {
+    fn routes(mut b: server.Routes) fails { server.RouteError } { routes(mut b)? }
+    fn handle(mut req: server.Request) -> server.Response { Imports.handle(mut req) }
+    fn handle_inline(mut _req: server.Request) -> server.Response { server.Response.empty(500) }
+}
+
+/// For the slot that `run` fills.
+priv layer NoImports: Imports {
+    fn handle(mut _req: server.Request) -> server.Response { server.Response.empty(500) }
+}
+
+priv layer Below = {
+    std.sys.MemFs,
+    std.sys.Clock.Live,
+    std.sys.Random.Live,
+    std.tasks.PoolTasks,
+    std.Log.Null,
+    storage.NameTime.Live,
+    ingest.FlushEvents.Ignore,
+    wal.Wal.Off,
+    Stored,
+    NotSecret,
+    server.Gate.Open,
+    NoImports,
+    Routed,
+}
+
+priv struct Answer { status: u16, body: str, headers: Vec<server.Header> }
+
+priv struct Ask { line: str, headers: str, body: Vec<u8> }
+
+priv fn form(file: str) -> Vec<u8> { std.bytes.of_str("--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.csv\"\r\n\r\n$file\r\n--x--\r\n") }
+
+priv const HEAD: str = "x-arc-database: db\r\nContent-Type: multipart/form-data; boundary=x\r\n"
+
+priv fn upload(query: str, file: str) -> Ask { Ask { line: "POST /api/v1/import/csv?$query", headers: HEAD, body: form(file) } }
+
+priv fn stats() -> Ask { Ask { line: "GET /api/v1/import/stats", headers: "", body: [] } }
+
+priv fn has(a: Answer, name: str, value: str) -> bool { a.headers.contains(server.Header { name: name.clone(), value: value.clone() }) }
+
+/// The answers, and what the buffer saw.
+priv struct Ran { answers: Vec<Answer>, log: Vec<str> }
+
+priv fn stop_once_waiting(handle: std.sync.Channel<server.Cancel>, seen: std.sync.Shared<std.sync.Mutex<Script>>) needs { std.tasks.Tasks } {
+    while !seen.with_mutex({ mut s => s.waits }) { let _ = try std.tasks.sleep(std.time.Duration { ns: 1_000_000 }) }
+    let .Ok(cancel) = move (try handle.recv()) else { return }
+    cancel.cancel(.Stopping)
+    cancel.release()
+}
+
+priv fn ask_all(asks: [Ask], seen: std.sync.Shared<std.sync.Mutex<Script>>) -> Vec<Answer> needs { server.Handler, server.Gate, std.tasks.Tasks } fails { server.RouteError, std.NotFound } {
+    let routes = server.collect_routes()?
+    let out: Vec<Answer> = []
+    let holds = seen.with_mutex { mut s => s.hold }
+    for a in asks {
+        let .Some(req) = server.Request.parse("${a.line} HTTP/1.1\r\nHost: x\r\n${a.headers}\r\n", "") else { fail std.NotFound {} }
+        defer req.release()
+        req.body.push_bytes(a.body)
+        let r = if holds {
+            // Stops the server once the import waits.
+            let handle: std.sync.Channel<server.Cancel> = std.sync.Channel.new(1)
+            match move handle.try_send(req.cancel.share()) { .Ok(_) => (), .Err(.Full { item }) | .Err(.Closed { item }) => item.release() }
+            let r = scope {
+                let helper = fork { stop_once_waiting(handle, seen) }
+                let r = server.call(routes, mut req)
+                helper.join_ok()
+                r
+            }
+            std.sync.Channel.close_drain(move handle, { move c => c.release() })
+            r
+        } else { server.call(routes, mut req) }
+        out.push(Answer { status: r.status, body: std.text.from_utf8_lossy(r.body.view_of()), headers: r.headers.clone() })
+    }
+    out
+}
+
+/// Asks a server whose buffer follows the script, one request after the other.
+priv fn run(move script: Script, options: ImportOptions, asks: [Ask]) -> Ran needs { Below, ingest.Buffer } fails { server.RouteError, std.NotFound } {
+    let seen: std.sync.Shared<std.sync.Mutex<Script>> = std.sync.Shared.new_mutex(move script)
+    defer std.sync.Shared.release_mutex(move seen)
+    let answers = provide { Scripted(seen) } { provide { Imports.Live(options) } { provide { Routed } { ask_all(asks, seen)? } } }
+    Ran { answers: move answers, log: seen.with_mutex { mut s => s.log.clone() } }
+}
+
+priv const HOURS: str = "ts,b,Host,a,x\n1700006400,1,h,1.5,true\n1700000000,,g,2,false\n1700006401,3,,,\n"
+
+test "rows are written hour by hour, with columns in the order of their names" {
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(quiet(), ImportOptions {}, [upload("measurement=m&time_column=ts", HOURS), stats()])? }
+    let a = r.answers[0].clone()
+    assert a.status == 200
+    let start = r#"{"result":{"database":"db","measurement":"m","rows_imported":3,"partitions_created":2,"time_range_min":"2023-11-14T22:13:20Z","time_range_max":"2023-11-15T00:00:01Z","columns":["time","b","Host","a","x"],"duration_ms":"#
+    assert a.body.starts_with(start) && a.body.ends_with(r#"},"status":"ok"}"#)
+    assert r.answers[1].body == r#"{"stats":{"total_errors":0,"total_records":3,"total_requests":1},"status":"success"}"#
+    assert r.log == [
+        "open db",
+        "m [1700000000000000] Host=[g] a=[2.0] b=[0][false] x=[false]",
+        "m [1700006400000000, 1700006401000000] Host=[h, ] a=[1.5, 0.0][true, false] b=[1, 3] x=[true, false][true, false]",
+        "finish",
+    ]
+}
+
+test "a refused file or request writes nothing" {
+    let cases = [
+        ("measurement=m", "time,v\n1,1\nx,2\n", 400u16, "failed to parse time column \\\"time\\\": row 2: unrecognized timestamp"),
+        ("measurement=m", "time,v\n1,1\n,2\n", 400, "empty value in time column at row 2"),
+        ("measurement=m", "time,HOST\n1,1\n", 400, "column name \\\"HOST\\\" differs only in letter case from \\\"Host\\\" of this measurement"),
+        ("measurement=m", "time,v\n", 400, "file contains no rows"),
+        ("measurement=m", "", 400, "file is empty"),
+        ("measurement=m&skip_rows=9", "time,v\n1,1\n", 400, "file is empty"),
+        ("measurement=m&delimiter=ab", "time,v\n1,1\n", 400, "delimiter must be a single character, got \\\"ab\\\""),
+        ("measurement=m&delimiter=%22", "time,v\n1,1\n", 400, "failed to read CSV header: csv: invalid field or comment delimiter"),
+        ("measurement=m", "time,v\n1,1\n1,1\n1,1\n1,1\n1,1\n1,1\n1,1\n1,1\n1,1\n", 413, "file exceeds maximum import size of 40 bytes (40B)"),
+        ("measurement=a.b", "time,v\n1,1\n", 400, "invalid measurement name"),
+        ("", "time,v\n1,1\n", 400, "measurement query parameter is required"),
+        ("measurement=secret", "time,v\n1,1\n", 403, "access denied: no write permission for db.secret"),
+        ("measurement=m", "time,blob\n1,x\n", 400, "failed to ingest CSV data: column type change refused"),
+    ]
+    let asks: Vec<Ask> = []
+    for (query, file, _, _) in cases { asks.push(upload(query, file)) }
+    let odd = upload("measurement=m", "time,s\n1,?\n")
+    for i in 0..odd.body.len() { if odd.body[i] == '?' { odd.body[i] = 0xe9 } }
+    asks.push(move odd)
+    // Refused before they are counted as an error, or at all.
+    let waits = upload("measurement=m", "time\n1\n")
+    waits.headers = "${HEAD}x-arc-wait: visible\r\n"
+    asks.push(move waits)
+    let coded = upload("measurement=m", "time\n1\n")
+    coded.headers = "${HEAD}Content-Encoding: identity\r\nContent-Encoding: gzip\r\n"
+    asks.push(move coded)
+    asks.push(stats())
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(quiet(), ImportOptions { max_size: 40 }, asks)? }
+    let bad: u64 = 0
+    for i in 0..cases.len() {
+        let (query, file, status, text) = cases[i].clone()
+        let a = r.answers[i].clone()
+        if a.status != status || !a.body.contains(text) {
+            dbg("$query $file: ${a.status} ${a.body}")
+            bad += 1
+        }
+    }
+    assert bad == 0
+    let n = cases.len()
+    assert r.answers[n].status == 400 && r.answers[n].body.contains("column \\\"s\\\" has a value that is not valid UTF-8 at row 1")
+    assert r.answers[n + 1].status == 400 && r.answers[n + 2].status == 415
+    assert r.answers[n + 3].body == "{\"stats\":{\"total_errors\":${n + 1},\"total_records\":0,\"total_requests\":${n + 2}},\"status\":\"success\"}"
+    // Only the last case gets as far as the buffer, which knows the stored columns.
+    assert r.log == ["open db", "give up"]
+}
+
+test "an import that breaks off says what it wrote, stores that, and frees its turn" {
+    let s = quiet()
+    s.after = 1
+    s.times = 1
+    s.fail = .Some(.Closing)
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(move s, ImportOptions {}, [upload("measurement=m&time_column=ts", HOURS), upload("measurement=m", "time,v\n1,1\n")])? }
+    assert r.answers[0].status == 500
+    assert r.answers[0].body == r#"{"error":"import stopped after writing 1 rows; running the whole file again writes them again: arrow buffer is closing: write refused","rows_written":1,"stopped_at_measurement":"m","written_measurements":["m"]}"#
+    assert r.answers[1].status == 200
+    assert r.log[2..4].to_vec() == ["give up", "open db"]
+}
+
+test "a write that fails before any row is written says so" {
+    for (e, status, text, retry) in [
+        (ingest.WriteError.Closing, 503u16, "failed to ingest CSV data: arrow buffer is closing: write refused", false),
+        (ingest.WriteError.NotLogged { message: "no log" }, 503, "failed to ingest CSV data: no log", true),
+        (ingest.WriteError.Content { message: "too wide" }, 400, "failed to ingest CSV data: too wide", false),
+        (ingest.WriteError.Churn, 503, "failed to ingest CSV data: schema-evolution loop exceeded", false),
+    ] {
+        let s = quiet()
+        s.times = 9
+        s.fail = .Some(e.clone())
+        let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(move s, ImportOptions {}, [upload("measurement=m", "time,v\n1,1\n")])? }
+        let a = r.answers[0].clone()
+        assert a.status == status && a.body.contains(text) && !a.body.contains("rows_written")
+        assert has(a, "Retry-After", "5") == retry
+        assert r.log == ["open db", "give up"]
+    }
+}
+
+test "a write is tried again while other writers change the columns" {
+    let s = quiet()
+    s.times = 5
+    s.fail = .Some(.Churn)
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(move s, ImportOptions {}, [upload("measurement=m", "time,v\n1,1\n")])? }
+    assert r.answers[0].status == 200
+    assert r.log == ["open db", "m [1000000] v=[1]", "finish"]
+}
+
+test "rows that could not be stored are no success" {
+    let s = quiet()
+    s.flush = .Some("disk full")
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(move s, ImportOptions {}, [upload("measurement=m", "time,v\n1,1\n")])? }
+    assert r.answers[0].status == 500
+    assert r.answers[0].body == r#"{"error":"failed to flush imported data; the rows were accepted and may still be stored, check before running the file again: disk full"}"#
+}
+
+test "a full window is written before the file is read on" {
+    let file = "time,v\n"
+    for i in 0..150_000 { file.push("${i % 7200},1\n") }
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(counting(), ImportOptions { window_bytes: 1_000_000 }, [upload("measurement=m&time_format=epoch_s", file)])? }
+    assert r.answers[0].status == 200
+    // Two hours for each chunk, because each fills a window.
+    assert r.log == ["open db", "m 50400 rows", "m 49600 rows", "m 25200 rows", "m 24800 rows", "finish"]
+}
+
+test "an import without a turn is refused, and a database that is being deleted takes none" {
+    let sealed = upload("measurement=m&db=sealed", "time\n1\n")
+    sealed.headers = "Content-Type: multipart/form-data; boundary=x\r\n"
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(quiet(), ImportOptions { slots: 0, queue_timeout_ms: 30 }, [upload("measurement=m", "time,v\n1,1\n")])? }
+    let a = r.answers[0].clone()
+    assert a.status == 503 && a.body.contains("import rejected (retry): import refused: every import write slot")
+    assert has(a, "X-Arc-Ingest-Refused", "import_queue") && has(a, "Retry-After", "5")
+    let full = upload("measurement=m", "time\n1\n")
+    full.headers = HEAD.replace("database: db", "database: full")
+    // One slot: the second gets the turn that the first gave back.
+    let q = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(quiet(), ImportOptions { queue_timeout_ms: 30 }, [sealed, full, upload("measurement=m", "time\n1\n")])? }
+    assert q.answers[0].status == 503 && q.answers[0].body.contains("import rejected (database is being deleted)") && has(q.answers[0], "Retry-After", "1")
+    assert q.answers[1].status == 503 && q.answers[1].body.contains("Write rejected (retry): write refused: rows waiting to be flushed")
+    assert has(q.answers[1], "X-Arc-Ingest-Refused", "buffer_full") && has(q.answers[1], "Retry-After", "5")
+    assert q.answers[2].status == 200 && q.log == ["open db", "m [1000000]", "finish"]
+}
+
+test "an import after an import gets the turn" {
+    let one = upload("measurement=m", "time\n1\n")
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(quiet(), ImportOptions { queue_timeout_ms: 30 }, [one.clone(), one])? }
+    assert r.answers[0].status == 200 && r.answers[1].status == 200
+}
+
+test "an import that the store holds back ends when the server stops" {
+    let s = quiet()
+    s.hold = true
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(move s, ImportOptions {}, [upload("measurement=m&time_column=ts", HOURS)])? }
+    assert r.answers[0].status == 500
+    assert r.answers[0].body.starts_with(r#"{"error":"import stopped after writing 1 rows; running the whole file again writes them again: the server is shutting down","rows_written":1,"#)
+    assert r.log[2..].to_vec() == ["give up"]
+}
+
+test "an import that waits too long for the store ends part-way" {
+    let s = quiet()
+    s.pace = .Some("flushes are not keeping up")
+    let file = "time,v\n1,1\n2,2\n7200,3\n"
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(move s, ImportOptions {}, [upload("measurement=m", file)])? }
+    assert r.answers[0].status == 500
+    assert r.answers[0].body == r#"{"error":"import stopped after writing 2 rows; running the whole file again writes them again: flushes are not keeping up","rows_written":2,"written_measurements":["m"]}"#
+}
+
+test "rows past the first chunk count for types, row numbers and hours" {
+    let file = "time,v\n"
+    for i in 0..100_001 { file.push("$i,1\n") }
+    let late = "${file}100001,1.5\n0,2\n"
+    let bad = "${file}100001,2\nx,3\n"
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(quiet(), ImportOptions {}, [upload("measurement=m&time_format=epoch_s", late), upload("measurement=m&time_format=epoch_s", bad)])? }
+    assert r.answers[0].status == 200 && r.answers[0].body.contains(r#""rows_imported":100003,"partitions_created":28,"#)
+    // The value of row 100,002 makes a Double of the column from the first row on.
+    assert r.log[1].contains(" v=[1.0, 1.0,") && r.log[1].ends_with("1.0, 2.0]") && r.log[28].ends_with("1.0, 1.5]") && r.log.len() == 30
+    assert r.answers[1].status == 400 && r.answers[1].body.contains("failed to parse time column \\\"time\\\": row 100003: ")
+}
+
+test "an hour of more than a million cells is several writes" {
+    let file = "time,v\n"
+    for _ in 0..500_001 { file.push("1,1\n") }
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(counting(), ImportOptions {}, [upload("measurement=m", file)])? }
+    assert r.answers[0].status == 200 && r.log == ["open db", "m 500000 rows", "m 1 rows", "finish"]
+}
+
+test "a body that is too large or breaks off is refused" {
+    let cut = upload("measurement=m", "time,v\n1,1\n2,2\n")
+    cut.body.truncate(cut.body.len() - 9)
+    let large = upload("measurement=m", "time\n1\n")
+    for _ in 0..1_048_640 { large.body.push('x') }
+    let wide = upload("measurement=m", "time,s\n1,a\n7200,${"x".repeat(ingest.MAX_VALUE_BYTES + 1)}\n")
+    let r = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(quiet(), ImportOptions { max_size: 40 }, [cut, large])? }
+    assert r.answers[0].status == 400 && r.answers[0].body == r#"{"error":"failed to read uploaded file: unexpected EOF"}"#
+    assert r.answers[1].status == 413 && r.log.is_empty()
+    let w = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(quiet(), ImportOptions {}, [wide])? }
+    // A chunk ends at 32 MB, so the time is read before the end of the file.
+    let half = "x".repeat(ingest.MAX_VALUE_BYTES / 2 + 1)
+    let long = upload("measurement=m", "time,s\nbad,$half\n1,$half\n2,b\n3,c\n")
+    long.body.truncate(long.body.len() - 9)
+    let l = provide { storage.Storage.Local([]), ingest.FlushStore.Hot, Below, ingest.Buffer.Live(ingest.BufferOptions {}) } { run(quiet(), ImportOptions {}, [long])? }
+    assert l.answers[0].body.contains("row 1: ")
+    assert w.answers[0].status == 400 && w.answers[0].body.contains("column \\\"s\\\" has a value larger than 32MB at row 2") && w.log.is_empty()
+}
+
+test "every setting reaches the imports" {
+    let read = [("", ""), ("max_import_size = \"2MB\"\nimport_write_concurrency = 3\nimport_queue_timeout_ms = 0\n", "")]
+    let out: Vec<str> = []
+    for (file, _) in read {
+        let env = std.sys.EnvMap.from([("HOME", "/home/u")])?
+        let o = provide { std.sys.Env.Fixed(env), std.sys.MemFs() } {
+            std.sys.Fs.make_dir_all("/home/u/.arc")?
+            std.sys.Fs.write("/home/u/.arc/arc.toml", std.bytes.of_str("[ingest]\n$file"))?
+            import_options(arc_config.load(14, "/srv")?.settings)?
+        }
+        out.push("${o.max_size} ${o.slots} ${o.queue_timeout_ms}")
+    }
+    assert out == ["524288000 1 30000", "2097152 3 0"]
+}
+
+priv fn part(time: [i64], name: str, move values: parquet.Column.Values) -> ingest.Batch {
+    ingest.Batch { time: time.to_vec(), columns: [ingest.Column { name: name.clone(), values: move values }] }
+}
+
+test "batches with different columns become hours with all of them" {
+    let w = Window.new(1_000)
+    assert !w.add("m", part([3_600_000_000, 5], "b", .Int64([1, 2])))
+    assert !w.add("n", part([1], "z", .Boolean([true])))
+    assert !w.add("m", part([6], "a", .String(["x"])))
+    let groups = w.take()
+    assert groups.len() == 2 && groups[1].measurement == "n" && w.bytes == 0
+    let .Ok(h) = Hours.of(groups[0].batches.clone()) else { fail std.NotFound {} }
+    let first = h.batch()
+    h.step(first.rows())
+    assert described(first) == "[5, 6] a=[, x][false, true] b=[2, 0][true, false]"
+    let second = h.batch()
+    h.step(second.rows())
+    assert described(second) == "[3600000000] a=[][false] b=[1]"
+    assert !h.has_more()
+    let clash = [part([1], "a", .Int64([1])), part([1], "a", .Double([1.5]))]
+    assert Hours.of(clash.to_vec()) is .Err
+}
+
+/// A store whose first file fails, and that forgets the others.
+priv layer FirstFails(files: std.sync.Shared<std.sync.Mutex<Script>>): ingest.FlushStore {
+    fn put(_key: str, _body: [u8]) fails { storage.Error } {
+        let first = files.with_mutex { mut s =>
+            s.after += 1
+            s.after == 1
+        }
+        if first { fail storage.Error { kind: .Other, text: "disk on fire" } }
+    }
+    fn admit(_database: str, _measurement: str) fails { storage.Error } {}
+    fn read(_key: str) -> Option<Vec<u8>> fails { storage.Error } { .None }
+    fn size(_key: str) -> Option<u64> fails { storage.Error } { .None }
+    fn sync(_key: str) fails { storage.Error } {}
+    fn has_only(_database: str, _measurement: str, _keys: [str]) -> bool { false }
+}
+
+test "a file that fails while the import still writes is no success, though the last flush works" {
+    let file = "time,v\n"
+    for h in 0..200 { for r in 0..500 { file.push("${h * 3600 + r},1\n") } }
+    let files = std.sync.Shared.new_mutex(quiet())
+    defer std.sync.Shared.release_mutex(move files)
+    let (answers, lost) = provide { storage.Storage.Local([]), Below, FirstFails(files), ingest.Buffer.Live(ingest.BufferOptions { max_buffer_size: 100 }) } {
+        scope {
+            let work = fork { ingest.run_background() }
+            let a: Option<Vec<Answer>> = provide { Imports.Live(ImportOptions {}) } { provide { Routed } { try ask_all([upload("measurement=m&time_format=epoch_s", file)], files) } }
+            let _ = ingest.Buffer.close(5_000_000_000)
+            work.join_ok()
+            (move a, ingest.Buffer.stats().lost_rows)
+        }
+    }
+    let .Some(answers) = move answers else { fail std.NotFound {} }
+    let answer = answers[0].clone()
+    assert lost > 0 && answer.status == 500 && answer.body.contains("had no WAL copy and were in a flush that failed")
+}

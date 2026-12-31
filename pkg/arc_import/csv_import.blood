@@ -1,0 +1,281 @@
+/// A CSV file is read twice: first to check every row and to find the types that fit whole columns, then
+/// to write. So a file that is refused has written nothing.
+namespace arc_import
+
+priv const CHUNK_ROWS: u64 = 100_000
+priv const CHUNK_CELLS: u64 = 1_000_000
+/// A chunk ends with the row that reaches this many bytes.
+priv const CHUNK_BYTES: u64 = 33_554_432
+/// How often an import looks whether the server stops.
+priv const STOP_POLL_NS: u64 = 50_000_000
+priv const WHAT: str = "failed to ingest CSV data"
+
+/// What the answer to an import says.
+struct Summary {
+    rows: u64
+    /// Hours that have rows.
+    partitions: u64
+    first: i64
+    last: i64
+    /// In the order of the file, with the time column as `time`.
+    columns: Vec<Vec<u8>>
+}
+
+/// The parameters of the request.
+priv struct CsvOptions {
+    comma: Vec<u8>
+    skip: i64
+    time_column: Vec<u8>
+    time_format: Vec<u8>
+    unit: Option<TimeUnit>
+}
+
+priv fn csv_options(req: server.Request) -> CsvOptions fails { Failure } {
+    let comma = query_or(req, "delimiter", ",")
+    let runes: u64 = 0
+    for b in std.bytes.of_str(std.text.from_utf8_lossy(comma)) { if b & 0xc0 != 0x80 { runes += 1 } }
+    if runes != 1 { fail failure(400, "delimiter must be a single character, got ${gocompat.quote(comma)}") }
+    let format = query_or(req, "time_format", "")
+    CsvOptions {
+        comma: std.bytes.of_str(std.text.from_utf8_lossy(comma)),
+        // Anything but a whole number counts as 0.
+        skip: ingest.parse_int(query_or(req, "skip_rows", "0")) ?? 0,
+        time_column: query_or(req, "time_column", "time"),
+        unit: TimeUnit.parse(std.text.from_utf8_lossy(format)),
+        time_format: format,
+    }
+}
+
+/// The file behind its header.
+priv struct Opened {
+    reader: Reader
+    header: Vec<Vec<u8>>
+}
+
+/// One more than fit into a file with `time`, so that a header with too many is seen.
+priv const MOST_COLUMNS: u64 = ingest.MAX_COLUMNS + 2
+
+priv fn open_csv(data: [u8], fault: Option<Fault>, o: CsvOptions, max: u64) -> Opened fails { Failure } {
+    let r = Reader { at: 0, comma: o.comma.clone(), fault: fault.clone() }
+    let c = o.comma.view_of()
+    let usable = c != b"\"" && c != b"\r" && c != b"\n" && c != b"\0" && c != b"\xef\xbf\xbd"
+    let bad_comma = "csv: invalid field or comment delimiter"
+    let row = Rows.new()
+    for _ in 0..o.skip {
+        if !usable { fail failure(400, "failed to skip rows: $bad_comma") }
+        row.clear()
+        let _ = r.row(data, 0, false, mut row) catch {
+            Stop.End => fail failure(400, "file is empty"),
+            Stop.Fault => fail failure(400, "failed to skip rows: ${if fault is .Some(.TooLarge) { "file exceeds maximum import size" } else { "unexpected EOF" }}"),
+        }
+    }
+    if !usable { fail failure(400, "failed to read CSV header: $bad_comma") }
+    row.clear()
+    let cells = r.row(data, MOST_COLUMNS, false, mut row) catch {
+        Stop.End => fail failure(400, "file is empty"),
+        Stop.Fault => {
+            if fault is .Some(.TooLarge) { fail too_large(max) }
+            fail failure(400, "failed to read CSV header: unexpected EOF")
+        }
+    }
+    let header: Vec<Vec<u8>> = []
+    for i in 0..row.ends.len() {
+        let name = row.cell(i)
+        // Excel puts a byte order mark before the first name.
+        header.push(if i == 0 && starts_at(name, 0, b"\xef\xbb\xbf") { name[3..].to_vec() } else { name.to_vec() })
+    }
+    let _ = cells
+    Opened { reader: move r, header: move header }
+}
+
+/// Reads up to a chunk of rows. None means that the file has ended.
+priv fn Opened.chunk(mut o: Opened, data: [u8], most: u64, max: u64, mut out: Rows) -> u64 fails { Failure } {
+    out.clear()
+    let rows: u64 = 0
+    while rows < most && out.text.len() < CHUNK_BYTES {
+        let _ = o.reader.row(data, o.header.len(), true, mut out) catch {
+            Stop.End => return rows,
+            Stop.Fault => {
+                if o.reader.fault is .Some(.TooLarge) { fail too_large(max) }
+                fail failure(400, "failed to read uploaded file: unexpected EOF")
+            }
+        }
+        rows += 1
+    }
+    rows
+}
+
+priv fn bad_time(o: CsvOptions) -> str { "failed to parse time column ${gocompat.quote(o.time_column)}" }
+
+/// The times of a chunk whose first row is row `first + 1` of the file.
+priv fn times_of(r: Rows, rows: u64, columns: u64, time_at: u64, first: u64, o: CsvOptions) -> Vec<i64> fails { Failure } {
+    let out: Vec<i64> = Vec.with_capacity(rows)
+    for i in 0..rows {
+        let cell = r.cell(i * columns + time_at)
+        let t = ingest.trim_space(cell, ingest.Range { from: 0, to: cell.len() })
+        if t.from >= t.to { fail failure(400, "${bad_time(o)}: empty value in time column at row ${first + i + 1}") }
+        match text_time(cell, o.unit, o.time_format) {
+            .Ok(us) => out.push(us),
+            .Err(why) => fail failure(400, "${bad_time(o)}: row ${first + i + 1}: $why"),
+        }
+    }
+    out
+}
+
+/// Why a cell can't be stored, or "".
+priv fn cell_fault(cell: [u8]) -> str {
+    if cell.len() > ingest.MAX_VALUE_BYTES { return "a value larger than 32MB" }
+    for c in cell { if c >= 0x80 { return if (try std.text.from_utf8_slice(cell)) is .Ok { "" } else { "a value that is not valid UTF-8" } } }
+    ""
+}
+
+fn import_csv(req: server.Request, t: Target, data: [u8], fault: Option<Fault>, options: ImportOptions, key: std.crypto.SipKey, stop: || -> bool) -> Summary
+    needs { Turns, ingest.Buffer, ingest.Schemas, std.tasks.Tasks } fails { Failure } {
+    let max = options.max_size
+    let o = csv_options(req)?
+    let file = open_csv(data, fault, o, max)?
+    let time_at = match check_header(file.header, o.time_column, key, { fold => ingest.Schemas.spelling(t.database, t.measurement, fold) }) {
+        .Ok(i) => i,
+        .Err(why) => fail failure(400, why),
+    }
+    let columns = file.header.len()
+    if columns > ingest.MAX_COLUMNS + 1 { fail failure(400, "$WHAT: ${ingest.Reason.Wide.text()}") }
+    let most = std.num.max(1, std.num.min(CHUNK_ROWS, CHUNK_CELLS / columns))
+    let fits: Vec<Fits> = []
+    for _ in 0..columns { fits.push(Fits {}) }
+    let s = Summary { rows: 0, partitions: 0, first: 0, last: 0, columns: [] }
+    let hours: Vec<i64> = []
+    // Sorted again only after it has doubled, so that a file with an hour for each row stays quick.
+    let settled: u64 = 0
+    let rows = Rows.new()
+    loop {
+        let n = file.chunk(data, most, max, mut rows)?
+        if n == 0 { break }
+        let time = times_of(rows, n, columns, time_at, s.rows, o)?
+        for i in 0..n {
+            for c in 0..columns {
+                if c == time_at { continue }
+                let cell = rows.cell(i * columns + c)
+                fits[c].observe(cell)
+                let why = cell_fault(cell)
+                if !why.is_empty() {
+                    fail failure(400, "$WHAT: column ${gocompat.quote(gocompat.truncate_name(file.header[c]))} has $why at row ${s.rows + i + 1}")
+                }
+            }
+        }
+        for us in time {
+            if s.rows == 0 || us < s.first { s.first = us }
+            if s.rows == 0 || us > s.last { s.last = us }
+            s.rows += 1
+            let hour = ingest.hour_of(us)
+            if hours.is_empty() || hours[hours.len() - 1] != hour { hours.push(hour) }
+        }
+        if hours.len() > settled * 2 {
+            hours.sort()
+            hours.dedup()
+            settled = hours.len()
+        }
+        if stop() { fail stopping() }
+    }
+    if s.rows == 0 { fail failure(400, "file contains no rows") }
+    hours.sort()
+    hours.dedup()
+    s.partitions = hours.len()
+    for i in 0..columns { s.columns.push(if i == time_at { std.bytes.of_str("time") } else { file.header[i].clone() }) }
+
+    Turns.take(req)?
+    let job = CsvJob { target: t.clone(), options: o.clone(), max_size: max, window: options.window_bytes, time_at, most }
+    // The import waits for the store in a task of its own. When the server stops, that wait has to end, or
+    // the process ends by force and what others have buffered is lost.
+    let done: std.sync.Channel<()> = std.sync.Channel.new(1)
+    let r = scope {
+        let work = fork {
+            let r = try write_file(job, data, fault, fits)
+            let _ = done.try_send(())
+            r
+        }
+        while done.recv_timeout(STOP_POLL_NS) is .Err {
+            if stop() {
+                std.tasks.scope_token().cancel()
+                break
+            }
+        }
+        work.join_ok()
+    }
+    std.sync.Channel.release(move done)
+    r?
+    s
+}
+
+/// What the second pass needs.
+priv struct CsvJob { target: Target, options: CsvOptions, max_size: u64, window: u64, time_at: u64, most: u64 }
+
+/// The second pass, with the turn that the caller took. It gives it back.
+priv fn write_file(job: CsvJob, data: [u8], fault: Option<Fault>, fits: [Fits]) needs { Turns, ingest.Buffer, ingest.Schemas, std.tasks.Tasks } fails { Failure } {
+    let i = match move (try open_writes(job.target.database)) {
+        .Ok(i) => i,
+        .Err(f) => {
+            Turns.give()
+            fail f
+        }
+    }
+    let w = Writer.new(job.target.database, WHAT, job.window)
+    let r = try write_csv(i, job, data, fault, fits, mut w)
+    // The next import can write while this one waits for the store.
+    Turns.give()
+    match move r {
+        .Ok(_) => finish(move i)?,
+        .Err(f) => {
+            give_up(move i)
+            fail w.failed(move f)
+        }
+    }
+}
+
+priv fn write_csv(i: ingest.Import, job: CsvJob, data: [u8], fault: Option<Fault>, fits: [Fits], mut w: Writer)
+    needs { ingest.Buffer, ingest.Schemas, std.tasks.Tasks } fails { Failure } {
+    let file = open_csv(data, fault, job.options, job.max_size)?
+    let columns = file.header.len()
+    let order: Vec<u64> = []
+    for c in 0..columns { if c != job.time_at { order.push(c) } }
+    order.sort_by { a, b => std.bytes.cmp(file.header[a], file.header[b]) }
+    let rows = Rows.new()
+    let first: u64 = 0
+    loop {
+        let n = file.chunk(data, job.most, job.max_size, mut rows)?
+        if n == 0 { break }
+        let time = times_of(rows, n, columns, job.time_at, first, job.options)?
+        let out: Vec<ingest.Column> = Vec.with_capacity(order.len())
+        for c in order { out.push(column_of(rows, n, columns, c, file.header[c], fits[c].kind())) }
+        w.add(i, job.target.measurement, ingest.Batch { time: move time, columns: move out })?
+        first += n
+        w.go_on()?
+    }
+    w.drain(i)?
+}
+
+/// Empty cells are NULL, except in a text column.
+priv fn column_of(r: Rows, rows: u64, columns: u64, at: u64, name: [u8], kind: ingest.Kind) -> ingest.Column {
+    let ints: Vec<i64> = []
+    let floats: Vec<f64> = []
+    let bools: Vec<bool> = []
+    let texts: Vec<str> = []
+    let valid: Vec<bool> = []
+    let whole = true
+    for i in 0..rows {
+        let s = r.cell(i * columns + at)
+        match kind {
+            .Int => ints.push(ingest.parse_int(s) ?? 0),
+            .Float => floats.push(ingest.parse_float(s) ?? 0.0),
+            .Bool => bools.push(s == b"1" || ingest.equal_fold(s, "true")),
+            _ => texts.push(std.text.from_utf8_lossy(s)),
+        }
+        if s.is_empty() { whole = false }
+        valid.push(!s.is_empty())
+    }
+    ingest.Column {
+        name: std.text.from_utf8_lossy(name),
+        values: match kind { .Int => .Int64(move ints), .Float => .Double(move floats), .Bool => .Boolean(move bools), _ => .String(move texts) },
+        valid: if whole || kind is .Str { .None } else { .Some(move valid) },
+    }
+}

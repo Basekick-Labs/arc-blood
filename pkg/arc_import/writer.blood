@@ -1,0 +1,142 @@
+/// Writes what an import has read into the buffer that all formats share.
+namespace arc_import
+
+/// How long an import waits for the store to catch up before it gives up.
+priv const PACE_NS: u64 = 120_000_000_000
+/// The wait at the end has no limit of its own: each file has one.
+priv const FINISH_NS: u64 = 86_400_000_000_000
+/// A write refused because other writers keep changing the columns is tried this often again.
+priv const CHURN_RETRIES: u64 = 5
+/// How many bytes one import may add to what the buffer holds. Go Arc's number when it does not know the memory limit.
+priv const ALLOWANCE: u64 = 268_435_456
+
+/// Why an import ends early.
+struct Failure {
+    status: u16
+    message: str
+    /// `X-Arc-Ingest-Refused`. Nothing was written, and the same request may pass later.
+    reason: str = ""
+    retry_after: u64 = 0
+    /// Some rows were written before.
+    partial: Option<Written> = .None
+}
+
+/// What an import wrote.
+struct Written {
+    rows: u64
+    measurements: Vec<str>
+    /// The measurement of the write that failed. Empty when it was no write.
+    stopped_at: str = ""
+}
+
+fn failure(status: u16, message: str) -> Failure { Failure { status, message: message.clone() } }
+
+/// What a file that is refused because the server stops gets, when nothing of it is written.
+fn stopping() -> Failure { failure(503, "import rejected (retry): $STOPPING") }
+
+priv const STOPPING: str = "the server is shutting down"
+
+struct Writer {
+    database: str
+    /// What Go Arc puts before the reason when a write fails.
+    what: str
+    window: Window
+    rows: u64
+    measurements: Vec<str>
+}
+
+/// Begins the writes of an import. End them with [[Writer.finish]] or [[Writer.give_up]].
+fn open_writes(database: str) -> ingest.Import needs { ingest.Buffer } fails { Failure } {
+    ingest.Buffer.open_import(database, ALLOWANCE) catch { e => {
+        let f = failure(503, match e {
+            .Sealed => "import rejected (database is being deleted): nothing was written; send it again in a moment",
+            .Full => "Write rejected (retry): ${e.text()}",
+            _ => "import rejected (retry): ${e.text()}",
+        })
+        if e == .Full { f.reason = "buffer_full" }
+        f.retry_after = e.retry_after()
+        fail f
+    } }
+}
+
+fn Writer.new(database: str, what: str, budget: u64) -> Writer {
+    Writer { database: database.clone(), what: what.clone(), window: Window.new(budget), rows: 0, measurements: [] }
+}
+
+/// Takes the rows. They are written once the window is full, or by [[Writer.drain]].
+fn Writer.add(mut w: Writer, i: ingest.Import, measurement: str, move b: ingest.Batch) needs { ingest.Buffer, ingest.Schemas, std.tasks.Tasks } fails { Failure } {
+    if w.window.add(measurement, move b) { w.drain(i)? }
+}
+
+/// Waits until all rows are safe. After it nothing is left to write, so its failure is not one part-way.
+fn finish(move i: ingest.Import) needs { ingest.Buffer } fails { Failure } {
+    ingest.Buffer.finish_import(move i, FINISH_NS) catch { e => {
+        fail failure(500, "failed to flush imported data; the rows were accepted and may still be stored, check before running the file again: ${e.message}")
+    } }
+}
+
+/// Ends the writes of an import that failed. What it wrote is stored, but nobody waits for it.
+fn give_up(move i: ingest.Import) needs { ingest.Buffer } { let _ = try ingest.Buffer.finish_import(move i, 0) }
+
+/// The failure of an import that was to go on: once rows are written, no answer may ask for the whole file again.
+fn Writer.failed(w: Writer, move f: Failure) -> Failure { if w.rows == 0 || f.partial is .Some { f } else { w.partial(f.message, "") } }
+
+/// Fails when the server stops: it cannot wait for an import.
+fn Writer.go_on(w: Writer) needs { std.tasks.Tasks } fails { Failure } {
+    if !cancelled() { return }
+    if w.rows > 0 { fail w.partial(STOPPING, "") }
+    fail stopping()
+}
+
+priv fn cancelled() -> bool needs { std.tasks.Tasks } { scope { std.tasks.scope_token().is_cancelled() } }
+
+priv fn Writer.partial(w: Writer, why: str, stopped_at: str) -> Failure {
+    let f = failure(500, "import stopped after writing ${w.rows} rows; running the whole file again writes them again: $why")
+    f.partial = .Some(Written { rows: w.rows, measurements: w.measurements.clone(), stopped_at: stopped_at.clone() })
+    f
+}
+
+/// Writes the rows that the window still has, and waits between two writes while the buffer holds too much.
+fn Writer.drain(mut w: Writer, i: ingest.Import) needs { ingest.Buffer, ingest.Schemas, std.tasks.Tasks } fails { Failure } {
+    let groups = w.window.take()
+    for g in move groups {
+        let Group { measurement, batches } = move g
+        let hours = match move Hours.of(move batches) { .Ok(h) => h, .Err(why) => fail w.refused(measurement, 500, why) }
+        while hours.has_more() {
+            let rows = w.write(i, measurement, hours)?
+            hours.step(rows)
+            if !w.measurements.contains(measurement) { w.measurements.push(measurement.clone()) }
+            w.rows += rows
+            ingest.Buffer.pace(i, PACE_NS) catch { e => {
+                w.go_on()?
+                fail w.partial(e.message, "")
+            } }
+            w.go_on()?
+        }
+    }
+}
+
+priv fn Writer.refused(w: Writer, measurement: str, status: u16, why: str) -> Failure {
+    if w.rows > 0 { w.partial(why, measurement) } else { failure(status, "${w.what}: $why") }
+}
+
+/// Writes the next hour and returns how many rows it has. The batch is made again for another try, which
+/// is rare, instead of copied for each.
+priv fn Writer.write(w: Writer, i: ingest.Import, measurement: str, hours: Hours) -> u64 needs { ingest.Buffer, ingest.Schemas, std.tasks.Tasks } fails { Failure } {
+    let tries: u64 = 0
+    let pause: i64 = 10_000_000
+    loop {
+        let b = hours.batch()
+        let rows = b.rows()
+        let e = match move (try ingest.Buffer.write_import(i, measurement, move b)) { .Ok(_) => return rows, .Err(e) => e }
+        if e == .Churn && tries < CHURN_RETRIES && (try std.tasks.sleep(std.time.Duration { ns: pause })) is .Ok {
+            pause = pause * 2
+            tries += 1
+            continue
+        }
+        w.go_on()?
+        let f = w.refused(measurement, if e is .Content { .. } { 400 } else { 503 }, e.text())
+        if f.partial is .None { f.retry_after = e.retry_after() }
+        fail f
+    }
+}

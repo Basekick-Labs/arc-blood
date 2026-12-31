@@ -1,0 +1,91 @@
+# Bulk imports
+
+Reference: Go Arc at 047188b2. Paths are relative to that tree. So far the port has CSV and the statistics;
+line protocol, Parquet and TLE files follow.
+**[O]** observed against a binary built from that commit; **[R]** read in the source only.
+`pkg/arc_import/golden_tests.blood` has recorded results of Go Arc's parsers; `golden/cases.py` and
+`golden/golden_test.go` make that file.
+
+## 1. Routes (internal/api/import.go)
+
+| Route | Auth when enabled | Answer |
+|---|---|---|
+| `POST /api/v1/import/csv` | admin | section 2 |
+| `GET /api/v1/import/stats` | any valid token | 200 `{"stats":{"total_errors":n,"total_records":n,"total_requests":n},"status":"success"}` |
+
+`total_requests` counts what reaches the handler, `total_errors` its refusals except the one for `x-arc-wait`,
+and `total_records` the rows of imports that succeeded. Requests refused by authentication or for a
+`Content-Encoding` are not counted. **[O]**
+
+## 2. CSV: checks in order
+
+The first match answers, as `{"error": ...}`. Nothing is written unless the row says so. **[O]** unless marked.
+
+| # | Condition | Answer |
+|---|---|---|
+| 1 | a `Content-Encoding` line other than `identity` | 415 `Content-Encoding is only accepted on write endpoints; send this request uncompressed` |
+| 2 | `x-arc-wait` present | 400 `x-arc-wait is supported only on /api/v1/write/msgpack and /api/v1/write/line-protocol; nothing was written` |
+| 3 | no `x-arc-database` and no `db` | 400 `database is required (set x-arc-database header or db query param)` |
+| 4 | bad database name | 400, the text of the write endpoints |
+| 5 | no `measurement` | 400 `measurement query parameter is required` |
+| 6 | bad measurement name | 400, the text of the write endpoints |
+| 7 | no write permission for it | 403 `access denied: no write permission for <db>.<m>` **[R]** |
+| 8 | no form, no part `file` with a file name, or a broken form before it | 400 `no file uploaded: use multipart/form-data with field name 'file'` |
+| 9 | the body is over `ingest.max_import_size` + 1 MiB | 413 `file exceeds maximum import size of <n> bytes (<size>)` |
+| 10 | `delimiter` is not one character | 400 `delimiter must be a single character, got %q` |
+| 11 | it is `"`, CR, LF, NUL or U+FFFD | 400 `failed to read CSV header: csv: invalid field or comment delimiter`; with `skip_rows`, `failed to skip rows: ...` |
+| 12 | the file ends before or in the skipped rows, or has no header | 400 `file is empty` |
+| 13 | it breaks off or is too large there | 400 `failed to skip rows: unexpected EOF` or `...: file exceeds maximum import size`; in the header 400 `failed to read CSV header: unexpected EOF` or 413 |
+| 14 | header: no time column, a name twice, names that differ in case, a bad name | 400, import.go `validateImportHeader` |
+| 15 | a time that is empty or can't be read | 400 `failed to parse time column %q: ...` with the row, counted from 1 after the header |
+| 16 | the file is too large, or breaks off | 413 as 9, or 400 `failed to read uploaded file: unexpected EOF` |
+| 17 | no rows | 400 `file contains no rows` |
+| 18 | no write slot within `ingest.import_queue_timeout_ms` | 503 `import rejected (retry): import refused: every import write slot on this node stayed busy for ingest.import_queue_timeout_ms; nothing was written, retry`, `X-Arc-Ingest-Refused: import_queue`, `Retry-After: 5` **[R]** |
+| 18b | the database is being deleted | 503 `import rejected (database is being deleted): nothing was written; send it again in a moment`, `Retry-After: 1` |
+| 18c | the buffer is full (`ingest.max_buffered_bytes`) | 503 `Write rejected (retry): <why>`, `X-Arc-Ingest-Refused: buffer_full`, `Retry-After: 5` **[R]** |
+| 18d | the buffer is closing | 503 `import rejected (retry): <why>` |
+| 19 | a write fails before any row is written | 400 for the content, else 503: `failed to ingest CSV data: <why>`; with `Retry-After: 5` when the log refuses it **[R]** |
+| 20 | a write fails after that | 500 `import stopped after writing <n> rows; running the whole file again writes them again: <why>` with `rows_written`, `stopped_at_measurement` and `written_measurements`. The rows stay **[R]** |
+| 21 | the last flush fails | 500 `failed to flush imported data; the rows were accepted and may still be stored, check before running the file again: <why>` **[R]** |
+| 22 | success | 200 `{"result":{"columns","database","duration_ms","measurement","partitions_created","rows_imported","time_range_max","time_range_min"},"status":"ok"}`, keys in Go's struct order |
+
+Rows are checked in chunks of 100,000, fewer for wide files (1,000,000 cells): 15 in an earlier chunk wins over 16.
+
+## 3. The file
+
+- The parameters are `time_column` (`time`), `time_format`, `delimiter` (`,`) and `skip_rows` (0, also for anything but a
+  whole number). An empty value is the default.
+- Quotes are read leniently (`LazyQuotes`), empty lines are skipped, missing cells are empty and further ones are ignored.
+  A byte order mark before the first name is dropped.
+- A column is Int64, Double, Boolean or text, whichever fits every value of the file; an empty cell is NULL, but `""` in a
+  text column. A column without values is text.
+- `time_format`: `epoch_s`, `epoch_ms`, `epoch_us`, `epoch_ns`; empty means to tell from each value. The time column is
+  stored as `time`, and `columns` in the answer names it so.
+- `partitions_created` is the number of hours that have rows.
+
+## 4. How the port does it
+
+The file is read twice, so a refused file has written nothing. A pass holds a chunk of rows at a time: up to 1,000,000
+cells or about 32 MB of text. The second pass collects them until they take about 128 MB, sorts them into hours and writes
+each hour in batches of at most 1,000,000 cells, with the columns in the order of their names. A write refused by schema
+churn is tried again five times.
+
+So an import holds the uploaded body, the rows of a window and one batch made from them. What it wrote waits in the
+buffer of `ingest`, where all imports together may add 256 MB each: above that an import waits up to two minutes for the
+store. A flush that loses rows of this import ends it with row 20 or 21, whenever it happens; one of other writers does not.
+
+A delete of the database waits until the import has ended, and an import that comes later is refused.
+When the server stops, an import ends at its next step, also while it waits for the store: 503 before a row is written,
+the answer of row 20 after.
+
+## 5. Differences from Go Arc
+
+- A cell that is not valid UTF-8 or larger than 32 MB is refused: 400 `failed to ingest CSV data: column %q has a value that is not valid UTF-8 at row <n>`, or `... a value larger than 32MB ...`.
+- A file with more than 65,535 columns, or with more than 16 MB of names, is refused with 400 before anything is written.
+- A form part with `Content-Transfer-Encoding: quoted-printable` counts as no file.
+- `ingest.import_write_concurrency = 0` is one import at a time, and each may add 256 MB to the buffer. Go Arc derives both from the memory limit.
+- A chunk also ends at 32 MB of text. With such large rows, a time that can't be read wins over a later fault of the file more often.
+- The name of the Iceberg warehouse is not reserved yet. Requests are not forwarded in a cluster.
+- A number with underscores that is also out of range, such as `0x_1p2000000`, is named `invalid syntax` with an `epoch_*` format.
+- A fractional time beyond the range of 64-bit microseconds is stored as the nearest end of it.
+- A batch that the log refuses gets no `X-Arc-Ingest-Refused`.
