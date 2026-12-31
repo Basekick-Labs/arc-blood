@@ -2,18 +2,22 @@
 """Checks pkg/server over real sockets: routing, refusals, time limits, fairness, shutdown.
 
     blood build server_probe.main -o target/server_probe
-    python3 scripts/server_checks.py target/server_probe [part ...]
+    python3 scripts/server_checks.py target/server_probe [--tls] [part ...]
 
 The parts run at the same time, each with its own server. Latency limits are wide, so that a busy
 machine passes; they catch a loop that waits for a client or a worker.
 """
+import atexit
 import json
 import os
 import resource
+import select
 import signal
 import socket
+import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -30,8 +34,10 @@ def ok(name, good, info=""):
 
 class Server:
     def __init__(self, host="127.0.0.1", workers=8, read=3000, write=3000, idle=5000, stop=10000, body=1 << 30, connections=10000, unknown=0, silent_log=False):
-        args = [host, workers, read, write, idle, stop, body, connections, unknown]
+        args = [host, workers, read, write, idle, stop, body, connections, unknown] + ([CERTIFICATES] if TLS else [])
         self.process = subprocess.Popen([BINARY, *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # A check that fails must not leave its server behind.
+        atexit.register(self.process.kill)
         self.port = int(self.process.stderr.readline().split()[1])
         self.lines = []
         self.signalled = False
@@ -101,10 +107,21 @@ class Server:
         ok(f"{name}: exit code {want}", code == want, code)
 
 
+def turned_away(port):
+    """Whether one more connection is refused: with 503, or without an answer where that would need a handshake."""
+    try:
+        return Client(port).answer()[0] == 503
+    except OSError:
+        return bool(TLS)
+
+
 class Client:
-    def __init__(self, port, host="127.0.0.1", seconds=15):
+    def __init__(self, port, host="127.0.0.1", seconds=15, shake=True):
         self.socket = socket.create_connection((host, port), 5)
         self.socket.settimeout(seconds)
+        if TLS and shake:
+            # An end without `close_notify` is an error here, see `cut`.
+            self.socket = TLS.wrap_socket(self.socket, suppress_ragged_eofs=False)
         self.file = self.socket.makefile("rb")
 
     def send(self, data):
@@ -139,6 +156,38 @@ class Client:
             return data, "closed"
         except OSError as e:
             return data, type(e).__name__
+
+    def swap(self, data):
+        """Sends `data` and closes the client's side, while it reads all that comes back."""
+        self.socket.setblocking(False)
+        got, waits = b"", (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError)
+        while data:
+            before = len(data), len(got)
+            try:
+                data = data[self.socket.send(data[:16384]):]
+            except waits:
+                pass
+            try:
+                got += self.socket.recv(1 << 20)
+            except waits:
+                pass
+            if (len(data), len(got)) == before:
+                select.select([self.socket], [], [], 0.01)
+        self.socket.settimeout(15)
+        self.end_sending()
+        return got + self.rest()[0]
+
+    def next_line(self):
+        """The next line, or nothing at the end of the connection, however it ends."""
+        try:
+            return self.file.readline()
+        except ssl.SSLEOFError:
+            return b""
+
+    def end_sending(self):
+        """Closes the client's side of TCP."""
+        with socket.socket(fileno=os.dup(self.socket.fileno())) as s:
+            s.shutdown(socket.SHUT_WR)
 
     def closed(self):
         return self.rest() == (b"", "closed")
@@ -488,7 +537,7 @@ def chunks(c):
     while (line := c.file.readline().strip()):
         headers.append(line)
     parts = []
-    while (line := c.file.readline()):
+    while (line := c.next_line()):
         size = int(line, 16)
         if size == 0:
             trailers = []
@@ -640,7 +689,7 @@ def log_lines():
             c.file.readline(), c.file.readline()
             c.send(b"write")
         if name.startswith("broken"):
-            c.socket.shutdown(socket.SHUT_WR)
+            c.end_sending()
         status = c.answer()[0]
         ok(f"answer: {name}", str(status) in line, status)
         c.close()
@@ -651,13 +700,15 @@ def log_lines():
     for name, data in (("nothing", b""), ("an empty line", b"\r\n")):
         c = Client(s.port)
         c.send(data)
-        c.socket.shutdown(socket.SHUT_WR)
+        c.end_sending()
         ok(f"a connection that ends after {name} is only closed", c.closed() and not s.lines, s.lines)
     c = Client(s.port)
     ok("a silent connection is only counted", c.answer()[0] == 408 and s.saw("without sending a request") and s.saw("timed_out=1") and not s.saw("Request error", 0.1), s.lines)
+    c.close()
+    time.sleep(0.2)
     held = [Client(s.port) for _ in range(6)]
     [c.ask("/health") for c in held]
-    ok("and so is one above the limit", Client(s.port).answer()[0] == 503)
+    ok("and so is one above the limit", turned_away(s.port))
     held[0].request("/wait/60000")
     time.sleep(0.2)
     s.stop("log lines", 1)
@@ -667,16 +718,15 @@ def log_lines():
     held = [Client(s.port) for _ in range(2)]
     [c.ask("/health") for c in held]
     for _ in range(3):
-        Client(s.port).answer()
+        turned_away(s.port)
     s.stop("counts at the end")
     ok("connections above the limit are counted", sum(int(x.rsplit("=", 1)[1]) for x in s.lines if "refused=" in x) == 3, s.lines)
 
     # Nobody reads the log: its pipe is full after some hundred lines.
     s = Server(silent_log=True)
-    c = Client(s.port)
     for _ in range(3000):
         Client(s.port).send(b"GET /x HTTP/1.1\r\nHost x\r\n\r\n")
-    ok("a log that nobody reads does not stop the connections", c.ask("/health")[0] == 200)
+    ok("a log that nobody reads does not stop the connections", s.ask("/health")[0] == 200)
     start = time.time()
     s.stop("a log that nobody reads")
     ok("and does not hold up the end", time.time() - start < 3, time.time() - start)
@@ -697,7 +747,7 @@ def log_lines():
     ok("nor does a slow reader", time.time() - start < 3, time.time() - start)
     # Standard error shares the full pipe, and a handler never ends.
     reads, writes = os.pipe()
-    args = ["127.0.0.1", 2, 3000, 3000, 3000, 1500, 1000, 100, 0]
+    args = ["127.0.0.1", 2, 3000, 3000, 3000, 1500, 1000, 100, 0, *([CERTIFICATES] if TLS else [])]
     p = subprocess.Popen([BINARY, *map(str, args)], stdout=writes, stderr=writes)
     port = int(os.read(reads, 100).split()[1])
     c = Client(port)
@@ -720,20 +770,32 @@ def fairness():
     s = Server()
     until = time.time() + 2.5
 
+    broken = []
+
     def flood(request):
+        # One thread, because two may not use one TLS connection at the same time.
         c = Client(s.port)
-
-        def read():
-            try:
-                while c.socket.recv(1 << 20):
+        c.socket.setblocking(False)
+        wait = (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError)
+        data, at = request * 4000, 0
+        try:
+            while time.time() < until:
+                idle = True
+                try:
+                    at = (at + c.socket.send(data[at:at + 16384])) % len(data)
+                    idle = False
+                except wait:
                     pass
-            except OSError:
-                pass
-
-        reader = threading.Thread(target=read, daemon=True)
-        reader.start()
-        while time.time() < until:
-            c.send(request * 4000)
+                try:
+                    if not c.socket.recv(1 << 20):
+                        raise EOFError
+                    idle = False
+                except wait:
+                    pass
+                if idle:
+                    select.select([c.socket], [], [], 0.01)
+        except (OSError, EOFError) as e:
+            broken.append(repr(e))
         c.close()
 
     flooding = together(*[lambda: flood(HEALTH)] * 2, *[lambda: flood(HEALTH.replace(b"/health", b"/none"))] * 2)
@@ -743,14 +805,13 @@ def fairness():
     join(flooding)
     ok("clients that pipeline without pause do not delay others", middle < 0.15, middle)
     ok("their requests do not pile up in memory", memory < 150, memory)
+    ok("and their connections hold", not broken, broken)
 
     lost = []
     for request in (HEALTH, HEALTH.replace(b"/health", b"/none")):
         for count in (10, 24, 60, 400, 2000):
             c = Client(s.port)
-            sender = together(lambda: (c.send(request * count), c.socket.shutdown(socket.SHUT_WR)))
-            answers = c.rest()[0].count(b"HTTP/1.1 20")
-            join(sender)
+            answers = c.swap(request * count).count(b"HTTP/1.1 20")
             # Go Arc cancels the request that runs when the client closes its side; it is still answered.
             if answers != count:
                 lost.append((request[:11], count, answers))
@@ -759,7 +820,7 @@ def fairness():
     for _ in range(40):
         c = Client(s.port)
         c.send(b"GET /big/3" + HOST + b"\r\nPOST /echo" + HOST + b"Content-Length: 5\r\n\r\nwrite")
-        c.socket.shutdown(socket.SHUT_WR)
+        c.end_sending()
         data, _ = c.rest()
         lost += not data.endswith(b"\r\n\r\nwrite")
     ok("the same behind a large answer", lost == 0, lost)
@@ -774,6 +835,16 @@ def fairness():
         data, end = b"", type(e).__name__
     ok("requests after Connection: close do not reset the answer", data.count(b" 200 OK") == 1 and end == "closed", (data[:20], end))
     s.stop("fairness")
+
+    s = Server(idle=60000)
+    before = s.memory_mb()
+    held = [Client(s.port) for _ in range(300)]
+    for c in held:
+        c.ask("/echo", method="POST", body=b"a" * 300000)
+        c.ask("/big/1")
+    used = s.memory_mb() - before
+    ok("a quiet connection keeps no buffers", used < 45, used)
+    s.stop("quiet connections")
 
 
 def shutdown():
@@ -846,7 +917,7 @@ def limits():
     s = Server(connections=3)
     clients = [Client(s.port) for _ in range(3)]
     time.sleep(0.1)
-    ok("one connection too many gets 503", Client(s.port).answer()[0] == 503)
+    ok("one connection too many is refused", turned_away(s.port))
     clients[0].close()
     time.sleep(0.2)
     ok("then there is room again", s.ask("/health")[0] == 200)
@@ -859,7 +930,7 @@ def limits():
         s = Server()
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, before)
-    clients = [Client(s.port) for _ in range(70)]
+    clients = [Client(s.port, shake=False) for _ in range(70)]
     time.sleep(0.5)
     used = s.cpu_seconds()
     time.sleep(2)
@@ -870,6 +941,224 @@ def limits():
     time.sleep(0.5)
     ok("and recovers", s.ask("/health")[0] == 200)
     s.stop("descriptors")
+
+
+class Records:
+    """A TLS client that decides itself which bytes go to the server, and when."""
+
+    def __init__(self, port, by=0):
+        self.socket = socket.create_connection(("127.0.0.1", port), 5)
+        self.socket.settimeout(10)
+        self.raw, self.out = ssl.MemoryBIO(), ssl.MemoryBIO()
+        self.tls = TLS.wrap_bio(self.raw, self.out)
+        while True:
+            try:
+                self.tls.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                self.push(by)
+                self.pull()
+        self.push(by)
+
+    def push(self, by=0):
+        """Sends what is encrypted, in pieces of `by` bytes."""
+        data = self.out.read()
+        for i in range(0, len(data), by or len(data) or 1):
+            self.socket.sendall(data[i:i + (by or len(data))])
+            if by:
+                time.sleep(0.0005)
+
+    def pull(self):
+        data = self.socket.recv(1 << 16)
+        self.raw.write(data) if data else self.raw.write_eof()
+
+    def write(self, *pieces):
+        """Each piece becomes a record of its own; nothing is sent yet."""
+        for p in pieces:
+            self.tls.write(p)
+
+    def say_goodbye(self):
+        try:
+            self.tls.unwrap()
+        except ssl.SSLError:
+            pass
+
+    def rest(self):
+        """What the server still sends, and how the connection ends."""
+        data = b""
+        while True:
+            try:
+                part = self.tls.read(1 << 16)
+                if not part:
+                    return data, "closed"
+                data += part
+            except ssl.SSLWantReadError:
+                self.pull()
+            except ssl.SSLZeroReturnError:
+                return data, "closed"
+            except ssl.SSLError as e:
+                return data, type(e).__name__
+
+
+def tls_only():
+    if not TLS:
+        return
+    s = Server(read=1200, idle=1500)
+    last = b" HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+
+    def raw(data):
+        c = Client(s.port, shake=False)
+        c.send(data)
+        start = time.time()
+        return c.rest()[0], time.time() - start
+
+    data, took = raw(HEALTH)
+    ok("plain HTTP gets no answer in plain text", b"HTTP" not in data and took < 1, data)
+    ok("bytes that are no handshake end the connection", raw(b"\x16\x03\x01\x00\x05hello")[1] < 1)
+    data, took = raw(b"\x16\x03\x01\x02\x00\x01")
+    ok("half a handshake is closed after the read time, without a 408", data == b"" and 0.8 < took < 3, (data, took))
+    ok("so is a silent connection, and it is counted", raw(b"")[0] == b"" and s.saw("without sending a request"))
+
+    c = Client(s.port)
+    _, headers, _ = c.ask("/health")
+    ok("the answer asks for HTTPS only", headers.get("Strict-Transport-Security") == "max-age=31536000; includeSubDomains")
+    start = time.time()
+    ok("a quiet connection ends in order after the idle time", c.closed() and time.time() - start > 1)
+    c = Client(s.port)
+    time.sleep(0.9)
+    c.send(b"GET /hea")
+    status, headers, _ = c.answer()
+    ok("the read time begins again after the handshake", status == 408 and "Strict-Transport-Security" not in headers, status)
+
+    def meets(name=None, **settings):
+        context = ssl.create_default_context(cafile=CERTIFICATES + "/cert.pem")
+        context.check_hostname = False
+        for key, value in settings.items():
+            if key == "alpn":
+                context.set_alpn_protocols(value)
+            else:
+                setattr(context, key, value)
+        try:
+            with socket.create_connection(("127.0.0.1", s.port), 5) as plain, context.wrap_socket(plain, server_hostname=name) as c:
+                c.sendall(b"GET /health" + last + b"\r\n")
+                return c.version(), c.selected_alpn_protocol(), c.recv(100)[:15]
+        except OSError as e:
+            return getattr(e, "reason", type(e).__name__)
+
+    good = ("TLSv1.3", None, b"HTTP/1.1 200 OK")
+    ok("a client that offers HTTP/2 gets HTTP/1.1", meets(alpn=["h2", "http/1.1"]) == good)
+    ok("a client that offers only HTTP/2 too, as in Go Arc", meets(alpn=["h2"]) == good)
+    ok("any server name gets the certificate", meets("other.test") == good == meets("localhost"))
+    ok("a client with TLS 1.2 is told why", meets(maximum_version=ssl.TLSVersion.TLSv1_2) == "TLSV1_ALERT_PROTOCOL_VERSION", meets(maximum_version=ssl.TLSVersion.TLSv1_2))
+
+    post = b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n"
+    c = Records(s.port, by=5)
+    c.write(b"GET /health" + last + b"\r\n")
+    c.push(5)
+    ok("five bytes at a time", b" 200 OK" in c.rest()[0])
+    c = Records(s.port)
+    c.write(post + b"\r\n", b"abc", b"def", post + b"X-Api-Key: good\r\n\r\n", b"gh", b"ijkl", b"GET /health" + last + b"\r\n")
+    c.push()
+    data, end = c.rest()
+    ok("many records in one piece", data.count(b" 200 OK") == 3 and b"abcdef" in data and b"ghijkl" in data and end == "closed", (data, end))
+    c = Records(s.port)
+    c.write(*[HEALTH] * 300, b"GET /health" + last + b"\r\n")
+    c.push()
+    data, end = c.rest()
+    ok("three hundred requests in records of their own", (data.count(b" 200 OK"), end) == (301, "closed"), (data.count(b" 200 OK"), end))
+    c = Records(s.port)
+    c.write(post + b"X-Api-Key: good\r\nExpect: 100-continue\r\n\r\n")
+    c.push()
+    time.sleep(0.2)
+    c.write(b"abcdef", b"GET /health" + last + b"\r\n")
+    c.push()
+    data = c.rest()[0]
+    ok("100 Continue", data.startswith(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK") and b"abcdef" in data, data)
+    c = Records(s.port)
+    c.write(HEALTH, HEALTH)
+    c.say_goodbye()
+    c.push()
+    data, end = c.rest()
+    ok("requests before the client's goodbye are answered", (data.count(b" 200 OK"), end) == (2, "closed"), (data, end))
+    c = Records(s.port)
+    c.write(b"GET /cancel" + HOST + b"\r\n")
+    c.push()
+    time.sleep(0.3)
+    c.say_goodbye()
+    c.push()
+    ok("a goodbye during a request cancels it", s.saw("cancelled: client gone"))
+    c = Records(s.port)
+    c.write(b"GET /wait/300" + HOST + b"\r\n")
+    c.push()
+    time.sleep(0.1)
+    c.write(HEALTH[:9])
+    c.push()
+    time.sleep(0.1)
+    c.write(HEALTH[9:])
+    c.push()
+    time.sleep(0.4)
+    c.write(b"GET /health" + last + b"\r\n")
+    c.push()
+    ok("a request that arrives while another runs", c.rest()[0].count(b" 200 OK") == 3)
+    c = Records(s.port)
+    c.write(HEALTH)
+    data = bytearray(c.out.read())
+    data[-1] ^= 1
+    c.socket.sendall(data)
+    data, end = c.rest()
+    ok("a changed record ends the connection and is not read", (data, end) == (b"", "SSLError"), (data, end))
+    c = Records(s.port)
+    c.socket.sendall(b"GET / HTTP/1.1\r\n")
+    start = time.time()
+    data, end = c.rest()
+    ok("plain text after the handshake is refused at once", (data, end) == (b"", "SSLError") and time.time() - start < 0.6, (data, end, time.time() - start))
+    c = Client(s.port)
+    c.request("/abort")
+    ok("an answer that breaks off has no orderly end", c.rest()[1] == "SSLEOFError")
+    before = s.memory_mb()
+    c = Records(s.port)
+    c.write(b"GET /abort" + HOST + b"\r\n" + b"x")
+    c.write(*[b"x" * 16384] * 2000)
+    try:
+        c.push()
+    except OSError:
+        pass
+    grown = s.memory_mb() - before
+    ok("what follows a broken answer does not pile up", grown < 15, grown)
+    c = Records(s.port)
+    c.write(b"POST /echo HTTP/1.1\r\nHost: x\r\nX-Api-Key: good\r\nContent-Length: 20000\r\nConnection: close\r\n\r\n", *[b"%d" % (i % 10) for i in range(20000)])
+    c.push()
+    ok("a body with one byte in each record", c.rest()[0].endswith(b"0123456789" * 2000))
+    c = Client(s.port)
+    c.request("/drip/1", version="1.0")
+    ok("a whole one over HTTP/1.0 has", c.rest()[1] == "closed")
+
+    p = subprocess.Popen(["openssl", "s_client", "-connect", f"127.0.0.1:{s.port}", "-crlf"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    time.sleep(0.4)
+    for text in (b"K\n", b"GET /health HTTP/1.1\nHost: x\n\n", b"k\n", b"GET /health HTTP/1.1\nHost: x\nConnection: close\n\n"):
+        p.stdin.write(text)
+        p.stdin.flush()
+        time.sleep(0.2)
+    ok("the client may change the keys", p.communicate(timeout=10)[0].count(b" 200 OK") == 2)
+
+    stop = time.time() + 2
+
+    def shaking():
+        while time.time() < stop:
+            Client(s.port).close()
+
+    c = Client(s.port)
+    busy = together(*[shaking] * 8)
+    times = []
+    while time.time() < stop:
+        start = time.time()
+        c.ask("/health")
+        times.append(time.time() - start)
+        time.sleep(0.01)
+    join(busy)
+    times.sort()
+    ok("clients that connect without pause do not delay others", times[len(times) // 2] < 0.15, times[len(times) // 2])
+    s.stop("tls")
 
 
 def addresses():
@@ -889,6 +1178,16 @@ def addresses():
         s.process.wait(10)
 
 
+def client_tls():
+    """Makes a certificate for this run, and a client that trusts it alone."""
+    cert, key = CERTIFICATES + "/cert.pem", CERTIFICATES + "/key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "2", "-subj", "/CN=localhost",
+                    "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1", "-addext", "basicConstraints=critical,CA:FALSE"], check=True, capture_output=True)
+    context = ssl.create_default_context(cafile=cert)
+    context.check_hostname = False
+    return context
+
+
 def has_ipv6():
     try:
         with socket.socket(socket.AF_INET6) as s:
@@ -898,8 +1197,11 @@ def has_ipv6():
         return False
 
 
-PARTS = [requests, refusals, unknown_callers, counts, browsers, threads, times, workers, streams, log_lines, fairness, shutdown, limits]
+PARTS = [requests, refusals, unknown_callers, counts, browsers, threads, times, workers, streams, log_lines, fairness, shutdown, limits, tls_only]
 BINARY = os.path.abspath(sys.argv[1])
+CHOSEN = [a for a in sys.argv[2:] if a != "--tls"]
+CERTIFICATES = tempfile.mkdtemp() if "--tls" in sys.argv else ""
+TLS = client_tls() if CERTIFICATES else None
 HAS_IPV6 = has_ipv6()
 
 
@@ -907,11 +1209,12 @@ def guarded(part):
     try:
         part()
     except Exception as e:
-        ok(part.__name__, False, repr(e))
+        where = e.__traceback__.tb_next
+        ok(part.__name__, False, f"line {where.tb_lineno}: {e!r}")
 
 
 if __name__ == "__main__":
-    chosen = [p for p in PARTS + [addresses] if not sys.argv[2:] or p.__name__ in sys.argv[2:]]
+    chosen = [p for p in PARTS + [addresses] if not CHOSEN or p.__name__ in CHOSEN]
     # `limits` lowers a limit of this process for a moment, so it starts alone.
     if limits in chosen:
         guarded(limits)

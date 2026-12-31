@@ -47,6 +47,8 @@ const LAST_GEN: u32 = 0xffff_fff0
 /// Where a connection is.
 @derive(std.Eq, Copy)
 enum Stage {
+    /// The encryption is being agreed on.
+    Shaking
     /// Waiting for a head, or for the rest of one.
     Head
     /// A worker checks the token; the body waits in the socket.
@@ -71,6 +73,9 @@ linear struct Slot {
     fd: i32
     gen: u32
     stage: Stage
+    secure: Secure
+    /// The answer broke off, and the client has to be able to tell.
+    cut: bool
     conn: http.Conn
     /// The request whose body is arriving.
     req: Option<Request>
@@ -137,6 +142,21 @@ pub fn serve(move listener: Listener, signals: std.sys.SignalWatcher, options: O
     needs { Handler, Gate, arc_metrics.Metrics, LastLines, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
     fails { std.sys.IoError, RouteError }
 {
+    provide { tls.Disabled, Unlocked } { serve_on(move listener, signals, options)? }
+}
+
+/// Like [[serve]], with TLS 1.3 on every connection. `server` stays with the caller.
+pub fn serve_tls(move listener: Listener, signals: std.sys.SignalWatcher, options: Options, server: tls.Server)
+    needs { tls.Tls, Handler, Gate, arc_metrics.Metrics, LastLines, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, RouteError }
+{
+    provide { Locked(server) } { serve_on(move listener, signals, options)? }
+}
+
+priv fn serve_on(move listener: Listener, signals: std.sys.SignalWatcher, options: Options)
+    needs { Door, tls.Tls, Handler, Gate, arc_metrics.Metrics, LastLines, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, RouteError }
+{
     let Listener { fd, .. } = move listener
     let lfd = std.os.into_raw(move fd)
     defer { if lfd >= 0 { close_raw(lfd) } }
@@ -188,12 +208,14 @@ pub fn serve(move listener: Listener, signals: std.sys.SignalWatcher, options: O
 /// Every connection, open or free.
 linear struct Table {
     slots: Vec<Slot>
+    /// How many more connections may go on with their handshake in this turn.
+    shakes: u64
     free: Vec<u64>
     open: u64
     gen: u32
 }
 
-priv fn Table.close(move c: Table) needs { std.sys.Net } {
+priv fn Table.close(move c: Table) needs { std.sys.Net, tls.Tls } {
     let Table { slots, .. } = move c
     Vec.drain_with(move slots) { move s => drop_slot(move s) }
 }
@@ -206,10 +228,10 @@ priv fn Table.lookup(c: Table, raw: u64) -> Option<u64> {
     if i < c.slots.len() && c.slots[i].fd >= 0 && token(i, c.slots[i].gen) == raw { .Some(i) } else { .None }
 }
 
-priv fn Table.add(mut c: Table, fd: i32, t: Turn, o: Options) -> u64 needs { std.sys.Net } {
+priv fn Table.add(mut c: Table, fd: i32, t: Turn, o: Options) -> u64 needs { Door, tls.Tls, std.sys.Net } {
     c.gen = if c.gen >= LAST_GEN { 1 } else { c.gen + 1 }
     c.open += 1
-    let s = new_slot(fd, c.gen, t.now, o)
+    let s = new_slot(fd, c.gen, t.now, o, Door.locked())
     let i = c.free.pop() catch { std.NotFound {} => {
         c.slots.push_linear(move s)
         return c.slots.len() - 1
@@ -218,17 +240,23 @@ priv fn Table.add(mut c: Table, fd: i32, t: Turn, o: Options) -> u64 needs { std
     i
 }
 
-priv fn Table.remove(mut c: Table, i: u64, mut poll: std.sys.Poller, o: Options) needs { std.sys.Net, std.sys.Poll } {
+priv fn Table.remove(mut c: Table, i: u64, mut poll: std.sys.Poller, o: Options) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
     if !c.slots[i].held.is_empty() { std.sys.Poll.deregister(mut poll, c.slots[i].fd) ?? () }
-    drop_slot(std.mem.replace(mut c.slots[i], new_slot(-1, 0, 0, o)))
+    part_well(mut c.slots[i])
+    drop_slot(std.mem.replace(mut c.slots[i], new_slot(-1, 0, 0, o, false)))
     c.free.push(i)
     c.open -= 1
 }
 
 /// Runs one connection and tells the poller what it waits for now.
 priv fn Table.step(mut c: Table, i: u64, readable: bool, mut poll: std.sys.Poller, shop: Shop, mut tally: Tally, routes: Routes, t: Turn, o: Options)
-    needs { Handler, Gate, arc_metrics.Metrics, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { Handler, Gate, arc_metrics.Metrics, Door, tls.Tls, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
+    if readable && c.slots[i].stage is .Shaking {
+        // Its bytes stay in the socket, so the poller names it again in the next turn.
+        if c.shakes == 0 { return }
+        c.shakes -= 1
+    }
     let id = token(i, c.slots[i].gen)
     let ok = !readable || on_readable(mut c.slots[i], t, o)
     ok = ok && drive(mut c.slots[i], id, shop, routes, t, o) && watch(mut c.slots[i], id, mut poll)
@@ -248,14 +276,17 @@ priv fn watch(mut s: Slot, id: u64, mut poll: std.sys.Poller) -> bool needs { st
     done.is_ok()
 }
 
+/// A signature with RSA takes the loop up to a few milliseconds.
+const SHAKES: u64 = 8
+
 const TOO_MANY: str = "The connection cannot be served because Server.Concurrency limit exceeded"
 
 fn run_loop(mut lfd: i32, signals: std.sys.SignalWatcher, mut poll: std.sys.Poller, shop: Shop, ready: std.sync.Channel<u64>, routes: Routes, o: Options)
-    needs { Handler, Gate, arc_metrics.Metrics, LastLines, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process }
+    needs { Handler, Gate, arc_metrics.Metrics, LastLines, Door, tls.Tls, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process }
     fails { std.sys.IoError }
 {
     let tally = Tally { counts: NO_COUNTS, next_ms: 0, unread_ms: 0 }
-    let table = Table { slots: Vec.new_linear<Slot>(), free: [], open: 0, gen: 0 }
+    let table = Table { slots: Vec.new_linear<Slot>(), shakes: SHAKES, free: [], open: 0, gen: 0 }
     defer Table.close(move table)
     std.sys.Poll.register(mut poll, lfd, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
     if std.sys.Signals.poll_fd(signals) is .Some(fd) {
@@ -275,6 +306,7 @@ fn run_loop(mut lfd: i32, signals: std.sys.SignalWatcher, mut poll: std.sys.Poll
         let now = dates.now()
         t.now = now.ms
         t.date = now.date
+        table.shakes = SHAKES
         for e in events {
             let raw = e.token.raw
             if raw == LISTENER {
@@ -349,7 +381,7 @@ priv fn exhausted(kind: std.sys.IoKind) -> bool {
 }
 
 /// False when accepting must pause, because the system refuses more connections for now.
-priv fn accept_all(mut table: Table, lfd: i32, mut poll: std.sys.Poller, mut tally: Tally, t: Turn, o: Options) -> bool needs { std.sys.Net, std.sys.Poll } {
+priv fn accept_all(mut table: Table, lfd: i32, mut poll: std.sys.Poller, mut tally: Tally, t: Turn, o: Options) -> bool needs { Door, tls.Tls, std.sys.Net, std.sys.Poll } {
     // Bounded, so that a flood of new connections leaves time for the open ones.
     let failed: u64 = 0
     for _ in 0..256 {
@@ -364,9 +396,12 @@ priv fn accept_all(mut table: Table, lfd: i32, mut poll: std.sys.Poller, mut tal
             }
         }
         if table.open >= o.max_connections {
-            let tx = std.bytes.Bytes.new()
-            let _ = write_answer(mut tx, Response.text(503, TOO_MANY), t.date, Framing { keep: false, bare: true, head_only: false, http10: false, cors: .Off })
-            let _ = write_raw(fd, tx, 0)
+            // With TLS an answer would need a handshake first.
+            if !Door.locked() {
+                let tx = std.bytes.Bytes.new()
+                let _ = write_answer(mut tx, Response.text(503, TOO_MANY), t.date, Framing { keep: false, bare: true, head_only: false, http10: false, secure: false, cors: .Off })
+                let _ = write_raw(fd, tx, 0)
+            }
             close_raw(fd)
             tally.counts.turned_away += 1
             continue
@@ -380,7 +415,7 @@ priv fn accept_all(mut table: Table, lfd: i32, mut poll: std.sys.Poller, mut tal
 
 /// Closes what is out of time, and drives a shutdown.
 priv fn sweep(mut table: Table, mut poll: std.sys.Poller, shop: Shop, mut tally: Tally, routes: Routes, mut t: Turn, o: Options)
-    needs { Handler, Gate, arc_metrics.Metrics, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { Handler, Gate, arc_metrics.Metrics, Door, tls.Tls, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let cancel_now = t.stopping && !t.cancelled && t.now >= t.grace_until
     if cancel_now {
@@ -396,7 +431,10 @@ priv fn sweep(mut table: Table, mut poll: std.sys.Poller, shop: Shop, mut tally:
         if cancel_now { if table.slots[i].pending is .Some(p) { p.cancel.cancel(.Stopping) } }
         match lateness(table.slots[i], t) {
             .No => {}
-            .Close => table.remove(i, mut poll, o)
+            .Close => {
+                if table.slots[i].stage is .Shaking && table.slots[i].secure.raw.is_empty() && table.slots[i].secure.conn is .None { tally.counts.silent += 1 }
+                table.remove(i, mut poll, o)
+            }
             .Timeout => {
                 let silent = table.slots[i].quiet && !table.slots[i].answered
                 refuse(mut table.slots[i], 408, t, o)

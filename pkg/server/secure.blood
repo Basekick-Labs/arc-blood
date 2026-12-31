@@ -1,0 +1,253 @@
+namespace server
+
+/// Where the encryption of a connection stands.
+@derive(std.Eq, Copy)
+enum Shield {
+    /// Plain HTTP.
+    Plain
+    Shaking
+    Open
+    /// Nothing more is encrypted or decrypted. What the client still sends is dropped.
+    Closed
+}
+
+/// The encrypted side of one connection. For plain HTTP it stays empty.
+linear struct Secure {
+    shield: Shield
+    /// Made when the first bytes arrive, so that a silent connection costs nothing.
+    conn: Option<tls.Conn>
+    /// What the client sent and nobody has decrypted yet.
+    raw: std.bytes.Bytes
+    /// What is encrypted and waits for the client to take it.
+    out: std.bytes.Bytes
+    sent: u64
+    /// Records written with the current key.
+    records: u64
+}
+
+/// Begins the encryption of a new connection.
+service Door {
+    fn locked() -> bool
+    fn begin() -> tls.Conn fails { tls.Error }
+}
+
+layer Unlocked: Door {
+    fn locked() -> bool { false }
+    fn begin() -> tls.Conn fails { tls.Error } { fail tls.Error.Disabled }
+}
+
+layer Locked(server: tls.Server): Door needs { tls.Tls } {
+    fn locked() -> bool { true }
+    // `tls.awslc` takes its random bytes from the system and ignores this seed.
+    fn begin() -> tls.Conn fails { tls.Error } { tls.Tls.accept(server, [0u8; 32])? }
+}
+
+fn new_secure(shield: Shield) -> Secure {
+    Secure { shield, conn: .None, raw: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), sent: 0, records: 0 }
+}
+
+fn drop_secure(move c: Secure) needs { tls.Tls } {
+    let Secure { conn, .. } = move c
+    if move conn is .Some(x) { tls.Tls.close(move x) }
+}
+
+/// The largest record, and the most that is encrypted before it is sent.
+priv const RECORD: u64 = 16_384
+priv const SEAL_MAX: u64 = 65_536
+/// How much is read at once, so that few decrypted bytes are ahead of what the server has asked for.
+priv const RAW_MAX: u64 = 65_536
+/// AES-GCM may protect 2^24.5 records with one key (RFC 8446, 5.5).
+const KEY_RECORDS: u64 = 8_388_608
+
+/// Something is left to write, encrypted or not.
+fn Slot.unsent(s: Slot) -> bool { s.sent < s.tx.len() || s.secure.sent < s.secure.out.len() }
+
+/// More has arrived than the current request, also when it is not decrypted yet.
+fn Slot.owed(s: Slot) -> bool { s.conn.owed() || !s.secure.raw.is_empty() }
+
+/// Sends once. `n` counts bytes on the wire.
+fn send(mut s: Slot) -> http.Flow needs { std.sys.Net, tls.Tls } {
+    if s.secure.shield is .Plain {
+        let f = write_raw(s.fd, s.tx, s.sent)
+        if f is .Moved { n } { s.sent += n }
+        return f
+    }
+    if s.secure.sent == s.secure.out.len() {
+        let end = std.num.min(s.tx.len(), s.sent + SEAL_MAX)
+        // One record at a time, because the library keeps a buffer for the most it has had to encrypt at once.
+        while s.sent < end {
+            let to = std.num.min(end, s.sent + RECORD)
+            if !seal(mut s.secure, s.tx.view_range(s.sent, to)) { return .Failed }
+            s.sent = to
+        }
+    }
+    flush(s.fd, mut s.secure)
+}
+
+priv fn flush(fd: i32, mut c: Secure) -> http.Flow needs { std.sys.Net } {
+    let f = write_raw(fd, c.out, c.sent)
+    if f is .Moved { n } { c.sent += n }
+    // Between answers an open connection keeps no buffer.
+    if c.sent == c.out.len() {
+        c.out = std.bytes.Bytes.new()
+        c.sent = 0
+    }
+    f
+}
+
+fn seal(mut c: Secure, plain: [u8]) -> bool needs { tls.Tls } {
+    if c.shield != .Open { return false }
+    let .Some(conn) = c.conn else { return false }
+    if c.records >= KEY_RECORDS {
+        c.records = 0
+        let fresh = c.out.with_vec({ mut v => (try tls.Tls.update_keys(conn, .NotRequested, mut v)).is_ok() })
+        if !fresh { return false }
+    }
+    c.records += (plain.len() + RECORD - 1) / RECORD
+    c.out.with_vec({ mut v => (try tls.Tls.seal_pair(conn, plain, [], mut v)).is_ok() })
+}
+
+/// Tells the client that nothing follows. False when that has been done already.
+fn say_goodbye(mut c: Secure) -> bool needs { tls.Tls } {
+    if c.shield != .Open { return false }
+    c.shield = .Closed
+    let .Some(conn) = std.mem.take(mut c.conn) else { return false }
+    c.out.with_vec({ mut v => tls.Tls.close_notify(move conn, mut v) })
+}
+
+/// For a connection that closes between two answers: tells the client, if that needs no waiting.
+/// After half an answer it does not, so that the client can tell.
+fn part_well(mut s: Slot) needs { std.sys.Net, tls.Tls } {
+    if s.cut || s.unsent() || s.pending is .Some(_) { return }
+    if say_goodbye(mut s.secure) { let _ = flush(s.fd, mut s.secure) }
+}
+
+/// The answer is out, or cannot be sent. What the client sends from now on must not pile up.
+fn lock_up(mut c: Secure) {
+    if c.shield == .Plain { return }
+    c.shield = .Closed
+    c.raw = std.bytes.Bytes.new()
+}
+
+/// What one look at the client's bytes gave.
+@derive(std.Eq, Copy)
+struct Got {
+    /// Bytes for the request.
+    plain: bool
+    /// The client sends nothing more.
+    ended: bool
+    failed: bool
+}
+
+/// Decrypts whole records that have arrived, as far as the current stage may read.
+fn unseal(mut s: Slot) -> Got needs { std.sys.Net, tls.Tls } {
+    let got = Got { plain: false, ended: false, failed: false }
+    if s.secure.shield != .Open { return got }
+    let .Some(conn) = s.secure.conn else { return got }
+    // Records are taken out one by one: the library moves all that follows each one, which is slow for many small ones.
+    let at: u64 = 0
+    let one = std.bytes.Bytes.new()
+    while s.stage is .Body || s.conn.rx.len() - s.conn.at < MAX_HEAD {
+        let size = record_size(s.secure.raw.view_range(at, s.secure.raw.len()))
+        if size == 0 { break }
+        one.clear()
+        one.push_bytes(s.secure.raw.view_range(at, at + size))
+        at += size
+        match open_one(conn, mut one, mut s.conn.rx, mut s.secure.out) {
+            // It got a whole record.
+            .Ok(.NeedMore) => {
+                got.failed = true
+                break
+            }
+            .Ok(.Data { .. }) => { got.plain = true }
+            .Ok(.Handled) => {}
+            .Ok(.PeerClosed) => {
+                got.ended = true
+                at = s.secure.raw.len()
+                break
+            }
+            .Err(_) => {
+                // The client learns why, if there is room for it.
+                let _ = flush(s.fd, mut s.secure)
+                got.failed = true
+                break
+            }
+        }
+        if !one.is_empty() {
+            got.failed = true
+            break
+        }
+    }
+    if at == s.secure.raw.len() { s.secure.raw = std.bytes.Bytes.new() } else if at > 0 { s.secure.raw.consume(at) }
+    got
+}
+
+/// The length of the first record in `raw` with its head, or 0 while it is not whole. A head that
+/// is wrong counts as the whole record, so that the library refuses it at once.
+fn record_size(raw: [u8]) -> u64 {
+    match (try tls.record_frame(raw)) {
+        .Ok(.Partial) => 0
+        .Ok(.Whole { len }) => tls.RECORD_HEADER_LEN + len
+        .Err(_) => tls.RECORD_HEADER_LEN
+    }
+}
+
+priv fn open_one(conn: tls.Conn, mut raw: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut out: std.bytes.Bytes) -> std.Result<tls.Opened, tls.Error> needs { tls.Tls } {
+    raw.with_vec({ mut r => plain.with_vec({ mut p => out.with_vec({ mut o => try tls.Tls.open_record(conn, mut r, mut p, mut o) }) }) })
+}
+
+@derive(Copy)
+enum Shaken { More, Done, Failed }
+
+/// Goes on with the handshake.
+fn shake(mut c: Secure) -> Shaken needs { Door, tls.Tls } {
+    if c.raw.is_empty() { return .More }
+    if c.conn is .None {
+        match (try Door.begin()) {
+            .Ok(conn) => { if std.mem.replace(mut c.conn, .Some(move conn)) is .Some(old) { tls.Tls.close(move old) } }
+            .Err(_) => return .Failed
+        }
+    }
+    let .Some(conn) = c.conn else { return .Failed }
+    while true {
+        let before = c.raw.len()
+        let step = step_one(conn, mut c.raw, mut c.out)
+        match step {
+            .Ok(.NeedMore) => if c.raw.is_empty() || c.raw.len() == before { return .More }
+            .Ok(.ServerEstablished { .. }) => {
+                c.shield = .Open
+                return .Done
+            }
+            _ => {
+                c.shield = .Closed
+                return .Failed
+            }
+        }
+    }
+    .Failed
+}
+
+priv fn step_one(conn: tls.Conn, mut raw: std.bytes.Bytes, mut out: std.bytes.Bytes) -> std.Result<tls.Step, tls.Error> needs { tls.Tls } {
+    raw.with_vec({ mut r => out.with_vec({ mut o => try tls.Tls.step(conn, mut r, mut o) }) })
+}
+
+/// Reads once from the client.
+fn receive(mut s: Slot) -> http.Flow needs { std.sys.Net, tls.Tls } {
+    match s.secure.shield {
+        .Plain => read_raw(s.fd, mut s.conn.rx, READ_MAX)
+        .Shaking => read_raw(s.fd, mut s.secure.raw, RECORD)
+        .Closed => {
+            let f = read_raw(s.fd, mut s.secure.raw, RAW_MAX)
+            s.secure.raw.clear()
+            f
+        }
+        .Open => match read_raw(s.fd, mut s.secure.raw, RAW_MAX) {
+            .Moved { n } => {
+                let got = unseal(mut s)
+                if got.ended { s.ended = true }
+                if got.failed { .Failed } else if got.plain { .Moved { n } } else if got.ended { .Ended } else { .Blocked }
+            }
+            other => other
+        }
+    }
+}

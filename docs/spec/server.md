@@ -117,7 +117,22 @@ In the port no public path looks at the token, so a longer body gets 401 there e
 - `server.port` 0 lets the system choose; Go logs the real address.
 - `server.max_connections`: a configured value wins; otherwise `internal/api/max_connections.go:53-68`: 262144 without an open-file limit, else `min(262144, max(limit - reserve, limit/4, 1))` with `reserve = max(limit/4, 256 + 8 x database.max_connections)` (64 when that is unlimited). Warnings: `cmd/arc/max_connections.go`. Go raises the soft open-file limit to the hard one at startup; Blood does not, so where the soft limit is low (often 1024) set `LimitNOFILE` or `ulimit -n` for the port.
 - A server that does not get a thread for every worker does not start: exit 1 after at most 10 seconds.
-- **TLS**: 1.3 only, with Blood's `tls.awslc`; Go also accepts 1.2, which Blood does not offer (a 1.2 handshake was refused [O, with the other backend]). Clients that need 1.2 go through a reverse proxy. A certificate or key that cannot be used stops the start; the server never falls back to plain HTTP. TLS is a later slice, behind a transport seam in the loop.
+- **TLS**: 1.3 only, with Blood's `tls.awslc`; Go also accepts 1.2, which Blood does not offer (a 1.2 handshake was refused [O, with the other backend]). Clients that need 1.2 go through a reverse proxy. A certificate or key that cannot be used stops the start; the server never falls back to plain HTTP.
+
+### TLS on a connection (`serve_tls`)
+
+As in Go Arc:
+- A client that speaks plain HTTP, sends something else or sends nothing gets no HTTP answer; the connection closes [O]. The handshake has `server.read_timeout`; after it the same time begins again for the first request, and a request that is late then gets 408 [O].
+- No ALPN: a client that offers HTTP/2 gets HTTP/1.1 [O]. Every server name gets the one certificate [O]. Answers with the security headers also have `Strict-Transport-Security: max-age=31536000; includeSubDomains` [O].
+
+The port's own rules:
+- A connection above `server.max_connections` closes without the 503, which would need a handshake first.
+- The loop does the handshakes, at most 8 steps in one turn, so that many new clients cannot keep it from the open connections.
+- What the client sent is decrypted only when the plain side would read it. Whole records that wait cause no event of the poller, so the loop asks for them before it waits.
+- An end in order sends `close_notify`. After half an answer it is left out, so that the client can tell; this matters most for HTTP/1.0, where the end of the connection ends the answer.
+- A `close_notify` from the client counts as the end of its side: requests that arrived before it are answered, and a running one is cancelled. Go Arc lets that one go on, although it cancels for the same end over plain HTTP.
+- After large bodies and answers a quiet connection keeps up to about 85 KB with TLS, most of it in the library, and about 20 KB without.
+- The key for writing changes after 2^23 records (RFC 8446, 5.5).
 
 ## 10. Shutdown (`server_shutdown.go`, `internal/shutdown/shutdown.go`)
 
