@@ -314,7 +314,7 @@ Deliberate differences:
 - At most 128 requests more than there are connections run or wait at once. The next one is a 503 with `Retry-After: 1`; in Go it waits until its time limit. Each of them holds a worker, and 16 workers stay free for all other requests.
 - A query always ends when its client leaves. `query.cancel_on_client_disconnect = false` gives a warning at the start.
 - `database.thread_count` is at most 1024, with a warning.
-- Spill files older than a minute are removed when the engine opens, as in Go, but without a log line.
+- Spill files older than a minute are removed when the engine opens, as in Go, but without a log line. Younger ones can still be in use, and to remove such a file makes its query fail. So the server remembers them, and removes those that have not changed a minute later. Go leaves them until DuckDB's first query that spills, or the next start.
 - `open_database` refuses relative paths and zero connections. Go makes paths absolute first; here the unit that reads the configuration must do that, and refuse roots such as `/` and `/etc` (main.go:679).
 - `database.allocator_background_threads` is DuckDB's setting of that name. Go also sets the allocator again later on (`allocator_purge`).
 - A table name with a character beyond ASCII is no measurement: it goes to DuckDB as it is, and so do all bytes after a comment.
