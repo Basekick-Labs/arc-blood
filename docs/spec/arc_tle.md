@@ -22,6 +22,7 @@ Checks in order. The first match answers, as `{"error": ...}`. **[O]** unless ma
 | 5 | bad `x-arc-measurement` (`satellite_tle` without the header) | 400, the text of the write endpoints |
 | 6 | no satellite | 400 `No valid TLE records in request`, with ` (warnings: [<w1> <w2> ...])` if there are any |
 | 7 | no write permission | 403 `access denied: no write permission for <db>.<m>` |
+| 7b | the license stops writes ([license.md](license.md)) | 503, `X-Arc-Ingest-Refused: license_grace`, `Retry-After: 300` |
 | 8 | text for a column that is stored as binary | 400, the text of the write endpoints |
 | 9 | the buffer refuses the write | ingest.md section 1 **[R]** |
 | 10 | success | 204. Warnings are only logged |
