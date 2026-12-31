@@ -16,7 +16,8 @@ pub struct BufferOptions {
     pub flush_timeout_seconds: i64 = 30
     pub sort_keys: SortKeys = SortKeys {}
     pub file: FileOptions = FileOptions {}
-    pub log: LogMode = .Off
+    /// `wal.enabled`: rows go into the write-ahead log before they are buffered.
+    pub log: bool = false
 }
 
 /// `share`: how many workers may store queued rows at a time, and how many aged ones.
@@ -492,11 +493,12 @@ const LOG_PAUSE_NS: u64 = 30_000_000_000
 priv fn note_intent(state: std.sync.Shared<std.sync.Mutex<State>>, path: str, size: u64, tokens: [wal.Token]) -> bool
     needs { wal.Wal, std.sys.Clock, std.tasks.Tasks, std.Log } {
     if is_stuck(state) { return false }
-    let (why, late) = try {
+    let start = std.sys.Clock.now()
+    let why = try {
         with_timeout(std.time.Duration { ns: LOG_WAIT_NS }) { wal.Wal.record_intent(path, size, tokens)? }
         return true
-    } catch { wal.Error { text, .. } => (text.clone(), false), std.tasks.Timeout { .. } => ("no answer in time", true) }
-    if note_trouble(state, late) {
+    } catch { wal.Error { text, .. } => text.clone(), std.tasks.Timeout { .. } => "no answer in time" }
+    if note_trouble(state, std.sys.Clock.now().saturating_sub(start)) {
         std.Log.warn("The write-ahead log has no note of a file that is being stored: a crash now stores its rows twice", [.Str("path", path), .Str("error", why)])
     }
     false
@@ -507,11 +509,12 @@ priv fn note_intent(state: std.sync.Shared<std.sync.Mutex<State>>, path: str, si
 priv fn mark(state: std.sync.Shared<std.sync.Mutex<State>>, db: str, measurement: str, tokens: [wal.Token])
     needs { wal.Wal, std.sys.Clock, std.tasks.Tasks, std.Log } {
     if tokens.is_empty() { return }
-    let (why, late) = try {
+    let start = std.sys.Clock.now()
+    let why = try {
         with_timeout(std.time.Duration { ns: log_wait(state) }) { wal.Wal.mark_flushed(tokens)? }
         return
-    } catch { wal.Error { text, .. } => (text.clone(), false), std.tasks.Timeout { .. } => ("no answer in time", true) }
-    if note_trouble(state, late) {
+    } catch { wal.Error { text, .. } => text.clone(), std.tasks.Timeout { .. } => "no answer in time" }
+    if note_trouble(state, std.sys.Clock.now().saturating_sub(start)) {
         std.Log.warn("The write-ahead log has not confirmed that rows are stored: a crash can store them twice", [.Str("database", db), .Str("measurement", measurement), .Str("error", why)])
     }
 }
@@ -523,12 +526,13 @@ priv fn is_stuck(state: std.sync.Shared<std.sync.Mutex<State>>) -> bool needs { 
 
 priv fn log_wait(state: std.sync.Shared<std.sync.Mutex<State>>) -> i64 needs { std.sys.Clock } { if is_stuck(state) { 1_000_000 } else { LOG_WAIT_NS } }
 
-/// True when it is time for another line about the log: one per second. `late`: a call got no answer.
-priv fn note_trouble(state: std.sync.Shared<std.sync.Mutex<State>>, late: bool) -> bool needs { std.sys.Clock } {
+/// True when it is time for another line about the log: one per second. `waited` is how long the call
+/// took that failed: the log gives up a wait by itself, too.
+priv fn note_trouble(state: std.sync.Shared<std.sync.Mutex<State>>, waited: u64) -> bool needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     state.with_mutex { mut s =>
         // Not extended while it lasts, so that a log that recovered is used again.
-        if late && now >= s.log_stuck_until { s.log_stuck_until = now + LOG_PAUSE_NS }
+        if waited >= SLOW_NS && now >= s.log_stuck_until { s.log_stuck_until = now + LOG_PAUSE_NS }
         let quiet = s.log_told is .Some(at) && now - std.num.min(now, at) < TROUBLE_LOG_NS
         if !quiet { s.log_told = .Some(now) }
         !quiet
@@ -536,6 +540,7 @@ priv fn note_trouble(state: std.sync.Shared<std.sync.Mutex<State>>, late: bool) 
 }
 
 const TROUBLE_LOG_NS: u64 = 1_000_000_000
+const SLOW_NS: u64 = 2_000_000_000
 
 /// Writes one file within its time. The error, or "" when it is stored.
 priv fn put(path: str, body: [u8], ns: i64) -> str needs { FlushStore, std.tasks.Tasks } {
@@ -619,7 +624,7 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         if !refused.is_empty() { fail FlushError { message: refused.clone() } }
         let why = empty_database(state, l, wake, db, end)
         // Asked once: rows that failed are replayed into the database, which it refuses now.
-        if why.is_empty() && o.log != .Off && wal.Wal.pending(db) > 0 { why = "the write-ahead log still has rows of the database" }
+        if why.is_empty() && o.log && wal.Wal.pending(db) > 0 { why = "the write-ahead log still has rows of the database" }
         if !why.is_empty() {
             open_database(state, db, false)
             fail FlushError { message: move why }
@@ -637,7 +642,7 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         check_batch(database, measurement, batch)?
         if state.with_mutex({ mut s => s.refusal(database) }) is .Some(err) { fail err.clone() }
         // After every check, because what the log has can come back.
-        let runs = append_rows(state, o.log, PART_BYTES, database, measurement, batch)?
+        let runs: Vec<Run> = if o.log { append_rows(state, PART_BYTES, database, measurement, batch)? } else { [Run { token: .None, rows: batch.rows(), exact: true }] }
         let tokens = tokens_of(runs)
         if buffer_rows(state, l, wake, database, measurement, move batch, move runs) is .Some(err) {
             retract(state, database, measurement, tokens)
@@ -787,15 +792,14 @@ priv fn buffer_rows(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, wa
 
 /// Appends a batch to the log. Rows that it did not take, when the write is accepted all the same,
 /// have a run without a token. When this fails, nothing of the batch is left in the log.
-priv fn append_rows(state: std.sync.Shared<std.sync.Mutex<State>>, mode: LogMode, limit: u64, database: str, measurement: str, batch: Batch) -> Vec<Run>
+priv fn append_rows(state: std.sync.Shared<std.sync.Mutex<State>>, limit: u64, database: str, measurement: str, batch: Batch) -> Vec<Run>
     needs { wal.Wal, std.sys.Clock, std.tasks.Tasks, std.Log } fails { WriteError } {
-    if mode == .Off { return [Run { token: .None, rows: batch.rows(), exact: true }] }
     let runs: Vec<Run> = []
     for (from, to) in split_rows(batch, limit) {
         match move (try wal.Wal.append(database, log_payload(measurement, batch, from, to), to - from)) {
             .Ok(t) => runs.push(Run { token: .Some(t.clone()), rows: to - from, exact: true }),
             .Err(e) => {
-                let refused = mode == .Durable || e.kind == .DiskPressure
+                let refused = wal.Wal.durable() || e.kind == .DiskPressure
                 let tokens = tokens_of(runs)
                 if refused && e.kind == .TooLarge {
                     retract(state, database, measurement, tokens)
@@ -822,7 +826,7 @@ priv fn note_unlogged(state: std.sync.Shared<std.sync.Mutex<State>>, e: wal.Erro
         if full { s.stats.log_dropped += 1 } else { s.stats.log_errors += 1 }
         (s.stats.log_dropped, s.stats.log_errors)
     }
-    if !note_trouble(state, false) { return }
+    if !note_trouble(state, 0) { return }
     let fields: Vec<std.log.Field> = [
         .Str("database", database), .Str("measurement", measurement), .Uint("rows", rows), .Str("error", e.text),
         .Uint("total_dropped", dropped), .Uint("total_errors", errors),
@@ -836,11 +840,12 @@ priv fn note_unlogged(state: std.sync.Shared<std.sync.Mutex<State>>, e: wal.Erro
 priv fn retract(state: std.sync.Shared<std.sync.Mutex<State>>, database: str, measurement: str, tokens: [wal.Token])
     needs { wal.Wal, std.sys.Clock, std.tasks.Tasks, std.Log } {
     if tokens.is_empty() { return }
-    let (why, late) = try {
+    let start = std.sys.Clock.now()
+    let why = try {
         with_timeout(std.time.Duration { ns: log_wait(state) }) { wal.Wal.retract(tokens)? }
         return
-    } catch { wal.Error { text, .. } => (text.clone(), false), std.tasks.Timeout { .. } => ("no answer in time", true) }
-    if note_trouble(state, late) {
+    } catch { wal.Error { text, .. } => text.clone(), std.tasks.Timeout { .. } => "no answer in time" }
+    if note_trouble(state, std.sys.Clock.now().saturating_sub(start)) {
         std.Log.error("A refused write is perhaps still in the write-ahead log: its rows can appear after a crash", [
             .Str("database", database), .Str("measurement", measurement), .Str("error", why),
         ])
