@@ -19,7 +19,7 @@ One row per token in `governance_policies`, in the shared SQLite file. Table, in
 - A token without a policy has the `governance.default_*` limits, administrators too. A policy replaces all of them, also one with only zeros.
 - Ids are not used again, and a refused second policy for a token leaves a gap [O].
 - `token_name` in a body comes back in every answer until the policy is changed or the server starts again; it is not stored [O].
-- `created_at` and `updated_at` in a body count for nothing, but have to be times: 400 otherwise [O].
+- `created_at` and `updated_at` in a body count for nothing, but have to be times: 400 with Go's text otherwise [O]. In a form with several wrong fields the port names the first in the order of the fields, Go any of them.
 - One row that cannot be read fails the load, and the server then starts without the feature.
 - A change is in the database before it counts. Changes happen one at a time. Nobody waits for the database to have a query counted.
 
@@ -31,7 +31,7 @@ One row per token in `governance_policies`, in the shared SQLite file. Table, in
 - `Retry-After` is the time after which that limit lets a query in, in whole seconds, rounded up and at least 1.
 - What was used stays when a limit changes. Deleting the policy forgets it, also when there was no policy.
 - A limit counts only while it is set. Both quotas count when one of them is set.
-- A clock that goes back frees nothing.
+- A clock that goes back frees nothing. After one that was far ahead for a while, a token can therefore be refused for as long, as in Go; deleting its policy ends that, also when it has none.
 - The counts are in memory: a restart begins again.
 
 ## 3. Routes
@@ -53,14 +53,16 @@ All need an administrator, and each request asks the license: 403 without the fe
 ## 4. Differences
 
 - **[diff]** The list is sorted by token. Go's order changes from call to call.
-- **[diff]** Times are in UTC. Go writes the zone of the server until a restart, then UTC.
+- **[diff]** Times are in UTC. Go writes the zone of the server, for the times of a policy only until a restart.
 
 ## 5. Open: the queries
 
 What Go does [O], for the change that connects this unit with `pkg/query` and `app/`:
 
 - A query is counted on `/api/v1/query` and `/api/v1/query/msgpack` before its body is read, so a bad body counts too, and on `/query/arrow`, `/query/estimate` and `/query/:measurement` after the checks of the statement and of the caller's rights. `SHOW` counts on the first two. `/api/v1/measurements` does not count.
-- A refused one is a 429 with `Retry-After`.
+- A refused one is a 429 with `Retry-After`, and counts as a query error in the metrics.
 - An answer stops at the row limit and says so: `rows_capped` and `row_cap` after `row_count`, `Arc-Rows-Capped` as a trailer for Arrow, `row_cap` in the history. An answer with exactly as many rows as the limit says so too.
+- Rows and seconds can be as large as an `i64`: neither may be multiplied or added to without a check.
+- At the start Go warns when a stored policy belongs to the token of `auth.platform_token`.
 - `/query/estimate` has the time limit and no row limit.
 - Without a token, or while the license lacks the feature, nothing is limited or counted.
