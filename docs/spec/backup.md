@@ -81,7 +81,7 @@ Below `<local_path>/<id>/`, directories 0700 and files 0600 [run]:
 
 **Failure.** The backup fails if any requested part is missing: a file that cannot be read, `arc.db`, or the configuration file when the server was started with one. It then removes its own directory, so nothing is left to list or restore. After a kill there is a directory with `index.json` at `"started"` and no manifest; it appears in `incomplete_runs`, cannot be restored, and can be deleted. Links are removed at the next start.
 
-**Delete** removes `manifest.json` first and makes that durable, so a delete that stops half way leaves no backup that looks complete. `index.json` goes last, so that the list shows what a delete left as an incomplete run. It also removes what an unfinished upload left (`*.part`), and the empty directories. It never follows a link out of the backup. A file that listings hide stays, and the log names the backup: so a backup writes its files as uploads, never with `Storage.write`, whose `.arc-*.tmp` nothing can list.
+**Delete** removes `manifest.json` first and makes that durable, so a delete that stops half way leaves no backup that looks complete. `index.json` goes last, so that the list shows what a delete left as an incomplete run. It also removes what an unfinished upload left (`*.part`), and the empty directories. It never follows a link out of the backup. As in Go Arc, the list hides a backup directory that is a link, but its detail can be read by id: whoever can put a link there can also change the manifest. A file that listings hide stays, and the log names the backup: so a backup writes its files as uploads, never with `Storage.write`, whose `.arc-*.tmp` nothing can list.
 
 ## 5. Restoring data
 
@@ -194,6 +194,7 @@ The current file is kept as `arc.toml.before-restore-<id>`, created with mode 06
 | Text of the 400 for another `mode` | names `merge`, and `replace` for cluster nodes only | names the three modes |
 | Delete of a backup | leaves its empty directories [run] | removes them |
 | JSON nested deeper than 128 in a manifest | read, up to 10,000 | cannot be read, so the list fails |
+| Delete that stops half way | the list may show nothing of what is left | shown as an incomplete run |
 | Compaction manifests of a backup | restored | settled during the restore |
 | Staged `arc.db` that is damaged | set aside, the old one is used | the server does not start |
 | `arc.db` check | `quick_check` | `integrity_check` |
