@@ -30,8 +30,8 @@ A trial (`customer_id` starting `trial-`) ends at its signed expiry. A paid lice
 
 ## Interface
 
-`service license.Gate`: `allows(feature)`, `writes_stopped()`, `phase()`. Layers: `Unlicensed` (every gate closed) and
-`Licensed(license)`, which tests use with `Time.Host` and `std.sys.Clock.Fixed` or `Test`. The app provides `Licensed` when a license was loaded, else `Unlicensed`.
+`service license.Gate`: `allows(feature)`, `writes_stopped()`, `phase()`. The layer `Gate.Of(license)` takes the license
+that the start found, or `.None`: then every gate is closed. Tests use it with `Time.Host` and `std.sys.Clock.Fixed` or `Test`.
 
 A route behind a gate checks authentication first, then the license. The refusal text belongs to the route's unit.
 
@@ -44,7 +44,7 @@ built in. Only then is the JSON read. Names may have any capitals, and the last 
 - Any problem rejects the file, and Arc runs without a license. A file in its grace days loads.
 - A missing expiry is the year 1, so the license is expired. Expiries after 2262-04-11 count as that day.
 - The expiry is judged at the later of the license clock and the signed issue time.
-- An unknown tier becomes `Starter`; Go keeps the text. Logs show the tier, and in Go the cluster status does too.
+- An unknown tier becomes `Starter`; Go keeps the text. Logs and `/health` show the tier, and in Go the cluster status does too.
 - A file with a `machine_fingerprint` loads only on that machine; site licenses have none. The fingerprint (`pkg/machine`) is `sha256:` and the hex
   digest of `cpu:cores:N|hostname:H|macs:A,B|os:linux/amd64`: the hardware addresses are sorted, without the loopback, IP tunnels, addresses of
   zeros, and interfaces whose names begin like those of containers, bridges, VPNs and some of Apple's. A part that the system does not give is left
@@ -66,7 +66,7 @@ the same phase on three days. The review compared 341 more.
   time that passes while the server runs, and is saved when it moved by a minute. A file that is missing or cannot be read is no mark.
 - The watcher looks every 30 s. It logs each new phase, repeats the warning every hour on grace days 4 to 6, and saves the mark. It says once that the
   mark cannot be saved. With a saved mark more than five minutes ahead of the host's clock, the start logs a warning (`main.go:338`).
-- `license.Time` is the clock and `license.watch(license, component, stop)` the task. `Licensed` asks `Time`; tests provide `Time.Host`.
+- `license.Time` is the clock and `license.watch(license, component, stop)` the task. `Gate.Of` asks `Time`, which takes no lock; tests provide `Time.Host`.
 - **Difference:** the file is also flushed to the disk before it replaces the old one, and keeps the permissions of the old one. A mark is read by the
   same rules for times as a license, above, so the same odd forms differ. `expires_at` in the log is in UTC; Go keeps the offset that was signed.
 
@@ -77,7 +77,7 @@ the same phase on three days. The review compared 341 more.
 - **Difference:** `license.file_path` and `license_clock.json` are read only when they are regular files, of at most 1 MiB and 4 KiB. A pipe would keep the start waiting,
   and a stop signal could not end it. A network file system that does not answer still can.
 - `max_cores` lowers DuckDB's number of threads and never raises it: DuckDB is asked for its own choice, which follows the CPU limit of a container. A license that expires while the server runs keeps this limit until the restart, as in Go.
-- **Difference:** `license.key` alone has no effect yet, and the log says so without showing the key. Go's line that invites to try Arc Enterprise is
+- **Difference:** `license.key` alone does not give a license yet; the log says so without showing the key. Go's line that invites to try Arc Enterprise is
   left out, and so is `offline license loaded and verified` (`site_license`). `features` is one text in the log instead of a list. The line about the thread
   limit has only `duckdb_threads`.
 
@@ -92,8 +92,17 @@ log is not refused, and queries go on. After day 14 writes are taken again.
   full too gets this answer; Go names the full buffer. A MessagePack write whose rows would be mostly empty cells gets its 413 first.
   The log line has no `component`, and the stop begins and ends with the first request after its time, not up to 30 s later.
 
+## `/health`
+
+The field `license` is there when `license.file_path` or `license.key` is set, and is judged by the license clock at each request. It does not name the customer.
+
+- A usable license: `tier`, `status` (the table above), `source` = `file`, `expires_at`; `days_remaining` when it is not 0; `site_license` = `true` for a license without a machine;
+  on grace days 0 to 14 also `grace_day`, `writes_stop_at` and `cutoff`. The days count to the expiry, on grace days to the cutoff.
+- One that was refused, and any `license.key` until activation is ported: `{"tier":"oss","status":"unlicensed","source":"none"}`.
+- **Difference:** an expiry after April 2262 is shown as `2262-04-11T23:47:16.854775807Z`, with the days until then, and a tier that is not one of the four as `starter`; Go shows both as they were signed, and at most 106,751 days.
+
 ## Still to port
 
 1. Activation, periodic validation and the cache. `watch` follows one license; with a renewed one, end the old task before the next one starts. Tests use a fake server and keys made for the test. No license, key or response is committed.
 2. The callback of the watcher that pauses MQTT.
-3. `max_cores` for the server's own threads, the flush workers and compaction (`main.go:146-240`), and the license fields of `/health` and cluster status.
+3. `max_cores` for the server's own threads, the flush workers and compaction (`main.go:146-240`), and the license fields of cluster status.
