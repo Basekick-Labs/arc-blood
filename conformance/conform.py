@@ -712,7 +712,7 @@ def finish(engine, case, rig, cli, result, clock=None, kill=False):
             result["wal"] = wal_files(rig, clock or Clock())
         except OSError as e:
             result["problems"].append(f"wal: {e}")
-    if case["disk"]:
+    if case["disk"] and not kill:                   # how far a killed server got is chance
         try:
             result["disk"] = snapshot(Path(rig) / "data/arc", cli, clock)
         except (OSError, subprocess.SubprocessError, ValueError) as e:
@@ -934,7 +934,7 @@ def check_case(case, args, root, tmp):
         return ["no golden answer; run record"], []
     want = json.loads(path.read_text())
     if (want["env"], "disk" in want, sorted(want.get("db", {})), "cross" in want, want.get("kill", False)) != (
-            case.get("env", {}), case["disk"], sorted(case.get("db", [])), "cross" in case, case.get("kill", False)):
+            case.get("env", {}), case["disk"] and not case.get("kill"), sorted(case.get("db", [])), "cross" in case, case.get("kill", False)):
         return ["the case changed since it was recorded; run record"], []
     mine = [e for e in args.exceptions if e["case"] == case["name"]]
     rig = Path(tmp) / case["name"].replace("/", "-")
