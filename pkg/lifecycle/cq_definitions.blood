@@ -1,0 +1,567 @@
+namespace lifecycle
+
+pub const LIST_QUERIES: u32 = 820
+pub const CREATE_QUERY: u32 = 821
+pub const GET_QUERY: u32 = 822
+pub const UPDATE_QUERY: u32 = 823
+pub const DELETE_QUERY: u32 = 824
+pub const LIST_QUERY_RUNS: u32 = 825
+
+/// All for administrators: a query names a database. Go Arc has none of these routes when
+/// `continuous_query.enabled` is false.
+pub fn continuous_query_routes(mut b: server.Routes) fails { server.RouteError } {
+    b.add(.Get, "/api/v1/continuous_queries", LIST_QUERIES, .Admin)?
+    b.add(.Post, "/api/v1/continuous_queries", CREATE_QUERY, .Admin)?
+    b.add(.Get, "/api/v1/continuous_queries/:id", GET_QUERY, .Admin)?
+    b.add(.Put, "/api/v1/continuous_queries/:id", UPDATE_QUERY, .Admin)?
+    b.add(.Delete, "/api/v1/continuous_queries/:id", DELETE_QUERY, .Admin)?
+    b.add(.Get, "/api/v1/continuous_queries/:id/executions", LIST_QUERY_RUNS, .Admin)?
+}
+
+/// Answers the routes above. Go Arc also starts, reloads or stops the job of a query that was created,
+/// changed or deleted; here that comes with the scheduler. `max_sql_length` is `query.max_sql_length` in bytes.
+/// Go Arc: `internal/api/continuous_query.go`.
+pub fn handle_continuous_queries(mut req: server.Request, max_sql_length: u64) -> server.Response needs { sql.Db, std.Log } {
+    let id = req.param("id") ?? ""
+    let content_type = req.header("Content-Type") ?? ""
+    match req.route_id {
+        LIST_QUERIES => list_queries(gocompat.query_value(req.raw_query(), "database"), gocompat.query_value(req.raw_query(), "is_active")),
+        CREATE_QUERY => create_query(content_type, req.body.view_of(), max_sql_length),
+        GET_QUERY => get_query(id),
+        UPDATE_QUERY => update_query(id, content_type, req.body.view_of(), max_sql_length),
+        DELETE_QUERY => delete_query(id),
+        LIST_QUERY_RUNS => list_query_executions(id, gocompat.query_value(req.raw_query(), "limit")),
+        _ => error_answer(404, "Not Found"),
+    }
+}
+
+/// A continuous query, with its latest execution.
+@derive(std.Json, Eq, Show)
+pub struct ContinuousQuery {
+    pub id: i64
+    pub name: str
+    pub description: Option<str>
+    pub database: str
+    pub source_measurement: str
+    pub destination_measurement: str
+    pub query: str
+    pub interval: str
+    pub tag_columns: Option<Vec<str>>
+    pub retention_days: Option<i64>
+    pub delete_source_after_days: Option<i64>
+    pub is_active: bool
+    pub last_execution_time: Option<str>
+    pub last_execution_status: Option<str>
+    pub last_processed_time: Option<str>
+    pub last_records_written: Option<i64>
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// The body of a create or an update.
+struct ContinuousQueryRequest {
+    name: Field<str> = .Absent
+    description: Field<str> = .Absent
+    database: Field<str> = .Absent
+    source_measurement: Field<str> = .Absent
+    destination_measurement: Field<str> = .Absent
+    query: Field<str> = .Absent
+    interval: Field<str> = .Absent
+    tag_columns: Field<Vec<str>> = .Absent
+    retention_days: Field<i64> = .Absent
+    delete_source_after_days: Field<i64> = .Absent
+    is_active: Field<bool> = .Absent
+}
+
+/// Reads the body of a create or an update.
+fn continuous_query_request(content_type: str, body: [u8]) -> ContinuousQueryRequest fails { gocompat.BadBody } {
+    let fields = [
+        gocompat.BodyField { name: "name", go_name: "Name", kind: .Str, form: .Optional },
+        gocompat.BodyField { name: "description", go_name: "Description", kind: .Str, form: .Optional },
+        gocompat.BodyField { name: "database", go_name: "Database", kind: .Str, form: .Optional },
+        gocompat.BodyField { name: "source_measurement", go_name: "SourceMeasurement", kind: .Str, form: .Optional },
+        gocompat.BodyField { name: "destination_measurement", go_name: "DestinationMeasurement", kind: .Str, form: .Optional },
+        gocompat.BodyField { name: "query", go_name: "Query", kind: .Str, form: .Optional },
+        gocompat.BodyField { name: "interval", go_name: "Interval", kind: .Str, form: .Optional },
+        gocompat.BodyField { name: "tag_columns", go_name: "TagColumns", kind: .StrList, form: .Optional },
+        gocompat.BodyField { name: "retention_days", go_name: "RetentionDays", kind: .Int, form: .Optional },
+        gocompat.BodyField { name: "delete_source_after_days", go_name: "DeleteSourceAfterDays", kind: .Int, form: .Optional },
+        gocompat.BodyField { name: "is_active", go_name: "IsActive", kind: .Bool, form: .Optional },
+    ]
+    let b = gocompat.parse_body(content_type, body, "api.ContinuousQueryRequest", fields)?
+    ContinuousQueryRequest {
+        name: text_field(b.get("name")),
+        description: text_field(b.get("description")),
+        database: text_field(b.get("database")),
+        source_measurement: text_field(b.get("source_measurement")),
+        destination_measurement: text_field(b.get("destination_measurement")),
+        query: text_field(b.get("query")),
+        interval: text_field(b.get("interval")),
+        tag_columns: match b.get("tag_columns") { .List(v) => .Set(v.clone()), .Null => .Null, _ => .Absent },
+        retention_days: number_field(b.get("retention_days")),
+        delete_source_after_days: number_field(b.get("delete_source_after_days")),
+        is_active: match b.get("is_active") { .Bool(v) => .Set(v), .Null => .Null, _ => .Absent },
+    }
+}
+
+/// Creates this unit's continuous query tables, with Go Arc's text, so that either server can open
+/// the other's file.
+pub fn migrate_continuous_queries() needs { sql.Db } fails { sql.Error } {
+    sql.exec("CREATE TABLE IF NOT EXISTS continuous_queries (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT UNIQUE NOT NULL,
+			description TEXT,
+			database TEXT NOT NULL,
+			source_measurement TEXT NOT NULL,
+			destination_measurement TEXT NOT NULL,
+			query TEXT NOT NULL,
+			interval TEXT NOT NULL,
+			tag_columns TEXT,
+			retention_days INTEGER,
+			delete_source_after_days INTEGER,
+			is_active BOOLEAN DEFAULT TRUE,
+			last_processed_time TIMESTAMP,
+			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+		)", [])?
+    // Files from before the column existed.
+    let table = sql.scalar<str>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'continuous_queries'", [])?
+    if !table.contains("tag_columns") { sql.exec("ALTER TABLE continuous_queries ADD COLUMN tag_columns TEXT", [])? }
+    sql.exec("CREATE TABLE IF NOT EXISTS continuous_query_executions (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			query_id INTEGER NOT NULL,
+			execution_id TEXT NOT NULL,
+			execution_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			status TEXT NOT NULL,
+			start_time TIMESTAMP NOT NULL,
+			end_time TIMESTAMP NOT NULL,
+			records_read INTEGER,
+			records_written INTEGER DEFAULT 0,
+			execution_duration_seconds FLOAT,
+			error_message TEXT,
+			FOREIGN KEY (query_id) REFERENCES continuous_queries (id)
+		)", [])?
+    // The history grows without limit, and a delete looks it up twice.
+    sql.exec("CREATE INDEX IF NOT EXISTS idx_cq_executions_query_id ON continuous_query_executions (query_id)", [])?
+    ()
+}
+
+/// Why the request is refused, or `.None`.
+fn definition_problem(req: ContinuousQueryRequest, create: bool, max_sql_length: u64) -> Option<str> {
+    if required("name", req.name, create) is .Some(text) { return .Some(text) }
+    if required("database", req.database, create) is .Some(text) { return .Some(text) }
+    if req.database is .Set(v) && !gocompat.is_database_name(std.bytes.of_str(v)) {
+        return .Some("invalid database name: must start with a letter and contain only alphanumeric characters, underscores, or hyphens (max 64 characters)")
+    }
+    if required("source_measurement", req.source_measurement, create) is .Some(text) { return .Some(text) }
+    if req.source_measurement is .Set(v) && source_problem(v) is .Some(why) { return .Some("invalid source_measurement: $why") }
+    if required("destination_measurement", req.destination_measurement, create) is .Some(text) { return .Some(text) }
+    if req.destination_measurement is .Set(v) && !gocompat.is_measurement_name(std.bytes.of_str(v)) {
+        return .Some("invalid destination_measurement: must start with a letter and contain only alphanumeric characters, underscores, or hyphens")
+    }
+    if required("query", req.query, create) is .Some(text) { return .Some(text) }
+    if required("interval", req.interval, create) is .Some(text) { return .Some(text) }
+    if req.query is .Set(v) && !(v.contains(START) && v.contains(END)) {
+        return .Some("query must contain {start_time} and {end_time} placeholders")
+    }
+    if req.is_active is .Null { return .Some("is_active may not be null") }
+
+    // Go Arc's create looks at the SQL before the tags, its update after them.
+    if create && sql_problem(req.query, max_sql_length) is .Some(text) { return .Some(text) }
+    if req.tag_columns is .Set(tags) && tag_problem(tags) is .Some(text) { return .Some(text) }
+    if create { .None } else { sql_problem(req.query, max_sql_length) }
+}
+
+const START: str = "{start_time}"
+const END: str = "{end_time}"
+
+/// A field that may be neither null nor empty, and on a create not absent.
+fn required(name: str, f: Field<str>, create: bool) -> Option<str> {
+    if missing(name, f, create) is .Some(text) { return .Some(text) }
+    if f is .Set(v) && v.is_empty() { return .Some("$name is required") }
+    .None
+}
+
+/// The query is checked as it will run, with times in place of the placeholders.
+fn sql_problem(query: Field<str>, max_sql_length: u64) -> Option<str> {
+    let .Set(text) = query else { return .None }
+    let sql = text.replace(START, "'2026-01-01T00:00:00Z'").replace(END, "'2026-01-01T01:00:00Z'")
+    match arc_sql.validate(sql, max_sql_length) { .Err(why) => .Some("invalid query: $why"), .Ok(_) => .None }
+}
+
+/// Why `name` cannot be the measurement a query reads, or `.None`. It becomes part of a
+/// `read_parquet` path, so it may hold no separator and no glob character. A create-time name rule
+/// would be wrong: the measurement exists already, perhaps from before that rule.
+priv fn source_problem(name: str) -> Option<str> {
+    for i in 0..name.len() {
+        match name.byte(i) {
+            0 => return .Some("storage: invalid path: segment contains a NUL byte"),
+            '\\' => return .Some("storage: invalid path: segment contains a backslash, which Azure treats as a separator"),
+            '/' => return .Some("storage: invalid path: segment contains a separator, so it names more than one path component"),
+            _ => {}
+        }
+    }
+    if name.is_empty() { return .Some("storage: invalid path: contains an empty segment") }
+    if name == "." { return .Some("storage: invalid path: contains a single-dot segment") }
+    if name == ".." { return .Some("storage: invalid path: contains a double-dot segment") }
+    if name.len() > MAX_SEGMENT { return .Some("storage: invalid path: has a ${name.len()}-byte segment, over the $MAX_SEGMENT-byte limit") }
+    if name.starts_with(".") { return .Some("may not start with a dot, since the API declines to name dot-prefixed directories") }
+    for i in 0..name.len() {
+        let code = match name.byte(i) {
+            '*' => "2A",
+            '?' => "3F",
+            '[' => "5B",
+            ']' => "5D",
+            '{' => "7B",
+            '}' => "7D",
+            _ => continue,
+        }
+        return .Some("storage: invalid path: contains the glob metacharacter U+00$code, which would match more than one path")
+    }
+    .None
+}
+
+/// Why `tags` cannot name the grouping columns of the output, or `.None`. The names end up in
+/// Parquet metadata and from there in compaction's SQL.
+priv fn tag_problem(tags: [str]) -> Option<str> {
+    for name in tags {
+        if name.is_empty() { return .Some("tag column name must not be empty") }
+        let shown = gocompat.quote(name)
+        if std.text.ascii_lower_str(name) == "time" {
+            return .Some("tag column $shown is reserved: time is always part of the dedup key and must not be listed")
+        }
+        if name.starts_with("_") { return .Some("invalid tag column $shown: names starting with an underscore are not stored") }
+        for i in 0..name.len() {
+            let c = name.byte(i)
+            if !(is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-') {
+                return .Some("invalid tag column $shown: only alphanumeric, underscore, and hyphen are allowed")
+            }
+        }
+    }
+    .None
+}
+
+/// The stored form of tag columns: a JSON list, or NULL for none.
+fn tags_value(f: Field<Vec<str>>) -> sql.Val {
+    match f { .Set(tags) => if tags.is_empty() { .Null } else { .Text(gocompat.encode(tags)) }, _ => .Null }
+}
+
+@derive(sql.Row)
+struct QueryRow {
+    id: Cell
+    name: Cell
+    description: Cell
+    database: Cell
+    source_measurement: Cell
+    destination_measurement: Cell
+    query: Cell
+    interval: Cell
+    tag_columns: Cell
+    retention_days: Cell
+    delete_source_after_days: Cell
+    is_active: Cell
+    last_processed_time: Cell
+    created_at: Cell
+    updated_at: Cell
+    execution_time: Cell
+    status: Cell
+    records_written: Cell
+}
+
+fn select_queries(where_order: str) -> str {
+    let query = cells("cq", ["id", "name", "description", "database", "source_measurement", "destination_measurement", "query", "interval", "tag_columns",
+        "retention_days", "delete_source_after_days", "is_active", "last_processed_time", "created_at", "updated_at"])
+    let execution = cells("cqe", ["execution_time", "status", "records_written"])
+    "SELECT $query, $execution
+		FROM continuous_queries cq
+		LEFT JOIN (
+			SELECT query_id, execution_time, status, records_written
+			FROM continuous_query_executions
+			WHERE id IN (SELECT MAX(id) FROM continuous_query_executions GROUP BY query_id)
+		) cqe ON cq.id = cqe.query_id $where_order"
+}
+
+fn query_of(row: QueryRow) -> ContinuousQuery needs { std.Log } fails { BadCell } {
+    let name = text_of(row.name)?
+    ContinuousQuery {
+        id: int_of(row.id)?,
+        name: name.clone(),
+        description: optional_text_of(row.description)?,
+        database: text_of(row.database)?,
+        source_measurement: text_of(row.source_measurement)?,
+        destination_measurement: text_of(row.destination_measurement)?,
+        query: text_of(row.query)?,
+        interval: text_of(row.interval)?,
+        tag_columns: stored_tags(name, optional_text_of(row.tag_columns)?),
+        retention_days: optional_int_of(row.retention_days)?,
+        delete_source_after_days: optional_int_of(row.delete_source_after_days)?,
+        is_active: bool_of(row.is_active)?,
+        last_execution_time: optional_time_of(row.execution_time),
+        last_execution_status: optional_text_of(row.status)?,
+        last_processed_time: optional_time_of(row.last_processed_time),
+        last_records_written: optional_int_of(row.records_written)?,
+        created_at: time_of(row.created_at)?,
+        updated_at: time_of(row.updated_at)?,
+    }
+}
+
+/// The tag columns of a row. A damaged value counts as none, and the log says so.
+fn stored_tags(query_name: str, stored: Option<str>) -> Option<Vec<str>> needs { std.Log } {
+    let .Some(text) = stored else { return .None }
+    if text.is_empty() { return .None }
+    match try std.json.decode<Option<Vec<Option<str>>>>(text) {
+        .Ok(.Some(tags)) => .Some([tag.clone() ?? "" for tag in tags]),
+        .Ok(.None) => .None,
+        .Err(e) => {
+            let reason = "$e"
+            std.Log.warn("Ignoring corrupt tag_columns; the output is written without tags until the query is saved again", [.Str("query_name", query_name), .Str("error", reason)])
+            .None
+        }
+    }
+}
+
+/// The queries that can be read. Go Arc leaves out the others without a word; the log has them here.
+fn load_queries(where_order: str, values: [sql.Val]) -> Vec<ContinuousQuery> needs { sql.Db, std.Log } fails { sql.Error } {
+    let out: Vec<ContinuousQuery> = []
+    for row in sql.query_as<QueryRow>(select_queries(where_order), values)? {
+        match try query_of(row) {
+            .Ok(q) => out.push(q),
+            .Err(_) => {
+                let id = shown_cell(row.id)
+                std.Log.warn("Skipping unreadable continuous query row", [.Str("query_id", id)])
+            }
+        }
+    }
+    out
+}
+
+/// `.None` also for a query that cannot be read.
+pub fn continuous_query(id: i64) -> Option<ContinuousQuery> needs { sql.Db, std.Log } fails { sql.Error } {
+    let found = load_queries("WHERE cq.id = ?", [sql.Val.Int(id)])?
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+/// The queries that the scheduler runs, newest first.
+pub fn active_continuous_queries() -> Vec<ContinuousQuery> needs { sql.Db, std.Log } fails { sql.Error } {
+    load_queries("WHERE cq.is_active = TRUE ORDER BY cq.created_at DESC", [])?
+}
+
+/// GET /api/v1/continuous_queries. An empty filter is none, and any `is_active` other than `true`
+/// means false. Without results the body is `null`, as in Go Arc.
+fn list_queries(database: str, is_active: str) -> server.Response needs { sql.Db, std.Log } {
+    let conditions: Vec<str> = []
+    let values: Vec<sql.Val> = []
+    if !database.is_empty() {
+        conditions.push("cq.database = ?")
+        values.push(.Text(database.clone()))
+    }
+    if !is_active.is_empty() {
+        conditions.push("cq.is_active = ?")
+        values.push(.Bool(is_active == "true"))
+    }
+    let filter = if conditions.is_empty() { "" } else { "WHERE ${std.text.join(conditions, " AND ")} " }
+    match try load_queries("${filter}ORDER BY cq.created_at DESC", values) {
+        .Ok(all) => if all.is_empty() { server.Response.json(200, "null") } else { json_answer(200, all) },
+        .Err(e) => failed("Failed to list continuous queries", e),
+    }
+}
+
+const BAD_QUERY_ID: str = "Invalid query ID"
+const QUERY_NOT_FOUND: str = "Continuous query not found"
+
+/// GET /api/v1/continuous_queries/{id}. Go Arc answers 404 for a failed read too.
+fn get_query(id_text: str) -> server.Response needs { sql.Db, std.Log } {
+    let .Some(id) = atoi(id_text) else { return error_answer(400, BAD_QUERY_ID) }
+    match try continuous_query(id) {
+        .Ok(.Some(q)) => json_answer(200, q),
+        _ => error_answer(404, QUERY_NOT_FOUND),
+    }
+}
+
+/// POST /api/v1/continuous_queries. An absent `is_active` is true.
+fn create_query(content_type: str, body: [u8], max_sql_length: u64) -> server.Response needs { sql.Db, std.Log } {
+    let req = match try continuous_query_request(content_type, body) {
+        .Ok(r) => r,
+        .Err(e) => return error_answer(400, "Invalid request body: ${e.message}"),
+    }
+    if definition_problem(req, true, max_sql_length) is .Some(text) { return error_answer(400, text) }
+    let name = set_text(req.name)
+    let inserted = try sql.returning_one<NewId>(
+        "INSERT INTO continuous_queries
+			(name, description, database, source_measurement, destination_measurement, query, interval, tag_columns, retention_days, delete_source_after_days, is_active)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        [
+            .Text(name.clone()),
+            text_value(req.description),
+            text_value(req.database),
+            text_value(req.source_measurement),
+            text_value(req.destination_measurement),
+            text_value(req.query),
+            text_value(req.interval),
+            tags_value(req.tag_columns),
+            number_value(req.retention_days),
+            number_value(req.delete_source_after_days),
+            .Bool(!(req.is_active is .Set(false))),
+        ],
+    )
+    let id = match inserted {
+        .Ok(row) => row.id,
+        .Err(.UniqueViolation) => return error_answer(400, "Continuous query with name '$name' already exists"),
+        .Err(e) => return failed("Failed to create continuous query", e),
+    }
+    std.Log.info("Created continuous query", [.Int("query_id", id), .Str("name", name)])
+    match try continuous_query(id) {
+        .Ok(.Some(q)) => json_answer(201, q),
+        _ => error_answer(500, "Failed to retrieve created query"),
+    }
+}
+
+fn set_text(f: Field<str>) -> str { match f { .Set(v) => v.clone(), _ => "" } }
+
+fn text_value(f: Field<str>) -> sql.Val { match f { .Set(v) => .Text(v.clone()), _ => .Null } }
+
+fn number_value(f: Field<i64>) -> sql.Val { match f { .Set(v) => .Int(v), _ => .Null } }
+
+/// PUT /api/v1/continuous_queries/{id}: changes the fields that the body carries.
+fn update_query(id_text: str, content_type: str, body: [u8], max_sql_length: u64) -> server.Response needs { sql.Db, std.Log } {
+    let .Some(id) = atoi(id_text) else { return error_answer(400, BAD_QUERY_ID) }
+    let req = match try continuous_query_request(content_type, body) {
+        .Ok(r) => r,
+        .Err(e) => return error_answer(400, "Invalid request body: ${e.message}"),
+    }
+    if definition_problem(req, false, max_sql_length) is .Some(text) { return error_answer(400, text) }
+
+    let columns: Vec<str> = []
+    let values: Vec<sql.Val> = []
+    for (column, absent, value) in [
+        ("name", req.name.is_absent(), text_value(req.name)),
+        ("description", req.description.is_absent(), text_value(req.description)),
+        ("database", req.database.is_absent(), text_value(req.database)),
+        ("source_measurement", req.source_measurement.is_absent(), text_value(req.source_measurement)),
+        ("destination_measurement", req.destination_measurement.is_absent(), text_value(req.destination_measurement)),
+        ("query", req.query.is_absent(), text_value(req.query)),
+        ("interval", req.interval.is_absent(), text_value(req.interval)),
+        ("tag_columns", req.tag_columns.is_absent(), tags_value(req.tag_columns)),
+        ("retention_days", req.retention_days.is_absent(), number_value(req.retention_days)),
+        ("delete_source_after_days", req.delete_source_after_days.is_absent(), number_value(req.delete_source_after_days)),
+    ] {
+        if !absent {
+            columns.push("$column = ?")
+            values.push(value.clone())
+        }
+    }
+    if req.is_active is .Set(v) {
+        columns.push("is_active = ?")
+        values.push(.Bool(v))
+    }
+    if columns.is_empty() { return error_answer(400, "no fields to update") }
+
+    values.push(.Int(id))
+    let assignments = std.text.join(columns, ", ")
+    match try sql.exec("UPDATE continuous_queries SET $assignments, updated_at = CURRENT_TIMESTAMP WHERE id = ?", values) {
+        .Ok(0) => return error_answer(404, QUERY_NOT_FOUND),
+        .Ok(_) => {}
+        .Err(.UniqueViolation) => return error_answer(400, "Continuous query with name ${gocompat.quote(set_text(req.name))} already exists"),
+        .Err(e) => return failed("Failed to update continuous query", e),
+    }
+    std.Log.info("Updated continuous query", [.Int("query_id", id)])
+    match try continuous_query(id) {
+        .Ok(.Some(q)) => json_answer(200, q),
+        // Deleted meanwhile, or a row that cannot be read: Go Arc answers with a nil query.
+        _ => server.Response.json(200, "null"),
+    }
+}
+
+/// DELETE /api/v1/continuous_queries/{id}: the query and its history, in one transaction.
+fn delete_query(id_text: str) -> server.Response needs { sql.Db, std.Log } {
+    let .Some(id) = atoi(id_text) else { return error_answer(400, BAD_QUERY_ID) }
+    match try remove_query(id) {
+        .Ok(0) => error_answer(404, QUERY_NOT_FOUND),
+        .Ok(_) => {
+            std.Log.info("Deleted continuous query", [.Int("query_id", id)])
+            json_answer(200, MessageBody { message: "Continuous query deleted successfully" })
+        }
+        .Err(e) => failed("Failed to delete continuous query", e),
+    }
+}
+
+fn remove_query(id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut t: sql.Tx| -> i64 {
+        t.exec(sql.join_queries([sql.frag("DELETE FROM continuous_query_executions WHERE query_id = "), sql.bind(id)], ""))?
+        t.exec(sql.join_queries([sql.frag("DELETE FROM continuous_queries WHERE id = "), sql.bind(id)], ""))?
+    })?
+}
+
+@derive(std.Json, Eq, Show)
+struct QueryExecution {
+    id: i64
+    query_id: i64
+    execution_id: str
+    execution_time: str
+    status: str
+    start_time: str
+    end_time: str
+    records_read: Option<i64>
+    records_written: i64
+    execution_duration_seconds: f64
+    error_message: Option<str>
+}
+
+@derive(std.Json)
+struct QueryExecutionList { executions: Vec<QueryExecution>, query_id: i64 }
+
+@derive(sql.Row)
+struct QueryExecutionRow {
+    id: Cell
+    query_id: Cell
+    execution_id: Cell
+    execution_time: Cell
+    status: Cell
+    start_time: Cell
+    end_time: Cell
+    records_read: Cell
+    records_written: Cell
+    execution_duration_seconds: Cell
+    error_message: Cell
+}
+
+fn query_execution_of(row: QueryExecutionRow) -> QueryExecution fails { BadCell } {
+    QueryExecution {
+        id: int_of(row.id)?,
+        query_id: int_of(row.query_id)?,
+        execution_id: text_of(row.execution_id)?,
+        execution_time: time_of(row.execution_time)?,
+        status: text_of(row.status)?,
+        start_time: time_of(row.start_time)?,
+        end_time: time_of(row.end_time)?,
+        records_read: optional_int_of(row.records_read)?,
+        records_written: int_of(row.records_written)?,
+        // Unlike in the history of a retention policy, a NULL here leaves out the row.
+        execution_duration_seconds: optional_real_of(row.execution_duration_seconds)? ?? fail BadCell {},
+        error_message: optional_text_of(row.error_message)?,
+    }
+}
+
+/// GET /api/v1/continuous_queries/{id}/executions, newest first. A `limit` that is no number is 50,
+/// and a negative one is no limit. A row that cannot be read counts towards the limit, as in Go Arc.
+fn list_query_executions(id_text: str, limit_text: str) -> server.Response needs { sql.Db, std.Log } {
+    let .Some(id) = atoi(id_text) else { return error_answer(400, BAD_QUERY_ID) }
+    if !((try continuous_query(id)) is .Ok(.Some(_))) { return error_answer(404, QUERY_NOT_FOUND) }
+    let columns = cells("e", ["id", "query_id", "execution_id", "execution_time", "status", "start_time", "end_time", "records_read", "records_written",
+        "execution_duration_seconds", "error_message"])
+    let rows = match try sql.query_as<QueryExecutionRow>(
+        "SELECT $columns FROM continuous_query_executions e WHERE e.query_id = ? ORDER BY e.execution_time DESC LIMIT ?",
+        [.Int(id), .Int(atoi(limit_text) ?? 50)],
+    ) {
+        .Ok(rows) => rows,
+        .Err(e) => return failed("Failed to get executions", e),
+    }
+    let executions: Vec<QueryExecution> = []
+    for row in rows {
+        match try query_execution_of(row) {
+            .Ok(e) => executions.push(e),
+            .Err(_) => std.Log.warn("Skipping unreadable continuous query execution row", [.Int("query_id", id)]),
+        }
+    }
+    json_answer(200, QueryExecutionList { executions, query_id: id })
+}

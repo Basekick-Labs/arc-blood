@@ -203,7 +203,7 @@ A file too wide for the shared memory limit goes to a private one-thread DuckDB 
 - **Defaults on create are `buffer_days` 0 and `is_active` false**, not the column defaults 7 and TRUE. [run]
 - PUT changes only the keys present. `measurement: null` or `""` means the whole database. Other nulls are 400 `name may not be null`. An implementation must tell absent, null and value apart. [run]
 - Other 400 texts: `name is required`, `database is required`, `retention_days must be greater than 0`, `buffer_days may not be negative`, `retention_days must be greater than buffer_days` (also checked against stored values on PUT) [run], `invalid database name "a/b": may not be empty, contain a separator, or start with a dot` [run], `database name "_x" is reserved for Arc's own storage` [run], `invalid measurement name %q: may not contain a separator or start with a dot`.
-- **Rows that do not fit their columns.** A policy with a NULL `buffer_days` or `is_active`, or with a number of days that is no whole number, is left out of the list and is 404 by id; the other rows still answer. The port logs such a row, Go Arc does not. A number in a TIMESTAMP column is Unix seconds (milliseconds beyond 10^12), and text that is no time is `0001-01-01T00:00:00Z`. **Difference:** numbers of seconds beyond the year 2262 also give that time; Go goes on. Text that is not UTF-8 comes out with U+FFFD. [run]
+- **Rows that do not fit their columns.** A policy with a NULL `buffer_days` or `is_active`, or with a number of days that is no whole number, is left out of the list and is 404 by id; the other rows still answer. The port logs such a row, Go Arc does not. A number in a TIMESTAMP column is Unix seconds (milliseconds beyond 10^12), and text that is no time is `0001-01-01T00:00:00Z`. **Difference:** numbers of seconds beyond the year 2262 also give that time; Go goes on. Text that is not UTF-8 comes out with U+FFFD. [run] **Differences** in values that only another program can have written: a BLOB or a fraction in a TIMESTAMP column is `0001-01-01T00:00:00Z` (Go shows the raw value), and a cut character can give one U+FFFD where Go gives two.
 - At the start Go Arc logs stored policies whose names cannot be a storage path (`warnUnusablePolicies`).
 
 Execute takes `{dry_run, confirm}`: 400 `Confirmation required for retention policy execution. Set confirm=true`; 400 `Retention policy is not active`. A missing body is 400. **It works without a licence** (only the scheduler is gated).
@@ -226,6 +226,8 @@ Execute takes `{dry_run, confirm}`: 400 `Confirmation required for retention pol
 
 The calls mirror retention, with `Continuous query not found`, `Invalid query ID`, `Continuous query deleted successfully` and `{"executions":[...],"query_id":2}`. Differences:
 
+- Go Arc also refuses a database that is a directory of the Iceberg warehouse (`continuous_query.go:458`). The port has no Iceberg export yet and accepts it.
+- `tag_columns` is JSON in the table. A damaged value counts as none.
 - GET list takes `database` and `is_active` (anything but `true` means false). None: `null`. [run]
 - **`is_active` defaults to true.** `retention_days` and `delete_source_after_days` are stored; no code read here uses them.
 - **`interval` is not checked on create:** `"banana"` is accepted (201) and the job never starts. [run]
