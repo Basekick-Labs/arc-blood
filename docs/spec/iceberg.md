@@ -227,4 +227,5 @@ service Export {
 - Publish first, then delete, with the limits of section 5.
 - PyIceberg is the second reader, in CI too, with pinned versions and hashes. DuckDB's extension is loaded by a script with a fixed SHA-256. Both only for tests.
 - A directory whose tables Go exported goes on with the same `table-uuid` and history. Where that is not possible, the start says why.
+- DuckDB 1.5.6 skips files with rows before 1970 when a query filters on `time`, also in a table that PyIceberg wrote: it seems to round the day of a negative time towards zero. The tables are right, and PyIceberg finds the rows. Nothing to change here; `pkg/iceberg_steps/check.py` leaves that filter out for DuckDB.
 - Open: how strict DuckDB, PyIceberg, Spark and Trino are. Slice 1 finds out for the first two. The Java library behind Spark and Trino should read a table once before slice 4 is merged.
