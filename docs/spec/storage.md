@@ -22,10 +22,10 @@ provide { Storage.Local([LocalStore { id: .Hot, path: "/var/lib/arc/data" }]) } 
 - A store that is not configured fails with `NotConfigured`. Go has a nil pointer there.
 - `admit_names` before the first write to a measurement; `check_names` before a query or delete, with `.None` for the measurement when there is only a database. `storage_glob` and every listing check by themselves.
 - `NameTime.after(now)` stamps new file names. Provide `NameTime.Live` once for the whole process.
-- Still to come, with the slice: `write_if_absent`, resume and the other staging calls, `adopt`, `remove_dir`, `move_object`, `sync`, `remove_all`, `list_unusable` (4); `health` (3); `copy`, `object_sha` (6).
+- Still to come, with the slice: `write_if_absent`, resume and the other staging calls, `move_object`, `sync`, `remove_all`, `list_unusable` (4); `health` (3); `copy`, `object_sha` (6).
 - `open` and `next` stream; an empty chunk means the end. `upload` is the way to stream a write: nothing is visible at the key until `commit`.
 - An upload callback returns `Result`, because Blood cannot catch the open failure set of a callback **[run]**.
-- An `Unsupported` error will replace Go's failed type assertion. Section 6 lists which kind supports what. Callers that branch on support in Go should branch on `configured(on).kind`.
+- An `Unsupported` error replaces Go's failed type assertion. Section 6 lists which kind supports what. Callers that branch on support in Go should branch on `configured(on).kind`.
 - Functions: `validate_key`, `validate_list_prefix`, `validate_key_segment`, `validate_glob_safe`, `validate_object_prefix`, `storage_glob`, `object_uri`, `is_object_url`, `is_reserved_root_dir`, `is_under`, `ingest_file_time`, `strip_rewrite_suffix`.
 - `storage_glob` (`util.go:178`) returns `<root><db>/<measurement>/**/*.parquet`. It refuses a database that starts with `_`: `database: a name starting with _ is reserved`.
 
@@ -61,11 +61,11 @@ The root is made absolute and created with mode 0700. Directories are 0700 and f
 
 **Write if absent** (`local.go:194`): temp file, fsync, hard link. An existing key returns false and no error **[run]**.
 
-**Adopt** (`local.go:399`): takes a regular file by rename after fsyncing it. If the chmod or rename fails, the error is `Unsupported` and the caller copies instead.
+**Adopt** (`local.go:399`): takes a regular file by rename after setting mode 0600 and fsyncing it. If the chmod or rename fails, the error is `Unsupported`, the file is intact and the caller copies instead. A failed fsync is a hard error. If the directory fsync fails, a new object is removed again, so the source is gone too.
 
 **Directories** (`local_durable.go`): created from the top down, with each parent fsynced, one task per directory at a time, cached (8192 entries). A directory removed by a concurrent delete is created again and the write retried. ENOENT means the directory is gone, and so does EINVAL on macOS. A file system that cannot fsync directories (EINVAL, ENOTSUP, ENOSYS) gets one warning and is accepted.
 
-**Delete** (`local.go:848`): also deletes `<key>.part`. A missing key is success **[run]**. `remove_dir` removes only an empty directory.
+**Delete** (`local.go:848`): also deletes `<key>.part`. A missing key is success **[run]**. `remove_dir` removes an empty directory, and, as in Go, a file at that path.
 
 **Name spelling** (`name_spelling.go`): at start, probe files show whether the file system folds case or Unicode forms. If it does, or the probe fails, a database or measurement whose spelling differs from the one on disk is refused by `check_names`, `admit_names`, `storage_glob` and every listing. As in Go, reads, writes and deletes of a single key do not check it: callers admit the names first. The error kind says which of the two names conflicts.
 
@@ -209,7 +209,7 @@ SeaweedFS traps for tests **[run]**: with the default volume count it answers 50
 1. Key contract, prefixes, `storage_glob`, file names. Pure, with the tables above as tests.
 2. The service and the local layer: write, streamed write, read, size, exists, listings, delete, batch delete, name spelling, directory cache and races. **Slices 1 and 2 are done.**
 3. Startup write check, write health, metrics.
-4. Local: if absent, resume and staging, adopt, `remove_dir`, `list_unusable`, move.
+4. Local: if absent, resume and staging, `list_unusable`, move. (`adopt` and `remove_dir` are done.)
 5. S3: signing with AWS vectors, client, single put, reads, listings, deletes, error classes, retries, private CA.
 6. S3: multipart, server-side copy, if absent.
 7. Azure: shared key and SAS first, then connection string, then managed identity.
