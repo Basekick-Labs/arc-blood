@@ -58,7 +58,7 @@ Loading returns the config plus a list of warnings, logged after the logger exis
 
 `compact` subcommand → load and validate → logger → `Starting Arc...` → warnings → WAL space reserve (before anything writes) → pending database restores → licence → metrics → shutdown coordinator → DuckDB, storage, WAL writer, ingest buffer, WAL recovery, WAL maintenance → auth and other units → routes → ready flag → listen → `Arc is ready!`.
 
-In the port, `app/` adds the shared metadata database after validation, as agreed with auth: prepare the file, open it once, run each unit's migrations, open the port, fork each unit's background task, then serve. `retention.db_path` and `continuous_query.db_path` may name another file; then a second database is opened, one per distinct file.
+In the port, `app/` adds the shared metadata database after validation, as agreed with auth: prepare the file, open it once, run each unit's migrations, open the port, fork each unit's background task, wait for the recovery of the log and for the first look of compaction (`compaction.md`, `run_background`), then serve. `retention.db_path` and `continuous_query.db_path` may name another file; then a second database is opened, one per distinct file.
 
 ## 4. Logging (`logger/`)
 
