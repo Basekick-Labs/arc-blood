@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """What the server may keep of files on S3, and what not.
 
-    python3 scripts/file_versions.py target/arc
+    python3 scripts/file_versions.py target/arc [false]
+
+The second argument is `database.external_file_cache`.
 
 A proxy before SeaweedFS (scripts/fetch-seaweedfs.sh) counts the requests for data. A query that is asked again sends none.
 A file that somebody replaces, removes or brings back is read as it is now, and so is a schema file. This rests on
@@ -12,6 +14,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 import s3
 
 BIN = os.path.abspath(sys.argv[1])
+# With `false` DuckDB still keeps the footers.
+CACHE = sys.argv[2] if len(sys.argv) > 2 else 'auto'
 CLI = os.environ.get('DUCKDB') or os.path.join(os.path.dirname(BIN), 'duckdb-cli')
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
 
@@ -50,7 +54,7 @@ store = s3.Store(free_port); proxy = Proxy(store.port)
 assert store.call('PUT', '/versions')[0] == 200
 tmp = tempfile.TemporaryDirectory(prefix='arc-versions-'); d = tmp.name; port = free_port()
 env = {'PATH': '/usr/bin:/bin', 'HOME': d, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_SERVER_PORT': str(port), 'ARC_AUTH_ENABLED': 'false', 'ARC_STORAGE_BACKEND': 's3', 'ARC_STORAGE_S3_BUCKET': 'versions', 'ARC_STORAGE_S3_PREFIX': 'p',
-       'ARC_STORAGE_S3_ENDPOINT': 'http://127.0.0.1:%d' % proxy.port, 'ARC_STORAGE_S3_PATH_STYLE': 'true', 'ARC_STORAGE_S3_ACCESS_KEY': s3.KEY, 'ARC_STORAGE_S3_SECRET_KEY': s3.SECRET, 'ARC_LOG_LEVEL': 'debug', 'ARC_COMPACTION_ENABLED': 'false'}
+       'ARC_STORAGE_S3_ENDPOINT': 'http://127.0.0.1:%d' % proxy.port, 'ARC_STORAGE_S3_PATH_STYLE': 'true', 'ARC_STORAGE_S3_ACCESS_KEY': s3.KEY, 'ARC_STORAGE_S3_SECRET_KEY': s3.SECRET, 'ARC_LOG_LEVEL': 'debug', 'ARC_COMPACTION_ENABLED': 'false', 'ARC_DELETE_ENABLED': 'true', 'ARC_DATABASE_EXTERNAL_FILE_CACHE': CACHE}
 live = subprocess.Popen([BIN], cwd=d, env=env, stdin=subprocess.DEVNULL, stdout=open(d + '/log', 'wb'), stderr=subprocess.STDOUT)
 atexit.register(live.kill)
 
@@ -86,21 +90,22 @@ for i in range(3): write('m v=%d %d' % (i, HOUR + i))
 keys = sorted(re.findall('<Key>(p/k/m/[^<]+)</Key>', store.call('GET', '/versions', query=[('list-type', '2')])[1].decode())); assert len(keys) == 3, keys
 
 ALL = 'SELECT * FROM k.m ORDER BY v'
-columns, rows, first = query(ALL); assert [r[columns.index('v')] for r in rows] == [0, 1, 2] and first == 6, (rows, first)
-assert query(ALL) == (columns, rows, 0), query(ALL)
-assert query('SELECT sum(v) FROM k.m')[1:] == ([[3]], 0)
+columns, rows, first = query(ALL); assert [r[columns.index('v')] for r in rows] == [0, 1, 2] and (first == 6 or CACHE != 'auto'), (rows, first)
+KNOWN = CACHE == 'auto'
+assert query(ALL)[:2] == (columns, rows) and (query(ALL)[2] == 0) == KNOWN, query(ALL)
+assert query('SELECT sum(v) FROM k.m')[1] == [[3]]
 
 # A new column: another schema file under its old name.
 write('m v=3,w=7 %d' % (HOUR + 3)); columns, rows, n = query(ALL)
-assert columns[-1] == 'w' and [r[-1] for r in rows] == [None, None, None, 7] and n == 2, (columns, rows, n)
-assert query(ALL)[2] == 0
+assert columns[-1] == 'w' and [r[-1] for r in rows] == [None, None, None, 7] and (n == 2 or not KNOWN), (columns, rows, n)
+assert (query(ALL)[2] == 0) == KNOWN
 
 # Somebody else replaces a file, with as many bytes and with more.
 def made(v): return parquet("SELECT to_timestamp(%d)::TIMESTAMPTZ AS time, %d::DOUBLE AS v" % (HOUR // 10**9, v))
 put(keys[0], made(100)); assert query('SELECT sum(v) FROM k.m')[1] == [[106]]
 put(keys[0], made(200)); assert query('SELECT sum(v) FROM k.m')[1:][0] == [[206]]
 put(keys[0], parquet("SELECT to_timestamp(%d)::TIMESTAMPTZ AS time, v::DOUBLE AS v FROM range(1000) t(v)" % (HOUR // 10**9))); assert query('SELECT sum(v), count(*) FROM k.m')[1] == [[499506, 1003]]
-put(keys[0], made(200)); assert query('SELECT sum(v) FROM k.m')[1] == [[206]] and query('SELECT sum(v) FROM k.m')[2] == 0
+put(keys[0], made(200)); assert query('SELECT sum(v) FROM k.m')[1] == [[206]] and (query('SELECT sum(v) FROM k.m')[2] == 0) == KNOWN
 
 # One that goes, and comes back with other rows.
 assert store.call('DELETE', '/versions/' + keys[0])[0] == 204; assert query('SELECT sum(v) FROM k.m')[1] == [[6]]
@@ -118,6 +123,17 @@ print('a damaged file:', query('SELECT sum(v) FROM k.m', 500)[:300])
 # A file that goes while its table is read again and again.
 assert store.call('DELETE', '/versions/p/k/m/2023/11/15/00/x.parquet')[0] == 204; assert query('SELECT sum(v) FROM k.m')[1] == [[306]]
 
+# A delete counts the rows of the file that is there now, and not of the one that an earlier count has read.
+def delete(where, dry):
+    status, text = ask('POST', '/api/v1/delete', json.dumps({'database': 'k', 'measurement': 'm', 'where': where, 'confirm': True, 'dry_run': dry}), {'content-type': 'application/json'})
+    assert status == 200 and 's3_requester_pays' not in text, (status, text); return json.loads(text)['deleted_count']
+assert delete('v = 555', True) == 0; put(keys[0], made(555)); assert delete('v = 555', True) == 1
+put(keys[0], parquet("SELECT to_timestamp(%d)::TIMESTAMPTZ AS time, (v % 2 + 555)::DOUBLE AS v FROM range(1000) t(v)" .replace('%d', str(HOUR // 10**9)))); assert delete('v = 555', False) == 500
+assert query('SELECT sum(v), count(*) FROM k.m')[1] == [[500 * 556 + 6, 503]]
+
+# The copies of schema files belong to the server, are private, and go with it.
+copies = [os.path.join(w, f) for w, _, fs in os.walk(d) for f in fs if 'arc_schemas' in w]
+assert copies and all(os.stat(f).st_mode & 0o777 == 0o600 and os.stat(os.path.dirname(f)).st_mode & 0o777 == 0o700 for f in copies), copies
 live.send_signal(signal.SIGTERM); assert live.wait(60) == 0
-assert 's3_requester_pays' not in open(d + '/log', errors='replace').read()
-print('passed: %d requests for the first query, 0 for the same one again' % first)
+assert 's3_requester_pays' not in open(d + '/log', errors='replace').read() and not [f for f in copies if os.path.exists(f)]
+print('passed: %d requests for the first query%s' % (first, ', 0 for the same one again' if KNOWN else ''))
