@@ -42,6 +42,26 @@ def plain(value):
     return repr(value)
 
 
+def literal(value):
+    """A value in DuckDB's SQL."""
+    if isinstance(value, bytes):
+        return "'" + "".join(f"\\x{b:02X}" for b in value) + "'::BLOB"
+    if isinstance(value, str):
+        return "'" + value.replace("'", "''") + "'"
+    if isinstance(value, dt.datetime):
+        return f"TIMESTAMPTZ '{value.isoformat()}'" if value.tzinfo else f"TIMESTAMP '{value.isoformat()}'"
+    if isinstance(value, dt.date):
+        return f"DATE '{value}'"
+    if isinstance(value, float):
+        return f"'{value!r}'::DOUBLE"
+    return str(value)
+
+
+def constant(value):
+    """A value in PyIceberg's expressions, which take no datetime."""
+    return value.isoformat() if isinstance(value, (dt.datetime, dt.date)) else value
+
+
 def rows_of(table):
     return sorted(json.dumps({k: plain(v) for k, v in r.items()}, sort_keys=True) for r in table.to_pylist())
 
@@ -115,6 +135,7 @@ class Table:
         assert listed == want, f"{what}: the table lists {listed}, not {want}"
         scan = f"iceberg_scan('{self.metadata}')"
         now = self.history[-1][1]
+        self.numbers(what, now)
         # (name, DuckDB's query, PyIceberg's filter, which rows)
         filters = [
             ("time", f"SELECT * FROM {scan} WHERE time >= TIMESTAMPTZ '2023-11-15 00:00:00+00'", "time >= '2023-11-15T00:00:00+00:00'", lambda r: r["time"] >= dt.datetime(2023, 11, 15, tzinfo=UTC)),
@@ -130,18 +151,44 @@ class Table:
             ("v", f"SELECT * FROM {scan} WHERE v = 0", "v = 0", lambda r: r["v"] == 0),
             ("null", f"SELECT * FROM {scan} WHERE host IS NULL", "host is null", lambda r: r["host"] is None),
         ]
-        queries = [f"SELECT * FROM iceberg_scan('{self.metadata}', snapshot_from_id => {i})" for i in want] + [q for _, q, _, _ in filters] + [f"SELECT count(*) c FROM {scan}"]
+        # A bound that is too narrow, or a wrong day, hides exactly the rows at the ends.
+        for name in now.column_names:
+            values = sorted({v for v in now.column(name).to_pylist() if v is not None and v == v})
+            for value in values[:1] + values[1:][-1:]:
+                old = name == "time" and value < dt.datetime(1970, 1, 1, tzinfo=UTC)
+                query = "SELECT * FROM {} WHERE {} = {}".format(scan, name, literal(value))
+                filters.append((f"{name} = {value!r}", None if old else query, EqualTo(name, constant(value)), lambda r, name=name, value=value: r[name] == value))
+        queries = [f"SELECT * FROM iceberg_scan('{self.metadata}', snapshot_from_id => {i})" for i in want] + [q or "SELECT 1" for _, q, _, _ in filters] + [f"SELECT count(*) c FROM {scan}"]
         duck = self.duckdb(queries)
         table = StaticTable.from_metadata(self.metadata)
         for (step, rows), one, i in zip(self.history, duck, want):
             for reader, got in (("DuckDB", one), ("PyIceberg", table.scan(snapshot_id=i).to_arrow())):
                 self.same(f"{what}, version {step}, {reader}", got, rows)
-        for (name, _, rule, keep), one in zip(filters, duck[len(want) :]):
+        for (name, query, rule, keep), one in zip(filters, duck[len(want) :]):
             rows = pa.Table.from_pylist([r for r in now.to_pylist() if keep(r)], schema=now.schema)
+            assert " = " not in name or rows.num_rows, f"{what}: the filter {name} proves nothing"
             for reader, got in (("DuckDB", one), ("PyIceberg", table.scan(row_filter=rule).to_arrow())):
+                # DuckDB 1.5.6 takes the day of a time before 1970 for the next one, and skips the file.
+                if reader == "DuckDB" and query is None:
+                    continue
                 self.same(f"{what}, filter by {name}, {reader}", got, rows)
         count = duck[-1].to_pylist()[0]["c"]
         assert count == now.num_rows, f"{what}: DuckDB counts {count} rows, not {now.num_rows}"
+
+    def numbers(self, what, now):
+        """What some engines answer from without a look at the files, and neither of the two readers checks."""
+        meta = json.load(open(self.metadata))
+        last = meta["snapshots"][-1]
+        files = StaticTable.from_metadata(self.metadata).inspect.files().to_pylist()
+        sizes = {f["file_path"].removeprefix("file://"): f["file_size_in_bytes"] for f in files}
+        assert sizes == {p: os.path.getsize(p) for p in self.live}, f"{what}: the sizes are {sizes}"
+        said = {k: int(last["summary"][k]) for k in ("total-records", "total-data-files", "total-files-size")}
+        assert said == {"total-records": now.num_rows, "total-data-files": len(self.live), "total-files-size": sum(sizes.values())}, f"{what}: the summary says {said}"
+        log = [(e["snapshot-id"], e["timestamp-ms"]) for e in meta["snapshot-log"]]
+        times = [(s["snapshot-id"], s["timestamp-ms"]) for s in meta["snapshots"]]
+        assert log == times and times == sorted(times, key=lambda t: t[1]), f"{what}: the log is {log}"
+        numbers = [s["sequence-number"] for s in meta["snapshots"]]
+        assert numbers == sorted(set(numbers)) and numbers[-1] == meta["last-sequence-number"] == self.step, f"{what}: the sequence numbers are {numbers}"
 
     def same(self, what, got, want):
         assert got.column_names == want.column_names, f"{what}: the columns are {got.column_names}"
@@ -169,8 +216,10 @@ def run(root, keep):
     t.commit("another append", [small])
     # The output of a compaction has the rows of its inputs.
     both = t.live[a].to_pylist() + t.live[c].to_pylist()
+    inputs = rows_of(t.live[a]) + rows_of(t.live[c])
     merged = t.compacted("merged", [a, c])
     t.commit("a compaction", [merged], [a, c])
+    assert rows_of(t.live[merged]) == sorted(inputs), "the compaction itself lost rows"
     fewer = t.file("fewer", [r for r in both if r["host"] != "h1"])
     t.commit("a delete of rows", [fewer], [merged])
     wide = t.file("wide", [dict(row(2, 0, "new"), extra=-7), dict(row(2, 5, "new"), extra=None)], extra=True)
@@ -179,6 +228,9 @@ def run(root, keep):
     t.commit("the same file again", [small], [small])
     for i in range(4):
         t.commit(f"append {i}", [t.file(f"more{i}", [row(3 + i, i, f"h{i}", n=-i)], use_dictionary=False)])
+    # Each column has its smallest and largest value in another row group than the first.
+    groups = [row(20, 5, "m"), row(20, 9, "zz", n=90, i=90, ok=True, d=dt.date(2030, 1, 1), price=D("77.0001"), raw=b"\xff\xff", wall=dt.datetime(2030, 1, 1), cents=D("99999999.99")), row(20, 1, "\t", v=-9.0, n=-90, i=-90, ok=False, d=dt.date(1950, 1, 1), price=D("-999999999999.0001"), raw=b"", wall=dt.datetime(1950, 1, 1), cents=D("-99999999.99")), row(20, 6, "n")]
+    t.commit("several row groups", [t.file("groups", groups, row_group_size=1)])
     t.commit("a table without rows", [], list(t.live))
     t.commit("rows again", [t.file("last", [row(9, 0, LONG)])])
     return t.checked

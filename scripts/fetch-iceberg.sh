@@ -40,10 +40,11 @@ fetch avro "$avro"
 fetch iceberg "$iceberg"
 
 python3 -m venv --clear "$dir/python"
-pip="$dir/python/bin/pip --disable-pip-version-check --quiet"
+pip() { "$dir/python/bin/python" -m pip --disable-pip-version-check --quiet "$@"; }
 # Without the network first: pip compares each wheel with the hashes, wherever it comes from.
-if ! $pip install --no-index --find-links "$dir/downloads/wheels" --only-binary :all: --require-hashes -r "$wants" 2>/dev/null; then
-  $pip download --only-binary :all: --require-hashes -r "$wants" -d "$dir/downloads/wheels"
-  $pip install --no-index --find-links "$dir/downloads/wheels" --only-binary :all: --require-hashes -r "$wants"
+if ! pip install --no-index --find-links "$dir/downloads/wheels" --only-binary :all: --require-hashes -r "$wants" 2>"$dir/pip.log"; then
+  echo "fetch-iceberg: not all wheels are here and good, fetching them" >&2
+  pip download --only-binary :all: --require-hashes -r "$wants" -d "$dir/downloads/wheels"
+  pip install --no-index --find-links "$dir/downloads/wheels" --only-binary :all: --require-hashes -r "$wants"
 fi
 echo "fetch-iceberg: DuckDB $version's avro and iceberg, and PyIceberg, are in $dir"
