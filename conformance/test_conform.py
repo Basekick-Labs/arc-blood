@@ -213,6 +213,11 @@ class Exceptions(unittest.TestCase):
         for got in ([f({"key": "arc:tags", "value": "x"}, other)], [f(tags, tags, other)], [f(tags)], [f(tags, other, rows=2)], [f(tags, other, path="g")]):
             self.assertFalse(ok([f(other, path=got[0]["path"])], got)[0])
         self.assertEqual(ok([f(tags)], [f()]), (False, False))
+        # In a live run the file can be older. It is still the same file on both sides.
+        young, old, flushed = "a_<compacted>_b1.parquet", "a_<compacted-2d>_b1.parquet", "a_<flush-2d>_b1.parquet"
+        for name, good in ((young, True), (old, True), (flushed, False)):
+            self.assertEqual(ok([f(other, path=name)], [f(tags, other, path=name)], {**e, "file": young}), (good, good))
+        self.assertFalse(ok([f(other, path=young)], [f(tags, other, path=old)], {**e, "file": young})[0])
         # Go Arc writes the entry into one of two files with the same name.
         two = c.in_order([f(tags, rows=1), f(rows=2)])
         self.assertEqual(ok(two, [f(tags, rows=1), f(tags, rows=2)]), (True, True))
