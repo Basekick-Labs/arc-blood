@@ -4,8 +4,10 @@
     blood build wal_crash.main -o target/wal_crash
     python3 pkg/wal_crash/crash.py target/wal_crash 60 1          # at random moments, seed 1
     python3 pkg/wal_crash/crash.py target/wal_crash 80 1 steps    # at the 1st, 2nd, ... disk call
+    python3 pkg/wal_crash/crash.py target/wal_crash 60 1 circle   # with flushes and recovery, at random
+    python3 pkg/wal_crash/crash.py target/wal_crash 60 1 circle steps   # in the recovery, call by call
 
-CI runs the second form with 40 rounds. Run the first one before a change to the WAL. A failure prints
+CI runs the `steps` forms. Run the others before a change to the WAL. A failure prints
 the seed, the round and the kill points, and leaves the files (on a CI machine they are gone).
 
 The files are parsed here from the description in docs/spec/wal.md, without code of the WAL. A kill
@@ -13,7 +15,7 @@ does not lose what the system holds in memory: the test for a power loss is in w
 """
 import atexit, os, random, select, shutil, signal, struct, subprocess, sys, tempfile, time, zlib
 BIN, ROUNDS, SEED = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-STEPS = len(sys.argv) > 4
+STEPS, CIRCLE = 'steps' in sys.argv[4:], 'circle' in sys.argv[4:]
 rnd = random.Random(SEED)
 now = {}
 
@@ -53,6 +55,56 @@ def read(path):
         assert zlib.crc32(p) == crc, ('bad checksum', path, at)
         out.append(p); at += 16 + n
     return out, torn
+
+def circle(rounds):
+    """Each acknowledged row is in the stored files once. It can be there twice only when a flush had
+    stored its file and was killed before the checkpoint and the intent were in the WAL."""
+    global live, now
+    stats = dict(rows=0, files=0, twice=0, recovered=0, kills_in_recovery=0)
+    for r in range(rounds):
+        d = tempfile.mkdtemp(prefix='wal-crash-'); os.mkdir(d + '/store')
+        limit = rnd.choice([1, 400, 3000])
+        now, acked, kills = dict(round=r + 1, files=d, kills=[]), [], 3
+        for life in range(1, kills + 3):
+            last = life > kills
+            at = (r + 1 if life == 2 else 0) if STEPS else (rnd.randrange(1, 200) if rnd.random() < 0.5 else 0)
+            if last: at = 0
+            p = live = subprocess.Popen([BIN, d + '/wal', '1', str(limit), '1', str(at), d + '/store', str(life)] + (['last'] if last else []), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            early = b''
+            if not last and at == 0:
+                early = read_until_ack(p)
+                wait = rnd.choice([0.002, 0.02, 0.1]) * (0.5 + rnd.random())
+                now['kills'].append('after_%.4fs' % wait)
+                time.sleep(wait); p.send_signal(signal.SIGKILL)
+            elif not last: now['kills'].append('disk_call_%d' % at)
+            out, err = p.communicate(timeout=30)
+            lines = (early + out).decode().split('\n')[:-1]
+            assert p.returncode == (0 if last else -9), (p.returncode, lines[-3:], err)
+            assert not [x for x in lines if x.startswith(('refused', 'failed'))], lines
+            acked += [int(x[4:]) for x in lines if x.startswith('ack ')]
+            n = [int(x[10:]) for x in lines if x.startswith('recovered ')]
+            stats['recovered'] += sum(n); stats['kills_in_recovery'] += not n
+        # The last life came after a clean end: nothing was left to replay.
+        assert n == [0], n
+        rows = {}
+        for f in os.listdir(d + '/store'):
+            if f.startswith('.') or '.tmp' in f: continue
+            b = open(d + '/store/' + f, 'rb').read(); stats['files'] += 1
+            for (i,) in struct.iter_unpack('>Q', b): rows.setdefault(i, []).append(f)
+        lost = [i for i in acked if i not in rows]
+        assert not lost, (len(lost), lost[:3])
+        twice = {fs[0] for fs in rows.values() if len(fs) > 1}
+        # One flush at most is under way in each life that is killed.
+        assert len(twice) <= kills, rows
+        left = [f for f in os.listdir(d + '/wal') if f.endswith('.wal')]
+        assert len(left) == 1 and not [f for f in os.listdir(d + '/wal') if 'failed' in f], left
+        stats['rows'] += len(acked); stats['twice'] += len(twice)
+        shutil.rmtree(d)
+    assert stats['rows'] >= rounds and stats['recovered'] >= rounds, stats
+    print('ok', rounds, 'rounds', stats)
+if CIRCLE:
+    circle(ROUNDS)
+    sys.exit()
 
 stats = dict(acks=0, done=0, files=0, torn=0, headerless=0, lost_queued=0)
 for r in range(ROUNDS):
