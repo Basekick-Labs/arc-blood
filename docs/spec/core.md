@@ -46,6 +46,8 @@ Paths that Go resolves from the working directory, such as `storage.local_path`,
 
 **Features that are not ported.** Every section is parsed and validated as in Go. When a feature is enabled that the port does not have yet, startup fails with a message that names the key. The unit that adds the feature removes its refusal.
 
+Compared with Go on about 680 settings, files and texts, these differ [O]: the port refuses sizes written with `_`, in hexadecimal, or as `nanMB`; decimal keys written in hexadecimal or with `_` read as 0; dates used as text are printed as written; TOML errors and a few size errors have other words; a secret in the file is refused before other errors; a variable that is not UTF-8 is refused instead of passed on.
+
 Features that Go turns on by default (`auth`, `backup`, `compaction`, `continuous_query`, `retention`) cannot be refused: the port warns that they do nothing yet.
 
 `arc_config` checks `server.*`, `log.*`, the WAL numbers, `query.max_sql_length` and the three data directories (`storage.local_path`, `database.temp_directory`, `compaction.temp_directory`), which may not be `/` or lie in a system directory (`cmd/arc/main.go:700-735`). The checks of other sections still have to be ported.
