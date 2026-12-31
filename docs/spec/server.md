@@ -32,13 +32,13 @@ Traps found while building the spike [O]: a poller refuses an empty interest wit
 
 A unit exports `routes(mut b: server.Routes)` and `handle(...)` for its ids. Names may still change until the first PR merges.
 
-- `b.add(method, pattern, id, access)`; `access` is required: `Public`, `Authenticated`, `Read`, `Write`, `Delete`, `Admin` or `CheckedInHandler`. `b.add_stream(...)` is the same for a streaming route. Duplicate routes fail at startup. The server exposes the list of `Public` and `CheckedInHandler` routes for a test.
-- **Request**: `method`, `raw_path` (as received), `query(name)`, `param(name)`, `header(name)` and `headers(name)` (raw values), `body`, `peer`, `identity`, `cancel`.
-- `identity`: `Option<{ id: i64, name: str, permissions: Vec<str> }>`. It belongs to one request. It is absent when auth is off; an empty permission list is still an identity.
+- `b.add(method, pattern, id, access)`; `access` is required: `Public`, `Authenticated`, `Read` (the token itself), `ReadAnywhere`, `WriteAnywhere`, `Admin` or `CheckedInHandler`. With the last one and the `Anywhere` classes the handler checks the resource. `b.add_inline(...)` is public and answered by `handle_inline` on the connection thread. `b.add_stream(...)`, for a streaming route, comes with streaming. A route that an earlier one hides fails at startup, and so do `*` and optional parameters. The server exposes the list of `Public` and `CheckedInHandler` routes for a test.
+- **Request**: `method`, `raw_path` and `raw_query` (as received; a whole-URL target gives its path), `param(name)`, `header(name)` and `headers(name)` (raw values), `body`, `peer` (empty for now: the standard library cannot name an IPv6 peer), `caller`, `identity()`, `cancel`.
+- `caller`: `AuthOff`, `Anonymous` or `Token { identity: { id: i64, name: str, permissions: Vec<str> } }`. It belongs to one request. An empty permission list is still an identity. The server answers 401 to `Anonymous` on any route that is not public, whatever auth decided.
 - `cancel`: readable from any thread without blocking; the reason is client gone or shutdown.
 - **Buffered handler**: returns a `Response` (status, headers, body); the server adds `Content-Length`.
 - **Streaming handler**: gets a writer. `start(status, headers, trailer_names)`, `write`, `flush` (blocks while the client is slow), `finish(trailers)` (may send fewer than declared), `abort()` (no final chunk). Before `start` it can return a buffered response instead. After `ClientGone` its return value is ignored.
-- **Auth** is a layer supplied by pkg/auth: `authenticate(head) -> Continue(identity?) | Reply` and `authorize(access, request) -> Continue | Reply`. pkg/server owns the types, since auth depends on it.
+- **Auth** is a layer supplied by pkg/auth: `Gate.authenticate(request) -> Continue { caller } | Refuse { response }` and `Gate.authorize(access, request) -> Option<Response>`. pkg/server owns the types, since auth depends on it.
 
 ## 4. Order for one request
 
@@ -53,6 +53,8 @@ A wrong method on a public path is 405 without a token, since the path is public
 
 **Deliberate differences from Go**, which reads the whole body before any middleware:
 - A bad token is refused before the body arrives. An oversized upload with a bad token gets 401 where Go says 413. The connection closes after such a refusal, because the body is unread.
+- Go checks an admin group before it looks for the route, so a token without admin rights gets 403 for an unknown path or a wrong method there. The port answers 404 or 405.
+- Blood's parser refuses targets that RFC 9112 does not allow, such as raw spaces, quotes, `|`, `{}` or non-ASCII letters, with 400. Go accepts most of them. It also refuses the version strings `HTTP/2.0` and `HTTP/3.0`.
 
 ## 5. Routing [O]
 
