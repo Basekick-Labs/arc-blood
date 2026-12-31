@@ -39,6 +39,8 @@ conform.py check --bin arc-go --go arc-go --reference        # Go Arc against it
 
 On disk there is one: the storage root can hold `.compaction-jobs.lock` and `.compaction-jobs-held.lock`, which Go Arc does not have. With them a server notices a compaction job that an earlier server left running (`docs/spec/compaction.md`, section 5.1). The check skips these two names there, and only while the files are empty.
 
+`delete/time-in-the-path` stays `todo` for good. Go Arc leaves out files whose path is outside the time range of a delete, and so misses rows that lie under another time. The port reads every file and deletes exactly the rows that match (`docs/spec/lifecycle.md`, section 4).
+
 ## Cases
 
 `cases/<unit>.toml`. Each case gets its own server and an empty directory, so ids and counts are exact. Steps run in order.
