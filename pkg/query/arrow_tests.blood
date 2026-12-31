@@ -1,0 +1,283 @@
+namespace query
+
+fn u32_at(b: [u8], at: u64) -> u64 { b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24) }
+
+/// The place of field `n` in the table at `table`, or 0.
+fn field_at(b: [u8], table: u64, n: u64) -> u64 {
+    let list = table - u32_at(b, table)
+    if 4 + 2 * n >= b[list].to_u64() { return 0 }
+    let place = b[list + 4 + 2 * n].to_u64()
+    if place == 0 { 0 } else { table + place }
+}
+
+/// What a stream has: `S`, `D` or `B` for each message, then `E` for the end, `X` for the mark of a
+/// cut, `?` for anything else.
+fn shape_of(all: std.bytes.Bytes) -> str {
+    let b = all.view_of()
+    let out = ""
+    let at: u64 = 0
+    while at < b.len() {
+        if b.len() - at < 8 || u32_at(b, at) != 0xffff_ffff { return "$out?" }
+        let size = u32_at(b, at + 4)
+        if size == 0 { return if at + 8 == b.len() { "${out}E" } else { "$out?" } }
+        if size == 0x40 && at + 9 == b.len() { return "${out}X" }
+        if size % 8 != 0 || at + 8 + size > b.len() { return "$out?" }
+        let table = at + 8 + u32_at(b, at + 8)
+        out.push(match b[field_at(b, table, 1)] { SCHEMA => "S", DICTIONARY => "D", BATCH => "B", _ => "?" })
+        let body = u32_at(b, field_at(b, table, 3))
+        if body % 8 != 0 || at + 8 + size + body > b.len() { return "$out?" }
+        at += 8 + size + body
+    }
+    out
+}
+
+/// Sends the answer to `sql`. Write `breaks` fails, question `stops` ends it, and after `chunks`
+/// chunks DuckDB fails.
+fn arrow_with(conn: duckdb.Conn, sql: str, options: ArrowOptions, breaks: u64, stops: u64, chunks: u64, why: str, mut outcome: Outcome) -> (str, Option<str>) needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let rows = duckdb.query(conn, sql, .None)?
+    defer duckdb.free(move rows)
+    let first = duckdb.next(rows)?
+    let read: u64 = 1
+    let writes: u64 = 0
+    let asked: u64 = 0
+    let all = std.bytes.Bytes.new()
+    let cut = send_arrow(rows.columns, options, move first, mut outcome, { =>
+        if read == chunks { .Err(duckdb.Error { kind: .Internal, message: "lost \"secret\" rows" }) } else {
+            read += 1
+            try duckdb.next(rows)
+        }
+    }, { =>
+        asked += 1
+        if asked == stops { Option<str>.Some(why.clone()) } else { .None }
+    }, { bytes =>
+        writes += 1
+        if writes != breaks { all.push_bytes(bytes) }
+        writes != breaks
+    })
+    (shape_of(all), cut)
+}
+
+test "an Arrow stream ends whole, or with a mark and a reason" {
+    provide { std.sys.Host, duckdb.Native } {
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let conn = duckdb.acquire(db, .None)?
+        defer duckdb.release(move conn)
+        let many = "SELECT range AS a FROM range(5000)"
+        let wide = "SELECT CASE WHEN range = 3000 THEN 170141183460469231731687303715884105727 ELSE range END::HUGEINT AS a FROM range(5000)"
+        let late = "context deadline exceeded"
+        for (sql, breaks, stops, chunks, why, shape, cut, want) in [
+            (many.clone(), 0u64, 0u64, 99u64, "", "SBBBE", Option<str>.Some(""), Outcome.Answered { rows: 5000 }),
+            ("SELECT 1 AS a WHERE false", 0, 0, 99, "", "SE", .Some(""), .Answered { rows: 0 }),
+            (many.clone(), 2, 0, 99, "", "SB", .None, .Broken { late: false, gone: true }),
+            // Only the end does not arrive.
+            (many.clone(), 4, 0, 99, "", "SBBB", .None, .Broken { late: false, gone: true }),
+            (many.clone(), 0, 1, 99, late.clone(), "X", .Some("stream cancelled at row 0: $late"), .Broken { late: true, gone: false }),
+            (many.clone(), 0, 2, 99, "context canceled", "SBX", .Some("stream cancelled at row 2048: context canceled"), .Broken { late: false, gone: true }),
+            // In the middle of a batch: no mark, and no whole message at the end.
+            ("SELECT repeat('x', 1000) AS a FROM range(2048)", 0, 3, 99, late, "SB?", .Some("stream cancelled at row 0: $late"), .Broken { late: true, gone: false }),
+            (many.clone(), 0, 0, 2, "", "SBBX", .Some("arrow reader error after 4096 rows: lost \"...\" rows"), .Broken { late: false, gone: false }),
+            (wide.clone(), 0, 0, 99, "", "SBX", .Some("decimal value beyond the int64 range: column \"...\" (DECIMAL(38,0)/HUGEINT) at row 3000; cast it in SQL: ::DOUBLE (approximate) or ::VARCHAR (exact digits)"), .Broken { late: false, gone: false }),
+        ] {
+            let outcome = REFUSED
+            let (got, reason) = arrow_with(conn, sql, ArrowOptions {}, breaks, stops, chunks, why, mut outcome)?
+            assert got == shape
+            assert reason == cut
+            assert outcome == want
+        }
+        let outcome = REFUSED
+        assert arrow_with(conn, wide, ArrowOptions { exact: true }, 0, 0, 99, "", mut outcome)?.0 == "SBBBE"
+    }
+}
+
+test "dictionaries are for text that repeats, and are sent again only when they grew" {
+    provide { std.sys.Host, duckdb.Native } {
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let conn = duckdb.acquire(db, .None)?
+        defer duckdb.release(move conn)
+        for (sql, on, shape) in [
+            ("SELECT 'w' AS a FROM range(256)", true, "SDBE"), ("SELECT 'w' AS a FROM range(256)", false, "SBE"), ("SELECT 'w' AS a FROM range(255)", true, "SBE"),
+            // At most a quarter of the rows.
+            ("SELECT 'w' || (range % 64) AS a FROM range(256)", true, "SDBE"), ("SELECT 'w' || (range % 65) AS a FROM range(256)", true, "SBE"),
+            // No NULL is a word, and a column of NULLs has a dictionary without words.
+            ("SELECT CASE WHEN range % 65 > 0 THEN 'w' || (range % 65) END AS a FROM range(256)", true, "SDBE"), ("SELECT NULL::VARCHAR AS a FROM range(256)", true, "SDBE"),
+            // Other types and parts of values have none.
+            ("SELECT ['w'] AS a, 'w'::BLOB AS b, 1 AS c FROM range(256)", true, "SBE"), ("SELECT uuid '6ccd780c-baba-1026-9564-5b8c656024db' AS a FROM range(256)", true, "SDBE"),
+            ("SELECT 'w' AS a FROM range(5000)", true, "SDBBBE"), ("SELECT 'w' || (range // 2048) AS a FROM range(5000)", true, "SDBDBDBE"),
+            ("SELECT 'x'::ENUM('x') AS e, 'w' AS a, 'v' AS b FROM range(5000)", true, "SDDDBBBE"),
+            ("SELECT ['x'::ENUM('x')] AS e, MAP {1: 'y'::ENUM('y')} AS m FROM range(5000)", false, "SDDBBBE"),
+        ] {
+            for codec in [Codec.None, .Lz4, .Zstd] {
+                let outcome = REFUSED
+                let (got, _) = arrow_with(conn, sql, ArrowOptions { dictionaries: on, codec }, 0, 0, 99, "", mut outcome)?
+                if got != shape { assert "$sql $on: $got" == shape }
+            }
+        }
+    }
+}
+
+fn ask_arrow(engine: Engine, headers: str, sql: str) -> server.Response needs { duckdb.Native, std.sys.Poll, std.sys.Clock, storage.Storage, auth.Access } {
+    provide { arc_metrics.Metrics.Live } { ask_show(engine, QUERY_ARROW, headers, sql) }
+}
+
+test "the Arrow route has its own headers, refusals and counters" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        put(d, db, "default/cpu/2024/01/01/00/a.parquet", "SELECT 1 AS v")?
+        let e = engine_of(db)
+        provide { auth.Access.ByToken, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$d/data" }]) } {
+            for (headers, sql, status, why) in [
+                ("x-arc-decimals: zz\r\n", "", 400u16, "invalid x-arc-decimals header \\\"zz\\\": use \\\"exact\\\" or \\\"default\\\""),
+                // The statement is checked before the compression, and that before the database.
+                ("x-arc-arrow-compression: gzip\r\n", "DROP TABLE x", 400, "Dangerous SQL operation not allowed"),
+                ("x-arc-arrow-compression: gzip\r\nx-arc-database: a/b\r\n", "SELECT 1", 400, "invalid x-arc-arrow-compression: must be zstd or lz4"),
+                ("", "SHOW DATABASES", 400, "SHOW DATABASES is not supported on the Arrow endpoint; use /api/v1/query instead"),
+                ("", "SHOW TABLES FROM mydb", 400, "SHOW TABLES/MEASUREMENTS is not supported on the Arrow endpoint; use /api/v1/query instead"),
+                ("", "SELECT 170141183460469231731687303715884105727::HUGEINT AS a", 400, "decimal value beyond the int64 range: column \\\"a\\\" (DECIMAL(38,0)/HUGEINT) at row 0; cast it in SQL: ::DOUBLE (approximate) or ::VARCHAR (exact digits)"),
+            ] {
+                let r = ask_arrow(e, headers, sql)
+                assert text_of(r) == "{\"error\":\"$why\",\"success\":false}"
+                assert r.status == status && r.content_type == "application/json"
+            }
+            for (headers, sql, shape) in [
+                ("", "SELECT * FROM cpu", "SBE"), ("", "SELECT * FROM absent", "SE"), ("x-arc-arrow-compression:  ZSTD \r\nx-arc-decimals: exact\r\n", "SELECT 170141183460469231731687303715884105727::HUGEINT AS a", "SBE"),
+                ("x-arc-arrow-dictionary: TRUE\r\n", "SELECT 'w' AS a FROM range(300)", "SDBE"), ("x-arc-arrow-dictionary: 1\r\n", "SELECT 'w' AS a FROM range(300)", "SDBE"), ("x-arc-arrow-dictionary: yes\r\n", "SELECT 'w' AS a FROM range(300)", "SBE"),
+            ] {
+                let r = ask_arrow(e, headers, sql)
+                assert r.status == 200 && r.content_type == "application/vnd.apache.arrow.stream"
+                assert shape_of(r.body) == shape
+                assert [t.name.clone() for t in r.trailers] == ["Arc-Execution-Time-Ms"]
+            }
+        }
+    }
+}
+
+test "a reason fits into a trailer" {
+    assert trailer_text("a \"b\"\r\nX: 1\tü€") == "a \"b\"  X: 1 ??"
+}
+
+/// The counts of values and NULLs, and the buffers, of the first column's rows from `from` on.
+fn encoded(conn: duckdb.Conn, sql: str, from: u64) -> str needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error, TooLarge } {
+    let rows = duckdb.query(conn, sql, .None)?
+    defer duckdb.free(move rows)
+    let .Some(chunk) = duckdb.next(rows)? else { return "" }
+    let b = Body.new(.None)
+    put_vector(mut b, rows.columns[0].ty, chunk.columns[0], Picked { from, count: chunk.rows - from, rows: .None }, false, false)?
+    let out = std.text.join(["$n" for n in b.nodes], ",")
+    for i: u64 in 0..b.places.len() / 2 {
+        let at = b.places[2 * i].to_u64()
+        out.push(" ")
+        for x in b.data.view_of()[at..at + b.places[2 * i + 1].to_u64()] { out.push(std.text.fmt_hex_u64(x.to_u64(), 2)) }
+    }
+    out
+}
+
+test "values have Arrow's bytes, also below NULL and from a later row on" {
+    provide { std.sys.Host, duckdb.Native } {
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let conn = duckdb.acquire(db, .None)?
+        defer duckdb.release(move conn)
+        for (values, from, want) in [
+            ("(1::SMALLINT), (NULL), (-2)", 0u64, "3,1 05 01000000feff"), ("(1::SMALLINT), (NULL), (-2)", 1, "2,1 02 0000feff"), ("(1::UTINYINT), (255)", 0, "2,0  01ff"),
+            ("(true), (false), (NULL), (true)", 0, "4,1 0b 09"), ("(1.5::FLOAT)", 0, "1,0  0000c03f"), ("(-2::DOUBLE)", 0, "1,0  00000000000000c0"),
+            ("(NULL)", 0, "1,1 00 00000000"), ("(DATE '1969-12-31')", 0, "1,0  ffffffff"), ("('ab'), (NULL), ('c')", 0, "3,1 05 00000000020000000200000003000000 616263"),
+            ("('ab'), (NULL), ('c')", 2, "1,0  0000000001000000 63"), ("(1.25::DECIMAL(10,2))", 0, "1,0  000000000000f43f"), ("((-3)::HUGEINT)", 0, "1,0  fdffffffffffffff"),
+            ("([(-3)::HUGEINT])", 0, "1,0,1,0  0000000001000000  fdffffffffffffffffffffffffffffff"),
+            // Months, days, nanoseconds.
+            ("(INTERVAL '1 month -2 days 3 microseconds')", 0, "1,0  01000000feffffffb80b000000000000"),
+            ("(TIMETZ '00:00:00.000005+02')", 0, "1,0  0500000000000000"), ("(TIME_NS '00:00:00.000000007')", 0, "1,0  0700000000000000"),
+            ("('b'::ENUM('a', 'b')), (NULL)", 0, "2,1 01 0100"), ("([1::UTINYINT, NULL]), (NULL), ([]), ([4::UTINYINT])", 0, "4,1,3,1 0d 0000000002000000020000000200000003000000 05 010004"),
+            ("([1::UTINYINT, NULL]), (NULL), ([]), ([4::UTINYINT])", 3, "1,0,1,0  0000000001000000  04"),
+            ("({'a': 1::UTINYINT, 'b': [2::UTINYINT]}), (NULL)", 0, "2,1,2,1,2,1,1,0 01 01 0100 01 000000000100000001000000  02"),
+            ("(MAP {1::UTINYINT: 'x'}), (MAP {2::UTINYINT: NULL})", 0, "2,0,2,0,2,0,2,1  000000000100000002000000   0102 01 000000000100000001000000 78"),
+            ("([1, 2]::UTINYINT[2]), (NULL), ([3, NULL]::UTINYINT[2])", 1, "2,1,4,3 02 04 00000300"),
+        ] {
+            let got = encoded(conn, "SELECT * FROM (VALUES $values) t(v)", from)?
+            if got != want { assert "$values: $got" == want }
+        }
+        assert encoded(conn, "SELECT uuid '6ccd780c-baba-1026-9564-5b8c656024db'", 0)?.starts_with("1,0  0000000024000000 36636364")
+    }
+}
+
+/// Number, nullability and dictionary (id/index bits) of each type in a schema, and its children.
+fn schema_form(b: [u8], field: u64) -> str {
+    let out = "${b[field_at(b, field, 2)]}"
+    if field_at(b, field, 1) == 0 || b[field_at(b, field, 1)] == 0 { out.push("!") }
+    let dictionary = field_at(b, field, 4)
+    if dictionary != 0 {
+        let table = dictionary + u32_at(b, dictionary)
+        let index = field_at(b, table, 1)
+        out.push("#${u32_at(b, field_at(b, table, 0))}/${u32_at(b, field_at(b, index + u32_at(b, index), 0))}")
+    }
+    let list = field_at(b, field, 5)
+    let items = list + u32_at(b, list)
+    let parts: Vec<str> = []
+    for i: u64 in 0..u32_at(b, items) {
+        let slot = items + 4 + 4 * i
+        parts.push(schema_form(b, slot + u32_at(b, slot)))
+    }
+    if !parts.is_empty() { out.push("(${std.text.join(parts, " ")})") }
+    out
+}
+
+test "the schema names each type, and dictionaries are numbered in its order" {
+    provide { std.sys.Host, duckdb.Native } {
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let conn = duckdb.acquire(db, .None)?
+        defer duckdb.release(move conn)
+        let labels = std.text.join(["'$i'" for i: u64 in 0..256], ",")
+        for (sql, want) in [
+            ("SELECT 1, 1.5::DOUBLE, true, 'a', 'a'::BLOB, DATE '2020-01-01', TIME '01:00:00', now(), INTERVAL 1 DAY, 1.5, 1::HUGEINT, NULL", "2 3 6 5#0/32 4 8 9 10 11 3 2 2"),
+            ("SELECT [1], {'a': 1}, MAP {1: 2}, [1, 2]::INTEGER[2], [1::HUGEINT]", "12(2) 13(2) 17(13!(2! 2)) 16(2) 12(7)"),
+            ("SELECT {'a': 'x'::ENUM('x'), 'b': ['y'::ENUM('y')]}, 'w', '7'::ENUM($labels), uuid()::VARCHAR::UUID", "13(5#0/8 12(5#1/8)) 5#2/32 5#3/16 5"),
+        ] {
+            let rows = duckdb.query(conn, "$sql FROM range(300)", .None)?
+            defer duckdb.free(move rows)
+            let .Some(chunk) = duckdb.next(rows)? else { return }
+            let out = std.bytes.Bytes.new()
+            let s = ArrowStream.new(rows.columns, ArrowOptions { dictionaries: true })
+            s.push(mut out, chunk, 0, chunk.rows)?
+            let b = out.view_of()[8..]
+            let header = field_at(b, u32_at(b, 0), 2)
+            let list = field_at(b, header + u32_at(b, header), 1)
+            let items = list + u32_at(b, list)
+            let forms: Vec<str> = []
+            for i: u64 in 0..u32_at(b, items) {
+                let slot = items + 4 + 4 * i
+                forms.push(schema_form(b, slot + u32_at(b, slot)))
+            }
+            let got = std.text.join(forms, " ")
+            if got != want { assert "$sql: $got" == want }
+        }
+    }
+}
+
+test "a chunk with large rows is sent in several batches" {
+    provide { std.sys.Host, duckdb.Native } {
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let conn = duckdb.acquire(db, .None)?
+        defer duckdb.release(move conn)
+        for (sql, first, count) in [
+            ("SELECT range FROM range(2048)", 2048u64, 1u64), ("SELECT repeat('x', 100000) FROM range(1000)", 335, 3),
+            // DuckDB has the list once. A row is 800,004 bytes.
+            ("SELECT (SELECT list(j) FROM range(100000) t(j)) FROM range(2048)", 41, 50),
+            ("SELECT {'a': [(SELECT list(j) FROM range(100000) t(j))]} FROM range(2048)", 41, 50),
+        ] {
+            let rows = duckdb.query(conn, sql, .None)?
+            defer duckdb.free(move rows)
+            let .Some(chunk) = duckdb.next(rows)? else { return }
+            let parts = batches_of(chunk)?
+            assert parts[0] == first && parts.len() == count && parts.fold(0u64, { n, x => n + x }) == chunk.rows
+        }
+        let outcome = REFUSED
+        assert arrow_with(conn, "SELECT repeat('x', 100000) AS a FROM range(1000)", ArrowOptions {}, 0, 0, 99, "", mut outcome)?.0 == "SBBBE" && outcome == .Answered { rows: 1000 }
+    }
+}

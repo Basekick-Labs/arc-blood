@@ -1,0 +1,558 @@
+namespace query
+
+// The Arrow form of the answers: an IPC stream of a schema, dictionaries and record batches. The
+// types are those that DuckDB gives Go Arc, and Go Arc's changes to them.
+
+/// The end of a stream.
+const ARROW_END: [u8; 8] = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]
+/// In place of the next message: its length is beyond the end, so no reader takes the stream for whole.
+const ARROW_CUT: [u8; 9] = [0xff, 0xff, 0xff, 0xff, 0x40, 0, 0, 0, 0]
+
+@derive(Copy, Eq, Show)
+enum Codec { None, Lz4, Zstd }
+
+/// What the client asked for.
+@derive(Copy)
+struct ArrowOptions {
+    codec: Codec = .None
+    /// Text that repeats goes into dictionaries.
+    dictionaries: bool = false
+    /// Decimals without fraction digits that can be wider than 64 bits stay decimals.
+    exact: bool = false
+}
+
+/// The words of a text column, in the order in which they came. The client chooses them, and a tree
+/// has no slow keys. A column that is not `on` has none.
+struct Words { on: bool, places: std.BTreeMap<str, u64>, texts: Vec<str>, sent: Option<u64> }
+
+/// An answer while it is sent.
+struct ArrowStream {
+    columns: Vec<duckdb.Column>
+    options: ArrowOptions
+    /// For each column. Decided by the first batch.
+    words: Vec<Words>
+    begun: bool
+}
+
+fn ArrowStream.new(columns: Vec<duckdb.Column>, options: ArrowOptions) -> ArrowStream { ArrowStream { columns: columns.clone(), options, words: [], begun: false } }
+
+/// The numbers of the kinds of message and type in Arrow's schema.
+const SCHEMA: u8 = 1
+const DICTIONARY: u8 = 2
+const BATCH: u8 = 3
+
+/// One message: its metadata and its body.
+fn put_message(mut out: std.bytes.Bytes, kind: u8, move header: Flat, body: [u8]) {
+    // Version 5 has the number 4.
+    let meta = flat_message(.Table([.Short(4), .Byte(kind), move header, .Long(body.len().to_i64())]))
+    out.push_u32_le(0xffff_ffff)
+    out.push_u32_le(meta.len().to_u32())
+    out.push_bytes(meta.view_of())
+    out.push_bytes(body)
+}
+
+/// How many dictionaries a type has, in it and in its parts.
+fn dictionaries_in(ty: duckdb.Type) -> i64 {
+    match ty {
+        .Enum { .. } => 1,
+        .List { item } => dictionaries_in(item),
+        .Array { item, .. } => dictionaries_in(item),
+        .Map { key, value } => dictionaries_in(key) + dictionaries_in(value),
+        .Struct { fields } => fields.fold(0i64, { n, f => n + dictionaries_in(f.ty) }),
+        _ => 0,
+    }
+}
+
+/// Whether a column stays a decimal: in the parts of nested values Go Arc changes none.
+fn stays_decimal(ty: duckdb.Type, nested: bool, exact: bool) -> bool {
+    match ty {
+        .HugeInt | .UHugeInt => nested || exact,
+        .Decimal { width, scale } => nested || (exact && scale == 0 && width > 18),
+        _ => false,
+    }
+}
+
+/// The bits of an ENUM's numbers.
+fn enum_bits(labels: u64) -> i32 { if labels <= 255 { 8 } else if labels <= 65535 { 16 } else { 32 } }
+
+fn int_type(bits: i32, signed: bool) -> Flat { .Table([.Int(bits), .Byte(if signed { 1 } else { 0 })]) }
+
+fn dictionary_of(id: i64, bits: i32, signed: bool) -> Flat { .Table([.Long(id), int_type(bits, signed), .Byte(0)]) }
+
+/// A field of the schema. `id` is the number of the next dictionary. `worded`: a text column whose
+/// values are in one.
+fn arrow_field(name: str, ty: duckdb.Type, nullable: bool, nested: bool, exact: bool, worded: bool, mut id: i64) -> Flat {
+    let dictionary: Flat = .None
+    let children: Vec<Flat> = []
+    let (kind, details): (u8, Flat) = match ty {
+        .Boolean => (6, .Table([])),
+        .TinyInt => (2, int_type(8, true)),
+        .SmallInt => (2, int_type(16, true)),
+        .Integer | .Null => (2, int_type(32, true)),
+        .BigInt => (2, int_type(64, true)),
+        .UTinyInt => (2, int_type(8, false)),
+        .USmallInt => (2, int_type(16, false)),
+        .UInteger => (2, int_type(32, false)),
+        .UBigInt => (2, int_type(64, false)),
+        .Float => (3, .Table([.Short(1)])),
+        .Double => (3, .Table([.Short(2)])),
+        .HugeInt | .UHugeInt | .Decimal { .. } => {
+            let (width, scale): (u32, u32) = if ty is .Decimal { width, scale } { (width, scale) } else { (38, 0) }
+            if stays_decimal(ty, nested, exact) { (7, .Table([.Int(width.to_i32()), .Int(scale.to_i32()), .Int(128)])) } else if scale == 0 { (2, int_type(64, true)) } else { (3, .Table([.Short(2)])) }
+        },
+        .Date => (8, .Table([.Short(0)])),
+        .Time | .TimeTz => (9, .Table([.Short(2), .Int(64)])),
+        .TimeNs => (9, .Table([.Short(3), .Int(64)])),
+        .TimestampS => (10, .Table([.Short(0)])),
+        .TimestampMs => (10, .Table([.Short(1)])),
+        .Timestamp => (10, .Table([.Short(2)])),
+        .TimestampNs => (10, .Table([.Short(3)])),
+        .TimestampTz => (10, .Table([.Short(2), .Text("UTC")])),
+        .Interval => (11, .Table([.Short(2)])),
+        .Varchar | .Uuid => {
+            if worded {
+                dictionary = dictionary_of(id, 32, true)
+                id += 1
+            }
+            (5, .Table([]))
+        },
+        .Enum { values } => {
+            dictionary = dictionary_of(id, enum_bits(values.len()), false)
+            id += 1
+            (5, .Table([]))
+        },
+        .List { item } => {
+            children.push(arrow_field("l", item, true, true, exact, false, mut id))
+            (12, .Table([]))
+        },
+        .Array { item, size } => {
+            children.push(arrow_field("", item, true, true, exact, false, mut id))
+            (16, .Table([.Int(size.to_i32())]))
+        },
+        .Struct { fields } => {
+            for f in fields { children.push(arrow_field(f.name, f.ty, true, true, exact, false, mut id)) }
+            (13, .Table([]))
+        },
+        .Map { key, value } => {
+            let pair: Vec<Flat> = [arrow_field("key", key, false, true, exact, false, mut id), arrow_field("value", value, true, true, exact, false, mut id)]
+            children.push(.Table([.Text("entries"), .Byte(0), .Byte(13), .Table([]), .None, .Tables(move pair)]))
+            (17, .Table([.Byte(0)]))
+        },
+        .Blob | .Bit | .Other { .. } => (4, .Table([])),
+    }
+    .Table([.Text(name.clone()), .Byte(if nullable { 1 } else { 0 }), .Byte(kind), move details, move dictionary, .Tables(move children)])
+}
+
+/// The parts of a batch while they are gathered.
+struct Body { codec: Codec, nodes: Vec<i64>, places: Vec<i64>, data: std.bytes.Bytes }
+
+fn Body.new(codec: Codec) -> Body { Body { codec, nodes: [], places: [], data: std.bytes.Bytes.new() } }
+
+/// Adds one buffer, compressed on its own with its length before it.
+fn Body.add(mut b: Body, bytes: [u8]) {
+    let from = b.data.len()
+    if b.codec != .None && !bytes.is_empty() { b.data.push_u64_le(bytes.len()) }
+    if bytes.is_empty() || b.codec == .None { b.data.push_bytes(bytes) } else if b.codec == .Lz4 { b.data.push_bytes(lz4.compress_frame(bytes)) } else { b.data.push_bytes(std.compress.zstd.compress(bytes)) }
+    b.places.push(from.to_i64())
+    b.places.push((b.data.len() - from).to_i64())
+    pad_to(mut b.data, 8)
+}
+
+fn Body.batch(b: Body, rows: u64) -> Flat {
+    let codec: Flat = match b.codec { .None => .None, .Lz4 => .Table([.Byte(0), .Byte(0)]), .Zstd => .Table([.Byte(1), .Byte(0)]) }
+    .Table([.Long(rows.to_i64()), .Pairs(b.nodes.clone()), .Pairs(b.places.clone()), codec])
+}
+
+/// Which rows of a vector are wanted: `count` of them from `from`, or the listed ones.
+struct Picked { from: u64 = 0, count: u64, rows: Option<Vec<u64>> }
+
+fn Picked.at(p: Picked, i: u64) -> u64 { if p.rows is .Some(rows) { rows[i] } else { p.from + i } }
+
+/// The number of values and of NULLs, and a bit for each value unless none is NULL.
+fn put_validity(mut b: Body, v: duckdb.Vector, p: Picked) {
+    let bits: Vec<u8> = []
+    let nulls: i64 = 0
+    if v.data is .Null || !v.valid.is_empty() {
+        bits = Vec.filled<u8>((p.count + 7) / 8, 0)
+        for i: u64 in 0..p.count { if v.is_null(p.at(i)) { nulls += 1 } else { bits[i / 8] = bits[i / 8] | (1u8 << (i % 8).to_u8()) } }
+    }
+    b.nodes.push(p.count.to_i64())
+    b.nodes.push(nulls)
+    if nulls == 0 { b.add(b"") } else { b.add(bits.view_of()) }
+}
+
+/// The low `bytes` bytes of each number.
+fn put_ints(mut b: Body, p: Picked, bytes: u64, value: u64 -> i64) {
+    let out = std.bytes.Bytes.new()
+    for i: u64 in 0..p.count {
+        let x = value(p.at(i)).cast_unsigned()
+        if bytes == 8 { out.push_u64_le(x) } else if bytes == 4 { out.push_u32_le((x & 0xffff_ffff).to_u32()) } else if bytes == 2 { out.push_u16_le((x & 0xffff).to_u16()) } else { out.push_byte((x & 0xff).to_u8()) }
+    }
+    b.add(out.view_of())
+}
+
+const MOST_BYTES: u64 = 2_147_483_647
+
+/// Offsets and bytes of texts.
+fn put_texts(mut b: Body, p: Picked, push: (u64, mut std.bytes.Bytes) -> ()) fails { TooLarge } {
+    let offsets = std.bytes.Bytes.new()
+    let bytes = std.bytes.Bytes.new()
+    offsets.push_u32_le(0)
+    for i: u64 in 0..p.count {
+        push(p.at(i), mut bytes)
+        if bytes.len() > MOST_BYTES { fail TooLarge {} }
+        offsets.push_u32_le(bytes.len().to_u32())
+    }
+    b.add(offsets.view_of())
+    b.add(bytes.view_of())
+}
+
+/// Something that does not fit into Arrow's 32-bit offsets, or a row that is too large to send.
+struct TooLarge {}
+
+/// The values of one vector, and then those of its parts.
+fn put_vector(mut b: Body, ty: duckdb.Type, v: duckdb.Vector, p: Picked, nested: bool, exact: bool) fails { TooLarge } {
+    put_validity(mut b, v, p)
+    match v.data {
+        .Null | .Unsupported => put_ints(mut b, p, 4, { _ => 0 }),
+        .Floats(x) => if ty is .Float { put_ints(mut b, p, 4, { row => x[row].to_f32().to_bits().to_i64() }) } else { put_ints(mut b, p, 8, { row => x[row].to_bits().cast_signed() }) },
+        .Ints(_) | .Wide(_) if ty is .Uuid => put_texts(mut b, p, { row, out =>
+            if !v.is_null(row) {
+                let (low, high) = wide_at(v.data, row)
+                let text = ""
+                push_uuid(mut text, low, high)
+                out.push_bytes(std.bytes.of_str(text).view_of())
+            }
+        })?,
+        .Ints(_) | .Wide(_) if ty is .Decimal { .. } | .HugeInt | .UHugeInt => {
+            let scale: u32 = if ty is .Decimal { width: _, scale } { scale } else { 0 }
+            if stays_decimal(ty, nested, exact) {
+                let out = std.bytes.Bytes.new()
+                for i: u64 in 0..p.count {
+                    let (low, high) = wide_at(v.data, p.at(i))
+                    out.push_u64_le(low)
+                    out.push_u64_le(high)
+                }
+                b.add(out.view_of())
+            } else {
+                put_ints(mut b, p, 8, { row =>
+                    let (low, high) = wide_at(v.data, row)
+                    if scale == 0 { low.cast_signed() } else { decimal_to_f64(low, high, scale).to_bits().cast_signed() }
+                })
+            }
+        },
+        .Ints(x) => match ty {
+            .Boolean => {
+                let bits = Vec.filled<u8>((p.count + 7) / 8, 0)
+                for i: u64 in 0..p.count { if x[p.at(i)] != 0 { bits[i / 8] = bits[i / 8] | (1u8 << (i % 8).to_u8()) } }
+                b.add(bits.view_of())
+            },
+            .TinyInt | .UTinyInt => put_ints(mut b, p, 1, { row => x[row] }),
+            .SmallInt | .USmallInt => put_ints(mut b, p, 2, { row => x[row] }),
+            .Integer | .UInteger | .Date => put_ints(mut b, p, 4, { row => x[row] }),
+            .Enum { values } => put_ints(mut b, p, enum_bits(values.len()).to_u64() / 8, { row => x[row] }),
+            // The offset is in the low bits. Arrow has no place for it.
+            .TimeTz => put_ints(mut b, p, 8, { row => x[row] >> 24 }),
+            _ => put_ints(mut b, p, 8, { row => x[row] }),
+        },
+        .Wide(_) => {},
+        .Intervals(x) => {
+            let out = std.bytes.Bytes.new()
+            for i: u64 in 0..p.count {
+                let at = p.at(i) * 3
+                out.push_u32_le((x[at].cast_unsigned() & 0xffff_ffff).to_u32())
+                out.push_u32_le((x[at + 1].cast_unsigned() & 0xffff_ffff).to_u32())
+                out.push_u64_le(x[at + 2].wrapping_mul(1000).cast_unsigned())
+            }
+            b.add(out.view_of())
+        },
+        .Text { offsets, bytes } => put_texts(mut b, p, { row, out => out.push_bytes(text_at(offsets, bytes, row)) })?,
+        .List { starts, lengths, items } => {
+            let out = std.bytes.Bytes.new()
+            out.push_u32_le(0)
+            let rows: Vec<u64> = []
+            for i: u64 in 0..p.count {
+                let row = p.at(i)
+                if !v.is_null(row) { for k: u64 in 0..lengths[row] { rows.push(starts[row] + k) } }
+                out.push_u32_le(rows.len().to_u32())
+            }
+            b.add(out.view_of())
+            let inner = Picked { count: rows.len(), rows: .Some(move rows) }
+            match ty {
+                .Map { key, value } => {
+                    // The pairs are a struct that is never NULL.
+                    b.nodes.push(inner.count.to_i64())
+                    b.nodes.push(0)
+                    b.add(b"")
+                    put_vector(mut b, key, items[0], inner, true, exact)?
+                    put_vector(mut b, value, items[1], inner, true, exact)?
+                },
+                .List { item } => put_vector(mut b, item, items[0], inner, true, exact)?,
+                _ => {},
+            }
+        },
+        .Array { size, items } => {
+            let .Array { item, .. } = ty else { return }
+            let rows: Vec<u64> = []
+            for i: u64 in 0..p.count { for k: u64 in 0..size { rows.push(p.at(i) * size + k) } }
+            put_vector(mut b, item, items[0], Picked { count: rows.len(), rows: .Some(move rows) }, true, exact)?
+        },
+        .Struct(parts) => {
+            let .Struct { fields } = ty else { return }
+            for i: u64 in 0..fields.len() { put_vector(mut b, fields[i].ty, parts[i], p, true, exact)? }
+        },
+    }
+}
+
+/// The dictionaries of ENUMs, in the order of `arrow_field`. They never change.
+fn put_labels(mut out: std.bytes.Bytes, ty: duckdb.Type, codec: Codec, mut id: i64) fails { TooLarge } {
+    match ty {
+        .Enum { values } => {
+            put_dictionary(mut out, values, codec, id)?
+            id += 1
+        },
+        .List { item } => put_labels(mut out, item, codec, mut id)?,
+        .Array { item, .. } => put_labels(mut out, item, codec, mut id)?,
+        .Map { key, value } => {
+            put_labels(mut out, key, codec, mut id)?
+            put_labels(mut out, value, codec, mut id)?
+        },
+        .Struct { fields } => { for f in fields { put_labels(mut out, f.ty, codec, mut id)? } },
+        _ => {},
+    }
+}
+
+fn put_dictionary(mut out: std.bytes.Bytes, texts: Vec<str>, codec: Codec, id: i64) fails { TooLarge } {
+    let b = Body.new(codec)
+    b.nodes.push(texts.len().to_i64())
+    b.nodes.push(0)
+    b.add(b"")
+    put_texts(mut b, Picked { count: texts.len(), rows: .None }, { i, bytes => bytes.push_bytes(std.bytes.of_str(texts[i]).view_of()) })?
+    // All words again, not only the new ones: some readers do not know the other form.
+    put_message(mut out, DICTIONARY, .Table([.Long(id), b.batch(texts.len()), .Byte(0)]), b.data.view_of())
+}
+
+/// The fewest rows in the first batch for which dictionaries are looked at, and the most words.
+const WORDS_FROM: u64 = 256
+const MOST_WORDS: u64 = 4096
+
+/// The value of a text or UUID column.
+fn word_at(v: duckdb.Vector, row: u64) -> str {
+    if v.data is .Text { offsets, bytes } { return std.text.from_utf8_lossy(text_at(offsets, bytes, row)) }
+    let (low, high) = wide_at(v.data, row)
+    let text = ""
+    push_uuid(mut text, low, high)
+    text
+}
+
+/// A dictionary for a text column whose values repeat enough in the first batch.
+fn words_for(ty: duckdb.Type, v: duckdb.Vector) -> Words {
+    let none = Words { on: false, places: std.BTreeMap.new(), texts: [], sent: .None }
+    if !(ty is .Varchar | .Uuid) || v.rows < WORDS_FROM { return none }
+    let limit = std.num.min(v.rows / 4, MOST_WORDS)
+    let w = Words { on: true, places: std.BTreeMap.new(), texts: [], sent: .None }
+    for row: u64 in 0..v.rows {
+        if v.is_null(row) { continue }
+        let _ = w.place(word_at(v, row))
+        if w.texts.len() > limit { return none }
+    }
+    w
+}
+
+/// The number of a word, new or not.
+fn Words.place(mut w: Words, text: str) -> u64 {
+    if w.places.get_cloned(text) is .Some(at) { return at }
+    let at = w.texts.len()
+    w.places.insert(text.clone(), at)
+    w.texts.push(text.clone())
+    at
+}
+
+/// The schema. Without rows no text column has a dictionary.
+fn ArrowStream.begin(mut s: ArrowStream, mut out: std.bytes.Bytes) {
+    if s.begun { return }
+    s.begun = true
+    let id: i64 = 0
+    let fields: Vec<Flat> = []
+    for c: u64 in 0..s.columns.len() {
+        let worded = c < s.words.len() && s.words[c].on
+        fields.push(arrow_field(s.columns[c].name, s.columns[c].ty, true, false, s.options.exact, worded, mut id))
+    }
+    put_message(mut out, SCHEMA, .Table([.Short(0), .Tables(move fields)]), b"")
+}
+
+/// Adds to `sizes` what each row of a vector takes in a batch, about. A row of a list counts all its
+/// items: DuckDB can hold a list once for many rows, and Arrow writes it out for each.
+fn add_sizes(v: duckdb.Vector, mut sizes: Vec<u64>) {
+    let own = Vec.filled<u64>(sizes.len(), 0)
+    match v.data {
+        .Text { offsets, .. } => { for i: u64 in 0..own.len() { own[i] = 4 + offsets[i + 1] - offsets[i] } },
+        .List { starts, lengths, items } => {
+            let sums = running_sizes(items)
+            for i: u64 in 0..own.len() { own[i] = if v.is_null(i) { 4 } else { (sums[starts[i] + lengths[i]] - sums[starts[i]]).saturating_add(4) } }
+        },
+        .Array { size, items } => {
+            let sums = running_sizes(items)
+            for i: u64 in 0..own.len() { own[i] = sums[(i + 1) * size] - sums[i * size] }
+        },
+        .Struct(parts) => { for part in parts { add_sizes(part, mut own) } },
+        .Wide(_) | .Intervals(_) => { for i: u64 in 0..own.len() { own[i] = 40 } },
+        _ => { for i: u64 in 0..own.len() { own[i] = 8 } },
+    }
+    for i: u64 in 0..own.len() { sizes[i] = sizes[i].saturating_add(own[i]) }
+}
+
+/// For each row the size of all rows before it, and at the end that of all.
+fn running_sizes(items: Vec<duckdb.Vector>) -> Vec<u64> {
+    let each = Vec.filled<u64>(if items.is_empty() { 0 } else { items[0].rows }, 0)
+    for v in items { add_sizes(v, mut each) }
+    let sums: Vec<u64> = [0]
+    let sum: u64 = 0
+    for n in each {
+        // Whatever is above the limit for a row stays above it, and the sum cannot overflow.
+        sum += std.num.min(n, 2 * ROW_BYTES)
+        sums.push(sum)
+    }
+    sums
+}
+
+/// The most bytes in a batch of more than one row, and in a row.
+const BATCH_BYTES: u64 = 33_554_432
+const ROW_BYTES: u64 = 1_073_741_824
+
+/// The most bytes of names that a schema may have.
+const MOST_NAME_BYTES: u64 = 16_777_216
+
+/// How many rows each batch of a chunk has. That is all of them, unless they are very large.
+fn batches_of(chunk: duckdb.Chunk) -> Vec<u64> fails { TooLarge } {
+    let sizes = Vec.filled<u64>(chunk.rows, 0)
+    for v in chunk.columns { add_sizes(v, mut sizes) }
+    let out: Vec<u64> = []
+    let (rows, bytes): (u64, u64) = (0, 0)
+    for n in sizes {
+        if n > ROW_BYTES { fail TooLarge {} }
+        if rows > 0 && bytes + n > BATCH_BYTES {
+            out.push(rows)
+            rows = 0
+            bytes = 0
+        }
+        rows += 1
+        bytes += n
+    }
+    out.push(rows)
+    out
+}
+
+/// The length of all names in the schema.
+fn name_bytes(name: str, ty: duckdb.Type) -> u64 {
+    name.len + match ty {
+        .List { item } => name_bytes("", item),
+        .Array { item, .. } => name_bytes("", item),
+        .Map { key, value } => name_bytes("", key) + name_bytes("", value),
+        .Struct { fields } => fields.fold(0u64, { n, f => n + name_bytes(f.name, f.ty) }),
+        _ => 0,
+    }
+}
+
+/// The messages for `rows` rows of a chunk. The first call for an answer has a chunk from its start.
+fn ArrowStream.push(mut s: ArrowStream, mut out: std.bytes.Bytes, chunk: duckdb.Chunk, from: u64, rows: u64) fails { TooLarge } {
+    let first = !s.begun
+    if first && s.options.dictionaries { for c: u64 in 0..s.columns.len() { s.words.push(words_for(s.columns[c].ty, chunk.columns[c])) } }
+    s.begin(mut out)
+    let b = Body.new(s.options.codec)
+    let id: i64 = 0
+    let all = Picked { from, count: rows, rows: .None }
+    for c: u64 in 0..s.columns.len() {
+        let v = chunk.columns[c]
+        if c < s.words.len() && s.words[c].on {
+            let places: Vec<i64> = []
+            for row: u64 in from..from + rows { places.push(if v.is_null(row) { 0 } else { s.words[c].place(word_at(v, row)).to_i64() }) }
+            let known = s.words[c].texts.len()
+            if s.words[c].sent != .Some(known) {
+                put_dictionary(mut out, s.words[c].texts, s.options.codec, id)?
+                s.words[c].sent = .Some(known)
+            }
+            id += 1
+            put_validity(mut b, v, all)
+            put_ints(mut b, all, 4, { row => places[row - from] })
+            continue
+        }
+        if first { let labels = id; put_labels(mut out, s.columns[c].ty, s.options.codec, mut labels)? }
+        id += dictionaries_in(s.columns[c].ty)
+        put_vector(mut b, s.columns[c].ty, v, all, false, s.options.exact)?
+    }
+    put_message(mut out, BATCH, b.batch(rows), b.data.view_of())
+}
+
+/// Sends the rows of an answer as Arrow messages. Gives why it broke off, or `.None` when the client
+/// has gone. The reason is for the client. The stream has its mark at the end then, or stops inside a
+/// message.
+fn send_arrow(columns: Vec<duckdb.Column>, options: ArrowOptions, move first: Option<duckdb.Chunk>, mut outcome: Outcome, pull: || -> Result<Option<duckdb.Chunk>, duckdb.Error>, stop: || -> Option<str>, send: [u8] -> bool) -> Option<str> {
+    let stream = ArrowStream.new(columns, options)
+    let count: u64 = 0
+    // Until the end is sent.
+    outcome = .Broken { late: false, gone: false }
+    let cut = ""
+    let next = move first
+    while cut.is_empty() {
+        let .Some(chunk) = move next else { break }
+        next = .None
+        if stop() is .Some(why) {
+            outcome = .Broken { late: why == "context deadline exceeded", gone: why == "context canceled" }
+            cut = "stream cancelled at row $count: $why"
+            break
+        }
+        // The caller has checked the first chunk.
+        if count > 0 && !options.exact && overflow(columns, chunk, chunk.rows, count) is .Some(why) { cut = mask_quoted(why); break }
+        if count > 0 && !all_decoded(chunk.columns) { cut = "a value could not be read after row $count"; break }
+        let parts = match try batches_of(chunk) { .Ok(p) => p, .Err(_) => { cut = "failed to write arrow batch at row $count: a row is larger than 1 GiB"; break } }
+        let from: u64 = 0
+        for rows in parts {
+            let out = std.bytes.Bytes.new()
+            if (try stream.push(mut out, chunk, from, rows)) is .Err(_) {
+                cut = "failed to write arrow batch at row $count: a dictionary is larger than 2 GiB"
+                break
+            }
+            from += rows
+            // Every message has a multiple of 8 bytes. The pieces end one byte before one, so a cut is
+            // always inside a message, and no reader takes what it has for whole.
+            let at: u64 = 0
+            while at < out.len() {
+                if at > 0 && stop() is .Some(why) {
+                    outcome = .Broken { late: why == "context deadline exceeded", gone: why == "context canceled" }
+                    return .Some("stream cancelled at row $count: $why")
+                }
+                let end = std.num.min(at + if at == 0 { SLICE - 1 } else { SLICE }, out.len())
+                if !send(out.view_of()[at..end]) {
+                    outcome = .Broken { late: false, gone: true }
+                    return .None
+                }
+                at = end
+            }
+            count += rows
+        }
+        if !cut.is_empty() { break }
+        match pull() {
+            .Ok(more) => { next = move more },
+            .Err(e) => { cut = mask_quoted("arrow reader error after $count rows: ${arc_sql.client_error(e.message)}") },
+        }
+    }
+    let end = std.bytes.Bytes.new()
+    if cut.is_empty() {
+        stream.begin(mut end)
+        end.push_bytes(ARROW_END)
+    } else { end.push_bytes(ARROW_CUT) }
+    if !send(end.view_of()) {
+        outcome = .Broken { late: false, gone: true }
+        return .None
+    }
+    if cut.is_empty() { outcome = .Answered { rows: count } }
+    .Some(cut)
+}
+
+/// A reason as the value of a trailer: one line of ASCII.
+fn trailer_text(text: str) -> str {
+    let out = ""
+    for i: u64 in 0..text.len { if text.byte(i) >= 0x20 && text.byte(i) < 0x7f { out.push(text[i..i + 1]) } else if text.byte(i) < 0x80 { out.push(" ") } else if text.byte(i) >= 0xc0 { out.push("?") } }
+    out
+}
