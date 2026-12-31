@@ -18,7 +18,7 @@ A feature counts as working only when the conformance tests get the same answers
 | Authentication and tokens | In progress: tokens are checked and managed; no RBAC |
 | Enterprise license | In progress: a license file is loaded; no activation with `license.key`, and `max_cores` limits only the threads for queries |
 | Line protocol and MessagePack ingestion | In progress: line protocol and MessagePack writes; no reading of the memory limit of the process |
-| Queries: JSON, MessagePack, Arrow | In progress: `POST /api/v1/query` and `/api/v1/query/msgpack`; no SHOW, pruning, response compression or Arrow |
+| Queries: JSON, MessagePack, Arrow | In progress: `POST /api/v1/query`, `/api/v1/query/msgpack` and `/api/v1/query/arrow`; no pruning or response compression |
 | Local storage, then S3, Azure and GCS | Started: local storage |
 | Write-ahead log | In progress: writes, recovery and maintenance; free disk space is not watched yet, and there are no metrics |
 | Compaction | Started |
