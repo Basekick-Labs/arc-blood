@@ -67,6 +67,10 @@ layer query.Anchors.Known: query.Anchors needs { ingest.Schemas, storage.Storage
     fn is_complete(database: str, measurement: str) -> bool { if ingest.Schemas.anchor(database, measurement) is .Some(a) { a.complete } else { false } }
 }
 
+/// What a caller without a token may send to a public route. Go Arc suggests this value for
+/// `server.max_unauthenticated_payload_size`, which is off by default and wins when it is on.
+const MAX_PUBLIC_BODY: u64 = 65_536
+
 /// Puts the write-ahead log below the units, or its stand-in when it is off.
 fn with_log(start: Start, own: Option<OwnLog>, db: duckdb.Db, signals: std.sys.SignalWatcher, started_ns: u64, on: Enabled)
     needs {
@@ -95,6 +99,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
     let core = loaded.core
     provide {
         // 100: monitor
+        arc_metrics.Series.Live(on.monitor.points()),
         monitor.Views.Live(on.monitor.clone()),
         // 300: ingest
         storage.NameTime.Live,
@@ -136,7 +141,9 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         // Two routes that conflict are found before the port opens.
         let _ = server.collect_routes()?
         let listener = server.listen(core.host, core.port)?
-        serve_units(move listener, signals, server_options(core), on, own)?
+        // Without authentication every caller may send what a caller with a token may.
+        let public: u64 = if on.auth { MAX_PUBLIC_BODY } else { 0 }
+        serve_units(move listener, signals, server.Options { max_public_body: public, ..server_options(core) }, on, own)?
     }
 }
 
@@ -219,13 +226,23 @@ fn finish_units(budget_ms: u64, logged: bool) needs { ingest.Buffer, std.Log } {
     std.Log.error("Rows were lost since the start; each failed flush has its own line")
 }
 
-/// Keeps the memory of the process, the state of the write buffer and that of the DuckDB pool in their metrics, for the routes of
-/// `monitor`: a layer cannot ask the system. The memory stays 0 when the system does not tell.
-fn watch_metrics(stop: std.tasks.CancelToken) needs { ingest.Buffer, query.Queries, arc_metrics.Metrics, std.sys.Clock, std.tasks.Tasks } {
+/// Keeps the memory of the process in its metric, because a layer cannot ask the system for it (0 when the
+/// system does not tell), and the state of the write buffer and of the DuckDB pool in theirs. Adds a point to the time series every `interval_s` seconds.
+fn watch_metrics(stop: std.tasks.CancelToken, interval_s: u64) needs { ingest.Buffer, query.Queries, arc_metrics.Metrics, arc_metrics.Series, std.sys.Clock, std.tasks.Tasks } {
+    let interval = std.u64.saturating_mul(interval_s, 1_000_000_000)
+    let next = std.u64.saturating_add(std.sys.Clock.now(), interval)
     while !stop.is_cancelled() {
-        arc_metrics.Metrics.set(arc_metrics.PROCESS_RESIDENT_BYTES, (std.perf.rss_bytes() ?? 0).to_i64())
+        let resident = (std.perf.rss_bytes() ?? 0).to_i64()
+        arc_metrics.Metrics.set(arc_metrics.PROCESS_RESIDENT_BYTES, resident)
         ingest.publish_metrics()
         query.Queries.publish_metrics()
+        let now = std.sys.Clock.now()
+        if now >= next {
+            arc_metrics.Series.add(arc_metrics.sample(arc_metrics.Metrics.values(), std.sys.Clock.wall().ns, now, resident))
+            // After a pause, such as a computer that slept, it goes on from now.
+            next = std.u64.saturating_add(next, interval)
+            if next <= now { next = std.u64.saturating_add(now, interval) }
+        }
         std.sys.Clock.sleep(std.time.millis(250))
     }
 }
@@ -284,7 +301,7 @@ fn has_looked(looked: std.sync.Channel<()>, signals: std.sys.SignalWatcher, limi
 /// holds, the other tasks, and then the tasks of the log, because every flush reports to them.
 fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>)
     needs {
-        license.Time, server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, query.Queries, wal.Replay, wal.Flusher, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        arc_metrics.Series, license.Time, server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, query.Queries, wal.Replay, wal.Flusher, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
@@ -311,7 +328,7 @@ fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, o
 fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>,
     begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>)
     needs {
-        license.Time, server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, query.Queries, wal.Replay, wal.Flusher, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        arc_metrics.Series, license.Time, server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, query.Queries, wal.Replay, wal.Flusher, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
@@ -338,15 +355,15 @@ fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatch
             std.Log.info("Requests have ended, stopping background tasks")
             finish_units(if options.shutdown_ms == 0 { 30_000 } else { options.shutdown_ms }, own.is_some())
         }
-        serve_and_maintain(move listener, signals, options, own, begin, refused, looked)?
+        serve_and_maintain(move listener, signals, options, own, on.monitor.interval_s, begin, refused, looked)?
     }
 }
 
 /// The innermost part. A scope of its own: the maintenance ends before the buffer is closed.
-fn serve_and_maintain(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, own: Option<OwnLog>,
+fn serve_and_maintain(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, own: Option<OwnLog>, interval_s: u64,
     begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>, looked: std.sync.Channel<()>)
     needs {
-        server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics, ingest.Buffer, query.Queries, wal.Replay, wal.Flusher, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        arc_metrics.Series, server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics, ingest.Buffer, query.Queries, wal.Replay, wal.Flusher, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
@@ -357,7 +374,7 @@ fn serve_and_maintain(move listener: server.Listener, signals: std.sys.SignalWat
         let upkeep = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         // Here and not with the task of the buffer: the compiler (0.0.28) refuses two forks that use
         // `ingest.Buffer` in `serve_with_tasks`.
-        upkeep.push_linear(fork { if may_begin(begin, refused) { scope { watch_metrics(std.tasks.scope_token()) } } })
+        upkeep.push_linear(fork { if may_begin(begin, refused) { scope { watch_metrics(std.tasks.scope_token(), interval_s) } } })
         if own is .Some(_) { upkeep.push_linear(fork { if may_begin(begin, refused) { keep_log(own, recovered) } }) } else { recovered.close() }
         defer {
             std.tasks.scope_token().cancel()
