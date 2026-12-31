@@ -1,0 +1,85 @@
+namespace store_http
+
+priv const SECRET: str = "SECRETCANARY"
+
+priv fn way() -> Way {
+    Way { secrets: [SECRET.clone(), "a+b/c="], refusal: { status, _headers, body, secrets, changes =>
+        let code = std.text.from_utf8_lossy(body)
+        Failure { what: .Refused, status, code: hide(if code.is_empty() { status_name(status) } else { code }, secrets), transient: status >= 500, unsure: changes && status == 504 }
+    } }
+}
+
+priv fn says(status: u16, code: str) -> Does { Does.Says { status, headers: [], body: code.clone() } }
+
+priv fn later(s: str) -> Does { Does.Says { status: 503, headers: [("retry-after", s.clone())], body: "" } }
+
+priv fn name(w: What) -> str { "$w".replace("What.", "") }
+
+/// `outcome after N requests, S s`, for an upload.
+priv fn putting(next: Vec<Does>, method: http.Method = .Put) -> str {
+    let s = script(next)
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Scripted(s) } {
+        let from = std.sys.Clock.now()
+        let r = try send(way(), { at => Result<http.ClientRequest, Failure>.Ok(http.ClientRequest.new(method, "http://h/${at.ns}")) })
+        let (n, open) = s.with_mutex { x => (x.seen.len(), x.open) }
+        let ms = (std.sys.Clock.now() - from) / 1_000_000
+        let text = match r { .Ok(_) => "ok", .Err(f) => "${name(f.what)} ${f.status} ${f.code}${if f.transient { " transient" } else { "" }}${if f.unsure { " unsure" } else { "" }}" }
+        // Each try is made for its own moment.
+        let urls = s.with_mutex { x => x.seen.map({ r => r.url.clone() }) }
+        assert urls.len() < 2 || urls[0] != urls[1]
+        "$text after $n, $ms ms, $open open"
+    }
+}
+
+test "which failures are tried again, and which leave it open what happened" {
+    assert putting([says(200, "")]) == "ok after 1, 0 ms, 0 open"
+    assert putting([says(503, ""), says(500, ""), says(200, "")]) == "ok after 3, 1200 ms, 0 open"
+    assert putting([says(403, "No")]) == "Refused 403 No after 1, 0 ms, 0 open"
+    assert putting([says(504, ""), says(503, "x"), says(503, "x")]) == "Refused 503 x transient unsure after 3, 1200 ms, 0 open"
+    // A refusal at last says nothing about the first try.
+    assert putting([Does.Breaks { kind: .Transport { detail: "reset" } }, says(403, "No")]) == "Refused 403 No unsure after 2, 200 ms, 0 open"
+    assert putting([Does.Breaks { kind: .Transport { detail: "reset" } }, says(403, "No")], .Get) == "Refused 403 No after 2, 200 ms, 0 open"
+    let refused = Does.Breaks { kind: .Connect { detail: "refused" } }
+    assert putting([refused.clone(), refused.clone(), refused.clone(), says(200, "")]) == "NoAnswer 0  transient after 3, 1200 ms, 0 open"
+    assert putting([Does.Breaks { kind: .Timeout { phase: .Connect } }, says(403, "No")]) == "Refused 403 No after 2, 200 ms, 0 open"
+    assert putting([Does.Breaks { kind: .Timeout { phase: .Header } }, says(403, "No")]) == "Refused 403 No unsure after 2, 200 ms, 0 open"
+    // Another certificate will not come.
+    assert putting([Does.Breaks { kind: .Tls { kind: .UnknownCa, detail: "x" } }]) == "NoAnswer 0  unsure after 1, 0 ms, 0 open"
+    assert putting([Does.Breaks { kind: .Cancelled }]) == "Cancelled 0  unsure after 1, 0 ms, 0 open"
+    // The store may ask for a pause, but not for an hour.
+    assert putting([later("2"), later("3600"), says(200, "")]) == "ok after 3, 7000 ms, 0 open"
+    assert putting([later("99999999999999999999"), says(200, "")]) == "ok after 2, 200 ms, 0 open"
+    // The answer came to an end inside, after the change was made perhaps.
+    assert putting([Does.Stops { body: "x" }, says(403, "No")]) == "Refused 403 No unsure after 2, 200 ms, 0 open"
+    for k in [http.TlsErrorKind.Handshake, .BadCert, .Expired, .Closed] { assert putting([Does.Breaks { kind: .Tls { kind: k, detail: "" } }, says(403, "No")]).contains(" unsure after") }
+}
+
+test "no text holds a secret" {
+    let all = "x $SECRET y"
+    let kinds: Vec<http.RequestError> = [
+        .Connect { detail: all.clone() }, .Dns { host: "h", detail: all.clone() }, .Tls { kind: .Handshake, detail: all.clone() }, .Transport { detail: all.clone() },
+        .BodyRead { detail: all.clone() }, .InvalidUrl { detail: all.clone() }, .BadRedirect { detail: all.clone() },
+    ]
+    for k in kinds { assert !"${no_answer(http.ClientError.Request { method: .Put, url: "http://h/?sig=$SECRET", kind: k.clone() }, way().secrets, true)}".contains("CANARY") }
+    assert hide("1 a%2Bb%2Fc%3D 2 a+b/c= 3", way().secrets) == "1 [hidden] 2 [hidden] 3"
+    // A long page of a proxy, cut between characters.
+    assert hide("é".repeat(2000), []).len() == 1003
+    assert hide("abc", [""]) == "abc"
+}
+
+priv fn show(text: str) -> str {
+    let all = leaves(std.bytes.of_str(text)) catch { e => return e.why.clone() }
+    let out = ""
+    for x in all { out.push("${x.around}/${x.name}=${x.text}${if x.encoded { "!" } else { "" }};") }
+    out
+}
+
+test "elements" {
+    assert show("<?xml version=\"1.0\"?><a><b>1 &amp; 2</b><c/><d x=\"1\">3<e/></d></a>") == "a/b=1 & 2;a/c=;d/e=;a/d=3;/a=;"
+    assert show("<a><Name Encoded=\"true\">%2F</Name><Name Encoded=\"false\">%2F</Name></a>") == "a/Name=%2F!;a/Name=%2F;/a=;"
+    assert show("<a><b></a>") == "the answer has an end tag without a start"
+    assert show("<a>") == "the answer ends too early"
+    assert show("<a>".repeat(40)) == "the answer is nested too deeply"
+    assert show("<a><").starts_with("the answer is not valid XML")
+}

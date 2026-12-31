@@ -1,0 +1,169 @@
+/// Sends requests, each up to three times.
+namespace store_http
+
+/// As the libraries of AWS and Azure.
+pub const TRIES: u64 = 3
+priv const FIRST_PAUSE_NS: u64 = 200_000_000
+/// A store may ask for a longer pause, but not for more than this.
+priv const MAX_PAUSE_NS: u64 = 5_000_000_000
+/// The most that a listing or an error can take.
+pub const MAX_ANSWER: u64 = 8_388_608
+/// More than the largest object of any store. An object is read piece by piece.
+priv const MAX_OBJECT: u64 = 6_000_000_000_000
+
+pub struct Answer { pub status: u16, pub headers: http.ClientHeaders, pub body: Vec<u8> }
+
+/// An object that is being read.
+pub linear struct Body {
+    handle: http.BodyHandle
+    /// What must still come.
+    left: u64
+    etag: str
+}
+
+/// How requests for one store are made. None of the functions may log or repeat the secrets.
+pub struct Way {
+    /// They are taken out of every message.
+    pub secrets: Vec<str>
+    /// What an answer says that is not a success. `changes`: the request was for a change.
+    pub refusal: fn(u16, http.ClientHeaders, [u8], [str], bool) -> Failure
+}
+
+/// Decides after each failure whether to try again.
+struct Tries { made: u64 = 0, unsure: bool = false, most: u64 = TRIES }
+
+/// Waits before the next try, or fails for good.
+priv fn Tries.after(mut t: Tries, move f: Failure, wait_ns: u64) needs { std.tasks.Tasks } fails { Failure } {
+    t.made += 1
+    // A later refusal does not undo an earlier try that got no answer.
+    t.unsure = t.unsure || f.unsure
+    f.unsure = t.unsure
+    if !f.transient || t.made >= t.most { fail f }
+    let pause = std.num.min(std.num.max(wait_ns, FIRST_PAUSE_NS * (if t.made == 1 { 1 } else { 5 })), MAX_PAUSE_NS)
+    if (try std.tasks.sleep(std.time.Duration { ns: pause.to_i64() })) is .Err { fail Failure { what: .Cancelled, unsure: t.unsure } }
+}
+
+/// `headers_ms` also covers sending the body: a part of 16 MiB has ten minutes. A caller with less time
+/// cancels its scope.
+pub const TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 600_000, total_ms: 600_000, idle_ms: 60_000 }
+
+/// For a request and an answer that are both small. With three tries a store that is silent holds a caller for less than a minute.
+pub const SMALL: http.ClientTimeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, total_ms: 60_000, idle_ms: 15_000 }
+
+/// For cleaning up after a task that was cancelled: such a request cannot be cancelled, and somebody waits
+/// for the task.
+pub const SHORT: http.ClientTimeout = http.ClientTimeout { connect_ms: 2_000, headers_ms: 5_000, total_ms: 5_000, idle_ms: 5_000 }
+
+/// For an object. The whole has no limit, because the caller decides how fast it reads.
+priv const READING: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 120_000, total_ms: http.CLIENT_FETCH_NO_TIMEOUT_MS, idle_ms: 60_000 }
+
+/// A request with a small answer. Fails for every status but 2xx. `make` makes the request, signed for the
+/// moment it is given; it is asked before each try.
+pub fn send(way: Way, make: std.time.Timestamp -> Result<http.ClientRequest, Failure>, max: u64 = MAX_ANSWER, limits: http.ClientTimeout = TIMEOUT, tries: u64 = TRIES) -> Answer
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let t = Tries { most: tries }
+    loop {
+        let r = made(make(std.sys.Clock.wall()))?
+        let changes = r.method != .Get && r.method != .Head
+        match move (try http.Client.execute(r.with_timeout(limits).with_max_response_bytes(max))) {
+            .Ok(r) => {
+                if r.status >= 200 && r.status < 300 {
+                    let http.ClientResponse { status, headers, body, .. } = move r
+                    return Answer { status, headers, body }
+                }
+                let judge = way.refusal
+                t.after(judge(r.status, r.headers, r.body, way.secrets, changes).clone(), pause_of(r.headers))?
+            }
+            .Err(e) => t.after(no_answer(e, way.secrets, changes), 0)?
+        }
+    }
+}
+
+priv fn made(move r: Result<http.ClientRequest, Failure>) -> http.ClientRequest fails { Failure } { match move r { .Ok(x) => x, .Err(f) => fail f } }
+
+priv fn pause_of(headers: http.ClientHeaders) -> u64 {
+    if number(headers, "retry-after") is .Some(s) { std.num.min(s, 60) * 1_000_000_000 } else { 0 }
+}
+
+/// A header that is a number, or `None`.
+pub fn number(headers: http.ClientHeaders, name: str) -> Option<u64> {
+    let .Some(v) = headers.get(name) else { return .None }
+    let n: Option<u64> = try std.num.parse_u64(v)
+    n
+}
+
+/// The size in `bytes 0-4/11`, when the range begins at `offset`.
+pub fn whole_of(range: str, offset: u64) -> Option<u64> {
+    if !range.starts_with("bytes $offset-") { return .None }
+    let .Ok(at) = (try range.find("/")) else { return .None }
+    let n: Option<u64> = try std.num.parse_u64(range[at + 1..])
+    n
+}
+
+/// An object from byte `offset` on, read piece by piece with [[Body.next]]. Only the beginning is tried
+/// again. The headers come with it.
+pub fn open(way: Way, make: std.time.Timestamp -> Result<http.ClientRequest, Failure>, offset: u64) -> (Body, http.ClientHeaders)
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let t = Tries {}
+    loop {
+        let r = match move (try http.Client.open(made(make(std.sys.Clock.wall()))?.with_timeout(READING).with_max_response_bytes(MAX_OBJECT))) {
+            .Ok(r) => r
+            .Err(e) => {
+                t.after(no_answer(e, way.secrets, false), 0)?
+                continue
+            }
+        }
+        let (status, headers, handle) = r.into_parts()
+        if status >= 200 && status < 300 {
+            // Without a size, an object that was cut off would look whole. And a store that ignores the
+            // range sends the object from its beginning.
+            if number(headers, "content-length") is .Some(left) && begins_at(status, headers, offset) {
+                return (Body { handle, left, etag: headers.get("etag") ?? "" }, headers)
+            }
+            handle.close_quiet()
+            fail Failure { what: .BadAnswer, status, message: "the store did not send the part of the object that was asked for, or not its size" }
+        }
+        let text: Vec<u8> = []
+        while text.len() < 65_536 {
+            match move (try http.Client.read_body(mut handle, 16_384)) {
+                .Ok(chunk) => {
+                    text.push_bytes(chunk.data)
+                    if chunk.done { break }
+                }
+                .Err(_) => break
+            }
+        }
+        handle.close_quiet()
+        let judge = way.refusal
+        t.after(judge(status, headers, text, way.secrets, false).clone(), pause_of(headers))?
+    }
+}
+
+/// Whether an answer starts with the byte `offset` of the object.
+priv fn begins_at(status: u16, headers: http.ClientHeaders, offset: u64) -> bool {
+    if offset == 0 { return status == 200 }
+    status == 206 && (headers.get("content-range") ?? "").starts_with("bytes $offset-")
+}
+
+/// The version of the object.
+pub fn Body.etag(b: Body) -> str { b.etag.clone() }
+
+/// The next bytes, at most `max` and never more than a piece of the network. Empty at the end. An object
+/// that ends too early is an error.
+pub fn Body.next(mut b: Body, way: Way, max: u64) -> Vec<u8> needs { http.Client } fails { Failure } {
+    loop {
+        if b.left == 0 { return [] }
+        let chunk = http.Client.read_body(mut b.handle, std.num.max(max, 1)) catch { e => fail no_answer(e, way.secrets, false) }
+        let n = chunk.data.len()
+        if n > b.left || chunk.done && n < b.left {
+            fail Failure { what: .NoAnswer, message: "the object ended after another number of bytes than the store had said", transient: true }
+        }
+        b.left -= n
+        if !chunk.data.is_empty() { return chunk.data.clone() }
+    }
+}
+
+pub fn Body.close(move b: Body) needs { http.Client } {
+    let Body { handle, .. } = move b
+    handle.close_quiet()
+}
