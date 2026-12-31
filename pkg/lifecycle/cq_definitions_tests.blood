@@ -1,0 +1,181 @@
+namespace lifecycle
+
+layer QueryApp: server.Handler needs { sql.Db, std.Log } {
+    fn routes(mut b: server.Routes) fails { server.RouteError } { continuous_query_routes(mut b)? }
+    fn handle(mut req: server.Request) -> server.Response { handle_continuous_queries(mut req, 2000) }
+    fn handle_inline(mut _req: server.Request) -> server.Response { server.Response.empty(597) }
+}
+
+/// One request below `/api/v1/continuous_queries`: status and body.
+fn cq_call(method: str, path: str, body: str = "", kind: str = "application/json") -> (i64, str) needs { server.Handler, server.Gate } {
+    let headers = if kind.is_empty() { "" } else { "Content-Type: $kind\r\n" }
+    let r = send(method, "/api/v1/continuous_queries$path", headers, body)
+    (r.status.to_i64(), std.text.from_utf8_lossy(r.body.view_of()))
+}
+
+test "continuous query definitions answer as Go Arc does" {
+    provide { std.sys.Host, std.Log.Null, sql.sqlite.Memory, server.Gate.Open, QueryApp } {
+        migrate_continuous_queries()?
+        for (method, path, body, kind, status, want) in cq_golden() {
+            if method == "SEED" {
+                sql.exec_script("INSERT INTO continuous_query_executions(query_id,execution_id,execution_time,status,start_time,end_time,records_read,records_written,execution_duration_seconds,error_message) VALUES
+(1,'e1','2026-12-01 03:00:00','completed','2026-12-01T02:00:00Z','2026-12-01T03:00:00Z',NULL,10,0.5,''),
+(1,'e2','2026-12-02 03:00:00','failed','2026-12-01T02:00:00Z','2026-12-01T03:00:00+02:00',5,0,2,'boom <x>'),
+(1,'e3','2026-12-02 03:00:00','completed','2026-12-01T02:00:00.5Z','2026-12-01T03:00:00Z',5,3,1e21,NULL),
+(1,'e4','2026-12-03 03:00:00','completed','2026-12-01T02:00:00Z','2026-12-01T03:00:00Z',5,NULL,1,NULL),
+(1,'e5','2026-12-04 03:00:00','completed','2026-12-01T02:00:00Z','2026-12-01T03:00:00Z',5,3,NULL,NULL),
+(1,'e6','2026-11-04 03:00:00','completed','2026-12-01T02:00:00Z','2026-12-01T03:00:00Z',5,8,0.000001,NULL);
+UPDATE continuous_queries SET last_processed_time='2026-12-01T03:00:00Z' WHERE id=1;
+UPDATE continuous_queries SET tag_columns='[bad' WHERE id=2;
+UPDATE continuous_queries SET tag_columns='' WHERE id=3;
+UPDATE continuous_queries SET tag_columns='null' WHERE id=4;
+UPDATE continuous_queries SET created_at='2026-12-0'||id||' 01:02:03', updated_at='2026-12-0'||id||' 01:02:03';")?
+                continue
+            }
+            if method == "SEED2" {
+                sql.exec_script("UPDATE continuous_queries SET is_active=NULL WHERE id=3; UPDATE continuous_queries SET tag_columns='[]' WHERE id=2; UPDATE continuous_queries SET tag_columns='[1]' WHERE id=4;")?
+                continue
+            }
+            let (got_status, got) = cq_call(method, path, body, kind)
+            if got_status != status || masked(got) != want { let _ = dbg("$method $path $body: $got_status $got") }
+            assert got_status == status && masked(got) == want
+        }
+        assert sql.scalar<i64>("SELECT count(*) FROM continuous_query_executions WHERE query_id = 1", [])? == 0
+        assert [q.name.clone() for q in active_continuous_queries()?].contains("q4")
+    }
+}
+
+const GOOD: str = r#"{"name":"a","database":"d","source_measurement":"s","destination_measurement":"t","query":"SELECT {start_time}, {end_time}","interval":"1m"}"#
+
+const WHERE_TIMES: str = " WHERE time >= {start_time} AND time < {end_time}"
+
+fn with_sql(sql: str) -> str { GOOD.replace("SELECT {start_time}, {end_time}", sql) }
+
+// The answers are recorded from Go Arc 047188b2.
+test "the SQL check runs on create and on update" {
+    provide { std.sys.Host, std.Log.Null, sql.sqlite.Memory, server.Gate.Open, QueryApp } {
+        migrate_continuous_queries()?
+        for (sql, why) in [
+            ("DROP TABLE x$WHERE_TIMES", "Dangerous SQL operation not allowed"),
+            ("INSTALL httpfs$WHERE_TIMES", "Dangerous SQL operation not allowed"),
+            ("SELECT 1$WHERE_TIMES; SELECT 2", "Multiple SQL statements are not allowed"),
+            ("SELECT * FROM read_parquet('/etc/x')$WHERE_TIMES", "File I/O function not allowed in user SQL: read_parquet()"),
+            ("SELECT * FROM 'x.parquet'$WHERE_TIMES", "String literal not allowed in table position (replacement scans are disabled); reference a table by name"),
+        ] {
+            assert cq_call("POST", "", with_sql(sql)) == (400, "{\"error\":\"invalid query: $why\"}")
+        }
+        assert cq_call("POST", "", with_sql("SELECT '{start_time}' AS a$WHERE_TIMES")).0 == 201
+        let refused = r#"{"error":"invalid query: Dangerous SQL operation not allowed"}"#
+        let bad = "DROP TABLE x$WHERE_TIMES"
+        assert cq_call("PUT", "/1", "{\"query\":\"$bad\"}") == (400, refused.clone())
+        // With two problems, a create names the SQL and an update the tag.
+        assert cq_call("PUT", "/1", "{\"tag_columns\":[\"time\"],\"query\":\"$bad\"}").1.contains("is reserved")
+        assert cq_call("POST", "", with_sql(bad).replace("\"interval\"", "\"tag_columns\":[\"time\"],\"interval\"")).1 == refused
+        // Nothing was written, and the text is stored as sent.
+        assert continuous_query(1)? is .Some(q) && q.query == "SELECT '{start_time}' AS a$WHERE_TIMES"
+    }
+}
+
+test "the length limit counts the query with its times" {
+    // Two times of 22 bytes stand in for the placeholders of 12 and 10 bytes.
+    let shortest = "SELECT 1$WHERE_TIMES/**/"
+    let fill = ""
+    while shortest.len() + 22 + fill.len() < 2000 { fill.push("x") }
+    let fits: Field<str> = .Set("SELECT 1$WHERE_TIMES/*$fill*/")
+    let long: Field<str> = .Set("SELECT 1$WHERE_TIMES/*${fill}x*/")
+    assert sql_problem(fits, 2000) is .None
+    provide { std.sys.Host, std.Log.Null, sql.sqlite.Memory, server.Gate.Open, QueryApp } {
+        migrate_continuous_queries()?
+        assert cq_call("POST", "", with_sql("SELECT 1$WHERE_TIMES/*$fill*/")).0 == 201
+        assert cq_call("POST", "", with_sql("SELECT 1$WHERE_TIMES/*${fill}x*/")).1.contains("exceeds maximum length (2000 characters")
+        assert cq_call("PUT", "/1", "{\"query\":\"SELECT 1$WHERE_TIMES/*${fill}x*/\"}").1.contains("exceeds maximum length (2000 characters")
+    }
+    assert sql_problem(long, 2000) == .Some("invalid query: SQL query exceeds maximum length (2000 characters; query.max_sql_length)")
+}
+
+test "an old file gets the tag column" {
+    provide { std.sys.Host, std.Log.Null, sql.sqlite.Memory, server.Gate.Open, QueryApp } {
+        sql.exec("CREATE TABLE continuous_queries (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, description TEXT, database TEXT NOT NULL, source_measurement TEXT NOT NULL, destination_measurement TEXT NOT NULL, query TEXT NOT NULL, interval TEXT NOT NULL, retention_days INTEGER, delete_source_after_days INTEGER, is_active BOOLEAN DEFAULT TRUE, last_processed_time TIMESTAMP, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)", [])?
+        migrate_continuous_queries()?
+        migrate_continuous_queries()?
+        assert cq_call("POST", "", GOOD).0 == 201
+    }
+}
+
+test "a query row that cannot be read is left out" {
+    provide { std.sys.Host, std.Log.Null, sql.sqlite.Memory, server.Gate.Open, QueryApp } {
+        migrate_continuous_queries()?
+        for n in 1..6 { assert cq_call("POST", "", GOOD.replace("\"a\"", "\"q$n\"")).0 == 201 }
+        sql.exec_script("UPDATE continuous_queries SET retention_days = 1.5 WHERE id = 1;
+            UPDATE continuous_queries SET created_at = NULL WHERE id = 2;
+            UPDATE continuous_queries SET query = CAST(X'61FF' AS TEXT), created_at = 1764558000 WHERE id = 3;
+            UPDATE continuous_queries SET is_active = 0 WHERE id = 4;
+            UPDATE continuous_queries SET last_processed_time = 'never', created_at = '2030-01-01' WHERE id = 5;")?
+        assert [q.id for q in active_continuous_queries()?] == [5, 3]
+        assert continuous_query(3)? is .Some(q) && q.query == "a\u{fffd}" && q.created_at == "2025-12-01T03:00:00Z"
+        assert continuous_query(5)? is .Some(q) && q.last_processed_time == .Some(ZERO_TIME)
+        assert cq_call("GET", "/1") == (404, r#"{"error":"Continuous query not found"}"#)
+        sql.exec("UPDATE continuous_queries SET updated_at = '2020-01-01'", [])?
+        assert cq_call("PUT", "/4", r#"{"interval":"2m"}"#).0 == 200
+        assert continuous_query(4)? is .Some(q) && !q.updated_at.starts_with("2020") && q.interval == "2m" && !q.is_active
+    }
+}
+
+test "without tables a list is a 500 and one query a 404" {
+    provide { std.sys.Host, std.Log.Null, sql.sqlite.Memory, server.Gate.Open, QueryApp } {
+        assert cq_call("GET", "") == (500, r#"{"error":"Failed to list continuous queries"}"#)
+        assert cq_call("GET", "/1") == (404, r#"{"error":"Continuous query not found"}"#)
+        assert cq_call("POST", "", GOOD) == (500, r#"{"error":"Failed to create continuous query"}"#)
+        assert cq_call("PUT", "/1", GOOD) == (500, r#"{"error":"Failed to update continuous query"}"#)
+        assert cq_call("DELETE", "/1") == (500, r#"{"error":"Failed to delete continuous query"}"#)
+        migrate_continuous_queries()?
+        assert cq_call("POST", "", GOOD).0 == 201
+        sql.exec("ALTER TABLE continuous_query_executions DROP COLUMN error_message", [])?
+        assert cq_call("GET", "/1/executions") == (500, r#"{"error":"Failed to get executions"}"#)
+        sql.exec("DROP TABLE continuous_query_executions", [])?
+        assert cq_call("DELETE", "/1").0 == 500
+        assert sql.scalar<i64>("SELECT count(*) FROM continuous_queries", [])? == 1
+    }
+}
+
+test "only an administrator reaches a continuous query route" {
+    provide { std.sys.Host, std.Log.Null, sql.sqlite.Memory, Tokens, QueryApp } {
+        migrate_continuous_queries()?
+        for (method, path) in [("GET", ""), ("POST", ""), ("GET", "/1"), ("PUT", "/1"), ("DELETE", "/1"), ("GET", "/1/executions")] {
+            assert send(method, "/api/v1/continuous_queries$path", "", "").status == 401
+            assert send(method, "/api/v1/continuous_queries$path", "Authorization: reader\r\n", "").status == 403
+            assert send(method, "/api/v1/continuous_queries$path", "Authorization: admin\r\n", "").status != 403
+        }
+    }
+}
+
+test "a delete that fails half way keeps the history" {
+    provide { std.sys.Host, std.Log.Null, sql.sqlite.Memory, server.Gate.Open, QueryApp } {
+        migrate_continuous_queries()?
+        assert cq_call("POST", "", GOOD).0 == 201
+        sql.exec("INSERT INTO continuous_query_executions(query_id,execution_id,status,start_time,end_time) VALUES (1,'e','completed','2026-12-01','2026-12-01')", [])?
+        sql.exec("CREATE TRIGGER keep BEFORE DELETE ON continuous_queries BEGIN SELECT RAISE(ABORT, 'no'); END", [])?
+        assert cq_call("DELETE", "/1") == (500, r#"{"error":"Failed to delete continuous query"}"#)
+        assert sql.scalar<i64>("SELECT count(*) FROM continuous_query_executions", [])? == 1
+        sql.exec("DROP TRIGGER keep", [])?
+        assert cq_call("DELETE", "/1").0 == 200
+        assert sql.scalar<i64>("SELECT count(*) FROM continuous_query_executions", [])? == 0
+    }
+}
+
+test "stored tag columns" {
+    provide { std.Log.Null } {
+        assert stored_tags("q", .Some(r#"["a",null]"#)) == .Some(["a", ""])
+        assert stored_tags("q", .Some(" null ")) is .None
+        assert stored_tags("q", .Some("")) is .None
+        assert stored_tags("q", .Some(r#"[1]"#)) is .None
+        assert stored_tags("q", .None) is .None
+    }
+}
+
+test "the history has an index" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate_continuous_queries()?
+        assert sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE name = 'idx_cq_executions_query_id'", [])? == 1
+    }
+}
