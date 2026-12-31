@@ -315,8 +315,12 @@ Role gate and compactor lease (503 bodies `A/compaction.go:100-116`, plus `role_
 - Take it before listing files. Keep it until the last file is deleted and the manifest is closed.
 - Requests that conflict are served in the order they came. A request also waits behind an earlier one that is still waiting.
 - After `limit` it fails with `Busy`, which names the prefix in the way. With a limit of 0 it tries once. A cancelled wait fails with `Cancelled`. Either way it is out of the queue.
-- A task must not ask for a second hold that conflicts with its own.
-- It works within one process and is empty after a restart. So whoever rewrites or deletes files also asks `unfinished_files(prefix)`, once it has the hold, and leaves the files alone when that names one of them or fails. It names what crashed jobs left for recovery, and fails when a manifest of that database cannot be parsed.
+- A task that has a hold must not ask for another one, not even for other files: with a third task in the queue, each can wait for the other.
+- The names in the prefix must have passed `Storage.check_names`, since prefixes are compared as text.
+- Only a cancelled task scope ends a wait early, and not inside a `defer`. A handler passes a short limit and looks at its request's cancel flag afterwards.
+- Recovery needs the hold of everything it can touch: `db/` for each database in its scope, even when the scope names a measurement, because it parks broken manifests of the whole database. Without a list of databases it needs the empty prefix.
+- It works within one process and is empty after a restart. So whoever rewrites or deletes files also asks `unfinished_files(prefix)`, once it has the hold, and leaves the files alone when that names one of them or fails. It names what crashed jobs left for recovery, and fails when a manifest of that database cannot be parsed or names no usable files.
+- That failure ends when recovery parks the manifest. A broken manifest directly under `_compaction_state/` belongs to no database: it fails the call for all of them until a recovery without a list of databases parks it.
 
 - Query and Iceberg: `OpenJobs.ExcludedFor(prefix)`, `Open(prefix)`, `Generation()`. Must be filled from surviving manifests **before** the first query (`cmd/arc/main.go:4421`), else interrupted jobs double count.
 - Query: a "compaction finished" callback to clear caches.
