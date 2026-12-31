@@ -93,7 +93,7 @@ Used by DELETE, retention and the deletion of a database. It works for each `col
 
 **Do this before you turn tiering off, or go back to a server without it.** When it is done, `GET /api/v1/tiering/status` shows no cold files.
 
-- **Room first.** The sizes of all files of the request, and what the disk gate keeps free, must fit on the disk. Otherwise nothing is moved, and the answer is 507 with the bytes needed, free and missing. The gate is asked again before each file, since others write too; if it refuses then, the answer says how many files were moved and how many bytes are missing.
+- **Room first.** The sizes of all files of the request, and what the disk gate keeps free, must fit on the disk. Otherwise nothing is moved, and the answer is 507 with the bytes needed, free and missing (not the gate's 503, since waiting does not help). This is checked also while `wal.disk_pressure_enabled` is off. The gate is asked again before each file, since others write too; if it refuses then, the answer says how many files were moved and how many bytes are missing.
 - **They stay.** The request writes a row to `tier_stays` for what it named: everything, the database or the measurement. Automatic rounds move nothing of that any more, new files included. A mark on single files would not do: compaction makes new files of them. It is written before the first file is moved.
 - **It ends** when an admin moves that database or measurement, or something that contains it, to cold by hand (`migrate` from hot to cold), or sets or deletes the policy of the database. `status` and the effective policy show it.
 
