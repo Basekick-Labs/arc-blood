@@ -17,6 +17,7 @@ pub struct Snapshot {
     pub more: Vec<(str, std.json.Value)> = []
 }
 
+/// `raw` is what is written; `columns` is what this unit reads in it. [[add_columns]] makes a new one.
 @derive(Eq)
 pub struct SchemaVersion { pub id: i64, pub columns: Vec<Column>, pub raw: std.json.Value }
 
@@ -33,6 +34,8 @@ pub struct Metadata {
     pub by_day: bool
     /// The specification of the partition as JSON: one, or one that Go wrote in its own way.
     pub specs: std.json.Value
+    /// The highest id of a field of any partition, 999 for none.
+    pub last_partition: i64
     pub properties: Vec<(str, str)>
     pub snapshots: Vec<Snapshot>
     /// None in a table that never had a file.
@@ -40,7 +43,7 @@ pub struct Metadata {
     /// What the branch `main` has besides its snapshot.
     pub main: Vec<(str, std.json.Value)> = []
     pub snapshot_log: Vec<(i64, i64)>
-    /// Earlier metadata files with their times.
+    /// Earlier metadata files with their times. The entries of both logs have only these two members.
     pub metadata_log: Vec<(str, i64)>
     pub more: Vec<(str, std.json.Value)> = []
 }
@@ -60,22 +63,36 @@ pub fn Metadata.property(m: Metadata, key: str) -> Option<str> {
     .None
 }
 
-/// The members of one object are compared with each other, and a file may claim any number of them.
-priv const MAX_MEMBERS: u64 = 4096
 /// Of a metadata file.
 pub const MAX_METADATA_BYTES: u64 = 64 << 20
+/// A value of JSON takes up to 200 bytes in memory, also when it is a single digit. A table with 1,000 columns
+/// and 20 versions of its schema has about 100,000.
+priv const MAX_VALUES: u64 = 1_000_000
+
+/// How many values a JSON text has at most: commas, and what opens a list or an object, outside of strings.
+priv fn value_count(text: str) -> u64 {
+    let (n, inside, escaped) = (1u64, false, false)
+    for b in std.bytes.of_str(text) {
+        if inside {
+            if escaped { escaped = false } else if b == 0x5c { escaped = true } else if b == 0x22 { inside = false }
+        } else if b == 0x22 { inside = true } else if b == 0x2c || b == 0x5b || b == 0x7b { n += 1 }
+    }
+    n
+}
 
 /// The members of an object that is read once. What is left at the end is unknown.
 priv struct Members { of: str, rest: Vec<(str, std.json.Value)> }
 
 priv fn members(v: std.json.Value, of: str) -> Members fails { Error } {
     let .Object { keys, values } = v else { fail bad("$of is no object") }
-    if keys.len() > MAX_MEMBERS { fail bad("$of has too many members") }
     let rest: Vec<(str, std.json.Value)> = []
+    let names: Vec<str> = []
     for i: u64 in 0..keys.len() {
-        for (k, _) in rest { if k == keys[i] { fail bad("$of has ${keys[i]} twice") } }
+        names.push(keys[i].clone())
         rest.push((keys[i].clone(), values[i].clone()))
     }
+    names.sort()
+    for i: u64 in 1..names.len() { if names[i] == names[i - 1] { fail bad("$of has ${names[i]} twice") } }
     Members { of: of.clone(), rest }
 }
 
@@ -161,6 +178,7 @@ priv fn is_by_day(specs: std.json.Value, columns: [Column]) -> bool fails { Erro
 
 pub fn read_metadata(text: str) -> Metadata fails { Error } {
     if text.len() > MAX_METADATA_BYTES { fail bad("the metadata has ${text.len()} bytes") }
+    if value_count(text) > MAX_VALUES { fail bad("the metadata has too many values") }
     let v: std.json.Value = try { std.json.decode(text)? } catch { std.json.Bad { .. } => fail bad("the metadata is not JSON") }
     let m = members(v, "the metadata")?
     let version = m.int("format-version")?
@@ -169,13 +187,27 @@ pub fn read_metadata(text: str) -> Metadata fails { Error } {
     for s in m.list("schemas")? { schemas.push(read_schema(s)?) }
     let schema_id = m.int("current-schema-id")?
     let columns: Option<Vec<Column>> = .None
-    for s in schemas { if s.id == schema_id { columns = .Some(s.columns.clone()) } }
+    let last_column = m.int("last-column-id")?
+    for s in schemas {
+        if s.id == schema_id {
+            if columns.is_some() { fail bad("the current schema is there twice") }
+            columns = .Some(s.columns.clone())
+        }
+        // The next new column would get an id that is in use.
+        for c in s.columns { if c.id > last_column { fail bad("${c.name} has an id above last-column-id") } }
+    }
     let .Some(columns) = columns else { fail bad("the current schema is missing") }
+    for c in columns { if c.kind == .Other { fail bad("${c.name} has a type that Arc does not write") } }
     let .Some(specs) = m.take("partition-specs") else { fail bad("the metadata has no partition-specs") }
     let by_day = is_by_day(specs, columns)?
     if m.int("default-spec-id")? != 0 { fail bad("the table has a partition that is not Arc's") }
     let snapshots: Vec<Snapshot> = []
-    for s in m.list("snapshots")? { snapshots.push(read_snapshot(s)?) }
+    let last_sequence = m.int("last-sequence-number")?
+    for s in m.list("snapshots")? {
+        let one = read_snapshot(s)?
+        if one.sequence > last_sequence { fail bad("snapshot ${one.id} is above last-sequence-number") }
+        snapshots.push(one)
+    }
     // Older writers have -1 for no snapshot.
     let current = m.maybe_int("current-snapshot-id")?
     if current == .Some(-1) { current = .None }
@@ -186,11 +218,9 @@ pub fn read_metadata(text: str) -> Metadata fails { Error } {
     for e in m.list("metadata-log")? { let e = members(e, "the metadata log")?; metadata_log.push((e.string("metadata-file")?, e.int("timestamp-ms")?)) }
     let main = read_main(m.take("refs"), current)?
     let out = Metadata {
-        uuid: m.string("table-uuid")?, location: m.string("location")?, last_sequence: m.int("last-sequence-number")?, updated_ms: m.int("last-updated-ms")?, last_column: m.int("last-column-id")?,
-        schemas, schema_id, by_day, specs, properties: m.texts("properties")?, snapshots, current, main, snapshot_log, metadata_log,
+        uuid: m.string("table-uuid")?, location: m.string("location")?, last_sequence, updated_ms: m.int("last-updated-ms")?, last_column,
+        schemas, schema_id, by_day, specs, last_partition: m.maybe_int("last-partition-id")? ?? (if by_day { 1000i64 } else { 999 }), properties: m.texts("properties")?, snapshots, current, main, snapshot_log, metadata_log,
     }
-    // These follow from the rest, and are written again.
-    let _ = m.take("last-partition-id")
     out.more = m.rest.clone()
     out
 }
@@ -214,7 +244,12 @@ priv fn quoted(s: str) -> str { std.json.encode(s.clone()) }
 
 priv struct Out { text: str }
 
-priv fn Out.put(mut o: Out, key: str, value: str) { o.text = "${o.text}${if o.text.is_empty() { "" } else { "," }}${quoted(key)}:$value" }
+priv fn Out.put(mut o: Out, key: str, value: str) {
+    if !o.text.is_empty() { o.text.push(",") }
+    o.text.push(quoted(key))
+    o.text.push(":")
+    o.text.push(value)
+}
 
 priv fn list_of<T>(all: [T], each: |T| -> str) -> str {
     let out = "["
@@ -255,7 +290,7 @@ priv fn snapshot_json(s: Snapshot) -> str {
     o.put("sequence-number", "${s.sequence}")
     o.put("timestamp-ms", "${s.at_ms}")
     o.put("manifest-list", quoted(s.manifest_list))
-    o.put("summary", texts_json(s.summary))
+    if !s.summary.is_empty() { o.put("summary", texts_json(s.summary)) }
     if s.schema_id is .Some(id) { o.put("schema-id", "$id") }
     for (k, v) in s.more { o.put(k, std.json.encode(v.clone())) }
     "{${o.text}}"
@@ -273,8 +308,7 @@ pub fn write_metadata(m: Metadata) -> str {
     o.put("schemas", list_of(m.schemas, { s => std.json.encode(s.raw.clone()) }))
     o.put("default-spec-id", "0")
     o.put("partition-specs", std.json.encode(m.specs.clone()))
-    // 999 stands for none.
-    o.put("last-partition-id", if m.by_day { "1000" } else { "999" })
+    o.put("last-partition-id", "${m.last_partition}")
     o.put("properties", texts_json(m.properties))
     if m.current is .Some(id) {
         o.put("current-snapshot-id", "$id")
@@ -291,18 +325,77 @@ pub fn write_metadata(m: Metadata) -> str {
     "{${o.text}}"
 }
 
+priv const MAPPING: str = "schema.name-mapping.default"
+
+/// Two columns with one name, or one that has no type in the metadata.
+priv fn check_columns(columns: [Column]) fails { Error } {
+    let names: Vec<str> = []
+    for c in columns {
+        if c.kind == .Other { fail bad("${c.name} has a type that Arc does not write") }
+        names.push(c.name.clone())
+    }
+    names.sort()
+    for i: u64 in 1..names.len() { if names[i] == names[i - 1] { fail bad("the column ${names[i]} is there twice") } }
+}
+
+/// Adds columns at the end, as a new version of the schema with the next ids. What another writer said about
+/// the old ones, such as a comment, stays.
+pub fn add_columns(mut m: Metadata, new: [(str, Type)]) fails { Error } {
+    let columns = m.columns()
+    let (highest, last) = (0i64, m.last_column)
+    let raw: std.json.Value = .Null
+    for s in m.schemas {
+        highest = std.num.max(highest, s.id)
+        if s.id == m.schema_id { raw = s.raw.clone() }
+    }
+    for (name, kind) in new {
+        last = last.checked_add(1) catch { _ => fail bad("too many columns") }
+        columns.push(Column { id: last, name: name.clone(), kind })
+    }
+    let id = highest.checked_add(1) catch { _ => fail bad("too many schemas") }
+    check_columns(columns)?
+    let added = decoded(schema_json(id, columns[columns.len() - new.len()..]))?
+    let next = members(raw, "a schema")?
+    let _ = next.take("schema-id")
+    let fields = [std.json.encode(f) for f in next.list("fields")?]
+    let extra = members(added, "a schema")?
+    for f in extra.list("fields")? { fields.push(std.json.encode(f)) }
+    let o = Out { text: "" }
+    o.put("schema-id", "$id")
+    o.put("fields", list_of(fields, { f => f.clone() }))
+    for (k, v) in next.rest { o.put(k, std.json.encode(v.clone())) }
+    m.schemas.push(SchemaVersion { id, columns: columns.clone(), raw: decoded("{${o.text}}")? })
+    m.schema_id = id
+    m.last_column = last
+    set_property(mut m, MAPPING, name_mapping(columns))
+}
+
+pub fn set_property(mut m: Metadata, key: str, value: str) {
+    for i: u64 in 0..m.properties.len() {
+        if m.properties[i].0 == key {
+            m.properties[i] = (key.clone(), value.clone())
+            return
+        }
+    }
+    m.properties.push((key.clone(), value.clone()))
+}
+
 /// A new table without a file. `columns` have the ids 1 to N in their order.
 pub fn new_metadata(uuid: str, location: str, columns: [Column], at_ms: i64) -> Metadata fails { Error } {
     let time: Option<i64> = .None
+    check_columns(columns)?
     for i: u64 in 0..columns.len() {
         if columns[i].id != i.to_i64() + 1 { fail bad("the columns of a new table are not numbered from 1") }
-        if columns[i].name == "time" && (columns[i].kind == .Timestamptz || columns[i].kind == .Timestamp) { time = .Some(columns[i].id) }
+        if columns[i].name == "time" {
+            if !(columns[i].kind == .Timestamptz || columns[i].kind == .Timestamp || columns[i].kind == .Date) { fail bad("time has the type ${type_name(columns[i].kind)} and no day") }
+            time = .Some(columns[i].id)
+        }
     }
     let schema = decoded(schema_json(0, columns))?
     Metadata {
         uuid: uuid.clone(), location: location.clone(), last_sequence: 0, updated_ms: at_ms, last_column: columns.len().to_i64(),
         schemas: [SchemaVersion { id: 0, columns: columns.to_vec(), raw: schema }], schema_id: 0, by_day: time.is_some(),
-        specs: decoded("[{\"spec-id\":0,\"fields\":${spec_json(time)}}]")?, properties: [("schema.name-mapping.default", name_mapping(columns))], snapshots: [], current: .None, snapshot_log: [], metadata_log: [],
+        specs: decoded("[{\"spec-id\":0,\"fields\":${spec_json(time)}}]")?, last_partition: if time.is_some() { 1000 } else { 999 }, properties: [(MAPPING.clone(), name_mapping(columns))], snapshots: [], current: .None, snapshot_log: [], metadata_log: [],
         more: [("sort-orders", decoded("[{\"order-id\":0,\"fields\":[]}]")?), ("default-sort-order-id", decoded("0")?)],
     }
 }
