@@ -324,7 +324,14 @@ def counts():
     ok("requests, successes with 404 and 405, and errors", [http[k] for k in ("requests_total", "requests_success", "requests_error", "latency_count")] == [7, 6, 1, 7], http)
     ok("the latency", http["latency_sum_us"] >= 20000, http)
     ok("checks of a token and failures", [auth[k] for k in ("requests_total", "failures_total")] == [4, 3], auth)
-    ok("an answer is not in its own numbers, but in the next", json.loads(s.ask("/counts")[2])["http"]["requests_total"] == 8)
+    # Five lines, 200 ms apart. A stream is counted just after its last byte.
+    c = Client(s.port)
+    c.request("/drip/5", extra="Connection: close\r\n")
+    ok("a stream", b"4\n" in c.rest()[0])
+    time.sleep(0.5)
+    later = json.loads(s.ask("/counts")[2])["http"]
+    ok("a stream counts until it begins", later["requests_total"] == 9 and later["latency_sum_us"] - http["latency_sum_us"] < 500000, later)
+    ok("an answer is not in its own numbers, but in the next", json.loads(s.ask("/counts")[2])["http"]["requests_total"] == 10)
     s.stop("counts")
 
 
