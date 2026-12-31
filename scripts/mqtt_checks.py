@@ -710,6 +710,8 @@ def routed():
     p.until(d, "Trying")
     r = [(x["name"], x["status"]) for x in ask("GET", "/subscriptions")[1]["subscriptions"]]
     ok("what starts with the server is tried again", r == [("a", "error"), ("d", "error")], r)
+    r = ask("POST", f"/subscriptions/{d}/start")[0], p.status(d), ask("PUT", f"/subscriptions/{d}", {"qos": 0})[0]
+    ok("also after a start that failed", r[0] == 502 and "Trying" in r[1] and r[2] == 409, r)
     r = ask("POST", f"/subscriptions/{d}/stop")[0], ask("GET", f"/subscriptions/{d}")[1]["subscription"]["status"]
     ok("until it is stopped", r == (200, "stopped"), r)
     ok("the end", p.quit(), p.lines[-3:])
