@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Kills the export at every disk call, and before and after the catalog's commit.
 
-    target/iceberg/python/bin/python pkg/iceberg_steps/crash.py target/iceberg_steps target/duckdb-cli target/iceberg
+    target/iceberg/python/bin/python pkg/iceberg_steps/crash.py target/iceberg_steps target/duckdb-cli target/iceberg [all]
 
 After each kill the next start puts the table right, and is killed at each of its own disk calls too. Then the
 catalog and the published version have to be one version, with the rows of before the commit or of after it. The
@@ -10,6 +10,7 @@ A kill does not lose what the system holds in memory: what is synced when is not
 """
 
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -19,8 +20,9 @@ import tempfile
 from pyiceberg.table import StaticTable
 
 BIN, CLI, EXTENSIONS = (os.path.abspath(p) for p in sys.argv[1:4])
-# With a fourth argument N, only one in N of the kills of the start that puts right: 1 takes nine minutes.
-EVERY = int(sys.argv[4]) if len(sys.argv) > 4 else 1
+# With `all`, the start that puts right is killed at each of its calls after every first kill: that takes nine minutes.
+# Without it, once for each way in which it puts a table right: the same words and the same number of calls.
+ALL = sys.argv[4:] == ["all"]
 DAY = 1_700_006_400
 FILES = {"a": [1, 2, 3], "b": [4, 5], "c": [6], "ab": [1, 2, 3, 4, 5]}
 STEPS = [("a new table", ["+a", "+b"], ["a", "b"]), ("an append", ["+c"], ["a", "b", "c"]), ("a compaction", ["+ab", "-a", "-b"], ["ab", "c"]), ("a delete", ["-c"], ["ab"])]
@@ -98,6 +100,7 @@ class Place:
 
 def main():
     kills = 0
+    ways = {}
     with tempfile.TemporaryDirectory(dir="target") as work:
         p = Place(os.path.abspath(work))
         before = None
@@ -111,12 +114,15 @@ def main():
                 assert p.run(args, at, commit) is None, (what, at, "was not killed")
                 kills += 1
                 killed = p.save()
-                mending = int(p.run([])["calls"])
+                found = p.run([])
+                mending = int(found["calls"])
                 got = p.files()
                 assert got in (before, after), (what, at, commit, got)
                 assert commit != "after" or got == after, (what, "a commit is lost")
                 assert commit != "before" or got == before, (what, "a commit from nowhere")
-                for again in range(1 + kills % EVERY, mending + 1, EVERY):
+                way = (re.sub(r"[0-9a-f-]*[0-9]+[0-9a-f-]*", "N", found["mended"]), mending)
+                ways[way] = ways.get(way, 0) + 1
+                for again in range(1, mending + 1) if ALL or ways[way] == 1 else []:
                     p.back_to(killed)
                     assert p.run([], again) is None, (what, at, again, "was not killed")
                     kills += 1
@@ -133,6 +139,9 @@ def main():
             assert [int(n) for n in hidden] == ids_of(after) and p.files() == after, (what, hidden)
             before = after
             print(f"{what}: {calls} disk calls")
+    for (words, n), times in ways.items():
+        print(f"put right in {n} calls, {times} times: {words.strip() or 'nothing to do'}")
+    assert len(ways) >= 3, ways
     print(f"{kills} kills, and no commit is lost or half done")
 
 
