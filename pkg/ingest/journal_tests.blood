@@ -314,6 +314,7 @@ priv layer FlushStore.Asked(silent: u64): FlushStore {
         if asked.with_mutex({ mut n => n += 1; n <= silent }) { fail storage.Error { kind: .Other, text: "no" } }
         if key.starts_with("db/m/f") { .Some(10) } else { .None }
     }
+    fn settle(_key: str) fails { storage.Error } {}
     fn sync(key: str) fails { storage.Error } { if key == "db/m/f2.parquet" { fail storage.Error { kind: .Other, text: "no sync" } } }
     fn has_only(_database: str, _measurement: str, _keys: [str]) -> bool { true }
 }
@@ -382,6 +383,7 @@ priv layer FlushStore.SlowSync: FlushStore needs { std.tasks.Tasks } {
     fn admit(_database: str, _measurement: str) fails { storage.Error } {}
     fn read(_key: str) -> Option<Vec<u8>> fails { storage.Error } { .None }
     fn size(_key: str) -> Option<u64> fails { storage.Error } { .Some(10) }
+    fn settle(_key: str) fails { storage.Error } {}
     fn sync(_key: str) fails { storage.Error } {
         if (try std.tasks.sleep(std.time.millis(1000))) is .Err { fail storage.Error { kind: .Other, text: "cancelled" } }
     }
@@ -406,3 +408,66 @@ test "a sync that is cancelled is no answer" {
 }
 
 fn pause_until_it_waits() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(100)) }
+
+/// An object store that loses the answer to every upload. The object appears after the next look at it,
+/// unless the upload was settled before.
+priv layer Late(open: std.sync.Shared<std.sync.Mutex<std.BTreeMap<str, Vec<u8>>>>): storage.Storage needs { storage.Storage } {
+    fn configured(on: storage.StoreId) -> Option<storage.StoreInfo> {
+        let .Some(info) = storage.Storage.configured(on) else { return .None }
+        .Some(storage.StoreInfo { kind: .S3, ..info })
+    }
+    fn write(_on: storage.StoreId, key: str, _body: [u8]) fails { storage.Error } { fail storage.Error { kind: .Caller, text: "a write that nothing can settle: $key" } }
+    fn push(mut _w: storage.Writer, chunk: [u8]) fails { storage.Error } { open.with_mutex { mut m => m.insert("next", chunk.to_vec()) } }
+    fn begin(on: storage.StoreId, key: str, opts: storage.WriteOpts) -> storage.Writer fails { storage.Error } {
+        open.with_mutex { mut m => m.insert("key", std.bytes.of_str(key)) }
+        storage.Storage.begin(on, key, opts)?
+    }
+    fn commit(move w: storage.Writer) fails { storage.Error } {
+        storage.Storage.abort(move w)
+        fail storage.Error { kind: .OutcomeUnknown, text: "no answer" }
+    }
+    fn settle(_on: storage.StoreId, _key: str) fails { storage.Error } { open.with_mutex { mut m => m.clear() } }
+    fn size(on: storage.StoreId, key: str) -> Option<u64> fails { storage.Error } {
+        let found = storage.Storage.size(on, key)?
+        let (name, body) = open.with_mutex { mut m => (m.get_cloned("key"), m.get_cloned("next")) }
+        if name is .Some(n) && body is .Some(b) && n == std.bytes.of_str(key) { storage.Storage.write(on, key, b)? }
+        found
+    }
+    ..
+}
+
+test "an upload without an answer does not appear after the look for it" {
+    let open: std.sync.Shared<std.sync.Mutex<std.BTreeMap<str, Vec<u8>>>> = std.sync.Shared.new_mutex(std.BTreeMap.new())
+    defer std.sync.Shared.release_mutex(move open)
+    provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]) } { provide { Late(open) } { provide { FlushStore.Hot, Schemas.Off } { provide { Buffer.Live(BufferOptions { log: true }), wal.Flusher.ToStorage } {
+        let key = "db/m/2023/11/14/22/a.parquet"
+        assert (try FlushStore.put(key, [1, 2, 3])) is .Err(e) && e.kind == .OutcomeUnknown
+        // "No": its rows are stored again under another name.
+        assert !wal.Flusher.adopt_intent(key, 3)?
+        assert FlushStore.size(key)? is .None && FlushStore.size(key)? is .None
+    } } } }
+}
+
+/// The file is there, but its write failed: as when the sync of its directory fails.
+priv layer FlushStore.Unsure: FlushStore needs { FlushStore } {
+    fn put(key: str, body: [u8]) fails { storage.Error } {
+        FlushStore.put(key, body)?
+        fail storage.Error { kind: .OutcomeUnknown, text: "no answer" }
+    }
+    ..
+}
+
+test "a file without an intent whose write failed is looked for at once" {
+    for (broken, want) in [
+        // Nobody would ask for it later, and a replay would store the rows twice.
+        (true, "0 flush: ok | stored 4 | intents 0"),
+        // With an intent the recovery asks.
+        (false, "0 flush: failed to write to storage: no answer | failed 4 | intents 1"),
+    ] {
+        let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { FlushStore.Unsure } { provide { Buffer.Live(BufferOptions { log: true }) } {
+            if broken { Ledger.break_marks() }
+            ended([.Write("cpu", 4, "v"), .Flush(.All)])
+        } } }
+        assert r == want
+    }
+}
