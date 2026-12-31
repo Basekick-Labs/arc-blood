@@ -144,7 +144,7 @@ What a client can rely on after the process is killed, when the store and the lo
 
 With `queued`, a request can be there in part after a kill, in whole files: a flush writes one file for each measurement and hour, and it does not wait until the log has written the entry, only for the note of the file, which goes ahead of the queue. So a kill between two files can leave the rows of one hour stored while those of another were only in memory. Nothing in the server's log tells of it. It can only be a request that was answered in the last moments before the kill; `scripts/kill_server.py` refuses one older than 250 ms and prints the age of the oldest. Within a measurement and hour the rows of a request are there together. Flushes run side by side, so in those moments a later request of a connection can also be there while an earlier one is not.
 
-`scripts/kill_server.py` checks this table with line protocol, MessagePack and CSV imports, with kills under load, during the recovery and during an end in order. **[run]**
+`scripts/kill_server.py` checks this table with line protocol, MessagePack and CSV imports, with kills under load, during the recovery and during an end in order. **[run]** With `COMPACT=1` compaction runs all the time meanwhile and is killed with the server; queries during the run may not see a row twice, nor fewer rows than before. **[run]**
 
 After a power loss `durable` is meant to hold too, because the answer waits for the disk. **That is not tested.**
 
