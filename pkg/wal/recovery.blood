@@ -52,10 +52,8 @@ struct Marks {
     /// Which intents name an entry.
     intended: Map<Token, Vec<u64>>,
     asked: Map<u64, bool>,
-    /// The file of each intent; 0 when it is not one that gets replayed.
-    from: Vec<u64>,
-    /// Intents that storage confirmed, but whose checkpoint did not get to the disk.
-    unsaved: Map<u64, bool>,
+    /// The intents of each file that gets replayed, by its number.
+    from: Map<u64, Vec<u64>>,
 }
 
 /// How the replay of a file ended.
@@ -94,7 +92,7 @@ pub fn recover_at_start(log: Log, max_rows: u64) -> Report needs { std.sys.Fs, s
 /// The part of the maintenance that replays: failed flushes of this process, and what is left of
 /// earlier ones. `None` when there is nothing to do.
 pub fn recover_again(log: Log, max_rows: u64) -> Option<Report> needs { std.sys.Fs, std.sys.Clock, std.Log, Replay, Flusher } fails { Error } {
-    if log.state.with({ mut s => unmarked(s.ledger).len() }) > 0 {
+    if log.state.with({ mut s => unmarked(s.ledger).len() + s.owed.len() }) > 0 {
         if (try mark_again(log)) is .Err(e) { std.Log.error("WAL checkpoints could not be written; will retry", [.Str("error", e.text)]) }
     }
     if has_returned(log) { log.state.with({ mut s => s.replay_due = true }) }
@@ -183,7 +181,8 @@ priv fn pass_over(log: Log, mut m: Memory, max_rows: u64, mut report: Report) ->
         }
     }
     let files: Vec<File> = []
-    let marks = Marks { rows: Map.new(), hashes: Map.new(), intents: [], intended: Map.new(), asked: Map.new(), from: [], unsaved: Map.new() }
+    let marks = Marks { rows: Map.new(), hashes: Map.new(), intents: [], intended: Map.new(), asked: Map.new(), from: Map.new() }
+    for t in log.state.with({ mut s => s.owed.keys() }) { add_mark(mut marks, .Stored { token: t.clone() }, 0) }
     let copies: Vec<(Token, str, u64)> = []
     for name in names {
         let path = "$dir/$name"
@@ -277,6 +276,7 @@ priv fn read_marks(log: Log, path: str, size: u64, mut marks: Marks, number: Opt
 {
     let own = log.state.with({ mut s => s.ledger.own })
     let trouble: Option<Trouble> = .None
+    let before = marks.intents.len()
     let r = match move (try open_reader(path)) {
         .Ok(opened) => move opened,
         .Err(e) => return .Some(Trouble { why: e.text.clone(), io: e.kind == .Io }),
@@ -285,10 +285,7 @@ priv fn read_marks(log: Log, path: str, size: u64, mut marks: Marks, number: Opt
     r.size = std.num.min(r.size, size)
     loop {
         match (try next(mut r)) {
-            .Ok(.Entry { body: .Checkpoint { marks: found, .. }, .. }) => {
-                for k in found { add_mark(mut marks, k, own) }
-                while marks.from.len() < marks.intents.len() { marks.from.push(number ?? 0) }
-            },
+            .Ok(.Entry { body: .Checkpoint { marks: found, .. }, .. }) => for k in found { add_mark(mut marks, k, own) },
             .Ok(.Entry { body: .Data { token, database, .. }, .. }) => {
                 if token is .Content { .. } { if number is .Some(n) { copies.push((token.clone(), database.clone(), n)) } }
             },
@@ -298,6 +295,11 @@ priv fn read_marks(log: Log, path: str, size: u64, mut marks: Marks, number: Opt
         }
     }
     close_reader(move r)
+    if number is .Some(n) && marks.intents.len() > before {
+        let here: Vec<u64> = []
+        for at in before..marks.intents.len() { here.push(at) }
+        marks.from.insert(n, here)
+    }
     trouble
 }
 
@@ -454,39 +456,44 @@ priv fn begin(log: Log, marks: Marks, file: File, entry: Token, database: str) -
 priv fn adopt(log: Log, mut marks: Marks, file: File, entry: Token) -> Option<str> needs { std.sys.Clock, std.Log, Flusher } {
     let .Some(all) = marks.intended.lookup(entry) else { return .None }
     for at in all {
-        if is_unsaved(marks, file, at) is .Some(why) { return .Some(why) }
         if marks.asked.contains(at) || !log.state.with({ mut s => is_wanted(mut s.ledger, marks, file, entry) }) { continue }
         if ask(log, mut marks, at) is .Some(why) { return .Some(why) }
-        if is_unsaved(marks, file, at) is .Some(why) { return .Some(why) }
     }
     .None
-}
-
-/// Rows of an earlier process are stored, but nothing on the disk says so except their intent. When
-/// somebody deletes or rewrites the stored file, that says nothing any more, and the rows would come
-/// back. So the file of the log counts as unread until the checkpoint is safe.
-priv fn is_unsaved(marks: Marks, file: File, at: u64) -> Option<str> {
-    if file.number >= FOREIGN && marks.unsaved.contains(at) { .Some("the checkpoint of ${marks.intents[at].path} is not on the disk") } else { .None }
 }
 
 /// The last step before a file of an earlier process goes. Its intents can stand before the entries
 /// that they name, which are in later files then. Once this file is gone, only a checkpoint tells a
 /// crash that those rows are stored. Returns why the file has to stay.
 priv fn settle_intents(log: Log, mut marks: Marks, file: File) -> Option<str> needs { std.sys.Clock, std.Log, Flusher } {
-    if file.number < FOREIGN { return .None }
-    for at in 0..marks.from.len() {
-        if marks.from[at] != file.number { continue }
-        if !marks.asked.contains(at) && !marks.intents[at].tokens.all({ t => is_marked(marks, t) }) {
+    let known: Map<Token, Vec<RowRange>> = Map.new()
+    for at in marks.from.lookup(file.number) ?? [] {
+        if !marks.asked.contains(at) && !are_marked(marks, mut known, marks.intents[at].tokens) {
             if ask(log, mut marks, at) is .Some(why) { return .Some(why) }
         }
-        if is_unsaved(marks, file, at) is .Some(why) { return .Some(why) }
+        if log.state.with({ mut s => marks.intents[at].tokens.any({ t => s.owed.contains(t) || is_marking(s.ledger, t) }) }) {
+            return .Some("the checkpoint of ${marks.intents[at].path} is not on the disk")
+        }
     }
     .None
 }
 
-priv fn is_marked(marks: Marks, t: Token) -> bool {
-    let want = range_of(t)
-    marked(marks, entry_of(t)).any({ r => r.from <= want.from && want.to <= r.to })
+/// Whether checkpoints name all of these rows. `known` keeps the ranges of the entries.
+priv fn are_marked(marks: Marks, mut known: Map<Token, Vec<RowRange>>, tokens: [Token]) -> bool {
+    for t in tokens {
+        let entry = entry_of(t)
+        if !known.contains(entry) { known.insert(entry.clone(), marked(marks, entry)) }
+        let want = range_of(t)
+        let ranges = known.lookup(entry) ?? []
+        // The last one that begins at or before it.
+        let (low, high) = (0u64, ranges.len())
+        while low < high {
+            let mid = (low + high) / 2
+            if ranges[mid].from <= want.from { low = mid + 1 } else { high = mid }
+        }
+        if low == 0 || ranges[low - 1].to < want.to { return false }
+    }
+    true
 }
 
 /// Asks storage for the file of an intent. When it is there, all rows that the intent names are
@@ -502,25 +509,30 @@ priv fn ask(log: Log, mut marks: Marks, at: u64) -> Option<str> needs { std.sys.
             return .Some("storage does not say whether ${intent.path} is there: ${e.text}")
         },
     }
-    let mine: Vec<Token> = []
+    let own = log.state.with({ mut s => s.ledger.own })
+    // Rows that the ledger cannot mark, because it does not know their entry or how many rows that has.
     let others: Vec<Token> = []
-    let tokens = log.state.with({ mut s => {
+    let known = log.state.with({ mut s => {
+        let known: Vec<Token> = []
         for t in intent.tokens {
-            let e = entry_of(t)
-            if s.ledger.accounts.contains(e) || s.ledger.copies.contains(e) { mine.push(t.clone()) } else { others.push(t.clone()) }
+            match adopt_stored(mut s.ledger, t) { .Marking { tokens } => known.append_move(tokens.clone()), .Unknown => others.push(t.clone()), .Live => {} }
         }
-        adopt_rows(mut s.ledger, mine)
+        // From here on this process knows it for good. Storage can say something else later, when
+        // somebody has deleted or rewritten the file.
+        for t in others { if !is_of(t, own) { s.owed.insert(t.clone(), true) } }
+        known
     } })
-    let .Some(known) = tokens else { return .None }
+    for t in others { add_mark(mut marks, .Stored { token: t.clone() }, own) }
     let out = known.clone()
     out.append_move(others.clone())
-    if (try write_marks(log, out, RETRACT_WAIT_NS)) is .Err(e) {
-        std.Log.error("The checkpoint of a stored file could not be written in time", [.Str("file", intent.path), .Str("error", e.text)])
-        marks.unsaved.insert(at, true)
+    match (try write_marks(log, out, RETRACT_WAIT_NS)) {
+        .Ok(_) => log.state.with({ mut s => for t in others { let _ = s.owed.remove(t) } }),
+        .Err(e) => {
+            // The maintenance tries again.
+            log.state.with({ mut s => s.marks_due = true })
+            std.Log.error("The checkpoint of a stored file could not be written in time", [.Str("file", intent.path), .Str("error", e.text)])
+        },
     }
-    // Also after an error: the rows are stored. The intent does the work of the checkpoint after a
-    // crash, because `settle_intents` keeps its file.
-    for t in others { add_mark(mut marks, .Stored { token: t.clone() }, log.state.with({ mut s => s.ledger.own })) }
     .None
 }
 
