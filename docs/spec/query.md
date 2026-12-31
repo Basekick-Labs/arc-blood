@@ -1,0 +1,287 @@
+# Query path
+
+Reference: Go Arc commit `047188b2`, built with `-tags=duckdb_arrow` (Makefile:6, Dockerfile:33), DuckDB 1.5.6.
+Without that tag Go falls back to database/sql encoders. Do not port those.
+
+**[O]** = observed: I ran the reference binary, or a Blood 0.0.28 program, on macOS arm64. **[R]** = read in the source only.
+Paths are under `internal/`; `query.go` means `api/query.go`. "Verbatim" means copy the list or regex from the cited lines.
+Out of scope: arcx. Its router hook is skipped entirely.
+
+## 1. Routes
+
+| Route | Handler | Success |
+|---|---|---|
+| POST `/api/v1/query` | query.go:2612 | JSON, row arrays |
+| POST `/api/v1/query/msgpack` | query.go:2562, same handler with a flag | MessagePack, **columnar** |
+| POST `/api/v1/query/arrow` | query_arrow.go:537 | Arrow IPC stream |
+| POST `/api/v1/query/estimate` | query.go:6274 | JSON |
+| GET `/api/v1/query/:measurement` | query.go:6865 | as `/query` |
+| GET `/api/v1/measurements` | query.go:6610 | JSON |
+| GET `/api/v1/databases/:database/measurements/:measurement/schema` | query.go:1596 | JSON |
+| POST `.../schema/rebuild` | query.go:1638 | 202 JSON |
+
+Registration: query.go:2489-2535, query_arrow.go:1396. [R] Every route needs "read on any resource" auth, and `schema/rebuild` needs admin.
+When auth is disabled the check is a pass-through. The replication-ready gate runs after auth on every route except `rebuild`.
+
+Request body: `{"sql": "..."}`. Headers: `x-arc-database`, `x-arc-decimals`, `x-arc-profile: true`, `x-arc-freshness: flush`;
+Arrow also reads `x-arc-arrow-dictionary` (`true`/`1`) and `x-arc-arrow-compression` (empty/`zstd`/`lz4`).
+
+## 2. Order of checks
+
+`/query` and `/query/msgpack` (query.go:2612-3174) [R; every 400 below O unless noted]:
+
+1. Freshness header (section 9). 2. `x-arc-decimals`. 3. Cluster forward decision. 4. Governance (429 + `Retry-After`).
+5. Body parse. 6. SQL validation (section 4). 7. `x-arc-database` is a valid identifier. 8. No `db.table` when that header is set.
+9. SHOW with freshness is refused. 10. SHOW is answered here. 11. RBAC on the parsed refs (403). 12. Deadline = governance or
+`query.timeout`; **one deadline covers transform and execution**. 13. Freshness wait. 14. Enter the read gate. 15. Pin "now" (UTC, truncated to µs).
+16. Transform (section 5). 17. RBAC again on the refs the transform actually emitted. 18. Register in the query registry, which sets `X-Arc-Query-ID`
+(absent when there is no registry [O]). 19. Disconnect watcher. 20. Execute.
+
+Quirk: governance runs *before* body parsing here, but *after* permissions on `/arrow`, `/estimate` and `/:measurement`. [R]
+
+| Case [O] | `error` text |
+|---|---|
+| bad JSON | `Invalid request body: unexpected end of JSON input` (Go decoder text) |
+| no body | `Invalid request body: Unprocessable Entity` |
+| bad decimals | `invalid x-arc-decimals header "zz": use "exact" or "default"` |
+| exact decimals off Arrow | `x-arc-decimals=exact is supported only for Arrow IPC and Flight SQL` |
+| bad db header | `invalid x-arc-database header: name contains invalid characters (allowed: alphanumeric, underscore, hyphen)` |
+| db.table plus header | `Cross-database queries (db.table syntax) not allowed when x-arc-database header is set` |
+
+Identifier rule: `^[a-zA-Z_][a-zA-Z0-9_-]*$`, max 128 (query.go:1085). The default database is `default`.
+`x-arc-decimals` is trimmed and case-sensitive; sending it twice is a 400 (decimal_mode.go:35). [R]
+
+## 3. Response formats
+
+### 3.1 JSON
+Error or non-streamed body, with `Content-Length` [O]:
+`{"success":false,"columns":null,"data":null,"row_count":0,"execution_time_ms":0,"timestamp":"2026-12-31T04:32:59Z","error":"..."}`
+
+Streamed success, chunked, with `Vary: Accept-Encoding` [O]:
+`{"success":true,"columns":["a"],"types":["int32"],"data":[[1]],"row_count":1,"execution_time_ms":0,"timestamp":"...","profile":{...}}`
+
+- Key order: success, columns, types, data, row_count, `rows_capped:true`,`row_cap` (governance), execution_time_ms, timestamp, profile, `truncated:true`,`truncation_reason`.
+- `timestamp` is request start, UTC, whole seconds. `execution_time_ms` is an integer.
+- **Two string encoders.** Error, SHOW and estimate bodies use Go `encoding/json` rules, so `<`, `>`, `&` become `\u003c`, `\u003e`, `\u0026` [O]
+  (also U+2028/2029 [R]). Streamed values escape only `"`, `\` and bytes below 0x20 (`\n \r \t \b \f`, else `\u00xx`); 0x7f, U+2028 and `<>&` stay raw [O].
+- Flush every 1000 rows. After two batches Go encodes in parallel, up to 4 in flight (query_arrow_json.go:330) [R].
+- Compression applies to streamed JSON and msgpack, never Arrow: zstd first, then gzip/x-gzip; `q=0` disables a coding [R; gzip O].
+
+Values (json_append.go:49):
+
+| Type | JSON | `types` entry |
+|---|---|---|
+| integers, bool, NULL | plain; full 64-bit digits [O] | `int8`..`uint64`, `bool`; untyped NULL is `int32` [O] |
+| DOUBLE, FLOAT | shortest digits, **never an exponent**: `1000000000000000000000`, `0.0000001`, `-0`, `1`; FLOAT widens first: `0.10000000149011612`; NaN/Inf → `null` [O] | `float64`, `float32` |
+| TIMESTAMP(TZ), DATE | `2024-01-02T03:04:05.12Z` (fraction trimmed); DATE is midnight `Z` [O] | `timestamp[us]` (s/ms/us/ns), `date32` |
+| TIME, INTERVAL | `03:04:05.000000`; `"{\"months\":1,\"days\":2,\"nanoseconds\":0}"` (a string) [O] | `string_encoded` |
+| BLOB, BIT | base64 [O] | `binary` |
+| UUID | text [O] | `utf8` |
+| ENUM | text [O] | `unknown:dictionary<values=utf8, indices=uint8, ordered=false>` |
+| LIST, STRUCT, MAP | a **string** holding JSON: `"[1,null,3]"`, `"[{\"key\":\"k\",\"value\":1}]"` [O] | `list`, `struct`, `map` |
+
+Inside a nested string: struct keys are **sorted alphabetically**, decimals are quoted (`"1.5"`), timestamps have no `Z` [O].
+
+Decimals (query_arrow.go:1158-1293, decimal_*.go): scale 0 → `int64`, otherwise `float64`, and `types` reports the cast type [O]. HUGEINT is DECIMAL(38,0) [O].
+Float conversion: if |unscaled| < 2^53 and |scale| ≤ 22, divide by 10^scale; otherwise parse the decimal text (decimal_float.go:29) [R].
+A scale-0 value outside int64 in the first batch → 400 [O]:
+`decimal value beyond the int64 range: column "x" (DECIMAL(38,0)/HUGEINT) at row 0; cast it in SQL: ::DOUBLE (approximate) or ::VARCHAR (exact digits)`
+
+In a later batch the body stays 200 with `success:true`, `truncated:true` and that text as the reason, except the column shows as `"..."` [O].
+Quirk: once parallel encoding starts, the last good batch before the failure is dropped too (failure at row 9000 gave `row_count` 6144, not 8192, in 25 of 25 runs; at row 15000, 12288, not 14336). Earlier failures keep the full prefix (row 5000 → 4096) [O].
+Pin "rows are a prefix, and `row_count` matches them", not the number.
+
+### 3.2 MessagePack [O]
+`application/msgpack`. A map in the same key order; `data` is one array **per column**. Map length 7, +1 with profile, +2 when capped [last two R].
+Everything drains before headers are sent, so late failures still get a real status code [R].
+Encodings: int64 always 9 bytes `d3…`, uint64 always 9 bytes `cf…`; other integers and counters use the shortest form; float32 `ca`, float64 `cb`; BLOB `bin`;
+timestamps and DATE use ext -1 in 4-, 8- or 12-byte form; nested types are the same strings as JSON.
+Error map: `success, error, execution_time_ms, timestamp` (4 keys).
+
+### 3.3 Arrow IPC [O unless noted]
+`application/vnd.apache.arrow.stream`, chunked, header `Trailer: Arc-Stream-Truncated, Arc-Execution-Time-Ms, Arc-Rows-Capped`. One flush per batch [R].
+A normal stream ends with EOS and trailer `Arc-Execution-Time-Ms: 0`; the other two trailers appear only when set.
+- Errors are only `{"error":"...","success":false}` (alphabetical keys).
+- All fields are nullable. Batches follow DuckDB chunks (2048 rows). Unlike JSON, INTERVAL, MAP, LIST, TIME and ENUM keep native Arrow types.
+- `exact` leaves scale-0 decimals wider than 18 digits as `decimal128(38, 0)`.
+- No matching files: a schema with zero fields, then EOS. Empty result: schema, then EOS [R].
+- Mid-stream failure while the client is still connected: write `FF FF FF FF 40 00 00 00 00`, no EOS, and the truncation trailer [R].
+- Dictionary mode [R; output O]: decided on the first batch, which needs ≥256 rows; string columns with distinct values ≤ min(rows/4, 4096); int32 indices; the dictionary carries across batches.
+- SHOW → 400 `SHOW TABLES/MEASUREMENTS is not supported on the Arrow endpoint; use /api/v1/query instead` (or `SHOW DATABASES …`).
+- Bad compression → 400 `invalid x-arc-arrow-compression: must be zstd or lz4`.
+
+### 3.4 Estimate
+`{"success":true,"estimated_rows":1,"warning_level":"none","warning_message":"✅ Small query: 1 rows.","execution_time_ms":0}` [O].
+Runs `SELECT COUNT(*) FROM (<sql>) AS t`. **Quirk: a DuckDB error is a 200** with `success:false`, `estimated_rows:null`, level `error`,
+`Cannot estimate query: query failed: …` [O]. Validation and SHOW are 400 with the same shape [O]; timeout is 504 [R].
+Levels, with thousands separators [R]: >1,000,000 `high`, >100,000 `medium`, >10,000 `low`, else `none`. Texts: query.go:6274-6598, verbatim.
+
+### 3.5 GET routes
+- `/measurements` [O]: `{"count":2,"execution_time_ms":0,"measurements":[{"database","measurement","file_count","total_size_mb","storage_path"}],"success":true}`;
+  bad `?database=` → 400 `{"error":"invalid database parameter: …","success":false}`; an unknown one → empty list.
+  Local storage only (others return an empty list), sorted, skips names starting `.` or `_` and Iceberg warehouse directories [R].
+- Schema [O]: `{"database":"t","fields":[{"name":"time","type":"TIMESTAMP WITH TIME ZONE"},…],"measurement":"cpu"}`; 404 `No registered field schema for this measurement yet; it is built by ingest, or by POST .../schema/rebuild`.
+  Rebuild: 202 `{"database","measurement","status":"queued"}` [O], 409 already queued, 503 queue full (query.go:1638-1689) [R].
+- `/query/:measurement`: `database=default`, `limit=100` (0..1000000), `offset=0`, `order_by=time DESC`, `where`. Checks in this order: names, limit, offset, order_by, where, then 403, then 429 [R].
+  Builds `SELECT * FROM db.m [WHERE …] ORDER BY … LIMIT n OFFSET n`, then transforms it. Validators: query.go:1129 and 1143, verbatim.
+  Texts [O]: `Invalid limit: must be a positive integer up to 1000000`; `Invalid order_by: order_by contains invalid characters or format`; `Invalid where clause: where clause contains forbidden pattern: ;`.
+- `SHOW DATABASES`: column `database` (plus `tier` when tiering is on [R]); directories without data are hidden unless they hold `.arc-database` [R].
+  `SHOW TABLES|MEASUREMENTS [FROM db]`: database, table_name, storage_path, file_count, total_size_mb. A missing database gives zero rows [O].
+
+## 4. SQL validation (query.go:3486-4044)
+
+First failure wins, in this order [R; starred texts O]: length > `query.max_sql_length` bytes; replace Unicode spaces outside quotes with ASCII (`sql/unicode_space.go`);
+*`SQL query is required`; NUL byte; unquoted backtick; reserved placeholders `__STR_ __IDENT_ __FROM_MASK_`; nested block comments; leftover Unicode space;
+*`Multiple SQL statements are not allowed`; *`Dangerous SQL operation not allowed` (regex at 992-1036, verbatim); `U&"…"` identifiers;
+*`Only read statements are allowed (SELECT, WITH, FROM, VALUES, PIVOT, UNPIVOT, SHOW, DESCRIBE, SUMMARIZE, EXPLAIN)` (tokenizer in read_statements.go:35);
+*`File I/O function not allowed in user SQL: read_csv()` (3924-3962 plus `database.DeniedExtensionFunctions`, verbatim); dynamic-SQL functions (4008);
+side-effect functions (read_statements.go:202); `histogram(` as a table; a string literal as a table; an invalid quoted identifier as a table.
+
+All checks run on masked text, so words inside literals never match. Masking (`sql/mask.go`) replaces string literals with `__STR_n__` and quoted identifiers with
+`__IDENT_n__`, and understands `''`, `E''`, dollar quotes and comments. Port it first, with Go's `mask*_test.go` cases; sections 5 and 6 depend on it.
+More texts [O]: `SQL query exceeds maximum length (10000 characters; query.max_sql_length)`; `SQL query must not contain a NUL byte`; `Nested block comments are not allowed`;
+`backticks are not identifier quotes in DuckDB; quote identifiers with double quotes ("name")`; `SQL must not contain the reserved sequences __STR_, __IDENT_ or __FROM_MASK_ outside a string literal or quoted identifier`;
+`Unicode-escaped identifiers and strings (U&"...") are not allowed`; `Dynamic SQL function not allowed in user SQL: query()`; `Function not allowed in user SQL: getvariable`; `Table function not allowed in user SQL: histogram()`;
+`String literal not allowed in table position (replacement scans are disabled); reference a table by name`. One trailing `;` is accepted [O].
+`DESCRIBE db.table` passes validation but is not rewritten, so it fails in DuckDB with a 400 [O]. Keep that.
+
+## 5. Transform to read_parquet (query.go:4047-5776)
+
+Skipped if the SQL contains `read_parquet`, or has neither `from` nor `join`. Steps [R]:
+
+1. `regexp_replace`/`regexp_extract` URL-domain patterns → `CASE … split_part` (regex_rewriter.go).
+2. `time_bucket` and `date_trunc` → integer arithmetic (550, 656). `INTERVAL '1 hour'` becomes [O]
+   `make_timestamptz(946857600000000 + ((epoch_us(time) - 946857600000000) // 3600000000 - CASE WHEN (epoch_us(time) - 946857600000000) % 3600000000 < 0 THEN 1 ELSE 0 END) * 3600000000)`. Months are left alone, as are columns containing `(`.
+3. Move `col <> ''` ahead of `LIKE` (like_optimizer.go).
+4. Mask literals, then mask `FROM` inside `extract/substring/trim/overlay` and `IS [NOT] DISTINCT FROM`; strip comments.
+5. Collect CTE names and aliases (458; table_alias.go).
+6. Replace table refs in this order: comma joins, `FROM db.t`, `JOIN db.t`, `FROM t`, `JOIN t` (regexes at 84-104, verbatim). Skip CTE names, function calls,
+   and `read_parquet*`, `information_schema*`, `pg_*`, `duckdb_*`. Each ref becomes a NUL sentinel and all are expanded at the end (deferred_refs.go), so emitted paths are never rescanned.
+7. Unmask.
+
+Emission [O]: `read_parquet('<glob>', hive_partitioning=false, union_by_name=true)`, or a list with the **schema anchor first**: `read_parquet(['<anchor>', '<path>', …], …)`.
+**Never drop `union_by_name`**: the anchor may hold the narrowest type, and without it DuckDB silently casts. Quotes in paths are doubled.
+A ref whose name is used as a qualifier gets `AS "name"` (comma joins: [O]).
+During a compaction, wrap as `(SELECT * EXCLUDE (__arc_file) FROM read_parquet(…, filename='__arc_file') WHERE __arc_file NOT IN (…))` [R].
+
+Glob: `<root><db>/<m>/**/*.parquet` (storage/util.go:178). `_`-prefixed databases are refused.
+
+Transform cache: 16 shards by FNV-1a, 10,000 entries, 60 s TTL, no LRU (a full shard drops up to 10 expired entries, else does not store).
+Key `[headerDB:]<epoch>:<open-compactions generation>:<sql>`. Not stored when the result is volatile, the SQL is over 10,000 bytes, or the volume folds names (4069-4160; sql_transform_cache.go) [R].
+
+## 6. Partition pruning (`pruning/`) [R; results O]
+
+**Reading time bounds** (time_bounds.go:101). Only when the statement has exactly one `FROM`, one `WHERE`, no JOIN/UNION/INTERSECT/EXCEPT/WITH, no subselect, no comma join and
+no top-level `OR`. Each top-level `AND` term may be `time OP operand`, `operand OP time` or `time BETWEEN a AND b`. Operands: string or TIMESTAMP literals,
+`epoch_ms/make_timestamp/to_timestamp(n)`, `now() [± INTERVAL]` with second to month units, months clamped to month end.
+- `<=` and the BETWEEN end add 1 µs; `to_timestamp` widens by 1 s; a literal with an offset spans both readings (wall clock and applied).
+- Start only → end = now + 24 h, "assumed". End only → start = 1970-01-01, "assumed".
+
+**Paths** (partition_pruner.go:570). Every hour glob `…/YYYY/MM/DD/HH/*.parquet` from the truncated start to the end, plus one day glob `…/YYYY/MM/DD/*.parquet` per day (compacted files).
+Over 50,000 paths → no pruning. Day globs come from Go map order, so **do not pin list order across days**.
+- Assumed end: list the tree and add partitions past it (open_end.go; more than 10,000 → no pruning).
+- Keep only globs that match files. Local uses glob; object stores list parent directories with a 5 s timeout, and an unlistable day becomes `…/DD/**/*.parquet`.
+- Nothing left → use the full glob. Only with `query.empty_range_anchor_scan` on (default off, needs `stable_schema`; cmd/arc/main.go:4400) may a **proven empty** range (exact, two-sided, ≤ 7 days, standard layout, listing ≤ 2 s old) read the anchor alone. By default a 2020 range answered 200 with columns, types and `"data":[]` [O].
+- Current-hour file pruning (file_time_pruning.go:154): if the range starts in the current UTC hour, on local storage, expand that glob and drop files whose name time is before start − margin; cap 1000 files.
+
+Caches: glob 30 s, partition 60 s, 10,000 entries each, swept every 30 s. Negative entries for the live hour (now − 5 min to now) are never cached.
+Epoch = current hour, plus start and end hour for `now()` queries. Ingest and compaction bump a per-measurement generation (4096 FNV-1a stripes), which invalidates entries (publish.go).
+
+## 7. DuckDB instance
+
+**Startup order** (duckdb.go:797-1370) [R]: in-memory open with `allow_persistent_secrets=false`; pool size max_connections, idle limit 10 min; then `SET GLOBAL` memory_limit, threads, temp_directory
+(created 0700), TimeZone='UTC', parquet_metadata_cache=true, enable_external_file_cache, preserve_insertion_order; object-store extensions and secrets; optional `spatial` (the only allowed name);
+GeoParquet conversion off; ca_cert_file; then lockdown (sandbox.go:47): autoload/autoinstall off, `allowed_directories` (each with a trailing slash), `enable_external_access=false`, read back, and **fail startup if not applied**.
+
+**Execution is materialised**, not streaming: prepare → pending → execute → fetch chunk (duckdb-go `statement.go:778`). So `error('boom')` at row 900,000 is a clean 400 on JSON and Arrow [O]. Keep this.
+
+**Profile** returns `{"total_ms","planner_ms","execution_ms","rows_scanned","latency_ms"}`. Observed 54/0/54/0/0 for a 55 ms query, so planner, rows and latency look always zero here. Copy it.
+
+### 7.1 `pkg/duckdb`
+The package comments are the reference. What the port relies on, each pinned by a test there:
+- Each connection has its own C thread. The calling task waits on a pipe with `std.sys.Poll`, which frees its task slot.
+- The waiting task sends the interrupts, every 500 ms until the statement ends (as duckdb-go `context.go:77`), so one can never reach the next statement.
+- One statement per call: the shim refuses more than one, and a NUL byte. A `PIVOT` without an `IN` list, which DuckDB splits into several statements, works.
+- Releasing a pooled connection ends an open transaction. Session settings stay: use a dedicated connection for them.
+- A result is outside DuckDB's `memory_limit`, as in Go Arc. Governance's row cap is the only bound on it.
+- `Error.kind` comes from the message prefix, as in Go. `message` is DuckDB's complete text.
+- `lock_down` is a separate last step, after settings and extensions. It bounds files, not functions that change shared state. After `enable_logging` with a path outside the allowed directories, DuckDB fails every statement and ends the process when it closes, from a destructor that no handler can catch. Client SQL must pass section 4 first.
+- Nested values arrive as typed children. The query unit writes them as arrow-go `ValueStr` text (section 3.1), **not** as DuckDB's VARCHAR cast, which prints `{'x': 1}`.
+
+## 8. Errors, timeout, disconnect
+
+Text [O]: `arrow query failed: <DuckDB text>` with everything from `\n\nLINE 1:` cut. `sql/clienterr.go` [R]: at most 5 lines and 1000 characters plus `…`, storage paths replaced by `<path>`.
+
+| Condition [R unless marked] | Status |
+|---|---|
+| Parser, Binder, Catalog, Conversion, Invalid Input [these O], and the other statement classes (query_error_status.go:10) | 400 |
+| IO, HTTP, Network, Connection, Out of Memory | 503 |
+| anything else, corrupt files | 500 |
+| no files match a whole-measurement glob: `"columns":[],"types":[],"data":[]` [O] | 200 |
+| a file vanished mid-query (retention, compaction, delete) | 503, `Retry-After: 1` |
+| deadline / shutdown | 504 `Query timed out` / 503 `Server shutting down` |
+| cancelled, Arrow route | 500 `Query cancelled` |
+| transform (4532): timeout / cancelled / cold tier missing / provenance / other | 504 / 503 / 503 / 500 / 400 |
+| gate: `cluster_state_not_synced` / `replication_catch_up_in_progress` | 503, `Retry-After: 1` / `5` |
+
+Disconnect (query.go:1243, query_disconnect.go:18) [R]: every 250 ms, a non-blocking socket peek; EOF cancels the query, pending bytes stop the watch (pipelining).
+
+## 9. Config (config.go:2853-3181) [R]
+
+| Key | Default |
+|---|---|
+| database.max_connections | 2 × CPUs, clamped to 4..64 |
+| database.memory_limit / thread_count | "" / 0 (DuckDB decides) |
+| database.temp_directory / extensions | `./.tmp` / [] |
+| database.preserve_insertion_order | false |
+| database.external_file_cache | `auto` (off when storage is local only) |
+| database.allocator_background_threads | true |
+| query.timeout | 300 s (0 = none) |
+| query.cancel_on_client_disconnect | true |
+| query.slow_query_threshold_ms | 0 (off) |
+| query.max_sql_length | 10000 bytes |
+| query.file_time_pruning / _margin_seconds | true / 300 (values under 1 s are raised to 1 s) |
+| query.stable_schema / _bootstrap / _bootstrap_max_files | true / true / 500 |
+| query.empty_range_anchor_scan | false |
+| query.enable_s3_cache / s3_cache_size / s3_cache_ttl_seconds | false / 128MB / 3600 |
+| query.fresh_flush_enabled / _min_interval_ms / _max_waiters | false / 5000 / 64 (max 1024) |
+| server.max_payload_size | 1GB |
+
+Freshness (fresh_flush.go): the only value is `flush`. When off → 403 with `X-Arc-Freshness: false`, `X-Arc-Freshness-Reason: disabled` [O]. Reasons and texts: lines 42-77 and 152-409, verbatim.
+
+## 10. Needed from other units
+
+- **HTTP**: a streaming response with flush, trailers, a disconnect callback and per-request cancel; auth, RBAC batch check (`db`, `measurement`, `read`) and token info.
+- **Storage**: root and `GetStoragePath`, list one level (directories and files), recursive list, exists, name-folding guard, object-store settings and credential refresh for DuckDB secrets.
+- **Ingest**: `anchor(db, m) -> path?` (`_schema/<db>/<m>.parquet` [O]), field list, rebuild queue; `file_published(db, m, hour)`; `wait_keys_flushed(keys, interval)`; file-name time parser.
+- **Compaction/retention**: open-compactions generation and exclusion list; a read gate that delays deletes while queries run; cache invalidation calls.
+- **Tiering**: tiers per measurement, cold backend, "cold may hold data in range". **Cluster**: forward decision, gate state. **Governance**: rate limit, row cap, timeout. **Registry**: register, finish, cancel.
+
+`/api/v1/queries/*` (query_management.go) is licence-gated and needs an owner.
+
+## 11. Blood findings (all [O] unless noted)
+
+| Area | Result |
+|---|---|
+| FFI | With 14 task slots and 64 queries running on the task pool, a task forked **afterwards** did not start until it was joined, up to 3 s later. With `pkg/duckdb`, 40 running queries left `/health` answering 200 of 200 requests, also with `BLOOD_THREADS=2`. |
+| Streaming, trailers, disconnect | `pkg/http` cannot send trailers from a worker, closes the connection after a stream, and stops watching the client during execution. `pkg/server` replaces it. |
+| arrow | Map, Interval and Float16 are refused (README [R]) but Go sends Map and Interval. Write those messages ourselves, or have the shim emit IPC. `StreamWriter` cannot be drained between batches; the public `write_schema_message`, `write_dictionary_message` and `write_record_batch_message` could be used instead [R]. |
+| msgpack | Timestamp bytes match Go in all three sizes. Integers are always shortest, so write int64/uint64 with `write_raw_bytes`. |
+| Floats | Same digits as Go but `1e21`, `1e-7`, `1.0`; needs a small reformatter to Go's no-exponent form. |
+| regex | `(?i)`, `\b`, lazy groups and captures gave the expected groups on three of the patterns. The full set is untested. |
+
+Linux is untested for all of this.
+
+## 12. Slices
+
+1. Shim, pool, startup settings and lockdown; `POST /query` for SQL without tables; JSON encoder, float and decimal rules, error mapping. Goldens: section 3.1.
+2. Masking and SQL validation, with Go's test tables ported.
+3. Transform for one local table and the header database; `x-arc-database`; empty results; anchors when ingest provides them.
+4. Joins, comma joins, CTEs, aliases, `time_bucket`/`date_trunc`, LIKE and regexp rewrites.
+5. Timeout, interrupt, disconnect, streaming flush, compression, truncation.
+6. Partition pruning and its caches, then empty-range proof and current-hour file pruning.
+7. SHOW, `/measurements`, `/query/:measurement`, `/estimate`, schema routes.
+8. MessagePack.
+9. Arrow IPC with trailers, dictionary, compression, exact decimals (needs the trailer and Map/Interval decisions).
+10. Object stores, open compactions, freshness, profile.
+11. Tiering, governance, registry and cluster hooks, as those units land.

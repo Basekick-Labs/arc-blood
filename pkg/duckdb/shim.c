@@ -54,9 +54,15 @@ static void put_text(buf *b, const char *s) {
 
 /* --- text handed to Blood in two steps: length, then copy --- */
 
+/* A text is never 0, because 0 means that there is no error. */
+static char no_memory[] = "Out of Memory Error: error text";
 static uint64_t text_new(const char *s) {
     char *t = strdup(s ? s : "");
-    return (uint64_t)(uintptr_t)t;
+    return (uint64_t)(uintptr_t)(t ? t : no_memory);
+}
+static void text_free(uint64_t t) {
+    char *s = (char *)(uintptr_t)t;
+    if (s != no_memory) free(s);
 }
 uint64_t arc_duck_text_len(uint64_t t) { return t ? strlen((char *)(uintptr_t)t) : 0; }
 void arc_duck_text_take(uint64_t t, uint8_t *out, size_t cap) {
@@ -64,7 +70,7 @@ void arc_duck_text_take(uint64_t t, uint8_t *out, size_t cap) {
     if (!s) return;
     size_t n = strlen(s);
     if (cap && n) memcpy(out, s, n < cap ? n : cap);
-    free(s);
+    text_free(t);
 }
 
 /* --- databases, connections and the pool --- */
@@ -249,16 +255,48 @@ static void result_destroy(arc_result *r) {
     free(r);
 }
 
-/* Runs one statement to the end; DuckDB refuses text that holds more than one. */
+/* Whether the text has a semicolon before its end. One in a literal counts too. */
+static bool has_inner_semicolon(const char *sql) {
+    const char *s = strchr(sql, ';');
+    return s && s[strspn(s, "; \t\r\n")] != 0;
+}
+
+static arc_result *run_prepared(duckdb_prepared_statement st, uint64_t *err);
+
+/* Runs one statement to the end and refuses more than one. DuckDB itself turns a PIVOT without an
+ * IN list into several statements, of which the last one has the result. */
 static arc_result *run(duckdb_connection conn, const char *sql, uint64_t *err) {
+    duckdb_extracted_statements all = NULL;
+    arc_result *r = NULL;
+    idx_t n = duckdb_extract_statements(conn, sql, &all);
+    if (n == 0) {
+        const char *why = duckdb_extract_statements_error(all);
+        *err = text_new(why ? why : "Invalid Input Error: no statement");
+    } else if (n > 1 && has_inner_semicolon(sql)) {
+        *err = text_new("Invalid Input Error: only one statement is allowed");
+    } else {
+        for (idx_t i = 0; i < n && !*err; i++) {
+            duckdb_prepared_statement st = NULL;
+            result_destroy(r);
+            r = NULL;
+            if (duckdb_prepare_extracted_statement(conn, all, i, &st) != DuckDBSuccess) {
+                *err = text_new(duckdb_prepare_error(st));
+            } else {
+                r = run_prepared(st, err);
+            }
+            if (st) duckdb_destroy_prepare(&st);
+        }
+    }
+    if (all) duckdb_destroy_extracted(&all);
+    return r;
+}
+
+static arc_result *run_prepared(duckdb_prepared_statement st, uint64_t *err) {
     arc_result *r = calloc(1, sizeof *r);
     if (!r) { *err = text_new("Out of Memory Error: result"); return NULL; }
-    duckdb_prepared_statement st = NULL;
     duckdb_pending_result p = NULL;
     bool ok = false;
-    if (duckdb_prepare(conn, sql, &st) != DuckDBSuccess) {
-        *err = text_new(duckdb_prepare_error(st));
-    } else if (duckdb_pending_prepared(st, &p) != DuckDBSuccess) {
+    if (duckdb_pending_prepared(st, &p) != DuckDBSuccess) {
         *err = text_new(duckdb_pending_error(p));
     } else if (duckdb_execute_pending(p, &r->r) != DuckDBSuccess) {
         *err = text_new(duckdb_result_error(&r->r));
@@ -273,7 +311,6 @@ static arc_result *run(duckdb_connection conn, const char *sql, uint64_t *err) {
         if (!ok) *err = text_new("Out of Memory Error: result types");
     }
     if (p) duckdb_destroy_pending(&p);
-    if (st) duckdb_destroy_prepare(&st);
     if (!ok) { result_destroy(r); return NULL; }
     return r;
 }
@@ -340,7 +377,7 @@ static void conn_free(arc_conn *c) {
     pthread_mutex_unlock(&c->mu);
     pthread_join(c->thread, NULL);
     result_destroy(c->res);
-    free((char *)(uintptr_t)c->err);
+    text_free(c->err);
     free(c->sql);
     duckdb_disconnect(&c->conn);
     pthread_mutex_destroy(&c->mu);
@@ -478,6 +515,8 @@ int32_t arc_duck_connect(uint64_t id, uint64_t *out, uint64_t *err) {
 void arc_duck_release(uint64_t h) {
     arc_conn *c = (arc_conn *)(uintptr_t)h;
     arc_db *db = c->db;
+    /* An open or failed transaction must not reach the next user. Without one this is an error. */
+    if (c->pooled) duckdb_query(c->conn, "ROLLBACK", NULL);
     pthread_mutex_lock(&db->mu);
     bool keep = c->pooled && !db->closing;
     if (keep) {
