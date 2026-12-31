@@ -11,8 +11,8 @@ fn new_slot(fd: i32, gen: u32, now: u64, o: Options) -> Slot {
     Slot {
         fd, gen, stage: .Head, conn: http.Conn.open(http_config(o), now), req: .None, known: false, body: std.bytes.Bytes.new(), head: .None,
         head_end: 0, keep: true, http10: false, head_only: false, unread: false, watch: false, held: std.sys.Interest.empty(),
-        tx: std.bytes.Bytes.new(), sent: 0, opened_ms: now, answered: false, quiet: true, until_ms: after(now, o.read_ms), write_until_ms: NEVER,
-        auth_from_ms: 0, pending: .None,
+        tx: std.bytes.Bytes.new(), sent: 0, next: std.bytes.Bytes.new(), opened_ms: now, answered: false, quiet: true, until_ms: after(now, o.read_ms), write_until_ms: NEVER,
+        auth_from_ms: 0, pending: .None, due: false,
     }
 }
 
@@ -32,10 +32,10 @@ fn drop_slot(move s: Slot) needs { std.sys.Net } {
 }
 
 /// Queues an answer. The connection stays open only when the request and the answer allow it.
-fn queue(mut s: Slot, r: Response, t: Turn, o: Options, bare: bool) {
+fn queue(mut s: Slot, move r: Response, t: Turn, o: Options, bare: bool) {
     let keep = s.keep && !r.close && !s.unread && !t.stopping
     if s.tx.len() == s.sent { s.write_until_ms = after(t.now, o.write_ms) }
-    write_answer(mut s.tx, r, t.date, Framing { keep, bare, head_only: s.head_only, http10: s.http10 })
+    s.next = write_answer(mut s.tx, move r, t.date, Framing { keep, bare, head_only: s.head_only, http10: s.http10 })
     s.answered = true
     if keep { next_request(mut s, t, o) } else { s.stage = .Last }
 }
@@ -62,12 +62,20 @@ priv fn next_request(mut s: Slot, t: Turn, o: Options) {
 
 /// Moves a connection as far as it can go now. False means it must be closed.
 fn drive(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: Options) -> bool needs { Handler, Gate, std.sys.Net } {
+    // One connection may not keep the loop from the others, however fast its client is.
+    let bytes: u64 = 0
+    let steps: u64 = 0
     while true {
         while s.sent < s.tx.len() {
             match write_raw(s.fd, s.tx, s.sent) {
                 .Moved { n } => {
                     s.sent += n
+                    bytes += n
                     s.write_until_ms = after(t.now, o.write_ms)
+                    if bytes >= MAX_BYTES && s.sent < s.tx.len() {
+                        shop.again(id)
+                        return true
+                    }
                 }
                 .Blocked => return true
                 _ => return false
@@ -76,6 +84,16 @@ fn drive(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: Options) 
         // A large answer must not keep its memory while the connection is quiet.
         if s.tx.len() > 65_536 { s.tx = std.bytes.Bytes.new() } else { s.tx.clear() }
         s.sent = 0
+        if !s.next.is_empty() {
+            s.tx = std.mem.take(mut s.next)
+            continue
+        }
+        // Only here, where nothing is left to write.
+        if bytes >= MAX_BYTES || steps == MAX_STEPS {
+            shop.again(id)
+            return true
+        }
+        steps += 1
         match s.stage {
             .Last => {
                 if !s.unread { return false }
@@ -98,6 +116,10 @@ fn drive(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: Options) 
     }
     true
 }
+
+/// What one connection may do in one round: bytes to write, and stages to pass (three for a request).
+const MAX_BYTES: u64 = 1_048_576
+const MAX_STEPS: u64 = 48
 
 /// Takes what the worker finished. False while it is still busy.
 priv fn collect(mut s: Slot, t: Turn, o: Options) -> bool {
@@ -164,7 +186,7 @@ priv fn read_head(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: 
                 // The token is checked before any of a body that is still on its way.
                 s.stage = .Auth
                 s.auth_from_ms = t.now
-                hand_out(mut s, id, shop, true)
+                hand_out(mut s, id, shop, t, true)
             }
         }
     }
@@ -201,14 +223,16 @@ priv fn dispatch(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: O
     }
     put_request(mut s, move req)
     s.stage = .Working
-    hand_out(mut s, id, shop, false)
+    hand_out(mut s, id, shop, t, false)
 }
 
-priv fn hand_out(mut s: Slot, id: u64, shop: Shop, head_only: bool) {
+priv fn hand_out(mut s: Slot, id: u64, shop: Shop, t: Turn, head_only: bool) {
     let .Some(req) = std.mem.take(mut s.req) else { return }
     let done = std.sync.Channel.new<Done>(1)
     let out = done.sink()
     let cancel = req.cancel.share()
+    // The moment at which open requests are cancelled has passed.
+    if t.cancelled { cancel.cancel(.Stopping) }
     if std.mem.replace(mut s.pending, .Some(Pending { done: move done, cancel: move cancel })) is .Some(old) { drop_pending(move old, .None) }
     // Bytes that are already here belong to the next request: the client is still there.
     s.watch = !head_only && !s.conn.owed()
@@ -248,7 +272,8 @@ fn on_readable(mut s: Slot, t: Turn, o: Options) -> bool needs { std.sys.Net } {
         }
         .Blocked => true
         .Ended => if s.stage is .Working {
-            // It may only have closed its sending side, so the answer is still written.
+            // It may only have closed its sending side, so the answer is still written. Go Arc
+            // cancels the query in this case too.
             s.watch = false
             s.keep = false
             if s.pending is .Some(p) { p.cancel.cancel(.ClientGone) }
