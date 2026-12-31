@@ -352,14 +352,14 @@ Role gate and compactor lease (503 bodies `A/compaction.go:100-116`, plus `role_
 - `view("db/measurement/")` gives an `OpenView`:
   - `excluded`: storage keys. Once a job's output is in storage, these are its inputs, until `finish`. A file that the job was given but did not merge is not among them. When the output has another size than the manifest records and all inputs are there, it is the output, since recovery would delete it.
   - `changes`: goes up when a job of the measurement is over.
-  - `refuse`: set when rows may count twice and nobody can tell which. The query answers 503 with this text. It ends by itself, and the log has the text once. The reasons: `sync` has not run yet, a manifest cannot be read (see below), or storage does not answer about a job's files. The first of these is logged by `run_background`, which gives the reason with `not_ready`.
+  - `refuse`: set when rows may count twice and nobody can tell which. The query answers 503 with this text. It ends by itself, and the log has the text once. The reasons: `run_background` has not let queries read yet, a manifest cannot be read (see below), or storage does not answer about a job's files. The first of these is logged by `run_background`, which gives the reason with `not_ready`.
 - A query takes the view, lists the files, and takes the view again. If they differ, it repeats that. See `Readers`.
 - `is_open` says that an answer must not be cached. `generation` is for a cache of planned statements.
 - `run_in_child` calls `begin` and `finish`. It chooses the name of the output and sends it as `output_name`, so that queries know it before the file exists.
-- `sync(hold)` reads all manifests, at the start and after each recovery. It needs a hold because a child of an earlier server can still publish, and the first hold waits for such children. Until then queries of stored tables are refused. A child stops by itself soon after its server is gone, unless it hangs in a disk call.
+- `sync(hold)` reads all manifests, at the start and after each recovery. It needs a hold because a child of an earlier server can still publish, and the first hold waits for such children. A child stops by itself soon after its server is gone, unless it hangs in a disk call.
 - `unread()` counts the manifests that cannot be read, for the metric `arc_compaction_open_jobs_unresolved`.
 
-**`run_background(root)`** is the background task of the server. It keeps jobs by hand away until the server ends, takes a hold of everything and calls `sync`. While an earlier server's child or a job by hand still runs, or another task has files, it tries again, about once a second. Queries of stored tables get 503 with the reason meanwhile, and the log has it each time it changes.
+**`run_background(root)`** is the background task of the server. It keeps jobs by hand away until the server ends, takes a hold of everything, calls `sync` and then `let_queries_read`. Nothing else calls that, so queries only read while no job by hand can start. While an earlier server's child or a job by hand still runs, or another task has files, it tries again, about once a second. Queries of stored tables get 503 with the reason meanwhile, and the log has it each time it changes.
 
 **`Readers`** knows the queries that run, so that no compaction job deletes a file that one of them reads. The app provides `Readers.Live(limit)` once, with the time limit of queries.
 
