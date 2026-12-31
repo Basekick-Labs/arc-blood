@@ -22,7 +22,7 @@ With each entry: size, number of rows, time of the newest row, and since when.
 
 **One rule carries the rest: a hot file whose key is `cold` or `removing` never counts**, wherever it comes from. Queries leave it out, and so does everybody else who lists hot files to rewrite, delete or copy them. An object without a `cold` entry never counts either.
 
-**Why not in `arc.db`:** the list belongs to the files. Who copies, restores or loses the data directory does the same to the list, so the two always tell of the same moment. An old or lost `arc.db` cannot make rows count twice or vanish. It is also how `arc compact` by hand knows.
+**Why not in `arc.db`:** the list belongs to the files. Who copies, restores or loses the data directory does the same to the list, so the two always tell of the same moment. A key always names the same bytes: a file is never changed, only replaced by one with another name, and a second upload writes the same content. So what DuckDB remembers of an object stays right. An old or lost `arc.db` cannot make rows count twice or vanish. It is also how `arc compact` by hand knows.
 
 - **Changing a list** is one `Storage.write`: a new file, synced, renamed, and the directory synced. So a change is there as a whole or not at all, for all files of the table together.
 - **One lock per table.** Whoever changes an entry has the hold of the files first and then takes the lock, reads the entry, and names the state that it expects. If the entry has another one, nothing is changed. `Cold` changes inside the lock. Nobody has two of these locks.
@@ -34,7 +34,7 @@ With each entry: size, number of rows, time of the newest row, and since when.
 - **A list that cannot be read:** queries of this table answer 503, and nobody changes its files.
 - `tier_files` in `arc.db`, with Go Arc's columns, is a copy for the routes and for Go Arc. Nothing here decides by it. It may lag, but never names a file as cold that is not: a file that becomes cold is written to the list first and then to the copy, and one that leaves cold is taken out of the copy first. At the start it is made anew from the lists, after the comparison in section 5.
 
-**Queries do not read the lists.** `tiering.Cold` holds them in memory, as a map by table. It is filled before queries may read. `view("db/measurement/")` gives the files, a number that goes up with each change, and a reason to refuse. A query fixes its files as today, in a loop until nothing changed: both views, the hot list, both views again. It adds the cold files before it decides that a table is empty.
+**Queries do not read the lists.** `tiering.Cold` holds them in memory, as a map by table. It is filled before queries may read. `view("db/measurement/")` gives the files, a number that goes up with each change, and a reason to refuse. A query fixes its files as today, in a loop until nothing changed: both views, the hot list, both views again. A file in the view has key, size, number of rows and the time of its newest row. `names()` gives all databases and measurements with cold files. The query adds the cold files before it decides that a table is empty.
 So one change of `Cold` is the switch, in one step.
 
 **The other units** learn of it through one service, which `pkg/compaction` declares and this unit provides, so that compaction does not depend on tiering:
@@ -123,7 +123,7 @@ A crash before 3: the object counts, and the hot copy is deleted later. After 3:
 | hot | moved | the hot file is back and counts; the object is not in the list, and the next move writes over it |
 | hot | compacted, and the output moved | the old files count, the output does not |
 | `cold` | still there | counts |
-| `cold` | deleted, or moved back | the object is missing: 503 for this table, naming the files, until the operator gives them up with `POST /api/v1/tiering/reconcile` |
+| `cold` | deleted, or moved back | the object is missing. A query whose object is gone starts again with new views, twice at most, since the file can have been taken out meanwhile. If it stays missing: 503 for this table, naming the files, until the operator gives them up with `POST /api/v1/tiering/reconcile` |
 
 An older or lost **`arc.db`** changes nothing about the files. Policies and `tier_stays` are then the old ones; the routes' copy is written anew.
 
@@ -148,7 +148,16 @@ A newer `arc.db` beside an older data directory can ask for a decision that is n
 
 **Changing to Go Arc:** best move everything back first. Otherwise Go Arc can take over the directory after a clean stop, when `status` showed no open moves, no leftovers and no table that waits for a decision; the copy in `arc.db` is then up to date. The stop writes to the log whether that is so. After a kill, start this server once more and stop it cleanly. To be tested with Go Arc once files are moved.
 
-**Backup and restore.** No round and no removal runs meanwhile. A backup copies the lists of a database under the same hold as its files, and names the number of cold files, which it does not contain. A restore with `replace` puts the backup's lists in place with its files; objects that are in no list any more get a `removing` entry. `merge` treats `cold` files as files of their day in its check for double rows. `merge` and `append` skip a file whose key is `cold`, refuse one whose key is `removing` or undecided, and name the `cold` files of the backup whose object is missing. Until the backup unit does this, it refuses both while there are lists with `cold` entries.
+**Backup and restore.** A backup reads `hidden`, links the data files and copies the lists under one hold of everything, so they match. It names the number of cold files, which it does not contain. Moves and removals can go on afterwards. An object that is deleted later is missing for that backup.
+
+A restore first asks this unit for a **pause**: no new round and no removal starts, and it waits, with a limit, until none runs and no delete is unclear. It asks before it takes a hold, and nobody waits for the pause with a hold. Then, with `replace`:
+
+- An entry `cold` whose object is missing refuses the restore, before anything is changed, and names the files.
+- The backup's lists go into the restore's journal with its files, so both arrive in one step, also after a kill. The next start finishes the journal before this unit loads the lists.
+- A key that has an entry now and none in the backup's list gets one: `returned` when the restore brings a hot file with this key, because that file has to count; `removing` when it does not.
+- On a running server `Cold` is loaded again under the restore's hold, before `OpenJobs` opens.
+
+`merge` treats `cold` files as files of their day in its check for double rows. `merge` and `append` skip a file whose key is `cold`, refuse one whose key is `removing` or undecided, and name the `cold` files of the backup whose object is missing. Until the backup unit does this, it refuses both while a list has any entry; `entries(database)` counts them.
 
 **Known limits:** single files or directories put back by hand; a copy of the data directory that was made while the server ran.
 
@@ -173,7 +182,7 @@ All routes need admin and the license, except for moving back and `status`, whic
 |---|---|
 | storage | the S3 layer for `.Cold` with `OutcomeUnknown` and `settle` |
 | compaction | the service `Elsewhere` and its three uses; `wait_for_queries`; recovery when an old file is in `keys`; the refusal of a job by hand |
-| query | the cold view in `fixed_files`; S3 names in the file list; a DuckDB secret for the prefix. Without partition pruning, each query of a moved table reads the footer of every cold file |
+| query | the cold view in `fixed_files`; S3 names in the file list; `httpfs` in the build, and before the lockdown a secret and an allowed directory for the prefix alone; no key, bucket or endpoint in an answer or a log line. Without partition pruning, each query of a moved table reads the footer of every cold file |
 | lifecycle | section 3 in DELETE, retention, the deletion of a database and the lists of names |
 | ingest | the mark of a complete anchor |
 | backup | the end of section 5 |
@@ -182,14 +191,14 @@ All routes need admin and the license, except for moving back and `status`, whic
 
 Each step is a PR that changes nothing for a server without cold storage.
 
-1. Tables in `arc.db`, policies and their routes, `status`, `files`, `stats`, `scan`, `dry_run`.
+1. Policies and their routes, then `status`, `files`, `stats`, `scan`. With `tiered_storage.enabled` alone, as in Go Arc, nothing can move: `migrate` answers 409. `tiered_storage.cold.enabled` stops the start until step 7.
 2. The lists, `Cold`, its use in queries and in `hidden`, and 503 for tables that cannot be read. Tested with a second local store as `.Cold`.
 3. Section 5: owner, clones, taking over.
 4. Moves, with a process that is killed after each write.
 5. Taking out of cold: retention, DELETE, databases. Backup and restore.
 6. Moving back.
-7. S3 in the server, then `tiered_storage.enabled` no longer stops the start.
+7. S3 in the server, then `tiered_storage.cold.enabled` no longer stops the start.
 
-Moves (4) wait until the S3 store runs in the server. Step 1 and `dry_run` can come first.
+Moves (4) wait until the S3 store runs in the server. `dry_run` needs a cold store too, and comes with step 2.
 
 Tests that decide: each line of the tables in sections 1, 2 and 5; a crash model where everything that was not synced is lost; queries that count rows without a pause while files move; compaction, DELETE, retention and the deletion of a database against a move of the same day; an S3 that loses answers of uploads and deletes; a full disk and a locked `arc.db`.
