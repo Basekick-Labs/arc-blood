@@ -1,0 +1,268 @@
+/// Schema files made from data files.
+namespace ingest
+
+priv const MICROS: arrow.DataType = .Timestamp { unit: .Microsecond, timezone: .None }
+
+priv fn made(name: str, move t: arrow.DataType) -> SchemaColumn { SchemaColumn { name: name.clone(), data_type: move t } }
+
+/// Stores a file with these columns, and `time`.
+priv fn data_file(key: str, columns: [SchemaColumn]) needs { storage.Storage } fails { storage.Error, parquet.Writer.Error } {
+    let a = Anchor { fields: [made("time", utc_micros())] }
+    for c in columns { a.fields.push(c.clone()) }
+    storage.Storage.write(.Hot, key, encode_anchor(a)?)?
+}
+
+priv fn stored_schema(measurement: str) -> str needs { storage.Storage } {
+    let .Ok(.Some(bytes)) = try read_object(anchor_key("db", measurement)) else { return "none" }
+    let .Some(a) = decode_anchor(bytes) else { return "damaged" }
+    "${std.text.join(["${c.name} ${sql_name(c.data_type)}" for c in a.fields], ", ")}${if a.complete { " complete" } else { "" }}"
+}
+
+/// Runs `body` beside the worker.
+priv fn beside_worker(body: () -> str) -> str needs { Rebuilds, std.tasks.Tasks } {
+    scope {
+        let bg = fork { scope { Rebuilds.run() } }
+        let r = body()
+        std.tasks.scope_token().cancel()
+        bg.join_ok()
+        r
+    }
+}
+
+priv fn ordered(measurement: str) -> str needs { Rebuilds, storage.Storage, std.tasks.Tasks } {
+    let r = Rebuilds.order("db", measurement)
+    nap(300)
+    "$r ${stored_schema(measurement)}"
+}
+
+priv fn sampled(keys: [str], most: u64) -> str {
+    let (got, all) = sample_files("db/m/", keys, most)
+    "${std.text.join([k[13..k.len() - 8].clone() for k in got], " ")} $all"
+}
+
+test "with too many files the newest days are asked first, and merged files before others" {
+    let keys: Vec<str> = []
+    for d in [10u64, 11, 12] {
+        if d != 12 { keys.push("db/m/2023/11/$d/m_1_daily.parquet") }
+        keys.push("db/m/2023/11/$d/05/m_2_compacted.parquet")
+        for h in ["05", "06"] { for k in [1u64, 2] { keys.push("db/m/2023/11/$d/$h/m_$k.parquet") } }
+    }
+    assert sampled(keys, 1) == "12/05/m_2_compacted false"
+    assert sampled(keys, 7) == "12/05/m_2_compacted 12/06/m_2 12/05/m_2 11/m_1_daily 11/06/m_2 11/05/m_2 10/m_1_daily false"
+    assert sampled(keys, 16).ends_with("10/m_1_daily 10/06/m_2 10/05/m_2 false") && sampled(keys, 17).ends_with(" true")
+    assert sample_files("db/m/", ["db/m/.x.parquet", "db/m/a.parquet.tmp", "db/m/top.parquet"], 5) == (["db/m/top.parquet"], true)
+    assert retry_after(1) == MINUTE_NS && retry_after(3) == 4 * MINUTE_NS && retry_after(7) == 60 * MINUTE_NS && retry_after(400) == 60 * MINUTE_NS
+}
+
+test "a schema file is made from what the data files have" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Hot } { provide { Schemas.Live(true) } { provide { Rebuilds.Live(RebuildOptions {}) } {
+        let price: arrow.DataType = .Decimal128 { precision: 20, scale: 4 }
+        // Each pair of files disagrees about `v`; the older one is first here.
+        let pairs: Vec<(str, arrow.DataType, arrow.DataType)> = [("wide", .Int64, .Float64), ("dec", price.clone(), .Float64), ("text", .Int64, .Utf8), ("odd", price.clone(), .Int64)]
+        for (m, a, b) in pairs {
+            data_file("db/$m/2023/11/14/22/a.parquet", [made("v", a.clone()), made("b", .Int8)])?
+            data_file("db/$m/2023/11/15/22/b.parquet", [made("v", b.clone()), made("a", MICROS.clone())])?
+        }
+        data_file("db/names/2023/11/14/22/a.parquet", [made("Temp", .Int64), made("temp_1", .Int64)])?
+        data_file("db/names/2023/11/14/22/b.parquet", [made("temp", .Float64)])?
+        data_file("db/kinds/a.parquet", [made("i", .Int8), made("s", .Int16), made("f", .Float32), made("ms", .Timestamp { unit: .Millisecond, timezone: .None }), made("nz", .Timestamp { unit: .Nanosecond, timezone: .Some("UTC") }), made("bin", .Binary), made("d", .Date32)])?
+        data_file("db/unknown/a.parquet", [made("u", .UInt64), made("ns", .Timestamp { unit: .Nanosecond, timezone: .None }), made("t", .Time64 { unit: .Microsecond }), made("k", .Int64)])?
+        data_file("db/broken/a.parquet", [made("k", .Int64)])?
+        storage.Storage.write(.Hot, "db/broken/b.parquet", b"PAR1 no footer PAR1")?
+        storage.Storage.write(.Hot, "db/empty/b.parquet", [])?
+        beside_worker({ => std.text.join([ordered(m) for m in ["wide", "dec", "text", "odd", "names", "kinds", "unknown", "broken", "empty", "missing"]], "\n") })
+    } } }
+    assert r == std.text.join([
+        "Rebuild.Queued time TIMESTAMP WITH TIME ZONE, a TIMESTAMP, b TINYINT, v BIGINT complete",
+        "Rebuild.Queued time TIMESTAMP WITH TIME ZONE, a TIMESTAMP, b TINYINT, v DECIMAL(20,4) complete",
+        "Rebuild.Queued time TIMESTAMP WITH TIME ZONE, a TIMESTAMP, b TINYINT, v BIGINT complete",
+        "Rebuild.Queued time TIMESTAMP WITH TIME ZONE, a TIMESTAMP, b TINYINT, v BOOLEAN complete",
+        "Rebuild.Queued time TIMESTAMP WITH TIME ZONE, temp BIGINT, temp_1 BIGINT complete",
+        "Rebuild.Queued time TIMESTAMP WITH TIME ZONE, bin BLOB, d DATE, f FLOAT, i TINYINT, ms TIMESTAMP, nz TIMESTAMP WITH TIME ZONE, s SMALLINT complete",
+        "Rebuild.Queued time TIMESTAMP WITH TIME ZONE, k BIGINT",
+        "Rebuild.Queued time TIMESTAMP WITH TIME ZONE, k BIGINT",
+        "Rebuild.Queued none",
+        "Rebuild.Queued none",
+    ], "\n")
+}
+
+test "a stored schema keeps its order and columns, and only an order replaces a damaged one" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Hot } { provide { Schemas.Live(true) } { provide { Rebuilds.Live(RebuildOptions {}) } {
+        for m in ["has", "bad"] { data_file("db/$m/a.parquet", [made("a", .Int64), made("b", .Float64)])? }
+        storage.Storage.write(.Hot, anchor_key("db", "has"), encode_anchor(Anchor { fields: [made("time", utc_micros()), made("z", .Int64), made("B", .Int64)] })?)?
+        storage.Storage.write(.Hot, anchor_key("db", "bad"), b"damaged")?
+        beside_worker({ =>
+            let has = ordered("has")
+            Rebuilds.wanted("db", "bad")
+            nap(300)
+            let before = stored_schema("bad")
+            let after = ordered("bad")
+            let kept: Vec<str> = []
+            let .Ok(all) = try storage.Storage.list_keys(.Hot, "_schema/db/") else { return "no list" }
+            for k in all {
+                if k.contains("damaged-") && (try storage.Storage.read(.Hot, k)) is .Ok(b) { kept.push(std.text.from_utf8_lossy(b)) }
+            }
+            "$has | $before | $after | $kept"
+        })
+    } } }
+    assert r == "Rebuild.Queued time TIMESTAMP WITH TIME ZONE, z BIGINT, B BIGINT, a BIGINT complete | damaged | Rebuild.Queued time TIMESTAMP WITH TIME ZONE, a BIGINT, b DOUBLE complete | [damaged]"
+}
+
+test "the complete mark waits for files that are being written" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Hot } { provide { Schemas.Live(true) } { provide { Rebuilds.Live(RebuildOptions {}) } {
+        data_file("db/cpu/a.parquet", [made("a", .Int64)])?
+        beside_worker({ =>
+            Schemas.storing("db", "cpu", "db/cpu/b.parquet")
+            let first = ordered("cpu")
+            // One that began later does not count.
+            Schemas.storing("db", "cpu", "db/cpu/c.parquet")
+            Schemas.written("db", "cpu", "db/cpu/b.parquet", [made("time", utc_micros()), made("b", .Int64)], true)
+            Schemas.save("db", "cpu")
+            "$first | ${stored_schema("cpu")}"
+        })
+    } } }
+    assert r == "Rebuild.Queued time TIMESTAMP WITH TIME ZONE, a BIGINT | time TIMESTAMP WITH TIME ZONE, a BIGINT, b BIGINT complete"
+}
+
+test "a rebuild ends without a result while its database is deleted or the store fails" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Hot } { provide { Schemas.Live(true) } {
+        let columns = [made("a", .Int64)]
+        let .Go { since } = Schemas.rebuild_begins("db", "cpu") else { fail std.NotFound {} }
+        let _ = Schemas.hold("DB", 0)
+        let held = "${Schemas.rebuild_begins("db", "cpu")} ${Schemas.rebuilt("db", "cpu", since, columns, true, false)}"
+        Schemas.release("db", true)
+        let after = "${Schemas.rebuilt("db", "cpu", since, columns, true, false)} ${stored_schema("cpu")}"
+        let .Go { since: now } = Schemas.rebuild_begins("db", "cpu") else { fail std.NotFound {} }
+        "$held | $after | ${Schemas.rebuilt("db", "cpu", now, columns, true, false)}"
+    } }
+    assert r == "RebuildStart.Held Rebuilt.Deleted | Rebuilt.Deleted none | Rebuilt.Stored"
+}
+
+test "orders are told apart, and queries wait after a failure" {
+    provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Hot } { provide { Schemas.Live(true) } {
+        provide { Rebuilds.Live(RebuildOptions { on: false }) } { assert Rebuilds.order("db", "a") is .Off }
+        provide { Rebuilds.Live(RebuildOptions {}) } {
+            assert Rebuilds.order("db", "a") is .Queued && Rebuilds.order("db", "a") is .Running
+            for i in 1..MOST_QUEUED { assert Rebuilds.order("db", "m$i") is .Queued }
+            assert Rebuilds.order("db", "last") is .Full
+        }
+        let j = Jobs { known: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(KEY)), queue: [] }
+        assert j.add("db", "a", false, 5) is .Queued && j.queue.len() == 1
+        j.queue.clear()
+        let all = j.known.values_view_mut()
+        all[0].busy = false
+        all[0].next_at = 10
+        assert j.add("db", "a", false, 9) is .Queued && j.queue.is_empty()
+        assert j.add("db", "a", true, 9) is .Queued && j.queue.len() == 1
+    } }
+}
+
+/// A store in which a delete of the database begins while the schema file is being written.
+priv layer FlushStore.HeldMeanwhile: FlushStore needs { FlushStore, std.tasks.Tasks } {
+    fn put(key: str, body: [u8]) fails { storage.Error } {
+        nap(5)
+        FlushStore.put(key, body)?
+    }
+    ..
+}
+
+test "a delete of the database waits for a schema file that is being written" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Hot } { provide { FlushStore.HeldMeanwhile } { provide { Schemas.Live(true) } {
+        let .Go { since } = Schemas.rebuild_begins("db", "cpu") else { fail std.NotFound {} }
+        scope {
+            let bg = fork { Schemas.rebuilt("db", "cpu", since, [made("a", .Int64)], true, false) }
+            nap(2)
+            let during = "${Schemas.hold("db", 0)}"
+            let answer = bg.join_ok()
+            "$during $answer ${Schemas.hold("db", 0)}"
+        }
+    } } }
+    assert r == "Hold.Busy Rebuilt.Stored Hold.Free"
+}
+
+test "a column that only the process knows stays when the schema file disappears during a rebuild" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Hot } { provide { Schemas.Live(true) } {
+        let out: Vec<str> = []
+        for broken in [false, true] {
+            let m = if broken { "bad" } else { "gone" }
+            let key = anchor_key("db", m)
+            storage.Storage.write(.Hot, key, encode_anchor(Anchor { fields: [made("time", utc_micros()), made("a", .Int64), made("x", .Int64)], complete: true })?)?
+            let .Go { since } = Schemas.rebuild_begins("db", m) else { fail std.NotFound {} }
+            if broken { storage.Storage.write(.Hot, key, b"damaged")? } else { storage.Storage.delete(.Hot, key)? }
+            // The files were listed before this one was stored.
+            Schemas.storing("db", m, "db/$m/b.parquet")
+            Schemas.written("db", m, "db/$m/b.parquet", [made("time", utc_micros()), made("a", .Int64), made("x", .Int64)], true)
+            out.push("${Schemas.rebuilt("db", m, since, [made("a", .Int64)], true, true)} ${stored_schema(m)}")
+        }
+        std.text.join(out, " | ")
+    } }
+    assert r == "Rebuilt.Stored time TIMESTAMP WITH TIME ZONE, a BIGINT, x BIGINT complete | Rebuilt.Stored time TIMESTAMP WITH TIME ZONE, a BIGINT, x BIGINT complete"
+}
+
+/// A store that cannot take the new schema file.
+priv layer FlushStore.NoAnchors: FlushStore needs { FlushStore } {
+    fn put(key: str, body: [u8]) fails { storage.Error } {
+        if key.ends_with(".parquet") { fail storage.Error { kind: .Other, text: "disk on fire" } }
+        FlushStore.put(key, body)?
+    }
+    ..
+}
+
+test "a damaged schema file is copied once, however often the new one cannot be written" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Hot } { provide { FlushStore.NoAnchors } { provide { Schemas.Live(true) } {
+        storage.Storage.write(.Hot, anchor_key("db", "cpu"), b"damaged")?
+        let .Damaged { since } = Schemas.rebuild_begins("db", "cpu") else { fail std.NotFound {} }
+        let first = Schemas.rebuilt("db", "cpu", since, [made("a", .Int64)], true, true)
+        for _ in 0..3 { nap(1); Schemas.save("db", "cpu") }
+        "$first ${storage.Storage.list_keys(.Hot, "_schema/db/")?.len()} ${stored_schema("cpu")}"
+    } } }
+    assert r == "Rebuilt.Waiting 2 damaged"
+}
+
+/// While a schema file is written, a flush stores a file with a new column.
+priv layer FlushStore.BusyFlushes: FlushStore needs { FlushStore, std.tasks.Tasks } {
+    fn put(key: str, body: [u8]) fails { storage.Error } { nap(3); FlushStore.put(key, body)? }
+    ..
+}
+
+test "a rebuild counts as stored while flushes keep bringing new columns" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Hot } { provide { FlushStore.BusyFlushes } { provide { Schemas.Live(true) } {
+        let .Go { since } = Schemas.rebuild_begins("db", "cpu") else { fail std.NotFound {} }
+        scope {
+            // Its flush begins to write the schema file before the rebuild has its result.
+            Schemas.written("db", "cpu", "db/cpu/0.parquet", [made("time", utc_micros()), made("n0", .Int64)], true)
+            let saver = fork { Schemas.save("db", "cpu") }
+            nap(1)
+            let flushes = fork {
+                for i in 1..40 {
+                    nap(1)
+                    Schemas.written("db", "cpu", "db/cpu/$i.parquet", [made("time", utc_micros()), made("n$i", .Int64)], true)
+                }
+            }
+            let answer: Rebuilt = .Waiting
+            for _ in 0..5 { if answer is .Waiting { answer = Schemas.rebuilt("db", "cpu", since, [made("a", .Int64)], true, false); nap(5) } }
+            let text = "$answer ${stored_schema("cpu").contains(", a BIGINT")}"
+            flushes.join_ok()
+            saver.join_ok()
+            "$text ${stored_schema("cpu").contains("n39")} ${stored_schema("cpu").ends_with(" complete")}"
+        }
+    } } }
+    assert r == "Rebuilt.Stored true true true"
+}
+
+test "a rebuild that cannot write says so, also when every column is known" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Hot } { provide { FlushStore.NoAnchors } { provide { Schemas.Live(true) } {
+        let out: Vec<str> = []
+        // The file is damaged after it was read; then only the mark is missing.
+        for damaged in [true, false] {
+            let m = if damaged { "bad" } else { "unmarked" }
+            storage.Storage.write(.Hot, anchor_key("db", m), encode_anchor(Anchor { fields: [made("time", utc_micros()), made("a", .Int64)] })?)?
+            let .Go { since } = Schemas.rebuild_begins("db", m) else { fail std.NotFound {} }
+            if damaged { storage.Storage.write(.Hot, anchor_key("db", m), b"damaged")? }
+            for _ in 0..2 { out.push("${Schemas.rebuilt("db", m, since, [made("a", .Int64)], true, true)}") }
+            out.push(stored_schema(m))
+        }
+        std.text.join(out, " ")
+    } } }
+    assert r == "Rebuilt.Waiting Rebuilt.Waiting damaged Rebuilt.Waiting Rebuilt.Waiting time TIMESTAMP WITH TIME ZONE, a BIGINT"
+}

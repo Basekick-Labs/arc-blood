@@ -17,6 +17,7 @@ pub struct Enabled {
     pub audit: Option<audit.Settings>
     /// `.None` while tiering is off, or has no license.
     pub tiering: Option<tiering.Settings>
+    pub mqtt: mqtt.Settings
     /// See [[local_root]].
     pub storage_path: str
     /// The data is on S3.
@@ -49,6 +50,7 @@ fn unit_routes(mut b: server.Routes, on: Enabled) fails { server.RouteError } {
     if on.backup is .Some(_) { backup.routes(mut b)? }
     lifecycle.unit_routes(mut b, on.lifecycle)?
     if on.audit is .Some(_) { audit.routes(mut b)? }
+    mqtt.routes(mut b)?
     if on.tiering is .Some(_) { tiering.routes(mut b)? }
 }
 
@@ -65,6 +67,7 @@ fn unit_handle(mut req: server.Request) -> server.Response
         compaction_api.Requests,
         lifecycle.Requests,
         audit.Trail,
+        mqtt.Requests,
         tiering.Requests,
         backup.Requests,
         sql.Db, std.Log, std.sys.Clock, std.sys.Random,
@@ -80,6 +83,7 @@ fn unit_handle(mut req: server.Request) -> server.Response
         7 => compaction_api.Requests.handle(mut req)
         8 => lifecycle.Requests.handle(mut req)
         10 => audit.Trail.handle(mut req)
+        11 => mqtt.Requests.handle(mut req)
         12 => tiering.Requests.handle(mut req)
         _ => server.Response.error(500, "no handler for route ${req.route_id}")
     }
@@ -143,9 +147,13 @@ layer server.Observer.OfUnits(logged: bool): server.Observer needs { audit.Trail
 
 /// The anchors that ingest knows and can read. A file that it cannot decode is not among them, because
 /// it would fail every query of its measurement.
-layer query.Anchors.Known(on: bool): query.Anchors needs { ingest.Schemas, storage.Storage } {
+layer query.Anchors.Known(on: bool): query.Anchors needs { ingest.Schemas, ingest.Rebuilds, storage.Storage } {
     fn resolve(database: str, measurement: str) -> Option<str> {
-        if ingest.Schemas.anchor(database, measurement) is .None { return .None }
+        if ingest.Schemas.anchor(database, measurement) is .None {
+            // This query runs without one.
+            ingest.Rebuilds.wanted(database, measurement)
+            return .None
+        }
         match try storage.object_uri(.Hot, ingest.anchor_key(database, measurement)) { .Ok(path) => .Some(path), .Err(_) => .None }
     }
     fn is_complete(database: str, measurement: str) -> bool { if ingest.Schemas.anchor(database, measurement) is .Some(a) { a.complete } else { false } }
@@ -178,7 +186,7 @@ const MAX_PUBLIC_BODY: u64 = 65_536
 /// Puts the write-ahead log below the units, or its stand-in when it is off.
 fn with_log(start: Start, own: Option<OwnLog>, db: duckdb.Db, signals: std.sys.SignalWatcher, started_ns: u64, on: Enabled, tls_server: Option<tls.Server>)
     needs {
-        tls.Tls, license.Time, license.Gate, server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, auth.Access, sql.Db, std.Log, arc_log.Recent, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+        tls.Tls, license.Time, license.Gate, server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, auth.Access, sql.Db, std.Log, arc_log.Recent, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Signals,
         std.sys.Process, std.sys.Fs, std.sys.Random, std.tasks.Tasks, space.Native, duckdb.Native, storage.Storage, storage.WriteOutcomes, StoreKeys,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost }
@@ -195,7 +203,7 @@ fn with_log(start: Start, own: Option<OwnLog>, db: duckdb.Db, signals: std.sys.S
 /// It creates its tables in `serve_with_database`, before the first token is made.
 fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: arc_import.ImportOptions, own: Option<OwnLog>, db: duckdb.Db, signals: std.sys.SignalWatcher, started_ns: u64, on: Enabled, tls_server: Option<tls.Server>)
     needs {
-        tls.Tls, license.Time, license.Gate, server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, auth.Access, sql.Db, std.Log, arc_log.Recent, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+        tls.Tls, license.Time, license.Gate, server.Gate, server.LastLines, arc_metrics.Metrics, auth.Tokens, auth.Access, sql.Db, std.Log, arc_log.Recent, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Signals,
         std.sys.Process, std.sys.Fs, std.sys.Random, std.tasks.Tasks, space.Native, duckdb.Native, storage.Storage, storage.WriteOutcomes, StoreKeys, wal.Wal,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost }
@@ -203,6 +211,8 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
     let core = loaded.core
     let gate = std.sync.Shared.new(space.new_gate(volumes(loaded.settings, on.storage_path, on.on_s3)))
     defer space.let_go(move gate)
+    let desk = std.sync.Shared.new(mqtt.Desk.new(on.mqtt.vault.clone(), on.mqtt.max_message_bytes))
+    defer std.sync.Shared.release_with(move desk) { move d => d.close() }
     let deletes = on.lifecycle.delete.enabled && !on.on_s3
     let idle = if deletes { duckdb.open() catch { e => fail CannotStart { text: "Cannot open DuckDB: ${e.message}" } } } else { db }
     defer if deletes { duckdb.close(idle) }
@@ -218,6 +228,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         ingest.WriteCheck.ByAuth,
         ingest.Schemas.Live(loaded.settings.flag("query.stable_schema")),
         ingest.Schemas.WithDecimals(ingest.decimal_settings(loaded.settings).0.clone()),
+        ingest.Rebuilds.Live(schema_rebuilds(loaded.settings, on.tiering.is_some())),
         ingest.Buffer.Live(buffer.clone()),
         ingest.Buffer.Gated(gate),
         ingest.WriteStop.ByLicense,
@@ -271,6 +282,10 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         // 1000: audit
         audit.Trail.Database(on.audit),
         server.Observer.OfUnits(loaded.settings.flag("wal.enabled")),
+        // 1100: mqtt
+        mqtt.Intake.ToBuffer(on.mqtt.max_decode_bytes, mqtt.PATIENCE_NS),
+        mqtt.Unit.Of(desk, on.mqtt.on, on.mqtt.max_queued_bytes),
+        mqtt.Requests.Of(desk, on.mqtt.on),
         // 1200: tiering
         tiering.Databases.OfLifecycle,
         tiering.HotFiles.OfStorage,
@@ -496,7 +511,7 @@ const BACKUP_END_NS: u64 = 5_000_000_000
 /// nothing is lost, and then the server ends without it.
 fn serve_with_backups(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>, gate: std.sync.Shared<space.Gate>, tls_server: Option<tls.Server>)
     needs {
-        tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, tiering.Requests, tiering.Cold, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, mqtt.Unit, tiering.Requests, tiering.Cold, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Rebuilds, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime, std.sys.Random, ingest.Schemas, ingest.FlushStore, wal.Wal, backup.Operations,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
@@ -543,6 +558,13 @@ fn run_backups(s: backup.Settings, stop: std.sync.Channel<()>)
     }
 }
 
+fn schema_rebuilds(s: arc_config.Settings, tiered: bool) -> ingest.RebuildOptions {
+    let most = s.int("query.stable_schema_bootstrap_max_files")
+    ingest.RebuildOptions {
+        on: s.flag("query.stable_schema"), by_queries: s.flag("query.stable_schema_bootstrap"), max_files: if most > 0 { most.to_u64() } else { 500 }, tiered,
+    }
+}
+
 fn has_ended(ended: std.sync.Channel<()>, limit_ns: u64) -> bool needs { std.sys.Clock } {
     let deadline = std.sys.Clock.now().saturating_add(limit_ns)
     while !ended.is_closed() {
@@ -555,12 +577,12 @@ fn has_ended(ended: std.sync.Channel<()>, limit_ns: u64) -> bool needs { std.sys
 /// Serves until a stop signal, with the background task of every unit that is turned on. When it
 /// returns, no handler and no background task runs any more, except that of the backups.
 ///
-/// The end goes from the outside in: the last request, the maintenance of the log, what the buffer
+/// The end goes from the outside in: the last request, MQTT, the maintenance of the log, what the buffer
 /// holds, the other tasks, and then the tasks of the log, because every flush reports to them.
 fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>, gate: std.sync.Shared<space.Gate>, tls_server: Option<tls.Server>,
     begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>, stop_backups: std.sync.Channel<()>, backups_ended: std.sync.Channel<()>)
     needs {
-        tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, tiering.Requests, tiering.Cold, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Schemas, ingest.FlushStore, std.sys.Random, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, mqtt.Unit, tiering.Requests, tiering.Cold, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Rebuilds, ingest.Schemas, ingest.FlushStore, std.sys.Random, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
@@ -584,7 +606,7 @@ fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, o
 fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>, gate: std.sync.Shared<space.Gate>, tls_server: Option<tls.Server>,
     begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>, stop_backups: std.sync.Channel<()>, backups_ended: std.sync.Channel<()>)
     needs {
-        tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, tiering.Requests, tiering.Cold, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Schemas, ingest.FlushStore, std.sys.Random, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, mqtt.Unit, tiering.Requests, tiering.Cold, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Rebuilds, ingest.Schemas, ingest.FlushStore, std.sys.Random, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
@@ -592,10 +614,14 @@ fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatch
     let looked: std.sync.Channel<()> = std.sync.Channel.new(1)
     defer looked.release()
     let definitions = on.lifecycle.definitions.clone()
+    let recovered: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer recovered.release()
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         // Before `serve`, because a task that is forked while others block may start late.
         tasks.push_linear(fork { if may_begin(begin, refused) { ingest.run_background() } })
+        // With `query.stable_schema` off it only sleeps.
+        tasks.push_linear(fork { if may_begin(begin, refused) { ingest.Rebuilds.run() } })
         // Queries of stored tables are refused until it has read which files are in cold storage, has settled the
         // runs of continuous queries that an earlier server left, and has seen that no compaction job is left.
         // A DELETE leaves nothing to settle first, as there is none yet.
@@ -618,6 +644,8 @@ fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatch
         tasks.push_linear(fork { if may_begin(begin, refused) { scope { tiering.Requests.run_background(std.tasks.scope_token()) } } })
         // Without a list of files in cold storage it only sleeps.
         tasks.push_linear(fork { if may_begin(begin, refused) { follow_cold() } })
+        // Here and not with the brokers' task: a disk that hangs can keep it, and the buffer must not wait for that.
+        tasks.push_linear(fork { if may_begin(begin, refused) { mqtt.Unit.start_all(recovered) } })
         // Last, and the only one with a condition: the compiler refuses a fork that follows it.
         if on.auth { tasks.push_linear(fork { if may_begin(begin, refused) { scope { auth.run_background(std.tasks.scope_token()) } } }) }
         defer {
@@ -628,8 +656,10 @@ fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatch
         defer {
             std.Log.info("Requests have ended, stopping background tasks")
             finish_units(if options.shutdown_ms == 0 { 30_000 } else { options.shutdown_ms }, own.is_some())
+            // After the buffer, because arc.db can be locked.
+            mqtt.Unit.sign_off()
         }
-        serve_and_maintain(move listener, signals, options, own, gate, tls_server, on.monitor.interval_s, begin, refused, looked, stop_backups, backups_ended)?
+        serve_and_maintain(move listener, signals, options, own, gate, tls_server, on.monitor.interval_s, begin, refused, looked, recovered, stop_backups, backups_ended)?
     }
 }
 
@@ -637,15 +667,13 @@ const NO_THREADS: str = "Cannot start the background tasks: the system refuses m
 
 /// The innermost part. A scope of its own: the maintenance ends before the buffer is closed.
 fn serve_and_maintain(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, own: Option<OwnLog>, gate: std.sync.Shared<space.Gate>, tls_server: Option<tls.Server>, interval_s: u64,
-    begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>, looked: std.sync.Channel<()>, stop_backups: std.sync.Channel<()>, backups_ended: std.sync.Channel<()>)
+    begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>, looked: std.sync.Channel<()>, recovered: std.sync.Channel<()>, stop_backups: std.sync.Channel<()>, backups_ended: std.sync.Channel<()>)
     needs {
-        tls.Tls, arc_metrics.Series, server.Handler, server.Gate, server.Observer, server.LastLines, arc_metrics.Metrics, ingest.Buffer, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        tls.Tls, arc_metrics.Series, server.Handler, server.Gate, server.Observer, mqtt.Unit, server.LastLines, arc_metrics.Metrics, ingest.Buffer, ingest.Rebuilds, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
 {
-    let recovered: std.sync.Channel<()> = std.sync.Channel.new(1)
-    defer recovered.release()
     let kept: std.sync.Channel<()> = std.sync.Channel.new(1)
     defer kept.release()
     scope {
@@ -655,6 +683,8 @@ fn serve_and_maintain(move listener: server.Listener, signals: std.sys.SignalWat
         upkeep.push_linear(fork { if may_begin(begin, refused) { scope { watch_metrics(std.tasks.scope_token(), interval_s) } } })
         upkeep.push_linear(fork { if may_begin(begin, refused) { scope { watch_room(gate, own, std.tasks.scope_token()) } } })
         upkeep.push_linear(fork { if may_begin(begin, refused) { gate.with({ g => space.keep_room(g, kept) }) } })
+        let brokers = fork { if may_begin(begin, refused) { mqtt.Unit.run_background() } }
+        // Last: the compiler refuses a fork that follows one with a condition.
         if own is .Some(_) { upkeep.push_linear(fork { if may_begin(begin, refused) { keep_log(own, recovered) } }) } else { recovered.close() }
         defer {
             std.tasks.scope_token().cancel()
@@ -662,6 +692,11 @@ fn serve_and_maintain(move listener: server.Listener, signals: std.sys.SignalWat
             // A backup uses the buffer, which is closed next.
             let _ = has_ended(backups_ended, BACKUP_END_NS)
             Vec.drain_with(move upkeep) { move t => std.tasks.Task.join_ok<()>(move t) }
+        }
+        // It ends before the buffer closes, because what it acknowledges has to be stored.
+        defer {
+            mqtt.Unit.stop()
+            std.tasks.Task.join_ok<()>(move brokers)
         }
         // The first request meets a gate that has looked. The task for it still waits.
         let _ = look_once(gate, own)

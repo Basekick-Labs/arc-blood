@@ -651,6 +651,23 @@ class Folder(unittest.TestCase):
 
 
 class Backups(unittest.TestCase):
+    def test_sizes_while_a_backup_writes(self):
+        """A file is renamed, or its directory removed, between the listing and the look at it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data/backups/backup-1/data/db/cpu"
+            for d in (data, Path(tmp) / "data/arc/db/cpu"):
+                d.mkdir(parents=True)
+                (d / "a.parquet").write_bytes(b"12345")
+                (d / "b.parquet").write_bytes(b"123")
+            real = Path.stat
+
+            def stat(p, **kw):
+                if p.name == "b.parquet":
+                    p.unlink(missing_ok=True)
+                return real(p, **kw)
+            with unittest.mock.patch.object(Path, "stat", stat):
+                self.assertEqual((c.backup_sizes(tmp), c.parquet_sizes(tmp)), ({5}, {5}))
+
     ID = "backup-" + now(fmt="%Y%m%d-%H%M%S") + "-0123abcd"
 
     def test_ids(self):

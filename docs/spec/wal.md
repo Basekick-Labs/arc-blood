@@ -54,7 +54,7 @@ Differences from Go:
 |---|---|---|
 | Entry refused because its sync or write failed | the retraction is waited for | the retraction waits up to 5 s for a place in the queue, not for its sync. One that finds no place is counted and logged: the entry can come back after a restart |
 | The task of the writer is cancelled | not possible | the log closes, and what was accepted is still written |
-| State "acknowledgements are failing", with a probe sync each second | tells MQTT to wait | comes with MQTT |
+| State "acknowledgements are failing", with a probe sync each second | tells MQTT to wait | there is no such state: MQTT tries again after each refused write, at growing distances (docs/spec/mqtt.md) |
 
 ## 3. Reading [R]
 
