@@ -219,9 +219,14 @@ priv fn age_out(database: str, measurement: str, cutoff_us: i64, dry_run: bool, 
     needs { Store, FileAges, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
 {
     let prefix = "$database/$measurement/"
-    let old = old_files(prefix, cutoff_us, dry_run, stop, mut done)?
+    let Found { old, seen, moved } = old_files(prefix, cutoff_us, dry_run, stop, mut done)?
     if dry_run {
-        for (_, rows) in old { done.rows += rows; done.files += 1 }
+        for (key, rows) in old { if !moved.contains(lock_prefix(key, prefix)) { done.rows += rows; done.files += 1 } }
+        let skipped = done.skipped
+        for day in moved {
+            for (_, rows) in old_files(day, cutoff_us, true, stop, mut done)?.old { done.rows += rows; done.files += 1 }
+        }
+        done.skipped = skipped
         return
     }
     let at: u64 = 0
@@ -229,12 +234,42 @@ priv fn age_out(database: str, measurement: str, cutoff_us: i64, dry_run: bool, 
         let day = lock_prefix(old[at].0, prefix)
         let end = at
         while end < old.len() && lock_prefix(old[end].0, prefix) == day { end += 1 }
-        if !delete_day(day, prefix, old[at..end], stop, mut done)? {
-            if !done.busy.contains(measurement) { done.busy.push(measurement.clone()) }
-            std.Log.warn("Retention leaves old files that are in use for its next run", [.Str("prefix", day)])
-        }
+        // Such a day is looked at again below, with all of its files.
+        if !moved.contains(day) { match delete_day(day, prefix, old[at..end], seen, stop, mut done)? {
+            .Done => {}
+            .InUse => leave_day(day, measurement, mut done),
+            .Moved => moved.push(day.clone()),
+        } }
         at = end
     }
+    for day in moved { if !age_out_again(day, prefix, cutoff_us, stop, mut done)? { leave_day(day, measurement, mut done) } }
+}
+
+priv fn leave_day(day: str, measurement: str, mut done: Progress) needs { std.Log } {
+    if !done.busy.contains(measurement) { done.busy.push(measurement.clone()) }
+    std.Log.warn("Retention leaves old files that are in use for its next run", [.Str("prefix", day)])
+}
+
+/// A compaction has merged files of this day since they were listed, so their rows are in a file that
+/// the run does not know. This look is under the lock, where no compaction can do that again. False when the day is in use.
+priv fn age_out_again(day: str, measurement: str, cutoff_us: i64, stop: || -> bool from {}, mut done: Progress) -> bool
+    needs { Store, FileAges, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
+{
+    let .Some(hold) = lock_day(day, stop, mut done)? else { return false }
+    defer compaction.FileLocks.release(move hold)
+    // The first look has counted those already.
+    let skipped = done.skipped
+    let Found { old, seen, .. } = old_files(day, cutoff_us, false, stop, mut done)?
+    done.skipped = skipped
+    old.is_empty() || !(delete_locked(day, measurement, old[0..old.len()], seen, stop, mut done)? is .InUse)
+}
+
+priv enum DayEnd {
+    Done,
+    /// Some of the files are in use.
+    InUse,
+    /// The day has a new file in place of others.
+    Moved,
 }
 
 /// What to lock for a file: its day, or the whole measurement for a file outside of the usual layout.
@@ -270,19 +305,26 @@ priv fn lock_day(day: str, stop: || -> bool from {}, mut done: Progress) -> Opti
     }
 }
 
-/// Deletes old files under one lock. False when some of them are in use. `measurement` is `db/name/`.
-priv fn delete_day(day: str, measurement: str, old: [(str, i64)], stop: || -> bool from {}, mut done: Progress) -> bool
+/// Deletes old files under one lock. `measurement` is `db/name/`, and `seen` has all files of the look that found `old`.
+priv fn delete_day(day: str, measurement: str, old: [(str, i64)], seen: std.Set<str>, stop: || -> bool from {}, mut done: Progress) -> DayEnd
     needs { Store, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
 {
     if stop() { fail interrupted() }
-    let .Some(hold) = lock_day(day, stop, mut done)? else { return false }
+    let .Some(hold) = lock_day(day, stop, mut done)? else { return .InUse }
     defer compaction.FileLocks.release(move hold)
+    delete_locked(day, measurement, old, seen, stop, mut done)?
+}
+
+/// The same for a caller that holds the lock.
+priv fn delete_locked(day: str, measurement: str, old: [(str, i64)], seen: std.Set<str>, stop: || -> bool from {}, mut done: Progress) -> DayEnd
+    needs { Store, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
+{
     // After a crash these can hold the same rows twice, and recovery decides which of them stay.
     let unfinished = compaction.unfinished_files(day) catch { e => {
         std.Log.warn("An unfinished compaction cannot be read", [.Str("prefix", day), .Str("error", e.text)])
-        return false
+        return .InUse
     } }
-    if !unfinished.is_empty() { return false }
+    if !unfinished.is_empty() { return .InUse }
     // A compaction may have replaced some since they were read. Their rows are then in its output.
     let there = Store.list(day, NO_DEADLINE) catch { e => fail RetentionStopped { status: 500, text: "failed to list files: ${full(e)}" } }
     let present = std.Set.new()
@@ -290,16 +332,22 @@ priv fn delete_day(day: str, measurement: str, old: [(str, i64)], stop: || -> bo
     // What another task has hidden is deleted by that task.
     let hidden = compaction.OpenJobs.hidden(day) catch { compaction.Busy { reason, .. } => {
         done.blocked = reason.clone()
-        return false
+        return .InUse
     } }
+    // Files that only came in addition are left to the next run.
+    let away = false
+    for key in seen.items_view() { if key.starts_with(day) && (!present.contains(key) || hidden.contains(key)) { away = true } }
+    let fresh = false
+    for key in there { if is_parquet(key) && !seen.contains(key) && !hidden.contains(key) { fresh = true } }
+    let end: DayEnd = if away && fresh { .Moved } else { .Done }
     let old: Vec<(str, i64)> = [(key.clone(), rows) for (key, rows) in old if present.contains(key) && !hidden.contains(key)]
-    if old.is_empty() { return true }
+    if old.is_empty() { return end }
     // Queries that start from now on do not see these files, all of them at once. What is not deleted
     // in the end counts again.
     let keys: Vec<str> = [key.clone() for (key, _) in old]
     compaction.OpenJobs.hide(keys)
     defer compaction.OpenJobs.show(keys)
-    if !readers_are_gone(measurement, stop, mut done)? { return false }
+    if !readers_are_gone(measurement, stop, mut done)? { return .InUse }
     let dirs: Vec<str> = []
     let gone: Vec<str> = []
     let stopped = false
@@ -321,7 +369,7 @@ priv fn delete_day(day: str, measurement: str, old: [(str, i64)], stop: || -> bo
     compaction.OpenJobs.removed(gone)
     for d in dirs { remove_upwards(d) }
     if stopped { fail interrupted() }
-    true
+    end
 }
 
 /// Waits for the queries that began before the files were hidden, and for the write-ahead log, with what is left of the time of the
@@ -343,22 +391,48 @@ priv fn readers_are_gone(measurement: str, stop: || -> bool from {}, mut done: P
     false
 }
 
-/// The files under `prefix` with nothing newer than the cutoff, in the order of their keys, and their rows.
-priv fn old_files(prefix: str, cutoff_us: i64, dry_run: bool, stop: || -> bool from {}, mut done: Progress) -> Vec<(str, i64)>
-    needs { Store, FileAges, std.Log } fails { RetentionStopped }
+/// One look at the files under a prefix.
+priv struct Found {
+    /// The files with nothing newer than the cutoff, in the order of their keys, and their rows.
+    old: Vec<(str, i64)>,
+    /// All data files that were listed.
+    seen: std.Set<str>,
+    /// What to lock for files that went away before they could be read.
+    moved: Vec<str>,
+}
+
+priv fn old_files(prefix: str, cutoff_us: i64, dry_run: bool, stop: || -> bool from {}, mut done: Progress) -> Found
+    needs { Store, FileAges, compaction.OpenJobs, std.Log } fails { RetentionStopped }
 {
-    let keys = Store.list(prefix, NO_DEADLINE) catch { e => fail RetentionStopped { status: 500, text: "failed to list files: ${full(e)}" } }
+    let keys: Vec<str> = []
+    loop {
+        let view = compaction.OpenJobs.view(prefix)
+        keys = Store.list(prefix, NO_DEADLINE) catch { e => fail RetentionStopped { status: 500, text: "failed to list files: ${full(e)}" } }
+        // A job that ends during the listing could be in it with neither its old files nor its new one.
+        if compaction.OpenJobs.view(prefix) == view { break }
+        if stop() { fail interrupted() }
+    }
     keys.sort()
     let old: Vec<(str, i64)> = []
+    let seen = std.Set.new()
+    let moved: Vec<str> = []
     for key in keys {
         if !is_parquet(key) { continue }
         if stop() { fail interrupted() }
+        seen.insert(key.clone())
         match try FileAges.of(key) {
             .Err(.Unaddressable { text }) => {
                 done.skipped += 1
                 std.Log.warn("Unusable storage path; file can never be processed by retention", [.Str("file", key), .Str("error", text)])
             }
-            .Err(.Unreadable { text }) => std.Log.warn("Failed to read file metadata", [.Str("file", key), .Str("error", text)]),
+            .Err(.Unreadable { text }) => {
+                let still = Store.exists(key, NO_DEADLINE) ?? true
+                if still { std.Log.warn("Failed to read file metadata", [.Str("file", key), .Str("error", text)]) }
+                else {
+                    let day = lock_prefix(key, measurement_of(key))
+                    if !moved.contains(day) { moved.push(day) }
+                }
+            }
             .Ok(age) => {
                 if age.rows > 0 && age.newest_us >= cutoff_us { continue }
                 std.Log.info("File eligible for deletion", [.Str("file", key), .Int("rows", age.rows), .Bool("dry_run", dry_run)])
@@ -366,7 +440,14 @@ priv fn old_files(prefix: str, cutoff_us: i64, dry_run: bool, stop: || -> bool f
             }
         }
     }
-    old
+    Found { old, seen, moved }
+}
+
+/// `db/name/` of a key.
+priv fn measurement_of(key: str) -> str {
+    let parts = key.split("/")
+    if parts.len() < 3 { return key.clone() }
+    "${parts[0]}/${parts[1]}/"
 }
 
 /// Removes a directory and those above it while they are empty. The one of the measurement stays.
