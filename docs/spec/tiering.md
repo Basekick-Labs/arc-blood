@@ -4,7 +4,7 @@
 
 **The rule:** at every moment, also after a crash or a power cut, each stored row counts exactly once. When the server cannot tell, the query answers 503. It never leaves rows out silently.
 
-Scope: one server, a local hot store, S3 as the cold one. When the hot store is an object store too, tiering stops the start with an error that names `tiered_storage.enabled` and `storage.backend`: a `write` there can take effect after a later one, and the lists of section 1 do not allow that. Azure and GCS need nothing here once `storage.Storage` has them.
+Scope: one server, a local hot store, S3 as the cold one. When the hot store is an object store too, tiering stops the start with an error that names `tiered_storage.enabled` and `storage.backend`: a `write` there can take effect after a later one, and the lists of section 1 do not allow that. The lists of a directory that somebody copied to an object store are not used either: queries of all stored tables answer 503, also with tiering off. Azure and GCS need nothing here once `storage.Storage` has them.
 
 ## 1. Who decides where a file is
 
