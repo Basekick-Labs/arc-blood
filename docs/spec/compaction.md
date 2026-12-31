@@ -168,6 +168,22 @@ Optional: `error`, `misfiled_inputs`, `manifest_path`. The parent adds `metrics`
 - SIGTERM/SIGINT cancels the job. The parent cancels with SIGKILL.
 - Parent error text matters, because it is shown and classified: `subprocess failed: signal: killed (stderr: ...)`, `subprocess failed: exit status 1 (stderr: ...)`.
 
+### 5.1 The child in the port
+
+`run_in_child` starts this binary, and `child_main` is what runs in it. Local storage only so far.
+
+- The request has the names above and one more, `stop_at_eof`: the parent keeps standard input open until the child has ended. Unknown names are ignored. Without `stop_at_eof` the end of the input means nothing, so a request can come from a file.
+- The result has the names above except `metrics`, with every field always present, and `outcome`, `held`, `open`, `repeated_rows` and `notes`. The child logs nothing: what is worth a line is in `notes`. Errors of the setup go to standard error with exit code 1. The text after `invalid job config:` is the port's own.
+- **The child keeps `{storage}/.compaction-jobs.lock` locked (shared) while it runs.** The kernel frees the lock when it ends in any way. It is next to the data because the temporary directory can be another one after a restart.
+- **A stop** is SIGTERM, SIGINT, or, with `stop_at_eof`, the end of the input, which means that the parent is gone. It is heeded during the merge and before the manifest is written, and the outcome is `stopped`. After that the job goes on to its end.
+- **The parent kills the child** (SIGKILL) at the time limit or when it is told to stop. That is not a failure to retry: the outcome is `Stopped`.
+- **After any end without a result the parent looks at storage.** If there is a manifest of this job or for one of its files, or storage cannot say, the job is `open`: its output may be there. An open job is never split or tried again before recovery. The parent then removes the job's temporary directory.
+- `run_split` splits as section 8 says, under one hold for all parts. It ends at the first job that failed for good, was stopped, was held or is open.
+
+**When the server dies and its child does not.** The hold in `FileLocks` died with the server. So a new server gives no hold, to anyone, until the lock file was free once. Recovery, jobs, DELETE and retention wait for the old child this way, and get `Busy` when it takes longer than they can wait. A child that hangs for ever blocks them for ever, and has to be killed by hand; the reason in `Busy` says so. Two servers on one storage are not supported. Neither is a network file system without `flock`.
+
+Kills are tested on a real child in `pkg/compaction_crash`: at each disk call, at random moments, and with a server that dies while its child hangs in each disk call. Every row is counted afterwards.
+
 ## 6. The job
 
 Order (`C/job.go:361`): temp dir `{temp}/{jobID}` (0700) → get inputs → validate → DuckDB → write manifest → publish output → delete inputs → delete manifest → remove empty directories up to the measurement → remove temp dir.
@@ -239,7 +255,7 @@ Local: chmod 0600, fsync, rename into the storage root, fsync the directory. Fal
   - When the marks or the columns of the inputs cannot be read, the job fails and the inputs stay.
   - On the same four inputs (240,000 rows, 73,461 repeats, missing tags and columns, text times) the output had the same rows in the same order of time and tag as Go Arc's. Go Arc can query and compact these files. Checked by hand, not in a committed test.
 - On the same inputs (300,000 rows, text and timestamp times, missing and nested columns, a corrupt file, sorted by tag and time) the output had the same bytes as Go Arc's, and the same files were left.
-- The hold is `FileLocks` (section 11). Open: the manager takes it for each job, and the child process comes with slice 5.
+- The hold is `FileLocks` (section 11). Open: the manager takes it for each job.
 
 ## 7. Crash recovery [O unless marked]
 
@@ -316,12 +332,12 @@ Role gate and compactor lease (503 bodies `A/compaction.go:100-116`, plus `role_
 
 **Provided to other units**
 
-**`FileLocks`** keeps compaction, recovery, DELETE and retention apart. The app provides `FileLocks.Live` once.
+**`FileLocks`** keeps compaction, recovery, DELETE and retention apart. The app provides `FileLocks.Live(child_lock(root))` once, with the directory of the local storage.
 
 - `hold(prefix, limit)` holds the files under `db/measurement/`, `db/` or, with an empty prefix, everything. Two holds conflict when one prefix contains the other. Queries and ingest never take one.
 - Take it before listing files. Keep it until the last file is deleted and the manifest is closed.
 - Requests that conflict are served in the order they came. A request also waits behind an earlier one that is still waiting.
-- After `limit` it fails with `Busy`, which names the prefix in the way. With a limit of 0 it tries once. A cancelled wait fails with `Cancelled`. Either way it is out of the queue.
+- After `limit` it fails with `Busy`, which names the prefix in the way, or gives the reason when it is a child of an earlier server (section 5.1). With a limit of 0 it tries once. A cancelled wait fails with `Cancelled`. Either way it is out of the queue.
 - A task that has a hold must not ask for another one, not even for other files: with a third task in the queue, each can wait for the other.
 - The names in the prefix must have passed `Storage.check_names`, since prefixes are compared as text.
 - Only a cancelled task scope ends a wait early, and not inside a `defer`. A handler passes a short limit and looks at its request's cancel flag afterwards.

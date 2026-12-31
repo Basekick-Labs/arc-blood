@@ -4,15 +4,16 @@
     ./scripts/fetch-duckdb-cli.sh
     blood build compaction_crash.main -o target/compaction_crash
     python3 pkg/compaction_crash/crash.py target/compaction_crash steps          # at the 1st, 2nd, ... disk call
+    python3 pkg/compaction_crash/crash.py target/compaction_crash frozen         # hangs there, and its server dies
     python3 pkg/compaction_crash/crash.py target/compaction_crash ends           # signals, limits, a dead server
     python3 pkg/compaction_crash/crash.py target/compaction_crash child 100 1    # at random moments, seed 1
     python3 pkg/compaction_crash/crash.py target/compaction_crash server 100 1   # the server, with a new one at once
 
-TEMP_ROOT puts the temporary directory elsewhere, such as on another file system. CI runs `steps`
-and `ends`.
+TEMP_ROOT puts the temporary directory elsewhere, such as on another file system. CI runs `steps`,
+`frozen` and `ends`.
 A kill does not lose what the system holds in memory: recovery_tests.blood simulates a power loss.
 """
-import collections, glob, json, os, random, shutil, signal, subprocess, sys, tempfile, time
+import collections, glob, json, os, random, select, shutil, signal, subprocess, sys, tempfile, time
 
 BIN = os.path.abspath(sys.argv[1]); MODE = sys.argv[2]
 ROUNDS = int(sys.argv[3]) if len(sys.argv) > 3 else 0
@@ -20,7 +21,8 @@ SEED = int(sys.argv[4]) if len(sys.argv) > 4 else 1
 CLI = os.path.join(os.path.dirname(__file__), '..', '..', 'target', 'duckdb-cli')
 PART = 'db/cpu/2026/03/01'
 rnd = random.Random(SEED)
-live = []
+LOCKED = 1  # the first disk call opens the lock file
+live = []; children = []
 
 def sql(text):
     return json.loads(subprocess.run([CLI, '-json', '-c', text], check=True, capture_output=True, text=True, timeout=60).stdout or '[]')
@@ -80,7 +82,7 @@ def verdicts(out):
 def pid_of(path, seconds=20):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
-        try: return int(open(path).read())
+        try: children.append(int(open(path).read())); return children[-1]
         except FileNotFoundError: time.sleep(0.001)
     raise SystemError('no child after %d s' % seconds)
 
@@ -106,6 +108,29 @@ def steps(seed_dir, total):
     for w in ('manifest=no output=no inputs=all', 'manifest=yes output=no inputs=all', 'manifest=yes output=yes inputs=all',
               'manifest=yes output=yes inputs=some', 'manifest=yes output=yes inputs=none'):
         assert seen[w], ('no kill in the window', w, dict(seen))
+    print('every disk call up to %d' % (at - 1))
+
+def frozen(seed_dir, total):
+    """The server dies while its child hangs in a disk call. A new server has to wait for the child."""
+    at = 0
+    while True:
+        at += 1
+        c = Case(seed_dir, total); pid = c.dir + '/pid'; hangs = c.dir + '/hangs'
+        p = c.start(c.temp(), CRASH_PID=pid, CRASH_AT=at, CRASH_WAIT=hangs); child = pid_of(pid)
+        while p.poll() is None and not os.path.exists(hangs): time.sleep(0.005)
+        if p.poll() is not None: c.check(True); c.drop(); break
+        p.kill(); p.communicate(); w = c.window()
+        # Before the child has its lock it has not begun, and it gives up when it goes on.
+        locked = at > LOCKED
+        new = c.start(c.temp()); time.sleep(0.25)
+        if locked:
+            assert new.poll() is None and not select.select([new.stdout], [], [], 0)[0], ('did not wait', at, w)
+            seen[w] += 1
+        os.remove(hangs)
+        out, err = new.communicate(timeout=60); assert new.returncode == 0, (at, w, out, err)
+        while alive(child): time.sleep(0.005)
+        c.run(c.temp()); c.check(True); c.drop()
+    assert len(seen) >= 5, dict(seen)
     print('every disk call up to %d' % (at - 1))
 
 def random_kills(seed_dir, total):
@@ -168,12 +193,13 @@ def alive(pid):
 
 base = tempfile.mkdtemp(prefix='compaction-seed-')
 try:
-    files, rows = (6, 200) if MODE == 'steps' else (40, 40000)
+    files, rows = (6, 200) if MODE in ('steps', 'frozen') else (40, 40000)
     make(base + '/data', files, rows)
-    dict(steps=steps, ends=ends).get(MODE, random_kills)(base + '/data', files * rows)
+    dict(steps=steps, frozen=frozen, ends=ends).get(MODE, random_kills)(base + '/data', files * rows)
     for w, n in sorted(seen.items()): print('%5d  %s' % (n, w))
     print('ok')
 finally:
     for p in live:
         if p.poll() is None: p.kill()
+    for pid in children[-1:]: kill(pid)
     shutil.rmtree(base)
