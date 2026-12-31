@@ -1,0 +1,242 @@
+/// Where the keys come from when neither the settings nor `AWS_ACCESS_KEY_ID` have them: the role of a pod, a profile,
+/// a container or a machine. The order is that of the AWS library.
+///
+/// The first source that is set up is taken for good. When it fails nothing else is tried, because other keys can belong to
+/// somebody else.
+namespace arc_s3
+
+pub enum Source {
+    /// A role in exchange for the token in a file, as on EKS.
+    WebIdentity { url: str, role: str, session: str, token_file: str }
+    /// Fixed keys in a file of the AWS tools. They have no `Show`.
+    Profile { keys: Credentials }
+    /// A service next to the container. `secret` goes into the header `Authorization`, or what is in the file.
+    Container { url: str, secret: str, secret_file: str }
+    /// The metadata service of an EC2 machine, version 2.
+    Machine { url: str }
+}
+
+/// Why there are no keys. The text has none of what was sent or received, but names and codes.
+@derive(Eq, Show)
+pub struct KeyFault {
+    pub text: str
+    /// Another try can succeed without a change of the settings.
+    pub again: bool = false
+}
+
+pub struct KeyChoice {
+    pub source: Source
+    /// The sources before it, and why each was passed over.
+    pub passed: Vec<str>
+}
+
+/// For logs and `/health`.
+pub fn Source.label(s: Source) -> str {
+    match s { .WebIdentity { .. } => "WebIdentity", .Profile { .. } => "Profile", .Container { .. } => "Container", .Machine { .. } => "EC2" }
+}
+
+/// Finds the source, without a network. `aws_region` is that of the store, never empty. The caller has looked for
+/// `AWS_ACCESS_KEY_ID` before: it comes first.
+pub fn choose_source(aws_region: str) -> KeyChoice needs { std.sys.Env, std.sys.Fs } fails { KeyFault } {
+    let passed: Vec<str> = []
+    let token_file = env("AWS_WEB_IDENTITY_TOKEN_FILE")
+    if !token_file.is_empty() {
+        let role = env("AWS_ROLE_ARN")
+        if role.is_empty() { fail KeyFault { text: "AWS_WEB_IDENTITY_TOKEN_FILE is set, but not AWS_ROLE_ARN" } }
+        let session = env("AWS_ROLE_SESSION_NAME")
+        return KeyChoice { source: .WebIdentity { url: sts_url(aws_region)?, role, session: if session.is_empty() { "arc" } else { session }, token_file }, passed }
+    }
+    passed.push("AWS_WEB_IDENTITY_TOKEN_FILE is not set")
+    match find_profile()? {
+        .Ok(keys) => return KeyChoice { source: .Profile { keys }, passed }
+        .Err(why) => passed.push(why.clone())
+    }
+    let (relative, full) = (env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"), env("AWS_CONTAINER_CREDENTIALS_FULL_URI"))
+    if !relative.is_empty() || !full.is_empty() {
+        let (name, url) = if relative.is_empty() { ("AWS_CONTAINER_CREDENTIALS_FULL_URI", full) } else { ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "http://169.254.170.2$relative") }
+        if !relative.is_empty() && !relative.starts_with("/") { fail KeyFault { text: "$name does not begin with /" } }
+        if !is_trusted(url, ["169.254.170.2", "169.254.170.23", "fd00:ec2::23"]) { fail KeyFault { text: "$name must be an https address, or http to localhost or to the addresses of ECS and EKS" } }
+        return KeyChoice { source: .Container { url, secret: env("AWS_CONTAINER_AUTHORIZATION_TOKEN"), secret_file: env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") }, passed }
+    }
+    passed.push("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI and AWS_CONTAINER_CREDENTIALS_FULL_URI are not set")
+    if std.text.ascii_lower_str(env("AWS_EC2_METADATA_DISABLED")) == "true" {
+        passed.push("AWS_EC2_METADATA_DISABLED is true")
+        fail KeyFault { text: std.text.join(passed, "; ") }
+    }
+    let url = env("AWS_EC2_METADATA_SERVICE_ENDPOINT")
+    if url.is_empty() { url = if std.text.ascii_lower_str(env("AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE")) == "ipv6" { "http://[fd00:ec2::254]" } else { "http://169.254.169.254" } }
+    if !is_trusted(url, ["169.254.169.254", "fd00:ec2::254"]) { fail KeyFault { text: "AWS_EC2_METADATA_SERVICE_ENDPOINT must be an https address, or http to localhost or to the address of the metadata service" } }
+    while url.ends_with("/") { url = url[..url.len() - 1].clone() }
+    KeyChoice { source: .Machine { url }, passed }
+}
+
+priv fn env(name: str) -> str needs { std.sys.Env } { (std.sys.Env.var(name) ?? "").trim().clone() }
+
+/// The service that gives a role, in the region of the store. It can be set for tests and private endpoints.
+priv fn sts_url(aws_region: str) -> str needs { std.sys.Env } fails { KeyFault } {
+    for name in ["AWS_ENDPOINT_URL_STS", "AWS_ENDPOINT_URL"] {
+        let url = env(name)
+        if url.is_empty() { continue }
+        // The token of the pod goes there.
+        if !is_trusted(url, []) { fail KeyFault { text: "$name must be an https address, or http to localhost" } }
+        return if url.ends_with("/") { url } else { "$url/" }
+    }
+    if !std.bytes.of_str(aws_region).all({ b => b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' }) || aws_region.is_empty() { fail KeyFault { text: "the region of the store is not one of AWS; set AWS_ENDPOINT_URL_STS" } }
+    "https://sts.${std.text.ascii_lower_str(aws_region)}.${domain_of(aws_region)}/"
+}
+
+/// Whether secrets may go to this address: over https, or in the clear to this machine and the addresses in `more`.
+/// A name is not looked up, so but for `localhost` it needs https. The AWS library looks it up.
+fn is_trusted(url: str, more: [str]) -> bool {
+    let lower = std.text.ascii_lower_str(url)
+    let clear = lower.starts_with("http://")
+    if !clear && !lower.starts_with("https://") { return false }
+    let rest = lower[if clear { 7u64 } else { 8 }..].clone()
+    let end = rest.len()
+    for i in 0..rest.len() { if rest.byte(i) == '/' || rest.byte(i) == '?' || rest.byte(i) == '#' { end = i; break } }
+    // Neither a user before the host nor anything else that two readers could take differently.
+    if !std.bytes.of_str(rest).all({ b => b > ' ' && b < 127 && b != '\\' }) || rest[..end].contains("@") { return false }
+    let host = rest[..end].clone()
+    let .Ok((name, _)) = (try split_host(host)) else { return false }
+    if !clear || name == "localhost" { return true }
+    let bare = if name.starts_with("[") { name[1..name.len() - 1].clone() } else { name }
+    let .Ok(ip) = (try std.sys.IpAddr.parse(bare)) else { return false }
+    let this_machine = bare.starts_with("127.") || (try std.sys.IpAddr.parse("::1")) == .Ok(ip)
+    this_machine || more.any({ m => (try std.sys.IpAddr.parse(m)) == .Ok(ip) })
+}
+
+/// What a profile says that this port cannot do.
+priv const NEEDS_MORE: Vec<str> = ["role_arn", "source_profile", "credential_source", "web_identity_token_file", "sso_session", "sso_start_url", "sso_account_id", "login_session", "credential_process"]
+/// Of these, fixed keys in the same profile are only the way to other keys.
+priv const TO_A_ROLE: Vec<str> = ["role_arn", "source_profile", "credential_source"]
+
+/// Fixed keys of the profile, or why there are none. The files are read as the AWS library reads them.
+priv fn find_profile() -> Result<Credentials, str> needs { std.sys.Env, std.sys.Fs } fails { KeyFault } {
+    let name = env("AWS_PROFILE")
+    // Only this one has to exist: without the profile of the other variable the search goes on.
+    let asked = !name.is_empty()
+    if !asked { name = env("AWS_DEFAULT_PROFILE") }
+    if name.is_empty() { name = "default" }
+    let shown = gocompat.quote(std.bytes.of_str(name))
+    let home = env("HOME")
+    let all: Vec<(str, str)> = []
+    let keys = Credentials { key_id: "", secret: "" }
+    let found = false
+    let not_read = ""
+    // What stands in the first file counts, and a key never goes with the secret or token of the other file.
+    for (var, file, config) in [("AWS_SHARED_CREDENTIALS_FILE", "credentials", false), ("AWS_CONFIG_FILE", "config", true)] {
+        let path = env(var)
+        if path.is_empty() && home.is_empty() {
+            not_read = " (HOME is not set)"
+            continue
+        }
+        if path.is_empty() { path = "$home/.aws/$file" }
+        // A file that cannot be opened is as good as none: a service often has the home of another user.
+        let text = match move (try read_small(path, MAX_PROFILES)) {
+            .Ok(.Some(text)) => text
+            .Ok(.None) => continue
+            .Err(e) => {
+                if !e.again { fail e }
+                not_read.push(" (${e.text})")
+                continue
+            }
+        }
+        let .Some(fields) = section_of(text, name, config) else { continue }
+        found = true
+        let (id, secret) = (value_in(fields, "aws_access_key_id"), value_in(fields, "aws_secret_access_key"))
+        if keys.key_id.is_empty() && id.is_empty() != secret.is_empty() { fail KeyFault { text: "the AWS profile $shown in $path has only one of aws_access_key_id and aws_secret_access_key" } }
+        if keys.key_id.is_empty() && !id.is_empty() { keys = Credentials { key_id: id, secret, token: value_in(fields, "aws_session_token") } }
+        for (k, v) in fields { if !all.any({ x => x.0 == k }) { all.push((k.clone(), v.clone())) } }
+    }
+    if !found {
+        let why = "there is no AWS profile $shown$not_read"
+        if asked { fail KeyFault { text: why } }
+        return .Err(why)
+    }
+    for k in (if keys.key_id.is_empty() { NEEDS_MORE } else { TO_A_ROLE }) {
+        if !value_in(all, k).is_empty() { fail KeyFault { text: "the AWS profile $shown uses $k, which this port of Arc cannot do: it takes only fixed keys from a profile" } }
+    }
+    if keys.key_id.is_empty() { return .Err("the AWS profile $shown has no keys$not_read") }
+    .Ok(checked(keys, "the AWS profile $shown")?)
+}
+
+priv fn value_in(all: [(str, str)], name: str) -> str { for x in all { if x.0 == name { break x.1.clone() } } else { "" } }
+
+priv const MAX_PROFILES: u64 = 1_048_576
+
+/// `None` when there is no such file. Links are followed: Kubernetes gives every token and secret as one.
+fn read_small(path: str, most: u64) -> Option<str> needs { std.sys.Fs } fails { KeyFault } {
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { e => if e.kind == .NotFound { return .None } else { fail KeyFault { text: "cannot read $path: ${e.kind.message()}", again: true } } }
+    if info.kind != .File || info.len > most { fail KeyFault { text: "$path is not a file, or is too large" } }
+    let data = std.sys.Fs.read(path) catch { e => fail KeyFault { text: "cannot read $path: ${e.kind.message()}", again: true } }
+    .Some(std.text.from_utf8(data) catch { _ => fail KeyFault { text: "$path is not text in UTF-8" } })
+}
+
+/// The settings of a profile. In the file `config` its section is called `profile x`; for `default` the word can be
+/// left out, and a section with it hides the one without.
+fn section_of(text: str, name: str, config: bool) -> Option<Vec<(str, str)>> {
+    if config && section_called(text, "profile $name") is .Some(x) { return .Some(x) }
+    if config && name != "default" || name.starts_with("profile ") { return .None }
+    section_called(text, name)
+}
+
+priv fn section_called(text: str, wanted: str) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    let (here, found) = (false, false)
+    // The last setting of this section.
+    let last = ""
+    for line in text.split("\n") {
+        let bare = line.trim()
+        if bare.is_empty() || bare.starts_with("#") || bare.starts_with(";") { continue }
+        if title_of(bare) is .Some(title) {
+            here = title == wanted
+            found = found || here
+            last = ""
+            continue
+        }
+        if !here { continue }
+        let indented = line.starts_with(" ") || line.starts_with("\t")
+        let .Some(at) = separator(bare) else {
+            // The value goes on. No key has a line break, so [[checked]] refuses it.
+            if indented { for i in 0..out.len() { if out[i].0 == last && !out[i].1.is_empty() { out[i].1.push("\n$bare") } } }
+            continue
+        }
+        // Below a setting without a value stands a list, for example that of `s3 =`.
+        if indented && !last.is_empty() && value_in(out, last).is_empty() { continue }
+        let key = std.text.ascii_lower_str(bare[..at].trim())
+        let value = bare[at + 1..].clone()
+        for mark in [" #", " ;", "\t#", "\t;"] { if (try value.find(mark)) is .Ok(cut) { value = value[..cut].clone() } }
+        value = value.trim().clone()
+        if value.len() >= 2 && (value.starts_with("\"") && value.ends_with("\"") || value.starts_with("'") && value.ends_with("'")) { value = value[1..value.len() - 1].clone() }
+        out.retain { x => x.0 != key }
+        out.push((key.clone(), value))
+        last = key
+    }
+    if found { .Some(out) } else { .None }
+}
+
+/// What stands in the brackets of `[ profile  x ] # note`, with one space.
+priv fn title_of(line: str) -> Option<str> {
+    let end = line.len()
+    for i in 0..line.len() { if line.byte(i) == '#' || line.byte(i) == ';' { end = i; break } }
+    let head = line[..end].trim()
+    if head.len() < 2 || !head.starts_with("[") || !head.ends_with("]") { return .None }
+    let title = head[1..head.len() - 1].trim()
+    for i in 0..title.len() { if title.byte(i) == ' ' || title.byte(i) == '\t' { return .Some("${title[..i]} ${title[i..].trim()}") } }
+    .Some(title.clone())
+}
+
+/// Where the value begins: after the first `=` or `:`.
+priv fn separator(line: str) -> Option<u64> {
+    for i in 0..line.len() { if line.byte(i) == '=' || line.byte(i) == ':' { return .Some(i) } }
+    .None
+}
+
+/// Keys as they can go into a header and to DuckDB.
+fn checked(c: Credentials, from: str) -> Credentials fails { KeyFault } {
+    if c.key_id.is_empty() || c.secret.is_empty() { fail KeyFault { text: "$from gave no keys", again: true } }
+    for v in [c.key_id.clone(), c.secret.clone(), c.token.clone()] {
+        if !std.bytes.of_str(v).all({ b => b > ' ' && b < 127 }) { fail KeyFault { text: "$from gave keys with a character that is not allowed" } }
+    }
+    c.clone()
+}
