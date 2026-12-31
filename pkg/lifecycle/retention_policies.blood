@@ -1,0 +1,483 @@
+namespace lifecycle
+
+pub const LIST_POLICIES: u32 = 810
+pub const CREATE_POLICY: u32 = 811
+pub const GET_POLICY: u32 = 812
+pub const UPDATE_POLICY: u32 = 813
+pub const DELETE_POLICY: u32 = 814
+pub const LIST_POLICY_RUNS: u32 = 815
+
+/// Also the reads are for administrators: a policy names a database. Go Arc has none of these routes
+/// when `retention.enabled` is false.
+pub fn retention_routes(mut b: server.Routes) fails { server.RouteError } {
+    b.add(.Get, "/api/v1/retention", LIST_POLICIES, .Admin)?
+    b.add(.Post, "/api/v1/retention", CREATE_POLICY, .Admin)?
+    b.add(.Get, "/api/v1/retention/:id", GET_POLICY, .Admin)?
+    b.add(.Put, "/api/v1/retention/:id", UPDATE_POLICY, .Admin)?
+    b.add(.Delete, "/api/v1/retention/:id", DELETE_POLICY, .Admin)?
+    b.add(.Get, "/api/v1/retention/:id/executions", LIST_POLICY_RUNS, .Admin)?
+}
+
+/// Answers the routes above. Go Arc: `internal/api/retention.go`.
+pub fn handle_retention(mut req: server.Request) -> server.Response needs { sql.Db, std.Log } {
+    let id = req.param("id") ?? ""
+    let content_type = req.header("Content-Type") ?? ""
+    match req.route_id {
+        LIST_POLICIES => list_policies(),
+        CREATE_POLICY => create_policy(content_type, req.body.view_of()),
+        GET_POLICY => get_policy(id),
+        UPDATE_POLICY => update_policy(id, content_type, req.body.view_of()),
+        DELETE_POLICY => delete_policy(id),
+        LIST_POLICY_RUNS => list_executions(id, gocompat.query_value(req.raw_query(), "limit")),
+        _ => error_answer(404, "Not Found"),
+    }
+}
+
+/// A retention policy, with its latest execution.
+@derive(std.Json, Eq, Show)
+pub struct RetentionPolicy {
+    pub id: i64
+    pub name: str
+    pub database: str
+    /// `.None`: every measurement of the database.
+    pub measurement: Option<str>
+    pub retention_days: i64
+    pub buffer_days: i64
+    pub is_active: bool
+    pub last_execution_time: Option<str>
+    pub last_execution_status: Option<str>
+    pub last_deleted_count: Option<i64>
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// The body of a create or an update.
+struct RetentionPolicyRequest {
+    name: Field<str> = .Absent
+    database: Field<str> = .Absent
+    measurement: Field<str> = .Absent
+    retention_days: Field<i64> = .Absent
+    buffer_days: Field<i64> = .Absent
+    is_active: Field<bool> = .Absent
+}
+
+/// Reads the body of a create or an update.
+fn retention_policy_request(content_type: str, body: [u8]) -> RetentionPolicyRequest fails { gocompat.BadBody } {
+    let fields = [
+        gocompat.BodyField { name: "name", go_name: "Name", kind: .Str, form: .Optional },
+        gocompat.BodyField { name: "database", go_name: "Database", kind: .Str, form: .Optional },
+        gocompat.BodyField { name: "measurement", go_name: "Measurement", kind: .Str, form: .Optional },
+        gocompat.BodyField { name: "retention_days", go_name: "RetentionDays", kind: .Int, form: .Optional },
+        gocompat.BodyField { name: "buffer_days", go_name: "BufferDays", kind: .Int, form: .Optional },
+        gocompat.BodyField { name: "is_active", go_name: "IsActive", kind: .Bool, form: .Optional },
+    ]
+    let b = gocompat.parse_body(content_type, body, "api.RetentionPolicyRequest", fields)?
+    RetentionPolicyRequest {
+        name: text_field(b.get("name")),
+        database: text_field(b.get("database")),
+        measurement: text_field(b.get("measurement")),
+        retention_days: number_field(b.get("retention_days")),
+        buffer_days: number_field(b.get("buffer_days")),
+        is_active: match b.get("is_active") { .Bool(v) => .Set(v), .Null => .Null, _ => .Absent },
+    }
+}
+
+/// Creates this unit's retention tables, with Go Arc's text, so that either server can open the
+/// other's file.
+pub fn migrate_retention() needs { sql.Db } fails { sql.Error } {
+    sql.exec("CREATE TABLE IF NOT EXISTS retention_policies (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT UNIQUE NOT NULL,
+			database TEXT NOT NULL,
+			measurement TEXT,
+			retention_days INTEGER NOT NULL,
+			buffer_days INTEGER DEFAULT 7,
+			is_active BOOLEAN DEFAULT TRUE,
+			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+		)", [])?
+    sql.exec("CREATE TABLE IF NOT EXISTS retention_executions (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			policy_id INTEGER NOT NULL,
+			execution_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			status TEXT NOT NULL,
+			deleted_count INTEGER DEFAULT 0,
+			cutoff_date TIMESTAMP,
+			execution_duration_ms FLOAT,
+			error_message TEXT,
+			FOREIGN KEY (policy_id) REFERENCES retention_policies (id)
+		)", [])?
+    ()
+}
+
+/// Why the request is refused, or `.None`. A create requires name, database and retention_days.
+///
+/// `retention_days > buffer_days` is checked here when the body decides it; otherwise the update
+/// statement checks it against the stored values.
+fn policy_problem(req: RetentionPolicyRequest, create: bool) -> Option<str> {
+    if missing("name", req.name, create) is .Some(text) { return .Some(text) }
+    if req.name is .Set(v) && v.is_empty() { return .Some("name is required") }
+
+    if missing("database", req.database, create) is .Some(text) { return .Some(text) }
+    if req.database is .Set(v) {
+        if v.is_empty() { return .Some("database is required") }
+        if !is_safe_segment(v) {
+            return .Some("invalid database name ${gocompat.quote(v)}: may not be empty, contain a separator, or start with a dot")
+        }
+        if is_reserved_root(v) { return .Some("database name ${gocompat.quote(v)} is reserved for Arc's own storage") }
+    }
+    if req.measurement is .Set(v) && !v.is_empty() && !is_safe_segment(v) {
+        return .Some("invalid measurement name ${gocompat.quote(v)}: may not contain a separator or start with a dot")
+    }
+
+    if missing("retention_days", req.retention_days, create) is .Some(text) { return .Some(text) }
+    if req.retention_days is .Set(days) && days <= 0 { return .Some("retention_days must be greater than 0") }
+    if req.buffer_days is .Null { return .Some("buffer_days may not be null") }
+    if req.buffer_days is .Set(days) && days < 0 { return .Some("buffer_days may not be negative") }
+    if req.is_active is .Null { return .Some("is_active may not be null") }
+
+    if req.retention_days is .Set(days) && (create || !req.buffer_days.is_absent()) {
+        let buffer = match req.buffer_days { .Set(b) => b, _ => 0 }
+        if days <= buffer { return .Some(DAYS_RULE) }
+    }
+    .None
+}
+
+const DAYS_RULE: str = "retention_days must be greater than buffer_days"
+
+fn missing<T>(name: str, f: Field<T>, create: bool) -> Option<str> {
+    match f {
+        .Absent => if create { .Some("$name is required") } else { .None },
+        .Null => .Some("$name may not be null"),
+        .Set(_) => .None,
+    }
+}
+
+@derive(sql.Row)
+struct PolicyRow {
+    id: Cell
+    name: Cell
+    database: Cell
+    measurement: Cell
+    retention_days: Cell
+    buffer_days: Cell
+    is_active: Cell
+    created_at: Cell
+    updated_at: Cell
+    execution_time: Cell
+    status: Cell
+    deleted_count: Cell
+}
+
+fn select_policies(where_order: str) -> str {
+    let policy = cells("rp", ["id", "name", "database", "measurement", "retention_days", "buffer_days", "is_active", "created_at", "updated_at"])
+    let execution = cells("re", ["execution_time", "status", "deleted_count"])
+    "SELECT $policy, $execution
+		FROM retention_policies rp
+		LEFT JOIN (
+			SELECT policy_id, execution_time, status, deleted_count
+			FROM retention_executions
+			WHERE id IN (SELECT MAX(id) FROM retention_executions GROUP BY policy_id)
+		) re ON rp.id = re.policy_id $where_order"
+}
+
+fn policy_of(row: PolicyRow) -> RetentionPolicy fails { BadCell } {
+    RetentionPolicy {
+        id: int_of(row.id)?,
+        name: text_of(row.name)?,
+        database: text_of(row.database)?,
+        measurement: optional_text_of(row.measurement)?,
+        retention_days: int_of(row.retention_days)?,
+        buffer_days: int_of(row.buffer_days)?,
+        is_active: bool_of(row.is_active)?,
+        last_execution_time: optional_time_of(row.execution_time),
+        last_execution_status: optional_text_of(row.status)?,
+        last_deleted_count: optional_int_of(row.deleted_count)?,
+        created_at: time_of(row.created_at)?,
+        updated_at: time_of(row.updated_at)?,
+    }
+}
+
+/// The policies that can be read. Go Arc leaves out the others without a word; the log has them here.
+fn load_policies(where_order: str, values: [sql.Val]) -> Vec<RetentionPolicy> needs { sql.Db, std.Log } fails { sql.Error } {
+    let out: Vec<RetentionPolicy> = []
+    for row in sql.query_as<PolicyRow>(select_policies(where_order), values)? {
+        match try policy_of(row) {
+            .Ok(p) => out.push(p),
+            .Err(_) => {
+                let id = "${row.id}"
+                std.Log.warn("Skipping unreadable retention policy row", [.Str("policy_id", id)])
+            }
+        }
+    }
+    out
+}
+
+/// All policies, newest first.
+pub fn retention_policies() -> Vec<RetentionPolicy> needs { sql.Db, std.Log } fails { sql.Error } {
+    load_policies("ORDER BY rp.created_at DESC", [])?
+}
+
+/// The policies that the scheduler runs, newest first.
+pub fn active_retention_policies() -> Vec<RetentionPolicy> needs { sql.Db, std.Log } fails { sql.Error } {
+    load_policies("WHERE rp.is_active = TRUE ORDER BY rp.created_at DESC", [])?
+}
+
+/// `.None` also for a policy that cannot be read.
+pub fn retention_policy(id: i64) -> Option<RetentionPolicy> needs { sql.Db, std.Log } fails { sql.Error } {
+    let found = load_policies("WHERE rp.id = ?", [sql.Val.Int(id)])?
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+/// GET /api/v1/retention. Without policies the body is `null`, as in Go Arc.
+fn list_policies() -> server.Response needs { sql.Db, std.Log } {
+    match try retention_policies() {
+        .Ok(all) => if all.is_empty() { server.Response.json(200, "null") } else { json_answer(200, all) },
+        .Err(e) => failed("Failed to list retention policies", e),
+    }
+}
+
+/// GET /api/v1/retention/{id}. Go Arc answers 404 for a failed read too.
+fn get_policy(id_text: str) -> server.Response needs { sql.Db, std.Log } {
+    let .Some(id) = atoi(id_text) else { return error_answer(400, "Invalid policy ID") }
+    match try retention_policy(id) {
+        .Ok(.Some(p)) => json_answer(200, p),
+        _ => error_answer(404, POLICY_NOT_FOUND),
+    }
+}
+
+const POLICY_NOT_FOUND: str = "Retention policy not found"
+
+/// POST /api/v1/retention. An absent `buffer_days` is 0 and an absent `is_active` is false, not the
+/// defaults of the columns.
+fn create_policy(content_type: str, body: [u8]) -> server.Response needs { sql.Db, std.Log } {
+    let req = match try retention_policy_request(content_type, body) {
+        .Ok(r) => r,
+        .Err(e) => return error_answer(400, "Invalid request body: ${e.message}"),
+    }
+    if policy_problem(req, true) is .Some(text) { return error_answer(400, text) }
+    let name = match req.name { .Set(v) => v.clone(), _ => "" }
+    let database = match req.database { .Set(v) => v.clone(), _ => "" }
+    let days = match req.retention_days { .Set(v) => v, _ => 0 }
+    let buffer = match req.buffer_days { .Set(v) => v, _ => 0 }
+    let active = req.is_active is .Set(true)
+    let inserted = try sql.returning_one<NewId>(
+        "INSERT INTO retention_policies (name, database, measurement, retention_days, buffer_days, is_active)
+			VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+        [.Text(name.clone()), .Text(database), measurement_value(req.measurement), .Int(days), .Int(buffer), .Bool(active)],
+    )
+    let id = match inserted {
+        .Ok(row) => row.id,
+        .Err(.UniqueViolation) => return error_answer(400, "Retention policy with name '$name' already exists"),
+        .Err(e) => return failed("Failed to create retention policy", e),
+    }
+    std.Log.info("Created retention policy", [.Int("policy_id", id), .Str("name", name)])
+    match try retention_policy(id) {
+        .Ok(.Some(p)) => json_answer(201, p),
+        _ => error_answer(500, "Failed to retrieve created policy"),
+    }
+}
+
+@derive(Copy, sql.Row)
+struct NewId { id: i64 }
+
+/// NULL for the whole database, which a body writes as null or as an empty string.
+fn measurement_value(f: Field<str>) -> sql.Val {
+    match f {
+        .Set(v) => if v.is_empty() { .Null } else { .Text(v.clone()) },
+        _ => .Null,
+    }
+}
+
+/// PUT /api/v1/retention/{id}: changes the fields that the body carries.
+fn update_policy(id_text: str, content_type: str, body: [u8]) -> server.Response needs { sql.Db, std.Log } {
+    let .Some(id) = atoi(id_text) else { return error_answer(400, "Invalid policy ID") }
+    let req = match try retention_policy_request(content_type, body) {
+        .Ok(r) => r,
+        .Err(e) => return error_answer(400, "Invalid request body: ${e.message}"),
+    }
+    if policy_problem(req, false) is .Some(text) { return error_answer(400, text) }
+
+    let columns: Vec<str> = []
+    let values: Vec<sql.Val> = []
+    if req.name is .Set(v) {
+        columns.push("name = ?")
+        values.push(.Text(v.clone()))
+    }
+    if req.database is .Set(v) {
+        columns.push("database = ?")
+        values.push(.Text(v.clone()))
+    }
+    if !req.measurement.is_absent() {
+        columns.push("measurement = ?")
+        values.push(measurement_value(req.measurement))
+    }
+    if req.retention_days is .Set(v) {
+        columns.push("retention_days = ?")
+        values.push(.Int(v))
+    }
+    if req.buffer_days is .Set(v) {
+        columns.push("buffer_days = ?")
+        values.push(.Int(v))
+    }
+    if req.is_active is .Set(v) {
+        columns.push("is_active = ?")
+        values.push(.Bool(v))
+    }
+    if columns.is_empty() { return error_answer(400, "no fields to update") }
+
+    // The rule on days spans two columns, and the body may carry one of them. The statement that
+    // writes also checks, against what the row will hold, so that no other update gets in between.
+    values.push(.Int(id))
+    values.push(match req.retention_days { .Set(v) => sql.Val.Int(v), _ => sql.Val.Null })
+    values.push(match req.buffer_days { .Set(v) => sql.Val.Int(v), _ => sql.Val.Null })
+    let assignments = std.text.join(columns, ", ")
+    let changed = try sql.exec(
+        "UPDATE retention_policies SET $assignments, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND COALESCE(?, retention_days) > COALESCE(?, buffer_days, 0)",
+        values,
+    )
+    match changed {
+        .Ok(0) => {}
+        .Ok(_) => {
+            std.Log.info("Updated retention policy", [.Int("policy_id", id)])
+            return match try retention_policy(id) {
+                .Ok(.Some(p)) => json_answer(200, p),
+                // Deleted meanwhile: Go Arc answers with a nil policy.
+                _ => server.Response.json(200, "null"),
+            }
+        }
+        .Err(.UniqueViolation) => {
+            let name = match req.name { .Set(v) => v.clone(), _ => "" }
+            return error_answer(400, "Retention policy with name ${gocompat.quote(name)} already exists")
+        }
+        .Err(e) => return failed("Failed to update retention policy", e),
+    }
+    match try sql.scalar_opt<i64>("SELECT 1 FROM retention_policies WHERE id = ?", [.Int(id)]) {
+        .Ok(.Some(_)) => error_answer(400, DAYS_RULE),
+        .Ok(.None) => error_answer(404, POLICY_NOT_FOUND),
+        .Err(e) => failed("Failed to update retention policy", e),
+    }
+}
+
+/// DELETE /api/v1/retention/{id}: the policy and its history, in one transaction.
+fn delete_policy(id_text: str) -> server.Response needs { sql.Db, std.Log } {
+    let .Some(id) = atoi(id_text) else { return error_answer(400, "Invalid policy ID") }
+    match try remove_policy(id) {
+        .Ok(0) => error_answer(404, POLICY_NOT_FOUND),
+        .Ok(_) => {
+            std.Log.info("Deleted retention policy", [.Int("policy_id", id)])
+            json_answer(200, MessageBody { message: "Retention policy deleted successfully" })
+        }
+        .Err(e) => failed("Failed to delete retention policy", e),
+    }
+}
+
+fn remove_policy(id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut t: sql.Tx| -> i64 {
+        t.exec(sql.join_queries([sql.frag("DELETE FROM retention_executions WHERE policy_id = "), sql.bind(id)], ""))?
+        t.exec(sql.join_queries([sql.frag("DELETE FROM retention_policies WHERE id = "), sql.bind(id)], ""))?
+    })?
+}
+
+@derive(std.Json, Eq, Show)
+struct RetentionExecution {
+    id: i64
+    policy_id: i64
+    execution_time: str
+    status: str
+    deleted_count: i64
+    cutoff_date: Option<str>
+    execution_duration_ms: f64
+    error_message: Option<str>
+}
+
+@derive(std.Json)
+struct ExecutionList { executions: Vec<RetentionExecution>, policy_id: i64 }
+
+@derive(sql.Row)
+struct ExecutionRow {
+    id: Cell
+    policy_id: Cell
+    execution_time: Cell
+    status: Cell
+    deleted_count: Cell
+    cutoff_date: Cell
+    execution_duration_ms: Cell
+    error_message: Cell
+}
+
+fn execution_of(row: ExecutionRow) -> RetentionExecution fails { BadCell } {
+    RetentionExecution {
+        id: int_of(row.id)?,
+        policy_id: int_of(row.policy_id)?,
+        execution_time: time_of(row.execution_time)?,
+        status: text_of(row.status)?,
+        deleted_count: int_of(row.deleted_count)?,
+        cutoff_date: optional_time_of(row.cutoff_date),
+        execution_duration_ms: optional_real_of(row.execution_duration_ms)? ?? 0.0,
+        error_message: optional_text_of(row.error_message)?,
+    }
+}
+
+/// GET /api/v1/retention/{id}/executions, newest first. A `limit` that is no number is 50, and a
+/// negative one is no limit.
+fn list_executions(id_text: str, limit_text: str) -> server.Response needs { sql.Db, std.Log } {
+    let .Some(id) = atoi(id_text) else { return error_answer(400, "Invalid policy ID") }
+    if !((try retention_policy(id)) is .Ok(.Some(_))) { return error_answer(404, POLICY_NOT_FOUND) }
+    let columns = cells("e", ["id", "policy_id", "execution_time", "status", "deleted_count", "cutoff_date", "execution_duration_ms", "error_message"])
+    let rows = match try sql.query_as<ExecutionRow>(
+        "SELECT $columns FROM retention_executions e
+			WHERE e.policy_id = ? ORDER BY e.execution_time DESC, e.id DESC LIMIT ?",
+        [.Int(id), .Int(atoi(limit_text) ?? 50)],
+    ) {
+        .Ok(rows) => rows,
+        .Err(e) => return failed("Failed to get executions", e),
+    }
+    let executions: Vec<RetentionExecution> = []
+    for row in rows {
+        match try execution_of(row) {
+            .Ok(e) => executions.push(e),
+            .Err(_) => std.Log.warn("Skipping unreadable retention execution row", [.Int("policy_id", id)]),
+        }
+    }
+    json_answer(200, ExecutionList { executions, policy_id: id })
+}
+
+/// Logs stored policies whose names cannot be a storage path: rows from before the names were
+/// checked. Call it once at the start; without it they only show as failing runs.
+pub fn warn_unusable_policies() needs { sql.Db, std.Log } {
+    let all = match try retention_policies() {
+        .Ok(all) => all,
+        .Err(e) => {
+            let reason = "$e"
+            std.Log.warn("Could not check stored retention policies against the current name rules", [.Str("error", reason)])
+            return
+        }
+    }
+    for p in all {
+        for what in name_problems(p) {
+            std.Log.warn(what, [.Str("policy", p.name), .Str("database", p.database), .Str("measurement", p.measurement ?? "")])
+        }
+    }
+}
+
+/// What is wrong with the names in a stored policy. It can be both.
+fn name_problems(p: RetentionPolicy) -> Vec<str> {
+    let out: Vec<str> = []
+    if !is_safe_segment(p.database) {
+        out.push("Retention policy has an unusable database name and will fail every run; update or delete it")
+    } else if is_reserved_root(p.database) {
+        out.push("Retention policy targets a storage root Arc reserves for its own state, not a database; delete it")
+    }
+    if p.measurement is .Some(m) && !m.is_empty() && !is_safe_segment(m) {
+        out.push("Retention policy has an unusable measurement name and will fail every run; update or delete it")
+    }
+    out
+}
+
+/// Logs a failed database call; the client learns only that it failed.
+priv fn failed(what: str, e: sql.Error) -> server.Response needs { std.Log } {
+    let reason = "$e"
+    std.Log.error(what, [.Str("error", reason)])
+    error_answer(500, what)
+}
