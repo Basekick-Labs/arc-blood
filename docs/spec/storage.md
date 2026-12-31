@@ -22,7 +22,7 @@ provide { Storage.Local([LocalStore { id: .Hot, path: "/var/lib/arc/data" }]) } 
 - A store that is not configured fails with `NotConfigured`. Go has a nil pointer there.
 - `admit_names` before the first write to a measurement; `check_names` before a query or delete, with `.None` for the measurement when there is only a database. `storage_glob` and every listing check by themselves.
 - `NameTime.after(now)` stamps new file names. Provide `NameTime.Live` once for the whole process.
-- Still to come, with the slice: `write_if_absent`, resume and the other staging calls, `move_object`, `remove_all`, `list_unusable` (4); `health` (3); `copy`, `object_sha` (6).
+- Still to come, with the slice: `write_if_absent`, resume and the other staging calls, `move_object`, `remove_all` (4); `health` (3); `copy`, `object_sha` (6).
 - `open` and `next` stream; an empty chunk means the end. `upload` is the way to stream a write: nothing is visible at the key until `commit`.
 - An upload callback returns `Result`, because Blood cannot catch the open failure set of a callback **[run]**.
 - An `Unsupported` error replaces Go's failed type assertion. Section 6 lists which kind supports what. Callers that branch on support in Go should branch on `configured(on).kind`.
@@ -69,13 +69,17 @@ The root is made absolute and created with mode 0700. Directories are 0700 and f
 
 **Delete** (`local.go:848`): also deletes `<key>.part`. A missing key is success **[run]**. `remove_dir` removes an empty directory, and, as in Go, a file at that path.
 
+**Leftovers of uploads** (`local.go:1623`, `1501`): `list_staged` returns the files that end in `.part` by the key they belong to; `delete_staged` accepts each of these keys, also one that itself ends in `.part` (file `x.part.part`) **[run]**. A partial whose key can never be valid is not in it.
+
+**Files no listing returns** (`local.go:1520`): `list_unusable` returns them with the reason. It leaves out `.arc-*.tmp` and the partials of valid keys, except when a directory has the name of the key: no upload can be for it **[run]**. So `x.part.part` and `dir.part` are in both lists.
+
 **Name spelling** (`name_spelling.go`): at start, probe files show whether the file system folds case or Unicode forms. If it does, or the probe fails, a database or measurement whose spelling differs from the one on disk is refused by `check_names`, `admit_names`, `storage_glob` and every listing. As in Go, reads, writes and deletes of a single key do not check it: callers admit the names first. The error kind says which of the two names conflicts.
 
 **Differences from Go**, all deliberate:
 
 | Case | Go | Here |
 |---|---|---|
-| Name on disk that is not UTF-8 | listed as a key | cannot be a key: left out of listings. `list_strict` fails, and so does `has_objects` when it finds nothing else |
+| Name on disk that is not UTF-8 | listed as a key | cannot be a key: left out of listings. `list_strict` fails, and so does `has_objects` when it finds nothing else. `list_unusable` returns it, without size and time |
 | `push` fails and the caller goes on | not possible: the copy ends | `commit` fails |
 | `check_names` with a name that can never be valid | callers check first | `InvalidPath` |
 | `admit_names` for a directory that was removed behind the server's back | the next write does not sync the new directory's name | it does |
@@ -213,7 +217,7 @@ SeaweedFS traps for tests **[run]**: with the default volume count it answers 50
 1. Key contract, prefixes, `storage_glob`, file names. Pure, with the tables above as tests.
 2. The service and the local layer: write, streamed write, read, size, exists, listings, delete, batch delete, name spelling, directory cache and races. **Slices 1 and 2 are done.**
 3. Startup write check, write health, metrics.
-4. Local: if absent, resume and staging, `list_unusable`, move. (`adopt` and `remove_dir` are done.)
+4. Local: if absent, resume and the other staging calls, move. (`adopt`, `remove_dir`, `sync`, `list_staged`, `delete_staged` and `list_unusable` are done.)
 5. S3: signing with AWS vectors, client, single put, reads, listings, deletes, error classes, retries, private CA.
 6. S3: multipart, server-side copy, if absent.
 7. Azure: shared key and SAS first, then connection string, then managed identity.
