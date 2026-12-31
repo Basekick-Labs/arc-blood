@@ -1,32 +1,51 @@
 namespace arc_log
 
-/// Standard output, with a limit on how long a write may wait for a reader.
-linear struct Outlet {
+// Callers put their lines into a queue, and one caller at a time writes. So nobody waits behind
+// another, whatever the reader does.
+
+struct Queue {
+    bytes: std.bytes.Bytes
+    /// Lines that were dropped and not yet reported.
+    lost: u64
+}
+
+/// Whoever holds this lock writes.
+linear struct Writer {
     /// Tells whether standard output takes more. Missing for a file, which always does.
     gate: Option<std.sys.Poller>
-    /// The last line did not get out in time, so the next ones do not wait.
-    stuck: bool
-    /// What was accepted, and how much of it is written. A line that has begun is always finished
-    /// before anything else, so that a slow reader gets whole lines.
+    /// What was taken from the queue, and how much of it is written.
     rest: std.bytes.Bytes
     done: u64
-    /// Lines that are missing if `rest` cannot be written.
-    carried: u64
-    /// Lines dropped since the last notice.
-    lost: u64
-    /// A failed write left a line without its end.
+    /// The last line of `rest` reports this many.
+    reported: u64
+    /// Lines that a failed write lost, not yet reported.
+    missed: u64
+    /// Something was left the last time, so the next writers do not wait for it.
+    behind: bool
+    /// Standard output took nothing for a second, so nobody waits at all.
+    stuck: bool
+    /// A write failed, perhaps in the middle of a line.
     torn: bool
-    /// A failure was reported.
-    failed: bool
+    /// The failure is on standard error.
+    told: bool
 }
 
 /// A pipe that takes anything takes this much at once, on every system.
 priv const PART: u64 = 512
-/// How long a line waits for room.
+/// How long a call waits for room, all in all.
 priv const PATIENCE_NS: u64 = 1_000_000_000
+/// How much may be in the queue. As much again can be in `rest`. A caller that has waited for half of
+/// its time may go up to twice as much, or others could always be faster.
+priv const QUEUED: u64 = 131_072
+/// How long a caller sleeps who needs room in the queue while another one writes.
+priv const NAP_NS: i64 = 1_000_000
 
-fn Outlet.open() -> Outlet needs { std.sys.Poll } {
-    Outlet { gate: open_gate(), stuck: false, rest: std.bytes.Bytes.new(), done: 0, carried: 0, lost: 0, torn: false, failed: false }
+fn new_queue() -> std.sync.Mutex<Queue> { std.sync.Mutex.new(Queue { bytes: std.bytes.Bytes.new(), lost: 0 }) }
+
+fn drop_queue(move queue: std.sync.Mutex<Queue>) { let _ = queue.into_inner() }
+
+fn new_writer() -> std.sync.Mutex<Writer> needs { std.sys.Poll } {
+    std.sync.Mutex.new(Writer { gate: open_gate(), rest: std.bytes.Bytes.new(), done: 0, reported: 0, missed: 0, behind: false, stuck: false, torn: false, told: false })
 }
 
 priv fn open_gate() -> Option<std.sys.Poller> needs { std.sys.Poll } {
@@ -36,23 +55,138 @@ priv fn open_gate() -> Option<std.sys.Poller> needs { std.sys.Poll } {
     .None
 }
 
-/// Has another second for what waits, and for saying what is missing.
-fn Outlet.close(move o: Outlet, format: Format) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+/// Has another second for what is left. What a reader does not take by then is lost.
+fn close_writer(move writer: std.sync.Mutex<Writer>, queue: std.sync.Mutex<Queue>, format: Format) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
     let until = patience()
-    if o.flush(until) && o.lost > 0 {
-        o.accept(.None, format, local_time(std.sys.Clock.wall().ns))
-        let _ = o.flush(until)
-    }
-    let Outlet { gate, .. } = move o
+    let w = writer.into_inner()
+    let _ = w.drain(queue, format, until)
+    let Writer { gate, .. } = move w
     if move gate is .Some(p) { std.sys.Poll.close(mut p) ?? () }
 }
 
-/// Until when a line that is logged now may wait.
-fn patience() -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_add(PATIENCE_NS) }
+priv fn patience() -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_add(PATIENCE_NS) }
+
+/// Takes a line and writes what it can. A line that finds no room in the queue within a second, or
+/// at once when standard output is stuck, is dropped and counted.
+fn write_line(queue: std.sync.Mutex<Queue>, writer: std.sync.Mutex<Writer>, format: Format, line: [u8]) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+    let until = patience()
+    let queued = queue_line(queue, line, QUEUED)
+    while true {
+        match write_some(queue, writer, format, until, !queued) {
+            // That writer looks into the queue once more when it has left the lock.
+            .Busy => if queued { return }
+            .Empty => if queued && is_empty(queue) { return }
+            .Left { stuck } => if queued {
+                return
+            } else if stuck {
+                if !queue_line(queue, line, QUEUED) { count_lost(queue) }
+                return
+            }
+        }
+        if queued { continue }
+        let left = until.saturating_sub(std.sys.Clock.now())
+        queued = queue_line(queue, line, if left < PATIENCE_NS / 2 { 2 * QUEUED } else { QUEUED })
+        if queued { continue }
+        if left == 0 {
+            count_lost(queue)
+            return
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: NAP_NS })
+    }
+}
+
+priv fn queue_line(queue: std.sync.Mutex<Queue>, line: [u8], most: u64) -> bool {
+    std.sync.Mutex.with(queue, |mut q: Queue| -> bool {
+        let fits = q.bytes.is_empty() || q.bytes.len() + line.len() <= most
+        if fits { q.bytes.push_bytes(line) }
+        fits
+    })
+}
+
+priv fn is_empty(queue: std.sync.Mutex<Queue>) -> bool { std.sync.Mutex.with(queue, |mut q: Queue| -> bool { q.bytes.is_empty() }) }
+
+priv fn count_lost(queue: std.sync.Mutex<Queue>) { std.sync.Mutex.with(queue, |mut q: Queue| -> () { q.lost += 1 }) }
+
+@derive(std.Copy)
+priv enum Turn {
+    /// Somebody else is writing.
+    Busy
+    Empty
+    Left { stuck: bool }
+}
+
+/// Writes what is there. Waits for room, at the latest until `until`, unless an earlier writer has
+/// already done so in vain; `needed` says that the caller cannot go on without room.
+priv fn write_some(queue: std.sync.Mutex<Queue>, writer: std.sync.Mutex<Writer>, format: Format, until: u64, needed: bool) -> Turn needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+    let result = std.sync.Mutex.try_with(writer, |mut w: Writer| -> Turn {
+        let waits = !w.stuck && (needed || !w.behind)
+        if w.drain(queue, format, if waits { until } else { 0 }) { .Empty } else { .Left { stuck: w.stuck } }
+    })
+    result ?? .Busy
+}
+
+/// False when something is left.
+priv fn Writer.drain(mut w: Writer, queue: std.sync.Mutex<Queue>, format: Format, until: u64) -> bool needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+    let moved = false
+    while true {
+        if w.done == w.rest.len() && !w.take(queue, format) {
+            w.behind = false
+            return true
+        }
+        if !w.room(until) {
+            w.behind = true
+            // Without a wait nothing is known about the reader.
+            if until > 0 && !moved { w.stuck = true }
+            return false
+        }
+        if !w.put_part() {
+            // Nobody waits for an output that fails.
+            w.missed += w.unwritten()
+            w.done = w.rest.len()
+            return true
+        }
+        moved = true
+        w.stuck = false
+        // One caller must not write for all the others without end.
+        if until > 0 && std.sys.Clock.now() >= until {
+            w.behind = w.done < w.rest.len()
+            return false
+        }
+    }
+    true
+}
+
+/// Moves the queue into `rest`, with a report of what was dropped after it. What a failed write lost
+/// was before it, and is reported first. False when there is nothing.
+priv fn Writer.take(mut w: Writer, queue: std.sync.Mutex<Queue>, format: Format) -> bool needs { std.sys.Clock } {
+    w.rest.clear()
+    w.done = 0
+    w.reported = 0
+    if w.missed > 0 {
+        std.mem.swap(mut w.reported, mut w.missed)
+    } else {
+        std.sync.Mutex.with(queue, |mut q: Queue| -> () {
+            std.mem.swap(mut w.rest, mut q.bytes)
+            std.mem.swap(mut w.reported, mut q.lost)
+        })
+    }
+    if w.reported > 0 {
+        let time = local_time(std.sys.Clock.wall().ns)
+        w.rest.push_bytes(formatted(format, time, .Warn, "log", "Log lines before this one are missing: standard output did not take them", [.Uint("missing", w.reported)]).view_of())
+    }
+    !w.rest.is_empty()
+}
+
+/// How many lines a failure loses: all whose end is not written, and those that the report counts.
+priv fn Writer.unwritten(w: Writer) -> u64 {
+    let n: u64 = 0
+    for b in w.rest.view_range(w.done, w.rest.len()) { if b == '\n' { n += 1 } }
+    if w.reported > 0 { n - 1 + w.reported } else { n }
+}
 
 /// Whether there is room, at the latest at `until`.
-priv fn Outlet.room(mut o: Outlet, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
-    let .Some(p) = std.mem.take(mut o.gate) else { return true }
+priv fn Writer.room(mut w: Writer, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let .Some(p) = std.mem.take(mut w.gate) else { return true }
     let events: Vec<std.sys.PollEvent> = []
     let found = false
     while true {
@@ -65,63 +199,31 @@ priv fn Outlet.room(mut o: Outlet, until: u64) -> bool needs { std.sys.Poll, std
         // A signal ends a wait early, and in a cancelled task none is longer than 20 ms.
         if found || left == 0 { break }
     }
-    o.gate = .Some(move p)
+    w.gate = .Some(move p)
     found
 }
 
-/// Takes a line, or drops it when the one before is not out by `until`. Waits only when the last
-/// line got out in time. What does not fit stays in `rest` for the next call.
-fn Outlet.line(mut o: Outlet, line: [u8], format: Format, time: str, until: u64) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
-    let until = if o.stuck { 0 } else { until }
-    if !o.flush(until) {
-        o.stuck = true
-        o.lost += 1
-        return
-    }
-    o.accept(.Some(line), format, time)
-    o.stuck = !o.flush(until)
-}
-
-/// Puts a line into the empty `rest`, after a notice if some are missing.
-priv fn Outlet.accept(mut o: Outlet, line: Option<[u8]>, format: Format, time: str) {
-    if o.torn { o.rest.push_str("\n") }
-    o.torn = false
-    if o.lost > 0 {
-        o.rest.push_bytes(formatted(format, time, .Warn, "log", "Log lines are missing here: standard output did not take them", [.Uint("missing", o.lost)]).view_of())
-    }
-    o.carried = o.lost
-    o.lost = 0
-    if line is .Some(bytes) {
-        o.rest.push_bytes(bytes)
-        o.carried += 1
-    }
-}
-
-/// Writes `rest` in parts while there is room. False when some of it is left at `until`.
-priv fn Outlet.flush(mut o: Outlet, until: u64) -> bool needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
-    while o.done < o.rest.len() {
-        if !o.room(until) { return false }
-        let to = std.num.min(o.done + PART, o.rest.len())
-        let part = o.rest.view_range(o.done, to).to_vec()
-        if !o.put(part) {
-            o.torn = o.done > 0
-            o.lost += o.carried
-            break
-        }
-        o.done = to
-    }
-    o.rest.clear()
-    o.done = 0
+priv fn Writer.put_part(mut w: Writer) -> bool needs { std.sys.Stdio } {
+    // Begins a new line after a failure. It can be an empty one, when nothing had been written.
+    if w.torn && !w.put([10u8]) { return false }
+    let to = std.num.min(w.done + PART, w.rest.len())
+    let part = w.rest.view_range(w.done, to).to_vec()
+    if !w.put(part) { return false }
+    w.done = to
     true
 }
 
 /// The first failure is reported on standard error.
-priv fn Outlet.put(mut o: Outlet, part: [u8]) -> bool needs { std.sys.Stdio } {
+priv fn Writer.put(mut w: Writer, part: [u8]) -> bool needs { std.sys.Stdio } {
     match (try std.sys.Stdio.write_out_no_sigpipe(part)) {
-        .Ok(_) => true
+        .Ok(_) => {
+            w.torn = false
+            true
+        }
         .Err(e) => {
-            if !o.failed { std.sys.Stdio.eprintln("arc: log lines are being lost: cannot write to standard output: ${e.kind.message()}") }
-            o.failed = true
+            if !w.told { std.sys.Stdio.eprintln("arc: log lines are being lost: cannot write to standard output: ${e.kind.message()}") }
+            w.told = true
+            w.torn = true
             false
         }
     }
