@@ -1,0 +1,185 @@
+namespace backup
+
+/// Writes a data file with one row for each minute from `from` to `to` of 10 o'clock.
+fn write_rows(db: duckdb.Db, path: str, from: i64, to: i64) needs { duckdb.Native, std.sys.Poll, std.sys.Fs } fails { duckdb.Error, std.sys.IoError } {
+    write_times(db, path, "SELECT TIMESTAMP '2026-03-01 10:00:00' + INTERVAL (i) MINUTE AS time, i AS v FROM range($from, ${to + 1}) t(i)")?
+}
+
+fn write_times(db: duckdb.Db, path: str, sql: str) needs { duckdb.Native, std.sys.Poll, std.sys.Fs } fails { duckdb.Error, std.sys.IoError } {
+    let .Ok(cut) = (try path.rfind("/")) else { return }
+    std.sys.Fs.make_dir_all(path[0..cut].clone())?
+    let conn = duckdb.acquire(db, .None)?
+    defer duckdb.release(move conn)
+    let _ = duckdb.exec(conn, "COPY ($sql) TO ${duckdb.literal(path)} (FORMAT parquet)", .None)?
+}
+
+fn two_stores(root: str) -> Vec<storage.LocalStore> { [storage.LocalStore { id: .Hot, path: "$root/data" }, storage.LocalStore { id: STORE, path: "$root/b" }] }
+
+/// `add` files are added, or why the restore is refused.
+fn outcome(db: duckdb.Db, mode: Mode) -> str needs { storage.Storage, duckdb.Native, std.sys.Poll, std.sys.Fs, std.Log } {
+    match try check_restore(db, RID, mode, { || .None }) {
+        .Ok(w) => "${w.compared.add.len()} added, ${w.compared.same.len()} same, ${w.compared.changed.len()} changed, ${w.compared.foreign.len()} foreign"
+        .Err(e) => e.text.clone()
+    }
+}
+
+/// The manifest and the list for what is in `data/` of the backup.
+fn complete_backup() needs { storage.Storage } fails { storage.Error } {
+    let entries: Vec<str> = []
+    for f in storage.Storage.list_strict(STORE, "$RID/data/")? { entries.push(entry(f.path["$RID/data/".len()..f.path.len()].clone(), f.size)) }
+    write_backup([], "[${std.text.join(entries, ",")}]", ",\"total_files\":${entries.len()}")?
+}
+
+test "the times of a file cover every row in it, in any unit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, duckdb.Native } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let s: i64 = 1_700_000_000
+        for (name, sql) in [
+            ("us", "SELECT unnest([TIMESTAMP '2023-11-14 22:13:21', TIMESTAMP '2023-11-14 22:13:20.000001']) AS time"),
+            ("old", "SELECT TIMESTAMP '1969-12-31 23:59:59.999999' AS time"), ("ns", "SELECT TIMESTAMP_NS '2023-11-14 22:13:20.000000001' AS time"), ("ms", "SELECT TIMESTAMP_MS '2023-11-14 22:13:20.5' AS time"),
+            ("s", "SELECT TIMESTAMP_S '2023-11-14 22:13:20' AS time"), ("tz", "SELECT TIMESTAMPTZ '2023-11-14 22:13:20+00' AS time"),
+            ("date", "SELECT DATE '1970-01-02' AS time"), ("text", "SELECT '2023' AS time"), ("none", "SELECT 1 AS v"),
+            ("null", "SELECT unnest([TIMESTAMP '2023-11-14', NULL]) AS time"), ("empty", "SELECT TIMESTAMP '2023-11-14' AS time LIMIT 0"),
+            ("time=2001-01-01/us", "SELECT TIMESTAMP_S '2023-11-14 22:13:20' AS time"),
+        ] { write_times(db, "${tmp.path()}/data/$name.parquet", sql)? }
+        std.sys.Fs.write("${tmp.path()}/data/junk.parquet", b"junk")?
+        std.sys.Fs.make_dir_all("${tmp.path()}/b")?
+        provide { storage.Storage.Local(two_stores(tmp.path())) } {
+            // DuckDB reads milliseconds and seconds as microseconds.
+            for (name, times) in [
+                ("us", Times.Between(s * 1_000_000_000 + 1000, (s + 1) * 1_000_000_000 + 999)), ("old", .Between(-1999, -1)), ("ns", .Between(s * 1_000_000_000 + 1, s * 1_000_000_000 + 1)),
+                ("ms", .Between(s * 1_000_000_000 + 500_000_000, s * 1_000_000_000 + 500_000_999)), ("s", .Between(s * 1_000_000_000, s * 1_000_000_000 + 999)),
+                ("tz", .Between(s * 1_000_000_000, s * 1_000_000_000 + 999)), ("date", .Between(86_400_000_000_000, 172_799_999_999_999)), ("empty", .Empty),
+                ("text", .Unknown), ("none", .Unknown), ("null", .Unknown), ("junk", .Unknown), ("absent", .Unknown), ("time=2001-01-01/us", .Between(s * 1_000_000_000, s * 1_000_000_000 + 999)),
+            ] { assert file_times(db, .Hot, "$name.parquet") == times }
+        }
+    }
+}
+
+test "a merge that could store rows twice is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, duckdb.Native } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let (data, kept) = ("${tmp.path()}/data", "${tmp.path()}/b/$RID/data")
+        std.sys.Fs.make_dir_all(data)?
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        write_rows(db, "$kept/$F", 0, 9)?
+        write_rows(db, "$kept/$G", 10, 19)?
+        provide { storage.Storage.Local(two_stores(tmp.path())) } {
+            complete_backup()?
+            for mode in [Mode.Merge, Mode.Append, Mode.Replace] { assert outcome(db, mode) == "2 added, 0 same, 0 changed, 0 foreign" }
+
+            // Later rows, and another table, do not matter.
+            write_rows(db, "$data/s/cpu/2026/03/01/10/new.parquet", 20, 29)?
+            write_rows(db, "$data/s/mem/2026/03/01/10/x.parquet", 0, 9)?
+            assert outcome(db, .Merge) == "2 added, 0 same, 0 changed, 2 foreign"
+
+            // Both files were compacted into one after the backup.
+            let compacted = "$data/s/cpu/2026/03/01/c_b1_daily.parquet"
+            write_rows(db, compacted, 0, 19)?
+            assert outcome(db, .Merge).starts_with("mode merge is refused, because rows could be stored twice in 1 tables. In s/cpu, $F of the backup and s/cpu/2026/03/01/c_b1_daily.parquet in storage")
+            assert outcome(db, .Append) == "2 added, 0 same, 0 changed, 3 foreign"
+            assert outcome(db, .Replace) == "2 added, 0 same, 0 changed, 3 foreign"
+            std.sys.Fs.remove(compacted)?
+
+            // A row delete has rewritten one: the last row is left, and it is in the backup too.
+            let rewritten = "$data/s/cpu/2026/03/01/10/f_d1.parquet"
+            write_rows(db, rewritten, 9, 9)?
+            assert outcome(db, .Merge).starts_with("mode merge is refused")
+            // Nothing is left.
+            write_rows(db, rewritten, 9, 8)?
+            assert outcome(db, .Merge) == "2 added, 0 same, 0 changed, 3 foreign"
+            // It cannot be read.
+            std.sys.Fs.write(rewritten, b"junk")?
+            assert outcome(db, .Merge).starts_with("mode merge is refused")
+            std.sys.Fs.remove(rewritten)?
+
+            // Files that are there already are not added again.
+            std.sys.Fs.write("$data/$F", std.sys.Fs.read("$kept/$F")?)?
+            assert outcome(db, .Merge) == "1 added, 1 same, 0 changed, 2 foreign"
+            std.sys.Fs.write("$data/$F", b"other")?
+            for mode in [Mode.Merge, Mode.Append] { assert outcome(db, mode).starts_with("1 files of the backup are in storage with another size, for example $F.") }
+            assert outcome(db, .Replace) == "1 added, 0 same, 1 changed, 2 foreign"
+        }
+    }
+}
+
+test "a restore is refused beside files in cold storage and names it cannot know" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, duckdb.Native } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let data = "${tmp.path()}/data"
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        std.sys.Fs.make_dir_all(data)?
+        write_rows(db, "${tmp.path()}/b/$RID/data/$F", 0, 9)?
+        provide { storage.Storage.Local(two_stores(tmp.path())) } {
+            complete_backup()?
+            write_rows(db, "$data/s/cpu/2026/03/01/10/back\\slash.parquet", 20, 29)?
+            for mode in [Mode.Merge, Mode.Replace] { assert outcome(db, mode).contains("the database s has 1 files with names that storage cannot use") }
+            assert outcome(db, .Append) == "1 added, 0 same, 0 changed, 0 foreign"
+            std.sys.Fs.write("${tmp.path()}/b/$RID/data/s/back\\slash.parquet", b"x")?
+            assert outcome(db, .Append).contains("back\\slash.parquet, a name that storage cannot use")
+            std.sys.Fs.remove("${tmp.path()}/b/$RID/data/s/back\\slash.parquet")?
+            std.sys.Fs.make_dir_all("$data/_arc_tiering/files/s")?
+            std.sys.Fs.write("$data/_arc_tiering/files/s/cpu.json", b"{}")?
+            for mode in [Mode.Merge, Mode.Append, Mode.Replace] { assert outcome(db, mode).contains("cold storage") }
+        }
+    }
+}
+
+test "with a damaged compaction manifest, files of the backup that are here count too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, duckdb.Native } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let (data, kept) = ("${tmp.path()}/data", "${tmp.path()}/b/$RID/data")
+        std.sys.Fs.make_dir_all(data)?
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let compacted = "s/cpu/2026/03/01/c_b1_daily.parquet"
+        write_rows(db, "$kept/$F", 0, 9)?
+        write_rows(db, "$kept/$compacted", 0, 9)?
+        write_rows(db, "$data/$compacted", 0, 9)?
+        provide { storage.Storage.Local(two_stores(tmp.path())) } {
+            complete_backup()?
+            assert outcome(db, .Merge) == "1 added, 1 same, 0 changed, 0 foreign"
+            std.sys.Fs.make_dir_all("$kept/_compaction_state/hourly/s")?
+            std.sys.Fs.write("$kept/_compaction_state/hourly/s/j.json.quarantined", b"{")?
+            assert outcome(db, .Merge).starts_with("mode merge is refused")
+            assert outcome(db, .Append) == "1 added, 1 same, 0 changed, 0 foreign"
+        }
+    }
+}
+
+test "a database behind a link is looked at, and spellings are compared with it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, duckdb.Native } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let (data, kept) = ("${tmp.path()}/data", "${tmp.path()}/b/$RID/data")
+        std.sys.Fs.make_dir_all(data)?
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        write_rows(db, "$kept/$F", 0, 9)?
+        write_rows(db, "${tmp.path()}/elsewhere/cpu/2026/03/01/10/x.parquet", 5, 6)?
+        std.sys.Fs.symlink("${tmp.path()}/elsewhere", "$data/s")?
+        provide { storage.Storage.Local(two_stores(tmp.path())) } {
+            complete_backup()?
+            assert outcome(db, .Merge).starts_with("mode merge is refused")
+            assert outcome(db, .Append) == "1 added, 0 same, 0 changed, 1 foreign"
+
+            // Refused only where the file system takes both for one, as on macOS.
+            let folds = storage.Storage.configured(.Hot) is .Some(i) && i.folds_names
+            for (old, new, says) in [("s/cpu", "s/Cpu", "does not tell them apart"), ("s", "S", "does not distinguish names")] {
+                std.sys.Fs.rename("$kept/$old", "$kept/on the way")?
+                std.sys.Fs.rename("$kept/on the way", "$kept/$new")?
+                complete_backup()?
+                if folds { assert outcome(db, .Append).contains(says) } else { assert outcome(db, .Append).starts_with("1 added") }
+                std.sys.Fs.rename("$kept/$new", "$kept/$old")?
+            }
+        }
+    }
+}

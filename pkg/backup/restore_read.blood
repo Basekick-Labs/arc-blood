@@ -1,0 +1,220 @@
+/// Reading a backup for a restore, and refusing what cannot be restored completely. Nothing is written here.
+namespace backup
+
+/// What a restore takes from a backup.
+struct Held {
+    manifest: Record
+    /// The data files that count, sorted by key.
+    files: Vec<Kept>
+    /// Schema anchors. Their contents are not in the list of checksums.
+    anchors: Vec<Kept>
+    /// Compaction manifests that recovery had set aside before the backup.
+    parked: Vec<Kept>
+    /// False for a backup of an old version of Go Arc: its files can only be checked by size.
+    checksums: bool
+    /// Every database of the backup, sorted, also one whose files are all left out.
+    databases: Vec<str>
+    /// What the backup says it lacks, for people. Empty when it is complete.
+    gaps: str
+}
+
+/// Reads and checks the backup `id`. Everything that is named or found has to fit together: a file that is
+/// missing, or that no list names, means that something has changed the backup.
+fn read_backup(id: str, mode: Mode, stop: || -> Option<str>) -> Held needs { storage.Storage, std.sys.Fs } fails { CannotRestore } {
+    let read = read_manifest(id) catch { e => fail CannotRestore { text: "the manifest of the backup cannot be read: ${e.text}" } }
+    let .Some(manifest) = read else { fail CannotRestore { text: "there is no complete backup $id" } }
+    check_whole(manifest, mode)?
+
+    let lead = "$id/data/"
+    for u in storage.Storage.list_unusable(STORE, lead) catch { e => fail unreadable(e) } {
+        fail CannotRestore { text: "the backup has ${u.path}, a name that storage cannot use" }
+    }
+    let (files, anchors, parked, manifests): (Vec<Kept>, Vec<Kept>, Vec<Kept>, Vec<Kept>) = ([], [], [], [])
+    let root = if storage.Storage.configured(STORE) is .Some(i) && i.kind == .Local { i.root.clone() } else { "" }
+    for f in storage.Storage.list_strict(STORE, lead) catch { e => fail unreadable(e) } {
+        // A link could lead to any file of this machine.
+        if !root.is_empty() && !((try std.sys.Fs.stat("$root${f.path}")) is .Ok(st) && st.kind == .File) { fail CannotRestore { text: "${f.path} in the backup is no regular file" } }
+        let k = Kept { key: f.path[lead.len()..f.path.len()].clone(), size: f.size }
+        storage.validate_key(k.key) catch { e => fail CannotRestore { text: "the backup has ${k.key}: ${e.text}" } };
+        let top = table_of(k.key).0
+        if !storage.is_reserved_root_dir(top) {
+            if !k.key.ends_with(".parquet") { fail CannotRestore { text: "the backup has ${k.key}, which is no data file" } }
+            if top == k.key { fail CannotRestore { text: "the backup has ${k.key}, which is in no database" } }
+            files.push(k)
+        } else if top == ANCHOR_DIR && k.key.ends_with(".parquet") {
+            anchors.push(k)
+        } else if top == compaction.MANIFEST_DIR && k.key.ends_with(compaction.PARKED_SUFFIX) {
+            parked.push(k)
+        } else if top == compaction.MANIFEST_DIR && k.key.ends_with(".json") {
+            manifests.push(k)
+        } else {
+            fail CannotRestore { text: "the backup has ${k.key}, which is neither data nor something that belongs to it" }
+        }
+        if stop() is .Some(why) { fail CannotRestore { text: why } }
+    }
+    let listed = read_list(id, stop)?
+    let checksums = listed is .Some(_)
+    match listed {
+        .Some(l) => files = with_checksums(files, l)?
+        .None => {}
+    }
+    // `total_files` has the anchors in it, and the files that could not be read.
+    let expected = manifest.count("total_files").saturating_sub(manifest.count("skipped_files"))
+    let found = (files.len() + anchors.len()).to_i64()
+    if found != expected { fail CannotRestore { text: "the backup has $found data files and schema anchors, and its manifest says $expected" } }
+    let states = manifest.count("compaction_state_files").saturating_sub(manifest.count("skipped_metadata_files"))
+    if (manifests.len() + parked.len()).to_i64() < states { fail CannotRestore { text: "the backup has ${manifests.len() + parked.len()} compaction manifests, and its manifest says $states" } }
+    let databases = files.map { f => table_of(f.key).0 }
+    databases.sort()
+    databases.dedup()
+    let jobs: Vec<OpenThen> = []
+    for m in manifests {
+        let body = storage.Storage.read(STORE, "$lead${m.key}") catch { e => fail unreadable(e) }
+        let .Some(job) = compaction.Manifest.decode(body) else { fail CannotRestore { text: "the compaction manifest ${m.key} in the backup is damaged, so it is not known which of its files count" } }
+        jobs.push(OpenThen { key: m.key.clone(), job })
+    }
+    files = settle_kept(files, jobs)?
+    files.sort_by { a, b => a.key.cmp(b.key) }
+    Held { gaps: gaps_of(manifest), manifest, files, anchors, parked, checksums, databases }
+}
+
+priv fn unreadable(e: storage.Error) -> CannotRestore { CannotRestore { text: "the backup cannot be read: ${e.text}" } }
+
+/// The files that the backup lacks by its own account, "" for none. Of those that could not be read, some were
+/// gone because they were no data any more. What a cluster removed from the backup again was none either.
+fn gaps_of(m: Record) -> str {
+    let out: Vec<str> = []
+    for (n, what) in [
+        (m.count("skipped_files").saturating_sub(m.count("skipped_reconciled")), "that could not be read"),
+        (m.count("unaddressable_files"), "with names that storage cannot use"),
+        (m.count("manifest_only_files"), "that only the cluster knew"),
+        (m.count("cold_files_excluded"), "in cold storage"),
+    ] { if n > 0 { out.push("$n $what") } }
+    // A cluster leaves out what it does not know. A few are leftovers; with many, its list was wrong.
+    let (unknown, known) = (m.count("unregistered_skipped"), m.count("total_files").saturating_sub(m.count("auxiliary_files")))
+    if unknown > 0 && unknown.saturating_mul(10) > known.saturating_add(unknown) { out.push("$unknown that the cluster did not know") }
+    std.text.join(out, ", ")
+}
+
+/// Refuses a backup that needs something this port does not have, and with `Replace` one that says it lacks
+/// files: they would be removed here and could not come back.
+fn check_whole(m: Record, mode: Mode) fails { CannotRestore } {
+    for t in m.texts("run_targets") { if t != "" { fail CannotRestore { text: "a part of this backup is at the target $t, and this port of Arc cannot read named targets yet. Restore it with Go Arc" } } }
+    if m.count("cold_files") > 0 { fail CannotRestore { text: "the backup has files of cold storage, which this port of Arc cannot restore yet. Restore it with Go Arc" } }
+    if m.has("iceberg_warehouse") || m.flag("has_iceberg_catalog") { fail CannotRestore { text: "the backup has an Iceberg catalog, which this port of Arc cannot restore yet. Restore it with Go Arc" } }
+    if mode != .Replace { return }
+    let gaps = gaps_of(m)
+    if !gaps.is_empty() { fail CannotRestore { text: "mode replace is refused: the backup lacks files ($gaps), and replace would remove them here. Use merge or append" } }
+    let held = m.list("databases").filter({ d => d.count("file_count") > 0 }).map { d => d.text("name") }
+    for d in m.texts("scope") {
+        // The files of a spoke's database count for the first part of its name.
+        if !held.contains(table_of(d).0) { fail CannotRestore { text: "mode replace is refused: the backup has no data files of the database $d, so replace would only remove what is there" } }
+    }
+}
+
+/// The sizes and checksums of the list, put to the files that were found.
+priv fn with_checksums(files: Vec<Kept>, listed: Vec<Kept>) -> Vec<Kept> fails { CannotRestore } {
+    let by_key: Map<str, Kept> = Map.new()
+    for l in listed {
+        if by_key.contains(l.key) { fail CannotRestore { text: "$LIST_FILE names ${l.key} twice" } }
+        by_key.insert(l.key.clone(), l.clone())
+    }
+    let out: Vec<Kept> = []
+    for f in files {
+        let .Some(l) = by_key.remove(f.key) else { fail CannotRestore { text: "the backup has ${f.key}, but $LIST_FILE does not name it" } }
+        if l.size != f.size { fail CannotRestore { text: "${f.key} has ${f.size} bytes in the backup instead of ${l.size}" } }
+        out.push(l)
+    }
+    for l in listed { if by_key.contains(l.key) { fail CannotRestore { text: "${l.key} is missing in the backup" } } }
+    out
+}
+
+priv fn has_files(d: std.json.Doc) -> bool {
+    let .Some(files) = d.root().get("files") else { return false }
+    files.is_array() || files.is_null()
+}
+
+/// More than any entry needs: the longest key has about a kilobyte.
+priv const ENTRY_LIMIT: u64 = 65536
+
+/// The entries of `manifest-files.json`, `.None` if there is no such file. It can have hundreds of megabytes,
+/// so it is read piece by piece.
+fn read_list(id: str, stop: || -> Option<str>) -> Option<Vec<Kept>> needs { storage.Storage } fails { CannotRestore } {
+    let r = match move (try storage.Storage.open(STORE, "$id/$LIST_FILE", 0)) {
+        .Ok(r) => move r
+        .Err(e) => { if e.kind == .ObjectNotFound { return .None }; fail unreadable(e) }
+    }
+    defer storage.Storage.close(move r)
+    let s = Scan { depth: 0, quoted: false, escaped: false, entry: [], rest: [], in_files: false, arrays: 0, more: false }
+    let out: Vec<Kept> = []
+    loop {
+        if stop() is .Some(why) { fail CannotRestore { text: why } }
+        let bytes = storage.Storage.next(mut r, 1 << 20) catch { e => fail unreadable(e) }
+        if bytes.is_empty() { break }
+        for b in bytes { if s.take(b)? is .Some(entry) { out.push(entry_of(entry)?) } }
+    }
+    // What is left is the object without its entries.
+    let rest = std.text.from_utf8_lossy(s.rest)
+    let ok = s.depth == 0 && !s.quoted && s.arrays <= 1 && (try std.json.Doc.parse(rest)) is .Ok(d) && d.root().is_object() && has_files(d)
+    if !ok { fail bad_list("it is cut off or not valid JSON") }
+    .Some(out)
+}
+
+priv fn bad_list(why: str) -> CannotRestore { CannotRestore { text: "$LIST_FILE cannot be used: $why" } }
+
+/// Cuts the objects out of the only array of the file.
+priv struct Scan { depth: u64, quoted: bool, escaped: bool, entry: Vec<u8>, rest: Vec<u8>, in_files: bool, arrays: u64, more: bool }
+
+priv fn Scan.take(mut s: Scan, b: u8) -> Option<Vec<u8>> fails { CannotRestore } {
+    // An entry is an object in an array in the object.
+    let within = s.in_files && s.depth >= 2
+    if s.quoted {
+        if s.escaped { s.escaped = false } else if b == '\\' { s.escaped = true } else if b == '"' { s.quoted = false }
+    } else if b == '"' {
+        s.quoted = true
+    } else if b == '{' || b == '[' {
+        s.depth += 1
+        if s.depth == 2 && b == '[' { s.in_files = true; s.arrays += 1; s.more = false }
+    } else if b == '}' || b == ']' {
+        if s.depth == 0 { fail bad_list("it is not valid JSON") }
+        s.depth -= 1
+        if s.depth == 1 { s.in_files = false }
+    }
+    if s.in_files && s.depth >= 3 || within && s.depth >= 2 && !s.entry.is_empty() {
+        if s.entry.is_empty() && s.more { fail bad_list("it is not valid JSON") }
+        s.entry.push(b)
+        if s.entry.len() > ENTRY_LIMIT { fail bad_list("an entry is longer than 64 KiB") }
+        if s.depth == 2 { s.more = true; return .Some(std.mem.replace(mut s.entry, [])) }
+        return .None
+    }
+    // Between the entries only commas and spaces can be, and those would spoil the rest.
+    if within && s.in_files {
+        if b == ',' && s.more { s.more = false; return .None }
+        if b != ' ' && b != '\n' && b != '\r' && b != '\t' { fail bad_list("its list has something else than objects") }
+        return .None
+    }
+    s.rest.push(b)
+    if s.rest.len() > ENTRY_LIMIT { fail bad_list("it has more than its list of files") }
+    .None
+}
+
+priv fn entry_of(bytes: Vec<u8>) -> Kept fails { CannotRestore } {
+    let fields = [
+        gocompat.BodyField { name: "path", go_name: "Path", kind: .Str },
+        gocompat.BodyField { name: "sha256", go_name: "SHA256", kind: .Str },
+        gocompat.BodyField { name: "size_bytes", go_name: "SizeBytes", kind: .Int },
+    ]
+    let b = gocompat.parse_body("application/json", bytes, "manifestFile", fields) catch { _ => fail bad_list("an entry has fields of the wrong type") }
+    let key = b.str("path") ?? ""
+    let size = b.i64("size_bytes") ?? -1
+    let sha256 = std.text.ascii_lower_str(b.str("sha256") ?? "")
+    if key.is_empty() || size < 0 { fail bad_list("an entry has no path or no size") }
+    if !sha256.is_empty() && !is_sha256(sha256) { fail bad_list("the checksum of $key is none") }
+    Kept { key, size: size.to_u64(), sha256: if sha256.is_empty() { .None } else { .Some(sha256) } }
+}
+
+priv fn is_sha256(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i: u64 in 0..64 { let c = s.byte(i); if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false } }
+    true
+}

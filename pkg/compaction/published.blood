@@ -1,0 +1,76 @@
+/// Snapshots of tables for other engines, such as Iceberg.
+namespace compaction
+
+/// What the unit that publishes tables for other engines does for compaction. It is declared here, so that compaction does not
+/// depend on that unit. All of it can be called with a hold of files, so nothing here may wait for one.
+pub shareable service Published {
+    /// Whether anything of `measurement` (`db/cpu/`) is published, so that its old files can be missed. For "" whether anything
+    /// at all is. It returns at once. It is true from before the first list of files is made for it, and when it is not known.
+    fn publishes(measurement: str) -> bool;
+    /// Queries read other files of `measurement` than before. It returns at once, and may come at any time.
+    fn changed(measurement: str);
+    /// Publishes what queries read of `measurement` now, and waits for that, but not longer than `limit`, which is more than 0.
+    /// True when what is published then names no file that queries leave out, also because nothing of the table is published.
+    ///
+    /// False at once when the table is published but cannot be now: the last try failed, there is no room, or the server stops.
+    fn settle(measurement: str, limit: std.time.Duration) -> bool;
+}
+
+/// Lets old files stay until what is published does not name them. Provide it on top of `OpenJobs.Live`. Without it nobody waits.
+pub layer OpenJobs.AndPublished: OpenJobs needs { OpenJobs, Published, arc_metrics.Metrics, std.Log } {
+    fn publishes(measurement: str) -> bool { Published.publishes(measurement) }
+    fn changed(measurement: str) { if !measurement.is_empty() { Published.changed(measurement) } }
+    fn publish(measurement: str, limit: std.time.Duration) -> bool { Published.settle(measurement, limit) }
+    fn removed_unpublished(measurement: str, files: u64) {
+        if files == 0 || !Published.publishes(measurement) { return }
+        arc_metrics.Metrics.add(arc_metrics.ICEBERG_REMOVED_UNPUBLISHED, files)
+        std.Log.warn("Files were deleted before a version without them was published. Queries of other engines can fail until the next one", [.Str("measurement", measurement), .Uint("files", files)])
+    }
+    ..
+}
+
+/// How long the old files of one job stay for this, from when it was first asked for. A DELETE can wait for a file that was
+/// replaced, so those have less.
+priv const PUBLISH_JOB_NS: u64 = 30_000_000_000
+priv const PUBLISH_REPLACED_NS: u64 = 10_000_000_000
+/// How long it is asked for right before they go.
+priv const PUBLISH_LAST_NS: u64 = 1_000_000_000
+/// How long one look at many jobs waits for it, however many tables they are of.
+priv const PUBLISH_ROUND_NS: u64 = 10_000_000_000
+
+/// `asked`: the answers for tables, which hold for the jobs that were open before the first of them. `removed`: how many files
+/// of a table went without a yes.
+priv struct PublishRound { left: u64 = PUBLISH_ROUND_NS, asked: Vec<(str, bool)> = [], removed: Vec<(str, u64)> = [] }
+
+/// Whether the old files of this job can go as far as this is concerned. Each table is asked for once. A no without asking, which
+/// `was_asked` tells, when too little time is left.
+priv fn publish_once(mut r: PublishRound, j: Unsettled, most: u64) -> bool needs { OpenJobs, std.sys.Clock } {
+    if !j.can_be_missed() { return true }
+    for a in r.asked { if a.0 == j.table { return a.1 } }
+    let limit = std.num.min(r.left, most)
+    // A manifest that could not be read does not tell its table.
+    if limit == 0 || r.left < PUBLISH_LAST_NS || j.table.is_empty() { return false }
+    let begun = std.sys.Clock.now()
+    let done = OpenJobs.publish(j.table, std.time.Duration { ns: limit.to_i64() })
+    r.left = r.left.saturating_sub(std.sys.Clock.now().saturating_sub(begun))
+    r.asked.push((j.table.clone(), done))
+    done
+}
+
+priv fn was_asked(r: PublishRound, table: str) -> bool { table.is_empty() || r.asked.any({ a => a.0 == table }) }
+
+fn Unsettled.can_be_missed(j: Unsettled) -> bool needs { OpenJobs } { !j.broken && OpenJobs.publishes(j.table) }
+
+priv fn count_removed(mut r: PublishRound, table: str, files: u64) {
+    if files == 0 { return }
+    for i: u64 in 0..r.removed.len() { if r.removed[i].0 == table {
+        r.removed[i] = (table.clone(), r.removed[i].1 + files)
+        return
+    } }
+    r.removed.push((table.clone(), files))
+}
+
+/// One line for a table, not one for each of thousands of jobs.
+priv fn report_removed(r: PublishRound) needs { OpenJobs } { for t in r.removed { OpenJobs.removed_unpublished(t.0, t.1) } }
+
+fn Unsettled.stays(j: Unsettled) -> u64 { if j.replaced { PUBLISH_REPLACED_NS } else { PUBLISH_JOB_NS } }

@@ -93,8 +93,9 @@ priv fn sync_and_stay(mut said: str, looked: std.sync.Channel<()>, first: || -> 
 
 /// An open job, and since when it is known. Kept from look to look: with a new moment each time, a
 /// table that is always read would never be free. `said` is the reason that is in the log. `logged` is
-/// since when it waits for the write-ahead log.
-priv struct Waiting { job: Unsettled, moment: Moment, tried: u64 = 0, said: str = "", logged: Option<u64> = .None }
+/// since when it waits for the write-ahead log. `asked` is when its table was first to be published for it, and `last` when that
+/// was last.
+priv struct Waiting { job: Unsettled, moment: Moment, tried: u64 = 0, said: str = "", logged: Option<u64> = .None, asked: Option<u64> = .None, last: u64 = 0 }
 
 /// A log that takes longer has a problem, which it reports itself. This tells what it means here.
 priv const LOG_LATE_NS: u64 = 60_000_000_000
@@ -114,14 +115,27 @@ priv fn settle_free(mut waiting: Vec<Waiting>)
         // recovery takes a later moment then.
         let now = moment ?? Readers.moment()
         moment = .Some(now)
-        next.push(known ?? Waiting { job: j.clone(), moment: now })
+        if known is .None { OpenJobs.changed(j.table) }
+        let next_one = known ?? Waiting { job: j.clone(), moment: now }
+        // By table: new jobs of a slow one must not put it before the others again.
+        for w in waiting { if w.job.table == j.table { next_one.last = std.num.max(next_one.last, w.last) } }
+        next.push(next_one)
     }
+    // A table that takes all the time of a round comes last in the next one.
+    next.sort_by { a, b => std.Ord.cmp(a.last, b.last) }
     waiting = next
+    let in_log: i64 = 0
+    let round = PublishRound {}
+    end_free(mut waiting, mut in_log, mut round)
+    arc_metrics.Metrics.set(arc_metrics.COMPACTION_JOBS_WAITING_FOR_LOG, in_log)
+    report_removed(round)
+}
+
+priv fn end_free(mut waiting: Vec<Waiting>, mut in_log: i64, mut round: PublishRound)
+    needs { storage.Storage, FileLocks, OpenJobs, Readers, arc_metrics.Metrics, std.Log, std.sys.Clock, std.tasks.Tasks }
+{
     // Many jobs can be behind one hold. Only the first waits for it.
     let limit = std.time.millis(100)
-    let in_log: i64 = 0
-    // Also when this ends early.
-    defer arc_metrics.Metrics.set(arc_metrics.COMPACTION_JOBS_WAITING_FOR_LOG, in_log)
     for i: u64 in 0..waiting.len() {
         if std.tasks.scope_cancelled() { return }
         let w = waiting[i].clone()
@@ -142,9 +156,20 @@ priv fn settle_free(mut waiting: Vec<Waiting>)
         }
         waiting[i].logged = .None
         if usage == .Busy { continue }
-        match end_job(w.job, since, limit) {
+        let now = std.sys.Clock.now()
+        let most = std.num.max(w.job.stays().saturating_sub(now.saturating_sub(w.asked ?? now)), PUBLISH_LAST_NS)
+        let published = publish_once(mut round, w.job, most)
+        if !published {
+            // The others have used up the time, so this table comes first at the next look.
+            if !was_asked(round, w.job.table) { continue }
+            let first = w.asked ?? now
+            waiting[i].last = std.num.max(now, 1)
+            waiting[i].asked = .Some(first)
+            if std.sys.Clock.now().saturating_sub(first) < w.job.stays() { continue }
+        }
+        match end_job(w.job, since, limit, published, mut round) {
             .InUse => limit = std.time.millis(0),
-            .Over(.Some(done)) => if done.outcome.counts() && !done.replaces { arc_metrics.Metrics.add(arc_metrics.COMPACTION_MANIFESTS_RECOVERED, 1) },
+            .Over(.Some(done)) => if done.outcome.counts() && !done.replaces && !w.job.done { arc_metrics.Metrics.add(arc_metrics.COMPACTION_MANIFESTS_RECOVERED, 1) },
             .Over(.None) | .Later => {},
             .Kept(r) => {
                 waiting[i].tried = std.num.max(std.sys.Clock.now(), 1)
