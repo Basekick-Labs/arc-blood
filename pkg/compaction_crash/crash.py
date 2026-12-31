@@ -320,24 +320,21 @@ def ends(seed_dir, total):
     assert rows_read(out) == [[str(total)] * 2 + ['sure=true']], out
     print('the server dies while a job waits for a query')
 
-    # The log of the server can still need the old files, unless its directory is empty or not there.
-    log = os.path.join(c.dir + '-log'); os.makedirs(log)
-    for name in ['arc-20260102_030405.000000000.wal', None]:
-        if name: open(log + '/' + name, 'w').close()
-        c = Case(seed_dir, total); done = by_hand(c, c.temp(), **(dict(wal_directory=log) if name else {}))
-        assert done.returncode == 0 and json.loads(done.stdout)['success'] and 'the next start of the server deletes them' in done.stderr, done
+    # The log of the server can still need the old files, unless its directory is known to be empty.
+    log = os.path.join(os.path.realpath(tempfile.gettempdir()), 'log-%d' % os.getpid()); os.makedirs(log)
+    kept = log + '/arc-20260102_030405.000000000.wal'; open(kept, 'w').close()
+    for more, why in [({}, 'does not name'), (dict(wal_directory=log), 'there are files in'), (dict(wal_directory=log + '/none'), 'cannot be read'), (dict(wal_directory='data/wal'), 'not an absolute path')]:
+        c = Case(seed_dir, total); done = by_hand(c, c.temp(), **more)
+        assert done.returncode == 0 and json.loads(done.stdout)['success'] and why in done.stderr and 'next start of the server' in done.stderr, (why, done)
         assert c.window() == 'manifest=yes output=yes inputs=all', c.window()
         c.run(c.temp()); c.check(True); c.drop()
-        if name: os.remove(log + '/' + name)
-    c = Case(seed_dir, total); done = by_hand(c, c.temp(), wal_directory=log + '/none')
-    assert done.returncode == 0 and done.stderr == '', done
-    c.check(True); c.drop()
+    os.remove(kept)
     print('a job by hand leaves the old files when the log may need them')
 
     c = Case(seed_dir, total); done = by_hand(c, c.temp(), wal_directory=log)
     os.rmdir(log)
     answer = json.loads(done.stdout)
-    assert done.returncode == 0 and answer['success'] and answer['files_compacted'] == c.inputs, (done, answer)
+    assert done.returncode == 0 and done.stderr == '' and answer['success'] and answer['files_compacted'] == c.inputs, (done, answer)
     c.check(True)
     for args, body in (([], ''), (['--job-stdin'], 'not json')):
         done = subprocess.run([BIN, 'compact', *args], input=body, capture_output=True, text=True, timeout=30)
