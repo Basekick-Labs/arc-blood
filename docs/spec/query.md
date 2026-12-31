@@ -251,8 +251,17 @@ A MessagePack answer holds each column whole, so its rows are read and encoded b
 
 The JSON answer is sent as the rows are read, in pieces of about 64 KiB. A failure before the first rows has its own status. After that the answer stays a 200 and ends with `"truncated":true` and the reason: the time limit, a stopping server, a value that JSON cannot carry, or rows that DuckDB failed to give. The connection to DuckDB is held until the answer is sent, as in Go; `query.timeout` covers sending too and is checked between the pieces, so a slow reader holds it until the limit has passed and the client has then taken about one more piece, or taken nothing for `server.write_timeout`. Go has one write deadline for the whole answer instead. With `query.timeout` 0 there is no such limit. A client that takes nothing for `server.write_timeout`, or that left, is cut off without the last chunk.
 
+Tables are checked against DuckDB's parser before a statement runs (`query.check_tables`, `arc_sql.check_tree`). The text is the one that DuckDB runs, after all rewriting.
+Each source of rows in its syntax tree must be a name that WITH defines there, a `read_parquet` call with paths and options that Arc wrote, or one of the functions and catalog views listed in `pkg/arc_sql/parsed.blood`.
+Everything else is a 400, in DuckDB's words where it has some. A test compares the list with what the linked DuckDB offers. `query.run_checked` does both steps; whatever else runs client SQL calls it or `check_tables`.
+Its cost grows with the text: milliseconds at the default `query.max_sql_length`, but for a statement of 1 MiB that is all expressions the tree is up to 130 MB of text, and the check takes seconds and more than 1 GB of memory.
+
 Deliberate differences:
 
+- DuckDB has no syntax tree for a PIVOT without an IN list. It is taken when it is the whole statement, also after WITH or EXPLAIN, its source is one table or subquery, and no query or set operation stands after ON. Anywhere else it is a 400.
+- Catalog views and functions about databases, indexes, settings, the version, time zones and the optimizer are a 400 (`pg_database`, `pg_am`, `duckdb_databases()`, `pragma_version()`): the list has only what describes tables, columns, types, functions and keywords.
+- An unknown table is refused in DuckDB's words, but without its "Did you mean" line, and also in a WITH query that nothing uses.
+- Tables that stand after thousands of WITH names are a 400 once they need 5,000,000 comparisons.
 - UNION, BIGNUM and GEOMETRY, at any depth, are a 501 that names the type, because the pool does not decode them (section 7.1). VARIANT is a 400, as in Go.
 - `'-infinity'::TIMESTAMP_S` is written as DuckDB's infinity, not as the year that Go's overflow gives.
 - The server does not start when `database.extensions` is set: the linked DuckDB has no `spatial`.
