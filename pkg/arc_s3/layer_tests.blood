@@ -1,0 +1,446 @@
+namespace arc_s3
+
+/// A small S3 in memory. Listings have two names per page.
+priv struct Shop {
+    objects: std.BTreeMap<str, (str, str)>
+    /// By id: the key, the mark and the parts.
+    uploads: std.BTreeMap<str, (str, str, Vec<str>)>
+    next: u64
+    /// `METHOD key` of requests that fail, each once, with what happens.
+    trouble: Vec<(str, Trouble)>
+    log: Vec<str>
+    bucket: bool
+}
+
+/// `Lost`: the store does it, but the answer does not arrive.
+@derive(Copy, Eq)
+priv enum Trouble { Lost, Refuse, Broken }
+
+priv fn shop() -> std.sync.Shared<std.sync.Mutex<Shop>> {
+    std.sync.Shared.new_mutex(Shop { objects: std.BTreeMap.new(), uploads: std.BTreeMap.new(), next: 1, trouble: [], log: [], bucket: true })
+}
+
+priv fn reply(status: u16, body: str, headers: Vec<(str, str)> = []) -> http.ClientResponse {
+    let h = http.ClientHeaders.new()
+    h.set("content-length", "${body.len()}") catch { _ => {} }
+    for (k, v) in headers { h.set(k, v) catch { _ => {} } }
+    http.ClientResponse { status, headers: h, body: std.bytes.of_str(body) }
+}
+
+priv fn no(status: u16, code: str) -> http.ClientResponse { reply(status, "<Error><Code>$code</Code><Message>m</Message></Error>") }
+
+priv fn field(query: str, name: str) -> str {
+    for part in query.split("&") {
+        if !part.starts_with("$name=") { continue }
+        let out = ""
+        std.enc.push_percent_decode_form(mut out, part[name.len() + 1..]) catch { _ => {} }
+        return out
+    }
+    ""
+}
+
+priv fn serve(mut s: Shop, req: http.ClientRequest) -> http.ClientResponse {
+    let rest = req.url["http://arc-data.minio.local/".len()..].clone()
+    let cut = rest.find("?") ?? rest.len()
+    let query = if cut < rest.len() { rest[cut + 1..].clone() } else { "" }
+    let path = rest[..cut].clone()
+    let key = field("k=$path", "k")
+    let body = match req.body {
+        .Bytes { data } => std.text.from_utf8_lossy(data)
+        _ => ""
+    }
+    if !s.bucket { return if req.method == .Head { reply(404, "") } else { no(404, "NoSuchBucket") } }
+    let id = field(query, "uploadId")
+    match req.method {
+        .Put => {
+            if id.is_empty() {
+                s.objects.insert(key, (body, ""))
+                return reply(200, "")
+            }
+            let .Some((k, mark, parts)) = s.uploads.remove(id) else { return no(404, "NoSuchUpload") }
+            parts.push(body)
+            s.uploads.insert(id, (k, mark, parts))
+            reply(200, "", [("etag", "\"p\"")])
+        }
+        .Post => {
+            if query == "uploads=" {
+                let id = "u${s.next}"
+                s.next += 1
+                s.uploads.insert(id.clone(), (key, req.headers.get(UPLOAD_MARK) ?? "", []))
+                return reply(200, "<InitiateMultipartUploadResult><UploadId>$id</UploadId></InitiateMultipartUploadResult>")
+            }
+            if query == "delete=" {
+                let out = "<DeleteResult>"
+                for x in body.split("<Key>") {
+                    let .Ok(end) = (try x.find("</Key>")) else { continue }
+                    let _ = s.objects.remove(xml.decode(std.bytes.of_str(x[..end])))
+                    out.push("<Deleted><Key>${x[..end]}</Key></Deleted>")
+                }
+                return reply(200, "$out</DeleteResult>")
+            }
+            let .Some((k, mark, parts)) = s.uploads.remove(id) else { return no(404, "NoSuchUpload") }
+            s.objects.insert(k, (std.text.join(parts, ""), mark))
+            reply(200, "<CompleteMultipartUploadResult><ETag>e</ETag></CompleteMultipartUploadResult>")
+        }
+        .Delete => {
+            if !id.is_empty() { return if s.uploads.remove(id) is .Some(_) { reply(204, "") } else { no(404, "NoSuchUpload") } }
+            let _ = s.objects.remove(key)
+            reply(204, "")
+        }
+        _ => {
+            if key.is_empty() && !query.is_empty() { return listing(s, query) }
+            if key.is_empty() { return reply(200, "") }
+            let .Some((text, mark)) = s.objects.get_cloned(key) else { return if req.method == .Head { reply(404, "") } else { no(404, "NoSuchKey") } }
+            let etag = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))
+            if req.method == .Head { return reply(200, "", [("content-length", "${text.len()}"), ("etag", etag), (UPLOAD_MARK, if mark.is_empty() { "none" } else { mark.clone() })]) }
+            if (req.headers.get("if-match") ?? etag) != etag { return no(412, "PreconditionFailed") }
+            let range = (req.headers.get("range") ?? "bytes=0-").replace("bytes=", "").split("-")
+            let from = std.num.parse_u64(range[0]) catch { _ => 0 }
+            if from >= text.len() { return no(416, "InvalidRange") }
+            let to = std.num.min(std.num.parse_u64(range[1]) catch { _ => 0 }, text.len() - 1)
+            reply(206, text[from..to + 1], [("content-range", "bytes $from-$to/${text.len()}"), ("etag", etag)])
+        }
+    }
+}
+
+priv fn listing(s: Shop, query: str) -> http.ClientResponse {
+    let prefix = field(query, "prefix")
+    let items = ""
+    if query.contains("uploads=") {
+        for (id, u) in s.uploads.entries_cloned() { if u.0.starts_with(prefix) { items.push("<Upload><Key>${u.0}</Key><UploadId>$id</UploadId></Upload>") } }
+        return reply(200, "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated>$items</ListMultipartUploadsResult>")
+    }
+    let level = query.contains("delimiter=")
+    let after = field(query, "continuation-token")
+    let last = ""
+    let n: u64 = 0
+    for (key, o) in s.objects.entries_cloned() {
+        if !key.starts_with(prefix) { continue }
+        let slash = if level { key[prefix.len()..].find("/") ?? key.len() } else { key.len() }
+        let name = if slash < key.len() { key[..prefix.len() + slash + 1].clone() } else { key.clone() }
+        if name <= after || name == last { continue }
+        if n == 2 { return reply(200, "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>$last</NextContinuationToken>$items</ListBucketResult>") }
+        items.push(if slash < key.len() { "<CommonPrefixes><Prefix>$name</Prefix></CommonPrefixes>" } else { "<Contents><Key>$name</Key><Size>${o.0.len()}</Size><LastModified>2026-12-31T11:42:56Z</LastModified></Contents>" })
+        last = name
+        n += 1
+    }
+    reply(200, "<ListBucketResult><IsTruncated>false</IsTruncated>$items</ListBucketResult>")
+}
+
+/// Bodies come whole.
+priv layer Open(s: std.sync.Shared<std.sync.Mutex<Shop>>): http.Client {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    let body: std.sync.Shared<std.sync.Mutex<Vec<u8>>> = std.sync.Shared.new_mutex(Vec<u8>.new())
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let r = s.with_mutex { mut x =>
+            let rest = req.url["http://arc-data.minio.local".len()..].clone()
+            let what = "${req.method} $rest".replace("Method.", "")
+            x.log.push(what.clone())
+            let trouble: Option<Trouble> = .None
+            for i in 0..x.trouble.len() {
+                if what.starts_with(x.trouble[i].0) {
+                    trouble = .Some(x.trouble[i].1)
+                    let _ = try x.trouble.remove(i)
+                    break
+                }
+            }
+            let answer: Option<http.ClientResponse> = match trouble {
+                .Some(.Refuse) => .Some(no(403, "AccessDenied"))
+                .Some(.Broken) => .None
+                .Some(.Lost) => {
+                    let _ = serve(mut x, req)
+                    .None
+                }
+                .None => .Some(serve(mut x, req))
+            }
+            answer
+        }
+        let .Some(r) = r else { fail http.ClientError.Request { method: req.method, url: "", kind: .Transport { detail: "reset" } } }
+        body.with_mutex { mut b => b.push_bytes(r.body) }
+        http.OpenedResponse.new(r.status, r.headers.clone(), http.BodyHandle.mint(cap, 0, 1))
+    }
+    fn read_body(mut _handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        body.with_mutex { mut b =>
+            let data = b.clone()
+            b.truncate(0)
+            http.ClientBodyChunk { data, done: true }
+        }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let _ = http.BodyHandle.unpack(cap, move handle)
+        body.with_mutex { mut b => b.truncate(0) }
+    }
+    fn execute_all(_reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { [] }
+}
+
+/// Other bytes on every call, so that each upload has a mark of its own.
+priv layer Marks: std.sys.Random {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(calls.with_mutex { mut c =>
+            c += 1
+            c
+        }, n)
+    }
+}
+
+priv fn at_shop() -> Vec<S3Store> { [S3Store { id: .Cold, place: Place { bucket: "arc-data", endpoint: "http://minio.local" }, prefix: "pre/" }] }
+
+priv fn said<T>(r: Result<T, storage.Error>) -> str {
+    match r {
+        .Ok(_) => "ok"
+        .Err(e) => "${e.kind}".replace("ErrorKind.", "").replace("storage.", "")
+    }
+}
+
+priv fn trouble(s: std.sync.Shared<std.sync.Mutex<Shop>>, all: Vec<(str, Trouble)>) { s.with_mutex { mut x => x.trouble = all.clone() } }
+
+priv fn text_of(on: storage.StoreId, key: str) -> str needs { storage.Storage } { match move (try storage.Storage.read(on, key)) { .Ok(b) => std.text.from_utf8_lossy(b), .Err(e) => said(Result<(), storage.Error>.Err(e)) } }
+
+priv fn piece_of(mut r: storage.Reader, max: u64) -> str needs { storage.Storage } {
+    match move (try storage.Storage.next(mut r, max)) { .Ok(b) => std.text.from_utf8_lossy(b), .Err(e) => said(Result<(), storage.Error>.Err(e)) }
+}
+
+priv fn opens(on: storage.StoreId, key: str, offset: i64) -> str needs { storage.Storage } {
+    match move (try storage.Storage.open(on, key, offset)) {
+        .Ok(r) => {
+            storage.Storage.close(move r)
+            "ok"
+        }
+        .Err(e) => said(Result<(), storage.Error>.Err(e))
+    }
+}
+
+priv fn send_up(key: str, pieces: [str], opts: storage.WriteOpts) -> str needs { storage.Storage } {
+    said(try storage.upload(.Cold, key, opts) { mut w => try { for p in pieces { storage.Storage.push(mut w, std.bytes.of_str(p))? } } })
+}
+
+test "objects on S3, and other stores below" {
+    let s = shop()
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.MemFs, Marks, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/hot" }]), Keys.Fixed([(storage.StoreId.Cold, Credentials { key_id: "KEYCANARY", secret: "SECRETCANARY" })]), Open(s) } {
+            provide { S3Storage(at_shop(), Pieces { part: 4, block: 5 }) } {
+                let hot = storage.Storage.configured(.Hot)
+                assert hot is .Some(i) && i.kind == .Local
+                let cold = storage.Storage.configured(.Cold)
+                assert cold is .Some(i) && i.kind == .S3 && i.root == "s3://arc-data/pre/" && i.prefix == "pre/"
+                assert storage.Storage.configured(.Relay) is .None
+                for on in [storage.StoreId.Hot, .Cold] {
+                    storage.Storage.write(on, "db/m/1.parquet", b"hello")?
+                    storage.Storage.write(on, "db/m/empty", b"")?
+                    assert text_of(on, "db/m/1.parquet") == "hello"
+                    assert text_of(on, "db/m/empty") == ""
+                    assert text_of(on, "db/m/none") == "ObjectNotFound"
+                    assert storage.Storage.size(on, "db/m/1.parquet")? == .Some(5)
+                    assert storage.Storage.size(on, "db/m/none")? == .None
+                    assert storage.Storage.exists(on, "db/m/empty")? && !storage.Storage.exists(on, "db/m/none")?
+                    storage.Storage.sync(on, "db/m/1.parquet")?
+                    assert said(try storage.Storage.sync(on, "db/m/none")) == "ObjectNotFound"
+                    assert said(try storage.Storage.write(on, "db/../x", b"")) == "InvalidPath"
+                    assert opens(on, "db/m/1.parquet", -1) == "Caller" && opens(on, "db/m/none", 0) == "ObjectNotFound"
+                    storage.Storage.delete(on, "db/m/none")?
+                    storage.Storage.settle(on, "db/m/1.parquet")?
+                    storage.Storage.sync_removed(on, ["db/m/none"])?
+                    storage.Storage.remove_dir(on, "db/none")?
+                    storage.Storage.check_names(on, "db", .Some("m"))?
+                    storage.Storage.admit_names(on, "db", "m")?
+                    assert storage.Storage.list_staged(on, "")? == []
+                }
+                assert said(try storage.Storage.adopt(.Cold, "k", "/hot/x")) == "Unsupported"
+                assert said(try storage.Storage.write(.Relay, "k", b"")) == "NotConfigured"
+            }
+        }
+    }
+    assert s.with_mutex { x => x.objects.keys_cloned() } == ["pre/db/m/1.parquet", "pre/db/m/empty"]
+}
+
+test "uploads on S3" {
+    let s = shop()
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.MemFs, Marks, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/hot" }]), Keys.Fixed([(storage.StoreId.Cold, Credentials { key_id: "KEYCANARY", secret: "SECRETCANARY" })]), Open(s) } {
+            provide { S3Storage(at_shop(), Pieces { part: 4, block: 5 }) } {
+                assert send_up("a", ["one", "", "two"], storage.WriteOpts {}) == "ok" && text_of(.Cold, "a") == "onetwo"
+                assert send_up("p", ["0123", "4", "567890abcde"], storage.WriteOpts {}) == "ok" && text_of(.Cold, "p") == "01234567890abcde"
+                assert s.with_mutex { x => x.log.filter({ l => l.starts_with("Put /pre/p?") }).len() } == 4
+                assert send_up("e", [], storage.WriteOpts {}) == "ok" && text_of(.Cold, "e") == ""
+                assert send_up("a", ["three"], storage.WriteOpts { size: .Some(5) }) == "ok" && text_of(.Cold, "a") == "three"
+                // Not what was declared: nothing is stored, and no parts stay.
+                for n in [4u64, 6] { assert send_up("a", ["other"], storage.WriteOpts { size: .Some(n) }) == "Caller" }
+                // A caller that stops.
+                let stop = try storage.upload(.Cold, "a", storage.WriteOpts {}) { mut w =>
+                    try {
+                        storage.Storage.push(mut w, b"half")?
+                        fail storage.Error { kind: .Caller, text: "stop" }
+                    }
+                }
+                assert said(stop) == "Caller"
+                assert text_of(.Cold, "a") == "three"
+                // The answer to the last request is lost, but the object is there.
+                trouble(s, [("Post /pre/a?uploadId", .Lost)])
+                assert send_up("a", ["four"], storage.WriteOpts {}) == "ok" && text_of(.Cold, "a") == "four"
+                // It never arrived.
+                let never: Vec<(str, Trouble)> = [("Post /pre/a?uploadId", .Broken), ("Post /pre/a?uploadId", .Broken), ("Post /pre/a?uploadId", .Broken)]
+                trouble(s, never)
+                assert send_up("a", ["five"], storage.WriteOpts { alone: true }) == "Transient"
+                trouble(s, never)
+                assert send_up("a", ["five"], storage.WriteOpts {}) == "OutcomeUnknown"
+                assert text_of(.Cold, "a") == "four"
+                trouble(s, [("Put /pre/a?part", .Refuse)])
+                assert send_up("a", ["five"], storage.WriteOpts {}) == "Denied"
+                trouble(s, [("Post /pre/a?uploads", .Refuse)])
+                assert send_up("a", ["five"], storage.WriteOpts {}) == "Denied"
+            }
+        }
+    }
+    assert s.with_mutex { x => x.uploads.len() } == 0
+}
+
+test "an upload of a process that ended" {
+    let s = shop()
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.MemFs, Marks, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/hot" }]), Keys.Fixed([(storage.StoreId.Cold, Credentials { key_id: "KEYCANARY", secret: "SECRETCANARY" })]), Open(s) } {
+            provide { S3Storage(at_shop(), Pieces { part: 4, block: 5 }) } {
+                // Recovery ends the uploads to a key while one is still open, and only those.
+                for (key, ok) in [("k", false), ("k2", true)] {
+                    let sent = try storage.upload(.Cold, key, storage.WriteOpts {}) { mut w =>
+                        try {
+                            storage.Storage.push(mut w, b"old")?
+                            storage.Storage.settle(.Cold, "k")?
+                        }
+                    }
+                    assert (said(sent) == "ok") == ok
+                }
+                assert !storage.Storage.exists(.Cold, "k")? && storage.Storage.exists(.Cold, "k2")?
+            }
+        }
+    }
+}
+
+test "a write without an answer" {
+    let s = shop()
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.MemFs, Marks, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/hot" }]), Keys.Fixed([(storage.StoreId.Cold, Credentials { key_id: "KEYCANARY", secret: "SECRETCANARY" })]), Open(s) } {
+            provide { S3Storage(at_shop(), Pieces { part: 4, block: 5 }) } {
+                trouble(s, [("Put", .Lost), ("Put", .Broken), ("Put", .Broken)])
+                assert said(try storage.Storage.write(.Cold, "k", b"x")) == "OutcomeUnknown"
+                trouble(s, [("Put", .Refuse)])
+                let e = try storage.Storage.write(.Cold, "k", b"x")
+                assert e is .Err(e) && e.kind == .Denied && e.text.starts_with("failed to write to S3: operation error S3: PutObject, https response error StatusCode: 403")
+                // A delete that got lost is only repeated.
+                trouble(s, [("Delete", .Broken), ("Delete", .Broken), ("Delete", .Broken)])
+                assert said(try storage.Storage.delete(.Cold, "k")) == "Transient"
+            }
+        }
+    }
+}
+
+test "a missing bucket is not a missing object" {
+    let s = shop()
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.MemFs, Marks, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/hot" }]), Keys.Fixed([(storage.StoreId.Cold, Credentials { key_id: "KEYCANARY", secret: "SECRETCANARY" })]), Open(s) } {
+            provide { S3Storage(at_shop(), Pieces { part: 4, block: 5 }) } {
+                s.with_mutex { mut x => x.bucket = false }
+                assert said(try storage.Storage.size(.Cold, "k")) == "StoreNotFound"
+                assert said(try storage.Storage.exists(.Cold, "k")) == "StoreNotFound"
+                assert text_of(.Cold, "k") == "StoreNotFound"
+                assert said(try storage.Storage.list_keys(.Cold, "")) == "StoreNotFound"
+                assert said(try storage.Storage.delete(.Cold, "k")) == "StoreNotFound"
+                s.with_mutex { mut x => x.bucket = true }
+                assert !storage.Storage.exists(.Cold, "k")?
+                // For a minute, nobody asks for the bucket again.
+                s.with_mutex { mut x => x.log = [] }
+                assert !storage.Storage.exists(.Cold, "k")?
+                assert s.with_mutex { x => x.log.clone() } == ["Head /pre/k"]
+            }
+        }
+    }
+}
+
+test "listings on S3" {
+    let s = shop()
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.MemFs, Marks, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/hot" }]), Keys.Fixed([(storage.StoreId.Cold, Credentials { key_id: "KEYCANARY", secret: "SECRETCANARY" })]), Open(s) } {
+            provide { S3Storage(at_shop(), Pieces { part: 4, block: 5 }) } {
+                for key in ["db/a/x.parquet", "db/a.txt", "db/a/.hid", "db/b", "z", "db/a-b/y"] { storage.Storage.write(.Cold, key, b"hello")? }
+                // Not from this server: beside the prefix, a directory of a tool, and names that no key has.
+                s.with_mutex { mut x => for key in ["other/z", "pre/db/a/", "pre/db/a/old.part", "pre/db//w"] { x.objects.insert(key.clone(), ("", "")) } }
+                s.with_mutex { mut x => x.objects.insert("pre/db/dir/", ("full", "")) }
+                assert storage.Storage.list_keys(.Cold, "")? == ["db/a-b/y", "db/a.txt", "db/a/.hid", "db/a/x.parquet", "db/b", "z"]
+                // The start of a name, not a directory.
+                assert storage.Storage.list_keys(.Cold, "db/a")? == ["db/a-b/y", "db/a.txt", "db/a/.hid", "db/a/x.parquet"]
+                assert storage.Storage.list_keys(.Cold, "db/a/")? == ["db/a/.hid", "db/a/x.parquet"]
+                let infos = storage.Storage.list(.Cold, "db/b")?
+                assert infos == [storage.ObjectInfo { path: "db/b", size: 5, modified: std.time.parse_rfc3339("2026-12-31T11:42:56Z")? }]
+                assert storage.Storage.list_strict(.Cold, "db/b")? == infos
+                for dir in ["db", "db/"] {
+                    let l = storage.Storage.list_level(.Cold, dir)?
+                    assert std.text.join(l.dirs, "|") == "a|a-b|dir" || std.text.join(l.dirs, "|") == "a-b|a|dir"
+                    assert l.files == ["a.txt", "b"]
+                }
+                assert storage.Storage.list_level(.Cold, "")? == storage.Level { dirs: ["db"], files: ["z"] }
+                assert storage.Storage.list_level(.Cold, "db/b")? == storage.Level { dirs: [], files: [] }
+                assert storage.Storage.has_objects(.Cold, "db/a")? && !storage.Storage.has_objects(.Cold, "none/")? && !storage.Storage.has_objects(.Cold, "db/dir/")?
+                assert storage.Storage.list_unusable(.Cold, "")?.map({ u => "${u.path} ${u.size}" }) == ["db//w 0", "db/a/old.part 0", "db/dir/ 4"]
+                assert said(try storage.Storage.list(.Cold, "/")) == "InvalidPath"
+                let bad = storage.Storage.delete_batch(.Cold, ["z", "none", "a//b", "db/b"])?
+                assert bad.map({ f => "${f.key} ${said(Result<(), storage.Error>.Err(f.error.clone()))}" }) == ["a//b InvalidPath"]
+                assert !storage.Storage.exists(.Cold, "z")? && !storage.Storage.exists(.Cold, "db/b")?
+            }
+        }
+    }
+}
+
+test "reading piece by piece" {
+    let s = shop()
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.MemFs, Marks, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/hot" }]), Keys.Fixed([(storage.StoreId.Cold, Credentials { key_id: "KEYCANARY", secret: "SECRETCANARY" })]), Open(s) } {
+            provide { S3Storage(at_shop(), Pieces { part: 4, block: 5 }) } {
+                storage.Storage.write(.Cold, "k", b"hello world")?
+                let r = storage.Storage.open(.Cold, "k", 2)?
+                let out: Vec<str> = []
+                for _ in 0..5 { out.push(piece_of(mut r, 4)) }
+                assert out == ["llo ", "w", "orld", "", ""]
+                assert piece_of(mut r, 0) == "Caller"
+                storage.Storage.close(move r)
+                // Replaced while it is read: an error, and never a mix of both.
+                s.with_mutex { mut x => x.objects.insert("pre/big", ("abcdefghij", "")) }
+                let r = storage.Storage.open(.Cold, "big", 1)?
+                assert piece_of(mut r, 100) == "bcdef"
+                s.with_mutex { mut x => x.objects.insert("pre/big", ("other", "")) }
+                assert piece_of(mut r, 10) == "Transient"
+                storage.Storage.close(move r)
+                // As in Go, from the end on it is an error, but an empty object can be read.
+                match move (try storage.Storage.open(.Cold, "k", 11)) {
+                    .Ok(r) => {
+                        storage.Storage.close(move r)
+                        assert false
+                    }
+                    .Err(e) => assert e.text.contains("InvalidRange")
+                }
+                storage.Storage.write(.Cold, "e", b"")?
+                let r = storage.Storage.open(.Cold, "e", 0)?
+                assert piece_of(mut r, 4) == ""
+                storage.Storage.close(move r)
+            }
+        }
+    }
+}
+
+test "the settings of a store" {
+    provide { std.sys.MemFs, Marks, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        assert (try open_buckets(at_shop())) is .Ok(_)
+        let twice = at_shop()
+        twice.push(at_shop()[0].clone())
+        assert (try open_buckets(twice)) is .Err(e) && e.text == "storage: store StoreId.Cold is configured twice"
+        assert (try open_buckets([S3Store { id: .Hot, place: Place { bucket: "" } }])) is .Err(_)
+        assert (try open_buckets([S3Store { id: .Hot, place: Place { bucket: "arc-data" }, prefix: "a b" }])) is .Err(_)
+    }
+}
