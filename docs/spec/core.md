@@ -24,6 +24,8 @@ If a second file exists further down the search path, a warning names both (`con
 | file: table and key names in another case (`[Log] Level`) | accepted |
 | size `1.5gb` | 1610612736 |
 
+One quirk is not copied: Go also reads a file called just `arc`, so it fails with a TOML error when it starts next to its own program and finds no other file first [O].
+
 Consequences worth a test: `ARC_SERVER_PORT=abc` starts on a random port, and `ARC_WAL_ENABLED=yes` runs without a WAL.
 
 Sizes (`ParseSize`): B, KB, MB, GB, base 1024, any case, fractions with a unit, no TB. `database.memory_limit` needs a unit and also takes TB (3770-3777). `server.max_payload_size` at or below 0 becomes 1 GB with a warning.
@@ -43,6 +45,10 @@ Failure prints `Failed to load config: <text>` on stderr and exits 1; TLS proble
 Paths that Go resolves from the working directory, such as `storage.local_path`, are made absolute while loading.
 
 **Features that are not ported.** Every section is parsed and validated as in Go. When a feature is enabled that the port does not have yet, startup fails with a message that names the key. The unit that adds the feature removes its refusal.
+
+Features that Go turns on by default (`auth`, `backup`, `compaction`, `continuous_query`, `retention`) cannot be refused: the port warns that they do nothing yet.
+
+`arc_config` checks `server.*`, `log.*`, the WAL numbers, `query.max_sql_length` and the three data directories (`storage.local_path`, `database.temp_directory`, `compaction.temp_directory`), which may not be `/` or lie in a system directory (`cmd/arc/main.go:700-735`). The checks of other sections still have to be ported.
 
 Loading returns the config plus a list of warnings, logged after the logger exists.
 
