@@ -14,6 +14,7 @@ pub struct Core {
     pub max_unauthenticated_payload_size: u64
     /// `0` means that the open-file limit decides.
     pub max_connections: u64
+    /// `0` means no limit.
     pub database_connections: u64
     pub log_level: str
     pub log_format: str
@@ -24,12 +25,12 @@ pub struct Core {
 }
 
 /// Features that this port does not have yet. Each unit removes its line when it lands.
-priv const NOT_PORTED: [str; 24] = [
+priv const NOT_PORTED: [str; 23] = [
     "audit_log.enabled", "cluster.enabled", "delete.enabled", "edge_sync.enabled", "edge_sync.import.enabled",
     "edge_sync.import.relay.enabled", "edge_sync.spoke.bundle.enabled", "edge_sync.spoke.enabled", "edge_sync.spoke.relay.enabled",
     "flight_sql.enabled", "governance.enabled", "iceberg.enabled", "iceberg.glue.enabled", "iceberg.rest_catalog_enabled",
     "ingest.wait_visible_enabled", "mqtt.enabled", "query.enable_s3_cache", "query.fresh_flush_enabled", "query_management.enabled",
-    "reconciliation.enabled", "server.tls_enabled", "tiered_storage.cold.enabled", "tiered_storage.enabled", "wal.enabled",
+    "reconciliation.enabled", "server.tls_enabled", "tiered_storage.enabled", "wal.enabled",
 ]
 
 /// On by default in Go Arc, so they cannot be refused: they only do nothing yet.
@@ -44,7 +45,7 @@ priv const IDLE: [(str, str); 5] = [
 /// Directories of the system that must not hold data.
 priv const DENIED: [str; 9] = ["/etc", "/usr", "/bin", "/sbin", "/boot", "/proc", "/sys", "/dev", "/root"]
 
-fn check(s: Settings, cwd: str, mut warnings: Vec<Warning>) -> Core fails { ConfigError } {
+fn check(mut s: Settings, cwd: str, mut warnings: Vec<Warning>) -> Core fails { ConfigError } {
     let payload = s.size("server.max_payload_size")?
     if payload <= 0 {
         warnings.push(Warning { key: "server.max_payload_size", value: s.text("server.max_payload_size"), message: "server.max_payload_size is 0 or negative, which would refuse every write body: using the default 1GB" })
@@ -52,17 +53,27 @@ fn check(s: Settings, cwd: str, mut warnings: Vec<Warning>) -> Core fails { Conf
     }
     let connections = max_connections(s.text("server.max_connections"))?
     let unauthenticated = unauthenticated_size(s.text("server.max_unauthenticated_payload_size"), payload, mut warnings)?
-    check_wal(s, mut warnings)?
+    check_wal(mut s, mut warnings)?
     let sql = s.int("query.max_sql_length")
     if sql < 1000 || sql > 1_048_576 { refuse("query.max_sql_length is $sql; it must be between 1000 and 1048576 bytes")? }
     if sql >= payload { refuse("query.max_sql_length ($sql) must be smaller than server.max_payload_size ($payload); the request body carrying the SQL is limited first")? }
     for key in NOT_PORTED {
         if s.flag(key) { refuse("$key is on, but this port of Arc does not have that feature yet: turn it off")? }
     }
-    let backend = s.text("storage.backend")
+    let backend = s.text("storage.backend").trim().lower()
     if backend != "local" { refuse("storage.backend is ${quoted(backend)}, but this port of Arc has only \"local\" so far")? }
     for (key, effect) in IDLE {
         if s.flag(key) { warnings.push(Warning { key: key.clone(), value: "true", message: "$key is on, but this port of Arc does not have that feature yet: $effect" }) }
+    }
+    if s.flag("auth.enabled") {
+        for key in ["auth.bootstrap_token", "auth.platform_token"] {
+            if !s.text(key).trim().is_empty() { warnings.push(Warning { key: key.clone(), value: "(not shown)", message: "$key is set, but this port of Arc does not check tokens yet: every request is allowed without it" }) }
+        }
+    }
+    let storage = s.text("storage.local_path")
+    if storage.trim().is_empty() { refuse("storage.local_path is empty; pick a dedicated data directory")? }
+    for c in ["*", "?", "[", "]", "{", "}"] {
+        if storage.contains(c) { refuse("storage.local_path contains $c, which would match more than one path in a query")? }
     }
     let port = s.int("server.port")
     // Go Arc prints this when it starts to listen; the exit code is 1 in both cases.
@@ -79,7 +90,7 @@ fn check(s: Settings, cwd: str, mut warnings: Vec<Warning>) -> Core fails { Conf
         max_payload_size: payload.to_u64(), max_unauthenticated_payload_size: unauthenticated, max_connections: connections,
         database_connections: std.num.max(s.int("database.max_connections"), 0).to_u64(),
         log_level: s.text("log.level"), log_format: s.text("log.format"),
-        storage_path: data_path("storage.local_path", s.text("storage.local_path"), cwd)?,
+        storage_path: data_path("storage.local_path", storage, cwd)?,
         temp_directory: data_path("database.temp_directory", or_else(s.text("database.temp_directory"), "./.tmp"), cwd)?,
         compaction_temp_directory: data_path("compaction.temp_directory", s.text("compaction.temp_directory"), cwd)?,
     }
@@ -108,7 +119,11 @@ fn unauthenticated_size(text: str, payload: i64, mut warnings: Vec<Warning>) -> 
     if n == 0 {
         // A fraction such as 0.5B was probably meant as a limit.
         let zero = true
-        for i in 0..t.len() { if t.byte(i) >= '1' && t.byte(i) <= '9' { zero = false } }
+        // The digits of an exponent do not count.
+        for i in 0..t.len() {
+            if t.byte(i) == 'e' || t.byte(i) == 'E' { break }
+            if t.byte(i) >= '1' && t.byte(i) <= '9' { zero = false }
+        }
         if !zero { warnings.push(Warning { key, value: text.clone(), message: "$key parses to 0 bytes, which is off: every body is read whole before authentication. Set a size such as \"64KB\" to turn it on" }) }
         return 0
     }
@@ -120,7 +135,7 @@ fn unauthenticated_size(text: str, payload: i64, mut warnings: Vec<Warning>) -> 
 }
 
 /// The checks that do not depend on the cluster; `pkg/wal` reads the values.
-priv fn check_wal(s: Settings, mut warnings: Vec<Warning>) fails { ConfigError } {
+priv fn check_wal(mut s: Settings, mut warnings: Vec<Warning>) fails { ConfigError } {
     let mode = s.text("wal.ack_mode")
     if mode != "auto" && mode != "queued" && mode != "durable" { refuse("wal.ack_mode must be auto, queued or durable, got ${quoted(mode)}")? }
     let on = s.flag("wal.enabled")
@@ -135,6 +150,12 @@ priv fn check_wal(s: Settings, mut warnings: Vec<Warning>) fails { ConfigError }
     if free < 0 { refuse("invalid wal.disk_min_free_mb value: $free (must be >= 0; 0 = max(512, 2 x wal.max_size_mb))")? }
     let cap = s.int("wal.max_directory_mb")
     if cap < 0 { refuse("invalid wal.max_directory_mb value: $cap (must be >= 0; 0 = no cap)")? }
+    let size = s.int("wal.max_size_mb")
+    let least = std.i64.saturating_mul(if size <= 0 { 100 } else { size }, 4)
+    if cap > 0 && cap < least {
+        warnings.push(Warning { key: "wal.max_directory_mb", value: "$cap", message: "wal.max_directory_mb is below four WAL files (4 x wal.max_size_mb = $least MB): raised to $least MB, or the WAL disk gate could never clear once on" })
+        s.replace("wal.max_directory_mb", "$least")
+    }
 }
 
 /// An absolute path for data. Relative paths start at the working directory.
@@ -155,7 +176,8 @@ fn data_path(key: str, path: str, cwd: str) -> str fails { ConfigError } {
 
 /// Control and format characters, which make a path look different from what it is.
 priv fn hidden(u: u32) -> bool {
-    u < 0x20 || (u >= 0x7f && u <= 0x9f) || u == 0xad || (u >= 0x600 && u <= 0x605) || u == 0x61c || u == 0x6dd || u == 0x70f || u == 0x180e
+    u < 0x20 || (u >= 0x7f && u <= 0x9f) || u == 0xad || (u >= 0x600 && u <= 0x605) || u == 0x61c || u == 0x6dd || u == 0x890 || u == 0x891 || u == 0x8e2 || u == 0x70f || u == 0x180e
         || (u >= 0x200b && u <= 0x200f) || (u >= 0x2028 && u <= 0x202e) || (u >= 0x2060 && u <= 0x206f) || u == 0xfeff
-        || (u >= 0xfff9 && u <= 0xfffb) || (u >= 0xe0001 && u <= 0xe007f)
+        || (u >= 0xfff9 && u <= 0xfffb) || u == 0x110bd || u == 0x110cd || (u >= 0x13430 && u <= 0x1343f) || (u >= 0x1bca0 && u <= 0x1bca3)
+        || (u >= 0x1d173 && u <= 0x1d17a) || (u >= 0xe0001 && u <= 0xe007f)
 }
