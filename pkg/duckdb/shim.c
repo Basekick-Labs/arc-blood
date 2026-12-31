@@ -101,6 +101,8 @@ struct arc_db {
     pthread_mutex_t mu;
     arc_conn *idle;
     uint32_t refs; /* 1 for the owner, 1 for each connection in use */
+    uint32_t size, free; /* pooled connections, and how many of them are idle */
+    uint64_t waits, waited_ns;
     bool closing;
     int fd[2]; /* one byte for each idle pooled connection */
 };
@@ -464,6 +466,8 @@ int32_t arc_duck_open(const uint8_t *config, size_t config_len, uint32_t connect
         if (!c) { bad = "cannot start a connection"; break; }
         c->next = db->idle;
         db->idle = c;
+        db->size++;
+        db->free++;
         pipe_put(db->fd[1]);
     }
     if (bad) *err = text_new(bad);
@@ -496,6 +500,7 @@ int32_t arc_duck_try_acquire(uint64_t id, uint64_t *out) {
     arc_conn *c = db->closing ? NULL : db->idle;
     if (c) {
         db->idle = c->next;
+        db->free--;
         c->next = NULL;
         db->refs++;
         pipe_get(db->fd[0]);
@@ -505,6 +510,31 @@ int32_t arc_duck_try_acquire(uint64_t id, uint64_t *out) {
     pthread_mutex_unlock(&db->mu);
     db_unref(db);
     return rc;
+}
+
+/* One wait for a pooled connection has ended, with or without one. */
+void arc_duck_waited(uint64_t id, uint64_t ns) {
+    arc_db *db = db_get(id);
+    if (!db) return;
+    pthread_mutex_lock(&db->mu);
+    db->waits++;
+    db->waited_ns += ns;
+    pthread_mutex_unlock(&db->mu);
+    db_unref(db);
+}
+
+/* The state of the pool at one moment; all 0 for a closed database. */
+void arc_duck_pool_state(uint64_t id, uint64_t *size, uint64_t *idle, uint64_t *waits, uint64_t *waited_ns) {
+    *size = *idle = *waits = *waited_ns = 0;
+    arc_db *db = db_get(id);
+    if (!db) return;
+    pthread_mutex_lock(&db->mu);
+    *size = db->size;
+    *idle = db->free;
+    *waits = db->waits;
+    *waited_ns = db->waited_ns;
+    pthread_mutex_unlock(&db->mu);
+    db_unref(db);
 }
 
 /* A connection outside the pool. */
@@ -532,6 +562,7 @@ void arc_duck_release(uint64_t h) {
     if (keep) {
         c->next = db->idle;
         db->idle = c;
+        db->free++;
         pipe_put(db->fd[1]);
     }
     pthread_mutex_unlock(&db->mu);
