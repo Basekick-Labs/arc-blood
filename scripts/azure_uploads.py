@@ -89,7 +89,9 @@ def uploads():
     listed = az.call("GET", "", {"restype": "container", "comp": "list", "include": "metadata"})[2]
     for k in sorted(counts): print(f"{k}: {counts[k]}")
     print(f"voids left: {len(re.findall(b'(?i)<arcvoid>', listed))}")
-    return p.wait() != 0 or not lines or lines[-1] != "wrong: 0"
+    missed = [k for k in ("late commit", "late block", "lost answer to a commit", "lost answer to a block") if not counts.get(k)]
+    if missed: print(f"the line never did this: {missed}")
+    return p.wait() != 0 or not lines or lines[-1] != "wrong: 0" or bool(missed)
 
 
 if __name__ == "__main__":
