@@ -31,6 +31,8 @@ pub struct Outlet { priv inner: std.sync.Shared<Inner> }
 
 /// A pipe that takes anything takes this much at once, on every system.
 priv const PART: u64 = 512
+/// The same for a file. A failed write says nothing about how much it wrote, so this is also how far the count of lost lines can be off.
+priv const FILE_PART: u64 = 4096
 /// How long the writer has after the end.
 priv const CLOSING_NS: u64 = 1_000_000_000
 /// A line is taken while less than this is in the queue, whatever its length. As much again can be on its way out.
@@ -65,10 +67,11 @@ priv fn Outlet.ring(o: Outlet) { o.with(|i: Inner| -> () { let _ = i.bell.try_se
 
 priv fn Outlet.post(o: Outlet) -> u32 { o.with(|i: Inner| -> u32 { i.writer.load(.SeqCst) }) }
 
-priv fn Outlet.until(o: Outlet) -> u64 { o.with(|i: Inner| -> u64 { i.until.load(.SeqCst) }) }
+fn Outlet.until(o: Outlet) -> u64 { o.with(|i: Inner| -> u64 { i.until.load(.SeqCst) }) }
 
 /// Whether the writer runs. When the system has no thread for it, `fork` runs it on the thread that
-/// calls, where it would never end; then it gives up at once.
+/// calls, where it would never end; then it gives up at once. It also does without a poller, because
+/// then it cannot know which write would block.
 pub fn Outlet.is_up(o: Outlet) -> bool needs { std.sys.Clock } {
     let deadline = std.sys.Clock.now().saturating_add(10_000_000_000)
     while true {
@@ -110,17 +113,21 @@ pub fn Outlet.close(o: Outlet) needs { std.sys.Clock } {
 pub fn Outlet.finish(o: Outlet) needs { std.sys.Clock } {
     o.close()
     let deadline = std.sys.Clock.now().saturating_add(2 * CLOSING_NS)
-    while o.post() == WRITING && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(1)) }
+    while (o.post() == WRITING || o.post() == COMING) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(1)) }
 }
 
 /// Writes until [[Outlet.close]]. Runs as a task of its own.
 pub fn Outlet.run(o: Outlet) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
     let home = o.with(|i: Inner| -> u64 { i.home })
+    let w = Writer.open() catch { std.sys.IoError { .. } => {
+        o.with(|i: Inner| -> () { i.writer.store(REFUSED, .SeqCst) })
+        return
+    } }
     let post = if std.perf.thread_id() == home { REFUSED } else { WRITING }
     o.with(|i: Inner| -> () { i.writer.store(post, .SeqCst) })
-    if post == REFUSED { return }
-    let w = Writer.open()
-    while true {
+    while post == WRITING {
+        // Waits are short in a cancelled task, so it must end soon.
+        if std.tasks.scope_cancelled() { o.close() }
         match w.step(o) {
             .Going => {}
             .Idle => o.with(|i: Inner| -> () { let _ = i.bell.recv_timeout(1_000_000_000) })
@@ -130,7 +137,7 @@ pub fn Outlet.run(o: Outlet) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock 
         }
     }
     Writer.close(move w)
-    o.with(|i: Inner| -> () { i.writer.store(LEFT, .SeqCst) })
+    if post == WRITING { o.with(|i: Inner| -> () { i.writer.store(LEFT, .SeqCst) }) }
 }
 
 linear struct Writer {
@@ -153,18 +160,26 @@ linear struct Writer {
 @derive(std.Copy, std.Eq, std.Show)
 enum Step { Going, Idle, Failed, Over }
 
-fn Writer.open() -> Writer needs { std.sys.Poll } {
-    Writer { out: open_gate(1), err: open_gate(2), rest: std.bytes.Bytes.new(), done: 0, reported: 0, missed: 0, torn: false, told: false }
+fn Writer.open() -> Writer needs { std.sys.Poll } fails { std.sys.IoError } {
+    let out = open_gate(1)?
+    let err = open_gate(2) catch { std.sys.IoError { path, kind } => {
+        close_gate(move out)
+        fail std.sys.IoError { path, kind }
+    } }
+    Writer { out: move out, err: move err, rest: std.bytes.Bytes.new(), done: 0, reported: 0, missed: 0, torn: false, told: false }
 }
 
 fn Writer.close(move w: Writer) needs { std.sys.Poll } {
     let Writer { out, err, .. } = move w
-    if move out is .Some(p) { std.sys.Poll.close(mut p) ?? () }
-    if move err is .Some(p) { std.sys.Poll.close(mut p) ?? () }
+    close_gate(move out)
+    close_gate(move err)
 }
 
-priv fn open_gate(fd: i32) -> Option<std.sys.Poller> needs { std.sys.Poll } {
-    let p = std.sys.Poll.open() catch { std.sys.IoError { .. } => return .None }
+priv fn close_gate(move gate: Option<std.sys.Poller>) needs { std.sys.Poll } { if move gate is .Some(p) { std.sys.Poll.close(mut p) ?? () } }
+
+/// None when the system does not watch `fd`, as with a file.
+priv fn open_gate(fd: i32) -> Option<std.sys.Poller> needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
     if (try std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))) is .Ok(_) { return .Some(move p) }
     std.sys.Poll.close(mut p) ?? ()
     .None
@@ -236,7 +251,7 @@ priv fn Writer.put_part(mut w: Writer) needs { std.sys.Stdio } fails { std.sys.I
     // Begins a new line after a failure. It can be an empty one, when nothing had been written.
     if w.torn { std.sys.Stdio.write_out_no_sigpipe([10u8])? }
     w.torn = false
-    let to = if w.out is .None { w.rest.len() } else { std.num.min(w.done + PART, w.rest.len()) }
+    let to = std.num.min(w.done + if w.out is .None { FILE_PART } else { PART }, w.rest.len())
     let part = w.rest.view_range(w.done, to).to_vec()
     std.sys.Stdio.write_out_no_sigpipe(part)?
     w.done = to
