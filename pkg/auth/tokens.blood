@@ -156,39 +156,51 @@ fn State.close(move s: State) needs { sql.Db, std.sys.Clock, std.Log } {
 priv fn State.cached(s: State, key: str) -> Option<TokenInfo> needs { std.sys.Clock } {
     let mono = std.sys.Clock.now()
     let wall = std.sys.Clock.wall()
-    std.sync.Mutex.with(s.cache, |mut c: Cache| -> Option<TokenInfo> {
+    let found = std.sync.Mutex.with(s.cache, |mut c: Cache| -> Option<TokenInfo> {
         let .Some(entry) = c.entries.get_cloned_str(key) else { return .None }
         if mono >= entry.deadline { return .None }
         if entry.info.expired(wall) {
             let _ = c.entries.remove(key)
             return .None
         }
-        c.counts.hits += 1
         .Some(entry.info)
     })
+    found
+}
+
+/// How a check got its answer: from the cache, from the database, or from another request's check.
+@derive(Copy)
+priv enum How { Hit, Miss, Shared }
+
+/// Counts a check. Each one counts once, when it ends.
+priv fn State.count(s: State, how: How) needs { arc_metrics.Metrics } {
+    std.sync.Mutex.with(s.cache, |mut c: Cache| {
+        match how { .Hit => c.counts.hits += 1, .Miss => c.counts.misses += 1, .Shared => c.counts.coalesced += 1 }
+    })
+    arc_metrics.Metrics.add(match how { .Hit => arc_metrics.AUTH_CACHE_HITS, .Miss => arc_metrics.AUTH_CACHE_MISSES, .Shared => arc_metrics.AUTH_CACHE_COALESCED }, 1)
 }
 
 fn State.generation(s: State) -> u64 { std.sync.Mutex.with(s.cache, |mut c: Cache| -> u64 { c.generation }) }
 
 /// `gone` tells whether the client has left.
-fn State.check(s: State, token: str, gone: || -> bool) -> Checked needs { sql.Db, std.sys.Clock, std.Log } {
+fn State.check(s: State, token: str, gone: || -> bool) -> Checked needs { arc_metrics.Metrics, sql.Db, std.sys.Clock, std.Log } {
     if token.is_empty() { return .Invalid }
     let key = cache_key(token)
-    if s.cached(key) is .Some(info) { return .Valid(info) }
+    if s.cached(key) is .Some(info) { s.count(.Hit); return .Valid(info) }
     let generation = s.generation()
-    let led = std.cell.Cell.new(false)
+    let how: std.cell.Cell<How> = std.cell.Cell.new(.Shared)
+    defer s.count(how.get())
     // One check per token at a time. The generation is part of the name, so that a request which
     // starts after a revocation never joins a check from before it.
     let found = try { s.lookups.run_cloned("$key#$generation", || -> Result<Looked, ()> {
-        led.set(true)
+        how.set(.Hit)
         if s.cached(key) is .Some(info) { return .Ok(.Done(.Valid(info))) }
-        std.sync.Mutex.with(s.cache, |mut c: Cache| { c.counts.misses += 1 })
+        how.set(.Miss)
         .Ok(s.look_up(token, key, generation)?)
     })? } catch { std.tasks.Cancelled {} => return .Busy }
-    if !led.get() { std.sync.Mutex.with(s.cache, |mut c: Cache| { c.counts.coalesced += 1 }) }
     let checked = match found {
         .Ok(.Done(c)) => c,
-        .Ok(.AskSlow) => s.check_slowly(token, key, gone),
+        .Ok(.AskSlow) => s.check_slowly(token, key, gone, how),
         .Err(_) => return .Invalid,
     }
     // The check used the time at which it began; this request may have joined it later.
@@ -201,15 +213,19 @@ priv const MAX_WAIT: u64 = 2_000_000_000
 /// Compares `token` with the rows from before `token_prefix`. Also a request that joins another
 /// one's check holds a worker, so each of them counts, except those of a token that was valid at
 /// its last check: many clients can share one, and nobody else can send it.
-priv fn State.check_slowly(s: State, token: str, key: str, gone: || -> bool) -> Checked needs { sql.Db, std.sys.Clock, std.Log } {
+priv fn State.check_slowly(s: State, token: str, key: str, gone: || -> bool, how: std.cell.Cell<How>) -> Checked needs { sql.Db, std.sys.Clock, std.Log } {
     let known = s.is_known(key)
     defer { if !known { let _ = s.in_slow.fetch_sub(1, .SeqCst) } }
     if !known && s.in_slow.fetch_add(1, .SeqCst) >= s.config.slow_checks * 4 { return busy_check() }
     let end = std.sys.Clock.now().saturating_add(MAX_WAIT)
     // The rows are read again after the wait, so this starts from the present state.
     let generation = s.generation()
+    // One of those that share this check does the work, whoever led the first one.
+    how.set(.Shared)
     let found = try { s.slow_lookups.run_cloned("$key#$generation", || -> Result<Checked, ()> {
+        how.set(.Hit)
         if s.cached(key) is .Some(info) { return .Ok(.Valid(info)) }
+        how.set(.Miss)
         while !s.slow.acquire_timeout(1, std.time.millis(50)) {
             // That ends this request only: one that joined it takes over.
             if gone() || std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
@@ -484,7 +500,7 @@ priv fn State.run(s: State, stop: std.tasks.CancelToken) needs { sql.Db, std.sys
 }
 
 /// Tokens of the database that `sql.Db` provides. Run [[migrate]] and [[check_supported]] first.
-pub layer Tokens.Database(config: TokensConfig): Tokens needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log, std.tasks.Tasks } fails { std.sys.IoError } {
+pub layer Tokens.Database(config: TokensConfig): Tokens needs { arc_metrics.Metrics, sql.Db, std.sys.Clock, std.sys.Random, std.Log, std.tasks.Tasks } fails { std.sys.IoError } {
     let state: State = State.new(config)?
     defer State.close(move state)
 
