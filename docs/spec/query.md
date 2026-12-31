@@ -145,6 +145,13 @@ More texts [O]: `SQL query exceeds maximum length (10000 characters; query.max_s
 `String literal not allowed in table position (replacement scans are disabled); reference a table by name`. One trailing `;` is accepted [O].
 `DESCRIBE db.table` passes validation but is not rewritten, so it fails in DuckDB with a 400 [O]. Keep that.
 
+`pkg/arc_sql` is the port: `validate(sql, max_length)`. The caller passes the configured limit; Go accepts 1000 to 1 MiB. Deliberate differences:
+
+- Keywords fold ASCII letters only. Go's `(?i)` patterns also read U+017F as `s` and U+212A as `k`. DuckDB folds ASCII only.
+  One effect: `SHOW TABLES FROM` such a letter is not answered as a SHOW statement here.
+- A quoted name after an empty one (`FROM "", "x"`) is checked too. DuckDB refuses an empty name, so the client gets a 400 in both; the text can differ.
+- Nested WITH clauses are read in a loop and a run of `$` is walked once, so a statement at the 1 MiB limit is safe.
+
 ## 5. Transform to read_parquet (query.go:4047-5776)
 
 Skipped if the SQL contains `read_parquet`, or has neither `from` nor `join`. Steps [R]:
