@@ -196,15 +196,29 @@ A Parquet file is read by DuckDB, in an instance that only imports use:
 **Known limit, memory of the process.** The rows that an import has read count against its window of 128 MB, and those that wait in the
 buffer against 256 MB for each import, or `ingest.max_buffered_bytes`; both with about what they take in memory. Beside them there are the
 upload, DuckDB's share, one batch, the files that are being written, and what the C library keeps, so there is no fixed limit for the
-process. Measured on Linux with glibc and 2 GB of memory, with a file of 300,000 rows and 300 text columns, the highest resident size of
-the server in three runs with 2 CPUs and three with 6:
+process. Measured on Linux with glibc and 6 processors, with a Parquet file of 45 MB, 300,000 rows and 300 text columns, the highest
+resident size of the server in three runs each:
 
-| Import | As it is | With `MALLOC_ARENA_MAX=2` |
+| Memory | glibc's default | As it is |
 |---|---|---|
-| Parquet, 45 MB | the system ends the server | 1.1 to 1.4 GB |
-| CSV, 345 MB | 1.6 GB | 1.1 to 1.2 GB |
+| 2 GB | the system ends the server | 1.1 to 1.3 GB |
+| 4 GB | not measured | 1.5 to 2.0 GB |
+| 10 GB | 3.2 GB | the same |
 
-glibc keeps up to eight heaps for each processor, and memory that is free in one of them is of no use to a thread with another.
+glibc keeps up to eight heaps for each processor, and memory that is free in one of them is of no use to a thread with another. With less
+than 8 GB of memory the server lets it keep one for each GB, and at least two. The memory is that of the machine, or the limit of the
+control group or of one above it when that is lower. The default stays from 8 GB on, when the memory is not known, and when
+`MALLOC_ARENA_MAX` or `GLIBC_TUNABLES` sets a number. The log says at the start what was chosen and why: `Heaps of the C library`, where
+`limit` 0 is none of ours.
+
+Fewer heaps can cost speed. MessagePack writes with 6 processors and 16 connections, in rounds with other work on the machine, rows per
+second against the default of the same round:
+
+| Heaps | Median | Rounds |
+|---|---|---|
+| 2 | 12 % fewer | 26 % fewer, 18 % fewer, 13 % fewer, 11 % fewer, 4 % more, 7 % more |
+| 6 | 10 % fewer | 38 % fewer, 33 % fewer, 10 % fewer, 9 % fewer, 8 % fewer, 13 % more |
+
 With 1 GB of memory imports get 102 MB for DuckDB; a file that needs more is answered with 413.
 
 A line protocol file is read in the same two passes. A gzip file is unpacked piece by piece in both, so its content is never
