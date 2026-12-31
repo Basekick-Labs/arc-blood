@@ -236,7 +236,7 @@ Disconnect (query.go:1243, query_disconnect.go:18) [R]: every 250 ms, a non-bloc
 
 ### 8.1 `pkg/query`: what is there and what differs
 
-`query.routes` and `query.handle(engine, mut req)` answer `POST /api/v1/query`. `query.open_database(settings)` applies every setting and then the lockdown.
+`query.routes` and `query.handle(engine, mut req)` answer `POST /api/v1/query` and `POST /api/v1/query/msgpack`, with the same checks. `query.open_database(settings)` applies every setting and then the lockdown.
 `arc_sql.plan` finds the stored tables of a statement (section 5, steps 2 to 7), and `pkg/storage` gives the pattern of each.
 `app/units.blood` mounts the route and reads the `database.*` keys, `query.timeout` and `query.max_sql_length`.
 Not yet: partition pruning, the exclusion of files during a compaction, the transform cache, cold storage, SHOW (501), profile, freshness, compression, metrics, slow-query log, governance's row cap, and the hooks of section 10.
@@ -247,7 +247,9 @@ The schema anchor `_schema/<db>/<measurement>.parquet` stands first in every `re
 
 A measurement without files is a 200 with no columns and no rows. A stored file that vanished while the query ran is a 503 with `Retry-After: 1`.
 
-The answer is sent as the rows are read, in pieces of about 64 KiB. A failure before the first rows has its own status. After that the answer stays a 200 and ends with `"truncated":true` and the reason: the time limit, a stopping server, a value that JSON cannot carry, or rows that DuckDB failed to give. The connection to DuckDB is held until the answer is sent, as in Go; `query.timeout` covers sending too and is checked between the pieces, so a slow reader holds it until the limit has passed and the client has then taken about one more piece, or taken nothing for `server.write_timeout`. Go has one write deadline for the whole answer instead. With `query.timeout` 0 there is no such limit. A client that takes nothing for `server.write_timeout`, or that left, is cut off without the last chunk.
+A MessagePack answer holds each column whole, so its rows are read and encoded before the first byte is sent, as in Go. Its size is limited by nothing but memory, also as in Go. The connection to DuckDB is free before sending starts, so `database.max_connections` does not limit how many such answers are held: an answer keeps its memory and its place among the running and waiting queries until it is sent. When `query.timeout` passes, the grace period of a stopping server ends or the client leaves while it is sent, the connection closes without the last chunk: there is no field that could say so. An HTTP/1.0 client sees that the map is not complete. An empty BLOB is an empty `bin`, never nil.
+
+The JSON answer is sent as the rows are read, in pieces of about 64 KiB. A failure before the first rows has its own status. After that the answer stays a 200 and ends with `"truncated":true` and the reason: the time limit, a stopping server, a value that JSON cannot carry, or rows that DuckDB failed to give. The connection to DuckDB is held until the answer is sent, as in Go; `query.timeout` covers sending too and is checked between the pieces, so a slow reader holds it until the limit has passed and the client has then taken about one more piece, or taken nothing for `server.write_timeout`. Go has one write deadline for the whole answer instead. With `query.timeout` 0 there is no such limit. A client that takes nothing for `server.write_timeout`, or that left, is cut off without the last chunk.
 
 Deliberate differences:
 
