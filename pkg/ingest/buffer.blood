@@ -15,8 +15,6 @@ pub struct BufferOptions {
     /// For one file. 0 or less is 30, and more than a day is a day.
     pub flush_timeout_seconds: i64 = 30
     pub sort_keys: SortKeys = SortKeys {}
-    /// `ingest.decimal_columns`
-    pub decimals: DecimalColumns = DecimalColumns {}
     pub file: FileOptions = FileOptions {}
     /// `wal.enabled`: rows go into the write-ahead log before they are buffered.
     pub log: bool = false
@@ -324,6 +322,8 @@ priv struct State {
     queue: std.VecDeque<Task>
     /// Keys that have a task in the queue beyond its limit.
     over: std.SecureMap<str, u64>
+    /// Columns that [[note_undeclared]] has named.
+    told: std.SecureMap<str, bool>
     pending: Map<u64, Pending>
     imports: Map<u64, Importing>
     /// Keys whose aged rows are being stored: a slow store must not collect many tasks of one key.
@@ -363,8 +363,9 @@ priv fn new_state() -> std.sync.Shared<std.sync.Mutex<State>> needs { std.sys.Ra
     let writing: std.SecureMap<str, u64> = std.SecureMap.new()?
     let sealed: std.SecureMap<str, bool> = std.SecureMap.new()?
     let unclear: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let told: std.SecureMap<str, bool> = std.SecureMap.new()?
     std.sync.Shared.new_mutex(State {
-        writing: move writing, sealed: move sealed, unclear: move unclear,
+        writing: move writing, sealed: move sealed, unclear: move unclear, told: move told,
         buffers: move buffers, due: std.BTreeMap.new(), full: std.BTreeMap.new(), queue: std.VecDeque.new(), over: move over,
         pending: Map.new(), imports: Map.new(), full_told: .None, aging: move aging, waiters: Map.new(), declaring: Declaring {}, next_id: 0, phase: .Open,
         workers: 0, queued_running: 0, aged_running: 0, closers: 0, log_told: .None, log_stuck_until: 0,
@@ -547,7 +548,7 @@ priv fn store(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: Buffe
     }
     note_misfits(db, measurement, fit_types(mut merged, fixed))
     let columns = batch_fields(merged)
-    let files = split_hours(move merged, o.sort_keys.of(measurement), o.file, o.decimals.of(measurement))
+    let files = split_hours(move merged, o.sort_keys.of(measurement), o.file, Schemas.decimals().of(measurement))
     let failures: u64 = 0
     while files.left() > 0 {
         if state.with_mutex({ mut s => s.phase == .Abandoned }) {
@@ -898,11 +899,16 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         if !state.with_mutex({ mut s => s.enter(db) }) { return .Later { why: SEALED.clone() } }
         let key = fold_name("$database/$measurement")
         let round: Option<u64> = state.with_mutex { mut s => s.declaring.begin(key, batch) }
-        let r: Replayed = if round is .None { .Later { why: UNKNOWN_TYPES.clone() } } else { match move (try check_batch(database, measurement, batch, true)) {
-            .Err(.TypesUnknown) => .Later { why: UNKNOWN_TYPES.clone() },
-            .Err(err) => .Refused { why: err.text() },
-            .Ok(_) => if buffer_rows(state, l, wake, database, measurement, move batch, [Run { token: .Some(move token), rows, exact }], .None) is .Some(err) { .Later { why: err.text() } } else { .Buffered },
-        } }
+        let r = Replayed.Later { why: UNKNOWN_TYPES.clone() }
+        if round is .Some(_) {
+            let why: Option<WriteError> = .None
+            let ready = replay_batch(database, measurement, move batch) catch { e => { why = .Some(e.clone()); Batch { time: [], columns: [] } } }
+            r = match why {
+                .Some(.TypesUnknown) => .Later { why: UNKNOWN_TYPES.clone() },
+                .Some(e) => .Refused { why: e.text() },
+                .None => if buffer_rows(state, l, wake, database, measurement, move ready, [Run { token: .Some(move token), rows, exact }], .None) is .Some(e) { .Later { why: e.text() } } else { .Buffered },
+            }
+        }
         if round is .Some(n) { end_round(state, key, n) }
         let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = state.with_mutex { mut s =>
             if s.leave(db) { .Some(s.next_change()) } else { .None }
@@ -1085,6 +1091,11 @@ priv fn write_rows(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: 
     let key = fold_name("$database/$measurement")
     let round = begin_round(state, key, batch)?
     defer end_round(state, key, round)
+    // An import says itself what it refuses, before it writes anything.
+    if import is .None {
+        batch = settle_decimals(database, measurement, move batch, false)?.batch
+        note_undeclared(state, database, measurement, batch)
+    }
     check_batch(database, measurement, batch, false)?
     if state.with_mutex({ mut s => s.refusal(database) }) is .Some(err) { fail err.clone() }
     // After every check, because what the log has can come back.
@@ -1108,9 +1119,41 @@ pub fn WriteError.retry_after(e: WriteError) -> u64 {
 }
 
 /// Why [[Buffer.write]] would refuse the content of a batch. Ask for all batches of a request before
-/// the first is written, so that a refusal leaves nothing of it behind. `replay`: see [[type_fault]].
+/// the first is written, so that a refusal leaves nothing of it behind. Decimals are looked at as the write
+/// converts them. `replay`: see [[type_fault]].
 pub fn batch_fault(database: str, measurement: str, batch: Batch, replay: bool) -> Option<WriteError> needs { FlushStore, Schemas } {
+    if has_decimals(database, measurement, batch) {
+        let s = settle_decimals(database, measurement, batch.clone(), replay) catch { e => return .Some(e.clone()) }
+        return match move (try check_batch(database, measurement, s.batch, replay)) { .Err(e) => .Some(e), .Ok(_) => .None }
+    }
     match move (try check_batch(database, measurement, batch, replay)) { .Err(e) => .Some(e), .Ok(_) => .None }
+}
+
+/// The batch as it can be buffered, or why not.
+priv fn replay_batch(database: str, measurement: str, move batch: Batch) -> Batch needs { FlushStore, Schemas, std.Log } fails { WriteError } {
+    let s = settle_decimals(database, measurement, move batch, true)?
+    check_batch(database, measurement, s.batch, true)?
+    note_nulled(database, measurement, s.nulled)
+    move s.batch
+}
+
+priv const MOST_TOLD: u64 = 10_000
+
+/// Says once for each column that a type is used which the settings do not have.
+priv fn note_undeclared(state: std.sync.Shared<std.sync.Mutex<State>>, database: str, measurement: str, b: Batch) needs { Schemas, std.Log } {
+    let named: Option<std.BTreeMap<str, DecimalSpec>> = .None
+    for c in b.columns {
+        let .Some(s) = c.decimal() else { continue }
+        if named is .None { named = .Some(Schemas.decimals().of(measurement)) }
+        if named is .Some(n) && n.contains(c.name) { continue }
+        let key = fold_name("$database/$measurement/${c.name}")
+        let first = state.with_mutex { mut st => if st.told.len() < MOST_TOLD && !st.told.contains(key) { st.told.insert(key.clone(), true); true } else { false } }
+        if first {
+            std.Log.info("Values become decimals because the column is stored as DECIMAL; ingest.decimal_columns does not have it", [
+                .Str("database", database), .Str("measurement", measurement), .Str("column", c.name), .Str("stored_type", sql_name(s.data_type())),
+            ])
+        }
+    }
 }
 
 /// Fails with `Content` or `TypesUnknown` only.
