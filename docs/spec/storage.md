@@ -143,6 +143,17 @@ The requests for this are in `pkg/arc_s3` (`begin`, `push`, `complete`, `settle`
 - Keys of a machine count for an hour at most, as in the AWS library.
 - This was tested with made-up answers. AWS was not tried.
 
+**A write with a condition** is for a small object that several may change, such as a note of who owns a table. `read_version` gives the content and its version, and `write_if` stores new content only while the object still has that version, or while there is none.
+
+- On S3 the version is the `ETag`, and the conditions are `If-Match` and `If-None-Match: *`. 412, and 404 to `If-Match`, mean that somebody else was faster, unless the object has exactly the bytes that were sent: a proxy can send a request twice and give the answer to the second. So the object is read then, too. 409 `ConditionalRequestConflict` is tried again.
+- When an answer was lost, the object is read. If it has exactly the bytes that were sent, they are stored. Otherwise it is `OutcomeUnknown`: a late request can still take effect while the version it names is there.
+- Each content must have random bytes in it, new ones for each call. An `ETag` can come from the content alone: an object that gets back an older content has its old version again, and a late request would hit it. And two writers with equal bytes, such as the same next count, would both be told that theirs is stored.
+- Such an object must never be deleted: an older request to create it can still arrive and would succeed. A content that says "nobody" takes the place of a deletion.
+- A store that does not know these conditions refuses them with 501 (`Unsupported`), or ignores them and always writes. `keeps_conditions` tries it out with five writes, one after another, to an object of its own. It cannot find a store that looks first and writes later.
+- A local store answers `Unsupported`.
+
+On SeaweedFS, three tasks added five times each to one counter while others were faster six times, and none was lost; when two, three or eight wrote at once, exactly one succeeded in each of 12 rounds with `If-Match` and 15 with `If-None-Match` **[run]**. The refused ones waited up to 2 s. AWS was not tried.
+
 **The layer** (`S3Storage` in `pkg/arc_s3`) answers for the stores it was given and passes calls for all others on. The server uses it for the hot store, see section 9a.
 
 - The keys are asked for at the start of every operation and for each part and block (`Keys`), so they can change while the server runs. The tries of one request use the same.
@@ -240,7 +251,7 @@ Metrics: `arc_storage_writes_total`, `arc_storage_write_bytes_total`, `arc_stora
 `storage.backend = "s3"` (or `"minio"`). The write-ahead log, the SQLite database and the locks of compaction stay on the local disk.
 
 - **One server for each bucket and prefix.** Two servers that use the same one are not supported: nothing keeps them apart, and each would delete, replay or finish what the other is working on.
-- **Not on S3 yet**: compaction, and deleting rows. With `compaction.enabled` the start warns, there are no jobs, and the routes of compaction are not there. A delete with `dry_run` works; a real one is refused with 501. The server leaves out of queries what an unfinished job of Go Arc would have them count twice, and changes nothing. Retention does not delete from a day that such a job is about.
+- **Not on S3 yet**: compaction, deleting rows, and backups. With `backup.enabled` the start warns, `backup.local_path` is not touched, and the routes of backups are not there. With `compaction.enabled` the start warns, there are no jobs, and the routes of compaction are not there. A delete with `dry_run` works; a real one is refused with 501. The server leaves out of queries what an unfinished job of Go Arc would have them count twice, and changes nothing. Retention does not delete from a day that such a job is about.
 - **At the start** the server writes and reads a small object (`storage.startup_write_check`), and begins an upload and ends it, always. It does not start when one of these fails, when the certificate is not trusted, or when the bucket cannot be reached: later it would acknowledge rows that it cannot store. When the object of the check cannot be deleted, it only warns. Go does not try uploads **[diff]**.
 - **Rights** that the keys need: `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket`, `s3:ListBucketMultipartUploads` and `s3:AbortMultipartUpload`. Only SeaweedFS was tried, from 4.52 on; AWS and MinIO were not.
 - **Keys** come from `s3_access_key` and `s3_secret_key`, else from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. They are never mixed: one key without the other stops the start, and a token from the environment is not used with keys from the settings. Fixed keys that expire are not renewed: from then on flushes and queries fail with the store's answer, and rows stay in the log until a start with new keys. Without fixed keys they come from a source of the environment (section 4):

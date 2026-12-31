@@ -1,0 +1,152 @@
+/// Starting a backup: the request, and the task that carries it out. Go Arc: `CreateBackup` in
+/// `internal/api/backup_routes.go`.
+namespace backup
+
+const MAX_DATABASES: u64 = 256
+
+const NO_METADATA: str = "include_metadata is not available on a scoped backup: the SQLite database holds the tier rows of every database, the tokens, the continuous queries and the audit log, so it cannot ride along with one database; take an unscoped backup for it"
+
+/// A request that is refused, with the names that no database has.
+priv struct Refused { status: u16, text: str, unknown: Vec<str> = [] }
+
+fn answer_create(content_type: str, body: [u8]) -> server.Response needs { storage.Storage, Operations, std.Log, std.sys.Clock, std.sys.Random } {
+    let w = wanted(content_type, body) catch { e => return answer_status(e.status) { mut w =>
+        w.key("error"); w.str(e.text)
+        if !e.unknown.is_empty() { w.key("unknown_databases"); write_texts(mut w, e.unknown) }
+    } }
+    let p = Progress { operation: "backup", backup_id: w.id.clone(), scope: w.databases.clone(), started_at: local_now() }
+    if Operations.start(.Backup(w.clone()), p) is .Some(held) { return conflict(held) }
+    answer_status(202) { mut j =>
+        if !w.databases.is_empty() { j.key("databases"); write_texts(mut j, w.databases) }
+        j.key("message"); j.str("Backup started")
+        j.key("status"); j.str("running")
+    }
+}
+
+priv fn wanted(content_type: str, body: [u8]) -> Wanted needs { storage.Storage, std.Log, std.sys.Clock, std.sys.Random } fails { Refused } {
+    let sent: Option<gocompat.Body> = .None
+    if !body.is_empty() {
+        if !content_type.trim_start().starts_with("application/json") { fail Refused { status: 400, text: "Invalid request body: send JSON (Content-Type: application/json)" } }
+        let fields = [
+            gocompat.BodyField { name: "include_metadata", go_name: "IncludeMetadata", kind: .Bool, form: .Pointer },
+            gocompat.BodyField { name: "include_config", go_name: "IncludeConfig", kind: .Bool, form: .Pointer },
+            gocompat.BodyField { name: "databases", go_name: "Databases", kind: .StrList },
+        ]
+        sent = .Some(gocompat.parse_body(content_type, body, "api.CreateBackupRequest", fields) catch { _ => fail Refused { status: 400, text: "Invalid request body" } })
+    }
+    let names: Vec<str> = if sent is .Some(b) { b.list("databases") ?? [] } else { [] }
+    if check_names(names) is .Some(why) { fail Refused { status: 400, text: why } }
+    names.sort()
+    let limited = !names.is_empty()
+    let metadata = if sent is .Some(b) { b.bool("include_metadata") ?? !limited } else { true }
+    let config = if sent is .Some(b) { b.bool("include_config") ?? !limited } else { true }
+    if limited && metadata { fail Refused { status: 400, text: NO_METADATA } }
+    if storage.Storage.configured(.Hot) is .Some(hot) && hot.kind != .Local {
+        fail Refused { status: 400, text: "a backup of data in an object store is not supported yet" }
+    }
+    let unknown: Vec<str> = []
+    for n in names {
+        let known = is_known(n) catch { e => {
+            std.Log.error("Could not check whether the scoped databases exist", [.Str("database", n), .Str("error", e.text)])
+            fail Refused { status: 500, text: "Could not check whether the requested databases exist: ${e.text}" }
+        } }
+        if !known { unknown.push(n.clone()) }
+    }
+    if !unknown.is_empty() {
+        let each = unknown.map { n => "unknown database ${gocompat.quote(n)}: no data files, no schema anchors and no tier rows" }
+        fail Refused { status: 400, text: std.text.join(each, "; "), unknown }
+    }
+    let id = new_id() catch { e => fail Refused { status: 500, text: e.text } }
+    Wanted { id, databases: names, metadata, config }
+}
+
+/// Why these names cannot limit a backup. Names are compared exactly, letter case included.
+fn check_names(names: Vec<str>) -> Option<str> {
+    if names.len() > MAX_DATABASES { return .Some("databases lists ${names.len()} names; a backup can be scoped to at most $MAX_DATABASES") }
+    let seen: Set<str> = Set.new()
+    for n in names {
+        if n.is_empty() { return .Some("databases contains an empty name") }
+        if n.starts_with(".") || (try storage.validate_key_segment(n)).is_err() {
+            return .Some("databases contains ${gocompat.quote(n)}, which is not a valid database name: a name is one storage path segment (no separators, no backslash, no NUL, not . or .., not dot-prefixed, at most ${storage.MAX_KEY_SEGMENT_LEN} bytes)")
+        }
+        if storage.is_reserved_root_dir(n) { return .Some("databases contains ${gocompat.quote(n)}, which is a reserved storage root, not a database") }
+        if seen.contains(n) { return .Some("databases lists ${gocompat.quote(n)} more than once") }
+        seen.insert(n.clone())
+    }
+    .None
+}
+
+/// Whether the data has a database of this name: files, or a schema anchor that is left of it.
+fn is_known(database: str) -> bool needs { storage.Storage } fails { storage.Error } {
+    if storage.is_reserved_root_dir(database) || database.contains("/") { return false }
+    for prefix in ["$database/", "$ANCHOR_DIR/$database/"] {
+        let level = storage.Storage.list_level(.Hot, prefix)?
+        if !level.dirs.is_empty() || !level.files.is_empty() { return true }
+    }
+    false
+}
+
+/// The time as Go Arc shows progress: local, with the offset.
+fn local_now() -> str needs { std.sys.Clock } {
+    let at = std.sys.Clock.wall()
+    let east = std.sys.Clock.zone_offset(at) catch { std.sys.IoError { .. } => 0 }
+    gocompat.rfc3339_nano_at(at.ns, east)
+}
+
+/// Rows in the directory of the write-ahead log that no backup can contain, since nothing stores them: files
+/// that could not be replayed and were set aside, and all of its files while the log is off.
+fn warn_of_log(id: str, dir: str, on: bool) needs { std.sys.Fs, std.Log } {
+    if dir.is_empty() { return }
+    let found: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let (aside, left): (u64, u64) = (0, 0)
+    for e in found ?? [] {
+        if e.kind == .Dir { continue }
+        if e.name.contains(".wal") && e.name.ends_with(".failed") { aside += 1 }
+        if e.name.ends_with(".wal") && !on { left += 1 }
+    }
+    if aside > 0 { std.Log.warn("The write-ahead log has files that could not be replayed. They may hold rows, and the backup does not contain these", [.Str("backup_id", id), .Str("directory", dir), .Uint("files", aside)]) }
+    if left > 0 { std.Log.warn("The write-ahead log is off, but its directory still has files. They may hold rows, and the backup does not contain these. Start Arc once with wal.enabled=true to store them", [.Str("backup_id", id), .Str("directory", dir), .Uint("files", left)]) }
+}
+
+/// Removes what a backup of a killed server left: links, and partial copies of `arc.db`, which have token
+/// hashes. For a server without backups; [[run_background]] does it too.
+pub fn clear_leftovers(db_path: str) needs { storage.Storage, std.Log, std.sys.Fs } {
+    remove_links("")
+    remove_snapshots(db_path)
+}
+
+/// Carries out what requests start, one after the other, until its scope is cancelled. First it removes
+/// what a killed server left, and checks the destination. It should end before the ingest buffer is closed.
+pub fn run_background(s: Settings)
+    needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, ingest.Buffer, ingest.Schemas, wal.Wal, Operations, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+{
+    clear_leftovers(s.db_path)
+    // As Go Arc does, so that a destination that takes no files is known before the first backup.
+    let _ = check_destination()
+    while Operations.next_job() is .Some(job) {
+        match job { .Backup(w) => run_backup(w, s, Waits {}) }
+    }
+}
+
+fn run_backup(w: Wanted, s: Settings, waits: Waits)
+    needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, ingest.Buffer, ingest.Schemas, wal.Wal, Operations, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+{
+    let began = std.sys.Clock.now()
+    std.Log.info("Backup started", [.Str("backup_id", w.id), .Str("databases", if w.databases.is_empty() { "all" } else { std.text.join(w.databases, ",") }), .Bool("include_metadata", w.metadata), .Bool("include_config", w.config)])
+    warn_of_log(w.id, s.wal_directory, s.wal_on)
+    let done = try make_backup(w, s, waits, s.version)
+    let p = Operations.progress() ?? Progress { operation: "backup", backup_id: w.id.clone(), scope: w.databases.clone(), started_at: local_now() }
+    p.completed_at = local_now()
+    match done {
+        .Ok(_) => {
+            p.state = .Completed
+            std.Log.info("Backup completed", [.Str("backup_id", w.id), .Int("total_files", p.total_files), .Int("total_bytes", p.total_bytes), .Uint("duration_ms", (std.sys.Clock.now() - began) / 1_000_000)])
+        }
+        .Err(e) => {
+            p.state = .Failed
+            p.error = e.text.clone()
+            std.Log.error("Backup failed", [.Str("backup_id", w.id), .Str("error", e.text)])
+        }
+    }
+    Operations.finish(p)
+}
