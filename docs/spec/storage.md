@@ -126,11 +126,11 @@ Common rules:
 
 The requests for this are in `pkg/arc_s3` (`begin`, `push`, `complete`, `settle`), with the mark in `x-amz-meta-arc-upload`; `S3Storage` turns their `unsure` into `OutcomeUnknown`. On SeaweedFS, 60 last requests ran against an abort: whenever the abort succeeded and the object was missing, it stayed missing, and in 8 cases the abort succeeded although the object had been stored, which the look showed **[run]**. This needs a store where an abort and a last request exclude each other: SeaweedFS from 4.52 on. MinIO was not tried. AWS was not tried. Go sends one PUT up to 100 MiB. **[diff]**
 
-**Keys that are not in the settings** (`choose_source` and `Source.fetch` in `pkg/arc_s3`; the server does not use them yet). The first of these that is set up is taken, in the order of the AWS library, and nothing else is tried when it fails:
+**Keys that are not in the settings** (`choose_source` and `Source.fetch` in `pkg/arc_s3`; the server does not use them yet). The first of these that is set up is taken, in the order of the AWS library after the keys in the environment, and nothing else is tried when it fails:
 
 | Source | Set up by | Request |
 |---|---|---|
-| Web identity (EKS) | `AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`, optional `AWS_ROLE_SESSION_NAME` | `AssumeRoleWithWebIdentity` to the STS of the store's region, or to `AWS_ENDPOINT_URL_STS` or `AWS_ENDPOINT_URL`. The file is read each time |
+| Web identity (EKS) | `AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`, optional `AWS_ROLE_SESSION_NAME` | `AssumeRoleWithWebIdentity` to the STS of the store's region, or to `AWS_ENDPOINT_URL_STS` or `AWS_ENDPOINT_URL`. The file is read each time, also behind a link, as Kubernetes mounts it |
 | Profile | `~/.aws/credentials` and `~/.aws/config`, or `AWS_SHARED_CREDENTIALS_FILE` and `AWS_CONFIG_FILE`; `AWS_PROFILE` | none |
 | Container (ECS, EKS Pod Identity) | `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` or `_FULL_URI`, with `AWS_CONTAINER_AUTHORIZATION_TOKEN` or `_TOKEN_FILE` | GET to that address |
 | Machine (EC2) | nothing; off with `AWS_EC2_METADATA_DISABLED=true` | metadata service, version 2 |
@@ -139,6 +139,7 @@ The requests for this are in `pkg/arc_s3` (`begin`, `push`, `complete`, `settle`
 - **A profile gives fixed keys only.** One with a role, SSO or `credential_process` is an error that names the setting. **[diff]**
 - **Where secrets go**: over https anywhere, over http only to `localhost`, 127.0.0.0/8, `::1` and the fixed addresses of ECS, EKS and the metadata service. Go also takes a name that resolves to this machine. **[diff]** No request follows a redirect. An answer has at most 64 KiB and 10 s.
 - **Error texts** name the source, the status and the code of the error, never a message, a key or a token. When no source is set up, the text says for each why not.
+- **Files of a profile** are read as the AWS library reads them. A file that cannot be opened counts as none. The key, the secret and the token always come from the same file; Go can add the token of `config` to the keys of `credentials` **[diff]**. A profile named by `AWS_PROFILE` has to exist, but is not looked for when web identity is set up; Go then refuses the start **[diff]**. Without `HOME` only the files named by a variable are read; Go looks up the home of the user **[diff]**.
 - Keys of a machine count for an hour at most, as in the AWS library.
 - This was tested with made-up answers. AWS was not tried.
 
