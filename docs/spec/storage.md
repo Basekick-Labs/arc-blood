@@ -20,7 +20,7 @@ provide { Storage.Local([LocalStore { id: .Hot, path: "/var/lib/arc/data" }]) } 
 - **Tests of other units:** use the same layer on memory: `provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } { provide { Storage.Local(..) } { .. } }`. There is no separate in-memory store that could behave differently.
 - Layers for S3, Azure and GCS will wrap this one: each answers for its own stores and passes the rest on.
 - A store that is not configured fails with `NotConfigured`. Go has a nil pointer there.
-- `admit_names` before the first write to a measurement; `check_names` before a query or delete. `storage_glob` and every listing check by themselves.
+- `admit_names` before the first write to a measurement; `check_names` before a query or delete, with `.None` for the measurement when there is only a database. `storage_glob` and every listing check by themselves.
 - `NameTime.after(now)` stamps new file names. Provide `NameTime.Live` once for the whole process.
 - Still to come, with the slice: `write_if_absent`, resume and the other staging calls, `adopt`, `remove_dir`, `move_object`, `sync`, `remove_all`, `list_unusable` (4); `health` (3); `copy`, `object_sha` (6).
 - `open` and `next` stream; an empty chunk means the end. `upload` is the way to stream a write: nothing is visible at the key until `commit`.
@@ -31,7 +31,7 @@ provide { Storage.Local([LocalStore { id: .Hot, path: "/var/lib/arc/data" }]) } 
 
 ## 2. Key contract
 
-`local.go:1195-1440`. Every backend applies it to every key. All errors start with `storage: invalid path: `; local operations put `invalid path: ` before that, S3 does not **[run]**.
+`local.go:1195-1440`. Every backend applies it to every key. All errors start with `storage: invalid path: `; local operations on a key put `invalid path: ` before that and listings `invalid prefix: `; S3 adds nothing **[run]**. `check_names` and `admit_names` add nothing either.
 
 | Key | Rest of the message |
 |---|---|
@@ -73,7 +73,15 @@ The root is made absolute and created with mode 0700. Directories are 0700 and f
 
 | Case | Go | Here |
 |---|---|---|
-| Name on disk that is not UTF-8 | listed as a key | cannot be a key: left out of listings, and `list_strict` fails |
+| Name on disk that is not UTF-8 | listed as a key | cannot be a key: left out of listings. `list_strict` fails, and so does `has_objects` when it finds nothing else |
+| `push` fails and the caller goes on | not possible: the copy ends | `commit` fails |
+| `check_names` with a name that can never be valid | callers check first | `InvalidPath` |
+| `admit_names` for a directory that was removed behind the server's back | the next write does not sync the new directory's name | it does |
+| One read of a stream | 32 KiB | at most 16 MiB; 0 bytes is an error |
+| Cancelling a listing | stops at the next entry | runs to the end |
+| The same store configured twice | not possible | refused at start |
+| Volume that folds names, or whose probe failed | a warning at start | silent until this unit has a logger (slice 3); `configured(on)` tells |
+| Text of rare system errors, and escapes of unusual characters in name errors | Go's | `errno N`; JSON escapes |
 | Two tasks create the same directory | one waits for the other | both create and sync it; the result is the same |
 | File system that cannot sync directories | one warning | accepted silently until this unit has a logger (slice 3) |
 | Relative `storage.local_path` | made absolute here | refused; the core unit makes it absolute |
