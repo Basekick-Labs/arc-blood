@@ -187,6 +187,13 @@ pub struct BufferStats {
     /// What is held, as [[Batch.bytes]] counts it, and requests refused because of it.
     pub held_bytes: u64 = 0
     pub refused_full: u64 = 0
+    /// Those of `lost_rows` that the write-ahead log did not take.
+    pub dropped_rows: u64 = 0
+    /// Rows of tasks that wait for a worker, and of those that one is storing.
+    pub queued_rows: u64 = 0
+    pub running_rows: u64 = 0
+    /// How long the oldest rows that are not stored have been here.
+    pub oldest_ns: u64 = 0
 }
 
 priv struct Buf {
@@ -218,6 +225,9 @@ priv struct Task {
 /// A task that has not ended.
 priv struct Pending {
     key: str
+    rows: u64
+    /// When its first rows came.
+    since: u64
     bytes: u64
     /// By import: its rows here that the log does not have.
     owners: Vec<(u64, u64)>
@@ -332,7 +342,7 @@ priv fn State.detach(mut s: State, key: str, cause: Cause) -> Option<Task> {
     let _ = s.due.remove(b.id)
     let _ = s.full.remove(b.id)
     s.next_id += 1
-    s.pending.insert(s.next_id, Pending { key: key.clone(), bytes: b.bytes, owners: std.mem.take(mut b.owners) })
+    s.pending.insert(s.next_id, Pending { key: key.clone(), rows: b.rows, since: b.since, bytes: b.bytes, owners: std.mem.take(mut b.owners) })
     s.stats.buffered_rows -= b.rows
     .Some(Task { id: s.next_id, key: key.clone(), batches: std.mem.take(mut b.batches), runs: std.mem.take(mut b.runs), rows: b.rows, cause })
 }
@@ -390,13 +400,15 @@ priv fn State.next(mut s: State, l: Limits, now: u64) -> Step {
 
 priv struct Outcome {
     stored: u64 = 0
+    /// Those of `stored` that the log does not have.
+    stored_unlogged: u64 = 0
     files: u64 = 0
     /// Empty when every row is stored.
     error: str = ""
 }
 
-/// The end of a task: its rows are stored or lost, and those who wait for it hear about it.
-priv fn State.end(mut s: State, id: u64, rows: u64, o: Outcome) {
+/// The end of a task with `rows`, of which the log does not have `unlogged`: they are stored or lost, and those who wait for it hear about it.
+priv fn State.end(mut s: State, id: u64, rows: u64, unlogged: u64, o: Outcome) {
     let failed = !o.error.is_empty()
     if s.pending.remove(id) is .Some(p) {
         s.stats.held_bytes -= p.bytes
@@ -414,6 +426,7 @@ priv fn State.end(mut s: State, id: u64, rows: u64, o: Outcome) {
     if failed {
         s.stats.failed_flushes += 1
         s.stats.lost_rows += rows - o.stored
+        s.stats.dropped_rows += unlogged - o.stored_unlogged
     }
     let waiting = s.waiters.values_view_mut()
     for i in 0..waiting.len() {
@@ -424,9 +437,9 @@ priv fn State.end(mut s: State, id: u64, rows: u64, o: Outcome) {
     }
 }
 
-priv fn settle(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64, rows: u64, o: Outcome, cause: Cause, key: str) {
+priv fn settle(state: std.sync.Shared<std.sync.Mutex<State>>, id: u64, rows: u64, unlogged: u64, o: Outcome, cause: Cause, key: str) {
     announce(state.with_mutex { mut s =>
-        s.end(id, rows, o)
+        s.end(id, rows, unlogged, o)
         match cause {
             .Queued => s.queued_running -= 1,
             .Aged => {
@@ -457,7 +470,7 @@ priv fn run_task(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: Bu
             rows_stored: out.stored, files_stored: out.files, error: out.error.clone(),
         })
     }
-    settle(state, id, rows, out, cause, key)
+    settle(state, id, rows, unlogged_rows(runs), out, cause, key)
 }
 
 /// Files that may fail one after another before the rest of the flush is given up: a store that is
@@ -483,7 +496,8 @@ priv fn store(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: Buffe
             out.error = STOPPED
             break
         }
-        let tokens = if logged { tokens_for(runs, files.next_rows()) } else { [] }
+        let numbers = if logged { files.next_rows() } else { [] }
+        let tokens = tokens_for(runs, numbers)
         let f = match move (try files.next()) {
             .Ok(.Some(f)) => f,
             .Ok(.None) => break,
@@ -524,6 +538,7 @@ priv fn store(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: Buffe
         if failed.is_empty() {
             failures = 0
             out.stored += f.rows
+            out.stored_unlogged += if logged { unlogged_of(runs, numbers) } else { f.rows }
             out.files += 1
             continue
         }
@@ -809,12 +824,23 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
     }
 
     fn stats() -> BufferStats {
+        let now = std.sys.Clock.now()
         state.with_mutex { mut s =>
             let r = s.stats.clone()
             r.buffers = s.buffers.len()
             r.queued_tasks = s.queue.len()
             r.pending_tasks = s.pending.len()
             r.deferred_buffers = s.full.len()
+            for i in 0..s.queue.len() { if s.queue.get(i) is .Some(t) { r.queued_rows += t.rows } }
+            let first = now
+            for p in s.pending.values_view() {
+                r.running_rows += p.rows
+                first = std.num.min(first, p.since)
+            }
+            // Every pending row is in the queue or with a worker.
+            r.running_rows -= r.queued_rows
+            for b in s.buffers.values_view() { first = std.num.min(first, b.since) }
+            r.oldest_ns = now - first
             r
         }
     }
@@ -1156,7 +1182,7 @@ priv fn State.end_close(mut s: State) -> Vec<Task> {
     if s.closers > 0 || s.pending.is_empty() { return left }
     s.phase = .Abandoned
     while s.queue.pop_front() is .Some(t) {
-        s.end(t.id, t.rows, Outcome { error: STOPPED })
+        s.end(t.id, t.rows, unlogged_rows(t.runs), Outcome { error: STOPPED })
         left.push(move t)
     }
     left
