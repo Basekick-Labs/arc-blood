@@ -33,6 +33,7 @@ class Server:
         self.process = subprocess.Popen([BINARY, *map(str, args)], stderr=subprocess.PIPE, text=True)
         self.port = int(self.process.stderr.readline().split()[1])
         self.lines = []
+        self.signalled = False
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self):
@@ -74,8 +75,14 @@ class Server:
             total = total * 60 + float(part)
         return total
 
+    def begin_stop(self, sig=signal.SIGTERM):
+        """Sends it once: a second signal in the last moments of the process would kill it."""
+        if not self.signalled:
+            self.signalled = True
+            self.process.send_signal(sig)
+
     def stop(self, name, want=0, sig=signal.SIGTERM):
-        self.process.send_signal(sig)
+        self.begin_stop(sig)
         try:
             code = self.process.wait(25)
         except subprocess.TimeoutExpired:
@@ -357,7 +364,7 @@ def shutdown():
     running.request("/wait/1000")
     endless.request("/cancel")
     time.sleep(0.3)
-    s.process.send_signal(signal.SIGTERM)
+    s.begin_stop()
     time.sleep(0.3)
     try:
         Client(s.port)
@@ -377,7 +384,7 @@ def shutdown():
     holding.request("/wait/3600")
     late.send(HEALTH.replace(b"/health", b"/cancel")[:-2])
     time.sleep(0.2)
-    s.process.send_signal(signal.SIGTERM)
+    s.begin_stop()
     time.sleep(2.7)
     late.send(b"\r\n")
     ok("a request that comes after the cancel gets 503", late.answer()[0] == 503)
