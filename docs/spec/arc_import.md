@@ -41,6 +41,8 @@ The first match answers, as `{"error": ...}`. Nothing is written unless the row 
 | 16 | the file is too large, or breaks off | 413 as 9, or 400 `failed to read uploaded file: unexpected EOF` |
 | 17 | no rows | 400 `file contains no rows` |
 | 18 | no write slot within `ingest.import_queue_timeout_ms` | 503 `import rejected (retry): import refused: every import write slot on this node stayed busy for ingest.import_queue_timeout_ms; nothing was written, retry`, `X-Arc-Ingest-Refused: import_queue`, `Retry-After: 5` **[R]** |
+| 18b | the database is being deleted | 503 `import rejected (database is being deleted): nothing was written; send it again in a moment`, `Retry-After: 1` |
+| 18c | the buffer is full (`ingest.max_buffered_bytes`), or closing | 503 `import rejected (retry): <why>`; when full, `X-Arc-Ingest-Refused: buffer_full` and `Retry-After: 5` **[R]** |
 | 19 | a write fails before any row is written | 400 for the content, 503 while closing or under schema churn, else 500: `failed to ingest CSV data: <why>` **[R]** |
 | 20 | a write fails after that | 500 `import stopped after writing <n> rows; running the whole file again writes them again: <why>` with `rows_written`, `stopped_at_measurement` and `written_measurements`. The rows stay **[R]** |
 | 21 | the last flush fails | 500 `failed to flush imported data; the rows were accepted and may still be stored, check before running the file again: <why>` **[R]** |
@@ -62,20 +64,26 @@ Rows are checked in chunks of 100,000, fewer for wide files (1,000,000 cells): 1
 
 ## 4. How the port does it
 
-The file is read twice, so a refused file has written nothing and memory does not grow with its rows. The second pass
-collects rows up to 128 MB, sorts them into hours and writes each hour as one batch with the columns in the order of their
-names. A write refused by schema churn is tried again five times.
+The file is read twice, so a refused file has written nothing. A pass holds a chunk of rows at a time: up to 1,000,000
+cells or about 32 MB of text. The second pass collects them until they take about 128 MB, sorts them into hours and writes
+each hour in batches of at most 1,000,000 cells, with the columns in the order of their names. A write refused by schema
+churn is tried again five times.
 
-A delete of the database waits until the import has ended, and an import that comes later is refused with 503.
-When the server stops, an import ends between two chunks: 503 before a row is written, the answer of row 20 after.
+So an import holds the uploaded body, the rows of a window and one batch made from them. What it wrote waits in the
+buffer of `ingest`, where all imports together may add 256 MB each: above that an import waits up to two minutes for the
+store. A flush that loses rows of this import ends it with row 20 or 21, whenever it happens; one of other writers does not.
+
+A delete of the database waits until the import has ended, and an import that comes later is refused.
+When the server stops, an import ends at its next step, also while it waits for the store: 503 before a row is written,
+the answer of row 20 after.
 
 ## 5. Differences from Go Arc
 
-- A cell that is not valid UTF-8 is refused: 400 `failed to ingest CSV data: column %q has a value that is not valid UTF-8 at row <n>`.
+- A cell that is not valid UTF-8 or larger than 32 MB is refused: 400 `failed to ingest CSV data: column %q has a value that is not valid UTF-8 at row <n>`, or `... a value larger than 32MB ...`.
+- A file with more than 65,535 columns, or with more than 16 MB of names, is refused with 400 before anything is written.
 - A form part with `Content-Transfer-Encoding: quoted-printable` counts as no file.
-- Each window of 128 MB is flushed before the next one is written, so a large import makes more and smaller files.
-- `ingest.import_write_concurrency = 0` is one import at a time. Go Arc derives the number from the memory limit.
-- An import is not refused yet for a full buffer or a full log volume before it starts. If the log refuses a batch, the
-  answer is row 19 or 20, without `X-Arc-Ingest-Refused`.
+- `ingest.import_write_concurrency = 0` is one import at a time, and each may add 256 MB to the buffer. Go Arc derives both from the memory limit.
+- A chunk also ends at 32 MB of text. With such large rows, a time that can't be read wins over a later fault of the file more often.
 - The name of the Iceberg warehouse is not reserved yet. Requests are not forwarded in a cluster.
 - A number with underscores that is also out of range, such as `0x_1p2000000`, is named `invalid syntax` with an `epoch_*` format.
+- A fractional time beyond the range of 64-bit microseconds is stored as the nearest end of it, as Go Arc does on arm64. What Go does there depends on the processor.
