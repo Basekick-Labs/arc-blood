@@ -41,7 +41,7 @@ layer FaultyFs(move c: std.sync.Shared<std.sync.Mutex<Faults>>): std.sys.Fs need
         std.sys.Fs.write_all(fd, bytes)?
     }
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
-        hit(c, "sync", "")?
+        hit(c, if how is .Stable { "sync" } else { "weaksync" }, "")?
         std.sys.Fs.sync(fd, how)?
     }
     fn rename(r#from: str, to: str) fails { std.sys.IoError } {
@@ -440,5 +440,110 @@ test "what the directory cache keeps" {
         ensure_dir(cache, root, "/s/y")?
         ensure_dir(cache, root, "/s/y")?
         assert cache.with_mutex { mut c => c.dirs.len() == MAX_CACHED_DIRS && c.dirs.contains("/s/y") }
+    }
+}
+
+test "syncing an object of another process" {
+    let c = new_control()
+    defer std.sync.Shared.release_mutex(move c)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        provide { FaultyFs(std.sync.Shared.share(c)) } {
+            provide { Storage.Local(stores("/s")) } {
+                std.sys.Fs.make_dir_all("/s/db/m")?
+                std.sys.Fs.write("/s/db/m/a", b"1".to_vec())?
+                plan(c, "none", "", .Exists, 0)
+                Storage.sync(.Hot, "db/m/a")?
+                // The directories m, db and the root.
+                assert log_of(c) == "sync syncdir syncdir syncdir"
+                Storage.sync(.Hot, "db/m/a")?
+                assert log_of(c) == "sync syncdir syncdir syncdir sync syncdir syncdir syncdir"
+                plan(c, "sync", "", EIO, 1)
+                assert error_of(try Storage.sync(.Hot, "db/m/a")).text == "failed to sync object: sync /s/db/m/a: input/output error"
+                for dir in ["/m", "/db", "/s"] {
+                    plan(c, "syncdir", dir, EIO, 1)
+                    assert error_of(try Storage.sync(.Hot, "db/m/a")).text.starts_with("failed to sync directory ")
+                }
+                plan(c, "none", "", .Exists, 0)
+                for key in ["db/m/b", "db/m", "no/m/a", "db/m/a/x"] { assert error_of(try Storage.sync(.Hot, key)).kind == .ObjectNotFound }
+                assert error_of(try Storage.sync(.Hot, "../a")).kind == .InvalidPath
+                assert error_of(try Storage.sync(.Cold, "db/m/a")).kind == .NotConfigured
+                assert log_of(c) == ""
+                assert text_at("db/m/a")? == "1"
+                // What this process wrote itself is synced again, all the way up.
+                Storage.write(.Hot, "db/m/own", b"1")?
+                plan(c, "none", "", .Exists, 0)
+                Storage.sync(.Hot, "db/m/own")?
+                assert log_of(c) == "sync syncdir syncdir syncdir"
+                // A volume that cannot sync directories.
+                plan(c, "syncdir", "", .Invalid, 100)
+                Storage.sync(.Hot, "db/m/a")?
+            }
+        }
+    }
+}
+
+/// Replaces or removes `/s/db/m/a` when the directory `/s/db` is synced.
+layer Meddler(replace: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if dir.display_safe() == "/s/db" {
+            if replace {
+                std.sys.Fs.write("/s/db/m/new", b"2".to_vec())?
+                std.sys.Fs.rename("/s/db/m/new", "/s/db/m/a")?
+            } else {
+                std.sys.Fs.remove("/s/db/m/a")?
+            }
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+test "an object that goes away while it is synced" {
+    for replace in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+            std.sys.Fs.make_dir_all("/s/db/m")?
+            std.sys.Fs.write("/s/db/m/a", b"1".to_vec())?
+            provide { Meddler(replace) } {
+                provide { Storage.Local(stores("/s")) } {
+                    let e = error_of(try Storage.sync(.Hot, "db/m/a"))
+                    assert e.text == if replace { "failed to sync object: db/m/a was replaced meanwhile" } else { "file not found: db/m/a" }
+                }
+            }
+        }
+    }
+}
+
+fn open_store(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    provide { Storage.Local(stores(path)) } { let _ = Storage.exists(.Hot, "a")? }
+}
+
+test "opening a store makes its own name durable" {
+    let c = new_control()
+    defer std.sync.Shared.release_mutex(move c)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        provide { FaultyFs(std.sync.Shared.share(c)) } {
+            for up in ["/n1", "/"] {
+                plan(c, "syncdir", up, EIO, 1)
+                let opened: Option<()> = try open_store("/n1/n2")
+                assert opened.is_none()
+            }
+            plan(c, "syncdir", "/", .Denied, 1)
+            open_store("/n1/n2")?
+        }
+    }
+}
+
+test "syncing through links" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("arc-storage-")?
+        defer tmp.close() ?? ()
+        let t = tmp.path()
+        provide { Storage.Local(stores("$t/s")) } {
+            Storage.write(.Hot, "db/m/a", b"1")?
+            std.sys.Fs.symlink("$t/s/db/m/a", "$t/s/db/m/link")?
+            std.sys.Fs.symlink("$t/s/db/m/none", "$t/s/db/m/dangling")?
+            Storage.sync(.Hot, "db/m/link")?
+            assert error_of(try Storage.sync(.Hot, "db/m/dangling")).kind == .ObjectNotFound
+        }
     }
 }
