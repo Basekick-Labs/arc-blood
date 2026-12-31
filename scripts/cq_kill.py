@@ -8,6 +8,8 @@ Each round writes three hours of rows, runs the query up to their end, and kills
 of that. Every other time the server starts once with continuous queries turned off. From its first answer on,
 a window is there with all its rows or not at all, in every answer, and never twice. The next run, which begins
 where the last one that counts has ended, leaves no window out. A compaction may merge the output in between.
+Where a kill falls is chance: when none has hit the moment between "counts" and "published" yet, or no compaction
+has merged output, it goes on, up to four times as many kills.
 
 At the end, files are put where runs keep their unpublished output: nothing may show or change them.
 """
@@ -99,6 +101,10 @@ def fill(n):
     status, body = ask('POST', '/api/v1/write/line-protocol', text, 'text/plain'); assert status == 204, (status, body)
     status, body = ask('POST', '/api/v1/write/line-protocol/flush', ''); assert status == 200, (status, body)
 
+def published(): return open(root + '/log').read().count('Published the rows of a continuous query that an earlier server had computed')
+
+def go_on(kills): return kills < KILLS or kills < 4 * KILLS and not (published() and stats['run_again'] and (ON_S3 or stats['merges_of_output']))
+
 data = root + '/data/arc'
 env['ARC_STORAGE_LOCAL_PATH'] = data
 os.makedirs(root + '/data')
@@ -112,13 +118,13 @@ try:
     assert status == 200, (status, body)
     assert windows() == [0]
     took, kills, n = .1, 0, 0
-    while kills < KILLS:
+    while go_on(kills):
         n += 1
         fill(n)
         assert windows() == list(range(n))
         # Compaction does not write to S3 yet.
         if rnd.random() < .4 and not ON_S3: cycle()
-        while kills < KILLS:
+        while go_on(kills):
             answer = []
             t = threading.Thread(target=lambda: answer.append((*run(n), time.time() - began)))
             began = time.time(); t.start()
@@ -146,7 +152,7 @@ try:
         assert windows() == list(range(n + 1))
         # The window is over: the same run again does nothing.
         status, body = run(n); assert status == 400, (status, body)
-    stats['published_by_a_start'] = open(root + '/log').read().count('Published the rows of a continuous query that an earlier server had computed')
+    stats['published_by_a_start'], stats['kills'] = published(), kills
     assert stats['published_by_a_start'] and stats['run_again'], 'the kills were all too early or all too late'
     assert ON_S3 or stats['merges_of_output'], 'no compaction has merged output'
     if ON_S3: print('ok', stats); sys.exit()
