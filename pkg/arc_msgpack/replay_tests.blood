@@ -1,0 +1,230 @@
+namespace arc_msgpack
+
+priv fn test_hex(b: [u8]) -> str {
+    let o: Vec<u8> = []
+    for c in b { o.push_hex(c.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(o)
+}
+priv fn push_cells(mut o: Vec<u8>, kind: str, n: u64, valid: Option<Vec<bool>>, text: |u64| -> str) {
+    o.push_str(kind)
+    for i in 0..n {
+        o.push_str(" ")
+        let ok = if valid is .Some(v) { v[i] } else { true }
+        o.push_str(if ok { text(i) } else { "-" })
+    }
+}
+priv fn float_bits(b: u64) -> str {
+    let o: Vec<u8> = []
+    o.push_hex(b, 1, .Lower)
+    std.text.from_utf8_lossy(o)
+}
+/// A batch as golden/replay_golden_test.go prints it.
+priv fn logged_text(l: Logged, r: Restored) -> str {
+    let o: Vec<u8> = []
+    o.push_str("${test_hex(l.database)} ${test_hex(l.measurement)} ${r.batch.rows()} d${r.dropped.len()}")
+    let timed = false
+    for c in r.batch.columns {
+        if !timed && std.bytes.cmp(c.name, "time") is .Greater {
+            o.push_str(";74696d65")
+            push_cells(mut o, " i", r.batch.rows(), .None, { i => "${r.batch.time[i]}" })
+            timed = true
+        }
+        o.push_str(";${test_hex(std.bytes.of_str(c.name))}${if c.tag { "t" } else { "" }}")
+        match c.values {
+            .Int64(v) => push_cells(mut o, " i", v.len(), c.valid, { i => "${v[i]}" }),
+            .Double(v) => push_cells(mut o, " f", v.len(), c.valid, { i => if v[i].is_nan() { "nan" } else { float_bits(v[i].to_bits()) } }),
+            .String(v) => push_cells(mut o, " s", v.len(), c.valid, { i => "x${test_hex(std.bytes.of_str(v[i]))}" }),
+            .Binary(v) => push_cells(mut o, " y", v.len(), c.valid, { i => "x${test_hex(v[i])}" }),
+            .Boolean(v) => push_cells(mut o, " b", v.len(), c.valid, { i => "${v[i]}" }),
+            _ => (),
+        }
+    }
+    if !timed {
+        o.push_str(";74696d65")
+        push_cells(mut o, " i", r.batch.rows(), .None, { i => "${r.batch.time[i]}" })
+    }
+    std.text.from_utf8_lossy(o)
+}
+
+/// The modes of golden/replay_golden_test.go: whole, in batches of two rows, with row 0 stored, and with row 1
+/// stored in batches of one row.
+priv fn replay_text(p: [u8], mode: u64) -> str {
+    let key = std.crypto.SipKey.from_bytes(KEY)
+    let stored: Vec<wal.RowRange> = []
+    if mode >= 2 { stored.push(wal.RowRange { from: mode - 2, to: mode - 1 }) }
+    let l = read_logged(p, key) catch { e => return if e.stop { "stop" } else { "skip" } }
+    let parts = l.parts(stored, [0u64, 2, 0, 1][mode], p, key) catch { e => return if e.stop { "stop" } else { "skip" } }
+    let cursor = l.cursor()
+    let out: Vec<str> = []
+    for part in parts {
+        let r = l.batch(p, part, mut cursor, TEST_NOW, key) catch { e => return if e.stop { "stop" } else { "skip" } }
+        out.push(logged_text(l, r))
+    }
+    std.text.join(out, "|")
+}
+
+test "entries of the log are read as in Go" {
+    let wrong: u64 = 0
+    for (body, want) in golden_replays() {
+        for mode in 0..4 {
+            let got = replay_text(body, mode)
+            if got != want[mode] {
+                wrong += 1
+                let _ = dbg("${gocompat.quote(body)} mode $mode\n  want ${want[mode]}\n  got  $got")
+            }
+        }
+    }
+    assert wrong == 0
+}
+
+test "rows with many different names go into the buffer in smaller parts" {
+    let key = std.crypto.SipKey.from_bytes(KEY)
+    let body: Vec<u8> = []
+    push_wide_array(mut body, 3000)
+    for i in 0..3000 {
+        body.push_bytes(b"\x82\xac_measurement\xa1a\xa4")
+        body.push_str("${i + 1000}")
+        body.push(1)
+    }
+    let l = read_logged(body, key)?
+    let parts = l.parts([], 0, body, key)?
+    assert parts.len() == 3 && parts[0].to == parts[1].from && parts[2].to == 3000
+    // One name more than the parts have rows: the measurement.
+    assert parts[0].to * (parts[0].to + 1) <= PART_CELLS && (parts[0].to + 1) * (parts[0].to + 2) > PART_CELLS
+}
+
+test "a columnar entry that takes much memory goes into the buffer in parts" {
+    let key = std.crypto.SipKey.from_bytes(KEY)
+    let rows: u64 = 8_000_000
+    let body = b"\x82\xa1m\xa1a\xa7columns\x82\xa4time".to_vec()
+    push_wide_array(mut body, rows)
+    for i in 0..rows { body.push((i % 100).to_u8()) }
+    body.push_bytes(b"\xa1v")
+    push_wide_array(mut body, rows)
+    for i in 0..rows { body.push((i % 90).to_u8()) }
+    let l = read_logged(body, key)?
+    let parts = l.parts([wal.RowRange { from: 1, to: 7_999_990 }], 0, body, key)?
+    assert parts.len() == 2 && parts[1].from == 7_999_990
+    assert l.parts([], 0, body, key)?.len() == 2
+    let cursor = l.cursor()
+    assert l.batch(body, parts[0], mut cursor, TEST_NOW, key)?.batch.time == [0]
+    let last = l.batch(body, parts[1], mut cursor, TEST_NOW, key)?.batch
+    assert last.time == [t * 1_000_000 for t in 90i64..100]
+    assert last.columns[0].values is .Int64(v) && v == [(7_999_990 + i) % 90 for i in 0i64..10]
+}
+
+priv fn push_wide_array(mut out: Vec<u8>, n: u64) {
+    out.push(0xdd)
+    for shift in [24u64, 16, 8, 0] { out.push((n >> shift & 255).to_u8()) }
+}
+
+test "an entry of this port keeps its times, types and texts" {
+    let key = std.crypto.SipKey.from_bytes(KEY)
+    // Times of January 1970, whole floats, integers with a nil, and a text that looks like bytes.
+    let columns = b"\xa7columns\x84\xa4time\x92\x05\xd1\xff\x00\xa1f\x92\xcb\x40\x00\x00\x00\x00\x00\x00\x00\xcb\x40\x08\x00\x00\x00\x00\x00\x00\xa1i\x92\xc0\x07\xa1s\x92\xa1\x00\xa3\xef\xbf\xbd".to_vec()
+    let entry = b"\x83\xa1m\xa3cpu\xae_arc_time_unit\xa2us".to_vec()
+    entry.push_bytes(columns)
+    let l = read_logged(entry, key)?
+    let cursor = l.cursor()
+    let a = l.batch(entry, LoggedPart { from: 0, to: 1 }, mut cursor, TEST_NOW, key)?.batch
+    let b = l.batch(entry, LoggedPart { from: 1, to: 2 }, mut cursor, TEST_NOW, key)?.batch
+    assert a.time == [5] && b.time == [-256]
+    let cursor = l.cursor()
+    let r = l.batch(entry, LoggedPart { from: 0, to: 2 }, mut cursor, TEST_NOW, key)?.batch
+    assert r.columns[0].values is .Double(v) && v == [2.0, 3.0]
+    assert r.columns[1].values is .Int64(v) && v == [0, 7]
+    assert r.columns[1].valid is .Some(v) && v == [false, true]
+    assert r.columns[2].values is .String(v) && v == ["\0", "\u{fffd}"]
+
+    // Any other value, or a client's own key, changes nothing: the first time looks like seconds.
+    for start in [b"\x83\xa1m\xa3cpu\xae_arc_time_unit\xa2ms".to_vec(), b"\x83\xa1m\xa3cpu\xa9time_unit\xa2us".to_vec()] {
+        let head = start.clone()
+        head.push_bytes(columns)
+        let l = read_logged(head, key)?
+        let cursor = l.cursor()
+        assert l.batch(head, LoggedPart { from: 0, to: 2 }, mut cursor, TEST_NOW, key)?.batch.time == [5_000_000, -256_000_000]
+    }
+}
+
+test "of a repeated name the last value counts" {
+    let key = std.crypto.SipKey.from_bytes(KEY)
+    for (body, want) in [
+        (b"\x92\x83\xac_measurement\xa1a\xa1v\x01\xa1v\x02\x82\xac_measurement\xa1a\xa1v\x03".to_vec(), [2i64, 3]),
+        (b"\x82\xa1m\xa1a\xa7columns\x82\xa1v\x92\x01\x01\xa1v\x92\x04\x05".to_vec(), [4, 5]),
+        (b"\x82\xa1m\xa1a\xa7columns\x82\xa1v\x01\xa1v\x92\x04\x05".to_vec(), [4, 5]),
+    ] {
+        let l = read_logged(body, key)?
+        let cursor = l.cursor()
+        let r = l.batch(body, LoggedPart { from: 0, to: 2 }, mut cursor, TEST_NOW, key)?.batch
+        assert r.columns.len() == 1 && r.columns[0].values is .Int64(v) && v == want
+    }
+}
+
+test "parts of one batch of Go have one unit of time" {
+    let key = std.crypto.SipKey.from_bytes(KEY)
+    // Milliseconds, and a 0 where the second part starts.
+    let rows: u64 = 8_000_000
+    let body = b"\x82\xa1m\xa1a\xa7columns\x82\xa4time".to_vec()
+    push_wide_array(mut body, rows)
+    for i in 0..rows { if i == 4_000_001 { body.push(0) } else { body.push_bytes(b"\xcf\x00\x00\x01\x8b\xcf\xe5\x68\x00") } }
+    body.push_bytes(b"\xa1v")
+    push_wide_array(mut body, rows)
+    for _ in 0..rows { body.push(1) }
+    let l = read_logged(body, key)?
+    let parts = l.parts([], 0, body, key)?
+    assert parts.len() == 2 && parts[1].from == 4_000_001 && parts[1].base == 0
+    let cursor = l.cursor()
+    assert l.batch(body, parts[0], mut cursor, TEST_NOW, key)?.batch.time[4_000_000] == 1_700_000_000_000_000
+    let last = l.batch(body, parts[1], mut cursor, TEST_NOW, key)?.batch.time
+    assert last[0] == 0 && last[1] == 1_700_000_000_000_000
+
+    // Rows: a batch of Go that is cut for its cells keeps its unit, and the next batch has its own.
+    let wide: Vec<u8> = []
+    push_wide_array(mut wide, 4000)
+    for i in 0..4000 {
+        wide.push_bytes(b"\x83\xac_measurement\xa1a\xa4")
+        wide.push_str("${i + 1000}")
+        wide.push_bytes(b"\x01\xa4time")
+        if i % 1000 == 0 { wide.push_bytes(b"\xcf\x00\x00\x01\x8b\xcf\xe5\x68\x00") } else { wide.push((i / 2000 * 3 + 2).to_u8()) }
+    }
+    let l = read_logged(wide, key)?
+    let parts = l.parts([], 2000, wide, key)?
+    assert [p.base for p in parts] == [0, 0, 2000, 2000]
+    let cursor = l.cursor()
+    let times: Vec<i64> = []
+    for p in parts { times.append_copy(l.batch(wide, p, mut cursor, TEST_NOW, key)?.batch.time) }
+    assert times.len() == 4000 && times[1999] == 2000 && times[2001] == 5000 && times[3999] == 5000
+}
+
+test "a value that no one reads is checked, and not kept" {
+    let key = std.crypto.SipKey.from_bytes(KEY)
+    let columns = b"\xa7columns\x81\xa1v\x91\x01".to_vec()
+    // A timestamp, maps with numbers as keys, and nested ones of them; then values that cannot be decoded.
+    for (value, good) in [
+        (b"\xd6\xff\x00\x00\x00\x01".to_vec(), true),
+        (b"\x92\x82\x01\xd6\xff\x00\x00\x00\x01\x02\x91\xc0\x81\xa1a\x81\x01\x01".to_vec(), true),
+        (b"\xd4\x05\x00".to_vec(), false),
+        (b"\x91\x82\x01\x01\xa1a\x01".to_vec(), false),
+        (b"\x91\x81\x01\xd4\x05\x00".to_vec(), false),
+        (b"\x81\xa1a\xd4\x05\x00".to_vec(), false),
+        (b"\x81\x91\x01\x01".to_vec(), false),
+    ] {
+        let body = b"\x83\xa1m\xa1a\xa1x".to_vec()
+        body.push_bytes(value)
+        body.push_bytes(columns)
+        assert (try read_logged(body, key)).is_ok() == good
+    }
+}
+
+test "more names than a file can hold are refused before they fill the memory" {
+    let key = std.crypto.SipKey.from_bytes(KEY)
+    for (head, tail, stop) in [
+        (b"\x91\xdf\x00\x01\x11\x71\xac_measurement\xa1a".to_vec(), b"\x01".to_vec(), true),
+        (b"\x82\xa1m\xa1a\xa7columns\xdf\x00\x01\x11\x70".to_vec(), b"\x91\x01".to_vec(), false),
+    ] {
+        let body = head.clone()
+        for i in 0..70_000 { body.push(0xa6); body.push_str("${i + 100_000}"); body.push_bytes(tail) }
+        let refused: Option<Unreadable> = match move (try read_logged(body, key)) { .Ok(_) => .None, .Err(e) => .Some(move e) }
+        assert refused is .Some(e) && e.why == TOO_MANY && e.stop == stop
+    }
+}

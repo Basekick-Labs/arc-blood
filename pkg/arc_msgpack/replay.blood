@@ -1,0 +1,477 @@
+/// Reads an entry of the write-ahead log back into batches. An entry is an array of rows that name
+/// their measurement themselves, or a columnar item as the client sent it. It follows other rules
+/// than a request: the rows were accepted once, so none may be dropped here.
+namespace arc_msgpack
+
+/// An entry whose form is known and whose bytes can all be decoded.
+pub struct Logged {
+    /// The bytes in the entry, not checked yet. "" if the entry itself does not name one.
+    pub database: Vec<u8>
+    /// Not checked yet.
+    pub measurement: Vec<u8>
+    pub rows: u64
+    priv form: LoggedForm
+}
+
+priv enum LoggedForm {
+    /// Where each row starts, and why the rows cannot be replayed, if they cannot.
+    Rows { starts: Vec<u64>, bad: Option<str> }
+    Columns { time: Option<u64>, unit: Option<TimeUnit>, columns: Vec<LoggedColumn>, dropped: Vec<str>, ragged: Option<Vec<u8>>, cost: u64 }
+}
+
+priv struct LoggedColumn {
+    name: Vec<u8>
+    tag: bool
+    /// Where its first value starts.
+    at: u64
+}
+
+/// Why an entry cannot be replayed. `stop` says that nothing more may be read from its file.
+@derive(Eq, Show)
+pub struct Unreadable { pub why: str, pub stop: bool }
+
+priv fn unreadable(why: str) -> Unreadable { Unreadable { why: why.clone(), stop: false } }
+
+/// Rows that go into the buffer together. `base` is the row whose time decides the unit: the first of the rows
+/// that Go Arc would write together.
+@derive(Copy)
+pub struct LoggedPart { pub from: u64, pub to: u64, pub base: u64 = 0 }
+
+/// Says in an entry that its times are in microseconds, with the value `us`. Without it the unit is guessed
+/// from the size of the first time. Entries of Go Arc hold what a client sent, so this is a name that no
+/// client has a reason to use.
+pub const TIME_UNIT: str = "_arc_time_unit"
+
+/// The most cells of one part. Rows with many different names make mostly empty columns.
+const PART_CELLS: u64 = 2_097_152
+/// The most memory that reading one part of a columnar entry is expected to take.
+const PART_COST: u64 = 268_435_456
+/// The most fields that are read of one row, and the most names of a columnar entry. A few more than a file can
+/// hold, for the keys that name the target.
+const MOST_NAMES: u64 = ingest.MAX_COLUMNS + 16
+const TOO_MANY: str = "more columns than a file can hold"
+
+/// Finds out what `payload` is. Rows must all name the same database and measurement, as Go Arc's
+/// recovery demands.
+pub fn read_logged(payload: [u8], key: std.crypto.SipKey) -> Logged fails { Unreadable } {
+    if value_end(payload, 0) is .None { fail unreadable("the entry is cut off") }
+    let c = payload[0]
+    if c == 0xc0 { return Logged { database: [], measurement: [], rows: 0, form: .Rows { starts: [], bad: .None } } }
+    if is_array(c) { return logged_rows(payload)? }
+    if is_map(c) { return logged_columns(payload, key)? }
+    fail unreadable("the entry is neither rows nor columns")
+}
+
+priv fn logged_rows(payload: [u8]) -> Logged fails { Unreadable } {
+    let .Some(h) = read_header(payload, 0) else { fail unreadable("the entry is cut off") }
+    let starts: Vec<u64> = []
+    let target: Option<(Vec<u8>, Vec<u8>)> = .None
+    let bad: Option<str> = .None
+    let at = h.body
+    for i in 0..h.children {
+        if bad is .None { starts.push(at) }
+        let row = logged_row(payload, mut at)?
+        // A row of another form later in the entry wins over a bad target: the entry is then no list of rows.
+        if bad is .Some(_) { continue }
+        let (database, measurement) = row_target(row)
+        if measurement.is_empty() {
+            bad = .Some("row $i has no measurement")
+        } else if target is .Some((d, m)) {
+            if d != database || m != measurement { bad = .Some("the rows name more than one database or measurement") }
+        } else {
+            target = .Some((move database, move measurement))
+        }
+    }
+    let rows = h.children
+    let (database, measurement) = move target ?? ([], [])
+    Logged { database: move database, measurement: move measurement, rows, form: .Rows { starts: move starts, bad: move bad } }
+}
+
+/// The name at `at`, which is moved past it. Go Arc reads a binary value as a name too, and nil as "".
+/// `.None` for any other value, or when it is cut off.
+priv fn key_bytes(data: [u8], mut at: u64) -> Option<[u8]> from { data } {
+    let h = read_header(data, at)?
+    let c = data[at]
+    if !(is_string(c) || is_binary(c) || c == 0xc0) { return .None }
+    at = h.body + h.bytes
+    .Some(data[h.body..at])
+}
+
+/// A row as a map; nil is a row without values.
+priv fn logged_row(payload: [u8], mut at: u64) -> Value fails { Unreadable } {
+    let none = "the entry is neither rows nor columns"
+    let .Some(h) = read_header(payload, at) else { fail unreadable(none) }
+    let c = payload[at]
+    if c != 0xc0 && !is_map(c) { fail unreadable(none) }
+    at = h.body
+    if h.children / 2 > MOST_NAMES { fail Unreadable { why: TOO_MANY, stop: true } }
+    let entries: Vec<Entry> = Vec.with_capacity(h.children / 2)
+    let odd = false
+    for _ in 0..h.children / 2 {
+        let .Some(name) = key_bytes(payload, mut at) else { fail unreadable(none) }
+        entries.push(Entry { key: name.to_vec(), value: read_value(payload, mut at, mut odd) catch { e => fail unreadable(e.message) } })
+    }
+    .Map(move entries)
+}
+
+/// The database and measurement that a row names, `default` if it names no database. Arc writes
+/// `_measurement` and `_database`; only a row without the first is read by the older names, so that a
+/// column can have one of those.
+priv fn row_target(row: Value) -> (Vec<u8>, Vec<u8>) {
+    let own = text_field(row, "_measurement")
+    let database = if own.is_empty() { first_text(row, ["_database", "database"]) } else { text_field(row, "_database") }
+    if database.is_empty() { database = std.bytes.of_str("default") }
+    (move database, if own.is_empty() { first_text(row, ["measurement", "m"]) } else { move own })
+}
+
+/// "" if none of them has a text.
+priv fn first_text(row: Value, keys: [str]) -> Vec<u8> {
+    for k in keys {
+        let text = text_field(row, k)
+        if !text.is_empty() { return text }
+    }
+    []
+}
+
+priv fn text_field(row: Value, key: str) -> Vec<u8> {
+    if row.field(key) is .Some(.Str(text)) { text.clone() } else { [] }
+}
+
+/// Whether a key of a row names its target. `own` says that the row has a `_measurement`.
+priv fn is_target_key(name: [u8], own: bool) -> bool {
+    name.eq("_measurement") || name.eq("_database") || !own && (name.eq("measurement") || name.eq("m") || name.eq("database"))
+}
+
+/// Moves `at` past a value and fails if it cannot be decoded, without keeping more than one plain value of it.
+priv fn check_value(payload: [u8], mut at: u64) fails { Malformed } {
+    let start = at
+    if skip_plain(payload, mut at, MAX_DEPTH + 1) is .Some(_) { return }
+    at = start
+    let odd = false
+    let c = payload[at]
+    let header = read_header(payload, at)
+    let .Some(h) = header else { fail malformed("unexpected EOF") }
+    if !h.container || h.children == 0 {
+        let _ = read_value(payload, mut at, mut odd)?
+        return
+    }
+    at = h.body
+    if is_array(c) {
+        for _ in 0..h.children { check_value(payload, mut at)? }
+        return
+    }
+    if is_string(payload[at]) {
+        for _ in 0..h.children / 2 {
+            if key_bytes(payload, mut at) is .None { fail malformed("a map key that is no text") }
+            check_value(payload, mut at)?
+        }
+        return
+    }
+    let k = payload[at]
+    if k == 0xc0 || is_binary(k) || is_array(k) || is_map(k) { fail malformed("a map key that is no text") }
+    let first = read_value(payload, mut at, mut odd)?
+    check_value(payload, mut at)?
+    for _ in 1..h.children / 2 {
+        let _ = read_key_like(first, payload, mut at, mut odd)?
+        check_value(payload, mut at)?
+    }
+}
+
+priv fn logged_columns(payload: [u8], key: std.crypto.SipKey) -> Logged fails { Unreadable } {
+    let none = "the entry is neither rows nor columns"
+    let whole: u64 = 0
+    // Most entries pass the first check, which needs no memory.
+    if skip_plain(payload, mut whole, MAX_DEPTH + 1) is .None {
+        let .Some(h) = read_header(payload, 0) else { fail unreadable(none) }
+        let at = h.body
+        for _ in 0..h.children / 2 {
+            if key_bytes(payload, mut at) is .None { fail unreadable(none) }
+            check_value(payload, mut at) catch { e => fail unreadable(e.message) }
+        }
+    }
+    let .Some(h) = read_header(payload, 0) else { fail unreadable(none) }
+    let (m, columns, tags): (Option<u64>, Option<u64>, Option<u64>) = (.None, .None, .None)
+    let unit: Option<TimeUnit> = .None
+    let at = h.body
+    for _ in 0..h.children / 2 {
+        let .Some(name) = key_bytes(payload, mut at) else { fail unreadable(none) }
+        if name.eq(TIME_UNIT) {
+            let value = at
+            unit = if is_string(payload[at]) && key_bytes(payload, mut value) is .Some(u) && u.eq("us") { .Some(.Micros) } else { .None }
+        }
+        // Of a repeated name the last value counts.
+        if name.eq("m") { m = .Some(at) } else if name.eq("columns") { columns = .Some(at) } else if name.eq("tag_keys") { tags = .Some(at) }
+        at = value_end(payload, at) ?? payload.len()
+    }
+    let .Some(m) = m else { fail unreadable(none) }
+    let .Some(columns) = columns else { fail unreadable(none) }
+    let odd = false
+    let measurement: Vec<u8> = match move (try read_value(payload, mut m, mut odd)) {
+        .Ok(.Str(text)) => move text,
+        .Ok(v) => if v is .Int { .. } { std.bytes.of_str("measurement_${integer_text(v)}") } else { fail unreadable(none) },
+        .Err(_) => fail unreadable(none),
+    }
+    let set: std.SecureMap<Vec<u8>, bool> = std.SecureMap.with_key(key)
+    if tags is .Some(t) && is_array(payload[t]) {
+        let list = read_header(payload, t)
+        if list is .Some(l) {
+            let next = l.body
+            for _ in 0..l.children {
+                let here = next
+                next = value_end(payload, next) ?? payload.len()
+                if is_string(payload[here]) { if key_bytes(payload, mut here) is .Some(name) { set.insert(name.to_vec(), true) } }
+            }
+        }
+    }
+    let .Some(inner) = read_header(payload, columns) else { fail unreadable(none) }
+    if !is_map(payload[columns]) || inner.children > 0 && !is_string(payload[inner.body]) { fail unreadable(none) }
+
+    // Where the last value of each name is, and how many values it has; `.None` if it is no array.
+    let last: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key(key)
+    let places: Vec<(Vec<u8>, Option<(u64, u64)>)> = []
+    let next = inner.body
+    for _ in 0..inner.children / 2 {
+        let .Some(name) = key_bytes(payload, mut next) else { fail unreadable(none) }
+        let list = read_header(payload, next)
+        let place: Option<(u64, u64)> = if is_array(payload[next]) && list is .Some(l) { .Some((l.body, l.children)) } else { .None }
+        if last.index_of_slice_opt(name) is .Some(_) {
+            places[last.get_cloned(name.to_vec()) ?? 0].1 = place
+        } else {
+            last.insert(name.to_vec(), places.len())
+            if places.len() == MOST_NAMES { fail unreadable(TOO_MANY) }
+            places.push((name.to_vec(), place))
+        }
+        next = value_end(payload, next) ?? payload.len()
+    }
+    let found: Vec<(LoggedColumn, u64)> = []
+    for (name, place) in move places { if place is .Some((from, count)) { found.push((LoggedColumn { tag: set.contains(name), name: move name, at: from }, count)) } }
+    found.sort_by { x, y => std.bytes.cmp(x.0.name, y.0.name) }
+    let rows = if found.is_empty() { 0 } else { found[0].1 }
+    let ragged: Option<Vec<u8>> = .None
+    let time: Option<u64> = .None
+    let others: Vec<LoggedColumn> = Vec.with_capacity(found.len())
+    let dropped: Vec<str> = []
+    for (column, count) in move found {
+        if count != rows && ragged is .None { ragged = .Some(column.name.clone()) }
+        if column.name.view_of().eq("time") { time = .Some(column.at) } else if unreadable_name(column.name) { dropped.push(gocompat.quote(cut_name(column.name))) } else { others.push(move column) }
+    }
+    let cost = direct_cost(payload) ?? 0
+    Logged { database: [], measurement: move measurement, rows, form: .Columns { time, unit, columns: move others, dropped: move dropped, ragged: move ragged, cost } }
+}
+
+/// Whether it is an array of rows. Go Arc's recovery then reads nothing more from the file after a refusal.
+pub fn Logged.has_rows_form(l: Logged) -> bool { l.form is .Rows { .. } }
+
+/// Whether the parts of the entry can be stored one by one. A columnar entry without times cannot be
+/// replayed once some of its rows are stored.
+pub fn Logged.can_store_parts(l: Logged) -> bool { !(l.form is .Columns { time: .None, .. }) }
+
+/// The rows of `l` that are not in `stored`, in parts for the buffer. `most_rows` limits the parts of
+/// a row entry; 0 is no limit. A columnar entry stays whole unless reading it would take too much memory.
+pub fn Logged.parts(l: Logged, stored: [wal.RowRange], most_rows: u64, payload: [u8], key: std.crypto.SipKey) -> Vec<LoggedPart> fails { Unreadable } {
+    let step = l.rows
+    match l.form {
+        .Rows { .. } => if most_rows > 0 { step = most_rows }
+        .Columns { ragged, time, cost, .. } => {
+            if ragged is .Some(name) { fail unreadable("column ${gocompat.quote(cut_name(name))} has another length than the others") }
+            if !stored.is_empty() && time is .None && l.rows > 0 { fail unreadable("the entry has no times, but some of its rows are stored") }
+            step = l.rows / (cost / PART_COST + 1) + 1
+        }
+    }
+    let out: Vec<LoggedPart> = []
+    let next: u64 = 0
+    for i in 0..stored.len() + 1 {
+        let (gap, after) = if i < stored.len() { (stored[i].from, stored[i].to) } else { (l.rows, l.rows) }
+        if gap < next || after < gap || after > l.rows {
+            fail Unreadable { why: "a checkpoint names rows up to $after, but the entry has ${l.rows}", stop: true }
+        }
+        let after_stored = next
+        while next < gap {
+            let to = std.num.min(next.saturating_add(std.num.max(step, 1)), gap)
+            // Go writes the rows of a columnar entry together, and those of a row entry in batches.
+            let (base, end) = if l.form is .Rows { .. } { (next, to) } else { (after_stored, to) }
+            while next < end {
+                to = end
+                if l.form is .Rows { starts, bad } { if bad is .None { to = narrow(payload, starts, next, end, key) } }
+                out.push(LoggedPart { from: next, to, base })
+                next = to
+            }
+        }
+        next = after
+    }
+    match l.form {
+        // An entry that is stored already needs no target.
+        .Rows { bad, .. } => if bad is .Some(why) && !out.is_empty() { fail Unreadable { why: why.clone(), stop: true } },
+        .Columns { .. } => if l.rows == 0 { fail unreadable("the entry has no rows") },
+    }
+    move out
+}
+
+/// The end of a part that starts with row `from`: `to`, or earlier if it would have too many cells.
+priv fn narrow(payload: [u8], starts: [u64], from: u64, to: u64, key: std.crypto.SipKey) -> u64 {
+    let names: std.SecureMap<Vec<u8>, bool> = std.SecureMap.with_key(key)
+    for i in from..to {
+        let .Some(h) = read_header(payload, starts[i]) else { return to }
+        let at = h.body
+        for _ in 0..h.children / 2 {
+            let .Some(name) = key_bytes(payload, mut at) else { return to }
+            if names.index_of_slice_opt(name) is .None { names.insert(name.to_vec(), true) }
+            // One row alone has too many cells: reading it says so.
+            if names.len() > PART_CELLS { return std.num.max(i, from + 1) }
+            at = value_end(payload, at) ?? payload.len()
+        }
+        if i > from && names.len() * (i - from + 1) > PART_CELLS { return i }
+    }
+    to
+}
+
+/// A name under which a stored column could never be read back. A request with one is refused; an older
+/// version of Arc may have logged it. Go Arc replays the rows without the column.
+priv fn unreadable_name(name: [u8]) -> bool {
+    !std.bytes.is_valid_utf8(name) || !name.eq("time") && fold(name).view_of().eq("time")
+}
+
+/// Where reading a columnar entry is, to read its parts one after the other.
+pub struct Cursor {
+    priv row: u64
+    priv time: u64
+    priv columns: Vec<u64>
+    /// Of the rows since `base` of the last part.
+    priv unit: Option<TimeUnit>
+}
+
+/// A cursor before the first row.
+pub fn Logged.cursor(l: Logged) -> Cursor {
+    match l.form {
+        .Rows { .. } => Cursor { row: 0, time: 0, columns: [], unit: .None },
+        .Columns { time, columns, .. } => Cursor { row: 0, time: time ?? 0, columns: [c.at for c in columns], unit: .None },
+    }
+}
+
+pub struct Restored {
+    pub batch: ingest.Batch
+    /// Columns that are left out, quoted for a log line.
+    pub dropped: Vec<str>
+}
+
+/// The rows of one part, with the same times and types that Go Arc's recovery gives them. Parts must
+/// come in their order for each `cursor`. `now` is for rows without any times, in microseconds.
+pub fn Logged.batch(l: Logged, payload: [u8], part: LoggedPart, mut cursor: Cursor, now: i64, key: std.crypto.SipKey) -> Restored fails { Unreadable } {
+    match l.form {
+        .Rows { starts, .. } => match move (try row_part(l.measurement, payload, starts, part, mut cursor, now, key)) {
+            .Ok(r) => move r,
+            .Err(e) => fail Unreadable { why: e.why.clone(), stop: true },
+        },
+        .Columns { time, unit, columns, dropped, .. } => column_part(l.measurement, payload, time is .Some(_), unit, columns, dropped, part, mut cursor, now)?,
+    }
+}
+
+priv fn row_part(measurement: [u8], payload: [u8], starts: [u64], part: LoggedPart, mut cursor: Cursor, now: i64, key: std.crypto.SipKey) -> Restored fails { Unreadable } {
+    let ids: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key(key)
+    let names: Vec<Vec<u8>> = []
+    let cells: Vec<Vec<Value>> = []
+    for i in part.from..part.to {
+        let row = i - part.from
+        let at = starts[i]
+        let value = logged_row(payload, mut at)?
+        let own = !text_field(value, "_measurement").is_empty()
+        let .Map(entries) = move value else { continue }
+        for e in move entries {
+            if is_target_key(e.key, own) { continue }
+            let id = match ids.get_cloned(e.key) {
+                .Some(id) => id,
+                .None => {
+                    if names.len() == MOST_NAMES { fail unreadable(TOO_MANY) }
+                    ids.insert(e.key.clone(), names.len())
+                    names.push(e.key.clone())
+                    cells.push([])
+                    names.len() - 1
+                }
+            }
+            // Of a repeated name the last value counts.
+            if cells[id].len() > row { cells[id].truncate(row) }
+            fill_nil(mut cells[id], row)
+            cells[id].push(move e.value)
+        }
+    }
+    if names.is_empty() { fail unreadable("the rows have no columns") }
+    let rows = part.to - part.from
+    let time: Option<Vec<i64>> = .None
+    let columns: Vec<RawColumn> = Vec.with_capacity(names.len())
+    let dropped: Vec<str> = []
+    let i: u64 = 0
+    for values in move cells {
+        let name = std.mem.take(mut names[i])
+        i += 1
+        fill_nil(mut values, rows)
+        if name.view_of().eq("time") {
+            if part.from == part.base { cursor.unit = .None }
+            if cursor.unit is .None && !values.is_empty() { if time_number(values[0]) is .Some(t) { cursor.unit = .Some(time_unit(t)) } }
+            time = .Some(to_micros(values, cursor.unit) catch { e => fail unreadable(ingest.sanitize(e.message)) })
+        } else if unreadable_name(name) {
+            dropped.push(gocompat.quote(cut_name(name)))
+        } else {
+            columns.push(RawColumn { name: move name, tag: false, values: .Decoded(move values) })
+        }
+    }
+    columns.sort_by { x, y => std.bytes.cmp(x.name, y.name) }
+    dropped.sort()
+    restored(measurement, move time, rows, move columns, move dropped, now)?
+}
+
+priv fn fill_nil(mut values: Vec<Value>, n: u64) {
+    for _ in values.len()..n { values.push(.Nil) }
+}
+
+priv fn column_part(
+    measurement: [u8], payload: [u8], timed: bool, unit: Option<TimeUnit>, columns: [LoggedColumn], dropped: [str], part: LoggedPart,
+    mut cursor: Cursor, now: i64,
+) -> Restored fails { Unreadable } {
+    let (skip, rows) = (part.from - cursor.row, part.to - part.from)
+    cursor.row = part.to
+    let time: Option<Vec<i64>> = .None
+    if timed {
+        pass(payload, mut cursor.time, skip)
+        let from = cursor.time
+        pass(payload, mut cursor.time, rows)
+        if part.from == part.base { cursor.unit = unit }
+        let at = from
+        if cursor.unit is .None && rows > 0 { cursor.unit = first_unit(payload, mut at) }
+        at = from
+        time = .Some(direct_times(payload, mut at, rows, cursor.unit) ?? fail unreadable("the entry has a time that is no number"))
+    }
+    let out: Vec<RawColumn> = Vec.with_capacity(columns.len())
+    for i in 0..columns.len() {
+        let at = cursor.columns[i]
+        pass(payload, mut at, skip)
+        let from = at
+        let values: RawValues = match direct_values(payload, mut at, rows) {
+            .Some((values, valid)) => .Typed { values: move values, valid: move valid },
+            .None => {
+                // Values of several types.
+                at = from
+                let list: Vec<Value> = Vec.with_capacity(rows)
+                let odd = false
+                for _ in 0..rows { list.push(read_value(payload, mut at, mut odd) catch { e => fail unreadable(e.message) }) }
+                .Decoded(move list)
+            }
+        }
+        cursor.columns[i] = at
+        out.push(RawColumn { name: columns[i].name.clone(), tag: columns[i].tag, values: move values })
+    }
+    restored(measurement, move time, rows, move out, [d.clone() for d in dropped], now)?
+}
+
+priv fn first_unit(payload: [u8], mut at: u64) -> Option<TimeUnit> { .Some(time_unit(time_number(take_number(payload, mut at)?)?)) }
+
+/// Moves `at` past `count` values.
+priv fn pass(payload: [u8], mut at: u64, count: u64) {
+    for _ in 0..count { at = value_end(payload, at) ?? payload.len() }
+}
+
+priv fn restored(measurement: [u8], move time: Option<Vec<i64>>, rows: u64, move columns: Vec<RawColumn>, move dropped: Vec<str>, now: i64) -> Restored fails { Unreadable } {
+    let generated = time is .None
+    let c = Columnar { measurement: measurement.to_vec(), time: move time ?? Vec.filled(rows, now), generated_time: generated, columns: move columns }
+    let batch = (move c).typed() catch { e => fail unreadable(e.message) }
+    Restored { batch: move batch, dropped: move dropped }
+}

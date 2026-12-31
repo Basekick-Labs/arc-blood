@@ -1,0 +1,111 @@
+/// Puts entries of the write-ahead log back into the write buffer.
+namespace arc_msgpack
+
+/// What the buffer did with rows from the log.
+pub enum Kept {
+    Buffered
+    /// Refused now, but it can work later.
+    Later { why: str }
+    /// The content cannot be stored.
+    Refused { why: str }
+}
+
+/// What a replay needs from the write buffer.
+pub shareable service ReplayBuffer {
+    /// Why this batch would be refused for its content, as far as that is known before it is written.
+    fn fault(database: str, measurement: str, batch: ingest.Batch) -> Option<str>;
+    /// Buffers the rows under `token`. They are in the log already and are not appended again.
+    fn write(database: str, measurement: str, move batch: ingest.Batch, token: wal.Token) -> Kept;
+}
+
+/// `most_rows` is `wal.recovery_batch_size`: how many rows of a row entry are buffered at once; 0 is
+/// all of them.
+pub layer wal.Replay.FromMessagePack(most_rows: u64): wal.Replay needs { ReplayBuffer, wal.Wal, std.sys.Clock, std.sys.Random, std.Log } {
+    fn replay(entry: wal.Replayed) -> wal.Outcome {
+        let key = std.crypto.SipKey.random() catch { e => return .Later { why: "no random numbers: $e" } }
+        replay_entry(entry, most_rows, std.sys.Clock.wall().ns.div_floor(1000), key)
+    }
+}
+
+/// More parts than this go under the token of the whole entry, unless some of its rows are stored.
+const MOST_RANGES: u64 = 1000
+
+priv fn replay_entry(entry: wal.Replayed, most_rows: u64, now: i64, key: std.crypto.SipKey) -> wal.Outcome needs { ReplayBuffer, wal.Wal, std.Log } {
+    let l = read_logged(entry.payload, key) catch { e => return refusal(e.why, e.stop) }
+    let stop = l.has_rows_form()
+    let parts = l.parts(entry.stored, most_rows, entry.payload, key) catch { e => return refusal(e.why, e.stop) }
+    if parts.is_empty() { return .Applied { rows: 0 } }
+
+    let named: [u8] = if stop { l.database } else { std.bytes.of_str(entry.database) }
+    let database = if named.is_empty() { "default" } else { ingest.sanitize(named) }
+    if !gocompat.is_database_name(database) { return refusal("invalid database name", stop) }
+    if !gocompat.is_measurement_name(l.measurement) { return refusal("invalid measurement name", stop) }
+    let measurement = ingest.sanitize(l.measurement)
+
+    // One token for all: then only a complete flush counts, and any failure brings the whole entry back.
+    // With a range, also one of all rows, the buffer settles each file on its own.
+    let whole = entry.token is .Content { .. } || !l.can_store_parts() || entry.stored.is_empty() && parts.len() > MOST_RANGES
+    let tokens: Vec<wal.Token> = Vec.with_capacity(parts.len())
+    let rows: u64 = 0
+    for p in parts {
+        rows += p.to - p.from
+        tokens.push(if whole { entry.token.clone() } else { wal.row_token(entry.token, p.from, p.to) catch { e => return refusal(e.text, stop) } })
+    }
+
+    // All of it is checked before anything is buffered. Several parts are read again for that, so that
+    // only one of them is in memory.
+    let only: Option<ingest.Batch> = .None
+    let dropped: Vec<str> = []
+    let cursor = l.cursor()
+    for p in parts {
+        let r = l.batch(entry.payload, p, mut cursor, now, key) catch { e => return refusal(e.why, e.stop) }
+        if ReplayBuffer.fault(database, measurement, r.batch) is .Some(why) { return refusal(why, stop) }
+        for name in r.dropped { if dropped.len() < 10 && !dropped.contains(name) { dropped.push(name.clone()) } }
+        if parts.len() == 1 { only = .Some(move r.batch) }
+    }
+
+    let failed: Vec<wal.Token> = []
+    let buffered = false
+    cursor = l.cursor()
+    for i in 0..parts.len() {
+        let batch = match std.mem.take(mut only) {
+            .Some(b) => move b,
+            .None => (l.batch(entry.payload, parts[i], mut cursor, now, key) catch { e => return refusal(e.why, e.stop) }).batch,
+        }
+        match ReplayBuffer.write(database, measurement, move batch, tokens[i]) {
+            .Buffered => buffered = true,
+            .Later { why } => {
+                if whole || !buffered { return .Later { why: why.clone() } }
+                note_unbuffered(database, measurement, why)
+                for t in tokens[i..] { failed.push(t.clone()) }
+                break
+            }
+            .Refused { why } => {
+                // The check before knows less than the buffer. With tokens of their own the other parts are not affected.
+                if whole || !buffered { return refusal(why, stop) }
+                note_unbuffered(database, measurement, why)
+                failed.push(tokens[i].clone())
+            }
+        }
+    }
+    if !dropped.is_empty() {
+        std.Log.error("Replayed WAL entry: dropped columns whose names cannot be stored; the rows are written without them", [
+            .Str("database", database), .Str("measurement", measurement), .Str("first_columns", std.text.join(dropped, ", ")), .Uint("rows", rows),
+        ])
+    }
+    if !failed.is_empty() { wal.Wal.flush_failed(failed) }
+    std.Log.info(if stop { "WAL recovery: replayed tracked row entry" } else { "WAL recovery: replayed columnar entry" }, [
+        .Str("database", database), .Str("measurement", measurement), .Uint("rows", rows),
+    ])
+    .Applied { rows }
+}
+
+priv fn note_unbuffered(database: str, measurement: str, why: str) needs { std.Log } {
+    std.Log.error("Some rows of a WAL entry could not be buffered; they stay in the WAL and are replayed again", [
+        .Str("database", database), .Str("measurement", measurement), .Str("error", why),
+    ])
+}
+
+priv fn refusal(why: str, stop: bool) -> wal.Outcome {
+    if stop { .StopFile { why: why.clone() } } else { .SkipEntry { why: why.clone() } }
+}
