@@ -248,12 +248,18 @@ class Exceptions(unittest.TestCase):
                 root = Path(d)
                 (root / "u/x.data").mkdir(parents=True)
 
-                def check(doc, case, first, later, e=entry):
+                def check(doc, case, first, later, e=entry, go=None, by_go=None):
                     (root / "u/x.json").write_text(json.dumps(doc))
-                    c.run_case, c.run_cross = (lambda *a, **k: first), (lambda *a, **k: later)
+                    c.run_cross = lambda case, binary, *a, **k: by_go if binary == "go" else later
+
+                    def run(case, binary, rig, cli, record, kept=None):
+                        if kept:
+                            kept.mkdir()
+                        return first
+                    c.run_case = run
                     c.run_swap = lambda *a, **k: {"cross": first, "back": later}
                     c.load_exceptions, c.load_cases = (lambda _: [e]), (lambda _: [])
-                    args = argparse.Namespace(golden=root, bin="b", go=None, live=False, reference=False, jobs=1, duckdb="", strict=True,
+                    args = argparse.Namespace(golden=root, bin="b", go=go, live=False, reference=False, jobs=1, duckdb="", strict=True,
                                               verbose=False, results=str(root / "out"))
                     with contextlib.redirect_stdout(io.StringIO()) as out:
                         return c.cmd_check(args, [case]), out.getvalue()
@@ -264,6 +270,17 @@ class Exceptions(unittest.TestCase):
                         self.assertEqual(check(doc, one, first, later, {**entry, "case": "u/y"})[0], 1)
                     code, out = check(doc, one, same, same)
                     self.assertEqual((code, "UNUSED" in out), (1, True))
+                # Only for what Go Arc reads: nowhere else, and not missed when it does not run.
+                e = {**entry, "go_reads": True}
+                self.assertEqual(check(plain, case, same, same, e)[0], 0)
+                self.assertEqual(check(plain, case, same, same, e, "go", extra)[0], 0)
+                self.assertEqual(check(plain, case, same, same, {**entry, "case": "u/y"}, "go", extra)[0], 1)
+                code, out = check(plain, case, same, same, e, "go", same)
+                self.assertEqual((code, "UNUSED" in out), (1, True))
+                for first, later in ((extra, same), (same, extra)):
+                    self.assertEqual(check(plain, case, first, later, e)[0], 1)
+                    self.assertEqual(check(plain, case, first, later, e, "go", extra)[0], 1)
+                    self.assertEqual(check(swap, back, first, later, e)[0], 1)
         finally:
             c.run_case, c.run_cross, c.run_swap, c.load_exceptions, c.load_cases = real
 
@@ -277,7 +294,8 @@ class Exceptions(unittest.TestCase):
             (root / "docs/spec/wal.md").write_text("wal/recover writes arc:tags")
             c.HERE = root / "conformance"
             try:
-                for text, fine in ((f"[[metadata]]\n{good}", True), (f"[[metdata]]\n{good}", False), (f"[[exception]]\n{good}", False),
+                for text, fine in ((f"[[metadata]]\n{good}", True), (f"[[metadata]]\n{good}go_reads = true\n", True), (f"[[metadata]]\n{good}go_reads = false\n", False),
+                                   (f"[[metadata]]\n{good}go_reads = 1\n", False), (f"[[metadata]]\n{good}other = true\n", False), (f"[[metdata]]\n{good}", False), (f"[[exception]]\n{good}", False),
                                    ("[[metadata]]\n" + good.replace("arc:tags", "arc:other"), False), ("[[metadata]]\n" + good.replace("wal/recover", "wal/x"), False),
                                    ("[[metadata]]\n" + good.replace("wal/recover", "wal/off"), False)):
                     (c.HERE / "exceptions.toml").write_text(text)
