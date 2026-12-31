@@ -1,7 +1,7 @@
 namespace duckdb
 
 test "the pinned DuckDB version is linked" {
-    provide { Native } {
+    provide { Native, std.sys.Poll.Live } {
         let db = open()?
         defer close(db)
         assert scalar_text(db, "SELECT version()")? == "v1.5.6"
@@ -9,7 +9,7 @@ test "the pinned DuckDB version is linked" {
 }
 
 test "the Parquet, JSON and ICU extensions are built in" {
-    provide { Native } {
+    provide { Native, std.sys.Poll.Live } {
         let db = open()?
         defer close(db)
         let sql = "SELECT count(*) FROM duckdb_extensions() WHERE loaded AND extension_name IN ('parquet', 'json', 'icu')"
@@ -18,7 +18,7 @@ test "the Parquet, JSON and ICU extensions are built in" {
 }
 
 test "a failed query reports DuckDB's message" {
-    provide { Native } {
+    provide { Native, std.sys.Poll.Live } {
         let db = open()?
         defer close(db)
         let message = try { scalar_text(db, "SELECT nope")? } catch { Error { message } => message }
@@ -26,11 +26,319 @@ test "a failed query reports DuckDB's message" {
     }
 }
 
-test "SQL with a NUL byte is refused" {
-    provide { Native } {
+/// Keeps one DuckDB thread busy for far longer than any test.
+const SLOW: str = "SELECT count(*) FROM range(10000000) a, range(10000000) b WHERE hash(a.range + b.range) = 7"
+
+fn kind_of(conn: Conn, sql: str, limit: Limit) -> Option<Kind> needs { Native, std.sys.Poll } {
+    try {
+        let _ = exec(conn, sql, limit)?
+        .None
+    } catch { Error { kind, .. } => .Some(kind) }
+}
+
+/// Lets other tasks run for `ms` of real time: these tests are about threads and the wall clock.
+fn give_others(ms: u64) needs { std.tasks.Tasks } {
+    scope { let _ = std.tasks.scope_token().wait_timeout(ms * MS) }
+}
+
+/// Like `kind_of`, on a pooled connection of its own.
+fn fresh_kind_of(db: Db, sql: str, limit: Limit) -> Option<Kind> needs { Native, std.sys.Poll } {
+    try {
+        let conn = acquire(db, .None)?
+        defer release(move conn)
+        let _ = exec(conn, sql, limit)?
+        .None
+    } catch { Error { kind, .. } => .Some(kind) }
+}
+
+fn first_int(chunk: Chunk, column: u64) -> i64 {
+    if chunk.columns[column].data is .Ints(v) { v[0] } else { -99 }
+}
+
+test "each kind of value keeps its exact type and bits" {
+    provide { Native, std.sys.Poll.Live } {
         let db = open()?
         defer close(db)
-        let message = try { scalar_text(db, "SELECT 1\u{0} garbage")? } catch { Error { message } => message }
-        assert message == "SQL contains a NUL byte"
+        let conn = acquire(db, .None)?
+        defer release(move conn)
+        let sql = "SELECT 7::TINYINT, 18446744073709551615::UBIGINT, 1.5::FLOAT, 12.34::DECIMAL(9,2), 1.5::DECIMAL(30,1), (-1)::HUGEINT, DATE '1970-01-03', TIMESTAMP '1970-01-01 00:00:01', TIMESTAMPTZ '1970-01-01 00:00:02+00', INTERVAL '1 month 2 days 3 microseconds', 'héllo', 'b'::ENUM('a', 'b'), true, NULL"
+        let rows = query(conn, sql, .None)?
+        defer free(move rows)
+        let .Some(chunk) = next(rows) else { assert false }
+        assert rows.columns[0].ty is .TinyInt && first_int(chunk, 0) == 7
+        assert rows.columns[1].ty is .UBigInt && first_int(chunk, 1) == -1
+        assert rows.columns[2].ty is .Float
+        assert chunk.columns[2].data is .Floats(f) && f[0] == 1.5
+        assert rows.columns[3].ty is .Decimal { width: w3, scale: s3 } && w3 == 9 && s3 == 2 && first_int(chunk, 3) == 1234
+        assert rows.columns[4].ty is .Decimal { width: w4, scale: s4 } && w4 == 30 && s4 == 1
+        assert chunk.columns[4].data is .Wide(w) && w[0] == 15 && w[1] == 0
+        assert rows.columns[5].ty is .HugeInt
+        assert chunk.columns[5].data is .Wide(h) && h[0] == 0xffff_ffff_ffff_ffff && h[1] == 0xffff_ffff_ffff_ffff
+        assert rows.columns[6].ty is .Date && first_int(chunk, 6) == 2
+        assert rows.columns[7].ty is .Timestamp && first_int(chunk, 7) == 1_000_000
+        assert rows.columns[8].ty is .TimestampTz && first_int(chunk, 8) == 2_000_000
+        assert chunk.columns[9].data is .Intervals(i) && i[0] == 1 && i[1] == 2 && i[2] == 3
+        assert chunk.columns[10].data is .Text { offsets, bytes } && offsets[1] == 6 && bytes.len() == 6
+        assert rows.columns[11].ty is .Enum { values } && values[1] == "b" && first_int(chunk, 11) == 1
+        assert rows.columns[12].ty is .Boolean && first_int(chunk, 12) == 1
+        assert chunk.columns[13].is_null(0)
+        assert next(rows) is .None
+    }
+}
+
+test "nested values keep their shape, and a NULL list is empty" {
+    provide { Native, std.sys.Poll.Live } {
+        let db = open()?
+        defer close(db)
+        let conn = acquire(db, .None)?
+        defer release(move conn)
+        let sql = "SELECT l, {'b': i, 'a': [i]} AS s, MAP {'k': i} AS m, [i, 9]::INTEGER[2] AS arr FROM (VALUES ([1, NULL, 3], 5), (NULL, 6)) t(l, i)"
+        let rows = query(conn, sql, .None)?
+        defer free(move rows)
+        let .Some(chunk) = next(rows) else { assert false }
+        assert chunk.rows == 2
+        assert chunk.columns[0].data is .List { starts: _, lengths, items } && lengths[0] == 3 && lengths[1] == 0 && items[0].is_null(1)
+        assert chunk.columns[0].is_null(1)
+        assert rows.columns[1].ty is .Struct { fields } && fields[0].name == "b" && fields[1].name == "a"
+        assert chunk.columns[1].data is .Struct(parts) && parts[0].data is .Ints(b) && b[1] == 6
+        assert chunk.columns[2].data is .List { starts: _, lengths: _, items: kv } && kv.len() == 2 && kv[1].data is .Ints(v) && v[1] == 6
+        assert chunk.columns[3].data is .Array { size, items: cells } && size == 2 && cells[0].data is .Ints(c) && c[2] == 6 && c[3] == 9
+    }
+}
+
+test "a type without a decoder is named and never read as something else" {
+    provide { Native, std.sys.Poll.Live } {
+        let db = open()?
+        defer close(db)
+        let conn = acquire(db, .None)?
+        defer release(move conn)
+        let rows = query(conn, "SELECT union_value(n := 1)", .None)?
+        defer free(move rows)
+        assert rows.columns[0].ty is .Other { id } && id == 28
+        let .Some(chunk) = next(rows) else { assert false }
+        assert chunk.columns[0].data is .Unsupported
+    }
+}
+
+test "a large result arrives in chunks, in order and complete" {
+    provide { Native, std.sys.Poll.Live } {
+        let db = open()?
+        defer close(db)
+        let conn = acquire(db, .None)?
+        defer release(move conn)
+        let rows = query(conn, "SELECT range, CASE WHEN range % 3 = 0 THEN NULL ELSE 'v' || range END FROM range(10000)", .None)?
+        defer free(move rows)
+        let seen: i64 = 0
+        let nulls: u64 = 0
+        while next(rows) is .Some(chunk) {
+            assert chunk.columns[0].data is .Ints(values) && values[0] == seen
+            for i: u64 in 0..chunk.rows { if chunk.columns[1].is_null(i) { nulls = nulls + 1 } }
+            seen = seen + chunk.rows.to_i64()
+        }
+        assert seen == 10000
+        assert nulls == 3334
+    }
+}
+
+test "errors carry their kind and the complete message" {
+    provide { Native, std.sys.Poll.Live } {
+        let db = open()?
+        defer close(db)
+        let conn = acquire(db, .None)?
+        defer release(move conn)
+        assert kind_of(conn, "SELECT nope", .None) == .Some(.Binder)
+        assert kind_of(conn, "SELEC 1", .None) == .Some(.Parser)
+        assert kind_of(conn, "SELECT * FROM nope", .None) == .Some(.Catalog)
+        assert kind_of(conn, "SELECT 'abc'::INTEGER", .None) == .Some(.Conversion)
+        assert kind_of(conn, "SELECT * FROM read_parquet('/nonexistent/x.parquet')", .None) == .Some(.Io)
+        assert kind_of(conn, "SELECT 1; SELECT 2", .None) == .Some(.InvalidInput)
+        assert kind_of(conn, "SELECT 1\0", .None) == .Some(.InvalidInput)
+        let long = "x".repeat(20000)
+        let message = try { let _ = exec(conn, "SELECT error('$long')", .None)?; "" } catch { Error { message, .. } => message }
+        assert message.len() > 20000
+        assert exec(conn, "SELECT 1", .None)? == 0
+    }
+}
+
+test "exec counts changed rows, and a dedicated connection keeps its settings to itself" {
+    provide { Native, std.sys.Poll.Live } {
+        let db = open_with(Options { settings: [("TimeZone", "UTC"), ("threads", "2")] })?
+        defer close(db)
+        assert scalar_text(db, "SELECT current_setting('threads')")? == "2"
+        assert scalar_text(db, "SELECT current_setting('TimeZone')")? == "UTC"
+        let own = connect(db)?
+        defer release(move own)
+        let _ = exec(own, "CREATE TEMP TABLE t(i INTEGER)", .None)?
+        assert exec(own, "INSERT INTO t SELECT range FROM range(5)", .None)? == 5
+        let _ = exec(own, "SET SESSION TimeZone = 'Asia/Tokyo'", .None)?
+        assert scalar_text(db, "SELECT current_setting('TimeZone')")? == "UTC"
+        let pooled = acquire(db, .None)?
+        defer release(move pooled)
+        assert kind_of(pooled, "SELECT * FROM t", .None) == .Some(.Catalog)
+    }
+}
+
+test "a bad setting or startup option fails the open" {
+    provide { Native, std.sys.Poll.Live } {
+        let bad = try { close(open_with(Options { settings: [("nope", "1")] })?); false } catch { Error { .. } => true }
+        assert bad
+        let startup = try { close(open_with(Options { startup: [("nope", "1")] })?); false } catch { Error { .. } => true }
+        assert startup
+        let db = open_with(Options { startup: [("allow_persistent_secrets", "false")] })?
+        defer close(db)
+        assert scalar_text(db, "SELECT current_setting('allow_persistent_secrets')")? == "false"
+    }
+}
+
+test "a time limit ends the statement and leaves the connection usable" {
+    provide { Native, std.sys.Poll.Live } {
+        let db = open()?
+        defer close(db)
+        let conn = acquire(db, .None)?
+        defer release(move conn)
+        let start = Native.now_ns()
+        assert kind_of(conn, SLOW, .For(std.time.millis(200))) == .Some(.Timeout)
+        assert Native.now_ns() - start < 5000 * MS
+        assert kind_of(conn, "SELECT 1", .For(std.time.millis(0))) == .Some(.Timeout)
+        assert kind_of(conn, "SELECT 1", .For(std.time.millis(-5))) == .Some(.Timeout)
+        assert kind_of(conn, "SELECT 1", .For(std.time.seconds(30))) == .None
+    }
+}
+
+test "stop ends the statement" {
+    provide { Native, std.sys.Poll.Live } {
+        let db = open()?
+        defer close(db)
+        let conn = acquire(db, .None)?
+        defer release(move conn)
+        let start = Native.now_ns()
+        let kind = try {
+            let rows = query_until(conn, SLOW, .None, || -> bool { Native.now_ns() - start > 300 * MS })?
+            free(move rows)
+            Kind.Unknown
+        } catch { Error { kind, .. } => kind }
+        assert kind == .Cancelled
+        assert Native.now_ns() - start < 5000 * MS
+        assert exec(conn, "SELECT 1", .None)? == 0
+    }
+}
+
+test "an interrupt with nothing running does not reach the next statement" {
+    provide { Native, std.sys.Poll.Live } {
+        let db = open()?
+        defer close(db)
+        let conn = acquire(db, .None)?
+        defer release(move conn)
+        for _i: u64 in 0..200 {
+            Native.interrupt(conn.handle)
+            assert kind_of(conn, "SELECT sum(range) FROM range(1000)", .None) == .None
+        }
+    }
+}
+
+test "cancelling the scope ends the statement" {
+    provide { Native, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let db = open()?
+        defer close(db)
+        let start = Native.now_ns()
+        let timed_out = try {
+            with_timeout(std.time.millis(200)) { assert fresh_kind_of(db, SLOW, .None) == .Some(.Cancelled) }
+            false
+        } catch { std.tasks.Timeout { .. } => true }
+        assert timed_out
+        assert Native.now_ns() - start < 5000 * MS
+    }
+}
+
+test "acquire waits for a connection, gives up at its limit, and gets one that is released" {
+    provide { Native, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let db = open_with(Options { connections: 1 })?
+        defer close(db)
+        let first = acquire(db, .None)?
+        let kind = try {
+            release(move acquire(db, .For(std.time.millis(100)))?)
+            Kind.Unknown
+        } catch { Error { kind, .. } => kind }
+        assert kind == .Timeout
+        scope {
+            let other = fork { scalar_text(db, "SELECT 'waited'") ?? "failed" }
+            give_others(100)
+            release(move first)
+            assert other.join_ok() == "waited"
+        }
+    }
+}
+
+test "a connection outlives the close of its database, and nothing else does" {
+    provide { Native, std.sys.Poll.Live } {
+        let db = open()?
+        let conn = acquire(db, .None)?
+        defer release(move conn)
+        close(db)
+        close(db)
+        assert exec(conn, "SELECT 1", .None)? == 0
+        assert fresh_kind_of(db, "SELECT 1", .None) == .Some(.Connection)
+        let dedicated = try { release(move connect(db)?); Kind.Unknown } catch { Error { kind, .. } => kind }
+        assert dedicated == .Connection
+    }
+}
+
+test "a new database does not answer for a closed one" {
+    provide { Native, std.sys.Poll.Live } {
+        let old = open()?
+        close(old)
+        let new = open()?
+        defer close(new)
+        assert fresh_kind_of(old, "SELECT 1", .None) == .Some(.Connection)
+        assert scalar_text(new, "SELECT 'new'")? == "new"
+    }
+}
+
+test "after lock_down, SQL reaches only the allowed directories and cannot undo it" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let inside = dir.join("in.parquet")?
+        let db = open_with(Options { connections: 1 })?
+        defer close(db)
+        lock_down(db, [dir.path()])?
+        let conn = acquire(db, .None)?
+        defer release(move conn)
+        assert exec(conn, "COPY (SELECT 1 AS a) TO ${literal(inside)} (FORMAT parquet)", .None)? == 1
+        assert kind_of(conn, "SELECT * FROM read_parquet(${literal(inside)})", .None) == .None
+        for sql in [
+            "SELECT * FROM read_text('/etc/hosts')",
+            "SELECT * FROM read_text(${literal("${dir.path()}/../outside.txt")})",
+            "COPY (SELECT 1) TO ${literal("${dir.path()}-sibling.csv")}",
+            "ATTACH '/tmp/arc-blood-locked.db' AS other",
+            "SET GLOBAL enable_external_access = true",
+            "SET GLOBAL allowed_directories = ['/']",
+            "INSTALL httpfs",
+            "LOAD '/tmp/arc-blood-none.duckdb_extension'",
+        ] { assert kind_of(conn, sql, .None) != .None }
+    }
+}
+
+test "every connection can run at once while other tasks still start" {
+    provide { Native, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let db = open_with(Options { connections: 40, settings: [("threads", "1")] })?
+        defer close(db)
+        let running: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        let start = Native.now_ns()
+        scope {
+            let load = fork {
+                std.tasks.parallel_for(40, |_i: u64| -> () {
+                    let _ = running.fetch_add(1, .AcqRel)
+                    let _ = fresh_kind_of(db, SLOW, .For(std.time.millis(1500)))
+                })
+            }
+            while running.load(.Acquire) < 40 && Native.now_ns() - start < 1000 * MS { give_others(5) }
+            assert running.load(.Acquire) == 40
+            let forked = Native.now_ns()
+            let late = fork { Native.now_ns() }
+            give_others(300)
+            assert late.join_ok() - forked < 100 * MS
+            load.join_ok()
+        }
     }
 }
