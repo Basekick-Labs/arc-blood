@@ -13,7 +13,8 @@ prints the seed, the round and the moments of its kills, and leaves the files. T
 requests and moments, but not the same timing in the server.
 
 durable: each acknowledged row is there once. queued: no row is there twice, and what is missing are the last
-requests of each connection, answered less than a second before a kill. In both, a request without an answer is there once or not at all,
+requests of each connection, answered less than a second before a kill. A flush writes a file for each hour
+and may be ahead of the log, so there the hours of a request count one by one. In both, a request without an answer is there once or not at all,
 and never in part of a measurement and hour. Every row has its measurement, hour, time and values. The server
 never ends by itself. A kill does not lose what the system holds in memory, so this says
 nothing about a power loss.
@@ -40,6 +41,9 @@ now, live = {}, None
 def explain(kind, error, trace):
     sys.__excepthook__(kind, error, trace)
     print('FAILED mode=%s seed=%d %s' % (MODE, SEED, ' '.join('%s=%s' % i for i in now.items())), file=sys.stderr)
+    try: said = [x for x in open(str(now.get('files')) + '/log', errors='replace') if '"level":"info"' not in x]
+    except OSError: return
+    print('the server said', *said[-30:], sep='\n', file=sys.stderr)
 sys.excepthook = explain
 def stopped(*_): raise RuntimeError('stopped by SIGTERM')
 signal.signal(signal.SIGTERM, stopped)
@@ -222,9 +226,13 @@ for number in range(ROUNDS):
     known = 0
     for logs, killed in lives:
         for log in logs:
-            gone = None
-            for (m, ids), answered in [(part, e[1]) for e in log for part in e[0]]:
+            gone, parts = {}, [(part, e[1]) for e in log for part in e[0]]
+            # A kill between two files of a flush, while the entry still waits in the queue of the log. Rows of
+            # the same measurement and hour stay in their order all the same.
+            if MODE == 'queued': parts = [((m, x), answered) for (m, ids), answered in parts for x in (ids_of(ids, h) for h in (0, 1, 2)) if x]
+            for (m, ids), answered in parts:
                 first, n = ids[0], len(ids)
+                line = (m, first % 3) if MODE == 'queued' else None
                 conn = first // 10_000_000 % (CONNECTIONS + IMPORTS)
                 c = 'csv%d' % conn if conn >= CONNECTIONS else str(conn)
                 there = 0
@@ -237,9 +245,9 @@ for number in range(ROUNDS):
                 total['requests'] += 1; total['rows'] += n
                 total['missing'] += n - there
                 if there:
-                    assert gone is None or MODE == 'off' or FULL and MODE == 'queued', ('a later request is there, an earlier one is not', gone, first)
+                    assert line not in gone or MODE == 'off' or FULL and MODE == 'queued', ('a later request is there, an earlier one is not', gone[line], first)
                     continue
-                if gone is None: gone = first; longest = max(longest, killed - answered)
+                if line not in gone: gone[line] = first; longest = max(longest, killed - answered)
     assert known == len(rows), 'rows that nobody wrote'
     assert MODE != 'durable' or total['missing'] == 0, ('acknowledged rows are missing', total)
     for line in open(d + '/log', errors='replace'):
