@@ -1,0 +1,74 @@
+/// The checks of a restore that need nothing but reading: whether the backup is complete, and whether the files
+/// that are here allow it. The contents, the room on disk and the state of the log are checked by the run itself.
+namespace backup
+
+/// What a restore would do.
+struct Work {
+    held: Held
+    compared: Compared
+}
+
+/// Reads the backup and compares it with the storage. It fails when the restore would be incomplete or could
+/// store a row twice. The files can change afterwards, so the caller compares again under its hold.
+fn check_restore(db: duckdb.Db, id: str, mode: Mode, stop: || -> Option<str>) -> Work
+    needs { storage.Storage, duckdb.Native, std.sys.Poll, std.sys.Fs, std.Log } fails { CannotRestore }
+{
+    let held = read_backup(id, mode, stop)?
+    if !held.gaps.is_empty() { std.Log.warn("The backup lacks files, so the restore will too", [.Str("backup_id", id), .Str("files", held.gaps)]) }
+    if !held.parked.is_empty() { std.Log.warn("The backup has damaged compaction manifests. Files of such a job can hold rows twice, and queries count them twice after the restore too", [.Str("backup_id", id), .Str("manifests", std.text.join(held.parked.map { p => p.key.clone() }, ", "))]) }
+    refuse_tiering()?
+    let live = live_files(held.databases, mode, stop)?
+    if storage.Storage.configured(.Hot) is .Some(i) && i.folds_names {
+        let names = held.files.map { f => f.key.clone() }
+        for l in live { names.push(l.key.clone()) }
+        check_spellings(names)?
+    }
+    let compared = compare(held.files, live)
+    if mode != .Replace && !compared.changed.is_empty() {
+        let c = compared.changed[0]
+        fail CannotRestore { text: "${compared.changed.len()} files of the backup are in storage with another size, for example ${c.key}. A restore with this mode does not replace them; use replace" }
+    }
+    if mode == .Merge { refuse_overlaps(db, id, compared, !held.parked.is_empty(), stop)? }
+    Work { held, compared }
+}
+
+/// Files that were moved to cold storage are not in the listing, so nothing could be decided about them.
+priv fn refuse_tiering() needs { storage.Storage } fails { CannotRestore } {
+    let lists = storage.Storage.list_keys(.Hot, "_arc_tiering/files/") catch { e => fail not_listed(e.text) }
+    if !lists.is_empty() { fail CannotRestore { text: "files of this server are in cold storage, and this port of Arc cannot restore beside them yet" } }
+}
+
+/// Every data file of these databases, also one that queries leave out: its name is taken.
+fn live_files(databases: Vec<str>, mode: Mode, stop: || -> Option<str>) -> Vec<Stored> needs { storage.Storage, std.sys.Fs } fails { CannotRestore } {
+    let root = if storage.Storage.configured(.Hot) is .Some(i) { i.root.clone() } else { "" }
+    let out: Vec<Stored> = []
+    for d in databases {
+        if stop() is .Some(why) { fail CannotRestore { text: why } }
+        let there = files_of(root, d) catch { e => fail not_listed(e.text) }
+        if mode != .Append && !there.unaddressable.is_empty() {
+            fail CannotRestore { text: "the database $d has ${there.unaddressable.len()} files with names that storage cannot use, for example ${there.unaddressable[0]}, so it is not known what they contain. Rename or remove them first" }
+        }
+        for f in there.files { out.push(Stored { key: f.path.clone(), size: f.size }) }
+    }
+    out
+}
+
+priv fn not_listed(text: str) -> CannotRestore { CannotRestore { text: "the storage cannot be read: $text" } }
+
+/// Refuses a merge after which a table could have a row twice.
+priv fn refuse_overlaps(db: duckdb.Db, id: str, c: Compared, parked: bool, stop: || -> Option<str>) needs { storage.Storage, duckdb.Native, std.sys.Poll, std.Log } fails { CannotRestore } {
+    let (add, foreign) = files_to_look_at(c, parked)?
+    let (ours, theirs): (Vec<Timed>, Vec<Timed>) = ([], [])
+    for k in add {
+        if stop() is .Some(why) { fail CannotRestore { text: why } }
+        ours.push(Timed { key: k.key.clone(), times: file_times(db, STORE, "$id/data/${k.key}") })
+    }
+    for l in foreign {
+        if stop() is .Some(why) { fail CannotRestore { text: why } }
+        theirs.push(Timed { key: l.key.clone(), times: file_times(db, .Hot, l.key) })
+    }
+    let found = overlaps(ours, theirs)?
+    if found.is_empty() { return }
+    let o = found[0]
+    fail CannotRestore { text: "mode merge is refused, because rows could be stored twice in ${found.len()} tables. In ${o.table}, ${o.add} of the backup and ${o.foreign} in storage can have rows of the same time. Use replace to go back to the backup, or append if you know that these are different rows" }
+}
