@@ -337,7 +337,7 @@ LIVE, LIVE_LOCK = set(), threading.Lock()
 HANDED_OUT = set()
 
 
-def free_port(twin=0):
+def free_port():
     """Below the ephemeral ranges, so that no client connection can take it first."""
     with LIVE_LOCK:
         while True:
@@ -345,10 +345,8 @@ def free_port(twin=0):
             if p in HANDED_OUT:
                 continue
             HANDED_OUT.add(p)
-            with socket.socket() as s, socket.socket() as t, contextlib.suppress(OSError):
+            with socket.socket() as s, contextlib.suppress(OSError):
                 s.bind(("127.0.0.1", p))
-                if twin:                            # that port above it is needed as well
-                    t.bind(("127.0.0.1", p + twin))
                 return p
 
 
@@ -397,8 +395,12 @@ class Engine:
         if ran and self.bucket:
             local = [str(p.relative_to(self.rig)) for p in (self.rig / "data/arc").rglob("*") if p.is_file()]
             err = err or (f"files in the local storage directory: {local}" if local else None)
-            self.bucket.save(self.rig / "data/arc")
-            s3.keep_extensions(self.rig)
+            try:
+                err = "; ".join(filter(None, (err, self.bucket.save(self.rig / "data/arc")))) or None
+            except (OSError, ValueError) as e:      # what the server did wrong first counts more
+                err = f"{err or 'server stopped'}; then: {e}"
+            if not err:
+                s3.keep_extensions(self.rig)
         return err
 
     def close(self):
@@ -456,13 +458,18 @@ FLUSH_STAMP = re.compile(r"_(\d{8}_\d{6})_(\d{9}|\d{19})(?=[_.])")     # flushed
 AGED = 2 * 86400
 
 
+def data_files(root):
+    """Not the anchors under _schema and the like, also below a storage prefix."""
+    return [p for p in sorted(Path(root).rglob("*.parquet")) if not any(x.startswith("_") for x in p.relative_to(root).parts[:-1])]
+
+
 def age_files(root):
     """Move the times in data files' names back by two days: compaction leaves
     young files alone. Only while no server runs. Returns {old path: new path}."""
     def sub(m):
         t = datetime.datetime.strptime(m[1] + "+0000", "%Y%m%d_%H%M%S%z") - datetime.timedelta(seconds=AGED)
         return t.strftime("_%Y%m%d_%H%M%S_") + m[2]
-    moved = {p: p.with_name(FLUSH_STAMP.sub(sub, p.name)) for p in sorted(Path(root).glob("[!_]*/**/*.parquet"))}
+    moved = {p: p.with_name(FLUSH_STAMP.sub(sub, p.name)) for p in data_files(root)}
     for old, new in moved.items():
         old.rename(new)
     return moved
@@ -528,12 +535,15 @@ def wal_files(rig, clock):
         [name(f), f"{f.stat().st_mode & 0o7777:o}", size(f)] for f in root.iterdir())
 
 
-def rig_problems(rig, wal=False, bucket=False):
+def rig_problems(rig, wal=False, bucket=False, killed=False):
     out = []
     for p in sorted(Path(rig).rglob("*")):
         name = str(p.relative_to(rig))
         if not EXPECTED.fullmatch(name) and not (wal and re.fullmatch(r"data/wal(/.*)?", name)) and not (bucket and re.fullmatch(r"\.duckdb(/.*)?", name)):
             out.append(f"unexpected file or directory {name}")
+        # Go Arc keeps copies of the schema anchors in arc-uploads/schema.
+        if re.match(r"\.tmp/(?!arc-uploads/schema/)", name) and p.is_file() and not killed:
+            out.append(f"temporary file {name}")
         if p.is_file() and any(t.encode() in p.read_bytes() for t in (ADMIN, OTHER_ADMIN, s3.SECRET)):
             out.append(f"an admin token or the S3 secret is in {name}")
     db = Path(rig) / "data/arc.db"
@@ -818,7 +828,8 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
             if "copy" in step:
                 engine.bucket.copy(*step["copy"])
             for key, text in step.get("object", {}).items():
-                engine.bucket.call("PUT", key, text.encode())
+                for i in range(text if isinstance(text, int) else 1):
+                    engine.bucket.call("PUT", key.replace("{}", str(i)), b"x" if isinstance(text, int) else text.encode(), headers={"content-type": "text/plain"})
             out.append({"bucket": {k: step[k] for k in ("copy", "object") if k in step}})
             continue
         method, path, headers, body = build_request(step)
@@ -896,7 +907,7 @@ def finish(engine, case, rig, cli, result, clock=None, kill=False):
     wal = case.get("env", {}).get("ARC_WAL_ENABLED") == "true"
     if err:
         result["problems"].append(f"stop: {err}")
-    result["problems"] += rig_problems(rig, wal, bool(engine.bucket))
+    result["problems"] += rig_problems(rig, wal, bool(engine.bucket), kill)
     if wal:
         try:
             result["wal"] = wal_files(rig, clock or Clock())
@@ -907,6 +918,9 @@ def finish(engine, case, rig, cli, result, clock=None, kill=False):
             result["disk"] = snapshot(Path(rig) / "data/arc", cli, clock)
             if engine.bucket:                       # it has no directories and no modes
                 result["disk"] = [{k: v for k, v in e.items() if k != "mode"} for e in result["disk"] if not e["path"].endswith("/")]
+                types = {mask_stamp(k, clock or Clock()): t for k, t in engine.bucket.types.items()}
+                for e in result["disk"]:
+                    e["content_type"] = types[e["path"]]
         except (OSError, subprocess.SubprocessError, ValueError) as e:
             result["problems"].append(f"disk: {clip(str(e), 500)}")
 
@@ -965,7 +979,7 @@ class Stored:
 
     def data_files(self):
         root = self.data / "arc"
-        return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).digest() for p in root.glob("[!_]*/**/*.parquet")}
+        return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).digest() for p in data_files(root)}
 
     def rows(self):
         path = self.data / "arc.db"

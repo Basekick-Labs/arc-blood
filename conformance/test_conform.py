@@ -4,7 +4,7 @@
 Needs no server and no DuckDB: it damages the recorded answers and checks that
 each damage is reported. Run: python3 test_conform.py
 """
-import copy, datetime, email.utils, gzip, json, re, socket, sqlite3, struct, tempfile, threading, time, unittest
+import copy, datetime, email.utils, gzip, json, re, socket, sqlite3, struct, tempfile, threading, time, unittest, unittest.mock
 from pathlib import Path
 
 import conform as c
@@ -320,15 +320,29 @@ class Bucket(unittest.TestCase):
                 self.assertEqual(sorted(b.list()), sorted(names))
                 self.assertEqual(b.sizes() - {len(names[5])}, {len((names[2] + names[3]).encode())})
                 b.copy("p/s/", "q/")
-                b.save(root)
+                self.assertIsNone(b.save(root))
                 files = {str(p.relative_to(root)): p.read_bytes().decode() for p in root.rglob("*") if p.is_file()}
                 self.assertEqual(files, {**{n: n for n in names}, **{"q/" + n[4:]: n for n in names if n.startswith("p/s/")}})
                 with self.assertRaises(OSError):
                     b.copy("none", "x")
+                for method, key, query in (("PUT", "p/s/", ()), ("POST", "big", [("uploads", "")])):
+                    b.call(method, key, query=query)
+                self.assertIn("has no file name", b.save(root))
+                self.assertIn("neither completed nor aborted: [b'big']", b.save(root))
             finally:
                 b.close()
             with self.assertRaises(OSError):
                 b.list()
+
+
+class Extensions(unittest.TestCase):
+    def test_only_extensions_are_kept(self):
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(c.s3, "EXTENSIONS", Path(tmp) / "kept"):
+            for n in ("extensions/v1/os/httpfs.duckdb_extension", "stored_secrets/x", "extensions/v1/os/other"):
+                (Path(tmp) / "home/.duckdb" / n).parent.mkdir(parents=True, exist_ok=True)
+                (Path(tmp) / "home/.duckdb" / n).write_text(n)
+            c.s3.keep_extensions(Path(tmp) / "home")
+            self.assertEqual([p.name for p in (Path(tmp) / "kept").rglob("*") if p.is_file()], ["httpfs.duckdb_extension"])
 
 
 class Swap(unittest.TestCase):

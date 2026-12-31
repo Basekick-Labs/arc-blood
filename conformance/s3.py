@@ -5,7 +5,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 KEY, SECRET = "conformance", "conformance-s3-secret-0123456789"
-EXTENSIONS = ROOT / "target/duckdb-extensions"      # httpfs, so that not every server downloads it
+EXTENSIONS = ROOT / "target/duckdb-extensions"      # httpfs and aws, so that not every server downloads them
 LOCK = threading.Lock()
 _store = None
 
@@ -13,24 +13,36 @@ _store = None
 def weed():
     """The SeaweedFS binary, or None."""
     own = ROOT / "target/weed"
-    return os.environ.get("WEED") or (str(own) if own.exists() else shutil.which("weed"))
+    path = os.environ.get("WEED") or (str(own) if own.exists() else shutil.which("weed"))
+    return path if path and os.path.isfile(path) and os.access(path, os.X_OK) else None
 
 
 class Store:
     def __init__(self, free_port):
-        self.dir = tempfile.mkdtemp(prefix="arc-conf-s3-")
+        if not weed():
+            raise OSError("cases on S3 need SeaweedFS: run scripts/fetch-seaweedfs.sh")
+        self.dir, self.proc = tempfile.mkdtemp(prefix="arc-conf-s3-"), None
         atexit.register(self.close)
+        try:
+            self.start(free_port)
+        except BaseException:
+            self.close()
+            raise
+
+    def start(self, free_port):
         config = Path(self.dir) / "s3.json"
         config.write_text('{"identities":[{"name":"t","credentials":[{"accessKey":"%s","secretKey":"%s"}],'
                           '"actions":["Admin","Read","Write","List"]}]}' % (KEY, SECRET))
         (Path(self.dir) / "data").mkdir()
-        master, volume, filer, self.port = (free_port(10000) for _ in range(4))      # port + 10000 is for gRPC
+        ports = {name: free_port() for name in ("master.port", "volume.port", "filer.port", "s3.port")}
+        ports |= {f"{name}.grpc": free_port() for name in list(ports)} | {"s3.port.iceberg": 0, "s3.port.lance": 0}
+        self.port = ports["s3.port"]
         self.log = Path(self.dir) / "weed.log"
         with open(self.log, "wb") as log:
             # A bucket takes about seven volumes. With too few, uploads get a 500.
             self.proc = subprocess.Popen(
-                [weed(), "server", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", f"-dir={self.dir}/data", f"-master.port={master}",
-                 f"-volume.port={volume}", f"-filer.port={filer}", "-s3", f"-s3.port={self.port}", f"-s3.config={config}",
+                [weed(), "server", "-ip=127.0.0.1", "-ip.bind=127.0.0.1", f"-dir={self.dir}/data",
+                 *(f"-{name}={port}" for name, port in ports.items()), "-s3", f"-s3.config={config}",
                  "-volume.max=1000", "-master.volumeSizeLimitMB=64", "-master.telemetry=false"],
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, cwd=self.dir)
         end = time.monotonic() + 60                 # the first upload alone takes about nine seconds
@@ -45,8 +57,10 @@ class Store:
             time.sleep(0.2)
 
     def close(self):
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(self.proc.pid, signal.SIGKILL)
+        if self.proc:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            self.proc.wait()
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def call(self, method, path, body=b"", query=(), headers=()):
@@ -69,15 +83,22 @@ class Store:
         with contextlib.closing(c):
             c.request(method, path + (f"?{query}" if query else ""), body, send)
             r = c.getresponse()
-            return r.status, r.read()
+            return r.status, r.read(), r.getheader("Content-Type")
 
 
 class Bucket:
     def __init__(self, free_port, prefix):
         global _store
         with LOCK:
-            _store = _store or Store(free_port)
+            if _store is None:
+                try:
+                    _store = Store(free_port)
+                except OSError as e:
+                    _store = e                      # the next case need not wait for the same
+        if isinstance(_store, OSError):
+            raise OSError(str(_store))
         self.store, self.prefix, self.name = _store, prefix, "conf-" + os.urandom(6).hex()
+        self.types = {}                             # {key: content type}
         self.call("PUT", "")
         self.env = {
             "ARC_STORAGE_BACKEND": "s3", "ARC_STORAGE_S3_BUCKET": self.name, "ARC_STORAGE_S3_PREFIX": prefix,
@@ -85,7 +106,7 @@ class Bucket:
             "ARC_STORAGE_S3_PATH_STYLE": "true", "ARC_STORAGE_S3_ACCESS_KEY": KEY, "ARC_STORAGE_S3_SECRET_KEY": SECRET}
 
     def call(self, method, key, body=b"", query=(), headers=()):
-        status, answer = self.store.call(method, f"/{self.name}" + (f"/{key}" if key else ""), body, query, headers)
+        status, answer, self.type = self.store.call(method, f"/{self.name}" + (f"/{key}" if key else ""), body, query, headers)
         if status not in (200, 204):
             raise OSError(f"SeaweedFS: {method} {key or 'bucket'}: status {status}: {answer[:200]!r}")
         return answer
@@ -108,7 +129,8 @@ class Bucket:
         if not keys:
             raise OSError(f"no object starts with {source!r}")
         for k in keys:
-            self.call("PUT", target + k[len(source):], self.call("GET", k))
+            body = self.call("GET", k)
+            self.call("PUT", target + k[len(source):], body, headers={"content-type": self.type})
 
     def load(self, root):
         """Make the bucket hold what the directory holds, and empty the directory."""
@@ -117,19 +139,29 @@ class Bucket:
             if p.is_file():
                 key, body = str(p.relative_to(root)), p.read_bytes()
                 if there.pop(key, (0, ""))[1] != hashlib.md5(body).hexdigest():
-                    self.call("PUT", key, body)
+                    self.call("PUT", key, body, headers={"content-type": self.types.get(key, "application/octet-stream")})
         for key in there:
             self.call("DELETE", key)
         shutil.rmtree(root, ignore_errors=True)
 
     def save(self, root):
-        """The other way round. The bucket keeps its objects."""
+        """The other way round. The bucket keeps its objects. Returns an error text."""
+        bad = []
+        uploads = self.call("GET", "", query=[("uploads", "")])
+        if b"<Upload>" in uploads:
+            bad.append(f"an upload was neither completed nor aborted: {re.findall(rb'<Key>([^<]*)', uploads)}")
         for key in self.list():
             p = Path(root) / key
             if ".." in key.split("/") or key.endswith("/") or "//" in key or key.startswith("/"):
-                raise OSError(f"object {key!r} has no file name")
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(self.call("GET", key))
+                bad.append(f"object {key!r} has no file name")
+                continue
+            try:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(self.call("GET", key))
+                self.types[key] = self.type
+            except (FileExistsError, IsADirectoryError, NotADirectoryError):
+                bad.append(f"object {key!r} starts with the whole key of another")
+        return "; ".join(bad) or None
 
     def sizes(self):
         """The size of each measurement's data files together."""
@@ -154,8 +186,9 @@ def give_extensions(home):
 
 
 def keep_extensions(home):
+    """DuckDB keeps other things there as well, which no other server may get."""
     source = Path(home) / ".duckdb"
-    for p in source.rglob("*"):
+    for p in [*source.glob("extensions/*/*/*.duckdb_extension"), *source.glob("extensions/*/*/*.duckdb_extension.info")]:
         kept = EXTENSIONS / p.relative_to(source)
         if p.is_file() and not kept.exists():
             kept.parent.mkdir(parents=True, exist_ok=True)

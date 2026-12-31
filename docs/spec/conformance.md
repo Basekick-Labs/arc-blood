@@ -77,7 +77,7 @@ Things an implementer would probably get wrong:
 
 | File | Cases | Covers |
 |---|---:|---|
-| `s3.toml` | 6 | storage on S3: writes, queries, a restart, a prefix, names that start alike, objects Arc did not write, a damaged object, and changing the binary on a compacted day |
+| `s3.toml` | 7 | storage on S3: writes, queries, a restart, a prefix, names that start alike, objects Arc did not write, more than 1000 objects, a damaged object, and changing the binary on a compacted day |
 | `swap.toml` | 7 | changing the binary on the same data, there and back: rows, a kill, tokens, compacted days, late rows after compaction, retention, a continuous query |
 | `milestone-1.toml` | 4 | the first shared target: bootstrap token, write, flush, query, JSON answer |
 | `health.toml` | 4 | health, readiness, routing, auth off |
@@ -117,5 +117,8 @@ One SeaweedFS runs for the whole harness, and every server directory gets its ow
 - A new SeaweedFS takes about nine seconds for its first upload, so the harness makes one before any server starts.
 - A bucket takes about seven volumes. With `-volume.max=60`, uploads to the tenth bucket failed with status 500. The harness allows 1000.
 - SeaweedFS creates a missing bucket on the first upload. AWS does not, so no case covers a missing bucket.
-- DuckDB downloads `httpfs` into `$HOME/.duckdb`. The harness keeps it in `target/duckdb-extensions` and gives every later server a copy.
+- SeaweedFS keeps listing the empty directory of a measurement whose last object was deleted. S3 does not. So the cases leave an object in every measurement that they list later.
+- SeaweedFS accepts requests signed for any region, and nothing shows whether a server skipped the write check at start. The cases do not notice either.
+- An upload that is neither completed nor aborted is a failure.
+- DuckDB downloads `httpfs` and `aws` into `$HOME/.duckdb`. The harness keeps it in `target/duckdb-extensions` and gives every later server a copy.
 - Without a `weed` binary the S3 cases do not run. `--strict` then fails.
