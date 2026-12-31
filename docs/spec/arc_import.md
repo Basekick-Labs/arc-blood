@@ -1,7 +1,7 @@
 # Bulk imports
 
-Reference: Go Arc at 047188b2. Paths are relative to that tree. So far the port has CSV, line protocol
-and the statistics; Parquet and TLE files follow.
+Reference: Go Arc at 047188b2. Paths are relative to that tree. So far the port has CSV, line protocol,
+TLE and the statistics; Parquet files follow.
 **[O]** observed against a binary built from that commit; **[R]** read in the source only.
 `pkg/arc_import/golden_tests.blood` has recorded results of Go Arc's parsers; `golden/cases.py` and
 `golden/golden_test.go` make that file.
@@ -12,6 +12,7 @@ and the statistics; Parquet and TLE files follow.
 |---|---|---|
 | `POST /api/v1/import/csv` | admin | section 2 |
 | `POST /api/v1/import/lp` | admin | section 2a |
+| `POST /api/v1/import/tle` | admin | section 2b |
 | `GET /api/v1/import/stats` | any valid token | 200 `{"stats":{"total_errors":n,"total_records":n,"total_requests":n},"status":"success"}` |
 
 `total_requests` counts what reaches the handler, `total_errors` its refusals except the one for `x-arc-wait`,
@@ -77,6 +78,26 @@ Rows are checked in chunks of 100,000, fewer for wide files (1,000,000 cells): 1
 The file is checked in pieces of about 4 MiB that end with a line: 10 in an earlier piece wins over 11 to 13.
 A line that is no point is skipped, as in a write. The first value of a column in the file decides its type;
 integers fit into a float column, and floats lose their fraction in an integer column.
+
+## 2b. TLE
+
+The format and its warnings are in arc_tle.md. 1 to 4 and 8 of section 2 are the same. Then **[O]**:
+
+| # | Condition | Answer |
+|---|---|---|
+| 5 | the file is over `ingest.max_import_size`, or breaks off | 413 as in section 2; 400 `failed to read uploaded file: unexpected EOF` |
+| 6 | a gzip file unpacks to more than the smaller of `ingest.max_import_size` and `server.max_payload_size` | 413 `the TLE file decompresses past <n> bytes (<size>), the smaller of ingest.max_import_size and server.max_payload_size` |
+| 7 | its gzip data is damaged | 400 `failed to decompress gzip file: <why>` |
+| 8 | no bytes | 400 `file is empty` |
+| 9 | bad `x-arc-measurement` (`satellite_tle` without the header) | 400, the text of the write endpoints |
+| 10 | no satellite | 400 `no valid TLE records found in file`, with ` (warnings: [<w1> <w2> ...])` if there are any |
+| 11 | no write permission | 403 as in section 2 |
+| 12 | 18b to 18d of section 2; a TLE import does not wait for a write slot | the same |
+| 13 | a write fails before any row is written | 18 of section 2a; the prefix for other failures is `failed to ingest measurement "<m>": ` **[R]** |
+| 14 | 20 and 21 of section 2 | the same |
+| 15 | success | 200 `{"result":{"database","measurement","satellite_count","rows_imported","parse_warnings","duration_ms"},"status":"ok"}`; `parse_warnings` only if there are any |
+
+The file is parsed as a whole before anything is written.
 
 ## 3. A CSV file
 
