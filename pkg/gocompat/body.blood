@@ -1,0 +1,539 @@
+namespace gocompat
+
+/// A request body that Go Arc refuses. `message` is what it shows after `Invalid request body: `.
+@derive(Eq, Show)
+pub struct BadBody { message: str }
+
+/// The Go type of a field.
+@derive(Copy, Eq, Show)
+pub enum FieldKind { Str, Int, Int64, Bool, StrList }
+
+/// How Go declares a field, which decides what a null and a form body do.
+@derive(Copy, Eq, Show)
+pub enum FieldForm {
+    /// `string`: a null changes nothing. An absent field and a zero value are the same in Go.
+    Plain,
+    /// `*string`: a null makes the field absent again.
+    Pointer,
+    /// `optionalField[string]`: a null is told apart from an absent field.
+    Optional,
+}
+
+/// A field of the Go struct that a handler decodes into.
+@derive(Copy)
+pub struct BodyField {
+    /// The name in the `json` tag, in ASCII.
+    pub name: view str
+    /// The name of the Go field. Form bodies use this one: Arc's structs have no `form` tags.
+    pub go_name: view str
+    pub kind: FieldKind
+    pub form: FieldForm = .Plain
+}
+
+@derive(Eq, Show)
+pub enum BodyValue {
+    Absent,
+    /// Only for `FieldForm.Optional`.
+    Null,
+    Str(str),
+    Int(i64),
+    Bool(bool),
+    List(Vec<str>),
+}
+
+/// The decoded fields, in the order of the `BodyField`s.
+@derive(Eq, Show)
+pub struct Body { priv names: Vec<str>, priv values: Vec<BodyValue> }
+
+pub fn Body.get(b: Body, name: str) -> BodyValue {
+    for i in 0..b.names.len() {
+        if b.names[i] == name { return b.values[i].clone() }
+    }
+    .Absent
+}
+
+pub fn Body.str(b: Body, name: str) -> Option<str> { if b.get(name) is .Str(v) { .Some(v.clone()) } else { .None } }
+pub fn Body.i64(b: Body, name: str) -> Option<i64> { if b.get(name) is .Int(v) { .Some(v) } else { .None } }
+pub fn Body.bool(b: Body, name: str) -> Option<bool> { if b.get(name) is .Bool(v) { .Some(v) } else { .None } }
+pub fn Body.list(b: Body, name: str) -> Option<Vec<str>> { if b.get(name) is .List(v) { .Some(v.clone()) } else { .None } }
+
+/// Decodes a request body as Fiber's `BodyParser` does into the Go struct `go_type`, for example
+/// `api.CreateDatabaseRequest`. `content_type` is the header's value, or empty.
+///
+/// JSON is any type that ends in `json`; the other kind is `application/x-www-form-urlencoded`.
+/// Multipart and XML bodies, which Go Arc also takes, are refused.
+pub fn parse_body(content_type: str, body: [u8], go_type: str, fields: [BodyField]) -> Body fails { BadBody } {
+    let values: Vec<BodyValue> = [BodyValue.Absent for _ in fields]
+    let kind = content_type[0..content_type.find(";") ?? content_type.len()].clone()
+    let lower_kind = std.text.ascii_lower_str(kind)
+    if lower_kind.ends_with("json") {
+        decode_json(body, go_type, fields, mut values)?
+    } else if kind == FORM_TYPE {
+        decode_form(body, fields, mut values)?
+    } else if lower_kind != FORM_TYPE {
+        // A form type with capitals passes, without any field: fasthttp compares the case.
+        fail BadBody { message: "Unprocessable Entity" }
+    }
+    Body { names: [f.name.to_owned() for f in fields], values }
+}
+
+const FORM_TYPE: str = "application/x-www-form-urlencoded"
+
+// JSON. The whole text is checked first, as in Go; the decoder below then reads valid JSON only.
+
+priv fn decode_json(json: [u8], go_type: str, fields: [BodyField], mut values: [BodyValue]) fails { BadBody } {
+    check_json(json)?
+    let at = skip_space(json, 0)
+    if json[at] == 'n' { return }
+    if json[at] != '{' { fail BadBody { message: "json: cannot unmarshal ${kind_name(json[at])} into Go value of type $go_type" } }
+    let struct_name = go_type[(match try go_type.rfind(".") { .Ok(dot) => dot + 1, .Err(_) => 0 })..go_type.len()]
+    // Go reads on after a value of the wrong type and reports the first one.
+    let problem: Option<str> = .None
+    at = skip_space(json, at + 1)
+    while json[at] != '}' {
+        if json[at] == ',' { at = skip_space(json, at + 1) }
+        let key_end = skip_value(json, at)
+        let key = unescape(json[at..key_end])
+        // Past the colon.
+        at = skip_space(json, skip_space(json, key_end) + 1)
+        let end = skip_value(json, at)
+        for i in 0..fields.len() {
+            if !json_key_matches(key, std.bytes.of_str(fields[i].name)) { continue }
+            match try decode_value(json[at..end], fields[i], values[i]) {
+                .Ok(v) => values[i] = v,
+                .Err(e) => if problem is .None {
+                    problem = .Some("json: cannot unmarshal ${e.found} into Go struct field $struct_name.${fields[i].name} of type ${e.wanted}")
+                },
+            }
+            break
+        }
+        at = skip_space(json, end)
+    }
+    if problem is .Some(message) { fail BadBody { message: message.clone() } }
+}
+
+priv struct WrongType { found: str, wanted: str }
+
+priv fn decode_value(json: [u8], f: BodyField, before: BodyValue) -> BodyValue fails { WrongType } {
+    if json[0] == 'n' {
+        return match f.form {
+            .Optional => .Null,
+            .Pointer => .Absent,
+            // A list is set to nil, unlike a string or a number.
+            .Plain => if f.kind == .StrList { .Absent } else { before.clone() },
+        }
+    }
+    let first = json[0]
+    match f.kind {
+        .Str => if first == '"' { return .Str(std.text.from_utf8_lossy(unescape(json))) },
+        .Bool => if first == 't' || first == 'f' { return .Bool(first == 't') },
+        .Int | .Int64 => if first == '-' || first >= '0' && first <= '9' {
+            let digits = std.text.from_utf8_lossy(json)
+            if parse_go_int(digits) is .Some(v) { return .Int(v) }
+            fail WrongType { found: "number $digits", wanted: type_name(f.kind) }
+        },
+        .StrList => if first == '[' { return .List(decode_list(json)?) },
+    }
+    fail WrongType { found: kind_name(first), wanted: type_name(f.kind) }
+}
+
+/// A null element is an empty string.
+priv fn decode_list(json: [u8]) -> Vec<str> fails { WrongType } {
+    let out: Vec<str> = []
+    let at = skip_space(json, 1)
+    while json[at] != ']' {
+        if json[at] == ',' { at = skip_space(json, at + 1) }
+        let end = skip_value(json, at)
+        match json[at] {
+            '"' => out.push(std.text.from_utf8_lossy(unescape(json[at..end]))),
+            'n' => out.push(""),
+            c => fail WrongType { found: kind_name(c), wanted: "string" },
+        }
+        at = skip_space(json, end)
+    }
+    out
+}
+
+priv fn kind_name(first: u8) -> str {
+    match first {
+        '{' => "object",
+        '[' => "array",
+        '"' => "string",
+        't' | 'f' => "bool",
+        _ => "number",
+    }
+}
+
+priv fn type_name(k: FieldKind) -> str {
+    match k { .Str => "string", .Int => "int", .Int64 => "int64", .Bool => "bool", .StrList => "[]string" }
+}
+
+/// `strconv.ParseInt(text, 10, 64)`: an optional sign and digits.
+priv fn parse_go_int(text: str) -> Option<i64> {
+    let from: u64 = if text.starts_with("+") || text.starts_with("-") { 1 } else { 0 }
+    if from == text.len() { return .None }
+    for i in from..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return .None }
+    }
+    let number = if text.starts_with("+") { text[1..text.len()] } else { text[0..text.len()] }
+    (try std.text.parse_i64(number)).ok()
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+priv fn skip_space(json: [u8], from: u64) -> u64 {
+    let at = from
+    while at < json.len() && is_space(json[at]) { at += 1 }
+    at
+}
+
+/// The end of the value that starts at `from`, in valid JSON.
+priv fn skip_value(json: [u8], from: u64) -> u64 {
+    let depth: u64 = 0
+    let at = from
+    while at < json.len() {
+        match json[at] {
+            '"' => at = skip_string(json, at),
+            '{' | '[' => {
+                depth += 1
+                at += 1
+            }
+            '}' | ']' => {
+                if depth == 0 { return at }
+                depth -= 1
+                at += 1
+            }
+            ',' | ':' | ' ' | '\t' | '\r' | '\n' => {
+                if depth == 0 { return at }
+                at += 1
+            }
+            _ => at += 1,
+        }
+        // A string, object or array ends here; a number or literal ends at the byte after it.
+        if depth == 0 && (json[at - 1] == '"' || json[at - 1] == '}' || json[at - 1] == ']') { return at }
+    }
+    at
+}
+
+priv fn skip_string(json: [u8], from: u64) -> u64 {
+    let at = from + 1
+    while at < json.len() && json[at] != '"' { at += if json[at] == '\\' { 2 } else { 1 } }
+    at + 1
+}
+
+/// The text of a JSON string, quotes included, as UTF-8. Each byte that is not valid UTF-8, and
+/// each `\u` surrogate without its partner, becomes U+FFFD.
+priv fn unescape(quoted: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let end = quoted.len() - 1
+    let i: u64 = 1
+    while i < end {
+        let c = quoted[i]
+        if c >= 0x80 {
+            let step: Option<std.text.Decoded> = try { .Some(std.bytes.decode_utf8_at(quoted, i)?) } catch { std.Malformed => .None }
+            match step {
+                .Some(d) => {
+                    push_char(mut out, d.c)
+                    i += d.len
+                }
+                .None => {
+                    push_char(mut out, 0xfffd)
+                    i += 1
+                }
+            }
+            continue
+        }
+        if c != '\\' {
+            out.push(c)
+            i += 1
+            continue
+        }
+        let kind = quoted[i + 1]
+        if kind != 'u' {
+            out.push(match kind { 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, other => other })
+            i += 2
+            continue
+        }
+        let code = hex4(quoted, i + 2)
+        i += 6
+        if code >= 0xd800 && code < 0xe000 {
+            let low = if code < 0xdc00 && i + 5 < end && quoted[i] == '\\' && quoted[i + 1] == 'u' { hex4(quoted, i + 2) } else { 0 }
+            if low >= 0xdc00 && low < 0xe000 {
+                code = 0x10000 + (code - 0xd800) * 0x400 + (low - 0xdc00)
+                i += 6
+            } else {
+                code = 0xfffd
+            }
+        }
+        push_char(mut out, code)
+    }
+    out
+}
+
+priv fn hex4(text: [u8], from: u64) -> u32 {
+    let n: u32 = 0
+    for i in from..from + 4 {
+        let c = lower(text[i])
+        n = n * 16 + (if c >= 'a' { c - 'a' + 10 } else { c - '0' }).to_u32()
+    }
+    n
+}
+
+/// `code` is a character: callers replace surrogates first.
+priv fn push_char(mut out: Vec<u8>, code: u32) {
+    let buf: Vec<u8> = [0, 0, 0, 0]
+    let width = std.bytes.encode_utf8_at(mut buf, 0, code) ?? 0
+    for i in 0..width { out.push(buf[i]) }
+}
+
+/// Go's limit on nested objects and arrays.
+const MAX_DEPTH: u64 = 10_000
+
+/// Fails with the text of `encoding/json` if `json` is not one valid value.
+///
+/// At the end of the input Go feeds its scanner one space, so a cut number or literal is an
+/// invalid ' ', and anything else is an unexpected end. `byte_at` does the same.
+priv fn check_json(json: [u8]) fails { BadBody } {
+    // One entry per open object (true) or array (false).
+    let open: Vec<bool> = []
+    let at: u64 = 0
+    let want: Want = .Value
+    while true {
+        at = skip_space(json, at)
+        if at >= json.len() {
+            if want == .Next && open.is_empty() { return }
+            fail BadBody { message: "unexpected end of JSON input" }
+        }
+        let c = json[at]
+        if want == .Next {
+            at += 1
+            if open.is_empty() { fail invalid(c, "after top-level value") }
+            let in_object = open[open.len() - 1]
+            if c == ',' {
+                want = if in_object { .Key } else { .Value }
+            } else if c == (if in_object { '}' } else { ']' }) {
+                open.truncate(open.len() - 1)
+            } else {
+                fail invalid(c, if in_object { "after object key:value pair" } else { "after array element" })
+            }
+            continue
+        }
+        if want == .FirstKey && c == '}' || want == .FirstValue && c == ']' {
+            open.truncate(open.len() - 1)
+            at += 1
+            want = .Next
+            continue
+        }
+        if want == .Key || want == .FirstKey {
+            if c != '"' { fail invalid(c, "looking for beginning of object key string") }
+            at = skip_space(json, check_string(json, at)?)
+            if at >= json.len() { fail BadBody { message: "unexpected end of JSON input" } }
+            if json[at] != ':' { fail invalid(json[at], "after object key") }
+            at += 1
+            want = .Value
+            continue
+        }
+        if c == '{' || c == '[' {
+            if open.len() >= MAX_DEPTH { fail BadBody { message: "exceeded max depth" } }
+            open.push(c == '{')
+            at += 1
+            want = if c == '{' { .FirstKey } else { .FirstValue }
+            continue
+        }
+        at = match c {
+            '"' => check_string(json, at)?,
+            't' => check_literal(json, at, "true")?,
+            'f' => check_literal(json, at, "false")?,
+            'n' => check_literal(json, at, "null")?,
+            _ => if c == '-' || is_digit(c) { check_number(json, at)? } else { fail invalid(c, "looking for beginning of value") },
+        }
+        want = .Next
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Want { Value, FirstValue, Key, FirstKey, Next }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn byte_at(json: [u8], at: u64) -> u8 { if at < json.len() { json[at] } else { ' ' } }
+
+/// The end of the string that starts at `from`.
+priv fn check_string(json: [u8], from: u64) -> u64 fails { BadBody } {
+    let at = from + 1
+    while at < json.len() {
+        let c = json[at]
+        at += 1
+        if c == '"' { return at }
+        if c < 0x20 { fail invalid(c, "in string literal") }
+        if c != '\\' { continue }
+        let kind = byte_at(json, at)
+        at += 1
+        if kind == 'u' {
+            for _ in 0..4 {
+                let h = byte_at(json, at)
+                if !is_digit(h) && !(lower(h) >= 'a' && lower(h) <= 'f') { fail invalid(h, "in \\u hexadecimal character escape") }
+                at += 1
+            }
+        } else if !(kind == '"' || kind == '\\' || kind == '/' || kind == 'b' || kind == 'f' || kind == 'n' || kind == 'r' || kind == 't') {
+            fail invalid(kind, "in string escape code")
+        }
+    }
+    fail BadBody { message: "unexpected end of JSON input" }
+}
+
+priv fn check_literal(json: [u8], from: u64, word: str) -> u64 fails { BadBody } {
+    for i in 1..word.len() {
+        let c = byte_at(json, from + i)
+        if c != word.byte(i) { fail invalid(c, "in literal $word (expecting '${word[i..i + 1]}')") }
+    }
+    from + word.len()
+}
+
+priv fn check_number(json: [u8], from: u64) -> u64 fails { BadBody } {
+    let at = from
+    if json[at] == '-' {
+        at += 1
+        if !is_digit(byte_at(json, at)) { fail invalid(byte_at(json, at), "in numeric literal") }
+    }
+    // After a leading zero the number has no more whole digits.
+    if json[at] == '0' { at += 1 } else { at = skip_digits(json, at) }
+    if byte_at(json, at) == '.' {
+        at += 1
+        if !is_digit(byte_at(json, at)) { fail invalid(byte_at(json, at), "after decimal point in numeric literal") }
+        at = skip_digits(json, at)
+    }
+    if lower(byte_at(json, at)) == 'e' {
+        at += 1
+        if byte_at(json, at) == '+' || byte_at(json, at) == '-' { at += 1 }
+        if !is_digit(byte_at(json, at)) { fail invalid(byte_at(json, at), "in exponent of numeric literal") }
+        at = skip_digits(json, at)
+    }
+    at
+}
+
+priv fn skip_digits(json: [u8], from: u64) -> u64 {
+    let at = from
+    while at < json.len() && is_digit(json[at]) { at += 1 }
+    at
+}
+
+/// Go shows the byte as the character with that number: byte 0xc3 is `'Ã'`.
+priv fn invalid(c: u8, place: str) -> BadBody {
+    let shown: Vec<u8> = []
+    push_char(mut shown, c.to_u32())
+    let quoted = quote(shown)
+    let inner = match c {
+        '\'' => "\\'",
+        '"' => "\"",
+        _ => quoted[1..quoted.len() - 1].clone(),
+    }
+    BadBody { message: "invalid character '$inner' $place" }
+}
+
+// Forms.
+
+/// The last value of a repeated key counts, or all of them for a list. Keys match the Go field
+/// name, ignoring case; `tags[]` is `tags`.
+///
+/// If several values are wrong, Go names any one of them; this names the first in the order of `fields`.
+priv fn decode_form(body: [u8], fields: [BodyField], mut values: [BodyValue]) fails { BadBody } {
+    let keys: Vec<str> = []
+    let texts: Vec<str> = []
+    let from: u64 = 0
+    while from < body.len() {
+        let end = from
+        while end < body.len() && body[end] != '&' { end += 1 }
+        let equals = from
+        while equals < end && body[equals] != '=' { equals += 1 }
+        keys.push(plain_key(form_text(body[from..equals]))?)
+        texts.push(form_text(body[std.num.min(equals + 1, end)..end]))
+        from = end + 1
+    }
+
+    let problems: Vec<str> = []
+    for i in 0..fields.len() {
+        let list: Vec<str> = []
+        let last: Option<u64> = .None
+        for k in 0..keys.len() {
+            if !json_key_matches(std.bytes.of_str(keys[k]), std.bytes.of_str(fields[i].go_name)) { continue }
+            list.push(texts[k].clone())
+            last = .Some(k)
+        }
+        let .Some(k) = last else { continue }
+        if fields[i].form == .Optional {
+            problems.push("schema: converter not found for api.optionalField[${type_name(fields[i].kind)}]")
+        } else if form_value(fields[i].kind, texts[k], list) is .Some(v) {
+            values[i] = v.clone()
+        } else {
+            problems.push("schema: error converting value for ${quote(std.bytes.of_str(keys[k]))}")
+        }
+    }
+    if problems.is_empty() { return }
+    let more = match problems.len() {
+        1 => "",
+        2 => " (and 1 other error)",
+        n => " (and ${n - 1} other errors)",
+    }
+    fail BadBody { message: "failed to decode: ${problems[0]}$more" }
+}
+
+priv fn form_value(kind: FieldKind, text: str, all: Vec<str>) -> Option<BodyValue> {
+    match kind {
+        .Str => .Some(.Str(text.clone())),
+        .StrList => .Some(.List(all.clone())),
+        .Int | .Int64 => {
+            if text.is_empty() { return .Some(.Int(0)) }
+            if parse_go_int(text) is .Some(v) { .Some(.Int(v)) } else { .None }
+        }
+        .Bool => match text {
+            "" | "0" | "f" | "F" | "false" | "False" | "FALSE" => .Some(.Bool(false)),
+            "on" | "1" | "t" | "T" | "true" | "True" | "TRUE" => .Some(.Bool(true)),
+            _ => .None,
+        },
+    }
+}
+
+/// `a[b]` is `a.b`, and `a[]` is `a`.
+priv fn plain_key(key: str) -> str fails { BadBody } {
+    if !key.contains("[") { return key.clone() }
+    let out: Vec<u8> = []
+    let depth: u64 = 0
+    for i in 0..key.len() {
+        match key.byte(i) {
+            '[' => {
+                depth += 1
+                if i + 1 < key.len() && key.byte(i + 1) != ']' { out.push('.') }
+            }
+            ']' => {
+                if depth == 0 { fail BadBody { message: "unmatched brackets" } }
+                depth -= 1
+            }
+            c => out.push(c),
+        }
+    }
+    if depth > 0 { fail BadBody { message: "unmatched brackets" } }
+    std.text.from_utf8_lossy(out)
+}
+
+/// `+` is a space and `%41` is `A`. A `%` without two hex digits stays. Bytes that are not valid
+/// UTF-8 become U+FFFD; Go keeps them.
+priv fn form_text(raw: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '%' && i + 2 < raw.len() && hex_digit(raw[i + 1]) is .Some(high) && hex_digit(raw[i + 2]) is .Some(low) {
+            out.push(high * 16 + low)
+            i += 3
+        } else {
+            out.push(if raw[i] == '+' { ' ' } else { raw[i] })
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    let l = lower(c)
+    if is_digit(c) { .Some(c - '0') } else if l >= 'a' && l <= 'f' { .Some(l - 'a' + 10) } else { .None }
+}
