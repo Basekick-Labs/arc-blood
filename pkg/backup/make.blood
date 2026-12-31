@@ -161,8 +161,8 @@ priv fn make(w: Wanted, s: Settings, waits: Waits, version: str, end: u64)
 }
 
 /// Keeps compactions, deletes, retention and the publishing of continuous queries away.
-priv fn hold_files(waits: Waits, end: u64) -> compaction.Hold needs { compaction.FileLocks, std.sys.Clock } fails { CannotBackUp } {
-    compaction.FileLocks.hold("", at_most(waits.hold, end)) catch {
+priv fn hold_files(wait: std.time.Duration, end: u64) -> compaction.Hold needs { compaction.FileLocks, std.sys.Clock } fails { CannotBackUp } {
+    compaction.FileLocks.hold("", at_most(wait, end)) catch {
         compaction.Busy { reason, .. } => fail CannotBackUp { text: "compaction, a delete or retention did not end in time: $reason" }
         std.tasks.Cancelled {} => fail CannotBackUp { text: "the server stops" }
     }
@@ -171,21 +171,15 @@ priv fn hold_files(waits: Waits, end: u64) -> compaction.Hold needs { compaction
 priv fn copy_data(w: Wanted, waits: Waits, end: u64) -> (Taken, Vec<Copied>)
     needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, ingest.Buffer, ingest.Schemas, Operations, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { CannotBackUp }
 {
-    let hold = hold_files(waits, end)?
-    let (t, copied) = {
+    let hold = hold_files(waits.hold, end)?
+    let (t, copied): (Taken, Vec<Copied>) = {
         defer compaction.FileLocks.release(move hold)
-        take_data(hold, w, waits, end)?
+        let t = take(hold, w, waits, end)?
+        // Without links only the hold keeps the files.
+        let copied: Vec<Copied> = if t.linked { [] } else { copy_all(w.id, t, end)? }
+        (t, copied)
     }
     if t.linked { copied = copy_all(w.id, t, end)? }
-    (t, copied)
-}
-
-/// Without links only the hold keeps the files, so then they are copied here.
-priv fn take_data(hold: compaction.Hold, w: Wanted, waits: Waits, end: u64) -> (Taken, Vec<Copied>)
-    needs { storage.Storage, compaction.OpenJobs, ingest.Buffer, ingest.Schemas, Operations, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { CannotBackUp }
-{
-    let t = take(hold, w, waits, end)?
-    let copied: Vec<Copied> = if t.linked { [] } else { copy_all(w.id, t, end)? }
     (t, copied)
 }
 
@@ -197,31 +191,58 @@ priv fn copy_with_db(w: Wanted, real: str, waits: Waits, end: u64) -> (Taken, Ve
     fails { CannotBackUp, sql.Error, std.sys.IoError }
 {
     let until = std.num.min(end, std.sys.Clock.now().saturating_add(waits.runs.ns.to_u64()))
-    let why = ""
+    // Why a run is not published, from the last try. `published`: that try had no problem.
+    let (why, published) = ("", false)
     loop {
+        if std.tasks.scope_cancelled() { fail CannotBackUp { text: "the server stops" } }
+        if !published && !why.is_empty() && std.sys.Clock.now() >= until { fail lacks_rows(why) }
+        if halt(end) is .Some(text) { fail if why.is_empty() { CannotBackUp { text } } else { lacks_rows(why) } }
         let db = DbState { image: .None, transaction: .None }
         let got: Option<(Taken, Vec<Copied>)> = .None
         {
-            let hold = hold_files(waits, end)?
+            let hold = hold_files(waits.hold, if why.is_empty() { end } else { until }) catch { e => if why.is_empty() || std.tasks.scope_cancelled() { fail e } else { fail lacks_rows(why) } }
             defer compaction.FileLocks.release(move hold)
             db = take_db(IMAGE_LIMIT)?
             // After the state was taken: what is noted in it is still noted now.
-            if !UnpublishedRuns.any(w.databases)? { got = .Some(take_data(hold, w, waits, end)?) }
+            if !UnpublishedRuns.any(w.databases)? {
+                let t = take(hold, w, waits, end)?
+                let copied: Vec<Copied> = []
+                if !t.linked {
+                    // Only the hold keeps the files. `arc.db` goes first: an open transaction lets the log of SQLite grow.
+                    write_db(w.id, real, move db, { || halt(end) })?
+                    db = DbState { image: .None, transaction: .None }
+                    copied = copy_all(w.id, t, end)?
+                }
+                got = .Some((t, copied))
+            }
         }
         if move got is .Some((t, copied)) {
-            write_db(w.id, real, move db, { || halt(end) })?
-            if t.linked { copied = copy_all(w.id, t, end)? }
+            if t.linked {
+                write_db(w.id, real, move db, { || halt(end) })?
+                copied = copy_all(w.id, t, end)?
+            }
             return (t, copied)
         }
         drop_db(move db)
-        // The reason of the last try, and not that no time was left for another one.
-        if !why.is_empty() && std.sys.Clock.now() >= until { fail CannotBackUp { text: "$why. A backup would lack them. The next run of the query and the next start of Arc try again; a backup without arc.db (include_metadata=false) can be made now" } }
+        // Its rows are there, but a restored server would take them for lost.
+        if published {
+            why = "a run of a continuous query is published, but its note in arc.db cannot be removed; the log says why"
+            pause(until)?
+        }
         // Without the hold, because it takes the lock of the destination.
-        why = UnpublishedRuns.publish(w.databases, until)
-        if why.is_empty() { continue }
-        if std.tasks.scope_cancelled() { fail CannotBackUp { text: "the server stops" } }
-        std.tasks.sleep(at_most(std.time.millis(500), until)) catch { _ => fail CannotBackUp { text: "the server stops" } };
+        let told = UnpublishedRuns.publish(w.databases, until)
+        published = told.is_empty() && !published
+        if !told.is_empty() { why = told; pause(until)? }
     }
+}
+
+priv fn lacks_rows(why: str) -> CannotBackUp {
+    CannotBackUp { text: "$why. A backup would lack rows. The next run of the query and the next start of Arc try again; a backup without arc.db (include_metadata=false) can be made now" }
+}
+
+/// Between two tries.
+priv fn pause(until: u64) needs { std.sys.Clock, std.tasks.Tasks } fails { CannotBackUp } {
+    std.tasks.sleep(at_most(std.time.millis(500), until)) catch { _ => fail CannotBackUp { text: "the server stops" } };
 }
 
 /// `wait`, or what is left until `end`.
