@@ -1,13 +1,16 @@
 namespace query
 
 /// What the query routes need to run. Every task may use it.
-@derive(Copy)
 pub struct Engine {
     pub db: duckdb.Db
     /// `query.timeout`; zero or less means no limit.
     pub timeout: std.time.Duration
     /// `query.max_sql_length`, in bytes.
     pub max_sql_length: u64
+    /// Room for the check of long statements, in bytes.
+    check_room: std.sync.Semaphore = std.sync.Semaphore.new(CHECK_ROOM)
+    /// Held by the one statement that waits for room.
+    check_turn: std.sync.Semaphore = std.sync.Semaphore.new(1)
 }
 
 const QUERY: u32 = 500
@@ -70,7 +73,7 @@ fn run_query(engine: Engine, mut req: server.Request, started: Started) -> serve
     }
     let cancel = req.cancel.share()
     defer cancel.release()
-    match try answer(engine.db, mut req, statement, engine.timeout, cancel, started) {
+    match try answer(engine, mut req, statement, cancel, started) {
         .Ok(response) => response,
         .Err(e) => match e.kind {
             .Timeout => failed(504, "Query timed out", started),
@@ -115,11 +118,11 @@ fn vanished(started: Started) -> server.Response needs { duckdb.Native } {
 
 /// Runs a checked statement and sends its rows as they are read. Until the first rows are known to be
 /// good, a failure still has its own status.
-fn answer(db: duckdb.Db, mut req: server.Request, statement: Statement, timeout: std.time.Duration, cancel: server.Cancel, started: Started) -> server.Response needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
-    if started.wire == .MsgPack { return answer_packed(db, mut req, statement, timeout, cancel, started)? }
-    let conn = duckdb.acquire_until(db, left(timeout, started), || -> bool { cancel.reason() is .Some(_) })?
+fn answer(engine: Engine, mut req: server.Request, statement: Statement, cancel: server.Cancel, started: Started) -> server.Response needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    if started.wire == .MsgPack { return answer_packed(engine, mut req, statement, cancel, started)? }
+    let conn = checked_connection(engine, statement, { => left(engine.timeout, started) }, || -> bool { cancel.reason() is .Some(_) })?
     defer duckdb.release(move conn)
-    let rows = run_checked(conn, statement, { => left(timeout, started) }, || -> bool { cancel.reason() is .Some(_) })?
+    let rows = duckdb.query_until(conn, statement.sql, left(engine.timeout, started), || -> bool { cancel.reason() is .Some(_) })?
     defer duckdb.free(move rows)
     if without_encoder(rows.columns) is .Some(refusal) {
         let (status, why) = refusal
@@ -135,7 +138,7 @@ fn answer(db: duckdb.Db, mut req: server.Request, statement: Statement, timeout:
     let head = server.Response.json(200, out)
     head.add_header("Vary", "Accept-Encoding")
     let w = req.stream(move head, [])
-    let whole = send_rows(rows.columns, move first, started, { => try duckdb.next(rows) }, { => reason_to_stop(timeout, cancel, started) }, { text => (try send_text(mut w, text)) is .Ok(_) })
+    let whole = send_rows(rows.columns, move first, started, { => try duckdb.next(rows) }, { => reason_to_stop(engine.timeout, cancel, started) }, { text => (try send_text(mut w, text)) is .Ok(_) })
     if whole { w.finish([]) } else { w.abort() }
 }
 
@@ -201,16 +204,16 @@ const MSGPACK: str = "application/msgpack"
 
 /// The MessagePack answer. Each column stands whole in it, after its length, so all rows are read
 /// before the first byte is sent, as in Go Arc. A failure in any row then has its own status.
-fn answer_packed(db: duckdb.Db, mut req: server.Request, statement: Statement, timeout: std.time.Duration, cancel: server.Cancel, started: Started) -> server.Response needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+fn answer_packed(engine: Engine, mut req: server.Request, statement: Statement, cancel: server.Cancel, started: Started) -> server.Response needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
     // The connection is free again before anything is sent.
-    let packed = match pack_answer(db, statement, timeout, cancel, started)? {
+    let packed = match pack_answer(engine, statement, cancel, started)? {
         .Ok(all) => all,
         .Err(refusal) => return failed(refusal.status, refusal.why, started),
     }
     let head = server.Response.bytes(200, MSGPACK, packed.head.clone())
     head.add_header("Vary", "Accept-Encoding")
     let w = req.stream(move head, [])
-    let whole = send_packed(packed, started, { => reason_to_stop(timeout, cancel, started) is .Some(_) }, { bytes => (try send_bytes(mut w, bytes)) is .Ok(_) })
+    let whole = send_packed(packed, started, { => reason_to_stop(engine.timeout, cancel, started) is .Some(_) }, { bytes => (try send_bytes(mut w, bytes)) is .Ok(_) })
     if whole { w.finish([]) } else { w.abort() }
 }
 
@@ -219,10 +222,10 @@ struct Packed { head: std.bytes.Bytes, columns: Vec<std.bytes.Bytes>, count: u64
 
 struct Refused { status: u16, why: str }
 
-fn pack_answer(db: duckdb.Db, statement: Statement, timeout: std.time.Duration, cancel: server.Cancel, started: Started) -> Result<Packed, Refused> needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
-    let conn = duckdb.acquire_until(db, left(timeout, started), || -> bool { cancel.reason() is .Some(_) })?
+fn pack_answer(engine: Engine, statement: Statement, cancel: server.Cancel, started: Started) -> Result<Packed, Refused> needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let conn = checked_connection(engine, statement, { => left(engine.timeout, started) }, || -> bool { cancel.reason() is .Some(_) })?
     defer duckdb.release(move conn)
-    let rows = run_checked(conn, statement, { => left(timeout, started) }, || -> bool { cancel.reason() is .Some(_) })?
+    let rows = duckdb.query_until(conn, statement.sql, left(engine.timeout, started), || -> bool { cancel.reason() is .Some(_) })?
     defer duckdb.free(move rows)
     if without_encoder(rows.columns) is .Some(refusal) {
         let (status, why) = refusal
@@ -230,7 +233,7 @@ fn pack_answer(db: duckdb.Db, statement: Statement, timeout: std.time.Duration, 
     }
     pack_rows(rows.columns, { => try duckdb.next(rows) }, { =>
         if cancel.reason() is .Some(_) { return Option<duckdb.Kind>.Some(.Cancelled) }
-        if left(timeout, started) is .For(rest) && rest.ns <= 0 { return .Some(.Timeout) }
+        if left(engine.timeout, started) is .For(rest) && rest.ns <= 0 { return .Some(.Timeout) }
         .None
     })?
 }

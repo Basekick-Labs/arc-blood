@@ -1,33 +1,75 @@
 namespace query
 
-/// Runs a statement after `check_tables` passed it, on the same text. All client SQL that gives rows
-/// goes through here. `limit` is asked before each step for the time that is left.
+/// Runs a statement after `check_tables` passed it, on the same text. For units that run client SQL on
+/// a connection of their own; the query routes use `checked_connection`.
+/// `limit` is asked before each step for the time that is left.
 pub fn run_checked(conn: duckdb.Conn, statement: Statement, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Rows needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
-    check_tables(conn, statement.sql, statement.files, limit())?
+    check_tables(conn, statement.sql, statement.files, limit, stop)?
     duckdb.query_until(conn, statement.sql, limit(), stop)?
+}
+
+/// A statement longer than this takes its length from `Engine.check_room` while it is checked. It is
+/// the default of `query.max_sql_length`; Arc's rewriting can make a shorter one from a client this long.
+const LONG_STATEMENT: u64 = 10_000
+/// The bytes of long statements that are checked at once: many small ones, or a single one of this
+/// length or more. A check needs up to about 1400 times the length in memory.
+const CHECK_ROOM: u64 = 1_048_576
+
+/// A connection on which `check_tables` passed the statement: run exactly this text next. A long
+/// statement waits for its room before it takes a connection, so that short ones still get one.
+fn checked_connection(engine: Engine, statement: Statement, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Conn needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    if statement.sql.len <= LONG_STATEMENT { return connect_and_check(engine.db, statement, limit, stop)? }
+    let room = std.num.min(statement.sql.len, CHECK_ROOM)
+    // One at a time waits for room, so that a large one is not passed by smaller ones for ever.
+    take(engine.check_turn, 1, limit, stop)?
+    try { take(engine.check_room, room, limit, stop)? } catch { e => {
+        engine.check_turn.release(1)
+        fail e
+    } }
+    engine.check_turn.release(1)
+    defer engine.check_room.release(room)
+    connect_and_check(engine.db, statement, limit, stop)?
+}
+
+fn take(from: std.sync.Semaphore, n: u64, limit: || -> duckdb.Limit, stop: || -> bool from {}) needs { duckdb.Native } fails { duckdb.Error } {
+    while !from.acquire_timeout(n, std.time.millis(100)) {
+        if duckdb.ended(limit(), stop) is .Some(why) { fail why }
+    }
+}
+
+fn connect_and_check(db: duckdb.Db, statement: Statement, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Conn needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let conn = duckdb.acquire_until(db, limit(), stop)?
+    match try check_tables(conn, statement.sql, statement.files, limit, stop) {
+        .Ok(_) => conn,
+        .Err(e) => {
+            duckdb.release(move conn)
+            fail e
+        },
+    }
 }
 
 /// Checks the tables of `sql` against DuckDB's parser: every source of rows must be one that
 /// `arc_sql.check_tree` knows. It takes the exact text that DuckDB will run, after all rewriting, and
 /// nothing may change it afterwards. `files` are the paths which that rewriting wrote for tables that
 /// the caller may read. Fails with an error in DuckDB's form, for the same handling as one from
-/// running the statement.
-pub fn check_tables(conn: duckdb.Conn, sql: str, files: Vec<str>, limit: duckdb.Limit) needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
-    if passes(conn, sql, files, limit)? { return }
+/// running the statement. The limit and `stop` count for all of it.
+pub fn check_tables(conn: duckdb.Conn, sql: str, files: Vec<str>, limit: || -> duckdb.Limit, stop: || -> bool from {}) needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    if passes(conn, sql, files, limit, stop)? { return }
     // There is no tree. It can be an EXPLAIN, whose statement is checked, and then a PIVOT without a
     // list, whose source is checked.
     let text = sql.clone()
     if arc_sql.explained(sql) is .Some(statement) {
-        if passes(conn, statement, files, limit)? { return }
+        if passes(conn, statement, files, limit, stop)? { return }
         text = statement
     }
-    if arc_sql.pivot_source(text) is .Some(source) && passes(conn, source, files, limit)? { return }
+    if arc_sql.pivot_source(text) is .Some(source) && passes(conn, source, files, limit, stop)? { return }
     fail duckdb.Error.of("Binder Error: this form of statement is not allowed; a PIVOT without an IN list must be the whole statement, without a query or a set operation after ON")
 }
 
 /// False when DuckDB makes no tree of the text.
-fn passes(conn: duckdb.Conn, sql: str, files: Vec<str>, limit: duckdb.Limit) -> bool needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
-    match arc_sql.check_tree(syntax_tree(conn, sql, limit)?, files) {
+fn passes(conn: duckdb.Conn, sql: str, files: Vec<str>, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> bool needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    match arc_sql.check_tree(syntax_tree(conn, sql, limit(), stop)?, files, { => duckdb.ended(limit(), stop) is .Some(_) }) {
+        .Stopped => fail duckdb.ended(limit(), stop) ?? duckdb.Error.of("Interrupt Error: the check of the statement ended early"),
         .Allowed => true,
         .NoTree => false,
         .Refused { why } => fail duckdb.Error.of(why.clone()),
@@ -36,8 +78,8 @@ fn passes(conn: duckdb.Conn, sql: str, files: Vec<str>, limit: duckdb.Limit) -> 
 }
 
 /// What `json_serialize_sql` makes of a text. It parses, and neither looks up nor opens anything.
-fn syntax_tree(conn: duckdb.Conn, sql: str, limit: duckdb.Limit) -> str needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
-    let rows = duckdb.query(conn, "SELECT json_serialize_sql('${sql.replace("'", "''")}')::VARCHAR", limit)?
+fn syntax_tree(conn: duckdb.Conn, sql: str, limit: duckdb.Limit, stop: || -> bool from {}) -> str needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let rows = duckdb.query_until(conn, "SELECT json_serialize_sql('${sql.replace("'", "''")}')::VARCHAR", limit, stop)?
     defer duckdb.free(move rows)
     let .Some(chunk) = duckdb.next(rows)? else { return "" }
     if chunk.columns[0].data is .Text { offsets, bytes } { std.text.from_utf8_lossy(text_at(offsets, bytes, 0)) } else { "" }
