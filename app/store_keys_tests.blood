@@ -1,0 +1,86 @@
+namespace arc
+
+priv layer Said(out: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if level == .Debug { return }
+        let line = msg.clone()
+        for f in fields { if f is .Str(name, v) { line.push(" $name=$v") } }
+        out.with_mutex { mut o => o.push(line.clone()) }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move _open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move _open) }
+}
+
+/// The sources in these tests ask nobody.
+priv layer NoRequests: http.Client {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { fail http.ClientError.Request { method: req.method, url: "", kind: .Cancelled } }
+    fn read_body(mut _handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.ClientBodyChunk { data: [], done: true } }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { let _ = http.BodyHandle.unpack(http.next_client_issuer(), move handle) }
+    fn execute_all(_reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { [] }
+}
+
+priv fn some_keys(name: str) -> arc_s3.Credentials { arc_s3.Credentials { key_id: "${name}CANARY", secret: "SECRETCANARY", token: "TOKENCANARY" } }
+
+priv fn seconds_from_now(s: i64) -> Option<i64> needs { std.sys.Clock } { .Some(std.sys.Clock.wall().ns + s * 1_000_000_000) }
+
+test "DuckDB gets new keys before the writes, and when it refuses them both keep the old ones" {
+    let lines: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move lines)
+    provide { std.sys.Clock.Live, std.sys.MemFs(), std.tasks.PoolTasks, Said(lines), NoRequests } {
+        let keys = std.sync.Shared.new_mutex(arc_s3.Renewal.new("x", arc_s3.Found { keys: some_keys("OLD"), until: seconds_from_now(4) }, 0))
+        defer std.sync.Shared.release_mutex(move keys)
+        let used: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+        defer std.sync.Shared.release_mutex(move used)
+        scope {
+            // It ends by itself, because the new keys never do.
+            renew_keys(keys, .Profile { keys: some_keys("NEW") }, std.tasks.scope_token()) { c =>
+                let now = keys.with_mutex { k => k.keys().key_id }
+                used.with_mutex { mut u =>
+                    u.push("$now ${c.key_id}")
+                    if u.len() == 1 { .Some("no") } else { .None }
+                }
+            }
+        }
+        assert used.with_mutex({ u => u.clone() }) == ["OLDCANARY NEWCANARY", "OLDCANARY NEWCANARY"]
+        assert keys.with_mutex({ k => k.keys().key_id }) == "NEWCANARY"
+        let all = lines.with_mutex { l => l.clone() }
+        assert all.len() == 2 && all[0].starts_with("Cannot renew the keys") && all[1].contains("are good again") && !std.text.join(all, " ").contains("CANARY")
+    }
+}
+
+test "keys that end without new ones are told once" {
+    let lines: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move lines)
+    provide { std.sys.Clock.Live, std.sys.MemFs(), std.tasks.PoolTasks, Said(lines), NoRequests } {
+        let source = arc_s3.Source.Container { url: "http://localhost/", secret: "", secret_file: "/none" }
+        let keys = std.sync.Shared.new_mutex(arc_s3.Renewal.new("x", arc_s3.Found { keys: some_keys("OLD"), until: seconds_from_now(3) }, 0))
+        defer std.sync.Shared.release_mutex(move keys)
+        let done = std.sync.Atomic.new<bool>(false)
+        scope {
+            let task = fork {
+                scope { renew_keys(keys, source, std.tasks.scope_token()) { _ => .None } }
+                done.store(true, .SeqCst)
+            }
+            while keys.with_mutex({ k => k.state(std.sys.Clock.wall().ns) }) != .Expired || lines.with_mutex({ l => l.len() }) < 2 { let _ = std.tasks.scope_token().wait_timeout(50_000_000) }
+            assert !done.load(.SeqCst)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok<()>(move task)
+        }
+        let all = lines.with_mutex { l => l.clone() }
+        assert all.len() == 2 && all[0].starts_with("Cannot renew the keys") && all[0].contains("/none") && all[1].contains("have ended and there are no new ones")
+    }
+}
+
+test "a source that fails for good ends the start at once, and the text names all of them" {
+    provide { std.sys.Clock.Live, std.sys.MemFs(), std.tasks.PoolTasks, std.Log.Null, NoRequests } {
+        std.sys.Fs.make_dir_all("/dir")?
+        let choice = arc_s3.KeyChoice { source: .Container { url: "http://localhost/", secret: "", secret_file: "/dir" }, passed: ["one is not set", "two is not set"] }
+        let text = match move (try first_keys(choice, 60_000_000_000)) { .Ok(_) => "", .Err(CannotStart { text }) => text.clone() }
+        assert text.contains("neither in the settings nor in AWS_ACCESS_KEY_ID") && text.contains("one is not set; two is not set; CredentialsEndpointProvider: /dir is not a file")
+        // One that may come up is asked until the time is over.
+        let later = arc_s3.KeyChoice { source: .Container { url: "http://localhost/", secret: "", secret_file: "/late" }, passed: [] }
+        let began = std.sys.Clock.now()
+        assert (try first_keys(later, 1_500_000_000)) is .Err(_) && std.sys.Clock.now() - began >= 1_500_000_000
+    }
+}

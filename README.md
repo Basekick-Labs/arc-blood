@@ -19,7 +19,7 @@ A feature counts as working only when the conformance tests get the same answers
 | Enterprise license | In progress: a license file is loaded; no activation with `license.key`, and `max_cores` limits only the threads for queries |
 | Line protocol and MessagePack ingestion | In progress: line protocol and MessagePack writes, with decimal columns; no reading of the memory limit of the process |
 | Queries: JSON, MessagePack, Arrow | In progress: `POST /api/v1/query`, `/msgpack`, `/arrow` and `/estimate`, the measurement and schema routes; running queries can be listed and cancelled with a license; answers compressed with gzip or zstd; files outside the times of a query are left out; no schema rebuild |
-| Local storage, then S3, Azure and GCS | In progress: local storage, and S3 with fixed keys for a single server, without deletes of rows there ([spec](docs/spec/storage.md)) |
+| Local storage, then S3, Azure and GCS | In progress: local storage, and S3 for a single server, without deletes of rows there ([spec](docs/spec/storage.md)) |
 | Write-ahead log | Works: writes, recovery, maintenance, free disk space, metrics |
 | Compaction | Works: hourly and daily files, both schedules, and the routes to start and follow a cycle; S3 works too |
 | Databases, delete, retention, continuous queries | In progress: databases, retention policies and continuous queries; an administrator can delete a database, delete rows, and run a retention policy or a continuous query; nothing runs by itself yet |
@@ -28,7 +28,7 @@ A feature counts as working only when the conformance tests get the same answers
 | Backup | In progress: backups while the server goes on, to a local directory; restoring them needs Go Arc for now |
 | Iceberg | In progress: the table format, file entries and commits; not in the server yet |
 | Audit log (Enterprise) | Works over HTTP |
-| Cold storage tiering (Enterprise) | In progress: policies for each database, the list of files and scans; no files are moved yet |
+| Cold storage tiering (Enterprise) | In progress: policies for each database, the list of files, scans, and queries that read cold files; a server cannot open a cold store yet, and no files are moved |
 | Query governance (Enterprise) | In progress: limits per token and the routes for them; not in the server yet |
 | RBAC (Enterprise) | Started; not in the server yet |
 | Clustering, Flight SQL, edge sync | Not planned: this port is a single server with the HTTP API. Switching one of them on stops the start |
