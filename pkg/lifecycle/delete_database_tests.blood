@@ -49,6 +49,7 @@ fn shown_files(state: std.sync.Shared<std.sync.Mutex<Bin>>, prefix: str) -> Vec<
 layer Store.Bin(state: std.sync.Shared<std.sync.Mutex<Bin>>): Store needs { std.sys.Clock } {
     fn exists(key: str, deadline: u64) -> bool fails { StoreError } {
         check(state, "exists", deadline)?
+        check(state, "exists $key", deadline)?
         state.with_mutex { b => b.keys.contains(key) }
     }
     fn list_dirs(prefix: str, deadline: u64) -> Vec<str> fails { StoreError } {
@@ -72,7 +73,13 @@ layer Store.Bin(state: std.sync.Shared<std.sync.Mutex<Bin>>): Store needs { std.
         !shown_files(state, prefix).is_empty()
     }
     fn read(_key: str, _deadline: u64) -> Vec<u8> fails { StoreError } { fail oops("not read here") }
-    fn write(_key: str, _bytes: [u8], _deadline: u64) fails { StoreError } { assert false }
+    fn write(key: str, _bytes: [u8], deadline: u64) fails { StoreError } {
+        check(state, "write", deadline)?
+        state.with_mutex { mut b =>
+            b.log.push("write $key")
+            b.keys.push(key.clone())
+        }
+    }
     fn delete(key: str, deadline: u64) fails { StoreError } {
         check(state, "delete", deadline)?
         change(state, "delete", key)?
@@ -178,7 +185,7 @@ test "refusals come in Go Arc's order and change nothing" { provide { std.sys.Me
         let (answer, left, log) = run_delete(bin(["d/m/a.parquet", "_schema/d/m.parquet"]), name, confirm, on)
         assert answer == want
         assert left == ["d/m/a.parquet", "_schema/d/m.parquet"]
-        for step in log { assert step.starts_with("rmdir ") }
+        for step in log { assert step.starts_with("rmdir ") || step.contains("seal ") }
     }
 } }
 
@@ -193,9 +200,11 @@ test "files that another task has locked are not deleted" { provide { std.sys.Me
 } }
 
 test "a database that is not there is a 404, and its empty directories go" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
-    let (answer, left, log) = run_delete(bin(["d/m/2026/", "_compaction_state/hot/d/", "e/"]))
+    let (answer, left, log) = run_delete(bin(["d/m/2026/", "_compaction_state/hot/d/", "e/", "_schema/d/m.parquet", "_schema/e/m.parquet"]))
     assert answer == r#"404 {"error":"Database 'd' not found"}"#
-    assert left == ["e/"] && !log.contains("seal d")
+    // Column types too, which retention leaves: the next database of this name must not get them.
+    assert left == ["e/", "_schema/e/m.parquet"]
+    assert log[0] == "seal d" && log[log.len() - 1] == "unseal true"
 } }
 
 test "rows still in memory go with the database" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
@@ -203,6 +212,11 @@ test "rows still in memory go with the database" { provide { std.sys.MemFs, std.
     b.broken = ["rows"]
     let (answer, left, _) = run_delete(move b)
     assert answer == success(3, 2) && left.is_empty()
+    // Also when no file of it was ever stored.
+    let b = bin([])
+    b.broken = ["rows"]
+    let (answer, left, _) = run_delete(move b)
+    assert answer == success(2, 1) && left.is_empty()
 } }
 
 test "when rows cannot be stored first, nothing is deleted" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
@@ -240,7 +254,8 @@ test "only data files and the marker decide whether the delete worked" { provide
     b.stuck = ["d/.arc-database"]
     let (answer, left, log) = run_delete(move b)
     assert answer == r#"500 {"deleted_count":0,"error":"Partial deletion - some files could not be deleted","errors":["d/.arc-database: failed to delete file: remove /s/d/.arc-database: permission denied"]}"#
-    assert left.len() == 1 && log[log.len() - 1] == "unseal false"
+    // The column types were deleted before it, so ingest must not count on them.
+    assert left.len() == 1 && log[log.len() - 1] == "unseal true"
     // A file no key can name stays, and the delete still counts.
     let (answer, left, _) = run_delete(bin(["d/m/a.parquet", "d/.DS_Store"]))
     assert answer == success(2, 1) && left == ["d/.DS_Store"]
@@ -281,7 +296,7 @@ test "a server that stops leaves a database that a second delete finishes" { pro
     // Unfinished uploads are left for the second delete too.
     let staged = bin(["d/a/1.parquet", "d/a/2.parquet", "d/a/3.parquet.part"])
     staged.stop_at = "delete d/a/1.parquet"
-    assert run_delete(move staged).1 == ["d/a/2.parquet", "d/a/3.parquet.part"]
+    assert run_delete(move staged).1 == ["d/a/2.parquet", "d/a/3.parquet.part", "d/.arc-database"]
     // After the last file there is nothing worth stopping for.
     let last = bin(keys)
     last.stop_at = "delete d/a/3.parquet"
@@ -295,7 +310,7 @@ test "a delete has 30 seconds for each file, and two more" { provide { std.sys.M
     let b = bin(["d/a/1.parquet", "d/a/2.parquet"])
     b.slow_ns = 61_000_000_000
     let (answer, left, _) = run_delete(move b)
-    assert answer.contains("d/.arc-database: context deadline exceeded") && left.is_empty()
+    assert answer.contains("d/.arc-database: context deadline exceeded") && left == ["d/.arc-database"]
 } }
 
 test "the answer names what outside this server uses the files" {
@@ -320,9 +335,47 @@ test "column types go in every spelling that is not a database of its own" { pro
     assert left == ["_schema/ABC/m.parquet", "ABC/m/a.parquet", "_schema/abcd/m.parquet"]
 } }
 
-test "column types that stay are not forgotten" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
-    let b = bin(["d/m/a.parquet", "_schema/d/m.parquet"])
-    b.stuck = ["_schema/d/m.parquet"]
-    let (_, _, log) = run_delete(move b)
-    assert log[log.len() - 1] == "unseal false"
+test "column types of another database stay when it is unclear whether it exists" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
+    let b = bin(["abc/m/a.parquet", "_schema/abc/m.parquet", "_schema/ABC/m.parquet"])
+    b.broken = ["exists ABC/.arc-database"]
+    assert run_delete(move b, "abc").1 == ["_schema/ABC/m.parquet"]
+    // On a volume where both names are one directory, `D` cannot be another database.
+    let b = bin(["d/m/a.parquet", "_schema/D/m.parquet"])
+    b.broken = ["exists D/.arc-database"]
+    assert run_delete(move b).1.is_empty()
 } }
+
+test "a database without a marker gets one before its first file goes" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
+    let keys = ["d/m/a.parquet", "d/m/b.parquet", "_schema/d/m.parquet"]
+    let (_, _, log) = run_delete(bin(keys))
+    assert log[..4] == ["seal d", "write d/.arc-database", "delete d/m/a.parquet", "delete d/m/b.parquet"]
+    // Wherever it ends, what is left is a database or nothing.
+    for broken in ["d/m/a.parquet", "d/m/b.parquet", "d/.arc-database"] {
+        let b = bin(keys)
+        b.stuck = [broken.clone()]
+        let (answer, left, _) = run_delete(move b)
+        assert answer.starts_with("500 ") && left.contains("d/.arc-database")
+        let (again, left, _) = run_delete(bin(left))
+        assert again.starts_with("200 ") && left.is_empty()
+    }
+    // A full disk does not prevent the delete.
+    let full = bin(keys)
+    full.broken = ["write"]
+    let (answer, left, _) = run_delete(move full)
+    assert answer == success(3, 2) && left.is_empty()
+} }
+
+test "a lock that cannot be taken is no reason to show a path" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("arc-lifecycle-")?
+        defer dir.close() ?? ()
+        // A file where the directory should be.
+        std.sys.Fs.write("${dir.path()}/x", b"")?
+        let children = compaction.child_lock("${dir.path()}/x")
+        provide { compaction.FileLocks.Live(children.clone()) } {
+            let (answer, left, log) = run_delete(bin(["d/m/a.parquet"]))
+            assert answer.starts_with(r#"409 {"error":"database deletion rejected: the lock on the files cannot be taken; the server log says why"}"#)
+            assert left.len() == 1 && log.is_empty()
+        }
+    }
+}
