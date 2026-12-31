@@ -424,6 +424,18 @@ def streams():
         after = c.ask("/none")[0]
         ok(f"{method} {path}: headers first, then its handler, then the next request", first < 0.3 and after == 204 and time.time() - start > 0.38 and s.saw("stubborn was cancelled"), (status, first, after))
 
+    # The handler's end may be noticed before the start of its stream.
+    def heads():
+        c = Client(s.port, seconds=5)
+        for _ in range(3000):
+            if c.ask("/stream/0", method="HEAD", head_only=True)[0] != 200:
+                return
+        answered.append(c)
+
+    answered = []
+    join(together(*[heads] * 16))
+    ok("many short HEAD streams are all answered", len(answered) == 16, len(answered))
+
     stalled = []
     for _ in range(8):
         c = Client(s.port)
