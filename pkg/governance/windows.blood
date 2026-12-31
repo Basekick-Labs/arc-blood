@@ -1,0 +1,179 @@
+namespace governance
+
+// What a token has used of its limits. Every function gets the wall clock's time in nanoseconds since 1970.
+
+priv const SECOND: i64 = 1_000_000_000
+priv const MINUTE: i64 = 60 * SECOND
+priv const HOUR: i64 = 60 * MINUTE
+priv const DAY: i64 = 24 * HOUR
+
+const SLOTS: u64 = 60
+
+/// The queries of the last minute or hour, counted in [[SLOTS]] slots. A slot leaves the window as a whole.
+struct Window {
+    slot_ns: i64,
+    slots: Vec<i64>,
+    current: u64,
+    /// When the current slot began.
+    began: i64,
+    total: i64,
+}
+
+fn Window.new(length_ns: i64, now: i64) -> Window {
+    let slot_ns = length_ns / SLOTS.to_i64()
+    Window { slot_ns, slots: [0i64 for _ in 0..SLOTS], current: 0, began: start_of(now, slot_ns), total: 0 }
+}
+
+fn start_of(now: i64, step: i64) -> i64 { now.saturating_sub(now.rem_floor(step)) }
+
+/// Moves the window up to `now`. A clock that went back changes nothing.
+fn Window.advance(mut w: Window, now: i64) {
+    let began = start_of(now, w.slot_ns)
+    if began <= w.began { return }
+    let steps = began.saturating_sub(w.began) / w.slot_ns
+    if steps >= SLOTS.to_i64() {
+        for i in 0..SLOTS { w.slots[i] = 0 }
+        w.total = 0
+        w.current = 0
+    } else {
+        for _ in 0..steps {
+            w.current = (w.current + 1) % SLOTS
+            w.total -= w.slots[w.current]
+            w.slots[w.current] = 0
+        }
+    }
+    w.began = began
+}
+
+fn Window.record(mut w: Window) {
+    w.slots[w.current] += 1
+    w.total += 1
+}
+
+fn Window.remaining(w: Window, limit: i64) -> i64 { std.num.max(limit.saturating_sub(w.total), 0) }
+
+/// Seconds until a query fits under `limit`, which is above zero, or 0 when one fits now. Slots can be empty,
+/// and after a limit was lowered more than one of them has to leave, so it goes through them, the oldest first.
+fn Window.wait(w: Window, limit: i64, now: i64) -> i64 {
+    if w.total < limit { return 0 }
+    let held = w.total
+    let steps: u64 = 1
+    while steps < SLOTS {
+        held -= w.slots[(w.current + steps) % SLOTS]
+        if held < limit { break }
+        steps += 1
+    }
+    seconds_until(w.began.saturating_add(steps.to_i64() * w.slot_ns), now)
+}
+
+/// Whole seconds, rounded up, so that a client that waits for them is not early. At least 1.
+fn seconds_until(at: i64, now: i64) -> i64 {
+    let left = at.saturating_sub(now)
+    if left <= SECOND { return 1 }
+    (left - 1) / SECOND + 1
+}
+
+/// The queries of this hour and this day, in UTC.
+@derive(Copy)
+struct Quota { hour_used: i64, day_used: i64, hour_ends: i64, day_ends: i64 }
+
+fn Quota.new(now: i64) -> Quota { Quota { hour_used: 0, day_used: 0, hour_ends: next_of(now, HOUR), day_ends: next_of(now, DAY) } }
+
+fn next_of(now: i64, step: i64) -> i64 { start_of(now, step).saturating_add(step) }
+
+fn Quota.advance(mut q: Quota, now: i64) {
+    if now >= q.hour_ends { q.hour_used = 0; q.hour_ends = next_of(now, HOUR) }
+    if now >= q.day_ends { q.day_used = 0; q.day_ends = next_of(now, DAY) }
+}
+
+fn Quota.record(mut q: Quota) {
+    q.hour_used += 1
+    q.day_used += 1
+}
+
+/// Why no query fits, and the seconds to wait. The day comes first: it ends last.
+fn Quota.problem(q: Quota, per_hour: i64, per_day: i64, now: i64) -> Option<(str, i64)> {
+    if per_day > 0 && q.day_used >= per_day { return .Some(("Daily query quota exceeded", seconds_until(q.day_ends, now))) }
+    if per_hour > 0 && q.hour_used >= per_hour { return .Some(("Hourly query quota exceeded", seconds_until(q.hour_ends, now))) }
+    .None
+}
+
+/// Zero means no limit.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub per_minute: i64 = 0,
+    pub per_hour: i64 = 0,
+    /// Unlike the two above these begin again with each hour and day.
+    pub queries_per_hour: i64 = 0,
+    pub queries_per_day: i64 = 0,
+    pub rows: i64 = 0,
+    /// The time of one query, instead of `query.timeout`.
+    pub seconds: i64 = 0,
+}
+
+/// Whether nothing is limited. A negative number limits nothing either, but it is a setting of its own.
+fn Limits.is_none(l: Limits) -> bool { l == (Limits {}) }
+
+/// What a token has used. A part is there from the first query that its limit counted.
+struct Meters { minute: Option<Window> = .None, hour: Option<Window> = .None, quota: Option<Quota> = .None }
+
+@derive(Eq, Show)
+pub enum Verdict {
+    /// The query is counted. `rows` and `seconds` are zero when there is no such limit.
+    Go { rows: i64, seconds: i64 },
+    /// It is counted nowhere. `quota`: it was one of the two that begin again, not a rate.
+    Wait { why: str, seconds: i64, quota: bool },
+}
+
+/// Counts a query against every limit, when it fits under all of them. Else the answer names the one that
+/// takes the longest: before that no other query fits either.
+fn Meters.admit(mut m: Meters, l: Limits, now: i64) -> Verdict {
+    let refused: Option<Verdict> = .None
+    let longest: i64 = 0
+    if l.per_minute > 0 {
+        let w = m.minute.take() ?? Window.new(MINUTE, now)
+        w.advance(now)
+        let wait = w.wait(l.per_minute, now)
+        if wait > longest { longest = wait; refused = .Some(.Wait { why: "Rate limit exceeded: ${l.per_minute} queries per minute", seconds: wait, quota: false }) }
+        m.minute = .Some(move w)
+    }
+    if l.per_hour > 0 {
+        let w = m.hour.take() ?? Window.new(HOUR, now)
+        w.advance(now)
+        let wait = w.wait(l.per_hour, now)
+        if wait > longest { longest = wait; refused = .Some(.Wait { why: "Rate limit exceeded: ${l.per_hour} queries per hour", seconds: wait, quota: false }) }
+        m.hour = .Some(move w)
+    }
+    let has_quota = l.queries_per_hour > 0 || l.queries_per_day > 0
+    if has_quota {
+        let q = m.quota ?? Quota.new(now)
+        q.advance(now)
+        if q.problem(l.queries_per_hour, l.queries_per_day, now) is .Some((why, wait)) && wait > longest { refused = .Some(.Wait { why: why.clone(), seconds: wait, quota: true }) }
+        m.quota = .Some(q)
+    }
+    if refused is .Some(no) { return no.clone() }
+    if l.per_minute > 0 && m.minute.take() is .Some(w) { w.record(); m.minute = .Some(w) }
+    if l.per_hour > 0 && m.hour.take() is .Some(w) { w.record(); m.hour = .Some(w) }
+    if has_quota && m.quota is .Some(q) { let next = q; next.record(); m.quota = .Some(next) }
+    .Go { rows: std.num.max(l.rows, 0), seconds: std.num.max(l.seconds, 0) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Usage { pub hour_used: i64, pub day_used: i64, pub hour_ends: i64, pub day_ends: i64, pub minute_left: i64, pub hour_left: i64 }
+
+/// Without a rate limit nothing is left of it, as in Go Arc.
+fn Meters.usage(mut m: Meters, l: Limits, now: i64) -> Usage {
+    let q = m.quota ?? Quota.new(now)
+    q.advance(now)
+    let minute_left: i64 = 0
+    if l.per_minute > 0 {
+        minute_left = l.per_minute
+        if m.minute.take() is .Some(w) { w.advance(now); minute_left = w.remaining(l.per_minute); m.minute = .Some(w) }
+    }
+    let hour_left: i64 = 0
+    if l.per_hour > 0 {
+        hour_left = l.per_hour
+        if m.hour.take() is .Some(w) { w.advance(now); hour_left = w.remaining(l.per_hour); m.hour = .Some(w) }
+    }
+    Usage { hour_used: q.hour_used, day_used: q.day_used, hour_ends: q.hour_ends, day_ends: q.day_ends, minute_left, hour_left }
+}

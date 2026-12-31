@@ -1,0 +1,132 @@
+/// Stores the rows of one message in the write buffer that all formats share.
+namespace mqtt
+
+/// The name of this source in messages about writes.
+const SOURCE: str = "MQTT"
+
+/// Room for the columns of an ordinary message, taken before they are known.
+const COLUMNS_AHEAD: u64 = 65_536
+
+/// `max_decode_bytes`: how much memory all messages may take together while they are decoded and written.
+pub layer Intake.ToBuffer(max_decode_bytes: u64): Intake
+    needs { ingest.Buffer, ingest.FlushStore, ingest.Schemas, ingest.WriteStop, arc_metrics.Metrics, std.sys.Random }
+{
+    let room: std.sync.Semaphore = std.sync.Semaphore.new(max_decode_bytes)
+    /// Held while waiting for `room`, which small requests would otherwise take before a large one for ever.
+    let turn: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn store(_id: str, payload: [u8], mut work: Work) -> Verdict {
+        if ingest.WriteStop.refuses(SOURCE) { return .Later { why: ingest.LICENSE_STOPPED.clone() } }
+        let key = std.crypto.SipKey.random() catch { std.os.Errno { code } => return .Later { why: "the system gives no random numbers: error $code" } }
+        let base = read_cost(payload)
+        let need = std.num.min(base.saturating_add(COLUMNS_AHEAD), std.num.max(base, max_decode_bytes))
+        loop {
+            if need > max_decode_bytes { return .Never { why: "reading it may take $need bytes of memory, more than mqtt.max_decode_bytes" } }
+            // Whoever has room gives it back without asking for more, so it always comes.
+            turn.acquire(1)
+            room.acquire(need)
+            turn.release(1)
+            let r = attempt(payload, mut work, key, base, need)
+            room.release(need)
+            match move r {
+                .Done(v) => {
+                    if v is .Stored { .. } && !payload.is_empty() { arc_metrics.Metrics.add(arc_metrics.MQTT_DECODE_SUCCESS, 1) }
+                    return v
+                }
+                // Everything is given back and made again, because two messages could wait for each other.
+                .Needs { bytes } => need = bytes
+            }
+        }
+        .Later { why: "" }
+    }
+}
+
+priv enum Attempt { Done(Verdict), Needs { bytes: u64 } }
+
+priv fn attempt(payload: [u8], mut work: Work, key: std.crypto.SipKey, base: u64, held: u64) -> Attempt
+    needs { ingest.Buffer, ingest.FlushStore, ingest.Schemas, arc_metrics.Metrics }
+{
+    let database = work.target.database.clone()
+    if !gocompat.is_database_name(database) { return .Done(.Never { why: "database ${gocompat.quote(database)} $NAME_RULE" }) }
+    let v = read_payload(payload) catch { Unreadable { why } => return unreadable(why) }
+    // Every row gets its own copy of the topic's tags, which the payload says nothing about.
+    let floor = base.saturating_add(work.target.tag_cost().saturating_mul(rows_in(v)))
+    if floor > held { return .Needs { bytes: floor } }
+    let rows = rows_of(move v, work.target, work.at, key) catch { Unreadable { why } => return unreadable(why) }
+    let whole = arc_msgpack.Payload.of_rows(move rows)
+    let decimals = ingest.Schemas.decimals()
+    let need = floor.saturating_add(whole.cost(key, decimals))
+    if need > held { return .Needs { bytes: need } }
+    // The tables of this step are in that cost, so it comes after it.
+    let kept = (move whole).into_rows()
+    let drops = arc_msgpack.strip_names(mut kept, { m, folded => ingest.Schemas.spelling(database, m, folded) }, key)
+    let d = arc_msgpack.Payload.of_rows(move kept).check({ _, _ => .None }, key) catch { ingest.TooSparse {} => return .Done(.Never { why: ingest.TOO_SPARSE.clone() }) }
+    drops.append_move(std.mem.take(mut d.drops))
+    let parts = (move d).parts_with(key, decimals) catch { ingest.TooSparse {} => return .Done(.Never { why: ingest.TOO_SPARSE.clone() }) }
+    let arc_msgpack.Parts { parts: all, late } = move parts
+    drops.append_move(move late)
+    .Done(write(database, move all, drops, mut work, key))
+}
+
+priv fn unreadable(why: str) -> Attempt needs { arc_metrics.Metrics } {
+    arc_metrics.Metrics.add(arc_metrics.MQTT_DECODE_ERRORS, 1)
+    .Done(.Never { why: why.clone() })
+}
+
+priv fn write(database: str, move parts: Vec<arc_msgpack.Part>, drops: [ingest.Drop], mut work: Work, key: std.crypto.SipKey) -> Verdict
+    needs { ingest.Buffer, ingest.FlushStore, ingest.Schemas }
+{
+    let left_out: Vec<str> = [dropped_text(d) for d in drops]
+    // From earlier attempts. No measurement has two parts.
+    let before: std.SecureMap<str, bool> = std.SecureMap.with_key(key)
+    for m in work.done { before.insert(m.clone(), true) }
+    let bytes: u64 = 0
+    for p in parts {
+        let .Ok(b) = p.content else { continue }
+        if before.contains_str(p.measurement) { continue }
+        bytes += b.bytes()
+        // While nothing is stored, what cannot be stored for its types refuses the whole message, like an HTTP write.
+        if work.done.is_empty() && ingest.batch_fault(database, p.measurement, b, false) is .Some(e) {
+            return if for_now(e) is .Some(why) { .Later { why } } else { .Never { why: e.text() } }
+        }
+    }
+    if parts.is_empty() { return if left_out.is_empty() { .Stored { left_out } } else { .Never { why: left_out[0].clone() } } }
+    if (try ingest.Buffer.enter(database, bytes)) is .Err(e) { return if for_now(e) is .Some(why) { .Later { why } } else { .Never { why: e.text() } } }
+    defer ingest.Buffer.leave(database, bytes)
+    let refused = ""
+    for p in move parts {
+        let measurement = p.measurement.clone()
+        if before.contains_str(measurement) { continue }
+        let why = match move p.content {
+            .Err(text) => ingest.sanitize(text)
+            .Ok(b) => match move (try ingest.Buffer.write(database, measurement, move b)) {
+                .Ok(_) => {
+                    work.done.push(measurement)
+                    continue
+                }
+                .Err(e) => {
+                    if for_now(e) is .Some(why) { return .Later { why } }
+                    e.text()
+                }
+            }
+        }
+        if refused.is_empty() { refused = why.clone() }
+        left_out.push("measurement $measurement: $why")
+    }
+    if work.done.is_empty() { .Never { why: refused } } else { .Stored { left_out } }
+}
+
+/// Why a write is refused only for now, or `.None` when its content can never be stored. A new kind of error has to be
+/// decided here.
+priv fn for_now(e: ingest.WriteError) -> Option<str> {
+    match e {
+        .Content { .. } => .None
+        .Closing | .Churn | .Sealed | .Full | .TypesUnknown | .NoSpace(_) | .NotLogged { .. } => .Some(e.text())
+    }
+}
+
+priv fn dropped_text(d: ingest.Drop) -> str {
+    let measurement = ingest.sanitize(d.measurement.raw())
+    let why = ingest.sanitize(d.text())
+    if d.column.is_empty() { "measurement $measurement: $why" } else { "measurement $measurement, column ${gocompat.quote_name(d.column)}: $why" }
+}
