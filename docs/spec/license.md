@@ -31,7 +31,7 @@ A trial (`customer_id` starting `trial-`) ends at its signed expiry. A paid lice
 ## Interface
 
 `service license.Gate`: `allows(feature)`, `writes_stopped()`, `phase()`. Layers: `Unlicensed` (every gate closed) and
-`Licensed(license)`, which tests use with `Time.Host` and `std.sys.Clock.Fixed` or `Test`. The app does not provide a gate yet: the first route or unit behind one brings it.
+`Licensed(license)`, which tests use with `Time.Host` and `std.sys.Clock.Fixed` or `Test`. The app provides `Licensed` when a license was loaded, else `Unlicensed`.
 
 A route behind a gate checks authentication first, then the license. The refusal text belongs to the route's unit.
 
@@ -80,12 +80,20 @@ the same phase on three days. The review compared 341 more.
 - **Difference:** `license.key` alone has no effect yet, and the log says so without showing the key. Go's line that invites to try Arc Enterprise is
   left out, and so is `offline license loaded and verified` (`site_license`). `features` is one text in the log instead of a list. The line about the thread
   limit has only `duckdb_threads`.
-- **Difference, for now:** Go refuses writes with 503 on grace days 7 to 14 (`ingest/refusal.go`). The port takes them, so the texts of the watcher do not
-  announce a stop, and `writes_stop_at` is left out. The phase is still called `writes_stopped`.
+
+## The stop of writes (`ingest/refusal.go`, `routing.go:708-733`)
+
+On grace days 7 to 14, writes and imports get 503 with `Retry-After: 300` and `X-Arc-Ingest-Refused: license_grace`, after the checks of the request itself
+and before anything of it is kept. Each one counts in `arc_license_write_refusals_total`. The log has a line at most every 30 s. The replay of the write-ahead
+log is not refused, and queries go on. After day 14 writes are taken again.
+
+- `ingest.WriteStop` is the question; `write_entries` and the imports ask it. A new way in for rows from clients has to ask it too.
+- **Difference:** `source` in the log names the kind of write (`Line protocol`, `MessagePack`, `import`); Go gives the path. An import while the buffer is
+  full too gets this answer; Go names the full buffer. A MessagePack write whose rows would be mostly empty cells gets its 413 first.
+  The log line has no `component`, and the stop begins and ends with the first request after its time, not up to 30 s later.
 
 ## Still to port
 
-1. The refusal of writes on grace days 7 to 14.
-2. Activation, periodic validation and the cache. `watch` follows one license; with a renewed one, end the old task before the next one starts. Tests use a fake server and keys made for the test. No license, key or response is committed.
-3. The callback of the watcher that pauses MQTT.
-4. `max_cores` for the server's own threads, the flush workers and compaction (`main.go:146-240`), and the license fields of `/health` and cluster status.
+1. Activation, periodic validation and the cache. `watch` follows one license; with a renewed one, end the old task before the next one starts. Tests use a fake server and keys made for the test. No license, key or response is committed.
+2. The callback of the watcher that pauses MQTT.
+3. `max_cores` for the server's own threads, the flush workers and compaction (`main.go:146-240`), and the license fields of `/health` and cluster status.
