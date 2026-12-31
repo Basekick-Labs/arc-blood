@@ -19,9 +19,9 @@ priv struct Shop {
     bucket: bool
 }
 
-/// `Lost`: the store does it, but the answer does not arrive. `Short`: the object was shorter until now.
+/// `Lost`: the store does it, but the answer does not arrive. `Short`: the object was shorter until now. `Busy`: another write with a condition runs.
 @derive(Copy, Eq)
-priv enum Trouble { Lost, Refuse, Broken, Short }
+priv enum Trouble { Lost, Refuse, Broken, Short, Busy }
 
 priv fn shop() -> std.sync.Shared<std.sync.Mutex<Shop>> {
     std.sync.Shared.new_mutex(Shop { objects: std.BTreeMap.new(), uploads: std.BTreeMap.new(), tags: true, strict: true, echo: false, signed: [], next: 1, trouble: [], log: [], types: [], bucket: true })
@@ -51,6 +51,8 @@ priv fn field(query: str, name: str) -> str {
     ""
 }
 
+priv fn version(text: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))) }
+
 priv fn serve(mut s: Shop, req: http.ClientRequest) -> http.ClientResponse {
     let rest = req.url["http://arc-data.minio.local/".len()..].clone()
     let cut = rest.find("?") ?? rest.len()
@@ -66,8 +68,12 @@ priv fn serve(mut s: Shop, req: http.ClientRequest) -> http.ClientResponse {
     match req.method {
         .Put => {
             if id.is_empty() {
+                let now = if s.objects.get_cloned(key) is .Some(o) { version(o.0) } else { "" }
+                if s.strict && req.headers.get("if-none-match") is .Some(_) && !now.is_empty() { return no(412, "PreconditionFailed") }
+                if s.strict && req.headers.get("if-match") is .Some(v) && v != now { return if now.is_empty() { no(404, "NoSuchKey") } else { no(412, "PreconditionFailed") } }
+                let tag = version(body)
                 s.objects.insert(key, (body, ""))
-                return reply(200, "")
+                return reply(200, "", if s.tags { [("etag", tag)] } else { [] })
             }
             let .Some((k, mark, parts)) = s.uploads.remove(id) else { return no(404, "NoSuchUpload") }
             let n = number_in(field(query, "partNumber"))
@@ -112,9 +118,10 @@ priv fn serve(mut s: Shop, req: http.ClientRequest) -> http.ClientResponse {
             if key.is_empty() && !query.is_empty() { return listing(s, query) }
             if key.is_empty() { return reply(200, "") }
             let .Some((text, mark)) = s.objects.get_cloned(key) else { return if req.method == .Head { reply(404, "") } else { no(404, "NoSuchKey") } }
-            let etag = if s.tags { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))) } else { "" }
+            let etag = if s.tags { version(text) } else { "" }
             if req.method == .Head { return reply(200, "", [("content-length", "${text.len()}"), ("etag", etag), (UPLOAD_MARK, if mark.is_empty() { "none" } else { mark.clone() })]) }
             if s.strict && (req.headers.get("if-match") ?? etag) != etag { return no(412, "PreconditionFailed") }
+            if req.headers.get("range") is .None { return reply(200, text, [("etag", etag)]) }
             let range = (req.headers.get("range") ?? "bytes=0-").replace("bytes=", "").split("-")
             let from = number_in(range[0])
             if from >= text.len() { return no(416, "InvalidRange") }
@@ -170,6 +177,7 @@ priv layer Open(s: std.sync.Shared<std.sync.Mutex<Shop>>): http.Client {
             }
             let answer: Option<http.ClientResponse> = match trouble {
                 .Some(.Refuse) => .Some(if x.echo { reply(403, "<Error><Code>AccessDenied</Code><Message>KEYCANARY SECRETCANARY</Message></Error>") } else { no(403, "AccessDenied") })
+                .Some(.Busy) => .Some(no(409, "ConditionalRequestConflict"))
                 .Some(.Broken) => .None
                 .Some(.Short) => .Some(no(416, "InvalidRange"))
                 .Some(.Lost) => {
@@ -565,3 +573,71 @@ test "no key in an error text, and keys that change" {
 priv layer Turning(secret: std.sync.Shared<std.sync.Mutex<str>>): Keys {
     fn current(_on: storage.StoreId) -> Credentials { Credentials { key_id: "KEYCANARY", secret: secret.with_mutex { x => x.clone() } } }
 }
+
+/// "new" and the content that is there afterwards, "no" when somebody was faster, or the error.
+priv fn swap(key: str, version: Option<str>, text: str) -> str needs { storage.Storage } {
+    match move (try storage.Storage.write_if(.Cold, key, version, std.bytes.of_str(text))) {
+        .Ok(.Some(v)) => {
+            let now = try storage.Storage.read_version(.Cold, key)
+            if now is .Ok(.Some(n)) && n.version == v { "new ${std.text.from_utf8_lossy(n.data)}" } else { "new, but another version" }
+        }
+        .Ok(.None) => "no"
+        .Err(e) => said(Result<(), storage.Error>.Err(e))
+    }
+}
+
+priv fn version_of(key: str) -> Option<str> needs { storage.Storage } {
+    match move (try storage.Storage.read_version(.Cold, key)) { .Ok(.Some(n)) => .Some(n.version), _ => .None }
+}
+
+test "a write with a condition happens once, or not at all" {
+    let s = shop()
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.MemFs, Marks, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/hot" }]), Keys.Fixed([(storage.StoreId.Cold, Credentials { key_id: "KEYCANARY", secret: "SECRETCANARY" })]), Open(s) } {
+            provide { S3Storage(at_shop(), Pieces { part: 4, block: 5 }) } {
+                assert version_of("o") is .None
+                assert swap("o", .Some("v"), "0") == "no"
+                assert swap("o", .None, "1") == "new 1" && swap("o", .None, "2") == "no"
+                let old = version_of("o")
+                assert swap("o", old, "2") == "new 2" && swap("o", old, "3") == "no" && text_of(.Cold, "o") == "2"
+                // The store did it, the answer was lost, and the second try is refused.
+                trouble(s, [("Put /pre/o", .Lost)])
+                assert swap("o", version_of("o"), "3") == "new 3"
+                storage.Storage.delete(.Cold, "o")?
+                trouble(s, [("Put /pre/o", .Lost)])
+                assert swap("o", .None, "4") == "new 4"
+                // It never arrived, or somebody else was faster after a lost answer: nobody knows.
+                trouble(s, [("Put /pre/o", .Broken), ("Put /pre/o", .Broken), ("Put /pre/o", .Broken)])
+                assert swap("o", version_of("o"), "5") == "OutcomeUnknown" && text_of(.Cold, "o") == "4"
+                trouble(s, [("Put /pre/o", .Broken)])
+                assert swap("o", old, "5") == "OutcomeUnknown" && text_of(.Cold, "o") == "4"
+                // The look after a lost answer fails, too.
+                trouble(s, [("Put /pre/o", .Lost), ("Get /pre/o", .Refuse)])
+                assert said(try storage.Storage.write_if(.Cold, "o", version_of_text("4"), b"5")) == "OutcomeUnknown"
+                trouble(s, [("Put /pre/o", .Busy), ("Put /pre/o", .Busy)])
+                assert swap("o", version_of("o"), "6") == "new 6"
+                trouble(s, [("Put /pre/o", .Busy), ("Put /pre/o", .Busy), ("Put /pre/o", .Busy)])
+                assert swap("o", version_of("o"), "7") == "Transient"
+                trouble(s, [("Put /pre/o", .Refuse)])
+                assert swap("o", version_of("o"), "7") == "Denied"
+                assert swap("o", .Some(""), "7") == "Caller" && swap("../o", .None, "7") == "InvalidPath" && text_of(.Cold, "o") == "6"
+                assert said(try storage.Storage.write_if(.Hot, "o", .None, b"1")) == "Unsupported" && said(try storage.Storage.read_version(.Hot, "o")) == "Unsupported"
+                assert said(try storage.Storage.write_if(.Relay, "o", .None, b"1")) == "NotConfigured"
+                // A store that ignores conditions is found out, and one that names no versions is an error.
+                storage.Storage.write(.Cold, "probe", b"left over")?
+                assert storage.keeps_conditions(.Cold, "probe")?
+                s.with_mutex { mut x => x.strict = false }
+                assert !storage.keeps_conditions(.Cold, "probe")?
+                s.with_mutex { mut x => { x.strict = true; x.tags = false } }
+                assert said(try storage.Storage.read_version(.Cold, "o")) == "Other"
+                assert said(try storage.keeps_conditions(.Cold, "probe")) == "OutcomeUnknown"
+                s.with_mutex { mut x => x.bucket = false }
+                assert said(try storage.Storage.read_version(.Cold, "o")) == "StoreNotFound" && swap("o", .None, "8") == "StoreNotFound"
+            }
+        }
+    }
+    assert s.with_mutex { x => x.objects.keys_cloned() } == ["pre/o"]
+}
+
+priv fn version_of_text(text: str) -> Option<str> { .Some(version(text)) }
