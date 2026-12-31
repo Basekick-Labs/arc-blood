@@ -1,6 +1,6 @@
 # Cold storage tiering
 
-**State: plan. Only the policies are built (section 6); the other routes answer 404, and no files are moved.** A licensed feature (`tiered_storage`): finished daily files move from the hot store (`storage.*`) to a cold object store, and queries read both.
+**State: plan. Built are policies, `status`, `files`, `stats` and `scan` (section 6). `migrate` and `reconcile` answer 404, and no files are moved.** A licensed feature (`tiered_storage`): finished daily files move from the hot store (`storage.*`) to a cold object store, and queries read both.
 
 **The rule:** at every moment, also after a crash or a power cut, each stored row counts exactly once. When the server cannot tell, the query answers 503. It never leaves rows out silently.
 
@@ -44,7 +44,7 @@ So one change of `Cold` is the switch, in one step.
 
 - `Elsewhere.keys(prefix)`: hot files that never count, and undecided ones. `OpenJobs.hidden(prefix)` adds them to its own. Compaction, retention, DELETE and backup ask that already; the deletion of a database has to. `OpenJobs.view` does not name them, since queries still read undecided files and ask `Cold`.
 - `Elsewhere.blocked(prefix)`: why nobody may change files under it now.
-- `Elsewhere.before_delete(files)`: called under the hold, right before hot files are deleted. It takes `copying` entries away, puts their objects into `drop`, and returns when that is on the disk. When it fails, also because the table is blocked, nothing is deleted. Compaction calls it at the end of a job and in recovery, `replace_file` calls it inside.
+- `Elsewhere.before_delete(files)`: called under the hold, right before hot files are deleted. It takes `copying` entries away, puts their objects into `drop`, and returns when that is on the disk. When it fails, also because the table is blocked, nothing is deleted. Compaction calls it at the end of a job and in recovery; `replace_file` leaves the old file to recovery. A move takes no file that an unfinished job names (`OpenJobs.may_name`).
 
 **One slot** for everything that uploads or deletes objects: rounds, `reconcile`, removals, moves back. A round gives it back after each batch, and then reads policies, `tier_stays` and the entries again. A `migrate` while another one runs gets 409.
 
@@ -193,6 +193,31 @@ Table `tiering_policies` in `arc.db`, with Go Arc's columns. The routes answer a
 - `cold_files.recorded_before_update` is 0 until files can move.
 - A policy stays when its database is deleted.
 
+### `status`, `files`, `stats` and `scan` (built)
+
+Tables `tier_files`, `tier_migrations` and `tier_state` in `arc.db`, with Go Arc's columns and its text for times. Until files can move, the table only shows what is in the hot store. No query and no deletion reads it.
+
+A scan lists the hot store and brings the hot rows in line with it:
+
+- A new file gets a row, a changed size is written. Its `created_at` is the time of the file. Files that queries leave out have no row: those that an unfinished compaction holds twice, and those that are about to be deleted. A table whose files cannot be told apart at the moment counts as one error, and its files keep their rows.
+- The row of a file that is gone is deleted when the row is older than 5 minutes and a second look finds no file either. A scan that cannot list the store, or finds no storage directory at all, deletes nothing.
+- Cold rows, and rows put aside (`quarantined_at`), are never changed.
+- Database, measurement and hour come from the key. Go Arc's rules hold: a key with four parts in front of the year, or with an impossible hour, is counted under `errors` and has no row.
+
+It runs at the start, by `migration_schedule` (UTC, or the zone of a `TZ=` in front), and on `POST .../scan`. One at a time: a second request gets 409. `scan_timeout`, or a stop of the server, ends it between two tables or two batches of rows, with 503 and what was done until then. It goes on when the client leaves. An unreadable schedule is logged as an error, then no scan runs by itself, and `status` says `"running":false`.
+
+Without a license at the start the routes do not exist, and when it ends later they answer 403, `status` too. It answers without a license once files can move.
+
+**Differences:**
+
+- Go Arc also writes a row when it writes a file. Here rows come from scans alone, so `files` shows a new file after the next one. Whatever moves or reads cold files must therefore take a file without a row as hot, never as missing.
+- Files with the same hour, and with `database` the same measurement, are in the order of their ids.
+- `files` answers 500 when the rows need more than 128 MiB of memory: well over 100,000 files, asked for with such a `limit`.
+- When many rows fail to be written together, `errors` counts all of them.
+- A clock that is set back does not delay the next scan.
+- Right after the start, a scan waits until compaction has looked at its unfinished jobs. `POST .../scan` answers 500 until then.
+- `tier_migrations` lacks Go Arc's index `idx_tier_migrations_started_normalized`, because SQLite as Blood has it cannot write to a database with that one. Go Arc makes it when it opens the file. To come back from Go Arc, see the message of the start check.
+
 ## 7. What others have to add
 
 | Unit | Needed |
@@ -201,7 +226,7 @@ Table `tiering_policies` in `arc.db`, with Go Arc's columns. The routes answer a
 | compaction | the service `Elsewhere` and its three uses; `wait_for_queries`; the refusal of a job by hand |
 | query | the cold view in `fixed_files`; S3 names in the file list; `httpfs` in the build, and before the lockdown a secret and an allowed directory for the prefix alone; no key, bucket or endpoint in an answer or a log line. Without partition pruning, each query of a moved table reads the footer of every cold file |
 | lifecycle | section 3 in DELETE, retention, the deletion of a database and the lists of names |
-| ingest | the mark of a complete anchor |
+| ingest | the mark of a complete anchor; the types of columns also from cold files, when the hot store has none with an answer |
 | backup | the end of section 5 |
 
 ## 8. Order of work

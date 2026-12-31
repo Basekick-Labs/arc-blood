@@ -1,0 +1,108 @@
+/// The scans: at the start, by the schedule, and on request. One at a time.
+namespace tiering
+
+struct State {
+    settings: Settings
+    plan: Result<Plan, str>
+    /// Held by the scan that runs.
+    scanning: std.sync.Semaphore
+    kept: std.sync.Mutex<Kept>
+}
+
+@derive(Copy)
+priv struct LastScan { result: ScanResult, at: std.time.Timestamp }
+
+priv struct Kept {
+    scan: Option<LastScan>
+    /// When the schedule last began a round.
+    round: Option<std.time.Timestamp>
+    /// The next round, in Unix seconds.
+    next: Option<i64>
+}
+
+fn State.new(settings: Settings) -> State needs { std.sys.Fs, std.sys.Clock } {
+    let plan: Result<Plan, str> = match try plan_of(plan_text(settings.schedule)) { .Ok(p) => .Ok(p), .Err(e) => .Err(e.message) }
+    let next: Option<i64> = if plan is .Ok(p) { p.next(std.sys.Clock.wall()) } else { .None }
+    State { settings: settings.clone(), plan, scanning: std.sync.Semaphore.new(1), kept: std.sync.Mutex.new(Kept { scan: .None, round: .None, next }) }
+}
+
+fn State.close(move s: State) {
+    let State { kept, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move kept)
+}
+
+/// Scans, unless a scan is running: then `.None`. The result is kept for the status, whatever the end is.
+fn State.scan(s: State, stop: || -> bool) -> Option<(ScanResult, ScanEnd)> needs { HotFiles, sql.Db, std.Log, std.sys.Clock, std.sys.Random } {
+    if !s.scanning.try_acquire(1) { return .None }
+    defer s.scanning.release(1)
+    let result = ScanResult {}
+    let budget = Budget { deadline: std.sys.Clock.now().saturating_add(s.settings.scan_timeout_ns.to_u64()) }
+    let end = match try std.crypto.SipKey.random() {
+        .Ok(key) => scan(mut result, budget, key, stop),
+        .Err(_) => ScanEnd.Failed("no random numbers from the system"),
+    }
+    let last = LastScan { result, at: std.sys.Clock.wall() }
+    std.sync.Mutex.with(s.kept, |mut k: Kept| { k.scan = .Some(last) })
+    let counts: Vec<std.log.Field> = [.Int("scanned", result.files_scanned), .Int("registered", result.files_registered), .Int("skipped", result.files_skipped), .Int("retired", result.hot_retired), .Int("errors", result.errors)]
+    if end == .Done { std.Log.info("File scan completed", counts) } else if end == .OutOfTime || end == .PartWay { std.Log.warn("File scan ran out of budget and stopped part way; stale hot rows were not all retired", counts) }
+    .Some((result, end))
+}
+
+priv const TIMEOUT_HINT: str = "Raise tiered_storage.scan_timeout above the time a full scan takes here"
+
+/// Scans at the start, and then whenever the schedule says so. No file is moved yet.
+fn State.run(s: State, stop: std.tasks.CancelToken) needs { HotFiles, license.Gate, sql.Db, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let plan = match s.plan {
+        .Ok(p) => p,
+        .Err(why) => {
+            let text = "failed to start scheduler: $why"
+            std.Log.error("Failed to start tiering manager: no scheduled scan will run", [.Str("error", text)])
+            return
+        }
+    }
+    s.told_scan("Startup tier scan", stop)
+    let before = std.sys.Clock.wall()
+    while wait_a_moment(stop) {
+        let now = std.sys.Clock.wall()
+        // The clock was set back: the next time may be far away without a reason.
+        if now.ns < before.ns {
+            let next = plan.next(now)
+            std.sync.Mutex.with(s.kept, |mut k: Kept| { k.next = next })
+        }
+        before = now
+        let due = std.sync.Mutex.with(s.kept, |mut k: Kept| -> bool { k.next is .Some(at) && now.ns / 1_000_000_000 >= at })
+        if !due { continue }
+        let next = plan.next(now)
+        std.sync.Mutex.with(s.kept, |mut k: Kept| {
+            k.next = next
+            k.round = .Some(now)
+        })
+        if !license.Gate.allows(.TieredStorage) {
+            std.Log.warn("Tiered storage license no longer valid, skipping the scheduled scan")
+            continue
+        }
+        s.told_scan("Scheduled tier scan", stop)
+    }
+}
+
+/// False when the server stops.
+priv fn wait_a_moment(stop: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
+    (try std.tasks.sleep(std.time.millis(500))) is .Ok(_) && !stop.is_cancelled() && !std.tasks.scope_cancelled()
+}
+
+priv fn State.told_scan(s: State, name: str, stop: std.tasks.CancelToken) needs { HotFiles, sql.Db, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let until = std.sys.Clock.now().saturating_add(s.settings.scan_timeout_ns.to_u64())
+    // Right after the start it is not known yet which files count.
+    while (try HotFiles.ready()) is .Err(e) && e.soon && std.sys.Clock.now() < until { if !wait_a_moment(stop) { return } }
+    let .Some((result, end)) = s.scan({ => stop.is_cancelled() || std.tasks.scope_cancelled() }) else {
+        std.Log.info("$name skipped: a scan is already running")
+        return
+    }
+    let counts: Vec<std.log.Field> = [.Int("scanned", result.files_scanned), .Int("registered", result.files_registered), .Int("hot_retired", result.hot_retired), .Int("cold_synced", 0)]
+    match end {
+        .Done => std.Log.info("$name completed", counts),
+        .OutOfTime | .PartWay => std.Log.warn("$name ran out of its budget and stopped part way; tier rows are incomplete. $TIMEOUT_HINT. GET /api/v1/tiering/status reports this under last_scan", counts),
+        .Stopped => std.Log.warn("$name was cancelled because the server is shutting down; the next start will scan again", counts),
+        .Failed(why) => std.Log.warn("$name did not complete; the next one will scan again", [.Str("error", why)]),
+    }
+}

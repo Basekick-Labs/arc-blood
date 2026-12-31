@@ -28,7 +28,7 @@ A feature counts as working only when the conformance tests get the same answers
 | Backup | Started; not in the server yet |
 | Iceberg | Not started |
 | Audit log (Enterprise) | Works over HTTP |
-| Cold storage tiering (Enterprise) | In progress: policies for each database; no files are moved yet |
+| Cold storage tiering (Enterprise) | In progress: policies for each database, the list of files and scans; no files are moved yet |
 | RBAC (Enterprise) | Started; not in the server yet |
 | Clustering, Flight SQL, edge sync | Not planned: this port is a single server with the HTTP API. Switching one of them on stops the start |
 
