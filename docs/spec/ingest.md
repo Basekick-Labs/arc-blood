@@ -131,6 +131,7 @@ With `BufferOptions.log` (`wal.enabled`), a batch is appended after every check 
 - **A store on S3**: a file goes up as an upload with several requests, also a small one, because only that can be ended. An upload whose answer was lost could still appear after recovery has looked for the file and stored its rows again. So recovery ends all uploads to the name first (`settle`), and then looks. The same happens before a schema anchor is read and written, so that an older one cannot take the place of a newer one. A local store is written as before.
 - When such an upload fails and no intent has all its rows, the flush itself ends it and looks, for at most 5 s. A file that is there with its whole size counts as stored. The same goes for a file with rows that are not in the log at all, because its writer would send them again. It does so all the same when another file of the flush failed. In every other case the rows of the log are replayed and the others are lost, and they can be there after all when the store gave no answer to that either. A local store is not asked: what is there after an error need not survive a power loss. After three files in a row without a clear answer the flush gives up, as after three failures.
 - The keys need the rights to list and end uploads (`s3:ListBucketMultipartUploads`, `s3:AbortMultipartUpload`). Without them recovery waits and no anchor is written. The server checks at its start that it can list them, and a database that is deleted has its open uploads ended.
+- The keys need the rights to list and end uploads (`s3:ListBucketMultipartUploads`, `s3:AbortMultipartUpload`). Without them recovery waits and no anchor is written. **Open**: the server must check this at its start, before it stores on S3; and a database that is deleted must have its open uploads ended.
 - A flush waits at most 5 s for the log. After a call without an answer, nobody waits for 30 s: intents are left out, and marks are handed over without waiting for the disk. So a log that is stuck costs protection, not flushes.
 - Columns without any value in an entry are missing after a replay, except text.
 - `write_replayed` with a range settles like a write. The token of a whole entry is settled once, at the end of the flush and without intents, because the batch can be a part of the entry.
@@ -144,7 +145,7 @@ What a client can rely on after the process is killed, when the store and the lo
 
 With `queued`, a request can be there in part after a kill, in whole files: a flush writes one file for each measurement and hour, and it does not wait until the log has written the entry, only for the note of the file, which goes ahead of the queue. So a kill between two files can leave the rows of one hour stored while those of another were only in memory. Nothing in the server's log tells of it. It can only be a request that was answered in the last moments before the kill; `scripts/kill_server.py` refuses one older than 250 ms and prints the age of the oldest. Within a measurement and hour the rows of a request are there together. Flushes run side by side, so in those moments a later request of a connection can also be there while an earlier one is not.
 
-`scripts/kill_server.py` checks this table with line protocol, MessagePack and CSV imports, with kills under load, during the recovery and during an end in order. **[run]**
+`scripts/kill_server.py` checks this table with line protocol, MessagePack and CSV imports, with kills under load, during the recovery and during an end in order. **[run]** With `COMPACT=1` compaction runs all the time meanwhile and is killed with the server; every query during the run has to succeed, and none may see a row twice, nor fewer rows than before. **[run]**
 
 After a power loss `durable` is meant to hold too, because the answer waits for the disk. **That is not tested.**
 
@@ -171,7 +172,7 @@ A store call that was given up and still puts its file in place after the replay
 
 ## 5a. Columns stored as DATE, TIMESTAMP or DECIMAL
 
-Go makes such columns with `types=native` imports and with `ingest.decimal_columns`. No write has these types, and one file with another type beside them changes the column for every row, or makes every query of it fail. **[run]** with a directory that Go wrote.
+Go makes such columns with `types=native` imports and with `ingest.decimal_columns`. A write has no such types of its own, and one file with another type beside them changes the column for every row, or makes every query of it fail. **[run]** with a directory that Go wrote.
 
 | Stored type | A write gives | Answer |
 |---|---|---|
@@ -179,14 +180,14 @@ Go makes such columns with `types=native` imports and with `ingest.decimal_colum
 | DATE | an integer that is midnight UTC in microseconds | stored as DATE |
 | DATE | another integer | 400 `column type change refused: ...` |
 | either | a value of another kind | 400, the same start |
-| DECIMAL | any value | 400 **[diff]**: this port cannot store decimals yet |
+| DECIMAL | a number, a text or a boolean | stored as a decimal, see section 5b; from an import 400, because imports cannot write decimals yet **[diff]** |
 | any | no value | NULL. A column without any value in a flush is left out of the file when it is DECIMAL |
 
 - A request with such a value is refused as a whole, and nothing of it is written or logged, as in Go. It holds for every way in, because the buffer checks each batch.
 - **The type** comes from the `_schema/` file, also with `query.stable_schema` off. When there is none, when it is damaged, not marked complete or without a column that gets a value, or when it says BOOLEAN for a column that gets another kind of value, which is also its mark for files that disagree, up to 10 of the newest data files are asked, newest hour first; the first that has the column with one of these types decides. **[diff]**
 - **When that cannot be read**, writes to the measurement get 503 with `Retry-After: 5`, and it is read again after 5 s. Other measurements are not affected, but a request that has both is refused as a whole. **[diff]**
 - A data file whose footer is damaged is passed over with a warning.
-- **A replay** cannot ask anyone to send the row again. A value that a DATE or TIMESTAMP column cannot take becomes NULL, and an integer that is no midnight loses its time of day; an error in the log names the column and the number of values. An entry with a DECIMAL value is not stored: it stays in its log file, which is set aside after three attempts, and an error names the column and says what to do with the file. The other entries of the file are stored once, over any number of starts, and newer files are not held up. **[run]** Renaming the file back stores those again, so storing decimals needs a way to replay only what is missing. **[diff]**
+- **A replay** cannot ask anyone to send the row again. A value that a DATE or TIMESTAMP column cannot take becomes NULL, and an integer that is no midnight loses its time of day; an error in the log names the column and the number of values. NaN and infinity become NULL in a DECIMAL column. An entry with another value that does not fit there, which takes a changed setting, is not stored: its log file is set aside after three attempts, and an error says so. The other entries of the file are stored. **[diff]**
 - **Not covered**: a DECIMAL column that already has files of another type where only older files, behind the 10, have the DECIMAL; a complete `_schema/` file that lacks a column whose files are all behind those 10; and a measurement without a `_schema/` file whose data is all in the cold tier.
 
 ### New columns with these types
@@ -207,6 +208,29 @@ Go makes such columns with `types=native` imports and with `ingest.decimal_colum
 - While columns are declared, a write with one of them waits up to 5 s, then gets 503 with `Retry-After: 5`; a replay keeps its rows in the log. Afterwards the new types hold for it. So no accepted value meets a type that came later, and no file with the old type appears beside the new one. Writes of other columns go on. A request with several measurements that has stored some of them answers 500, as for every other late refusal. **[diff]**
 - A store that answers neither a write nor the question whether the file is there: after `flush_timeout_seconds` the write counts as ended, as for the delete of a database.
 - When the `_schema/` file is complete and lacks the column, up to 10 of the newest data files are asked too: a column that they have keeps its type, or leads to the 409. **[diff]**
+
+## 5b. Decimal columns
+
+`ingest.decimal_columns` (`measurement:column=precision,scale;...`) and `ingest.default_decimal_columns` name the columns. Their values become DECIMAL in line protocol and MessagePack writes. The answers and the files were compared with Go's. **[run]** TLE writes follow the settings too, where Go stores DOUBLE, so that a column has one type whichever way its values come. **[diff]** MQTT messages use the same code; that was not compared with Go.
+
+- Numbers, texts and booleans of MessagePack, and numbers and texts of line protocol, can be mixed in one column. A tag with a configured name becomes a decimal and stays a tag. Rounding and the texts of errors are Go's (`pkg/gocompat`).
+- **A value that does not fit** (NaN, infinity, no number, too many digits) refuses all rows of its measurement: 400 `partial write: ...` when others were written, else 400 `column value cannot be stored: ...`.
+- **With any decimal column configured**, a value that does not fit an ordinary column refuses the whole measurement too, in every measurement, as in Go.
+- The file has `FIXED_LEN_BYTE_ARRAY` of the shortest length, with statistics, and `arc:decimals` in its footer.
+- **The log** has the digits as text, and `_arc_decimals` with precision and scale of each decimal column. A replay takes these and not the setting of today. An entry without it follows the setting. With the setting, Go reads such an entry as decimals. **[run]**
+
+| Setting | The column is stored as | A write |
+|---|---|---|
+| none | DECIMAL | gets the stored type, by the same rules. The log says it once for each column **[diff]** |
+| yes | another DECIMAL | gets the type of the setting. When both together need more than 38 digits, it is refused, because queries would cut decimals **[diff]** |
+| yes | an integer type | the same; BIGINT counts as 19 digits before the point, INTEGER as 10, UBIGINT as 20 **[diff]** |
+| yes | DATE, TIMESTAMP or binary | 400 `column type change refused: ...` **[diff]** |
+| yes | DOUBLE | is stored as a decimal; a query over both gives DOUBLE, as in Go |
+| yes | text | is stored as a decimal; a query over both gives text, as in Go |
+
+- A column whose name differs from a decimal column only in letter case is refused, unless it is stored already. For MessagePack this is **[diff]**.
+- **Not covered:** rows that wait in the buffer. When a replay brings back decimals of an earlier setting, and a write with the new setting comes before they are stored, nothing compares the two types.
+- Imports do not write decimals yet, and are refused when they have a value for such a column. **[diff]**
 
 ## 6. Configuration (C:2937-2984)
 
@@ -230,10 +254,10 @@ Go makes such columns with `types=native` imports and with `ingest.decimal_colum
 | `write_admission_wait_ms` | 1000 | 6 |
 | `wait_visible_enabled` | false | 8 |
 | `wait_visible_min_interval_ms` | 5000 (1000 to 3600000) | 8 |
-| `decimal_columns`, `default_decimal_columns` | none | 9 |
+| `decimal_columns`, `default_decimal_columns` | none; in the environment variable, spaces separate the entries of the first | 5b |
 | `import_write_concurrency`, `import_queue_timeout_ms`, `max_import_size` | 0, 30000, 500MB | import unit |
 
-`buffer_options` reads them. `write_page_index`, `max_write_bytes_in_flight` and `max_buffered_bytes` = `auto` only log a warning when they are on (the last needs the memory limit of the process, which is not read yet), and `write_statistics` when it is off. The server does not start with decimal columns: their values would be stored as floats for good. **[diff]**
+`buffer_options` reads them. `write_page_index`, `max_write_bytes_in_flight` and `max_buffered_bytes` = `auto` only log a warning when they are on (the last needs the memory limit of the process, which is not read yet), and `write_statistics` when it is off. A wrong `decimal_columns` or `default_decimal_columns` logs `Invalid decimal columns config, decimal support disabled: ...`, and the server starts without decimal columns, as Go does. **[run]**
 
 ## 7. Refusals (R:690-745, `internal/ingest/refusal.go`; read)
 

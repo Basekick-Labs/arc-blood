@@ -51,6 +51,7 @@ The server stops in this order: requests, `finish_units`, background tasks, the 
 | audit | The audit log | 1000-1099 |
 | mqtt | Subscriptions to MQTT brokers | 1100-1199 |
 | tiering | Cold storage | 1200-1299 |
+| governance | Query limits per token | 1300-1399 |
 | conformance | Comparison with Go Arc | none |
 
 Assigned, without a row above yet: Iceberg (ssw5).
