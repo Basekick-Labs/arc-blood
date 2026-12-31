@@ -128,6 +128,8 @@ pub enum WriteError {
     Sealed
     /// Too much waits to be stored: 503. Only at the start of a request, never part-way.
     Full
+    /// A disk is nearly full: 503. Only at the start of a request, never part-way.
+    NoSpace(space.Place)
     /// The write-ahead log could not take the rows: 503. Nothing was buffered.
     NotLogged { message: str }
     /// Never storable, whoever sends it: 400.
@@ -189,6 +191,9 @@ pub struct BufferStats {
     /// What is held, as [[Batch.bytes]] counts it, and requests refused because of it.
     pub held_bytes: u64 = 0
     pub refused_full: u64 = 0
+    /// Bytes taken since the start, and files that a full disk did not take.
+    pub taken_bytes: u64 = 0
+    pub full_disk: u64 = 0
     /// Those of `lost_rows` that the write-ahead log did not take.
     pub dropped_rows: u64 = 0
     /// Rows of tasks that wait for a worker, and of those that one is storing.
@@ -521,7 +526,8 @@ priv fn store(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: Buffe
         let path = file_path(db, measurement, f.hour, stamp.ns)
         Schemas.storing(db, measurement, path)
         let guarded = tokens.is_empty() || note_intent(state, path, f.bytes.len(), tokens)
-        let failed = put(path, f.bytes, l.file_ns)
+        let (failed, full) = put(path, f.bytes, l.file_ns)
+        if full { state.with_mutex { mut s => s.stats.full_disk += 1 } }
         FlushEvents.stored(StoredFile {
             database: db.clone(), measurement: measurement.clone(), hour: f.hour, key: path.clone(),
             bytes: f.bytes.len(), rows: f.rows, sure: failed.is_empty(),
@@ -634,8 +640,8 @@ priv fn note_trouble(state: std.sync.Shared<std.sync.Mutex<State>>, waited: u64)
 const TROUBLE_LOG_NS: u64 = 1_000_000_000
 const SLOW_NS: u64 = 2_000_000_000
 
-/// Writes one file within its time. The error, or "" when it is stored.
-priv fn put(path: str, body: [u8], ns: i64) -> str needs { FlushStore, std.tasks.Tasks } {
+/// Writes one file within its time. The error, or "" when it is stored, and whether the disk was full.
+priv fn put(path: str, body: [u8], ns: i64) -> (str, bool) needs { FlushStore, std.tasks.Tasks } {
     // A local store cannot be interrupted: a write that ends after its time is still a stored file.
     let done = std.sync.Atomic.new(0u64)
     try {
@@ -643,10 +649,10 @@ priv fn put(path: str, body: [u8], ns: i64) -> str needs { FlushStore, std.tasks
             FlushStore.put(path, body)?
             done.store(1, .Release)
         }
-        ""
+        ("", false)
     } catch {
-        storage.Error { text, .. } => text.clone(),
-        std.tasks.Timeout { .. } => if done.load(.Acquire) == 1 { "" } else { "no answer within ${ns / SECOND} s" },
+        storage.Error { text, kind, .. } => (text.clone(), kind == .NoSpace),
+        std.tasks.Timeout { .. } => (if done.load(.Acquire) == 1 { "" } else { "no answer within ${ns / SECOND} s" }, false),
     }
 }
 
@@ -684,6 +690,8 @@ pub shareable service Buffer {
     fn finish_import(move i: Import, budget_ns: u64) fails { FlushError };
     /// The size of all rows that are not stored yet.
     fn buffered_bytes() -> u64;
+    /// The size of all rows taken since the start.
+    fn taken_bytes() -> u64;
     /// Stores what was written before the call and waits for it, also for flushes that were
     /// already running.
     fn flush_all(which: FlushScope, budget_ns: u64) fails { FlushError };
@@ -780,6 +788,7 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
     }
 
     fn buffered_bytes() -> u64 { state.with_mutex { mut s => s.stats.held_bytes } }
+    fn taken_bytes() -> u64 { state.with_mutex { mut s => s.stats.taken_bytes } }
 
     fn write_replayed(database: str, measurement: str, move batch: Batch, move token: wal.Token) -> Replayed {
         let rows = batch.rows()
@@ -882,6 +891,7 @@ pub fn WriteError.text(e: WriteError) -> str {
         .Churn => CHURN.clone(),
         .Sealed => SEALED.clone(),
         .Full => FULL.clone(),
+        .NoSpace(p) => p.refusal(),
         .NotLogged { message } | .Content { message } => message.clone(),
     }
 }
@@ -900,9 +910,15 @@ priv fn write_rows(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: 
     }
 }
 
+/// For the header `X-Arc-Ingest-Refused`; "" is none. With it the request has no line of its own in
+/// the log: the one who refuses writes one, once in a while.
+pub fn WriteError.reason(e: WriteError) -> str {
+    match e { .Full => "buffer_full", .NoSpace(.Log) => "wal_disk", .NoSpace(.Storage) => "storage_disk", .NotLogged { .. } => "wal_not_durable", _ => "" }
+}
+
 /// Seconds for the `Retry-After` header of a 503; 0 is none.
 pub fn WriteError.retry_after(e: WriteError) -> u64 {
-    match e { .Full | .NotLogged { .. } => 5, .Sealed => 1, _ => 0 }
+    match e { .Full | .NoSpace(_) | .NotLogged { .. } => 5, .Sealed => 1, _ => 0 }
 }
 
 /// Why [[Buffer.write]] would refuse the content of a batch. Ask for all batches of a request before
@@ -1102,6 +1118,7 @@ priv fn State.accept(mut s: State, l: Limits, key: str, signature: str, bytes: u
     bufs[at].rows += rows
     bufs[at].bytes += bytes
     s.stats.held_bytes += bytes
+    s.stats.taken_bytes += bytes
     s.stats.buffered_rows += rows
     s.stats.taken_rows += rows
     let full = bufs[at].rows >= l.max_rows

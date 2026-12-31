@@ -1,0 +1,290 @@
+/// The room that a write needs on disk: in the write-ahead log and in the storage. When a volume is
+/// nearly full, writes are refused before anything of them is taken, so that what was accepted can
+/// still be stored.
+namespace space
+
+/// The C part. Provide it in `main`.
+pub shareable extern service Native {
+    fn of(path: [u8], mut out: [u64]) -> i32 = "arc_space_of"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Place { Log, Storage }
+
+/// A volume to watch, by a directory on it. Sizes are in bytes.
+pub struct Volume {
+    pub place: Place
+    pub path: str
+    /// Writes are refused below this much free space, or below a fifth of the volume if that is less.
+    pub reserve: u64
+    /// Writes are taken again at this much more, or at a fifth of the volume more if that is less.
+    pub band: u64
+    /// The most that the files of the log may take. 0 is no limit.
+    pub cap: u64 = 0
+    /// The size of a file that is kept in the directory, so that a start on a full disk has room. 0 is none.
+    pub keep: u64 = 0
+}
+
+const FULL_SHARE: u64 = 5
+/// Once writes are refused, they are for this long: clients and the log lines do not flap.
+const LEAST_NS: u64 = 5_000_000_000
+const MIB: u64 = 1_048_576
+
+/// The file of [[Volume.keep]], and the size and the free space that Go Arc uses for it.
+const KEPT: str = ".arc-wal-reserve"
+pub const KEEP_BYTES: u64 = 64 * MIB
+const START_BYTES: u64 = 32 * MIB
+
+/// What the write buffer and the log have done until now.
+@derive(Copy)
+pub struct Load {
+    /// Bytes that the buffer has taken since the start. It only grows.
+    pub taken: u64
+    /// Those that are not stored yet.
+    pub held: u64
+    /// Writes to the log, and files for the storage, that failed because the disk was full.
+    pub log_full: u64 = 0
+    pub storage_full: u64 = 0
+}
+
+/// What is known of one volume.
+struct Watched {
+    /// Since when writes are refused because of it.
+    shut: Option<u64> = .None
+    full: u64 = 0
+    /// These have been logged.
+    unread: bool = false
+    clamped: bool = false
+    /// The kept file is there.
+    kept: bool = false
+    /// When making the kept file may be tried again.
+    keep_at: u64 = 0
+}
+
+pub struct Gate {
+    volumes: Vec<Volume>
+    /// Writes are taken while the buffer has taken less than this since the start.
+    until: std.sync.Atomic<u64>
+    /// The volume that sets it.
+    tight: std.sync.Atomic<u32>
+    watched: std.sync.Mutex<Vec<Watched>>
+}
+
+/// A gate that is open until the first [[look]].
+pub fn new_gate(volumes: Vec<Volume>) -> Gate {
+    let watched: Vec<Watched> = volumes.map({ _ => Watched {} })
+    Gate { volumes: volumes.clone(), until: std.sync.Atomic.new(std.u64.MAX), tight: std.sync.Atomic.new(0u32), watched: std.sync.Mutex.new(watched) }
+}
+
+/// Refuses writes for `place` once the buffer has taken `until` bytes since the start.
+pub fn Gate.set(g: Gate, until: u64, place: Place) {
+    g.tight.store(if place == .Log { 0 } else { 1 }, .Release)
+    g.until.store(until, .Release)
+}
+
+/// Frees the gate once the last user is gone.
+pub fn let_go(move gate: std.sync.Shared<Gate>) {
+    std.sync.Shared.release_with(move gate) { move g =>
+        let Gate { watched, .. } = move g
+        let _ = std.sync.Mutex.into_inner(move watched)
+    }
+}
+
+/// Which volume has no room for another write. `taken` is [[Load.taken]] now.
+pub fn Gate.lacks(g: Gate, taken: u64) -> Option<Place> {
+    if taken < g.until.load(.Acquire) { return .None }
+    .Some(if g.tight.load(.Acquire) == 0 { .Log } else { .Storage })
+}
+
+pub fn Place.refusal(p: Place) -> str {
+    match p {
+        .Log => "write refused: the WAL volume is low on free space (WAL volume disk pressure); nothing was written, retry",
+        .Storage => "write refused: the storage volume is low on free space; nothing was written, retry",
+    }
+}
+
+/// What the system says about a volume.
+@derive(Copy, Eq, Show)
+struct Seen { size: u64, free: u64 }
+
+@derive(Copy, Eq, Show)
+struct Levels { shut: u64, open: u64 }
+
+fn levels(v: Volume, size: u64) -> Levels {
+    let share = size / FULL_SHARE
+    let shut = std.num.min(v.reserve, share)
+    Levels { shut, open: shut.saturating_add(std.num.min(v.band, share)) }
+}
+
+/// How many more bytes may be taken until the next look: `.None` refuses all. What is held counts as
+/// written, because it has been accepted.
+fn judge(v: Volume, mut w: Watched, seen: Option<Seen>, files: Option<u64>, held: u64, full: u64, now: u64) -> Option<u64> {
+    let room = std.u64.MAX
+    let good = true
+    if seen is .Some(s) {
+        let l = levels(v, s.size)
+        let free = s.free.saturating_sub(held)
+        room = free.saturating_sub(l.shut)
+        good = free >= l.open
+    }
+    if v.cap > 0 && files is .Some(used) {
+        room = std.num.min(room, v.cap.saturating_sub(used))
+        good = good && used <= v.cap - std.num.min(v.band, v.cap / FULL_SHARE)
+    }
+    let hit = full != w.full
+    w.full = full
+    if room == 0 || hit {
+        if w.shut.is_none() || hit { w.shut = .Some(now) }
+    } else if w.shut is .Some(since) && good && now.saturating_sub(since) >= LEAST_NS {
+        w.shut = .None
+    }
+    if w.shut.is_some() { .None } else { .Some(room) }
+}
+
+/// Looks at every volume and sets the gate. Take `load` just before. Call it a few times a second,
+/// from one task. Returns whether the log should give back the space of its active file, because
+/// nothing else ends that file while writes are refused.
+pub fn look(g: Gate, load: Load) -> bool needs { Native, std.sys.Fs, std.sys.Clock, std.Log, arc_metrics.Metrics } {
+    let now = std.sys.Clock.now()
+    let until = std.u64.MAX
+    let tight: u32 = 0
+    let any = false
+    let log_shut = false
+    g.watched.with({ mut all => {
+        for i in 0..g.volumes.len() {
+            let v = g.volumes[i].clone()
+            let full = if v.place == .Log { load.log_full } else { load.storage_full }
+            let was = all[i].shut.is_some()
+            let seen = see(v, mut all[i])
+            let files: Option<u64> = if v.place == .Log { log_bytes(v.path) } else { .None }
+            if v.place == .Log {
+                if seen is .Some(s) { arc_metrics.Metrics.set(arc_metrics.WAL_DISK_FREE_BYTES, std.num.min(s.free, std.i64.MAX.to_u64()).to_i64()) }
+                if files is .Some(n) { arc_metrics.Metrics.set(arc_metrics.WAL_DIRECTORY_BYTES, n.to_i64()) }
+            }
+            let room = judge(v, mut all[i], seen, files, load.held, full, now)
+            let shut = room.is_none()
+            if shut != was { tell(v, seen, files, shut) }
+            if shut { any = true; if v.place == .Log { log_shut = true } }
+            // A row can need its size in the log and in the storage, on the same volume.
+            let ends = if room is .Some(n) { if n == std.u64.MAX { n } else { load.taken.saturating_add(n / g.volumes.len()) } } else { 0 }
+            if ends < until { until = ends; tight = if v.place == .Log { 0 } else { 1 } }
+            if !shut && v.keep > 0 && !all[i].kept && now >= all[i].keep_at && seen is .Some(s) && s.free.saturating_sub(load.held) >= levels(v, s.size).open.saturating_add(v.keep) {
+                let file = "${v.path}/$KEPT"
+                if (try std.sys.Fs.exists(file)) is .Ok(true) { all[i].kept = true; continue }
+                match (try make_kept(v.path, v.keep)) {
+                    .Ok(_) => { all[i].kept = true; std.Log.info("Space reserved on the WAL volume: a start on a full disk gives it up to have room", [.Str("file", file), .Uint("bytes", v.keep)]) },
+                    .Err(e) => {
+                        all[i].keep_at = now.saturating_add(60_000_000_000)
+                        std.Log.warn("Cannot reserve space on the WAL volume; tried again in a minute", [.Str("file", file), .Str("error", e.kind.message())])
+                    },
+                }
+            }
+        }
+    } })
+    g.set(until, if tight == 0 { .Log } else { .Storage })
+    arc_metrics.Metrics.set(arc_metrics.WAL_DISK_PRESSURE, if any { 1 } else { 0 })
+    log_shut
+}
+
+/// The state of the volume, or `.None` when the system does not say. That is logged once, and again
+/// after it has worked in between.
+fn see(v: Volume, mut w: Watched) -> Option<Seen> needs { Native, std.Log, arc_metrics.Metrics } {
+    let out: Vec<u64> = [0, 0]
+    let code = Native.of(std.bytes.of_str(v.path), mut out.slice_mut(0, 2))
+    if code != 0 || out[0] == 0 {
+        if v.place == .Log { arc_metrics.Metrics.add(arc_metrics.WAL_DISK_STAT_ERRORS, 1) }
+        if !w.unread {
+            w.unread = true
+            std.Log.warn("Cannot read the free space of a volume: writes are not refused for it until that works", [.Str("directory", v.path), .Int("error_number", code.to_i64())])
+        }
+        return .None
+    }
+    w.unread = false
+    if v.reserve > out[0] / FULL_SHARE && !w.clamped {
+        w.clamped = true
+        std.Log.info("The volume is small: a fifth of it is kept free", [.Str("directory", v.path), .Uint("volume_bytes", out[0]), .Uint("reserve_bytes", out[0] / FULL_SHARE)])
+    }
+    .Some(Seen { size: out[0], free: out[1] })
+}
+
+fn tell(v: Volume, seen: Option<Seen>, files: Option<u64>, shut: bool) needs { std.Log } {
+    let fields: Vec<std.log.Field> = [.Str("directory", v.path)]
+    if seen is .Some(s) {
+        let l = levels(v, s.size)
+        fields.push(.Uint("free_bytes", s.free))
+        fields.push(.Uint("reserve_bytes", l.shut))
+        fields.push(.Uint("open_again_bytes", l.open))
+    }
+    if v.cap > 0 && files is .Some(n) { fields.push(.Uint("log_bytes", n)); fields.push(.Uint("max_directory_bytes", v.cap)) }
+    let name = if v.place == .Log { "WAL" } else { "storage" }
+    if shut { std.Log.warn("The $name volume is low on space: writes are refused (503) until there is room", fields) }
+    else { std.Log.info("The $name volume has room again: writes are taken", fields) }
+}
+
+/// The bytes of the files in the directory of the log. Files that recovery has set aside do not
+/// count, because only a person removes them, and neither does the kept file.
+fn log_bytes(directory: str) -> Option<u64> needs { std.sys.Fs } {
+    let .Ok(found) = (try std.sys.Fs.list(directory)) else { return .None }
+    let sum: u64 = 0
+    for e in found {
+        if e.name.ends_with(".failed") || e.name.starts_with(KEPT) { continue }
+        if (try std.sys.Fs.stat("$directory/${e.name}")) is .Ok(s) { sum += s.len }
+    }
+    .Some(sum)
+}
+
+/// Writes bytes that no file system can make smaller, under another name first.
+fn make_kept(directory: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$directory/$KEPT"
+    let part = "$path.tmp"
+    let _ = try std.sys.Fs.remove(part)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, 0o600)?
+    let done = try fill(fd, size)
+    std.sys.Fs.close_quiet(move fd)
+    if done is .Ok(_) { done = try std.sys.Fs.rename(part, path) }
+    if done is .Err(e) {
+        let _ = try std.sys.Fs.remove(part)
+        fail e.clone()
+    }
+}
+
+fn fill(fd: std.os.Fd, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Always the same bytes: they only have to be hard to pack.
+    let x: u64 = 0x9E37_79B9_7F4A_7C15
+    let at: u64 = 0
+    while at < size {
+        let n = std.num.min(size - at, MIB)
+        let block = std.bytes.Bytes.with_capacity(n)
+        while block.len() < n {
+            x = x ^ (x << 13)
+            x = x ^ (x >> 7)
+            x = x ^ (x << 17)
+            block.push_u64_le(x)
+        }
+        std.sys.Fs.write_at(fd, at, block.view_of()[0..n])?
+        at += n
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Before anything is written at the start: gives up the kept file when the volume is full, or when
+/// `wanted` is false, because then nothing keeps it.
+pub fn prepare(directory: str, wanted: bool) needs { Native, std.sys.Fs, std.Log } {
+    let path = "$directory/$KEPT"
+    let _ = try std.sys.Fs.remove("$path.tmp")
+    if (try std.sys.Fs.stat(path)) is .Err(_) { return }
+    let free = std.u64.MAX
+    if wanted {
+        let out: Vec<u64> = [0, 0]
+        if Native.of(std.bytes.of_str(directory), mut out.slice_mut(0, 2)) != 0 { return }
+        free = out[1]
+        if free >= START_BYTES { return }
+    }
+    if (try std.sys.Fs.remove(path)) is .Err(e) {
+        std.Log.error("Cannot remove the file that reserves space on the WAL volume", [.Str("file", path), .Str("error", e.kind.message())])
+    } else if wanted {
+        std.Log.error("The WAL volume is full: gave up the reserved space, so that the server can start. Writes are refused until there is room", [.Str("file", path), .Uint("free_bytes", free)])
+    } else {
+        std.Log.info("Removed the file that reserved space on the WAL volume: it is not used with these settings", [.Str("file", path)])
+    }
+}
