@@ -67,7 +67,7 @@ The root is made absolute and created with mode 0700. Directories are 0700 and f
 
 **Directories** (`local_durable.go`): created from the top down, with each parent fsynced, one task per directory at a time, cached (8192 entries). A directory removed by a concurrent delete is created again and the write retried. ENOENT means the directory is gone, and so does EINVAL on macOS. A file system that cannot fsync directories (EINVAL, ENOTSUP, ENOSYS) gets one warning and is accepted.
 
-**Delete** (`local.go:848`): also deletes `<key>.part`. A missing key is success **[run]**. `remove_dir` removes an empty directory, and, as in Go, a file at that path.
+**Delete** (`local.go:848`): also deletes `<key>.part`. A missing key is success **[run]**. The removal is not durable by itself: after a power loss the object can be back. `sync_removed(keys)`, not in Go, syncs every directory above these keys up to the root, each once. A caller that keeps a record of the objects deletes them, calls this, and only then deletes the record. An object store does nothing here. `remove_dir` removes an empty directory, and, as in Go, a file at that path.
 
 **Leftovers of uploads** (`local.go:1623`, `1501`): `list_staged` returns the files that end in `.part` by the key they belong to; `delete_staged` accepts each of these keys, also one that itself ends in `.part` (file `x.part.part`) **[run]**. A partial whose key can never be valid is not in it.
 
