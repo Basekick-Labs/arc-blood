@@ -7,7 +7,7 @@ const VERSION: str = "dev"
 struct CannotStart { text: str }
 
 /// The settings, checked by `arc_config` and by each unit for its own section.
-struct Start { loaded: arc_config.Loaded, tokens: auth.TokenSettings, slow_checks: u64, buffer: ingest.BufferOptions, imports: arc_import.ImportOptions, cpus: u64, log: Option<LogSettings>, spilled: Vec<query.SpillFile> = [] }
+struct Start { loaded: arc_config.Loaded, tokens: auth.TokenSettings, slow_checks: u64, buffer: ingest.BufferOptions, imports: arc_import.ImportOptions, cpus: u64, log: Option<LogSettings>, compaction: Option<compaction_api.UnitSettings>, spilled: Vec<query.SpillFile> = [] }
 
 /// Whether authentication or TLS is on. Only a clear "off" turns it off: other text that reads as false
 /// stops the start, so that a typing mistake cannot open the server to everyone or send tokens in the clear.
@@ -34,6 +34,9 @@ fn read_settings() -> Start needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.
     let imports = arc_import.import_options(s) catch { e => fail CannotStart { text: "Failed to load config: ${e.message}" } }
     buffer.log = s.flag("wal.enabled")
     let log: Option<LogSettings> = if buffer.log { .Some(log_settings(s, std.num.max(buffer.max_buffer_size, 1).to_u64())?) } else { .None }
+    // `.None` while compaction is off.
+    let (files, about_files) = compaction_api.unit_settings(loaded, cpus, cron.local_zone()) catch { e => fail CannotStart { text: "Failed to load config: ${e.message}" } }
+    for w in about_files { loaded.warnings.push(w.clone()) }
     imports.max_payload = loaded.core.max_payload_size
     for w in about_ingest { loaded.warnings.push(w.clone()) }
     for w in resolve_limits(mut loaded.core, std.os.nofile_soft_limit(), enabled) { loaded.warnings.push(w.clone()) }
@@ -43,7 +46,7 @@ fn read_settings() -> Start needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.
     if s.int("database.thread_count") > MAX_THREADS {
         loaded.warnings.push(arc_config.Warning { key: "database.thread_count", value: s.text("database.thread_count"), message: "database.thread_count is above the limit of this port of Arc: using $MAX_THREADS" })
     }
-    Start { cpus, slow_checks: slow_checks(cpus, server_options(loaded.core).workers), loaded, tokens, buffer, imports, log }
+    Start { cpus, slow_checks: slow_checks(cpus, server_options(loaded.core).workers), loaded, tokens, buffer, imports, log, compaction: files }
 }
 
 /// Stops the start when the server could not listen, before anything is created or a token is shown.
@@ -241,6 +244,11 @@ fn serve_with_database(start: Start, licensed: Option<license.License>, db: duck
     // Before the first token is made and shown: these settings can stop the start.
     let unit = lifecycle_settings(s, configured, start.loaded.core.compaction_temp_directory)?
     let started_ns = std.sys.Clock.now()
+    let program = ""
+    if start.compaction is .Some(c) {
+        program = std.sys.Process.self_path()?
+        compaction_api.make_temp_dir(c) catch { e => fail CannotStart { text: "Cannot create compaction.temp_directory ${e.path}: ${e.kind.message()}" } }
+    }
     let views = monitor.Settings { metrics_public: s.flag("auth.metrics_public"), cpus: start.cpus, arch: go_arch(), started_ns, interval_s: s.int("metrics.timeseries_interval_seconds").to_u64(), retention_minutes: s.int("metrics.timeseries_retention_minutes").to_u64() }
     // Whatever can refuse the start comes before `auth.prepare`: the first token is shown only once.
     provide { sql.sqlite.Open(path, readers: 4, busy_ms: 5000) } {
@@ -251,7 +259,7 @@ fn serve_with_database(start: Start, licensed: Option<license.License>, db: duck
         let tiers = tiering_settings(s, licensed.is_some())
         if !start.tokens.enabled {
             std.Log.warn("Authentication is DISABLED - all endpoints are public")
-            let on = Enabled { monitor: move views, auth: false, license: licensed.clone(), license_configured: has_license_setting(start.loaded.settings), lifecycle: move unit, audit: trail, tiering: tiers, storage_path: start.loaded.core.storage_path.clone(), spilled: start.spilled.clone() }
+            let on = Enabled { monitor: move views, auth: false, license: licensed.clone(), license_configured: has_license_setting(start.loaded.settings), lifecycle: move unit, audit: trail, tiering: tiers, storage_path: start.loaded.core.storage_path.clone(), compaction: start.compaction.clone(), program, spilled: start.spilled.clone() }
             provide { auth.Tokens.Off, auth.Access.ByToken, server.Gate.Open } { with_log(start, own, db, signals, started_ns, on, tls_server)? }
             return
         }
@@ -259,7 +267,7 @@ fn serve_with_database(start: Start, licensed: Option<license.License>, db: duck
         if !ready.banner.is_empty() { std.sys.Stdio.eprintln(ready.banner) }
         let (ttl, size) = (s.int("auth.cache_ttl"), s.int("auth.max_cache_size"))
         std.Log.info("Authentication enabled", [.Str("db_path", configured), .Int("cache_ttl", ttl), .Int("max_cache_size", size)])
-        let on = Enabled { monitor: move views, auth: true, license: licensed.clone(), license_configured: has_license_setting(start.loaded.settings), lifecycle: move unit, audit: trail, tiering: tiers, storage_path: start.loaded.core.storage_path.clone(), spilled: start.spilled.clone() }
+        let on = Enabled { monitor: move views, auth: true, license: licensed.clone(), license_configured: has_license_setting(start.loaded.settings), lifecycle: move unit, audit: trail, tiering: tiers, storage_path: start.loaded.core.storage_path.clone(), compaction: start.compaction.clone(), program, spilled: start.spilled.clone() }
         provide { auth.Tokens.Database(auth.TokensConfig { cache_ttl_seconds: ttl, max_cache_size: size, slow_checks: start.slow_checks, platform_id: ready.platform_id }) } {
             provide { auth.Gate(s.flag("auth.metrics_public")), auth.Access.ByToken } { with_log(start, own, db, signals, started_ns, on, tls_server)? }
         }
@@ -315,6 +323,11 @@ fn open_and_serve(given: Start, licensed: Option<license.License>, signals: std.
     let asked = start.loaded.settings.int("database.thread_count")
     if limit > 0 && (asked <= 0 || asked > limit.to_i64()) && duckdb.scalar_text(db, "SELECT current_setting('threads')::VARCHAR")? == "$limit" {
         std.Log.info("License core limit applied to DuckDB threads", [.Uint("duckdb_threads", limit.to_u64())])
+    }
+    if start.compaction is .Some(c) {
+        let limited = c.with_memory(db).with_threads(limit.to_u64(), start.cpus)
+        if limited.cycle.threads < c.cycle.threads { std.Log.info("License/effective core limit applied to compaction subprocess threads", [.Uint("compaction_threads", limited.cycle.threads), .Uint("configured_threads", c.cycle.threads)]) }
+        start.compaction = .Some(limited)
     }
     // Before authentication: a start that fails here must not have created and shown the first token.
     try {

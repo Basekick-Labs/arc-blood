@@ -1,0 +1,107 @@
+namespace compaction_api
+
+fn at_clock(day: i64, hour: i64, minute: i64) -> i64 { (1_795_132_800 + ((day * 24 + hour) * 60 + minute) * 60) * 1_000_000_000 }
+
+/// Moves the clock to a time of day, 0 being 2026-11-20.
+fn go_to(day: i64, hour: i64, minute: i64) needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.Duration { ns: at_clock(day, hour, minute) - std.sys.Clock.wall().ns })
+}
+
+/// The cycles, oldest first.
+fn cycles() -> Vec<str> needs { compaction.Cycles } {
+    let all = compaction.Cycles.page(100).cycles.map { c => "${c.scope.source.name()} ${std.text.join(c.scope.tiers, ",")} ${c.status.name()}" }
+    all.reverse()
+    all
+}
+
+fn skips() -> (u64, u64) needs { arc_metrics.Metrics } { (arc_metrics.Metrics.get(arc_metrics.COMPACTION_SCHEDULED_SKIPS_HOURLY).to_u64(), arc_metrics.Metrics.get(arc_metrics.COMPACTION_SCHEDULED_SKIPS_DAILY).to_u64()) }
+
+test "each schedule runs at its time, once" {
+    let s = mine()?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live, compaction.Readers.None } {
+        provide { storage.Storage.Local(on_s()), storage.NameTime.Live, compaction.FileLocks.Live(""), compaction.Cycles.Live, compaction.LeftAlone.Nothing } { provide { compaction.OpenJobs.Live, Merge } {
+            ready()?
+            go_to(0, 2, 30)
+            let due: Vec<Option<i64>> = s.timers.map { t => fire_after(s, t, std.sys.Clock.wall().ns) }
+            assert due == [.Some(at_clock(0, 3, 5)), .Some(at_clock(1, 3, 0))] || due == [.Some(at_clock(0, 3, 5)), .Some(at_clock(0, 3, 0))]
+            run_due(s, mut due)
+            assert cycles().is_empty()
+            go_to(0, 3, 0)
+            run_due(s, mut due)
+            run_due(s, mut due)
+            assert cycles() == ["scheduler daily completed"] && due[1] == .Some(at_clock(1, 3, 0))
+            go_to(0, 3, 6)
+            run_due(s, mut due)
+            run_due(s, mut due)
+            assert cycles() == ["scheduler daily completed", "scheduler hourly completed"] && due[0] == .Some(at_clock(0, 4, 5)) && skips() == (0, 0)
+
+            // While a request has a cycle, the schedule waits, and runs once after it.
+            let claim = compaction.Cycles.claim(compaction.CycleScope { source: .Api })?
+            go_to(0, 4, 5)
+            run_due(s, mut due)
+            assert cycles().len() == 3 && skips() == (0, 0) && due[0] == .Some(at_clock(0, 4, 5))
+            go_to(0, 6, 10)
+            run_due(s, mut due)
+            run_due(s, mut due)
+            assert cycles().len() == 3 && skips() == (2, 0)
+            compaction.run_cycle(move claim, s.cycle)
+            run_due(s, mut due)
+            run_due(s, mut due)
+            assert cycles()[2..].to_vec() == ["api  completed", "scheduler hourly completed"] && skips() == (2, 0) && due[0] == .Some(at_clock(0, 7, 5))
+
+            // The clock was wrong until now: one cycle each, and no skips.
+            go_to(4000, 1, 0)
+            run_due(s, mut due)
+            run_due(s, mut due)
+            assert cycles().len() == 6 && skips() == (2, 0) && due[0] == .Some(at_clock(4000, 1, 5))
+
+            // It is set back by a little, and then by years.
+            let seen = at_clock(4000, 1, 0) + 1_000_000_000
+            follow_clock(s, mut due, mut seen)
+            assert due[0] == .Some(at_clock(4000, 1, 5)) && seen == at_clock(4000, 1, 0)
+            seen = at_clock(8000, 1, 0)
+            due[0] = .Some(at_clock(8000, 1, 5))
+            follow_clock(s, mut due, mut seen)
+            assert due[0] == .Some(at_clock(4000, 1, 5)) && seen == at_clock(4000, 1, 0)
+        } }
+    }
+}
+
+test "the task runs what a request left, and ends when compaction stops" {
+    let s = mine()?
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live, compaction.Readers.None } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: dir.path().clone() }]), storage.NameTime.Live, compaction.FileLocks.Live(""), compaction.Cycles.Live, compaction.LeftAlone.Nothing } { provide { compaction.OpenJobs.Live, Merge } {
+            ready()?
+            run_cycles(.None)
+            scope {
+                let task = fork { run_cycles(.Some(s.clone())) }
+                match move (try compaction.Cycles.claim(compaction.CycleScope { source: .Api, tiers: ["daily"] })) {
+                    .Ok(claim) => compaction.Cycles.leave(move claim),
+                    .Err(_) => {},
+                }
+                assert ends_within(std.time.seconds(20))
+                stop_cycles(std.time.seconds(20))
+                let _ = task.join()
+            }
+            assert cycles() == ["api daily completed"] && compaction.Cycles.halted() == .Stop
+        } }
+    }
+}
+
+test "a claim that comes as compaction stops still ends" {
+    let s = mine()?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live, compaction.Readers.None } {
+        provide { storage.Storage.Local(on_s()), storage.NameTime.Live, compaction.FileLocks.Live(""), compaction.Cycles.Live, compaction.LeftAlone.Nothing } { provide { compaction.OpenJobs.Live, Merge } {
+            ready()?
+            let claim = compaction.Cycles.claim(compaction.CycleScope { source: .Api, tiers: ["daily"] })?
+            compaction.Cycles.leave(move claim)
+            // Nobody runs it, so after the time it is told to be killed.
+            stop_cycles(std.time.seconds(1))
+            assert compaction.Cycles.halted() == .Kill
+            run_cycles(.Some(s.clone()))
+            assert compaction.Cycles.page(1).running is .None && cycles().len() == 1
+        } }
+    }
+}

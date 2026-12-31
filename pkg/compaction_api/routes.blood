@@ -1,0 +1,412 @@
+/// The routes under `/api/v1/compaction`. Go Arc: `internal/api/compaction.go`.
+namespace compaction_api
+
+pub const STATUS: u32 = 700
+pub const STATS: u32 = 701
+pub const CANDIDATES: u32 = 702
+pub const JOBS: u32 = 703
+pub const HISTORY: u32 = 704
+pub const LIST_CYCLES: u32 = 705
+pub const GET_CYCLE: u32 = 706
+pub const LIST_TOO_WIDE: u32 = 707
+pub const CLEAR_TOO_WIDE: u32 = 708
+pub const LIST_MISFILED: u32 = 709
+pub const CLEAR_MISFILED: u32 = 710
+pub const TRIGGER: u32 = 711
+
+/// Reading is for administrators too: the answers name databases and measurements of everybody.
+pub fn routes(mut b: server.Routes) fails { server.RouteError } {
+    b.add(.Get, "/api/v1/compaction/status", STATUS, .Admin)?
+    b.add(.Get, "/api/v1/compaction/stats", STATS, .Admin)?
+    b.add(.Get, "/api/v1/compaction/candidates", CANDIDATES, .Admin)?
+    b.add(.Get, "/api/v1/compaction/jobs", JOBS, .Admin)?
+    b.add(.Get, "/api/v1/compaction/history", HISTORY, .Admin)?
+    b.add(.Get, "/api/v1/compaction/cycles", LIST_CYCLES, .Admin)?
+    b.add(.Get, "/api/v1/compaction/cycles/:id", GET_CYCLE, .Admin)?
+    b.add(.Get, "/api/v1/compaction/too-wide", LIST_TOO_WIDE, .Admin)?
+    b.add(.Delete, "/api/v1/compaction/too-wide", CLEAR_TOO_WIDE, .Admin)?
+    b.add(.Get, "/api/v1/compaction/misfiled", LIST_MISFILED, .Admin)?
+    b.add(.Delete, "/api/v1/compaction/misfiled", CLEAR_MISFILED, .Admin)?
+    b.add(.Post, "/api/v1/compaction/trigger", TRIGGER, .Admin)?
+}
+
+/// Answers the routes above. Without settings the routes are not there, and nobody asks.
+pub service Requests {
+    fn handle(mut req: server.Request) -> server.Response;
+}
+
+pub layer Requests.Live(on: Option<UnitSettings>): Requests
+    needs { compaction.Cycles, compaction.LeftAlone, storage.Storage, compaction.OpenJobs, std.Log, std.sys.Clock }
+{
+    // Each holds a worker of the server.
+    let waiting: std.sync.Semaphore = std.sync.Semaphore.new(MOST_WAITING)
+
+    fn handle(mut req: server.Request) -> server.Response {
+        let .Some(s) = on else { return server.Response.error(404, "Not Found") }
+        match req.route_id {
+            STATUS => ok(status(s)),
+            STATS => ok(stats(s)),
+            CANDIDATES => candidates(req, s),
+            JOBS => ok(object([("active_jobs", num(compaction.Cycles.totals().active)), ("unit", text("attempts")), ("jobs", "[]")])),
+            HISTORY => history(req.raw_query()),
+            LIST_CYCLES => ok(list_cycles(req.raw_query())),
+            GET_CYCLE => get_cycle(req.param("id") ?? "", req.raw_query()),
+            LIST_TOO_WIDE => ok(list_too_wide()),
+            CLEAR_TOO_WIDE => cleared(compaction.LeftAlone.clear_wide(asked(req.raw_query(), "tier"), asked(req.raw_query(), "partition"))),
+            LIST_MISFILED => ok(list_misfiled()),
+            CLEAR_MISFILED => cleared(compaction.LeftAlone.clear_misfiled(asked(req.raw_query(), "tier"), asked(req.raw_query(), "path"))),
+            TRIGGER => trigger(req, s, waiting),
+            _ => server.Response.error(404, "Not Found"),
+        }
+    }
+}
+
+/// Answers nothing: for a server without compaction, and for tests of other units.
+pub layer Requests.Off: Requests {
+    fn handle(mut _req: server.Request) -> server.Response { server.Response.empty(599) }
+}
+
+/// The value of `name` in the query, or "".
+priv fn asked(query: str, name: str) -> str { gocompat.query_value(query, name) }
+
+/// The keys in the order of their bytes, as Go writes maps.
+priv fn object(fields: Vec<(str, str)>) -> str {
+    let sorted = fields.clone()
+    sorted.sort_by { a, b => a.0.cmp(b.0) }
+    "{${std.text.join(sorted.map { f => "${text(f.0)}:${f.1}" }, ",")}}"
+}
+priv fn array(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+priv fn text(s: str) -> str { gocompat.json_str(std.bytes.of_str(s).view_of()) }
+priv fn num(n: u64) -> str { "$n" }
+priv fn flag(b: bool) -> str { "$b" }
+priv fn texts(all: Vec<str>) -> str { array(all.map { s => text(s) }) }
+
+/// Go has no list when no tier is on.
+priv fn tiers_text(all: Vec<str>) -> str { if all.is_empty() { "null" } else { texts(all) } }
+
+priv fn ok(body: str) -> server.Response { server.Response.json(200, body) }
+priv fn error_of(status: u16, message: str) -> server.Response { server.Response.json(status, object([("error", text(message))])) }
+priv fn cleared(n: u64) -> server.Response { ok(object([("cleared", num(n))])) }
+
+priv fn status(s: UnitSettings) -> str needs { compaction.Cycles, std.sys.Clock } {
+    let t = compaction.Cycles.totals()
+    let running = compaction.Cycles.halted() == .No
+    let timers = s.timers.map { timer =>
+        let f: Vec<(str, str)> = [("enabled", "true"), ("running", flag(running)), ("schedule", text(timer.text))]
+        // Go writes its zero time for a schedule that never fires.
+        if running { f.push(("next_run", text(next_run(s, timer) ?? "0001-01-01T00:00:00Z"))) }
+        (timer.tier.name(), object(f))
+    }
+    object([
+        ("manager", object([("active_jobs", num(t.active)), ("total_completed", num(t.completed)), ("total_failed", num(t.failed))])),
+        ("schedulers", object(timers)),
+    ])
+}
+
+priv fn stats(s: UnitSettings) -> str needs { compaction.Cycles, compaction.LeftAlone } {
+    let t = compaction.Cycles.totals()
+    let page = compaction.Cycles.page(1)
+    let last: Option<compaction.Cycle> = if page.cycles.is_empty() { .None } else if page.cycles[0].status != .Running { .Some(page.cycles[0].clone()) } else { compaction.Cycles.cycle(page.cycles[0].id - 1).0 }
+    let f: Vec<(str, str)> = [
+        ("total_jobs_completed", num(t.completed)), ("total_jobs_failed", num(t.failed)), ("total_jobs_interrupted", num(t.interrupted)),
+        ("total_files_compacted", num(t.files)), ("total_bytes_saved", "${t.bytes_saved}"), ("total_bytes_saved_mb", gocompat.encode(t.bytes_saved.to_f64() / 1048576.0)),
+        ("total_manifests_recover", num(t.recovered)), ("active_jobs", num(t.active)), ("cycle_running", flag(page.running is .Some(_))),
+        ("current_cycle_id", num(if page.range is .Some((_, newest)) { newest } else { 0 })), ("boot_id", text(compaction.Cycles.boot_id())),
+        ("exclude_databases", texts(s.cycle.excluded)), ("paused", "false"), ("last_cycle", object(counters(last))),
+        ("partitions_too_wide", num(compaction.LeftAlone.wide().filter({ e => compaction.LeftAlone.is_skipped(e) }).len())),
+        ("recent_jobs", array(compaction.Cycles.attempts(10, 0).attempts.map { a => job_row(a) })),
+    ]
+    if !s.cycle.rules.is_empty() { f.push(("tiers", array(s.cycle.rules.map { r => tier_row(r) }))) }
+    object(f)
+}
+
+/// The totals are always zero, as in Go Arc.
+priv fn tier_row(r: compaction.Rules) -> str {
+    object([
+        ("tier", text(r.tier.name())), ("enabled", "true"), ("min_age_hours", "${r.min_age_hours}"), ("min_files", "${r.min_files}"),
+        ("total_compactions", "0"), ("total_files_compacted", "0"), ("total_bytes_saved", "0"), ("total_bytes_saved_mb", "0"),
+    ])
+}
+
+/// What `last_cycle` and a cycle have in common.
+priv fn counters(c: Option<compaction.Cycle>) -> Vec<(str, str)> {
+    let status = match c { .Some(c) => c.status.name(), .None => "" }
+    let c = c ?? compaction.Cycle { id: 0, scope: compaction.CycleScope { source: .Api }, started_at: std.time.Timestamp { ns: 0 } }
+    [
+        ("cycle_id", num(c.id)), ("status", text(status)), ("discovered_batches", num(c.discovered)), ("started_batches", num(c.started)),
+        ("succeeded_batches", num(c.succeeded)), ("failed_batches", num(c.failed)), ("interrupted_batches", num(c.interrupted)),
+        ("unstarted_batches", num(c.unstarted())), ("discovery_errors", num(c.discovery_errors)), ("skipped_too_wide", num(c.skipped_too_wide)),
+    ]
+}
+
+priv fn job_row(a: compaction.Attempt) -> str {
+    let f: Vec<(str, str)> = [
+        ("attempt_depth", num(a.depth)), ("cycle_id", num(a.cycle)), ("database", text(a.database)), ("measurement", text(a.measurement)),
+        ("partition_path", text(a.partition)), ("tier", text(a.tier.name())), ("success", flag(a.ended == .Succeeded)),
+    ]
+    if a.ended is .Failed(why) | .Interrupted(why) { f.push(("error", text(why))) }
+    if a.misfiled > 0 { f.push(("misfiled_inputs", num(a.misfiled))) }
+    if a.sizes is .Some(z) {
+        f.push(("files_compacted", num(z.files)))
+        f.push(("bytes_before", num(z.bytes_before)))
+        f.push(("bytes_after", num(z.bytes_after)))
+        if z.bytes_before > 0 { f.push(("compression_ratio", gocompat.encode(1.0 - z.bytes_after.to_f64() / z.bytes_before.to_f64()))) }
+    }
+    object(f)
+}
+
+/// How long the look for candidates may take.
+priv const LISTING: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+
+priv fn candidates(req: server.Request, s: UnitSettings) -> server.Response needs { compaction.LeftAlone, storage.Storage, compaction.OpenJobs, std.Log, std.sys.Clock } {
+    let found = compaction.all_candidates(s.cycle, LISTING, || -> bool { req.cancel.server_stopping() || req.cancel.reason() is .Some(_) }) catch {
+        storage.Error { text, .. } => return no_candidates(text),
+        compaction.Busy { reason, .. } => return no_candidates(reason),
+    }
+    let wide: Vec<str> = compaction.LeftAlone.wide().filter({ e => compaction.LeftAlone.is_skipped(e) }).map { e => "${e.tier}/${e.partition}" }
+    wide.sort()
+    let rows = found.map { c => object([
+        ("database", text(c.database)), ("measurement", text(c.measurement)), ("partition_path", text(c.partition)), ("file_count", num(c.files.len())),
+        ("tier", text(c.tier.name())), ("too_wide", flag((try wide.binary_search("${c.tier.name()}/${c.partition}")) is .Ok(_))), ("settled", flag(c.settled)),
+    ]) }
+    ok(object([("count", num(found.len())), ("candidates", array(rows))]))
+}
+
+priv fn no_candidates(why: str) -> server.Response needs { std.Log } {
+    std.Log.error("Failed to find compaction candidates", [.Str("error", why)])
+    error_of(500, "Failed to find candidates: $why")
+}
+
+priv fn list_too_wide() -> str needs { compaction.LeftAlone } {
+    let all = compaction.LeftAlone.wide()
+    let rows = all.map { e => object([
+        ("tier", text(e.tier)), ("partition", text(e.partition)), ("files", num(e.files.len())), ("reason", text(e.reason)), ("failures", num(e.strikes)),
+        ("skipped", flag(compaction.LeftAlone.is_skipped(e))), ("settings", text(e.settings)), ("first_failure", text(e.first_failure)), ("last_failure", text(e.last_failure)),
+    ]) }
+    object([("partitions", array(rows)), ("count", num(all.len())), ("current_settings", text(compaction.LeftAlone.settings())), ("scope", text("this node"))])
+}
+
+priv fn list_misfiled() -> str needs { compaction.LeftAlone } {
+    let all = compaction.LeftAlone.misfiled()
+    let rows = all.map { e => object([
+        ("tier", text(e.tier)), ("path", text(e.path)), ("partition", text(e.partition)), ("min_time", text(e.min_time)), ("max_time", text(e.max_time)), ("found_at", text(e.found_at)),
+    ]) }
+    object([("files", array(rows)), ("count", num(all.len())), ("scope", text("this node"))])
+}
+
+/// The page size: 10 for a value that is none, and never above `most`.
+priv fn limit_of(query: str, most: u64) -> u64 {
+    let raw = asked(query, "limit")
+    match atoi(raw) { .Some(n) if n >= 1 => std.num.min(n.to_u64(), most), _ => 10 }
+}
+
+/// Go's `strconv.Atoi`: `.None` for anything but a whole number that fits.
+priv fn atoi(s: str) -> Option<i64> {
+    let digits = if s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    if digits.starts_with("+") { return .None }
+    let n = std.num.parse_i64(digits) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(n)
+}
+
+/// An id is a whole number from 1.
+priv fn id_of(raw: str) -> Option<u64> { match atoi(raw) { .Some(n) if n >= 1 => .Some(n.to_u64()), _ => .None } }
+
+/// Whether the ids of the request are those of another process.
+priv fn is_other_boot(query: str) -> bool needs { compaction.Cycles } {
+    let raw = asked(query, "boot_id")
+    !raw.is_empty() && raw != compaction.Cycles.boot_id()
+}
+
+priv const OTHER_BOOT: str = "this cycle id was handed out by another Arc process: this one has restarted since, or the request reached another node. Cycle ids restart at 1 with each process, so a record with the same number here is another cycle. boot_id is this process's."
+
+priv fn history(query: str) -> server.Response needs { compaction.Cycles } {
+    let limit = limit_of(query, compaction.ATTEMPTS_KEPT)
+    let raw = asked(query, "cycle_id")
+    let cycle: u64 = 0
+    if !raw.is_empty() {
+        let .Some(id) = id_of(raw) else { return error_of(400, "cycle_id must be a positive integer") }
+        cycle = id
+    }
+    let f: Vec<(str, str)> = [("boot_id", text(compaction.Cycles.boot_id())), ("capacity", num(compaction.ATTEMPTS_KEPT)), ("unit", text("attempts"))]
+    if cycle > 0 { f.push(("cycle_id", num(cycle))) }
+    if cycle > 0 && is_other_boot(query) {
+        for x in [("recent_jobs", "[]"), ("matched", "0"), ("page_size", "0"), ("cycle_retained", "false"), ("boot_id_mismatch", "true"), ("message", text(OTHER_BOOT))] { f.push((x.0.clone(), x.1.clone())) }
+        return ok(object(f))
+    }
+    let p = compaction.Cycles.attempts(limit, cycle)
+    f.push(("total_jobs", num(p.completed)))
+    f.push(("recent_jobs", array(p.attempts.map { a => job_row(a) })))
+    f.push(("matched", num(p.matched)))
+    f.push(("page_size", num(p.attempts.len())))
+    f.push(("retained", num(p.kept)))
+    f.push(("truncated", flag(p.more)))
+    if p.maybe_forgotten { f.push(("may_have_evicted_earlier_attempts", "true")) }
+    if cycle == 0 { return ok(object(f)) }
+    if p.cycle is .Some(c) {
+        f.push(("cycle_status", text(c.status.name())))
+        f.push(("cycle_failed_batches", num(c.failed)))
+        f.push(("cycle_started_batches", num(c.started)))
+        if c.failed_partitions.len() > 0 {
+            f.push(("cycle_failed_partitions", partitions_of(c)))
+            f.push(("cycle_failed_partition_count", num(c.failed_partitions.len())))
+        }
+        if c.failed_partitions_cut { f.push(("cycle_failed_partitions_truncated", "true")) }
+        return ok(object(f))
+    }
+    f.push(("cycle_retained", "false"))
+    if p.range is .Some((oldest, newest)) {
+        f.push(("oldest_retained_cycle", num(oldest)))
+        f.push(("newest_retained_cycle", num(newest)))
+    }
+    f.push(("message", text("this node retains no record of that compaction cycle, so an empty result here does not mean the cycle failed nothing. Cycle ids restart at 1 when the process restarts (send the trigger's boot_id with the id to tell processes apart), and cycles run on the node holding the compactor lease.")))
+    ok(object(f))
+}
+
+priv fn partitions_of(c: compaction.Cycle) -> str { object(c.failed_partitions.entries_cloned().map { e => (e.0.clone(), num(e.1)) }) }
+
+/// `whole` adds the failed partitions, which can be many.
+priv fn cycle_fields(c: compaction.Cycle, whole: bool) -> Vec<(str, str)> needs { std.sys.Clock } {
+    let f = counters(.Some(c.clone()))
+    f.push(("source", text(c.scope.source.name())))
+    f.push(("databases", match c.scope.databases { .Some(all) => texts(all), .None => "null" }))
+    f.push(("measurement", text(c.scope.measurement)))
+    f.push(("tiers", tiers_text(c.scope.tiers)))
+    // The difference is that of the two times as they are written.
+    let start = c.started_at.ns / 1_000_000_000
+    f.push(("started_at", text(gocompat.rfc3339(start * 1_000_000_000))))
+    let end = match c.finished_at {
+        .Some(at) => {
+            f.push(("finished_at", text(gocompat.rfc3339(at.ns))))
+            at.ns / 1_000_000_000
+        },
+        .None => std.sys.Clock.wall().ns / 1_000_000_000,
+    }
+    f.push(("duration_seconds", "${end - start}"))
+    if !c.error.is_empty() { f.push(("error", text(c.error))) }
+    if c.failed_partitions.len() > 0 {
+        if whole { f.push(("failed_partitions", partitions_of(c))) }
+        f.push(("failed_partition_count", num(c.failed_partitions.len())))
+    }
+    if c.failed_partitions_cut { f.push(("failed_partitions_truncated", "true")) }
+    f
+}
+
+/// A cycle with all it has, as its own route and a trigger that waited answer it.
+priv fn whole_cycle(c: compaction.Cycle) -> str needs { compaction.Cycles, std.sys.Clock } {
+    let f = cycle_fields(c, true)
+    f.push(("boot_id", text(compaction.Cycles.boot_id())))
+    object(f)
+}
+
+priv fn list_cycles(query: str) -> str needs { compaction.Cycles, std.sys.Clock } {
+    let p = compaction.Cycles.page(limit_of(query, compaction.CYCLES_KEPT))
+    let f: Vec<(str, str)> = [("cycles", array(p.cycles.map { c => object(cycle_fields(c, false)) })), ("retained", num(p.kept)), ("boot_id", text(compaction.Cycles.boot_id()))]
+    if p.range is .Some((oldest, newest)) {
+        f.push(("oldest_retained", num(oldest)))
+        f.push(("newest_retained", num(newest)))
+    }
+    if p.running is .Some(id) { f.push(("running_cycle_id", num(id))) }
+    object(f)
+}
+
+priv fn get_cycle(raw: str, query: str) -> server.Response needs { compaction.Cycles, std.sys.Clock } {
+    let .Some(id) = id_of(raw) else { return error_of(400, "cycle id must be a positive integer") }
+    let f: Vec<(str, str)> = [("cycle_id", num(id)), ("boot_id", text(compaction.Cycles.boot_id()))]
+    if is_other_boot(query) {
+        f.push(("error", text("no record of this compaction cycle in this process")))
+        f.push(("boot_id_mismatch", "true"))
+        f.push(("message", text(OTHER_BOOT)))
+        return server.Response.json(404, object(f))
+    }
+    let (found, range) = compaction.Cycles.cycle(id)
+    if found is .Some(c) { return ok(whole_cycle(c)) }
+    f.push(("error", text("no retained record of this compaction cycle on this node")))
+    let message = match range {
+        .None => "this node has recorded no compaction cycle. History is held in memory only and is lost on restart, and cycles run on the node holding the compactor lease.",
+        .Some((oldest, newest)) => {
+            f.push(("oldest_retained", num(oldest)))
+            f.push(("newest_retained", num(newest)))
+            if id < oldest { "this cycle is older than the window this node retains. History is held in memory only, so it is also lost on restart." }
+            else { "this node has recorded no cycle with that id. Cycle ids restart at 1 when the process restarts (send the trigger's boot_id with the id to tell processes apart), and cycles run on the node holding the compactor lease, so a cycle triggered elsewhere is not recorded here." }
+        },
+    }
+    f.push(("message", text(message)))
+    server.Response.json(404, object(f))
+}
+
+/// The longest wait for the end of a cycle.
+priv const LONGEST_WAIT_NS: i64 = 600_000_000_000
+priv const LOOK_FOR_THE_END: std.time.Duration = std.time.Duration { ns: 250_000_000 }
+/// Requests that wait at the same time. One more gets its answer at once.
+priv const MOST_WAITING: u64 = 4
+
+/// Claims a cycle and leaves it to [[run_cycles]].
+priv fn trigger(req: server.Request, s: UnitSettings, waiting: view std.sync.Semaphore) -> server.Response needs { compaction.Cycles, std.Log, std.sys.Clock } {
+    let query = req.raw_query()
+    let wait: i64 = 0
+    let raw = asked(query, "wait")
+    if !raw.is_empty() {
+        match gocompat.parse_duration(raw) {
+            .Some(ns) if ns > 0 => wait = std.num.min(ns, LONGEST_WAIT_NS),
+            _ => return error_of(400, "wait must be a positive duration such as 90s or 5m"),
+        }
+    }
+    let (database, measurement) = (asked(query, "database"), asked(query, "measurement"))
+    if !database.is_empty() && !gocompat.is_database_name(database) {
+        return error_of(400, "Invalid database name: must start with a letter and contain only alphanumeric characters, underscores, or hyphens (max 64 characters)")
+    }
+    if !measurement.is_empty() && database.is_empty() { return error_of(400, "measurement requires database") }
+    if !measurement.is_empty() && !gocompat.is_measurement_name(measurement) { return error_of(400, "Invalid measurement name") }
+    let tiers: Vec<str> = []
+    for part in asked(query, "tier").split(",") { if !part.trim().is_empty() { tiers.push(part.trim().clone()) } }
+    if tiers.is_empty() { tiers = s.cycle.rules.map { r => r.tier.name() } }
+    let scope = compaction.CycleScope { source: .Api, databases: if database.is_empty() { .None } else { .Some([database.clone()]) }, measurement: measurement.clone(), tiers: tiers.clone() }
+    let id: u64 = 0
+    if req.cancel.server_stopping() { return stopping() }
+    match move (try compaction.Cycles.claim(scope)) {
+        .Ok(claim) => {
+            id = claim.id()
+            compaction.Cycles.leave(move claim)
+        },
+        .Err(.Stopping) => return stopping(),
+        .Err(.Running(other)) => return server.Response.json(409, object([
+            ("error", text("Compaction cycle already running")), ("message", text("A compaction cycle is already in progress. Please wait for it to complete.")),
+            ("cycle_id", num(other)), ("boot_id", text(compaction.Cycles.boot_id())), ("is_running", "true"),
+        ])),
+    }
+    std.Log.info("Manual compaction triggered via API", [.Uint("cycle_id", id), .Str("database", database), .Str("measurement", measurement), .Str("tiers", std.text.join(tiers, ","))])
+    let f: Vec<(str, str)> = [("tiers", tiers_text(tiers)), ("cycle_id", num(id)), ("boot_id", text(compaction.Cycles.boot_id()))]
+    if !database.is_empty() { f.push(("database", text(database))) }
+    if !measurement.is_empty() { f.push(("measurement", text(measurement))) }
+    if database.is_empty() && !s.cycle.excluded.is_empty() { f.push(("exclude_databases", texts(s.cycle.excluded))) }
+    if wait == 0 { return answer(f, 200, "running", "Compaction triggered") }
+    let end = std.sys.Clock.now().saturating_add(wait.to_u64())
+    let has_place = waiting.try_acquire(1)
+    defer { if has_place { waiting.release(1) } }
+    while has_place {
+        if compaction.Cycles.cycle(id).0 is .Some(c) && c.finished_at is .Some(_) { return ok(whole_cycle(c)) }
+        // Compaction stops before the requests do, so that this one does not hold up the end.
+        if compaction.Cycles.halted() != .No || req.cancel.server_stopping() || req.cancel.reason() is .Some(_) {
+            return answer(f, 202, "unknown", "the server is shutting down, and a manual cycle stops with the process; its outcome is not known to this request")
+        }
+        if std.sys.Clock.now() >= end { break }
+        std.sys.Clock.sleep(LOOK_FOR_THE_END)
+    }
+    answer(f, 202, "running", "the cycle is still running after the wait; it carries on. Poll /api/v1/compaction/cycles/{id}?boot_id= for its outcome")
+}
+
+priv fn answer(fields: Vec<(str, str)>, code: u16, status: str, message: str) -> server.Response {
+    let all = fields.clone()
+    all.push(("status", text(status)))
+    all.push(("message", text(message)))
+    server.Response.json(code, object(all))
+}
+
+priv fn stopping() -> server.Response {
+    server.Response.json(503, object([
+        ("error", text("the server is shutting down")), ("message", text("compaction is not taking new cycles; retry once the server is back")), ("stopping", "true"),
+    ]))
+}
