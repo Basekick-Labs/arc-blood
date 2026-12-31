@@ -117,6 +117,8 @@ def finish(kind, r, again):
     while True:
         status, body = delete(kind, r)
         trace.append((round(time.time() - began, 3), kind, status, body[:300]))
+        # Files that are in use stay, and the answer says so.
+        if status == 200 and b'"skipped_reason"' in body: status = 503
         if status == 200 or (kind == 'base' and status == 404 and again): confirmed[kind] = True; return True
         if status == 0: return False
         assert status in (207, 409, 503), (kind, status, body)
