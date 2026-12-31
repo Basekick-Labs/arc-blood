@@ -61,8 +61,8 @@ test "the route answers as Go Arc" {
                 let a = ask(POST, c.headers, c.body)?
                 let s = Decoding.stats()
                 let same = a.status == c.status && (a.body == c.answer || own_text(c.name))
-                if !same || s.decoded != c.decoded || (s.errors == 1) != c.failed {
-                    dbg("${c.name} ${c.mb}: ${a.status} ${a.body} ${s.decoded} ${s.errors}, want ${c.status} ${c.answer} ${c.decoded} ${c.failed}")
+                if !same || s.decoded != c.decoded || (s.errors == 1) != c.failed || s.typed_hits != c.hits || s.typed_misses != c.misses {
+                    dbg("${c.name} ${c.mb}: ${a.status} ${a.body} ${s.decoded} ${s.errors} ${s.typed_hits} ${s.typed_misses}, want ${c.status} ${c.answer} ${c.decoded} ${c.failed} ${c.hits} ${c.misses}")
                     bad += 1
                 }
             }
@@ -150,6 +150,97 @@ priv layer NoToken: server.Gate {
     fn authorize(_access: server.Access, _req: server.Request) -> Option<server.Response> { .None }
 }
 
+test "a write asks for memory before each step" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, FakeWrites(seen), Decoding.Live(DecodeLimits { request: 200_000, total: 250_000 }), server.Gate.Open } {
+        provide { Routed(0) } {
+            // Decoding would find that this row is bad.
+            let row = b"\x83\xa1m\xa1a\xa1t\xa1x\xa1f\xdc\x0b\xb8".to_vec()
+            for _ in 0..3000 { row.push(1) }
+            assert ask(POST, "", row)?.status == 413
+            // Ten columns with names of 1,000 bytes: read for little, checked for more.
+            let names = b"\x82\xa1m\xa1a\xa7columns\x8c".to_vec()
+            for i in 0..12 {
+                names.push_bytes(b"\xda\x07\xd0")
+                for _ in 0..1999 { names.push('a') }
+                names.push(97 + i.to_u8())
+                names.push_bytes(b"\x91\x01")
+            }
+            assert (direct_cost(names) ?? 0) < 200_000
+            assert ask(POST, "", names)?.status == 413
+        }
+    }
+}
+
+/// Writes down each amount that a write asks for, and refuses nothing.
+priv layer Holds(asked: std.sync.Shared<std.sync.Mutex<Vec<u64>>>): Decoding {
+    fn limits() -> DecodeLimits { DecodeLimits {} }
+    fn open() -> u64 { 1 }
+    fn hold(_id: u64, bytes: u64) -> Option<NoRoom> {
+        asked.with_mutex { mut a => a.push(bytes) }
+        .None
+    }
+    fn close(_id: u64) {}
+    fn count(_more: DecoderStats) {}
+    fn stats() -> DecoderStats { DecoderStats {} }
+}
+
+/// The amounts that a write of the body has to ask for, one for each step. The direct reader asks before
+/// it is known whether it takes the body.
+priv fn steps(body: [u8], key: std.crypto.SipKey) -> Vec<u64> {
+    let first = direct_cost(body) ?? 0
+    if read_direct(body, || TEST_NOW, key) is .Some(d) {
+        let p = (move d).payload()
+        return [first, first + p.cost(key)]
+    }
+    let decoding = body_cost(body) ?? 0
+    let b = decode_body(body) catch { BadPayload { .. } => return [] }
+    let reading = decoding + b.cost()
+    let p = (move b).read(|| TEST_NOW, key) catch { BadPayload { .. } => return [] }
+    [first, decoding, reading, reading + p.cost(key)]
+}
+
+test "a write asks for the memory of each step, and a decompressed body counts in all of them" {
+    let key = std.crypto.SipKey.from_bytes(KEY)
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let asked = std.sync.Shared.new_mutex<Vec<u64>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    let columnar = b"\x82\xa1m\xa1a\xa7columns\x82\xa4time\x91\x01\xa1v\x91\x02".to_vec()
+    let row = b"\x83\xa1m\xa1a\xa1t\x01\xa1f\x81\xa1v\x02".to_vec()
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, FakeWrites(seen), Holds(asked), server.Gate.Open } {
+        provide { Routed(0) } {
+            for (body, count) in [(columnar, 2u64), (row, 4)] {
+                let want = steps(body, key)
+                assert want.len() == count
+                assert ask(POST, "", body)?.status == 204
+                assert asked.with_mutex { mut a => std.mem.take(mut a) } == want
+                assert ask(POST, "", std.compress.gzip.compress(body))?.status == 204
+                let got = asked.with_mutex { mut a => std.mem.take(mut a) }
+                // The rooms for decompression come first.
+                assert got.len() > count
+                assert got[got.len() - count..] == [w + body.len() for w in want]
+            }
+        }
+    }
+}
+
+test "a body may decompress to an eighth of what a write may hold" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, FakeWrites(seen), Decoding.Live(DecodeLimits { request: 4_000_000, total: 8_000_000 }), server.Gate.Open } {
+        provide { Routed(0) } {
+            for (size, want) in [(499_000u64, 204u16), (501_000, 413)] {
+                let body = b"\x83\xa1m\xa1a\xa7columns\x81\xa1v\x91\x01\xa1x\xc6\x00".to_vec()
+                for shift in [16u64, 8, 0] { body.push((size >> shift & 255).to_u8()) }
+                for _ in 0..size { body.push(0) }
+                assert ask(POST, "", std.compress.gzip.compress(body))?.status == want
+            }
+        }
+    }
+}
+
 test "a write that needs too much memory is refused before it is decoded" {
     let seen = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move seen)
@@ -157,8 +248,8 @@ test "a write that needs too much memory is refused before it is decoded" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, FakeWrites(seen), Decoding.Live(limits), server.Gate.Open } {
         provide { Routed(0) } {
             let small = b"\x82\xa1m\xa1a\xa7columns\x81\xa1v\x91\x01"
-            // 3,000 values in one column.
-            let large = b"\x82\xa1m\xa1a\xa7columns\x81\xa1v\xdc\x0b\xb8".to_vec()
+            // 3,000 fields of one row.
+            let large = b"\x83\xa1m\xa1a\xa1t\x05\xa1f\xdc\x0b\xb8".to_vec()
             for _ in 0..3000 { large.push(1) }
             assert ask(POST, "", small)?.status == 204
             assert ask(POST, "", large)?.status == 413
@@ -173,8 +264,8 @@ test "a write that needs too much memory is refused before it is decoded" {
             // Another request holds the rest.
             let other = Decoding.open()
             assert Decoding.hold(other, 199_000) is .None
-            let medium = b"\x82\xa1m\xa1a\xa7columns\x81\xa1v\xdc\x03\xe8".to_vec()
-            for _ in 0..1000 { medium.push(1) }
+            let medium = b"\x82\xa1m\xa1a\xa7columns\x81\xa1v\xdc\x0a\xf0".to_vec()
+            for _ in 0..2800 { medium.push(1) }
             let a = ask(POST, "", medium)?
             assert a.status == 503
             assert a.headers.contains(server.Header { name: "Retry-After", value: "1" })

@@ -239,28 +239,36 @@ body fails with `BadPayload`, 400), `Payload.check` (drops by name, plain rows a
 database, the name of every one of `Decoded.measurements` and then the permission for each, and calls `Decoded.parts`, which types the
 columns. This keeps Go's order of answers: a bad name or a missing permission wins over a value that does not fit.
 
-- Every payload is decoded once, by one decoder. Go's typed columnar decoder has no answers of its own, so only the choice between its two row readers is ported (`plain.blood`).
+- `read_direct` goes first. It reads a body whose items are all columnar straight into typed columns, and leaves any other body, and every bad one, to the steps above. It has no answers of its own, so it can only be faster, not different.
+- It takes what Go's typed columnar decoder takes, and also columns of over 1,048,576 values, binary columns and items without times. `Direct.typed` says which of the two it was, for `typed_decode_hits` and `typed_decode_misses`.
+  One exception: a body with a value over 32 MiB (also after repair of its UTF-8), or with more than 256 `tag_keys`, goes to the steps above and counts as a miss, where Go may count a hit.
+- Which of Go's two row readers takes a body is decided in `plain.blood`.
 - `Parts.late` are rows lost while rows become columns. Go sorts them together with refused batches, after the drops of `Decoded`.
 - Where Go's answer depends on map order, the port uses byte order: the column in a length or type error, the column of a clash, and the order in which measurements are written.
 
 **Check against Go**: 666 requests in the tests, and 150,000 random requests in a separate run (rows, columnar items, nested batches, odd
 types, timestamps over the whole range, damaged bytes). They match, apart from the differences listed in this document and requests whose answer in Go is random.
+Of 451,400 bodies, half of them bodies for the typed columnar decoder with bytes changed, the port counts exactly those as typed that Go does, and
+its two readers give the same for all 111,833 that `read_direct` takes.
 
-**Memory limit, for now.** A decoded value takes far more memory than its bytes in the body, so a write is refused when decoding it
-would take more than 256 MB (413), or when all writes being decoded would take more than 1 GB together (503 with `Retry-After: 1` and
+**Memory limit.** A decoded value takes far more memory than its bytes in the body, so a write is refused when reading it
+would take more than 512 MB (413), or when all writes being read would take more than 1 GB together (503 with `Retry-After: 1` and
 `X-Arc-Ingest-Refused: write_bytes_in_flight`). Go has no such limit: its `ingest.max_write_bytes_in_flight` counts body bytes and is off
-by default. The estimate (`memory.blood`):
+by default. The estimates (`memory.blood`):
 
-- for each byte of the body 2, for each value 72, for each map or array 512, for each nil 24 more;
-- for a text 48 and 3 for each of its bytes more, and 12 more for each byte of a text that is not UTF-8, because repair makes it longer;
-- for rows: 400 for each value of `f`, 5 for each byte of the text that a tag value of another type becomes, 200 for each key of the widest row, and
-  for the columns they make 25 for each cell (60 for text), 900 for each column and 1024 for each measurement;
-- a compressed body is decompressed into rooms that grow up to a quarter of the limit, each counted three times. A larger one gets the 413.
+- `read_direct`: for each value 18, for a text or nil 36 more, for each byte of a text 2 (3 in texts of 1 KB and more), for each column 560. Then, for the checks of names, 8 for each byte of a name. A table of
+  numbers takes about 16 bytes for each value, so its memory follows its size.
+- Decoded values: for each byte of the body 2, for each value 72, for each map or array 512, for each nil 24 more, for a text 48 and 3 for each of its bytes more.
+- Both: 12 more for each byte of a text that is not UTF-8, because repair makes it longer.
+- Rows: 200 for each item, 400 for each value of `f`, 5 for each byte of the text that a tag value of another type becomes, 200 for each key of the widest row, and
+  for the columns they make 25 for each cell (60 for text), 900 for each column and 1024 for each measurement.
+- A compressed body is decompressed into rooms that grow up to an eighth of the limit (64 MB), each counted three times. A larger one gets the 413.
 
-It was compared with the peak that the process really reached, less the body as received (which is not counted) and 3 MB for the process, for about 90
-bodies, among them ones built to beat it: it was above that peak for each. The limit refuses, for example, a columnar body with more than about 2.9 million
-floats (27 MB), about 100,000 rows in one request, or one row with more than about 200,000 fields. Conformance cases stay far below it. A reader
-that writes columnar bodies straight into typed columns comes next; the limit is then raised for them.
+They were compared with the peak that the process really reached, less the body as received (which is not counted) and 3 MB for the process, for about 130
+bodies, among them ones built to beat them: they were above that peak for each. A columnar body of 99 MB passes, with numbers or with short texts. The limit refuses, for
+example, a columnar body with more than about 29 million numbers, about 200,000 rows in one request, one row with more than about 400,000 fields, or a compressed
+body of more than 64 MB decompressed. One value of another type in a large columnar body sends all of it through decoded values, so with more than about
+7 million values the answer is the 413 and not the 400 that names the column. Conformance cases stay far below it.
 
 **Long names.** Answers quote at most the first 1,024 bytes of a measurement name, followed by `...`. Go quotes all of it, so that its answer can be five times the request.
 
@@ -275,8 +283,7 @@ Open: the admission budget, `known_columns` (with the `_schema/` slice of ingest
 3. The write route, `/spec` and `/stats`, with gzip and zstd. Done; the server mounts it when the shared write of `pkg/ingest` is there. Until later slices:
    - `x-arc-wait: visible` always gets the 403 of a server that has the feature turned off, whatever `ingest.wait_visible_enabled` says.
    - No name is reserved for the Iceberg warehouse, and known columns are not looked up. Metrics are not counted.
-   - `typed_decode_hits` counts every columnar body, also one whose values send Go to its generic reader.
-4. A reader from columnar bodies straight into typed columns, which also decides hits and misses as Go does.
+4. A reader from columnar bodies straight into typed columns, which also decides hits and misses as Go does. Done.
 5. Raw WAL payloads and replay.
 6. Stored-type conflicts and known columns.
 7. Sorted merge.
@@ -289,10 +296,13 @@ Open: the admission budget, `known_columns` (with the `_schema/` slice of ingest
   - `Applied { rows }`.
   - `SkipEntry { why }`: the WAL goes on with the next entry. For a payload in neither form, a columnar entry the write refuses, and columns of different lengths when stored ranges must be left out.
   - `StopFile { why }`: the WAL reads nothing more from the file. For a row entry that is invalid or refused, and a stored range beyond the entry's rows, in either form.
+  - `Later { why }` (comes with the next change of the wal unit): the file is kept, and this is no failed attempt. For every refusal of the buffer that can pass: a sealed database, closing, churn, no space.
+- Rows of several measurements are written in runs of neighbours with the same measurement, each run under its own `row_token`. An entry that needs more than 1,000 of them and has no `stored` rows is written under `entry.token` instead, in as many writes as it takes; with `stored` rows it uses ranges, however many there are.
+- A part that is refused after another was buffered: under `entry.token` answer `Later`, and the replay stores the earlier part twice; under ranges see `Wal.flush_failed` below. (Both rules need the next change of the wal unit.)
 - An entry of either form is checked whole before any of it is buffered: `SkipEntry` and `StopFile` mean that nothing was.
 - The entry comes from a disk. A stored range can reach past the last row (`StopFile`; never slice with it unchecked), and the database can be invalid, with U+FFFD for bytes that were not UTF-8: check it like a client's.
-- `row_token` can fail. If some rows cannot be buffered after others were, their range goes to `Wal.flush_failed`, and they still count in `Applied`. An entry whose token is `Content` has no ranges: all of it is buffered, or nothing.
-- `Applied.rows` counts the rows that were not stored already.
+- `row_token` can fail. If some rows cannot be buffered after others were, their range goes to `Wal.flush_failed`, and they still count in `Applied`. An entry whose token is `Content` has no ranges: all its parts go under `entry.token`.
+- `Applied.rows` is exactly the number of rows that were not in `stored`; any other number is a failed attempt.
 - Stored ranges are half-open, sorted, neither overlapping nor adjacent, and count rows in payload order. Without any, call `write_replayed(database, measurement, batch, entry.token)`. With some, call it once per missing range, with `row_token(entry.token, from, to)` from `pkg/wal`.
 - `tag_keys` of a columnar entry mark its tag columns again.
 - A columnar payload over 100 MiB is split by row range into chunks of about 32 MiB before `wal.append`, every other key unchanged (internal/wal/wal.go:97). One that cannot be split is passed on whole, and the WAL refuses it by size.

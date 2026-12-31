@@ -1,0 +1,304 @@
+/// Reads columnar items straight into typed columns, without a decoded value for each cell.
+///
+/// This is only a faster way: whatever it does not take is read by [[read_items]], which alone
+/// decides what a write refuses and with which text. So every function here answers "not mine"
+/// with `.None`, for bad data too.
+namespace arc_msgpack
+
+pub struct Direct {
+    pub items: Vec<Item>
+    /// Whether Go Arc's typed reader takes the body too. It leaves some bodies to its generic one that this reads:
+    /// columns of over 1,048,576 values, binary columns, and items without times.
+    /// The one that this leaves to the generic reader and Go does not is a body with a value that is too large to be stored.
+    pub typed: bool
+}
+
+/// The longest column that Go Arc's typed reader takes.
+const TYPED_ROWS: u64 = 1_048_576
+/// The most `tag_keys`, here and there. Each takes far more memory than a value of a column.
+const MOST_TAGS: u64 = 256
+
+/// Reads a map of columns, an array of them, or `{"batch": [...]}`, if every item is columnar and
+/// each column has values of one kind. [[value_end]] must have accepted `body`.
+///
+/// `now` is the server time in microseconds, asked for each item without a time. `key` seeds the
+/// hash maps, whose keys come from clients.
+pub fn read_direct(body: [u8], now: || -> i64, key: std.crypto.SipKey) -> Option<Direct> {
+    let .Some(h) = read_header(body, 0) else { return .None }
+    let out = Direct { items: [], typed: true }
+    if is_array(body[0]) {
+        if h.children == 0 { return .None }
+        let end = direct_list(body, h, mut out, now, key)?
+        if end != body.len() { out.typed = false }
+        return .Some(move out)
+    }
+    if !is_map(body[0]) { return .None }
+    let at: u64 = 0
+    if direct_item(body, mut at, mut out.typed, now, key) is .Some(item) {
+        // Go does not look for bytes after a single map.
+        out.items.push(.Columnar(move item))
+        return .Some(move out)
+    }
+    out.typed = true
+    let end = direct_batch(body, mut out, now, key)?
+    if end != body.len() { out.typed = false }
+    .Some(move out)
+}
+
+/// Reads the items of the array with this header. The offset after them.
+priv fn direct_list(body: [u8], h: Header, mut out: Direct, now: || -> i64, key: std.crypto.SipKey) -> Option<u64> {
+    let at = h.body
+    for _ in 0..h.children { out.items.push(.Columnar(direct_item(body, mut at, mut out.typed, now, key)?)) }
+    .Some(at)
+}
+
+/// Reads the map at the start of `body` if it has one `batch`. The offset after it.
+priv fn direct_batch(body: [u8], mut out: Direct, now: || -> i64, key: std.crypto.SipKey) -> Option<u64> {
+    let h = read_header(body, 0)?
+    let at = h.body
+    let found = false
+    for _ in 0..h.children / 2 {
+        let name = take_text(body, mut at)?
+        if !name.eq("batch") {
+            skip_plain(body, mut at, PLAIN_DEPTH)?
+            continue
+        }
+        let list = read_header(body, at)?
+        if found || !is_array(body[at]) || list.children == 0 { return .None }
+        found = true
+        at = direct_list(body, list, mut out, now, key)?
+    }
+    if found { .Some(at) } else { .None }
+}
+
+/// Reads one columnar item at `at` and moves `at` past it. Clears `typed` if Go's typed reader
+/// would not take it.
+priv fn direct_item(body: [u8], mut at: u64, mut typed: bool, now: || -> i64, key: std.crypto.SipKey) -> Option<Columnar> {
+    let h = read_header(body, at)?
+    if !is_map(body[at]) { return .None }
+    at = h.body
+    let measurement: Option<Vec<u8>> = .None
+    let read: Option<Columns> = .None
+    let tags: Option<std.SecureMap<Vec<u8>, bool>> = .None
+    for _ in 0..h.children / 2 {
+        let name = take_text(body, mut at)?
+        if name.eq("batch") {
+            return .None
+        } else if name.eq("m") {
+            if measurement is .Some(_) || !(is_string(body[at]) || is_integer(body[at])) { return .None }
+            let odd = false
+            let value = match try read_value(body, mut at, mut odd) { .Ok(v) => move v, .Err(_) => return .None }
+            measurement = match try measurement_name(.Some(value)) { .Ok(m) => .Some(move m), .Err(_) => return .None }
+        } else if name.eq("columns") {
+            if read is .Some(_) { return .None }
+            read = .Some(direct_columns(body, mut at, mut typed)?)
+        } else if name.eq("tag_keys") {
+            if tags is .Some(_) { return .None }
+            tags = .Some(tag_set(body, mut at, key)?)
+        } else {
+            skip_plain(body, mut at, PLAIN_DEPTH)?
+        }
+    }
+    let measurement = measurement?
+    let c = read?
+    let generated = c.time is .None
+    if generated { typed = false }
+    let time = match move c.time { .Some(t) => move t, .None => Vec.filled(c.rows, now()) }
+    if tags is .Some(set) { for col in mut c.columns { col.tag = set.contains(col.name) } }
+    .Some(Columnar { measurement: move measurement, time: move time, generated_time: generated, columns: move c.columns })
+}
+
+priv fn tag_set(body: [u8], mut at: u64, key: std.crypto.SipKey) -> Option<std.SecureMap<Vec<u8>, bool>> {
+    let h = read_header(body, at)?
+    if !is_array(body[at]) || h.children > MOST_TAGS { return .None }
+    at = h.body
+    let set: std.SecureMap<Vec<u8>, bool> = std.SecureMap.with_key(key)
+    for _ in 0..h.children { set.insert(take_text(body, mut at)?.to_vec(), true) }
+    .Some(move set)
+}
+
+priv struct Columns {
+    rows: u64
+    time: Option<Vec<i64>>
+    /// In byte order of their names, without `time`.
+    columns: Vec<RawColumn>
+}
+
+/// A column, and how many array columns came before it.
+priv struct Placed { place: u64, column: RawColumn }
+
+/// A value that is ignored because it is no array: where its name is in the body, and how many
+/// array columns came before it.
+@derive(Copy)
+priv struct Ignored { place: u64, from: u64, to: u64 }
+
+/// Of a repeated name the last value counts. An array after a value that is no array is the only case
+/// in which that is the one read here; any other repeated name is left to the generic reader.
+priv fn direct_columns(body: [u8], mut at: u64, mut typed: bool) -> Option<Columns> {
+    let h = read_header(body, at)?
+    if !is_map(body[at]) { return .None }
+    at = h.body
+    let rows: u64 = 0
+    let time: Option<Vec<i64>> = .None
+    let found: Vec<Placed> = []
+    let ignored: Vec<Ignored> = []
+    for _ in 0..h.children / 2 {
+        let name = take_text(body, mut at)?
+        let list = read_header(body, at)?
+        if !is_array(body[at]) {
+            if name.eq("time") && time is .Some(_) { return .None }
+            if found.len() > 0 { ignored.push(Ignored { place: found.len(), from: at - name.len(), to: at }) }
+            skip_plain(body, mut at, PLAIN_DEPTH)?
+            continue
+        }
+        if list.children == 0 || rows != 0 && list.children != rows { return .None }
+        rows = list.children
+        if rows > TYPED_ROWS { typed = false }
+        at = list.body
+        if name.eq("time") {
+            if time is .Some(_) { return .None }
+            time = .Some(direct_times(body, mut at, rows)?)
+        } else {
+            let (values, valid) = direct_values(body, mut at, rows)?
+            if values is .Binary(_) { typed = false }
+            let column = RawColumn { name: name.to_vec(), tag: false, values: .Typed { values: move values, valid: move valid } }
+            found.push(Placed { place: found.len(), column: move column })
+        }
+    }
+    if rows == 0 { return .None }
+    found.sort_by { x, y => std.bytes.cmp(x.column.name, y.column.name) }
+    for i in 1..std.num.max(found.len(), 1) { if found[i].column.name == found[i - 1].column.name { return .None } }
+    for v in ignored { if place_of(found, body[v.from..v.to]) is .Some(place) && place < v.place { return .None } }
+    let columns: Vec<RawColumn> = Vec.with_capacity(found.len())
+    for f in move found { columns.push(move f.column) }
+    .Some(Columns { rows, time: move time, columns: move columns })
+}
+
+/// The place of the column with this name, in a list that is sorted by name.
+priv fn place_of(found: [Placed], name: [u8]) -> Option<u64> {
+    let (low, high): (u64, u64) = (0, found.len())
+    while low < high {
+        let middle = low + (high - low) / 2
+        match std.bytes.cmp(found[middle].column.name, name) {
+            .Equal => return .Some(found[middle].place),
+            .Less => low = middle + 1,
+            .Greater => high = middle,
+        }
+    }
+    .None
+}
+
+priv fn direct_times(body: [u8], mut at: u64, rows: u64) -> Option<Vec<i64>> {
+    let out: Vec<i64> = Vec.with_capacity(rows)
+    let unit: TimeUnit = .Micros
+    for i in 0..rows {
+        let t = time_number(take_number(body, mut at)?)?
+        if i == 0 { unit = time_unit(t) }
+        out.push(in_micros(unit, t))
+    }
+    .Some(move out)
+}
+
+/// The values of one column by the type of its first one that is not nil, and which are not nil.
+priv fn direct_values(body: [u8], mut at: u64, rows: u64) -> Option<(parquet.Column.Values, Option<Vec<bool>>)> {
+    let nils: u64 = 0
+    while nils < rows && body[at + nils] == 0xc0 { nils += 1 }
+    if nils == rows {
+        at += rows
+        return .Some((.String(Vec.filled(rows, "")), .Some(Vec.filled(rows, false))))
+    }
+    let first = body[at + nils]
+    let valid: Vec<bool> = []
+    let values: parquet.Column.Values = if is_integer(first) {
+        let out: Vec<i64> = Vec.with_capacity(rows)
+        for i in 0..rows {
+            if take_nil(body, mut at, mut valid, i, rows) { out.push(0); continue }
+            out.push(take_number(body, mut at)?.as_i64()?)
+        }
+        .Int64(move out)
+    } else if is_float(first) {
+        let out: Vec<f64> = Vec.with_capacity(rows)
+        for i in 0..rows {
+            if take_nil(body, mut at, mut valid, i, rows) { out.push(0.0); continue }
+            out.push(take_number(body, mut at)?.as_f64()?)
+        }
+        .Double(move out)
+    } else if is_string(first) {
+        let out: Vec<str> = Vec.with_capacity(rows)
+        for i in 0..rows {
+            if take_nil(body, mut at, mut valid, i, rows) { out.push(""); continue }
+            let text = ingest.sanitize(take_text(body, mut at)?)
+            if text.len() > ingest.MAX_VALUE_BYTES { return .None }
+            out.push(move text)
+        }
+        .String(move out)
+    } else if is_binary(first) {
+        let out: Vec<Vec<u8>> = Vec.with_capacity(rows)
+        for i in 0..rows {
+            if take_nil(body, mut at, mut valid, i, rows) { out.push([]); continue }
+            let h = read_header(body, at)?
+            if !is_binary(body[at]) || h.bytes > ingest.MAX_VALUE_BYTES { return .None }
+            at = h.body + h.bytes
+            out.push(body[h.body..at].to_vec())
+        }
+        .Binary(move out)
+    } else if first == 0xc2 || first == 0xc3 {
+        let out: Vec<bool> = Vec.with_capacity(rows)
+        for i in 0..rows {
+            if take_nil(body, mut at, mut valid, i, rows) { out.push(false); continue }
+            let c = body[at]
+            if c != 0xc2 && c != 0xc3 { return .None }
+            at += 1
+            out.push(c == 0xc3)
+        }
+        .Boolean(move out)
+    } else {
+        return .None
+    }
+    .Some((move values, if valid.is_empty() { .None } else { .Some(move valid) }))
+}
+
+/// Whether value `i` is nil; if so it is read and noted. `valid` is empty until the first nil.
+priv fn take_nil(body: [u8], mut at: u64, mut valid: Vec<bool>, i: u64, rows: u64) -> bool {
+    if body[at] != 0xc0 { return false }
+    at += 1
+    if valid.is_empty() { valid = Vec.filled(rows, true) }
+    valid[i] = false
+    true
+}
+
+priv fn take_number(body: [u8], mut at: u64) -> Option<Value> {
+    if !is_integer(body[at]) && !is_float(body[at]) { return .None }
+    let odd = false
+    match try read_value(body, mut at, mut odd) { .Ok(v) => .Some(move v), .Err(_) => .None }
+}
+
+priv fn take_text(body: [u8], mut at: u64) -> Option<[u8]> from { body } {
+    let h = read_header(body, at)?
+    if !is_string(body[at]) { return .None }
+    at = h.body + h.bytes
+    .Some(body[h.body..at])
+}
+
+/// Skips a value that is ignored. `.None` for a timestamp, another extension or a map with a key
+/// that is not a string, which can refuse the body, and for one nested `depth` deep.
+priv fn skip_plain(body: [u8], mut at: u64, depth: u64) -> Option<()> {
+    let h = read_header(body, at)?
+    let c = body[at]
+    if depth == 0 || c >= 0xc7 && c <= 0xc9 || c >= 0xd4 && c <= 0xd8 { return .None }
+    at = h.body + h.bytes
+    if is_map(c) {
+        for _ in 0..h.children / 2 {
+            take_text(body, mut at)?
+            skip_plain(body, mut at, depth - 1)?
+        }
+    } else {
+        for _ in 0..h.children { skip_plain(body, mut at, depth - 1)? }
+    }
+    .Some(())
+}
+
+priv fn is_array(c: u8) -> bool { c >= 0x90 && c <= 0x9f || c == 0xdc || c == 0xdd }
+priv fn is_integer(c: u8) -> bool { c <= 0x7f || c >= 0xe0 || c >= 0xcc && c <= 0xd3 }
+priv fn is_float(c: u8) -> bool { c == 0xca || c == 0xcb }
+priv fn is_binary(c: u8) -> bool { c >= 0xc4 && c <= 0xc6 }
