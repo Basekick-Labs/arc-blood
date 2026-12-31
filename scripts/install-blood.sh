@@ -22,8 +22,13 @@ if [ ! -x "$dest/blood" ]; then
   if [ "$got" != "$sum" ]; then echo "install-blood: SHA-256 mismatch for $asset: $got" >&2; exit 1; fi
   mkdir "$tmp/x"
   tar -xzf "$tmp/$asset" -C "$tmp/x"
-  mv "$tmp/x" "$dest"
+  # A leftover or a parallel install: never move into an existing directory.
+  if [ -e "$dest" ]; then
+    [ -x "$dest/blood" ] || { echo "install-blood: $dest exists but has no blood in it; remove it first" >&2; exit 1; }
+  else
+    mv "$tmp/x" "$dest"
+  fi
 fi
 mkdir -p "$HOME/.blood/bin"
-[ -e "$HOME/.blood/bin/blood" ] || ln -s "$dest/blood" "$HOME/.blood/bin/blood"
+[ -e "$HOME/.blood/bin/blood" ] || ln -sf "$dest/blood" "$HOME/.blood/bin/blood"
 "$dest/blood" --version
