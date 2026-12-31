@@ -26,7 +26,7 @@ fn error_of(r: server.Response) -> str {
     t[std.num.min(from + 8, t.len)..].clone()
 }
 
-fn opened(dir: str, connections: u32) -> duckdb.Db needs { duckdb.Native, std.sys.Poll, std.sys.Fs } fails { duckdb.Error, std.sys.IoError } {
+fn opened(dir: str, connections: u32) -> duckdb.Db needs { duckdb.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { duckdb.Error, std.sys.IoError } {
     open_database(Settings { max_connections: connections, memory_limit: "1GiB", thread_count: 3, temp_directory: "$dir/spill/x", directories: ["$dir/data"] })?
 }
 
@@ -137,7 +137,9 @@ test "settings that would open another directory or no connection are refused" {
         let dir = std.r#test.TempDir.new()?
         defer { std.r#test.TempDir.close(move dir) ?? () }
         let d = dir.path()
+        std.sys.Fs.write("$d/file", std.bytes.of_str("x"))?
         for s in [
+            Settings { max_connections: 1, temp_directory: "$d/file", directories: [] },
             Settings { max_connections: 1, temp_directory: "", directories: [] },
             Settings { max_connections: 1, temp_directory: "~", directories: [] },
             Settings { max_connections: 1, temp_directory: "$d/t", directories: ["data"] },
@@ -403,6 +405,49 @@ test "every table that is read is checked first" {
             req.route_id = QUERY
             let r = provide { OnlyTwo, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "${dir.path()}/data" }]) } { handle(engine_of(db), mut req) }
             if denied.is_empty() { assert r.status == 200 } else { assert r.status == 403 && error_of(r) == "\"access denied: no read permission for $denied\"}" }
+        }
+    }
+}
+
+test "old spill files go when the engine opens, and nothing else" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        std.sys.Fs.make_dir_all("$d/spill/x/duckdb_temp_storage_dir.tmp")?
+        let old = std.sys.FileTime.At(std.time.Timestamp { ns: std.sys.Clock.wall().ns - 120_000_000_000 })
+        for name in ["duckdb_temp_storage_S32K-0.tmp", "duckdb_temp_storage_new.tmp", "duckdb_temp_storage_x.txt", "other.tmp"] {
+            std.sys.Fs.write("$d/spill/x/$name", std.bytes.of_str("x"))?
+            if !name.contains("new") { std.sys.Fs.set_times("$d/spill/x/$name", old, old)? }
+        }
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        let left: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("$d/spill/x")?]
+        left.sort()
+        assert left == ["duckdb_temp_storage_dir.tmp", "duckdb_temp_storage_new.tmp", "duckdb_temp_storage_x.txt", "other.tmp"]
+    }
+}
+
+test "one query request more than there is room for is refused at once" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db = opened(dir.path(), 1)?
+        defer duckdb.close(db)
+        let e = engine_of(db)
+        let ask_one = "POST /api/v1/query HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n"
+        provide { auth.Access.ByToken, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "${dir.path()}/data" }]) } {
+            let inside = std.sync.Atomic.new(0u64)
+            // The room is given back after each answer, also after a refusal.
+            for (room, status) in [(0u64, 503u16), (0u64, 503u16), (1u64, 200u16), (1u64, 200u16)] {
+                let .Some(req) = server.Request.parse(ask_one, sql_body("SELECT 1")) else { fail std.NotFound {} }
+                defer req.release()
+                req.route_id = QUERY
+                let r = handle_within(e, inside, room, mut req)
+                assert r.status == status
+                if status == 503 { assert error_of(r).starts_with("\"too many queries are running or waiting; retry later\"") && [h.value.clone() for h in r.headers if h.name == "Retry-After"] == ["1"] }
+            }
+            assert inside.load(.SeqCst) == 0
         }
     }
 }

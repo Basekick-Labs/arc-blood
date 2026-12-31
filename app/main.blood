@@ -29,12 +29,24 @@ fn read_settings() -> Start needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.
     }) catch { e => fail CannotStart { text: "Failed to load config: ${e.text}" } }
     for w in warnings { loaded.warnings.push(arc_config.Warning { key: w.key.clone(), value: "", message: w.text.clone() }) }
     for w in resolve_limits(mut loaded.core, std.os.nofile_soft_limit(), enabled) { loaded.warnings.push(w.clone()) }
+    if !s.flag("query.cancel_on_client_disconnect") {
+        loaded.warnings.push(arc_config.Warning { key: "query.cancel_on_client_disconnect", value: "false", message: "query.cancel_on_client_disconnect = false has no effect in this port of Arc: a query always ends when its client leaves" })
+    }
+    if s.int("database.thread_count") > MAX_THREADS {
+        loaded.warnings.push(arc_config.Warning { key: "database.thread_count", value: s.text("database.thread_count"), message: "database.thread_count is above the limit of this port of Arc: using $MAX_THREADS" })
+    }
     Start { loaded, tokens }
 }
 
 /// Settles the two limits that depend on more than their own setting.
 fn resolve_limits(mut core: arc_config.Core, open_files: u64, auth_on: bool) -> Vec<arc_config.Warning> {
     let warnings: Vec<arc_config.Warning> = []
+    let connections = database_connections(core.database_connections)
+    if connections != core.database_connections {
+        let asked = if core.database_connections == 0 { "is 0 or negative, which means no limit in Go Arc" } else { "is ${core.database_connections}" }
+        warnings.push(arc_config.Warning { key: "database.max_connections", value: "${core.database_connections}", message: "database.max_connections $asked: using $connections, the most that this port of Arc opens" })
+        core.database_connections = connections
+    }
     let reserved = server.reserved_files(core.database_connections)
     if core.max_connections == 0 {
         core.max_connections = server.connection_limit(open_files, core.database_connections)
@@ -49,11 +61,15 @@ fn resolve_limits(mut core: arc_config.Core, open_files: u64, auth_on: bool) -> 
     warnings
 }
 
+/// How many query requests run or wait for a connection at once. The next one is refused, so that
+/// slow queries leave workers for tokens, writes and everything else.
+fn query_requests(core: arc_config.Core) -> u64 { database_connections(core.database_connections) + 128 }
+
 /// The limits and times of the server, from the settings.
 fn server_options(core: arc_config.Core) -> server.Options {
     server.Options {
-        // Requests that wait for a DuckDB connection hold a worker, so there are more workers than connections.
-        workers: if core.database_connections == 0 { 160 } else { std.num.min(std.u64.saturating_add(std.u64.saturating_mul(core.database_connections, 2), 16), 160) }
+        // A query holds a worker, also while it waits for a DuckDB connection. The rest is for all other requests.
+        workers: query_requests(core) + 16
         read_ms: core.read_timeout_s * 1000, write_ms: core.write_timeout_s * 1000, idle_ms: core.idle_timeout_s * 1000,
         shutdown_ms: core.shutdown_timeout_s * 1000, max_body: core.max_payload_size,
         max_unknown_body: core.max_unauthenticated_payload_size, max_connections: core.max_connections,
@@ -70,9 +86,9 @@ fn log_start(loaded: arc_config.Loaded) needs { std.Log } {
 /// Opens the shared database `arc.db`, which every unit may use, also while authentication is off.
 /// Then it prepares authentication and hands over to the units. Everything is taken down in the
 /// reverse order: requests, what units hold in memory, background tasks, auth's last writes, the database.
-fn serve_with_database(start: Start, signals: std.sys.SignalWatcher) needs {
+fn serve_with_database(start: Start, db: duckdb.Db, signals: std.sys.SignalWatcher) needs {
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
-    std.tasks.Tasks, std.Log,
+    std.tasks.Tasks, std.Log, duckdb.Native, storage.Storage,
 } fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, sql.Error } {
     let s = start.loaded.settings
     let configured = s.text("auth.db_path")
@@ -83,7 +99,7 @@ fn serve_with_database(start: Start, signals: std.sys.SignalWatcher) needs {
         if !start.tokens.enabled {
             std.Log.warn("Authentication is DISABLED - all endpoints are public")
             let on = Enabled { auth: false }
-            provide { auth.Tokens.Off, auth.Access.ByToken, server.Gate.Open } { with_units(start.loaded, signals, started_ns, on)? }
+            provide { auth.Tokens.Off, auth.Access.ByToken, server.Gate.Open } { with_units(start.loaded, db, signals, started_ns, on)? }
             return
         }
         let shown = auth.prepare(start.tokens) catch { e => fail CannotStart { text: e.text() } }
@@ -92,7 +108,7 @@ fn serve_with_database(start: Start, signals: std.sys.SignalWatcher) needs {
         std.Log.info("Authentication enabled", [.Str("db_path", configured), .Int("cache_ttl", ttl), .Int("max_cache_size", size)])
         let on = Enabled { auth: true }
         provide { auth.Tokens.Database(auth.TokensConfig { cache_ttl_seconds: ttl, max_cache_size: size }) } {
-            provide { auth.Gate(s.flag("auth.metrics_public")), auth.Access.ByToken } { with_units(start.loaded, signals, started_ns, on)? }
+            provide { auth.Gate(s.flag("auth.metrics_public")), auth.Access.ByToken } { with_units(start.loaded, db, signals, started_ns, on)? }
         }
     }
 }
@@ -109,10 +125,19 @@ fn run() needs {
     let core = start.loaded.core
     provide { arc_log.Lines(arc_log.min_level(core.log_level), arc_log.Format.from_setting(core.log_format)) } {
         log_start(start.loaded)
-        let db = duckdb.open()?
+        let db = query.open_database(query_settings(start.loaded)?) catch {
+            std.sys.IoError { path, kind } => fail CannotStart { text: "Cannot use database.temp_directory $path: ${kind.message()}" }
+            e => fail e
+        }
         defer duckdb.close(db)
         std.Log.info("DuckDB is open", [.Str("duckdb_version", duckdb.scalar_text(db, "SELECT version()")?)])
-        serve_with_database(start, signals)?
+        // Before authentication: a start that fails here must not have created and shown the first token.
+        try {
+            provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: core.storage_path.clone() }]) } { serve_with_database(start, db, signals)? }
+        } catch {
+            storage.Error { text, .. } => fail CannotStart { text: "Cannot open storage.local_path ${core.storage_path}: $text" }
+            _ => ?
+        }
         std.Log.info("Graceful shutdown completed")
     }
 }

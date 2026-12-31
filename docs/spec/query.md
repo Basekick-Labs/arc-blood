@@ -237,7 +237,8 @@ Disconnect (query.go:1243, query_disconnect.go:18) [R]: every 250 ms, a non-bloc
 
 `query.routes` and `query.handle(engine, mut req)` answer `POST /api/v1/query`. `query.open_database(settings)` applies every setting and then the lockdown.
 `arc_sql.plan` finds the stored tables of a statement (section 5, steps 2 to 7), and `pkg/storage` gives the pattern of each.
-Not yet: the schema anchor, partition pruning, the exclusion of files during a compaction, the transform cache, cold storage, SHOW (501), profile, freshness, compression, metrics, slow-query log, governance's row cap, and the hooks of section 10.
+`app/units.blood` mounts the route and reads the `database.*` keys, `query.timeout` and `query.max_sql_length`.
+Not yet: the schema anchor (so the column order of `SELECT *` is that of the files, not Go's), partition pruning, the exclusion of files during a compaction, the transform cache, cold storage, SHOW (501), profile, freshness, compression, metrics, slow-query log, governance's row cap, and the hooks of section 10.
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
 
@@ -249,10 +250,14 @@ Deliberate differences:
 
 - UNION, BIGNUM and GEOMETRY, at any depth, are a 501 that names the type, because the pool does not decode them (section 7.1). VARIANT is a 400, as in Go.
 - `'-infinity'::TIMESTAMP_S` is written as DuckDB's infinity, not as the year that Go's overflow gives.
-- `database.extensions` is not supported: the linked DuckDB has no `spatial`.
-- `open_database` refuses relative paths and zero connections. Go makes paths absolute first; here the unit that reads the configuration must do that, and refuse roots such as `/` and `/tmp` (main.go:679).
+- The server does not start when `database.extensions` is set: the linked DuckDB has no `spatial`.
+- There are at most 64 DuckDB connections, because each has a thread of its own and all are opened at the start. Zero and less mean 64, where Go has no limit. A larger number is 64 too, with a warning.
+- At most 128 requests more than there are connections run or wait at once. The next one is a 503 with `Retry-After: 1`; in Go it waits until its time limit. Each of them holds a worker, and 16 workers stay free for all other requests.
+- A query always ends when its client leaves. `query.cancel_on_client_disconnect = false` gives a warning at the start.
+- `database.thread_count` is at most 1024, with a warning.
+- Spill files older than a minute are removed when the engine opens, as in Go, but without a log line.
+- `open_database` refuses relative paths and zero connections. Go makes paths absolute first; here the unit that reads the configuration must do that, and refuse roots such as `/` and `/etc` (main.go:679).
 - `database.allocator_background_threads` is DuckDB's setting of that name. Go also sets the allocator again later on (`allocator_purge`).
-
 - A table name with a character beyond ASCII is no measurement: it goes to DuckDB as it is, and so do all bytes after a comment.
 - A storage fault other than a bad name is a 400 without the path.
 - `open_database` refuses directories that hold one of the characters `*`, `?`, `[` and `\`.
