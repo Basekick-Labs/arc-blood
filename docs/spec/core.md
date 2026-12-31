@@ -40,6 +40,10 @@ Failure prints `Failed to load config: <text>` on stderr and exits 1; TLS proble
 - `flight_sql.port` is 1..65535 and not `server.port` (2779-2782). `query.max_sql_length` has bounds (2762-2768). `telemetry.instance_id` must be a real UUID (3392-3398).
 - TLS (4013-4050): certificate and key set and readable.
 
+Paths that Go resolves from the working directory, such as `storage.local_path`, are made absolute while loading.
+
+**Features that are not ported.** Every section is parsed and validated as in Go. When a feature is enabled that the port does not have yet, startup fails with a message that names the key. The unit that adds the feature removes its refusal.
+
 Loading returns the config plus a list of warnings, logged after the logger exists.
 
 ## 3. Startup order (`cmd/arc/main.go`) [R]
@@ -60,7 +64,7 @@ In the port, `app/` adds the shared metadata database after validation, as agree
 - `GET /metrics`: `text/plain; version=0.0.4; charset=utf-8`, or the JSON snapshot when `Accept` is exactly `application/json`. `GET /api/v1/metrics`: the snapshot plus `timestamp`. `/memory`, `/query-pool`, `/endpoints` and `/timeseries/:type` below it. All need a token unless `auth.metrics_public`, which opens the two prefixes.
 - Text form (`metrics.go:1800`, `appendMetric` 2719): `# HELP`, `# TYPE`, then `name value`. Numbers: integers without a point, otherwise six decimals, **cut, not rounded** (2764). What Go prints for NaN or infinity is untested.
 - Go has 240 metric families: 159 counters, 74 gauges, 7 histograms [O]. HTTP latency buckets: 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, +Inf seconds. Each unit registers its own families when its slice lands; names and help texts come from `PrometheusFormat`, verbatim.
-- Go runtime values (goroutines, GC, heap classes) have no Blood equivalent. The port reports resident memory where a field means "memory in use" and 0 for the others, so dashboards keep their fields.
+- Go runtime values (goroutines, GC, heap classes) have no Blood equivalent. The port keeps every field, so dashboards do not lose keys: resident memory where a field means "memory in use", 0 for the others.
 - Time series: one ring per type, `retention_minutes x 60 / interval_seconds` points (30 min, 5 s → 360). A point is `{"timestamp":...,"values":{...}}`; the key lists are in `timeseries.go:115-205`. An unknown type is 400; no data is `null` [O].
 
 ## 6. Shared JSON rules

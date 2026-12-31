@@ -52,7 +52,7 @@ A unit exports `routes(mut b: server.Routes)` and `handle(...)` for its ids. Nam
 A wrong method on a public path is 405 without a token, since the path is public [O].
 
 **Deliberate differences from Go**, which reads the whole body before any middleware:
-- A bad token is refused before the body arrives. An oversized upload with a bad token gets 401 where Go says 413. The connection closes after such a 401, because the body is unread.
+- A bad token is refused before the body arrives. An oversized upload with a bad token gets 401 where Go says 413. The connection closes after such a refusal, because the body is unread.
 
 ## 5. Routing [O]
 
@@ -80,7 +80,8 @@ Security headers are on every response except the CORS preflight and answers giv
 | unknown method | 400 `Invalid http method`, `text/plain; charset=utf-8`, no security headers, stays open |
 | HTTP/1.0 | answered as HTTP/1.1 with `Connection: close` |
 
-For the two texts that quote the input we keep the status and the text up to the first colon, and leave out the quoted bytes. Both lengths together are refused with 400 in the port, because accepting them allows request smuggling.
+For the two texts that quote the input we keep the status and the text up to the first colon, and leave out the quoted bytes.
+The port answers 400 and closes when a request has both `Transfer-Encoding` and `Content-Length`, or several `Content-Length` values that differ. RFC 9112, section 6.3, allows this and it leaves no doubt about where a request ends.
 
 `server.write_timeout` bounds writing; `cmd/arc/main.go:2976` raises it to `query.timeout` when that is higher, with a warning. In the port the deadline restarts whenever the client takes bytes.
 Body ceiling: Blood refuses a `Content-Length` above 4 GiB - 1, so a larger `max_payload_size` is capped there with a warning.
@@ -104,7 +105,7 @@ Off when the key is 0, not below `max_payload_size`, or auth is off. Otherwise a
 - `server.host` empty or `::` listens on IPv6 and IPv4; `0.0.0.0` is IPv4 only. Brackets are stripped. Failure to listen is fatal. [R; default O]
 - `server.port` 0 lets the system choose; Go logs the real address.
 - `server.max_connections`: a configured value wins; otherwise `internal/api/max_connections.go:53-68`: 262144 without an open-file limit, else `min(262144, max(limit - reserve, limit/4, 1))` with `reserve = max(limit/4, 256 + 8 x database.max_connections)` (64 when that is unlimited). Warnings: `cmd/arc/max_connections.go`.
-- **TLS gap**: Go accepts TLS 1.2 and up. Blood's TLS is 1.3 only: a 1.2 handshake was refused [O]. Its server side also calls itself unaudited. TLS is a later slice, behind a transport seam in the loop.
+- **TLS**: 1.3 only, with Blood's `tls.awslc`; Go also accepts 1.2, which Blood does not offer (a 1.2 handshake was refused [O, with the other backend]). Clients that need 1.2 go through a reverse proxy. A certificate or key that cannot be used stops the start; the server never falls back to plain HTTP. TLS is a later slice, behind a transport seam in the loop.
 
 ## 10. Shutdown (`server_shutdown.go`, `internal/shutdown/shutdown.go`)
 
@@ -119,4 +120,4 @@ Off when the key is 0, not below `max_payload_size`, or auth is off. Otherwise a
 2. Streaming writer, trailers, abort, client-gone cancel.
 3. CORS, encoded bodies, unauthenticated limit, derived connection limit.
 4. Counters for metrics and request logging.
-5. TLS, once 1.3-only is accepted or Blood gains 1.2.
+5. TLS 1.3 with `tls.awslc`.
