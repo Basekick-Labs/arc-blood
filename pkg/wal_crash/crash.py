@@ -95,8 +95,8 @@ def circle(rounds):
         assert not lost, (len(lost), lost[:3])
         twice = {fs[0] for fs in rows.values() if len(fs) > 1}
         assert not twice, rows
-        left = [f for f in os.listdir(d + '/wal') if f.endswith('.wal')]
-        assert len(left) == 1 and not [f for f in os.listdir(d + '/wal') if 'failed' in f], left
+        # A clean end leaves nothing behind.
+        assert not os.listdir(d + '/wal'), os.listdir(d + '/wal')
         stats['rows'] += len(acked); stats['twice'] += len(twice)
         shutil.rmtree(d)
     assert stats['rows'] >= rounds and stats['recovered'] >= rounds, stats
