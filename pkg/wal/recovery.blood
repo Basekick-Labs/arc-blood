@@ -28,12 +28,15 @@ struct Memory {
     unreadable: Map<str, u64>,
     /// How many entries without a number of each file are in the ledger.
     scanned: Map<str, u64>,
+    /// Files that were away for a while. What the ledger knew about their entries is lost, so their
+    /// entries are treated like those of an earlier process.
+    lost: Map<str, bool>,
     /// A name was removed or changed, and that can still be undone by a power loss.
     unsynced: bool,
     next_number: u64,
 }
 
-fn new_memory() -> Memory { Memory { buffered: [], attempts: Map.new(), unreadable: Map.new(), scanned: Map.new(), unsynced: false, next_number: 1 << 63 } }
+fn new_memory() -> Memory { Memory { buffered: [], attempts: Map.new(), unreadable: Map.new(), scanned: Map.new(), lost: Map.new(), unsynced: false, next_number: 1 << 63 } }
 
 /// The reading of a file failed.
 struct Trouble { why: str, io: bool }
@@ -156,8 +159,12 @@ priv fn pass_over(log: Log, mut m: Memory, max_rows: u64, mut report: Report) ->
         if path != active && !names.any({ n => "$dir/$n" == path }) {
             std.Log.error("A WAL file is gone; rows that failed to flush are lost with it", [.Str("file", path)])
             forget(log, mut m, path, number)
+            m.lost.insert(path.clone(), true)
         }
     }
+    // Then the checkpoints of this process count, too.
+    let own = if m.lost.is_empty() { log.instance } else { 0 }
+    log.state.with({ mut s => s.ledger.own = own })
     let files: Vec<File> = []
     let marks = Marks { rows: Map.new(), hashes: Map.new(), intents: [], intended: Map.new(), asked: Map.new() }
     let copies: Vec<(Token, str, u64)> = []
@@ -177,7 +184,7 @@ priv fn pass_over(log: Log, mut m: Memory, max_rows: u64, mut report: Report) ->
         if known.is_none() { m.next_number += 1 }
         let found: Vec<(Token, str, u64)> = []
         let trouble = read_marks(log, path, NO_LIMIT_NS, mut marks, .Some(number), mut found)
-        if trouble.is_some() && (try std.sys.Fs.exists(path)) is .Ok(false) { forget(log, mut m, path, number); continue }
+        if trouble.is_some() && (try std.sys.Fs.exists(path)) is .Ok(false) { forget(log, mut m, path, number); m.lost.insert(path.clone(), true); continue }
         // The part that can be read is the same each time.
         let before = m.scanned.lookup(path) ?? 0
         if found.len() > before {
@@ -191,7 +198,6 @@ priv fn pass_over(log: Log, mut m: Memory, max_rows: u64, mut report: Report) ->
     // Without the checkpoints of a file, rows of the others would be stored twice. So this file has
     // to be read first, or be set aside.
     let unread = files.filter({ f => f.trouble is .Some(t) && t.io })
-    if !unread.is_empty() { files = [unread[0].clone()] }
     log.state.with({ mut s => {
         // Somebody else removed the others.
         let gone: Vec<str> = []
@@ -204,6 +210,10 @@ priv fn pass_over(log: Log, mut m: Memory, max_rows: u64, mut report: Report) ->
             note_written(mut s.ledger, hash, number)
         }
     } })
+    if !unread.is_empty() {
+        if !is_last_attempt(log, mut m, unread[0]) { return false }
+        files = [unread[0].clone()]
+    }
     let batch: Vec<Done> = []
     let rows: u64 = 0
     for f in files {
@@ -217,7 +227,19 @@ priv fn pass_over(log: Log, mut m: Memory, max_rows: u64, mut report: Report) ->
             rows = 0
         }
     }
-    finish(log, mut m, batch, mut report)?
+    finish(log, mut m, batch, mut report)? && unread.is_empty()
+}
+
+/// Counts an attempt to read a file, at most once a minute. After the last one, the rows that can be
+/// read are stored, and the file is set aside.
+priv fn is_last_attempt(log: Log, mut m: Memory, file: File) -> bool needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    let why = if file.trouble is .Some(t) { t.why.clone() } else { "" }
+    let now = std.sys.Clock.now()
+    let last = m.unreadable.lookup(file.path)
+    if last is .Some(at) && now.saturating_sub(at) < UNREADABLE_NS { return false }
+    m.unreadable.insert(file.path.clone(), now)
+    std.Log.error("WAL file cannot be read now; will retry", [.Str("file", file.path), .Str("error", why)])
+    last.is_some() && note_attempt(log.config.directory, file.path, mut m.attempts) >= MAX_ATTEMPTS
 }
 
 /// Collects the checkpoints of a file, and with `number` also its entries without a number. Returns
@@ -225,6 +247,7 @@ priv fn pass_over(log: Log, mut m: Memory, max_rows: u64, mut report: Report) ->
 priv fn read_marks(log: Log, path: str, size: u64, mut marks: Marks, number: Option<u64>, mut copies: Vec<(Token, str, u64)>) -> Option<Trouble>
     needs { std.sys.Fs }
 {
+    let own = log.state.with({ mut s => s.ledger.own })
     let trouble: Option<Trouble> = .None
     let r = match move (try open_reader(path)) {
         .Ok(opened) => move opened,
@@ -234,7 +257,7 @@ priv fn read_marks(log: Log, path: str, size: u64, mut marks: Marks, number: Opt
     r.size = std.num.min(r.size, size)
     loop {
         match (try next(mut r)) {
-            .Ok(.Entry { body: .Checkpoint { marks: found, .. }, .. }) => for k in found { add_mark(mut marks, k, log.instance) },
+            .Ok(.Entry { body: .Checkpoint { marks: found, .. }, .. }) => for k in found { add_mark(mut marks, k, own) },
             .Ok(.Entry { body: .Data { token, database, .. }, .. }) => {
                 if token is .Content { .. } { if number is .Some(n) { copies.push((token.clone(), database.clone(), n)) } }
             },
@@ -296,9 +319,7 @@ priv fn replay_file(log: Log, mut m: Memory, file: File, mut marks: Marks, mut r
 {
     let done = Done { file: file.clone(), met: [], damaged: 0, end: .Whole }
     let rows: u64 = 0
-    // Its checkpoints are not all known, so its rows wait for a better time. When there is none, the
-    // rows that can be read are stored before the file is set aside.
-    if file.trouble is .Some(t) && !(t.io && attempts_of(m, file.path) + 1 >= MAX_ATTEMPTS) {
+    if file.trouble is .Some(t) && !t.io {
         done.end = .Failed { why: t.why.clone(), io: t.io }
         return (done, 0)
     }
@@ -322,8 +343,8 @@ priv fn replay_file(log: Log, mut m: Memory, file: File, mut marks: Marks, mut r
             .Ok(.Damaged { why }) => std.Log.error("Damaged WAL entry", [.Str("file", file.path), .Str("error", why)]),
             .Ok(.Entry { body: .Checkpoint { .. }, .. }) => {},
             .Ok(.Entry { body: .Data { token, database, payload, .. }, .. }) => {
-                adopt(log, mut marks, token)
-                let .Some(stored) = begin(log, marks, file.number, token, database) else {
+                adopt(log, mut marks, file, token)
+                let .Some(stored) = begin(log, marks, file, token, database) else {
                     if log.state.with({ mut s => s.ledger.accounts.contains(token) || s.ledger.copies.contains(token) }) { done.met.push(token.clone()) }
                     continue
                 }
@@ -349,35 +370,43 @@ priv fn replay_file(log: Log, mut m: Memory, file: File, mut marks: Marks, mut r
     report.damaged += r.counts.damaged
     let only_sums = r.counts.damaged == r.counts.mismatches
     close_reader(move r)
-    if done.end == .Whole {
+    if done.end == .Whole && file.trouble.is_some() {
+        // It can be read after all, and so can the checkpoints that are missing in this pass.
+        done.end = .Later { why: "to be read again" }
+    } else if done.end == .Whole {
         log.state.with({ mut s => { let _ = s.unread.remove(file.path) } })
         if skipped is .Some(why) { done.end = .Failed { why, io: false } } else if done.damaged > 0 {
             done.end = if only_sums { .Damaged } else { .Failed { why: "entries that make no sense", io: false } }
+        } else if log.state.with({ mut s => lacks_failed(s.ledger, file.number, done.met) }) {
+            done.end = .Failed { why: "entries are missing at the end of the file", io: false }
         }
     }
     (done, rows)
 }
 
-priv fn attempts_of(m: Memory, path: str) -> u64 needs { std.sys.Fs, std.Log } { std.num.max(read_attempts(path), m.attempts.lookup(path) ?? 0) }
-
 priv fn give_up(log: Log, entry: Token) { log.state.with({ mut s => abandon_replay(mut s.ledger, entry) }) }
 
-/// Whether the entry can be replayed, as far as is known now.
-priv fn is_wanted(l: Ledger, marks: Marks, own: u64, entry: Token) -> bool {
-    if l.accounts.contains(entry) || l.copies.contains(entry) { return is_replayable(l, entry) }
+/// Whether the entry in this file can be replayed, as far as is known now.
+priv fn is_wanted(mut l: Ledger, marks: Marks, file: File, entry: Token) -> bool {
+    if l.accounts.contains(entry) { return is_replayable(l, entry) }
+    if l.copies.contains(entry) {
+        // The copies of a file that cannot be read to its end are not all known.
+        return is_copy_owed(mut l, entry, file.number) || file.trouble.is_some()
+    }
     if l.finished.contains(entry) { return false }
-    if entry is .Entry { instance, .. } && instance == own { return false }
+    if entry is .Entry { instance, .. } && instance == l.own { return false }
     marked(marks, entry) != [whole()]
 }
 
 /// Prepares the replay of an entry. Returns the rows to leave out, or `None` when it needs no replay
 /// or a flush still decides about it.
-priv fn begin(log: Log, marks: Marks, number: u64, entry: Token, database: str) -> Option<Vec<RowRange>> {
+priv fn begin(log: Log, marks: Marks, file: File, entry: Token, database: str) -> Option<Vec<RowRange>> {
     log.state.with({ mut s => {
-        if !is_wanted(s.ledger, marks, log.instance, entry) { return .None }
-        if !s.ledger.accounts.contains(entry) && !s.ledger.copies.contains(entry) {
+        if !is_wanted(mut s.ledger, marks, file, entry) { return .None }
+        if !s.ledger.accounts.contains(entry) && !is_copy_owed(mut s.ledger, entry, file.number) {
             open_account(mut s.ledger, entry, database, .None)
-            note_written(mut s.ledger, entry, number)
+            note_written(mut s.ledger, entry, file.number)
+            let _ = is_copy_owed(mut s.ledger, entry, file.number)
             if !(entry is .Content { .. }) { note_stored(mut s.ledger, entry, marked(marks, entry)) }
         }
         .Some(begin_replay(mut s.ledger, entry))
@@ -386,10 +415,10 @@ priv fn begin(log: Log, marks: Marks, number: u64, entry: Token, database: str) 
 
 /// A crash can come after a flush has written its file and before the checkpoint. Then the file is
 /// complete, and all rows that its intent names are in storage.
-priv fn adopt(log: Log, mut marks: Marks, entry: Token) needs { std.sys.Clock, std.Log, Flusher } {
+priv fn adopt(log: Log, mut marks: Marks, file: File, entry: Token) needs { std.sys.Clock, std.Log, Flusher } {
     let .Some(all) = marks.intended.lookup(entry) else { return }
     for at in all {
-        if marks.asked.contains(at) || !log.state.with({ mut s => is_wanted(s.ledger, marks, log.instance, entry) }) { continue }
+        if marks.asked.contains(at) || !log.state.with({ mut s => is_wanted(mut s.ledger, marks, file, entry) }) { continue }
         marks.asked.insert(at, true)
         let intent = marks.intents[at].clone()
         if !Flusher.adopt_intent(intent.path, intent.size) { continue }
@@ -406,7 +435,7 @@ priv fn adopt(log: Log, mut marks: Marks, entry: Token) needs { std.sys.Clock, s
         let out = known.clone()
         out.append_move(others.clone())
         match (try write_marks(log, out, RETRACT_WAIT_NS)) {
-            .Ok(_) => for t in others { add_mark(mut marks, .Stored { token: t.clone() }, log.instance) },
+            .Ok(_) => for t in others { add_mark(mut marks, .Stored { token: t.clone() }, log.state.with({ mut s => s.ledger.own })) },
             .Err(e) => std.Log.error("The checkpoint of a stored file could not be written; its rows can be stored twice", [.Str("file", intent.path), .Str("error", e.text)]),
         }
     }
@@ -442,12 +471,13 @@ priv fn finish(log: Log, mut m: Memory, batch: [Done], mut report: Report) -> bo
                 // Intact entries first: nothing reads the file again.
                 if log.state.with({ mut s => holds_good_rows(s.ledger, n, d.met) }) { return false }
                 if d.end is .Failed { why, io } {
-                    if (try std.sys.Fs.exists(path)) is .Ok(false) { forget(log, mut m, path, n); continue }
-                    if io && !is_unreadable(log, mut m, path) {
+                    if (try std.sys.Fs.exists(path)) is .Ok(false) { forget(log, mut m, path, n); m.lost.insert(path.clone(), true); continue }
+                    if io && d.file.trouble.is_none() {
+                        // The next pass finds out whether that stays so.
                         std.Log.error("WAL file cannot be read now; will retry", [.Str("file", path), .Str("error", why)])
                         return false
                     }
-                    let tries = note_attempt(log.config.directory, path, mut m.attempts)
+                    let tries = if d.file.trouble is .Some(t) && t.io { MAX_ATTEMPTS } else { note_attempt(log.config.directory, path, mut m.attempts) }
                     std.Log.error("WAL file could not be replayed", [.Str("file", path), .Str("error", why), .Uint("attempts", tries)])
                     if tries < MAX_ATTEMPTS { return false }
                 }
@@ -465,19 +495,6 @@ priv fn finish(log: Log, mut m: Memory, batch: [Done], mut report: Report) -> bo
     true
 }
 
-/// Whether an attempt to read this file counts: the fault is not that of the whole disk or of this
-/// process, and the last one is some time ago.
-priv fn is_unreadable(log: Log, mut m: Memory, path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let now = std.sys.Clock.now()
-    let last = m.unreadable.lookup(path)
-    if last is .None { m.unreadable.insert(path.clone(), now) }
-    if last is .Some(at) && now.saturating_sub(at) < UNREADABLE_NS { return false }
-    let active = log.active.with({ mut a => a.path.clone() })
-    match move (try open_reader(active)) { .Ok(r) => close_reader(move r), .Err(_) => return false }
-    m.unreadable.insert(path.clone(), now)
-    last.is_some()
-}
-
 priv fn sync_removed(log: Log, mut m: Memory) needs { std.sys.Fs } fails { Error } {
     if !m.unsynced { return }
     if (try sync_names(log.config.directory)) is .Err(e) { fail io_error("failed to sync WAL directory", log.config.directory, e) }
@@ -488,6 +505,7 @@ priv fn forget(log: Log, mut m: Memory, path: str, number: u64) {
     let _ = m.attempts.remove(path)
     let _ = m.scanned.remove(path)
     let _ = m.unreadable.remove(path)
+    let _ = m.lost.remove(path)
     log.state.with({ mut s => {
         drop_file(mut s.ledger, number)
         let _ = s.numbers.remove(path)
@@ -504,6 +522,7 @@ priv fn delete_file(log: Log, mut m: Memory, path: str) needs { std.sys.Fs } fai
     let _ = m.attempts.remove(path)
     let _ = m.scanned.remove(path)
     let _ = m.unreadable.remove(path)
+    let _ = m.lost.remove(path)
     log.state.with({ mut s => { let _ = s.numbers.remove(path) } })
     sync_removed(log, mut m)?
 }
