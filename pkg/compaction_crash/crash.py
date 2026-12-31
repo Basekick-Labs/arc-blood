@@ -127,7 +127,7 @@ def steps(seed_dir, total):
 
 def frozen(seed_dir, total):
     """The server dies while its child hangs in a disk call. A new server has to wait for the child."""
-    at = 0
+    at = named = 0
     while True:
         at += 1
         c = Case(seed_dir, total); pid = c.dir + '/pid'; hangs = c.dir + '/hangs'
@@ -137,6 +137,7 @@ def frozen(seed_dir, total):
         p.kill(); p.communicate(); w = c.window()
         # Before the child has its lock it has not begun, and it gives up when it goes on.
         locked = at > LOCKED
+        named += os.path.exists('%s/.compaction-jobs-%d.lock' % (c.root, child))
         new = c.start(c.temp()); time.sleep(0.25)
         if locked:
             assert new.poll() is None and not select.select([new.stdout], [], [], 0)[0], ('did not wait', at, w)
@@ -146,6 +147,7 @@ def frozen(seed_dir, total):
         while alive(child): time.sleep(0.005)
         c.run(c.temp()); c.check(True); c.drop()
     assert len(seen) >= 3, dict(seen)
+    assert named >= at - 4, ('children without a file for their process id', at, named)
     print('every disk call up to %d' % (at - 1))
 
 def rows_read(out):

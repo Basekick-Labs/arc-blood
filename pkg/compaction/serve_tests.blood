@@ -1,0 +1,121 @@
+namespace compaction
+
+/// Returns when queries are refused with a text that contains `part`, or, with "", are not refused.
+fn until_refused_with(part: str) needs { OpenJobs, std.sys.Clock } {
+    loop {
+        match OpenJobs.view("db/cpu/").refuse {
+            .Some(text) => if !part.is_empty() && text.contains(part) { return },
+            .None => if part.is_empty() { return },
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+test "queries wait for a job of an earlier server, and then no job by hand can start" {
+    let lines: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move lines)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.path().clone()
+        let children = child_lock(root)
+        provide { storage.Storage.Local(store_at(dir.path())), Lines(std.sync.Shared.share(lines)), FileLocks.Live(children.clone()) } { provide { OpenJobs.Live } {
+            // One that was killed, whose number may belong to another program by now.
+            std.sys.Fs.Lock.release(move std.sys.Fs.lock_path(process_lock(children, "77"), .Exclusive)?)
+            let old = std.sys.Fs.lock_path(children, .Shared)?
+            let its_id = std.sys.Fs.lock_path(process_lock(children, "4242"), .Exclusive) catch { e => {
+                std.sys.Fs.Lock.release(move old)
+                fail e
+            } }
+            scope {
+                let task = fork { run_background(root) }
+                until_refused_with("(process 4242, `arc compact --job-stdin`)")
+                std.sys.Fs.Lock.release(move its_id)
+                std.sys.Fs.Lock.release(move old)
+                until_refused_with("")
+                // Nobody has a hold now, and still a job by hand is kept out.
+                assert other_can_lock(hold_lock(children)) == .Some(false)
+                std.tasks.scope_token().cancel()
+                let _ = task.join()
+            }
+            assert other_can_lock(hold_lock(children)) == .Some(true)
+            assert !(std.sys.Fs.exists("${dir.path()}/.compaction-jobs-77.lock")?) && !(std.sys.Fs.exists("${dir.path()}/.compaction-jobs-4242.lock")?)
+        } }
+    }
+    let said = lines.with_mutex { mut l => l.clone() }
+    assert said.len() == 2 && said[0].contains("4242") && said[1] == "No other compaction job is left, queries can read again"
+}
+
+test "queries wait for a job by hand that is running at the start" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.path().clone()
+        let children = child_lock(root)
+        provide { storage.Storage.Local(store_at(dir.path())), FileLocks.Live(children.clone()) } { provide { OpenJobs.Live } {
+            let by_hand = std.sys.Fs.lock_path(hold_lock(children), .Exclusive)?
+            let its_id = std.sys.Fs.lock_path(process_lock(children, "4243"), .Exclusive) catch { e => {
+                std.sys.Fs.Lock.release(move by_hand)
+                fail e
+            } }
+            scope {
+                let task = fork { run_background(root) }
+                until_refused_with("by hand is running (process 4243, ")
+                std.sys.Fs.Lock.release(move its_id)
+                std.sys.Fs.Lock.release(move by_hand)
+                until_refused_with("")
+                std.tasks.scope_token().cancel()
+                let _ = task.join()
+            }
+        } }
+    }
+}
+
+test "a job by hand stays out also while the start still waits, and the start can be cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let root = dir.path().clone()
+        let children = child_lock(root)
+        provide { storage.Storage.Local(store_at(dir.path())), FileLocks.Live(children.clone()) } { provide { OpenJobs.Live } {
+            let hold = FileLocks.hold("", std.time.seconds(1))?
+            scope {
+                let task = fork { run_background(root) }
+                until_refused_with("another task of this server")
+                // Only the start lets queries read, not another task that has read the manifests.
+                OpenJobs.sync(hold)
+                assert OpenJobs.view("db/cpu/").refuse is .Some(_)
+                FileLocks.release(move hold)
+                assert other_can_lock(hold_lock(children)) == .Some(false)
+                std.tasks.scope_token().cancel()
+                let _ = task.join()
+            }
+            assert other_can_lock(hold_lock(children)) == .Some(true)
+            let old = std.sys.Fs.lock_path(children, .Shared)?
+            provide { FileLocks.Live(children.clone()) } {
+                // Everybody who waits hears about the old child, not only the first in the queue.
+                let texts = scope {
+                    let first = fork { why_busy(std.time.millis(300)) }
+                    let_it_queue()
+                    let second = why_busy(std.time.millis(0))
+                    let one = match first.join() { .Ok(text) => text, .Err(_) => "" }
+                    [one, second]
+                }
+                assert texts == [OLD_CHILD, OLD_CHILD]
+            }
+            std.sys.Fs.Lock.release(move old)
+        } }
+    }
+}
+
+fn why_busy(limit: std.time.Duration) -> str needs { FileLocks } {
+    let hold = FileLocks.hold("", limit) catch {
+        Busy { reason, .. } => return reason,
+        std.tasks.Cancelled {} => return "cancelled",
+    }
+    FileLocks.release(move hold)
+    ""
+}
+
+/// When this is too short the test proves less, but it does not fail.
+fn let_it_queue() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(50)) }
