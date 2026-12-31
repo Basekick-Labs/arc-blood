@@ -126,14 +126,14 @@ Common rules:
 
 The requests for this are in `pkg/arc_s3` (`begin`, `push`, `complete`, `settle`), with the mark in `x-amz-meta-arc-upload`; `S3Storage` turns their `unsure` into `OutcomeUnknown`. On SeaweedFS, 60 last requests ran against an abort: whenever the abort succeeded and the object was missing, it stayed missing, and in 8 cases the abort succeeded although the object had been stored, which the look showed **[run]**. This needs a store where an abort and a last request exclude each other: SeaweedFS from 4.52 on. MinIO was not tried. AWS was not tried. Go sends one PUT up to 100 MiB. **[diff]**
 
-**The layer** (`S3Storage` in `pkg/arc_s3`) answers for the stores it was given and passes calls for all others on. No server uses it yet.
+**The layer** (`S3Storage` in `pkg/arc_s3`) answers for the stores it was given and passes calls for all others on. The server uses it for the hot store, see section 9a.
 
 - The keys are asked for at the start of every operation and for each part and block (`Keys`), so they can change while the server runs. The tries of one request use the same.
 - An upload sends parts of 16 MiB and holds what is left over, up to one part, besides the piece it was just given; the parts are larger when the declared size needs more than 10,000 of them. A size that is not the declared one is an error before the object appears. After a part that failed, the upload is over. When it ends early its parts are deleted, also when the task was cancelled. If that request fails, they stay and cost money until `settle` for this key; a rule of the bucket for incomplete uploads removes them, too.
 - An object is read in blocks of 8 MiB, each a request of its own that is tried again as a whole. All blocks must be of the same version (`If-Match`), and the version and size in each answer are compared, too. When the object is replaced or deleted meanwhile, the read ends with an error, and the caller must start from the beginning. Go reads all in one request **[diff]**. An object of more than one block is refused when the store sends no `ETag`. A negative offset is refused, as on a local store; Go reads from the start **[diff]**. From the end on there is nothing to read, as on a local store; Go fails with `InvalidRange` **[diff]**.
 - After a 404 to `HEAD` the bucket is asked for, unless it answered in the last 60 s. If it is missing too, `size`, `exists` and `sync` fail with `StoreNotFound`. If that question gets no answer, the object counts as missing, as in Go, and the next look asks again.
 - Listings leave out objects whose name is not a valid key, such as `dir/`, and everything outside the configured prefix. `list_unusable` reports the former, but not empty objects that end in `/`. A level leaves out directories that begin with a dot, and is an error when the store does not list by directory.
-- `sync` only checks that the object is there; `sync_removed`, `remove_dir`, `delete_staged`, `check_names` and `admit_names` do nothing, and `list_staged` is empty: an object store makes a change durable before it answers, has no directories, and keeps every spelling apart. `adopt` is refused with `Unsupported`.
+- `sync` only checks that the object is there; `sync_removed`, `remove_dir`, `check_names` and `admit_names` do nothing: an object store makes a change durable before it answers, has no directories, and keeps every spelling apart. `list_staged` returns the keys with an open upload, without size and time, and `delete_staged` ends the uploads to one key. So a database that is deleted leaves none that could still appear **[run]**; Go leaves them in the bucket **[diff]**. `adopt` is refused with `Unsupported`.
 - Kinds of errors: `NoSuchKey` is `ObjectNotFound`, `NoSuchBucket` is `StoreNotFound`, 401 and 403 are `Denied`, 507 is `NoSpace`, a cancelled request is `Caller` unless it can have changed something (then `OutcomeUnknown`), and what may work later is `Transient`.
 
 **Deletes**: a missing object counts as deleted, a missing bucket is an error. Many are deleted with 1,000 names per request. Each name that the store refuses, or does not mention, is reported; Go asks in quiet mode and cannot notice the latter **[diff]**. After a request that failed as a whole, no other is sent. An empty key is refused by every request, because its address is the bucket. A name with a control character goes alone, because XML cannot hold it.
@@ -217,6 +217,22 @@ Metrics: `arc_storage_writes_total`, `arc_storage_write_bytes_total`, `arc_stora
 
 `minio` means S3 and `azblob` means Azure. An unknown backend: `storage.backend "x" is invalid; must be "local", "s3", "minio", "azure", "azblob", or "gcs"`. When hot and cold are both S3 they must name the same CA file, because DuckDB keeps one.
 
+## 9a. The server with its data on S3
+
+`storage.backend = "s3"` (or `"minio"`). The write-ahead log, the SQLite database and the locks of compaction stay on the local disk.
+
+- **One server for each bucket and prefix.** Two servers that use the same one are not supported: nothing keeps them apart, and each would delete, replay or finish what the other is working on.
+- **Not on S3 yet**: compaction. The server leaves out of queries what an unfinished job of Go Arc would have them count twice, and changes nothing.
+- **At the start** the server writes, reads and deletes a small object (`storage.startup_write_check`), and asks for open uploads. It does not start when one of these fails, when the certificate is not trusted, or when the bucket cannot be reached: later it would acknowledge rows that it cannot store. Go does not ask for open uploads **[diff]**.
+- **Rights** that the keys need: `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket`, `s3:ListBucketMultipartUploads` and `s3:AbortMultipartUpload`. Only SeaweedFS was tried, from 4.52 on; AWS and MinIO were not.
+- **Keys** come from `s3_access_key` and `s3_secret_key`, else from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. They are never mixed: one key without the other stops the start, and a token from the environment is not used with keys from the settings. Without keys the server does not start, because roles of machines and pods and AWS profiles are not supported yet **[diff]**. Keys from the environment that expire are not renewed: from then on flushes and queries fail with the store's answer, and rows stay in the log until a start with new keys.
+- **Proxies.** Writes never use one. curl, which queries use, does: `https_proxy`, `HTTPS_PROXY`, `all_proxy` and `ALL_PROXY` for HTTPS, `http_proxy` and the last two for HTTP. The server does not start while one of these is set. Go starts **[diff]**.
+- **`s3_use_ssl`** must be clearly on or off, since text that reads as "off" by mistake would send data in the clear. A scheme in the endpoint wins. An endpoint with a path is refused, because DuckDB cannot use it. **[diff]**
+- **Certificates** are always checked, for writes and for queries. `s3_ca_cert_file` names the only ones to trust instead of the system's; a relative path is taken from the working directory. The file must hold certificates in PEM form and nothing else.
+- **`httpfs`**: see [query.md](query.md). The server does not download it, and does not start without it.
+- **While the store is away** writes are answered with 204 when the log is on, because the rows are in it; `flush` answers 500 and queries 503. The maintenance of the log stores the rows once the store is back, by default within five minutes. Each row is there once, also when the store did what was asked and its answer was lost **[run]**: `scripts/kill_server.py` with `S3=1` kills the server under writes while one answer in ten is lost. Without the log those rows are lost.
+- **Open**: names in the bucket that no key can have are only reported when their database is deleted.
+
 ## 10. What Blood 0.0.28 gives us
 
 **Local: nothing is missing [run].** Exclusive create with a mode, full fsync, directory fsync, rename, hard link that fails with `Exists`, append, file ids for the case probe. Traps:
@@ -253,7 +269,7 @@ SeaweedFS traps for tests **[run]**: with the default volume count it answers 50
 2. The service and the local layer: write, streamed write, read, size, exists, listings, delete, batch delete, name spelling, directory cache and races. **Slices 1 and 2 are done.**
 3. Startup write check, write health, metrics.
 4. Local: if absent, resume and the other staging calls, move. (`adopt`, `remove_dir`, `sync`, `list_staged`, `delete_staged` and `list_unusable` are done.)
-5. S3, in small steps: signing and addresses (`pkg/arc_s3`, **done**); client, errors, retries, single put, reads, listings, deletes and multipart (**done**); the layer in `pkg/storage`; private CA; DuckDB; the server.
+5. S3, in small steps: signing and addresses (`pkg/arc_s3`, **done**); client, errors, retries, single put, reads, listings, deletes and multipart (**done**); the layer in `pkg/arc_s3`; private CA; DuckDB; the server (**done**). Open: roles of machines and pods, compaction on S3.
 6. S3: server-side copy, if absent.
 7. Azure: shared key and SAS first, then connection string, then managed identity.
 8. GCS: metadata-server credentials. A key file fails at startup (section 10).
