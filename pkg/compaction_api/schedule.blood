@@ -1,0 +1,125 @@
+/// Runs the cycles: those of the schedules, and those that a request has claimed.
+namespace compaction_api
+
+/// The settings of the whole unit.
+pub struct UnitSettings {
+    pub cycle: compaction.CycleSettings,
+    /// One for each of `cycle.rules`, in the same order.
+    pub timers: Vec<Timer>,
+    /// The time zone of the server.
+    pub zone: time.TimeZone,
+}
+
+pub struct Timer { pub tier: compaction.Tier, pub text: str, pub schedule: cron.Schedule }
+
+/// So late is no cycle: somebody has set the clock.
+priv const A_JUMP_NS: i64 = 7 * 86_400_000_000_000
+/// How often a wait looks for the end of a cycle.
+priv const LOOK_AT_END: std.time.Duration = std.time.Duration { ns: 50_000_000 }
+/// How often the task looks at the clock and for a claim.
+priv const LOOK_FOR_WORK: std.time.Duration = std.time.Duration { ns: 100_000_000 }
+
+/// The background task of the unit. It returns when its scope is cancelled, or once compaction is told to
+/// stop and its cycle has ended. Without `on` it returns at once.
+pub fn run_cycles(on: Option<UnitSettings>)
+    needs { compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, arc_metrics.Metrics, std.Log, std.sys.Clock, std.tasks.Tasks }
+{
+    let .Some(s) = on else { return }
+    for t in s.timers { std.Log.info("Compaction scheduler started", [.Str("tier", t.tier.name()), .Str("schedule", t.text), .Str("next_run", next_run(s, t) ?? "never")]) }
+    let seen = std.sys.Clock.wall().ns
+    let due: Vec<Option<i64>> = s.timers.map { t => fire_after(s, t, seen) }
+    loop {
+        run_left(s)
+        if std.tasks.scope_cancelled() || compaction.Cycles.halted() != .No {
+            // One that came in the meantime. It ends at once.
+            run_left(s)
+            return
+        }
+        follow_clock(s, mut due, mut seen)
+        run_due(s, mut due)
+        if (try std.tasks.sleep(LOOK_FOR_WORK)) is .Err(_) { continue }
+    }
+}
+
+/// Runs a cycle for each schedule whose time has come. `due` has the next time of each, or the last one that
+/// still waits for its cycle.
+fn run_due(s: UnitSettings, mut due: Vec<Option<i64>>)
+    needs { compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, arc_metrics.Metrics, std.Log, std.sys.Clock, std.tasks.Tasks }
+{
+    for i: u64 in 0..s.timers.len() {
+        let .Some(at) = due[i] else { continue }
+        let now = std.sys.Clock.wall().ns
+        if now < at { continue }
+        let t = s.timers[i]
+        // Those that passed while another cycle ran are one. A cycle still has to come for the last of them.
+        let skips: u64 = 0
+        let next = fire_after(s, t, if now - at > A_JUMP_NS { now } else { at })
+        while next is .Some(n) && n <= now {
+            skips += 1
+            due[i] = .Some(n)
+            next = fire_after(s, t, n)
+        }
+        if skips > 0 { skipped(t, skips) }
+        match move (try compaction.Cycles.claim(compaction.CycleScope { source: .Scheduler, tiers: [t.tier.name()] })) {
+            .Ok(claim) => {
+                due[i] = next
+                compaction.run_cycle(move claim, s.cycle)
+            },
+            // A request was faster. This one's turn comes after it, unless its next time is there before.
+            .Err(_) => {},
+        }
+    }
+}
+
+/// Runs the cycle that a request has claimed, if there is one.
+priv fn run_left(s: UnitSettings)
+    needs { compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, arc_metrics.Metrics, std.Log, std.sys.Clock, std.tasks.Tasks }
+{
+    match move compaction.Cycles.take() {
+        .Some(claim) => compaction.run_cycle(move claim, s.cycle),
+        .None => {},
+    }
+}
+
+/// Tells compaction to stop, and waits for the job that runs. After `limit` it is killed: the next start
+/// settles what it left. Call it before the scope of [[run_cycles]] is cancelled, which kills it at once.
+pub fn stop_cycles(limit: std.time.Duration) needs { compaction.Cycles, std.Log, std.sys.Clock } {
+    compaction.Cycles.halt(.Stop)
+    if ends_within(limit) { return }
+    std.Log.warn("The running compaction job is killed, because the time to shut down is over. The next start settles what it left")
+    compaction.Cycles.halt(.Kill)
+    let _ = ends_within(std.time.seconds(5))
+}
+
+priv fn ends_within(limit: std.time.Duration) -> bool needs { compaction.Cycles, std.sys.Clock } {
+    let deadline = std.sys.Clock.now().saturating_add(if limit.ns > 0 { limit.ns.to_u64() } else { 0 })
+    while compaction.Cycles.page(0).running is .Some(_) {
+        if std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(LOOK_AT_END)
+    }
+    true
+}
+
+priv fn skipped(t: Timer, n: u64) needs { arc_metrics.Metrics, std.Log } {
+    arc_metrics.Metrics.add(match t.tier { .Hourly => arc_metrics.COMPACTION_SCHEDULED_SKIPS_HOURLY, .Daily => arc_metrics.COMPACTION_SCHEDULED_SKIPS_DAILY }, n)
+    std.Log.warn("Scheduled compaction skipped: another cycle ran until the next one was due (see arc_compaction_scheduled_skips_total)", [.Str("tier", t.tier.name()), .Str("schedule", t.text), .Uint("skipped", n)])
+}
+
+/// In nanoseconds since 1970. `.None` for a schedule that never fires again.
+priv fn fire_after(s: UnitSettings, t: Timer, after: i64) -> Option<i64> {
+    let .Some(f) = t.schedule.next(std.time.Timestamp { ns: after }, s.zone) else { return .None }
+    .Some(f.unix_secs.saturating_mul(1_000_000_000))
+}
+
+/// As Go writes a local time.
+priv fn next_run(s: UnitSettings, t: Timer) -> Option<str> needs { std.sys.Clock } {
+    let .Some(f) = t.schedule.next(std.sys.Clock.wall(), s.zone) else { return .None }
+    .Some(gocompat.rfc3339_nano_at(f.unix_secs.saturating_mul(1_000_000_000), f.offset_secs))
+}
+
+/// When somebody has set the clock back by more than a minute, the next times are nearer than those in `due`.
+fn follow_clock(s: UnitSettings, mut due: Vec<Option<i64>>, mut seen: i64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    if now < seen - 60_000_000_000 { due = s.timers.map { t => fire_after(s, t, now) } }
+    seen = now
+}

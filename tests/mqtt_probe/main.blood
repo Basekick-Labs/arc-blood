@@ -27,7 +27,7 @@ priv fn plan(w: Vec<str>) -> mqtt.Plan needs { std.sys.Fs } fails { mqtt.BadAddr
     mqtt.Plan { id: w[1].clone(), address, roots, options, max_pause_s: 2, insist: w[6] == "true", first_s: 3 }
 }
 
-priv fn obey(hub: mqtt.Hub, line: str) needs { std.sys.Stdio, std.sys.Fs } {
+priv fn obey(hub: mqtt.Hub, line: str) needs { std.sys.Stdio, std.sys.Fs, server.Handler, server.Gate } {
     let w: Vec<str> = []
     for p in std.text.split(line, " ") { w.push(p.clone()) }
     match w[0] {
@@ -38,6 +38,7 @@ priv fn obey(hub: mqtt.Hub, line: str) needs { std.sys.Stdio, std.sys.Fs } {
             }
             { let _ = hub.start(p) }
         }
+        "ask" => ask(w)
         "stop" => { let _ = hub.stop(w[1]) }
         "show" => match hub.status(w[1]) {
             .Some(s) => say("status ${w[1]} ${std.text.show(s.phase)} error=[${s.error}] waiting=[${s.waiting}] received=${s.received} stored=${s.stored} failed=${s.failed} dropped=${s.dropped} reconnects=${s.reconnects} up=${s.was_up}")
@@ -47,8 +48,24 @@ priv fn obey(hub: mqtt.Hub, line: str) needs { std.sys.Stdio, std.sys.Fs } {
     }
 }
 
+layer server.Handler.Mqtt: server.Handler needs { mqtt.Requests } {
+    fn routes(mut b: server.Routes) fails { server.RouteError } { mqtt.routes(mut b)? }
+    fn handle_inline(mut _req: server.Request) -> server.Response { server.Response.empty(599) }
+    fn handle(mut req: server.Request) -> server.Response { mqtt.Requests.handle(mut req) }
+}
+
+/// `ask <method> <path> [<JSON without spaces>]`: through the routes, as a client would.
+priv fn ask(w: Vec<str>) needs { std.sys.Stdio, server.Handler, server.Gate } {
+    let body = if w.len() > 3 { w[3].clone() } else { "" }
+    let all = server.collect_routes() catch { e => { say("answer 0 ${std.text.show(e)}"); return } }
+    let .Some(req) = server.Request.parse("${w[1]} /api/v1/mqtt${w[2]} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n", body) else { say("answer 0 request"); return }
+    defer req.release()
+    let r = server.call(all, mut req)
+    say("answer ${r.status} ${std.text.from_utf8_lossy(r.body.view_of())}")
+}
+
 /// Orders until the end of stdin.
-priv fn listen(hub: mqtt.Hub) needs { std.sys.Stdio, std.sys.Fs } {
+priv fn listen(desk: mqtt.Desk) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.Log, sql.Db, server.Handler, server.Gate } {
     let have = std.bytes.Bytes.new()
     loop {
         let n = std.sys.Stdio.read_in(mut have) catch { std.sys.IoError { .. } => return }
@@ -59,7 +76,7 @@ priv fn listen(hub: mqtt.Hub) needs { std.sys.Stdio, std.sys.Fs } {
             let line = std.text.from_utf8_lossy(have.view_range(0, at))
             have.consume(at + 1)
             at = 0
-            obey(hub, line)
+            if line == "auto" { desk.auto_start() catch { e => say("auto: ${std.text.show(e)}") } } else { obey(desk.hub, line) }
         }
     }
 }
@@ -67,27 +84,41 @@ priv fn listen(hub: mqtt.Hub) needs { std.sys.Stdio, std.sys.Fs } {
 /// Arguments: a folder, and the bytes that all payloads may take together.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
-        let outlet = arc_log.Outlet.new(.Json)
-        defer arc_log.Outlet.release(move outlet)
-        let hub = mqtt.Hub.new()
-        defer hub.close()
-        let room = std.num.parse_u64(std.os.args().get(1) ?? "") ?? 1_000_000
-        scope {
-            let writer = fork { outlet.run() }
-            defer {
-                let _ = outlet.finish()
-                std.tasks.Task.join_ok<()>(move writer)
-            }
-            provide { arc_log.Lines(.Some(.Info), outlet), Printer(std.os.args().get(0) ?? "") } {
-                scope {
-                    let driver = fork { try mqtt.drive(hub, mqtt.Limits { max_queued_bytes: room, helpers: 4, max_hold_ms: 600 }) }
-                    listen(hub)
-                    hub.quit()
-                    let _ = driver.join()
-                }
-            }
-        }
+        serve() catch { e => { say("cannot start: ${std.text.show(e)}"); return 1 } }
         say("ended")
         0
+    }
+}
+
+/// The table is `arc.db` in the folder.
+priv fn serve()
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls }
+    fails { sql.Error }
+{
+    let outlet = arc_log.Outlet.new(.Json)
+    defer arc_log.Outlet.release(move outlet)
+    let dir = std.os.args().get(0) ?? ""
+    let vault = mqtt.Vault.new("") catch { mqtt.BadSecret { why } => { say("cannot start: $why"); return } }
+    let desk = std.sync.Shared.new(mqtt.Desk.new(vault, 100_000))
+    defer std.sync.Shared.release_with(move desk) { move d => d.close() }
+    let room = std.num.parse_u64(std.os.args().get(1) ?? "") ?? 1_000_000
+    scope {
+        let writer = fork { outlet.run() }
+        defer {
+            let _ = outlet.finish()
+            std.tasks.Task.join_ok<()>(move writer)
+        }
+        provide { arc_log.Lines(.Some(.Info), outlet), Printer(dir), sql.sqlite.Open("$dir/arc.db", readers: 1, busy_ms: 5000) } {
+            mqtt.migrate()?
+            provide { mqtt.Requests.Live(desk), server.Gate.Open } { provide { server.Handler.Mqtt } {
+                scope {
+                    let driver = fork { desk.with({ d => try mqtt.drive(d.hub, mqtt.Limits { max_queued_bytes: room, helpers: 4, max_hold_ms: 600 }) }) }
+                    desk.with({ d => listen(d) })
+                    desk.with({ d => d.hub.quit() })
+                    let _ = driver.join()
+                    desk.with({ d => try d.sign_off() })?
+                }
+            } }
+        }
     }
 }

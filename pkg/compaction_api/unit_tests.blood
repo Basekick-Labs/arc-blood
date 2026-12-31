@@ -1,0 +1,107 @@
+namespace compaction_api
+
+fn no_env() -> std.sys.EnvMap fails { std.Malformed } {
+    let none: Vec<(str, str)> = [("HOME", "/home/u")]
+    std.sys.EnvMap.from(none)?
+}
+
+fn settings_of(text: str, cpus: u64) -> (Option<UnitSettings>, Vec<arc_config.Warning>) needs { std.sys.Fs, std.sys.Env } fails { arc_config.ConfigError, std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("/w")?
+    std.sys.Fs.write("/w/arc.toml", std.bytes.of_str(text))?
+    unit_settings(arc_config.load(cpus, "/w")?, cpus, time.TimeZone.utc())?
+}
+
+/// The settings, or why there are none.
+fn cycle_of(text: str, cpus: u64) -> compaction.CycleSettings needs { std.sys.Fs, std.sys.Env } fails { arc_config.ConfigError, std.sys.IoError, std.Malformed, std.NotFound } {
+    let (on, _) = settings_of(text, cpus)?
+    let .Some(s) = on else { fail std.NotFound {} }
+    s.cycle.clone()
+}
+
+test "what one job may use" {
+    let gb: u64 = 1_000_000_000
+    let shares: Vec<(str, u64, Option<u64>, str)> = [
+        ("", 2, .Some(9 * gb), "3000000000B"), ("", 2, .None, ""), ("", 2, .Some(2), ""), ("8GB", 2, .None, "4GB"), ("1 GB", 3, .Some(gb), "0.33GB"),
+        ("1.5TB", 4, .None, "0.37TB"), ("8GB", 1, .None, "8GB"), ("0.01GB", 2, .None, "0.01GB"),
+    ]
+    for (database, jobs, memory, share) in shares { assert share_of(database, jobs, memory) == share }
+    let shown: Vec<(str, Option<u64>)> = [("28.7 GiB", .Some(30816390348)), ("409.5 MiB", .Some(429391872)), ("512 bytes", .Some(512)), ("80%", .None), ("0 bytes", .None), ("-1 GiB", .None), ("x GiB", .None), ("1 PiB", .None)]
+    for (text, bytes) in shown { assert shown_size(text) == bytes }
+    let s = mine()?
+    provide { duckdb.Native, std.sys.Host } {
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let one = s.with_memory(db).cycle.memory_limit
+        assert is_size(one) && one.len() > 8
+        s.cycle.memory_limit = "1GB"
+        assert s.with_memory(db).cycle.memory_limit == "1GB"
+    }
+}
+
+test "the settings of a server without a file" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(no_env()?) } {
+        let (on, warnings) = settings_of("", 8)?
+        let .Some(s) = on else { assert false; return }
+        assert warnings.is_empty() && s.timers.map({ t => "${t.tier.name()} ${t.text}" }) == ["hourly 5 * * * *", "daily 0 3 * * *"]
+        let c = s.cycle
+        assert c.rules == [compaction.Rules.hourly(1, 10), compaction.Rules.daily(24, 12, 7)] && c.max_concurrent == 2 && c.max_files_per_batch == 30 && c.timeout == std.time.seconds(1800)
+        assert c.excluded.is_empty() && c.default_sort_keys == ["time"] && c.memory_limit.is_empty() && c.threads == 4 && c.check_window
+        assert c.root == "/w/data/arc" && c.temp_dir == "/w/data/compaction"
+    }
+}
+
+test "the settings of a server with a file" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(no_env()?) } {
+        let text = "[compaction]\nhourly_enabled = false\ndaily_schedule = \"30 1 * * *\"\ndaily_min_files = 3\nmax_concurrent = 6\nmax_files_per_batch = 1\ncycle_timeout = \"90s\"\nexclude_databases = [\" a \", \"\", \"b/\", \"a\"]\nrefuse_misfiled_inputs = false\n[database]\nmemory_limit = \"8GB\"\n[ingest]\nsort_keys = [\"cpu:host,time\"]\n"
+        let (on, warnings) = settings_of(text, 8)?
+        let .Some(s) = on else { assert false; return }
+        let c = s.cycle
+        assert s.timers.len() == 1 && s.timers[0].text == "30 1 * * *" && c.rules == [compaction.Rules.daily(24, 3, 7)]
+        assert c.max_concurrent == 6 && c.threads == 1 && c.memory_limit == "1.33GB" && c.timeout == std.time.seconds(90) && !c.check_window
+        assert c.excluded == ["a", "b/"] && c.sort_keys.get_cloned("cpu") == .Some(["host", "time"])
+        assert warnings.map({ w => w.key.clone() }) == ["compaction.max_files_per_batch", "compaction.exclude_databases"]
+        // A license lowers the threads, and never raises them.
+        for (licensed, cpus, threads) in [(0u64, 8u64, 6u64), (4, 8, 4), (64, 8, 6), (64, 2, 2)] { assert UnitSettings { cycle: compaction.CycleSettings { threads: 6, ..c.clone() }, ..s.clone() }.with_threads(licensed, cpus).cycle.threads == threads }
+        let (on, _) = settings_of("[compaction]\ndaily_schedule = \"\"\n", 8)?
+        assert on is .Some(e) && e.timers[1].text == "5 * * * *"
+        // Set by hand, and more jobs than there can be.
+        let c = cycle_of("[compaction]\nmemory_limit = \"512MB\"\nthreads = 3\nmax_concurrent = 100\n", 8)?
+        assert c.memory_limit == "512MB" && c.threads == 3 && c.max_concurrent == 64
+        assert cycle_of("[compaction]\nmax_concurrent = 0\n", 1)?.max_concurrent == 2
+        assert settings_of("[compaction]\nenabled = false\ndaily_schedule = \"bad\"\n", 8)?.0 is .None
+    }
+}
+
+test "settings that stop the start" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(no_env()?) } {
+        for (line, why) in [
+            ("memory_limit = \"80%\"", "invalid compaction.memory_limit value: \"80%\" (needs an absolute size"), ("memory_limit = \"2GiB\"", "invalid compaction.memory_limit value: \"2GiB\""),
+            ("memory_limit = \"-1\"", "invalid compaction.memory_limit"), ("threads = -1", "invalid compaction.threads value: -1 (must be >= 0; 0 = auto)"),
+            ("max_concurrent = -2", "invalid compaction.max_concurrent value: -2 (must be >= 0; 0 = default)"), ("cycle_timeout = \"0s\"", "invalid compaction.cycle_timeout \"0s\": must be a positive Go duration"),
+            ("hourly_schedule = \"bad\"", "invalid compaction.hourly_schedule: expected exactly 5 fields, found 1: [bad]"), ("daily_schedule = \"@daily\"", "invalid compaction.daily_schedule: "),
+        ] {
+            let said = ""
+            try { let _ = settings_of("[compaction]\n$line\n", 8)? } catch {
+                arc_config.ConfigError { message } => said = message,
+                std.sys.IoError { .. } => said = "io",
+                std.Malformed { .. } => said = "environment",
+            }
+            assert said.starts_with(why)
+        }
+    }
+}
+
+test "the temporary directory is made for one user, and a file in its place stops the start" {
+    let s = mine()?
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        s.cycle.temp_dir = "${dir.path()}/a/b"
+        make_temp_dir(s)?
+        make_temp_dir(s)?
+        assert std.sys.Fs.stat(s.cycle.temp_dir)?.mode & 511 == 448
+        s.cycle.temp_dir = "${dir.path()}/file"
+        std.sys.Fs.write(s.cycle.temp_dir, [1u8])?
+        assert (try make_temp_dir(s)) is .Err(_)
+    }
+}

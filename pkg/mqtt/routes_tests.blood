@@ -1,0 +1,466 @@
+namespace mqtt
+
+layer server.Handler.Routes: server.Handler needs { Requests } {
+    fn routes(mut b: server.Routes) fails { server.RouteError } { routes(mut b)? }
+    fn handle_inline(mut _req: server.Request) -> server.Response { server.Response.empty(599) }
+    fn handle(mut req: server.Request) -> server.Response { Requests.handle(mut req) }
+}
+
+priv fn asked(method: str, path: str, kind: str, body: str) -> (i64, str) needs { server.Handler, server.Gate } fails { server.RouteError, std.NotFound } {
+    let all = server.collect_routes()?
+    let .Some(req) = server.Request.parse("$method /api/v1/mqtt$path HTTP/1.1\r\nHost: x\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\n\r\n", body) else { fail std.NotFound {} }
+    defer req.release()
+    let r = server.call(all, mut req)
+    (r.status.to_i64(), std.text.from_utf8_lossy(r.body.view_of()))
+}
+
+/// Stands in for the driver. What it does with a start depends on the client id: `up` connects, `lost` connects and
+/// loses the connection, `slow` stays as it is until it is stopped, `lazy` connects and takes its time to stop, and
+/// `stuck` does not even stop.
+priv fn pretend(hub: Hub, done: std.sync.Atomic<bool>) needs { std.sys.Clock } {
+    let runs: Map<str, (u64, str)> = Map.new()
+    while !done.load(.SeqCst) {
+        while hub.orders.try_recv() is .Ok(o) {
+            match move o {
+                .Start { plan } => {
+                    let how = plan.options.client_id.clone()
+                    runs.insert(plan.id.clone(), (plan.run, how.clone()))
+                    hub.change(plan.id, plan.run, |mut s: Status| {
+                        match how {
+                            "slow" | "stuck" => {}
+                            "up" | "lazy" => { s.phase = .Connected; s.was_up = true; s.received = 7; s.received_bytes = 70; s.failed = 2; s.last_message_ms = 1500; s.connected_since_ms = 1000 }
+                            "lost" => { s.phase = .Trying; s.was_up = true; s.error = "gone"; s.waiting = "full"; s.dropped = 3 }
+                            "ends" => { s.phase = .Ended; s.was_up = true; s.error = "the driver failed" }
+                            _ => if plan.insist { s.phase = .Trying; s.error = "connection refused" } else { s.phase = .Ended; s.error = "connection refused" }
+                        }
+                    })
+                }
+                .Stop { id } => if (try runs.get(id)) is .Ok(r) && r.1 != "stuck" {
+                    if r.1 == "lazy" { std.sys.Clock.sleep(std.time.millis(150)) }
+                    hub.change(id, r.0, |mut s: Status| { s.phase = .Ended; s.error = "" })
+                }
+                .Quit => {}
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    hub.ended()
+}
+
+/// Without the values that differ each time.
+priv fn settled(t: str, full: str) -> str needs { sql.Db } fails { sql.Error } {
+    let out = t.replace("network Error : dial tcp 127.0.0.1:1: connect: ", "")
+    for r in all_stored()? {
+        let .Ok(s) = r else { continue }
+        out = out.replace(s.id, "ID")
+        if s.client_id.len() == 12 && s.client_id.starts_with("arc-") { out = out.replace("\"client_id\":\"${s.client_id}\"", "\"client_id\":\"CLIENT\"") }
+    }
+    if !full.is_empty() { out = out.replace(full, "ID") }
+    out
+}
+
+/// The times of `out` as NANOS or SECONDS.
+priv fn timeless(out: str) -> str {
+    let r = ""
+    let at: u64 = 0
+    for part in std.text.split(out, "\"20") {
+        if at == 0 { r.push(part) } else {
+            let end = part.find("\"") ?? part.len()
+            r.push("\"${if part[0..end].contains(".") { "NANOS" } else { "SECONDS" }}${part[end..part.len()]}")
+        }
+        at += 1
+    }
+    r
+}
+
+test "every recorded request is answered as Go Arc does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, std.Log.Null, server.Gate.Open } {
+        migrate()?
+        let desk = std.sync.Shared.new(Desk.new(Vault.new(KEY)?, 1000))
+        defer std.sync.Shared.release_with(move desk) { move d => d.close() }
+        let done = std.sync.Atomic.new<bool>(false)
+        scope {
+            let driver = fork { desk.with({ d => pretend(d.hub, done) }) }
+            defer {
+                done.store(true, .SeqCst)
+                std.tasks.Task.join_ok<()>(move driver)
+            }
+            provide { Requests.Live(desk) } { provide { server.Handler.Routes } {
+                let full = ""
+                for (method, path, body, kind, status, want) in mqtt_golden() {
+                    let (got_status, got) = asked(method, if full.is_empty() { path.clone() } else { path.replace("ID", full) }, kind, body)?
+                    if body.contains("\"full\"") { full = sql.scalar<str>("SELECT id FROM mqtt_subscriptions WHERE name = 'full'", [])? }
+                    let got = timeless(settled(got, full)?)
+                    let want = settled(want, "")?
+                    if got_status != status || got != want { let _ = dbg("$method $path $body: $got_status $got\nwant $status $want") }
+                    assert got_status == status && got == want
+                }
+            } }
+        }
+    }
+}
+
+/// Asks one thing after the other. `@name` in a path is the id of that subscription, and `sql` runs a statement.
+priv fn play(vault: str, steps: [(str, str, i64, str)]) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { sql.Error, server.RouteError, std.NotFound, BadSecret, Refusal } {
+    let desk = std.sync.Shared.new(Desk.new(Vault.new(vault)?, 1000))
+    defer std.sync.Shared.release_with(move desk) { move d => d.close() }
+    let done = std.sync.Atomic.new<bool>(false)
+    scope {
+        let driver = fork { desk.with({ d => pretend(d.hub, done) }) }
+        defer {
+            done.store(true, .SeqCst)
+            std.tasks.Task.join_ok<()>(move driver)
+        }
+        provide { std.Log.Null, server.Gate.Open } { provide { Requests.Live(desk) } { provide { server.Handler.Routes } {
+            for (what, body, status, want) in steps {
+                let parts = std.text.split(what, " ")
+                if parts[0] == "sql" { let _ = sql.exec(body, [])?; continue }
+                if parts[0] == "auto" { desk.with({ d => try d.auto_start() })?; desk.with({ d => try answered(d) })?; continue }
+                let path = parts[1].clone()
+                if path.contains("@") {
+                    let name = std.text.split(std.text.split(path, "@")[1], "/")[0].clone()
+                    path = path.replace("@$name", sql.scalar<str>("SELECT id FROM mqtt_subscriptions WHERE name = ?", [.Text(name)])?)
+                }
+                let (got_status, got) = asked(parts[0], path, "application/json", body)?
+                if got_status != status || !got.contains(want) { let _ = dbg("$what $body: $got_status $got\nwant $status $want") }
+                assert got_status == status && got.contains(want)
+            }
+        } } }
+    }
+}
+
+priv fn new_one(name: str, client: str, more: str) -> str { "{\"name\":\"$name\",\"broker\":\"tcp://127.0.0.1:1\",\"topics\":[\"a\"],\"database\":\"d\",\"client_id\":\"$client\"$more}" }
+
+test "a running subscription" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        migrate()?
+        play(KEY, [
+            ("POST /subscriptions", new_one("a", "up", ""), 201, "\"status\":\"stopped\""),
+            ("POST /subscriptions/@a/start", "", 200, "{\"message\":\"Subscription started\",\"success\":true}"),
+            ("POST /subscriptions/@a/start", "", 409, "\"subscription already running\""),
+            ("PUT /subscriptions/@a", "{\"qos\":0}", 409, "\"cannot update running subscription - stop it first\""),
+            ("GET /subscriptions/@a", "", 200, "\"status\":\"running\",\"keep_alive_seconds\""),
+            ("GET /subscriptions/@a/stats", "", 200, "\"status\":\"running\",\"messages_received\":7,\"messages_failed\":2,\"bytes_received\":70,\"last_message_at\":\"1970-01-01T00:00:01.5Z\",\"connected_since\":\"1970-01-01T00:00:01Z\",\"reconnects\":0,\"connected\":true},\"success\":true}"),
+            ("GET /health", "", 200, "{\"healthy\":true,\"status\":\"healthy\",\"subscriptions\":{\"errors\":0,\"running\":1,\"stopped\":0,\"total\":1}}"),
+            ("GET /stats", "", 200, "\"summary\":{\"error\":0,\"running\":1,\"stopped\":0,\"total_bytes\":70,\"total_failed\":2,\"total_messages\":7,\"total_subscriptions\":1}"),
+            ("POST /subscriptions/@a/restart", "", 200, "\"Subscription restarted\""),
+            ("POST /subscriptions/@a/pause", "", 200, "\"Subscription paused\""),
+            ("GET /subscriptions/@a/stats", "", 200, "\"status\":\"paused\",\"messages_received\":0,\"messages_failed\":0,\"bytes_received\":0,\"reconnects\":0},"),
+            ("POST /subscriptions/@a/stop", "", 409, "\"subscription not running\""),
+            ("PUT /subscriptions/@a", "{\"client_id\":\"lost\"}", 200, "\"status\":\"paused\""),
+            ("POST /subscriptions/@a/start", "", 200, "started"),
+            // As in Go Arc it still counts as running; what is added says that it is not connected.
+            ("GET /subscriptions/@a/stats", "", 200, "\"status\":\"running\",\"messages_received\":0,\"messages_failed\":0,\"bytes_received\":0,\"reconnects\":0,\"connected\":false,\"connection_error\":\"gone\",\"waiting\":\"full\",\"messages_dropped\":3}"),
+            ("GET /health", "", 200, "{\"healthy\":false,\"status\":\"degraded\""),
+            ("POST /subscriptions/@a/stop", "", 200, "\"Subscription stopped\""),
+            ("GET /subscriptions/@a", "", 200, "\"status\":\"stopped\",\"keep"),
+            ("PUT /subscriptions/@a", "{\"client_id\":\"up\"}", 200, ""),
+            ("POST /subscriptions/@a/start", "", 200, "started"),
+            ("DELETE /subscriptions/@a", "", 200, "\"Subscription deleted\""),
+            ("GET /subscriptions", "", 200, "\"count\":0"),
+            ("POST /subscriptions", new_one("b", "up", ",\"auto_start\":true"), 201, "\"status\":\"running\""),
+        ])?
+        // Another process begins with what the last one left.
+        assert sql.scalar<str>("SELECT status FROM mqtt_subscriptions", [])? == "running"
+        play(KEY, [("GET /subscriptions/@b", "", 200, "\"status\":\"stopped\""), ("POST /subscriptions/@b/stop", "", 409, "not running")])?
+    }
+}
+
+test "what starts with Arc is tried again, and can be stopped and started meanwhile" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        migrate()?
+        play(KEY, [
+            ("POST /subscriptions", new_one("a", "no", ",\"auto_start\":true"), 201, "\"status\":\"error\",\"error_message\":\"could not connect to the broker: connection refused\""),
+            ("POST /subscriptions", new_one("b", "no", ",\"auto_start\":false"), 201, "stopped"),
+            ("sql", "UPDATE mqtt_subscriptions SET status = 'stopped', error_message = ''", 0, ""),
+        ])?
+        play(KEY, [
+            ("auto", "", 0, ""),
+            ("GET /subscriptions/@a", "", 200, "\"status\":\"error\",\"error_message\":\"could not connect to the broker: connection refused\""),
+            ("GET /subscriptions/@b", "", 200, "stopped"),
+            ("GET /subscriptions/@a/stats", "", 200, "\"status\":\"error\",\"messages_received\":0,\"messages_failed\":0,\"bytes_received\":0,\"reconnects\":0,\"connected\":false,\"connection_error\":\"connection refused\"}"),
+            ("PUT /subscriptions/@a", "{\"qos\":0}", 409, "stop it first"),
+            ("POST /subscriptions/@a/start", "", 502, "\"could not connect to the broker: connection refused\""),
+            // That goes on, as if nobody had asked.
+            ("GET /subscriptions/@a/stats", "", 200, "\"status\":\"error\",\"messages_received\":0,\"messages_failed\":0,\"bytes_received\":0,\"reconnects\":0,\"connected\":false"),
+            ("POST /subscriptions/@a/stop", "", 200, "stopped"), ("POST /subscriptions/@a/start", "", 502, "refused"), ("POST /subscriptions/@a/stop", "", 409, "not running"),
+        ])?
+        play(KEY, [
+            ("auto", "", 0, ""),
+            ("POST /subscriptions/@a/stop", "", 200, "stopped"), ("GET /subscriptions/@a", "", 200, "\"status\":\"stopped\",\"keep"),
+        ])?
+    }
+}
+
+test "an ended run shows its reason until a newer one has another" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        migrate()?
+        play(KEY, [
+            ("POST /subscriptions", new_one("a", "ends", ",\"auto_start\":true"), 201, "\"status\":\"error\",\"error_message\":\"could not connect to the broker: the driver failed\""),
+            ("GET /health", "", 200, "\"errors\":1,\"running\":0"),
+            ("sql", "UPDATE mqtt_subscriptions SET qos = 3", 0, ""), ("POST /subscriptions/@a/restart", "", 500, "\"Failed to restart subscription\""),
+            ("GET /subscriptions/@a", "", 200, "\"error_message\":\"qos must be 0, 1, or 2\""),
+            // What fails before it waits keeps no place.
+            ("POST /subscriptions/@a/start", "", 500, ""), ("POST /subscriptions/@a/start", "", 500, ""), ("POST /subscriptions/@a/start", "", 500, ""),
+            ("sql", "UPDATE mqtt_subscriptions SET qos = 1, client_id = 'up'", 0, ""), ("POST /subscriptions/@a/start", "", 200, "started"),
+            // The old one of a restart is stopped, also when the new one cannot run.
+            ("sql", "UPDATE mqtt_subscriptions SET qos = 3", 0, ""), ("POST /subscriptions/@a/restart", "", 500, "\"Failed to restart subscription\""),
+            ("GET /subscriptions/@a", "", 200, "\"status\":\"error\",\"error_message\":\"qos must"), ("GET /subscriptions/@a/stats", "", 200, "\"messages_received\":0,"),
+        ])?
+    }
+}
+
+/// Refuses all that only an administrator may do.
+layer server.Gate.NoAdmin: server.Gate {
+    fn authenticate(_req: server.Request) -> server.Verdict { .Continue { caller: .AuthOff } }
+    fn authorize(access: server.Access, _req: server.Request) -> Option<server.Response> { if access is .Admin { .Some(server.Response.empty(403)) } else { .None } }
+}
+
+test "every route is for administrators" {
+    provide { server.Gate.NoAdmin, Requests.Off } { provide { server.Handler.Routes } {
+        for (m, path) in [("GET", "/stats"), ("GET", "/health"), ("GET", ""), ("POST", ""), ("GET", "/x"), ("PUT", "/x"), ("DELETE", "/x"), ("POST", "/x/start"), ("POST", "/x/stop"), ("POST", "/x/pause"), ("POST", "/x/restart"), ("GET", "/x/stats")] {
+            assert asked(m, if path == "/stats" || path == "/health" { path.clone() } else { "/subscriptions$path" }, "", "")?.0 == 403
+        }
+    } }
+}
+
+test "one that cannot run says why and is never tried" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        migrate()?
+        for (change, status, answer, why) in [
+            ("database = 'a/b'", 500i64, "\"Failed to start subscription\"", "subscription targets cannot be written: database"),
+            ("password_encrypted = 'AAAA'", 500, "Failed to start", "failed to decrypt password: "),
+            ("tls_ca_path = '/no/such', broker = 'ssl://h'", 500, "Failed to start", "failed to read CA certificate: open /no/such: "),
+            ("tls_ca_path = '/dev/zero', broker = 'ssl://h'", 500, "Failed to start", "failed to read CA certificate: /dev/zero is not a file"),
+            ("tls_ca_path = '/etc/hosts', broker = 'ssl://h'", 500, "Failed to start", "failed to parse CA certificate"),
+            ("tls_insecure_skip_verify = 1", 400, "tls_insecure_skip_verify is not supported", "tls_insecure_skip_verify is not supported"),
+            ("tls_key_path = 'k'", 400, "client certificates", "client certificates"),
+            ("broker = 'ws://h'", 400, "WebSocket", "WebSocket"), ("broker = 'tcp://me:pw@h/x@y'", 500, "Failed to start", "invalid broker URL"),
+            ("broker = 'ssl://a_b..c'", 400, "TLS cannot check", "TLS cannot check"),
+            ("client_id = 'a' || char(0)", 500, "Failed to start", "NUL"), ("username = char(0)", 500, "Failed to start", "NUL"), ("broker = 'tcp://a%20b'", 400, "invalid broker URL", "invalid broker URL"),
+            ("client_id = ''", 500, "Failed to start", "client_id is required"), ("qos = 3", 500, "Failed to start", "qos must be"), ("qos = -1", 500, "Failed to start", "qos must be"),
+            ("topics = '[]'", 500, "Failed to start", "at least one topic"), ("topics = '[\"a#\"]'", 500, "Failed to start", "topic"), ("topics = '[\"$$share/g\"]'", 500, "Failed to start", "shared subscription"),
+            ("client_id = printf('%.70000c', 'x')", 500, "Failed to start", "longer than MQTT allows"),
+        ] {
+            let _ = sql.exec("DELETE FROM mqtt_subscriptions", [])?
+            play(KEY, [
+                ("POST /subscriptions", new_one("a", "up", ""), 201, ""), ("sql", "UPDATE mqtt_subscriptions SET auto_start = 1, $change", 0, ""), ("auto", "", 0, ""),
+                ("GET /subscriptions/@a", "", 200, "\"status\":\"error\",\"error_message\":\""), ("GET /subscriptions/@a", "", 200, why.clone()),
+                ("sql", "UPDATE mqtt_subscriptions SET status = 'stopped', error_message = ''", 0, ""),
+                ("POST /subscriptions/@a/start", "", status, answer.clone()), ("GET /subscriptions/@a", "", 200, "\"status\":\"error\",\"error_message\":\""), ("GET /subscriptions/@a", "", 200, why.clone()),
+            ])?
+        }
+    }
+}
+
+test "a stored subscription gives a plan within limits" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let v = Vault.new(KEY)?
+        let s = Subscription { id: "i", client_id: "c", broker: "tcp://me:pw@h", topics: ["a"], database: "d", username: "u", password: v.seal("old")?, keep_alive_s: 70_000, connect_timeout_s: std.i64.MAX, reconnect_max_s: std.i64.MAX }
+        let p = plan_of(s, v, 5, true)?
+        assert p.options.username == "me" && p.options.password == "pw" && p.address.password.is_empty() && p.address.username.is_empty()
+        assert p.options.keep_alive_s == 65_535 && p.first_s == 300 && p.options.answer_s == 300 && p.max_pause_s == 86_400 && p.insist && p.options.max_payload == 5
+        for n in [0i64, -7, std.i64.MIN] {
+            s.keep_alive_s = n
+            s.connect_timeout_s = n
+            s.reconnect_max_s = n
+            let p = plan_of(s, v, 5, false)?
+            assert p.options.keep_alive_s == 0 && p.first_s == 30 && p.options.answer_s == 30 && p.max_pause_s == 60 && !p.insist
+        }
+        s.broker = "tcp://h"
+        let p = plan_of(s, v, 5, false)?
+        assert p.options.username == "u" && p.options.password == "old"
+    }
+}
+
+test "without MQTT the routes say so" {
+    provide { server.Gate.Open, Requests.Off } { provide { server.Handler.Routes } {
+        assert asked("GET", "/health", "", "")? == (200i64, "{\"healthy\":false,\"status\":\"disabled\"}")
+        for (m, p) in [("GET", "/stats"), ("GET", "/subscriptions"), ("POST", "/subscriptions/x/start")] { assert asked(m, p, "", "")? == (503i64, "{\"error\":\"MQTT subsystem disabled\",\"success\":false}") }
+    } }
+}
+
+priv fn until_ordered(hub: Hub, id: str) needs { std.sys.Clock } { while !(hub.status(id) is .Some(st) && st.phase == .Starting) { std.sys.Clock.sleep(std.time.millis(1)) } }
+
+/// Until the driver has done something with each order.
+priv fn answered(d: Desk) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    for r in all_stored()? { if r is .Ok(s) { while d.hub.status(s.id) is .Some(st) && st.phase == .Starting { std.sys.Clock.sleep(std.time.millis(1)) } } }
+}
+
+priv fn started(d: Desk, id: str) -> std.Result<(), Refusal> needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs } {
+    let on = server.Cancel.new()
+    defer on.release()
+    try d.start(id, false, on)
+}
+
+test "requests for one subscription that overlap" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, std.Log.Null } {
+        migrate()?
+        let desk = Desk.new(Vault.new(KEY)?, 1000)
+        defer desk.close()
+        let done = std.sync.Atomic.new<bool>(false)
+        let ids: Vec<str> = []
+        for (n, c) in [("a", "slow"), ("b", "slow"), ("c", "slow"), ("d", "slow"), ("e", "up"), ("f", "stuck")] {
+            let s = Request.parse("application/json", std.bytes.of_str(new_one(n, c, "")), true)?.create(desk.vault)?
+            store_new(mut s)?
+            ids.push(s.id.clone())
+        }
+        let on = server.Cancel.new()
+        defer on.release()
+        scope {
+            let driver = fork { pretend(desk.hub, done) }
+            defer {
+                done.store(true, .SeqCst)
+                std.tasks.Task.join_ok<()>(move driver)
+            }
+            // A start that waits is ended by a stop, and says so. The row keeps what the stop wrote.
+            let first = fork { started(desk, ids[0]) }
+            until_ordered(desk.hub, ids[0])
+            assert (try desk.start(ids[0], false, on)) == .Err(Refusal.Conflict { why: RUNNING.clone() })
+            assert (try desk.start(ids[0], true, on)) == .Err(Refusal.Conflict { why: RUNNING.clone() })
+            assert (try desk.stop(ids[0], "paused", on)) is .Ok(_)
+            assert std.tasks.Task.join_ok(move first) == .Err(Refusal.Conflict { why: NOT_RUNNING.clone() })
+            assert (try desk.get(ids[0])) is .Ok(s) && s.status == "paused"
+
+            // Four may wait. The fifth is told so at once, and stopping needs no place.
+            let waiting: Vec<std.tasks.Task<std.Result<(), Refusal>, std.tasks.NoError>> = Vec.new_linear()
+            for i in 0u64..4 { waiting.push_linear(fork { started(desk, ids[i]) }) }
+            for i in 0u64..4 { until_ordered(desk.hub, ids[i]) }
+            assert (try desk.start(ids[4], false, on)) is .Err(.Busy { .. })
+            assert (try desk.get(ids[4])) is .Ok(s) && s.status == "stopped"
+            // A delete ends a start too.
+            assert (try desk.delete(ids[1], on)) is .Ok(_)
+            for i in [0u64, 2, 3] { assert (try desk.stop(ids[i], "stopped", on)) is .Ok(_) }
+            Vec.drain_with(move waiting) { move t =>
+                let r = std.tasks.Task.join_ok(move t)
+                assert r is .Err(.Conflict { .. }) || r is .Err(.Unknown)
+            }
+            assert (try desk.get(ids[1])) is .Err(.Unknown)
+            // The places are free again.
+            desk.start(ids[4], false, on)?
+
+            // Nobody waits for a client that has gone, and the subscription goes on.
+            on.cancel(.ClientGone)
+            assert (try desk.start(ids[5], false, on)) is .Err(.Busy { .. })
+            assert desk.hub.status(ids[5]) is .Some(st) && st.phase == .Starting
+            desk.stop(ids[5], "stopped", on)?
+            assert desk.hub.status(ids[5]) is .Some(st) && st.phase == .Stopping && desk.get(ids[5])?.status == "stopped"
+            assert (try desk.stop(ids[5], "stopped", on)) is .Err(.Conflict { .. })
+            // A start that saw the connection just before the stop writes nothing any more. Nor does one that is not the last.
+            let run = if desk.hub.status(ids[5]) is .Some(st) { st.run } else { 0 }
+            assert (try settle(desk, ids[5], run, "running", "")) is .Err(.Conflict { .. })
+            assert (try settle(desk, ids[4], 0, "error", "old")) is .Err(.Conflict { .. })
+            assert (try stored(ids[5])) is .Ok(.Some(.Ok(s))) && s.status == "stopped"
+            // What was read before a change is not started.
+            let ready = desk.prepare(desk.get(ids[2])?, false)
+            assert sql.exec("UPDATE mqtt_subscriptions SET qos = 0 WHERE id = ?", [.Text(ids[2].clone())])? == 1
+            assert (try give_order(desk, ids[2], false, move ready)) is .Err(.Conflict { why }) && why.contains("changed meanwhile")
+            // A delete stops it too, however long that takes.
+            let _ = desk.hub.start(plan_of(desk.get(ids[5])?, desk.vault, 1, false)?)
+            assert (try desk.delete(ids[5], on)) is .Ok(_)
+            assert desk.hub.status(ids[5]) is .Some(st) && st.phase == .Stopping && st.gone
+            // Its numbers are not shown any more, as in Go Arc.
+            assert std.text.from_utf8_lossy(stats_of(desk.get(ids[4])?, .Some(Status { run: 1, phase: .Stopping, received: 7 })).body.view_of()).contains("\"messages_received\":0,")
+            assert (try stored(ids[4])) is .Ok(.Some(.Ok(s))) && s.status == "running"
+            // It can still end by itself later.
+            let run = if desk.hub.status(ids[4]) is .Some(st) { st.run } else { 0 }
+            desk.hub.change(ids[4], run, |mut s: Status| { s.phase = .Ended; s.error = "MQTT has stopped" })
+            assert (try desk.get(ids[4])) is .Ok(s) && s.status == "error" && s.error.contains("MQTT has stopped")
+        }
+    }
+}
+
+test "a stop holds whatever happens to the table, the driver or the other stops" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, std.Log.Null } {
+        migrate()?
+        let desk = Desk.new(Vault.new(KEY)?, 1000)
+        defer desk.close()
+        let done = std.sync.Atomic.new<bool>(false)
+        let ids: Vec<str> = []
+        for (n, c) in [("a", "lazy"), ("b", "slow"), ("c", "slow"), ("d", "slow"), ("e", "slow")] {
+            let s = Request.parse("application/json", std.bytes.of_str(new_one(n, c, "")), true)?.create(desk.vault)?
+            store_new(mut s)?
+            ids.push(s.id.clone())
+        }
+        let on = server.Cancel.new()
+        defer on.release()
+        scope {
+            let driver = fork { pretend(desk.hub, done) }
+            defer {
+                done.store(true, .SeqCst)
+                std.tasks.Task.join_ok<()>(move driver)
+            }
+            // Each of them waits for the end, also after more stops than may wait at once.
+            for _ in 0..6 {
+                desk.start(ids[0], false, on)?
+                desk.stop(ids[0], "stopped", on)?
+                assert desk.hub.status(ids[0]) is .Some(st) && st.phase == .Ended
+            }
+            // One that fails while it is stopped is stopped.
+            desk.start(ids[0], false, on)?
+            let run = if desk.hub.status(ids[0]) is .Some(st) { st.run } else { 0 }
+            desk.hub.change(ids[0], run, |mut s: Status| { s.phase = .Ended; s.error = "gone" })
+            assert desk.hub.stop(ids[0]) is .None && desk.get(ids[0])?.status == "stopped"
+            assert (try settle(desk, ids[0], run, "error", "gone")) is .Err(.Conflict { .. })
+            desk.start(ids[0], false, on)?
+            let run = desk.hub.stop(ids[0]) ?? 0
+            desk.hub.change(ids[0], run, |mut s: Status| { s.phase = .Ended; s.error = "gone" })
+            assert desk.hub.status(ids[0]) is .Some(st) && st.phase == .Ended && st.error.is_empty()
+
+            // What the server tries again and again stays that, whoever starts it meanwhile and leaves: one order, and no moment without.
+            desk.begin_auto(desk.get(ids[1])?)?
+            desk.hub.change(ids[1], if desk.hub.status(ids[1]) is .Some(st) { st.run } else { 0 }, |mut s: Status| { s.phase = .Trying; s.error = "refused" })
+            let o = desk.begin(ids[1], false)?
+            assert o.insist && desk.hub.status(ids[1]) is .Some(st) && st.run == o.run && st.phase == .Starting
+            desk.hub.change(ids[1], o.run, |mut s: Status| { s.phase = .Trying; s.error = "refused" })
+            assert desk.wait(ids[1], o, on) is .Down { why } && why == "refused"
+            settle(desk, ids[1], o.run, "error", "refused")?
+            assert (try desk.change(ids[1], Request.parse("application/json", std.bytes.of_str("{\"qos\":0}"), false)?)) is .Err(.Conflict { .. })
+            // A silent broker: the client gets its answer in time, and the server goes on.
+            let o = desk.begin(ids[1], false)?
+            assert o.insist && desk.wait(ids[1], Ordered { first_s: 0, ..o }, on) is .Down { why } && why == "connection timeout after 0 seconds"
+            assert desk.hub.status(ids[1]) is .Some(st) && st.phase == .Starting
+            desk.stop(ids[1], "stopped", on)?
+
+            // A client was faster than the start of the server.
+            desk.start(ids[0], false, on)?
+            let run = if desk.hub.status(ids[0]) is .Some(st) { st.run } else { 0 }
+            assert stored(ids[0])? is .Some(.Ok(s)) && (try desk.begin_auto(s)) is .Ok(_)
+            assert desk.hub.status(ids[0]) is .Some(st) && st.run == run
+
+            // It ends without the table too, and the answer says that something is wrong.
+            sql.exec("UPDATE mqtt_subscriptions SET topics = '5' WHERE id = ?", [.Text(ids[0].clone())])?
+            assert (try desk.get(ids[0])) is .Err(.Failed)
+            sql.exec("ALTER TABLE mqtt_subscriptions RENAME TO away", [])?
+            assert (try desk.stop(ids[0], "stopped", on)) is .Err(.Failed)
+            assert desk.hub.status(ids[0]) is .Some(st) && st.phase == .Ended
+            sql.exec("ALTER TABLE away RENAME TO mqtt_subscriptions", [])?
+            assert Desk.list(desk)?.1 == 1
+            sql.exec("DELETE FROM mqtt_subscriptions WHERE id = ?", [.Text(ids[0].clone())])?
+
+            // With all places taken a create starts it nevertheless, and only does not wait.
+            let late = Request.parse("application/json", std.bytes.of_str(new_one("late", "up", ",\"auto_start\":true")), true)?
+            let waiting: Vec<std.tasks.Task<std.Result<(), Refusal>, std.tasks.NoError>> = Vec.new_linear()
+            for i in 1u64..5 { waiting.push_linear(fork { started(desk, ids[i]) }) }
+            for i in 1u64..5 { until_ordered(desk.hub, ids[i]) }
+            let s = try desk.create(late, on)
+            assert s is .Ok(made) && desk.hub.status(made.id) is .Some(_)
+            for i in 1u64..5 { assert (try desk.stop(ids[i], "stopped", on)) is .Ok(_) }
+            Vec.drain_with(move waiting) { move t => assert std.tasks.Task.join_ok(move t) is .Err(.Conflict { .. }) }
+        }
+        sql.exec("UPDATE mqtt_subscriptions SET status = 'running'", [])?
+        desk.sign_off()?
+        assert sql.scalar<i64>("SELECT count(*) FROM mqtt_subscriptions WHERE status = 'stopped'", [])? == 5
+    }
+}
+
+test "a damaged row counts as one with an error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        migrate()?
+        play(KEY, [
+            ("POST /subscriptions", new_one("a", "up", ""), 201, ""), ("sql", "UPDATE mqtt_subscriptions SET topics = '5'", 0, ""),
+            ("GET /health", "", 200, "{\"healthy\":false,\"status\":\"unhealthy\",\"subscriptions\":{\"errors\":1,\"running\":0,\"stopped\":0,\"total\":1}}"),
+            ("GET /subscriptions", "", 200, "\"count\":0"),
+        ])?
+    }
+}

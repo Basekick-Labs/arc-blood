@@ -21,12 +21,12 @@ A feature counts as working only when the conformance tests get the same answers
 | Queries: JSON, MessagePack, Arrow | In progress: `POST /api/v1/query`, `/api/v1/query/msgpack` and `/api/v1/query/arrow`; no pruning or response compression |
 | Local storage, then S3, Azure and GCS | In progress: local storage, and S3 with fixed keys for a single server, without compaction and deletes of rows there ([spec](docs/spec/storage.md)) |
 | Write-ahead log | Works: writes, recovery, maintenance, free disk space, metrics |
-| Compaction | Started |
+| Compaction | Works on local storage: hourly and daily files, both schedules, and the routes to start and follow a cycle; not on S3 yet |
 | Databases, delete, retention, continuous queries | In progress: databases, retention policies and continuous queries; an administrator can delete a database, delete rows, and run a retention policy or a continuous query; nothing runs by itself yet |
 | Imports | In progress: CSV, line protocol, TLE and Parquet files; no `types=native` and no `ingest.decimal_columns` for Parquet yet |
 | MQTT | In progress: the client, its connections to brokers, and the table of subscriptions ([spec](docs/spec/mqtt.md)); not in the server yet |
 | Backup | Started; not in the server yet |
-| Iceberg | Not started |
+| Iceberg | In progress: the formats |
 | Audit log (Enterprise) | Works over HTTP |
 | Cold storage tiering (Enterprise) | In progress: policies for each database, the list of files and scans; no files are moved yet |
 | RBAC (Enterprise) | Started; not in the server yet |
