@@ -225,8 +225,11 @@ test "a failed sync refuses the write, and the next one goes to a new file" {
             with_log(small(true), { log => try {
                 let first = append_entry(log, "db", PAYLOAD, 1)?
                 break_it(d, sync_name(), 5, 1, 0)
+                assert !counts(log).ack_failing
                 assert error_kind(try append_entry(log, "db", PAYLOAD, 1)) == .Some(.NotDurable)
                 let second = append_entry(log, "db", PAYLOAD, 1)?
+                // A sync has worked since the refusal.
+                assert !counts(log).ack_failing
                 let kept = lines(d, "/img")
                 assert kept.contains(token_text(first)) && kept.contains(token_text(second))
                 // The refused one is retracted.
@@ -295,7 +298,67 @@ test "a full queue drops a queued write and holds up a durable one" {
             assert r is .Err(e) && e.kind == .NotDurable && e.text == "WAL entry not durable: $TIMED_OUT"
         }
         // The first one is in the queue, and so is its retraction. The others were never queued.
+        assert counts(slow).ack_failing && !counts(log).ack_failing
         assert counts(slow).ack_timeouts == 3 && slow.state.with({ mut s => pending_in(s.ledger, "db") }) == 1
+    }
+}
+
+/// Waits for it, up to `tries` times 10 ms.
+fn counted_soon(log: Log, done: |WriteCounts| -> bool, tries: u64 = 500) -> bool needs { std.sys.Clock } {
+    for _ in 0..tries {
+        if done(counts(log)) { return true }
+        std.sys.Clock.sleep(std.time.nanos(10_000_000))
+    }
+    false
+}
+
+test "without another write the log finds out that the disk works again" {
+    for mode in [SyncMode.Fsync, SyncMode.Async] {
+        let d = new_disk()
+        defer std.sync.Shared.release_mutex(move d)
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+            provide { PowerFs(std.sync.Shared.share(d)) } {
+                let config = small(true)
+                config.sync_mode = mode
+                with_log(config, { log =>
+                    // Nothing of it is in a file, so nothing has to be synced or retracted.
+                    break_it(d, "write", std.os.ENOSPC, 1, 0)
+                    assert error_kind(try append_entry(log, "db", PAYLOAD, 1)) == .Some(.NotDurable)
+                    assert counted_soon(log, { c => !c.ack_failing }) && counts(log).entries == 0
+                    let syncs = counts(log).syncs
+                    assert !counted_soon(log, { c => c.syncs != syncs }, 120)
+                    .Ok(())
+                })?
+            }
+        }
+    }
+}
+
+test "retractions that do not get to the disk are counted" {
+    let d = new_disk()
+    defer std.sync.Shared.release_mutex(move d)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        provide { PowerFs(std.sync.Shared.share(d)) } {
+            with_log(small(true), { log =>
+                break_it(d, sync_name(), 5, 1000, 0)
+                assert error_kind(try append_entry(log, "db", PAYLOAD, 1)) == .Some(.NotDurable)
+                assert counted_soon(log, { c => c.failed_retractions == 1 }) && counts(log).ack_failing
+                .Ok(())
+            })?
+        }
+        // Nobody writes it, and the caller learns that.
+        let log = std.sync.Shared.new(move open(no_wait(true))?)
+        defer let_go(move log)
+        let token = log.with({ l =>
+            let t: Token = .Entry { instance: l.instance, seq: 9 }
+            l.state.with({ mut s => open_account(mut s.ledger, t, "db", .Some(1)) })
+            t
+        })
+        log.with({ l => stop(l) })
+        provide { Wal.Local(std.sync.Shared.share(log)) } { assert (try Wal.retract([token])).is_err() }
+        assert log.with({ l => counts(l).failed_retractions }) == 1
+        // A log that is closed says nothing about the disk.
+        assert log.with({ l => error_kind(try append_entry(l, "db", PAYLOAD, 1)) }) == .Some(.Closed) && !log.with({ l => counts(l).ack_failing })
     }
 }
 
@@ -382,6 +445,8 @@ test "limits" {
         assert long is .Err(e) && e.text == "WAL entry not durable: database name too long: 256 bytes"
         let big: Vec<u8> = Vec.filled(max_payload("db") + 1, 0u8)
         assert error_kind(try append_entry(log, "db", big, 1)) == .Some(.TooLarge)
+        // Neither has to do with the disk.
+        assert counts(log).oversized == 1 && !counts(log).ack_failing
     }
 }
 

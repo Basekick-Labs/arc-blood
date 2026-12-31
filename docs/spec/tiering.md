@@ -170,7 +170,7 @@ A restore first asks this unit for a **pause**: no new round and no removal star
 
 All keys of `tiered_storage.*` with Go Arc's defaults: a move at 02:00 UTC every day, files older than 30 days, 4 at once, 100 in a batch, `scan_timeout` and `migration_timeout` 2 h, history for 90 days. `azure` and `gcs` as `tiered_storage.cold.backend` stop the start until they are ported.
 
-All routes need admin and the license, except for moving back and `status`, which work without one. Route ids 1100-1199.
+All routes need admin and the license, except for moving back and `status`, which work without one. Route ids 1200-1299.
 
 | Route | |
 |---|---|

@@ -1,0 +1,427 @@
+/// What compaction does not try again: its job would fail or do nothing in the same way, in each cycle.
+namespace compaction
+
+/// How long a mark holds that was made by anything but an out-of-memory error of the job.
+priv const TRY_WIDE_AGAIN_NS: i64 = 86_400_000_000_000
+/// Also DuckDB's own error can be about something that passes, such as a full disk for its temporary files.
+priv const TRY_MEMORY_AGAIN_NS: i64 = 7 * 86_400_000_000_000
+/// A settled day whose job changed nothing.
+priv const TRY_SETTLED_AGAIN_NS: i64 = 7 * 86_400_000_000_000
+/// More misfiled files are not remembered. Their jobs refuse them again, which loses nothing.
+priv const MISFILED_KEPT: u64 = 100_000
+/// A longer list is written once per cycle and not with each change.
+priv const WRITE_EACH_CHANGE: u64 = 2000
+/// How many misfiled files one cycle looks for in storage.
+priv const LOOKED_FOR: u64 = 500
+
+/// A partition whose jobs run out of memory or time, also the smallest ones.
+@derive(std.Json, Eq, Show)
+pub struct TooWide {
+    pub tier: str,
+    pub partition: str,
+    /// All its files when it failed, sorted.
+    pub files: Vec<str>,
+    pub reason: str,
+    /// Cycles in which it failed.
+    pub strikes: u64,
+    /// What decided about the size of a job then: [[LeftAlone.settings]].
+    pub settings: str,
+    pub first_failure: str,
+    pub last_failure: str,
+}
+
+/// A file with rows of another hour or day than its directory.
+@derive(std.Json, Eq, Show)
+pub struct MisfiledFile {
+    /// This tier leaves it alone.
+    pub tier: str,
+    pub path: str,
+    pub partition: str,
+    pub min_time: str,
+    pub max_time: str,
+    pub found_at: str,
+}
+
+/// Provide it once for the whole process. The first two lists are in `compaction.temp_directory`, so
+/// that a restart does not read all these files again. A list that cannot be written holds until then.
+pub shareable service LeftAlone {
+    /// Whether this partition is left alone as too wide. A file that was not there when it failed is a
+    /// reason to try again.
+    fn is_wide(tier: Tier, partition: str, files: Vec<str>) -> bool;
+    /// Once per partition and cycle. `reason` is `memory_error`, `killed`, `segfault`, `aborted` or `timeout`.
+    fn strike(tier: Tier, partition: str, files: Vec<str>, reason: str);
+    /// All its jobs of a cycle fit.
+    fn fits(tier: Tier, partition: str);
+    /// Sorted, with those that may be tried once more.
+    fn wide() -> Vec<TooWide>;
+    /// Whether a cycle now leaves it alone, as far as its files are the same.
+    fn is_skipped(e: TooWide) -> bool;
+    /// `tier` and `partition` narrow it; empty is any. Returns how many it forgot.
+    fn clear_wide(tier: str, partition: str) -> u64;
+    /// Any other text here makes all too wide partitions be tried again.
+    fn settings() -> str;
+
+    /// A job of `tier` refused these files. False when the list is full.
+    fn misfile(tier: Tier, partition: str, found: Vec<Misfiled>) -> bool;
+    fn without_misfiled(tier: Tier, files: Vec<str>) -> Vec<str>;
+    /// Sorted by path, then by tier.
+    fn misfiled() -> Vec<MisfiledFile>;
+    fn clear_misfiled(tier: str, path: str) -> u64;
+
+    /// A job of a settled day ran over these files and was not interrupted.
+    fn ran(partition: str, files: Vec<str>);
+    /// Whether such a job ran over all of these files, less than 7 days ago.
+    fn has_run(partition: str, files: Vec<str>) -> bool;
+
+    /// The next few files of the misfiled list, for a look whether they are still in storage.
+    fn next_misfiled() -> Vec<str>;
+    /// These are not.
+    fn gone(files: Vec<str>);
+
+    /// After each cycle: writes what is not on the disk yet. `seen` is given after one that looked at everything
+    /// without an error: all partitions of `tiers` that were due, sorted. Too wide ones that are not among them are gone.
+    fn tidy(tiers: Vec<Tier>, seen: Option<Vec<str>>);
+}
+
+priv struct Settled { files: Vec<str>, at: i64 }
+
+priv struct Lists {
+    wide: std.BTreeMap<str, TooWide>,
+    misfiled: std.BTreeMap<str, MisfiledFile>,
+    settled: std.BTreeMap<str, Settled>,
+    /// Changes of `misfiled` that are not on the disk.
+    unwritten: bool = false,
+    look_from: u64 = 0,
+    /// Different files in `misfiled`.
+    paths: u64 = 0,
+}
+
+/// `dir` is `compaction.temp_directory`.
+pub layer LeftAlone.Kept(dir: str, settings_text: str): LeftAlone
+    needs { arc_metrics.Metrics, std.Log, std.sys.Fs, std.sys.Clock }
+{
+    let lists: std.sync.Shared<std.sync.Mutex<Lists>> = shared_lists(dir, settings_text)
+    // One writer at a time, and each takes the list after it has this: the newest one is written last.
+    let writing: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+
+    fn is_wide(tier: Tier, partition: str, files: Vec<str>) -> bool {
+        let now = std.sys.Clock.wall().ns
+        let (skip, changed) = lists.with_mutex { mut s =>
+            let key = wide_key(tier.name(), partition)
+            let .Some(e) = s.wide.get_cloned(key) else { return (false, false) }
+            if !holds(e, settings_text, now) { return (false, false) }
+            // The job that failed also read an output of this tier, such as the daily file. This one does not, and may fit.
+            if !files.any({ f => is_output_of(tier, f) }) && e.files.any({ f => is_output_of(tier, f) }) {
+                let _ = s.wide.remove(key)
+                return (false, true)
+            }
+            (files.all { f => has(e.files, f) || is_output_of(tier, f) }, false)
+        }
+        if changed { write_wide(lists, writing, dir); count_wide(lists, settings_text) }
+        if skip { arc_metrics.Metrics.add(arc_metrics.COMPACTION_PARTITIONS_SKIPPED_TOO_WIDE, 1) }
+        skip
+    }
+
+    fn strike(tier: Tier, partition: str, files: Vec<str>, reason: str) {
+        let now = gocompat.rfc3339_nano(std.sys.Clock.wall().ns)
+        let marked = lists.with_mutex { mut s =>
+            let key = wide_key(tier.name(), partition)
+            let fresh = TooWide { tier: tier.name(), partition: partition.clone(), files: [], reason: "", strikes: 0, settings: settings_text.clone(), first_failure: now.clone(), last_failure: now.clone() }
+            let e = s.wide.get_cloned(key) ?? fresh.clone()
+            if e.settings != settings_text { e = fresh }
+            let before = has_enough(e)
+            for f in files { e.files.push(f.clone()) }
+            e.files.sort()
+            e.files.dedup()
+            e.reason = reason.clone()
+            e.strikes += 1
+            e.last_failure = now.clone()
+            s.wide.insert(key, e.clone())
+            has_enough(e) && !before
+        }
+        write_wide(lists, writing, dir)
+        count_wide(lists, settings_text)
+        if marked {
+            std.Log.warn("Partition is too wide to compact in a job's memory: it fails at the smallest batch. It stays uncompacted until its files or the job sizing change (more memory per job: compaction.memory_limit or a lower compaction.max_concurrent)",
+                [.Str("tier", tier.name()), .Str("partition", partition), .Uint("files", files.len()), .Str("reason", reason), .Str("settings", settings_text)])
+        }
+    }
+
+    fn fits(tier: Tier, partition: str) { if lists.with_mutex({ mut s => s.wide.remove(wide_key(tier.name(), partition)) }) is .Some(_) { write_wide(lists, writing, dir); count_wide(lists, settings_text) } }
+
+    fn wide() -> Vec<TooWide> { lists.with_mutex { mut s => s.wide.entries_cloned().map { e => e.1.clone() } } }
+
+    fn is_skipped(e: TooWide) -> bool { holds(e, settings_text, std.sys.Clock.wall().ns) }
+
+    fn clear_wide(tier: str, partition: str) -> u64 {
+        let n = forget_wide(lists, tier, partition)
+        if n > 0 { write_wide(lists, writing, dir); count_wide(lists, settings_text) }
+        n
+    }
+
+    fn settings() -> str { settings_text.clone() }
+
+    fn misfile(tier: Tier, partition: str, found: Vec<Misfiled>) -> bool {
+        let now = gocompat.rfc3339_nano(std.sys.Clock.wall().ns)
+        let (all, write) = lists.with_mutex { mut s =>
+            let all = true
+            for f in found {
+                // The daily tier would load the whole day to refuse it for the same reason.
+                let tiers: Vec<Tier> = if tier == .Hourly && f.outside_day { [.Hourly, .Daily] } else { [tier] }
+                for t in tiers {
+                    let key = misfiled_key(f.file, t.name())
+                    if s.misfiled.contains(key) { continue }
+                    if s.misfiled.len() >= MISFILED_KEPT { if t == tier { all = false } ; continue }
+                    if !is_listed(s, f.file) { s.paths += 1 }
+                    s.misfiled.insert(key, MisfiledFile {
+                        tier: t.name(), path: f.file.clone(), partition: partition.clone(), min_time: gocompat.rfc3339_nano(f.first.ns), max_time: gocompat.rfc3339_nano(f.last.ns), found_at: now.clone(),
+                    })
+                    s.unwritten = true
+                }
+            }
+            (all, s.unwritten && s.misfiled.len() <= WRITE_EACH_CHANGE)
+        }
+        if write { write_misfiled(lists, writing, dir) }
+        arc_metrics.Metrics.add(arc_metrics.COMPACTION_INPUTS_MISFILED, found.len())
+        count_misfiled(lists)
+        if !all { std.Log.warn("The list of files compaction leaves alone as misfiled is full: this job's files are not remembered, and are refused again each time. Removing or moving the listed files makes room", [.Str("partition", partition), .Uint("limit", MISFILED_KEPT)]) }
+        all
+    }
+
+    fn without_misfiled(tier: Tier, files: Vec<str>) -> Vec<str> {
+        lists.with_mutex { mut s =>
+            if s.misfiled.len() == 0 { return files.clone() }
+            files.filter { f => !s.misfiled.contains(misfiled_key(f, tier.name())) }
+        }
+    }
+
+    fn misfiled() -> Vec<MisfiledFile> { lists.with_mutex { mut s => s.misfiled.entries_cloned().map { e => e.1.clone() } } }
+
+    fn clear_misfiled(tier: str, path: str) -> u64 {
+        let n = forget_misfiled(lists) { e => (tier.is_empty() || e.tier == tier) && (path.is_empty() || e.path == path) }
+        if n > 0 { write_misfiled(lists, writing, dir); count_misfiled(lists) }
+        n
+    }
+
+    fn next_misfiled() -> Vec<str> {
+        lists.with_mutex { mut s =>
+            let paths = s.misfiled.entries_cloned().map { e => e.1.path.clone() }
+            paths.dedup()
+            let from = if s.look_from >= paths.len() { 0 } else { s.look_from }
+            let to = std.num.min(from + LOOKED_FOR, paths.len())
+            s.look_from = to
+            paths[from..to].to_vec()
+        }
+    }
+
+    fn gone(files: Vec<str>) {
+        let sorted = files.clone()
+        sorted.sort()
+        // The rest of the list moves up by as many.
+        lists.with_mutex { mut s => s.look_from = s.look_from.saturating_sub(sorted.len()) }
+        let _ = forget_misfiled(lists) { e => has(sorted, e.path) }
+        count_misfiled(lists)
+    }
+
+    fn ran(partition: str, files: Vec<str>) {
+        let now = std.sys.Clock.now().to_i64()
+        lists.with_mutex { mut s =>
+            let e = s.settled.get_cloned(partition) ?? Settled { files: [], at: now }
+            if now - e.at >= TRY_SETTLED_AGAIN_NS { e = Settled { files: [], at: now } }
+            for f in files { e.files.push(f.clone()) }
+            e.files.sort()
+            e.files.dedup()
+            s.settled.insert(partition.clone(), e)
+        }
+    }
+
+    fn has_run(partition: str, files: Vec<str>) -> bool {
+        let now = std.sys.Clock.now().to_i64()
+        lists.with_mutex { mut s =>
+            let .Some(e) = s.settled.get_cloned(partition) else { return false }
+            if now - e.at < TRY_SETTLED_AGAIN_NS && files.all({ f => has(e.files, f) }) { return true }
+            let _ = s.settled.remove(partition)
+            false
+        }
+    }
+
+    fn tidy(tiers: Vec<Tier>, seen: Option<Vec<str>>) {
+        if seen is .Some(due) {
+            let gone = lists.with_mutex { mut s =>
+                let n: u64 = 0
+                for (key, e) in s.wide.entries_cloned() {
+                    if tiers.any({ t => t.name() == e.tier }) && !has(due, e.partition) { let _ = s.wide.remove(key); n += 1 }
+                }
+                n
+            }
+            if gone > 0 { write_wide(lists, writing, dir) }
+        }
+        // Also without a change: a mark can be over by now.
+        count_wide(lists, settings_text)
+        if lists.with_mutex({ mut s => s.unwritten }) { write_misfiled(lists, writing, dir) }
+        count_misfiled(lists)
+    }
+}
+
+/// For tests, and for a program without a server.
+pub layer LeftAlone.Nothing: LeftAlone {
+    fn is_wide(_tier: Tier, _partition: str, _files: Vec<str>) -> bool { false }
+    fn strike(_tier: Tier, _partition: str, _files: Vec<str>, _reason: str) {}
+    fn fits(_tier: Tier, _partition: str) {}
+    fn wide() -> Vec<TooWide> { [] }
+    fn is_skipped(_e: TooWide) -> bool { false }
+    fn clear_wide(_tier: str, _partition: str) -> u64 { 0 }
+    fn settings() -> str { "" }
+    fn misfile(_tier: Tier, _partition: str, _found: Vec<Misfiled>) -> bool { false }
+    fn without_misfiled(_tier: Tier, files: Vec<str>) -> Vec<str> { files.clone() }
+    fn misfiled() -> Vec<MisfiledFile> { [] }
+    fn clear_misfiled(_tier: str, _path: str) -> u64 { 0 }
+    fn next_misfiled() -> Vec<str> { [] }
+    fn gone(_files: Vec<str>) {}
+    fn ran(_partition: str, _files: Vec<str>) {}
+    fn has_run(_partition: str, _files: Vec<str>) -> bool { false }
+    fn tidy(_tiers: Vec<Tier>, _seen: Option<Vec<str>>) {}
+}
+
+/// Neither can be in a name.
+priv fn wide_key(tier: str, partition: str) -> str { "$tier\0$partition" }
+priv fn misfiled_key(path: str, tier: str) -> str { "$path\0$tier" }
+
+/// One is enough for DuckDB's own out-of-memory error, since that is the limit of this job. A kill can be about
+/// another job, and whether the time is enough depends on the rest of the cycle.
+priv fn has_enough(e: TooWide) -> bool { e.strikes >= (if e.reason == "memory_error" { 1u64 } else { 2 }) }
+
+priv fn holds(e: TooWide, settings: str, now: i64) -> bool {
+    if !has_enough(e) || e.settings != settings { return false }
+    let limit = if e.reason == "memory_error" { TRY_MEMORY_AGAIN_NS } else { TRY_WIDE_AGAIN_NS }
+    match try std.time.parse_rfc3339(e.last_failure) {
+        .Ok(last) => {
+            // A time that is still to come was written by a clock that has been set back.
+            let age = now.saturating_sub(last.ns)
+            age >= 0 && age < limit
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn is_output_of(tier: Tier, file: str) -> bool {
+    storage.strip_rewrite_suffix(file).ends_with(match tier { .Hourly => "_compacted.parquet", .Daily => "_daily.parquet" })
+}
+
+priv fn forget_wide(lists: std.sync.Shared<std.sync.Mutex<Lists>>, tier: str, partition: str) -> u64 {
+    lists.with_mutex { mut s =>
+        let n: u64 = 0
+        for (key, e) in s.wide.entries_cloned() {
+            if (tier.is_empty() || e.tier == tier) && (partition.is_empty() || e.partition == partition) { let _ = s.wide.remove(key); n += 1 }
+        }
+        n
+    }
+}
+
+priv fn forget_misfiled(lists: std.sync.Shared<std.sync.Mutex<Lists>>, which: |MisfiledFile| -> bool from {}) -> u64 {
+    lists.with_mutex { mut s =>
+        let n: u64 = 0
+        for (key, e) in s.misfiled.entries_cloned() { if which(e) {
+            let _ = s.misfiled.remove(key)
+            if !is_listed(s, e.path) { s.paths -= 1 }
+            n += 1
+        } }
+        if n > 0 { s.unwritten = true }
+        n
+    }
+}
+
+priv fn count_wide(lists: std.sync.Shared<std.sync.Mutex<Lists>>, settings: str) needs { arc_metrics.Metrics, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let n = lists.with_mutex { mut s => s.wide.entries_cloned().filter({ e => holds(e.1, settings, now) }).len() }
+    arc_metrics.Metrics.set(arc_metrics.COMPACTION_PARTITIONS_TOO_WIDE, n.to_i64())
+}
+
+/// A file can be on the list for both tiers. It counts once.
+priv fn is_listed(s: view Lists, path: str) -> bool { s.misfiled.contains(misfiled_key(path, "hourly")) || s.misfiled.contains(misfiled_key(path, "daily")) }
+
+priv fn count_misfiled(lists: std.sync.Shared<std.sync.Mutex<Lists>>) needs { arc_metrics.Metrics } {
+    arc_metrics.Metrics.set(arc_metrics.COMPACTION_FILES_MISFILED, lists.with_mutex({ mut s => s.paths }).to_i64())
+}
+
+priv fn write_wide(lists: std.sync.Shared<std.sync.Mutex<Lists>>, writing: view std.sync.Mutex<bool>, dir: str) needs { std.Log, std.sys.Fs } {
+    std.sync.Mutex.with(writing, |mut _w: bool| {
+        let all = lists.with_mutex { mut s => s.wide.entries_cloned().map { e => e.1.clone() } }
+        let _ = write_list(dir, WIDE_FILE, gocompat.encode(all))
+    })
+}
+
+priv fn write_misfiled(lists: std.sync.Shared<std.sync.Mutex<Lists>>, writing: view std.sync.Mutex<bool>, dir: str) needs { std.Log, std.sys.Fs } {
+    std.sync.Mutex.with(writing, |mut _w: bool| {
+        let all = lists.with_mutex { mut s =>
+            s.unwritten = false
+            s.misfiled.entries_cloned().map { e => e.1.clone() }
+        }
+        // Then the next cycle tries again.
+        if !write_list(dir, MISFILED_FILE, gocompat.encode(all)) { lists.with_mutex { mut s => s.unwritten = true } }
+    })
+}
+
+/// The names and the form are Go Arc's.
+priv const WIDE_FILE: str = "too_wide.json"
+priv const MISFILED_FILE: str = "misfiled.json"
+
+priv fn write_list(dir: str, name: str, text: str) -> bool needs { std.Log, std.sys.Fs } {
+    let file = "$dir/$name"
+    let done = try {
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.write(file, std.bytes.of_str(text))?
+    }
+    if done is .Err(e) {
+        std.Log.warn("Could not save a list of what compaction leaves alone; it holds until the next restart", [.Str("file", file), .Str("error", e.kind.message())])
+        return false
+    }
+    true
+}
+
+priv fn shared_lists(dir: str, settings: str) -> std.sync.Shared<std.sync.Mutex<Lists>> needs { arc_metrics.Metrics, std.Log, std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.new_mutex(read_lists(dir, settings))
+}
+
+priv fn read_lists(dir: str, settings: str) -> Lists needs { arc_metrics.Metrics, std.Log, std.sys.Fs, std.sys.Clock } {
+    let out = Lists { wide: std.BTreeMap.new(), misfiled: std.BTreeMap.new(), settled: std.BTreeMap.new() }
+    let now = std.sys.Clock.wall().ns
+    if read_list(dir, WIDE_FILE) is .Some(text) {
+        match try std.json.decode<Vec<TooWide>>(text) {
+            .Ok(all) => for e in all {
+                let e = e.clone()
+                e.files.sort()
+                out.wide.insert(wide_key(e.tier, e.partition), e)
+            },
+            .Err(_) => unreadable(dir, WIDE_FILE),
+        }
+    }
+    if read_list(dir, MISFILED_FILE) is .Some(text) {
+        match try std.json.decode<Vec<MisfiledFile>>(text) {
+            .Ok(all) => for e in all {
+                if !is_listed(out, e.path) { out.paths += 1 }
+                out.misfiled.insert(misfiled_key(e.path, e.tier), e.clone())
+            },
+            .Err(_) => unreadable(dir, MISFILED_FILE),
+        }
+    }
+    arc_metrics.Metrics.set(arc_metrics.COMPACTION_PARTITIONS_TOO_WIDE, out.wide.entries_cloned().filter({ e => holds(e.1, settings, now) }).len().to_i64())
+    arc_metrics.Metrics.set(arc_metrics.COMPACTION_FILES_MISFILED, out.paths.to_i64())
+    out
+}
+
+/// `.None` when there is no such file, or it cannot be read.
+priv fn read_list(dir: str, name: str) -> Option<str> needs { std.Log, std.sys.Fs } {
+    match try std.sys.Fs.read("$dir/$name") {
+        .Ok(bytes) => .Some(std.text.from_utf8_lossy(bytes)),
+        .Err(e) => {
+            if e.kind != .NotFound { unreadable(dir, name) }
+            .None
+        },
+    }
+}
+
+priv fn unreadable(dir: str, name: str) needs { std.Log } {
+    let file = "$dir/$name"
+    std.Log.warn("Could not read a list of what compaction leaves alone; everything is tried again", [.Str("file", file)])
+}
