@@ -1,0 +1,147 @@
+namespace storage
+
+test "adopting a file on disk" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("arc-storage-")?
+        defer tmp.close() ?? ()
+        let t = tmp.path()
+        provide { Storage.Local(stores("$t/s")) } {
+            std.sys.Fs.write("$t/out", b"new".to_vec())?
+            let fd = std.sys.Fs.open("$t/out", .Read)?
+            let opened = try std.sys.set_file_mode(fd, 0o644)
+            std.sys.Fs.close(move fd)?
+            assert opened.is_ok() && std.sys.Fs.stat("$t/out")?.mode & 0o777 == 0o644
+            Storage.adopt(.Hot, "db/m/a", "$t/out")?
+            assert text_at("db/m/a")? == "new" && !std.sys.Fs.exists("$t/out")?
+            assert std.sys.Fs.stat("$t/s/db/m/a")?.mode & 0o777 == 0o600
+            // It replaces an object, like a write.
+            std.sys.Fs.write("$t/out", b"newer".to_vec())?
+            Storage.adopt(.Hot, "db/m/a", "$t/out")?
+            assert text_at("db/m/a")? == "newer"
+
+            assert error_of(try Storage.adopt(.Hot, "db/m/b", "$t/none")).text == "failed to stat local file: lstat $t/none: no such file or directory"
+            std.sys.Fs.write("$t/out", b"x".to_vec())?
+            std.sys.Fs.symlink("out", "$t/link")?
+            for odd in ["$t/s", "$t/link"] {
+                assert error_of(try Storage.adopt(.Hot, "db/m/b", odd)).text == "refusing to adopt $odd: not a regular file"
+            }
+            assert error_of(try Storage.adopt(.Hot, "../b", "$t/out")).kind == .InvalidPath
+            // The name of a directory cannot be taken, and the file stays for a copy.
+            assert error_of(try Storage.adopt(.Hot, "db/m", "$t/out")).kind == .Unsupported
+            assert std.sys.Fs.read("$t/out")? == b"x".to_vec() && Storage.list_keys(.Hot, "")? == ["db/m/a"]
+        }
+    }
+}
+
+test "failures of adopting" {
+    let c = new_control()
+    defer std.sync.Shared.release_mutex(move c)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        provide { FaultyFs(std.sync.Shared.share(c)) } {
+            provide { Storage.Local(stores("/s")) } {
+                let exdev = std.sys.IoKind.Other { code: std.os.EXDEV }
+                std.sys.Fs.write("/out", b"new".to_vec())?
+                plan(c, "none", "", .Exists, 0)
+                Storage.adopt(.Hot, "db/m/a", "/out")?
+                assert log_of(c) == "mkdir syncdir mkdir syncdir sync rename syncdir"
+
+                std.sys.Fs.write("/out", b"new".to_vec())?
+                plan(c, "rename", "/b", exdev, 1)
+                let other = error_of(try Storage.adopt(.Hot, "db/m/b", "/out"))
+                assert other.kind == .Unsupported
+                assert other.text.starts_with("storage: local file cannot be adopted in place: cannot rename /out to /s/db/m/b: rename /out /s/db/m/b: ")
+                assert other.text.ends_with("cross-device link")
+                plan(c, "sync", "", EIO, 1)
+                let unsynced = error_of(try Storage.adopt(.Hot, "db/m/b", "/out"))
+                assert unsynced.kind == .Other && unsynced.text == "failed to sync /out before adopting it: sync /out: input/output error"
+                assert std.sys.Fs.exists("/out")? && names_in("/s/db/m")? == "a"
+
+                // The directory vanished: once is repaired, twice is an error that is not a reason to copy.
+                plan(c, "rename", "/b", .NotFound, 1)
+                Storage.adopt(.Hot, "db/m/b", "/out")?
+                std.sys.Fs.write("/out", b"new".to_vec())?
+                plan(c, "rename", "/c", .NotFound, 2)
+                let gone = error_of(try Storage.adopt(.Hot, "db/m/c", "/out"))
+                assert gone.kind == .Other && gone.text == "failed to adopt local file into /s/db/m/c after re-creating its parent directory: rename /out /s/db/m/c: no such file or directory"
+                // `Invalid` is a vanished directory on macOS, or a plain refusal.
+                plan(c, "rename", "/c", .Invalid, 2)
+                assert error_of(try Storage.adopt(.Hot, "db/m/c", "/out")).kind == .Unsupported
+                plan(c, "rename", "/again", .Invalid, 1)
+                std.sys.Fs.write("/more", b"new".to_vec())?
+                assert (try Storage.adopt(.Hot, "x/again", "/more")).is_ok() == std.os.macos()
+
+                // Without a durable name, a new object goes away and a replaced one stays.
+                plan(c, "syncdir", "/m", EIO, 1)
+                assert (try Storage.adopt(.Hot, "db/m/c", "/out")).is_err() && names_in("/s/db/m")? == "a b"
+                std.sys.Fs.write("/out", b"newest".to_vec())?
+                plan(c, "syncdir", "/m", EIO, 1)
+                assert (try Storage.adopt(.Hot, "db/m/a", "/out")).is_err() && text_at("db/m/a")? == "newest"
+            }
+        }
+    }
+}
+
+test "the mode is set before the bytes are synced" {
+    let c = new_control()
+    defer std.sync.Shared.release_mutex(move c)
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let root = Root { id: .Hot, dir: "/s", prefix: "/s/", folds_case: false, folds_forms: false }
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.Fs.write("/out", b"new".to_vec())?
+        let cache = new_cache()?
+        defer std.sync.Shared.release_mutex(move cache)
+        provide { FaultyFs(std.sync.Shared.share(c)) } {
+            plan(c, "chmod", "", .NotPermitted, 1)
+            let refused = error_of(try adopt_file(cache, root, "/s/a", "/out", { _ => try hit(c, "chmod", "") }))
+            assert refused.kind == .Unsupported
+            assert refused.text == "storage: local file cannot be adopted in place: cannot set mode 0600 on /out: chmod /out: operation not permitted"
+            assert std.sys.Fs.exists("/out")? && !std.sys.Fs.exists("/s/a")?
+            plan(c, "none", "", .Exists, 0)
+            adopt_file(cache, root, "/s/a", "/out", { _ => try hit(c, "chmod", "") })?
+            assert log_of(c) == "chmod sync rename syncdir"
+        }
+    }
+}
+
+test "a new object that can neither be made durable nor removed" {
+    let c = new_control()
+    defer std.sync.Shared.release_mutex(move c)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        provide { FaultyFs(std.sync.Shared.share(c)) } {
+            provide { Storage.Local(stores("/s")) } {
+                Storage.write(.Hot, "m/a", b"1")?
+                std.sys.Fs.write("/out", b"new".to_vec())?
+                plan(c, "syncdir", "/m", EIO, 1)
+                c.with_mutex { mut f => f.rules.push(Rule { op: "remove", suffix: "/b", kind: EIO, times: 1 }) }
+                assert error_of(try Storage.adopt(.Hot, "m/b", "/out")).text == "failed to sync directory /s/m: sync /s/m: input/output error (and the new file could not be removed, so it stays visible: remove /s/m/b: input/output error)"
+            }
+        }
+    }
+}
+
+test "removing directories" {
+    let c = new_control()
+    defer std.sync.Shared.release_mutex(move c)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        provide { FaultyFs(std.sync.Shared.share(c)) } {
+            provide { Storage.Local(stores("/s")) } {
+                Storage.write(.Hot, "db/m/a", b"1")?
+                assert error_of(try Storage.remove_dir(.Hot, "db/m")).text == "failed to remove directory: remove /s/db/m: directory not empty"
+                Storage.delete(.Hot, "db/m/a")?
+                Storage.remove_dir(.Hot, "db/m")?
+                Storage.remove_dir(.Hot, "db/m")?
+                assert !Storage.exists(.Hot, "db/m")? && Storage.exists(.Hot, "db")?
+                for bad in ["", "..", "db/../..", "/s"] {
+                    assert error_of(try Storage.remove_dir(.Hot, bad)).kind == .InvalidPath
+                }
+                // The next write makes it again, durably.
+                plan(c, "none", "", .Exists, 0)
+                Storage.write(.Hot, "db/m/a", b"1")?
+                assert log_of(c) == "mkdir syncdir mkdir syncdir open write sync rename syncdir"
+                // As in Go.
+                Storage.remove_dir(.Hot, "db/m/a")?
+                assert !Storage.exists(.Hot, "db/m/a")?
+            }
+        }
+    }
+}
