@@ -18,7 +18,7 @@ A feature counts as working only when the conformance tests get the same answers
 | Authentication and tokens | In progress: spec and license gates |
 | Line protocol and MessagePack ingestion | Started |
 | Queries: JSON, MessagePack, Arrow | Not started |
-| Local storage, then S3, Azure and GCS | Not started |
+| Local storage, then S3, Azure and GCS | Started: local storage |
 | Write-ahead log | Not started |
 | Compaction | Started |
 | Databases, delete, retention, continuous queries | Not started |
