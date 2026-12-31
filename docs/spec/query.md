@@ -242,7 +242,7 @@ Disconnect (query.go:1243, query_disconnect.go:18) [R]: every 250 ms, a non-bloc
 
 ### 8.1 `pkg/query`: what is there and what differs
 
-`query.routes` and `query.handle(engine, mut req)` answer `POST /api/v1/query` and `POST /api/v1/query/msgpack`, with the same checks. `query.open_database(settings)` applies every setting and then the lockdown.
+`query.routes` and `query.handle(engine, mut req)` answer `POST /api/v1/query` and `POST /api/v1/query/msgpack`, with the same checks. `query.open_database(settings)` applies every setting, then the lockdown, and then `lock_configuration`: from then on DuckDB refuses SET and RESET of a setting, on every connection, also those of the server itself. It is a second barrier behind the check of the statement, not a replacement: USE, some PRAGMAs and `enable_logging()` still work under it. `Settings.lock_settings` turns it off for a database that runs no SQL of clients. The list variables still work.
 `arc_sql.plan` finds the stored tables of a statement (section 5, steps 2 to 7), and `pkg/storage` gives the pattern of each.
 `app/units.blood` mounts the route and reads the `database.*` keys, `query.timeout` and `query.max_sql_length`.
 Metrics (`pkg/query/outcome.blood`): each request counts once, when its answer is handed to the connection; what the system still holds then can get lost unseen. A refusal before DuckDB runs is an error only, and one because of the freshness header counts only under its reason. A run also counts as an execution, with its time; a statement that DuckDB cannot parse is a failed run. An answer that breaks off is a failed one. SHOW counts as a request, and as an error when it is refused. A request that finds no room is a request and an error.
