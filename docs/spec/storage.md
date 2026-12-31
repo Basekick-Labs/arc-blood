@@ -119,12 +119,14 @@ Common rules:
 
 **A write that failed must not appear later.** Compaction and recovery decide by what they find in the store, so on S3:
 
-- `upload` is always a multipart upload, also for small objects: nothing appears before its last request. The upload gets a random mark in the object's metadata when it begins. When the last request gets no clear answer, the upload is aborted, and whatever the store answers to that, the object is looked up: with this mark it is stored; without it, or when it is missing, it was not, because an aborted upload cannot be completed any more. If the abort or the look fails, the error is `OutcomeUnknown`. An older object at the same key is not mistaken for the new one.
+- `upload` is always a multipart upload, also for small objects: nothing appears before its last request. The upload gets a random mark in the object's metadata when it begins. When the last request gets no clear answer, the upload is aborted, and whatever the store answers to that, the object is looked up: with this mark it is stored; without it, or when it is missing, it was not, because an aborted upload cannot be completed any more. If the abort or the look fails, or the store no longer knows the upload and the object is not this one, the error is `OutcomeUnknown`. An older object at the same key is not mistaken for the new one.
 - When the first request gets no answer, an upload without a known id can stay. Nobody completes it, so nothing appears; `settle` removes it.
 - `write` is one request. It ends with `OutcomeUnknown` when the connection breaks or times out after the body was sent, and it can still take effect after that. The same is true of an earlier try when a later one succeeded. So it is only for objects that do no harm when they appear late.
 - `settle(on, key)` aborts all open uploads to a key. After it, no `upload` of an earlier process can appear at that key. It says nothing about `write`, and it would also abort an upload that is still running, so the caller must hold whatever keeps others from writing the key. It does nothing on a local store.
 
-This is planned, not written yet. That an abort settles a late last request is documented for AWS and has to be tested on SeaweedFS. Go sends one PUT up to 100 MiB. **[diff]**
+The requests for this are in `pkg/arc_s3` (`begin`, `push`, `complete`, `settle`), with the mark in `x-amz-meta-arc-upload`; `OutcomeUnknown` comes with the layer in `pkg/storage`. On SeaweedFS, 60 last requests ran against an abort: whenever the abort succeeded and the object was missing, it stayed missing, and in 8 cases the abort succeeded although the object had been stored **[run]**. AWS was not tried. Go sends one PUT up to 100 MiB. **[diff]**
+
+**Deletes**: a missing object counts as deleted, a missing bucket is an error. Many are deleted with 1,000 names per request, in quiet mode as in Go, and each name that the store refuses is reported. A name with a control character goes alone, because XML cannot hold it.
 
 **Addresses** (`locate` in `pkg/arc_s3`): as the AWS library builds them, compared for nine groups of regions and with an endpoint **[run]**. `aws-global`, and on AWS a region with `_`, are refused. Host names are in lower case. The usual port of the scheme is left out. An endpoint with a user, a query or a fragment is refused, and the text does not repeat it. Directory buckets (`--x-s3`) and ARNs are refused. A store's answer never goes into an error text beyond its code and message, because a refused signature is answered with everything that was signed.
 
@@ -238,7 +240,7 @@ SeaweedFS traps for tests **[run]**: with the default volume count it answers 50
 2. The service and the local layer: write, streamed write, read, size, exists, listings, delete, batch delete, name spelling, directory cache and races. **Slices 1 and 2 are done.**
 3. Startup write check, write health, metrics.
 4. Local: if absent, resume and the other staging calls, move. (`adopt`, `remove_dir`, `sync`, `list_staged`, `delete_staged` and `list_unusable` are done.)
-5. S3, in small steps: signing and addresses (`pkg/arc_s3`, **done**); client, errors, retries, single put, reads, listings (**done**); deletes and multipart; private CA; DuckDB; the server.
+5. S3, in small steps: signing and addresses (`pkg/arc_s3`, **done**); client, errors, retries, single put, reads, listings, deletes and multipart (**done**); the layer in `pkg/storage`; private CA; DuckDB; the server.
 6. S3: server-side copy, if absent.
 7. Azure: shared key and SAS first, then connection string, then managed identity.
 8. GCS: metadata-server credentials. A key file fails at startup (section 10).
