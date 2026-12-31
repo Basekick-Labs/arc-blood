@@ -128,8 +128,7 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 
 **Rows can be stored twice** in these cases:
 
-- Ingest settles whole entries at first. If one file of a flush is stored and another fails, or a crash comes before the checkpoint, the replay writes every stored file again. `row_token` is there to avoid that later. Until then a flush of several files records no intent, because an intent for one file would drop the rows of the others.
-- A crash after a flush of one file and before its checkpoint, when `record_intent` had failed. It returns only once the intent is on the disk.
+- An intent could not be written, for example because the log was stuck, and a crash came after the file and before its checkpoint. The same for a replay under the token of a whole entry, for which ingest records no intent.
 - A storage write that was given up as failed arrives after all, after the replay has started.
 - A durable append times out, the client sends the write again, and a crash comes before the retraction is on the disk.
 

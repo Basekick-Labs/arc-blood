@@ -12,6 +12,8 @@ priv struct Book {
     appends: u64
     /// Every intent and mark fails.
     broken: bool
+    /// Intents, marks and retractions do not answer for an hour, and then fail.
+    stuck: bool
     intents: u64
 }
 
@@ -20,6 +22,8 @@ shareable service Ledger {
     fn settle(tokens: [wal.Token], how: str);
     fn intent(tokens: [wal.Token]);
     fn is_broken() -> bool;
+    fn is_stuck() -> bool;
+    fn stick();
     fn pending() -> u64;
     fn refuse(call: u64, kind: wal.ErrorKind);
     fn break_marks();
@@ -29,7 +33,7 @@ shareable service Ledger {
 }
 
 priv fn new_book() -> std.sync.Shared<std.sync.Mutex<Book>> {
-    std.sync.Shared.new_mutex(Book { entries: [], noted: std.BTreeMap.new(), faults: [], refuse: std.BTreeMap.new(), appends: 0, broken: false, intents: 0 })
+    std.sync.Shared.new_mutex(Book { entries: [], noted: std.BTreeMap.new(), faults: [], refuse: std.BTreeMap.new(), appends: 0, broken: false, stuck: false, intents: 0 })
 }
 
 /// Entry and rows that a token names.
@@ -69,6 +73,8 @@ layer Ledger.Mem: Ledger {
         }
     }
     fn is_broken() -> bool { s.with_mutex { mut b => b.broken } }
+    fn is_stuck() -> bool { s.with_mutex { mut b => b.stuck } }
+    fn stick() { s.with_mutex { mut b => b.stuck = true; b.broken = true } }
     fn pending() -> u64 { s.with_mutex { mut b =>
         let n: u64 = 0
         for e in b.entries { if e.any({ r => r == "live" || r == "failed" }) { n += 1 } }
@@ -87,16 +93,21 @@ layer Ledger.Mem: Ledger {
     fn intents() -> u64 { s.with_mutex { mut b => b.intents } }
 }
 
-layer wal.Wal.Checked: wal.Wal needs { Ledger } {
+priv fn log_answer() needs { Ledger, std.tasks.Tasks } fails { wal.Error } {
+    if Ledger.is_stuck() { let _ = try std.tasks.sleep(std.time.Duration { ns: 3600 * SECOND }) }
+    if Ledger.is_broken() { fail wal.Error { kind: .Io, text: "no" } }
+}
+
+layer wal.Wal.Checked: wal.Wal needs { Ledger, std.tasks.Tasks } {
     fn append(_database: str, _payload: [u8], rows: u64) -> wal.Token fails { wal.Error } { Ledger.append(rows)? }
     fn mark_flushed(tokens: [wal.Token]) fails { wal.Error } {
         Ledger.settle(tokens, "stored")
-        if Ledger.is_broken() { fail wal.Error { kind: .Io, text: "no" } }
+        log_answer()?
     }
     fn flush_failed(tokens: [wal.Token]) { Ledger.settle(tokens, "failed") }
-    fn retract(tokens: [wal.Token]) fails { wal.Error } { Ledger.settle(tokens, "retracted") }
+    fn retract(tokens: [wal.Token]) fails { wal.Error } { Ledger.settle(tokens, "retracted"); log_answer()? }
     fn record_intent(_path: str, _size: u64, tokens: [wal.Token]) fails { wal.Error } {
-        if Ledger.is_broken() { fail wal.Error { kind: .Io, text: "no" } }
+        log_answer()?
         Ledger.intent(tokens)
     }
     fn pending(_database: str) -> u64 { Ledger.pending() }
@@ -126,7 +137,7 @@ test "rows of a file that is not stored fail, also those of hours that were not 
     assert rest == "0 flush: failed to write to storage: disk on fire | failed 8, stored 1 | intents 4"
 }
 
-test "what a stopping server gives up fails, and what it refuses is taken back" {
+test "what a stopping server gives up fails, and what it refuses is not logged" {
     let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { log: .Queued, flush_workers: 1 }) } {
         Spy.slow(1000)
         scope {
@@ -139,7 +150,7 @@ test "what a stopping server gives up fails, and what it refuses is taken back" 
             "$clean, $late, ${Ledger.report()}"
         }
     } }
-    assert r.contains("closing") && r.contains("retracted 2") && !r.contains("live") && !r.contains("FAULT")
+    assert r.contains("closing") && r.contains("failed") && !r.contains("retracted") && !r.contains("live") && !r.contains("FAULT")
 }
 
 test "a full queue of the log loses nothing but the protection; a refusal keeps nothing" {
@@ -183,6 +194,32 @@ test "a store is not held up by a log that fails" {
         ended([.Hours("cpu", 3), .Flush(.All)])
     } }
     assert r == "0 flush: ok | stored 3 | intents 0"
+}
+
+test "a log that does not answer costs a flush its wait once" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { log: .Queued }) } {
+        Ledger.stick()
+        ended([.Hours("cpu", 9), .Flush(.All)])
+    } }
+    assert r == "50 flush: ok | stored 9 | intents 0"
+}
+
+test "a write that is refused after it was logged is taken back, also from a log that does not answer" {
+    let ops: Vec<Op> = [.Hours("cpu", 3), .Write("cpu", 1, "b"), .Nap(1), .Write("cpu", 1, "c"), .Write("cpu", 1, "d"), .Write("cpu", 1, "e")]
+    let o = BufferOptions { log: .Queued, flush_workers: 1, flush_queue_size: 1, flush_timeout_seconds: 2 }
+    let good = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(o.clone()) } { "${play(1900, ops)} ${Ledger.report()}" } }
+    let stuck = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(o) } { Ledger.stick(); "${play(1900, ops)} ${Ledger.report()}" } }
+    assert good.contains("21 write cpu: churn") && good.contains("retracted 1") && !good.contains("live") && !good.contains("FAULT")
+    // The retraction waits 5 s for the disk, not longer.
+    assert stuck.contains("71 write cpu: churn") && stuck.contains("retracted 1") && !stuck.contains("live") && !stuck.contains("FAULT")
+}
+
+test "a row that no entry can hold is refused for good" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { log: .Durable }) } {
+        Ledger.refuse(1, .TooLarge)
+        (try Buffer.write("db", "m", rows_of(1, "v", 1))) is .Err(.Content { .. })
+    } }
+    assert r
 }
 
 test "replayed rows are settled by their place in the entry" {

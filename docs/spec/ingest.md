@@ -122,20 +122,22 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 
 With `BufferOptions.log` at `Queued` or `Durable` (`wal.ack_mode`), a batch is appended after every check of its content and before it is buffered.
 
-- **Payload**, the same for every write format: `{"m", "_arc_time_unit": "us", "tag_keys", "columns": {"time": [...], ...}}` in MessagePack, with exactly the rows of the batch in their order. Go Arc can read it, but guesses the unit of the times from their size, so it moves times before about April 1970. Go logs the client's own bytes, or rows. **[diff]** A batch over about 32 MiB is cut between rows into several entries.
+- **Payload**, the same for every write format: `{"m", "_arc_time_unit": "us", "tag_keys", "columns": {"time": [...], ...}}` in MessagePack, with exactly the rows of the batch in their order. Go Arc can read it, but guesses the unit of all times of an entry from the first one: when that is before about April 1970, Go moves every row of the entry. The replay of this port reads `_arc_time_unit`. Go logs the client's own bytes, or rows. **[diff]** A batch over about 32 MiB is cut between rows into several entries.
 - **Rows keep their place**: a buffer knows for each row which entry it came from. A flush names the rows of each hour file as ranges of their entries.
 - **Order for one file**: `record_intent(path, size, rows)`, store the file, `mark_flushed(rows)`; or `flush_failed(rows)` when the store call failed or did not answer, and for rows of files that were not tried. The marks of a flush are written together at its end, because each call waits for a sync; until then the intents protect its files. Every row is settled once.
 - **Refused after the append** (server stopping, database being deleted, changing columns): the entries are retracted. Go keeps such a write in the log, and it comes back at the next start. **[diff]**
-- **The log does not take a batch**: with `Durable` the write is refused, 503 with `Retry-After: 5`, and entries of the same batch are retracted. With `Queued` it is accepted and only in memory until its flush; counted and logged. Low disk space refuses in both modes.
+- **The log does not take a batch**: with `Durable` the write is refused, 503 with `Retry-After: 5`, and entries of the same batch are retracted. When measurements before it in the request are buffered already, the answer is the 500 of a write that stopped part-way, which names them; sending the whole request again stores them twice, as in Go. A row that is too large for an entry, about 100 MiB, is refused with 400. With `Queued` it is accepted and only in memory until its flush; counted and logged. Low disk space refuses in both modes.
 - An intent that cannot be written does not stop the flush: the file is then marked at once, and a crash in between stores its rows twice.
+- A flush waits at most 5 s for the log. After a call without an answer, nobody waits for 30 s: intents are left out, and marks are handed over without waiting for the disk. So a log that is stuck costs protection, not flushes.
+- Columns without any value in an entry are missing after a replay, except text.
 - `write_replayed` with a range settles like a write. The token of a whole entry is settled once, at the end of the flush and without intents, because the batch can be a part of the entry.
 
-What a client can rely on after the process is killed, with a store that answers:
+What a client can rely on after the process is killed, when the store and the log answered. A file whose intent failed can double its rows, see above; that is logged.
 
 | `wal.ack_mode` | Acknowledged rows |
 |---|---|
 | `durable` | each exactly once; also after a power loss |
-| `queued` | none twice. Missing can be what still waited in the queue of the log, at most `wal.buffer_size` entries, and entries that a full queue did not take, which are logged |
+| `queued` | none twice. Missing can be what still waited in the queue of the log, at most `wal.buffer_size` entries, and entries that a full queue or a failing disk did not take, which are logged |
 
 A store call that was given up and still puts its file in place after the replay began can double rows.
 
