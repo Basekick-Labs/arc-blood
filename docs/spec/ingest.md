@@ -180,7 +180,7 @@ Go makes such columns with `types=native` imports and with `ingest.decimal_colum
 | DATE | an integer that is midnight UTC in microseconds | stored as DATE |
 | DATE | another integer | 400 `column type change refused: ...` |
 | either | a value of another kind | 400, the same start |
-| DECIMAL | a number, a text or a boolean | stored as a decimal, see section 5b; from an import 400, because imports cannot write decimals yet **[diff]** |
+| DECIMAL | a number, or a text with one | stored as a decimal, see section 5b |
 | any | no value | NULL. A column without any value in a flush is left out of the file when it is DECIMAL |
 
 - A request with such a value is refused as a whole, and nothing of it is written or logged, as in Go. It holds for every way in, because the buffer checks each batch.
@@ -211,9 +211,9 @@ Go makes such columns with `types=native` imports and with `ingest.decimal_colum
 
 ## 5b. Decimal columns
 
-`ingest.decimal_columns` (`measurement:column=precision,scale;...`) and `ingest.default_decimal_columns` name the columns. Their values become DECIMAL in line protocol and MessagePack writes. The answers and the files were compared with Go's. **[run]** TLE writes follow the settings too, where Go stores DOUBLE, so that a column has one type whichever way its values come. **[diff]** MQTT messages use the same code; that was not compared with Go.
+`ingest.decimal_columns` (`measurement:column=precision,scale;...`) and `ingest.default_decimal_columns` name the columns. Their values become DECIMAL in line protocol and MessagePack writes. The answers and the files were compared with Go's. **[run]** TLE writes follow the settings too, so that a column has one type whichever way its values come. **[diff]** MQTT messages use the same code; that was not compared with Go.
 
-- Numbers, texts and booleans of MessagePack, and numbers and texts of line protocol, can be mixed in one column. A tag with a configured name becomes a decimal and stays a tag. Rounding and the texts of errors are Go's (`pkg/gocompat`).
+- Numbers and texts can be mixed in one column. A boolean is refused. A tag with a configured name becomes a decimal and stays a tag. Rounding and the texts of errors are Go's (`pkg/gocompat`).
 - **A value that does not fit** (NaN, infinity, no number, too many digits) refuses all rows of its measurement: 400 `partial write: ...` when others were written, else 400 `column value cannot be stored: ...`.
 - **With any decimal column configured**, a value that does not fit an ordinary column refuses the whole measurement too, in every measurement, as in Go.
 - The file has `FIXED_LEN_BYTE_ARRAY` of the shortest length, with statistics, and `arc:decimals` in its footer.
@@ -230,7 +230,7 @@ Go makes such columns with `types=native` imports and with `ingest.decimal_colum
 
 - A column whose name differs from a decimal column only in letter case is refused, unless it is stored already. For MessagePack this is **[diff]**.
 - **Not covered:** rows that wait in the buffer. When a replay brings back decimals of an earlier setting, and a write with the new setting comes before they are stored, nothing compares the two types.
-- Imports do not write decimals yet, and are refused when they have a value for such a column. **[diff]**
+- Imports: see `arc_import.md`, section 5.
 
 ## 6. Configuration (C:2937-2984)
 
@@ -323,8 +323,8 @@ Needs:
   - It counts as one write request for the database. It is refused from 90 % of `max_buffered_bytes`.
   - `pace` waits while more is held than all open imports together may: the lowest level at the start of one of them plus the allowance of each, but at most those 90 %. At the start of the wait it flushes the database, and then the measurements of the import once a second, because others write to them too.
   - `finish_import` gives up the allowance, flushes what the import wrote and waits until all of it is in files, with a WAL too, so a query after the answer finds the rows. It fails when a flush with rows of the import failed, also an earlier one, also when that flush stored a part; the text says whether the WAL accepted the rows. That does not promise that they are stored later: with `queued` the WAL can still fail to write them. `pace` fails early only for rows that the WAL does not have. Flushes without rows of the import do not count. Go waits for flushes that were queued before only when the import wrote rows without a WAL copy. **[diff]**
-  - `settle_import` waits as `finish_import` does, but only for a while, for a caller that has to look at something else in between, such as a stop of the server.
-  - `write_unlogged` is `write_import` past the write-ahead log. A crash before the end loses the rows, so it is only for rows that the caller makes again then: the output of continuous queries. A buffer and a file can hold rows with and without a log entry.
+  - `prepare` checks a batch as `write_import` does and gives the files that would store it, one at a time, instead of storing them: neither the buffer nor the WAL has these rows. It is for the output of continuous queries (lifecycle 6.1), which must count exactly once. Import and buffer share the code that lays out the files. It saves the column types first, so that a later declaration of `types=native` finds them.
+  - A buffer and a file can hold rows with and without a log entry.
   - An import belongs to one task. The write slots (`import_write_concurrency`) are the import unit's.
 - lifecycle: the app calls `Buffer.close` when no request runs any more, before the WAL's stop and before it cancels any task. A store on the network fails in a cancelled scope.
 

@@ -2,8 +2,8 @@ namespace lifecycle
 
 /// The longest run, with the wait for the end of another one of the same query.
 const RUN_NS: u64 = 600_000_000_000
-/// How often a run that waits for its rows looks whether the server stops.
-const LOOK_NS: u64 = 100_000_000
+/// How long a finished computation waits for others that use files of the destination, such as a compaction.
+const FILES_WAIT: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
 /// How far ahead of the clock the end of a run may lie.
 const AHEAD_S: i64 = 60
 
@@ -40,54 +40,6 @@ pub layer Aggregations.DuckDb(db: duckdb.Db): Aggregations needs { duckdb.Native
 
 fn time_until(deadline: u64) -> duckdb.Limit needs { std.sys.Clock } { .For(std.time.Duration { ns: deadline.saturating_sub(std.sys.Clock.now()).to_i64() }) }
 
-/// Why computed rows are not stored, or not for certain.
-pub enum SinkError {
-    /// The server takes no rows now, and none is stored.
-    Refused { why: str, retry: Retry },
-    Failed { why: str },
-}
-
-/// The headers of a refused write.
-pub struct Retry { pub after: u64 = 0, pub reason: str = "" }
-
-/// Stores what continuous queries compute.
-pub shareable service RowSink {
-    /// Fails when rows would be refused now. Ask before the work of computing them.
-    fn ready(database: str) fails { SinkError }
-    /// When it returns, all rows are in files. It ends early only when the server stops, and not when
-    /// the client leaves: the rows are on their way then, and the next run would store them again.
-    fn store(database: str, measurement: str, move batch: ingest.Batch, cancel: server.Cancel) fails { SinkError }
-}
-
-pub layer RowSink.OfBuffer: RowSink needs { ingest.Buffer } {
-    fn ready(database: str) fails { SinkError } {
-        let import = ingest.Buffer.open_import(database, 0) catch { e => fail sink_error(e) }
-        let _ = try ingest.Buffer.finish_import(move import, 0)
-    }
-    /// Not through the write-ahead log: a crash before the run is noted repeats it, so the log would
-    /// only bring its rows a second time.
-    fn store(database: str, measurement: str, move batch: ingest.Batch, cancel: server.Cancel) fails { SinkError } {
-        let import = ingest.Buffer.open_import(database, batch.bytes()) catch { e => fail sink_error(e) }
-        let written = try ingest.Buffer.write_unlogged(import, measurement, move batch)
-        // No limit: each file has one.
-        while !ingest.Buffer.settle_import(import, LOOK_NS) { if cancel.server_stopping() { break } }
-        let stored = try ingest.Buffer.finish_import(move import, 0)
-        if written is .Err(e) { fail sink_error(e) }
-        if stored is .Err(e) { fail SinkError.Failed { why: "failed to write records: ${e.message}" } }
-    }
-}
-
-/// For a server without ingest: nothing can be stored.
-pub layer RowSink.None: RowSink {
-    fn ready(_database: str) fails { SinkError } {}
-    fn store(_database: str, _measurement: str, move _batch: ingest.Batch, _cancel: server.Cancel) fails { SinkError } { fail SinkError.Failed { why: "nothing is stored here" } }
-}
-
-fn sink_error(e: ingest.WriteError) -> SinkError {
-    let why = "failed to write records: ${e.text()}"
-    if e is .Content { .. } | .Churn { .Failed { why } } else { .Refused { why, retry: Retry { after: e.retry_after(), reason: e.reason() } } }
-}
-
 /// One run of a query at a time: each begins where the last one ended.
 pub shareable service RunSlots {
     /// False when another run has it.
@@ -123,16 +75,14 @@ pub struct RunReport {
     pub statement: str
 }
 
-/// Runs a query once: it computes the rows of a window, stores them in the destination, and then
-/// notes in one step that this is done and where the next run begins. When it fails or the server
-/// ends before that note, the next run computes the window again; the rows can then be there twice
-/// until compaction removes one of two equal rows.
+/// Runs a query once: it computes the rows of a window and stores them in the destination. The window counts as
+/// done, and the next run begins after it, exactly when its rows are or will be there: see `cq_output.blood`.
 ///
-/// `prefix` starts the name of the run. `cancel` ends it as long as nothing is stored, and after that
-/// only a stop of the server does.
+/// `prefix` starts the name of the run. `cancel` ends it as long as nothing is noted. A stop of the server
+/// also ends it later, and the next start does the rest.
 /// Go Arc: `handleExecute` and `ExecuteCQ`.
 pub fn run_continuous_query(id: i64, r: RunRequest, prefix: str, max_sql_length: u64, cancel: server.Cancel) -> RunReport
-    needs { sql.Db, Aggregations, RunSlots, RowSink, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Random } fails { NoRun }
+    needs { sql.Db, Aggregations, RunSlots, RowSink, compaction.FileLocks, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Random } fails { NoRun }
 {
     let deadline = std.sys.Clock.now() + RUN_NS
     let _ = known_query(id)?
@@ -142,6 +92,7 @@ pub fn run_continuous_query(id: i64, r: RunRequest, prefix: str, max_sql_length:
         std.sys.Clock.sleep(std.time.millis(50))
     }
     defer RunSlots.give(id)
+    finish_earlier(id, cancel)?
     run_window(id, r, prefix, max_sql_length, deadline, cancel)?
 }
 
@@ -152,7 +103,7 @@ fn known_query(id: i64) -> ContinuousQuery needs { sql.Db, std.Log } fails { NoR
 fn bad_request(text: str) -> NoRun { NoRun { status: 400, text: text.clone() } }
 
 fn run_window(id: i64, r: RunRequest, prefix: str, max_sql_length: u64, deadline: u64, cancel: server.Cancel) -> RunReport
-    needs { sql.Db, Aggregations, RowSink, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Random } fails { NoRun }
+    needs { sql.Db, Aggregations, RowSink, compaction.FileLocks, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Random } fails { NoRun }
 {
     let began = std.sys.Clock.now()
     // Again, because a run that this one waited for has moved the watermark.
@@ -191,18 +142,30 @@ fn run_window(id: i64, r: RunRequest, prefix: str, max_sql_length: u64, deadline
         return report
     }
 
-    let done = try compute_and_store(q, report.statement, start, max_sql_length, deadline, cancel)
+    let done = try {
+        let found = compute_rows(q, report.statement, start, max_sql_length, deadline, cancel)?
+        report.records = found.rows.to_i64()
+        store_run(mut report, move found.batch, began, cancel)?
+        report.records
+    }
     report.seconds = seconds_since(began)
     match done {
         .Ok(rows) => {
-            report.records = rows
-            note_success(report)
             std.Log.info("Continuous query completed", [.Str("query_name", q.name), .Str("execution_id", report.execution_id), .Int("records_written", rows)])
             report
         }
         .Err(.Skipped { why }) => {
             std.Log.warn("Continuous query run skipped; the next run covers the window", [.Str("query_name", q.name), .Str("reason", why)])
             fail NoRun { status: 503, text: "execution skipped: $why" }
+        }
+        // The history has it as completed.
+        .Err(.Late { why }) => {
+            std.Log.error("A continuous query is computed and noted, but its rows do not show yet", [.Str("query_name", q.name), .Str("execution_id", report.execution_id), .Str("error", why)])
+            fail NoRun { status: 500, text: "Execution failed: the run is noted, but its rows do not show yet; the next run or start of the server finishes it: $why" }
+        }
+        .Err(.Unknown { why }) => {
+            std.Log.error("It is not known whether a run of a continuous query was recorded", [.Str("query_name", q.name), .Str("execution_id", report.execution_id), .Str("error", why)])
+            fail NoRun { status: 500, text: "Execution failed: it is not known whether the run was recorded; the next run stores its rows or computes them again, but never both: $why" }
         }
         .Err(.Refused { why, retry }) => {
             note_failure(report, why)
@@ -232,10 +195,15 @@ enum RunError {
     /// The server takes no rows now.
     Refused { why: str, retry: Retry },
     Failed { why: str },
+    /// The run counts, but its files are not published.
+    Late { why: str },
+    /// Nobody can tell whether the run counts.
+    Unknown { why: str },
 }
 
-/// The number of rows, all in files when this returns.
-fn compute_and_store(q: ContinuousQuery, statement: str, start: GoTime, max_sql_length: u64, deadline: u64, cancel: server.Cancel) -> i64
+struct FoundRows { rows: u64, batch: Option<ingest.Batch> }
+
+fn compute_rows(q: ContinuousQuery, statement: str, start: GoTime, max_sql_length: u64, deadline: u64, cancel: server.Cancel) -> FoundRows
     needs { Aggregations, RowSink, query.Anchors, storage.Storage, std.Log, std.sys.Clock } fails { RunError }
 {
     // The definition is a row that outlives the request that wrote it, and other programs can write the file.
@@ -263,12 +231,108 @@ fn compute_and_store(q: ContinuousQuery, statement: str, start: GoTime, max_sql_
     }
     let rows: u64 = 0
     for c in found.chunks { rows += c.rows }
-    if rows == 0 { return 0 }
+    if rows == 0 { return FoundRows { rows: 0, batch: .None } }
 
     warn_about_columns(q, found.columns)
     let batch = storable(q.destination_measurement, found, start.micros(), q.tag_columns ?? []) catch { e => fail RunError.Failed { why: e.text.clone() } }
-    RowSink.store(q.database, q.destination_measurement, move batch, cancel) catch { e => fail sink_failure(e) }
-    rows.to_i64()
+    FoundRows { rows, batch: .Some(move batch) }
+}
+
+/// Stores the rows and notes the run. When it fails with anything but `Late` and `Unknown`, no row of the run is left.
+fn store_run(mut r: RunReport, move batch: Option<ingest.Batch>, began: u64, cancel: server.Cancel)
+    needs { sql.Db, RowSink, compaction.FileLocks, std.Log, std.sys.Clock } fails { RunError }
+{
+    let .Some(batch) = move batch else {
+        r.seconds = seconds_since(began)
+        if (try note_run(r, .None)) is .Err(e) {
+            let why = "$e"
+            std.Log.error("Failed to record execution (there was nothing to write)", [.Str("query_name", r.query.name), .Str("error", why)])
+        }
+        return
+    }
+    let o = Output { database: r.query.database.clone(), measurement: r.query.destination_measurement.clone(), run: r.execution_id.clone(), store: store_id() catch { e => fail RunError.Failed { why: "failed to record the run: $e" } } }
+    let staged = RowSink.stage(o, move batch, cancel) catch { e => fail sink_failure(e) }
+    let hold = compaction.FileLocks.hold("${o.database}/${o.measurement}/", FILES_WAIT) catch {
+        compaction.Busy { reason, .. } => { RowSink.drop(o); fail RunError.Refused { why: "the files of the destination are in use: $reason", retry: Retry { after: 5, reason: "" } } }
+        std.tasks.Cancelled {} => { RowSink.drop(o); fail RunError.Failed { why: STOPS } }
+    }
+    defer compaction.FileLocks.release(move hold)
+    RowSink.admit(o, staged) catch { e => { RowSink.drop(o); fail sink_failure(e) } }
+    r.seconds = seconds_since(began)
+    // From here on the run counts.
+    match try note_run(r, .Some(staged.files)) {
+        .Ok(true) => {}
+        .Ok(false) => { RowSink.drop(o); fail RunError.Failed { why: "the continuous query was deleted during the run" } }
+        .Err(e) => {
+            // A commit can take effect and fail all the same.
+            let why = "$e"
+            match try is_noted(o.run) {
+                .Ok(true) => {}
+                .Ok(false) => { RowSink.drop(o); fail RunError.Failed { why: "failed to record the run: $why" } }
+                .Err(_) => fail RunError.Unknown { why },
+            }
+        }
+    }
+    finish_output(o, staged.files, cancel) catch { e => fail RunError.Late { why: sink_text(e) } }
+}
+
+/// Publishes a run that is noted, with the lock on the files of the destination. It can be repeated until it succeeds.
+fn finish_output(o: Output, files: u64, cancel: server.Cancel) needs { sql.Db, RowSink, std.Log } fails { SinkError } {
+    // First, or a power loss could leave the files and take the note: then the window comes twice.
+    RowSink.keep_commits()?
+    let names = RowSink.publish(o, files, cancel)?
+    RowSink.show(names)
+    // The rows are there. While the note is, the marker keeps them from being published once more.
+    let why = match try sql.exec("DELETE FROM continuous_query_outputs WHERE execution_id = ?", [.Text(o.run.clone())]) {
+        .Err(e) => std.text.show(e),
+        // With the note back after a power loss and the files gone, the window would be computed again.
+        .Ok(_) => match try RowSink.keep_commits() { .Ok(_) => "", .Err(e) => sink_text(e) },
+    }
+    if why.is_empty() { RowSink.drop(o); return }
+    std.Log.warn("The rows of a continuous query are stored, but its note is not removed yet", [.Str("execution_id", o.run), .Str("error", why)])
+}
+
+fn is_noted(run: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT count(*) FROM continuous_query_outputs WHERE execution_id = ?", [.Text(run.clone())])? > 0
+}
+
+@derive(sql.Row)
+struct Unpublished { execution_id: str, query_id: i64, database: str, measurement: str, files: i64, start_time: str, end_time: str }
+
+fn Unpublished.output(u: Unpublished) -> Output { Output { database: u.database.clone(), measurement: u.measurement.clone(), run: u.execution_id.clone(), store: "" } }
+
+const LEFT_RUNS: str = "SELECT execution_id, query_id, database, measurement, files, start_time, end_time FROM continuous_query_outputs"
+
+/// Publishes the runs of this query that are noted but not published, because something failed then.
+fn finish_earlier(id: i64, cancel: server.Cancel) needs { sql.Db, RowSink, compaction.FileLocks, std.Log } fails { NoRun } {
+    let left = sql.query_as<Unpublished>("$LEFT_RUNS WHERE query_id = ? ORDER BY rowid", [.Int(id)]) catch { e => fail NoRun { status: 503, text: "cannot tell whether an earlier run has ended: $e" } }
+    for u in left {
+        let why = finish_locked(u, cancel)
+        if !why.is_empty() { fail NoRun { status: 503, text: "the rows of an earlier run do not show yet: $why" } }
+    }
+}
+
+/// Publishes a noted run of earlier. When its files were deleted with the database, only the note goes.
+/// True when it is published.
+fn finish_or_give_up(u: Unpublished, cancel: server.Cancel) -> bool needs { sql.Db, RowSink, std.Log } fails { SinkError } {
+    let o = u.output()
+    if RowSink.left(o)? < u.files.to_u64() {
+        forget_note(u, true) catch { e => fail SinkError.Failed { why: "$e" } }
+        RowSink.drop(o)
+        return false
+    }
+    finish_output(o, u.files.to_u64(), cancel)?
+    true
+}
+
+/// Why it did not work, or "".
+fn finish_locked(u: Unpublished, cancel: server.Cancel) -> str needs { sql.Db, RowSink, compaction.FileLocks, std.Log } {
+    let hold = compaction.FileLocks.hold("${u.database}/${u.measurement}/", FILES_WAIT) catch {
+        compaction.Busy { reason, .. } => return reason.clone(),
+        std.tasks.Cancelled {} => return STOPS.clone(),
+    }
+    defer compaction.FileLocks.release(move hold)
+    match try finish_or_give_up(u, cancel) { .Ok(_) => "", .Err(e) => sink_text(e) }
 }
 
 fn sink_failure(e: SinkError) -> RunError {
@@ -295,20 +359,25 @@ const NEW_RUN: str = "INSERT INTO continuous_query_executions
 		(query_id, execution_id, status, start_time, end_time, records_read, records_written, execution_duration_seconds, error_message)
 		VALUES ("
 
-/// The row in the history and the start of the next run, both or neither. The rows are stored
-/// already, so a failure is only logged: the next run then computes the window again.
-fn note_success(r: RunReport) needs { sql.Db, std.Log } {
-    let noted = try { sql.tx_write(|mut t: sql.Tx| -> i64 {
+/// The row in the history, the start of the next run, and how many files are to be published: all or nothing.
+/// False when the query is not there any more.
+fn note_run(r: RunReport, files: Option<u64>) -> bool needs { sql.Db } fails { sql.Error } {
+    let changed = sql.tx_write(|mut t: sql.Tx| -> i64 {
+        let n = t.exec(sql.join_queries([sql.frag("UPDATE continuous_queries SET last_processed_time = "), sql.bind(r.end), sql.frag(" WHERE id = "), sql.bind(r.query.id)], ""))?
+        if n == 0 { return 0 }
         t.exec(sql.join_queries([
             sql.frag(NEW_RUN), sql.bind(r.query.id), sql.frag(", "), sql.bind(r.execution_id), sql.frag(", 'completed', "), sql.bind(r.start), sql.frag(", "), sql.bind(r.end),
             sql.frag(", NULL, "), sql.bind(r.records), sql.frag(", "), sql.bind(r.seconds), sql.frag(", NULL)"),
         ], ""))?
-        t.exec(sql.join_queries([sql.frag("UPDATE continuous_queries SET last_processed_time = "), sql.bind(r.end), sql.frag(" WHERE id = "), sql.bind(r.query.id)], ""))?
-    })? }
-    if noted is .Err(e) {
-        let why = "$e"
-        std.Log.error("Failed to record execution (data was written)", [.Str("query_name", r.query.name), .Str("error", why)])
-    }
+        if files is .Some(count) {
+            t.exec(sql.join_queries([
+                sql.frag("INSERT INTO continuous_query_outputs (execution_id, query_id, database, measurement, files, start_time, end_time) VALUES ("), sql.bind(r.execution_id), sql.frag(", "), sql.bind(r.query.id), sql.frag(", "),
+                sql.bind(r.query.database), sql.frag(", "), sql.bind(r.query.destination_measurement), sql.frag(", "), sql.bind(count.to_i64()), sql.frag(", "), sql.bind(r.start), sql.frag(", "), sql.bind(r.end), sql.frag(")"),
+            ], ""))?
+        }
+        n
+    })?
+    changed > 0
 }
 
 fn note_failure(r: RunReport, why: str) needs { sql.Db, std.Log } {
@@ -338,7 +407,7 @@ struct RunAnswer {
 
 /// POST /api/v1/continuous_queries/{id}/execute
 fn execute_query(id_text: str, content_type: str, body: [u8], max_sql_length: u64, cancel: server.Cancel) -> server.Response
-    needs { sql.Db, Aggregations, RunSlots, RowSink, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Random }
+    needs { sql.Db, Aggregations, RunSlots, RowSink, compaction.FileLocks, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Random }
 {
     let .Some(id) = atoi(id_text) else { return error_answer(400, BAD_QUERY_ID) }
     let fields = [
