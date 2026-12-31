@@ -1,0 +1,210 @@
+namespace server
+
+fn sample() -> Routes fails { RouteError } {
+    let b = Routes.new()
+    b.add_inline(.Get, "/health", 1)?
+    b.add(.Post, "/api/v1/query", 2, .Read)?
+    b.add(.Get, "/api/v1/query/:measurement", 3, .Read)?
+    b.add(.Get, "/api/v1/databases/:database/measurements/:measurement/schema", 4, .Read)?
+    b.add(.Delete, "/api/v1/databases/:database", 5, .Admin)?
+    b.add(.Get, "/api/v1/databases/:database", 6, .CheckedInHandler)?
+    b
+}
+
+fn id_of(b: Routes, method: http.Method, path: str) -> u32 {
+    match b.find(method, path) {
+        .Match { index, .. } => b.all()[index].id
+        .WrongMethod { .. } => 405
+        .NotFound => 404
+    }
+}
+
+// Every expected value was observed on Go Arc 047188b2.
+test "paths match as in Go Arc" {
+    let b = sample()?
+    for path in ["/health", "/health/", "/HEALTH", "/health//"] { assert id_of(b, .Get, path) == 1 }
+    for path in ["//health", "/./health", "/a/../health", "/%68ealth", "/health%2F", "/api/v1%2Fquery", "/", ""] { assert id_of(b, .Get, path) == 404 }
+    assert id_of(b, .Head, "/health") == 1
+    assert id_of(b, .Post, "/health") == 405
+    assert id_of(b, .Options, "/health") == 405
+}
+
+test "parameters stay encoded and are never empty" {
+    let b = sample()?
+    let .Match { index, params } = b.find(.Get, "/api/v1/databases/A%2Fb/measurements/c/SCHEMA") else { fail std.NotFound {} }
+    assert b.all()[index].id == 4
+    assert params == [Param { name: "database", value: "A%2Fb" }, Param { name: "measurement", value: "c" }]
+    assert id_of(b, .Get, "/api/v1/databases//measurements/c/schema") == 404
+    assert id_of(b, .Get, "/api/v1/query/") == 405
+}
+
+test "Allow lists the other methods in Go Arc's order" {
+    let b = sample()?
+    let .WrongMethod { allow } = b.find(.Post, "/health") else { fail std.NotFound {} }
+    assert allow == "GET, HEAD"
+    let .WrongMethod { allow: more } = b.find(.Post, "/api/v1/databases/x") else { fail std.NotFound {} }
+    assert more == "GET, HEAD, DELETE"
+    b.add(.Put, "/api/v1/databases/:database", 7, .Admin)?
+    let .WrongMethod { allow: all } = b.find(.Post, "/api/v1/databases/x") else { fail std.NotFound {} }
+    assert all == "GET, HEAD, PUT, DELETE"
+}
+
+test "routes that can never answer or are malformed are refused" {
+    let b = sample()?
+    assert (try b.add(.Get, "/api/v1/databases/:name", 9, .Read)) is .Err(.Unreachable { .. })
+    assert (try b.add(.Get, "/api/v1/databases/active", 9, .Admin)) is .Err(.Unreachable { .. })
+    assert (try b.add(.Head, "/HEALTH", 9, .Read)) is .Err(.Unreachable { .. })
+    assert (try b.add(.Get, "/other", 1, .Read)) is .Err(.DuplicateId { .. })
+    for bad in ["", "/", "health", "/x/", "/x/:", "/x//y", "/x/*", "/x/:a?", "/x/:a-:b", "/x/:a/:a"] {
+        assert (try b.add(.Get, bad, 9, .Read)) is .Err(.BadPattern { .. })
+    }
+    b.add(.Get, "/q/active", 10, .Admin)?
+    b.add(.Get, "/q/:id", 11, .Read)?
+    assert id_of(b, .Get, "/q/active") == 10
+    assert id_of(b, .Get, "/q/2") == 11
+}
+
+test "inline routes are always public" {
+    let b = sample()?
+    assert b.all()[0].access == .Public
+    assert b.is_inline(.Get, "/HEALTH/")
+    assert !b.is_inline(.Post, "/health")
+    assert !b.is_inline(.Get, "/api/v1/databases/x")
+}
+
+fn body_of(r: Response) -> str { std.text.from_utf8_lossy(r.body.view_of()) }
+
+test "error bodies are the ones of Go Arc" {
+    assert body_of(not_found(.Get, "/nope")) == r#"{"error":"Cannot GET /nope"}"#
+    assert body_of(not_found(.Get, "/no<&\"pe")) == r#"{"error":"Cannot GET /no\u0026lt;\u0026amp;\u0026#34;pe"}"#
+    let r = wrong_method("GET, HEAD")
+    assert body_of(r) == r#"{"error":"Method Not Allowed"}"#
+    assert r.headers == [Header { name: "Allow", value: "GET, HEAD" }]
+    assert body_of(Response.error(400, "a\n\"b\"\\\u{1}é")) == r#"{"error":"a\n\"b\"\\\u0001é"}"#
+    assert body_of(not_found(.Get, "/a'b")) == r#"{"error":"Cannot GET /a\u0026#39;b"}"#
+}
+
+test "a request gives raw values" {
+    let .Some(r) = Request.parse("GET //Health%2F?p=a%20b&p=2 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer  two\r\nX-A: 1\r\nx-a:  2 \r\n\r\n", "body") else { fail std.NotFound {} }
+    defer r.release()
+    assert r.raw_path() == "//Health%2F"
+    assert r.raw_query() == "p=a%20b&p=2"
+    assert r.header("authorization") == .Some("Bearer  two")
+    assert r.header("missing") is .None
+    assert r.headers("X-A") == ["1", "2"]
+    assert r.body.view_of() == b"body"
+    assert r.caller is .Anonymous
+    assert r.identity() is .None
+}
+
+test "a query string is optional, and a bad head gives no request" {
+    let .Some(r) = Request.parse("GET /x HTTP/1.1\r\nHost: x\r\n\r\n", "") else { fail std.NotFound {} }
+    defer r.release()
+    assert r.raw_query() == ""
+    if Request.parse("GARBAGE\r\n\r\n", "") is .Some(bad) {
+        bad.release()
+        assert false
+    }
+}
+
+test "a target that is a whole URL gives its path" {
+    for (target, path) in [("http://x/a%20b?q=1", "/a%20b"), ("https://x:1/", "/"), ("http://x", "/"), ("/http://x/a", "/http://x/a")] {
+        let .Some(r) = Request.parse("GET $target HTTP/1.1\r\nHost: x\r\n\r\n", "") else { fail std.NotFound {} }
+        defer r.release()
+        assert r.raw_path() == path
+    }
+}
+
+test "the first cancel reason stays" {
+    let c = Cancel.new()
+    defer c.release()
+    let other = c.share()
+    defer other.release()
+    assert c.reason() is .None
+    other.cancel(.ClientGone)
+    c.cancel(.Stopping)
+    assert c.reason() == .Some(.ClientGone)
+}
+
+layer Sample: Handler {
+    fn routes(mut b: Routes) fails { RouteError } {
+        b.add_inline(.Get, "/health", 1)?
+        b.add(.Post, "/api/v1/databases/:database", 2, .Admin)?
+        b.add(.Get, "/api/v1/databases/:database", 3, .Read)?
+    }
+    fn handle(mut req: Request) -> Response {
+        Response.text(200, "${req.route_id} ${req.param("database") ?? "-"} ${req.body.len()} ${req.identity() is .Some(_)}")
+    }
+    fn handle_inline(mut _req: Request) -> Response { Response.text(200, "ok") }
+}
+
+/// Token "good" may read, "admin" may do everything.
+layer Tokens: Gate {
+    fn authenticate(req: Request) -> Verdict {
+        match req.header("x-api-key") {
+            .Some(key) => if key == "good" || key == "admin" { .Continue { caller: .Token { identity: Identity { id: 1, name: key, permissions: [] } } } } else { .Refuse { response: Response.error(401, "bad") } }
+            .None => .Refuse { response: Response.error(401, "none") }
+        }
+    }
+    fn authorize(access: Access, req: Request) -> Option<Response> {
+        let .Some(who) = req.identity() else { return .None }
+        if access is .Admin && who.name != "admin" { .Some(Response.error(403, "admin only")) } else { .None }
+    }
+}
+
+fn status(head: str) -> u16 needs { Handler, Gate } fails { RouteError, std.NotFound } {
+    let routes = collect_routes()?
+    let .Some(req) = Request.parse(head, "abc") else { fail std.NotFound {} }
+    defer req.release()
+    call(routes, mut req).status
+}
+
+test "authentication comes before routing, and permissions after it" {
+    provide { Sample, Tokens } {
+        assert status("GET /nope HTTP/1.1\r\nHost: x\r\n\r\n")? == 401
+        assert status("GET /nope HTTP/1.1\r\nHost: x\r\nX-Api-Key: good\r\n\r\n")? == 404
+        assert status("GET /api/v1/databases/a HTTP/1.1\r\nHost: x\r\nX-Api-Key: good\r\n\r\n")? == 200
+        assert status("POST /api/v1/databases/a HTTP/1.1\r\nHost: x\r\nX-Api-Key: good\r\n\r\n")? == 403
+        assert status("POST /api/v1/databases/a HTTP/1.1\r\nHost: x\r\nX-Api-Key: admin\r\n\r\n")? == 200
+        assert status("PUT /api/v1/databases/a HTTP/1.1\r\nHost: x\r\nX-Api-Key: admin\r\n\r\n")? == 405
+    }
+}
+
+test "a handler sees the route, its parameters, the body and the identity" {
+    provide { Sample, Tokens } {
+        let routes = collect_routes()?
+        let .Some(req) = Request.parse("GET /api/v1/databases/a%20b HTTP/1.1\r\nHost: x\r\nX-Api-Key: good\r\n\r\n", "abc") else { fail std.NotFound {} }
+        defer req.release()
+        assert body_of(call(routes, mut req)) == "3 a%20b 3 true"
+    }
+    provide { Sample, Gate.Open } { assert status("POST /api/v1/databases/a HTTP/1.1\r\nHost: x\r\n\r\n")? == 200 }
+}
+
+/// A gate that lets every path through without a token.
+layer Careless: Gate {
+    fn authenticate(_req: Request) -> Verdict { .Continue { caller: .Anonymous } }
+    fn authorize(_access: Access, _req: Request) -> Option<Response> { .None }
+}
+
+test "a request without a token reaches only public routes, whatever the gate says" {
+    provide { Sample, Careless } {
+        assert status("GET /api/v1/databases/a HTTP/1.1\r\nHost: x\r\n\r\n")? == 401
+        assert status("GET /health HTTP/1.1\r\nHost: x\r\n\r\n")? == 200
+    }
+}
+
+test "inline routes need no token and run their own handler" {
+    provide { Sample, Tokens } {
+        let routes = collect_routes()?
+        let .Some(req) = Request.parse("GET /health HTTP/1.1\r\nHost: x\r\n\r\n", "") else { fail std.NotFound {} }
+        defer req.release()
+        assert body_of(call(routes, mut req)) == "ok"
+        assert status("QUERY /health HTTP/1.1\r\nHost: x\r\n\r\n")? == 400
+    }
+}
+
+test "forty headers are fine" {
+    let .Some(r) = Request.parse("GET /x HTTP/1.1\r\nHost: x\r\n${"A: b\r\n".repeat(39)}\r\n", "") else { fail std.NotFound {} }
+    defer r.release()
+    assert r.headers("A").len() == 39
+}

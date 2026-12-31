@@ -1,0 +1,173 @@
+namespace server
+
+/// The verified token behind a request. An empty `permissions` list is still an identity: RBAC
+/// can grant rights that the token itself does not carry.
+@derive(std.Eq, std.Show)
+pub struct Identity {
+    pub id: i64
+    pub name: str
+    pub permissions: Vec<str>
+}
+
+/// Who sent a request, as far as the server knows.
+@derive(std.Eq, std.Show)
+pub enum Caller {
+    /// Authentication is turned off: everything is allowed.
+    AuthOff
+    /// No valid token. Only public routes answer.
+    Anonymous
+    Token { identity: Identity }
+}
+
+/// Why a handler should stop early.
+@derive(std.Eq, std.Show, Copy)
+pub enum CancelReason {
+    /// The client closed its connection.
+    ClientGone
+    /// The server is stopping and the time for open requests is over.
+    Stopping
+}
+
+/// Tells a handler that nobody waits for its answer any more. Any thread may read it, without
+/// blocking, and it never goes back.
+pub linear struct Cancel {
+    priv cell: std.sync.Shared<std.sync.Atomic<u32>>
+}
+
+pub fn Cancel.new() -> Cancel { Cancel { cell: std.sync.Shared.new_atomic<u32>(0) } }
+
+/// A second handle on the same flag, for a helper task.
+pub fn Cancel.share(c: Cancel) -> Cancel { Cancel { cell: c.cell.share() } }
+
+pub fn Cancel.release(move c: Cancel) {
+    let Cancel { cell } = move c
+    std.sync.Shared.release_atomic<u32>(move cell)
+}
+
+/// `.None` while the request should go on.
+pub fn Cancel.reason(c: Cancel) -> Option<CancelReason> {
+    match std.sync.Shared.with(c.cell, { a => a.load(.Acquire) }) {
+        0 => .None
+        1 => .Some(.ClientGone)
+        _ => .Some(.Stopping)
+    }
+}
+
+/// Sets the flag. The first reason stays.
+pub fn Cancel.cancel(c: Cancel, reason: CancelReason) {
+    let code: u32 = match reason { .ClientGone => 1, .Stopping => 2 }
+    std.sync.Shared.with(c.cell, { a => { let _ = a.compare_exchange(0, code, .AcqRel, .Acquire) } })
+}
+
+/// One request, as a handler sees it. Names, values and the path are exactly what the client sent.
+pub linear struct Request {
+    pub method: http.Method
+    /// Id and access of the matched route; `0` and `Public` before routing.
+    pub route_id: u32
+    pub access: Access
+    pub params: Vec<Param>
+    /// The whole body, already without chunk framing. Empty while authentication runs.
+    pub body: std.bytes.Bytes
+    /// The caller's address without a port.
+    pub peer: str
+    /// `.Anonymous` until authentication ran.
+    pub caller: Caller
+    /// The server is shutting down: `/ready` answers 503 then.
+    pub stopping: bool
+    pub cancel: Cancel
+    priv head_bytes: std.bytes.Bytes
+    priv head: http.RequestHead
+}
+
+/// The largest head of Go Arc's server: request line and headers.
+const MAX_HEAD: u64 = 4096
+
+/// Builds a request from the bytes of a head, for the server and for tests:
+/// `Request.parse("GET /x HTTP/1.1\r\nHost: a\r\n\r\n", "body")`. `.None` when the head is not valid.
+pub fn Request.parse(head: str, body: str) -> Option<Request> {
+    let scan: u64 = 0
+    match http.next_head(head, mut scan, http.ConnLimits { max_head: MAX_HEAD, max_headers: MAX_HEAD }) {
+        .Whole { head: parsed, end } => {
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_str(head[0..end])
+            let b = std.bytes.Bytes.new()
+            b.push_str(body)
+            .Some(request_of(parsed, move bytes, move b, ""))
+        }
+        _ => .None
+    }
+}
+
+/// `head_bytes` starts with the request line, so the spans in `head` point into it.
+fn request_of(head: http.RequestHead, move head_bytes: std.bytes.Bytes, move body: std.bytes.Bytes, peer: str) -> Request {
+    Request {
+        method: head.method, route_id: 0, access: .Public, params: [], body: move body, peer: peer.clone(),
+        caller: .Anonymous, stopping: false, cancel: Cancel.new(), head_bytes: move head_bytes, head,
+    }
+}
+
+pub fn Request.release(move r: Request) {
+    let Request { cancel, .. } = move r
+    cancel.release()
+}
+
+/// The token behind the request, when there is one.
+pub fn Request.identity(r: Request) -> Option<Identity> {
+    match r.caller {
+        .Token { identity } => .Some(identity.clone())
+        _ => .None
+    }
+}
+
+/// The path without the query string, not decoded. A target that is a whole URL
+/// (`http://host/path`) gives only its path.
+pub fn Request.raw_path(r: Request) -> str {
+    let from = r.head.target.off.to_u64()
+    let target = text_at(r, from, from + r.head.path_len.to_u64())
+    for scheme in ["http://", "https://"] {
+        if target.starts_with(scheme) {
+            let rest = target[scheme.len()..target.len()].clone()
+            let slash = rest.find("/") catch { std.NotFound {} => return "/" }
+            return rest[slash..rest.len()].clone()
+        }
+    }
+    target
+}
+
+/// What follows the `?`, not decoded; empty without one.
+pub fn Request.raw_query(r: Request) -> str {
+    let from = r.head.target.off.to_u64() + r.head.path_len.to_u64()
+    let to = r.head.target.off.to_u64() + r.head.target.len.to_u64()
+    if from >= to { return "" }
+    text_at(r, from + 1, to)
+}
+
+/// The first header with this name, in any letter case, without the spaces around it.
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    let span = http.header_in(r.head_bytes.view_of(), r.head.headers, name) catch { std.NotFound {} => return .None }
+    .Some(text_at(r, span.off.to_u64(), span.off.to_u64() + span.len.to_u64()))
+}
+
+/// Every value of a header that a client may repeat, in order.
+pub fn Request.headers(r: Request, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = text_at(r, r.head.headers.off.to_u64(), r.head.headers.off.to_u64() + r.head.headers.len.to_u64())
+    for line in all.split("\r\n") {
+        let colon = line.find(":") ?? 0
+        if colon > 0 && std.text.eq_ignore_ascii_case(line[0..colon], name) { out.push(line[colon + 1..line.len()].trim()) }
+    }
+    out
+}
+
+/// The path parameter `name`, still percent-encoded.
+pub fn Request.param(r: Request, name: str) -> Option<str> {
+    for p in r.params { if p.name == name { return .Some(p.value.clone()) } }
+    .None
+}
+
+/// Bytes that are not UTF-8 are replaced, so a client cannot make a handler fail here.
+priv fn text_at(r: Request, from: u64, to: u64) -> str {
+    let all = r.head_bytes.view_of()
+    if from > to || to > all.len() { return "" }
+    std.text.from_utf8_lossy(all[from..to])
+}

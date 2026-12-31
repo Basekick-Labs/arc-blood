@@ -1,0 +1,177 @@
+namespace server
+
+/// Who may call a route. Every route names one when it is added.
+@derive(std.Eq, std.Show, Copy)
+pub enum Access {
+    /// No token needed.
+    Public
+    /// Any valid token.
+    Authenticated
+    /// The token itself may read.
+    Read
+    /// The token may read something. The handler checks the databases and measurements it reads.
+    ReadAnywhere
+    /// The token may write something. The handler checks the databases and measurements it writes.
+    WriteAnywhere
+    Admin
+    /// A valid token is needed, and only the handler knows what the rest depends on.
+    CheckedInHandler
+}
+
+/// One registered route.
+pub struct Route {
+    pub method: http.Method
+    /// Such as `/api/v1/databases/:database`. A part that starts with `:` is a parameter.
+    pub pattern: str
+    pub id: u32
+    pub access: Access
+    /// Answered on the thread that serves every connection, so its handler must never block.
+    pub inline: bool
+    priv parts: Vec<str>
+}
+
+/// A route that cannot be added.
+@derive(std.Eq, std.Show)
+pub enum RouteError {
+    /// An earlier route answers every path of this one, so it would never run.
+    Unreachable { pattern: str, by: str }
+    /// The id is already taken.
+    DuplicateId { pattern: str, id: u32 }
+    /// Not an absolute path, an empty part, a parameter without a name or with a name used twice,
+    /// or a form that is not supported: `*`, `:name?`, `:a-:b`.
+    BadPattern { pattern: str }
+}
+
+/// The routes of the whole server, in the order they were added. The first match wins.
+pub struct Routes {
+    priv list: Vec<Route>
+}
+
+pub fn Routes.new() -> Routes { Routes { list: [] } }
+
+/// Adds a route whose handler runs on a worker.
+pub fn Routes.add(mut b: Routes, method: http.Method, pattern: str, id: u32, access: Access) fails { RouteError } {
+    push_route(mut b, method, pattern, id, access, false)?
+}
+
+/// Adds a public route that is answered while all workers are busy, such as `/health`.
+/// Its handler runs on the connection thread and must not block.
+pub fn Routes.add_inline(mut b: Routes, method: http.Method, pattern: str, id: u32) fails { RouteError } {
+    push_route(mut b, method, pattern, id, .Public, true)?
+}
+
+pub fn Routes.all(b: Routes) -> [Route] { b.list.view_of() }
+
+priv fn push_route(mut b: Routes, method: http.Method, pattern: str, id: u32, access: Access, inline: bool) fails { RouteError } {
+    let parts = pattern.split("/")
+    if !well_formed(parts) { fail RouteError.BadPattern { pattern: pattern.clone() } }
+    for r in b.list {
+        if r.id == id { fail RouteError.DuplicateId { pattern: pattern.clone(), id } }
+        if serves(r, method) && covers(r.parts, parts) { fail RouteError.Unreachable { pattern: pattern.clone(), by: r.pattern.clone() } }
+    }
+    b.list.push(Route { method, pattern: pattern.clone(), id, access, inline, parts: move parts })
+}
+
+priv fn well_formed(parts: Vec<str>) -> bool {
+    if parts.len() < 2 || !parts[0].is_empty() { return false }
+    for i in 1..parts.len() {
+        let named = parts[i].starts_with(":")
+        let name = if named { parts[i][1..parts[i].len()].clone() } else { parts[i].clone() }
+        if name.is_empty() || name.contains(":") || name.contains("*") || name.contains("?") || name.contains("+") { return false }
+        if named && (name.contains("-") || name.contains(".")) { return false }
+        if named { for j in 1..i { if parts[j] == parts[i] { return false } } }
+    }
+    true
+}
+
+/// Whether pattern `a` matches every path that `b` matches.
+priv fn covers(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !a[i].starts_with(":") && !std.text.eq_ignore_ascii_case(a[i], b[i]) { return false }
+    }
+    true
+}
+
+/// A named part of the path, exactly as the client sent it: still percent-encoded.
+@derive(std.Eq, std.Show)
+pub struct Param {
+    pub name: str
+    pub value: str
+}
+
+/// What a method and path lead to.
+pub enum Found {
+    Match { index: u64, params: Vec<Param> }
+    /// The path exists for other methods; `allow` lists them for the `Allow` header.
+    WrongMethod { allow: str }
+    NotFound
+}
+
+/// The order in which Go Arc lists methods in `Allow`.
+priv const ALLOW_ORDER: [http.Method; 9] = [.Get, .Head, .Post, .Put, .Delete, .Connect, .Options, .Trace, .Patch]
+
+/// Finds the route for `path` as Go Arc's router does: letter case and slashes at the end do not
+/// matter, and nothing is decoded or cleaned. A `GET` route also answers `HEAD`.
+pub fn Routes.find(b: Routes, method: http.Method, path: str) -> Found {
+    let trimmed = trim_slashes(path).to_owned()
+    let parts = trimmed.split("/")
+    for i in 0..b.list.len() {
+        if serves(b.list[i], method) && path_matches(b.list[i].parts, parts) {
+            return .Match { index: i, params: params_of(b.list[i].parts, parts) }
+        }
+    }
+    let allow = ""
+    for m in ALLOW_ORDER {
+        for r in b.list {
+            if serves(r, m) && path_matches(r.parts, parts) {
+                if allow.len() > 0 { allow.push(", ") }
+                allow.push(http.method_name(m))
+                break
+            }
+        }
+    }
+    if allow.len() > 0 { .WrongMethod { allow } } else { .NotFound }
+}
+
+/// Go's HTTP library knows only these methods and answers 400 to any other.
+fn known_method(method: http.Method) -> bool {
+    for m in ALLOW_ORDER { if m == method { return true } }
+    false
+}
+
+/// The matching route when it is inline: such a request skips authentication.
+fn Routes.is_inline(b: Routes, method: http.Method, path: str) -> bool {
+    match b.find(method, path) {
+        .Match { index, .. } => b.list[index].inline
+        _ => false
+    }
+}
+
+priv fn serves(r: Route, method: http.Method) -> bool {
+    r.method == method || (method is .Head && r.method is .Get)
+}
+
+priv fn trim_slashes(path: str) -> view str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    path[0..end]
+}
+
+priv fn path_matches(pattern: Vec<str>, path: Vec<str>) -> bool {
+    if pattern.len() != path.len() { return false }
+    for i in 0..pattern.len() {
+        if pattern[i].starts_with(":") {
+            if path[i].is_empty() { return false }
+        } else if !std.text.eq_ignore_ascii_case(pattern[i], path[i]) { return false }
+    }
+    true
+}
+
+priv fn params_of(pattern: Vec<str>, path: Vec<str>) -> Vec<Param> {
+    let out: Vec<Param> = []
+    for i in 0..pattern.len() {
+        if pattern[i].starts_with(":") { out.push(Param { name: pattern[i][1..pattern[i].len()].clone(), value: path[i].clone() }) }
+    }
+    out
+}
