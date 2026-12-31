@@ -1,0 +1,161 @@
+namespace avro
+
+/// What went wrong. A damaged file is an ordinary input here.
+@derive(Eq, Show)
+pub struct Error { pub text: str }
+
+priv fn bad(text: str) -> Error { Error { text: "avro: $text" } }
+
+/// The type of a value. Logical types and other attributes are left to the caller: the bytes are those of
+/// the type below. A type that is used by its name stands here in full.
+pub enum Schema {
+    Null
+    Bool
+    Int
+    Long
+    Float
+    Double
+    Bytes
+    Str
+    Fixed { size: u64 }
+    Enum { symbols: Vec<str> }
+    /// One schema, that of the items.
+    Array { items: Vec<Schema> }
+    /// One schema, that of the values. The keys are strings.
+    Map { values: Vec<Schema> }
+    Union { branches: Vec<Schema> }
+    Record { name: str, fields: Vec<Field> }
+}
+
+pub struct Field {
+    pub name: str
+    pub schema: Schema
+    /// Iceberg's `field-id`. Readers find a field by it and not by its name.
+    pub id: Option<i64>
+}
+
+/// How deep types may be nested, and how many a schema may have after names are replaced. The schema of a
+/// manifest has about ten times as many types as the table has partition fields, and four levels.
+const MAX_DEPTH: u64 = 32
+const MAX_TYPES: u64 = 20_000
+
+priv struct Parser {
+    /// Types with a name, by their full name.
+    named: Map<str, Schema>
+    types: u64
+}
+
+pub fn parse_schema(text: str) -> Schema fails { Error } {
+    let v: std.json.Value = try { std.json.decode(text)? } catch { std.json.Bad { .. } => fail bad("the schema is not JSON") }
+    let p = Parser { named: Map.new(), types: 0 }
+    parse_type(mut p, v, "", 0)?
+}
+
+priv fn parse_type(mut p: Parser, v: std.json.Value, space: str, depth: u64) -> Schema fails { Error } {
+    if depth > MAX_DEPTH { fail bad("the schema is nested too deep") }
+    p.types += 1
+    if p.types > MAX_TYPES { fail bad("the schema has too many types") }
+    match v {
+        .Str { value } => by_name(mut p, value, space)?,
+        .List { items } => {
+            let branches: Vec<Schema> = []
+            for at: u64 in 0..items.len() {
+                let item = items[at]
+                if item is .List { .. } { fail bad("a union in a union") }
+                branches.push(parse_type(mut p, item, space, depth + 1)?)
+            }
+            if branches.is_empty() { fail bad("a union without types") }
+            .Union { branches }
+        },
+        .Object { .. } => parse_object(mut p, v, space, depth)?,
+        _ => fail bad("a type is neither a name, a list nor an object"),
+    }
+}
+
+priv fn by_name(mut p: Parser, name: str, space: str) -> Schema fails { Error } {
+    match name {
+        "null" => return .Null,
+        "boolean" => return .Bool,
+        "int" => return .Int,
+        "long" => return .Long,
+        "float" => return .Float,
+        "double" => return .Double,
+        "bytes" => return .Bytes,
+        "string" => return .Str,
+        _ => {},
+    }
+    let .Some(s) = p.named.lookup(full_name(name, space)) else { fail bad("unknown type $name") }
+    p.types += size_of(s)
+    if p.types > MAX_TYPES { fail bad("the schema has too many types") }
+    s.clone()
+}
+
+priv fn size_of(s: Schema) -> u64 {
+    let n: u64 = 1
+    match s {
+        .Array { items: all } | .Map { values: all } | .Union { branches: all } => for x in all { n += size_of(x) },
+        .Record { fields, .. } => for f in fields { n += size_of(f.schema) },
+        _ => {},
+    }
+    n
+}
+
+priv fn full_name(name: str, space: str) -> str { if name.contains(".") || space.is_empty() { name.clone() } else { "$space.$name" } }
+
+priv fn member(v: std.json.Value, key: str) -> Option<view std.json.Value> from { v } {
+    let .Object { keys, values } = v else { return .None }
+    for i: u64 in 0..keys.len() { if keys[i] == key { return .Some(values[i]) } }
+    .None
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> Option<str> { if member(v, key) is .Some(.Str { value }) { .Some(value.clone()) } else { .None } }
+
+priv fn parse_object(mut p: Parser, v: std.json.Value, outer: str, depth: u64) -> Schema fails { Error } {
+    let .Some(kind) = member(v, "type") else { fail bad("an object without a type") }
+    // {"type": {"type": "string"}} and {"type": ["null", "long"]}
+    let .Str { value: kind } = kind else { return parse_type(mut p, kind, outer, depth + 1)? }
+    match kind {
+        "array" => {
+            let .Some(items) = member(v, "items") else { fail bad("an array without items") }
+            return .Array { items: [parse_type(mut p, items, outer, depth + 1)?] }
+        },
+        "map" => {
+            let .Some(values) = member(v, "values") else { fail bad("a map without values") }
+            return .Map { values: [parse_type(mut p, values, outer, depth + 1)?] }
+        },
+        "record" | "fixed" | "enum" => {},
+        _ => return by_name(mut p, kind, outer)?,
+    }
+    let .Some(name) = text_of(v, "name") else { fail bad("a $kind without a name") }
+    let space = match (try name.rfind(".")) { .Ok(at) => name[0..at].clone(), .Err(_) => text_of(v, "namespace") ?? outer.clone() }
+    let full = full_name(name, space)
+    let s: Schema = match kind {
+        "fixed" => {
+            let .Some(.Number { value: n }) = member(v, "size") else { fail bad("a fixed without a size") }
+            let size: Option<u64> = try n.text.parse_u64()
+            let .Some(size) = size else { fail bad("a fixed with the size ${n.text}") }
+            .Fixed { size }
+        },
+        "enum" => {
+            let .Some(.List { items }) = member(v, "symbols") else { fail bad("an enum without symbols") }
+            let symbols: Vec<str> = []
+            for at: u64 in 0..items.len() { let item = items[at]; if item is .Str { value } { symbols.push(value.clone()) } else { fail bad("an enum with a symbol that is no text") } }
+            .Enum { symbols }
+        },
+        _ => {
+            let .Some(.List { items }) = member(v, "fields") else { fail bad("a record without fields") }
+            let fields: Vec<Field> = []
+            for at: u64 in 0..items.len() {
+                let item = items[at]
+                let .Some(name) = text_of(item, "name") else { fail bad("a field without a name") }
+                let .Some(of) = member(item, "type") else { fail bad("the field $name has no type") }
+                let id: Option<i64> = if member(item, "field-id") is .Some(.Number { value }) { try value.text.parse_i64() } else { .None }
+                fields.push(Field { name, schema: parse_type(mut p, of, space, depth + 1)?, id })
+            }
+            .Record { name: full.clone(), fields }
+        },
+    }
+    if p.named.contains(full) { fail bad("the type $full is there twice") }
+    p.named.insert(full, s.clone())
+    s
+}
