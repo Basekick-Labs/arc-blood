@@ -19,7 +19,7 @@ Reference: Go Arc `047188b2`, `internal/wal`, and `cmd/arc/main.go:1275-1870`. *
 
 - Identity: 32 hex digits (instance, sequence); an untracked entry uses the SHA-256 of its payload in hex. A partly stored entry is `arc:rows:v1:<identity>:<start>:<end>` (half-open). A flush about to write a file records `arc:intent:v1:<MessagePack {p,s,i}>`.
 
-The intent is a MessagePack string whose bytes are not UTF-8 [O], so identities are compared as bytes.
+The checksum covers only the payload, so a damaged time goes unnoticed [C]. The intent is a MessagePack string whose bytes are not UTF-8 [O], so identities are compared as bytes.
 
 Go and the port must read each other's files. `pkg/wal` has a test with a file written by Go: it reads what Go's reader reads, and writes the same bytes.
 
