@@ -351,9 +351,12 @@ for number in range(ROUNDS):
     a = c.getresponse(); assert a.status == 200, a.read()
     if COMPACT:
         for tier in ('hourly', 'daily'):
-            status, a = ask(port, '/api/v1/compaction/trigger?wait=90s&tier=' + tier, '')
             until = time.monotonic() + 240
-            while a.get('status') == 'running' and time.monotonic() < until: status, a = ask(port, '/api/v1/compaction/cycles/%s?boot_id=%s' % (a['cycle_id'], a['boot_id'])); time.sleep(0.2)
+            while True:
+                status, a = ask(port, '/api/v1/compaction/trigger?wait=90s&tier=' + tier, '')
+                while a.get('status') == 'running' and time.monotonic() < until: status, a = ask(port, '/api/v1/compaction/cycles/%s?boot_id=%s' % (a['cycle_id'], a['boot_id'])); time.sleep(0.2)
+                if 'the server has just started' not in str(a.get('error')) or time.monotonic() > until: break
+                time.sleep(0.2)
             assert (status, a.get('status')) == (200, 'completed'), (status, a)
         # What a killed server left: the server looks every five seconds, and queries leave the old files out until then.
         end = time.monotonic() + 60
