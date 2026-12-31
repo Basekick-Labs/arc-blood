@@ -1,0 +1,331 @@
+namespace lifecycle
+
+/// What a storage call should do instead of answering.
+@derive(Copy, Eq)
+enum Fault { None, Missing, Broken }
+
+/// Storage in memory. A directory is any prefix of a key, or an entry ending in `/`.
+struct Disk { keys: Vec<str>, exists: Fault, dirs: Fault, files: Fault, has: Fault, write: Fault }
+
+fn disk(keys: Vec<str>) -> Disk {
+    Disk { keys: keys.clone(), exists: .None, dirs: .None, files: .None, has: .None, write: .None }
+}
+
+fn trip(f: Fault) fails { StoreError } {
+    match f {
+        .None => {},
+        .Missing => fail StoreError.Missing { text: "NoSuchBucket at /x: no bucket", shown: "NoSuchBucket: no bucket" },
+        .Broken => fail StoreError.Failed { text: "open /data/x: gone", shown: "open <path> gone" },
+    }
+}
+
+fn is_marker(key: str) -> bool { key.ends_with("/.arc-database") }
+
+fn shared(d: Disk) -> std.sync.Shared<std.sync.Mutex<Disk>> { std.sync.Shared.new_mutex<Disk>(d.clone()) }
+
+fn snapshot(s: std.sync.Shared<std.sync.Mutex<Disk>>) -> Disk { std.sync.Shared.with_mutex(s, { d => d.clone() }) }
+
+fn files_under(d: Disk, prefix: str) -> Vec<str> {
+    [k.clone() for k in d.keys if k.starts_with(prefix) && !k.ends_with("/") && !is_marker(k)]
+}
+
+/// Checks the only thing this slice writes, a database marker.
+fn is_marker_text(text: str) -> bool {
+    text.starts_with("{\"created_at\":\"") && text.ends_with("Z\"}") && text.len() == 37
+}
+
+/// Every call must carry the deadline of its request: 30 seconds after the fixed clock.
+layer Store.Fake(move start: Disk): Store needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<Disk>> = shared(start)
+
+    fn exists(key: str, deadline: u64) -> bool fails { StoreError } {
+        let d = snapshot(state)
+        assert deadline == request_deadline()
+        trip(d.exists)?
+        d.keys.contains(key)
+    }
+    fn list_dirs(prefix: str, deadline: u64) -> Vec<str> fails { StoreError } {
+        let d = snapshot(state)
+        assert deadline == request_deadline()
+        trip(d.dirs)?
+        if prefix == "DEMO/" { fail StoreError.Failed { text: "invalid prefix", shown: "invalid prefix: DEMO exists as demo" } }
+        let out: Vec<str> = []
+        for key in d.keys {
+            if !key.starts_with(prefix) { continue }
+            let rest = key[prefix.len()..key.len()]
+            let slash = rest.find("/") ?? continue
+            if !out.contains(rest[0..slash]) { out.push(rest[0..slash].clone()) }
+        }
+        out
+    }
+    fn list(prefix: str, deadline: u64) -> Vec<str> fails { StoreError } {
+        let d = snapshot(state)
+        assert deadline == request_deadline()
+        trip(d.files)?
+        files_under(d, prefix)
+    }
+    fn has_files(prefix: str, deadline: u64) -> bool fails { StoreError } {
+        let d = snapshot(state)
+        assert deadline == request_deadline()
+        trip(d.has)?
+        !files_under(d, prefix).is_empty()
+    }
+    fn write(key: str, bytes: [u8], deadline: u64) fails { StoreError } {
+        assert deadline == request_deadline()
+        trip(snapshot(state).write)?
+        assert is_marker(key) && is_marker_text(std.text.from_utf8_slice(bytes) ?? "?")
+        std.sync.Shared.with_mutex(state, { mut d => d.keys.push(key.clone()) })
+    }
+    fn spelling_error(name: str) -> Option<str> {
+        if name == "DEMO" { .Some("database \"DEMO\" exists in storage as \"demo\"") } else { .None }
+    }
+}
+
+/// Refuses every database in a path.
+layer Viewer.Closed: Viewer {
+    fn sight() -> Sight { .All }
+    fn refuse_read(_req: server.Request, _database: str) -> Option<server.Response> { .Some(server.Response.json(403, r#"{"error":"no"}"#)) }
+    fn may_enter(_database: str) -> bool { true }
+    fn readable(_database: str, names: [str]) -> Vec<str> { [n.clone() for n in names] }
+}
+/// Reads only `demo.cpu`.
+layer Viewer.Tenant: Viewer {
+    fn sight() -> Sight { .Some }
+    fn refuse_read(_req: server.Request, _database: str) -> Option<server.Response> { .None }
+    fn may_enter(database: str) -> bool { database == "demo" }
+    fn readable(database: str, names: [str]) -> Vec<str> { [n.clone() for n in names if database == "demo" && n == "cpu"] }
+}
+layer Viewer.Down: Viewer {
+    fn sight() -> Sight { .Unavailable }
+    fn refuse_read(_req: server.Request, _database: str) -> Option<server.Response> { .None }
+    fn may_enter(_d: str) -> bool { false }
+    fn readable(_d: str, _n: [str]) -> Vec<str> { [] }
+}
+
+layer TestApp: server.Handler needs { Store, Viewer, std.Log, std.sys.Clock, std.tasks.Tasks } {
+    fn routes(mut b: server.Routes) fails { server.RouteError } { routes(mut b)? }
+    fn handle(mut req: server.Request) -> server.Response { handle(mut req) }
+    fn handle_inline(mut _req: server.Request) -> server.Response { server.Response.empty(597) }
+}
+
+/// Lets a caller through who has the token `admin`; any other may only read.
+layer Tokens: server.Gate {
+    fn authenticate(req: server.Request) -> server.Verdict {
+        let .Some(name) = req.header("Authorization") else { return .Continue { caller: .Anonymous } }
+        .Continue { caller: .Token(server.Identity { id: 1, name, permissions: [] }) }
+    }
+    fn authorize(access: server.Access, req: server.Request) -> Option<server.Response> {
+        let .Some(who) = req.identity() else { return .Some(server.Response.error(401, "none")) }
+        if access is .Admin && who.name != "admin" { .Some(server.Response.error(403, "admin only")) } else { .None }
+    }
+}
+
+fn send(method: str, target: str, headers: str, body: str) -> server.Response needs { server.Handler, server.Gate } {
+    let routes = match try server.collect_routes() { .Ok(r) => r, .Err(_) => return server.Response.empty(599) }
+    let .Some(req) = server.Request.parse("$method $target HTTP/1.1\r\nHost: a\r\n$headers\r\n", body) else { return server.Response.empty(598) }
+    let answer = server.call(routes, mut req)
+    req.release()
+    answer
+}
+
+/// Status and body of one request.
+fn ask(method: str, path: str, body: str = "", kind: str = "application/json") -> str needs { server.Handler, server.Gate } {
+    let headers = if kind.is_empty() { "" } else { "Content-Type: $kind\r\n" }
+    let r = send(method, "/api/v1/databases$path", headers, body)
+    "${r.status} ${std.text.from_utf8_slice(r.body.view_of()) ?? "?"}"
+}
+
+// The layout and the answers were recorded from Go Arc at 047188b2. The order is not a listing's:
+// nothing here may depend on it.
+fn recorded() -> Vec<str> {
+    ["live/empty/", "ghost/m/", "9lead/m1/a.parquet", "live/_hid/", "live/real/2026/b.parquet", "live/top.txt",
+        "live/_hid/x.parquet", "live/real/2027/c.parquet", "rootfile.txt", "_schema/live/x.parquet", "made/.arc-database"]
+}
+
+test "answers match those recorded from Go Arc" {
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(disk(recorded())), Viewer.Open, server.Gate.Open, TestApp } {
+        assert ask("GET", "") == r#"200 {"databases":[{"name":"9lead","measurement_count":1},{"name":"live","measurement_count":2},{"name":"made","measurement_count":0}],"count":3}"#
+        assert ask("GET", "/ghost") == r#"404 {"error":"Database 'ghost' not found"}"#
+        assert ask("GET", "/ghost/measurements") == r#"404 {"error":"Database 'ghost' not found"}"#
+        assert ask("GET", "/9lead") == r#"200 {"name":"9lead","measurement_count":1}"#
+        assert ask("GET", "/live/measurements") == r#"200 {"database":"live","measurements":[{"name":"empty"},{"name":"real"}],"count":2}"#
+        assert ask("GET", "/made/measurements") == r#"200 {"database":"made","measurements":[],"count":0}"#
+        assert ask("GET", "/_schema") == r#"404 {"error":"Database '_schema' not found"}"#
+        assert ask("GET", "/.x") == r#"400 {"error":"invalid database name \".x\""}"#
+        assert ask("GET", "/DEMO") == r#"400 {"error":"database \"DEMO\" exists in storage as \"demo\""}"#
+        assert ask("GET", "/DEMO/measurements") == r#"500 {"error":"Failed to list measurements: invalid prefix: DEMO exists as demo"}"#
+    }
+}
+
+// Quirk: the list counts what holds a file, `/measurements` counts directories.
+test "an emptied measurement is in measurements but not in the list count" {
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(disk(["demo/cpu/", "demo/mem/a.parquet", "demo/.arc-database"])), Viewer.Open, server.Gate.Open, TestApp } {
+        assert ask("GET", "") == r#"200 {"databases":[{"name":"demo","measurement_count":1}],"count":1}"#
+        assert ask("GET", "/demo") == r#"200 {"name":"demo","measurement_count":2}"#
+    }
+}
+
+test "create checks in Go Arc's order" {
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(disk(["demo/.arc-database", "old/m/a.parquet"])), Viewer.Open, server.Gate.Open, TestApp } {
+        assert ask("POST", "", r#"{"name":""}"#) == r#"400 {"error":"Database name is required"}"#
+        assert ask("POST", "", r#"{"name":null}"#) == r#"400 {"error":"Database name is required"}"#
+        assert ask("POST", "", r#"{"name":"_internal"}"#).starts_with(r#"400 {"error":"Invalid database name: must start"#)
+        assert ask("POST", "", r#"{"name":"INTERNAL"}"#) == r#"400 {"error":"Database name 'INTERNAL' is reserved"}"#
+        assert ask("POST", "", r#"{"name":"DEMO"}"#).starts_with(r#"400 {"error":"database \"DEMO\" exists"#)
+        assert ask("POST", "", r#"{"name":"demo"}"#) == r#"409 {"error":"Database 'demo' already exists"}"#
+        assert ask("POST", "", r#"{"name":"old"}"#) == r#"409 {"error":"Database 'old' already exists"}"#
+        assert ask("POST", "", r#"{"name":"new"}"#).starts_with(r#"201 {"name":"new","measurement_count":0,"created_at":""#)
+        assert ask("GET", "/new") == r#"200 {"name":"new","measurement_count":0}"#
+        assert ask("POST", "", r#"{"name":"new"}"#).starts_with("409 ")
+    }
+}
+
+test "a store that does not exist yet is empty, except to the file listing" {
+    let d = disk([])
+    d.exists = .Missing
+    d.dirs = .Missing
+    d.files = .Missing
+    d.has = .Missing
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(move d), Viewer.Open, server.Gate.Open, TestApp } {
+        assert ask("GET", "") == r#"200 {"databases":[],"count":0}"#
+        assert ask("GET", "/a") == r#"404 {"error":"Database 'a' not found"}"#
+        assert ask("GET", "/a/measurements").starts_with("404 ")
+        assert ask("POST", "", r#"{"name":"a"}"#).starts_with("201 ")
+    }
+    // The store vanished between the two listings: only then does the second one matter.
+    let late = disk(["demo/m/a.parquet"])
+    late.files = .Missing
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(move late), Viewer.Open, server.Gate.Open, TestApp } {
+        assert ask("GET", "") == r#"500 {"error":"Failed to list databases: NoSuchBucket: no bucket"}"#
+    }
+}
+
+test "storage failures" {
+    let marker = disk(["ghost/m/", "demo/m/a.parquet"])
+    marker.exists = .Broken
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(move marker), Viewer.Open, server.Gate.Open, TestApp } {
+        // A database that cannot be checked is listed.
+        assert ask("GET", "").contains(r#"{"name":"ghost","measurement_count":0}"#)
+        assert ask("GET", "/demo") == r#"500 {"error":"Failed to check database"}"#
+        assert ask("GET", "/demo/measurements") == r#"500 {"error":"Failed to check database"}"#
+        assert ask("POST", "", r#"{"name":"x"}"#) == r#"500 {"error":"Failed to check if database exists"}"#
+    }
+    let files = disk(["demo/m/a.parquet"])
+    files.files = .Broken
+    files.write = .Broken
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(move files), Viewer.Open, server.Gate.Open, TestApp } {
+        let listing = ask("GET", "")
+        assert listing.starts_with(r#"500 {"error":"Failed to list databases: open \u003cpath\u003e gone"#) && !listing.contains("/data")
+        assert ask("POST", "", r#"{"name":"x"}"#).starts_with(r#"500 {"error":"Failed to create database: open /data/x: gone"#)
+    }
+    let dirs = disk(["demo/.arc-database"])
+    dirs.dirs = .Broken
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(move dirs), Viewer.Open, server.Gate.Open, TestApp } {
+        for path in ["/demo", "/demo/measurements"] {
+            let answer = ask("GET", path)
+            assert answer.starts_with(r#"500 {"error":"Failed to list measurements: open \u003cpath\u003e gone"#) && !answer.contains("/data")
+        }
+    }
+    let has = disk(["demo/m/a.parquet"])
+    has.has = .Broken
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(move has), Viewer.Open, server.Gate.Open, TestApp } {
+        assert ask("GET", "/demo/measurements") == r#"500 {"error":"Failed to check database"}"#
+    }
+}
+
+test "a tenant who may read no measurement of a database still finds it" {
+    // No marker: only its files say that it exists, and the tenant may read none of them.
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(disk(["demo/secrets/a.parquet"])), Viewer.Tenant, server.Gate.Open, TestApp } {
+        assert ask("GET", "/demo/measurements") == r#"200 {"database":"demo","measurements":[],"count":0}"#
+        assert ask("GET", "/demo") == r#"200 {"name":"demo","measurement_count":0}"#
+        assert ask("GET", "") == r#"200 {"databases":[{"name":"demo","measurement_count":0}],"count":1}"#
+    }
+}
+
+test "directories of deleted databases are checked and left out" {
+    let keys: Vec<str> = [if i % 10 == 3 { "db${i + 100}/.arc-database" } else { "db${i + 100}/m/" } for i in 0..50]
+    keys.push("odd/.foo")
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(disk(keys)), Viewer.Open, server.Gate.Open, TestApp } {
+        let answer = ask("GET", "")
+        for name in ["db103", "db113", "db123", "db133", "db143"] { assert answer.contains("\"$name\"") }
+        // An object store lists dot-named files, and one of them is enough.
+        assert answer.contains(r#"{"name":"odd","measurement_count":0}],"count":6}"#)
+    }
+}
+
+test "a tenant sees only what it may read" {
+    let keys: Vec<str> = ["demo/cpu/a.parquet", "demo/secrets/a.parquet", "other/cpu/a.parquet", "demo/.arc-database"]
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(disk(keys)), Viewer.Tenant, server.Gate.Open, TestApp } {
+        assert ask("GET", "") == r#"200 {"databases":[{"name":"demo","measurement_count":1}],"count":1}"#
+        assert ask("GET", "/demo") == r#"200 {"name":"demo","measurement_count":1}"#
+        assert ask("GET", "/demo/measurements") == r#"200 {"database":"demo","measurements":[{"name":"cpu"}],"count":1}"#
+        assert ask("GET", "/other") == r#"403 {"error":"access denied: no read permission for database 'other'"}"#
+        // The refusal comes before any look at storage: it does not tell whether the database exists.
+        assert ask("GET", "/nope").starts_with("403 ")
+        // A malformed or reserved name is answered before the grants.
+        assert ask("GET", "/.x").starts_with("400 ")
+        assert ask("GET", "/_x").starts_with("404 ")
+    }
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(disk(keys)), Viewer.Down, server.Gate.Open, TestApp } {
+        assert ask("GET", "") == r#"503 {"error":"Permission store unavailable; retry later"}"#
+    }
+}
+
+test "name rules" {
+    let long = "a"
+    while long.len() < 250 { long.push("c") }
+    assert is_safe_segment(long)
+    long.push("c")
+    assert !is_safe_segment(long)
+    for bad in ["", ".", "..", ".x", "a/b", "a\\b", "a\0b"] { assert !is_safe_segment(bad) }
+    assert is_safe_segment("9 lead*é")
+}
+
+test "who may call each route" {
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(disk(["demo/.arc-database"])), Viewer.Open, Tokens, TestApp } {
+        for (method, path) in [("GET", ""), ("POST", ""), ("GET", "/demo"), ("GET", "/demo/measurements")] {
+            assert ask(method, path).starts_with("401 ")
+            let r = send(method, "/api/v1/databases$path", "Authorization: reader\r\n", "{}")
+            assert r.status == if method == "POST" { 403 } else { 200 }
+        }
+        // The administrator gets as far as the body.
+        assert send("POST", "/api/v1/databases", "Authorization: admin\r\n", "{}").status == 400
+    }
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(disk(["demo/.arc-database"])), Viewer.Closed, server.Gate.Open, TestApp } {
+        // Before the check of the name.
+        for path in ["/demo", "/.x", "/demo/measurements", "/.x/measurements"] { assert ask("GET", path) == r#"403 {"error":"no"}"# }
+        assert ask("GET", "").starts_with("200 ")
+    }
+}
+
+test "HEAD and wrong methods" {
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(disk(["demo/m/a.parquet"])), Viewer.Open, server.Gate.Open, TestApp } {
+        assert send("HEAD", "/api/v1/databases/demo", "", "").status == 200
+        assert send("PUT", "/api/v1/databases/demo", "", "").status == 405
+        assert send("POST", "/api/v1/databases/demo", "", "").status == 405
+    }
+}
+
+// Recorded from Go Arc at 047188b2.
+test "create refuses a body as Go Arc does" {
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(disk([])), Viewer.Open, server.Gate.Open, TestApp } {
+        assert ask("POST", "", r#"{"name":5}"#) == r#"400 {"error":"Invalid request body: json: cannot unmarshal number into Go struct field CreateDatabaseRequest.name of type string"}"#
+        assert ask("POST", "", "[]") == r#"400 {"error":"Invalid request body: json: cannot unmarshal array into Go value of type api.CreateDatabaseRequest"}"#
+        assert ask("POST", "", "") == r#"400 {"error":"Invalid request body: unexpected end of JSON input"}"#
+        assert ask("POST", "", r#"{"name":"a"}"#, "text/plain") == r#"400 {"error":"Invalid request body: Unprocessable Entity"}"#
+        assert ask("POST", "", r#"{"name":"a"}"#, "") == r#"400 {"error":"Invalid request body: Unprocessable Entity"}"#
+        assert ask("POST", "", "null") == r#"400 {"error":"Database name is required"}"#
+        assert ask("POST", "", r#"{"name":"x","NAME":"q3"}"#, "application/json; charset=utf-8").starts_with(r#"201 {"name":"q3","#)
+        assert ask("POST", "", "name=q4", "application/x-www-form-urlencoded").starts_with(r#"201 {"name":"q4","#)
+    }
+}
+
+test "answers are JSON in Go's format" {
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(disk([])), Viewer.Open, server.Gate.Open, TestApp } {
+        let r = send("GET", "/api/v1/databases/a&b", "", "")
+        assert r.content_type == "application/json"
+        // The name is what the client sent, not decoded.
+        assert ask("GET", "/%64emo") == r#"404 {"error":"Database '%64emo' not found"}"#
+        assert ask("GET", "/a&b") == r#"404 {"error":"Database 'a\u0026b' not found"}"#
+    }
+}
