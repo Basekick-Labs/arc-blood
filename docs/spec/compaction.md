@@ -217,6 +217,22 @@ Before merging, read each file's min/max time. If any row is outside the partiti
 ### 6.5 Publishing
 Local: chmod 0600, fsync, rename into the storage root, fsync the directory. Falls back to a streamed copy when rename is impossible (other filesystem). A failed upload deletes the manifest.
 
+### 6.6 The job in the port
+
+`run_job(spec, db)` returns a `JobReport` and never fails: the outcome says how the job ended, and `notes` holds what the caller should log. It is for local storage and without removal of repeated rows so far.
+
+- The caller holds off every other job, DELETE and recovery on these files. The job checks what it can:
+  - A file that an unfinished job owns ends the job as `Held`. Such a job must not be tried again with fewer files.
+  - Every input must still be the same file, by id, size and time of change, just before the manifest is written.
+  - The output must not exist yet.
+- Only files that were read are in the manifest, and only those are deleted. Corrupt files, and files whose key can never be valid, stay.
+- A failed publish keeps the manifest, whatever storage shows afterwards, and `Failed.published` is true. The next recovery settles it.
+- After the copy or move, the size in storage must be the size of the local file.
+- `db` must have `TimeZone` UTC and `enable_geoparquet_conversion` false, or the job fails: other settings would write other times and types.
+- A key that is in the list twice is read once.
+- On the same inputs (300,000 rows, text and timestamp times, missing and nested columns, a corrupt file, sorted by tag and time) the output had the same bytes as Go Arc's, and the same files were left.
+- Open: the hold itself (section 11) comes with the manager, the child process with slice 5.
+
 ## 7. Crash recovery [O unless marked]
 
 Manifest at `_compaction_state/{tier}/{db}/{jobID}.json`, mode 0600, 2-space indent, fields in this order:
