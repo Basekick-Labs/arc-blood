@@ -85,8 +85,8 @@ Without `status` there is only the live half, for cases that need something a re
 | `capture` | `{ tok = "token" }`: keep a member of the JSON answer as `${tok}` |
 | `normalise` | `{ "tokens.*.last_used_at" = "now_any" }`: extra masks for this step. A list of exact values instead of a kind accepts any of them, for the few answers that depend on Go map order |
 | `restart` | `"term"` or `"kill"`, then start again in the same directory |
-| `object` | put objects in the bucket: `{ "s/cpu/notes.txt" = "text" }`, or many: `{ "s/{}.txt" = 1100 }`. Needs `s3` |
-| `copy` | copy every object whose key starts with the first text to the same key with the second text in its place: `["in/s/", "other/s/"]`. Needs `s3` |
+| `object` | put objects in the bucket, or files in `data/arc`: `{ "s/cpu/notes.txt" = "text" }`, or many: `{ "s/{}.txt" = 1100 }`. |
+| `copy` | copy every object or file whose key starts with the first text to the same key with the second text in its place: `["in/s/", "other/s/"]`. |
 | `age` | `true`: stop, move the time in every data file's name back by two days, start. Compaction leaves young files alone. The mask shows it: `<flush-2d>` |
 | `wait` | seconds to wait before the request, for things a server does shortly after start |
 | `status` | what the author expects. `record` refuses an answer with another status, so a case cannot silently test something else |

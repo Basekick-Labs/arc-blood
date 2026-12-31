@@ -369,6 +369,9 @@ class Swap(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in (Path(tmp) / "_schema").rglob("*.parquet")), schema)
             clock = c.Clock([now])
             self.assertEqual(c.mask_stamp(name(now - c.AGED, "1234567890123456789_b1_daily.parquet"), clock), "a_<compacted-2d>_b1_daily.parquet")
+            rewritten = f"_rewrite_{int(now * 1e9)}.parquet"
+            self.assertEqual(c.mask_stamp(name(now, "123456789") + rewritten, c.Clock()), "a_<flush>_rewrite_<nanos>.parquet")
+            self.assertEqual(c.mask_stamp("a_rewrite_1700000000000000000.parquet", c.Clock()), "a_rewrite_1700000000000000000.parquet")
             two = c.Clock([now, now - c.AGED], stored={"x"})      # a recording exactly two days old
             self.assertEqual(c.mask_stamp(name(now - c.AGED, "123456789.parquet"), two), "a_<flush-2d>.parquet")
             self.assertEqual(c.mask_stamp(name(now, "123456789.parquet"), clock), "a_<flush>.parquet")

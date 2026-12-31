@@ -116,7 +116,7 @@ KINDS = {
     "number": lambda v, raw, *_: bool(_NUM.fullmatch(raw)) and float(raw) > 0,
     "text": lambda v, *_: isinstance(v, str) and v != "",
     "ms": lambda v, raw, *_: raw.isdigit() and _number(0, 60000)(v, raw),
-    "data_file": lambda v, raw, _, clock: bool(re.fullmatch(r"\w+_<flush>\.parquet", mask_stamp(v, clock))),
+    "data_file": lambda v, raw, _, clock: bool(re.fullmatch(r"\w+_<flush>(_rewrite_<nanos>)?\.parquet", mask_stamp(v, clock))),
     "file_mb": lambda v, raw, _, clock: bool(_NUM.fullmatch(raw)) and float(raw) * 1048576 in clock.sizes,
     "token": _rx(r"[A-Za-z0-9_\-]{43}="),           # 32 random bytes, base64url
     "cq_id": _rx(r"cq-exec-[0-9a-f]{8}"),
@@ -489,7 +489,10 @@ def mask_stamp(name, clock):
                 if at.near(t + n * AGED):
                     return f"_<{'flush' if len(m[2]) == 9 else 'compacted'}{f'-{2 * n}d' if n else ''}>"
         return m[0]
-    return FLUSH_STAMP.sub(sub, name)
+    def rewritten(m):
+        near = at.near(int(m[1]) / 1e9)
+        return "_rewrite_<nanos>" if near else m[0]
+    return re.sub(r"_rewrite_(\d{19})(?=\.parquet$)", rewritten, FLUSH_STAMP.sub(sub, name))
 
 
 Q = lambda s: "'" + str(s).replace("'", "''") + "'"
@@ -670,8 +673,6 @@ def load_cases(patterns):
                     if "${" in s["prom"]:
                         sys.exit(f"{where}: no variables in prom, whose lengths are fixed before they are filled in")
                     remote_write(json.loads(s["prom"]))
-                if ({"object", "copy"} & set(s)) and "s3" not in c:
-                    sys.exit(f"{where}: object and copy need s3")
                 if set(s) - STEP_KEYS:
                     sys.exit(f"{where}: unknown step keys {sorted(set(s) - STEP_KEYS)}")
                 up = s.get("upload", {"text": ""})
@@ -812,6 +813,25 @@ class Mismatch(Exception):
     """The step's own `status` did not hold: the case does not test what it says."""
 
 
+class Folder:
+    """The local storage directory, for the steps that also work on a bucket."""
+    def __init__(self, root):
+        self.root = root
+
+    def call(self, _, key, body, headers=None):
+        p = self.root / key
+        p.parent.mkdir(0o700, parents=True, exist_ok=True)
+        p.write_bytes(body)
+        p.chmod(0o600)
+
+    def copy(self, source, target):
+        keys = [k for p in sorted(self.root.rglob("*")) if p.is_file() and (k := str(p.relative_to(self.root))).startswith(source)]
+        if not keys:
+            raise OSError(f"no file starts with {source!r}")
+        for k in keys:
+            self.call("PUT", target + k[len(source):], (self.root / k).read_bytes())
+
+
 def run_steps(engine, steps, variables, rig, strict, since=None):
     out = []
     subst = lambda s: re.sub(r"\$\{(\w+)\}", lambda m: str(variables.get(m[1], m[0])), s)
@@ -825,11 +845,12 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
             continue
         time.sleep(step.get("wait", 0))
         if "object" in step or "copy" in step:
+            store = engine.bucket or Folder(Path(rig) / "data/arc")
             if "copy" in step:
-                engine.bucket.copy(*step["copy"])
+                store.copy(*step["copy"])
             for key, text in step.get("object", {}).items():
                 for i in range(text if isinstance(text, int) else 1):
-                    engine.bucket.call("PUT", key.replace("{}", str(i)), b"x" if isinstance(text, int) else text.encode(), headers={"content-type": "text/plain"})
+                    store.call("PUT", key.replace("{}", str(i)), b"x" if isinstance(text, int) else text.encode(), headers={"content-type": "text/plain"})
             out.append({"bucket": {k: step[k] for k in ("copy", "object") if k in step}})
             continue
         method, path, headers, body = build_request(step)
@@ -870,6 +891,8 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
                 except (ValueError, KeyError, IndexError, TypeError):
                     pass                            # the diff reports the body
             body_rec["body"] = normalise_json(text, step.get("normalise", {}), clock)
+            if r.status >= 400:                     # an error text may name a data file
+                body_rec["body"] = mask_stamp(body_rec["body"], clock)
         rec["response"] = {
             "status": r.status, "reason": r.reason,
             "headers": sorted([k, v] for k, v in r.headers if k not in IGNORED_HEADERS),
