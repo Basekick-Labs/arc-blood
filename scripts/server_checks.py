@@ -41,9 +41,8 @@ class Server:
         self.port = int(self.process.stderr.readline().split()[1])
         self.lines = []
         self.signalled = False
-        threading.Thread(target=self._read, daemon=True).start()
-        if not silent_log:
-            threading.Thread(target=self._read_log, daemon=True).start()
+        self.readers = [threading.Thread(target=f, daemon=True) for f in ([self._read] if silent_log else [self._read, self._read_log])]
+        [t.start() for t in self.readers]
 
     def _read(self):
         for line in self.process.stderr:
@@ -104,6 +103,8 @@ class Server:
         except subprocess.TimeoutExpired:
             self.process.kill()
             code = "none, it hung"
+        # Its last lines may still be on their way to `lines`.
+        [t.join(10) for t in self.readers]
         ok(f"{name}: exit code {want}", code == want, code)
 
 
@@ -1125,10 +1126,6 @@ def tls_only():
         pass
     grown = s.memory_mb() - before
     ok("what follows a broken answer does not pile up", grown < 15, grown)
-    c = Records(s.port)
-    c.write(b"POST /echo HTTP/1.1\r\nHost: x\r\nX-Api-Key: good\r\nContent-Length: 20000\r\nConnection: close\r\n\r\n", *[b"%d" % (i % 10) for i in range(20000)])
-    c.push()
-    ok("a body with one byte in each record", c.rest()[0].endswith(b"0123456789" * 2000))
     c = Client(s.port)
     c.request("/drip/1", version="1.0")
     ok("a whole one over HTTP/1.0 has", c.rest()[1] == "closed")
@@ -1197,7 +1194,47 @@ def has_ipv6():
         return False
 
 
-PARTS = [requests, refusals, unknown_callers, counts, browsers, threads, times, workers, streams, log_lines, fairness, shutdown, limits, tls_only]
+def tls_bodies():
+    """Bodies in small records, whole and cut off. A handler may never get a part of one as if it were all."""
+    if not TLS:
+        return
+    head = b"POST /echo HTTP/1.1\r\nHost: x\r\nX-Api-Key: good\r\nContent-Length: 20000\r\nConnection: close\r\n\r\n"
+    body = b"0123456789" * 2000
+
+    def send(s, count, end=""):
+        """The status, whether the body came back whole, and all there is to say about it."""
+        c = Records(s.port)
+        start = time.time()
+        c.write(head, *[body[i:i + 1] for i in range(count)])
+        if end == "goodbye":
+            c.say_goodbye()
+        made = time.time() - start
+        c.push()
+        if end == "closed side":
+            c.socket.shutdown(socket.SHUT_WR)
+        data, how = c.rest()
+        about = f"{len(data)} bytes, {data[:40]!r}, end: {how}, records made in {made:.2f} s, answered after {time.time() - start:.2f} s, log: {s.lines[-3:]}"
+        return data[9:12], data.endswith(b"\r\n\r\n" + body), about
+
+    # Making the records takes this client seconds when the other parts keep it busy, so the time to read is long.
+    s = Server(read=60000, idle=60000)
+    status, whole, about = send(s, 20000)
+    ok("a body with one byte in each record", status == b"200" and whole, about)
+    for end in ["goodbye", "closed side"]:
+        for count in [0, 10000, 19999]:
+            status, _, about = send(s, count, end)
+            ok(f"{count} of 20000 bytes and then a {end}: 400", status == b"400", about)
+    s.stop("bodies over TLS")
+    s = Server(read=700)
+    c = Records(s.port)
+    c.write(head, body[1:])
+    c.push()
+    data, how = c.rest()
+    ok("a body that is one byte short when the time is over: 408", data[9:12] == b"408", (data[:60], how, s.lines[-3:]))
+    s.stop("a late body over TLS")
+
+
+PARTS = [requests, refusals, unknown_callers, counts, browsers, threads, times, workers, streams, log_lines, fairness, shutdown, limits, tls_only, tls_bodies]
 BINARY = os.path.abspath(sys.argv[1])
 CHOSEN = [a for a in sys.argv[2:] if a != "--tls"]
 CERTIFICATES = tempfile.mkdtemp() if "--tls" in sys.argv else ""
