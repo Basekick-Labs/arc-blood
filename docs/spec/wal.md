@@ -80,7 +80,7 @@ Differences from Go:
 
 | Case | Go | Here |
 |---|---|---|
-| `wal.recovery_batch_size` | the most rows in one call | no effect: `Replay` gets a whole entry and splits it by measurement |
+| `wal.recovery_batch_size` | recovery splits a row entry into calls of so many rows | `Replay` gets the whole entry and splits it; the key belongs to its implementation |
 | The buffer cannot take rows for now | a failed attempt; three of those set the file aside | the file is kept, and that is no attempt |
 | Files younger than 5 s | left out by the maintenance | not needed: the list is made under the lock of the active file |
 | The count of attempts cannot be read | the pass ends, and later files wait | the count starts again, with a warning |
