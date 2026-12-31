@@ -279,13 +279,12 @@ The pool opens all its connections at the start, so `arc_db_connections_open` is
 - `/query/:measurement` and the estimate go the way of every other statement: the text that runs is the one that is checked. An estimate is wrapped before that check. The `where` of a measurement can hold a query of its own, and each table in it needs the permission.
 - `/measurements` lists an object store too, where Go answers with an empty list **[diff]**. When storage fails for one database or measurement, the whole answer is an error; Go leaves it out or says that it has no files **[diff]**. `query.timeout` holds here too **[diff]**.
 - The schema route reads the stored anchor each time and never writes one. On a volume that does not tell some spellings apart, a name in another spelling than the stored one is a 400, or a 404 when only the anchor is left; Go shows the columns **[diff]**.
-- `schema/rebuild` is not ported: it checks the names and `query.stable_schema`, and answers 503 `Schema rebuild is unavailable on this node`, which is Go's text for a node without a rebuild queue **[diff]**.
 - All of these routes are under the rule for too many requests. An estimate is a 503 also while a compaction manifest is unreadable, and when a file is removed while it runs **[diff]**. Any other DuckDB error stays a 200.
 - An estimate of a PIVOT without an IN list is refused in a 200: such a statement can be checked only when it is the whole text **[diff]**.
 - Counters: `/query/:measurement` counts as a query. The other routes count no request and no success. Every refusal of an estimate counts as an error, except for the freshness header, which has its own counter as in Go; Go leaves out some, such as a statement that is not allowed **[diff]**. A refused listing counts as an error, the schema route never counts.
 - Neither an estimate nor a HEAD request is in the list of running queries, as in Go.
 
-Not yet: the transform cache, cold storage, profile, freshness, slow-query log, governance's row cap, and the hooks of section 10.
+Not yet: `schema/rebuild`, the transform cache, cold storage, profile, freshness, slow-query log, governance's row cap, and the hooks of section 10. Until the rebuild is there, its route checks the names and `query.stable_schema` and then answers 503 `Schema rebuild is unavailable on this node`, Go's text for a node without a rebuild queue.
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
 
