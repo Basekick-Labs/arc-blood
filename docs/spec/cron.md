@@ -7,11 +7,11 @@
 - Five fields. No seconds, no descriptors, and Sunday is 0 only.
 - When neither day field has `*` or `?`, a day matches if either field does. A step above 1 removes that mark, so `0 3 */2 * mon` runs on odd days **and** on Mondays.
 - `N/step` runs from `N` to the end of the range. A step may be larger than the range: `*/90` is `0`.
-- Empty list items are skipped, so `,` is accepted and never fires.
+- Empty list items are skipped, so `,` is accepted as a field without values. In the minute, hour or month field it never fires. In a day field it leaves the choice to the other one: `0 3 , * mon` runs on Mondays.
 - `?` is the same as `*` in every field.
 - `TZ=Zone ` or `CRON_TZ=Zone ` sets the zone. An empty name is UTC, and `Local` is the server's zone.
-- The search stops after five years, so `0 0 30 2 *` parses and never fires.
-- Error texts are robfig's, because startup errors and logs show them.
+- The search ends with the fifth calendar year after the start, so `0 0 30 2 *` parses and never fires. `0 0 29 2 *` finds nothing after 2096-02-29, because 2100 is not a leap year.
+- Error texts are robfig's, because startup errors and logs show them. The exceptions are in the table below.
 
 Around daylight-saving changes the search follows robfig step by step. A local time that does not exist is skipped that day; one that occurs twice can fire twice.
 
@@ -19,21 +19,27 @@ Around daylight-saving changes the search follows robfig step by step. A local t
 
 - `load(expr, local)` parses, and reads a named zone from the system.
 - `parse(expr, local) { name => ... }` is the same without file access.
-- `Schedule.next(after, local) -> Option<Fire>`: `Fire` has the Unix seconds and the offset of the server's zone at that moment. `.None` means it never fires; Go returns the zero time.
+- `Schedule.next(after, local) -> Option<Fire>`: `Fire` has the Unix seconds and the offset of the server's zone at that moment. `.None` means that the search found nothing; Go returns the zero time.
 - `local_zone()` is the server's zone: `TZ`, else `/etc/localtime`, else UTC.
 
 ## Differences from Go Arc
 
 | Difference | Reason |
 |---|---|
-| `TZ=UTC` with nothing after it is refused. Go slices out of range and crashes. | A crash is not worth copying. |
+| `TZ=UTC` with nothing after it is refused with the text `time zone prefix without a schedule`. | robfig has no error for it. |
+| A zone that skips a whole calendar day (Pacific/Apia, 2011-12-30) moves the search to the next day. | robfig's search does not advance there. |
+| Zone names with a `.` or an empty part (`./UTC`, `Asia//Tokyo`) are unknown zones. In `TZ`, that means UTC. | Blood's `time` package refuses them. |
+| A zone name that is a folder or not a zone file gives `unknown time zone`. Go names the exact problem. | `time.load_system` does not tell them apart. |
+| Zone files over 1 MiB are refused. Go's limit is 10 MiB. | Real ones are a few kilobytes. |
+| Names of months and days ignore case for ASCII letters only. | Go also accepts `FRİ`. |
+| A zone prefix, a non-breaking space and then a descriptor give the error for the number of fields. | Both refuse it. |
 | Zones are read from `/usr/share/zoneinfo` only. Go also tries `ZONEINFO`, three other system folders and its own installation. | Blood's `time` package reads that folder. Linux distributions and macOS use it. |
 | Zone files with leap seconds (`right/...`) are refused. | Blood's `time` package does not read them. |
 | `,` returns "never" at once. Go searches five years of minutes first. | Same result. |
 
 ## Tests
 
-`pkg/cron/robfig_tests.blood` holds robfig's own results: 30 expressions, 8 zones and 9 start times, and 33 refused expressions. This program printed them (`zone|start|expression|result`); the test file has them grouped.
+`pkg/cron/robfig_tests.blood` holds robfig's own results: 30 expressions, 8 zones and 9 start times, and 33 refused expressions. `MORE` in the same file has 34 further cases from robfig. This program printed them (`zone|start|expression|result`); the test file has them grouped.
 
 ```go
 // Prints robfig/cron v3.0.1 results: zone|after|expr|unix offset, "never", or an error.
