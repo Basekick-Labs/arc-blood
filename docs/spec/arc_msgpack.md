@@ -202,7 +202,7 @@ Changing int to float or string is accepted **[O]**.
 | `server.max_payload_size` | `1GB` (0 or less: the default) | raw and decompressed cap |
 | `ingest.max_write_bytes_in_flight` | `0` (off); `auto` = memory limit / 32, at least 1 MiB | shared admission budget |
 | `ingest.write_admission_wait_ms` | 1000 | wait for that budget |
-| `ingest.decimal_columns`, `ingest.default_decimal_columns` | empty | any value turns the typed decoders off. **Missing in the port**; it behaves as with the default |
+| `ingest.decimal_columns`, `ingest.default_decimal_columns` | empty | any value turns the typed decoders off, see `ingest.md`, section 5b |
 | `ingest.wait_visible_enabled` | false | `x-arc-wait: visible` |
 
 Empty cells: refuse when `cells - filled + unused reservation > max(4*2^20, 8*filled)` (lp_typed.go:413),
