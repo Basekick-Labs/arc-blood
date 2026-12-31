@@ -41,9 +41,8 @@ class Server:
         self.port = int(self.process.stderr.readline().split()[1])
         self.lines = []
         self.signalled = False
-        threading.Thread(target=self._read, daemon=True).start()
-        if not silent_log:
-            threading.Thread(target=self._read_log, daemon=True).start()
+        self.readers = [threading.Thread(target=f, daemon=True) for f in ([self._read] if silent_log else [self._read, self._read_log])]
+        [t.start() for t in self.readers]
 
     def _read(self):
         for line in self.process.stderr:
@@ -104,6 +103,8 @@ class Server:
         except subprocess.TimeoutExpired:
             self.process.kill()
             code = "none, it hung"
+        # Its last lines may still be on their way to `lines`.
+        [t.join(10) for t in self.readers]
         ok(f"{name}: exit code {want}", code == want, code)
 
 
