@@ -6,12 +6,13 @@
     python3 pkg/compaction_crash/crash.py target/compaction_crash steps          # at the 1st, 2nd, ... disk call
     python3 pkg/compaction_crash/crash.py target/compaction_crash frozen         # hangs there, and its server dies
     python3 pkg/compaction_crash/crash.py target/compaction_crash late           # hangs there until the time limit
+    python3 pkg/compaction_crash/crash.py target/compaction_crash reads          # what a query sees meanwhile
     python3 pkg/compaction_crash/crash.py target/compaction_crash ends           # signals, limits, a dead server
     python3 pkg/compaction_crash/crash.py target/compaction_crash child 100 1    # at random moments, seed 1
     python3 pkg/compaction_crash/crash.py target/compaction_crash server 100 1   # the server, with a new one at once
 
 TEMP_ROOT puts the temporary directory elsewhere, such as on another file system. CI runs the
-first four.
+first five.
 A kill does not lose what the system holds in memory: recovery_tests.blood simulates a power loss.
 """
 import collections, fcntl, glob, json, os, random, select, shutil, signal, subprocess, sys, tempfile, time
@@ -138,6 +139,23 @@ def frozen(seed_dir, total):
     assert len(seen) >= 5, dict(seen)
     print('every disk call up to %d' % (at - 1))
 
+def rows_read(out):
+    return [l.split()[1:4] for l in out.splitlines() if l.startswith('read ')]
+
+def reads(seed_dir, total):
+    """A query sees every row once while the child hangs in a disk call, and after it was killed there."""
+    at = 0
+    while True:
+        at += 1
+        c = Case(seed_dir, total)
+        out = c.run(c.temp(), CRASH_AT=at, CRASH_WAIT=c.dir + '/hangs', READ=1); c.check(True); c.drop()
+        if len(rows_read(out)) == 1: break
+        c = Case(seed_dir, total); c.run(c.temp(), CRASH_AT=at); w = c.window(); seen[w] += 1
+        after = c.run(c.temp(), READ=1); c.check(True); c.drop()
+        for o in (out, after): assert all(r == [str(total)] * 2 + ['sure=true'] for r in rows_read(o)), (at, w, o)
+    assert len(seen) >= 5, dict(seen)
+    print('every disk call up to %d' % (at - 1))
+
 def late(seed_dir, total):
     """The time limit passes while the child hangs in a disk call, so the server kills it there."""
     at = 1; limit = 400
@@ -241,9 +259,9 @@ def alive(pid):
 
 base = tempfile.mkdtemp(prefix='compaction-seed-')
 try:
-    files, rows = (6, 200) if MODE in ('steps', 'frozen', 'late') else (40, 40000)
+    files, rows = (6, 200) if MODE in ('steps', 'frozen', 'late', 'reads') else (40, 40000)
     make(base + '/data', files, rows)
-    dict(steps=steps, frozen=frozen, late=late, ends=ends).get(MODE, random_kills)(base + '/data', files * rows)
+    dict(steps=steps, frozen=frozen, late=late, reads=reads, ends=ends).get(MODE, random_kills)(base + '/data', files * rows)
     for w, n in sorted(seen.items()): print('%5d  %s' % (n, w))
     print('ok')
 finally:

@@ -178,12 +178,12 @@ Optional: `error`, `misfiled_inputs`, `manifest_path`. The parent adds `metrics`
 - **The child keeps `{storage}/.compaction-jobs.lock` locked (shared) while it runs.** The kernel frees the lock when it ends in any way. It is next to the data because the temporary directory can be another one after a restart.
 - **A stop** is SIGTERM, SIGINT, or, with `stop_at_eof`, the end of the input, which means that the parent is gone. It is heeded during the merge and before the manifest is written, and the outcome is `stopped`. After that the job goes on to its end.
 - **The parent kills the child** (SIGKILL) at the time limit or when it is told to stop. The limit also counts while the child does not read its request. That is not a failure to retry: the outcome is `Stopped`, or `Failed` with `open` when a manifest is there.
-- **After any end without a result the parent looks at storage.** If there is a manifest of this job or for one of its files, or storage cannot say, the job is `open`: its output may be there. An open job is never split or tried again before recovery. Without a manifest and without any of the files, the job had finished: the outcome is `Merged`, with the output and the sizes unknown. The parent then removes the job's temporary directory.
+- **After any end without a result the parent looks at storage.** If there is a manifest of this job or for one of its files, or storage cannot say, the job is `open`: its output may be there. An open job is never split or tried again before recovery. Without a manifest and without any of the files, the job had finished: the outcome is `Merged`, and the byte counts of the inputs are missing. The parent then removes the job's temporary directory.
 - `run_split` splits as section 8 says, under one hold for all parts. It ends at the first job that failed for good, was stopped, was held or is open.
 
 **When the server dies and its child does not.** The hold in `FileLocks` died with the server. So a new server gives no hold, to anyone, until the lock file was free once. Recovery, jobs, DELETE and retention wait for the old child this way, and get `Busy` when it takes longer than they can wait. A child that hangs for ever blocks them for ever, and has to be killed by hand (`arc compact --job-stdin` in the list of processes); the reason in `Busy` names it. Two servers on one storage are not supported. Neither is a network file system without `flock`.
 
-Kills are tested on a real child in `pkg/compaction_crash`: at each call that writes, syncs, renames or removes a file; and with a child that hangs in each of them until its server dies or its time is over. Every row is counted afterwards. CI runs these. Kills at random moments, which also hit DuckDB's own writes, are run by hand.
+Kills are tested on a real child in `pkg/compaction_crash`: at each call that writes, syncs, renames or removes a file; and with a child that hangs in each of them until its server dies or its time is over. Every row is counted afterwards, and also as a query sees it: while the child hangs, and after a kill before recovery. CI runs these. Kills at random moments, which also hit DuckDB's own writes, are run by hand.
 
 ## 6. The job
 
@@ -346,7 +346,56 @@ Role gate and compactor lease (503 bodies `A/compaction.go:100-116`, plus `role_
 - It works within one process and is empty after a restart. So whoever rewrites or deletes files also asks `unfinished_files(prefix)`, once it has the hold, and leaves the files alone when that names one of them or fails. It names what crashed jobs left for recovery, and fails when a manifest of that database cannot be parsed or names no usable files.
 - That failure ends when recovery parks the manifest. A broken manifest directly under `_compaction_state/` belongs to no database: it fails the call for all of them until a recovery without a list of databases parks it.
 
-- Query and Iceberg: `OpenJobs.ExcludedFor(prefix)`, `Open(prefix)`, `Generation()`. Must be filled from surviving manifests **before** the first query (`cmd/arc/main.go:4421`), else interrupted jobs double count.
+**`OpenJobs`** tells queries which files to leave out while a job is not over. The app provides `OpenJobs.Live` once, also when compaction is off, since an earlier server can have left jobs. `OpenJobs.None` is for tests.
+
+- `view("db/measurement/")` gives an `OpenView`:
+  - `excluded`: storage keys. Once a job's output is in storage, these are its inputs, until `finish`. A file that the job was given but did not merge is not among them. When the output has another size than the manifest records and all inputs are there, it is the output, since recovery would delete it.
+  - `changes`: goes up when a job of the measurement is over.
+  - `refuse`: set when rows may count twice and nobody can tell which. The query answers 503 with this text. It ends by itself, and the log has the text once. The reasons: `sync` has not run yet, a manifest cannot be read (see below), or storage does not answer about a job's files. The first of these is not logged here: whoever waits for the hold logs the reason that `Busy` gives, and keeps trying.
+- A query takes the view before it runs, and again when DuckDB has read the last row. If they differ, it starts again. It also starts again when DuckDB misses a file, since a job deletes inputs that were listed before.
+- `is_open` says that an answer must not be cached. `generation` is for a cache of planned statements.
+- `run_in_child` calls `begin` and `finish`. It chooses the name of the output and sends it as `output_name`, so that queries know it before the file exists.
+- `sync(hold)` reads all manifests, at the start and after each recovery. It needs a hold because a child of an earlier server can still publish, and the first hold waits for such children. Until then queries of stored tables are refused. A child stops by itself soon after its server is gone, unless it hangs in a disk call.
+- `unread()` counts the manifests that cannot be read, for the metric `arc_compaction_open_jobs_unresolved`.
+
+Known limits:
+
+- **Long queries:** each job that ends in a measurement makes the queries that ran meanwhile start again. A query that takes longer than the time between two jobs can use up its tries and get a 503.
+- **Failed publishing:** when the disk fails while the output is published, storage can remove it again. A query that listed it in that moment has rows twice.
+- **Jobs by hand** (`arc compact`): a server does not know them. They only start while no hold exists, but a query can see their files twice.
+- **Open, before the server runs jobs:** the query unit has to use `OpenJobs`, a job has to wait with its deletes for the queries that began before its output was there, which ends the first limit, and a job by hand must be refused as long as a server runs.
+
+#### A manifest that cannot be read
+
+Nobody knows then whether an output and its inputs are both in storage. So queries that read these tables are refused, and compaction, DELETE and retention leave them alone. Everything else goes on.
+
+- **Which tables:** the file name contains the job's id, and with it the database and the measurement. Only that measurement is refused. With a name of another form, or a cut one, it is the whole database; when the manifests cannot be listed, it is every table.
+- `sync` tries each read three times, 20 ms apart. While something is unread, a query looks again, at most once a second. So it ends by itself.
+- The log has one error with the text that clients get, and one line when it is over.
+
+**First** make the file readable for the user that Arc runs as: its owner and mode, the mount, the disk. Nothing else is needed.
+
+**If the content is lost**, these steps put things right, unless the job was killed between the first and the last delete of its inputs, or the name does not tell which file it made. Then they say stop, and only a backup of the manifest or of the partition tells which files are still doubled.
+
+1. Stop Arc, and copy the partition's directory. Move files in the next steps, never delete them.
+2. The manifest's name is `{database}_{partition with _ for /}_{time}_b{n}.json`. In the directory of that partition (`PARTITION` below) look for files whose names end in `_b{n}_daily.parquet`, or `_b{n}_compacted.parquet` for a manifest under `hourly/`.
+   - Leave out files from before the job: the long number before `_b{n}` must not be lower than `{time}`.
+   - If the manifest's name has another form, or more than one file is left, stop.
+   - If none is left, the job had published nothing: go to step 4.
+3. Run this in DuckDB with that file as `OUTPUT`, spelled as DuckDB lists it:
+   ```sql
+   SET TimeZone = 'UTC';
+   CREATE TEMP TABLE a AS SELECT * REPLACE (COALESCE(TRY_CAST("time" AS TIMESTAMPTZ), make_timestamptz(TRY_CAST("time" AS BIGINT))) AS "time")
+     FROM read_parquet('PARTITION/**/*.parquet', union_by_name = true, hive_partitioning = false, filename = 'arc_file');
+   SELECT (SELECT count(*) FROM a WHERE arc_file = 'OUTPUT') AS in_output,
+          (SELECT count(*) FROM (SELECT * EXCLUDE (arc_file) FROM a WHERE arc_file = 'OUTPUT'
+             EXCEPT ALL SELECT * EXCLUDE (arc_file) FROM a WHERE arc_file <> 'OUTPUT')) AS only_there;
+   ```
+   - `in_output` is more than 0 and `only_there` is 0: move the output away. Every row stays. Only of rows that were sent twice, and are also in a later file, one copy can go.
+   - Both are the same and more than 0: no row is there twice, so all files stay.
+   - Anything else, or an error: stop.
+4. Move the manifest out of `_compaction_state/` and start Arc.
+
 - Query: a "compaction finished" callback to clear caches.
 - Iceberg: "measurement compacted" callback. Edge sync: eligibility check, consumed-inputs and output callbacks, namespace expander.
 
@@ -368,7 +417,7 @@ Role gate and compactor lease (503 bodies `A/compaction.go:100-116`, plus `role_
 - **JSON:** the shared encoder is `pkg/gocompat`.
 - **Cron:** `schedule` differs from robfig (`?`, `@daily`, Sunday as 7, day matching, `TZ=`), so the port has its own `pkg/cron`, with time zones read from the system. See `cron.md`.
 - **DuckDB:** each job opens its own database through `pkg/duckdb`, outside the query sandbox.
-- **OpenJobs**, agreed with the query unit: `excluded_for(prefix)`, `is_open(prefix)`, `generation()`. The prefix is `db/measurement/`, and keys are storage keys. `excluded_for` names a job's inputs only once its output is in storage, so `is_open` can be true while it returns nothing.
+- **OpenJobs**, agreed with the query unit: section 11.
 
 ## 13. Slices
 
