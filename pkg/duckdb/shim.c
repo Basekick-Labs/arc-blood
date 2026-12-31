@@ -176,7 +176,11 @@ static void block_signals(sigset_t *old) {
     pthread_sigmask(SIG_BLOCK, &s, old);
 }
 
-static bool describe(arc_result *r, duckdb_logical_type t, const char *name) {
+/* A type below this many others is written as DUCKDB_TYPE_INVALID without its children: the readers of
+   the description and of the vectors recurse. */
+#define MAX_NESTING 64
+
+static bool describe(arc_result *r, duckdb_logical_type t, const char *name, uint32_t depth) {
     if (!t || r->types.failed) return false;
     if (r->count == r->cap) {
         uint32_t cap = r->cap ? r->cap * 2 : 16;
@@ -186,7 +190,7 @@ static bool describe(arc_result *r, duckdb_logical_type t, const char *name) {
         r->cap = cap;
     }
     uint32_t at = r->count++;
-    node n = {.type = duckdb_get_type_id(t)};
+    node n = {.type = depth > MAX_NESTING + 1 ? DUCKDB_TYPE_INVALID : duckdb_get_type_id(t)};
     n.physical = n.type;
     uint8_t width = 0, scale = 0;
     uint32_t values = 0;
@@ -238,7 +242,7 @@ static bool describe(arc_result *r, duckdb_logical_type t, const char *name) {
             c = duckdb_struct_type_child_type(t, i);
             child = owned = duckdb_struct_type_child_name(t, i);
         }
-        bool ok = describe(r, c, child);
+        bool ok = describe(r, c, child, depth + 1);
         duckdb_destroy_logical_type(&c);
         duckdb_free(owned);
         if (!ok) return false;
@@ -305,7 +309,7 @@ static arc_result *run_prepared(duckdb_prepared_statement st, uint64_t *err) {
         idx_t n = duckdb_column_count(&r->r);
         for (idx_t i = 0; ok && i < n; i++) {
             duckdb_logical_type t = duckdb_column_logical_type(&r->r, i);
-            ok = describe(r, t, duckdb_column_name(&r->r, i));
+            ok = describe(r, t, duckdb_column_name(&r->r, i), 0);
             duckdb_destroy_logical_type(&t);
         }
         if (!ok) *err = text_new("Out of Memory Error: result types");

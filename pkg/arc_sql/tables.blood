@@ -19,7 +19,8 @@ pub struct Plan { pub texts: Vec<str>, pub reads: Vec<Read> }
 /// The database of a table without one, when the request names no database.
 const DEFAULT_DATABASE: str = "default"
 
-/// A quoted name that is not a valid identifier becomes this one, which no storage path accepts.
+/// A quoted name that is not a valid identifier becomes this one. No measurement has it, so it
+/// matches no file.
 const INVALID_NAME: str = ".arc-invalid-quoted-identifier"
 
 /// Stands for a table in the text between the passes. `validate` refuses it in statements.
@@ -58,6 +59,11 @@ pub fn plan(sql: str, database: str) -> Plan {
         qualifiers: std.BTreeMap.new(), aliases: std.BTreeMap.new(), bare: std.BTreeMap.new(), rewritten: std.BTreeMap.new(),
         reads: [],
     }
+    // `"a"` and `a` are one name in DuckDB, so a quoted one counts under what it stands for too.
+    for name in p.ctes.keys_cloned() {
+        let resolved = p.resolve(name.upper())
+        if resolved.valid { count(mut p.ctes, ascii_lower(resolved.text)) }
+    }
     p.collect_names(text, words)
     // Every pass writes a mark for each table, so that none reads what another one wrote.
     text = p.commas(text)
@@ -68,8 +74,11 @@ pub fn plan(sql: str, database: str) -> Plan {
     text = p.replace(text, from_tables(text, false))
     text = p.replace(text, join_tables(text, false))
     p.name_the_rest(text)
+    // In one go, because each call reads all masks. What comes back holds no mark: `validate` refuses
+    // NUL in the statement.
+    text = unmask(unmask_from_keywords(text, f.masks), m.masks)
     let texts: Vec<str> = []
-    for part in text.split("\0") { texts.push(unmask(unmask_from_keywords(part, f.masks), m.masks)) }
+    for part in text.split("\0") { texts.push(part.clone()) }
     let reads: Vec<Read> = []
     for found in p.reads { reads.push(found.read.clone()) }
     Plan { texts, reads }
@@ -356,7 +365,7 @@ fn word_at(sql: str, i: u64) -> (str, u64) {
     (ascii_lower(sql[i..j]), j)
 }
 
-/// The names of common table expressions, in lower case. `AS MATERIALIZED (` is not found, as in Go.
+/// The names of common table expressions, in lower case.
 fn cte_names(sql: str) -> std.BTreeMap<str, u64> {
     let names: std.BTreeMap<str, u64> = std.BTreeMap.new()
     if !has_word(ascii_lower(sql), "with") { return names }
@@ -394,7 +403,39 @@ fn cte_names(sql: str) -> std.BTreeMap<str, u64> {
 
 /// The first `)` at or after `from`. It is kept, so that many open lists do not each read to the end.
 @derive(Copy)
-struct Close { from: u64, at: u64 }
+struct Close {
+    from: u64
+    at: u64
+    /// The place that `as_list` was last asked about, plus one, and its answer.
+    asked: u64 = 0
+    list: Option<u64> = .None
+}
+
+/// Where the text of a common table expression starts, when `AS (` stands at `i`. The answer is
+/// kept: many open lists end at one `)`.
+fn Close.as_list(mut c: Close, sql: str, i: u64) -> Option<u64> {
+    if c.asked != i + 1 {
+        c.asked = i + 1
+        c.list = as_list(sql, skip_spaces(sql, i))
+    }
+    c.list
+}
+
+/// Past `AS (`, `AS MATERIALIZED (` or `AS NOT MATERIALIZED (` at `i`.
+fn as_list(sql: str, i: u64) -> Option<u64> {
+    let (keyword, end) = word_at(sql, i)
+    if keyword != "as" { return .None }
+    let open = skip_spaces(sql, end)
+    let (word, e) = word_at(sql, open)
+    if word == "not" {
+        let next = skip_spaces(sql, e)
+        let (second, s) = word_at(sql, next)
+        word = second
+        e = s
+    }
+    if word == "materialized" { open = skip_spaces(sql, e) }
+    if at(sql, open) == '(' { .Some(open + 1) } else { .None }
+}
 
 fn Close.after(mut c: Close, sql: str, i: u64) -> u64 {
     if i < c.from || i > c.at {
@@ -413,25 +454,23 @@ fn cte_at(sql: str, i: u64, mut close: Close) -> Option<(str, u64)> {
     if at(sql, j) == '(' {
         j = close.after(sql, j)
         if j == sql.len { return .None }
-        end = j + 1
-        j = skip_spaces(sql, end)
+        return if close.as_list(sql, j + 1) is .Some(text) { .Some((name, text)) } else { .None }
     }
     if j == end { return .None }
-    let (keyword, k) = word_at(sql, j)
-    let open = skip_spaces(sql, k)
-    if keyword == "as" && at(sql, open) == '(' { .Some((name, open + 1)) } else { .None }
+    if as_list(sql, j) is .Some(text) { .Some((name, text)) } else { .None }
 }
 
-/// A table name at `i`, or with `dotted` a database and a table.
+/// A table name at `i`, or with `dotted` a database and a table. A name with a character beyond ASCII
+/// is no measurement and stays, so that its first part is not read as one.
 fn table_at(sql: str, i: u64, dotted: bool) -> Option<(Option<str>, str, u64)> {
     let end = i
     while is_ident(at(sql, end)) { end += 1 }
-    if end == i { return .None }
+    if end == i || at(sql, end) >= 0x80 { return .None }
     if !dotted { return if is_digit(sql.byte(i)) { .None } else { .Some((.None, sql[i..end].clone(), end)) } }
     if at(sql, end) != '.' { return .None }
     let stop = end + 1
     while is_ident(at(sql, stop)) { stop += 1 }
-    if stop == end + 1 { .None } else { .Some((.Some(sql[i..end].clone()), sql[end + 1..stop].clone(), stop)) }
+    if stop == end + 1 || at(sql, stop) >= 0x80 { .None } else { .Some((.Some(sql[i..end].clone()), sql[end + 1..stop].clone(), stop)) }
 }
 
 /// Every `FROM table`, or with `dotted` every `FROM database.table`.
@@ -573,7 +612,7 @@ fn single_table(sql: str, lower: str, database: str) -> Plan {
     let start = first + 5
     while at(sql, start) is ' ' | '\t' | '\n' { start += 1 }
     let (name, end) = word_at(sql, start)
-    if name.is_empty() || is_catalog(name) { return Plan { texts: [sql.clone()], reads: [] } }
+    if name.is_empty() || is_catalog(name) || at(sql, end) >= 0x80 { return Plan { texts: [sql.clone()], reads: [] } }
     let table = sql[start..end].clone()
     let read = Read { keyword: "FROM", database: database.clone(), table: table.clone() }
     let p = Passes {
