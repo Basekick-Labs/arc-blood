@@ -80,7 +80,8 @@ A torn tail ends the file. A bad checksum skips the entry. An impossible length 
 - Entries are read one at a time. The checkpoints of all files are in memory during a pass, and so are the entries without a number.
 - The order of the files is that of their names. A new file gets a later name than every `arc-*` file in the directory, also when the clock went back. Names with a time after 2200 do not count.
 - `wal.recovery_batch_size` belongs to the implementation of `Replay`, which gets whole entries.
-- When storage does not say whether the file of an intent is there, `adopt_intent` fails, and the entry waits, as with `Later`. A replay could store its rows twice.
+- When storage does not say whether the file of an intent is there, `adopt_intent` fails, and the entry waits, as with `Later`. A replay could store its rows twice. Later files and the purge wait with it, without a limit, and each pass logs an error.
+- The files of earlier processes are finished before those of this one, whatever their names are, because their checkpoints are in the files of this one.
 - When the buffer cannot take rows for now, `Replay` answers `Later`: the file is kept, and that is no attempt. `SkipEntry` goes on with the next entry, `StopFile` does not.
 - When the count of attempts cannot be read, it starts again, with a warning.
 - An intent is asked also when one of its entries has a checkpoint: if the file is there, all its rows are. It is not used for two or more equal entries without a number, because they can be in different files.
@@ -96,16 +97,20 @@ Every `recovery_interval_seconds`. After a flush failure the order is fixed: rea
 
 **Here**: `run_maintenance(log, upkeep)` is a task.
 
-- Every `recovery_interval_seconds`: `recover_again`, then the purge. An interval below one second counts as one second.
+- Every `recovery_interval_seconds`: `recover_again`, then the purge. An interval below one second counts as one second; the server refuses 0 or less, as Go does.
 - Every second: writes checkpoints again that did not get to the disk, and purges when the oldest file can go.
 - The purge deletes the closed files whose entries are all finished, oldest first, and stops at the first one that is still needed: later files can hold its checkpoints.
-- While a file of an earlier process is there, the purge deletes nothing. The checkpoints for that file are in new files, and its name can sort anywhere. Recovery deletes such files or sets them aside, so this ends. One that somebody moved away does not count.
+- While a file of an earlier process is there, the purge deletes nothing. The checkpoints for that file are in new files, and its name can sort anywhere. Recovery deletes such files or sets them aside. One that somebody moved away does not count. One that somebody puts there while the server runs is read by the next pass.
 
 A clean end is a sequence, and the order matters:
 
-1. Cancel the maintenance and wait for it. 2. Close the buffer, which flushes. 3. `stop_cleanly`: one last attempt for missing checkpoints, then no new entries. 4. Wait for the writer and the syncer. 5. `purge_at_end`: the same rules, for the last file too.
+1. Cancel the maintenance and wait for it.
+2. Close the buffer, which flushes, and wait for its workers.
+3. `stop_cleanly(log, settled)`: replayed rows that did not fail count as stored, if `settled` says that nothing is in the buffer or in a flush any more. Then one last attempt for missing checkpoints, and no new entries.
+4. Wait for the writer and the syncer.
+5. `purge_at_end`: the same rules, for the last file too. It keeps that file if the writer has not ended.
 
-So a directory is empty after a clean end only when all rows are stored. The flush does not decide it, the ledger does. Files that are left are replayed at the next start.
+A directory is empty after a clean end only when all rows are stored. It is not always empty then: an old file that no pass has finished stays, and the next start deletes it. The flush does not decide it, the ledger does. Files that are left are replayed at the next start.
 
 ## 6. Disk space [R]
 
