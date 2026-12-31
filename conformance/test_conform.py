@@ -280,7 +280,7 @@ class Arrow(unittest.TestCase):
             "080007000800000000000001200 00000010000006100 0000ffffffff00000000".replace(" ", ""))
         self.assertEqual(f.arrow_stream(good), {"version": 4, "batches": [], "fields": [
             {"name": "a", "nullable": True, "type": "int", "int": [32, True]}]})
-        for bad in (good[:-8], good + b"\0", good[:-1], good[8:], b"\xff\xff\xff\xff\0\0\0\0"):
+        for bad in (good[:-8], good + b"\0", good[:-1], good[8:], good[:44] + b"\xff\xff\xff\x7f" + good[48:], b"\xff\xff\xff\xff\0\0\0\0"):
             with self.assertRaises(ValueError):
                 f.arrow_stream(bad)
 

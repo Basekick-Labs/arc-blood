@@ -106,45 +106,73 @@ def mp_encode(v):
 # ------------------------------------------------------------------- Arrow IPC
 
 class Table:
-    """A FlatBuffers table."""
+    """A FlatBuffers table. It checks what the FlatBuffers verifier of other
+    readers checks: they refuse a message that is laid out wrongly."""
 
     def __init__(self, b, at):
         self.b, self.at = b, at
+        self.vt = at - self.u("i", at)
+        self.slots, self.size = self.u("H", self.vt), self.u("H", self.vt + 2)
+        if self.slots < 4 or self.slots % 2 or self.size < 4 or self.vt + self.slots > len(b) or at + self.size > len(b):
+            raise ValueError("bad FlatBuffers table")
 
     def u(self, f, at):
+        size = struct.calcsize("<" + f)
+        if at < 0 or at + size > len(self.b):
+            raise ValueError("FlatBuffers offset outside the message")
+        if at % size:
+            raise ValueError("misaligned FlatBuffers value")
         return struct.unpack_from("<" + f, self.b, at)[0]
 
-    def pos(self, n):
-        vt = self.at - self.u("i", self.at)
-        off = self.u("H", vt + 4 + 2 * n) if 4 + 2 * n < self.u("H", vt) else 0
+    def pos(self, n, size=1):
+        off = self.u("H", self.vt + 4 + 2 * n) if 4 + 2 * n < self.slots else 0
+        if off and (off < 4 or off + size > self.size):
+            raise ValueError("FlatBuffers field outside its table")
         return self.at + off if off else None
 
     def get(self, n, f, default=0):
-        p = self.pos(n)
+        p = self.pos(n, struct.calcsize("<" + f))
         return default if p is None else self.u(f, p)
 
     def ref(self, n):
-        p = self.pos(n)
+        p = self.pos(n, 4)
         return None if p is None else p + self.u("I", p)
 
     def table(self, n):
         p = self.ref(n)
         return None if p is None else Table(self.b, p)
 
+    def count(self, p, size):
+        n = self.u("I", p)
+        if p + 4 + n * size > len(self.b):
+            raise ValueError("FlatBuffers vector is longer than its message")
+        if n and (p + 4) % min(size, 8):
+            raise ValueError("misaligned FlatBuffers vector")
+        return n
+
     def text(self, n):
         p = self.ref(n)
-        return None if p is None else self.b[p + 4:p + 4 + self.u("I", p)].decode()
+        if p is None:
+            return None
+        end = p + 4 + self.count(p, 1)
+        if self.b[end:end + 1] != b"\0":
+            raise ValueError("FlatBuffers string without its final zero")
+        return self.b[p + 4:end].decode()
 
     def tables(self, n):
         p = self.ref(n)
-        return [] if p is None else [Table(self.b, q + self.u("I", q)) for q in range(p + 4, p + 4 + 4 * self.u("I", p), 4)]
+        return [] if p is None else [Table(self.b, q + self.u("I", q)) for q in range(p + 4, p + 4 + 4 * self.count(p, 4), 4)]
 
     def structs(self, n, f):
         p = self.ref(n)
         size = struct.calcsize("<" + f)
-        return [] if p is None else [struct.unpack_from("<" + f, self.b, p + 4 + size * i) for i in range(self.u("I", p))]
+        return [] if p is None else [struct.unpack_from("<" + f, self.b, p + 4 + size * i) for i in range(self.count(p, size))]
+
+    def metadata(self, n):
+        return [[t.text(0), t.text(1)] for t in self.tables(n)]
 
 
+MAX_ROWS = 1 << 20       # a wrong count must fail, not run for minutes
 TYPES = {1: "null", 2: "int", 3: "float", 4: "binary", 5: "utf8", 6: "bool", 7: "decimal", 8: "date", 9: "time",
          10: "timestamp", 11: "interval", 12: "list", 13: "struct", 15: "fixed_binary", 17: "map", 18: "duration",
          19: "large_binary", 20: "large_utf8", 21: "large_list"}
@@ -169,6 +197,8 @@ def arrow_field(f):
         d = f.table(4)
         index = d.table(1)
         out["dictionary"] = {"id": d.get(0, "q"), "index": [index.get(0, "i"), bool(index.get(1, "B"))] if index else [32, True]}
+    if f.metadata(6):
+        out["metadata"] = f.metadata(6)
     if f.tables(5):
         out["children"] = [arrow_field(c) for c in f.tables(5)]
     return out
@@ -186,9 +216,14 @@ def arrow_messages(b):
             if at != len(b):
                 raise ValueError("bytes after the Arrow end marker")
             return
-        m = Table(b, at + struct.unpack_from("<I", b, at)[0])
+        if size < 0 or at + size > len(b):
+            raise ValueError("Arrow message is cut short")
+        head = b[at:at + size]          # offsets count from here
+        m = Table(head, struct.unpack_from("<I", head)[0])
+        if m.pos(4, 4) is not None and m.metadata(4):
+            raise ValueError("Arrow message with custom metadata")
         body = m.get(3, "q")
-        if (at + size) % 8 or at + size + body > len(b):
+        if size % 8 or body % 8 or body < 0 or at + size + body > len(b):
             raise ValueError("Arrow message is misaligned or cut short")
         yield m.get(1, "B"), m.table(2), b[at + size:at + size + body], m.get(0, "h")
         at += size + body
@@ -218,8 +253,15 @@ def arrow_columns(fields, batch, body, dictionaries):
         return struct.unpack_from(f"<{n}" + {8: "b", 16: "h", 32: "i", 64: "q"}[bits].upper() if not signed
                                   else f"<{n}" + {8: "b", 16: "h", 32: "i", 64: "q"}[bits], data) if n else ()
 
+    def pieces(data, offs):
+        if offs and (offs[0] < 0 or offs[-1] > len(data) or any(a > z for a, z in zip(offs, offs[1:]))):
+            raise ValueError("Arrow offsets are not in order or point outside the data")
+        return [data[a:z] for a, z in zip(offs, offs[1:])]
+
     def column(f, use_dictionary=True):
         n, nulls = next(nodes)
+        if not 0 <= n <= MAX_ROWS:
+            raise ValueError(f"column {f['name']}: {n} values")
         kind = f["type"]
         if kind == "null" and "dictionary" not in f:
             return [None] * n
@@ -235,14 +277,16 @@ def arrow_columns(fields, batch, body, dictionaries):
             values = [bool(data[i >> 3] >> (i & 7) & 1) for i in range(n)]
         elif kind in ("utf8", "binary", "large_utf8", "large_binary"):
             offs, data = ints(buf(), 64 if "large" in kind else 32, True, n + 1), buf()
-            values = [data[a:z] for a, z in zip(offs, offs[1:])]
+            values = pieces(data, offs)
             values = [v.decode() if "utf8" in kind else v.hex() for v in values]
         elif kind in ("list", "map", "large_list"):
             offs = ints(buf(), 64 if "large" in kind else 32, True, n + 1)
             child = column(f["children"][0])
-            values = [child[a:z] for a, z in zip(offs, offs[1:])]
+            values = pieces(child, offs)
         elif kind == "struct":
             children = [column(c) for c in f["children"]]
+            if any(len(c) != n for c in children):
+                raise ValueError("Arrow struct members differ in length")
             values = [list(row) for row in zip(*children)] if n else []
         elif kind == "float":
             values = [v if math.isfinite(v) else str(v) for v in struct.unpack_from(f"<{n}" + "efd"[f["unit"]], buf())]
@@ -269,8 +313,14 @@ def arrow_stream(b):
     """An Arrow IPC stream as JSON data: fields, and each batch's columns."""
     out, dictionaries = None, {}
     for kind, head, body, version in arrow_messages(b):
+        if out and version != out["version"]:
+            raise ValueError("Arrow messages with different versions")
         if kind == 1 and out is None:
+            if head.get(0, "h"):
+                raise ValueError("Arrow stream is big-endian")
             out = {"version": version, "fields": [arrow_field(f) for f in head.tables(1)], "batches": []}
+            if head.metadata(2):
+                out["metadata"] = head.metadata(2)
         elif kind == 2 and out:
             ident, words = head.get(0, "q"), head.table(1)
             field = next(f for f in out["fields"] if f.get("dictionary", {}).get("id") == ident)
@@ -289,7 +339,8 @@ def arrow_schema(b64):
     """The fields inside Parquet's ARROW:schema value."""
     b = base64.b64decode(b64, validate=True)
     at = 8 if b[:4] == b"\xff\xff\xff\xff" else 4
-    m = Table(b, at + struct.unpack_from("<I", b, at)[0])
+    b = b[at:]
+    m = Table(b, struct.unpack_from("<I", b)[0])
     return [arrow_field(f) for f in m.table(2).tables(1)]
 
 

@@ -14,7 +14,7 @@ A unit's behaviour counts as ported when its cases are marked `pass` and `confor
 | Trailers | exactly, after masking | |
 | Body | byte for byte after masking, so member order, number form and escaping count | masked values (their form and range are checked) |
 | MessagePack answer | the decoded value (`msgpack`) and the bytes (`wire`), so member order and the width of each number count | how a masked value is encoded |
-| Arrow answer | field names, types, nullability, dictionaries, batch sizes, null counts and every value (`arrow`) | padding, the bytes under a null, FlatBuffers layout; for compressed answers the values (codec, row counts and uncompressed buffer sizes are compared) |
+| Arrow answer | field names, types, nullability, dictionaries, metadata, batch sizes, null counts and every value (`arrow`); a message that other readers would refuse as invalid FlatBuffers fails | padding, the bytes under a null, FlatBuffers layout; for compressed answers the values, which need a zstd reader (codec, row counts and uncompressed buffer sizes are compared) |
 | Files under `data/arc` | names, with a flush time that is about now; modes; directories, empty ones too; the text of files that are not Parquet | `_arc_write_check/` |
 | Parquet | schema, rows in file order, compression, per-column statistics and null counts, row groups, key-value metadata, the fields inside `ARROW:schema` | column order in data files; `created_by`, format version and encodings are notes, shown with `-v` |
 | `arc.db` | mode 0600; for tables a case names in `db`: columns, indexes, AUTOINCREMENT and rows | tables no case names |
