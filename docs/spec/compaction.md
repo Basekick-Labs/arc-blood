@@ -257,7 +257,7 @@ Local: chmod 0600, fsync, rename into the storage root, fsync the directory. Fal
   - When the marks or the columns of the inputs cannot be read, the job fails and the inputs stay.
   - On the same four inputs (240,000 rows, 73,461 repeats, missing tags and columns, text times) the output had the same rows in the same order of time and tag as Go Arc's. Go Arc can query and compact these files. Checked by hand, not in a committed test.
 - On the same inputs (300,000 rows, text and timestamp times, missing and nested columns, a corrupt file, sorted by tag and time) the output had the same bytes as Go Arc's, and the same files were left.
-- The hold is `FileLocks` (section 11). Open: the manager takes it for each job.
+- The hold is `FileLocks` (section 11). A cycle takes it for each partition (section 8.1).
 
 ## 7. Crash recovery [O unless marked]
 
@@ -310,6 +310,25 @@ Recovery runs at the start of every cycle, for all tiers, limited to the cycle's
 - **Too-wide memo** `{temp}/too_wide.json` (0600): a partition that fails at the smallest batch. `memory_error` skips after 1 strike, until settings or files change. Other memory signs, and an attempt that used ≥ 90% of the cycle budget, need 2 strikes and expire after 24 h [R]. Fields: `tier, partition, files, reason, strikes, settings, first_failure, last_failure` [O]. The next cycle reports `skipped_too_wide:1` [O].
 - **Metrics**: `arc_compaction_{jobs_total, jobs_success_total, jobs_failed_total, jobs_interrupted_total, scheduled_skips_total{tier=hourly|daily|other}, partitions_skipped_too_wide_total, partitions_too_wide, inputs_misfiled_total, files_misfiled, open_jobs_unresolved, files_compacted_total, bytes_read_total, bytes_written_total, manifests_recovered_total, manifests_parked_unparseable_total}` [O]; cluster: `copy_fallback_total, finished_total, wedged_total`.
 
+### 8.1 The cycle in the port
+
+`Cycles` holds the right to run a cycle, the counters and the records. `run_cycle(claim, settings)` runs one and returns when no job of it runs any more. Nothing calls it yet: the routes and the schedule come next.
+
+1. While queries cannot read stored files, nobody knows what an earlier server left, so the cycle ends as `failed` with the reason.
+2. It ends the open jobs of its databases, as the background task does (section 7). One that cannot be ended makes one discovery error for all of them. One whose files are in use, or that waits for a query or the write-ahead log, is no error. This happens also when none of the tiers is on.
+3. Tier by tier it reads all manifests once, lists each measurement and finds candidates. This first look has no hold, so it is only a hint.
+4. One of `max_concurrent` tasks takes a hold on the partition alone, waits at most 5 s for it, and looks again. What it finds then is what it compacts. A partition whose files are not free counts as unstarted, and the others of that database are not waited for any more. The number of discovered batches is corrected to the second look.
+   More than 64 count as 64.
+5. Settled days come last, at most 500 per tier and cycle.
+
+- **Left out before the candidates are found:** files that an unfinished job names, files that are hidden (section 11), both files when an old one and its `_rewrite_` are there, and files that a valid note in `_delete_retired` names. When the notes cannot be listed or read, the cycle fails. When the manifests cannot be listed, the tier is skipped with one discovery error. When one that may be about a measurement cannot be read, that measurement is.
+- **Names.** A named database or measurement that is not one path component, or that is no database directory, makes the cycle fail. The route checks names first, with its own answers.
+- **The write-ahead log.** When a job is merged but the log is not done after 30 s, no other job begins in that database in this cycle: each would wait in the same way and leave another manifest. Its batches count as unstarted.
+- **Ending early.** `Cycles.halt(.Stop)`: running jobs finish, no other batch or half begins, and the cycle is `stopped` if something was left to do. `.Kill`, or the end of `cycle_timeout`: the child processes are killed, and what did not succeed counts as interrupted, never as failed. A child that somebody else tells to stop, such as a service manager that signals all processes, counts as interrupted too, and the cycle is `stopped`.
+- **Numbers.** A batch whose files are halved counts once. It succeeded when its last part did. `started` is always `succeeded + failed + interrupted` once the cycle is over. A batch whose files another job has is taken off `started` again; when only a later half meets such a file, it has failed.
+- `total_manifests_recover` counts the jobs that a cycle ends, not those of the background task, and not those of a DELETE.
+- **Not there yet:** what is remembered about partitions that are too wide, about misfiled files and about settled days, so each cycle tries them again, in the same order. 500 settled days that never succeed would keep all later ones waiting, so the schedule is not turned on before that is remembered. The metrics are missing too.
+
 ## 9. Schedule and shutdown
 
 - Two cron schedulers, hourly and daily, sharing one cycle claim. A real tick was observed (`"source":"scheduler"`).
@@ -338,7 +357,7 @@ Role gate and compactor lease (503 bodies `A/compaction.go:100-116`, plus `role_
 
 **`FileLocks`** keeps compaction, recovery, DELETE and retention apart. The app provides `FileLocks.Live(child_lock(root))` once, with the directory of the local storage.
 
-- `hold(prefix, limit)` holds the files under `db/measurement/`, `db/` or, with an empty prefix, everything. Two holds conflict when one prefix contains the other. Queries and ingest never take one.
+- `hold(prefix, limit)` holds the files under a partition, `db/measurement/`, `db/` or, with an empty prefix, everything. Two holds conflict when one prefix contains the other. Queries and ingest never take one.
 - Take it before listing files. Keep it until the last file is deleted and the manifest is closed.
 - Requests that conflict are served in the order they came. A request also waits behind an earlier one that is still waiting.
 - After `limit` it fails with `Busy`, which names the prefix in the way, or gives the reason when it is a child of an earlier server (section 5.1). With a limit of 0 it tries once. A cancelled wait fails with `Cancelled`. Either way it is out of the queue.
@@ -381,7 +400,7 @@ Then, and every 5 s, it looks for open jobs that no process runs, those of an ea
 
 **`settle(prefix, limit)`** ends the open jobs under the prefix now. It waits for queries and the write-ahead log without a hold, up to the limit, and then takes a short hold for each job. The work comes on top of the limit, and stops 5 s after it. The caller must not have a hold of these files, nor a `Reading` of them. Whoever rewrites files calls it first, then takes the hold, then asks `unfinished_files`.
 
-**Changing to another Arc server:** before another server uses this directory, let this one start once and finish its open jobs: `_compaction_state/` then has no manifests.
+**Changing to another Arc server:** see "Before another server uses this directory" in [storage.md](storage.md#before-another-server-uses-this-directory).
 
 **`Readers`** knows the queries that run, so that no compaction job deletes a file that one of them reads. The app provides `Readers.Live(limit)` once, with the time limit of queries.
 
@@ -399,7 +418,7 @@ Then, and every 5 s, it looks for open jobs that no process runs, those of an ea
   - What stays in the log of a database keeps all its old files. A row that the log can never finish, for example because every flush fails, keeps them until somebody repairs that; the gauge and the warnings show it.
   - Only the log that is on counts. Whoever turns it off, or changes `wal.directory`, with `.wal` files left has to know that a later start with that log may store the rows of deleted files again. Stop the server cleanly first.
 - A query counts for the query limit and 5 s more, from `enter`. Without a limit it counts for 5 minutes from the start of the wait. Then its files go all the same. If it misses one it starts again or answers 503; when a part of the answer was sent already, the answer ends there.
-- The hold on the files lasts through the wait, so whoever needs a hold that conflicts waits too. For a job that is its measurement. For recovery it is the whole database, or everything.
+- The hold on the files lasts through the wait, so whoever needs a hold that conflicts waits too. For a job that is its partition. For recovery it is the whole database, or everything.
 - Whoever has a `Reading` must not wait for a hold: the one who has the hold may be waiting for that query.
 - `enter`, `leave` and the other methods never wait.
 

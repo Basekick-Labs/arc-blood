@@ -49,9 +49,10 @@ The server stops in this order: requests, `finish_units`, background tasks, the 
 | compaction, cron | Compaction; cron schedules | 700-799 |
 | lifecycle | Databases, delete, retention, continuous queries | 800-899 |
 | audit | The audit log | 1000-1099 |
+| mqtt | Subscriptions to MQTT brokers | 1100-1199 |
 | conformance | Comparison with Go Arc | none |
 
-Not assigned yet: MQTT, Iceberg, Flight SQL, tiering, clustering.
+Not assigned yet: Iceberg, Flight SQL, tiering, clustering.
 
 ## Shared conventions
 
