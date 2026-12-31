@@ -17,7 +17,7 @@ Scope: one node, a local hot store, S3 as the cold one. When the hot store is an
 | `cold` | the object, never a hot file | if a hot file with this key exists, delete it |
 | `removing` | neither | delete the hot file with this key |
 
-It also has a list `drop`: names of objects that count no more and have to be deleted.
+It also has a list `drop`: names of objects that count no more and have to be deleted. No name is in an entry and in `drop`.
 
 **Each upload gets an object name that is used only once:** the hot key with random letters before `.parquet`. The entry keeps it. So a delete that takes effect late, or a clone of this server, can only hit a name that nobody counts, and no clock decides anything. Only for files that Go Arc moved is the name the same as the key.
 
@@ -28,9 +28,9 @@ With each entry: size, number of rows, time of the newest row, and since when.
 **Why not in `arc.db`:** the list belongs to the files. Who copies, restores or loses the data directory does the same to the list, so the two always tell of the same moment. A name always means the same bytes, in both stores: a file is never changed, only replaced by one with another name. So what DuckDB remembers of an object stays right. An old or lost `arc.db` cannot make rows count twice or vanish. It is also how `arc compact` by hand knows.
 
 - **Changing a list** is one `Storage.write`: a new file, synced, renamed, and the directory synced. So a change is there as a whole or not at all, for all files of the table together.
-- **One lock per table.** Whoever changes an entry has the hold of the files first and then takes the lock, reads the entry, and names the state that it expects. If the entry has another one, nothing is changed. `Cold` changes inside the lock. Nobody has two of these locks.
-- **A change with an unknown outcome** (the last sync failed) makes the file *undecided*. Queries go on with what they read before: both copies are still there. Everybody else leaves the file alone, and nothing of it is deleted. Each later write of the list names a value for every undecided entry, and `Cold` follows it: a switch and a move back are tried again, a removal is taken back to `cold`. Until that has succeeded, a DELETE answers that it is unclear and can still happen.
-- **At the start each list with entries is written anew**, before queries may read. After a kill a list can be visible and still be lost in a power cut, and nothing may be deleted on its word. If this fails, all entries of the table are undecided.
+- **One lock per table.** Whoever changes an entry has the hold of the files first, except for recording `copying`, and then takes the lock, reads the entry, and names the state that it expects. If the entry has another one, nothing is changed. `Cold` changes inside the lock. Nobody has two of these locks.
+- **A change with an unknown outcome** (the last sync failed) makes the file *undecided*. Queries go on with what they read before: nothing of the file is deleted while it is undecided. Everybody else leaves the file alone. Each later write of the list names a value for every undecided entry, and `Cold` follows it: a switch and a move back are tried again, a removal is taken back to `cold`. Until that has succeeded, a DELETE answers that it is unclear and can still happen.
+- **At the start every list is written anew**, also one that has only `drop` or nothing, before queries may read. After a kill a list can be visible and still be lost in a power cut, and nothing may be deleted on its word. If this fails, the whole table waits as with a list that cannot be read, and nothing in its `drop` is deleted.
 - **Before a hot file with a `copying` entry is removed**, by compaction, DELETE or retention, the entry goes away and its object into `drop`. From then on the other unit's own rules decide about the hot file, as without tiering. So `copying` without a hot file never happens by itself. If it is found, the object may be the only copy: the table answers 503 until the operator decides.
 - **`arc compact` by hand** refuses a table whose list has entries or cannot be read: the server compacts it.
 - **A refusal is stored** in the entry with its reason, so that a restart does not forget it.
@@ -58,7 +58,7 @@ Only files of finished days, `*_daily.parquet` or a DELETE's rewrite of one, old
 4. **Check** under the hold: the file is still in the hot store with that size, and neither in `unfinished_files` nor in `hidden`. If not, take the entry away, put the object into `drop`, and release the hold.
 5. **Switch:** `copying` to `cold` in the list. Then change `Cold`, and release the hold. After each batch, copy the changed lists to the cold store with `upload`.
 6. **Wait** for the queries that began before. Not for the write-ahead log: no flush writes a daily file.
-7. Only when the list is copied: **look** at the object once more, then delete the hot copy and sync its directory. If the object is missing or has another size, the hot copy stays and counts again: take the entry away and put the object into `drop` with one write, under the hold, then change `Cold`.
+7. Only when the list is copied: **look** at the object once more, then delete the hot copy and sync its directory. If the object is missing or has another size, and the hot copy is there with the recorded size, the hot copy stays and counts again: take the entry away and put the object into `drop` with one write, under the hold, then change `Cold`. If the hot copy is gone too, the entry stays, and the table answers 503.
 
 | Crash after | On disk | At the next start |
 |---|---|---|
@@ -69,14 +69,14 @@ Only files of finished days, `*_daily.parquet` or a DELETE's rewrite of one, old
 
 **At the start**, `first` of `compaction.run_background` loads the lists. It uses no network. Leftovers of a crash are cleaned up by the first round, also without a license and whatever `tier_stays` says.
 
-**Deleting objects:** a round deletes what is in `drop`, and takes a name out when the store has confirmed it. An unclear delete stays in the list and is sent again. After a restart, and after `OutcomeUnknown`, `settle` comes before the first look at an object.
+**Deleting objects:** for each name a round waits for the queries that began before it came into `drop`; after a start there are none. Then it deletes the object, and takes a name out when the store has confirmed it. An unclear delete stays in the list and is sent again. After a restart, and after `OutcomeUnknown`, `settle` comes before the first look at an object.
 
 ## 3. Taking files out of cold
 
 Used by DELETE, retention and the deletion of a database. It works for each `cold` file, also while a hot copy is left. An undecided file is settled first; if that fails, it is reported as not done.
 
 1. Under the hold, with one write: the object into `drop`, and the entry to `removing` when a hot copy is left, otherwise away. Then change `Cold`. Now it is done, and success may be reported.
-2. In the background: wait for the queries, delete the object and the hot copy.
+2. In the background: wait for the queries, delete the object and the hot copy, and take the `removing` entry away last.
 
 For the units this is one call, `remove_cold(files)`, with the answers done, unclear and failed. After a kill at any point it can be repeated: a file without a `cold` entry counts as done.
 
@@ -137,13 +137,13 @@ An older or lost **`arc.db`** changes nothing about the files. Policies and `tie
 - It is empty: write the file, and the same id to `_arc_tiering/owner.json` there.
 - It has an owner or data files, or cannot be reached: the server notes in `state.json` that it waits for a decision, and since when. The operator chooses with `reconcile`: **take over** the lists in the cold store, or **ignore** what is there. Taking over is possible while all hot files are newer than that note. Afterwards each table with objects that no list names waits for a decision of its own.
 
-**Clones.** `state.json` and `owner.json` have a counter that goes up at each start, first noted in the one, then written to the other. Before each batch the server compares them. `owner.json` is written only if it is still the version that was read, so of two servers exactly one wins. When a clone or a restored copy starts, the numbers part, and the one that is behind neither uploads nor deletes, and refuses to move back, until an operator claims the store. It still reads its cold files. Between the comparison and the next request there is a gap: an upload in it harms nobody, since its name is new; a delete in it can take an object that the other one still counts, which then answers 503. The hardware is not asked: it changes with a container and stays the same in a copied VM.
+**Clones.** `state.json` and `owner.json` have a counter that goes up at each start, first noted in the one, then written to the other. Before each batch the server compares them. `owner.json` is written only if it is still the version that was read, so of two servers exactly one wins. When a clone or a restored copy starts, the numbers part, and the one that is behind neither uploads nor deletes, hot copies in step 7 included, and refuses to move back, until an operator claims the store. It still reads its cold files. Between the comparison and the next request there is a gap: an upload in it harms nobody, since its name is new; a delete in it can take an object that the other one still counts, which then answers 503. The hardware is not asked: it changes with a container and stays the same in a copied VM.
 
 **Taking over from Go Arc:** Go Arc's tiering makes the index `idx_tier_migrations_started_normalized` on an expression, and Blood's SQLite does not write to a database with one. The start stops and names the command that removes it; Go Arc makes it again. Then, at each start, before the routes' copy is written, `tier_files` is compared with the lists, because Go Arc can have run in between.
 
 | Found | Then |
 |---|---|
-| a `cold` row, no entry, no hot file; or a `cold` row and a hot file, no entry | at the first start with an empty set of lists: a `cold` entry, when the listing has the object. Otherwise the operator decides |
+| a `cold` row, no entry, no hot file; or a `cold` row and a hot file, no entry | when `state.json` is missing, so at the first start with this server: a `cold` entry, if the listing has the object. Never for a name in `drop`: such a row only means that `arc.db` is older than the list, and it is removed. Otherwise the operator decides |
 | a `hot` row and only the object | the operator decides |
 | an object without a row or entry, seen at the first start; or Go Arc's marker `arc.db.cold-metadata-unverified` | the operator decides |
 
@@ -151,13 +151,13 @@ A newer `arc.db` beside an older data directory can ask for a decision that is n
 
 **Changing to Go Arc:** best move everything back first. Otherwise Go Arc can take over the directory after a clean stop, when `status` showed no open moves, no leftovers and no table that waits for a decision; the copy in `arc.db` is then up to date, with the object's name as the path of a `cold` row. The stop writes to the log whether that is so. After a kill, start this server once more and stop it cleanly. To be tested with Go Arc once files are moved.
 
-**Backup and restore.** A backup reads `hidden`, links the data files and copies the lists under one hold of everything, so they match. It names the number of cold files, which it does not contain. Moves and removals can go on afterwards. An object that is deleted later is missing for that backup.
+**Backup and restore.** A backup settles undecided files first and refuses when that fails: it would have neither copy. Then it reads `hidden`, links the data files and copies the lists under one hold of everything, so they match. It names the number of cold files, which it does not contain. Moves and removals can go on afterwards. An object that is deleted later is missing for that backup.
 
 A restore first asks this unit for a **pause**: no new round and no removal starts, and it waits, with a limit, until none runs. It asks before it takes a hold, and nobody waits for the pause with a hold. Then, with `replace`:
 
 - An entry `cold` in the backup whose object is missing, or is in `drop` now, refuses the restore, before anything is changed, and names the files.
 - The backup's lists go into the restore's journal with its files, so both arrive in one step, also after a kill. The next start finishes the journal before this unit loads the lists.
-- Every object that the list names now, and that is not `cold` in the backup's list, goes into the new `drop`. All hot files are replaced, also those that did not count.
+- In the new lists only the backup's `cold` entries stay. Every other object that the backup's list or the list of now names goes into `drop`. All hot files are replaced, also those that did not count.
 - On a running server `Cold` is loaded again under the restore's hold, before `OpenJobs` opens.
 
 `merge` treats `cold` files as files of their day in its check for double rows. `merge` and `append` skip a file whose key is `cold`, refuse one whose key is `removing` or undecided, and name the `cold` files of the backup whose object is missing. Until the backup unit does this, it refuses both while a list has any entry; `entries(database)` counts them.
