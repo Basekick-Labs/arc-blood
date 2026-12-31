@@ -1,0 +1,192 @@
+/// Finishes the jobs a crash interrupted. Every step can itself be interrupted: the manifest goes
+/// last, so the next pass starts again from what is in storage.
+namespace compaction
+
+/// Which manifests a pass may touch. Not limited by tier: a daily job left unfinished would wait for
+/// the next daily run otherwise.
+pub struct Scope {
+    /// `.None` is every database; an empty list is none.
+    pub databases: Option<Vec<str>> = .None,
+    /// Empty is every measurement.
+    pub measurement: str = "",
+}
+
+@derive(Eq, Show)
+pub enum Outcome {
+    /// The output was good: the inputs that were left are deleted.
+    Finished,
+    /// The output is not there and all inputs are. They are compacted again.
+    NotPublished,
+    /// The output is not there, and neither are these inputs. Either all of them were deleted for
+    /// another reason, such as retention, or rows are lost. The other inputs are compacted again.
+    OutputGone { missing: Vec<str> },
+    /// The output was incomplete and all inputs are there: it is deleted, and compacted again.
+    Discarded,
+    /// The output's key can never be valid.
+    ParkedKey { to: str },
+    /// The body cannot be parsed.
+    ParkedBody { to: str },
+    /// Someone else removed the manifest meanwhile.
+    Gone,
+    /// `stop` said so before all inputs were deleted. The manifest stays.
+    Stopped,
+    /// Nothing more can be done now. The manifest stays, and its files stay out of compaction.
+    Kept { reason: str },
+}
+
+@derive(Eq, Show)
+pub struct Recovered {
+    pub manifest: str,
+    pub outcome: Outcome,
+    /// `.None` when the manifest is gone or cannot be parsed. One that is days old and still here
+    /// deserves a warning.
+    pub created_at: Option<std.time.Timestamp>,
+    /// Inputs whose keys can never be valid. They stay in storage, and their rows are in the output
+    /// too: an operator has to remove them.
+    pub undeletable: Vec<str>,
+}
+
+/// Whether the manifest was dealt with, as Go counts `total_manifests_recovered`.
+pub fn Outcome.counts(o: Outcome) -> bool {
+    match o { .Finished | .NotPublished | .OutputGone { .. } | .Discarded | .ParkedKey { .. } => true, _ => false }
+}
+
+/// Goes through the manifests in scope and returns what happened to each. Between steps it asks
+/// `stop`, and returns early when that says so. It fails only when the manifests cannot be listed.
+///
+/// No job may run meanwhile, in this process or another. Between writing its manifest and publishing,
+/// a job looks like one that was never published, and it would lose its manifest here.
+pub fn recover(scope: Scope, stop: || -> bool from { stop }) -> Vec<Recovered>
+    needs { storage.Storage } fails { storage.Error }
+{
+    let out: Vec<Recovered> = []
+    if scope.databases is .Some(d) && d.is_empty() { return out }
+    for key in list_manifests()? {
+        if stop() { return out }
+        let undeletable: Vec<str> = []
+        let created_at: Option<std.time.Timestamp> = .None
+        let outcome = try { recover_one(key, scope, mut created_at, mut undeletable, stop)? } catch {
+            storage.Error { text, .. } => .Some(Outcome.Kept { reason: text }),
+        }
+        let .Some(outcome) = outcome else { continue }
+        let stopped = outcome == .Stopped
+        out.push(Recovered { manifest: key.clone(), outcome, created_at, undeletable })
+        if stopped { return out }
+    }
+    out
+}
+
+/// `.None` when the manifest is out of scope.
+priv fn recover_one(
+    key: str,
+    scope: Scope,
+    mut created_at: Option<std.time.Timestamp>,
+    mut undeletable: Vec<str>,
+    stop: || -> bool from { stop },
+) -> Option<Outcome> needs { storage.Storage } fails { storage.Error } {
+    let .Some(body) = read_if_there(key)? else { return .Some(.Gone) }
+    let .Some(m) = Manifest.decode(body) else {
+        if !scope.has_database(database_in_key(key)) { return .None }
+        return .Some(match park(key)? { .Some(to) => .ParkedBody { to }, .None => .Gone })
+    }
+    if !scope.has_database(m.database) { return .None }
+    if !scope.measurement.is_empty() && scope.measurement != m.measurement { return .None }
+    created_at = .Some(m.created_at)
+    // No job writes such a manifest. Following it would delete the output, or this record.
+    if m.input_files.contains(m.output_path) || m.output_path.starts_with("$MANIFEST_DIR/") {
+        return .Some(kept("output ${m.output_path} is an input or a manifest"))
+    }
+    let there = match try storage.Storage.exists(.Hot, m.output_path) {
+        .Ok(there) => there,
+        .Err(e) => {
+            if e.kind != .InvalidPath { fail e }
+            return .Some(match park(key)? { .Some(to) => .ParkedKey { to }, .None => .Gone })
+        },
+    }
+    if !there {
+        let missing: Vec<str> = []
+        for f in m.input_files { if is_gone(f) { missing.push(f.clone()) } }
+        storage.Storage.delete(.Hot, key)?
+        return .Some(if missing.is_empty() { .NotPublished } else { .OutputGone { missing } })
+    }
+    // The size is the only proof that the output is whole. Without it no input may be deleted.
+    if m.output_size <= 0 { return .Some(kept("no size is recorded for output ${m.output_path}")) }
+    let .Some(size) = storage.Storage.size(.Hot, m.output_path)? else {
+        return .Some(kept("output ${m.output_path} disappeared during the check"))
+    }
+    if size != m.output_size.to_u64() { return .Some(discard(key, m, size)?) }
+    let failed: u64 = 0
+    for f in m.input_files {
+        if stop() { return .Some(.Stopped) }
+        if !delete_input(f, mut undeletable) { failed += 1 }
+    }
+    if failed > 0 {
+        return .Some(kept("failed to delete $failed of ${m.input_files.len()} input files"))
+    }
+    storage.Storage.delete(.Hot, key)?
+    .Some(.Finished)
+}
+
+priv fn kept(move reason: str) -> Outcome { .Kept { reason } }
+
+priv fn Scope.has_database(s: Scope, name: str) -> bool {
+    match s.databases {
+        .Some(names) => names.contains(name),
+        .None => true,
+    }
+}
+
+/// Removes an output of the wrong size, so that the job runs again. When an input is missing, the
+/// output may hold the only copy of its rows, so nothing is deleted.
+priv fn discard(key: str, m: Manifest, size: u64) -> Outcome needs { storage.Storage } fails { storage.Error } {
+    let sizes = "output ${m.output_path} has size $size, manifest records ${m.output_size}"
+    let missing: Vec<str> = []
+    for f in m.input_files {
+        match try storage.Storage.exists(.Hot, f) {
+            .Ok(there) => { if !there { missing.push(f.clone()) } },
+            .Err(e) => {
+                if e.kind != .InvalidPath { return kept("$sizes; could not confirm input $f: ${e.text}") }
+                missing.push(f.clone())
+            },
+        }
+    }
+    if !missing.is_empty() || m.input_files.is_empty() {
+        let first = if missing.is_empty() { "" } else { " (first: ${missing[0]})" }
+        return kept("$sizes, and ${missing.len()} of ${m.input_files.len()} inputs are not in storage$first; nothing deleted")
+    }
+    // The output first: without its manifest it would be compacted together with its inputs.
+    if (try storage.Storage.delete(.Hot, m.output_path)) is .Err(_) && !is_gone(m.output_path) {
+        return kept("$sizes; the output could not be deleted")
+    }
+    storage.Storage.delete(.Hot, key)?
+    .Discarded
+}
+
+/// Deletes an input of a finished job. False when it is or may be still there and can be tried again.
+priv fn delete_input(key: str, mut undeletable: Vec<str>) -> bool needs { storage.Storage } {
+    match try storage.Storage.delete(.Hot, key) {
+        .Ok(_) => true,
+        .Err(e) => {
+            // This would fail the same way every time, so it does not hold up the rest.
+            if e.kind == .InvalidPath {
+                undeletable.push(key.clone())
+                return true
+            }
+            is_gone(key)
+        },
+    }
+}
+
+/// Whether a file is certainly not there.
+priv fn is_gone(key: str) -> bool needs { storage.Storage } {
+    (try storage.Storage.exists(.Hot, key)) is .Ok(false)
+}
+
+/// Copies a manifest under its parked name, then deletes it. `.None` when it is gone already.
+priv fn park(key: str) -> Option<str> needs { storage.Storage } fails { storage.Error } {
+    let .Some(body) = read_if_there(key)? else { return .None }
+    let to = parked_key(key)
+    storage.Storage.write(.Hot, to, body)?
+    storage.Storage.delete(.Hot, key)?
+    .Some(to)
+}
