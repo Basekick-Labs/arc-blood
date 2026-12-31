@@ -1,0 +1,182 @@
+/// What a write puts into the write-ahead log, and which rows of a flush belong to which entry.
+namespace ingest
+
+/// How writes use the write-ahead log.
+@derive(Copy, Eq, Show)
+pub enum LogMode {
+    /// `wal.enabled` is false: nothing is appended.
+    Off,
+    /// A write is accepted also when its entry could not be queued: a crash can lose it.
+    Queued,
+    /// A write is accepted only when its entry is on the disk.
+    Durable,
+}
+
+/// For `LogMode.Off`: refuses every entry, and has none that waits.
+pub layer wal.Wal.Off: wal.Wal {
+    fn append(_database: str, _payload: [u8], _rows: u64) -> wal.Token fails { wal.Error } {
+        fail wal.Error { kind: .Closed, text: "the write-ahead log is off" }
+    }
+    fn mark_flushed(_tokens: [wal.Token]) fails { wal.Error } {}
+    fn flush_failed(_tokens: [wal.Token]) {}
+    fn retract(_tokens: [wal.Token]) fails { wal.Error } {}
+    fn record_intent(_path: str, _size: u64, _tokens: [wal.Token]) fails { wal.Error } {}
+    fn pending(_database: str) -> u64 { 0 }
+}
+
+/// Neighbouring rows of a batch that came from one entry, in the order of its payload.
+struct Run {
+    /// `None`: the log does not have these rows.
+    token: Option<wal.Token>
+    rows: u64
+    /// The token names exactly these rows, so parts of them can be named too. Not so for a replayed
+    /// entry that is written in several parts under its own token, or one without a number: that is
+    /// settled once, for all its rows, when the flush has ended.
+    exact: bool
+}
+
+/// Adds rows at the end. Rows without an entry need no run each.
+fn add_run(mut runs: Vec<Run>, move r: Run) {
+    let n = runs.len()
+    if r.token.is_none() && n > 0 && runs[n - 1].token.is_none() { runs[n - 1].rows += r.rows } else { runs.push(move r) }
+}
+
+/// Every token of `runs`, each for all its rows.
+fn tokens_of(runs: [Run]) -> Vec<wal.Token> {
+    let out: Vec<wal.Token> = []
+    for r in runs { if r.token is .Some(t) { out.push(t.clone()) } }
+    out
+}
+
+/// The tokens that are settled as a whole, when the flush has ended.
+fn whole_tokens(runs: [Run]) -> Vec<wal.Token> {
+    let out: Vec<wal.Token> = []
+    for r in runs { if !r.exact && r.token is .Some(t) { out.push(t.clone()) } }
+    out
+}
+
+/// Tokens for some rows of a flush: `rows` are their numbers, ascending, counted over all `runs`.
+/// Neighbours are named together. Runs that are not exact are left out.
+fn tokens_for(runs: [Run], rows: [u64]) -> Vec<wal.Token> {
+    let out: Vec<wal.Token> = []
+    let first: u64 = 0
+    let at: u64 = 0
+    for r in runs {
+        let end = first + r.rows
+        while at < rows.len() && rows[at] < end {
+            let from = rows[at]
+            let to = from + 1
+            at += 1
+            while at < rows.len() && rows[at] == to && to < end { to += 1; at += 1 }
+            let .Some(t) = r.token else { continue }
+            if !r.exact { continue }
+            if from == first && to == end { out.push(t.clone()); continue }
+            let base = match t { .Rows { from: b, .. } => b, _ => 0 }
+            // The range is not empty and lies in the entry, so this cannot fail.
+            if (try wal.row_token(t, base + from - first, base + to - first)) is .Ok(part) { out.push(part.clone()) }
+        }
+        first = end
+    }
+    out
+}
+
+/// Where a large batch is cut, before the names. An entry can hold 100 MiB.
+const PART_BYTES: u64 = 33_554_432
+
+/// Splits the rows of a batch so that the values of each part stay below `limit`, or are one row.
+fn split_rows(b: Batch, limit: u64) -> Vec<(u64, u64)> {
+    let n = b.rows()
+    let fixed: u64 = 9
+    let texts: u64 = 0
+    for c in b.columns {
+        fixed += 9
+        match c.values {
+            .String(v) => for x in v { texts += x.len() },
+            .Binary(v) => for x in v { texts += x.len() },
+            _ => {},
+        }
+    }
+    if n * fixed + texts <= limit { return [(0, n)] }
+    let sizes: Vec<u64> = Vec.filled(n, fixed)
+    for c in b.columns {
+        match c.values {
+            .String(v) => for i in 0..n { sizes[i] += v[i].len() },
+            .Binary(v) => for i in 0..n { sizes[i] += v[i].len() },
+            _ => {},
+        }
+    }
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let size: u64 = 0
+    for i in 0..n {
+        if i > from && size + sizes[i] > limit { out.push((from, i)); from = i; size = 0 }
+        size += sizes[i]
+    }
+    out.push((from, n))
+    out
+}
+
+/// Rows `from` up to, not including, `to` as the payload of an entry: a columnar MessagePack map as
+/// Go Arc reads it, with exactly these rows in this order. `_arc_time_unit` says what Go guesses from
+/// the size of a timestamp; the name is one that no client sends. Columns that are never stored, or have no value here, are left out.
+pub fn log_payload(measurement: str, b: Batch, from: u64, to: u64) -> Vec<u8> {
+    let used: Vec<u64> = []
+    let tags: Vec<u64> = []
+    for i in 0..b.columns.len() {
+        if !stored(b.columns[i].name) { continue }
+        if b.columns[i].valid is .Some(v) {
+            let any = for k in from..to { if v[k] { break true } } else { false }
+            if !any { continue }
+        }
+        used.push(i)
+        if b.columns[i].tag { tags.push(i) }
+    }
+    let out: Vec<u8> = Vec.with_capacity(std.num.min((to - from) * (used.len() + 1) * 9, PART_BYTES))
+    out.push(if tags.is_empty() { 0x83 } else { 0x84 })
+    put_text(mut out, "m")
+    put_text(mut out, measurement)
+    put_text(mut out, "_arc_time_unit")
+    put_text(mut out, "us")
+    if !tags.is_empty() {
+        put_text(mut out, "tag_keys")
+        put_head(mut out, 0xdd, tags.len())
+        for i in tags { put_text(mut out, b.columns[i].name) }
+    }
+    put_text(mut out, "columns")
+    put_head(mut out, 0xdf, used.len() + 1)
+    put_text(mut out, "time")
+    put_head(mut out, 0xdd, to - from)
+    for k in from..to { put_word(mut out, 0xd3, std.i64.cast_unsigned(b.time[k])) }
+    for i in used {
+        put_text(mut out, b.columns[i].name)
+        put_head(mut out, 0xdd, to - from)
+        for k in from..to {
+            if b.columns[i].valid is .Some(v) && !v[k] { out.push(0xc0); continue }
+            match b.columns[i].values {
+                .Int64(v) => put_word(mut out, 0xd3, std.i64.cast_unsigned(v[k])),
+                .Double(v) => put_word(mut out, 0xcb, v[k].to_bits()),
+                .String(v) => put_text(mut out, v[k]),
+                .Boolean(v) => out.push(if v[k] { 0xc3 } else { 0xc2 }),
+                .Binary(v) => { put_head(mut out, 0xc6, v[k].len()); out.push_bytes(v[k]) }
+                _ => out.push(0xc0),
+            }
+        }
+    }
+    out
+}
+
+priv fn put_text(mut out: Vec<u8>, s: str) {
+    if s.len() < 32 { out.push(0xa0 | s.len().to_u8()) } else { put_head(mut out, 0xdb, s.len()) }
+    out.push_str(s)
+}
+
+/// A type byte and a length of four bytes.
+priv fn put_head(mut out: Vec<u8>, kind: u8, n: u64) {
+    out.push(kind)
+    for s in [24u64, 16, 8, 0] { out.push(((n >> s) & 255).to_u8()) }
+}
+
+priv fn put_word(mut out: Vec<u8>, kind: u8, n: u64) {
+    out.push(kind)
+    for s in [56u64, 48, 40, 32, 24, 16, 8, 0] { out.push(((n >> s) & 255).to_u8()) }
+}
