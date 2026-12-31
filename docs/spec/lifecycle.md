@@ -216,7 +216,7 @@ A file too wide for the shared memory limit goes to a private one-thread DuckDB 
 
 The rows removed are exactly those that a query with the same condition returns, and the dry run counts the same ones.
 
-1. End the jobs of an earlier compaction or delete of the measurement, waiting up to 30 s for queries that still read their files. Then lock its files. When a job is left or the lock is taken: 503 with `Retry-After`.
+1. End the jobs of an earlier compaction or delete of the measurement, waiting up to 30 s for queries that still read their files. Then lock its files. When a job is there now, because it ran until the lock was free, unlock them and do this once more in what is left of the 30 s. When a job is left or the lock is taken: 503 with `Retry-After`.
 2. Store the rows of the database that are in the buffer. **A delete covers every row whose write was answered before the delete arrived.** A row written meanwhile may stay. When they cannot be stored within 30 s, or a crash could still bring them back from the write-ahead log: 503, and nothing is deleted.
 3. Count over all files, and check the limits. Then find the rows once more, in one statement, on a DuckDB instance of its own with half of the memory. The limit counts these rows too. Until here no file has changed.
 4. Delete the files in which every row matches, all at once for queries. That waits up to 1 s for queries that read them. When one still does, these files are replaced like the others.
