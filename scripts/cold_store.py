@@ -8,7 +8,7 @@ are moved by the server yet, so this script moves them as docs/spec/tiering.md s
 without a license and with tiering off. Without the store local data stays available, and a table with cold files is
 refused and never answered in part. No key, bucket or address may show up in an answer, and no key in the log.
 """
-import atexit, http.client, http.server, json, os, signal, socket, subprocess, sys, tempfile, threading, time
+import atexit, http.client, http.server, json, os, signal, socket, ssl, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'conformance'))
 import s3
 
@@ -21,7 +21,8 @@ def free_port():
 
 class Proxy:
     """mode: pass, refuse (closes at once) or silent (takes the request and says nothing)."""
-    def __init__(self, to):
+    def __init__(self, to, tls=None):
+        self.tls = tls
         self.to, self.mode, self.held, self.paths = to, 'pass', [], []
         self.socket = socket.create_server(('127.0.0.1', 0), backlog=100); self.port = self.socket.getsockname()[1]
         threading.Thread(target=self.run, daemon=True).start()
@@ -29,6 +30,7 @@ class Proxy:
         while True: threading.Thread(target=self.serve, args=(self.socket.accept()[0],), daemon=True).start()
     def serve(self, client):
         try:
+            if self.tls: client = self.tls.wrap_socket(client, server_side=True)
             if self.mode == 'silent': self.held.append(client); return
             with client:
                 if self.mode == 'refuse': return
@@ -128,7 +130,7 @@ def without(most=8):
     assert rows(count('near')) == ALL and ask('GET', '/health')[0] == 200 and ask('GET', '/ready')[0] == 200
     for table in ('both', 'far'):
         began = time.monotonic(); status, o = query(count(table)); took = time.monotonic() - began
-        assert status == 503 and 'data' not in o and took < most, (table, status, o, took)
+        assert status == 503 and not o.get('data') and took < most, (table, status, o, took)
 
 for what, env in [('no license', {**cold, **fixed, **tiering}), ('tiering off', {**cold, **fixed}), ('keys from the environment', {**cold, 'AWS_ACCESS_KEY_ID': KEY, 'AWS_SECRET_ACCESS_KEY': SECRET}),
                   ('keys from a service', {**cold, 'AWS_CONTAINER_CREDENTIALS_FULL_URI': 'http://127.0.0.1:%d/keys' % service.server_port})]:
@@ -148,6 +150,17 @@ for mode in ('refuse', 'silent'):
     proxy.mode = mode; took = start({**cold, **fixed, **tiering}); assert took < 8, took; without(40); stop(45); print('ok: a start in %.1f s with a store that is %s' % (took, mode))
 proxy.mode = 'pass'
 
+# With a certificate that only the settings know.
+def openssl(*args): subprocess.run(['openssl', *args], cwd=d, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=cold ca', '-keyout', 'ca.key', '-out', 'ca.pem')
+openssl('req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=localhost', '-keyout', 'key.pem', '-out', 'request.pem')
+with open(d + '/names', 'w') as f: f.write('basicConstraints=CA:FALSE\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n')
+openssl('x509', '-req', '-in', 'request.pem', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-CAcreateserial', '-days', '2', '-extfile', 'names', '-out', 'cert.pem')
+tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); tls.load_cert_chain(d + '/cert.pem', d + '/key.pem'); secure = Proxy(store.port, tls)
+over = {**cold, **fixed, COLD + 'S3_ENDPOINT': 'https://127.0.0.1:%d' % secure.port}
+before = len(said()); start({**over, COLD + 'S3_CA_CERT_FILE': d + '/ca.pem'}); whole(); until('the look over TLS', lambda: 'Cold storage answers' in said()[before:]); stop()
+start(over); without(); stop(); print('ok: over TLS, with the certificate and without it')
+
 # Settings that cannot work: an error while tiering is on, a warning while it is off.
 for what, env, text in [('no bucket', {COLD + 'S3_BUCKET': ''}, 'tiered_storage.cold.s3_bucket is empty'), ('half a key', {COLD + 'S3_SECRET_KEY': ''}, 'only one of tiered_storage.cold.s3_access_key'),
                         ('no such certificate', {COLD + 'S3_CA_CERT_FILE': '/nowhere.pem'}, '/nowhere.pem'), ('azure', {COLD + 'BACKEND': 'azure'}, 'tiered_storage.cold.backend is')]:
@@ -165,5 +178,5 @@ print('ok: a wrong prefix')
 text = said()
 for secret in (SECRET, KEY): assert secret not in text, text[max(0, text.find(secret) - 200):][:400]
 for x in heard:
-    for name in ('CANARY', BUCKET, str(proxy.port), 'abcd1234', '127.0.0.1'): assert name not in x, (name, x[:600])
+    for name in ('CANARY', BUCKET, str(proxy.port), str(secure.port), 'abcd1234', '127.0.0.1'): assert name not in x, (name, x[:600])
 print('ok: %d answers name no key, bucket or address' % len(heard))

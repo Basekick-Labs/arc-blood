@@ -291,7 +291,7 @@ The pool opens all its connections at the start, so `arc_db_connections_open` is
 - At most half of the connections read files in cold storage at once **[diff]**: one for continuous queries, the others for the query routes, which have at least one. With one or two connections that can be all of them. One more such query gets a 503 with `Retry-After`, without waiting, since it already has a connection. Only a query that reads a cold file after the choice by time counts, also when it reads them for the columns alone because no file has a time in the range. The log has a line for each such refusal.
 - A bucket that does not exist is named as the reason. A single missing file is a 503 too, and the log says which settings to look at when it is so for all files.
 
-Not yet: `schema/rebuild`, the transform cache, a cold store in the server, profile, freshness, slow-query log, governance's row cap, and the hooks of section 10. Until the rebuild is there, its route checks the names and `query.stable_schema` and then answers 503 `Schema rebuild is unavailable on this node`, Go's text for a node without a rebuild queue.
+Not yet: `schema/rebuild`, the transform cache, profile, freshness, slow-query log, governance's row cap, and the hooks of section 10. Until the rebuild is there, its route checks the names and `query.stable_schema` and then answers 503 `Schema rebuild is unavailable on this node`, Go's text for a node without a rebuild queue.
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
 

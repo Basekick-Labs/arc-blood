@@ -28,7 +28,7 @@ A feature counts as working only when the conformance tests get the same answers
 | Backup | In progress: backups while the server goes on, to a local directory; restoring them needs Go Arc for now |
 | Iceberg | In progress: the table format, file entries and commits; not in the server yet |
 | Audit log (Enterprise) | Works over HTTP |
-| Cold storage tiering (Enterprise) | In progress: policies for each database, the list of files, scans, and queries that read cold files; a server cannot open a cold store yet, and no files are moved |
+| Cold storage tiering (Enterprise) | In progress: policies for each database, the list of files, scans, and queries that also read files in cold storage on S3; no files are moved yet |
 | Query governance (Enterprise) | In progress: limits per token and the routes for them; not in the server yet |
 | RBAC (Enterprise) | Started; not in the server yet |
 | Clustering, Flight SQL, edge sync | Not planned: this port is a single server with the HTTP API. Switching one of them on stops the start |

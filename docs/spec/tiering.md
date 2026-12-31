@@ -1,6 +1,6 @@
 # Cold storage tiering
 
-**State: plan. Built are policies, `status`, `files`, `stats` and `scan` (section 6), and the lists of section 1 with `Cold` and `Elsewhere`. `migrate` and `reconcile` answer 404, no files are moved, and nothing makes a list yet. Queries read cold files, but the server has no cold store yet, so a table with a `cold` entry answers 503.** A licensed feature (`tiered_storage`): finished daily files move from the hot store (`storage.*`) to a cold object store, and queries read both.
+**State: plan. Built are policies, `status`, `files`, `stats` and `scan` (section 6), and the lists of section 1 with `Cold` and `Elsewhere`. `migrate` and `reconcile` answer 404, no files are moved, and nothing makes a list yet. Queries read cold files: with `tiered_storage.cold.enabled` the server opens the cold store for them, and changes nothing in it.** A licensed feature (`tiered_storage`): finished daily files move from the hot store (`storage.*`) to a cold object store, and queries read both.
 
 **The rule:** at every moment, also after a crash or a power cut, each stored row counts exactly once. When the server cannot tell, the query answers 503. It never leaves rows out silently.
 
@@ -118,6 +118,9 @@ For the units this is one call, `remove_cold(files)`, with the answers done, unc
 - **Moves and routes** need the license. It is checked at the start and before each round. The routes answer as Go Arc's do.
 - **Reading does not.** While there are cold rows and `tiered_storage.cold.*` names the store, queries read them, whatever the license or `tiered_storage.enabled` says.
 - Cold rows, but no usable cold store in the settings: queries of these tables answer 503 and name the setting. Other tables work.
+- **The store never decides whether the server starts.** `tiered_storage.cold.enabled` opens it, for a local hot store. One that does not answer is a warning in the log, from a look that the start does not wait for, and the first query after it is back works. With no keys after 10 seconds, the server starts without the store until the next start, with an error in the log.
+- Settings of the store that cannot work stop the start while `tiered_storage.enabled` is on. While it is off, where Go Arc does not look at them, they are a warning, and the server starts without the store.
+- `s3_ca_cert_file` is for this store alone. `/health` and `/ready` tell about the hot store only. `status` has `enabled` of the cold tier as true when the store is open.
 - A move that was switched is finished in any case, and so is a removal.
 - **Retention, DELETE and the deletion of a database** reach moved files as well, by section 3, with or without a license. None reports success while cold rows remain that it should have removed: DELETE answers 207 with `cold_not_examined` when it cannot read them, and retention ends its run with an error.
 - **At the start** the server warns when tiering is on without a license: no more files are moved, and how many are in cold.
@@ -247,7 +250,7 @@ Without a license at the start the routes do not exist, and when it ends later t
 |---|---|
 | storage | the S3 layer for `.Cold` with `OutcomeUnknown` and `settle`; for `owner.json` a write on the condition of a version |
 | compaction | `wait_for_queries`. The service `Elsewhere`, its uses and the refusal of a job by hand are there |
-| query | the cold view in `fixed_files` is there. Missing: `httpfs` in the build, and before the lockdown a secret and an allowed directory for the prefix alone; no key of the store in an answer or a log line, and no bucket or endpoint in an answer. Without partition pruning, each query of a moved table reads the footer of every cold file |
+| query | the cold view in `fixed_files` is there. Before the lockdown DuckDB gets `httpfs`, a secret, and the prefix as an allowed directory; no key of the store is in an answer or a log line, and no bucket or endpoint in an answer (`scripts/cold_store.py`). Without partition pruning, each query of a moved table reads the footer of every cold file |
 | lifecycle | before files are moved: retention, a DELETE that removes whole files and the deletion of a database call `before_delete` right before they delete. Later section 3 in DELETE, retention, the deletion of a database and the lists of names |
 | ingest | the mark of a complete anchor; the types of columns also from cold files, when the hot store has none with an answer |
 | backup | a table that answers 503 stops a full backup, so that none lacks its rows. Before files are moved: it leaves out what `hidden` names. Later the end of section 5 |
