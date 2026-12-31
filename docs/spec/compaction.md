@@ -415,8 +415,8 @@ Not ported: the port is a single server. So there is no compactor lease, no role
 
 **`Elsewhere`** is what the unit for cold storage says about hot files. Compaction declares it, and that unit provides it together with `OpenJobs.AndElsewhere` on top of `OpenJobs.Live`; without tiering neither is there. Whoever changes files then learns of it from `OpenJobs`:
 
-- `hidden(prefix)` also has the files that count in the other store, or of which that is not decided. No job takes them. Queries do not learn of them by `view`.
-- `blocked(prefix)` tells why nobody may change the files of a table now. A cycle leaves the table out with one discovery error.
+- `hidden(prefix)` also has the files that count in the other store, or of which that is not decided. No job takes them. Queries do not learn of them by `view`. It fails with `Busy` when `blocked(prefix)` has a reason, because nobody can name these files then. Only for the empty prefix it does not: one table must not stop all others.
+- `blocked(prefix)` tells why nobody may change the files under the prefix now: a day, a table, or a database, which is blocked as soon as one of its tables is. A cycle leaves the table out with one discovery error.
 - `before_delete(files)` comes right before the old files of a job or a replacement are deleted, under the hold, also when recovery does that. When it fails, the old files and the manifest stay, and the next try asks again.
 
 A job by hand is refused when `_arc_tiering/files/{database}/{measurement}.json` is there, whatever it says.
@@ -447,7 +447,7 @@ A job by hand is refused when `_arc_tiering/files/{database}/{measurement}.json`
 - `run_in_child` and `run_on_copies` call `begin` and `finish`. They choose the name of the output and send it as `output_name`, so that queries know it before the file exists.
 - `sync(hold)` reads all manifests, at the start and after each recovery. It needs a hold because a child of an earlier server can still publish, and the first hold waits for such children. A child stops by itself soon after its server is gone, unless it hangs in a disk call.
 - **`hide(files)`** takes files out of the tables before they are removed, for retention: they are in `excluded` then. The caller keeps its hold, waits for the queries that read them, removes them and calls `removed(files)`. When it stops early it calls `show(files)` for what is left. None of this is remembered after a restart.
-- `hidden(prefix)` names these files. Everyone who lists files to rewrite, delete or copy them leaves them out: compaction, retention, DELETE, a backup. It fails with `Busy` until `run_background` lets queries read, since nobody knows before that what an earlier server has left.
+- `hidden(prefix)` names these files. Everyone who lists files to rewrite, delete or copy them has to leave them out. Compaction and retention ask here; a DELETE and a backup ask `view`, and a DELETE `blocked` too. It fails with `Busy` until `run_background` lets queries read, since nobody knows before that what an earlier server has left.
 - `close(owner, prefix, why)` refuses queries under a prefix with that text, until the same owner calls `open` for the same prefix. It outlives the task that called it, but not the process. This text is not logged here.
 - `unread()` counts the manifests that cannot be read, for the metric `arc_compaction_open_jobs_unresolved`.
 
