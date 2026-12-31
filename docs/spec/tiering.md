@@ -210,7 +210,7 @@ Without a license at the start the routes do not exist, and when it ends later t
 
 **Differences:**
 
-- Go Arc also writes a row when it writes a file. Here rows come from scans alone, so `files` shows a new file after the next one.
+- Go Arc also writes a row when it writes a file. Here rows come from scans alone, so `files` shows a new file after the next one. Whatever moves or reads cold files must therefore take a file without a row as hot, never as missing.
 - Files with the same hour are in the order of their ids.
 - Right after the start, a scan waits until compaction has looked at its unfinished jobs. `POST .../scan` answers 500 until then.
 - `tier_migrations` lacks Go Arc's index `idx_tier_migrations_started_normalized`, because SQLite as Blood has it cannot write to a database with that one. Go Arc makes it when it opens the file. To come back from Go Arc, see the message of the start check.
