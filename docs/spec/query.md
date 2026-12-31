@@ -217,7 +217,7 @@ The package comments are the reference. What the port relies on, each pinned by 
 - The waiting task sends the interrupts, every 500 ms until the statement ends (as duckdb-go `context.go:77`), so one can never reach the next statement.
 - One statement per call: the shim refuses more than one, and a NUL byte. A `PIVOT` without an `IN` list, which DuckDB splits into several statements, works.
 - Releasing a pooled connection ends an open transaction. Session settings stay: use a dedicated connection for them.
-- A result is outside DuckDB's `memory_limit`, as in Go Arc. Governance's row cap is the only bound on it.
+- A result is outside DuckDB's `memory_limit`, as in Go Arc. Governance's row cap bounds what is sent, not what DuckDB holds.
 - DuckDB gives no chunk both at the end and when it fails to give one. `next` then asks the result for an error, and as a second check compares the rows it gave with the row count of the result. A streamed answer then ends with `"truncated":true` and that reason.
 - `Error.kind` comes from the message prefix, as in Go. `message` is DuckDB's complete text.
 - `lock_down` is a separate last step, after settings and extensions. It bounds files, not functions that change shared state. After `enable_logging` with a path outside the allowed directories, DuckDB fails every statement and ends the process when it closes, from a destructor that no handler can catch. Client SQL must pass section 4 first.

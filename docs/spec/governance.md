@@ -57,9 +57,9 @@ All need an administrator, and each request asks the license: 403 without the fe
 
 `pkg/query` asks `Governance.admit` for each query, and `app/limits.blood` decides at the start whether there is anything to ask. All of this is as in Go [O], unless marked.
 
-- A query is counted on `/api/v1/query` and `/api/v1/query/msgpack` before its body is read, so a bad body counts too, and on `/query/arrow`, `/query/estimate` and `/query/:measurement` after the checks of the statement and of the caller's rights. `SHOW` counts on the first two. `/api/v1/measurements` does not count.
+- A query is counted on `/api/v1/query` and `/api/v1/query/msgpack` before its body is parsed, so a bad body counts too, and on `/query/arrow` and `/query/estimate` after the checks of the statement and of the caller's rights. `/query/:measurement` counts after the checks of its parameters and of the right to that measurement, and before those of the whole statement. `SHOW` counts on the first two. `/api/v1/measurements` does not count.
 - A refused one is a 429 with `Retry-After` in the error form of its route. It counts as a query error in the metrics and is not in the history.
-- An answer stops at the row limit and says so: `rows_capped` and `row_cap` after `row_count`, `Arc-Rows-Capped` as a trailer for Arrow, `row_cap` in the history. An answer with exactly as many rows as the limit says so too. No row behind the limit is asked for, so an error there is never seen.
+- An answer stops at the row limit and says so: `rows_capped` and `row_cap` after `row_count`, `Arc-Rows-Capped` as a trailer for Arrow, `row_cap` in the history. An answer with exactly as many rows as the limit says so too. DuckDB completes the result first, so its own error in a later row still fails the query; what only Arc would refuse there, such as a number that does not fit its type, is never seen. No value of a later row is sent.
 - Each such answer counts in `arc_governance_queries_capped_total`, and a warning in the log names the token and the statement.
 - `max_scan_duration_sec` replaces `query.timeout` in both directions. More than 1,000,000,000 seconds count as that many **[diff]**: the time in nanoseconds must fit its type.
 - `/query/estimate` has the time limit and no row limit.
@@ -67,4 +67,4 @@ All need an administrator, and each request asks the license: 403 without the fe
 - The counters are in memory only. A restart begins them again; the policies stay.
 - At the start a warning tells when a stored policy belongs to the token of `auth.platform_token`. When the table cannot be prepared or read, the server starts without the limits and says so as an error.
 
-A time limit above `query.timeout` has a price **[diff]**. Compaction, retention and deletes keep replaced files for running queries until `query.timeout` and 5 seconds have passed (compaction.md). A query that runs longer than that, and opens such a file only then, is refused or cut off like any other whose file has gone; it never leaves out rows silently.
+A time limit above `query.timeout` has a price **[diff]**. Compaction, retention and deletes keep replaced files for running queries until `query.timeout` and 5 seconds have passed, or 5 minutes without a `query.timeout` (compaction.md). A query that runs longer than that, and opens such a file only then, is refused or cut off like any other whose file has gone; it never leaves out rows silently.

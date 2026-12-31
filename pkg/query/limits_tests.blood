@@ -62,7 +62,7 @@ test "an answer ends at the row limit and says so" {
     }
 }
 
-test "what lies behind the row limit is never read" {
+test "what Arc would refuse behind the row limit is never seen" {
     let left = std.sync.Shared.new_atomic<i64>(1000)
     let told: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
     defer { left.release_atomic(); told.release_mutex() }
@@ -80,6 +80,36 @@ test "what lies behind the row limit is never read" {
                 }
             }
             assert told.with_mutex({ mut v => v.len() }) == 3
+        }
+    }
+}
+
+test "nothing of a row behind the limit is sent, also in a dictionary" {
+    let left = std.sync.Shared.new_atomic<i64>(1000)
+    let told: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer { left.release_atomic(); told.release_mutex() }
+    provide { std.sys.Host, duckdb.Native, arc_metrics.Metrics.Live, std.Log.Null, Tracking.Off } {
+        let dir = std.test.TempDir.with_prefix("arc-query-")?
+        defer { std.test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        for (cap, words) in [(3i64, "SB"), (255, "SB"), (256, "SDB"), (300, "SDB")] {
+            let row = "CASE WHEN i < $cap THEN 'seen' || (i % 5) ELSE 'HIDDEN' || (i % 40) END"
+            let sql = "SELECT $row AS s, [$row] AS l, {'a': $row} AS t, MAP {$row: 1} AS m FROM range(2048) t(i)"
+            provide { Allowing(left, told, cap, 0) } {
+                for (route, path) in [(QUERY, ""), (QUERY_MSGPACK, "/msgpack"), (QUERY_ARROW, "/arrow")] {
+                    let r = limited(d, engine_of(db), route, "POST /api/v1/query$path", sql_body(sql), "x-arc-arrow-dictionary: true\r\n")?
+                    assert r.status == 200 && text_of(r).contains("seen4") == (cap > 4) && !text_of(r).contains("HIDDEN")
+                    if route == QUERY_ARROW { assert ("$cap", shape_of(r.body)) == ("$cap", "${words}E") }
+                }
+            }
+        }
+        // DuckDB has completed the result before the first row, so its own errors count.
+        provide { Allowing(left, told, 3, 0) } {
+            for (route, path) in [(QUERY, ""), (QUERY_MSGPACK, "/msgpack"), (QUERY_ARROW, "/arrow")] {
+                assert limited(d, engine_of(db), route, "POST /api/v1/query$path", sql_body("SELECT CASE WHEN i = 90000 THEN error('boom') ELSE i END AS i FROM range(100000) t(i)"), "")?.status == 400
+            }
         }
     }
 }
@@ -109,7 +139,7 @@ test "each route counts a query once, at its own time" {
                 at += 1
             }
         }
-        for (line, n) in [("GET /api/v1/query/cpu", 1i64), ("HEAD /api/v1/query/cpu", 1), ("GET /api/v1/query/cpu?where=;", 0), ("GET /api/v1/query/cpu?limit=x", 0)] {
+        for (line, n) in [("GET /api/v1/query/cpu", 1i64), ("HEAD /api/v1/query/cpu", 1), ("GET /api/v1/query/cpu?where=;", 0), ("GET /api/v1/query/cpu?limit=x", 0), ("GET /api/v1/query/cpu?where=v%3E(SELECT%201%20FROM%20read_csv('x'))", 1)] {
             let _ = limited(d, e, QUERY_MEASUREMENT, line, "", "")?
             assert ("$line", spent(left)) == ("$line", n)
         }
@@ -163,7 +193,12 @@ test "a token's own time limit replaces that of the server" {
         let hurried = Engine { db, timeout: std.time.nanos(1), max_sql_length: 10_000 }
         provide { Allowing(left, told, 0, 0) } { assert limited(d, hurried, QUERY, "POST /api/v1/query", sql_body("SELECT 1"), "")?.status == 504 }
         provide { Allowing(left, told, std.i64.MAX, std.i64.MAX) } {
-            for (route, path) in routes { assert limited(d, hurried, route, "POST /api/v1/query$path", sql_body("SELECT 1"), "")?.status == 200 }
+            for (route, path) in routes { 
+                // The time also holds while the answer is sent.
+                let r = limited(d, hurried, route, "POST /api/v1/query$path", sql_body("SELECT range AS i FROM range(9000)"), "")?
+                assert r.status == 200 && !text_of(r).contains("truncated")
+                assert match route { QUERY => text_of(r).contains("\"row_count\":9000,"), QUERY_ARROW => shape_of(r.body).ends_with("E"), QUERY_MSGPACK => text_of(r).contains("timestamp"), _ => true }
+            }
             assert limited(d, hurried, QUERY_MEASUREMENT, "GET /api/v1/query/cpu", "", "")?.status == 200
         }
     }
