@@ -42,6 +42,7 @@ The two kinds of name check differ on purpose: writes require a letter first and
 | damaged deflate data | `flate: corrupt input before offset N`, or rarely another text | `flate: corrupt input` |
 | damaged zstd blocks | several texts (`block too small`, `invalid input: ...`), or the window text for a block larger than its window | `corrupt input` or `unexpected EOF` |
 | gzip data cut off inside a stored block that declares more bytes than the limit leaves | 400 | 413 |
+| damaged zstd blocks in a body that is also over the limit | 400 or 413, by which it meets first | sometimes the other one |
 | a zstd frame that declares its size as 2^64-1 | read as unknown | 400 or 413 |
 | multipart and XML request bodies | decoded | 400 `Unprocessable Entity` |
 | form value that is not UTF-8 | bytes kept | U+FFFD |

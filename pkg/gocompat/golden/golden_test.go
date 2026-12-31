@@ -215,7 +215,8 @@ func TestWriteGolden(t *testing.T) {
 	over := gz(strings.Repeat("x", limit+1))
 	gzCases = append(gzCases, []byte{}, cat(gz("a"), append(make([]byte, 4), gz("abc")...)...), cat(gz(""), append(make([]byte, 4), gz("abc")...)...), cat(gz("a"), append(append(make([]byte, 4), gz("abc")...), 0, 0, 0)...),
 		cat(gz("a"), set(g, 2, 7)...), cat(gz("a"), set(g, 3, 0xe0)...), cat(gz("a"), set(g, 3, 2)...), cat(gz("a"), g[:len(g)-1]...), []byte{0x1f, 0x8b, 8, 0x80, 0x10, 0},
-		gzNamed(511), gzNamed(512), gzNamed(600), set(over, -8, over[len(over)-8]^1), set(over, -1, 9), over[:len(over)-1], cat(over, 'z'))
+		gzNamed(511), gzNamed(512), gzNamed(600), set(over, -8, over[len(over)-8]^1), set(over, -1, 9), over[:len(over)-1], cat(over, 'z'),
+		cat(over, set(gz(""), -8, 1)...), cat(over, g...), cat(over, set(g, 2, 7)...), cat(over, g[:12]...), cat(gz(strings.Repeat("x", limit)), set(gz(""), -8, 1)...))
 	rows = nil
 	row := func(in, got []byte, err error) string {
 		msg, large := "", false
