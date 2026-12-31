@@ -39,6 +39,8 @@ conform.py check --bin arc-go --go arc-go --reference        # Go Arc against it
 
 On disk there is one: the storage root can hold `.compaction-jobs.lock` and `.compaction-jobs-held.lock`, which Go Arc does not have. With them a server notices a compaction job that an earlier server left running (`docs/spec/compaction.md`, section 5.1). The check skips these two names there, and only while the files are empty.
 
+`delete/time-in-the-path` stays `todo` for good. Go Arc leaves out files whose path is outside the time range of a delete, and so misses rows that lie under another time. The port reads every file and deletes exactly the rows that match (`docs/spec/lifecycle.md`, section 4).
+
 ## Cases
 
 `cases/<unit>.toml`. Each case gets its own server and an empty directory, so ids and counts are exact. Steps run in order.
@@ -84,9 +86,9 @@ Without `status` there is only the live half, for cases that need something a re
 | `auth` | `"admin"` (default), `"none"`, or a token such as `"${tok}"` |
 | `capture` | `{ tok = "token" }`: keep a member of the JSON answer as `${tok}` |
 | `normalise` | `{ "tokens.*.last_used_at" = "now_any" }`: extra masks for this step. A list of exact values instead of a kind accepts any of them, for the few answers that depend on Go map order |
-| `restart` | `"term"` or `"kill"`, then start again in the same directory |
-| `object` | put objects in the bucket: `{ "s/cpu/notes.txt" = "text" }`, or many: `{ "s/{}.txt" = 1100 }`. Needs `s3` |
-| `copy` | copy every object whose key starts with the first text to the same key with the second text in its place: `["in/s/", "other/s/"]`. Needs `s3` |
+| `restart` | `"term"`, `"kill"`, or `"stop"` (end cleanly and check that nothing is left behind), then start again in the same directory |
+| `object` | put objects in the bucket, or files in `data/arc`: `{ "s/cpu/notes.txt" = "text" }`, or many: `{ "s/{}.txt" = 1100 }`. |
+| `copy` | copy every object or file whose key starts with the first text to the same key with the second text in its place: `["in/s/", "other/s/"]`. |
 | `age` | `true`: stop, move the time in every data file's name back by two days, start. Compaction leaves young files alone. The mask shows it: `<flush-2d>` |
 | `wait` | seconds to wait before the request, for things a server does shortly after start |
 | `status` | what the author expects. `record` refuses an answer with another status, so a case cannot silently test something else |

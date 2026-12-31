@@ -369,6 +369,11 @@ class Swap(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in (Path(tmp) / "_schema").rglob("*.parquet")), schema)
             clock = c.Clock([now])
             self.assertEqual(c.mask_stamp(name(now - c.AGED, "1234567890123456789_b1_daily.parquet"), clock), "a_<compacted-2d>_b1_daily.parquet")
+            rewritten = f"_rewrite_{int(now * 1e9)}.parquet"
+            self.assertEqual(c.mask_stamp(name(now, "123456789") + rewritten, c.Clock()), "a_<flush>_rewrite_<nanos>.parquet")
+            self.assertIn("<flush>_rewrite_<nanos>.parquet: broken", c.mask_stamp("of s/" + name(now, "123456789") + rewritten + ": broken", c.Clock()))
+            self.assertEqual(c.normalise_json(json.dumps([name(now, "123456789") + ".parquet"]), {"*": "data_file"}), '["a_<flush>.parquet"]')
+            self.assertEqual(c.mask_stamp("a_rewrite_1700000000000000000.parquet", c.Clock()), "a_rewrite_1700000000000000000.parquet")
             two = c.Clock([now, now - c.AGED], stored={"x"})      # a recording exactly two days old
             self.assertEqual(c.mask_stamp(name(now - c.AGED, "123456789.parquet"), two), "a_<flush-2d>.parquet")
             self.assertEqual(c.mask_stamp(name(now, "123456789.parquet"), clock), "a_<flush>.parquet")
@@ -528,6 +533,20 @@ class Arrow(unittest.TestCase):
                     for rig in ("/a", "/a/much/longer/directory/name/than/that"))
         self.assertEqual(one, two)
         self.assertNotIn("/a", one["msgpack"])
+
+
+class Folder(unittest.TestCase):
+    def test_modes_and_copy(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "arc"
+            root.mkdir(0o700)
+            f = c.Folder(root)
+            f.call("PUT", "s/cpu/a.txt", b"x")
+            f.copy("s/cpu/", "s/other/deep/")
+            self.assertEqual((root / "s/other/deep/a.txt").read_bytes(), b"x")
+            self.assertEqual({oct(p.stat().st_mode & 0o777) for p in root.rglob("*") if p.is_dir()}, {"0o700"})
+            with self.assertRaises(OSError):
+                f.copy("none/", "s/")
 
 
 if __name__ == "__main__":

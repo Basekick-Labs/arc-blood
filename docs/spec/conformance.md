@@ -77,6 +77,7 @@ Things an implementer would probably get wrong:
 
 | File | Cases | Covers |
 |---|---:|---|
+| `delete.toml` | 20 | row delete: refusals, clauses, dry runs, limits, rewritten and removed files, buffered rows, time keywords, deletes by time, row order, similar names, daily and many files, a crash with the WAL on, files left out by the time in their path, a restart |
 | `s3.toml` | 7 | storage on S3: writes, queries, a restart, a prefix, names that start alike, objects Arc did not write, more than 1000 objects, a damaged object, and changing the binary on a compacted day |
 | `swap.toml` | 7 | changing the binary on the same data, there and back: rows, a kill, tokens, compacted days, late rows after compaction, retention, a continuous query |
 | `milestone-1.toml` | 4 | the first shared target: bootstrap token, write, flush, query, JSON answer |
@@ -96,7 +97,7 @@ Things an implementer would probably get wrong:
 
 The history of a failed continuous query holds DuckDB's own message, and is compared exactly: both engines use DuckDB 1.5.6. Changing that version means recording again.
 
-Not covered yet: swapping with an Arc older than the reference, that a change moves `updated_at`, a continuous query on the Iceberg database, the remote write limits on series, samples, labels and cells, the entries of `/api/v1/logs`, points of the metrics time series, a damaged or full WAL, compaction beyond what the `swap` cases do, scheduled runs of retention and continuous queries, deletes by row, S3 failures (wrong keys, no bucket, an outage) and stores other than SeaweedFS, Azure, GCS, clusters, TLS, load and concurrency.
+Not covered yet: swapping with an Arc older than the reference, that a change moves `updated_at`, a continuous query on the Iceberg database, the remote write limits on series, samples, labels and cells, the entries of `/api/v1/logs`, points of the metrics time series, a damaged or full WAL, compaction beyond what the `swap` cases do, scheduled runs of retention and continuous queries, what a row delete could not finish, S3 failures (wrong keys, no bucket, an outage) and stores other than SeaweedFS, Azure, GCS, clusters, TLS, load and concurrency.
 
 ## Slices
 
