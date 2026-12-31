@@ -118,6 +118,27 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 - **Checks between writes**: a field name that differs from a stored one only in letter case, and a column that changes between text and binary, are refused as in Go. So far that is for line protocol; other formats have to ask `Schemas.spelling` and `kind_change` before their first batch. The stored columns are read at the first write to a measurement; Go does not check until a flush or a query has read them. **[diff]**
 - **Failure**: each file has `flush_timeout_seconds`. An hour that fails does not stop the later ones; three failures in a row do. A failed flush is reported and counted, and its rows leave memory: only the WAL still has them. Do not describe this as a retry.
 
+## 4a. Write-ahead log
+
+With `BufferOptions.log` at `Queued` or `Durable` (`wal.ack_mode`), a batch is appended after every check of its content and before it is buffered.
+
+- **Payload**, the same for every write format: `{"m", "_arc_time_unit": "us", "tag_keys", "columns": {"time": [...], ...}}` in MessagePack, with exactly the rows of the batch in their order. Go Arc can read it, but guesses the unit of the times from their size, so it moves times before about April 1970. Go logs the client's own bytes, or rows. **[diff]** A batch over about 32 MiB is cut between rows into several entries.
+- **Rows keep their place**: a buffer knows for each row which entry it came from. A flush names the rows of each hour file as ranges of their entries.
+- **Order for one file**: `record_intent(path, size, rows)`, store the file, `mark_flushed(rows)`; or `flush_failed(rows)` when the store call failed or did not answer, and for rows of files that were not tried. The marks of a flush are written together at its end, because each call waits for a sync; until then the intents protect its files. Every row is settled once.
+- **Refused after the append** (server stopping, database being deleted, changing columns): the entries are retracted. Go keeps such a write in the log, and it comes back at the next start. **[diff]**
+- **The log does not take a batch**: with `Durable` the write is refused, 503 with `Retry-After: 5`, and entries of the same batch are retracted. With `Queued` it is accepted and only in memory until its flush; counted and logged. Low disk space refuses in both modes.
+- An intent that cannot be written does not stop the flush: the file is then marked at once, and a crash in between stores its rows twice.
+- `write_replayed` with a range settles like a write. The token of a whole entry is settled once, at the end of the flush and without intents, because the batch can be a part of the entry.
+
+What a client can rely on after the process is killed, with a store that answers:
+
+| `wal.ack_mode` | Acknowledged rows |
+|---|---|
+| `durable` | each exactly once; also after a power loss |
+| `queued` | none twice. Missing can be what still waited in the queue of the log, at most `wal.buffer_size` entries, and entries that a full queue did not take, which are logged |
+
+A store call that was given up and still puts its file in place after the replay began can double rows.
+
 ## 5. Flush and Parquet
 
 1. Merge batches in arrival order: union of columns, NULL where a batch lacks one, tags joined. Leave out names that are empty or start with `_`: accepted, never stored, no error. **[run][diff]**
@@ -214,11 +235,11 @@ Needs:
 - core: the `ingest.*`, `server.max_payload_size` and `wal.*` keys.
 - `pkg/gocompat` (MessagePack unit): JSON with Go's escapes and key order, quoting, name checks, decompression.
 - query: `file_published(db, measurement, hour)`, called when a file is stored, or may have been, and before `_schema/` changes, and `schema_changed(db, measurement)` after it did. In return query gets `resolve`, `is_complete` and `fields` for the `_schema/` file.
-- WAL: `append(db, payload)` before buffering returns tokens. Each is settled once: `mark_flushed` when every hour file of its flush is stored, `flush_failed` when one is not, `retract` when the write is refused. `record_intent` names a file that holds every row of its tokens, because recovery drops all of them when it finds the file; a flush of several hours records none until row ranges are used. The WAL never replays an unsettled token of this process. This unit implements `flush_all` and `adopt_intent`, and exports `write_replayed(db, measurement, batch, token)`. Until row ranges are used, a flush that stores one hour and not another stores the first one again on replay; Go does not.
+- WAL: see section 4a. `Buffer.Live` needs a `wal.Wal`; whoever provides a real one also sets `BufferOptions.log`, which is `Off` otherwise. `write_replayed(db, measurement, batch, token)` takes rows back, and `batch_fault(db, measurement, batch)` says what a write would refuse. Not here yet: `wal.Flusher`.
 - Not written yet for `_schema/`: making it for a measurement that has files but none, rebuilding it, and keeping stored DATE and zone-free TIMESTAMP columns, which only native imports make.
 - database delete: `Buffer.seal(database, budget) -> Seal` stops new rows for a database and stores those already taken; `Buffer.unseal(seal, gone)` ends that. **[diff]**: Go accepts writes during a delete.
   - A write request registers once for its database, before `Wal.append`: `write_entries` does it with `Buffer.enter` and `leave`, and any other way into the buffer has to. While the database is sealed it gets 503 with `Retry-After: 1`, and nothing of it reaches the WAL. `seal` waits for the requests that registered before it. Names are compared without ASCII case, which is enough because a write accepts only ASCII names.
-  - `seal` fails, and opens the database again, when rows were not stored, when a store call for it ended unclear less than `flush_timeout_seconds` before, when the budget is over, or at shutdown. The same holds for a write of its `_schema/` files. With the WAL it will also fail when `Wal.mark_flushed` failed for one of its tokens, or when `Wal.pending(database)`, read once, is not 0.
+  - `seal` fails, and opens the database again, when rows were not stored, when a store call for it ended unclear less than `flush_timeout_seconds` before, when the budget is over, or at shutdown. The same holds for a write of its `_schema/` files. With the WAL it also fails when `Wal.pending(database)`, read once after the rows are stored and marked, is not 0.
   - The delete holds `FileLocks` for the database first, so no flush worker may take such a hold. It removes `_schema/{database}/` itself, once every data file is gone, and then calls `unseal` with `gone`: the buffer forgets the column types it knows.
 - lifecycle: the app calls `Buffer.close` when no request runs any more, before the WAL's stop and before it cancels any task. A store on the network fails in a cancelled scope.
 
