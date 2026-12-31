@@ -2,9 +2,8 @@
 
 Reference: Go Arc at 047188b2. Paths are relative to that tree.
 **[O]** observed against a binary built from that commit; **[R]** read in the source only.
-Fixtures (request bytes, status, headers, body) come with the write route, in `testdata/msgpack/`: `write_1mb.json` and
-`write_64mb.json` (same requests, `server.max_payload_size` 1MB and 64MB), `write_state.json`
-(requests that depend on columns already stored), `spec.json`. Bodies over 4 KB are not inlined; `probe.py` rebuilds them.
+Recorded requests and answers are in `pkg/arc_msgpack/route_golden_tests.blood`, with `server.max_payload_size` at 1MB and 64MB;
+`golden/route_probe.py` and `golden/route_golden.py` make that file. Bodies over 4 KB are not in it.
 
 ## 1. Routes (internal/api/msgpack.go:196)
 
@@ -12,7 +11,7 @@ Fixtures (request bytes, status, headers, body) come with the write route, in `t
 |---|---|---|
 | `POST /api/v1/write/msgpack` | token with write on anything; RBAC then checks each measurement | section 2 |
 | `GET /api/v1/write/msgpack/stats` | any valid token | 200 `{"buffer":{...},"decoder":{...}}` |
-| `GET /api/v1/write/msgpack/spec` | any valid token | 200, static 4066-byte body: serve `spec.json` as is |
+| `GET /api/v1/write/msgpack/spec` | any valid token | 200, static 4066-byte body: `spec_document.blood` holds it |
 
 No token: 401 `{"error":"Authentication required","success":false}`. Bad token: 401
 `{"error":"Invalid or expired token","success":false}` **[O]** (auth unit owns these).
@@ -235,10 +234,10 @@ Decompression, Go-style JSON and text come from `pkg/gocompat`. The wire decoder
 
 ## 10. The port's reader (`pkg/arc_msgpack`)
 
-`read_write(body, now, known, key)` decodes, picks the row reader, and drops items and names; it fails with
-`Malformed` (400) or `TooSparse` (413). The handler then checks the database, `Decoded.measurements` and the
-permissions, and calls `Decoded.parts`, which types the columns. This keeps Go's order of answers: a bad name or
-a missing permission wins over a value that does not fit.
+A write is read in steps, and the handler asks for the memory of each step before it: `decode_body` (values), `Body.read` (items; a bad
+body fails with `BadPayload`, 400), `Payload.check` (drops by name, plain rows as columns; `TooSparse`, 413). The handler then checks the
+database, the name of every one of `Decoded.measurements` and then the permission for each, and calls `Decoded.parts`, which types the
+columns. This keeps Go's order of answers: a bad name or a missing permission wins over a value that does not fit.
 
 - Every payload is decoded once, by one decoder. Go's typed columnar decoder has no answers of its own, so only the choice between its two row readers is ported (`plain.blood`).
 - `Parts.late` are rows lost while rows become columns. Go sorts them together with refused batches, after the drops of `Decoded`.
@@ -247,21 +246,41 @@ a missing permission wins over a value that does not fit.
 **Check against Go**: 666 requests in the tests, and 150,000 random requests in a separate run (rows, columnar items, nested batches, odd
 types, timestamps over the whole range, damaged bytes). They match, apart from the differences listed in this document and requests whose answer in Go is random.
 
-**Memory**: a decoded value takes about 57 bytes, however small it is on the wire, also under a key that is ignored. A 10 MB body of
-one-byte values needs about 600 MB. Go's typed decoders need far less, its generic one about as much. Before a release, plain columnar bodies need a
-decoder that writes straight into typed columns, and the admission budget has to count this.
+**Memory limit, for now.** A decoded value takes far more memory than its bytes in the body, so a write is refused when decoding it
+would take more than 256 MB (413), or when all writes being decoded would take more than 1 GB together (503 with `Retry-After: 1` and
+`X-Arc-Ingest-Refused: write_bytes_in_flight`). Go has no such limit: its `ingest.max_write_bytes_in_flight` counts body bytes and is off
+by default. The estimate (`memory.blood`):
 
-Open: the admission budget, `known_columns` (with the `_schema/` slice of ingest), stats.
+- for each byte of the body 2, for each value 72, for each map or array 512, for each nil 24 more;
+- for a text 48 and 3 for each of its bytes more, and 12 more for each byte of a text that is not UTF-8, because repair makes it longer;
+- for rows: 400 for each value of `f`, 5 for each byte of the text that a tag value of another type becomes, 200 for each key of the widest row, and
+  for the columns they make 25 for each cell (60 for text), 900 for each column and 1024 for each measurement;
+- a compressed body is decompressed into rooms that grow up to a quarter of the limit, each counted three times. A larger one gets the 413.
+
+It was compared with the peak that the process really reached, less the body as received (which is not counted) and 3 MB for the process, for about 90
+bodies, among them ones built to beat it: it was above that peak for each. The limit refuses, for example, a columnar body with more than about 2.9 million
+floats (27 MB), about 100,000 rows in one request, or one row with more than about 200,000 fields. Conformance cases stay far below it. A reader
+that writes columnar bodies straight into typed columns comes next; the limit is then raised for them.
+
+**Long names.** Answers quote at most the first 1,024 bytes of a measurement name, followed by `...`. Go quotes all of it, so that its answer can be five times the request.
+
+**`x-arc-wait`** is compared with `visible` in ASCII letters only: Go also takes `viſible`, and drops Unicode spaces around it.
+
+Open: the admission budget, `known_columns` (with the `_schema/` slice of ingest).
 
 ## 11. Slices
 
 1. Framing walker and value decoder. Done.
 2. Columnar items, rows, arrays, batches, drops, name filter, both row readers. Done, without a route.
-3. The write route, `/spec` and `/stats`, with gzip and zstd.
-4. Raw WAL payloads and replay.
-5. Stored-type conflicts and known columns.
-6. Sorted merge.
-7. Admission budget, visible wait, cluster forwarding.
+3. The write route, `/spec` and `/stats`, with gzip and zstd. Done; the server mounts it when the shared write of `pkg/ingest` is there. Until later slices:
+   - `x-arc-wait: visible` always gets the 403 of a server that has the feature turned off, whatever `ingest.wait_visible_enabled` says.
+   - No name is reserved for the Iceberg warehouse, and known columns are not looked up. Metrics are not counted.
+   - `typed_decode_hits` counts every columnar body, also one whose values send Go to its generic reader.
+4. A reader from columnar bodies straight into typed columns, which also decides hits and misses as Go does.
+5. Raw WAL payloads and replay.
+6. Stored-type conflicts and known columns.
+7. Sorted merge.
+8. Admission budget, visible wait, cluster forwarding.
 
 ## 12. WAL replay and splitting (agreed with the wal and ingest units)
 

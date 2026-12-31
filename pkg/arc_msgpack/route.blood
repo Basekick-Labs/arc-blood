@@ -1,0 +1,193 @@
+/// `/api/v1/write/msgpack` with its `/stats` and `/spec`.
+namespace arc_msgpack
+
+const WRITE: u32 = 400
+const STATS: u32 = 401
+const SPEC: u32 = 402
+
+pub fn routes(mut b: server.Routes) fails { server.RouteError } {
+    b.add(.Post, "/api/v1/write/msgpack", WRITE, .WriteAnywhere)?
+    b.add(.Get, "/api/v1/write/msgpack/stats", STATS, .Authenticated)?
+    b.add(.Get, "/api/v1/write/msgpack/spec", SPEC, .Authenticated)?
+}
+
+/// The answer to a write after its rows went to the buffer.
+pub struct Written {
+    pub status: u16
+    /// JSON; empty with 204.
+    pub body: str
+}
+
+/// What the route needs from the rest of the server.
+pub service Writes {
+    /// Whether the caller may write this measurement. The route asks for each one in a request.
+    fn may_write(caller: server.Caller, database: str, measurement: str) -> bool;
+    /// Writes the parts and answers for them: 204, unless a row was refused or a point dropped.
+    /// `drops` were left out before; one can have 0 points, which do not count.
+    fn write(database: str, move parts: Parts, move drops: Vec<ingest.Drop>) -> Written;
+    /// Logs drops of a request that has nothing left to write.
+    fn log_drops(database: str, drops: [ingest.Drop]);
+    /// `buffer` in the answer of the stats route: a JSON object.
+    fn buffer_stats() -> str;
+}
+
+/// `max_payload` is `server.max_payload_size`: also the most that a compressed body may decompress to, if
+/// there is memory for it.
+pub fn handle(mut req: server.Request, max_payload: u64) -> server.Response
+    needs { Decoding, Writes, std.sys.Clock, std.sys.Random, std.Log } {
+    match req.route_id {
+        WRITE => {
+            let id = Decoding.open()
+            defer Decoding.close(id)
+            write(mut req, id, max_payload) catch { e => return move e.response }
+        }
+        STATS => server.Response.json(200, "{\"buffer\":${Writes.buffer_stats()},\"decoder\":${stats_json(Decoding.stats())}}")
+        SPEC => server.Response.json(200, SPEC_DOCUMENT)
+        _ => server.Response.error(500, "no handler for route ${req.route_id}")
+    }
+}
+
+/// Ends a write early.
+priv struct Refused { response: server.Response }
+
+priv fn refused(status: u16, message: str) -> Refused { Refused { response: server.Response.error(status, message) } }
+
+/// The checks are in Go Arc's order (docs/spec/arc_msgpack.md, section 2).
+priv fn write(mut req: server.Request, id: u64, max_payload: u64) -> server.Response
+    needs { Decoding, Writes, std.sys.Clock, std.sys.Random, std.Log } fails { Refused } {
+    if req.header("x-arc-wait") is .Some(wait) && !wait.is_empty() {
+        if !std.text.eq_ignore_ascii_case(wait, "visible") {
+            fail refused(400, "invalid x-arc-wait value: the only value is \"visible\"; nothing was written")
+        }
+        fail refused(403, "x-arc-wait is disabled. Set ingest.wait_visible_enabled=true in arc.toml to enable it; nothing was written")
+    }
+    let raw = std.mem.take(mut req.body)
+    if raw.is_empty() { fail refused(400, "Empty payload") }
+    let key = std.crypto.SipKey.random() catch { _ => {
+        std.Log.error("MessagePack write failed: no random numbers from the system")
+        fail refused(500, "Failed to write records: no random numbers from the system")
+    } }
+    let d = match expand(raw.view_of(), id, max_payload)? {
+        .Some(body) => read_body(body, id, body.len(), key)?,
+        .None => read_body(raw.view_of(), id, 0, key)?,
+    }
+
+    let database = req.header("x-arc-database") ?? ""
+    if database.is_empty() { database = "default" }
+    if !gocompat.is_database_name(database) { fail refused(400, ingest.BAD_DATABASE) }
+    let dropped: u64 = 0
+    for x in d.drops { dropped += x.points }
+    if d.records == 0 && dropped > 0 {
+        Writes.log_drops(database, d.drops)
+        fail refused(400, ingest.partial_write(d.drops, false))
+    }
+    let measurements = d.measurements(key)
+    for m in measurements {
+        if !gocompat.is_measurement_name(m) { fail refused(400, ingest.bad_measurement(ingest.Name.of(m))) }
+    }
+    for m in measurements {
+        let name = ingest.sanitize(m)
+        if !Writes.may_write(req.caller, database, name) {
+            std.Log.warn("RBAC denied write access", [.Int("token_id", if req.caller is .Token(identity) { identity.id } else { 0 }), .Str("database", database), .Str("measurement", name)])
+            fail refused(403, "access denied: no write permission for $database.$name")
+        }
+    }
+    let drops = std.mem.take(mut d.drops)
+    let parts = (move d).parts(key) catch { ingest.TooSparse {} => fail too_sparse_answer() }
+    let w = Writes.write(database, move parts, move drops)
+    if w.status == 204 { server.Response.empty(204) } else { server.Response.json(w.status, w.body) }
+}
+
+priv fn too_sparse_answer() -> Refused needs { std.Log } {
+    std.Log.warn("MessagePack write refused", [.Str("error", ingest.TOO_SPARSE)])
+    refused(413, ingest.TOO_SPARSE)
+}
+
+/// Decodes and counts. `held` is the size of a decompressed body; the body as received is not counted.
+priv fn read_body(body: [u8], id: u64, held: u64, key: std.crypto.SipKey) -> Decoded
+    needs { Decoding, std.sys.Clock, std.Log } fails { Refused } {
+    // A body without a cost is one that decoding refuses at once.
+    let cost = held.saturating_add(body_cost(body) ?? 0)
+    hold(id, cost)?
+    let b = decode_body(body) catch { e => fail bad_payload(e, body) }
+    cost = cost.saturating_add(b.cost())
+    hold(id, cost)?
+    let p = (move b).read(|| std.sys.Clock.wall().ns.div_floor(1000), key) catch { e => fail bad_payload(e, body) }
+    hold(id, cost.saturating_add(p.cost(key)))?
+    let (records, typed) = (p.records, p.typed)
+    let d = (move p).check({ _, _ => .None }, key) catch { ingest.TooSparse {} => fail too_sparse_answer() }
+    Decoding.count(DecoderStats { decoded: records, typed_hits: if typed { 1 } else { 0 }, typed_misses: if typed { 0 } else { 1 } })
+    d
+}
+
+priv fn bad_payload(e: BadPayload, body: [u8]) -> Refused needs { Decoding, std.Log } {
+    Decoding.count(DecoderStats { errors: 1, typed_misses: if body.is_empty() { 0 } else { 1 } })
+    std.Log.error("Failed to decode MessagePack", [.Str("error", ingest.sanitize(e.message))])
+    let message = std.bytes.of_str("Invalid MessagePack payload: ")
+    message.push_bytes(e.message)
+    Refused { response: server.Response.json(400, "{\"error\":${gocompat.json_str(message)}}") }
+}
+
+/// Sets what the request holds, or refuses it. This limit is the port's own; Go Arc has none.
+priv fn hold(id: u64, bytes: u64) needs { Decoding, std.Log } fails { Refused } {
+    match Decoding.hold(id, bytes) {
+        .None => ()
+        .Some(.TooLarge) => fail too_much_memory()
+        .Some(.Busy) => {
+            std.Log.warn("MessagePack write refused: other writes hold the memory for decoding")
+            let r = server.Response.error(503, "Write rejected (retry): write refused: the writes being decoded on this server use all the memory set aside for them; nothing was written, retry")
+            r.add_header("X-Arc-Ingest-Refused", "write_bytes_in_flight")
+            r.add_header("Retry-After", "1")
+            fail Refused { response: move r }
+        }
+    }
+}
+
+priv fn too_much_memory() -> Refused needs { std.Log } {
+    std.Log.warn("MessagePack write refused: decoding it would take too much memory")
+    refused(413, "write refused: decoding it would take more memory than this server allows for one write; split the batch and retry")
+}
+
+/// The room of the first attempt. Most bodies need no second one.
+const FIRST_ROOM: u64 = 65_536
+
+/// The decompressed body, or `.None` when `raw` is not compressed.
+///
+/// A small body can claim any size. So it is decompressed into a small room first, and again into
+/// a larger one, until it fits. While it grows, the output takes up to three times its size.
+priv fn expand(raw: [u8], id: u64, max_payload: u64) -> Option<Vec<u8>> needs { Decoding, std.Log } fails { Refused } {
+    let gzip = gocompat.is_gzip(raw)
+    if !gzip && !gocompat.is_zstd(raw) { return .None }
+    let max = if max_payload == 0 { ingest.MAX_BODY } else { max_payload }
+    // Reading a body takes several times its size, so a larger one is refused anyway.
+    let cap = std.num.min(max, Decoding.limits().request / 4)
+    let room = std.num.min(cap, std.num.max(FIRST_ROOM, raw.len().saturating_mul(4)))
+    loop {
+        hold(id, 3 * room)?
+        let result = if gzip { try gocompat.gunzip(raw, room) } else { try gocompat.unzstd(raw, room) }
+        match move result {
+            .Ok(body) => {
+                hold(id, body.len())?
+                return .Some(move body)
+            }
+            .Err(e) => {
+                if room < cap && e.over_cap {
+                    room = std.num.min(cap, room.saturating_mul(4))
+                    continue
+                }
+                if cap < max && e.over_cap { fail too_much_memory() }
+                if e.too_large {
+                    fail refused(413, "Payload too large: ${e.message}. Consider batching into smaller requests.")
+                }
+                let kind = if gzip { "gzip" } else { "zstd" }
+                std.Log.error("Failed to decompress $kind data", [.Str("error", e.message)])
+                fail refused(400, "Invalid $kind compression: ${e.message}")
+            }
+        }
+    }
+}
+
+priv fn stats_json(s: DecoderStats) -> str {
+    let rate = if s.decoded == 0 { 0.0 } else { s.errors.to_f64() / s.decoded.to_f64() }
+    "{\"error_rate\":${gocompat.format_f64(rate)},\"total_decoded\":${s.decoded},\"total_errors\":${s.errors},\"typed_decode_hits\":${s.typed_hits},\"typed_decode_misses\":${s.typed_misses}}"
+}

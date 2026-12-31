@@ -1,0 +1,246 @@
+/// Memory for decoding. A decoded value takes far more memory than its bytes in the body, so each
+/// step of reading a body has an estimate, and a request that would take too much is refused before
+/// that step.
+namespace arc_msgpack
+
+/// An upper estimate, in bytes, for decoding a body and reading its items. `.None` for a body that decoding refuses.
+/// The factors come from measured peaks, see docs/spec/arc_msgpack.md, section 10.
+pub fn body_cost(body: [u8]) -> Option<u64> {
+    let .Some(s) = shape(body) else { return .None }
+    .Some(2 * body.len() + 72 * s.values + 48 * s.texts + 24 * s.nils + 512 * s.containers + 3 * s.text_bytes + 12 * s.bad_bytes)
+}
+
+/// What reading the items takes on top of [[body_cost]]: names for the fields of `f`, and text for
+/// tag values that are not text. While one row is read, the keys of its maps are also in a hash map.
+pub fn Body.cost(b: Body) -> u64 {
+    let widest: u64 = 0
+    items_cost(b.value, mut widest) + KEY_SET * widest
+}
+
+/// Notes the most keys of any item in `widest`.
+priv fn items_cost(v: Value, mut widest: u64) -> u64 {
+    match v {
+        .Array(items) => {
+            let total: u64 = 0
+            for item in items { if item is .Map(_) { total += items_cost(item, mut widest) } }
+            total
+        }
+        .Map(entries) => {
+            let total: u64 = 0
+            let keys = entries.len()
+            for e in entries {
+                if e.value is .Map(inner) { keys += inner.len() }
+                // Of a repeated key only one value is used; all are counted.
+                if e.key.view_of().eq("batch") {
+                    if e.value is .Array(_) { total += items_cost(e.value, mut widest) }
+                } else if e.key.view_of().eq("f") {
+                    if e.value is .Array(list) { total += POSITIONAL * list.len() }
+                } else if e.key.view_of().eq("tags") {
+                    if e.value is .Map(tags) { for t in tags { if !(t.value is .Str(_)) { total += 5 * text_size(t.value) } } }
+                }
+            }
+            widest = std.num.max(widest, keys)
+            total
+        }
+        _ => 0,
+    }
+}
+
+/// At least as many bytes as [[tag_text]] gives.
+priv fn text_size(v: Value) -> u64 {
+    match v {
+        .Str(s) => 3 * s.len(),
+        .Bin(bytes) => 4 * bytes.len() + 2,
+        .Array(items) => {
+            let total: u64 = 2
+            for item in items { total += text_size(item) + 1 }
+            total
+        }
+        .Map(entries) => {
+            let total: u64 = 5
+            for e in entries { total += 3 * e.key.len() + text_size(e.value) + 2 }
+            total
+        }
+        .OtherMap { entries, .. } => {
+            let total: u64 = 5
+            for e in entries { total += text_size(e.key) + text_size(e.value) + 2 }
+            total
+        }
+        .Time { .. } => 64,
+        _ => 32,
+    }
+}
+
+/// The columns of one measurement's rows.
+priv struct Tally {
+    rows: u64
+    tags: std.SecureMap<Vec<u8>, bool>
+    fields: std.SecureMap<Vec<u8>, bool>
+    /// How many of the columns hold text.
+    texts: u64
+    /// Where its last row is in the items.
+    last: u64
+}
+
+const KEY_SET: u64 = 200
+const POSITIONAL: u64 = 400
+const CELL: u64 = 25
+const TEXT_CELL: u64 = 60
+const COLUMN: u64 = 900
+const GROUP: u64 = 1024
+
+/// What the columns of the rows will take on top of the other two. Rows with different names make
+/// columns that are mostly empty, so this can be much more than the body.
+pub fn Payload.cost(p: Payload, key: std.crypto.SipKey) -> u64 {
+    let ids: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key(key)
+    let groups: Vec<Tally> = []
+    let name_bytes: u64 = 0
+    let filled: u64 = 0
+    let rows: u64 = 0
+    for i in 0..p.read.items.len() {
+        let r = match p.read.items[i] {
+            .Columnar(c) => {
+                for raw in c.columns { name_bytes += raw.name.len() }
+                continue
+            }
+            .Row(r) => r,
+        }
+        rows += 1
+        filled += r.tags.len() + r.fields.len()
+        let id = number_of(mut ids, r.measurement)
+        if id == groups.len() {
+            groups.push(Tally { rows: 0, tags: std.SecureMap.with_key(key), fields: std.SecureMap.with_key(key), texts: 0, last: i })
+        } else if p.read.items[groups[id].last] is .Row(before) && same_names(before, r) {
+            groups[id].rows += 1
+            continue
+        }
+        groups[id].rows += 1
+        groups[id].last = i
+        for t in r.tags { if add_name(mut groups[id].tags, t.name, mut name_bytes) { groups[id].texts += 1 } }
+        // A field named like a tag has a column of its own.
+        for f in r.fields { if add_name(mut groups[id].fields, f.key, mut name_bytes) && f.value is .Str(_) | .Bin(_) | .Nil { groups[id].texts += 1 } }
+    }
+    let cells: u64 = 0
+    let text_cells: u64 = 0
+    let columns: u64 = 0
+    for i in 0..groups.len() {
+        let width = groups[i].tags.len() + groups[i].fields.len()
+        columns += width
+        // The builder reserves the columns of the first measurement for all rows of the request.
+        let height = if i == 0 { rows } else { groups[i].rows }
+        cells = cells.saturating_add(height.saturating_mul(width))
+        text_cells = text_cells.saturating_add(height.saturating_mul(groups[i].texts))
+    }
+    // Both row readers stop at this many cells, see `ingest.TOO_SPARSE`.
+    let most = 9 * filled + 4_194_304
+    CELL * std.num.min(cells, most) + (TEXT_CELL - CELL) * std.num.min(text_cells, most) + COLUMN * columns + GROUP * groups.len() + 8 * name_bytes
+}
+
+/// Whether the name is new.
+priv fn add_name(mut names: std.SecureMap<Vec<u8>, bool>, name: [u8], mut name_bytes: u64) -> bool {
+    if names.index_of_slice_opt(name) is .Some(_) { return false }
+    names.insert(name.to_vec(), true)
+    name_bytes += name.len()
+    true
+}
+
+/// Whether two rows have the same names in the same order, as rows of one writer do.
+priv fn same_names(a: Row, b: Row) -> bool {
+    if a.tags.len() != b.tags.len() || a.fields.len() != b.fields.len() { return false }
+    for i in 0..a.tags.len() { if a.tags[i].name != b.tags[i].name { return false } }
+    for i in 0..a.fields.len() { if a.fields[i].key != b.fields[i].key { return false } }
+    true
+}
+
+/// How much memory decoding may take, in bytes.
+@derive(Copy)
+pub struct DecodeLimits {
+    pub request: u64 = 268_435_456
+    /// For all requests that are decoded at the same time.
+    pub total: u64 = 1_073_741_824
+}
+
+@derive(Copy, Eq, Show)
+pub enum NoRoom {
+    /// The request alone is over its limit: 413.
+    TooLarge
+    /// Other requests hold the memory: 503.
+    Busy
+}
+
+/// `decoder` in the answer of the stats route.
+@derive(Copy, Eq, Show)
+pub struct DecoderStats {
+    pub decoded: u64 = 0
+    pub errors: u64 = 0
+    pub typed_hits: u64 = 0
+    pub typed_misses: u64 = 0
+}
+
+/// What all requests share: the memory held for decoding, and the counters.
+pub shareable service Decoding {
+    fn limits() -> DecodeLimits;
+    /// Starts a request that holds nothing yet.
+    fn open() -> u64;
+    /// Sets what the request holds in total. After a refusal it holds what it held before.
+    fn hold(id: u64, bytes: u64) -> Option<NoRoom>;
+    fn close(id: u64);
+    fn count(more: DecoderStats);
+    fn stats() -> DecoderStats;
+}
+
+priv struct DecodingState {
+    held: Map<u64, u64>
+    total: u64
+    next_id: u64
+    stats: DecoderStats
+}
+
+priv fn new_decoding() -> std.sync.Shared<std.sync.Mutex<DecodingState>> {
+    std.sync.Shared.new_mutex(DecodingState { held: Map.new(), total: 0, next_id: 1, stats: DecoderStats {} })
+}
+
+priv fn end_decoding(move s: std.sync.Shared<std.sync.Mutex<DecodingState>>) { std.sync.Shared.release_mutex(move s) }
+
+pub layer Decoding.Live(limits: DecodeLimits): Decoding {
+    let state: std.sync.Shared<std.sync.Mutex<DecodingState>> = new_decoding()
+    defer end_decoding(move state)
+
+    fn limits() -> DecodeLimits { limits }
+
+    fn open() -> u64 {
+        state.with_mutex { mut s =>
+            let id = s.next_id
+            s.next_id += 1
+            s.held.insert(id, 0)
+            id
+        }
+    }
+
+    fn hold(id: u64, bytes: u64) -> Option<NoRoom> {
+        if bytes > limits.request { return .Some(.TooLarge) }
+        state.with_mutex { mut s =>
+            let before = s.held.get_cloned(id) ?? 0
+            let total = s.total - before + bytes
+            if bytes > before && total > limits.total { return .Some(.Busy) }
+            s.total = total
+            s.held.insert(id, bytes)
+            .None
+        }
+    }
+
+    fn close(id: u64) {
+        state.with_mutex { mut s => if s.held.remove(id) is .Some(bytes) { s.total -= bytes } }
+    }
+
+    fn count(more: DecoderStats) {
+        state.with_mutex { mut s =>
+            s.stats.decoded += more.decoded
+            s.stats.errors += more.errors
+            s.stats.typed_hits += more.typed_hits
+            s.stats.typed_misses += more.typed_misses
+        }
+    }
+
+    fn stats() -> DecoderStats { state.with_mutex { mut s => s.stats } }
+}
