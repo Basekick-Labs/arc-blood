@@ -1,0 +1,276 @@
+namespace mqtt
+
+/// base64 of the bytes 0 to 31.
+priv const KEY: str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+
+/// 2025-01-01T00:00:00.123456789Z
+priv const AT: i64 = 1_735_689_600_123_456_789
+
+priv layer At: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: AT } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv fn shown(s: Subscription) -> str {
+    let w = gocompat.JsonWriter.new()
+    s.write(mut w)
+    w.finish()
+}
+
+/// The answer without what differs each time.
+priv fn plain(s: Subscription) -> str {
+    let t = shown(s).replace("\"id\":\"${s.id}\"", "\"id\":\"ID\"").replace("2025-01-01T00:00:00.123456789Z", "NANOS").replace("2025-01-01T00:00:00Z", "SECONDS")
+    if s.client_id.len() == 12 && s.client_id.starts_with("arc-") { t.replace("\"client_id\":\"${s.client_id}\"", "\"client_id\":\"CLIENT\"") } else { t }
+}
+
+priv fn refused(status: i64, why: str) -> (i64, str) { (status, "{\"error\":${gocompat.json_str(why)},\"success\":false}") }
+
+priv fn fine(status: i64, s: Subscription) -> (i64, str) { (status, "{\"subscription\":${plain(s)},\"success\":true}") }
+
+priv fn created(vault: Vault, kind: str, body: str) -> Subscription needs { sql.Db, std.sys.Clock, std.sys.Random } fails { gocompat.BadBody, Invalid, sql.Error, std.os.Errno } {
+    let s = Request.parse(kind, std.bytes.of_str(body), true)?.create(vault)?
+    store_new(mut s)?
+    s
+}
+
+priv fn one(id: str) -> Subscription needs { sql.Db } fails { sql.Error, BadRow, std.NotFound } {
+    let .Some(r) = stored(id)? else { fail std.NotFound {} }
+    r?
+}
+
+/// What the routes do with the table and the checks.
+priv fn call(vault: Vault, method: str, id: str, body: str, kind: str) -> (i64, str)
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, BadRow, std.os.Errno }
+{
+    try {
+        match method {
+            "POST" => fine(201, created(vault, kind, body)?)
+            "PUT" => {
+                let r = Request.parse(kind, std.bytes.of_str(body), false)?
+                let s = one(id)?
+                r.change(mut s, vault)?
+                let _ = store_change(mut s)?
+                fine(200, s)
+            }
+            "DELETE" => if unstore(id)? { (200, "{\"message\":\"Subscription deleted\",\"success\":true}") } else { fail std.NotFound {} }
+            _ => fine(200, one(id)?)
+        }
+    } catch {
+        gocompat.BadBody { message } => refused(400, "Invalid request body: $message")
+        Invalid { why } => refused(400, "validation error: $why")
+        std.NotFound {} => refused(404, "Subscription not found")
+        sql.Error.UniqueViolation { .. } => refused(409, "subscription name already exists: subscription with name 'n' already exists")
+        _ => ?
+    }
+}
+
+test "definitions answer as Go Arc does" {
+    provide { std.sys.Host, sql.sqlite.Memory } { provide { At } {
+        migrate()?
+        let vault = Vault.new(KEY)?
+        let full = ""
+        let n: u64 = 0
+        for (method, path, body, kind, status, want) in mqtt_golden() {
+            let parts = std.text.split(path, "/")
+            // The others need the manager. Those with a start at once answer after it.
+            if parts[1] != "subscriptions" || (method == "GET" && parts.len() == 2) || (parts.len() > 3 && !parts[3].is_empty()) || method == "PATCH" || body.contains("\"auto_start\":true") { continue }
+            let id = if parts.len() > 2 && parts[2] == "ID" { full.clone() } else if parts.len() > 2 { parts[2].clone() } else { "" }
+            let (got_status, got) = call(vault, method, id, body, kind)?
+            if got_status != status || got != want { let _ = dbg("$method $path $body: $got_status $got\nwant $status $want") }
+            assert got_status == status && got == want
+            n += 1
+            if body.contains("\"full\"") { full = sql.scalar<str>("SELECT id FROM mqtt_subscriptions WHERE name = 'full'", [])? }
+        }
+        assert n > 80
+    } }
+}
+
+/// A stored row with a password in the URL and another one beside it, encrypted with KEY.
+priv const A_ROW: str = "INSERT INTO mqtt_subscriptions VALUES ('a9002fc1-262f-4ae2-a743-70441cabe505','p','tcp://me:in%20url@127.0.0.1:1','arc-aca9aa49','[\"a/\\u003cb\\u003e\"]',1,'d','u','Xm7BoMDTFbI00NHro7dOE6715sClpgcWugYIZ8iLIz2cDcoe3rCh',0,'','','',0,0,'stopped','',NULL,60,30,1,60,0,'2026-12-31T14:26:19Z','2026-12-31T14:26:19Z')"
+
+test "a stored password is opened, and one in a stored URL is never shown" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        sql.exec(A_ROW, [])?
+        let vault = Vault.new(KEY)?
+        let s = one("a9002fc1-262f-4ae2-a743-70441cabe505")?
+        assert vault.open(s.password)? == "zwei€ \"x\""
+        assert s.topics == ["a/<b>"] && s.broker == "tcp://me:in%20url@127.0.0.1:1"
+        let t = shown(s)
+        assert t.contains("\"broker\":\"tcp://me:REDACTED@127.0.0.1:1\"") && t.contains("\"created_at\":\"2026-12-31T14:26:19Z\"") && !t.contains("url@") && !t.contains("Xm7B")
+        // Writing it back changes nothing but the time.
+        let before = plain(s)
+        assert store_change(mut s)?
+        let again = one(s.id)?
+        again.updated = one(s.id)?.created
+        assert plain(again) == before && again.password == s.password
+        assert sql.scalar<str>("SELECT typeof(topic_mapping) || typeof(username) || typeof(password_encrypted) || reconnect_min_seconds FROM mqtt_subscriptions", [])? == "nulltexttext1"
+        // What a client was shown and sends back leaves the URL alone, and its credentials move to their fields.
+        Request.parse("application/json", std.bytes.of_str("{\"broker\":\"tcp://me:REDACTED@127.0.0.1:1\",\"qos\":2}"), false)?.change(mut s, vault)?
+        assert s.broker == "tcp://127.0.0.1:1" && s.username == "me" && vault.open(s.password)? == "in url" && s.qos == 2
+    }
+}
+
+test "damaged rows are named and do not hide the others" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        for (id, change) in [
+            ("a", "topics = '[1]'"), ("b", "topics = ''"), ("c", "topic_mapping = '{\"x\":5}'"), ("d", "qos = 'one'"), ("e", "topic_mapping = '{'"),
+            ("f", "created_at = 'x', qos = NULL, keep_alive_seconds = NULL, username = NULL"), ("g", "name = CAST(x'ff' AS TEXT), auto_start = 0"), ("h", "qos = CAST(x'ff' AS TEXT)"), ("i", "topics = '[\"a\"],\"x\":1'"), ("j", "topic_mapping = '{},\"x\":1'"), ("k", "topic_mapping = ' null'"),
+        ] {
+            sql.exec(A_ROW.replace("a9002fc1-262f-4ae2-a743-70441cabe505", id).replace("'p'", "'$id'").replace(",0,0,'stopped'", ",0,1,'stopped'"), [])?
+            sql.exec("UPDATE mqtt_subscriptions SET $change WHERE id = '$id'", [])?
+        }
+        let bad: Vec<str> = []
+        let good: Vec<str> = []
+        for r in all_stored()? { match r { .Ok(s) => good.push(s.id.clone()), .Err(b) => bad.push("${b.id} ${b.why}") } }
+        assert good == ["f", "k", "g"]
+        assert bad == [
+            "a topics is not a JSON list of texts", "b topics is not a JSON list of texts", "c topic_mapping cannot be read: topic mapping value must be a database string or rule object",
+            "d qos is not a number", "e topic_mapping cannot be read: unexpected end of JSON input", "h qos is not a number", "i topics is not a JSON list of texts", "j topic_mapping cannot be read: invalid character ',' after top-level value",
+        ]
+        assert stored_auto_start()?.len() == 10
+        let f = one("f")?
+        assert f.qos == 1 && f.keep_alive_s == 60 && f.username.is_empty() && shown(f).contains("\"created_at\":\"0001-01-01T00:00:00Z\"")
+        assert stored("zz")? is .None
+        sql.exec("UPDATE mqtt_subscriptions SET name = '0' WHERE id = 'k'", [])?
+        assert all_stored()?[0] is .Ok(k) && k.id == "k"
+    }
+}
+
+test "a table from before the last two columns gets them" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        sql.exec("CREATE TABLE mqtt_subscriptions (id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, broker TEXT NOT NULL, client_id TEXT NOT NULL, topics TEXT NOT NULL, qos INTEGER DEFAULT 1, database TEXT NOT NULL, username TEXT, password_encrypted TEXT, tls_enabled INTEGER DEFAULT 0, tls_cert_path TEXT, tls_key_path TEXT, tls_ca_path TEXT, auto_start INTEGER DEFAULT 1, status TEXT DEFAULT 'stopped', error_message TEXT, topic_mapping TEXT, keep_alive_seconds INTEGER DEFAULT 60, connect_timeout_seconds INTEGER DEFAULT 30, reconnect_min_seconds INTEGER DEFAULT 1, reconnect_max_seconds INTEGER DEFAULT 60, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)", [])?
+        sql.exec("INSERT INTO mqtt_subscriptions (id, name, broker, client_id, topics, database, created_at, updated_at) VALUES ('i', 'n', 'tcp://h', 'c', '[\"t\"]', 'd', '', '')", [])?
+        migrate()?
+        migrate()?
+        let s = one("i")?
+        assert !s.clean_session && !s.tls_insecure_skip_verify && s.auto_start && s.qos == 1
+        assert store_status("i", "error", "why")? && one("i")?.error == "why" && one("i")?.status == "error"
+        assert !store_status("j", "error", "")? && !unstore("j")?
+    }
+}
+
+priv fn why(vault: Vault, extra: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    try {
+        let s = created(vault, "application/json", "{\"name\":\"x${extra.len()}\",\"topics\":[\"a\"],\"database\":\"d\",$extra}")?
+        "${s.broker} ${s.username} ${vault.open(s.password)?}"
+    } catch { Invalid { why } => why.clone(), gocompat.BadBody { message } => message.clone(), BadSecret { why } => why.clone(), _ => ? }
+}
+
+test "credentials leave the URL, and what this server cannot do is refused" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        let v = Vault.new(KEY)?
+        for (extra, want) in [
+            ("\"broker\":\"tcp://me:p%40ss@h:1\"", "tcp://h:1 me p@ss"),
+            ("\"broker\":\"tcp://me:p%40ss@h:1\",\"username\":\"me\",\"password\":\"p@ss\"", "tcp://h:1 me p@ss"),
+            ("\"broker\":\"tcp://me@h:1\",\"password\":\"q\"", "tcp://h:1 me q"),
+            ("\"broker\":\"tcp://me:p@h:1\",\"username\":\"you\"", "the broker URL and username have different names"),
+            ("\"broker\":\"tcp://me:p@h:1\",\"password\":\"other\"", "the broker URL and password have different passwords"),
+            ("\"broker\":\"tcp://me:p/x@h:1\"", "invalid broker URL: there is an @ after the host. In a password, write / ? # and @ as %2F %3F %23 and %40"),
+            ("\"broker\":\"tcp://h:1?x=1\"", "invalid broker URL: it cannot have a query or a fragment"),
+            ("\"broker\":\"tcp://h:1\",\"tls_enabled\":true", "tls_enabled needs a broker URL with ssl:// or mqtts://: the scheme decides about encryption"),
+            ("\"broker\":\"ssl://h:1\",\"tls_enabled\":true", "ssl://h:1  "),
+        ] {
+            let got = why(v, extra)?
+            if got != want { let _ = dbg("$extra: $got") }
+            assert got == want
+        }
+        for extra in ["\"broker\":\"ws://h:1\"", "\"broker\":\"wss://h\"", "\"broker\":\"ssl://h\",\"tls_insecure_skip_verify\":true", "\"broker\":\"ssl://h\",\"tls_cert_path\":\"/c\"", "\"broker\":\"ssl://h\",\"tls_key_path\":\"/k\""] {
+            assert why(v, extra)?.contains("not supported")
+        }
+        assert why(Vault.new("")?, "\"broker\":\"tcp://me:p@h:1\"")? == NO_KEY
+        assert why(Vault.new("")?, "\"broker\":\"tcp://me@h:1\"")? == "tcp://h:1 me "
+        // None of the texts above has a password in it.
+        assert !why(v, "\"broker\":\"tcp://me:hidden/@h:1\"")?.contains("hidden")
+    }
+}
+
+test "a change checks topics and filters only when it has some" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        sql.exec(A_ROW.replace("a/\\u003cb\\u003e", "a/#/b").replace("NULL,60", "'{\"x/#/y\":\"d\"}',60"), [])?
+        let v = Vault.new(KEY)?
+        let s = one("a9002fc1-262f-4ae2-a743-70441cabe505")?
+        assert s.topics == ["a/#/b"] && s.rules.len() == 1
+        Request.parse("application/json", b"{\"qos\":0}", false)?.change(mut s, v)?
+        for body in ["{\"topics\":[\"a/#/b\"]}", "{\"topic_mapping\":{\"x/#/y\":\"d\"}}"] {
+            let refused = try { Request.parse("application/json", std.bytes.of_str(body), false)?.change(mut s, v)?; "" } catch { Invalid { why } => why.clone(), _ => ? }
+            assert refused.contains("invalid # wildcard")
+        }
+    }
+}
+
+test "of a repeated key the last one counts" {
+    assert parse_rules("{\"b\":\"1\",\"a\":\"x\",\"a\":{\"measurement\":\"m\"}}")? == [TopicRule { filter: "a", measurement: "m" }, TopicRule { filter: "b", database: "1" }]
+}
+
+/// What a change with `body` makes of A_ROW with another URL.
+priv fn changed(vault: Vault, url: str, body: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, gocompat.BadBody, BadRow, std.NotFound, BadSecret } {
+    let _ = sql.exec("DELETE FROM mqtt_subscriptions", [])?
+    let _ = sql.exec(A_ROW.replace("tcp://me:in%20url@127.0.0.1:1", url), [])?
+    let s = one("a9002fc1-262f-4ae2-a743-70441cabe505")?
+    let r = Request.parse("application/json", std.bytes.of_str(body), false)?
+    try { r.change(mut s, vault)? } catch { Invalid { why } => return why.clone(), _ => ? }
+    let open = Vault.new(KEY)?
+    "${s.broker} ${s.username} ${open.open(s.password)?}"
+}
+
+test "a change moves or keeps the credentials of a stored URL" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        migrate()?
+        let v = Vault.new(KEY)?
+        let old = "zwei€ \"x\""
+        let a = "tcp://me:in%2Burl+@h:1"
+        for (url, body, want) in [
+            ("", "{\"qos\":0}", "tcp://h:1 me in+url+"), ("", "{\"password\":\"new\"}", "tcp://h:1 me new"), ("", "{\"password\":\"\",\"username\":\"\"}", "tcp://h:1  "),
+            ("", "{\"broker\":\"tcp://me:REDACTED@h:1\"}", "tcp://h:1 me in+url+"),
+            ("", "{\"broker\":\"tcp://me:REDACTED@other:1\"}", "the broker URL has REDACTED in the place of its password: leave the name and the password out of the URL and set username and password"),
+            ("", "{\"broker\":\"tcp://other:1\"}", "tcp://other:1 u $old"), ("", "{\"broker\":\"tcp://you:p@h:1\"}", "tcp://h:1 you p"),
+            ("tcp://h:1?x=1", "{\"qos\":0}", "invalid broker URL: it cannot have a query or a fragment"), ("tcp://h:1?x=1", "{\"broker\":\"tcp://h:1\"}", "tcp://h:1 u $old"),
+        ] {
+            let got = changed(v, "$url${if url.is_empty() { a } else { "" }}", body)?
+            if got != want { let _ = dbg("$url $body: $got") }
+            assert got == want
+        }
+        // Without a key nothing can be encrypted, so the URL stays.
+        let none = Vault.new("")?
+        assert changed(none, a, "{\"qos\":0}")? == "$a u $old"
+        assert changed(none, a, "{\"password\":\"new\"}")? == NO_KEY && changed(none, a, "{\"username\":\"new\"}")? == NO_KEY
+        let s = one("a9002fc1-262f-4ae2-a743-70441cabe505")?
+        s.password = ""
+        assert shown(s).contains("\"has_password\":true")
+        s.broker = "tcp://me@h:1"
+        assert shown(s).contains("\"has_password\":false")
+    }
+}
+
+test "a masked URL never shows a password" {
+    for (url, want) in [
+        ("tcp://h:1", "tcp://h:1"), ("", ""), ("ssl://me:pw@h", "ssl://me:REDACTED@h"), ("tcp://me@h:1/x", "tcp://me@h:1/x"), ("tcp://:pw@h", "tcp://:REDACTED@h"),
+        ("wss://me:pw@h/mqtt?token=pw#pw", "wss://me:REDACTED@h/mqtt"), ("tcp://me:pw/pw@h", "(unparsable broker URL)"), ("tcp://me:pw@pw@h", "tcp://me:REDACTED@h"),
+        ("tcp://me:%zz@h", "(unparsable broker URL)"), ("me:pw@h", "(unparsable broker URL)"), ("tcp://h:1?password=pw", "tcp://h:1"), ("tcp://me:pw?@h", "(unparsable broker URL)"), ("tcp://me:12/pw@h", "(unparsable broker URL)"), ("ws://me:12/pw@h", "(unparsable broker URL)"), ("ws://me:pw/x", "(unparsable broker URL)"), ("wss://me@h", "wss://me@h"), ("tcp://me:pw\n@h", "(unparsable broker URL)"),
+    ] {
+        let got = masked(url)
+        if got != want { let _ = dbg("$url: $got") }
+        assert got == want
+    }
+}
+
+test "the vault" {
+    provide { std.sys.Host } {
+        let v = Vault.new(KEY)?
+        let a = v.seal("pä ss")?
+        assert v.seal("pä ss")? != a && v.open(a)? == "pä ss" && v.seal("")?.is_empty() && v.open("")?.is_empty()
+        for (sealed, want) in [("AAAA", "is damaged"), ("%", "is damaged"), ("${a[0..a.len() - 4]}AAAA", "cannot be decrypted")] { assert (try v.open(sealed)) is .Err(BadSecret { why }) && why.contains(want) }
+        assert (try Vault.new("//////////////////////////////////////////8=")?.open(a)) is .Err(_)
+        for bad in ["%%", "AAAA", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gIQ=="] { assert (try Vault.new(bad)) is .Err(BadSecret { why }) && why.contains("ARC_ENCRYPTION_KEY") && !why.contains("AAEC") }
+        // Go's decoder doesn't look at the spare bits of the last letter.
+        assert Vault.new(KEY.replace("Hh8=", "Hh9="))?.open(a)? == "pä ss"
+        // Nor at line breaks.
+        assert Vault.new("$KEY\n")?.open(a)? == "pä ss"
+    }
+}

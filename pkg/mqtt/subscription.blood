@@ -1,0 +1,310 @@
+/// A subscription as it is stored and shown, and what a request may set.
+namespace mqtt
+
+const MAX_NAME: u64 = 255
+const MAX_CLIENT_ID: u64 = 255
+const MAX_BROKER: u64 = 2048
+const MAX_STORED_TOPICS: u64 = 100
+const MAX_TOPIC: u64 = 1024
+
+pub struct Subscription {
+    pub id: str = ""
+    pub name: str = ""
+    /// The URL. One that Go Arc stored can have a password in it: show [[masked]] of it.
+    pub broker: str = ""
+    pub client_id: str = ""
+    pub topics: Vec<str> = []
+    pub qos: i64 = 1
+    pub database: str = ""
+    pub username: str = ""
+    /// Encrypted, see [[Vault]].
+    pub password: str = ""
+    pub tls_enabled: bool = false
+    pub tls_cert_path: str = ""
+    pub tls_key_path: str = ""
+    pub tls_ca_path: str = ""
+    pub tls_insecure_skip_verify: bool = false
+    pub auto_start: bool = false
+    /// `stopped`, `running`, `error` or `paused`.
+    pub status: str = "stopped"
+    pub error: str = ""
+    pub rules: Vec<TopicRule> = []
+    pub keep_alive_s: i64 = 60
+    pub connect_timeout_s: i64 = 30
+    pub reconnect_max_s: i64 = 60
+    pub clean_session: bool = false
+    /// Nanoseconds since 1970, or `.None` for a time that cannot be read.
+    pub created: Option<i64> = .None
+    pub updated: Option<i64> = .None
+}
+
+/// The body of a create or a change.
+pub struct Request { priv fields: gocompat.Body, priv rules: Option<Vec<TopicRule>> }
+
+/// Reads a body. `create`: its fields are plain in Go Arc, so a null leaves them alone; in a change it means
+/// that the field is not there, which comes to the same.
+pub fn Request.parse(content_type: str, body: [u8], create: bool) -> Request fails { gocompat.BadBody } {
+    let form: gocompat.FieldForm = if create { .Plain } else { .Pointer }
+    let fields = [
+        gocompat.BodyField { name: "name", go_name: "Name", kind: .Str, form },
+        gocompat.BodyField { name: "broker", go_name: "Broker", kind: .Str, form },
+        gocompat.BodyField { name: "client_id", go_name: "ClientID", kind: .Str, form },
+        gocompat.BodyField { name: "topics", go_name: "Topics", kind: .StrList },
+        gocompat.BodyField { name: "qos", go_name: "QoS", kind: .Int, form: .Pointer },
+        gocompat.BodyField { name: "database", go_name: "Database", kind: .Str, form },
+        gocompat.BodyField { name: "username", go_name: "Username", kind: .Str, form },
+        gocompat.BodyField { name: "password", go_name: "Password", kind: .Str, form },
+        gocompat.BodyField { name: "tls_enabled", go_name: "TLSEnabled", kind: .Bool, form },
+        gocompat.BodyField { name: "tls_cert_path", go_name: "TLSCertPath", kind: .Str, form },
+        gocompat.BodyField { name: "tls_key_path", go_name: "TLSKeyPath", kind: .Str, form },
+        gocompat.BodyField { name: "tls_ca_path", go_name: "TLSCAPath", kind: .Str, form },
+        gocompat.BodyField { name: "tls_insecure_skip_verify", go_name: "TLSInsecureSkipVerify", kind: .Bool, form },
+        gocompat.BodyField { name: "auto_start", go_name: "AutoStart", kind: .Bool, form },
+        gocompat.BodyField { name: "topic_mapping", go_name: "TopicMapping", kind: .Object("mqtt.TopicMapping"), form },
+        gocompat.BodyField { name: "keep_alive_seconds", go_name: "KeepAliveSeconds", kind: .Int, form },
+        gocompat.BodyField { name: "connect_timeout_seconds", go_name: "ConnectTimeoutSeconds", kind: .Int, form },
+        gocompat.BodyField { name: "reconnect_max_seconds", go_name: "ReconnectMaxSeconds", kind: .Int, form },
+        gocompat.BodyField { name: "clean_session", go_name: "CleanSession", kind: .Bool, form },
+    ]
+    let b = gocompat.parse_body(content_type, body, if create { "mqtt.CreateSubscriptionRequest" } else { "mqtt.UpdateSubscriptionRequest" }, fields)?
+    let rules: Option<Vec<TopicRule>> = if b.raw("topic_mapping") is .Some(r) { .Some(parse_rules(r)?) } else { .None }
+    Request { fields: b, rules }
+}
+
+/// The subscription that a create asks for, checked. It has no id and no times yet.
+pub fn Request.create(r: Request, vault: Vault) -> Subscription needs { std.sys.Random } fails { Invalid, std.os.Errno } {
+    let s = Subscription {}
+    let password = r.apply(mut s, vault.has_key())?
+    if s.client_id.is_empty() { s.client_id = "arc-${std.enc.hex_str(std.sys.Random.bytes(4)?.view_of())}" }
+    if s.keep_alive_s == 0 { s.keep_alive_s = 60 }
+    if s.connect_timeout_s == 0 { s.connect_timeout_s = 30 }
+    if s.reconnect_max_s == 0 { s.reconnect_max_s = 60 }
+    s.check(true)?
+    check_topics(s.topics)?
+    seal(mut s, password, vault)?
+    s
+}
+
+/// Changes a stored subscription, and checks the result. Topics and filters that the request leaves alone
+/// may be ones that a create would refuse, because Go Arc has stored such ones.
+pub fn Request.change(r: Request, mut s: Subscription, vault: Vault) needs { std.sys.Random } fails { Invalid, std.os.Errno } {
+    let password = r.apply(mut s, vault.has_key())?
+    s.check(r.rules is .Some(_))?
+    if r.fields.list("topics") is .Some(_) { check_topics(s.topics)? }
+    seal(mut s, password, vault)?
+}
+
+priv fn seal(mut s: Subscription, password: Option<str>, vault: Vault) needs { std.sys.Random } fails { Invalid, std.os.Errno } {
+    if password is .Some(p) {
+        s.password = vault.seal(p) catch {
+            BadSecret { why } => fail Invalid { why }
+            _ => ?
+        }
+    }
+}
+
+/// Sets what the request has, and gives the new password. A name and password in the URL go into fields of
+/// their own.
+priv fn Request.apply(r: Request, mut s: Subscription, has_key: bool) -> Option<str> fails { Invalid } {
+    let f = r.fields
+    if f.str("name") is .Some(v) { s.name = v }
+    // What a client was shown and sends back changes nothing.
+    let shown = masked(s.broker)
+    let hides = shown.contains(":$MASK@")
+    let asked: Option<str> = match f.str("broker") { .Some(v) => if hides && v == shown { .None } else { .Some(v) }, .None => .None }
+    if asked is .Some(v) { s.broker = v.clone() }
+    if f.str("client_id") is .Some(v) { s.client_id = v }
+    if f.list("topics") is .Some(v) { s.topics = v }
+    if f.i64("qos") is .Some(v) { s.qos = v }
+    if f.str("database") is .Some(v) { s.database = v }
+    if f.bool("tls_enabled") is .Some(v) { s.tls_enabled = v }
+    if f.str("tls_cert_path") is .Some(v) { s.tls_cert_path = v }
+    if f.str("tls_key_path") is .Some(v) { s.tls_key_path = v }
+    if f.str("tls_ca_path") is .Some(v) { s.tls_ca_path = v }
+    if f.bool("tls_insecure_skip_verify") is .Some(v) { s.tls_insecure_skip_verify = v }
+    if f.bool("auto_start") is .Some(v) { s.auto_start = v }
+    if r.rules is .Some(v) { s.rules = v.clone() }
+    if f.i64("keep_alive_seconds") is .Some(v) { s.keep_alive_s = v }
+    if f.i64("connect_timeout_seconds") is .Some(v) { s.connect_timeout_s = v }
+    if f.i64("reconnect_max_seconds") is .Some(v) { s.reconnect_max_s = v }
+    if f.bool("clean_session") is .Some(v) { s.clean_session = v }
+
+    // Only one that can be read: [[Subscription.check]] names what is wrong with another.
+    let inside = try { let a = parse_address(s.broker)?; (a.username, a.password) } catch { BadAddress { .. } => ("", "") }
+    let username = f.str("username")
+    let password = f.str("password")
+    if asked is .Some(_) {
+        if inside.1 == MASK { fail Invalid { why: "the broker URL has $MASK in the place of its password: leave the name and the password out of the URL and set username and password" } }
+        if username is .Some(u) && !u.is_empty() && !inside.0.is_empty() && u != inside.0 { fail Invalid { why: "the broker URL and username have different names" } }
+        if password is .Some(p) && !p.is_empty() && !inside.1.is_empty() && p != inside.1 { fail Invalid { why: "the broker URL and password have different passwords" } }
+        if !inside.0.is_empty() { username = .Some(inside.0.clone()) }
+        if !inside.1.is_empty() { password = .Some(inside.1.clone()) }
+    } else {
+        // Without a key the password cannot move, so a stored URL stays as it is.
+        if !has_key && username is .None && password is .None && !inside.1.is_empty() { return .None }
+        // Go Arc connects with those of the URL when it has some.
+        if username is .None && !inside.0.is_empty() { username = .Some(inside.0.clone()) }
+        if password is .None && !inside.1.is_empty() { password = .Some(inside.1.clone()) }
+    }
+    if username is .Some(v) { s.username = v }
+    if s.check_broker() is .None { s.broker = without_credentials(s.broker) }
+    password
+}
+
+priv fn Subscription.check_broker(s: Subscription) -> Option<str> {
+    let url = s.broker
+    if url.is_empty() { return .Some("broker is required") }
+    if url.len() > MAX_BROKER { return .Some("broker URL exceeds $MAX_BROKER characters") }
+    if after_host(url).contains("@") { return .Some("invalid broker URL: there is an @ after the host. In a password, write / ? # and @ as %2F %3F %23 and %40") }
+    let a = parse_address(url) catch { BadAddress { why } => return .Some("invalid broker URL: $why") }
+    if after_host(url).contains("?") || after_host(url).contains("#") { return .Some("invalid broker URL: it cannot have a query or a fragment") }
+    if s.tls_enabled && !a.tls { return .Some("tls_enabled needs a broker URL with ssl:// or mqtts://: the scheme decides about encryption") }
+    .None
+}
+
+/// Go Arc's checks in its order, and then those of what this server cannot do.
+priv fn Subscription.check(s: Subscription, filters_too: bool) fails { Invalid } {
+    if s.name.is_empty() { fail Invalid { why: "name is required" } }
+    if s.name.len() > MAX_NAME { fail Invalid { why: "name exceeds $MAX_NAME characters" } }
+    if s.check_broker() is .Some(why) { fail Invalid { why } }
+    if s.client_id.is_empty() { fail Invalid { why: "client_id is required" } }
+    if s.client_id.len() > MAX_CLIENT_ID { fail Invalid { why: "client_id exceeds $MAX_CLIENT_ID characters" } }
+    if s.topics.is_empty() { fail Invalid { why: "at least one topic is required" } }
+    if s.topics.len() > MAX_STORED_TOPICS { fail Invalid { why: "maximum $MAX_STORED_TOPICS topics allowed" } }
+    for t in s.topics {
+        if t.is_empty() { fail Invalid { why: "empty topic not allowed" } }
+        if t.len() > MAX_TOPIC { fail Invalid { why: "topic pattern exceeds $MAX_TOPIC characters" } }
+    }
+    if s.qos < 0 || s.qos > 2 { fail Invalid { why: "qos must be 0, 1, or 2" } }
+    if s.database.is_empty() { fail Invalid { why: "database is required" } }
+    s.check_targets(filters_too)?
+    if s.tls_cert_path.contains("..") || s.tls_key_path.contains("..") || s.tls_ca_path.contains("..") { fail Invalid { why: "path traversal not allowed in certificate paths" } }
+    if s.keep_alive_s < 0 { fail Invalid { why: "keep_alive_seconds cannot be negative" } }
+    if s.connect_timeout_s < 0 { fail Invalid { why: "connect_timeout_seconds cannot be negative" } }
+    if s.reconnect_max_s < 0 { fail Invalid { why: "reconnect_max_seconds cannot be negative" } }
+    if s.unsupported() is .Some(why) { fail Invalid { why } }
+}
+
+/// Whether its rows can be written: also asked before a stored one starts.
+pub fn Subscription.check_targets(s: Subscription, filters_too: bool) fails { Invalid } {
+    if !gocompat.is_database_name(s.database) { fail Invalid { why: "database ${gocompat.quote(s.database)} $NAME_RULE" } }
+    check_rules(s.rules, filters_too)?
+}
+
+/// What Go Arc can do and this server cannot: also asked before a stored one starts.
+pub fn Subscription.unsupported(s: Subscription) -> Option<str> {
+    if s.tls_insecure_skip_verify { return .Some("tls_insecure_skip_verify is not supported: name the certificate that signed the broker's in tls_ca_path") }
+    if !s.tls_cert_path.is_empty() || !s.tls_key_path.is_empty() { return .Some("client certificates (tls_cert_path, tls_key_path) are not supported yet: use a username and password") }
+    .None
+}
+
+priv fn check_topics(topics: [str]) fails { Invalid } {
+    for t in topics {
+        let topic = gocompat.quote(t)
+        let filter = if t.starts_with("$$queue/") { "${t[7..t.len()]}" } else { t.clone() }
+        if t.starts_with("$$share") {
+            let parts = std.text.split(t, "/")
+            if parts.len() < 3 || parts[0] != "$$share" || parts[1].is_empty() || parts[1].contains("+") || parts[1].contains("#") {
+                fail Invalid { why: "topic $topic is not a valid shared subscription: topics beginning with $$share must be $$share/<group>/<topic>" }
+            }
+            filter = "${t[parts[0].len() + parts[1].len() + 2..t.len()]}"
+        }
+        if filter.is_empty() { fail Invalid { why: "topic $topic has no topic after its prefix" } }
+        if filter.starts_with("$$share") { fail Invalid { why: "topic $topic has more than one $$share prefix or an incomplete one" } }
+        let why = wildcard_problem(filter)
+        if !why.is_empty() { fail Invalid { why: "topic $topic $why" } }
+    }
+}
+
+/// What follows the authority of a URL.
+priv fn after_host(url: str) -> str {
+    let (from, end) = authority(url)
+    url[end..url.len()]
+}
+
+/// Where the authority of a URL begins and ends.
+priv fn authority(url: str) -> (u64, u64) {
+    let from = match try url.find("://") { .Ok(i) => i + 3, .Err(_) => 0 }
+    let end = from
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    (from, end)
+}
+
+priv fn without_credentials(url: str) -> str {
+    let (from, end) = authority(url)
+    let host = from
+    for i in from..end { if url.byte(i) == '@' { host = i + 1 } }
+    "${url[0..from]}${url[host..url.len()]}"
+}
+
+/// The URL for answers and log lines: `REDACTED` for the password, nothing after the path, and nothing
+/// at all of a URL that cannot be taken apart safely.
+pub fn masked(url: str) -> str {
+    if url.is_empty() { return "" }
+    let rest = after_host(url)
+    // Those that this server doesn't speak can be in a row of Go Arc.
+    let web = url.starts_with("ws://") || url.starts_with("wss://")
+    let same = if web { "tcp${url[url.find("://") ?? 0..url.len()]}" } else { url.clone() }
+    if rest.contains("@") || (try parse_address(same)) is .Err(_) { return UNREADABLE.clone() }
+    let (from, end) = authority(url)
+    let bare = without_credentials(url)
+    let cut = bare.len()
+    for i in 0..bare.len() { if (bare.byte(i) == '?' || bare.byte(i) == '#') && i < cut { cut = i } }
+    let had = bare.len() != url.len()
+    let name = ""
+    if had {
+        let inside = url[from..url.len() - (bare.len() - from) - 1]
+        name = match try inside.find(":") { .Ok(i) => "${inside[0..i]}:$MASK@", .Err(_) => "$inside@" }
+    }
+    "${bare[0..from]}$name${bare[from..cut]}"
+}
+
+const MASK: str = "REDACTED"
+
+const UNREADABLE: str = "(unparsable broker URL)"
+
+/// As the routes show it.
+pub fn Subscription.write(s: Subscription, mut w: gocompat.JsonWriter) {
+    w.begin_object()
+    write_text(mut w, "id", s.id)
+    write_text(mut w, "name", s.name)
+    write_text(mut w, "broker", masked(s.broker))
+    write_text(mut w, "client_id", s.client_id)
+    w.key("topics")
+    w.begin_array()
+    for t in s.topics { w.str(t) }
+    w.end_array()
+    w.key("qos")
+    w.i64(s.qos)
+    write_text(mut w, "database", s.database)
+    if !s.username.is_empty() { write_text(mut w, "username", s.username) }
+    w.key("has_password")
+    w.bool(s.has_password())
+    w.key("tls_enabled")
+    w.bool(s.tls_enabled)
+    if !s.tls_cert_path.is_empty() { write_text(mut w, "tls_cert_path", s.tls_cert_path) }
+    if !s.tls_key_path.is_empty() { write_text(mut w, "tls_key_path", s.tls_key_path) }
+    if !s.tls_ca_path.is_empty() { write_text(mut w, "tls_ca_path", s.tls_ca_path) }
+    w.key("tls_insecure_skip_verify")
+    w.bool(s.tls_insecure_skip_verify)
+    w.key("auto_start")
+    w.bool(s.auto_start)
+    write_text(mut w, "status", s.status)
+    if !s.error.is_empty() { write_text(mut w, "error_message", s.error) }
+    if !s.rules.is_empty() { w.key("topic_mapping"); write_rules(mut w, s.rules) }
+    for (k, v) in [("keep_alive_seconds", s.keep_alive_s), ("connect_timeout_seconds", s.connect_timeout_s), ("reconnect_max_seconds", s.reconnect_max_s)] { w.key(k); w.i64(v) }
+    w.key("clean_session")
+    w.bool(s.clean_session)
+    for (k, v) in [("created_at", s.created), ("updated_at", s.updated)] { w.key(k); w.str(if v is .Some(t) { gocompat.rfc3339_nano(t) } else { "0001-01-01T00:00:00Z" }) }
+    w.end_object()
+}
+
+priv fn write_text(mut w: gocompat.JsonWriter, key: str, v: str) {
+    w.key(key)
+    w.str(v)
+}
+
+priv fn Subscription.has_password(s: Subscription) -> bool {
+    if !s.password.is_empty() { return true }
+    try { !parse_address(s.broker)?.password.is_empty() } catch { BadAddress { .. } => false }
+}
