@@ -12,7 +12,14 @@ struct Scan {
     key: std.crypto.SipKey
     bytes: u64
     records: u64
+    /// See [[MOST_FOUND]].
+    kept: u64
 }
+
+/// How many points are checked before the next look whether the server stops.
+priv const STOP_POINTS: u64 = 1024
+/// The most measurements and columns, counted together, that the first pass keeps for a file.
+priv const MOST_FOUND: u64 = 4_000_000
 
 /// A measurement of the file.
 struct Found {
@@ -46,17 +53,23 @@ priv fn next_point(text: [u8], mut at: u64, o: LinesOptions, now: || -> i64, mut
 }
 
 /// The checks are in Go Arc's order. A file that passes them can be written to its end, unless the
-/// measurement gets other columns meanwhile.
+/// measurement gets other columns meanwhile, or a piece is [[Writer.too_sparse]]. Ask [[Scan.content_fault]] too.
 fn scan_lines(data: [u8], fault: Option<Fault>, o: LinesOptions, caller: server.Caller, max: u64, key: std.crypto.SipKey, stop: || -> bool) -> Scan
     needs { ingest.WriteCheck, ingest.Schemas } fails { Failure } {
     let pieces = Pieces.open(data, fault, max)?
-    let s = Scan { found: [], index: std.SecureMap.with_key(key), key, bytes: 0, records: 0 }
+    let s = Scan { found: [], index: std.SecureMap.with_key(key), key, bytes: 0, records: 0, kept: 0 }
     let l = ingest.Line.new(key)
-    while pieces.next(data, max)? is .Some(r) {
+    while pieces.next(data, max, stop)? is .Some(r) {
         let text = pieces.text(data, r)
         s.bytes += text.len()
         let at: u64 = 0
-        while next_point(text, mut at, o, { => 0 }, mut l) { s.take(l, o.database, caller)? }
+        while next_point(text, mut at, o, { => 0 }, mut l) {
+            let before = s.kept
+            s.take(l, o.database, caller)?
+            // A new measurement may have been looked up on the disk.
+            if (s.kept > before || s.records % STOP_POINTS == 0) && stop() { fail stopping() }
+            if s.kept > MOST_FOUND { fail failure(400, "the file has more than $MOST_FOUND measurements and columns") }
+        }
         if stop() { fail stopping() }
     }
     if s.bytes == 0 { fail failure(400, "file is empty") }
@@ -90,9 +103,11 @@ priv fn Scan.take(mut s: Scan, l: ingest.Line, database: str, caller: server.Cal
                 allowed: ingest.WriteCheck.may_write(caller, database, name),
                 name, columns: [], index: std.SecureMap.with_key(s.key), folds: std.SecureMap.with_key(s.key), name_bytes: 0,
             })
+            s.kept += 1
             s.found.len() - 1
         }
     }
+    let had = s.found[at].columns.len()
     // All names come before all values.
     let place: u64 = 0
     for t in l.tags {
@@ -112,6 +127,20 @@ priv fn Scan.take(mut s: Scan, l: ingest.Line, database: str, caller: server.Cal
         s.found[at].observe(m, place, f.column.text, f.value)?
         place += 1
     }
+    s.kept += s.found[at].columns.len() - had
+}
+
+/// Why the buffer would refuse the content of the file, if it would: then no row is written. Ask after the
+/// permissions, because the answer names stored columns.
+fn Scan.content_fault(s: Scan, database: str, stop: || -> bool) -> Option<str> needs { ingest.FlushStore, ingest.Schemas } fails { Failure } {
+    for f in s.found {
+        let b = ingest.Batch { time: [], columns: [] }
+        for c in f.columns { if c.kind is .Str { b.columns.push(ingest.Column { name: c.name.clone(), values: .String([]), valid: .None }) } }
+        b.columns.sort_by { x, y => std.bytes.cmp(x.name, y.name) }
+        if ingest.batch_fault(database, f.name, b) is .Some(why) { return .Some(why) }
+        if stop() { fail stopping() }
+    }
+    .None
 }
 
 priv fn named_time(m: str, what: str) -> Failure { failure(400, "measurement $m has a $what named \"time\"; time is the timestamp and cannot be a tag or field key") }
@@ -188,7 +217,7 @@ fn write_lines(i: ingest.Import, job: LinesJob, data: [u8], fault: Option<Fault>
     let key = job.scan.key
     let pieces = Pieces.open(data, fault, job.max_size)?
     let l = ingest.Line.new(key)
-    while pieces.next(data, job.max_size)? is .Some(r) {
+    while pieces.next(data, job.max_size, { => cancelled() })? is .Some(r) {
         let text = pieces.text(data, r)
         let points = ingest.Points.new(key, std.bytes.count_byte(text, '\n') + 1)
         let typed: std.SecureMap<str, bool> = std.SecureMap.with_key(key)

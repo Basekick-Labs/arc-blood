@@ -67,6 +67,7 @@ Rows are checked in chunks of 100,000, fewer for wide files (1,000,000 cells): 1
 | 13 | it breaks off, or its gzip data is damaged | `failed to read the uploaded file: <why>` |
 | 14 | no bytes; no point; no point of `measurement` | `file is empty`; `no valid line protocol records found in file`; `no records found for measurement %q` |
 | 15 | no write permission for a measurement of the file, the first one | 403 as in section 2 |
+| 15b | text for a column that is stored as binary, or a measurement that is stored in another spelling | the text of the write endpoints |
 | 16 | 18 to 18d of section 2 | the same |
 | 17 | the columns of a piece differ so much that it would be mostly empty | 413, the text of the write endpoints |
 | 18 | a write fails before any row is written | 400 `<why>` for the content; 503 `Write rejected (retry): <why>` when the log refuses it; else 503 `import rejected (retry): <why>` **[R]** |
@@ -105,12 +106,17 @@ When the server stops, an import ends at its next step, also while it waits for 
 the answer of row 20 after.
 
 A line protocol file is read in the same two passes. A gzip file is unpacked piece by piece in both, so its content is never
-in memory as a whole. The first pass keeps the columns of the file and their types, not its rows.
+in memory as a whole. The first pass keeps the measurements and columns of the file, not its rows, and refuses
+more than 4,000,000 of them. It looks up what is stored for each measurement, so it also refuses text for a column that
+holds binary values, and a spelling of a measurement that the storage cannot take.
 
 ## 5. Differences from Go Arc
 
+- Line protocol: what a stored column or measurement cannot take is refused with 400 before anything is written, also when it is not the first measurement of the file.
+- Line protocol: a file with more than 4,000,000 measurements and columns is refused with 400.
 - Line protocol: a value larger than 32 MB, and a measurement with more than 65,534 columns or 16 MB of names, are refused with 400 before anything is written.
-- Damaged gzip data is `flate: corrupt input`, without the offset. When fewer than ten bytes other than zeros follow the last member, the text is `gzip: invalid header`.
+- Damaged gzip data is `flate: corrupt input`, without the offset. When fewer than ten bytes follow the last member, the text can be `gzip: invalid header`. Zeros between two members, and a later member whose header names a long file, are accepted; with many zeros behind the last member a file can be too large (413) before its data is found to be damaged.
+- Every line must be shorter than 64 MiB, also the last one and one that ends with a newline.
 - A cell that is not valid UTF-8 or larger than 32 MB is refused: 400 `failed to ingest CSV data: column %q has a value that is not valid UTF-8 at row <n>`, or `... a value larger than 32MB ...`.
 - A file with more than 65,535 columns, or with more than 16 MB of names, is refused with 400 before anything is written.
 - A form part with `Content-Transfer-Encoding: quoted-printable` counts as no file.
