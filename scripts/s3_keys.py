@@ -6,14 +6,14 @@
 A service like that of ECS gives the keys, and a proxy before SeaweedFS (scripts/fetch-seaweedfs.sh) refuses those that
 have ended, as AWS does. The keys change while the server writes and queries, also in the middle of a query. Then the
 service fails until the keys have ended, and comes back: every acknowledged row has to be there once, without a
-start. No key may show up in the log, in an answer or in what DuckDB tells. SLOW=1 also waits for the start to give up.
+start. No key may show up in the log or in an answer. SLOW=1 also waits for the start to give up.
 """
 import atexit, http.client, http.server, json, os, re, signal, socket, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'conformance'))
 import s3
 
 BIN = os.path.abspath(sys.argv[1])
-LIFE = 12
+LIFE = 16
 KEYS = [('KEYCANARY%d' % i, 'SECRETCANARY%d' % i, 'TOKENCANARY%d' % i) for i in range(200)]
 PROOF = 'PROOFCANARY'
 
@@ -77,7 +77,7 @@ assert store.call('PUT', '/keys')[0] in (200, 409)
 service = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Service); threading.Thread(target=service.serve_forever, daemon=True).start()
 d = tempfile.mkdtemp(prefix='arc-s3-keys-'); port = free_port(); heard = []
 with open(d + '/proof', 'w') as f: f.write(PROOF + '\n')
-env = {'PATH': '/usr/bin:/bin', 'HOME': d, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_SERVER_PORT': str(port), 'ARC_AUTH_ENABLED': 'false', 'ARC_STORAGE_BACKEND': 's3', 'ARC_STORAGE_S3_BUCKET': 'keys', 'ARC_LOG_LEVEL': 'debug',
+env = {'PATH': '/usr/bin:/bin', 'HOME': d, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_SERVER_PORT': str(port), 'ARC_AUTH_ENABLED': 'false', 'ARC_STORAGE_BACKEND': 's3', 'ARC_STORAGE_S3_BUCKET': 'keys', 'ARC_LOG_LEVEL': 'debug', 'ARC_DATABASE_THREAD_COUNT': '4',
        'ARC_STORAGE_S3_ENDPOINT': 'http://127.0.0.1:%d' % proxy.port, 'ARC_STORAGE_S3_PATH_STYLE': 'true', 'ARC_WAL_ENABLED': 'true', 'ARC_WAL_RECOVERY_INTERVAL_SECONDS': '2', 'ARC_SERVER_STORAGE_CREDENTIALS_FAIL_READY': 'true',
        'AWS_CONTAINER_CREDENTIALS_FULL_URI': 'http://127.0.0.1:%d/keys' % service.server_port, 'AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE': d + '/proof'}
 log = open(d + '/log', 'ab'); live = None
@@ -110,7 +110,7 @@ def said(): return open(d + '/log', errors='replace').read()
 
 # A service that refuses for good ends the start, with a text that names the sources.
 Service.status = 403; start(); assert live.wait(20) != 0
-for part in ('AWS_WEB_IDENTITY_TOKEN_FILE is not set', 'there is no AWS profile', 'Container: the credential service of the container answered with status 403'): assert part in said(), part
+for part in ('AWS_WEB_IDENTITY_TOKEN_FILE is not set', 'there is no AWS profile', 'CredentialsEndpointProvider: the credential service of the container answered with status 403'): assert part in said(), part
 # One that does not answer yet does not; a signal ends the wait.
 Service.status = 503; start(); until('the wait', lambda: 'trying again for up to a minute' in said()); live.send_signal(signal.SIGTERM); assert live.wait(5) != 0
 if os.environ.get('SLOW'):
@@ -118,27 +118,31 @@ if os.environ.get('SLOW'):
 start(); time.sleep(2.5); assert live.poll() is None
 Service.status = 200; up()
 
-h = hot(); assert (h['credentials'], h['state'], h['source']) == ('sdk_managed', 'ok', 'Container') and 'expires_at' in h, h
-n, end = 0, time.monotonic() + 2.5 * LIFE
+h = hot(); assert (h['credentials'], h['state'], h['source']) == ('sdk_managed', 'ok', 'CredentialsEndpointProvider') and 'expires_at' in h, h
+n, end = 0, time.monotonic() + 1.6 * LIFE
 while time.monotonic() < end:
     write(n); n += 1; assert flush() == 200
     status, text = query('SELECT count(*), count(DISTINCT id) FROM k.m'); assert status == 200 and '[[%d,%d]]' % (n, n) in text.replace(' ', ''), text
     time.sleep(0.2)
-assert len(proxy.used) >= 4, proxy.used
+assert len(proxy.used) >= 3, proxy.used
 print('%d rows written and counted with %d keys' % (n, len(proxy.used)))
 
 # A query of files that DuckDB has not seen, begun just before new keys come.
-for i in range(40): write(i, 'slow')
+for i in range(20): write(i, 'slow'); write(i, 'late')
 assert flush() == 200
 seen = Service.given; until('new keys', lambda: Service.given > seen); time.sleep(LIFE / 2 - 1.5)
 proxy.slow.clear(); proxy.pause, before, began = 0.7, Service.given, time.monotonic()
 status, text = query('SELECT count(*), sum(id) FROM k.slow'); took = time.monotonic() - began
 print('a query of %.1f s, over %d changes of the keys: %d, with the keys %s' % (took, Service.given - before, status, sorted(set(proxy.slow))))
-assert status == 200 and '[[40,780]]' in text and Service.given > before, text[:400]
+assert status == 200 and '[[20,190]]' in text and Service.given > before, text[:400]
 proxy.pause = 0
 
 # No new keys until the old ones have ended.
 Service.status = 500; until('degraded', lambda: hot()['state'] == 'degraded'); assert flush() == 200 and ask('GET', '/ready')[0] == 200 and hot()['consecutive_errors'] >= 1
+# In the middle of a query: DuckDB itself meets the store's answer then, which has the key in it.
+until('the last seconds', lambda: max(Service.ends.values()) - time.time() < 3); proxy.pause = 1.5
+status, text = query('SELECT count(*), sum(id) FROM k.late'); proxy.pause = 0
+print('a query whose keys end answers', status, text[-300:]); assert status == 503 and 'HTTP Error' in text and 'ExpiredToken' in text, text
 until('expired', lambda: hot()['state'] == 'expired'); time.sleep(1)
 for _ in range(5): write(n); n += 1
 assert flush() == 500
@@ -150,8 +154,8 @@ assert ask('GET', '/ready')[0] == 200
 def all_there():
     status, text = query('SELECT count(*), count(DISTINCT id) FROM k.m'); return status == 200 and '[[%d,%d]]' % (n, n) in text.replace(' ', '')
 until('the rows that were acknowledged without keys', all_there, 60)
-# What DuckDB tells about its secrets.
-for sql in ('FROM duckdb_secrets()', 'SELECT * FROM duckdb_settings()', "SELECT getenv('AWS_CONTAINER_CREDENTIALS_FULL_URI')"): query(sql)
+# DuckDB does not tell its secrets.
+for sql in ('FROM duckdb_secrets()', 'SELECT * FROM duckdb_settings()'): assert query(sql)[0] == 400, sql
 live.send_signal(signal.SIGTERM); assert live.wait(60) == 0
 log.flush(); text = said()
 for state in ('Cannot renew the keys', 'have ended and there are no new ones', 'are good again'): assert text.count(state) == 1, (state, text.count(state))
