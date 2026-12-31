@@ -102,7 +102,7 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 
 **Other formats** use the same builder through `Points` (`new`, `add`, `finish`), as Go's MessagePack rows do (`internal/ingest/msgpack_rows.go`). They can send two things that line protocol cannot: **[diff]**
 - `Value.Null`. It fits every column and sets no type. A column that only had NULLs is a text column of NULLs. It counts as a cell in every row for the empty-cell limit, and takes part in the letter-case check.
-- A field renamed to `<name>_value` for a tag of another point. Two fields of one point can then meet in one column without any tag of its own.
+- A field renamed to `<name>_value` for a tag of another point of the measurement in the request, also of one that is dropped. Two fields of one point can then meet in one column without any tag of its own.
 
 ## 4. Buffer (W)
 
