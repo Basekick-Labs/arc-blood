@@ -725,8 +725,9 @@ def run_cross(case, binary, rig, data, cli, strict, recorded=None):
     recorded: when the directory was recorded. Times stored in it are then
     compared exactly, and only later ones are masked."""
     shutil.copytree(data, Path(rig) / "data")
-    if (Path(rig) / "data/arc.db").exists():        # git keeps no modes
-        (Path(rig) / "data/arc.db").chmod(0o600)
+    if recorded:                                    # git keeps no modes; Go's are always these
+        for p in (Path(rig) / "data").rglob("*"):
+            p.chmod(0o700 if p.is_dir() else 0o600)
     time.sleep(1.1)                                 # so that no stored time is in the first second
     since = int(time.time()) if recorded else None
     result = {"steps": [], "problems": []}
