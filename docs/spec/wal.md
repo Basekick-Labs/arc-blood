@@ -23,7 +23,7 @@ The checksum covers only the payload, so a damaged time goes unnoticed [C]. The 
 
 Go and the port must read each other's files. `pkg/wal` has a test with a file written by Go: it reads what Go's reader reads, and writes the same bytes.
 
-Before another server uses this directory, let this one start once and stop it cleanly.
+What to do before another server uses this directory is in [storage.md](storage.md#before-another-server-uses-this-directory).
 
 ## 2. Writing [R]
 
@@ -124,8 +124,27 @@ A directory is empty after a clean end only when all rows are stored. It is not 
 
 ## 6. Disk space [R]
 
-- Reserve file `.arc-wal-reserve`, 64 MiB [O], given up at startup when less than 32 MiB is free.
-- Gate, sampled every second: on below `max(512 MiB, 2 x max_size)`, at most 1/5 of the volume; off again at that plus `min(2 x max_size, 1/5)`; on for at least 5 s. While on, writes are refused with a retryable 503. Also on when `max_directory_mb` is exceeded. An error reading free space leaves the gate off.
+Writes are refused while a volume that they need is nearly full, so that rows with a 204 can still be stored. `pkg/space` looks at the volumes 20 times a second, and `Buffer.Gated` asks it once for each request and import, before anything of it is taken. A request that has begun is never stopped by it. The replay of the log, queries, deletes and retention go on: they are what makes room.
+
+| | Volume of the log | Volume of a local storage |
+|---|---|---|
+| Watched | `wal.enabled` | always, also when the log is off **[diff]** |
+| Writes stop below | `wal.disk_min_free_mb`, or if it is 0 `max(512 MiB, 2 x max_size)`; at most a fifth of the volume | 64 MiB; at most a fifth of the volume |
+| Writes go on at | that plus `2 x max_size`, at most a fifth of the volume more | twice that |
+| Also stop when | the files of the log reach `wal.max_directory_mb`; on again at `2 x max_size` less, at most a fifth less. `*.failed` files and the reserve file do not count | |
+| `X-Arc-Ingest-Refused` | `wal_disk` | `storage_disk` |
+
+- What the write buffer holds counts as written: it has been accepted **[diff]**. Between two looks, each accepted byte is taken off the space that the last look found, once for each watched volume.
+- A write to the log or to the storage that found the disk full stops writes at once, whatever the free space is.
+- Once stopped, writes stay stopped for at least 5 s. They go on by themselves when there is room.
+- The free space of a volume that cannot be read stops nothing. That is logged once, until it has worked again.
+- `wal.disk_pressure_enabled = false` turns all of this off, for the storage too.
+- The answer is 503 with `Retry-After: 5`. `/ready/write` stays 200. The log has one line when writes stop and one when they go on, none for each request. `arc_wal_disk_pressure` is 1 while writes are refused for either volume, and `arc_wal_disk_pressure_rejections_total` counts the refusals for both.
+- While writes are refused for the log, its active file is ended every 10 s, so that it can be deleted once its rows are stored.
+
+**Reserve file** `.arc-wal-reserve`, 64 MiB [O], in the directory of the log. It is written when the free space is that much above the level where writes go on. A start that finds less than 32 MiB free deletes it before anything else is written, and logs an error. When the log or the gate is off, the start deletes it.
+
+What the gate cannot do: when something else fills the disk faster than the buffer is flushed, the rows in the buffer cannot be stored. With the log off they are lost, and with the log on they are replayed later, if the log has them. With `queued`, entries that still wait in the queue at that moment are lost too when a kill follows. `scripts/kill_server.py` with `FULL=1` does that on purpose.
 
 ## 7. Blood findings [O unless marked]
 
@@ -182,4 +201,5 @@ Differences from Go:
 2. Writer with queue, sync modes, durable ack, rotation. **Done.** Still missing: metrics.
 3. Recovery with checkpoints, barriers and quarantine. **Done.**
 4. Purge, maintenance and clean end; the server uses the log. **Done.**
-5. Disk gate, reserve file and metrics. Until then the server logs a warning at the start: the three keys for free space have no effect.
+5. Disk gate and reserve file. **Done.**
+6. Metrics of the log.
