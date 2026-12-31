@@ -105,15 +105,19 @@ fn log_start(loaded: arc_config.Loaded) needs { std.Log } {
 }
 
 /// The settings of the lifecycle unit. `shared` is `auth.db_path`. Call it before that file is opened.
-fn lifecycle_settings(s: arc_config.Settings, shared: str) -> lifecycle.Settings needs { std.sys.Fs } fails { CannotStart } {
+fn lifecycle_settings(s: arc_config.Settings, shared: str, temporary: str, on_s3: bool) -> lifecycle.Settings needs { std.sys.Fs } fails { CannotStart } {
     let retention = s.flag("retention.enabled")
     let continuous_queries = s.flag("continuous_query.enabled")
+    if s.flag("delete.enabled") && ["*", "?", "[", "\\"].any({ c => temporary.contains(c) }) {
+        fail CannotStart { text: "compaction.temp_directory holds one of the characters * ? [ \\, so rows cannot be deleted; choose another one or set delete.enabled=false" }
+    }
     lifecycle.Settings {
-        delete: lifecycle.DeleteSettings { enabled: s.flag("delete.enabled"), confirmation_threshold: s.int("delete.confirmation_threshold"), max_rows: s.int("delete.max_rows_per_delete") }
+        delete: lifecycle.DeleteSettings { enabled: s.flag("delete.enabled"), confirmation_threshold: s.int("delete.confirmation_threshold"), max_rows: s.int("delete.max_rows_per_delete"), only_dry: on_s3 }
         retention
         continuous_queries
         retention_file: if retention { own_file("retention.db_path", s.text("retention.db_path"), shared)? } else { .None }
         query_file: if continuous_queries { own_file("continuous_query.db_path", s.text("continuous_query.db_path"), shared)? } else { .None }
+        rewrite_directory: temporary.clone()
         max_sql_length: std.num.max(s.int("query.max_sql_length"), 0).to_u64()
     }
 }
@@ -232,7 +236,7 @@ fn serve_with_database(start: Start, licensed: Option<license.License>, db: duck
     let path = auth.prepare_db_file(configured) catch { e => fail CannotStart { text: "Cannot open auth.db_path $configured: ${e.kind.message()}" } }
     check_go_tiering(configured, path)?
     // Before the first token is made and shown: these settings can stop the start.
-    let unit = lifecycle_settings(s, configured)?
+    let unit = lifecycle_settings(s, configured, start.loaded.core.compaction_temp_directory, start.s3 is .Some(_))?
     let started_ns = std.sys.Clock.now()
     let views = monitor.Settings { metrics_public: s.flag("auth.metrics_public"), cpus: start.cpus, arch: go_arch(), started_ns, interval_s: s.int("metrics.timeseries_interval_seconds").to_u64(), retention_minutes: s.int("metrics.timeseries_retention_minutes").to_u64() }
     // Whatever can refuse the start comes before `auth.prepare`: the first token is shown only once.
@@ -320,7 +324,7 @@ fn open_and_serve(given: Start, licensed: Option<license.License>, signals: std.
 
 layer RestOf(outlet: arc_log.Outlet): server.LastLines needs { std.sys.Clock } { fn write() { let _ = outlet.finish() } }
 
-fn run() needs {
+fn run(heaps: machine.Heaps) needs {
     tls.Tls, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.os.Libc, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Signals,
     std.sys.Process, std.sys.Random, std.tasks.Tasks, duckdb.Native, machine.Native, space.Native,
 } fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, duckdb.Error, sql.Error } {
@@ -346,6 +350,8 @@ fn run() needs {
         }
         if !outlet.is_up() { fail CannotStart { text: "Cannot start the log: the system refuses more threads or descriptors" } }
         provide { arc_metrics.Metrics.Live, arc_log.Lines(arc_log.min_level(core.log_level), outlet), RestOf(outlet) } {
+            // A limit of 0 is none of ours.
+            std.Log.info("Heaps of the C library", [.Int("limit", heaps.count.to_i64()), .Str("reason", heaps.why), .Int("memory_bytes", heaps.memory)])
             run_with_log(start, signals, tls_server)?
         }
     }
@@ -353,13 +359,14 @@ fn run() needs {
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.tasks.PoolTasks, duckdb.Native, machine.Native, space.Native } {
+        let heaps = machine.limit_heaps()
         // The server starts itself this way for each compaction job. It reads no settings.
         if std.sys.Env.arg(0) is .Some(word) && word == "compact" {
             let args: Vec<str> = []
             while std.sys.Env.arg(args.len() + 1) is .Some(a) { args.push(a) }
             return compaction.child_main(args)
         }
-        let text = try { provide { tls.awslc.Sys, tls.awslc.Live } { run()? }; return 0 } catch {
+        let text = try { provide { tls.awslc.Sys, tls.awslc.Live } { run(heaps)? }; return 0 } catch {
             CannotStart { text } => text
             server.BadHost { host } => "server.host is not an address to listen on: $host"
             std.sys.IoError { path, kind } => "Cannot serve: ${kind.message()} $path"

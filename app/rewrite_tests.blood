@@ -1,0 +1,128 @@
+namespace arc
+
+/// What a query over files says, as one text.
+fn asked(db: duckdb.Db, sql: str) -> str needs { duckdb.Native, std.sys.Poll } { duckdb.scalar_text(db, sql) catch { e => e.message.clone() } }
+
+/// Every row of a file in its order, every column with its type, and the metadata, as checksums.
+fn contents(db: duckdb.Db, path: str, condition: str) -> str needs { duckdb.Native, std.sys.Poll } {
+    let rows = asked(db, "SELECT coalesce(string_agg(t::VARCHAR, ';' ORDER BY n), '-') FROM (SELECT t, file_row_number AS n FROM read_parquet('$path') t WHERE $condition)")
+    let columns = asked(db, "SELECT string_agg(column_name || ' ' || column_type, ', ') FROM (DESCRIBE SELECT * FROM read_parquet('$path'))")
+    "$rows | $columns"
+}
+
+/// How many rows are left, or why there is no new file.
+fn rest_of(r: lifecycle.Rewriting, file: u64, output: str, cancel: server.Cancel) -> str needs { lifecycle.RowRewrites } {
+    try { "${lifecycle.RowRewrites.write(r, file, output, cancel)?}" } catch { e => rewrite_text(e) }
+}
+
+/// Position and rows of each file with rows to delete.
+fn found_rows(paths: [str], condition: str, most: i64, dir: str, cancel: server.Cancel) -> str needs { lifecycle.RowRewrites } {
+    let r = lifecycle.RowRewrites.find(lifecycle.Table { database: "d", measurement: "m" }, .None, paths, condition, most, dir, cancel) catch { e => return rewrite_text(e) }
+    let text = std.text.join(["${f.file}:${f.rows}" for f in r.found], " ")
+    lifecycle.RowRewrites.close(move r)
+    text
+}
+
+fn rewrite_text(e: lifecycle.RewriteError) -> str {
+    match e {
+        .TooMany => "too many",
+        .Busy => "busy",
+        .Failed { text } => text.clone(),
+        .Count { why } => match why {
+            .Refused { text } | .Failed { text } | .Binder { text } => text.clone(),
+            .Stopped => "stopped",
+            _ => "not counted",
+        },
+    }
+}
+
+test "a rewritten file has the other rows in their order, with their types and marks" {
+    provide { std.sys.Host, std.Log.Null, duckdb.Native } {
+        let tmp = std.test.TempDir.with_prefix("arc-rewrite-")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let db = duckdb.open_with(duckdb.Options { settings: [("threads", "3"), ("memory_limit", "2GiB"), ("TimeZone", "UTC"), ("preserve_insertion_order", "false")] })?
+        defer duckdb.close(db)
+        std.sys.Fs.make_dir_all("$root/data/d/m")?
+        std.sys.Fs.make_dir_all("$root/tmp")?
+        let types = "i AS time, 'h' || i % 7 AS host, CASE WHEN i % 5 = 0 THEN NULL ELSE i * 1.5::DOUBLE END AS v, (i % 100)::DECIMAL(9, 2) AS price, TIMESTAMPTZ '2026-01-01' + INTERVAL (i) SECOND AS at, [i, NULL] AS list, {'a': i, 'b': 'x'} AS pair, i % 2 = 0 AS even, (i % 200)::UTINYINT AS small, DATE '2026-01-01' AS day, 'ab'::BLOB AS raw"
+        // The tag names a quote and a comma, the third entry is not text, and one that Arc does not know is dropped.
+        let marks = ", KV_METADATA {'arc:tags': 'host,it''s \"x\"', 'arc:dedup_exact': 'true', 'arc:decimals': '\\xFF'::BLOB, 'other': 'x'}"
+        write_file(db, "SELECT $types FROM range(300000) t(i)", "$root/data/d/m/a.parquet", ", ROW_GROUP_SIZE 2048$marks")?
+        write_file(db, "SELECT i AS time, 'text' AS v, 'it''s' AS \"odd \"\"name\" FROM range(10) t(i)", "$root/data/d/m/b[1].parquet", "")?
+        write_file(db, "SELECT 5::BIGINT AS time, 1 AS v WHERE false", "$root/data/d/m/empty.parquet", "")?
+        let paths = ["$root/data/d/m/a.parquet", "$root/data/d/m/b[1].parquet", "$root/data/d/m/empty.parquet"]
+        let cancel = server.Cancel.new()
+        defer cancel.release()
+        provide { lifecycle.RowRewrites.DuckDb(db, db, "$root/data") } {
+            let r = lifecycle.RowRewrites.find(lifecycle.Table { database: "d", measurement: "m" }, .None, paths, "time % 3 = 1 OR v = 'text'", 100_010, "$root/tmp", cancel) catch { e => fail duckdb.Error.of(rewrite_text(e)) }
+            defer lifecycle.RowRewrites.close(move r)
+            assert r.found == [lifecycle.FileRows { file: 0, rows: 100_000 }, lifecycle.FileRows { file: 1, rows: 10 }]
+            assert rest_of(r, 0, "$root/tmp/a2.parquet", cancel) == "200000"
+            assert contents(db, "$root/tmp/a2.parquet", "true") == contents(db, paths[0], "time % 3 <> 1")
+            let kept = "SELECT string_agg(decode(key) || '=' || decode(value), ' ' ORDER BY key) FROM parquet_kv_metadata('$root/tmp/a2.parquet') WHERE key IN ('arc:tags', 'arc:dedup_exact', 'arc:decimals', 'other')"
+            assert asked(db, kept) == "arc:dedup_exact=true arc:tags=host,it's \"x\""
+            // Every row goes; the columns stay.
+            assert rest_of(r, 1, "$root/tmp/b2.parquet", cancel) == "0"
+            assert contents(db, "$root/tmp/b2.parquet", "true") == "- | time BIGINT, v VARCHAR, odd \"name VARCHAR"
+            // Nobody asks for this, but it must not lose a row.
+            assert rest_of(r, 2, "$root/tmp/e2.parquet", cancel) == "0"
+        }
+        // The types are those of the table, whose `v` is a text because of the second file.
+        let cases: Vec<(str, i64, str)> = [
+            ("v > '5' AND time < 10", 100, "0:2 1:10"), ("time < 5", 10, "0:5 1:5"), ("time < 5", 9, "too many"), ("time < 0", 0, ""), ("random() < 2 AND time < 5", 10, "0:5 1:5"),
+            ("nosuch = 1", 100, "Binder Error"), ("v = 1 AND", 100, "Parser Error"), ("v IN (FROM mem)", 100, "it may only read the measurement itself, not mem"),
+        ]
+        for (condition, most, says) in cases {
+            std.sys.Fs.make_dir_all("$root/tmp/find")?
+            let found = provide { lifecycle.RowRewrites.DuckDb(db, db, "$root/data") } { found_rows(paths, condition, most, "$root/tmp/find", cancel) }
+            assert "$condition: ${if says is "Binder Error" | "Parser Error" { found[0..12].clone() } else { found }}" == "$condition: $says"
+        }
+        cancel.cancel(.Stopping)
+        assert provide { lifecycle.RowRewrites.DuckDb(db, db, "$root/data") } { found_rows(paths, "time < 5", 10, "$root/tmp/find", cancel) } == "stopped"
+        assert asked(db, "SELECT count(*)::VARCHAR FROM read_parquet('$root/data/**/*.parquet', union_by_name=true)") == "300010"
+    }
+}
+
+/// Each look at the clock takes 20 s.
+layer Hasty: std.sys.Clock {
+    let looks: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn now() -> u64 { looks.fetch_add(20_000_000_000, .AcqRel) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_798_700_406_500_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "one delete at a time has a database, and one that fails lets the next one in" {
+    provide { std.sys.Host, std.Log.Null, duckdb.Native } {
+        let dir = std.test.TempDir.with_prefix("arc-turn-")?
+        defer dir.close() ?? ()
+        let root = dir.path().clone()
+        std.sys.Fs.make_dir_all("$root/data")?
+        let db = query.open_database(query.Settings { max_connections: 4, memory_limit: "1GB", thread_count: 2, temp_directory: "$root/spill", directories: [root.clone()] })?
+        defer duckdb.close(db)
+        write_file(db, "SELECT i AS time FROM range(10) t(i)", "$root/data/a.parquet", "")?
+        let cancel = server.Cancel.new()
+        defer cancel.release()
+        let paths = ["$root/data/a.parquet"]
+        let table = lifecycle.Table { database: "d", measurement: "m" }
+        provide { Hasty } { provide { lifecycle.RowRewrites.DuckDb(db, db, "$root/data") } {
+            for (condition, most) in [("nosuch = 1", 100i64), ("time < 5", 1), ("time <", 100)] {
+                assert found_rows(paths, condition, most, "$root/tmp", cancel) != "busy"
+                assert found_rows(paths, "time < 5", 100, "$root/tmp", cancel) == "0:5"
+            }
+            let first = lifecycle.RowRewrites.find(table, .None, paths, "time < 5", 100, "$root/tmp", cancel) catch { e => fail duckdb.Error.of(rewrite_text(e)) }
+            let second = found_rows(paths, "time < 5", 100, "$root/tmp", cancel)
+            lifecycle.RowRewrites.close(move first)
+            assert second == "busy"
+            assert found_rows(paths, "time < 5", 100, "$root/tmp", cancel) == "0:5"
+        } }
+    }
+}
+
+fn write_file(db: duckdb.Db, rows: str, path: str, options: str) needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let conn = duckdb.acquire(db, .None)?
+    defer duckdb.release(move conn)
+    duckdb.exec(conn, "SET SESSION preserve_insertion_order = true", .None) ?? 0
+    let _ = duckdb.exec(conn, "COPY ($rows) TO ${duckdb.literal(path)} (FORMAT parquet$options)", .None)?
+}

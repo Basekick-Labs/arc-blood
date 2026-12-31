@@ -224,6 +224,7 @@ COPY (SELECT * FROM (
 - **When dedup runs:** some input footer has `arc:tags` (comma-separated, union over files; a name outside `[A-Za-z0-9_-]` turns dedup off), or has `arc:dedup_exact` / `arc:dedup_time` = `true`. A footer read error turns it off with a warning.
 - Only rows equal in **every** column are removed. 26 rows → 14 with 12 repeats [O].
 - Missing columns become NULL through `union_by_name` [O]. Output mode 0600 [O].
+- Columns with several types get the type that DuckDB finds for all files. When one of them is a DECIMAL, a date or a time (also inside a list, map or struct) and that type would lose exact values, the port merges nothing: the files stay as they are, the job counts as succeeded, and a warning names the column and its types. The next cycle tries again and warns again, except for settled days (section 8.1). DECIMALs and signed integers are merged when the longest whole part and the longest fraction have 38 digits together at most; an integer counts as 19.
 
 ### 6.4 Misfiled inputs [O]
 Before merging, read each file's min/max time. If any row is outside the partition's hour or day, the job compacts nothing, succeeds, and reports the file. The parent stores it in `{temp}/misfiled.json`; the next job runs without it.
@@ -361,6 +362,13 @@ Not ported: the port is a single server. So there is no compactor lease, no role
 | metrics/log | the counters in §8; JSON log lines with levels |
 
 **Provided to other units**
+
+**`current_files(prefix, stop)`** lists the files that a query of `database/measurement/` would read now, with sizes and times, so that each row is in them once. It gives the listing without what `OpenJobs.view` leaves out, and only when the view is the same before and after it.
+
+- `files` is empty only when the table has no files. The call fails with `Undecided` when the view refuses, storage cannot be read, a directory on the way is a link behind which nothing is listed, or jobs begin and end for 30 s without a pause.
+- `unusable` has the files that no key can name. A query can read them all the same, so their caller decides what they mean.
+- `changes` is the number of the view. Another number later means that files went or came back. New files of ingest do not change it.
+- The caller holds the table in `Readers` or `FileLocks` while it reads the files. Under a hold of `FileLocks` no job changes them.
 
 **`FileLocks`** keeps compaction, recovery, DELETE and retention apart. The app provides `FileLocks.Live(child_lock(root))` once, with the directory of the local storage.
 

@@ -13,7 +13,9 @@
 #include <unistd.h>
 #if defined(__linux__)
 #include <netpacket/packet.h>
+#include <malloc.h>
 #include <sched.h>
+#include <stdlib.h>
 #else
 #include <net/if_dl.h>
 #endif
@@ -93,6 +95,72 @@ int64_t arc_machine_cores(void) {
 #endif
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? n : 1;
+}
+
+#if defined(__linux__)
+/* The number in a file, or `none` when there is none, as for "max". */
+static int64_t number_in(const char *path, int64_t none) {
+    FILE *f = fopen(path, "re");
+    if (!f) return none;
+    long long n = 0;
+    int got = fscanf(f, "%lld", &n);
+    fclose(f);
+    return got == 1 && n > 0 ? (int64_t)n : none;
+}
+
+/* The lowest limit of the control groups from `path` up to the root of `mount`. */
+static int64_t group_limit(const char *mount, char *path, const char *file, int64_t low) {
+    for (;;) {
+        char name[4400];
+        int n = snprintf(name, sizeof name, "%s%s/%s", mount, strcmp(path, "/") ? path : "", file);
+        if (n > 0 && (size_t)n < sizeof name) {
+            int64_t limit = number_in(name, low);
+            if (limit < low) low = limit;
+        }
+        char *end = strrchr(path, '/');
+        if (!end || !path[0]) return low;
+        *end = 0;
+    }
+}
+#endif
+
+/* The bytes of memory that this process may use: those of the machine, or the limit of its control
+ * group or of one above it when that is lower. 0 when the system does not say. */
+int64_t arc_machine_memory(void) {
+    long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+    int64_t low = pages > 0 && size > 0 ? (int64_t)pages * size : 0;
+#if defined(__linux__)
+    if (low == 0) return 0;
+    FILE *f = fopen("/proc/self/cgroup", "re");
+    if (!f) return low;
+    char line[4200];
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\n")] = 0;
+        char *kinds = strchr(line, ':'), *path = kinds ? strchr(kinds + 1, ':') : NULL;
+        if (!path) continue;
+        *path++ = 0;
+        if (!kinds[1]) low = group_limit("/sys/fs/cgroup", path, "memory.max", low);
+        else if (strstr(kinds, "memory")) low = group_limit("/sys/fs/cgroup/memory", path, "memory.limit_in_bytes", low);
+    }
+    fclose(f);
+#endif
+    return low;
+}
+
+/* Lets glibc keep at most `n` heaps. By default it has up to eight for each core, and memory that is
+ * free in one of them is of no use to a thread with another. An operator's own setting stays.
+ * Returns 1 when it was set, 2 when the operator has a setting, 3 when `n` is 0, which changes
+ * nothing, and 0 without glibc. */
+int32_t arc_machine_heaps(int32_t n) {
+#if defined(__GLIBC__)
+    const char *own = getenv("GLIBC_TUNABLES");
+    if (getenv("MALLOC_ARENA_MAX") || (own && strstr(own, "glibc.malloc.arena_max"))) return 2;
+    if (n <= 0) return 3;
+    return mallopt(M_ARENA_MAX, n) == 1;
+#else
+    (void)n;
+    return 0;
+#endif
 }
 
 /* 1 for arm64, 0 for amd64: the processor that this program was built for. */

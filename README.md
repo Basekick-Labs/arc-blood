@@ -19,10 +19,10 @@ A feature counts as working only when the conformance tests get the same answers
 | Enterprise license | In progress: a license file is loaded; no activation with `license.key`, and `max_cores` limits only the threads for queries |
 | Line protocol and MessagePack ingestion | In progress: line protocol and MessagePack writes; no reading of the memory limit of the process |
 | Queries: JSON, MessagePack, Arrow | In progress: `POST /api/v1/query`, `/api/v1/query/msgpack` and `/api/v1/query/arrow`; no pruning or response compression |
-| Local storage, then S3, Azure and GCS | In progress: local storage, and S3 with fixed keys for a single server, without compaction there ([spec](docs/spec/storage.md)) |
+| Local storage, then S3, Azure and GCS | In progress: local storage, and S3 with fixed keys for a single server, without compaction and deletes of rows there ([spec](docs/spec/storage.md)) |
 | Write-ahead log | Works: writes, recovery, maintenance, free disk space, metrics |
 | Compaction | Started |
-| Databases, delete, retention, continuous queries | In progress: databases, retention policies and continuous query definitions; an administrator can delete a database, run a retention policy, and see what a delete of rows would affect; nothing runs by itself yet |
+| Databases, delete, retention, continuous queries | In progress: databases, retention policies and continuous query definitions; an administrator can delete a database, delete rows, and run a retention policy; nothing runs by itself yet |
 | Imports | In progress: CSV, line protocol, TLE and Parquet files; no `types=native` and no `ingest.decimal_columns` for Parquet yet |
 | MQTT | In progress: the client's protocol ([spec](docs/spec/mqtt.md)); not in the server yet |
 | Backup | Started; not in the server yet |
