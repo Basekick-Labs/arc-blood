@@ -63,6 +63,8 @@ The root is made absolute and created with mode 0700. Directories are 0700 and f
 
 **Adopt** (`local.go:399`): takes a regular file by rename after setting mode 0600 and fsyncing it. If the chmod or rename fails, the error is `Unsupported`, the contents of the file are intact (its mode can be 0600 now) and the caller copies instead. A failed fsync is a hard error. If the directory fsync fails, a new object is removed again, so the source is gone too.
 
+**Sync**, not in Go: makes an object durable that another process wrote, with the file and every directory up to the root. Compaction recovery calls it before it deletes the inputs of a job that was cut off: the output can have its name without that name being on the disk.
+
 **Directories** (`local_durable.go`): created from the top down, with each parent fsynced, one task per directory at a time, cached (8192 entries). A directory removed by a concurrent delete is created again and the write retried. ENOENT means the directory is gone, and so does EINVAL on macOS. A file system that cannot fsync directories (EINVAL, ENOTSUP, ENOSYS) gets one warning and is accepted.
 
 **Delete** (`local.go:848`): also deletes `<key>.part`. A missing key is success **[run]**. `remove_dir` removes an empty directory, and, as in Go, a file at that path.
