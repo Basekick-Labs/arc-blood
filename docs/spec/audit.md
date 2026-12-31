@@ -14,7 +14,7 @@ One entry for each request that the router or a handler answered, whatever the s
 - a request that was refused before that: 401 for a missing or wrong token, a bad head, a body that is too large, 415, 503 while the server stops or while too many tokens are being checked
 - GET, HEAD and OPTIONS, unless `audit_log.include_reads` is on; those of `/api/v1/metrics` and below it never do
 - any method on `/health`, `/healthz`, `/metrics`, `/api/v1/logs`, `/api/v1/ready`, `/api/v1/auth/verify`; the path is compared without `//`, `.`, `..` and a slash at its end
-- **difference:** a request without a token, on a path that needs none, that gets 404 or 405, such as `POST /ready`. Go records it. Everybody can send these, and they would push the others out of the queue
+- **difference:** a request without a token, on a path that needs none, that gets 401, 404 or 405, such as `POST /ready` or `/x/../ready`. Go records it. Everybody can send these, and they would push the others out of the queue
 - GET and HEAD on `/ready`, `/ready/write` and `/ready/read`
 
 | Field | Value |
