@@ -1,8 +1,10 @@
 /// What compaction does not try again: its job would fail or do nothing in the same way, in each cycle.
 namespace compaction
 
-/// A mark made by anything but DuckDB's own out-of-memory error holds for a day.
+/// How long a mark holds that was made by anything but an out-of-memory error of the job.
 priv const TRY_WIDE_AGAIN_NS: i64 = 86_400_000_000_000
+/// Also DuckDB's own error can be about something that passes, such as a full disk for its temporary files.
+priv const TRY_MEMORY_AGAIN_NS: i64 = 7 * 86_400_000_000_000
 /// A settled day whose job changed nothing.
 priv const TRY_SETTLED_AGAIN_NS: i64 = 7 * 86_400_000_000_000
 /// More misfiled files are not remembered. Their jobs refuse them again, which loses nothing.
@@ -71,7 +73,12 @@ pub shareable service LeftAlone {
     /// Whether such a job ran over all of these files, less than 7 days ago.
     fn has_run(partition: str, files: Vec<str>) -> bool;
 
-    /// After a cycle: forgets misfiled files that are gone. `seen` is given after one that looked at everything
+    /// The next few files of the misfiled list, for a look whether they are still in storage.
+    fn next_misfiled() -> Vec<str>;
+    /// These are not.
+    fn gone(files: Vec<str>);
+
+    /// After each cycle: writes what is not on the disk yet. `seen` is given after one that looked at everything
     /// without an error: all partitions of `tiers` that were due, sorted. Too wide ones that are not among them are gone.
     fn tidy(tiers: Vec<Tier>, seen: Option<Vec<str>>);
 }
@@ -85,11 +92,13 @@ priv struct Lists {
     /// Changes of `misfiled` that are not on the disk.
     unwritten: bool = false,
     look_from: u64 = 0,
+    /// Different files in `misfiled`.
+    paths: u64 = 0,
 }
 
 /// `dir` is `compaction.temp_directory`.
 pub layer LeftAlone.Kept(dir: str, settings_text: str): LeftAlone
-    needs { storage.Storage, arc_metrics.Metrics, std.Log, std.sys.Fs, std.sys.Clock }
+    needs { arc_metrics.Metrics, std.Log, std.sys.Fs, std.sys.Clock }
 {
     let lists: std.sync.Shared<std.sync.Mutex<Lists>> = shared_lists(dir, settings_text)
     // One writer at a time, and each takes the list after it has this: the newest one is written last.
@@ -138,7 +147,7 @@ pub layer LeftAlone.Kept(dir: str, settings_text: str): LeftAlone
         }
     }
 
-    fn fits(tier: Tier, partition: str) { if forget_wide(lists, tier.name(), partition) > 0 { write_wide(lists, writing, dir); count_wide(lists, settings_text) } }
+    fn fits(tier: Tier, partition: str) { if lists.with_mutex({ mut s => s.wide.remove(wide_key(tier.name(), partition)) }) is .Some(_) { write_wide(lists, writing, dir); count_wide(lists, settings_text) } }
 
     fn wide() -> Vec<TooWide> { lists.with_mutex { mut s => s.wide.entries_cloned().map { e => e.1.clone() } } }
 
@@ -161,8 +170,9 @@ pub layer LeftAlone.Kept(dir: str, settings_text: str): LeftAlone
                 let tiers: Vec<Tier> = if tier == .Hourly && f.outside_day { [.Hourly, .Daily] } else { [tier] }
                 for t in tiers {
                     let key = misfiled_key(f.file, t.name())
-                    if s.misfiled.get_cloned(key) is .Some(_) { continue }
+                    if s.misfiled.contains(key) { continue }
                     if s.misfiled.len() >= MISFILED_KEPT { if t == tier { all = false } ; continue }
+                    if !is_listed(s, f.file) { s.paths += 1 }
                     s.misfiled.insert(key, MisfiledFile {
                         tier: t.name(), path: f.file.clone(), partition: partition.clone(), min_time: gocompat.rfc3339_nano(f.first.ns), max_time: gocompat.rfc3339_nano(f.last.ns), found_at: now.clone(),
                     })
@@ -181,7 +191,7 @@ pub layer LeftAlone.Kept(dir: str, settings_text: str): LeftAlone
     fn without_misfiled(tier: Tier, files: Vec<str>) -> Vec<str> {
         lists.with_mutex { mut s =>
             if s.misfiled.len() == 0 { return files.clone() }
-            files.filter { f => s.misfiled.get_cloned(misfiled_key(f, tier.name())) is .None }
+            files.filter { f => !s.misfiled.contains(misfiled_key(f, tier.name())) }
         }
     }
 
@@ -191,6 +201,26 @@ pub layer LeftAlone.Kept(dir: str, settings_text: str): LeftAlone
         let n = forget_misfiled(lists) { e => (tier.is_empty() || e.tier == tier) && (path.is_empty() || e.path == path) }
         if n > 0 { write_misfiled(lists, writing, dir); count_misfiled(lists) }
         n
+    }
+
+    fn next_misfiled() -> Vec<str> {
+        lists.with_mutex { mut s =>
+            let paths = s.misfiled.entries_cloned().map { e => e.1.path.clone() }
+            paths.dedup()
+            let from = if s.look_from >= paths.len() { 0 } else { s.look_from }
+            let to = std.num.min(from + LOOKED_FOR, paths.len())
+            s.look_from = to
+            paths[from..to].to_vec()
+        }
+    }
+
+    fn gone(files: Vec<str>) {
+        let sorted = files.clone()
+        sorted.sort()
+        // The rest of the list moves up by as many.
+        lists.with_mutex { mut s => s.look_from = s.look_from.saturating_sub(sorted.len()) }
+        let _ = forget_misfiled(lists) { e => has(sorted, e.path) }
+        count_misfiled(lists)
     }
 
     fn ran(partition: str, files: Vec<str>) {
@@ -228,7 +258,6 @@ pub layer LeftAlone.Kept(dir: str, settings_text: str): LeftAlone
         }
         // Also without a change: a mark can be over by now.
         count_wide(lists, settings_text)
-        look_for_misfiled(lists)
         if lists.with_mutex({ mut s => s.unwritten }) { write_misfiled(lists, writing, dir) }
         count_misfiled(lists)
     }
@@ -247,6 +276,8 @@ pub layer LeftAlone.Nothing: LeftAlone {
     fn without_misfiled(_tier: Tier, files: Vec<str>) -> Vec<str> { files.clone() }
     fn misfiled() -> Vec<MisfiledFile> { [] }
     fn clear_misfiled(_tier: str, _path: str) -> u64 { 0 }
+    fn next_misfiled() -> Vec<str> { [] }
+    fn gone(_files: Vec<str>) {}
     fn ran(_partition: str, _files: Vec<str>) {}
     fn has_run(_partition: str, _files: Vec<str>) -> bool { false }
     fn tidy(_tiers: Vec<Tier>, _seen: Option<Vec<str>>) {}
@@ -262,9 +293,13 @@ priv fn has_enough(e: TooWide) -> bool { e.strikes >= (if e.reason == "memory_er
 
 priv fn holds(e: TooWide, settings: str, now: i64) -> bool {
     if !has_enough(e) || e.settings != settings { return false }
-    if e.reason == "memory_error" { return true }
+    let limit = if e.reason == "memory_error" { TRY_MEMORY_AGAIN_NS } else { TRY_WIDE_AGAIN_NS }
     match try std.time.parse_rfc3339(e.last_failure) {
-        .Ok(last) => now.saturating_sub(last.ns) < TRY_WIDE_AGAIN_NS,
+        .Ok(last) => {
+            // A time that is still to come was written by a clock that has been set back.
+            let age = now.saturating_sub(last.ns)
+            age >= 0 && age < limit
+        },
         .Err(_) => false,
     }
 }
@@ -286,24 +321,14 @@ priv fn forget_wide(lists: std.sync.Shared<std.sync.Mutex<Lists>>, tier: str, pa
 priv fn forget_misfiled(lists: std.sync.Shared<std.sync.Mutex<Lists>>, which: |MisfiledFile| -> bool from {}) -> u64 {
     lists.with_mutex { mut s =>
         let n: u64 = 0
-        for (key, e) in s.misfiled.entries_cloned() { if which(e) { let _ = s.misfiled.remove(key); n += 1 } }
+        for (key, e) in s.misfiled.entries_cloned() { if which(e) {
+            let _ = s.misfiled.remove(key)
+            if !is_listed(s, e.path) { s.paths -= 1 }
+            n += 1
+        } }
         if n > 0 { s.unwritten = true }
         n
     }
-}
-
-/// Such a file is in no candidate, so nobody else notices when it is gone. A part of the list each time.
-priv fn look_for_misfiled(lists: std.sync.Shared<std.sync.Mutex<Lists>>) needs { storage.Storage } {
-    let (part, from) = lists.with_mutex { mut s =>
-        let paths = s.misfiled.entries_cloned().map { e => e.1.path.clone() }
-        paths.dedup()
-        let from = if s.look_from >= paths.len() { 0 } else { s.look_from }
-        (paths[from..std.num.min(from + LOOKED_FOR, paths.len())].to_vec(), from)
-    }
-    if part.is_empty() { return }
-    let gone = part.filter { p => is_gone(p) }
-    lists.with_mutex { mut s => s.look_from = from + part.len() - gone.len() }
-    if !gone.is_empty() { let _ = forget_misfiled(lists) { e => has(gone, e.path) } }
 }
 
 priv fn count_wide(lists: std.sync.Shared<std.sync.Mutex<Lists>>, settings: str) needs { arc_metrics.Metrics, std.sys.Clock } {
@@ -312,19 +337,17 @@ priv fn count_wide(lists: std.sync.Shared<std.sync.Mutex<Lists>>, settings: str)
     arc_metrics.Metrics.set(arc_metrics.COMPACTION_PARTITIONS_TOO_WIDE, n.to_i64())
 }
 
+/// A file can be on the list for both tiers. It counts once.
+priv fn is_listed(s: view Lists, path: str) -> bool { s.misfiled.contains(misfiled_key(path, "hourly")) || s.misfiled.contains(misfiled_key(path, "daily")) }
+
 priv fn count_misfiled(lists: std.sync.Shared<std.sync.Mutex<Lists>>) needs { arc_metrics.Metrics } {
-    let n = lists.with_mutex { mut s =>
-        let paths = s.misfiled.entries_cloned().map { e => e.1.path.clone() }
-        paths.dedup()
-        paths.len()
-    }
-    arc_metrics.Metrics.set(arc_metrics.COMPACTION_FILES_MISFILED, n.to_i64())
+    arc_metrics.Metrics.set(arc_metrics.COMPACTION_FILES_MISFILED, lists.with_mutex({ mut s => s.paths }).to_i64())
 }
 
 priv fn write_wide(lists: std.sync.Shared<std.sync.Mutex<Lists>>, writing: view std.sync.Mutex<bool>, dir: str) needs { std.Log, std.sys.Fs } {
     std.sync.Mutex.with(writing, |mut _w: bool| {
         let all = lists.with_mutex { mut s => s.wide.entries_cloned().map { e => e.1.clone() } }
-        write_list(dir, WIDE_FILE, gocompat.encode(all))
+        let _ = write_list(dir, WIDE_FILE, gocompat.encode(all))
     })
 }
 
@@ -334,7 +357,8 @@ priv fn write_misfiled(lists: std.sync.Shared<std.sync.Mutex<Lists>>, writing: v
             s.unwritten = false
             s.misfiled.entries_cloned().map { e => e.1.clone() }
         }
-        write_list(dir, MISFILED_FILE, gocompat.encode(all))
+        // Then the next cycle tries again.
+        if !write_list(dir, MISFILED_FILE, gocompat.encode(all)) { lists.with_mutex { mut s => s.unwritten = true } }
     })
 }
 
@@ -342,13 +366,17 @@ priv fn write_misfiled(lists: std.sync.Shared<std.sync.Mutex<Lists>>, writing: v
 priv const WIDE_FILE: str = "too_wide.json"
 priv const MISFILED_FILE: str = "misfiled.json"
 
-priv fn write_list(dir: str, name: str, text: str) needs { std.Log, std.sys.Fs } {
+priv fn write_list(dir: str, name: str, text: str) -> bool needs { std.Log, std.sys.Fs } {
     let file = "$dir/$name"
     let done = try {
         if !std.sys.Fs.exists(dir)? { std.sys.Fs.make_dir_all(dir)? }
         std.sys.Fs.write(file, std.bytes.of_str(text))?
     }
-    if done is .Err(e) { std.Log.warn("Could not save a list of what compaction leaves alone; it holds until the next restart", [.Str("file", file), .Str("error", e.kind.message())]) }
+    if done is .Err(e) {
+        std.Log.warn("Could not save a list of what compaction leaves alone; it holds until the next restart", [.Str("file", file), .Str("error", e.kind.message())])
+        return false
+    }
+    true
 }
 
 priv fn shared_lists(dir: str, settings: str) -> std.sync.Shared<std.sync.Mutex<Lists>> needs { arc_metrics.Metrics, std.Log, std.sys.Fs, std.sys.Clock } {
@@ -370,14 +398,15 @@ priv fn read_lists(dir: str, settings: str) -> Lists needs { arc_metrics.Metrics
     }
     if read_list(dir, MISFILED_FILE) is .Some(text) {
         match try std.json.decode<Vec<MisfiledFile>>(text) {
-            .Ok(all) => for e in all { out.misfiled.insert(misfiled_key(e.path, e.tier), e.clone()) },
+            .Ok(all) => for e in all {
+                if !is_listed(out, e.path) { out.paths += 1 }
+                out.misfiled.insert(misfiled_key(e.path, e.tier), e.clone())
+            },
             .Err(_) => unreadable(dir, MISFILED_FILE),
         }
     }
     arc_metrics.Metrics.set(arc_metrics.COMPACTION_PARTITIONS_TOO_WIDE, out.wide.entries_cloned().filter({ e => holds(e.1, settings, now) }).len().to_i64())
-    let paths = out.misfiled.entries_cloned().map { e => e.1.path.clone() }
-    paths.dedup()
-    arc_metrics.Metrics.set(arc_metrics.COMPACTION_FILES_MISFILED, paths.len().to_i64())
+    arc_metrics.Metrics.set(arc_metrics.COMPACTION_FILES_MISFILED, out.paths.to_i64())
     out
 }
 

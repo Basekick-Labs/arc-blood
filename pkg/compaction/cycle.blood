@@ -60,6 +60,8 @@ priv struct RunState {
     stuck: Vec<str> = [],
     /// Every partition that was due, for [[LeftAlone.tidy]].
     seen: Vec<str> = [],
+    /// Set at the end of a cycle that looked at everything: `seen`, sorted.
+    whole: Option<Vec<str>> = .None,
 }
 
 /// What all tasks of a cycle share.
@@ -108,7 +110,10 @@ pub fn run_cycle(move claim: Claim, settings: CycleSettings)
     let why = match try run_tiers(r, settings, scope_of) { .Ok(_) => "", .Err(e) => e.why }
     // Also when the time ran out during the last job.
     let ended = over(r)
-    let skipped = r.state.with_mutex { mut s => s.skipped }
+    let (skipped, whole) = r.state.with_mutex { mut s => (s.skipped, s.whole.clone()) }
+    // After `ended` is known: this is no work that a cycle can leave undone.
+    if why.is_empty() { look_for_misfiled(r) }
+    LeftAlone.tidy(settings.rules.map({ t => t.tier }).filter { t => scope_of.tiers.contains(t.name()) }, if ended is .None { whole } else { .None })
     let Run { state, .. } = move r
     std.sync.Shared.release_mutex(move state)
     let c = Cycles.cycle(id).0
@@ -191,13 +196,22 @@ priv fn run_tiers(r: Run, settings: CycleSettings, wanted: CycleScope)
         if !may_go_on(r) { return }
         run_tier(r, settings, rules, tables, retired)
     }
-    if over(r) is .Some(_) { return }
     let (seen, partly) = r.state.with_mutex { mut s => (s.seen.clone(), s.skipped || !s.stuck.is_empty()) }
     let failed = if Cycles.cycle(r.id).0 is .Some(c) { c.discovery_errors > 0 } else { true }
     // Only who looked everywhere knows what is gone.
     let whole = wanted.databases is .None && wanted.measurement.is_empty() && !partly && !failed
     seen.sort()
-    LeftAlone.tidy(tiers.map { t => t.tier }, if whole { .Some(seen) } else { .None })
+    if whole { r.state.with_mutex { mut s => s.whole = .Some(seen.clone()) } }
+}
+
+/// A misfiled file is in no candidate, so nobody else notices when it is gone. A part of the list each time.
+priv fn look_for_misfiled(r: Run) needs { Cycles, LeftAlone, storage.Storage, std.sys.Clock } {
+    let gone: Vec<str> = []
+    for key in LeftAlone.next_misfiled() {
+        if std.sys.Clock.now() >= r.deadline || Cycles.halted() != .No || std.tasks.scope_cancelled() { break }
+        if is_gone(key) { gone.push(key.clone()) }
+    }
+    if !gone.is_empty() { LeftAlone.gone(gone) }
 }
 
 /// The route has its own rules and answers. This one keeps a cycle inside the table that was meant.
@@ -254,17 +268,30 @@ priv fn run_tier(r: Run, settings: CycleSettings, rules: Rules, tables: Vec<(str
     let work: std.sync.Channel<Due> = std.sync.Channel.new(0)
     defer work.release()
     let free = std.sync.Semaphore.new(workers)
+    let begin: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer begin.release()
+    let refused = std.sync.Atomic.new<bool>(false)
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         for _ in 0..workers {
             tasks.push_linear(fork {
-                while (try work.recv()) is .Ok(due) {
+                // Without a thread for it, `fork` runs this here and now, and nobody would send any work.
+                let deadline = std.sys.Clock.now().saturating_add(5_000_000_000)
+                while !begin.is_closed() && !refused.load(.SeqCst) {
+                    if std.sys.Clock.now() >= deadline { refused.store(true, .SeqCst) }
+                    let _ = begin.recv_timeout(50_000_000)
+                }
+                while !refused.load(.SeqCst) && (try work.recv()) is .Ok(due) {
                     run_partition(r, settings, due, retired)
                     free.release(1)
                 }
             })
         }
-        dispatch(r, settings, rules, tables, retired, named, work, free)
+        begin.close()
+        if refused.load(.SeqCst) {
+            Cycles.count(r.id, .DiscoveryError, 1)
+            std.Log.error("Cannot compact: the system refuses more threads", [.Str("tier", rules.tier.name())])
+        } else { dispatch(r, settings, rules, tables, retired, named, work, free) }
         work.close()
         Vec.drain_with(move tasks) { move t => t.join_ok() }
     }
@@ -441,10 +468,13 @@ priv fn run_batch(r: Run, settings: CycleSettings, c: Candidate) -> Size needs {
     let size = Size.Unknown
     // A refused job only read times, so it says nothing about the memory.
     let refused = false
+    // The last job changed nothing, and would do the same again.
+    let idle = false
     let _ = run_split(c.files) { part, depth =>
         if !first && !may_go_on(r) {
             end = .Interrupted
             size = .Unknown
+            idle = false
             return ChildReport { report: JobReport { outcome: .Stopped } }
         }
         let begun = std.sys.Clock.now()
@@ -459,6 +489,14 @@ priv fn run_batch(r: Run, settings: CycleSettings, c: Candidate) -> Size needs {
             .Interrupted(_) => .Interrupted,
         }
         if report.report.outcome is .Misfiled(_) { refused = true }
+        idle = match report.report.outcome {
+            .NoFiles | .NoTimeColumn => true,
+            // Those that are on their list now are not among the files of the next job, which is to be tried.
+            .Misfiled(found) => !LeftAlone.misfile(c.tier, c.partition, found),
+            // The other list has those that need more memory.
+            .Failed { .. } => !(end is .Interrupted) && !will_halve(report, part.len(), depth) && !MEMORY_SIGNS.any({ sign => sign == report.reason }),
+            .Merged | .Held { .. } | .Stopped => false,
+        }
         if first && report.report.outcome is .Held { .. } { end = .NotRun }
         first = false
         report
@@ -472,13 +510,14 @@ priv fn run_batch(r: Run, settings: CycleSettings, c: Candidate) -> Size needs {
             std.Log.error("Compaction failed", [.Str("partition", c.partition), .Str("tier", c.tier.name()), .Uint("batch", c.batch), .Uint("total_batches", c.batches), .Uint("cycle_id", r.id), .Str("error", why)])
         },
     }
+    if c.settled && idle { LeftAlone.ran(c.partition, c.files) }
     size
 }
 
 /// When this job is halved, the smaller ones say it again.
 priv fn size_after(out: ChildReport, how: AttemptEnd, whole_time: bool, refused: bool) -> Size {
     match how {
-        .Succeeded => if out.report.outcome is .Misfiled(_) || refused { .Unknown } else { .Fits },
+        .Succeeded => if out.report.outcome == .Merged && !refused { .Fits } else { .Unknown },
         .Failed(_) => if out.split && MEMORY_SIGNS.any({ sign => sign == out.reason }) { .TooWide(out.reason.clone()) } else { .Unknown },
         // One that writes to the disk instead of failing never gets to a smaller job. One that began late had no chance.
         .Interrupted(_) => if whole_time { .TooWide("timeout") } else { .Unknown },
@@ -518,9 +557,6 @@ priv fn run_attempt(r: Run, settings: CycleSettings, c: Candidate, files: Vec<st
     }
     let ended = judge(r, out)
     count_job(out, ended)
-    let known = if j.outcome is .Misfiled(found) { LeftAlone.misfile(c.tier, c.partition, found) } else { false }
-    // Refused files that are on their list are not among the files of the next job, and those are to be tried.
-    if c.settled && !known && !(ended is .Interrupted(_)) { LeftAlone.ran(c.partition, files) }
     let has_sizes = ended == .Succeeded || j.bytes_before > 0
     Cycles.attempt_ends(.Some(Attempt {
         cycle: r.id, depth, database: c.database.clone(), measurement: c.measurement.clone(), partition: c.partition.clone(), tier: c.tier, ended: ended.clone(),

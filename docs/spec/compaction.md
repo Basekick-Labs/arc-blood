@@ -110,9 +110,9 @@ Checks, in this order (`A/compaction.go:348-500`):
 2. 400 `{"error":"Invalid database name: must start with a letter and contain only alphanumeric characters, underscores, or hyphens (max 64 characters)"}`
 3. 400 `{"error":"measurement requires database"}`
 4. 400 `{"error":"Invalid measurement name"}` (`^[a-zA-Z][a-zA-Z0-9_-]*$`, max 128)
-5. 503 role gate (cluster) [R]
+5. 503 role gate: not ported (section 10)
 6. 503 `{"error":"the server is shutting down","message":"compaction is not taking new cycles; retry once the server is back","stopping":true}` [R; in the rig the listener was already closed, so clients got a refused connection]
-7. 409 `{"error":"compaction is paused cluster-wide",...,"paused":true}` (cluster) [R]
+7. 409 `{"error":"compaction is paused cluster-wide",...,"paused":true}`: not ported (section 10)
 8. 409 `{"boot_id":"..","cycle_id":2,"error":"Compaction cycle already running","is_running":true,"message":"A compaction cycle is already in progress. Please wait for it to complete."}`
 
 - `tier` is comma-separated; empty = all enabled. **An unknown tier is accepted**: 200 and a completed cycle that did nothing.
@@ -283,7 +283,7 @@ Recovery runs at the start of every cycle, for all tiers, limited to the cycle's
 - Files named by a manifest are never candidates.
 - When deletes fail after publishing, the job still reports success and the manifest stays. With 12 undeletable inputs and the output all present, `count(*)` returned the right 13, because queries leave the inputs out (`OpenJobs`). The next cycle finished the job.
 - A parked manifest, or an input whose key can never be valid, needs an operator: its rows may be in the output and in the inputs.
-- In the port, `recover` returns what happened to each manifest and the caller logs it. Go's hooks for edge sync and clusters are not ported yet. They belong between the size check and the deletes, and before the manifest is removed.
+- In the port, `recover` returns what happened to each manifest and the caller logs it. Go's hooks for edge sync are not ported yet. They belong between the size check and the deletes, and before the manifest is removed.
 - Recovery must not run while a job runs, in this process or another: a job that has written its manifest and not yet published looks like one that never will.
 - The port keeps a manifest whose output is one of its own inputs or a manifest. No job writes one, and following it would delete the only copy.
 - A stop while inputs are being deleted ends the pass and keeps the manifest. Go calls that a cancelled cycle.
@@ -328,9 +328,9 @@ Recovery runs at the start of every cycle, for all tiers, limited to the cycle's
 - **Numbers.** A batch whose files are halved counts once. It succeeded when its last part did. `started` is always `succeeded + failed + interrupted` once the cycle is over. A batch whose files another job has is taken off `started` again; when only a later half meets such a file, it has failed.
 - `total_manifests_recover` counts the jobs that a cycle ends, not those of the background task, and not those of a DELETE.
 - **What a cycle leaves alone** is in `LeftAlone`. `LeftAlone.Kept(dir, sizes)` keeps the first two lists in `compaction.temp_directory`; `sizes` is `CycleSettings.sizes()`.
-  - *Too wide* (`too_wide.json`): a partition whose job failed for lack of memory (`memory_error`, `killed`, `segfault`, `aborted`) when it could not be halved again, or used 90% of the cycle's time. It gets at most one strike per cycle, and goes off the list when a batch fits and none failed so. It is tried again when there is a new file that is no output of the tier, when `sizes` differ, or when the failed job read an output of the tier and the next one does not.
-  - *Misfiled files* (`misfiled.json`): left out before the candidates are found, so a day with too few other files is a settled one. A file with rows of another day is left out by both tiers. At most 100,000 entries. With more than 2,000 the file is written once per cycle. Each cycle looks for 500 of the files in storage and forgets those that are gone.
-  - *Settled days* (in memory): a day whose job ran and changed nothing is left alone for 7 days, or until it has a new file. A job that was interrupted, that met a file of another job, or whose refused files are now on the list does not count.
+  - *Too wide* (`too_wide.json`): a partition whose job failed for lack of memory (`memory_error`, `killed`, `segfault`, `aborted`) when it could not be halved again, or used 90% of the cycle's time. It gets at most one strike per cycle, and goes off the list when a job merged files and no batch failed so. `memory_error` holds for 7 days after the last failure, the others need two strikes and hold for one. When the server itself had no memory to begin a job, that is no strike. It is tried again when there is a new file that is no output of the tier, when `sizes` differ, or when the failed job read an output of the tier and the next one does not.
+  - *Misfiled files* (`misfiled.json`): left out before the candidates are found, so a day with too few other files is a settled one. A file with rows of another day that the hourly tier finds is left out by both tiers. At most 100,000 entries. A list of more than 2,000 is written at the end of a cycle and not with each file that is found. Then the cycle also looks for the next 500 of the files in storage and forgets those that are gone; it stops looking when its time is over or the server ends.
+  - *Settled days* (in memory): a day whose last job failed for good or found nothing to merge is left alone for 7 days, or until it has a new file. A job that was interrupted, that met a file of another job, that needed more memory, or whose refused files are now on the list does not count.
   - A partition that is too wide or left alone as settled takes none of the 500 places.
   - A cycle over everything, without an error or work left out, forgets the too wide partitions that are not due any more.
   - A list that cannot be read is empty, and one that cannot be written holds until the restart. Both are logged.
@@ -343,9 +343,9 @@ Recovery runs at the start of every cycle, for all tiers, limited to the cycle's
 - Cron grammar is robfig v3, 5 fields. Observed: `@daily` and `@every` rejected; day-of-week `7` rejected; `?` accepted; a `TZ=`/`CRON_TZ=` prefix accepted; `0 0 30 2 *` accepted but never fires.
 - Shutdown (`cmd/arc/compaction_shutdown.go`): first, no new cycles, and the running one stops at its next batch. After the ingest flush and WAL close, wait for it. At `server.shutdown_timeout` minus a fifth, SIGKILL the child, then continue. Observed with a 6 s timeout: exit after 5 s, no child left, inputs intact.
 
-## 10. Cluster-only (later) [R]
+## 10. Clusters
 
-Role gate and compactor lease (503 bodies `A/compaction.go:100-116`, plus `role_gated`/`gate_role` in status); cluster-wide pause; completion manifests in `{temp}/.completion/pending` and their watcher (`C/completion.go`, `C/watcher*.go`, outline read only); staged commit (`C/staged.go`), output retraction; pending-registration and re-home ownership filters; `staged_*` fields in stats; core-limit thread cap.
+Not ported: the port is a single server. So there is no compactor lease, no role gate, no pause and no staged commit, and none of their fields in the answers. `paused` in `/stats` is always false.
 
 ## 11. Interfaces
 
@@ -503,6 +503,6 @@ Each lands with tests; the Go tests to mirror are in `C/`.
 8. **Scheduler and shutdown.** (`scheduler_test`, `scheduled_tick_deferred_220_test`, `compaction_shutdown_1887_test`)
 9. **Memos**: too-wide, misfiled. (`too_wide_test`, `misfiled_1825_test`)
 10. **Object storage** in the child. (`subprocess_credentials_1104_test`, `subprocess_gcs_1105_test`)
-11. Edge-sync hooks, then cluster.
+11. Edge-sync hooks.
 
 Slices 1–4 give a usable `arc compact` on local files. Slice 4 must land before anything deletes inputs in a running server.

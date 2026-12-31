@@ -10,6 +10,12 @@ priv fn gauge() -> i64 needs { arc_metrics.Metrics } { arc_metrics.Metrics.get(a
 
 priv fn count(v: arc_metrics.Value) -> i64 needs { arc_metrics.Metrics } { arc_metrics.Metrics.get(v) }
 
+/// What a cycle does with the misfiled list at its end.
+priv fn look_again() needs { LeftAlone, storage.Storage } {
+    LeftAlone.gone(LeftAlone.next_misfiled().filter { k => is_gone(k) })
+    LeftAlone.tidy([], .None)
+}
+
 priv fn stored(name: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(std.sys.Fs.read("/t/$name") ?? []) }
 
 test "a partition that is too wide is left alone until something changes" {
@@ -65,7 +71,7 @@ test "after a cycle that looked at everything, what is gone is forgotten" {
         provide { LeftAlone.Kept("/t", "") } {
             for (tier, partition) in [(Tier.Daily, "p"), (Tier.Daily, "q"), (Tier.Hourly, "r")] { LeftAlone.strike(tier, partition, ["f"], "memory_error") }
             assert LeftAlone.misfile(.Daily, P, keys.map { k => misfiled_of(k, false) })
-            LeftAlone.tidy([.Daily], .None)
+            look_again()
             assert LeftAlone.wide().len() == 3 && LeftAlone.misfiled().map({ m => m.path.clone() }) == [keys[0].clone()]
             LeftAlone.tidy([.Daily], .Some(["q", "x"]))
             assert LeftAlone.wide().map({ e => e.partition.clone() }) == ["q", "r"] && !stored("too_wide.json").contains("\"p\"")
@@ -104,10 +110,10 @@ test "a long list is written once per cycle" {
         provide { LeftAlone.Kept("/t", "") } {
             assert LeftAlone.misfile(.Daily, P, many.map { k => misfiled_of(k, false) }) && stored("misfiled.json").is_empty()
             // 500 of them are looked for each time, in the order of their names.
-            LeftAlone.tidy([], .None)
+            look_again()
             assert LeftAlone.misfiled().len() == 1501 && stored("misfiled.json").contains("$P/999.parquet")
-            for _ in 0..4u64 { LeftAlone.tidy([], .None) }
-            assert LeftAlone.misfiled().len() == 1
+            for _ in 0..4u64 { look_again() }
+            assert LeftAlone.misfiled().len() == 1 && count(arc_metrics.COMPACTION_FILES_MISFILED) == 1
         }
     } }
 }
@@ -223,6 +229,78 @@ test "a job that needs the whole time counts as too wide, one that began late do
                 let (c, _) = next_cycle(cycle_settings(), hourly_only(), plan)?
                 assert c.status == .TimedOut && c.interrupted == 1
                 assert (LeftAlone.wide().map { e => e.strikes }) == (if strikes == 0 { [] } else { [1] })
+            } }
+        }
+    }
+}
+
+test "marks end when their time is over, or the clock was set back" {
+    // The age of a mark in days, its reason, and whether it holds.
+    for (days, reason, still) in [(6i64, "memory_error", true), (7, "memory_error", false), (-1, "memory_error", false), (0, "killed", true), (-1, "killed", false)] {
+        let now: i64 = 1_800_000_000_000_000_000
+        let at = gocompat.rfc3339_nano(now - days * DAY_NS)
+        assert holds(TooWide { tier: "daily", partition: P, files: [], reason: reason.clone(), strikes: 2, settings: "", first_failure: at.clone(), last_failure: at.clone() }, "", now) == still
+    }
+}
+
+test "a settled day is only left alone after a job that would do the same again" {
+    // What happens to the 4 files of the day, and the jobs of the next cycle.
+    let cases: Vec<(Plan, u64)> = [
+        (Plan { all_broken: true }, 0),
+        // The files of the half that did not run are among them, too.
+        (Plan { most_files: 2, broken_at: 2 }, 0),
+        // Halved, then the time was over.
+        (Plan { most_files: 2, late_at: 2 }, 3),
+        (Plan { late_at: 1 }, 1),
+        (Plan { held_at: 1 }, 1),
+        // The first half is merged, and the other meets a file of another job.
+        (Plan { most_files: 2, held_at: 3 }, 1),
+        // It is on the other list, which clearing makes empty.
+        (Plan { most_files: 1 }, 2),
+        (Plan { odd: "db/cpu/2026/03/01/05/x_20260301_050000_0.parquet" }, 1),
+    ]
+    for i: u64 in 0..cases.len() {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, Readers.None, arc_metrics.Metrics.Live } {
+            provide { storage.Storage.Local(store_at("/s")), storage.NameTime.Live, FileLocks.Live(""), Cycles.Live } { provide { OpenJobs.Live, LeftAlone.Kept("/t", "") } {
+                std.sys.Clock.Test.advance(std.time.seconds(1_800_000_000))
+                sync_now()?
+                let (first, jobs) = cases[i].clone()
+                let plan = std.sync.Shared.new_mutex(first.clone())
+                defer std.sync.Shared.release_mutex(move plan)
+                fill("db/cpu", "2026/03/01", "05", 4)?
+                let settings = CycleSettings { rules: [Rules.daily(24, 9, 7)], ..cycle_settings() }
+                let _ = next_cycle(settings, all(), plan)?
+                let _ = LeftAlone.clear_wide("", "")
+                plan.with_mutex { mut p =>
+                    p.late_at = 0
+                    p.held_at = 0
+                    p.broken_at = 0
+                }
+                let (_, seen) = next_cycle(settings, all(), plan)?
+                assert (i, seen.len()) == (i, jobs)
+            } }
+        }
+    }
+}
+
+test "one batch that fits does not take a partition off the list" {
+    for workers in [1u64, 4] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, Readers.None, arc_metrics.Metrics.Live } {
+            provide { storage.Storage.Local(store_at("/s")), storage.NameTime.Live, FileLocks.Live(""), Cycles.Live } { provide { OpenJobs.Live, LeftAlone.Kept("/t", "") } {
+                std.sys.Clock.Test.advance(std.time.seconds(1_800_000_000))
+                sync_now()?
+                let plan = std.sync.Shared.new_mutex(Plan { most_files: 2 })
+                defer std.sync.Shared.release_mutex(move plan)
+                // Batches of 3, which cannot be halved, and of 2.
+                for h in ["01", "02", "03", "04"] { fill("db/cpu", "2026/03/01", h, 5)? }
+                let settings = CycleSettings { max_files_per_batch: 3, max_concurrent: workers, ..cycle_settings() }
+                let (c, _) = next_cycle(settings, hourly_only(), plan)?
+                assert c.succeeded == 4 && c.failed == 4 && LeftAlone.wide().len() == 4
+                // What cannot be listed may still be there.
+                put("_compaction_state/hourly/db/bad.json", 3)?
+                for k in storage.Storage.list_keys(.Hot, "db/cpu/")? { storage.Storage.delete(.Hot, k)? }
+                let _ = next_cycle(settings, all(), plan)?
+                assert LeftAlone.wide().len() == 4
             } }
         }
     }
