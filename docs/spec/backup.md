@@ -3,7 +3,7 @@
 Reference: Go Arc at commit 047188b2 (`internal/backup`, `internal/api/backup_routes.go`, `cmd/arc/main.go`).
 **[run]** = observed by calling a build of that commit (local storage, single node). Untagged lines about Go are taken from the source only.
 
-Sections 1 to 3 describe Go's interface and files, which this port keeps so that each server can restore the other's backups. Sections 4 to 7 are the rules of this port. Implemented so far, and not part of the server yet: listing, reading and deleting backups, their status, and the write check (slice 2).
+Sections 1 to 3 describe Go's interface and files, which this port keeps so that each server can restore the other's backups. Sections 4 to 7 are the rules of this port. Implemented so far: everything but restoring and named targets.
 
 ## 1. API
 
@@ -19,6 +19,7 @@ Every route needs an admin token when authentication is on. With `backup.enabled
 | `DELETE /api/v1/backup/:id` | 200 `{"backup_id":"...","message":"Backup deleted"}`; 400, 404 and 503 as above |
 | `POST /api/v1/backup/restore` | 202 with `backup_id`, `message`, `mode`, `status`, `restart_required` when `arc.db` or the configuration is restored, and `staged` when `arc.db` is |
 
+- Restoring is not ported yet: its route answers 501.
 - One operation runs at a time. A second one gets 409 `{"error":"A backup or restore operation is already in progress","status":...,"operation":...}`.
 - An id is `backup-YYYYMMDD-HHMMSS-` and 8 hex digits, and must match `^backup-\d{8}-\d{6}-[a-f0-9]{8}$`.
 - `POST /backup` accepts an empty body. A body needs `Content-Type: application/json`. Fields: `include_metadata` and `include_config` (both true by default, false with `databases`), `databases` (at most 256; unknown ones are 400 with `unknown_databases`, a repeated one is 400, and an empty list means all [run]). A limited backup never contains `arc.db`: asking for it is 400.
@@ -83,6 +84,12 @@ Below `<local_path>/<id>/`, directories 0700 and files 0600 [run]:
 - The copy in memory needs about three times the size of `arc.db` for a moment.
 - `operation_timeout` and a stop of the server end the copy at the next 1000 rows or 1 MiB. Not during the export of the image, the making of indexes and the check at the end.
 - `retention.db_path` and `continuous_query.db_path` can name other files than `auth.db_path`. Like Go, a backup contains only the one of `auth.db_path`; a log warning names each file that is left out.
+
+**Rows it cannot contain.** A log warning counts files of the write-ahead log that were set aside because they could not be replayed, and all of its files while the log is off.
+
+**At the start** the server removes what a killed backup left (links and partial copies of `arc.db`) and checks the destination once, as Go Arc does. With `backup.enabled = false` it only removes the leftovers. If `backup.local_path` cannot be created or is no directory, the server runs without backups. An empty one, or one that overlaps the data directory, stops the start, as in Go.
+
+**At the stop** a running backup gives up. If a system call of it hangs, for example on a network disk, the server waits 5 seconds, stores all rows, closes the log, and then ends without the backup, with exit code 1.
 
 **Failure.** The backup fails if any requested part is missing: a file that cannot be read, `arc.db`, or the configuration file when the server was started with one. It then removes its own directory, so nothing is left to list or restore. After a kill there is a directory with `index.json` at `"started"` and no manifest; it appears in `incomplete_runs`, cannot be restored, and can be deleted. Links are removed at the next start. A stop of the server ends a backup in the same way: at the next piece of 1 MiB, without cleaning up.
 
@@ -198,6 +205,7 @@ The current file is kept as `arc.toml.before-restore-<id>`, created with mode 06
 | Files that vanish or cannot be read | skipped up to 10 % | the backup fails |
 | `arc.db` or configuration cannot be copied | warning | the backup fails |
 | A failed backup | leaves its files | removes them |
+| `backup.targets.*` or `backup.default_target` | used | stops the start until targets are ported |
 | Restore that is interrupted | leaves the files copied so far | completed at the next start, or without effect |
 | Restore that could store rows twice | adds the files | refused unless `append` is given |
 | `replace` on a single server | 400 | available |
