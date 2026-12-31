@@ -1,0 +1,221 @@
+namespace lifecycle
+
+const DELETES_OFF: str = "Delete operations are disabled. Set delete.enabled=true in arc.toml to enable."
+
+/// How long a delete waits for a compaction, a retention run or another delete of the same files.
+const LOCK_WAIT: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+
+@derive(std.Json)
+struct DatabaseDeleted { cold_files_deleted: u64, files_deleted: u64, hot_files_deleted: u64, message: str }
+
+@derive(std.Json)
+struct DatabasePartlyDeleted { deleted_count: u64, error: str, errors: Vec<str> }
+
+/// Go Arc: `handleDelete` in `internal/api/databases.go`.
+///
+/// The marker goes last, and only when everything else is gone. So a delete that fails, is stopped
+/// or is killed leaves a database that is still listed, and a second delete finishes the work.
+///
+/// `on` is `delete.enabled`, and `cancelled` why nobody waits for the answer any more.
+priv fn answer_delete(name: str, confirm: str, on: bool, wait: std.time.Duration, cancelled: || -> Option<server.CancelReason> from { cancelled }) -> server.Response
+    needs { Store, Writers, compaction.FileLocks, std.Log, std.sys.Clock } {
+    if !on { return error_answer(403, DELETES_OFF) }
+    if name.is_empty() { return error_answer(400, "Database name is required") }
+    if !is_safe_segment(name) { return error_answer(400, "invalid database name ${gocompat.quote(std.bytes.of_str(name))}") }
+    if confirm != "true" {
+        return error_answer(400, "Confirmation required. Add ?confirm=true to delete the database.")
+    }
+    if is_reserved_database(name) || is_reserved_root(name) { return error_answer(403, "Cannot delete reserved database '$name'") }
+    if Store.spelling_error(name) is .Some(text) { return error_answer(400, text) }
+    let hold = compaction.FileLocks.hold("$name/", wait) catch {
+        // With a prefix it is a task of this server. Otherwise the reason says what it is.
+        compaction.Busy { prefix, reason } => return error_answer(409, if prefix.is_empty() {
+            "database deletion rejected: $reason; retry when that finishes"
+        } else { "database deletion rejected: files of database '$name' are being compacted or deleted; retry when that finishes" }),
+        std.tasks.Cancelled {} => return deletion_cancelled(),
+    }
+    defer compaction.FileLocks.release(move hold)
+    // The client may have left during the wait; nothing is changed yet.
+    if cancelled() is .Some(_) { return deletion_cancelled() }
+    delete_held(name, cancelled)
+}
+
+priv fn deletion_cancelled() -> server.Response { retry_later(30, "database deletion rejected: the request was cancelled; retry shortly") }
+
+priv fn retry_later(seconds: u64, text: str) -> server.Response {
+    let r = error_answer(503, text)
+    r.add_header("Retry-After", "$seconds")
+    move r
+}
+
+/// The delete itself, with the lock on the files of the database.
+///
+/// It does not ask `compaction.unfinished_files`, unlike a delete of single rows: what a crashed
+/// compaction left goes with the database, inputs and output alike, and recovery then drops the
+/// manifest. Refusing would make a database undeletable while compaction is off.
+priv fn delete_held(name: str, cancelled: || -> Option<server.CancelReason> from { cancelled }) -> server.Response
+    needs { Store, Writers, std.Log, std.sys.Clock } {
+    match try database_exists(name, request_deadline()) {
+        .Err(e) => return refuse_check("Failed to check database", name, e),
+        .Ok(false) => {
+            // What an interrupted delete left keeps nothing listed, but goes now.
+            remove_directories(name, request_deadline())
+            return not_found(name)
+        }
+        .Ok(true) => {}
+    }
+    let sealed = Writers.seal(name, REQUEST_NS) catch {
+        Unsealed { text } => return retry_later(30, "database deletion rejected: could not flush the rows written before the delete: $text; retry shortly"),
+    }
+    let (answer, gone) = delete_sealed(name, cancelled)
+    Writers.unseal(move sealed, gone)
+    move answer
+}
+
+/// The delete while no row can arrive. Returns the answer, and whether nothing is left.
+priv fn delete_sealed(name: str, cancelled: || -> Option<server.CancelReason> from { cancelled }) -> (server.Response, bool)
+    needs { Store, std.Log, std.sys.Clock } {
+    // Storing the rows may have used up the time of the request.
+    let files = match try Store.list("$name/", request_deadline()) {
+        .Ok(files) => files,
+        .Err(e) => return (refuse_check("Failed to list database files", name, e), false),
+    }
+    let deadline = std.sys.Clock.now().saturating_add(REQUEST_NS.saturating_mul(files.len().saturating_add(2)))
+    let (deleted, errors) = delete_files(files, deadline, cancelled)
+    let hot = deleted
+    if !(cancelled() is .Some(.Stopping)) { deleted += delete_partials(name, deadline) }
+    let gone = true
+    if errors.is_empty() {
+        gone = delete_anchors(name, deadline)
+        match try Store.delete(marker_key(name), deadline) {
+            .Ok(_) => { deleted += 1 }
+            .Err(e) => {
+                log_failure("Failed to delete database marker file", name, e)
+                errors.push("${marker_key(name)}: ${full(e)}")
+            }
+        }
+    }
+    if errors.is_empty() { report_unusable(name, deadline) }
+    remove_directories(name, deadline)
+    if !errors.is_empty() {
+        std.Log.error("Partial database deletion", [.Str("database", name), .Uint("deleted", deleted), .Uint("errors", errors.len())])
+        return (json_answer(500, DatabasePartlyDeleted { deleted_count: deleted, error: "Partial deletion - some files could not be deleted", errors }), false)
+    }
+    std.Log.info("Deleted database", [.Str("database", name), .Uint("files_deleted", deleted)])
+    (json_answer(200, DatabaseDeleted {
+        cold_files_deleted: 0, files_deleted: deleted, hot_files_deleted: hot, message: "Database '$name' deleted successfully",
+    }), gone)
+}
+
+/// Deletes each file, and those that failed once more, as Go Arc does. Returns how many are gone and
+/// what is left. A server that stops ends it between two files.
+priv fn delete_files(files: Vec<str>, deadline: u64, cancelled: || -> Option<server.CancelReason> from { cancelled }) -> (u64, Vec<str>)
+    needs { Store, std.Log } {
+    let deleted: u64 = 0
+    let again: Vec<str> = []
+    for key in files {
+        if cancelled() is .Some(.Stopping) { return (deleted, ["the server is stopping; repeat the delete to finish it"]) }
+        match try Store.delete(key, deadline) {
+            .Ok(_) => { deleted += 1 }
+            .Err(_) => again.push(key.clone()),
+        }
+    }
+    let errors: Vec<str> = []
+    for key in again {
+        match try Store.delete(key, deadline) {
+            .Ok(_) => { deleted += 1 }
+            .Err(e) => {
+                std.Log.warn("Failed to delete file", [.Str("file", key), .Str("error", full(e))])
+                errors.push("$key: ${full(e)}")
+            }
+        }
+    }
+    (deleted, errors)
+}
+
+/// Uploads that never finished. No listing shows them, and they keep the directories in place. As in
+/// Go Arc, one that cannot be deleted does not fail the delete.
+priv fn delete_partials(name: str, deadline: u64) -> u64 needs { Store, std.Log } {
+    let staged = match try Store.list_staged("$name/", deadline) {
+        .Ok(keys) => keys,
+        .Err(e) => {
+            std.Log.warn("Could not list staged partials to reclaim", [.Str("database", name), .Str("error", full(e))])
+            return 0
+        }
+    }
+    let deleted: u64 = 0
+    for key in staged {
+        match try Store.delete_staged(key, deadline) {
+            .Ok(_) => { deleted += 1 }
+            .Err(e) => std.Log.warn("Failed to reclaim staged partial", [.Str("key", key), .Str("error", full(e))]),
+        }
+    }
+    deleted
+}
+
+/// Deletes the stored column types. As in Go Arc a failure is only logged. Returns false then: the
+/// types are not forgotten while a file still has them.
+priv fn delete_anchors(name: str, deadline: u64) -> bool needs { Store, std.Log } {
+    let all = true
+    for spelling in anchor_spellings(name, deadline) {
+        let keys = match try Store.list("_schema/$spelling/", deadline) {
+            .Ok(keys) => keys,
+            .Err(e) => {
+                std.Log.warn("Failed to delete field schema anchors with the database", [.Str("database", spelling), .Str("error", full(e))])
+                all = false
+                continue
+            }
+        }
+        for key in keys {
+            if (try Store.delete(key, deadline)) is .Err(e) {
+                std.Log.warn("Failed to delete field schema anchors with the database", [.Str("database", spelling), .Str("error", full(e))])
+                all = false
+            }
+        }
+    }
+    all
+}
+
+/// The names below `_schema` that stand for the database: its own, and others that differ in ASCII
+/// case, unless a database has such a name, which a volume that tells them apart allows.
+priv fn anchor_spellings(name: str, deadline: u64) -> Vec<str> needs { Store } {
+    let out: Vec<str> = [name.clone()]
+    let others = Store.list_dirs("_schema/", deadline) ?? []
+    for other in others {
+        if other == name || !std.text.eq_ignore_ascii_case(other, name) { continue }
+        if !(database_exists(other, deadline) ?? true) { out.push(other.clone()) }
+    }
+    out
+}
+
+/// Names the files that no key can address, since nothing else ever will.
+priv fn report_unusable(name: str, deadline: u64) needs { Store, std.Log } {
+    match try Store.list_unusable("$name/", deadline) {
+        .Err(e) => std.Log.warn("Could not check for unaddressable files left by the dropped database", [.Str("database", name), .Str("error", full(e))]),
+        .Ok(left) => {
+            if left.is_empty() { return }
+            let first = ""
+            for i in 0..std.num.min(left.len(), 10) {
+                if i > 0 { first.push(", ") }
+                first.push(left[i])
+            }
+            std.Log.warn("Dropped database left files no listing addresses; they keep its directories and must be removed by hand",
+                [.Str("database", name), .Uint("files", left.len()), .Str("paths", first)])
+        }
+    }
+}
+
+/// Removes the empty directories of the database, and those below Arc's own `_schema` and
+/// `_compaction_state`. A directory that still holds something stays.
+priv fn remove_directories(name: str, deadline: u64) needs { Store } {
+    remove_tree(name, deadline)
+    remove_tree("_schema/$name", deadline)
+    let tiers = Store.list_dirs("${compaction.MANIFEST_DIR}/", deadline) ?? []
+    for tier in tiers { remove_tree("${compaction.MANIFEST_DIR}/$tier/$name", deadline) }
+}
+
+priv fn remove_tree(dir: str, deadline: u64) needs { Store } {
+    let below = Store.list_dirs("$dir/", deadline) ?? return
+    for d in below { remove_tree("$dir/$d", deadline) }
+    Store.remove_dir(dir, deadline) ?? ()
+}

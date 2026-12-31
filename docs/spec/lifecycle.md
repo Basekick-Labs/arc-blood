@@ -114,6 +114,13 @@ DELETE order (1068): 403 `Delete operations are disabled. Set delete.enabled=tru
    **Quirk:** `files_deleted` counts the marker and partials, `hot_files_deleted` does not.
 5. Any failure: 500 `{"error":"Partial deletion - some files could not be deleted","deleted_count":n,"errors":["file: err"]}`; the marker stays so a retry works.
 
+**Differences** of the port (`pkg/lifecycle/delete_database.blood`):
+
+- It first takes the lock on the files of the database. After five seconds without it: 409 `database deletion rejected: ...`, and nothing is changed.
+- From the flush to the end no request can write to the database: a write gets 503 with `Retry-After: 1`. After the delete a write makes the database anew.
+- `_schema/<db>` is dropped in every ASCII spelling, unless a database has that spelling itself.
+- A server that stops ends the delete between two files, with the 500 of step 5 and `the server is stopping; repeat the delete to finish it`.
+
 ## 4. Row delete (`internal/api/delete*.go`)
 
 GET `/delete/config`: `{"enabled":true,"confirmation_threshold":10000,"max_rows_per_delete":1000000, "implementation":"rewrite-based","performance_impact":{"deletes":"expensive (file rewrites)","queries":"zero overhead","writes":"zero overhead"}}` [run]
@@ -186,7 +193,7 @@ A file too wide for the shared memory limit goes to a private one-thread DuckDB 
 
 **Differences** of the port (`pkg/lifecycle/delete_request.blood`, `delete_scan.blood`):
 
-- Only the dry run exists. A delete with `confirm` passes the same checks and is then a 501; so is `DELETE /databases/:name` with `delete.enabled`. Nothing is deleted.
+- Only the dry run exists. A delete with `confirm` passes the same checks and is then a 501. Nothing is deleted.
 - A clause with a bare time word (`current_date` and so on) is a 501, because the port cannot tell yet whether it is a column.
 - It does not leave out files by the time in their path (`delete.time_pruning`). With `delete.time_pruning = false` both answer the same. With `true`, the default, the port reads files that Go skips, so that:
   - a broken file outside the time range stops the delete here, and not in Go;
