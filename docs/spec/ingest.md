@@ -115,6 +115,7 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 - **Schema change**: a batch with other columns sends the old buffer to the queue, once per measurement beyond its limit. Only when that one still waits does the next change wait for it. Writes with alternating columns make many small files.
 - **Admin flush**: all buffers, or those of one database or measurement, and every flush of them that already runs or waits. It answers when all have ended, and fails when one of them failed or was given up at shutdown.
 - **Shutdown**, `close(budget)`: refuses writes, queues everything, waits for the workers, and stores the rows itself when none runs or the last one is cancelled. The budget is half of `server.shutdown_timeout` (`cmd/arc/main.go`, `SetCloseBudget`). When it ends, a running flush stops after its current file, and what has not started is lost. It says whether everything since the start was stored: only then may the WAL be purged. When the server ends without calling it, because a handler ignored its cancel for the whole shutdown time, buffered rows are lost unless the WAL has them.
+- **Not yet checked between writes**, until the `_schema/` slice: a field name that differs from a stored one only in letter case, and a column that changes between text or binary and another type. Go refuses both.
 - **Failure**: each file has `flush_timeout_seconds`. An hour that fails does not stop the later ones; three failures in a row do. A failed flush is reported and counted, and its rows leave memory: only the WAL still has them. Do not describe this as a retry.
 
 ## 5. Flush and Parquet
@@ -155,6 +156,8 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 | `decimal_columns`, `default_decimal_columns` | none | 9 |
 | `import_write_concurrency`, `import_queue_timeout_ms`, `max_import_size` | 0, 30000, 500MB | import unit |
 
+`buffer_options` reads them. `write_page_index`, `max_buffered_bytes` and `max_write_bytes_in_flight` only log a warning when they are on. The server does not start with decimal columns: their values would be stored as floats for good. **[diff]**
+
 ## 7. Refusals (R:690-745, `internal/ingest/refusal.go`; read)
 
 503 with `Retry-After: 5` and `X-Arc-Ingest-Refused: <reason>`, body `Write rejected (retry): <why>`. Reasons include `wal_disk`, `wal_not_durable`, `buffer_full`. `Retry-After` is 1 for bytes in flight, and 300 for an ended license grace period (`Write rejected: ...`). A fenced node adds `X-Arc-Ingest-Fenced: 1` instead: `Write rejected (not the available primary writer, retry): ...`. All refusals are decided before anything is buffered.
@@ -188,6 +191,7 @@ A dropped point adds no cells. Checks per point, in this order; the first that f
 - The empty-cell limit is at the same row as Go's in three bodies: the fixed allowance, with reserved rows, and at 8 cells for each filled one.
 - A 20 MB body of 200,000 lines parses as fast after a line with 1,000,000 tags as without it. A flush over 4,000 hours with a 200 KB column name writes 1.6 GB in 4,000 files and holds one of them in memory.
 - Points with NULLs and renamed fields: 100,000 random sets of 1-6 points give the same batches and drops as Go's builder, and 1-column points of NULLs are refused at the same point, the 2049th.
+- 61 requests recorded from a running Go Arc, with authentication off and on, get the same status, headers and body from the Blood server, except three. A field that differs only in letter case from one of an earlier write is taken until the `_schema/` slice, which also changes the numbers of `stats`. A body over the limit gets 413 where Go resets the connection.
 
 ## 10. Blood gaps
 
