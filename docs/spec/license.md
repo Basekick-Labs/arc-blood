@@ -45,7 +45,10 @@ built in. Only then is the JSON read. Names may have any capitals, and the last 
 - A missing expiry is the year 1, so the license is expired. Expiries after 2262-04-11 count as that day.
 - The expiry is judged at the later of the license clock and the signed issue time.
 - An unknown tier becomes `Starter`; Go keeps the text. Logs show the tier, and in Go the cluster status does too.
-- **Difference:** a file with a `machine_fingerprint` is rejected, because the port does not compute a machine's fingerprint yet. Site licenses have none.
+- A file with a `machine_fingerprint` loads only on that machine; site licenses have none. The fingerprint (`pkg/machine`) is `sha256:` and the hex
+  digest of `cpu:cores:N|hostname:H|macs:A,B|os:linux/amd64`: the hardware addresses are sorted, without the loopback, IP tunnels, addresses of
+  zeros, and interfaces whose names begin like those of containers, bridges, VPNs and some of Apple's. A part that the system does not give is left
+  out. A build for another processor has another fingerprint, as in Go.
 - **Difference:** the reason names the field for a bad time (`expires_at is not a time`) and leaves out the byte at which base64 goes wrong. An expiry
   before 1677-09-21, or none, is printed as that day. A `license.file_path` that is a folder, and a field of the wrong type, give other words too.
 - **Difference:** Go takes some odd times that the port refuses: hours of one digit, a comma before the fraction, offsets of 24 hours or 60 minutes. The
@@ -69,7 +72,7 @@ the same phase on three days. The review compared 341 more.
 
 ## Still to port
 
-1. The fingerprint, and the start of the server with `license.file_path` (which wins over `license.key`): `read_mark`, `load_offline`, then
+1. A layer in `app/` that gives `license.Machine` the value of `machine.fingerprint`, and the start of the server with `license.file_path` (which wins over `license.key`): `read_mark`, `load_offline`, then
    `Time.advance(signed.issued_at)`, without which there is never a mark, then `watch`. Nothing calls them yet.
 2. Activation, periodic validation and the cache. `watch` follows one license; with a renewed one, end the old task before the next one starts. Tests use a fake server and keys made for the test. No license, key or response is committed.
 3. The callback of the watcher that pauses MQTT.
