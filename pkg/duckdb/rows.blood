@@ -1,0 +1,217 @@
+namespace duckdb
+
+/// A column type with DuckDB's exact detail. `.Other` holds the number of a type that has no
+/// decoder here (`duckdb_type` in duckdb.h): its data is `.Unsupported`.
+pub enum Type {
+    Null, Boolean, TinyInt, SmallInt, Integer, BigInt, UTinyInt, USmallInt, UInteger, UBigInt,
+    HugeInt, UHugeInt, Float, Double, Date, Time, TimeNs, TimeTz, Interval, Uuid,
+    Timestamp, TimestampS, TimestampMs, TimestampNs, TimestampTz, Varchar, Blob, Bit,
+    Decimal { width: u32, scale: u32 },
+    /// A label is cut at a NUL character: the C API returns C strings.
+    Enum { values: Vec<str> },
+    List { item: Type },
+    Array { item: Type, size: u64 },
+    Map { key: Type, value: Type },
+    Struct { fields: Vec<Column> },
+    Other { id: u32 },
+}
+
+pub struct Column { pub name: str, pub ty: Type }
+
+/// A complete result. `next` moves through its chunks; `free` ends it.
+pub linear struct Rows { priv handle: u64, pub columns: Vec<Column> }
+
+/// Up to 2048 rows, copied out of DuckDB.
+pub struct Chunk { pub rows: u64, pub columns: Vec<Vector> }
+
+/// The values of one column. `valid` has one byte for each row, 0 for NULL; it is empty when no
+/// row is NULL. The data of a NULL row is zero or empty.
+pub struct Vector { pub rows: u64, pub valid: Vec<u8>, pub data: Data }
+
+pub enum Data {
+    /// Integers, booleans, enum indexes, decimals up to 18 digits, dates (days), times and
+    /// timestamps (in the unit of the type). UBIGINT keeps its 64 bits. A TIMETZ is packed: its
+    /// microseconds, shifted left by 24, and its offset.
+    Ints(Vec<i64>),
+    /// FLOAT is widened without loss.
+    Floats(Vec<f64>),
+    /// Low and high halves of each 128-bit value. A UUID has its top bit flipped.
+    Wide(Vec<u64>),
+    /// Months, days and microseconds of each row.
+    Intervals(Vec<i64>),
+    /// Row `i` is `bytes[offsets[i]..offsets[i + 1]]`. BIT keeps DuckDB's encoding.
+    Text { offsets: Vec<u64>, bytes: Vec<u8> },
+    /// Row `i` is `lengths[i]` items from `starts[i]`. A MAP has two children, keys and values.
+    List { starts: Vec<u64>, lengths: Vec<u64>, items: Vec<Vector> },
+    /// Row `i` is `size` items from `i * size`.
+    Array { size: u64, items: Vec<Vector> },
+    Struct(Vec<Vector>),
+    Null,
+    Unsupported,
+}
+
+pub fn Vector.is_null(v: Vector, row: u64) -> bool {
+    v.data is .Null || (!v.valid.is_empty() && v.valid[row] == 0)
+}
+
+pub fn free(move rows: Rows) needs { Native } {
+    let Rows { handle, columns: _ } = move rows
+    Native.result_free(handle)
+}
+
+/// The next chunk, or `.None` at the end.
+pub fn next(rows: Rows) -> Option<Chunk> needs { Native } {
+    let count = Native.next(rows.handle)
+    if count == 0 { return .None }
+    let node: u32 = 0
+    let columns: Vec<Vector> = []
+    for column in rows.columns { columns.push(read_vector(rows.handle, column.ty, mut node)) }
+    .Some(Chunk { rows: count, columns })
+}
+
+priv fn read_vector(res: u64, ty: Type, mut node: u32) -> Vector needs { Native } {
+    let at = node
+    node = node + 1
+    let rows = Native.node_rows(res, at)
+    let valid: Vec<u8> = Vec.filled(rows, 0)
+    if Native.validity(res, at, mut valid.slice_mut(0, rows)) == 0 { valid = [] }
+    let data = read_data(res, ty, at, rows, mut node)
+    Vector { rows, valid, data }
+}
+
+priv fn read_data(res: u64, ty: Type, at: u32, rows: u64, mut node: u32) -> Data needs { Native } {
+    match ty {
+        .Null => .Null,
+        .Other { id: _ } => .Unsupported,
+        .Float | .Double => {
+            let out: Vec<f64> = Vec.filled(rows, 0.0)
+            if Native.floats(res, at, mut out.slice_mut(0, rows)) != 0 { return .Unsupported }
+            .Floats(out)
+        },
+        .HugeInt | .UHugeInt | .Uuid => read_wide(res, at, rows),
+        .Decimal { width, scale: _ } => if width > 18 { read_wide(res, at, rows) } else { read_ints(res, at, rows) },
+        .Interval => {
+            let out: Vec<i64> = Vec.filled(rows * 3, 0)
+            if Native.intervals(res, at, mut out.slice_mut(0, rows * 3)) != 0 { return .Unsupported }
+            .Intervals(out)
+        },
+        .Varchar | .Blob | .Bit => {
+            let offsets: Vec<u64> = Vec.filled(rows + 1, 0)
+            let len: u64 = 0
+            if Native.text_offsets(res, at, mut offsets.slice_mut(0, rows + 1), mut len) != 0 { return .Unsupported }
+            let bytes: Vec<u8> = Vec.filled(len, 0)
+            Native.text_bytes(res, at, mut bytes.slice_mut(0, len))
+            .Text { offsets, bytes }
+        },
+        .List { item } => {
+            let (starts, lengths) = read_entries(res, at, rows)
+            .List { starts, lengths, items: [read_vector(res, item, mut node)] }
+        },
+        .Map { key, value } => {
+            let (starts, lengths) = read_entries(res, at, rows)
+            let keys = read_vector(res, key, mut node)
+            .List { starts, lengths, items: [keys, read_vector(res, value, mut node)] }
+        },
+        .Array { item, size } => .Array { size, items: [read_vector(res, item, mut node)] },
+        .Struct { fields } => {
+            let items: Vec<Vector> = []
+            for field in fields { items.push(read_vector(res, field.ty, mut node)) }
+            .Struct(items)
+        },
+        _ => read_ints(res, at, rows),
+    }
+}
+
+priv fn read_ints(res: u64, at: u32, rows: u64) -> Data needs { Native } {
+    let out: Vec<i64> = Vec.filled(rows, 0)
+    if Native.ints(res, at, mut out.slice_mut(0, rows)) != 0 { return .Unsupported }
+    .Ints(out)
+}
+
+priv fn read_wide(res: u64, at: u32, rows: u64) -> Data needs { Native } {
+    let out: Vec<u64> = Vec.filled(rows * 2, 0)
+    if Native.wide(res, at, mut out.slice_mut(0, rows * 2)) != 0 { return .Unsupported }
+    .Wide(out)
+}
+
+priv fn read_entries(res: u64, at: u32, rows: u64) -> (Vec<u64>, Vec<u64>) needs { Native } {
+    let starts: Vec<u64> = Vec.filled(rows, 0)
+    let lengths: Vec<u64> = Vec.filled(rows, 0)
+    Native.list_entries(res, at, mut starts.slice_mut(0, rows), mut lengths.slice_mut(0, rows))
+    (starts, lengths)
+}
+
+priv fn read_columns(res: u64) -> Vec<Column> needs { Native } {
+    let len = Native.types_len(res)
+    let bytes: Vec<u8> = Vec.filled(len, 0)
+    Native.types(res, mut bytes.slice_mut(0, len))
+    let pos: u64 = 0
+    let columns: Vec<Column> = []
+    while pos < len { columns.push(read_column(bytes, mut pos)) }
+    columns
+}
+
+priv fn read_u32(b: Vec<u8>, mut pos: u64) -> u32 {
+    let v = b[pos].to_u32() | b[pos + 1].to_u32() << 8 | b[pos + 2].to_u32() << 16 | b[pos + 3].to_u32() << 24
+    pos = pos + 4
+    v
+}
+
+priv fn read_text(b: Vec<u8>, mut pos: u64) -> str {
+    let len = read_u32(b, mut pos).to_u64()
+    let text = std.text.from_utf8_lossy(b.view_of()[pos..pos + len])
+    pos = pos + len
+    text
+}
+
+/// The layout that `describe` in shim.c writes.
+priv fn read_column(b: Vec<u8>, mut pos: u64) -> Column {
+    let id = b[pos].to_u32()
+    let width = b[pos + 1].to_u32()
+    let scale = b[pos + 2].to_u32()
+    pos = pos + 3
+    let size = read_u32(b, mut pos).to_u64()
+    let name = read_text(b, mut pos)
+    let values: Vec<str> = []
+    for _i: u32 in 0..read_u32(b, mut pos) { values.push(read_text(b, mut pos)) }
+    let fields: Vec<Column> = []
+    for _i: u32 in 0..read_u32(b, mut pos) { fields.push(read_column(b, mut pos)) }
+    let ty: Type = match id {
+        1 => .Boolean,
+        2 => .TinyInt,
+        3 => .SmallInt,
+        4 => .Integer,
+        5 => .BigInt,
+        6 => .UTinyInt,
+        7 => .USmallInt,
+        8 => .UInteger,
+        9 => .UBigInt,
+        10 => .Float,
+        11 => .Double,
+        12 => .Timestamp,
+        13 => .Date,
+        14 => .Time,
+        15 => .Interval,
+        16 => .HugeInt,
+        17 => .Varchar,
+        18 => .Blob,
+        19 => .Decimal { width, scale },
+        20 => .TimestampS,
+        21 => .TimestampMs,
+        22 => .TimestampNs,
+        23 => .Enum { values },
+        24 => .List { item: fields[0].ty.clone() },
+        25 => .Struct { fields },
+        26 => .Map { key: fields[0].ty.clone(), value: fields[1].ty.clone() },
+        27 => .Uuid,
+        29 => .Bit,
+        30 => .TimeTz,
+        31 => .TimestampTz,
+        32 => .UHugeInt,
+        33 => .Array { item: fields[0].ty.clone(), size },
+        36 => .Null,
+        39 => .TimeNs,
+        _ => .Other { id },
+    }
+    Column { name, ty }
+}

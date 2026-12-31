@@ -1,67 +1,281 @@
 namespace duckdb
 
-/// DuckDB's own message for a failed call.
-@derive(Eq, Show)
-pub struct Error { pub message: str }
-
-/// The C shim. Not `shareable`: one handle holds one connection, which only one thread may use.
-pub extern service Native {
-    fn open(mut out: u64, mut err: [u8], mut err_len: u64) -> i32 = "arc_duck_open"
-    fn close(handle: u64) = "arc_duck_close"
-    fn scalar_text(
-        handle: u64,
-        sql: [u8],
-        mut out: [u8],
-        mut out_len: u64,
-        mut err: [u8],
-        mut err_len: u64,
-    ) -> i32 = "arc_duck_scalar_text"
+/// The C shim. Every function is safe to call from any thread; one statement runs at a time on a
+/// connection.
+pub shareable extern service Native {
+    fn text_len(text: u64) -> u64 = "arc_duck_text_len"
+    fn text_take(text: u64, mut out: [u8]) = "arc_duck_text_take"
+    fn open(config: [u8], connections: u32, mut out: u64, mut err: u64) -> i32 = "arc_duck_open"
+    fn close(db: u64) = "arc_duck_close"
+    fn pool_fd(db: u64) -> i32 = "arc_duck_pool_fd"
+    fn try_acquire(db: u64, mut out: u64) -> i32 = "arc_duck_try_acquire"
+    fn connect(db: u64, mut out: u64, mut err: u64) -> i32 = "arc_duck_connect"
+    fn release(conn: u64) = "arc_duck_release"
+    fn conn_fd(conn: u64) -> i32 = "arc_duck_conn_fd"
+    fn submit(conn: u64, sql: [u8], mut err: u64) -> i32 = "arc_duck_submit"
+    fn collect(conn: u64, mut res: u64, mut err: u64) -> i32 = "arc_duck_collect"
+    fn interrupt(conn: u64) = "arc_duck_interrupt"
+    fn now_ns() -> u64 = "arc_duck_now_ns"
+    fn pause() = "arc_duck_pause"
+    fn result_free(res: u64) = "arc_duck_result_free"
+    fn rows_changed(res: u64) -> u64 = "arc_duck_rows_changed"
+    fn types_len(res: u64) -> u64 = "arc_duck_types_len"
+    fn types(res: u64, mut out: [u8]) = "arc_duck_types"
+    fn next(res: u64) -> u64 = "arc_duck_next"
+    fn node_rows(res: u64, node: u32) -> u64 = "arc_duck_node_rows"
+    fn validity(res: u64, node: u32, mut out: [u8]) -> u64 = "arc_duck_validity"
+    fn ints(res: u64, node: u32, mut out: [i64]) -> i32 = "arc_duck_ints"
+    fn floats(res: u64, node: u32, mut out: [f64]) -> i32 = "arc_duck_floats"
+    fn wide(res: u64, node: u32, mut out: [u64]) -> i32 = "arc_duck_wide"
+    fn intervals(res: u64, node: u32, mut out: [i64]) -> i32 = "arc_duck_intervals"
+    fn text_offsets(res: u64, node: u32, mut out: [u64], mut bytes: u64) -> i32 = "arc_duck_text_offsets"
+    fn text_bytes(res: u64, node: u32, mut out: [u8]) = "arc_duck_text_bytes"
+    fn list_entries(res: u64, node: u32, mut starts: [u64], mut lengths: [u64]) -> i32 = "arc_duck_list_entries"
 }
 
-/// An open in-memory database with one connection.
+/// An open in-memory database, which any task may use. After `close`, every copy gives an error.
 @derive(Copy)
 pub struct Db { priv handle: u64 }
 
-const TEXT_MAX: u64 = 65536
-const ERROR_MAX: u64 = 4096
-
-priv fn text_of(buf: Vec<u8>, len: u64) -> str {
-    // The shim may cut a long message inside a character: keep what comes before it.
-    let bytes = buf.view_of()[0..len]
-    std.text.from_utf8_slice(bytes) catch {
-        std.Malformed { at } => std.text.from_utf8_slice(bytes[0..at]) ?? ""
-    }
+/// How to open a database.
+pub struct Options {
+    /// Pooled connections, each with its own thread, all started by `open_with`.
+    connections: u32 = 1
+    /// Options that DuckDB takes only at open, such as `allow_persistent_secrets`.
+    startup: Vec<(str, str)> = []
+    /// Applied with `SET GLOBAL` in this order. The first failure closes the database and fails.
+    settings: Vec<(str, str)> = []
 }
 
-pub fn open() -> Db needs { Native } fails { Error } {
+/// A connection for one task at a time. End it with `release`, also after an error.
+pub linear struct Conn { priv handle: u64 }
+
+/// How long to wait. `.For` with zero or less has already timed out.
+@derive(Copy)
+pub enum Limit { None, For(std.time.Duration) }
+
+const MS: u64 = 1_000_000
+/// How often a waiting task looks at `stop` and its cancelled scope, as Go Arc does.
+const LOOK_NS: u64 = 250 * MS
+/// How often an interrupt is repeated, as the Go driver does.
+const INTERRUPT_NS: u64 = 500 * MS
+
+priv fn take_text(text: u64) -> str needs { Native } {
+    let len = Native.text_len(text)
+    let out: Vec<u8> = Vec.filled(len, 0)
+    Native.text_take(text, mut out.slice_mut(0, len))
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn native_error(text: u64) -> Error needs { Native } { Error.of(take_text(text)) }
+
+pub fn open() -> Db needs { Native, std.sys.Poll } fails { Error } { open_with(Options {})? }
+
+pub fn open_with(options: Options) -> Db needs { Native, std.sys.Poll } fails { Error } {
+    let config: Vec<u8> = []
+    for pair in options.startup {
+        let (name, value) = pair
+        if name.contains("\0") || value.contains("\0") { fail Error.of("Invalid Input Error: NUL byte in an option") }
+        config.push_bytes(name)
+        config.push(0)
+        config.push_bytes(value)
+        config.push(0)
+    }
     let handle: u64 = 0
-    let err: Vec<u8> = Vec.filled(ERROR_MAX, 0)
-    let err_len: u64 = 0
-    if Native.open(mut handle, mut err.items.slice_mut(0, ERROR_MAX), mut err_len) != 0 {
-        fail Error { message: text_of(err, err_len) }
-    }
-    Db { handle }
+    let err: u64 = 0
+    if Native.open(config, options.connections, mut handle, mut err) != 0 { fail native_error(err) }
+    let db = Db { handle }
+    errdefer close(db)
+    apply(db, options.settings)?
+    db
 }
 
+/// Closes the database. Connections still in use keep it alive until they are released; tasks
+/// waiting in `acquire` fail. Closing it again does nothing.
 pub fn close(db: Db) needs { Native } { Native.close(db.handle) }
 
-/// The first value of the first row as text. NULL, no rows and nested or UUID values give "".
-/// A prototype: the query unit replaces it with pooled connections and typed, chunked results.
-pub fn scalar_text(db: Db, sql: str) -> str needs { Native } fails { Error } {
-    // C would take the text up to a NUL and ignore the rest.
-    if std.bytes.of_str(sql).contains(0) { fail Error { message: "SQL contains a NUL byte" } }
-    let out: Vec<u8> = Vec.filled(TEXT_MAX, 0)
-    let out_len: u64 = 0
-    let err: Vec<u8> = Vec.filled(ERROR_MAX, 0)
-    let err_len: u64 = 0
-    let rc = Native.scalar_text(
-        db.handle,
-        sql,
-        mut out.items.slice_mut(0, TEXT_MAX),
-        mut out_len,
-        mut err.items.slice_mut(0, ERROR_MAX),
-        mut err_len,
-    )
-    if rc != 0 { fail Error { message: text_of(err, err_len) } }
-    text_of(out, out_len)
+priv fn apply(db: Db, settings: Vec<(str, str)>) needs { Native, std.sys.Poll } fails { Error } {
+    if settings.is_empty() { return }
+    let conn = connect(db)?
+    defer release(move conn)
+    for pair in settings {
+        let (name, value) = pair
+        set_global(conn, name, value)?
+    }
+}
+
+/// `SET GLOBAL name = 'value'`, for every connection of the database.
+pub fn set_global(conn: Conn, name: str, value: str) needs { Native, std.sys.Poll } fails { Error } {
+    let _ = exec(conn, "SET GLOBAL ${identifier(name)} = ${literal(value)}", .None)?
+}
+
+/// `text` as a SQL string literal.
+pub fn literal(text: str) -> str { "'${text.replace("'", "''")}'" }
+
+/// `name` as a quoted SQL identifier.
+pub fn identifier(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+/// Confines DuckDB's file access to `dirs` and turns off extension loading; SQL cannot widen this
+/// again. Load every extension before it. DuckDB also allows its own temporary directory, `.tmp`
+/// under the working directory unless `temp_directory` is set. Other settings stay open to SQL
+/// (memory_limit, threads), and so do functions that change shared state, such as
+/// `enable_logging`: SQL from clients must pass a check first. Fails unless DuckDB confirms it.
+pub fn lock_down(db: Db, dirs: Vec<str>) needs { Native, std.sys.Poll } fails { Error } {
+    let conn = connect(db)?
+    defer release(move conn)
+    let quoted: Vec<str> = []
+    // "" would become "/", the whole disk.
+    for dir in dirs { if dir.is_empty() { fail Error.of("Invalid Input Error: an allowed directory is empty") } }
+    for dir in dirs { quoted.push(literal(if dir.ends_with("/") { dir } else { "$dir/" })) }
+    exec(conn, "SET GLOBAL autoload_known_extensions = false", .None)?
+    exec(conn, "SET GLOBAL autoinstall_known_extensions = false", .None)?
+    exec(conn, "SET GLOBAL allowed_directories = [${std.text.join(quoted, ", ")}]", .None)?
+    exec(conn, "SET GLOBAL enable_external_access = false", .None)?
+    let sql = "SELECT current_setting('enable_external_access')::BOOLEAN OR current_setting('autoload_known_extensions')::BOOLEAN OR current_setting('autoinstall_known_extensions')::BOOLEAN"
+    if scalar_on(conn, sql)? != "false" { fail Error.of("Settings Error: the file access lockdown did not take effect") }
+}
+
+/// A pooled connection. Waits for one until `limit` or until the task's scope is cancelled.
+/// Releasing it ends an open transaction, but settings and temporary tables stay on it: use
+/// `connect` for those.
+pub fn acquire(db: Db, limit: Limit) -> Conn needs { Native, std.sys.Poll } fails { Error } {
+    acquire_until(db, limit, || -> bool { false })?
+}
+
+/// Like `acquire`, and also stops when `stop` answers true. It is asked about every 250 ms.
+pub fn acquire_until(db: Db, limit: Limit, stop: || -> bool from {}) -> Conn needs { Native, std.sys.Poll } fails { Error } {
+    let watch = Watch.start(limit)
+    let handle: u64 = 0
+    loop {
+        if watch.ended(stop) is .Some(why) { fail why }
+        match Native.try_acquire(db.handle, mut handle) {
+            0 => return Conn { handle },
+            1 => wait_readable(Native.pool_fd(db.handle), watch.slice(LOOK_NS)),
+            _ => fail Error.of("Connection Error: the database is closed"),
+        }
+    }
+}
+
+/// A new connection outside the pool; `release` closes it.
+pub fn connect(db: Db) -> Conn needs { Native } fails { Error } {
+    let handle: u64 = 0
+    let err: u64 = 0
+    if Native.connect(db.handle, mut handle, mut err) != 0 { fail native_error(err) }
+    Conn { handle }
+}
+
+pub fn release(move conn: Conn) needs { Native } {
+    let Conn { handle } = move conn
+    Native.release(handle)
+}
+
+/// Runs one statement and returns the number of rows it changed.
+pub fn exec(conn: Conn, sql: str, limit: Limit) -> u64 needs { Native, std.sys.Poll } fails { Error } {
+    let result = query(conn, sql, limit)?
+    let changed = Native.rows_changed(result.handle)
+    free(move result)
+    changed
+}
+
+/// Runs one statement to its end and returns the complete result. Free it with `free`. The result
+/// is in memory outside DuckDB's `memory_limit`, as in Go Arc: bound it in the SQL when it can be large.
+/// When `limit` passes or the task's scope is cancelled, the statement is interrupted; this
+/// returns after it has ended, so the connection can be used again.
+pub fn query(conn: Conn, sql: str, limit: Limit) -> Rows needs { Native, std.sys.Poll } fails { Error } {
+    query_until(conn, sql, limit, || -> bool { false })?
+}
+
+/// Like `query`, and also stops when `stop` answers true. It is asked about every 250 ms.
+pub fn query_until(conn: Conn, sql: str, limit: Limit, stop: || -> bool from {}) -> Rows needs { Native, std.sys.Poll } fails { Error } {
+    let watch = Watch.start(limit)
+    if watch.ended(stop) is .Some(why) { fail why }
+    let res: u64 = 0
+    let err: u64 = 0
+    if Native.submit(conn.handle, sql, mut err) != 0 { fail native_error(err) }
+    let why: Option<Error> = .None
+    let interrupted_at: u64 = 0
+    while Native.collect(conn.handle, mut res, mut err) != 0 {
+        if why is .None { why = watch.ended(stop) }
+        if why is .Some(_) {
+            let now = Native.now_ns()
+            if interrupted_at == 0 || now - interrupted_at >= INTERRUPT_NS {
+                Native.interrupt(conn.handle)
+                interrupted_at = now
+            }
+            wait_readable(Native.conn_fd(conn.handle), INTERRUPT_NS)
+        } else {
+            wait_readable(Native.conn_fd(conn.handle), watch.slice(LOOK_NS))
+        }
+    }
+    if err != 0 {
+        let error = native_error(err)
+        if error.kind == .Interrupt && why is .Some(reason) { fail reason }
+        fail error
+    }
+    Rows { handle: res, columns: read_columns(res) }
+}
+
+/// The first value of the first row as text. NULL and no rows both give "".
+/// Takes text, booleans and integers of up to 64 bits, not UBIGINT; cast anything else to VARCHAR.
+pub fn scalar_text(db: Db, sql: str) -> str needs { Native, std.sys.Poll } fails { Error } {
+    let conn = acquire(db, .None)?
+    defer release(move conn)
+    scalar_on(conn, sql)?
+}
+
+priv fn scalar_on(conn: Conn, sql: str) -> str needs { Native, std.sys.Poll } fails { Error } {
+    let rows = query(conn, sql, .None)?
+    defer free(move rows)
+    let .Some(chunk) = next(rows) else { return "" }
+    if chunk.columns[0].is_null(0) { return "" }
+    match chunk.columns[0].data {
+        .Text { offsets, bytes } => std.text.from_utf8_lossy(bytes.view_of()[0..offsets[1]]),
+        .Ints(values) => match rows.columns[0].ty {
+            .Boolean => if values[0] == 0 { "false" } else { "true" },
+            .TinyInt | .SmallInt | .Integer | .BigInt | .UTinyInt | .USmallInt | .UInteger => "${values[0]}",
+            _ => fail Error.of("Conversion Error: cast the value to VARCHAR"),
+        },
+        _ => fail Error.of("Conversion Error: cast the value to VARCHAR"),
+    }
+}
+
+/// When a wait must end.
+@derive(Copy)
+priv struct Watch { deadline: Option<u64> }
+
+priv fn Watch.start(limit: Limit) -> Watch needs { Native } {
+    match limit {
+        .None => Watch { deadline: .None },
+        .For(d) => {
+            let ns = d.ns
+            let now = Native.now_ns()
+            Watch { deadline: .Some(if ns <= 0 { now } else { now.saturating_add(ns.to_u64()) }) }
+        },
+    }
+}
+
+priv fn Watch.ended(w: Watch, stop: || -> bool from {}) -> Option<Error> needs { Native } {
+    if w.deadline is .Some(at) && Native.now_ns() >= at { return .Some(Error { kind: .Timeout, message: "the time limit passed" }) }
+    if std.tasks.scope_cancelled() || stop() { return .Some(Error { kind: .Cancelled, message: "cancelled" }) }
+    .None
+}
+
+/// `most`, or the time left when that is less.
+priv fn Watch.slice(w: Watch, most: u64) -> u64 needs { Native } {
+    let .Some(at) = w.deadline else { return most }
+    let now = Native.now_ns()
+    if now >= at { 1 } else { std.num.min(at - now, most) }
+}
+
+/// Waits until `fd` is readable or `ns` pass, without holding a task slot. May return early.
+priv fn wait_readable(fd: i32, ns: u64) needs { Native, std.sys.Poll } {
+    try {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(ns))?
+    } catch {
+        std.sys.IoError { .. } => { Native.pause() },
+    }
 }
