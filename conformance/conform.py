@@ -189,9 +189,12 @@ def normalise_json(text, rules, clock=None):
     return "".join(parts) + text[at:]
 
 
-def decode_binary(content_type, body, rules, clock):
+def decode_binary(headers, body, rules, clock, rig=None):
     """Readable text of a MessagePack or Arrow answer, and for MessagePack the
     bytes with masked values cut out: how a value is encoded matters too."""
+    content_type = headers.get("content-type")
+    if headers.get("content-encoding", "gzip") != "gzip":       # zstd: compared as bytes
+        return None
     if content_type == "application/vnd.apache.arrow.stream":
         return {"arrow": compact(arrow_stream(body))}
     if content_type != "application/msgpack":
@@ -203,7 +206,10 @@ def decode_binary(content_type, body, rules, clock):
         text = compact({path[-1]: v})
         if kind and normalise_json(text, {path[-1]: kind}, clock) != text:
             wire, at = wire + body[at:start].hex() + (f"<{kind}>" if isinstance(kind, str) else "<listed>"), end
-    return {"msgpack": normalise_json(compact(value), rules, clock), "wire": wire + body[at:].hex()}
+        elif rig and isinstance(v, str) and rig in v:               # its length is in the bytes too
+            wire, at = wire + body[at:start].hex() + "<" + v.replace(rig, "${rig}") + ">", end
+    text = compact(value)
+    return {"msgpack": normalise_json(text.replace(rig, "${rig}") if rig else text, rules, clock), "wire": wire + body[at:].hex()}
 
 
 # -------------------------------------------------------------------- HTTP
@@ -495,7 +501,7 @@ def snapshot(root, cli, clock=None):
             if kv["key"] == "ARROW:schema":
                 try:
                     kv["value"] = arrow_schema(kv["value"])
-                except (ValueError, TypeError, IndexError, struct.error) as e:
+                except Exception as e:              # any damage at all
                     kv["value"] = f"unreadable: {type(e).__name__}: {e}"
         if not entry["path"].startswith("_schema/"):
             # Go Arc orders a data file's columns by map iteration, so it varies
@@ -619,8 +625,8 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
             continue
         clock = Clock(since=since, sizes=parquet_sizes(rig))
         try:
-            body_rec = decode_binary(dict(r.headers).get("content-type"), r.body, step.get("normalise", {}), clock)
-        except (ValueError, KeyError, IndexError, StopIteration, struct.error, AttributeError) as e:
+            body_rec = decode_binary(dict(r.headers), r.body, step.get("normalise", {}), clock, str(rig))
+        except Exception as e:                      # any damage at all: this case fails, not the run
             body_rec = {"unreadable": f"{type(e).__name__}: {e}"}
             if strict:
                 raise Mismatch(f"step {n + 1}: {body_rec['unreadable']}")
@@ -639,7 +645,7 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
         rec["response"] = {
             "status": r.status, "reason": r.reason,
             "headers": sorted([k, v] for k, v in r.headers if k not in IGNORED_HEADERS),
-            "trailers": sorted([k, f"<{TRAILER_RULES[k]}>" if k in TRAILER_RULES and KINDS[TRAILER_RULES[k]](v, v) else v]
+            "trailers": sorted([k, f"<{TRAILER_RULES[k]}>" if k in TRAILER_RULES and KINDS[TRAILER_RULES[k]](v, v) else v.replace("<", "\\<")]
                                for k, v in r.trailers), "framing": r.framing, **body_rec}
         if strict and "status" in step and r.status != step["status"]:
             raise Mismatch(f"step {n + 1} {method} {path}: expected {step['status']}, got {r.status}: {r.body[:300]!r}")
@@ -823,7 +829,7 @@ def compare_steps(want, got, label="", exceptions=(), used=None):
             if allowed == y:
                 used.update(used_now)
             else:
-                diffs.append(f"{tag}: {body_diff(x, y)}")
+                diffs.append(f"{tag}: {b.get('unreadable') or body_diff(x, y)}")
     return diffs
 
 

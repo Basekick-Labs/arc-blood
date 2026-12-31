@@ -4,7 +4,7 @@
 Needs no server and no DuckDB: it damages the recorded answers and checks that
 each damage is reported. Run: python3 test_conform.py
 """
-import copy, datetime, email.utils, gzip, json, re, socket, threading, time, unittest
+import copy, datetime, email.utils, gzip, json, re, socket, struct, threading, time, unittest
 from pathlib import Path
 
 import conform as c
@@ -261,7 +261,7 @@ class Msgpack(unittest.TestCase):
     def test_wire(self):
         def decode(stamp, wide=False, one=b"\x01"):
             body = b"\x82\xa1n" + one + b"\xa9timestamp" + (b"\xd9\x14" if wide else b"\xb4") + stamp.encode()
-            return c.decode_binary("application/msgpack", body, {}, c.Clock())
+            return c.decode_binary({"content-type": "application/msgpack"}, body, {}, c.Clock())
         want = decode(now() + "Z")
         self.assertTrue(want["wire"].endswith("<now_s>"))
         self.assertEqual(want, decode(now(60) + "Z"))
@@ -283,6 +283,66 @@ class Arrow(unittest.TestCase):
         for bad in (good[:-8], good + b"\0", good[:-1], good[8:], good[:44] + b"\xff\xff\xff\x7f" + good[48:], b"\xff\xff\xff\xff\0\0\0\0"):
             with self.assertRaises(ValueError):
                 f.arrow_stream(bad)
+
+    # Written by pyarrow: a dictionary column "a", "b", null; the same with indices -2 and -1;
+    # and 30 times "ab" in LZ4.
+    WORDS, NEGATIVE, LZ4 = (bytes.fromhex(h) for h in (
+            "ffffffff900000001000000000000a000c000600050008000a0000000001040004000000bcffffff040000000100000014000000"
+            "100018000800060007000c0010001400100000000000010514000000400000001c00000004000000000000000100000073000000"
+            "0800080000000400080000000c00000008000c0008000700080000000000000120000000040004000400000000000000ffffffff"
+            "a800000014000000000000000c0014000600050008000c000c0000000002040014000000180000000000000008000a0000000400"
+            "080000001000000000000a0018000c00040008000a0000004c000000100000000200000000000000000000000300000000000000"
+            "00000000000000000000000000000000000000000c00000000000000100000000000000002000000000000000000000001000000"
+            "02000000000000000000000000000000000000000100000002000000000000006162000000000000ffffffff8800000014000000"
+            "000000000c0016000600050008000c000c0000000003040018000000180000000000000000000a0018000c00040008000a000000"
+            "3c00000010000000030000000000000000000000020000000000000000000000010000000000000008000000000000000c000000"
+            "00000000000000000100000003000000000000000100000000000000030000000000000000000000010000000000000000000000"
+            "ffffffff00000000",
+            "ffffffff900000001000000000000a000c000600050008000a0000000001040004000000bcffffff040000000100000014000000"
+            "100018000800060007000c0010001400100000000000010514000000400000001c00000004000000000000000100000073000000"
+            "0800080000000400080000000c00000008000c0008000700080000000000000120000000040004000400000000000000ffffffff"
+            "a800000014000000000000000c0014000600050008000c000c0000000002040014000000180000000000000008000a0000000400"
+            "080000001000000000000a0018000c00040008000a0000004c000000100000000200000000000000000000000300000000000000"
+            "00000000000000000000000000000000000000000c00000000000000100000000000000002000000000000000000000001000000"
+            "02000000000000000000000000000000000000000100000002000000000000006162000000000000ffffffff8800000014000000"
+            "000000000c0016000600050008000c000c0000000003040018000000180000000000000000000a0018000c00040008000a000000"
+            "3c00000010000000030000000000000000000000020000000000000000000000010000000000000008000000000000000c000000"
+            "000000000000000001000000030000000000000001000000000000000300000000000000feffffffffffffff0000000000000000"
+            "ffffffff00000000",
+            "ffffffff700000001000000000000a000c000600050008000a000000000104000c00000008000800000004000800000004000000"
+            "0100000014000000100014000800060007000c000000100010000000000001051000000018000000040000000000000001000000"
+            "73000000040004000400000000000000ffffffffa800000014000000000000000c0018000600050008000c000c00000000030400"
+            "1c0000004800000000000000000000000c001c001000040008000c000c000000580000001c000000140000000100000000000000"
+            "000000000400040004000000030000000000000000000000000000000000000000000000000000001f0000000000000020000000"
+            "000000002300000000000000000000000100000001000000000000000000000000000000080000000000000004224d1860408208"
+            "000080000000003c00000000000000003c0000000000000004224d186040820c0000002f61620200225062616261620000000000"
+            "00000000ffffffff00000000"))
+
+    def test_dictionary(self):
+        got = f.arrow_stream(self.WORDS)["batches"]
+        self.assertEqual(got, [{"dictionary": 0, "delta": False, "words": [["a", "b"]]}, {"rows": 3, "columns": [["a", "b", None]]}])
+        with self.assertRaisesRegex(ValueError, "outside the dictionary"):
+            f.arrow_stream(self.NEGATIVE)
+
+    def test_lz4(self):
+        self.assertEqual(f.arrow_stream(self.LZ4)["batches"][0]["columns"], {"codec": "lz4", "values": [["ab" * 30]]})
+        at = self.LZ4.rindex(b"\x04\x22\x4d\x18") + 7
+        for i in range(at, at + 8):
+            try:
+                got = f.arrow_stream(self.LZ4[:i] + bytes([self.LZ4[i] ^ 4]) + self.LZ4[i + 1:])
+            except (ValueError, IndexError, struct.error):
+                continue
+            self.assertNotEqual(got, f.arrow_stream(self.LZ4), i)
+        self.assertEqual([f.xxh32(b) for b in (b"", b"a", b"abc")], [0x02CC5D05, 0x550D7456, 0x32D153FF])
+
+    def test_zstd_answer_is_left_as_bytes(self):
+        self.assertIsNone(c.decode_binary({"content-type": "application/msgpack", "content-encoding": "zstd"}, b"x", {}, c.Clock()))
+
+    def test_working_directory_in_messagepack(self):
+        one, two = (c.decode_binary({"content-type": "application/msgpack"}, c.mp_encode({"error": "no " + rig + "/x"}), {}, c.Clock(), rig)
+                    for rig in ("/a", "/a/much/longer/directory/name/than/that"))
+        self.assertEqual(one, two)
+        self.assertNotIn("/a", one["msgpack"])
 
 
 if __name__ == "__main__":
