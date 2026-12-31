@@ -1,0 +1,128 @@
+namespace query
+
+/// A store on S3, and how DuckDB gets there. The parts must be those that the server itself uses to write.
+pub struct ObjectStore {
+    /// `s3://bucket/prefix/`. Nothing outside it can be read, and the keys are used for nothing else.
+    pub scope: str
+    /// Host and port, without the bucket.
+    pub endpoint: str
+    pub aws_region: str
+    pub https: bool
+    /// The bucket is in the path and not in the name of the host.
+    pub in_path: bool
+    pub key_id: str
+    pub secret: str
+    pub token: str = ""
+}
+
+/// What is known about the extension that reads from S3. It is not part of DuckDB's library.
+@derive(Eq, Show)
+pub struct Httpfs {
+    pub ready: bool
+    pub version: str
+    pub platform: str
+    /// Why it cannot be loaded.
+    pub why: str
+    /// The file that DuckDB looks for.
+    pub file: str
+}
+
+/// Looks for the extension, in a database of its own and without a network. `directory` as in [[Settings]].
+pub fn find_httpfs(directory: str) -> Httpfs needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let db = duckdb.open_with(duckdb.Options { connections: 1, startup: [("allow_persistent_secrets", "false")], settings: [("autoinstall_known_extensions", "false"), ("autoload_known_extensions", "false")] })?
+    defer duckdb.close(db)
+    load_httpfs(db, directory)?
+}
+
+priv fn load_httpfs(db: duckdb.Db, directory: str) -> Httpfs needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let version = duckdb.scalar_text(db, "SELECT version()")?
+    let platform = duckdb.scalar_text(db, "SELECT platform FROM pragma_platform()")?
+    let conn = duckdb.connect(db)?
+    defer duckdb.release(move conn)
+    if !directory.is_empty() { duckdb.set_global(conn, "extension_directory", directory)? }
+    let why = match try duckdb.exec(conn, "LOAD httpfs", .None) { .Ok(_) => "", .Err(e) => e.message.split("\n")[0].clone() }
+    let place = if directory.is_empty() { "~/.duckdb/extensions" } else { directory.clone() }
+    Httpfs { ready: why.is_empty(), why, file: "$place/$version/$platform/httpfs.duckdb_extension", version, platform }
+}
+
+/// What the extension copies from the environment into settings, or takes from there when it is not set:
+/// keys and a password for a proxy, which a query could read or get in an error, and what would send
+/// requests elsewhere than the server's own, or change what they cost.
+const FROM_ENVIRONMENT: Vec<(str, str)> = [
+    ("s3_access_key_id", ""), ("s3_secret_access_key", ""), ("s3_session_token", ""), ("s3_endpoint", ""), ("s3_kms_key_id", ""), ("s3_requester_pays", "false"),
+    ("http_proxy", ""), ("http_proxy_username", ""), ("http_proxy_password", ""),
+]
+
+/// Certificates are always checked. The first is for the client that DuckDB uses by default, and is on by
+/// itself; the second is for its other one, and is not.
+const CHECK_CERTIFICATES: Vec<str> = ["enable_curl_server_cert_verification", "enable_server_cert_verification"]
+
+/// Everything for `Settings.object_stores` that must happen before the lockdown.
+fn use_object_stores(db: duckdb.Db, s: Settings) needs { duckdb.Native, std.sys.Poll, std.sys.Fs } fails { duckdb.Error } {
+    for i in 0..s.object_stores.len() {
+        for j in 0..i { if s.object_stores[i].scope == s.object_stores[j].scope { fail duckdb.Error.of("Settings Error: two stores on S3 with the scope ${s.object_stores[i].scope}") } }
+    }
+    let h = load_httpfs(db, s.extension_directory)?
+    if !h.ready { fail duckdb.Error.of("Settings Error: S3 storage needs DuckDB's httpfs extension for DuckDB ${h.version} (${h.platform}). It could not be loaded: ${h.why}. Run scripts/fetch-httpfs.sh and copy target/httpfs.duckdb_extension to ${h.file}") }
+    let conn = duckdb.connect(db)?
+    defer duckdb.release(move conn)
+    for (name, value) in FROM_ENVIRONMENT { duckdb.set_global(conn, name, value)? }
+    for name in CHECK_CERTIFICATES { duckdb.set_global(conn, name, "true")? }
+    if !s.ca_cert_file.is_empty() {
+        check_ca_file(s.ca_cert_file)?
+        duckdb.set_global(conn, "ca_cert_file", s.ca_cert_file)?
+    }
+    for i in 0..s.object_stores.len() { set_secret(conn, i, s.object_stores[i])? }
+}
+
+/// DuckDB takes any path here, and then only the queries would fail.
+fn check_ca_file(path: str) needs { std.sys.Fs } fails { duckdb.Error } {
+    let bad = "Settings Error: the file with the certificates for S3, $path,"
+    if !path.starts_with("/") { fail duckdb.Error.of("$bad needs an absolute path") }
+    let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail duckdb.Error.of("$bad does not exist or cannot be read") }
+    if info.kind != .File || info.len > 16_777_216 { fail duckdb.Error.of("$bad is not a file with certificates") }
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail duckdb.Error.of("$bad does not exist or cannot be read") }
+    let text = std.text.from_utf8(data) ?? ""
+    let (begins, ends) = (text.split("-----BEGIN ").len() - 1, text.split("-----END CERTIFICATE-----").len() - 1)
+    if begins == 0 || begins != ends || text.split("-----BEGIN CERTIFICATE-----").len() - 1 != begins { fail duckdb.Error.of("$bad must hold certificates in PEM form and nothing else") }
+}
+
+/// Gives DuckDB the keys of store number `i`, or new ones. Also works after the settings are locked. The
+/// error never repeats what DuckDB says, because that can hold the statement.
+pub fn set_secret(conn: duckdb.Conn, i: u64, s: ObjectStore) needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let sql = secret_sql(i, s)?
+    match try duckdb.exec(conn, sql, .None) {
+        .Ok(_) => {}
+        .Err(e) => fail if e.kind == .Cancelled { e.clone() } else { duckdb.Error.of("Settings Error: DuckDB did not take the keys for ${s.scope}") }
+    }
+}
+
+/// A secret in memory only. As a setting, a query could read the keys.
+fn secret_sql(i: u64, s: ObjectStore) -> str fails { duckdb.Error } {
+    if !is_scope(s.scope) { fail duckdb.Error.of("Settings Error: the scope of a store on S3 must be s3://bucket/ or s3://bucket/prefix/, without . and .. and without * ? [ \\") }
+    if s.endpoint.is_empty() || !std.bytes.of_str(s.endpoint).all({ b => b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b is '.' | '-' | ':' | '[' | ']' }) { fail duckdb.Error.of("Settings Error: the endpoint for ${s.scope} must be a host, with a port if needed") }
+    if s.key_id.is_empty() || s.secret.is_empty() { fail duckdb.Error.of("Settings Error: no keys for ${s.scope}") }
+    if s.aws_region.is_empty() { fail duckdb.Error.of("Settings Error: no region for ${s.scope}") }
+    let all: Vec<(str, str)> = [("KEY_ID", s.key_id.clone()), ("SECRET", s.secret.clone()), ("REGION", s.aws_region.clone()), ("ENDPOINT", s.endpoint.clone()), ("SCOPE", s.scope.clone())]
+    if !s.token.is_empty() { all.push(("SESSION_TOKEN", s.token.clone())) }
+    let out = "CREATE OR REPLACE SECRET arc_store_$i (TYPE s3, PROVIDER config, URL_STYLE '${if s.in_path { "path" } else { "vhost" }}', USE_SSL ${s.https}"
+    for (name, value) in all {
+        // The value stays out of the text.
+        if std.bytes.of_str(value).any({ b => b < 32 || b == 127 }) { fail duckdb.Error.of("Settings Error: a control character in $name for ${s.scope}") }
+        out.push(", $name ${duckdb.literal(value)}")
+    }
+    out.push(")")
+    out
+}
+
+/// Without a slash at the end, `s3://bucket` would also hold for `s3://bucket-of-others`. DuckDB does not
+/// resolve `..`, takes the other characters for patterns, and what follows a `?` for settings.
+fn is_scope(scope: str) -> bool {
+    if !scope.starts_with("s3://") || !scope.ends_with("/") { return false }
+    if std.bytes.of_str(scope).any({ b => b < 32 || b is '*' | '?' | '[' | '\\' }) { return false }
+    // Not one slice: `s3://` ends with the slash that it begins with.
+    let path = scope[5..].clone()
+    if path.is_empty() { return false }
+    let inner = path[..path.len() - 1].clone()
+    inner.split("/").all({ part => !part.is_empty() && part != "." && part != ".." })
+}
