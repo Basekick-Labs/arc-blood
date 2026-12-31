@@ -1,0 +1,504 @@
+namespace mqtt
+
+priv const S: u64 = 1_000_000_000
+
+priv fn options(topics: Vec<str>, qos: u8) -> Options { Options { client_id: "arc", topics: topics.clone(), qos, max_payload: 1000 } }
+
+/// A session that has its CONNACK and its SUBACKs, with an empty output.
+priv fn ready(topics: Vec<str>, qos: u8) -> Session fails { Fault } {
+    let s = Session.new(options(topics, qos), .V311, Set.new(), 0)?
+    s.feed([0x20, 2, 0, 0], 0)
+    let _ = s.next()?
+    for i in 0..topics.len() {
+        s.feed([0x90, 3, 0, (i + 1).to_u8(), qos], 0)
+        let _ = s.next()?
+    }
+    let _ = s.take_output(0)
+    s
+}
+
+priv fn out(mut s: Session) -> Vec<u8> { s.take_output(0).into_vec() }
+
+/// PUBLISH as a broker sends it. Only for payloads that fit into 127 bytes.
+priv fn publish(topic: str, qos: u8, id: u16, payload: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x30 | qos << 1)
+    b.push_byte((2 + topic.len() + payload.len() + (if qos == 0 { 0 } else { 2 })).to_u8())
+    b.push_u16_be(topic.len().to_u16())
+    b.push_str(topic)
+    if qos != 0 { b.push_u16_be(id) }
+    b.push_str(payload)
+    b.into_vec()
+}
+
+/// What `bytes` leads to, with room for every payload. It ends at a message.
+priv fn events(mut s: Session, bytes: [u8]) -> Vec<Event> fails { Fault } {
+    s.feed(bytes, 0)
+    let all: Vec<Event> = []
+    while s.next()? is .Some(e) {
+        if e is .Room { .. } { s.make_room(0) }
+        all.push(e.clone())
+    }
+    all
+}
+
+priv fn broken(bytes: [u8]) -> str {
+    try {
+        let s = ready(["t/#"], 1)?
+        let _ = events(mut s, bytes)?
+        "fine"
+    } catch { e => e.text() }
+}
+
+test "CONNECT holds the options, and a password only with a name" {
+    let o = Options { client_id: "arc", username: "me", password: "pw", clean_session: true, keep_alive_s: 300, topics: ["t"], max_payload: 10 }
+    let s = Session.new(o.clone(), .V311, Set.new(), 0)?
+    let want: Vec<u8> = [0x10, 23, 0, 4, 77, 81, 84, 84, 4, 0xc2, 1, 44, 0, 3, 97, 114, 99, 0, 2, 109, 101, 0, 2, 112, 119]
+    assert out(mut s) == want
+    let nameless = o.clone()
+    nameless.username = ""
+    nameless.clean_session = false
+    let s = Session.new(nameless, .V31, Set.new(), 0)?
+    let want: Vec<u8> = [0x10, 17, 0, 6, 77, 81, 73, 115, 100, 112, 3, 0, 1, 44, 0, 3, 97, 114, 99]
+    assert out(mut s) == want
+    s.disconnect()
+    assert out(mut s).is_empty()
+    let limits = o.clone()
+    limits.keep_alive_s = 70_000
+    limits.username = ""
+    let s = Session.new(limits, .V311, Set.new(), 0)?
+    assert out(mut s)[10..12] == [255u8, 255]
+    let long = o.clone()
+    long.password = std.text.repeat("x", 65_536)
+    assert (try Session.new(long, .V311, Set.new(), 0)) is .Err(.Unsendable { .. })
+}
+
+test "every topic gets its own SUBSCRIBE after CONNACK, and one refusal does not stop the others" {
+    let s = Session.new(options(["a", "b/+"], 1), .V311, Set.new(), 0)?
+    let _ = out(mut s)
+    assert events(mut s, [0x20, 2, 1, 0])? == [.Accepted { session: true }]
+    let want: Vec<u8> = [0x82, 6, 0, 1, 0, 1, 97, 1, 0x82, 8, 0, 2, 0, 3, 98, 47, 43, 1]
+    assert out(mut s) == want
+    assert events(mut s, [0x90, 3, 0, 1, 128])? == [.Subscribed { topic: "a", granted: .None }]
+    assert !s.is_ready()
+    assert events(mut s, [0x90, 3, 0, 2, 1])? == [.Subscribed { topic: "b/+", granted: .Some(1) }]
+    assert s.is_ready()
+}
+
+test "a refused connection says why" {
+    let s = Session.new(options(["a"], 1), .V311, Set.new(), 0)?
+    assert (try events(mut s, [0x20, 2, 0, 5])) == .Err(.Refused { code: 5 })
+    assert Fault.Refused { code: 5 }.text() == "the broker refused the connection: not authorized"
+}
+
+test "a message is acknowledged only when it is settled, and the next one waits for that" {
+    let s = ready(["t/#"], 1)?
+    let both = publish("t/a", 1, 7, "x")
+    both.append_move(publish("t/b", 1, 8, "yy"))
+    assert events(mut s, both)? == [.Room { bytes: 1 }, .Message { topic: "t/a", payload: [120], qos: 1 }]
+    assert !s.is_reading() && out(mut s).is_empty()
+    s.settle(0)
+    let want: Vec<u8> = [0x40, 2, 0, 7]
+    assert out(mut s) == want
+    assert events(mut s, [])? == [.Room { bytes: 2 }, .Message { topic: "t/b", payload: [121, 121], qos: 1 }]
+}
+
+test "messages before SUBACK are taken" {
+    let s = Session.new(options(["t"], 1), .V311, Set.new(), 0)?
+    let kept: Vec<u8> = [0x20, 2, 1, 0]
+    kept.append_move(publish("t", 1, 1, "q"))
+    assert events(mut s, kept)? == [.Accepted { session: true }, .Room { bytes: 1 }, .Message { topic: "t", payload: [113], qos: 1 }]
+    s.settle(0)
+    assert events(mut s, [0x90, 3, 0, 1, 1])? == [.Subscribed { topic: "t", granted: .Some(1) }]
+}
+
+test "QoS 0 is not acknowledged and an empty payload is a message" {
+    let s = ready(["t"], 0)?
+    assert events(mut s, publish("t", 0, 0, ""))? == [.Message { topic: "t", payload: [], qos: 0 }]
+    s.settle(0)
+    assert out(mut s).is_empty()
+}
+
+test "QoS 2 gives a stored message once, also over a new connection of the same session" {
+    let s = ready(["t"], 2)?
+    let message = publish("t", 2, 9, "x")
+    let received: Vec<u8> = [0x50, 2, 0, 9]
+    assert events(mut s, message)?.len() == 2
+    s.settle(0)
+    assert out(mut s) == received
+    assert events(mut s, message)?.is_empty()
+    assert out(mut s) == received
+    let ids = s.end()
+    let again = Session.new(options(["t"], 2), .V311, ids.clone(), 0)?
+    let _ = events(mut again, [0x20, 2, 1, 0])?
+    let _ = out(mut again)
+    assert events(mut again, message)?.is_empty()
+    assert out(mut again) == received
+    assert events(mut again, [0x62, 2, 0, 9])?.is_empty()
+    let complete: Vec<u8> = [0x70, 2, 0, 9]
+    assert out(mut again) == complete
+    // The id is free again, and so it is when the broker has no session.
+    assert events(mut again, message)?.len() == 2
+    let fresh = Session.new(options(["t"], 2), .V311, move ids, 0)?
+    let _ = events(mut fresh, [0x20, 2, 0, 0])?
+    assert events(mut fresh, message)?.len() == 2
+}
+
+test "a payload above the limit and a strange topic are thrown away and acknowledged" {
+    let s = ready(["t"], 1)?
+    let b = std.bytes.Bytes.new()
+    // 1 + 2 + 2 + 1001 bytes: the length takes two bytes.
+    b.push_bytes([0x32, 0xee, 7, 0, 1, 116, 0, 5])
+    for _ in 0..1001 { b.push_byte(1) }
+    b.push_bytes(publish("other", 1, 6, "x"))
+    b.push_bytes(publish("t", 1, 7, "x"))
+    assert events(mut s, b.view_of())? == [
+        .TooLarge { topic: "t", bytes: 1001 }, .Stray { topic: "other" }, .Room { bytes: 1 }, .Message { topic: "t", payload: [120], qos: 1 },
+    ]
+    let want: Vec<u8> = [0x40, 2, 0, 5, 0x40, 2, 0, 6]
+    assert out(mut s) == want
+}
+
+test "the size of a piece changes nothing" {
+    let all: Vec<u8> = [0x20, 2, 0, 0, 0x90, 3, 0, 1, 1]
+    all.append_move(publish("t", 1, 3, "hello"))
+    all.append_cloned([0xd0u8, 0])
+    let whole = Session.new(options(["t"], 1), .V311, Set.new(), 0)?
+    let want = events(mut whole, all)?
+    for size in 1..all.len() {
+        let s = Session.new(options(["t"], 1), .V311, Set.new(), 0)?
+        let got: Vec<Event> = []
+        let at: u64 = 0
+        while at < all.len() {
+            let end = std.num.min(at + size, all.len())
+            got.append_move(events(mut s, all[at..end])?)
+            at = end
+        }
+        assert got == want
+    }
+}
+
+test "malformed packets end the connection" {
+    assert broken([0x32, 0xff, 0xff, 0xff, 0xff, 1]) == "the broker sent a malformed packet: its length takes more than 4 bytes"
+    assert broken([0x36, 5, 0, 1, 116, 0, 1]) == "the broker sent a malformed packet: a PUBLISH with QoS 3"
+    assert broken([0x32, 1, 0]) == "the broker sent a malformed packet: a PUBLISH without a topic"
+    assert broken([0x32, 4, 0, 9, 116, 0]) == "the broker sent a malformed packet: a PUBLISH that is shorter than its topic"
+    assert broken([0x32, 5, 0, 1, 116, 0, 0]) == "the broker sent a malformed packet: a PUBLISH with the id 0"
+    assert broken([0x20, 2, 0, 0]) == "the broker sent a malformed packet: a second CONNACK"
+    assert broken([0x90, 3, 0, 9, 1]) == "the broker sent a malformed packet: a SUBACK that nobody asked for"
+    assert broken([0xb0, 2, 0, 1]) == "the broker sent a malformed packet: an UNSUBACK that nobody asked for"
+    assert broken([0x60, 2, 0, 1]) == "the broker sent a malformed packet: a bad PUBREL"
+    assert broken([0xc0, 0]).contains("which a broker does not send")
+    // Refused from its head alone, before anything of it is kept.
+    assert broken([0xd0, 0x81, 0x80, 4]).contains("a packet of type 13 has 65537 bytes")
+    let s = Session.new(options(["t"], 1), .V311, Set.new(), 0)?
+    assert (try events(mut s, publish("t", 0, 0, "x"))) is .Err(.Broken { .. })
+}
+
+test "a ping goes out when nothing was sent, and silence after it ends the connection" {
+    let s = ready(["t"], 1)?
+    assert s.wakes_at() == 60 * S
+    s.tick(59 * S)?
+    assert out(mut s).is_empty()
+    s.tick(60 * S)?
+    let ping: Vec<u8> = [0xc0, 0]
+    assert s.take_output(60 * S).into_vec() == ping
+    assert s.wakes_at() == 120 * S
+    assert (try s.tick(120 * S)) is .Err(.Silent { .. })
+    let s = ready(["t"], 1)?
+    s.tick(60 * S)?
+    s.feed([0xd0, 0], 61 * S)
+    assert s.next()? is .None
+    s.tick(130 * S)?
+}
+
+test "while a message waits pings go on and no answer is missed" {
+    let s = ready(["t"], 1)?
+    let _ = events(mut s, publish("t", 1, 1, "x"))?
+    let pings: u64 = 0
+    for minute in 1..=10 {
+        s.tick(minute * 60 * S)?
+        pings += s.take_output(minute * 60 * S).len() / 2
+    }
+    assert pings == 10
+    s.settle(600 * S)
+    s.tick(601 * S)?
+    assert s.wakes_at() == 660 * S
+}
+
+test "missing answers to CONNECT and SUBSCRIBE end the connection" {
+    let s = Session.new(options(["t"], 1), .V311, Set.new(), 0)?
+    assert s.wakes_at() == 30 * S
+    let r = try s.tick(30 * S)
+    assert r is .Err(f) && f.text() == "connection timeout after 30 seconds"
+    let s = Session.new(options(["t"], 1), .V311, Set.new(), 0)?
+    s.feed([0x20, 2, 0, 0], 5 * S)
+    let _ = s.next()?
+    s.tick(34 * S)?
+    let r = try s.tick(35 * S)
+    assert r is .Err(f) && f.text().contains("did not answer SUBSCRIBE")
+}
+
+test "leaving unsubscribes, does not acknowledge what waits, and throws the rest away" {
+    let s = ready(["a", "t"], 1)?
+    let _ = events(mut s, publish("t", 1, 4, "x"))?
+    assert s.leave(0)
+    let want: Vec<u8> = [0xa2, 5, 3, 233, 0, 1, 97, 0xa2, 5, 3, 234, 0, 1, 116]
+    assert out(mut s) == want
+    s.settle(0)
+    assert events(mut s, publish("t", 1, 5, "y"))?.is_empty()
+    assert events(mut s, [0xb0, 2, 3, 233])?.is_empty()
+    assert events(mut s, [0xb0, 2, 3, 234])? == [.Left]
+    assert out(mut s).is_empty()
+    s.disconnect()
+    let bye: Vec<u8> = [0xe0, 0]
+    assert out(mut s) == bye
+}
+
+test "leaving in the middle of a payload keeps the frame" {
+    let s = ready(["t"], 1)?
+    let m = publish("t", 1, 4, "hello")
+    let _ = events(mut s, m[0..m.len() - 2])?
+    assert s.leave(0)
+    let rest = m[m.len() - 2..].to_vec()
+    rest.append_cloned([0xb0u8, 2, 3, 233])
+    assert events(mut s, rest)? == [.Left]
+}
+
+test "no bytes from a broker stop the program, and none make it hold more than a message" {
+    // A small generator: the bytes repeat with each run.
+    let x: u64 = 88_172_645_463_325_252
+    let faults: u64 = 0
+    let messages: u64 = 0
+    for round in 0..3000 {
+        let s = ready(["t/#"], 1)?
+        let b = if round % 2 == 0 { publish("t/a", (round % 3).to_u8(), 3, "payload") } else { [] }
+        for _ in 0..40 {
+            x ^= (x & 0x7ffffffffffff) << 13
+            x ^= x >> 7
+            x ^= (x & 0x7fffffffffff) << 17
+            b.push((x >> 32 & 255).to_u8())
+        }
+        // One byte of the good message is changed.
+        if round % 4 == 0 { b[x % 16] = (x >> 40 & 255).to_u8() }
+        s.feed(b, 0)
+        loop {
+            match try s.next() {
+                .Err(_) => { faults += 1; break }
+                .Ok(.None) => {
+                    assert s.input.len() <= b.len() && s.output.len() <= b.len()
+                    break
+                }
+                .Ok(.Some(e)) => {
+                    if e is .Room { bytes } { assert bytes <= 1000; s.make_room(0) }
+                    if e is .Message { .. } { messages += 1; s.settle(0) }
+                }
+            }
+        }
+    }
+    assert faults > 500 && messages > 500
+}
+
+priv fn refused_topics(topics: Vec<str>, qos: u8) -> str {
+    try {
+        let _ = Session.new(options(topics, qos), .V311, Set.new(), 0)?
+        "fine"
+    } catch { e => e.text() }
+}
+
+test "topics that MQTT cannot carry are refused before anything is sent" {
+    assert refused_topics([], 1) == "at least one topic is required"
+    assert refused_topics([""], 1) == "a topic must have 1 to 65535 bytes"
+    assert refused_topics([std.text.repeat("x", 65_536)], 1) == "a topic must have 1 to 65535 bytes"
+    assert refused_topics([std.text.repeat("x", 65_535)], 1) == "fine"
+    assert refused_topics(["$$queue/"], 1) == "a topic has nothing after its prefix"
+    assert refused_topics(["$$share/g/"], 1) == "a topic has nothing after its prefix"
+    assert refused_topics(["a"], 3) == "qos must be 0, 1, or 2"
+    assert refused_topics(Vec.filled(1001, "a"), 1) == "a subscription can have at most 1000 topics"
+    assert refused_topics(Vec.filled(1000, "a"), 1) == "fine"
+}
+
+test "waiting for room does not count as the broker's silence" {
+    // Before SUBACK, and with a ping on its way.
+    let s = Session.new(options(["t"], 1), .V311, Set.new(), 0)?
+    let kept: Vec<u8> = [0x20, 2, 1, 0]
+    kept.append_move(publish("t", 1, 1, "q"))
+    s.feed(kept, 5 * S)
+    assert s.next()? == .Some(.Accepted { session: true })
+    assert s.next()? == .Some(.Room { bytes: 1 })
+    assert !s.is_reading() && s.next()? is .None
+    s.tick(200 * S)?
+    s.make_room(200 * S)
+    s.tick(200 * S)?
+    assert s.next()? == .Some(.Message { topic: "t", payload: [113], qos: 1 })
+    s.tick(300 * S)?
+    s.settle(300 * S)
+    s.tick(329 * S)?
+    // Now the 30 seconds for SUBACK are over.
+    let r = try s.tick(331 * S)
+    assert r is .Err(f) && f.text().contains("did not answer SUBSCRIBE")
+}
+
+test "other packets do not give the broker more time for an answer" {
+    let s = Session.new(options(["t"], 1), .V311, Set.new(), 0)?
+    s.feed([0x20, 2, 0, 0], 0)
+    let _ = s.next()?
+    s.feed([0xd0, 0], 29 * S)
+    assert s.next()? is .None
+    assert s.wakes_at() == 30 * S
+    assert (try s.tick(30 * S)) is .Err(.Silent { .. })
+    let s = ready(["t"], 1)?
+    assert s.leave(10 * S)
+    s.feed(publish("t", 0, 0, "x"), 39 * S)
+    assert s.next()? is .None
+    s.tick(39 * S)?
+    let r = try s.tick(40 * S)
+    assert r is .Err(f) && f.text().contains("did not answer UNSUBSCRIBE")
+    // Refused from its head.
+    let s = Session.new(options(["t"], 1), .V311, Set.new(), 0)?
+    s.feed([0x20, 0x80, 0x80, 4], 0)
+    assert (try s.next()) == .Err(.Broken { why: "a CONNACK of 65536 bytes" })
+}
+
+test "leaving before the broker has accepted needs no answer" {
+    let s = Session.new(options(["t"], 1), .V311, Set.new(), 0)?
+    assert !s.leave(0)
+}
+
+test "a SUBACK with a code that MQTT does not have ends the connection" {
+    let s = Session.new(options(["t"], 1), .V311, Set.new(), 0)?
+    assert (try events(mut s, [0x20, 2, 0, 0, 0x90, 3, 0, 1, 3])) is .Err(.Broken { .. })
+}
+
+test "a late SUBACK does not count as the answer to UNSUBSCRIBE" {
+    let s = Session.new(options(["t"], 1), .V311, Set.new(), 0)?
+    s.feed([0x20, 2, 0, 0], 0)
+    let _ = s.next()?
+    assert s.leave(0)
+    assert events(mut s, [0x90, 3, 0, 1, 1, 0x90, 3, 3, 233, 1])?.is_empty()
+    assert events(mut s, [0xb0, 2, 3, 233])? == [.Left]
+}
+
+test "leaving while a message waits for room keeps the frame" {
+    let s = ready(["t"], 1)?
+    let m = publish("t", 1, 4, "hello")
+    m.append_cloned([0xb0u8, 2, 3, 233])
+    s.feed(m, 0)
+    assert s.next()? == .Some(.Room { bytes: 5 })
+    assert s.leave(0)
+    assert events(mut s, [])? == [.Left]
+    assert out(mut s).len() == 7
+}
+
+test "a stored message that repeats while leaving is not answered" {
+    let s = ready(["t"], 2)?
+    let m = publish("t", 2, 9, "hello")
+    let _ = events(mut s, m)?
+    s.settle(0)
+    let _ = events(mut s, m[0..m.len() - 2])?
+    let _ = out(mut s)
+    assert s.leave(0)
+    let _ = out(mut s)
+    let rest = m[m.len() - 2..].to_vec()
+    rest.append_cloned([0xb0u8, 2, 3, 233])
+    assert events(mut s, rest)? == [.Left]
+    assert out(mut s).is_empty()
+}
+
+test "without a keep-alive no ping goes out" {
+    let o = options(["t"], 1)
+    o.keep_alive_s = 0
+    let s = Session.new(o, .V311, Set.new(), 0)?
+    let _ = events(mut s, [0x20, 2, 0, 0, 0x90, 3, 0, 1, 1])?
+    let _ = out(mut s)
+    assert s.wakes_at() == std.u64.MAX
+    s.tick(1_000_000 * S)?
+    assert out(mut s).is_empty()
+}
+
+test "a payload of exactly the limit is a message, and MQTT 3.1 may repeat PUBREL" {
+    let s = ready(["t"], 1)?
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0x32, 0xed, 7, 0, 1, 116, 0, 5])
+    for _ in 0..1000 { b.push_byte(1) }
+    assert events(mut s, b.view_of())?[0] == .Room { bytes: 1000 }
+    s.settle(0)
+    let _ = out(mut s)
+    assert events(mut s, [0x6a, 2, 0, 9])?.is_empty()
+    let complete: Vec<u8> = [0x70, 2, 0, 9]
+    assert out(mut s) == complete
+    assert broken([0x90, 3, 0, 1, 1]).contains("nobody asked for")
+}
+
+test "a broker without $$queue sends its topics as they are" {
+    let s = ready(["$$queue/a"], 1)?
+    assert events(mut s, publish("$$queue/a", 0, 0, ""))? == [.Message { topic: "$$queue/a", payload: [], qos: 0 }]
+    s.settle(0)
+    assert events(mut s, publish("a", 0, 0, ""))? == [.Message { topic: "a", payload: [], qos: 0 }]
+}
+
+test "messages before SUBACK may take their time, other packets may not" {
+    // A long one in pieces, and then many small ones.
+    let s = Session.new(options(["t"], 1), .V311, Set.new(), 0)?
+    let m = publish("t", 1, 1, std.text.repeat("x", 100))
+    let first: Vec<u8> = [0x20, 2, 1, 0]
+    first.append_move(m[0..20].to_vec())
+    let _ = events(mut s, first)?
+    for i in 20..m.len() {
+        let at = (i - 19) * 10 * S
+        s.feed([m[i]], at)
+        while s.next()? is .Some(e) { if e is .Message { .. } { s.settle(at) } }
+        s.tick(at)?
+        let _ = s.take_output(at)
+    }
+    let end = (m.len() - 20) * 10 * S
+    for i in 1..=10 {
+        s.feed(publish("t", 0, 0, ""), end + i * 20 * S)
+        assert s.next()? is .Some(.Message { .. })
+        s.settle(end + i * 20 * S)
+        s.tick(end + i * 20 * S)?
+    }
+    s.feed([0xd0, 0], end + 229 * S)
+    assert s.next()? is .None
+    s.tick(end + 229 * S)?
+    assert (try s.tick(end + 231 * S)) is .Err(.Silent { .. })
+}
+
+test "bytes that come while a message waits do not hide how long it waited" {
+    let s = Session.new(options(["t"], 1), .V311, Set.new(), 0)?
+    let kept: Vec<u8> = [0x20, 2, 1, 0]
+    kept.append_move(publish("t", 1, 1, ""))
+    let _ = events(mut s, kept)?
+    s.feed([0xd0], 90 * S)
+    s.settle(100 * S)
+    s.feed([], 128 * S)
+    s.tick(129 * S)?
+    assert (try s.tick(131 * S)) is .Err(.Silent { .. })
+}
+
+test "an empty read is no sign of life" {
+    let s = ready(["t"], 1)?
+    s.tick(60 * S)?
+    s.feed([], 100 * S)
+    assert (try s.tick(120 * S)) is .Err(.Silent { .. })
+}
+
+test "a message of an earlier connection keeps the session from reading" {
+    let s = Session.new(options(["t"], 1), .V311, Set.new(), 0)?
+    s.feed([0x20, 2, 0, 0, 0x90, 3, 0, 1, 1], 0)
+    assert s.next()? is .Some(.Accepted { .. })
+    s.hold()
+    assert !s.is_reading() && s.next()? is .None
+    s.tick(100 * S)?
+    let _ = out(mut s)
+    s.settle(100 * S)
+    assert out(mut s).is_empty()
+    assert s.next()? is .Some(.Subscribed { .. })
+}
+
+test "after the answer to UNSUBSCRIBE there is nothing to wait for" {
+    let s = ready(["t"], 1)?
+    assert s.leave(0)
+    assert events(mut s, [0xb0, 2, 3, 233])? == [.Left]
+    assert !s.leave(0)
+}

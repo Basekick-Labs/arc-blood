@@ -1,0 +1,470 @@
+/// One connection to a broker as a state machine: bytes from the broker and the time go in, bytes to
+/// send and events come out. It opens nothing and waits for nothing, so the driver and the tests
+/// decide where the bytes come from.
+///
+/// It gives one message at a time, and reads on only after [[Session.settle]]. The size of a packet is
+/// checked before memory is taken for it.
+namespace mqtt
+
+/// The largest packet that is not a message.
+pub const MAX_CONTROL: u64 = 65_536
+priv const MAX_TEXT: u64 = 65_535
+/// How long the broker may take to answer a ping.
+pub const PING_WAIT_NS: u64 = 60_000_000_000
+
+pub struct Options {
+    pub client_id: str
+    /// Without it the password is not sent either: MQTT 3.1.1 forbids one without the other.
+    pub username: str = ""
+    pub password: str = ""
+    pub clean_session: bool = false
+    /// 0 is never.
+    pub keep_alive_s: u64 = 60
+    /// For the broker's answers to CONNECT and SUBSCRIBE.
+    pub answer_s: u64 = 30
+    pub topics: Vec<str>
+    pub qos: u8 = 1
+    pub max_payload: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Protocol { V31, V311 }
+
+@derive(Eq, Show)
+pub enum Event {
+    /// The broker took the connection. `session`: it has kept the session of an earlier one.
+    Accepted { session: bool }
+    /// The broker's answer for one topic: the QoS that it gives, which can be lower than asked for, or `.None` for a refusal.
+    Subscribed { topic: str, granted: Option<u8> }
+    /// A payload of this size comes. Nothing more is read until [[Session.make_room]].
+    Room { bytes: u64 }
+    /// Nothing more is read until [[Session.settle]].
+    Message { topic: str, payload: Vec<u8>, qos: u8 }
+    /// It was above `max_payload`; thrown away and acknowledged.
+    TooLarge { topic: str, bytes: u64 }
+    /// No topic of the subscription takes it; thrown away and acknowledged.
+    Stray { topic: str }
+    /// The broker has confirmed that it sends nothing more: after [[Session.leave]].
+    Left
+}
+
+/// The connection cannot go on.
+@derive(Eq, Show)
+pub enum Fault {
+    /// CONNACK with this code.
+    Refused { code: u8 }
+    /// The broker sent something that MQTT does not allow here.
+    Broken { why: str }
+    /// An answer did not come in time.
+    Silent { why: str }
+    /// A setting that MQTT cannot carry.
+    Unsendable { why: str }
+}
+
+pub fn Fault.text(f: Fault) -> str {
+    match f {
+        .Refused { code: 1 } => "the broker refused the connection: unacceptable protocol version"
+        .Refused { code: 2 } => "the broker refused the connection: identifier rejected"
+        .Refused { code: 3 } => "the broker refused the connection: server unavailable"
+        .Refused { code: 4 } => "the broker refused the connection: bad user name or password"
+        .Refused { code: 5 } => "the broker refused the connection: not authorized"
+        .Refused { code } => "the broker refused the connection: code $code"
+        .Broken { why } => "the broker sent a malformed packet: $why"
+        .Silent { why } | .Unsendable { why } => why.clone()
+    }
+}
+
+/// What follows a payload that is not kept.
+priv enum After {
+    /// Nothing is said to the broker.
+    Quiet
+    /// A message of QoS 2 that is stored already.
+    Again
+    Tell(Event)
+}
+
+priv struct Head { topic: str, qos: u8, id: u16 }
+
+priv enum Now {
+    /// Between two packets.
+    Idle
+    Skip { left: u64, head: Head, after: After }
+    /// Waits for [[Session.make_room]].
+    Asking { head: Head, bytes: u64 }
+    Payload { head: Head, payload: std.bytes.Bytes, left: u64 }
+    /// Waits for [[Session.settle]].
+    Holding { qos: u8, id: u16 }
+}
+
+pub struct Session {
+    priv o: Options
+    priv filters: Vec<str>
+    priv input: std.bytes.Bytes
+    priv output: std.bytes.Bytes
+    priv now: Now
+    priv accepted: bool
+    /// Topics without an answer, by the id of their packet.
+    priv asked: Map<u16, str>
+    priv leaving: bool
+    /// Ids of stored messages of QoS 2 that the broker has not finished.
+    priv stored: Set<u16>
+    priv heard_ns: u64
+    /// When the answer that it waits for was asked for. Time without reading doesn't count, and neither
+    /// does the time that messages take before SUBACK.
+    priv asked_ns: u64
+    priv sent_ns: u64
+    priv ping_ns: Option<u64>
+}
+
+/// The most topics of one subscription: each one is a packet with an id of its own.
+pub const MAX_TOPICS: u64 = 1000
+
+/// Puts CONNECT into the output. `stored` comes from [[Session.end]] of the connection before, and
+/// `now_ns` is a time after TCP and TLS are up.
+pub fn Session.new(move o: Options, p: Protocol, move stored: Set<u16>, now_ns: u64) -> Session fails { Fault } {
+    let long = if o.client_id.len() > MAX_TEXT { "client_id" } else if o.username.len() > MAX_TEXT { "username" } else if o.password.len() > MAX_TEXT { "password" } else { "" }
+    if !long.is_empty() { fail .Unsendable { why: "$long is longer than MQTT allows ($MAX_TEXT bytes)" } }
+    if o.qos > 2 { fail .Unsendable { why: "qos must be 0, 1, or 2" } }
+    if o.topics.is_empty() { fail .Unsendable { why: "at least one topic is required" } }
+    if o.topics.len() > MAX_TOPICS { fail .Unsendable { why: "a subscription can have at most $MAX_TOPICS topics" } }
+    for t in o.topics { if t.is_empty() || t.len() > MAX_TEXT { fail .Unsendable { why: "a topic must have 1 to $MAX_TEXT bytes" } } }
+    let filters: Vec<str> = []
+    for t in o.topics { filters.push(plain_filter(t)) }
+    for f in filters { if f.is_empty() { fail .Unsendable { why: "a topic has nothing after its prefix" } } }
+    let s = Session {
+        o: move o, filters: move filters, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), now: .Idle, accepted: false,
+        asked: Map.new(), leaving: false, stored: move stored, heard_ns: now_ns, asked_ns: now_ns, sent_ns: now_ns, ping_ns: .None,
+    }
+    let body = std.bytes.Bytes.new()
+    match p {
+        .V311 => { push_text(mut body, "MQTT"); body.push_byte(4) }
+        .V31 => { push_text(mut body, "MQIsdp"); body.push_byte(3) }
+    }
+    let named = !s.o.username.is_empty()
+    let secret = named && !s.o.password.is_empty()
+    body.push_byte((if named { 0x80u8 } else { 0 }) | (if secret { 0x40u8 } else { 0 }) | (if s.o.clean_session { 2u8 } else { 0 }))
+    body.push_u16_be(std.num.min(s.o.keep_alive_s, 65_535).to_u16())
+    push_text(mut body, s.o.client_id)
+    if named { push_text(mut body, s.o.username) }
+    if secret { push_text(mut body, s.o.password) }
+    push_packet(mut s.output, 0x10, body.view_of())
+    body.zeroize()
+    s
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u16_be(text.len().to_u16())
+    out.push_str(text)
+}
+
+priv fn push_packet(mut out: std.bytes.Bytes, first: u8, body: [u8]) {
+    out.push_byte(first)
+    let n = body.len()
+    while n >= 128 {
+        out.push_byte((n % 128).to_u8() | 0x80)
+        n /= 128
+    }
+    out.push_byte(n.to_u8())
+    out.push_bytes(body)
+}
+
+/// The bytes to send. The caller sends all of them before it asks again.
+pub fn Session.take_output(mut s: Session, now_ns: u64) -> std.bytes.Bytes {
+    if !s.output.is_empty() { s.sent_ns = now_ns }
+    let out = std.mem.take(mut s.output)
+    out
+}
+
+/// Whether the broker has answered for every topic.
+pub fn Session.is_ready(s: Session) -> bool { s.accepted && !s.leaving && s.asked.is_empty() }
+
+/// Whether it can use bytes now. While it cannot, the driver does not read, and so the broker waits. The
+/// driver also stops reading while much of the output is unsent: the answers can be as many bytes as what they answer.
+pub fn Session.is_reading(s: Session) -> bool { match s.now { .Holding { .. } | .Asking { .. } => false, _ => true } }
+
+/// Bytes from the broker: pieces of any size, best of at most 16 KiB. Then call [[Session.next]] until it gives `.None`.
+pub fn Session.feed(mut s: Session, bytes: [u8], now_ns: u64) {
+    if bytes.is_empty() { return }
+    // SUBACK cannot overtake a message, however long that takes.
+    if !s.leaving && (s.now is .Payload { .. } || s.now is .Skip { .. }) { s.asked_ns = now_ns }
+    // The time in which it doesn't read goes on to count from its beginning.
+    if s.is_reading() { s.heard_ns = now_ns }
+    s.ping_ns = .None
+    s.input.push_bytes(bytes)
+}
+
+/// Nothing was read for a while, so the broker's silence says nothing, and the time for an answer goes on from here.
+priv fn Session.resume(mut s: Session, now_ns: u64) {
+    s.asked_ns = std.u64.saturating_add(s.asked_ns, std.u64.saturating_sub(now_ns, s.heard_ns))
+    s.heard_ns = now_ns
+    s.ping_ns = .None
+}
+
+/// Reads nothing more until [[Session.settle]], as with a message that needs no acknowledgement: for one
+/// that an earlier connection brought. Only right after [[Event.Accepted]].
+pub fn Session.hold(mut s: Session) { if s.now is .Idle { s.now = .Holding { qos: 0, id: 0 } } }
+
+/// There is memory for the payload.
+pub fn Session.make_room(mut s: Session, now_ns: u64) {
+    match move std.mem.replace(mut s.now, .Idle) {
+        .Asking { head, bytes } => {
+            s.now = .Payload { head: move head, payload: std.bytes.Bytes.with_capacity(bytes), left: bytes }
+            s.resume(now_ns)
+        }
+        other => { s.now = move other }
+    }
+}
+
+/// The message is stored, or it never can be: it is acknowledged, and the next one is read.
+pub fn Session.settle(mut s: Session, now_ns: u64) {
+    let .Holding { qos, id } = s.now else { return }
+    s.now = .Idle
+    s.acknowledge(qos, id)
+    s.resume(now_ns)
+}
+
+priv fn Session.acknowledge(mut s: Session, qos: u8, id: u16) {
+    if qos == 0 { return }
+    if qos == 2 { s.stored.insert(id) }
+    s.push_id(if qos == 1 { 0x40 } else { 0x50 }, id)
+}
+
+priv fn Session.push_id(mut s: Session, first: u8, id: u16) {
+    s.output.push_byte(first)
+    s.output.push_byte(2)
+    s.output.push_u16_be(id)
+}
+
+/// Asks the broker to send nothing more and to collect nothing for these topics. Later messages are thrown
+/// away, and [[Event.Left]] follows. False: there is nothing to wait for, because the broker has not
+/// accepted the connection yet, or has answered already. A message that is being written has to be settled first: afterwards it is
+/// neither acknowledged nor remembered.
+pub fn Session.leave(mut s: Session, now_ns: u64) -> bool {
+    if !s.accepted { return false }
+    if s.leaving { return !s.asked.is_empty() }
+    s.leaving = true
+    s.asked = Map.new()
+    match move std.mem.replace(mut s.now, .Idle) {
+        .Asking { head, bytes } => { s.now = .Skip { left: bytes, head: move head, after: .Quiet } }
+        .Payload { head, left, .. } => { s.now = .Skip { left, head: move head, after: .Quiet } }
+        .Skip { left, head, .. } => { s.now = .Skip { left, head: move head, after: .Quiet } }
+        .Holding { .. } | .Idle => {}
+    }
+    s.ask(0xa2, .None)
+    s.heard_ns = now_ns
+    s.asked_ns = now_ns
+    s.ping_ns = .None
+    true
+}
+
+priv const FIRST_LEAVING: u16 = 1001
+
+/// One packet for each topic: some brokers limit how many one may name.
+priv fn Session.ask(mut s: Session, first: u8, qos: Option<u8>) {
+    // After a SUBSCRIBE whose answer is still on its way, UNSUBSCRIBE needs other ids.
+    let id: u16 = if qos is .Some(_) { 1 } else { FIRST_LEAVING }
+    for topic in s.o.topics {
+        let body = std.bytes.Bytes.new()
+        body.push_u16_be(id)
+        push_text(mut body, topic)
+        if qos is .Some(q) { body.push_byte(q) }
+        push_packet(mut s.output, first, body.view_of())
+        s.asked.insert(id, topic.clone())
+        id += 1
+    }
+}
+
+/// DISCONNECT without [[Session.leave]]: the broker keeps the subscription, and messages for it
+/// unless `clean_session` is on.
+pub fn Session.disconnect(mut s: Session) { if s.accepted { s.output.push_byte(0xe0); s.output.push_byte(0) } }
+
+/// The ids for the next connection of this subscription. When the connection ends while a message is
+/// written, settle it first, so that a stored one of QoS 2 is remembered.
+pub fn Session.end(move s: Session) -> Set<u16> {
+    let Session { stored, .. } = move s
+    stored
+}
+
+/// When [[Session.tick]] is due.
+pub fn Session.wakes_at(s: Session) -> u64 {
+    if !s.is_reading() { return s.pings_at() }
+    let at = s.pings_at()
+    if s.ping_ns is .Some(t) { at = std.num.min(at, std.u64.saturating_add(t, PING_WAIT_NS)) }
+    if !s.accepted || !s.asked.is_empty() { at = std.num.min(at, s.answer_by()) }
+    at
+}
+
+priv fn Session.pings_at(s: Session) -> u64 {
+    if s.o.keep_alive_s == 0 || !s.accepted { return std.u64.MAX }
+    std.u64.saturating_add(s.sent_ns, std.u64.saturating_mul(std.num.min(s.o.keep_alive_s, 65_535), 1_000_000_000))
+}
+
+priv fn Session.answer_by(s: Session) -> u64 { std.u64.saturating_add(s.asked_ns, std.u64.saturating_mul(s.o.answer_s, 1_000_000_000)) }
+
+/// Sends a ping when it is time, and fails when the broker has been silent for too long. While a
+/// message waits nothing is read, so then no answer is missed. Call [[Session.next]] until it gives `.None` first:
+/// the answer may have come already.
+pub fn Session.tick(mut s: Session, now_ns: u64) fails { Fault } {
+    if s.is_reading() {
+        if s.ping_ns is .Some(t) && now_ns >= std.u64.saturating_add(t, PING_WAIT_NS) { fail .Silent { why: "the broker did not answer a ping within 60 seconds" } }
+        if !s.accepted && now_ns >= s.answer_by() { fail .Silent { why: "connection timeout after ${s.o.answer_s} seconds" } }
+        if !s.asked.is_empty() && now_ns >= s.answer_by() { fail .Silent { why: "the broker did not answer ${if s.leaving { "UNSUBSCRIBE" } else { "SUBSCRIBE" }} within ${s.o.answer_s} seconds" } }
+    }
+    if now_ns >= s.pings_at() {
+        s.output.push_byte(0xc0)
+        s.output.push_byte(0)
+        s.sent_ns = now_ns
+        if s.ping_ns is .None { s.ping_ns = .Some(now_ns) }
+    }
+}
+
+/// The next event in the bytes so far. After a fault the session is of no more use, except for [[Session.end]].
+pub fn Session.next(mut s: Session) -> Option<Event> fails { Fault } {
+    while s.is_reading() {
+        let had = s.input.len()
+        match move std.mem.replace(mut s.now, .Idle) {
+            .Skip { left, head, after } => {
+                let n = std.num.min(left, had)
+                s.input.consume(n)
+                if n < left {
+                    s.now = .Skip { left: left - n, head: move head, after: move after }
+                    return .None
+                }
+                match move after {
+                    .Quiet => {}
+                    .Again => s.acknowledge(head.qos, head.id)
+                    .Tell(e) => { s.acknowledge(head.qos, head.id); return .Some(move e) }
+                }
+            }
+            .Payload { head, payload, left } => {
+                let n = std.num.min(left, had)
+                payload.push_bytes(s.input.view_range(0, n))
+                s.input.consume(n)
+                if n < left {
+                    s.now = .Payload { head: move head, payload: move payload, left: left - n }
+                    return .None
+                }
+                return .Some(s.deliver(move head, (move payload).into_vec()))
+            }
+            other => {
+                s.now = move other
+                let .Some(first) = s.packet()? else { return .None }
+                if first is .Some(e) { return .Some(e.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn Session.deliver(mut s: Session, move head: Head, move payload: Vec<u8>) -> Event {
+    s.now = .Holding { qos: head.qos, id: head.id }
+    .Message { topic: move head.topic, payload: move payload, qos: head.qos }
+}
+
+/// Reads one packet, or the part of a message before its payload. `.None`: it is not here yet.
+priv fn Session.packet(mut s: Session) -> Option<Option<Event>> fails { Fault } {
+    let have = s.input.len()
+    if have < 2 { return .None }
+    let first = s.input.byte(0)
+    let kind = first >> 4
+    if !s.accepted && kind != 2 { fail .Broken { why: "its first packet is of type $kind, not a CONNACK" } }
+    let length: u64 = 0
+    let head: u64 = 1
+    loop {
+        if head > 4 { fail .Broken { why: "its length takes more than 4 bytes" } }
+        if head >= have { return .None }
+        let b = s.input.byte(head).to_u64()
+        length += (b & 127) << (7 * (head - 1))
+        head += 1
+        if b < 128 { break }
+    }
+    if kind == 3 { return s.publish(first, head, length)? }
+    // So it can't be kept waiting with a long one.
+    if kind == 2 && length != 2 { fail .Broken { why: "a CONNACK of $length bytes" } }
+    if length > MAX_CONTROL { fail .Broken { why: "a packet of type $kind has $length bytes, more than $MAX_CONTROL" } }
+    if have < head + length { return .None }
+    let body = s.input.view_range(head, head + length).to_vec()
+    s.input.consume(head + length)
+    .Some(s.control(kind, first & 15, body.view_of())?)
+}
+
+priv fn Session.control(mut s: Session, kind: u8, flags: u8, body: [u8]) -> Option<Event> fails { Fault } {
+    match kind {
+        2 => {
+            if s.accepted { fail .Broken { why: "a second CONNACK" } }
+            if body[1] != 0 { fail .Refused { code: body[1] } }
+            s.accepted = true
+            s.asked_ns = s.heard_ns
+            let session = body[0] & 1 == 1
+            if !session { s.stored = Set.new() }
+            s.ask(0x82, .Some(s.o.qos))
+            .Some(.Accepted { session })
+        }
+        9 => {
+            if body.len() != 3 { fail .Broken { why: "a SUBACK of ${body.len()} bytes for one topic" } }
+            // One that crossed UNSUBSCRIBE on its way.
+            if s.leaving { return .None }
+            let .Some(topic) = s.answered(body) else { fail .Broken { why: "a SUBACK that nobody asked for" } }
+            if body[2] > 2 && body[2] != 128 { fail .Broken { why: "a SUBACK with the code ${body[2]}" } }
+            .Some(.Subscribed { topic: topic.clone(), granted: if body[2] == 128 { .None } else { .Some(body[2]) } })
+        }
+        11 => {
+            if body.len() != 2 { fail .Broken { why: "an UNSUBACK of ${body.len()} bytes" } }
+            if !s.leaving || s.answered(body) is .None { fail .Broken { why: "an UNSUBACK that nobody asked for" } }
+            if s.asked.is_empty() { .Some(.Left) } else { .None }
+        }
+        6 => {
+            // MQTT 3.1 marks a repeated one.
+            if body.len() != 2 || (flags != 2 && flags != 10) { fail .Broken { why: "a bad PUBREL" } }
+            let id = id_in(body)
+            s.stored.remove(id)
+            s.push_id(0x70, id)
+            .None
+        }
+        13 => if body.is_empty() { .None } else { fail .Broken { why: "a PINGRESP of ${body.len()} bytes" } }
+        _ => fail .Broken { why: "a packet of type $kind, which a broker does not send to a subscriber" }
+    }
+}
+
+priv fn id_in(body: [u8]) -> u16 { body[0].to_u16() << 8 | body[1].to_u16() }
+
+priv fn Session.answered(mut s: Session, body: [u8]) -> Option<str> { s.asked.remove(id_in(body)) }
+
+priv fn takes(filters: Vec<str>, topic: str) -> bool {
+    for f in filters { if filter_takes(f, topic) { return true } }
+    false
+}
+
+/// A message up to its payload.
+priv fn Session.publish(mut s: Session, first: u8, head: u64, length: u64) -> Option<Option<Event>> fails { Fault } {
+    let qos = first >> 1 & 3
+    if qos == 3 { fail .Broken { why: "a PUBLISH with QoS 3" } }
+    if length < 2 { fail .Broken { why: "a PUBLISH without a topic" } }
+    if s.input.len() < head + 2 { return .None }
+    let size = id_in(s.input.view_range(head, head + 2)).to_u64()
+    let fixed = 2 + size + (if qos == 0 { 0 } else { 2 })
+    if fixed > length { fail .Broken { why: "a PUBLISH that is shorter than its topic" } }
+    if s.input.len() < head + fixed { return .None }
+    let topic = std.text.from_utf8_lossy(s.input.view_range(head + 2, head + 2 + size))
+    if !s.leaving { s.asked_ns = std.num.max(s.asked_ns, s.heard_ns) }
+    let id = if qos == 0 { 0u16 } else { id_in(s.input.view_range(head + 2 + size, head + fixed)) }
+    if qos != 0 && id == 0 { fail .Broken { why: "a PUBLISH with the id 0" } }
+    s.input.consume(head + fixed)
+    let bytes = length - fixed
+    let known = takes(s.filters, topic)
+    // A broker that doesn't know the prefixes takes them as a part of the topic.
+    if !known && topic.starts_with("$$") { known = takes(s.o.topics, topic) }
+    let after: Option<After> = if s.leaving { .Some(.Quiet) }
+        else if qos == 2 && s.stored.contains(id) { .Some(.Again) }
+        else if !known { .Some(.Tell(.Stray { topic: topic.clone() })) }
+        else if bytes > s.o.max_payload { .Some(.Tell(.TooLarge { topic: topic.clone(), bytes })) }
+        else { .None }
+    let start = Head { topic: move topic, qos, id }
+    if move after is .Some(a) {
+        s.now = .Skip { left: bytes, head: move start, after: move a }
+        return .Some(.None)
+    }
+    if bytes == 0 { return .Some(.Some(s.deliver(move start, []))) }
+    s.now = .Asking { head: move start, bytes }
+    .Some(.Some(.Room { bytes }))
+}
