@@ -118,33 +118,40 @@ priv const MARGIN: u64 = 5_000_000_000
 pub fn settle(prefix: str, limit: std.time.Duration) -> bool
     needs { storage.Storage, FileLocks, OpenJobs, Readers, std.Log, std.sys.Clock, std.tasks.Tasks }
 {
+    let round = PublishRound {}
+    let done = settle_all(prefix, limit, mut round)
+    report_removed(round)
+    done
+}
+
+priv fn settle_all(prefix: str, limit: std.time.Duration, mut round: PublishRound) -> bool
+    needs { storage.Storage, FileLocks, OpenJobs, Readers, std.Log, std.sys.Clock, std.tasks.Tasks }
+{
     let start = std.sys.Clock.now()
     let most: u64 = if limit.ns > 0 { limit.ns.to_u64() } else { 0 }
     // An output that has to go needs a second round: queries read it until the first one.
     let kept: Vec<str> = []
-    let round = PublishRound {}
     for _ in 0..2 {
         // First the jobs, then the moment: the output of each is in storage by then, if it ever is.
         let jobs = OpenJobs.unsettled(prefix)
         if jobs.is_empty() { return true }
         let moment = Readers.moment()
+        // An answer from before does not hold for a job that has begun since.
+        round.asked = []
         for j in jobs {
             if std.tasks.scope_cancelled() || std.sys.Clock.now().saturating_sub(start) >= most.saturating_add(MARGIN) { return false }
             if kept.contains(j.record) { continue }
             let since = j.since ?? moment
             // Also when the time is over: the files of the next job may be free.
             if wait_since(since, j.prefix, || -> bool { std.sys.Clock.now().saturating_sub(start) >= most }) is .Stopped | .InLog { continue }
+            // Nobody waits for these files, so they can stay for the background task.
+            if most == 0 && OpenJobs.publishes(j.table) { continue }
             let published = publish_once(mut round, j.table, most.saturating_sub(std.sys.Clock.now().saturating_sub(start)))
-            // Somebody who waits for these files gets them all the same. For anybody else they can stay a little.
-            if !published && most == 0 { continue }
+            if std.tasks.scope_cancelled() { return false }
             let left = most - std.num.min(most, std.sys.Clock.now().saturating_sub(start))
-            match end_job(j, since, std.time.Duration { ns: left.to_i64() }) {
-                .Kept(r) => {
-                    log_recovered(r)
-                    kept.push(j.record.clone())
-                },
-                .Over(.Some(done)) => after_end(j, done, published),
-                .Over(.None) | .InUse | .Later => {},
+            if end_job(j, since, std.time.Duration { ns: left.to_i64() }, published, mut round) is .Kept(r) {
+                log_recovered(r)
+                kept.push(j.record.clone())
             }
         }
     }
@@ -161,14 +168,9 @@ priv enum Ended {
     Kept(Recovered),
 }
 
-/// For those who publish the table.
-priv fn after_end(j: Unsettled, done: Recovered, published: bool) needs { OpenJobs } {
-    if !published && done.outcome == .Finished { OpenJobs.removed_unpublished(j.table, done.inputs) }
-    OpenJobs.changed(j.table)
-}
-
-/// Does not wait for queries, and for the hold only up to `limit`.
-priv fn end_job(j: Unsettled, moment: Moment, limit: std.time.Duration) -> Ended
+/// Does not wait for queries, and for the hold only up to `limit`. `published` is the answer of [[publish_once]]; without a yes it
+/// notes in `round` what it deletes.
+priv fn end_job(j: Unsettled, moment: Moment, limit: std.time.Duration, published: bool, mut round: PublishRound) -> Ended
     needs { storage.Storage, FileLocks, OpenJobs, Readers, std.Log, std.sys.Clock, std.tasks.Tasks }
 {
     let hold = FileLocks.hold(j.prefix, limit) catch { Busy { .. } | std.tasks.Cancelled {} => return .InUse }
@@ -176,6 +178,10 @@ priv fn end_job(j: Unsettled, moment: Moment, limit: std.time.Duration) -> Ended
     let found = recover_noted(j.record, Scope {}, moment, false, || -> bool { std.tasks.scope_cancelled() })
     let open = OpenJobs.still_open(hold, j.record)
     let .Some(r) = found else { return if open { .Later } else { .Over(.None) } }
+    if !published { count_removed(mut round, j.table, r.removed) }
+    // Queries, and so what is published, had the output until now, unless it was out of sight before.
+    if r.outcome is .Discarded { .. } && (!published || j.since is .None) { count_removed(mut round, j.table, 1) }
+    if !open { OpenJobs.changed(j.table) }
     if r.outcome is .Kept { .. } { return .Kept(r) }
     log_recovered(r)
     if open { .Later } else { .Over(.Some(r)) }

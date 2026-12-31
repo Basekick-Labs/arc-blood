@@ -425,11 +425,14 @@ A job by hand is refused when `_arc_tiering/files/{database}/{measurement}.json`
 
 **`Published`** is what the unit that publishes tables for other engines (Iceberg) does for compaction. Compaction declares it, and that unit provides it together with `OpenJobs.AndPublished` on top of `OpenJobs.Live`. Without them nobody waits.
 
-- `changed(measurement)` comes when queries read other files than before: when a job is done or a file was replaced, when the background task finds an open job, and when it has ended one. It can come more than once.
-- `settle(measurement, limit)` comes when queries leave the old files out and right before these are deleted. It answers whether what is published names none of them any more.
-- **The old files go in the end, whatever it answers.** A job waits at most 30 s. The background task asks at every look, 10 s for all tables together and each table once. It deletes the files 30 s after it first saw the job, or 10 s for a file that a DELETE has replaced. Before that a no leaves them for the next look.
-- A cycle that finds open jobs leaves them to the background task after a no. `settle(prefix, limit)` of this unit does so with a limit of 0. With a longer one somebody waits for these files, and they go after a no.
-- `arc_iceberg_removed_unpublished_total` in `/metrics` counts the old files of jobs that were ended after a no. It is absent while it is 0. Each time there is also a warning that names the table. Others who delete files call `OpenJobs.removed_unpublished` for this.
+- `publishes(measurement)` says whether anything of the table is published. When not, nothing below happens. `changed` and `settle` are about a table that is.
+- `changed(measurement)` comes when queries read other files than before: when a job is done or a file was replaced, when the background task finds an open job, and when an open job was ended. It can come more than once, and also for a table that is not published.
+- `settle(measurement, limit)` comes when queries leave the old files out, before these are deleted. It answers whether what is published names none of them any more.
+- **A finished job does not wait.** It leaves its old files and its manifest to the background task. So the daily tier takes the output of an hourly job one cycle later than without this.
+- **The background task asks** at every look, each table once and 10 s for all together. A table that took the time comes last at the next look. After a no the files stay for the next look.
+- **The old files go in the end, whatever it answers**: 30 s after the first time it was asked for their job, or 10 s for a file that a DELETE has replaced. That time begins when no query and no write-ahead log needs them any more.
+- Whoever calls `settle(prefix, limit)` of this unit with a limit waits for these files. It asks for 10 s at most, and they go after a no. With a limit of 0 it leaves them to the background task. So does a cycle.
+- `arc_iceberg_removed_unpublished_total` in `/metrics` counts the files that this deleted without a yes, each once, and an output that recovery had to take back. It is absent while it is 0. There is also one warning for each table and look. A unit that deletes files in another way calls `OpenJobs.removed_unpublished` for this.
 
 **`FileLocks`** keeps compaction, recovery, DELETE and retention apart. The app provides `FileLocks.Live(child_lock(root))` once, with the directory of the local storage.
 
