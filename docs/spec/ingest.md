@@ -158,7 +158,7 @@ A store call that was given up and still puts its file in place after the replay
 1. Merge batches in arrival order: union of columns, NULL where a batch lacks one, tags joined. Leave out names that are empty or start with `_`: accepted, never stored, no error. **[run][diff]**
 2. Split by UTC hour of `time`, floor division, so -1 us is in 23:00 of 1969-12-31. One file per hour. **[run][diff]**
 3. Sort by the configured keys, then `time` (W:2200). A key is matched exactly, then ignoring case; one without a column is ignored; NULL sorts as the zero value. **[diff]** Equal rows keep arrival order; in Go that does not hold for a time-only sort of fewer than 4096 rows (W:7155-7174).
-4. Write the object, then tell in this order: query cache, field schema, tiering or manifest (W:6180-6450). Several hours: each file is registered as it is stored, both without a WAL (the default) and with one. Only a WAL flush without row maps, or a file whose rows the checkpoint cannot name, waits for the last hour.
+4. Write the object, then tell in this order: query cache, field schema (new columns of a complete one before the object, see section 5c), tiering or manifest (W:6180-6450). Several hours: each file is registered as it is stored, both without a WAL (the default) and with one. Only a WAL flush without row maps, or a file whose rows the checkpoint cannot name, waits for the last hour.
 
 **Path** (W:7779) **[run][diff]**: `{db}/{measurement}/{YYYY}/{MM}/{DD}/{HH}/{measurement}_{YYYYMMDD}_{HHMMSS}_{nanoseconds, 9 digits}.parquet`. Directory from the data's hour, file name from the flush time in UTC. A repeated or earlier time becomes the last one + 1 ns.
 
@@ -249,7 +249,10 @@ Go makes such columns with `types=native` imports and with `ingest.decimal_colum
 | A data file is damaged | no `_schema/` file | it is left out with a warning, and there is no mark. An error of the store, or a read that ends early, is a failure **[diff]** |
 | The `_schema/` file cannot be decoded | replaced, by a query too | a query leaves it. An order copies it to `{measurement}.parquet.damaged-{microseconds}` beside it, then puts the new one in its place, and logs both names **[diff]** |
 
-A crash between a data file and its `_schema/` update leaves a column of that file out, also with the mark, until the next flush with that column or the next rebuild.
+New columns go into a `_schema/` file with the mark before the data file is stored, so the mark stays true when the server is killed between the two. Such a write waits at most 5 s (`flush_timeout_seconds` when that is less). **[run][diff]**
+
+- **When the `_schema/` file cannot be written**, the data file is stored all the same, and queries of it work. The server remembers the columns, does not count the file as complete, and writes them with the measurement's next file. Only when it is killed before that does the file in storage keep a mark without them, until the next write with the column or the next rebuild. **[run]**
+- **When the data file is not stored**, the column stays without values, with its type; a query gives NULL. A replay or a retry of the rows fills it. When the rows are given up, a later write with another type is treated as if a file had the column: a number, text or boolean is stored, and queries give the type of the files that they read; a value that a DATE, TIMESTAMP or DECIMAL column cannot take gets 400, see section 5a. A rebuild keeps the column, because it never takes one away. **[run]**
 
 ## 6. Configuration (C:2937-2984)
 
