@@ -104,7 +104,7 @@ Blood cannot recover from a trap: it ends the process (exit 101), where Go answe
 - A `Content-Encoding` other than `identity` is 415, except on `/write`, `/api/v2/write` and `/api/v1/write/{line-protocol,prometheus,msgpack,tle}` (`request_encoding.go`) [O]. Letter case and one slash at the end do not matter; every `Content-Encoding` line counts, and `identity, identity` is refused [O].
 - Both come before the token and are neither counted nor logged [O]. A body over the limit of section 8 needs a valid token first, so without one it gets 401 [O].
 - Other answers to a request with `Origin` have `Access-Control-Allow-Origin: *` and the exposed headers, or only `Vary: Origin` for an `OPTIONS` that names no method. A request that could not be read (400, 413, 431) gets none [O].
-- In the port a chunked body that grows past that limit gets 413 here even with a valid token.
+- In the port both answers come at once when the body is chunked or longer than 64 KiB. Nothing of it is read, and the connection closes. Go reads it first. A body that needs a token (see above) is read after the token was checked.
 
 ## 8. Unauthenticated body limit (`unauth_body_limit.go`) [R]
 

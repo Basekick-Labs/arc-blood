@@ -376,6 +376,28 @@ def browsers():
     ok("preflights and 415 are not counted", http["requests_total"] == 6 and http["requests_error"] == 0, http)
     s.stop("browsers")
 
+    # Without a limit for unknown callers, which is the default, a long body must not be read either.
+    s = Server(body=1 << 28)
+    before = s.memory_mb()
+    for name, head, want in [("415", b"POST /echo" + HOST + zipped, 415), ("a preflight", b"OPTIONS /echo" + HOST + asks, 204)]:
+        for kind, length in [("long", b"Content-Length: 200000000\r\n"), ("chunked", b"Transfer-Encoding: chunked\r\n"), ("expected", b"Content-Length: 200000000\r\nExpect: 100-continue\r\n")]:
+            c = Client(s.port, seconds=5)
+            c.send(head + length + b"\r\n")
+            status, headers = c.answer()[:2]
+            ok(f"{name} at once, {kind} body", status == want and headers.get("Connection") == "close", (status, headers))
+            c.close()
+    c = Client(s.port, seconds=5)
+    try:
+        c.send(b"POST /echo" + HOST + zipped + b"Content-Length: 200000000\r\n\r\n")
+        for _ in range(100):
+            c.send(b"a" * 1000000)
+    except OSError:
+        pass
+    ok("a long body is not kept", s.memory_mb() - before < 50, s.memory_mb() - before)
+    c.close()
+    ok("64 KiB is still read", on(Client(s.port), b"POST /echo" + HOST + zipped + b"Content-Length: 65536\r\n\r\n" + b"a" * 65536)[0] == 415)
+    s.stop("browsers without a limit")
+
 
 def threads():
     # Only Linux counts threads, and root is exempt.
