@@ -129,7 +129,7 @@ fn is_new_or_starts_with(path: str, text: str) -> bool needs { std.sys.Fs } fail
 /// reverse order: requests, what units hold in memory, background tasks, auth's last writes, the database.
 fn serve_with_database(start: Start, db: duckdb.Db, signals: std.sys.SignalWatcher) needs {
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
-    std.tasks.Tasks, std.Log, duckdb.Native, storage.Storage,
+    std.tasks.Tasks, std.Log, server.LastLines, duckdb.Native, storage.Storage,
 } fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, sql.Error } {
     let s = start.loaded.settings
     let configured = s.text("auth.db_path")
@@ -158,6 +158,31 @@ fn serve_with_database(start: Start, db: duckdb.Db, signals: std.sys.SignalWatch
     }
 }
 
+/// Opens the query engine and the storage, and serves. The log is ready, and writes what is waiting when this returns.
+fn run_with_log(start: Start, signals: std.sys.SignalWatcher) needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
+    std.tasks.Tasks, std.Log, server.LastLines, duckdb.Native,
+} fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, duckdb.Error, sql.Error } {
+    let core = start.loaded.core
+    log_start(start.loaded)
+    let db = query.open_database(query_settings(start.loaded)?) catch {
+        std.sys.IoError { path, kind } => fail CannotStart { text: "Cannot use database.temp_directory $path: ${kind.message()}" }
+        e => fail e
+    }
+    defer duckdb.close(db)
+    std.Log.info("DuckDB is open", [.Str("duckdb_version", duckdb.scalar_text(db, "SELECT version()")?)])
+    // Before authentication: a start that fails here must not have created and shown the first token.
+    try {
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: core.storage_path.clone() }]) } { serve_with_database(start, db, signals)? }
+    } catch {
+        storage.Error { text, .. } => fail CannotStart { text: "Cannot open storage.local_path ${core.storage_path}: $text" }
+        _ => ?
+    }
+    std.Log.info("Graceful shutdown completed")
+}
+
+layer RestOf(outlet: arc_log.Outlet): server.LastLines needs { std.sys.Clock } { fn write() { let _ = outlet.finish() } }
+
 fn run() needs {
     std.sys.Env, std.sys.Fs, std.sys.FsSys, std.os.Libc, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
     std.sys.Process, std.sys.Random, std.tasks.Tasks, duckdb.Native,
@@ -168,22 +193,20 @@ fn run() needs {
     let signals = std.sys.Signals.open([.Int, .Term, .Quit])?
     defer signals.close() ?? ()
     let core = start.loaded.core
-    provide { arc_log.Lines(arc_log.min_level(core.log_level), arc_log.Format.from_setting(core.log_format)) } {
-        log_start(start.loaded)
-        let db = query.open_database(query_settings(start.loaded)?) catch {
-            std.sys.IoError { path, kind } => fail CannotStart { text: "Cannot use database.temp_directory $path: ${kind.message()}" }
-            e => fail e
+    let outlet = arc_log.Outlet.new(arc_log.Format.from_setting(core.log_format))
+    defer arc_log.Outlet.release(move outlet)
+    scope {
+        let writer = fork { outlet.run() }
+        // After the last line. What a stuck reader does not take within a second is lost.
+        defer {
+            // This is the last thing that the server does. A write that never ends must not keep it.
+            if !outlet.finish() { std.sys.Process.exit(1) }
+            std.tasks.Task.join_ok<()>(move writer)
         }
-        defer duckdb.close(db)
-        std.Log.info("DuckDB is open", [.Str("duckdb_version", duckdb.scalar_text(db, "SELECT version()")?)])
-        // Before authentication: a start that fails here must not have created and shown the first token.
-        try {
-            provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: core.storage_path.clone() }]) } { serve_with_database(start, db, signals)? }
-        } catch {
-            storage.Error { text, .. } => fail CannotStart { text: "Cannot open storage.local_path ${core.storage_path}: $text" }
-            _ => ?
+        if !outlet.is_up() { fail CannotStart { text: "Cannot start the log: the system refuses more threads or descriptors" } }
+        provide { arc_log.Lines(arc_log.min_level(core.log_level), outlet), RestOf(outlet) } {
+            run_with_log(start, signals)?
         }
-        std.Log.info("Graceful shutdown completed")
     }
 }
 

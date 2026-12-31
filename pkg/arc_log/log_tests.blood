@@ -4,9 +4,12 @@ namespace arc_log
 
 const AT: i64 = 1_700_000_000_000_000_000
 
-/// The wall clock stands at `AT`, in a zone `east` seconds from UTC.
+/// The wall clock stands at `AT`, in a zone `east` seconds from UTC. The other one moves by a tenth
+/// of a second whenever it is read.
 layer At(east: i64): std.sys.Clock {
-    fn now() -> u64 { 0 }
+    let ticks: std.sync.Atomic<u64> = counter(0)
+
+    fn now() -> u64 { ticks.fetch_add(1, .SeqCst) * 100_000_000 }
     fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: AT } }
     fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { east }
     fn sleep(_d: std.time.Duration) {}
@@ -25,6 +28,7 @@ layer Out(broken: bool): std.sys.Stdio, Written {
     fn write_out(_bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io(.Invalid, "this one can end the program") }
     fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
         if broken { fail std.sys.io(.BrokenPipe, "<stdout>") }
+        if std.text.contains(std.text.from_utf8_lossy(bytes), "full disk") { fail std.sys.io(.BrokenPipe, "<stdout>") }
         std.sync.Mutex.with(seen, |mut s: str| -> () { s.push(std.text.from_utf8_lossy(bytes)) })
     }
     fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
@@ -70,7 +74,9 @@ test "settings" {
 }
 
 test "only the chosen levels are kept, newest first" {
-    provide { At(0), Out(false), Lines(.Some(.Warn), .Json) } {
+    let o = Outlet.new(.Json)
+    defer Outlet.release(move o)
+    provide { At(0), Out(false), Narrow(1000), Lines(.Some(.Warn), o) } {
         assert logs_answer("", "", "") == r#"{"count":0,"level_filter":"","limit":100,"logs":null,"since_minutes":60,"timestamp":"2023-11-14T22:13:20Z"}"#
         std.Log.log(.Info, "wal", "hidden")
         std.Log.log(.Warn, "wal", "first")
@@ -79,13 +85,18 @@ test "only the chosen levels are kept, newest first" {
         assert logs_answer("1", "warn", "").contains("\"count\":1,")
         assert logs_answer("", "Error", "").contains("\"count\":1,\"level_filter\":\"Error\"")
         assert logs_answer("", "warning", "").contains("\"logs\":null")
+        let w = Writer.open()?
+        assert drive(mut w, o) == .Idle
+        Writer.close(move w)
         assert Written.text().split("\n").len() == 3
         assert Recent.newest(10, Filter { from_ns: AT + 1, level: "" }).is_empty()
     }
 }
 
 test "fatal silences everything" {
-    provide { At(0), Out(false), Lines(min_level("fatal"), .Json) } {
+    let o = Outlet.new(.Json)
+    defer Outlet.release(move o)
+    provide { At(0), Out(false), Lines(min_level("fatal"), o) } {
         std.Log.log(.Error, "", "hidden")
         assert Written.text() == ""
         assert Recent.newest(10, Filter { from_ns: 0, level: "" }).is_empty()
@@ -112,12 +123,29 @@ test "times are local, as in Go Arc" {
     }
 }
 
+/// Does what the writer's task would do, up to where it would wait. Gives the last step.
+priv fn drive(mut w: Writer, o: Outlet) -> Step needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+    for _ in 0..10_000 {
+        let step = w.step(o)
+        if step != .Going { return step }
+    }
+    .Going
+}
+
 test "a broken pipe does not stop the program" {
-    provide { At(0), Out(true), Lines(.Some(.Info), .Json) } {
-        std.Log.log(.Info, "", "kept")
-        std.Log.log(.Info, "", "kept too")
-        assert Recent.newest(10, Filter { from_ns: 0, level: "" }).len() == 2
+    let o = Outlet.new(.Json)
+    defer Outlet.release(move o)
+    provide { At(0), Out(true), Narrow(1_000_000), Lines(.Some(.Info), o) } {
+        let w = Writer.open()?
+        for _ in 0..3 { std.Log.log(.Info, "", "kept") }
+        // Each try ends, however often the output fails, and what is lost adds up.
+        for _ in 0..5 { assert drive(mut w, o) == .Failed }
+        assert w.missed == 3
         assert Written.errors() == "arc: log lines are being lost: cannot write to standard output: Broken pipe"
+        o.close()
+        assert drive(mut w, o) == .Over
+        Writer.close(move w)
+        assert Recent.newest(10, Filter { from_ns: 0, level: "" }).len() == 3
     }
 }
 
@@ -133,8 +161,13 @@ test "floats and masked names, as in Go Arc" {
 }
 
 test "a line is written in the chosen format, in local time" {
-    provide { At(3600), Out(false), Lines(.Some(.Info), .Console) } {
+    let o = Outlet.new(.Console)
+    defer Outlet.release(move o)
+    provide { At(3600), Out(false), Narrow(1000), Lines(.Some(.Info), o) } {
+        let w = Writer.open()?
         std.Log.log(.Info, "", "m")
+        assert drive(mut w, o) == .Idle
+        Writer.close(move w)
         assert Written.text() == "\u{1b}[90m2023-11-14T23:13:20+01:00\u{1b}[0m \u{1b}[32mINF\u{1b}[0m \u{1b}[1mm\u{1b}[0m\n"
     }
 }
@@ -160,3 +193,228 @@ layer Asked: Recent {
         [Entry { wall_ns: AT, level: .Info, component: "", message: "$limit ${(AT - filter.from_ns) / 1_000_000_000}" }]
     }
 }
+
+/// Standard output takes as many parts as `Room.allow` says. Every wait ends early, as in a cancelled task.
+shareable service Room { fn allow(parts: u64); fn waits() -> u64; }
+
+layer Narrow(first: u64): std.sys.Poll, Room {
+    let left: std.sync.Atomic<u64> = counter(first)
+
+    let asked: std.sync.Atomic<u64> = counter(0)
+
+    fn allow(parts: u64) { left.store(parts, .SeqCst) }
+    fn waits() -> u64 { asked.swap(0, .SeqCst) }
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.test_poller() }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } {}
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let _ = asked.fetch_add(1, .SeqCst)
+        if left.load(.SeqCst) == 0 { return 0 }
+        let _ = left.fetch_sub(1, .SeqCst)
+        1
+    }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } {}
+}
+
+test "when nobody reads, what the queue cannot take is dropped and counted" {
+    let long = "x".repeat(1000)
+    let o = Outlet.new(.Json)
+    defer Outlet.release(move o)
+    provide { At(0), Out(false), Narrow(0), Lines(.Some(.Info), o) } {
+        let w = Writer.open()?
+        std.Log.log(.Info, "", "one")
+        assert drive(mut w, o) == .Going
+        for _ in 0..1500 { std.Log.log(.Info, "", long) }
+        assert Written.text() == ""
+        Room.allow(1_000_000)
+        assert drive(mut w, o) == .Idle
+        std.Log.log(.Info, "", "last")
+        assert drive(mut w, o) == .Idle
+        Writer.close(move w)
+        let lines = Written.text().lines()
+        assert lines[0].ends_with("\"message\":\"one\"}")
+        let whole = lines.len() - 3
+        for i in 1..whole + 1 { assert lines[i].ends_with("\"message\":\"$long\"}") }
+        assert lines[whole + 1].starts_with("{\"level\":\"warn\",\"component\":\"log\",\"missing\":${1500 - whole},")
+        assert lines[whole + 2].ends_with("\"message\":\"last\"}")
+        assert whole > 900 && whole < 1048
+    }
+}
+
+test "an error finds room when other lines do not" {
+    let o = Outlet.new(.Json)
+    defer Outlet.release(move o)
+    provide { At(0), Out(false), Narrow(1_000_000), Lines(.Some(.Info), o) } {
+        let w = Writer.open()?
+        std.Log.log(.Info, "", "x".repeat(QUEUED))
+        std.Log.log(.Warn, "", "dropped")
+        std.Log.log(.Error, "", "y".repeat(SPARE))
+        std.Log.log(.Error, "", "dropped too")
+        assert drive(mut w, o) == .Idle
+        Writer.close(move w)
+        let lines = Written.text().lines()
+        assert lines.len() == 3 && lines[1].starts_with("{\"level\":\"error\"") && lines[2].contains("\"missing\":2,")
+    }
+}
+
+test "a line longer than the queue is taken" {
+    let o = Outlet.new(.Json)
+    defer Outlet.release(move o)
+    provide { At(0), Out(false), Narrow(1_000_000), Lines(.Some(.Info), o) } {
+        let w = Writer.open()?
+        std.Log.log(.Info, "", "x".repeat(QUEUED + 9))
+        assert drive(mut w, o) == .Idle
+        Writer.close(move w)
+        assert Written.text().len() > QUEUED + 9
+    }
+}
+
+test "the end of the log has one second for what is left" {
+    let o = Outlet.new(.Json)
+    defer Outlet.release(move o)
+    provide { At(0), Out(false), Narrow(0), Lines(.Some(.Info), o) } {
+        let w = Writer.open()?
+        std.Log.log(.Info, "", "one")
+        std.Log.log(.Info, "", "x".repeat(4000))
+        o.close()
+        Room.allow(3)
+        assert drive(mut w, o) == .Over
+        assert Room.waits() <= 12
+        assert Written.text().len() == 3 * 512
+        Writer.close(move w)
+    }
+}
+
+test "a line whose end cannot be written does not spoil the next" {
+    let o = Outlet.new(.Json)
+    defer Outlet.release(move o)
+    provide { At(0), Out(false), Narrow(1000), Lines(.Some(.Info), o) } {
+        let w = Writer.open()?
+        // The words are in the second part.
+        std.Log.log(.Info, "", "${"x".repeat(600)}full disk")
+        assert drive(mut w, o) == .Failed
+        std.Log.log(.Info, "", "next")
+        assert drive(mut w, o) == .Idle
+        Writer.close(move w)
+        let lines = Written.text().lines()
+        assert lines.len() == 3
+        assert lines[1].starts_with("{\"level\":\"warn\",\"component\":\"log\",\"missing\":1,")
+        assert lines[2].ends_with("\"message\":\"next\"}")
+    }
+}
+
+test "without an answer about room nothing is written" {
+    let o = Outlet.new(.Json)
+    defer Outlet.release(move o)
+    provide { At(0), Out(false), Unasked, Lines(.Some(.Info), o) } {
+        let w = Writer.open()?
+        std.Log.log(.Info, "", "one")
+        assert drive(mut w, o) == .Failed
+        Writer.close(move w)
+        assert Written.text() == ""
+    }
+}
+
+test "lines of several threads are whole and in order, and all are out when the log is finished" {
+    let o = Outlet.new(.Json)
+    defer Outlet.release(move o)
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { Out(false), Narrow(1_000_000), Lines(.Some(.Info), o) } {
+        scope {
+            let writer = fork { o.run() }
+            assert o.is_up()
+            let (a, b, c) = (fork { count_up("a") }, fork { count_up("b") }, fork { count_up("c") })
+            std.tasks.Task.join_ok<()>(move a)
+            std.tasks.Task.join_ok<()>(move b)
+            std.tasks.Task.join_ok<()>(move c)
+            let before = std.sys.Clock.now()
+            assert o.finish()
+            // It ends with the writer, not with its limit of two seconds.
+            assert std.sys.Clock.now() - before < 1_900_000_000
+            assert Written.text().lines().len() == 900
+            std.tasks.Task.join_ok<()>(move writer)
+        }
+        let lines = Written.text().lines()
+        for name in ["a", "b", "c"] {
+            let next: u64 = 0
+            for line in lines { if line.ends_with("\"message\":\"$name $next${"y".repeat(700)}\"}") { next += 1 } }
+            assert next == 300
+        }
+    } }
+}
+
+priv fn count_up(name: str) needs { std.Log } { for i in 0..300 { std.Log.log(.Info, "", "$name $i${"y".repeat(700)}") } }
+
+test "the writer wakes up for a line, and rests after a failure" {
+    let o = Outlet.new(.Json)
+    defer Outlet.release(move o)
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { Out(false), Narrow(1_000_000), Lines(.Some(.Info), o) } {
+        scope {
+            let writer = fork { o.run() }
+            defer {
+                o.close()
+                std.tasks.Task.join_ok<()>(move writer)
+            }
+            assert o.is_up()
+            // Long enough for the writer to sleep.
+            rest(100)
+            std.Log.log(.Info, "", "wake")
+            rest(300)
+            assert Written.text().ends_with("\"message\":\"wake\"}\n")
+            let _ = Room.waits()
+            std.Log.log(.Info, "", "full disk")
+            rest(300)
+            // Once for standard output and once for standard error, but not again and again.
+            assert Room.waits() <= 2
+        }
+    } }
+}
+
+/// Real time: what these tests look at is that the writer sleeps, and that it wakes.
+priv fn rest(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+test "the writer refuses the thread that made it, and ends soon in a cancelled scope" {
+    let o = Outlet.new(.Json)
+    defer Outlet.release(move o)
+    let other = Outlet.new(.Json)
+    defer Outlet.release(move other)
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { Out(false), Narrow(1_000_000) } {
+        o.run()
+        assert !o.is_up()
+        scope {
+            let writer = fork { other.run() }
+            assert other.is_up()
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok<()>(move writer)
+        }
+    } }
+}
+
+test "the end does not wait for a writer that never leaves" {
+    let o = Outlet.new(.Json)
+    defer Outlet.release(move o)
+    provide { At(0) } { assert !o.finish() }
+}
+
+test "a second close does not give more time" {
+    let o = Outlet.new(.Json)
+    defer Outlet.release(move o)
+    provide { At(0) } {
+        o.close()
+        let until = o.until()
+        o.close()
+        assert o.until() == until
+    }
+}
+
+/// Says nothing about an output that it watches.
+layer Unasked: std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.test_poller() }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } {}
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } { fail std.sys.io(.Invalid, "poll") }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } {}
+}
+
+priv fn counter(first: u64) -> std.sync.Atomic<u64> { std.sync.Atomic.new<u64>(first) }
