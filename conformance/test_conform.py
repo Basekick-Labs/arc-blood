@@ -4,7 +4,7 @@
 Needs no server and no DuckDB: it damages the recorded answers and checks that
 each damage is reported. Run: python3 test_conform.py
 """
-import copy, datetime, email.utils, json, re, socket, threading, time, unittest
+import copy, datetime, email.utils, gzip, json, re, socket, threading, time, unittest
 from pathlib import Path
 
 import conform as c
@@ -241,6 +241,9 @@ class Client(unittest.TestCase):
 
 
 class Msgpack(unittest.TestCase):
+    def test_gzip(self):
+        self.assertEqual(gzip.decompress(c.gzip_stored(b"abc")), b"abc")
+
     def test_widths(self):
         for v, want in ((127, "7f"), (128, "cc80"), (65536, "ce00010000"), (-32, "e0"), (-33, "d0df"), (-129, "d1ff7f"),
                         (-(1 << 63), "d38000000000000000"), (1.5, "cb3ff8000000000000"), (None, "c0"), ("é", "a2c3a9"),

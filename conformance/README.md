@@ -63,7 +63,7 @@ cross = [ { sql = "SELECT * FROM d.m" } ]   # run by one engine on the data dire
 | `req` | `"METHOD /path"`, sent as written |
 | `sql`, `lp`, `msgpack`, `flush` | shorthand for the query, line protocol, MessagePack and flush routes; `req` overrides the route. `msgpack` is JSON text to encode; `{"$bin":"00ff"}` is a bin value |
 | `json`, `body`, `hex` | other bodies; only `json` sets a Content-Type |
-| `gzip` | compress the body (set `Content-Encoding` yourself, or not) |
+| `gzip` | wrap the body in gzip, as one stored block (set `Content-Encoding` yourself, or not); use `hex` for a really compressed one |
 | `db`, `headers` | `x-arc-database`; any headers |
 | `auth` | `"admin"` (default), `"none"`, or a token such as `"${tok}"` |
 | `capture` | `{ tok = "token" }`: keep a member of the JSON answer as `${tok}` |

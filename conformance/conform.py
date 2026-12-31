@@ -612,13 +612,21 @@ def build_request(step):
     elif "body" in step:
         body = step["body"].encode()
     if step.get("gzip"):
-        body = gzip.compress(body, mtime=0)
+        body = gzip_stored(body)
     auth = step.get("auth", "admin")
     if auth != "none":
         headers["Authorization"] = "Bearer " + ("${admin}" if auth == "admin" else auth)
     headers.update(step.get("headers", {}))
     method, _, path = req.partition(" ")
     return method, path, headers, body
+
+
+def gzip_stored(b):
+    """gzip with one stored block: zlib's own output differs between versions."""
+    if len(b) > 0xFFFF:
+        raise ValueError("gzip = true takes at most 65535 bytes")
+    return (bytes.fromhex("1f8b08000000000000ff01") + struct.pack("<HH", len(b), len(b) ^ 0xFFFF) + b
+            + struct.pack("<II", zlib.crc32(b), len(b)))
 
 
 def text_or_b64(prefix, b):
