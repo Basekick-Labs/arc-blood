@@ -199,11 +199,38 @@ Differences from Go:
 | Database name in an entry that is not UTF-8 | kept as bytes | contains U+FFFD, so `Replay` has to refuse it |
 | Entries with coverage (0x04) | written by clusters | read, never written |
 
+### Metrics
+
+Names and types are Go's, and `/metrics` is at most 250 ms behind. The service `Wal` has no call for them: the server reads `counts(log)`, and `ingest.publish_log_metrics` puts it into the metrics.
+
+| `arc_wal_…` | Counts |
+|---|---|
+| `dropped_entries_total` | entries that the full queue did not take (`queued` only) |
+| `failed_writes_total`, `disk_full_writes_total`, `recovered_writes_total` | entries in no file; those of them because of a full disk or quota; those that went to a new file instead |
+| `failed_syncs_total`, `durable_ack_timeouts_total` | failed syncs; durable writes that waited longer than `wal.ack_timeout_seconds` |
+| `durable_ack_failing` | 1 from a durable write refused because of the disk until the next sync that works |
+| `not_durable_rejections_total` | writes answered 503 `wal_not_durable`. A request with several measurements ends at the first |
+| `oversized_payloads_total` | payloads refused for their size |
+| `retractions_failed_total` | refused writes whose retraction was not on the disk in time. The maintenance writes it later |
+| `flush_intents_written_total`, `flush_intents_dropped_total` | stored files with an intent, and without one |
+| `row_checkpoints_written_total`, `row_checkpoints_dropped_total` | checkpoints that name parts of entries. The files of one flush share a checkpoint **[diff]**, so there are fewer than files |
+| `recovery_total` | passes that ended without an error and replayed an entry or deleted a file |
+| `recovery_records_total` | rows that were put back into the buffer. Those of a flush that fails count again when they are replayed again **[diff]** |
+| `flush_intents_adopted_total` | files found by their intent, so that their rows were not replayed |
+| `quarantined_files_total`, `damaged_entries_total` | files set aside; damaged entries in those that were set aside for nothing else |
+| `quarantine_released_entries_total` | open entries of this process in files that were set aside |
+| `repaired_length_entries_total` | entries read in spite of a damaged length, each time their file is read |
+| `partial_row_recovery_pending` | 1 when the last pass left a file with an entry of which it replayed only some rows, because the others were stored |
+| `records_preserved_total` | rows that a stopping server did not store and that the log has |
+| `dir_bytes`, `disk_free_bytes`, `disk_pressure`, `disk_pressure_rejections_total`, `disk_stat_errors_total` | see the disk gate. They stay 0 when `wal.disk_pressure_enabled` is false **[diff]** |
+
+`registered_floor_lag`, `held_files`, `parked_files`, `parked_bytes`, `coverage_lost_total` and `coverage_refused_total` belong to clusters and stay 0.
+
 ## 9. Slices
 
 1. Format: write, read, checksums, torn tails, fixtures from Go. **Done.**
-2. Writer with queue, sync modes, durable ack, rotation. **Done.** Still missing: metrics.
+2. Writer with queue, sync modes, durable ack, rotation. **Done.**
 3. Recovery with checkpoints, barriers and quarantine. **Done.**
 4. Purge, maintenance and clean end; the server uses the log. **Done.**
 5. Disk gate and reserve file. **Done.**
-6. Metrics of the log.
+6. Metrics of the log. **Done.**
