@@ -8,7 +8,7 @@ fn ask(dir: str, engine: Engine, headers: str, body: str) -> server.Response nee
     req.route_id = QUERY
     req.caller = .AuthOff
     try {
-        provide { auth.Access.ByToken, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$dir/data" }]) } { handle(engine, mut req) }
+        provide { auth.Access.ByToken, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$dir/data" }]), Anchors.Stored(true) } { handle(engine, mut req) }
     } catch {
         storage.Error { text, .. } => server.Response.error(599, text),
         std.sys.IoError { path, .. } => server.Response.error(599, path),
@@ -99,7 +99,7 @@ test "a time limit, a client that is gone and a shutdown end the query" {
             defer req.release()
             req.route_id = QUERY
             req.cancel.cancel(reason)
-            provide { auth.Access.ByToken, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "${dir.path()}/data" }]) } { assert handle(engine_of(db), mut req).status == status }
+            provide { auth.Access.ByToken, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "${dir.path()}/data" }]), Anchors.Stored(true) } { assert handle(engine_of(db), mut req).status == status }
         }
         // The one connection is free again.
         assert ask(dir.path(), engine_of(db), "", sql_body("SELECT 1 AS a")).status == 200
@@ -403,7 +403,7 @@ test "every table that is read is checked first" {
             let .Some(req) = server.Request.parse("POST /api/v1/query HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\n$header\r\n", sql_body(sql)) else { continue }
             defer req.release()
             req.route_id = QUERY
-            let r = provide { OnlyTwo, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "${dir.path()}/data" }]) } { handle(engine_of(db), mut req) }
+            let r = provide { OnlyTwo, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "${dir.path()}/data" }]), Anchors.Stored(true) } { handle(engine_of(db), mut req) }
             if denied.is_empty() { assert r.status == 200 } else { assert r.status == 403 && error_of(r) == "\"access denied: no read permission for $denied\"}" }
         }
     }
@@ -436,7 +436,7 @@ test "one query request more than there is room for is refused at once" {
         defer duckdb.close(db)
         let e = engine_of(db)
         let ask_one = "POST /api/v1/query HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n"
-        provide { auth.Access.ByToken, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "${dir.path()}/data" }]) } {
+        provide { auth.Access.ByToken, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "${dir.path()}/data" }]), Anchors.Stored(true) } {
             let inside = std.sync.Atomic.new(0u64)
             // The room is given back after each answer, also after a refusal.
             for (room, status) in [(0u64, 503u16), (0u64, 503u16), (1u64, 200u16), (1u64, 200u16)] {
@@ -449,5 +449,71 @@ test "one query request more than there is room for is refused at once" {
             }
             assert inside.load(.SeqCst) == 0
         }
+    }
+}
+test "the anchor gives a measurement its columns" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        let e = engine_of(db)
+        put(d, db, "default/cpu/2024/01/01/00/a.parquet", "SELECT 7 AS n, 2.5::DOUBLE AS v, 'a' AS host")?
+        put(d, db, "_schema/default/cpu.parquet", "SELECT 'x' AS host, 'x' AS zone, 1::BIGINT AS n, 1::BIGINT AS v LIMIT 0")?
+        // Its order, a column that no file has, and the wider type of the file.
+        assert result_of(ask(d, e, "", sql_body("SELECT * FROM cpu"))) == "\"columns\":[\"host\",\"zone\",\"n\",\"v\"],\"types\":[\"utf8\",\"utf8\",\"int64\",\"float64\"],\"data\":[[\"a\",null,7,2.5]],\"row_count\":1"
+        // Three replacements in a row, each by a rename: the next query sees the new one.
+        for name in ["one", "two", "three"] {
+            put(d, db, "_new/$name.parquet", "SELECT 'x' AS $name LIMIT 0")?
+            std.sys.Fs.rename("$d/data/_new/$name.parquet", "$d/data/_schema/default/cpu.parquet")?
+            assert result_of(ask(d, e, "", sql_body("SELECT * FROM cpu"))).starts_with("\"columns\":[\"$name\",\"n\",\"v\",\"host\"]")
+        }
+        // Without data files the answer is the empty one, as without an anchor.
+        put(d, db, "_schema/default/gone.parquet", "SELECT 1 AS n LIMIT 0")?
+        assert result_of(ask(d, e, "", sql_body("SELECT * FROM gone"))) == "\"columns\":[],\"types\":[],\"data\":[],\"row_count\":0"
+        // `query.stable_schema = false`: the columns are those of the files.
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$d/data" }]) } {
+            provide { Anchors.Stored(true) } { assert Anchors.resolve("default", "cpu") is .Some(_) && Anchors.resolve("default", "other") is .None }
+            provide { Anchors.Stored(false) } { assert Anchors.resolve("default", "cpu") is .None }
+        }
+        // It is no table of its own.
+        assert ask(d, e, "", sql_body("SELECT * FROM _schema.cpu")).status == 400
+    }
+}
+
+/// An anchor that was removed after the query found it.
+priv layer AnchorGone(path: str): Anchors {
+    fn resolve(_database: str, _measurement: str) -> Option<str> { .Some(path.clone()) }
+    fn is_complete(_database: str, _measurement: str) -> bool { false }
+}
+
+test "each table has its own anchor, also below a directory with a quote" {
+    provide { std.sys.Host, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = "${dir.path()}/it's"
+        std.sys.Fs.create_dir_mode(d, 0o700)?
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        let e = engine_of(db)
+        put(d, db, "default/cpu/2024/01/01/00/a.parquet", "SELECT 1 AS n")?
+        put(d, db, "default/mem/2024/01/01/00/a.parquet", "SELECT 2 AS n")?
+        put(d, db, "_schema/default/cpu.parquet", "SELECT 'x' AS only_cpu, 1 AS n LIMIT 0")?
+        put(d, db, "_schema/default/mem.parquet", "SELECT 'x' AS only_mem, 1 AS n LIMIT 0")?
+        let r = result_of(ask(d, e, "", sql_body("SELECT * FROM cpu, mem")))
+        assert r.starts_with("\"columns\":[\"only_cpu\",\"n\",\"only_mem\",\"n\"]") && r.contains("\"data\":[[null,1,null,2]]")
+        // Removed between the lookup and the read: to be tried again, not an empty answer.
+        provide { auth.Access.ByToken, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$d/data" }]) } {
+            provide { AnchorGone("${storage_root()}_schema/default/gone.parquet") } {
+                let .Some(req) = server.Request.parse("POST /api/v1/query HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n", sql_body("SELECT * FROM cpu")) else { fail std.NotFound {} }
+                defer req.release()
+                req.caller = .AuthOff
+                req.route_id = QUERY
+                assert handle(e, mut req).status == 503
+            }
+        }
+        // A store that cannot answer: no anchor.
+        provide { storage.Storage.Local([]) } { provide { Anchors.Stored(true) } { assert Anchors.resolve("default", "cpu") is .None } }
     }
 }
