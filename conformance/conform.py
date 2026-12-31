@@ -17,7 +17,7 @@ import tempfile, threading, time, tomllib, zlib
 from pathlib import Path
 
 from formats import arrow_schema, arrow_stream, compact, mp_encode, mp_spans
-from prom import prometheus, without_arcx
+from prom import metrics_json, prometheus
 
 HERE = Path(__file__).resolve().parent
 REFERENCE = "047188b2"
@@ -93,6 +93,7 @@ KINDS = {
     "sql_local": _clock(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d" + _FRAC + re.escape(ZONE_OFFSET)),
     "go_duration": _duration,
     "uptime": _number(1e-6, NOW_SLACK),
+    "gc_time": lambda v, *a: v == "1970-01-01T00:00:00Z" or KINDS["now_s"](v, *a),        # the epoch: never
     "int": lambda v, raw, *_: bool(re.fullmatch(r"[1-9]\d*", raw)),         # 0 is never masked
     "int0": lambda v, raw, *_: bool(re.fullmatch(r"0|[1-9]\d*", raw)),      # for what a runtime may not have
     "number0": lambda v, raw, *_: bool(_NUM.fullmatch(raw)) and float(raw) >= 0,
@@ -195,7 +196,7 @@ def normalise_json(text, rules, clock=None):
     return "".join(parts) + text[at:]
 
 
-def decode_binary(headers, body, rules, clock, rig=None):
+def decode_binary(headers, body, rules, clock, rig=None, polls=0):
     """Readable text of a MessagePack or Arrow answer, and for MessagePack the
     bytes with masked values cut out: how a value is encoded matters too."""
     content_type = headers.get("content-type")
@@ -204,7 +205,7 @@ def decode_binary(headers, body, rules, clock, rig=None):
     if content_type == "application/vnd.apache.arrow.stream":
         return {"arrow": compact(arrow_stream(body))}
     if content_type and content_type.startswith("text/plain; version=0.0.4"):
-        return {"body": prometheus(body.decode())}
+        return {"body": prometheus(body.decode(), polls)}
     if content_type != "application/msgpack":
         return None
     value, spans = mp_spans(body)
@@ -345,13 +346,14 @@ class Engine:
                                          stdout=log, stderr=log, start_new_session=True, umask=0o022)
         with LIVE_LOCK:
             LIVE.add(self)
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
+        end, self.polls = time.monotonic() + timeout, 0        # polls: /ready answers before the 200 one
+        while (left := end - time.monotonic()) > 0:
             if self.proc.poll() is not None:
                 raise OSError(f"server exited with {self.proc.returncode} at startup: {self.log_tail()}")
             try:
-                if http(self.port, "GET", "/ready", {}, b"", 2).status == 200:
+                if http(self.port, "GET", "/ready", {}, b"", left).status == 200:
                     return self
+                self.polls += 1
             except (OSError, ValueError):
                 pass
             time.sleep(0.03)
@@ -438,16 +440,19 @@ WAL_FILE = re.compile(r"arc-(\d{8}_\d{6})\.\d{9}\.wal")
 
 
 def wal_files(rig, clock):
-    """What is in the default WAL directory. Contents are not compared: the
-    other engine has to recover them instead."""
+    """The default WAL directory and what is in it. Of a log only this is
+    compared: does it hold more than a header. The other engine has to recover
+    its rows instead, which needs --go."""
     def name(f):
         m = WAL_FILE.fullmatch(f.name)
         with contextlib.suppress(ValueError):
             if m and clock.near(datetime.datetime.strptime(m[1] + "+0000", "%Y%m%d_%H%M%S%z").timestamp()):
                 return "arc-<opened>.wal"
         return f.name
-    return sorted([name(f), f"{f.stat().st_mode & 0o7777:o}", "" if f.suffix == ".wal" else f.stat().st_size]
-                  for f in (Path(rig) / "data/wal").iterdir())
+    root = Path(rig) / "data/wal"
+    size = lambda f: f.stat().st_size if f.suffix != ".wal" else "entries" if f.stat().st_size > 32 else "no entries"
+    return [[".", f"{root.stat().st_mode & 0o7777:o}", ""]] + sorted(
+        [name(f), f"{f.stat().st_mode & 0o7777:o}", size(f)] for f in root.iterdir())
 
 
 def rig_problems(rig, wal=False):
@@ -482,14 +487,13 @@ def database(path, tables):
 
 
 def parquet_sizes(rig):
-    """The size of each data file, and of each measurement's files together."""
-    root, sizes, totals = Path(rig) / "data/arc", set(), {}
+    """The size of each measurement's data files together."""
+    root, totals = Path(rig) / "data/arc", {}
     for p in root.rglob("*.parquet"):
         if "_schema" not in p.parts:
             size, table = p.stat().st_size, p.relative_to(root).parts[:2]
-            sizes.add(size)
             totals[table] = totals.get(table, 0) + size
-    return sizes | set(totals.values())
+    return set(totals.values())
 
 
 def snapshot(root, cli, clock=None):
@@ -567,6 +571,9 @@ def load_cases(patterns):
             for s in c["step"] + c.get("cross", []):
                 if set(s) - STEP_KEYS:
                     sys.exit(f"{where}: unknown step keys {sorted(set(s) - STEP_KEYS)}")
+                up = s.get("upload", {"text": ""})
+                if set(up) - {"text", "path", "field", "name"} or len({"text", "path"} & set(up)) != 1:
+                    sys.exit(f"{where}: upload takes text or path, and field and name")
                 for kind in s.get("normalise", {}).values():
                     if not isinstance(kind, list) and kind.partition("+")[0] not in {**KINDS, **ANY}:
                         sys.exit(f"{where}: unknown normaliser {kind}")
@@ -604,7 +611,7 @@ def build_request(step):
         body = step["body"].encode()
     if "upload" in step:                            # the body so far is not used
         up = step["upload"]
-        data = (HERE / "files" / up["path"]).read_bytes() if "path" in up else up["text"].strip("\n").encode()
+        data = (HERE / "files" / up["path"]).read_bytes() if "path" in up else up["text"].encode()
         data = gzip_stored(data) if step.get("gzip") else data
         name = up.get("name", "upload")
         head = (f'--conformance\r\nContent-Disposition: form-data; name="{up.get("field", "file")}"'
@@ -666,7 +673,9 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
             continue
         clock = Clock(since=since, sizes=parquet_sizes(rig))
         try:
-            body_rec = decode_binary(dict(r.headers), r.body, step.get("normalise", {}), clock, str(rig))
+            body_rec = decode_binary(dict(r.headers), r.body, step.get("normalise", {}), clock, str(rig), engine.polls)
+            if body_rec is None and re.match(r"/(api/v1/)?metrics\b", path):
+                body_rec = {"body": metrics_json(r.body.decode(), engine.polls)}
         except Exception as e:                      # any damage at all: this case fails, not the run
             body_rec = {"unreadable": f"{type(e).__name__}: {e}"}
             if strict:
@@ -674,8 +683,6 @@ def run_steps(engine, steps, variables, rig, strict, since=None):
         body_rec = body_rec or text_or_b64("body", r.body)
         if "body" in body_rec:
             text = body_rec["body"].replace(str(rig), "${rig}")
-            if re.match(r"/(api/v1/)?metrics\b", path):
-                text = without_arcx(text)
             for name, path_ in step.get("capture", {}).items():
                 try:
                     v = json.loads(text)
@@ -740,7 +747,7 @@ def copy_data(src, dst, db):
     if (src / "arc").is_dir():
         shutil.copytree(src / "arc", Path(dst) / "arc")
     for f in src.glob("wal/*.wal"):
-        (Path(dst) / "wal").mkdir(parents=True, exist_ok=True)
+        (Path(dst) / "wal").mkdir(0o700, parents=True, exist_ok=True)
         shutil.copy2(f, Path(dst) / "wal")
     for f in src.glob("arc.db*") if db else ():
         Path(dst).mkdir(parents=True, exist_ok=True)

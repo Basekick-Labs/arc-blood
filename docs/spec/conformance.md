@@ -18,12 +18,12 @@ A unit's behaviour counts as ported when its cases are marked `pass` and `confor
 | Arrow answer | field names, types, nullability, every dictionary as it is sent, metadata, batch sizes, null counts and every value (`arrow`); a message that other readers would refuse as invalid FlatBuffers fails | padding, the bytes under a null, FlatBuffers layout; the values in zstd answers, which Python cannot read (codec, null counts and uncompressed buffer sizes are compared); how an LZ4 answer is cut into LZ4 blocks |
 | Files under `data/arc` | names, with a flush time that is about now; modes; directories, empty ones too; the text of files that are not Parquet | `_arc_write_check/`; what a server had written when a case ends with a kill (it is compared after recovery) |
 | Parquet | schema, rows in file order, compression, per-column statistics and null counts, row groups, key-value metadata, the fields inside `ARROW:schema` | column order in data files; `created_by`, format version and encodings are notes, shown with `-v` |
-| `data/wal`, with `ARC_WAL_ENABLED` | names, modes and the size of the reserve file, after the last stop | the bytes of a log; the other engine must recover its rows instead |
+| `data/wal`, with `ARC_WAL_ENABLED` | names, modes and the size of the reserve file, after the last stop; whether a log has entries | the bytes of a log. That Go Arc can read the engine's log is checked only with `--go`, so not in CI |
 | `arc.db` | mode 0600; for tables a case names in `db`: columns, indexes, AUTOINCREMENT and rows | tables no case names |
 | The rest of the working directory | no file that Go Arc does not leave, no file with the admin token in it (the log included), no process left behind | contents, such as `.tmp/` |
 | Reading each other's data | the engine under test on Go's directory, and that directory afterwards; Go on the engine's directory when `--go` is given | |
 
-A mask applies only to a value of the right form and range. Clocks must be within 15 minutes of now, plus a declared offset for expiry. Servers run in the zone `Asia/Kolkata`, so a local clock shows. A time that was already stored in Go's directory is compared exactly. A file size must be that of one of the engine's own Parquet files, or of one measurement's files together.
+A mask applies only to a value of the right form and range. Clocks must be within 15 minutes of now, plus a declared offset for expiry. Servers run in the zone `Asia/Kolkata`, so a local clock shows. A time that was already stored in Go's directory is compared exactly. A file size must be that of one measurement's own Parquet files together.
 
 Known blind spots: a constant `execution_time_ms`, slow answers, fractions cut to milliseconds when Go's have more digits, panics that only reach the log, and connection reuse (every request has its own connection).
 
@@ -33,7 +33,7 @@ Wording that comes from Go's runtime or a library may differ when the owning uni
 
 1. Read `ARC_*` environment variables as Go does: prefix `ARC_`, dots to underscores (`internal/config/config.go:1437`).
 2. Use the relative path defaults, from the working directory: `./data/arc`, `./data/arc.db`, `./.tmp` (`config.go:2902`, `:2992`, `:2894`). The harness sets no path, so each case is isolated by its directory.
-3. Answer `GET /ready` with 200 within 30 s of the start.
+3. Answer `GET /ready` with 200 within 30 s of the start. Other answers before that are allowed; the harness takes them out of the HTTP metrics.
 4. Install `ARC_AUTH_BOOTSTRAP_TOKEN` as the admin token, id 1 (`cmd/arc/main.go:1916`).
 5. On SIGTERM flush what it buffered and exit with status 0 within 45 s, leaving no child process. Death by the signal itself is not a clean stop.
 
@@ -45,7 +45,7 @@ Until config and auth exist, almost every case stays `todo`: the bootstrap token
 - **Recorded answers are the default**, so contributors and CI need no Go toolchain. `--live` and `--reference` check the recordings themselves.
 - **Text comparison, not parsed JSON.** Go writes `fiber.Map` members in alphabetical order and structs in field order; parsing would hide that. When only the text differs the report says so.
 - **A separate HTTP client.** Python's drops trailers and tidies paths.
-- **Everything on disk is compared in every case**, so a request that is refused but still takes effect is noticed.
+- **Everything on disk is compared**, except after a case that ends with a kill, so a request that is refused but still takes effect is noticed.
 - **DuckDB CLI as the neutral Parquet reader**, with values cast to text, because its JSON output rounds decimals and large integers.
 
 ## Behaviour the recordings pinned (*observed*)
