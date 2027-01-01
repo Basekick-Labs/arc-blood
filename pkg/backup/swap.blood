@@ -35,6 +35,9 @@ pub struct Journal {
     pub changes: Vec<Change>
     /// The directories that the exchange makes, the upper ones first. [[swap]] fills this in.
     pub made: Vec<str> = []
+    /// The file of `auth.db_path`, when its `arc.db` is restored too. The new one is beside it as [[RESTORING_SUFFIX]], and waits for the next start
+    /// once all files are in their places. The journal on the disk says only that there is one: the directory can have another path at the next start.
+    pub db: Option<str> = .None
 }
 
 /// `begun`: the journal is or could be there, so nothing may use the files until the next start. Otherwise the old files
@@ -131,7 +134,9 @@ priv fn remove_made(root: str, j: Journal) needs { std.sys.Fs } {
 /// Refuses an exchange that could begin but not be completed: then the server would not start any more.
 priv fn check_changes(root: str, j: Journal, body: Vec<u8>) needs { std.sys.Fs } fails { SwapFailed } {
     // A line break in a name, for example.
-    if decode_journal(body) != .Some(j.clone()) { fail SwapFailed { text: "the journal of the restore cannot hold its name or the name of a file", begun: false } }
+    let read = decode_journal(body)
+    if read is .Some(r) && r.db is .Some(_) { read = .Some(Journal { db: j.db.clone(), ..r.clone() }) }
+    if read != .Some(j.clone()) { fail SwapFailed { text: "the journal of the restore cannot hold its name or the name of a file", begun: false } }
     let keys: Set<str> = Set.new()
     for c in j.changes { let _ = keys.insert(c.key.clone()) }
     if keys.len() != j.changes.len() { fail SwapFailed { text: "a file is in the list of the restore twice", begun: false } }
@@ -223,7 +228,8 @@ priv fn tidy(root: str) needs { std.sys.Fs, std.Log } {
 
 /// For the start of the server, before anything reads the files: completes an exchange that was cut off, or takes
 /// it back when the operator asks for that. Fails when that is not possible; then the server must not start.
-pub fn settle_swap(root: str) -> Unfinished needs { std.sys.Fs, std.Log } fails { SwapFailed } {
+/// `db`: the file of `auth.db_path`, with links resolved.
+pub fn settle_swap(root: str, db: str = "") -> Unfinished needs { std.sys.Fs, std.Log } fails { SwapFailed } {
     let first: Option<Vec<u8>> = .None
     let second: Option<Vec<u8>> = .None
     let undo = false
@@ -252,6 +258,10 @@ pub fn settle_swap(root: str) -> Unfinished needs { std.sys.Fs, std.Log } fails 
         .Some(j) => j
         .None => fail SwapFailed { text: "both copies of the journal of a restore are damaged: $root$STATE_DIR/$JOURNAL and $root$OLD_DIR/$JOURNAL", begun: true }
     } }
+    if j.db is .Some(_) {
+        if db.is_empty() { fail SwapFailed { text: "arc.db belongs to this restore, and its place is not known", begun: true } }
+        j.db = .Some(db.clone())
+    }
     if undo { take_back(root, j)? } else { complete(root, j)? }
     end_swap(root)?
     if undo { .TakenBack(j) } else { .Completed(j) }
@@ -270,6 +280,9 @@ priv fn has_moved(root: str, j: Journal) -> bool needs { std.sys.Fs } fails { st
 priv fn complete(root: str, j: Journal) needs { std.sys.Fs } fails { SwapFailed } {
     try {
         let (sources, targets): (Set<str>, Set<str>) = (Set.new(), Set.new())
+        if j.db is .Some(db) && kind_of("$db$RESTORING_SUFFIX")? is .None && kind_of("$db$STAGED_SUFFIX")? is .None {
+            fail SwapFailed { text: "$db$RESTORING_SUFFIX is missing, the arc.db that belongs to the restored files. Copy $DB_FILE of the backup ${j.backup_id} there", begun: true }
+        }
         // All of them before the first is moved.
         for n in 0..j.changes.len() {
             let c = j.changes[n]
@@ -305,6 +318,8 @@ priv fn complete(root: str, j: Journal) needs { std.sys.Fs } fails { SwapFailed 
         }
         // Not `_restore_staging/`: a name that comes back there is a second one, or is removed with the rest.
         for d in targets.items_view() { sync_dir(d)? }
+        // Last, and while the journal is there: no start may find the one without the other.
+        if j.db is .Some(db) { put_in_waiting(db)? }
     } catch { std.sys.IoError { kind, path, .. } => fail io_failed(std.sys.IoError { kind, path }, true), SwapFailed { text, begun } => fail SwapFailed { text: "$text. To take the restore back instead, create the empty file $root$STATE_DIR/$UNDO and start again", begun } }
 }
 
@@ -342,6 +357,7 @@ priv fn take_back(root: str, j: Journal) needs { std.sys.Fs } fails { SwapFailed
             std.sys.Fs.rename(old_path(root, n), "$root${c.key}")?
         }
         for d in sources.items_view() { sync_dir(d)? }
+        if j.db is .Some(db) { take_from_waiting(db)? }
         remove_made(root, j)
     } catch { std.sys.IoError { kind, path, .. } => fail io_failed(std.sys.IoError { kind, path }, true), SwapFailed { text, begun } => fail SwapFailed { text, begun } }
 }
@@ -366,7 +382,9 @@ priv fn lost(root: str, key: str, what: str) -> SwapFailed { SwapFailed { text: 
 /// One line for each change, after the checksum of all that follows.
 fn encode_journal(j: Journal) -> Vec<u8> {
     let body = ""
-    body.push("1 ${j.changes.len()} ${j.made.len()} ${j.backup_id}\n")
+    // A program that does not know about `arc.db` must not go on without it.
+    let version = if j.db is .Some(_) { "2" } else { "1" }
+    body.push("$version ${j.changes.len()} ${j.made.len()} ${j.backup_id}\n")
     for c in j.changes {
         let new = if c.new is .Some(size) { "$size" } else { "-" }
         body.push("$new ${if c.old { "old" } else { "-" }} ${c.key}\n")
@@ -388,7 +406,7 @@ fn decode_journal(bytes: Vec<u8>) -> Option<Journal> {
     let .Some((dirs, id)) = cut_word(rest) else { return .None }
     let (count, dirs): (Option<u64>, Option<u64>) = (try std.num.parse_u64(count), try std.num.parse_u64(dirs))
     let (.Some(count), .Some(dirs)) = (count, dirs) else { return .None }
-    if version != "1" || count > lines.len() || dirs > lines.len() || count + dirs != lines.len() - 2 { return .None }
+    if version != "1" && version != "2" || count > lines.len() || dirs > lines.len() || count + dirs != lines.len() - 2 { return .None }
     let out: Vec<Change> = []
     for i in 1..count + 1 {
         let .Some((new, rest)) = cut_word(lines[i]) else { return .None }
@@ -403,8 +421,10 @@ fn decode_journal(bytes: Vec<u8>) -> Option<Journal> {
         out.push(Change { key, new: size, old: old == "old" })
     }
     let made = lines[count + 1..lines.len() - 1].to_vec()
+    // Whoever needs the path fills it in.
+    let db: Option<str> = if version == "2" { .Some("") } else { .None }
     if made.any({ d => (try storage.validate_key(d)) is .Err(_) }) { return .None }
-    .Some(Journal { backup_id: id, changes: out, made })
+    .Some(Journal { backup_id: id, changes: out, made, db })
 }
 
 priv fn cut_word(line: str) -> Option<(str, str)> {

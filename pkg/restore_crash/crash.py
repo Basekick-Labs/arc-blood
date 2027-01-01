@@ -10,7 +10,7 @@ stopped, and nothing of the restore is left. The same when that start is killed 
 back. When the restore starts, a compaction and a row delete are cut off. EVERY: only each such call, to save time.
 A kill does not lose what the system holds in memory: `pkg/backup/swap_power_tests.blood` simulates a power loss.
 """
-import collections, hashlib, json, os, shutil, signal, subprocess, sys, tempfile
+import collections, hashlib, json, os, shutil, signal, sqlite3, subprocess, sys, tempfile
 
 BIN = os.path.abspath(sys.argv[1])
 EVERY = int(sys.argv[2]) if len(sys.argv) > 2 else 1
@@ -45,6 +45,7 @@ def make(seed):
             entries.append({'path': os.path.relpath(f'{d}/{n}', kept), 'sha256': hashlib.sha256(body).hexdigest(), 'size_bytes': len(body), 'database': 'db'})
     put(f'{seed}/backups/{ID}/manifest-files.json', {'version': 1, 'from_cluster_manifest': False, 'files': entries})
     put(f'{seed}/backups/{ID}/manifest.json', {'backup_id': ID, 'total_files': len(entries), 'databases': [{'name': 'db', 'file_count': len(entries)}]})
+    arc_db(f'{seed}/backups/{ID}/metadata/arc.db', 'restored'); arc_db(f'{seed}/db/arc.db', 'current')
     os.makedirs(f'{data}/{HOUR}')
     for n in 'a', 'b', 'c', 'same': shutil.copy(f'{kept}/{HOUR}/{n}.parquet', f'{data}/{HOUR}/{n}.parquet')
     # After the backup: `a` and `b` were compacted, one row of `c` was deleted, and both were cut off before the old files were gone.
@@ -57,8 +58,24 @@ def make(seed):
     note = hashlib.sha256(f'{HOUR}/gone.parquet'.encode()).hexdigest()[:32]
     put(f'{data}/_delete_retired/{note}.json', {'v': 1, 'at': AT, 'path': f'{HOUR}/gone.parquet', 'replaced_by': ''})
 
+def arc_db(path, name):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    db = sqlite3.connect(path)
+    db.execute('CREATE TABLE api_tokens (id INTEGER PRIMARY KEY, name TEXT, token_hash TEXT, permissions TEXT, expires_at TIMESTAMP, enabled INTEGER)')
+    db.execute("INSERT INTO api_tokens(name, token_hash, permissions, enabled) VALUES (?, 'h', 'admin', 1)", (name,))
+    db.commit(); db.close()
+
+def whose(path):
+    """The token in it, or None without a file."""
+    if not os.path.exists(path): return None
+    db = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+    try: return db.execute('SELECT group_concat(name) FROM api_tokens').fetchone()[0]
+    finally: db.close()
+
 def run(root, at, *args):
-    p = subprocess.run([BIN, root, *args], env={**os.environ, 'CRASH_AT': str(at)}, capture_output=True, text=True, timeout=120)
+    """With `replace`, `arc.db` is restored too. A start always looks for one that waits."""
+    own = '' if 'append' in args else f'{root}/db/arc.db'
+    p = subprocess.run([BIN, root, *args], env={**os.environ, 'CRASH_AT': str(at), 'ARC_DB': own}, capture_output=True, text=True, timeout=120)
     return p.returncode, p.stdout, p.stderr
 
 def tree(root):
@@ -79,10 +96,15 @@ def table(root, name):
     return [int(x) for x in text.split()]
 
 def check_ends(root, before, after, seen, what):
+    """`arc.db` goes with the files: the one of the backup, or the one from before."""
     now = tree(root)
     left = [d for d in ('_restore_staging', '_restore_old', '_restore_state') if os.path.lexists(f'{root}/data/{d}')]
     assert not left, (what, 'left', left)
     assert now in (before, after), (what, 'a mixture', sorted(set(now) ^ set(before)), sorted(set(now) ^ set(after)))
+    want = 'restored' if now == after and what[0] == 'replace' else 'current'
+    assert whose(f'{root}/db/arc.db') == want, (what, 'arc.db', whose(f'{root}/db/arc.db'), want)
+    beside = sorted(n for n in os.listdir(f'{root}/db') if not n.startswith('arc.db.before-restore') and not n.endswith('unverified'))
+    assert beside == ['arc.db'] and whose(f'{root}/db/arc.db.before-restore') == ('current' if want == 'restored' else None), (what, 'beside arc.db', os.listdir(f'{root}/db'))
     seen['after' if now == after else 'before'] += 1
     return now == after
 
