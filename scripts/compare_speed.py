@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Compares the speed and memory of two Arc servers: Go Arc, and this port.
 
-    python3 -B scripts/compare_speed.py GO_BINARY PORT_BINARY --short          one to three minutes; checks only that the script works
+    python3 -B scripts/compare_speed.py GO_BINARY PORT_BINARY --short          a few minutes; checks only that the script works
     python3 -B scripts/compare_speed.py GO_BINARY PORT_BINARY --out DIR        the measurement; needs a machine that does nothing else
 
-Parts (--only start,write,import,query,s3): time of the start; line protocol and MessagePack with the write-ahead log off and
+Parts (see --only): time of the start; line protocol and MessagePack with the write-ahead log off and
 on; imports of CSV and Parquet; queries on local files and on S3 (SeaweedFS, scripts/fetch-seaweedfs.sh and fetch-httpfs.sh).
 
 What makes it fair:
@@ -12,12 +12,14 @@ What makes it fair:
 - Every round runs each server twice (`go`, `port`, `go again`, `port again`), and every other round backwards, never two at the
   same time. The difference between a server and itself is the noise; a smaller one between the two servers is none.
 - A time counts only when the server then has the right rows, in every column. Queries must give the right answer each time.
+- Both servers query the files of Go Arc. The parts `query-own` and `s3-own` give each the files that it wrote itself.
 - The first request with the token, which both servers check slowly on purpose, is made before the clock starts.
 - The clients prepare all requests before the clock starts. A warning says when their own processor time could be the limit.
 
 What is not the same, and has to be said with the results:
 - With the log off, "accepted" means only that the rows are in memory. "Until a query sees them" is the number that counts.
-- On macOS, the port syncs the directory of a new file with fsync, and Go Arc with a full flush to the drive, about 4 ms more.
+- `ingest.max_buffered_bytes` is the same number, but a row counts for more in the port, so Go Arc keeps up to twice the rows in
+  memory before it answers 503. When there were 503s, memory and "accepted" cannot be compared directly.
 - The port keeps a quarter of `ingest.flush_workers` for buffers that are old, and 512 MB of DuckDB's memory for imports. It
   ignores `ingest.shard_count`, and it reads a Parquet import with one thread of DuckDB.
 - On S3, Go Arc lets DuckDB fetch ahead in all files, and the port lets it trust its cache for files that never change.
@@ -33,6 +35,7 @@ Build the port with: blood build arc.main -o target/arc
 import argparse, contextlib, ctypes, hashlib, http.client, json, multiprocessing, os, platform, random, re, shutil, signal, socket, statistics, struct, subprocess, sys, tempfile, time
 from pathlib import Path
 
+if sys.version_info < (3, 12): sys.exit("This needs Python 3.12 or later.")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "conformance"))
 import formats, s3  # noqa: E402
@@ -88,11 +91,11 @@ class Server:
                 if self.ended(): raise SystemExit(f"{self.binary} ended at the start:\n{self.tail()}")
                 if time.perf_counter() - began > 60: raise SystemExit(f"{self.binary} is not ready after 60 s:\n{self.tail()}")
                 time.sleep(0.002)
+            self.started = time.perf_counter() - began
+            self.sql("SELECT 1")                    # the token is checked, and known from here on
         except BaseException:
             self.__exit__()
             raise
-        self.started = time.perf_counter() - began
-        self.sql("SELECT 1")                        # the token is checked, and known from here on
         return self
 
     def ended(self): return self.process.poll() is not None
@@ -229,12 +232,12 @@ def together(target, count, args, server):
 
 # Every column takes part, each in a sum with one that differs from row to row, so that values in the wrong row are found too.
 SUMS = f"""count(*), sum(idle)::BIGINT, sum(usage * 2 * idle)::BIGINT, sum(substr(host, 6)::INT * idle)::BIGINT, sum(substr(region, 9)::INT * idle)::BIGINT,
-    sum(substr(note, 14)::INT * idle)::BIGINT, sum(((epoch_us(time) - {BEGIN_US}) // 1000000) * idle)::BIGINT"""
+    sum(substr(note, 14)::INT * idle)::BIGINT, sum(((epoch_us(time) - {BEGIN_US}) // 1000000) * idle)::BIGINT, sum((epoch_us(time) % 1000000) * idle)::BIGINT"""
 
 
 def sums_of(rows):
     return [len(rows), sum(r[4] for r in rows), sum(int(r[3] * 2) * r[4] for r in rows), sum(int(r[1][5:]) * r[4] for r in rows), sum(int(r[2][8:]) * r[4] for r in rows),
-            sum(int(r[5][13:]) * r[4] for r in rows), sum((r[0] - BEGIN_US) // 1_000_000 * r[4] for r in rows)]
+            sum(int(r[5][13:]) * r[4] for r in rows), sum((r[0] - BEGIN_US) // 1_000_000 * r[4] for r in rows), sum(r[0] % 1_000_000 * r[4] for r in rows)]
 
 
 class Load:
@@ -259,9 +262,10 @@ class Load:
             if there == rows: break
             if there > rows or stored > accepted + 300: raise SystemExit(f"{server.binary}: {self.kind}: has {there} rows, not {rows}")
             time.sleep(0.1)
-        server.check(f"SELECT {SUMS} FROM bench.cpu", [sum(self.sums[n % len(self.sums)][k] for n in sent) for k in range(7)], self.kind)
+        _, peak, busy = server.uses()                                           # before the check, which costs much itself
+        server.check(f"SELECT {SUMS} FROM bench.cpu", [sum(self.sums[n % len(self.sums)][k] for n in sent) for k in range(8)], self.kind)
         times = sorted(t for d in done for t in d[0])
-        return {"rows/s until a query sees them": rows / stored, "rows/s accepted": rows / accepted, "request p50 ms": times[len(times) // 2] * 1000, "request p99 ms": times[len(times) * 99 // 100] * 1000, "sent again after 503": sum(d[1] for d in done)}, rows
+        return {"rows/s until a query sees them": rows / stored, "rows/s accepted": rows / accepted, "request p50 ms": times[len(times) // 2] * 1000, "request p99 ms": times[len(times) * 99 // 100] * 1000, "sent again after 503": sum(d[1] for d in done), "memory peak MB": peak, "processor time for a million rows s": busy / (rows / 1e6)}
 
 
 def part_write(o, run):
@@ -271,10 +275,9 @@ def part_write(o, run):
         for wal in ("off", "on"):
             def one(name, binary, home):
                 with Server(binary, home, ARC_WAL_ENABLED=str(wal == "on").lower()) as server:
-                    out, rows = load.send(server, o.clients, seconds=o.seconds)
-                    _, peak, busy = server.uses()
+                    out = load.send(server, o.clients, seconds=o.seconds)
                     time.sleep(o.settle)
-                    return out | {"memory peak MB": peak, f"memory {o.settle} s later MB": server.uses()[0], "processor time for a million rows s": busy / (rows / 1e6)}
+                    return out | {f"memory {o.settle} s after the check MB": server.uses()[0]}
             run(f"{kind}, log {wal}", one)
 
 
@@ -380,15 +383,15 @@ def ask_all(o, server, answers):
             elif data_of(body) != same: raise SystemExit(f"{server.binary}: {name}: two answers that differ")
         digest = hashlib.sha256(json.dumps(first, default=str).encode()).hexdigest()
         if not first or not first[0] or answers.setdefault(name, digest) != digest: raise SystemExit(f"{server.binary}: another answer to: {name}: {str(first)[:400]}")
-        if not kind and " rows as " not in name: asked.append((json.dumps({"sql": sql}).encode(), same))
+        if name.startswith("one h") and name != OPEN: asked.append((json.dumps({"sql": sql}).encode(), same))
         return statistics.median(times[1:])
 
     mine = queries(o)
     last = mine.pop(OPEN)
     out = {f"{name} ms": ask(name, *q, o.repeats) for name, q in mine.items()}
-    done, _, took = together(asker, o.clients, lambda k: (asked, o.repeats * len(asked)), server)
+    done, _, took = together(asker, o.clients, lambda k: (asked, o.repeats * 40), server)       # only small ones: the large ones measure DuckDB
     _, peak, busy = server.uses()
-    out |= {f"queries/s of {o.clients} clients": sum(d[0] for d in done) / took, "memory peak MB": peak, "processor time s": busy}
+    out |= {f"small queries/s of {o.clients} clients": sum(d[0] for d in done) / took, "memory peak MB": peak, "processor time s": busy}
     return out | {f"not in the lines above: {OPEN} ms": ask(OPEN, *last, min(3, o.repeats))}
 
 
@@ -413,27 +416,36 @@ def files_of(o):
     return o.stored
 
 
-def part_query(o, run):
-    stored, answers = files_of(o), {}
-    for title, of in (("queries, each on its own files", lambda name: name), ("queries, both on the files of Go", lambda name: "go")):
-        def one(name, binary, home):
-            clone(stored[of(name.split()[0])], home / "data/arc")
-            with Server(binary, home) as server: out = ask_all(o, server, answers)
-            return out
-        run(title, one)
+def part_query(o, run, own=False):
+    stored = files_of(o)
+
+    def one(name, binary, home):
+        clone(stored[name.split()[0] if own else "go"], home / "data/arc")
+        with Server(binary, home) as server: return ask_all(o, server, o.answers)
+    run("queries, " + ("each on its own files" if own else "both on the files of Go"), one)
 
 
-def part_s3(o, run):
-    stored, answers, buckets = files_of(o), {}, {}
-    for name, files in stored.items():
-        buckets[name] = s3.Bucket(free_port, "arc")
-        for f in files.rglob("*.parquet"): buckets[name].call("PUT", f"arc/{f.relative_to(files)}", f.read_bytes())
-    for title, of in (("queries on S3 (SeaweedFS on this machine), each on its own files", lambda name: name), ("queries on S3 (SeaweedFS on this machine), both on the files of Go", lambda name: "go")):
-        def one(name, binary, home):
-            with Server(binary, home, **buckets[of(name.split()[0])].env) as server: out = ask_all(o, server, answers)
-            s3.keep_extensions(home)
-            return out
-        run(title, one)
+def drained():
+    """Waits until the closed connections of the run before are gone: they use up the ports of the machine, for at most a minute."""
+    for _ in range(90):
+        if subprocess.run(["netstat", "-an"], capture_output=True, text=True).stdout.count("TIME_WAIT") < 1000: return
+        time.sleep(1)
+
+
+def part_s3(o, run, own=False):
+    stored = files_of(o)
+    if not hasattr(o, "buckets"): o.buckets = {}
+    for name in ("go", "port") if own else ("go",):
+        if name in o.buckets: continue
+        o.buckets[name] = s3.Bucket(free_port, "arc")
+        for f in stored[name].rglob("*.parquet"): o.buckets[name].call("PUT", f"arc/{f.relative_to(stored[name])}", f.read_bytes())
+
+    def one(name, binary, home):
+        drained()
+        with Server(binary, home, **o.buckets[name.split()[0] if own else "go"].env) as server: out = ask_all(o, server, o.answers)
+        s3.keep_extensions(home)
+        return out
+    run("queries on S3 (SeaweedFS on this machine), " + ("each on its own files" if own else "both on the files of Go"), one)
 
 
 def part_start(o, run):
@@ -450,6 +462,12 @@ def part_start(o, run):
             began = time.perf_counter()
         return out | {"stop ms": (time.perf_counter() - began) * 1000}
     run("start", one)
+
+
+PARTS = {
+    "start": part_start, "write": part_write, "import": part_import, "query": part_query, "s3": part_s3,
+    "query-own": lambda o, run: part_query(o, run, True), "s3-own": lambda o, run: part_s3(o, run, True),
+}
 
 
 # --- rounds and the report
@@ -477,10 +495,10 @@ def report(o, results):
             if not any(both["go"] + both["port"]): continue
             noise = max(abs(mid[n] - mid[n + " again"]) / (min(mid[n], mid[n + " again"]) or 1) for n in ("go", "port"))
             apart = abs(go - port) / (min(go, port) or 1)
-            clear = apart > noise and rank_test(both["go"], both["port"]) > 2.58       # 99 %
+            clear = apart > noise and rank_test(both["go"], both["port"]) > 3.3        # 99.9 %: with this many lines, 99 % would call one of them by chance
             better = "port" if (port > go) == bool(HIGHER.search(metric)) else "Go"
             cells = [f"{show(m)} ({show(min(both[n]))} to {show(max(both[n]))})" for n, m in (("go", go), ("port", port))]
-            lines.append(f"| {metric} | {cells[0]} | {cells[1]} | {f'{port / go:.2f}' if go else ''} | {noise * 100:.0f} % | {'' if o.short else better + ' better' if clear else 'no clear difference'} |")
+            lines.append(f"| {metric} | {cells[0]} | {cells[1]} | {f'{port / go:.3g}' if go else ''} | {noise * 100:.0f} % | {'' if o.short else better + ' better' if clear else 'no clear difference'} |")
     return "\n".join(lines) + "\n"
 
 
@@ -499,26 +517,31 @@ def main():
     a.add_argument("go")
     a.add_argument("port")
     a.add_argument("--short", action="store_true", help="little data and one round: checks only the script")
-    a.add_argument("--only", default="start,write,import,query,s3")
+    a.add_argument("--only", help="some of " + ", ".join(PARTS) + "; without it, the first five, or all with --short")
     a.add_argument("--rounds", type=int, default=6, help="an even number, so that each server is first as often as the other")
-    a.add_argument("--seconds", type=int, default=30, help="how long the clients write in each run")
+    a.add_argument("--seconds", type=int, default=20, help="how long the clients write in each run")
     a.add_argument("--clients", type=int, default=8)
     a.add_argument("--out", help="a directory for speed.md and speed.json, written again after each run")
+    a.add_argument("--buffered", default=SETTINGS["ingest.max_buffered_bytes"], help="ingest.max_buffered_bytes; a small value shows whether answers of 503 work")
     a.add_argument("--busy", action="store_true", help="measure although the machine has other work")
     o = a.parse_args()
+    SETTINGS["ingest.max_buffered_bytes"] = o.buffered
     o.binaries = {"go": os.path.abspath(o.go), "port": os.path.abspath(o.port)}
     o.bodies, o.rows, o.requests, o.import_rows, o.repeats, o.settle = (20, 2000, 60, 200_000, 2, 0) if o.short else (200, 5000, 4000, 10_000_000, 9, 5)
     if o.short: o.rounds, o.clients, o.seconds = 1, 4, 1
-    parts = o.only.split(",")
-    if set(parts) - {"start", "write", "import", "query", "s3"}: a.error("--only takes start, write, import, query and s3")
+    parts = o.only.split(",") if o.only else list(PARTS)[:None if o.short else 5]
+    if o.out and not o.short and (Path(o.out) / "speed.json").exists(): a.error("--out has results already: name a new directory")
+    if set(parts) - set(PARTS): a.error("--only takes " + ", ".join(PARTS))
     load = os.getloadavg()[0]
     if o.short: log("SHORT MODE: this checks only the script. Its numbers say nothing about the servers.")
     elif load > CPUS / 8 and not o.busy: raise SystemExit(f"The load of this machine is {load:.1f}. Measure when it does nothing else, or say --busy.")
     elif o.rounds % 2: a.error("--rounds takes an even number")
     if not o.short and shutil.disk_usage(tempfile.gettempdir()).free < 40e9: raise SystemExit("This needs 40 GB of free disk space.")
     # Otherwise these end only this process, and leave a server and the store behind.
-    for s in (signal.SIGTERM, signal.SIGHUP): signal.signal(s, lambda *_: sys.exit("stopped by a signal"))
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(s) != signal.SIG_IGN: signal.signal(s, lambda *_: sys.exit("stopped by a signal"))
     if platform.system() == "Darwin": subprocess.Popen(["caffeinate", "-i", "-s", "-w", str(os.getpid())])      # ends with this process
+    o.answers = {}
     o.about = [f"{platform.platform()}, {CPUS} CPUs, load {load:.1f} at the start", f"{o.rounds} rounds of 4 runs, {o.clients} clients, {o.seconds} s of writing in each run"]
     log(o.about[0])
     began, results = time.monotonic(), {}
@@ -548,7 +571,7 @@ def main():
 
         for part in parts:
             log(part)
-            {"start": part_start, "write": part_write, "import": part_import, "query": part_query, "s3": part_s3}[part](o, run)
+            PARTS[part](o, run)
     log("\n" + report(o, results))
     if o.short: log("SHORT MODE: this checked only the script. Its numbers say nothing about the servers.")
 
