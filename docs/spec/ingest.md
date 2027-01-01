@@ -34,6 +34,7 @@ All bodies are `{"error": "<text>"}` unless noted. The first failing check answe
 | 3 | `x-arc-wait` on `/write` or `/api/v2/write` | 400 `x-arc-wait is supported only on /api/v1/write/msgpack and /api/v1/write/line-protocol; nothing was written` |
 | 3 | native route, value is not `visible` | 400 `invalid x-arc-wait value: the only value is "visible"; nothing was written` |
 | 3 | native route, feature off (default) | 403 `x-arc-wait is disabled. Set ingest.wait_visible_enabled=true in arc.toml to enable it; nothing was written` |
+| 3 | native route, `visible`, feature on | goes on; section 4b |
 | 4 | database name | 400 `invalid database name: must start with a letter and contain only alphanumeric characters, underscores, or hyphens (max 64 characters)` |
 | 4 | Iceberg warehouse directory (read) | 400 `database name "x" is reserved for the Iceberg warehouse` |
 | 5 | precision | 400 `invalid precision "m": must be ns, us, ms, or s` |
@@ -167,6 +168,29 @@ After a power loss `durable` is meant to hold too, because the answer waits for 
 While the disk is full, `durable` refuses writes and keeps every acknowledged row; when there is space again it takes writes, and the maintenance or the next start replays what could not be stored. The script checks that as well, with `FULL=1`. **[run]** With the WAL off, writes are accepted while the disk is full, and their rows are lost when the flush fails: an error in the log for each flush, and `arc_buffer_records_dropped_total` and `arc_buffer_flush_failures_total` count them. **[run]** The gate in `wal.md`, section 6, refuses writes before that point. What it cannot do is written there.
 
 A store call that was given up and still puts its file in place after the replay began can double rows; on S3 only without an intent, see above.
+
+## 4b. Writes that wait until their rows are visible (`waiting.blood`) **[run]**
+
+`x-arc-wait: visible` on `/api/v1/write/line-protocol` and `/api/v1/write/msgpack`, with `ingest.wait_visible_enabled = true`. Without the header nothing changes.
+
+| What came of it | Answer |
+|---|---|
+| every row is in a stored file that the next query lists; or there were no rows | 204, `X-Arc-Visible: true` |
+| 20 s are over; the server stops | 202, `timeout`; `shutdown`, at once |
+| a flush failed, and the log has its rows | 202, `flush_failed_wal_replay` |
+| a flush failed, and the log does not have `rows_at_risk` of them | 500, `flush_failed_rows_at_risk` |
+| the data is on S3 | 202, `storage_not_confirmable`, after the wait |
+| the numbers of taken and stored rows do not fit together | 202, `not_confirmed` |
+| only some rows were taken | the usual 400 or 500 with `partial_write` or `write_stopped`; nobody waits |
+| 1,024 wait already | 503, `wait_visible_busy`, `Retry-After: 5`; nothing was written, and other writes go on |
+
+- All but the first and the last have `X-Arc-Visible: false` and the reason in `X-Arc-Visible-Reason`; 202 and 500 say it in the body too. Any other refusal of the write has neither header.
+- **Order**: the header's value and the setting come first. The place among the 1,024 comes after all faults of the body, the names and the permissions, and before the first row is taken.
+- **Counting**: a request has a `Watch`. Each batch is counted for it under the lock that puts it into its buffer, and again when the flush with it has ended. The answer comes when none of its rows is open any more, and then the worst decides: a later flush can be worse than the first that failed. A failed flush does not say which rows it did store, so all its rows without a copy in the log are at risk.
+- **Early flush**: on a local disk each measurement of the write is stored at once, but at most once in `ingest.wait_visible_min_interval_ms`, and within the same limit for early flushes as for fresh queries. Else the write waits for the interval, or for the age or size of the buffer. Many writes share one file.
+- **Threads**: a waiting write holds no worker, see "Answering later" in [server.md](server.md). One task answers all of them. Its body, its room under `ingest.max_write_bytes_in_flight` and its decoder's memory are free meanwhile.
+- **Not here**: the reason `future_stamped`. It belongs to `query.file_time_pruning`, which this port does not have: a query finds rows with a time ahead of the clock. Whoever adds such pruning has to add the reason.
+- The time of the wait is in `arc_ingest_wait_visible_seconds` and not in the HTTP latency.
 
 ## 5. Flush and Parquet
 

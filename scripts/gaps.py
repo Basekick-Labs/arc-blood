@@ -542,7 +542,7 @@ def parent(key):
     """The setting that switches off what `key` belongs to, when that one cannot be used."""
     for rx, on in [
         (r"iceberg\.", "iceberg.enabled"), (r"storage\.(azure|gcs)_", "storage.backend"), (r"tiered_storage\.cold\.(azure|gcs|s3)_", "tiered_storage.cold.enabled"), (r"tiered_storage\.migration_", "tiered_storage.enabled"),
-        (r"query\.fresh_flush_", "query.fresh_flush_enabled"), (r"query\.s3_cache_", "query.enable_s3_cache"), (r"ingest\.write_admission_", "ingest.max_write_bytes_in_flight"),
+        (r"query\.fresh_flush_", "query.fresh_flush_enabled"), (r"query\.s3_cache_", "query.enable_s3_cache"), (r"ingest\.write_admission_", "ingest.max_write_bytes_in_flight"), (r"ingest\.wait_visible_", "ingest.wait_visible_enabled"),
     ]:
         if re.match(rx, key) and key != on:
             return on
@@ -550,7 +550,7 @@ def parent(key):
 
 
 # The port checks or shows these and does nothing else with them. Found by reading; no search can tell.
-ONLY_CHECKED = ["ingest.wait_visible_min_interval_ms", "tiered_storage.cold.backend", "tiered_storage.cold.enabled", "tiered_storage.default_hot_max_age_days", "tiered_storage.migration_timeout"]
+ONLY_CHECKED = ["tiered_storage.cold.backend", "tiered_storage.cold.enabled", "tiered_storage.default_hot_max_age_days", "tiered_storage.migration_timeout"]
 # These are on by default, so the start always says it.
 ALWAYS_SAID = ["continuous_query.enabled"]
 # Routes that are there and only answer 501.
