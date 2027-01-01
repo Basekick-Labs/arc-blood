@@ -301,9 +301,9 @@ their target, or a columnar item. It has rules of its own, because its rows were
 
 **Parts.** Stored row ranges are left out. What remains goes to the buffer in parts:
 
-- Rows: `wal.recovery_batch_size` rows each, as in Go, and fewer when a part would have more than 2,097,152 cells. **[diff]** Go has no such limit.
+- Rows: `wal.recovery_batch_size` rows each, as in Go, more when that would make over 1,000 parts of one length, and fewer when a part would have more than 2,097,152 cells. **[diff]** Go has neither limit.
 - Columnar: whole as in Go, but in several parts when reading it at once would take more than about 256 MB. **[diff]** An entry with values of several types can then give parts with different types, where Go refuses it or makes one type of them.
-- Each part has a `row_token`, also when it is the only one: with a range the buffer settles each file on its own, and a crash between two files does not store rows twice. `entry.token` is used for all parts when that token is `Content`, when nothing is stored and there are more than 1,000 parts, and for a columnar entry without times, because that one is refused once some of its rows are stored.
+- Each part has a `row_token`, also when it is the only one: with a range the buffer settles each file on its own, and a crash between two files does not store rows twice. `entry.token` is used for all parts of a columnar entry without times, because that one is refused once some of its rows are stored.
 
 More than 65,550 names in a row or in a columnar entry are refused before anything is built from them; a file holds 65,534 columns.
 
