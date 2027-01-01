@@ -6,8 +6,10 @@
 A backup has the position of each query in arc.db, and its rows in files. Both have to fit: what the query has counted as done is there, each row
 once, and nothing that it has not counted yet. Otherwise a restored server never computes the window again, or stores it twice.
 
-1. A backup right after a run, while the server keeps new rows in memory for ten minutes.
+1. A backup right after a run, while the server keeps new rows in memory for ten minutes. Either the run or the backup has to bring them to the files.
 2. Backups while the queries run all the time. A run that wants to end while the files are listed and arc.db is copied has to wait, or both would not fit.
+   Positions are whole seconds, so a run only counts right after a second has begun. The backups begin at different times before that, and a table with many
+   files makes the listing long.
 
 The source has one row for each second, from before the start until long after the end. So the seconds up to the position say which rows a query must have
 stored. Each backup is put in place by hand in a directory of its own, where a server starts. Then each query runs once more, and has to go on without a gap.
@@ -15,6 +17,7 @@ stored. Each backup is put in place by hand in a directory of its own, where a s
 import datetime, http.client, json, os, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time
 
 BIN, BACKUPS, QUERIES = os.path.realpath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+FILES = 1500
 TOKEN = 'made-up-bootstrap-token-0123456789abcdef'
 root = tempfile.mkdtemp(prefix='cq-backup-')
 live = []
@@ -96,7 +99,11 @@ try:
     for start in range(FIRST, FIRST + 3600, 600):
         text = '\n'.join(f'src v=1i {t * 10**9}' for t in range(start, start + 600))
         s.good('POST', '/api/v1/write/line-protocol', text.encode(), headers={'Content-Type': 'text/plain', 'x-arc-database': 'd'})
+    # A file for each hour.
+    text = '\n'.join(f'many v=1i {(FIRST - h * 3600) * 10**9}' for h in range(1, FILES + 1))
+    s.good('POST', '/api/v1/write/line-protocol', text.encode(), headers={'Content-Type': 'text/plain', 'x-arc-database': 'd'})
     s.good('POST', '/api/v1/write/line-protocol/flush')
+    there = sum(len(f) for _, _, f in os.walk(home + '/data/arc/d/many')); assert there >= FILES, there
     for n in range(1, QUERIES + 1):
         s.good('POST', '/api/v1/continuous_queries', {'name': f'q{n}', 'database': 'd', 'source_measurement': 'src', 'destination_measurement': f'out{n}', 'interval': '1h', 'is_active': True,
                'query': "SELECT date_trunc('second', time) AS time, SUM(v) AS v FROM d.src WHERE time >= {start_time} AND time < {end_time} GROUP BY 1"})
@@ -111,7 +118,8 @@ try:
     def go(n):
         while not stop.is_set():
             status, answer = s.run(n)
-            if status == 200: runs[0] += 1
+            # Without the id there was nothing new to compute.
+            if status == 200: runs[0] += bool(answer.get('execution_id'))
             # It was put off, and its window stays for the next run.
             elif status in (409, 429, 503): refused[0] += 1
             else: trouble.append((n, status, answer)); return
@@ -119,13 +127,14 @@ try:
     threads = [threading.Thread(target=go, args=(n,), daemon=True) for n in range(1, QUERIES + 1)]
     for t in threads: t.start()
     made = []
-    for _ in range(BACKUPS): time.sleep(0.7); made.append(s.backup())
+    for i in range(BACKUPS):
+        time.sleep(1.5 - time.time() % 1 - 0.5 * i / BACKUPS); made.append(s.backup())
     stop.set()
     for t in threads: t.join(90)
     assert not trouble, trouble[:3]
     s.stop()
     meanwhile = [look(home, b, f'backup {i + 1} of {BACKUPS} during the runs') for i, b in enumerate(made)]
-    assert meanwhile == sorted(meanwhile) and meanwhile[-1] > at_rest, meanwhile
+    assert meanwhile == sorted(meanwhile) and meanwhile[-1] > at_rest and runs[0] >= BACKUPS * QUERIES / 2, (at_rest, meanwhile, runs)
     print(f'ok: {BACKUPS + 1} backups, {runs[0]} runs meanwhile and {refused[0]} put off; rows in the backups {[at_rest] + meanwhile}')
     ok = True
 finally:
