@@ -483,11 +483,17 @@ with tempfile.TemporaryDirectory() as where:
                 # Stored a moment ago, so the next ones wait for the whole time, and the stop comes first.
                 reply(line("c"))
                 late = [line("c") for _ in range(20)]
+                # A new measurement gets no directory: that flush fails, and there is no log.
+                os.chmod(os.path.join(where, "data/arc/d"), 0o500)
+                half = waiting("line-protocol", "text/plain", f"new v=1i {time.time_ns()}\nc v=1i {time.time_ns()}".encode())
                 time.sleep(2)
                 since = time.monotonic()
                 p.send_signal(signal.SIGTERM)
                 answers = [reply(c) for c in late]
+                got = reply(half)
+                os.chmod(os.path.join(where, "data/arc/d"), 0o700)
                 took = time.monotonic() - since
+                ok("a stop hides no flush that failed", got == ("500", "flush_failed_rows_at_risk", False), got)
                 ok("a stop answers the writes that wait", answers == [("202", "shutdown", False)] * 20 and took < 10, (answers, took))
             if p.poll() is None:
                 p.send_signal(signal.SIGTERM)
