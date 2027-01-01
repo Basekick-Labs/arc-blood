@@ -1,0 +1,244 @@
+/// The parts of one request: together into the log, and then together into the buffers, on simulated time.
+namespace ingest
+
+priv fn part(m: str, rows: u64, column: str) -> Part { Part { measurement: m.clone(), batch: rows_of(rows, column, 1) } }
+
+/// What became of a group: `kept`, with the texts of refused parts, or at which part it ended and why.
+priv fn outcome(g: GroupResult) -> str {
+    match g {
+        .Nothing(at, e) => "nothing, at $at: ${e.text()}",
+        .Parts(all) => {
+            let out = "kept"
+            for i in 0..all.len() { if all[i] is .Some(why) { out.push(" but $i: $why") } }
+            out
+        }
+    }
+}
+
+priv fn send(tables: [str], column: str) -> str needs { Buffer } { outcome(Buffer.write_group(.None, "db", [part(m, 1, column) for m in tables])) }
+
+priv fn seconds_since(t0: u64) -> u64 { tenths(t0) / 10 }
+
+priv const FIVE: Vec<str> = ["a", "b", "c", "d", "e"]
+
+test "all tables of a request wait for the disk once, and no row is in a buffer before" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { log: true }) } { with_workers({ =>
+        Ledger.wait_for_disk(true)
+        Ledger.hold_sync(2)
+        let t0 = std.tasks.fiber_now()
+        scope {
+            let sent = fork { let s = send(FIVE, "v"); (s, seconds_since(t0)) }
+            nap(19)
+            let before = Buffer.stats().taken_rows
+            let (told, took) = sent.join_ok()
+            "$told after $took s; before $before, then ${Buffer.stats().taken_rows}; groups ${Ledger.groups()}"
+        }
+    }) } }
+    assert r == "kept after 2 s; before 0, then 5; groups [5]"
+}
+
+test "when the log does not take one table, nothing of the request is kept" {
+    for kind in [wal.ErrorKind.NotDurable, .QueueFull, .Io, .DiskPressure] {
+        let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { log: true }) } { with_workers({ =>
+            Ledger.wait_for_disk(true)
+            Ledger.refuse(3, kind)
+            let told = send(FIVE, "v")
+            let s = Buffer.stats()
+            let report = Ledger.report()
+            "${told.starts_with("nothing, at 0: write refused: ")} ${s.taken_rows} ${s.buffers} ${s.refused_log}, $report; ${send(FIVE, "v")}"
+        }) } }
+        assert r == "true 0 0 ${if kind == .DiskPressure { 0 } else { 1 }}, retracted 2; kept"
+    }
+}
+
+test "without a wait for the disk each entry stands for itself" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { log: true }) } { with_workers({ =>
+        Ledger.refuse(2, .QueueFull)
+        // The disk of the log is full: that refuses the write in this mode too.
+        Ledger.refuse(8, .DiskPressure)
+        let first = send(FIVE, "v")
+        let s = Buffer.stats()
+        let second = send(FIVE, "v")
+        "$first ${s.taken_rows} ${s.log_dropped} ${Ledger.groups()}, ${second.starts_with("nothing, at 2: ")} ${Buffer.stats().taken_rows} ${Ledger.report()}"
+    }) } }
+    assert r == "kept 5 1 [], true 5 live 4, retracted 2"
+}
+
+test "a part with refused content does not hold up the others, and an empty one is nothing" {
+    for log in [false, true] {
+        let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { log }) } { with_workers({ =>
+            Ledger.wait_for_disk(true)
+            let empty = outcome(Buffer.write_group(.None, "db", [part("a", 0, "v")]))
+            let none = outcome(Buffer.write_group(.None, "db", []))
+            let only_bad = send(["CPU"], "v").starts_with("kept but 0: ")
+            let mixed = send(["a", "CPU", "b"], "v").starts_with("kept but 1: ")
+            let taken = Buffer.stats().taken_rows
+            // Types that cannot be read now are no fault of the content.
+            let unknown = send(["a", "unknown", "b"], "v").starts_with("nothing, at 1: ")
+            "$empty, $none, $only_bad, $mixed $taken, $unknown ${Buffer.stats().taken_rows}, ${Ledger.groups()}"
+        }) } }
+        assert r == "kept, kept, true, true 2, true 2, ${if log { "[2]" } else { "[]" }}"
+    }
+}
+
+test "a table can come more than once in a request, each time with other columns" {
+    let o = BufferOptions { log: true, flush_workers: 1, flush_queue_size: 1, max_buffer_age_ms: 3_600_000 }
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(o) } { with_workers({ =>
+        Ledger.wait_for_disk(true)
+        Spy.slow(1000)
+        let t0 = std.tasks.fiber_now()
+        let _ = send(["t"], "c")
+        // The worker takes one, and the others fill the queue and go beyond it.
+        let out: Vec<str> = []
+        for _ in 0..2 {
+            let told = outcome(Buffer.write_group(.None, "db", [part("t", 1, "a"), part("t", 1, "b"), part("u", 1, "a"), part("t", 1, "a")]))
+            out.push("${tenths(t0)} $told")
+        }
+        out.push(told(try Buffer.flush_all(.All, 60_000_000_000)))
+        "${std.text.join(out, ", ")}, ${Buffer.stats().stored_rows} ${Ledger.report()} ${Buffer.stats().churned}"
+    }) } }
+    // The second one waits until a worker has taken what went beyond the limit.
+    assert r.starts_with("0 kept, ") && !r.starts_with("0 kept, 0 kept") && r.contains(" kept, ok, 9 stored 9 0")
+}
+
+priv fn asks(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, tables: [(str, str)]) -> bool {
+    let ready = [Ready { at: 0, measurement: m.clone(), key: "db/$m", folded: "db/$m", hold: .None, rows: 1, signature: s.clone() } for (m, s) in tables]
+    state.with_mutex { mut s => s.must_wait(l, ready).is_some() }
+}
+
+priv fn put(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, m: str, column: str) {
+    let b = rows_of(1, column, 1)
+    let (signature, bytes) = (b.signature(), b.bytes())
+    let hold: Option<Batch> = .Some(move b)
+    let runs: Vec<Run> = [Run { token: .None, rows: 1, exact: true }]
+    match move state.with_mutex({ mut s => s.accept(l, "db/$m", signature, bytes, mut hold, mut runs, .None, 0, false) }) {
+        .Full(flag) => std.sync.Shared.release(move flag),
+        _ => {}
+    }
+}
+
+test "only real changes of the columns wait for a worker" {
+    provide { Sim } {
+        let state = new_state(BufferOptions {})?
+        defer end_state(move state)
+        let l = limits_of(BufferOptions { flush_queue_size: 1 }, 64)
+        let (a, b) = (rows_of(1, "a", 1).signature(), rows_of(1, "b", 1).signature())
+        put(state, l, "t", "a")
+        put(state, l, "t", "b")
+        // The queue is full, and no table has gone beyond that.
+        assert !asks(state, l, [("t", a)]) && !asks(state, l, [("t", a), ("t", b), ("t", a)])
+        put(state, l, "t", "a")
+        assert !asks(state, l, [("t", a)]) && asks(state, l, [("t", b)]) && asks(state, l, [("t", a), ("t", b)]) && asks(state, l, [("u", b), ("t", b)])
+        // Another table, and another spelling of this one, have a place of their own.
+        assert !asks(state, l, [("u", a), ("u", b)]) && !asks(state, l, [("T", b)])
+    }
+}
+
+test "a group that the end of the server overtakes is taken back as a whole" {
+    for dead in [false, true] {
+        let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(BufferOptions { log: true }) } {
+            scope {
+                let bg = fork { run_background() }
+                Ledger.wait_for_disk(true)
+                Ledger.hold_sync(2)
+                let sent = fork { send(FIVE, "v") }
+                nap(5)
+                let clean = Buffer.close(1_000_000_000)
+                if dead { Ledger.break_marks() }
+                let told = sent.join_ok()
+                std.tasks.scope_token().cancel()
+                bg.join_ok()
+                "$clean ${Buffer.stats().taken_rows} ${Ledger.report()} $told"
+            }
+        } }
+        assert r.starts_with("true 0 retracted 5 nothing, at 0: ")
+        // A log that is closed cannot take anything back, and whoever sends the rows again has to know that.
+        assert r.contains("can duplicate") == dead
+    }
+}
+
+test "a declaration waits for a large request that is on its way into the log" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } { provide { Schemas.Live(true) } { provide { Buffer.Live(BufferOptions { log: true }) } { with_workers({ =>
+        Ledger.wait_for_disk(true)
+        let t0 = std.tasks.fiber_now()
+        scope {
+            Ledger.hold_sync(4)
+            let sent = fork { send(["a", "b"], "v") }
+            nap(1)
+            // Of another table, so only the rows in the log are in its way.
+            let day = declare_day("day")
+            let took = seconds_since(t0)
+            let told = sent.join_ok()
+            // Longer than it has patience for.
+            Ledger.hold_sync(30)
+            let t1 = std.tasks.fiber_now()
+            let slow = fork { send(["a", "b"], "v") }
+            nap(1)
+            let gave_up = declare_day("other").contains("still has rows")
+            let waited = seconds_since(t1)
+            let end = slow.join_ok()
+            "$told, $day after $took s; $end, $gave_up after ${waited >= 9 && waited <= 12}"
+        }
+    }) } } }
+    assert r == "kept, ok after 4 s; kept, true after true"
+}
+
+test "a request that waits for a declaration keeps no other one from being made" {
+    let r = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow } { provide { Schemas.Live(true) } { provide { Buffer.Live(BufferOptions {}) } { with_workers({ =>
+        Spy.slow(1500)
+        let t0 = std.tasks.fiber_now()
+        scope {
+            let first = fork { declare_day("v") }
+            nap(1)
+            // `cpu` is being declared. It must not hold `mem` meanwhile.
+            let sent = fork { let s = send(["mem", "cpu"], "v"); (s, tenths(t0)) }
+            nap(1)
+            let other = told_native(try Buffer.declare("db", "mem", [SchemaColumn { name: "v", data_type: .Date32 }], 1_000_000_000))
+            let (told, at) = sent.join_ok()
+            "${first.join_ok()} | $other | ${told.starts_with("kept but")} ${at < 51}"
+        }
+    }) } } }
+    // The new type came first, and a float does not go into it.
+    assert r == "ok | ok | true true"
+}
+
+test "a row that no entry can hold is found before the log has anything, to the byte" {
+    let text = Batch { time: [1, 2, 3], columns: [Column { name: "s", values: .String(["x", "y".repeat(500), "z"]) }] }
+    // Most of this row are the names.
+    let wide = Batch { time: [1], columns: [Column { name: "n$i".repeat(50), values: .Double([1.5]) } for i in 0..20] }
+    let one = Batch { time: [1], columns: [Column { name: "s", values: .String(["y".repeat(500)]) }] }
+    for (b, from) in [(text, 1u64), (wide, 0), (one, 0)] {
+        let cuts = split_rows(b, 100)
+        let size = log_payload("m", b, from, from + 1).len()
+        assert too_large(b, "m", cuts, size) is .None && too_large(b, "m", cuts, size - 1) is .Some(c) && c.from == from
+    }
+    // Many rows in one entry are no row that is too large.
+    let many = rows_of(50, "v", 1)
+    assert too_large(many, "m", split_rows(many, 100), 400) is .None
+}
+
+test "the entries of a request are cut into groups, and a later one that fails takes the earlier ones with it" {
+    provide { Sim } {
+        let state = new_state(BufferOptions {})?
+        defer end_state(move state)
+        Ledger.wait_for_disk(true)
+        let ready: Vec<Ready> = []
+        for m in ["a", "b", "c"] {
+            let b = rows_of(4, "v", 1)
+            ready.push(Ready { at: ready.len(), cuts: split_rows(b, PART_BYTES), measurement: m.clone(), key: "db/$m", folded: "db/$m", rows: 4, signature: b.signature(), bytes: b.bytes(), hold: .Some(move b) })
+        }
+        let b = rows_of(4, "v", 1)
+        // What is asked before the payload is made.
+        let one = names_size(b, "a") + split_rows(b, PART_BYTES)[0].size
+        assert append_parts(state, 2 * one, "db", mut ready).is_none()
+        assert Ledger.groups() == [2, 1]
+        for i in 0..3 { assert tokens_of(ready[i].runs) == [wal.Token.Entry { instance: 7, seq: i + 1 }] }
+        for r in mut ready {
+            r.runs = []
+            r.cuts = split_rows(b, PART_BYTES)
+        }
+        Ledger.refuse(6, .NotDurable)
+        assert append_parts(state, 2 * one, "db", mut ready) is .Some((2, .NotLogged { .. }))
+        assert Ledger.report() == "live 12, retracted 8"
+    }
+}

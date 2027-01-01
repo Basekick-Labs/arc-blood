@@ -17,6 +17,10 @@ priv struct Book {
     /// Marks wait so many seconds and then fail, and intents work.
     marks_wait: i64
     durable: bool
+    /// So many seconds pass before a group of entries is on the disk.
+    sync_wait: i64 = 0
+    /// The number of entries of each group.
+    groups: Vec<u64> = []
     intents: u64
     /// Files that may be there, by what the flush said.
     unclear: u64
@@ -26,6 +30,10 @@ priv struct Book {
 
 shareable service Ledger {
     fn append(rows: u64) -> wal.Token fails { wal.Error };
+    fn hold_sync(seconds: i64);
+    fn sync_wait() -> i64;
+    fn note_group(n: u64);
+    fn groups() -> Vec<u64>;
     fn settle(tokens: [wal.Token], how: str);
     fn intent(tokens: [wal.Token]);
     fn is_broken() -> bool;
@@ -71,6 +79,10 @@ layer Ledger.Mem: Ledger {
         }
         match r { .Ok(seq) => .Entry { instance: 7, seq }, .Err(kind) => fail wal.Error { kind, text: "no" } }
     }
+    fn hold_sync(seconds: i64) { s.with_mutex { mut b => b.sync_wait = seconds } }
+    fn sync_wait() -> i64 { s.with_mutex { mut b => b.sync_wait } }
+    fn note_group(n: u64) { s.with_mutex { mut b => b.groups.push(n) } }
+    fn groups() -> Vec<u64> { s.with_mutex { mut b => b.groups.clone() } }
     fn settle(tokens: [wal.Token], how: str) {
         s.with_mutex { mut b => if how == "failed" && !tokens.is_empty() { b.failures += 1 } }
         s.with_mutex { mut b => for t in tokens {
@@ -125,6 +137,18 @@ priv fn log_answer() needs { Ledger, std.tasks.Tasks } fails { wal.Error } {
 
 layer wal.Wal.Checked: wal.Wal needs { Ledger, std.tasks.Tasks } {
     fn append(_database: str, _payload: [u8], rows: u64) -> wal.Token fails { wal.Error } { Ledger.append(rows)? }
+    fn append_all(_database: str, move entries: Vec<wal.Payload>) -> Vec<wal.Token> fails { wal.Error } {
+        let out: Vec<wal.Token> = []
+        for e in entries {
+            match move (try Ledger.append(e.rows)) {
+                .Ok(t) => out.push(t.clone()),
+                .Err(why) => { Ledger.settle(out, "retracted"); fail why.clone() }
+            }
+        }
+        if Ledger.sync_wait() > 0 { let _ = try std.tasks.sleep(std.time.Duration { ns: Ledger.sync_wait() * SECOND }) }
+        Ledger.note_group(entries.len())
+        out
+    }
     fn mark_flushed(tokens: [wal.Token]) fails { wal.Error } {
         Ledger.settle(tokens, "stored")
         if Ledger.marks_wait() > 0 {
@@ -215,18 +239,24 @@ test "a full queue of the log loses nothing but the protection; a refusal keeps 
     assert durable.contains("could not be made durable (no)") && durable.ends_with("|  | intents 0 0")
 }
 
+/// One part on its way into the log, in entries of at most `limit`.
+priv fn only(b: Batch, limit: u64) -> Vec<Ready> { [Ready { cuts: split_rows(b, limit), at: 0, measurement: "m", key: "db/m", folded: "db/m", hold: .Some(b.clone()), rows: b.rows(), signature: b.signature(), bytes: b.bytes() }] }
+
 test "a batch in several entries is refused whole when one of them is" {
     provide { Sim } {
         let state = new_state(BufferOptions {})?
         defer end_state(move state)
         Ledger.wait_for_disk(true)
         Ledger.refuse(3, .TooLarge)
-        assert (try append_rows(state, 40, "db", "m", rows_of(8, "v", 1))).is_err()
+        let refused = only(rows_of(8, "v", 1), 40)
+        assert append_parts(state, 40, "db", mut refused) is .Some((_, .Content { .. }))
         assert Ledger.report() == "retracted 4"
         // The queue of the log was full once: those rows have no entry, the others keep theirs.
         Ledger.wait_for_disk(false)
         Ledger.refuse(5, .QueueFull)
-        let runs = append_rows(state, 40, "db", "m", rows_of(8, "v", 1))?
+        let taken = only(rows_of(8, "v", 1), 40)
+        assert append_parts(state, 40, "db", mut taken).is_none()
+        let runs = std.mem.take(mut taken[0].runs)
         assert runs.len() == 4 && runs[0].token.is_some() && runs[1].token.is_none() && runs[2].token.is_some()
         assert tokens_for(runs, [1, 2, 4]) == [.Rows { instance: 7, seq: 3, from: 1, to: 2 }, .Rows { instance: 7, seq: 4, from: 0, to: 1 }]
     }
@@ -263,14 +293,13 @@ test "marks that wait behind a long queue do not stop the intents" {
     assert r == "50 flush: ok | stored 5 | intents 5"
 }
 
-test "a write that is refused after it was logged is taken back, also from a log that does not answer" {
+test "a writer that gives up because its columns change has put nothing into the log" {
     let ops: Vec<Op> = [.Hours("cpu", 3), .Write("cpu", 1, "b"), .Nap(1), .Write("cpu", 1, "c"), .Write("cpu", 1, "d"), .Write("cpu", 1, "e")]
     let o = BufferOptions { log: true, flush_workers: 1, flush_queue_size: 1, flush_timeout_seconds: 2 }
     let good = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(o.clone()) } { "${play(1900, ops)} ${Ledger.report()}" } }
     let stuck = provide { Sim, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]), FlushStore.Slow, Schemas.Off } { provide { Buffer.Live(o) } { Ledger.stick(3600); "${play(1900, ops)} ${Ledger.report()}" } }
-    assert good.contains("21 write cpu: churn") && good.contains("retracted 1") && !good.contains("live") && !good.contains("FAULT")
-    // The retraction waits 5 s for the disk, not longer.
-    assert stuck.contains("71 write cpu: churn") && stuck.contains("retracted 1") && !stuck.contains("live") && !stuck.contains("FAULT")
+    assert good.contains("21 write cpu: churn") && !good.contains("retracted") && !good.contains("live") && !good.contains("FAULT")
+    assert stuck.contains("21 write cpu: churn") && !stuck.contains("retracted") && !stuck.contains("live") && !stuck.contains("FAULT")
 }
 
 test "a row that no entry can hold is refused for good" {
@@ -342,7 +371,9 @@ test "a payload holds the rows in order, and is cut between them" {
     // Read back with another decoder: m "cpu", tag_keys ["h"], time [-1, 7], b [false, true],
     // f [nil, 3.0], h ["", "y"], z [b"", b"\xff"].
     assert std.enc.hex_str(log_payload("cpu", b, 1, 3)) == "84a16da3637075ae5f6172635f74696d655f756e6974a27573a87461675f6b657973dd00000001a168a7636f6c756d6e73df00000005a474696d65dd00000002d3ffffffffffffffffd30000000000000007a162dd00000002c2c3a166dd00000002c0cb4008000000000000a168dd00000002a0a179a17add00000002c600000000c600000001ff"
-    assert split_rows(b, 1_000) == [(0, 3)] && split_rows(b, 130) == [(0, 2), (2, 3)] && split_rows(b, 1) == [(0, 1), (1, 2), (2, 3)]
+    let cuts = |limit: u64| -> Vec<(u64, u64)> { [(c.from, c.to) for c in split_rows(b, limit)] }
+    assert cuts(1_000) == [(0, 3)] && cuts(130) == [(0, 2), (2, 3)] && cuts(1) == [(0, 1), (1, 2), (2, 3)]
+    assert split_rows(b, 1_000)[0].size == split_rows(b, 1).map({ c => c.size }).sum()
 }
 
 /// Storage that has one file, and does not answer the first `silent` questions.
@@ -411,9 +442,9 @@ test "a flush does not call rows stored that a stopping server gave up" {
         let wake = new_wake()
         defer end_wake(move wake)
         let l = limits_of(BufferOptions {}, 64)
-        let b = rows_of(3, "v", 1)
-        let runs = append_rows(state, PART_BYTES, "db", "m", b)?
-        assert buffer_rows(state, l, wake, "db", "m", move b, move runs, .None).is_none()
+        let ready = only(rows_of(3, "v", 1), PART_BYTES)
+        assert append_parts(state, PART_BYTES, "db", mut ready).is_none()
+        assert buffer_rows(state, l, wake, "db", "m", rows_of(3, "v", 1), std.mem.take(mut ready[0].runs), .None).is_none()
         // `close` when its time is over; it tells the log a moment later.
         begin_close(state)
         let left = give_up(state)

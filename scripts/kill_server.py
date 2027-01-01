@@ -23,6 +23,8 @@ With FULL=1, and TMPDIR on a small file system of its own, that is filled up and
 acknowledged rows have to be there after one to three more starts (`durable`). Doubled rows, and gaps with `queued`, are
 only counted. Each round ends with free space and a write that has to succeed.
 
+With TABLES=60 there are so many measurements, and a request writes one, a third or all of them.
+
 With S3=1 the files are in SeaweedFS (scripts/fetch-seaweedfs.sh), behind a proxy that loses one answer in ten
 after the store has done what was asked, and one request in twenty before. The rules are the same.
 
@@ -40,9 +42,11 @@ BIN, MODE, ROUNDS, SEED = os.path.abspath(sys.argv[1]), sys.argv[2], int(sys.arg
 assert MODE in ('durable', 'queued', 'off'), MODE
 DUCKDB = os.path.abspath(os.environ.get('DUCKDB', 'target/duckdb-cli'))
 CONNECTIONS, IMPORTS, KILLS = 4, 1, 3
+NAMES = sorted('m%d' % i for i in range(int(os.environ.get('TABLES', 4)))); assert len(NAMES) >= 4
 FULL, S3, COMPACT = (bool(os.environ.get(x)) for x in ('FULL', 'S3', 'COMPACT'))
-# Answers with status 500 that a full disk may cause: a part was written, or the last flush failed.
-PARTWAY = b'write stopped part-way', b'import stopped after writing', b'failed to flush imported data'
+# Answers with status 500 that a full disk may cause for an import: a part was written, or the last flush failed.
+# A write is stored whole or not at all, so it has none.
+PARTWAY = b'import stopped after writing', b'failed to flush imported data'
 # `queued`: an acknowledged row that is missing was answered at most so many seconds before the kill.
 LAST_MOMENT = 1.0
 # And one that is there without some of its hours, or that is missing while a later one is there, at most so
@@ -130,7 +134,7 @@ def request(conn, first, r):
         rows = ''.join('%d,%d,csv%d\n' % (at(i), i, conn) for i in ids)
         body = '--xx\r\nContent-Disposition: form-data; name="file"; filename="a.csv"\r\n\r\ntime,id,c\n%s\r\n--xx--\r\n' % rows
         return '/api/v1/import/csv?db=d&measurement=%s&time_format=epoch_us' % m, {'Content-Type': 'multipart/form-data; boundary=xx'}, body.encode(), [(m, ids_of(ids, h)) for h in (0, 1, 2)]
-    parts, names = [], sorted(r.sample(['m0', 'm1', 'm2', 'm3'], r.choice([1, 1, 3])))
+    parts, names = [], sorted(r.sample(NAMES, r.choice([1, 1, 3] if len(NAMES) == 4 else [1, len(NAMES) // 3, len(NAMES)])))
     for _ in names: parts.append(list(range(first, first + r.choice([1, 3, 40])))); first = parts[-1][-1] + 1
     if r.random() < 0.5:
         # Without a tag, because compaction drops rows that repeat in files with tags: a doubled one would not show.
@@ -156,7 +160,7 @@ def write(port, conn, life, seed, log, begun):
         if a.status in (200, 204): entry[1] = time.monotonic(); taken[path.split('?')[0]] += 1; begun.set()
         elif FULL and (a.status == 503 or a.status == 500 and any(x in text for x in PARTWAY)):
             refused[a.status, text[:90]] += 1
-            if a.status == 503: no.add(parts[0][1][0])
+            if a.status == 503: no.update(ids[0] for _, ids in parts if ids)
             time.sleep(0.01)
         # The store lost the answers to all tries of an upload. The rows may be there.
         elif S3 and a.status == 500 and any(x in text for x in PARTWAY): refused[a.status, text[:90]] += 1
@@ -181,7 +185,7 @@ def count(port, end, stopping, wrong):
     """Every query has to succeed until the server is told to end."""
     before = {}
     while not end.is_set():
-        for m in ('m0', 'm1', 'm2', 'm3'):
+        for m in NAMES:
             try: status, a = ask(port, '/api/v1/query', json.dumps({'sql': 'SELECT count(*), count(DISTINCT id) FROM d.' + m}))
             except (OSError, http.client.HTTPException, ValueError) as e:
                 if not stopping.is_set(): wrong.append(('a query got no answer', m, repr(e)))
@@ -244,7 +248,7 @@ def stored(d):
         found[int(i)] = int(n), m, int(t), c
     return found
 
-total = dict(requests=0, rows=0, missing=0, unanswered_stored=0, killed_starts=0, killed_before_ready=0, killed_ends=0, filled=0, failed_starts=0, twice=0, refused_stored=0, kills_amid_jobs=0)
+total = dict(requests=0, rows=0, missing=0, unanswered_stored=0, killed_starts=0, killed_before_ready=0, killed_ends=0, filled=0, failed_starts=0, twice=0, refused_stored=0, refused_back=0, refused_back_in_part=0, kills_amid_jobs=0)
 refused, no, taken = collections.Counter(), set(), collections.Counter()
 cycles, reads, jobs = collections.Counter(), collections.Counter(), 0
 longest, slowest, most, seen, parted, oldest_part = 0.0, 0.0, 0, collections.Counter(), 0, 0.0
@@ -362,6 +366,10 @@ while number + 1 < ROUNDS or COMPACT and not total['kills_amid_jobs'] and time.m
         for age, first, n, there in (x for life in lost for x in life if x[3]):
             parted, oldest_part = parted + 1, max(oldest_part, age)
             assert age <= PART_MOMENT, ('a request that was answered %.1f ms before the kill is there in part' % (1000 * age), first, n, there)
+    # Refused requests whose rows are there all the same, because the log could not take them back before a kill.
+    for e in (e for logs, _ in lives for log in logs for e in log if e[1] is None and e[0][0][1] and e[0][0][1][0] in no):
+        back = [i in rows for _, ids in e[0] for i in ids]
+        total['refused_back'] += any(back); total['refused_back_in_part'] += any(back) and not all(back)
     for logs, killed in lives:
         for log in logs:
             gone, parts = None, [(part, e[1]) for e in log for part in e[0]]

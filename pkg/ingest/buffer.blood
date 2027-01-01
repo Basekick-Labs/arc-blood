@@ -197,7 +197,7 @@ pub fn Closed.advice(c: Closed) -> str { if c == .Kept { "send it again after th
 pub enum WriteError {
     /// The server is stopping: 503.
     Closing
-    /// The columns change with every write, faster than they can be stored: 503.
+    /// The columns change with every write, faster than they can be stored: 503. Nothing was buffered.
     Churn
     /// The database takes no rows now: 503. Nothing was buffered.
     Sealed(Closed)
@@ -211,6 +211,17 @@ pub enum WriteError {
     NotLogged { message: str }
     /// Never storable, whoever sends it: 400.
     Content { message: str }
+}
+
+/// Rows for one measurement.
+pub struct Part { pub measurement: str, pub batch: Batch }
+
+/// What became of the parts of a request, see [[Buffer.write_group]].
+pub enum GroupResult {
+    /// No row of it is kept: the number of the part at which that became clear, and why.
+    Nothing(u64, WriteError)
+    /// For each part `None` when its rows are kept, or why its content can never be stored.
+    Parts(Vec<Option<str>>)
 }
 
 /// Which rows a flush is about.
@@ -1095,6 +1106,9 @@ pub shareable service Buffer {
     /// Takes the rows, first into the write-ahead log when there is one. Without it they are in memory
     /// only, and a crash loses them.
     fn write(database: str, measurement: str, move batch: Batch) fails { WriteError };
+    /// Takes the parts of one request, in their order. With the log in ack mode `durable` they wait for it together, so many tables
+    /// take about as long as one. No row is in a buffer before all of them are in the log. `watch` counts the rows, see [[Watch]].
+    fn write_group(watch: Option<Watch>, database: str, move parts: Vec<Part>) -> GroupResult;
     /// Takes rows that the log has already, in the order of its entry. `token` names exactly these rows
     /// when it is a range; the token of an entry is settled once, when all of `batch` is stored or
     /// some of it is not. So give a whole entry its range too when it is written in one step.
@@ -1148,7 +1162,6 @@ pub shareable service Buffer {
     fn forget(move e: Expected) { let Expected { .. } = move e }
     /// Begins to count the rows of one request, see [[Watch]].
     fn open_watch() -> Watch { Watch { id: 0 } }
-    fn write_watched(_w: Watch, database: str, measurement: str, move batch: Batch) fails { WriteError } { Buffer.write(database, measurement, move batch)? }
     /// Waits until at least one of these writes has its [[Fate]], something else changes, or `until`, a time of the monotonic
     /// clock. Each is the id of a [[Watch]] and how many rows its request wrote. All rows have to be written before.
     /// `interval_ns`: a measurement is stored before its time for them, at most once in this time; 0 for never.
@@ -1356,8 +1369,8 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         } }
     }
 
-    fn write_watched(w: Watch, database: str, measurement: str, move batch: Batch) fails { WriteError } {
-        write_rows(state, l, o, wake, database, measurement, move batch, .Some(w.id), o.log)?
+    fn write_group(watch: Option<Watch>, database: str, move parts: Vec<Part>) -> GroupResult {
+        write_parts(state, l, o, wake, database, move parts, match watch { .Some(w) => .Some(w.id), .None => .None }, o.log)
     }
 
     fn await_watches(writes: [(u64, u64)], interval_ns: u64, until: u64) -> Vec<(u64, Fate)> {
@@ -1494,13 +1507,47 @@ priv fn begin_round(state: std.sync.Shared<std.sync.Mutex<State>>, key: str, bat
     }
 }
 
-priv fn end_round(state: std.sync.Shared<std.sync.Mutex<State>>, key: str, round: u64) {
-    let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = state.with_mutex { mut s => if s.declaring.end(key, round) { .Some(s.next_change()) } else { .None } }
+priv fn end_round(state: std.sync.Shared<std.sync.Mutex<State>>, key: str, round: u64) { end_rounds(state, [key.clone()], round) }
+
+/// A column of this part of a request is being declared.
+priv struct BeingDeclared { at: u64 }
+
+/// [[begin_round]] for all parts of a group, in one step: it never holds some while it waits for others. Fails when that takes
+/// too long.
+priv fn begin_rounds(state: std.sync.Shared<std.sync.Mutex<State>>, keys: [str], ready: [Ready], end: u64) -> u64 fails { BeingDeclared } {
+    loop {
+        let (n, flag): (u64, Option<std.sync.Shared<std.sync.WaitFlag>>) = state.with_mutex { mut s =>
+            let begun: u64 = 0
+            while begun < keys.len() {
+                let free = match ready[begun].hold { .Some(b) => s.declaring.begin(keys[begun], b).is_some(), .None => true }
+                if !free { break }
+                begun += 1
+            }
+            let now = s.declaring.round
+            if begun == keys.len() { (now, .None) } else {
+                // Nobody waits for the end of the round that is on now.
+                for i in 0..begun { let _ = s.declaring.end(keys[i], now) }
+                (ready[begun].at, .Some(s.changed.share()))
+            }
+        }
+        let .Some(flag) = move flag else { return n }
+        if !wait_flag(move flag, end) { fail BeingDeclared { at: n } }
+    }
+}
+
+priv fn end_rounds(state: std.sync.Shared<std.sync.Mutex<State>>, keys: [str], round: u64) {
+    let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = state.with_mutex { mut s =>
+        let waited = false
+        for k in keys { if s.declaring.end(k, round) { waited = true } }
+        if waited { .Some(s.next_change()) } else { .None }
+    }
     if move flag is .Some(f) { announce(move f) }
 }
 
-/// How often a declaration asks whether the log has rows left, and how long it waits in between.
+/// How often a declaration asks whether the log has rows left, and how long it waits in between. More often only while every
+/// row that is left belongs to a write on its way: a large request has rows in the log for some seconds before they are in a buffer.
 priv const LOG_ASKS: u64 = 50
+priv const MOST_LOG_ASKS: u64 = 500
 priv const ASK_LOG_NS: i64 = 20_000_000
 
 /// See [[Buffer.declare]].
@@ -1526,9 +1573,18 @@ priv fn declare_types(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, 
     // The log counts by database, so all of it is stored. A replay would bring rows after the types.
     let logged = if log { wal.Wal.position() } else { 0 }
     let left: u64 = 0
-    for i in 0..LOG_ASKS {
+    let next_flush: u64 = 10
+    for i in 0..MOST_LOG_ASKS {
+        // A replay waits for the end of the declaration, so what it has to bring is not waited for. Asked again each time, because a
+        // flush can fail meanwhile.
+        if i >= LOG_ASKS {
+            let o = wal.Wal.owed()
+            if o.rows || o.files || std.sync.wait_clock_ns() >= end { break }
+        }
         // More than once, because a write to another measurement can be in the log and not in a buffer yet.
-        if i < 2 || i % 10 == 0 {
+        if i < 2 || i == next_flush {
+            // Later ones are further apart, because each makes files, but at most a second.
+            if i == next_flush { next_flush += std.num.min(i, 50) }
             let why = flush_until(state, l, wake, if log { .AnySpelling(db.clone()) } else { .Measurement(database.clone(), measurement.clone()) }, end)
             if !why.is_empty() { fail .Retry { why: "flushing measurement ${gocompat.quote(std.bytes.of_str(measurement))} before declaring its column types: $why" } }
         } else if (try std.tasks.sleep(std.time.Duration { ns: ASK_LOG_NS })) is .Err { break }
@@ -1560,24 +1616,142 @@ priv fn note_declaration(why: std.sync.Shared<std.sync.Mutex<Option<NativeError>
     if (try Schemas.declare(database, measurement, columns, true)) is .Err(e) { why.with_mutex { mut w => w = .Some(e.clone()) } }
 }
 
+/// A part of a group on its way into a buffer.
+priv struct Ready {
+    /// Its place in the request.
+    at: u64
+    measurement: str
+    /// Of its buffer, as spelled, and for [[Declaring]], folded.
+    key: str
+    folded: str
+    /// `None` once a buffer has it.
+    hold: Option<Batch>
+    rows: u64
+    /// Both are right after the checks.
+    signature: str = ""
+    bytes: u64 = 0
+    /// Its entries in the log, see [[split_rows]].
+    cuts: Vec<Cut> = []
+    runs: Vec<Run> = []
+}
+
+priv enum Tried {
+    Ended(GroupResult)
+    /// Nothing was written, because the table of this part changes its columns faster than they can be stored.
+    Churning(u64)
+}
+
 priv fn write_rows(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, wake: std.sync.Channel<()>, database: str, measurement: str, move batch: Batch, import: Option<u64>, logged: bool)
     needs { FlushStore, Schemas, wal.Wal, std.sys.Clock, std.tasks.Tasks, std.Log } fails { WriteError } {
-    if batch.rows() == 0 { return }
-    let key = fold_name("$database/$measurement")
-    let round = begin_round(state, key, batch)?
-    defer end_round(state, key, round)
+    match write_parts(state, l, o, wake, database, [Part { measurement: measurement.clone(), batch }], import, logged) {
+        .Nothing(_, e) => fail e.clone(),
+        .Parts(why) => if why.len() > 0 && why[0] is .Some(message) { fail .Content { message: message.clone() } },
+    }
+}
+
+/// See [[Buffer.write_group]].
+priv fn write_parts(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, wake: std.sync.Channel<()>, database: str, move parts: Vec<Part>, import: Option<u64>, logged: bool) -> GroupResult
+    needs { FlushStore, Schemas, wal.Wal, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let refused: Vec<Option<str>> = Vec.filled(parts.len(), .None)
+    let ready: Vec<Ready> = Vec.with_capacity(parts.len())
+    let at: u64 = 0
+    for p in move parts {
+        let Part { measurement, batch } = move p
+        let rows = batch.rows()
+        if rows > 0 {
+            let key = "$database/$measurement"
+            let folded = fold_name(key)
+            ready.push(Ready { at, measurement: move measurement, key: move key, folded: move folded, hold: .Some(move batch), rows })
+        }
+        at += 1
+    }
+    let declared = std.sync.wait_clock_ns() + DECLARE_WAIT_NS
+    let end: Option<u64> = .None
+    loop {
+        // A way through after a wait for a worker has no more time than that wait.
+        let at = match move try_parts(state, l, wake, database, mut ready, mut refused, import, logged, end ?? declared) {
+            .Ended(g) => return move g,
+            .Churning(at) => at,
+        }
+        // Nothing is held here, so a declaration for another table of the request can go on.
+        // Short: a request that waits here holds up the end of a stopping server.
+        let until = end ?? (std.sync.wait_clock_ns() + std.num.min(l.file_ns.to_u64(), 5_000_000_000))
+        end = .Some(until)
+        if !await_worker(state, l, ready, until) {
+            state.with_mutex { mut s => s.stats.churned += 1 }
+            return .Nothing(at, .Churn)
+        }
+    }
+    .Parts([])
+}
+
+/// One way through. `ready` loses the parts whose content is refused.
+priv fn try_parts(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, wake: std.sync.Channel<()>, database: str, mut ready: Vec<Ready>, mut refused: Vec<Option<str>>, import: Option<u64>, logged: bool, end: u64) -> Tried
+    needs { FlushStore, Schemas, wal.Wal, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    if ready.is_empty() { return .Ended(.Parts(std.mem.take(mut refused))) }
+    let keys = [r.folded.clone() for r in ready]
+    let round = match move (try begin_rounds(state, keys, ready, end)) { .Ok(n) => n, .Err(b) => return .Ended(.Nothing(b.at, .TypesUnknown)) }
+    defer end_rounds(state, keys, round)
+    let good: Vec<Ready> = Vec.with_capacity(ready.len())
+    for r in move std.mem.take(mut ready) {
+        let .Some(batch) = std.mem.take(mut r.hold) else { continue }
+        match move (try settled_batch(state, database, r.measurement, move batch)) {
+            .Ok(b) => {
+                r.signature = b.signature()
+                r.bytes = b.bytes()
+                r.hold = .Some(move b)
+            }
+            .Err(e) => match e {
+                .Content { message } => { refused[r.at] = .Some(message.clone()); continue }
+                _ => return .Ended(.Nothing(r.at, e.clone())),
+            },
+        }
+        good.push(move r)
+    }
+    ready = move good
+    if ready.is_empty() { return .Ended(.Parts(std.mem.take(mut refused))) }
+    let (why, churns) = state.with_mutex { mut s => (s.refusal(database), s.must_wait(l, ready)) }
+    if why is .Some(e) { return .Ended(.Nothing(ready[0].at, e.clone())) }
+    if churns is .Some(at) { return .Churning(at) }
+    // After every check, because what the log has can come back.
+    if logged {
+        for r in mut ready { r.cuts = match r.hold { .Some(b) => split_rows(b, PART_BYTES), .None => [] } }
+        drop_too_large(state, database, mut ready, mut refused)
+        if ready.is_empty() { return .Ended(.Parts(std.mem.take(mut refused))) }
+        if append_parts(state, PART_BYTES, database, mut ready) is .Some((at, e)) { return .Ended(.Nothing(at, e.clone())) }
+    } else {
+        for r in mut ready { r.runs = [Run { token: .None, rows: r.rows, exact: true }] }
+    }
+    let tokens = tokens_in(ready)
+    let now = std.sys.Clock.now()
+    let (why, tasks) = state.with_mutex { mut s => s.accept_all(l, database, mut ready, import, now) }
+    for _ in 0..std.num.min(tasks, l.workers) { let _ = wake.try_send(()) }
+    if why is .Some(e) {
+        if retract(state, database, ready[0].measurement, tokens) { return .Ended(.Nothing(ready[0].at, e.clone())) }
+        // The log can be closed already, and then the next start brings the rows back.
+        state.with_mutex { mut s => s.stats.refused_log += 1 }
+        return .Ended(.Nothing(ready[0].at, .NotLogged { message: "write refused: ${e.text()}; the rows are still in the write-ahead log and may be replayed at the next start, so a retry can duplicate them" }))
+    }
+    .Ended(.Parts(std.mem.take(mut refused)))
+}
+
+/// The batch as it goes into the log and a buffer.
+priv fn settled_batch(state: std.sync.Shared<std.sync.Mutex<State>>, database: str, measurement: str, move batch: Batch) -> Batch
+    needs { FlushStore, Schemas, std.Log } fails { WriteError } {
     // A wrong name is no reason to try again, which types that are not known would be.
     check_names(database, measurement)?
-    batch = settle_decimals(database, measurement, move batch, false)?.batch
-    note_undeclared(state, database, measurement, batch)
-    check_batch(database, measurement, batch, false)?
-    if state.with_mutex({ mut s => s.refusal(database) }) is .Some(err) { fail err.clone() }
-    // After every check, because what the log has can come back.
-    let runs: Vec<Run> = if logged { append_rows(state, PART_BYTES, database, measurement, batch)? } else { [Run { token: .None, rows: batch.rows(), exact: true }] }
-    let tokens = tokens_of(runs)
-    if buffer_rows(state, l, wake, database, measurement, move batch, move runs, import) is .Some(err) {
-        retract(state, database, measurement, tokens)
-        fail err.clone()
+    let s = settle_decimals(database, measurement, move batch, false)?
+    note_undeclared(state, database, measurement, s.batch)
+    check_batch(database, measurement, s.batch, false)?
+    move s.batch
+}
+
+/// Waits until no table of the group has to wait for a worker. False when that takes too long.
+priv fn await_worker(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, ready: [Ready], end: u64) -> bool {
+    loop {
+        let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = state.with_mutex { mut s => if s.phase == .Open && s.must_wait(l, ready).is_some() { .Some(s.changed.share()) } else { .None } }
+        let .Some(flag) = move flag else { return std.sync.wait_clock_ns() < end }
+        if !wait_flag(move flag, end) { return false }
     }
 }
 
@@ -1589,7 +1763,7 @@ pub fn WriteError.reason(e: WriteError) -> str {
 
 /// Seconds for the `Retry-After` header of a 503; 0 is none.
 pub fn WriteError.retry_after(e: WriteError) -> u64 {
-    match e { .Full | .TypesUnknown | .NoSpace(_) | .NotLogged { .. } => 5, .Sealed(why) => match why { .Deleted => 1, .Restored => 5, .Kept => 60 }, _ => 0 }
+    match e { .Full | .TypesUnknown | .Churn | .NoSpace(_) | .NotLogged { .. } => 5, .Sealed(why) => match why { .Deleted => 1, .Restored => 5, .Kept => 60 }, _ => 0 }
 }
 
 /// Why [[Buffer.write]] would refuse the content of a batch. Ask for all batches of a request before
@@ -1649,7 +1823,7 @@ priv fn buffer_rows(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, wa
     let hold: Option<Batch> = .Some(move batch)
     loop {
         let now = std.sys.Clock.now()
-        let step = state.with_mutex { mut s => s.accept(l, key, signature, bytes, mut hold, mut runs, import, now) }
+        let step = state.with_mutex { mut s => s.accept(l, key, signature, bytes, mut hold, mut runs, import, now, true) }
         match move step {
             .Taken { wakes } => {
                 if wakes { let _ = wake.try_send(()) }
@@ -1667,34 +1841,108 @@ priv fn buffer_rows(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, wa
     }
 }
 
-/// Appends a batch to the log. Rows that it did not take, when the write is accepted all the same,
-/// have a run without a token. When this fails, nothing of the batch is left in the log.
-priv fn append_rows(state: std.sync.Shared<std.sync.Mutex<State>>, limit: u64, database: str, measurement: str, batch: Batch) -> Vec<Run>
-    needs { wal.Wal, std.sys.Clock, std.tasks.Tasks, std.Log } fails { WriteError } {
-    let runs: Vec<Run> = []
-    for (from, to) in split_rows(batch, limit) {
-        match move (try wal.Wal.append(database, log_payload(measurement, batch, from, to), to - from)) {
-            .Ok(t) => runs.push(Run { token: .Some(t.clone()), rows: to - from, exact: true }),
-            .Err(e) => {
-                let refused = wal.Wal.durable() || e.kind == .DiskPressure
-                let tokens = tokens_of(runs)
-                if refused && e.kind == .TooLarge {
-                    retract(state, database, measurement, tokens)
-                    fail .Content { message: "the write has a row that is too large for the write-ahead log" }
-                }
-                note_unlogged(state, e, database, measurement, to - from, refused)
-                if !refused { add_run(mut runs, Run { token: .None, rows: to - from, exact: true }); continue }
-                retract(state, database, measurement, tokens)
-                if e.kind != .DiskPressure { state.with_mutex { mut s => s.stats.refused_log += 1 } }
-                fail .NotLogged { message: if e.kind == .DiskPressure {
-                    "write refused: the WAL volume is low on free space (WAL volume disk pressure); nothing was written, retry"
-                } else {
-                    "write refused: the WAL entry could not be made durable (${e.text}); if it reached the WAL file it may still be replayed at the next start, so a retry can duplicate it"
-                } }
-            }
+/// Refuses the parts with a row that no entry can hold. Before anything is in the log, so nothing of them can come back.
+priv fn drop_too_large(state: std.sync.Shared<std.sync.Mutex<State>>, database: str, mut ready: Vec<Ready>, mut refused: Vec<Option<str>>)
+    needs { wal.Wal, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    if !wal.Wal.durable() { return }
+    let good: Vec<Ready> = Vec.with_capacity(ready.len())
+    for r in move std.mem.take(mut ready) {
+        let large: Option<Cut> = match r.hold { .Some(b) => too_large(b, r.measurement, r.cuts, wal.max_payload(database)), .None => .None }
+        let .Some(c) = large else { good.push(move r); continue }
+        refused[r.at] = .Some(ROW_TOO_LARGE.clone())
+        // The log says so itself, and counts it.
+        let .Some(b) = r.hold else { continue }
+        match move (try wal.Wal.append(database, log_payload(r.measurement, b, c.from, c.to), c.to - c.from)) {
+            .Err(e) => note_unlogged(state, e, database, r.measurement, c.to - c.from, true),
+            .Ok(t) => { let _ = retract(state, database, r.measurement, [t.clone()]) }
         }
     }
-    runs
+    ready = move good
+}
+
+priv const ROW_TOO_LARGE: str = "the write has a row that is too large for the write-ahead log"
+
+/// The entries that are waited for together.
+priv struct Chunk {
+    entries: Vec<wal.Payload> = []
+    bytes: u64 = 0
+    /// For each entry, whose part it is and how many rows it has.
+    of: Vec<(u64, u64)> = []
+}
+
+/// Puts the parts into the log, and the runs of each into `ready`. Rows that the log did not take, when the write is accepted
+/// all the same, have a run without a token. `limit`: for the payloads that are waited for together. When it fails, nothing of the group counts in the log; then it says at which part, and why.
+priv fn append_parts(state: std.sync.Shared<std.sync.Mutex<State>>, limit: u64, database: str, mut ready: Vec<Ready>) -> Option<(u64, WriteError)>
+    needs { wal.Wal, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let durable = wal.Wal.durable()
+    let chunk = Chunk {}
+    for i in 0..ready.len() {
+        let cuts = std.mem.take(mut ready[i].cuts)
+        let names = match ready[i].hold { .Some(b) => names_size(b, ready[i].measurement), .None => 0 }
+        for Cut { from, to, size } in cuts {
+            // Before the next payload is made, so that it is not held during the wait.
+            if !chunk.entries.is_empty() && (chunk.bytes + names + size > limit || chunk.entries.len() == wal.MOST_ENTRIES) {
+                if append_chunk(state, database, mut ready, move std.mem.replace(mut chunk, Chunk {})) is .Some(why) { return .Some(why) }
+            }
+            let payload: Vec<u8> = match ready[i].hold { .Some(b) => log_payload(ready[i].measurement, b, from, to), .None => [] }
+            if !durable {
+                match move (try wal.Wal.append(database, payload, to - from)) {
+                    .Ok(t) => ready[i].runs.push(Run { token: .Some(t.clone()), rows: to - from, exact: true }),
+                    .Err(e) => {
+                        let full = e.kind == .DiskPressure
+                        note_unlogged(state, e, database, ready[i].measurement, to - from, full)
+                        if full { return .Some(take_back(state, database, ready, i, e)) }
+                        add_run(mut ready[i].runs, Run { token: .None, rows: to - from, exact: true })
+                    }
+                }
+                continue
+            }
+            chunk.bytes += payload.len()
+            chunk.entries.push(wal.Payload { bytes: move payload, rows: to - from })
+            chunk.of.push((i, to - from))
+        }
+    }
+    if chunk.entries.is_empty() { return .None }
+    append_chunk(state, database, mut ready, move chunk)
+}
+
+/// Waits until the chunk is on the disk.
+priv fn append_chunk(state: std.sync.Shared<std.sync.Mutex<State>>, database: str, mut ready: Vec<Ready>, move chunk: Chunk) -> Option<(u64, WriteError)>
+    needs { wal.Wal, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let Chunk { entries, of, .. } = move chunk
+    let (first, _) = of[0]
+    match move (try wal.Wal.append_all(database, move entries)) {
+        .Ok(tokens) => {
+            for n in 0..of.len() { ready[of[n].0].runs.push(Run { token: .Some(tokens[n].clone()), rows: of[n].1, exact: true }) }
+            .None
+        }
+        .Err(e) => {
+            let rows: u64 = 0
+            for (_, n) in of { rows += n }
+            note_unlogged(state, e, database, ready[first].measurement, rows, true)
+            .Some(take_back(state, database, ready, first, e))
+        }
+    }
+}
+
+/// Takes back what the log has of the group. What to tell the client.
+priv fn take_back(state: std.sync.Shared<std.sync.Mutex<State>>, database: str, ready: [Ready], i: u64, e: wal.Error) -> (u64, WriteError)
+    needs { wal.Wal, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let _ = retract(state, database, ready[i].measurement, tokens_in(ready))
+    if e.kind == .TooLarge { return (ready[i].at, .Content { message: ROW_TOO_LARGE.clone() }) }
+    if e.kind != .DiskPressure { state.with_mutex { mut s => s.stats.refused_log += 1 } }
+    (ready[i].at, .NotLogged { message: if e.kind == .DiskPressure {
+        "write refused: the WAL volume is low on free space (WAL volume disk pressure); nothing was written, retry"
+    } else {
+        "write refused: the WAL entry could not be made durable (${e.text}); if it reached the WAL file it may still be replayed at the next start, so a retry can duplicate it"
+    } })
+}
+
+/// Every token of a group.
+priv fn tokens_in(ready: [Ready]) -> Vec<wal.Token> {
+    let out: Vec<wal.Token> = []
+    for r in ready { out.append_move(tokens_of(r.runs)) }
+    out
 }
 
 /// Counts an entry that the log did not take, and says so.
@@ -1720,20 +1968,21 @@ priv fn note_unlogged(state: std.sync.Shared<std.sync.Mutex<State>>, e: wal.Erro
     else { std.Log.error("WAL write failed - data may be lost on crash", fields) }
 }
 
-/// Takes back entries of a refused write. The log knows it at once; the wait is for the disk.
-priv fn retract(state: std.sync.Shared<std.sync.Mutex<State>>, database: str, measurement: str, tokens: [wal.Token])
+/// Takes back entries of a refused write. The log knows it at once; the wait is for the disk. False when they can come back.
+priv fn retract(state: std.sync.Shared<std.sync.Mutex<State>>, database: str, measurement: str, tokens: [wal.Token]) -> bool
     needs { wal.Wal, std.sys.Clock, std.tasks.Tasks, std.Log } {
-    if tokens.is_empty() { return }
+    if tokens.is_empty() { return true }
     let start = std.sys.Clock.now()
     let why = try {
         with_timeout(std.time.Duration { ns: log_wait(state) }) { wal.Wal.retract(tokens)? }
-        return
+        return true
     } catch { wal.Error { text, .. } => text.clone(), std.tasks.Timeout { .. } => "no answer in time" }
     if note_trouble(state, std.sys.Clock.now().saturating_sub(start)) {
         std.Log.error("A refused write is perhaps still in the write-ahead log: its rows can appear after a crash", [
             .Str("database", database), .Str("measurement", measurement), .Str("error", why),
         ])
     }
+    false
 }
 
 /// Whether the caller's scope is cancelled. `std.tasks.scope_cancelled` does not know it on simulated
@@ -1789,16 +2038,49 @@ priv fn State.refusal(s: State, database: str) -> Option<WriteError> {
     .None
 }
 
+/// Whether a part would find that its buffer holds other columns while an earlier one of the table, with others again, still waits
+/// for a worker, and which part of the request that is. Parts are asked for as they will come: each against the one before it. It
+/// reserves nothing.
+priv fn State.must_wait(s: State, l: Limits, ready: [Ready]) -> Option<u64> {
+    if s.queue.len() < l.queue || s.over.is_empty() { return .None }
+    let last: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for r in ready {
+        if !s.over.contains_str(r.key) { continue }
+        let before = last.get_cloned(r.key)
+        if before is .None && s.buffers.get_view_str(r.key) is .Some(b) { before = .Some(b.signature.clone()) }
+        if before is .Some(sig) && sig != r.signature { return .Some(r.at) }
+        last.insert(r.key.clone(), r.signature.clone())
+    }
+    .None
+}
+
+/// Puts all parts into buffers, or none: then it says why. In one step, because the end of the server and a seal hand over the
+/// buffers that are there, and nobody would store what comes later. Also returns how many workers have something to do.
+priv fn State.accept_all(mut s: State, l: Limits, database: str, mut ready: Vec<Ready>, import: Option<u64>, now: u64) -> (Option<WriteError>, u64) {
+    if s.refusal(database) is .Some(e) { return (.Some(e.clone()), 0) }
+    let tasks: u64 = 0
+    for r in mut ready {
+        match move s.accept(l, r.key, r.signature, r.bytes, mut r.hold, mut r.runs, import, now, false) {
+            .Taken { wakes } => if wakes { tasks += 1 },
+            // It does not wait, and the rest was asked above.
+            .Full(flag) => std.sync.Shared.release(move flag),
+            .Closing | .Sealed(_) => {}
+        }
+    }
+    (.None, tasks)
+}
+
 /// Puts the batch into its buffer. A buffer with other columns goes to the queue first, in the
 /// same step, so no other writer can get in between. It may go beyond the queue's limit once for
-/// each key: only writes that keep changing the columns of one measurement ever wait.
-priv fn State.accept(mut s: State, l: Limits, key: str, signature: str, bytes: u64, mut hold: Option<Batch>, mut runs: Vec<Run>, import: Option<u64>, now: u64) -> Accepted {
+/// each key: only writes that keep changing the columns of one measurement ever wait. Without `patient` it goes beyond it as
+/// often as it has to, for rows that the log has already.
+priv fn State.accept(mut s: State, l: Limits, key: str, signature: str, bytes: u64, mut hold: Option<Batch>, mut runs: Vec<Run>, import: Option<u64>, now: u64, patient: bool) -> Accepted {
     match s.refusal(names_of(key).0) { .None => {}, .Some(.Sealed(why)) => return .Sealed(why), .Some(_) => return .Closing }
     let wakes = false
     let other = if s.buffers.get_view_str(key) is .Some(b) { b.signature != signature } else { false }
     if other {
         let beyond = s.queue.len() >= l.queue
-        if beyond && s.over.contains_str(key) { return .Full(s.changed.share()) }
+        if beyond && patient && s.over.contains_str(key) { return .Full(s.changed.share()) }
         s.detach_to_queue(key)
         if beyond { s.over.insert(key.clone(), s.next_id) }
         wakes = true

@@ -161,7 +161,7 @@ What the gate cannot do: when something else fills the disk faster than the buff
 
 Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on no other unit.
 
-- **`Wal`**, called by ingest: `append`, `mark_flushed`, `flush_failed`, `flush_unclear`, `retract`, `record_intent`, `pending`, `position`, `pending_before`, `replay_soon`, `owed`.
+- **`Wal`**, called by ingest: `append`, `append_all`, `mark_flushed`, `flush_failed`, `flush_unclear`, `retract`, `record_intent`, `pending`, `position`, `pending_before`, `replay_soon`, `owed`.
 - **`Replay`**, implemented by `arc_msgpack`: decodes an entry and puts its rows back into the buffer.
 - **`Flusher`**, implemented by ingest: `flush_all` and `adopt_intent`.
 
@@ -176,6 +176,7 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 - So an intent can stand before the entries that it names, even in an older file. Its file is kept until they are finished. And recovery asks storage about the open intents of a file, and writes their checkpoints, before it deletes that file.
 - What storage has confirmed for an intent stays known until its checkpoint is on the disk, also when somebody deletes or rewrites the stored file in the meantime. Recovery does not ask again, `pending` counts these rows, and the maintenance writes the checkpoint again.
 - An entry whose rows were all stored or retracted while it waited in the queue is not written at all.
+- `append_all` writes several entries in one piece and waits once for them, all or none. When that write fails and the file cannot be cut back either, whole entries of the group stay in it. With a second try in a new file they are there twice; a replay takes an entry with a number once, and a checkpoint counts for both. Without one they are retracted like after a failed sync.
 - Stored rows count as open until their checkpoint is on the disk. A checkpoint that fails is kept in the ledger, and the maintenance writes it again; the rows are not replayed in the meantime.
 - `Replay` can buffer an entry in several parts under the token of the whole entry. So during a replay that token proves nothing when it is reported as stored; the entry is stored when a complete flush has ended and no part has failed. A `row_token` counts at once.
 - The number of rows of an entry from an earlier process is known after its first replay. Until then no checkpoint names the whole entry. A number that does not fit the entry keeps the file.
@@ -213,10 +214,10 @@ Names and types are Go's, and `/metrics` is at most 250 ms behind, `dir_bytes` w
 | `arc_wal_…` | Counts |
 |---|---|
 | `dropped_entries_total` | entries that the full queue did not take (`queued` only) |
-| `failed_writes_total`, `disk_full_writes_total`, `recovered_writes_total` | entries in no file; those of them because of a full disk or quota; those that went to a new file instead |
+| `failed_writes_total`, `disk_full_writes_total`, `recovered_writes_total` | writes to the file that failed; those of them because of a full disk or quota; those that went to a new file instead. A group of `append_all` is one write |
 | `failed_syncs_total`, `durable_ack_timeouts_total` | failed syncs; durable writes that waited longer than `wal.ack_timeout_seconds` |
 | `durable_ack_failing` | 1 from a durable write refused because of the disk until the next sync that works. Without writes the log tries one each second. A sync can work while the disk is still full, so then it is 1 for at most about a second after each refused write |
-| `not_durable_rejections_total` | writes answered 503 `wal_not_durable`. A request with several measurements ends at the first |
+| `not_durable_rejections_total` | writes answered 503 `wal_not_durable`, each request once |
 | `oversized_payloads_total` | payloads refused for their size |
 | `retractions_failed_total` | retractions of refused writes that did not get to the disk, or not in time. The maintenance writes them later |
 | `flush_intents_written_total`, `flush_intents_dropped_total` | files of a flush with an intent and without one, also when the store does not take the file afterwards. The replay stores entries as a whole without an intent, and does not count here |
