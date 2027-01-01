@@ -19,11 +19,11 @@ The verdict: each acknowledged row is there once, with its time and value, in th
 deleted is gone, and nothing else is; a continuous query has all rows that were acknowledged before its window ended; the last backup
 has all from before it began. Memory, open files, threads and the other directories stop growing (runs of 30 minutes and more). Each
 warning and error in the log has an entry in EXPECTED. DUCKDB names the DuckDB CLI that reads the files. `--out` gets samples.csv,
-result.json and the log. A failure keeps all files.
+result.json and the log, and memory.txt from macOS. A failure keeps all files.
 
 DuckDB keeps no data of files on S3 in memory here: that cache fills for hours by design, and would hide what else grows.
 """
-import argparse, base64, collections, contextlib, csv, ctypes, datetime, gzip, http.client, json, os, random, re, shutil, signal, socket, statistics, struct, subprocess, sys, tempfile, threading, time
+import argparse, base64, collections, contextlib, csv, ctypes, datetime, gzip, http.client, json, math, os, random, re, shutil, signal, socket, statistics, struct, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'conformance'))
@@ -45,20 +45,42 @@ LEAST_FREE = (20 if LONG else 2) << 30
 # What may not go on growing: by how much of its value, and by how much in all, before it counts.
 BOUNDED = {'memory': (0.15, 100 * MB), 'files_open': (0, 10), 'threads': (0, 10), 'children': (0, 4), 'wal': (0.5, 64 * MB), 'spill': (0.5, 64 * MB), 'jobs': (0.5, 256 * MB), 'arc_db_wal': (0.5, 64 * MB)}
 
+# The files of an hour are merged from one to two hours after it began to be written. So the load is the same in each hour only from the third one
+# on, and a run of three hours and more compares the last hour with the one before it, and is strict. At 2000 rows a second for 35 minutes the
+# memory went up and down by 6 MB around its trend, and nothing else showed one.
+STRICT = {'memory': (0, 60 * MB), 'files_open': (0, 20), 'threads': (0, 10), 'children': (0, 4), 'wal': (0, 32 * MB), 'spill': (0.5, 64 * MB), 'jobs': (0.5, 256 * MB), 'arc_db_wal': (0, 16 * MB)}
+def lasts_hours(samples): return samples[-1]['at'] - samples[0]['at'] > 170 * 60
+def hours(samples):
+    """The last hour and the one before."""
+    end = samples[-1]['at']
+    return [s for s in samples if end - 7200 < s['at'] <= end - 3600], [s for s in samples if s['at'] > end - 3600]
+
 def growth(samples, names=BOUNDED):
-    """The last quarter of the samples against the second. The first is for warming up. What grew too much, as texts."""
-    n, wrong = len(samples) // 4, []
+    """What grew too much, as texts. In a short run the last quarter of the samples against the second; the first is for warming up."""
+    n, wrong, long = len(samples) // 4, [], lasts_hours(samples)
+    (before, after), rules = (hours(samples), STRICT) if long else ((samples[n:2 * n], samples[-n:]), BOUNDED)
     for name in names:
-        part, least = BOUNDED[name]
+        part, least = rules[name]
         # Memory goes up and down with each compaction. Of the others the highest value counts.
         of = statistics.median if name == 'memory' else max
-        early, late = (of([s[name] for s in x]) for x in (samples[n:2 * n], samples[-n:]))
-        if late - early > max(least, part * early): wrong.append('%s grows: %s in the second quarter, %s in the last' % (name, show(early, name), show(late, name)))
+        early, late = (of([s[name] for s in x]) for x in (before, after))
+        if late - early > max(least, part * early): wrong.append('%s grows: %s %s, %s in the last' % (name, show(early, name), 'in the hour before the last' if long else 'in the second quarter', show(late, name)))
+    return wrong
+
+def keeps_pace(samples):
+    """What grows with the rows by design may not grow faster than they do, and the files have to be merged."""
+    wrong, (before, after) = [], hours(samples)
+    for name in ('arc_db', 'log'):
+        early, late = ((x[-1][name] - x[0][name]) / max(1, x[-1]['rows'] - x[0]['rows']) for x in (before, after))
+        if late > 1.3 * early + 0.05: wrong.append('%s grows faster than the rows: %.2f bytes a row in the hour before the last, %.2f in the last' % (name, early, late))
+    if not A.s3:
+        early, late = (min(s['data_files'] - s['links_files'] for s in x) for x in (before, after))
+        if late > 1.25 * early + 1000: wrong.append('compaction does not keep up: never less than %d files in the hour before the last, and %d in the last' % (early, late))
     return wrong
 
 def slope(samples, name):
-    """By how much it grows in an hour, by least squares, after the first quarter."""
-    xs = [(s['at'] / 3600, s[name]) for s in samples[len(samples) // 4:]]
+    """By how much it grows in an hour, by least squares, after the first quarter, or after the first half of a run of hours."""
+    xs = [(s['at'] / 3600, s[name]) for s in samples[len(samples) // (2 if lasts_hours(samples) else 4):]]
     mx, my = (sum(x) / len(xs) for x in zip(*xs)); under = sum((x - mx) ** 2 for x, _ in xs)
     return sum((x - mx) * (y - my) for x, y in xs) / under if under else 0.0
 
@@ -67,10 +89,14 @@ def show(x, name): return '%d' % x if name in ('files_open', 'threads', 'childre
 def selftest():
     def made(f): return [{'at': i * 10, 'memory': f(i) * MB} for i in range(1440)]
     for what, grows, f in [('flat', False, lambda i: 800), ('saw teeth', False, lambda i: 700 + i % 60 * 5), ('warming up', False, lambda i: min(900, 300 + i * 3)),
-                           ('100 MB an hour', True, lambda i: 400 + i / 3.6), ('one step late', True, lambda i: 600 if i < 900 else 900), ('a little noise', False, lambda i: 800 + i * 7 % 13)]:
+                           ('100 MB an hour', True, lambda i: 400 + i / 3.6), ('one step late', True, lambda i: 600 if i < 900 else 900), ('a little noise', False, lambda i: 800 + i * 7 % 13), ('slower and slower', False, lambda i: 300 + 60 * math.log(i + 1)), ('with each hour of files', False, lambda i: 400 + i % 360 / 2)]:
         assert bool(growth(made(f), ['memory'])) == grows, what
     assert abs(slope(made(lambda i: i / 3.6), 'memory') / MB - 100) < 1
     threads = [{'at': i * 10, 'threads': 40 + (i > 1200) * 12} for i in range(1440)]; assert growth(threads, ['threads'])
+    def paced(files, db): return [{'at': i * 10, 'rows': i * 20_000, 'data_files': files(i), 'links_files': 0, 'arc_db': db(i), 'log': i * 6000} for i in range(1440)]
+    saw = lambda i: 11_000 + i % 360 * 30
+    assert not keeps_pace(paced(saw, lambda i: i * 24_000)) and not A.s3
+    assert len(keeps_pace(paced(lambda i: i * 30, lambda i: i * 24_000))) == 1 and len(keeps_pace(paced(saw, lambda i: i * i * 60))) == 1
     print('ok: the verdict on growth')
 
 if A.selftest: selftest(); sys.exit()
@@ -365,7 +391,8 @@ last_backup = False
 def back_up():
     global last_backup
     c = Client()
-    for _ in every(300 if LONG else 20, 60 if LONG else 15):
+    # Each file takes the same time, and a run of hours has ten thousands of them. There has to be time without a backup, too.
+    for _ in every(900 if A.minutes >= 180 else 300 if LONG else 20, 60 if LONG else 15):
         at = time.time(); status, r = c.ask('POST', '/api/v1/backup', {}, ok=(202, 503, 0))
         if status != 202: notes['a backup was refused: %s' % r] += 1; continue
         while (s := c.ask('GET', '/api/v1/backup/status'))['status'] == 'running': assert time.time() < at + 1800, s; time.sleep(0.5)
@@ -463,6 +490,8 @@ def sample(broker):
             with contextlib.suppress(OSError): s['children_memory'] += sizes(pid)[0]
         for name, path in names.items(): s[name.lower()], s[name.lower() + '_files'] = weight(path)
         s['data'], s['data_files'] = weight(store.dir if store else DATA)
+        # A backup has a second name for each file while it copies.
+        s['links_files'] = weight(DATA + '/_backup_links')[1]
         s['arc_db'], s['arc_db_wal'], s['log'] = file_size(DB), file_size(DB + '-wal'), file_size(LOG)
         s['broker_memory'] = sizes(broker.p.pid)[0]; s['store_memory'] = sizes(store.proc.pid)[0] if store else 0
         text = c.raw('GET', '/metrics')[1].decode()
@@ -666,6 +695,9 @@ def main():
         runs = [x for x in c.ask('GET', '/api/v1/retention/%d/executions?limit=1000' % policy)['executions'] if x['status'] == 'completed']
         done['retention_by_the_schedule'], done['rows_by_scheduled_retention'] = len(runs), sum(x['deleted_count'] or 0 for x in runs)
         check_audit(c)
+    if LONG and sys.platform == 'darwin':
+        # What the memory consists of, for whoever has to find out why it grew.
+        with open(out + '/memory.txt', 'w') as f, contextlib.suppress(subprocess.TimeoutExpired): subprocess.run(['vmmap', '--summary', str(live.pid)], stdout=f, stderr=subprocess.STDOUT, timeout=120)
     if A.flood:
         phase, flood_began = 'flood', time.time()
         print('full speed for %.1f minutes' % A.flood, flush=True); crowd = [part(flood, None) for _ in range(6)]
@@ -729,7 +761,7 @@ def judge():
     if done['backups_failed'] * 4 > done['backups']: wrong('too many backups failed:', done['backups_failed'], dict(notes))
     if not last_backup: wrong('the last backup failed', dict(notes))
     if LONG:
-        for text in growth(samples): wrong(text)
+        for text in growth(samples) + (keeps_pace(samples) if lasts_hours(samples) else []): wrong(text)
         # Half of what the schedules ask for: retention every 2 minutes, two queries every 10 s, and compaction of days that nobody writes to any more.
         least = {'compactions_by_the_schedule': A.minutes / 6, **({'retention_by_the_schedule': A.minutes / 4, 'rows_by_scheduled_retention': acknowledged['old'] / 2, 'windows': A.minutes * 6} if A.license else {})}
         for name, n in least.items():
