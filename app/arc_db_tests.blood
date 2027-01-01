@@ -1,0 +1,133 @@
+namespace arc
+
+priv const MOVED: str = "db/cpu/2026/01/01/cpu_20260101_000000_daily-0123456789abcdef.parquet"
+priv const SECRET: str = "trial-secret-0123456789-0123456789"
+/// The form of a hash from before version 26. No token is known that has it.
+priv const GOOD: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+/// What a start does with the file at `path`, up to where it listens.
+priv fn start_with(d: DbSettings, path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { std.sys.IoError, sql.Error } {
+    try {
+        // It waits, as after a restore.
+        std.sys.Fs.rename(path, "$path.pending-restore")?
+        apply_restored_db(path, .Some("/no/data"), d.tokens.enabled)?
+        check_go_tiering(path, path, .Some("/no/data"))?
+        provide { sql.sqlite.Open(path, readers: 1, busy_ms: 5000) } {
+            prepare_tables(d, path)?
+            if d.tokens.enabled { let _ = auth.prepare(d.tokens) catch { e => fail CannotStart { text: e.text() } } }
+        }
+        ""
+    } catch { CannotStart { text } => text, e => fail e }
+}
+
+priv fn trial_of(d: DbSettings, path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    provide { backup.DbTrial.OfStart(d) } { match try backup.DbTrial.run(path) { .Ok(_) => "", .Err(e) => e.text.clone() } }
+}
+
+// Each case hashes tokens as a server does.
+@timeout(ms: 180000)
+test "the trial of a restored arc.db refuses what the start would refuse, and a server that nobody could administer" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-trial-")?
+        defer tmp.close() ?? ()
+        let token = "INSERT INTO api_tokens(name, token_hash, token_prefix, permissions, enabled, expires_at) VALUES"
+        let cold = "CREATE TABLE tier_files(path TEXT, database TEXT, measurement TEXT, tier TEXT)"
+        // What is in the file, what the settings have, whether the start refuses it, and what the trial says.
+        let cases: Vec<(str, str, bool, str)> = [
+            ("$token ('a', '$GOOD', 'p', 'read,admin', 1, NULL)", "", false, ""),
+            // A start makes a token then.
+            ("", "", false, ""),
+            ("$token ('a', '$GOOD', 'p', 'read,write', 1, NULL)", "", false, "nobody could administer"),
+            ("$token ('a', '$GOOD', 'p', 'admin', 0, NULL)", "", false, "nobody could administer"),
+            ("$token ('a', '$GOOD', 'p', 'admin', 1, '2020-01-01 00:00:00')", "", false, "nobody could administer"),
+            ("$token ('a', '$GOOD', 'p', 'admin', 1, '2999-01-01 00:00:00')", "", false, ""),
+            ("$token ('a', '$GOOD', 'p', 'admin', 1, 'tomorrow')", "", false, "nobody could administer"),
+            ("$token ('a', '$GOOD', 'p', 'administrator', 1, NULL)", "", false, "nobody could administer"),
+            // These two are ways in.
+            ("$token ('a', '$GOOD', 'p', 'read', 1, NULL)", "platform", false, ""),
+            ("$token ('a', '$GOOD', 'p', 'read', 1, NULL)", "recovery", false, ""),
+            // Without authentication everybody may do everything.
+            ("$token ('a', '$GOOD', 'p', 'read', 1, NULL)", "off", false, ""),
+            ("$token ('a', '$GOOD', 'p', 'admin', 1, NULL); INSERT INTO rbac_organizations(name) VALUES ('o'); INSERT INTO rbac_teams(organization_id, name) VALUES (1, 't'); INSERT INTO rbac_token_memberships(token_id, team_id) VALUES (1, 1)", "", true, "members of RBAC teams"),
+            // The start ends these memberships, but only after it has refused them in a restored file.
+            ("$token ('arc-platform', '$GOOD', 'p', 'admin', 1, NULL); INSERT INTO rbac_organizations(name) VALUES ('o'); INSERT INTO rbac_teams(organization_id, name) VALUES (1, 't'); INSERT INTO rbac_token_memberships(token_id, team_id) VALUES (1, 1)", "platform", true, "members of RBAC teams"),
+            // No token has such a hash.
+            ("$token ('a', 'h-mark', 'p', 'admin', 1, NULL)", "", false, "nobody could administer"),
+            ("$cold; INSERT INTO tier_files VALUES ('db/cpu/a.parquet', 'db', 'cpu', 'cold')", "", true, "1 data files are in cold storage"),
+            ("$cold; INSERT INTO tier_files VALUES ('db/cpu/a.parquet', 'db', 'cpu', 'hot')", "", false, ""),
+            ("$cold; INSERT INTO tier_files VALUES ('$MOVED', 'db', 'cpu', 'cold')", "", true, "does not have the list"),
+            ("CREATE TABLE tier_migrations(started_at TEXT); CREATE INDEX ${tiering.INDEX} ON tier_migrations(started_at)", "", true, "has the index"),
+            // Tables that are not as they should be.
+            ("CREATE TABLE t(x TEXT); CREATE INDEX retention_policies ON t(x)", "", true, "Cannot prepare the tables in the arc.db of the backup"),
+            ("CREATE TABLE t(x TEXT); CREATE INDEX continuous_queries ON t(x)", "", true, "Cannot prepare the tables in the arc.db of the backup"),
+            ("CREATE TABLE mqtt_subscriptions(id TEXT)", "", true, "MQTT subscriptions in the arc.db of the backup"),
+            ("CREATE TABLE arc_iceberg_drops(x TEXT)", "", true, "Iceberg export in the arc.db of the backup"),
+            ("CREATE TABLE arc_iceberg_missing(x TEXT)", "", true, "Iceberg export in the arc.db of the backup"),
+            // What is off does not matter.
+            ("CREATE TABLE mqtt_subscriptions(id TEXT); CREATE TABLE arc_iceberg_drops(x TEXT)", "units off", false, ""),
+        ]
+        let n: u64 = 0
+        for (rows, with, refused, says) in cases {
+            n += 1
+            let d = DbSettings { export: with != "units off", unit: lifecycle.Settings { retention: true, continuous_queries: true, max_sql_length: 10_000 }, mqtt: with != "units off", tokens: auth.TokenSettings { enabled: with != "off" } }
+            if with == "platform" { d.tokens.platform_token = SECRET }
+            if with == "recovery" { d.tokens.bootstrap_token = SECRET; d.tokens.force_bootstrap = true }
+            let (a, b) = ("${tmp.path()}/$n-a", "${tmp.path()}/$n-b")
+            for path in [a.clone(), b.clone()] { provide { sql.sqlite.Open(path, readers: 0, busy_ms: 1000) } {
+                auth.migrate()?
+                for s in rows.split("; ") { if !s.is_empty() { let _ = sql.exec(s, [])? } }
+            } }
+            let (started, tried) = (start_with(d, a)?, trial_of(d, b))
+            assert "$n ${!started.is_empty()} $started" == "$n $refused $started"
+            assert "$n ${tried.is_empty() == says.is_empty() && tried.contains(says)} $tried" == "$n true $tried"
+            // The trial never lets through what the start refuses.
+            assert started.is_empty() || !tried.is_empty()
+            assert !tried.contains(GOOD) && !tried.contains("h-mark") && !tried.contains(SECRET)
+        }
+    }
+}
+
+test "a trial leaves the databases alone that retention and continuous queries have for themselves" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-trial-")?
+        defer tmp.close() ?? ()
+        let (own, path) = ("${tmp.path()}/own.db", "${tmp.path()}/copy")
+        provide { sql.sqlite.Open(path, readers: 0, busy_ms: 1000) } { auth.migrate()? }
+        let d = DbSettings { export: false, unit: lifecycle.Settings { retention: true, continuous_queries: true, retention_file: .Some(own.clone()), query_file: .Some(own.clone()), max_sql_length: 10_000 }, mqtt: false, tokens: auth.TokenSettings {} }
+        assert trial_of(d, path) == "" && !std.sys.Fs.exists(own)?
+    }
+}
+
+test "a file that is no database is refused by the trial" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-trial-")?
+        defer tmp.close() ?? ()
+        std.sys.Fs.write("${tmp.path()}/copy", std.bytes.of_str("x".repeat(4096)))?
+        assert trial_of(DbSettings { export: false, unit: lifecycle.Settings { retention: false, continuous_queries: false, max_sql_length: 1 }, mqtt: false, tokens: auth.TokenSettings {} }, "${tmp.path()}/copy").contains("cannot be read")
+    }
+}
+
+test "what a trial does to its copy is not in the log of the server, and what the operator has to know is" {
+    let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer lines.release_mutex()
+    provide { std.sys.Host, Kept(lines) } {
+        let tmp = std.test.TempDir.with_prefix("arc-trial-")?
+        defer tmp.close() ?? ()
+        let unit = lifecycle.Settings { retention: true, continuous_queries: true, max_sql_length: 10_000 }
+        let n: u64 = 0
+        for (rows, with, want) in [("", "", ""), ("one for all", "", ""), ("one for all", "recovery", ""), ("one that reads", "recovery", "only the one that auth.force_bootstrap adds"), ("", "recovery", ""), ("", "platform", ""), ("one that reads", "off", "auth.enabled is false")] {
+            n += 1
+            let path = "${tmp.path()}/$n"
+            provide { sql.sqlite.Open(path, readers: 0, busy_ms: 1000) } {
+                provide { std.Log.Null } { auth.migrate()? }
+                if !rows.is_empty() { let _ = sql.exec("INSERT INTO api_tokens(name, token_hash, token_prefix, permissions, enabled) VALUES ('a', '$GOOD', 'p', ?, 1)", [sql.text(if rows == "one for all" { "admin" } else { "read" })])? }
+            }
+            let d = DbSettings { export: false, unit: unit.clone(), mqtt: false, tokens: auth.TokenSettings { enabled: with != "off" } }
+            if with == "platform" { d.tokens.platform_token = SECRET }
+            if with == "recovery" { d.tokens.bootstrap_token = SECRET; d.tokens.force_bootstrap = true }
+            assert trial_of(d, path) == ""
+            let said = lines.with_mutex({ mut l => { let all = std.text.join(l, "; "); l.clear(); all } })
+            assert "$n ${said.is_empty() == want.is_empty() && said.contains(want) && !said.contains("; ")} $said" == "$n true $said"
+        }
+    }
+}

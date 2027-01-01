@@ -23,7 +23,7 @@ env = {'PATH': os.environ['PATH'], 'HOME': root, 'ARC_TELEMETRY_ENABLED': 'false
     'ARC_RETENTION_DB_PATH': data + '/arc.db', 'ARC_CONTINUOUS_QUERY_DB_PATH': data + '/arc.db', 'ARC_WAL_ENABLED': 'true', 'ARC_WAL_DIRECTORY': root + '/wal', 'ARC_SERVER_SHUTDOWN_TIMEOUT': '10', 'ARC_LOG_FORMAT': 'json',
     'ARC_DELETE_ENABLED': 'true', 'ARC_ICEBERG_ENABLED': 'true', 'ARC_ICEBERG_WAREHOUSE': f'{data}/{WAREHOUSE}' if WAREHOUSE else '', 'ARC_ICEBERG_INGEST_EXPORT_INTERVAL': '5', 'ARC_ICEBERG_RECONCILE_INTERVAL': '5'}
 live, DAY = None, 86_400_000_000_000
-stats = {'kills': 0, 'terms': 0, 'exported_before': 0, 'noted': 0, 'drops_taken_up': 0, 'reads': 0, 'failed_reads': 0, 'failed_while_stopping': 0, 'answered': 0}
+stats = {'kills': 0, 'terms': 0, 'exported_before': 0, 'noted': 0, 'drops_taken_up': 0, 'reads': 0, 'failed_reads': 0, 'failed_while_stopping': 0, 'answered': 0, 'backlog': 0}
 
 def ask(method, path, body='', db='db', limit=60):
     c = http.client.HTTPConnection('127.0.0.1', PORT, timeout=limit)
@@ -34,6 +34,10 @@ def ask(method, path, body='', db='db', limit=60):
 
 def must(want, *a, **k):
     status, body = ask(*a, **k); assert status in want, (a[:2], status, body[:500]); return body
+
+def metric(name):
+    found = [line.split()[1] for line in must((200,), 'GET', '/metrics').splitlines() if line.startswith(f'arc_iceberg_{name} ')]
+    assert len(found) == 1, (name, found); return float(found[0])
 
 def start():
     global live
@@ -170,6 +174,20 @@ try:
         until(lambda: same('db.cpu') or same('db.old'))
         for table, want in kept.items(): assert want <= set(rows(table)), f'{table}: {len(want - set(rows(table)))} rows are gone that nobody deleted'
         until(lambda: 'an open drop' if in_db('SELECT 1 FROM arc_iceberg_drops') else 'a note of missing files' if in_db('SELECT 1 FROM arc_iceberg_missing') else '')
+        # Nothing is left to do, and the status says so for both tables.
+        def status():
+            seen = json.loads(must((200,), 'GET', '/api/v1/iceberg/status'))
+            good = {(t['database'], t['measurement']) for t in seen['tables'] if t['state'] == 'ok' and t['exported']}
+            return '' if seen['status'] == 'ok' and seen['complete'] and {('db', 'cpu'), ('db', 'old')} <= good else f'the status: {seen}'[:900]
+        until(status)
+        # What this process writes is late by seconds, and then nothing waits. What was there before it counts apart.
+        until(lambda: f"waiting for {waits} s" if (waits := metric('export_pending_seconds')) else '')
+        stats['backlog'] += metric('export_backlog_files_total')
+        before = metric('export_lag_seconds_count')
+        kept['db.cpu'] |= write('db', 'cpu', 0, 'stays', 3)
+        until(lambda: same('db.cpu'))
+        until(lambda: '' if metric('export_lag_seconds_count') > before and metric('export_pending_seconds') == 0 else f"late files {before} -> {metric('export_lag_seconds_count')}, waiting for {metric('export_pending_seconds')} s")
+        late = metric('export_lag_seconds_sum') / metric('export_lag_seconds_count'); assert 0 <= late < 60, late
         # The second time nothing is in the way.
         must((200, 404), 'DELETE', '/api/v1/databases/gone?confirm=true')
         until(lambda: f'a table of the dropped database: {left}' if (left := glob.glob(metadata('gone.*') + '/*')) or in_db("SELECT 1 FROM iceberg_tables WHERE table_namespace = 'arc_gone'") else '')
@@ -180,6 +198,7 @@ try:
         for table, want in kept.items(): assert rows(table) == sorted(want), f'{table}: {len(rows(table))} rows instead of {len(want)}'
         until(lambda: same('db.cpu') or same('db.old'))
     assert stats['answered'] and stats['exported_before'], 'nothing happened at the same time'
+    assert stats['backlog'], 'no file of an earlier process was counted'
     print('ok', 'warehouse', repr(WAREHOUSE), stats)
     live.send_signal(signal.SIGTERM); assert live.wait(60) == 0
     shutil.rmtree(root)

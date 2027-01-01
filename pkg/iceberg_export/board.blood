@@ -22,7 +22,11 @@ struct Entry {
     /// Since when it is not as it should be, and why.
     since_ms: i64 = 0
     why: str = ""
+    /// One for each day, [[MOST_DAYS]] at most. `days`: how many there are.
     waiting: Vec<Waiting> = []
+    days: u64 = 0
+    /// Since when new files are left for the next commits. 0: none are.
+    behind_ms: i64 = 0
     left_out: u64 = 0
     /// What is published names files that queries do not read any more.
     names_old: bool = false
@@ -34,8 +38,15 @@ struct Entry {
 struct Times { ingest_ns: u64, longest_ns: u64 }
 
 /// `blocked`: databases that are being deleted, with how many deletes. `pauses`: how many pauses are not over. `waits`: tables that
-/// somebody waits for, or did a moment ago. `quiet_until`: nobody waits for a mark before.
-struct Board { times: Times, last: u64 = 0, entries: std.BTreeMap<str, Entry>, pauses: u64 = 0, drops: u64 = 0, stopping: bool = false, blocked: std.BTreeMap<str, u64>, waits: Vec<str> = [], marks: std.BTreeMap<str, Mark>, quiet_until: u64 = 0 }
+/// somebody waits for, or did a moment ago. `quiet_until`: nobody waits for a mark before. `unpublished`: see [[Board.published]].
+struct Board { times: Times, last: u64 = 0, entries: std.BTreeMap<str, Entry>, pauses: u64 = 0, drops: u64 = 0, stopping: bool = false, blocked: std.BTreeMap<str, u64>, waits: Vec<str> = [], marks: std.BTreeMap<str, Mark>, quiet_until: u64 = 0, reports: std.BTreeMap<str, Report>, unpublished: std.BTreeMap<str, Vec<i64>> }
+
+/// Files that ingest has stored and no pass has covered. `first`: since when. `last`: the number of the last one's request.
+@derive(Copy)
+struct Report { first: u64, last: u64 }
+
+/// So many times are kept for the files of a table that are in the catalog and not published. More are not counted.
+const MOST_UNPUBLISHED: u64 = 10_000
 
 /// What a pass says to the board. `Partly`: it is published, but some days are as before. `More`: it goes on. `Bad`: nothing new is
 /// published. `Off`: it was told to stop. `names_old`: see [[Passed]].
@@ -46,7 +57,7 @@ enum Outcome { Good { left_out: u64 }, More { names_old: bool }, Partly { waitin
 @derive(Copy, Eq, Show)
 enum Settled { Yes, No, NotYet }
 
-fn new_board(move times: Times) -> Board { Board { times, entries: std.BTreeMap.new(), blocked: std.BTreeMap.new(), marks: std.BTreeMap.new() } }
+fn new_board(move times: Times) -> Board { Board { times, entries: std.BTreeMap.new(), blocked: std.BTreeMap.new(), marks: std.BTreeMap.new(), reports: std.BTreeMap.new(), unpublished: std.BTreeMap.new() } }
 
 fn database_of_table(table: str) -> str {
     for i: u64 in 0..table.len() { if table.byte(i) == 0x2f { return table[0..i].clone() } }
@@ -65,6 +76,41 @@ fn Board.ask(mut b: Board, table: str, now: u64, soon: bool) {
     let at = if soon || e.began_at == 0 { now } else { std.num.max(now, e.began_at.saturating_add(b.times.ingest_ns)) }
     e.due = std.num.min(e.due, std.num.max(at, e.retry_at))
     b.entries.insert(table.clone(), e)
+}
+
+/// Ingest has stored a file, and [[Board.ask]] was called for it. True when no file of any table waited before: otherwise the
+/// oldest one is the same.
+fn Board.report(mut b: Board, table: str, now: u64) -> bool {
+    let old = b.reports.get_cloned(table)
+    b.reports.insert(table.clone(), Report { first: if old is .Some(r) { r.first } else { now }, last: b.last })
+    b.reports.len() == 1 && old is .None
+}
+
+/// A pass has left nothing behind. It can have missed a file that was stored after it began, so that one goes on waiting.
+priv fn Board.cover(mut b: Board, table: str, number: u64, began_at: u64) {
+    let .Some(r) = b.reports.get_cloned(table) else { return }
+    if r.last < number { let _ = b.reports.remove(table) } else { b.reports.insert(table.clone(), Report { first: std.num.max(r.first, began_at), last: r.last }) }
+}
+
+/// Since when the oldest file of ingest waits.
+fn Board.oldest_report(b: Board) -> Option<u64> {
+    let oldest: Option<u64> = .None
+    for (_, r) in b.reports.entries_cloned() { oldest = .Some(if oldest is .Some(o) { std.num.min(o, r.first) } else { r.first }) }
+    oldest
+}
+
+/// A commit has added files that were written at these times. Returns those of all files that readers see only now: when a version
+/// is not published, its files wait for the next one that is.
+fn Board.published(mut b: Board, table: str, added: [i64], visible: bool) -> Vec<i64> {
+    let all = b.unpublished.get_cloned(table) ?? []
+    for t in added { all.push(t) }
+    let _ = b.unpublished.remove(table)
+    if visible { return all }
+    // The delete may be past the point where it forgets them, and it did not wait for this pass.
+    if b.blocked.contains(database_of_table(table)) { return [] }
+    if all.len() > MOST_UNPUBLISHED { all.truncate(MOST_UNPUBLISHED) }
+    if !all.is_empty() { b.unpublished.insert(table.clone(), all) }
+    []
 }
 
 /// Whether anything of the table is published, or can be before long.
@@ -133,8 +179,11 @@ fn Board.end(mut b: Board, table: str, how: Outcome, now: u64, wall_ms: i64) {
             e.since_ms = 0
             e.why = ""
             e.waiting = []
+            e.days = 0
+            e.behind_ms = 0
             e.left_out = left_out
             e.names_old = false
+            b.cover(table, number, e.began_at)
         },
         // Others get their turn in between. What is missing yet is no matter for who wants to remove files.
         .More { names_old } => {
@@ -145,6 +194,7 @@ fn Board.end(mut b: Board, table: str, how: Outcome, now: u64, wall_ms: i64) {
             e.retry_at = 0
             // It works again. What waited before the failure is known when it has gone through.
             if e.why != "" { e.why = ""; e.since_ms = 0 }
+            if e.behind_ms == 0 { e.behind_ms = wall_ms }
         },
         // Such a day can wait for good, so this is no failure: requests for the other days go on as ever, and only the tries
         // that nobody asks for get rare.
@@ -155,7 +205,10 @@ fn Board.end(mut b: Board, table: str, how: Outcome, now: u64, wall_ms: i64) {
             e.retry_at = 0
             if e.since_ms == 0 || e.why != "" { e.since_ms = wall_ms }
             e.why = ""
-            e.waiting = waiting.clone()
+            let (days, count) = by_day(waiting)
+            e.waiting = days
+            e.days = count
+            e.behind_ms = 0
             e.left_out = left_out
             e.held = e.held.saturating_add(1)
             e.due = std.num.min(e.due, now.saturating_add(b.pause_after(e.held)))
@@ -166,6 +219,22 @@ fn Board.end(mut b: Board, table: str, how: Outcome, now: u64, wall_ms: i64) {
     }
     b.entries.insert(table.clone(), e)
     if clean { b.unmark(table, number) }
+}
+
+/// So many days of a table are named. An old directory can have thousands that wait.
+const MOST_DAYS: u64 = 100
+
+/// The first reason for each day, and how many days there are. Files without a single day count as one.
+priv fn by_day(waiting: [Waiting]) -> (Vec<Waiting>, u64) {
+    let seen: std.BTreeMap<i64, bool> = std.BTreeMap.new()
+    let out: Vec<Waiting> = []
+    for w in waiting {
+        let day = w.day ?? std.i64.MIN
+        if seen.contains(day) { continue }
+        seen.insert(day, true)
+        if out.len() < MOST_DAYS { out.push(w.clone()) }
+    }
+    (out, seen.len())
 }
 
 /// How long to wait after so many tries in a row: twice as long each time, up to the limit.
@@ -183,6 +252,8 @@ fn Board.fail_entry(b: Board, mut e: Entry, why: str, now: u64, wall_ms: i64) {
     // Who waited has been told that it failed. What waited before is not known any more.
     e.waited = 0
     e.waiting = []
+    e.days = 0
+    e.behind_ms = 0
     e.held = 0
     e.failures = e.failures.saturating_add(1)
     e.retry_at = now.saturating_add(b.pause_after(e.failures))
@@ -201,7 +272,14 @@ fn Board.runs(b: Board, database: str) -> bool {
     false
 }
 
-fn Board.block(mut b: Board, database: str) { b.blocked.insert(database.clone(), (b.blocked.get_cloned(database) ?? 0) + 1) }
+/// The tables of the database are dropped, so no version of them will be published.
+fn Board.forget_unpublished(mut b: Board, database: str) {
+    for (table, _) in b.unpublished.entries_cloned() { if database_of_table(table) == database { let _ = b.unpublished.remove(table) } }
+}
+
+fn Board.block(mut b: Board, database: str) {
+    b.blocked.insert(database.clone(), (b.blocked.get_cloned(database) ?? 0) + 1)
+}
 
 fn Board.unblock(mut b: Board, database: str) {
     let n = b.blocked.get_cloned(database) ?? 0

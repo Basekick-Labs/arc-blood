@@ -277,7 +277,37 @@ service Export {
 }
 ```
 
-`Export.Off` only drops tables. Which names are reserved is a plain function of the settings. With the export off none are, as in Go: a database with the name of the warehouse is there again, and the directories `arc_<database>.db` are listed. No routes in these slices, so no range of ids is needed; the REST catalog will ask for one. The metrics are Go's `arc_iceberg_…`.
+`Export.Off` only drops tables. Which names are reserved is a plain function of the settings. With the export off none are, as in Go: a database with the name of the warehouse is there again, and the directories `arc_<database>.db` are listed. The metrics are Go's `arc_iceberg_…`, see below.
+
+### The status **[diff]**
+
+`GET /api/v1/iceberg/status`, which Go does not have, and only while the export is on. It needs a token that may read, and shows only the tables that this token may read; `status` and `count` are about these too. `complete` and `paused` are about the whole export. It reads nothing from the disk.
+
+```json
+{"status":"waiting","complete":true,"paused":false,"tables":[{"database":"db","measurement":"cpu","iceberg_namespace":"arc_db","state":"waiting","since":"2027-01-01T06:00:00Z",
+ "exported":true,"names_replaced_files":false,"files_left_out":0,"failures":0,"days_waiting":1,"waiting":[{"day":"2026-12-31"}]}],"count":1,"time":"2027-01-01T06:10:00Z"}
+```
+
+- `state` of a table: `ok`; `behind`, while it has more new files than one commit takes and the next commits follow; `waiting`, when some days are as before and everything else is published (`waiting` names up to 100 of them, and up to 1,000 in the whole answer, `day` null for files that are on no single day; `days_waiting` counts all); `failing`, when the last pass failed; `dropping`, while its database is deleted, which can go on after the answer to the delete; `pending`, when no pass has looked at it since the start or since a restore. `since` is for `behind`, `waiting` and `failing`. New files that no pass has seen yet do not show here.
+- `missing_files_since` is there while the published version names files that are gone: queries of other engines can fail until the next version. It survives a restart. `names_replaced_files` says that the version still has rows which Arc's queries do not have any more.
+- `status` is the worst of all: `failing`, also with `missing_files_since`; `paused` during a restore; `waiting`; `behind`; `starting`, until all tables are known and each had a pass; `ok`. While the directory of any database cannot be listed after a start, `complete` stays false for everybody, and the log names that database.
+- `exported` says whether there is a table, null when that is not known.
+- Administrators also get `warehouse` and the texts of the errors, which have paths of the disk in them.
+- 503 when the rights of the token cannot be read.
+
+### The metrics
+
+Names, help texts and bounds are Go's. With the export off all of them are 0.
+
+| Metric | What counts |
+|---|---|
+| `export_lag_seconds` | For each file of ingest, the time from its name, which is when it was written, until the version with it is published. A file whose commit could not be published counts when a later one is; 10,000 of these are kept for a table, and a restore or the delete of the database forgets them. When a pass fails after it has made an older version readable, the files of that one count with the next version, so their time is too long; when it fails right after its own commit, its new files count nowhere |
+| `export_backlog_files_total` | Files of ingest that were written before the process began, when they are committed. They are not in the histogram |
+| `export_pending_seconds` | How long the oldest file that a flush reported has waited. A pass covers what was reported before it began, and only when it leaves nothing behind; so the value goes on growing while a day waits, a pass fails, or more files are there than one commit takes. 0 with `ingest_export_interval = 0`, because then no flush reports |
+| `vanished_passes_total` | Passes after which days wait because files went while they looked three times. The next try comes after `ingest_export_interval`, and then later each time **[diff]**; the help text is Go's and says "within seconds" |
+| `files_left_out` | Files that no table gets, as of the last pass of each table |
+
+Files of compaction, and files that a row delete wrote again, count in none of these, as in Go. So rows that were merged before their first export count nowhere. `ingest_appends_total`, `ingest_append_files_total` and `ingest_append_fallbacks_total` stay 0 **[diff]**: each pass compares the whole table, and none only adds. The series for single tables (`export_lag_table_series`, 0 by default) do not exist yet. `load_fresh_total` belongs to the catalog.
 
 `pkg/iceberg` needs `compaction`, `storage` and SQLite. `ingest`, `compaction` and `lifecycle` must not need it in turn: they get a small service of their own (`wal.Flusher` is the model), and `app/` connects them.
 

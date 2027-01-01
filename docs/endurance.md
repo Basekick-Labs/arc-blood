@@ -1,6 +1,6 @@
 # Runs of hours
 
-`scripts/endurance.py` runs one server with everything on and checks every row at the end. Its head says what it does and when it fails. CI runs it for a minute, with data on disk and on S3. This page has the results of long runs. They show one machine and one load, and are no benchmark.
+`scripts/endurance.py` runs one server with everything on and checks every row at the end. Its head says what it does and when it fails. CI runs it for a minute, with data on disk and on S3. With `--cold` finished days also move to cold storage meanwhile; CI does that for two minutes, with the server that `scripts/build_moves_test.py` builds. No run of hours has done it yet. This page has the results of long runs. They show one machine and one load, and are no benchmark.
 
 ## 1 January 2027: 4 hours, data on a local disk
 
