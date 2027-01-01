@@ -21,18 +21,18 @@ It rewrites the parts between the markers, and puts the full lists into `target/
 | # | What | What happens today | Work |
 |---|---|---|---|
 | 1 | **Restoring a backup** | `POST /api/v1/backup/restore` answers 501; Go Arc can restore the backups. 10 entries of the conformance table below wait for it | backup, [#279](https://github.com/Basekick-Labs/arc-blood/pull/279); without a route so far |
-| 2 | **Prometheus remote write**, `POST /api/v1/write/prometheus` | 404. 7 cases are recorded, and the four metrics for it stay 0 | nobody |
+| 2 | **Prometheus remote write**, `POST /api/v1/write/prometheus` | 404. 7 cases are recorded, and the four metrics for it stay 0 | query, after 8 |
 | 3 | **Continuous queries by their interval** | they only run by hand, and the start says so | lifecycle, [#269](https://github.com/Basekick-Labs/arc-blood/pull/269) |
-| 4 | **Azure Blob Storage and Google Cloud Storage** for the data | the start is refused | Azure: the client is there (`pkg/arc_azure`), but not in the server, and has no managed identity. GCS: nobody, and a key file needs RS256 signatures, which Blood lacks |
-| 5 | **Moving files to cold storage**: `/api/v1/tiering/migrate` and `/reconcile`, also by the schedule | 404; the schedule only scans. A cold store stops the start while tiering is on, and so does tiering with the data on S3 | tiering; reading from a cold store is [#260](https://github.com/Basekick-Labs/arc-blood/pull/260). Azure and GCS as cold store: nobody |
-| 6 | **Iceberg**: export, REST catalog, AWS Glue | `iceberg.enabled` stops the start. Tables and catalog exist as packages | iceberg, last [#280](https://github.com/Basekick-Labs/arc-blood/pull/280), merged since. Glue: nobody |
-| 7 | **`license.key`**: activation with the license server, and the renewals | a warning at the start; only `license.file_path` gives a license | nobody |
-| 8 | **Limits for memory under load**: `ingest.max_buffered_bytes` = `auto`, `ingest.max_write_bytes_in_flight` | no effect, with a warning. A fixed size for `max_buffered_bytes` works. `arc_buffer_memory_limit_bytes` and `arc_buffer_memory_pressure` stay 0 | nobody |
-| 9 | **Rows twice after a write to S3 that failed and arrived later** | the port asks the store once whether the file is there. When that gets no answer either, a replay can store the rows again, and the log says so. Go Arc remembers such files and removes the copy once the rows are stored elsewhere | nobody |
-| 10 | **Backups to S3, Azure or GCS**, and named targets | settings for it stop the start. **With the data on S3 there are no backups at all**, and the start says so | data on S3 as the source is [#275](https://github.com/Basekick-Labs/arc-blood/pull/275). Object stores as the destination: nobody |
+| 4 | **Azure Blob Storage and Google Cloud Storage** for the data | the start is refused | storage. Azure: the client is there (`pkg/arc_azure`), but not in the server; with managed identity. Then GCS, with the metadata server, `authorized_user` and `external_account`; no key files, because Blood lacks RS256 signatures |
+| 5 | **Moving files to cold storage**: `/api/v1/tiering/migrate` and `/reconcile`, also by the schedule | 404; the schedule only scans. A cold store stops the start while tiering is on, and so does tiering with the data on S3 | tiering, after [#260](https://github.com/Basekick-Labs/arc-blood/pull/260), which reads from a cold store. Azure and GCS as cold store: storage, after 4 |
+| 6 | **Iceberg**: export, REST catalog, AWS Glue | `iceberg.enabled` stops the start. Tables and catalog exist as packages | iceberg; last [#280](https://github.com/Basekick-Labs/arc-blood/pull/280), merged since. Tables on S3 and Glue after the server has it |
+| 7 | **`license.key`**: activation with the license server, and the renewals | a warning at the start; only `license.file_path` gives a license | not decided |
+| 8 | **Limits for memory under load**: `ingest.max_buffered_bytes` = `auto`, `ingest.max_write_bytes_in_flight` | no effect, with a warning. A fixed size for `max_buffered_bytes` works. `arc_buffer_memory_limit_bytes` and `arc_buffer_memory_pressure` stay 0 | query, with ingest |
+| 9 | **Rows twice after a write to S3 that failed and arrived later** | the port asks the store once whether the file is there. When that gets no answer either, a replay can store the rows again, and the log says so. Go Arc remembers such files and removes the copy once the rows are stored elsewhere | storage |
+| 10 | **Backups to S3, Azure or GCS**, and named targets | settings for it stop the start. **With the data on S3 there are no backups at all**, and the start says so | compaction and backup; data on S3 as the source is [#275](https://github.com/Basekick-Labs/arc-blood/pull/275) |
 | 11 | **Slow-query log**, `query.slow_query_threshold_ms` | no effect, **and nothing says so**; `arc_slow_queries_total` stays 0 | query |
 | 12 | **Fresh reads**, `x-arc-freshness: flush` | 403, as in Go Arc with the setting off; switching it on stops the start | query, on top of [#276](https://github.com/Basekick-Labs/arc-blood/pull/276), merged since |
-| 13 | **Writes that wait until their rows can be read**, `x-arc-wait: visible` | as 12, with `ingest.wait_visible_enabled` | nobody |
+| 13 | **Writes that wait until their rows can be read**, `x-arc-wait: visible` | as 12, with `ingest.wait_visible_enabled` | query, together with 12 |
 | 14 | **Only TLS 1.3**: for clients of the server, for S3 and for MQTT brokers | a client or store that has only TLS 1.2 cannot connect. Go Arc takes 1.2 | nobody: Blood has no 1.2 |
 | 15 | **MQTT** over `ws://` and `wss://`, with client certificates, or without a check of the broker's | such a subscription is refused, with the reason | nobody: the last two need Blood's TLS client |
 | 16 | **DuckDB extensions**, `database.extensions` | stops the start | nobody |
@@ -40,16 +40,16 @@ It rewrites the parts between the markers, and puts the full lists into `target/
 | 18 | **The time of a file in its name** to read fewer files of the current hour, `query.file_time_pruning`, on by default in Go Arc | a query for the last minutes reads the whole hour. The start says so only when the key is set | query: another way, by the times in the file ([#277](https://github.com/Basekick-Labs/arc-blood/pull/277) comes first) |
 | 19 | **Cache for files on S3**, `query.enable_s3_cache` | stops the start | nobody |
 | 20 | **Looking into the process**: `/api/v1/debug/memstats`, `/duckdb-memory`, `/free-os-memory`, and pprof with `ARC_DEBUG_PPROF` | 404. The first and the last are about Go's runtime; what DuckDB holds would be as useful here | nobody |
-| 21 | **How long rows take until they are stored**, `arc_ingest_publish_delay_*` | stays 0 | nobody |
+| 21 | **How long rows take until they are stored**, `arc_ingest_publish_delay_*` | stays 0 | query, after 2 |
 | 22 | **Parquet**: pages of version 2, page index, no statistics | version 1 is written, and for `ingest.data_page_version` **nothing says so**; the other two warn. Readers do not notice | nobody: needs Blood's `parquet` |
-| 23 | **Imports at the same time**: `ingest.import_write_concurrency` = 0, the default | one import at a time. Go Arc takes the number from memory and cores. Nothing says so | nobody |
+| 23 | **Imports at the same time**: `ingest.import_write_concurrency` = 0, the default | one import at a time. Go Arc takes the number from memory and cores. Nothing says so | query: a warning |
 | 24 | **Results with UNION, BIGNUM or GEOMETRY** | 501; Go Arc gives GEOMETRY as base64 | nobody |
 
-Smaller ones, all without anybody who works on them:
+Smaller ones. Somebody is only at the warnings for the second:
 
 - `query.cancel_on_client_disconnect = false`: a query always ends with its client. The start says so.
 - `SHOW DATABASES` has no column `tier`.
-- `delete.time_pruning`, `ingest.shard_count`: nothing says that they have no effect. That a delete reads every file is meant.
+- `delete.time_pruning`, `ingest.shard_count`: nothing says that they have no effect. Work: query. That a delete reads every file is meant.
 - `query.empty_range_anchor_scan`, experimental in Go Arc. The start says so when it is set.
 - A proxy variable such as `https_proxy` stops the start with data on S3, and MQTT does not use `all_proxy`.
 - `database.max_connections` is at most 64. The start says so.
@@ -96,7 +96,7 @@ Names of headers in Go Arc's source and nowhere in the port's: `x-arc-profile`, 
 
 ## Metrics
 
-Both servers show the same names. So a dashboard loads, but an alert on a metric that nothing changes stays silent. Apart from the features above, these matter for alerts: `arc_compaction_manifests_parked_unparseable_total` (the port does set such files aside, and logs it), `arc_ingest_flush_failure_latch_age_seconds`, `arc_storage_unaddressable_files`, `arc_backup_skipped_files`. Nobody has them. `arc_goroutines` and `arc_gc_cycles_total` are about Go's runtime.
+Both servers show the same names. So a dashboard loads, but an alert on a metric that nothing changes stays silent. Apart from the features above, these matter for alerts: `arc_compaction_manifests_parked_unparseable_total` (the port does set such files aside, and logs it), `arc_ingest_flush_failure_latch_age_seconds`, `arc_storage_unaddressable_files`, `arc_backup_skipped_files`. Work: compaction, ingest, storage and backup, in this order. `arc_goroutines` and `arc_gc_cycles_total` are about Go's runtime.
 
 <!-- begin metrics: written by scripts/gaps.py -->
 
