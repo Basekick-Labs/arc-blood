@@ -97,6 +97,7 @@ typedef struct arc_conn {
     uint64_t err;
     int fd[2]; /* readable once a statement is done */
     bool pooled;
+    bool set_apart; /* goes to `apart` instead of `idle` */
     struct arc_conn *next;
 } arc_conn;
 
@@ -106,6 +107,7 @@ struct arc_db {
     duckdb_database db;
     pthread_mutex_t mu;
     arc_conn *idle;
+    arc_conn *apart; /* idle ones with settings of their own, which nobody waits for */
     uint32_t refs; /* 1 for the owner, 1 for each connection in use */
     uint32_t size, free; /* pooled connections, and how many of them are idle */
     uint64_t waits, waited_ns;
@@ -445,17 +447,22 @@ static void db_unref(arc_db *db) {
     free(db);
 }
 
-static void db_close(arc_db *db) {
-    pthread_mutex_lock(&db->mu);
-    db->closing = true;
-    arc_conn *c = db->idle;
-    db->idle = NULL;
-    pthread_mutex_unlock(&db->mu);
+static void conns_free(arc_conn *c) {
     while (c) {
         arc_conn *next = c->next;
         conn_free(c);
         c = next;
     }
+}
+
+static void db_close(arc_db *db) {
+    pthread_mutex_lock(&db->mu);
+    db->closing = true;
+    arc_conn *idle = db->idle, *apart = db->apart;
+    db->idle = db->apart = NULL;
+    pthread_mutex_unlock(&db->mu);
+    conns_free(idle);
+    conns_free(apart);
     /* Wakes tasks waiting for a connection: they see `closing`. */
     pipe_put(db->fd[1]);
     db_unref(db);
@@ -586,15 +593,39 @@ int32_t arc_duck_connect(uint64_t id, uint64_t *out, uint64_t *err) {
     return 0;
 }
 
+/* From its release on, a connection from arc_duck_connect stays open for arc_duck_take_apart. */
+void arc_duck_set_apart(uint64_t h) { ((arc_conn *)(uintptr_t)h)->set_apart = true; }
+
+/* An idle connection that was set apart: 0 with a handle, 1 when there is none. */
+int32_t arc_duck_take_apart(uint64_t id, uint64_t *out) {
+    arc_db *db = db_get(id);
+    if (!db) return 1;
+    pthread_mutex_lock(&db->mu);
+    arc_conn *c = db->closing ? NULL : db->apart;
+    if (c) {
+        db->apart = c->next;
+        c->next = NULL;
+        db->refs++;
+        *out = (uint64_t)(uintptr_t)c;
+    }
+    pthread_mutex_unlock(&db->mu);
+    db_unref(db);
+    return c ? 0 : 1;
+}
+
 /* The connection must be idle: Blood waits for every statement to end. */
 void arc_duck_release(uint64_t h) {
     arc_conn *c = (arc_conn *)(uintptr_t)h;
     arc_db *db = c->db;
     /* An open or failed transaction must not reach the next user. Without one this is an error. */
-    if (c->pooled) duckdb_query(c->conn, "ROLLBACK", NULL);
+    if (c->pooled || c->set_apart) duckdb_query(c->conn, "ROLLBACK", NULL);
     pthread_mutex_lock(&db->mu);
-    bool keep = c->pooled && !db->closing;
-    if (keep) {
+    bool keep = (c->pooled || c->set_apart) && !db->closing;
+    if (keep && c->set_apart) {
+        /* Without a byte in the pipe: that one wakes the tasks that wait for the pool. */
+        c->next = db->apart;
+        db->apart = c;
+    } else if (keep) {
         c->next = db->idle;
         db->idle = c;
         db->free++;
