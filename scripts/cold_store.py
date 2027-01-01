@@ -211,7 +211,10 @@ json.dump(listed, open(path, 'w')); start({**cold, **fixed, 'ARC_DELETE_ENABLED'
 copy = [f for f in files('both') if f in [x['key'] for x in listed['files']]]; assert len(copy) == 1
 for where, n, far in (('v = 5', 1, 0), ('v = 0', 1, 1), ('v < 5', 5, 4), ('v > 7', 0, 0)):
     status, o = delete(where, dry_run=True); assert status == 200 and o['success'] and (o['deleted_count'], len(o.get('cold_deleted_files', []))) == (n, far) and 'cold_not_examined' not in o, (where, status, o)
-# While the store does not answer only the hot rows are found, and the answer says so.
+# What was read before is in memory, and the count is right without the store.
+proxy.mode = 'refuse'; status, o = delete('v < 5', dry_run=True); proxy.mode = 'pass'; assert status == 200 and (o['deleted_count'], len(o['cold_deleted_files'])) == (5, 4) and 'cold_not_examined' not in o, (status, o)
+stop(); start({**cold, **fixed, **uncached, 'ARC_DELETE_ENABLED': 'true', 'ARC_COMPACTION_ENABLED': 'true'})
+# Nothing in memory: while the store does not answer only the hot rows are found, and the answer says so.
 for mode in ('refuse', 'silent'):
     proxy.mode = mode; began = time.monotonic(); status, o = delete('v < 5', dry_run=True); took = time.monotonic() - began
     assert status == 207 and o['deleted_count'] == 1 and not o['success'] and 'cannot be read' in o['cold_not_examined'] and took < 150, (mode, status, o, took); print('ok: a count with a store that is %s: %.0f s' % (mode, took))
@@ -232,8 +235,10 @@ status, o = delete("v > '9' AND time >= '2023-11-15 00:00:00'", 'mixed', dry_run
 assert status == 200 and o['deleted_count'] == 3 and len(o['cold_deleted_files']) == 1, (status, o)
 status, o = delete("v < '9'", 'mixed'); assert status == 200 and o['deleted_count'] == 2, (status, o)
 assert sorted(rows('SELECT v FROM k.mixed')) == [['9'], ['9'], ['95']]
-# Also while the store does not answer.
-proxy.mode = 'refuse'; status, o = delete('v = 4'); assert status == 207 and o['deleted_count'] == 1, (status, o); proxy.mode = 'pass'
+# Also while the store does not answer, with nothing in memory.
+stop(); start({**cold, **fixed, **uncached, 'ARC_DELETE_ENABLED': 'true', 'ARC_COMPACTION_ENABLED': 'true'})
+proxy.mode = 'refuse'; status, o = delete('v = 4'); assert status == 207 and o['deleted_count'] == 1 and 'cannot be read' in o['cold_not_examined'], (status, o); proxy.mode = 'pass'
+stop(); start({**cold, **fixed, 'ARC_DELETE_ENABLED': 'true', 'ARC_COMPACTION_ENABLED': 'true'})
 for v in (0, 4, 5): assert ask('POST', '/api/v1/write/line-protocol', 'both v=%di %d\n' % (v, 1_700_000_000_000_000_000 + v * 3_600_000_000_000), {'x-arc-database': 'k'})[0] == 204
 assert ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200; until('the cold rows', lambda: query(count('both'))[0] == 200); whole()
 # Retention takes old files out by what their list says, also of a table that is only there and while the store does not answer.
