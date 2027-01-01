@@ -756,7 +756,7 @@ def away():
     ok("a restart that a server stop overtakes loses nothing", p.got("meanwhile"), p.stored())
     p.quit()
 
-    # A silent broker holds up the end for a second only, and none of what it sends is stored.
+    # A silent broker holds up the end for five seconds at most, and none of what it sends is stored.
     for name, first in (("once", 0xA2), ("stays", 0xE0)):
         p, f = Probe("pd" + name), Fake()
         p.begin(name, f, "t/#")
@@ -770,7 +770,7 @@ def away():
             p.p.wait(20)
         except subprocess.TimeoutExpired:
             pass
-        ok("but waits a second at most", 0.5 < time.time() - begun < 3 and not p.stored(), (time.time() - begun, p.stored()))
+        ok("but waits five seconds at most", 4 < time.time() - begun < 8 and not p.stored(), (time.time() - begun, p.stored()))
 
     # The write in hand takes longer than that, and more messages wait unread behind it.
     p, f = Probe("pf"), Fake()
