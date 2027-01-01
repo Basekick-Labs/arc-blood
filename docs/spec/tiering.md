@@ -51,7 +51,7 @@ With each entry: size, number of rows, time of the newest row, and since when.
 **Queries do not read the lists.** `tiering.Cold` holds them in memory, as a map by table. It is filled before queries may read. `view("db/measurement/")` gives the files, a number that goes up with each change, and a reason to refuse. It reaches everybody through `compaction.OpenJobs.view`: `elsewhere` has the cold files and the hot ones that never count, and `changes` counts both. A query fixes its files in a loop until nothing changed: the view, the hot list, the view again. A file in the view has key, object name, size, number of rows and the time of its newest row. `names()` gives the tables with cold files or with a list that cannot be used, or says that nobody can tell. The query adds the cold files before it decides that a table is empty.
 So one change of `Cold` is the switch, in one step.
 
-**Only queries read cold files yet.** With `elsewhere` the view also has `refuse`, and only a query passes over that. DELETE, backup and the scan do not look at `elsewhere`, so they refuse such a table and never take its hot files for all. That also holds for whoever asks about a whole database or everything. Retention deletes the old hot files and ends as `completed_with_errors` with the names of the tables whose cold files it does not reach. The deletion of a database that has cold files is a 409. Each of them gets its own step in section 8.
+**Only queries read cold files yet.** With `elsewhere` the view also has `refuse`, and only a query passes over that, and a backup, which leaves these files out. DELETE and the scan do not look at `elsewhere`, so they refuse such a table and never take its hot files for all. That also holds for whoever asks about a whole database or everything. Retention deletes the old hot files and ends as `completed_with_errors` with the names of the tables whose cold files it does not reach. The deletion of a database that has cold files is a 409. Each of them gets its own step in section 8.
 
 What a query does with `.Cold`:
 
@@ -214,7 +214,7 @@ A store that Go Arc has used is never empty, so the operator claims it, after th
 
 **Changing to Go Arc:** best move everything back first. Otherwise Go Arc can take over the directory after a clean stop, when `status` showed no open moves, no leftovers and no table that waits for a decision; the copy in `arc.db` is then up to date, with the object's name as the path of a `cold` row. The stop writes to the log whether that is so. After a kill, start this server once more and stop it cleanly. To be tested with Go Arc once files are moved.
 
-**Backup and restore.** A backup settles undecided files before its hold, asks again under it, without the network, whether there are any, and refuses then: it would have neither copy. Then it reads `hidden`, and links the data files without the hidden ones, under one hold of everything. It does not contain the cold files nor the lists, and says so: `cold_files_excluded` counts them, also those with a hot copy left. Moves and removals can go on afterwards. An object that is deleted later is missing for that backup.
+**Backup and restore.** A backup asks under its hold of everything, without the network, whether a table is undecided (`blocked`), and fails then: it would have neither copy. The look every 5 seconds ends that, so the next try can succeed. Then it takes `not_hot` and the number of `files` from the view of each table, and links the data files without the former. It does not contain the cold files nor the lists, and says so: `cold_files_excluded` counts them, also those with a hot copy left. Moves and removals can go on afterwards. An object that is deleted later is missing for that backup.
 
 A restore first asks this unit for a **pause**: no new round and no removal starts, and it waits, with a limit, until none runs. It asks before it takes a hold, and nobody waits for the pause with a hold. Then it is refused in every mode when there is any list, and asks that once more while the databases are closed. Restoring beside cold files can come later; then the last point of "Restores" above holds.
 
@@ -285,7 +285,7 @@ Without a license at the start the routes do not exist, and when it ends later t
 | query | the cold view in `fixed_files` is there. Before the lockdown DuckDB gets `httpfs`, a secret, and the prefix as an allowed directory; no key of the store is in an answer or a log line, and no error of a query names the bucket or the endpoint (`scripts/cold_store.py`). Without partition pruning, each query of a moved table reads the footer of every cold file |
 | lifecycle | done: retention, a DELETE that removes whole files and the deletion of a database call `before_delete` right before they delete. Later section 3 in DELETE, retention, the deletion of a database and the lists of names |
 | ingest | the mark of a complete anchor; the types of columns also from cold files, when the hot store has none with an answer |
-| backup | a table that answers 503 stops a full backup, so that none lacks its rows. Before files are moved: it leaves out what `hidden` names. Later the end of section 5 |
+| backup | done: a backup leaves out what does not count as hot and says how many files it lacks; one with an undecided or unreadable table in it fails |
 
 ## 8. Order of work
 
