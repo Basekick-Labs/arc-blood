@@ -981,7 +981,8 @@ int32_t arc_duck_intervals(uint64_t h, uint32_t at, int64_t *out, size_t cap) {
 }
 
 static bool is_text(node *n) {
-    return n->type == DUCKDB_TYPE_VARCHAR || n->type == DUCKDB_TYPE_BLOB || n->type == DUCKDB_TYPE_BIT;
+    return n->type == DUCKDB_TYPE_VARCHAR || n->type == DUCKDB_TYPE_BLOB || n->type == DUCKDB_TYPE_BIT
+        || n->type == DUCKDB_TYPE_GEOMETRY || n->type == DUCKDB_TYPE_BIGNUM;
 }
 
 /* Fills rows + 1 offsets and sets the byte count. Returns 1 when the type holds no text or bytes. */
