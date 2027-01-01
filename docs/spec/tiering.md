@@ -207,8 +207,6 @@ A store that Go Arc has used is never empty, so the operator claims it first.
 
 A restore first asks this unit for a **pause**: no new round and no removal starts, and it waits, with a limit, until none runs. It asks before it takes a hold, and nobody waits for the pause with a hold. Then it is refused in every mode when there is any list, and asks that once more while the databases are closed. Restoring beside cold files can come later; then the last point of "Restores" above holds.
 
-`merge` treats `cold` files as files of their day in its check for double rows. `merge` and `append` skip a file whose key is `cold`, refuse one whose key is `removing` or undecided, and name the `cold` files of the backup whose object is missing. Until the backup unit does this, it refuses both while a list has any entry; `entries(database)` counts them.
-
 **Objects that no list names** come from an older data directory or a clone, and can belong to another server. `status` counts them after a `scan`, and `reconcile` deletes them only when the operator asks for that.
 
 **Known limits:** single files or directories put back by hand; a copy of the data directory that was made while the server ran.
