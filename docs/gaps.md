@@ -85,8 +85,7 @@ Each setting was given another value, one at a time. "Reads it" says that code o
 
 Names of headers in Go Arc's source and nowhere in the port's: `x-prometheus-remote-write-version`.
 
-| Request | Go Arc | The port |
-|---|---|---|
+No request with such a header is answered differently.
 
 <!-- end headers -->
 
