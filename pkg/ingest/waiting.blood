@@ -1,0 +1,217 @@
+/// `x-arc-wait: visible`: a write that is answered when a query finds its rows.
+namespace ingest
+
+/// `ingest.wait_visible_*`, and what else decides about such writes.
+@derive(Copy)
+pub struct WaitOptions {
+    /// `ingest.wait_visible_enabled`.
+    pub enabled: bool = false
+    /// Whether the data is on a local disk. Only there a stored file is known to be in the next query's list.
+    pub local: bool = true
+    /// A measurement is stored before its time at most once in this time.
+    pub interval_ns: u64 = 5_000_000_000
+    /// How many writes may wait at once, and how long one waits.
+    pub most: u64 = 1024
+    pub longest_ns: u64 = 20_000_000_000
+}
+
+/// What the write of one request has to do with waiting. End it with [[Waiting.end]].
+pub linear struct Turn {
+    /// Set it from [[Waiting.begin]].
+    pub asks: bool
+    priv watch: Option<Watch>
+    /// Of the write, when it came that far. `part`: only some of its rows were taken.
+    priv rows: u64
+    priv part: bool
+}
+
+/// For a write that does not wait.
+pub fn Turn.none() -> Turn { Turn { asks: false, watch: .None, rows: 0, part: false } }
+
+/// The end of a turn that did not take a place.
+fn Turn.drop(move t: Turn) {
+    let Turn { watch, .. } = move t
+    if move watch is .Some(w) { Watch.end_for_test(move w) }
+}
+
+/// A write that waits, without a worker.
+priv linear struct WaitingWrite { later: server.Later, watch: Watch, rows: u64, from: u64 }
+
+pub service Waiting {
+    /// Whether a write has the header. Or why it is refused, see [[refused_wait]]: its value is not `visible`, or the feature is off.
+    fn begin(req: server.Request) -> Result<bool, str>;
+    /// Takes a place for a write with the header, just before its rows are taken. An answer when there is none.
+    fn take(mut t: Turn) -> Option<Written>;
+    /// The end of the write. `r` is its answer; one of 204 waits, and comes when this is done. Call it last.
+    fn end(mut req: server.Request, move t: Turn, move r: server.Response) -> server.Response;
+    /// The server stops: nobody waits any longer. Does not block.
+    fn halt();
+    /// Answers the writes that wait, until `stop`.
+    fn run_background(stop: std.tasks.CancelToken);
+}
+
+/// The status that goes with a message of [[Waiting.begin]].
+pub fn refused_wait(message: str) -> u16 { if message == WAIT_OFF { 403 } else { 400 } }
+
+pub const WAIT_ELSEWHERE: str = "x-arc-wait is supported only on /api/v1/write/msgpack and /api/v1/write/line-protocol; nothing was written"
+priv const WAIT_VALUE: str = "invalid x-arc-wait value: the only value is \"visible\"; nothing was written"
+priv const WAIT_OFF: str = "x-arc-wait is disabled. Set ingest.wait_visible_enabled=true in arc.toml to enable it; nothing was written"
+priv const WAIT_BUSY: str = "write refused: too many writes on this node are waiting until their rows are visible (x-arc-wait: visible); nothing was written, retry"
+
+priv fn asks_to_wait(req: server.Request, enabled: bool) -> Result<bool, str> {
+    let value = req.header("x-arc-wait") ?? ""
+    if value.is_empty() { return .Ok(false) }
+    if std.text.ascii_lower_str(value.trim()) != "visible" { return .Err(WAIT_VALUE.clone()) }
+    if !enabled { return .Err(WAIT_OFF.clone()) }
+    .Ok(true)
+}
+
+/// Nobody can ask for it.
+pub layer Waiting.Off: Waiting {
+    fn begin(req: server.Request) -> Result<bool, str> { asks_to_wait(req, false) }
+    fn take(mut _t: Turn) -> Option<Written> { .None }
+    fn end(mut _req: server.Request, move t: Turn, move r: server.Response) -> server.Response {
+        t.drop()
+        r
+    }
+    fn halt() {}
+    fn run_background(_stop: std.tasks.CancelToken) {}
+}
+
+/// How often the waiting writes look at the clock and at a stop, when nothing else happens, and a server without such writes.
+const LOOK_AT_WAITERS_NS: u64 = 50_000_000
+const IDLE_WAITERS_NS: u64 = 1_000_000_000
+
+pub layer Waiting.OfBuffer(o: WaitOptions): Waiting needs { Buffer, arc_metrics.Metrics, std.tasks.Tasks } {
+    let inbox: std.sync.Channel<WaitingWrite> = std.sync.Channel.new(0)
+    defer end_inbox(move inbox)
+    let places: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let stopped: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+
+    fn begin(req: server.Request) -> Result<bool, str> { asks_to_wait(req, o.enabled) }
+
+    fn take(mut t: Turn) -> Option<Written> {
+        if !t.asks { return .None }
+        if places.fetch_add(1, .AcqRel) >= o.most {
+            let _ = places.fetch_sub(1, .AcqRel)
+            arc_metrics.Metrics.add(arc_metrics.INGEST_WAIT_VISIBLE_BUSY, 1)
+            return .Some(Written { status: 503, body: error_json("Write rejected (retry): $WAIT_BUSY"), retry_after: 5, refused: "wait_visible_busy" })
+        }
+        arc_metrics.Metrics.add(arc_metrics.INGEST_WAIT_VISIBLE_WAITERS, 1)
+        if std.mem.replace(mut t.watch, .Some(Buffer.open_watch())) is .Some(old) { Buffer.end_watch(move old) }
+        .None
+    }
+
+    fn end(mut req: server.Request, move t: Turn, move r: server.Response) -> server.Response {
+        let Turn { watch, rows, part, .. } = move t
+        let .Some(w) = move watch else { return r }
+        if r.status != 204 {
+            give_place(places, move w)
+            if part {
+                add_verdict(mut r, if r.status == 400 { "partial_write" } else { "write_stopped" })
+                arc_metrics.Metrics.add(arc_metrics.INGEST_WAIT_VISIBLE_PARTIAL, 1)
+            }
+            return r
+        }
+        let from = std.sync.wait_clock_ns()
+        // Has its buffers stored now if that may be, and not when the other task comes to it.
+        let known: Option<Fate> = .None
+        for (_, fate) in Buffer.await_watches([(w.id, rows)], interval_of(o), 0) { known = .Some(fate) }
+        if known is .None {
+            if req.later() is .Some(later) {
+                match inbox.try_send(WaitingWrite { later: move later, watch: move w, rows, from }) {
+                    .Ok(_) => {}
+                    .Err(.Full { item }) | .Err(.Closed { item }) => {
+                        let WaitingWrite { later, watch, .. } = move item
+                        give_place(places, move watch)
+                        later.release()
+                    }
+                }
+                return r
+            }
+            let end = std.u64.saturating_add(from, o.longest_ns)
+            while known is .None && stopped.load(.Acquire) == 0 && std.sync.wait_clock_ns() < end {
+                let until = std.num.min(end, std.sync.wait_clock_ns() + LOOK_AT_WAITERS_NS)
+                for (_, fate) in Buffer.await_watches([(w.id, rows)], interval_of(o), until) { known = .Some(fate) }
+            }
+        }
+        give_place(places, move w)
+        req.waited_until = std.sync.wait_clock_ns()
+        verdict(known, stopped.load(.Acquire) != 0, o.local, rows, from)
+    }
+
+    fn halt() { stopped.store(1, .Release) }
+
+    fn run_background(stop: std.tasks.CancelToken) {
+        if !o.enabled { return }
+        let waiters = Vec.new_linear<WaitingWrite>()
+        while !stop.is_cancelled() {
+            if waiters.is_empty() { if inbox.recv_timeout(IDLE_WAITERS_NS) is .Ok(w) { waiters.push_linear(move w) } else { continue } }
+            while inbox.try_recv() is .Ok(w) { waiters.push_linear(move w) }
+            let asked: Vec<(u64, u64)> = []
+            let now = std.sync.wait_clock_ns()
+            let until = now + LOOK_AT_WAITERS_NS
+            for i in 0..waiters.len() {
+                asked.push((waiters[i].watch.id, waiters[i].rows))
+                until = std.num.min(until, std.u64.saturating_add(waiters[i].from, o.longest_ns))
+            }
+            let fates: Map<u64, Fate> = Map.new()
+            for (id, fate) in Buffer.await_watches(asked, interval_of(o), until) { fates.insert(id, fate) }
+            // After the look: who is late all the same hears what became of the rows, if that is known.
+            let halted = stopped.load(.Acquire) != 0
+            let over = std.sync.wait_clock_ns()
+            let rest = Vec.new_linear<WaitingWrite>()
+            Vec.drain_with(std.mem.replace(mut waiters, Vec.new_linear<WaitingWrite>())) { move w =>
+                let known = fates.get_cloned(w.watch.id)
+                if known is .None && !halted && over < std.u64.saturating_add(w.from, o.longest_ns) { rest.push_linear(move w) } else {
+                    let WaitingWrite { later, watch, rows, from } = move w
+                    give_place(places, move watch)
+                    later.answer(verdict(known, halted, o.local, rows, from))
+                }
+            }
+            Vec.drain_with(std.mem.replace(mut waiters, move rest)) { move w => drop_waiting(move w) }
+        }
+        Vec.drain_with(move waiters) { move w => drop_waiting(move w) }
+    }
+}
+
+/// On object storage nothing is stored before its time for a write: its answer would be the same.
+priv fn interval_of(o: WaitOptions) -> u64 { if o.local { o.interval_ns } else { 0 } }
+
+priv fn give_place(places: std.sync.Atomic<u64>, move w: Watch) needs { Buffer, arc_metrics.Metrics } {
+    Buffer.end_watch(move w)
+    let _ = places.fetch_sub(1, .AcqRel)
+    arc_metrics.Metrics.sub(arc_metrics.INGEST_WAIT_VISIBLE_WAITERS, 1)
+}
+
+priv fn end_inbox(move c: std.sync.Channel<WaitingWrite>) { c.close_drain { move w => drop_waiting(move w) } }
+
+/// Only when the process ends.
+priv fn drop_waiting(move w: WaitingWrite) {
+    let WaitingWrite { later, watch, .. } = move w
+    Watch.end_for_test(move watch)
+    later.release()
+}
+
+priv fn add_verdict(mut r: server.Response, reason: str) {
+    r.add_header("X-Arc-Visible", if reason.is_empty() { "true" } else { "false" })
+    if !reason.is_empty() { r.add_header("X-Arc-Visible-Reason", reason) }
+}
+
+/// The answer, and its place in the metrics. A known fate comes before the end of the time or the server.
+priv fn verdict(known: Option<Fate>, halted: bool, local: bool, rows: u64, from: u64) -> server.Response needs { arc_metrics.Metrics } {
+    arc_metrics.Metrics.observe(.IngestWaitVisible, std.u64.saturating_sub(std.sync.wait_clock_ns(), from))
+    let (reason, counter): (str, arc_metrics.Value) = match known {
+        .Some(.AtRisk { .. }) => ("flush_failed_rows_at_risk", arc_metrics.INGEST_WAIT_VISIBLE_ROWS_AT_RISK)
+        .Some(.InLog) => ("flush_failed_wal_replay", arc_metrics.INGEST_WAIT_VISIBLE_WAL_REPLAY)
+        .Some(.Unclear) => ("not_confirmed", arc_metrics.INGEST_WAIT_VISIBLE_NOT_CONFIRMED)
+        .Some(.Stored) => if rows == 0 { ("", arc_metrics.INGEST_WAIT_VISIBLE_EMPTY) } else if local { ("", arc_metrics.INGEST_WAIT_VISIBLE_VISIBLE) } else { ("storage_not_confirmable", arc_metrics.INGEST_WAIT_VISIBLE_STORAGE_NOT_CONFIRMABLE) }
+        .None => if halted { ("shutdown", arc_metrics.INGEST_WAIT_VISIBLE_SHUTDOWN) } else { ("timeout", arc_metrics.INGEST_WAIT_VISIBLE_TIMEOUT) }
+    }
+    arc_metrics.Metrics.add(counter, 1)
+    let r = if reason.is_empty() { server.Response.empty(204) } else if known is .Some(.AtRisk { rows: lost }) {
+        server.Response.json(500, "{\"error\":\"the write was accepted, but a flush holding its rows failed and they had no WAL copy; they may still be stored, check before resending\",\"reason\":\"$reason\",\"rows_at_risk\":$lost,\"rows_written\":$rows,\"visible\":false}")
+    } else { server.Response.json(202, "{\"reason\":\"$reason\",\"rows_written\":$rows,\"visible\":false}") }
+    add_verdict(mut r, reason)
+    r
+}
