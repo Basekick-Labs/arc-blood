@@ -141,17 +141,22 @@ def ahead():
     assert query('SELECT max(t), sum(i) FROM k.a WHERE v = 3')[1] == [['x0', 0]] and not [p for _, p, duck in proxy.seen if duck and re.search('/z0[0-6]', p)], proxy.seen
     for i in range(12): assert store.call('DELETE', '/versions/' + place + 'z%02d.parquet' % i)[0] == 204
 
+    # Each `v` only once within a second: the same content with the same second is a version that the server has read already, and
+    # when the second changes among these files, there can be too few new ones for an extra read.
     def fresh(v):
         for k in small: put(k, rows(v))
+    def total(want):
+        got = query(TOTAL)[1]; assert got == want and proxy.before is None, 'the answer is %s and not %s; the change has %shappened; the requests, of DuckDB or not: %s' % (
+            got, want, '' if proxy.before is None else 'not ', [(m, p.split('?')[0].split('/')[-1], duck) for m, p, duck in proxy.seen])
     # One goes before the extra read comes to it: the query begins again without it.
-    fresh(3); once(small[5]); assert query(TOTAL)[1] == [[1057, 20]] and proxy.before is None; put(small[5], rows(3))
+    fresh(3); once(small[5]); total([[1057, 20]]); put(small[5], rows(3))
     # Another goes, or is replaced, after the extra read: the answer is that of the files as they were listed.
-    for what in (lambda: store.call('DELETE', '/versions/' + small[6]), lambda: store.call('PUT', '/versions/' + small[6], rows(77))):
-        fresh(4); assert query('SELECT 1 AS x')[1] == [[1]]
+    for v, what in ((4, lambda: store.call('DELETE', '/versions/' + small[6])), (14, lambda: store.call('PUT', '/versions/' + small[6], rows(77)))):
+        fresh(v); assert query('SELECT 1 AS x')[1] == [[1]]
         def before(path):
             if 'large' in path: proxy.before = None; what()
         put(place + 'large.parquet', rows(1000, 1, ", KV_METADATA {x: '%s'}" % ('%016x' % time.monotonic_ns() * 75_000)))
-        proxy.before = before; assert query(TOTAL)[1] == [[1080, 21]] and proxy.before is None; fresh(5); assert query(TOTAL)[1] == [[1100, 21]]
+        proxy.before = before; total([[1000 + 20 * v, 21]]); fresh(v + 1); total([[1020 + 20 * v, 21]])
     # A store that refuses one of them: as without the extra read, the query fails, and the next one works.
     def sent(): return sum(1 for m, p, duck in proxy.seen if duck and '/s07.parquet' in p)
     for n, status in enumerate((403, 404, 500, 'close'), 6):
@@ -171,14 +176,14 @@ def ahead():
     fresh(4); assert query('SELECT count(*) FROM (SELECT DISTINCT i, t FROM k.a) x NATURAL JOIN k.a')[1] == [[21]]
     fresh(5); query('EXPLAIN ' + TOTAL); assert query(TOTAL)[1] == [[1100, 21]]
     # Several at once all have the right answer.
-    fresh(6); got = []; proxy.seen.clear()
+    fresh(11); got = []; proxy.seen.clear()
     def one(): got.append(ask('POST', '/api/v1/query', json.dumps({'sql': TOTAL}), {'content-type': 'application/json'}))
     all_ = [threading.Thread(target=one) for _ in range(8)]; [x.start() for x in all_]; [x.join() for x in all_]
-    assert [(s, json.loads(t)['data']) for s, t in got] == [(200, [[1120, 21]])] * 8, got; n = asked('/s'); print('8 at once: ', dict(n)); assert n['GET'] >= N
+    assert [(s, json.loads(t)['data']) for s, t in got] == [(200, [[1220, 21]])] * 8, got; n = asked('/s'); print('8 at once: ', dict(n)); assert n['GET'] >= N
     # DuckDB has dropped them from memory for other files, and the server does not know: the same answer, with requests.
     for i in range(4): put('p/k/b/2023/11/14/22/b%d.parquet' % i, parquet('SELECT to_timestamp(%d)::TIMESTAMPTZ AS time, random() AS v, random() AS w FROM range(3000000)' % sec))
     for _ in range(3): query('SELECT sum(v), sum(w) FROM k.b')
-    assert query(TOTAL)[1] == [[1120, 21]]; n = asked('/s'); print('after 180 MB of other files with 128 MB of memory:', dict(n)); assert n['HEAD'], n
+    assert query(TOTAL)[1] == [[1220, 21]]; n = asked('/s'); print('after 180 MB of other files with 128 MB of memory:', dict(n)); assert n['HEAD'], n
 if AHEAD:
     ahead(); live.send_signal(signal.SIGTERM); assert live.wait(60) == 0
     log = open(d + '/log', errors='replace').read(); assert 's3_requester_pays' not in log and log.count('Small files could not be read ahead') == 2, log[-3000:]
