@@ -19,10 +19,10 @@ with socket.socket() as s:
     s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]
 env = {k: v for k, v in os.environ.items() if not k.startswith('ARC_')}
 # One megabyte is kept free, so the gate closes only when the disk is really full.
-# With this memory the big query puts about 43 MB on the disk, more than it finds there later. With 50 MB it fails for want of
-# memory now and then, so 64 MB was too close to that.
+# Queries get three quarters of this memory. With it the big query puts 19 to 27 MB on the disk, and finds 12 MB there later at most. With less, DuckDB
+# has failed now and then for want of memory, because it could not put enough on the disk in time.
 env.update(ARC_TELEMETRY_ENABLED='false', ARC_AUTH_ENABLED='false', ARC_SERVER_HOST='127.0.0.1', ARC_SERVER_PORT=str(port), ARC_STORAGE_LOCAL_PATH=d + '/data',
-           ARC_AUTH_DB_PATH=d + '/arc.db', ARC_RETENTION_DB_PATH=d + '/arc.db', ARC_CONTINUOUS_QUERY_DB_PATH=d + '/arc.db', ARC_DATABASE_TEMP_DIRECTORY=d + '/spill', ARC_DATABASE_MEMORY_LIMIT='96MB',
+           ARC_AUTH_DB_PATH=d + '/arc.db', ARC_RETENTION_DB_PATH=d + '/arc.db', ARC_CONTINUOUS_QUERY_DB_PATH=d + '/arc.db', ARC_DATABASE_TEMP_DIRECTORY=d + '/spill', ARC_DATABASE_MEMORY_LIMIT='128MB', ARC_DATABASE_THREAD_COUNT='2',
            ARC_WAL_ENABLED='true', ARC_WAL_ACK_MODE='durable', ARC_WAL_DIRECTORY=d + '/wal', ARC_WAL_DISK_MIN_FREE_MB='1', ARC_DELETE_ENABLED='true', ARC_COMPACTION_ENABLED='false')
 p = subprocess.Popen([BIN], cwd=d, env=env, stdout=open(logname, 'wb'), stderr=subprocess.STDOUT)
 
@@ -34,6 +34,13 @@ def ask(method, path, body=None, headers={}):
     finally: c.close()
 
 def query(sql): s, t = ask('POST', '/api/v1/query', {'sql': sql}); return s, json.loads(t)
+def query_big():
+    """Without memory the query says nothing about the disk, so it runs again. It may not go on like that."""
+    for _ in range(5):
+        s, a = query(big)
+        if 'Out of Memory' not in (a.get('error') or ''): return s, a
+        print('the big query got no memory, which is not about the disk; once more:', a['error'].splitlines()[0], flush=True)
+    raise AssertionError('five times in a row the big query got no memory; the disk is not the reason')
 def count(table):
     s, a = query('SELECT count(*) FROM ' + table); assert s == 200, a
     return a['data'][0][0] if a['data'] else 0
@@ -67,13 +74,13 @@ try:
     policy = json.loads(t)['id']
     # With space the big query works, and it does need the directory: see below.
     big = 'SELECT count(*) FROM (SELECT DISTINCT a.s || b.id AS k FROM stay.m a, (SELECT id FROM stay.m WHERE id < 40) b)'
-    s, a = query(big); assert s == 200 and a['data'] == [[1_600_000]], a
+    s, a = query_big(); assert s == 200 and a['data'] == [[1_600_000]], a
     fill()
     assert count('stay.m') == 40_000 and count('old.m') == 40_000
     # Without any space, and with some that is used up while the query runs.
     for room in (0, 0, 3 << 20, 12 << 20):
         with open(BALLAST, 'r+b') as f: f.truncate(os.path.getsize(BALLAST) - room)
-        s, a = query(big); assert s == 503 and 'No space left on device' in a['error'] and d not in a['error'], (room, s, a)
+        s, a = query_big(); assert s == 503 and 'No space left on device' in a['error'] and d not in a['error'], (room, s, a)
         assert p.poll() is None and count('stay.m') == 40_000
         fill()
     s, t = write('stay', today, 1); assert s == 503 and 'low on free space' in t, (s, t)
