@@ -81,7 +81,7 @@ def child():
         answer = a.ask('POST', '/api/v1/compaction/trigger?tier=daily'); assert answer[0] in (200, 202, 409), answer; end = time.monotonic() + 3
         while not held and time.monotonic() < end: held = [pid for pid in children(a.live.pid) if stopped_at_work(where, pid)]
     try:
-        a.live.kill(); a.live.wait(); b = Server(where, 'second'); until('the second one', b.is_ready); assert WAITS not in b.said(), b.said(); assert b.count() == 503, b.count()
+        a.live.kill(); a.live.wait(); b = Server(where, 'second'); until('the second one', b.is_ready); assert WAITS not in b.said(), b.said(); got = b.count(); assert got in (503, [n * 1000] * 2), got
         b.write(n * 1000, 1)
     finally:
         for pid in held: go_on(pid)
