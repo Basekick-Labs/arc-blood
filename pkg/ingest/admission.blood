@@ -12,8 +12,8 @@ pub shareable service WriteRoom {
     /// Starts a write that has no room yet. 0 while there is no limit: then nothing below does anything.
     fn open() -> u64;
     /// Sets the room of the write to `bytes`, and waits for it when there is not enough. When it is false the
-    /// write has no room any more, and must be refused.
-    fn take(id: u64, bytes: u64) -> bool;
+    /// write has no room any more, and must be refused. The wait ends early when `cancel` is set or the server stops.
+    fn take(id: u64, bytes: u64, cancel: server.Cancel) -> bool;
     /// Gives the room back. It may be called twice.
     fn close(id: u64);
 }
@@ -24,6 +24,9 @@ pub struct RoomOptions {
     pub bytes: u64 = 0
     /// `ingest.write_admission_wait_ms`. 0 refuses at once.
     pub wait_ms: u64 = 1000
+    /// How many writes may wait; more are refused at once. Each keeps a worker of the HTTP server, and queries leave only
+    /// 16 workers to all others.
+    pub waiting: u64 = 8
 }
 
 /// Who has room, and who waits for it. It knows no clock.
@@ -47,8 +50,8 @@ enum Asked {
 
 /// A write that has room already gets more at once if it fits, or if nobody else has any. Otherwise it
 /// gives its room back and queues again for all of it: two writes that wait while they hold room would wait for
-/// each other.
-fn Room.ask(mut r: Room, id: u64, bytes: u64, may_wait: bool) -> Asked {
+/// each other. `waiting`: how many writes may wait.
+fn Room.ask(mut r: Room, id: u64, bytes: u64, waiting: u64) -> Asked {
     let n = std.num.max(bytes, 1)
     if r.held.get_cloned(id) is .Some(has) {
         if n <= has || r.used == has || r.queue.is_empty() && r.used - has + n <= r.bytes {
@@ -65,7 +68,7 @@ fn Room.ask(mut r: Room, id: u64, bytes: u64, may_wait: bool) -> Asked {
         r.held.insert(id, n)
         return .Granted
     }
-    if !may_wait { return .Refused }
+    if r.queue.len() >= waiting { return .Refused }
     r.last_turn += 1
     r.queue.insert(r.last_turn, (id, n))
     .Waits(r.last_turn)
@@ -85,6 +88,13 @@ fn Room.grant(mut r: Room) -> bool {
         any = true
     }
     any
+}
+
+/// Ends the wait of a write. True when it got in just before: then it has its room.
+fn Room.leave(mut r: Room, turn: u64, id: u64) -> bool {
+    if r.held.contains(id) { return true }
+    let _ = r.queue.remove(turn)
+    false
 }
 
 priv struct Hall { room: Room, changed: std.sync.Shared<std.sync.WaitFlag> }
@@ -109,7 +119,7 @@ priv fn Hall.let_in(mut h: Hall) -> Option<std.sync.Shared<std.sync.WaitFlag>> {
 /// Without a limit: for tests.
 pub layer WriteRoom.Unlimited: WriteRoom {
     fn open() -> u64 { 0 }
-    fn take(_id: u64, _bytes: u64) -> bool { true }
+    fn take(_id: u64, _bytes: u64, _cancel: server.Cancel) -> bool { true }
     fn close(_id: u64) {}
 }
 
@@ -126,14 +136,14 @@ pub layer WriteRoom.Live(o: RoomOptions): WriteRoom needs { arc_metrics.Metrics,
         }
     }
 
-    fn take(id: u64, bytes: u64) -> bool {
+    fn take(id: u64, bytes: u64, cancel: server.Cancel) -> bool {
         if id == 0 { return true }
         let (asked, flag): (Asked, Option<std.sync.Shared<std.sync.WaitFlag>>) = hall.with_mutex { mut h =>
-            let asked = h.room.ask(id, bytes, o.wait_ms > 0)
+            let asked = h.room.ask(id, bytes, if o.wait_ms > 0 { o.waiting } else { 0 })
             // It can have given room back.
             let flag = h.let_in()
             arc_metrics.Metrics.set(arc_metrics.WRITE_BYTES_IN_FLIGHT, h.room.used.to_i64())
-            (asked, move flag)
+            (if h.room.held.contains(id) { Asked.Granted } else { asked }, move flag)
         }
         if move flag is .Some(f) { announce(move f) }
         let turn = match asked {
@@ -145,7 +155,7 @@ pub layer WriteRoom.Live(o: RoomOptions): WriteRoom needs { arc_metrics.Metrics,
             .Waits(turn) => turn,
         }
         arc_metrics.Metrics.add(arc_metrics.WRITE_ADMISSION_WAITS, 1)
-        if await_turn(hall, turn, id, std.u64.saturating_add(std.sync.wait_clock_ns(), std.u64.saturating_mul(o.wait_ms, 1_000_000))) { return true }
+        if await_turn(hall, turn, id, cancel, std.u64.saturating_add(std.sync.wait_clock_ns(), std.u64.saturating_mul(o.wait_ms, 1_000_000))) { return true }
         tell_refusal(told)
         false
     }
@@ -162,26 +172,30 @@ pub layer WriteRoom.Live(o: RoomOptions): WriteRoom needs { arc_metrics.Metrics,
     }
 }
 
-/// Waits until the write got in. When the time is over, or its request cancelled, it leaves the queue.
-priv fn await_turn(hall: std.sync.Shared<std.sync.Mutex<Hall>>, turn: u64, id: u64, end: u64) -> bool needs { arc_metrics.Metrics } {
-    loop {
+/// How often a waiting write looks whether it is cancelled.
+const LOOK_NS: u64 = 50_000_000
+
+/// Waits until the write got in. When the time is over, or nobody waits for its answer any more, it leaves the queue.
+priv fn await_turn(hall: std.sync.Shared<std.sync.Mutex<Hall>>, turn: u64, id: u64, cancel: server.Cancel, end: u64) -> bool needs { arc_metrics.Metrics } {
+    while cancel.reason() is .None && !cancel.server_stopping() {
         let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = hall.with_mutex { mut h =>
             if h.room.held.contains(id) { .None } else { .Some(h.changed.share()) }
         }
         let .Some(flag) = move flag else { return true }
-        if wait_flag(move flag, end) { continue }
-        // It can have got in just now: then it is in.
-        let (got, next): (bool, Option<std.sync.Shared<std.sync.WaitFlag>>) = hall.with_mutex { mut h =>
-            if h.room.held.contains(id) { return (true, .None) }
-            let _ = h.room.queue.remove(turn)
-            // It may have been the one that kept the others back.
-            let next = h.let_in()
-            arc_metrics.Metrics.set(arc_metrics.WRITE_BYTES_IN_FLIGHT, h.room.used.to_i64())
-            (false, move next)
-        }
-        if move next is .Some(f) { announce(move f) }
-        return got
+        let until = std.num.min(end, std.u64.saturating_add(std.sync.wait_clock_ns(), LOOK_NS))
+        if wait_flag(move flag, until) { continue }
+        // Before its time it ends only when the task is cancelled.
+        if until >= end || std.sync.wait_clock_ns() < until { break }
     }
+    let (got, next): (bool, Option<std.sync.Shared<std.sync.WaitFlag>>) = hall.with_mutex { mut h =>
+        let got = h.room.leave(turn, id)
+        // It may have been the one that kept the others back.
+        let next = h.let_in()
+        arc_metrics.Metrics.set(arc_metrics.WRITE_BYTES_IN_FLIGHT, h.room.used.to_i64())
+        (got, move next)
+    }
+    if move next is .Some(f) { announce(move f) }
+    got
 }
 
 const IN_FLIGHT: str = "write_bytes_in_flight"
@@ -209,15 +223,15 @@ fn room_for(raw: [u8], cap: u64) -> u64 {
 /// [[WriteRoom.close]] in every case. Without a limit it only returns.
 ///
 /// What refuses a write anyway comes first, so that such a write takes no room from others.
-pub fn take_room(room: u64, protocol: str, raw: [u8], cap: u64) -> Option<Written> needs { WriteRoom, WriteStop, Buffer } {
+pub fn take_room(room: u64, protocol: str, raw: [u8], cap: u64, cancel: server.Cancel) -> Option<Written> needs { WriteRoom, WriteStop, Buffer } {
     if room == 0 { return .None }
     if license_refusal(protocol) is .Some(w) { return .Some(move w) }
     if Buffer.turns_away() { return .Some(full_answer(.Full)) }
-    resize(room, room_for(raw, cap))
+    resize(room, room_for(raw, cap), cancel)
 }
 
 /// Sets the room to the size of the decompressed body, before it is read. With an answer the write is refused.
-pub fn resize(room: u64, bytes: u64) -> Option<Written> needs { WriteRoom } {
-    if WriteRoom.take(room, bytes) { return .None }
+pub fn resize(room: u64, bytes: u64, cancel: server.Cancel) -> Option<Written> needs { WriteRoom } {
+    if WriteRoom.take(room, bytes, cancel) { return .None }
     .Some(Written { status: 503, body: error_json("Write rejected (retry): $NO_ROOM"), retry_after: 1, refused: IN_FLIGHT.clone() })
 }

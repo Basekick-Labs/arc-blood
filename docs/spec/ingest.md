@@ -308,6 +308,7 @@ New columns go into a `_schema/` file with the mark before the data file is stor
 
 - A write takes room before its body is decompressed: what the body says it becomes (the last four bytes of gzip, at most 1032 times the body; the first frame's header of zstd), at least its own size. Once it is decompressed the room is set to the real size. It gives the room back at its end.
 - Without enough room it waits for `write_admission_wait_ms` (0 to 10000), in the order of arrival: a small write does not pass a large one. Then it gets 503 (section 7). A body larger than all the room gets in when nobody else has any.
+- **[diff]** At most 8 writes wait; more are refused at once. Each keeps a worker of the HTTP server, of which queries leave 16 to all other requests. Go has a goroutine for each connection and no such limit. A wait also ends when the client leaves.
 - A write that needs more than it said gets it at once if it fits or if it is alone. Otherwise it gives its room back and waits again for all of it.
 - With the limit on, a license that has ended and a full buffer are the answer before the body is looked at, so before `Empty request body` and other faults of the body. So it is in Go.
 - `auto` is a 32nd of the memory, at least 1 MiB, or off when the memory is not known. The start logs the limit with Go's lines.

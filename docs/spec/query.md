@@ -355,7 +355,7 @@ Deliberate differences:
 - `'-infinity'::TIMESTAMP_S` is written as DuckDB's infinity, not as the year that Go's overflow gives.
 - The server does not start when `database.extensions` is set: the linked DuckDB has no `spatial`.
 - There are at most 64 DuckDB connections, because each has a thread of its own and all are opened at the start. Zero and less mean 64, where Go has no limit. A larger number is 64 too, with a warning.
-- At most 128 requests more than there are connections run or wait at once. The next one is a 503 with `Retry-After: 1`; in Go it waits until its time limit. Each of them holds a worker, and 16 workers stay free for all other requests.
+- At most 128 requests more than there are connections run or wait at once. The next one is a 503 with `Retry-After: 1`; in Go it waits until its time limit. Each of them holds a worker, and 16 workers stay free for all other requests. Of these, writes that wait for `ingest.max_write_bytes_in_flight` keep at most 8.
 - A query always ends when its client leaves. `query.cancel_on_client_disconnect = false` gives a warning at the start.
 - `database.thread_count` is at most 1024, with a warning.
 - Spill files older than a minute are removed when the engine opens, as in Go, but without a log line. Younger ones can still be in use, and to remove such a file makes its query fail. So the server remembers them, and removes those that have not changed a minute later. Go leaves them until DuckDB closes, if a query has spilled by then, or a later start. Each server needs a `database.temp_directory` of its own: DuckDB gives its files the same names in every process, and a file that another server wrote and then only reads looks unused.

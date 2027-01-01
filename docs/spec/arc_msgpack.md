@@ -33,7 +33,7 @@ The first match answers. Nothing is written unless the row says so.
 | 1b | `visible`, feature off / clustered | 403 / 400, text in wait_visible.go:134-141 (403 **[O]**) |
 | 2 | cluster forwarding, standby forwarding | routing.go:581, 632, 673 **[R]** |
 | 3 | empty body | 400 `Empty payload` **[O]** |
-| 4 | write-bytes budget full (off by default) | 503, `X-Arc-Ingest-Refused: write_bytes_in_flight`, `Retry-After: 1` **[R]** |
+| 4 | write-bytes budget full (off by default; when it is on, an ended license and a full buffer answer here and not at 14) | 503, `X-Arc-Ingest-Refused: write_bytes_in_flight`, `Retry-After: 1` **[R]** |
 | 5 | decompression fails | section 3 |
 | 6 | decoded size does not fit the budget (compressed bodies only) | as 4 **[R]** |
 | 7 | too many empty cells, typed rows (section 6) | 413, `ErrLPCellBudget` text **[O]** |
