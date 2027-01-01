@@ -25,7 +25,7 @@ A feature counts as working only when the conformance tests get the same answers
 | Databases, delete, retention, continuous queries | Works: with a license, retention runs by its schedule and continuous queries by their intervals. Here a continuous query first stores the rows that are still in memory, so that it leaves none out |
 | Imports | Works: CSV, line protocol, TLE and Parquet files, one import at a time |
 | MQTT | Works, plain and with TLS ([spec](docs/spec/mqtt.md)); not over WebSockets, and not with client certificates |
-| Backup | In progress: backups while the server goes on, of data on local disk or on S3, to a local directory. Restoring them needs Go Arc for now. Object stores as the destination are [on hold](docs/on-hold.md) |
+| Backup | In progress: backups while the server goes on, of data on local disk or on S3, to a local directory, and restoring their data, also of those that Go Arc made; `arc.db` and the configuration need Go Arc for now. A backup does not contain the files in cold storage, and its answer counts them (`cold_files_excluded`): protect the bucket itself. Object stores as the destination are [on hold](docs/on-hold.md) |
 | Iceberg | In progress: one table can be created, kept up to date and taken over from Go Arc, and there is a queue for many; not connected to the server yet |
 | Audit log (Enterprise) | Works over HTTP |
 | Cold storage tiering (Enterprise) | In progress: policies for each database, the list of files, scans, and queries that also read files in cold storage on S3. The code that moves files is there and switched off. A server that has files in cold storage cannot restore a backup |

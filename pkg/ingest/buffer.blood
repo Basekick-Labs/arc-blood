@@ -69,6 +69,7 @@ pub struct StoredFile {
     pub sure: bool
     /// From the first row of the buffer that it comes from until now. With more than one hour its own rows can be younger.
     pub waited_ns: u64 = 0
+    pub times: FileTimes
 }
 
 /// Rows of one measurement that a flush could not store. They are gone unless the WAL has them.
@@ -145,11 +146,14 @@ fn read_object(key: str) -> Option<Vec<u8>> needs { storage.Storage } fails { st
 pub shareable service FlushEvents {
     fn stored(file: StoredFile);
     fn lost(rows: LostRows);
+    /// A database takes no rows now, and until it does no file of it is stored: others can change its files.
+    fn sealed(why: Closed);
 }
 
 pub layer FlushEvents.Ignore: FlushEvents {
     fn stored(_file: StoredFile) {}
     fn lost(_rows: LostRows) {}
+    fn sealed(_why: Closed) {}
 }
 
 /// Why a database takes no rows.
@@ -844,6 +848,7 @@ priv fn store(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: Buffe
             database: db.clone(), measurement: measurement.clone(), hour: f.hour, key: path.clone(),
             bytes: f.bytes.len(), rows: f.rows, sure: failed.is_empty(),
             waited_ns: std.sys.Clock.now().saturating_sub(since),
+            times: f.times,
         })
         // Outside the time limit, so that the columns are noted even when nothing may wait any more.
         Schemas.written(db, measurement, path, columns, failed.is_empty())
@@ -973,18 +978,22 @@ const SLOW_NS: u64 = 2_000_000_000
 
 /// Writes one file within its time. The error, or "" when it is stored, and whether the disk was full.
 priv fn put(path: str, body: [u8], ns: i64) -> (str, bool) needs { FlushStore, std.tasks.Tasks } {
+    let out: std.sync.Shared<std.sync.Mutex<Option<(str, bool)>>> = std.sync.Shared.new_mutex(.None)
+    defer out.release_mutex()
+    let timed = try { with_timeout(std.time.Duration { ns }) { note_put(out, path, body) } }
+    let found = out.with_mutex({ mut o => o.clone() })
     // A local store cannot be interrupted: a write that ends after its time is still a stored file.
-    let done = std.sync.Atomic.new(0u64)
-    try {
-        with_timeout(std.time.Duration { ns }) {
-            FlushStore.put(path, body)?
-            done.store(1, .Release)
-        }
-        ("", false)
-    } catch {
-        storage.Error { text, kind, .. } => (text.clone(), kind == .NoSpace),
-        std.tasks.Timeout { .. } => (if done.load(.Acquire) == 1 { "" } else { "no answer within ${ns / SECOND} s" }, false),
-    }
+    if found is .Some(f) && (timed is .Ok(_) || f.0 == "") { return f.clone() }
+    ("no answer within ${ns / SECOND} s", false)
+}
+
+/// The text of an error, never "": that means success here.
+fn named(text: str) -> str { if text.is_empty() { "the store failed" } else { text.clone() } }
+
+/// Leaves in `out` what [[put]] gives. See [[note_declaration]].
+fn note_put(out: std.sync.Shared<std.sync.Mutex<Option<(str, bool)>>>, path: str, body: [u8]) needs { FlushStore } {
+    let got = try { FlushStore.put(path, body)?; ("", false) } catch { storage.Error { text, kind, .. } => (named(text), kind == .NoSpace) }
+    out.with_mutex { mut o => o = .Some(got.clone()) }
 }
 
 /// Whether a file is there after all, whole and durable, although its write failed. A local store cannot
@@ -992,12 +1001,20 @@ priv fn put(path: str, body: [u8], ns: i64) -> (str, bool) needs { FlushStore, s
 /// of its rows are not in the log, or only as a whole entry.
 priv fn is_stored(state: std.sync.Shared<std.sync.Mutex<State>>, path: str, size: u64, ns: i64, unnamed: bool) -> Option<bool> needs { FlushStore, std.tasks.Tasks, std.Log } {
     if state.with_mutex({ mut s => s.phase == .Abandoned }) { return .None }
-    let why = try {
-        return .Some(with_timeout(std.time.Duration { ns: std.num.min(ns, 5 * SECOND) }) { FlushStore.settle(path)? && FlushStore.size(path)? == .Some(size) })
-    } catch { storage.Error { text, .. } => text.clone(), std.tasks.Timeout { .. } => "no answer in time" }
+    let out: std.sync.Shared<std.sync.Mutex<Option<(bool, str)>>> = std.sync.Shared.new_mutex(.None)
+    defer out.release_mutex()
+    let timed = try { with_timeout(std.time.Duration { ns: std.num.min(ns, 5 * SECOND) }) { note_stored(out, path, size) } }
+    let (there, why) = if timed is .Ok(_) { out.with_mutex({ mut o => o.clone() }) ?? (false, "no answer") } else { (false, "no answer in time") }
+    if why == "" { return .Some(there) }
     let then = if unnamed { "if it is, rows of it can be there twice after a replay or when they are sent again" } else { "its rows stay in the write-ahead log until storage answers" }
     std.Log.error("Cannot tell whether a file is stored: $then", [.Str("path", path), .Str("error", why)])
     .None
+}
+
+/// Leaves in `out` whether the file is there, or why nobody can tell. See [[note_declaration]].
+priv fn note_stored(out: std.sync.Shared<std.sync.Mutex<Option<(bool, str)>>>, path: str, size: u64) needs { FlushStore } {
+    let got = try { (FlushStore.settle(path)? && FlushStore.size(path)? == .Some(size), "") } catch { storage.Error { text, .. } => (false, named(text)) }
+    out.with_mutex { mut o => o = .Some(got.clone()) }
 }
 
 /// Rows of all write formats on their way to storage.
@@ -1142,6 +1159,7 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
             open_database(state, db, false)
             fail FlushError { message: move fault }
         }
+        FlushEvents.sealed(why)
         Seal { database: move db }
     }
 

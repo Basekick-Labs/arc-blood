@@ -1,0 +1,259 @@
+namespace backup
+
+/// The warnings, with their fields.
+priv layer Log.Told(out: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move _open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move _open) }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = msg.clone()
+        for f in fields { if f is .Str(name, v) { line.push(" $name=$v") } }
+        out.with_mutex({ mut v => v.push(line.clone()) })
+    }
+}
+
+const TOKEN_TABLE: str = "CREATE TABLE api_tokens (id INTEGER PRIMARY KEY, name TEXT, token_hash TEXT, permissions TEXT, expires_at TIMESTAMP, enabled INTEGER)"
+
+/// In every hash of a test. Unlike a short one it is not in the random name of a directory by chance.
+const HASH_MARK: str = "(the hash of a token)"
+
+/// Makes a database with these tokens: name, hash, whether it works.
+fn db_with(path: str, rows: [(str, str, i64)]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, readers: 0, busy_ms: 1000) } {
+        sql.exec(TOKEN_TABLE, [])?;
+        for (name, hash, on) in rows { sql.exec("INSERT INTO api_tokens(name, token_hash, permissions, enabled) VALUES (?, ?, 'admin', ?)", [sql.text(name), sql.text("$hash $HASH_MARK"), .Int(on)])?; }
+    }
+}
+
+/// The names of all tokens in a database, or why it cannot be read. Does not make a file.
+fn names_in(path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if (try kind_of(path)) is .Ok(.None) { return "no file" }
+    let said = try { provide { sql.sqlite.Open(path, readers: 0, busy_ms: 1000) } { std.text.join([(t.name ?? "").clone() for t in tokens()?], " ") } }
+    match said { .Ok(s) => s.clone(), .Err(_) => "unreadable" }
+}
+
+fn old_and_new(dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    db_with("$dir/arc.db", [("kept", "h1", 1), ("revoked", "h2", 0), ("newer", "h4", 1)])?
+    db_with("$dir/arc.db$STAGED_SUFFIX", [("kept", "h1", 1), ("revoked", "h2", 1), ("deleted", "h3", 1), ("off", "h5", 0)])?
+}
+
+fn apply_in(configured: str, real: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { NotApplied } {
+    let .Some(staged) = staged_db(configured, real)? else { return false }
+    apply_staged_db(configured, real, staged)?
+    true
+}
+
+fn applied(configured: str, real: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    match try apply_in(configured, real) { .Ok(done) => if done { "applied" } else { "nothing waits" }, .Err(e) => e.text.clone() }
+}
+
+test "a database that waits replaces the current one, which is kept, and the tokens that come back are named" {
+    let lines: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer lines.release_mutex()
+    provide { std.sys.Host, Log.Told(lines) } {
+        let tmp = std.test.TempDir.with_prefix("arc-staged-")?
+        defer tmp.close() ?? ()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let db = "$dir/arc.db"
+        assert applied(db, db) == "nothing waits" && std.sys.Fs.list(dir)?.is_empty()
+        old_and_new(dir)?
+        assert applied(db, db) == "applied"
+        assert names_in(db) == "kept revoked deleted" && names_in("$db$BEFORE_SUFFIX") == "kept newer"
+        for f in [db.clone(), "$db$BEFORE_SUFFIX", "$db$MARKER_SUFFIX"] { assert std.sys.Fs.stat(f)?.mode & 0o777 == 0o600 }
+        assert kind_of("$db$STAGED_SUFFIX")? is .None
+        let told = lines.with_mutex({ mut all => std.text.join(all, "\n") })
+        assert told.contains("tokens=revoked, deleted\n")
+        assert !told.contains(HASH_MARK)
+        // The second time there is nothing to do.
+        assert applied(db, db) == "nothing waits" && names_in(db) == "kept revoked deleted"
+    }
+}
+
+test "a database that waits and is no good stops the start, and nothing changes" {
+    provide { std.sys.Host, std.Log.Null } {
+        for body in ["", "SQLite format 3\0", "something else that is long enough"] {
+            let tmp = std.test.TempDir.with_prefix("arc-staged-")?
+            defer tmp.close() ?? ()
+            let db = "${std.sys.Fs.resolve(tmp.path())?}/arc.db"
+            db_with(db, [("kept", "h1", 1)])?
+            let long = if body.is_empty() { "" } else { "$body${"x".repeat(2000)}" }
+            save("$db$STAGED_SUFFIX", long)?
+            let why = applied(db, db)
+            assert why.contains("$db$STAGED_SUFFIX") && why.contains("to keep the current database")
+            assert names_in(db) == "kept" && kind_of("$db$BEFORE_SUFFIX")? is .None && kind_of("$db$STAGED_SUFFIX")? is .Some(_)
+        }
+    }
+}
+
+test "a current database that is damaged or missing does not stop a restore" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (body, log) in [("garbage", ""), ("", "log"), ("garbage", "log")] {
+            let tmp = std.test.TempDir.with_prefix("arc-staged-")?
+            defer tmp.close() ?? ()
+            let db = "${std.sys.Fs.resolve(tmp.path())?}/arc.db"
+            db_with("$db$STAGED_SUFFIX", [("new", "h", 1)])?
+            save(db, body.repeat(200))?
+            if !log.is_empty() { save("$db-wal", log)? }
+            assert applied(db, db) == "applied"
+            assert names_in(db) == "new"
+            // As it was, with its log: somebody may be able to read more of it.
+            assert std.sys.Fs.read_text("$db$BEFORE_SUFFIX")? == body.repeat(200)
+            if !log.is_empty() { assert std.sys.Fs.read_text("$db$BEFORE_SUFFIX-wal")? == log }
+        }
+        let tmp = std.test.TempDir.with_prefix("arc-staged-")?
+        defer tmp.close() ?? ()
+        let db = "${std.sys.Fs.resolve(tmp.path())?}/arc.db"
+        db_with("$db$STAGED_SUFFIX", [("new", "h", 1)])?
+        assert applied(db, db) == "applied" && names_in(db) == "new" && kind_of("$db$BEFORE_SUFFIX")? is .None
+    }
+}
+
+test "a restored database is found beside a link and beside its file, and two stop the start" {
+    provide { std.sys.Host, std.Log.Null } {
+        for place in ["link", "file", "both"] {
+            let tmp = std.test.TempDir.with_prefix("arc-staged-")?
+            defer tmp.close() ?? ()
+            let dir = std.sys.Fs.resolve(tmp.path())?
+            for d in ["a", "b"] { std.sys.Fs.create_dir_mode("$dir/$d", 0o700)? }
+            let (link, real) = ("$dir/a/arc.db", "$dir/b/real.db")
+            db_with(real, [("old", "h", 1)])?
+            std.sys.Fs.symlink(real, link)?
+            if place != "file" { db_with("$link$STAGED_SUFFIX", [("new", "h", 1)])? }
+            if place != "link" { db_with("$real$STAGED_SUFFIX", [("new", "h", 1)])? }
+            let why = applied(link, real)
+            if place == "both" {
+                assert why.starts_with("two restored databases wait") && names_in(real) == "old"
+                continue
+            }
+            assert "$place: $why" == "$place: applied"
+            assert names_in(real) == "new" && names_in("$real$BEFORE_SUFFIX") == "old"
+            assert std.sys.Fs.stat(link)?.kind == .Symlink && kind_of("$link$MARKER_SUFFIX")? is .Some(_)
+        }
+    }
+}
+
+/// A current database that is `good`, or `damaged` with a log that nobody can read, or behind a `link`, and an older generation with a log
+/// that is not of the current one.
+fn scene(dir: str, kind: str) -> (str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.sys.IoError } {
+    let real = "$dir/arc.db"
+    let link = "$dir/link.db"
+    old_and_new(dir)?
+    db_with("$real$BEFORE_SUFFIX", [("ancient", "h0", 1)])?
+    save("$real$BEFORE_SUFFIX-wal", "old log")?
+    if kind == "damaged" { std.sys.Fs.remove(real)?; save(real, "x".repeat(3000))?; save("$real-wal", "log")? }
+    if kind != "link" { return (real.clone(), real) }
+    std.sys.Fs.symlink("arc.db", link)?
+    std.sys.Fs.rename("$real$STAGED_SUFFIX", "$link$STAGED_SUFFIX")?
+    (link, real)
+}
+
+/// The database at `path` with its log: the tokens, or how it was damaged.
+fn whole_db(path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let text = match try std.sys.Fs.read(path) { .Ok(b) => std.text.from_utf8_lossy(b), .Err(_) => return "no file" }
+    if text.starts_with("xxx") {
+        let log: Option<str> = try std.sys.Fs.read_text("$path-wal")
+        return "damaged ${log ?? "without log"}"
+    }
+    names_in(path)
+}
+
+/// A disk would have to sync some thousand times.
+layer Unsynced: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {}
+    fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } {}
+    ..
+}
+
+/// Cuts the run at each call that changes something, or lets only that one fail. The next start always ends with the restored database in
+/// its place and the one from before, with its log, beside it.
+@timeout(ms: 120000)
+test "after a cut at any step the next start goes on, and no database is lost" {
+    provide { std.sys.Host, std.Log.Null } {
+        for kind in ["good", "damaged", "link"] {
+            let old = if kind == "damaged" { "damaged log" } else { "kept newer" }
+            for only in [false, true] {
+                let at: u64 = 1
+                loop { provide { Unsynced } {
+                    let tmp = std.test.TempDir.with_prefix("arc-staged-")?
+                    defer tmp.close() ?? ()
+                    let (configured, db) = scene(std.sys.Fs.resolve(tmp.path())?, kind)?
+                    let calls = std.sync.Shared.new_atomic<u64>(0)
+                    let counted = calls.share()
+                    defer counted.release_atomic()
+                    let first = provide { Failing(at, only, move calls, std.u64.MAX) } { applied(configured, db) }
+                    let all = counted.with({ c => c.load(.SeqCst) })
+                    // What the operator is told is right at each moment: without `arc.db` the current one is aside.
+                    if kind_of(db)? is .None { assert way_back("staged", db).contains("rename $db$BEFORE_SUFFIX to $db") && kind_of("$db$BEFORE_SUFFIX")? is .Some(_) }
+                    let second = applied(configured, db)
+                    let ended = "${whole_db(db)}, ${whole_db("$db$BEFORE_SUFFIX")}"
+                    assert "$kind $at $only $first, $second: $ended" == "$kind $at $only $first, $second: kept revoked deleted, $old"
+                    assert applied(configured, db) == "nothing waits" && kind_of("$db$BEGUN_SUFFIX")? is .None
+                    for s in ["-wal", "-shm", "-journal"] { assert kind_of("$db$s")? is .None }
+                    if at > all { assert at > 10; break }
+                    at += 1
+                } }
+            }
+        }
+    }
+}
+
+test "a database that another program makes in between does not replace the one from before" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-staged-")?
+        defer tmp.close() ?? ()
+        let db = "${std.sys.Fs.resolve(tmp.path())?}/arc.db"
+        old_and_new(std.sys.Fs.resolve(tmp.path())?)?
+        // As a start leaves it that was cut off between the two renames.
+        std.sys.Fs.rename(db, "$db$BEFORE_SUFFIX")?
+        save("$db$BEGUN_SUFFIX", "")?
+        db_with(db, [("empty", "h9", 1)])?
+        save("$db-wal", "")?
+        assert applied(db, db) == "applied"
+        assert names_in(db) == "kept revoked deleted" && names_in("$db$BEFORE_SUFFIX") == "kept newer" && names_in("$db$BETWEEN_SUFFIX") == "empty"
+    }
+}
+
+test "a log without its database goes to no other one" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-staged-")?
+        defer tmp.close() ?? ()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let db = "$dir/arc.db"
+        old_and_new(dir)?
+        // Somebody removed `arc.db` and not its log, and there is one from an earlier restore.
+        std.sys.Fs.rename(db, "$db$BEFORE_SUFFIX")?
+        save("$db-wal", "whose?")?
+        assert applied(db, db) == "applied"
+        for path in ["$db-wal", "$db$BEFORE_SUFFIX-wal"] { assert kind_of(path)? is .None }
+        assert std.sys.Fs.read_text("$db$ORPHAN_SUFFIX-wal")? == "whose?"
+        assert names_in("$db$BEFORE_SUFFIX") == "kept newer"
+    }
+}
+
+test "what is no database of Arc, cannot be used or is open elsewhere is refused with the right advice" {
+    provide { std.sys.Host, std.Log.Null } {
+        for (kind, want, remove) in [("other", "is not a database of Arc", true), ("columns", "cannot be read as a database of Arc", true), ("open", "another program has", false), ("locked", "cannot be opened", false)] {
+            let tmp = std.test.TempDir.with_prefix("arc-staged-")?
+            defer tmp.close() ?? ()
+            let db = "${std.sys.Fs.resolve(tmp.path())?}/arc.db"
+            db_with(db, [("kept", "h1", 1)])?
+            let waits = "$db$STAGED_SUFFIX"
+            if kind == "open" || kind == "locked" { db_with(waits, [("new", "h", 1)])? }
+            else { provide { sql.sqlite.Open(waits, readers: 0, busy_ms: 1000) } { sql.exec(if kind == "other" { "CREATE TABLE songs (id INTEGER, name TEXT)" } else { "CREATE TABLE api_tokens (id INTEGER, name TEXT)" }, [])?; } }
+            if kind == "locked" {
+                let fd = std.sys.Fs.open_mode_os(os(waits), .Read, 0o600)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.set_file_mode(fd, 0o400)?
+            }
+            let why = if kind != "open" { applied(db, db) } else {
+                provide { sql.sqlite.Open(waits, readers: 0, busy_ms: 1000) } {
+                    let tx = sql.Db.begin(.Immediate)?
+                    defer { let _: Option<()> = try sql.Db.rollback(tx) }
+                    applied(db, db)
+                }
+            }
+            assert "$kind: $why: ${why.contains(want)} ${why.contains("Remove $waits")}" == "$kind: $why: true $remove"
+            assert names_in(db) == "kept" && kind_of("$db$BEFORE_SUFFIX")? is .None
+        }
+    }
+}

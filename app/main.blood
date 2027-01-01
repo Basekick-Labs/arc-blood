@@ -42,6 +42,7 @@ fn read_settings(memory: u64) -> Start needs { std.sys.Env, std.sys.Fs, std.sys.
     let (files, about_files) = compaction_api.unit_settings(loaded, cpus, zone) catch { e => fail CannotStart { text: "Failed to load config: ${e.message}" } }
     for w in about_files { loaded.warnings.push(w.clone()) }
     imports.max_payload = loaded.core.max_payload_size
+    imports.environment = arc_import.reader_environment()
     for w in about_ingest { loaded.warnings.push(w.clone()) }
     for w in resolve_limits(mut loaded.core, std.os.nofile_soft_limit(), enabled) { loaded.warnings.push(w.clone()) }
     if !s.flag("query.cancel_on_client_disconnect") {
@@ -120,7 +121,7 @@ fn log_start(loaded: arc_config.Loaded) needs { std.Log } {
 }
 
 /// The settings of the lifecycle unit. `shared` is `auth.db_path`, and `opened` the file it leads to. Call it before that file is opened.
-fn lifecycle_settings(s: arc_config.Settings, shared: str, opened: str, temporary: str) -> lifecycle.Settings needs { std.sys.Fs } fails { CannotStart } {
+fn lifecycle_settings(s: arc_config.Settings, shared: str, opened: str, temporary: str, spill: str) -> lifecycle.Settings needs { std.sys.Fs } fails { CannotStart } {
     let retention = s.flag("retention.enabled")
     let continuous_queries = s.flag("continuous_query.enabled")
     if s.flag("delete.enabled") && ["*", "?", "[", "\\"].any({ c => temporary.contains(c) }) {
@@ -139,6 +140,7 @@ fn lifecycle_settings(s: arc_config.Settings, shared: str, opened: str, temporar
         retention_file: if retention { own_file("retention.db_path", s.text("retention.db_path"), shared)? } else { .None }
         query_file
         rewrite_directory: temporary.clone()
+        types_directory: spill.clone()
         max_sql_length: std.num.max(s.int("query.max_sql_length"), 0).to_u64()
     }
 }
@@ -177,8 +179,8 @@ fn tiering_settings(s: arc_config.Settings, licensed: bool, cold: bool) -> Optio
     .Some(settings)
 }
 
-/// Whether files move. It waits for the backups, which have to leave out hot copies that do not count, and for the types of columns
-/// that are only in cold files.
+/// Whether files move. Not before they can also leave cold storage: by retention, a DELETE and the deletion of a database.
+/// scripts/build_moves_test.py builds a server with it on.
 const MOVES: bool = false
 
 fn tiering_values(s: arc_config.Settings, cold: bool) -> tiering.Settings {
@@ -219,7 +221,7 @@ fn check_go_tiering(path: str, opened: str, data: Option<str>) needs { std.sys.F
     let marker = "$path.cold-metadata-unverified"
     let gaps = found.used && (try std.sys.Fs.stat(marker)) is .Ok(_)
     if found.index {
-        let known = if gaps { "It lists no file in cold storage, but $marker says that the list may have gaps since a restore. Look at the cold storage first: this port of Arc would leave out the rows of such files" } else { "It lists no file in cold storage" }
+        let known = if gaps { "It lists no file that Go Arc has moved to cold storage, but $marker says that the list may have gaps since a restore. Look at the cold storage first: this port of Arc would leave out the rows of such files" } else { "It lists no file that Go Arc has moved to cold storage" }
         fail CannotStart { text: "auth.db_path $path has the index ${tiering.INDEX} from Go Arc's tiering, and this port of Arc cannot write to a database with such an index. $known. To remove the index, stop every server that uses the file and make a copy of it first, together with its -wal file if there is one. Then run: sqlite3 '${path.replace("'", "'\\''")}' 'DROP INDEX ${tiering.INDEX}'. Go Arc makes it again by itself" }
     }
     if gaps {
@@ -230,7 +232,12 @@ fn check_go_tiering(path: str, opened: str, data: Option<str>) needs { std.sys.F
 /// Refuses paths of database files that cannot work, as far as that shows without writing anything.
 fn check_db_files(s: arc_config.Settings) needs { std.sys.Fs } fails { CannotStart } {
     let shared = s.text("auth.db_path")
-    check_db_file("auth.db_path", shared)?
+    // A restored database that waits replaces this one, so this one may be damaged.
+    let real = auth.real_db_file(shared) catch { e => fail CannotStart { text: "Failed to load config: cannot open auth.db_path $shared: ${e.kind.message()}" } }
+    let waits = try backup.staged_path_of(shared, real)
+    // This one names the setting when the path is wrong.
+    if !(waits is .Ok(.Some(_))) || shared.trim().is_empty() { check_db_file("auth.db_path", shared)? }
+    if waits is .Err(e) { fail CannotStart { text: e.text.clone() } }
     for unit in ["retention", "continuous_query"] {
         let key = "$unit.db_path"
         if s.flag("$unit.enabled") && !auth.same_db_file(shared, s.text(key)) { check_db_file(key, s.text(key))? }
@@ -294,10 +301,12 @@ fn serve_with_database(start: Start, licensed: Option<license.License>, db: duck
 } fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, sql.Error } {
     let s = start.loaded.settings
     let configured = s.text("auth.db_path")
+    let data: Option<str> = if start.s3 is .Some(_) { .None } else { .Some(start.loaded.core.storage_path.clone()) }
+    apply_restored_db(configured, data, start.tokens.enabled)?
     let path = auth.prepare_db_file(configured) catch { e => fail CannotStart { text: "Cannot open auth.db_path $configured: ${e.kind.message()}" } }
-    check_go_tiering(configured, path, if start.s3 is .Some(_) { .None } else { .Some(start.loaded.core.storage_path.clone()) })?
+    check_go_tiering(configured, path, data)?
     // Before the first token is made and shown: these settings can stop the start.
-    let unit = lifecycle_settings(s, configured, path, start.loaded.core.compaction_temp_directory)?
+    let unit = lifecycle_settings(s, configured, path, start.loaded.core.compaction_temp_directory, start.loaded.core.temp_directory)?
     if unit.retention { unit.retention_timer = lifecycle.retention_timer(s.text("scheduler.retention_schedule"), start.zone) }
     if unit.continuous_queries { unit.queries_scheduled = lifecycle.may_schedule_queries() }
     let tracked = may_track_queries(s, licensed.is_some())
@@ -373,6 +382,8 @@ fn open_and_serve(given: Start, licensed: Option<license.License>, signals: std.
         start.imports.reader_memory = imports
     }
     start.imports.temp_directory = core.temp_directory.clone()
+    // On Linux this stays the program that runs, also when its file was exchanged.
+    start.imports.program = if std.os.target() is .Linux { "/proc/self/exe" } else { std.sys.Process.self_path()? }
     let db = query.open_database(settings) catch {
         std.sys.IoError { path, kind } => fail CannotStart { text: "Cannot use database.temp_directory $path: ${kind.message()}" }
         e => fail e
@@ -380,9 +391,11 @@ fn open_and_serve(given: Start, licensed: Option<license.License>, signals: std.
     defer duckdb.close(db)
     if settings.directories.is_empty() {
         query.remove_left_copies(core.temp_directory)
-        if start.loaded.settings.flag("delete.enabled") && ["*", "?", "[", "\\"].any({ c => core.temp_directory.contains(c) }) {
-            fail CannotStart { text: "database.temp_directory holds one of the characters * ? [ \\, so rows cannot be deleted; choose another one or set delete.enabled=false" }
-        }
+    }
+    // A delete has files there for DuckDB when the data is on S3, or when there are files in cold storage.
+    let for_deletes = settings.directories.is_empty() || start.loaded.settings.flag("tiered_storage.cold.enabled")
+    if for_deletes && start.loaded.settings.flag("delete.enabled") && ["*", "?", "[", "\\"].any({ c => core.temp_directory.contains(c) }) {
+        fail CannotStart { text: "database.temp_directory holds one of the characters * ? [ \\, so rows cannot be deleted; choose another one or set delete.enabled=false" }
     }
     start.spilled = query.left_spill_files(core.temp_directory)
     let slow = start.loaded.settings.int("query.slow_query_threshold_ms")
@@ -400,6 +413,7 @@ fn open_and_serve(given: Start, licensed: Option<license.License>, signals: std.
     std.Log.info("Memory for DuckDB", [
         .Str("database_memory_limit", if asked_memory is .None { "not set" } else { start.loaded.settings.text("database.memory_limit") }), .Str("queries", used),
         .Str("parquet_imports", gocompat.format_bytes(start.imports.reader_memory.to_i64())),
+        .Uint("parquet_readers", start.imports.readers()), .Str("each_reader", gocompat.format_bytes(arc_import.memory_of(start.imports).to_i64())),
     ])
     std.Log.info("Bulk import write slots configured", [
         .Uint("import_write_concurrency", start.imports.slots), .Bool("auto", start.loaded.settings.int("ingest.import_write_concurrency") == 0),
@@ -464,6 +478,8 @@ pub fn main() -> u8 {
             while std.sys.Env.arg(args.len() + 1) is .Some(a) { args.push(a) }
             return compaction.child_main(args)
         }
+        // And this way for each Parquet import.
+        if std.sys.Env.arg(0) is .Some(word) && word == "read-parquet" { return arc_import.reader_main() }
         let text = try { provide { tls.awslc.Sys, tls.awslc.Live } { run(heaps)? }; return 0 } catch {
             CannotStart { text } => text
             server.BadHost { host } => "server.host is not an address to listen on: $host"

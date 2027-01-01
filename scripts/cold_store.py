@@ -8,7 +8,7 @@ are moved by the server yet, so this script moves them as docs/spec/tiering.md s
 without a license and with tiering off. Without the store local data stays available, and a table with cold files is
 refused and never answered in part. No key, bucket or address may show up in an answer, and no key in the log.
 """
-import atexit, http.client, http.server, json, os, signal, socket, ssl, subprocess, sys, tempfile, threading, time
+import hashlib, atexit, http.client, http.server, json, os, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'conformance'))
 import s3
 
@@ -58,7 +58,7 @@ class Service(http.server.BaseHTTPRequestHandler):
 store = s3.Store(free_port, [(KEY, SECRET)]); proxy = Proxy(store.port)
 assert store.call('PUT', '/' + BUCKET)[0] in (200, 409)
 service = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Service); threading.Thread(target=service.serve_forever, daemon=True).start()
-d = tempfile.mkdtemp(prefix='arc-cold-'); data = d + '/data'; port = free_port(); live = None; heard = []
+d = tempfile.mkdtemp(prefix='arc-cold-'); data = d + '/data/arc'; port = free_port(); live = None; heard = []
 base = {'PATH': '/usr/bin:/bin', 'HOME': d, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_SERVER_HOST': '127.0.0.1', 'ARC_SERVER_PORT': str(port), 'ARC_AUTH_ENABLED': 'false', 'ARC_STORAGE_LOCAL_PATH': data, 'ARC_DATABASE_THREAD_COUNT': '4'}
 COLD = 'ARC_TIERED_STORAGE_COLD_'
 cold = {COLD + 'ENABLED': 'true', COLD + 'S3_BUCKET': BUCKET, COLD + 'S3_PREFIX': PREFIX, COLD + 'S3_ENDPOINT': 'http://127.0.0.1:%d' % proxy.port, COLD + 'S3_PATH_STYLE': 'true'}
@@ -101,26 +101,42 @@ def until(what, good, most=30):
     while not good():
         assert time.monotonic() < end and live.poll() is None, 'waited for: ' + what
         time.sleep(0.1)
-def files(table): return sorted(os.path.relpath(os.path.join(r, x), '%s/k/%s' % (data, table)) for r, _, fs in os.walk('%s/k/%s' % (data, table)) for x in fs if x.endswith('.parquet'))
+def files(table, db='k'): return sorted(os.path.relpath(os.path.join(r, x), '%s/%s/%s' % (data, db, table)) for r, _, fs in os.walk('%s/%s/%s' % (data, db, table)) for x in fs if x.endswith('.parquet'))
 
-# Six hours in "both", of which four become cold, and in "far", all of them. "near" stays.
+# Six hours in "both", of which four become cold, and in "far", all of them. "near" stays. The database "gone" has three in "a", of which two
+# become cold, and two in "b", which both do. In "spoke" the directory of one cold table is inside that of another. In "aged" all
+# files become cold, and the list says of all but the last how old they are.
 start({})
 for i in range(6):
     for table in ('both', 'far', 'near'): assert ask('POST', '/api/v1/write/line-protocol', '%s v=%di %d\n' % (table, i, 1_700_000_000_000_000_000 + i * 3_600_000_000_000), {'x-arc-database': 'k'})[0] == 204
+    for table in ('a', 'b')[:max(0, 3 - i)]: assert ask('POST', '/api/v1/write/line-protocol', '%s v=%di %d\n' % (table, i, 1_700_000_000_000_000_000 + i * 3_600_000_000_000), {'x-arc-database': 'gone'})[0] == 204
+    if i < 3: assert ask('POST', '/api/v1/write/line-protocol', 't v=%di %d\n' % (i, 1_700_000_000_000_000_000 + i * 3_600_000_000_000), {'x-arc-database': 'aged'})[0] == 204
     assert ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
+# A column that is a text in cold storage, and a number in the file that stays.
+for lines in ('mixed v="9" 1700000000000000000', 'mixed v=95i 1700007200000000000', '\n'.join('mixed v=%di %d' % (v, 1_700_010_800_000_000_000 + v) for v in (10, 9, 100))):
+    assert ask('POST', '/api/v1/write/line-protocol', lines, {'x-arc-database': 'k'})[0] == 204 and ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
+assert ask('POST', '/api/v1/write/line-protocol', 'db v=1i 1700000000000000000', {'x-arc-database': 'spoke'})[0] == 204 and ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
 stop()
-os.makedirs(data + '/_arc_tiering/files/k')
-for table, count in (('both', 4), ('far', 6)):
-    entries = []
-    for n, key in enumerate(files(table)[:count]):
-        path = '%s/k/%s/%s' % (data, table, key); body = open(path, 'rb').read()
-        name = 'k/%s/%s-abcd1234.parquet' % (table, key[:-len('.parquet')])
+COLUMNS = {'mixed': ['[{"name":"v","kind":"string"}]', '[{"name":"v","kind":"int64"}]']}
+def schema_id(columns): return hashlib.sha256(columns.encode()).hexdigest()[:32]
+for db, table, count in (('k', 'both', 4), ('k', 'far', 6), ('k', 'mixed', 2), ('gone', 'a', 2), ('gone', 'b', 9), ('spoke', 'db', 1), ('spoke', 'db/m', 1), ('aged', 't', 3)):
+    if table == 'db/m':
+        for key in files('db', 'spoke'): os.makedirs(os.path.dirname('%s/spoke/db/m/%s' % (data, key))); shutil.copy('%s/spoke/db/%s' % (data, key), '%s/spoke/db/m/%s' % (data, key))
+    os.makedirs(os.path.dirname('%s/_arc_tiering/files/%s/%s' % (data, db, table)), exist_ok=True); entries = []
+    for n, key in enumerate(files(table, db)[:count]):
+        path = '%s/%s/%s/%s' % (data, db, table, key); body = open(path, 'rb').read()
+        name = '%s/%s/%s-abcd1234.parquet' % (db, table, key[:-len('.parquet')])
         assert store.call('PUT', '/%s/%s/%s' % (BUCKET, PREFIX, name), body)[0] == 200
         # Another program's files, whose prefix starts with ours.
         assert store.call('PUT', '/%s/%sy/%s' % (BUCKET, PREFIX, name), b'not parquet')[0] == 200
         if n: os.remove(path)               # the first hot copy is left, as after a kill
         entries.append({'key': key, 'tag': 'abcd1234', 'state': 'cold', 'size': len(body), 'since': 0})
-    json.dump({'version': 1, 'files': entries, 'drop': []}, open('%s/_arc_tiering/files/k/%s.json' % (data, table), 'w'))
+        if db == 'aged' and n < 2: entries[-1].update(rows=1, newest_us=1_700_000_000_000_000 + n * 3_600_000_000)
+    listed = {'version': 1, 'files': entries, 'drop': []}
+    if table in COLUMNS:
+        listed['schemas'] = [{'id': schema_id(c), 'columns': json.loads(c)} for c in COLUMNS[table]]
+        for e, c in zip(entries, COLUMNS[table]): e['schema'] = schema_id(c)
+    json.dump(listed, open('%s/_arc_tiering/files/%s/%s.json' % (data, db, table), 'w'))
 
 ALL = [[6, 6, 15]]
 def count(table): return 'SELECT count(*), count(DISTINCT v), sum(v) FROM k.' + table
@@ -154,8 +170,53 @@ proxy.mode = 'pass'
 # Whatever takes files away or copies them leaves these tables whole, and nothing in the store.
 start({**cold, **fixed, 'ARC_DELETE_ENABLED': 'true', 'ARC_COMPACTION_ENABLED': 'true'})
 as_json = {'content-type': 'application/json'}
-assert ask('POST', '/api/v1/delete', json.dumps({'database': 'k', 'measurement': 'both', 'where': 'v = 5', 'confirm': True}), as_json)[0] == 503
-assert ask('DELETE', '/api/v1/databases/k?confirm=true')[0] == 409
+def delete(where, table='both', **more): return (lambda a: (a[0], json.loads(a[1])))(ask('POST', '/api/v1/delete', json.dumps({'database': 'k', 'measurement': table, 'where': where, 'confirm': True, **more}), as_json))
+# The columns of these files in cold storage are not recorded, so the condition could mean something else than in a query.
+status, o = delete('v = 5'); assert status == 500 and 'column types' in o['error'], (status, o); whole(); stop()
+path = data + '/_arc_tiering/files/k/both.json'; listed = json.load(open(path)); columns = '[{"name":"v","kind":"int64"}]'
+name = schema_id(columns); listed['schemas'] = [{'id': name, 'columns': json.loads(columns)}]
+for f in listed['files']: f['schema'] = name
+json.dump(listed, open(path, 'w')); start({**cold, **fixed, 'ARC_DELETE_ENABLED': 'true', 'ARC_COMPACTION_ENABLED': 'true'})
+# The rows with 4 and 5 are on the disk, the others are in the store, and one file of those also on the disk.
+copy = [f for f in files('both') if f in [x['key'] for x in listed['files']]]; assert len(copy) == 1
+for where, n in (('v = 5', 1), ('v = 0', 0), ('v < 5', 1)):
+    status, o = delete(where, dry_run=True); assert status == 207 and o['deleted_count'] == n and o['cold_not_examined'] and not o['success'], (where, status, o)
+whole(); status, o = delete('v IN (0, 5)'); assert status == 207 and o['deleted_count'] == 1 and o['cold_not_examined'] and copy[0] in files('both'), (status, o)
+assert rows(count('both')) == [[5, 5, 10]]
+# '10' and '100' come before '9', and 10 and 100 after 9. A query sees texts, except when its times leave the cold file out.
+late = "v < '9' AND time >= '2023-11-15 01:00:00'"
+assert rows("SELECT count(*) FROM k.mixed WHERE v < '9'") == [[2]] and rows('SELECT count(*) FROM k.mixed WHERE ' + late) == [[0]]
+status, o = delete(late, 'mixed'); assert status == 200 and o['deleted_count'] == 0 and 'cold_not_examined' not in o, (status, o)
+# These leave out only the text. With it, '10' and '100' would not be after '9'.
+status, o = delete("v > '9' AND time >= '2023-11-15 00:00:00'", 'mixed', dry_run=True); assert status == 207 and o['deleted_count'] == 2, (status, o)
+status, o = delete("v < '9'", 'mixed'); assert status == 207 and o['deleted_count'] == 2, (status, o)
+assert sorted(rows('SELECT v FROM k.mixed')) == [['9'], ['9'], ['95']]
+# Also while the store does not answer.
+proxy.mode = 'refuse'; status, o = delete('v = 4'); assert status == 207 and o['deleted_count'] == 1, (status, o); proxy.mode = 'pass'
+for v in (4, 5): assert ask('POST', '/api/v1/write/line-protocol', 'both v=%di %d\n' % (v, 1_700_000_000_000_000_000 + v * 3_600_000_000_000), {'x-arc-database': 'k'})[0] == 204
+assert ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200; until('the cold rows', lambda: query(count('both'))[0] == 200); whole()
+# Retention takes old files out by what their list says, also of a table that is only there and while the store does not answer.
+assert rows('SELECT v FROM aged.t ORDER BY v') == [[0], [1], [2]]
+status, body = ask('POST', '/api/v1/retention', '{"name": "old", "database": "aged", "retention_days": 30, "buffer_days": 1, "is_active": true}', as_json); assert status == 201, (status, body)
+proxy.mode = 'refuse'
+for how in ('{"dry_run": true}', '{"confirm": true}'):
+    status, body = ask('POST', '/api/v1/retention/%d/execute' % json.loads(ask('GET', '/api/v1/retention')[1])[0]['id'], how, as_json); o = json.loads(body)
+    assert status == 200 and [o[x] for x in ('deleted_count', 'files_deleted', 'cold_files_deleted', 'cold_rows_deleted', 'cold_files_skipped', 'affected_measurements')] == [2, 2, 2, 2, 1, ['t']] and 'could not be checked' in o['cold_skipped_reason'], (status, o)
+proxy.mode = 'pass'; until('the cold rows', lambda: query('SELECT v FROM aged.t')[0] == 200); assert rows('SELECT v FROM aged.t') == [[2]]
+# A database goes with its files in cold storage, also while the store does not answer. Their lists stay until the objects are gone.
+assert rows('SELECT count(*) FROM gone.a') == [[3]] and rows('SELECT count(*) FROM gone.b') == [[2]]; proxy.mode = 'refuse'
+status, body = ask('DELETE', '/api/v1/databases/gone?confirm=true'); o = json.loads(body)
+assert status == 200 and (o['cold_files_deleted'], o['hot_files_deleted']) == (4, 1) and '4 objects' in o['cold_cleanup'] and not os.path.exists(data + '/gone'), (status, o)
+assert sum(len(json.load(open('%s/_arc_tiering/files/gone/%s.json' % (data, t)))['drop']) for t in ('a', 'b')) == 4
+# Queries refuse the outer table, because the inner one has cold files. That must not keep its files out of the delete.
+status, body = ask('DELETE', '/api/v1/databases/spoke?confirm=true'); o = json.loads(body)
+assert status == 200 and (o['cold_files_deleted'], o['hot_files_deleted']) == (2, 0) and '2 objects' in o['cold_cleanup'], (status, o)
+for t in ('db', 'db/m'): assert not [e for e in json.load(open('%s/_arc_tiering/files/spoke/%s.json' % (data, t)))['files'] if e['state'] == 'cold'], t
+assert ask('GET', '/api/v1/databases/spoke')[0] == 404
+assert ask('DELETE', '/api/v1/databases/gone?confirm=true')[0] == 404 and ask('GET', '/api/v1/databases/gone')[0] == 404
+assert ask('POST', '/api/v1/databases', '{"name": "gone"}', as_json)[0] == 201
+assert ask('POST', '/api/v1/write/line-protocol', 'a v="text" 1700000000000000000', {'x-arc-database': 'gone'})[0] == 204 and ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
+assert rows('SELECT v FROM gone.a') == [['text']]; proxy.mode = 'pass'; until('the cold rows', lambda: query(count('both'))[0] == 200); whole()
 # Some rows of a local file, which is written again on the disk and not in a store.
 assert ask('POST', '/api/v1/write/line-protocol', 'split v=1i 1700000000000000000\nsplit v=2i 1700000001000000000\n', {'x-arc-database': 'k'})[0] == 204
 assert ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200

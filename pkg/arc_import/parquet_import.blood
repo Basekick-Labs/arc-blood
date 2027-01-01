@@ -10,13 +10,13 @@ priv const MAX_FOOTER: u64 = 33_554_432
 /// The most column chunks: columns times row groups. DuckDB holds up to 6 KB for each, so its memory limit can refuse fewer.
 priv const MAX_CHUNKS: u64 = 200_000
 /// The most bytes of text in a block of rows, however small the file is.
-priv const MAX_BLOCK: u64 = 134_217_728
+const MAX_BLOCK: u64 = 134_217_728
 /// What a value of a type with a fixed size counts there.
 priv fn Source.width(s: Source) -> u64 { match s { .Text | .Bytes | .Refused => 0, .Uuid => 36, .Decimal { .. } | .Interval => 16, _ => 8 } }
 /// The rows of a block: no fewer than DuckDB gives at once.
 priv const BLOCK_ROWS: u64 = 2_048
 /// How long one reading of a file may take.
-priv const READ_SECONDS: i64 = 3_600
+priv const READ_SECONDS: u64 = 3_600
 
 priv const CANNOT_OPEN: str = "failed to read parquet file"
 priv const CANNOT_READ: str = "failed to read parquet table"
@@ -26,7 +26,6 @@ struct ParquetJob {
     target: Target
     window: u64
     seat: Seat
-    db: duckdb.Db
     path: str
     columns: Vec<ParquetColumn>
     time_at: u64
@@ -74,17 +73,15 @@ priv fn declare_native(t: Target, columns: [ParquetColumn], time_at: u64) needs 
 
 /// The checks are in Go Arc's order.
 fn import_parquet(req: server.Request, t: Target, data: [u8], native: bool, options: ImportOptions, key: std.crypto.SipKey, stop: || -> bool) -> Summary
-    needs { Readers, Turns, ingest.Buffer, ingest.WriteStop, ingest.Schemas, std.sys.Clock, std.tasks.Tasks, duckdb.Native, std.sys.Poll } fails { Failure } {
+    needs { Readers, Turns, ingest.Buffer, ingest.WriteStop, ingest.Schemas, std.sys.Clock, std.tasks.Tasks, duckdb.Native, std.Log } fails { Failure } {
     // Whether the buffer takes imports now: before the work of reading, and without a claim on it.
     give_up(move open_writes(t.database)?)
     check_footer(data)?
-    let seat = Readers.take(req)?
+    let seat = Readers.take(req, data.len())?
     defer Readers.give(seat)
-    let db = seat.db
-    let path = Readers.write(data)?
-    defer Readers.remove(path)
+    let path = Readers.write(seat, data)?
 
-    let file = describe(db, path, stop)?
+    let file = describe(seat, path, stop)?
     let header: Vec<Vec<u8>> = file.columns.map(|c| c.name.clone())
     let time_column = query_or(req, "time_column", "time")
     let time_at = match check_header(header, time_column, key, { fold => ingest.Schemas.spelling(t.database, t.measurement, fold) }) {
@@ -94,14 +91,14 @@ fn import_parquet(req: server.Request, t: Target, data: [u8], native: bool, opti
     if header.len() > ingest.MAX_COLUMNS + 1 { fail failure(400, "${Format.Parquet.what("")}: ${ingest.Reason.Wide.text()}") }
     let whole_days = check_stored(t, file.columns, time_at)?
     for c in file.columns { if c.scale() is .Some(s) && (s > 38 || s < -38) { fail failure(422, "unsupported parquet column ${gocompat.quote(c.name)}: decimal scale $s is outside the supported range -38..38") } }
-    let columns = decide_bytes(db, path, t, file, key, stop)?
+    let columns = decide_bytes(seat, path, t, file, key, stop)?
     let names: Vec<str> = []
     for i in 0..columns.len() { if i != time_at { names.push(std.text.from_utf8_lossy(columns[i].name)) } }
     let found = decimals_for(t.database, t.measurement, names, "${Format.Parquet.what("")}: ")?
     for k in 0..found.len() { columns[if k < time_at { k } else { k + 1 }].decimal = found[k] }
     let format = query_or(req, "time_format", "")
     let job = ParquetJob {
-        target: t.clone(), window: options.window_bytes, seat, db, path: path.clone(), columns: move columns, time_at, rows: file.rows,
+        target: t.clone(), window: options.window_bytes, seat, path: path.clone(), columns: move columns, time_at, rows: file.rows,
         unit: TimeUnit.parse(std.text.from_utf8_lossy(format)), format: move format,
     }
     let s = check_values(mut job, whole_days, stop)?
@@ -127,45 +124,33 @@ priv fn check_footer(data: [u8]) fails { Failure } {
     if size > MAX_FOOTER { fail failure(413, "$CANNOT_OPEN: the footer has $size bytes, more than the $MAX_FOOTER that an import reads; write the file with larger row groups") }
 }
 
-priv fn time_limit() -> duckdb.Limit { .For(std.time.seconds(READ_SECONDS)) }
-
-/// The answer to a file that DuckDB can't read. Its text without the path, and without what only a developer needs.
-fn read_fault(what: str, path: str, e: duckdb.Error) -> Failure needs { Readers } {
-    if e.kind == .Internal || e.kind == .Fatal {
-        Readers.broken()
-        // What every other statement gets after the one that broke the instance.
-        if e.message.contains("has been invalidated") {
-            let f = failure(503, "import rejected (retry): $what: another file made the reader of Parquet files start again")
+/// The answer to a file that can't be read. DuckDB's text without the path, and without what only a developer needs.
+fn read_fault(what: str, path: str, t: Trouble) -> Failure needs { Readers } {
+    let e = match t {
+        .Duck(e) => e,
+        .Ended { status, why } => {
+            if status != 503 { return failure(status, "$what: $why") }
+            let f = failure(503, "import rejected (retry): $what: $why")
             f.retry_after = 1
             return f
-        }
-        return failure(422, "$what: the file is damaged")
+        },
     }
+    if e.kind == .Internal || e.kind == .Fatal { return failure(422, "$what: the file is damaged") }
     if e.kind == .Cancelled || e.kind == .Interrupt { return stopping() }
     if e.kind == .Timeout { return failure(413, "$what: reading it takes more than $READ_SECONDS seconds") }
     if e.kind == .OutOfMemory {
-        if Readers.shared() {
-            let f = failure(503, "import rejected (retry): $what: the Parquet imports that run now need more than ${gocompat.format_bytes(Readers.memory().to_i64())} together")
-            f.retry_after = 5
-            return f
-        }
         return failure(413, "$what: it needs more than the ${gocompat.format_bytes(Readers.memory().to_i64())} that a Parquet import may use; write the file with smaller pages, or import fewer columns at once")
+    }
+    // DuckDB puts on the disk what doesn't fit into its memory.
+    if e.kind == .Io && e.message.contains("No space left on device") {
+        let f = failure(503, "import rejected (retry): $what: no space left in database.temp_directory")
+        f.retry_after = 5
+        return f
     }
     let text = e.message.replace(path, "file")
     let end: u64 = 0
     while end < text.len() && text.byte(end) != '\n' { end += 1 }
     failure(422, "$what: ${std.text.from_utf8_lossy(gocompat.truncate_name(std.bytes.of_str(text[..end])))}")
-}
-
-/// All rows of a short answer.
-priv fn ask(db: duckdb.Db, sql: str, stop: || -> bool) -> Vec<duckdb.Chunk> needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
-    let conn = duckdb.acquire_until(db, time_limit(), || stop())?
-    defer duckdb.release(move conn)
-    let rows = duckdb.query_until(conn, sql, time_limit(), || stop())?
-    defer duckdb.free(move rows)
-    let out: Vec<duckdb.Chunk> = []
-    while duckdb.next(rows)? is .Some(chunk) { out.push(move chunk) }
-    out
 }
 
 /// NULL is 0.
@@ -188,12 +173,12 @@ priv struct Described {
 /// Writers that mark every text column, by the start of `created_by`.
 priv const MARKING_WRITERS: [str; 3] = ["parquet-go ", "parquet-cpp-arrow ", "duckdb "]
 
-priv fn describe(db: duckdb.Db, path: str, stop: || -> bool) -> Described needs { Readers, duckdb.Native, std.sys.Poll } fails { Failure } {
+priv fn describe(seat: Seat, path: str, stop: || -> bool) -> Described needs { Readers, duckdb.Native, std.Log } fails { Failure } {
     let file = duckdb.literal(path)
     let parts = try {
-        let about = ask(db, "SELECT num_rows, num_row_groups, lower(created_by), encryption_algorithm IS NOT NULL FROM parquet_file_metadata($file)", stop)?
-        let nodes = ask(db, "SELECT name, type, type_length, repetition_type, converted_type, logical_type, precision, scale, num_children, duckdb_type FROM parquet_schema($file) LIMIT ${MAX_CHUNKS + 1}", stop)?
-        let keys = ask(db, "SELECT count(*) FILTER (key = 'ARROW:schema'::BLOB), count(*) FILTER (key = 'geo'::BLOB) FROM parquet_kv_metadata($file)", stop)?
+        let about = ask(seat, "SELECT num_rows, num_row_groups, lower(created_by), encryption_algorithm IS NOT NULL FROM parquet_file_metadata($file)", 4, READ_SECONDS, || stop())?
+        let nodes = ask(seat, "SELECT name, type, type_length, repetition_type, converted_type, logical_type, precision, scale, num_children, duckdb_type FROM parquet_schema($file) LIMIT ${MAX_CHUNKS + 1}", 10, READ_SECONDS, || stop())?
+        let keys = ask(seat, "SELECT count(*) FILTER (key = 'ARROW:schema'::BLOB), count(*) FILTER (key = 'geo'::BLOB) FROM parquet_kv_metadata($file)", 2, READ_SECONDS, || stop())?
         (move about, move nodes, move keys)
     }
     let (about, nodes, keys) = match move parts { .Ok(p) => move p, .Err(e) => fail read_fault(CANNOT_OPEN, path, e) }
@@ -250,8 +235,8 @@ priv fn check_stored(t: Target, columns: [ParquetColumn], time_at: u64) -> Vec<b
 }
 
 /// Which columns of bytes are stored as bytes whatever they hold.
-priv fn decide_bytes(db: duckdb.Db, path: str, t: Target, file: Described, key: std.crypto.SipKey, stop: || -> bool) -> Vec<ParquetColumn>
-    needs { Readers, ingest.Schemas, duckdb.Native, std.sys.Poll } fails { Failure } {
+priv fn decide_bytes(seat: Seat, path: str, t: Target, file: Described, key: std.crypto.SipKey, stop: || -> bool) -> Vec<ParquetColumn>
+    needs { Readers, ingest.Schemas, duckdb.Native, std.Log } fails { Failure } {
     let columns = file.columns.clone()
     let any = false
     for i in 0..columns.len() {
@@ -262,7 +247,7 @@ priv fn decide_bytes(db: duckdb.Db, path: str, t: Target, file: Described, key: 
     }
     if !file.geo || !any { return columns }
     // Metadata that is no such JSON says nothing.
-    let found = match move (try ask(db, "SELECT value FROM parquet_kv_metadata(${duckdb.literal(path)}) WHERE key = 'geo'::BLOB LIMIT 1", stop)) { .Ok(c) => move c, .Err(e) => fail read_fault(CANNOT_OPEN, path, e) }
+    let found = match move (try ask(seat, "SELECT value FROM parquet_kv_metadata(${duckdb.literal(path)}) WHERE key = 'geo'::BLOB LIMIT 1", 1, READ_SECONDS, || stop())) { .Ok(c) => move c, .Err(e) => fail read_fault(CANNOT_OPEN, path, e) }
     if found.is_empty() { return columns }
     let .Some(encodings) = geo_encodings(bytes_at(found[0], 0, 0), key) else { return columns }
     for i in 0..columns.len() {
@@ -321,18 +306,14 @@ priv fn length(c: ParquetColumn, at: u64) -> str {
 }
 
 /// A stream of the columns in `which`. Those marked in `lengths` give the lengths of their values instead.
-priv fn open_stream(job: ParquetJob, which: [u64], lengths: [bool], limit: duckdb.Limit, stop: || -> bool) -> duckdb.Stream needs { Readers, duckdb.Native, std.sys.Poll } fails { Failure } {
+priv fn open_stream(job: ParquetJob, which: [u64], lengths: [bool], limit: u64, stop: || -> bool) -> Reading needs { Readers, duckdb.Native, std.Log } fails { Failure } {
     let items: Vec<str> = []
     for i in which { items.push(if lengths[i] { length(job.columns[i], i) } else { expression(job.columns[i], i) }) }
-    let made = try {
-        let conn = duckdb.acquire_until(job.db, limit, || stop())?
-        duckdb.stream(move conn, "SELECT ${std.text.join(items, ", ")} FROM ${from_file(job)}", limit, || stop())?
-    }
+    let made = try begin(job.seat, "SELECT ${std.text.join(items, ", ")} FROM ${from_file(job)}", which.len(), limit, || stop())
     let s = match move made { .Ok(s) => move s, .Err(e) => fail read_fault(CANNOT_READ, job.path, e) }
     for k in 0..which.len() {
         let c = job.columns[which[k]]
         if lengths[which[k]] || c.source.fits(s.columns[k].ty, c.geometry) { continue }
-        s.free()
         fail failure(422, "unsupported parquet column ${gocompat.quote(c.name)}: its type ${c.ty} cannot be read")
     }
     s
@@ -341,7 +322,7 @@ priv fn open_stream(job: ParquetJob, which: [u64], lengths: [bool], limit: duckd
 /// What a server can hold of the rows that are read at once. A file that unpacks to more is stopped before its values are taken.
 priv struct Room { limit: u64, fixed: u64 }
 
-priv fn Room.of(job: ParquetJob, which: [u64]) -> Room needs { Readers } fails { Failure } {
+priv fn Room.of(job: ParquetJob, which: [u64]) -> Room needs { Readers, std.Log } fails { Failure } {
     let limit = std.num.min(MAX_BLOCK, std.num.max(Readers.memory(), ingest.MAX_VALUE_BYTES))
     let fixed: u64 = 0
     for i in which { fixed += job.columns[i].source.width() * std.num.min(job.rows, BLOCK_ROWS) }
@@ -360,7 +341,7 @@ priv fn Room.check(room: Room, bytes: u64) fails { Failure } {
 priv fn too_long(c: ParquetColumn) -> Failure { failure(400, "${Format.Parquet.what("")}: column ${gocompat.quote(c.name)} has a value larger than 32MB") }
 
 /// The same for the columns of text in `which` alone, in the whole file: those whose values the first pass takes.
-priv fn check_texts(job: ParquetJob, room: Room, which: [u64], stop: || -> bool) needs { Readers, duckdb.Native, std.sys.Poll } fails { Failure } {
+priv fn check_texts(job: ParquetJob, room: Room, which: [u64], stop: || -> bool) needs { Readers, duckdb.Native, std.Log } fails { Failure } {
     let inner: Vec<str> = []
     let sums: Vec<str> = []
     let most: Vec<str> = []
@@ -373,7 +354,7 @@ priv fn check_texts(job: ParquetJob, room: Room, which: [u64], stop: || -> bool)
     }
     if which.is_empty() { return }
     let sql = "SELECT max(s)::BIGINT, ${std.text.join(outer, ", ")} FROM (SELECT sum(list_sum([${std.text.join(sums, ", ")}])) AS s, ${std.text.join(most, ", ")} FROM (SELECT (row_number() OVER () - 1) // $BLOCK_ROWS AS b, ${std.text.join(inner, ", ")} FROM ${from_file(job)}) GROUP BY b)"
-    let found = match move (try ask(job.db, sql, stop)) { .Ok(c) => move c, .Err(e) => fail read_fault(CANNOT_READ, job.path, e) }
+    let found = match move (try ask(job.seat, sql, which.len() + 1, READ_SECONDS, || stop())) { .Ok(c) => move c, .Err(e) => fail read_fault(CANNOT_READ, job.path, e) }
     if found.is_empty() { return }
     for n in 0..which.len() { if int_at(found[0], n + 1, 0) > ingest.MAX_VALUE_BYTES.to_i64() { fail too_long(job.columns[which[n]]) } }
     room.check(std.num.max(int_at(found[0], 0, 0), 0).to_u64())?
@@ -426,6 +407,7 @@ priv fn check_lengths(job: ParquetJob, room: Room, which: [u64], lengths: [bool]
         }
         let .Ints(xs) = chunk.columns[k].data else { fail failure(422, "$CANNOT_READ: a column changed its type") }
         for x in xs {
+            if x < 0 { fail failure(422, "$CANNOT_READ: a text of a negative length") }
             if x > ingest.MAX_VALUE_BYTES.to_i64() { fail too_long(c) }
             sum += x.to_u64()
         }
@@ -435,7 +417,7 @@ priv fn check_lengths(job: ParquetJob, room: Room, which: [u64], lengths: [bool]
 
 /// The first pass. Every value that will be stored is decoded here, so that a file with a fault has written
 /// nothing. Of text that nobody looks at, only the lengths are taken. With a column of a type that is refused, only what Go Arc looks at before it.
-priv fn check_values(mut job: ParquetJob, whole_days: [bool], stop: || -> bool) -> Summary needs { Readers, duckdb.Native, std.sys.Poll } fails { Failure } {
+priv fn check_values(mut job: ParquetJob, whole_days: [bool], stop: || -> bool) -> Summary needs { Readers, duckdb.Native, std.Log } fails { Failure } {
     let refused = false
     for i in 0..job.columns.len() { if i != job.time_at && job.columns[i].source is .Refused { refused = true } }
     let time = job.columns[job.time_at].source
@@ -455,8 +437,7 @@ priv fn check_values(mut job: ParquetJob, whole_days: [bool], stop: || -> bool) 
     let high: Vec<bool> = Vec.filled(job.columns.len(), false)
     let rows: u64 = 0
     {
-        let s = open_stream(job, which, lengths, time_limit(), stop)?
-        defer s.free()
+        let s = open_stream(job, which, lengths, READ_SECONDS, stop)?
         loop {
             let chunk = match move (try s.next(|| stop())) { .Ok(.Some(c)) => move c, .Ok(.None) => break, .Err(e) => fail read_fault(CANNOT_READ, job.path, e) }
             check_lengths(job, room, which, lengths, chunk)?
@@ -491,6 +472,7 @@ priv fn check_values(mut job: ParquetJob, whole_days: [bool], stop: || -> bool) 
                 }
             }
             rows += chunk.rows
+            if rows > job.rows { break }
         }
     }
     // DuckDB's word for the end is no chunk and no error, so its rows are counted against the footer.
@@ -508,14 +490,13 @@ priv fn bad_decimal(c: ParquetColumn, d: ingest.ImportDecimal, why: str) -> Fail
 }
 
 fn write_parquet(i: ingest.Import, job: ParquetJob, mut w: Writer)
-    needs { Readers, ingest.Buffer, ingest.Schemas, std.tasks.Tasks, duckdb.Native, std.sys.Poll } fails { Failure } {
+    needs { Readers, ingest.Buffer, ingest.Schemas, std.tasks.Tasks, duckdb.Native, std.Log } fails { Failure } {
     let which: Vec<u64> = []
     for c in 0..job.columns.len() { if c != job.time_at { which.push(c) } }
     which.sort_by { a, b => std.bytes.cmp(job.columns[a].name, job.columns[b].name) }
     which.push(job.time_at)
     let last = which.len() - 1
-    let s = open_stream(job, which, Vec.filled(job.columns.len(), false), .None, || false)?
-    defer s.free()
+    let s = open_stream(job, which, Vec.filled(job.columns.len(), false), 0, || false)?
     let rows: u64 = 0
     loop {
         let chunk = match move (try s.next(|| false)) {
@@ -526,6 +507,8 @@ fn write_parquet(i: ingest.Import, job: ParquetJob, mut w: Writer)
                 fail read_fault(CANNOT_READ, job.path, e)
             },
         }
+        // Before they are written.
+        if rows + chunk.rows > job.rows { fail failure(422, "$CANNOT_READ: it has more rows than the ${job.rows} that its footer says") }
         let time = times(job, chunk.columns[last], rows)?
         let out: Vec<ingest.Column> = Vec.with_capacity(last)
         for k in 0..last {

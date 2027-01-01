@@ -1,0 +1,101 @@
+/// The import's side of a statement: it asks [[Readers]] for frames, and makes chunks of them whose shape is right.
+/// Their numbers are only as good as the one who sent them, so whoever calculates with one must bear any number.
+namespace arc_import
+
+/// The most text in a chunk, in bytes. What the limits of an import let through is less.
+priv const MAX_TEXT: u64 = 4 * MAX_BLOCK
+/// The most bytes that all frames of a short answer have together: what a footer can hold, and the words that DuckDB adds.
+priv const MAX_ANSWER: u64 = 4 * MAX_BLOCK
+/// The most bytes of the names and types of columns.
+priv const MAX_NAMES: u64 = MAX_BLOCK / 2
+/// The most bytes of an error.
+const MAX_ERROR: u64 = 1_048_576
+
+/// An answer whose chunks are read one after the other. It needs no end: [[Readers.give]] ends what still runs.
+struct Reading {
+    seat: Seat
+    columns: Vec<duckdb.Column>
+    /// When the whole answer must have come, in nanoseconds of [[std.sync.wait_clock_ns]].
+    deadline: u64
+    chunks: u64
+    rows: u64
+    done: bool
+    /// How many bytes its frames had.
+    bytes: u64
+}
+
+/// Begins a statement with `columns` columns in its answer. `limit` is in seconds, 0 is none.
+fn begin(seat: Seat, sql: str, columns: u64, limit: u64, stop: || -> bool from {}) -> Reading needs { Readers, std.Log } fails { Trouble } {
+    let a = Reading { seat, columns: [], deadline: if limit == 0 { std.u64.MAX } else { std.sync.wait_clock_ns() + limit * 1_000_000_000 }, chunks: 0, rows: 0, done: false, bytes: 0 }
+    Readers.send(seat, sql)
+    let f = a.frame(MAX_NAMES, || stop())?
+    if f.kind != .Columns { fail bad("an answer without columns") }
+    a.columns = duckdb.read_columns_frame(f.body, columns) catch { e => fail bad(e.why) }
+    a
+}
+
+/// The next chunk, or `.None` once the answer is complete.
+fn Reading.next(mut a: Reading, stop: || -> bool from {}) -> Option<duckdb.Chunk> needs { Readers, duckdb.Native, std.Log } fails { Trouble } {
+    if a.done { return .None }
+    let f = a.frame(16, || stop())?
+    if f.kind == .End && f.body.len() == 16 {
+        // A frame that got lost would be a row that got lost.
+        if number_at(f.body, 0) != a.chunks || number_at(f.body, 8) != a.rows { fail bad("an end that counts other rows") }
+        a.done = true
+        return .None
+    }
+    if f.kind != .Rows || f.body.len() != 8 { fail bad("no chunk where one should be") }
+    let rows = number_at(f.body, 0)
+    if rows == 0 || rows > duckdb.CHUNK_ROWS { fail bad("a chunk of $rows rows") }
+    let out: Vec<duckdb.Vector> = Vec.with_capacity(a.columns.len())
+    // For the text of all columns together.
+    let before = a.bytes
+    for i in 0..a.columns.len() {
+        let v = a.frame(duckdb.vector_limit(a.columns[i].ty, rows, MAX_TEXT.saturating_sub(a.bytes - before)), || stop())?
+        if v.kind != .Vector { fail bad("no column where one should be") }
+        out.push(duckdb.read_vector_frame(v.body, a.columns[i].ty, rows) catch { e => fail bad(e.why) })
+    }
+    a.chunks += 1
+    a.rows += rows
+    .Some(duckdb.Chunk { rows, columns: move out })
+}
+
+/// A frame of at most `most` bytes. An error of DuckDB fails, and may be longer.
+fn Reading.frame(mut a: Reading, most: u64, stop: || -> bool from {}) -> Frame needs { Readers, std.Log } fails { Trouble } {
+    let end = a.deadline
+    let f = try Readers.receive(a.seat, std.num.max(most, MAX_ERROR), || stop() || std.sync.wait_clock_ns() >= end)
+    // What DuckDB says of itself is worth more than that its time is over.
+    let broke = match f {
+        .Ok(x) => x.kind == .Error && error_of(x).kind is .Internal | .Fatal,
+        .Err(.Ended { .. }) => true,
+        .Err(.Duck(_)) => false,
+    }
+    if !broke && !stop() && std.sync.wait_clock_ns() >= end { fail Trouble.Duck(duckdb.Error { kind: .Timeout, message: "the time limit passed" }) }
+    let f = match move f { .Ok(f) => move f, .Err(e) => fail e }
+    if f.kind == .Error { fail Trouble.Duck(error_of(f)) }
+    if f.body.len() > most { fail bad("a frame of ${f.body.len()} bytes") }
+    a.bytes += f.body.len()
+    f
+}
+
+/// The reader sent what no reader sends. That is not the fault of the file, as far as anyone can tell.
+priv fn bad(why: str) -> Trouble needs { std.Log } {
+    std.Log.error("The reader of Parquet files gave no valid answer", [.Str("why", why)])
+    .Ended { status: 500, why: "the reader of Parquet files gave no valid answer" }
+}
+
+/// All rows of a short answer.
+fn ask(seat: Seat, sql: str, columns: u64, limit: u64, stop: || -> bool from {}) -> Vec<duckdb.Chunk> needs { Readers, duckdb.Native, std.Log } fails { Trouble } {
+    let a = begin(seat, sql, columns, limit, || stop())?
+    a.all(MAX_ANSWER, || stop())?
+}
+
+/// The chunks that are left, of at most `most` bytes.
+fn Reading.all(mut a: Reading, most: u64, stop: || -> bool from {}) -> Vec<duckdb.Chunk> needs { Readers, duckdb.Native, std.Log } fails { Trouble } {
+    let out: Vec<duckdb.Chunk> = []
+    while a.next(|| stop())? is .Some(chunk) {
+        out.push(move chunk)
+        if a.bytes > most { fail bad("an answer of more than $most bytes") }
+    }
+    out
+}

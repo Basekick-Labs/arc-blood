@@ -58,7 +58,7 @@ fn unit_routes(mut b: server.Routes, on: Enabled) fails { server.RouteError } {
     lifecycle.unit_routes(mut b, on.lifecycle)?
     if on.audit is .Some(_) { audit.routes(mut b)? }
     mqtt.routes(mut b)?
-    if on.tiering is .Some(_) { tiering.routes(mut b)? }
+    if on.tiering is .Some(_) { tiering.routes(mut b)? } else if on.left_cold.moves { tiering.status_route(mut b)? }
     if on.governance { governance.routes(mut b)? }
 }
 
@@ -104,15 +104,62 @@ layer ingest.WriteCheck.ByAuth: ingest.WriteCheck needs { auth.Access } {
     fn may_write(caller: server.Caller, database: str, measurement: str) -> bool { auth.Access.may(caller, "write", database, measurement) }
 }
 
+const LISTS_UNKNOWN: str = "which files are in cold storage is not known yet"
+
+/// The lists are read after the start, when no compaction runs. Until then a database without one is known to have none, and for
+/// another one this fails.
+priv fn has_no_list(database: str) needs { storage.Storage } fails { lifecycle.ColdUnknown } {
+    let level = storage.Storage.list_level(.Hot, "${tiering.LISTS}$database/") catch { _ => fail lifecycle.ColdUnknown { why: LISTS_UNKNOWN.clone() } }
+    if !level.dirs.is_empty() || !level.files.is_empty() { fail lifecycle.ColdUnknown { why: LISTS_UNKNOWN.clone() } }
+}
+
+/// Files in cold storage are deleted by their lists.
+layer lifecycle.ColdFiles.OfTiering: lifecycle.ColdFiles needs { tiering.Cold, storage.Storage } {
+    fn has(database: str) -> bool fails { lifecycle.ColdUnknown } {
+        if tiering.Cold.names() is .Some(all) { return all.any({ t => t.starts_with("$database/") }) }
+        has_no_list(database)?
+        false
+    }
+    fn names(database: str) -> Vec<str> fails { lifecycle.ColdUnknown } {
+        if tiering.Cold.names() is .None { fail lifecycle.ColdUnknown { why: LISTS_UNKNOWN.clone() } }
+        [t.clone() for t in tiering.Cold.listed() if t.starts_with("$database/")]
+    }
+    fn table(name: str) -> lifecycle.ColdTable fails { lifecycle.ColdUnknown } {
+        let .Some(list) = tiering.Cold.list_of(name) else {
+            if tiering.Cold.names() is .None { fail lifecycle.ColdUnknown { why: LISTS_UNKNOWN.clone() } }
+            if tiering.Cold.listed().contains(name) { fail lifecycle.ColdUnknown { why: "the list of the files of $name in cold storage cannot be used" } }
+            return lifecycle.ColdTable { name: name.clone(), keys: [], ages: [], objects: 0, taken: [] }
+        }
+        let out = lifecycle.ColdTable { name: name.clone(), keys: [], ages: [], objects: list.drop.len(), taken: [] }
+        for (key, e) in list.entries.entries_cloned() {
+            if e.state != .Copying { out.taken.push("$name/$key") }
+            if e.state != .Cold { continue }
+            out.keys.push("$name/$key")
+            out.ages.push(match (e.rows, e.newest_us) {
+                (.Some(0), _) => .Some(lifecycle.FileAge { newest_us: std.i64.MIN, rows: 0 }),
+                (.Some(rows), .Some(newest_us)) => .Some(lifecycle.FileAge { newest_us, rows }),
+                _ => .None,
+            })
+        }
+        out
+    }
+    fn remove(hold: compaction.Hold, table: str, keys: Vec<str>) -> lifecycle.ColdRemoved {
+        match tiering.remove_cold(hold, table, keys, []) {
+            .Done => .Done
+            .Unclear(why) => .Left { why: "it is not clear yet whether they count: $why" }
+            .Failed(why) => .Left { why }
+        }
+    }
+}
+
 /// Asks `lifecycle`, which owns the databases.
-layer tiering.Databases.OfLifecycle: tiering.Databases needs { lifecycle.Store, std.Log, std.sys.Clock } {
+layer tiering.Databases.OfLifecycle: tiering.Databases needs { lifecycle.Store, lifecycle.ColdFiles, std.Log, std.sys.Clock } {
     fn known(name: str) -> tiering.Known {
         match lifecycle.presence(name) { .There => .Yes, .Absent => .No, .Invalid => .Invalid, .Misspelled(text) => .Misspelled(text), .Failed => .Failed }
     }
 }
 
 /// The lists of `tiering` know the columns of each file that was moved.
-/// Provide it, and `ingest.FlushStore.AndCold`, after `ingest.FlushStore.Hot` when files may move.
 layer ingest.ColdTypes.OfTiering: ingest.ColdTypes needs { tiering.Cold } {
     fn of(database: str, measurement: str) -> ingest.ColdFiles {
         let v = tiering.types_view("$database/$measurement")
@@ -121,11 +168,14 @@ layer ingest.ColdTypes.OfTiering: ingest.ColdTypes needs { tiering.Cold } {
     fn changes(database: str, measurement: str) -> u64 { tiering.Cold.changes("$database/$measurement/") }
 }
 
-/// Reads the end of the file. Provide it instead of `FileColumns.None` when files may move.
+/// Reads the end of the file.
 layer tiering.FileColumns.OfIngest: tiering.FileColumns needs { storage.Storage } {
     fn of(on: storage.StoreId, key: str) -> tiering.Columns fails { storage.Error } {
-        // One without a readable footer is an error of each query, wherever it is.
-        match ingest.file_types(on, key)? { .Columns(c) => .Are(c.clone()), .Missing => .Gone, .Damaged => .Are([]) }
+        let columns = match ingest.file_types(on, key)? { .Columns(c) => c.clone(), .Missing => return .Gone, .Damaged => return .Unreadable("its footer is damaged") }
+        match try ingest.rows_and_newest_of(on, key) {
+            .Ok((rows, newest_us)) => .Are(tiering.Facts { columns, rows, newest_us }),
+            .Err(e) => if e.kind == .ObjectNotFound { .Gone } else if e.kind == .Other { .Unreadable(e.text) } else { fail e },
+        }
     }
 }
 
@@ -183,7 +233,7 @@ layer server.Observer.OfUnits(logged: bool): server.Observer needs { audit.Trail
 /// The anchors that ingest knows and can read. A file that it cannot decode is not among them, because
 /// it would fail every query of its measurement.
 /// With the data on S3, `copies_in` is `database.temp_directory`, and `query_ns` the longest time for a query. Empty for data on a disk.
-layer query.Anchors.Known(on: bool, copies_in: str, query_ns: u64): query.Anchors needs { ingest.Schemas, ingest.Rebuilds, storage.Storage, std.sys.Fs, std.sys.Clock, std.Log } {
+layer query.Anchors.Known(on: bool, copies_in: str, query_ns: u64): query.Anchors needs { ingest.Schemas, ingest.Rebuilds, ingest.KnownTimes, storage.Storage, std.sys.Fs, std.sys.Clock, std.Log } {
     let copies: query.SchemaCopies = query.SchemaCopies.of(copies_in, query_ns)
     defer query.SchemaCopies.close(move copies)
 
@@ -197,6 +247,11 @@ layer query.Anchors.Known(on: bool, copies_in: str, query_ns: u64): query.Anchor
     }
     fn on_disk(path: str) -> Option<str> fails { query.Undecided } { if copies_in.is_empty() { .Some(path.clone()) } else { copies.current(path)? } }
     fn is_complete(database: str, measurement: str) -> bool { if ingest.Schemas.anchor(database, measurement) is .Some(a) { a.complete } else { false } }
+    fn file_times(database: str, measurement: str, keys: [str]) -> Vec<Option<query.FileTimes>> {
+        let usable = ingest.Schemas.anchor(database, measurement) is .Some(a) && a.fields.any({ f => f.name == "time" && f.data_type is .Timestamp { .. } })
+        if !usable { return Vec.filled(keys.len(), .None) }
+        [if t is .Some(x) { .Some(query.FileTimes { first_us: x.first_us, last_us: x.last_us, columns: x.columns }) } else { .None } for t in ingest.KnownTimes.of(keys)]
+    }
     /// The file as it is now: a request that may only read must not start the writer of [[ingest.Schemas]].
     fn columns(database: str, measurement: str) -> query.AnchorColumns {
         if !on { return .Off }
@@ -260,6 +315,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
     let idle = if deletes { duckdb.open() catch { e => fail CannotStart { text: "Cannot open DuckDB: ${e.message}" } } } else { db }
     defer if deletes { duckdb.close(idle) }
     lifecycle.clear_leftovers(on.lifecycle.rewrite_directory)
+    lifecycle.clear_leftovers(on.lifecycle.types_directory)
     let memory = duckdb.scalar_text(db, "SELECT current_setting('memory_limit')") catch { e => fail CannotStart { text: "Cannot ask DuckDB for its memory limit: ${e.message}" } }
     let threads = duckdb.scalar_text(db, "SELECT current_setting('threads')::VARCHAR") catch { e => fail CannotStart { text: "Cannot ask DuckDB for its threads: ${e.message}" } }
     if on.on_s3 && memory_bytes(memory) is .None { std.Log.warn("The memory limit of DuckDB cannot be read, so small files on S3 are not read whole", [.Str("limit", memory)]) }
@@ -269,10 +325,13 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         monitor.Views.Live(on.monitor.clone()),
         // 300: ingest
         storage.NameTime.Live,
+        ingest.KnownTimes.Live(loaded.settings.flag("query.file_time_pruning"), ingest.MOST_FILE_TIMES),
         ingest.FlushEvents.Log,
         ingest.FlushStore.Hot,
-        // What the lists in the hot store say about files in cold storage.
+        // What the lists in the hot store say about files in cold storage. Writes and deletes ask it for the types of columns.
         tiering.Cold.Lists,
+        ingest.ColdTypes.OfTiering,
+        ingest.FlushStore.AndCold,
         ingest.WriteCheck.ByAuth,
         ingest.Schemas.Live(loaded.settings.flag("query.stable_schema")),
         ingest.Schemas.WithDecimals(ingest.decimal_settings(loaded.settings).0.clone()),
@@ -289,7 +348,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         arc_msgpack.Writes.ToBuffer,
         arc_msgpack.MessagePack.Live(core.max_payload_size),
         // 410: arc_import
-        arc_import.Readers.DuckDb(imports.clone()),
+        arc_import.Readers.Processes(imports.clone()),
         arc_import.Imports.Live(arc_import.ImportOptions { tiered: on.tiering.is_some(), ..imports.clone() }),
         // The replay of the write-ahead log
         arc_msgpack.ReplayBuffer.ToBuffer,
@@ -327,6 +386,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         lifecycle.FileSwaps.OfCompaction,
         lifecycle.Writers.OfBuffer,
         lifecycle.ExportedTables.Off,
+        lifecycle.ColdFiles.OfTiering,
         lifecycle.Aggregations.DuckDb(db),
         lifecycle.RunSlots.Live,
         lifecycle.RowSink.InStorage(on.lifecycle.definitions),
@@ -346,7 +406,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         // 1200: tiering
         tiering.Databases.OfLifecycle,
         tiering.HotFiles.OfStorage,
-        tiering.FileColumns.None,
+        tiering.FileColumns.OfIngest,
         tiering.Requests.Live(on.tiering ?? on.left_cold, on.tiering.is_some()),
         App(started_ns, on),
     } {
@@ -716,6 +776,9 @@ fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatch
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
 {
+    // Before the rows of the log are stored again. They and the first writes ask for the types of columns in cold files, and the
+    // lists themselves are read only when compaction has a hold of everything, which a job of an earlier server can keep up.
+    peek_cold()
     let looked: std.sync.Channel<()> = std.sync.Channel.new(1)
     defer looked.release()
     let definitions = on.lifecycle.definitions.clone()
