@@ -303,7 +303,7 @@ The pool opens all its connections at the start, so `arc_db_connections_open` is
 - At most half of the connections read files in cold storage at once **[diff]**: one for continuous queries, the others for the query routes, which have at least one. With one or two connections that can be all of them. One more such query gets a 503 with `Retry-After`, without waiting, since it already has a connection. Only a query that reads a cold file after the choice by time counts, also when it reads them for the columns alone because no file has a time in the range. The log has a line for each such refusal.
 - A bucket that does not exist is named as the reason. A single missing file is a 503 too, and the log says which settings to look at when it is so for all files.
 
-Not yet: the transform cache, a cold store in the server, profile, freshness, slow-query log, and the hooks of section 10.
+Not yet: the transform cache, a cold store in the server, profile, slow-query log, and the hooks of section 10.
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
 
@@ -406,6 +406,16 @@ There is no comparison with a running Go Arc, because it needs a license.
 
 Freshness (fresh_flush.go): the only value is `flush`. When off → 403 with `X-Arc-Freshness: false`, `X-Arc-Freshness-Reason: disabled` [O]. Reasons and texts: lines 42-77 and 152-409, verbatim.
 
+**In the port** (`fresh.blood`): a 200 with `X-Arc-Freshness: flushed` has every row that the server acknowledged before the request.
+
+- Order: value (400), switched off (403), route (400, only `/query` and `/query/msgpack` can wait), storage not local or on a volume that folds names (400), tiered storage on (400). These count no query. Then the checks of every query, among them SHOW (400) and permissions (403, `forbidden`), then more than 64 measurements (400, each counted once), then the wait. A name that cannot be a measurement is refused before it.
+- `Fresh.OfBuffer` waits with the three steps of `ingest.Buffer` (ingest.md, section 4), at most 30 s or what is left of the query's time limit, and looks at the client and at the stop of the server every 50 ms. `Fresh.halt` is called when the signal to stop comes, so nobody holds the stop up.
+- The time limit covers the wait and the query. `execution_time_ms` and the query's latency begin after the wait, and the request is left out of the HTTP latency: `arc_query_fresh_flush_seconds` has the wait.
+- `X-Arc-Freshness-Wait-Ms` is there whenever the query waited, also with an error, and 0 when it reads no measurement. Every failure without a reason of its own says `false` and `query_error`.
+- `Retry-After`: 5 when too many wait, `wal.recovery_interval_seconds` but at most an hour when rows wait for a replay.
+- A waiting query takes one of the places for queries. `query.fresh_flush_max_waiters` above their number (`query_requests`, at least 128) has no effect: the next one gets the 503 of too many queries **[diff]**.
+- `not_confirmed` and `cluster` never occur: a flush whose file is not confirmed has failed here, and clusters are not ported.
+
 ## 10. Needed from other units
 
 - **HTTP**: a streaming response with flush, trailers, a disconnect callback and per-request cancel; auth, RBAC batch check (`db`, `measurement`, `read`) and token info.
@@ -440,5 +450,5 @@ Linux is untested for all of this.
 7. SHOW, `/measurements`, `/query/:measurement`, `/estimate`, schema routes.
 8. MessagePack.
 9. Arrow IPC with trailers, dictionary, compression, exact decimals (needs the trailer and Map/Interval decisions).
-10. Object stores, open compactions, freshness, profile.
+10. Object stores, open compactions, profile.
 11. Tiering hooks, as that unit lands.

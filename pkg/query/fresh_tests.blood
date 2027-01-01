@@ -1,0 +1,265 @@
+/// `x-arc-freshness: flush` with the setting on.
+namespace query
+
+const ON: FreshOptions = FreshOptions { enabled: true, interval_ns: 5_000_000_000, most: 2, tiered: false, replay_seconds: 7200 }
+
+/// What a buffer says, one per call of `expect`, and how many of its answers are still held.
+struct Says { next: str, held: u64, asked: str }
+
+/// Only what a waiting query needs of a buffer.
+layer Saying(s: std.sync.Shared<std.sync.Mutex<Says>>): ingest.Buffer needs { std.sys.Clock } {
+    fn expect(tables: [(str, str)], interval_ns: u64) -> ingest.Expected fails { ingest.NotStored } {
+        let next = s.with_mutex { mut x =>
+            let names: Vec<str> = ["$d.$m" for (d, m) in tables]
+            x.asked = "${std.text.join(names, ",")} $interval_ns"
+            x.next.clone()
+        }
+        match next {
+            "closing" => fail .Closing,
+            "replay" => fail .WaitsForReplay,
+            "recovery" => fail .WaitsForRecovery,
+            "off" => fail .Unavailable,
+            _ => {},
+        }
+        s.with_mutex { mut x => x.held += 1 }
+        ingest.Expected.for_test()
+    }
+    fn await_stored(_e: ingest.Expected, ns: u64) -> bool fails { ingest.NotStored } {
+        let next = s.with_mutex { mut x => x.next.clone() }
+        if next == "failed" { fail .Failed { why: "disk" } }
+        if next == "scope" { fail .Cancelled }
+        if next != "never" { return true }
+        std.time.sleep(std.time.nanos(ns))
+        false
+    }
+    fn forget(move e: ingest.Expected) {
+        ingest.Expected.end_for_test(move e)
+        s.with_mutex { mut x => x.held -= 1 }
+    }
+    fn enter(_database: str, _bytes: u64) fails { ingest.WriteError } { }
+    fn leave(_database: str, _bytes: u64) {}
+    fn seal(_database: str, _why: ingest.Closed, _budget_ns: u64) -> ingest.Seal fails { ingest.FlushError } { fail ingest.FlushError { message: "not here" } }
+    fn unseal(move seal: ingest.Seal, _gone: bool) { ingest.Seal.end_for_test(move seal) }
+    fn keep_sealed(move seal: ingest.Seal) { ingest.Seal.end_for_test(move seal) }
+    fn kept_closed() -> u64 { 0 }
+    fn write(_database: str, _measurement: str, move _batch: ingest.Batch) fails { ingest.WriteError } {}
+    fn write_replayed(_database: str, _measurement: str, move _batch: ingest.Batch, move _token: wal.Token) -> ingest.Replayed { .Buffered }
+    fn open_import(_database: str, _allowance: u64) -> ingest.Import fails { ingest.WriteError } { fail ingest.WriteError.Closing }
+    fn write_import(_i: ingest.Import, _measurement: str, move _batch: ingest.Batch) fails { ingest.WriteError } { fail ingest.WriteError.Closing }
+    fn pace(_i: ingest.Import, _budget_ns: u64) fails { ingest.FlushError } {}
+    fn prepare(_i: ingest.Import, _measurement: str, move _batch: ingest.Batch) -> ingest.PreparedFiles fails { ingest.WriteError } { fail ingest.WriteError.Closing }
+    fn declare(_database: str, _measurement: str, _columns: [ingest.SchemaColumn], _budget_ns: u64) fails { ingest.NativeError } {}
+    fn finish_import(move i: ingest.Import, _budget_ns: u64) fails { ingest.FlushError } { ingest.Import.end_for_test(move i) }
+    fn buffered_bytes() -> u64 { 0 }
+    fn taken_bytes() -> u64 { 0 }
+    fn flush_all(_which: ingest.FlushScope, _budget_ns: u64) fails { ingest.FlushError } {}
+    fn close(_budget_ns: u64) -> bool { true }
+    fn stats() -> ingest.BufferStats { ingest.BufferStats {} }
+    fn worker_count() -> u64 { 0 }
+    fn worker() {}
+}
+
+/// A volume that keeps names apart, also where the tests run on one that does not.
+layer Apart(folds: bool): storage.Storage needs { storage.Storage } {
+    fn configured(s: storage.StoreId) -> Option<storage.StoreInfo> {
+        let .Some(info) = storage.Storage.configured(s) else { return .None }
+        .Some(storage.StoreInfo { folds_names: folds, folds_case: folds, ..info })
+    }
+    ..
+}
+
+/// The freshness headers of an answer, its status and what it says.
+priv fn fresh_answer(r: server.Response) -> str {
+    let out = "${r.status}"
+    for h in r.headers {
+        if h.name == "Retry-After" { out.push(" again=${h.value}") }
+        if h.name.starts_with("X-Arc-Freshness") { out.push(" ${if h.name == "X-Arc-Freshness-Wait-Ms" { "ms" } else { h.value.clone() }}") }
+    }
+    out
+}
+
+/// Every counter of fresh queries that is not 0.
+priv fn fresh_counts() -> str needs { arc_metrics.Metrics } {
+    let text = std.text.from_utf8_lossy(arc_metrics.text(arc_metrics.Metrics.values(), arc_metrics.Now { uptime_ns: 0, wall_ns: 0, resident_bytes: 0, cpus: 1, runtime: "", os: "", arch: "" }).view_of())
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if !line.starts_with("arc_query_fresh_flush_total{outcome=\"") || line.ends_with(" 0") { continue }
+        out.push(line.replace("arc_query_fresh_flush_total{outcome=\"", "").replace("\"}", ""))
+    }
+    std.text.join(out, ",")
+}
+
+/// Answers `$line` with the setting on. The hot store is `$d/data`, and the buffer says `next`.
+priv fn ask_fresh(d: str, e: Engine, route: u32, s: std.sync.Shared<std.sync.Mutex<Says>>, next: str, sql: str, o: FreshOptions = ON, folds: bool = false, headers: str = "x-arc-freshness: flush\r\n") -> server.Response
+    needs { duckdb.Native, Tracking, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, auth.Access, arc_metrics.Metrics, std.Log } {
+    s.with_mutex { mut x => x.next = next.clone() }
+    let .Some(req) = server.Request.parse("POST /x HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\n$headers\r\n", if sql.is_empty() { "{" } else { sql_body(sql) }) else { return server.Response.empty(0) }
+    defer req.release()
+    req.route_id = route
+    req.caller = .AuthOff
+    if next == "gone" { req.cancel.cancel(.ClientGone) }
+    if next == "stopping" { req.cancel.stop() }
+    try {
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$d/data" }]), Saying(s) } { provide { Apart(folds) } {
+            provide { NoLicense, compaction.OpenJobs.None, compaction.Readers.None, Fresh.OfBuffer(o), governance.Governance.Off, Anchors.Stored(true) } { handle(e, mut req) }
+        } }
+    } catch {
+        storage.Error { text, .. } => server.Response.error(599, text),
+        std.sys.IoError { path, .. } => server.Response.error(599, path),
+    }
+}
+
+test "a query with the header waits first, or says why it does not run" {
+    let s = std.sync.Shared.new_mutex(Says { next: "", held: 0, asked: "" })
+    defer s.release_mutex()
+    provide { std.sys.Host, duckdb.Native, Tracking.Off, std.Log.Null, auth.Access.ByToken } {
+        let dir = std.test.TempDir.with_prefix("arc-query-")?
+        defer { std.test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        let e = engine_of(db)
+        for (name, route, next, sql, answer, counted, asked) in [
+            ("no table", QUERY, "", "SELECT 1 AS a", "200 ms flushed", "flushed 1", ""),
+            ("a table", QUERY, "", "SELECT * FROM cpu, x.cpu, default.cpu", "200 ms flushed", "flushed 1", "default.cpu,x.cpu 5000000000"),
+            ("MessagePack", QUERY_MSGPACK, "", "SELECT * FROM cpu", "200 ms flushed", "flushed 1", "default.cpu 5000000000"),
+            ("Arrow", QUERY_ARROW, "", "SELECT 1", "400 false unsupported_route", "unsupported_route 1", ""),
+            ("estimate", ESTIMATE, "", "SELECT 1", "400 false unsupported_route", "unsupported_route 1", ""),
+            ("one measurement", QUERY_MEASUREMENT, "", "SELECT 1", "400 false unsupported_route", "unsupported_route 1", ""),
+            ("SHOW", QUERY, "", "SHOW DATABASES", "400 false show_not_supported", "show_not_supported 1", ""),
+            ("bad body", QUERY, "", "", "400 false query_error", "query_error 1", ""),
+            ("not a query", QUERY_MSGPACK, "", "DROP TABLE x", "400 false query_error", "query_error 1", ""),
+            ("bad name", QUERY, "", "SELECT * FROM cpu, \"a/b\"", "400 false query_error", "query_error 1", ""),
+            ("fails later", QUERY, "", "SELECT nope", "400 ms false query_error", "query_error 1", ""),
+            ("closing", QUERY, "closing", "SELECT * FROM cpu", "503 false shutdown ms", "shutdown 1", "default.cpu 5000000000"),
+            ("scope", QUERY, "scope", "SELECT * FROM cpu", "503 false shutdown ms", "shutdown 1", "default.cpu 5000000000"),
+            ("stopping", QUERY, "stopping", "SELECT * FROM cpu", "503 false shutdown ms", "shutdown 1", "default.cpu 5000000000"),
+            ("gone", QUERY, "gone", "SELECT * FROM cpu", "503 false cancelled ms", "cancelled 1", "default.cpu 5000000000"),
+            ("replay", QUERY_MSGPACK, "replay", "SELECT * FROM cpu", "503 false flush_failed_wal_replay again=3600 ms", "flush_failed_wal_replay 1", "default.cpu 5000000000"),
+            ("recovery", QUERY, "recovery", "SELECT * FROM cpu", "503 false recovery_pending again=3600 ms", "recovery_pending 1", "default.cpu 5000000000"),
+            ("failed", QUERY, "failed", "SELECT * FROM cpu", "503 false flush_failed ms", "flush_failed 1", "default.cpu 5000000000"),
+            ("off", QUERY, "off", "SELECT * FROM cpu", "503 false fresh_flush_unavailable ms", "fresh_flush_unavailable 1", "default.cpu 5000000000"),
+        ] {
+            provide { arc_metrics.Metrics.Live } {
+                s.with_mutex { mut x => x.asked = "" }
+                let r = ask_fresh(d, e, route, s, next, sql)
+                assert ("$name: ${fresh_answer(r)}; ${fresh_counts()}; ${s.with_mutex { mut x => x.asked.clone() }}", s.with_mutex({ mut x => x.held })) == ("$name: $answer; $counted; $asked", 0)
+                // Only what is refused before the checks is no query.
+                let counts = if answer.contains("unsupported_route") { 0i64 } else { 1 }
+                assert ("$name", seen(arc_metrics.QUERY_REQUESTS_TOTAL), seen(arc_metrics.QUERY_ERRORS_TOTAL)) == ("$name", counts, if r.status == 200 { 0 } else { counts })
+                let waited = !asked.is_empty()
+                assert ("$name", seen(arc_metrics.QUERY_FRESH_FLUSH_WAITERS), seen(arc_metrics.QUERY_TIMEOUTS_TOTAL)) == ("$name", 0, 0)
+                assert ("$name", arc_metrics.observed(arc_metrics.Metrics.values(), .QueryFreshFlush)) == ("$name", if waited { 1 } else { 0 })
+                assert ("$name", seen(arc_metrics.QUERY_CLIENT_DISCONNECTS_SQL_JSON)) == ("$name", if next == "gone" { 1 } else { 0 })
+            }
+        }
+    }
+}
+
+test "what the server is like decides before the query is looked at" {
+    let s = std.sync.Shared.new_mutex(Says { next: "", held: 0, asked: "" })
+    defer s.release_mutex()
+    provide { std.sys.Host, duckdb.Native, Tracking.Off, std.Log.Null, auth.Access.ByToken } {
+        let dir = std.test.TempDir.with_prefix("arc-query-")?
+        defer { std.test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        let e = engine_of(db)
+        let (off, tiered) = (FreshOptions { enabled: false, tiered: true, ..ON }, FreshOptions { tiered: true, ..ON })
+        for (name, route, o, folds, headers, answer) in [
+            ("off", QUERY, off, true, "x-arc-freshness: flush\r\n", "403 false disabled"),
+            ("off, Arrow", QUERY_ARROW, off, true, "x-arc-freshness: flush\r\n", "403 false disabled"),
+            ("a wrong value", QUERY_ARROW, off, true, "x-arc-freshness: flush\r\nx-arc-freshness: soon\r\n", "400 false invalid_value"),
+            ("Arrow", QUERY_ARROW, tiered, true, "x-arc-freshness: flush\r\n", "400 false unsupported_route"),
+            ("folding", QUERY, tiered, true, "x-arc-freshness: flush\r\n", "400 false storage_not_supported"),
+            ("tiered", QUERY, tiered, false, "x-arc-freshness: FLUSH\r\n", "400 false tiering_not_supported"),
+            ("nothing asked", QUERY, tiered, true, "x-arc-freshness: \r\n", "400"),
+        ] {
+            provide { arc_metrics.Metrics.Live } {
+                let r = ask_fresh(d, e, route, s, "", "", o, folds, headers)
+                let reason = answer.replace("400", "").replace("403", "").replace(" false ", "")
+                assert "$name: ${fresh_answer(r)}; ${fresh_counts()}" == "$name: $answer; ${if answer == "400" { "" } else { "$reason 1" }}"
+            }
+        }
+    }
+}
+
+test "the wait ends with the time limit of the query, and the time of the query starts after it" {
+    let s = std.sync.Shared.new_mutex(Says { next: "", held: 0, asked: "" })
+    defer s.release_mutex()
+    provide { std.sys.Host, duckdb.Native, Tracking.Off, std.Log.Null, auth.Access.ByToken, arc_metrics.Metrics.Live } {
+        let dir = std.test.TempDir.with_prefix("arc-query-")?
+        defer { std.test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        let e = engine_of(db)
+        e.timeout = std.time.millis(120)
+        let r = ask_fresh(d, e, QUERY, s, "never", "SELECT * FROM cpu")
+        assert fresh_answer(r) == "504 false timeout ms" && seen(arc_metrics.QUERY_TIMEOUTS_TOTAL) == 1
+        assert error_of(r).contains("query.timeout passed while the query waited for its measurements' flushes; the query was not run")
+        let now = duckdb.Native.now_ns()
+        let started = Started { wall_ns: 0, ns: now, asked_ns: now - 5_000_000_000, timeout: std.time.seconds(9) }
+        assert started.elapsed_ms() < 2000 && left(started.timeout, started) is .For(rest) && rest.ns <= 4_000_000_000
+    }
+    provide { std.Log.Null } {
+        let long = unfinished(.Late, false, 0)
+        assert long.status == 504 && !long.late && long.message == "x-arc-freshness: the measurements' flushes took longer than 30s; the query was not run"
+    }
+}
+
+test "only so many wait at once, and none once the server stops" {
+    let s = std.sync.Shared.new_mutex(Says { next: "never", held: 0, asked: "" })
+    defer s.release_mutex()
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live } {
+        let dir = std.test.TempDir.with_prefix("arc-query-")?
+        defer { std.test.TempDir.close(move dir) ?? () }
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: dir.path().clone() }]), Saying(s) } { provide { Fresh.OfBuffer(ON) } {
+            let found: Vec<str> = scope {
+                let a = fork { wait_once() }
+                let b = fork { wait_once() }
+                while arc_metrics.Metrics.get(arc_metrics.QUERY_FRESH_FLUSH_WAITERS) < 2 { std.time.sleep(std.time.millis(1)) }
+                let third = wait_once()
+                Fresh.halt()
+                [third, a.join_ok(), b.join_ok(), wait_once()]
+            }
+            assert found == ["false busy 5", "true shutdown 0", "true shutdown 0", "true shutdown 0"]
+            assert s.with_mutex({ mut x => x.held }) == 0 && arc_metrics.Metrics.get(arc_metrics.QUERY_FRESH_FLUSH_WAITERS) == 0
+        } }
+    }
+}
+
+test "a query with the header reads at most 64 measurements, each counted once, and only with the right to" {
+    let s = std.sync.Shared.new_mutex(Says { next: "", held: 0, asked: "" })
+    defer s.release_mutex()
+    provide { std.sys.Host, duckdb.Native, Tracking.Off, std.Log.Null, arc_metrics.Metrics.Live } {
+        let dir = std.test.TempDir.with_prefix("arc-query-")?
+        defer { std.test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        let e = engine_of(db)
+        provide { auth.Access.ByToken } {
+            assert fresh_answer(ask_fresh(d, e, QUERY, s, "", reads(64))) == "200 ms flushed"
+            assert fresh_answer(ask_fresh(d, e, QUERY, s, "", reads(65))) == "400 false too_many_measurements"
+        }
+        s.with_mutex { mut x => x.asked = "" }
+        provide { OnlyTwo } { assert fresh_answer(ask_fresh(d, e, QUERY, s, "", "SELECT * FROM secret")) == "403 false forbidden" }
+        assert s.with_mutex({ mut x => x.asked.clone() }) == ""
+    }
+}
+
+/// Reads `n` tables, one of them twice.
+priv fn reads(n: u64) -> str {
+    let all: Vec<str> = []
+    for i: u64 in 0..n + 1 { all.push("SELECT 1 FROM t${i % n}") }
+    "SELECT 1 AS a WHERE EXISTS(${std.text.join(all, " UNION ALL ")})"
+}
+
+priv fn wait_once() -> str needs { Fresh } {
+    let cancel = server.Cancel.new()
+    defer cancel.release()
+    let w = Fresh.wait([("d", "m")], .None, cancel)
+    "${w.ns is .Some(_)} ${if w.refusal is .Some(why) { "${why.reason} ${why.retry_after}" } else { "" }}"
+}

@@ -1,0 +1,219 @@
+/// `x-arc-freshness: flush`: a query that sees every row which this server acknowledged before the
+/// request came in, or that does not run.
+namespace query
+
+/// `query.fresh_flush_*`, and what else decides whether such a query can wait.
+@derive(Copy)
+pub struct FreshOptions {
+    /// `query.fresh_flush_enabled`.
+    pub enabled: bool
+    /// A measurement is stored before its time at most once in this time.
+    pub interval_ns: u64
+    /// How many queries may wait at once.
+    pub most: u64
+    /// Whether tiered storage is on. A file that is stored but not in its list would not be seen.
+    pub tiered: bool
+    /// When the next replay of the write-ahead log is due at the latest.
+    pub replay_seconds: u64
+}
+
+/// What came of waiting. `ns`: how long it took, `None` when the query did not wait at all.
+pub struct Waited { pub ns: Option<u64>, pub refusal: Option<Refusal> }
+
+pub service Fresh {
+    /// Why no query can ask for it here.
+    fn refusal() -> Option<Refusal>;
+    /// Waits until the rows that these tables have now, each a database and a measurement, are stored.
+    /// `left_ns`: what is left of the time limit of the query, if it has one.
+    fn wait(tables: [(str, str)], left_ns: Option<u64>, cancel: server.Cancel) -> Waited;
+    /// The server stops: nobody waits any longer. Does not block.
+    fn halt();
+}
+
+priv fn fresh_off() -> Refusal { Refusal { status: 403, reason: "disabled", message: "x-arc-freshness is not available on this server; the query was not run" } }
+
+/// Nobody can ask for it.
+pub layer Fresh.Off: Fresh {
+    fn refusal() -> Option<Refusal> { .Some(fresh_off()) }
+    fn wait(_tables: [(str, str)], _left_ns: Option<u64>, _cancel: server.Cancel) -> Waited { Waited { ns: .None, refusal: .Some(fresh_off()) } }
+    fn halt() {}
+}
+
+/// The longest wait, and how often it looks at the client and the server.
+const LONGEST_WAIT_NS: u64 = 30_000_000_000
+const LOOK_NS: u64 = 50_000_000
+
+/// How many measurements such a query may read.
+const MOST_FRESH: u64 = 64
+
+/// Waits for the flushes of the buffer, which needs `BufferOptions.early_flushes`.
+pub layer Fresh.OfBuffer(o: FreshOptions): Fresh needs { ingest.Buffer, storage.Storage, arc_metrics.Metrics, std.Log } {
+    let waiting: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let stopped: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+
+    fn refusal() -> Option<Refusal> {
+        if !o.enabled { return .Some(fresh_off()) }
+        let plain = storage.Storage.configured(.Hot) is .Some(info) && info.kind is .Local && !info.folds_names
+        if !plain { return not_here("storage_not_supported", "supported only on local storage that does not fold names") }
+        if o.tiered { return not_here("tiering_not_supported", "not supported while tiered storage is active") }
+        .None
+    }
+
+    fn wait(tables: [(str, str)], left_ns: Option<u64>, cancel: server.Cancel) -> Waited {
+        let before = waiting.fetch_add(1, .AcqRel)
+        defer { let _ = waiting.fetch_sub(1, .AcqRel) }
+        if before >= o.most {
+            return Waited { ns: .None, refusal: .Some(Refusal { status: 503, reason: "busy", message: "x-arc-freshness: too many fresh queries waiting on this node; retry later; the query was not run", retry_after: 5 }) }
+        }
+        arc_metrics.Metrics.add(arc_metrics.QUERY_FRESH_FLUSH_WAITERS, 1)
+        defer arc_metrics.Metrics.sub(arc_metrics.QUERY_FRESH_FLUSH_WAITERS, 1)
+        let from = std.sync.wait_clock_ns()
+        // The time limit of the query, when it comes first.
+        let own = left_ns is .Some(left) && left < LONGEST_WAIT_NS
+        let end = std.u64.saturating_add(from, std.num.min(left_ns ?? LONGEST_WAIT_NS, LONGEST_WAIT_NS))
+        let ended = try wait_for(tables, o.interval_ns, end, { => stopped.load(.Acquire) != 0 }, cancel)
+        let took = std.u64.saturating_sub(std.sync.wait_clock_ns(), from)
+        arc_metrics.Metrics.observe(.QueryFreshFlush, took)
+        Waited { ns: .Some(took), refusal: match ended { .Ok(_) => .None, .Err(why) => .Some(unfinished(why, own, o.replay_seconds)) } }
+    }
+
+    fn halt() { stopped.store(1, .Release) }
+}
+
+priv fn not_here(reason: str, why: str) -> Option<Refusal> {
+    .Some(Refusal { status: 400, reason: reason.clone(), message: "x-arc-freshness is $why; the query was not run" })
+}
+
+@derive(Eq, Show)
+priv enum Unfinished { Late, Gone, Stopping, Not { why: ingest.NotStored } }
+
+priv fn wait_for(tables: [(str, str)], interval_ns: u64, end: u64, stopped: || -> bool, cancel: server.Cancel) needs { ingest.Buffer } fails { Unfinished } {
+    let expected = ingest.Buffer.expect(tables, interval_ns) catch { why => fail Unfinished.Not { why } }
+    let ended = try look_until(expected, end, stopped, cancel)
+    ingest.Buffer.forget(move expected)
+    ended?
+}
+
+priv fn look_until(expected: ingest.Expected, end: u64, stopped: || -> bool, cancel: server.Cancel) needs { ingest.Buffer } fails { Unfinished } {
+    loop {
+        if stopped() { fail .Stopping }
+        match cancel.reason() {
+            .Some(.Stopping) => fail .Stopping,
+            .Some(.ClientGone) => fail .Gone,
+            .None => {},
+        }
+        let left = std.u64.saturating_sub(end, std.sync.wait_clock_ns())
+        let stored = ingest.Buffer.await_stored(expected, std.num.min(left, LOOK_NS)) catch { why => fail Unfinished.Not { why } }
+        if stored { return }
+        if left <= LOOK_NS && std.sync.wait_clock_ns() >= end { fail .Late }
+    }
+}
+
+/// The answer of a query that did not get what it waited for. `own`: its time limit came before the longest wait.
+priv fn unfinished(why: Unfinished, own: bool, replay_seconds: u64) -> Refusal needs { std.Log } {
+    let (status, reason, text, again): (u16, str, str, u64) = match why {
+        .Late => (504, "timeout", if own { "query.timeout passed while the query waited for its measurements' flushes" } else { "the measurements' flushes took longer than 30s" }, 0),
+        .Gone => (503, "cancelled", "the query was cancelled while it waited for its measurements' flushes", 0),
+        .Stopping | .Not { why: .Closing | .Cancelled } => (503, "shutdown", "the server is shutting down", 0),
+        .Not { why: .WaitsForReplay } => (503, "flush_failed_wal_replay", "a flush failed and its rows wait for WAL recovery; retry after the next pass", replay_seconds),
+        .Not { why: .WaitsForRecovery } => (503, "recovery_pending", "a WAL recovery pass left rows to replay; retry after the next pass", replay_seconds),
+        .Not { why: .Failed { why } } => {
+            std.Log.warn("A query with x-arc-freshness was refused: a flush that it waited for failed", [.Str("error", why)])
+            (503, "flush_failed", "a flush of a measurement the query reads failed", 0)
+        },
+        .Not { .. } => {
+            std.Log.error("x-arc-freshness: the buffer cannot wait for flushes although query.fresh_flush_enabled is on", [])
+            return Refusal { status: 503, reason: "fresh_flush_unavailable", message: "x-arc-freshness is unavailable on this server right now; the query was not run" }
+        },
+    }
+    Refusal {
+        status, reason, message: "x-arc-freshness: $text; the query was not run", retry_after: if again > 0 { std.num.min(again, 3600) } else { 0 },
+        late: own && why is .Late, gone: why is .Gone,
+    }
+}
+
+/// How a query with the header is counted.
+fn count_fresh(reason: str) needs { arc_metrics.Metrics } {
+    arc_metrics.Metrics.add(match reason {
+        "flushed" => arc_metrics.QUERY_FRESH_FLUSH_FLUSHED,
+        "invalid_value" => arc_metrics.QUERY_FRESH_FLUSH_INVALID_VALUE,
+        "disabled" => arc_metrics.QUERY_FRESH_FLUSH_DISABLED,
+        "unsupported_route" => arc_metrics.QUERY_FRESH_FLUSH_UNSUPPORTED_ROUTE,
+        "storage_not_supported" => arc_metrics.QUERY_FRESH_FLUSH_STORAGE_NOT_SUPPORTED,
+        "tiering_not_supported" => arc_metrics.QUERY_FRESH_FLUSH_TIERING_NOT_SUPPORTED,
+        "show_not_supported" => arc_metrics.QUERY_FRESH_FLUSH_SHOW_NOT_SUPPORTED,
+        "forbidden" => arc_metrics.QUERY_FRESH_FLUSH_FORBIDDEN,
+        "too_many_measurements" => arc_metrics.QUERY_FRESH_FLUSH_TOO_MANY_MEASUREMENTS,
+        "busy" => arc_metrics.QUERY_FRESH_FLUSH_BUSY,
+        "flush_failed_wal_replay" => arc_metrics.QUERY_FRESH_FLUSH_FLUSH_FAILED_WAL_REPLAY,
+        "recovery_pending" => arc_metrics.QUERY_FRESH_FLUSH_RECOVERY_PENDING,
+        "flush_failed" => arc_metrics.QUERY_FRESH_FLUSH_FLUSH_FAILED,
+        "timeout" => arc_metrics.QUERY_FRESH_FLUSH_TIMEOUT,
+        "shutdown" => arc_metrics.QUERY_FRESH_FLUSH_SHUTDOWN,
+        "cancelled" => arc_metrics.QUERY_FRESH_FLUSH_CANCELLED,
+        "fresh_flush_unavailable" => arc_metrics.QUERY_FRESH_FLUSH_FRESH_FLUSH_UNAVAILABLE,
+        _ => arc_metrics.QUERY_FRESH_FLUSH_QUERY_ERROR,
+    }, 1)
+}
+
+const FRESHNESS: str = "X-Arc-Freshness"
+const FRESHNESS_REASON: str = "X-Arc-Freshness-Reason"
+
+/// The answer of a query that does not run because of the header.
+fn not_fresh(refusal: Refusal, started: Started) -> server.Response needs { duckdb.Native, Tracking } {
+    let r = failed(refusal.status, refusal.message, started)
+    r.add_header(FRESHNESS, "false")
+    r.add_header(FRESHNESS_REASON, refusal.reason)
+    if refusal.retry_after > 0 { r.add_header("Retry-After", "${refusal.retry_after}") }
+    r
+}
+
+/// Ends the answer of a query that carried the header and counts it. Every other failure, before the wait or after
+/// it, is an answer that promises nothing.
+fn end_fresh(mut r: server.Response) needs { arc_metrics.Metrics } {
+    let reason: Option<str> = .None
+    for h in r.headers { if h.name == FRESHNESS_REASON { reason = .Some(h.value.clone()) } }
+    if reason is .None && r.status != 200 {
+        r.add_header(FRESHNESS, "false")
+        r.add_header(FRESHNESS_REASON, "query_error")
+        reason = .Some("query_error")
+    }
+    count_fresh(reason ?? "flushed")
+}
+
+/// The measurements that a statement reads, each once.
+fn tables_of(plan: arc_sql.Plan) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let seen: Map<str, bool> = Map.new()
+    for r in plan.reads {
+        let key = "${r.database}/${r.table}"
+        if seen.contains(key) { continue }
+        seen.insert(key, true)
+        out.push((r.database.clone(), r.table.clone()))
+    }
+    out
+}
+
+/// Has the rows stored that `plan` must see. The query then starts anew, but its time limit does not.
+fn wait_until_stored(mut req: server.Request, plan: arc_sql.Plan, started: Started, mut outcome: Outcome) -> Result<Started, server.Response> needs { duckdb.Native, Tracking, Fresh } {
+    let tables = tables_of(plan)
+    if tables.len() > MOST_FRESH {
+        return .Err(not_fresh(Refusal { status: 400, reason: "too_many_measurements", message: "x-arc-freshness: the query reads more than $MOST_FRESH measurements; the query was not run" }, started))
+    }
+    let waited_ms: u64 = 0
+    if !tables.is_empty() {
+        let left_ns: Option<u64> = if left(started.timeout, started) is .For(rest) { .Some(std.num.max(rest.ns, 0).to_u64()) } else { .None }
+        let Waited { ns, refusal } = Fresh.wait(tables, left_ns, req.cancel)
+        if ns is .Some(took) {
+            waited_ms = took / 1_000_000
+            req.waited_until = duckdb.Native.now_ns()
+        }
+        if refusal is .Some(why) {
+            outcome = .Refused { late: why.late, gone: why.gone }
+            let r = not_fresh(why, started)
+            if ns is .Some(_) { r.add_header("X-Arc-Freshness-Wait-Ms", "$waited_ms") }
+            return .Err(r)
+        }
+    }
+    .Ok(Started { ns: duckdb.Native.now_ns(), asked_ns: started.ns, fresh: .Some(waited_ms), ..started.clone() })
+}
