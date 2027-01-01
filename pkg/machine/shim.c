@@ -210,6 +210,16 @@ int32_t arc_machine_heaps(int32_t n) {
 #endif
 }
 
+/* Gives free memory of the C library back to the system. Returns 1 when there was some, and 0 without glibc: on macOS
+ * malloc_zone_pressure_relief changed nothing. */
+int32_t arc_machine_give_back(void) {
+#if defined(__GLIBC__)
+    return malloc_trim(0) == 1;
+#else
+    return 0;
+#endif
+}
+
 /* 1 for arm64, 0 for amd64: the processor that this program was built for. */
 int32_t arc_machine_is_arm64(void) {
 #if defined(__aarch64__)
