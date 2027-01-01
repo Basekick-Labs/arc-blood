@@ -297,17 +297,19 @@ their target, or a columnar item. It has rules of its own, because its rows were
 - Rows must all name the same measurement and database (`_measurement`, `_database`; without the first also `measurement` or `m`, and `database`). Otherwise the entry is refused whole, as in Go.
 - Columns that are no arrays and tag keys that are no texts are ignored. Of a repeated name the last value counts. Names that are not UTF-8, or like `time` in another case, are left out with their column, with an error in the log. `tag_keys` mark the tag columns again.
 - With `_arc_time_unit: "us"` the times are microseconds. This port writes it, so that a time of January 1970 is not taken for seconds; an entry of Go Arc never has it. It is not `time_unit`, because Go logs what a client sent, unknown keys included.
-- Without it, the first time of each of Go's batches decides the unit: of `wal.recovery_batch_size` rows, or of a columnar entry's rows up to the next stored range. The type of a column comes from the values of each part.
+- Without it, the first time of a columnar entry decides the unit for all of it. In an entry of rows the first time of each `wal.recovery_batch_size` rows does, counted from row 0. The type of a column comes from the first value in the same rows that is not nil. A column with only nils is never refused for its type: where text or bytes are stored already, it gets that type. A column that is a decimal by the entry or by `ingest.decimal_columns` keeps fractions and large whole numbers, whichever comes first.
 
-**Parts.** Stored row ranges are left out. What remains goes to the buffer in parts:
+**Parts.** An entry goes to the buffer in parts:
 
-- Rows: `wal.recovery_batch_size` rows each, as in Go, and fewer when a part would have more than 2,097,152 cells. **[diff]** Go has no such limit.
+- Rows: `wal.recovery_batch_size` rows each, as in Go, more when that would make over 1,000 parts of one length, and fewer when a part would have more than 2,097,152 cells. **[diff]** Go has neither limit.
 - Columnar: whole as in Go, but in several parts when reading it at once would take more than about 256 MB. **[diff]** An entry with values of several types can then give parts with different types, where Go refuses it or makes one type of them.
-- Each part has a `row_token`, also when it is the only one: with a range the buffer settles each file on its own, and a crash between two files does not store rows twice. `entry.token` is used for all parts when that token is `Content`, when nothing is stored and there are more than 1,000 parts, and for a columnar entry without times, because that one is refused once some of its rows are stored.
+- **[diff]** An entry is cut, read and converted as if none of its rows were stored; then the stored row ranges are left out. So a row has the same time and types in every pass, and is refused in every pass or in none, but for the rest of a part, see below. Two things are not fixed: rows that came without a time get the time of each replay, and the setting `wal.recovery_batch_size` decides the batches, so do not change it while a recovery is unfinished. If a part cannot be read as a whole, the rows of it that are left are read alone: then, and only then, their types come from what is left, and a column with whole numbers and floats is one of floats, whichever comes first. Such rows can be refused in a later pass although an earlier one took others of them. A part of which all rows are stored is not read.
+- A batch enlarged because of the limit of 1,000 parts has one type for each column, so a small setting can refuse rows that it would take in more parts.
+- Each part has a `row_token`, also when it is the only one: with a range the buffer settles each file on its own, and a crash between two files does not store rows twice. `entry.token` is used for all parts of a columnar entry without times, because that one is refused once some of its rows are stored.
 
 More than 65,550 names in a row or in a columnar entry are refused before anything is built from them; a file holds 65,534 columns.
 
-Peak memory for entries of 104 MB, beyond the entry itself: about 120 MB for columns of numbers or short texts, about 600 MB for rows with 1,000 columns.
+Peak memory of the server on Linux during the replay of one entry of about 100 MB, where an idle one peaks at 100 MB **[run]**: 310 to 350 MB for 5,500,000 rows of two numbers in columns, and 400 to 465 MB when ten of its rows are stored already, because the part is then copied without them. 365 to 395 MB for 6,900 rows with 1,000 columns, with or without stored rows.
 
 **Outcomes** (`recovery.blood`). An entry is checked whole, with every part converted, before any of it is buffered. So a large entry is read twice.
 

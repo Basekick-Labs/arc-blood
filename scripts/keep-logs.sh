@@ -5,7 +5,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p target/logs
-find "${TMPDIR:-/tmp}" /mnt/full /mnt/small -maxdepth 4 -type f \( -name log -o -name server.log \) -size +0 2>/dev/null |
+find "${TMPDIR:-/tmp}" /mnt/full /mnt/small -maxdepth 4 -type f \( -name log -o -name server.log -o -name first.log -o -name second.log \) -size +0 2>/dev/null |
   grep -v '/arc-s3-keys-' | while read -r file; do
     tail -c 20000000 "$file" > "target/logs/$(echo "${file#/}" | tr / _).txt" || true
   done || true

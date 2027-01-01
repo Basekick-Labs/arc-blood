@@ -26,7 +26,7 @@ It rewrites the parts between the markers, and puts the full lists into `target/
 | 5 | **Moving files to cold storage**: `/api/v1/tiering/migrate` and `/reconcile`, also by the schedule | the code is there and switched off ([#305](https://github.com/Basekick-Labs/arc-blood/pull/305)): nothing is moved. Queries read files that are in cold storage on S3 | tiering, with lifecycle: retention and deletes for these files, and their lists in backups. Azure and GCS as cold store: [on hold](on-hold.md#azure-blob-storage) |
 | 6 | **Iceberg**: export, REST catalog, AWS Glue | `iceberg.enabled` stops the start. The export and the catalog are in the server, and only its build for tests can turn them on | iceberg: publishing before files are deleted, then the server. Tables on S3 and Glue after that |
 | 7 | **`license.key`**: activation with the license server, and the renewals | a warning at the start; only `license.file_path` gives a license | not planned |
-| 9 | **Rows twice after a replay of the write-ahead log** | Open: an entry that is replayed as a whole. When one of its files cannot be stored, or the server is killed between two of them, all its rows are stored again, and while the fault lasts once more with every pass of the maintenance. These are entries without a number (logs of Go Arc up to 26.09.2), row entries that make more than 1,000 parts (only with a small `wal.recovery_batch_size`), and columnar entries without times. Also open: a kill before the log could note a file, which needs a log disk that is full or stuck. All other entries wait until the store has said whether the file is there ([spec](spec/ingest.md#4a-write-ahead-log)) | ingest, in work |
+| 9 | **Rows twice after a replay of the write-ahead log** | Mostly closed: each file of a replay counts on its own, and no replay before the store has said whether the file is there. Open are a kill before the log could note a file, which needs a log disk that is full or stuck, and columnar entries without times ([spec](spec/ingest.md#4a-write-ahead-log)) | nobody |
 | 10 | **Backups to S3, Azure or GCS**, and named targets | settings for it stop the start. Data on S3 can be backed up to a local directory | [on hold](on-hold.md#backups-to-object-stores-and-named-targets) |
 | 14 | **Only TLS 1.3**: for clients of the server, for S3 and for MQTT brokers | a client or store that has only TLS 1.2 cannot connect. Go Arc takes 1.2 | nobody: Blood has no 1.2 |
 | 15 | **MQTT** over `ws://` and `wss://`, with client certificates, or without a check of the broker's | such a subscription is refused, with the reason | nobody: the last two need Blood's TLS client |
@@ -35,7 +35,6 @@ It rewrites the parts between the markers, and puts the full lists into `target/
 | 20 | **Looking into the process**: `/api/v1/debug/memstats`, `/free-os-memory`, and pprof with `ARC_DEBUG_PPROF` | 404. What DuckDB uses is in `/api/v1/debug/duckdb-memory`, and how much the process holds in `/metrics`. Missing is what DuckDB has freed and its allocator keeps (Linux), and resident memory by kind; the rest is about Go's runtime ([spec](spec/core.md)) | nobody |
 | 22 | **Parquet**: pages of version 2, page index, no statistics | version 1 is written, and the start says so when one of them is set. Readers do not notice | nobody: needs Blood's `parquet` |
 | 23 | **Imports at the same time**: `ingest.import_write_concurrency` = 0, the default | one import at a time. Go Arc takes the number from memory and cores. The start says so. Large uploads that have no room beside the others wait before they are read, which Go Arc doesn't do: over slow lines, with a raised `server.read_timeout`, they may come in one after the other, and some get a 503 | imports: memory of one import first, then the default |
-| 24 | **Results with UNION** | 501 that says to cast it | nobody |
 
 Smaller ones. Nobody is at them:
 
@@ -51,6 +50,7 @@ Smaller ones. Nobody is at them:
 - The warning that Arc started without a configuration file, so that backups have none.
 - The warning for Arrow dictionaries of more than 65,536 words.
 - Deleting many objects with one request on Azure.
+- A cast to a type with an ENUM inside, such as `x::ENUM('a', 'b')[]` or `x::STRUCT(e ENUM('a', 'b'))`: 400, because DuckDB cannot hand over the parsed statement. A cast to the ENUM itself, and columns of such types, work.
 - Object stores: no SSO, `credential_process` or roles in AWS profiles.
 
 ## What is set without an effect

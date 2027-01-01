@@ -37,7 +37,12 @@ struct Intent { path: str, size: u64, tokens: Vec<Token> }
 
 /// One identity in a checkpoint.
 @derive(Eq, Show)
-enum Mark { Stored { token: Token }, Intended { intent: Intent } }
+enum Mark {
+    Stored { token: Token },
+    /// Every entry without a number that has this content: the SHA-256 of its payload in hex. Nothing here writes it any more.
+    Alike { hash: str },
+    Intended { intent: Intent },
+}
 
 @derive(Eq, Show)
 struct Coverage { instance: u64, key: str, seq: u64, chunk: u16, chunks: u16 }
@@ -46,7 +51,8 @@ struct Coverage { instance: u64, key: str, seq: u64, chunk: u16, chunks: u16 }
 enum Body {
     /// Go accepts identities that mean nothing here; `unknown` counts them.
     Checkpoint { marks: Vec<Mark>, unknown: u64 },
-    Data { token: Token, database: str, payload: Vec<u8>, coverage: Option<Coverage> },
+    /// `hash` is for an entry without a number, see [[Mark.Alike]].
+    Data { token: Token, hash: Option<str>, database: str, payload: Vec<u8>, coverage: Option<Coverage> },
 }
 
 fn u16_at(b: [u8], at: u64) -> u16 { (b[at].to_u16() << 8) | b[at + 1].to_u16() }
@@ -115,7 +121,6 @@ pub fn token_text(t: Token) -> str {
     match t {
         .Entry { instance, seq } => "${hex16(instance)}${hex16(seq)}",
         .Rows { instance, seq, from, to } => "$ROWS_PREFIX${hex16(instance)}${hex16(seq)}:$from:$to",
-        .Content { hash } => hash.clone(),
     }
 }
 
@@ -170,13 +175,15 @@ fn parse_token(b: [u8]) -> Option<Token> {
         if to <= from { return .None }
         return .Some(.Rows { instance: e.0, seq: e.1, from, to })
     }
-    if b.len() != 64 { return .None }
-    for c in b { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return .None } }
-    .Some(.Content { hash: std.text.from_utf8(b.to_vec()) ?? "" })
+    .None
 }
+
+/// A SHA-256 in lower-case hex.
+priv fn is_hash(b: [u8]) -> bool { b.len() == 64 && !b.any({ c => !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) }) }
 
 priv fn parse_mark(b: [u8]) -> Option<Mark> {
     if parse_token(b) is .Some(token) { return .Some(.Stored { token }) }
+    if is_hash(b) { return .Some(.Alike { hash: std.text.from_utf8(b.to_vec()) ?? "" }) }
     let prefix = std.bytes.of_str(INTENT_PREFIX)
     if b.starts_with(prefix) && parse_intent(b[prefix.len()..b.len()]) is .Some(intent) { return .Some(.Intended { intent }) }
     .None
@@ -196,7 +203,11 @@ priv fn parse_intent(b: [u8]) -> Option<Intent> {
         } else if name[0] == 's' {
             size = read_int(b, mut at)?
         } else if name[0] == 'i' {
-            for _ in 0..read_len(b, mut at, 0x90, 0xdc)? { tokens.push(parse_token(read_str(b, mut at)?)?) }
+            for _ in 0..read_len(b, mut at, 0x90, 0xdc)? {
+                let text = read_str(b, mut at)?
+                // The file has the rows of the other entries all the same.
+                if !is_hash(text) { tokens.push(parse_token(text)?) }
+            }
         } else {
             return .None
         }
@@ -205,8 +216,9 @@ priv fn parse_intent(b: [u8]) -> Option<Intent> {
     .Some(Intent { path, size, tokens })
 }
 
-/// Reads the payload of an entry whose checksum matched.
-fn decode_payload(payload: [u8]) -> Body fails { Error } {
+/// Reads the payload of an entry whose checksum matched. `file` is the name of its file, without the directory, and `at` is where the
+/// entry begins in it.
+fn decode_payload(payload: [u8], file: str, at: u64) -> Body fails { Error } {
     if payload.len() > 0 && payload[0] == CHECKPOINT {
         let .Some(read) = parse_checkpoint(payload[1..payload.len()]) else {
             fail Error { kind: .Other, text: "failed to deserialize WAL checkpoint" }
@@ -215,7 +227,7 @@ fn decode_payload(payload: [u8]) -> Body fails { Error } {
         return .Checkpoint { marks, unknown }
     }
     if payload.len() >= TRACKED_LEN && payload[0] == TRACKED {
-        return open_envelope(numbered(payload), payload[TRACKED_LEN..payload.len()], .None)
+        return open_envelope(numbered(payload), .None, payload[TRACKED_LEN..payload.len()], .None)
     }
     if payload.len() > 0 && payload[0] == COVERED {
         let end = payload.len()
@@ -233,21 +245,29 @@ fn decode_payload(payload: [u8]) -> Body fails { Error } {
             chunk,
             chunks,
         }
-        return open_envelope(numbered(payload), payload[TRACKED_LEN..key_end - key_len], .Some(coverage))
+        return open_envelope(numbered(payload), .None, payload[TRACKED_LEN..key_end - key_len], .Some(coverage))
     }
-    open_envelope(.Content { hash: std.enc.hex_32(std.crypto.sha256(payload)) }, payload, .None)
+    let hash = std.enc.hex_32(std.crypto.sha256(payload))
+    open_envelope(number_for(hash, file, at), .Some(hash), payload, .None)
+}
+
+/// The number of an entry that has none: the same in every process, and another one for an equal entry in another place. Writers count
+/// from 1, so none of them gets to a number with the highest bit.
+fn number_for(hash: str, file: str, at: u64) -> Token {
+    let sum = std.crypto.sha256(std.bytes.of_str("arc:wal:unnumbered:v1/$hash/$at/$file"))
+    .Entry { instance: u64_at(sum, 0), seq: u64_at(sum, 8) | (1u64 << 63) }
 }
 
 priv fn numbered(payload: [u8]) -> Token { .Entry { instance: u64_at(payload, 1), seq: u64_at(payload, 9) } }
 
-priv fn open_envelope(move token: Token, data: [u8], move coverage: Option<Coverage>) -> Body {
+priv fn open_envelope(move token: Token, move hash: Option<str>, data: [u8], move coverage: Option<Coverage>) -> Body {
     if data.len() > 3 && data[0] == ENVELOPE {
         let start = 3 + u16_at(data, 1).to_u64()
         if start <= data.len() {
-            return .Data { token, database: std.text.from_utf8_lossy(data[3..start]), payload: data[start..data.len()].to_vec(), coverage }
+            return .Data { token, hash, database: std.text.from_utf8_lossy(data[3..start]), payload: data[start..data.len()].to_vec(), coverage }
         }
     }
-    .Data { token, database: "", payload: data.to_vec(), coverage }
+    .Data { token, hash, database: "", payload: data.to_vec(), coverage }
 }
 
 /// Unknown identities are only counted: a hundred million of them fit into one entry.
