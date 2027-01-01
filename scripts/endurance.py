@@ -674,6 +674,10 @@ set $p = (long*)((void*(*)(unsigned long))malloc)(64)
 set $p[0] = 1
 set $p[1] = 8
 call ((int(*)(const char*, void*, void*, void*, unsigned long))duckdb_je_mallctl)("epoch", 0, 0, $p, 8)
+set $p[2] = 0
+set $p[1] = 1
+call ((int(*)(const char*, void*, void*, void*, unsigned long))duckdb_je_mallctl)("background_thread", $p + 2, $p + 1, 0, 0)
+printf "JE background_thread %%ld\\n", $p[2] * 1048576
 """
 JE = ('allocated', 'active', 'metadata', 'resident', 'mapped', 'retained')
 
