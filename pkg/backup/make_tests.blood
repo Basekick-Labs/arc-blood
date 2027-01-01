@@ -35,10 +35,18 @@ struct Plot {
     limit: std.time.Duration = std.time.seconds(3600)
     /// Where the backups go, below the directory of the test.
     to: str = "b"
+    /// The data is in an object store. When the first file is copied, everything is deleted, and the table gets a new anchor.
+    far: bool = false
+    /// The store makes no copies.
+    no_copy: bool = false
+    away: PutAside = PutAside {}
+    /// How often an anchor whose columns wait was looked at.
+    anchors: u64 = 0
+    emptied: bool = false
 }
 
-fn is_held() -> bool needs { compaction.FileLocks } {
-    let hold = compaction.FileLocks.hold("", std.time.seconds(0)) catch { compaction.Busy { .. } => return true, std.tasks.Cancelled {} => return true }
+fn is_held(wait: std.time.Duration = std.time.seconds(0)) -> bool needs { compaction.FileLocks } {
+    let hold = compaction.FileLocks.hold("", wait) catch { compaction.Busy { .. } => return true, std.tasks.Cancelled {} => return true }
     compaction.FileLocks.release(move hold)
     false
 }
@@ -77,14 +85,28 @@ layer Waiting(move p: std.sync.Shared<std.sync.Mutex<Plot>>): wal.Wal needs { wa
 }
 
 layer Copying(move p: std.sync.Shared<std.sync.Mutex<Plot>>): storage.Storage needs { storage.Storage, compaction.FileLocks, std.tasks.Tasks } {
+    fn read(on: storage.StoreId, key: str) -> Vec<u8> fails { storage.Error } {
+        if on == .Hot && key.starts_with("$ANCHOR_DIR/") {
+            assert is_held()
+            p.with_mutex { mut s => s.anchors += 1 }
+        }
+        storage.Storage.read(on, key)?
+    }
     fn begin(on: storage.StoreId, key: str, opts: storage.WriteOpts) -> storage.Writer fails { storage.Error } {
         if key.ends_with("/metadata/arc.db") { let held = is_held(); p.with_mutex { mut s => s.held = "${s.held}${if held { "D" } else { "d" }}" } }
         if key.contains("/data/") {
-            let held = is_held()
+            // Several files are copied at once then, and each asks for it.
+            let held = is_held(std.time.seconds(if p.with_mutex({ mut s => s.far }) { 10 } else { 0 }))
             let (bad, stop) = p.with_mutex { mut s =>
                 s.copies += 1
                 s.held = "${s.held}${if held { "h" } else { "-" }}"
                 (s.bad_copy == s.copies, s.stop_at == s.copies)
+            }
+            if p.with_mutex({ mut s => { let first = s.far && !s.emptied; if first { s.emptied = true }; first } }) {
+                let keys = storage.Storage.list_keys(.Hot, "")?.filter { k => !k.starts_with(LINK_DIR) }
+                assert storage.Storage.delete_batch(.Hot, keys)?.is_empty()
+                for k in keys { assert !storage.Storage.exists(.Hot, k)? }
+                storage.Storage.write(.Hot, "_schema/s/cpu.parquet", [1u8])?
             }
             // The scope of the backup is cancelled by [[run]].
             if stop {
@@ -96,6 +118,33 @@ layer Copying(move p: std.sync.Shared<std.sync.Mutex<Plot>>): storage.Storage ne
         if key.ends_with("/index.json") && p.with_mutex({ mut s => { s.indexes += 1; s.bad_index && s.indexes == 2 } }) { fail storage.Error { kind: .NoSpace, text: "full" } }
         storage.Storage.begin(on, key, opts)?
     }
+    ..
+}
+
+/// Columns of `s/cpu` always wait. Nobody may delete the table between this question and the write of its anchor.
+layer Behind: ingest.Schemas needs { ingest.Schemas, compaction.FileLocks } {
+    fn unsaved() -> Vec<str> { assert is_held(); ["s/cpu"] }
+    ..
+}
+
+/// A directory that says it is an object store, and copies like one.
+layer Far(move p: std.sync.Shared<std.sync.Mutex<Plot>>): storage.Storage needs { storage.Storage } {
+    fn configured(on: storage.StoreId) -> Option<storage.StoreInfo> {
+        let .Some(i) = storage.Storage.configured(on) else { return .None }
+        if on != .Hot || !p.with_mutex({ mut s => s.far }) { return .Some(i) }
+        .Some(storage.StoreInfo { kind: .S3, root: "s3://bucket/", ..i })
+    }
+    fn copy(on: storage.StoreId, from: str, to: str) -> u64 fails { storage.Error } {
+        if p.with_mutex({ mut s => s.no_copy }) { fail storage.Error { kind: .Denied, text: "no right to copy" } }
+        let body = storage.Storage.read(on, from)?
+        storage.Storage.write(on, to, body)?
+        body.len()
+    }
+    ..
+}
+
+layer Folding(folds: bool): storage.Storage needs { storage.Storage } {
+    fn configured(on: storage.StoreId) -> Option<storage.StoreInfo> { match storage.Storage.configured(on) { .Some(i) => .Some(storage.StoreInfo { folds_names: folds, ..i }), .None => .None } }
     ..
 }
 
@@ -115,9 +164,9 @@ fn run(dir: str, plot: Plot, databases: Vec<str>, waits: Waits) -> (str, str, Pl
     let why = ""
     let keys = ""
     provide {
-        Linking(std.sync.Shared.share(p)), storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$dir/arc" }, storage.LocalStore { id: STORE, path: "$dir/${plot.to}" }]), compaction.FileLocks.Live(""), compaction.OpenJobs.Live, Operations.Live, Stuck(std.sync.Shared.share(p)),
-        ingest.FlushStore.Hot, ingest.Schemas.Off, ingest.FlushEvents.Ignore, storage.NameTime.Live, wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}),
-        Arriving(std.sync.Shared.share(p)), Waiting(std.sync.Shared.share(p)), Copying(std.sync.Shared.share(p)),
+        Linking(std.sync.Shared.share(p)), storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$dir/arc" }, storage.LocalStore { id: STORE, path: "$dir/${plot.to}" }]), compaction.FileLocks.Live(""), compaction.OpenJobs.Live, Operations.Live, Needed.Live, Stuck(std.sync.Shared.share(p)),
+        ingest.FlushStore.Hot, ingest.Schemas.Off, Behind, ingest.FlushEvents.Ignore, storage.NameTime.Live, wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}),
+        Arriving(std.sync.Shared.share(p)), Waiting(std.sync.Shared.share(p)), Far(std.sync.Shared.share(p)), Storage.KeptForBackup, Copying(std.sync.Shared.share(p)),
     } {
         data("$DAY/old.parquet", 3)?
         data("t/net/2026/03/01/c.parquet", 5)?
@@ -148,6 +197,7 @@ fn run(dir: str, plot: Plot, databases: Vec<str>, waits: Waits) -> (str, str, Pl
             stopper.join_ok()
         }
         assert !is_held()
+        if Operations.progress() is .Some(done) && done.put_aside is .Some(a) { p.with_mutex { mut s => s.away = a.clone() } }
         let all = storage.Storage.list_keys(STORE, "")?
         for k in storage.Storage.list_staged(STORE, "")? { all.push("${k.path}(part)") }
         keys = std.text.join(all.map({ k => k.replace("$ID/", "") }), " ")
@@ -169,7 +219,61 @@ test "a backup has the rows of one moment, and the anchors that know their colum
             assert why == ""
             // Three flushes until the log had no old rows. The fourth comes after the files were chosen; the anchor is its.
             assert keys == "data/_schema/s/cpu.parquet data/$DAY/f1.parquet data/$DAY/f2.parquet data/$DAY/f3.parquet data/$DAY/old.parquet data/t/net/2026/03/01/c.parquet index.json manifest-files.json manifest.json | 6 files 48 bytes 1 anchors 0 parked"
-            assert p.flushes == 4 && p.held == if links { "------" } else { "hhhhhh" }
+            assert p.anchors == 1 && p.flushes == 4 && p.held == if links { "------" } else { "hhhhhh" }
+        }
+    }
+}
+
+test "a backup of data in an object store has what was deleted while it was made" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        let (why, keys, p) = run(tmp.path(), Plot { far: true }, [], Waits {})?
+        assert why == ""
+        assert keys == "data/_schema/s/cpu.parquet data/$DAY/f1.parquet data/$DAY/old.parquet data/t/net/2026/03/01/c.parquet index.json manifest-files.json manifest.json | 4 files 21 bytes 1 anchors 0 parked"
+        // The anchor of the second flush, and not the one that came after the delete.
+        assert std.sys.Fs.read("${tmp.path()}/b/$ID/data/_schema/s/cpu.parquet")? == [9u8, 9]
+        // Nobody waited (an anchor that is deleted while it is read is read again), and those that were being read when they were deleted count too.
+        assert p.anchors == 1 && p.held.len() >= 4 && !p.held.contains("h") && p.emptied && p.away.lost is .None
+        assert p.away.files > 0 && p.away.files <= 4 && p.away.bytes > 0 && p.away.bytes <= 21
+
+        // The files are deleted all the same.
+        let (failed, left, q) = run("${tmp.path()}/2", Plot { far: true, no_copy: true }, [], Waits {})?
+        assert failed.contains(" was deleted before it was copied, and could not be put aside: no right to copy") && left == "" && q.emptied
+    }
+}
+
+test "a backup does not ask again for files that are held until the next start" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for far in [true, false] {
+            let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+            defer tmp.close() ?? ()
+            let p: std.sync.Shared<std.sync.Mutex<Plot>> = std.sync.Shared.new_mutex(Plot { far })
+            defer std.sync.Shared.release_mutex(move p)
+            provide { storage.Storage.Local(stores(tmp.path())), compaction.FileLocks.Live("") } { provide { Far(std.sync.Shared.share(p)) } {
+                compaction.FileLocks.keep(compaction.FileLocks.hold("", std.time.seconds(1))?, "a restore was not finished")
+                let end = std.sys.Clock.now() + 3_600_000_000_000
+                // Had it gone on asking, the message would be the one about time.
+                let why = match move (try hold_files(Waits { hold: std.time.millis(50), far_hold: std.time.seconds(3) }, end)) {
+                    .Ok(hold) => { compaction.FileLocks.release(move hold); "" },
+                    .Err(CannotBackUp { text }) => text.clone(),
+                }
+                assert why == "no backup can be made until Arc is started again: a restore was not finished"
+            } }
+        }
+    }
+}
+
+test "files that the destination would take for one fail the backup" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+        defer tmp.close() ?? ()
+        for folds in [true, false] {
+            provide { storage.Storage.Local(stores(tmp.path())) } { provide { Folding(folds) } {
+                let files: Vec<Source> = [Source { from: "", path: k.clone(), size: .None } for k in ["_schema/s/CPU.parquet", "_schema/s/cpu.parquet"]]
+                let why = match try check_kept_apart(files) { .Ok(_) => "", .Err(e) => e.text.clone() }
+                assert why == if folds { "the backup has both _schema/s/CPU.parquet and _schema/s/cpu.parquet, and this file system does not tell them apart (backup.local_path)" } else { "" }
+            } }
         }
     }
 }
@@ -324,13 +428,13 @@ test "rows of a continuous query that wait are published first, or the backup fa
 
 test "a note that cannot be removed does not keep a backup going for ever" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
-        // On a busy machine 200 ms can be over before it gets to the note.
-        for (note_stays, limit) in [(2u64, 60_000i64), (1_000_000, 60_000), (1_000_000, 200)] {
+        // The third ends by the limit of the whole backup. A busy machine must get through the first try in that time.
+        for (note_stays, limit, runs) in [(2u64, 60_000i64, 60_000i64), (1_000_000, 60_000, 1200), (1_000_000, 2000, 60_000)] {
             let tmp = std.test.TempDir.with_prefix("arc-backup-")?
             defer tmp.close() ?? ()
             files_beside(tmp.path())?
-            let (why, _, p) = run(tmp.path(), Plot { note_stays, db: "arc.db", limit: std.time.millis(limit) }, [], Waits { runs: std.time.millis(if note_stays == 2 { 60_000 } else { 1200 }) })?
-            assert if note_stays == 2 { why == "" && p.tries == 3 } else { why.starts_with("a run of a continuous query is published, but its note in arc.db cannot be removed; the log says why. ") || limit == 200 && why.contains("longer than backup.operation_timeout") }
+            let (why, _, p) = run(tmp.path(), Plot { note_stays, db: "arc.db", limit: std.time.millis(limit) }, [], Waits { runs: std.time.millis(runs) })?
+            assert if note_stays == 2 { why == "" && p.tries == 3 } else { why.starts_with("a run of a continuous query is published, but its note in arc.db cannot be removed; the log says why. ") }
             assert p.looks < 12
         }
     }
@@ -395,9 +499,11 @@ test "columns that wait for their anchor are written before it is taken" {
             let before = storage.Storage.read(.Hot, "_schema/s/cpu.parquet")?
             assert ingest.says_complete(before)
             settle_anchors(anchor, std.time.seconds(0), u64.MAX)?
+            assert ingest.Schemas.unsaved().is_empty()
             bad.with_mutex { mut b => b = true }
             store_file(2, ["a", "b"])?
             let why = match try settle_anchors(anchor, std.time.millis(200), u64.MAX) { .Ok(_) => "", .Err(e) => e.text.clone() }
+            assert ingest.Schemas.unsaved() == ["s/cpu"]
             assert why == "the columns of s/cpu could not be written to _schema/s/cpu.parquet. The log says why"
             assert storage.Storage.read(.Hot, "_schema/s/cpu.parquet")? == before
             bad.with_mutex { mut b => b = false }

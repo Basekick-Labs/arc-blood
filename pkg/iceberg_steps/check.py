@@ -138,7 +138,8 @@ class Table:
         self.numbers(what, now)
         # (name, DuckDB's query, PyIceberg's filter, which rows)
         filters = [
-            ("time", f"SELECT * FROM {scan} WHERE time >= TIMESTAMPTZ '2023-11-15 00:00:00+00'", "time >= '2023-11-15T00:00:00+00:00'", lambda r: r["time"] >= dt.datetime(2023, 11, 15, tzinfo=UTC)),
+            ("time", f"SELECT * FROM {scan} WHERE time >= TIMESTAMPTZ '2023-11-15 00:00:00+00'", "time >= '2023-11-15T00:00:00+00:00'", lambda r: r["time"] is not None and r["time"] >= dt.datetime(2023, 11, 15, tzinfo=UTC)),
+            ("no time", f"SELECT * FROM {scan} WHERE time IS NULL", "time is null", lambda r: r["time"] is None),
             ("host", f"SELECT * FROM {scan} WHERE host = '{LONG}'", f"host = '{LONG}'", lambda r: r["host"] == LONG),
             ("n", f"SELECT * FROM {scan} WHERE n < 0", "n < 0", lambda r: r["n"] is not None and r["n"] < 0),
             ("price", f"SELECT * FROM {scan} WHERE price < 0", "price < 0", lambda r: r["price"] is not None and r["price"] < 0),
@@ -231,6 +232,15 @@ def run(root, keep):
     # Each column has its smallest and largest value in another row group than the first.
     groups = [row(20, 5, "m"), row(20, 9, "zz", n=90, i=90, ok=True, d=dt.date(2030, 1, 1), price=D("77.0001"), raw=b"\xff\xff", wall=dt.datetime(2030, 1, 1), cents=D("99999999.99")), row(20, 1, "\t", v=-9.0, n=-90, i=-90, ok=False, d=dt.date(1950, 1, 1), price=D("-999999999999.0001"), raw=b"", wall=dt.datetime(1950, 1, 1), cents=D("-99999999.99")), row(20, 6, "n")]
     t.commit("several row groups", [t.file("groups", groups, row_group_size=1)])
+    # Files without a single day, in the partition without fields.
+    days = t.file("days", [row(0, 7, "two"), row(1, 7, "days", n=-77)])
+    t.commit("rows of two days", [days])
+    times = t.file("times", [row(1, 8, "some"), dict(row(1, 8, "none"), time=None)])
+    t.commit("a row without a time, and a good file", [times, t.file("good", [row(1, 9, "good")])])
+    t.commit("no statistics", [t.file("nothing", [row(2, 9, "nothing known")], write_statistics=False)])
+    t.commit("one of them goes", [], [days])
+    for i in range(4):
+        t.commit(f"both kinds {i}", [t.file(f"two{i}", [row(i, 11, "x"), row(i + 1, 11, "y")]), t.file(f"one{i}", [row(i, 12, "z")])])
     t.commit("a table without rows", [], list(t.live))
     t.commit("rows again", [t.file("last", [row(9, 0, LONG)])])
     return t.checked
