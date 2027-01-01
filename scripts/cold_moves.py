@@ -340,15 +340,16 @@ def swaps(a):
             e = next((e for e in a.lists()['m/swap']['files'] if e['state'] == 'cold'), None)
             if e:
                 assert e['etag'], e; path = '/%s/%s/m/swap/%s-%s.parquet' % (BUCKET, PREFIX, e['key'][:-8], e['tag']); body = store.call('GET', path)[1]; assert len(body) == e['size']
-                assert store.call('PUT', path, body[:200] + bytes([body[200] ^ 1]) + body[201:])[0] == 200; swapped.append((e, path))
+                assert store.call('PUT', path, body[:200] + bytes([body[200] ^ 1]) + body[201:])[0] == 200; swapped.append((e, path, body))
         return 'pass'
     proxy.plan = plan; status, text = a.migrate(); proxy.plan = None; assert status == 200 and swapped, text
-    e, path = swapped[0]; assert 'm/swap/' + e['key'] in a.hot() and a.count('swap') == GOOD and 'written again by somebody else' in a.said(), a.said()[-3000:]
+    e, path, good = swapped[0]; assert e['key'] not in [x['key'] for x in a.lists()['m/swap']['files']]; assert 'm/swap/' + e['key'] in a.hot() and a.count('swap') == GOOD and 'written again by somebody else' in a.said(), a.said()[-3000:]
     def paused(): return json.loads(a.ask('GET', '/api/v1/tiering/status')[1])['cold_files'].get('paused_tables')
     assert paused() == ['m/swap']; before = a.hot(); status, text = a.migrate(); assert status == 200 and a.hot() == before, (before, a.hot())
     status, text = a.ask('POST', '/api/v1/tiering/reconcile'); assert status == 200 and paused() is None, text
     until('all files to move', lambda: a.migrate()[0] == 200 and not a.hot(), 90)
-    # The next one has a new name.
+    # The next one has a new name, and the bytes from before.
+    x = next(x for x in a.lists()['m/swap']['files'] if x['key'] == e['key']); assert store.call('GET', '/%s/%s/m/swap/%s-%s.parquet' % (BUCKET, PREFIX, x['key'][:-8], x['tag']))[1] == good
     assert path[len('/%s/%s/' % (BUCKET, PREFIX)):] not in ['m/swap/%s-%s.parquet' % (x['key'][:-8], x['tag']) for x in a.lists()['m/swap']['files']]
     audit(a, ['swap'], 'an object was written again'); print('ok: an object that somebody writes again before the hot copy is gone', flush=True); return a
 

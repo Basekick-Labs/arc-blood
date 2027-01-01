@@ -30,6 +30,8 @@ struct RoundResult {
     candidates: i64 = 0
     moved: Moved = Moved {}
     timed_out: bool = false
+    /// They stay for now, because an object of their table was written again by somebody else. They are no candidates.
+    paused: i64 = 0
     /// Why it ended early.
     error: Option<str> = .None
 }
@@ -43,9 +45,9 @@ fn State.move_old(s: State, database: str, measurement: str, stop: || -> bool fr
     needs { Cold, FileColumns, storage.Storage, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, license.Gate, sql.Db, arc_metrics.Metrics, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { sql.Error } {
     let until = std.sys.Clock.now().saturating_add(s.settings.move_timeout_ns.to_u64())
     let wall = std.sys.Clock.wall()
-    let found = old_files(database, measurement, s.settings.hot_max_age_days, wall, MOST_MOVES)?
+    let found = old_files(database, measurement, s.settings.hot_max_age_days, wall, MOST_MOVES, s.work.mover.paused())?
     let files = found.files
-    let out = RoundResult { candidates: found.count }
+    let out = RoundResult { candidates: found.count, paused: found.paused }
     let size = or_default(s.settings.batch, 100, 1_000)
     let from: u64 = 0
     while from < files.len() {
@@ -58,6 +60,12 @@ fn State.move_old(s: State, database: str, measurement: str, stop: || -> bool fr
         let batch = still_old(files[from..to], s.settings.hot_max_age_days, wall)
         // The policy is another one now.
         out.candidates -= (to - from - batch.len()).to_i64()
+        // Since this round began.
+        let paused = s.work.mover.paused()
+        let n = batch.len()
+        batch = batch.filter({ f => !paused.any({ t => f.key.starts_with("$t/") }) })
+        out.candidates -= (n - batch.len()).to_i64()
+        out.paused += (n - batch.len()).to_i64()
         let end = try s.work.mover.move_files(batch, or_default(s.settings.workers, 4, 64), until, stop, mut out.moved)
         if end is .Err(e) {
             tell_no_owner("Files cannot be moved to cold storage now", e)
@@ -178,7 +186,7 @@ fn State.told_round(s: State, allowed: bool, stop: std.tasks.CancelToken)
     if allowed {
         match try s.move_old("", "", { => stop.is_cancelled() || std.tasks.scope_cancelled() }) {
             .Ok(r) => {
-                let fields: Vec<std.log.Field> = [.Int("migrated", r.moved.moved), .Int("errors", r.moved.failed), .Int("gone", r.moved.gone), .Int("not_attempted", r.left()), .Uint("duration_ms", (std.sys.Clock.now() - began) / 1_000_000)]
+                let fields: Vec<std.log.Field> = [.Int("migrated", r.moved.moved), .Int("errors", r.moved.failed), .Int("gone", r.moved.gone), .Int("not_attempted", r.left()), .Int("paused", r.paused), .Uint("duration_ms", (std.sys.Clock.now() - began) / 1_000_000)]
                 if r.timed_out { std.Log.warn("Migration cycle stopped at tiered_storage.migration_timeout; the next one goes on", fields) } else { std.Log.info("Migration cycle completed", fields) }
             }
             .Err(e) => std.Log.error("The files that are old enough to move cannot be listed", [.Str("error", std.text.show(e))]),
@@ -279,6 +287,9 @@ priv struct MoveDone {
     message: str
     migrated: i64
     not_attempted: i64
+    /// Files of tables that are paused, which are in none of the other numbers.
+    @std.Json(omit_empty)
+    paused: Option<i64>
     status: str
     timed_out: bool
 }
@@ -318,7 +329,7 @@ fn State.migrate_now(s: State, req: server.Request) -> server.Response
     std.Log.info("Manual migration triggered", [.Str("from_tier", asked.from_tier), .Str("to_tier", asked.to_tier), .Str("database", asked.database), .Str("measurement", asked.measurement), .Bool("dry_run", asked.dry_run)])
     if asked.dry_run {
         if !s.settings.moves { return failure(409, NO_COLD) }
-        let found = old_files(asked.database, asked.measurement, s.settings.hot_max_age_days, std.sys.Clock.wall(), 0) catch { e => return failed_move("Failed to preview migration", e) }
+        let found = old_files(asked.database, asked.measurement, s.settings.hot_max_age_days, std.sys.Clock.wall(), 0, s.work.mover.paused()) catch { e => return failed_move("Failed to preview migration", e) }
         return json(200, DryRun { from_tier: "hot", status: "dry_run", to_tier: "cold", total_bytes: found.bytes, would_migrate: found.count })
     }
     if !s.settings.moves { return failed_text("Failed to trigger migration", NO_COLD) }
@@ -329,7 +340,8 @@ fn State.migrate_now(s: State, req: server.Request) -> server.Response
     let left = r.left()
     if r.error is .Some(why) && r.moved.moved == 0 { return json(503, Said { error: OFF, message: "$why. Files stay hot" }) }
     let (status, message) = if left == 0 { ("completed", "Migration completed") } else if r.timed_out { ("incomplete", "Migration stopped at tiered_storage.migration_timeout; run it again to move the files not attempted") } else { ("incomplete", "Migration stopped before every file was attempted; run it again to move the rest") }
-    json(200, MoveDone { candidates: r.candidates, error: r.error, errors: r.moved.failed, gone: r.moved.gone, kept_hot_copies: s.hot_copies(), message: message.clone(), migrated: r.moved.moved, not_attempted: left, status: status.clone(), timed_out: r.timed_out })
+    if r.paused > 0 { message = "$message. ${r.paused} files of paused tables stay hot for up to a day, because somebody else has written an object of each of these tables again: cold_files.paused_tables in GET /api/v1/tiering/status names them, and POST /api/v1/tiering/reconcile ends the pause" }
+    json(200, MoveDone { candidates: r.candidates, error: r.error, errors: r.moved.failed, gone: r.moved.gone, kept_hot_copies: s.hot_copies(), message: message.clone(), migrated: r.moved.moved, not_attempted: left, paused: if r.paused > 0 { .Some(r.paused) } else { .None }, status: status.clone(), timed_out: r.timed_out })
 }
 
 /// How many hot files are left that do not count any more.
@@ -384,8 +396,10 @@ fn State.reconcile_now(s: State, req: server.Request) -> server.Response
         s.work.untidy.store(true, .SeqCst)
     }
     let (found, deleted) = (s.work.mover.found.load(.SeqCst), s.work.mover.deleted.load(.SeqCst))
+    let done = try s.finish_all({ => req.cancel.server_stopping() })
+    // That can find the next such object, and the operator has asked for all of them.
     s.work.mover.end_pauses()
-    let errors = s.finish_all({ => req.cancel.server_stopping() }) catch { e => return s.no_store(e) }
+    let errors = match done { .Ok(n) => n, .Err(e) => return s.no_store(e) }
     if req.cancel.server_stopping() { return s.no_store(NotOwner.Later("the server is stopping")) }
     found = s.work.mover.found.load(.SeqCst) - found
     deleted = s.work.mover.deleted.load(.SeqCst) - deleted
