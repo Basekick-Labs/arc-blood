@@ -127,7 +127,7 @@ test "a run stores every row of a large result, and one that is cancelled stores
         stop.cancel(.ClientGone)
         provide {
             storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}), compaction.OpenJobs.None, lifecycle.RowSink.InStorage(""), compaction.FileLocks.Live(""),
-            compaction.Readers.None, query.Anchors.Stored(false), lifecycle.Aggregations.DuckDb(db), lifecycle.RunSlots.Live,
+            compaction.Readers.None, query.Anchors.Stored(false), lifecycle.Aggregations.DuckDb(db), lifecycle.RunSlots.Live, lifecycle.Writers.None,
         } {
             lifecycle.migrate(lifecycle.Settings { retention: false, continuous_queries: true, max_sql_length: 1000 })?
             let _ = sql.exec("INSERT INTO continuous_queries (name, database, source_measurement, destination_measurement, query, interval, is_active) VALUES ('q', 'd', 'src', 'out', 'SELECT time, v, host FROM d.src WHERE time >= {start_time} AND time < {end_time}', '1h', 1)", [])?
@@ -140,6 +140,43 @@ test "a run stores every row of a large result, and one that is cancelled stores
                 match try lifecycle.run_continuous_query(1, window, "x-", 1000, go) { .Ok(r) => { assert r.records == 7000 }, .Err(e) => { assert e.text == "" } }
                 let sums = "SELECT count(*) || ' ' || sum(v) || ' ' || count(host) || ' ' || sum(hash(time, v, host))::VARCHAR FROM read_parquet"
                 assert summed(db, "$sums('$root/d/out/**/*.parquet')") == summed(db, "$sums('$root/d/src/**/*.parquet')")
+            }
+        }
+    }
+}
+
+test "a run up to now counts the rows that were in memory when it began" {
+    provide { std.sys.Host, duckdb.Native, std.tasks.PoolTasks, std.Log.Null, storage.NameTime.Live, ingest.FlushEvents.Ignore, arc_metrics.Metrics.Live } {
+        for early in [true, false] {
+            let tmp = std.test.TempDir.with_prefix("arc-cq-")?
+            defer tmp.close() ?? ()
+            let root = tmp.path()
+            let db = query.open_database(query.Settings { max_connections: 2, memory_limit: "1GB", thread_count: 2, temp_directory: "$root/spill", directories: [root.clone()] })?
+            defer duckdb.close(db)
+            let go = server.Cancel.new()
+            defer go.release()
+            provide {
+                sql.sqlite.Memory, storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off,
+                // By themselves the rows would stay in memory for an hour.
+                ingest.Buffer.Live(ingest.BufferOptions { early_flushes: early, max_buffer_age_ms: 3_600_000 }), compaction.OpenJobs.None, lifecycle.RowSink.InStorage(""), compaction.FileLocks.Live(""),
+                compaction.Readers.None, query.Anchors.Stored(false), lifecycle.Aggregations.DuckDb(db), lifecycle.RunSlots.Live, lifecycle.Writers.OfBuffer,
+            } {
+                lifecycle.migrate(lifecycle.Settings { retention: false, continuous_queries: true, max_sql_length: 1000 })?
+                let _ = sql.exec("INSERT INTO continuous_queries (name, database, source_measurement, destination_measurement, query, interval, is_active) VALUES ('q', 'd', 'm', 'out', 'SELECT v FROM d.m WHERE time >= {start_time} AND time < {end_time}', '1h', 1)", [])?
+                scope {
+                    let workers = fork { ingest.run_background() }
+                    defer workers.cancel()
+                    // A minute ago, so in the window.
+                    let at = std.sys.Clock.wall().ns - 60_000_000_000
+                    for i: i64 in 0..3 { write_line("d", "m v=$i ${at + i}") }
+                    assert storage.Storage.list_keys(.Hot, "d/m/")?.is_empty()
+                    let r = try lifecycle.run_continuous_query(1, lifecycle.RunRequest { scheduled: true }, "x-", 1000, go)
+                    let end = match r { .Ok(r) => "${r.records} rows", .Err(e) => e.text.clone() }
+                    if early { assert end == "3 rows" } else {
+                        assert end == "execution skipped: rows of the source are not in files yet: the server does not store rows on request"
+                        assert sql.scalar<i64>("SELECT count(*) FROM continuous_queries WHERE last_processed_time IS NULL", [])? == 1
+                    }
+                }
             }
         }
     }

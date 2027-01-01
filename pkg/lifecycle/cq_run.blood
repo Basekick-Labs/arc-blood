@@ -6,6 +6,8 @@ const RUN_NS: u64 = 600_000_000_000
 const FILES_WAIT: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
 /// A run that waits for files looks this often whether it was cancelled.
 const LOOK_AT_CANCEL_NS: i64 = 5_000_000_000
+/// How long a run waits until the rows of its source that were accepted before it are in files.
+const STORED_WAIT_NS: u64 = 30_000_000_000
 /// How far ahead of the clock the end of a run may lie.
 const AHEAD_S: i64 = 60
 
@@ -110,7 +112,7 @@ pub struct RunReport {
 /// also ends it later, and the next start does the rest.
 /// Go Arc: `handleExecute` and `ExecuteCQ`.
 pub fn run_continuous_query(id: i64, r: RunRequest, prefix: str, max_sql_length: u64, cancel: server.Cancel) -> RunReport
-    needs { sql.Db, Aggregations, RunSlots, RowSink, compaction.FileLocks, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Random } fails { NoRun }
+    needs { sql.Db, Aggregations, RunSlots, RowSink, Writers, compaction.FileLocks, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Random } fails { NoRun }
 {
     let deadline = std.sys.Clock.now() + RUN_NS
     let _ = known_query(id)?
@@ -131,7 +133,7 @@ fn known_query(id: i64) -> ContinuousQuery needs { sql.Db, std.Log } fails { NoR
 fn bad_request(text: str) -> NoRun { NoRun { status: 400, text: text.clone() } }
 
 fn run_window(id: i64, r: RunRequest, prefix: str, max_sql_length: u64, deadline: u64, cancel: server.Cancel) -> RunReport
-    needs { sql.Db, Aggregations, RowSink, compaction.FileLocks, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Random } fails { NoRun }
+    needs { sql.Db, Aggregations, RowSink, Writers, compaction.FileLocks, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Random } fails { NoRun }
 {
     let began = std.sys.Clock.now()
     // Again, because a run that this one waited for has moved the watermark.
@@ -171,7 +173,7 @@ fn run_window(id: i64, r: RunRequest, prefix: str, max_sql_length: u64, deadline
     }
 
     let done = try {
-        let found = compute_rows(q, report.statement, start, max_sql_length, deadline, cancel)?
+        let found = compute_rows(q, report.statement, start, asked_end.is_empty(), max_sql_length, deadline, cancel)?
         report.records = found.rows.to_i64()
         store_run(mut report, move found.batch, began, cancel)?
         report.records
@@ -183,6 +185,11 @@ fn run_window(id: i64, r: RunRequest, prefix: str, max_sql_length: u64, deadline
             .Err(.Failed { why }) if is_ending(cancel) => .Some(why.clone()),
             _ => .None,
         }
+        if done is .Err(.NotStored { why }) {
+            // Rows are at stake, so the history has it, but once: with a short interval it would have nothing else.
+            if last_failure(q.id) != why { note_failure(report, why) }
+            refused = .Some("execution skipped: $why")
+        }
         if refused is .Some(text) { fail NoRun { status: 503, text } }
     }
     match done {
@@ -191,6 +198,11 @@ fn run_window(id: i64, r: RunRequest, prefix: str, max_sql_length: u64, deadline
             report
         }
         .Err(.Skipped { why }) => {
+            std.Log.warn("Continuous query run skipped; the next run covers the window", [.Str("query_name", q.name), .Str("reason", why)])
+            fail NoRun { status: 503, text: "execution skipped: $why" }
+        }
+        .Err(.NotStored { why }) => {
+            note_failure(report, why)
             std.Log.warn("Continuous query run skipped; the next run covers the window", [.Str("query_name", q.name), .Str("reason", why)])
             fail NoRun { status: 503, text: "execution skipped: $why" }
         }
@@ -230,6 +242,8 @@ fn random_hex() -> str needs { std.sys.Random } {
 enum RunError {
     /// Nothing was tried, and the history does not have it.
     Skipped { why: str },
+    /// Rows of the source that were accepted before the run are not in files yet. The window stays for the next run.
+    NotStored { why: str },
     /// The server takes no rows now.
     Refused { why: str, retry: Retry },
     Failed { why: str },
@@ -241,8 +255,9 @@ enum RunError {
 
 struct FoundRows { rows: u64, batch: Option<ingest.Batch> }
 
-fn compute_rows(q: ContinuousQuery, statement: str, start: GoTime, max_sql_length: u64, deadline: u64, cancel: server.Cancel) -> FoundRows
-    needs { Aggregations, RowSink, query.Anchors, storage.Storage, std.Log, std.sys.Clock } fails { RunError }
+/// `to_now`: the window ends now, so rows of it can still be in memory.
+fn compute_rows(q: ContinuousQuery, statement: str, start: GoTime, to_now: bool, max_sql_length: u64, deadline: u64, cancel: server.Cancel) -> FoundRows
+    needs { Aggregations, RowSink, Writers, query.Anchors, storage.Storage, std.Log, std.sys.Clock } fails { RunError }
 {
     // The definition is a row that outlives the request that wrote it, and other programs can write the file.
     // The times in place of the placeholders do not count, as when it was checked then.
@@ -258,6 +273,12 @@ fn compute_rows(q: ContinuousQuery, statement: str, start: GoTime, max_sql_lengt
     }
     if !gocompat.is_measurement_name(std.bytes.of_str(q.destination_measurement)) {
         fail RunError.Failed { why: "stored continuous-query definition ${quoted(q.name)} has an invalid destination measurement name: ${quoted(q.destination_measurement)}" }
+    }
+    // The end of the window is fixed by now, and the run reads files only. Before the plan, because storing them can add columns.
+    if to_now {
+        Writers.store(q.database, q.source_measurement, STORED_WAIT_NS, cancel) catch {
+            Unsealed { text } => if is_ending(cancel) { fail RunError.Failed { why: ended_by(cancel) } } else { fail RunError.NotStored { why: "rows of the source are not in files yet: $text" } }
+        }
     }
     let planned = query.stored_tables(arc_sql.source_plan(sql, q.database, q.source_measurement)) catch { e =>
         fail RunError.Failed { why: "continuous query ${quoted(q.name)} has an unusable source: ${e.text}" }
@@ -479,6 +500,16 @@ fn note_failure(r: RunReport, why: str) needs { sql.Db, std.Log } {
     } }
 }
 
+@derive(sql.Row)
+struct LastRun { status: str, why: Option<str> }
+
+/// Why the latest run in the history failed, or "" when it did not.
+fn last_failure(id: i64) -> str needs { sql.Db } {
+    let rows = sql.query_as<LastRun>("SELECT status, error_message AS why FROM continuous_query_executions WHERE query_id = ? ORDER BY id DESC LIMIT 1", [.Int(id)]) ?? return ""
+    for r in rows { if r.status == "failed" && r.why is .Some(why) { return why.clone() } }
+    ""
+}
+
 @derive(std.Json)
 struct RunAnswer {
     query_id: i64
@@ -497,7 +528,7 @@ struct RunAnswer {
 
 /// POST /api/v1/continuous_queries/{id}/execute
 fn execute_query(id_text: str, content_type: str, body: [u8], max_sql_length: u64, cancel: server.Cancel) -> server.Response
-    needs { sql.Db, Aggregations, RunSlots, RowSink, compaction.FileLocks, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Random }
+    needs { sql.Db, Aggregations, RunSlots, RowSink, Writers, compaction.FileLocks, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Random }
 {
     let .Some(id) = atoi(id_text) else { return error_answer(400, BAD_QUERY_ID) }
     let fields = [
