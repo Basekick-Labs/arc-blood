@@ -220,7 +220,7 @@ resident size of the server in three runs each:
 | 10 GB | 3.2 GB | not measured with the rule below |
 
 glibc keeps up to eight heaps for each processor, and memory that is free in one of them is of no use to a thread with another. The server
-lets it keep one for each processor, with less than 8 GB of memory at most one for each GB, and always two. The memory is that of the
+lets it keep one for each processor, with less than 8 GB of memory at most one for each GB, and always two. A quota of the control group counts like fewer processors. The memory is that of the
 machine, or the limit of the control group or of one above it when that is lower. `MALLOC_ARENA_MAX` or `GLIBC_TUNABLES` with a number goes
 before that. The log says at the start what was chosen and why: `Heaps of the C library`, where `limit` 0 is none of ours.
 

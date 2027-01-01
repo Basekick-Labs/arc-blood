@@ -117,11 +117,16 @@ kept = http.client.HTTPConnection('127.0.0.1', port, timeout=120)
 # Fills the 32 MB, and then more writes wait at once than the server has workers (24 with these settings).
 for turn in range(4):
     threads, got = writers(next_row, WRITERS); next_row += WRITERS
-    time.sleep(0.2); worst = 0
+    time.sleep(0.2)
     s, body, t = again(kept, 'POST', '/api/v1/delete', json.dumps({'database': 'rows', 'measurement': 'gone%d' % turn, 'where': 'v = 1', 'confirm': True}), JSON)
     assert s == 200 and json.loads(body)['deleted_count'] == 1, (s, body)
     s, body, whole = again(kept, 'DELETE', '/api/v1/databases/whole%d?confirm=true' % turn); assert s == 200, (s, body)
     deletes = max(t, whole)
+    # Writes to a database whose files the store takes are not slowed down.
+    others = [again(kept, 'POST', '/api/v1/write/line-protocol', 'cpu v=%di %d' % (n, 1_700_000_000_000_000_000 + n), {'x-arc-database': 'good'}) for n in range(20)]
+    assert {s for s, _, _ in others} == {204}, others
+    worst = max(t for _, _, t in others)
+    assert worst < 0.5, others
     if turn == 3: assert len(got) < WRITERS, 'the deletes came after the writes'
     while any(t.is_alive() for t in threads):
         for s, body, t in (again(kept, 'GET', '/health'), again(kept, 'POST', '/api/v1/query', '{"sql": "SELECT 1"}', JSON), again(kept, 'GET', '/api/v1/databases/none')): worst = max(worst, t); assert s in (200, 404), (s, body)
@@ -134,7 +139,7 @@ for turn in range(4):
     # By then all of them meet a full buffer.
     if turn == 3: assert late == WRITERS, late
 threads, got = writers(next_row, 40); next_row += 40
-all_taken(kept, next_row * 500 + 8)
+all_taken(kept, next_row * 500 + 8 + 4 * 20)
 assert len(got) < 40, 'nobody waits'
 kept.close()
 began = time.monotonic(); live.send_signal(signal.SIGTERM)

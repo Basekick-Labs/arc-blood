@@ -25,10 +25,11 @@ pub linear struct Turn {
     /// Of the write, when it came that far. `part`: only some of its rows were taken.
     priv rows: u64
     priv part: bool
+    priv database: str
 }
 
 /// For a write that does not wait.
-pub fn Turn.none() -> Turn { Turn { asks: false, watch: .None, rows: 0, part: false } }
+pub fn Turn.none() -> Turn { Turn { asks: false, watch: .None, rows: 0, part: false, database: "" } }
 
 /// The end of a turn that did not take a place.
 fn Turn.drop(move t: Turn) {
@@ -91,6 +92,8 @@ pub layer Waiting.OfBuffer(o: WaitOptions): Waiting needs { Buffer, arc_metrics.
     defer end_paced(move paced)
     let places: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let stopped: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+    // 1 while there is a task that sends late answers.
+    let sending: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
 
     fn begin(req: server.Request) -> Result<bool, str> { asks_to_wait(req, o.enabled) }
 
@@ -107,8 +110,8 @@ pub layer Waiting.OfBuffer(o: WaitOptions): Waiting needs { Buffer, arc_metrics.
     }
 
     fn end(mut req: server.Request, move t: Turn, move r: server.Response) -> server.Response {
-        let Turn { watch, rows, part, .. } = move t
-        let .Some(w) = move watch else { return slowed(mut req, move r, paced, stopped, o.pace_ns) }
+        let Turn { watch, rows, part, database, .. } = move t
+        let .Some(w) = move watch else { return slowed(mut req, move database, move r, paced, stopped, sending, o.pace_ns) }
         if r.status != 204 {
             give_place(places, move w)
             if part {
@@ -149,7 +152,11 @@ pub layer Waiting.OfBuffer(o: WaitOptions): Waiting needs { Buffer, arc_metrics.
 
     fn run_background(stop: std.tasks.CancelToken) {
         scope {
-            let late = fork { answer_late(paced, stopped, stop) }
+            let late = fork {
+                sending.store(1, .Release)
+                answer_late(paced, stopped, stop)
+                sending.store(0, .Release)
+            }
             if o.enabled { answer_waiting(inbox, places, stopped, o, stop) }
             late.join_ok()
         }
@@ -189,15 +196,17 @@ priv fn answer_waiting(inbox: std.sync.Channel<WaitingWrite>, places: std.sync.A
 }
 
 /// The answer of a write whose rows are taken, and when it has to be sent at the latest.
-priv linear struct LateAnswer { later: server.Later, answer: server.Response, end: u64 }
+priv linear struct LateAnswer { later: server.Later, answer: server.Response, database: str, end: u64 }
 
-/// Holds the answer of a write back while the buffer holds too much: most clients send their next write only after it. The
-/// rows are taken already, so nothing is refused for that, and a client that leaves changes nothing. It costs no worker.
-priv fn slowed(mut req: server.Request, move r: server.Response, paced: std.sync.Channel<LateAnswer>, stopped: std.sync.Atomic<u32>, most: u64) -> server.Response needs { Buffer } {
-    if most == 0 || r.status >= 300 || stopped.load(.Acquire) != 0 || Buffer.await_pace(0) { return r }
+/// Holds the answer of a write back while storage has too much to take, and much of it from this database: most clients send their next
+/// write only after it. The rows are taken already, so nothing is refused for that, and a client that leaves changes nothing. It costs no worker.
+priv fn slowed(mut req: server.Request, move database: str, move r: server.Response, paced: std.sync.Channel<LateAnswer>, stopped: std.sync.Atomic<u32>, sending: std.sync.Atomic<u32>, most: u64) -> server.Response needs { Buffer } {
+    if most == 0 || r.status >= 300 || stopped.load(.Acquire) != 0 || Buffer.await_pace([database.clone()], 0)[0] { return r }
+    // At a start under load the task that would send it may not run yet.
+    if sending.load(.Acquire) == 0 { return r }
     let .Some(later) = req.later() else { return r }
     let end = std.u64.saturating_add(std.sync.wait_clock_ns(), most)
-    match paced.try_send(LateAnswer { later: move later, answer: move r, end }) {
+    match paced.try_send(LateAnswer { later: move later, answer: move r, database: move database, end }) {
         .Ok(_) => {}
         .Err(.Full { item }) | .Err(.Closed { item }) => send_late(move item)
     }
@@ -212,15 +221,33 @@ priv fn send_late(move x: LateAnswer) {
 
 priv fn end_paced(move c: std.sync.Channel<LateAnswer>) { c.close_drain { move x => send_late(move x) } }
 
-/// Sends the late answers, in the order of their writes.
+/// Sends the late answers: each as soon as its database is not slowed down, or at its end.
 priv fn answer_late(paced: std.sync.Channel<LateAnswer>, stopped: std.sync.Atomic<u32>, stop: std.tasks.CancelToken) needs { Buffer, std.tasks.Tasks } {
+    let waiting = Vec.new_linear<LateAnswer>()
     while !stop.is_cancelled() {
-        let .Ok(x) = paced.recv_timeout(IDLE_WAITERS_NS) else { continue }
-        while !stop.is_cancelled() && stopped.load(.Acquire) == 0 && std.sync.wait_clock_ns() < x.end {
-            if Buffer.await_pace(std.num.min(x.end, std.sync.wait_clock_ns() + LOOK_AT_WAITERS_NS)) { break }
+        if waiting.is_empty() { if paced.recv_timeout(IDLE_WAITERS_NS) is .Ok(x) { waiting.push_linear(move x) } else { continue } }
+        while paced.try_recv() is .Ok(x) { waiting.push_linear(move x) }
+        // Mostly all are for one database: neighbours share a place here.
+        let databases: Vec<str> = []
+        let places: Vec<u64> = []
+        let until = std.sync.wait_clock_ns() + LOOK_AT_WAITERS_NS
+        for i in 0..waiting.len() {
+            if databases.is_empty() || databases[databases.len() - 1] != waiting[i].database { databases.push(waiting[i].database.clone()) }
+            places.push(databases.len() - 1)
+            until = std.num.min(until, waiting[i].end)
         }
-        send_late(move x)
+        let halted = stopped.load(.Acquire) != 0
+        let free = Buffer.await_pace(databases, if halted { 0 } else { until })
+        let now = std.sync.wait_clock_ns()
+        let rest = Vec.new_linear<LateAnswer>()
+        let i: u64 = 0
+        Vec.drain_with(std.mem.replace(mut waiting, Vec.new_linear<LateAnswer>())) { move x =>
+            if halted || free[places[i]] || now >= x.end { send_late(move x) } else { rest.push_linear(move x) }
+            i += 1
+        }
+        Vec.drain_with(std.mem.replace(mut waiting, move rest)) { move x => send_late(move x) }
     }
+    Vec.drain_with(move waiting) { move x => send_late(move x) }
 }
 
 /// On object storage nothing is stored before its time for a write: its answer would be the same.
