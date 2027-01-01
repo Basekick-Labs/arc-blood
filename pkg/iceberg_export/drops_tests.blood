@@ -334,3 +334,159 @@ test "a database with a dot in its name, also after a restart" {
         } }
     }
 }
+
+test "an older drop that begins again during a repeated delete" {
+    let at = std.sync.Shared.new_atomic(1u64)
+    defer std.sync.Shared.release_atomic(move at)
+    let (full, stuck) = (std.sync.Shared.new_atomic(false), std.sync.Shared.new_atomic(false))
+    defer { std.sync.Shared.release_atomic(move full); std.sync.Shared.release_atomic(move stuck) }
+    provide {
+        std.sys.MemFs, Quick(at), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, Queue.Live(std.time.millis(0), std.time.millis(300_000)), Chores.Live,
+    } { provide { CatalogFails("INSERT INTO arc_iceberg_drops", full), Undeletable(".metadata.json", stuck) } { provide { Drops.Live(Tables {}) } {
+        iceberg.create_catalog()?
+        let s = Tables {}
+        put_file("db/a/2026/01/01/00/x.parquet")?
+        assert compare_all(s)? == 1 && work_all(s) == 1
+        full.with({ f => f.store(true, .SeqCst) })
+        let one = Drops.look("db")
+        assert Drops.dropping(one) is .Some(_)
+        Drops.dropped(one)
+        full.with({ f => f.store(false, .SeqCst) })
+        stuck.with({ f => f.store(true, .SeqCst) })
+        let two = Drops.look("db")
+        assert Drops.dropping(two) is .None
+        // The data is being deleted; the background task looks at the first drop.
+        assert Drops.work()
+        Drops.dropped(two)
+        stuck.with({ f => f.store(false, .SeqCst) })
+        let _ = at.with({ a => a.fetch_add(MINUTE, .AcqRel) })
+        let _ = work_drops()
+        let left = iceberg.drops()?.len()
+        let files = there("db")
+        let _ = at.with({ a => a.fetch_add(MINUTE, .AcqRel) })
+        let _ = work_all(s)
+        let health = [x.why.clone() for x in Queue.states()]
+        assert Drops.unfinished().is_empty()
+        assert !Queue.must_stop("db/a/")
+        assert std.text.join(health, "|") == ""
+        assert files == "0 "
+        assert left == 0
+    } } }
+}
+
+test "a table that stays in the old place of the warehouse is said so" {
+    let stuck = std.sync.Shared.new_atomic(true)
+    defer std.sync.Shared.release_atomic(move stuck)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, Queue.Live(std.time.millis(0), std.time.millis(300_000)), Chores.Live,
+    } { provide { Undeletable("version-hint.text", stuck) } {
+        iceberg.create_catalog()?
+        put_file("db/a/2026/01/01/00/x.parquet")?
+        assert compare_all(Tables {})? == 1 && work_all(Tables {}) == 1
+        provide { Drops.Live(Tables {}) } {
+            let t = Drops.look("db")
+            assert Drops.dropping(t) is .Some(_)
+            Drops.dropped(t)
+        }
+        provide { Drops.Live(Tables { warehouse: "wh" }) } {
+            Drops.take_up()?
+            let t = Drops.look("db")
+            let why = Drops.dropping(t)
+            assert storage.Storage.exists(.Hot, "arc_db.db/a/metadata/version-hint.text")?
+            assert why is .Some(_)
+        }
+    } }
+}
+
+test "a busy catalog does not use up the tries of a drop after a restart" {
+    let at = std.sync.Shared.new_atomic(1u64)
+    defer std.sync.Shared.release_atomic(move at)
+    let busy = std.sync.Shared.new_atomic(true)
+    defer std.sync.Shared.release_atomic(move busy)
+    provide {
+        std.sys.MemFs, Quick(at), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, Queue.Live(std.time.millis(0), std.time.millis(300_000)), Chores.Live,
+    } {
+        iceberg.create_catalog()?
+        let s = Tables {}
+        put_file("db/a/2026/01/01/00/x.parquet")?
+        assert compare_all(s)? == 1 && work_all(s) == 1
+        assert iceberg.begin_drop(s.space_of("db"), .None, "one").durable
+        provide { CatalogFails("UPDATE arc_iceberg_drops", busy), Unreadable(".metadata.json") } { provide { Drops.Live(s) } {
+            Drops.take_up()?
+            for _ in 0..4 { assert Drops.work(); let _ = at.with({ a => a.fetch_add(MINUTE, .AcqRel) }) }
+            busy.with({ b => b.store(false, .SeqCst) })
+            assert Drops.work()
+            // The first read that fails is not the last.
+            assert Drops.unfinished().len() == 1
+        } }
+    }
+}
+
+test "a pause holds the end of a drop" {
+    let (full, at) = (std.sync.Shared.new_atomic(false), std.sync.Shared.new_atomic(1u64))
+    defer { std.sync.Shared.release_atomic(move full); std.sync.Shared.release_atomic(move at) }
+    provide {
+        std.sys.MemFs, Quick(at), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, Queue.Live(std.time.millis(0), std.time.millis(300_000)), Chores.Live,
+    } { provide { Drops.Live(Tables {}) } {
+        iceberg.create_catalog()?
+        put_file("db/a/2026/01/01/00/x.parquet")?
+        assert compare_all(Tables {})? == 1 && work_all(Tables {}) == 1
+        let t = Drops.look("db")
+        assert Drops.dropping(t) is .None
+        Drops.dropped(t)
+        assert Queue.pause(std.time.millis(0))
+        let before = there("db")
+        assert !Drops.work() && there("db") == before
+        Queue.resume([])
+        assert work_drops() == 1 && there("db") == "0 "
+    } }
+}
+
+/// Deleting waits until `go`, and says that it began.
+priv layer HoldDelete(reached: std.sync.Channel<()>, go: std.sync.Channel<()>): storage.Storage needs { storage.Storage } {
+    fn delete_batch(on: storage.StoreId, keys: [str]) -> Vec<storage.KeyFailure> fails { storage.Error } {
+        reached.close()
+        let _ = go.recv_timeout(30_000_000_000)
+        storage.Storage.delete_batch(on, keys)?
+    }
+    ..
+}
+
+test "a delete that is repeated, and a pause, while the task ends the first drop" {
+    let reached: std.sync.Channel<()> = std.sync.Channel.new(1)
+    let go: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer reached.release()
+    defer go.release()
+    provide {
+        std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, Queue.Live(std.time.millis(0), std.time.millis(300_000)), Chores.Live,
+    } {
+        iceberg.create_catalog()?
+        let s = Tables {}
+        put_file("db/a/2026/01/01/00/x.parquet")?
+        assert compare_all(s)? == 1 && work_all(s) == 1
+        provide { HoldDelete(reached, go) } { provide { Drops.Live(s) } {
+            let t = Drops.look("db")
+            assert Drops.dropping(t) is .None
+            Drops.dropped(t)
+            scope {
+                let task = fork { run_drops() }
+                let _ = reached.recv_timeout(30_000_000_000)
+                assert reached.is_closed() && !Queue.pause(std.time.millis(0))
+                let t = Drops.look("db")
+                assert Drops.dropping(t) is .None
+                Drops.dropped(t)
+                // The one that is worked on stays.
+                assert Drops.unfinished().len() == 2
+                go.close()
+                for _ in 0..3000 { if Drops.unfinished().is_empty() { break }; let _ = try std.tasks.sleep(std.time.millis(10)) }
+                task.cancel()
+            }
+            assert Drops.unfinished().is_empty() && iceberg.drops()?.is_empty() && there("db") == "0 " && !Queue.must_stop("db/a/") && work_all(s) == 1
+        } }
+    }
+}
