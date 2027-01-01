@@ -28,7 +28,7 @@ It also has a list `drop`: names of objects that count no more and have to be de
 - It is read strictly. Another version, an unknown field or state, a field, key or object that is there twice, a name that is no data file or that DuckDB would read as a pattern, more than 64 MiB: the list cannot be read. It is never taken for a shorter or empty one, and the server never writes one that it would not read.
 - A list without entries, `drop` and `waits` is removed, after it was written once more with nothing in it: so a removal that a power cut takes back does no harm. A server that never moved a file writes nothing.
 
-**Each upload gets an object name that is used only once:** the hot key with random letters before `.parquet`. The entry keeps it. So a delete that takes effect late, or a clone of this server, can only hit a name that nobody counts, and no clock decides anything. Only for files that Go Arc moved is the name the same as the key.
+**Each upload gets an object name that is used only once:** the hot key with random letters before `.parquet`. The entry keeps it. So a delete that takes effect late can only hit a name that this server does not count any more. Section 5 has the same for copies of this server. Only for files that Go Arc moved is the name the same as the key.
 
 With each entry: size, number of rows, time of the newest row, and since when.
 
@@ -76,12 +76,12 @@ What a query does with `.Cold`:
 Only files of finished days, `*_daily.parquet` or a DELETE's rewrite of one, older than the policy's age.
 
 1. **Record** `copying` with a new object name, for a batch.
-2. **Copy**, without a hold, as a stream. Then ask the cold store for the size. After `OutcomeUnknown`, call `settle` and ask again.
+2. **Copy**, without a hold, as a stream, and only while this server has the store (section 5). Then ask the cold store for the size. After `OutcomeUnknown`, call `settle` and ask again.
 3. **Hold the day**, with a short limit. Busy: come back later.
 4. **Check** under the hold: the file is still in the hot store with that size, and neither in `unfinished_files` nor in `hidden`. If not, take the entry away, put the object into `drop`, and release the hold.
-5. **Switch:** `copying` to `cold` in the list. Then change `Cold`, and release the hold. After each batch, copy the changed lists to the cold store with `upload`.
+5. **Switch:** `copying` to `cold` in the list. Then change `Cold`, and release the hold. After each batch, copy the changed lists to the cold store with `upload`. These have fixed names, so read the version of the copy there first, then renew the token (section 5), then write on the condition of that version: a server that has lost the store cannot write over the lists of the new owner.
 6. **Wait** for the queries that began before. Not for the write-ahead log: no flush writes a daily file.
-7. Only when the list is copied: **look** at the object once more, then delete the hot copy and sync its directory. If the object is missing or has another size, and the hot copy is there with the recorded size, the hot copy stays and counts again: take the entry away and put the object into `drop` with one write, under the hold, then change `Cold`. If the hot copy is gone too, the entry stays, and the table answers 503.
+7. Only when the list is copied, and with a permission of section 5 that began after that: **look** at the object once more, then delete the hot copy and sync its directory. If the object is missing or has another size, and the hot copy is there with the recorded size, the hot copy stays and counts again: take the entry away and put the object into `drop` with one write, under the hold, then change `Cold`. If the hot copy is gone too, the entry stays, and the table answers 503.
 
 | Crash after | On disk | At the next start |
 |---|---|---|
@@ -92,7 +92,7 @@ Only files of finished days, `*_daily.parquet` or a DELETE's rewrite of one, old
 
 **At the start**, `first` of `compaction.run_background` loads the lists. It uses no network. Leftovers of a crash are cleaned up by the first round, also without a license and whatever `tier_stays` says.
 
-**Deleting objects:** for each name a round waits for the queries that began before it came into `drop`; after a start there are none. Then it deletes the object, and takes a name out when the store has confirmed it. An unclear delete stays in the list and is sent again. After a restart, and after `OutcomeUnknown`, `settle` comes before the first look at an object.
+**Deleting objects:** for each name a round waits for the queries that began before it came into `drop`; after a start there are none. Then it deletes the object, with a permission of section 5 that began when the name was in `drop` already, and takes a name out when the store has confirmed it. An unclear delete stays in the list and is sent again. After a restart, and after `OutcomeUnknown`, `settle` comes before the first look at an object.
 
 ## 3. Taking files out of cold
 
@@ -142,7 +142,7 @@ A crash before 3: the object counts, and the hot copy is deleted later. After 3:
 
 ## 5. Restores, copies and clones
 
-**An older data directory**, put back as a whole, counts each row once without any check, because its lists are as old as its files. (One from before the first move has no `state.json`, see below.)
+**An older data directory**, put back as a whole, counts each row once without any check, because its lists are as old as its files. (One from before the first start with a cold store has no `state.json`, see below.)
 
 | Then | Since then | Now |
 |---|---|---|
@@ -155,46 +155,57 @@ An older or lost **`arc.db`** changes nothing about the files. Policies and `tie
 
 **While the operator has to decide**, for one table or for all, it is as with a list that cannot be read: queries answer 503, and compaction, retention, DELETE, the deletion of a database, moves and backup leave the files alone. Writes go on.
 
-**Who may change the store** (`pkg/tiering/owner.blood`; built, and used once files can move). Two servers must not change one store, because each would delete objects that the other one still counts. Each start takes the store with a new random token:
+**Who may change the store** (`pkg/tiering/owner.blood`; built, and used once files can move). Two servers must not change one store, because each would delete objects that the other one still counts. The owner has a random token in `_arc_tiering/owner.json`, and **renews** it every 5 minutes, also when it has nothing to do, and before each batch of deletes:
 
-1. It writes the token to `next` in `_arc_tiering/state.json` in the hot store, and syncs that.
-2. It writes the token to `_arc_tiering/owner.json` in the cold store, on the condition that this is still the version that it has read.
+1. It writes the new token to `next` in `_arc_tiering/state.json` in the hot store, and syncs that.
+2. It writes the token to `owner.json` in the cold store, on the condition that this is still the version that it has read.
 3. It writes the token as `token` to `state.json`, and `next` is empty again.
 
-A server may take the store when the token there is its `token` or one of `next`. Before each batch and each delete it asks whether the token is still the one of this process.
+A server may do that when the token in the store is its `token` or one of `next`. From this follow three rules:
+
+- **Deletes.** A renewal gives a permission to delete what the lists allowed when it began: hot copies of files that were `cold` in a durable list, and objects that were in `drop`. So each data directory that can still take the store has that list. No clock is needed for this.
+- **The permission ends** 5 minutes after the renewal began, by whichever clock went further: one can stand still while the machine sleeps or the VM is paused, the other one can be set. It is asked before each single delete. A delete is given up after 190 seconds at most, with its three tries, so about 8 minutes after the renewal began. What a store does still later with a request that was given up is not limited.
+- **A start with its own token in the store watches** it for 15 minutes, by whichever clock went less far, and goes on only if nobody has renewed the token. Queries, writes and the start itself do not wait, only the first move and the first delete. An empty store is taken at once.
 
 | Then | |
 |---|---|
-| killed after 1 or 2, or the answer was lost | the next start knows both tokens again. Requests that were given up name an older version, so they come to nothing once the store is taken |
-| **a clone**, or an old copy that was put back | the one that started last has the store. The other finds another token: it neither uploads nor deletes, hot copies in step 7 included, and refuses to move back, until an operator claims the store. It still reads its cold files |
-| both start at once | one write wins |
+| killed at any step, or an answer was lost | the next start knows the token, also one that arrives late. What was given up before names an older version, so it comes to nothing once the token is renewed |
+| **a clone while the original runs** | the clone sees a new token within its 15 minutes, and is refused: it neither uploads nor deletes, hot copies in step 7 included, and does not move back, until an operator claims the store. It still reads its cold files |
+| a clone, or an old copy that was put back, and nobody else runs | it takes the store if its token is the last one, and goes on from there. If not, it is refused |
+| the original is off, or cut off from the store, for 15 minutes while its clone runs; or a VM was copied with its memory | **one of the two gets the store without an operator, and the other one is refused.** What the winner deletes or moves back is missing in the cold files of the other one, which then answers 503 for these tables |
 | the store has no owner, but this server had it | another bucket or prefix, or somebody has emptied it: the operator decides |
-| the store ignores conditions on a write | nothing is moved. It is tried out at each start, before 1, with small objects under `_arc_tiering/probe/`. A store that looks first and writes later is not found out |
+| the store ignores conditions on a write | nothing is moved. It is tried out once in each process, before the first 1, with small objects under `_arc_tiering/probe/`. A store that looks first and writes later is not found out |
+| `owner.json` is damaged, or of a newer Arc | refused. A claim replaces a damaged one, never a newer one |
 
-A counter would not do: two clones that start at once would both note the next number, and the one that loses would then find its own number there. Between the question and the next request there is a gap: an upload in it harms nobody, since its name is new; a delete in it can take an object that the other one still counts, which then answers 503. The hardware is not asked: it changes with a container and stays the same in a copied VM. `state.json` is in no backup. `owner.json` is never deleted.
+**A claim** is the operator's word that the store belongs to this server and that the other one is off. It takes a new token, fails if the owner changes at the same moment, and nothing is deleted for 15 minutes, in which the other one finds out. If its answer was lost, that time begins with the next renewal. An old copy can count objects that are gone: the claim reports them, and their tables answer 503.
 
-**The data directory is lost** and the bucket is not. The first start with a cold store in the settings notes the time in `state.json`, whether the store answers or not. An empty store is taken. One with an owner or with data waits for the operator, who chooses with `reconcile`: **take over** the lists in the cold store, or **ignore** what is there. Taking over is possible while all hot files are newer than that time. Afterwards each table with objects that no list names waits for a decision of its own.
+Two servers on one data directory are not provided for. The hardware is not asked: it changes with a container and stays the same in a copied VM. `owner.json` is never deleted. All orders of these steps were tried out with a model, for one file, up to three directories, four starts and three faults: no row was lost without a claim. Without the rule for deletes, or without the watch, it finds the loss. The times are not part of the model.
+
+**An object that no list names is never deleted by itself.** It can be one that was moved after the lists were saved. `reconcile` reports it, and the operator decides.
+
+**Restores.** A restore of data is refused while this server has any list. `_arc_tiering/` is in no backup, and no restore writes there, so the lists always fit their token. Whoever puts files back with other tools takes the whole data directory, or nothing of `_arc_tiering/`: older lists beside a newer `state.json` cannot be noticed, and rows that were moved since would be missing in answers. Nothing of them is deleted. If a restore can bring lists back one day, it has to empty `token` and `next`, and the operator has to claim the store.
+
+**Go Arc and this server must not both use one cold store**, not even one after the other without the steps below. Go Arc does not know `owner.json`, and each would take files of the other one for its own. It does not trip over it: it leaves out folders that begin with `_`, and everything that is no `.parquet`.
+
+**The data directory is lost** and the bucket is not. The first start with a cold store in the settings notes the time in `state.json`, whether the store answers or not. An empty store is taken. One with an owner or with data waits for the operator, who chooses with `reconcile`: **take over** the lists in the cold store, or **ignore** what is there. Taking over is possible while `token` and `next` are empty and all hot files are newer than that time: a server that has had the store has lists of its own. Afterwards each table with objects that no list names waits for a decision of its own.
 
 **Taking over from Go Arc:** Go Arc's tiering makes the index `idx_tier_migrations_started_normalized` on an expression, and Blood's SQLite does not write to a database with one. The start stops and names the command that removes it; Go Arc makes it again. Then, at each start, before the routes' copy is written, `tier_files` is compared with the lists, because Go Arc can have run in between.
 
 | Found | Then |
 |---|---|
-| a `cold` row, no entry, no hot file; or a `cold` row and a hot file, no entry | when `state.json` is missing, so at the first start with this server: a `cold` entry, if the listing has the object. Never for a name in `drop`: such a row only means that `arc.db` is older than the list, and it is removed. Otherwise the operator decides |
+| a `cold` row, no entry, no hot file; or a `cold` row and a hot file, no entry | when `token` and `next` in `state.json` are empty, so before this server had the store for the first time: a `cold` entry, if the listing has the object. Never for a name in `drop`: such a row only means that `arc.db` is older than the list, and it is removed. Otherwise the operator decides |
 | a `hot` row and only the object | the operator decides |
-| an object without a row or entry, seen at the first start; or Go Arc's marker `arc.db.cold-metadata-unverified` | the operator decides |
+| an object without a row or entry, seen before this server had the store; or Go Arc's marker `arc.db.cold-metadata-unverified` | the operator decides |
 
 A newer `arc.db` beside an older data directory can ask for a decision that is not needed.
 
+A store that Go Arc has used is never empty, so the operator claims it first.
+
 **Changing to Go Arc:** best move everything back first. Otherwise Go Arc can take over the directory after a clean stop, when `status` showed no open moves, no leftovers and no table that waits for a decision; the copy in `arc.db` is then up to date, with the object's name as the path of a `cold` row. The stop writes to the log whether that is so. After a kill, start this server once more and stop it cleanly. To be tested with Go Arc once files are moved.
 
-**Backup and restore.** A backup settles undecided files before its hold, asks again under it, without the network, whether there are any, and refuses then: it would have neither copy. Then it reads `hidden`, links the data files and copies the lists under one hold of everything, so they match. It names the number of cold files, which it does not contain. Moves and removals can go on afterwards. An object that is deleted later is missing for that backup.
+**Backup and restore.** A backup settles undecided files before its hold, asks again under it, without the network, whether there are any, and refuses then: it would have neither copy. Then it reads `hidden`, and links the data files without the hidden ones, under one hold of everything. It does not contain the cold files nor the lists, and says so: `cold_files_excluded` counts them, also those with a hot copy left. Moves and removals can go on afterwards. An object that is deleted later is missing for that backup.
 
-A restore first asks this unit for a **pause**: no new round and no removal starts, and it waits, with a limit, until none runs. It asks before it takes a hold, and nobody waits for the pause with a hold. Then, with `replace`:
-
-- An entry `cold` in the backup whose object is missing, or is in `drop` now, refuses the restore, before anything is changed, and names the files.
-- The backup's lists go into the restore's journal with its files, so both arrive in one step, also after a kill. The next start finishes the journal before this unit loads the lists.
-- In the new lists only the backup's `cold` entries stay. Every other object that the backup's list or the list of now names goes into `drop`. All hot files are replaced, also those that did not count.
-- On a running server `Cold` is loaded again under the restore's hold, before `OpenJobs` opens.
+A restore first asks this unit for a **pause**: no new round and no removal starts, and it waits, with a limit, until none runs. It asks before it takes a hold, and nobody waits for the pause with a hold. Then it is refused in every mode when there is any list, and asks that once more while the databases are closed. Restoring beside cold files can come later; then the last point of "Restores" above holds.
 
 `merge` treats `cold` files as files of their day in its check for double rows. `merge` and `append` skip a file whose key is `cold`, refuse one whose key is `removing` or undecided, and name the `cold` files of the backup whose object is missing. Until the backup unit does this, it refuses both while a list has any entry; `entries(database)` counts them.
 
@@ -258,7 +269,7 @@ Without a license at the start the routes do not exist, and when it ends later t
 
 | Unit | Needed |
 |---|---|
-| storage | the S3 layer for `.Cold` with `OutcomeUnknown` and `settle`; for `owner.json` a write on the condition of a version |
+| storage | the S3 layer for `.Cold` with `OutcomeUnknown` and `settle`; for `owner.json` a write on the condition of a version: both are there |
 | compaction | `wait_for_queries`. The service `Elsewhere`, its uses and the refusal of a job by hand are there |
 | query | the cold view in `fixed_files` is there. Missing: `httpfs` in the build, and before the lockdown a secret and an allowed directory for the prefix alone; no key of the store in an answer or a log line, and no bucket or endpoint in an answer. Without partition pruning, each query of a moved table reads the footer of every cold file |
 | lifecycle | before files are moved: retention, a DELETE that removes whole files and the deletion of a database call `before_delete` right before they delete. Later section 3 in DELETE, retention, the deletion of a database and the lists of names |
