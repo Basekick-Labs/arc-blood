@@ -9,8 +9,10 @@ pub struct RestoreWaits {
     pub rows: std.time.Duration = std.time.seconds(120)
     /// For a running export. Nothing is closed meanwhile.
     pub exports: std.time.Duration = std.time.seconds(150)
-    /// For running compactions, deletes and retention. Those that come later wait behind it.
-    pub hold: std.time.Duration = std.time.seconds(30)
+    /// For runs of continuous queries, which end after ten minutes at the latest. Nothing is closed meanwhile.
+    pub runs: std.time.Duration = std.time.seconds(660)
+    /// For running compactions, deletes and retention. Those that come later wait behind it, and continuous queries; nothing else does.
+    pub hold: std.time.Duration = std.time.seconds(600)
     /// For the last rows of each database. Its writes are refused meanwhile.
     pub seal: std.time.Duration = std.time.seconds(10)
     /// For schema anchors that could not be written before.
@@ -34,8 +36,25 @@ pub layer Exports.Off: Exports {
     fn resume(_databases: Vec<str>) {}
 }
 
-/// What a restore has done.
+/// Continuous queries, which store rows and count windows as done.
+pub service QueryRuns {
+    /// From now on none runs. Waits for those that do, at most `limit`, and not when the scope is cancelled. False: one still runs, and
+    /// the pause is over. Call it without a lock on files.
+    fn pause(limit: std.time.Duration) -> bool;
+    fn resume();
+    /// The names of those that write to these databases and have got further than `at`.
+    fn ahead(databases: Vec<str>, at: std.time.Timestamp) -> Vec<str>;
+}
+
+/// For a server without them.
+pub layer QueryRuns.Off: QueryRuns {
+    fn pause(_limit: std.time.Duration) -> bool { true }
+    fn resume() {}
+    fn ahead(_databases: Vec<str>, _at: std.time.Timestamp) -> Vec<str> { [] }
+}
+
 @derive(Eq, Show)
+/// What a restore has done.
 pub struct Restored { pub added: u64 = 0, pub removed: u64 = 0, pub replaced: u64 = 0, pub unchanged: u64 = 0, pub bytes: u64 = 0 }
 
 /// How often files may turn up that are not copied yet. Each time everything is released, and they are copied while the server goes on.
@@ -51,9 +70,9 @@ const RESTART: str = "a restore could not be finished; restart the server, which
 ///
 /// When this fails, the files are those from before. With `restart` the databases and the files stay closed until the server is started again.
 ///
-/// The caller has the slot of [[Operations]], keeps continuous queries from running, and has published those that ended.
+/// The caller has the slot of [[Operations]], and its progress is shown there.
 pub fn restore_data(db: duckdb.Db, o: RestoreOrder, waits: RestoreWaits, room: || -> Option<u64>, end: u64) -> Restored
-    needs { storage.Storage, duckdb.Native, compaction.OpenJobs, compaction.FileLocks, compaction.Readers, ingest.Buffer, ingest.Schemas, wal.Wal, UnpublishedRuns, Exports, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.tasks.Tasks }
+    needs { storage.Storage, duckdb.Native, compaction.OpenJobs, compaction.FileLocks, compaction.Readers, ingest.Buffer, ingest.Schemas, wal.Wal, UnpublishedRuns, QueryRuns, Exports, Operations, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.tasks.Tasks }
     fails { CannotRestore }
 {
     check_places() catch { e => fail CannotRestore { text: e.text } };
@@ -61,8 +80,10 @@ pub fn restore_data(db: duckdb.Db, o: RestoreOrder, waits: RestoreWaits, room: |
     // Before any other reason: nobody may use the files then.
     refuse_unended(root) catch { e => fail CannotRestore { text: e.text, restart: e.begun } };
     // The cheap reasons to refuse it, before anything is written.
+    refuse_cold()?
     let looked = Looked { ours: Map.new(), theirs: Map.new() }
     let held = check_restore(db, o.id, o.mode, { || halt(end) })?.held
+    show_totals(held.manifest)
     if o.mode == .Merge { std.Log.warn("A merge brings back rows that were deleted since the backup", [.Str("backup_id", o.id)]) }
     if o.mode != .Replace { std.Log.info("Files that are in the backup and in storage with the same name and size stay as they are; their content is not compared", [.Str("backup_id", o.id)]) }
     prepare_swap(root) catch { e => { if !e.begun { let _ = try clear_swap(root) }; fail CannotRestore { text: e.text, restart: e.begun } } };
@@ -70,14 +91,24 @@ pub fn restore_data(db: duckdb.Db, o: RestoreOrder, waits: RestoreWaits, room: |
     let done = try {
         settle_jobs(held.databases, waits, end)?
         let got: Option<Restored> = .None
+        let late = ""
         for _ in 0..MOST_ROUNDS {
             store_rows(held.databases, waits.rows, end) catch { e => fail CannotRestore { text: e.text } };
             let w = compare_now(db, held.clone(), o.mode, mut looked, { || halt(end) })?
             check_renames(root, places(w))?
             stage(mut s, w, o.mode, room, { || halt(end) })?
-            got = try_once(db, o, s, held, waits, mut looked, end)?
+            late = ""
+            match try try_once(db, o, s, held, waits, mut looked, end) {
+                .Ok(r) => got = r.clone()
+                .Err(e) => {
+                    if !e.again || halt(end) is .Some(_) { fail e.clone() }
+                    late = e.text.clone()
+                    std.Log.warn("The restore could not close its databases in time. It looks for new files and tries again", [.Str("backup_id", o.id), .Str("error", e.text)])
+                }
+            }
             if got is .Some(_) { break }
         }
+        if !late.is_empty() { fail CannotRestore { text: late } }
         got ?? fail CannotRestore { text: "files of these databases were added or replaced again and again while the restore copied its own; try again when less is written" }
     }
     match done {
@@ -93,12 +124,34 @@ pub fn restore_data(db: duckdb.Db, o: RestoreOrder, waits: RestoreWaits, room: |
     }
 }
 
+/// A backup does not say which of its files had moved to cold storage since. Put back beside a list of such files, rows would count twice or be
+/// missing, and nothing could tell. So one table with files there is enough, whichever databases are restored.
+priv fn refuse_cold() needs { compaction.OpenJobs } fails { CannotRestore } {
+    let far = compaction.OpenJobs.tables_elsewhere() catch { compaction.Busy { reason, .. } => fail CannotRestore { text: "$COLD_UNKNOWN: $reason" } }
+    if far.is_empty() { return }
+    far.sort()
+    let t = far[0][0..far[0].len() - 1].clone()
+    let more = if far.len() > 1 { " and ${far.len() - 1} more" } else { "" }
+    fail CannotRestore { text: "$COLD_FILES: $t$more. Restore into an empty data directory without cold storage instead, and copy the rows from there" }
+}
+const COLD_FILES: str = "a server with files in cold storage cannot restore data yet, because rows could count twice or be missing afterwards; tables with such files, or with a list of them that cannot be used"
+const COLD_UNKNOWN: str = "it is not known which tables have files in cold storage, and with such files no data can be restored yet"
+
 /// Data and backups both on the disk of this machine: files are renamed, and a link in the backup is refused.
 priv fn local_root() -> str needs { storage.Storage } fails { CannotRestore } {
     if storage.Storage.configured(STORE) is .Some(from) && from.kind != .Local { fail CannotRestore { text: "a restore from an object store is not supported yet" } }
     let .Some(to) = storage.Storage.configured(.Hot) else { fail CannotRestore { text: "there is no data directory" } }
     if to.kind != .Local { fail CannotRestore { text: "a restore of data in an object store is not supported yet" } }
     to.root.clone()
+}
+
+/// As Go Arc counts: everything in the backup, also what is there already.
+priv fn show_totals(m: Record) needs { Operations } {
+    let .Some(p) = Operations.progress() else { return }
+    p.total_files = m.count("total_files")
+    p.total_bytes = m.count("total_size_bytes")
+    p.scope = m.texts("scope")
+    Operations.show(p)
 }
 
 /// Every directory in which a file comes or goes, by one name in it.
@@ -115,7 +168,7 @@ priv fn places(w: Work) -> Vec<str> {
 
 priv fn take_hold(limit: std.time.Duration, end: u64) -> compaction.Hold needs { compaction.FileLocks, std.sys.Clock } fails { CannotRestore } {
     compaction.FileLocks.hold("", at_most(limit, end)) catch {
-        compaction.Busy { reason, forever, .. } => fail CannotRestore { text: "compaction, a delete or retention did not end in time: $reason", restart: forever }
+        compaction.Busy { reason, forever, .. } => fail CannotRestore { text: "compaction, a delete or retention did not end in time: $reason", restart: forever, again: !forever }
         std.tasks.Cancelled {} => fail CannotRestore { text: "the server stops" }
     }
 }
@@ -134,7 +187,7 @@ priv fn settle_jobs(databases: Vec<str>, waits: RestoreWaits, end: u64)
         std.Log.info("Before the restore a job was settled that had been cut off", [.Str("manifest", f.manifest), .Str("outcome", outcome)])
     }
     compaction.OpenJobs.sync(hold)
-    check_quiet(hold, databases)?
+    check_quiet(hold, databases, true)?
 }
 
 /// With the databases of spokes that have a job which is not finished: `hub/spoke` is below `hub`, and a backup names only that.
@@ -153,7 +206,8 @@ priv fn with_spokes(databases: Vec<str>) -> Vec<str> needs { storage.Storage } {
 }
 
 /// Whether every file of these databases counts and nobody is about to add or remove one. Ask with the hold of everything.
-priv fn check_quiet(hold: compaction.Hold, databases: Vec<str>) needs { storage.Storage, compaction.OpenJobs } fails { CannotRestore } {
+/// `runs`: continuous queries are not paused yet, and what one of them has computed is stored when it ends.
+priv fn check_quiet(hold: compaction.Hold, databases: Vec<str>, runs: bool) needs { storage.Storage, compaction.OpenJobs } fails { CannotRestore } {
     compaction.OpenJobs.sync(hold)
     for d in databases {
         let hidden = compaction.OpenJobs.hidden("$d/") catch { compaction.Busy { reason, .. } => fail CannotRestore { text: reason } }
@@ -161,6 +215,7 @@ priv fn check_quiet(hold: compaction.Hold, databases: Vec<str>) needs { storage.
         let open = compaction.unfinished_files("$d/") catch { e => fail CannotRestore { text: "a compaction manifest is not usable, try again in a minute: ${e.text}" } }
         if !open.is_empty() { fail CannotRestore { text: "a compaction or a delete of ${open[0]} was cut off and is not settled; try again in a few minutes" } }
         if compaction.OpenJobs.blocked("$d/") is .Some(why) { fail CannotRestore { text: why } }
+        if runs { continue }
         // Rows of continuous queries that are computed and not in their database yet. They belong to what is replaced here.
         let waiting = storage.Storage.list_keys(.Hot, "$CQ_OUTPUT/$d/") catch { e => fail CannotRestore { text: "the storage cannot be read: ${e.text}" } }
         if !waiting.is_empty() { fail CannotRestore { text: "a continuous query has rows for the database $d that are not stored there yet; try again in a few minutes" } }
@@ -172,11 +227,46 @@ priv const CQ_OUTPUT: str = "_continuous_queries"
 
 /// The part during which the databases are closed. `.None`: files are needed that are not copied, and everything is as before.
 priv fn try_once(db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held, waits: RestoreWaits, mut looked: Looked, end: u64) -> Option<Restored>
-    needs { storage.Storage, duckdb.Native, compaction.OpenJobs, compaction.FileLocks, compaction.Readers, ingest.Buffer, ingest.Schemas, UnpublishedRuns, Exports, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.tasks.Tasks }
+    needs { storage.Storage, duckdb.Native, compaction.OpenJobs, compaction.FileLocks, compaction.Readers, ingest.Buffer, ingest.Schemas, UnpublishedRuns, QueryRuns, Exports, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.tasks.Tasks }
     fails { CannotRestore }
 {
-    // First this: an export that runs holds up nobody.
-    if !Exports.pause(at_most(waits.exports, end)) { fail CannotRestore { text: halt(end) ?? "an export to Iceberg did not end in time; try again in a few minutes" } }
+    pause_queries(held.databases, waits.runs, end)?
+    let r = try with_queries_paused(db, o, s, held, waits, mut looked, end)
+    // With `restart` they stay paused: the files are not sure.
+    if !(r is .Err(e) && e.restart) { QueryRuns.resume() }
+    match r { .Ok(v) => v.clone(), .Err(e) => fail e.clone() }
+}
+
+/// Afterwards no continuous query runs, and none has rows that are noted and not stored: while they are paused nobody can store these.
+priv fn pause_queries(databases: Vec<str>, limit: std.time.Duration, end: u64) needs { UnpublishedRuns, QueryRuns, std.sys.Clock } fails { CannotRestore } {
+    let late = "the runs of continuous queries did not end in time"
+    // No databases would mean all.
+    if databases.is_empty() {
+        if QueryRuns.pause(at_most(limit, end)) { return }
+        fail CannotRestore { text: halt(end) ?? late, again: true }
+    }
+    for _ in 0..MOST_ROUNDS {
+        let why = UnpublishedRuns.publish(databases, std.num.min(end, std.sys.Clock.now().saturating_add(limit.ns.to_u64())))
+        if !why.is_empty() { fail CannotRestore { text: why } }
+        if !QueryRuns.pause(at_most(limit, end)) { break }
+        let left = UnpublishedRuns.any(databases) catch { _ => {
+            QueryRuns.resume()
+            fail CannotRestore { text: "it cannot be read from arc.db whether a continuous query still has to store rows" }
+        } }
+        if !left { return }
+        // One of them has ended between the two calls, without storing its rows.
+        QueryRuns.resume()
+        late = "a continuous query has rows for these databases that are not stored there yet; try again in a few minutes"
+    }
+    fail CannotRestore { text: halt(end) ?? late, again: true }
+}
+
+priv fn with_queries_paused(db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held, waits: RestoreWaits, mut looked: Looked, end: u64) -> Option<Restored>
+    needs { storage.Storage, duckdb.Native, compaction.OpenJobs, compaction.FileLocks, compaction.Readers, ingest.Buffer, ingest.Schemas, Exports, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.tasks.Tasks }
+    fails { CannotRestore }
+{
+    // Before anything is closed: an export that runs holds up nobody.
+    if !Exports.pause(at_most(waits.exports, end)) { fail CannotRestore { text: halt(end) ?? "an export to Iceberg did not end in time; try again in a few minutes", again: true } }
     let r = try with_exports_paused(db, o, s, held, waits, mut looked, end)
     // With `restart` they stay paused: the files are not sure.
     if !(r is .Err(e) && e.restart) { Exports.resume(held.databases.clone()) }
@@ -184,7 +274,7 @@ priv fn try_once(db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held, waits: Re
 }
 
 priv fn with_exports_paused(db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held, waits: RestoreWaits, mut looked: Looked, end: u64) -> Option<Restored>
-    needs { storage.Storage, duckdb.Native, compaction.OpenJobs, compaction.FileLocks, compaction.Readers, ingest.Buffer, ingest.Schemas, UnpublishedRuns, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.tasks.Tasks }
+    needs { storage.Storage, duckdb.Native, compaction.OpenJobs, compaction.FileLocks, compaction.Readers, ingest.Buffer, ingest.Schemas, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.tasks.Tasks }
     fails { CannotRestore }
 {
     let hold = take_hold(waits.hold, end)?
@@ -194,13 +284,10 @@ priv fn with_exports_paused(db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held
 }
 
 priv fn with_hold_of_all(hold: compaction.Hold, db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held, waits: RestoreWaits, mut looked: Looked, end: u64) -> Option<Restored>
-    needs { storage.Storage, duckdb.Native, compaction.OpenJobs, compaction.Readers, ingest.Buffer, ingest.Schemas, UnpublishedRuns, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.tasks.Tasks }
+    needs { storage.Storage, duckdb.Native, compaction.OpenJobs, compaction.Readers, ingest.Buffer, ingest.Schemas, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.tasks.Tasks }
     fails { CannotRestore }
 {
-    check_quiet(hold, held.databases)?
-    if UnpublishedRuns.any(held.databases) catch { _ => fail CannotRestore { text: "it cannot be read from arc.db whether a continuous query still has to store rows" } } {
-        fail CannotRestore { text: "a continuous query has rows for these databases that are not stored there yet; try again in a few minutes" }
-    }
+    check_quiet(hold, held.databases, false)?
     for d in held.databases { compaction.OpenJobs.close(OWNER, "$d/", CLOSED) }
     let r = try with_closed_tables(db, o, s, held, waits, mut looked, end)
     if r is .Err(e) && e.restart {
@@ -219,7 +306,12 @@ priv fn with_closed_tables(db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held,
     fails { CannotRestore }
 {
     for d in held.databases {
-        if compaction.wait_for_queries("$d/", { || halt(end) is .Some(_) }) == .Stopped { fail CannotRestore { text: halt(end) ?? "the server stops" } }
+        match compaction.wait_for_queries("$d/", { || halt(end) is .Some(_) }) {
+            .Stopped => fail CannotRestore { text: halt(end) ?? "the server stops" }
+            // It could open a file by a name that has other rows by then.
+            .Late => fail CannotRestore { text: "a query of the database $d did not end in time", again: true }
+            _ => {}
+        }
     }
     if o.mode != .Replace { settle_waiting(held.databases, waits.anchors, end)? }
     let seals: Vec<ingest.Seal> = Vec.new_linear()
@@ -230,7 +322,7 @@ priv fn with_closed_tables(db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held,
             .Err(e) => { why = .Some("the last rows of the database $d could not be stored: ${e.message}"); break }
         }
     }
-    let r: Result<Option<Restored>, CannotRestore> = if why is .Some(text) { .Err(CannotRestore { text }) } else { try exchange_now(db, o, s, held, waits, mut looked, end) }
+    let r: Result<Option<Restored>, CannotRestore> = if why is .Some(text) { .Err(CannotRestore { text, again: true }) } else { try exchange_now(db, o, s, held, waits, mut looked, end) }
     let (keep, changed) = (r is .Err(e) && e.restart, r is .Ok(.Some(_)))
     Vec.drain_with(move seals) { move seal =>
         if keep { ingest.Buffer.keep_sealed(move seal) }
@@ -274,6 +366,8 @@ priv fn exchange_now(db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held, waits
     if o.mode == .Replace { done.unchanged = held.files.len() - done.added - done.replaced }
     let j = number_files(s.root, o.id, move f, extras, gone)?
     if j.changes.is_empty() { let _ = try clear_swap(s.root); return .Some(done) }
+    // A move to cold storage can have begun since the first look.
+    refuse_cold()?
     // The last moment to give it up.
     if halt(end) is .Some(why) { fail CannotRestore { text: why } }
     match exchange(s.root, j, waits.pauses, { || halt(end) is .Some(_) }) {
