@@ -65,6 +65,11 @@ def until(what, check, seconds=60):
         assert time.monotonic() < end, ('not in time', what, open(d + '/out').read()[-3000:])
         time.sleep(.05)
 
+def wait(check, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end and not check(): time.sleep(.05)
+    return check()
+
 def start():
     global live
     live = subprocess.Popen([BIN], cwd=d, env=env, stdin=subprocess.DEVNULL, stdout=open(d + '/out', 'ab'), stderr=subprocess.STDOUT)
@@ -110,17 +115,22 @@ try:
         else:
             until('the question of the flush', lambda: said(UNSURE)); assert said('has no note of a file')
             os.remove(small + '/ballast')
-        # Time for some replays.
-        time.sleep(5); asked = proxy.asked
+            # Not an error yet when it is missing: the rows say more.
+            noted = wait(lambda: said('has a note of a file now'), 15)
+        replayed = wait(lambda: said('Storage does not say whether a file is there'), 15); asked = proxy.asked
         if case == 'killed': live.kill(); live.wait()
         answer = proxy.forward(*proxy.held[0]); assert b' 200' in answer[:12], answer[:300]
-        proxy.hold = False
+        proxy.hold, before = False, os.path.getsize(d + '/out')
         if case == 'killed': start()
         want = (10 + len(ids),) * 2
-        # Doubled rows come only with the replay, so it is not enough to see all of them once.
+        # Doubled rows come only with a replay, so it is not enough to see all of them once.
         for _ in range(16): time.sleep(.5); got = rows()
         assert got == want, (case, 'rows and different rows', got, 'instead of', want)
+        assert replayed and (case == 'noted' or noted), 'no replay has asked, or the log has no note'
+        with open(d + '/out') as f: f.seek(before); last = [x for x in f if '"WAL recovery ended"' in x or 'WAL recovery complete' in x]
+        assert last and '"complete":"no"' not in last[-1], last[-1:]
         live.terminate(); assert live.wait(60) == 0
         print('ok', case, got, 'questions without an answer', asked); shutil.rmtree(d); shutil.rmtree(small)
 finally:
-    if live and live.poll() is None: live.kill()
+    if live and live.poll() is None: live.kill(); live.wait()
+    shutil.rmtree(small, ignore_errors=True)

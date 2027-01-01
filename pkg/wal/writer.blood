@@ -53,6 +53,8 @@ linear struct State {
     closed: bool,
     /// Files that may hold failed rows, without an intent on the disk. See [[Wal.flush_unclear]].
     unclear: Vec<Intent>,
+    /// Entries of which a flush failed since the last pass began: it may not know their files. See `begin`.
+    just_failed: Map<Token, bool>,
     /// The writer has taken the last item from the queue.
     writer_ended: bool,
     /// Bytes written since the start, over all files, and how many of them the last sync covered.
@@ -181,6 +183,7 @@ pub fn open(move config: Config) -> Log needs { std.sys.Fs, std.sys.Clock, std.s
             next_seq: 1,
             closed: false,
             unclear: [],
+            just_failed: Map.new(),
             writer_ended: false,
             written: FILE_HEADER_LEN,
             synced: FILE_HEADER_LEN,
@@ -491,7 +494,13 @@ fn pending_rows_before(log: Log, database: str, position: u64) -> u64 needs { st
 }
 
 fn fail_tokens(log: Log, tokens: [Token]) {
-    log.state.with({ mut s => { fail_rows(mut s.ledger, tokens); s.replay_due = true } })
+    log.state.with({ mut s => note_failed(mut s, tokens) })
+}
+
+fn note_failed(mut s: State, tokens: [Token]) {
+    fail_rows(mut s.ledger, tokens)
+    for t in tokens { s.just_failed.insert(entry_of(t), true) }
+    s.replay_due = true
 }
 
 /// The most that is remembered without an intent on the disk.
@@ -505,32 +514,37 @@ fn fail_unclear(log: Log, path: str, size: u64, tokens: [Token]) needs { std.Log
         for i in s.unclear { all += i.tokens.len() }
         let fits = s.unclear.len() < MAX_UNCLEAR_FILES && all <= MAX_UNCLEAR_TOKENS
         if fits && !tokens.is_empty() { s.unclear.push(Intent { path: path.clone(), size, tokens: tokens.to_vec() }) }
-        fail_rows(mut s.ledger, tokens)
-        s.replay_due = true
+        note_failed(mut s, tokens)
         fits
     } })
     if !noted { std.Log.error("Too many files wait for an answer of storage: if this one is stored, its rows are there twice after the replay", [.Str("file", path)]) }
 }
 
-/// How many intents a pass writes at most, because each one waits for a sync.
-const INTENTS_PER_PASS: u64 = 100
-
-/// The files of [[Wal.flush_unclear]] whose rows still wait for a replay. It tries to write their intents, and
-/// forgets those that are on the disk: the next pass reads them there.
-fn take_unclear(log: Log) -> Vec<Intent> needs { std.sys.Clock } {
-    let all = log.state.with({ mut s => {
+/// The files of [[Wal.flush_unclear]] whose rows still wait for a replay.
+fn unclear_files(log: Log) -> Vec<Intent> {
+    log.state.with({ mut s => {
         let left: Vec<Intent> = []
         for i in s.unclear { if i.tokens.any({ t => has_state(s.ledger, t, .Failed) }) { left.push(i.clone()) } }
         s.unclear = left.clone()
         left
     } })
+}
+
+/// So many intents are written at once, and no more after this time: each one waits for a sync.
+const MOST_INTENTS: u64 = 100
+const INTENTS_NS: u64 = 2_000_000_000
+
+/// Writes the intents of [[unclear_files]], so that the next process knows these files too. Those that are on the disk
+/// are forgotten, because every pass reads them there. So not while one is running.
+fn note_unclear(log: Log) needs { std.sys.Clock, std.Log } {
+    let end = std.sys.Clock.now().saturating_add(INTENTS_NS)
     let written: Map<str, bool> = Map.new()
-    for i in all[..std.num.min(INTENTS_PER_PASS, all.len())] {
-        if (try write_intent(log, i.path, i.size, i.tokens)) is .Err(_) { break }
+    for i in unclear_files(log) {
+        if written.len() == MOST_INTENTS || std.sys.Clock.now() >= end || (try write_intent(log, i.path, i.size, i.tokens)) is .Err(_) { break }
         written.insert(i.path.clone(), true)
+        std.Log.info("The write-ahead log has a note of a file now that storage says nothing about", [.Str("file", i.path)])
     }
     if !written.is_empty() { log.state.with({ mut s => s.unclear.retain { i => !written.contains(i.path) } }) }
-    all
 }
 
 fn write_intent(log: Log, path: str, size: u64, tokens: [Token]) needs { std.sys.Clock } fails { Error } {
