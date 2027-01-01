@@ -23,7 +23,7 @@ A pass compares two lists, by path and size: the files that a query of Arc would
 | `min_version_age` | 300 s | yes, at least 120 |
 | `orphan_sweep_enabled` | true | yes |
 | `catalog_db_path` | the file of `auth.db_path` | yes |
-| `ingest_append_enabled`, `ingest_export_concurrency`, `reconcile_concurrency` | true, 8, 0 | read and checked; one pass at a time until measurements ask for more |
+| `ingest_append_enabled`, `ingest_export_concurrency`, `reconcile_concurrency` | true, 8, 0 | read and checked; how many workers there are comes with the server |
 | `layout` | `warehouse` | another value stops the start |
 | `rest_catalog_enabled`, `glue.enabled` | false | true stops the start, so nobody believes that it works |
 | `compaction.refuse_misfiled_inputs` (not an Iceberg key) | true | false stops the start while the export is on **[diff]**: an output of several days has no place in the table, and its inputs are gone |
@@ -100,14 +100,29 @@ Names that are not data:
 
 All additions and removals of one UTC day go into the same commit. The new files of a commit are spread over manifests of at most 64 MiB in memory, and a commit whose metadata could not be read again fails before anything is written. Days that only get files may be spread over several commits, at most 256 files in each.
 
+### The queue
+
+One queue has all tables. A worker takes one, makes one pass (one commit at most), cleans when it is time, and gives it back; there are never two passes of a table at once. A large table goes back to the queue after each commit, so others get their turn.
+
+- **Order**: first tables that somebody waits for, then those that are due the longest. One worker takes only tables that somebody waits for, so large tables in the others cannot keep them waiting. While somebody waits for a table it is not cleaned, and a cleaning that runs ends after the file that it reads: an ordinary pass does it later.
+- **When due**: at once for a job; for a flush not before `ingest_export_interval` after the last pass began; all tables each `reconcile_interval`, once after a start and once after a pause, whatever `ingest_export_interval` is. A database whose directory cannot be listed is named in the log, and the others go on, as in Go; until it can be listed, who wants to remove files of its tables is told that they are published. A request during a pass asks for another one, because the list of that pass can be older.
+- **Who asks while no pass can begin** (a pause, a delete, after a failure) hears no at once, and the next pass is asked for, because the files will go.
+- **A drop that did not end** is a failure of its tables with a text that says to repeat the delete. Passes of a database whose delete runs only wait for its end.
+- **A table without files and without an entry in the catalog** is forgotten after its next pass.
+- **A failure** waits `ingest_export_interval`, then twice as long each time, at most `reconcile_interval` and at least a second **[diff]**; Go tries again at each tick. New files do not make it sooner, and whoever wants to remove files is told at once. The status keeps the text, and since when.
+- **A day that waits** is no failure. The rest of the table is published as ever, and only the tries that nobody asked for get rare in the same way.
+- **A quiet table** costs one list of its files and a look at the catalog's row and the hint. When the list (names, sizes, times) and the version are those of a pass that had nothing to do, and the published copy is as long as the version itself, no manifest and no footer is read. This is kept in memory only, so after a start each table is read once. Damage to a manifest of a quiet table, or to a copy that keeps its length, is therefore found by the next pass with a change, or after a start.
+- **A pause** (restore) and a **block** of one database (delete) tell running passes to end and wait for them with a limit. When the time is over, all is as before. A pass looks for this before each file that it reads and before its commit, not while it opens the table or writes. Each pause has its own end: when one restore needs a restart, another that ends does not lift its pause, as in Go.
+- **Another prefix**: after a change from `arc_x` to `arc` the table `arc_x_db.a` looks like that of a database `x_db`. When that database has no such files and the table names only files from elsewhere, the pass fails with a text that asks for the former prefix, and the table stays. Other tables with the former prefix stay as they are, and nobody keeps them up to date. As in Go.
+
 ### Files that a snapshot names must not vanish
 
 Go deletes first and exports afterwards. Between the two, an external query of the current snapshot fails because a file is missing. The port turns that around **[diff]**: whoever removes files calls `Export.settle(measurement, limit)` when Arc's own queries no longer see them, and removes them afterwards. The call means only "run a pass of this measurement now and wait for it". It takes no list of paths: what counts is what the view says, so files that are shown again come back by themselves.
 
-- **The export must never keep Arc from freeing space or from obeying a delete.** The wait has a limit, after which the files are removed all the same and a line in the log names the table. The next pass repairs it. The call returns at once when the export is off, when the table is not exported, when its last pass failed (a type conflict, a full disk), when the disk gate is closed, and after a stop signal. A table that used up the time is remembered as failing until a pass of it works, so in the next run it takes no time from the others.
+- **The export must never keep Arc from freeing space or from obeying a delete.** The wait has a limit, after which the files are removed all the same and a line in the log names the table. The next pass repairs it. The call returns at once when the export is off, when the table is not exported, when its last pass failed (a type conflict, a full disk), when the disk gate is closed, and after a stop signal. A table that used up the time is asked again in the next run, within the budget of that run.
 - A delete that a person ordered (rows, a database, retention by hand) never fails because of the export.
 - `arc_iceberg_removed_unpublished_total` counts the files that went without a published version **[diff]**, beside the line in the log.
-- **What it waits for**: a pass whose view was taken after the call; one that runs already does not count. The answer says whether the current snapshot is without the hidden files. A day that waits (section 3) is a no.
+- **What it waits for**: a pass whose view was taken after the call; one that runs already does not count. The answer says whether the current snapshot is without the hidden files. A day that waits (section 3) is a no when it has such files in the table, and a yes when only new ones are missing.
 - **Limits**: a budget for a whole run and not for a call, because retention hides and deletes day by day, and compaction batch by batch. A run asks as often as it needs, until 30 seconds are used up; then it no longer waits. Retention shares them with its wait for queries. The background task, which finishes the jobs of all tables, has 10 seconds for a round: a table that did not make it is tried in the next round, and 30 seconds after its first try its files go.
 - **Row delete**: files in which every row matches are hidden, then there is one call for the measurement, at most 5 seconds, then they go. A file that was replaced is left to the background task while the export is on, so a delete of thousands of files does not wait for each. Its limit is 10 seconds and not 30, counted from the first time that the export was asked. A second DELETE that needs such a file asks itself, for at most 10 of the 30 seconds that it waits, and then deletes it. With the 5 seconds between two looks of the task it should be gone after about 15, when no other table is slow; more than 20, once measured, is a reason to look at it again.
 - **Compaction**: a job runs in a child process that cannot ask. With the export on it leaves its old files, and the server deletes them after the wait, on the path that exists for files that the write-ahead log still needs. The export is told as soon as queries read the new file, so it has normally published before the background task looks again, which it does every 5 seconds. Until an old file is gone its job is open, and another DELETE on that file can be refused.
@@ -213,7 +228,7 @@ The reader of Avro follows the schema in the file and not our own, because Go's 
 
 ## 9. Interface
 
-One pass is `iceberg_export.run_pass(target, options, stop)`: at most one commit, and only one pass of a table at a time. It says what waits and why, what is left out, and whether there is more to add. It takes no paths of the machine, only keys in the store of the hot files.
+One pass is `iceberg_export.run_pass(target, options, idle, stop, repaired)`: at most one commit, and only one pass of a table at a time. It says what waits and why, what is left out, and whether there is more to add. It takes no paths of the machine, only keys in the store of the hot files.
 
 ```
 service Export {

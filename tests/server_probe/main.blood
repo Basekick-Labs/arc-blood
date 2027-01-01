@@ -18,8 +18,35 @@ const LARGE: u32 = 14
 const STUBBORN: u32 = 16
 const COUNTS: u32 = 17
 const PEER: u32 = 18
+const LATER: u32 = 19
 
-layer App: server.Handler needs { arc_metrics.Metrics, std.sys.Clock, std.sys.Stdio } {
+/// An answer that is due at a time of the monotonic clock.
+linear struct Due { at: u64, later: server.Later }
+
+/// Gives every answer when it is due, or as soon as the server stops, and ends when `errands` is closed.
+fn attend(errands: std.sync.Channel<Due>, stopping: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Clock } {
+    let open = Vec.new_linear<Due>()
+    while !errands.is_closed() {
+        if errands.recv_timeout(2_000_000) is .Ok(d) { open.push_linear(move d) }
+        let (now, all) = (std.sys.Clock.now(), std.sync.Shared.with(stopping, { a => a.load(.SeqCst) }))
+        let rest = Vec.new_linear<Due>()
+        Vec.drain_with(std.mem.replace(mut open, Vec.new_linear<Due>())) { move d =>
+            if all || d.at <= now {
+                let Due { later, .. } = move d
+                later.answer(server.Response.text(200, if all { "stopping" } else { "later" }))
+            } else { rest.push_linear(move d) }
+        }
+        Vec.drain_with(std.mem.replace(mut open, move rest)) { move d => drop_due(move d) }
+    }
+    Vec.drain_with(move open) { move d => drop_due(move d) }
+}
+
+fn drop_due(move d: Due) {
+    let Due { later, .. } = move d
+    later.release()
+}
+
+layer App(errands: std.sync.Channel<Due>): server.Handler needs { arc_metrics.Metrics, std.sys.Clock, std.sys.Stdio } {
     fn routes(mut b: server.Routes) fails { server.RouteError } {
         b.add_inline(.Get, "/health", HEALTH)?
         b.add(.Post, "/echo", ECHO, .Public)?
@@ -37,6 +64,7 @@ layer App: server.Handler needs { arc_metrics.Metrics, std.sys.Clock, std.sys.St
         b.add(.Get, "/burst/:lines", BURST, .Public)?
         b.add(.Get, "/stubborn/:status", STUBBORN, .Public)?
         b.add(.Get, "/peer", PEER, .Public)?
+        b.add(.Post, "/later/:how", LATER, .Public)?
         b.add(.Get, "/counts", COUNTS, .Public)?
         b.add(.Get, "/large/:mb", LARGE, .Public)?
     }
@@ -67,6 +95,20 @@ layer App: server.Handler needs { arc_metrics.Metrics, std.sys.Clock, std.sys.St
                 r.add_header("X-Bad", "a\r\nX-Injected: 1")
                 r.add_header("Content-Length", "99")
                 r
+            }
+            LATER => {
+                let .Some(later) = req.later() else { return server.Response.text(500, "no later") }
+                let how = req.param("how") ?? ""
+                if how == "never" { later.release() } else if how == "before" {
+                    later.answer(server.Response.text(200, "before"))
+                    pause(300)
+                } else {
+                    match errands.try_send(Due { at: std.sys.Clock.now() + number(how) * 1_000_000, later: move later }) {
+                        .Ok(_) => {}
+                        .Err(.Full { item }) | .Err(.Closed { item }) => drop_due(move item)
+                    }
+                }
+                server.Response.text(500, "this does not count")
             }
             PEER => server.Response.text(200, req.peer)
             OPEN => server.Response.text(200, "open")
@@ -168,18 +210,18 @@ fn announced() -> server.Listener needs { std.sys.Net, std.sys.Stdio, std.sys.En
     listener
 }
 
-fn serve(signals: std.sys.SignalWatcher) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, tls.Tls, std.tasks.Tasks, std.Log, server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics } {
+fn serve(signals: std.sys.SignalWatcher, stopping: std.sync.Shared<std.sync.Atomic<bool>>) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, tls.Tls, std.tasks.Tasks, std.Log, server.Handler, server.Gate, server.LastLines, arc_metrics.Metrics } {
     try {
         let options = server.Options {
             workers: arg(1), read_ms: arg(2), write_ms: arg(3), idle_ms: arg(4),
             shutdown_ms: arg(5), max_body: arg(6), max_connections: arg(7), max_unknown_body: arg(8), max_public_body: arg(9),
         }
         let directory = std.os.args().get(10) ?? ""
-        if directory.is_empty() { provide { Unobserved } { server.serve(announced()?, signals, options)? } } else {
+        if directory.is_empty() { provide { Watching(stopping) } { server.serve(announced()?, signals, options)? } } else {
             let identity = tls.ServerIdentity.from_pem(file("$directory/cert.pem")?, file("$directory/key.pem")?, [])?
             let secrets = tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0) })?
             defer tls.Tls.close_server(move secrets)
-            provide { Unobserved } { server.serve_tls(announced()?, signals, options, secrets)? }
+            provide { Watching(stopping) } { server.serve_tls(announced()?, signals, options, secrets)? }
         }
         std.sys.Stdio.eprintln("stopped")
         0
@@ -190,10 +232,13 @@ fn serve(signals: std.sys.SignalWatcher) -> u8 needs { std.os.Libc, std.sys.Net,
     }
 }
 
-layer Unobserved: server.Observer {
-    fn answered(_req: server.Request, _status: u16, _at: std.time.Timestamp, _took_ns: u64) {}
+/// Writes a line for each answer to `/later`.
+layer Watching(stopped: std.sync.Shared<std.sync.Atomic<bool>>): server.Observer needs { std.sys.Stdio } {
+    fn answered(req: server.Request, status: u16, _at: std.time.Timestamp, took_ns: u64) {
+        if req.route_id == LATER { std.sys.Stdio.eprintln("observed $status after ${took_ns / 1_000_000} ms with ${req.body.len()} bytes") }
+    }
     fn abandoned(_limit_ms: u64) {}
-    fn stopping() {}
+    fn stopping() { std.sync.Shared.with(stopped, { a => a.store(true, .SeqCst) }) }
 }
 
 /// Arguments: host, workers, read, write, idle and shutdown time in ms, largest body, connections,
@@ -215,7 +260,16 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("cannot serve: no worker threads, not even for the log")
                 return 1
             }
-            provide { arc_metrics.Metrics.Live, App, Tokens, arc_log.Lines(.Some(.Info), outlet), RestOf(outlet) } { serve(signals) }
+            let stopping = std.sync.Shared.new_atomic<bool>(false)
+            defer std.sync.Shared.release_atomic<bool>(move stopping)
+            let errands = std.sync.Channel.new<Due>(0)
+            defer errands.close_drain { move d => drop_due(move d) }
+            let attendant = fork { attend(errands, stopping) }
+            defer {
+                errands.close()
+                std.tasks.Task.join_ok<()>(move attendant)
+            }
+            provide { arc_metrics.Metrics.Live, App(errands), Tokens, arc_log.Lines(.Some(.Info), outlet), RestOf(outlet) } { serve(signals, stopping) }
         }
     }
 }
