@@ -534,7 +534,7 @@ def duck(cli, statements):
 
 
 # Empty files that only the port keeps in the storage root (see README.md).
-PORT_LOCKS = (".compaction-jobs.lock", ".compaction-jobs-held.lock")
+PORT_LOCKS = (".compaction-jobs.lock", ".compaction-jobs-held.lock", ".arc-server.lock")
 
 # What Go Arc leaves in its working directory outside data/arc. Each unit's spec
 # covers its own; the harness only refuses anything else.
@@ -559,7 +559,7 @@ def wal_files(rig, clock):
     root = Path(rig) / "data/wal"
     size = lambda f: f.stat().st_size if f.suffix != ".wal" else "entries" if f.stat().st_size > 32 else "no entries"
     return [[".", f"{root.stat().st_mode & 0o7777:o}", ""]] + sorted(
-        [name(f), f"{f.stat().st_mode & 0o7777:o}", size(f)] for f in root.iterdir())
+        [name(f), f"{f.stat().st_mode & 0o7777:o}", size(f)] for f in root.iterdir() if f.name not in PORT_LOCKS)
 
 
 def rig_problems(rig, wal=False, bucket=False, killed=False, backups=False):
