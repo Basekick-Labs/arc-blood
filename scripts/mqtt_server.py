@@ -237,7 +237,7 @@ def slow_broker():
         for _ in range(2):
             busy.append(a.until(lambda: a.stats(id)["messages_received"] > 20))
             os.kill(b.p.pid, signal.SIGSTOP)
-            on = threading.Timer(3, lambda: os.kill(b.p.pid, signal.SIGCONT))
+            on = threading.Timer(2, lambda: os.kill(b.p.pid, signal.SIGCONT))
             on.start()
             begun = time.time()
             ends.append(a.end())
@@ -250,7 +250,7 @@ def slow_broker():
         n = f.end()
         wrong = all_there(a, "mqtt", n)
         said = a.text().count(late)
-        ok(f"{name}: a stop waits for a slow broker, and nothing is stored twice", all(busy) and ends == [0] * 2 and min(took) > 2.5 and not wrong and not said, (n, busy, ends, took, wrong, said))
+        ok(f"{name}: a stop waits for a slow broker, and nothing is stored twice", all(busy) and ends == [0] * 2 and min(took) > 1.7 and not wrong and not said, (n, busy, ends, took, wrong, said))
         if more:
             a.connected(id)
             os.kill(b.p.pid, signal.SIGSTOP)
