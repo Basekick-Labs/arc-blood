@@ -22,9 +22,9 @@ priv struct Shop {
     bucket: bool
 }
 
-/// `Lost`: the store does it, but the answer does not arrive. `Short`: the object was shorter until now. `Busy`: another write with a condition runs. `Twice`: the store gets it twice. `Unknown`: it does not know a header.
+/// `Lost`: the store does it, but the answer does not arrive. `Short`: the object was shorter until now. `Busy`: another write with a condition runs. `Twice`: the store gets it twice. `Unknown`: it does not know a header. `Halfway`: it says 200 and then what went wrong.
 @derive(Copy, Eq)
-priv enum Trouble { Lost, Refuse, Broken, Short, Busy, Twice, Unknown }
+priv enum Trouble { Lost, Refuse, Broken, Short, Busy, Twice, Unknown, Halfway }
 
 priv fn shop() -> std.sync.Shared<std.sync.Mutex<Shop>> {
     std.sync.Shared.new_mutex(Shop { objects: std.BTreeMap.new(), uploads: std.BTreeMap.new(), tags: true, strict: true, fresh: true, gone: true, echo: false, signed: [], next: 1, trouble: [], log: [], types: [], bucket: true })
@@ -80,6 +80,22 @@ priv fn serve(mut s: Shop, req: http.ClientRequest) -> http.ClientResponse {
             }
             let .Some((k, mark, parts)) = s.uploads.remove(id) else { return no(404, "NoSuchUpload") }
             let n = number_in(field(query, "partNumber"))
+            if req.headers.get("x-amz-copy-source") is .Some(from) {
+                s.uploads.insert(id.clone(), (k.clone(), mark.clone(), parts.clone()))
+                let source = field("k=$from", "k")
+                let .Some((text, _)) = s.objects.get_cloned(source.replace("/arc-data/", "")) else { return no(404, "NoSuchKey") }
+                if req.headers.get("x-amz-copy-source-if-match") != .Some(version(text)) { return no(412, "PreconditionFailed") }
+                let part = text.clone()
+                if req.headers.get("x-amz-copy-source-range") is .Some(r) {
+                    let range = r.replace("bytes=", "").split("-")
+                    let (first, last) = (number_in(range[0]), number_in(range[1]))
+                    if first > last || last >= text.len() { return no(416, "InvalidRange") }
+                    part = text[first..last + 1].clone()
+                }
+                parts.insert(n, part)
+                s.uploads.insert(id, (k, mark, parts))
+                return reply(200, "<CopyPartResult><ETag>&#34;p$n&#34;</ETag></CopyPartResult>")
+            }
             parts.insert(n, body)
             s.uploads.insert(id, (k, mark, parts))
             reply(200, "", [("etag", "\"p$n\"")])
@@ -182,6 +198,7 @@ priv layer Open(s: std.sync.Shared<std.sync.Mutex<Shop>>): http.Client {
                 .Some(.Refuse) => .Some(if x.echo { reply(403, "<Error><Code>AccessDenied</Code><Message>KEYCANARY SECRETCANARY</Message></Error>") } else { no(403, "AccessDenied") })
                 .Some(.Busy) => .Some(no(409, "ConditionalRequestConflict"))
                 .Some(.Unknown) => .Some(no(501, "NotImplemented"))
+                .Some(.Halfway) => .Some(reply(200, "<Error><Code>InternalError</Code><Message>m KEYCANARY</Message></Error>"))
                 .Some(.Broken) => .None
                 .Some(.Twice) => {
                     let _ = serve(mut x, req)
@@ -302,7 +319,7 @@ test "the promises of a store" {
     provide { std.sys.MemFs, Marks, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         provide { storage.Storage.Local([]), Keys.Fixed([(storage.StoreId.Cold, Credentials { key_id: "KEYCANARY", secret: "SECRETCANARY" })]), Open(s) } {
             provide { S3Storage(at_shop(), Pieces { part: 50_000, block: 30_000 }) } {
-                assert storage.broken_promises(.Cold, storage.Promises { prefix: "db/", remote: true, secrets: ["KEYCANARY", "SECRETCANARY"] }) == []
+                assert storage.broken_promises(.Cold, storage.Promises { prefix: "db/", remote: true, copies: true, big: 60_000, secrets: ["KEYCANARY", "SECRETCANARY"] }) == []
             }
         }
     }
@@ -359,6 +376,42 @@ test "uploads on S3" {
         }
     }
     assert s.with_mutex { x => x.uploads.len() } == 0
+}
+
+test "copies inside the store" {
+    let s = shop()
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.sys.MemFs, Marks, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/hot" }]), Keys.Fixed([(storage.StoreId.Cold, Credentials { key_id: "KEYCANARY", secret: "SECRETCANARY" })]), Open(s) } {
+            provide { S3Storage(at_shop(), Pieces { copied: 4 }) } {
+                for (text, parts) in [("", 1u64), ("abcd", 1), ("abcde", 2), ("abcdefghijk", 3)] {
+                    storage.Storage.write(.Cold, "a b/ä+.parquet", std.bytes.of_str(text))?
+                    s.with_mutex { mut x => x.log = [] }
+                    assert storage.Storage.copy(.Cold, "a b/ä+.parquet", "to")? == text.len() && text_of(.Cold, "to") == text
+                    assert s.with_mutex { x => x.log.filter({ l => l.starts_with("Put /pre/to?part") }).len() } == parts
+                }
+                // Each trouble, and whether the copy is there afterwards. The one from before stays when it is not.
+                let lost: (str, Trouble) = ("Post /pre/to?uploadId", .Broken)
+                let cases: Vec<(Vec<(str, Trouble)>, str, bool)> = [
+                    ([("Put /pre/to?partNumber=2", Trouble.Halfway)], "Other", false),
+                    ([("Put /pre/to?partNumber=2", Trouble.Refuse)], "Denied", false),
+                    ([("Put /pre/to?partNumber=2", Trouble.Lost)], "ok", true),
+                    ([("Post /pre/to?uploadId", Trouble.Lost)], "ok", true),
+                    ([lost.clone(), lost.clone(), lost.clone()], "Transient", false),
+                ]
+                for (what, says, there) in cases {
+                    storage.Storage.write(.Cold, "to", b"old")?
+                    trouble(s, what.clone())
+                    assert said(try storage.Storage.copy(.Cold, "a b/ä+.parquet", "to")) == says
+                    assert text_of(.Cold, "to") == (if there { "abcdefghijk" } else { "old" })
+                    assert s.with_mutex { x => x.uploads.len() } == 0
+                }
+                assert (try storage.Storage.copy(.Cold, "none", "to")) is .Err(e) && e.kind == .ObjectNotFound && !e.text.contains("CANARY")
+                storage.Storage.write(.Hot, "here", b"x")?
+                assert (try storage.Storage.copy(.Hot, "here", "there")) is .Err(e) && e.kind == .Unsupported
+            }
+        }
+    }
 }
 
 test "an upload of a process that ended" {
