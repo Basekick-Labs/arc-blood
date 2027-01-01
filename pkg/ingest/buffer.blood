@@ -273,9 +273,15 @@ pub struct BufferStats {
     pub early: u64 = 0
     pub early_not_due: u64 = 0
     pub early_over_budget: u64 = 0
+    /// The same for [[Buffer.await_watches]].
+    pub watched_early: u64 = 0
+    pub watched_not_due: u64 = 0
+    pub watched_over_budget: u64 = 0
     /// Buffers that are being stored before their time, and calls of [[Buffer.expect]] that [[Buffer.forget]] has not ended.
     pub early_running: u64 = 0
     pub expected: u64 = 0
+    /// Writes between [[Buffer.open_watch]] and [[Buffer.end_watch]].
+    pub watched: u64 = 0
 }
 
 priv struct Buf {
@@ -392,6 +398,39 @@ priv struct Expecting {
     error: str
 }
 
+/// A write whose sender waits until its rows are stored, from [[Buffer.open_watch]] to [[Buffer.end_watch]], which must
+/// follow on every path.
+pub linear struct Watch { priv id: u64 }
+
+/// For a fake [[Buffer]] in a test, and at the end of the process.
+pub fn Watch.end_for_test(move w: Watch) { let Watch { .. } = move w }
+
+/// What became of all rows of a watched write.
+@derive(Copy, Eq, Show)
+pub enum Fate {
+    /// Each row is in a stored file, or there were none.
+    Stored
+    /// A flush failed. The log has its rows and replays them.
+    InLog
+    /// A flush failed, and the log does not have `rows` of it. They can be stored all the same.
+    AtRisk { rows: u64 }
+    /// The numbers do not add up.
+    Unclear
+}
+
+/// The rows of a [[Watch]]. Every row is in `taken`, and in `held` until the flush that has it has ended. Those that
+/// were not in a flush that `failed` are stored then.
+priv struct Watched {
+    taken: u64 = 0
+    held: u64 = 0
+    failed: u64 = 0
+    at_risk: u64 = 0
+    /// The buffers that got rows of it: when to try to have them stored before their time. 0: at the next round.
+    keys: Map<str, u64>
+    /// There was no room for an early flush, and none of its flushes has ended since.
+    refused: bool = false
+}
+
 /// A database that takes no rows. Give it back with [[Buffer.unseal]].
 pub linear struct Seal { priv database: str }
 
@@ -420,6 +459,8 @@ priv struct State {
     told: std.SecureMap<str, bool>
     pending: Map<u64, Pending>
     imports: Map<u64, Importing>
+    /// By ids of their own: an [[Owned]] can name either.
+    watched: Map<u64, Watched>
     /// Keys whose aged rows are being stored: a slow store must not collect many tasks of one key.
     aging: std.SecureMap<str, bool>
     waiters: Map<u64, Waiter>
@@ -479,7 +520,7 @@ priv fn new_state(o: BufferOptions) -> std.sync.Shared<std.sync.Mutex<State>> ne
         expecting: Map.new(), early_running: 0, early: o.early_flushes, handed: move handed, handed_swept: 0, deferred_at: .None,
         writing: move writing, sealed: move sealed, unclear: move unclear, told: move told,
         buffers: move buffers, due: std.BTreeMap.new(), full: std.BTreeMap.new(), queue: std.VecDeque.new(), over: move over,
-        pending: Map.new(), imports: Map.new(), full_told: .None, aging: move aging, waiters: Map.new(), declaring: Declaring {}, next_id: 0, phase: .Open,
+        pending: Map.new(), imports: Map.new(), watched: Map.new(), full_told: .None, aging: move aging, waiters: Map.new(), declaring: Declaring {}, next_id: 0, phase: .Open,
         workers: 0, queued_running: 0, aged_running: 0, closers: 0, log_told: .None, unlogged_told: .None, intents_told: .None, log_stuck_until: 0, intents_stuck_until: 0,
         stats: BufferStats {}, changed: std.sync.Shared.new(std.sync.WaitFlag.new()),
     })
@@ -610,7 +651,7 @@ priv fn State.end(mut s: State, id: u64, rows: u64, unlogged: u64, o: Outcome) {
         }
         for x in p.owners {
             // It can have given up waiting.
-            let .Some(at) = s.imports.index_of_opt(x.import) else { continue }
+            let .Some(at) = s.imports.index_of_opt(x.import) else { s.end_watched(x, failed); continue }
             let all = s.imports.values_view_mut()
             all[at].unlogged -= x.unlogged
             all[at].held -= x.rows
@@ -1047,6 +1088,16 @@ pub shareable service Buffer {
     fn await_stored(_e: Expected, _ns: u64) -> bool fails { NotStored } { fail .Unavailable }
     /// Leaves nothing behind. A flush that a worker has already goes on.
     fn forget(move e: Expected) { let Expected { .. } = move e }
+    /// Begins to count the rows of one request, see [[Watch]].
+    fn open_watch() -> Watch { Watch { id: 0 } }
+    fn write_watched(_w: Watch, database: str, measurement: str, move batch: Batch) fails { WriteError } { Buffer.write(database, measurement, move batch)? }
+    /// Waits until at least one of these writes has its [[Fate]], something else changes, or `until`, a time of the monotonic
+    /// clock. Each is the id of a [[Watch]] and how many rows its request wrote. All rows have to be written before.
+    /// `interval_ns`: a measurement is stored before its time for them, at most once in this time; 0 for never.
+    fn await_watches(_writes: [(u64, u64)], _interval_ns: u64, _until: u64) -> Vec<(u64, Fate)> { [] }
+    /// What is known to have gone wrong with rows of the write, although others are still on their way. For whoever gives up.
+    fn known_failure(_id: u64) -> Option<Fate> { .None }
+    fn end_watch(move w: Watch) { let Watch { .. } = move w }
     /// Refuses new rows and stores the rest. True when nothing was lost since the start. Call it
     /// when no request runs any more, in a scope that is not cancelled: a store on the network
     /// fails in a cancelled one. When no worker runs, or the last one is cancelled, it stores
@@ -1237,6 +1288,45 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
 
     fn await_stored(e: Expected, ns: u64) -> bool fails { NotStored } { await_until(state, l, o.max_bytes, wake, e.id, std.u64.saturating_add(std.sync.wait_clock_ns(), ns))? }
 
+    fn open_watch() -> Watch {
+        Watch { id: state.with_mutex { mut s =>
+            s.next_id += 1
+            s.watched.insert(s.next_id, Watched { keys: Map.new() })
+            s.next_id
+        } }
+    }
+
+    fn write_watched(w: Watch, database: str, measurement: str, move batch: Batch) fails { WriteError } {
+        write_rows(state, l, o, wake, database, measurement, move batch, .Some(w.id), o.log)?
+    }
+
+    fn await_watches(writes: [(u64, u64)], interval_ns: u64, until: u64) -> Vec<(u64, Fate)> {
+        let now = std.sync.wait_clock_ns()
+        let found: Vec<(u64, Fate)> = []
+        let tasks: u64 = 0
+        let end = until
+        let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = state.with_mutex { mut s =>
+            for (id, written) in writes {
+                if s.fate(id, written) is .Some(f) { found.push((id, f)); continue }
+                if interval_ns == 0 || s.phase != .Open { continue }
+                let (n, next) = s.store_watched(l, o.max_bytes, id, interval_ns, now)
+                tasks += n
+                if next is .Some(at) { end = std.num.min(end, at) }
+            }
+            if found.is_empty() { .Some(s.changed.share()) } else { .None }
+        }
+        for _ in 0..std.num.min(tasks, l.workers) { let _ = wake.try_send(()) }
+        if move flag is .Some(flag) { let _ = wait_flag(move flag, end) }
+        found
+    }
+
+    fn known_failure(id: u64) -> Option<Fate> { state.with_mutex { mut s => if s.watched.get_view(id) is .Some(w) { w.failure() } else { .None } } }
+
+    fn end_watch(move w: Watch) {
+        let Watch { id } = move w
+        state.with_mutex { mut s => { let _ = s.watched.remove(id) } }
+    }
+
     fn forget(move e: Expected) {
         let Expected { id } = move e
         state.with_mutex { mut s => s.forget(id) }
@@ -1283,6 +1373,7 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
             r.deferred_buffers = s.full.len()
             r.early_running = s.early_running
             r.expected = s.expecting.len()
+            r.watched = s.watched.len()
             for i in 0..s.queue.len() { if s.queue.get(i) is .Some(t) { r.queued_rows += t.rows } }
             let first = now
             for p in s.pending.values_view() {
@@ -1698,7 +1789,9 @@ priv fn State.accept(mut s: State, l: Limits, key: str, signature: str, bytes: u
 }
 
 fn add_owner(mut owners: Vec<Owned>, x: Owned) {
-    for i in 0..owners.len() {
+    // From the end: many writes can have rows here, and the next batch is mostly of the last one.
+    for back in 0..owners.len() {
+        let i = owners.len() - 1 - back
         let o = owners[i]
         if o.import == x.import { owners[i] = Owned { import: o.import, rows: o.rows + x.rows, unlogged: o.unlogged + x.unlogged }; return }
     }
@@ -1706,7 +1799,16 @@ fn add_owner(mut owners: Vec<Owned>, x: Owned) {
 }
 
 priv fn State.note_import(mut s: State, id: u64, key: str, rows: u64, unlogged: u64) {
-    let .Some(at) = s.imports.index_of_opt(id) else { return }
+    let .Some(at) = s.imports.index_of_opt(id) else {
+        if s.watched.index_of_opt(id) is .Some(w) {
+            s.watched.with_value_mut(w, { mut w =>
+                w.taken += rows
+                w.held += rows
+                w.keys.insert(key.clone(), 0)
+            })
+        }
+        return
+    }
     let name = names_of(key).1.clone()
     s.imports.with_value_mut(at, { mut i =>
         i.unlogged += unlogged
@@ -2026,6 +2128,72 @@ pub fn store_tables(tables: [(str, str)], interval_ns: u64, budget_ns: u64) need
     let r = try Buffer.await_stored(e, budget_ns)
     Buffer.forget(move e)
     if !r? { fail .Late }
+}
+
+/// Rows of a watched write were in a flush that has ended. Its sender can have given up waiting.
+priv fn State.end_watched(mut s: State, x: Owned, failed: bool) {
+    let .Some(at) = s.watched.index_of_opt(x.import) else { return }
+    s.watched.with_value_mut(at, { mut w =>
+        w.held -= x.rows
+        w.refused = false
+        // Which rows a failed flush did store is not known by write.
+        if failed {
+            w.failed += x.rows
+            w.at_risk += x.unlogged
+        }
+    })
+}
+
+/// What became of the write, once each flush with rows of it has ended. Not before: a later one can be worse. `written` is
+/// what its request counted.
+priv fn State.fate(s: State, id: u64, written: u64) -> Option<Fate> {
+    let .Some(w) = s.watched.get_view(id) else { return .Some(.Unclear) }
+    if w.held > 0 { return .None }
+    .Some(w.failure() ?? (if w.taken == written { Fate.Stored } else { Fate.Unclear }))
+}
+
+/// The worst that is known by now.
+priv fn Watched.failure(w: Watched) -> Option<Fate> { if w.at_risk > 0 { .Some(.AtRisk { rows: w.at_risk }) } else if w.failed > 0 { .Some(.InLog) } else { .None } }
+
+/// Has the buffers with rows of the write stored that may be now. How many, and when to try the next one. At the first that
+/// finds no room it stops: it goes on when a flush with rows of the write has ended, or when another of its buffers may be stored.
+priv fn State.store_watched(mut s: State, l: Limits, max_bytes: u64, id: u64, interval: u64, now: u64) -> (u64, Option<u64>) {
+    let due: Vec<str> = []
+    let next: Option<u64> = .None
+    if s.watched.get_view(id) is .Some(w) {
+        let woken = !w.refused
+        for at in w.keys.values() { if at > now { next = .Some(std.num.min(next ?? at, at)) } else if at > 0 { woken = true } }
+        if woken { for (k, at) in w.keys.entries() { if at <= now { due.push(k.clone()) } } }
+    }
+    let n: u64 = 0
+    let refused = false
+    for k in due {
+        // When to try again. `.None`: never.
+        let again: Option<u64> = .None
+        let last = s.handed.get_cloned_str(k)
+        let when = std.u64.saturating_add(last ?? 0, interval)
+        if refused { again = .Some(0) } else if last.is_some() && now < when {
+            s.stats.watched_not_due += 1
+            again = .Some(when)
+            next = .Some(std.num.min(next ?? when, when))
+        } else if !s.has_early_room(l, max_bytes, now) {
+            s.stats.watched_over_budget += 1
+            refused = true
+            again = .Some(0)
+        } else if s.buffers.get_view_str(k) is .Some(b) && b.owners.any({ o => o.import == id }) {
+            s.early_running += 1
+            s.stats.watched_early += 1
+            if s.detach_as(k, .Queued, true) is .Some(t) { s.queue.push_back(move t) }
+            n += 1
+        }
+        if s.watched.index_of_opt(id) is .Some(i) {
+            s.watched.with_value_mut(i, { mut w =>
+                if again is .Some(at) { w.keys.insert(k.clone(), at) } else { let _ = w.keys.remove(k) }
+                w.refused = refused
+            })
+        }
+    }
+    (n, next)
 }
 
 const STOPPING: str = "the server is stopping"

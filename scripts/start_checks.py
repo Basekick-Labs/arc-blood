@@ -479,5 +479,78 @@ for value in ("false", ""):
     out, err = good(f"TLS files with server.tls_enabled '{value}'", **{**tls("none.crt"), "ARC_SERVER_TLS_ENABLED": value})
     ok(f"TLS files with server.tls_enabled '{value}': a warning without the paths", "Arc serves plain HTTP" in out and "none.crt" not in out + err)
 
+
+def text_of(s):
+    b = s.encode()
+    return bytes([0xA0 | len(b)]) + b
+
+
+def waiting(path, kind, body):
+    """A write that waits until its rows are visible, sent on a connection of its own."""
+    c = socket.create_connection(("127.0.0.1", int(port)), timeout=60)
+    c.sendall(f"POST /api/v1/write/{path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Type: {kind}\r\nx-arc-database: d\r\nx-arc-wait: visible\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+    return c
+
+
+def line(table):
+    return waiting("line-protocol", "text/plain", f"{table} v=1i {time.time_ns()}".encode())
+
+
+def reply(c):
+    """Status, reason and whether the rows are visible."""
+    with c:
+        data = b""
+        while part := c.recv(65536):
+            data += part
+    head = data.decode().partition("\r\n\r\n")[0]
+    reason = re.search(r"(?im)^x-arc-visible-reason: (\S+)", head)
+    return head[9:12], reason[1] if reason else "", "x-arc-visible: true" in head.lower()
+
+
+# Writes that wait are answered by a task of the server and not by their worker.
+with tempfile.TemporaryDirectory() as where:
+    for interval in ("1000", "3600000"):
+        port = free_port()
+        p = start(where, ARC_SERVER_PORT=port, ARC_AUTH_ENABLED="false", ARC_INGEST_WAIT_VISIBLE_ENABLED="true", ARC_INGEST_WAIT_VISIBLE_MIN_INTERVAL_MS=interval, ARC_INGEST_MAX_BUFFER_AGE_MS="90000")
+        try:
+            for _ in range(300):
+                try:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5).close()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            if interval == "1000":
+                got = reply(line("a"))
+                ok("a waiting write of line protocol", got == ("204", "", True), got)
+                got = reply(waiting("msgpack", "application/msgpack", b"\x82" + text_of("m") + text_of("b") + text_of("columns") + b"\x82" + text_of("time") + b"\x91\xd3" + time.time_ns().to_bytes(8, "big") + text_of("v") + b"\x91\x01"))
+                ok("a waiting write of MessagePack", got == ("204", "", True), got)
+                # Together more than the 1,024 that may wait at once: an answer gives its place back.
+                answers = [reply(c) for _ in range(4) for c in [line("c") for _ in range(300)]]
+                ok("1,200 waiting writes, 300 at once", answers == [("204", "", True)] * 1200, {x: answers.count(x) for x in set(answers)})
+            else:
+                # Stored a moment ago, so the next ones wait for the whole time, and the stop comes first.
+                reply(line("c"))
+                late = [line("c") for _ in range(20)]
+                # A new measurement gets no directory: that flush fails, and there is no log.
+                os.chmod(os.path.join(where, "data/arc/d"), 0o500)
+                half = waiting("line-protocol", "text/plain", f"new v=1i {time.time_ns()}\nc v=1i {time.time_ns()}".encode())
+                time.sleep(2)
+                since = time.monotonic()
+                p.send_signal(signal.SIGTERM)
+                answers = [reply(c) for c in late]
+                got = reply(half)
+                os.chmod(os.path.join(where, "data/arc/d"), 0o700)
+                took = time.monotonic() - since
+                ok("a stop hides no flush that failed", got == ("500", "flush_failed_rows_at_risk", False), got)
+                ok("a stop answers the writes that wait", answers == [("202", "shutdown", False)] * 20 and took < 10, (answers, took))
+            if p.poll() is None:
+                p.send_signal(signal.SIGTERM)
+            out, err = p.communicate(timeout=60)
+            ok("a server with waiting writes stops", p.returncode == 0, (p.returncode, end_of(out + err)))
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.communicate()
+
 print(f"{failures} failed")
 sys.exit(failures != 0)
