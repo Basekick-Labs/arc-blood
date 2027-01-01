@@ -305,7 +305,7 @@ Recovery runs at the start of every cycle, for all tiers, limited to the cycle's
 | State | Action |
 |---|---|
 | Body does not parse | copy to `<name>.quarantined`, delete the original; an error in the log names both, and `arc_compaction_manifests_parked_unparseable_total` counts it |
-| Output key invalid | same |
+| Output key invalid | copied and deleted in the same way; a warning, not counted |
 | Output missing | delete the manifest; inputs compact again. The port reports inputs that are missing too |
 | Recorded size ≤ 0 | error, kept [R] |
 | Size differs, all inputs present | delete the output, then the manifest |
