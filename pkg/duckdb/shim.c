@@ -1034,3 +1034,58 @@ int32_t arc_duck_list_entries(uint64_t h, uint32_t at, uint64_t *starts, size_t 
     }
     return 0;
 }
+
+/* Only for an experiment, not for a merge: says who holds the memory of this process. A file `<pid>.ask` in $MEMORY_PROBE holds one
+ * word, and the answer goes to `<pid>.answer`. */
+#if defined(__linux__)
+#include <malloc.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+extern int duckdb_je_mallctl(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) __attribute__((weak));
+static void *probe_loop(void *dir) {
+    char ask[600], tmp[600], answer[600], word[32];
+    snprintf(ask, sizeof ask, "%s/%d.ask", (char *)dir, getpid());
+    snprintf(tmp, sizeof tmp, "%s/%d.tmp", (char *)dir, getpid());
+    snprintf(answer, sizeof answer, "%s/%d.answer", (char *)dir, getpid());
+    for (;;) {
+        usleep(100000);
+        FILE *f = fopen(ask, "r");
+        if (!f) continue;
+        int got = fscanf(f, "%31s", word);
+        fclose(f);
+        if (got != 1) continue;
+        unlink(ask);
+        FILE *o = fopen(tmp, "w");
+        if (!o) continue;
+        if (!strcmp(word, "trim")) fprintf(o, "trim %d\n", malloc_trim(0));
+        else if (!duckdb_je_mallctl) fprintf(o, "none\n");
+        else if (!strcmp(word, "purge")) fprintf(o, "purge %d\n", duckdb_je_mallctl("arena.4096.purge", NULL, NULL, NULL, 0));
+        else {
+            uint64_t epoch = 1; size_t n = sizeof epoch;
+            duckdb_je_mallctl("epoch", &epoch, &n, &epoch, n);
+            bool on = false; n = sizeof on;
+            int rc = duckdb_je_mallctl("background_thread", &on, &n, NULL, 0);
+            fprintf(o, "JE background_thread %d\nJE background_thread_error %d\n", on, rc);
+            const char *names[] = {"allocated", "active", "metadata", "resident", "mapped", "retained"};
+            for (int i = 0; i < 6; i++) {
+                char name[40]; size_t v = 0; n = sizeof v; snprintf(name, sizeof name, "stats.%s", names[i]);
+                rc = duckdb_je_mallctl(name, &v, &n, NULL, 0);
+                fprintf(o, "JE %s %ld\n", names[i], rc ? -1L : (long)(v >> 20));
+            }
+            malloc_info(0, o);
+        }
+        fclose(o);
+        rename(tmp, answer);
+    }
+    return NULL;
+}
+__attribute__((constructor)) static void probe_start(void) {
+    const char *dir = getenv("MEMORY_PROBE");
+    pthread_t t;
+    if (dir && *dir && !pthread_create(&t, NULL, probe_loop, strdup(dir))) pthread_detach(t);
+}
+#endif

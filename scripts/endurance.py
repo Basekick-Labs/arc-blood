@@ -242,7 +242,7 @@ def settings():
 def start():
     """Starts the server. How long it took until it was ready."""
     global live, port
-    port = free_port(); at = time.time(); live = subprocess.Popen([BIN], cwd=root, env=settings(), stdin=subprocess.DEVNULL, stdout=open(LOG, 'ab'), stderr=subprocess.STDOUT)
+    port = free_port(); at = time.time(); live = subprocess.Popen([BIN], cwd=root, env={**settings(), 'MEMORY_PROBE': root}, stdin=subprocess.DEVNULL, stdout=open(LOG, 'ab'), stderr=subprocess.STDOUT)
     while True:
         assert live.poll() is None, ('the server ended at the start', open(LOG, errors='replace').read()[-1500:])
         assert time.time() < at + 120, 'not ready in 120 s'
@@ -665,43 +665,37 @@ def sample(broker):
         if taken % (30 if LONG else 10) == 0:
             print('%6.1f min  %d rows  %s  %d files open  %d threads  data %s in %d files  %s' % (s['at'] / 60, s['rows'], show(s['memory'], 'memory'), s['files_open'], s['threads'], show(s['data'], ''), s['data_files'], dict(done)), flush=True)
 
-GDB = """set pagination off
-set confirm off
-set $f = (void*)((void*(*)(const char*, const char*))fopen)("%(xml)s", "w")
-call ((int(*)(int, void*))malloc_info)(0, $f)
-call ((int(*)(void*))fclose)($f)
-set $p = (long*)((void*(*)(unsigned long))malloc)(64)
-set $p[0] = 1
-set $p[1] = 8
-call ((int(*)(const char*, void*, void*, void*, unsigned long))duckdb_je_mallctl)("epoch", 0, 0, $p, 8)
-set $p[2] = 0
-set $p[1] = 1
-call ((int(*)(const char*, void*, void*, void*, unsigned long))duckdb_je_mallctl)("background_thread", $p + 2, $p + 1, 0, 0)
-printf "JE background_thread %%ld\\n", $p[2] * 1048576
-"""
-JE = ('allocated', 'active', 'metadata', 'resident', 'mapped', 'retained')
-
 def rss():
     v = dict(re.findall(r'^(Rss|Anonymous|LazyFree):\s+(\d+) kB', open('/proc/%d/smaps_rollup' % live.pid).read(), re.M)); return {k: int(n) // 1024 for k, n in v.items()}
 
-def debug(commands):
-    path = root + '/gdb'; open(path, 'w').write(commands); t = time.time()
-    x = subprocess.run(['sudo', 'gdb', '-q', '-batch', '-p', str(live.pid), '-x', path], capture_output=True, text=True, timeout=300); return x.stdout[-6000:] + x.stderr[-1500:], time.time() - t
+def maps():
+    """Anonymous mappings: how many, and the resident MB, by the size of the mapping. And the largest."""
+    groups, large = {}, []
+    for b in re.split(r'(?m)^(?=[0-9a-f]+-[0-9a-f]+ )', open('/proc/%d/smaps' % live.pid).read())[1:]:
+        head = b.split('\n', 1)[0].split(); name = head[5] if len(head) > 5 else ''
+        v = {k: int(n) for k, n in re.findall(r'^(Size|Anonymous):\s+(\d+) kB', b, re.M)}
+        if not v['Anonymous']: continue
+        size = v['Size']; g = name if name.startswith('[') else 'file' if name else next((t for t, n in (('under 1 MB', 1024), ('under 4 MB', 4096), ('under 16 MB', 16384), ('under 64 MB', 65536)) if size < n), '64 MB and more')
+        n, r = groups.get(g, (0, 0)); groups[g] = (n + 1, r + v['Anonymous']); large.append((v['Anonymous'] // 1024, size // 1024, head[0][:-4], name))
+    return {g: (n, r // 1024) for g, (n, r) in groups.items()}, sorted(large, reverse=True)[:12]
+
+def say(word):
+    path = '%s/%d' % (root, live.pid); open(path + '.new', 'w').write(word); os.rename(path + '.new', path + '.ask'); end = time.time() + 60
+    while not os.path.exists(path + '.answer'):
+        if time.time() > end: return 'no answer'
+        time.sleep(0.05)
+    text = open(path + '.answer').read(); os.unlink(path + '.answer'); return text
 
 def probe(c, name, trim=False):
     """Only for an experiment: who has the memory. glibc's heaps, DuckDB's allocator, and DuckDB's own account."""
     if sys.platform != 'linux': return
-    xml = root + '/heap.xml'; status, r = c.ask('GET', '/api/v1/debug/duckdb-memory', ok=(200, 500, 504)); text = GDB % dict(xml=xml)
-    for k in JE: text += 'set $p[2] = 0\nset $p[1] = 8\ncall ((int(*)(const char*, void*, void*, void*, unsigned long))duckdb_je_mallctl)("stats.%s", $p + 2, $p + 1, 0, 0)\nprintf "JE %s %%ld\\n", $p[2]\n' % (k, k)
-    before = rss(); said, took = debug(text)
-    subprocess.run(['sudo', 'chmod', 'a+r', xml]); x = open(xml).read() if os.path.exists(xml) else ''; end = x[x.rfind('</heap>'):]
+    status, r = c.ask('GET', '/api/v1/debug/duckdb-memory', ok=(200, 500, 504)); before = rss(); said = say('stats'); end = said[said.rfind('</heap>'):]
     n = {t: int(z) for t, z in re.findall(r'<total type="(\w+)" count="\d+" size="(\d+)"', end)}; n.update({'system ' + t: int(z) for t, z in re.findall(r'<system type="(\w+)" size="(\d+)"', end)})
-    line = dict(name=name, at=int(time.time() - began), rss=before, heaps=x.count('<heap '), glibc={k: v >> 20 for k, v in n.items()}, duckdb_allocator={k: int(v) >> 20 for k, v in re.findall(r'^JE (\w+) (-?\d+)', said, re.M)},
-        duckdb=r.get('total_memory_bytes', r if status != 200 else {t['tag']: t['memory_bytes'] >> 20 for t in r['by_tag'] if t['memory_bytes'] >> 20}), tags={t['tag']: t['memory_bytes'] >> 20 for t in r.get('by_tag', []) if t['memory_bytes'] >> 20}, stopped=round(took, 1))
-    if not n or not line['duckdb_allocator']: line['gdb'] = said[-1500:]
+    groups, large = maps()
+    line = dict(name=name, at=int(time.time() - began), rss=before, heaps=said.count('<heap '), glibc={k: v >> 20 for k, v in n.items()}, duckdb_allocator={k: int(v) for k, v in re.findall(r'^JE (\w+) (-?\d+)', said, re.M)},
+        duckdb={t['tag']: t['memory_bytes'] >> 20 for t in r['by_tag'] if t['memory_bytes'] >> 20} if status == 200 else status, mappings=groups, largest=large)
     if trim:
-        said, took = debug('call ((int(*)(unsigned long))malloc_trim)(0)\n'); line['after malloc_trim'] = rss(); line['trim'] = said[-120:]
-        said, took = debug('call ((int(*)(const char*, void*, void*, void*, unsigned long))duckdb_je_mallctl)("arena.4096.purge", 0, 0, 0, 0)\n'); line['after the purge of DuckDB\'s allocator'] = rss(); line['purge'] = said[-120:]
+        line['trim'] = say('trim').strip(); line['after malloc_trim'] = rss(); line['purge'] = say('purge').strip(); time.sleep(1); line["after the purge of DuckDB's allocator"] = rss()
     print('PROBE', json.dumps(line), flush=True)
     with open(out + '/memory.txt', 'a') as f: f.write('PROBE ' + json.dumps(line) + '\n')
 
