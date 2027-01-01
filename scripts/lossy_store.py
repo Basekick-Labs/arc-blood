@@ -1,5 +1,5 @@
 """SeaweedFS (scripts/fetch-seaweedfs.sh) behind a proxy that loses answers and requests, for the tests that kill the server."""
-import contextlib, hashlib, os, random, re, socket, sys, threading, time, urllib.parse
+import contextlib, hashlib, os, random, re, socket, struct, sys, threading, time, urllib.parse
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'conformance'))
 import s3
@@ -8,6 +8,7 @@ class Proxy:
     """Between the server and the store. Its port is in the signed requests, and SeaweedFS takes what they say."""
     def __init__(self, port, seed):
         self.to, self.faults, self.lost, self.lost_writes, self.dropped = port, False, 0, 0, 0
+        self.connections, self.reused = 0, 0
         # When this answers true for the first line of a request, that is the last one that the store gets.
         self.last, self.is_cut = None, False
         self.read, self.contents, self.rewritten, self.turn = None, {}, [], threading.Lock()
@@ -19,37 +20,57 @@ class Proxy:
     def run(self):
         while True: threading.Thread(target=self.serve, args=(self.socket.accept()[0],), daemon=True).start()
     def serve(self, client):
+        """The server keeps its connections, so the losses come over used ones too. Each request goes to the store over a new one."""
+        self.connections += 1; count = 0
         try:
             with client:
-                data = b''
-                while b'\r\n\r\n' not in data:
-                    more = client.recv(65536)
-                    if not more: return
-                    data += more
-                head, body = data.split(b'\r\n\r\n', 1)
-                fields = dict(x.lower().split(b':', 1) for x in head.split(b'\r\n')[1:])
-                while len(body) < int(fields.get(b'content-length', 0)):
-                    more = client.recv(1 << 20)
-                    if not more: return
-                    body += more
-                chance = self.rnd.random() if self.faults else 1
-                if self.is_cut: return
-                if chance < 0.05: self.dropped += 1; return
-                if self.wait: time.sleep(self.wait(head.split(b'\r\n')[0]))
-                lines = [x for x in head.split(b'\r\n') if not x.lower().startswith(b'connection:')]
-                key = self.data_file(head.split(b'\r\n')[0].decode())
-                # One such write at a time, so that each content is seen.
-                with self.turn if key else contextlib.nullcontext():
-                    with socket.create_connection(('127.0.0.1', self.to), timeout=60) as store:
-                        store.sendall(b'\r\n'.join(lines + [b'Connection: close', b'', b'']) + body)
-                        answer = b''.join(iter(lambda: store.recv(1 << 20), b''))
-                    if key and b' 200' in answer[:12]: self.note(key)
-                if self.last and self.last(head.split(b'\r\n')[0]): self.is_cut = True; return
-                if chance < 0.15:
-                    self.lost += 1; self.lost_writes += head[:4] in (b'PUT ', b'POST')
-                    return
-                client.sendall(answer)
+                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1); data = b''
+                while (request := self.request(client, data)) and self.pass_on(client, *request[:3]): count += 1; self.reused += count > 1; data = request[3]
         except OSError: pass
+    def request(self, client, data):
+        """The next request on the connection: its head, its fields, its body, and what came after it."""
+        while b'\r\n\r\n' not in data:
+            more = client.recv(65536)
+            if not more: return None
+            data += more
+        head, body = data.split(b'\r\n\r\n', 1)
+        fields = {k.lower(): v.strip() for k, v in (x.split(b':', 1) for x in head.split(b'\r\n')[1:])}
+        size = int(fields.get(b'content-length', 0)); parts, have = [body], len(body)
+        while have < size:
+            more = client.recv(1 << 20)
+            if not more: return None
+            parts.append(more); have += len(more)
+        body = b''.join(parts); return head, fields, body[:size], body[size:]
+    def lose(self, client):
+        """Half of the connections break, the others end."""
+        if self.rnd.random() < 0.5: client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+        return False
+    def pass_on(self, client, head, fields, body):
+        """False when the connection is at its end."""
+        chance = self.rnd.random() if self.faults else 1; first = head.split(b'\r\n')[0]
+        if self.is_cut: return False
+        if chance < 0.05: self.dropped += 1; return self.lose(client)
+        if self.wait: time.sleep(self.wait(first))
+        lines = [x for x in head.split(b'\r\n') if not x.lower().startswith(b'connection:')]
+        key = self.data_file(first.decode())
+        # One such write at a time, so that each content is seen.
+        with self.turn if key else contextlib.nullcontext():
+            with socket.create_connection(('127.0.0.1', self.to), timeout=60) as store:
+                store.sendall(b'\r\n'.join(lines + [b'Connection: close', b'', b'']) + body)
+                answer = b''.join(iter(lambda: store.recv(1 << 20), b''))
+            if key and b' 200' in answer[:12]: self.note(key)
+        if self.last and self.last(first): self.is_cut = True; return False
+        if chance < 0.15:
+            self.lost += 1; self.lost_writes += head[:4] in (b'PUT ', b'POST')
+            # Some of them end inside the answer.
+            if chance > 0.12: client.sendall(answer[:self.rnd.randrange(1, max(2, len(answer)))])
+            return self.lose(client)
+        top, _, rest = answer.partition(b'\r\n\r\n'); top = [x for x in top.split(b'\r\n') if not x.lower().startswith(b'connection:')]
+        ends = any(x.lower().startswith((b'content-length:', b'transfer-encoding:')) for x in top) or top[0].split(b' ')[1:2] in ([b'204'], [b'304'])
+        # After some answers the store closes, as S3 does.
+        stays = ends and fields.get(b'connection', b'').lower() != b'close'
+        client.sendall(b'\r\n'.join(top + ([] if stays else [b'Connection: close'])) + b'\r\n\r\n' + rest)
+        return stays and chance > 0.2
     def data_file(self, line):
         """The path of the data file that a request with this first line writes."""
         method, target = line.split(' ')[:2]; path, _, query = target.partition('?'); path = urllib.parse.unquote(path)
@@ -60,6 +81,10 @@ class Proxy:
         of another one (pkg/query/versions.blood). So no writer may use a name again. Only the files in `_schema/` change."""
         body = self.read(path)
         if body is not None and self.contents.setdefault(path, hashlib.sha256(body).digest()) != hashlib.sha256(body).digest(): self.rewritten.append(path)
+    def summary(self):
+        """What it did. Without requests over used connections a test shows little about a server that keeps them."""
+        assert self.reused, 'no connection had a second request'
+        return 'the proxy lost %d answers, %d of them to writes, and %d requests; %d of its requests came over a used connection, and there were %d connections' % (self.lost, self.lost_writes, self.dropped, self.reused, self.connections)
     def mend(self): self.last, self.is_cut = None, False
 
 def free_port():

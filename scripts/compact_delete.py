@@ -238,7 +238,7 @@ try:
     live.terminate(); assert live.wait(40) == 0
     # A delete in the store takes too long to be over before the kill.
     assert ROUNDS < 8 or (stats['open_jobs'] and stats['in_the_middle'] and (far or stats['confirmed_before_the_kill'])), ('the kills missed', stats)
-    if far: print('the proxy lost %d answers, %d of them to writes, and %d requests' % (far.proxy.lost, far.proxy.lost_writes, far.proxy.dropped)); assert far.proxy.lost_writes
+    if far: print(far.proxy.summary()); assert far.proxy.lost_writes
     print('ok rounds=%d seed=%d kept=%d %s' % (ROUNDS, SEED, sum(keep.values()), stats))
 except BaseException:
     print('FAILED seed=%d, files in %s, confirmed %s' % (SEED, root, confirmed), *trace, sep='\n  ', file=sys.stderr); raise

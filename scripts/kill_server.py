@@ -404,6 +404,6 @@ assert not FULL or MODE != 'durable' or any(status == 503 for status, _ in refus
 print('ok', MODE, number + 1, 'rounds', total, 'oldest missing answer %.3f s before its kill' % longest)
 if MODE == 'queued' and not FULL: print('in part: %d requests, the oldest answered %.1f ms before its kill' % (parted, 1000 * oldest_part))
 print('acknowledged', dict(taken), 'recoveries', dict(seen))
-if S3: print('the proxy lost %d answers, %d of them to writes, and %d requests' % (proxy.lost, proxy.lost_writes, proxy.dropped)); assert proxy.lost_writes > 0
+if S3: print(proxy.summary()); assert proxy.lost_writes > 0
 if COMPACT: print('compacted files at the ends', jobs, 'cycles', dict(cycles), 'reads', dict(reads)); assert jobs > number + 1 and reads['ok'] > 0; assert total['kills_amid_jobs'] > 0, 'no kill fell into a compaction job'
 if FULL: print('writes again after %.2f s; most starts until the log was empty: %d; refusals' % (slowest, most), refused.most_common(12))
