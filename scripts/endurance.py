@@ -242,7 +242,7 @@ def settings():
 def start():
     """Starts the server. How long it took until it was ready."""
     global live, port
-    port = free_port(); at = time.time(); live = subprocess.Popen([BIN], cwd=root, env=settings(), stdin=subprocess.DEVNULL, stdout=open(LOG, 'ab'), stderr=subprocess.STDOUT)
+    port = free_port(); at = time.time(); live = subprocess.Popen([BIN], cwd=root, env={**settings(), **dict(x.split('=', 1) for x in os.environ.get('SERVER_ENV', '').split())}, stdin=subprocess.DEVNULL, stdout=open(LOG, 'ab'), stderr=subprocess.STDOUT)
     while True:
         assert live.poll() is None, ('the server ended at the start', open(LOG, errors='replace').read()[-1500:])
         assert time.time() < at + 120, 'not ready in 120 s'
