@@ -25,7 +25,7 @@ class Server:
     def __init__(self, where, name, **more):
         self.port, self.log = free_port(), '%s/%s.log' % (where, name); os.makedirs(where, exist_ok=True); servers.append(self)
         env = {'PATH': '/usr/bin:/bin', 'HOME': where, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_SERVER_HOST': '127.0.0.1', 'ARC_SERVER_PORT': str(self.port), 'ARC_AUTH_ENABLED': 'false', 'ARC_DATABASE_THREAD_COUNT': '2',
-               'ARC_WAL_ENABLED': 'true', 'ARC_WAL_ACK_MODE': 'durable', 'ARC_INGEST_MAX_BUFFER_AGE_MS': '600000', 'ARC_COMPACTION_ENABLED': 'true', 'ARC_COMPACTION_HOURLY_SCHEDULE': '0 0 30 2 *', 'ARC_COMPACTION_DAILY_SCHEDULE': '0 0 30 2 *', 'ARC_COMPACTION_HOURLY_MIN_FILES': '2', **more}
+               'ARC_WAL_ENABLED': 'true', 'ARC_WAL_ACK_MODE': 'durable', 'ARC_INGEST_MAX_BUFFER_AGE_MS': '600000', 'ARC_COMPACTION_ENABLED': 'true', 'ARC_COMPACTION_HOURLY_SCHEDULE': '0 0 30 2 *', 'ARC_COMPACTION_DAILY_SCHEDULE': '0 0 30 2 *', 'ARC_COMPACTION_DAILY_MIN_FILES': '2', **more}
         self.live = subprocess.Popen([BIN], cwd=where, env=env, stdin=subprocess.DEVNULL, stdout=open(self.log, 'ab'), stderr=subprocess.STDOUT)
     def said(self): return open(self.log, errors='replace').read()
     def ask(self, method, path, body=None, **headers):
@@ -67,7 +67,7 @@ def child():
     while not held:
         assert n < 60, ('no compaction job was caught', answer, a.said()[-3000:])
         for _ in range(6): a.write(n * 1000, 1000); a.flush(); n += 1
-        answer = a.ask('POST', '/api/v1/compaction/trigger?tier=hourly'); assert answer[0] in (200, 202), answer; end = time.monotonic() + 3
+        answer = a.ask('POST', '/api/v1/compaction/trigger?tier=daily'); assert answer[0] in (200, 202), answer; end = time.monotonic() + 3
         while not held and time.monotonic() < end:
             for pid in children(a.live.pid):
                 try: os.kill(pid, signal.SIGSTOP); held.append(pid)
