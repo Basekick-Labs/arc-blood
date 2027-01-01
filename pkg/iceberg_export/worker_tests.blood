@@ -1,0 +1,81 @@
+namespace iceberg_export
+
+test "the table of a prefix, and the directories that are no data" {
+    let plain = Tables {}
+    let .Some(t) = plain.target("db/cpu/") else { assert false; return }
+    assert t.dir == "arc_db.db/cpu" && t.ident.space == "arc_db" && t.ident.table == "cpu"
+    for wrong in ["", "db/", "db/cpu", "db//", "/cpu/", "db/cpu/2026/"] { assert plain.target(wrong).is_none() }
+    assert plain.is_ours("arc_db.db") && !plain.is_ours("arc_db") && !plain.is_ours("xarc_db.db") && !plain.is_ours("db")
+    let wh = Tables { warehouse: "wh", space_prefix: "x" }
+    assert (wh.target("db/cpu/") is .Some(t)) && t.dir == "wh/x_db.db/cpu"
+    assert wh.is_ours("wh") && wh.is_ours("x_a.db") && !wh.is_ours("wh-other") && !wh.is_ours("w") && !wh.is_ours("arc_a.db")
+    let deep = Tables { warehouse: "a/b/wh" }
+    assert !deep.is_ours("a") && deep.is_ours("a/b") && !deep.is_ours("a/bc") && !deep.is_ours("a/c")
+}
+
+priv fn save(key: str, time: i64) needs { storage.Storage } fails { storage.Error, parquet.Writer.Error } { storage.Storage.write(.Hot, key, rows([time], "v", false)?)? }
+priv fn work_all(s: Tables) -> u64
+    needs { Queue, Chores, compaction.OpenJobs, sql.Db, storage.Storage, arc_metrics.Metrics, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let n = 0u64
+    while work_once(s, false) { n += 1 }
+    n
+}
+priv fn health() -> Vec<str> needs { Queue } { ["${s.table} ${if s.health == .Good { "good" } else if s.health == .Waiting { "waiting" } else { "failing" }}" for s in Queue.states()] }
+
+test "every measurement gets its table, and one that fails holds up no other" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, Queue.Live(std.time.millis(0), std.time.millis(300_000)), Chores.Live,
+    } {
+        iceberg.create_catalog()?
+        let s = Tables {}
+        let one = FIRST * DAY
+        for key in ["db/a/2026/01/01/00/x.parquet", "db/b/2026/01/01/00/x.parquet", "other/a/2026/01/01/00/x.parquet", "_schema/db/a.parquet", "arc_old.db/a/metadata/x.parquet"] { save(key, one)? }
+        assert compare_all(s)? == 3 && Queue.publishes("db/a/") && !Queue.publishes("db/c/")
+        assert work_all(s) == 3 && health() == ["db/a/ good", "db/b/ good", "other/a/ good"]
+        assert ["${t.space}.${t.table}" for t in iceberg.catalog_tables()?] == ["arc_db.a", "arc_db.b", "arc_other.a"]
+        // A column with another type: this one cannot be exported.
+        storage.Storage.write(.Hot, "db/a/2026/01/01/00/y.parquet", rows([one], "v", true)?)?
+        save("db/b/2026/01/01/00/y.parquet", one)?
+        for t in ["db/a/", "db/b/"] { Queue.changed(t, true) }
+        assert work_all(s) == 2 && health() == ["db/a/ failing", "db/b/ good", "other/a/ good"]
+        assert !Queue.settle("db/a/", std.time.millis(1000))
+        // A measurement that is gone is no error: its table gets empty.
+        storage.Storage.delete(.Hot, "other/a/2026/01/01/00/x.parquet")?
+        assert compare_all(s)? == 3
+        // The one that failed has to wait longer.
+        assert work_all(s) == 2 && health()[0] == "db/a/ failing" && health()[2] == "other/a/ good"
+    }
+}
+
+test "a pass that somebody waits for leaves the cleaning to another" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, Queue.Live(std.time.millis(0), std.time.millis(300_000)), Chores.Live,
+    } {
+        iceberg.create_catalog()?
+        let s = Tables { snapshots: 1, min_age_ms: 0 }
+        save("db/a/2026/01/01/00/x.parquet", FIRST * DAY)?
+        Queue.known([])
+        Queue.changed("db/a/", true)
+        scope {
+            let worker = fork { run_worker(s, true) }
+            assert Queue.settle("db/a/", std.time.millis(20_000))
+            worker.cancel()
+        }
+        assert Chores.chore("db/a/").row.is_empty()
+        // It asked for an ordinary pass, which cleans, and then there is nothing to do.
+        assert work_once(s, false) && !Chores.chore("db/a/").row.is_empty() && !work_once(s, false)
+        save("db/b/2026/01/01/00/x.parquet", FIRST * DAY)?
+        // The timer begins with a comparison.
+        scope {
+            let timer = fork { run_timer(s, std.time.millis(3_600_000)) }
+            let worker = fork { run_worker(s, false) }
+            Queue.changed("db/b/", false)
+            assert Queue.settle("db/b/", std.time.millis(20_000))
+            timer.cancel()
+            worker.cancel()
+        }
+        assert Queue.publishes("db/b/")
+    }
+}

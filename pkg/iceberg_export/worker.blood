@@ -1,0 +1,166 @@
+/// The workers: they take tables from the queue, bring them up to date, and clean them.
+namespace iceberg_export
+
+/// Where the tables are, and how they are kept. `warehouse`: the directory in the store of the hot files, "" for its root.
+/// `space_prefix`: the database `db` is the namespace `<space_prefix>_db`. `snapshots` and `min_age_ms`: what stays for readers.
+/// `grace_ms`: how old leftovers are before they go. `sweep`: whether they do.
+pub struct Tables {
+    pub warehouse: str = ""
+    pub space_prefix: str = "arc"
+    pub snapshots: u64 = 10
+    pub min_age_ms: i64 = 300_000
+    pub grace_ms: i64 = 3_600_000
+    pub sweep: bool = true
+}
+
+/// The table for the files under `prefix`, `db/cpu/`. None when that is no measurement.
+pub fn Tables.target(s: Tables, prefix: str) -> Option<Target> {
+    let parts = [p.clone() for p in prefix.split("/")]
+    if parts.len() != 3 || parts[0].is_empty() || parts[1].is_empty() || !parts[2].is_empty() { return .None }
+    let space = "${s.space_prefix}_${parts[0]}"
+    let base = if s.warehouse.is_empty() { "" } else { "${s.warehouse}/" }
+    .Some(Target { ident: iceberg.Ident { space: space.clone(), table: parts[1].clone() }, dir: "$base$space.db/${parts[1]}", prefix: prefix.clone() })
+}
+
+/// When a table is cleaned next. `row`: the version when it was cleaned last. `swept_ms`: when leftovers were looked for.
+struct Chore { row: str = "", at_ms: i64 = 0, swept_ms: i64 = 0 }
+
+/// What the workers know of the tables between two passes.
+pub shareable service Chores {
+    fn chore(table: str) -> Chore;
+    fn did(table: str, c: Chore);
+    fn forget(table: str);
+}
+
+pub layer Chores.Live: Chores {
+    let all: std.sync.Shared<std.sync.Mutex<std.BTreeMap<str, Chore>>> = new_chores()
+    fn chore(table: str) -> Chore { all.with_mutex { m => m.get_cloned(table) ?? Chore {} } }
+    fn did(table: str, c: Chore) { all.with_mutex { mut m => m.insert(table.clone(), c.clone()) } }
+    fn forget(table: str) { all.with_mutex { mut m => { let _ = m.remove(table) } } }
+}
+
+priv fn new_chores() -> std.sync.Shared<std.sync.Mutex<std.BTreeMap<str, Chore>>> { std.sync.Shared.new_mutex(std.BTreeMap.new()) }
+
+/// How long a worker that has nothing to do sleeps. The one for those who wait looks more often.
+priv const IDLE: std.time.Duration = std.time.millis(250)
+priv const IDLE_WAITED: std.time.Duration = std.time.millis(20)
+
+/// Works until the caller's scope is cancelled. Run one with `only_waited` beside the others: a large table cannot keep it from
+/// those who wait.
+pub fn run_worker(s: Tables, only_waited: bool)
+    needs { Queue, Chores, compaction.OpenJobs, sql.Db, storage.Storage, arc_metrics.Metrics, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+{
+    while !cancelled() {
+        if work_once(s, only_waited) { continue }
+        if (try std.tasks.sleep(if only_waited { IDLE_WAITED } else { IDLE })) is .Err(_) { return }
+    }
+}
+
+priv fn cancelled() -> bool needs { std.tasks.Tasks } { scope { std.tasks.scope_token().is_cancelled() } }
+
+/// One pass of one table. False when there is nothing to do.
+pub fn work_once(s: Tables, only_waited: bool) -> bool
+    needs { Queue, Chores, compaction.OpenJobs, sql.Db, storage.Storage, arc_metrics.Metrics, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+{
+    let .Some(table) = Queue.take(only_waited) else { return false }
+    let result = pass_of(s, table, only_waited)
+    if result is .Gone { Chores.forget(table) }
+    match result {
+        .Failed { why } => std.Log.error("The Iceberg table is not up to date: a pass failed, and is tried again later", [.Str("table", table), .Str("error", why)]),
+        .Did(p) => if p.unpublished is .Some(why) { std.Log.error("The Iceberg table is not up to date: readers of its directory do not see the newest version yet", [.Str("table", table), .Str("error", why)]) },
+        _ => {},
+    }
+    Queue.end(table, result)
+    true
+}
+
+priv fn pass_of(s: Tables, table: str, only_waited: bool) -> PassResult
+    needs { Queue, Chores, compaction.OpenJobs, sql.Db, storage.Storage, arc_metrics.Metrics, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+{
+    let .Some(t) = s.target(table) else { return .Gone }
+    let repaired: Vec<str> = []
+    let done = try run_pass(t, Options { snapshots: s.snapshots, versions: s.snapshots.saturating_add(1) }, || Queue.must_stop(table) || cancelled(), mut repaired)
+    for what in repaired { std.Log.warn("An Iceberg table was not as it should be, and was put right", [.Str("table", table), .Str("what", what)]) }
+    match done {
+        .Ok(p) => {
+            // A pass that somebody waits for does not clean. The next ordinary one does.
+            if p.location is .Some(at) && p.unpublished is .None && !p.more {
+                if only_waited { if p.committed { Queue.changed(table, false) } } else { clean_one(s, t, at) }
+            }
+            .Did(p.clone())
+        },
+        .Err(.Stopped) | .Err(.Dropping) => .Stopped,
+        .Err(e) => .Failed { why: e.text() },
+    }
+}
+
+/// Removes what no reader needs any more, when it is time. A failure is for the log: the table itself is fine.
+priv fn clean_one(s: Tables, t: Target, at: str) needs { Queue, Chores, sql.Db, storage.Storage, std.Log, std.sys.Clock } {
+    if Queue.must_stop(t.prefix) { return }
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let c = Chores.chore(t.prefix)
+    if c.row == at && now < c.at_ms { return }
+    let .Some(info) = storage.Storage.configured(.Hot) else { return }
+    let root = if info.root.ends_with("/") { info.root.clone() } else { "${info.root}/" }
+    let sweep = s.sweep && (c.swept_ms == 0 || now - c.swept_ms >= s.grace_ms || now < c.swept_ms)
+    let keep = iceberg.Keep { versions: s.snapshots, min_age_ms: s.min_age_ms, grace_ms: s.grace_ms, sweep }
+    let next = Chore { row: at.clone(), at_ms: std.i64.MAX, swept_ms: if sweep { now } else { c.swept_ms } }
+    let problems: Vec<str> = []
+    match try iceberg.clean(iceberg.Home { ident: t.ident.clone(), store: .Hot, root, dir: t.dir.clone() }, .Some(at.clone()), keep, now) {
+        .Ok(r) => { if r.again_ms is .Some(ms) { next.at_ms = ms }; problems = r.problems.clone() },
+        .Err(e) => { next.at_ms = now.saturating_add(s.grace_ms); problems.push(e.text()) },
+    }
+    // What the sweep left because it was too young is looked at again when it is old enough.
+    if s.sweep { next.at_ms = std.num.min(next.at_ms, next.swept_ms.saturating_add(s.grace_ms)) }
+    Chores.did(t.prefix, next)
+    if !problems.is_empty() { std.Log.warn("Old files of an Iceberg table were not all removed", [.Str("table", t.prefix), .Str("problems", std.text.join(problems, "; "))]) }
+}
+
+/// Asks for a comparison of every table, now and then each `interval`, until the caller's scope is cancelled. So files that nobody
+/// reported are found too.
+pub fn run_timer(s: Tables, interval: std.time.Duration) needs { Queue, sql.Db, storage.Storage, std.Log, std.sys.Clock, std.tasks.Tasks } {
+    while !cancelled() {
+        match try compare_all(s) {
+            .Ok(_) => {},
+            .Err(e) => std.Log.error("The tables of the Iceberg export cannot be listed. The next try is the next timed comparison", [.Str("error", e.text)]),
+        }
+        if (try std.tasks.sleep(interval)) is .Err(_) { return }
+    }
+}
+
+pub struct Unlisted { pub text: str }
+
+/// Asks for a pass of every measurement, and of every table whose measurement is gone. Returns how many.
+pub fn compare_all(s: Tables) -> u64 needs { Queue, sql.Db, storage.Storage } fails { Unlisted } {
+    let tables = s.in_catalog()?
+    Queue.known(tables)
+    let all: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for t in tables { all.insert(t.clone(), true) }
+    let root = storage.Storage.list_level(.Hot, "") catch { e => fail Unlisted { text: e.text.clone() } }
+    for db in root.dirs {
+        if s.is_ours(db) || storage.is_reserved_root_dir(db) { continue }
+        let level = storage.Storage.list_level(.Hot, "$db/") catch { e => fail Unlisted { text: e.text.clone() } }
+        for m in level.dirs {
+            if !s.is_ours("$db/$m") { all.insert("$db/$m/", true) }
+        }
+    }
+    for (t, _) in all.entries_cloned() { Queue.changed(t, false) }
+    all.len()
+}
+
+/// The tables of the catalog that this export makes, by their prefixes.
+fn Tables.in_catalog(s: Tables) -> Vec<str> needs { sql.Db } fails { Unlisted } {
+    let start = "${s.space_prefix}_"
+    let out: Vec<str> = []
+    for t in iceberg.catalog_tables() catch { e => fail Unlisted { text: "$e" } } {
+        if t.space.starts_with(start) { out.push("${t.space[start.len()..]}/${t.table}/") }
+    }
+    out
+}
+
+/// Whether a directory of the store, `a` or `a/b`, is one of the export's and not of data. By whole names: `wh` is not `wh-other`.
+fn Tables.is_ours(s: Tables, dir: str) -> bool {
+    if dir.starts_with("${s.space_prefix}_") && dir.ends_with(".db") && !dir.contains("/") { return true }
+    // A warehouse deeper down hides the measurement that it lies in, and not the database.
+    !s.warehouse.is_empty() && (dir == s.warehouse || dir.contains("/") && s.warehouse.starts_with("$dir/"))
+}
