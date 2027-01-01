@@ -1,0 +1,477 @@
+namespace iceberg_rest
+
+layer Unit: server.Handler needs { Catalog } {
+    fn routes(mut b: server.Routes) fails { server.RouteError } { routes(mut b)? }
+    fn handle(mut req: server.Request) -> server.Response { Catalog.handle(mut req) }
+    fn handle_inline(mut _req: server.Request) -> server.Response { server.Response.empty(597) }
+}
+
+/// The `Authorization` header has the permissions, and `off` is a server without login.
+layer Said: server.Gate {
+    fn authenticate(req: server.Request) -> server.Verdict {
+        match req.header("Authorization") {
+            .Some(said) => .Continue { caller: if said == "off" { server.Caller.AuthOff } else { .Token { identity: server.Identity { id: 1, name: "t", permissions: said.split(",") } } } },
+            .None => .Refuse { response: server.Response.error(401, "none") },
+        }
+    }
+    fn authorize(_access: server.Access, _req: server.Request) -> Option<server.Response> { .None }
+}
+
+/// Status, `Content-Length` and body.
+fn ask_as(who: str, method: str, path: str) -> (u16, u64, str) needs { server.Handler, server.Gate } {
+    let routes = match try server.collect_routes() { .Ok(r) => r, .Err(_) => return (0, 0, "routes") }
+    let .Some(req) = server.Request.parse("$method $path HTTP/1.1\r\nHost: a\r\n${if who.is_empty() { "" } else { "Authorization: $who\r\n" }}\r\n", "") else { return (0, 0, "request") }
+    let r = server.call(routes, mut req)
+    req.release()
+    (r.status, r.body.len(), std.text.from_utf8_lossy(r.body.view_of()))
+}
+
+fn ask(path: str) -> (u16, str) needs { server.Handler, server.Gate } { let (status, _, body) = ask_as("read", "GET", path); (status, body) }
+
+fn put(root: str, key: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$root/$key"
+    std.sys.Fs.make_dir_all(path[0..path.rfind("/") ?? 0].clone())?
+    std.sys.Fs.write(path, bytes.to_vec())?
+}
+
+/// A table whose version 1 is published.
+fn table_at(root: str, dir: str, location: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put(root, "$dir/metadata/v1.metadata.json", std.bytes.of_str("{\"format-version\": 2, \"table-uuid\": \"u\", \"location\": \"$location\", \"schemas\": []}"))?
+    put(root, "$dir/metadata/version-hint.text", std.bytes.of_str("1"))?
+}
+
+fn local(root: str) -> storage.LocalStore { storage.LocalStore { id: .Hot, path: root.clone() } }
+
+const T: str = "/iceberg/v1/namespaces/arc_h/tables/t"
+const NO_METADATA: str = r#"{"error":{"code":503,"message":"Arc could not read the table's published Iceberg metadata right now; retry later (the Arc log has the cause)","type":"ServiceUnavailableException"}}"#
+const NO_WAREHOUSE: str = r#"{"error":{"code":503,"message":"Arc could not read the Iceberg warehouse right now; retry later (the Arc log has the cause)","type":"ServiceUnavailableException"}}"#
+const REFUSED: str = r#"{"error":{"code":403,"message":"Permission denied: read required","type":"ForbiddenException"}}"#
+
+test "the routes answer as Go does" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, std.Log.Null, auth.Access.ByToken, Said } {
+        let tmp = std.test.TempDir.with_prefix("arc-catalog-")?
+        defer tmp.close() ?? ()
+        let root = tmp.path().clone()
+        for t in ["arc_m.db/cpu", "arc_m.db/mem", "arc_n1.db/cpu"] { table_at(root, t, "x")? }
+        provide { storage.Storage.Local([local(root)]) } { provide { Catalog.Live(Settings { store: .Hot, prefix: "arc" }) } { provide { Unit } {
+            for (method, path, status, length, body) in plain_golden() {
+                // The server refuses this head, before any route: docs/spec/server.md.
+                if path.contains("%zz") { continue }
+                let (is, long, text) = ask_as("read", method, path)
+                assert ("$method $path", is, long) == ("$method $path", status, length)
+                if method != "HEAD" { assert ("$method $path", text) == ("$method $path", body.clone()) }
+            }
+        } } }
+    }
+}
+
+test "tables are found where the warehouse is, by the names they have" {
+    for warehouse in ["", "wh", "a/b/wh"] {
+        provide { std.sys.Host, std.tasks.Tasks.Deterministic, std.Log.Null, auth.Access.ByToken, Said } {
+            let tmp = std.test.TempDir.with_prefix("arc-catalog-")?
+            defer tmp.close() ?? ()
+            let root = tmp.path().clone()
+            let w = if warehouse.is_empty() { "" } else { "$warehouse/" }
+            for dir in ["arc_m.db/cpu", "arc_h.db/t"] { table_at(root, "$w$dir", "file://$root/$w$dir")? }
+            for dir in ["__iceberg_namespace_v1__:[\"arc_a.b\"].db/cpu", "arc_plain.dot.db/cpu", "arc_sp.db/a b#c", "arc_sp.db/ü", "arc2_z.db/cpu"] { table_at(root, "$w$dir", "x")? }
+            for dir in ["col/t", "wh-other/t"] { table_at(root, dir, "file://$root/$dir")? }
+            table_at(root, "col/bad", "file:///elsewhere/col/bad")?
+            std.sys.Fs.make_dir_all("$root/empty/t")?
+            provide { storage.Storage.Local([local(root)]) } { provide { Catalog.Live(Settings { store: .Hot, prefix: "arc", warehouse: warehouse.clone() }) } { provide { Unit } {
+                for (on, path, status, body) in edge_golden() {
+                    if on != warehouse { continue }
+                    let (is, text) = ask(path)
+                    assert ("$on $path", is, text.replace(root, "<S>")) == ("$on $path", status, body.clone())
+                }
+                // A list of manifests in the storage and beside the warehouse.
+                put(root, "beside/l.avro", [1u8])?
+                put(root, "${w}arc_h.db/t/metadata/v1.metadata.json", std.bytes.of_str("{\"current-snapshot-id\":7,\"snapshots\":[{\"snapshot-id\":7,\"manifest-list\":\"file://$root/beside/l.avro\"}]}"))?
+                assert ("$warehouse", ask(T).0) == ("$warehouse", if warehouse.is_empty() { 200u16 } else { 503 })
+                put(root, "${w}arc_h.db/t/metadata/l.avro", [1u8])?
+                put(root, "${w}arc_h.db/t/metadata/v1.metadata.json", std.bytes.of_str("{\"current-snapshot-id\":7,\"snapshots\":[{\"snapshot-id\":7,\"manifest-list\":\"file://$root/${w}arc_h.db/t/metadata/l.avro\"}]}"))?
+                assert ("$warehouse", ask(T).0) == ("$warehouse", 200u16)
+                // Another spelling is another table, whatever the disk thinks of it. The place of a warehouse is no table.
+                for path in ["arc_M/tables/cpu", "arc_m/tables/CPU", "arc_H", "arc_Col/tables", "arc_COL/tables/t", "arc_a/tables/b", "arc_wh/tables"] { assert ("$warehouse $path", ask("/iceberg/v1/namespaces/$path").0) == ("$warehouse $path", 404) }
+            } } }
+        }
+    }
+}
+
+test "damaged metadata is 503 and never missing" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, std.Log.Null, auth.Access.ByToken, Said } {
+        let tmp = std.test.TempDir.with_prefix("arc-catalog-")?
+        defer tmp.close() ?? ()
+        let root = tmp.path().clone()
+        let (file, hint) = ("arc_h.db/t/metadata/v1.metadata.json", "arc_h.db/t/metadata/version-hint.text")
+        table_at(root, "arc_h.db/t", "x")?
+        put(root, "arc_h.db/t/metadata/l.avro", [1u8])?
+        put(root, "outside/l.avro", [1u8])?
+        provide { storage.Storage.Local([local(root)]) } { provide { Catalog.Live(Settings { store: .Hot, prefix: "arc" }) } { provide { Unit } {
+            for (what, input, status, body) in damage_golden() {
+                put(root, file, std.bytes.of_str(input.replace("<S>", root)))?
+                let (is, text) = ask(T)
+                assert (what.clone(), is, text.replace(root, "<S>")) == (what.clone(), status, body.clone())
+                assert (what.clone(), ask_as("read", "HEAD", T).0) == (what.clone(), if status == 200 { 204u16 } else { status })
+            }
+            // Go keeps bytes that are no text too.
+            put(root, file, [123u8, 34, 97, 34, 58, 34, 255, 254, 34, 125])?
+            assert ask_as("read", "GET", T).1 == ask(T).1.len() - 4 && ask(T).0 == 200
+            let lists = "\"snapshots\":[{\"snapshot-id\":7,\"manifest-list\":\"%\"}]}"
+            for (what, list, want) in [("missing", "file://$root/arc_h.db/t/metadata/none.avro", 503u16), ("elsewhere", "file:///etc/hosts", 503), ("climbs out", "file://$root/../x", 503), ("the same path elsewhere", "file:///elsewhere/arc_h.db/t/metadata/l.avro", 503), ("on S3", "s3://b/arc_h.db/t/metadata/l.avro", 503), ("another host", "file://h$root/arc_h.db/t/metadata/l.avro", 503)] {
+                put(root, file, std.bytes.of_str("{\"current-snapshot-id\":7,${lists.replace("%", list)}"))?
+                assert ("list $what", ask(T).0) == ("list $what", want)
+            }
+            for id in ["-1", "null"] { put(root, file, std.bytes.of_str("{\"current-snapshot-id\":$id}"))?; assert ("id $id", ask(T).0) == ("id $id", 200) }
+            put(root, file, std.bytes.of_str("{\"a\":${std.text.repeat("[", 10_001)}${std.text.repeat("]", 10_001)}}"))?
+            assert ask(T) == (503, NO_METADATA.clone())
+            put(root, file, std.bytes.of_str("{}"))?
+            // Go also takes blanks that are not ASCII before the number.
+            for (text, want) in [("1\n", 200u16), ("+1", 200), ("01", 200), ("\u{a0}1", 503), ("-0", 503), ("-1", 503), ("99999999999999999999", 503), ("1.0", 503), ("1\0", 503), ("", 503), ("x", 503), ("2", 503), (std.text.repeat(" ", 1025), 503)] {
+                put(root, hint, std.bytes.of_str(text))?
+                assert (text.clone(), ask(T).0) == (text.clone(), want)
+                // It is listed all the same.
+                assert ask("/iceberg/v1/namespaces/arc_h/tables").0 == 200
+            }
+            std.sys.Fs.remove("$root/$hint")?
+            assert ask(T).0 == 404
+            // Large metadata takes another way to the same answer, up to the limit.
+            put(root, hint, std.bytes.of_str("1"))?
+            let large = "{\"a\":\"${std.text.repeat("x", SMALL_METADATA)}\"}"
+            put(root, file, std.bytes.of_str(large))?
+            let (status, text) = ask(T)
+            assert status == 200 && text.contains(large) && ask_as("read", "HEAD", T).0 == 204
+            put(root, hint, std.bytes.of_str("2"))?
+            assert ask(T) == (503, NO_METADATA.clone())
+        } } }
+    }
+}
+
+test "links and a storage that is gone" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, std.Log.Null, auth.Access.ByToken, Said } {
+        let tmp = std.test.TempDir.with_prefix("arc-catalog-")?
+        defer tmp.close() ?? ()
+        let top = tmp.path().clone()
+        let root = "$top/store"
+        table_at(root, "arc_m.db/cpu", "x")?
+        table_at(top, "out", "x")?
+        std.sys.Fs.symlink("$top/out", "$root/arc_m.db/linked")?
+        std.sys.Fs.make_dir_all("$root/col")?
+        std.sys.Fs.symlink("$top/out", "$root/col/linked")?
+        for t in ["hint", "version"] { table_at(root, "arc_m.db/$t", "x")? }
+        std.sys.Fs.make_dir_all("$root/arc_m.db/meta")?
+        std.sys.Fs.symlink("$top/out/metadata", "$root/arc_m.db/meta/metadata")?
+        for (t, file) in [("hint", "version-hint.text"), ("version", "v1.metadata.json")] {
+            std.sys.Fs.remove("$root/arc_m.db/$t/metadata/$file")?
+            std.sys.Fs.symlink("$top/out/metadata/$file", "$root/arc_m.db/$t/metadata/$file")?
+        }
+        provide { storage.Storage.Local([local(root)]) } { provide { Catalog.Live(Settings { store: .Hot, prefix: "arc" }) } { provide { Unit } {
+            // A link is not listed. Who asks for it is not told that nothing is there.
+            for t in ["arc_m/tables/linked", "arc_col/tables/linked", "arc_m/tables/meta", "arc_m/tables/hint", "arc_m/tables/version"] { assert ("t $t", ask("/iceberg/v1/namespaces/$t")) == ("t $t", (503u16, NO_METADATA.clone())) }
+            assert ask("/iceberg/v1/namespaces/arc_col").0 == 404
+            std.sys.Fs.rename(root, "$top/gone")?
+            // A client that is told of an empty warehouse can drop its tables.
+            assert ask("/iceberg/v1/namespaces") == (503, NO_WAREHOUSE.clone())
+            assert ask("/iceberg/v1/namespaces/arc_m") == (503, NO_WAREHOUSE.clone())
+            assert ask("/iceberg/v1/namespaces/arc_m/tables/cpu") == (503, NO_METADATA.clone())
+            std.sys.Fs.rename("$top/gone", root)?
+            assert ask("/iceberg/v1/namespaces") == (200, "{\"namespaces\":[[\"arc_m\"]]}")
+            // The list is kept for a while, and a table is read each time.
+            table_at(root, "arc_new.db/cpu", "x")?
+            assert ask("/iceberg/v1/namespaces") == (200, "{\"namespaces\":[[\"arc_m\"]]}")
+            assert ask("/iceberg/v1/namespaces/arc_new/tables/cpu").0 == 200
+        } } }
+    }
+}
+
+/// What the tests ask on behalf of a caller: each route, a path that no catalog has, and writes.
+priv fn everything() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in ["", "/", "/v1", "/v1/config", "/v1/namespaces", "/v1/namespaces?parent=x", "/v1/namespaces/arc_m", "/v1/namespaces/arc_m/tables", "/v1/namespaces/arc_m/tables/cpu", "/v1/namespaces/arc_m/views", "/v1/namespaces/arc_m/views/v", "/v1/none", "/../health"] {
+        for m in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] { out.push((m.clone(), "/iceberg$p")) }
+    }
+    out
+}
+
+/// Answers for `m.cpu`, and `broken` when the rights cannot be read at that question.
+layer OnlyCpu(broken: str): auth.Access {
+    fn may(_caller: server.Caller, _permission: str, _database: str, _measurement: str) -> bool { false }
+    fn may_in(_caller: server.Caller, _permission: str, _database: str) -> bool { false }
+    fn judge(_caller: server.Caller, permission: str, database: str, measurement: str) -> auth.Judged {
+        if broken == "table" { .Unavailable } else if permission == "read" && database == "m" && measurement == "cpu" { .Allowed } else { .DeniedByTeams }
+    }
+    fn judge_in(_caller: server.Caller, permission: str, database: str) -> auth.Judged {
+        if broken == "database" { .Unavailable } else if permission == "read" && database == "m" { .Allowed } else { .DeniedByTeams }
+    }
+    fn judge_anywhere(_caller: server.Caller, permission: str) -> auth.Judged { if broken == "anywhere" { .Unavailable } else if permission == "read" { .Allowed } else { .Denied } }
+}
+
+test "who may read nothing gets nothing, on every path and with every method" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, std.Log.Null, auth.Access.ByToken, Said } {
+        let tmp = std.test.TempDir.with_prefix("arc-catalog-")?
+        defer tmp.close() ?? ()
+        let root = tmp.path().clone()
+        table_at(root, "arc_m.db/cpu", "x")?
+        provide { storage.Storage.Local([local(root)]) } { provide { Catalog.Live(Settings { store: .Hot, prefix: "arc" }) } { provide { Unit } {
+            for (method, path) in everything() {
+                assert (method.clone(), path.clone(), ask_as("", method, path).0) == (method.clone(), path.clone(), 401)
+                for who in ["none", "write", "delete", "Read", "write,delete"] {
+                    let (status, _, body) = ask_as(who, method, path)
+                    assert ("$who $method $path", status, body) == ("$who $method $path", 403, REFUSED.clone())
+                }
+                for who in ["read", "admin", "off"] { assert !(ask_as(who, method, path).0 is 401 | 403 | 405) }
+            }
+        } } }
+    }
+}
+
+test "a caller sees only what it may read, and rights that cannot be read are 503" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, std.Log.Null, Said } {
+        let tmp = std.test.TempDir.with_prefix("arc-catalog-")?
+        defer tmp.close() ?? ()
+        let root = tmp.path().clone()
+        for t in ["arc_m.db/cpu", "arc_m.db/mem", "arc_n1.db/cpu"] { table_at(root, t, "x")? }
+        table_at(root, "m/disk", "file://$root/m/disk")?
+        provide { storage.Storage.Local([local(root)]) } {
+            provide { OnlyCpu("") } { provide { Catalog.Live(Settings { store: .Hot, prefix: "arc" }) } { provide { Unit } {
+                assert ask("/iceberg/v1/namespaces") == (200, "{\"namespaces\":[[\"arc_m\"]]}")
+                assert ask("/iceberg/v1/namespaces/arc_m/tables") == (200, "{\"identifiers\":[{\"namespace\":[\"arc_m\"],\"name\":\"cpu\"}]}")
+                assert ask("/iceberg/v1/namespaces/arc_m/tables/cpu").0 == 200
+                // The same as for what does not exist.
+                for name in ["arc_n1", "arc_zz"] {
+                    assert ask("/iceberg/v1/namespaces/$name") == (404, "{\"error\":{\"code\":404,\"message\":\"Namespace does not exist: $name\",\"type\":\"NoSuchNamespaceException\"}}")
+                    assert ask("/iceberg/v1/namespaces/$name/views").0 == 404
+                }
+                for name in ["arc_m.mem", "arc_m.disk", "arc_m.zz", "arc_n1.cpu"] {
+                    let parts = name.split(".")
+                    assert ask("/iceberg/v1/namespaces/${parts[0]}/tables/${parts[1]}") == (404, "{\"error\":{\"code\":404,\"message\":\"Table does not exist: $name\",\"type\":\"NoSuchTableException\"}}")
+                }
+            } } }
+            let unread = "{\"error\":{\"code\":503,\"message\":\"Permission store unavailable; retry later\",\"type\":\"ServiceUnavailableException\"}}"
+            for (broken, paths) in [("anywhere", ["config", "namespaces", "none"]), ("database", ["namespaces", "namespaces/arc_m", "namespaces/arc_n1/tables"]), ("table", ["namespaces/arc_m/tables", "namespaces/arc_m/tables/cpu", "namespaces/arc_m/tables/none"])] {
+                provide { OnlyCpu(broken) } { provide { Catalog.Live(Settings { store: .Hot, prefix: "arc" }) } { provide { Unit } {
+                    for p in paths { assert ("$broken $p", ask("/iceberg/v1/$p")) == ("$broken $p", (503u16, unread.clone())) }
+                } } }
+            }
+        }
+    }
+}
+
+test "the settings for clients, and the ids of the routes" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, std.Log.Null, auth.Access.ByToken, Said } {
+        let tmp = std.test.TempDir.with_prefix("arc-catalog-")?
+        defer tmp.close() ?? ()
+        let root = tmp.path().clone()
+        provide { storage.Storage.Local([local(root)]) } { provide { Catalog.Live(Settings { store: .Hot, prefix: "arc", defaults: [("s3.region", "x\"y"), ("a", "b")] }) } { provide { Unit } {
+            assert ask("/iceberg/v1/config").1.starts_with("{\"defaults\":{\"a\":\"b\",\"s3.region\":\"x\\\"y\"},\"endpoints\":[")
+            assert ask("/iceberg/v1/namespaces") == (200, "{\"namespaces\":[]}")
+        } } }
+        provide { Catalog.Off } { provide { Unit } {
+            let ids = [r.id for r in server.collect_routes()?.all().to_vec()]
+            assert ids == [CONFIG, SPACES, SPACE, TABLES, TABLE, VIEWS, VIEW, OTHER]
+            for id in ids { assert id >= 1400 && id <= 1499 }
+            for r in server.collect_routes()?.all() { assert r.access == .CheckedInHandler && !r.inline }
+        } }
+    }
+}
+
+/// The storage with a fault at the call that `at` names: `list`, `exists`, `size` or `read`. With `publish` the export
+/// replaces version 1 by version 2 when its file is asked for, and with `again` the version that follows is gone too.
+layer Faulty(at: std.sync.Shared<std.sync.Mutex<str>>): storage.Storage needs { storage.Storage, std.tasks.Tasks } {
+    fn list_level(on: storage.StoreId, prefix: str) -> storage.Level fails { storage.Error } {
+        broken(at, "list")?
+        storage.Storage.list_level(on, prefix)?
+    }
+    fn exists(on: storage.StoreId, key: str) -> bool fails { storage.Error } {
+        broken(at, "exists")?
+        // Only a list asks this.
+        while at.with_mutex({ mut s => s == "slow list" }) { let _ = try std.tasks.sleep(std.time.Duration { ns: 1_000_000 }) }
+        storage.Storage.exists(on, key)?
+    }
+    fn read(on: storage.StoreId, key: str) -> Vec<u8> fails { storage.Error } { broken(at, "read")?; storage.Storage.read(on, key)? }
+    fn size(on: storage.StoreId, key: str) -> Option<u64> fails { storage.Error } {
+        broken(at, "size")?
+        if at.with_mutex({ mut s => s == "huge" }) && key.ends_with(".json") { return .Some(MAX_METADATA + 1) }
+        let how = at.with_mutex({ mut s => s.clone() })
+        while at.with_mutex({ mut s => s == "wait" }) { let _ = try std.tasks.sleep(std.time.Duration { ns: 1_000_000 }) }
+        if how is "publish" | "again" | "drop" && key.ends_with("/v1.metadata.json") {
+            storage.Storage.delete(on, key)?
+            if how == "drop" { storage.Storage.delete(on, HINT_KEY)? } else {
+                if how == "publish" { storage.Storage.write(on, "arc_h.db/t/metadata/v2.metadata.json", [123u8, 125])? }
+                storage.Storage.write(on, HINT_KEY, [50u8])?
+            }
+        }
+        storage.Storage.size(on, key)?
+    }
+    ..
+}
+
+const HINT_KEY: str = "arc_h.db/t/metadata/version-hint.text"
+
+priv fn broken(at: std.sync.Shared<std.sync.Mutex<str>>, here: str) fails { storage.Error } {
+    if at.with_mutex({ mut s => s == here }) { fail storage.Error { kind: .Other, text: "no answer" } }
+}
+
+test "a storage that fails gives 503, and nothing of it is kept" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, std.Log.Null, auth.Access.ByToken, Said } {
+        let at: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+        defer at.release_mutex()
+        let tmp = std.test.TempDir.with_prefix("arc-catalog-")?
+        defer tmp.close() ?? ()
+        let root = tmp.path().clone()
+        table_at(root, "arc_h.db/t", "x")?
+        provide { storage.Storage.Local([local(root)]) } { provide { Faulty(at) } { provide { Catalog.Live(Settings { store: .Hot, prefix: "arc" }) } { provide { Unit } {
+            for fault in ["list", "exists"] {
+                at.with_mutex { mut s => s = fault.clone() }
+                for p in ["", "/arc_h", "/arc_h/tables"] { assert ("$fault $p", ask("/iceberg/v1/namespaces$p")) == ("$fault $p", (503u16, NO_WAREHOUSE.clone())) }
+            }
+            for fault in ["size", "read"] {
+                at.with_mutex { mut s => s = fault.clone() }
+                assert ("fault $fault", ask(T)) == ("fault $fault", (503u16, NO_METADATA.clone()))
+            }
+            at.with_mutex { mut s => s = "huge" }
+            assert ask(T) == (503, NO_METADATA.clone())
+            // A new version is published between the hint and its file.
+            for (fault, status) in [("again", 503u16), ("drop", 404), ("publish", 200)] {
+                table_at(root, "arc_h.db/t", "x")?
+                at.with_mutex { mut s => s = fault.clone() }
+                let (is, text) = ask(T)
+                assert ("fault $fault", is) == ("fault $fault", status)
+                assert text.contains("/v2.metadata.json") == (fault == "publish")
+            }
+            at.with_mutex { mut s => s = "" }
+            table_at(root, "arc_h.db/t", "x")?
+            assert ask("/iceberg/v1/namespaces") == (200, "{\"namespaces\":[[\"arc_h\"]]}") && ask(T).0 == 200
+        } } } }
+    }
+}
+
+test "too many requests at once are refused, and the server goes on" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.Log.Null, auth.Access.ByToken, Said } {
+        let at: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("wait")
+        let refused: std.sync.Channel<()> = std.sync.Channel.new(64)
+        defer { at.release_mutex(); refused.release() }
+        let tmp = std.test.TempDir.with_prefix("arc-catalog-")?
+        defer tmp.close() ?? ()
+        let root = tmp.path().clone()
+        table_at(root, "arc_h.db/t", "x")?
+        provide { storage.Storage.Local([local(root)]) } { provide { Faulty(at) } { provide { Catalog.Live(Settings { store: .Hot, prefix: "arc" }) } { provide { Unit } {
+            let all: Vec<u16> = []
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<u16, std.tasks.NoError>>()
+                for _ in 0..WITH_WAITING + 2 {
+                    tasks.push_linear(fork {
+                        let status = ask(T).0
+                        if status == 503 { let _ = refused.send(()) }
+                        status
+                    })
+                }
+                // Nobody has an answer yet but those for whom there is no place.
+                for _ in 0..2 { let _ = try refused.recv() }
+                // What asks for no file is not held up.
+                assert ask("/iceberg/v1/config").0 == 200
+                at.with_mutex { mut s => s = "" }
+                Vec.drain_with(move tasks) { move t => all.push(std.tasks.Task.join_ok<u16>(move t)) }
+            }
+            // On a slow machine those that waited can have given up.
+            let served = all.filter({ s => s == 200 }).len()
+            assert served >= AT_ONCE && served <= WITH_WAITING && all.filter({ s => s == 503 }).len() == WITH_WAITING + 2 - served
+            assert ask(T).0 == 200
+        } } } }
+    } }
+}
+
+test "a search for one table ends at the first" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("arc-catalog-")?
+        defer tmp.close() ?? ()
+        let root = tmp.path().clone()
+        for t in ["arc_m.db/cpu", "arc_m.db/mem", "m/cpu", "m/disk"] { table_at(root, t, "x")? }
+        provide { storage.Storage.Local([local(root)]) } {
+            let s = Settings { store: .Hot, prefix: "arc" }
+            assert (try tables(s, "m", 1, std.u64.MAX)) == .Ok(["cpu"]) && (try tables(s, "m", 9, std.u64.MAX)) == .Ok(["cpu", "disk", "mem"])
+            // Out of time is a failure and no shorter list.
+            assert (try tables(s, "m", 9, 0)) is .Err(_) && (try databases(s, 0)) is .Err(_)
+        }
+    }
+}
+
+test "a link in the way to the warehouse, a root with two names, and a prefix with a dot" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, std.Log.Null, auth.Access.ByToken, Said } {
+        let tmp = std.test.TempDir.with_prefix("arc-catalog-")?
+        defer tmp.close() ?? ()
+        let top = tmp.path().clone()
+        table_at(top, "store/real/arc_m.db/cpu", "x")?
+        table_at(top, "store/m/disk", "file://$top/store/m/disk")?
+        table_at(top, "store/arc_h.db/t", "x")?
+        put(top, "store/arc_h.db/t/metadata/l.avro", [1u8])?
+        put(top, "store/arc_h.db/t/metadata/v1.metadata.json", std.bytes.of_str("{\"current-snapshot-id\":7,\"snapshots\":[{\"snapshot-id\":7,\"manifest-list\":\"file://$top/store/arc_h.db/t/metadata/l.avro\"}]}"))?
+        std.sys.Fs.symlink("$top/store", "$top/other")?
+        std.sys.Fs.symlink("$top/store/real", "$top/store/wh")?
+        provide { storage.Storage.Local([local("$top/store")]) } {
+            provide { Catalog.Live(Settings { store: .Hot, prefix: "arc", warehouse: "wh" }) } { provide { Unit } {
+                // Not an empty warehouse.
+                for p in ["", "/arc_m", "/arc_m/tables"] { assert ("wh $p", ask("/iceberg/v1/namespaces$p")) == ("wh $p", (503u16, NO_WAREHOUSE.clone())) }
+                assert ask("/iceberg/v1/namespaces/arc_m/tables/cpu") == (503, NO_METADATA.clone())
+            } }
+            provide { Catalog.Live(Settings { store: .Hot, prefix: "a.b" }) } { provide { Unit } {
+                assert ask("/iceberg/v1/namespaces") == (200, "{\"namespaces\":[]}")
+                for p in ["a.b_m", "a.b_m/tables/disk"] { assert ("dot $p", ask("/iceberg/v1/namespaces/$p").0) == ("dot $p", 404) }
+            } }
+        }
+        provide { storage.Storage.Local([local("$top/other")]) } { provide { Catalog.Live(Settings { store: .Hot, prefix: "arc" }) } { provide { Unit } {
+            for t in ["arc_h/tables/t", "arc_m/tables/disk"] { assert ("other $t", ask("/iceberg/v1/namespaces/$t").0) == ("other $t", 200) }
+        } } }
+    }
+}
+
+test "a slow list does not hold up the tables" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.Log.Null, auth.Access.ByToken, Said } {
+        let at: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+        let refused: std.sync.Channel<()> = std.sync.Channel.new(64)
+        defer { at.release_mutex(); refused.release() }
+        let tmp = std.test.TempDir.with_prefix("arc-catalog-")?
+        defer tmp.close() ?? ()
+        let root = tmp.path().clone()
+        table_at(root, "arc_h.db/t", "x")?
+        provide { storage.Storage.Local([local(root)]) } { provide { Faulty(at) } { provide { Catalog.Live(Settings { store: .Hot, prefix: "arc" }) } { provide { Unit } {
+            at.with_mutex { mut s => s = "slow list" }
+            let all: Vec<u16> = []
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<u16, std.tasks.NoError>>()
+                for _ in 0..LISTS_AT_ONCE + 1 {
+                    tasks.push_linear(fork {
+                        let (status, body) = ask("/iceberg/v1/namespaces")
+                        // Refused, and not a warehouse that cannot be read.
+                        if status == 503 && body != NO_WAREHOUSE { let _ = refused.send(()) }
+                        status
+                    })
+                }
+                let _ = try refused.recv()
+                assert ask("/iceberg/v1/namespaces/arc_h/tables/t").0 == 200
+                at.with_mutex { mut s => s = "" }
+                Vec.drain_with(move tasks) { move t => all.push(std.tasks.Task.join_ok<u16>(move t)) }
+            }
+            assert all.filter({ s => s == 200 }).len() == LISTS_AT_ONCE
+        } } } }
+    } }
+}
+
+test "data behind a link does not hide the tables in the warehouse" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, std.Log.Null, auth.Access.ByToken, Said } {
+        let tmp = std.test.TempDir.with_prefix("arc-catalog-")?
+        defer tmp.close() ?? ()
+        let top = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$top/disk/cpu")?
+        table_at(top, "store/arc_m.db/cpu", "x")?
+        std.sys.Fs.make_dir_all("$top/store/arc_e.db")?
+        for d in ["m", "e", "only"] { std.sys.Fs.symlink("$top/disk", "$top/store/$d")? }
+        provide { storage.Storage.Local([local("$top/store")]) } { provide { Catalog.Live(Settings { store: .Hot, prefix: "arc" }) } { provide { Unit } {
+            assert ask("/iceberg/v1/namespaces") == (200, "{\"namespaces\":[[\"arc_m\"]]}")
+            for p in ["arc_m", "arc_m/tables", "arc_m/tables/cpu"] { assert ("link $p", ask("/iceberg/v1/namespaces/$p").0) == ("link $p", 200) }
+            // Nothing in the warehouse, and the data cannot be looked at.
+            for d in ["arc_e", "arc_only"] { assert ("link $d", ask("/iceberg/v1/namespaces/$d")) == ("link $d", (503u16, NO_WAREHOUSE.clone())) }
+            // Another spelling of a link is not there, on every disk.
+            for p in ["arc_ONLY", "arc_ONLY/tables/cpu"] { assert ("spelling $p", ask("/iceberg/v1/namespaces/$p").0) == ("spelling $p", 404) }
+        } } }
+    }
+}
