@@ -30,11 +30,12 @@ def ok(what, got, want):
     checked += 1
 
 
-def fails(what, kind, call):
+def fails(what, kind, call, why=""):
     global checked
     try:
         got = call()
-    except kind:
+    except kind as e:
+        assert why in str(e), f"{what}: {e}"
         checked += 1
         return
     raise AssertionError(f"{what}: no {kind}, but {got}")
@@ -103,8 +104,8 @@ def check(where, s, port):
     # them. DuckDB takes the dot for the border between two levels.
     dotted = everything.load_table(("arc_a.b", "cpu"))
     ok("PyIceberg finds a database with a dot", dotted.current_snapshot().summary["total-records"], "1")
-    fails("PyIceberg cannot read it", FileNotFoundError, lambda: dotted.scan().to_arrow())
-    fails("DuckDB does not find it", AssertionError, lambda: duckdb(port, "all", 'SELECT * FROM arc."arc_a.b".cpu', where + "/out.parquet"))
+    fails("PyIceberg cannot read it", FileNotFoundError, lambda: dotted.scan().to_arrow(), "%5B%22arc_a.b%22%5D.db/cpu/metadata/")
+    fails("DuckDB does not find it", AssertionError, lambda: duckdb(port, "all", 'SELECT * FROM arc."arc_a.b".cpu', where + "/out.parquet"), 'schema "arc_a.b" does not exist')
 
     # Rights.
     plant = client("plant")
