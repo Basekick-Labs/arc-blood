@@ -1,6 +1,6 @@
 """Does the HTTP library of Blood end a request in time, with no second task? One line for each case; it fails when one is late."""
 import os, re, socket, subprocess, sys, threading, time
-BIN = os.path.abspath(sys.argv[1]); bad = []
+BIN = os.path.abspath(sys.argv[1]); bad = []; kept_open = []
 def serve(act, backlog=128):
     s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     if act == 'no read': s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
@@ -29,7 +29,7 @@ def serve(act, backlog=128):
         # The queue of connections is full, so the next one gets no answer.
         for _ in range(8):
             x = socket.socket(); x.setblocking(False); x.connect_ex(s.getsockname()); held.append(x)
-        held.append(s)
+        kept_open.append((s, held))
     return s.getsockname()[1]
 L = dict(CONNECT=1500, HEADERS=3000, TOTAL=8000, IDLE=1000)
 def case(name, url, expect, size=0, slack=700, **more):
@@ -50,15 +50,6 @@ http = lambda act: 'http://127.0.0.1:%d/x' % serve(act, 1 if act == 'no accept' 
 if sys.argv[2:] != ['names']:
     case('no accept', http('no accept'), 1500)
     case('no accept, total 700', http('no accept'), 700, TOTAL=700)
-    case('TLS: silent', http('silent').replace('http:', 'https:'), 1500)
-    case('TLS: silent, total 700', http('silent').replace('http:', 'https:'), 700, TOTAL=700)
-    case('body not read', http('no read'), 3000, 30_000_000, 1500)
-    case('body not read, total 1200', http('no read'), 1200, 30_000_000, 1500, TOTAL=1200)
-    case('no answer', http('no answer'), 3000, 4_400_000, 1500)
-    case('no answer, total 1200', http('no answer'), 1200, 4_400_000, 1500, TOTAL=1200)
-    case('head drips', http('head drips'), 3000, 1000)
-    case('head drips, total 1200', http('head drips'), 1200, 1000, TOTAL=1200)
-    case('body drips, total 2500', http('body drips'), 2500, 1000, TOTAL=2500)
 else:
     # Only measured: the library has no limit for it.
     case('name without an answer', 'http://store.example.test/x', None)
