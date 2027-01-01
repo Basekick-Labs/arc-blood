@@ -100,7 +100,7 @@ const NO_DEADLINE: u64 = 0xffff_ffff_ffff_ffff
 
 /// The counters of a run while it goes on.
 /// `failed` has the files that could not be read or deleted at the last try.
-priv struct Progress { rows: i64 = 0, files: i64 = 0, skipped: i64 = 0, failed: Vec<str> = [], busy: Vec<str> = [], blocked: str = "", wait_left_ns: i64 = 0, readers_left_ns: i64 = 0 }
+priv struct Progress { rows: i64 = 0, files: i64 = 0, skipped: i64 = 0, failed: Vec<str> = [], busy: Vec<str> = [], blocked: str = "", wait_left_ns: i64 = 0, readers_left_ns: i64 = 0, unpublished: Vec<str> = [] }
 
 /// Runs one policy: deletes every data file whose newest row is older than the policy keeps. A file
 /// goes as a whole or not at all. Go Arc: `handleExecute` and `ExecutePolicy` in `internal/api/retention.go`.
@@ -255,20 +255,70 @@ priv fn age_out(database: str, measurement: str, cutoff_us: i64, dry_run: bool, 
         done.skipped = skipped
         return
     }
+    if compaction.OpenJobs.publishes(prefix) { age_out_together(prefix, old, seen, measurement, stop, mut moved, mut done)? }
+    else { age_out_by_day(prefix, old, seen, measurement, stop, mut moved, mut done)? }
+    for day in moved { if !age_out_again(day, prefix, cutoff_us, stop, mut done)? { leave_day(day, measurement, mut done) } }
+}
+
+/// The days of these files in their order, each with where it begins and ends in `old`.
+priv fn days_of(old: [(str, i64)], prefix: str) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = []
     let at: u64 = 0
     while at < old.len() {
         let day = lock_prefix(old[at].0, prefix)
         let end = at
         while end < old.len() && lock_prefix(old[end].0, prefix) == day { end += 1 }
-        // Such a day is looked at again below, with all of its files.
-        if !moved.contains(day) { match delete_day(day, prefix, old[at..end], seen, stop, mut done)? {
+        out.push((day.clone(), at, end))
+        at = end
+    }
+    out
+}
+
+priv fn age_out_by_day(prefix: str, old: [(str, i64)], seen: Map<str, FileMark>, measurement: str, stop: || -> bool from {}, mut moved: Vec<str>, mut done: Progress)
+    needs { Store, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
+{
+    for (day, at, end) in days_of(old, prefix) {
+        // Such a day is looked at again later, with all of its files.
+        if moved.contains(day) { continue }
+        match delete_day(day, prefix, old[at..end], seen, stop, mut done)? {
             .Done => {}
             .InUse => leave_day(day, measurement, mut done),
             .Moved => moved.push(day.clone()),
-        } }
-        at = end
+        }
     }
-    for day in moved { if !age_out_again(day, prefix, cutoff_us, stop, mut done)? { leave_day(day, measurement, mut done) } }
+}
+
+/// How many files of an exported table go at once, or one day when that has more.
+const LOT: u64 = 1000
+
+/// For a table that other engines read: many days go at once, because a version without them has to be published first, and each lot
+/// makes one. The lock is for the whole measurement, and is given back after each lot. A day that is in use holds up no other.
+priv fn age_out_together(prefix: str, old: [(str, i64)], seen: Map<str, FileMark>, measurement: str, stop: || -> bool from {}, mut moved: Vec<str>, mut done: Progress)
+    needs { Store, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
+{
+    let days = [(day.clone(), at, end) for (day, at, end) in days_of(old, prefix) if !moved.contains(day)]
+    let next: u64 = 0
+    while next < days.len() {
+        if stop() { fail interrupted() }
+        let .Some(hold) = lock_day(prefix, stop, mut done)? else {
+            leave_day(prefix, measurement, mut done)
+            return
+        }
+        defer compaction.FileLocks.release(move hold)
+        let lot: Vec<(str, i64)> = []
+        let of: Vec<str> = []
+        while next < days.len() && lot.len() < LOT {
+            let (day, at, end) = days[next].clone()
+            next += 1
+            let Chosen { end: how, files } = choose(day, old[at..end], seen, mut done)?
+            if how is .InUse { leave_day(day, measurement, mut done); continue }
+            if how is .Moved { moved.push(day.clone()) }
+            if files.is_empty() { continue }
+            of.push(day.clone())
+            for f in files { lot.push(f.clone()) }
+        }
+        if !remove_chosen(prefix, prefix, lot, stop, mut done)? { for day in of { leave_day(day, measurement, mut done) } }
+    }
 }
 
 priv fn leave_day(day: str, measurement: str, mut done: Progress) needs { std.Log } {
@@ -346,12 +396,23 @@ priv fn delete_day(day: str, measurement: str, old: [(str, i64)], seen: Map<str,
 priv fn delete_locked(day: str, measurement: str, old: [(str, i64)], seen: Map<str, FileMark>, stop: || -> bool from {}, mut done: Progress) -> DayEnd
     needs { Store, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
 {
+    let Chosen { end, files } = choose(day, old, seen, mut done)?
+    if files.is_empty() { return end }
+    if remove_chosen(day, measurement, files, stop, mut done)? { end } else { .InUse }
+}
+
+priv struct Chosen { end: DayEnd, files: Vec<(str, i64)> = [] }
+
+/// Which of the old files of a day may go. The caller holds the lock. None when the day is in use.
+priv fn choose(day: str, old: [(str, i64)], seen: Map<str, FileMark>, mut done: Progress) -> Chosen
+    needs { Store, compaction.OpenJobs, storage.Storage, std.Log } fails { RetentionStopped }
+{
     // After a crash these can hold the same rows twice, and recovery decides which of them stay.
     let unfinished = compaction.unfinished_files(day) catch { e => {
         std.Log.warn("An unfinished compaction cannot be read", [.Str("prefix", day), .Str("error", e.text)])
-        return .InUse
+        return Chosen { end: .InUse }
     } }
-    if !unfinished.is_empty() { return .InUse }
+    if !unfinished.is_empty() { return Chosen { end: .InUse } }
     // A compaction may have replaced some since they were read. Their rows are then in its output.
     let there = Store.list_files(day, NO_DEADLINE) catch { e => fail RetentionStopped { status: 500, text: "failed to list files: ${full(e)}" } }
     let present: Map<str, FileMark> = Map.new()
@@ -364,7 +425,7 @@ priv fn delete_locked(day: str, measurement: str, old: [(str, i64)], seen: Map<s
     // What another task has hidden is deleted by that task.
     let hidden = compaction.OpenJobs.hidden(day) catch { compaction.Busy { reason, .. } => {
         done.blocked = reason.clone()
-        return .InUse
+        return Chosen { end: .InUse }
     } }
     // Files that only came in addition are left to the next run.
     let away = false
@@ -373,18 +434,37 @@ priv fn delete_locked(day: str, measurement: str, old: [(str, i64)], seen: Map<s
     for f in there { if is_parquet(f.path) && !seen.contains(f.path) && !hidden.contains(f.path) { fresh = true } }
     let end: DayEnd = if replaced || away && fresh { .Moved } else { .Done }
     let old: Vec<(str, i64)> = [(key.clone(), rows) for (key, rows) in old if present.contains(key) && !hidden.contains(key)]
-    if old.is_empty() { return end }
+    Chosen { end, files: old }
+}
+
+/// How long files of an exported table wait for a version without them. After a no the next ones of the table wait only for `LATER`.
+const PUBLISH_FIRST: std.time.Duration = std.time.seconds(30)
+const PUBLISH_LATER: std.time.Duration = std.time.seconds(1)
+
+/// Deletes these files, which the caller has chosen under its lock of `place`. False when they are still in use, and then all stay.
+priv fn remove_chosen(place: str, measurement: str, old: [(str, i64)], stop: || -> bool from {}, mut done: Progress) -> bool
+    needs { Store, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
+{
+    if old.is_empty() { return true }
     // Queries that start from now on do not see these files, all of them at once. What is not deleted
     // in the end counts again.
     let keys: Vec<str> = [key.clone() for (key, _) in old]
     compaction.OpenJobs.hide(keys)
     defer compaction.OpenJobs.show(keys)
-    if !readers_are_gone(measurement, stop, mut done)? { return .InUse }
-    if (try compaction.OpenJobs.before_delete(keys)) is .Err(e) {
-        std.Log.warn("Cannot prepare the deletion of old files; they stay for the next run", [.Str("prefix", day), .Str("error", e.text)])
-        for key in keys { done.failed.push(key.clone()) }
-        return end
+    if !readers_are_gone(measurement, stop, mut done)? { return false }
+    // The files go after a no too: only a version for other engines still has them.
+    let published = true
+    if compaction.OpenJobs.publishes(measurement) {
+        published = compaction.OpenJobs.publish(measurement, if done.unpublished.contains(measurement) { PUBLISH_LATER } else { PUBLISH_FIRST })
+        if !published && !done.unpublished.contains(measurement) { done.unpublished.push(measurement.clone()) }
+        if stop() { fail interrupted() }
     }
+    if (try compaction.OpenJobs.before_delete(keys)) is .Err(e) {
+        std.Log.warn("Cannot prepare the deletion of old files; they stay for the next run", [.Str("prefix", place), .Str("error", e.text)])
+        for key in keys { done.failed.push(key.clone()) }
+        return true
+    }
+    if !published { compaction.OpenJobs.missing(measurement) }
     let dirs: Vec<str> = []
     let gone: Vec<str> = []
     let stopped = false
@@ -407,9 +487,10 @@ priv fn delete_locked(day: str, measurement: str, old: [(str, i64)], seen: Map<s
     }
     // Once for all: with every call, queries of the table that have just begun list its files again.
     compaction.OpenJobs.removed(gone)
+    if !published { compaction.OpenJobs.removed_unpublished(measurement, gone.len()) }
     for d in dirs { remove_upwards(d) }
     if stopped { fail interrupted() }
-    end
+    true
 }
 
 /// Waits for the queries that began before the files were hidden, and for the write-ahead log, with what is left of the time of the

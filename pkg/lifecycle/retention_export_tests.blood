@@ -1,0 +1,97 @@
+namespace lifecycle
+
+/// What retention asked of the unit that exports tables. `exported`: this table is. `stop`: the server stops during the wait.
+struct Exported { table: str, answer: bool, calls: Vec<str> = [], stop: bool = false, stopped: bool = false }
+
+/// Each call is noted with how many files were there, and for the wait with how many queries left out.
+layer Exporting(move said: std.sync.Shared<std.sync.Mutex<Exported>>): compaction.OpenJobs needs { compaction.OpenJobs, storage.Storage } {
+    fn publishes(measurement: str) -> bool { said.with_mutex { mut s => s.table == measurement } }
+    fn publish(measurement: str, limit: std.time.Duration) -> bool {
+        let hidden = compaction.OpenJobs.hidden(measurement) catch { _ => [] }
+        said.with_mutex { mut s =>
+            s.calls.push("publish $measurement ${limit.ns / 1_000_000_000} ${hidden.len()}")
+            if s.stop { s.stopped = true }
+            s.answer
+        }
+    }
+    fn missing(measurement: str) {
+        let there = (try storage.Storage.list_keys(.Hot, measurement))
+        let n = match there { .Ok(l) => l.len(), .Err(_) => 0 }
+        said.with_mutex { mut s => s.calls.push("missing $measurement $n") }
+    }
+    fn removed_unpublished(measurement: str, files: u64) { said.with_mutex { mut s => s.calls.push("gone $measurement $files") } }
+    ..
+}
+
+fn said_by(said: std.sync.Shared<std.sync.Mutex<Exported>>) -> str { said.with_mutex { mut s => std.text.join(std.mem.replace(mut s.calls, []), "; ") } }
+
+const A_DAYS: [str; 3] = ["d/a/2023/11/14/22/old-1.parquet", "d/a/2023/11/15/22/old-2.parquet", "d/a/2023/11/16/22/old-4.parquet"]
+
+test "the files of an exported table go together, after the wait for a version without them, and after a no too" {
+    for answer in [true, false] {
+        let said = std.sync.Shared.new_mutex(Exported { table: "d/a/", answer })
+        defer std.sync.Shared.release_mutex(move said)
+        provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live(""), compaction.OpenJobs.Live, compaction.Readers.None } { provide { Exporting(std.sync.Shared.share(said)) } {
+            migrate_retention()?
+            compaction.OpenJobs.let_queries_read()
+            policy(4, "d", .None, 30)?
+            put(A_DAYS)?
+            put(["d/a/2100/01/01/00/new-1.parquet", "d/b/2023/11/14/22/old-8.parquet"])?
+            assert execute("4", CONFIRM).contains(r#""deleted_count":15,"files_deleted":4,"#)
+            // Nothing is asked for `d/b/`, which is not exported.
+            assert said_by(said) == (if answer { "publish d/a/ 30 3" } else { "publish d/a/ 30 3; missing d/a/ 4; gone d/a/ 3" })
+            assert all_keys()? == ["d/a/2100/01/01/00/new-1.parquet"] && compaction.OpenJobs.hidden("d/")?.is_empty()
+        } }
+    }
+}
+
+test "many files of an exported table go in lots of whole days, and only the first no costs the whole wait" {
+    let said = std.sync.Shared.new_mutex(Exported { table: "d/a/", answer: false })
+    defer std.sync.Shared.release_mutex(move said)
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live(""), compaction.OpenJobs.Live, compaction.Readers.None } { provide { Exporting(std.sync.Shared.share(said)) } {
+        migrate_retention()?
+        compaction.OpenJobs.let_queries_read()
+        policy(4, "d", .None, 30)?
+        for i in 0..600 { put(["d/a/2023/11/14/22/old-1.$i.parquet", "d/a/2023/11/15/22/old-1.$i.parquet"])? }
+        put([A_DAYS[2].clone()])?
+        assert execute("4", CONFIRM).contains(r#""files_deleted":1201,"#)
+        assert said_by(said) == "publish d/a/ 30 1200; missing d/a/ 1201; gone d/a/ 1200; publish d/a/ 1 1; missing d/a/ 1; gone d/a/ 1"
+    } }
+}
+
+test "a day of an exported table that is in use holds up no other" {
+    let said = std.sync.Shared.new_mutex(Exported { table: "d/a/", answer: true })
+    defer std.sync.Shared.release_mutex(move said)
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live(""), compaction.OpenJobs.Live, compaction.Readers.None } { provide { Exporting(std.sync.Shared.share(said)) } {
+        migrate_retention()?
+        compaction.OpenJobs.let_queries_read()
+        policy(4, "d", .None, 30)?
+        put(A_DAYS)?
+        // Another task has hidden one file, and removes it.
+        compaction.OpenJobs.hide([A_DAYS[1].clone()])
+        assert execute("4", CONFIRM).contains(r#""files_deleted":2,"#) && all_keys()? == [A_DAYS[1].clone()] && compaction.OpenJobs.hidden("d/a/")? == [A_DAYS[1].clone()]
+        assert said_by(said) == "publish d/a/ 30 3"
+        compaction.OpenJobs.show([A_DAYS[1].clone()])
+
+        // Somebody works with one day, and the lock for the table cannot be had.
+        put(A_DAYS)?
+        let hold = compaction.FileLocks.hold("d/a/2023/11/14/", NO_WAIT)?
+        let r = execute("4", CONFIRM)
+        compaction.FileLocks.release(move hold)
+        assert r.contains(r#""files_deleted":0,"#) && r.contains("in use") && all_keys()?.len() == 3 && said_by(said) == ""
+        assert execute("4", CONFIRM).contains(r#""files_deleted":3,"#) && all_keys()?.is_empty()
+    } }
+}
+
+test "a server that stops while an exported table waits deletes nothing of it" {
+    let said = std.sync.Shared.new_mutex(Exported { table: "d/a/", answer: false, stop: true })
+    defer std.sync.Shared.release_mutex(move said)
+    provide { std.sys.MemFs, std.sys.Random.Live, RunClock, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, compaction.FileLocks.Live(""), compaction.OpenJobs.Live, compaction.Readers.None } { provide { Exporting(std.sync.Shared.share(said)) } {
+        migrate_retention()?
+        compaction.OpenJobs.let_queries_read()
+        policy(4, "d", .None, 30)?
+        put(A_DAYS)?
+        let r = execute_policy("4", "application/json", std.bytes.of_str(CONFIRM), NO_WAIT, NO_WAIT, || said.with_mutex({ mut s => s.stopped }))
+        assert r.status == 503 && all_keys()?.len() == 3 && said_by(said) == "publish d/a/ 30 3" && compaction.OpenJobs.hidden("d/")?.is_empty()
+    } }
+}
