@@ -1,0 +1,96 @@
+/// Tables whose published version names files that are gone. It is written down before the files go, so an operator sees it also after
+/// a restart, and it stays until a version without them is published.
+namespace iceberg_export
+
+/// How long the caller waits until it is written down. It has a hold of files, and can have thousands of tables.
+priv const MARK_NS: u64 = 1_000_000_000
+/// So after one wait without an answer nobody waits for so long.
+priv const MARK_QUIET_NS: u64 = 60_000_000_000
+priv const MARK_AGAIN_NS: u64 = 10_000_000_000
+
+/// `New`: not written down yet. `Over`: a version without these files is published, and the row can go.
+@derive(Copy, Eq, Show)
+enum MarkState { New, Stored, Over }
+
+/// `last`: the number of the last request by then. Only a pass that began later has a list without the files.
+struct Mark { since_ms: i64, last: u64, state: MarkState, not_before: u64 = 0 }
+
+/// What has to be done in the database: `store` the row, or remove it.
+@derive(Eq, Show)
+pub struct MarkNote { pub table: str, pub since_ms: i64, pub store: bool }
+
+/// True when this is news. The time of the first one counts for people, that of the last one for the passes.
+fn Board.mark(mut b: Board, table: str, wall_ms: i64) -> bool {
+    b.last += 1
+    let m = b.marks.get_cloned(table) ?? Mark { since_ms: wall_ms, last: 0, state: .Over }
+    let fresh = m.state == .Over
+    if fresh { m = Mark { since_ms: wall_ms, last: 0, state: .New } }
+    m.last = b.last
+    b.marks.insert(table.clone(), m)
+    fresh
+}
+
+/// Nothing that is published for this table names a file that was gone when the pass with this number began.
+fn Board.unmark(mut b: Board, table: str, number: u64) {
+    let .Some(m) = b.marks.get_cloned(table) else { return }
+    if m.last < number { b.marks.insert(table.clone(), Mark { state: .Over, not_before: 0, ..m }) }
+}
+
+fn Board.are_written(b: Board, tables: [str]) -> bool {
+    for t in tables { if b.marks.get_cloned(t) is .Some(m) && m.state == .New { return false } }
+    true
+}
+
+fn Board.next_note(b: Board, now: u64) -> Option<MarkNote> {
+    for (table, m) in b.marks.entries_cloned() {
+        if m.state != .Stored && m.not_before <= now { return .Some(MarkNote { table: table.clone(), since_ms: m.since_ms, store: m.state == .New }) }
+    }
+    .None
+}
+
+/// The state can be another one by now; then there is a next note.
+fn Board.noted(mut b: Board, n: MarkNote, done: bool, now: u64) {
+    let .Some(m) = b.marks.get_cloned(n.table) else { return }
+    if !done {
+        b.marks.insert(n.table.clone(), Mark { not_before: now.saturating_add(MARK_AGAIN_NS), ..m })
+        b.quiet_until = now.saturating_add(MARK_QUIET_NS)
+    } else if n.store && m.state == .New { b.marks.insert(n.table.clone(), Mark { state: .Stored, ..m }) }
+    else if !n.store && m.state == .Over { let _ = b.marks.remove(n.table) }
+}
+
+fn Board.missing_since(b: Board, table: str) -> i64 {
+    match b.marks.get_cloned(table) { .Some(m) => if m.state == .Over { 0 } else { m.since_ms }, .None => 0 }
+}
+
+/// Reads what an earlier process has written down. Before the first pass.
+pub fn take_up_missing() needs { Queue, sql.Db } fails { sql.Error } { Queue.load_missing(iceberg.missing_files()?) }
+
+/// Writes down what is due. False when that was nothing. For one task, [[run_missing]].
+pub fn work_missing() -> bool needs { Queue, sql.Db, std.Log } {
+    let .Some(n) = Queue.next_note() else { return false }
+    let why = if n.store { try iceberg.note_missing_files(n.table, n.since_ms) } else { try iceberg.forget_missing_files(n.table) }
+    if why is .Err(e) {
+        let text = "$e"
+        std.Log.error("The note that an Iceberg table names files that are gone cannot be changed in the database", [.Str("table", n.table), .Str("error", text)])
+    }
+    Queue.noted(n, why is .Ok(_))
+    true
+}
+
+/// Until the caller's scope is cancelled. It ends after everything that deletes files.
+pub fn run_missing() needs { Queue, sql.Db, std.Log, std.tasks.Tasks } {
+    while !cancelled() {
+        if work_missing() { continue }
+        if (try std.tasks.sleep(IDLE_WAITED)) is .Err(_) { return }
+    }
+}
+
+/// What compaction, deletes and retention need of the export. Provide `compaction.OpenJobs.AndPublished` on top.
+pub layer OfQueue: compaction.Published needs { Queue, std.Log } {
+    fn publishes(measurement: str) -> bool { Queue.publishes(measurement) }
+    fn changed(measurement: str) { Queue.changed(measurement, true) }
+    fn settle(measurement: str, limit: std.time.Duration) -> bool { Queue.settle(measurement, limit) }
+    fn missing(measurements: [str]) {
+        if !Queue.missing(measurements) { std.Log.warn("Files of Iceberg tables go before the published versions are without them, and that is not written down yet. After a crash the status would not say so", [.Str("tables", std.text.join([m.clone() for m in measurements], " "))]) }
+    }
+}
