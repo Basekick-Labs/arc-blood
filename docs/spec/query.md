@@ -379,7 +379,7 @@ Deliberate differences:
 - Catalog views and functions about databases, indexes, settings, time zones and the optimizer are a 400 (`duckdb_databases()`, `duckdb_indexes()`, `duckdb_settings()`): one is on the list only when no column shows anything about stored data, settings, paths, secrets, connections or other queries. `pg_database`, `pg_am` and `pragma_version()` are, because clients ask for them when they connect.
 - An unknown table is refused in DuckDB's words, but without its "Did you mean" line, and also in a WITH query that nothing uses.
 - Tables that stand after thousands of WITH names are a 400 once they need 5,000,000 comparisons.
-- UNION, BIGNUM and GEOMETRY, at any depth, are a 501 that names the type, because the pool does not decode them (section 7.1). VARIANT is a 400, as in Go.
+- UNION, at any depth, is a 501 that names the type, because the pool does not decode it (section 7.1). GEOMETRY (as little-endian WKB) and BIGNUM (as DuckDB keeps it) are bytes, as in Go: `binary`, base64 in JSON, and in Arrow with the extension names `geoarrow.wkb` and `arrow.opaque`, which are missing on the direct keys and values of a map [O]. A GEOMETRY with a CRS is a 400 in Go; here it is answered, and Arrow has its name as `crs` in the parameters **[diff]**. VARIANT is a 400, as in Go.
 - `'-infinity'::TIMESTAMP_S` is written as DuckDB's infinity, not as the year that Go's overflow gives.
 - The server does not start when `database.extensions` is set: the linked DuckDB has no `spatial`.
 - There are at most 64 DuckDB connections, because each has a thread of its own and all are opened at the start. Zero and less mean 64, where Go has no limit. A larger number is 64 too, with a warning.

@@ -2,12 +2,15 @@ namespace server
 
 /// Something for a worker.
 linear enum Job {
-    /// A request. `head_only`: only authenticate, the body has not been read yet. `too_long`: the body is longer than a
-    /// caller without a token may send.
-    Handle { conn: u64, head_only: bool, too_long: bool, req: Request, out: std.sync.Sink<Done> }
-    /// A request that was answered by another task than its handler.
+    /// One struct and not several values: taken out of an enum, a large one that is not the last is copied, and the body of a request can be large.
+    Handle { task: Task }
+    /// A request that was answered by another task than its handler. The response stays last, see above.
     Finish { parked: std.sync.Channel<Parked>, response: Response }
 }
+
+/// A request for a worker. `head_only`: only authenticate, the body has not been read yet. `too_long`: the body is longer than a
+/// caller without a token may send.
+linear struct Task { conn: u64, head_only: bool, too_long: bool, req: Request, out: std.sync.Sink<Done> }
 
 /// What a worker gives back. Every job ends with exactly one.
 linear enum Done {
@@ -28,12 +31,15 @@ linear struct Shop {
     /// Connections that have something for the loop.
     ready: std.sync.Sink<u64>
     waker: std.sys.Waker
+    /// What large bodies hold, see [[Place]].
+    held: std.sync.Shared<std.sync.Atomic<u64>>
     /// See [[Cancel.server_stopping]].
     stop: std.sync.Shared<std.sync.Atomic<u32>>
 }
 
 fn Shop.close(move s: Shop) {
-    let Shop { jobs, running, ready, waker, stop } = move s
+    let Shop { jobs, running, ready, waker, held, stop } = move s
+    std.sync.Shared.release_atomic<u64>(move held)
     std.sync.Shared.release_atomic<u32>(move stop)
     jobs.release()
     ready.release()
@@ -42,6 +48,9 @@ fn Shop.close(move s: Shop) {
 }
 
 fn Shop.busy(s: Shop) -> u64 { std.sync.Shared.with(s.running, { a => a.load(.Acquire) }) }
+
+/// What large bodies hold now.
+fn Shop.held_bytes(s: Shop) -> u64 { std.sync.Shared.with(s.held, { a => a.load(.Acquire) }) }
 
 /// Has the loop look at this connection again, after the others.
 fn Shop.again(s: Shop, conn: u64) {
@@ -68,7 +77,8 @@ fn send_job(jobs: std.sync.Sink<Job>, move job: Job) {
 
 fn drop_job(move job: Job) {
     match move job {
-        .Handle { req, out, .. } => {
+        .Handle { task } => {
+            let Task { req, out, .. } = move task
             req.release()
             out.release()
         }
@@ -125,12 +135,15 @@ fn work(jobs: std.sync.Channel<Job>, ready: std.sync.Channel<u64>, running: std.
     while true {
         let job = jobs.recv() catch { std.sync.ChannelClosed {} => return }
         let (conn, done, out) = match move job {
-            .Handle { conn, head_only, too_long, req, out } => match run_job(move req, head_only, too_long, routes) {
-                .Ready { done } => (conn, move done, move out)
-                // Whoever has the `Later` answers, or has answered already.
-                .Later { req, parking, from, at, answering } => {
-                    park(move parking, Parked { conn, req: move req, out: move out, from, at, answering })
-                    continue
+            .Handle { task } => {
+                let Task { conn, head_only, too_long, req, out } = move task
+                match run_job(move req, head_only, too_long, routes) {
+                    .Ready { done } => (conn, move done, move out)
+                    // Whoever has the `Later` answers, or has answered already.
+                    .Later { req, parking, from, at, answering } => {
+                        park(move parking, Parked { conn, req: move req, out: move out, from, at, answering })
+                        continue
+                    }
                 }
             }
             .Finish { parked, response } => {
@@ -188,13 +201,23 @@ priv fn run_job(move req: Request, head_only: bool, too_long: bool, routes: Rout
         }
         .Continue { caller } => { req.caller = caller }
     }
-    if head_only { return .Ready { done: .Known { req: move req } } }
+    if head_only {
+        if not_allowed(routes, req) is .Some(response) {
+            // All that comes with this answer when it is given after the body.
+            if req.caller is .Token { .. } { count_check(true) }
+            Observer.answered(req, response.status, std.sys.Clock.wall(), 0)
+            report(req, response, from)
+            req.release()
+            return .Ready { done: .Answer { response } }
+        }
+        return .Ready { done: .Known { req: move req } }
+    }
     // Only now, because a request with a body can be checked twice.
     if req.caller is .Token { .. } { count_check(true) }
     let (at, answering) = (std.sys.Clock.wall(), std.sys.Clock.now())
     let response = respond(routes, mut req)
     if std.mem.take(mut req.parking) is .Some(parking) {
-        req.body = std.bytes.Bytes.new()
+        req.drop_body()
         return .Later { req: move req, parking: move parking, from, at, answering }
     }
     Observer.answered(req, response.status, at, std.u64.saturating_sub(if req.began_ns > 0 { req.began_ns } else { std.sys.Clock.now() }, answering))
