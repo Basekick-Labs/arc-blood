@@ -1041,7 +1041,7 @@ def log_lines():
     ok("nor does a slow reader", time.time() - start < 3, time.time() - start)
     # Standard error shares the full pipe, and a handler never ends.
     reads, writes = os.pipe()
-    args = ["127.0.0.1", 2, 3000, 3000, 3000, 1500, 1000, 100, 0, 0, *([CERTIFICATES] if TLS else [])]
+    args = ["127.0.0.1", 2, 3000, 3000, 3000, 1500, 1000, 100, 0, 0, 0, 0, *([CERTIFICATES] if TLS else [])]
     p = subprocess.Popen([BINARY, *map(str, args)], stdout=writes, stderr=writes)
     port = int(os.read(reads, 100).split()[1])
     c = Client(port)
