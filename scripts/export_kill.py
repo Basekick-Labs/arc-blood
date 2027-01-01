@@ -126,12 +126,12 @@ try:
         if rnd.random() < .6:
             until(lambda: same('db.cpu') or same('db.old') or same('gone.m')); stats['exported_before'] += 1
         first_in_race = ids
-        end, stopping, broken, sure, answers = threading.Event(), threading.Event(), [], {'db.cpu': set()}, []
+        end, ending, stopping, broken, sure, answers = threading.Event(), threading.Event(), threading.Event(), [], {'db.cpu': set()}, []
         def quiet(f, *a):
             try:
                 got = f(*a)
                 # An answer that comes before the end counts; a refusal means that the race tests nothing.
-                if got: answers.append((a[:2], *got))
+                if got: answers.append((a[:2], *got, ending.is_set()))
             except (OSError, http.client.HTTPException, AssertionError): pass
         def more():
             while not end.is_set(): sure['db.cpu'] |= write('db', 'cpu', 0, 'stays', 5); time.sleep(.02)
@@ -152,6 +152,7 @@ try:
         work = [threading.Thread(target=quiet, args=j) for j in jobs]
         for t in work: t.start()
         time.sleep(rnd.random() ** 2 * 1.5)
+        ending.set()
         if rnd.random() < .2:
             stopping.set(); live.send_signal(signal.SIGTERM); stats['terms'] += 1
             try: code = live.wait(60)
@@ -161,7 +162,7 @@ try:
         end.set()
         for t in work: t.join()
         kept['db.cpu'] |= sure['db.cpu']
-        for call, status, body in answers: assert not 400 <= status < 500, (call, status, body[:300])
+        for call, status, body, late in answers: assert status == 200 or late and status >= 500, (call, status, body[:300])
         stats['answered'] += len(answers)
         assert not broken, ('the published version of db.old names files that are gone', len(broken), broken[0])
         stats['noted'] += bool(in_db('SELECT 1 FROM arc_iceberg_missing')); stats['drops_taken_up'] += bool(in_db('SELECT 1 FROM arc_iceberg_drops'))
@@ -178,6 +179,7 @@ try:
         kept['db.cpu'] |= {i for i in rows('db.cpu') if first_in_race <= i < ids}
         for table, want in kept.items(): assert rows(table) == sorted(want), f'{table}: {len(rows(table))} rows instead of {len(want)}'
         until(lambda: same('db.cpu') or same('db.old'))
+    assert stats['answered'] and stats['exported_before'], 'nothing happened at the same time'
     print('ok', 'warehouse', repr(WAREHOUSE), stats)
     live.send_signal(signal.SIGTERM); assert live.wait(60) == 0
     shutil.rmtree(root)

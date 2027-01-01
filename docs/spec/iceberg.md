@@ -15,7 +15,7 @@ A pass compares two lists, by path and size: the files that a query of Arc would
 | Key (`iceberg.`) | Default | In the first slices |
 |---|---|---|
 | `enabled` | false | **Not yet for users**: the server refuses it, see section 10. In the server for tests: only with `storage.backend` `local` and without cold storage; otherwise no start |
-| `warehouse` | `""` = the storage root | yes. Must be in the storage root, else no start; a relative path counts from the working directory. No start either when a name in it begins with `_` or `.` or has a `%` |
+| `warehouse` | `""` = the storage root | yes. Must be in the storage root, else no start; a relative path counts from the working directory. No start either when a name in it begins with `_` or `.`, or when it is a `file://` URI with a `%` |
 | `namespace_prefix` | `arc` | yes. No dot, no `/`; empty means `arc` |
 | `reconcile_interval` | 300 s | yes, at least 1 |
 | `ingest_export_interval` | 60 s | yes. 0 = only the timed pass |
@@ -29,7 +29,7 @@ A pass compares two lists, by path and size: the files that a query of Arc would
 | `compaction.refuse_misfiled_inputs` (not an Iceberg key) | true | any value: an output of several days has a place in the table, see "Files without a single day" |
 | `namespace_migration_dry_run`, `cold_rescan_interval`, `load_export_min_interval`, `export_lag_table_series` | | read, no effect |
 
-**A real database in the way.** The directories of the export are hidden from everything else in the server. When the export is turned on and such a directory holds data that is not of the export, the server does not start and names the directory **[diff]**: Go hides it with a warning, and its rows are gone from every query. Another warehouse or prefix helps, or moving the data. With the export off nothing is hidden, as in Go.
+**A real database in the way.** The directories of the export are hidden from everything else in the server. When the export is turned on and such a directory holds data that is not of the export, the server does not start and names the directory **[diff]**: Go hides it with a warning, and its rows are gone from every query. Another warehouse or prefix helps, or moving the data. Metadata of a former prefix or warehouse is no reason to refuse. With the export off nothing is hidden, as in Go.
 
 ## 3. What is on the disk
 
