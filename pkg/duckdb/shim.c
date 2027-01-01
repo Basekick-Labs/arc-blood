@@ -1086,6 +1086,11 @@ static void *probe_loop(void *dir) {
 __attribute__((constructor)) static void probe_start(void) {
     const char *dir = getenv("MEMORY_PROBE");
     pthread_t t;
+    /* The signals of the process are for the server's own thread. */
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
     if (dir && *dir && !pthread_create(&t, NULL, probe_loop, strdup(dir))) pthread_detach(t);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
 #endif

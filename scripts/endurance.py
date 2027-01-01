@@ -939,7 +939,7 @@ def main():
     # Everything in files, every window over, every old file gone.
     until('the broker has nothing left', lambda: (lambda s: s['messages_received'] >= done['messages'] and not s.get('waiting'))(stats()), 300); s = stats(); assert not s['messages_failed'], s
     until('a flush', lambda: c.ask('POST', '/api/v1/write/line-protocol/flush', ok=(200, 500, 503))[0] == 200, 600)
-    if A.flood and LONG: print('two minutes of rest', flush=True); end_all.wait(60); phase = 'rest'; end_all.wait(60); phase = 'after'; probe(c, 'two minutes after full speed', trim=True); end_all.wait(20); probe(c, '20 s later')
+    if A.flood and (LONG or os.environ.get('TRIM_BEFORE')): print('two minutes of rest', flush=True); end_all.wait(60); phase = 'rest'; end_all.wait(60); phase = 'after'; probe(c, 'two minutes after full speed', trim=True); end_all.wait(20); probe(c, '20 s later')
     last = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + 1)); time.sleep(1.1)
     for q in queries:
         if not A.license: until('a query run', lambda: c.ask('POST', '/api/v1/continuous_queries/%d/execute' % q, {}, ok=(200, 409, 503))[0] == 200, 60)
