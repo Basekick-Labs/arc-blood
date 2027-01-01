@@ -9,13 +9,17 @@ priv const LOOK_MS: i64 = 20
 ///
 /// A table has the name of the prefix of its files, `db/cpu/`.
 pub shareable service Queue {
-    /// Which tables the catalog has. Until this was called, every table counts as published.
-    fn known(tables: [str]);
-    /// The files of a table have changed. `soon` is for jobs. Ingest asks often, and gets one pass in each interval.
+    /// Every table that the store or the catalog has was asked for, so no other is there. Until this was called, each table that nobody
+    /// has looked at counts as published.
+    fn all_asked();
+    /// The files of a table have changed, or may have. `soon`: false only for ingest, which asks often and gets one pass in each
+    /// interval.
     fn changed(table: str, soon: bool);
-    /// See `compaction.Published`. A table that is not there is settled.
+    /// See `compaction.Published`. A table that is not there is settled. After a no the next pass is asked for.
     fn settle(table: str, limit: std.time.Duration) -> bool;
     fn publishes(table: str) -> bool;
+    /// Whether somebody waits for this table now.
+    fn awaited(table: str) -> bool;
 
     /// For a worker: the next table, which it has to give back with `end`. `only_waited`: only one that somebody waits for.
     fn take(only_waited: bool) -> Option<str>;
@@ -25,10 +29,13 @@ pub shareable service Queue {
     fn end(table: str, result: PassResult);
 
     /// No pass begins any more, and those that run are told to end. True when none runs now, which stays so until `resume`. False
-    /// when the time was over or the caller was cancelled; then it is as before.
+    /// when the time was over or the caller was cancelled; then it is as before. Each `pause` that gave true needs a `resume`, and one
+    /// whose caller never ends it lasts until the process does.
     fn pause(limit: std.time.Duration) -> bool;
-    /// Every table of these databases is compared first.
+    /// The tables of these databases are compared first, and then all others. None means all.
     fn resume(databases: [str]);
+    /// Whether all tables have to be compared now. It says so once.
+    fn compare_now() -> bool;
     /// The same for one database. Each `block` that gave true needs an `unblock`.
     fn block(database: str, limit: std.time.Duration) -> bool;
     fn unblock(database: str);
@@ -51,7 +58,7 @@ pub enum Health { Good, Waiting, Failing }
 @derive(Eq, Show)
 pub struct State { pub table: str, pub health: Health, pub since_ms: i64, pub why: str, pub waiting: Vec<Waiting>, pub left_out: u64, pub names_old: bool, pub failures: u64, pub asked: bool }
 
-priv struct Shared { board: Board, loaded: bool = false }
+priv struct Shared { board: Board, loaded: bool = false, compare: bool = false }
 
 priv fn new_shared(ingest_interval: std.time.Duration, longest: std.time.Duration) -> std.sync.Shared<std.sync.Mutex<Shared>> {
     std.sync.Shared.new_mutex(Shared { board: new_board(Times { ingest_ns: ns_of(ingest_interval), longest_ns: ns_of(longest) }) })
@@ -61,15 +68,7 @@ priv fn new_shared(ingest_interval: std.time.Duration, longest: std.time.Duratio
 pub layer Queue.Live(ingest_interval: std.time.Duration, longest: std.time.Duration): Queue needs { std.sys.Clock, std.tasks.Tasks } {
     let all: std.sync.Shared<std.sync.Mutex<Shared>> = new_shared(ingest_interval, longest)
 
-    fn known(tables: [str]) {
-        all.with_mutex { mut s =>
-            for t in tables {
-                let e = s.board.entry(t)
-                if e.there is .None { e.there = .Some(true); s.board.entries.insert(t.clone(), e) }
-            }
-            s.loaded = true
-        }
-    }
+    fn all_asked() { all.with_mutex { mut s => s.loaded = true } }
 
     fn changed(table: str, soon: bool) {
         let now = std.sys.Clock.now()
@@ -98,6 +97,8 @@ pub layer Queue.Live(ingest_interval: std.time.Duration, longest: std.time.Durat
         }
     }
 
+    fn awaited(table: str) -> bool { all.with_mutex { s => s.board.entry(table).urgent() } }
+
     fn take(only_waited: bool) -> Option<str> {
         let now = std.sys.Clock.now()
         all.with_mutex { mut s => s.board.take(now, only_waited) }
@@ -115,13 +116,15 @@ pub layer Queue.Live(ingest_interval: std.time.Duration, longest: std.time.Durat
             let how: Outcome = match result {
                 .Did(p) => {
                     e.there = .Some(p.there)
+                    gone = p.is_gone()
                     let left = p.left_out.len()
                     if p.unpublished is .Some(why) { .Bad { why: why.clone() } }
                     else if p.more { .More { names_old: p.names_old } }
                     else if p.waiting.is_empty() && !p.names_old { .Good { left_out: left } }
                     else { .Partly { waiting: p.waiting.clone(), left_out: left, names_old: p.names_old } }
                 },
-                .Failed { why } => .Bad { why: why.clone() },
+                // The commit of a first version can have gone through all the same.
+                .Failed { why } => { e.there = .None; .Bad { why: why.clone() } },
                 .Stopped => .Off,
                 .Gone => { e.there = .Some(false); gone = true; .Good { left_out: 0 } },
             }
@@ -134,29 +137,38 @@ pub layer Queue.Live(ingest_interval: std.time.Duration, longest: std.time.Durat
 
     fn pause(limit: std.time.Duration) -> bool {
         let start = std.sys.Clock.now()
-        all.with_mutex { mut s => s.board.paused = true }
+        all.with_mutex { mut s => s.board.pauses += 1 }
         loop {
             if !all.with_mutex({ s => s.board.runs("") }) { return true }
             if !wait_more(start, limit) { break }
         }
-        all.with_mutex { mut s => s.board.paused = false }
+        all.with_mutex { mut s => s.board.pauses = s.board.pauses.saturating_sub(1) }
         false
     }
 
     fn resume(databases: [str]) {
-        let now = std.sys.Clock.now()
         all.with_mutex { mut s =>
-            s.board.paused = false
+            s.board.pauses = s.board.pauses.saturating_sub(1)
+            s.compare = true
             for (table, e) in s.board.entries.entries_cloned() {
                 let of = database_of_table(table)
-                if !databases.any({ d => d == of }) { continue }
+                if !databases.is_empty() && !databases.any({ d => d == of }) { continue }
                 // What failed before has other files now.
                 let first = e.clone()
                 first.failures = 0
                 first.retry_at = 0
+                // Before all that were due already.
+                first.due = 0
                 s.board.entries.insert(table.clone(), first)
-                s.board.ask(table, now, true)
             }
+        }
+    }
+
+    fn compare_now() -> bool {
+        all.with_mutex { mut s =>
+            let now = s.compare
+            s.compare = false
+            now
         }
     }
 
@@ -207,3 +219,6 @@ priv fn wait_more(start: u64, limit: std.time.Duration) -> bool needs { std.sys.
     let left = (most - spent).to_i64()
     (try std.tasks.sleep(if left < look.ns { std.time.Duration { ns: left } } else { look })) is .Ok(_)
 }
+
+/// Whether nothing is left of the table: no file, and no table. A measurement whose files cannot be in one is not gone.
+pub fn Passed.is_gone(p: Passed) -> bool { !p.there && !p.more && p.waiting.is_empty() && p.left_out.is_empty() && p.unpublished is .None }

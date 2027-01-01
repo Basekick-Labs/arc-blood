@@ -65,7 +65,8 @@ pub fn work_once(s: Tables, only_waited: bool) -> bool
 {
     let .Some(table) = Queue.take(only_waited) else { return false }
     let result = pass_of(s, table, only_waited)
-    if result is .Gone { Chores.forget(table) }
+    let gone = match result { .Gone => true, .Did(p) => p.is_gone(), _ => false }
+    if gone { Chores.forget(table) }
     match result {
         .Failed { why } => std.Log.error("The Iceberg table is not up to date: a pass failed, and is tried again later", [.Str("table", table), .Str("error", why)]),
         .Did(p) => if p.unpublished is .Some(why) { std.Log.error("The Iceberg table is not up to date: readers of its directory do not see the newest version yet", [.Str("table", table), .Str("error", why)]) },
@@ -87,19 +88,22 @@ priv fn pass_of(s: Tables, table: str, only_waited: bool) -> PassResult
             let c = Chores.chore(table)
             c.idle = p.idle.clone()
             Chores.did(table, c)
-            // A pass that somebody waits for does not clean. The next ordinary one does.
+            // Nobody waits for the cleaning. The next ordinary pass does it.
             if p.location is .Some(at) && p.unpublished is .None && !p.more {
-                if only_waited { if p.committed { Queue.changed(table, false) } } else { clean_one(s, t, at) }
+                if only_waited || Queue.awaited(table) { if p.committed { Queue.changed(table, false) } } else { clean_one(s, t, at) }
             }
             .Did(p.clone())
         },
-        .Err(.Stopped) | .Err(.Dropping) => .Stopped,
+        .Err(.Stopped) => .Stopped,
+        // While the delete runs, its block holds the table. Otherwise the drop has not ended, and only a repeated delete ends it: to
+        // try again at once would keep the worker busy with it.
+        .Err(.Dropping) => if Queue.must_stop(table) { .Stopped } else { .Failed { why: "the tables of the database are being dropped, and that did not end; repeat the delete of the database" } },
         .Err(e) => .Failed { why: e.text() },
     }
 }
 
 /// Removes what no reader needs any more, when it is time. A failure is for the log: the table itself is fine.
-priv fn clean_one(s: Tables, t: Target, at: str) needs { Queue, Chores, sql.Db, storage.Storage, std.Log, std.sys.Clock } {
+priv fn clean_one(s: Tables, t: Target, at: str) needs { Queue, Chores, sql.Db, storage.Storage, std.Log, std.sys.Clock, std.tasks.Tasks } {
     if Queue.must_stop(t.prefix) { return }
     let now = std.sys.Clock.wall().ns / 1_000_000
     let c = Chores.chore(t.prefix)
@@ -110,45 +114,61 @@ priv fn clean_one(s: Tables, t: Target, at: str) needs { Queue, Chores, sql.Db, 
     let keep = iceberg.Keep { versions: s.snapshots, min_age_ms: s.min_age_ms, grace_ms: s.grace_ms, sweep }
     let next = Chore { row: at.clone(), at_ms: std.i64.MAX, swept_ms: if sweep { now } else { c.swept_ms }, idle: c.idle.clone() }
     let problems: Vec<str> = []
-    match try iceberg.clean(iceberg.Home { ident: t.ident.clone(), store: .Hot, root, dir: t.dir.clone() }, .Some(at.clone()), keep, now) {
-        .Ok(r) => { if r.again_ms is .Some(ms) { next.at_ms = ms }; problems = r.problems.clone() },
+    match try iceberg.clean(iceberg.Home { ident: t.ident.clone(), store: .Hot, root, dir: t.dir.clone() }, .Some(at.clone()), keep, now, || Queue.must_stop(t.prefix) || Queue.awaited(t.prefix) || cancelled()) {
+        // The next pass goes on.
+        .Ok(r) => if r.stopped { Queue.changed(t.prefix, false); return } else { if r.again_ms is .Some(ms) { next.at_ms = ms }; problems = r.problems.clone() },
         .Err(e) => { next.at_ms = now.saturating_add(s.grace_ms); problems.push(e.text()) },
     }
+    // Not cleaned, or not all.
+    if !problems.is_empty() { next.at_ms = std.num.min(next.at_ms, now.saturating_add(s.grace_ms)) }
     // What the sweep left because it was too young is looked at again when it is old enough.
     if s.sweep { next.at_ms = std.num.min(next.at_ms, next.swept_ms.saturating_add(s.grace_ms)) }
     Chores.did(t.prefix, next)
     if !problems.is_empty() { std.Log.warn("Old files of an Iceberg table were not all removed", [.Str("table", t.prefix), .Str("problems", std.text.join(problems, "; "))]) }
 }
 
-/// Asks for a comparison of every table, now and then each `interval`, until the caller's scope is cancelled. So files that nobody
-/// reported are found too.
+/// Asks for a comparison of every table, now, each `interval` and after a pause, until the caller's scope is cancelled. So files that
+/// nobody reported are found too.
 pub fn run_timer(s: Tables, interval: std.time.Duration) needs { Queue, sql.Db, storage.Storage, std.Log, std.sys.Clock, std.tasks.Tasks } {
     while !cancelled() {
         match try compare_all(s) {
             .Ok(_) => {},
             .Err(e) => std.Log.error("The tables of the Iceberg export cannot be listed. The next try is the next timed comparison", [.Str("error", e.text)]),
         }
-        if (try std.tasks.sleep(interval)) is .Err(_) { return }
+        let start = std.sys.Clock.now()
+        loop {
+            let left = ns_of(interval).saturating_sub(std.sys.Clock.now().saturating_sub(start))
+            if left == 0 || Queue.compare_now() { break }
+            if (try std.tasks.sleep(std.time.Duration { ns: std.num.min(left.to_i64(), IDLE.ns) })) is .Err(_) { return }
+        }
     }
 }
 
 pub struct Unlisted { pub text: str }
 
-/// Asks for a pass of every measurement, and of every table whose measurement is gone. Returns how many.
-pub fn compare_all(s: Tables) -> u64 needs { Queue, sql.Db, storage.Storage } fails { Unlisted } {
+/// Asks for a pass of every measurement, and of every table whose measurement is gone. Returns how many. A database that cannot be
+/// listed is for the log, and keeps out no other; its tables count as published until it can.
+pub fn compare_all(s: Tables) -> u64 needs { Queue, sql.Db, storage.Storage, std.Log } fails { Unlisted } {
     let tables = s.in_catalog()?
-    Queue.known(tables)
     let all: std.BTreeMap<str, bool> = std.BTreeMap.new()
     for t in tables { all.insert(t.clone(), true) }
+    // Those that are gone are forgotten by their next pass.
+    for one in Queue.states() { all.insert(one.table.clone(), true) }
+    let whole = true
     let root = storage.Storage.list_level(.Hot, "") catch { e => fail Unlisted { text: e.text.clone() } }
     for db in root.dirs {
         if s.is_ours(db) || storage.is_reserved_root_dir(db) { continue }
-        let level = storage.Storage.list_level(.Hot, "$db/") catch { e => fail Unlisted { text: e.text.clone() } }
+        let level = storage.Storage.list_level(.Hot, "$db/") catch { e => {
+            std.Log.error("A database cannot be listed for the Iceberg export. Its new tables are found by the next timed comparison", [.Str("database", db), .Str("error", e.text)])
+            whole = false
+            continue
+        } }
         for m in level.dirs {
             if !s.is_ours("$db/$m") { all.insert("$db/$m/", true) }
         }
     }
-    for (t, _) in all.entries_cloned() { Queue.changed(t, false) }
+    for (t, _) in all.entries_cloned() { Queue.changed(t, true) }
+    if whole { Queue.all_asked() }
     all.len()
 }
 

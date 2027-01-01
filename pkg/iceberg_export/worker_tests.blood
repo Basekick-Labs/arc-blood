@@ -56,7 +56,7 @@ test "a pass that somebody waits for leaves the cleaning to another" {
         iceberg.create_catalog()?
         let s = Tables { snapshots: 1, min_age_ms: 0 }
         save("db/a/2026/01/01/00/x.parquet", FIRST * DAY)?
-        Queue.known([])
+        Queue.all_asked()
         Queue.changed("db/a/", true)
         scope {
             let worker = fork { run_worker(s, true) }
@@ -88,5 +88,96 @@ test "a pass that somebody waits for leaves the cleaning to another" {
             worker.cancel()
         }
         assert Queue.publishes("db/b/")
+    }
+}
+
+priv fn put_file(key: str) needs { storage.Storage } fails { storage.Error, parquet.Writer.Error } { storage.Storage.write(.Hot, key, rows([FIRST * DAY], "v", false)?)? }
+
+priv layer BadDir(bad: str): storage.Storage needs { storage.Storage } {
+    fn list_level(on: storage.StoreId, prefix: str) -> storage.Level fails { storage.Error } {
+        if prefix == bad { fail storage.Error { kind: .Transient, text: "no permission" } }
+        storage.Storage.list_level(on, prefix)?
+    }
+    ..
+}
+
+test "a drop that did not end keeps no worker busy" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, Queue.Live(std.time.millis(60_000), std.time.millis(300_000)), Chores.Live,
+    } {
+        iceberg.create_catalog()?
+        let s = Tables {}
+        put_file("db/a/2026/01/01/00/x.parquet")?
+        put_file("other/a/2026/01/01/00/x.parquet")?
+        let b = iceberg.begin_drop(iceberg.Space { space: "arc_db", store: .Hot, root: "/data/", dir: "arc_db.db" }, .None, "one")
+        assert b.durable
+        // Somebody waited once and gave up.
+        assert !Queue.settle("db/a/", std.time.millis(0))
+        Queue.changed("other/a/", true)
+        for _ in 0..2 { assert work_once(s, false) }
+        assert !work_once(s, false)
+        let all = Queue.states()
+        assert all[1].table == "other/a/" && !all[1].asked && all[1].health == .Good
+        assert iceberg.catalog_tables()?.len() == 1 && all[0].health == .Failing && all[0].why.contains("repeat the delete")
+    }
+}
+
+test "a database that cannot be listed keeps out no other, and still counts as published" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, Queue.Live(std.time.millis(0), std.time.millis(300_000)), Chores.Live,
+    } { provide { BadDir("zz/") } {
+        iceberg.create_catalog()?
+        for d in ["db", "other", "zz"] { put_file("$d/a/2026/01/01/00/x.parquet")? }
+        assert compare_all(Tables {})? == 2 && work_once(Tables {}, false) && work_once(Tables {}, false)
+        assert iceberg.catalog_tables()?.len() == 2 && Queue.publishes("zz/a/") && !Queue.settle("zz/a/", std.time.millis(0))
+    } }
+}
+
+test "a dropped database is forgotten" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, Queue.Live(std.time.millis(0), std.time.millis(300_000)), Chores.Live,
+    } {
+        iceberg.create_catalog()?
+        let s = Tables {}
+        put_file("db/a/2026/01/01/00/x.parquet")?
+        storage.Storage.write(.Hot, "db/a/2026/01/01/00/y.parquet", rows([FIRST * DAY, (FIRST + 1) * DAY], "v", false)?)?
+        assert compare_all(s)? == 1
+        while work_once(s, false) {}
+        assert Queue.left_out() == 1
+        assert Queue.block("db", std.time.millis(1000))
+        let sp = iceberg.Space { space: "arc_db", store: .Hot, root: "/data/", dir: "arc_db.db" }
+        assert iceberg.begin_drop(sp, .None, "one").durable
+        std.sys.Fs.remove_tree("/data/db")?
+        assert iceberg.end_drop(sp, "one").complete
+        Queue.unblock("db")
+        for _ in 0..3 { let _ = compare_all(s)?; while work_once(s, false) {} }
+        assert Queue.left_out() == 0 && Queue.states().is_empty() && !Queue.publishes("db/a/") && compare_all(s)? == 0
+    }
+}
+
+test "a shorter prefix does not empty the tables of a longer one" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, Chores.Live,
+    } {
+        iceberg.create_catalog()?
+        put_file("db/a/2026/01/01/00/x.parquet")?
+        for p in ["arc_x", "arc"] {
+            provide { Queue.Live(std.time.millis(0), std.time.millis(300_000)) } {
+                let s = Tables { space_prefix: p.clone() }
+                let n = compare_all(s)?
+                assert n == if p == "arc" { 2 } else { 1 }
+                while work_once(s, false) {}
+            }
+        }
+        let h = iceberg.Home { ident: iceberg.Ident { space: "arc_x_db", table: "a" }, store: .Hot, root: "/data/", dir: "arc_x_db.db/a" }
+        let found = iceberg.open_table(h, "look")?
+        let .Some(a) = found.table else { assert false; return }
+        let live = 0u64
+        for l in a.loaded { for e in l.entries { if e.status != .Deleted { live += 1 } } }
+        assert live == 1
     }
 }
