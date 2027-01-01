@@ -220,11 +220,13 @@ While `_restore_state/arc-db` is there, no other restore begins. One with `arc.d
 | What | Rule | Why |
 |---|---|---|
 | Continuous queries | First the runs of all databases store what they have computed, or the restore is refused. Then none runs, and one by hand gets 503 | The notes about such rows are in the `arc.db` that goes, and the restored one computes the windows again |
-| Retention | None begins, and one that goes on ends between two files. By hand it gets 503. The log says so at each time of the schedule, once an hour at most | The policy can be the very mistake that the restore repairs |
+| Retention | None begins, and one that goes on ends between two files. By hand it gets 503. The log says so at each time of the schedule, once an hour at most | The policy can be the very mistake that the restore repairs. It is the same when `retention.db_path` or `continuous_query.db_path` names another file, which no restore replaces: a server in between two states deletes and computes nothing |
 | The Iceberg export | Stands still | What it has published is noted in the `arc.db` that goes |
 | Another restore | 409 | See above |
 | A backup with `arc.db` | 409, which names `include_metadata: false` | Its data and its `arc.db` would be of two times |
-| Queries, writes, deletes by request, compaction | Go on | They don't depend on `arc.db` |
+| Queries, writes, deletes of rows, compaction | Go on | They don't depend on `arc.db` |
+| A delete of a database, with the Iceberg export on | Goes on. After the restart delete it once more | The restored `arc.db` can still have its Iceberg tables |
+| Moves to cold storage | Go on, by the policies from before. No rows are lost, because the lists beside the data decide | To be settled before moves are switched on: this server refuses further restores of data once it has moved files |
 
 None of this is kept over a restart, which applies the `arc.db`. To keep the current one, remove the file that waits and restart.
 
