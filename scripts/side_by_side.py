@@ -10,18 +10,20 @@
 One line is one command for bash; what shares something goes into one line, with && between. They start in the
 order of the lines, so the longest belong first. Each has a network of its own on Linux, with nothing but
 127.0.0.1 and ::1: the scripts stop a server and start it again on its port, which nobody else may take in
-between. `host:` leaves a command in the machine's network. An empty line and one with # are left out.
+between. They see each other's processes. `host:` leaves a command in the machine's network. An empty line and one with # are left out.
 
 The output of a command comes when it ends. All run to their end, and the exit code is 1 when one failed."""
-import os, subprocess, sys, tempfile, threading, time
+import os, resource, subprocess, sys, tempfile, threading, time
 
-ALONE = 'ip link set lo up && exec setpriv --reuid "$1" --regid "$2" --init-groups env PATH="$3" bash -ec "$4"'
+# sudo sets other limits for open files than the caller's.
+ALONE = 'ip link set lo up && ulimit -Hn "$5" && ulimit -Sn "$6" && exec setpriv --reuid "$1" --regid "$2" --init-groups env PATH="$3" bash -ec "$4"'
 
 
 def argv(line, linux=sys.platform == "linux"):
     if line.startswith("host:") or not linux:
         return ["bash", "-ec", line.removeprefix("host:").strip()]
-    return ["sudo", "-E", "unshare", "--net", "bash", "-c", ALONE, "alone", str(os.getuid()), str(os.getgid()), os.environ["PATH"], line]
+    return ["sudo", "-E", "unshare", "--net", "bash", "-c", ALONE, "alone", str(os.getuid()), str(os.getgid()), os.environ["PATH"], line,
+            *("unlimited" if n == resource.RLIM_INFINITY else str(n) for n in reversed(resource.getrlimit(resource.RLIMIT_NOFILE)))]
 
 
 def main():

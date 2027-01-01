@@ -15,7 +15,11 @@ import http.client, json, os, random, shutil, signal, socket, subprocess, sys, t
 BIN, ROUNDS, SEED = os.path.realpath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 rnd = random.Random(SEED)
 DAYS, FILES, ROWS = 6, 4, 400
-root = tempfile.mkdtemp(prefix='compact-kill-')
+root = os.path.realpath(tempfile.mkdtemp(prefix='compact-kill-'))
+# A name of its own, so that `children` does not find those of another test.
+try: os.link(BIN, root + '/arc')
+except OSError: shutil.copy(BIN, root + '/arc')
+BIN = root + '/arc'
 with socket.socket() as s: s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]
 env = {**{k: v for k, v in os.environ.items() if not k.startswith('ARC_')}, 'HOME': root, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_SERVER_HOST': '127.0.0.1', 'ARC_SERVER_PORT': str(port),
        'ARC_AUTH_ENABLED': 'false', 'ARC_WAL_ENABLED': 'true', 'ARC_WAL_SYNC_MODE': 'fdatasync', 'ARC_INGEST_MAX_BUFFER_AGE_MS': '50',
