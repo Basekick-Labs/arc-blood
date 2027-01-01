@@ -371,7 +371,7 @@ Needs:
   - `prepare` checks a batch as `write_import` does and gives the files that would store it, one at a time, instead of storing them: neither the buffer nor the WAL has these rows. It is for the output of continuous queries (lifecycle 6.1), which must count exactly once. Import and buffer share the code that lays out the files. It saves the column types first, so that a later declaration of `types=native` finds them.
   - A buffer and a file can hold rows with and without a log entry.
   - An import belongs to one task. The write slots (`import_write_concurrency`) are the import unit's.
-- fresh reads: `Buffer.expect`, `await_stored`, `forget`, or `store_tables`, see section 4. Not used yet.
+- fresh reads: `Buffer.expect`, `await_stored`, `forget`, or `store_tables`, see section 4. Used by `x-arc-freshness: flush` (query.md, section 9).
 - lifecycle: the app calls `Buffer.close` when no request runs any more, before the WAL's stop and before it cancels any task. A store on the network fails in a cancelled scope.
 
 `POST /api/v1/write/prometheus`, which Go registers with these routes (H:127), belongs to this unit and gets its own spec section with its slice. Imports, TLE included, belong to the MessagePack unit and use this unit's decoding.
