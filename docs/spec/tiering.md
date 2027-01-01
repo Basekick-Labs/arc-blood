@@ -46,7 +46,7 @@ With each entry: size, and since when. `rows` and `newest_us` have a place, and 
 - **Before a hot file with a `copying` entry is removed**, by compaction, DELETE or retention, the entry goes away and its object into `drop`. From then on the other unit's own rules decide about the hot file, as without tiering. So `copying` without a hot file never happens by itself. If it is found, the object may be the only copy: the table answers 503 until the operator decides.
 - **`arc compact` by hand** refuses a table that has a list, whatever it says: the server compacts it.
 - **A list that cannot be read:** queries of this table answer 503, and nobody changes its files. Other tables work, and so do writes to this one, except that they get a 503 when the table has no complete `_schema/` file to tell the types of its columns. The server looks again every 5 seconds, so a repaired list needs no restart.
-- `tier_files` in `arc.db`, with Go Arc's columns, is a copy for the routes and for Go Arc. Nothing here decides by it. It may lag, but never names a file as cold that is not: a file that becomes cold is written to the list first and then to the copy, and one that leaves cold is taken out of the copy first. At the start it is made anew from the lists, after the comparison in section 5.
+- `tier_files` in `arc.db`, with Go Arc's columns, is a copy for the routes and for Go Arc. Nothing here decides by it. It may lag: each change goes to the list first and then to the copy, so right after a removal the routes can show a file for a moment that is gone. At the start it is made anew from the lists, after the comparison in section 5.
 
 **Queries do not read the lists.** `tiering.Cold` holds them in memory, as a map by table. It is filled before queries may read. `view("db/measurement/")` gives the files, a number that goes up with each change, and a reason to refuse. It reaches everybody through `compaction.OpenJobs.view`: `elsewhere` has the cold files and the hot ones that never count, and `changes` counts both. A query fixes its files in a loop until nothing changed: the view, the hot list, the view again. A file in the view has key, object name, size, number of rows and the time of its newest row. `names()` gives the tables with cold files or with a list that cannot be used, or says that nobody can tell. The query adds the cold files before it decides that a table is empty.
 So one change of `Cold` is the switch, in one step.
@@ -55,7 +55,7 @@ So one change of `Cold` is the switch, in one step.
 
 What a query does with `.Cold`:
 
-- A table whose directory also holds another one (`spoke.db` above `spoke/db/m`) answers 503 when that one has files in cold storage or a list that cannot be used.
+- A table whose directory also holds another one (`spoke.db` above `spoke/db/m`) answers 503 when that one has files in cold storage, removed files whose local copies are not cleaned up yet, or a list that cannot be used.
 - It chooses cold files by the times of the statement as hot ones, by the key that the file had.
 - Without a cold store in the server, a table with `cold` entries answers 503. One with only `removing` entries needs none.
 - A cold file that is missing makes the query start again with a new view, three starts in all. After that it is a 503. Any other failure of the store is a 503 at once, with the HTTP status if there was one. The answer names no file, bucket or host; the log has one line for each such query, with DuckDB's first line, which names them. Whoever may read the table can still see the places of its files in good answers, hot and cold, as DuckDB's column `filename` and in `EXPLAIN ANALYZE`, as in Go Arc. Keys of the store are in neither. It is never an answer without the rows.
@@ -107,10 +107,12 @@ Used by DELETE, retention and the deletion of a database. It works for each `col
 
 The removal of the hot copy can be lost in a power cut as long as it was not synced, and a round that finds no hot copy does not know that. So whoever takes an entry away calls `sync_removed` for the hot file first, also when there is none.
 
-1. Under the hold, with one write: the object into `drop`, and the entry to `removing` when a hot copy is left, otherwise away. Then change `Cold`. Now it is done, and success may be reported.
-2. In the background: wait for the queries, delete the object and the hot copy, make the removal of the hot copy durable (`Storage.sync_removed`), and take the `removing` entry away last.
+1. Under the hold, with one write: the objects into `drop`, and the entries to `removing`, also when no hot copy is left: step 2 finds that out, and makes its removal durable. Then change `Cold`. Now it is done, and success may be reported.
+2. In the background: when the queries of that moment are over, delete the hot copy, make its removal durable (`Storage.sync_removed`), and take the `removing` entry away last. That needs no cold store, so rows that somebody deleted do not stay on the server's own disk while the store is down. The object goes when the store answers and belongs to this server.
 
-For the units this is one call, `remove_cold(files)`, with the answers done, unclear and failed. After a kill at any point it can be repeated: a file without a `cold` entry counts as done.
+For the units this is one call for each table, `remove_cold(hold, table, cold, hot)`, with the answers done, unclear and failed. `cold` are files to take out; `hot` are hot files that the caller deletes right after it, and for them it does what `before_delete` does. All of it is one write, so all or none. After a kill at any point it can be repeated: a file without a `cold` entry counts as done, unless there is a hot file with its key. Then its object was found missing and the hot copy counts again (step 7 of a move), so the answer is failed, and the caller looks again. When the write has an unknown outcome, the answer is unclear, and the files count again once the list is settled. It asks neither the cold store nor the license.
+
+The background looks twice a second whether an object is in `drop`, or a `removing` entry in a list, and begins step 2 then. After a try that failed it waits 30 seconds, and up to 15 minutes when that goes on, for local copies and for objects separately. So a removed file does not wait for the next round. `cold_files.to_remove` in `status` and the metric `arc_tiering_cold_objects_to_remove` say how many objects are still to be deleted.
 
 | Who | Cold files |
 |---|---|
@@ -228,6 +230,8 @@ A restore first asks this unit for a **pause**: no new round and no removal star
 
 **Known limits:** single files or directories put back by hand; a copy of the data directory that was made while the server ran.
 
+**A removal while the cold store is down** is not in the store's own copy of the list until the store answers again. When the data directory is lost before that, this copy still names the files as `cold`, and whoever takes the lists over from the store gets their rows back.
+
 ## 6. Settings and routes
 
 All keys of `tiered_storage.*` with Go Arc's defaults: a move at 02:00 UTC every day, files older than 30 days, 4 at once, 100 in a batch, `scan_timeout` and `migration_timeout` 2 h, history for 90 days. `azure` and `gcs` as `tiered_storage.cold.backend` stop the start until they are ported.
@@ -305,7 +309,7 @@ The server has them, and `MOVES` in `app/main.blood` says no: then nothing is wr
 | the license ends meanwhile, or another server has the store, and nothing has moved | 503, files stay hot; 403 when the license had ended before |
 | some files were not tried | 200 with `"status":"incomplete"`, `not_attempted`, and `timed_out` or `error` |
 
-**`reconcile`** ends what moves have left, for all tables. `orphans_found` counts what the lists still named when it began: hot copies that do not count, and objects in `drop`. `orphans_deleted` are those that are gone now, and `errors` the others, so also all of them right after a claim. It takes half an hour at most. `window_hours` is checked as Go Arc does, but means nothing here: objects are deleted by what the lists say, not by their age. `cold_synced` and `manifest_entries_removed` are always 0. With `claim_cold_store` the operator gives the store to this server first (section 5). Objects that no list names are not reported yet.
+**`reconcile`** ends what moves have left, for all tables. `orphans_found` counts what the lists still named when it began: hot copies of moved files, and objects in `drop`. Local copies of removed files go by themselves and are not in these numbers; a table where that fails is one of `errors`. `orphans_deleted` are those that are gone now, and `errors` the others, so also all of them right after a claim. It takes half an hour at most. `window_hours` is checked as Go Arc does, but means nothing here: objects are deleted by what the lists say, not by their age. `cold_synced` and `manifest_entries_removed` are always 0. With `claim_cold_store` the operator gives the store to this server first (section 5). Objects that no list names are not reported yet.
 
 **While the lists are read after a start** nothing is cleaned up, no copy of a list is written and no row in `arc.db` changes; `reconcile` answers 503.
 
