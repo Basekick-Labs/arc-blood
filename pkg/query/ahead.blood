@@ -1,138 +1,134 @@
 namespace query
 
-// The rows of a large JSON answer become text on several threads, because DuckDB reads them much faster than one thread can
-// write them. Go Arc: `internal/api/encode_parallel.go`.
+// On a day that is not over, a table has a large file for each day before and many small ones for today. The large
+// one should be read in parts and the small ones whole, and that is a setting of the connection (see whole.blood). So
+// the small ones are read first, by themselves, on a connection that gets files whole. DuckDB keeps their columns in
+// memory, where the statement finds them.
+//
+// The statement does not depend on it: what DuckDB does not have in memory, it asks the store for, as always.
 
-/// So many chunks a request writes itself first. A small answer never pays for the others.
-const ALONE_FIRST: u64 = 2
-/// Chunks of one answer that are read and not yet sent. A slow client holds no more in memory.
-const AHEAD: u64 = 4
-/// A chunk with more values than this, in bytes, is not read ahead. And so much text is made of one at most before it is its turn; the
-/// request writes the rest. So [[AHEAD]] of them stay small, also when names of fields or labels repeat in each row.
-const PIECE_MAX: u64 = 4_194_304
+/// The extra read is worth it from so many small files for each of DuckDB's threads. With fewer, the time for one more
+/// round of requests is longer than what it saves.
+const FILES_PER_THREAD: u64 = 4
+/// The newest files of a table that are looked at.
+const MOST_LOOKED_AT: u64 = 10_000
+/// So many files are remembered.
+const MOST_KNOWN: u64 = 65_536
 
-/// Text of `rows` rows, about [[SLICE]] bytes.
-struct Slice { text: str, rows: u64 }
+/// The places that one hash can have.
+const WAYS: u64 = 8
 
-/// What chunk `n` became, up to `row`. `rest` is the chunk when rows are left.
-struct Made { n: u64, slices: Vec<Slice>, rest: Option<duckdb.Chunk>, row: u64 }
+/// The files that were read ahead, by a hash of their paths, which have the version: a file with another content is
+/// another one. A hash has [[WAYS]] places, and when others have all of them it takes one. When a file is forgotten like
+/// this, or DuckDB has dropped one that is here, the statement only takes longer.
+struct ReadFiles { places: Vec<std.sync.Atomic<u64>> }
 
-/// A chunk for a helper, and where the text goes.
-linear struct Piece { n: u64, columns: Vec<duckdb.Column>, chunk: duckdb.Chunk, ready: std.sync.Sink<Made> }
+fn ReadFiles.new() -> ReadFiles { ReadFiles { places: [std.sync.Atomic.new(0u64) for _ in 0..MOST_KNOWN] } }
 
-/// The threads that write for all requests. None runs without [[Queries.help]], and then each request writes alone.
-pub struct Helpers {
-    priv pieces: std.sync.Channel<Piece>
-    /// Helpers that have nothing to do. Who takes one may send one piece, so no piece ever waits for a busy helper.
-    priv idle: std.sync.Semaphore
-    /// Answers that are long enough for helpers and not yet at their end.
-    large: std.sync.Atomic<u64>
+/// Where `want` is among the places of `file`.
+fn ReadFiles.place(r: ReadFiles, file: u64, want: u64) -> Option<u64> {
+    let first = file % (MOST_KNOWN / WAYS) * WAYS
+    for i: u64 in first..first + WAYS { if r.places[i].load(.Relaxed) == want { return .Some(i) } }
+    .None
 }
 
-pub fn Helpers.new() -> Helpers { Helpers { pieces: std.sync.Channel.new(0), idle: std.sync.Semaphore.new(0), large: std.sync.Atomic.new(0) } }
+fn ReadFiles.has(r: ReadFiles, file: u64) -> bool { !(r.place(file, file) is .None) }
 
-pub fn Helpers.close(move h: Helpers) {
-    let Helpers { pieces, .. } = move h
-    pieces.close_drain { move p => drop_piece(move p) }
+fn ReadFiles.add(r: ReadFiles, files: [u64]) {
+    for f in files {
+        if r.has(f) { continue }
+        // The upper bits choose among the places: the lower ones are the same for all that share them.
+        let at = r.place(f, 0) ?? f % (MOST_KNOWN / WAYS) * WAYS + (f >> 61)
+        r.places[at].store(f, .Relaxed)
+    }
 }
 
-priv fn drop_piece(move p: Piece) {
-    let Piece { ready, .. } = move p
-    ready.release()
+fn ReadFiles.forget(r: ReadFiles, files: [u64]) { for f in files { if r.place(f, f) is .Some(at) { r.places[at].store(0, .Relaxed) } } }
+
+fn file_hash(path: str) -> u64 {
+    let all = std.crypto.sha256(std.bytes.of_str(path))
+    let out: u64 = 0
+    for i: u64 in 0..8 { out = out << 8 | all[i].to_u64() }
+    out
 }
 
-/// How many helpers a machine gets. None is taken when it and the large answers together would be more than half of the processors; the
-/// rest is for DuckDB, which reads the rows with threads of its own, and for other requests. The answers themselves are not limited.
-fn helpers_for(processors: u64) -> u64 { std.u64.saturating_sub(processors / 2, 1) }
+/// The small files of a table that DuckDB has not read, the newest first.
+struct Ahead { paths: Vec<str>, hashes: Vec<u64> }
 
-/// Gives the chunk to a helper that has nothing to do; its text then comes to `ready`. Without one the caller writes it here, and also
-/// when fewer helpers are free than large answers are under way: these keep enough processors busy, and small requests would wait.
-/// An answer that waits for a slow client counts as well, so the others can go without helpers meanwhile.
-fn Helpers.write(h: Helpers, columns: Vec<duckdb.Column>, move chunk: duckdb.Chunk, n: u64, ready: std.sync.Sink<Made>) -> Option<Made> {
-    // So many must be free, and one is taken.
-    let large = std.num.max(h.large.load(.Relaxed), 1)
-    if h.idle.try_acquire(large) { if large > 1 { h.idle.release(large - 1) } } else { return .Some(made_of(columns, move chunk, n)) }
-    match h.pieces.try_send(Piece { n, columns: columns.clone(), chunk: move chunk, ready: ready.share() }) {
-        .Ok(_) => .None,
-        // The server stops.
-        .Err(.Full { item }) | .Err(.Closed { item }) => {
-            let Piece { n, columns, chunk, ready } = move item
-            ready.release()
-            .Some(made_of(columns, move chunk, n))
+/// What to read before the statement, for each table that needs it: small files that are not in `read`, at most `most` bytes in
+/// all, and nothing when they are too few for `threads`. `sizes` is in the order of `paths`.
+fn to_read_ahead(found: [Found], most: u64, threads: u64, read: ReadFiles) -> Vec<Ahead> {
+    // Most queries end here, before a path is hashed.
+    let small: u64 = 0
+    for f in found {
+        let .Some(sizes) = f.sizes else { return [] }
+        for n in sizes { if n <= MOST_FILE_BYTES { small += 1 } }
+    }
+    if small < FILES_PER_THREAD * threads { return [] }
+    let out: Vec<Ahead> = []
+    let (count, left) = (0u64, most)
+    for f in found {
+        let .Some(sizes) = f.sizes else { return [] }
+        let a = Ahead { paths: [], hashes: [] }
+        let bytes: u64 = 0
+        for i in newest(f.paths.len()) {
+            if sizes[i] > MOST_FILE_BYTES { continue }
+            let hash = file_hash(f.paths[i])
+            if read.has(hash) { continue }
+            if sizes[i] > left - bytes { break }
+            bytes += sizes[i]
+            a.paths.push(f.paths[i].clone())
+            a.hashes.push(hash)
+        }
+        // Each table is a round of its own.
+        if a.paths.len() < threads { continue }
+        left -= bytes
+        count += a.paths.len()
+        out.push(move a)
+    }
+    if count < FILES_PER_THREAD * threads { [] } else { out }
+}
+
+/// The places of the last files of `n`, from the end. The paths are sorted, and a path begins with its time.
+fn newest(n: u64) -> Vec<u64> { [n - 1 - i for i: u64 in 0..std.num.min(n, MOST_LOOKED_AT)] }
+
+/// The time for one table: a part of what the statement has left, which may need few of these columns.
+fn part_of(limit: duckdb.Limit) -> duckdb.Limit { if limit is .For(d) { .For(std.time.nanos(std.num.max(d.ns, 0).to_u64() / 4)) } else { .None } }
+
+/// Reads the small files of a statement that were not read ahead before, if that is worth it and a connection is free. It
+/// fails only as the statement itself would fail; any other trouble is left to the statement.
+fn read_ahead(w: WholeReads, found: [Found], limit: || -> duckdb.Limit, stop: || -> bool from {}) needs { duckdb.Native, std.sys.Poll, std.Log } fails { duckdb.Error } {
+    let parts = to_read_ahead(found, w.most, w.threads, w.known)
+    if parts.is_empty() { return }
+    let .Some(conn) = duckdb.take_apart(w.db) else { return }
+    defer duckdb.release(move conn)
+    // Claimed before they are read: queries that come meanwhile do not all read the same files. Two that come at the same
+    // moment can, and that costs only time.
+    for a in parts { w.known.add(a.hashes) }
+    for i: u64 in 0..parts.len() {
+        // All columns, because the next query often wants another one. The hash makes DuckDB read all of their pages.
+        let sql = "SELECT bit_xor(hash(COLUMNS(*))) FROM ${read_call(file_list(.None, parts[i].paths))}"
+        match move (try duckdb.query_until(conn, sql, part_of(limit()), stop)) {
+            .Ok(rows) => duckdb.free(move rows),
+            .Err(e) => {
+                let over = e.kind == .Timeout && duckdb.ended(limit(), stop) is .None
+                if !over && ends_statement(e) {
+                    for a in parts[i..] { w.known.forget(a.hashes) }
+                    fail e
+                }
+                // They stay remembered, or each query would try again: a damaged column that the statement does not need, for one.
+                let fields: Vec<std.log.Field> = [.Uint("files", parts[i].paths.len()), .Str("error", unversioned(e.message))]
+                if e.kind is .Internal | .Fatal { std.Log.error("Small files could not be read ahead of a query", fields) } else { std.Log.debug("Small files could not be read ahead of a query", fields) }
+                if over {
+                    for a in parts[i + 1..] { w.known.forget(a.hashes) }
+                    return
+                }
+            },
         }
     }
 }
 
-/// One helper. It ends when the channel is closed.
-priv fn help(pieces: std.sync.Channel<Piece>, idle: std.sync.Semaphore) {
-    loop {
-        idle.release(1)
-        let piece = pieces.recv() catch { std.sync.ChannelClosed {} => return }
-        let Piece { n, columns, chunk, ready } = move piece
-        // There is room for every chunk of an answer that is on its way. Without a reader it is thrown away.
-        let _ = ready.try_send(made_of(columns, move chunk, n))
-        ready.release()
-    }
-}
-
-/// Runs `count` helpers until `stop`. Requests have ended before, or they would wait for a piece that nobody writes.
-fn Helpers.run(h: Helpers, count: u64, stop: std.tasks.CancelToken) needs { std.tasks.Tasks } { run_helpers(h.pieces, h.idle, count, stop) }
-
-priv fn run_helpers(pieces: std.sync.Channel<Piece>, idle: std.sync.Semaphore, count: u64, stop: std.tasks.CancelToken) needs { std.tasks.Tasks } {
-    scope {
-        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        for _ in 0..count { tasks.push_linear(fork { help(pieces, idle) }) }
-        stop.wait()
-        pieces.close()
-        Vec.drain_with(move tasks) { move t => t.join_ok() }
-    }
-}
-
-/// The next rows of a chunk from `row` on, which moves behind them. `first`: the chunk is the first one of the answer.
-fn next_slice(columns: Vec<duckdb.Column>, chunk: duckdb.Chunk, mut row: u64, first: bool) -> Slice {
-    let text = ""
-    let from = row
-    while row < chunk.rows && text.len < SLICE {
-        push_row(mut text, columns, chunk, row, first && row == 0)
-        row += 1
-    }
-    Slice { text: move text, rows: row - from }
-}
-
-fn made_of(columns: Vec<duckdb.Column>, move chunk: duckdb.Chunk, n: u64) -> Made {
-    let (row, size, slices): (u64, u64, Vec<Slice>) = (0, 0, [])
-    while row < chunk.rows && size < PIECE_MAX {
-        let slice = next_slice(columns, chunk, mut row, false)
-        size += slice.text.len
-        slices.push(move slice)
-    }
-    let rest: Option<duckdb.Chunk> = if row < chunk.rows { .Some(move chunk) } else { .None }
-    Made { n, slices: move slices, rest: move rest, row }
-}
-
-/// The text of chunk `n`, which is in `kept` or with a helper. The caller keeps a sink, so `.None` comes only when
-/// its task is cancelled.
-fn take_made(ready: std.sync.Channel<Made>, mut kept: Vec<Made>, n: u64) -> Option<Made> {
-    loop {
-        if kept.find_index({ m => m.n == n }) is .Some(at) && (try kept.swap_remove(at)) is .Ok(m) { return .Some(m) }
-        let .Ok(m) = try ready.recv() else { return .None }
-        kept.push(m)
-    }
-}
-
-/// Whether chunk `n` is ready.
-fn is_made(ready: std.sync.Channel<Made>, mut kept: Vec<Made>, n: u64) -> bool {
-    while ready.try_recv() is .Ok(m) { kept.push(m) }
-    kept.any({ m => m.n == n })
-}
-
-/// About how many bytes the values of a chunk take.
-fn chunk_size(chunk: duckdb.Chunk) -> u64 { chunk.columns.fold(0u64, { n, v => n + vector_size(v) }) }
-
-priv fn vector_size(v: duckdb.Vector) -> u64 {
-    v.rows * 16 + match v.data {
-        .Text { bytes, .. } => bytes.len(),
-        .List { items, .. } | .Array { items, .. } | .Struct(items) => items.fold(0u64, { n, i => n + vector_size(i) }),
-        _ => 0,
-    }
+/// Whether the statement would end like this too: its time is over, or the store does not give a file.
+fn ends_statement(e: duckdb.Error) -> bool {
+    e.kind is .Timeout | .Cancelled | .Http | .Network | .Connection || e.kind == .Io && e.message.split("\n")[0].contains(" error for HTTP ")
 }

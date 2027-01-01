@@ -1,286 +1,105 @@
 namespace query
 
-/// Until all `count` helpers have nothing to do.
-priv fn wait_until_free(h: Helpers, count: u64) needs { std.tasks.Tasks } {
-    while h.idle.available_permits() < count { std.tasks.sleep(std.time.millis(1)) ?? () }
+fn table(name: str, sizes: Vec<u64>) -> Found { Found { paths: ["s3://b/$name/${1000 + i}.parquet" for i: u64 in 0..sizes.len()], sizes: .Some(sizes.clone()) } }
+
+fn hashes_of(found: [Found]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for f in found { for p in f.paths { out.push(file_hash(p)) } }
+    out
 }
 
-/// Runs `body` with `count` helpers.
-priv fn with_helpers(count: u64, body: Helpers -> ()) needs { std.tasks.Tasks } {
-    let helpers = std.sync.Shared.new(Helpers.new())
-    defer std.sync.Shared.release_with(move helpers) { move h => h.close() }
-    scope {
-        let token = std.tasks.scope_token()
-        let run = fork { helpers.with({ h => h.run(count, token) }) }
-        helpers.with({ h =>
-            wait_until_free(h, count)
-            body(h)
-            // Each has written its piece and is free again, also when nobody wanted it.
-            wait_until_free(h, count)
-        })
-        token.cancel()
-        run.join_ok()
-    }
+/// How many files of each table are read, and the first of them.
+fn chosen(found: [Found], most: u64, threads: u64) -> str {
+    let parts = to_read_ahead(found, most, threads, ReadFiles.new())
+    std.text.join(["${a.paths.len()} from ${a.paths[0]}" for a in parts], ", ")
 }
 
-priv const LONG: [str; 5] = [
-    "SELECT range AS a, 'text ' || range AS b, sqrt(range) AS c FROM range(50000)", "SELECT range AS a FROM range(4096)", "SELECT range AS a FROM range(4097)",
-    // Pieces that are too large for a helper, between small ones.
-    "SELECT range AS a, repeat('x', CASE WHEN range // 2048 IN (3, 4, 7) THEN 3000 ELSE 1 END) AS b FROM range(20000)",
-    "SELECT [range, range + 1] AS a, {'k': range} AS b, CASE WHEN range % 3 = 0 THEN NULL ELSE range END AS c FROM range(30000)",
-]
+test "small files are read ahead when they are enough for the threads, the newest first" {
+    let large = MOST_FILE_BYTES + 1
+    let day = Vec<u64>.filled(20, 10)
+    day[0] = large
+    assert chosen([table("a", day.clone())], 1000, 4) == "19 from s3://b/a/1019.parquet"
+    // Fewer than four for a thread, and as many.
+    assert chosen([table("a", day.clone())], 1000, 5) == ""
+    assert chosen([table("a", Vec.filled(16, 10))], 1000, 4) == "16 from s3://b/a/1015.parquet"
+    // What fits, and nothing when that is too little.
+    assert chosen([table("a", day.clone())], 169, 4) == "16 from s3://b/a/1019.parquet" && chosen([table("a", day.clone())], 159, 4) == ""
+    // All tables count together, but one with fewer files than threads is no round of its own.
+    assert chosen([table("a", Vec.filled(9, 10)), table("b", Vec.filled(3, 10)), table("c", Vec.filled(7, 10))], 1000, 4) == "9 from s3://b/a/1008.parquet, 7 from s3://b/c/1006.parquet"
+    // And it takes nothing from the others.
+    assert chosen([table("b", Vec.filled(3, 10)), table("a", Vec.filled(16, 10))], 160, 4) == "16 from s3://b/a/1015.parquet"
+    // A table whose files are not known.
+    assert chosen([table("a", day.clone()), Found { paths: ["/d/x.parquet"], sizes: .None }], 1000, 4) == ""
+    assert chosen([], 1000, 1) == "" && chosen([table("a", [])], 1000, 1) == ""
+}
 
-/// The text of an answer up to its end, which holds times.
-priv fn rows_of(text: str) -> str { text[0..text.rfind("],\"row_count\"") ?? 0].clone() }
+test "a file that DuckDB has read is not read ahead again" {
+    let read = ReadFiles.new()
+    let found = [table("a", Vec.filled(20, 10))]
+    read.add(hashes_of(found))
+    assert to_read_ahead(found, 1000, 4, read).is_empty()
+    // Another content has another path.
+    found[0].paths[3].push("x")
+    assert to_read_ahead(found, 1000, 1, read).is_empty()
+    for i: u64 in 4..9 { found[0].paths[i].push("x") }
+    let again = to_read_ahead(found, 1000, 1, read)
+    assert again.len() == 1 && again[0].paths.len() == 6
+    read.forget(hashes_of(found))
+    assert to_read_ahead(found, 1000, 4, read)[0].paths.len() == 20
+}
 
-test "helpers write the same answer as one thread, also when it breaks off" {
-    provide { std.sys.Host, std.tasks.PoolTasks, duckdb.Native, Tracking.Off } {
-        let db = duckdb.open()?
+test "as many files as are looked at are all remembered, and the list does not grow" {
+    let read = ReadFiles.new()
+    let found = [table("a", Vec.filled(MOST_LOOKED_AT, 10)), table("b", Vec.filled(1000, 10))]
+    for a in to_read_ahead(found, 1 << 40, 4, read) { read.add(a.hashes) }
+    // The paths are the same in each run, so this is no matter of luck.
+    assert hashes_of(found).filter({ h => !read.has(h) }).len() < 16 && to_read_ahead(found, 1 << 40, 4, read).is_empty()
+    // Nine with the same places: one of the first eight goes, and forgetting it does not touch the others.
+    let few = ReadFiles.new()
+    let same: Vec<u64> = [7 + i * (MOST_KNOWN / WAYS) for i: u64 in 1..10]
+    few.add(same)
+    few.add(same[8..])
+    assert few.places.len() == MOST_KNOWN && same.filter({ h => few.has(h) }).len() == 8 && few.has(same[8]) && !few.has(same[0])
+    few.forget(same[0..1])
+    assert same.filter({ h => few.has(h) }).len() == 8
+}
+
+test "the extra read ends a query only as the query itself would end" {
+    let http = "IO Error: Could not connect to server error for HTTP GET to 'http://x/y'"
+    for (kind, message, want) in [
+        (duckdb.Kind.Timeout, "", true), (.Cancelled, "", true), (.Http, "HTTP Error: Unable to connect (HTTP 404)", true), (.Io, http, true),
+        (.Io, "IO Error: The width (33) of the bitpacked data exceeds the maximum width (32)\n for HTTP error for HTTP ", false),
+        (.InvalidInput, "Invalid Input Error: x", false), (.OutOfMemory, "Out of Memory Error: x", false), (.Binder, "Binder Error: x", false),
+    ] { assert ends_statement(duckdb.Error { kind, message: message.clone() }) == want }
+}
+
+fn knows(w: WholeReads, f: Found) -> u64 { hashes_of([f.clone()]).filter({ h => w.known.has(h) }).len() }
+
+test "the extra read ends with the query, and what it did not read is not taken for read" {
+    provide { std.sys.Host, std.Log.Null, duckdb.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let d = tmp.path()
+        let db = opened(d, 1)?
         defer duckdb.close(db)
-        let conn = duckdb.acquire(db, .None)?
-        defer duckdb.release(move conn)
-        for count in [1u64, 3, 8] {
-            let wrong = ""
-            with_helpers(count) { h =>
-                for sql in LONG {
-                    // All of it, a client that goes, a stop, and a failure of the query.
-                    for (breaks, stops, chunks) in [(0u64, 0u64, 1000u64), (1, 0, 1000), (4, 0, 1000), (9, 0, 1000), (0, 1, 1000), (0, 5, 1000), (0, 0, 1), (0, 0, 3), (0, 0, 7)] {
-                        let (a, b): (Outcome, Outcome) = (REFUSED, REFUSED)
-                        let alone = try sent_with(conn, sql, breaks, stops, chunks, "context canceled", mut a)
-                        let helped = try sent_helped(conn, h, sql, breaks, stops, chunks, "context canceled", mut b)
-                        let (.Ok((want, want_writes, want_end)), .Ok((got, writes, end))) = (alone, helped) else {
-                            wrong = "a query failed"
-                            break
-                        }
-                        if rows_of(got) != rows_of(want) || writes != want_writes || end != want_end || a != b { wrong = "$wrong | $count ${sql[7..20]} $breaks $stops $chunks: ${rows_of(got) == rows_of(want)} $writes $want_writes $end $want_end" }
-                    }
-                }
-            }
-            assert wrong[0..std.num.min(wrong.len, 220)] == ""
+        duckdb.set_apart(db, 1, [])?
+        let found = Found { paths: [], sizes: .Some(Vec.filled(8, 10)) }
+        for i: u64 in 0..8 {
+            put(d, db, "default/cpu/2024/01/01/00/$i.parquet", "SELECT $i AS v")?
+            found.paths.push("$d/data/default/cpu/2024/01/01/00/$i.parquet")
         }
+        let w = new_whole_reads(db, 1 << 40, 2)
+        assert (try read_ahead(w, [found.clone()], { => duckdb.Limit.None }, { => true })) is .Err(e) && e.kind == .Cancelled && knows(w, found) == 0
+        assert (try read_ahead(w, [found.clone()], { => duckdb.Limit.For(std.time.nanos(0)) }, { => false })) is .Err(e) && e.kind == .Timeout && knows(w, found) == 0
+        assert part_of(.For(std.time.seconds(8))) is .For(x) && x.ns == std.time.seconds(2).ns && part_of(.None) is .None
+        // With no connection free, nothing is claimed either.
+        let .Some(busy) = duckdb.take_apart(db) else { assert false; return }
+        let none_free = try read_ahead(w, [found.clone()], { => duckdb.Limit.None }, { => false })
+        duckdb.release(move busy)
+        assert none_free.is_ok() && knows(w, found) == 0
+        // A damaged file is the business of the statement.
+        std.sys.Fs.write(found.paths[3], std.bytes.of_str("PAR1 damaged PAR1"))?
+        read_ahead(w, [found.clone()], { => duckdb.Limit.None }, { => false })?
+        assert knows(w, found) == 8
     }
-}
-
-/// Little data and much text: a helper writes only a part of each chunk, and the request the rest.
-priv const NAMES: str = "SELECT {'a long name of a field, which stands in every row, and then some more of it': range} AS a, a AS b, a AS c, a AS d, a AS e, a AS f, a AS g, a AS h, a AS i, a AS j, a AS k, a AS l, a AS m, a AS n, a AS o, a AS p, a AS q, a AS r, a AS s, a AS t, a AS u, a AS v, a AS w, a AS x, a AS y, a AS z, a AS aa, a AS ab, a AS ac, a AS ad, a AS ae, a AS af, a AS ag, a AS ah FROM range(10000)"
-
-/// The rows, written one after the other without any of the above, and how many chunks have more text than a helper makes.
-priv fn plain(conn: duckdb.Conn, sql: str) -> (str, u64) needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
-    let rows = duckdb.query(conn, sql, .None)?
-    defer duckdb.free(move rows)
-    let (text, large, first): (str, u64, bool) = ("", 0, true)
-    loop {
-        let .Some(c) = duckdb.next(rows)? else { return (move text, large) }
-        let before = text.len
-        for row: u64 in 0..c.rows { push_row(mut text, rows.columns, c, row, first && row == 0) }
-        if text.len - before > PIECE_MAX { large += 1 }
-        first = false
-    }
-}
-
-test "no row is lost, doubled or moved, also where a helper leaves the rest of a chunk" {
-    provide { std.sys.Host, std.tasks.PoolTasks, duckdb.Native, Tracking.Off } {
-        let db = duckdb.open()?
-        defer duckdb.close(db)
-        let conn = duckdb.acquire(db, .None)?
-        defer duckdb.release(move conn)
-        let wrong = ""
-        let all = [sql.clone() for sql in LONG]
-        all.push(NAMES.clone())
-        for sql in all {
-            let (want, large) = plain(conn, sql)?
-            assert sql != NAMES || large == 5
-            for count in [1u64, 8] {
-                with_helpers(count) { h =>
-                    // All of it. Then one with a failure, and a client that goes and a stop, each while a rest is sent.
-                    for (breaks, stops, chunks) in [(0u64, 0u64, 1000u64), (0, 0, 4), (230, 0, 1000), (0, 238, 1000)] {
-                        if chunks < 1000 || breaks + stops == 0 || sql == NAMES {
-                            let o = REFUSED
-                            let .Ok((got, _, _)) = try sent_helped(conn, h, sql, breaks, stops, chunks, "context canceled", mut o) else {
-                                wrong = "a query failed"
-                                break
-                            }
-                            let rows = if breaks > 0 { got.clone() } else { rows_of(got) }
-                            let whole = breaks + stops == 0 && chunks == 1000
-                            if rows.is_empty() || !want.starts_with(rows) || (whole && rows.len != want.len) { wrong = "$wrong | $count ${sql[7..20]} $breaks $stops $chunks ${rows.len} ${want.len}" }
-                        }
-                    }
-                }
-            }
-        }
-        assert wrong == ""
-    }
-}
-
-test "an answer holds few chunks for a client that reads slowly" {
-    provide { std.sys.Host, std.tasks.PoolTasks, duckdb.Native, Tracking.Off, governance.Governance.Off } {
-        let db = duckdb.open()?
-        defer duckdb.close(db)
-        let conn = duckdb.acquire(db, .None)?
-        defer duckdb.release(move conn)
-        let rows = duckdb.query(conn, "SELECT range AS a FROM range(100000)", .None)?
-        defer duckdb.free(move rows)
-        let first = duckdb.next(rows)?
-        let (read, most): (u64, u64) = (1, 0)
-        let sent: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
-        let outcome = REFUSED
-        with_helpers(3) { h =>
-            let _ = send_rows(rows.columns, std.mem.take(mut first), Started { wall_ns: 0, ns: duckdb.Native.now_ns() }, mut outcome, h, { =>
-                read += 1
-                most = std.num.max(most, read - sent.load(.SeqCst))
-                try duckdb.next(rows)
-            }, { => .None }, { _ =>
-                // Each chunk of this query is one slice.
-                let _ = sent.fetch_add(1, .SeqCst)
-                // It takes the next one only when all that could be made ahead is made.
-                wait_until_free(h, 3)
-                true
-            })
-        }
-        assert outcome == .Answered { rows: 100000 }
-        assert most > 2 && most <= AHEAD + 1
-    }
-}
-
-test "a piece has little text also when names and labels repeat in each row" {
-    provide { std.sys.Host, duckdb.Native } {
-        let db = duckdb.open()?
-        defer duckdb.close(db)
-        let conn = duckdb.acquire(db, .None)?
-        defer duckdb.release(move conn)
-        let (label, many) = ("x".repeat(1000), "e, ".repeat(20))
-        for sql in ["SELECT $many 1 AS z FROM (SELECT '$label'::ENUM('$label') AS e FROM range(2048))", "SELECT $many 1 AS z FROM (SELECT {'$label': range} AS e FROM range(2048))"] {
-            let rows = duckdb.query(conn, sql, .None)?
-            defer duckdb.free(move rows)
-            let .Some(chunk) = duckdb.next(rows)? else { fail duckdb.Error.of("no rows") }
-            assert chunk_size(chunk) < PIECE_MAX
-            let made = made_of(rows.columns, move chunk, 0)
-            // One more slice, and one more row in it.
-            assert made.slices.fold(0u64, { n, s => n + s.text.len }) < PIECE_MAX + 2 * SLICE
-            assert made.slices.fold(0u64, { n, s => n + s.rows }) == made.row
-            assert made.rest is .Some(c) && c.rows == 2048 && made.row > 0 && made.row < 2048
-        }
-    }
-}
-
-test "only a few chunks are read ahead of helpers that are slow" {
-    provide { std.sys.Host, std.tasks.PoolTasks, duckdb.Native, Tracking.Off, governance.Governance.Off } {
-        let db = duckdb.open()?
-        defer duckdb.close(db)
-        let conn = duckdb.acquire(db, .None)?
-        defer duckdb.release(move conn)
-        // Much work for each row, and a client that takes everything at once.
-        let many = "e, ".repeat(40)
-        let rows = duckdb.query(conn, "SELECT $many '#' AS z FROM (SELECT sqrt(range) AS e FROM range(60000))", .None)?
-        defer duckdb.free(move rows)
-        let first = duckdb.next(rows)?
-        let (read, most): (u64, u64) = (1, 0)
-        let sent: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
-        let outcome = REFUSED
-        with_helpers(8) { h =>
-            let _ = send_rows(rows.columns, std.mem.take(mut first), Started { wall_ns: 0, ns: duckdb.Native.now_ns() }, mut outcome, h, { =>
-                most = std.num.max(most, read * 2048 - sent.load(.SeqCst))
-                read += 1
-                try duckdb.next(rows)
-            }, { => .None }, { text =>
-                let _ = sent.fetch_add(times_in(text, "#"), .SeqCst)
-                true
-            })
-        }
-        assert outcome == .Answered { rows: 60000 }
-        assert most > 2048 && most <= AHEAD * 2048
-    }
-}
-
-test "an answer whose task is cancelled says that rows are missing" {
-    provide { std.sys.Host, std.tasks.PoolTasks, duckdb.Native, Tracking.Off, governance.Governance.Off } {
-        let db = duckdb.open()?
-        defer duckdb.close(db)
-        let conn = duckdb.acquire(db, .None)?
-        defer duckdb.release(move conn)
-        let rows = duckdb.query(conn, "SELECT range AS a FROM range(100000)", .None)?
-        defer duckdb.free(move rows)
-        let first = duckdb.next(rows)?
-        let outcome = REFUSED
-        let (reads, text): (u64, str) = (0, "")
-        with_helpers(3) { h =>
-            scope {
-                let _ = send_rows(rows.columns, std.mem.take(mut first), Started { wall_ns: 0, ns: duckdb.Native.now_ns() }, mut outcome, h, { =>
-                    reads += 1
-                    if reads == 20 { std.tasks.scope_token().cancel() }
-                    try duckdb.next(rows)
-                }, { => .None }, { part =>
-                    text.push(part)
-                    true
-                })
-            }
-        }
-        assert outcome == .Answered { rows: 100000 } || text.contains("\"truncated\":true")
-    }
-}
-
-test "helpers write only while at least as many are free as large answers are under way" {
-    provide { std.sys.Host, std.tasks.PoolTasks, duckdb.Native, Tracking.Off } {
-        let db = duckdb.open()?
-        defer duckdb.close(db)
-        let conn = duckdb.acquire(db, .None)?
-        defer duckdb.release(move conn)
-        let rows = duckdb.query(conn, "SELECT range AS a FROM range(20000)", .None)?
-        defer duckdb.free(move rows)
-        // How many of these chunks the caller wrote itself, and the answers that are still counted after one that broke off.
-        let (alone, left): (Vec<u64>, u64) = ([], 9)
-        // The answers that are counted each time one asks for its next chunk.
-        let counted: Vec<u64> = []
-        let taken: Option<bool> = .None
-        let broken = ""
-        with_helpers(3) { h =>
-            for large in [1u64, 3, 4] {
-                let ready: std.sync.Channel<Made> = std.sync.Channel.new(1)
-                let into = ready.sink()
-                let _ = h.large.fetch_add(large, .SeqCst)
-                if (try duckdb.next(rows)) is .Ok(.Some(c)) {
-                    if h.write(rows.columns, move c, 0, into) is .Some(_) { alone.push(large) } else if (try ready.recv()) is .Err(_) { broken = "nothing came" }
-                }
-                let _ = h.large.fetch_sub(large, .SeqCst)
-                into.release()
-                ready.release()
-                wait_until_free(h, 3)
-            }
-            // One helper is at work: two are free, which is not enough for three answers.
-            if h.idle.try_acquire_one() {
-                let _ = h.large.fetch_add(3, .SeqCst)
-                let ready: std.sync.Channel<Made> = std.sync.Channel.new(1)
-                let into = ready.sink()
-                if (try duckdb.next(rows)) is .Ok(.Some(c)) { taken = .Some(h.write(rows.columns, move c, 0, into) is .None) }
-                into.release()
-                ready.release()
-                let _ = h.large.fetch_sub(3, .SeqCst)
-                h.idle.release(1)
-            }
-            if (try duckdb.query(conn, LONG[0], .None)) is .Ok(long) {
-                let o = REFUSED
-                if (try duckdb.next(long)) is .Ok(first) {
-                    let _ = provide { governance.Governance.Off } { send_rows(long.columns, move first, Started { wall_ns: 0, ns: duckdb.Native.now_ns() }, mut o, h, { =>
-                        counted.push(h.large.load(.SeqCst))
-                        try duckdb.next(long)
-                    }, { => .None }, { _ => true }) }
-                }
-                duckdb.free(move long)
-            }
-            for (breaks, stops) in [(0u64, 0u64), (7, 0), (0, 7)] {
-                let o = REFUSED
-                if (try sent_helped(conn, h, LONG[0], breaks, stops, 1000, "context canceled", mut o)) is .Err(_) { broken = "a query failed" }
-            }
-            left = h.large.load(.SeqCst)
-        }
-        assert broken == ""
-        assert alone == [4]
-        assert taken == .Some(false)
-        assert counted.len() > 20 && counted[0..4].to_vec() == [0, 0, 1, 1] && counted[counted.len() - 1] == 1
-        assert left == 0
-    }
-}
-
-test "half of the processors write large answers" {
-    assert [helpers_for(n) for n in [0u64, 1, 2, 3, 4, 8, 14, 64]] == [0, 0, 0, 0, 1, 3, 6, 31]
 }
