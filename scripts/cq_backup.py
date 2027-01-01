@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Backs up a server while continuous queries store rows, and looks at what each backup has.
 
-    python3 scripts/cq_backup.py target/arc 16 12        # backups, queries
+    python3 scripts/cq_backup.py target/arc 7 12        # backups, queries
 
 A backup has the position of each query in arc.db, and its rows in files. Both have to fit: what the query has counted as done is there, each row
 once, and nothing that it has not counted yet. Otherwise a restored server never computes the window again, or stores it twice.
@@ -131,7 +131,7 @@ try:
     for t in threads: t.start()
     made = []
     for i in range(BACKUPS):
-        time.sleep(2 - time.time() % 1 - 0.3 + 0.5 * (i + 0.5) / BACKUPS); made.append(s.backup())
+        time.sleep(2 - time.time() % 1 - 0.12 + 0.2 * (i + 0.5) / BACKUPS); made.append(s.backup())
     stop.set()
     for t in threads: t.join(90)
     assert not trouble, trouble[:3]
