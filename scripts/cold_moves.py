@@ -3,6 +3,7 @@
 
     python3 scripts/build_moves_test.py
     python3 scripts/cold_moves.py target/moves/arc 1        # seed
+    python3 scripts/cold_moves.py target/moves/arc 1 kill,lose      # only these, in this order
 
 SeaweedFS (scripts/fetch-seaweedfs.sh) is the store, behind a proxy that knows when a request would change something there.
   kill    SIGKILL right before or right after such a request, again and again, until all files are moved
@@ -183,8 +184,8 @@ def until(what, good, most=60):
     end = time.monotonic() + most
     while not good(): assert time.monotonic() < end, 'waited for: ' + what; time.sleep(0.02)
 
-def kills():
-    a = Server('a'); a.start(); tables = ['k1', 'k2', 'k3']; fill(a, tables); watch = Watch(a, tables); hits, middle = 0, 0
+def kills(a):
+    tables = ['k1', 'k2', 'k3']; fill(a, tables); watch = Watch(a, tables); hits, middle = 0, 0
     for round in range(60):
         if not any('_daily' in f for f in a.hot()): break
         a.owns(); seen, at, after = [0], random.randint(1, 9), random.random() < 0.5
@@ -203,10 +204,10 @@ def kills():
         for table in tables: until('the lists', lambda: a.count(table) == GOOD, 20)
     assert hits >= 8 and middle >= 3, (hits, middle)
     a.owns(); status, text = a.migrate(); assert status == 200, text
-    audit(a, tables, 'kill'); watch.end('%d kills at a request, %d of them with a move half done' % (hits, middle)); a.stop(); return a
+    audit(a, tables, 'kill'); watch.end('%d kills at a request, %d of them with a move half done' % (hits, middle)); return a
 
 def loses(a):
-    a.start(); tables = ['l1', 'l2', 'l3']; fill_beside(a, tables); watch = Watch(a, tables); done = {}
+    tables = ['l1', 'l2', 'l3']; fill_beside(a, tables); watch = Watch(a, tables); done = {}
     a.owns()
     def plan(line):
         what = random.choices(['pass', 'lose', 'again', 'refuse', 'drop'], [50, 15, 15, 10, 10])[0]; done[what] = done.get(what, 0) + 1; return what
@@ -246,5 +247,7 @@ def stops(a):
         audit(b, tables, 'after the first one went on', [x.split()[1].split('?')[0].split('/%s/' % PREFIX, 1)[1] for x in lines if x.startswith('PUT ')]); watch.end('the other server meanwhile'); a = b
     assert hits >= 2, hits; return a
 
-a = kills(); a = loses(a); a = stops(a); a.stop()
+a = Server('a'); a.start()
+for part in (sys.argv[3] if len(sys.argv) > 3 else 'kill,lose,stop').split(','): a = {'kill': kills, 'lose': loses, 'stop': stops}[part](a)
+a.stop()
 print('0 failed')
