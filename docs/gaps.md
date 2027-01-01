@@ -31,7 +31,7 @@ It rewrites the parts between the markers, and puts the full lists into `target/
 | 14 | **Only TLS 1.3**: for clients of the server, for S3 and for MQTT brokers | a client or store that has only TLS 1.2 cannot connect. Go Arc takes 1.2 | nobody: Blood has no 1.2 |
 | 15 | **MQTT** over `ws://` and `wss://`, with client certificates, or without a check of the broker's | such a subscription is refused, with the reason | nobody: the last two need Blood's TLS client |
 | 16 | **DuckDB extensions**, `database.extensions` | stops the start | nobody |
-| 19 | **Cache for files on S3**, `query.enable_s3_cache` | stops the start | nobody |
+| 19 | **Cache for files on S3**, `query.enable_s3_cache` | no effect, and the start says so: DuckDB's own cache, which both have, does this work. What is missing is a cache with a limit of its own in size and time ([spec](spec/query.md)) | not planned |
 | 20 | **Looking into the process**: `/api/v1/debug/memstats`, `/free-os-memory`, and pprof with `ARC_DEBUG_PPROF` | 404. What DuckDB uses is in `/api/v1/debug/duckdb-memory`, and how much the process holds in `/metrics`. Missing is what DuckDB has freed and its allocator keeps (Linux), and resident memory by kind; the rest is about Go's runtime ([spec](spec/core.md)) | nobody |
 | 22 | **Parquet**: pages of version 2, page index, no statistics | version 1 is written, and the start says so when one of them is set. Readers do not notice | nobody: needs Blood's `parquet` |
 | 23 | **Imports at the same time**: `ingest.import_write_concurrency` = 0, the default | one import at a time. Go Arc takes the number from memory and cores. The start says so | nobody |
@@ -62,8 +62,8 @@ Each setting was given another value, one at a time. "Reads it" says that code o
 | What happens when it is set | Keys |
 |---|---|
 | **No effect, and nothing says so** | none |
-| No effect or a part of it, and the start says so | `continuous_query.enabled`, `delete.time_pruning`, `ingest.data_page_version`, `ingest.shard_count`, `ingest.write_page_index`, `ingest.write_statistics`, `license.key`, `query.cancel_on_client_disconnect`, `query.empty_range_anchor_scan`, `query.file_time_pruning_margin_seconds`, `tiered_storage.enabled` |
-| The start is refused | `backup.default_target`, `backup.target_names`, `database.extensions`, `iceberg.enabled`, `iceberg.glue.enabled`, `iceberg.rest_catalog_enabled`, `query.enable_s3_cache`, `storage.backend` |
+| No effect or a part of it, and the start says so | `continuous_query.enabled`, `delete.time_pruning`, `ingest.data_page_version`, `ingest.shard_count`, `ingest.write_page_index`, `ingest.write_statistics`, `license.key`, `query.cancel_on_client_disconnect`, `query.empty_range_anchor_scan`, `query.enable_s3_cache`, `query.file_time_pruning_margin_seconds`, `tiered_storage.enabled` |
+| The start is refused | `backup.default_target`, `backup.target_names`, `database.extensions`, `iceberg.enabled`, `iceberg.glue.enabled`, `iceberg.rest_catalog_enabled`, `storage.backend` |
 | Only checked or shown, by itself without an effect | `tiered_storage.default_hot_max_age_days`, `tiered_storage.migration_timeout` |
 | No effect, belongs to `iceberg.enabled` | `iceberg.catalog_db_path`, `iceberg.cold_rescan_interval`, `iceberg.export_lag_table_series`, `iceberg.glue.catalog_id`, `iceberg.glue.region`, `iceberg.glue.sync_interval`, `iceberg.ingest_append_enabled`, `iceberg.ingest_export_concurrency`, `iceberg.ingest_export_interval`, `iceberg.layout`, `iceberg.load_export_min_interval`, `iceberg.min_version_age`, `iceberg.namespace_migration_dry_run`, `iceberg.namespace_prefix`, `iceberg.orphan_sweep_enabled`, `iceberg.reconcile_concurrency`, `iceberg.reconcile_interval`, `iceberg.retain_snapshots`, `iceberg.warehouse` |
 | No effect, belongs to `query.enable_s3_cache` | `query.s3_cache_size`, `query.s3_cache_ttl_seconds` |
