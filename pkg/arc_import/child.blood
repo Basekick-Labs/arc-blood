@@ -1,0 +1,116 @@
+/// The reader: `arc read-parquet`, which the server starts for each Parquet import. Standard input has its options and then one statement after the
+/// other, standard output the frames of the answers. A file that damages the memory of this process ends only its own import.
+namespace arc_import
+
+/// What the reader needs to open DuckDB.
+@derive(std.Json)
+struct ReaderOptions { protocol: u64, directory: str, memory: u64, background_threads: bool }
+
+/// So much is written at once, when there is so much.
+priv const WRITE_AT: u64 = 262_144
+
+/// Runs until the server closes standard input or ends the process. Returns the exit code.
+pub fn reader_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Process, duckdb.Native } {
+    let end: Result<u8, str> = try { .Ok(serve()?) } catch {
+        std.sys.IoError { path, kind } => .Err("$path: ${kind.message()}"),
+        duckdb.BadFrame { why } => .Err(why.clone()),
+        std.json.Bad { .. } => .Err("the options are no JSON"),
+    }
+    match end {
+        .Ok(code) => code,
+        .Err(why) => {
+            // Whoever would read it may be gone.
+            std.sys.Stdio.eprintln("reader: $why")
+            1
+        },
+    }
+}
+
+priv fn serve() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Process, duckdb.Native } fails { std.sys.IoError, duckdb.BadFrame, std.json.Bad } {
+    let inbox = Inbox.new()
+    let .Some(first) = request(mut inbox)? else { return 0 }
+    let o = std.json.decode_bytes<ReaderOptions>(first.body)?
+    if first.kind != .Options || o.protocol != PROTOCOL { fail duckdb.BadFrame { why: "options for another version" } }
+    let db = match try open_reader(o) {
+        .Ok(db) => db,
+        .Err(e) => {
+            let out = std.bytes.Bytes.new()
+            put_frame(mut out, error_frame(e))
+            std.sys.Stdio.write_out(out.view_of())?
+            return 1
+        },
+    }
+    let hello = std.bytes.Bytes.new()
+    put_frame(mut hello, Frame { kind: .Hello, body: number(PROTOCOL) })
+    std.sys.Stdio.write_out(hello.view_of())?
+    let e = Engine.new()
+    defer e.free()
+    loop {
+        let asked = request(mut inbox)?
+        if asked is .None { break }
+        if asked is .Some(f) {
+            if f.kind != .Ask { fail duckdb.BadFrame { why: "no statement" } }
+            e.run(db, std.text.from_utf8_lossy(f.body), || ended())
+        }
+        let out = std.bytes.Bytes.new()
+        loop {
+            match move e.next(|| ended()) {
+                .Some(f) => put_frame(mut out, f),
+                .None => break,
+            }
+            // All of a chunk before DuckDB is asked for the next one.
+            if e.at_chunk_end() || out.len() >= WRITE_AT {
+                std.sys.Stdio.write_out(out.view_of())?
+                out.clear()
+            }
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+    }
+    0
+}
+
+/// The next frame from the server, or `.None` when it closed the pipe.
+priv fn request(mut b: Inbox) -> Option<Frame> needs { std.sys.Stdio } fails { std.sys.IoError, duckdb.BadFrame } {
+    loop {
+        if b.take(std.u64.MAX)? is .Some(f) { return .Some(move f) }
+        if std.sys.Stdio.read_in(mut b.bytes)? == 0 { return .None }
+    }
+}
+
+/// Never true: when the server closes standard input, or is gone, this ends the process at once. DuckDB may be in a loop that it never leaves.
+/// The server sends nothing while an answer is under way, so anything that can be read is the end.
+priv fn ended() -> bool needs { std.sys.Poll, std.sys.Process } {
+    let gone = try {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.wait(mut poller, mut events, .Some(0))? > 0
+    }
+    if !(gone is .Ok(false)) { std.sys.Process.exit(0) }
+    false
+}
+
+fn open_reader(o: ReaderOptions) -> duckdb.Db needs { duckdb.Native, std.sys.Fs, std.sys.Poll } fails { duckdb.Error } {
+    let settings = [
+        ("memory_limit", "${o.memory}B"),
+        // One thread gives the rows in the order of the file.
+        ("threads", "1"),
+        ("preserve_insertion_order", "true"),
+        ("temp_directory", o.directory.clone()),
+        ("TimeZone", "UTC"),
+        ("enable_geoparquet_conversion", "false"),
+        ("enable_external_file_cache", "false"),
+        ("allocator_background_threads", if o.background_threads { "true" } else { "false" }),
+    ]
+    let db = duckdb.open_with(duckdb.Options {
+        connections: 1, startup: [("allow_persistent_secrets", "false")], settings: settings.to_vec(),
+        // Without it a file of many tiny row groups fills the buffer with one large chunk for each.
+        session: [("streaming_buffer_size", "1B")],
+    })?
+    errdefer duckdb.close(db)
+    duckdb.lock_down(db, [o.directory.clone()])?
+    let _ = duckdb.scalar_text(db, "SET GLOBAL lock_configuration = true")?
+    if duckdb.scalar_text(db, "SELECT current_setting('lock_configuration')::VARCHAR")? != "true" { fail duckdb.Error.of("Settings Error: the configuration is not locked") }
+    db
+}

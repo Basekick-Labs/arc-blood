@@ -1,0 +1,217 @@
+/// The server's side of a reader process.
+namespace arc_import
+
+/// Why an answer didn't come.
+enum Trouble {
+    /// DuckDB says so, or the import was stopped or took too long.
+    Duck(duckdb.Error)
+    /// The reader ended, or gave something that is no answer. `status` is what the client gets.
+    Ended { status: u16, why: str }
+}
+
+/// How long a reader may take to open DuckDB.
+priv const START_NS: u64 = 60_000_000_000
+/// How long it may give nothing while the import waits for it, and for each megabyte of the upload one second more.
+priv const SILENT_NS: u64 = 300_000_000_000
+priv const SILENT_NS_PER_MB: u64 = 1_000_000_000
+/// How often to look whether the import is stopped.
+priv const LOOK_NS: u64 = 100_000_000
+/// How long an ending process gets to be gone.
+priv const END_NS: u64 = 5_000_000_000
+/// So much of what it prints is kept, and so many lines are logged.
+priv const SAID_BYTES: u64 = 2_048
+priv const SAID_LINES: u64 = 5
+
+linear struct FileReader {
+    child: std.sys.IoChild
+    inbox: Inbox
+    /// The end of what it printed to standard error.
+    said: std.bytes.Bytes
+    /// DuckDB is open there.
+    ready: bool
+    silent_ns: u64
+}
+
+/// Only these reach it: what the loader needs, and what limits the C library's heaps.
+priv const KEPT: [str; 3] = ["LD_LIBRARY_PATH", "MALLOC_ARENA_MAX", "GLIBC_TUNABLES"]
+
+/// The variables that a reader gets, as `NAME=value`.
+pub fn reader_environment() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for name in KEPT { if std.sys.Env.var(name) is .Some(v) { out.push("$name=$v") } }
+    out
+}
+
+fn start_reader(program: str, environment: Vec<str>, o: ReaderOptions, upload: u64) -> FileReader needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = ["read-parquet"]
+    cmd.env = .Some(environment.clone())
+    // A group of its own: Ctrl-C in a terminal goes to the server, which decides.
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options)?
+    let r = FileReader { child: move child, inbox: Inbox.new(), said: std.bytes.Bytes.new(), ready: false, silent_ns: SILENT_NS + upload / 1_000_000 * SILENT_NS_PER_MB }
+    // A reader that ended already is told when its first frame doesn't come.
+    let _ = r.send(Frame { kind: .Options, body: std.bytes.of_str(gocompat.encode(o)).clone() }, || false)
+    r
+}
+
+/// Ends the process, whatever it does.
+fn FileReader.free(move r: FileReader) needs { std.sys.Process } {
+    let FileReader { child, .. } = move r
+    child.abort()
+}
+
+/// Sends a request. Whether it could: a process that has ended breaks the pipe, and how it ended says more than that.
+fn FileReader.send(mut r: FileReader, f: Frame, stop: || -> bool from {}) -> bool {
+    let out = std.bytes.Bytes.new()
+    put_frame(mut out, f)
+    let sent: u64 = 0
+    while sent < out.len() {
+        match try r.child.write_some(out.view_of()[sent..out.len()]) {
+            .Ok(n) => sent += n,
+            .Err(e) => {
+                if e.kind != .WouldBlock || stop() { return false }
+                // It reads its requests at once, so this is short.
+                if (try r.child.wait_within(1_000_000)) is .Ok(.Some(_)) { return false }
+            },
+        }
+    }
+    true
+}
+
+/// The next frame of the answer.
+fn FileReader.receive(mut r: FileReader, most: u64, stop: || -> bool from {}) -> Frame needs { std.Log } fails { Trouble } {
+    if !r.ready {
+        let f = r.next(MAX_ERROR, START_NS, || stop())?
+        if f.kind == .Error {
+            std.Log.error("Cannot open DuckDB for a Parquet import", [.Str("error", error_of(f).message)])
+            fail cannot_start()
+        }
+        if f.kind != .Hello || f.body.len() != 8 || number_at(f.body, 0) != PROTOCOL {
+            std.Log.error("The reader of Parquet files is of another version: was the program exchanged while the server runs? Start the server again")
+            fail cannot_start()
+        }
+        r.ready = true
+    }
+    r.next(most, r.silent_ns, || stop())?
+}
+
+priv fn cannot_start() -> Trouble { .Ended { status: 503, why: "the reader of Parquet files cannot be started; nothing was written" } }
+
+priv fn FileReader.next(mut r: FileReader, most: u64, silent_ns: u64, stop: || -> bool from {}) -> Frame needs { std.Log } fails { Trouble } {
+    let heard = std.sync.wait_clock_ns()
+    loop {
+        match move (try r.inbox.take(most)) {
+            .Ok(.Some(f)) => return move f,
+            .Ok(.None) => {},
+            .Err(e) => {
+                std.Log.error("The reader of Parquet files gave no valid answer", [.Str("why", e.why), .Str("stderr", r.last_words())])
+                fail if r.ready { Trouble.Ended { status: 500, why: "the reader of Parquet files gave no valid answer" } } else { cannot_start() }
+            },
+        }
+        if stop() { fail Trouble.Duck(duckdb.Error { kind: .Cancelled, message: "stopped" }) }
+        match try r.child.read_stdout_within(mut r.inbox.bytes, LOOK_NS) {
+            .Ok(0) => fail r.ended(),
+            .Ok(_) => heard = std.sync.wait_clock_ns(),
+            .Err(e) => {
+                if e.kind != .TimedOut {
+                    // The task itself was cancelled.
+                    if std.tasks.scope_cancelled() { fail Trouble.Duck(duckdb.Error { kind: .Cancelled, message: "stopped" }) }
+                    std.Log.error("Cannot read from the reader of Parquet files", [.Str("error", e.kind.message())])
+                    fail Trouble.Ended { status: 500, why: "the reader of Parquet files gave no valid answer" }
+                }
+                if std.sync.wait_clock_ns() - heard >= silent_ns {
+                    std.Log.error("The reader of a Parquet file gives no answer and is ended", [.Uint("seconds", silent_ns / 1_000_000_000), .Str("stderr", r.last_words())])
+                    fail if r.ready { Trouble.Ended { status: 422, why: "reading it does not get on for ${silent_ns / 1_000_000_000} seconds" } } else { cannot_start() }
+                }
+            },
+        }
+        r.listen()
+    }
+}
+
+/// Takes what it printed, so that this never holds more than the end of it.
+priv fn FileReader.listen(mut r: FileReader) {
+    while (try r.child.read_stderr_within(mut r.said, 0)) is .Ok(n) {
+        if r.said.len() > SAID_BYTES {
+            let from = r.said.len() - SAID_BYTES
+            r.said.copy_within(0, from, SAID_BYTES)
+            r.said.truncate(SAID_BYTES)
+        }
+        if n == 0 { break }
+    }
+}
+
+/// Its output is closed before an answer was complete.
+priv fn FileReader.ended(mut r: FileReader) -> Trouble needs { std.Log } {
+    let end: Option<std.sys.Exit> = match try r.child.wait_within(END_NS) { .Ok(e) => e, .Err(_) => .None }
+    let (status, how): (u16, str) = match end {
+        .Some(.Signal { number }) => (signal_status(number), "signal ${number}: ${signal_name(number)}"),
+        .Some(.Code { code }) => (500, "exit code $code"),
+        .Some(.Unknown) => (500, "unknown"),
+        .None => (500, "it closed its output and still runs"),
+    }
+    if !r.ready { status = 503 }
+    std.Log.error("The reader of a Parquet file ended", [.Str("how", how), .Bool("had_opened", r.ready), .Uint("status", status.to_u64()), .Str("stderr", r.last_words())])
+    if !r.ready { return cannot_start() }
+    match status {
+        422 => .Ended { status, why: "the file is damaged" },
+        503 => .Ended { status, why: "the reader of Parquet files was ended from outside, or for want of memory" },
+        _ => .Ended { status, why: "the reader of Parquet files failed" },
+    }
+}
+
+/// Signals that a process gets for what it does itself come from the file. Others come from outside.
+priv fn signal_status(n: u8) -> u16 {
+    // ILL, TRAP, ABRT, FPE, SEGV, and BUS, which has another number on each system.
+    if n is 4 | 5 | 6 | 8 | 11 || n == (if std.os.target() is .Linux { 7u8 } else { 10 }) { 422 } else { 503 }
+}
+
+priv fn signal_name(n: u8) -> str {
+    match n {
+        1 => "hangup", 2 => "interrupt", 4 => "illegal instruction", 5 => "trap", 6 => "aborted", 8 => "floating point exception", 9 => "killed", 11 => "segmentation fault", 15 => "terminated",
+        7 | 10 => if (std.os.target() is .Linux) == (n == 7) { "bus error" } else { "user signal" },
+        _ => "another signal",
+    }
+}
+
+/// How the C library, the one of C++ and Blood begin what they say about the end of a process.
+priv const KNOWN: [str; 12] = [
+    "blood trap:", "blood crash:", "reader:", "libc++abi:", "terminate called", "malloc", "free()", "munmap_chunk()", "corrupted", "double free", "realloc()", "Assertion failed",
+]
+
+/// The last lines on standard error that are known to hold nothing of the file, without what stands in quotes, and with a `#` for each number.
+fn known_lines(text: str) -> str {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if !KNOWN.any({ k => line.starts_with(k) }) { continue }
+        let kept = ""
+        let quote: u8 = 0
+        let digits = false
+        for b in std.bytes.of_str(line) {
+            if quote != 0 {
+                if b == quote { quote = 0 }
+                continue
+            }
+            if b is '"' | '\'' | '`' { quote = b; digits = false; continue }
+            if b >= '0' && b <= '9' {
+                if !digits { kept.push("#") }
+                digits = true
+                continue
+            }
+            digits = false
+            if b >= 0x20 && b < 0x7f { kept.push(std.text.from_utf8_lossy([b])) }
+            if kept.len() >= 200 { break }
+        }
+        // What an exception says can hold values. Its type stands before that.
+        if (try kept.split_once("of type ")) is .Ok(x) && (try x.after.split_once(": ")) is .Ok(y) { kept = "${x.before}of type ${y.before}" }
+        out.push(move kept)
+    }
+    let from = out.len().saturating_sub(SAID_LINES)
+    std.text.join(out.view_of()[from..out.len()].to_vec(), " | ")
+}
+
+priv fn FileReader.last_words(mut r: FileReader) -> str {
+    r.listen()
+    known_lines(std.text.from_utf8_lossy(r.said.view_of()))
+}
