@@ -309,7 +309,7 @@ their target, or a columnar item. It has rules of its own, because its rows were
 
 More than 65,550 names in a row or in a columnar entry are refused before anything is built from them; a file holds 65,534 columns.
 
-Peak memory for entries of 104 MB, beyond the entry itself: about 120 MB for columns of numbers or short texts, about 600 MB for rows with 1,000 columns.
+Peak memory of the server on Linux during the replay of one entry of about 100 MB, where an idle one peaks at 100 MB **[run]**: 310 to 350 MB for 5,500,000 rows of two numbers in columns, and 400 to 465 MB when ten of its rows are stored already, because the part is then copied without them. 365 to 395 MB for 6,900 rows with 1,000 columns, with or without stored rows.
 
 **Outcomes** (`recovery.blood`). An entry is checked whole, with every part converted, before any of it is buffered. So a large entry is read twice.
 
