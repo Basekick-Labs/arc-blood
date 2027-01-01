@@ -1,0 +1,198 @@
+/// The queue of the tables, shared by the workers, by jobs that remove files, and by those who need a pause.
+namespace iceberg_export
+
+/// How often somebody who waits looks again.
+priv const LOOK_MS: i64 = 20
+
+/// Only `settle`, `pause` and `block` wait, and not longer than they are told. Nothing here reads a file, and nothing may wait for a
+/// hold of `compaction.FileLocks`: the callers have some.
+///
+/// A table has the name of the prefix of its files, `db/cpu/`.
+pub shareable service Queue {
+    /// Which tables the catalog has. Until this was called, every table counts as published.
+    fn known(tables: [str]);
+    /// The files of a table have changed. `soon` is for jobs. Ingest asks often, and gets one pass in each interval.
+    fn changed(table: str, soon: bool);
+    /// See `compaction.Published`. A table that is not there is settled.
+    fn settle(table: str, limit: std.time.Duration) -> bool;
+    fn publishes(table: str) -> bool;
+
+    /// For a worker: the next table, which it has to give back with `end`. `only_waited`: only one that somebody waits for.
+    fn take(only_waited: bool) -> Option<str>;
+    /// Whether the pass of this table has to end early.
+    fn must_stop(table: str) -> bool;
+    /// What became of the pass. None when it was told to stop. `there`: whether the table is there now, None when that is not known.
+    fn end(table: str, result: PassResult);
+
+    /// No pass begins any more, and those that run are told to end. True when none runs now, which stays so until `resume`. False
+    /// when the time was over or the caller was cancelled; then it is as before.
+    fn pause(limit: std.time.Duration) -> bool;
+    /// Every table of these databases is compared first.
+    fn resume(databases: [str]);
+    /// The same for one database. Each `block` that gave true needs an `unblock`.
+    fn block(database: str, limit: std.time.Duration) -> bool;
+    fn unblock(database: str);
+    /// The server stops: nobody waits any more, and no pass begins.
+    fn halt();
+
+    /// Each table and how it is doing, in the order of their names.
+    fn states() -> Vec<State>;
+}
+
+pub enum PassResult { Did(Passed), Failed { why: str }, Stopped, Gone }
+
+/// How a table is doing. `Waiting`: everything else of it is published.
+@derive(Copy, Eq, Show)
+pub enum Health { Good, Waiting, Failing }
+
+/// `since_ms`: since when it is not good. `why`: may have paths of the disk in it.
+@derive(Eq, Show)
+pub struct State { pub table: str, pub health: Health, pub since_ms: i64, pub why: str, pub waiting: Vec<Waiting>, pub left_out: u64, pub names_old: bool, pub failures: u64, pub asked: bool }
+
+priv struct Shared { board: Board, loaded: bool = false }
+
+priv fn new_shared(ingest_interval: std.time.Duration, longest: std.time.Duration) -> std.sync.Shared<std.sync.Mutex<Shared>> {
+    std.sync.Shared.new_mutex(Shared { board: new_board(Times { ingest_ns: ns_of(ingest_interval), longest_ns: ns_of(longest) }) })
+}
+
+/// `ingest_interval`: between two passes of a table that ingest asks for. `longest`: between two tries after failures.
+pub layer Queue.Live(ingest_interval: std.time.Duration, longest: std.time.Duration): Queue needs { std.sys.Clock, std.tasks.Tasks } {
+    let all: std.sync.Shared<std.sync.Mutex<Shared>> = new_shared(ingest_interval, longest)
+
+    fn known(tables: [str]) {
+        all.with_mutex { mut s =>
+            for t in tables {
+                let e = s.board.entry(t)
+                if e.there is .None { e.there = .Some(true); s.board.entries.insert(t.clone(), e) }
+            }
+            s.loaded = true
+        }
+    }
+
+    fn changed(table: str, soon: bool) {
+        let now = std.sys.Clock.now()
+        all.with_mutex { mut s => s.board.ask(table, now, soon) }
+    }
+
+    fn settle(table: str, limit: std.time.Duration) -> bool {
+        let start = std.sys.Clock.now()
+        let asked: Option<u64> = .None
+        let there = all.with_mutex { mut s =>
+            let there = s.publishes(table)
+            if there { asked = s.board.want(table, start) }
+            there
+        }
+        if !there { return true }
+        let .Some(number) = asked else { return false }
+        loop {
+            match all.with_mutex({ s => s.board.settled(table, number) }) { .Yes => return true, .No => return false, .NotYet => {} }
+            if !wait_more(start, limit) { return false }
+        }
+    }
+
+    fn publishes(table: str) -> bool {
+        all.with_mutex { s =>
+            if table.is_empty() { !s.loaded || s.board.entries.entries_cloned().any({ e => e.1.publishes() }) } else { s.publishes(table) }
+        }
+    }
+
+    fn take(only_waited: bool) -> Option<str> {
+        let now = std.sys.Clock.now()
+        all.with_mutex { mut s => s.board.take(now, only_waited) }
+    }
+
+    fn must_stop(table: str) -> bool { all.with_mutex { s => s.board.must_stop(table) } }
+
+    fn end(table: str, result: PassResult) {
+        let now = std.sys.Clock.now()
+        let wall_ms = std.sys.Clock.wall().ns / 1_000_000
+        all.with_mutex { mut s =>
+            let e = s.board.entry(table)
+            let gone = false
+            let how: Outcome = match result {
+                .Did(p) => {
+                    e.there = .Some(p.there)
+                    let left = p.left_out.len()
+                    if p.unpublished is .Some(why) { .Bad { why: why.clone() } }
+                    else if p.more { .More { names_old: p.names_old } }
+                    else if p.waiting.is_empty() && !p.names_old { .Good { left_out: left } }
+                    else { .Partly { waiting: p.waiting.clone(), left_out: left, names_old: p.names_old } }
+                },
+                .Failed { why } => .Bad { why: why.clone() },
+                .Stopped => .Off,
+                .Gone => { e.there = .Some(false); gone = true; .Good { left_out: 0 } },
+            }
+            s.board.entries.insert(table.clone(), e)
+            s.board.end(table, how, now, wall_ms)
+            // Asked for again meanwhile: then it stays.
+            if gone && s.board.entry(table).due == NEVER { s.board.forget(table) }
+        }
+    }
+
+    fn pause(limit: std.time.Duration) -> bool {
+        let start = std.sys.Clock.now()
+        all.with_mutex { mut s => s.board.paused = true }
+        loop {
+            if !all.with_mutex({ s => s.board.runs("") }) { return true }
+            if !wait_more(start, limit) { break }
+        }
+        all.with_mutex { mut s => s.board.paused = false }
+        false
+    }
+
+    fn resume(databases: [str]) {
+        let now = std.sys.Clock.now()
+        all.with_mutex { mut s =>
+            s.board.paused = false
+            for (table, e) in s.board.entries.entries_cloned() {
+                let of = database_of_table(table)
+                if !databases.any({ d => d == of }) { continue }
+                // What failed before has other files now.
+                let first = e.clone()
+                first.failures = 0
+                first.retry_at = 0
+                s.board.entries.insert(table.clone(), first)
+                s.board.ask(table, now, true)
+            }
+        }
+    }
+
+    fn block(database: str, limit: std.time.Duration) -> bool {
+        let start = std.sys.Clock.now()
+        all.with_mutex { mut s => s.board.block(database) }
+        loop {
+            if !all.with_mutex({ s => s.board.runs(database) }) { return true }
+            if !wait_more(start, limit) { break }
+        }
+        all.with_mutex { mut s => s.board.unblock(database) }
+        false
+    }
+
+    fn unblock(database: str) { all.with_mutex { mut s => s.board.unblock(database) } }
+    fn halt() { all.with_mutex { mut s => s.board.stopping = true } }
+
+    fn states() -> Vec<State> {
+        all.with_mutex { s => [state_of(table, e) for (table, e) in s.board.entries.entries_cloned()] }
+    }
+}
+
+priv fn Shared.publishes(s: Shared, table: str) -> bool {
+    if s.board.entries.get_cloned(table) is .Some(e) { e.publishes() } else { !s.loaded }
+}
+
+fn state_of(table: str, e: Entry) -> State {
+    let health: Health = if e.failures > 0 { .Failing } else if e.since_ms != 0 { .Waiting } else { .Good }
+    State { table: table.clone(), health, since_ms: e.since_ms, why: e.why.clone(), waiting: e.waiting.clone(), left_out: e.left_out, names_old: e.names_old, failures: e.failures, asked: e.due != NEVER || e.running is .Some(_) }
+}
+
+priv fn ns_of(d: std.time.Duration) -> u64 { if d.ns > 0 { d.ns.to_u64() } else { 0 } }
+
+/// Waits a moment. False when the time is over, or the caller was cancelled.
+priv fn wait_more(start: u64, limit: std.time.Duration) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let spent = std.sys.Clock.now().saturating_sub(start)
+    let most = ns_of(limit)
+    if spent >= most { return false }
+    let look = std.time.millis(LOOK_MS)
+    let left = (most - spent).to_i64()
+    (try std.tasks.sleep(if left < look.ns { std.time.Duration { ns: left } } else { look })) is .Ok(_)
+}
