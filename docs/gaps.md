@@ -46,7 +46,7 @@ Smaller ones. Somebody is only at the warnings for the second:
 
 - `query.cancel_on_client_disconnect = false`: a query always ends with its client. The start says so.
 - `SHOW DATABASES` has no column `tier`.
-- `delete.time_pruning`, `ingest.shard_count`: nothing says that they have no effect. Work: query. That a delete reads the files that a query with the same WHERE reads is meant.
+- `delete.time_pruning`, `ingest.shard_count`: the start says that they have no effect when they are set. Work: query. That a delete reads the files that a query with the same WHERE reads is meant.
 - `query.empty_range_anchor_scan`, experimental in Go Arc. The start says so when it is set.
 - A proxy variable such as `https_proxy` stops the start with data on S3, and MQTT does not use `all_proxy`.
 - `database.max_connections` is at most 64. The start says so.
@@ -63,7 +63,7 @@ Each setting was given another value, one at a time. "Reads it" says that code o
 
 | What happens when it is set | Keys |
 |---|---|
-| **No effect, and nothing says so** | `delete.time_pruning`, `ingest.data_page_version`, `ingest.shard_count` |
+| No effect, and the start says so when they are turned on | `delete.time_pruning`, `ingest.data_page_version`, `ingest.shard_count` |
 | No effect or a part of it, and the start says so | `continuous_query.enabled`, `ingest.max_buffered_bytes`, `ingest.max_write_bytes_in_flight`, `ingest.write_page_index`, `ingest.write_statistics`, `license.key`, `query.cancel_on_client_disconnect`, `query.empty_range_anchor_scan`, `query.file_time_pruning`, `query.file_time_pruning_margin_seconds`, `tiered_storage.enabled` |
 | The start is refused | `backup.default_target`, `backup.target_names`, `database.extensions`, `iceberg.enabled`, `iceberg.glue.enabled`, `iceberg.rest_catalog_enabled`, `ingest.wait_visible_enabled`, `query.enable_s3_cache`, `storage.backend` |
 | Only checked or shown, by itself without an effect | `ingest.wait_visible_min_interval_ms`, `tiered_storage.cold.backend`, `tiered_storage.cold.enabled`, `tiered_storage.default_hot_max_age_days`, `tiered_storage.migration_timeout` |
@@ -136,7 +136,7 @@ Cases that are recorded from Go Arc and do not run against the port. `delete/tim
 | `backup/other-engine` | a backup that the other engine made |
 | `backup/staged-by-the-other` | one engine stages arc.db, the other applies it |
 | `backup/staged-by-the-other+live` | one engine stages arc.db, the other applies it |
-| `delete/time-in-the-path` | what Go Arc does: it reads only files whose path is in the time range of the clause. Stays todo: the port reads every file on purpose, see time-in-the-path-off |
+| `delete/time-in-the-path` | what Go Arc does: it reads only files whose path is in the time range of the clause. Stays todo: the port reads the files that a query reads, see time-in-the-path-off |
 | `metrics/prometheus` | GET /metrics after start, and after writes, a flush and queries that work and fail |
 | `metrics/json` | the JSON routes after the same requests |
 | `prometheus/write` | series, labels, special values, staleness markers and times |
