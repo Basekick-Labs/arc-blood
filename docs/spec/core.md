@@ -52,7 +52,7 @@ Features that Go turns on by default (`continuous_query`, `retention`) cannot be
 
 `arc_config` checks `server.*`, `log.*`, the WAL numbers, `query.max_sql_length` and the three data directories (`storage.local_path`, `database.temp_directory`, `compaction.temp_directory`), which may not be `/` or lie in a system directory (`cmd/arc/main.go:700-735`). The checks of other sections still have to be ported.
 
-Loading returns the config plus a list of warnings, logged after the logger exists.
+Loading returns the config plus a list of warnings, logged after the logger exists, with `key` and `value`. **[diff]** The port shows the value only for a fixed list of settings that hold numbers, switches, durations, sizes or fixed words (`arc_config.SHOWN`). Any other is named without its value, which could be a secret.
 
 ## 3. Startup order (`cmd/arc/main.go`) [R]
 
