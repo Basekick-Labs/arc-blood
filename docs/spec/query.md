@@ -126,14 +126,15 @@ Levels, with thousands separators [R]: >1,000,000 `high`, >100,000 `medium`, >10
 - `/query/:measurement`: `database=default`, `limit=100` (0..1000000), `offset=0`, `order_by=time DESC`, `where`. Checks in this order: names, limit, offset, order_by, where, then 403, then 429 [R].
   Builds `SELECT * FROM db.m [WHERE …] ORDER BY … LIMIT n OFFSET n`, then transforms it. Validators: query.go:1129 and 1143, verbatim.
   Texts [O]: `Invalid limit: must be a positive integer up to 1000000`; `Invalid order_by: order_by contains invalid characters or format`; `Invalid where clause: where clause contains forbidden pattern: ;`.
-- `SHOW DATABASES`: column `database` (plus `tier` when tiering is on [R]); directories without data are hidden unless they hold `.arc-database` [R].
+- `SHOW DATABASES`: column `database` (plus `tier` while tiering is on and licensed: `hot`, `cold`, `cold,hot`, or `local` for a database without files [R]); directories without data are hidden unless they hold `.arc-database` [R].
   `SHOW TABLES|MEASUREMENTS [FROM db]`: database, table_name, storage_path, file_count, total_size_mb. A missing database gives zero rows [O].
   The port (`pkg/query/show.blood`) asks `auth.Access` first, for the database and then for each measurement, and asks storage only about what the caller may read. Deliberate differences:
   - It looks at `query.timeout` and at whether the client is gone before each database or measurement and at the end; Go Arc has no limit here. Listing the files of one measurement is not interrupted.
   - A database name in another spelling than on disk is a 400, as in a query, where the volume treats both as one name.
   - A measurement whose files cannot be listed is a 500 that names it. Go Arc counts what it can read, and the numbers are then too low.
   - Files whose names start with a dot are not counted, because storage does not list them for anybody.
-  - Not yet: the `tier` column, registered databases, the Iceberg warehouse, a 503 when permissions cannot be read, and log lines.
+  - `tier` comes from what the stores and the lists of cold files say at that moment, not from the rows of `tier_files`, which only a scan brings up to date here. `cold` stands also for a database that may have files there, as long as that is not decided. When the hot store cannot be asked about a database, `hot` is missing.
+  - Not yet: registered databases, the Iceberg warehouse, a 503 when permissions cannot be read, and log lines.
 
 ## 4. SQL validation (query.go:3486-4044)
 
@@ -427,7 +428,7 @@ There is no comparison with a running Go Arc, because it needs a license.
 | query.file_time_pruning / _margin_seconds | true / 300 (values under 1 s are raised to 1 s) |
 | query.stable_schema / _bootstrap / _bootstrap_max_files | true / true / 500 |
 | query.empty_range_anchor_scan | false |
-| query.enable_s3_cache / s3_cache_size / s3_cache_ttl_seconds | false / 128MB / 3600 |
+| query.enable_s3_cache / s3_cache_size / s3_cache_ttl_seconds | false / 128MB / 3600. Without effect in the port, and the start says so **[diff]**. Both servers have DuckDB's own cache (`database.external_file_cache`), and no limit in size or time for it but `database.memory_limit`. In Go Arc this key adds a second one with such limits, an extension that it downloads at the start; it goes on without it when that fails. A size that cannot be read stops Go Arc's start, not this one |
 | query.fresh_flush_enabled / _min_interval_ms / _max_waiters | false / 5000 / 64 (max 1024) |
 | server.max_payload_size | 1GB |
 
