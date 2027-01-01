@@ -97,42 +97,44 @@ const SEALED: str = "the database is being deleted"
 priv fn write_entered(protocol: str, database: str, move entries: Vec<Entry>, move drops: Vec<Drop>, move late: Vec<Drop>, watch: Option<Watch>) -> Written
     needs { Buffer, std.Log } {
     let done = Written { status: 204 }
-    let names: Vec<str> = []
-    let first_refusal: Option<Vec<u8>> = .None
+    let taken: u64 = 0
+    let first_refusal: Option<(u64, Vec<u8>)> = .None
+    let parts: Vec<Part> = []
+    // Name, rows, records and place in the request of each part.
+    let of: Vec<(str, u64, u64, u64)> = []
+    let at: u64 = 0
     for e in move entries {
         let Entry { measurement, rows, records, content } = move e
-        let result: Result<(), WriteError> = .Ok(())
-        let refusal: Option<Vec<u8>> = .None
         match move content {
-            .Err(why) => refusal = .Some(move why),
-            .Ok(batch) => match move (if watch is .Some(w) { try Buffer.write_watched(w, database, measurement, move batch) } else { try Buffer.write(database, measurement, move batch) }) {
-                .Ok(_) => {
-                    done.rows += rows
-                    done.records += records
-                    names.push(measurement.clone())
-                }
-                .Err(err) => match move err {
-                    .Content { message } => refusal = .Some(std.bytes.of_str(message)),
-                    .Closing => result = .Err(.Closing),
-                    .Churn => result = .Err(.Churn),
-                    .Sealed(why) => result = .Err(.Sealed(why)),
-                    .Full => result = .Err(.Full),
-                    .TypesUnknown => result = .Err(.TypesUnknown),
-                    .NoSpace(p) => result = .Err(.NoSpace(p)),
-                    .NotLogged { message } => result = .Err(.NotLogged { message }),
-                },
-            },
+            .Err(why) => {
+                if first_refusal is .None { first_refusal = .Some((at, why.clone())) }
+                late.push(Drop { measurement: Name { text: move measurement }, column: [], reason: .Kind, points: rows, other: move why })
+            }
+            .Ok(batch) => {
+                of.push((measurement.clone(), rows, records, at))
+                parts.push(Part { measurement: move measurement, batch: move batch })
+            }
         }
-        if result is .Err(err) {
-            drops.append_move(move late)
-            return stopped(protocol, database, measurement, err, move done, move names, drops)
-        }
-        if move refusal is .Some(why) {
-            if first_refusal is .None { first_refusal = .Some(why.clone()) }
-            late.push(Drop { measurement: Name { text: move measurement }, column: [], reason: .Kind, points: rows, other: move why })
-        }
+        at += 1
     }
-    if names.is_empty() && first_refusal is .Some(why) {
+    match move Buffer.write_group(watch, database, move parts) {
+        .Nothing(n, e) => {
+            return stopped(database, of[n].0, e)
+        }
+        .Parts(refused) => for i in 0..of.len() {
+            let (measurement, rows, records, place) = of[i].clone()
+            if i < refused.len() && refused[i] is .Some(message) {
+                let why: Vec<u8> = std.bytes.of_str(message)
+                if first_refusal is .None || first_refusal is .Some((p, _)) && p > place { first_refusal = .Some((place, why.clone())) }
+                late.push(Drop { measurement: Name { text: move measurement }, column: [], reason: .Kind, points: rows, other: move why })
+            } else {
+                taken += 1
+                done.rows += rows
+                done.records += records
+            }
+        },
+    }
+    if taken == 0 && first_refusal is .Some((_, why)) {
         done.status = 400
         done.body = error_json(sanitize(why))
         return done
@@ -150,10 +152,11 @@ priv fn write_entered(protocol: str, database: str, move entries: Vec<Entry>, mo
     done
 }
 
-/// A write that cannot go on. 503 while nothing is buffered. After that 500, with what is: a client
-/// that reads "nothing was written" would send the buffered part again.
-priv fn stopped(protocol: str, database: str, at: str, err: WriteError, move done: Written, move names: Vec<str>, drops: Vec<Drop>) -> Written needs { std.Log } {
+/// A write of which nothing is kept. Go Arc takes the measurements one after another, and answers 500 with the names of those that
+/// it has stored when it stops between them.
+priv fn stopped(database: str, at: str, err: WriteError) -> Written needs { std.Log } {
     let (reason, why) = match err {
+        .Content { message } => return Written { status: 400, body: error_json(message) },
         .Closing => ("server shutting down", CLOSING.clone()),
         // Only for a caller that did not register: see [[Buffer.enter]].
         .Sealed(why) => (why.reason(), why.text()),
@@ -161,39 +164,11 @@ priv fn stopped(protocol: str, database: str, at: str, err: WriteError, move don
         .Full => ("retry", FULL.clone()),
         .TypesUnknown => ("retry", UNKNOWN_TYPES.clone()),
         .NoSpace(p) => ("retry", p.refusal()),
-        _ => ("schema churn", CHURN.clone()),
+        .Churn => ("schema churn", CHURN.clone()),
     }
-    done.failed = !names.is_empty() || err is .Closing || err is .Churn
-    if names.is_empty() {
-        // What the log refuses has its own line, one per second.
-        if !(err is .NotLogged { .. }) { std.Log.error("Failed to write to Arrow buffer", [.Str("database", database), .Str("measurement", at), .Str("error", why)]) }
-        done.status = 503
-        done.body = error_json("Write rejected ($reason): $why")
-        done.retry_after = err.retry_after()
-        done.refused = err.reason()
-        return done
-    }
-    if !drops.is_empty() { log_drops(protocol, database, drops) }
-    names.sort()
-    names.dedup()
-    let list = std.text.join(names, ", ")
-    std.Log.error("$protocol write stopped part-way: the measurements before it are stored", [
-        .Str("database", database), .Str("stopped_at", at), .Str("written", list), .Uint("rows_written", done.rows), .Str("error", why),
-    ])
-    let message = "write stopped part-way at measurement ${gocompat.quote(std.bytes.of_str(at))}: $why. ${done.rows} rows of $list were written; the part of the request it stopped at, and every part after it, were not buffered (with the WAL enabled, the part it stopped at may still come back from the WAL at the next start). Resending the whole request writes the written rows again"
-    let out = "{"
-    let lost: u64 = 0
-    for d in drops { lost += d.points }
-    if lost > 0 { out.push("\"dropped\":${gocompat.json_str(partial_write(drops, false))},") }
-    out.push("\"error\":${gocompat.json_str(message)}")
-    if lost > 0 { out.push(",\"points_dropped\":$lost") }
-    let quoted: Vec<str> = []
-    for n in names { quoted.push(gocompat.json_str(n)) }
-    out.push(",\"rows_written\":${done.rows},\"stopped_at_measurement\":${gocompat.json_str(at)},\"written_measurements\":[${std.text.join(quoted, ",")}]}")
-    done.status = 500
-    done.part = true
-    done.body = move out
-    done
+    // What the log refuses has its own line, one per second.
+    if !(err is .NotLogged { .. }) { std.Log.error("Failed to write to Arrow buffer", [.Str("database", database), .Str("measurement", at), .Str("error", why)]) }
+    Written { status: 503, body: error_json("Write rejected ($reason): $why"), retry_after: err.retry_after(), refused: err.reason(), failed: err is .Closing || err is .Churn }
 }
 
 /// Lines per write; one more counts the rest.

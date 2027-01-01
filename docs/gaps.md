@@ -44,6 +44,7 @@ Smaller ones. Nobody is at them:
 - Deleting single rows from a file in cold storage: neither Go Arc nor this port can; the file has to match whole.
 - A data directory whose files Go Arc has moved to cold storage cannot be opened: the start refuses and says so. The other direction works.
 - Backups do not contain the lists of files in cold storage yet, so after a total loss a backup cannot be restored on a server that has moved files.
+- The answer 500 `write stopped part-way` to a write of several measurements, with `written_measurements`: on purpose. The port stores all of such a request or nothing, and then answers 503, so a client can send all of it again ([ingest.md](spec/ingest.md)). Go Arc stores the measurements before the one that failed.
 - A proxy variable such as `https_proxy` stops the start with data on S3, and MQTT does not use `all_proxy`.
 - `database.max_connections` is at most 64. The start says so.
 - The warning that Arc started without a configuration file, so that backups have none.

@@ -3,7 +3,8 @@ namespace wal
 // A disk that forgets what was not synced, and fails when told to.
 
 /// Fails the next `times` calls of `op`. A failing write leaves `torn` bytes of its data behind.
-struct Fault { op: str, code: i32, times: u64, torn: u64 }
+/// `after`: so many calls work before it.
+struct Fault { op: str, code: i32, times: u64, torn: u64, after: u64 = 0 }
 
 /// What a power loss leaves of a file.
 ///
@@ -33,6 +34,7 @@ fn strike(d: std.sync.Shared<std.sync.Mutex<Disk>>, op: str) -> Option<(i32, u64
         let out: Option<(i32, u64)> = .None
         for f in mut x.faults {
             if f.op == op && f.times > 0 && out.is_none() {
+                if f.after > 0 { f.after -= 1; continue }
                 f.times -= 1
                 out = .Some((f.code, f.torn))
             }
@@ -1038,5 +1040,107 @@ test "a log gives back its active file, and counts what a full disk did not take
                 let _ = append_entry(log, "db", PAYLOAD, 1)?
             } })?
         }
+    }
+}
+
+priv fn payloads(n: u64) -> Vec<Payload> { [Payload { bytes: PAYLOAD.to_vec(), rows: 1 } for _ in 0..n] }
+priv fn kind_of(r: Result<Vec<Token>, Error>) -> Option<ErrorKind> { match r { .Ok(_) => .None, .Err(e) => .Some(e.kind) } }
+
+test "a group of entries is on the disk in its order after one wait" {
+    for mode in [SyncMode.Fdatasync, SyncMode.Async] {
+        let d = new_disk()
+        defer std.sync.Shared.release_mutex(move d)
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+            provide { PowerFs(std.sync.Shared.share(d)) } {
+                // One place in the queue is enough, and no tick and no amount of bytes asks for another sync.
+                let config = Config { directory: "/w/wal", durable: true, sync_mode: mode, queue_len: 1, sync_interval_ns: 60_000_000_000, sync_bytes: 1_000_000_000, ack_timeout_ns: .Some(5_000_000_000) }
+                with_log(move config, { log => try {
+                    let before = append_entry(log, "db", PAYLOAD, 1)?
+                    let syncs = counts(log).syncs
+                    let all = append_group(log, "db", payloads(200))?
+                    assert all.len() == 200 && counts(log).syncs == syncs + 1 && counts(log).entries == 201
+                    let want: Vec<str> = [token_text(before)]
+                    for t in all { want.push(token_text(t)) }
+                    assert after_kill(d) == want
+                    assert pending_rows(log, "db") == 201
+                    assert append_group(log, "db", [])?.is_empty()
+                } })?
+            }
+        }
+    }
+}
+
+/// What a kill leaves, which loses nothing that was written.
+priv fn after_kill(d: std.sync.Shared<std.sync.Mutex<Disk>>) -> Vec<str> needs { std.sys.Fs } {
+    let all: Option<Vec<str>> = try contents(d, false, "/img")
+    all ?? ["unreadable"]
+}
+
+test "what a failed group leaves in a file is retracted" {
+    // How often an entry of the group is in the files: the first, and the last.
+    for (what, first, last) in [("full", 0u64, 0u64), ("sync", 1, 1), ("torn", 2, 1), ("torn, new file", 1, 0), ("torn, no new file", 0, 0)] {
+        let d = new_disk()
+        defer std.sync.Shared.release_mutex(move d)
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+            provide { PowerFs(std.sync.Shared.share(d)) } {
+                with_log(small(true), { log => try {
+                    let a = append_entry(log, "db", PAYLOAD, 1)?
+                    // So many bytes that two whole entries of the group and a part of the third are written.
+                    let most = 3 * encode_entry(0, encode_data(1, 1, "db", PAYLOAD)).len() - 1
+                    match what {
+                        "full" => break_it(d, "write", std.os.ENOSPC, 1, most),
+                        "sync" => break_it(d, sync_name(), 5, 1, 0),
+                        _ => {
+                            break_it(d, "write", 5, 1, most)
+                            // The header of the new file is written, and the group is not.
+                            if what == "torn, new file" { d.with_mutex { mut x => x.faults.push(Fault { op: "write", code: 5, times: 1, torn: most, after: 1 }) } }
+                            break_it(d, "truncate", 5, 1, 0)
+                            if what == "torn, no new file" { break_it(d, "create", 5, 1, 0) }
+                        }
+                    }
+                    let r = try append_group(log, "db", payloads(5))
+                    let taken = what == "torn"
+                    assert kind_of(r) == (if taken { .None } else { .Some(.NotDurable) })
+                    let b = append_entry(log, "db", PAYLOAD, 1)?
+                    let kept = after_kill(d)
+                    assert kept.contains(token_text(a)) && kept.contains(token_text(b))
+                    for n in 2u64..7 {
+                        let id = token_text(Token.Entry { instance: log.instance, seq: n })
+                        let there = kept.count({ l => l == id })
+                        if n == 2 { assert there == first }
+                        if n == 6 { assert there == last }
+                        // With a full disk nothing of it was left, so there is nothing to retract. In the last case the next write cut it off.
+                        let retracted = kept.any({ l => l.starts_with("stored ") && l.contains(id) })
+                        assert retracted == (what != "full" && !taken)
+                    }
+                    assert pending_rows(log, "db") == (if taken { 7 } else { 2 })
+                } })?
+            }
+        }
+    }
+}
+
+test "what a group may have, and when it is refused at once" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        let queued = open(no_wait(false))?
+        defer release(move queued)
+        assert kind_of(try append_group(queued, "db", payloads(2))) == .Some(.Other)
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null } {
+        // Nobody empties the queue.
+        let log = open(no_wait(true))?
+        defer release(move log)
+        let large = Payload { bytes: Vec.filled(max_payload("db") + 1, 0), rows: 1 }
+        assert kind_of(try append_group(log, "db", [Payload { bytes: PAYLOAD.to_vec(), rows: 1 }, large])) == .Some(.TooLarge)
+        assert kind_of(try append_group(log, "db", [Payload { bytes: PAYLOAD.to_vec(), rows: 0 }])) == .Some(.NotDurable)
+        assert kind_of(try append_group(log, "db", payloads(MOST_ENTRIES + 1))) == .Some(.NotDurable)
+        assert pending_rows(log, "db") == 0 && counts(log).oversized == 1
+        // In the queue, and given up: all are settled, and the writer skips them.
+        assert kind_of(try append_group(log, "db", payloads(3))) == .Some(.NotDurable)
+        assert pending_rows(log, "db") == 3 && counts(log).ack_timeouts == 1
+        stop(log)
+        run_writer(log)
+        assert pending_rows(log, "db") == 0 && counts(log).entries == 1
+        assert kind_of(try append_group(log, "db", payloads(3))) == .Some(.Closed) && pending_rows(log, "db") == 0
     }
 }

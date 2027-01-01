@@ -19,6 +19,19 @@ priv layer Buffer.Fake: Buffer {
             _ => return,
         }
     }
+    fn write_group(_watch: Option<Watch>, _database: str, move parts: Vec<Part>) -> GroupResult {
+        let out: Vec<Option<str>> = []
+        for i in 0..parts.len() {
+            match parts[i].measurement {
+                "unlogged" => return .Nothing(i, .NotLogged { message: "write refused: disk" }),
+                "closing" => return .Nothing(i, .Closing),
+                "churn" => return .Nothing(i, .Churn),
+                "refused" => out.push(.Some("not <this>")),
+                _ => out.push(.None),
+            }
+        }
+        .Parts(out)
+    }
     fn flush_all(_which: FlushScope, _budget_ns: u64) fails { FlushError } { fail FlushError { message: "disk on fire" } }
     fn open_import(database: str, _allowance: u64) -> Import fails { WriteError } { Import.for_test(database) }
     fn write_import(_i: Import, _measurement: str, move _batch: Batch) fails { WriteError } {}
@@ -113,8 +126,9 @@ test "writes the buffer or the permissions refuse" {
         assert unlogged.status == 503 && unlogged.headers.contains(server.Header { name: "Retry-After", value: "5" })
         assert (std.bytes.to_str(unlogged.body.view_of()) ?? "") == "{\"error\":\"Write rejected (retry): write refused: disk\"}"
         let r = ask("POST", "/write", "", b"a v=1 1\na v=1 2\nb v=1 1\nb time=1 1\nclosing v=1 1\nz v=1 1")?
-        assert r.status == 500
-        assert (std.bytes.to_str(r.body.view_of()) ?? "") == r#"{"dropped":"partial write: 1 points dropped: 1 in \"b\": a tag or field named \"time\" in any letter case (time is the timestamp);","error":"write stopped part-way at measurement \"closing\": arrow buffer is closing: write refused. 3 rows of a, b were written; the part of the request it stopped at, and every part after it, were not buffered (with the WAL enabled, the part it stopped at may still come back from the WAL at the next start). Resending the whole request writes the written rows again","points_dropped":1,"rows_written":3,"stopped_at_measurement":"closing","written_measurements":["a","b"]}"#
+        assert r.status == 503 && (std.bytes.to_str(r.body.view_of()) ?? "") == "{\"error\":\"$closing\"}"
+        let again = ask("POST", "/write", "", b"a v=1 1\nchurn v=1 1")?
+        assert again.status == 503 && again.headers.contains(server.Header { name: "Retry-After", value: "5" })
     } } }
 }
 
@@ -170,12 +184,10 @@ test "a request's batches: order, repeats and refusals" {
         assert summary(write_entries("MessagePack", "d", [entry("z", 2, "no z"), entry("refused", 3, "")], [late("y", 9)], [])) == "400 0 0 ${error_json("no z")}"
         // Every row dropped while the entries were built.
         assert summary(write_entries("MessagePack", "d", [], [], [late("m", 7)])) == "400 0 0 ${error_json("partial write: 7 points dropped: 7 in \"m\": $time; $tail")}"
-        // Stopped: names once and sorted; the drops keep the order they happened in.
-        let part = write_entries("MessagePack", "d", [entry("b", 2, ""), entry("z", 1, "no z"), entry("a", 3, ""), entry("k", 1, "no k"), entry("b", 1, ""), entry("churn", 1, ""), entry("c", 1, "")], [], [])
-        assert part.status == 500 && part.rows == 6 && part.records == 3
-        assert part.body.contains("6 rows of a, b were written") && part.body.contains("\"written_measurements\":[\"a\",\"b\"]")
-        assert part.body.contains("2 points dropped: 1 in \\\"z\\\": no z; 1 in \\\"k\\\": no k;\"")
-        // Stopped before anything was written.
+        // One measurement that cannot be written takes the others with it, and nothing says that some of it was.
+        let none = write_entries("MessagePack", "d", [entry("b", 2, ""), entry("z", 1, "no z"), entry("a", 3, ""), entry("k", 1, "no k"), entry("b", 1, ""), entry("churn", 1, ""), entry("c", 1, "")], [], [])
+        assert none.rows == 0 && none.records == 0 && none.failed && !none.part && none.retry_after == 5
+        assert none.status == 503 && none.body == error_json("Write rejected (schema churn): $CHURN")
         let none = write_entries("MessagePack", "d", [entry("z", 1, "no z"), entry("closing", 1, "")], [], [])
         assert none.status == 503 && none.body.contains("server shutting down")
     }
@@ -191,6 +203,7 @@ priv layer Buffer.Stuck: Buffer needs { std.tasks.Tasks } {
     fn kept_closed() -> u64 { 0 }
     fn write_replayed(_database: str, _measurement: str, move _batch: Batch, move _token: wal.Token) -> Replayed { .Later { why: "no" } }
     fn write(_database: str, _measurement: str, move _batch: Batch) fails { WriteError } {}
+    fn write_group(_watch: Option<Watch>, _database: str, move _parts: Vec<Part>) -> GroupResult { .Parts([]) }
     fn flush_all(_which: FlushScope, _budget_ns: u64) fails { FlushError } {
         if (try std.tasks.sleep(std.time.Duration { ns: 60_000_000_000 })) is .Err { fail FlushError { message: "flushes are still running" } }
     }
@@ -224,7 +237,7 @@ test "a flush gives up when the server stops, so that the rest can be stored" {
     assert waited >= 50 && waited < 20_000
 }
 
-test "a request counts when it is buffered; of one that stopped, its records do" {
+test "a request counts when it is buffered, and not at all when nothing of it was" {
     provide { Fakes, Schemas.Off } { provide { Waiting.Off, LineProtocol.Live(1_048_576) } { provide { server.Handler.OnlyWrites } {
         let after: Vec<str> = []
         for (target, body) in [
@@ -239,7 +252,7 @@ test "a request counts when it is buffered; of one that stopped, its records do"
         after.push(counted(LINE_PROTOCOL_METRICS))
         assert after == [
             "1 2 15 1 2 15 0", "2 3 36 2 3 36 0", "2 3 36 2 3 36 0", "2 3 36 2 3 36 0", "2 3 36 2 3 36 0", "2 3 36 2 3 36 0", "2 3 36 2 3 36 0",
-            "2 3 36 2 3 36 1", "2 5 36 2 5 36 2", "2 5 36 2 5 36 3", "3 6 43 3 6 43 3",
+            "2 3 36 2 3 36 1", "2 3 36 2 3 36 2", "2 3 36 2 3 36 3", "3 4 43 3 4 43 3",
         ]
     } } }
 }
@@ -451,10 +464,8 @@ test "a write that is refused takes no place, and one without a place is refused
                 // A part of the rows: the status stays, and nobody waits.
                 let part = visible_of(ask("POST", WAIT_PATH, WANTS, b"cpu v=1 1\nb time=1,v=1 1")?)
                 assert part.starts_with("400 X-Arc-Visible=false X-Arc-Visible-Reason=partial_write ")
-                let cut = visible_of(ask("POST", WAIT_PATH, WANTS, b"a v=1 1\nclosing v=1 1")?)
-                assert cut.starts_with("500 X-Arc-Visible=false X-Arc-Visible-Reason=write_stopped ")
                 // Nothing of it was written.
-                let none = ask("POST", WAIT_PATH, WANTS, b"closing v=1 1")?
+                let none = ask("POST", WAIT_PATH, WANTS, b"a v=1 1\nclosing v=1 1")?
                 assert none.status == 503 && !(none.headers.any { h => h.name.starts_with("X-Arc-Visible") })
             }
         } } }
