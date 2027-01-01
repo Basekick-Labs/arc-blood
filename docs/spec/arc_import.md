@@ -198,6 +198,12 @@ when one of them runs out of memory, as Kubernetes does with cgroup v2, a reader
   after `ingest.import_queue_timeout_ms` with the 503 of row 7b or 18 and nothing written, also for a large file whose predecessors take longer. Until then the client sees an open request.
   A wait also ends when the client closes the connection, or only its sending side, with a 503 and `Retry-After: 1`: who sends the file again would have its rows twice. **[diff]**
 - What the import has read and not written yet is outside of this memory, as with CSV.
+- **Uploads that wait outside. [diff]** All large uploads together may take an eighth of the memory of the machine or container, 64 MB at least and 1 GB at most; the log names it at the start as `large_uploads_at_once_bytes`. An upload above 1 MB that has
+  no room beside the others is not read until it has (server.md, section 6a). It waits for at most `ingest.import_queue_timeout_ms` plus `server.read_timeout`, 60 s by default, because the upload before it has to arrive first; twice the former when the latter is 0. Then
+  it gets a 503 with `X-Arc-Ingest-Refused: import_queue` and `Retry-After: 5`, and nothing is written. The wait for the turn to import comes after that, with its own limit, so the two together are longer than the 30 s of Go Arc: up to 60 s until the upload is read, and 30 s for each wait after it. Clients and proxies with a limit
+  of 60 s may give up first. Send a `Content-Length`: without one an upload takes the room of the largest allowed.
+- A Parquet upload gives its room back once the file is on the disk for its reader, when it is read alone. CSV, line protocol and TLE hold it until the import ends.
+- Where `server.read_timeout` was raised for slow lines, large uploads that came in side by side may come one after the other now, and some get the 503.
 - Each import has a directory `<database.temp_directory>/import/<random>`, mode 0700, with the upload, mode 0600, and what DuckDB puts on the disk. It is removed when the import
   ends. What a killed server left there is removed at the next start, once it is a minute old. A server holds a lock on `.reader.lock` in each directory that it uses, so another one with the same temporary directory leaves it alone.
 - The process inherits standard input, output and error, and nothing else of the server: no socket, no database, no log, no file of the storage. Of the environment it gets only

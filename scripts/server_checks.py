@@ -622,10 +622,10 @@ def room():
     mb = 1 << 20
     s = Server(workers=4, read=6000)
 
-    def post(ms, size, sent=None, extra=""):
+    def post(ms, size, sent=None, extra="", path="/hold"):
         """A request with a body of `size`, of which only `sent` bytes go out."""
         c = Client(s.port)
-        c.send(f"POST /hold/{ms} HTTP/1.1\r\nHost: x\r\nContent-Length: {size}\r\n{extra}\r\n".encode())
+        c.send(f"POST {path}/{ms} HTTP/1.1\r\nHost: x\r\nContent-Length: {size}\r\n{extra}\r\n".encode())
         threading.Thread(target=push, args=(c, size if sent is None else sent), daemon=True).start()
         return c
 
@@ -665,6 +665,14 @@ def room():
     ok("no room in time", got[:2] == (503, b"no room") and 1.8 < got[2] < 3, got)
     ok("the one that had it", took(first)[0] == 200)
     free("after a refusal")
+    # Who may not use the route neither waits nor gets a place.
+    first = post(900, 4 * mb)
+    time.sleep(0.2)
+    got = [took(post(0, 2 * mb, 0, extra, "/held")) for extra in ("", "X-Api-Key: bad\r\n")]
+    ok("refused before the line", [g[0] for g in got] == [401] * 2 and max(g[2] for g in got) < 0.5, got)
+    took(first)
+    c = post(0, 4 * mb, mb, "", "/held")
+    ok("and without a place", took(post(0, 4 * mb, None, "X-Api-Key: good\r\n", "/held"))[0] == 200 and took(c)[0] == 401)
     # Nothing else waits for them, and workers stay free.
     first = post(1200, 4 * mb)
     time.sleep(0.2)
