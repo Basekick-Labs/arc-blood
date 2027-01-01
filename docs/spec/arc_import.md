@@ -268,14 +268,15 @@ writes, with glibc's own number of heaps.
 **After large imports** it is different: nearly all that the server keeps then is free. After five imports of a Parquet file of 12 MB, 300,000 rows
 and 300 text columns it had 2.5 GB, of which 0.2 GB were in use. So on Linux with glibc the server calls `malloc_trim` 2 seconds after
 the last import of an upload of 1 MB or more, and every 10 seconds while such imports follow each other. The log has a line of level debug for each call. A
-call takes up to 200 ms and goes from heap to heap, so a write waits only for its own. Writes beside five imports, on 4 processors:
+call takes up to 235 ms and goes from heap to heap, so a write waits only for its own. Writes beside five imports of each of three files, on 4 processors, two runs:
 
 | Writes | Around a call: 99 %, most | At other times: 99 %, most |
 |---|---|---|
-| 50 rows of line protocol | 3 to 5 ms, 46 ms | 3 to 4 ms, 145 ms |
-| 5,000 rows of MessagePack | 23 to 24 ms, 44 ms | 7 to 19 ms, 120 ms |
+| 50 rows of line protocol | 3 to 6 ms, 95 ms | 3 to 5 ms, 287 ms |
+| 5,000 rows of MessagePack | 10 to 62 ms, 92 ms | 7 to 20 ms, 267 ms |
 
-With numbers in a Parquet file of 313 MB some writes of both kinds took a second, at all times: storage had too much to take ([ingest.md](ingest.md)).
+Not in the table: in one of the runs, beside a Parquet file of 313 MB, some writes of both kinds took one second, around a call and at other times. The other run had
+none. The cause is open.
 On macOS nothing is given back, and the process stays at its highest size.
 
 Three clients that upload 313 MB of Parquet, 275 MB of CSV and the 12 MB file in turn, one import at a time, 60 seconds in a container of 8 GB,
