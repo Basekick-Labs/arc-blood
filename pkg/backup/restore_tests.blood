@@ -420,6 +420,98 @@ test "each mode leaves the columns that the files have" {
     }
 }
 
+test "columns of the files that come are not hidden by a schema file that lacks them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, duckdb.Native } {
+        let (x, mem) = (", 1.5::DOUBLE AS x", "s/mem/2026/03/01/10/m.parquet")
+        // `columns` of the file that comes, next to `time` and `v`. The anchor knows `u` and `v`. `where`: who has it, here and in the backup;
+        // `open`: here, and it is not complete.
+        for (what, columns, mode, where, want) in [
+            ("nothing new", "", Mode.Merge, "both", "u v, complete true, as before"), ("one is new", x.clone(), .Merge, "both", "u v x, complete true"), ("one is new", x.clone(), .Append, "both", "u v x, complete true"),
+            ("one is new", x.clone(), .Merge, "no other files", "u v x, complete true"), ("one is new", x.clone(), .Merge, "open", "u v x, complete false"),
+            ("one is new", x.clone(), .Merge, "here", "u v x, complete false"), ("one is new", x.clone(), .Merge, "nobody", "none"),
+            // No schema file can have this type.
+            ("unsigned", ", 1::UBIGINT AS x", .Merge, "both", "u v, complete false"), ("unsigned, and the anchor has it", ", 1::UBIGINT AS u", .Merge, "both", "u v, complete true, as before"),
+            ("no Parquet file", "", .Append, "both", "u v, complete false"),
+            // Exactly the backup's.
+            ("one is new", x.clone(), .Replace, "both", "u v, complete true, as before"),
+        ] {
+            let tmp = std.test.TempDir.with_prefix("arc-restore-")?
+            defer tmp.close() ?? ()
+            let dir = tmp.path().clone()
+            let db = duckdb.open()?
+            defer duckdb.close(db)
+            provide { storage.Storage.Local(two_stores(dir)) } {
+                provide { ingest.FlushStore.Hot, ingest.Schemas.Live(true) } { store_columns(["u", "v"]) }
+                let before = storage.Storage.read(.Hot, ANCHOR)?
+                for key in ["_schema/s/mem.parquet", ANCHOR] { if key != ANCHOR || where != "here" && where != "nobody" { storage.Storage.write(STORE, "$RID/data/$key", before)? } }
+                storage.Storage.write(.Hot, "_schema/s/mem.parquet", before)?
+                write_times(db, "$dir/b/$RID/data/$F", "SELECT TIMESTAMP '2026-03-01 10:00:00' AS time, 1::DOUBLE AS v$columns")?
+                write_rows(db, "$dir/b/$RID/data/$mem", 1, 1)?
+                write_rows(db, "$dir/data/s/mem/2026/03/01/10/n.parquet", 7, 7)?
+                if what == "no Parquet file" { std.sys.Fs.write("$dir/b/$RID/data/$F", b"no".to_vec())? }
+                if where != "no other files" { write_rows(db, "$dir/data/s/cpu/2026/03/01/10/n.parquet", 7, 7)? }
+                if where == "nobody" || where == "open" { storage.Storage.delete(.Hot, ANCHOR)? }
+                // With files there and no anchor, it does not know whether these are all.
+                if where == "open" { provide { ingest.FlushStore.Hot, ingest.Schemas.Live(true) } { store_columns(["u", "v"]) } }
+                finish_backup()?
+                provide {
+                    compaction.FileLocks.Live(""), compaction.OpenJobs.Live, compaction.Readers.Live(std.time.seconds(5)), UnpublishedRuns.None, QueryRuns.Off, Operations.Live, Exports.Off,
+                    ingest.FlushStore.Hot, ingest.Schemas.Live(true), ingest.FlushEvents.Ignore, storage.NameTime.Live, wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}),
+                } {
+                    compaction.OpenJobs.let_queries_read()
+                    let said = restore_mode(db, mode)
+                    let now = match try storage.Storage.read(.Hot, ANCHOR) {
+                        .Ok(after) => {
+                            let names = (ingest.anchor_columns(after) ?? []).map { c => c.0.clone() }
+                            names.sort()
+                            "${std.text.join(names, " ")}, complete ${ingest.says_complete(after)}${if after == before { ", as before" } else { "" }}"
+                        }
+                        .Err(_) => "none"
+                    }
+                    assert "$what $mode $where: $now" == "$what $mode $where: $want"
+                    assert "$what $mode $where: $said".starts_with("$what $mode $where: +2 ")
+                    // The other table has nothing to do with it.
+                    assert storage.Storage.read(.Hot, "_schema/s/mem.parquet")? == before && nothing_is_left()
+                }
+            }
+        }
+    }
+}
+
+test "columns are known of a table that gets its schema file while the restore copies, and also after a file could not be read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, duckdb.Native } {
+        let tmp = std.test.TempDir.with_prefix("arc-restore-")?
+        defer tmp.close() ?? ()
+        let dir = tmp.path().clone()
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        provide { storage.Storage.Local(two_stores(dir)) } {
+            std.sys.Fs.make_dir_all("$dir/data/s/cpu")?
+            let path = "$dir/b/$RID/data/$F"
+            write_times(db, path, "SELECT TIMESTAMP '2026-03-01 10:00:00' AS time, 1::DOUBLE AS v, 2::DOUBLE AS x")?
+            finish_backup()?
+            let looked = new_looked()
+            let held = read_backup(RID, .Merge, { || .None })?
+            let w = compare_now(db, held, .Merge, mut looked, { || .None })?
+            let good = std.sys.Fs.read(path)?
+            std.sys.Fs.write(path, b"no".to_vec())?
+            learn_columns(RID, w, .Merge, mut looked, { || .None })?
+            assert looked.learned.is_empty()
+            std.sys.Fs.write(path, good)?
+            learn_columns(RID, w, .Merge, mut looked, { || .None })?
+            // It is read once.
+            std.sys.Fs.remove(path)?
+            learn_columns(RID, w, .Merge, mut looked, { || .None })?
+            provide { ingest.FlushStore.Hot, ingest.Schemas.Live(true) } { store_columns(["v"]) }
+            let (extras, gone) = plan_anchors(RID, w, .Merge, looked)?
+            assert extras.len() == 1 && gone.is_empty()
+            let names = (ingest.anchor_columns(extras[0].body) ?? []).map { c => c.0.clone() }
+            names.sort()
+            assert "${extras[0].key} ${std.text.join(names, " ")}" == "$ANCHOR v x"
+        }
+    }
+}
+
 /// An export that runs until `free`. What is asked of it is noted in `said`, with whether somebody has the hold then.
 layer Exporting(free: bool, move said: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Exports needs { compaction.FileLocks, compaction.OpenJobs } {
     fn pause(_limit: std.time.Duration) -> bool {
