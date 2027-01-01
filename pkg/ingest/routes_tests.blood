@@ -28,6 +28,7 @@ priv layer Buffer.Fake: Buffer {
     fn finish_import(move i: Import, _budget_ns: u64) fails { FlushError } { i.end_for_test() }
     fn buffered_bytes() -> u64 { 0 }
     fn taken_bytes() -> u64 { 0 }
+    fn turns_away() -> bool { false }
     fn close(_budget_ns: u64) -> bool { true }
     fn stats() -> BufferStats { BufferStats {} }
     fn worker_count() -> u64 { 0 }
@@ -45,7 +46,7 @@ priv layer server.Handler.OnlyWrites: server.Handler needs { LineProtocol } {
     fn handle_inline(mut _req: server.Request) -> server.Response { server.Response.empty(500) }
 }
 
-priv layer Fakes = { arc_metrics.Metrics.Live, std.tasks.PoolTasks, std.Log.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed, server.Gate.Open, Buffer.Fake, WriteStop.Never, WriteCheck.Secret }
+priv layer Fakes = { arc_metrics.Metrics.Live, std.tasks.PoolTasks, std.Log.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed, server.Gate.Open, Buffer.Fake, WriteRoom.Unlimited, WriteStop.Never, WriteCheck.Secret }
 
 @derive(Eq, Show)
 priv struct Mismatch { name: str, got: str }
@@ -201,6 +202,7 @@ priv layer Buffer.Stuck: Buffer needs { std.tasks.Tasks } {
     fn finish_import(move i: Import, _budget_ns: u64) fails { FlushError } { i.end_for_test() }
     fn buffered_bytes() -> u64 { 0 }
     fn taken_bytes() -> u64 { 0 }
+    fn turns_away() -> bool { false }
     fn close(_budget_ns: u64) -> bool { true }
     fn stats() -> BufferStats { BufferStats {} }
     fn worker_count() -> u64 { 0 }
@@ -244,7 +246,7 @@ priv layer WriteStop.Always: WriteStop { fn refuses(_source: str) -> bool { true
 
 test "a stopped write gets 503 after its own faults, and nothing of it is kept" {
     provide { arc_metrics.Metrics.Live, std.tasks.PoolTasks, std.Log.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed, server.Gate.Open, Buffer.Fake, WriteStop.Always, WriteCheck.Secret, Schemas.Off } {
-        provide { LineProtocol.Live(1_048_576) } { provide { server.Handler.OnlyWrites } {
+        provide { WriteRoom.Unlimited } { provide { LineProtocol.Live(1_048_576) } { provide { server.Handler.OnlyWrites } {
             // The buffer would refuse all of these in its own way.
             for body in ["cpu v=1 1", "closing v=1 1", "refused v=1 1"] {
                 let r = ask("POST", "/write?db=sealed", "", std.bytes.of_str(body).view_of())?
@@ -252,7 +254,7 @@ test "a stopped write gets 503 after its own faults, and nothing of it is kept" 
                 assert (std.bytes.to_str(r.body.view_of()) ?? "") == "{\"error\":\"Write rejected: write refused: the Enterprise license expired and its grace period has stopped ingestion; renew the license to resume writes (see /health license.cutoff); nothing was written\"}"
             }
             assert ask("POST", "/write?db=1bad", "", b"cpu v=1 1")?.status == 400 && ask("POST", "/write", "", b"secret v=1 1")?.status == 403 && ask("POST", "/write", "", b"")?.status == 400
-        } }
+        } } }
     }
 }
 
@@ -260,7 +262,7 @@ test "a disk that is nearly full: requests and imports get 503, and nothing of t
     let gate = std.sync.Shared.new(space.new_gate([]))
     defer space.let_go(move gate)
     provide { arc_metrics.Metrics.Live, std.tasks.PoolTasks, std.Log.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed, server.Gate.Open, Buffer.Fake, WriteStop.Never, WriteCheck.Secret, Schemas.Off } {
-        provide { Buffer.Gated(gate) } { provide { LineProtocol.Live(1_048_576) } { provide { server.Handler.OnlyWrites } {
+        provide { Buffer.Gated(gate), WriteRoom.Unlimited } { provide { LineProtocol.Live(1_048_576) } { provide { server.Handler.OnlyWrites } {
             assert ask("POST", "/write", "", b"cpu v=1 1")?.status == 204
             for (place, reason, volume) in [(space.Place.Log, "wal_disk", "WAL volume is low on free space (WAL volume disk pressure)"), (.Storage, "storage_disk", "storage volume is low on free space")] {
                 gate.with({ g => g.set(0, place) })
@@ -278,4 +280,81 @@ test "a disk that is nearly full: requests and imports get 503, and nothing of t
             assert ask("POST", "/write?db=sealed", "", b"cpu v=1 1")?.status == 503 && ask("POST", "/write", "", b"cpu v=1 1")?.status == 204
         } } }
     }
+}
+
+/// Notes what a write asks for, and refuses from `limit` bytes on.
+priv layer Narrow(asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>, limit: u64): WriteRoom {
+    fn open() -> u64 { 7 }
+    fn take(id: u64, bytes: u64, _cancel: server.Cancel) -> bool {
+        asked.with_mutex { mut a => a.push("$id takes $bytes") }
+        bytes < limit
+    }
+    fn close(id: u64) { asked.with_mutex { mut a => a.push("$id ends") } }
+}
+
+priv fn taken(asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> str { asked.with_mutex { mut a => std.text.join(std.mem.take(mut a), ", ") } }
+
+/// A gzip body that decompresses to `text`, and says that it becomes `says` bytes.
+priv fn claiming(text: [u8], says: u8) -> Vec<u8> {
+    let b = std.compress.gzip.compress(text)
+    b[b.len() - 4] = says
+    b
+}
+
+test "a write takes room before its body is decompressed, and always gives it back" {
+    let asked: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer asked.release_mutex()
+    provide { arc_metrics.Metrics.Live, std.tasks.PoolTasks, std.Log.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed, server.Gate.Open, Buffer.Fake, WriteStop.Never, WriteCheck.Secret, Schemas.Off, Narrow(asked, 60) } {
+        provide { LineProtocol.Live(1_048_576) } { provide { server.Handler.OnlyWrites } {
+            assert ask("POST", "/write", "", b"cpu v=1 1")?.status == 204 && taken(asked) == "7 takes 9, 7 takes 9, 7 ends"
+            // Refused before it is asked for anything else, and for a body that cannot be decompressed.
+            assert ask("POST", "/write?db=1bad", "", b"cpu v=1 1")?.status == 400 && taken(asked) == "7 ends"
+            assert ask("POST", "/write", "", claiming(b"cpu v=1 1", 50))?.status == 400 && taken(asked) == "7 takes 50, 7 ends"
+            // Refused by what it says, and by what it is. The second one names the size of its last member only.
+            let long = std.compress.gzip.compress(std.bytes.of_str("#".repeat(70)))
+            let two = long.clone()
+            two.push_bytes(std.compress.gzip.compress(b"\ncpu v=1 1"))
+            let first = "7 takes ${two.len()}, 7 takes 80, 7 ends"
+            assert two.len() < 60
+            for (body, want) in [(move long, "7 takes 70, 7 ends"), (move two, first)] {
+                let r = ask("POST", "/write", "", body)?
+                assert r.status == 503 && r.headers.contains(server.Header { name: "Retry-After", value: "1" }) && r.headers.contains(server.Header { name: "X-Arc-Ingest-Refused", value: "write_bytes_in_flight" })
+                assert (std.bytes.to_str(r.body.view_of()) ?? "") == "{\"error\":\"Write rejected (retry): write refused: the write bodies being parsed on this node reached ingest.max_write_bytes_in_flight and stayed there for ingest.write_admission_wait_ms; nothing was written, retry\"}"
+                assert taken(asked) == want
+            }
+            let s = std.bytes.to_str(ask("GET", "/api/v1/write/line-protocol/stats", "", b"")?.body.view_of())?
+            assert s.contains("\"total_errors\":4,\"total_records\":1,\"total_requests\":5")
+        } }
+    }
+}
+
+test "a write that the license refuses takes no room" {
+    let asked: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer asked.release_mutex()
+    provide { arc_metrics.Metrics.Live, std.tasks.PoolTasks, std.Log.Null, std.sys.Random.Fixed, std.sys.Clock.Fixed, server.Gate.Open, Buffer.Fake, WriteStop.Always, WriteCheck.Secret, Schemas.Off, Narrow(asked, 60) } {
+        // The license comes before the buffer.
+        provide { Buffer.FullUp } { provide { LineProtocol.Live(1_048_576) } { provide { server.Handler.OnlyWrites } {
+            // Before its own faults, unlike without a limit.
+            let r = ask("POST", "/write", "", b"")?
+            assert r.status == 503 && r.headers.contains(server.Header { name: "X-Arc-Ingest-Refused", value: "license_grace" }) && taken(asked) == "7 ends"
+        } } }
+    }
+}
+
+priv layer Buffer.FullUp: Buffer needs { Buffer } {
+    fn turns_away() -> bool { true }
+    ..
+}
+
+test "a full buffer refuses a write before it takes room, if room is limited" {
+    let asked: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer asked.release_mutex()
+    provide { Fakes, Schemas.Off } { provide { Buffer.FullUp, Narrow(asked, 60) } { provide { LineProtocol.Live(1_048_576) } { provide { server.Handler.OnlyWrites } {
+        let r = ask("POST", "/write", "", b"")?
+        assert r.status == 503 && r.headers.contains(server.Header { name: "X-Arc-Ingest-Refused", value: "buffer_full" }) && r.headers.contains(server.Header { name: "Retry-After", value: "5" }) && taken(asked) == "7 ends"
+    } } } }
+    provide { Fakes, Schemas.Off } { provide { Buffer.FullUp } { provide { LineProtocol.Live(1_048_576) } { provide { server.Handler.OnlyWrites } {
+        // Without a limit only the write itself asks the buffer.
+        assert ask("POST", "/write", "", b"")?.status == 400
+    } } } }
 }
