@@ -189,9 +189,15 @@ when one of them runs out of memory, as Kubernetes does with cgroup v2, a reader
   or the license allows only one for queries.
 - Its memory comes out of `database.memory_limit`: a quarter of it, at most 512 MB, and queries get the rest from the start. Without that setting it is an eighth of what DuckDB
   takes for queries, at most 512 MB. The log names both values at the start, how many readers there may be, and what each may use.
-- As many files are read at once as imports may write at once (`ingest.import_write_concurrency`), but no more than there are 128 MB for each, and at least one. They share the
-  memory evenly: with four, each has a quarter, whether the others run or not. With the default of one import at a time it has all of it. The check of a file counts, the wait for the store does not.
-  Rows that are read and not written yet are outside of it, as with CSV.
+- As many files are read at once as imports may write at once (`ingest.import_write_concurrency`), but no more than there are 128 MB for each, and at least one. Each gets an
+  equal part of the memory, whether the others run or not, so all of them together never get more than it. With the default of one import at a time it has all of it.
+- A file that needs more than its part is read again alone, with all of the memory, as long as none of its rows is written. So it is refused for its size (413) only when it would
+  be refused as the only one. That is so when DuckDB says that its memory is used up, or when 45 MB, 0.12 MB for each column and 4.5 times the largest text of 2,048 rows are more
+  than its part: the process holds that beside what DuckDB counts.
+- Who comes first is served first, for a reader and then for the turn to write. An import that waits to read alone lets the readers before it end, and nobody behind it starts. Each wait ends
+  after `ingest.import_queue_timeout_ms` with the 503 of row 7b or 18 and nothing written, also for a large file whose predecessors take longer. Until then the client sees an open request.
+  A wait also ends when the client closes the connection: who sends the file again would have its rows twice. **[diff]**
+- What the import has read and not written yet is outside of this memory, as with CSV.
 - Each import has a directory `<database.temp_directory>/import/<random>`, mode 0700, with the upload, mode 0600, and what DuckDB puts on the disk. It is removed when the import
   ends. What a killed server left there is removed at the next start, once it is a minute old. A server holds a lock on `.reader.lock` in each directory that it uses, so another one with the same temporary directory leaves it alone.
 - The process inherits standard input, output and error, and nothing else of the server: no socket, no database, no log, no file of the storage. Of the environment it gets only
@@ -279,7 +285,7 @@ holds binary values, and a spelling of a measurement that the storage cannot tak
 - A fractional time beyond the range of 64-bit microseconds is stored as the nearest end of it.
 - TLE: a measurement whose name the storage cannot take beside a stored one is refused with 400 and the reason alone.
 - A batch that the log refuses gets no `X-Arc-Ingest-Refused`. An import that is refused at its start has it, for the same reasons as other writes: `buffer_full`, `wal_disk`, `storage_disk`.
-- Parquet: these are refused before a row is written: a value larger than 32 MB (400); up to 2,048 rows in a row that hold more than 128 MB, or than an import may use if that is less, but at least 32 MB (413), where a number counts 8 bytes and a UUID 36; a footer over 32 MB, or more than 200,000 column chunks (413); a page, a dictionary or a number of columns that needs more memory than an import may use (413; 503 with `Retry-After: 5` while another import runs); more than an hour for one reading (413).
+- Parquet: these are refused before a row is written: a value larger than 32 MB (400); up to 2,048 rows in a row that hold more than 128 MB, or than an import may use if that is less, but at least 32 MB (413), where a number counts 8 bytes and a UUID 36; a footer over 32 MB, or more than 200,000 column chunks (413); a page, a dictionary or a number of columns that needs more memory than an import may use (413, only when it is so alone with all of the memory); more than an hour for one reading (413).
 - Parquet: unsigned integers above 2^63-1 (400), and timestamps that microseconds can't hold (422, or 400 for nanoseconds with a zone), are refused, and so is text that is not valid UTF-8 (422).
 - Parquet: large text, text with a dictionary and durations are accepted. Nested types are named without what they hold: `list`, `map`, `struct`.
 - **Decimals**: `ingest.decimal_columns` counts for every format, and so does a column that is stored as DECIMAL without a setting. Every value is checked before the first row is written.
