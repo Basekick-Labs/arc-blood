@@ -280,16 +280,16 @@ service Export {
 
 ### The status **[diff]**
 
-`GET /api/v1/iceberg/status`, which Go does not have, and only while the export is on. It needs a token that may read, and shows only the tables that this token may read; `status` and `count` are about these too. It reads nothing from the disk.
+`GET /api/v1/iceberg/status`, which Go does not have, and only while the export is on. It needs a token that may read, and shows only the tables that this token may read; `status` and `count` are about these too. `complete` and `paused` are about the whole export. It reads nothing from the disk.
 
 ```json
 {"status":"waiting","complete":true,"paused":false,"tables":[{"database":"db","measurement":"cpu","iceberg_namespace":"arc_db","state":"waiting","since":"2027-01-01T06:00:00Z",
  "exported":true,"names_replaced_files":false,"files_left_out":0,"failures":0,"days_waiting":1,"waiting":[{"day":"2026-12-31"}]}],"count":1,"time":"2027-01-01T06:10:00Z"}
 ```
 
-- `state` of a table: `ok`; `waiting`, when some days are as before and everything else is published (`waiting` names up to 100 of them, `day` null for files that are on no single day; `days_waiting` counts all); `failing`, when the last pass failed; `pending`, when no pass has looked at it since the start. `since` is for `waiting` and `failing`.
+- `state` of a table: `ok`; `behind`, while it has more new files than one commit takes and the next commits follow; `waiting`, when some days are as before and everything else is published (`waiting` names up to 100 of them, and up to 1,000 in the whole answer, `day` null for files that are on no single day; `days_waiting` counts all); `failing`, when the last pass failed; `dropping`, while its database is deleted, which can go on after the answer to the delete; `pending`, when no pass has looked at it since the start or since a restore. `since` is for `behind`, `waiting` and `failing`. New files that no pass has seen yet do not show here.
 - `missing_files_since` is there while the published version names files that are gone: queries of other engines can fail until the next version. It survives a restart. `names_replaced_files` says that the version still has rows which Arc's queries do not have any more.
-- `status` is the worst of all: `failing`, also with `missing_files_since`; `paused` during a restore; `starting`, until all tables are known and each had a pass; `waiting`; `ok`.
+- `status` is the worst of all: `failing`, also with `missing_files_since`; `paused` during a restore; `waiting`; `behind`; `starting`, until all tables are known and each had a pass; `ok`. While the directory of any database cannot be listed after a start, `complete` stays false for everybody, and the log names that database.
 - `exported` says whether there is a table, null when that is not known.
 - Administrators also get `warehouse` and the texts of the errors, which have paths of the disk in them.
 - 503 when the rights of the token cannot be read.
