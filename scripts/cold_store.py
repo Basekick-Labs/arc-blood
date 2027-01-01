@@ -163,6 +163,30 @@ proxy.mode = 'pass'; until('the cold rows', lambda: query(count('far'))[0] == 20
 proxy.mode = 'silent'; threading.Thread(target=lambda: rows_or_end(count('far')), daemon=True).start()
 time.sleep(1); stop(45); print('ok: the store goes away and comes back')
 
+# DuckDB asks once for size and ETag of an object, and not in each query, also in one that reads files on the disk too.
+def asked(what):
+    """The methods of the requests for data files during this."""
+    before = len(proxy.paths); what(); return sorted({p.split(' ')[0] for p in proxy.paths[before:] if '.parquet' in p})
+proxy.mode = 'pass'
+def far_object(n): return '/%s/%s/k/far/%s-abcd1234.parquet' % (BUCKET, PREFIX, far_keys[n][:-len('.parquet')])
+far_keys = [e['key'] for e in json.load(open(data + '/_arc_tiering/files/k/far.json'))['files']]; was = [store.call('GET', far_object(n))[1] for n in (0, 1)]
+for cache in ('true', 'false'):
+    start({**cold, **fixed, 'ARC_DATABASE_EXTERNAL_FILE_CACHE': cache}); first, again = asked(whole), asked(whole)
+    assert 'HEAD' in first and again == ([] if cache == 'true' else ['GET']), (cache, first, again)
+    # What somebody does by hand to an object goes unnoticed while DuckDB has the parts in memory. Without that it is an error, and then right.
+    assert store.call('PUT', far_object(0), was[1])[0] == 200
+    if cache == 'true': whole()
+    else: without(tables=('far',)); assert rows(count('far')) == [[6, 5, 16]]
+    assert store.call('DELETE', far_object(0))[0] == 204
+    if cache == 'true': whole()
+    else: without(tables=('far',), why='a file of this table is missing in cold storage')
+    assert rows(count('both')) == ALL and store.call('PUT', far_object(0), was[0])[0] == 200
+    until('the object', lambda: query(count('far'))[0] == 200); whole(); stop()
+# The next start knows nothing of it.
+assert store.call('DELETE', far_object(0))[0] == 204; start({**cold, **fixed}); without(tables=('far',), why='a file of this table is missing in cold storage')
+assert store.call('PUT', far_object(0), was[0])[0] == 200; until('the object', lambda: query(count('far'))[0] == 200); whole(); stop()
+print('ok: a query that is repeated asks for no object again')
+
 for mode in ('refuse', 'silent'):
     proxy.mode = mode; took = start({**cold, **fixed, **tiering}); assert took < 8, took; without(40, tables=('far',)); stop(45); print('ok: a start in %.1f s with a store that is %s' % (took, mode))
 proxy.mode = 'pass'
