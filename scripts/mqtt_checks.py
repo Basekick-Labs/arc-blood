@@ -371,7 +371,7 @@ def secured():
         ok(f"TLS, {name}: refused with the reason", "Ended error=[" in s and "error=[]" not in s and why in s, s)
     ok("the end", p.quit(), p.lines[-3:])
     # Now the whole log is there.
-    ok("no password in what it logs", p.logged("TLS") + p.logged("MQTT") > 0 and p.logged("secret99") == 0 and p.logged("pa ss") == 0, p.lines)
+    ok("no password in what it logs", p.logged("MQTT connection failed") == 5 and not any(p.logged(x) for x in ("secret99", "pa ss", "pa%20ss")), p.lines)
 
 
 def accidents():
@@ -410,7 +410,7 @@ def accidents():
     ok("its connection is closed", True)
     b.accept(session=0)
     s = p.until("b", "Connected")
-    ok("but it is when the broker has no session", "waiting=[]" in s and "failed=1" in s and p.told("has lost its session"), s)
+    ok("but it is when the broker has no session", "waiting=[]" in s and "failed=1" in s and p.told("has lost its session"), (s, p.lines))
 
     # Its connection ends during the first attempt to store it, and there is no room for those that wait.
     p.flag("slower")
@@ -737,7 +737,7 @@ def away():
     b.publish("left/x", *[str(i) for i in range(50)])
     ok("messages for a topic that was removed do not hold up the others", p.got(*[str(i) for i in range(50)]), len(p.stored()))
     s = p.until("less", "failed=60")
-    ok("they count as failed", "failed=60" in s and p.told("does not have this topic"), s)
+    ok("they count as failed", "failed=60" in s and p.told("does not have this topic"), (s, p.lines))
     p.quit()
 
     # Somebody stops it while a message is being written, and then the server stops.
@@ -785,7 +785,9 @@ def away():
             p.p.wait(20)
         except subprocess.TimeoutExpired:
             pass
-        ok("but waits five seconds at most", 4 < time.time() - begun < 8 and not p.stored(), (time.time() - begun, p.stored()))
+        took = time.time() - begun
+        p.wait(lambda: "ended" in p.lines, 2)
+        ok("but waits five seconds at most", 4 < took < 8 and not p.stored(), (took, p.stored()))
 
     # The write in hand takes longer than that, and more messages wait unread behind it.
     p, f = Probe("pf"), Fake()
