@@ -19,8 +19,10 @@ with socket.socket() as s:
     s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]
 env = {k: v for k, v in os.environ.items() if not k.startswith('ARC_')}
 # One megabyte is kept free, so the gate closes only when the disk is really full.
+# With this memory the big query puts about 43 MB on the disk, more than it finds there later. With 50 MB it fails for want of
+# memory now and then, so 64 MB was too close to that.
 env.update(ARC_TELEMETRY_ENABLED='false', ARC_AUTH_ENABLED='false', ARC_SERVER_HOST='127.0.0.1', ARC_SERVER_PORT=str(port), ARC_STORAGE_LOCAL_PATH=d + '/data',
-           ARC_AUTH_DB_PATH=d + '/arc.db', ARC_RETENTION_DB_PATH=d + '/arc.db', ARC_CONTINUOUS_QUERY_DB_PATH=d + '/arc.db', ARC_DATABASE_TEMP_DIRECTORY=d + '/spill', ARC_DATABASE_MEMORY_LIMIT='64MB',
+           ARC_AUTH_DB_PATH=d + '/arc.db', ARC_RETENTION_DB_PATH=d + '/arc.db', ARC_CONTINUOUS_QUERY_DB_PATH=d + '/arc.db', ARC_DATABASE_TEMP_DIRECTORY=d + '/spill', ARC_DATABASE_MEMORY_LIMIT='96MB',
            ARC_WAL_ENABLED='true', ARC_WAL_ACK_MODE='durable', ARC_WAL_DIRECTORY=d + '/wal', ARC_WAL_DISK_MIN_FREE_MB='1', ARC_DELETE_ENABLED='true', ARC_COMPACTION_ENABLED='false')
 p = subprocess.Popen([BIN], cwd=d, env=env, stdout=open(logname, 'wb'), stderr=subprocess.STDOUT)
 

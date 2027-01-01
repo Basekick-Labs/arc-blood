@@ -54,7 +54,7 @@ SETTINGS = {
     "ingest.compression": "snappy", "ingest.use_dictionary": "false", "ingest.write_statistics": "true", "ingest.data_page_version": "1.0", "ingest.max_row_group_rows": "524288",
     "ingest.import_write_concurrency": "4", "ingest.max_import_size": "4GB", "server.max_payload_size": "4GB",
     "wal.sync_mode": "fdatasync", "wal.ack_mode": "durable",
-    # The port does not have it, so Go Arc does without. No query here asks for the last minutes.
+    # Each has its own way for it, so both do without. No query here asks for the last minutes.
     "query.file_time_pruning": "false", "query.enable_s3_cache": "false",
     "compaction.enabled": "false", "backup.enabled": "false", "retention.enabled": "false", "continuous_query.enabled": "false", "audit_log.enabled": "false",
 }
