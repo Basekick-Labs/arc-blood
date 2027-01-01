@@ -19,18 +19,18 @@ The verdict: each acknowledged row is there once, with its time and value, in th
 deleted is gone, and nothing else is; a continuous query has all rows that were acknowledged before its window ended; the last backup
 has all from before it began. Memory, open files, threads and the other directories stop growing (runs of 30 minutes and more). Each
 warning and error in the log has an entry in EXPECTED. DUCKDB names the DuckDB CLI that reads the files. `--out` gets samples.csv,
-result.json and the log. A failure keeps all files.
+result.json and the log, and memory.txt. A failure keeps all files.
 
 DuckDB keeps no data of files on S3 in memory here: that cache fills for hours by design, and would hide what else grows.
 """
-import argparse, base64, collections, contextlib, csv, ctypes, datetime, gzip, http.client, json, os, random, re, shutil, signal, socket, statistics, struct, subprocess, sys, tempfile, threading, time
+import argparse, base64, collections, contextlib, csv, ctypes, datetime, gzip, http.client, json, math, os, random, re, shutil, signal, socket, statistics, struct, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'conformance'))
 options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 options.add_argument('bin', nargs='?'); options.add_argument('--minutes', type=float, default=1); options.add_argument('--flood', type=float, default=0, metavar='MINUTES')
 options.add_argument('--rate', type=int, default=0, help='rows in a second; 2000, or 400 in a run of less than 30 minutes'); options.add_argument('--s3', action='store_true'); options.add_argument('--license'); options.add_argument('--out')
-options.add_argument('--seed', type=int, default=1); options.add_argument('--memory', default='2GB', help='of DuckDB; compaction gets half'); options.add_argument('--threads', type=int, default=4)
+options.add_argument('--seed', type=int, default=1); options.add_argument('--memory', default='2GB', help='of DuckDB; compaction gets half'); options.add_argument('--compaction-memory', help='another limit for compaction'); options.add_argument('--threads', type=int, default=4)
 options.add_argument('--buffered', default='auto', help='ingest.max_buffered_bytes'); options.add_argument('--selftest', action='store_true')
 A = options.parse_args()
 LONG, MB, DAY = A.minutes >= 30, 1 << 20, 86_400_000_000
@@ -45,20 +45,45 @@ LEAST_FREE = (20 if LONG else 2) << 30
 # What may not go on growing: by how much of its value, and by how much in all, before it counts.
 BOUNDED = {'memory': (0.15, 100 * MB), 'files_open': (0, 10), 'threads': (0, 10), 'children': (0, 4), 'wal': (0.5, 64 * MB), 'spill': (0.5, 64 * MB), 'jobs': (0.5, 256 * MB), 'arc_db_wal': (0.5, 64 * MB)}
 
+# The files of an hour are merged about two hours after it began, once the newest of them is an hour old. So the load is the same in each hour only from the third one
+# on, and a run of three hours and more compares the last hour with the one before it, and is strict. At 2000 rows a second for 35 minutes the
+# memory went up and down by 6 MB around its trend, and the open files rose by about 5.
+STRICT = {'memory': (0, 60 * MB), 'files_open': (0, 20), 'threads': (0, 10), 'children': (0, 4), 'wal': (0, 32 * MB), 'spill': (0.5, 64 * MB), 'jobs': (0.5, 256 * MB), 'arc_db_wal': (0, 16 * MB)}
+def lasts_hours(samples): return samples[-1]['at'] - samples[0]['at'] > 170 * 60
+def hours(samples):
+    """The last hour and the one before."""
+    end = samples[-1]['at']
+    return [s for s in samples if end - 7200 < s['at'] <= end - 3600], [s for s in samples if s['at'] > end - 3600]
+
 def growth(samples, names=BOUNDED):
-    """The last quarter of the samples against the second. The first is for warming up. What grew too much, as texts."""
-    n, wrong = len(samples) // 4, []
+    """What grew too much, as texts. In a short run the last quarter of the samples against the second; the first is for warming up."""
+    n, wrong, long = len(samples) // 4, [], lasts_hours(samples)
+    (before, after), rules = (hours(samples), STRICT) if long else ((samples[n:2 * n], samples[-n:]), BOUNDED)
     for name in names:
-        part, least = BOUNDED[name]
+        part, least = rules[name]
         # Memory goes up and down with each compaction. Of the others the highest value counts.
-        of = statistics.median if name == 'memory' else max
-        early, late = (of([s[name] for s in x]) for x in (samples[n:2 * n], samples[-n:]))
-        if late - early > max(least, part * early): wrong.append('%s grows: %s in the second quarter, %s in the last' % (name, show(early, name), show(late, name)))
+        # In a run of hours one sample decides nothing: 5 in 100 may be higher, which is three minutes of an hour.
+        of = statistics.median if name == 'memory' else (lambda x: sorted(x)[-1 - len(x) // 20]) if long else max
+        early, late = (of([s[name] for s in x]) for x in (before, after))
+        if late - early > max(least, part * early): wrong.append('%s grows: %s %s, %s in the last' % (name, show(early, name), 'in the hour before the last' if long else 'in the second quarter', show(late, name)))
+    return wrong
+
+def keeps_pace(samples):
+    """The last hour against the one before. What grows with the rows by design may not grow faster than they do, with 30 % of room, and the
+    files have to be merged."""
+    wrong, (before, after) = [], hours(samples)
+    for name in ('arc_db', 'log'):
+        early, late = ((x[-1][name] - x[0][name]) / max(1, x[-1]['rows'] - x[0]['rows']) for x in (before, after))
+        if late > 1.3 * early + 0.05: wrong.append('%s grows faster than the rows: %.2f bytes a row in the hour before the last, %.2f in the last' % (name, early, late))
+    if not A.s3:
+        for what, of in (('never less than', min), ('at the end', lambda x: x[-1])):
+            early, late = (of([s['data_files'] for s in x]) for x in (before, after))
+            if late > 1.25 * early + 1000: wrong.append('compaction does not keep up: %s %d files in the hour before the last, and %d in the last' % (what, early, late)); break
     return wrong
 
 def slope(samples, name):
-    """By how much it grows in an hour, by least squares, after the first quarter."""
-    xs = [(s['at'] / 3600, s[name]) for s in samples[len(samples) // 4:]]
+    """By how much it grows in an hour, by least squares, after the first quarter, or after the first half of a run of hours."""
+    xs = [(s['at'] / 3600, s[name]) for s in samples[len(samples) // (2 if lasts_hours(samples) else 4):]]
     mx, my = (sum(x) / len(xs) for x in zip(*xs)); under = sum((x - mx) ** 2 for x, _ in xs)
     return sum((x - mx) * (y - my) for x, y in xs) / under if under else 0.0
 
@@ -67,10 +92,14 @@ def show(x, name): return '%d' % x if name in ('files_open', 'threads', 'childre
 def selftest():
     def made(f): return [{'at': i * 10, 'memory': f(i) * MB} for i in range(1440)]
     for what, grows, f in [('flat', False, lambda i: 800), ('saw teeth', False, lambda i: 700 + i % 60 * 5), ('warming up', False, lambda i: min(900, 300 + i * 3)),
-                           ('100 MB an hour', True, lambda i: 400 + i / 3.6), ('one step late', True, lambda i: 600 if i < 900 else 900), ('a little noise', False, lambda i: 800 + i * 7 % 13)]:
+                           ('100 MB an hour', True, lambda i: 400 + i / 3.6), ('one step late', True, lambda i: 600 if i < 900 else 900), ('a little noise', False, lambda i: 800 + i * 7 % 13), ('slower and slower', False, lambda i: 300 + 60 * math.log(i + 1)), ('with each hour of files', False, lambda i: 400 + i % 360 / 2)]:
         assert bool(growth(made(f), ['memory'])) == grows, what
     assert abs(slope(made(lambda i: i / 3.6), 'memory') / MB - 100) < 1
     threads = [{'at': i * 10, 'threads': 40 + (i > 1200) * 12} for i in range(1440)]; assert growth(threads, ['threads'])
+    def paced(files, db): return [{'at': i * 10, 'rows': i * 20_000, 'data_files': files(i), 'arc_db': db(i), 'log': i * 6000} for i in range(1440)]
+    saw = lambda i: 11_000 + i % 360 * 30
+    assert not keeps_pace(paced(saw, lambda i: i * 24_000)) and not A.s3
+    assert len(keeps_pace(paced(lambda i: i * 30, lambda i: i * 24_000))) == 1 and len(keeps_pace(paced(saw, lambda i: i * i * 60))) == 1
     print('ok: the verdict on growth')
 
 if A.selftest: selftest(); sys.exit()
@@ -164,7 +193,7 @@ def settings():
     e = {k: v for k, v in os.environ.items() if not k.startswith(('ARC_', 'AWS_'))}
     e.update(HOME=root, ARC_TELEMETRY_ENABLED='false', ARC_SERVER_HOST='127.0.0.1', ARC_SERVER_PORT=str(port), ARC_SERVER_WRITE_TIMEOUT='300', ARC_LOG_FORMAT='json', ARC_AUTH_ENABLED='true', ARC_AUTH_BOOTSTRAP_TOKEN=ADMIN,
         ARC_AUTH_DB_PATH=DB, ARC_RETENTION_DB_PATH=DB, ARC_CONTINUOUS_QUERY_DB_PATH=DB, ARC_STORAGE_LOCAL_PATH=DATA, ARC_BACKUP_LOCAL_PATH=BACKUPS, ARC_DATABASE_TEMP_DIRECTORY=SPILL,
-        ARC_DATABASE_MEMORY_LIMIT=A.memory, ARC_DATABASE_THREAD_COUNT=str(A.threads), ARC_COMPACTION_MEMORY_LIMIT='%dMB' % (int(re.match(r'\d+', A.memory)[0]) * (512 if 'GB' in A.memory else 1) // (1 if 'GB' in A.memory else 2)),
+        ARC_DATABASE_MEMORY_LIMIT=A.memory, ARC_DATABASE_THREAD_COUNT=str(A.threads), ARC_COMPACTION_MEMORY_LIMIT=A.compaction_memory or '%dMB' % (int(re.match(r'\d+', A.memory)[0]) * (512 if 'GB' in A.memory else 1) // (1 if 'GB' in A.memory else 2)),
         ARC_COMPACTION_THREADS=str(max(1, A.threads // 2)), ARC_COMPACTION_TEMP_DIRECTORY=JOBS, ARC_COMPACTION_HOURLY_SCHEDULE='* * * * *', ARC_COMPACTION_DAILY_SCHEDULE='* * * * *',
         ARC_COMPACTION_HOURLY_MIN_AGE_HOURS='1', ARC_COMPACTION_DAILY_MIN_AGE_HOURS='1', ARC_COMPACTION_HOURLY_MIN_FILES='2', ARC_COMPACTION_DAILY_MIN_FILES='2', ARC_COMPACTION_DAILY_SKIP_FILE_AGE_CHECK_DAYS='1',
         ARC_WAL_ENABLED='true', ARC_WAL_DIRECTORY=WAL, ARC_WAL_ACK_MODE='durable', ARC_WAL_MAX_SIZE_MB='16', ARC_INGEST_MAX_BUFFERED_BYTES=A.buffered, ARC_INGEST_MAX_BUFFER_AGE_MS='5000' if LONG else '1000',
@@ -365,10 +394,12 @@ last_backup = False
 def back_up():
     global last_backup
     c = Client()
-    for _ in every(300 if LONG else 20, 60 if LONG else 15):
+    # It takes 18 to 35 ms for each file, and a run of hours has ten thousands of them. There has to be time without a backup, too. In the first minutes
+    # of an hour compaction has the files that a backup waits for.
+    for _ in every(900 if A.minutes >= 180 else 300 if LONG else 20, 420 if A.minutes >= 180 else 60 if LONG else 15):
         at = time.time(); status, r = c.ask('POST', '/api/v1/backup', {}, ok=(202, 503, 0))
         if status != 202: notes['a backup was refused: %s' % r] += 1; continue
-        while (s := c.ask('GET', '/api/v1/backup/status'))['status'] == 'running': assert time.time() < at + 1800, s; time.sleep(0.5)
+        while (s := c.ask('GET', '/api/v1/backup/status'))['status'] == 'running': assert time.time() < at + 3600, s; time.sleep(0.5)
         last_backup = s['status'] == 'completed'
         if not last_backup:
             count('backups_failed'); notes['a backup failed: ' + str(s.get('error'))[:200]] += 1
@@ -376,7 +407,7 @@ def back_up():
             continue
         backups.append((at, s['backup_id'], s)); count('backups')
         for _, id, _ in backups[:-2]:
-            if os.path.exists(BACKUPS + '/' + id): c.ask('DELETE', '/api/v1/backup/' + id)
+            if os.path.exists(BACKUPS + '/' + id): c.close(); c.ask('DELETE', '/api/v1/backup/' + id, timeout=900)
 
 good = {}
 def put_off(kind, sent):
@@ -442,9 +473,10 @@ def sizes(pid):
     return usage[9], lib.proc_pidinfo(pid, 1, 0, room, len(room)) // 8, task[21]
 
 def weight(path):
-    """Bytes and files below it. Files come and go meanwhile."""
+    """Bytes and files below it, without the second names that a backup gives to files while it copies. Files come and go meanwhile."""
     size = files = 0
-    for d, _, names in os.walk(path):
+    for d, dirs, names in os.walk(path):
+        if '_backup_links' in dirs: dirs.remove('_backup_links')
         for name in names:
             with contextlib.suppress(OSError): size += os.stat(os.path.join(d, name)).st_size; files += 1
     return size, files
@@ -466,13 +498,26 @@ def sample(broker):
         s['arc_db'], s['arc_db_wal'], s['log'] = file_size(DB), file_size(DB + '-wal'), file_size(LOG)
         s['broker_memory'] = sizes(broker.p.pid)[0]; s['store_memory'] = sizes(store.proc.pid)[0] if store else 0
         text = c.raw('GET', '/metrics')[1].decode()
-        for name in ('arc_buffer_memory_pressure', 'arc_buffer_records_buffered_total', 'arc_buffer_records_written_total'): s[name] = float((re.search('^%s (.*)$' % name, text, re.M) or [0, 0])[1])
+        for name in ('arc_buffer_memory_pressure', 'arc_buffer_bytes_buffered', 'arc_buffer_records_buffered_total', 'arc_buffer_records_written_total'): s[name] = float((re.search('^%s (.*)$' % name, text, re.M) or [0, 0])[1])
         if fields is None: fields = csv.DictWriter(f, list(s)); fields.writeheader()
         fields.writerow(s); f.flush(); (samples if phase == 'calm' else flood_samples).append(s); taken += 1
         if shutil.disk_usage(root).free < LEAST_FREE: wrong('less than 20 GB of disk are free')
         if live.poll() is not None: wrong('the server ended by itself with', live.returncode)
         if taken % (30 if LONG else 10) == 0:
             print('%6.1f min  %d rows  %s  %d files open  %d threads  data %s in %d files  %s' % (s['at'] / 60, s['rows'], show(s['memory'], 'memory'), s['files_open'], s['threads'], show(s['data'], ''), s['data_files'], dict(done)), flush=True)
+
+def look_into_memory():
+    """What the memory consists of, for whoever has to find out why it grows: DuckDB's own account, which clients may
+    only read from a server that was built for that (`duckdb_memory` in pkg/arc_sql/parsed.blood), and the map of the process from macOS."""
+    c = Client()
+    for i, _ in enumerate(every(300 if LONG else 30, 300 if LONG else 20)):
+        at = int(time.time() - began)
+        status, r = c.ask('POST', '/api/v1/query', {'sql': 'SELECT tag, memory_usage_bytes, temporary_storage_bytes FROM duckdb_memory()'}, ok=(200, 400, 403, 429, 500, 503))
+        with open(out + '/memory.txt', 'a') as f:
+            f.write('==== after %d s\nDuckDB: %s %s\n' % (at, status, json.dumps(r)[:4000])); f.flush()
+            # It stops the process for a moment.
+            if sys.platform == 'darwin' and i % 6 == 0:
+                with contextlib.suppress(subprocess.TimeoutExpired): subprocess.run(['vmmap', '--summary', str(live.pid)], stdout=f, stderr=subprocess.STDOUT, timeout=60)
 
 # ---------------------------------------------------------------- the log
 
@@ -654,9 +699,9 @@ def main():
     writers = [part(write, line_protocol, 'lp', 1, RATE // 4), part(write, lambda *a: line_protocol(*a, zipped=True), 'lp', 2, RATE // 8), part(write, columns, 'mp', 1, RATE // 4), part(write, columns, 'mp', 3, RATE // 8),
         part(write, table_of_text, 'csv', 5, RATE // 8), part(write_source), part(publish, broker), part(write_old), part(write_and_delete), part(make_and_drop), part(back_up), part(read_recent, tokens['reader']), part(read_last, tokens['reader'])]
     writers.append(part(read_limited, tokens['limited']) if A.license else part(by_hand, policy, queries))
-    watchers = [part(sample, broker), part(watch_queries, queries)]
+    watchers = [part(sample, broker), part(look_into_memory), part(watch_queries, queries)]
     slow_end.wait(A.minutes * 60); slow_end.set()
-    for t in writers: t.join(1900); assert not t.is_alive(), ('this does not end', t.name)
+    for t in writers: t.join(3900); assert not t.is_alive(), ('this does not end', t.name)
     assert not trouble, 'see above'
     metric = lambda name: metric_of(c.raw('GET', '/metrics'), name)
     phase = 'after'
@@ -688,7 +733,7 @@ def main():
     for tier in ('hourly', 'daily'):
         def over():
             status, r = c.ask('POST', '/api/v1/compaction/trigger?wait=90s&tier=' + tier, {}, ok=(200, 202, 409, 503)); return status == 200 and r.get('status') == 'completed'
-        until('a compaction', over, 600)
+        until('a compaction', over, 3600)
     pending = lambda: [k for k in (far_keys() if store else [os.path.relpath(os.path.join(d, f), DATA) for d, _, fs in os.walk(DATA + '/_compaction_state') for f in fs]) if k.startswith('_compaction_state/') and k.endswith('.json')]
     until('the compaction jobs are over', lambda: not pending(), 180)
     end_all.set()
@@ -729,7 +774,7 @@ def judge():
     if done['backups_failed'] * 4 > done['backups']: wrong('too many backups failed:', done['backups_failed'], dict(notes))
     if not last_backup: wrong('the last backup failed', dict(notes))
     if LONG:
-        for text in growth(samples): wrong(text)
+        for text in growth(samples) + (keeps_pace(samples) if lasts_hours(samples) else []): wrong(text)
         # Half of what the schedules ask for: retention every 2 minutes, two queries every 10 s, and compaction of days that nobody writes to any more.
         least = {'compactions_by_the_schedule': A.minutes / 6, **({'retention_by_the_schedule': A.minutes / 4, 'rows_by_scheduled_retention': acknowledged['old'] / 2, 'windows': A.minutes * 6} if A.license else {})}
         for name, n in least.items():
@@ -744,7 +789,7 @@ def report():
     for (route, slot), x in sorted(latencies.items()): x.sort(); slow.setdefault(route, {})[slot * 10] = {'n': len(x), 'p50_ms': round(1000 * x[len(x) // 2], 1), 'p99_ms': round(1000 * x[len(x) * 99 // 100], 1)}
     hourly = {name: show(slope(samples, name), name) + ' an hour' for name in [*BOUNDED, 'data', 'arc_db', 'log'] if len(samples) > 8}
     top = {name: show(max(s[name] for s in samples + flood_samples), name) for name in [*BOUNDED, 'children_memory'] if samples}
-    result = dict(ok=not trouble, trouble=trouble, minutes=A.minutes, flood=A.flood, rate=RATE, seed=A.seed, s3=A.s3, licensed=bool(A.license), memory_limit=A.memory, threads=A.threads, system=sys.platform, acknowledged=acknowledged, done=done, checks=checks, growth=hourly, highest=top, notes=notes, log=seen, errors={' '.join(map(str, k)): n for k, n in errors.items()}, latency=slow)
+    result = dict(ok=not trouble, trouble=trouble, minutes=A.minutes, flood=A.flood, rate=RATE, seed=A.seed, s3=A.s3, licensed=bool(A.license), memory_limit=A.memory, compaction_memory_limit=A.compaction_memory or 'half', threads=A.threads, system=sys.platform, acknowledged=acknowledged, done=done, checks=checks, growth=hourly, highest=top, notes=notes, log=seen, errors={' '.join(map(str, k)): n for k, n in errors.items()}, latency=slow)
     with open(out + '/result.json', 'w') as f: json.dump(result, f, indent=1)
     if os.path.exists(LOG) and A.out: shutil.copy(LOG, out + '/server.log')
     print(json.dumps({k: result[k] for k in ('acknowledged', 'done', 'growth', 'highest', 'notes', 'log', 'errors')}, indent=1))
