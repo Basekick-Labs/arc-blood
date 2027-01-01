@@ -209,7 +209,7 @@ GeoParquet conversion off; ca_cert_file; then lockdown (sandbox.go:47): autoload
 
 **Execution is materialised**, not streaming: prepare → pending → execute → fetch chunk (duckdb-go `statement.go:778`). So `error('boom')` at row 900,000 is a clean 400 on JSON and Arrow [O]. Keep this.
 
-**Profile** returns `{"total_ms","planner_ms","execution_ms","rows_scanned","latency_ms"}`. Observed 54/0/54/0/0 for a 55 ms query, so planner, rows and latency look always zero here. Copy it.
+**Profile** returns `{"total_ms","planner_ms","execution_ms","rows_scanned","latency_ms"}`. Observed 54/0/54/0/0 for a 55 ms query, so planner, rows and latency look always zero here. Copy it. In the port: the header counts when it is exactly `true`, also with blanks around it, on `/query` and `/query/msgpack`. `total_ms` and `execution_ms` are the whole milliseconds from the start of the run in DuckDB to its first rows, without the wait for a connection; the other three are always 0. Nothing is profiled, so the header costs no time. Arrow, estimates, `/query/:measurement`, SHOW, failures and the answer for a measurement without files have no profile, as in Go.
 
 ### 7.1 `pkg/duckdb`
 The package comments are the reference. What the port relies on, each pinned by a test there:
@@ -303,7 +303,7 @@ The pool opens all its connections at the start, so `arc_db_connections_open` is
 - At most half of the connections read files in cold storage at once **[diff]**: one for continuous queries, the others for the query routes, which have at least one. With one or two connections that can be all of them. One more such query gets a 503 with `Retry-After`, without waiting, since it already has a connection. Only a query that reads a cold file after the choice by time counts, also when it reads them for the columns alone because no file has a time in the range. The log has a line for each such refusal.
 - A bucket that does not exist is named as the reason, if the store says so; SeaweedFS answers as for a missing file. A single missing file is a 503 too, and the log says which settings to look at when it is so for all files.
 
-Not yet: the transform cache, a cold store in the server, profile, slow-query log, and the hooks of section 10.
+Not yet: the transform cache, a cold store in the server, slow-query log, and the hooks of section 10.
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
 
@@ -451,5 +451,5 @@ Linux is untested for all of this.
 7. SHOW, `/measurements`, `/query/:measurement`, `/estimate`, schema routes.
 8. MessagePack.
 9. Arrow IPC with trailers, dictionary, compression, exact decimals (needs the trailer and Map/Interval decisions).
-10. Object stores, open compactions, profile.
+10. Object stores, open compactions.
 11. Tiering hooks, as that unit lands.

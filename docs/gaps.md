@@ -35,7 +35,6 @@ It rewrites the parts between the markers, and puts the full lists into `target/
 | 14 | **Only TLS 1.3**: for clients of the server, for S3 and for MQTT brokers | a client or store that has only TLS 1.2 cannot connect. Go Arc takes 1.2 | nobody: Blood has no 1.2 |
 | 15 | **MQTT** over `ws://` and `wss://`, with client certificates, or without a check of the broker's | such a subscription is refused, with the reason | nobody: the last two need Blood's TLS client |
 | 16 | **DuckDB extensions**, `database.extensions` | stops the start | nobody |
-| 17 | **`x-arc-profile: true`** | ignored: the answer has no `profile`, and nothing says why | query |
 | 18 | **The time of a file in its name** to read fewer files of the current hour, `query.file_time_pruning`, on by default in Go Arc | a query for the last minutes reads the whole hour. The start says so only when the key is set | query: another way, by the times in the file ([#277](https://github.com/Basekick-Labs/arc-blood/pull/277) comes first) |
 | 19 | **Cache for files on S3**, `query.enable_s3_cache` | stops the start | nobody |
 | 20 | **Looking into the process**: `/api/v1/debug/memstats`, `/duckdb-memory`, `/free-os-memory`, and pprof with `ARC_DEBUG_PPROF` | 404. The first and the last are about Go's runtime; what DuckDB holds would be as useful here | nobody |
@@ -84,11 +83,10 @@ Each setting was given another value, one at a time. "Reads it" says that code o
 
 <!-- begin headers: written by scripts/gaps.py -->
 
-Names of headers in Go Arc's source and nowhere in the port's: `x-arc-profile`, `x-prometheus-remote-write-version`.
+Names of headers in Go Arc's source and nowhere in the port's: `x-prometheus-remote-write-version`.
 
 | Request | Go Arc | The port |
 |---|---|---|
-| `query, x-arc-profile: true` | 200, adds `profile` | 200 |
 
 <!-- end headers -->
 
