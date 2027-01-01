@@ -271,7 +271,7 @@ Disconnect (query.go:1243, query_disconnect.go:18) [R]: every 250 ms, a non-bloc
 `arc_sql.plan` finds the stored tables of a statement (section 5, steps 2 to 7), and `pkg/storage` gives the pattern of each.
 A statement that names more than 5,000 tables is a 400, which Go does not have: the work for each table before DuckDB runs is not under the time limit. So is one whose strings hold too many quotes for its length: the square of their number times the length may be at most 10^13, which allows 21,000 in a statement that is one string and 3,000 in one of 1 MB. DuckDB writes strings out to name columns, in a time that grows with that square, and again for each use of a `WITH` name. With the default `query.max_sql_length` neither can happen. DuckDB plans a statement before it looks at the time limit. A join of 900 tables can so take a few seconds more than `query.timeout` (at about 1,000 DuckDB refuses it), and with a raised `query.max_sql_length` so can a statement that uses a `WITH` name very often: 1 MB with 110,000 uses took 12 seconds, and 23 with as many quotes as are allowed.
 `app/units.blood` mounts the route and reads the `database.*` keys, `query.timeout` and `query.max_sql_length`.
-Metrics (`pkg/query/outcome.blood`): each request counts once, when its answer is handed to the connection; what the system still holds then can get lost unseen. A refusal before DuckDB runs is an error only, and one because of the freshness header counts only under its reason. A run also counts as an execution, with its time; a statement that DuckDB cannot parse is a failed run. An answer that breaks off is a failed one. SHOW counts as a request, and as an error when it is refused. A request that finds no room is a request and an error.
+Metrics (`pkg/query/outcome.blood`): each request counts once, when its answer is handed to the connection; what the system still holds then can get lost unseen. A refusal before DuckDB runs is an error only, and one that comes before the checks of the query because of the freshness header (section 9) counts only under its reason. A run also counts as an execution, with its time; a statement that DuckDB cannot parse is a failed run. An answer that breaks off is a failed one. SHOW counts as a request, and as an error when it is refused. A request that finds no room is a request and an error.
 Differences from Go Arc: a SHOW whose storage fails is an error. A time limit that ends an answer does not count as a client that has gone. A client that goes counts once, under `arrow_json` while a JSON answer is sent, always under `arrow_ipc` on the Arrow route, and else under `sql_json`. A SHOW that the Arrow route refuses because it has no form for it is no error there either.
 The pool opens all its connections at the start, so `arc_db_connections_open` is always the maximum and the idle ones are more than in Go Arc, which opens them when they are needed. Connections outside the pool are not in it. A wait counts when it is over. The numbers are read at one moment, up to 250 ms before, and written one after the other, so a scrape in between can see two moments, as in Go Arc.
 
@@ -308,7 +308,7 @@ The pool opens all its connections at the start, so `arc_db_connections_open` is
 - At most half of the connections read files in cold storage at once **[diff]**: one for continuous queries, the others for the query routes, which have at least one. With one or two connections that can be all of them. One more such query gets a 503 with `Retry-After`, without waiting, since it already has a connection. Only a query that reads a cold file after the choice by time counts, also when it reads them for the columns alone because no file has a time in the range. The log has a line for each such refusal.
 - A bucket that does not exist is named as the reason, if the store says so; SeaweedFS answers as for a missing file. A single missing file is a 503 too, and the log says which settings to look at when it is so for all files.
 
-Not yet: the transform cache, a cold store in the server, profile, freshness, slow-query log, and the hooks of section 10.
+Not yet: the transform cache, a cold store in the server, profile, slow-query log, and the hooks of section 10.
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
 
@@ -411,6 +411,17 @@ There is no comparison with a running Go Arc, because it needs a license.
 
 Freshness (fresh_flush.go): the only value is `flush`. When off → 403 with `X-Arc-Freshness: false`, `X-Arc-Freshness-Reason: disabled` [O]. Reasons and texts: lines 42-77 and 152-409, verbatim.
 
+**In the port** (`fresh.blood`): a 200 with `X-Arc-Freshness: flushed` has every row that the server acknowledged before the request.
+
+- Order: value (400), switched off (403), route (400, only `/query` and `/query/msgpack` can wait), storage not local or on a volume that folds names (400), tiered storage on (400). These count no query. Then the checks of every query, among them SHOW (400) and permissions (403, `forbidden`), then more than 64 measurements (400, each counted once), then the wait. A name that cannot be a measurement is refused before it.
+- `Fresh.OfBuffer` waits with the three steps of `ingest.Buffer` (ingest.md, section 4), at most 30 s or what is left of the query's time limit, and looks at the client and at the stop of the server every 50 ms. `Fresh.halt` is called when the signal to stop comes, so nobody holds the stop up.
+- The time limit covers the wait and the query. `execution_time_ms` and the query's latency begin after the wait, and the request is left out of the HTTP latency: `arc_query_fresh_flush_seconds` has the wait.
+- `X-Arc-Freshness-Wait-Ms` is there whenever the query waited, also with an error, and 0 when it reads no measurement. Every failure of such a query without a reason of its own says `false` and `query_error`; only the server's own 503 while it stops, before the query is looked at, has no such header.
+- `Retry-After`: 5 when too many wait, `wal.recovery_interval_seconds` but at most an hour when rows wait for a replay.
+- A waiting query takes one of the places for queries (`query_requests`, at least 129). So at most half of them wait, also when `query.fresh_flush_max_waiters` is higher **[diff]**; the start logs the number. A query that finds no place is a 503 with `false` and `query_error` **[diff]**.
+- Flushes are waited for without regard to ASCII case: a query of `cpu` also waits for rows of `CPU`, and is refused when their flush failed (ingest.md, section 4) **[diff]**.
+- `not_confirmed` and `cluster` never occur: a flush whose file is not confirmed has failed here, and clusters are not ported.
+
 ## 10. Needed from other units
 
 - **HTTP**: a streaming response with flush, trailers, a disconnect callback and per-request cancel; auth, RBAC batch check (`db`, `measurement`, `read`) and token info.
@@ -445,5 +456,5 @@ Linux is untested for all of this.
 7. SHOW, `/measurements`, `/query/:measurement`, `/estimate`, schema routes.
 8. MessagePack.
 9. Arrow IPC with trailers, dictionary, compression, exact decimals (needs the trailer and Map/Interval decisions).
-10. Object stores, open compactions, freshness, profile.
+10. Object stores, open compactions, profile.
 11. Tiering hooks, as that unit lands.

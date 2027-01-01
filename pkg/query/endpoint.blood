@@ -62,13 +62,15 @@ fn wire_of(route: u32) -> Wire {
 
 /// When a request came in, for the fields that every answer has, and the form of its answer.
 /// `id`: that of a tracked query, else "". `timeout`: the time limit, zero or less for none.
-struct Started { wall_ns: i64, ns: u64, wire: Wire = .Json, id: str = "", timeout: std.time.Duration = std.time.nanos(0), cap: Cap = Cap {} }
+/// `fresh`: how many milliseconds the query waited for flushes, as `x-arc-freshness` asks. `ns` is then the time after the wait,
+/// and `asked_ns` the one before it.
+struct Started { wall_ns: i64, ns: u64, wire: Wire = .Json, id: str = "", timeout: std.time.Duration = std.time.nanos(0), cap: Cap = Cap {}, fresh: Option<u64> = .None, asked_ns: u64 = 0 }
 
 fn begin(engine: Engine, req: server.Request) -> Started needs { duckdb.Native, std.sys.Clock } {
     Started { wall_ns: std.sys.Clock.wall().ns, ns: duckdb.Native.now_ns(), wire: wire_of(req.route_id), timeout: engine.timeout }
 }
 
-pub fn handle(engine: Engine, mut req: server.Request) -> server.Response needs { duckdb.Native, Tracking, governance.Governance, std.sys.Poll, std.sys.Clock, storage.Storage, auth.Access, Anchors, compaction.OpenJobs, compaction.Readers, arc_metrics.Metrics, license.Gate, std.Log } {
+pub fn handle(engine: Engine, mut req: server.Request) -> server.Response needs { duckdb.Native, Tracking, governance.Governance, std.sys.Poll, std.sys.Clock, storage.Storage, auth.Access, Anchors, Fresh, compaction.OpenJobs, compaction.Readers, arc_metrics.Metrics, license.Gate, std.Log } {
     if is_management(req.route_id) { return manage(req) }
     let started = begin(engine, req)
     match req.route_id {
@@ -80,27 +82,41 @@ pub fn handle(engine: Engine, mut req: server.Request) -> server.Response needs 
                 SHOW_SCHEMA | REBUILD_SCHEMA => answer_schema(req, started),
                 _ => run_query(engine, mut req, started, mut outcome),
             }
-            count(outcome, started)
+            count(outcome, if req.waited_until > 0 { Started { ns: req.waited_until, ..started } } else { started })
             response
         },
         _ => server.Response.error(404, "Not Found"),
     }
 }
 
-fn freshness_refusal(req: server.Request, started: Started, mut outcome: Outcome) -> Option<server.Response> needs { duckdb.Native, Tracking } {
-    let .Some(refusal) = refused_freshness(req.headers("x-arc-freshness")) else { return .None }
-    outcome = .NotFresh { invalid: refusal.reason == "invalid_value" }
-    let r = failed(refusal.status, refusal.message, started)
-    r.add_header("X-Arc-Freshness", "false")
-    r.add_header("X-Arc-Freshness-Reason", refusal.reason)
-    .Some(r)
+/// Whether the query asks for `x-arc-freshness: flush`, or its refusal. That comes before everything else.
+fn freshness_of(req: server.Request, started: Started, mut outcome: Outcome) -> Result<bool, server.Response> needs { duckdb.Native, Tracking, Fresh, arc_metrics.Metrics } {
+    let refusal = match freshness_asked(req.headers("x-arc-freshness")) {
+        .Ok(false) => return .Ok(false),
+        .Err(why) => why,
+        .Ok(true) => match Fresh.refusal() {
+            .Some(off) if off.status == 403 => off,
+            _ if req.route_id != QUERY && req.route_id != QUERY_MSGPACK => Refusal { status: 400, reason: "unsupported_route", message: "x-arc-freshness is supported only on /api/v1/query and /api/v1/query/msgpack; the query was not run" },
+            .Some(why) => why,
+            .None => return .Ok(true),
+        },
+    }
+    outcome = .NotFresh
+    count_fresh(refusal.reason)
+    .Err(not_fresh(refusal, started))
 }
 
 /// `POST /api/v1/query`, `/api/v1/query/msgpack`, `/api/v1/query/estimate` and `/api/v1/query/arrow`. The checks are in Go Arc's order.
 ///
 /// `outcome` stays as it is when the request is refused.
-fn run_query(engine: Engine, mut req: server.Request, started: Started, mut outcome: Outcome) -> server.Response needs { duckdb.Native, Tracking, governance.Governance, std.sys.Clock, std.sys.Poll, storage.Storage, auth.Access, Anchors, compaction.OpenJobs, compaction.Readers, std.Log } {
-    if freshness_refusal(req, started, mut outcome) is .Some(r) { return r }
+fn run_query(engine: Engine, mut req: server.Request, started: Started, mut outcome: Outcome) -> server.Response needs { duckdb.Native, Tracking, governance.Governance, std.sys.Clock, std.sys.Poll, storage.Storage, auth.Access, Anchors, Fresh, arc_metrics.Metrics, compaction.OpenJobs, compaction.Readers, std.Log } {
+    let fresh = match freshness_of(req, started, mut outcome) { .Ok(asked) => asked, .Err(r) => return r }
+    let r = run_asked(engine, mut req, fresh, started, mut outcome)
+    if fresh { end_fresh(mut r) }
+    r
+}
+
+fn run_asked(engine: Engine, mut req: server.Request, fresh: bool, started: Started, mut outcome: Outcome) -> server.Response needs { duckdb.Native, Tracking, governance.Governance, std.sys.Clock, std.sys.Poll, storage.Storage, auth.Access, Anchors, Fresh, arc_metrics.Metrics, compaction.OpenJobs, compaction.Readers, std.Log } {
     let arrow = ArrowOptions {}
     match decimals_asked(req.headers("x-arc-decimals"), started.wire is .Arrow | .Estimate) {
         .Ok(exact) => { arrow.exact = exact },
@@ -130,24 +146,33 @@ fn run_query(engine: Engine, mut req: server.Request, started: Started, mut outc
     }
     // DuckDB would answer these with its own catalog.
     if arc_sql.show_query(sql) is .Some(show) {
+        if fresh { return not_fresh(Refusal { status: 400, reason: "show_not_supported", message: "x-arc-freshness is not supported on SHOW commands; the query was not run" }, started) }
         if started.wire is .Arrow | .Estimate { return refuse_show(req, show, database, started, mut outcome) }
         return answer_show(engine, req, show, database, started, mut outcome)
     }
-    run_validated(engine, mut req, sql, database, arrow, "", started, mut outcome)
+    run_validated(engine, mut req, sql, database, arrow, "", fresh, started, mut outcome)
 }
 
 /// Runs a statement that `arc_sql.validate` passed and that is no SHOW. `lead` stands before a reason
 /// that has to do with its names.
 ///
 /// Arrow and the estimate count the query here, the others have done it.
-fn run_validated(engine: Engine, mut req: server.Request, sql: str, database: str, arrow: ArrowOptions, lead: str, started: Started, mut outcome: Outcome) -> server.Response needs { duckdb.Native, Tracking, governance.Governance, std.sys.Clock, std.sys.Poll, storage.Storage, auth.Access, Anchors, compaction.OpenJobs, compaction.Readers, std.Log } {
+fn run_validated(engine: Engine, mut req: server.Request, sql: str, database: str, arrow: ArrowOptions, lead: str, fresh: bool, started: Started, mut outcome: Outcome) -> server.Response needs { duckdb.Native, Tracking, governance.Governance, std.sys.Clock, std.sys.Poll, storage.Storage, auth.Access, Anchors, Fresh, arc_metrics.Metrics, compaction.OpenJobs, compaction.Readers, std.Log } {
     if has_too_many_quotes(sql) { return failed(400, "the strings of the statement hold too many quotes for its length", started) }
     let plan = arc_sql.plan(sql, database)
     if plan.reads.len() > MOST_TABLES { return failed(400, "the statement names ${plan.reads.len()} tables; at most $MOST_TABLES are allowed", started) }
-    if refused_table(req.caller, plan) is .Some(why) { return failed(403, why, started) }
+    if refused_table(req.caller, plan) is .Some(why) {
+        if fresh { return not_fresh(Refusal { status: 403, reason: "forbidden", message: why }, started) }
+        return failed(403, why, started)
+    }
     let started = match admitted(req, started, started.wire is .Arrow | .Estimate) { .Ok(s) => s, .Err(r) => return r }
+    if fresh {
+        // A name that cannot be is refused before anything waits.
+        try { check_names(plan)? } catch { storage.Error { kind, text } => return failed(400, bad_name(lead, kind, text), started) }
+        started = match wait_until_stored(mut req, plan, started, mut outcome) { .Ok(s) => s, .Err(r) => return r }
+    }
     let statement = try { stored_tables(plan)? } catch {
-        storage.Error { kind, text } => return failed(400, "$lead${if kind is .InvalidPath | .DatabaseSpelling | .MeasurementSpelling { text } else { arc_sql.client_error(text) }}", started),
+        storage.Error { kind, text } => return failed(400, bad_name(lead, kind, text), started),
     }
     // The text that runs is the one that is checked, so the wrapping comes before the check.
     if started.wire == .Estimate { statement.sql = "SELECT COUNT(*) FROM (${statement.sql}) AS t" }
@@ -160,6 +185,10 @@ fn run_validated(engine: Engine, mut req: server.Request, sql: str, database: st
     let r = run_statement(engine, mut req, statement, arrow, halt, tracked, mut outcome)
     track_end(halt, outcome)
     r
+}
+
+fn bad_name(lead: str, kind: storage.ErrorKind, text: str) -> str {
+    "$lead${if kind is .InvalidPath | .DatabaseSpelling | .MeasurementSpelling { text.clone() } else { arc_sql.client_error(text) }}"
 }
 
 /// The part of `run_query` that is tracked: from here on DuckDB works on it, or it waits for that.
@@ -510,7 +539,7 @@ fn send_packed(packed: Packed, started: Started, stop: || -> bool, send: [u8] ->
 fn left(timeout: std.time.Duration, started: Started) -> duckdb.Limit needs { duckdb.Native } {
     if timeout.ns <= 0 { return .None }
     let total = timeout.ns.to_u64()
-    let used = duckdb.Native.now_ns() - started.ns
+    let used = duckdb.Native.now_ns() - (if started.asked_ns > 0 { started.asked_ns } else { started.ns })
     .For(std.time.nanos(if used < total { total - used } else { 0 }))
 }
 
@@ -518,9 +547,13 @@ fn Started.elapsed_ms(s: Started) -> u64 needs { duckdb.Native } { (duckdb.Nativ
 
 fn Started.timestamp(s: Started) -> str { gocompat.rfc3339(s.wall_ns) }
 
-/// Names the query in its answer, so that its client can find or cancel it.
+/// Names the query in its answer, so that its client can find or cancel it, and says whether it has waited for flushes.
 fn with_id(move r: server.Response, started: Started) -> server.Response {
     if !started.id.is_empty() { r.add_header("X-Arc-Query-ID", started.id) }
+    if started.fresh is .Some(ms) {
+        r.add_header("X-Arc-Freshness-Wait-Ms", "$ms")
+        if r.status == 200 { r.add_header(FRESHNESS, "flushed") }
+    }
     r
 }
 
