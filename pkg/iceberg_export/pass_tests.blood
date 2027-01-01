@@ -1,14 +1,14 @@
 namespace iceberg_export
 
-priv const DAY: i64 = 86_400_000_000
+const DAY: i64 = 86_400_000_000
 /// 2026-01-01.
-priv const FIRST: i64 = 20_454
+const FIRST: i64 = 20_454
 
 priv fn target() -> Target { Target { ident: iceberg.Ident { space: "arc_db", table: "cpu" }, dir: "arc_db.db/cpu", prefix: "db/cpu/" } }
 priv fn options() -> Options { Options { snapshots: 5, versions: 6 } }
 
 /// A file with one row for each time, and a column `name` besides.
-priv fn rows(times: [i64], name: str, text: bool) -> Vec<u8> fails { parquet.Writer.Error } {
+fn rows(times: [i64], name: str, text: bool) -> Vec<u8> fails { parquet.Writer.Error } {
     let fields: Vec<parquet.Field> = [parquet.Field { name: "time", column_type: .Timestamp { unit: .Micros, utc: true }, nullable: true }]
     let columns: Vec<parquet.Column> = [parquet.Column { values: .Int64(times.to_vec()) }]
     fields.push(parquet.Field { name: name.clone(), column_type: if text { .String } else { .Int64 }, nullable: true })
@@ -18,7 +18,7 @@ priv fn rows(times: [i64], name: str, text: bool) -> Vec<u8> fails { parquet.Wri
 
 priv fn pass_once(o: Options) -> Passed needs { compaction.OpenJobs, sql.Db, storage.Storage, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Failed } {
     let repaired: Vec<str> = []
-    let p = run_pass(target(), o, { => false }, mut repaired)?
+    let p = run_pass(target(), o, .None, { => false }, mut repaired)?
     assert repaired.is_empty()
     p
 }
@@ -34,7 +34,7 @@ priv fn exported() -> str needs { sql.Db, storage.Storage } fails { iceberg.Trou
     let out: Vec<str> = []
     for l in a.loaded { for e in l.entries {
         if e.status == .Deleted { continue }
-        let day = if e.file.day is .Some(d) { "${d - FIRST + 1}" } else { "-" }
+        let day = if e.file.day is .Some(d) { "${d - FIRST + 1}" } else if e.file.plain { "plain" } else { "-" }
         out.push("${e.file.path.replace("file:///data/db/cpu/", "").replace(".parquet", "")} $day ${e.file.rows}")
     } }
     out.sort()
@@ -46,18 +46,21 @@ priv fn waits(p: Passed) -> str {
     std.text.join(out, "; ")
 }
 
+/// Without the location, which is new each time. There is one when there is a table.
+priv fn told(p: Passed) -> Passed { Passed { location: if p.location.is_some() == p.there { .None } else { .Some("wrong") }, idle: .None, ..p.clone() } }
+
 test "a table follows its files" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory, compaction.OpenJobs.None } {
         iceberg.create_catalog()?
         let (one, two) = (FIRST * DAY, (FIRST + 1) * DAY)
-        assert pass_once(options())? == Passed { there: false }
+        assert told(pass_once(options())?) == Passed { there: false }
         put("2026/01/01/00/a.parquet", rows([one, one + 5], "v", false)?)?
         put("2026/01/02/00/b.parquet", rows([two], "v", false)?)?
-        assert pass_once(options())? == Passed { there: true, committed: true }
+        assert told(pass_once(options())?) == Passed { there: true, committed: true }
         assert exported()? == "2026/01/01/00/a 1 2, 2026/01/02/00/b 2 1"
         // Nothing is written when nothing has changed.
         let before = storage.Storage.list_keys(.Hot, "arc_db.db/")?
-        assert pass_once(options())? == Passed { there: true }
+        assert told(pass_once(options())?) == Passed { there: true }
         assert storage.Storage.list_keys(.Hot, "arc_db.db/")? == before
         // A merged file with a new column takes the place of another.
         put("2026/01/01/daily.parquet", rows([one, one + 5, one + 6], "w", false)?)?
@@ -81,7 +84,47 @@ test "a table follows its files" {
     }
 }
 
-test "files that no table can have are named, and keep out no others" {
+priv fn print_one(size: u64, at: i64) -> Vec<u8> {
+    print_of(compaction.Current { files: [storage.ObjectInfo { path: "db/cpu/a.parquet", size, modified: std.time.Timestamp { ns: at } }], unusable: [], changes: 0 })
+}
+
+test "a list of files is another one when a file was written again" {
+    assert print_one(1, 5) == print_one(1, 5) && print_one(1, 5) != print_one(1, 6) && print_one(1, 5) != print_one(2, 5)
+}
+
+test "a table that is as before is not read again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory, compaction.OpenJobs.None } {
+        iceberg.create_catalog()?
+        let one = FIRST * DAY
+        put("2026/01/01/00/a.parquet", rows([one], "v", false)?)?
+        // Left out for good.
+        put("2026/01/01/00/b.parquet", rows([], "v", false)?)?
+        // A pass that did something does not say that the next one has nothing to do.
+        assert pass_once(options())?.idle.is_none()
+        let first = pass_once(options())?
+        assert first.idle.is_some() && first.left_out.len() == 1
+        let repaired: Vec<str> = []
+        // A manifest that is broken is only seen by a pass that reads it.
+        for name in storage.Storage.list_level(.Hot, "arc_db.db/cpu/metadata/")?.files { if name.ends_with(".avro") { storage.Storage.write(.Hot, "arc_db.db/cpu/metadata/$name", b"x")? } }
+        assert run_pass(target(), options(), first.idle, { => false }, mut repaired)? == first
+        assert (try run_pass(target(), options(), .None, { => false }, mut repaired)) is .Err(_)
+        // Another file, or readers who are not told the version: it looks.
+        put("2026/01/01/00/c.parquet", rows([one], "v", false)?)?
+        assert (try run_pass(target(), options(), first.idle, { => false }, mut repaired)) is .Err(_)
+        gone("2026/01/01/00/c.parquet")?
+        assert run_pass(target(), options(), first.idle, { => false }, mut repaired)? == first
+        // Another version with the same number, as after a restore of the catalog alone.
+        let .Some(at) = first.location else { assert false; return }
+        let other = at.replace("/metadata/0", "/metadata/00")
+        assert iceberg.move_row(target().ident, .Some(at.clone()), other)?
+        assert (try run_pass(target(), options(), first.idle, { => false }, mut repaired)) != .Ok(first.clone())
+        assert iceberg.move_row(target().ident, .Some(other.clone()), at)?
+        storage.Storage.delete(.Hot, "arc_db.db/cpu/metadata/version-hint.text")?
+        assert (try run_pass(target(), options(), first.idle, { => false }, mut repaired)) is .Err(_)
+    }
+}
+
+test "a file without a single day is in the table, and one without rows is named" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory, compaction.OpenJobs.None } {
         iceberg.create_catalog()?
         let one = FIRST * DAY
@@ -96,11 +139,15 @@ test "files that no table can have are named, and keep out no others" {
         assert p.committed && p.more && p.waiting.is_empty()
         // The path says another day than the rows, and the rows count.
         put("2026/01/09/00/f.parquet", rows([one], "v", false)?)?
-        for _ in 0u64..2 { assert pass_once(few)?.committed }
+        for _ in 0u64..4 { assert pass_once(few)?.committed }
         let p = pass_once(few)?
         assert !p.committed && !p.more && p.waiting.is_empty()
-        assert p.left_out == ["db/cpu/2026/01/01/00/a.parquet: its rows are of more than one day, or some have no time", "db/cpu/2026/01/01/00/b.parquet: it has no rows, or no `time` with a time", "db/cpu/2026/01/01/00/c.parquet: it has no rows, or no `time` with a time"]
-        assert exported()? == "2026/01/01/00/d 1 1, 2026/01/01/00/e 1 1, 2026/01/09/00/f 1 1"
+        assert p.left_out == ["db/cpu/2026/01/01/00/b.parquet: it has no rows"]
+        assert exported()? == "2026/01/01/00/a plain 2, 2026/01/01/00/c plain 1, 2026/01/01/00/d 1 1, 2026/01/01/00/e 1 1, 2026/01/09/00/f 1 1"
+        // It goes like any other, and nothing is done twice.
+        gone("2026/01/01/00/a.parquet")?
+        assert pass_once(few)?.committed && !pass_once(few)?.committed
+        assert exported()? == "2026/01/01/00/c plain 1, 2026/01/01/00/d 1 1, 2026/01/01/00/e 1 1, 2026/01/09/00/f 1 1"
     }
 }
 
@@ -111,7 +158,7 @@ test "a measurement without time has no days" {
         assert pass_once(options())?.committed && exported()? == "x - 2"
         put("2026/01/01/00/a.parquet", rows([FIRST * DAY], "v", false)?)?
         assert pass_once(options())?.committed && exported()? == "2026/01/01/00/a - 1, x - 2"
-        assert pass_once(options())? == Passed { there: true }
+        assert told(pass_once(options())?) == Passed { there: true }
     }
 }
 
@@ -152,7 +199,7 @@ test "a column with two types leaves the table as it is" {
         assert why == "the column v is string in db/cpu/2026/01/01/00/b.parquet and long in the table"
         assert exported()? == "2026/01/01/00/a 1 1"
         let none: Vec<str> = []
-        assert (try run_pass(target(), options(), { => true }, mut none)) == .Err(.Stopped)
+        assert (try run_pass(target(), options(), .None, { => true }, mut none)) == .Err(.Stopped)
     }
 }
 
@@ -187,7 +234,7 @@ test "a file that goes while files come and go is not entered" {
         let p = provide { Busy(calls.share(), 12, false) } { pass_once(options())? }
         assert p.committed && waits(p) == "any: files come and go too fast"
         assert exported()? == "2026/01/02/00/b 2 1"
-        assert pass_once(options())? == Passed { there: true, committed: true }
+        assert told(pass_once(options())?) == Passed { there: true, committed: true }
         assert exported()? == "2026/01/01/daily 1 2, 2026/01/02/00/b 2 1, 2026/01/02/00/late 2 1"
     }
 }
@@ -223,8 +270,8 @@ test "what an earlier look put right is told" {
         assert pass_once(options())?.committed
         storage.Storage.delete(.Hot, "arc_db.db/cpu/metadata/version-hint.text")?
         let repaired: Vec<str> = []
-        let p = provide { Busy(calls.share(), 0, true) } { run_pass(target(), options(), { => false }, mut repaired)? }
-        assert p == Passed { there: true } && !repaired.is_empty()
+        let p = provide { Busy(calls.share(), 0, true) } { run_pass(target(), options(), .None, { => false }, mut repaired)? }
+        assert told(p) == Passed { there: true } && !repaired.is_empty()
     }
 }
 
@@ -246,7 +293,7 @@ test "a day that waits keeps out no other day" {
     }
 }
 
-test "a merged file that the table cannot have does not take away its inputs" {
+test "a merged file takes the place of its inputs, also with rows of several days" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory, compaction.OpenJobs.None } {
         iceberg.create_catalog()?
         let (one, two) = (FIRST * DAY, (FIRST + 1) * DAY)
@@ -258,8 +305,16 @@ test "a merged file that the table cannot have does not take away its inputs" {
         gone("2026/01/01/00/a.parquet")?
         gone("2026/01/01/01/b.parquet")?
         let p = pass_once(options())?
-        assert !p.committed && p.left_out.len() == 1 && p.waiting.len() == 1 && p.waiting[0].day == .Some(FIRST)
-        assert exported()? == "2026/01/01/00/a 1 1, 2026/01/01/01/b 2 1, 2026/01/02/00/c 2 1"
+        assert p.committed && p.left_out.is_empty() && p.waiting.is_empty() && exported()? == "2026/01/01/daily plain 2, 2026/01/02/00/c 2 1"
+        // One that no table can have keeps them: it may have their rows.
+        put("2026/01/02/daily.parquet", parquet.encode([parquet.Field { name: "time", column_type: .Int64, nullable: true }], [parquet.Column { values: .Int64([1]) }])?)?
+        gone("2026/01/02/00/c.parquet")?
+        let p = pass_once(options())?
+        assert !p.committed && p.left_out.len() == 1 && p.waiting.len() == 1 && p.waiting[0].day == .Some(FIRST + 1)
+        // So readers can look for files that are gone, and the next pass must not be skipped.
+        assert p.names_old && p.idle.is_none()
+        gone("2026/01/02/daily.parquet")?
+        put("2026/01/02/00/c.parquet", rows([two], "v", false)?)?
         // A file without rows has nothing that could be missed.
         put("2026/01/01/daily.parquet", rows([], "v", false)?)?
         assert pass_once(options())?.committed && exported()? == "2026/01/02/00/c 2 1"
@@ -319,10 +374,10 @@ test "entries that an older Go Arc made twice or without a day are made again" {
             // One in each commit.
             let few = options()
             few.most_adds = 1
-            assert pass_once(few)? == Passed { there: true, committed: true, more: true }
-            assert pass_once(few)? == Passed { there: true, committed: true }
+            assert told(pass_once(few)?) == Passed { there: true, committed: true, more: true }
+            assert told(pass_once(few)?) == Passed { there: true, committed: true }
             assert exported()? == "2026/01/01/00/a 1 1, 2026/01/01/00/b 1 1"
-            assert pass_once(few)? == Passed { there: true }
+            assert told(pass_once(few)?) == Passed { there: true }
         }
     }
 }
@@ -386,7 +441,7 @@ test "a new table has days although the first files cannot be read" {
 test "a file without a day that the table cannot have holds up nothing" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory, compaction.OpenJobs.None } {
         iceberg.create_catalog()?
-        put("x.parquet", rows([FIRST * DAY, (FIRST + 1) * DAY], "v", false)?)?
+        put("x.parquet", rows([], "v", false)?)?
         put("y.parquet", [1u8; 20])?
         put("2026/01/01/00/a.parquet", rows([FIRST * DAY], "v", false)?)?
         assert pass_once(options())?.committed
@@ -401,5 +456,170 @@ test "a file without a day that the table cannot have holds up nothing" {
         put("w2.parquet", [1u8; 20])?
         gone("w.parquet")?
         assert !pass_once(options())?.committed && exported()? == "2026/01/01/daily 1 1, w 1 1"
+    }
+}
+
+test "a quiet table whose published copy is cut short is put right" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory, compaction.OpenJobs.None } {
+        iceberg.create_catalog()?
+        storage.Storage.write(.Hot, "db/a/2026/01/01/00/x.parquet", rows([FIRST * DAY], "v", false)?)?
+        let .Some(t) = Tables {}.target("db/a/") else { assert false; return }
+        let o = Options { snapshots: 5, versions: 6 }
+        let said: Vec<str> = []
+        let p = run_pass(t, o, .None, { => false }, mut said)?
+        assert p.committed
+        let q = run_pass(t, o, .None, { => false }, mut said)?
+        assert q.idle is .Some(_)
+        let names = storage.Storage.list_level(.Hot, "arc_db.db/a/metadata/")?.files
+        let copy = ""
+        for n in names { if n.starts_with("v") && n.ends_with(".metadata.json") { copy = n.clone() } }
+        assert !copy.is_empty()
+        storage.Storage.write(.Hot, "arc_db.db/a/metadata/$copy", std.bytes.of_str("{}"))?
+        let r = run_pass(t, o, q.idle, { => false }, mut said)?
+        assert r.there && !said.is_empty()
+        let size = storage.Storage.size(.Hot, "arc_db.db/a/metadata/$copy")?
+        assert size != .Some(2)
+    }
+}
+
+priv fn timed(times: [i64]) -> Vec<u8> fails { parquet.Writer.Error } {
+    parquet.encode([parquet.Field { name: "time", column_type: .Timestamp { unit: .Micros, utc: true }, nullable: true }, parquet.Field { name: "v", column_type: .Int64, nullable: true }],
+        [parquet.Column { values: .Int64(times.to_vec()) }, parquet.Column { values: .Int64(times.to_vec()) }])?
+}
+priv fn timeless() -> Vec<u8> fails { parquet.Writer.Error } {
+    parquet.encode([parquet.Field { name: "v", column_type: .Int64, nullable: true }], [parquet.Column { values: .Int64([7]) }])?
+}
+priv fn with_v_text(times: [i64]) -> Vec<u8> fails { parquet.Writer.Error } {
+    parquet.encode([parquet.Field { name: "time", column_type: .Timestamp { unit: .Micros, utc: true }, nullable: true }, parquet.Field { name: "v", column_type: .String, nullable: true }],
+        [parquet.Column { values: .Int64(times.to_vec()) }, parquet.Column { values: .String(["x" for _ in times]) }])?
+}
+
+priv fn go_pass(o: Options) -> str needs { compaction.OpenJobs, sql.Db, storage.Storage, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let repaired: Vec<str> = []
+    match try run_pass(target(), o, .None, { => false }, mut repaired) {
+        .Ok(p) => "${if p.committed { "committed" } else { "same" }}${if p.more { " more" } else { "" }} left ${p.left_out.len()} waiting ${p.waiting.len()}",
+        .Err(e) => "FAILED ${e.text()}",
+    }
+}
+
+test "a new table whose first file has no column time" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory, compaction.OpenJobs.None } {
+        iceberg.create_catalog()?
+        storage.Storage.write(.Hot, "db/cpu/2026/01/01/00/a.parquet", timeless()?)?
+        storage.Storage.write(.Hot, "db/cpu/2026/01/01/00/b.parquet", timed([FIRST * DAY])?)?
+        let one = go_pass(options())
+        let two = go_pass(options())
+        assert "$one | $two" == "committed left 0 waiting 0 | same left 0 waiting 0" && exported()? == "2026/01/01/00/a plain 1, 2026/01/01/00/b 1 1"
+    }
+}
+
+test "a new table beside an empty file with time" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory, compaction.OpenJobs.None } {
+        iceberg.create_catalog()?
+        storage.Storage.write(.Hot, "db/cpu/2026/01/01/00/a.parquet", timed([])?)?
+        storage.Storage.write(.Hot, "db/cpu/2026/01/01/00/b.parquet", timeless()?)?
+        let one = go_pass(options())
+        let two = go_pass(options())
+        // An empty file decides nothing.
+        assert "$one | $two" == "committed left 1 waiting 0 | same left 1 waiting 0" && exported()? == "2026/01/01/00/b - 1"
+    }
+}
+
+test "a file of two days with another type of a column is a conflict like any other" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory, compaction.OpenJobs.None } {
+        iceberg.create_catalog()?
+        storage.Storage.write(.Hot, "db/cpu/2026/01/01/00/a.parquet", timed([FIRST * DAY])?)?
+        let one = go_pass(options())
+        storage.Storage.write(.Hot, "db/cpu/2026/01/01/00/old.parquet", with_v_text([FIRST * DAY, (FIRST + 1) * DAY])?)?
+        let two = go_pass(options())
+        assert one == "committed left 0 waiting 0" && two.starts_with("FAILED the column v is string")
+    }
+}
+
+test "a new table beside a file whose time is a number" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory, compaction.OpenJobs.None } {
+        iceberg.create_catalog()?
+        storage.Storage.write(.Hot, "db/cpu/2026/01/01/00/a.parquet", parquet.encode([parquet.Field { name: "time", column_type: .Int64, nullable: true }], [parquet.Column { values: .Int64([1]) }])?)?
+        storage.Storage.write(.Hot, "db/cpu/2026/01/01/00/b.parquet", timeless()?)?
+        assert go_pass(options()) == "committed left 1 waiting 0" && exported()? == "2026/01/01/00/b - 1"
+        // Later passes do not take it either, or every normal file would be a conflict.
+        assert go_pass(options()) == "same left 1 waiting 0"
+        put("2026/01/01/00/c.parquet", timed([FIRST * DAY])?)?
+        assert go_pass(options()) == "committed left 1 waiting 0" && go_pass(options()) == "same left 1 waiting 0"
+    }
+}
+
+priv fn with_missing_times() -> Vec<u8> fails { parquet.Writer.Error } {
+    parquet.encode([parquet.Field { name: "time", column_type: .Timestamp { unit: .Micros, utc: true }, nullable: true }], [parquet.Column { values: .Int64([FIRST * DAY, 0]), valid: .Some([true, false]) }])?
+}
+
+test "an entry with a day whose file has rows without a time is made again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory, compaction.OpenJobs.None } {
+        iceberg.create_catalog()?
+        put("2026/01/01/00/a.parquet", with_missing_times()?)?
+        put("2026/01/01/00/b.parquet", with_missing_times()?)?
+        assert go_pass(options()) == "committed left 0 waiting 0" && exported()? == "2026/01/01/00/a plain 2, 2026/01/01/00/b plain 2"
+        // Missing values of another column are no reason.
+        put("2026/01/02/00/c.parquet", parquet.encode([parquet.Field { name: "time", column_type: .Timestamp { unit: .Micros, utc: true }, nullable: true }, parquet.Field { name: "v", column_type: .Int64, nullable: true }],
+            [parquet.Column { values: .Int64([(FIRST + 1) * DAY]) }, parquet.Column { values: .Int64([0]), valid: .Some([false]) }])?)?
+        assert go_pass(options()) == "committed left 0 waiting 0" && go_pass(options()) == "same left 0 waiting 0"
+        gone("2026/01/02/00/c.parquet")?
+        assert go_pass(options()) == "committed left 0 waiting 0"
+        // As Go enters them: under the day of the other rows.
+        let t = target()
+        let home = iceberg.Home { ident: t.ident.clone(), store: .Hot, root: "/data/", dir: t.dir.clone() }
+        let found = iceberg.open_table(home, iceberg.new_uuid()?)?
+        let .Some(a) = found.table else { assert false; return }
+        let all: Vec<iceberg.Loaded> = []
+        for l in a.loaded {
+            let c = l.clone()
+            c.manifest.plain = false
+            for i: u64 in 0..c.entries.len() { c.entries[i].file.day = .Some(FIRST); c.entries[i].file.plain = false }
+            all.push(c)
+        }
+        let c = iceberg.commit(a.metadata, .Some(a.location.clone()), all, iceberg.Change { adds: [], removes: ["file:///data/db/cpu/2026/01/01/00/b.parquet"], keep_snapshots: 5, keep_versions: 6 }, iceberg.new_fresh()?)?
+        let _ = iceberg.write_commit(home, c, .Some(a.location.clone()), found.highest, iceberg.new_uuid()?)?
+        gone("2026/01/01/00/b.parquet")?
+        assert exported()? == "2026/01/01/00/a 1 2"
+        assert go_pass(options()) == "committed left 0 waiting 0" && exported()? == "2026/01/01/00/a plain 2" && go_pass(options()) == "same left 0 waiting 0"
+    }
+}
+
+test "a table that has time as a number goes on with it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory, compaction.OpenJobs.None } {
+        iceberg.create_catalog()?
+        for n in ["a", "b"] { put("2026/01/01/00/$n.parquet", timeless()?)? }
+        assert go_pass(options()) == "committed left 0 waiting 0"
+        let t = target()
+        let home = iceberg.Home { ident: t.ident.clone(), store: .Hot, root: "/data/", dir: t.dir.clone() }
+        let found = iceberg.open_table(home, iceberg.new_uuid()?)?
+        let .Some(a) = found.table else { assert false; return }
+        let m = a.metadata.clone()
+        iceberg.add_columns(mut m, [("time", iceberg.Type.Long)])?
+        let c = iceberg.commit(m, .Some(a.location.clone()), a.loaded, iceberg.Change { adds: [], removes: ["file:///data/db/cpu/2026/01/01/00/b.parquet"], keep_snapshots: 5, keep_versions: 6 }, iceberg.new_fresh()?)?
+        let _ = iceberg.write_commit(home, c, .Some(a.location.clone()), found.highest, iceberg.new_uuid()?)?
+        gone("2026/01/01/00/b.parquet")?
+        put("2026/01/01/00/c.parquet", parquet.encode([parquet.Field { name: "time", column_type: .Int64, nullable: true }], [parquet.Column { values: .Int64([1]) }])?)?
+        assert go_pass(options()) == "committed left 0 waiting 0" && exported()? == "2026/01/01/00/a - 1, 2026/01/01/00/c - 1" && go_pass(options()) == "same left 0 waiting 0"
+    }
+}
+
+/// As `ingest.write_statistics = false` in Go Arc: the footer does not say of which day the rows are.
+priv fn without_statistics(times: [i64]) -> Vec<u8> fails { parquet.Writer.Error } {
+    let w = parquet.Writer.new([parquet.Field { name: "time", column_type: .Timestamp { unit: .Micros, utc: true }, nullable: true }], parquet.Writer.Options { codec: .Uncompressed, statistics: false })?
+    let out: Vec<u8> = []
+    w.write_row_group([parquet.Column { values: .Int64(times.to_vec()) }], mut out)?
+    w.finish(mut out)?
+    out
+}
+
+test "files without statistics come under their day once a compaction has merged them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory, compaction.OpenJobs.None } {
+        iceberg.create_catalog()?
+        for n in ["a", "b"] { put("2026/01/01/00/$n.parquet", without_statistics([FIRST * DAY])?)? }
+        assert go_pass(options()) == "committed left 0 waiting 0" && exported()? == "2026/01/01/00/a plain 1, 2026/01/01/00/b plain 1"
+        put("2026/01/01/00/merged.parquet", timed([FIRST * DAY, FIRST * DAY])?)?
+        for n in ["a", "b"] { gone("2026/01/01/00/$n.parquet")? }
+        assert go_pass(options()) == "committed left 0 waiting 0" && exported()? == "2026/01/01/00/merged 1 2" && go_pass(options()) == "same left 0 waiting 0"
     }
 }

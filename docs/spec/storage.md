@@ -73,6 +73,8 @@ The root is made absolute and created with mode 0700. Directories are 0700 and f
 
 **Files no listing returns** (`local.go:1520`): `list_unusable` returns them with the reason. It leaves out `.arc-*.tmp` and the partials of valid keys, except when a directory has the name of the key: no upload can be for it **[run]**. So `x.part.part` and `dir.part` are in both lists.
 
+**Links** to directories below the root: writes follow them, listings do not, and DuckDB refuses the files behind them. So queries, compaction and the Iceberg export do not see such rows; a backup follows the link of a database and refuses that of a measurement. **[diff]** At the start the server names each database or measurement that is a link, ten at most and then how many more. The root itself can be a link.
+
 **Name spelling** (`name_spelling.go`): at start, probe files show whether the file system folds case or Unicode forms. If it does, or the probe fails, a database or measurement whose spelling differs from the one on disk is refused by `check_names`, `admit_names`, `storage_glob` and every listing. As in Go, reads, writes and deletes of a single key do not check it: callers admit the names first. The error kind says which of the two names conflicts.
 
 **Differences from Go**, all deliberate:

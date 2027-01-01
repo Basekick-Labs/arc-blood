@@ -1,0 +1,136 @@
+/// `x-arc-profile: true`.
+namespace query
+
+/// At most `rows` rows for each query.
+priv layer AtMost(rows: i64): governance.Governance {
+    fn admit(_caller: server.Caller) -> governance.Verdict { .Go { rows, seconds: 0 } }
+    fn capped(_q: governance.Capped) {}
+}
+
+/// A row limit is for a token, so it has one.
+priv fn profiled(d: str, e: Engine, route: u32, sql: str, value: str) -> server.Response needs { duckdb.Native, arc_metrics.Metrics, governance.Governance, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.Log } fails { storage.Error, std.sys.IoError } {
+    asked_as(d, e, route, sql, value, "POST", .Token { identity: server.Identity { id: 5, name: "five", permissions: ["read"] } })?
+}
+
+priv fn asked_as(d: str, e: Engine, route: u32, sql: str, value: str, method: str, caller: server.Caller) -> server.Response needs { duckdb.Native, arc_metrics.Metrics, governance.Governance, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.Log } fails { storage.Error, std.sys.IoError } {
+    let .Some(req) = server.Request.parse("$method /x HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\nx-arc-profile:$value\r\n\r\n", sql_body(sql)) else { return server.Response.empty(0) }
+    defer req.release()
+    req.route_id = route
+    req.caller = caller.clone()
+    provide { Tracking.Off, NoLicense, Fresh.Off, compaction.OpenJobs.None, compaction.Readers.None, auth.Access.ByToken, Anchors.Stored(true), storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$d/data" }]) } { handle(e, mut req) }
+}
+
+/// The number after `"$name":`.
+priv fn number_of(text: str, name: str) -> i64 {
+    let from = (text.find("\"$name\":") ?? return -1) + name.len + 3
+    let to = from
+    while to < text.len && text.byte(to) >= 48 && text.byte(to) <= 57 { to += 1 }
+    (try std.text.parse_i64(text[from..to])).ok() ?? -1
+}
+
+test "an answer says how long DuckDB took, when it is asked with the word true" {
+    provide { std.sys.Host, duckdb.Native, arc_metrics.Metrics.Live, std.Log.Null } {
+        let dir = std.test.TempDir.with_prefix("arc-query-")?
+        defer { std.test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        let e = engine_of(db)
+        provide { governance.Governance.Off } {
+            for (value, told) in [("true", true), ("  true ", true), ("TRUE", false), ("1", false), ("", false)] {
+                let text = text_of(profiled(d, e, QUERY, "SELECT 1 AS a", value)?)
+                assert "$value: ${text.contains("\"profile\"")}" == "$value: $told"
+            }
+            // Slow enough for a number, and the whole is never shorter than this part.
+            let text = text_of(profiled(d, e, QUERY, "SELECT count(*) AS n FROM range(30000000) t(i) WHERE i % 7 = hash(i) % 7", "true")?)
+            let (took, whole) = (number_of(text, "total_ms"), number_of(text, "execution_time_ms"))
+            assert took > 0 && took <= whole
+            assert text.ends_with("Z\",\"profile\":{\"total_ms\":$took,\"planner_ms\":0,\"execution_ms\":$took,\"rows_scanned\":0,\"latency_ms\":0}}")
+            assert text_of(profiled(d, e, QUERY, "SELECT 1 AS a WHERE false", "true")?).contains("\"data\":[],\"row_count\":0,")
+            for (route, sql) in [(QUERY_ARROW, "SELECT 1 AS a"), (ESTIMATE, "SELECT 1 AS a"), (QUERY, "SHOW DATABASES"), (QUERY, "SELECT nope"), (QUERY, "SELECT * FROM cpu")] {
+                let r = profiled(d, e, route, sql, "true")?
+                assert ("$route $sql", std.text.from_utf8_lossy(r.body.view_of()).contains("total_ms")) == ("$route $sql", false)
+            }
+        }
+        for (rows, first) in [(0i64, 0x88u8), (1, 0x8a)] {
+            provide { AtMost(rows) } {
+                let packed = profiled(d, e, QUERY_MSGPACK, "SELECT 1 AS a", "true")?.body
+                let end = std.bytes.Bytes.new()
+                pack_profile(mut end, 0)
+                // The two times differ from run to run.
+                assert packed.view_of()[0] == first && packed.len() > end.len()
+                let (got, want) = (std.text.from_utf8_lossy(packed.view_of()[packed.len() - 22..]), std.text.from_utf8_lossy(end.view_of()[end.len() - 22..]))
+                assert got == want
+                let text = std.text.from_utf8_lossy(packed.view_of())
+                let names = ["success", "columns", "types", "data", "row_count", "execution_time_ms", "timestamp", "profile", "rows_capped", "row_cap"]
+                let there = 0u8
+                for n in names { if text.contains(n) { there += 1 } }
+                assert 0x80 + there == first
+                assert rows == 0 || text_of(profiled(d, e, QUERY, "SELECT 1 AS a", "true")?).contains("\"rows_capped\":true,\"row_cap\":1,\"execution_time_ms\"")
+            }
+        }
+    }
+}
+
+test "the profile in MessagePack, as Go Arc sends it" {
+    let out = std.bytes.Bytes.new()
+    pack_profile(mut out, 3)
+    let text: fn(str) -> str = { s => hex(std.bytes.Bytes.from_vec(std.bytes.of_str(s))) }
+    let (zero, three) = ("cb0000000000000000", "cb4008000000000000")
+    assert hex(out) == "a7${text("profile")}85a8${text("total_ms")}${three}aa${text("planner_ms")}${zero}ac${text("execution_ms")}${three}ac${text("rows_scanned")}cf0000000000000000aa${text("latency_ms")}$zero"
+}
+
+/// Keeps the warnings about slow queries, each with its fields but the time.
+priv layer Log.Slow(out: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move _open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move _open) }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if msg != "Slow query detected" { return }
+        let line = if level == .Warn { "Warn" } else { "other" }
+        for f in fields {
+            match f {
+                .Str(name, v) => line.push(" $name=$v"),
+                .Uint(name, v) => if name == "execution_time_ms" { if v == 0 { line.push(" no time") } } else { line.push(" $name=$v") },
+                _ => line.push(" ?"),
+            }
+        }
+        out.with_mutex({ mut v => v.push(line.clone()) })
+    }
+}
+
+test "a slow query is logged once it is answered, without what stands in its strings" {
+    let lines: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer lines.release_mutex()
+    provide { std.sys.Host, duckdb.Native, Log.Slow(lines), arc_metrics.Metrics.Live, governance.Governance.Off } {
+        let dir = std.test.TempDir.with_prefix("arc-query-")?
+        defer { std.test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        let e = engine_of(db)
+        let slow = "SELECT count(*) AS n, 'secret' AS a, $$$$also$$$$ AS b FROM range(30000000) t(i) WHERE i % 7 = hash(i) % 7"
+        let shown = "SELECT count(*) AS n, '...' AS a, $$$$...$$$$ AS b FROM range(30000000) t(i) WHERE i % 7 = hash(i) % 7"
+        // Off, whatever the time.
+        let _ = profiled(d, e, QUERY, slow, "")?
+        e.slow_ms = 1
+        for (route, sql, logged) in [
+            (QUERY, "slow", true), (QUERY_MSGPACK, "slow", true), (QUERY_ARROW, "slow", true),
+            (ESTIMATE, "slow", false), (QUERY, "SHOW DATABASES", false), (QUERY, "SELECT * FROM cpu", false),
+            (QUERY, "SELECT sum(CAST(CASE WHEN i < 29000000 THEN '1' ELSE 'x' END AS INTEGER)) FROM range(30000000) t(i)", false),
+        ] {
+            let _ = profiled(d, e, route, if sql == "slow" { slow } else { sql }, "")?
+            let said = lines.with_mutex({ mut v => std.mem.replace(mut v, []) })
+            assert "$route $sql: ${std.text.join(said, "; ")}" == "$route $sql: ${if logged { "Warn sql=$shown row_count=1 token_name=five" } else { "" }}"
+        }
+        // Without a token, and for a HEAD request.
+        for (method, says) in [("POST", "Warn sql=$shown row_count=1 token_name="), ("HEAD", "")] {
+            let _ = asked_as(d, e, QUERY, slow, "", method, .AuthOff)?
+            let said = lines.with_mutex({ mut v => std.mem.replace(mut v, []) })
+            assert "$method: ${std.text.join(said, "; ")}" == "$method: $says"
+        }
+        e.slow_ms = 600_000
+        let _ = profiled(d, e, QUERY, slow, "")?
+        assert lines.with_mutex({ mut v => v.is_empty() }) && seen(arc_metrics.QUERY_SLOW_TOTAL) == 4
+    }
+}

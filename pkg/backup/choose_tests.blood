@@ -200,3 +200,109 @@ test "what a limited backup says about manifests and names" {
         }
     }
 }
+
+fn far_file(key: str) -> compaction.ElsewhereFile { compaction.ElsewhereFile { key: key.clone(), object: "x" } }
+
+/// Cold storage has `cpu/a` with its hot file still there, `cpu/c`, and all of `old/all`. `cpu/r` counts nowhere. Nothing is sure about `t/bad`.
+layer SomeFar(bad: str): compaction.Elsewhere {
+    fn keys(prefix: str) -> Vec<str> { ["$DAY/a.parquet", "$DAY/r.parquet", "u/gone/2026/03/01/g.parquet"].to_vec().filter { k => k.starts_with(prefix) } }
+    fn blocked(prefix: str) -> Option<str> { if bad == "blocked" && "t/bad/".starts_with(prefix) { .Some("its list is not stored") } else { .None } }
+    fn before_delete(_files: Vec<str>) fails { storage.Error } {}
+    fn view(table: str) -> compaction.ElsewhereView {
+        match table {
+            "s/cpu/" => compaction.ElsewhereView { files: [far_file("$DAY/a.parquet"), far_file("$DAY/c.parquet")], not_hot: ["$DAY/a.parquet", "$DAY/c.parquet", "$DAY/r.parquet"] }
+            "old/all/" => compaction.ElsewhereView { files: [far_file("old/all/2026/03/01/o.parquet")], not_hot: ["old/all/2026/03/01/o.parquet"] }
+            // Only a hot file that is still to be deleted, so `tables` does not name it.
+            "u/gone/" => compaction.ElsewhereView { not_hot: ["u/gone/2026/03/01/g.parquet"] }
+            "t/bad/" => compaction.ElsewhereView { refuse: if bad == "refused" { .Some("its list cannot be read") } else { .None } }
+            // For more than one table.
+            _ => compaction.ElsewhereView { refuse: if ["s/cpu/", "old/all/", "u/gone/"].to_vec().any({ t => t.starts_with(table) }) || bad == "refused" && "t/bad/".starts_with(table) { .Some("mixed") } else { .None } }
+        }
+    }
+    fn tables() -> Vec<str> fails { compaction.Busy } { if bad == "unknown" { fail compaction.Busy { prefix: "", reason: "nobody can tell" } }; if bad == "refused" { ["s/cpu/", "old/all/", "t/bad/"] } else { ["s/cpu/", "old/all/"] } }
+}
+
+fn chosen_far(databases: Vec<str>) -> str needs { storage.Storage, compaction.OpenJobs, compaction.FileLocks, std.Log, std.sys.Fs } {
+    let hold = compaction.FileLocks.hold("", std.time.seconds(0)) catch { compaction.Busy { .. } => return "busy", std.tasks.Cancelled {} => return "cancelled" }
+    defer compaction.FileLocks.release(move hold)
+    match try choose_files(hold, databases, { || .None }) { .Ok(c) => "${std.text.join(c.files.map({ f => f.path.clone() }), " ")}; ${std.text.join(c.far.map({ f => "${f.0}=${f.1}" }), " ")}", .Err(e) => "no: ${e.text}" }
+}
+
+test "files that count in cold storage are left out and counted" {
+    for bad in ["", "refused", "blocked", "unknown"] {
+        provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+            let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+            defer tmp.close() ?? ()
+            provide { storage.Storage.Local(stores(tmp.path())), SomeFar(bad) } { provide { compaction.OpenJobs.Live, compaction.FileLocks.Live("") } { provide { compaction.OpenJobs.AndElsewhere } {
+                begin_reading()?
+                let list = "_arc_tiering/files/s/cpu.json"
+                for k in ["$DAY/a.parquet", "$DAY/b.parquet", "$DAY/j.parquet", "$DAY/k.parquet", "$DAY/r.parquet", "s/mem/2026/03/01/m.parquet", "t/bad/2026/03/01/d.parquet", "u/gone/2026/03/01/g.parquet", "u/gone/2026/03/01/h.parquet", list] { data(k, 1)? }
+                // A compaction in the same table that is open and has its output.
+                let out = "$DAY/jk_daily.parquet"
+                compaction.write_manifest(job(out, 5, ["$DAY/j.parquet", "$DAY/k.parquet"]))?
+                data(out, 5)?
+                let s = "$DAY/b.parquet $out s/mem/2026/03/01/m.parquet"
+                let (t, u) = ("t/bad/2026/03/01/d.parquet", "u/gone/2026/03/01/h.parquet")
+                if bad == "unknown" {
+                    assert chosen_far([]) == "no: nobody can tell" && chosen_far(["s"]) == "no: nobody can tell" && chosen_far(["t"]) == "no: nobody can tell"
+                } else {
+                    // The trouble of a table stops the backups that it would be in.
+                    let why = match bad { "" => "", "refused" => "no: its list cannot be read", _ => "no: its list is not stored; try again in a minute" }
+                    assert chosen_far([]) == (if bad.is_empty() { "$s $t $u; old=1 s=2" } else { why.clone() })
+                    assert chosen_far(["t"]) == (if bad.is_empty() { "$t; " } else { why.clone() })
+                    assert chosen_far(["s"]) == "$s; s=2" && chosen_far(["old"]) == "; old=1" && chosen_far(["u"]) == "$u; "
+                    assert chosen_far(["none"]) == "no: the database none does not exist"
+                }
+            } } }
+        }
+    }
+}
+
+fn cold_list(state: str, key: str) -> str {
+    "{\"version\":1,\"files\":[{\"key\":\"2026/03/01/$key.parquet\",\"tag\":\"abcd1234\",\"state\":\"$state\",\"size\":7,\"since\":0}],\"drop\":[]}"
+}
+
+/// With the lists as tiering reads them. In `lists`, `c` is a file that counts in cold storage, and `r` one that counts nowhere.
+test "a table counts for itself, with or without a directory" {
+    let mixed = "no: the directory of this table also has files of another table that are in cold storage, or may be"
+    for (files, lists, databases, want) in [
+        ("u/g/r u/g/h", "u/g=r", "", "u/g/h; "),
+        // Its directory is gone, or that of its database.
+        ("u/x/h", "u/g=r", "", "u/x/h; "),
+        ("u/x/h", "u/g=r", "u", "u/x/h; "),
+        ("v/x/h", "u/g=r", "", "v/x/h; "),
+        ("u/x/h", "u/g=r u/i=c", "", "u/x/h; u=1"),
+        ("v/x/h", "u/g=c", "", "v/x/h; u=1"),
+        // The database of a spoke.
+        ("a/b/c/c a/b/c/h", "a/b/c=c", "a", "a/b/c/h; a=1"),
+        ("a/b/c/r a/b/c/h", "a/b/c=r", "a", "a/b/c/h; "),
+        ("a/b/h a/b/c/h", "a/b/c=c", "", "a/b/h a/b/c/h; a=1"),
+        // Nobody says how many files the table `a/b` has in cold storage.
+        ("a/b/c/h", "a/b=c a/b/c=c", "", mixed.clone()),
+        ("a/b/h a/b/c/h", "a/b=c a/b/c=c", "", mixed.clone()),
+        ("a/b/r a/b/h a/b/c/h", "a/b=r a/b/c=c", "", mixed.clone()),
+        // Not a database of a backup.
+        ("u/x/h", "_kept/g=c", "", "u/x/h; "),
+        // Another reason in the same database, or for all of it.
+        ("u/x/h", "u/i=c !u/x/", "", "no: closed for a test"),
+        ("u/x/h", "u/i=c !u/", "", "no: closed for a test"),
+    ] {
+        provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+            let tmp = std.test.TempDir.with_prefix("arc-backup-")?
+            defer tmp.close() ?? ()
+            provide { storage.Storage.Local(stores(tmp.path())), compaction.FileLocks.Live(""), compaction.OpenJobs.Live, tiering.Cold.Lists, compaction.Elsewhere.OfCold, compaction.OpenJobs.AndElsewhere } {
+                for f in files.split(" ") { let at = f.rfind("/")?; data("${f[0..at]}/2026/03/01/${f[at + 1..f.len()]}.parquet", 1)? }
+                begin_reading()?
+                for l in lists.split(" ") {
+                    if l.starts_with("!") { compaction.OpenJobs.close("test", l[1..l.len()].clone(), "closed for a test"); continue }
+                    let at = l.find("=")?
+                    let key = l[at + 1..l.len()].clone()
+                    storage.Storage.write(.Hot, "_arc_tiering/files/${l[0..at]}.json", std.bytes.of_str(cold_list(if key == "c" { "cold" } else { "removing" }, key)))?
+                }
+                assert tiering.Cold.load() == ""
+                let got = chosen_far(if databases.is_empty() { [] } else { [databases.clone()] }).replace("/2026/03/01/", "/").replace(".parquet", "")
+                assert "$files, $lists: $got" == "$files, $lists: $want"
+            }
+        }
+    }
+}
