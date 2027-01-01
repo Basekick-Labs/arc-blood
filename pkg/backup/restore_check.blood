@@ -16,6 +16,20 @@ fn check_restore(db: duckdb.Db, id: str, mode: Mode, stop: || -> Option<str>) ->
     let held = read_backup(id, mode, stop)?
     if !held.gaps.is_empty() { std.Log.warn("The backup lacks files, so the restore will too", [.Str("backup_id", id), .Str("files", held.gaps)]) }
     if !held.parked.is_empty() { std.Log.warn("The backup has damaged compaction manifests. Files of such a job can hold rows twice, and queries count them twice after the restore too", [.Str("backup_id", id), .Str("manifests", std.text.join(held.parked.map { p => p.key.clone() }, ", "))]) }
+    compare_now(db, move held, mode, mut Looked { ours: Map.new(), theirs: Map.new() }, stop)?
+}
+
+/// The times of files that were read already, so that the second comparison, when nobody can write, is quick.
+struct Looked {
+    ours: Map<str, Times>
+    /// A file in storage can be replaced meanwhile.
+    theirs: Map<str, (Mark, Times)>
+}
+
+/// Compares the backup with the files that are here now.
+fn compare_now(db: duckdb.Db, move held: Held, mode: Mode, mut looked: Looked, stop: || -> Option<str>) -> Work
+    needs { storage.Storage, duckdb.Native, std.sys.Poll, std.sys.Fs, std.Log } fails { CannotRestore }
+{
     refuse_tiering()?
     let live = live_files(held.databases, mode, stop)?
     if storage.Storage.configured(.Hot) is .Some(i) && i.folds_names {
@@ -28,7 +42,7 @@ fn check_restore(db: duckdb.Db, id: str, mode: Mode, stop: || -> Option<str>) ->
         let c = compared.changed[0]
         fail CannotRestore { text: "${compared.changed.len()} files of the backup are in storage with another size, for example ${c.key}. A restore with this mode does not replace them; use replace" }
     }
-    if mode == .Merge { refuse_overlaps(db, id, compared, !held.parked.is_empty(), stop)? }
+    if mode == .Merge { refuse_overlaps(db, held.manifest.text("backup_id"), compared, !held.parked.is_empty(), mut looked, stop)? }
     Work { held, compared }
 }
 
@@ -56,16 +70,24 @@ fn live_files(databases: Vec<str>, mode: Mode, stop: || -> Option<str>) -> Vec<S
 priv fn not_listed(text: str) -> CannotRestore { CannotRestore { text: "the storage cannot be read: $text" } }
 
 /// Refuses a merge after which a table could have a row twice.
-priv fn refuse_overlaps(db: duckdb.Db, id: str, c: Compared, parked: bool, stop: || -> Option<str>) needs { storage.Storage, duckdb.Native, std.sys.Poll, std.Log } fails { CannotRestore } {
+priv fn refuse_overlaps(db: duckdb.Db, id: str, c: Compared, parked: bool, mut looked: Looked, stop: || -> Option<str>) needs { storage.Storage, duckdb.Native, std.sys.Poll, std.sys.Fs, std.Log } fails { CannotRestore } {
     let (add, foreign) = files_to_look_at(c, parked)?
     let (ours, theirs): (Vec<Timed>, Vec<Timed>) = ([], [])
+    let root = if storage.Storage.configured(.Hot) is .Some(i) { i.root.clone() } else { "" }
     for k in add {
         if stop() is .Some(why) { fail CannotRestore { text: why } }
-        ours.push(Timed { key: k.key.clone(), times: file_times(db, STORE, "$id/data/${k.key}") })
+        let times = looked.ours.get_cloned(k.key) ?? file_times(db, STORE, "$id/data/${k.key}")
+        // What could not be told is asked again: a disk can have been slow.
+        if times != .Unknown { looked.ours.insert(k.key.clone(), times) }
+        ours.push(Timed { key: k.key.clone(), times })
     }
     for l in foreign {
         if stop() is .Some(why) { fail CannotRestore { text: why } }
-        theirs.push(Timed { key: l.key.clone(), times: file_times(db, .Hot, l.key) })
+        let mark = mark_of("$root${l.key}")
+        let known: Option<Times> = if looked.theirs.get_cloned(l.key) is .Some((then, t)) && mark == .Some(then) { .Some(t) } else { .None }
+        let times = known ?? file_times(db, .Hot, l.key)
+        if mark is .Some(m) && times != .Unknown { looked.theirs.insert(l.key.clone(), (m, times)) }
+        theirs.push(Timed { key: l.key.clone(), times })
     }
     let found = overlaps(ours, theirs)?
     if found.is_empty() { return }

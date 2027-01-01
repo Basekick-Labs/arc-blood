@@ -1,0 +1,102 @@
+namespace arc_azure
+
+/// `act` on the shared interface.
+priv fn act(what: str) needs { remote_storage.Objects } fails { store_http.Failure } {
+    match what {
+        "put" => remote_storage.Objects.put(.Cold, "k", std.bytes.of_str("hello"), "text/plain", MARK)?
+        "elsewhere" => remote_storage.Objects.put(.Hot, "k", std.bytes.of_str("hello"), "text/plain", MARK)?
+        "delete" => remote_storage.Objects.delete(.Cold, "k")?
+        _ => {
+            let u = remote_storage.Objects.begin(.Cold, "k", "text/plain", MARK)?
+            if (try remote_storage.Objects.push(.Cold, mut u, std.bytes.of_str("hello"))) is .Err(_) { remote_storage.Objects.drop(.Cold, u)? }
+        }
+    }
+}
+
+test "writes, deletes and dropped uploads" {
+    for (what, next, want) in [
+        ("put", [nothing(), ok(201), ok(201, "v1")].to_vec(), "done: head put:block put:blocklist=new"),
+        ("put", [nothing(), ok(201), no(403, "AuthorizationFailure")].to_vec(), "Refused AuthorizationFailure unsure: head put:block put:blocklist=new head"),
+        ("elsewhere", Vec<store_http.Does>.new(), "BadAnswer : "),
+        ("delete", [nothing()].to_vec(), "done: delete"),
+        // The block of a dropped upload can still arrive, also when nobody has acknowledged it.
+        ("drop", [nothing(), ok(201), lost(), lost(), lost(), list("", block_id(MARK, 0)), nothing(), nothing(), nothing(), ok(201), ok(201, "x"), ok(202)].to_vec(), "done: head put:block put:block put:block put:block get:blocklist head head get:blocklist put:block put:blocklist=new delete=x"),
+        // An object that is there keeps its version.
+        ("drop", [stored_at("v1", "other"), ok(201), lost(), lost(), lost(), list("", block_id(MARK, 0)), stored_at("v1", "other")].to_vec(), "done: head put:block put:block put:block put:block get:blocklist head"),
+        // Nobody can cancel it, so it asks only once.
+        ("drop", [nothing(), ok(201), lost(), lost(), lost(), lost()].to_vec(), "NoAnswer : head put:block put:block put:block put:block get:blocklist"),
+        ("delete all", [ok(202), no(403, "AuthorizationFailure"), ok(202), lost(), lost(), lost()].to_vec(), "b Refused AuthorizationFailure, d NoAnswer  unsure, e NoAnswer  unsure: delete delete delete delete delete delete"),
+    ] {
+        let s = store_http.script(next.clone())
+        defer std.sync.Shared.release_mutex(move s)
+        let a = access()?
+        provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, store_http.Scripted(s) } {
+            provide { AzureObjects([AzureStore { id: .Cold, access: a }]) } {
+                if what == "delete all" {
+                    let failed = remote_storage.Objects.delete_all(.Cold, ["a", "b", "c", "d", "e"]).map({ x => "${x.0} ${outcome(x.1)}" })
+                    assert "${std.text.join(failed, ", ")}: ${asked(s)}" == want
+                    continue
+                }
+                let end = match try act(what) { .Ok(_) => "done", .Err(f) => outcome(f) }
+                assert "$end: ${asked(s)}" == want
+            }
+        }
+    }
+}
+
+test "uploads that have not ended" {
+    let page = store_http.Does.Says { status: 200, headers: [ID.clone()], body: "<EnumerationResults><Blobs><Blob><Name>a</Name><Properties/></Blob><Blob><Name>b</Name><Properties><Content-Length>0</Content-Length></Properties></Blob><Blob><Name>c</Name><Properties><Content-Length>3</Content-Length></Properties></Blob><Blob><Name>d</Name><Properties/><Metadata><arcvoid>1</arcvoid></Metadata></Blob></Blobs><NextMarker>m</NextMarker></EnumerationResults>" }
+    let last = store_http.Does.Says { status: 200, headers: [ID.clone()], body: "<EnumerationResults><Blobs><Blob><Name>e</Name><Properties/></Blob></Blobs><NextMarker/></EnumerationResults>" }
+    let s = store_http.script([page, nothing(), stored_at("v1", "", 0), last, nothing()])
+    defer std.sync.Shared.release_mutex(move s)
+    let a = access()?
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, store_http.Scripted(s) } {
+        // `b` is an empty object, `c` has content, and `d` is what an interrupted `settle` has left.
+        assert open_uploads(a, "")? == ["d", "a", "e"]
+    }
+}
+
+test "whether the container is there" {
+    for (answer, want) in [(store_http.Does.Says { status: 200, headers: [ID.clone()], body: "<EnumerationResults/>" }, "true"), (no(404, "ContainerNotFound"), "false"), (no(403, "AuthorizationFailure"), "Refused AuthorizationFailure"), (no(404, ""), "Refused NotFound")] {
+        let s = store_http.script([answer.clone()])
+        defer std.sync.Shared.release_mutex(move s)
+        let a = access()?
+        provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, store_http.Scripted(s) } {
+            assert (match try is_there(a) { .Ok(b) => "$b", .Err(f) => outcome(f) }) == want
+        }
+    }
+}
+
+test "what the codes of Azure mean" {
+    let a = access()?
+    let s = store_http.script([])
+    defer std.sync.Shared.release_mutex(move s)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, store_http.Scripted(s) } {
+        provide { AzureObjects([AzureStore { id: .Cold, access: a }]) } {
+            for (code, want) in [("BlobNotFound", remote_storage.Meaning.NoObject), ("ContainerNotFound", .NoStore), ("ConditionHeadersNotSupported", .NotSupported), ("NotFound", .Other), ("AuthorizationFailure", .Other)] {
+                assert remote_storage.Objects.meaning(store_http.Failure { what: .Refused, status: 404, code: code.clone() }) == want
+            }
+        }
+    }
+}
+
+test "a part that is sent again has another id" {
+    let s = store_http.script([nothing(), ok(201), lost(), lost(), lost(), ok(201)])
+    defer std.sync.Shared.release_mutex(move s)
+    let a = access()?
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed, store_http.Scripted(s) } {
+        provide { AzureObjects([AzureStore { id: .Cold, access: a }]) } {
+            let u = remote_storage.Objects.begin(.Cold, "k", "text/plain", MARK) catch { f => fail BadSettings { text: outcome(f) } }
+            assert (try remote_storage.Objects.push(.Cold, mut u, b"x")) is .Err(_)
+            assert (try remote_storage.Objects.push(.Cold, mut u, b"x")) is .Ok(_)
+        }
+    }
+    let ids: Vec<str> = []
+    for r in s.with_mutex({ x => x.seen.clone() }) {
+        if !r.url.contains("blockid=") { continue }
+        let id = r.url.split("blockid=")[1].split("&")[0].clone()
+        assert !ids.contains(id)
+        ids.push(id)
+    }
+    assert ids.len() == 5
+}
