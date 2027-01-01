@@ -72,9 +72,9 @@ def whose(path):
     try: return db.execute('SELECT group_concat(name) FROM api_tokens').fetchone()[0]
     finally: db.close()
 
-def run(root, at, *args):
+def run(root, at, *args, db=None):
     """With `replace`, `arc.db` is restored too. A start always looks for one that waits."""
-    own = '' if 'append' in args else f'{root}/db/arc.db'
+    own = db or ('' if 'append' in args else f'{root}/db/arc.db')
     p = subprocess.run([BIN, root, *args], env={**os.environ, 'CRASH_AT': str(at), 'ARC_DB': own}, capture_output=True, text=True, timeout=120)
     return p.returncode, p.stdout, p.stderr
 
@@ -132,6 +132,13 @@ def main():
                 answered = 'restored' in out
                 shutil.copytree(root, f'{base}/second'); shutil.copytree(root, f'{base}/undo')
                 begun = os.path.exists(f'{root}/data/_restore_state/journal')
+                if begun and mode == 'replace':
+                    # A start with another storage and the same arc.db must not take what belongs to the restore.
+                    files = lambda: {n: open(f'{root}/db/{n}', 'rb').read() for n in os.listdir(f'{root}/db')}
+                    there = files(); os.makedirs(f'{base}/wrong/data')
+                    code, out, err = run(f'{base}/wrong', 0, db=f'{root}/db/arc.db')
+                    assert code > 0 and 'has not ended' in err and ID in err and files() == there, (mode, at, 'another storage', code, out, err)
+                    shutil.rmtree(f'{base}/wrong')
                 # The next start.
                 code, out, err = run(root, 0); assert code == 0, (mode, at, out, err)
                 starts[out.strip()] += 1
