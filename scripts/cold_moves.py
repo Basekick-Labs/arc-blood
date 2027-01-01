@@ -11,6 +11,7 @@ SeaweedFS (scripts/fetch-seaweedfs.sh) is the store, behind a proxy that knows w
   stop    SIGSTOP at such a request. A server with a copy of the data directory takes the store over, moves the rest, and then
           the first one goes on, with its request still on the way
   lost    somebody deletes objects by hand. They are found, one is brought back, and one is given up, with a SIGKILL in between
+  swap    an object is written again with the same size and other bytes, after its file counts as cold and before the hot copy is gone
 Queries count all the time. An answer is right or an error, never short or double. At the end no object that a list names is
 missing, and none is there that no list names.
 """
@@ -330,11 +331,32 @@ def loses_files(a):
     status, text = a.ask('POST', '/api/v1/tiering/reconcile'); assert status == 200 and kept() == {'to_remove': 0}, (status, text, kept()); assert beside[len(path):] in objects(); remove(beside)
     print('ok: a lost file is given up; kills right after the record: %s' % kills, flush=True); return a
 
+def swaps(a):
+    """The hot copy is the only good one then, and nobody but the ETag can tell. Queries read the bad one for a moment, so none runs beside it."""
+    fill_beside(a, ['swap']); swapped = []
+    def plan(line):
+        # The copy of the list goes out after the switch, and before the first hot copy is deleted.
+        if not swapped and line.startswith('PUT ') and '_arc_tiering/files/' in line and 'swap' in line:
+            e = next((e for e in a.lists()['m/swap']['files'] if e['state'] == 'cold'), None)
+            if e:
+                assert e['etag'], e; path = '/%s/%s/m/swap/%s-%s.parquet' % (BUCKET, PREFIX, e['key'][:-8], e['tag']); body = store.call('GET', path)[1]; assert len(body) == e['size']
+                assert store.call('PUT', path, body[:200] + bytes([body[200] ^ 1]) + body[201:])[0] == 200; swapped.append((e, path))
+        return 'pass'
+    proxy.plan = plan; status, text = a.migrate(); proxy.plan = None; assert status == 200 and swapped, text
+    e, path = swapped[0]; assert 'm/swap/' + e['key'] in a.hot() and a.count('swap') == GOOD and 'written again by somebody else' in a.said(), a.said()[-3000:]
+    def paused(): return json.loads(a.ask('GET', '/api/v1/tiering/status')[1])['cold_files'].get('paused_tables')
+    assert paused() == ['m/swap']; before = a.hot(); status, text = a.migrate(); assert status == 200 and a.hot() == before, (before, a.hot())
+    status, text = a.ask('POST', '/api/v1/tiering/reconcile'); assert status == 200 and paused() is None, text
+    until('all files to move', lambda: a.migrate()[0] == 200 and not a.hot(), 90)
+    # The next one has a new name.
+    assert path[len('/%s/%s/' % (BUCKET, PREFIX)):] not in ['m/swap/%s-%s.parquet' % (x['key'][:-8], x['tag']) for x in a.lists()['m/swap']['files']]
+    audit(a, ['swap'], 'an object was written again'); print('ok: an object that somebody writes again before the hot copy is gone', flush=True); return a
+
 def quiet(f):
     try: f(); return True
     except (OSError, http.client.HTTPException): return False
 
 a = Server('a'); a.start()
-for part in (sys.argv[3] if len(sys.argv) > 3 else 'kill,lose,lost,stop').split(','): a = {'kill': kills, 'lose': loses, 'stop': stops, 'lost': loses_files}[part](a)
+for part in (sys.argv[3] if len(sys.argv) > 3 else 'kill,lose,swap,lost,stop').split(','): a = {'kill': kills, 'lose': loses, 'swap': swaps, 'stop': stops, 'lost': loses_files}[part](a)
 a.stop()
 print('0 failed')

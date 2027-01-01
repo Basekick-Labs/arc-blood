@@ -1,0 +1,155 @@
+namespace tiering
+
+/// The first look at an object is the last thing that the permit lasts for, and right after it somebody writes the object again.
+priv layer LateLook(h: std.sync.Shared<std.sync.Mutex<World>>, t: std.sync.Shared<std.sync.Mutex<Clocks>>): storage.Storage needs { storage.Storage } {
+    fn stat(on: storage.StoreId, key: str) -> Option<storage.Stat> fails { storage.Error } {
+        let seen = storage.Storage.stat(on, key)?
+        let first = h.with_mutex { mut w =>
+            let now = w.late_look && key.contains("/a_daily")
+            if now {
+                w.late_look = false
+                w.rewritten = ["/a_daily"]
+            }
+            now
+        }
+        if first { pass(t, 6, 6) }
+        seen
+    }
+    ..
+}
+
+priv fn hot_of(h: std.sync.Shared<std.sync.Mutex<World>>) -> Vec<bool> { h.with_mutex({ w => [w.hot.contains(A), w.hot.contains(B), w.hot.contains(C)] }) }
+
+test "a hot copy goes only while the store has the object that the upload has made" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h.release_mutex()
+    let t = std.sync.Shared.new_mutex(Clocks {})
+    defer t.release_mutex()
+    provide { std.sys.MemFs(), Machine(t), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Stores(h), Columned(h), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } { provide { LateLook(h, t) } {
+        std.sys.Fs.make_dir_all("/none/_arc_tiering/files")?
+        assert Cold.load() == ""
+        let files = three(h)
+        let m = Mover.new()
+        defer m.close()
+        // Hot copies cannot be deleted at first.
+        h.with_mutex { mut w => w.stuck = true }
+        let out = Moved {}
+        m.move_files(files, 2, std.u64.MAX, { => false }, mut out)?
+        let list = Cold.list_of("d/m") ?? TableList.none()
+        assert out == Moved { moved: 3 } && list.entries.entries_cloned().all({ e => e.1.state == .Cold && e.1.etag is .Some(x) && x.len() == 33 })
+        // The store leaves the version out: no answer is no reason for anything.
+        h.with_mutex { mut w =>
+            w.stuck = false
+            w.unsaid = true
+        }
+        m.finish(["d/m"], std.u64.MAX, { => false })?
+        assert hot_of(h) == [true, true, true] && (Cold.list_of("d/m") ?? TableList.none()) == list && m.paused() == []
+        // Somebody writes an object again with the same size, right after the look, and the permit ends then.
+        h.with_mutex { mut w =>
+            w.unsaid = false
+            w.late_look = true
+        }
+        m.finish(["d/m"], std.u64.MAX, { => false })?
+        assert hot_of(h) == [true, false, false] && !h.with_mutex({ w => w.late_look || w.log.contains("delete $A") })
+        let now = Cold.list_of("d/m") ?? TableList.none()
+        assert now.entries.entries_cloned().len() == 2 && now.drop.len() == 1 && m.paused() == ["d/m"]
+        // Until the pause is over its files stay, and the operator can end it.
+        h.with_mutex { mut w => w.rewritten = [] }
+        let again = Moved {}
+        m.move_files([files[0].clone()], 1, std.u64.MAX, { => false }, mut again)?
+        assert again == Moved { later: 1 } && hot_of(h)[0]
+        m.end_pauses()
+        let last = Moved {}
+        m.move_files([files[0].clone()], 1, std.u64.MAX, { => false }, mut last)?
+        assert last == Moved { moved: 1 } && hot_of(h) == [false, false, false]
+    } } }
+}
+
+test "a pause ends by itself after a day" {
+    let t = std.sync.Shared.new_mutex(Clocks {})
+    defer t.release_mutex()
+    provide { Machine(t) } {
+        let m = Mover.new()
+        defer m.close()
+        m.note_replaced("d/m")
+        pass(t, 24 * 60 - 1, 0)
+        assert m.paused() == ["d/m"]
+        pass(t, 1, 0)
+        assert m.paused() == []
+    }
+}
+
+test "an upload counts only when the store says its version twice" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h.release_mutex()
+    let t = std.sync.Shared.new_mutex(Clocks {})
+    defer t.release_mutex()
+    provide { std.sys.MemFs(), Machine(t), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Stores(h), Columned(h), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        std.sys.Fs.make_dir_all("/none/_arc_tiering/files")?
+        assert Cold.load() == ""
+        let files = three(h)
+        let m = Mover.new()
+        defer m.close()
+        for (silent, unsaid, rewritten, why) in [(true, false, "nothing?", "does not say"), (false, true, "nothing?", "does not say"), (false, false, "_daily-", "another ETag")] {
+            h.with_mutex { mut w =>
+                w.silent = silent
+                w.unsaid = unsaid
+                w.rewritten = [rewritten.clone()]
+                w.log = []
+            }
+            let out = Moved {}
+            let end = try m.move_files(files, 1, std.u64.MAX, { => false }, mut out)
+            assert end is .Err(.Failed(e)) && e.kind == .Unsupported && e.text.contains(why)
+            // One upload, and no more in this round.
+            assert out == Moved { failed: 1, later: 2 } && Cold.view("d/m/").files == [] && hot_of(h) == [true, true, true]
+            assert h.with_mutex({ w => w.log.filter({ l => l.starts_with("upload ") }).len() }) == 1
+        }
+    } }
+}
+
+priv fn seen(size: u64, version: str) -> Option<storage.Stat> { .Some(storage.Stat { size, version: version.clone() }) }
+
+test "what the store says about an object" {
+    let e = Entry { tag: "00112233", state: .Cold, size: 5, rows: .None, newest_us: .None, since: 0, schema: .None, refused: .None, etag: .Some("x") }
+    let old = Entry { etag: .None, ..e.clone() }
+    assert judge(seen(5, "x"), e) == .Same && judge(seen(5, "y"), e) == .Replaced && judge(seen(5, ""), e) == .Unsaid
+    assert judge(seen(4, "x"), e) == .Gone && judge(.None, e) == .Gone && judge(seen(4, ""), old) == .Gone && judge(.None, old) == .Gone
+    // From a list that does not have it.
+    assert judge(seen(5, "y"), old) == .BySize && judge(seen(5, ""), old) == .BySize
+}
+
+test "a list keeps the version, and can be without it" {
+    let e = Entry { tag: "00112233", state: .Cold, size: 5, rows: .None, newest_us: .None, since: 1, schema: .None, refused: .None }
+    let long = std.text.join(["x" for _ in 0..200], "")
+    for etag in [Option<str>.None, .Some("0123abc-2"), .Some("with \" a quote"), .Some(long.clone())] {
+        let l = TableList.none()
+        l.entries.insert("2025/01/02/a_daily.parquet", Entry { etag: etag.clone(), ..e.clone() })
+        let text = l.encode()
+        assert text.contains("\"etag\"") == (etag is .Some(_)) && decode_list(std.bytes.of_str(text)) == Result<TableList, str>.Ok(l)
+    }
+    for etag in ["", "x$long"] {
+        let l = TableList.none()
+        l.entries.insert("2025/01/02/a_daily.parquet", Entry { etag: .Some(etag.clone()), ..e.clone() })
+        assert decode_list(std.bytes.of_str(l.encode())) == Result<TableList, str>.Err("\"2025/01/02/a_daily.parquet\" has an unusable etag")
+    }
+}
+
+test "another object is the last copy when its file's own was written again" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h.release_mutex()
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Live, storage.Storage.Local([]) } { provide { Stores(h) } {
+        let e = Entry { tag: "00112233", state: .Cold, size: 5, rows: .None, newest_us: .None, since: 0, schema: .None, refused: .None, etag: .Some(etag_of("12345")) }
+        let l = TableList.none()
+        l.entries.insert("2025/01/02/a_daily.parquet", e)
+        h.with_mutex { mut w => { let _ = w.cold.insert("d/m/2025/01/02/a_daily-00112233.parquet", "12345") } }
+        let other = "2025/01/02/a_daily-44556677.parquet"
+        assert is_last_copy(l, "d/m", other) == .No
+        h.with_mutex { mut w => w.unsaid = true }
+        assert is_last_copy(l, "d/m", other) == .NoAnswer
+        h.with_mutex { mut w =>
+            w.unsaid = false
+            w.rewritten = ["a_daily-0011"]
+        }
+        assert is_last_copy(l, "d/m", other) == .Yes
+    } }
+}
