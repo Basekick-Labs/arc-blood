@@ -182,9 +182,10 @@ Steps:
 |---|---|---|
 | The disk is full, or a mount or a permission is wrong | Put that right and start Arc: it finishes the restore | None |
 | A staged file is missing or damaged | Copy it again from the backup to the name that the message gives, and start Arc. It checks the size | None |
-| It should not be finished | Create an empty file `_restore_state/undo` and start Arc. It takes out what the restore published, moves the old files, anchors and notes back, puts the old configuration back, and removes the staged `arc.db`. This needs only the old files, so it also works when restored ones are lost or damaged. An undo that is cut off continues at the next start; without the file `undo` the next start completes the restore instead | The restore has no effect. No rows are lost: the databases took none in between |
+| It should not be finished | Create an empty file `_restore_state/undo` and start Arc. It takes out what the restore published, moves the old files, anchors and notes back, puts the old configuration back, and removes the `arc.db` that it has copied. Of the data this needs only the old files, so it also works when restored ones are lost or damaged. An undo that is cut off continues at the next start; without the file `undo` the next start completes the restore instead | The restore has no effect. No rows are lost: the databases took none in between |
 | The journal is damaged | Arc uses the second copy by itself | None |
-| Both copies are damaged | Move `_restore_state/`, `_restore_staging/` and `_restore_old/` out of the storage, start Arc, and restore again with `replace` | Rows written after the backup are only in the files of `_restore_old/`, without their names |
+| Its `arc.db` is not where `auth.db_path` is | See section 6, `arc.db.restore-open` | None |
+| Both copies are damaged | Move `_restore_state/`, `_restore_staging/` and `_restore_old/` out of the storage, and `arc.db.restoring`, `arc.db.pending-restore` and `arc.db.restore-open`, if they are there, away from `arc.db`. Start Arc, and restore again with `replace` | Rows written after the backup are only in the files of `_restore_old/`, without their names |
 
 Slice 4 tests every row of this table, and an undo after a kill at every step, with and without `arc.db`. `arc.db` itself is replaced only when the journal is gone, so an undo never has to bring it back.
 
@@ -204,9 +205,11 @@ The restore copies the database in step 2 to `arc.db.restoring`, beside the real
 
 **`arc.db.restore-open`** is a note beside it, from right before the journal is written until right after it is gone. It names the backup and the storage, and has a random text that the journal and `_restore_state/arc-db` have too, so it is recognized when the storage has moved. The start ends the restores of its storage first. If the note is still there then, the start has another storage, or a disk is missing, and it stops: it would apply the `arc.db` without knowing whether its data is there. The message says what to do, also if that restore is not wanted any more.
 
-The journal then has the version 2, and names the `arc.db`. A version of this port that does not know it stops and changes nothing, but says that both copies of the journal are damaged: **start the newer one again, and do not move the directories away.** The start looks beside `auth.db_path` as it is then, because the directory can have moved. If there is no note, and no `arc.db.restoring` that the operator has copied there, it stops and names the path from before.
+The journal then has the version 2, and names the `arc.db`. A version of this port that does not know it stops and changes nothing, but says that both copies of the journal are damaged: **start the newer one again, and do not move the directories away.**
 
-An undo takes the file back after the data files. It does not need it, nor its directory. With another `auth.db_path` than before, the files stay where they were, with the note, so no start applies them. `arc.db.restoring` is removed at every start, once no journal and no note is left.
+A start completes the restore, or takes it back, only where its note is beside `auth.db_path`. The directory can have moved with its files. Without the note the path is another one, or a disk is missing, and the start stops: it would leave an `arc.db` behind that a later start pairs with the wrong data. If the files are really lost, the operator creates the empty file `_restore_state/without-arc-db`. Then the restore ends without them, one way or the other. Should they come back, their note is still there, and no start applies them by itself.
+
+While `_restore_state/arc-db` is there, no other restore begins. One with `arc.db` is refused too while an `arc.db.restoring` is there, because another server can have the same `arc.db`. `arc.db.restoring` is removed at every start, once no journal and no note is left. A restore of the data alone does not ask yet whether an `arc.db` waits; the route has to refuse it, or that `arc.db` would be paired with the later data.
 
 At the start, after an unfinished data restore and before `auth.prepare_db_file`, which would create a missing `arc.db`:
 
