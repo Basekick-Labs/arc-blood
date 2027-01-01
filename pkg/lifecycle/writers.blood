@@ -11,6 +11,9 @@ pub shareable service Writers {
     /// Stores the rows of `database` that were accepted before the call; it goes on taking new ones.
     /// Fails when one of them is not in a file, or could be stored again later.
     fn flush(database: str, budget_ns: u64) fails { Unsealed }
+    /// Stores the rows of one measurement that were accepted before the call, and waits up to `budget_ns` for that. It costs at most
+    /// one early flush in [[STORE_EVERY_NS]]: within that time it waits for the normal flush. Fails when one of them is not in a file yet.
+    fn store(database: str, measurement: str, budget_ns: u64, cancel: server.Cancel) fails { Unsealed }
     /// Accepts rows again. `gone`: its column types may be deleted, so what is known of them is forgotten.
     fn unseal(move sealed: Sealed, gone: bool)
 }
@@ -25,6 +28,11 @@ pub struct Unsealed { pub text: str }
 const FLUSH_LOOK: std.time.Duration = std.time.Duration { ns: 20_000_000 }
 /// How often `flush` asks for rows of a failed flush to be replayed.
 const REPLAY_EVERY_NS: u64 = 1_000_000_000
+
+/// How often `store` has the rows of a measurement stored before their time.
+const STORE_EVERY_NS: u64 = 5_000_000_000
+/// How often `store` looks whether it was cancelled.
+const STORE_LOOK_NS: u64 = 500_000_000
 
 pub layer Writers.OfBuffer: Writers needs { ingest.Buffer, wal.Wal, std.sys.Clock } {
     fn seal(database: str, budget_ns: u64) -> Sealed fails { Unsealed } {
@@ -50,6 +58,19 @@ pub layer Writers.OfBuffer: Writers needs { ingest.Buffer, wal.Wal, std.sys.Cloc
             std.sys.Clock.sleep(FLUSH_LOOK)
         }
     }
+    fn store(database: str, measurement: str, budget_ns: u64, cancel: server.Cancel) fails { Unsealed } {
+        let end = std.sys.Clock.now().saturating_add(budget_ns)
+        loop {
+            let why = store_once(database, measurement, end, cancel) ?? return
+            if is_ending(cancel) { fail Unsealed { text: ended_by(cancel) } }
+            // By itself the log replays them only after minutes.
+            let again = match why { .WaitsForReplay | .Failed { .. } => true, _ => false }
+            let left = end.saturating_sub(std.sys.Clock.now())
+            if !again || left == 0 { fail Unsealed { text: not_stored(why) } }
+            wal.Wal.replay_soon()
+            std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(left, STORE_LOOK_NS).to_i64() })
+        }
+    }
     fn unseal(move sealed: Sealed, gone: bool) {
         let Sealed { seal } = move sealed
         match move seal {
@@ -59,10 +80,44 @@ pub layer Writers.OfBuffer: Writers needs { ingest.Buffer, wal.Wal, std.sys.Cloc
     }
 }
 
+/// Why the rows are not stored at `end`, or `.None`.
+priv fn store_once(database: str, measurement: str, end: u64, cancel: server.Cancel) -> Option<ingest.NotStored> needs { ingest.Buffer, std.sys.Clock } {
+    let expected = ingest.Buffer.expect([(database.clone(), measurement.clone())], STORE_EVERY_NS) catch { e => return .Some(e.clone()) }
+    let why = wait_until_stored(expected, end, cancel)
+    ingest.Buffer.forget(move expected)
+    why
+}
+
+priv fn wait_until_stored(expected: ingest.Expected, end: u64, cancel: server.Cancel) -> Option<ingest.NotStored> needs { ingest.Buffer, std.sys.Clock } {
+    loop {
+        if is_ending(cancel) { return .Some(.Cancelled) }
+        let left = end.saturating_sub(std.sys.Clock.now())
+        match try ingest.Buffer.await_stored(expected, std.num.min(left, STORE_LOOK_NS)) {
+            .Ok(true) => return .None,
+            .Ok(false) => if left == 0 { return .Some(.Late) },
+            .Err(e) => return .Some(e.clone()),
+        }
+    }
+}
+
+/// Without numbers and names that change: the same reason is told once.
+priv fn not_stored(e: ingest.NotStored) -> str {
+    match e {
+        .Unavailable => "the server does not store rows on request",
+        .Closing => STOPS.clone(),
+        .WaitsForReplay => "rows of a failed flush wait for their replay from the write-ahead log",
+        .WaitsForRecovery => "the write-ahead log of an earlier start is not read to its end",
+        .Failed { .. } => "a flush failed; see the log",
+        .Cancelled => "the request was cancelled",
+        .Late => "they were not stored in time",
+    }
+}
+
 /// For a server without ingest: no rows are on their way.
 pub layer Writers.None: Writers {
     fn seal(_database: str, _budget_ns: u64) -> Sealed fails { Unsealed } { Sealed { seal: .None } }
     fn flush(_database: str, _budget_ns: u64) fails { Unsealed } {}
+    fn store(_database: str, _measurement: str, _budget_ns: u64, _cancel: server.Cancel) fails { Unsealed } {}
     fn unseal(move sealed: Sealed, _gone: bool) { end_empty(move sealed) }
 }
 
