@@ -116,7 +116,7 @@ The background looks twice a second whether an object is in `drop`, or a `removi
 
 | Who | Cold files |
 |---|---|
-| Query | reads them; a missing object is an error, never skipped |
+| Query | reads them; a missing object is an error, never skipped. While DuckDB has it in memory its rows are still there: [query.md](query.md) |
 | `SHOW DATABASES`, `SHOW TABLES`, database routes | names, numbers and sizes from both, each file once. The names are known also when a list cannot be read, from the name of its file |
 | DELETE | fixes its files as a query does. A file whose rows all match is removed. One with some matching rows stays: 207 with `cold_files` and `cold_rows_not_deleted`, and the text says that a retry does not help. Cold store unreachable: the hot rows are deleted, and 207 with `cold_not_examined`. Unclear: 207, repeat the DELETE. `max_rows_per_delete` counts cold rows too, so everything is counted before the first change. A dry run gives the same three results |
 | Retention | done. Also tables that are only in cold; takes out a file whose newest row, as the list recorded it at the move, is older than the cutoff. A move records it unless the end of the file does not say it for certain, as with a part that has only null times. A file without it stays for good, is counted in `cold_files_skipped`, and the run ends as `completed_with_errors`: the store is never asked |

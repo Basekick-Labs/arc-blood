@@ -5,8 +5,8 @@
 
 SeaweedFS (scripts/fetch-seaweedfs.sh) is the store, behind a proxy that can refuse, or accept and stay silent. No files
 are moved by the server yet, so this script moves them as docs/spec/tiering.md says. Every row has to be there once, also
-without a license and with tiering off. Without the store local data stays available, and a table with cold files is
-refused and never answered in part. No key, bucket or address may show up in an answer, and no key in the log.
+without a license and with tiering off. Without the store local data stays available, and a query that
+needs something from it is refused and never answered in part. No key, bucket or address may show up in an answer, and no key in the log.
 """
 import hashlib, atexit, http.client, http.server, json, os, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'conformance'))
@@ -154,14 +154,15 @@ for what, env in [('no license', {**cold, **fixed, **tiering}), ('tiering off', 
                   ('keys from a service', {**cold, 'AWS_CONTAINER_CREDENTIALS_FULL_URI': 'http://127.0.0.1:%d/keys' % service.server_port})]:
     before = len(said()); start(env); whole(); until('the look', lambda: 'Cold storage answers' in said()[before:]); stop(); print('ok:', what)
 
-# The store goes away, and comes back.
-start({**cold, **fixed})
+# The store goes away, and comes back. Without the file cache each query needs it.
+uncached = {'ARC_DATABASE_EXTERNAL_FILE_CACHE': 'false'}
+start({**cold, **fixed, **uncached})
 proxy.mode = 'refuse'; without(); proxy.mode = 'silent'
 without(40, tables=('both',))
 proxy.mode = 'pass'; until('the cold rows', lambda: query(count('far'))[0] == 200); whole()
 # The end of the server does not wait for a store that hangs, nor for a query that does.
-proxy.mode = 'silent'; threading.Thread(target=lambda: rows_or_end(count('far')), daemon=True).start()
-time.sleep(1); stop(45); print('ok: the store goes away and comes back')
+proxy.mode = 'silent'; held = len(proxy.held); threading.Thread(target=lambda: rows_or_end(count('far')), daemon=True).start()
+time.sleep(1); assert len(proxy.held) > held, 'the query does not hang'; stop(45); print('ok: the store goes away and comes back')
 
 # DuckDB asks once for size and ETag of an object, and not in each query, also in one that reads files on the disk too.
 def asked(what):
@@ -181,7 +182,12 @@ for cache in ('true', 'false'):
     if cache == 'true': whole()
     else: without(tables=('far',), why='a file of this table is missing in cold storage')
     assert rows(count('both')) == ALL and store.call('PUT', far_object(0), was[0])[0] == 200
-    until('the object', lambda: query(count('far'))[0] == 200); whole(); stop()
+    until('the object', lambda: query(count('far'))[0] == 200); whole()
+    # What is in memory needs no store.
+    proxy.mode = 'refuse'
+    if cache == 'true': whole()
+    else: without()
+    proxy.mode = 'pass'; until('the cold rows', lambda: query(count('far'))[0] == 200); stop()
 # The next start knows nothing of it.
 assert store.call('DELETE', far_object(0))[0] == 204; start({**cold, **fixed}); without(tables=('far',), why='a file of this table is missing in cold storage')
 assert store.call('PUT', far_object(0), was[0])[0] == 200; until('the object', lambda: query(count('far'))[0] == 200); whole(); stop()
@@ -285,7 +291,7 @@ print('ok: settings that cannot work')
 # Keys that nobody gives, and a store that refuses them: local data does not wait for that.
 asked = {'AWS_CONTAINER_CREDENTIALS_FULL_URI': 'http://127.0.0.1:%d/keys' % service.server_port}
 for status, env in ((403, {**cold, **tiering, **asked}), (503, {**cold, **asked})):
-    Service.status = status; took = start(env); assert took < 12, took; without(); assert 'Arc keeps trying' in said() and 'refused to say' not in said()
+    Service.status = status; took = start({**env, **uncached}); assert took < 12, took; without(); assert 'Arc keeps trying' in said() and 'refused to say' not in said()
     if status == 403: stop(); continue
     # They come later, without another start, and last for seconds.
     Service.status, Service.life = 200, 12; until('the cold rows', lambda: query(count('far'))[0] == 200, 45); whole()
