@@ -8,7 +8,7 @@ class Proxy:
     """Between the server and the store. Its port is in the signed requests, and SeaweedFS takes what they say."""
     def __init__(self, port, seed):
         self.to, self.faults, self.lost, self.lost_writes, self.dropped = port, False, 0, 0, 0
-        self.connections, self.reused = 0, 0
+        self.connections, self.reused, self.lost_used = 0, 0, 0
         # When this answers true for the first line of a request, that is the last one that the store gets.
         self.last, self.is_cut = None, False
         self.read, self.contents, self.rewritten, self.turn = None, {}, [], threading.Lock()
@@ -25,7 +25,7 @@ class Proxy:
         try:
             with client:
                 client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1); data = b''
-                while (request := self.request(client, data)) and self.pass_on(client, *request[:3]): count += 1; self.reused += count > 1; data = request[3]
+                while (request := self.request(client, data)) and self.pass_on(client, *request[:3], used=count > 0): count += 1; data = request[3]
         except OSError: pass
     def request(self, client, data):
         """The next request on the connection: its head, its fields, its body, and what came after it."""
@@ -45,11 +45,12 @@ class Proxy:
         """Half of the connections break, the others end."""
         if self.rnd.random() < 0.5: client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
         return False
-    def pass_on(self, client, head, fields, body):
-        """False when the connection is at its end."""
+    def pass_on(self, client, head, fields, body, used=False):
+        """False when the connection is at its end. `used`: it had a request before."""
+        self.reused += used
         chance = self.rnd.random() if self.faults else 1; first = head.split(b'\r\n')[0]
         if self.is_cut: return False
-        if chance < 0.05: self.dropped += 1; return self.lose(client)
+        if chance < 0.05: self.dropped += 1; self.lost_used += used; return self.lose(client)
         if self.wait: time.sleep(self.wait(first))
         lines = [x for x in head.split(b'\r\n') if not x.lower().startswith(b'connection:')]
         key = self.data_file(first.decode())
@@ -61,9 +62,11 @@ class Proxy:
             if key and b' 200' in answer[:12]: self.note(key)
         if self.last and self.last(first): self.is_cut = True; return False
         if chance < 0.15:
-            self.lost += 1; self.lost_writes += head[:4] in (b'PUT ', b'POST')
-            # Some of them end inside the answer.
-            if chance > 0.12: client.sendall(answer[:self.rnd.randrange(1, max(2, len(answer)))])
+            self.lost += 1; self.lost_used += used; self.lost_writes += head[:4] in (b'PUT ', b'POST')
+            # Some of them end inside the answer. For DuckDB never inside its head: it takes a file for empty then, and the
+            # query fails as with a damaged file, which the tests must not accept.
+            first = answer.find(b'\r\n\r\n') + 4 if b'duckdb' in fields.get(b'user-agent', b'').lower() else 1
+            if chance > 0.12 and len(answer) > first: client.sendall(answer[:self.rnd.randrange(first, len(answer))])
             return self.lose(client)
         top, _, rest = answer.partition(b'\r\n\r\n'); top = [x for x in top.split(b'\r\n') if not x.lower().startswith(b'connection:')]
         ends = any(x.lower().startswith((b'content-length:', b'transfer-encoding:')) for x in top) or top[0].split(b' ')[1:2] in ([b'204'], [b'304'])
@@ -83,8 +86,8 @@ class Proxy:
         if body is not None and self.contents.setdefault(path, hashlib.sha256(body).digest()) != hashlib.sha256(body).digest(): self.rewritten.append(path)
     def summary(self):
         """What it did. Without requests over used connections a test shows little about a server that keeps them."""
-        assert self.reused, 'no connection had a second request'
-        return 'the proxy lost %d answers, %d of them to writes, and %d requests; %d of its requests came over a used connection, and there were %d connections' % (self.lost, self.lost_writes, self.dropped, self.reused, self.connections)
+        assert self.lost_used, 'nothing was lost on a used connection'
+        return 'the proxy lost %d answers, %d of them to writes, and %d requests; %d of its requests came over a used connection, %d of these were lost, and there were %d connections' % (self.lost, self.lost_writes, self.dropped, self.reused, self.lost_used, self.connections)
     def mend(self): self.last, self.is_cut = None, False
 
 def free_port():

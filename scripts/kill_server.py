@@ -190,7 +190,7 @@ def count(port, end, stopping, wrong):
             # A measurement without a file yet.
             if status == 200 and not a.get('data') and not a.get('error') and m not in before: reads['no table'] += 1; continue
             # The store lost the answers to all tries of a read. A file that is not there is another error.
-            if S3 and status == 503 and 'Server returned nothing' in str(a.get('error')): reads['no answer from the store'] += 1; continue
+            if S3 and status == 503 and any(x in str(a.get('error')) for x in ('Server returned nothing', 'Short read for HTTP GET')): reads['no answer from the store'] += 1; continue
             if status != 200 or not a.get('data'): wrong.append(('a query failed', m, status, str(a)[:300])); return
             n, ids = a['data'][0]; reads['ok'] += 1
             if n != ids or n < before.get(m, 0): wrong.append(('a query saw rows twice or lost some', m, n, ids, 'before', before.get(m)))
