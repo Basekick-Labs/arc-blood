@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
 """Backs up a server while continuous queries store rows, and looks at what each backup has.
 
-    python3 scripts/cq_backup.py target/arc 8 4        # backups, queries
+    python3 scripts/cq_backup.py target/arc 16 12        # backups, queries
 
 A backup has the position of each query in arc.db, and its rows in files. Both have to fit: what the query has counted as done is there, each row
 once, and nothing that it has not counted yet. Otherwise a restored server never computes the window again, or stores it twice.
 
 1. A backup right after a run, while the server keeps new rows in memory for ten minutes. Either the run or the backup has to bring them to the files.
 2. Backups while the queries run all the time. A run that wants to end while the files are listed and arc.db is copied has to wait, or both would not fit.
-   Positions are whole seconds, so a run only counts right after a second has begun. The backups begin at different times before that, and a table with many
+   Positions are whole seconds, so a run only counts right after a second has begun. The backups begin at different times around that, and a table with many
    files makes the listing long.
 
 The source has one row for each second, from before the start until long after the end. So the seconds up to the position say which rows a query must have
-stored. Each backup is put in place by hand in a directory of its own, where a server starts. Then each query runs once more, and has to go on without a gap.
+stored. Each backup is put in place by hand in a directory of its own, where a server starts. In the first and the last each query then runs
+once more, and has to go on without a gap.
 """
 import datetime, http.client, json, os, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time
 
 BIN, BACKUPS, QUERIES = os.path.realpath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
-FILES = 1500
+FILES = 4000
 TOKEN = 'made-up-bootstrap-token-0123456789abcdef'
 root = tempfile.mkdtemp(prefix='cq-backup-')
 live = []
@@ -72,14 +73,16 @@ def fits(server, n, position, what):
     assert have == want, f'{what}, query {n}: {len(have)} rows instead of {len(want)}; missing {sorted(set(want) - set(have))[:5]}, too many {sorted(set(have) - set(want))[:5]}, twice {len(have) - len(set(have))}'
     return len(have)
 
-def look(source, backup, what):
+def look(source, backup, what, go_on):
     """Starts a server with what the backup has."""
     home = f'{root}/{backup}'
-    shutil.copytree(f'{source}/backups/{backup}/data', home + '/data/arc')
+    # The many files are only there to be listed.
+    shutil.copytree(f'{source}/backups/{backup}/data', home + '/data/arc', ignore=shutil.ignore_patterns('many'))
     shutil.copy(f'{source}/backups/{backup}/metadata/arc.db', home + '/data/arc.db')
     at = positions(home + '/data/arc.db')
     s = Server(home, 1000)
     rows = sum(fits(s, n, at[n], what) for n in range(1, QUERIES + 1))
+    if not go_on: s.stop(); shutil.rmtree(home); return rows
     # Positions are whole seconds, and a run within the same one does nothing.
     while time.time() < max(t or 0 for t in at.values()) + 1.1: time.sleep(0.05)
     for n in range(1, QUERIES + 1): s.good('POST', f'/api/v1/continuous_queries/{n}/execute', {})
@@ -111,7 +114,7 @@ try:
 
     s = Server(home, 600000)
     for n in range(1, QUERIES + 1): s.good('POST', f'/api/v1/continuous_queries/{n}/execute', {})
-    at_rest = look(home, s.backup(), 'a backup right after a run')
+    at_rest = look(home, s.backup(), 'a backup right after a run', True)
     assert at_rest >= 60 * QUERIES, at_rest
 
     stop, runs, refused, trouble = threading.Event(), [0], [0], []
@@ -123,17 +126,17 @@ try:
             # It was put off, and its window stays for the next run.
             elif status in (409, 429, 503): refused[0] += 1
             else: trouble.append((n, status, answer)); return
-            time.sleep(0.05)
+            time.sleep(0.01)
     threads = [threading.Thread(target=go, args=(n,), daemon=True) for n in range(1, QUERIES + 1)]
     for t in threads: t.start()
     made = []
     for i in range(BACKUPS):
-        time.sleep(2 - time.time() % 1 - 0.5 * (i + 0.5) / BACKUPS); made.append(s.backup())
+        time.sleep(2 - time.time() % 1 - 0.3 + 0.5 * (i + 0.5) / BACKUPS); made.append(s.backup())
     stop.set()
     for t in threads: t.join(90)
     assert not trouble, trouble[:3]
     s.stop()
-    meanwhile = [look(home, b, f'backup {i + 1} of {BACKUPS} during the runs') for i, b in enumerate(made)]
+    meanwhile = [look(home, b, f'backup {i + 1} of {BACKUPS} during the runs', i == BACKUPS - 1) for i, b in enumerate(made)]
     assert meanwhile == sorted(meanwhile) and meanwhile[-1] > at_rest and runs[0] >= BACKUPS * QUERIES / 2, (at_rest, meanwhile, runs)
     print(f'ok: {BACKUPS + 1} backups, {runs[0]} runs meanwhile and {refused[0]} put off; rows in the backups {[at_rest] + meanwhile}')
     ok = True
