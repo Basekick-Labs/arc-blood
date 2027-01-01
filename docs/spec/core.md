@@ -84,7 +84,7 @@ In the port, `app/` adds the shared metadata database after validation, as agree
 
 Maps are written with sorted keys, structs in field order. `time` in `/health` and `/ready` is UTC with whole seconds; log and time-series times carry the local offset. `uptime` is a Go duration string (`5.062499958s`), `uptime_sec` a float. `<`, `>` and `&` are written as `\u003c`, `\u003e`, `\u0026`.
 
-`/health`: `{"status":"ok","storage":{"hot":{"backend":"local","credentials":"none","state":"ok","last_write":"ok","consecutive_write_failures":0,"last_write_ok_at":"..."}},"time":"...","uptime":"...","uptime_sec":5.06}` [O]; `license` and `tiering` appear when they apply [R]. `/ready`: `status`, `time`, `uptime_sec`; `/ready/write` and `/ready/read`: `status`, `time` [O]. Not ready is 503 `{"status":"not_ready","time","reason"[,"tier"]}` [R]. Reasons and their texts: `api/server.go`, readiness handlers.
+`/health`: `{"status":"ok","storage":{"hot":{"backend":"local","credentials":"none","state":"ok","last_write":"ok","consecutive_write_failures":0,"last_write_ok_at":"..."}},"time":"...","uptime":"...","uptime_sec":5.06}` [O]; `license` and `tiering` appear when they apply [R]. `/ready`: `status`, `time`, `uptime_sec`; `/ready/write` and `/ready/read`: `status`, `time` [O]. Not ready is 503 `{"status":"not_ready","time","reason"[,"tier"]}` [R]. Reasons and their texts: `api/server.go`, readiness handlers. `closed_databases` (`{"count":1,"reason":"..."}`) is there only while a database takes no writes until a restart: see "A closed database" in [ingest.md](ingest.md).
 
 ## 7. Telemetry (`telemetry/`): specified, not implemented
 
