@@ -20,6 +20,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from contextlib import closing
 
 from pyiceberg.manifest import read_manifest_list
 from pyiceberg.table import StaticTable
@@ -187,7 +188,7 @@ def dropping(p):
         assert int(p.row().split("-")[0]) == 0, (what, "not a new table")
 
     # Somebody reads the catalog all the time: the drop does not wait for them.
-    with contextlib.closing(sqlite3.connect(p.catalog)) as reader:
+    with closing(sqlite3.connect(p.catalog)) as reader:
         reader.execute("BEGIN")
         reader.execute("SELECT count(*) FROM iceberg_tables").fetchall()
         begun = p.run([], drop="begin")
