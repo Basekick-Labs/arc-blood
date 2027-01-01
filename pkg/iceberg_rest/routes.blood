@@ -1,0 +1,193 @@
+/// The routes under `/iceberg`. Go Arc: `internal/api/iceberg_catalog.go`.
+namespace iceberg_rest
+
+pub const CONFIG: u32 = 1400
+pub const SPACES: u32 = 1401
+pub const SPACE: u32 = 1402
+pub const TABLES: u32 = 1403
+pub const TABLE: u32 = 1404
+pub const VIEWS: u32 = 1405
+pub const VIEW: u32 = 1406
+pub const OTHER: u32 = 1407
+
+/// Each needs a token that may read something, and the handler asks for that first: a refusal has Iceberg's form.
+pub fn routes(mut b: server.Routes) fails { server.RouteError } {
+    b.add(.Get, "/iceberg/v1/config", CONFIG, .CheckedInHandler)?
+    b.add(.Get, "/iceberg/v1/namespaces", SPACES, .CheckedInHandler)?
+    b.add(.Get, "/iceberg/v1/namespaces/:namespace", SPACE, .CheckedInHandler)?
+    b.add(.Get, "/iceberg/v1/namespaces/:namespace/tables", TABLES, .CheckedInHandler)?
+    b.add(.Get, "/iceberg/v1/namespaces/:namespace/tables/:table", TABLE, .CheckedInHandler)?
+    b.add(.Get, "/iceberg/v1/namespaces/:namespace/views", VIEWS, .CheckedInHandler)?
+    b.add(.Get, "/iceberg/v1/namespaces/:namespace/views/:view", VIEW, .CheckedInHandler)?
+    b.add_rest("/iceberg", OTHER, .CheckedInHandler)?
+}
+
+/// Answers the routes above.
+pub service Catalog {
+    fn handle(mut req: server.Request) -> server.Response;
+}
+
+/// Loads of tables that read the disk at the same time, and those that may wait for that. Each holds a worker of the
+/// server, and queries need workers too. Lists have places of their own, see [[LISTS_AT_ONCE]], so that a slow one does
+/// not hold up the tables.
+const AT_ONCE: u64 = 6
+const WITH_WAITING: u64 = 8
+/// Tables with large metadata, see [[SMALL_METADATA]].
+priv const BIG_AT_ONCE: u64 = 2
+priv const WAIT: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+/// How long a list may take, and how long another request waits for it.
+priv const LIST_NS: u64 = 60_000_000_000
+priv const LIST_WAIT_NS: u64 = 65_000_000_000
+
+pub layer Catalog.Live(s: Settings): Catalog needs { auth.Access, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let lists: std.sync.Shared<std.sync.Mutex<Lists>> = Lists.new()?
+    let inside: std.sync.Semaphore = std.sync.Semaphore.new(WITH_WAITING)
+    let working: std.sync.Semaphore = std.sync.Semaphore.new(AT_ONCE)
+    let big: std.sync.Semaphore = std.sync.Semaphore.new(BIG_AT_ONCE)
+    defer end_lists(move lists)
+
+    fn handle(mut req: server.Request) -> server.Response {
+        if door(req.caller) is .Some(refusal) { return refusal }
+        match req.route_id {
+            CONFIG => return config(s.defaults),
+            VIEW => return failure(404, "NoSuchViewException", "Arc's Iceberg catalog has no views"),
+            // Arc's namespaces have one level.
+            SPACES => if !(req.query("parent") ?? "").is_empty() { return spaces([]) },
+            SPACE | TABLES | TABLE | VIEWS => {},
+            _ => return unknown(req),
+        }
+        match req.route_id {
+            SPACES => list_spaces(s, lists, req),
+            TABLE => load_table(s, inside, working, big, mut req),
+            _ => in_space(s, lists, req),
+        }
+    }
+}
+
+/// Answers nothing: for a server without the catalog, and for tests of other units.
+pub layer Catalog.Off: Catalog {
+    fn handle(mut _req: server.Request) -> server.Response { server.Response.empty(599) }
+}
+
+priv fn busy() -> server.Response {
+    let r = unavailable("Too many Iceberg catalog requests at once; retry later")
+    r.add_header("Retry-After", "1")
+    r
+}
+
+priv fn no_rights() -> server.Response { unavailable("Permission store unavailable; retry later") }
+
+/// Whether the caller may read anything at all.
+priv fn door(caller: server.Caller) -> Option<server.Response> needs { auth.Access } {
+    match auth.Access.judge_anywhere(caller, "read") {
+        .Allowed => .None,
+        .Unavailable => .Some(no_rights()),
+        .Denied | .DeniedByTeams => .Some(failure(403, "ForbiddenException", "Permission denied: read required")),
+    }
+}
+
+/// Every write is refused, and so is a path that a catalog does not have.
+priv fn unknown(req: server.Request) -> server.Response {
+    if req.method is .Get | .Head { return failure(404, "NotFoundException", "Unknown Iceberg REST path ${req.raw_path()}: Arc's catalog is at /iceberg/v1/... and takes no prefix") }
+    failure(406, "UnsupportedOperationException", "Arc's Iceberg catalog is read-only: Arc is the only writer of its tables")
+}
+
+/// The reason is only in the log: it can name other databases and paths of this machine.
+priv fn cannot_read(req: server.Request, what: str, t: Trouble) -> server.Response needs { std.Log } {
+    if t.busy { return busy() }
+    std.Log.log(.Warn, "iceberg-catalog", "Iceberg catalog could not read $what", [.Str("path", req.log_path()), .Str("error", t.text)])
+    unavailable("Arc could not read $what right now; retry later (the Arc log has the cause)")
+}
+
+priv const WAREHOUSE: str = "the Iceberg warehouse"
+priv const METADATA: str = "the table's published Iceberg metadata"
+
+priv fn list_spaces(s: Settings, lists: std.sync.Shared<std.sync.Mutex<Lists>>, req: server.Request) -> server.Response needs { auth.Access, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let now = std.sys.Clock.now()
+    let all = match try listed(lists, "databases", now + LIST_WAIT_NS, || { try databases(s, now + LIST_NS) }) {
+        .Ok(names) => names.clone(),
+        .Err(t) => return cannot_read(req, WAREHOUSE, t),
+    }
+    let out: Vec<str> = []
+    for d in all {
+        match auth.Access.judge_in(req.caller, "read", d) {
+            .Allowed => out.push("${s.prefix}_$d"),
+            .Unavailable => return no_rights(),
+            .Denied | .DeniedByTeams => {},
+        }
+    }
+    spaces(out)
+}
+
+/// The database that a namespace of the path names, when it can be one.
+priv fn database_in(s: Settings, req: server.Request) -> Option<str> {
+    let .Some(name) = segment(req.param("namespace") ?? "") else { return .None }
+    let .Some(database) = after_prefix(s.prefix, name) else { return .None }
+    if is_safe(database) { .Some(database) } else { .None }
+}
+
+/// A namespace, its tables and its views. One without a table that is published is not there, and neither is one that the
+/// caller may not read: anything else would say that it exists.
+priv fn in_space(s: Settings, lists: std.sync.Shared<std.sync.Mutex<Lists>>, req: server.Request) -> server.Response needs { auth.Access, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let missing = failure(404, "NoSuchNamespaceException", "Namespace does not exist: ${req.param("namespace") ?? ""}")
+    let .Some(database) = database_in(s, req) else { return missing }
+    match auth.Access.judge_in(req.caller, "read", database) {
+        .Allowed => {},
+        .Unavailable => return no_rights(),
+        .Denied | .DeniedByTeams => return missing,
+    }
+    let now = std.sys.Clock.now()
+    let all = match try listed(lists, "tables/$database", now + LIST_WAIT_NS, || { try tables(s, database, std.u64.MAX, now + LIST_NS) }) {
+        .Ok(names) => names.clone(),
+        .Err(t) => return cannot_read(req, WAREHOUSE, t),
+    }
+    if all.is_empty() { return missing }
+    let name = "${s.prefix}_$database"
+    if req.route_id == SPACE { return if req.method is .Head { server.Response.empty(204) } else { space(name) } }
+    if req.route_id == VIEWS { return identifiers(name, []) }
+    let out: Vec<str> = []
+    for t in all {
+        match auth.Access.judge(req.caller, "read", database, t) {
+            .Allowed => out.push(t.clone()),
+            .Unavailable => return no_rights(),
+            .Denied | .DeniedByTeams => {},
+        }
+    }
+    identifiers(name, out)
+}
+
+priv fn load_table(s: Settings, inside: std.sync.Semaphore, working: std.sync.Semaphore, big: std.sync.Semaphore, mut req: server.Request) -> server.Response needs { auth.Access, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs } {
+    let missing = failure(404, "NoSuchTableException", "Table does not exist: ${req.param("namespace") ?? ""}.${req.param("table") ?? ""}")
+    let .Some(name) = segment(req.param("table") ?? "") else { return missing }
+    let .Some(database) = database_in(s, req) else { return missing }
+    if !is_safe(name) { return missing }
+    match auth.Access.judge(req.caller, "read", database, name) {
+        .Allowed => {},
+        .Unavailable => return no_rights(),
+        .Denied | .DeniedByTeams => return missing,
+    }
+    // Its places are free again before it takes one of the few for large metadata, which slow clients can hold for long.
+    let first = try {
+        if !inside.try_acquire(1) { fail Trouble { text: "", busy: true } }
+        defer inside.release(1)
+        if !working.acquire_timeout(1, WAIT) { fail Trouble { text: "", busy: true } }
+        defer working.release(1)
+        load(s, database, name, SMALL_METADATA)?
+    }
+    match move first {
+        .Ok(.None) => return missing,
+        .Ok(.Some(t)) => return if req.method is .Head { server.Response.empty(204) } else { server.Response.bytes(200, "application/json", table(t)) },
+        .Err(t) => if !t.big { return cannot_read(req, METADATA, t) },
+    }
+    if !big.try_acquire(1) { return busy() }
+    defer big.release(1)
+    let body = match move (try load(s, database, name, MAX_METADATA)) {
+        .Ok(.None) => return missing,
+        .Ok(.Some(t)) => if req.method is .Head { return server.Response.empty(204) } else { table(t) },
+        .Err(t) => return cannot_read(req, METADATA, t),
+    }
+    // As a stream the place is held until the client has the body. An answer that is complete would wait in memory, one for
+    // each slow client.
+    let w = req.stream(server.Response.bytes(200, "application/json", std.bytes.Bytes.new()), [])
+    if (try w.write(body.view_of())) is .Ok(_) { w.finish([]) } else { w.abort() }
+}
