@@ -282,7 +282,7 @@ Without a license at the start the routes do not exist, and when it ends later t
 
 ### The moves, `migrate` and `reconcile` (built, switched off)
 
-The server has them, and `MOVES` in `app/main.blood` says no: then nothing is written to the cold store, and the routes answer as without one. They are switched on when a backup leaves out hot copies that do not count (section 7). `cold.enabled` in `status` says whether the server has a cold store open.
+The server has them, and `MOVES` in `app/main.blood` says no: then nothing is written to the cold store, and the routes answer as without one. They are switched on when a backup leaves out hot copies that do not count, and writes know the types of columns that are only in cold files (section 7). `cold.enabled` in `status` says whether the server has a cold store open.
 
 **The round** runs after each scheduled scan. It ends what earlier rounds have left, then moves what is old enough, oldest first. Before each batch (`migration_batch_size`, at most 1,000) it reads the policies again and asks for the license. `migration_max_concurrent` files, at most 64, are uploaded at once. Zero and less mean 100 and 4, as in Go Arc.
 
