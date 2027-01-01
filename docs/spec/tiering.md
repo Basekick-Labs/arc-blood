@@ -24,14 +24,14 @@ It also has a list `drop`: names of objects that count no more and have to be de
 ```
 
 - `key` and `drop` are relative to the table, so a list can name nothing outside of its directory. The object is `{key without .parquet}-{tag}.parquet`, and with an empty `tag` it has the name of the key.
-- `schemas` has the columns of the files with their types, each set once and in the order of the file (of two spellings of a name the first counts); `schema` says which one is that of a file. Its `id` is made from the columns (32 hex digits of a SHA-256), so equal sets have equal ids. So no write has to ask the cold store what type a column has. The types are texts of `pkg/ingest`, and nothing here interprets them. A file without `schema` has unknown types, and one with an empty set could not be read.
+- `schemas` has the columns of the files with their types, each set once and in the order of the file (of two spellings of a name the first counts); `schema` says which one is that of a file. Its `id` is made from the columns (32 hex digits of a SHA-256), so equal sets have equal ids. So no write has to ask the cold store what type a column has. The types are texts of `pkg/ingest`, and nothing here interprets them. A file without `schema` has unknown types, and one with an empty set has no column but `time`. A file whose footer cannot be read is not moved. At the start the lists are read once for the types alone, without writing (`Cold.peek`), before the rows of the log are stored again: until the lists are open, which a compaction job of an earlier server can hold up, only queries wait.
 - `waits`, `schemas`, `rows`, `newest_us`, `schema` and `refused` can be missing. `newest_us` is the time of the newest row in microseconds, also before 1970. `since` is in Unix seconds.
 - It is read strictly. Another version, an unknown field or state, a field, key or object that is there twice, a name that is no data file or that DuckDB would read as a pattern, more than 64 MiB: the list cannot be read. It is never taken for a shorter or empty one, and the server never writes one that it would not read.
 - A list without entries, `drop` and `waits` is removed, after it was written once more with nothing in it: so a removal that a power cut takes back does no harm. A server that never moved a file writes nothing.
 
 **Each upload gets an object name that is used only once:** the hot key with random letters before `.parquet`. The entry keeps it. So a delete that takes effect late can only hit a name that this server does not count any more. Section 5 has the same for copies of this server. Only for files that Go Arc moved is the name the same as the key.
 
-With each entry: size, and since when. `rows` and `newest_us` have a place, and nobody fills them in yet.
+With each entry: size, and since when. `rows` and `newest_us` come from the end of the file when it is moved, so retention need not ask the cold store for them. A file whose end cannot be read is not moved.
 
 **One rule carries the rest: a hot file whose key is `cold` or `removing` never counts**, wherever it comes from. Queries leave it out, and so does everybody else who lists hot files to rewrite, delete or copy them. An object that no `cold` entry names never counts either.
 
@@ -236,7 +236,7 @@ A restore is refused in every mode when there is any list, also one that only ha
 
 All keys of `tiered_storage.*` with Go Arc's defaults: a move at 02:00 UTC every day, files older than 30 days, 4 at once, 100 in a batch, `scan_timeout` and `migration_timeout` 2 h, history for 90 days. `azure` and `gcs` as `tiered_storage.cold.backend` stop the start until they are ported.
 
-All routes need admin and the license. Moving back and `status` will work without one; until then `status` answers 403 as well. Route ids 1200-1299.
+All routes need admin and the license. Moving back will work without one, and so does `status` once files move; until then it answers 403 as well. Route ids 1200-1299.
 
 | Route | |
 |---|---|
@@ -286,7 +286,7 @@ Without a license at the start the routes do not exist, and when it ends later t
 
 ### The moves, `migrate` and `reconcile` (built, switched off)
 
-The server has them, and `MOVES` in `app/main.blood` says no: then nothing is written to the cold store, and the routes answer as without one. They are switched on when a backup leaves out hot copies that do not count, and writes know the types of columns that are only in cold files (section 7). `cold.enabled` in `status` says whether the server has a cold store open.
+The server has them, and `MOVES` in `app/main.blood` says no: then nothing is written to the cold store, and the routes answer as without one. They are switched on when files can also leave cold storage: by retention, a DELETE and the deletion of a database. `scripts/build_moves_test.py` builds a server with moves on, and `scripts/cold_moves.py` kills, stops and confuses it while it moves files. `cold.enabled` in `status` says whether the server has a cold store open. Then `status` also answers without a license and with tiering off, and its `enabled` is false when nothing moves.
 
 **The round** runs after each scheduled scan. It ends what earlier rounds have left, then moves what is old enough, oldest first. Before each batch (`migration_batch_size`, at most 1,000) it reads the policies again and asks for the license. `migration_max_concurrent` files, at most 64, are uploaded at once. Zero and less mean 100 and 4, as in Go Arc.
 

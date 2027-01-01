@@ -58,7 +58,7 @@ fn unit_routes(mut b: server.Routes, on: Enabled) fails { server.RouteError } {
     lifecycle.unit_routes(mut b, on.lifecycle)?
     if on.audit is .Some(_) { audit.routes(mut b)? }
     mqtt.routes(mut b)?
-    if on.tiering is .Some(_) { tiering.routes(mut b)? }
+    if on.tiering is .Some(_) { tiering.routes(mut b)? } else if on.left_cold.moves { tiering.status_route(mut b)? }
     if on.governance { governance.routes(mut b)? }
 }
 
@@ -143,7 +143,6 @@ layer tiering.Databases.OfLifecycle: tiering.Databases needs { lifecycle.Store, 
 }
 
 /// The lists of `tiering` know the columns of each file that was moved.
-/// Provide it, and `ingest.FlushStore.AndCold`, after `ingest.FlushStore.Hot` when files may move.
 layer ingest.ColdTypes.OfTiering: ingest.ColdTypes needs { tiering.Cold } {
     fn of(database: str, measurement: str) -> ingest.ColdFiles {
         let v = tiering.types_view("$database/$measurement")
@@ -152,11 +151,14 @@ layer ingest.ColdTypes.OfTiering: ingest.ColdTypes needs { tiering.Cold } {
     fn changes(database: str, measurement: str) -> u64 { tiering.Cold.changes("$database/$measurement/") }
 }
 
-/// Reads the end of the file. Provide it instead of `FileColumns.None` when files may move.
+/// Reads the end of the file.
 layer tiering.FileColumns.OfIngest: tiering.FileColumns needs { storage.Storage } {
     fn of(on: storage.StoreId, key: str) -> tiering.Columns fails { storage.Error } {
-        // One without a readable footer is an error of each query, wherever it is.
-        match ingest.file_types(on, key)? { .Columns(c) => .Are(c.clone()), .Missing => .Gone, .Damaged => .Are([]) }
+        let columns = match ingest.file_types(on, key)? { .Columns(c) => c.clone(), .Missing => return .Gone, .Damaged => return .Unreadable("its footer is damaged") }
+        match try ingest.rows_and_newest_of(on, key) {
+            .Ok((rows, newest_us)) => .Are(tiering.Facts { columns, rows, newest_us }),
+            .Err(e) => if e.kind == .ObjectNotFound { .Gone } else if e.kind == .Other { .Unreadable(e.text) } else { fail e },
+        }
     }
 }
 
@@ -302,8 +304,10 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         storage.NameTime.Live,
         ingest.FlushEvents.Log,
         ingest.FlushStore.Hot,
-        // What the lists in the hot store say about files in cold storage.
+        // What the lists in the hot store say about files in cold storage. Writes and deletes ask it for the types of columns.
         tiering.Cold.Lists,
+        ingest.ColdTypes.OfTiering,
+        ingest.FlushStore.AndCold,
         ingest.WriteCheck.ByAuth,
         ingest.Schemas.Live(loaded.settings.flag("query.stable_schema")),
         ingest.Schemas.WithDecimals(ingest.decimal_settings(loaded.settings).0.clone()),
@@ -343,8 +347,6 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         // With it everybody who changes hot files knows which of them count in cold storage.
         compaction.Elsewhere.OfCold,
         compaction.OpenJobs.AndElsewhere,
-        // A delete asks it. Ingest does not need it before files move.
-        ingest.ColdTypes.OfTiering,
         compaction.Readers.Live(query_timeout(loaded.settings)),
         compaction.Readers.AfterLog,
         compaction.Cycles.Live,
@@ -380,7 +382,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         // 1200: tiering
         tiering.Databases.OfLifecycle,
         tiering.HotFiles.OfStorage,
-        tiering.FileColumns.None,
+        tiering.FileColumns.OfIngest,
         tiering.Requests.Live(on.tiering ?? on.left_cold, on.tiering.is_some()),
         App(started_ns, on),
     } {
@@ -750,6 +752,9 @@ fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatch
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
 {
+    // Before the rows of the log are stored again. They and the first writes ask for the types of columns in cold files, and the
+    // lists themselves are read only when compaction has a hold of everything, which a job of an earlier server can keep up.
+    peek_cold()
     let looked: std.sync.Channel<()> = std.sync.Channel.new(1)
     defer looked.release()
     let definitions = on.lifecycle.definitions.clone()
