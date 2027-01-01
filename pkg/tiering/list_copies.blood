@@ -1,0 +1,149 @@
+/// The lists of files in cold storage in a backup, and back from one. `docs/spec/tiering.md`, section 5.
+namespace tiering
+
+/// The list of one table as a backup takes it along. The files themselves stay in the cold store and are in no backup.
+@derive(Eq, Show)
+pub struct ListCopy {
+    /// `database/measurement`, or with a spoke before it.
+    pub table: str
+    pub body: str
+    /// How many files count in the cold store, with their sizes.
+    pub files: i64
+    pub bytes: i64
+    /// `.None` when it is not known of every file.
+    pub rows: Option<i64>
+}
+
+/// Why a list cannot go into a backup, or come back from one.
+@derive(Eq, Show)
+pub struct NoLists { pub why: str }
+
+/// The lists of these databases, or of all when that is empty. `hold` is a hold of everything, the one under which the backup chooses
+/// the hot files: together they tell of one moment. It answers from memory.
+///
+/// A file that is only being copied is left out, because its hot file counts. One that is to be removed stays in, and so
+/// do the objects that are to be deleted: otherwise nothing would ever name them again.
+pub fn list_copies(_hold: compaction.Hold, databases: Vec<str>) -> Vec<ListCopy> needs { Cold } fails { NoLists } {
+    if Cold.names() is .None { fail NoLists { why: NOT_KNOWN.clone() } }
+    let out: Vec<ListCopy> = []
+    for table in Cold.listed() {
+        if !databases.is_empty() && !databases.any({ d => table.starts_with("$d/") }) { continue }
+        let .Some(now) = Cold.list_of(table) else { fail NoLists { why: "the list ${list_key(table)} of files in cold storage cannot be used just now" } }
+        let list = TableList { waits: .None, entries: std.BTreeMap.new(), drop: now.drop.clone(), schemas: now.schemas.clone() }
+        let c = ListCopy { table: table.clone(), body: "", files: 0, bytes: 0, rows: .Some(0) }
+        for (key, e) in now.entries.entries_cloned() {
+            if e.state == .Copying { continue }
+            if e.state == .Cold {
+                c.files += 1
+                c.bytes = c.bytes.saturating_add(e.size)
+                c.rows = if c.rows is .Some(n) && e.rows is .Some(m) { .Some(n.saturating_add(m)) } else { .None }
+            }
+            list.entries.insert(key.clone(), Entry { refused: .None, ..e.clone() })
+        }
+        if list.is_empty() { continue }
+        c.body = list.trimmed().encode()
+        out.push(move c)
+    }
+    out
+}
+
+/// A file that a list from a backup names in the cold store.
+@derive(Eq, Show)
+pub struct FarFile {
+    /// The key that it had in the hot store.
+    pub key: str
+    /// The name of its object, below the prefix of the cold store.
+    pub object: str
+    pub size: i64
+    pub rows: Option<i64>
+}
+
+/// A list from a backup, checked.
+@derive(Eq, Show)
+pub struct ListBack {
+    pub table: str
+    /// Where it goes in the hot store, and with which content.
+    pub key: str
+    pub body: str
+    pub files: Vec<FarFile>
+}
+
+/// Checks the list of `table` from a backup. What is not understood completely is refused.
+pub fn list_back(table: str, body: [u8]) -> ListBack needs { storage.Storage } fails { NoLists } {
+    // The name comes from a path in the backup, and becomes one here. The rules are those for the files of the table.
+    if table_of(list_key(table)) != .Some(table.clone()) || !is_data_key("$table/x$PARQUET") { fail NoLists { why: "${shown(table)} is not the name of a table" } }
+    for name in table.split("/") { storage.Storage.check_names(.Hot, name, .None) catch { e => fail NoLists { why: "${shown(table)} cannot be a table here: ${e.text}" } } }
+    if body.len() > MAX_LIST { fail NoLists { why: "the list of ${shown(table)} is larger than $MAX_LIST bytes" } }
+    let list = match decode_list(body) { .Ok(l) => l.clone(), .Err(why) => fail NoLists { why: "the list of ${shown(table)} cannot be used: $why" } }
+    // No backup has these.
+    if list.waits is .Some(_) { fail NoLists { why: "the list of ${shown(table)} waits for a decision of its operator" } }
+    if list.entries.entries_cloned().any({ x => x.1.state == .Copying }) { fail NoLists { why: "the list of ${shown(table)} has a file that was still being copied" } }
+    back_of(table, list)
+}
+
+priv fn shown(name: str) -> str { gocompat.quote(std.bytes.of_str(name)) }
+
+priv fn back_of(table: str, list: TableList) -> ListBack {
+    let files: Vec<FarFile> = []
+    for (key, e) in list.entries.entries_cloned() { if e.state == .Cold { files.push(FarFile { key: "$table/$key", object: "$table/${object_of(key, e.tag)}", size: e.size, rows: e.rows }) } }
+    ListBack { table: table.clone(), key: list_key(table), body: list.encode(), files }
+}
+
+/// A file whose object is not in the cold store as the list says.
+@derive(Eq, Show)
+pub struct Missing {
+    pub file: FarFile
+    /// Objects of the same file under other names. A file whose object was damaged counts in the hot store again, and the next move
+    /// gives it another name. So with one of these the rows may still be there.
+    pub beside: Vec<str>
+}
+
+/// Looks for each file of this list in the cold store, and changes nothing. It lists the table there, because asking for one
+/// object at a time takes too long with many.
+pub fn missing_files(list: ListBack) -> Vec<Missing> needs { storage.Storage } fails { storage.Error } {
+    if list.files.is_empty() { return [] }
+    let there: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for o in storage.Storage.list_strict(.Cold, "${list.table}/")? { there.insert(o.path.clone(), o.size) }
+    let out: Vec<Missing> = []
+    for f in list.files {
+        if there.get_cloned(f.object) == .Some(f.size.to_u64()) { continue }
+        let beside: Vec<str> = []
+        // After the name without `.parquet` comes a `-` or a `.`, and `/` is the next character after both.
+        let stem: str = f.key[0..f.key.len() - PARQUET.len()].clone()
+        there.for_each_range(.Included(stem.clone()), .Excluded("$stem/")) { name, _ => if name != f.object && is_object_of(name, stem) { beside.push(name.clone()) } }
+        out.push(Missing { file: f.clone(), beside })
+    }
+    out
+}
+
+/// `stem.parquet`, or `stem-tag.parquet`.
+priv fn is_object_of(name: str, stem: str) -> bool {
+    if !name.ends_with(PARQUET) || name.len() < stem.len() + PARQUET.len() { return false }
+    let rest: str = name[stem.len()..name.len() - PARQUET.len()].clone()
+    rest.is_empty() || (rest.starts_with("-") && rest.len() > 1 && is_tag(rest[1..].clone()))
+}
+
+/// The list without these files: the operator has given them up. Their objects, if there are some, are not named any more, so nothing deletes them.
+pub fn without_missing(list: ListBack, missing: Vec<Missing>) -> ListBack fails { NoLists } {
+    let l = match decode_list(std.bytes.of_str(list.body).view_of()) { .Ok(l) => l.clone(), .Err(why) => fail NoLists { why } }
+    for m in missing {
+        let key: str = m.file.key[list.table.len() + 1..].clone()
+        if l.entries.get_cloned(key) is .Some(e) && e.state == .Cold { let _ = l.entries.remove(key) }
+    }
+    back_of(list.table, l.trimmed())
+}
+
+/// Why no list may come back into this data directory, or "". Lists from a backup beside ones that are here, or beside the token
+/// of a server that owns the cold store, could make it delete objects that count.
+pub fn refuse_lists() -> str needs { Cold, storage.Storage } {
+    if Cold.names() is .None { return NOT_KNOWN.clone() }
+    if !Cold.listed().is_empty() { return HAS_LISTS.clone() }
+    match try read_state() {
+        .Ok(.None) => "",
+        .Ok(.Some(s)) => if s.token.is_empty() && s.next.is_empty() { "" } else { "this server has taken the cold store already" },
+        .Err(_) => "$STATE cannot be read, so nobody can tell whether this server has taken the cold store",
+    }
+}
+
+/// For [[Cold.adopt]], which this package alone provides.
+pub fn adopt_lists(_hold: compaction.Hold) -> str needs { Cold } { Cold.adopt() }
