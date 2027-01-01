@@ -41,6 +41,8 @@ pub struct Enabled {
     pub spilled: Vec<query.SpillFile> = []
     /// `.None` when backups are off or their directory cannot be used.
     pub backup: Option<backup.Settings> = .None
+    /// `.None` while `iceberg.enabled` is off.
+    pub export: Option<iceberg_export.ExportSettings> = .None
 }
 
 /// Adds the routes of every unit that is turned on.
@@ -220,13 +222,15 @@ layer tiering.HotFiles.OfStorage: tiering.HotFiles needs { storage.Storage, comp
 
 /// Tells the audit log of each answered request, and compaction and retention to begin nothing more once the server stops. Stores
 /// what is in memory when handlers do not end.
-layer server.Observer.OfUnits(logged: bool): server.Observer needs { audit.Trail, lifecycle.Requests, compaction.Cycles, ingest.Buffer, ingest.Waiting, query.Fresh, std.Log, std.sys.Clock } {
+layer server.Observer.OfUnits(logged: bool): server.Observer needs { iceberg_export.Queue, audit.Trail, lifecycle.Requests, compaction.Cycles, ingest.Buffer, ingest.Waiting, query.Fresh, std.Log, std.sys.Clock } {
     fn answered(req: server.Request, status: u16, at: std.time.Timestamp, took_ns: u64) { audit.Trail.answered(req, status, at, took_ns) }
     fn stopping() {
         compaction.Cycles.halt(.Stop)
         lifecycle.Requests.halt()
         query.Fresh.halt()
         ingest.Waiting.halt()
+        // Nobody waits for a version any more, and no pass begins.
+        iceberg_export.Queue.halt()
     }
     fn abandoned(limit_ms: u64) { finish_units(limit_ms.saturating_mul(2), logged) }
 }
@@ -318,7 +322,12 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
     let memory = duckdb.scalar_text(db, "SELECT current_setting('memory_limit')") catch { e => fail CannotStart { text: "Cannot ask DuckDB for its memory limit: ${e.message}" } }
     let threads = duckdb.scalar_text(db, "SELECT current_setting('threads')::VARCHAR") catch { e => fail CannotStart { text: "Cannot ask DuckDB for its threads: ${e.message}" } }
     if on.on_s3 && memory_bytes(memory) is .None { std.Log.warn("The memory limit of DuckDB cannot be read, so small files on S3 are not read whole", [.Str("limit", memory)]) }
+    let exports = on.export is .Some(_)
     provide {
+        // The Iceberg export. Its queue reads nothing, and others tell it what they store and delete.
+        iceberg_export.Queue.Live(if on.export is .Some(e) { e.ingest_interval } else { std.time.seconds(0) }, if on.export is .Some(e) { e.interval } else { std.time.seconds(300) }),
+        iceberg_export.Chores.Live,
+        iceberg_export.Drops.Live(if on.export is .Some(e) { e.tables } else { iceberg_export.Tables {} }),
         // 100: monitor
         arc_metrics.Series.Live(on.monitor.points()),
         monitor.Views.Live(on.monitor.clone()),
@@ -326,6 +335,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         storage.NameTime.Live,
         ingest.KnownTimes.Live(loaded.settings.flag("query.file_time_pruning"), ingest.MOST_FILE_TIMES),
         ingest.FlushEvents.Log,
+        ingest.FlushEvents.ToExport(exports),
         ingest.FlushStore.Hot,
         // What the lists in the hot store say about files in cold storage. Writes and deletes ask it for the types of columns.
         tiering.Cold.Lists,
@@ -370,6 +380,8 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         // With it everybody who changes hot files knows which of them count in cold storage.
         compaction.Elsewhere.OfCold,
         compaction.OpenJobs.AndElsewhere,
+        compaction.Published.OfExport(exports),
+        compaction.OpenJobs.AndPublished,
         compaction.Readers.Live(query_timeout(loaded.settings)),
         compaction.Readers.AfterLog,
         compaction.Cycles.Live,
@@ -384,7 +396,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         lifecycle.RowRewrites.DuckDb(db, idle, on.storage_path),
         lifecycle.FileSwaps.OfCompaction,
         lifecycle.Writers.OfBuffer,
-        lifecycle.ExportedTables.Off,
+        lifecycle.ExportedTables.OfExport(exports),
         lifecycle.ColdFiles.OfTiering,
         lifecycle.Aggregations.DuckDb(db),
         lifecycle.RunSlots.Live,
@@ -393,7 +405,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         // For the backups
         backup.UnpublishedRuns.OfQueries(on.lifecycle.definitions_shared),
         backup.QueryRuns.OfLifecycle(on.lifecycle.definitions_shared),
-        backup.Exports.Off,
+        backup.Exports.OfExport(exports),
         backup.Room.OnDisk(volumes(loaded.settings, on.storage_path, on.on_s3), on.storage_path),
         // 1000: audit
         audit.Trail.Database(on.audit),
@@ -414,7 +426,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         let listener = server.listen(core.host, core.port)?
         // Without authentication every caller may send what a caller with a token may.
         let public: u64 = if on.auth { MAX_PUBLIC_BODY } else { 0 }
-        serve_with_backups(move listener, signals, server.Options { max_public_body: public, ..server_options(core) }, on, own, gate, tls_server)?
+        serve_with_notes(move listener, signals, server.Options { max_public_body: public, ..server_options(core) }, on, own, gate, tls_server)?
     }
 }
 
@@ -643,12 +655,35 @@ fn has_looked(looked: std.sync.Channel<()>, signals: std.sys.SignalWatcher, limi
 /// How long the stop waits for a backup that runs. Afterwards the rows are stored and the log is closed all the same.
 const BACKUP_END_NS: u64 = 5_000_000_000
 
+/// [[serve_with_backups]] with the task that writes down which exported tables name files that are gone. It is outside of everything that
+/// deletes files, a restore too, and begins before them.
+fn serve_with_notes(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>, gate: std.sync.Shared<space.Gate>, tls_server: Option<tls.Server>)
+    needs {
+        sql.Db, iceberg_export.Queue, iceberg_export.Chores, iceberg_export.Drops, tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, mqtt.Unit, tiering.Requests, tiering.Cold, lifecycle.Requests, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Waiting, ingest.Rebuilds, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime, std.sys.Random, ingest.Schemas, ingest.FlushStore, wal.Wal, backup.Operations, backup.Needed, backup.UnpublishedRuns, backup.QueryRuns, backup.Exports, backup.Room, duckdb.Native,
+    }
+    fails { CannotStart, std.sys.IoError, server.RouteError }
+{
+    let exports = on.export is .Some(_)
+    take_up_export(exports) catch { e => { server.Listener.close(move listener); fail e } }
+    scope {
+        let notes = fork { if exports { iceberg_export.run_missing() } }
+        defer {
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok<()>(move notes)
+            // What came last. Each note is tried once: one that fails is not due again so soon.
+            if exports { while iceberg_export.work_missing() {} }
+        }
+        serve_with_backups(move listener, signals, options, on, own, gate, tls_server)?
+    }
+}
+
 /// [[serve_units]] with the task that makes backups. A destination on the network can hang, and no system
 /// call of it can be ended. So this task is outside: after [[BACKUP_END_NS]] everything else ends, so that
 /// nothing is lost, and then the server ends without it.
 fn serve_with_backups(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>, gate: std.sync.Shared<space.Gate>, tls_server: Option<tls.Server>)
     needs {
-        tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, mqtt.Unit, tiering.Requests, tiering.Cold, lifecycle.Requests, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Waiting, ingest.Rebuilds, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        sql.Db, iceberg_export.Queue, iceberg_export.Chores, iceberg_export.Drops, tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, mqtt.Unit, tiering.Requests, tiering.Cold, lifecycle.Requests, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Waiting, ingest.Rebuilds, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime, std.sys.Random, ingest.Schemas, ingest.FlushStore, wal.Wal, backup.Operations, backup.Needed, backup.UnpublishedRuns, backup.QueryRuns, backup.Exports, backup.Room, duckdb.Native,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
@@ -746,7 +781,7 @@ fn has_ended(ended: std.sync.Channel<()>, limit_ns: u64) -> bool needs { std.sys
 fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>, gate: std.sync.Shared<space.Gate>, tls_server: Option<tls.Server>,
     begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>, stop_backups: std.sync.Channel<()>, backups_ended: std.sync.Channel<()>)
     needs {
-        tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, mqtt.Unit, tiering.Requests, tiering.Cold, lifecycle.Requests, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Waiting, ingest.Rebuilds, ingest.Schemas, ingest.FlushStore, std.sys.Random, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        sql.Db, iceberg_export.Queue, iceberg_export.Chores, iceberg_export.Drops, tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, mqtt.Unit, tiering.Requests, tiering.Cold, lifecycle.Requests, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Waiting, ingest.Rebuilds, ingest.Schemas, ingest.FlushStore, std.sys.Random, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
@@ -770,7 +805,7 @@ fn serve_units(move listener: server.Listener, signals: std.sys.SignalWatcher, o
 fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatcher, options: server.Options, on: Enabled, own: Option<OwnLog>, gate: std.sync.Shared<space.Gate>, tls_server: Option<tls.Server>,
     begin: std.sync.Channel<()>, refused: std.sync.Atomic<bool>, stop_backups: std.sync.Channel<()>, backups_ended: std.sync.Channel<()>)
     needs {
-        tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, mqtt.Unit, tiering.Requests, tiering.Cold, lifecycle.Requests, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Waiting, ingest.Rebuilds, ingest.Schemas, ingest.FlushStore, std.sys.Random, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        sql.Db, iceberg_export.Queue, iceberg_export.Chores, iceberg_export.Drops, tls.Tls, arc_metrics.Series, license.Time, server.Handler, server.Gate, server.Observer, mqtt.Unit, tiering.Requests, tiering.Cold, lifecycle.Requests, audit.Trail, server.LastLines, arc_metrics.Metrics, auth.Tokens, ingest.Buffer, ingest.Waiting, ingest.Rebuilds, ingest.Schemas, ingest.FlushStore, std.sys.Random, query.Queries, wal.Replay, wal.Flusher, space.Native, std.Log, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, compaction.Cycles, compaction.Attempts, compaction.LeftAlone, storage.Storage, storage.NameTime,
     }
     fails { CannotStart, std.sys.IoError, server.RouteError }
@@ -817,6 +852,8 @@ fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatch
         tasks.push_linear(fork { if may_begin(begin, refused) { lifecycle.Requests.run_queries() } })
         // Without a list of files in cold storage it only sleeps.
         tasks.push_linear(fork { if may_begin(begin, refused) { follow_cold() } })
+        // Without the Iceberg export it ends at once.
+        tasks.push_linear(fork { if may_begin(begin, refused) { run_export(on.export, looked) } })
         // Here and not with the brokers' task: a disk that hangs can keep it, and the buffer must not wait for that.
         tasks.push_linear(fork { if may_begin(begin, refused) { mqtt.Unit.start_all(recovered) } })
         // Last, and the only one with a condition: the compiler refuses a fork that follows it.
