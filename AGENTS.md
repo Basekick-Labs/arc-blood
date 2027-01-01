@@ -4,7 +4,7 @@ The goal is parity with Go Arc at commit `047188b2`: same HTTP API, configuratio
 
 ## Units
 
-Each unit is one package in `pkg/<unit>` with one owner, a spec in `docs/spec/<unit>.md`, and its own tests. Work only in your unit's folder. The coordinator owns `workspace.blood`, `app/`, `.github/`, `README.md` and this file; ask for changes there in your PR description, or make the smallest possible edit when a PR cannot work without it (a new dependency or grant, for example).
+Each unit is one package in `pkg/<unit>` with one owner, a spec in `docs/spec/<unit>.md`, and its own tests. Work only in your unit's folder. The coordinator owns `workspace.blood`, `app/`, `.github/`, `README.md`, the first table of `docs/gaps.md` and this file; ask for changes there in your PR description (the status in `README.md` and the first table of `docs/gaps.md` change with nearly every PR, so leave them out and send the line), or make the smallest possible edit when a PR cannot work without it (a new dependency or grant, for example).
 
 A package cannot have the name of a first-party Blood package (`blood pkg search` lists them), because the two would collide in `package.lock`. Prefix it with `arc_` then: `pkg/arc_msgpack`, `pkg/arc_config`.
 
@@ -83,9 +83,9 @@ Assigned, without a row above yet: Iceberg (ssw5).
 1. Plan it, then have someone (or another agent) argue against the plan.
 2. Implement it with tests. Base the branch on `main`; do not stack PRs. Work in your own clone or worktree.
 3. Write the two review tables: which configurations reach the new code (including each new key at a non-default value), and what the change altered that other code relied on. Then get one deep review with those tables, and fix what it finds.
-4. Run `blood check`, `blood lint`, `blood test --all-reaching`, build the binary and exercise the change in it.
+4. Set `export BLOOD_CACHE_MAX_GB=80` in each shell that calls `blood` when several worktrees build on one machine: they share a cache that is cut to about 1 GB otherwise, and a build takes minutes instead of seconds. Run `blood check`, `blood lint`, `blood test --all-reaching`, build the binary and exercise the change in it.
 5. Open the PR with the tables and test results. Squash-merge it when CI is green.
-   - The branch does not have to contain the newest commit of main. When all three jobs are green and GitHub reports no conflict, merge, also when main has moved since. In that case first merge main into your branch locally and run `blood check` and `blood build arc.main`: two pull requests that are green alone can break the build together. Rebase and wait for CI again only when that fails, when there is a conflict, or when you know that a merged PR changed something yours calls.
+   - The branch does not have to contain the newest commit of main. When all four jobs are green and GitHub reports no conflict, merge, also when main has moved since. In that case first merge main into your branch locally and run `blood check` and `blood build arc.main`: two pull requests that are green alone can break the build together. One such round is enough, also when main moves again meanwhile. Rebase and wait for CI again only when that fails, when there is a conflict, or when you know that a merged PR changed something yours calls.
    - After merging, watch the CI run of your commit on main. If it fails, fixing or reverting it comes before other work.
 
 Branches: `feat/...`, `fix/...`, `docs/...`. Commits: `feat(scope): description`. No attribution lines.

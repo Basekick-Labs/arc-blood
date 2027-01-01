@@ -99,7 +99,11 @@ priv fn Compact.skip(mut c: Compact, d: [u8], t: u8, item: bool, depth: u64) fai
     }
 }
 
-priv struct Element { name: str = "", physical: i64 = -1, children: i64 = 0, converted: i64 = -1, scale: i64 = 0, precision: i64 = 0, logical: Option<arrow.DataType> = .None, text: bool = false, repeated: bool = false, logical_id: i64 = 0 }
+priv struct Element { name: str = "", physical: i64 = -1, children: i64 = 0, converted: i64 = -1, scale: i64 = 0, precision: i64 = 0, logical: Option<arrow.DataType> = .None, text: bool = false, repeated: bool = false, logical_id: i64 = 0,
+    /// 1 when a logical TIMESTAMP has exactly one unit, and one that is known.
+    units: u64 = 0,
+    /// The place of a column without children among the chunks of a row group.
+    leaf: u64 = 0 }
 
 priv fn Compact.element(mut c: Compact, d: [u8]) -> Element fails { Damaged } {
     let e = Element {}
@@ -118,13 +122,13 @@ priv fn Compact.element(mut c: Compact, d: [u8]) -> Element fails { Damaged } {
         else if t == 5 && last == 6 { e.converted = c.int(d)? }
         else if t == 5 && last == 7 { e.scale = c.int(d)? }
         else if t == 5 && last == 8 { e.precision = c.int(d)? }
-        else if t == T_STRUCT && last == 10 { e.logical = c.logical(d, mut e.text, mut e.logical_id)? }
+        else if t == T_STRUCT && last == 10 { e.logical = c.logical(d, mut e.text, mut e.logical_id, mut e.units)? }
         else { c.skip(d, t, false, 0)? }
     }
 }
 
 /// The logical type, when it is one of the three. `text` becomes true for a string.
-priv fn Compact.logical(mut c: Compact, d: [u8], mut text: bool, mut id: i64) -> Option<arrow.DataType> fails { Damaged } {
+priv fn Compact.logical(mut c: Compact, d: [u8], mut text: bool, mut id: i64, mut units: u64) -> Option<arrow.DataType> fails { Damaged } {
     let out: Option<arrow.DataType> = .None
     let last: i64 = 0
     loop {
@@ -149,6 +153,7 @@ priv fn Compact.logical(mut c: Compact, d: [u8], mut text: bool, mut id: i64) ->
                 loop {
                     let u = c.field(d, mut of)?
                     if u == 0 { break }
+                    units += if of >= 1 && of <= 3 { 1 } else { 2 }
                     unit = match of { 1 => .Millisecond, 3 => .Nanosecond, _ => .Microsecond }
                     c.skip(d, u, false, 0)?
                 }
@@ -256,8 +261,11 @@ priv fn top_elements(d: [u8]) -> Vec<Element> fails { Damaged } {
         let out: Vec<Element> = []
         // Elements below a column that is a list or a struct.
         let below: i64 = 0
+        let leaves: u64 = 0
         for _ in 1..n {
             let e = c.element(d)?
+            e.leaf = leaves
+            if e.children == 0 { leaves += 1 }
             let top = below == 0
             if !top { below -= 1 }
             if e.children < 0 { fail Damaged {} }
@@ -276,4 +284,157 @@ priv fn schema_types(d: [u8], all: bool) -> Vec<SchemaColumn> fails { Damaged } 
         if all || is_fixed(t) { out.push(SchemaColumn { name: e.name.clone(), data_type: move t }) }
     }
     out
+}
+
+/// A signed number with up to 64 bits.
+priv fn Compact.long(mut c: Compact, d: [u8]) -> i64 fails { Damaged } {
+    let v = c.varint(d)?
+    let half = (v >> 1).to_i64()
+    if v & 1 == 0 { half } else { -half - 1 }
+}
+
+/// How many rows a file has, and the newest `time` in it.
+@derive(Eq, Show)
+struct RowsAndNewest {
+    rows: i64
+    /// In microseconds since 1970, rounded down. `None` when the footer does not tell it for certain: then somebody has to
+    /// read the column. Also without a single row.
+    newest_us: Option<i64>
+}
+
+/// `None` when the footer is damaged.
+fn footer_rows(footer: [u8]) -> Option<RowsAndNewest> { match try rows_and_newest(footer) { .Ok(r) => .Some(r), .Err(_) => .None } }
+
+/// Whoever deletes old files goes by this time, so one that is too early would delete rows that are still wanted.
+priv fn rows_and_newest(d: [u8]) -> RowsAndNewest fails { Damaged } {
+    let times = [e.clone() for e in top_elements(d)? if fold_name(e.name) == "time"]
+    let c = Compact {}
+    let last: i64 = 0
+    let rows: i64 = -1
+    let in_groups: i64 = 0
+    let newest: Option<i64> = .None
+    let certain = times.len() == 1
+    let (leaf, physical) = if certain { (times[0].leaf, times[0].physical) } else { (0u64, -1i64) }
+    loop {
+        let t = c.field(d, mut last)?
+        if t == 0 { break }
+        if last == 3 && t == 6 { rows = c.long(d)?; continue }
+        if last != 4 || t != T_LIST { c.skip(d, t, false, 0)?; continue }
+        let (n, of) = c.list(d)?
+        if n > 0 && of != T_STRUCT { fail Damaged {} }
+        for _ in 0..n {
+            let g = c.row_group(d, leaf, physical)?
+            if g.rows < 0 { fail Damaged {} }
+            in_groups = in_groups.checked_add(g.rows) ?? fail Damaged {}
+            if g.rows == 0 { continue }
+            match g.newest { .Some(v) if g.values == g.rows => newest = .Some(std.num.max(v, newest ?? v)), _ => certain = false }
+        }
+    }
+    if rows < 0 || rows != in_groups { fail Damaged {} }
+    if !certain { return RowsAndNewest { rows, newest_us: .None } }
+    RowsAndNewest { rows, newest_us: match newest { .Some(v) => times[0].micros(v), .None => .None } }
+}
+
+/// A value of this column in microseconds. `None` when DuckDB does not read the column as a time.
+priv fn Element.micros(e: Element, v: i64) -> Option<i64> {
+    if e.children > 0 || e.repeated { return .None }
+    match e.fixed()? {
+        .Date32 => if e.physical == 1 { times_of(v, 86_400_000_000) } else { .None },
+        .Timestamp { unit, .. } => if e.physical != 2 || e.logical.is_some() && e.units != 1 { .None } else { match unit {
+            .Second => .None,
+            .Millisecond => times_of(v, 1000),
+            .Microsecond => .Some(v),
+            .Nanosecond => .Some(v.div_floor(1000)),
+        } },
+        _ => .None,
+    }
+}
+
+/// `None` when it is out of range, as it is for DuckDB.
+priv fn times_of(v: i64, by: i64) -> Option<i64> { match try v.checked_mul(by) { .Ok(n) => .Some(n), .Err(_) => .None } }
+
+/// Of a row group: its rows, and how many values its column `time` has, nulls too, with the largest one.
+priv struct RowGroup { rows: i64 = -1, values: i64 = -1, newest: Option<i64> = .None }
+
+/// `leaf` is the place of the column `time`, as DuckDB finds it; its name has to agree.
+priv fn Compact.row_group(mut c: Compact, d: [u8], leaf: u64, physical: i64) -> RowGroup fails { Damaged } {
+    let g = RowGroup {}
+    let last: i64 = 0
+    loop {
+        let t = c.field(d, mut last)?
+        if t == 0 { return g }
+        if last == 3 && t == 6 { g.rows = c.long(d)?; continue }
+        if last != 1 || t != T_LIST { c.skip(d, t, false, 0)?; continue }
+        let (n, of) = c.list(d)?
+        if n > 0 && of != T_STRUCT { fail Damaged {} }
+        for i: u64 in 0..n {
+            let chunk: i64 = 0
+            loop {
+                let f = c.field(d, mut chunk)?
+                if f == 0 { break }
+                if chunk == 3 && f == T_STRUCT && i == leaf { c.column(d, physical, mut g)? } else { c.skip(d, f, false, 0)? }
+            }
+        }
+    }
+}
+
+/// What the footer says of the column `time` in one row group. Nothing when it is not that column or of another type.
+priv fn Compact.column(mut c: Compact, d: [u8], expected: i64, mut g: RowGroup) fails { Damaged } {
+    let last: i64 = 0
+    let is_time = false
+    let physical: i64 = -1
+    let values: i64 = -1
+    let largest: Option<i64> = .None
+    loop {
+        let t = c.field(d, mut last)?
+        if t == 0 { break }
+        if last == 1 && t == 5 { physical = c.int(d)? }
+        else if last == 3 && t == T_LIST {
+            let (n, of) = c.list(d)?
+            if n > 0 && of != 8 { fail Damaged {} }
+            for i in 0..n {
+                let name = c.text(d)?
+                is_time = n == 1 && i == 0 && fold_name(std.text.from_utf8_lossy(name)) == "time"
+            }
+        }
+        else if last == 5 && t == 6 { values = c.long(d)? }
+        else if last == 12 && t == T_STRUCT { largest = c.largest(d, physical)? }
+        else { c.skip(d, t, false, 0)? }
+    }
+    if is_time && physical == expected { g.values = values; g.newest = largest }
+}
+
+priv fn Compact.text(mut c: Compact, d: [u8]) -> Vec<u8> fails { Damaged } {
+    let n = c.varint(d)?
+    let from = c.at
+    c.skip_bytes(d, n)?
+    d[from..from + n].to_vec()
+}
+
+/// `max_value` of a column's statistics, when it is an INT32 or INT64, not only a bound, and not below `min_value`. The
+/// older field `max` is left out: whoever writes only that one is not known to this port.
+priv fn Compact.largest(mut c: Compact, d: [u8], physical: i64) -> Option<i64> fails { Damaged } {
+    let last: i64 = 0
+    let (most, least): (Option<i64>, Option<i64>) = (.None, .None)
+    let exact = true
+    loop {
+        let t = c.field(d, mut last)?
+        if t == 0 { break }
+        if last == 7 && t <= 2 { exact = t == 1; continue }
+        if last != 5 && last != 6 || t != 8 { c.skip(d, t, false, 0)?; continue }
+        let b = c.text(d)?
+        let v: Option<i64> = if physical == 2 && b.len() == 8 || physical == 1 && b.len() == 4 { .Some(little_endian(b)) } else { .None }
+        if last == 5 { most = v } else { least = v }
+    }
+    let (.Some(high), .Some(low)) = (most, least) else { return .None }
+    if exact && low <= high { .Some(high) } else { .None }
+}
+
+/// A signed number whose lowest byte comes first.
+priv fn little_endian(b: [u8]) -> i64 {
+    let n = b.len()
+    let v = b[n - 1].to_i64()
+    if v > 127 { v -= 256 }
+    for i: u64 in 1..n { v = v * 256 + b[n - 1 - i].to_i64() }
+    v
 }
