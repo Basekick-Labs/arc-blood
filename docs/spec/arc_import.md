@@ -220,20 +220,21 @@ resident size of the server in three runs each:
 | 10 GB | 3.2 GB | not measured with the rule below |
 
 glibc keeps up to eight heaps for each processor, and memory that is free in one of them is of no use to a thread with another. The server
-lets it keep one for each processor, with less than 8 GB of memory at most one for each GB, and always two. A quota of the control group counts like fewer processors. The memory is that of the
+lets it keep four for each processor, with less than 8 GB of memory at most one for each GB, and at least two. A quota of the control group counts like fewer processors. The memory is that of the
 machine, or the limit of the control group or of one above it when that is lower. `MALLOC_ARENA_MAX` or `GLIBC_TUNABLES` with a number goes
 before that. The log says at the start what was chosen and why: `Heaps of the C library`, where `limit` 0 is none of ours.
 
-Writes with the log off for 10 s, 8 connections, 4 processors and 16 GB (a runner of GitHub's with nothing else to do), with the limits of
-[ingest.md](ingest.md) on what waits. Million rows per second until a query finds them, and the peak of the memory in MB:
+Measured on 4 processors and 16 GB (a runner of GitHub's with nothing else to do). Small queries from 64 clients at once, the mean of four runs in changing order, and the peak of the memory
+in MB while 8 connections write with the log off and at most 100 MB wait ([ingest.md](ingest.md)), two runs each:
 
-| Heaps | MessagePack | and again | Line protocol |
+| Heaps | Queries per second | MessagePack | Line protocol |
 |---|---|---|---|
-| glibc's default, 32 | 4.45, 873 | 4.75, 1020 | 2.74, 387 |
-| 4 | 4.45, 474 | 4.70, 472 | 2.77, 237 |
-| 2 | 4.33, 412 | 4.63, 429 | 2.72, 211 |
+| 4 | 1020 | 309, 312 | 252, 251 |
+| 8 | 1066 | 350, 338 | 291, 298 |
+| 16 | 1091 | 377, 378 | 343, 344 |
+| 32, glibc's default | 1101 | not measured | not measured |
 
-Two runs with the same settings differ by up to 5 %. Giving free memory back once a second instead (`malloc_trim`) stops the server for 15 to 50 ms each time, and helps less.
+The speed of the writes does not depend on it. Giving free memory back once a second instead (`malloc_trim`) stops the server for 15 to 50 ms each time, and helps less.
 
 With 1 GB of memory imports get 102 MB for DuckDB; a file that needs more is answered with 413.
 
