@@ -1,0 +1,1123 @@
+namespace tiering
+
+// Two stores in memory, of which each change can be the last one, can fail, or can get lost. After each change the files and the
+// lists on the disk have to say the same: each file counts exactly once.
+
+enum Fault { None, Fails, Lost, Late }
+
+struct World {
+    /// What programs see of the local disk, and what a power cut leaves of it.
+    hot: std.BTreeMap<str, str> = std.BTreeMap.new()
+    safe: std.BTreeMap<str, str> = std.BTreeMap.new()
+    cold: std.BTreeMap<str, str> = std.BTreeMap.new()
+    versions: std.BTreeMap<str, i64> = std.BTreeMap.new()
+    version: i64 = 0
+    /// Uploads that nobody knows the end of.
+    late: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// Open files and uploads.
+    open: std.BTreeMap<u64, (str, str)> = std.BTreeMap.new()
+    slots: u64 = 0
+    ops: i64 = 0
+    /// From this change on everything fails, as if the process were gone.
+    dies_at: i64 = -1
+    /// What happens to this change of the cold store.
+    faulty: i64 = -1
+    fault: Fault = .None
+    /// The order of what matters, for the tests that look at it.
+    log: Vec<str> = []
+    /// The cold store says that each object has one byte.
+    short: bool = false
+    /// An object was taken away by hand, so the count cannot be right.
+    robbed: bool = false
+    /// The types of the columns cannot be read.
+    blind: bool = false
+    /// Writes of the local disk fail after the new file is in place.
+    torn: bool = false
+    /// A table with a great many columns.
+    wide: bool = false
+    /// Hot files cannot be deleted, or nobody knows whether that is durable.
+    stuck: bool = false
+    unsynced: bool = false
+    /// Objects with this in their names cannot be read with a version, or deleted.
+    denied: str = "nothing?"
+    /// Another server takes the store while the first object is sent.
+    stolen: bool = false
+    /// The cold store does not say how large an object is.
+    mute: bool = false
+    /// Somebody else writes each copy of a list first.
+    raced: bool = false
+    /// A write of a list has begun, and does not end before this is false again.
+    slow: bool = false
+    writing: bool = false
+    hidden: Vec<str> = []
+    named: Vec<str> = []
+    exported: bool = false
+}
+
+const DAY: str = "d/m/2025/01/02/"
+const A: str = "d/m/2025/01/02/a_daily.parquet"
+const B: str = "d/m/2025/01/02/b_daily.parquet"
+const C: str = "d/m/2025/01/03/c_daily.parquet"
+
+/// Why the rows of a file do not count exactly once, by what is on the disk and in the cold store.
+priv fn World.wrong(w: World, hot: std.BTreeMap<str, str>) -> str {
+    let list = TableList.none()
+    if hot.get_cloned(list_key("d/m")) is .Some(text) {
+        match decode_list(std.bytes.of_str(text)) { .Ok(l) => list = l, .Err(why) => return why }
+    }
+    for f in [A, B, C] {
+        let key: str = f["d/m/".len()..].clone()
+        let n: i64 = 0
+        match list.entries.get_cloned(key) {
+            .Some(e) => match e.state {
+                .Copying => if hot.contains(f) { n += 1 },
+                .Cold => if w.cold.get_cloned("d/m/${object_of(key, e.tag)}") == .Some("rows of $f") { n += 1 },
+                .Removing => {}
+            },
+            .None => if hot.contains(f) { n += 1 },
+        }
+        if n != 1 { return "$f counts $n times" }
+        // Without this data directory the cold store has to tell on its own what its objects are.
+        if list.entries.get_cloned(key) is .Some(e) && e.state == .Cold && !hot.contains(f) && !w.copy_names(key, e) { return "the hot copy of $f is gone, and no list in the cold store names its object" }
+    }
+    for name in list.drop { if list.entries.entries_cloned().any({ e => object_of(e.0, e.1.tag) == name && e.1.state == .Cold }) { return "$name is in use and dropped" } }
+    ""
+}
+
+priv fn World.copy_names(w: World, key: str, e: Entry) -> bool {
+    let text = w.cold.get_cloned(list_key("d/m")) ?? ""
+    let .Ok(l) = decode_list(std.bytes.of_str(text[text.find("\n") ?? 0..])) else { return false }
+    l.entries.get_cloned(key) is .Some(there) && there.tag == e.tag && there.state == .Cold
+}
+
+priv fn World.check(w: World) { assert w.robbed || w.wrong(w.hot) == "" && w.wrong(w.safe) == "" }
+
+/// One change. What is to happen to it: `.None` when it is done as asked.
+priv fn World.turn(mut w: World, cold: bool, what: str) -> Fault fails { storage.Error } {
+    w.ops += 1
+    if w.dies_at >= 0 && w.ops > w.dies_at { fail storage.Error { kind: .Transient, text: "dead" } }
+    w.log.push(what.clone())
+    if cold && w.ops == w.faulty {
+        if w.fault is .Fails { fail storage.Error { kind: .Transient, text: "down" } }
+        return w.fault.clone()
+    }
+    .None
+}
+
+fn World.dead(w: World) -> bool { w.dies_at >= 0 && w.ops >= w.dies_at }
+
+/// The effect of a change comes after this.
+priv fn step_of(h: std.sync.Shared<std.sync.Mutex<World>>, cold: bool, what: str) -> Fault fails { storage.Error } {
+    h.with_mutex({ mut w => try w.turn(cold, what) })?
+}
+
+priv const LOST_ANSWER: storage.Error = storage.Error { kind: .OutcomeUnknown, text: "no answer" }
+
+priv fn alive(h: std.sync.Shared<std.sync.Mutex<World>>) fails { storage.Error } { if h.with_mutex({ w => w.dead() }) { fail storage.Error { kind: .Transient, text: "dead" } } }
+
+priv fn version_of(w: World, key: str) -> Option<str> { if w.cold.contains(key) { .Some("v${w.versions.get_cloned(key) ?? 0}") } else { .None } }
+
+priv fn new_slot(h: std.sync.Shared<std.sync.Mutex<World>>, key: str, text: str) -> u64 {
+    h.with_mutex { mut w =>
+        w.slots += 1
+        w.open.insert(w.slots, (key.clone(), text.clone()))
+        w.slots
+    }
+}
+
+layer Stores(h: std.sync.Shared<std.sync.Mutex<World>>): storage.Storage needs { storage.Storage, std.tasks.Tasks } {
+    fn configured(on: storage.StoreId) -> Option<storage.StoreInfo> { .Some(storage.StoreInfo { kind: if on == .Hot { .Local } else { .S3 }, root: "/none/", prefix: "", folds_names: false, folds_case: false }) }
+    fn write(on: storage.StoreId, key: str, body: [u8]) fails { storage.Error } {
+        assert on == .Hot
+        while h.with_mutex({ mut w => { w.writing = w.slow; w.slow } }) { let _ = try std.tasks.sleep(std.time.millis(1)) }
+        let _ = step_of(h, false, "write $key")?
+        h.with_mutex { mut w =>
+            w.hot.insert(key.clone(), std.text.from_utf8_lossy(body))
+            if !w.torn { w.safe.insert(key.clone(), std.text.from_utf8_lossy(body)) }
+            w.check()
+        }
+        if h.with_mutex({ w => w.torn }) { fail storage.Error { kind: .Other, text: "cannot sync" } }
+    }
+    fn read(_on: storage.StoreId, key: str) -> Vec<u8> fails { storage.Error } {
+        let .Some(t) = h.with_mutex({ w => w.hot.get_cloned(key) }) else { fail storage.Error { kind: .ObjectNotFound, text: "not there" } }
+        std.bytes.of_str(t)
+    }
+    fn size(on: storage.StoreId, key: str) -> Option<u64> fails { storage.Error } {
+        alive(h)?
+        if on == .Cold && h.with_mutex({ w => w.mute }) { fail storage.Error { kind: .Transient, text: "no answer" } }
+        let text = h.with_mutex { w => if on == .Hot { w.hot.get_cloned(key) } else { w.cold.get_cloned(key) } }
+        if text is .Some(t) { .Some(if on == .Cold && h.with_mutex({ w => w.short }) { 1 } else { t.len() }) } else { .None }
+    }
+    fn exists(on: storage.StoreId, key: str) -> bool fails { storage.Error } { h.with_mutex({ w => if on == .Hot { w.hot.contains(key) } else { w.cold.contains(key) } }) }
+    fn delete(on: storage.StoreId, key: str) fails { storage.Error } {
+        if h.with_mutex({ w => if on == .Hot { w.stuck && !key.starts_with(LISTS) } else { key.contains(w.denied) } }) { fail storage.Error { kind: .Denied, text: "not allowed" } }
+        let fault = step_of(h, on == .Cold, "delete $key")?
+        h.with_mutex { mut w =>
+            if on == .Hot { let _ = w.hot.remove(key) } else if !(fault is .Late) { let _ = w.cold.remove(key) }
+            w.check()
+        }
+        if !(fault is .None) { fail LOST_ANSWER.clone() }
+    }
+    fn sync_removed(_on: storage.StoreId, keys: [str]) fails { storage.Error } {
+        let _ = step_of(h, false, "sync")?
+        if h.with_mutex({ w => w.unsynced }) { fail storage.Error { kind: .Other, text: "cannot sync" } }
+        h.with_mutex { mut w =>
+            for k in keys { if !w.hot.contains(k) { let _ = w.safe.remove(k) } }
+            w.check()
+        }
+    }
+    fn settle(_on: storage.StoreId, key: str) fails { storage.Error } {
+        let fault = step_of(h, true, "settle $key")?
+        if !(fault is .None) { fail LOST_ANSWER.clone() }
+        h.with_mutex { mut w => { let _ = w.late.remove(key) } }
+    }
+    fn open(_on: storage.StoreId, key: str, _offset: i64) -> storage.Reader fails { storage.Error } {
+        let .Some(t) = h.with_mutex({ w => w.hot.get_cloned(key) }) else { fail storage.Error { kind: .ObjectNotFound, text: "not there" } }
+        storage.Reader.remote(.Hot, key, new_slot(h, key, t))
+    }
+    fn next(mut r: storage.Reader, _max: u64) -> Vec<u8> fails { storage.Error } {
+        let slot = r.slot() ?? 0
+        let (key, text) = h.with_mutex({ mut w => w.open.remove(slot) }) ?? ("", "")
+        h.with_mutex { mut w => { let _ = w.open.insert(slot, (key.clone(), "")) } }
+        std.bytes.of_str(text)
+    }
+    fn close(move r: storage.Reader) { let _ = provide { std.sys.MemFs() } { storage.Reader.into_slot(move r) } }
+    fn begin(_on: storage.StoreId, key: str, _opts: storage.WriteOpts) -> storage.Writer fails { storage.Error } { storage.Writer.remote(.Cold, key, new_slot(h, key, "")) }
+    fn push(mut w: storage.Writer, chunk: [u8]) fails { storage.Error } {
+        let slot = w.slot() ?? 0
+        let (key, text) = h.with_mutex({ mut x => x.open.remove(slot) }) ?? ("", "")
+        h.with_mutex { mut x => { let _ = x.open.insert(slot, (key.clone(), "$text${std.text.from_utf8_lossy(chunk)}")) } }
+    }
+    fn commit(move w: storage.Writer) fails { storage.Error } {
+        let slot = (provide { std.sys.MemFs() } { storage.Writer.into_slot(move w) }) ?? 0
+        let (key, text) = h.with_mutex({ mut x => x.open.remove(slot) }) ?? ("", "")
+        let fault = step_of(h, true, "upload $key")?
+        h.with_mutex { mut x =>
+            if x.stolen { x.cold.insert(OWNER.clone(), r#"{"version":1,"token":"another"}"#) }
+            if fault is .Late { x.late.insert(key.clone(), text.clone()) } else { x.cold.insert(key.clone(), text.clone()) }
+            x.check()
+        }
+        if !(fault is .None) { fail LOST_ANSWER.clone() }
+    }
+    fn abort(move w: storage.Writer) { let _ = provide { std.sys.MemFs() } { storage.Writer.into_slot(move w) } }
+    fn read_version(_on: storage.StoreId, key: str) -> Option<storage.Versioned> fails { storage.Error } {
+        alive(h)?
+        h.with_mutex { mut w => w.log.push("version $key") }
+        if h.with_mutex({ w => key.contains(w.denied) }) { fail storage.Error { kind: .Other, text: "too long" } }
+        let .Some(version) = h.with_mutex({ w => version_of(w, key) }) else { return .None }
+        .Some(storage.Versioned { data: std.bytes.of_str(h.with_mutex({ w => w.cold.get_cloned(key) }) ?? ""), version })
+    }
+    fn write_if(_on: storage.StoreId, key: str, version: Option<str>, body: [u8]) -> Option<str> fails { storage.Error } {
+        let fault = step_of(h, true, "put $key")?
+        let stored = h.with_mutex { mut w =>
+            if version_of(w, key) != version || fault is .Late || w.raced && key.starts_with(LISTS) { Option<str>.None } else {
+                w.version += 1
+                w.cold.insert(key.clone(), std.text.from_utf8_lossy(body))
+                w.versions.insert(key.clone(), w.version)
+                version_of(w, key)
+            }
+        }
+        if !(fault is .None) { fail LOST_ANSWER.clone() }
+        stored
+    }
+    fn list(on: storage.StoreId, prefix: str) -> Vec<storage.ObjectInfo> fails { storage.Error } {
+        let keys = h.with_mutex({ w => if on == .Hot { w.hot.keys_cloned() } else { w.cold.keys_cloned() } })
+        [storage.ObjectInfo { path: k.clone(), size: 1, modified: std.time.Timestamp { ns: 0 } } for k in keys if k.starts_with(prefix)]
+    }
+    fn list_strict(on: storage.StoreId, prefix: str) -> Vec<storage.ObjectInfo> fails { storage.Error } {
+        let keys = h.with_mutex({ w => if on == .Hot { w.hot.keys_cloned() } else { w.cold.keys_cloned() } })
+        [storage.ObjectInfo { path: k.clone(), size: 1, modified: std.time.Timestamp { ns: 0 } } for k in keys if k.starts_with(prefix)]
+    }
+    fn list_level(_on: storage.StoreId, _prefix: str) -> storage.Level fails { storage.Error } { storage.Level { dirs: [], files: [] } }
+    fn check_names(_on: storage.StoreId, _database: str, _measurement: Option<str>) fails { storage.Error } {}
+    ..
+}
+
+layer Columned(h: std.sync.Shared<std.sync.Mutex<World>>): FileColumns {
+    fn of(_on: storage.StoreId, key: str) -> Columns fails { storage.Error } {
+        if h.with_mutex({ w => w.blind }) { fail storage.Error { kind: .Transient, text: "disk failure" } }
+        h.with_mutex { mut w => w.log.push("types $key") }
+        if h.with_mutex({ w => w.wide }) { return .Are([("column with a rather long name, which takes its share of the list, number $i", "int64") for i in 0..50_000]) }
+        .Are([("t", "string"), ("a", "int64")])
+    }
+}
+
+/// Queries that hold files, and nothing else of compaction.
+priv layer OneReader(h: std.sync.Shared<std.sync.Mutex<World>>): compaction.Readers needs { compaction.Readers } {
+    fn usage(prefix: str, _moment: compaction.Moment) -> compaction.Usage {
+        h.with_mutex { mut w => w.log.push("queries $prefix") }
+        .Free
+    }
+    ..
+}
+
+fn three(h: std.sync.Shared<std.sync.Mutex<World>>) -> Vec<OldFile> {
+    h.with_mutex { mut w => for f in [A, B, C] { w.hot.insert(f.clone(), "rows of $f"); w.safe.insert(f.clone(), "rows of $f") } }
+    [OldFile { key: f.clone(), size: "rows of $f".len().to_i64() } for f in [A, B, C]]
+}
+
+priv fn named(e: NotOwner) -> str { "no owner: ${e.text()}" }
+
+/// Whether queries go by what the list on the disk says.
+priv fn queries_agree(h: std.sync.Shared<std.sync.Mutex<World>>) -> bool needs { Cold } {
+    let text = h.with_mutex({ w => w.hot.get_cloned(list_key("d/m")) }) ?? ""
+    let list = if text.is_empty() { TableList.none() } else { decode_list(std.bytes.of_str(text)).ok() ?? TableList.none() }
+    let want: Vec<str> = []
+    for (key, e) in list.entries.entries_cloned() { if e.state == .Cold { want.push("d/m/${object_of(key, e.tag)}") } }
+    Cold.view("d/m/").files.map({ f => f.object.clone() }) == want
+}
+
+/// One server process, from its start: it reads the lists, and does what a round does. With `files` it moves them first.
+/// The answer is what became of them, or why it ended.
+priv fn process(h: std.sync.Shared<std.sync.Mutex<World>>, t: std.sync.Shared<std.sync.Mutex<Clocks>>, files: [OldFile]) -> str
+    needs { storage.Storage, FileColumns, Cold, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    provide { Machine(t) } {
+        provide { Stores(h), Columned(h), compaction.FileLocks.Live(""), Cold.Lists } {
+            let _ = try { std.sys.Fs.make_dir_all("/none/_arc_tiering/files")? }
+            for f in h.with_mutex({ w => w.hot.keys_cloned() }) { if f.starts_with(LISTS) { let _ = try { std.sys.Fs.make_dir_all("/none/_arc_tiering/files/d")?; std.sys.Fs.write("/none/$f", [])? } } }
+            let why = Cold.load()
+            if !why.is_empty() { return why }
+            provide { OneReader(h) } {
+                let m = Mover.new()
+                defer m.close()
+                m.forget_begun(Cold.listed())
+                // A later process watches the store first, because a copy of the directory could be at work.
+                if (try m.renew({ => false })) is .Err(.Later(_)) { pass(t, 15, 15) }
+                let said = if files.is_empty() { match try m.finish(Cold.listed(), std.u64.MAX, { => false }) { .Ok(_) => "", .Err(e) => named(e) } } else {
+                    let r = Moved {}
+                    match try m.move_files(files, 1, std.u64.MAX, { => false }, mut r) { .Ok(_) => "${r.moved} ${r.failed} ${r.gone} ${r.later}", .Err(e) => named(e) }
+                }
+                assert Cold.blocked("d/m/") is .Some(_) || queries_agree(h)
+                said
+            }
+        }
+    }
+}
+
+priv fn cut(h: std.sync.Shared<std.sync.Mutex<World>>, power: bool) {
+    h.with_mutex { mut w =>
+        if power { w.hot = w.safe.clone() }
+        w.dies_at = -1
+        w.faulty = -1
+        w.open = std.BTreeMap.new()
+    }
+}
+
+/// Nothing is left to do: each file is in one store, no object is there without a list that counts it, and no list wants a delete.
+priv fn tidy(h: std.sync.Shared<std.sync.Mutex<World>>) -> str {
+    h.with_mutex { w =>
+        let text = w.hot.get_cloned(list_key("d/m")) ?? ""
+        let list = if text.is_empty() { TableList.none() } else { decode_list(std.bytes.of_str(text)).ok() ?? TableList.none() }
+        if !list.drop.is_empty() { return "drop: ${list.drop}" }
+        let objects: i64 = 0
+        for k in w.cold.keys_cloned() { if k.starts_with("d/") { objects += 1 } }
+        let cold: i64 = 0
+        for (key, e) in list.entries.entries_cloned() {
+            if e.state != .Cold { return "$key is ${e.state}" }
+            // A removal that a power cut can still take back is no harm: the next round does it again.
+            if w.hot.contains("d/m/$key") { return "$key is in both" }
+            cold += 1
+        }
+        if objects != cold { "$objects objects, $cold files" } else { "" }
+    }
+}
+
+test "files move to the cold store, and their hot copies go" {
+    let h0: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h0.release_mutex()
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Columned(h0), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+        defer h.release_mutex()
+        let t = std.sync.Shared.new_mutex(Clocks {})
+        defer t.release_mutex()
+        let files = three(h)
+        assert process(h, t, files) == "3 0 0 0"
+        assert tidy(h) == ""
+        for f in [A, B, C] { assert !h.with_mutex({ w => w.hot.contains(f) || w.safe.contains(f) }) }
+        // Again: there is nothing to do, and nothing changes.
+        let before = h.with_mutex({ w => w.cold.len() })
+        assert process(h, t, []) == "" && tidy(h) == "" && h.with_mutex({ w => w.cold.len() }) == before
+    } }
+}
+
+test "after a kill or a power cut at any moment each file counts once, and the next round tidies up" {
+    let h0: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h0.release_mutex()
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Columned(h0), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        let all: i64 = 0
+        for power in [false, true] {
+            let at: i64 = 0
+            loop {
+                let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+                defer h.release_mutex()
+                let t = std.sync.Shared.new_mutex(Clocks {})
+                defer t.release_mutex()
+                let files = three(h)
+                h.with_mutex { mut w => w.dies_at = at }
+                let _ = process(h, t, files)
+                let died = h.with_mutex({ w => w.dead() })
+                cut(h, power)
+                h.with_mutex { w => w.check() }
+                assert process(h, t, []) == ""
+                assert tidy(h) == ""
+                all += 1
+                at += 1
+                if !died { break }
+            }
+        }
+        assert all > 40
+    } }
+}
+
+test "a change of the cold store that fails, or whose answer is lost, loses no file and doubles none" {
+    let h0: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h0.release_mutex()
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Columned(h0), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        let moved: i64 = 0
+        for fault in [Fault.Fails, Fault.Lost, Fault.Late] { for power in [false, true] {
+            let at: i64 = 1
+            loop {
+                let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+                defer h.release_mutex()
+                let t = std.sync.Shared.new_mutex(Clocks {})
+                defer t.release_mutex()
+                let files = three(h)
+                h.with_mutex { mut w =>
+                    w.faulty = at
+                    w.fault = fault.clone()
+                }
+                if process(h, t, files).starts_with("3 ") { moved += 1 }
+                let over = h.with_mutex({ w => w.ops < at })
+                cut(h, power)
+                assert process(h, t, []) == ""
+                h.with_mutex { mut w =>
+                    for (key, text) in w.late.entries_cloned() { w.cold.insert(key.clone(), text.clone()) }
+                    w.check()
+                }
+                // An upload that arrives after all cannot be one whose name is still in a list.
+                assert tidy(h) == ""
+                at += 1
+                if over { break }
+            }
+        } }
+        assert moved > 20
+    } }
+}
+
+test "a move keeps its order" {
+    let h0: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h0.release_mutex()
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Columned(h0), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+        defer h.release_mutex()
+        let t = std.sync.Shared.new_mutex(Clocks {})
+        defer t.release_mutex()
+        let files = three(h)
+        assert process(h, t, files) == "3 0 0 0"
+        let log = h.with_mutex({ w => w.log.clone() }).map({ l => if (try l.find("_daily-")) is .Ok(n) { l[0..n].clone() } else { l.clone() } })
+
+        // The owner's first renewal tries out the conditions of the store and notes its tokens.
+        let from: u64 = 0
+        while !log[from].starts_with("types ") { from += 1 }
+        assert log[from..].to_vec().filter({ l => l != "write $STATE" }) == [
+            // The types before the entry, and the entry before the upload.
+            "types $A", "types $B", "write _arc_tiering/files/d/m.json", "types $C", "write _arc_tiering/files/d/m.json",
+            "upload d/m/2025/01/02/a", "upload d/m/2025/01/02/b", "upload d/m/2025/01/03/c",
+            // Whether the store is still ours, and then one switch for each day.
+            "version $OWNER", "put $OWNER",
+            "write _arc_tiering/files/d/m.json", "write _arc_tiering/files/d/m.json",
+            // The version, the owner, the copy.
+            "version _arc_tiering/files/d/m.json", "version $OWNER", "put $OWNER", "put _arc_tiering/files/d/m.json",
+            // The queries, and a permission that begins after all that.
+            "queries d/m/", "version $OWNER", "put $OWNER",
+            "delete $A", "delete $B", "delete $C", "sync",
+        ]
+    } }
+}
+
+test "a file that is not as it was is not moved, and an object that is not right never counts" {
+    let h0: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h0.release_mutex()
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Columned(h0), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+        defer h.release_mutex()
+        let t = std.sync.Shared.new_mutex(Clocks {})
+        defer t.release_mutex()
+        let files = three(h)
+        // Another size, and a file that is gone.
+        let odd: Vec<OldFile> = [OldFile { key: A.clone(), size: 1 }, OldFile { key: "d/m/2025/01/03/x_daily.parquet", size: 9 }, files[1].clone()]
+        assert process(h, t, odd) == "1 0 2 0" && tidy(h) == ""
+        h.with_mutex { mut w => w.short = true }
+        assert process(h, t, [files[2].clone()]) == "0 1 0 0"
+        h.with_mutex { mut w => w.short = false }
+        assert process(h, t, []) == "" && tidy(h) == ""
+        // A key outside of a table, and one whose object would have too long a name.
+        let long = "d/m/2025/01/03/${"x".repeat(232)}_daily.parquet"
+        h.with_mutex { mut w => { let _ = w.hot.insert(long.clone(), "1234") } }
+        assert process(h, t, [OldFile { key: "x/y.parquet", size: 1 }, OldFile { key: long, size: 4 }]) == "0 2 0 0"
+        // Not the files of finished days.
+        let keys: Vec<str> = ["", "é.parquet", "a_daily.parquet", "d/m/2025/01/02/03/x_daily.parquet", "d/m/2025/01/02/x.parquet", "a/b/c/d/2025/01/02/x_daily.parquet"]
+        assert process(h, t, [OldFile { key: k.clone(), size: 1 } for k in keys]) == "0 6 0 0"
+    } }
+}
+
+test "a moved file whose object is gone counts in the hot store again, while it is there" {
+    let h0: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h0.release_mutex()
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Columned(h0), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+        defer h.release_mutex()
+        let t = std.sync.Shared.new_mutex(Clocks {})
+        defer t.release_mutex()
+        let files = three(h)
+        // It ends before the first hot copy is deleted.
+        let n: i64 = 0
+        loop {
+            n += 1
+            let h2: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+            defer h2.release_mutex()
+            let all = three(h2)
+            h2.with_mutex { mut w => w.dies_at = n }
+            let _ = process(h2, t, all)
+            if h2.with_mutex({ w => w.log.any({ l => l == "delete $A" }) }) { break }
+        }
+        h.with_mutex { mut w => w.dies_at = n - 1 }
+        let _ = process(h, t, files)
+        cut(h, false)
+        h.with_mutex { mut w =>
+            w.robbed = true
+            for key in w.cold.keys_cloned() { if key.starts_with("d/m/2025/01/02/a") { let _ = w.cold.remove(key) } }
+        }
+        // The first round takes the entry back, and the second one clears up after it.
+        assert process(h, t, []) == "" && process(h, t, []) == ""
+        assert h.with_mutex({ w => w.hot.contains(A) && !w.hot.contains(B) && !w.hot.contains(C) }) && tidy(h) == ""
+        h.with_mutex { mut w =>
+            w.robbed = false
+            w.check()
+        }
+    } }
+}
+
+/// Each step by itself, with one `Cold` and one mover for all of them.
+priv fn lists_of(w: World) -> Vec<str> { w.cold.keys_cloned().filter({ k => k.starts_with(LISTS) }) }
+
+/// A clock that goes on with each look, so that a wait for somebody who never ends is over at once.
+priv layer Ticking(t: std.sync.Shared<std.sync.Mutex<Clocks>>): std.sys.Clock {
+    fn now() -> u64 { t.with_mutex({ mut x => { x.mono += 500_000_000; x.mono } }).to_u64() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: t.with_mutex({ x => x.wall }) } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "what others do between the steps of a move" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h.release_mutex()
+    let t = std.sync.Shared.new_mutex(Clocks {})
+    defer t.release_mutex()
+    provide { std.sys.MemFs(), Ticking(t), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Stores(h), Columned(h), compaction.FileLocks.Live(""), compaction.OpenJobs.None, Cold.Lists } {
+        std.sys.Fs.make_dir_all("/none/_arc_tiering/files")?
+        assert Cold.load() == ""
+        let files = three(h)
+        let two: Vec<OldFile> = [files[0].clone(), files[1].clone()]
+        let out = Moved {}
+        let ups: Vec<Upload> = []
+        // The types cannot be read: nothing is noted down.
+        h.with_mutex { mut w => w.blind = true }
+        record(DAY, two, mut ups, mut out)
+        assert ups.is_empty() && out == Moved { failed: 2 } && Cold.listed() == []
+        h.with_mutex { mut w => w.blind = false }
+        // Somebody has the day.
+        let held = compaction.FileLocks.hold(DAY, std.time.millis(0))?
+        record(DAY, two, mut ups, mut out)
+        assert ups.is_empty() && out == Moved { failed: 2, later: 2 }
+        compaction.FileLocks.release(move held)
+        out = Moved {}
+        record(DAY, two, mut ups, mut out)
+        assert ups.len() == 2 && out == Moved {} && Cold.keys("") == []
+        let before = Cold.changes("d/m/")
+        // One of them is deleted while it is copied. Its object is never used.
+        let hold = compaction.FileLocks.hold(DAY, std.time.millis(0))?
+        let told = try Cold.before_delete([A])
+        h.with_mutex { mut w =>
+            let _ = w.hot.remove(A)
+            let _ = w.safe.remove(A)
+            w.robbed = true
+        }
+        compaction.FileLocks.release(move hold)
+        assert told is .Ok(_) && Cold.changes("d/m/") > before
+        let there = copy_all(ups, 2, std.u64.MAX, { => false })
+        assert there == [Sent.Bad, .There]
+        switch_day(ups, [.There, .There], DAY_BUSY, mut out)
+        assert out == Moved { moved: 1, gone: 1 } && Cold.keys("") == [B]
+        let v = Cold.view("d/m/")
+        assert v.files.len() == 1 && v.files[0].key == B && v.changes == Cold.changes("d/m/")
+        let .Some(list) = Cold.list_of("d/m") else { fail std.NotFound {} }
+        assert list.drop == [ups[0].object()] && list.entries.get_cloned(ups[1].key) is .Some(e) && list.columns_of(e) == .Some([("t", "string"), ("a", "int64")])
+        // While the day is in use at the switch, the file stays hot, and the next round begins anew.
+        out = Moved {}
+        let more: Vec<Upload> = []
+        record("d/m/2025/01/03/", [files[2].clone()], mut more, mut out)
+        let busy = compaction.FileLocks.hold("d/m/2025/01/03/", std.time.millis(0))?
+        switch_day(more, [.There], DAY_BUSY, mut out)
+        compaction.FileLocks.release(move busy)
+        assert out == Moved { later: 1 } && Cold.keys("") == [B]
+        let m = Mover.new()
+        defer m.close()
+        m.forget_begun(["d/m"])
+        assert (Cold.list_of("d/m") ?? TableList.none()).drop.len() == 2
+        // The outcome of a change of the list is unknown: nothing more is noted down until that is settled.
+        h.with_mutex { mut w => w.torn = true }
+        out = Moved {}
+        more = []
+        record("d/m/2025/01/03/", [files[2].clone()], mut more, mut out)
+        assert more.is_empty() && out == Moved { failed: 1 } && Cold.blocked("d/m/") is .Some(_)
+        h.with_mutex { mut w => w.torn = false }
+        let calls = h.with_mutex({ w => w.ops })
+        record("d/m/2025/01/03/", [files[2].clone()], mut more, mut out)
+        assert more.is_empty() && out == Moved { failed: 2 } && h.with_mutex({ w => w.ops }) == calls
+        // A file that nobody has begun to copy is not noted down after all.
+        Cold.retry("d/m/")
+        assert Cold.blocked("d/m/") is .None && !(Cold.list_of("d/m") ?? TableList.none()).entries.contains("2025/01/03/c_daily.parquet")
+        // The list would become too long.
+        h.with_mutex { mut w => w.wide = true }
+        record("d/m/2025/01/03/", [files[2].clone()], mut more, mut out)
+        assert more.is_empty() && out == Moved { failed: 3 } && Cold.blocked("d/m/") is .None
+        h.with_mutex { mut w => w.wide = false }
+        // What an earlier try has sent never counts.
+        out = Moved {}
+        more = []
+        record("d/m/2025/01/03/", [files[2].clone()], mut more, mut out)
+        let first = more[0].object()
+        more = []
+        record("d/m/2025/01/03/", [files[2].clone()], mut more, mut out)
+        assert more[0].object() != first && (Cold.list_of("d/m") ?? TableList.none()).drop.contains(first)
+        // An upload without an answer can still arrive, so that is settled before the look.
+        h.with_mutex { mut w =>
+            w.faulty = w.ops + 1
+            w.fault = .Late
+        }
+        assert copy_all(more, 1, std.u64.MAX, { => false }) == [Sent.Bad] && h.with_mutex({ w => w.late.is_empty() && w.log.contains("upload d/m/${more[0].object()}") })
+        // The file has become longer.
+        let odd = Upload { entry: Entry { size: more[0].entry.size - 1, ..more[0].entry.clone() }, ..more[0].clone() }
+        assert (try copy(odd, std.u64.MAX, { => false })) is .Err(_) && !h.with_mutex({ w => w.cold.contains("d/m/${odd.object()}") })
+        // Its time is over, or a stop: both end the copy.
+        assert copy_all(more, 1, 0, { => false }) == [Sent.NotYet]
+        let looks = std.sync.Atomic.new<i64>(0)
+        assert copy_all(more, 1, std.u64.MAX, { => looks.fetch_add(1, .SeqCst) > 0 }) == [Sent.NotYet]
+        out = Moved {}
+        more = []
+        record("d/m/2025/01/03/", [files[2].clone()], mut more, mut out)
+        assert copy_all(more, 1, std.u64.MAX, { => true }) == [Sent.NotYet]
+        assert (try copy(more[0], std.u64.MAX, { => true })) is .Err(_)
+    } }
+}
+
+test "the cold store has a copy of each list, and an empty one for a table that is not here" {
+    let h0: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h0.release_mutex()
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Columned(h0), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+        defer h.release_mutex()
+        let t = std.sync.Shared.new_mutex(Clocks {})
+        defer t.release_mutex()
+        let files = three(h)
+        assert process(h, t, [files[0].clone()]) == "1 0 0 0"
+        let first = h.with_mutex({ w => w.cold.get_cloned("_arc_tiering/files/d/m.json") }) ?? ""
+        // A server that had the store before has written these.
+        h.with_mutex { mut w =>
+            w.cold.insert("_arc_tiering/files/d/other.json", "x\n{}")
+            w.versions.insert("_arc_tiering/files/d/other.json", 77)
+        }
+        assert process(h, t, []) == ""
+        let (own, other) = h.with_mutex { w => (w.cold.get_cloned("_arc_tiering/files/d/m.json") ?? "", w.cold.get_cloned("_arc_tiering/files/d/other.json") ?? "") }
+        // The same list, and another first line.
+        let line = own.find("\n")?
+        assert own[line..] == first[first.find("\n")?..] && own != first
+        let text = h.with_mutex({ w => w.hot.get_cloned("_arc_tiering/files/d/m.json") }) ?? ""
+        assert own[line + 1..] == text
+        assert other.ends_with("\n${TableList.none().encode()}") && h.with_mutex({ w => lists_of(w).len() }) == 2
+    } }
+}
+
+test "without the store nothing is noted down and nothing is deleted" {
+    let h0: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h0.release_mutex()
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Columned(h0), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+        defer h.release_mutex()
+        let t = std.sync.Shared.new_mutex(Clocks {})
+        defer t.release_mutex()
+        let files = three(h)
+        assert process(h, t, [files[0].clone()]) == "1 0 0 0"
+        h.with_mutex { mut w =>
+            w.cold.insert(OWNER.clone(), r#"{"version":1,"token":"another"}"#)
+            w.versions.insert(OWNER.clone(), 99)
+            w.log = []
+        }
+        assert process(h, t, files[1..].to_vec()).starts_with("no owner: ")
+        assert h.with_mutex({ w => w.log.filter({ l => !l.starts_with("version ") && !l.starts_with("write ") }) }) == []
+        assert h.with_mutex({ w => w.hot.contains(B) && w.hot.contains(C) })
+    } }
+}
+
+test "a store that comes back from another server gets the copies of all lists again" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h.release_mutex()
+    let t = std.sync.Shared.new_mutex(Clocks {})
+    defer t.release_mutex()
+    provide { std.sys.MemFs(), Machine(t), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Stores(h), Columned(h), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        std.sys.Fs.make_dir_all("/none/_arc_tiering/files")?
+        assert Cold.load() == ""
+        let files = three(h)
+        let m = Mover.new()
+        defer m.close()
+        let out = Moved {}
+        m.move_files([files[0].clone()], 1, std.u64.MAX, { => false }, mut out)?
+        assert out == Moved { moved: 1 }
+        let mine = h.with_mutex({ w => w.cold.get_cloned(OWNER) }) ?? ""
+        // Nothing to do, so no copy is written.
+        h.with_mutex { mut w => w.log = [] }
+        let idle = try m.finish([], std.u64.MAX, { => false })
+        assert idle is .Ok(_) && h.with_mutex({ w => w.log.is_empty() })
+        h.with_mutex { mut w =>
+            w.cold.insert(OWNER.clone(), r#"{"version":1,"token":"another"}"#)
+            w.cold.insert("_arc_tiering/files/d/other.json", "x\n{}")
+        }
+        assert (try m.renew({ => false })) is .Err(.Refused(_))
+        h.with_mutex { mut w => w.cold.insert(OWNER.clone(), mine.clone()) }
+        let again = try m.finish([], std.u64.MAX, { => false })
+        assert again is .Ok(_) && h.with_mutex({ w => w.cold.get_cloned("_arc_tiering/files/d/other.json") ?? "" }).ends_with(TableList.none().encode())
+    } }
+}
+
+/// What compaction and the export say about the files.
+priv layer JobsSay(h: std.sync.Shared<std.sync.Mutex<World>>): compaction.OpenJobs needs { compaction.OpenJobs } {
+    fn hidden(_prefix: str) -> Vec<str> fails { compaction.Busy } { h.with_mutex({ w => w.hidden.clone() }) }
+    fn may_name(file: str) -> bool { h.with_mutex({ w => w.named.contains(file) }) }
+    fn publishes(measurement: str) -> bool { h.with_mutex({ w => w.exported }) && measurement == "d/m/" }
+    ..
+}
+
+test "a file that somebody else has plans for is left alone, before the copy and at the switch" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h.release_mutex()
+    let t = std.sync.Shared.new_mutex(Clocks {})
+    defer t.release_mutex()
+    provide { std.sys.MemFs(), Machine(t), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Stores(h), Columned(h), compaction.FileLocks.Live(""), compaction.OpenJobs.None, Cold.Lists } { provide { JobsSay(h) } {
+        std.sys.Fs.make_dir_all("/none/_arc_tiering/files")?
+        assert Cold.load() == ""
+        let files = three(h)
+        let two: Vec<OldFile> = [files[0].clone(), files[1].clone()]
+        let out = Moved {}
+        let ups: Vec<Upload> = []
+        h.with_mutex { mut w => w.exported = true }
+        record(DAY, two, mut ups, mut out)
+        assert ups.is_empty() && out == Moved { failed: 2 }
+        h.with_mutex { mut w =>
+            w.exported = false
+            w.hidden = [A]
+            w.named = [B]
+        }
+        out = Moved {}
+        record(DAY, two, mut ups, mut out)
+        assert ups.is_empty() && out == Moved { gone: 2 } && Cold.listed() == []
+        h.with_mutex { mut w =>
+            w.hidden = []
+            w.named = []
+        }
+        out = Moved {}
+        record(DAY, two, mut ups, mut out)
+        assert copy_all(ups, 1, std.u64.MAX, { => false }) == [Sent.There, .There]
+        // The export has begun meanwhile.
+        h.with_mutex { mut w => w.exported = true }
+        switch_day(ups, [.There, .There], DAY_BUSY, mut out)
+        assert out == Moved { failed: 2 } && Cold.view("d/m/").files.is_empty() && (Cold.list_of("d/m") ?? TableList.none()).drop.is_empty()
+        h.with_mutex { mut w => w.exported = false }
+        out = Moved {}
+        h.with_mutex { mut w =>
+            w.hidden = [A]
+            w.named = [B]
+        }
+        switch_day(ups, [.There, .There], DAY_BUSY, mut out)
+        assert out == Moved { gone: 2 } && Cold.view("d/m/").files.is_empty() && (Cold.list_of("d/m") ?? TableList.none()).drop.len() == 2
+    } } }
+}
+
+/// A and B are switched to the cold store, and their hot copies are still there.
+priv fn switched(files: [OldFile]) needs { Cold, FileColumns, storage.Storage, compaction.FileLocks, compaction.OpenJobs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    let ups: Vec<Upload> = []
+    let out = Moved {}
+    record(DAY, files[0..2], mut ups, mut out)
+    switch_day(ups, copy_all(ups, 1, std.u64.MAX, { => false }), DAY_BUSY, mut out)
+    assert out == Moved { moved: 2 }
+}
+
+test "no hot copy goes before the list is copied, nor while the table is undecided" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h.release_mutex()
+    let t = std.sync.Shared.new_mutex(Clocks {})
+    defer t.release_mutex()
+    provide { std.sys.MemFs(), Machine(t), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Stores(h), Columned(h), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        std.sys.Fs.make_dir_all("/none/_arc_tiering/files")?
+        assert Cold.load() == ""
+        let files = three(h)
+        let m = Mover.new()
+        defer m.close()
+        let out = Moved {}
+        switched(files)
+        let _ = m.renew({ => false })?
+        let ups: Vec<Upload> = []
+        record("d/m/2025/01/03/", [files[2].clone()], mut ups, mut out)
+        // What is in the cold store already is not moved again, whoever asks.
+        let none: Vec<Upload> = []
+        record(DAY, files[0..2], mut none, mut out)
+        assert none.is_empty() && out == Moved { gone: 2 } && Cold.keys("") == [A, B]
+        // A compaction takes a begun move away, and nobody knows whether that is stored.
+        h.with_mutex { mut w => w.torn = true }
+        assert (try Cold.before_delete([C])) is .Err(_)
+        h.with_mutex { mut w => w.torn = false }
+        m.finish(["d/m"], std.u64.MAX, { => false })?
+        assert h.with_mutex({ w => w.hot.contains(A) && w.hot.contains(B) && !w.cold.contains("_arc_tiering/files/d/m.json") })
+        // The next change ends it first, and the move that was taken away does not come back.
+        Cold.dropped("d/m", ["2025/01/03/nobody.parquet"])?
+        assert Cold.blocked("d/m/") is .None && !(Cold.list_of("d/m") ?? TableList.none()).entries.contains("2025/01/03/c_daily.parquet")
+        // The copy of this list cannot be written: others go on, and this table waits.
+        h.with_mutex { mut w => w.denied = "files/d/m.json" }
+        m.finish(["d/m", "d/other"], std.u64.MAX, { => false })?
+        assert h.with_mutex({ w => w.hot.contains(A) && w.hot.contains(B) && w.cold.contains("_arc_tiering/files/d/other.json") })
+        h.with_mutex { mut w => w.denied = "nothing?" }
+        h.with_mutex { mut w => w.raced = true }
+        assert (try m.finish(["d/m"], std.u64.MAX, { => false })) is .Err(.Later(_)) && h.with_mutex({ w => w.hot.contains(A) && w.hot.contains(B) })
+        h.with_mutex { mut w => w.raced = false }
+        // The store is away.
+        h.with_mutex { mut w =>
+            w.faulty = w.ops + 2
+            w.fault = .Fails
+        }
+        assert (try m.finish(["d/m"], std.u64.MAX, { => false })) is .Err(_)
+        assert h.with_mutex({ w => w.hot.contains(A) && w.hot.contains(B) })
+        m.finish(["d/m"], std.u64.MAX, { => false })?
+        assert h.with_mutex({ w => !w.hot.contains(A) && !w.hot.contains(B) && w.hot.contains(C) })
+        // The list changed once more, when the object of C was deleted.
+        m.finish(["d/m"], std.u64.MAX, { => false })?
+        // Nothing has changed, so the store is not asked.
+        h.with_mutex { mut w => w.log = [] }
+        m.finish(["d/m", "d/other"], std.u64.MAX, { => false })?
+        assert h.with_mutex({ w => w.log.is_empty() })
+        // The number counts also the tables inside of this one.
+        let all = Cold.changes("d/m/")
+        let held = compaction.FileLocks.hold(DAY, std.time.millis(0))?
+        let inner = try Cold.change(held, "d/m/z", [], ["2025/01/02/x_daily-abcd1234.parquet"], .Again)
+        let with_inner = Cold.changes("d/m/")
+        let outer = try Cold.change(held, "d/m", [], ["2025/01/02/x_daily-abcd1234.parquet"], .Again)
+        compaction.FileLocks.release(move held)
+        assert inner is .Ok(_) && outer is .Ok(_) && with_inner > all && Cold.changes("d/m/") > with_inner
+        // After a claim the copies could be those of another server.
+        let _ = m.claim()?
+        h.with_mutex { mut w => w.log = [] }
+        m.finish(["d/m"], std.u64.MAX, { => false })?
+        assert h.with_mutex({ w => w.log.contains("put _arc_tiering/files/d/m.json") })
+    } }
+}
+
+test "a file whose rows are deleted is forgotten last" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h.release_mutex()
+    let t = std.sync.Shared.new_mutex(Clocks {})
+    defer t.release_mutex()
+    provide { std.sys.MemFs(), Machine(t), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Stores(h), Columned(h), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        std.sys.Fs.make_dir_all("/none/_arc_tiering/files")?
+        assert Cold.load() == ""
+        let files = three(h)
+        let m = Mover.new()
+        defer m.close()
+        let out = Moved {}
+        switched(files)
+        let _ = m.renew({ => false })?
+        let .Some(list) = Cold.list_of("d/m") else { fail std.NotFound {} }
+        h.with_mutex { mut w => w.robbed = true }
+        let hold = compaction.FileLocks.hold(DAY, std.time.millis(0))?
+        let steps: Vec<Step> = [Step { key: k.clone(), from: .Some(e.clone()), to: .Some(Entry { state: .Removing, ..e.clone() }) } for (k, e) in list.entries.entries_cloned()]
+        let drop: Vec<str> = [object_of(k, e.tag) for (k, e) in list.entries.entries_cloned()]
+        let changed = try Cold.change(hold, "d/m", steps, drop, .TakeBack)
+        compaction.FileLocks.release(move hold)
+        assert changed is .Ok(_)
+        // One object cannot be deleted. The other one is.
+        h.with_mutex { mut w =>
+            w.denied = "/a_daily-"
+            w.stuck = true
+        }
+        m.finish(["d/m"], std.u64.MAX, { => false })?
+        let after = Cold.list_of("d/m") ?? TableList.none()
+        assert after.entries.len() == 2 && after.drop == [drop[0].clone()] && h.with_mutex({ w => !w.cold.contains("d/m/${drop[1]}") })
+        h.with_mutex { mut w =>
+            w.stuck = false
+            w.unsynced = true
+        }
+        m.finish(["d/m"], std.u64.MAX, { => false })?
+        assert (Cold.list_of("d/m") ?? TableList.none()).entries.len() == 2 && h.with_mutex({ w => !w.hot.contains(A) && w.safe.contains(A) })
+        h.with_mutex { mut w =>
+            w.unsynced = false
+            w.denied = "nothing?"
+            w.log = []
+        }
+        m.finish(["d/m"], std.u64.MAX, { => false })?
+        assert Cold.list_of("d/m") == .Some(TableList.none()) || Cold.list_of("d/m") is .None
+        assert h.with_mutex({ w => w.log.filter({ l => l.contains("/a_daily-") }) }) == ["settle d/m/${drop[0]}", "delete d/m/${drop[0]}"]
+        let log = h.with_mutex({ w => w.log.filter({ l => l == "sync" || l == "write _arc_tiering/files/d/m.json" }) })
+        assert log[0..2].to_vec() == ["sync", "write _arc_tiering/files/d/m.json"]
+    } }
+}
+
+test "a move that is stopped says what it has done, and one that loses the store switches nothing" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h.release_mutex()
+    let t = std.sync.Shared.new_mutex(Clocks {})
+    defer t.release_mutex()
+    provide { std.sys.MemFs(), Machine(t), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Stores(h), Columned(h), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        std.sys.Fs.make_dir_all("/none/_arc_tiering/files")?
+        assert Cold.load() == ""
+        let files = three(h)
+        let m = Mover.new()
+        defer m.close()
+        let out = Moved {}
+        m.move_files(files, 1, std.u64.MAX, { => h.with_mutex({ w => w.log.any({ l => l.starts_with("upload ") }) }) }, mut out)?
+        assert out == Moved { moved: 1, later: 2 } && Cold.keys("") == [A] && h.with_mutex({ w => w.hot.contains(A) })
+        m.forget_begun(["d/m"])
+        out = Moved {}
+        h.with_mutex { mut w => w.stolen = true }
+        assert (try m.move_files(files[1..], 1, std.u64.MAX, { => false }, mut out)) is .Err(.Refused(_))
+        assert out == Moved { later: 2 } && Cold.keys("") == [A]
+    } }
+}
+
+/// Each look at the export takes 4 seconds.
+priv layer SlowLooks(t: std.sync.Shared<std.sync.Mutex<Clocks>>): compaction.OpenJobs needs { compaction.OpenJobs } {
+    fn publishes(_measurement: str) -> bool { pass_ns(t, 4_000_000_000); false }
+    ..
+}
+
+priv fn pass_ns(t: std.sync.Shared<std.sync.Mutex<Clocks>>, ns: i64) { t.with_mutex { mut c => c.mono += ns } }
+
+test "after a stop the good copies are switched, but not for long" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h.release_mutex()
+    let t = std.sync.Shared.new_mutex(Clocks {})
+    defer t.release_mutex()
+    provide { std.sys.MemFs(), Machine(t), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Stores(h), Columned(h), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        std.sys.Fs.make_dir_all("/none/_arc_tiering/files")?
+        assert Cold.load() == ""
+        let files = three(h)
+        let m = Mover.new()
+        defer m.close()
+        let out = Moved {}
+        provide { SlowLooks(t) } { m.move_files(files, 1, std.u64.MAX, { => h.with_mutex({ w => w.log.filter({ l => l.starts_with("upload ") }).len() == 3 }) }, mut out)? }
+        assert out == Moved { moved: 2, later: 1 } && Cold.keys("") == [A, B]
+    } }
+}
+
+test "a permission that is over is asked for again" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h.release_mutex()
+    let t = std.sync.Shared.new_mutex(Clocks {})
+    defer t.release_mutex()
+    provide { std.sys.MemFs(), Machine(t), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Stores(h), Columned(h), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        std.sys.Fs.make_dir_all("/none/_arc_tiering/files")?
+        assert Cold.load() == ""
+        let files = three(h)
+        let m = Mover.new()
+        defer m.close()
+        let out = Moved {}
+        let permit = m.renew({ => false })?
+        pass(t, 6, 6)
+        assert !permit.holds() && m.may(mut permit, { => false })? && permit.holds()
+        pass(t, 6, 6)
+        h.with_mutex { mut w => w.cold.insert(OWNER.clone(), r#"{"version":1,"token":"another"}"#) }
+        assert (try m.may(mut permit, { => false })) is .Err(.Refused(_))
+        assert files.len() == 3 && out == Moved {}
+    } }
+}
+
+test "a hot file of another size does not count again" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h.release_mutex()
+    let t = std.sync.Shared.new_mutex(Clocks {})
+    defer t.release_mutex()
+    provide { std.sys.MemFs(), Machine(t), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Stores(h), Columned(h), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        std.sys.Fs.make_dir_all("/none/_arc_tiering/files")?
+        assert Cold.load() == ""
+        let files = three(h)
+        let m = Mover.new()
+        defer m.close()
+        let out = Moved {}
+        switched(files)
+        h.with_mutex { mut w =>
+            w.robbed = true
+            w.hot.insert(A.clone(), "others")
+            for key in w.cold.keys_cloned() { if key.starts_with("d/m/") { let _ = w.cold.remove(key) } }
+        }
+        m.finish(["d/m"], std.u64.MAX, { => false })?
+        // The rows of A are in no store: its entry stays, and queries fail. B is as it was.
+        assert Cold.keys("") == [A] && h.with_mutex({ w => w.hot.contains(A) && w.hot.contains(B) }) && out == Moved {}
+    } }
+}
+
+test "the copy of a list that cannot be used stays as it is" {
+    let h0: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h0.release_mutex()
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Columned(h0), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+        defer h.release_mutex()
+        let t = std.sync.Shared.new_mutex(Clocks {})
+        defer t.release_mutex()
+        let files = three(h)
+        assert process(h, t, files) == "3 0 0 0"
+        let copy = h.with_mutex({ w => w.cold.get_cloned("_arc_tiering/files/d/m.json") })
+        h.with_mutex { mut w =>
+            w.robbed = true
+            w.hot.insert("_arc_tiering/files/d/m.json", "broken")
+        }
+        assert process(h, t, []) == "" && copy is .Some(_) && h.with_mutex({ w => w.cold.get_cloned("_arc_tiering/files/d/m.json") }) == copy
+    } }
+}
+
+test "nobody who asks for the cold files waits while a list is written" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h.release_mutex()
+    let t = std.sync.Shared.new_mutex(Clocks {})
+    defer t.release_mutex()
+    provide { std.sys.MemFs(), Machine(t), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Stores(h), Columned(h), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        std.sys.Fs.make_dir_all("/none/_arc_tiering/files")?
+        assert Cold.load() == ""
+        let files = three(h)
+        let m = Mover.new()
+        defer m.close()
+        let out = Moved {}
+        switched(files)
+        let before = Cold.changes("d/m/")
+        h.with_mutex { mut w => w.slow = true }
+        scope {
+            let writer = fork { m.forget_begun(["d/m"]); let _ = try Cold.dropped("d/m", []); let u: Vec<Upload> = []; let o = Moved {}; record("d/m/2025/01/03/", [files[2].clone()], mut u, mut o) }
+            while !h.with_mutex({ w => w.writing }) { let _ = try std.tasks.sleep(std.time.millis(1)) }
+            assert Cold.changes("d/m/") == before && Cold.view("d/m/").files.len() == 2 && Cold.list_of("d/m") is .Some(_) && Cold.keys("").len() == 2 && Cold.blocked("d/m/") is .None
+            h.with_mutex { mut w => w.slow = false }
+            writer.join_ok()
+        }
+        assert Cold.changes("d/m/") > before && out == Moved {}
+    } }
+}
+
+/// While a round waits for the queries, somebody takes A out of the cold store, or leaves the table undecided.
+priv layer Meddling(h: std.sync.Shared<std.sync.Mutex<World>>, takes_out: bool): compaction.Readers needs { compaction.Readers, compaction.FileLocks, Cold } {
+    fn usage(_prefix: str, _moment: compaction.Moment) -> compaction.Usage {
+        if takes_out {
+            let key = "2025/01/02/a_daily.parquet"
+            let e = (Cold.list_of("d/m") ?? TableList.none()).entries.get_cloned(key)
+            let held: Option<compaction.Hold> = try compaction.FileLocks.hold(DAY, std.time.millis(0))
+            let .Some(hold) = held else { return .Free }
+            let drop: Vec<str> = if e is .Some(x) { [object_of(key, x.tag)] } else { [] }
+            let done = try Cold.change(hold, "d/m", [Step { key, from: e, to: .None }], drop, .Again)
+            compaction.FileLocks.release(move hold)
+            assert done is .Ok(_)
+        } else {
+            h.with_mutex { mut w => w.torn = true }
+            assert (try Cold.before_delete([C])) is .Err(_)
+            h.with_mutex { mut w => w.torn = false }
+        }
+        .Free
+    }
+    ..
+}
+
+test "what others change while a round waits for the queries" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h.release_mutex()
+    let t = std.sync.Shared.new_mutex(Clocks {})
+    defer t.release_mutex()
+    provide { std.sys.MemFs(), Machine(t), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Stores(h), Columned(h), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        std.sys.Fs.make_dir_all("/none/_arc_tiering/files")?
+        assert Cold.load() == ""
+        let files = three(h)
+        let m = Mover.new()
+        defer m.close()
+        let out = Moved {}
+        switched(files)
+        let ups: Vec<Upload> = []
+        let _ = m.renew({ => false })?
+        record("d/m/2025/01/03/", [files[2].clone()], mut ups, mut out)
+        provide { Meddling(h, false) } { m.finish(["d/m"], std.u64.MAX, { => false })? }
+        assert Cold.blocked("d/m/") is .Some(_) && h.with_mutex({ w => w.hot.contains(A) && w.hot.contains(B) })
+        Cold.retry("d/m/")
+        // A counts in the hot store now.
+        provide { Meddling(h, true) } { m.finish(["d/m"], std.u64.MAX, { => false })? }
+        assert h.with_mutex({ w => w.hot.contains(A) && !w.hot.contains(B) }) && Cold.keys("") == [B]
+        // The store does not answer while hot copies are deleted: the caller learns that.
+        out = Moved {}
+        ups = []
+        record(DAY, [files[0].clone()], mut ups, mut out)
+        switch_day(ups, copy_all(ups, 1, std.u64.MAX, { => false }), DAY_BUSY, mut out)
+        h.with_mutex { mut w => w.mute = true }
+        assert out == Moved { moved: 1 } && (try m.finish(["d/m"], std.u64.MAX, { => false })) is .Err(.Failed(_)) && h.with_mutex({ w => w.hot.contains(A) })
+        h.with_mutex { mut w => w.mute = false }
+        // A switch with an unknown outcome is not called a failure, and becomes true.
+        out = Moved {}
+        ups = []
+        record("d/m/2025/01/03/", [files[2].clone()], mut ups, mut out)
+        let there = copy_all(ups, 1, std.u64.MAX, { => false })
+        h.with_mutex { mut w => w.torn = true }
+        switch_day(ups, there, DAY_BUSY, mut out)
+        h.with_mutex { mut w => w.torn = false }
+        Cold.retry("d/m/")
+        assert out == Moved { later: 1 } && Cold.keys("") == [A, B, C]
+    } }
+}
+
+test "a begun move that somebody takes away meanwhile does not keep the others" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h.release_mutex()
+    let t = std.sync.Shared.new_mutex(Clocks {})
+    defer t.release_mutex()
+    provide { std.sys.MemFs(), Machine(t), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Stores(h), Columned(h), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        std.sys.Fs.make_dir_all("/none/_arc_tiering/files")?
+        assert Cold.load() == ""
+        let files = three(h)
+        let m = Mover.new()
+        defer m.close()
+        let out = Moved {}
+        let ups: Vec<Upload> = []
+        record(DAY, files[0..2], mut ups, mut out)
+        let hold = compaction.FileLocks.hold(DAY, std.time.millis(0))?
+        scope {
+            let giving_up = fork { m.forget_begun(["d/m"]) }
+            let _ = try std.tasks.sleep(std.time.millis(100))
+            let told = try Cold.before_delete([A])
+            compaction.FileLocks.release(move hold)
+            assert told is .Ok(_)
+            giving_up.join_ok()
+        }
+        let l = Cold.list_of("d/m") ?? TableList.none()
+        assert l.entries.is_empty() && l.drop.len() == 2
+    } }
+}
+
+test "a list that is too long for a copy is not copied" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h.release_mutex()
+    let t = std.sync.Shared.new_mutex(Clocks {})
+    defer t.release_mutex()
+    provide { std.sys.MemFs(), Machine(t), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, storage.Storage.Local([]) } { provide { Stores(h), Columned(h), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        std.sys.Fs.make_dir_all("/none/_arc_tiering/files")?
+        assert Cold.load() == ""
+        let files = three(h)
+        let m = Mover.new()
+        defer m.close()
+        let out = Moved {}
+        let name = "x".repeat(200)
+        let drop: Vec<str> = ["2025/01/02/$name-${i}_daily.parquet" for i in 0..40_000]
+        let hold = compaction.FileLocks.hold(DAY, std.time.millis(0))?
+        let done = try Cold.change(hold, "d/m", [], drop, .Again)
+        compaction.FileLocks.release(move hold)
+        m.finish(["d/m"], std.u64.MAX, { => false })?
+        assert done is .Ok(_) && !m.was_copied("d/m") && h.with_mutex({ w => lists_of(w) }) == [] && files.len() == 3 && out == Moved {}
+    } }
+}

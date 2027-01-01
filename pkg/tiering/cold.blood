@@ -25,11 +25,17 @@ pub struct ColdView {
 }
 
 /// One change of an entry. It happens only if the entry is `from` now.
-struct Step { key: str, from: Option<Entry>, to: Option<Entry> }
+pub struct Step {
+    pub key: str,
+    pub from: Option<Entry>,
+    pub to: Option<Entry>,
+    /// The columns that `to.schema` means, unless the list has them already.
+    pub columns: Option<Vec<(str, str)>> = .None,
+}
 
 /// What becomes of a change whose write had an unknown outcome.
 @derive(Copy, Eq, Show)
-enum Unclear {
+pub enum Unclear {
     /// It is tried again until it is there.
     Again,
     /// The list goes back to what it was.
@@ -37,7 +43,7 @@ enum Unclear {
 }
 
 @derive(Eq, Show)
-enum NotChanged {
+pub enum NotChanged {
     /// The list is as before.
     Refused(str),
     /// It may be there, or the change before it, and may come or go until that is settled. Until then nothing
@@ -53,6 +59,8 @@ pub shareable service Cold {
     fn load() -> str;
     /// `table` is `database/measurement/`.
     fn view(table: str) -> ColdView;
+    /// The number of that, without the rest.
+    fn changes(table: str) -> u64;
     /// The tables with files in the cold store, and those whose list cannot be used, each as
     /// `database/measurement/`. `.None` when nobody can tell which.
     fn names() -> Option<Vec<str>>;
@@ -66,6 +74,16 @@ pub shareable service Cold {
     fn troubled() -> Vec<str>;
     /// Reads the list again, or ends a write with an unknown outcome. The caller has a hold of the table.
     fn retry(table: str);
+    /// The rest is for the moves in this package. Tables have no slash at the end here.
+    ///
+    /// The tables that have a list, usable or not.
+    fn listed() -> Vec<str>;
+    /// What is stored of a table, or `.None` while nobody may act on it.
+    fn list_of(table: str) -> Option<TableList>;
+    /// See [[Lists.change]]. The caller has a hold of the files.
+    fn change(hold: compaction.Hold, table: str, steps: Vec<Step>, drop: Vec<str>, then: Unclear) fails { NotChanged };
+    /// These objects are deleted for good.
+    fn dropped(table: str, objects: Vec<str>) fails { NotChanged };
 }
 
 /// Everything that is known. Its lock is only held for a moment. `writing` is held by whoever writes a
@@ -264,6 +282,14 @@ fn Lists.view(k: Lists, table: str) -> ColdView {
     out
 }
 
+fn Lists.changes(k: Lists, table: str) -> u64 {
+    std.sync.Mutex.with(k.all, |mut a: AllLists| -> u64 {
+        let n: u64 = 0
+        if a.unknown is .None { a.each(with_end(table)) { _, t => n += t.changes } }
+        n
+    })
+}
+
 fn Lists.names(k: Lists) -> Vec<str> { k.those({ t => t.trouble is .Some(_) || t.pending is .Some(_) || t.list.has_cold() }) }
 
 fn Lists.troubled(k: Lists) -> Vec<str> { k.those({ t => t.trouble is .Some(_) || t.pending is .Some(_) }) }
@@ -337,15 +363,17 @@ fn Lists.change(k: Lists, _hold: compaction.Hold, table: str, steps: [Step], dro
     k.settle(table, mut now)?
     // Somebody can have put one there.
     if !now.stored { check_no_list(table)? }
-    let next = TableList { waits: now.list.waits.clone(), entries: now.list.entries.clone(), drop: now.list.drop.clone() }
+    let next = now.list.clone()
     if !steps.any({ s => next.entries.get_cloned(s.key) != s.to }) && !drop.any({ name => !next.drop.contains(name) }) { return }
     for s in steps {
         let is = next.entries.get_cloned(s.key)
         if is != s.from { fail NotChanged.Refused("${s.key} is in another state than expected") }
+        if s.columns is .Some(c) { next.schemas.insert(schema_id(c), c.clone()) }
         if s.to is .Some(e) { next.entries.insert(s.key.clone(), e.clone()) } else { let _ = next.entries.remove(s.key) }
     }
     for name in drop { next.drop.push(name.clone()) }
-    k.write(table, now, next, then)?
+    let grows = steps.any({ s => s.to is .Some(e) && e.state == .Copying })
+    k.write(table, now, next, then, if grows { MAX_GROWN } else { MAX_LIST })?
 }
 
 /// For a table without a list so far.
@@ -366,11 +394,12 @@ priv fn Lists.settle(k: Lists, table: str, mut now: TableState) needs { storage.
     std.Log.info("The list of files in cold storage is settled", [.Str("table", table)])
 }
 
-priv fn Lists.write(k: Lists, table: str, now: TableState, next: TableList, then: Unclear) needs { storage.Storage, std.Log } fails { NotChanged } {
+priv fn Lists.write(k: Lists, table: str, now: TableState, changed: TableList, then: Unclear, most: u64) needs { storage.Storage, std.Log } fails { NotChanged } {
+    let next = changed.trimmed()
     if next == now.list { return }
     // What this server would not read again, it must not write.
     let text = next.encode()
-    if text.len() > MAX_LIST { fail NotChanged.Refused("the new list would be larger than $MAX_LIST bytes") }
+    if text.len() > most { fail NotChanged.Refused("the list of its files in cold storage would be larger than $most bytes") }
     if decode_list(std.bytes.of_str(text)) is .Err(why) { fail NotChanged.Refused("the new list would not be usable: $why") }
     match try put_list(table, next) {
         .Ok(stored) => k.put(table, TableState { list: next.clone(), stored, pending: .None, trouble: .None, changes: 0 }),
@@ -399,6 +428,22 @@ priv fn is_unchanged(table: str, now: TableState) -> bool needs { storage.Storag
     }
 }
 
+/// Takes objects out of `drop` that no longer exist. No file depends on it, so it needs no hold.
+fn Lists.dropped(k: Lists, table: str, objects: [str]) needs { storage.Storage, std.Log } fails { NotChanged } {
+    k.writing.acquire(1)
+    defer k.writing.release(1)
+    let .Some(now) = k.table(table) else { return }
+    if now.trouble is .Some(why) { fail NotChanged.Refused(why.text.clone()) }
+    k.settle(table, mut now)?
+    let left = now.list.drop.filter({ name => !objects.any({ o => o == name }) })
+    k.write(table, now, TableList { drop: left, ..now.list.clone() }, .Again, MAX_LIST)?
+}
+
+fn Lists.list_of(k: Lists, table: str) -> Option<TableList> {
+    let .Some(t) = k.table(table) else { return .None }
+    if k.is_unknown() || t.trouble is .Some(_) || t.pending is .Some(_) { .None } else { .Some(t.list.clone()) }
+}
+
 fn Lists.before_delete(k: Lists, files: [str]) needs { storage.Storage, std.Log } fails { storage.Error } {
     // Most servers, and most tables, have no list.
     let tables = std.sync.Mutex.with(k.all, |mut a: AllLists| -> Result<Vec<str>, str> {
@@ -415,7 +460,7 @@ fn Lists.before_delete(k: Lists, files: [str]) needs { storage.Storage, std.Log 
         let .Some(now) = k.table(table) else { continue }
         if now.trouble is .Some(why) { fail busy(why.text) }
         k.settle(table, mut now) catch { e => fail busy(text_of_failure(e)) }
-        let next = TableList { waits: now.list.waits.clone(), entries: now.list.entries.clone(), drop: now.list.drop.clone() }
+        let next = now.list.clone()
         for f in files {
             if !f.starts_with("$table/") { continue }
             let key: str = f[table.len() + 1..f.len()].clone()
@@ -425,7 +470,7 @@ fn Lists.before_delete(k: Lists, files: [str]) needs { storage.Storage, std.Log 
             let _ = next.entries.remove(key)
             next.drop.push(object_of(key, e.tag))
         }
-        k.write(table, now, next, .Again) catch { e => fail busy(text_of_failure(e)) }
+        k.write(table, now, next, .Again, MAX_LIST) catch { e => fail busy(text_of_failure(e)) }
     }
 }
 
@@ -454,12 +499,17 @@ pub layer Cold.Lists: Cold needs { storage.Storage, std.sys.Fs, std.Log } {
 
     fn load() -> str { lists.load() }
     fn view(table: str) -> ColdView { lists.view(table) }
+    fn changes(table: str) -> u64 { lists.changes(table) }
     fn names() -> Option<Vec<str>> { if lists.is_unknown() { .None } else { .Some(lists.names()) } }
     fn keys(prefix: str) -> Vec<str> { lists.keys(prefix) }
     fn blocked(prefix: str) -> Option<str> { lists.blocked(prefix) }
     fn before_delete(files: Vec<str>) fails { storage.Error } { lists.before_delete(files)? }
     fn troubled() -> Vec<str> { lists.troubled() }
     fn retry(table: str) { lists.retry(table) }
+    fn listed() -> Vec<str> { lists.those({ _ => true }).map({ t => t[0..t.len() - 1].clone() }) }
+    fn list_of(table: str) -> Option<TableList> { lists.list_of(table) }
+    fn change(hold: compaction.Hold, table: str, steps: Vec<Step>, drop: Vec<str>, then: Unclear) fails { NotChanged } { lists.change(hold, table, steps, drop, then)? }
+    fn dropped(table: str, objects: Vec<str>) fails { NotChanged } { lists.dropped(table, objects)? }
 }
 
 /// What the units that change hot files ask.

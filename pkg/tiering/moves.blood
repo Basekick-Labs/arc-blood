@@ -1,0 +1,408 @@
+/// The moves by schedule and on request, and what keeps the cold store for this server. `docs/spec/tiering.md`, sections 2, 5 and 6.
+namespace tiering
+
+/// What `migrate` and the schedule use to change the cold store.
+struct Work {
+    mover: Mover
+    /// Held by the round or the request that moves files.
+    moving: std.sync.Semaphore
+    /// Whether something can be left to do that [[State.end_begun]] does. True at the start: the last process can have left it.
+    untidy: std.sync.Atomic<bool>
+    /// Whether the last renewal succeeded.
+    has_store: std.sync.Atomic<bool>
+    /// By table, [[Cold.changes]] when its rows in `arc.db` were last written.
+    rows: std.sync.Mutex<std.BTreeMap<str, u64>>
+}
+
+fn Work.new() -> Work { Work { mover: Mover.new(), moving: std.sync.Semaphore.new(1), untidy: std.sync.Atomic.new<bool>(true), has_store: std.sync.Atomic.new<bool>(false), rows: std.sync.Mutex.new(std.BTreeMap.new()) } }
+
+fn Work.close(move w: Work) {
+    let Work { mover, rows, .. } = move w
+    mover.close()
+    let _ = std.sync.Mutex.into_inner(move rows)
+}
+
+/// What became of the files of a whole round.
+@derive(Eq, Show)
+struct RoundResult {
+    candidates: i64 = 0
+    moved: Moved = Moved {}
+    timed_out: bool = false
+    /// Why it ended early.
+    error: Option<str> = .None
+}
+
+/// Those that nobody has tried.
+fn RoundResult.left(r: RoundResult) -> i64 { r.candidates - r.moved.moved - r.moved.failed - r.moved.gone }
+
+/// Moves what is old enough, in batches. Before each one the policies are read again, and the license is asked: both can change
+/// while hundreds of files are on their way.
+fn State.move_old(s: State, database: str, measurement: str, stop: || -> bool from { stop }) -> RoundResult
+    needs { Cold, FileColumns, storage.Storage, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, license.Gate, sql.Db, arc_metrics.Metrics, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { sql.Error } {
+    let until = std.sys.Clock.now().saturating_add(s.settings.move_timeout_ns.to_u64())
+    let wall = std.sys.Clock.wall()
+    let found = old_files(database, measurement, s.settings.hot_max_age_days, wall, MOST_MOVES)?
+    let files = found.files
+    let out = RoundResult { candidates: found.count }
+    let size = or_default(s.settings.batch, 100, 1_000)
+    let from: u64 = 0
+    while from < files.len() {
+        if stop() || std.sys.Clock.now() >= until { break }
+        if !license.Gate.allows(.TieredStorage) {
+            out.error = .Some("the license for tiered storage is no longer valid")
+            break
+        }
+        let to = std.num.min(from + size, files.len())
+        let batch = still_old(files[from..to], s.settings.hot_max_age_days, wall)
+        // The policy is another one now.
+        out.candidates -= (to - from - batch.len()).to_i64()
+        let end = try s.work.mover.move_files(batch, or_default(s.settings.workers, 4, 64), until, stop, mut out.moved)
+        if end is .Err(e) {
+            tell_no_owner("Files cannot be moved to cold storage now", e)
+            out.error = .Some(e.text())
+            break
+        }
+        from = to
+    }
+    // Whatever a round leaves is ended soon, and not with the next one.
+    s.work.untidy.store(true, .SeqCst)
+    out.timed_out = !stop() && std.sys.Clock.now() >= until && out.left() > 0
+    out
+}
+
+/// As in Go Arc, no number and a negative one mean the usual one.
+priv fn or_default(n: i64, usual: i64, most: i64) -> u64 { std.num.min(if n <= 0 { usual } else { n }, most).to_u64() }
+
+/// For the log alone: it can name the store.
+priv fn why_of(e: NotOwner) -> str { if e is .Failed(f) { "${f.kind}: ${f.text}" } else { e.text() } }
+
+priv fn tell_no_owner(what: str, e: NotOwner) needs { std.Log } {
+    let why = why_of(e)
+    std.Log.warn(what, [.Str("error", why)])
+}
+
+/// Renews the token of this server in the cold store all the time, while it may need the store.
+fn State.keep_store(s: State, stop: std.tasks.CancelToken) needs { Cold, license.Gate, storage.Storage, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if !s.settings.cold_enabled { return }
+    if (try s.work.mover.owner.first_look()) is .Err(e) { tell_no_owner("The first look at the cold store could not be noted", e) }
+    let next = std.sys.Clock.now()
+    let failed: i64 = 0
+    let told = ""
+    while wait_a_moment(stop) {
+        if std.sys.Clock.now() < next { continue }
+        // A server that neither moves nor has moved anything leaves the store alone.
+        if !(s.on && license.Gate.allows(.TieredStorage)) && Cold.listed().is_empty() { continue }
+        let began = std.sys.Clock.now()
+        match try s.work.mover.renew({ => stop.is_cancelled() }) {
+            .Ok(_) => {
+                if failed > 0 { std.Log.info("This server has the cold store") }
+                s.work.has_store.store(true, .SeqCst)
+                failed = 0
+                told = ""
+                next = began.saturating_add(RENEW_NS.to_u64())
+            }
+            .Err(e) => {
+                s.work.has_store.store(false, .SeqCst)
+                failed += 1
+                let why = why_of(e)
+                // Once for each reason, and again about every hour.
+                if why != told || failed % 120 == 0 {
+                    let fields: Vec<std.log.Field> = [.Str("error", why)]
+                    if e is .Later(_) { std.Log.info("No file is moved to cold storage or deleted there for now", fields) } else { std.Log.error("This server cannot change the cold store: no file is moved there, and hot copies of moved files stay", fields) }
+                    told = why
+                }
+                next = began.saturating_add(RETRY_NS.to_u64())
+            }
+        }
+    }
+}
+
+/// Ends what was begun: needs no license. It is tried again when it cannot go on, or takes longer than [[FINISH_NS]].
+fn State.end_begun(s: State, stop: std.tasks.CancelToken)
+    needs { Cold, storage.Storage, compaction.FileLocks, compaction.Readers, sql.Db, arc_metrics.Metrics, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if !s.work.moving.try_acquire(1) { return }
+    defer s.work.moving.release(1)
+    let done = try s.finish_all({ => stop.is_cancelled() || std.tasks.scope_cancelled() })
+    if done is .Err(e) { tell_no_owner("What moves have left in the hot and in the cold store could not be cleaned up; it is tried again", e) }
+    if done is .Ok(0) { s.work.untidy.store(false, .SeqCst) }
+}
+
+/// How long one try to end what was begun may take. A round and the routes wait for it.
+priv const FINISH_NS: u64 = 1_800_000_000_000
+
+/// For whoever holds `moving`. It says how much is left: files and objects, and tables that cannot be cleaned up.
+priv fn State.finish_all(s: State, stop: || -> bool from { stop }) -> i64
+    needs { Cold, storage.Storage, compaction.FileLocks, compaction.Readers, sql.Db, arc_metrics.Metrics, std.Log, std.sys.Clock, std.sys.Random } fails { NotOwner } {
+    let tables = Cold.listed()
+    if Cold.names() is .None { fail NotOwner.Later(NOT_READ) }
+    let until = std.sys.Clock.now().saturating_add(FINISH_NS)
+    let before = s.work.mover.left()
+    s.work.mover.forget_begun(tables)
+    let done = try s.work.mover.finish(tables, until, stop)
+    // Each of them is in the log too. The others go on.
+    let bad = tables.filter({ t => Cold.list_of(t) is .None || !s.work.mover.was_copied(t) }).len().to_i64()
+    if done is .Ok(_) && !is_over(until, stop) { arc_metrics.Metrics.set(arc_metrics.TIERING_TABLES_NOT_CLEANED_UP, bad) }
+    s.write_rows(stop)
+    if done is .Err(e) { fail e }
+    // What the end of the time has hidden counts as one.
+    bad + s.work.mover.left() - before + if is_over(until, stop) { 1 } else { 0 }
+}
+
+fn State.told_round(s: State, allowed: bool, stop: std.tasks.CancelToken)
+    needs { Cold, FileColumns, storage.Storage, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, license.Gate, sql.Db, arc_metrics.Metrics, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if !s.settings.cold_enabled { return }
+    if !s.work.moving.try_acquire(1) {
+        std.Log.info("Scheduled moves to cold storage skipped: a request moves files just now")
+        return
+    }
+    defer s.work.moving.release(1)
+    let began = std.sys.Clock.now()
+    if (try s.finish_all({ => stop.is_cancelled() || std.tasks.scope_cancelled() })) is .Err(e) {
+        tell_no_owner("Files cannot be moved to cold storage now", e)
+        return
+    }
+    if allowed {
+        match try s.move_old("", "", { => stop.is_cancelled() || std.tasks.scope_cancelled() }) {
+            .Ok(r) => {
+                let fields: Vec<std.log.Field> = [.Int("migrated", r.moved.moved), .Int("errors", r.moved.failed), .Int("gone", r.moved.gone), .Int("not_attempted", r.left()), .Uint("duration_ms", (std.sys.Clock.now() - began) / 1_000_000)]
+                if r.timed_out { std.Log.warn("Migration cycle stopped at tiered_storage.migration_timeout; the next one goes on", fields) } else { std.Log.info("Migration cycle completed", fields) }
+            }
+            .Err(e) => std.Log.error("The files that are old enough to move cannot be listed", [.Str("error", std.text.show(e))]),
+        }
+        s.write_rows({ => stop.is_cancelled() })
+    }
+    forget_history(s.settings.history_days, { => stop.is_cancelled() })
+}
+
+/// How many rows one transaction writes.
+priv const COLD_ROWS: u64 = 50
+
+/// Brings the cold rows in `arc.db` in line with the lists. They are for the routes and for Go Arc, so their path is the name of
+/// the object, and nothing here decides by them. All of a table are compared, because this file can be lost or older.
+fn State.write_rows(s: State, stop: || -> bool from { stop }) needs { Cold, sql.Db, std.Log } {
+    // Without all lists a row could be taken for one that is wrong.
+    if Cold.names() is .None { return }
+    let tables = Cold.listed()
+    match try cold_tables() {
+        .Ok(more) => for t in more { if !tables.contains(t) { tables.push(t.clone()) } },
+        .Err(e) => std.Log.warn("Rows of files that are no longer in cold storage may be left in arc.db", [.Str("error", std.text.show(e))]),
+    }
+    for table in tables {
+        if stop() { return }
+        let changes = Cold.changes("$table/")
+        if std.sync.Mutex.with(s.work.rows, |mut r: std.BTreeMap<str, u64>| -> bool { r.get_cloned(table) == .Some(changes) }) { continue }
+        let list = Cold.list_of(table)
+        if list is .None && Cold.listed().contains(table) { continue }
+        match try write_cold_rows(table, list ?? TableList.none()) {
+            .Ok(_) => std.sync.Mutex.with(s.work.rows, |mut r: std.BTreeMap<str, u64>| { r.insert(table.clone(), changes) }),
+            .Err(e) => std.Log.warn("The rows of files in cold storage could not be written to arc.db; queries do not use them", [.Str("table", table), .Str("error", std.text.show(e))]),
+        }
+    }
+}
+
+/// The tables that `arc.db` has cold rows of, perhaps without a list: the last file can have left just before a kill.
+priv fn cold_tables() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for r in rows_of("SELECT DISTINCT CAST(database AS BLOB), CAST(measurement AS BLOB) FROM tier_files WHERE tier = 'cold' AND quarantined_at IS NULL", [])? { out.push("${text_of(r.vals[0])}/${text_of(r.vals[1])}") }
+    out
+}
+
+@derive(Eq)
+priv struct ColdRow { object: str, hot: str, entry: Entry }
+
+fn write_cold_rows(table: str, list: TableList) needs { sql.Db } fails { sql.Error } {
+    let wanted: std.BTreeMap<str, ColdRow> = std.BTreeMap.new()
+    for (key, e) in list.entries.entries_cloned() {
+        if e.state == .Cold { wanted.insert("$table/${object_of(key, e.tag)}", ColdRow { object: "$table/${object_of(key, e.tag)}", hot: "$table/$key", entry: e.clone() }) }
+    }
+    let extra: Vec<i64> = []
+    // The index of `path` serves this.
+    for r in rows_of("SELECT id, CAST(path AS BLOB) FROM tier_files WHERE path > ? AND path < ? AND tier = 'cold' AND quarantined_at IS NULL", [sql.text("$table/"), sql.text("${table}0")])? {
+        let path = text_of(r.vals[1])
+        // `spoke/database` has tables of its own.
+        let key: str = path[table.len() + 1..].clone()
+        if key.split("/").len() != 4 { continue }
+        if wanted.contains(path) { let _ = wanted.remove(path) } else { extra.push(number_of(r.vals[0])?) }
+    }
+    for from: u64 in 0..(extra.len() + COLD_ROWS - 1) / COLD_ROWS { sql.tx_write(|mut t: sql.Tx| { for id in extra[from * COLD_ROWS..std.num.min((from + 1) * COLD_ROWS, extra.len())] { let _ = t.exec(sql.join_queries([sql.frag("DELETE FROM tier_files WHERE tier = 'cold' AND id = "), sql.bind(id)], ""))? } })? }
+    let rows: Vec<ColdRow> = [r.1.clone() for r in wanted.entries_cloned()]
+    for from: u64 in 0..(rows.len() + COLD_ROWS - 1) / COLD_ROWS { sql.tx_write(|mut t: sql.Tx| { for r in rows[from * COLD_ROWS..std.num.min((from + 1) * COLD_ROWS, rows.len())] { add_cold_row(mut t, r)? } })? }
+}
+
+priv fn add_cold_row(mut t: sql.Tx, r: ColdRow) needs { sql.Db } fails { sql.Error } {
+    let .Ok(k) = file_key(r.hot) else { return }
+    let at = stored_time(std.time.Timestamp { ns: r.entry.since.saturating_mul(1_000_000_000) })
+    let created = sql.join_queries([sql.frag("COALESCE((SELECT created_at FROM tier_files WHERE path = "), sql.bind(r.hot), sql.frag("), "), sql.bind(at), sql.frag(")")], "")
+    let values: Vec<sql.Query> = [sql.bind(r.object), sql.bind(k.database), sql.bind(k.measurement), sql.bind(k.partition.sqlite()), sql.frag("'cold'"), sql.bind(r.entry.size), created, sql.bind(at)]
+    let _ = t.exec(sql.join_queries([sql.frag("INSERT INTO tier_files (path, database, measurement, partition_time, tier, size_bytes, created_at, migrated_at) VALUES ("), sql.join_queries(values, ", "), sql.frag(") ON CONFLICT(path) DO UPDATE SET tier = excluded.tier, size_bytes = excluded.size_bytes, migrated_at = excluded.migrated_at WHERE quarantined_at IS NULL")], ""))?
+    let _ = t.exec(sql.join_queries([sql.frag("DELETE FROM tier_files WHERE tier = 'hot' AND path = "), sql.bind(r.hot)], ""))?
+    let history: Vec<sql.Query> = [sql.bind(r.hot), sql.bind(k.database), sql.frag("'hot', 'cold'"), sql.bind(r.entry.size), sql.bind(at), sql.bind(at)]
+    // A row that was lost and is written again is no second move.
+    let _ = t.exec(sql.join_queries([sql.frag("INSERT INTO tier_migrations (file_path, database, from_tier, to_tier, size_bytes, started_at, completed_at) SELECT "), sql.join_queries(history, ", "), sql.frag(" WHERE NOT EXISTS (SELECT 1 FROM tier_migrations WHERE started_at = "), sql.bind(at), sql.frag(" AND file_path = "), sql.bind(r.hot), sql.frag(")")], ""))?
+}
+
+/// Deletes the history of moves that is older than `tiered_storage.migration_history_retention_days`. As in Go Arc, 0 means 90, and with a negative number it stays.
+fn forget_history(days: i64, stop: || -> bool from { stop }) needs { sql.Db, std.Log, std.sys.Clock } {
+    if days < 0 { return }
+    let limit = stored_time(std.time.Timestamp { ns: std.sys.Clock.wall().ns - or_default(days, 90, 36_500).to_i64() * 86_400_000_000_000 })
+    while !stop() {
+        let done = try {
+            // `datetime` because older rows can have another form of the time. This reads, and keeps no writer waiting.
+            let old = rows_of("SELECT id FROM tier_migrations WHERE datetime(started_at) < datetime(?) ORDER BY id LIMIT 1000", [sql.text(limit)])?
+            sql.tx_write(|mut t: sql.Tx| { for r in old { let _ = t.exec(sql.join_queries([sql.frag("DELETE FROM tier_migrations WHERE id = "), sql.bind(number_of(r.vals[0])?)], ""))? } })?
+            old.len()
+        }
+        match done {
+            .Ok(n) => if n < 1_000 { return },
+            .Err(e) => {
+                std.Log.warn("Migration history cleanup failed", [.Str("error", std.text.show(e))])
+                return
+            }
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct MoveDone {
+    candidates: i64
+    @std.Json(omit_empty)
+    error: Option<str>
+    errors: i64
+    gone: i64
+    /// Hot copies that are still there. They do not count, and the next round deletes them.
+    kept_hot_copies: i64
+    message: str
+    migrated: i64
+    not_attempted: i64
+    status: str
+    timed_out: bool
+}
+
+@derive(std.Json)
+priv struct DryRun { from_tier: str, status: str, to_tier: str, total_bytes: i64, would_migrate: i64 }
+
+@derive(std.Json)
+priv struct Said { error: str, message: str }
+
+@derive(std.Json)
+priv struct Reconciled {
+    cold_synced: i64
+    errors: i64
+    manifest_entries_removed: i64
+    orphans_deleted: i64
+    orphans_found: i64
+    status: str
+    window_hours: i64
+}
+
+priv const MOVING: str = "Migration cycle already running"
+priv const OFF: str = "Migration to cold is off on this node"
+priv const NO_COLD: str = "cold tier is not enabled"
+
+/// Moves now what is old enough, and answers when that is over. It goes on when the client leaves.
+fn State.migrate_now(s: State, req: server.Request) -> server.Response
+    needs { Cold, FileColumns, storage.Storage, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, license.Gate, sql.Db, arc_metrics.Metrics, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if req.body.view_of().len() > MAX_BODY { return too_long() }
+    let asked = match move_request(req.header("Content-Type") ?? "", req.body.view_of()) {
+        .Ok(r) => r,
+        .Err(why) => return json(400, Said { error: "invalid request body: $why", message: r#"Send JSON such as {"database": "telemetry"}, or an empty body to migrate every database. Nothing was migrated."# }),
+    }
+    if !["", "hot", "cold"].any({ t => t == asked.from_tier }) { return failure(400, "invalid from_tier") }
+    if !["", "hot", "cold"].any({ t => t == asked.to_tier }) { return failure(400, "invalid to_tier") }
+    if asked.from_tier == "cold" || asked.to_tier == "hot" { return failure(400, "unsupported migration: only hot to cold is supported") }
+    std.Log.info("Manual migration triggered", [.Str("from_tier", asked.from_tier), .Str("to_tier", asked.to_tier), .Str("database", asked.database), .Str("measurement", asked.measurement), .Bool("dry_run", asked.dry_run)])
+    if asked.dry_run {
+        if !s.settings.cold_enabled { return failure(409, NO_COLD) }
+        let found = old_files(asked.database, asked.measurement, s.settings.hot_max_age_days, std.sys.Clock.wall(), 0) catch { e => return failed_move("Failed to preview migration", e) }
+        return json(200, DryRun { from_tier: "hot", status: "dry_run", to_tier: "cold", total_bytes: found.bytes, would_migrate: found.count })
+    }
+    if !s.settings.cold_enabled { return failed_text("Failed to trigger migration", NO_COLD) }
+    if !s.work.moving.try_acquire(1) { return json(409, Said { error: MOVING, message: "A migration cycle is already in progress on this node. Wait for it to complete." }) }
+    defer s.work.moving.release(1)
+    // A round or a request that was cut off can have left some: each file has to be begun anew.
+    s.work.mover.forget_begun(Cold.listed())
+    let r = s.move_old(asked.database, asked.measurement, { => req.cancel.server_stopping() }) catch { e => return failed_move("Failed to trigger migration", e) }
+    s.write_rows({ => req.cancel.server_stopping() })
+    let left = r.left()
+    if r.error is .Some(why) && r.moved.moved == 0 { return json(503, Said { error: OFF, message: "$why. Files stay hot" }) }
+    let (status, message) = if left == 0 { ("completed", "Migration completed") } else if r.timed_out { ("incomplete", "Migration stopped at tiered_storage.migration_timeout; run it again to move the files not attempted") } else { ("incomplete", "Migration stopped before every file was attempted; run it again to move the rest") }
+    json(200, MoveDone { candidates: r.candidates, error: r.error, errors: r.moved.failed, gone: r.moved.gone, kept_hot_copies: s.hot_copies(), message: message.clone(), migrated: r.moved.moved, not_attempted: left, status: status.clone(), timed_out: r.timed_out })
+}
+
+/// How many hot files are left that do not count any more.
+priv fn State.hot_copies(_s: State) -> i64 needs { Cold, storage.Storage } {
+    let n: i64 = 0
+    for key in Cold.keys("") { if (try storage.Storage.exists(.Hot, key)) is .Ok(true) { n += 1 } }
+    n
+}
+
+priv fn failed_move(what: str, e: sql.Error) -> server.Response needs { std.Log } { failed_text(what, std.text.show(e)) }
+
+priv fn failed_text(what: str, why: str) -> server.Response needs { std.Log } {
+    std.Log.error(what, [.Str("error", why)])
+    failure(500, what)
+}
+
+priv const WINDOW: str = r#"invalid request body: expected JSON such as {"window_hours": 72}: "#
+
+/// Ends now what moves have left. With `claim_cold_store` the operator gives the cold store to this server first.
+fn State.reconcile_now(s: State, req: server.Request) -> server.Response
+    needs { Cold, storage.Storage, compaction.FileLocks, compaction.Readers, sql.Db, arc_metrics.Metrics, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let (hours, claim) = (0i64, false)
+    if req.body.view_of().len() > MAX_BODY { return too_long() }
+    let text = std.text.from_utf8_lossy(req.body.view_of()).trim().clone()
+    if !text.is_empty() {
+        let fields: Vec<gocompat.BodyField> = [gocompat.BodyField { name: "window_hours", go_name: "WindowHours", kind: .Int }, gocompat.BodyField { name: "claim_cold_store", go_name: "ClaimColdStore", kind: .Bool }]
+        let b = gocompat.parse_object(std.bytes.of_str(text), "api.ReconcileRequest", "ReconcileRequest", fields, true) catch { gocompat.BadBody { message } => return failure(400, "$WINDOW$message") }
+        if given_twice(text, fields) is .Some(name) { return failure(400, "${WINDOW}field ${gocompat.quote(name)} given 2 times") }
+        hours = b.i64("window_hours") ?? 0
+        claim = b.bool("claim_cold_store") ?? false
+    }
+    if hours < 0 || hours > 8_760 { return failure(400, "window_hours must be between 0 (the default 48) and 8760") }
+    if !s.settings.cold_enabled { return failure(409, "cold tier is not enabled on this node") }
+    if !s.work.moving.try_acquire(1) { return json(409, Said { error: MOVING, message: "A migration or reconciliation is already in progress on this node. Wait for it to complete." }) }
+    defer s.work.moving.release(1)
+    if claim {
+        std.Log.warn("The cold store is claimed for this server by a request")
+        if s.claim_for(req) is .Some(e) { return s.no_store(e) }
+        std.Log.warn("This server has the cold store now, by a request. For 15 minutes it deletes nothing there")
+        s.work.untidy.store(true, .SeqCst)
+    }
+    let (found, deleted) = (s.work.mover.found.load(.SeqCst), s.work.mover.deleted.load(.SeqCst))
+    let errors = s.finish_all({ => req.cancel.server_stopping() }) catch { e => return s.no_store(e) }
+    if req.cancel.server_stopping() { return s.no_store(NotOwner.Later("the server is stopping")) }
+    found = s.work.mover.found.load(.SeqCst) - found
+    deleted = s.work.mover.deleted.load(.SeqCst) - deleted
+    json(200, Reconciled { cold_synced: 0, errors, manifest_entries_removed: 0, orphans_deleted: deleted, orphans_found: found, status: if errors > 0 { "completed_with_errors" } else { "completed" }, window_hours: if hours == 0 { 48 } else { hours } })
+}
+
+/// The store can take minutes, and the end of the server must not wait for it.
+priv fn State.claim_for(s: State, req: server.Request) -> Option<NotOwner> needs { storage.Storage, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let done: std.sync.Channel<()> = std.sync.Channel.new(1)
+    let r = scope {
+        let claim = fork {
+            let r = try s.work.mover.claim()
+            let _ = done.try_send(())
+            r
+        }
+        while done.recv_timeout(100_000_000) is .Err {
+            if req.cancel.server_stopping() {
+                std.tasks.scope_token().cancel()
+                break
+            }
+        }
+        claim.join_ok()
+    }
+    std.sync.Channel.release(move done)
+    if r is .Err(e) { .Some(e) } else { .None }
+}
+
+/// More than any request of these routes needs.
+priv const MAX_BODY: u64 = 65_536
+
+priv fn too_long() -> server.Response { failure(413, "the request body is longer than $MAX_BODY bytes") }
+
+priv fn State.no_store(_s: State, e: NotOwner) -> server.Response needs { std.Log } {
+    tell_no_owner("The cold store cannot be changed by this server now", e)
+    json(503, Said { error: "Reconciliation is off on this node", message: e.text() })
+}
