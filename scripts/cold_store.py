@@ -194,10 +194,12 @@ stop(); start({**cold, **fixed, 'ARC_DELETE_ENABLED': 'true', 'ARC_COMPACTION_EN
 late = "v < '9' AND time >= '2023-11-15 01:00:00'"
 assert rows("SELECT count(*) FROM k.mixed WHERE v < '9'") == [[2]] and rows('SELECT count(*) FROM k.mixed WHERE ' + late) == [[0]]
 status, o = delete(late, 'mixed'); assert status == 200 and o['deleted_count'] == 0 and 'cold_not_examined' not in o, (status, o)
+# A query fails because of a value, so nothing is deleted.
+status, o = delete("CAST(v || 'x' AS INT) > 0", 'mixed'); assert status == 500 and 'Conversion Error' in o['error'], (status, o)
 # These leave out only the text. With it, '10' and '100' would not be after '9'.
 status, o = delete("v > '9' AND time >= '2023-11-15 00:00:00'", 'mixed', dry_run=True)
-# The list does not say how many rows the cold file has, so nobody can tell whether all of them match.
-assert status == 207 and o['deleted_count'] == 2 and 'does not say how many rows' in o['error'], (status, o)
+# 10, 100 and the 95 in cold storage. Its list does not say how many rows that file has, and then the file itself does.
+assert status == 200 and o['deleted_count'] == 3 and len(o['cold_deleted_files']) == 1, (status, o)
 status, o = delete("v < '9'", 'mixed'); assert status == 200 and o['deleted_count'] == 2, (status, o)
 assert sorted(rows('SELECT v FROM k.mixed')) == [['9'], ['9'], ['95']]
 # Also while the store does not answer.
