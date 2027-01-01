@@ -75,8 +75,6 @@ store = s3.Store(free_port); proxy = Proxy(store.port)
 assert store.call('PUT', '/' + BUCKET)[0] in (200, 409)
 root = tempfile.mkdtemp(prefix='arc-moves-'); licence(root + '/license.json'); servers = []
 atexit.register(lambda: [s.end() for s in servers])
-# `timeout` sends this, and without it nothing would be stopped.
-signal.signal(signal.SIGTERM, lambda *_: sys.exit('stopped'))
 
 DECIMALS = 'ARC_INGEST_DECIMAL_COLUMNS'
 
