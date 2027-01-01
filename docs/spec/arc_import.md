@@ -198,6 +198,12 @@ when one of them runs out of memory, as Kubernetes does with cgroup v2, a reader
   after `ingest.import_queue_timeout_ms` with the 503 of row 7b or 18 and nothing written, also for a large file whose predecessors take longer. Until then the client sees an open request.
   A wait also ends when the client closes the connection, or only its sending side, with a 503 and `Retry-After: 1`: who sends the file again would have its rows twice. **[diff]**
 - What the import has read and not written yet is outside of this memory, as with CSV.
+- **Uploads that wait outside. [diff]** All large uploads together may take an eighth of the memory of the machine or container, 64 MB at least and 1 GB at most; the log names it at the start as `large_uploads_at_once_bytes`. An upload above 1 MB that has
+  no room beside the others is not read until it has (server.md, section 6a). It waits for at most `ingest.import_queue_timeout_ms` plus `server.read_timeout`, 60 s by default, because the upload before it has to arrive first; twice the former when the latter is 0. Then
+  it gets a 503 with `X-Arc-Ingest-Refused: import_queue` and `Retry-After: 5`, and nothing is written. The wait for the turn to import comes after that, with its own limit, so the two together are longer than the 30 s of Go Arc: up to 60 s until the upload is read, and 30 s for each wait after it. Clients and proxies with a limit
+  of 60 s may give up first. Send a `Content-Length`: without one, as with `curl -T -` or behind a proxy that drops it, an upload takes the room of the largest allowed, and may hold up all others for as long as it takes.
+- A Parquet upload gives its room back once the file is on the disk for its reader, when it is read alone. CSV, line protocol and TLE hold it until the import ends.
+- Where `server.read_timeout` was raised for slow lines, large uploads that came in side by side may come one after the other now, and some get the 503.
 - Each import has a directory `<database.temp_directory>/import/<random>`, mode 0700, with the upload, mode 0600, and what DuckDB puts on the disk. It is removed when the import
   ends. What a killed server left there is removed at the next start, once it is a minute old. A server holds a lock on `.reader.lock` in each directory that it uses, so another one with the same temporary directory leaves it alone.
 - The process inherits standard input, output and error, and nothing else of the server: no socket, no database, no log, no file of the storage. Of the environment it gets only
@@ -262,7 +268,27 @@ in MB while 8 connections write with the log off and at most 100 MB wait ([inges
 | 16 | 1091 | 377, 378 | 343, 344 |
 | 32, glibc's default | 1101 | not measured | not measured |
 
-The speed of the writes does not depend on it. Giving free memory back once a second instead (`malloc_trim`) stops the server for 15 to 50 ms each time, and helps less.
+The speed of the writes does not depend on it. Giving free memory back once a second instead (`malloc_trim`) stops the server for 15 to 50 ms each time, and helps less. That was during
+writes, with glibc's own number of heaps.
+
+**After large imports** it is different: nearly all that the server keeps then is free. After five imports of a Parquet file of 12 MB, 300,000 rows
+and 300 text columns it had 2.5 GB, of which 0.2 GB were in use. So on Linux with glibc the server calls `malloc_trim` 2 seconds after
+the last import of an upload of 1 MB or more, and every 10 seconds while such imports run. The log has a line of level debug for each call. A
+call takes up to 235 ms and goes from heap to heap, so a write waits only for its own. Writes beside five imports of each of three files, on 4 processors, two runs:
+
+| Writes | Around a call: 99 %, most | At other times: 99 %, most |
+|---|---|---|
+| 50 rows of line protocol | 3 to 6 ms, 95 ms | 3 to 5 ms, 287 ms |
+| 5,000 rows of MessagePack | 10 to 62 ms, 92 ms | 7 to 20 ms, 267 ms |
+
+Not in the table: in one of the runs, beside a Parquet file of 313 MB, some writes of both kinds took one second, around a call and at other times. The other run had
+none. The cause is open.
+On macOS nothing is given back, and the process stays at its highest size.
+
+Three clients that upload 313 MB of Parquet, 275 MB of CSV and the 12 MB file in turn, one import at a time, 60 seconds in a container of 8 GB,
+three runs each: the peak went from 4.7 to 5.4 GB before to 3.0 to 3.5 GB, with 18 or 19 imports in both. About half of that comes from two other things: the
+buffer of an upload grows to its size in a few steps and leaves less behind, and the body of a Parquet upload is dropped when its reader has
+the file. It stays while the reader shares the memory with others, since the file may have to be read again alone.
 
 With 1 GB of memory imports get 102 MB for DuckDB; a file that needs more is answered with 413.
 

@@ -32,7 +32,7 @@ def free_port():
     with socket.socket() as x: x.bind(('127.0.0.1', 0)); return x.getsockname()[1]
 
 class Gate:
-    """Stands before the store, and closes each connection at once while that is down."""
+    """Stands before the store, and closes each connection at once while that is down, also one from before when something comes over it."""
     def __init__(self, to):
         self.to, self.up = to, True
         self.socket = socket.create_server(('127.0.0.1', 0), backlog=100); self.port = self.socket.getsockname()[1]
@@ -50,7 +50,7 @@ class Gate:
                             client.shutdown(socket.SHUT_WR)
                         except OSError: pass
                     t = threading.Thread(target=back, daemon=True); t.start()
-                    while data := client.recv(1 << 16): far.sendall(data)
+                    while (data := client.recv(1 << 16)) and self.up: far.sendall(data)
                     far.shutdown(socket.SHUT_WR); t.join(60)
             except OSError: pass
 

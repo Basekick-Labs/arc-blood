@@ -50,6 +50,7 @@ A unit exports `routes(mut b: server.Routes)` and `handle(...)` for its ids. Nam
 3. `Content-Encoding` check (section 7).
 4. `authenticate`, on a worker, for every path including unknown ones. An unknown path is 401 without a token and 404 with one [O].
 5. `server.max_unauthenticated_payload_size`, when there is no identity (section 8).
+   A large body on a route that shares room (section 6a) also needs the permission of the route here, and waits for its place after this step.
 6. Body read. Unless it was complete at step 4, `authenticate` runs again now, and this answer counts, so a token that was revoked or lost permissions in the meantime has no more rights than it would have in a new request. The token cache applies as always (auth.md). Go checks only here. The second check costs a cache hit, or a lookup when the entry has expired.
 7. Routing: 404 or 405.
 8. `authorize`.
@@ -93,12 +94,27 @@ For the two texts that quote the input we keep the status and the text up to the
 The port answers 400 and closes when a request has both `Transfer-Encoding` and `Content-Length`, or more than one `Content-Length`, even when they are equal. RFC 9112, section 6.3, allows this and it leaves no doubt about where a request ends.
 
 `server.write_timeout` bounds writing; `cmd/arc/main.go:2976` raises it to `query.timeout` when that is higher, with a warning. In the port the deadline restarts whenever the client takes bytes.
-Body ceiling: Blood refuses a `Content-Length` above 4 GiB - 1, so a larger `max_payload_size` is capped there with a warning.
+Body ceiling: Blood refuses a `Content-Length` above 4 GiB - 1, so a larger `max_payload_size` is capped there with a warning. The buffer of a body with a `Content-Length` grows to that size in a few large steps, and from 64 MB on by doubling. A client gets room for at most sixteen times what it has sent, and for at most 512 MB more than that. What is not written yet takes no memory with the usual settings of Linux and on macOS. It counts at once where the system counts address space: with `vm.overcommit_memory=2`, or below an `ulimit -v`. Where such an allocation fails, the process ends, as it does with any other.
 
 Success and handler errors carry: `Date`, `Content-Type`, `Content-Length`, then
 `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `X-Xss-Protection: 1; mode=block`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: geolocation=(), microphone=(), camera=()`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`.
 A handler error without its own body is `{"error":"<text>"}`; an unexpected failure is 500 [R].
 Blood cannot recover from a trap: it ends the process (exit 101), where Go answers 500. Handlers must not trap on outside input.
+
+### 6a. Room for large bodies **[diff]**
+
+Go Arc reads every body at once, so N clients with 300 MB each hold N times 300 MB, also when only one of them can be served. Here the routes of `b.share_room(id)` share `Options.room.bytes` for their bodies, and what doesn't fit is not read. The four import routes do so, see arc_import.md.
+
+- **Who counts.** A body of more than 1 MB, with its whole `Content-Length` from the start. One without a length takes the largest size that is allowed once more than 1 MB of it is here, and gives back what it did not need when it is complete. So a `Content-Length` lets more bodies in at once: where the largest size is above the room, those without one come in one after the other.
+- **When.** After the token, the permission of the route and the size limit, and before `100 Continue`. A caller without a valid token or without the permission gets its 401 or 403 before the body is read, and the connection closes; for a body without a length also when it is small. The check after the body stays, so a token that is revoked while its body waits gets the 401 once the body is here.
+- **Order.** First come, first served: 2 MB wait behind 500 MB, else the large one might never get its place. A body above all of the room goes alone, when nobody else has a place.
+- **Until when.** The place lasts until the request has ended, or until the handler calls `req.drop_body()`.
+- **While it waits** the connection is not read. That holds no worker, and no memory but what the system keeps for a connection. Only a body without a length has up to 2 MB here already, so no more of them may wait than fill half the room with 1 MB each; the next one is refused at once. A client that leaves is not noticed until its turn comes or its wait is over. At most a quarter of `server.max_connections` may wait; the next one is refused at once.
+- **How long it waits.** `Options.room.wait_ms`, then the answer `Options.room.full`. This time is not the client's: `server.read_timeout` stands still. So a request can take longer than before, and a client or proxy with a limit of its own may give up first.
+- **How long the body may take.** `server.read_timeout` for head and body, as without this. When others wait, a client that sends nothing for 30 s gets the 408 as well, counted from its last byte or from when the first of them asked since the last place was given, whichever is later. That only matters where `server.read_timeout` is above 30 s or 0. With 0 a client that sends a little now and then keeps its place for as long as it likes, as a request there has no time limit at all.
+- **In the log** there is one line a minute at most with how many were refused for lack of room. They count as requests with an error, but not in the numbers of `/api/v1/import/stats`.
+- **A stop** answers those that wait with 503 at once.
+- A refusal may come while the client sends. The server then closes its side and drops what still arrives for up to 2 s, as after a 413. curl 8.5 and Python's requests 2.31 showed the 503 in each of 15 tries on one machine, with 300 MB to send, as a form and as plain data, and curl with and without `Expect: 100-continue` [O]. A client that only looks for an answer once it has sent everything may see a broken connection, when sending takes longer.
 
 ## 7. CORS and encoded bodies
 

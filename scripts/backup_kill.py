@@ -58,8 +58,13 @@ def write(db, table, day, f, n=ROWS):
     global next_id
     ids = range(next_id, next_id + n); next_id += n
     text = '\n'.join(f'{table} id={i}i,gone={"true" if i % 3 == 0 else "false"} {(NOW - day * 86400 + f) * 10**9 + i}' for i in ids)
-    status, body = ask('POST', f'/write?db={db}', text); assert status == 204, (status, body)
-    return ids
+    end = time.time() + 30
+    while True:
+        status, body = ask('POST', f'/write?db={db}', text)
+        if status == 204: return ids
+        # The store has reset the connection, also for the server's own tries. This refusal comes before anything is kept; others may not.
+        assert status == 503 and b'cannot be read now' in body and time.time() < end, (status, body)
+        time.sleep(0.5)
 
 def flush():
     end = time.time() + 60
@@ -206,7 +211,7 @@ try:
     assert os.path.getsize(f"{root}/backups/{s['backup_id']}/metadata/arc.db")
     live.terminate(); assert live.wait(40) == 0
     assert ROUNDS < 6 or (stats['finished'] >= 2 and stats['put_aside'] and stats['killed_putting_aside']), ('the test missed', stats)
-    print('ok rounds=%d seed=%d %s, the proxy lost %d answers, %d of them to writes, and %d requests' % (ROUNDS, SEED, stats, far.proxy.lost, far.proxy.lost_writes, far.proxy.dropped))
+    print('ok rounds=%d seed=%d %s, %s' % (ROUNDS, SEED, stats, far.proxy.summary()))
 except BaseException:
     print('FAILED seed=%d, files in %s, %s' % (SEED, root, stats), *trace, sep='\n  ', file=sys.stderr); raise
 finally:

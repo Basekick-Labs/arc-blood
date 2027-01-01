@@ -68,7 +68,7 @@ priv fn check_pieces(p: Pieces) -> Pieces fails { storage.Error } {
 
 /// Drops the parts of an upload that ends early. In a `defer`, because a request of a task that was
 /// cancelled does not run otherwise. If it fails, the parts stay until `settle`, or a rule of the bucket.
-priv fn drop_parts(b: Bucket, u: Upload) needs { Keys, http.Client, std.sys.Clock, std.tasks.Tasks } {
+priv fn drop_parts(b: Bucket, u: Upload) needs { Keys, http.Client, OwnConnections, std.sys.Clock, std.tasks.Tasks } {
     defer { let _ = try u.drop(b.at, Keys.current(b.id)) }
 }
 
@@ -114,7 +114,7 @@ fn as_error(f: Failure, what: str, operation: str, writes: bool) -> storage.Erro
 
 /// Looks an object up. A missing bucket is an error: it says nothing about its objects.
 priv fn look(b: Bucket, i: u64, work: std.sync.Shared<std.sync.Mutex<Work>>, key: str, what: str) -> Option<Head>
-    needs { Keys, http.Client, std.sys.Clock, std.tasks.Tasks } fails { storage.Error } {
+    needs { Keys, http.Client, OwnConnections, std.sys.Clock, std.tasks.Tasks } fails { storage.Error } {
     let c = Keys.current(b.id)
     let name = name_in(b, key)?
     let found = head(b.at, c, name) catch { f => fail as_error(f, what, "HeadObject", false) }
@@ -139,7 +139,7 @@ enum Wanted { Usable, First, Unusable }
 /// Everything below a prefix. Consoles and tools also make objects that no key can name, such as those
 /// that end in `/`.
 priv fn list_all(b: Bucket, prefix: str, wanted: Wanted) -> Vec<(storage.ObjectInfo, Option<storage.Error>)>
-    needs { Keys, http.Client, std.sys.Clock, std.tasks.Tasks } fails { storage.Error } {
+    needs { Keys, http.Client, OwnConnections, std.sys.Clock, std.tasks.Tasks } fails { storage.Error } {
     let out: Vec<(storage.ObjectInfo, Option<storage.Error>)> = []
     let l = listing_of(b, prefix, false)?
     loop {
@@ -156,7 +156,7 @@ priv fn list_all(b: Bucket, prefix: str, wanted: Wanted) -> Vec<(storage.ObjectI
 }
 
 /// Sends full parts, and with `end` also the rest.
-priv fn send_parts(b: Bucket, mut s: Sending, end: bool) needs { Keys, http.Client, std.sys.Clock, std.tasks.Tasks } fails { storage.Error } {
+priv fn send_parts(b: Bucket, mut s: Sending, end: bool) needs { Keys, http.Client, OwnConnections, std.sys.Clock, std.tasks.Tasks } fails { storage.Error } {
     let from: u64 = 0
     while s.held.len() - from >= s.part || end && (from < s.held.len() || s.upload.is_empty()) {
         let to = std.num.min(s.held.len(), from + s.part)
@@ -166,8 +166,29 @@ priv fn send_parts(b: Bucket, mut s: Sending, end: bool) needs { Keys, http.Clie
     if from > 0 { s.held = s.held[from..].to_vec() }
 }
 
+/// Sends the rest of an upload to one of these buckets, and makes the object appear. The answer is its version.
+priv fn end_upload(all: Vec<Bucket>, work: std.sync.Shared<std.sync.Mutex<Work>>, move w: storage.Writer) -> str
+    needs { Keys, http.Client, OwnConnections, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { storage.Error } {
+    let on = w.store()
+    let (slot, i) = (w.slot() ?? 0, find_bucket(all, on) ?? 0)
+    let _ = storage.Writer.into_slot(move w)
+    let b = all[i]
+    let taken = work.with_mutex { mut x => x.sending.remove(slot) }
+    let .Some(s) = taken else { fail storage.Error { kind: .Other, text: "failed streamed upload to S3: an earlier part was not sent" } }
+    let ready = if s.size is .Some(n) && n != s.sent {
+        let why = if s.sent < n { "body ended after ${s.sent} of $n bytes" } else { "body continues past the declared $n bytes" }
+        Result<(), storage.Error>.Err(storage.Error { kind: .Caller, text: "failed streamed upload to S3: s3: body length does not match the declared size: $why" })
+    } else { try send_parts(b, mut s, true) }
+    if ready is .Err(e) {
+        drop_parts(b, s.upload)
+        fail e.clone()
+    }
+    let etag = s.upload.complete(b.at, Keys.current(on), s.alone) catch { f => fail as_error(f, "failed streamed upload to S3", "CompleteMultipartUpload", true) }
+    plain_etag(etag)
+}
+
 pub layer S3Storage(stores: Vec<S3Store>, pieces: Pieces): storage.Storage
-    needs { storage.Storage, Keys, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { storage.Error } {
+    needs { storage.Storage, Keys, http.Client, OwnConnections, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { storage.Error } {
     let all: Vec<Bucket> = open_buckets(stores)?
     let sizes: Pieces = check_pieces(pieces)?
     let work: std.sync.Shared<std.sync.Mutex<Work>> = std.sync.Shared.new_mutex(Work {})
@@ -240,22 +261,13 @@ pub layer S3Storage(stores: Vec<S3Store>, pieces: Pieces): storage.Storage
     }
 
     fn commit(move w: storage.Writer) fails { storage.Error } {
-        let on = w.store()
-        let .Some(slot) = w.slot() else { return storage.Storage.commit(move w)? }
-        let .Some(i) = find_bucket(all, on) else { return storage.Storage.commit(move w)? }
-        let _ = storage.Writer.into_slot(move w)
-        let b = all[i]
-        let taken = work.with_mutex { mut x => x.sending.remove(slot) }
-        let .Some(s) = taken else { fail storage.Error { kind: .Other, text: "failed streamed upload to S3: an earlier part was not sent" } }
-        let ready = if s.size is .Some(n) && n != s.sent {
-            let why = if s.sent < n { "body ended after ${s.sent} of $n bytes" } else { "body continues past the declared $n bytes" }
-            Result<(), storage.Error>.Err(storage.Error { kind: .Caller, text: "failed streamed upload to S3: s3: body length does not match the declared size: $why" })
-        } else { try send_parts(b, mut s, true) }
-        if ready is .Err(e) {
-            drop_parts(b, s.upload)
-            fail e.clone()
-        }
-        s.upload.complete(b.at, Keys.current(on), s.alone) catch { f => fail as_error(f, "failed streamed upload to S3", "CompleteMultipartUpload", true) }
+        if w.slot() is .None || find_bucket(all, w.store()) is .None { return storage.Storage.commit(move w)? }
+        let _ = end_upload(all, work, move w)?
+    }
+
+    fn commit_versioned(move w: storage.Writer) -> str fails { storage.Error } {
+        if w.slot() is .None || find_bucket(all, w.store()) is .None { return storage.Storage.commit_versioned(move w)? }
+        end_upload(all, work, move w)?
     }
 
     fn abort(move w: storage.Writer) {
@@ -289,7 +301,7 @@ pub layer S3Storage(stores: Vec<S3Store>, pieces: Pieces): storage.Storage
             done = last
             if done >= h.size { break }
         }
-        u.complete(b.at, Keys.current(on), true) catch { f => fail as_error(f, "failed to copy in S3", "CompleteMultipartUpload", true) }
+        let _ = u.complete(b.at, Keys.current(on), true) catch { f => fail as_error(f, "failed to copy in S3", "CompleteMultipartUpload", true) }
         h.size
     }
 
@@ -359,6 +371,14 @@ pub layer S3Storage(stores: Vec<S3Store>, pieces: Pieces): storage.Storage
         let .Some(i) = find_bucket(all, on) else { return storage.Storage.size(on, key)? }
         match look(all[i], i, work, key, "HeadObject $key")? {
             .Some(h) => .Some(h.size)
+            .None => .None
+        }
+    }
+
+    fn stat(on: storage.StoreId, key: str) -> Option<storage.Stat> fails { storage.Error } {
+        let .Some(i) = find_bucket(all, on) else { return storage.Storage.stat(on, key)? }
+        match look(all[i], i, work, key, "HeadObject $key")? {
+            .Some(h) => .Some(storage.Stat { size: h.size, version: plain_etag(h.etag) })
             .None => .None
         }
     }
@@ -498,7 +518,7 @@ priv fn content_type(key: str) -> str { if key.ends_with(".parquet") { "applicat
 
 /// Fetches the block that begins at `r.at`. Every block must be of the same version of the object: the
 /// store is asked for that, and what it says is compared, too.
-priv fn fill(b: Bucket, mut r: Reading) needs { Keys, http.Client, std.sys.Clock, std.tasks.Tasks } fails { storage.Error } {
+priv fn fill(b: Bucket, mut r: Reading) needs { Keys, http.Client, OwnConnections, std.sys.Clock, std.tasks.Tasks } fails { storage.Error } {
     let c = Keys.current(b.id)
     let name = name_in(b, r.key)?
     let changed = storage.Error { kind: .Other, text: "failed to read from S3: the object ${r.key} was replaced while it was read; read it again from the start" }
@@ -528,7 +548,7 @@ priv fn fill(b: Bucket, mut r: Reading) needs { Keys, http.Client, std.sys.Clock
 }
 
 /// The next bytes; none at the end.
-priv fn read_on(b: Bucket, mut r: Reading, max: u64) -> Vec<u8> needs { Keys, http.Client, std.sys.Clock, std.tasks.Tasks } fails { storage.Error } {
+priv fn read_on(b: Bucket, mut r: Reading, max: u64) -> Vec<u8> needs { Keys, http.Client, OwnConnections, std.sys.Clock, std.tasks.Tasks } fails { storage.Error } {
     if r.total is .Some(n) && r.at >= n { return [] }
     if r.total is .None || r.at - r.start >= r.block.len() {
         fill(b, mut r)?
