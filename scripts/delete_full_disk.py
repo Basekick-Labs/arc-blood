@@ -59,15 +59,19 @@ class Server:
 
 
 def cut():
-    """Ends the log before its first checkpoint of stored rows. The intent is a checkpoint too."""
-    for name in sorted(os.listdir(wal)):
-        path = wal + '/' + name
-        data = open(path, 'rb').read(); at, intent = 7, False
+    """Ends the log before its first checkpoint of stored rows. The intent is a checkpoint too. The flush of the other database
+    fails, and the server can begin a new file of the log for that between the intent and the checkpoint."""
+    files, intent = [wal + '/' + n for n in sorted(os.listdir(wal)) if n.endswith('.wal')], False
+    for n, path in enumerate(files):
+        data = open(path, 'rb').read(); at = 7
         while at + 16 <= len(data):
             size = struct.unpack('>I', data[at:at + 4])[0]; payload = data[at + 16:at + 16 + size]
             if payload[:1] == b'\x02':
                 if b'arc:intent:v1:' in payload: intent = intent or b'gone/' in payload
-                elif intent: os.truncate(path, at); return len(data) - at
+                elif intent:
+                    os.truncate(path, at)
+                    for later in files[n + 1:]: os.remove(later)
+                    return '%d bytes of file %d and %d files after it' % (len(data) - at, n + 1, len(files) - n - 1)
             at += 16 + size
     raise AssertionError('the log has no intent with a checkpoint after it')
 
@@ -89,7 +93,7 @@ try:
     s.write(ROWS, 'stay')
     for i in range(ROWS): s.write(i, 'gone')
     s.ask('POST', '/api/v1/write/line-protocol/flush'); s.end(signal.SIGKILL)
-    print('cut off', cut(), 'bytes'); fill()
+    print('cut off', cut()); fill()
     s = Server()
     full = s.delete()
     print('with a full log:', full[0], full[1][:200].decode())
