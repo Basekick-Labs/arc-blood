@@ -120,7 +120,7 @@ A directory is empty after a clean end only when all rows are stored. It is not 
 - A recovery that fails does not stop the start: the maintenance goes on with it.
 - `wal.sync_mode` with another value than its three stops the start. Go starts, and then never syncs.
 - `wal.ack_mode` `auto` is `durable`.
-- Files that a recovery makes from line protocol name the tag columns in `arc:tags`, as all files do. Those of Go do not, because its log does not say which columns are tags. The conformance cases `wal/recover` and `wal/flushed` allow this entry.
+- Files that a recovery makes from line protocol name the tag columns in `arc:tags`, as all files do. Those of Go do not, because its log does not say which columns are tags. The conformance cases `wal/recover` and `wal/flushed` allow this entry. So does `wal/hand-over` where Go Arc recovers a log of the port: it finds the tags there and writes the entry too.
 
 ## 6. Disk space [R]
 
