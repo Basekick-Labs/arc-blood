@@ -76,13 +76,15 @@ assert store.call('PUT', '/' + BUCKET)[0] in (200, 409)
 root = tempfile.mkdtemp(prefix='arc-moves-'); licence(root + '/license.json'); servers = []
 atexit.register(lambda: [s.end() for s in servers])
 
+DECIMALS = 'ARC_INGEST_DECIMAL_COLUMNS'
+
 class Server:
     def __init__(self, name):
         self.dir, self.port, self.live = '%s/%s' % (root, name), free_port(), None
         os.makedirs(self.dir, exist_ok=True); servers.append(self)
         C = 'ARC_TIERED_STORAGE_'
         self.env = {'PATH': '/usr/bin:/bin', 'HOME': self.dir, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_SERVER_HOST': '127.0.0.1', 'ARC_SERVER_PORT': str(self.port), 'ARC_AUTH_ENABLED': 'false', 'ARC_DATABASE_THREAD_COUNT': '4',
-            'ARC_STORAGE_LOCAL_PATH': self.dir + '/data', 'ARC_AUTH_DB_PATH': self.dir + '/arc.db', 'ARC_LICENSE_FILE_PATH': root + '/license.json', 'ARC_COMPACTION_DAILY_MIN_FILES': '2',
+            'ARC_STORAGE_LOCAL_PATH': self.dir + '/data', 'ARC_AUTH_DB_PATH': self.dir + '/arc.db', 'ARC_LICENSE_FILE_PATH': root + '/license.json', 'ARC_COMPACTION_DAILY_MIN_FILES': '2', DECIMALS: 'types:v=18,4',
             C + 'ENABLED': 'true', C + 'MIGRATION_BATCH_SIZE': '2', C + 'MIGRATION_MAX_CONCURRENT': '2', C + 'COLD_ENABLED': 'true', C + 'COLD_S3_BUCKET': BUCKET, C + 'COLD_S3_PREFIX': PREFIX,
             C + 'COLD_S3_ENDPOINT': 'http://127.0.0.1:%d' % proxy.port, C + 'COLD_S3_PATH_STYLE': 'true', C + 'COLD_S3_ACCESS_KEY': s3.KEY, C + 'COLD_S3_SECRET_KEY': s3.SECRET}
     def end(self):
@@ -184,17 +186,19 @@ def until(what, good, most=60):
     end = time.monotonic() + most
     while not good(): assert time.monotonic() < end, 'waited for: ' + what; time.sleep(0.02)
 
-def anchor(server, table): return server.dir + '/data/_schema/m/%s.parquet' % table
-
 def types_from_cold(server, table):
-    """The file with the types of a table is lost when only files in the cold store know them. A number with a point must not change them."""
-    before = open(anchor(server, table), 'rb').read()
-    server.end(); os.remove(anchor(server, table)); server.start()
-    until('the lists', lambda: server.count(table) == GOOD, 20)
+    """A decimal column whose files are all in the cold store, without the setting that made it and without the file that tells its
+    type: a write still has to store decimals. One file with another type changes the column for every row."""
+    def type_now():
+        status, text = server.ask('POST', '/api/v1/query', json.dumps({'sql': 'SELECT DISTINCT typeof(v) FROM m.' + table}), {'content-type': 'application/json'}); assert status == 200, text
+        return json.loads(text)['data']
+    del server.env[DECIMALS]; server.end(); os.remove(server.dir + '/data/_schema/m/%s.parquet' % table); server.start()
+    until('the lists', lambda: server.count(table)[0] == GOOD[0], 20)
+    before = type_now(); assert before == [['DECIMAL(18,4)']], before
     status, text = server.ask('POST', '/api/v1/write/line-protocol', '%s v=1.5 %d\n' % (table, DAY0 * 10**9), {'x-arc-database': 'm'}); assert status == 204, text
     assert server.ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
-    until('the types', lambda: os.path.exists(anchor(server, table)), 20)
-    assert open(anchor(server, table), 'rb').read() == before, 'the types of a table changed'
+    assert server.count(table)[0] == GOOD[0] + 1 and type_now() == before, type_now()
+    print('ok: a decimal column stays one when only the cold store has it', flush=True)
 
 def kills(a):
     tables = ['k1', 'k2', 'k3']; fill(a, tables + ['types']); watch = Watch(a, tables); hits, middle = 0, 0
