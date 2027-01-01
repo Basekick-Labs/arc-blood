@@ -263,7 +263,7 @@ Keys of `backup.targets.*` are built per target and are not listed. Every variab
 | `flight_sql.enabled` | `ARC_FLIGHT_SQL_ENABLED` | bool | `false` | 2866 |
 | `flight_sql.port` | `ARC_FLIGHT_SQL_PORT` | int | `50051` | 2867 |
 
-## governance (not assigned yet)
+## governance (governance)
 
 | Key | Variable | Type | Default | Line |
 |---|---|---|---|---|
