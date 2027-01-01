@@ -20,7 +20,7 @@ It rewrites the parts between the markers, and puts the full lists into `target/
 
 | # | What | What happens today | Work |
 |---|---|---|---|
-| 1 | **Restoring `arc.db` and the configuration** from a backup | `POST /api/v1/backup/restore` restores the data. It answers 501 when the backup has one of these and the request does not turn it off; Go Arc can restore them. 4 entries of the conformance table below wait for it | backup, next |
+| 1 | **Restoring `arc.db` and the configuration** from a backup | `POST /api/v1/backup/restore` restores the data. It answers 501 when the backup has one of these and the request does not turn it off; Go Arc can restore them. An `arc.db` that Go Arc has staged is applied at the start. 4 entries of the conformance table below wait for it | backup, next |
 | 2 | **Prometheus remote write**, `POST /api/v1/write/prometheus` | 404. 7 cases are recorded, and the four metrics for it stay 0 | [on hold](on-hold.md#prometheus-remote-write) |
 | 4 | **Azure Blob Storage and Google Cloud Storage** for the data | the start is refused | [on hold](on-hold.md#azure-blob-storage). Azure: the storage layer is there and tested, but not in the server |
 | 5 | **Moving files to cold storage**: `/api/v1/tiering/migrate` and `/reconcile`, also by the schedule | the code is there and switched off ([#305](https://github.com/Basekick-Labs/arc-blood/pull/305)): nothing is moved. Queries read files that are in cold storage on S3 | tiering, with lifecycle: retention and deletes for these files, and their lists in backups. Azure and GCS as cold store: [on hold](on-hold.md#azure-blob-storage) |

@@ -552,5 +552,61 @@ with tempfile.TemporaryDirectory() as where:
                 p.kill()
                 p.communicate()
 
+# A restored arc.db waits beside the current one. The start puts it in its place, and one that is no good stops the start.
+def token_names(path):
+    db = sqlite3.connect(path)
+    try:
+        return sorted(r[0] for r in db.execute("SELECT name FROM api_tokens WHERE enabled = 1"))
+    finally:
+        db.close()
+
+
+with tempfile.TemporaryDirectory() as where:
+    os.mkdir(where + "/data")
+    current, waits = where + "/data/arc.db", where + "/data/arc.db.pending-restore"
+    settings = {"ARC_AUTH_DB_PATH": "data/arc.db"}
+    served(where, **settings)
+    # The same database at an earlier time: another token was there, and the current one has a later token.
+    for path, extra in ((waits, "restored"), (current, "later")):
+        if path == waits:
+            a, b = sqlite3.connect(current), sqlite3.connect(waits)
+            a.backup(b)
+            a.close()
+            b.close()
+        db = sqlite3.connect(path)
+        db.execute("INSERT INTO api_tokens(name, token_hash, permissions) VALUES (?, ?, 'read')", (extra, "made-up-" + extra))
+        db.commit()
+        db.close()
+    now = token_names(current)
+    with open(waits, "rb") as f:
+        good = f.read()
+    for name, body in (("empty", b""), ("another file", b"x" * 5000), ("damaged", good[:100] + b"\xff" * (len(good) - 100))):
+        with open(waits, "wb") as f:
+            f.write(body)
+        code, out, err = served(where, **settings)
+        ok(f"a restored arc.db that is {name} stops the start", code == 1 and "pending-restore to keep the current database" in err and token_names(current) == now and not os.path.exists(current + ".before-restore"), (code, end_of(err)))
+    with open(waits, "wb") as f:
+        f.write(good)
+    db = sqlite3.connect(waits)
+    db.execute("INSERT INTO rbac_token_memberships(token_id, team_id) VALUES (1, 1)")
+    db.commit()
+    db.close()
+    code, out, err = served(where, **settings)
+    ok("a restored arc.db that this port does not support stops the start", code == 1 and "would not start with it" in err and token_names(current) == now, (code, end_of(err)))
+    with open(waits, "wb") as f:
+        f.write(good)
+    code, out, err = served(where, **settings)
+    got = token_names(current)
+    ok("a restored arc.db is put in its place, and the one from before is kept", code == 0 and "restored" in got and "later" not in got and token_names(current + ".before-restore") == now and not os.path.exists(waits), (code, got, end_of(out + err)))
+    ok("the log names the tokens that work again, and no hash", "restored" in out + err and "made-up-" not in out + err, end_of(out + err))
+    ok("the files are private", all(os.stat(p).st_mode & 0o777 == 0o600 for p in (current, current + ".before-restore")))
+    # Now the current one is damaged, and a restore repairs it.
+    with open(waits, "wb") as f:
+        f.write(good)
+    with open(current, "wb") as f:
+        f.write(b"x" * 5000)
+    code, out, err = served(where, **settings)
+    ok("a restored arc.db replaces one that is damaged", code == 0 and "restored" in token_names(current), (code, end_of(err)))
+
 print(f"{failures} failed")
 sys.exit(failures != 0)

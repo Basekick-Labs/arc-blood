@@ -202,15 +202,28 @@ Slice 4 tests every row of this table, and an undo after a kill at every step. `
 
 At the start, after an unfinished data restore and before `auth.prepare_db_file`, which would create a missing `arc.db`:
 
-1. Check the staged file: header, size (at least 512 bytes), `PRAGMA integrity_check`, and with authentication on, that this port supports its content. A missing table has no unsupported rows, and the file is not migrated. The check leaves no sidecar. The same checks run when the file is staged.
-2. Write `arc.db.cold-metadata-unverified`, which Go Arc reads. It comes first, so that no kill can lose it.
-3. If there is an `arc.db`: move its WAL into it. If that fails, for example because the database is damaged, its sidecars are kept with it. Remove the sidecars of an older `arc.db.before-restore`, rename `arc.db` to `arc.db.before-restore`, and **after it** its remaining sidecars.
-4. If there is no `arc.db`, an earlier start was cut off here: `arc.db.before-restore` stays as it is, and sidecars that are still beside the missing `arc.db` are renamed to belong to it.
-5. Make sure that no sidecar of `arc.db` is left, rename the staged file to `arc.db`, sync the directory, and log a warning that a restore was applied. An old WAL must never meet the new file.
+0. Look for the staged file beside `auth.db_path` and, if that is a symbolic link, beside the file it leads to: Go stages beside the link, this port beside the file. Two files stop the start, because only a person knows which one counts. One beside the link is renamed to be beside the file; if that is another file system, the start stops here, with nothing changed.
+1. Check the staged file: header, size (at least 512 bytes), `PRAGMA integrity_check`, at least one table of Arc, tokens that can be read, the rules for tiering that hold for every `arc.db` at the start, and with authentication on, that this port supports its content. A missing table has no unsupported rows, and the file is not migrated. The check leaves no sidecar, and removes those that it finds: nobody writes to a file that waits. The same checks run when the file is staged.
+2. If there is an `arc.db`: compare the tokens, and log by name those that work in the restored one and do not now, or work now with other permissions or another expiry. Move its WAL into it, which waits for another program that has it open, for at most 30 s; then the start stops. If the database is damaged, its sidecars are kept with it, and it is not known whether another program has it open.
+3. Write `arc.db.cold-metadata-unverified`, which Go Arc reads, before anything moves, so that no kill can lose it.
+4. Remove the `arc.db.before-restore` of an earlier restore, its sidecars first. Write `arc.db.restore-begun`, rename `arc.db` to `arc.db.before-restore`, and **after it** its remaining sidecars.
+5. Make sure that no sidecar of `arc.db` is left, rename the staged file to `arc.db`, sync the directory, remove `arc.db.restore-begun`, and log a warning that a restore was applied. An old WAL must never meet the new file.
+
+`arc.db.restore-begun` tells what a missing or new `arc.db` means. A start that finds no staged file removes it.
+
+| `arc.db` | `restore-begun` | What happened | What the start does |
+|---|---|---|---|
+| missing | there | an earlier start was cut off | sidecars that are still there go to `arc.db.before-restore`, then step 5 |
+| missing | no | a new server, or somebody removed it | sidecars go to `arc.db.left-over`, because their database is not known, then step 5 |
+| there, and `before-restore` too | there | another program has started since the cut, and made an empty one | that one is kept as `arc.db.made-in-between`, then step 5 |
 
 Sidecars are the `-wal`, `-shm` and `-journal` files.
 
-If the staged file fails a check, the server does not start, and `arc.db` is unchanged. The error says that removing `arc.db.pending-restore` keeps the current database. A damaged current database does not stop the restore that repairs it.
+If the staged file fails a check, the server does not start, and `arc.db` is unchanged **[diff]**: Go Arc sets a damaged one aside as `.rejected` and starts with the current database, so an operator can take the restore for done. The error says that removing `arc.db.pending-restore` keeps the current database, or, when an earlier start was cut off between two renames, which files to remove and to rename. A file that is locked, or cannot be opened, is no damaged file: then the error says to repair that and start again. A damaged current database does not stop the restore that repairs it.
+
+`arc.db.before-restore` is one generation, as in Go, with mode 0600. To go back: stop the server, remove `arc.db` **and its `-wal`, `-shm` and `-journal`**, and rename it to `arc.db`, and its `-wal`, if there is one, to `arc.db-wal`. A log that stays beside another database damages it. The log of the server says so too.
+
+**Another program starts first.** Go Arc applies what this port has staged, and the reverse; both were run. A version of this port from before this section ignores the file: it runs with the current `arc.db`, or with an empty one if a start was cut off just before (the table above), and the next newer one applies the restore then. What was changed in `arc.db` in between is only in `arc.db.before-restore`. So start the new version once before going back to an older one, or remove the file.
 
 **A restored `arc.db` brings back the state of that time.** Revoked tokens work again, and newer ones are gone. Continuous queries continue from their old position and can write windows again that are already there. The log says both, when the restore is accepted and when it is applied. `restore_metadata: false` leaves `arc.db` alone. `license_clock.json` is never restored.
 
