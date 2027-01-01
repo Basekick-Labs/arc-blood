@@ -17,6 +17,7 @@ Checks in order. The first match answers, as `{"error": ...}`. **[O]** unless ma
 |---|---|---|
 | 1 | `x-arc-wait` present | 400, the text of the imports |
 | 2 | bad `x-arc-database` (`default` without the header) | 400, the text of the write endpoints |
+| 2b | only with `ingest.max_write_bytes_in_flight`: the license stops writes, the buffer is full, or there is no room for the body | 503, [ingest.md](ingest.md) section 6 |
 | 3 | a gzip or zstd body that is damaged, or a body over `min(server.max_payload_size, 100 MiB)` | 400 or 413, ingest.md section 1 |
 | 4 | empty, also after unpacking | 400 `Empty request body` |
 | 5 | bad `x-arc-measurement` (`satellite_tle` without the header) | 400, the text of the write endpoints |

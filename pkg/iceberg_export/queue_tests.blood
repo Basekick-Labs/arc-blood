@@ -1,0 +1,186 @@
+namespace iceberg_export
+
+priv fn done() -> PassResult { .Did(Passed { there: true }) }
+priv const SHORT: std.time.Duration = std.time.millis(60)
+priv const LONG: std.time.Duration = std.time.millis(20_000)
+
+/// Each of them had its pass, and there are no others.
+priv fn these_are_there(tables: [str]) needs { Queue } {
+    for t in tables {
+        Queue.changed(t, true)
+        assert Queue.take(false) == .Some(t.clone())
+        Queue.end(t, done())
+    }
+    Queue.all_asked()
+}
+
+test "who removes files waits for a pass that began later, and only when something is published" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Queue.Live(std.time.millis(60_000), std.time.millis(300_000)) } {
+        // Nobody has looked yet, so there can be a table. No worker: the time is over.
+        assert Queue.publishes("") && Queue.publishes("db/z/") && !Queue.settle("db/z/", SHORT)
+        assert Queue.take(true) == .Some("db/z/")
+        Queue.end("db/z/", done())
+        these_are_there(["db/a/"])
+        assert Queue.publishes("") && Queue.publishes("db/a/") && !Queue.publishes("db/new/") && Queue.settle("db/new/", SHORT)
+        // The first file of a new table: from now on its files can be in a list.
+        Queue.changed("db/new/", false)
+        assert Queue.publishes("db/new/")
+        scope {
+            let waits = fork { Queue.settle("db/a/", LONG) }
+            while !(Queue.states()[0].asked) { let _ = try std.tasks.sleep(std.time.millis(1)) }
+            let t = Queue.take(true) ?? "none"
+            assert t == "db/a/" && Queue.take(true).is_none()
+            Queue.end(t, done())
+            assert waits.join()?
+        }
+        // The pass found nothing that could be in a table.
+        assert Queue.take(false) == .Some("db/new/") && Queue.publishes("db/new/")
+        Queue.end("db/new/", .Did(Passed { there: false }))
+        assert !Queue.publishes("db/new/")
+        // A pass that runs can make the table.
+        Queue.changed("db/new/", true)
+        assert Queue.take(false) == .Some("db/new/") && Queue.publishes("db/new/")
+    }
+}
+
+test "a pass that failed or is not published is an answer at once" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Queue.Live(std.time.millis(60_000), std.time.millis(300_000)) } {
+        these_are_there(["db/a/", "db/b/", "db/c/"])
+        for (table, result) in [("db/a/", PassResult.Failed { why: "broken" }), ("db/b/", PassResult.Did(Passed { there: true, committed: true, unpublished: .Some("the disk is full") }))] {
+            Queue.changed(table, true)
+            assert Queue.take(false) == .Some(table.clone())
+            Queue.end(table, result)
+            assert !Queue.settle(table, LONG)
+        }
+        // A day that waits is another state, and the other days go on.
+        Queue.changed("db/c/", true)
+        assert Queue.take(false) == .Some("db/c/")
+        Queue.end("db/c/", .Did(Passed { there: true, waiting: [Waiting { day: .Some(1), why: "w" }], left_out: ["x"] }))
+        let all = Queue.states()
+        let text = ["${s.table} ${s.why} ${s.waiting.len()} ${s.left_out} ${s.since_ms > 0}" for s in all]
+        assert text == ["db/a/ broken 0 0 true", "db/b/ the disk is full 0 0 true", "db/c/  1 1 true"]
+        assert all[0].health == .Failing && all[1].health == .Failing && all[2].health == .Waiting
+    }
+}
+
+test "a pause waits for passes, and holds off new ones" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Queue.Live(std.time.millis(60_000), std.time.millis(300_000)) } {
+        for t in ["db/a/", "other/a/"] { Queue.changed(t, true) }
+        assert Queue.take(false) == .Some("db/a/")
+        // It does not end: as before.
+        assert !Queue.pause(SHORT) && !Queue.must_stop("db/a/")
+        assert !Queue.block("db", SHORT) && !Queue.must_stop("db/a/")
+        // Another database has nothing that runs.
+        assert Queue.block("other", SHORT) && Queue.take(false).is_none() && !Queue.settle("other/a/", LONG)
+        Queue.unblock("other")
+        scope {
+            let waits = fork { Queue.pause(LONG) }
+            while !Queue.must_stop("db/a/") { let _ = try std.tasks.sleep(std.time.millis(1)) }
+            Queue.end("db/a/", .Stopped)
+            assert waits.join()?
+        }
+        assert Queue.take(false).is_none() && !Queue.settle("db/a/", LONG) && Queue.publishes("db/a/")
+        Queue.changed("db/b/", true)
+        Queue.resume(["other"])
+        // Nothing was forgotten.
+        let got = [Queue.take(false) ?? "none" for _ in 0..4]
+        got.sort()
+        assert got == ["db/a/", "db/b/", "none", "other/a/"]
+        Queue.halt()
+        assert Queue.must_stop("db/a/") && !Queue.settle("db/a/", LONG)
+    }
+}
+
+test "after a pause only the named databases are tried at once" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Queue.Live(std.time.millis(60_000), std.time.millis(300_000)) } {
+        for t in ["db/a/", "other/a/"] {
+            Queue.changed(t, true)
+            assert Queue.take(false) == .Some(t.clone())
+            Queue.end(t, .Failed { why: "broken" })
+        }
+        assert Queue.pause(SHORT)
+        Queue.resume(["db"])
+        assert Queue.take(false) == .Some("db/a/") && Queue.take(false).is_none()
+    }
+}
+
+test "a dropped table is forgotten, unless it got files again" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Queue.Live(std.time.millis(60_000), std.time.millis(300_000)) } {
+        these_are_there(["db/a/", "db/b/"])
+        for t in ["db/a/", "db/b/"] { Queue.changed(t, true); assert Queue.take(false) == .Some(t.clone()) }
+        Queue.changed("db/b/", true)
+        for t in ["db/a/", "db/b/"] { Queue.end(t, .Gone) }
+        assert [s.table.clone() for s in Queue.states()] == ["db/b/"] && Queue.take(false) == .Some("db/b/") && !Queue.publishes("db/a/")
+    }
+}
+
+test "each pause needs its own end" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Queue.Live(std.time.millis(60_000), std.time.millis(300_000)) } {
+        Queue.changed("db/a/", true)
+        Queue.changed("other/b/", true)
+        assert Queue.take(false) == .Some("db/a/")
+        scope {
+            let first = fork { Queue.pause(std.time.millis(20_000)) }
+            while !Queue.must_stop("db/a/") { let _ = try std.tasks.sleep(std.time.millis(1)) }
+            // One that gives up takes only its own back.
+            assert !Queue.pause(std.time.millis(60))
+            Queue.end("db/a/", .Stopped)
+            assert first.join()?
+        }
+        assert Queue.take(false).is_none() && !Queue.compare_now()
+        // The first one lasts until a restart, and another restore ends.
+        assert Queue.pause(std.time.millis(60))
+        Queue.resume(["db"])
+        assert Queue.take(false).is_none() && Queue.compare_now() && !Queue.compare_now()
+        Queue.resume([])
+        for t in ["db/a/", "other/b/"] {
+            assert Queue.take(false) == .Some(t.clone())
+            Queue.end(t, .Failed { why: "no" })
+        }
+        // None means all, also those that failed.
+        assert Queue.take(false).is_none() && Queue.pause(std.time.millis(60))
+        Queue.resume([])
+        assert Queue.take(false) == .Some("db/a/") && Queue.take(false) == .Some("other/b/")
+    }
+}
+
+test "after a pause its tables go before all others" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Queue.Live(std.time.millis(0), std.time.millis(300_000)) } {
+        let _ = try std.tasks.sleep(std.time.millis(5))
+        for t in ["a/x/", "b/x/", "c/x/"] { Queue.changed(t, true) }
+        assert Queue.pause(std.time.millis(60))
+        let _ = try std.tasks.sleep(std.time.millis(5))
+        Queue.resume(["c"])
+        assert Queue.take(false) == .Some("c/x/")
+    }
+}
+
+test "files that go in a pause or in a refused delete are missed afterwards" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Queue.Live(std.time.millis(0), std.time.millis(300_000)) } {
+        Queue.changed("db/a/", true)
+        assert Queue.take(false) == .Some("db/a/")
+        Queue.end("db/a/", .Did(Passed { there: true }))
+        assert Queue.pause(std.time.millis(60)) && !Queue.settle("db/a/", std.time.millis(1000))
+        Queue.resume(["other"])
+        assert Queue.take(false) == .Some("db/a/")
+        Queue.end("db/a/", .Did(Passed { there: true }))
+        assert Queue.block("db", std.time.millis(60)) && !Queue.settle("db/a/", std.time.millis(1000))
+        Queue.unblock("db")
+        assert Queue.take(false) == .Some("db/a/")
+    }
+}
+
+test "a pass that failed can have made the table" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Queue.Live(std.time.millis(0), std.time.millis(300_000)) } {
+        Queue.changed("db/a/", true)
+        Queue.all_asked()
+        assert Queue.take(false) == .Some("db/a/")
+        Queue.end("db/a/", .Did(Passed { there: false, left_out: ["x"] }))
+        // Its files are still counted.
+        assert !Queue.publishes("db/a/") && Queue.left_out() == 1
+        Queue.changed("db/a/", true)
+        assert Queue.take(false) == .Some("db/a/")
+        Queue.end("db/a/", .Failed { why: "no answer" })
+        assert Queue.publishes("db/a/") && !Queue.settle("db/a/", std.time.millis(0))
+    }
+}

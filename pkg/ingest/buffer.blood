@@ -450,10 +450,17 @@ priv struct State {
     stats: BufferStats
     /// When refused requests were last reported.
     full_told: Option<u64>
-    /// When trouble with the write-ahead log was last reported.
+    /// When a mark or a retraction that failed was last reported.
     log_told: Option<u64>
-    /// Until then nobody waits for the log, because a call to it did not answer in time.
+    /// The same for rows that the log did not take.
+    unlogged_told: Option<u64>
+    /// The same for intents. Apart, because no line follows for the 30 s in which they are left out.
+    intents_told: Option<u64>
+    /// Until then marks and retractions do not wait for the disk, because a call to the log did not answer in time.
     log_stuck_until: u64
+    /// The same for intents only. They go ahead of the queue of the log, and marks wait in it: so a long queue holds up
+    /// marks for seconds while an intent is on the disk at once.
+    intents_stuck_until: u64
     /// Set and replaced whenever a task ends, a queued one leaves room for its key, the phase
     /// changes, the last request of a sealed database leaves, or a seal ends.
     changed: std.sync.Shared<std.sync.WaitFlag>
@@ -473,7 +480,7 @@ priv fn new_state(o: BufferOptions) -> std.sync.Shared<std.sync.Mutex<State>> ne
         writing: move writing, sealed: move sealed, unclear: move unclear, told: move told,
         buffers: move buffers, due: std.BTreeMap.new(), full: std.BTreeMap.new(), queue: std.VecDeque.new(), over: move over,
         pending: Map.new(), imports: Map.new(), full_told: .None, aging: move aging, waiters: Map.new(), declaring: Declaring {}, next_id: 0, phase: .Open,
-        workers: 0, queued_running: 0, aged_running: 0, closers: 0, log_told: .None, log_stuck_until: 0,
+        workers: 0, queued_running: 0, aged_running: 0, closers: 0, log_told: .None, unlogged_told: .None, intents_told: .None, log_stuck_until: 0, intents_stuck_until: 0,
         stats: BufferStats {}, changed: std.sync.Shared.new(std.sync.WaitFlag.new()),
     })
 }
@@ -846,22 +853,34 @@ const MAX_MARKS: u64 = 10_000
 
 /// How long a flush or a refused write waits for the log.
 const LOG_WAIT_NS: i64 = 5 * SECOND
-/// After a call that got no answer, nobody waits for this long: a stuck log must not hold every worker
-/// for every file while writes are still accepted.
+/// So long marks and retractions do not wait after any call that got no answer, and intents are left out
+/// after an intent that got none: a stuck log must not hold every worker for every file while writes are
+/// still accepted.
 const LOG_PAUSE_NS: u64 = 30_000_000_000
 
 /// Notes in the log that `tokens` are about to be stored as `path`. False when that did not work:
 /// then a crash before they are marked stores them twice.
 priv fn note_intent(state: std.sync.Shared<std.sync.Mutex<State>>, path: str, size: u64, tokens: [wal.Token]) -> bool
     needs { wal.Wal, std.sys.Clock, std.tasks.Tasks, std.Log } {
-    if is_stuck(state) { count_unnoted(state); return false }
     let start = std.sys.Clock.now()
+    if state.with_mutex({ mut s => start < s.intents_stuck_until }) { count_unnoted(state); return false }
     let why = try {
         with_timeout(std.time.Duration { ns: LOG_WAIT_NS }) { wal.Wal.record_intent(path, size, tokens)? }
         state.with_mutex { mut s => s.stats.log_noted += 1 }
         return true
     } catch { wal.Error { text, .. } => text.clone(), std.tasks.Timeout { .. } => "no answer in time" }
-    if note_trouble(state, std.sys.Clock.now().saturating_sub(start)) {
+    let now = std.sys.Clock.now()
+    let say = state.with_mutex { mut s =>
+        if now.saturating_sub(start) >= SLOW_NS {
+            if now >= s.intents_stuck_until { s.intents_stuck_until = now + LOG_PAUSE_NS }
+            // What goes ahead of the queue got no answer, so what waits in it gets none either.
+            if now >= s.log_stuck_until { s.log_stuck_until = now + LOG_PAUSE_NS }
+        }
+        let quiet = s.intents_told is .Some(at) && now - std.num.min(now, at) < TROUBLE_LOG_NS
+        if !quiet { s.intents_told = .Some(now) }
+        !quiet
+    }
+    if say {
         std.Log.warn("The write-ahead log has no note of a file that is being stored: a crash now stores its rows twice", [.Str("path", path), .Str("error", why)])
     }
     count_unnoted(state)
@@ -947,6 +966,9 @@ pub shareable service Buffer {
     /// `bytes`: about how much memory its rows take, the same for both.
     fn enter(database: str, bytes: u64) fails { WriteError };
     fn leave(database: str, bytes: u64);
+    /// Whether [[Buffer.enter]] would fail with `Full` now. When it is true the request counts as refused, so end it. For
+    /// a request that is not read yet; it must still call [[Buffer.enter]] later.
+    fn turns_away() -> bool;
     /// Refuses new requests for the database in any ASCII spelling, waits for those that write, and
     /// stores their rows. On success nothing of the database is in memory or on its way to storage.
     /// When it fails the database takes writes again.
@@ -1146,6 +1168,7 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
     }
 
     fn buffered_bytes() -> u64 { state.with_mutex { mut s => s.stats.held_bytes } }
+    fn turns_away() -> bool { is_full(state, o.max_bytes, true) }
     fn taken_bytes() -> u64 { state.with_mutex { mut s => s.stats.taken_bytes } }
 
     fn write_replayed(database: str, measurement: str, move batch: Batch, move token: wal.Token) -> Replayed {
@@ -1515,7 +1538,13 @@ priv fn note_unlogged(state: std.sync.Shared<std.sync.Mutex<State>>, e: wal.Erro
         if full { s.stats.log_dropped += 1 } else { s.stats.log_errors += 1 }
         (s.stats.log_dropped, s.stats.log_errors)
     }
-    if !note_trouble(state, 0) { return }
+    let now = std.sys.Clock.now()
+    let quiet = state.with_mutex { mut s =>
+        let quiet = s.unlogged_told is .Some(at) && now - std.num.min(now, at) < TROUBLE_LOG_NS
+        if !quiet { s.unlogged_told = .Some(now) }
+        quiet
+    }
+    if quiet { return }
     let fields: Vec<std.log.Field> = [
         .Str("database", database), .Str("measurement", measurement), .Uint("rows", rows), .Str("error", e.text),
         .Uint("total_dropped", dropped), .Uint("total_errors", errors),

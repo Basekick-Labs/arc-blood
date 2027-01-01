@@ -33,7 +33,7 @@ The first match answers. Nothing is written unless the row says so.
 | 1b | `visible`, feature off / clustered | 403 / 400, text in wait_visible.go:134-141 (403 **[O]**) |
 | 2 | cluster forwarding, standby forwarding | routing.go:581, 632, 673 **[R]** |
 | 3 | empty body | 400 `Empty payload` **[O]** |
-| 4 | write-bytes budget full (off by default) | 503, `X-Arc-Ingest-Refused: write_bytes_in_flight`, `Retry-After: 1` **[R]** |
+| 4 | write-bytes budget full (off by default; when it is on, an ended license and a full buffer answer here and not at 14) | 503, `X-Arc-Ingest-Refused: write_bytes_in_flight`, `Retry-After: 1` **[R]** |
 | 5 | decompression fails | section 3 |
 | 6 | decoded size does not fit the budget (compressed bodies only) | as 4 **[R]** |
 | 7 | too many empty cells, typed rows (section 6) | 413, `ErrLPCellBudget` text **[O]** |
@@ -253,8 +253,8 @@ its two readers give the same for all 111,833 that `read_direct` takes.
 
 **Memory limit.** A decoded value takes far more memory than its bytes in the body, so a write is refused when reading it
 would take more than 512 MB (413), or when all writes being read would take more than 1 GB together (503 with `Retry-After: 1` and
-`X-Arc-Ingest-Refused: write_bytes_in_flight`). Go has no such limit: its `ingest.max_write_bytes_in_flight` counts body bytes and is off
-by default. The estimates (`memory.blood`):
+`X-Arc-Ingest-Refused: write_bytes_in_flight`). Go has no such limit. `ingest.max_write_bytes_in_flight` ([ingest.md](ingest.md)) is a second one, which counts body bytes, waits, and is off
+by default; the two have the same reason in the header and different texts. The estimates (`memory.blood`):
 
 - `read_direct`: for each value 18, for a text or nil 36 more, for each byte of a text 2 (3 in texts of 1 KB and more), for each column 560. Then, for the checks of names, 8 for each byte of a name. A table of
   numbers takes about 16 bytes for each value, so its memory follows its size.

@@ -573,6 +573,50 @@ def workers():
     s.stop("workers")
 
 
+def later():
+    """Requests that another task answers, long after their worker went on with something else."""
+    s = Server(workers=2)
+
+    def post(path, **more):
+        c = Client(s.port)
+        c.request(path, "POST", b"x" * 1000, **more)
+        return c
+
+    for how, want in [("before", (200, b"before")), ("200", (200, b"later")), ("never", (500, b'{"error":"Internal Server Error"}'))]:
+        for version in ["1.1", "1.0"]:
+            c = post(f"/later/{how}", version=version)
+            status, _, body = c.answer()
+            ok(f"/later/{how} over HTTP/{version}", (status, body) == want, (status, body))
+            c.close()
+    got = json.loads(s.ask("/counts")[2])["http"]
+    ok("they count as requests, but not for the latency", [got[k] for k in ("requests_total", "requests_error", "latency_count")] == [6, 2, 0], got)
+    ok("the observer has the answer and the whole time, but no body", s.saw("observed 200 after 2") and s.saw("observed 500 after") and not any("observed" in x and not x.endswith("with 0 bytes") for x in s.lines), s.lines)
+    c = post("/later/300")
+    c.request("/open")
+    ok("a request that was sent early waits for its turn", [c.answer()[2], c.answer()[2]] == [b"later", b"open"])
+    ok("the connection goes on", c.ask("/later/50", method="POST", body=b"")[2] == b"later")
+    c.close()
+    # Far more of them than workers.
+    start = time.time()
+    many = [post("/later/2500") for _ in range(200)]
+    ok("other requests are answered meanwhile", [s.ask(p)[0] for p in ["/health", "/open", "/wait/1"]] == [200] * 3 and time.time() - start < 2.4, time.time() - start)
+    for c in many[:50]:
+        c.close()
+    ok("150 of 200 answers, the others left", [c.answer()[2] for c in many[50:]] == [b"later"] * 150)
+    [c.close() for c in many[50:]]
+    ok("all workers still work", all(s.ask("/open")[0] == 200 for _ in range(5)))
+    # The stop has the time of its requests, and not the one of these waits.
+    many = [post("/later/60000") for _ in range(1000)]
+    ok("1000 wait", s.ask("/open")[0] == 200)
+    start = time.time()
+    s.begin_stop()
+    got = [c.answer()[2] for c in many]
+    ok("a stop answers them all", got == [b"stopping"] * 1000, {x: got.count(x) for x in set(got)})
+    s.stop("requests that are answered later")
+    ok("and soon", time.time() - start < 8, time.time() - start)
+    [c.close() for c in many]
+
+
 def chunks(c):
     """The next chunked answer: headers, chunks with their arrival times, trailers. The trailers are None when it breaks off."""
     headers, start = [], time.time()
@@ -1285,7 +1329,7 @@ def tls_bodies():
     s.stop("a late body over TLS")
 
 
-PARTS = [requests, refusals, unknown_callers, public_routes, counts, browsers, threads, times, workers, streams, log_lines, fairness, shutdown, limits, tls_only, tls_bodies]
+PARTS = [requests, refusals, unknown_callers, public_routes, counts, browsers, threads, times, workers, later, streams, log_lines, fairness, shutdown, limits, tls_only, tls_bodies]
 BINARY = os.path.abspath(sys.argv[1])
 CHOSEN = [a for a in sys.argv[2:] if a != "--tls"]
 CERTIFICATES = tempfile.mkdtemp() if "--tls" in sys.argv else ""

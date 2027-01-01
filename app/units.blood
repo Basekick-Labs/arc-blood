@@ -17,9 +17,12 @@ pub struct Enabled {
     pub audit: Option<audit.Settings>
     /// `.None` while tiering is off, or has no license.
     pub tiering: Option<tiering.Settings>
+    /// Without tiering: for what was begun while it was on.
+    pub left_cold: tiering.Settings
     pub mqtt: mqtt.Settings
     /// Without a default, so that no way to start the server forgets it.
     pub buffer_memory: ingest.MemoryWatch
+    pub write_room: ingest.RoomOptions
     /// See [[local_root]].
     pub storage_path: str
     /// The data is on S3.
@@ -108,6 +111,24 @@ layer tiering.Databases.OfLifecycle: tiering.Databases needs { lifecycle.Store, 
     }
 }
 
+/// The lists of `tiering` know the columns of each file that was moved.
+/// Provide it, and `ingest.FlushStore.AndCold`, after `ingest.FlushStore.Hot` when files may move.
+layer ingest.ColdTypes.OfTiering: ingest.ColdTypes needs { tiering.Cold } {
+    fn of(database: str, measurement: str) -> ingest.ColdFiles {
+        let v = tiering.types_view("$database/$measurement")
+        ingest.ColdFiles { known: v.known, schemas: v.schemas.clone(), files: [ingest.ColdFile { key: f.0.clone(), schema: f.1 } for f in v.files], not_hot: v.not_hot.clone(), changes: v.changes }
+    }
+    fn changes(database: str, measurement: str) -> u64 { tiering.Cold.changes("$database/$measurement/") }
+}
+
+/// Reads the end of the file. Provide it instead of `FileColumns.None` when files may move.
+layer tiering.FileColumns.OfIngest: tiering.FileColumns needs { storage.Storage } {
+    fn of(on: storage.StoreId, key: str) -> tiering.Columns fails { storage.Error } {
+        // One without a readable footer is an error of each query, wherever it is.
+        match ingest.file_types(on, key)? { .Columns(c) => .Are(c.clone()), .Missing => .Gone, .Damaged => .Are([]) }
+    }
+}
+
 /// The files of the hot store, with the rule of queries for those of unfinished compactions.
 layer tiering.HotFiles.OfStorage: tiering.HotFiles needs { storage.Storage, compaction.OpenJobs, std.sys.Fs, std.sys.Clock } {
     fn ready() fails { tiering.NotListed } { let _ = compaction.OpenJobs.hidden("") catch { compaction.Busy { reason, .. } => fail tiering.NotListed { why: reason, soon: true } } }
@@ -129,11 +150,13 @@ layer tiering.HotFiles.OfStorage: tiering.HotFiles needs { storage.Storage, comp
         // Without an end, a table whose jobs come one after another would keep the scan.
         for _ in 0..10 {
             let view = compaction.OpenJobs.view(table)
-            if view.refuse is .Some(why) { fail tiering.NotListed { why: why.clone(), soon: true } }
+            // Files in cold storage are no reason to refuse here: those that are hot besides are what moves next.
+            if view.refuse is .Some(why) && (view.elsewhere is .None || why != compaction.ONLY_QUERIES) { fail tiering.NotListed { why: why.clone(), soon: true } }
             let found = storage.Storage.list(.Hot, table) catch { e => fail tiering.NotListed { why: e.text, soon: false } }
             if compaction.OpenJobs.view(table) != view { continue }
-            if view.excluded.is_empty() { return tiering.TableFiles { files: found, left_out: [] } }
             let excluded: Set<str> = Set.new()
+            if view.elsewhere is .Some(other) { for f in other.not_hot { excluded.insert(f.clone()) } }
+            if view.excluded.is_empty() && excluded.is_empty() { return tiering.TableFiles { files: found, left_out: [] } }
             for f in view.excluded { excluded.insert(f.clone()) }
             let (files, left_out): (Vec<storage.ObjectInfo>, Vec<str>) = ([], [])
             for f in found { if excluded.contains(f.path) { left_out.push(f.path.clone()) } else { files.push(f.clone()) } }
@@ -246,6 +269,8 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         storage.NameTime.Live,
         ingest.FlushEvents.Log,
         ingest.FlushStore.Hot,
+        // What the lists in the hot store say about files in cold storage.
+        tiering.Cold.Lists,
         ingest.WriteCheck.ByAuth,
         ingest.Schemas.Live(loaded.settings.flag("query.stable_schema")),
         ingest.Schemas.WithDecimals(ingest.decimal_settings(loaded.settings).0.clone()),
@@ -254,6 +279,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         ingest.Buffer.Gated(gate),
         ingest.KeptClosed.OfBuffer,
         ingest.WriteStop.ByLicense,
+        ingest.WriteRoom.Live(on.write_room),
         ingest.LineProtocol.Live(core.max_payload_size),
         // 400: arc_msgpack
         arc_msgpack.Decoding.Live(arc_msgpack.DecodeLimits {}),
@@ -280,8 +306,7 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         // and a compaction would not see each other.
         compaction.FileLocks.Live(compaction.child_lock(on.storage_path)),
         compaction.OpenJobs.Live,
-        // With them everybody who changes hot files knows which of them count in cold storage.
-        tiering.Cold.Lists,
+        // With it everybody who changes hot files knows which of them count in cold storage.
         compaction.Elsewhere.OfCold,
         compaction.OpenJobs.AndElsewhere,
         compaction.Readers.Live(query_timeout(loaded.settings)),
@@ -315,7 +340,8 @@ fn with_units(loaded: arc_config.Loaded, buffer: ingest.BufferOptions, imports: 
         // 1200: tiering
         tiering.Databases.OfLifecycle,
         tiering.HotFiles.OfStorage,
-        tiering.Requests.Live(on.tiering ?? tiering.Settings {}, on.tiering.is_some()),
+        tiering.FileColumns.None,
+        tiering.Requests.Live(on.tiering ?? on.left_cold, on.tiering.is_some()),
         App(started_ns, on),
     } {
         // Two routes that conflict are found before the port opens.
@@ -356,6 +382,9 @@ fn tracked_size(s: arc_config.Settings) -> u64 {
     if asked > 0 { asked.to_u64() } else { 100 }
 }
 
+/// A negative number is off, as in Go Arc.
+fn slow_query_ms(s: arc_config.Settings) -> u64 { std.num.max(s.int("query.slow_query_threshold_ms"), 0).to_u64() }
+
 /// The `query.*` settings for the query engine.
 fn query_engine(s: arc_config.Settings, db: duckdb.Db, connections: u64, memory: u64) -> query.Engine {
     query.Engine {
@@ -363,6 +392,7 @@ fn query_engine(s: arc_config.Settings, db: duckdb.Db, connections: u64, memory:
         // Checked by `arc_config`: at most 1 MiB.
         max_sql_length: s.int("query.max_sql_length").to_u64()
         cold_reads: query.cold_reads(database_connections(connections))
+        slow_ms: slow_query_ms(s)
         whole: .Some(query.whole_reads(db, memory))
     }
 }
@@ -694,8 +724,9 @@ fn serve_with_tasks(move listener: server.Listener, signals: std.sys.SignalWatch
         tasks.push_linear(fork { if may_begin(begin, refused) { scope { audit.Trail.run_background(std.tasks.scope_token()) } } })
         // Without such files it ends at once.
         tasks.push_linear(fork { if may_begin(begin, refused) { scope { query.remove_left_spill_files(on.spilled, query.SPILL_AGE_NS, std.tasks.scope_token()) } } })
-        // Without tiering it ends at once.
+        // Without tiering it only looks whether something is left to end.
         tasks.push_linear(fork { if may_begin(begin, refused) { scope { tiering.Requests.run_background(std.tasks.scope_token()) } } })
+        tasks.push_linear(fork { if may_begin(begin, refused) { scope { tiering.Requests.keep_store(std.tasks.scope_token()) } } })
         // Without a license it ends at once.
         tasks.push_linear(fork { if may_begin(begin, refused) { lifecycle.Requests.run_background() } })
         tasks.push_linear(fork { if may_begin(begin, refused) { lifecycle.Requests.run_queries() } })
