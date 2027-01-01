@@ -82,7 +82,11 @@ Below `<local_path>/<id>/`, directories 0700 and files 0600 [run]:
 - What is needed is only in memory, so after a kill nothing is held. `_backup_links/` is emptied, and open uploads there are ended, after each backup, and again before the next one and at the start of the server, for what could not be removed.
 - A compaction has its files while it loads them, merges them and stores the result. So the backup asks for the hold again and again for up to 10 min, 30 s at a time, and others get their turn in between. It does not ask again when the files are held until the next start (`keep` in [compaction.md](compaction.md)).
 - The keys need the same rights as for compaction: `s3:PutObject` and `s3:GetObject` also cover the copy.
-- **Restoring such a backup:** this port does not restore to S3 ([on-hold.md](../on-hold.md#restoring-to-s3)). Go Arc restores it onto a local disk or into an empty prefix on S3, and this server can then use the result **[run on SeaweedFS]**: three small tables and `arc.db`, mode `merge`, empty targets. Nothing else was tried.
+- **Restoring such a backup:** this port does not restore to S3 ([on-hold.md](../on-hold.md#restoring-to-s3)). There are two ways **[run on SeaweedFS]**:
+  - A server of this port whose data is on a local disk restores the data, without `arc.db` (`"restore_metadata": false`). Tried with `merge` into empty storage, then with `replace`, and the rows were the same after a new start and a compaction.
+  - Go Arc restores the data and `arc.db` onto a local disk or into an empty prefix on S3, and this server can then use the result. Tried with `merge`.
+
+  Both were tried with three small tables that a compaction and a row delete had changed. Nothing else was tried.
 
 **Names of links and staged files** are numbers without an extension, with a list beside them. Go Arc's own backup copies every `.parquet` file below the storage root, and a long key would not fit below another directory.
 
