@@ -7,14 +7,15 @@ namespace query
 const ALONE_FIRST: u64 = 2
 /// Chunks of one answer that are read and not yet sent. A slow client holds no more in memory.
 const AHEAD: u64 = 4
-/// A chunk with more than this goes out in parts while it is written, so that [[AHEAD]] of them stay small.
+/// A chunk with more values than this, in bytes, is not read ahead. And so much text is made of one at most before it is its turn; the
+/// request writes the rest. So [[AHEAD]] of them stay small, also when names of fields or labels repeat in each row.
 const PIECE_MAX: u64 = 4_194_304
 
 /// Text of `rows` rows, about [[SLICE]] bytes.
 struct Slice { text: str, rows: u64 }
 
-/// What chunk `n` became.
-struct Made { n: u64, slices: Vec<Slice> }
+/// What chunk `n` became, up to `row`. `rest` is the chunk when rows are left.
+struct Made { n: u64, slices: Vec<Slice>, rest: Option<duckdb.Chunk>, row: u64 }
 
 /// A chunk for a helper, and where the text goes.
 linear struct Piece { n: u64, columns: Vec<duckdb.Column>, chunk: duckdb.Chunk, ready: std.sync.Sink<Made> }
@@ -40,14 +41,14 @@ priv fn drop_piece(move p: Piece) {
 
 /// Gives the chunk to a helper that has nothing to do; its text then comes to `ready`. Without one the caller writes it here.
 fn Helpers.write(h: Helpers, columns: Vec<duckdb.Column>, move chunk: duckdb.Chunk, n: u64, ready: std.sync.Sink<Made>) -> Option<Made> {
-    if !h.idle.try_acquire_one() { return .Some(made_of(columns, chunk, n)) }
+    if !h.idle.try_acquire_one() { return .Some(made_of(columns, move chunk, n)) }
     match h.pieces.try_send(Piece { n, columns: columns.clone(), chunk: move chunk, ready: ready.share() }) {
         .Ok(_) => .None,
         // The server stops.
         .Err(.Full { item }) | .Err(.Closed { item }) => {
             let Piece { n, columns, chunk, ready } = move item
             ready.release()
-            .Some(made_of(columns, chunk, n))
+            .Some(made_of(columns, move chunk, n))
         }
     }
 }
@@ -59,7 +60,7 @@ priv fn help(pieces: std.sync.Channel<Piece>, idle: std.sync.Semaphore) {
         let piece = pieces.recv() catch { std.sync.ChannelClosed {} => return }
         let Piece { n, columns, chunk, ready } = move piece
         // There is room for every chunk of an answer that is on its way. Without a reader it is thrown away.
-        let _ = ready.try_send(made_of(columns, chunk, n))
+        let _ = ready.try_send(made_of(columns, move chunk, n))
         ready.release()
     }
 }
@@ -88,18 +89,23 @@ fn next_slice(columns: Vec<duckdb.Column>, chunk: duckdb.Chunk, mut row: u64, fi
     Slice { text: move text, rows: row - from }
 }
 
-fn made_of(columns: Vec<duckdb.Column>, chunk: duckdb.Chunk, n: u64) -> Made {
-    let (row, slices): (u64, Vec<Slice>) = (0, [])
-    while row < chunk.rows { slices.push(next_slice(columns, chunk, mut row, false)) }
-    Made { n, slices: move slices }
+fn made_of(columns: Vec<duckdb.Column>, move chunk: duckdb.Chunk, n: u64) -> Made {
+    let (row, size, slices): (u64, u64, Vec<Slice>) = (0, 0, [])
+    while row < chunk.rows && size < PIECE_MAX {
+        let slice = next_slice(columns, chunk, mut row, false)
+        size += slice.text.len
+        slices.push(move slice)
+    }
+    let rest: Option<duckdb.Chunk> = if row < chunk.rows { .Some(move chunk) } else { .None }
+    Made { n, slices: move slices, rest: move rest, row }
 }
 
-/// The text of chunk `n`, which is in `kept` or with a helper.
-fn take_made(ready: std.sync.Channel<Made>, mut kept: Vec<Made>, n: u64) -> Vec<Slice> {
+/// The text of chunk `n`, which is in `kept` or with a helper. The caller keeps a sink, so `.None` comes only when
+/// its task is cancelled.
+fn take_made(ready: std.sync.Channel<Made>, mut kept: Vec<Made>, n: u64) -> Option<Made> {
     loop {
-        if kept.find_index({ m => m.n == n }) is .Some(at) && (try kept.swap_remove(at)) is .Ok(m) { return m.slices }
-        // The caller keeps a sink, so the channel stays open.
-        let .Ok(m) = try ready.recv() else { return [] }
+        if kept.find_index({ m => m.n == n }) is .Some(at) && (try kept.swap_remove(at)) is .Ok(m) { return .Some(m) }
+        let .Ok(m) = try ready.recv() else { return .None }
         kept.push(m)
     }
 }
@@ -110,11 +116,11 @@ fn is_made(ready: std.sync.Channel<Made>, mut kept: Vec<Made>, n: u64) -> bool {
     kept.any({ m => m.n == n })
 }
 
-/// About how much text a chunk becomes, without the characters that need an escape.
-fn text_size(chunk: duckdb.Chunk) -> u64 { chunk.columns.fold(0u64, { n, v => n + vector_size(v) }) }
+/// About how many bytes the values of a chunk take.
+fn chunk_size(chunk: duckdb.Chunk) -> u64 { chunk.columns.fold(0u64, { n, v => n + vector_size(v) }) }
 
 priv fn vector_size(v: duckdb.Vector) -> u64 {
-    v.rows * 20 + match v.data {
+    v.rows * 16 + match v.data {
         .Text { bytes, .. } => bytes.len(),
         .List { items, .. } | .Array { items, .. } | .Struct(items) => items.fold(0u64, { n, i => n + vector_size(i) }),
         _ => 0,
