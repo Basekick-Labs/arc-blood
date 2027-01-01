@@ -181,7 +181,7 @@ def unfed_metrics(src):
         at = m[1] if (m := re.search(r'"(arc_[a-z0-9_]+)', line)) else at
         for name in re.findall(r"\b[A-Z][A-Z0-9_]{3,}\b", line):
             family.setdefault(name, at)
-    others += "\n".join(re.findall(r"Metrics\.(?:add|set)\((\w+)", own))
+    others += "\n".join(re.findall(r"(?:Metrics\.(?:add|set)\(|raise\(cells\[)(\w+)", own))
     fed = {n for n in re.findall(r"(?m)^pub const ([A-Z0-9_]+):", own) if re.search(rf"\b{n}\b", others)}
     names = {family[n] for n in family} - {family[n] for n in fed if n in family}
     out = {n: f for n, f in family.items() if f in names}
@@ -494,7 +494,9 @@ def main():
         tried = try_settings(str(Path(a.bin).resolve()), a.port, [s for s in settings if not unplanned(s[0]) and re.search(a.settings, s[0])], tried)
     result["settings"] = [(k, unit, tried.get(k, ["not tried"])[0], read.get(k, "")) for k, _, _, unit in settings if not unplanned(k)]
 
-    result["no_effect"] = sorted(k for k, (did, text) in tried.items() if did == "named" and re.search(r"no effect|this port", text))
+    # Some are named only for the value that the port cannot do, and that can be the default, which is not tried.
+    named = re.search(r"const WITHOUT_EFFECT.*?\n\]", port["pkg/arc_config/load.blood"], re.S)
+    result["no_effect"] = sorted({k for k, (did, text) in tried.items() if did == "named" and re.search(r"no effect|this port", text)} | set(re.findall(r'(?m)^ +\("([^"]+)"', named[0])))
 
     gh, ph = headers_of(go), headers_of(port)
     lower = "\n".join(port.values()).lower()
