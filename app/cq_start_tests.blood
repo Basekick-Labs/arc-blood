@@ -177,3 +177,82 @@ test "a run that was killed during its first upload leaves nothing" {
         }
     }
 }
+
+/// Uploads of output whose answer is lost, and which arrive when `land` says so.
+struct OnTheWay { lose: bool, deaf: bool, sent: Vec<(str, Vec<u8>)> }
+
+layer LateUploads(state: std.sync.Shared<std.sync.Mutex<OnTheWay>>): ingest.FlushStore needs { ingest.FlushStore } {
+    fn put(key: str, body: [u8]) fails { storage.Error } {
+        let lost = state.with_mutex { mut s =>
+            let lost = s.lose && key.starts_with("d/out/")
+            if lost { s.sent.push((key.clone(), body.to_vec())) }
+            lost
+        }
+        if lost { fail storage.Error { kind: .OutcomeUnknown, text: "no answer" } }
+        ingest.FlushStore.put(key, body)?
+    }
+    fn settle(key: str) -> bool fails { storage.Error } {
+        let (deaf, last) = state.with_mutex { mut s =>
+            let deaf = s.deaf && key.starts_with("d/out/")
+            let last = if deaf { [] } else { s.sent.filter { l => l.0 == key } }
+            if !deaf { s.sent = s.sent.filter { l => l.0 != key } }
+            (deaf, last)
+        }
+        // At the last moment.
+        for (k, body) in last { ingest.FlushStore.put(k, body)? }
+        if deaf { fail storage.Error { kind: .Transient, text: "the store is down" } }
+        ingest.FlushStore.settle(key)?
+    }
+    ..
+}
+
+fn land(state: std.sync.Shared<std.sync.Mutex<OnTheWay>>) needs { storage.Storage } fails { storage.Error } {
+    for (key, body) in state.with_mutex({ s => s.sent.clone() }) { storage.Storage.write(.Hot, key, body)? }
+}
+
+test "an upload whose answer was lost does not arrive after its run is settled" {
+    provide { std.sys.Host, duckdb.Native, std.tasks.PoolTasks, std.Log.Null, storage.NameTime.Live, ingest.FlushEvents.Ignore, arc_metrics.Metrics.Live } {
+        let tmp = std.test.TempDir.with_prefix("arc-cq-")?
+        defer tmp.close() ?? ()
+        let db = query.open_database(query.Settings { max_connections: 2, memory_limit: "1GB", thread_count: 2, temp_directory: "${tmp.path()}/spill", directories: [tmp.path().clone()] })?
+        defer duckdb.close(db)
+        // It is settled by the next start, by the next run, or by a start that does not know the run.
+        for i in 0..3 {
+            let counts = i < 2
+            let root = "${tmp.path()}/$i"
+            let file = "$root.db"
+            let state = std.sync.Shared.new_mutex(OnTheWay { lose: true, deaf: false, sent: [] })
+            defer state.release_mutex()
+            make_source(db, root)?
+            provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), query.Anchors.Stored(false), compaction.OpenJobs.None, compaction.Readers.None, lifecycle.Aggregations.DuckDb(db), ingest.FlushStore.Hot, LateUploads(state), ingest.Schemas.Live(true), wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}) } {
+                provide { sql.sqlite.Open(file, readers: 1, busy_ms: 1000) } { make_definition("out")? }
+                let older = std.sys.Fs.read(file)?
+                provide { sql.sqlite.Open(file, readers: 1, busy_ms: 1000), compaction.OpenJobs.Live, compaction.FileLocks.Live(""), lifecycle.RunSlots.Live, lifecycle.Writers.None, lifecycle.RowSink.InStorage(file) } {
+                    assert run_window().contains("no answer") && seen() == "0 of 0, 3 staged, end 1"
+                    if i == 1 {
+                        state.with_mutex { mut s => { s.lose = false; s.deaf = true } }
+                        assert run_window().contains("do not show yet") && seen() == "0 of 0, 3 staged, end 1"
+                        state.with_mutex { mut s => s.deaf = false }
+                        assert run_window() == "start_time must be before end_time" && seen() == "2 of 2, 0 staged, end 0"
+                    }
+                }
+                assert state.with_mutex({ s => s.sent.len() }) == if i == 1 { 0 } else { 1 }
+                // An older SQLite file is back, which does not know the run.
+                if !counts { std.sys.Fs.write(file, older)? }
+                if i != 1 { provide { compaction.OpenJobs.Live } {
+                    // While the store cannot say that the upload has ended, nothing is decided, and nothing shows.
+                    state.with_mutex { mut s => { s.lose = false; s.deaf = true } }
+                    assert lifecycle.finish_left_runs(file) == ""
+                    provide { sql.sqlite.Open(file, readers: 1, busy_ms: 1000) } { assert seen() == if counts { "0 of 0, 3 staged, end 1" } else { "0 of 0, 3 staged, start 0" } }
+                    state.with_mutex { mut s => s.deaf = false }
+                    assert lifecycle.finish_left_runs(file) == ""
+                    provide { sql.sqlite.Open(file, readers: 1, busy_ms: 1000) } { assert seen() == if counts { "2 of 2, 0 staged, end 0" } else { "0 of 0, 0 staged, start 0" } }
+                } }
+                // The rows are deleted, and then the old upload would arrive.
+                for k in storage.Storage.list_keys(.Hot, "d/out/")? { storage.Storage.delete(.Hot, k)? }
+                land(state)?
+                assert files_under("d/out/") == 0
+            }
+        }
+    }
+}
