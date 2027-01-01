@@ -277,3 +277,146 @@ priv fn schema_types(d: [u8], all: bool) -> Vec<SchemaColumn> fails { Damaged } 
     }
     out
 }
+
+/// A signed number with up to 64 bits.
+priv fn Compact.long(mut c: Compact, d: [u8]) -> i64 fails { Damaged } {
+    let v = c.varint(d)?
+    let half = (v >> 1).to_i64()
+    if v & 1 == 0 { half } else { -half - 1 }
+}
+
+/// How many rows a file has, and the newest `time` in it.
+@derive(Eq, Show)
+struct RowsAndNewest {
+    rows: i64
+    /// In microseconds since 1970, rounded down. `None` when the footer does not tell it for certain: then somebody has to
+    /// read the column. Also without a single row.
+    newest_us: Option<i64>
+}
+
+/// `None` when the footer is damaged.
+fn footer_rows(footer: [u8]) -> Option<RowsAndNewest> { match try rows_and_newest(footer) { .Ok(r) => .Some(r), .Err(_) => .None } }
+
+/// Whoever deletes old files goes by this time, so one that is too early would delete rows that are still wanted.
+priv fn rows_and_newest(d: [u8]) -> RowsAndNewest fails { Damaged } {
+    let times = [e.clone() for e in top_elements(d)? if fold_name(e.name) == "time"]
+    let c = Compact {}
+    let last: i64 = 0
+    let rows: i64 = -1
+    let in_groups: i64 = 0
+    let newest: Option<i64> = .None
+    let certain = times.len() == 1
+    loop {
+        let t = c.field(d, mut last)?
+        if t == 0 { break }
+        if last == 3 && t == 6 { rows = c.long(d)?; continue }
+        if last != 4 || t != T_LIST { c.skip(d, t, false, 0)?; continue }
+        let (n, of) = c.list(d)?
+        if n > 0 && of != T_STRUCT { fail Damaged {} }
+        for _ in 0..n {
+            let g = c.row_group(d)?
+            if g.rows < 0 { fail Damaged {} }
+            in_groups = in_groups.checked_add(g.rows) ?? fail Damaged {}
+            if g.rows == 0 { continue }
+            match g.newest { .Some(v) if g.times == 1 => newest = .Some(std.num.max(v, newest ?? v)), _ => certain = false }
+        }
+    }
+    if rows < 0 || rows != in_groups { fail Damaged {} }
+    if !certain { return RowsAndNewest { rows, newest_us: .None } }
+    RowsAndNewest { rows, newest_us: match newest { .Some(v) => times[0].micros(v), .None => .None } }
+}
+
+/// A value of this column in microseconds. `None` when DuckDB does not read the column as a time.
+priv fn Element.micros(e: Element, v: i64) -> Option<i64> {
+    if e.children > 0 || e.repeated { return .None }
+    match e.fixed()? {
+        .Date32 => if e.physical == 1 { .Some(v.saturating_mul(86_400_000_000)) } else { .None },
+        .Timestamp { unit, .. } => if e.physical != 2 { .None } else { .Some(match unit {
+            .Second => v.saturating_mul(1_000_000),
+            .Millisecond => v.saturating_mul(1000),
+            .Microsecond => v,
+            .Nanosecond => v.div_floor(1000),
+        }) },
+        _ => .None,
+    }
+}
+
+/// Of a row group: its rows, its columns named `time`, and the largest value of the last one.
+priv struct RowGroup { rows: i64 = -1, times: u64 = 0, newest: Option<i64> = .None }
+
+priv fn Compact.row_group(mut c: Compact, d: [u8]) -> RowGroup fails { Damaged } {
+    let g = RowGroup {}
+    let last: i64 = 0
+    loop {
+        let t = c.field(d, mut last)?
+        if t == 0 { return g }
+        if last == 3 && t == 6 { g.rows = c.long(d)?; continue }
+        if last != 1 || t != T_LIST { c.skip(d, t, false, 0)?; continue }
+        let (n, of) = c.list(d)?
+        if n > 0 && of != T_STRUCT { fail Damaged {} }
+        for _ in 0..n {
+            let chunk: i64 = 0
+            loop {
+                let f = c.field(d, mut chunk)?
+                if f == 0 { break }
+                if chunk == 3 && f == T_STRUCT { c.column(d, mut g)? } else { c.skip(d, f, false, 0)? }
+            }
+        }
+    }
+}
+
+/// What the footer says of one column in one row group.
+priv fn Compact.column(mut c: Compact, d: [u8], mut g: RowGroup) fails { Damaged } {
+    let last: i64 = 0
+    let is_time = false
+    let physical: i64 = -1
+    let largest: Option<i64> = .None
+    loop {
+        let t = c.field(d, mut last)?
+        if t == 0 { break }
+        if last == 1 && t == 5 { physical = c.int(d)? }
+        else if last == 3 && t == T_LIST {
+            let (n, of) = c.list(d)?
+            if n > 0 && of != 8 { fail Damaged {} }
+            for i in 0..n {
+                let name = c.text(d)?
+                is_time = n == 1 && i == 0 && fold_name(std.text.from_utf8_lossy(name)) == "time"
+            }
+        }
+        else if last == 12 && t == T_STRUCT { largest = c.largest(d, physical)? }
+        else { c.skip(d, t, false, 0)? }
+    }
+    if is_time { g.times += 1; g.newest = largest }
+}
+
+priv fn Compact.text(mut c: Compact, d: [u8]) -> Vec<u8> fails { Damaged } {
+    let n = c.varint(d)?
+    let from = c.at
+    c.skip_bytes(d, n)?
+    d[from..from + n].to_vec()
+}
+
+/// `max_value` of a column's statistics, when it is an INT32 or INT64 and not only a bound. The older field `max` is left
+/// out, because its order was never defined.
+priv fn Compact.largest(mut c: Compact, d: [u8], physical: i64) -> Option<i64> fails { Damaged } {
+    let last: i64 = 0
+    let out: Option<i64> = .None
+    let exact = true
+    loop {
+        let t = c.field(d, mut last)?
+        if t == 0 { return if exact { out } else { .None } }
+        if last == 7 && t <= 2 { exact = t == 1; continue }
+        if last != 5 || t != 8 { c.skip(d, t, false, 0)?; continue }
+        let b = c.text(d)?
+        if physical == 2 && b.len() == 8 || physical == 1 && b.len() == 4 { out = .Some(little_endian(b)) }
+    }
+}
+
+/// A signed number whose lowest byte comes first.
+priv fn little_endian(b: [u8]) -> i64 {
+    let n = b.len()
+    let v = b[n - 1].to_i64()
+    if v > 127 { v -= 256 }
+    for i: u64 in 1..n { v = v * 256 + b[n - 1 - i].to_i64() }
+    v
+}
