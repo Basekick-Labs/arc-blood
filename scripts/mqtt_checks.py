@@ -93,7 +93,14 @@ class Probe:
         return self.stored(id) == list(want)
 
     def logged(self, text):
+        """Lines so far. A task of its own writes the log, so a status or a stored message can come before a line that is older."""
         return sum(text in x for x in self.lines)
+
+    def told(self, text, n=1):
+        """Whether the log gets `n` lines with `text`, and no more."""
+        self.wait(lambda: self.logged(text) >= n)
+        time.sleep(0.2)
+        return self.logged(text) == n
 
     def quit(self):
         self.p.stdin.close()
@@ -173,10 +180,10 @@ def holding():
     time.sleep(5)
     s = p.status("a")
     ok("the connection stays meanwhile", "Connected" in s and "reconnects=0" in s and p.stored() == [], s)
-    ok("one line in the log for it", p.logged("is tried again") == 1, p.lines)
+    ok("one line in the log for it", p.told("is tried again"), p.lines)
     p.flag("full", False)
     ok("then each is stored once and in order", p.got("first", "second"), p.stored())
-    ok("one line when it goes on", p.logged("are stored again") == 1, p.lines)
+    ok("one line when it goes on", p.told("are stored again"), p.lines)
 
     # One waits with more than half of the room, so the second does not fit: it goes back to the broker.
     p.flag("full")
@@ -189,7 +196,12 @@ def holding():
     ok("and comes again", p.wait(lambda: p.stored("b") == ["B" * 100] and p.stored("a")[-1] == "A" * 100, 30), p.stored())
 
     # One of which a part is stored stays all the same: with a repetition that part would come again.
-    n, before = p.logged("too many messages wait"), p.status("b").split("reconnects=")[1].split()[0]
+    before = p.until("b", "Connected").split("reconnects=")[1].split()[0]
+    # Lines are written in order, so when this one is there, all that was said before it is there too.
+    p.up("mark", b, "mark/#")
+    ok("the log comes after the status", p.wait(lambda: any("MQTT subscription connected" in x and '"subscription":"mark"' in x for x in p.lines)), p.lines)
+    p.order("stop mark")
+    n = p.logged("too many messages wait")
     p.flag("full")
     b.publish("a/x", "A" * 100)
     p.until("a", "waiting=[the buffer")
@@ -300,7 +312,7 @@ def reconnecting():
     b.start()
     s = p.until("yes", "Connected")
     ok("until the broker is there", "Connected error=[]" in s, s)
-    ok("with one line in the log for all attempts", p.logged("MQTT connection failed") == 3, p.lines)
+    ok("with one line in the log for all attempts", p.told("MQTT connection failed", 3), p.lines)
     for hard in (False, True):
         b.stop(hard)
         s = p.until("yes", "Trying")
@@ -357,8 +369,9 @@ def secured():
         p.begin(name, b, "t/#", url=url, roots=roots)
         s = p.until(name, "Ended")
         ok(f"TLS, {name}: refused with the reason", "Ended error=[" in s and "error=[]" not in s and why in s, s)
-    ok("no password in what it logs", p.logged("secret99") == 0 and p.logged("pa ss") == 0, p.lines)
     ok("the end", p.quit(), p.lines[-3:])
+    # Now the whole log is there.
+    ok("no password in what it logs", p.logged("TLS") + p.logged("MQTT") > 0 and p.logged("secret99") == 0 and p.logged("pa ss") == 0, p.lines)
 
 
 def accidents():
@@ -397,7 +410,7 @@ def accidents():
     ok("its connection is closed", True)
     b.accept(session=0)
     s = p.until("b", "Connected")
-    ok("but it is when the broker has no session", "waiting=[]" in s and "failed=1" in s and p.logged("has lost its session") == 1, s)
+    ok("but it is when the broker has no session", "waiting=[]" in s and "failed=1" in s and p.told("has lost its session"), s)
 
     # Its connection ends during the first attempt to store it, and there is no room for those that wait.
     p.flag("slower")
@@ -724,7 +737,7 @@ def away():
     b.publish("left/x", *[str(i) for i in range(50)])
     ok("messages for a topic that was removed do not hold up the others", p.got(*[str(i) for i in range(50)]), len(p.stored()))
     s = p.until("less", "failed=60")
-    ok("they count as failed", "failed=60" in s and p.logged("does not have this topic") == 1, s)
+    ok("they count as failed", "failed=60" in s and p.told("does not have this topic"), s)
     p.quit()
 
     # Somebody stops it while a message is being written, and then the server stops.
