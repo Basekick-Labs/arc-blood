@@ -34,8 +34,8 @@ It rewrites the parts between the markers, and puts the full lists into `target/
 | 19 | **Cache for files on S3**, `query.enable_s3_cache` | no effect, and the start says so: DuckDB's own cache, which both have, does this work. What is missing is a cache with a limit of its own in size and time ([spec](spec/query.md)) | not planned |
 | 20 | **Looking into the process**: `/api/v1/debug/memstats`, `/free-os-memory`, and pprof with `ARC_DEBUG_PPROF` | 404. What DuckDB uses is in `/api/v1/debug/duckdb-memory`, and how much the process holds in `/metrics`. Missing is what DuckDB has freed and its allocator keeps (Linux), and resident memory by kind; the rest is about Go's runtime ([spec](spec/core.md)) | nobody |
 | 22 | **Parquet**: pages of version 2, page index, no statistics | version 1 is written, and the start says so when one of them is set. Readers do not notice | nobody: needs Blood's `parquet` |
-| 23 | **Imports at the same time**: `ingest.import_write_concurrency` = 0, the default | one import at a time. Go Arc takes the number from memory and cores. The start says so | nobody |
-| 24 | **Results with UNION, BIGNUM or GEOMETRY** | 501; Go Arc gives GEOMETRY as base64 | nobody |
+| 23 | **Imports at the same time**: `ingest.import_write_concurrency` = 0, the default | one import at a time. Go Arc takes the number from memory and cores. The start says so | imports: memory of one import first, then the default |
+| 24 | **Results with UNION** | 501 that says to cast it | nobody |
 
 Smaller ones. Nobody is at them:
 

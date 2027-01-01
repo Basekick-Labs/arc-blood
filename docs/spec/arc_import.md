@@ -262,7 +262,27 @@ in MB while 8 connections write with the log off and at most 100 MB wait ([inges
 | 16 | 1091 | 377, 378 | 343, 344 |
 | 32, glibc's default | 1101 | not measured | not measured |
 
-The speed of the writes does not depend on it. Giving free memory back once a second instead (`malloc_trim`) stops the server for 15 to 50 ms each time, and helps less.
+The speed of the writes does not depend on it. Giving free memory back once a second instead (`malloc_trim`) stops the server for 15 to 50 ms each time, and helps less. That was during
+writes, with glibc's own number of heaps.
+
+**After large imports** it is different: nearly all that the server keeps then is free. After five imports of a Parquet file of 12 MB, 300,000 rows
+and 300 text columns it had 2.5 GB, of which 0.2 GB were in use. So on Linux with glibc the server calls `malloc_trim` 2 seconds after
+the last import of an upload of 1 MB or more, and every 10 seconds while such imports run. The log has a line of level debug for each call. A
+call takes up to 235 ms and goes from heap to heap, so a write waits only for its own. Writes beside five imports of each of three files, on 4 processors, two runs:
+
+| Writes | Around a call: 99 %, most | At other times: 99 %, most |
+|---|---|---|
+| 50 rows of line protocol | 3 to 6 ms, 95 ms | 3 to 5 ms, 287 ms |
+| 5,000 rows of MessagePack | 10 to 62 ms, 92 ms | 7 to 20 ms, 267 ms |
+
+Not in the table: in one of the runs, beside a Parquet file of 313 MB, some writes of both kinds took one second, around a call and at other times. The other run had
+none. The cause is open.
+On macOS nothing is given back, and the process stays at its highest size.
+
+Three clients that upload 313 MB of Parquet, 275 MB of CSV and the 12 MB file in turn, one import at a time, 60 seconds in a container of 8 GB,
+three runs each: the peak went from 4.7 to 5.4 GB before to 3.0 to 3.5 GB, with 18 or 19 imports in both. About half of that comes from two other things: the
+buffer of an upload grows to its size in a few steps and leaves less behind, and the body of a Parquet upload is dropped when its reader has
+the file. It stays while the reader shares the memory with others, since the file may have to be read again alone.
 
 With 1 GB of memory imports get 102 MB for DuckDB; a file that needs more is answered with 413.
 
