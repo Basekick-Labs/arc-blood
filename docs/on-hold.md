@@ -91,7 +91,7 @@ The branch `hold/azure-queries` (commit ad946bec, from main at b348d542, not kep
 
 ### Azure as the cold store
 
-`tiered_storage.cold.backend = azure` in Go Arc, with its own settings `tiered_storage.cold.azure_*`. Today every cold store stops the start (`tiered_storage.cold.enabled`), so this waits for the cold store on S3, [#260](https://github.com/Basekick-Labs/arc-blood/pull/260), and for the steps above.
+`tiered_storage.cold.backend = azure` in Go Arc, with its own settings `tiered_storage.cold.azure_*`. Today every cold store stops the start while tiering is on (`tiered_storage.cold.enabled`), so this waits for the cold store on S3, [#260](https://github.com/Basekick-Labs/arc-blood/pull/260), and for the steps above.
 
 `pkg/tiering` only calls `storage.Storage`; what means S3 is the store, its keys and DuckDB's secret. Tiering needs from a store ([spec/tiering.md](spec/tiering.md)):
 - writes on a condition (`write_if`, `read_version`), for the file that says which server owns the store, and for the lists of moved files. A 409 or 412 must never pass for success
