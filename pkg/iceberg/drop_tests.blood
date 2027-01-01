@@ -221,7 +221,7 @@ test "tables that cannot be read do not hold up a drop, and do not come back" {
         // Nothing in it says what it is.
         for name in names(s.home("bad"), SUFFIX)? { write_file(s.home("bad"), name, "{")? }
         let b = begin_drop(s, .None, "one")
-        assert b.durable && b.problems == ["bad: its metadata cannot be read"]
+        assert b.durable && b.problems == ["bad: not all of its metadata can be read"]
         assert recorded(s.home("bad").ident)? == [""]
         for t in ["old", "lost", "newer", "fine"] { assert recorded(s.home(t).ident)? == [A] }
         let e = resume_drop(s, "one", false)
@@ -234,7 +234,9 @@ test "tables that cannot be read do not hold up a drop, and do not come back" {
         for t in ["cpu", "mem"] { make(s, t, A)? }
         provide { Unreadable("cpu/metadata/v1$SUFFIX") } {
             let b = begin_drop(s, .None, "one")
-            assert b.durable && rows_in(.Auto, s.space)?.is_empty() && recorded(s.home("mem").ident)? == [A]
+            assert b.durable && b.problems.len() == 1 && rows_in(.Auto, s.space)?.is_empty() && recorded(s.home("mem").ident)? == [A]
+            // The older version says one, and it may not be the only one.
+            assert recorded(s.home("cpu").ident)? == ["", A]
             let e = resume_drop(s, "one", false)
             assert !e.complete && e.problems.len() == 1 && names(s.home("mem"), "")?.is_empty() && names(s.home("cpu"), SUFFIX)? == ["v1$SUFFIX"]
             assert resume_drop(s, "one", true).complete && drops()?.is_empty()
@@ -245,6 +247,47 @@ test "tables that cannot be read do not hold up a drop, and do not come back" {
 priv fn properties(space: str) -> u64 needs { sql.Db } fails { sql.Error } {
     let .Rows { rows } = sql.Db.run(.Auto, .Query, "SELECT 1 FROM iceberg_namespace_properties WHERE namespace = ?", [sql.text(space)], 0)? else { fail sql.Error.Internal }
     rows.items.len()
+}
+
+/// The catalog fails from the second look at the drops on.
+priv layer OnceOnly(move asked: std.sync.Shared<std.sync.Atomic<u64>>): sql.Db needs { sql.Db } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, q: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if q.starts_with("SELECT 1 FROM arc_iceberg_drops") && count(asked) > 1 { fail sql.Error.Busy }
+        sql.Db.run(tx, kind, q, params, stmt_id)?
+    }
+    ..
+}
+
+test "only a drop takes a hint back, and only what it knows goes after a restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } {
+        create_catalog()?
+        let s = space_of("a")
+        for t in ["cpu", "mem"] { make(s, t, A)? }
+        let (h, at) = (s.home("cpu"), catalog_row(s.home("cpu").ident)? ?? "")
+        let asked = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move asked)
+        provide { OnceOnly(asked.share()) } { assert (try publish(h, 1, "x", at)) is .Err(.Store { .. }) }
+        assert read_there(h, HINT)? == .Some([49])
+        // The disk fails at the begin only, and the process dies: the table goes all the same.
+        provide { Unreadable(".json") } { let b = begin_drop(s, .None, "one"); assert b.durable && b.problems.len() == 2 }
+        assert recorded(h.ident)? == [""]
+        // A directory that came later: the record does not know it.
+        storage.Storage.write(.Hot, "${s.dir}/new/metadata/x-m0.avro", [1])?
+        write_file(h, HINT, "1")?
+        provide { Unreadable(HINT) } { assert resume_drop(s, "one", false).complete }
+        assert files_of(s)? == "${s.dir}/new/metadata/x-m0.avro"
+        // A uuid that is none does not stop the record.
+        let t = space_of("b")
+        make(t, "cpu", A)?
+        for name in names(t.home("cpu"), SUFFIX)? { write_file(t.home("cpu"), name, "{\"table-uuid\":\"${A}${A}${A}${A}\"}")? }
+        assert begin_drop(t, .None, "b").durable && recorded(t.home("cpu").ident)? == [""]
+        // A row in another spelling of the database: its hint stays, because the directory is not ours.
+        let other = Space { space: "arc_C", store: .Hot, root: "/data/", dir: "wh/arc_C.db" }
+        storage.Storage.write(.Hot, "wh/arc_C.db/cpu/metadata/$HINT", [49])?
+        let _ = sql.exec("INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name, metadata_location) VALUES ('arc', 'arc_C', 'cpu', 'x')", [])?
+        provide { Folded() } { assert begin_drop(other, .None, "c").durable }
+        assert read_there(other.home("cpu"), HINT)? == .Some([49])
+    }
 }
 
 /// Setting a pragma does nothing: another drop has changed it back.
@@ -296,7 +339,7 @@ test "what happens between the steps of a drop" {
         assert begin_drop(moved, .None, "three").durable
         provide { Stuck("new/arc_a.db/cpu/metadata/v1$SUFFIX") } {
             let b = begin_drop(s, .None, "four")
-            assert b.durable && b.problems.len() == 1 && drops()? == [Drop { space: "arc_a", id: "four", dir: s.dir.clone() }]
+            assert b.durable && b.problems.len() == 2 && b.problems[1].contains(moved.dir) && drops()? == [Drop { space: "arc_a", id: "four", dir: s.dir.clone() }]
         }
         assert end_drop(s, "four").complete
         // A pass publishes at the same moment.

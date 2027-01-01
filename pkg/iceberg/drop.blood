@@ -10,7 +10,7 @@ namespace iceberg
 pub struct Space { pub space: str, pub store: storage.StoreId, pub root: str, pub dir: str }
 
 /// A table that is there: the version that the catalog names, None without a row, and the `table-uuid` of that version and
-/// of the published one, or of all that are published. "" when there is metadata and none of it says one.
+/// of the published one, or of all that are published. With "" among them not all are known: metadata could not be read, or says none.
 pub struct Seen { table: str, at: Option<str>, uuids: Vec<str> }
 
 /// `durable`: the catalog says for certain that the tables are dropped. Otherwise no file was touched, and the caller lets
@@ -25,6 +25,8 @@ pub struct Ended { pub complete: bool, pub problems: Vec<str> }
 pub struct Drop { pub space: str, pub id: str, pub dir: str }
 
 const MOST_LOOKS: u64 = 5
+/// Longer is no uuid, and it must not stop the record of the other tables.
+const LONGEST_UUID: u64 = 128
 
 fn Space.home(s: Space, table: str) -> Home { Home { ident: Ident { space: s.space.clone(), table: table.clone() }, store: s.store, root: s.root.clone(), dir: "${s.dir}/$table" } }
 
@@ -55,7 +57,7 @@ fn uuid_in(h: Home, name: str) -> Option<str> needs { storage.Storage } fails { 
     if text.len() > MAX_METADATA_BYTES || value_count(text) > MAX_VALUES { return .None }
     let v: Option<std.json.Value> = try std.json.decode<std.json.Value>(text)
     let .Some(.Object { keys, values }) = v else { return .None }
-    for i: u64 in 0..keys.len() { if keys[i] == "table-uuid" && values[i] is .Str { value } && !value.is_empty() { return .Some(value.clone()) } }
+    for i: u64 in 0..keys.len() { if keys[i] == "table-uuid" && values[i] is .Str { value } && !value.is_empty() && value.len() <= LONGEST_UUID { return .Some(value.clone()) } }
     .None
 }
 
@@ -93,21 +95,25 @@ fn uuids_of(h: Home, at: Option<str>) -> Vec<str> needs { storage.Storage } {
     if at is .Some(at) { names.push(name_at_end(at)) }
     let hint: Option<str> = try hinted(h)
     if hint is .Some(name) { names.push(name.clone()) }
-    add_uuids(h, names, mut out)
-    if !out.is_empty() { return out }
+    let all_read = add_uuids(h, names, mut out) && hint.is_some()
+    if all_read && !out.is_empty() { return out }
     let files = match try storage.Storage.list_level(h.store, "${h.dir}/metadata/") { .Ok(l) => l.files.clone(), .Err(_) => return [""] }
-    add_uuids(h, [f.clone() for f in files if f.starts_with("v")], mut out)
-    if out.is_empty() && files.any({ f => f.ends_with(SUFFIX) }) { out.push("") }
+    all_read = add_uuids(h, [f.clone() for f in files if f.starts_with("v")], mut out) && all_read
+    if !all_read || (out.is_empty() && files.any({ f => f.ends_with(SUFFIX) })) { out.push("") }
     out
 }
 
-fn add_uuids(h: Home, names: [str], mut out: Vec<str>) needs { storage.Storage } {
+/// False when the disk did not give one of them to read.
+fn add_uuids(h: Home, names: [str], mut out: Vec<str>) -> bool needs { storage.Storage } {
+    let all_read = true
     for name in names {
         // Only what a version is called: the rest could be no key.
         if version_of(name) is .None { continue }
         let id: Option<Option<str>> = try uuid_in(h, name)
+        if id is .None { all_read = false }
         if id is .Some(.Some(id)) && !out.any({ u => u == id }) { out.push(id.clone()) }
     }
+    all_read
 }
 
 /// Writes down the drop and deletes the rows, when they are still what `seen` says.
@@ -178,7 +184,9 @@ pub fn begin_drop(s: Space, seen: Option<Vec<Seen>>, id: str) -> Begun needs { s
         let before = drop_of(s.space) catch { e => fail sql_trouble(e) }
         if before is .Some(d) && d.dir != s.dir {
             let old = Space { space: s.space.clone(), store: s.store, root: s.root.clone(), dir: d.dir.clone() }
-            for why in resume_drop(old, d.id, true).problems { out.problems.push(why.clone()) }
+            let e = resume_drop(old, d.id, true)
+            for why in e.problems { out.problems.push(why.clone()) }
+            if !e.complete { out.problems.push("what is left in ${d.dir} stays there") }
         }
         let now = match seen { .Some(v) => v.clone(), .None => look(s)? }
         let written = write_down(s, now, id) catch { e => fail sql_trouble(e) }
@@ -191,12 +199,10 @@ pub fn begin_drop(s: Space, seen: Option<Vec<Seen>>, id: str) -> Begun needs { s
         out.durable = true
         // The rest is slow and can wait. Without a hint a reader finds no table.
         for t in now {
-            if t.uuids.any({ u => u == "" }) { out.problems.push("${t.table}: its metadata cannot be read") }
-            let key = "${s.dir}/${t.table}/metadata/$HINT"
-            // A row can have a name that is no directory.
-            let fits: Option<()> = try storage.validate_key(key)
-            if fits is .None { continue }
-            storage.Storage.delete(s.store, key) catch { e => out.problems.push("${t.table}: ${e.text}") }
+            if t.uuids.any({ u => u == "" }) { out.problems.push("${t.table}: not all of its metadata can be read") }
+            // No metadata, or a row whose name is no directory, or one in another spelling.
+            if t.uuids.is_empty() { continue }
+            storage.Storage.delete(s.store, "${s.dir}/${t.table}/metadata/$HINT") catch { e => out.problems.push("${t.table}: ${e.text}") }
         }
     }
     if done is .Err(e) { out.problems.push(e.text()) }
@@ -276,9 +282,10 @@ fn forget(space: str, id: str) needs { sql.Db } fails { sql.Error } {
 }
 
 /// Removes the hint, then the versions, then the manifests. With `known` only what belongs to a table with one of these
-/// uuids; when one is "", that is also what says none. Returns how many files are left with which a reader or a pass could still find the table.
+/// uuids, or all when one is "". Returns how many files are left with which a reader or a pass could still find the table.
 fn remove_table(h: Home, known: Option<Vec<str>>, last: bool, mut problems: Vec<str>) -> u64 needs { storage.Storage } fails { Trouble } {
     let base = "${h.dir}/metadata/"
+    if known is .Some(ids) && ids.is_empty() { return 0 }
     let files = (storage.Storage.list_level(h.store, base) catch { e => fail store_trouble(e) }).files
     let versions: Vec<str> = []
     let stay: Vec<str> = []
@@ -296,7 +303,7 @@ fn remove_table(h: Home, known: Option<Vec<str>>, last: bool, mut problems: Vec<
                 },
             }
             let of = id ?? ""
-            let ours = ids.any({ u => u == of })
+            let ours = ids.any({ u => u == of || u == "" })
             if !ours {
                 problems.push("${h.ident.table}: $name ${if id is .Some(_) { "belongs to another table" } else { "cannot be read" }}, and it stays")
                 stay.push(name.clone())
@@ -305,7 +312,7 @@ fn remove_table(h: Home, known: Option<Vec<str>>, last: bool, mut problems: Vec<
         }
         versions.push(name.clone())
     }
-    let named = hinted(h)?
+    let named = if stay.is_empty() { "" } else { hinted(h) catch { e => if last { "" } else { fail e } } }
     // The hint stays with a version that stays.
     if files.any({ f => f == HINT }) && (stay.is_empty() || !stay.any({ n => n == named })) {
         storage.Storage.delete(h.store, "$base$HINT") catch { e => fail store_trouble(e) }
