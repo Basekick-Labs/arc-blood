@@ -1,0 +1,176 @@
+/// Types of columns whose files are in the cold store.
+namespace ingest
+
+priv shareable service Shelf {
+    fn files() -> ColdFiles;
+    fn set(f: ColdFiles);
+    /// After that many more questions the files are these.
+    fn later(questions: u64, f: ColdFiles);
+}
+
+priv struct Shelved { now: ColdFiles, left: u64 = 0, next: Option<ColdFiles> = .None }
+
+priv fn new_shelf() -> std.sync.Shared<std.sync.Mutex<Shelved>> { std.sync.Shared.new_mutex(Shelved { now: ColdFiles {} }) }
+
+priv layer Shelf.Mem: Shelf {
+    let s: std.sync.Shared<std.sync.Mutex<Shelved>> = new_shelf()
+    fn files() -> ColdFiles {
+        s.with_mutex { mut x =>
+            if x.next is .Some(n) { if x.left == 0 { x.now = n.clone(); x.next = .None } else { x.left -= 1 } }
+            x.now.clone()
+        }
+    }
+    fn set(f: ColdFiles) { s.with_mutex { mut x => x.now = f.clone() } }
+    fn later(questions: u64, f: ColdFiles) { s.with_mutex { mut x => { x.left = questions; x.next = .Some(f.clone()) } } }
+}
+
+priv layer ColdTypes.OfShelf: ColdTypes needs { Shelf } { fn of(_database: str, _measurement: str) -> ColdFiles { Shelf.files() } }
+
+/// `files` with one more, as whoever moves it records it.
+priv fn shelve(files: ColdFiles, key: str) -> ColdFiles needs { storage.Storage } fails { storage.Error, std.NotFound } {
+    let .Columns(types) = file_types(.Hot, key)? else { fail std.NotFound {} }
+    let out = files.clone()
+    let at: Option<u64> = .None
+    for i in 0..out.schemas.len() { if out.schemas[i] == types { at = .Some(i) } }
+    if at is .None { at = .Some(out.schemas.len()); out.schemas.push(move types) }
+    out.files.push(ColdFile { key: key.clone(), schema: at })
+    out.changes += 1
+    out
+}
+
+priv fn listed_types(t: FileTypes) -> str {
+    let out: Vec<str> = []
+    for i in 0..t.columns.len() { out.push("${t.columns[i].name} ${type_text(t.columns[i].data_type)} ${t.keys[i]}") }
+    "${t.files} files${if t.unsure { ", unsure" } else { "" }}: ${std.text.join(out, ", ")}"
+}
+
+priv const MILLIS: arrow.DataType = .Timestamp { unit: .Millisecond, timezone: .None }
+
+test "a type has one text, and the text gives the type" {
+    let types: Vec<arrow.DataType> = [.Decimal128 { precision: 38, scale: 10 }, .Decimal128 { precision: 5, scale: -3 }, .Decimal128 { precision: 255, scale: 127 }, MILLIS.clone(), utc_micros()]
+    for t in PLAIN_TYPES { types.push(t.clone()) }
+    let seen: Vec<str> = []
+    for t in types {
+        let text = type_text(t)
+        assert type_of_text(text) == .Some(t.clone()) && !seen.contains(text)
+        seen.push(text)
+    }
+    assert type_text(MILLIS) == "timestamp_ms" && type_text(utc_micros()) == "timestamp_us_utc" && type_text(types[0]) == "decimal(38,10)"
+    for bad in ["", "INT64", "decimal(5)", "decimal(05,1)", "decimal(256,0)", "decimal(5,128)", "decimal(5,1", "decimal(5,1,1)", "decimal(a,1)", "timestamp_us_cet"] { assert type_of_text(bad) is .None }
+}
+
+test "file_types tells a missing file from a damaged one" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }, storage.LocalStore { id: .Cold, path: "/c" }]) } {
+        store_types("db/cpu/2023/11/14/x_daily.parquet", [column("time", utc_micros()), column("v", .Int64), column("V", .Date32), column("a", .Utf8)], false)?
+        assert file_types(.Hot, "db/cpu/2023/11/14/x_daily.parquet")? == .Columns([("V", "date"), ("a", "string"), ("v", "int64")])
+        assert file_types(.Cold, "db/cpu/2023/11/14/x_daily.parquet")? == .Missing
+        storage.Storage.write(.Cold, "db/cpu/2023/11/14/x_daily.parquet", b"PAR1 but not more")?
+        assert file_types(.Cold, "db/cpu/2023/11/14/x_daily.parquet")? == .Damaged
+    }
+}
+
+/// Two measurements: in `1m` the names of daily files sort below those of hours.
+priv const PLACES: [str; 6] = ["2023/11/14/1m_20231114_1_daily.parquet", "2023/11/14/22/1m_a.parquet", "2023/11/14/23/1m_b.parquet", "2023/11/15/1m_20231115_2_daily.parquet", "2023/12/01/1m_20231201_3_daily.parquet", "2024/01/01/00/1m_c.parquet"]
+
+test "which files are in the cold store makes no difference to the types" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, Shelf.Mem, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]) } { provide { FlushStore.Hot, ColdTypes.OfShelf } { provide { FlushStore.AndCold } {
+        let time = column("time", utc_micros())
+        let sets: Vec<Vec<SchemaColumn>> = [
+            [time.clone(), column("v", .Date32), column("w", .Int64)],
+            [time.clone(), column("v", MILLIS.clone()), column("x", .Utf8)],
+            [time.clone(), column("V", .Int64), column("w", .Decimal128 { precision: 9, scale: 2 })],
+            [time.clone(), column("v", .Date32), column("w", .Int64)],
+            [time.clone(), column("v", .Utf8), column("y", .Boolean)],
+            [time.clone(), column("v", .Int64), column("w", .Float64)],
+        ]
+        let keys: Vec<str> = ["db/1m/$p" for p in PLACES]
+        for i in 0..keys.len() { store_types(keys[i], sets[i], false)? }
+        let (fixed, all) = (listed_types(FlushStore.types("db", "1m", false, [])?), listed_types(FlushStore.types("db", "1m", true, [])?))
+        assert fixed == "6 files: v date ${keys[3]}, w decimal(9,2) ${keys[2]}, v timestamp_ms ${keys[1]}"
+        for moved: u64 in 1..64 {
+            let cold = ColdFiles {}
+            // From the oldest on or from the newest on.
+            for n in 0..keys.len() {
+                let i = if moved % 2 == 0 { n } else { keys.len() - 1 - n }
+                if moved >> i & 1 == 1 { cold = shelve(cold, keys[i])? }
+            }
+            for f in cold.files { storage.Storage.delete(.Hot, f.key)? }
+            Shelf.set(cold)
+            assert listed_types(FlushStore.types("db", "1m", false, [])?) == fixed
+            assert listed_types(FlushStore.types("db", "1m", true, [])?) == all
+            for i in 0..keys.len() { if moved >> i & 1 == 1 { store_types(keys[i], sets[i], false)? } }
+            // A hot copy that is still there counts once.
+            assert listed_types(FlushStore.types("db", "1m", true, [])?) == all
+        }
+    } } }
+}
+
+test "a file that changes sides during the look is not missed" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, Shelf.Mem, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]) } { provide { FlushStore.Hot, ColdTypes.OfShelf } { provide { FlushStore.AndCold } {
+        let (a, b) = ("db/cpu/2023/11/14/a_daily.parquet", "db/cpu/2023/11/15/b_daily.parquet")
+        store_types(a, [column("time", utc_micros()), column("v", .Date32)], false)?
+        store_types(b, [column("time", utc_micros()), column("w", .Date32)], false)?
+        let none = ColdFiles {}
+        let one = shelve(none, a)?
+        // It went there, and the hot copy is gone.
+        storage.Storage.delete(.Hot, a)?
+        Shelf.set(none)
+        Shelf.later(1, one)
+        assert listed_types(FlushStore.types("db", "cpu", false, [])?) == "2 files: w date $b, v date $a"
+        // A file that never counts again is not asked, whatever it has.
+        Shelf.set(ColdFiles { not_hot: [b.clone()], ..one.clone() })
+        assert listed_types(FlushStore.types("db", "cpu", false, [])?) == "1 files: v date $a"
+        // Deleted there: nobody knows its type any more.
+        Shelf.set(ColdFiles { changes: 9, ..none.clone() })
+        assert listed_types(FlushStore.types("db", "cpu", false, [])?) == "1 files: w date $b"
+        assert FlushStore.has_only("db", "cpu", [a.clone(), b.clone()])
+        for c in [one.clone(), ColdFiles { known: false, ..none.clone() }] { Shelf.set(c); assert !FlushStore.has_only("db", "cpu", [a.clone(), b.clone()]) }
+    } } }
+}
+
+test "a write is refused for unknown cold types only when no complete schema file answers" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, Shelf.Mem, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]) } { provide { FlushStore.Hot, ColdTypes.OfShelf } { provide { FlushStore.AndCold } {
+        let hot = "db/cpu/2023/11/15/b_daily.parquet"
+        store_types(hot, [column("time", utc_micros()), column("w", .Date32)], false)?
+        let b = Batch { time: [], columns: [Column { name: "v", values: .Int64([]) }, Column { name: "w", values: .Int64([]) }] }
+        let untyped = ColdFile { key: "db/cpu/2023/11/14/a_daily.parquet", schema: .None }
+        let odd: Vec<(str, str)> = [("v", "int65")]
+        for files in [ColdFiles { known: false }, ColdFiles { files: [untyped.clone()] }, ColdFiles { files: [ColdFile { schema: .Some(7), ..untyped.clone() }] }, ColdFiles { schemas: [odd.clone()], files: [ColdFile { schema: .Some(0), ..untyped.clone() }] }] {
+            Shelf.set(files)
+            provide { Schemas.Live(true) } {
+                assert Schemas.fixed("db", "cpu", b, false) is .None
+                // Rows that were accepted are stored with what is known.
+                assert Schemas.fixed("db", "cpu", b, true) is .Some(m) && m.len() == 1 && m.contains("w")
+                // A native import waits.
+                assert (try Schemas.declare("db", "cpu", [column("n", .Date32)], true)) is .Err(.Retry { .. })
+            }
+        }
+        // The schema file is complete and does not have the column.
+        store_types("_schema/db/cpu.parquet", [column("time", utc_micros()), column("w", .Date32), column("m", .Boolean)], true)?
+        provide { Schemas.Live(true) } {
+            assert fixed_of("v", .Int64([])) == "free" && fixed_of("w", .Int64([])) == "DATE"
+            // The hot files are not asked again for every write.
+            store_types("db/cpu/2023/11/16/c_daily.parquet", [column("time", utc_micros()), column("v", .Date32)], false)?
+            assert fixed_of("v", .Int64([])) == "free" && fixed_of("m", .Int64([])) == "unknown"
+            storage.Storage.delete(.Hot, "db/cpu/2023/11/16/c_daily.parquet")?
+        }
+        // BOOLEAN can mean that files disagree, so their types are needed.
+        provide { Schemas.Live(true) } { assert fixed_of("m", .Int64([])) == "unknown" }
+        store_types("_schema/db/cpu.parquet", [column("time", utc_micros()), column("w", .Date32)], false)?
+        provide { Schemas.Live(true) } { assert fixed_of("v", .Int64([])) == "unknown" }
+    } } }
+}
+
+test "after the types are read, writes go on by themselves" {
+    let r = provide { Sim, Shelf.Mem, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]) } { provide { FlushStore.Hot, ColdTypes.OfShelf } { provide { FlushStore.AndCold } { provide { Schemas.Live(true) } {
+        let a = ColdFile { key: "db/cpu/2023/11/14/a_daily.parquet", schema: .None }
+        Shelf.set(ColdFiles { files: [a.clone()] })
+        let before = fixed_of("v", .Int64([]))
+        let types: Vec<(str, str)> = [("v", "date")]
+        Shelf.set(ColdFiles { schemas: [types.clone()], files: [ColdFile { schema: .Some(0), ..a.clone() }], changes: 1 })
+        let at_once = fixed_of("v", .Int64([]))
+        nap(6000)
+        "$before, $at_once, ${fixed_of("v", .Int64([]))}"
+    } } } }
+    assert r == "unknown, unknown, DATE"
+}

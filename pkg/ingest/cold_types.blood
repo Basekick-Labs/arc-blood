@@ -1,0 +1,187 @@
+/// The types of columns in files that are in the cold store. Writes need them as they need those of hot files, but never
+/// wait for that store: whoever moves a file reads its types before, and keeps them with its own entry of the file.
+/// `docs/spec/ingest.md`, section 5a.
+namespace ingest
+
+/// What is known about the cold files of a measurement.
+@derive(Eq, Show)
+pub struct ColdFiles {
+    /// False when nobody can tell now which files there are.
+    pub known: bool = true
+    /// The different sets of columns that the files have: names with their types, see [[type_text]].
+    pub schemas: Vec<Vec<(str, str)>> = []
+    pub files: Vec<ColdFile> = []
+    /// Keys of hot files that do not count, also if they are still there.
+    pub not_hot: Vec<str> = []
+    /// Another number whenever the files are others.
+    pub changes: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct ColdFile {
+    /// The key that the file had in the hot store, from the database on.
+    pub key: str
+    /// Its place in `schemas`; `None` when nobody has read its types yet.
+    pub schema: Option<u64>
+}
+
+/// The app fills it from the unit that moves files. It answers from memory.
+///
+/// A file that was not hot on this server before, for example one that Go Arc moved, may only appear while `known` is
+/// false: what was asked while it is true is remembered.
+pub shareable service ColdTypes { fn of(database: str, measurement: str) -> ColdFiles }
+
+/// For a server without a cold store.
+pub layer ColdTypes.None: ColdTypes { fn of(_database: str, _measurement: str) -> ColdFiles { ColdFiles {} } }
+
+/// What [[file_types]] found.
+@derive(Eq, Show)
+pub enum TypesOfFile {
+    /// Without `time`, in the order of the names.
+    Columns(Vec<(str, str)>)
+    Missing
+    /// It has no readable footer, so no query can read it either.
+    Damaged
+}
+
+/// The columns of a data file with their types, as they go into [[ColdFiles]]. Only the end of the file is read.
+/// It fails when the store does.
+pub fn file_types(on: storage.StoreId, key: str) -> TypesOfFile needs { storage.Storage } fails { storage.Error } {
+    let footer = match move (try read_footer(on, key)) {
+        .Ok(f) => f,
+        .Err(e) => if e.kind == .ObjectNotFound { return .Missing } else { fail e },
+    }
+    let .Some(bytes) = footer else { return .Damaged }
+    let .Some(columns) = footer_types(bytes, true) else { return .Damaged }
+    let out: Vec<(str, str)> = [(c.name.clone(), type_text(c.data_type)) for c in columns]
+    out.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    .Columns(move out)
+}
+
+/// A name for each type that [[footer_types]] gives. [[type_of_text]] reads it back.
+pub fn type_text(t: arrow.DataType) -> str {
+    match t {
+        .Boolean => "boolean",
+        .Int32 => "int32",
+        .Int64 => "int64",
+        .Float32 => "float32",
+        .Float64 => "float64",
+        .Utf8 => "string",
+        .Binary => "binary",
+        .Date32 => "date",
+        .Timestamp { unit, timezone } => {
+            let name = match unit { .Second => "s", .Millisecond => "ms", .Microsecond => "us", .Nanosecond => "ns" }
+            if no_zone(timezone) { "timestamp_$name" } else { "timestamp_${name}_utc" }
+        }
+        .Decimal128 { precision, scale } => "decimal($precision,$scale)",
+        _ => "other",
+    }
+}
+
+/// `None` for a text that [[type_text]] does not make.
+pub fn type_of_text(text: str) -> Option<arrow.DataType> {
+    for t in PLAIN_TYPES { if type_text(t) == text { return .Some(t.clone()) } }
+    for unit in [arrow.TimeUnit.Second, .Millisecond, .Microsecond, .Nanosecond] {
+        for zone in [Option<str>.None, .Some("UTC")] {
+            let t: arrow.DataType = .Timestamp { unit, timezone: zone.clone() }
+            if type_text(t) == text { return .Some(move t) }
+        }
+    }
+    if !text.starts_with("decimal(") || !text.ends_with(")") { return .None }
+    let inner: str = text[8..text.len() - 1].clone()
+    let parts = inner.split(",")
+    if parts.len() != 2 { return .None }
+    let p = std.text.parse_i64(parts[0]) ?? return .None
+    let s = std.text.parse_i64(parts[1]) ?? return .None
+    if p < 0 || p > 255 || s < -128 || s > 127 { return .None }
+    let t: arrow.DataType = .Decimal128 { precision: p.to_u8(), scale: s.to_i8() }
+    // No other spelling of the same numbers.
+    if type_text(t) == text { .Some(move t) } else { .None }
+}
+
+priv const PLAIN_TYPES: [arrow.DataType; 9] = [.Boolean, .Int32, .Int64, .Float32, .Float64, .Utf8, .Binary, .Date32, .Null]
+
+/// How often the files are listed again because one went to the other store meanwhile.
+priv const COLD_LOOKS: u64 = 5
+
+/// Adds the cold files to what the hot ones say.
+pub layer FlushStore.AndCold: FlushStore needs { FlushStore, ColdTypes } {
+    fn types(database: str, measurement: str, all: bool, skip: [str]) -> FileTypes fails { storage.Error } {
+        let cold = ColdTypes.of(database, measurement)
+        let hot = FileTypes {}
+        let settled = false
+        for _ in 0..COLD_LOOKS {
+            let leave = skip.to_vec()
+            for k in cold.not_hot { leave.push(k.clone()) }
+            for f in cold.files { leave.push(f.key.clone()) }
+            hot = FlushStore.types(database, measurement, all, leave)?
+            // A file that changed sides between the two looks would be in neither.
+            let now = ColdTypes.of(database, measurement)
+            settled = now.changes == cold.changes && now.known == cold.known
+            cold = move now
+            if settled { break }
+        }
+        let out = with_cold(hot, cold, all)
+        if !settled { out.unsure = true }
+        out
+    }
+    fn has_only(database: str, measurement: str, keys: [str]) -> bool {
+        let cold = ColdTypes.of(database, measurement)
+        cold.known && cold.files.is_empty() && FlushStore.has_only(database, measurement, keys)
+    }
+    ..
+}
+
+/// The columns of both, as if all files were in one store: the newest file that has a column comes first.
+fn with_cold(hot: FileTypes, cold: ColdFiles, all: bool) -> FileTypes {
+    let out = FileTypes { files: hot.files + cold.files.len(), unsure: hot.unsure || !cold.known }
+    if cold.files.is_empty() {
+        out.columns = hot.columns.clone()
+        out.keys = hot.keys.clone()
+        return out
+    }
+    let schemas: Vec<Vec<SchemaColumn>> = []
+    let read: Vec<bool> = []
+    for s in cold.schemas {
+        let columns: Vec<SchemaColumn> = []
+        let good = true
+        for (name, text) in s {
+            match type_of_text(text) { .Some(t) => if all || is_fixed(t) { columns.push(SchemaColumn { name: name.clone(), data_type: move t }) }, .None => good = false }
+        }
+        schemas.push(move columns)
+        read.push(good)
+    }
+    let found: Vec<(str, SchemaColumn)> = []
+    for i in 0..hot.columns.len() { found.push((hot.keys[i].clone(), hot.columns[i].clone())) }
+    // The newest file of each schema is enough.
+    let newest: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    for f in cold.files {
+        let .Some(i) = f.schema else { out.unsure = true; continue }
+        if i >= schemas.len() || !read[i] { out.unsure = true; continue }
+        if newest.get_cloned(i) is .Some(k) && compare_age(k, f.key) != .Greater { continue }
+        newest.insert(i, f.key.clone())
+    }
+    for (i, key) in newest.entries_cloned() { for c in schemas[i] { found.push((key.clone(), c.clone())) } }
+    found.sort_by { a, b => compare_age(a.0, b.0) }
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for (key, c) in found {
+        let one = one_of(c)
+        if seen.contains(one) { continue }
+        seen.insert(move one, true)
+        out.columns.push(c.clone())
+        out.keys.push(key.clone())
+    }
+    out
+}
+
+/// The order in which [[newest_types]] asks files: the files of a directory before those below it, and newer names first.
+fn compare_age(a: str, b: str) -> std.Ordering {
+    let (x, y) = (a.split("/"), b.split("/"))
+    for i in 0..std.num.min(x.len(), y.len()) {
+        if x[i] == y[i] { continue }
+        let (file, other) = (i + 1 == x.len(), i + 1 == y.len())
+        if file != other { return if file { .Less } else { .Greater } }
+        return y[i].cmp(x[i])
+    }
+    .Equal
+}
