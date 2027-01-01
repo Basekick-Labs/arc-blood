@@ -230,6 +230,8 @@ static bool describe(arc_result *r, duckdb_logical_type t, const char *name, uin
         n.array_size = (uint32_t)duckdb_array_type_array_size(t);
         break;
     case DUCKDB_TYPE_STRUCT: n.children = (uint32_t)duckdb_struct_type_child_count(t); break;
+    /* In memory it is a struct. Its first part is the number of the member that has the value. */
+    case DUCKDB_TYPE_UNION: n.children = 1 + (uint32_t)duckdb_union_type_member_count(t); break;
     /* NULL without one. */
     case DUCKDB_TYPE_GEOMETRY: crs = duckdb_geometry_type_get_crs(t); break;
     default: break;
@@ -261,6 +263,18 @@ static bool describe(arc_result *r, duckdb_logical_type t, const char *name, uin
         case DUCKDB_TYPE_MAP:
             c = i == 0 ? duckdb_map_type_key_type(t) : duckdb_map_type_value_type(t);
             child = i == 0 ? "key" : "value";
+            break;
+        case DUCKDB_TYPE_UNION:
+            if (i == 0) {
+                c = duckdb_create_logical_type(DUCKDB_TYPE_UTINYINT);
+                break;
+            }
+            c = duckdb_union_type_member_type(t, i - 1);
+            child = owned = duckdb_union_type_member_name(t, i - 1);
+            if (!child) {
+                duckdb_destroy_logical_type(&c);
+                return false;
+            }
             break;
         default:
             c = duckdb_struct_type_child_type(t, i);
@@ -854,7 +868,7 @@ static uint32_t bind_node(arc_result *r, uint32_t at, duckdb_vector v, uint64_t 
         next = bind_node(r, next, duckdb_struct_vector_get_child(entries, 1), size);
     } else if (n->type == DUCKDB_TYPE_ARRAY) {
         next = bind_node(r, next, duckdb_array_vector_get_child(v), rows * n->array_size);
-    } else if (n->type == DUCKDB_TYPE_STRUCT) {
+    } else if (n->type == DUCKDB_TYPE_STRUCT || n->type == DUCKDB_TYPE_UNION) {
         uint32_t children = n->children;
         for (uint32_t i = 0; i < children; i++)
             next = bind_node(r, next, duckdb_struct_vector_get_child(v, i), rows);

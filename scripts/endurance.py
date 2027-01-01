@@ -812,7 +812,7 @@ def leftovers():
     found = [os.path.join(d, f) for d, _, fs in os.walk(WAL) for f in fs if f.endswith('.wal')]
     keys = far_keys() if store else [os.path.relpath(os.path.join(d, f), DATA) for d, _, fs in os.walk(DATA) for f in fs]
     found += [k for k in keys if k.startswith(('_backup_links/', '_continuous_queries/', '_delete_retired/')) or k.startswith('_compaction_state/') and k.endswith('.json') or k.endswith('.tmp')]
-    found += [os.path.join(d, f) for d, _, fs in os.walk(JOBS) for f in fs if f not in ('too_wide.json', 'misfiled.json', '.compaction-jobs.lock', '.compaction-jobs-held.lock')]
+    found += [os.path.join(d, f) for d, _, fs in os.walk(JOBS) for f in fs if f not in ('too_wide.json', 'misfiled.json', '.compaction-jobs.lock', '.compaction-jobs-held.lock', '.arc-server.lock')]
     return found
 
 def far_keys():

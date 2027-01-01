@@ -176,7 +176,7 @@ class Table:
 
 MAX_ROWS = 1 << 20       # a wrong count must fail, not run for minutes
 TYPES = {1: "null", 2: "int", 3: "float", 4: "binary", 5: "utf8", 6: "bool", 7: "decimal", 8: "date", 9: "time",
-         10: "timestamp", 11: "interval", 12: "list", 13: "struct", 16: "fixed_list", 15: "fixed_binary", 17: "map", 18: "duration",
+         10: "timestamp", 11: "interval", 12: "list", 13: "struct", 14: "union", 16: "fixed_list", 15: "fixed_binary", 17: "map", 18: "duration",
          19: "large_binary", 20: "large_utf8", 21: "large_list"}
 
 
@@ -199,6 +199,8 @@ def arrow_field(f, depth=0):
         out["sorted"] = bool(t.get(0, "B"))
     elif kind in ("fixed_binary", "fixed_list"):
         out["width"] = t.get(0, "i")
+    elif kind == "union":
+        out["dense"], out["codes"] = bool(t.get(0, "h")), [c for c, in t.structs(1, "i")]
     if f.pos(4) is not None:
         d = f.table(4)
         index = d.table(1)
@@ -374,6 +376,16 @@ def arrow_columns(fields, batch, body, dictionaries):
         kind = f["type"]
         if kind == "null" and "dictionary" not in f:
             return [None] * n
+        if kind == "union":                 # no bitmap of its own
+            if f["dense"] or nulls:
+                raise ValueError(f"column {f['name']}: a dense union or one with NULLs of its own")
+            codes, members = ints(buf(), 8, True, n), [column(c) for c in f["children"]]
+            if any(len(m) != n for m in members) or len(members) != len(f["codes"]):
+                raise ValueError("Arrow union members differ in length or number")
+            for code, m, c in zip(f["codes"], members, f["children"]):
+                if c["type"] != "union" and any(v is not None and code != now for v, now in zip(m, codes)):
+                    raise ValueError("a value in an Arrow union member that is not the one of its row")
+            return [[c, members[f["codes"].index(c)][i]] for i, c in enumerate(codes)]
         valid = buf()
         ok = [not valid or bool(valid[i >> 3] >> (i & 7) & 1) for i in range(n)]
         if ok.count(False) != nulls:
@@ -425,6 +437,13 @@ def arrow_columns(fields, batch, body, dictionaries):
     return out if codec is None else {"codec": codec, "values": out}
 
 
+def every_field(fields):
+    """The fields and those inside of them."""
+    for f in fields:
+        yield f
+        yield from every_field(f.get("children", []))
+
+
 def arrow_stream(b):
     """An Arrow IPC stream as JSON data: fields, and each batch's columns."""
     out, dictionaries = None, {}
@@ -439,7 +458,7 @@ def arrow_stream(b):
                 out["metadata"] = head.metadata(2)
         elif kind == 2 and out:
             ident, words = head.get(0, "q"), head.table(1)
-            field = next((f for f in out["fields"] if f.get("dictionary", {}).get("id") == ident), None)
+            field = next((f for f in every_field(out["fields"]) if f.get("dictionary", {}).get("id") == ident), None)
             if field is None:
                 raise ValueError(f"dictionary {ident} belongs to no column")
             values = arrow_columns([{k: v for k, v in field.items() if k != "dictionary"}], words, body, {})
