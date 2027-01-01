@@ -243,7 +243,7 @@ Go makes such columns with `types=native` imports and with `ingest.decimal_colum
 
 ## 5c. Making a `_schema/` file from the data files
 
-`Rebuilds` does it: for `POST .../schema/rebuild` (the route is `query`'s and not connected yet), and when a query finds no `_schema/` file, unless `query.stable_schema_bootstrap` is false. That query runs without one. Compared with Go in about 40 cases. **[run]**
+`Rebuilds` does it: for `POST .../schema/rebuild` (the route is `query`'s), and when a query finds no `_schema/` file, unless `query.stable_schema_bootstrap` is false. That query runs without one. Compared with Go in about 40 cases. **[run]**
 
 - One measurement at a time, up to 256 wait. An order for one that waits or runs is refused as such.
 - **Files**: all, when there are at most `query.stable_schema_bootstrap_max_files` (500; 0 or less means 500). Else the newest days first; in a day the `_daily` files, else the `_compacted` ones, and the newest other file of each hour. Names that begin with `.` do not count. Files in cold storage are not asked.
