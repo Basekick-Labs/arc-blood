@@ -43,7 +43,8 @@ Scope: a local disk. No cluster, no edge sync, and no `iceberg.load_export_min_i
 - `metadata-location` in the warehouse has the names as they are and only the root encoded [O]. Beside the data, all of it is encoded.
 - With a prefix that has a dot, nothing is served.
 - **[diff]** A name counts only as it is written on the disk, also where the disk takes `CPU` for `cpu`: anything else is 404. Otherwise the rights to one name would open the other.
-- **[diff]** Links are not followed, because they can lead out of the store. A linked database or table is not listed. When it is asked for, or when the directory of the warehouse, `metadata`, the hint or the version is a link, the answer is 503 and not 404: something is there. Tables in the warehouse stay listed when the directory with the data of their database is a link.
+- **[diff]** Links are not followed, because they can lead out of the store. A linked database or table is not listed. When it is asked for, or when the directory of the warehouse, `metadata`, the hint or the version is a link, the answer is 503 and not 404: something is there. Tables in the warehouse stay listed when the directory with the data of their database is a link. The log names each link once, with what to do; the client gets no path.
+- So it is in the rest of the server, as in Go [O]: below the storage root, queries refuse what is behind a link, also for the directory of a whole database, and compaction does not find it. Writes do follow it: their rows are stored and cannot be read until the link is replaced. A backup follows the link of a database and refuses that of a measurement **[diff]**. The storage root itself can be a link, and a disk mounted below it is no link.
 
 ## 5. Which version
 
