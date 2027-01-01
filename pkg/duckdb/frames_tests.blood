@@ -1,0 +1,99 @@
+namespace duckdb
+
+priv const ALL: str = "SELECT (i % 2 = 0) AS a, (i % 100)::TINYINT AS b, (i * 1000)::BIGINT AS c, (i / 3)::DOUBLE AS d, i::FLOAT AS e, i::HUGEINT AS f, uuid() AS g, INTERVAL (i) DAY AS h, CASE WHEN i % 3 = 0 THEN NULL ELSE 'text ' || i END AS j, ('b' || i)::BLOB AS k, i::DECIMAL(9, 2) AS l, i::DECIMAL(30, 4) AS m, DATE '2024-01-01' + i::INT AS n, TIMESTAMP '2024-01-01' + to_seconds(i) AS o, NULL AS p, '' AS q FROM range(3000) t(i)"
+
+/// The columns and the chunks of a query.
+priv fn chunks_of(db: Db, sql: str) -> (Vec<Column>, Vec<Chunk>) needs { Native, std.sys.Poll } fails { Error } {
+    let conn = acquire(db, .None)?
+    defer release(move conn)
+    let rows = query(conn, sql, .None)?
+    defer free(move rows)
+    let out: Vec<Chunk> = []
+    while next(rows)? is .Some(c) { out.push(move c) }
+    (rows.columns.clone(), out)
+}
+
+test "every flat column comes back from its frame as it was" {
+    provide { Native, std.sys.Poll.Live } {
+        let db = open()?
+        defer close(db)
+        let (columns, chunks) = chunks_of(db, ALL)?
+        let back = read_columns_frame(columns_frame(columns), columns.len())?
+        assert chunks.len() == 2
+        for i in 0..columns.len() {
+            assert back[i].name == columns[i].name && back[i].ty.code() == columns[i].ty.code() && columns[i].ty.code() != UNKNOWN
+            if columns[i].ty is .Decimal { width, scale } { assert back[i].ty is .Decimal { width: w, scale: s } && w == width && s == scale }
+            for c in chunks {
+                let v = c.columns[i]
+                let frame = vector_frame(v)
+                let text = if v.data is .Text { bytes, .. } { bytes.len() } else { 0 }
+                assert frame.len() <= vector_limit(columns[i].ty, c.rows, text)
+                let got = read_vector_frame(frame, back[i].ty, c.rows)?
+                assert vector_frame(got) == frame && got.rows == v.rows && got.valid == v.valid
+                match (v.data, got.data) {
+                    (.Ints(a), .Ints(b)) | (.Intervals(a), .Intervals(b)) => { assert a == b },
+                    (.Floats(a), .Floats(b)) => { assert a == b },
+                    (.Wide(a), .Wide(b)) => { assert a == b },
+                    (.Text { offsets: a, bytes: x }, .Text { offsets: b, bytes: y }) => { assert a == b && x == y },
+                    (.Null, .Null) => {},
+                    _ => { assert false },
+                }
+            }
+        }
+        // What has no form is never taken for something else.
+        let (lists, one) = chunks_of(db, "SELECT [1, 2] AS l")?
+        assert read_columns_frame(columns_frame(lists), 1)?[0].ty is .Other { .. }
+        assert read_vector_frame(vector_frame(one[0].columns[0]), .Other { id: 0 }, 1)?.data is .Unsupported
+    }
+}
+
+priv fn why(b: [u8], ty: Type, rows: u64) -> str needs { Native } { match try read_vector_frame(b, ty, rows) { .Ok(_) => "", .Err(e) => e.why } }
+
+/// A frame with the byte at `at` changed.
+priv fn with(frame: Vec<u8>, at: u64, x: u8) -> Vec<u8> {
+    let b = frame.clone()
+    b[at] = x
+    b
+}
+
+test "a frame that is damaged is refused, whatever is in it" {
+    provide { Native } {
+        let text = vector_frame(Vector { rows: 3, valid: [1, 0, 1], data: .Text { offsets: [0, 2, 2, 5], bytes: b"abcde".to_vec() } })
+        let first = HEAD + 3
+        assert why(text, .Varchar, 3) == ""
+        assert why(text, .BigInt, 3) == "values of another type" && why(text, .Varchar, 2) != "" && why(text, .Varchar, 4) != ""
+        assert why(text, .Varchar, 0) == "0 rows in a chunk" && why(text, .Varchar, CHUNK_ROWS + 1) == "2049 rows in a chunk"
+        for n in 0..text.len() { assert why(text.view_of()[0..n], .Varchar, 3) != "" }
+        // The first end is not 0, one falls, one is behind the text, and the last one is before its end.
+        for (at, x) in [(first, 1u8), (first + 8, 3), (first + 16, 9), (first + 24, 4), (first + 15, 255)] { assert why(with(text, at, x), .Varchar, 3) == "text whose ends are wrong" }
+        // A NULL with a text, and a validity that is neither.
+        assert why(with(text, HEAD + 2, 0), .Varchar, 3) == "text whose ends are wrong" && why(with(text, HEAD, 2), .Varchar, 3) == "a validity that is none"
+        let null = vector_frame(Vector { rows: 2, valid: [1, 0], data: .Ints([5, 0]) })
+        assert why(null, .Date, 2) == "" && why(with(null, HEAD, 0), .Date, 2) == "a NULL with a value"
+        // A length near the end of the numbers must not run over.
+        let huge = text.clone()
+        for i: u64 in 8..16 { huge[i] = 255 }
+        assert why(huge, .Varchar, 3) == "a vector whose length is wrong"
+        let ints = vector_frame(Vector { rows: 2, valid: [], data: .Ints([1, -1]) })
+        assert why(ints, .BigInt, 2) == "" && why(ints, .Double, 2) == "values of another type" && why(with(ints, 8, 1), .BigInt, 2) != ""
+        assert why(with(ints, 1, 2), .BigInt, 2) == "a validity that is none" && why(with(ints, 1, 1), .BigInt, 2) != ""
+        assert why(with(ints, 0, OTHER), .BigInt, 2) != ""
+        // Every byte of it changed to some values: it is refused, or it is a vector of the right size.
+        for at in 0..text.len() {
+            for x in [0u8, 1, 2, 5, 7, 127, 255] {
+                let .Ok(v) = try read_vector_frame(with(text, at, x), .Varchar, 3) else { continue }
+                if v.data is .Text { offsets, bytes } { assert offsets.len() == 4 && offsets[3] == bytes.len() }
+                assert v.rows == 3 && (v.valid.is_empty() || v.valid.len() == 3)
+            }
+        }
+    }
+}
+
+test "damaged columns are refused" {
+    let good = columns_frame([Column { name: "a", ty: .Decimal { width: 9, scale: 2 } }, Column { name: "", ty: .Varchar }])
+    assert read_columns_frame(good, 2)?.len() == 2
+    for n in 0..good.len() { assert (try read_columns_frame(good.view_of()[0..n], 2)) is .Err(_) }
+    for (at, x) in [(0u64, 0u8), (0, 200), (1, 39), (1, 0), (2, 10), (3, 200), (6, 255)] { assert (try read_columns_frame(with(good, at, x), 2)) is .Err(_) }
+    assert (try read_columns_frame(good, 3)) is .Err(_)
+    assert (try read_columns_frame(good, 1)) is .Err(e) && e.why == "more than 1 columns"
+}

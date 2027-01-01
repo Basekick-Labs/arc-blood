@@ -7,6 +7,7 @@ empty working directory, which also holds its data.
 
 import json
 import base64
+import fcntl
 import os
 import re
 import signal
@@ -158,10 +159,57 @@ with tempfile.TemporaryDirectory() as where:
     with open(os.path.join(where, "cpu.json"), "w") as f:
         f.write('{"version":1,"files":[],"drop":["2025/01/01/x.parquet"]}')
     os.rename(os.path.join(where, "cpu.json"), os.path.join(lists, "cpu.json"))
-    after = becomes("cpu", lambda got: got[0] != 503)
+    after = becomes("cpu", lambda got: got[0] not in (0, 503))
     ok("a repaired list opens the table without a restart", after[0] not in (0, 503), after)
     p.send_signal(signal.SIGTERM)
     ok("that server ends", p.wait(timeout=60) == 0)
+
+# A compaction job that somebody started by hand keeps the files, so the server cannot read the lists of cold files yet. Writes
+# and the rows in the log of a server that was killed do not wait for that.
+with tempfile.TemporaryDirectory() as where:
+    port, root = free_port(), os.path.join(where, "data")
+    settings = dict(ARC_SERVER_PORT=port, ARC_AUTH_ENABLED="false", ARC_STORAGE_LOCAL_PATH=root, ARC_QUERY_STABLE_SCHEMA="false", ARC_WAL_ENABLED="true", ARC_WAL_DIRECTORY=os.path.join(where, "wal"), ARC_WAL_SYNC_MODE="fsync", ARC_INGEST_MAX_BUFFER_AGE_MS="600000")
+
+    def asked(path, body, **headers):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}{path}", body, headers), timeout=10) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+        except OSError:
+            return 0, ""
+
+    def write(table):
+        got = 0, ""
+        for _ in range(300):
+            got = asked("/api/v1/write/line-protocol", f"{table} v=1.5 1700000000000000000".encode(), **{"x-arc-database": "d"})
+            if got[0] != 0:
+                break
+            time.sleep(0.1)
+        return got
+
+    p = start(where, **settings)
+    first = write("old")
+    p.kill()
+    p.communicate()
+    held = os.path.join(root, ".compaction-jobs-held.lock")
+    stored = [name for _, _, names in os.walk(os.path.join(root, "d")) for name in names if name.endswith(".parquet")]
+    ok("a row that is only in the log", first[0] == 204 and os.path.exists(held) and not stored, (first, stored, os.listdir(root)))
+    with open(held, "r+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        p = start(where, **settings)
+        got = write("new")
+        closed = asked("/api/v1/query", json.dumps({"sql": "SELECT count(*) FROM d.old"}).encode(), **{"Content-Type": "application/json"})
+        ok("a job by hand: a write is taken at once, and queries wait", got[0] == 204 and closed[0] == 503, (got, closed))
+    for _ in range(300):
+        got = asked("/api/v1/query", json.dumps({"sql": "SELECT count(*) AS n FROM d.old"}).encode(), **{"Content-Type": "application/json"})
+        if got[0] != 503 or p.poll() is not None:
+            break
+        time.sleep(0.1)
+    ok("and the row of the log is there when they may", got[0] == 200 and '"data":[[1]]' in got[1], got)
+    p.send_signal(signal.SIGTERM)
+    out, err = p.communicate(timeout=60)
+    ok("without a word about cold storage", p.returncode == 0 and "cold storage are not known" not in out + err, (p.returncode, end_of(out + err)))
 
 # Go Arc's list of files in cold storage. Nothing here can read those files, so their rows would be left out without a word.
 INDEX = "idx_tier_migrations_started_normalized"

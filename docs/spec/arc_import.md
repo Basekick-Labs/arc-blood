@@ -200,6 +200,8 @@ A Parquet file is read by DuckDB, in an instance that only imports use:
   Go Arc's first pass reads only the columns that it looks at, so a file with damage in another one is imported in part there. **[diff]**
 - When a file has several faults, the one in the first chunk of rows is told, about: text that is too large comes before other faults of its chunk, and
   damage before the faults of up to two chunks in front of it. Large text among the texts whose values are taken comes before all.
+- The import gets each answer of DuckDB as frames of bytes, and checks every length and offset in them before it uses one. An answer is complete only with its last
+  frame, which says how many chunks and rows there were. Without it, or with other numbers, the import fails.
 - While a chunk is checked or written, DuckDB makes the next ones. So its thread and that of the import work at the same time. The rows stay in order, and
   DuckDB holds up to two chunks beside the one in work. A chunk has at most 2,048 rows, and ends with its row group.
 - The number of rows in each pass must be the number in the footer.
