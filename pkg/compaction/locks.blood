@@ -11,6 +11,8 @@ pub struct Busy {
     /// be more or less than what was asked for here. Empty when the reason is another one.
     pub prefix: str,
     pub reason: str = "in use",
+    /// They will not be free before the server is started again: see [[FileLocks.keep]]. Asking again is of no use, and comes back at once.
+    pub forever: bool = false,
 }
 
 /// The right to rewrite and delete the files under one prefix. Give it back with
@@ -38,11 +40,19 @@ pub shareable service FileLocks {
     /// The limit is measured with `Clock`, so it never passes on a clock that stands still.
     fn hold(prefix: str, limit: std.time.Duration) -> Hold fails { Busy, std.tasks.Cancelled };
     fn release(move hold: Hold);
+    /// Keeps the files held until the process ends. Whoever asks for some of them gets `Busy` with an empty prefix and `why`, without a wait.
+    /// For files that only the next start can put in order. Nothing waits for it when the server stops.
+    fn keep(move hold: Hold, why: str);
 }
 
 /// A request, granted or waiting. It is granted once no earlier request conflicts with it. Requests
 /// that come later never change that, so nothing else needs to be stored.
-priv struct Request { id: u64, prefix: str }
+///
+/// `kept`: why it is never given back.
+priv struct Request { id: u64, prefix: str, kept: Option<str> = .None }
+
+/// The locks of the holds that are kept.
+priv linear struct Kept { locks: Vec<std.sys.Fs.Lock> }
 
 priv struct Queue { last: u64, requests: Vec<Request> }
 
@@ -73,6 +83,8 @@ priv fn named(reason: str, children: str) -> str needs { std.sys.Fs } {
 pub layer FileLocks.Live(move children: str): FileLocks needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let clear: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(false)
     let queue: std.sync.Shared<std.sync.Mutex<Queue>> = std.sync.Shared.new_mutex(Queue { last: 0, requests: [] })
+    let kept: std.sync.Shared<std.sync.Mutex<Kept>> = new_kept()
+    defer end_kept(move kept)
 
     fn hold(prefix: str, limit: std.time.Duration) -> Hold fails { Busy, std.tasks.Cancelled } {
         let start = std.sys.Clock.now()
@@ -96,7 +108,10 @@ pub layer FileLocks.Live(move children: str): FileLocks needs { std.sys.Clock, s
             let why: Busy = match move left {
                 .Some(reason) => Busy { prefix: "", reason },
                 .None => match queue.with_mutex({ mut q => q.blocker(id, wanted) }) {
-                    .Some(other) => Busy { prefix: other },
+                    .Some(other) => if other.kept is .Some(reason) {
+                        over = true
+                        Busy { prefix: "", reason: reason.clone(), forever: true }
+                    } else { Busy { prefix: other.prefix.clone() } },
                     .None => {
                         if children.is_empty() { return Hold { id, shared: .None } }
                         match move (try std.sys.Fs.try_lock_path(hold_lock(children), .Shared)) {
@@ -112,7 +127,7 @@ pub layer FileLocks.Live(move children: str): FileLocks needs { std.sys.Clock, s
             }
             if over {
                 queue.with_mutex { mut q => q.remove(id) }
-                fail Busy { prefix: why.prefix.clone(), reason: named(why.reason, children) }
+                fail Busy { prefix: why.prefix.clone(), reason: named(why.reason, children), forever: why.forever }
             }
             let left = std.time.Duration { ns: (most - spent).to_i64() }
             if (try std.tasks.sleep(if left.ns < LOOK.ns { left } else { LOOK })) is .Err(e) {
@@ -126,6 +141,22 @@ pub layer FileLocks.Live(move children: str): FileLocks needs { std.sys.Clock, s
         let Hold { id, shared } = move hold
         match move shared { .Some(file) => std.sys.Fs.Lock.release(move file), .None => {} }
         queue.with_mutex { mut q => q.remove(id) }
+    }
+
+    fn keep(move hold: Hold, why: str) {
+        let Hold { id, shared } = move hold
+        match move shared { .Some(file) => kept.with_mutex { mut k => k.locks.push_linear(move file) }, .None => {} }
+        queue.with_mutex { mut q => for i in 0..q.requests.len() { if q.requests[i].id == id { q.requests[i].kept = .Some(why.clone()) } } }
+    }
+}
+
+priv fn new_kept() -> std.sync.Shared<std.sync.Mutex<Kept>> { std.sync.Shared.new_mutex(Kept { locks: Vec.new_linear() }) }
+
+/// The process ends, or a test.
+priv fn end_kept(move kept: std.sync.Shared<std.sync.Mutex<Kept>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move kept) { move k =>
+        let Kept { locks } = move k
+        Vec.drain_with(move locks) { move file => std.sys.Fs.Lock.release(move file) }
     }
 }
 
@@ -178,13 +209,16 @@ priv fn process_files(children: str) -> Vec<(str, str)> needs { std.sys.Fs } {
 /// Prefixes are compared as text: without the slash `db` would also be `db2/`.
 priv fn with_slash(prefix: str) -> str { if prefix.is_empty() || prefix.ends_with("/") { prefix.clone() } else { "$prefix/" } }
 
-/// The first request before `id` that conflicts with it.
-priv fn Queue.blocker(q: Queue, id: u64, prefix: str) -> Option<str> {
+/// The first request before `id` that conflicts with it, or one that is never given back.
+priv fn Queue.blocker(q: Queue, id: u64, prefix: str) -> Option<Request> {
+    let first: Option<Request> = .None
     for r in q.requests {
-        if r.id == id { return .None }
-        if r.prefix.starts_with(prefix) || prefix.starts_with(r.prefix) { return .Some(r.prefix.clone()) }
+        if r.id == id { break }
+        if !r.prefix.starts_with(prefix) && !prefix.starts_with(r.prefix) { continue }
+        if r.kept is .Some(_) { return .Some(r.clone()) }
+        if first is .None { first = .Some(r.clone()) }
     }
-    .None
+    first
 }
 
 priv fn Queue.remove(mut q: Queue, id: u64) {
