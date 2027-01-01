@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Backs up a server while continuous queries store rows, and looks at what each backup has.
+
+    python3 scripts/cq_backup.py target/arc 8 4        # backups, queries
+
+A backup has the position of each query in arc.db, and its rows in files. Both have to fit: what the query has counted as done is there, each row
+once, and nothing that it has not counted yet. Otherwise a restored server never computes the window again, or stores it twice.
+
+1. A backup right after a run, while the server keeps new rows in memory for ten minutes.
+2. Backups while the queries run all the time, so that runs end while the files are listed and arc.db is copied.
+
+The source has one row for each second, from before the start until long after the end. So the seconds up to the position say which rows a query must have
+stored. Each backup is put in place by hand in a directory of its own, where a server starts. Then each query runs once more, and has to go on without a gap.
+"""
+import datetime, http.client, json, os, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time
+
+BIN, BACKUPS, QUERIES = os.path.realpath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+TOKEN = 'made-up-bootstrap-token-0123456789abcdef'
+root = tempfile.mkdtemp(prefix='cq-backup-')
+live = []
+
+class Server:
+    def __init__(self, home, buffer_ms):
+        with socket.socket() as s: s.bind(('127.0.0.1', 0)); self.port = s.getsockname()[1]
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith('ARC_')}, 'HOME': home, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_SERVER_HOST': '127.0.0.1', 'ARC_SERVER_PORT': str(self.port),
+               'ARC_AUTH_DB_PATH': 'data/arc.db', 'ARC_CONTINUOUS_QUERY_DB_PATH': 'data/arc.db', 'ARC_STORAGE_LOCAL_PATH': 'data/arc', 'ARC_BACKUP_LOCAL_PATH': 'backups', 'ARC_AUTH_BOOTSTRAP_TOKEN': TOKEN,
+               'ARC_COMPACTION_ENABLED': 'false', 'ARC_INGEST_MAX_BUFFER_AGE_MS': str(buffer_ms)}
+        self.home = home
+        self.p = subprocess.Popen([BIN], cwd=home, env=env, stdout=open(home + '/log', 'ab'), stderr=subprocess.STDOUT)
+        live.append(self.p)
+        end = time.time() + 60
+        while self.ask('GET', '/ready')[0] != 200:
+            assert self.p.poll() is None and time.time() < end, 'the server does not start: ' + home
+            time.sleep(0.05)
+    def ask(self, method, path, body=None, headers={}):
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=90)
+        try:
+            c.request(method, path, body if body is None or isinstance(body, bytes) else json.dumps(body), {'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json', **headers})
+            a = c.getresponse(); text = a.read()
+            return a.status, json.loads(text) if text[:1] in (b'{', b'[') else text
+        except OSError as e: return 0, repr(e)
+        finally: c.close()
+    def good(self, *a, **k):
+        status, answer = self.ask(*a, **k); assert 200 <= status < 300, (a[:2], status, answer)
+        return answer
+    def seconds(self, table):
+        """The time of each row, in order."""
+        status, a = self.ask('POST', '/api/v1/query', {'sql': f'SELECT epoch(time)::BIGINT AS t FROM {table} ORDER BY 1'})
+        # Without a file there is no table.
+        return [r[0] for r in a.get('data') or []] if isinstance(a, dict) else []
+    def run(self, n): return self.ask('POST', f'/api/v1/continuous_queries/{n}/execute', {})
+    def backup(self):
+        before = {b['backup_id'] for b in self.good('GET', '/api/v1/backup')['backups'] or []}
+        self.good('POST', '/api/v1/backup', {})
+        end = time.time() + 120
+        while (s := self.good('GET', '/api/v1/backup/status')).get('status') == 'running': assert time.time() < end, s; time.sleep(0.02)
+        assert s['status'] == 'completed', s
+        [new] = {b['backup_id'] for b in self.good('GET', '/api/v1/backup')['backups']} - before
+        return new
+    def stop(self): self.p.send_signal(signal.SIGTERM); assert self.p.wait(90) == 0; live.remove(self.p)
+
+def positions(db):
+    with sqlite3.connect(f'file:{db}?mode=ro', uri=True) as c: rows = c.execute('SELECT id, last_processed_time FROM continuous_queries').fetchall()
+    return {n: None if t is None else int(datetime.datetime.fromisoformat(t.replace('Z', '+00:00')).timestamp()) for n, t in rows}
+
+def fits(server, n, position, what):
+    """The rows of query `n` are those of each second before `position`."""
+    have, want = server.seconds(f'd.out{n}'), [] if position is None else list(range(FIRST, position))
+    assert have == want, f'{what}, query {n}: {len(have)} rows instead of {len(want)}; missing {sorted(set(want) - set(have))[:5]}, too many {sorted(set(have) - set(want))[:5]}, twice {len(have) - len(set(have))}'
+    return len(have)
+
+def look(source, backup, what):
+    """Starts a server with what the backup has."""
+    home = f'{root}/{backup}'
+    shutil.copytree(f'{source}/backups/{backup}/data', home + '/data/arc')
+    shutil.copy(f'{source}/backups/{backup}/metadata/arc.db', home + '/data/arc.db')
+    at = positions(home + '/data/arc.db')
+    s = Server(home, 1000)
+    rows = sum(fits(s, n, at[n], what) for n in range(1, QUERIES + 1))
+    for n in range(1, QUERIES + 1):
+        s.good('POST', f'/api/v1/continuous_queries/{n}/execute', {})
+    s.good('POST', '/api/v1/write/line-protocol/flush')
+    s.stop()
+    after = positions(home + '/data/arc.db')
+    s = Server(home, 1000)
+    for n in after: assert after[n] > (at[n] or 0); fits(s, n, after[n], what + ', after the next run')
+    s.stop()
+    shutil.rmtree(home)
+    return rows
+
+ok = False
+try:
+    home = root + '/first'; os.makedirs(home + '/data/arc')
+    FIRST = int(time.time()) - 60
+    s = Server(home, 1000)
+    for start in range(FIRST, FIRST + 3600, 600):
+        text = '\n'.join(f'src v=1i {t * 10**9}' for t in range(start, start + 600))
+        s.good('POST', '/api/v1/write/line-protocol', text.encode(), headers={'Content-Type': 'text/plain', 'x-arc-database': 'd'})
+    s.good('POST', '/api/v1/write/line-protocol/flush')
+    for n in range(1, QUERIES + 1):
+        s.good('POST', '/api/v1/continuous_queries', {'name': f'q{n}', 'database': 'd', 'source_measurement': 'src', 'destination_measurement': f'out{n}', 'interval': '1h', 'is_active': True,
+               'query': "SELECT date_trunc('second', time) AS time, SUM(v) AS v FROM d.src WHERE time >= {start_time} AND time < {end_time} GROUP BY 1"})
+    s.stop()
+
+    s = Server(home, 600000)
+    for n in range(1, QUERIES + 1): s.good('POST', f'/api/v1/continuous_queries/{n}/execute', {})
+    at_rest = look(home, s.backup(), 'a backup right after a run')
+    assert at_rest >= 60 * QUERIES, at_rest
+
+    stop, runs, refused, trouble = threading.Event(), [0], [0], []
+    def go(n):
+        while not stop.is_set():
+            status, answer = s.run(n)
+            if status == 200: runs[0] += 1
+            # The files are in use for a moment. The window stays for the next run.
+            elif status in (409, 429, 503): refused[0] += 1
+            else: trouble.append((n, status, answer)); return
+            time.sleep(0.05)
+    threads = [threading.Thread(target=go, args=(n,), daemon=True) for n in range(1, QUERIES + 1)]
+    for t in threads: t.start()
+    made = []
+    for _ in range(BACKUPS): time.sleep(0.7); made.append(s.backup())
+    stop.set()
+    for t in threads: t.join(90)
+    assert not trouble, trouble[:3]
+    s.stop()
+    meanwhile = [look(home, b, f'backup {i + 1} of {BACKUPS} during the runs') for i, b in enumerate(made)]
+    assert meanwhile == sorted(meanwhile) and meanwhile[-1] > at_rest, meanwhile
+    print(f'ok: {BACKUPS + 1} backups, {runs[0]} runs meanwhile and {refused[0]} put off; rows in the backups {[at_rest] + meanwhile}')
+    ok = True
+finally:
+    for p in live: p.kill()
+    if ok: shutil.rmtree(root)
+    else: print('FAILED; files in', root, file=sys.stderr)

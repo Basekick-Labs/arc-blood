@@ -1,0 +1,90 @@
+namespace backup
+
+/// An arc.db with these continuous queries.
+layer Queried(queries: Vec<StoredQuery>): DbTrial { fn run(_path: str) -> Vec<StoredQuery> fails { NotApplied } { queries.clone() } }
+
+/// A run that ends while the restore waits for it: `key` is there when the queries stand still.
+layer LastRun(key: str): QueryRuns needs { storage.Storage } {
+    fn pause(_limit: std.time.Duration) -> bool { if !key.is_empty() { let _ = try storage.Storage.write(.Hot, key, [1u8]) }; true }
+    fn resume() { () }
+    fn ahead(_databases: Vec<str>, _at: std.time.Timestamp) -> Vec<str> { [] }
+    fn pause_retention(_limit: std.time.Duration) -> bool { true }
+    fn resume_retention() { () }
+}
+
+/// `q s/hourly, -off s/hourly`: the query `q`, and `off`, which is turned off.
+fn asks(text: str) -> Vec<StoredQuery> {
+    let out: Vec<StoredQuery> = []
+    for one in text.split(", ") {
+        let (gap, slash) = (one.find(" ") ?? 0, one.find("/") ?? 0)
+        if gap == 0 { continue }
+        let off = one.starts_with("-")
+        out.push(StoredQuery { name: one[if off { 1u64 } else { 0 }..gap].clone(), database: one[gap + 1..slash].clone(), destination: one[slash + 1..one.len()].clone(), active: !off })
+    }
+    out
+}
+
+const LATER: str = "s/hourly/2026/03/01/12/l.parquet"
+
+@timeout(ms: 120000)
+test "a restore with arc.db is refused when continuous queries would store rows twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks, duckdb.Native } {
+        let refused = "nothing was restored, because continuous queries would store rows twice"
+        // What is in storage and not in the backup, which has s/cpu/F and s/cpu/G.
+        for (what, there, mode, queries, want) in [
+            ("nothing later", "", Mode.Merge, "q s/hourly", "+2"),
+            ("a later file", LATER, .Merge, "q s/hourly", refused),
+            // The times of its rows say nothing: this is long before the backup.
+            ("an early day", "s/hourly/2001/01/01/00/l.parquet", .Merge, "q s/hourly", refused),
+            ("append", LATER, .Append, "q s/hourly", "+2"),
+            ("replace", LATER, .Replace, "q s/hourly", "+2"),
+            ("replace elsewhere", "t/hourly/2026/03/01/12/l.parquet", .Replace, "q t/hourly", "does not help, because the backup does not have the database of t/hourly"),
+            ("merge elsewhere", "t/hourly/2026/03/01/12/l.parquet", .Merge, "q t/hourly", refused),
+            ("append elsewhere", "t/hourly/2026/03/01/12/l.parquet", .Append, "q t/hourly", "+2"),
+            ("another table", "s/hourly2/2026/03/01/12/l.parquet", .Merge, "q s/hourly", "+2"),
+            ("a spoke", "s/hub/hourly/2026/03/01/12/l.parquet", .Merge, "q s/hourly", "+2"),
+            ("turned off", LATER, .Merge, "-q s/hourly", "+2"),
+            ("one of two", LATER, .Merge, "-off s/hourly, on s/hourly", "s/hourly (written by on) has 1 file, for example $LATER"),
+            ("none", LATER, .Merge, "", "+2"),
+            ("during the restore", "", .Merge, "q s/hourly", refused),
+        ] {
+            let tmp = std.test.TempDir.with_prefix("arc-restore-")?
+            defer tmp.close() ?? ()
+            let dir = std.sys.Fs.resolve(tmp.path())?
+            let arc_db = "$dir/arc.db"
+            let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer lines.release_mutex()
+            let db = duckdb.open()?
+            defer duckdb.close(db)
+            provide { Lines(lines) } {
+                write_rows(db, "$dir/b/$RID/data/$F", 0, 1)?
+                write_rows(db, "$dir/b/$RID/data/$G", 2, 3)?
+                if !there.is_empty() { write_rows(db, "$dir/data/$there", 50, 51)? } else { std.sys.Fs.make_dir_all("$dir/data")? }
+                db_with(arc_db, [("current", "h1", 1)])?
+                std.sys.Fs.make_dir_all("$dir/b/$RID/metadata")?
+                db_with("$dir/b/$RID/$DB_FILE", [("restored", "h2", 1)])?
+                provide {
+                    storage.Storage.Local(two_stores(dir)), compaction.FileLocks.Live(""), compaction.OpenJobs.Live, compaction.Readers.Live(std.time.seconds(5)), UnpublishedRuns.None, LastRun(if what == "during the restore" { LATER } else { "" }), Operations.Live, Exports.Off, Queried(asks(queries)),
+                    ingest.FlushStore.Hot, ingest.Schemas.Live(true), ingest.FlushEvents.Ignore, storage.NameTime.Live, wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}),
+                } {
+                    finish_backup()?
+                    compaction.OpenJobs.let_queries_read()
+                    let said = match try restore_data(db, RestoreOrder { id: RID, mode, db: .Some(arc_db.clone()) }, short_waits(), { || .None }, std.u64.MAX) {
+                        .Ok(r) => "+${r.added}"
+                        .Err(e) => e.text.clone()
+                    }
+                    assert "$what: ${said.contains(want)}: $said" == "$what: true: $said"
+                    let good = said.starts_with("+")
+                    assert (kind_of("$arc_db$STAGED_SUFFIX")? is .Some(_)) == good && nothing_is_left()
+                    // A refusal leaves the data as it was, and the next request can be made from it.
+                    if !good {
+                        assert kind_of("$dir/data/$F")? is .None && said.contains(if there.is_empty() { LATER } else { there }) && said.contains("(written by ${if what == "one of two" { "on" } else { "q" }})")
+                        let (only, both) = (said.find("\"restore_metadata\": false") ?? 0, said.find("\"append\"") ?? 0)
+                        assert only > 0 && only < both && both < (said.find("\"replace\"") ?? 0)
+                    }
+                    assert lines.with_mutex({ mut l => l.any({ x => x.contains("turned off in the restored arc.db") }) }) == ["turned off", "one of two"].any({ k => k == what })
+                }
+            }
+        }
+    }
+}

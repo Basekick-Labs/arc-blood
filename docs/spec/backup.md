@@ -215,6 +215,22 @@ A start completes the restore, or takes it back, only where its note is beside `
 
 While `_restore_state/arc-db` is there, no other restore begins. One with `arc.db` is refused too while an `arc.db.restoring` is there, because another server can have the same `arc.db`. It is not built for two servers that restore the same `arc.db` at the same moment: before the journal is written nothing tells their copies apart. A second server that only starts in that time removes them, and the restore is refused. `arc.db.restoring` is removed at every start, once no journal and no note is left. While an `arc.db` waits, also one that Go Arc has staged, no restore of the data begins either, or that `arc.db` would be paired with the later data.
 
+**Windows that would come twice [diff].** The `arc.db` of a backup has each continuous query as far as it was then. What it has stored since can still be there, and after the restart it would compute and store these windows again. So with `arc.db` this is checked right after the trial, before any data is copied, and once more when no query runs any more:
+
+| `mode` | Refused when a query that is turned on in the restored file writes to a table |
+|---|---|
+| `merge` | with a file that is not in the backup |
+| `replace` | with a file, in a database that the backup does not have. In the others such files are removed |
+| `append` | never: it says that rows may come twice |
+
+Files decide, and not the times in them. A run stores its rows under the time of their group: with an interval of ten minutes and groups of an hour, the last run before the backup and the first after it both store rows of 12:00. So a table that clients write to as well is refused too, and so is one whose source rows are gone.
+
+On a server that goes on working nearly every `merge` with `arc.db` is refused for this reason. The refusal names the tables, the queries that write to them, one file of each, and the ways on, in this order: `restore_metadata: false` restores only the data, and the queries go on from where they are; `append` restores everything, with these rows twice; `replace` restores everything and deletes what was written since the backup. It leaves `replace` out where that would not help.
+
+Queries that are turned off in the restored file do not refuse it, and are named in the log: they would store rows twice when somebody turns them on. With `continuous_query.db_path` naming another file, or with continuous queries off, nothing is checked. Go Arc restores in all these cases.
+
+A later mode could keep the present position of such queries instead. That would mix two databases, so somebody has to ask for it.
+
 **Until the restart [diff].** The server has the data of the backup then, and still the `arc.db` from before. Go Arc goes on as if nothing were. This port does the following, from before the exchange until the restart; after a restore that fails everything goes on.
 
 | What | Rule | Why |
@@ -288,6 +304,7 @@ The current file is kept as `arc.toml.before-restore-<id>`, created with mode 06
 | Restore that could store rows twice | adds the files | refused unless `append` is given |
 | `replace` on a single server | 400 | available |
 | `append` | 400 | available |
+| Restore of `arc.db` after which continuous queries would store rows twice | restores it | refused unless `append` is given |
 | Text of the 400 for another `mode` | names `merge`, and `replace` for cluster nodes only | names the three modes |
 | Delete of a backup | leaves its empty directories [run] | removes them |
 | JSON nested deeper than 128 in a manifest | read, up to 10,000 | cannot be read, so the list fails |
