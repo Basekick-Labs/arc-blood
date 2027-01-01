@@ -1420,6 +1420,11 @@ def without_empty_notes(entries):
     return [e for e in entries if not any(e["path"].startswith(root) and root not in used for root in NOTES)]
 
 
+def without_age(name):
+    """A masked name as it is before any `age` step: a file of a live run can be older than the recorded one."""
+    return re.sub(r"_<(flush|compacted)-\d+d>", r"_<\1>", name)
+
+
 def without_metadata(want, got, exceptions, used):
     """got, where a file that is a recorded one but for an entry in its metadata that
     exceptions.toml has is without that entry. Several files can have the same name."""
@@ -1430,7 +1435,7 @@ def without_metadata(want, got, exceptions, used):
         for i, g in enumerate(got):
             if pick:
                 extra, kvs = {"key": pick["key"], "value": pick["value"]}, g.get("key_value") or []
-                if g["path"] != pick["file"] or [kv for kv in kvs if kv["key"] == pick["key"]] != [extra]:
+                if without_age(g["path"]) != without_age(pick["file"]) or [kv for kv in kvs if kv["key"] == pick["key"]] != [extra]:
                     continue
                 g = {**g, "key_value": [kv for kv in kvs if kv != extra] or None}
             if left[content(g)] > 0:

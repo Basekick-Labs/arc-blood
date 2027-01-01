@@ -382,6 +382,22 @@ def good(name, token=False, trust=None, **settings):
         return out, err
 
 
+# A stop during the checks of the store: the lines that the log has by then are written. The store takes connections and never answers.
+with socket.socket() as silent, tempfile.TemporaryDirectory() as where:
+    silent.bind(("127.0.0.1", 0))
+    silent.listen(16)
+    silent.settimeout(60)
+    p = start(where, ARC_SERVER_PORT=free_port(), ARC_STORAGE_BACKEND="s3", ARC_STORAGE_S3_BUCKET="b", ARC_STORAGE_S3_ENDPOINT=f"127.0.0.1:{silent.getsockname()[1]}", ARC_STORAGE_S3_USE_SSL="false", ARC_STORAGE_S3_PATH_STYLE="true", ARC_STORAGE_S3_ACCESS_KEY="k", ARC_STORAGE_S3_SECRET_KEY="s")
+    try:
+        asked = silent.accept()[0]
+        p.send_signal(signal.SIGTERM)
+        out, err = p.communicate(timeout=60)
+        asked.close()
+    except (TimeoutError, subprocess.TimeoutExpired):
+        p.kill()
+        out, err = p.communicate()
+    ok("a stop during the checks of the store: exit code 1, and the log is written", p.returncode == 1 and "Stopped by a signal" in err and "Storage backend initialized" in out, (p.returncode, end_of(out), end_of(err)))
+
 # The same start without a mistake creates files and shows a token, so the checks above can fail.
 good("a good start", token=True)
 for name, trust in (("good", "good.crt"), ("chain", "root.crt")):

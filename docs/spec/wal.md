@@ -161,7 +161,7 @@ What the gate cannot do: when something else fills the disk faster than the buff
 
 Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on no other unit.
 
-- **`Wal`**, called by ingest: `append`, `mark_flushed`, `flush_failed`, `retract`, `record_intent`, `pending`, `position`, `pending_before`, `replay_soon`.
+- **`Wal`**, called by ingest: `append`, `mark_flushed`, `flush_failed`, `retract`, `record_intent`, `pending`, `position`, `pending_before`, `replay_soon`, `owed`.
 - **`Replay`**, implemented by `arc_msgpack`: decodes an entry and puts its rows back into the buffer.
 - **`Flusher`**, implemented by ingest: `flush_all` and `adopt_intent`.
 
@@ -184,6 +184,8 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 **`pending_before(database, position)`** is the same without what this process appended after `position()` was called. A delete of rows needs it: on a busy database `pending` is never 0. It holds the file locks, takes the position, flushes the whole database, and changes files only when the answer is 0. A write can be in the log and not in the buffer at that moment; then the caller flushes and asks again, with the same position. The log knows the database of an entry, not its measurement. The name `""` stands for all databases, for a backup.
 
 **`replay_soon()`** makes the maintenance replay failed rows within about a second, instead of after `wal.recovery_interval_seconds`. It is for a caller that waits for one of the two counts above. A replay can fail for the same reason as the flush did, so the caller needs a time limit. It is called after the flush has ended. Such an early pass does not count as one of the attempts after which a file is set aside.
+
+**`owed()`** says whether accepted rows are in no buffer and not in storage: rows of a flush that failed, until their replay has handed them over, and files of an earlier process that are not read to their end. `failures` counts how often that began. Who wants to know that all rows accepted so far are in the buffer, in a flush or in storage asks before and after the look at the buffer; nothing may be owed either time, and `failures` has to be the same. Rows in files that were set aside, or are not in the directory any more, are not owed, like in `pending`; when such a file is back, they are. Under another name it is a file that nobody has seen before, so that begins with the next look at the directory. While nothing has failed the question costs nothing; otherwise it looks at each open entry.
 
 **Rows can be stored twice** in these cases:
 
