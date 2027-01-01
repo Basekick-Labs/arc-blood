@@ -86,6 +86,6 @@ Assigned, without a row above yet: Iceberg (ssw5).
 4. Set `export BLOOD_CACHE_MAX_GB=80` in each shell that calls `blood` when several worktrees build on one machine: they share a cache that is cut to about 1 GB otherwise, and a build takes minutes instead of seconds. Run `blood check`, `blood lint`, `blood test --all-reaching`, build the binary and exercise the change in it.
 5. Open the PR with the tables and test results. Squash-merge it when CI is green.
    - The branch does not have to contain the newest commit of main. When all four jobs are green and GitHub reports no conflict, merge, also when main has moved since. In that case first merge main into your branch locally and run `blood check` and `blood build arc.main`: two pull requests that are green alone can break the build together. One such round is enough, also when main moves again meanwhile. Rebase and wait for CI again only when that fails, when there is a conflict, or when you know that a merged PR changed something yours calls.
-   - After merging, watch the CI run of your commit on main. If it fails, fixing or reverting it comes before other work.
+   - After merging, watch the first CI run on main that contains your commit: main has one run at a time, and of those that wait only the newest stays. If it fails, look through the commits since the last green run. Fixing or reverting the cause comes before other work.
 
 Branches: `feat/...`, `fix/...`, `docs/...`. Commits: `feat(scope): description`. No attribution lines.
