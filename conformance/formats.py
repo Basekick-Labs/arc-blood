@@ -382,6 +382,9 @@ def arrow_columns(fields, batch, body, dictionaries):
             codes, members = ints(buf(), 8, True, n), [column(c) for c in f["children"]]
             if any(len(m) != n for m in members) or len(members) != len(f["codes"]):
                 raise ValueError("Arrow union members differ in length or number")
+            for code, m, c in zip(f["codes"], members, f["children"]):
+                if c["type"] != "union" and any(v is not None and code != now for v, now in zip(m, codes)):
+                    raise ValueError("a value in an Arrow union member that is not the one of its row")
             return [[c, members[f["codes"].index(c)][i]] for i, c in enumerate(codes)]
         valid = buf()
         ok = [not valid or bool(valid[i >> 3] >> (i & 7) & 1) for i in range(n)]
