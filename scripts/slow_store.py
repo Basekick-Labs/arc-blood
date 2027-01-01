@@ -49,8 +49,8 @@ assert store.call('PUT', '/' + BUCKET)[0] in (200, 409)
 d = tempfile.mkdtemp(prefix='arc-slow-'); port = free_port(); live = None
 env = {'PATH': '/usr/bin:/bin', 'HOME': d, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_SERVER_HOST': '127.0.0.1', 'ARC_SERVER_PORT': str(port), 'ARC_AUTH_ENABLED': 'false', 'ARC_LOG_FORMAT': 'json',
        'ARC_STORAGE_BACKEND': 's3', 'ARC_STORAGE_S3_BUCKET': BUCKET, 'ARC_STORAGE_S3_ENDPOINT': 'http://127.0.0.1:%d' % proxy.port, 'ARC_STORAGE_S3_PATH_STYLE': 'true', 'ARC_STORAGE_S3_ACCESS_KEY': s3.KEY, 'ARC_STORAGE_S3_SECRET_KEY': s3.SECRET,
-       # Each write fills a buffer and takes about 54 KB. They are slowed down from 16 MB on, a quarter of the limit.
-       'ARC_INGEST_MAX_BUFFER_SIZE': '500', 'ARC_INGEST_MAX_BUFFERED_BYTES': '64MB', 'ARC_INGEST_FLUSH_WORKERS': '2', 'ARC_DATABASE_MAX_CONNECTIONS': '4', 'ARC_DATABASE_THREAD_COUNT': '2'}
+       # Each write fills a buffer and takes about 54 KB. They are slowed down from 32 MB on, a quarter of the limit.
+       'ARC_INGEST_MAX_BUFFER_SIZE': '500', 'ARC_INGEST_MAX_BUFFER_AGE_MS': '3600000', 'ARC_INGEST_FLUSH_TIMEOUT_SECONDS': '150', 'ARC_INGEST_MAX_BUFFERED_BYTES': '128MB', 'ARC_INGEST_FLUSH_WORKERS': '2', 'ARC_DATABASE_MAX_CONNECTIONS': '4', 'ARC_DATABASE_THREAD_COUNT': '2'}
 def end():
     if live and live.poll() is None: live.kill(); live.wait()
     shutil.rmtree(d, ignore_errors=True)
@@ -90,8 +90,8 @@ took = [write(n) for n in range(8)]; assert all(s == 204 for s, _, _ in took) an
 assert ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
 proxy.open.clear()
 next_row, late = 8, 0
-# Fills the 16 MB, and then more writes wait at once than the server has workers (24 with these settings).
-for _ in range(2):
+# Fills the 32 MB, and then more writes wait at once than the server has workers (24 with these settings).
+for turn in range(4):
     threads, got = writers(next_row, WRITERS); next_row += WRITERS
     worst = 0
     while any(t.is_alive() for t in threads):
@@ -102,10 +102,13 @@ for _ in range(2):
     times = sorted(t for _, _, t in got.values()); late = sum(t > 0.9 for t in times)
     print('%d writes: %d answers late, the last after %.1f s; other requests at most %.2f s' % (WRITERS, late, times[-1], worst))
     assert times[-1] < 20 and worst < 2, (times[-1], worst)
-# The last ones all met a full buffer.
-assert late > WRITERS * 0.9, late
+    # By then all of them meet a full buffer.
+    if turn == 3: assert late == WRITERS, late
 threads, got = writers(next_row, 40); next_row += 40
-time.sleep(0.5)
+taken = lambda: json.loads(ask('GET', '/api/v1/write/line-protocol/stats')[1])
+before = time.monotonic()
+while '"total_records_buffered": %d' % (next_row * 500) not in json.dumps(taken()):
+    assert time.monotonic() < before + 20, taken()
 assert len(got) < 40, 'nobody waits'
 began = time.monotonic(); live.send_signal(signal.SIGTERM)
 for t in threads: t.join()
