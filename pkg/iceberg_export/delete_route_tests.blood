@@ -1,0 +1,60 @@
+/// The drop behind the real route that deletes a database.
+namespace iceberg_export
+
+priv layer OfExport: lifecycle.ExportedTables needs { Drops } {
+    fn look(database: str) -> u64 { Drops.look(database) }
+    fn dropping(ticket: u64) -> Option<str> { Drops.dropping(ticket) }
+    fn dropped(ticket: u64) { Drops.dropped(ticket) }
+}
+
+priv layer DatabaseRoutes: server.Handler
+    needs { lifecycle.Store, lifecycle.Writers, lifecycle.ExportedTables, lifecycle.Viewer, compaction.FileLocks, compaction.OpenJobs, std.Log, std.sys.Clock, std.tasks.Tasks } {
+    fn routes(mut b: server.Routes) fails { server.RouteError } { lifecycle.routes(mut b)? }
+    fn handle(mut req: server.Request) -> server.Response { lifecycle.handle(mut req, lifecycle.DeleteSettings { enabled: true }) }
+    fn handle_inline(mut _req: server.Request) -> server.Response { server.Response.empty(597) }
+}
+
+priv fn delete_route(database: str) -> (u16, str) needs { server.Handler, server.Gate } {
+    let .Ok(routes) = try server.collect_routes() else { return (599, "") }
+    let .Some(req) = server.Request.parse("DELETE /api/v1/databases/$database?confirm=true HTTP/1.1\r\nHost: a\r\n\r\n", "") else { return (598, "") }
+    let r = server.call(routes, mut req)
+    req.release()
+    (r.status, std.text.from_utf8_lossy(r.body.view_of()))
+}
+
+test "a delete by the route that gets only some files, a pass, and the delete again" {
+    let (kept, hint) = (std.sync.Shared.new_atomic(true), std.sync.Shared.new_atomic(false))
+    defer { std.sync.Shared.release_atomic(move kept); std.sync.Shared.release_atomic(move hint) }
+    provide {
+        std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, compaction.FileLocks.Live(""), Queue.Live(std.time.millis(0), std.time.millis(300_000)), Chores.Live,
+        lifecycle.Writers.None, lifecycle.Viewer.Open, server.Gate.Open,
+    } { provide { Undeletable("b/2026/01/01/00/x.parquet", kept) } { provide { Undeletable("version-hint.text", hint) } { provide { Drops.Live(Tables {}), lifecycle.Store.Hot, OfExport, DatabaseRoutes } {
+        iceberg.create_catalog()?
+        let s = Tables {}
+        for k in ["db/a/2026/01/01/00/x.parquet", "db/b/2026/01/01/00/x.parquet", "other/a/2026/01/01/00/x.parquet"] { put_file(k)? }
+        assert compare_all(s)? == 3 && work_all(s) == 3 && there("db").ends_with(" a,b")
+        // One file cannot be deleted: what is left is a new table.
+        let (status, body) = delete_route("db")
+        assert status == 500 && body.contains("Partial deletion")
+        assert iceberg.catalog_tables()?.len() == 1
+        let _ = work_drops()
+        assert there("db") == "0 "
+        let _ = work_all(s)
+        assert there("db").ends_with(" b") && storage.Storage.exists(.Hot, "db/b/2026/01/01/00/x.parquet")?
+        // Again, and now the hint stays at first: the data goes all the same, and the answer says so without a path.
+        kept.with({ k => k.store(false, .SeqCst) })
+        hint.with({ k => k.store(true, .SeqCst) })
+        let (status, body) = delete_route("db")
+        assert status == 200 && body.contains("could not be dropped") && !body.contains("/data") && !body.contains("metadata")
+        assert !storage.Storage.exists(.Hot, "db/b/2026/01/01/00/x.parquet")?
+        // A repeated delete finds no database, and drops the tables.
+        hint.with({ k => k.store(false, .SeqCst) })
+        let (status, body) = delete_route("db")
+        assert status == 404 && !body.contains("could not be dropped")
+        let _ = work_drops()
+        let _ = compare_all(s)?
+        let _ = work_all(s)
+        assert there("db") == "0 " && there("other").ends_with(" a") && iceberg.drops()?.is_empty() && Drops.unfinished().is_empty()
+    } } } }
+}
