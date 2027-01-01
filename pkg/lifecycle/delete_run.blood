@@ -18,7 +18,8 @@ pub shareable service FileSwaps {
     fn unfinished(prefix: str) -> Vec<str> fails { storage.Error }
     /// Puts the file at the local path `made` in the place of `key`, named `name` in the same
     /// directory. Call it with the hold on both. The old file goes when no query reads it any more.
-    fn swap(table: Table, key: str, made: str, name: str, empty: bool) -> Swap
+    /// `cancel` ends an upload to an object store.
+    fn swap(table: Table, key: str, made: str, name: str, empty: bool, cancel: server.Cancel) -> Swap
 }
 
 pub layer FileSwaps.OfCompaction: FileSwaps
@@ -26,8 +27,8 @@ pub layer FileSwaps.OfCompaction: FileSwaps
 {
     fn settle(prefix: str, limit: std.time.Duration) { let _ = compaction.settle(prefix, limit) }
     fn unfinished(prefix: str) -> Vec<str> fails { storage.Error } { compaction.unfinished_files(prefix)? }
-    fn swap(table: Table, key: str, made: str, name: str, empty: bool) -> Swap {
-        let r = compaction.replace_file(compaction.Replacement { database: table.database.clone(), measurement: table.measurement.clone(), input: key.clone(), made: made.clone(), output: name.clone(), empty }, || -> bool { false })
+    fn swap(table: Table, key: str, made: str, name: str, empty: bool, cancel: server.Cancel) -> Swap {
+        let r = compaction.replace_file(compaction.Replacement { database: table.database.clone(), measurement: table.measurement.clone(), input: key.clone(), made: made.clone(), output: name.clone(), empty }, || -> bool { is_ending(cancel) })
         match r.outcome {
             .Merged => .Done,
             .Failed { message, open } => if open { .Undecided { why: message.clone() } } else { .Unchanged { why: message.clone() } },
@@ -154,6 +155,8 @@ pub fn clear_leftovers(directory: str) needs { storage.Storage, std.sys.Fs, std.
     }
 }
 
+const ENDING: str = "the server is stopping or the client has left"
+
 /// The delete, when no file can change and `o.dir` is there.
 fn delete_found(o: DeleteOrder, mut made: Written, cancel: server.Cancel) -> server.Response
     needs { Store, RowCounts, RowRewrites, FileSwaps, query.Anchors, compaction.OpenJobs, compaction.Readers, storage.Storage, storage.NameTime, std.Log, std.sys.Clock, std.sys.Fs }
@@ -165,7 +168,7 @@ fn delete_found(o: DeleteOrder, mut made: Written, cancel: server.Cancel) -> ser
     let _ = within_limits(affected, o.limits, o.confirm) catch { e => return refusal(e, o.started) }
     if affected.is_empty() { return json_answer(200, DeleteResult { success: true, execution_time_ms: elapsed_ms(o.started), files_processed: .Some([]) }) }
     let r = RowRewrites.find(o.table, query.Anchors.resolve(database, measurement), [f.path.clone() for f in files], o.condition, o.limits.max_rows, o.dir, cancel) catch { e => return not_found_rows(o, e) }
-    let done = DeleteProgress { files: r.found.len(), rows: 0, processed: [], failed: [], misplaced: 0, returning: 0, ended: .None }
+    let done = DeleteProgress { files: r.found.len(), rows: 0, processed: [], failed: [], misplaced: 0, undecided: 0, returning: 0, ended: .None }
     let gone = remove_whole("$database/$measurement/", [files[i].key.clone() for i in r.whole], cancel)
     // Before the answer says that they are deleted. After a power loss they would be back otherwise.
     let unsafe = if gone.is_empty() { "" } else { removal_problem(gone) }
@@ -181,7 +184,7 @@ fn delete_found(o: DeleteOrder, mut made: Written, cancel: server.Cancel) -> ser
             continue
         }
         if is_ending(cancel) {
-            done.ended = .Some("the server is stopping or the client has left")
+            done.ended = .Some(ENDING)
             break
         }
         let key = files[f.file].key.clone()
@@ -199,10 +202,14 @@ fn delete_found(o: DeleteOrder, mut made: Written, cancel: server.Cancel) -> ser
             }
             .Unchanged { why } => {
                 done.failed.push(file_name(key))
-                std.Log.error("Cannot delete rows of a file; it is unchanged", [.Str("file", key), .Str("error", why)])
+                if is_ending(cancel) {
+                    done.ended = .Some(ENDING)
+                    std.Log.info("The rows of a file are not deleted, because the delete was ended", [.Str("file", key)])
+                } else { std.Log.error("Cannot delete rows of a file; it is unchanged", [.Str("file", key), .Str("error", why)]) }
             }
             .Undecided { why } => {
                 done.failed.push(file_name(key))
+                done.undecided += 1
                 std.Log.error("Cannot say yet whether the rows of a file are deleted; recovery decides", [.Str("file", key), .Str("error", why)])
             }
         }
@@ -223,7 +230,7 @@ fn delete_from(o: DeleteOrder, r: Rewriting, f: FileRows, key: str, mut written:
     let made = "${o.dir}/${f.file}.parquet"
     let left = RowRewrites.write(r, f.file, made, cancel) catch { e => return .Unchanged { why: rewrite_reason(e) } }
     let name = next_name(file_name(key), storage.NameTime.after(std.sys.Clock.wall()).ns)
-    let swap = FileSwaps.swap(o.table, key, made, name, left == 0)
+    let swap = FileSwaps.swap(o.table, key, made, name, left == 0, cancel)
     if swap is .Done { written.files += 1 }
     // It is still there when it was copied to another file system, and all of them could fill that.
     let _ = try std.sys.Fs.remove(made)
@@ -243,10 +250,13 @@ const WHOLE_WAIT_NS: u64 = 1_000_000_000
 /// Deletes files in which every row matches, and returns their keys. That needs no new file, but no
 /// query may be reading them. When one still does after a second, nothing is deleted: then they are
 /// replaced like the others, by files without rows. The same goes for a file that cannot be deleted.
+///
+/// In an object store all of them are replaced: a request to delete that got no answer can still arrive, when queries
+/// read the file again and nobody counts its rows.
 fn remove_whole(prefix: str, keys: Vec<str>, cancel: server.Cancel) -> Vec<str>
-    needs { Store, compaction.OpenJobs, compaction.Readers, std.Log, std.sys.Clock }
+    needs { Store, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock }
 {
-    if keys.is_empty() { return [] }
+    if keys.is_empty() || storage.Storage.configured(.Hot) is .Some(info) && info.kind != .Local { return [] }
     compaction.OpenJobs.hide(keys)
     defer compaction.OpenJobs.show(keys)
     let start = std.sys.Clock.now()
@@ -304,12 +314,15 @@ struct DeleteProgress {
     processed: Vec<str>
     failed: Vec<str>
     misplaced: u64
+    /// Failed files that may be replaced all the same.
+    undecided: u64
     /// Deleted files that a power loss could bring back.
     returning: u64
     ended: Option<str>
 }
 
-/// As Go Arc: 207 when some files failed. A delete that was ended early is a 503, as it only has to be repeated.
+/// As Go Arc: 207 when some files failed. A delete that was ended early is a 503, as it only has to be repeated. So is one
+/// that cannot say what became of a file: the count has only rows that are gone for certain.
 fn DeleteProgress.answer(p: DeleteProgress, took_ms: i64) -> server.Response {
     let result = DeleteResult {
         success: p.failed.is_empty() && p.returning == 0 && p.ended is .None, deleted_count: p.rows, affected_files: p.files, rewritten_files: p.processed.len()
@@ -320,6 +333,7 @@ fn DeleteProgress.answer(p: DeleteProgress, took_ms: i64) -> server.Response {
     let body = text[0..text.len() - 1].clone()
     if !p.failed.is_empty() { body.push(",\"failed_files\":${gocompat.encode(p.failed.clone())}") }
     let failed = "${p.failed.len()} of ${p.files} files failed to process${if p.misplaced > 0 { " (${p.misplaced} of them cannot be changed, because they are not in the directory of an hour or a day; a retry does not help for those)" } else { "" }}"
+    if p.undecided > 0 { failed.push("; it is not known yet whether the rows of ${p.undecided} of them are deleted, and deleted_count does not have them; retry to finish") }
     let why = match p.ended {
         .Some(ended) => "Delete incomplete: $ended${if p.failed.is_empty() { "" } else { "; $failed" }}; the rows of the files in files_processed are deleted; retry to finish",
         .None => if p.failed.is_empty() { "" } else { failed },
@@ -327,7 +341,8 @@ fn DeleteProgress.answer(p: DeleteProgress, took_ms: i64) -> server.Response {
     if p.returning > 0 {
         why = "$why${if why.is_empty() { "" } else { "; " }}${p.returning} files in files_processed are deleted, but the disk did not confirm it: after a power loss their rows could be back, so repeat the delete then"
     }
-    let answer = server.Response.json(if p.ended is .Some(_) { 503 } else { 207 }, "$body,\"error\":${gocompat.encode(why)}}")
-    if p.ended is .Some(_) { answer.add_header("Retry-After", "30") }
+    let again = p.ended is .Some(_) || p.undecided > 0
+    let answer = server.Response.json(if again { 503 } else { 207 }, "$body,\"error\":${gocompat.encode(why)}}")
+    if again { answer.add_header("Retry-After", "30") }
     answer
 }

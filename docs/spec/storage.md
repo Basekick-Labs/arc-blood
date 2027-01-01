@@ -180,7 +180,7 @@ S3 details: region defaults to `us-east-1`. A scheme written in the endpoint win
 
 ## 4a. Azure Blob storage
 
-`pkg/arc_azure`. So far it has addresses, logins, signatures and the requests for small objects, reads, deletes and listings; the server does not use it yet. What is marked **[run]** about answers comes from the emulator Azurite 3.38, not from Azure. `scripts/azure_probe.py` is ready to ask a real account, and nobody has done that yet.
+`pkg/arc_azure`. So far it has addresses, logins, signatures, the requests for small objects, reads, deletes and listings, and uploads in blocks; the server does not use it yet. What is marked **[run]** about answers comes from the emulator Azurite 3.38, not from Azure. `scripts/azure_probe.py` is ready to ask a real account, and nobody has done that yet.
 
 **Logins** (`find`). The first that is set counts, as in Go: connection string, SAS token, account key, managed identity. The last one is refused, because it is not supported yet **[diff]**.
 
@@ -203,14 +203,22 @@ S3 details: region defaults to `us-east-1`. A scheme written in the endpoint win
 - A range from the end of the object on is refused with 416 by Azure (documented); Azurite answers 206 with nothing **[run]**. Both are errors here, so a caller must not ask.
 - Not yet: deletes in one request for many objects, which Go has (256 at a time).
 
-`scripts/azure_steps.py` runs the calls on Azurite in CI, with names of other characters and a listing of more than one page. Broken connections, refusals and strange answers are in the unit tests.
+`scripts/azure_uploads.py` sends uploads, `settle` and deletes through a line that delivers requests late or twice and loses answers, more often than not for the last request, and compares every key with what it must hold **[run, in CI]**. `scripts/azure_steps.py` runs the calls on Azurite in CI, with names of other characters and a listing of more than one page. Broken connections, refusals and strange answers are in the unit tests.
 
-**How an upload that failed is kept from appearing later** (planned). Azure has no id of an upload and no request that ends one: whoever commits a list of blocks makes the object. The rules:
+- When "no object" is refused although nothing is there, `put_if` makes a mark object as `settle` does, which ends all uploads to the key, and replaces it. On the emulator an open block of an upload that never ended takes the key **[run]**; it would otherwise stay taken for up to a week. Azure does not document this case.
 
-- Every try of a block has a new id. A commit names only blocks that the store has acknowledged, as `Uncommitted`, and always has a condition: that there is no object, or that it has the version that was seen when the upload began. So a commit that is still under way can only work while its blocks are open.
-- `settle` stores a block of its own and commits only that one; Azure then drops all others. The object that this makes has a mark, counts as missing everywhere, and is deleted. Where there is an object already, its own blocks are committed again with its properties, which also drops the open ones.
+**How an upload that failed is kept from appearing later** (`upload.blood`). Azure has no id of an upload and no request that ends one: whoever commits a list of blocks makes the object. The rules:
+
+- Every try of a block has a new id. A commit names only blocks that the store has acknowledged, as `Uncommitted`, and always has a condition: that there is no object, or that it has the version that was seen when the upload began. So a commit that is still under way can only work while its blocks are open. This holds also when a caller sends a block once more after a failure.
+- An empty object has no block, because Azure may refuse one without content; Azurite takes it **[run]**. Where nothing is there, a mark object is made first, and the empty list replaces exactly that version, so it too can work only once **[run]**.
+- When the last request of an upload was sent and did not succeed, `settle` runs, whatever the answer was. A second copy of a refused request could still work later: after a delete by somebody else, or once a lease has ended (on Azurite the same request gives 412 and afterwards 201 **[run]**). Then the object at the key is looked up by the mark of the upload in its metadata. Success is "stored". Not there means failed for certain only when nobody else writes the key; otherwise it stays unknown. A caller that gets "unknown" must call `settle` before it writes the key again. If `settle` cannot do its work, the outcome is unknown. `put_if` does not go this far: after a refusal for another reason than its condition, a second copy of its request could still work.
+- When somebody else wrote or deleted the object since the upload began, the upload fails with `ObjectChanged` and the object of the other stays. A mark object that somebody ended meanwhile gives the same. When others may write the key too, this failure counts as unknown once the last request was sent: the upload can have been stored for a moment.
+- `settle` stores a block of its own and commits only that one; Azure then drops all others. The object that this makes has a mark, counts as missing everywhere, and is deleted. At a key that ends in `.parquet` it is a Parquet file without rows and with only the column `time`: DuckDB lists the container itself, and with one it gives the same answers, while it cannot read a file of one byte **[run]**. Where there is an object already, its own blocks are committed again with its properties, metadata and tier, which also drops the open ones. The object gets a new version, and loses its tags, its encryption scope and its policies; names of metadata come in small letters. One without a list of blocks, as another program can have made it, gets one from its own content. An append or page blob is an error.
 - It does so also when no open block is listed. After a DELETE, Azurite lists none and still takes a late commit of them, but no longer after the fence **[run]**. Whether Azure does the same is not documented.
 - A block is refused when its id has another length than the open ones **[run]**. So the block of `settle` takes the length of those that are listed. After a DELETE none are listed; Azurite then takes any length, and the fence still works **[run]**, but Azure's documentation does not say. If it is refused all the same, the outcome is unknown and is reported so.
+- A mark object can stay: when a server is killed between the two last requests of `settle`, or between the mark object and the content of an empty object or of `put_if`; when the second of these is refused; and when the request for a mark object arrives late. It counts as missing. The next `settle` of that key removes it, and a write replaces it; until a start of the server looks for them, others stay. One that arrives late can end an upload that began since, which then fails with `ObjectChanged`.
+- `settle` fails each time for an object in the archive or with a lease, and when the login may not delete or a policy forbids it. In the last two cases the mark object stays: the key counts as missing, and `put_if` or an upload can still replace it if the policy lets them.
+- An upload has at most 50,000 blocks, the limit of Azure.
 - A block that arrives twice, long after it was acknowledged, can defeat this. Only something between Arc and Azure that repeats requests can do that. The client of Blood (`http.ClientFetch`) sends a PUT once, also when the connection ends without an answer **[run, without TLS]**. By its source it repeats only a GET or HEAD, once, when nothing of an answer came.
 
 ## 5. Differences between backends to keep
@@ -230,6 +238,8 @@ Each needs a pinning test.
 | `.part` names in `list_unusable` | left out | reported |
 
 GCS also refuses negative offsets.
+
+On Azure a listing of uploads that have not ended has only keys without an object. Where one is there, open blocks are not reported. An upload that began before that object can still end after the object is deleted, so whoever ends old uploads must also call `settle` for keys that it deletes and that may have had an upload.
 
 **One check for all of them**: `storage.broken_promises` in `pkg/storage/promises.blood` uses a store as the server does and returns what is wrong, in words. It covers whole objects or none, `settle`, reads that never mix two objects, listings, deletes, names and secrets in error texts. The local store and `S3Storage` pass it in memory, the local store also on disk, and `S3Storage` on SeaweedFS in CI (`scripts/store_promises.py`) **[run]**. A new store has to pass it too. It does not check `write_if` (the program for real stores asks `keeps_conditions`), `adopt`, a wrong size or listings of many pages, and it cannot see what a lost answer, a kill or another process does; the tests of each store do that.
 
@@ -288,7 +298,7 @@ Metrics: `arc_storage_writes_total`, `arc_storage_write_bytes_total`, `arc_stora
 
 - **One server for each bucket and prefix.** Two servers that use the same one are not supported: nothing keeps them apart, and each would delete, replay or finish what the other is working on.
 - **Compaction** works as on a local disk; what differs is in section 5.2 of `compaction.md`. Each job copies its files to `compaction.temp_directory`, which needs room for the old files and the new one, for as many jobs as `compaction.max_concurrent`. A job looks for that room before it begins, but not at what the others still need; one that finds too little fails and is tried in a later cycle. Jobs that an earlier server left unfinished, Go Arc too, are ended after the start.
-- **Not on S3 yet**: deleting rows, and backups. With `backup.enabled` the start warns, `backup.local_path` is not touched, and the routes of backups are not there. A delete with `dry_run` works; a real one is refused with 501.
+- **Not on S3 yet**: backups. With `backup.enabled` the start warns, `backup.local_path` is not touched, and the routes of backups are not there.
 - **At the start** the server writes and reads a small object (`storage.startup_write_check`), and begins an upload and ends it, always. It does not start when one of these fails, when the certificate is not trusted, or when the bucket cannot be reached: later it would acknowledge rows that it cannot store. When the object of the check cannot be deleted, it only warns. Go does not try uploads **[diff]**.
 - **Rights** that the keys need: `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket`, `s3:ListBucketMultipartUploads` and `s3:AbortMultipartUpload`. Only SeaweedFS was tried, from 4.52 on; AWS and MinIO were not.
 - **Keys** come from `s3_access_key` and `s3_secret_key`, else from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. They are never mixed: one key without the other stops the start, and a token from the environment is not used with keys from the settings. Fixed keys that expire are not renewed: from then on flushes and queries fail with the store's answer, and rows stay in the log until a start with new keys. Without fixed keys they come from a source of the environment (section 4):
@@ -342,9 +352,9 @@ SeaweedFS traps for tests **[run]**: with the default volume count it answers 50
 2. The service and the local layer: write, streamed write, read, size, exists, listings, delete, batch delete, name spelling, directory cache and races. **Slices 1 and 2 are done.**
 3. Startup write check, write health, metrics. **Done**, also in the server. Go Arc checks the destination of its backups too when it starts, which adds a write and a read to the metrics; here that comes with the backup unit.
 4. Local: if absent, resume and the other staging calls, move. (`adopt`, `remove_dir`, `sync`, `list_staged`, `delete_staged` and `list_unusable` are done.)
-5. S3, in small steps: signing and addresses (`pkg/arc_s3`, **done**); client, errors, retries, single put, reads, listings, deletes and multipart (**done**); the layer in `pkg/arc_s3`; private CA; DuckDB; the server (**done**). Open: roles of machines and pods, row deletes on S3.
+5. S3, in small steps: signing and addresses (`pkg/arc_s3`, **done**); client, errors, retries, single put, reads, listings, deletes and multipart (**done**); the layer in `pkg/arc_s3`; private CA; DuckDB; the server (**done**). Open: roles of machines and pods.
 6. S3: server-side copy, if absent.
-7. Azure (section 4a): logins, addresses, signatures and the client (`pkg/arc_azure`, **done**); then uploads that cannot appear later, the layer, queries, the server; managed identity last.
+7. Azure (section 4a): logins, addresses, signatures, the client and uploads that cannot appear later (`pkg/arc_azure`, **done**); then the layer, queries, the server; managed identity last.
 8. GCS: metadata-server credentials. A key file fails at startup (section 10).
 9. Overlap check and the retired-file delete journal, when backup and compaction need them.
 

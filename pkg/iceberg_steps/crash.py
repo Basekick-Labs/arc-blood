@@ -7,7 +7,8 @@ Right after each kill the catalog and the hint have to name files that are there
 right, and is killed at each of its own disk calls too. Then the catalog and the published version have to be one
 version, with the rows of before the commit or of after it, and the same commit has to work. PyIceberg reads the
 version of the catalog after each kill, DuckDB the published one after each commit that was not killed.
-Before the last commit the catalog is one from before the compaction, as after a restore.
+Last, the old versions and what nobody needs are removed, and that is killed at each of its calls too: every version
+that is still there can be read then. Before the last commit the catalog is one from before the compaction, as after a restore.
 A kill does not lose what the system holds in memory: what is synced when is not tested here.
 """
 
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 
+from pyiceberg.manifest import read_manifest_list
 from pyiceberg.table import StaticTable
 
 BIN, CLI, EXTENSIONS = (os.path.abspath(p) for p in sys.argv[1:4])
@@ -26,7 +28,7 @@ BIN, CLI, EXTENSIONS = (os.path.abspath(p) for p in sys.argv[1:4])
 # Without it, once for each way in which it puts a table right: the same words and the same number of calls.
 ALL = sys.argv[4:] == ["all"]
 DAY = 1_700_006_400
-FILES = {"a": [1, 2, 3], "b": [4, 5], "c": [6], "ab": [1, 2, 3, 4, 5]}
+FILES = {"a": [1, 2, 3], "b": [4, 5], "c": [6], "ab": [1, 2, 3, 4, 5], "d": [7], "e": [8], "f": [9], "g": [10], "h": [11]}
 STEPS = [("a new table", ["+a", "+b"], ["a", "b"]), ("an append", ["+c"], ["a", "b", "c"]), ("a compaction", ["+ab", "-a", "-b"], ["ab", "c"]), ("a delete", ["-c"], ["ab"])]
 TABLE = "arc_my-db.db/cpu"
 
@@ -57,9 +59,9 @@ class Place:
     def data(self, name):
         return f"{self.work}/data/{name}.parquet"
 
-    def run(self, args, at=0, commit=""):
+    def run(self, args, at=0, commit="", clean=""):
         files = [a[0] + self.data(a[1:]) for a in args]
-        env = {**os.environ, "CRASH_AT": str(at), "CRASH_SQL": commit}
+        env = {**os.environ, "CRASH_AT": str(at), "CRASH_SQL": commit, "CLEAN_VERSIONS": clean}
         r = subprocess.run([BIN, "store", self.root, TABLE, self.catalog, "2", *files], env=env, capture_output=True, text=True, timeout=120)
         assert r.returncode in (0, -9), (args, at, r.stdout, r.stderr)
         assert "NOT PUBLISHED" not in r.stdout, r.stdout
@@ -93,6 +95,20 @@ class Place:
                 hint = h.read()
             assert os.path.exists(f"{where}/v{hint}.metadata.json"), (what, "the hint names a missing file", hint)
 
+    def names(self):
+        return sorted(os.listdir(f"{self.root}/{TABLE}/metadata"))
+
+    def all_whole(self, what):
+        """Every version on the disk has its lists and manifests. Without PyIceberg's cache, which knows removed files."""
+        where = f"{self.root}/{TABLE}/metadata"
+        for name in self.names():
+            if name.endswith(".metadata.json"):
+                table = StaticTable.from_metadata(f"{where}/{name}")
+                for s in table.metadata.snapshots:
+                    assert os.path.exists(s.manifest_list.removeprefix("file://")), (what, name, s.manifest_list)
+                    for m in read_manifest_list(table.io.new_input(s.manifest_list)):
+                        assert os.path.exists(m.manifest_path.removeprefix("file://")), (what, name, m.manifest_path)
+
     def files(self):
         """The Parquet files of the table, by the catalog, after a look at their rows. The published version has to be the same file."""
         name = self.row()
@@ -110,6 +126,40 @@ class Place:
         files = sorted(os.path.basename(t.file.file_path).removesuffix(".parquet") for t in table.scan().plan_files())
         assert sorted(table.scan().to_arrow()["n"].to_pylist()) == ids_of(files), files
         return files
+
+
+def cleaning(p, files):
+    """Some more appends, so that small manifests are merged, and then a cleanup that is killed at each call."""
+    for name in "defgh":
+        p.run(["+" + name])
+        files = sorted(files + [name])
+    where = f"{p.root}/{TABLE}/metadata"
+    with open(f"{where}/left-m0.avro", "w") as h:
+        h.write("nobody's")
+    assert p.files() == files
+    start, many = p.save(), len(p.names())
+    calls = int(p.run([], clean="1")["calls"])
+    clean = p.names()
+    p.all_whole("cleaned")
+    assert p.files() == files and "left-m0.avro" not in clean and len(clean) < many / 2, (many, clean)
+    assert len([n for n in clean if n.startswith("v") and n.endswith(".json")]) == 2, clean
+    again = p.run([], clean="1")
+    assert again["cleaned"].strip() == "0 0", again
+    rows = duckdb(f"SET unsafe_enable_version_guessing = false; SELECT n FROM iceberg_scan('{p.root}/{TABLE}') ORDER BY n")
+    assert [int(n) for n in rows] == ids_of(files), rows
+    kills = 0
+    for at in range(1, calls + 1):
+        p.back_to(start)
+        assert p.run([], at, clean="1") is None, (at, "was not killed")
+        kills += 1
+        p.nothing_dangles(("cleaning", at))
+        p.all_whole(("cleaning", at))
+        assert p.files() == files, ("cleaning", at)
+        assert p.run([])["mended"].strip() == "", ("cleaning", at, "a repair")
+        p.run([], clean="1")
+        assert p.names() == clean, ("cleaning", at, p.names())
+    print(f"a cleanup: {calls} disk calls, {many} files before and {len(clean)} after")
+    return kills
 
 
 def main():
@@ -160,6 +210,7 @@ def main():
             assert [int(n) for n in hidden] == ids_of(after) and p.files() == after, (what, hidden)
             before = after
             print(f"{what}: {calls} disk calls")
+        kills += cleaning(p, before)
     for (words, n), times in ways.items():
         print(f"put right in {n} calls, {times} times: {words.strip() or 'nothing to do'}")
     assert len(ways) >= 3, ways

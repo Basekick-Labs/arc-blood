@@ -19,11 +19,11 @@ A feature counts as working only when the conformance tests get the same answers
 | Enterprise license | In progress: a license file is loaded; no activation with `license.key`, and `max_cores` limits only the threads for queries |
 | Line protocol and MessagePack ingestion | In progress: line protocol and MessagePack writes, with decimal columns; no reading of the memory limit of the process |
 | Queries: JSON, MessagePack, Arrow | In progress: `POST /api/v1/query`, `/msgpack`, `/arrow` and `/estimate`, the measurement and schema routes; running queries can be listed and cancelled with a license; answers compressed with gzip or zstd; files outside the times of a query are left out; no schema rebuild |
-| Local storage, then S3, Azure and GCS | In progress: local storage, and S3 for a single server, without deletes of rows there ([spec](docs/spec/storage.md)) |
+| Local storage, then S3, Azure and GCS | In progress: local storage, and S3 for a single server ([spec](docs/spec/storage.md)) |
 | Write-ahead log | Works: writes, recovery, maintenance, free disk space, metrics |
 | Compaction | Works: hourly and daily files, both schedules, and the routes to start and follow a cycle; S3 works too |
-| Databases, delete, retention, continuous queries | In progress: databases, retention policies and continuous queries; an administrator can delete a database, delete rows, and run a retention policy or a continuous query; nothing runs by itself yet |
-| Imports | In progress: CSV, line protocol, TLE and Parquet files; no `types=native` and no `ingest.decimal_columns` for Parquet yet |
+| Databases, delete, retention, continuous queries | In progress: databases, retention policies and continuous queries; an administrator can delete a database, delete rows, and run a retention policy or a continuous query. With a license, retention runs by its schedule; continuous queries do not run by themselves yet |
+| Imports | In progress: CSV, line protocol, TLE and Parquet files |
 | MQTT | In progress: connections to brokers, subscriptions and their routes, and messages to rows ([spec](docs/spec/mqtt.md)); not in the server yet |
 | Backup | In progress: backups while the server goes on, to a local directory; restoring them needs Go Arc for now |
 | Iceberg | In progress: the table format, file entries and commits; not in the server yet |

@@ -163,3 +163,80 @@ test "a window is stored exactly once, wherever the server is killed" {
         }
     }
 }
+
+/// Files of `d.out` cannot be written while `full` is 1.
+layer OutputRefused(full: std.sync.Shared<std.sync.Atomic<i64>>): storage.Storage needs { storage.Storage } {
+    fn write(on: storage.StoreId, key: str, body: [u8]) fails { storage.Error } {
+        if key.starts_with("d/out/") && full.with({ a => a.load(.SeqCst) }) == 1 { fail storage.Error { kind: .NoSpace, text: "no space left on device" } }
+        storage.Storage.write(on, key, body)?
+    }
+    ..
+}
+
+/// Asks for a backup and waits for its end.
+fn back_up(s: backup.Settings) -> backup.Progress needs { storage.Storage, backup.Operations, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let .Some(req) = server.Request.parse("POST /api/v1/backup HTTP/1.1\r\nHost: x\r\n\r\n", "") else { return backup.Progress { operation: "no request", backup_id: "", started_at: "" } }
+    defer req.release()
+    req.route_id = backup.CREATE
+    let r = backup.handle(mut req, s)
+    assert r.status == 202
+    loop {
+        if backup.Operations.progress() is .Some(p) && p.state != .Running { return p.clone() }
+        std.tasks.sleep(std.time.millis(10)) ?? ()
+    }
+}
+
+@timeout(ms: 120000)
+test "a backup has the rows of a run that arc.db counts as done, or it fails" {
+    let full = std.sync.Shared.new_atomic<i64>(1)
+    defer full.release_atomic()
+    provide { std.sys.Host, duckdb.Native, std.tasks.PoolTasks, std.Log.Null, storage.NameTime.Live, ingest.FlushEvents.Ignore, arc_metrics.Metrics.Live } {
+        let tmp = std.test.TempDir.with_prefix("arc-cq-backup-")?
+        defer tmp.close() ?? ()
+        let (root, file) = ("${tmp.path()}/data", "${tmp.path()}/arc.db")
+        let db = query.open_database(query.Settings { max_connections: 2, memory_limit: "1GB", thread_count: 2, temp_directory: "${tmp.path()}/spill", directories: [tmp.path().clone()] })?
+        defer duckdb.close(db)
+        std.sys.Fs.make_dir_all("$root/d/src/2026/01/01/00")?
+        copy_rows(db, "SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00' + INTERVAL (i) MINUTE AS time, i::BIGINT AS v FROM range(120) t(i)", "$root/d/src/2026/01/01/00/a.parquet")?
+        provide { sql.sqlite.Open(file, readers: 1, busy_ms: 1000), storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }, storage.LocalStore { id: backup.STORE, path: "${tmp.path()}/b" }]), OutputRefused(full), compaction.OpenJobs.Live, compaction.FileLocks.Live(""), compaction.Readers.None, query.Anchors.Stored(false), lifecycle.Aggregations.DuckDb(db),
+            ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}), lifecycle.RunSlots.Live, lifecycle.RowSink.InStorage(file), backup.Operations.Live, backup.UnpublishedRuns.OfQueries(true) } {
+            // A file that has never had continuous queries.
+            assert !backup.UnpublishedRuns.any([])? && backup.UnpublishedRuns.publish([], 0) == ""
+            lifecycle.migrate(lifecycle.Settings { retention: false, continuous_queries: true, max_sql_length: 1000 })?
+            let _ = sql.exec("INSERT INTO continuous_queries (name, database, source_measurement, destination_measurement, query, interval, is_active, last_processed_time) VALUES ('q', 'd', 'src', 'out', 'SELECT time, v FROM d.src WHERE time >= {start_time} AND time < {end_time}', '1h', 1, ?)", [.Text(WINDOW_START)])?
+            assert lifecycle.finish_left_runs(file) == ""
+            compaction.OpenJobs.let_queries_read()
+            assert run_window().contains("no space left") && mark_of() == "$WINDOW_END 1"
+            for limit in [3i64, 60] {
+                let settings = backup.Settings { instance_id: "me", operation_timeout: std.time.seconds(limit), db_path: file.clone() }
+                let got = scope {
+                    let task = fork { backup.run_background(settings) }
+                    let got = back_up(settings)
+                    std.tasks.scope_token().cancel()
+                    task.join_ok()
+                    got
+                }
+                if limit == 3 {
+                    // Another job has the files of the destination.
+                    let hold = compaction.FileLocks.hold("d/out/", std.time.seconds(1))?
+                    let began = std.sys.Clock.now()
+                    let why = backup.UnpublishedRuns.publish(["d"], began + 200_000_000)
+                    assert !why.is_empty() && std.sys.Clock.now() - began < 10_000_000_000
+                    compaction.FileLocks.release(move hold)
+                    assert backup.UnpublishedRuns.publish(["d"], 0).ends_with("no time was left for it")
+                    // The continuous queries are in another file now.
+                    provide { backup.UnpublishedRuns.OfQueries(false) } { assert !backup.UnpublishedRuns.any([])? && backup.UnpublishedRuns.publish([], 0) == "" }
+                    assert backup.UnpublishedRuns.publish(["other"], 0) == "" && !backup.UnpublishedRuns.any(["other"])?
+                    assert got.state == .Failed && got.error.starts_with("the rows of continuous query \"q\" for d/out from $WINDOW_START to $WINDOW_END (run x-") && got.error.contains("no space left on device. A backup would lack rows.")
+                    assert storage.Storage.list_keys(backup.STORE, "")?.is_empty()
+                    full.with({ a => a.store(0, .SeqCst) })
+                    continue
+                }
+                assert got.state == .Completed && mark_of() == "$WINDOW_END 0"
+                let made = "${tmp.path()}/b/${got.backup_id}"
+                assert summed(db, "SELECT count(*) || ' ' || count(DISTINCT v) FROM read_parquet('$made/data/d/out/**/*.parquet')") == "120 120"
+                provide { sql.sqlite.Open("$made/metadata/arc.db", readers: 0, busy_ms: 1000) } { assert mark_of() == "$WINDOW_END 0" }
+            }
+        }
+    }
+}

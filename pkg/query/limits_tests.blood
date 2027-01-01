@@ -1,0 +1,205 @@
+namespace query
+
+/// Allows `left` more queries, each with these limits, and keeps what it is told.
+priv layer Allowing(left: std.sync.Shared<std.sync.Atomic<i64>>, told: std.sync.Shared<std.sync.Mutex<Vec<str>>>, rows: i64, seconds: i64): governance.Governance {
+    fn admit(_caller: server.Caller) -> governance.Verdict {
+        if left.with({ a => a.fetch_sub(1, .SeqCst) }) <= 0 { return .Wait { why: "Hourly query quota exceeded", seconds: 77, quota: true } }
+        .Go { rows, seconds }
+    }
+    fn capped(q: governance.Capped) { told.with_mutex({ mut v => v.push("${q.format} ${q.token_id} ${q.token_name} ${q.cap} ${q.rows} ${q.sql}") }) }
+}
+
+priv fn limited(d: str, e: Engine, route: u32, line: str, body: str, headers: str) -> server.Response needs { duckdb.Native, Tracking, governance.Governance, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, arc_metrics.Metrics, std.Log } fails { storage.Error, std.sys.IoError } {
+    let .Some(req) = server.Request.parse("$line HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\n$headers\r\n", body) else { return server.Response.empty(0) }
+    defer req.release()
+    req.route_id = route
+    req.caller = .Token { identity: server.Identity { id: 5, name: "five", permissions: ["read"] } }
+    if route == QUERY_MEASUREMENT { req.params.push(server.Param { name: "measurement", value: "cpu" }) }
+    provide { NoLicense, compaction.OpenJobs.None, compaction.Readers.None, auth.Access.ByToken, Anchors.Stored(true), storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$d/data" }]) } { handle(e, mut req) }
+}
+
+priv fn spent(left: std.sync.Shared<std.sync.Atomic<i64>>) -> i64 { 1000 - left.with({ a => a.swap(1000, .SeqCst) }) }
+
+test "an answer ends at the row limit and says so" {
+    let left = std.sync.Shared.new_atomic<i64>(1000)
+    let told: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer { left.release_atomic(); told.release_mutex() }
+    provide { std.sys.Host, duckdb.Native, arc_metrics.Metrics.Live, std.Log.Null } {
+        let dir = std.test.TempDir.with_prefix("arc-query-")?
+        defer { std.test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        let e = engine_of(db)
+        for cap in [1i64, 2047, 2048, 2049, 4096] {
+            provide { Tracking.Live(9), Allowing(left, told, cap, 0) } {
+                for n in [0i64, cap - 1, cap, cap + 1, 10_000] {
+                    let (sql, rows, hit) = ("SELECT range AS i FROM range($n)", std.num.min(n, cap), n >= cap)
+                    let text = text_of(limited(d, e, QUERY, "POST /api/v1/query", sql_body(sql), "")?)
+                    let marks = if hit { ",\"rows_capped\":true,\"row_cap\":$cap" } else { "" }
+                    assert text.contains("],\"row_count\":$rows$marks,\"execution_time_ms\":") && !text.contains("truncated")
+                    assert rows == 0 || text.contains("[${rows - 1}]],\"row_count\"")
+                    let packed = limited(d, e, QUERY_MSGPACK, "POST /api/v1/query/msgpack", sql_body(sql), "")?.body
+                    assert packed.view_of()[0] == if hit { 0x89 } else { 0x87 }
+                    let end = std.bytes.Bytes.new()
+                    pack_tail(mut end, rows.to_u64(), if hit { .Some(cap.to_u64()) } else { .None }, 0, "")
+                    // Up to the times.
+                    let mark = end.view_of()[0..end.len() - 31]
+                    assert std.text.from_utf8_lossy(packed.view_of()).contains(std.text.from_utf8_lossy(mark))
+                    let arrow = limited(d, e, QUERY_ARROW, "POST /api/v1/query/arrow", sql_body(sql), "")?
+                    assert arrow.status == 200 && shape_of(arrow.body).ends_with("E")
+                    assert [h.value.clone() for h in arrow.trailers if h.name == "Arc-Rows-Capped"] == if hit { ["$cap"] } else { Vec<str>.new() }
+                    // Its one row is a count.
+                    assert text_of(limited(d, e, ESTIMATE, "POST /api/v1/query/estimate", sql_body(sql), "")?).contains("\"estimated_rows\":$n,")
+                    let said = told.with_mutex({ mut v => std.mem.replace(mut v, []) })
+                    assert said == if hit { ["$f 5 five $cap $rows $sql" for f in ["json", "msgpack", "arrow_ipc"]] } else { Vec<str>.new() }
+                    assert [q.row_cap for q in Tracking.ended(3)] == [if hit { cap.to_u64() } else { 0u64 } for _ in 0..3]
+                    assert [q.rows for q in Tracking.ended(3)] == [rows.to_u64() for _ in 0..3]
+                }
+            }
+        }
+        assert spent(left) == 100
+    }
+}
+
+test "what Arc would refuse behind the row limit is never seen" {
+    let left = std.sync.Shared.new_atomic<i64>(1000)
+    let told: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer { left.release_atomic(); told.release_mutex() }
+    provide { std.sys.Host, duckdb.Native, arc_metrics.Metrics.Live, std.Log.Null } {
+        let dir = std.test.TempDir.with_prefix("arc-query-")?
+        defer { std.test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        provide { Tracking.Off, Allowing(left, told, 3, 0) } {
+            for (good, status) in [(2i64, 400u16), (3, 200)] {
+                let sql = "SELECT CASE WHEN i < $good THEN 1::DECIMAL(38,0) ELSE 99999999999999999999999::DECIMAL(38,0) END AS d FROM range(10) t(i)"
+                for (route, path) in [(QUERY, ""), (QUERY_MSGPACK, "/msgpack"), (QUERY_ARROW, "/arrow")] {
+                    assert limited(d, engine_of(db), route, "POST /api/v1/query$path", sql_body(sql), "")?.status == status
+                }
+            }
+            assert told.with_mutex({ mut v => v.len() }) == 3
+        }
+    }
+}
+
+test "nothing of a row behind the limit is sent, also in a dictionary" {
+    let left = std.sync.Shared.new_atomic<i64>(1000)
+    let told: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer { left.release_atomic(); told.release_mutex() }
+    provide { std.sys.Host, duckdb.Native, arc_metrics.Metrics.Live, std.Log.Null, Tracking.Off } {
+        let dir = std.test.TempDir.with_prefix("arc-query-")?
+        defer { std.test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        for (cap, words) in [(3i64, "SB"), (255, "SB"), (256, "SDB"), (300, "SDB")] {
+            let row = "CASE WHEN i < $cap THEN 'seen' || (i % 5) ELSE 'HIDDEN' || (i % 40) END"
+            let sql = "SELECT $row AS s, [$row] AS l, {'a': $row} AS t, MAP {$row: 1} AS m FROM range(2048) t(i)"
+            provide { Allowing(left, told, cap, 0) } {
+                for (route, path) in [(QUERY, ""), (QUERY_MSGPACK, "/msgpack"), (QUERY_ARROW, "/arrow")] {
+                    let r = limited(d, engine_of(db), route, "POST /api/v1/query$path", sql_body(sql), "x-arc-arrow-dictionary: true\r\n")?
+                    assert r.status == 200 && text_of(r).contains("seen4") == (cap > 4) && !text_of(r).contains("HIDDEN")
+                    if route == QUERY_ARROW { assert ("$cap", shape_of(r.body)) == ("$cap", "${words}E") }
+                }
+            }
+        }
+        // DuckDB has completed the result before the first row, so its own errors count.
+        provide { Allowing(left, told, 3, 0) } {
+            for (route, path) in [(QUERY, ""), (QUERY_MSGPACK, "/msgpack"), (QUERY_ARROW, "/arrow")] {
+                assert limited(d, engine_of(db), route, "POST /api/v1/query$path", sql_body("SELECT CASE WHEN i = 90000 THEN error('boom') ELSE i END AS i FROM range(100000) t(i)"), "")?.status == 400
+            }
+        }
+    }
+}
+
+/// How each kind of request is counted in Go Arc.
+test "each route counts a query once, at its own time" {
+    let left = std.sync.Shared.new_atomic<i64>(1000)
+    let told: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer { left.release_atomic(); told.release_mutex() }
+    provide { std.sys.Host, duckdb.Native, arc_metrics.Metrics.Live, std.Log.Null, Tracking.Off, Allowing(left, told, 0, 0) } {
+        let dir = std.test.TempDir.with_prefix("arc-query-")?
+        defer { std.test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        let e = engine_of(db)
+        // Counted by JSON, MessagePack, Arrow and the estimate.
+        for (body, headers, counts) in [
+            (sql_body("SELECT 1"), "", [1i64, 1, 1, 1]), (sql_body("SHOW DATABASES"), "", [1, 1, 0, 0]), (sql_body("SELECT nope"), "", [1, 1, 1, 1]),
+            (sql_body("DROP TABLE x"), "", [1, 1, 0, 0]), ("{", "", [1, 1, 0, 0]), (sql_body("SELECT 1"), "x-arc-decimals: exact\r\n", [0, 0, 1, 1]),
+            (sql_body("SELECT 1"), "x-arc-freshness: flush\r\n", [0, 0, 0, 0]), (sql_body("SELECT 1"), "x-arc-database: a.b\r\n", [1, 1, 0, 0]),
+        ] {
+            let at: u64 = 0
+            for (route, path) in [(QUERY, ""), (QUERY_MSGPACK, "/msgpack"), (QUERY_ARROW, "/arrow"), (ESTIMATE, "/estimate")] {
+                let _ = limited(d, e, route, "POST /api/v1/query$path", body, headers)?
+                assert ("$path $body $headers", spent(left)) == ("$path $body $headers", counts[at])
+                at += 1
+            }
+        }
+        for (line, n) in [("GET /api/v1/query/cpu", 1i64), ("HEAD /api/v1/query/cpu", 1), ("GET /api/v1/query/cpu?where=;", 0), ("GET /api/v1/query/cpu?limit=x", 0), ("GET /api/v1/query/cpu?where=v%3E(SELECT%201%20FROM%20read_csv('x'))", 1)] {
+            let _ = limited(d, e, QUERY_MEASUREMENT, line, "", "")?
+            assert ("$line", spent(left)) == ("$line", n)
+        }
+        let _ = limited(d, e, LIST_MEASUREMENTS, "GET /api/v1/measurements", "", "")?
+        assert spent(left) == 0
+    }
+}
+
+test "a query over a limit gets a 429 in the form of its route, and is an error" {
+    let left = std.sync.Shared.new_atomic<i64>(0)
+    let told: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer { left.release_atomic(); told.release_mutex() }
+    provide { std.sys.Host, duckdb.Native, arc_metrics.Metrics.Live, std.Log.Null, Allowing(left, told, 0, 0) } { provide { Tracking.Live(9) } {
+        let dir = std.test.TempDir.with_prefix("arc-query-")?
+        defer { std.test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        for (route, path, starts, ends) in [
+            (QUERY, "", "{\"success\":false,\"columns\":null,\"data\":null,\"row_count\":0,", ",\"error\":\"Hourly query quota exceeded\"}"),
+            (QUERY_ARROW, "/arrow", "{\"error\":\"Hourly query quota exceeded\",", "\"success\":false}"),
+            (ESTIMATE, "/estimate", "{\"success\":false,\"estimated_rows\":null,\"warning_level\":\"error\",", ",\"error\":\"Hourly query quota exceeded\"}"),
+        ] {
+            let r = limited(d, engine_of(db), route, "POST /api/v1/query$path", sql_body("SELECT 1"), "")?
+            assert r.status == 429 && [h.value.clone() for h in r.headers if h.name == "Retry-After"] == ["77"]
+            assert text_of(r).starts_with(starts) && text_of(r).ends_with(ends)
+        }
+        assert limited(d, engine_of(db), QUERY_MSGPACK, "POST /api/v1/query/msgpack", "{", "")?.body.view_of()[0] == 0x84
+        assert limited(d, engine_of(db), QUERY_MEASUREMENT, "GET /api/v1/query/cpu", "", "")?.status == 429
+        assert arc_metrics.Metrics.get(arc_metrics.QUERY_ERRORS_TOTAL) == 5 && Tracking.ended_count() == 0 && Tracking.running().is_empty()
+    } }
+}
+
+test "a token's own time limit replaces that of the server" {
+    let left = std.sync.Shared.new_atomic<i64>(1000)
+    let told: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer { left.release_atomic(); told.release_mutex() }
+    provide { std.sys.Host, duckdb.Native, arc_metrics.Metrics.Live, std.Log.Null, Tracking.Off } {
+        let dir = std.test.TempDir.with_prefix("arc-query-")?
+        defer { std.test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        let slow = "SELECT count(*) FROM range(100000) a, range(100000) b, range(100) c WHERE a.range * b.range % 7 = c.range"
+        let routes = [(QUERY, ""), (QUERY_MSGPACK, "/msgpack"), (QUERY_ARROW, "/arrow"), (ESTIMATE, "/estimate")]
+        // Without a limit of the server.
+        provide { Allowing(left, told, 0, 1) } {
+            for (route, path) in routes { assert limited(d, engine_of(db), route, "POST /api/v1/query$path", sql_body(slow), "")?.status == 504 }
+        }
+        // The server's limit is over at once; that of the token is as long as can be.
+        let hurried = Engine { db, timeout: std.time.nanos(1), max_sql_length: 10_000, cold_reads: cold_reads(1) }
+        provide { Allowing(left, told, 0, 0) } { assert limited(d, hurried, QUERY, "POST /api/v1/query", sql_body("SELECT 1"), "")?.status == 504 }
+        provide { Allowing(left, told, std.i64.MAX, std.i64.MAX) } {
+            for (route, path) in routes { 
+                // The time also holds while the answer is sent.
+                let r = limited(d, hurried, route, "POST /api/v1/query$path", sql_body("SELECT range AS i FROM range(9000)"), "")?
+                assert r.status == 200 && !text_of(r).contains("truncated")
+                assert match route { QUERY => text_of(r).contains("\"row_count\":9000,"), QUERY_ARROW => shape_of(r.body).ends_with("E"), QUERY_MSGPACK => text_of(r).contains("timestamp"), _ => true }
+            }
+            assert limited(d, hurried, QUERY_MEASUREMENT, "GET /api/v1/query/cpu", "", "")?.status == 200
+        }
+    }
+}
