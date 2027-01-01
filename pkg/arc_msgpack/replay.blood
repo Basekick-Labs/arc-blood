@@ -39,10 +39,10 @@ pub struct Unreadable { pub why: str, pub stop: bool }
 
 priv fn unreadable(why: str) -> Unreadable { Unreadable { why: why.clone(), stop: false } }
 
-/// Rows that go into the buffer together. `base` is the row whose time decides the unit: the first of the rows
-/// that Go Arc would write together.
+/// Rows that go into the buffer together. The unit of the times is decided by row 0, and in an entry of rows again after each
+/// `unit_rows` rows; 0 is never. So it does not depend on what is stored already, or on how the rest is cut.
 @derive(Copy)
-pub struct LoggedPart { pub from: u64, pub to: u64, pub base: u64 = 0 }
+pub struct LoggedPart { pub from: u64, pub to: u64, pub unit_rows: u64 = 0 }
 
 /// Says in an entry that its times are in microseconds, with the value `us`. Without it the unit is guessed
 /// from the size of the first time. Entries of Go Arc hold what a client sent, so this is a name that no
@@ -52,7 +52,7 @@ pub const TIME_UNIT: str = "_arc_time_unit"
 /// Says in an entry which columns are decimals: a map from their names to digits and decimals, as `20,4`. Their values are text.
 pub const DECIMALS: str = "_arc_decimals"
 
-/// Into so many parts of equal length an entry goes at most.
+/// Into so many parts an entry of rows goes at most, before those with too many cells are cut further.
 const MOST_STEPS: u64 = 1000
 
 /// The most cells of one part. Rows with many different names make mostly empty columns.
@@ -314,15 +314,13 @@ pub fn Logged.parts(l: Logged, stored: [wal.RowRange], most_rows: u64, payload: 
         if gap < next || after < gap || after > l.rows {
             fail Unreadable { why: "a checkpoint names rows up to $after, but the entry has ${l.rows}", stop: true }
         }
-        let after_stored = next
         while next < gap {
             let to = std.num.min(next.saturating_add(std.num.max(step, 1)), gap)
-            // Go writes the rows of a columnar entry together, and those of a row entry in batches.
-            let (base, end) = if l.form is .Rows { .. } { (next, to) } else { (after_stored, to) }
+            let end = to
             while next < end {
                 to = end
                 if l.form is .Rows { starts, bad } { if bad is .None { to = narrow(payload, starts, next, end, key) } }
-                out.push(LoggedPart { from: next, to, base })
+                out.push(LoggedPart { from: next, to, unit_rows: if l.form is .Rows { .. } { most_rows } else { 0 } })
                 next = to
             }
         }
@@ -365,7 +363,7 @@ pub struct Cursor {
     priv row: u64
     priv time: u64
     priv columns: Vec<u64>
-    /// Of the rows since `base` of the last part.
+    /// Of a columnar entry, once its first time was read.
     priv unit: Option<TimeUnit>
 }
 
@@ -436,9 +434,7 @@ priv fn row_part(measurement: [u8], payload: [u8], starts: [u64], part: LoggedPa
         i += 1
         fill_nil(mut values, rows)
         if name.view_of().eq("time") {
-            if part.from == part.base { cursor.unit = .None }
-            if cursor.unit is .None && !values.is_empty() { if time_number(values[0]) is .Some(t) { cursor.unit = .Some(time_unit(t)) } }
-            time = .Some(to_micros(values, cursor.unit) catch { e => fail unreadable(ingest.sanitize(e.message)) })
+            time = .Some(row_times(payload, starts, part, values, now)?)
         } else if unreadable_name(name) {
             dropped.push(gocompat.quote(cut_name(name)))
         } else {
@@ -448,6 +444,37 @@ priv fn row_part(measurement: [u8], payload: [u8], starts: [u64], part: LoggedPa
     columns.sort_by { x, y => std.bytes.cmp(x.name, y.name) }
     dropped.sort()
     restored(measurement, move time, rows, move columns, move dropped, now, specs)?
+}
+
+/// The times of the rows of a part, in microseconds. See [[LoggedPart]].
+priv fn row_times(payload: [u8], starts: [u64], part: LoggedPart, values: [Value], now: i64) -> Vec<i64> fails { Unreadable } {
+    let out: Vec<i64> = Vec.with_capacity(values.len())
+    let at = part.from
+    while at < part.to {
+        let first = if part.unit_rows == 0 { 0 } else { at - at % part.unit_rows }
+        let end = if part.unit_rows == 0 { part.to } else { std.num.min(first.saturating_add(part.unit_rows), part.to) }
+        let some = values[at - part.from..end - part.from]
+        if (at > part.from || end < part.to) && !some.any({ v => !(v is .Nil) }) {
+            // Only the other batches of this part have times.
+            for _ in some { out.push(now) }
+        } else {
+            let unit: Option<TimeUnit> = .None
+            if first < at {
+                let start = starts[first]
+                if time_number(field_of(logged_row(payload, mut start)?, "time")) is .Some(t) { unit = .Some(time_unit(t)) }
+            }
+            out.append_move(to_micros(some, unit) catch { e => fail unreadable(ingest.sanitize(e.message)) })
+        }
+        at = end
+    }
+    out
+}
+
+/// The last value of a name in a row, or `Nil`.
+priv fn field_of(row: Value, name: str) -> Value {
+    let found: Value = .Nil
+    if row is .Map(entries) { for e in entries { if e.key.view_of().eq(name) { found = e.value.clone() } } }
+    found
 }
 
 priv fn fill_nil(mut values: Vec<Value>, n: u64) {
@@ -462,13 +489,11 @@ priv fn column_part(
     cursor.row = part.to
     let time: Option<Vec<i64>> = .None
     if timed {
+        // Here it is at row 0, also when that one is stored and left out.
+        if cursor.unit is .None { let first = cursor.time; cursor.unit = if unit is .Some(_) { unit } else { first_unit(payload, mut first) } }
         pass(payload, mut cursor.time, skip)
-        let from = cursor.time
+        let at = cursor.time
         pass(payload, mut cursor.time, rows)
-        if part.from == part.base { cursor.unit = unit }
-        let at = from
-        if cursor.unit is .None && rows > 0 { cursor.unit = first_unit(payload, mut at) }
-        at = from
         time = .Some(direct_times(payload, mut at, rows, cursor.unit) ?? fail unreadable("the entry has a time that is no number"))
     }
     let out: Vec<RawColumn> = Vec.with_capacity(columns.len())

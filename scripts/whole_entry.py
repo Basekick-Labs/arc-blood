@@ -73,7 +73,7 @@ def run(case):
         live = start(); until([10, 12])
         for wait in ([.3, 1.1, 2.2] if case != 'blocked' else []):
             time.sleep(wait); live.kill(); live.wait(); live = start(); until([10, 12])
-        time.sleep(3); until([10, 12], 0)  # Some passes of the maintenance.
+        time.sleep(3); until([10, 12], 10)  # Some passes of the maintenance.
         assert os.path.exists(f'{log}/{NAME}'), 'the log is gone before its rows are stored'
         for s in stops: os.remove(s)
         until([10, 11, 12])

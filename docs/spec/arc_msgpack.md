@@ -297,7 +297,7 @@ their target, or a columnar item. It has rules of its own, because its rows were
 - Rows must all name the same measurement and database (`_measurement`, `_database`; without the first also `measurement` or `m`, and `database`). Otherwise the entry is refused whole, as in Go.
 - Columns that are no arrays and tag keys that are no texts are ignored. Of a repeated name the last value counts. Names that are not UTF-8, or like `time` in another case, are left out with their column, with an error in the log. `tag_keys` mark the tag columns again.
 - With `_arc_time_unit: "us"` the times are microseconds. This port writes it, so that a time of January 1970 is not taken for seconds; an entry of Go Arc never has it. It is not `time_unit`, because Go logs what a client sent, unknown keys included.
-- Without it, the first time of each of Go's batches decides the unit: of `wal.recovery_batch_size` rows, or of a columnar entry's rows up to the next stored range. The type of a column comes from the values of each part.
+- Without it, the first time of a columnar entry decides the unit for all of it. In an entry of rows the first time of each `wal.recovery_batch_size` rows does, counted from row 0. **[diff]** Both also hold when the row with that time is stored already and left out, so a second replay gives a row the same time as the first. The type of a column comes from the values of each part.
 
 **Parts.** Stored row ranges are left out. What remains goes to the buffer in parts:
 
