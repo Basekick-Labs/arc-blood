@@ -342,7 +342,7 @@ The server has them, and `MOVES` in `app/main.blood` says no: then nothing is wr
 
 **A scan beside a move** can write the hot row of a file once more that has just moved. `files` and `stats` then show the file twice, until the next scan.
 
-**Differences:** a policy with fewer days than `default_hot_max_age_days` holds; in Go Arc files then still wait for the default. `migrate` answers 200 with `kept_hot_copies`, where Go Arc answers 500, because here they do not count twice. `dry_run` answers 500 when the files cannot be listed, Go Arc 409. Text after the JSON object is refused by `reconcile`. A field that is twice in the body is refused, also in other letters, and so is a body of more than 64 KiB (413). `migrate` names a table by `measurement` only together with what `database` says, and without `database` takes it from all. The answer has `error` and `not_attempted` in more cases than Go Arc's.
+**Differences:** a policy with fewer days than `default_hot_max_age_days` holds; in Go Arc files then still wait for the default. `migrate` answers 200 with `kept_hot_copies`, where Go Arc answers 500, because here they do not count twice. `dry_run` answers 500 when the files cannot be listed, Go Arc 409. Text after the JSON object is refused by `reconcile`. A field that is twice in the body is refused, also in other letters, and so is a body of more than 64 KiB, for `reconcile` more than 1 MiB (413). `migrate` names a table by `measurement` only together with what `database` says, and without `database` takes it from all. The answer has `error` and `not_attempted` in more cases than Go Arc's.
 
 ## 7. What others have to add
 
