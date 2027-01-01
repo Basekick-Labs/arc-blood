@@ -526,6 +526,8 @@ def look_into_memory():
         status, r = c.ask('POST', '/api/v1/query', {'sql': 'SELECT tag, memory_usage_bytes, temporary_storage_bytes FROM duckdb_memory()'}, ok=(200, 400, 403, 429, 500, 503))
         with open(out + '/memory.txt', 'a') as f:
             f.write('==== after %d s\nDuckDB: %s %s\n' % (at, status, json.dumps(r)[:4000])); f.flush()
+            if sys.platform == 'linux':
+                with contextlib.suppress(OSError): f.write(open('/proc/%d/smaps_rollup' % live.pid).read())
             # It stops the process for a moment.
             if sys.platform == 'darwin' and i % 6 == 0:
                 with contextlib.suppress(subprocess.TimeoutExpired): subprocess.run(['vmmap', '--summary', str(live.pid)], stdout=f, stderr=subprocess.STDOUT, timeout=60)
