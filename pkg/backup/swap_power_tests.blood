@@ -122,26 +122,28 @@ const ASKED: str = "/r/_restore_state/undo"
 struct Found { disk: Map<str, str>, live: Map<str, str> }
 
 /// One file of each kind, each in a directory of its own: replaced, removed, added beside others, added to a new directory.
-fn few_changes() -> Journal {
-    Journal { backup_id: RID_, changes: [
+/// With an `arc.db`, which is in the storage too.
+fn few_changes(db: bool) -> Journal {
+    Journal { db: if db { .Some(DbPart { at: "/r/arc.db", token: "0a1b" }) } else { .None }, backup_id: RID_, changes: [
         Change { key: "a/both", new: .Some(6), old: true }, Change { key: "b/gone", old: true }, Change { key: "c/more", new: .Some(4) }, Change { key: "n/x", new: .Some(4) },
     ] }
 }
 
 /// A restore up to the end of its exchange, where the disk calls from the `at`th on fail, or only that one. The new files
 /// are synced, but not their names. The caller goes on with the old files when it may.
-fn restore_with(at: u64, only: bool) needs { std.sys.Fs, std.Log } fails { std.sys.IoError } {
+fn restore_with(at: u64, only: bool, db: bool) needs { std.sys.Fs, std.Log } fails { std.sys.IoError } {
     let _ = as_io(move try prepare_swap(ROOT))?
     for (n, text) in [(0u64, "newest"), (2, "more"), (3, "x..x")] { std.sys.Fs.write(staged_path(ROOT, n), std.bytes.of_str(text))? }
-    if exchange_of(few_changes(), at, only) is .Some(e) && !e.begun { let _ = as_io(move try clear_swap(ROOT))? }
+    if db { save("/r/arc.db$RESTORING_SUFFIX", "db")? }
+    if exchange_of(few_changes(db), at, only) is .Some(e) && !e.begun { let _ = as_io(move try clear_swap(ROOT))? }
 }
 
 /// The files before, and every step of such a restore.
-fn steps_of(at: u64, only: bool) -> (Map<str, str>, Vec<Step>) needs { std.sys.Fs, std.Log } fails { std.sys.IoError } {
+fn steps_of(at: u64, only: bool, db: bool) -> (Map<str, str>, Vec<Step>) needs { std.sys.Fs, std.Log } fails { std.sys.IoError } {
     for (path, text) in [("a/both", "older"), ("b/gone", "gone"), ("c/is", "is")] { save("$ROOT$path", text)? }
     let before = disk_state()?
     let steps = std.sync.Shared.new_mutex<Vec<Step>>([])
-    let done = provide { Recorder(std.sync.Shared.share(steps)) } { try restore_with(at, only) }
+    let done = provide { Recorder(std.sync.Shared.share(steps)) } { try restore_with(at, only, db) }
     let all = taken(move steps)
     done?
     (before, all)
@@ -158,53 +160,61 @@ fn after_kill(before: Map<str, str>, steps: Vec<Step>) -> Vec<Found> {
     out
 }
 
+@timeout(ms: 180000)
 test "after kills and power losses at any steps, again and again, the start ends an exchange one way or the other" {
-    let (before, after): (str, str) = ("", "")
-    let open: Vec<Found> = []
-    // `at` = 0: nothing fails. Else one call fails, and the restore gives up before it has begun.
-    for at in 0..40u64 {
-        provide { std.sys.MemFs, std.Log.Null } {
-            let (first, steps) = steps_of(at, true)?
-            before = state_text(first)
-            if at == 0 {
-                after = state_text(disk_state()?)
-                for f in after_kill(first, steps) { open.push(f.clone()) }
+    // With an `arc.db`, no start that does not see the journal may apply it: the note is there.
+    for db in [false, true] {
+        let (before, after): (str, str) = ("", "")
+        let open: Vec<Found> = []
+        // `at` = 0: nothing fails. Else one call fails, and the restore gives up before it has begun.
+        for at in 0..40u64 {
+            provide { std.sys.MemFs, std.Log.Null } {
+                let (first, steps) = steps_of(at, true, db)?
+                before = state_text(first)
+                if at == 0 {
+                    after = state_text(disk_state()?)
+                    for f in after_kill(first, steps) { open.push(f.clone()) }
+                }
+                for m in after_power_loss(first, steps) { open.push(Found { disk: m.clone(), live: m.clone() }) }
             }
-            for m in after_power_loss(first, steps) { open.push(Found { disk: m.clone(), live: m.clone() }) }
         }
-    }
-    let seen: Set<str> = Set.new()
-    let (completed, taken_back, nothing): (u64, u64, u64) = (0, 0, 0)
-    while (try open.pop()) is .Ok(f) {
-        let m = f.live
-        if !seen.insert("${state_text(m)}\n-\n${state_text(f.disk)}") { continue }
-        // The operator can ask for it, or change their mind, before any start.
-        if m.contains("/r/_restore_state") {
-            let other = m.clone()
-            if other.contains(ASKED) { other.remove(ASKED) } else { other.insert(ASKED.clone(), "") }
-            open.push(Found { disk: f.disk.clone(), live: other })
-        }
-        let steps = std.sync.Shared.new_mutex<Vec<Step>>([])
-        let (what, now) = ("", "")
-        provide { std.sys.MemFs, std.Log.Null } {
-            let done = try {
-                build_state(m)?
-                what = provide { Recorder(std.sync.Shared.share(steps)) } { match try settle_swap(ROOT) {
-                    .Ok(.Completed(_)) => "completed", .Ok(.TakenBack(_)) => "taken back", .Ok(.Nothing) => "nothing", .Err(e) => e.text.clone()
-                } }
-                now = state_text(disk_state()?)
+        let seen: Set<str> = Set.new()
+        let (completed, taken_back, nothing): (u64, u64, u64) = (0, 0, 0)
+        while (try open.pop()) is .Ok(f) {
+            let m = f.live
+            if db && m.contains(FIRST) { assert m.contains("/r/arc.db$OPEN_SUFFIX") }
+            if !seen.insert("${state_text(m)}\n-\n${state_text(f.disk)}") { continue }
+            // The operator can ask for it, or change their mind, before any start.
+            if m.contains("/r/_restore_state") {
+                let other = m.clone()
+                if other.contains(ASKED) { other.remove(ASKED) } else { other.insert(ASKED.clone(), "") }
+                open.push(Found { disk: f.disk.clone(), live: other })
             }
-            let next = taken(move steps)
-            done?
-            for n in after_power_loss(f.disk, next) { open.push(Found { disk: n.clone(), live: n.clone() }) }
+            let steps = std.sync.Shared.new_mutex<Vec<Step>>([])
+            let (what, now) = ("", "")
+            provide { std.sys.MemFs, std.Log.Null } {
+                let done = try {
+                    build_state(m)?
+                    what = provide { Recorder(std.sync.Shared.share(steps)) } { match try settle_swap(ROOT, if db { "/r/arc.db" } else { "" }) {
+                        .Ok(.Completed(_)) => "completed", .Ok(.TakenBack(_)) => "taken back", .Ok(.Nothing) => "nothing", .Err(e) => e.text.clone()
+                    } }
+                    now = state_text(disk_state()?)
+                }
+                let next = taken(move steps)
+                done?
+                for n in after_power_loss(f.disk, next) { open.push(Found { disk: n.clone(), live: n.clone() }) }
+            }
+            // The next step of the start removes it.
+            let now = now.replace("/r/arc.db$RESTORING_SUFFIX=db\n", "")
+            if now.contains("arc.db$OPEN_SUFFIX") || now.contains("arc.db$STAGED_SUFFIX") != (db && now == after) { assert "$what\nFROM\n${state_text(m)}\nTO\n$now" == "" }
+            let right = match what {
+                "completed" => { completed += 1; m.contains(FIRST) && !m.contains(ASKED) && now == after }
+                "taken back" => { taken_back += 1; m.contains(FIRST) && m.contains(ASKED) && now == before }
+                "nothing" => { nothing += 1; !m.contains(FIRST) && (now == before || now == after && !m.contains(SECOND)) }
+                _ => false
+            }
+            if !right { assert "$what\nFROM\n${state_text(m)}\nTO\n$now" == "" }
         }
-        let right = match what {
-            "completed" => { completed += 1; m.contains(FIRST) && !m.contains(ASKED) && now == after }
-            "taken back" => { taken_back += 1; m.contains(FIRST) && m.contains(ASKED) && now == before }
-            "nothing" => { nothing += 1; !m.contains(FIRST) && (now == before || now == after && !m.contains(SECOND)) }
-            _ => false
-        }
-        if !right { assert "$what\nFROM\n${state_text(m)}\nTO\n$now" == "" }
+        assert completed > 150 && taken_back > 150 && nothing > 50
     }
-    assert completed > 150 && taken_back > 150 && nothing > 50
 }
