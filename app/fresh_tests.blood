@@ -1,0 +1,81 @@
+/// `x-arc-freshness: flush` over a real buffer and real files.
+namespace arc
+
+/// A volume that keeps names apart, also where the tests run on one that does not.
+priv layer Apart: storage.Storage needs { storage.Storage } {
+    fn configured(s: storage.StoreId) -> Option<storage.StoreInfo> {
+        let .Some(info) = storage.Storage.configured(s) else { return .None }
+        .Some(storage.StoreInfo { folds_names: false, folds_case: false, ..info })
+    }
+    ..
+}
+
+priv fn write_one(v: i64) needs { ingest.Buffer } fails { ingest.WriteError } {
+    ingest.Buffer.write("default", "cpu", ingest.Batch { time: [1_700_000_000_000_000 + v], columns: [ingest.Column { name: "v", values: .Int64([v]) }] })?
+}
+
+/// The status, the freshness headers and the body of a query.
+priv fn answer_of(sql: str, header: str) -> str needs { query.Queries } {
+    let .Some(req) = server.Request.parse("POST /api/v1/query HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\n$header\r\n", "{\"sql\":\"$sql\"}") else { return "no request" }
+    defer req.release()
+    req.route_id = 500
+    req.caller = .AuthOff
+    let r = query.Queries.answer(mut req)
+    let out = "${r.status}"
+    for h in r.headers { if h.name is "X-Arc-Freshness" | "X-Arc-Freshness-Reason" { out.push(" ${h.value}") } }
+    let text = std.text.from_utf8_lossy(r.body.view_of())
+    let from = text.find("\"data\":") ?? text.len
+    "$out ${text[from..text.find(",\"row_count\"") ?? text.len]}"
+}
+
+test "a query with the header sees every row that was accepted before it" {
+    provide { duckdb.Native, std.sys.Host, std.tasks.PoolTasks, std.Log.Null, storage.NameTime.Live, ingest.FlushEvents.Ignore, arc_metrics.Metrics.Live, wal.Wal.Off, license.Time.Host } {
+        let tmp = std.test.TempDir.with_prefix("arc-fresh-")?
+        defer tmp.close() ?? ()
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: tmp.path().clone() }]) } { provide { Apart } { provide { ingest.FlushStore.Hot, ingest.Schemas.Live(true) } {
+            provide { ingest.Buffer.Live(ingest.BufferOptions { early_flushes: true, max_buffer_age_ms: 3_600_000 }) } {
+                provide { query.Fresh.OfBuffer(query.FreshOptions { enabled: true, interval_ns: 1_000_000_000, most: 4, tiered: false, replay_seconds: 300 }) } {
+                    provide { query.Tracking.Off, license.Gate.Of(.None), governance.Governance.Off, auth.Access.ByToken, query.Anchors.Stored(true), compaction.OpenJobs.None, compaction.Readers.None } { provide { query.Queries.On(query.Engine { db, timeout: std.time.seconds(60), max_sql_length: 10_000, cold_reads: query.cold_reads(1) }, 9) } {
+                        let found: Vec<str> = scope {
+                            let bg = fork { ingest.run_background() }
+                            let out: Vec<str> = []
+                            for v: i64 in 1..4 {
+                                if (try write_one(v)) is .Err(_) { out.push("not written") }
+                                if v == 1 { out.push(answer_of("SELECT sum(v)::INTEGER AS s FROM cpu", "")) }
+                                // The second one comes within the interval, and waits for its end.
+                                out.push(answer_of("SELECT sum(v)::INTEGER AS s FROM cpu", "x-arc-freshness: flush\r\n"))
+                            }
+                            out.push(answer_of("SELECT nope FROM cpu", "x-arc-freshness: flush\r\n"))
+                            let _ = ingest.Buffer.close(0)
+                            out.push(answer_of("SELECT 1 FROM cpu", "x-arc-freshness: flush\r\n"))
+                            std.tasks.scope_token().cancel()
+                            bg.join_ok()
+                            out
+                        }
+                        assert found == ["200 \"data\":[]", "200 flushed \"data\":[[1]]", "200 flushed \"data\":[[3]]", "200 flushed \"data\":[[6]]", "400 false query_error \"data\":null", "503 false shutdown \"data\":null"]
+                    } }
+                }
+            }
+        } } }
+    }
+}
+
+/// What `query.fresh_flush_*` and the replay's interval become, with 156 places for queries.
+priv fn options_with(env: [(str, str)], tiered: bool) -> str fails { std.Malformed, arc_config.ConfigError } {
+    let vars: Vec<(str, str)> = [("HOME", "/home/u")]
+    for v in env { vars.push(v.clone()) }
+    let map = std.sys.EnvMap.from(vars)?
+    let s = provide { std.sys.Env.Fixed(map), std.sys.MemFs() } { arc_config.load(8, "/srv")?.settings }
+    let o = fresh_options(s, 156, tiered)
+    "${o.enabled} ${o.interval_ns} ${o.most} ${o.tiered} ${o.replay_seconds}"
+}
+
+test "the settings of fresh queries" {
+    assert options_with([], false)? == "false 5000000000 64 false 300"
+    let set = [("ARC_QUERY_FRESH_FLUSH_ENABLED", "true"), ("ARC_QUERY_FRESH_FLUSH_MIN_INTERVAL_MS", "1500"), ("ARC_QUERY_FRESH_FLUSH_MAX_WAITERS", "3"), ("ARC_WAL_RECOVERY_INTERVAL_SECONDS", "77")]
+    assert options_with(set, true)? == "true 1500000000 3 true 77"
+    // Half of the places stay for queries that do not wait.
+    assert options_with([("ARC_QUERY_FRESH_FLUSH_MAX_WAITERS", "1024"), ("ARC_WAL_RECOVERY_INTERVAL_SECONDS", "7200")], false)? == "false 5000000000 78 false 3600"
+}

@@ -294,6 +294,8 @@ Metrics: `arc_storage_writes_total`, `arc_storage_write_bytes_total`, `arc_stora
 
 `internal/config/config.go:2901-2929`; validation at 2192-2240. Environment form: `ARC_STORAGE_<KEY>`. The core unit parses these; this unit takes a struct.
 
+Two settings are stricter here, for `storage.*` and `tiered_storage.cold.*`: `s3_ca_cert_file` together with plain HTTP is an error, since nothing would check a certificate, where Go Arc loads the file and sends everything in the clear **[diff]**. And what only DuckDB refuses, such as a control character in a key, is an error that names the section, before anything is opened.
+
 | Key | Default | Key | Default |
 |---|---|---|---|
 | `storage.backend` | `local` | `storage.azure_connection_string` | empty |
@@ -327,7 +329,7 @@ Metrics: `arc_storage_writes_total`, `arc_storage_write_bytes_total`, `arc_stora
 - **Proxies.** Writes never use one. curl, which queries use, does: `https_proxy`, `HTTPS_PROXY`, `all_proxy` and `ALL_PROXY` for HTTPS, `http_proxy` and the last two for HTTP. The server does not start while one of these is set. Go starts **[diff]**.
 - **`s3_use_ssl`** must be clearly on or off, since text that reads as "off" by mistake would send data in the clear. A scheme in the endpoint wins. An endpoint with a path is refused, because DuckDB cannot use it. **[diff]**
 - **Certificates** are always checked, for writes and for queries. `s3_ca_cert_file` names the only ones to trust instead of the system's; a relative path is taken from the working directory. The file must hold certificates in PEM form and nothing else.
-- **`httpfs`**: see [query.md](query.md). The server does not download it, and does not start without it.
+- **`httpfs`**: see [query.md](query.md). The server does not download it, and does not start without it, except for a cold store while tiering is off.
 - **While the store is away** writes are answered with 204 when the log is on, because the rows are in it; `flush` answers 500 and queries 503. The maintenance of the log stores the rows once the store is back, by default within five minutes. Each row is there once, also when the store did what was asked and its answer was lost **[run]**: `scripts/kill_server.py` with `S3=1` kills the server under writes while one answer in ten is lost. Without the log those rows are lost.
 - **Open**: names in the bucket that no key can have are only reported when their database is deleted.
 
