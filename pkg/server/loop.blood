@@ -20,6 +20,7 @@ pub struct Options {
     pub max_connections: u64 = 262_144
     /// Time for open requests to end after a stop signal; `0` means 30 seconds.
     pub shutdown_ms: u64 = 30_000
+    pub room: RoomOptions = RoomOptions {}
 }
 
 /// The fewest descriptors to leave for files and other connections when DuckDB has a pool of
@@ -54,6 +55,8 @@ enum Stage {
     Head
     /// A worker checks the token; the body waits in the socket.
     Auth
+    /// The body is large and waits in the socket until there is room for it.
+    Room
     Body
     /// A worker runs the handler.
     Working
@@ -107,6 +110,12 @@ linear struct Slot {
     until_ms: u64
     write_until_ms: u64
     auth_from_ms: u64
+    /// Set in the stage `Room`.
+    need: Option<Need>
+    /// The place of the body that is arriving.
+    place: Option<Place>
+    /// When the last bytes came.
+    heard_ms: u64
     pending: Option<Pending>
     /// The client has all it gets of this stream: only the end of the handler counts.
     mute: bool
@@ -174,7 +183,7 @@ priv fn serve_on(move listener: Listener, signals: std.sys.SignalWatcher, option
     defer ready.release()
     let running = std.sync.Shared.new_atomic<u64>(0)
     defer std.sync.Shared.release_atomic<u64>(move running)
-    let shop = Shop { jobs: jobs.sink(), running: running.share(), ready: ready.sink(), waker: waker.share(), stop: std.sync.Shared.new_atomic<u32>(0) }
+    let shop = Shop { jobs: jobs.sink(), running: running.share(), ready: ready.sink(), waker: waker.share(), held: std.sync.Shared.new_atomic<u64>(0), stop: std.sync.Shared.new_atomic<u32>(0) }
     defer Shop.close(move shop)
     let begin: std.sync.Channel<()> = std.sync.Channel.new(1)
     defer begin.release()
@@ -216,6 +225,7 @@ linear struct Table {
     free: Vec<u64>
     open: u64
     gen: u32
+    line: Line = Line {}
 }
 
 priv fn Table.close(move c: Table) needs { std.sys.Net, tls.Tls } {
@@ -264,7 +274,43 @@ priv fn Table.step(mut c: Table, i: u64, readable: bool, mut poll: std.sys.Polle
     let ok = !readable || on_readable(mut c.slots[i], t, o)
     ok = ok && drive(mut c.slots[i], id, shop, routes, t, o) && watch(mut c.slots[i], id, mut poll)
     if !c.slots[i].notes.is_empty() { for r in std.mem.take(mut c.slots[i].notes) { tally.line(t.now, r) } }
-    if !ok { c.remove(i, mut poll, o) }
+    if !ok {
+        c.remove(i, mut poll, o)
+        return
+    }
+    if c.slots[i].need is .Some(need) && !need.listed { c.enlist(i, mut poll, shop, mut tally, routes, t, o) }
+}
+
+/// Puts a connection that needs a place at the end of the line. Not more than a quarter of all connections may wait there.
+priv fn Table.enlist(mut c: Table, i: u64, mut poll: std.sys.Poller, shop: Shop, mut tally: Tally, routes: Routes, t: Turn, o: Options)
+    needs { Handler, Gate, arc_metrics.Metrics, Door, tls.Tls, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if t.stopping || c.line.ids.len() >= std.num.max(o.max_connections / 4, 1) {
+        turn_away(mut c.slots[i], t, o)
+        c.step(i, false, mut poll, shop, mut tally, routes, t, o)
+        return
+    }
+    if c.slots[i].need is .Some(need) { c.slots[i].need = .Some(Need { listed: true, ..need }) }
+    if c.line.ids.is_empty() { c.line.since_ms = t.now }
+    c.line.ids.push(token(i, c.slots[i].gen))
+}
+
+/// Gives places to the first ones in the line, as far as there is room.
+priv fn Table.give_room(mut c: Table, mut poll: std.sys.Poller, shop: Shop, mut tally: Tally, routes: Routes, t: Turn, o: Options)
+    needs { Handler, Gate, arc_metrics.Metrics, Door, tls.Tls, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if c.line.ids.is_empty() || t.stopping { return }
+    let done: u64 = 0
+    while done < c.line.ids.len() {
+        // Who is gone or has its answer has no need any more.
+        if c.lookup(c.line.ids[done]) is .Some(i) && c.slots[i].need is .Some(need) {
+            if !fits(shop.held_bytes(), need.bytes, o.room.bytes) { break }
+            enter_room(mut c.slots[i], Place.take(shop.held, shop.waker, need.bytes), t, o)
+            c.step(i, false, mut poll, shop, mut tally, routes, t, o)
+        }
+        done += 1
+    }
+    if done > 0 { c.line.ids = c.line.ids[done..c.line.ids.len()].to_vec() }
 }
 
 /// A poller refuses an empty interest, so a connection that waits for nothing is taken out.
@@ -343,6 +389,7 @@ fn run_loop(mut lfd: i32, signals: std.sys.SignalWatcher, mut poll: std.sys.Poll
             }
         }
         due.clear()
+        table.give_room(mut poll, shop, mut tally, routes, t, o)
         if t.stopping && lfd >= 0 {
             if accept_from == 0 { std.sys.Poll.deregister(mut poll, lfd)? }
             close_raw(lfd)
@@ -443,6 +490,16 @@ priv fn sweep(mut table: Table, mut poll: std.sys.Poller, shop: Shop, mut tally:
             continue
         }
         if cancel_now { if table.slots[i].pending is .Some(p) { p.cancel.cancel(.Stopping) } }
+        if table.slots[i].need is .Some(need) && (t.stopping || o.room.wait_ms > 0 && t.now >= std.u64.saturating_add(need.from_ms, o.room.wait_ms)) {
+            turn_away(mut table.slots[i], t, o)
+            table.step(i, false, mut poll, shop, mut tally, routes, t, o)
+            continue
+        }
+        if !table.line.ids.is_empty() && is_silent(table.slots[i], table.line.since_ms, t) {
+            refuse(mut table.slots[i], 408, t, o)
+            table.step(i, false, mut poll, shop, mut tally, routes, t, o)
+            continue
+        }
         match lateness(table.slots[i], t) {
             .No => {}
             .Close => {

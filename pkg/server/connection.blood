@@ -12,7 +12,7 @@ fn new_slot(fd: i32, move peer: str, gen: u32, now: u64, o: Options, locked: boo
         fd, peer, gen, stage: if locked { .Shaking } else { .Head }, secure: new_secure(if locked { .Shaking } else { .Plain }), cut: false, conn: http.Conn.open(http_config(o, o.max_body), now), max_body: o.max_body, req: .None, body: std.bytes.Bytes.new(), head: .None,
         head_end: 0, keep: true, http10: false, head_only: false, cors: .Off, early: false, unread: false, watch: false, held: std.sys.Interest.empty(),
         tx: std.bytes.Bytes.new(), sent: 0, next: std.bytes.Bytes.new(), opened_ms: now, answered: false, quiet: true, until_ms: after(now, o.read_ms), write_until_ms: NEVER,
-        auth_from_ms: 0, pending: .None, mute: false, over: false, notes: [], due: false, ended: false,
+        auth_from_ms: 0, need: .None, place: .None, heard_ms: now, pending: .None, mute: false, over: false, notes: [], due: false, ended: false,
     }
 }
 
@@ -27,7 +27,9 @@ fn drop_pending(move p: Pending, reason: Option<CancelReason>) {
 
 /// Closes the connection and lets go of everything it holds. A running handler sees its cancel flag.
 fn drop_slot(move s: Slot) needs { std.sys.Net, tls.Tls } {
-    let Slot { fd, req, pending, secure, .. } = move s
+    give_back(mut s)
+    let Slot { fd, req, pending, secure, place, .. } = move s
+    if move place is .Some(p) { p.release() }
     if move req is .Some(r) { r.release() }
     if move pending is .Some(p) { drop_pending(move p, .Some(.ClientGone)) }
     drop_secure(move secure)
@@ -49,7 +51,7 @@ fn refuse(mut s: Slot, status: u16, t: Turn, o: Options) { refuse_with(mut s, re
 priv fn refuse_with(mut s: Slot, move r: Response, t: Turn, o: Options) {
     if !r.fault.is_empty() { note(mut s, r, 0, .None) }
     forget_request(mut s)
-    s.body = std.bytes.Bytes.new()
+    give_back(mut s)
     s.keep = false
     s.unread = true
     queue(mut s, r, t, o, true)
@@ -60,6 +62,13 @@ priv fn note(mut s: Slot, r: Response, took_ns: u64, unread: Option<Unread>) {
     if !worth_a_line(r) { return }
     let (method, path, fault) = if s.req is .Some(req) { (http.method_name(req.method), req.log_path(), req.without_tokens(r.fault)) } else { ("GET", "/", r.fault.clone()) }
     s.notes.push(Report { status: r.status, method, path, fault, took_ns, size: r.body.len(), ip: s.peer.clone(), unread })
+}
+
+/// Drops the body that is arriving, and its place.
+priv fn give_back(mut s: Slot) {
+    s.need = .None
+    s.body = std.bytes.Bytes.new()
+    if std.mem.take(mut s.place) is .Some(p) { p.release() }
 }
 
 /// Lets go of a request that no worker will get.
@@ -145,8 +154,8 @@ fn drive(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: Options) 
                 s.until_ms = t.now + LINGER_MS
                 return true
             }
-            .Linger => return true
-            .Auth => if !collect(mut s, t, o) { return true } else if s.req is .Some(_) { start_body(mut s, id, shop, t, o) }
+            .Linger | .Room => return true
+            .Auth => if !collect(mut s, t, o) { return true } else if s.req is .Some(_) { start_body(mut s, routes, t, o) }
             .Working => if !collect(mut s, t, o) { return true }
             // After the end of input, what has arrived is still served, but nothing can follow it.
             .Head => if !read_head(mut s, id, shop, routes, t, o) {
@@ -170,7 +179,10 @@ fn drive(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: Options) 
                     if !s.ended { return true }
                     refuse_with(mut s, fault(400, "unexpected EOF"), t, o)
                 }
-                .Data { complete, .. } => if complete { dispatch(mut s, id, shop, routes, t, o) }
+                .Data { complete, .. } => if complete { dispatch(mut s, id, shop, routes, t, o) } else if s.place is .None && s.body.len() > SMALL_BODY && s.shares_room(routes, o) {
+                    // Without a length it may become as large as a body can be.
+                    wait_for_room(mut s, s.max_body, true, t)
+                }
                 .Complete => dispatch(mut s, id, shop, routes, t, o)
                 .Refused { status } => refuse(mut s, status, t, o)
             }
@@ -382,7 +394,7 @@ priv fn read_head(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: 
             // Nobody checks the token of an inline route or of an early answer, so the caller counts as unknown.
             let unchecked = public || s.early && !s.too_long(o)
             if unchecked && !unknown_caller(mut s, t, o) { return true }
-            if unchecked || !waiting { start_body(mut s, id, shop, t, o) } else {
+            if unchecked || !waiting { start_body(mut s, routes, t, o) } else {
                 // The token is checked before a body that is still on its way or over the limit without one.
                 s.stage = .Auth
                 s.auth_from_ms = t.now
@@ -393,12 +405,52 @@ priv fn read_head(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: 
     true
 }
 
-priv fn start_body(mut s: Slot, id: u64, shop: Shop, t: Turn, o: Options) {
+priv fn start_body(mut s: Slot, routes: Routes, t: Turn, o: Options) {
     let .Some(head) = s.head else { return }
     // The time a worker needed for the token is not the client's.
     if s.stage is .Auth && s.until_ms != NEVER { s.until_ms = std.u64.saturating_add(s.until_ms, t.now - s.auth_from_ms) }
-    let nothing_yet = s.secure.raw.is_empty() && s.conn.rx.len() - s.conn.at == s.head_end
     s.body = std.bytes.Bytes.new()
+    s.heard_ms = t.now
+    // Before `100 Continue`, so that a client that waits for it has sent nothing in vain.
+    if !head.chunked && head.content_length > SMALL_BODY && s.shares_room(routes, o) { wait_for_room(mut s, head.content_length, false, t) } else { begin_body(mut s, t, o) }
+}
+
+/// Whether the body of this request counts for the room that large bodies share.
+priv fn Slot.shares_room(s: Slot, routes: Routes, o: Options) -> bool {
+    if o.room.bytes == 0 || s.early { return false }
+    if s.req is .Some(req) { routes.shares_room(req.method, req.raw_path()) } else { false }
+}
+
+/// The loop puts the connection into its [[Line]] after this step.
+priv fn wait_for_room(mut s: Slot, bytes: u64, begun: bool, t: Turn) {
+    s.need = .Some(Need { bytes, from_ms: t.now, begun })
+    s.stage = .Room
+}
+
+/// There is room now: the body is read on, with the time that it waited added to its deadlines.
+fn enter_room(mut s: Slot, move place: Place, t: Turn, o: Options) {
+    if std.mem.replace(mut s.place, .Some(move place)) is .Some(old) { old.release() }
+    let .Some(need) = std.mem.take(mut s.need) else { return }
+    let waited = t.now - need.from_ms
+    if s.until_ms != NEVER { s.until_ms = std.u64.saturating_add(s.until_ms, waited) }
+    s.heard_ms = t.now
+    if need.begun { s.stage = .Body } else { begin_body(mut s, t, o) }
+}
+
+/// Answers a client that waited for a place in vain, or while the server stops.
+fn turn_away(mut s: Slot, t: Turn, o: Options) {
+    let r = if t.stopping { Response.error(503, "Server shutting down") } else if o.room.full is .Some(r) { r.clone() } else { Response.error(503, "Service Unavailable") }
+    count_request(r, 0, true)
+    note(mut s, r, 0, .None)
+    forget_request(mut s)
+    give_back(mut s)
+    s.unread = true
+    queue(mut s, move r, t, o, false)
+}
+
+priv fn begin_body(mut s: Slot, t: Turn, o: Options) {
+    let .Some(head) = s.head else { return }
+    let nothing_yet = s.secure.raw.is_empty() && s.conn.rx.len() - s.conn.at == s.head_end
     s.stage = .Body
     match s.conn.begin_body_stream(http_config(o, s.max_body), head, s.head_end, t.now) {
         .Refused { status } => refuse(mut s, status, t, o)
@@ -451,6 +503,11 @@ priv fn dispatch(mut s: Slot, id: u64, shop: Shop, routes: Routes, t: Turn, o: O
     }
     let .Some(req) = std.mem.take(mut s.req) else { return }
     req.body = std.mem.take(mut s.body)
+    if std.mem.take(mut s.place) is .Some(p) {
+        // Without a length it took the largest size.
+        p.shrink(req.body.len())
+        if std.mem.replace(mut req.place, .Some(move p)) is .Some(old) { old.release() }
+    }
     if routes.is_inline(req.method, req.raw_path()) {
         req.stopping = t.stopping
         let from = std.sys.Clock.now()
@@ -493,7 +550,7 @@ fn wants(s: Slot) -> std.sys.Interest {
         .Body | .Shaking => !writing && !s.ended
         .Working => s.watch
         .Linger => true
-        .Auth => false
+        .Auth | .Room => false
         .Last => false
     }
     let i = std.sys.Interest.empty()
@@ -510,6 +567,7 @@ fn on_readable(mut s: Slot, t: Turn, o: Options) -> bool needs { std.sys.Net, tl
     if !waited && s.unsent() { s.write_until_ms = after(t.now, o.write_ms) }
     match flow {
         .Moved { .. } => {
+            s.heard_ms = t.now
             match s.stage {
                 .Working => { s.watch = false }
                 .Linger => { s.conn.rx.truncate(s.conn.at) }
@@ -537,6 +595,11 @@ fn on_readable(mut s: Slot, t: Turn, o: Options) -> bool needs { std.sys.Net, tl
 
 const READ_MAX: u64 = 262_144
 const SEND_MAX: u64 = 262_144
+
+/// Whether the client has sent nothing for [[SILENT_MS]] while others wait for its place, `since` when somebody does.
+fn is_silent(s: Slot, since: u64, t: Turn) -> bool {
+    s.stage is .Body && s.place is .Some(_) && !s.unsent() && t.now >= std.u64.saturating_add(std.num.max(s.heard_ms, since), SILENT_MS)
+}
 
 /// What to do with a connection whose time may be over.
 @derive(Copy)
