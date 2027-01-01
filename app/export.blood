@@ -21,14 +21,14 @@ layer compaction.Published.OfExport(on: bool): compaction.Published needs { iceb
     fn missing(measurements: [str]) { if on { iceberg_export.note_missing(measurements) } }
 }
 
-/// The delete of a database drops its exported tables. [[iceberg_export.run_drops]] has to run beside it.
+/// The delete of a database drops its exported tables, also those of an earlier export while it is off now. [[iceberg_export.run_drops]] has to run beside it.
 layer lifecycle.ExportedTables.OfExport(on: bool): lifecycle.ExportedTables needs { iceberg_export.Drops } {
     fn look(database: str) -> u64 { if on { iceberg_export.Drops.look(database) } else { 0 } }
     fn dropping(ticket: u64) -> Option<str> { if on { iceberg_export.Drops.dropping(ticket) } else { .None } }
     fn dropped(ticket: u64) { if on { iceberg_export.Drops.dropped(ticket) } }
 }
 
-/// A restore exchanges files while no pass runs.
+/// A restore exchanges files while no pass runs and no drop is worked on. Without passes it has nothing to wait for.
 layer backup.Exports.OfExport(on: bool): backup.Exports needs { iceberg_export.Queue } {
     fn pause(limit: std.time.Duration) -> bool { !on || iceberg_export.Queue.pause(limit) }
     fn resume(databases: Vec<str>) { if on { iceberg_export.Queue.resume(databases) } }
@@ -39,13 +39,17 @@ fn own_dirs_of(x: Option<iceberg_export.ExportSettings>) -> storage.OwnDirs {
     if x is .Some(e) { storage.OwnDirs { space_prefix: e.tables.space_prefix.clone(), warehouse: e.tables.warehouse.clone() } } else { storage.OwnDirs {} }
 }
 
+/// The default names a file, also for who has moved `auth.db_path`. Only when that file is there, Go Arc can have kept the catalog in it.
+fn is_other_catalog(shared: str, asked: str) -> bool needs { std.sys.Fs } {
+    let unset = asked.trim().is_empty() || asked == "./data/arc.db" && !(std.sys.Fs.exists(asked) ?? true)
+    !unset && !auth.same_db_file(shared, asked)
+}
+
 /// Before the first token is shown, because it can refuse the start. Its tables: [[prepare_tables]].
 fn check_export(x: Option<iceberg_export.ExportSettings>, s: arc_config.Settings) needs { storage.Storage, std.Log, std.sys.Fs } fails { CannotStart } {
     let .Some(e) = x else { return }
     let (shared, asked) = (s.text("auth.db_path"), s.text("iceberg.catalog_db_path"))
-    // The default names a file, also for who has moved `auth.db_path`. Only when that file is there, Go Arc can have kept the catalog in it.
-    let unset = asked.trim().is_empty() || asked == "./data/arc.db" && !(std.sys.Fs.exists(asked) ?? true)
-    if !unset && !auth.same_db_file(shared, asked) {
+    if is_other_catalog(shared, asked) {
         fail CannotStart { text: "Failed to load config: iceberg.catalog_db_path ($asked) is another file than auth.db_path ($shared): this port of Arc keeps the catalog of the Iceberg export only there. Give both the same path" }
     }
     match try iceberg_export.shadowed(e.tables) {
@@ -61,20 +65,74 @@ fn check_export(x: Option<iceberg_export.ExportSettings>, s: arc_config.Settings
 
 /// What an earlier server left: drops that did not end, and tables whose published version names files that are gone. Before any
 /// file is deleted and before any pass.
-fn take_up_export(on: bool) needs { iceberg_export.Drops, iceberg_export.Queue, sql.Db } fails { CannotStart } {
+fn take_up_export(on: bool, drops: bool) needs { iceberg_export.Drops, iceberg_export.Queue, sql.Db, std.Log } fails { CannotStart } {
+    if drops {
+        iceberg_export.Drops.take_up() catch { e => {
+            if on { fail CannotStart { text: "Cannot read the drops of the Iceberg export: $e" } }
+            let why = "$e"
+            std.Log.warn("Cannot read the drops of an earlier Iceberg export; the next start ends them", [.Str("error", why)])
+        } }
+    }
     if !on { return }
-    iceberg_export.Drops.take_up() catch { e => fail CannotStart { text: "Cannot read the drops of the Iceberg export: $e" } }
     iceberg_export.take_up_missing() catch { e => fail CannotStart { text: "Cannot read the notes of the Iceberg export: $e" } }
 }
 
+/// What is known of an earlier export, for a server whose export is off: then the delete of a database drops its tables too. None without
+/// one. Nothing here stops the start, and nothing is created for a server that has never exported.
+fn earlier_export(tables: iceberg_export.Tables, s: arc_config.Settings) -> Option<iceberg_export.Tables> needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs } {
+    let out = tables.clone()
+    let end = std.sys.Clock.now() + LONGEST_LOCK_NS
+    loop {
+        let read: Result<(), sql.Error> = try {
+            out.catalog = iceberg.has_leftovers()?
+            // Go Arc does not have the table for drops.
+            if out.catalog { iceberg.create_catalog()?; let _ = iceberg.drops()? }
+        }
+        let .Err(e) = read else { break }
+        // Not at the first failure: a server that has never exported would then warn at every delete until its next start.
+        if std.sys.Clock.now() >= end { out.catalog = true; out.unknown = "the catalog in arc.db cannot be used: $e"; break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    if out.catalog && !out.unknown.is_empty() { std.Log.warn("There can be Iceberg tables of an earlier export, and this server cannot drop them. They stay when their database is deleted", [.Str("reason", out.unknown)]) }
+    note_other_catalog(mut out, s)
+    if out.catalog || !out.why_elsewhere.is_empty() { .Some(out) } else { .None }
+}
+
+/// The tables of a catalog that Go Arc has kept in another file. This server does not write to it, so it only says which tables stay.
+fn note_other_catalog(mut out: iceberg_export.Tables, s: arc_config.Settings) needs { std.Log, std.sys.Clock, std.sys.Fs } {
+    let (shared, asked) = (s.text("auth.db_path"), s.text("iceberg.catalog_db_path"))
+    if !is_other_catalog(shared, asked) || !(std.sys.Fs.exists(asked) ?? true) { return }
+    let end = std.sys.Clock.now() + LONGEST_LOCK_NS
+    loop {
+        match try tables_in_file(asked) {
+            .Ok(found) => {
+                if found.is_empty() { return }
+                out.elsewhere = found.clone()
+                out.why_elsewhere = "iceberg.catalog_db_path ($asked) is another file than auth.db_path ($shared), and this port of Arc keeps the catalog only there"
+                break
+            },
+            .Err(e) => if !(e is .Busy) || std.sys.Clock.now() >= end {
+                out.why_elsewhere = "iceberg.catalog_db_path ($asked) cannot be read: ${bsqlite.error_text(e)}"
+                break
+            },
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    std.Log.warn("Iceberg tables of an earlier export can be in a catalog that this server does not use. They stay when their database is deleted", [.Int("tables", out.elsewhere.len().to_i64()), .Str("reason", out.why_elsewhere)])
+}
+
+/// How long another program may hold the file.
+const LONGEST_LOCK_NS: u64 = 2_000_000_000
+
 /// The workers, the timer and the drops, until the caller's scope is cancelled. They begin when compaction has looked at what an earlier
 /// server left.
-fn run_export(x: Option<iceberg_export.ExportSettings>, looked: std.sync.Channel<()>)
+fn run_export(x: Option<iceberg_export.ExportSettings>, drops: bool, looked: std.sync.Channel<()>)
     needs { iceberg_export.Queue, iceberg_export.Chores, iceberg_export.Drops, compaction.OpenJobs, sql.Db, storage.Storage, arc_metrics.Metrics, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
 {
-    let .Some(e) = x else { return }
+    if x is .None && !drops { return }
     // Only a look: what is in there is for the start.
     while !looked.is_closed() { if (try std.tasks.sleep(std.time.millis(50))) is .Err(_) { return } }
+    let .Some(e) = x else { iceberg_export.run_drops(); return }
     while !run_tasks(e) {
         std.Log.error("The Iceberg export does not run: the system refuses more threads. The server tries again in 30 seconds")
         if (try std.tasks.sleep(std.time.seconds(30))) is .Err(_) { return }
@@ -114,4 +172,18 @@ fn is_plain_path(path: str) -> bool {
 test "a path that readers of the export cannot open is found" {
     for p in ["/data/arc/wh", "/a-b_c.d~1/"] { assert is_plain_path(p) }
     for p in ["/my data", "/a%20b", "/dañado", "/a#b", "/a?b"] { assert !is_plain_path(p) }
+}
+
+/// The tables in a catalog in another file than this server's, for a server whose export is off. Only reads.
+fn tables_in_file(path: str) -> Vec<iceberg.Ident> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<iceberg.Ident> = []
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    if db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'iceberg_tables'")?.is_empty() { return out }
+    for r in db.query("SELECT table_namespace, table_name FROM iceberg_tables WHERE catalog_name = '${iceberg.CATALOG}' ORDER BY table_namespace, table_name")?.rows {
+        let (.Text(space) | .Blob(space)) = r.vals[0] else { fail bsqlite.Error.Mismatch }
+        let (.Text(table) | .Blob(table)) = r.vals[1] else { fail bsqlite.Error.Mismatch }
+        out.push(iceberg.Ident { space: std.text.from_utf8_lossy(space), table: std.text.from_utf8_lossy(table) })
+    }
+    out
 }

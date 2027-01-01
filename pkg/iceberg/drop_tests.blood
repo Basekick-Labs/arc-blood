@@ -34,7 +34,7 @@ test "a database is dropped, and made again" {
         storage.Storage.write(.Hot, "a/cpu/1.parquet", [1])?
         let before = [files_of(o)? for o in others]
         let b = begin_drop(s, .None, "one")
-        assert b.durable && b.problems.is_empty() && drops()? == [Drop { space: "arc_a", id: "one", dir: "wh/arc_a.db" }]
+        assert b.durable && b.problems.is_empty() && drops()? == [Drop { space: "arc_a", id: "one", dir: "wh/arc_a.db", root: "/data/" }]
         // The rows and the hints are gone, and nobody makes them again.
         let h = s.home("cpu")
         assert rows_in(.Auto, s.space)?.is_empty() && read_there(h, HINT)? is .None && !names(h, SUFFIX)?.is_empty()
@@ -183,9 +183,10 @@ test "which tables a drop writes down" {
             let _ = sql.exec("INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name, metadata_location) VALUES ('arc', 'arc_a', ?, ?)", [sql.text(t), sql.text(at)])?
         }
         let b = begin_drop(s, .None, "one")
-        assert b.durable && b.problems.is_empty() && rows_in(.Auto, s.space)?.is_empty()
+        assert b.durable && b.problems.len() == 2 && [r.0.clone() for r in rows_in(.Auto, s.space)?] == ["../x", "far"]
         assert recorded(h.ident)? == [A, B] && recorded(s.home("dir").ident)? == [A] && recorded(s.home("far").ident)?.is_empty()
         assert end_drop(s, "one").complete
+        let _ = sql.exec("DELETE FROM iceberg_tables", [])?
         assert_gone(s, "both")?
         // Another spelling of the directory is another database.
         let s = Space { space: "arc_A", store: .Hot, root: "/data/", dir: "wh/arc_A.db" }
@@ -343,7 +344,7 @@ test "what happens between the steps of a drop" {
         assert begin_drop(moved, .None, "three").durable
         provide { Stuck("new/arc_a.db/cpu/metadata/v1$SUFFIX") } {
             let b = begin_drop(s, .None, "four")
-            assert b.durable && b.problems.len() == 2 && b.problems[1].contains(moved.dir) && drops()? == [Drop { space: "arc_a", id: "four", dir: s.dir.clone() }]
+            assert b.durable && b.problems.len() == 2 && b.problems[1].contains(moved.dir) && drops()? == [Drop { space: "arc_a", id: "four", dir: s.dir.clone(), root: "/data/" }]
         }
         assert end_drop(s, "four").complete
         // A pass publishes at the same moment.
@@ -392,5 +393,217 @@ test "a drop that was not synced, and names that differ in case" {
         let _ = sql.exec("INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name, metadata_location) VALUES ('arc', 'arc_a', 'CPU', 'x')", [])?
         let before = files_of(s)?
         assert resume_drop(s, "two", false).complete && files_of(s)? == before
+    }
+}
+
+test "tables that this export has not made stay when their database is dropped" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } {
+        create_catalog()?
+        let s = space_of("a")
+        make(s, "cpu", A)?
+        // One that is elsewhere, one whose directory is that of `cpu`, and one that another program has put where ours are.
+        let rows = [("far", "file:///data/other/far/metadata/v1$SUFFIX"), ("s3", "s3://bucket/wh/arc_a.db/s3/metadata/v1$SUFFIX"), ("mem", "file:///data/wh/arc_a.db/cpu/metadata/v2$SUFFIX"), ("py", "file:///data/wh/arc_a.db/py/metadata/00000-x$SUFFIX")]
+        for (table, at) in rows { let _ = sql.exec("INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name, metadata_location) VALUES (?, ?, ?, ?)", [sql.text(CATALOG), sql.text(s.space), sql.text(table), sql.text(at)])? }
+        let theirs = ["other/far/metadata/v1$SUFFIX", "wh/arc_a.db/mem/metadata/v1$SUFFIX", "wh/arc_a.db/mem/metadata/$HINT", "wh/arc_a.db/py/metadata/00000-x$SUFFIX", "wh/arc_a.db/py/metadata/snap.avro", "wh/arc_a.db/loose/metadata/00000-y$SUFFIX"]
+        for key in theirs { storage.Storage.write(.Hot, key, std.bytes.of_str("{\"table-uuid\":\"$A\"}"))? }
+        let _ = sql.exec("INSERT INTO iceberg_namespace_properties (catalog_name, namespace, property_key, property_value) VALUES (?, ?, 'k', 'v')", [sql.text(CATALOG), sql.text(s.space)])?
+        let b = begin_drop(s, .None, "one")
+        assert b.durable && !b.found && b.tables == ["cpu"] && b.problems.len() == 5
+        for name in ["far", "s3", "mem", "py", "loose"] { assert b.problems.any({ p => p.starts_with("$name stays: ") }) }
+        assert [r.0.clone() for r in rows_in(.Auto, s.space)?] == ["far", "mem", "py", "s3"]
+        let .Rows { rows: kept } = sql.Db.run(.Auto, .Query, "SELECT 1 FROM iceberg_namespace_properties", [], 0)? else { fail sql.Error.Internal }
+        assert kept.items.len() == 2
+        assert end_drop(s, "one").complete && drops()?.is_empty()
+        assert !storage.Storage.list_level(.Hot, "wh/arc_a.db/")?.dirs.any({ d => d == "cpu" })
+        for key in theirs { assert storage.Storage.exists(.Hot, key)? }
+        // The same after a restart.
+        make(s, "cpu", A)?
+        assert begin_drop(s, .None, "two").durable && resume_drop(s, "two", false).complete
+        for key in theirs { assert storage.Storage.exists(.Hot, key)? }
+        assert rows_in(.Auto, s.space)?.len() == 4
+    }
+}
+
+test "whether an export was here before is asked without creating anything" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } {
+        assert !has_leftovers()?
+        let .Rows { rows } = sql.Db.run(.Auto, .Query, "SELECT 1 FROM sqlite_master", [], 0)? else { fail sql.Error.Internal }
+        assert rows.items.is_empty()
+        create_catalog()?
+        assert !has_leftovers()?
+        let s = space_of("a")
+        make(s, "cpu", A)?
+        assert has_leftovers()?
+        // A drop that has not ended counts, also without a table.
+        assert begin_drop(s, .None, "one").durable && has_leftovers()? && end_drop(s, "one").complete && !has_leftovers()?
+    }
+}
+
+test "a table of ours does not become somebody else's while its drop is unfinished" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } {
+        create_catalog()?
+        let s = space_of("a")
+        let h = s.home("cpu")
+        for again in [false, true] {
+            make(s, "cpu", A)?
+            storage.Storage.write(.Hot, "wh/arc_a.db/loose/metadata/00000-y$SUFFIX", std.bytes.of_str("{}"))?
+            assert begin_drop(s, .None, "one").durable
+            // The hint and the copies are gone, and the process ended before the rest.
+            for name in names(h, SUFFIX)? { if name.starts_with("v") { storage.Storage.delete(.Hot, "${h.dir}/metadata/$name")? } }
+            assert !names(h, SUFFIX)?.is_empty()
+            // A table that the begin has not seen.
+            write_file(s.home("slow"), "00000-$B$SUFFIX", "{\"table-uuid\":\"$B\"}")?
+            if again {
+                let b = begin_drop(s, .None, "two")
+                assert b.durable && !b.tables.any({ t => t == "loose" }) && b.problems.any({ p => p.starts_with("loose stays: ") })
+                // Somebody registers a table meanwhile.
+                storage.Storage.write(.Hot, "wh/arc_a.db/new/metadata/00000-n$SUFFIX", std.bytes.of_str("{}"))?
+                let _ = sql.exec("INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name, metadata_location) VALUES (?, ?, 'new', 'file:///data/wh/arc_a.db/new/metadata/00000-n.metadata.json')", [sql.text(CATALOG), sql.text(s.space)])?
+                assert end_drop(s, "two").complete && storage.Storage.exists(.Hot, "wh/arc_a.db/new/metadata/00000-n$SUFFIX")?
+            } else { assert resume_drop(s, "one", false).complete }
+            assert names(h, SUFFIX)?.is_empty() && drops()?.is_empty()
+            assert !names(s.home("slow"), SUFFIX)?.is_empty()
+            assert storage.Storage.exists(.Hot, "wh/arc_a.db/loose/metadata/00000-y$SUFFIX")?
+            storage.Storage.delete(.Hot, "wh/arc_a.db/slow/metadata/00000-$B$SUFFIX")?
+        }
+    }
+}
+
+test "every spelling of a location that Arc has written is one of its own" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/da ta" }]), sql.sqlite.Memory } {
+        create_catalog()?
+        let s = Space { root: "/da ta/", ..space_of("a") }
+        for at in ["file:///da%20ta/wh/arc_a.db/cpu/metadata/", "file:///da ta/wh/arc_a.db/cpu/metadata/", "/da ta/wh/arc_a.db/cpu/metadata/"] {
+            make(s, "cpu", A)?
+            let name = name_at_end(catalog_row(s.home("cpu").ident)? ?? "")
+            let _ = sql.exec("UPDATE iceberg_tables SET metadata_location = ?", [sql.text("$at$name")])?
+            let b = begin_drop(s, .None, "one")
+            assert b.problems.is_empty() && b.tables == ["cpu"] && end_drop(s, "one").complete && files_of(s)? == ""
+        }
+    }
+}
+
+priv fn put_foreign_row(s: Space, table: str, at: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name, metadata_location) VALUES (?, ?, ?, ?)", [sql.text(CATALOG), sql.text(s.space), sql.text(table), sql.text(at)])?
+}
+
+test "a row with another spelling that is somewhere else does not keep our files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } {
+        create_catalog()?
+        let s = space_of("a")
+        make(s, "cpu", A)?
+        put_foreign_row(s, "CPU", "s3://bucket/x/CPU/metadata/v1$SUFFIX")?
+        let b = begin_drop(s, .None, "one")
+        assert b.tables == ["cpu"] && b.kept == ["CPU"] && end_drop(s, "one").complete && files_of(s)? == ""
+    }
+}
+
+test "an open drop says nothing about another place" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } {
+        create_catalog()?
+        for what in ["another directory", "another disk"] {
+            let old = if what == "another disk" { Space { root: "/old/", ..space_of("a") } } else { Space { dir: "old/arc_a.db", ..space_of("a") } }
+            let s = space_of("a")
+            // As if the process had ended after the begin.
+            make(Space { root: "/data/", ..old.clone() }, "cpu", A)?
+            let _ = sql.exec("UPDATE iceberg_tables SET metadata_location = replace(metadata_location, 'file:///data/', ?)", [sql.text("file://${old.root}")])?
+            assert begin_drop(old, .None, "one").tables == ["cpu"]
+            for name in names(s.home("cpu"), "")? { storage.Storage.delete(.Hot, "${s.dir}/cpu/metadata/$name")? }
+            // Tables of another program, one of them with a name that the record has.
+            for table in ["py", "cpu"] { write_file(s.home(table), "00000-x$SUFFIX", "{\"table-uuid\":\"$B\"}")? }
+            let b = begin_drop(s, try look(s), "two")
+            assert b.durable && b.tables.is_empty() && end_drop(s, "two").complete && drops()?.is_empty()
+            for table in ["py", "cpu"] {
+                assert names(s.home(table), SUFFIX)? == ["00000-x$SUFFIX"]
+                storage.Storage.delete(.Hot, "${s.dir}/$table/metadata/00000-x$SUFFIX")?
+            }
+        }
+    }
+}
+
+test "a drop whose store is another one now is not ended without a word" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } {
+        create_catalog()?
+        let old = Space { root: "/old/", ..space_of("a") }
+        put_foreign_row(old, "cpu", "file:///old/wh/arc_a.db/cpu/metadata/v1$SUFFIX")?
+        assert begin_drop(old, .None, "one").durable
+        let s = space_of("a")
+        let e = resume_drop(s, "one", false)
+        assert !e.complete && e.problems.len() == 1 && e.problems[0].contains("/old/wh/arc_a.db") && drops()?.len() == 1
+        assert resume_drop(s, "one", true).complete && drops()?.is_empty()
+    }
+}
+
+test "a setting that was wrong at the first delete does not count at the second" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } {
+        create_catalog()?
+        let s = space_of("a")
+        make(s, "cpu", A)?
+        let wrong = begin_drop(Space { dir: "wrong/arc_a.db", ..s.clone() }, .None, "one")
+        assert wrong.durable && wrong.kept == ["cpu"] && wrong.tables.is_empty() && !wrong.found
+        let b = begin_drop(s, try look(s), "two")
+        assert b.tables == ["cpu"] && b.kept.is_empty() && end_drop(s, "two").complete && files_of(s)? == "" && rows_in(.Auto, s.space)?.is_empty()
+    }
+}
+
+/// This directory cannot be listed, and the hint in it cannot be read.
+priv layer Blind(dir: str): storage.Storage needs { storage.Storage } {
+    fn list_level(on: storage.StoreId, prefix: str) -> storage.Level fails { storage.Error } { if prefix == dir { fail gone() }; storage.Storage.list_level(on, prefix)? }
+    ..
+}
+
+test "what cannot be read proves nothing, and the hint alone is enough" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } {
+        create_catalog()?
+        let s = space_of("a")
+        make(s, "cpu", A)?
+        write_file(s.home("py"), "00000-x$SUFFIX", "{\"table-uuid\":\"$B\"}")?
+        put_foreign_row(s, "py", "file:///data/wh/arc_a.db/py/metadata/00000-x$SUFFIX")?
+        provide { Blind("wh/arc_a.db/py/metadata/") } { let b = begin_drop(s, .None, "one"); assert b.tables == ["cpu"] && b.kept == ["py"] }
+        assert end_drop(s, "one").complete && names(s.home("py"), SUFFIX)?.len() == 1
+        make(s, "cpu", A)?
+        provide { Blind("wh/arc_a.db/cpu/metadata/") } { assert begin_drop(s, .None, "two").tables == ["cpu"] }
+        assert end_drop(s, "two").complete
+        // Only the hint, as when somebody has removed the copies.
+        make(s, "cpu", A)?
+        for name in names(s.home("cpu"), SUFFIX)? { if name.starts_with("v") { storage.Storage.delete(.Hot, "wh/arc_a.db/cpu/metadata/$name")? } }
+        assert begin_drop(s, .None, "three").tables == ["cpu"]
+    }
+}
+
+test "a table whose first version was never published is ours by its properties" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } {
+        create_catalog()?
+        let s = space_of("a")
+        let both = "\"write.metadata.delete-after-commit.enabled\":\"true\",\"write.metadata.previous-versions-max\":\"10\""
+        for (properties, ours) in [(both, true), ("\"write.metadata.delete-after-commit.enabled\":\"true\"", false), ("\"schema.name-mapping.default\":\"[]\"", false), ("", false)] {
+            write_file(s.home("cpu"), "00000-$A$SUFFIX", "{\"table-uuid\":\"$A\",\"properties\":{$properties}}")?
+            let _ = sql.exec("DELETE FROM iceberg_tables", [])?
+            put_foreign_row(s, "cpu", "file:///data/wh/arc_a.db/cpu/metadata/00000-$A$SUFFIX")?
+            let b = begin_drop(s, .None, "one")
+            assert (b.tables == ["cpu"]) == ours && (b.kept == ["cpu"]) == !ours && end_drop(s, "one").complete
+            assert names(s.home("cpu"), SUFFIX)?.is_empty() == ours
+        }
+    }
+}
+
+test "the namespace keeps its properties only for a table with a row" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } {
+        create_catalog()?
+        let s = space_of("a")
+        make(s, "cpu", A)?
+        write_file(s.home("loose"), "00000-x$SUFFIX", "{}")?
+        assert begin_drop(s, .None, "one").durable
+        let .Rows { rows } = sql.Db.run(.Auto, .Query, "SELECT 1 FROM iceberg_namespace_properties", [], 0)? else { fail sql.Error.Internal }
+        assert rows.items.is_empty()
+    }
+}
+
+test "a commit that a drop has overtaken takes its files back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory } {
+        create_catalog()?
+        let s = space_of("a")
+        provide { DropsNow() } { assert (try step(s.home("cpu"), 0, [1], [], A)) is .Err(.Dropping) }
+        assert files_of(s)? == "" && rows_in(.Auto, s.space)?.is_empty()
     }
 }
