@@ -1,0 +1,63 @@
+/// A reader in this process, for tests of what an import does with a file. The same frames go through it as through the pipe.
+namespace arc_import
+
+priv linear struct Guest { id: u64, db: duckdb.Db, directory: str, sql: Option<str>, engine: Option<Engine> }
+priv linear struct Guests { all: Vec<Guest>, next: u64 }
+
+priv fn no_guests() -> std.sync.Shared<std.sync.Mutex<Guests>> { std.sync.Shared.new_mutex(Guests { all: Vec.new_linear(), next: 0 }) }
+priv fn end_guests(move s: std.sync.Shared<std.sync.Mutex<Guests>>) needs { duckdb.Native, std.sys.Poll, std.sys.Fs, std.Log } {
+    std.sync.Shared.release_mutex_with(move s) { move s =>
+        let Guests { all, .. } = move s
+        Vec.drain_with(move all) { move g => end_guest(move g) }
+    }
+}
+priv fn end_guest(move g: Guest) needs { duckdb.Native, std.sys.Poll, std.sys.Fs, std.Log } {
+    let Guest { db, directory, engine, .. } = move g
+    match move engine { .Some(e) => e.free(), .None => {} }
+    duckdb.close(db)
+    remove_directory(directory)
+}
+priv fn Guests.at(s: Guests, seat: Seat) -> Option<u64> {
+    for i in 0..s.all.len() { if s.all.view_linear()[i].id == seat.id { return .Some(i) } }
+    .None
+}
+
+layer Readers.Here(o: ImportOptions): Readers needs { duckdb.Native, std.sys.Fs, std.sys.Poll, std.sys.Random, std.Log } {
+    let state: std.sync.Shared<std.sync.Mutex<Guests>> = no_guests()
+    defer end_guests(move state)
+
+    fn take(_req: server.Request, _size: u64) -> Seat fails { Failure } {
+        let directory = new_directory(o.directory()) catch { e => fail no_file(e) }
+        let db = open_reader(ReaderOptions { protocol: PROTOCOL, directory: directory.clone(), memory: memory_of(o), background_threads: o.allocator_background_threads }) catch { e => fail failure(503, e.message) }
+        state.with_mutex { mut s =>
+            s.next += 1
+            s.all.push_linear(Guest { id: s.next, db, directory: directory.clone(), sql: .None, engine: .Some(Engine.new()) })
+            Seat { id: s.next }
+        }
+    }
+    fn give(seat: Seat) {
+        let gone: Option<Guest> = state.with_mutex { mut s => match s.at(seat) { .Some(i) => s.all.try_remove(i), .None => .None } }
+        match move gone { .Some(g) => end_guest(move g), .None => {} }
+    }
+    fn write(seat: Seat, data: [u8]) -> str fails { Failure } {
+        let directory = state.with_mutex { mut s => match s.at(seat) { .Some(i) => s.all[i].directory.clone(), .None => "" } }
+        write_upload(directory, data) catch { e => fail no_file(e) }
+    }
+    fn send(seat: Seat, sql: str) { state.with_mutex { mut s => if s.at(seat) is .Some(i) { s.all[i].sql = .Some(sql.clone()) } } }
+    fn receive(seat: Seat, _most: u64, stop: || -> bool) -> Frame fails { Trouble } {
+        let asked: Option<(duckdb.Db, Option<str>)> = state.with_mutex { mut s => match s.at(seat) { .Some(i) => .Some((s.all[i].db, std.mem.replace(mut s.all[i].sql, .None))), .None => .None } }
+        let engine: Option<Engine> = state.with_mutex { mut s => match s.at(seat) { .Some(i) => std.mem.replace(mut s.all[i].engine, .None), .None => .None } }
+        match move engine {
+            .None => fail Trouble.Ended { status: 500, why: "given back" },
+            .Some(e) => {
+                let e = move e
+                if asked is .Some((db, .Some(text))) { e.run(db, text, || stop()) }
+                let f = e.next(|| stop())
+                let left: Option<Engine> = state.with_mutex { mut s => match s.at(seat) { .Some(i) => std.mem.replace(mut s.all[i].engine, .Some(move e)), .None => .Some(move e) } }
+                match move left { .Some(old) => old.free(), .None => {} }
+                match move f { .Some(frame) => move frame, .None => fail Trouble.Ended { status: 500, why: "the answer has ended" } }
+            },
+        }
+    }
+    fn memory() -> u64 { memory_of(o) }
+}

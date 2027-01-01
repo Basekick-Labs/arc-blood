@@ -216,6 +216,96 @@ test "a file in which every row matches is deleted, unless a query reads it" {
     }
 }
 
+const WHOLE: [str; 2] = ["d/m/2026/01/02/b-1of1.parquet", "d/m/2026/01/02/c-2of2.parquet"]
+
+test "whole files of an exported table go after the wait for a version without them, and after a no too" {
+    for (answer, want) in [(true, "publish d/m/ 5 2"), (false, "publish d/m/ 5 2; missing d/m/ 2; gone d/m/ 2; changed d/m/")] {
+        let said = std.sync.Shared.new_mutex(Exported { table: "d/m/", answer })
+        defer std.sync.Shared.release_mutex(move said)
+        provide {
+            SleepClock, std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, storage.Storage.Local(hot("/s")), RowCounts.Named, ingest.ColdTypes.None, compaction.OpenJobs.Live, compaction.Readers.Live(std.time.seconds(300)),
+            query.Anchors.Stored(false), storage.NameTime.Live, compaction.FileLocks.Live(""), Store.Hot,
+        } { provide { Exporting(std.sync.Shared.share(said)) } {
+            compaction.OpenJobs.let_queries_read()
+            let (got, log) = removed(WHOLE.to_vec(), "whole", WIDE)
+            assert got.starts_with("200 {\"success\":true,\"deleted_count\":3,\"affected_files\":2,\"rewritten_files\":2,") && !log.contains("swap")
+            assert said_by(said) == want && storage.Storage.list_keys(.Hot, "d/m/")?.is_empty() && compaction.OpenJobs.view("d/m/").excluded.is_empty()
+        } }
+    }
+}
+
+test "whole files of an exported table that stay after all have to be in the next version" {
+    for what in ["a query reads", "one is read-only", "one is read-only, after a no", "not yet", "another table"] {
+        let said = std.sync.Shared.new_mutex(Exported { table: if what == "another table" { "d/other/" } else { "d/m/" }, answer: !what.ends_with("a no") })
+        defer std.sync.Shared.release_mutex(move said)
+        let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex<Vec<str>>(move asked)
+        provide {
+            SleepClock, std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, storage.Storage.Local(hot("/s")), RowCounts.Named, ingest.ColdTypes.None, compaction.OpenJobs.Live, compaction.Readers.Live(std.time.seconds(300)),
+            query.Anchors.Stored(false), storage.NameTime.Live, compaction.FileLocks.Live(""), Store.Hot,
+        } { provide { Exporting(std.sync.Shared.share(said)) } {
+            compaction.OpenJobs.let_queries_read()
+            pass_time(100)
+            let keys = ["d/m/2026/01/02/c-2of2.parquet", "d/m/2026/01/02/read-only-1of1.parquet"]
+            let reading = compaction.Readers.enter([if what == "a query reads" { "d/m/" } else { "d/x/" }])
+            let (_, log) = if what == "not yet" { provide { NotYet(asked) } { removed(keys, "whole", WIDE) } } else if what.starts_with("one is read-only") { provide { WholeStore } { removed(keys, "whole", WIDE) } } else { removed(keys, "whole", WIDE) }
+            compaction.Readers.leave(move reading)
+            let (swaps, want) = match what {
+                "a query reads" => (2u64, "changed d/m/"),
+                "one is read-only" => (1u64, "publish d/m/ 5 2; changed d/m/"),
+                "one is read-only, after a no" => (1u64, "publish d/m/ 5 2; missing d/m/ 2; gone d/m/ 1; changed d/m/"),
+                "not yet" => (2u64, "publish d/m/ 5 2; changed d/m/"),
+                _ => (0u64, ""),
+            }
+            assert "$what ${said_by(said)}" == "$what $want" && [l.len() for l in log.split("\n") if l.starts_with("swap")].len() == swaps
+        } }
+    }
+}
+
+/// The table is exported only since the second look. `changed` says how many files queries leave out then. The client that is in `leaves` leaves during the wait.
+layer ExportedLate(answer: bool, leaves: std.sync.Channel<server.Cancel>, said: std.sync.Shared<std.sync.Mutex<Vec<str>>>): compaction.OpenJobs needs { compaction.OpenJobs } {
+    fn publishes(_measurement: str) -> bool { said.with_mutex { mut s => s.push("look"); s.len() > 1 } }
+    fn publish(_measurement: str, _limit: std.time.Duration) -> bool {
+        said.with_mutex { mut s => s.push("publish") }
+        if move leaves.try_recv() is .Ok(c) {
+            c.cancel(.ClientGone)
+            c.release()
+        }
+        answer
+    }
+    fn missing(_measurements: [str]) { said.with_mutex { mut s => s.push("missing") } }
+    fn removed_unpublished(_measurement: str, files: u64) { said.with_mutex { mut s => s.push("gone $files") } }
+    fn changed(measurement: str) {
+        let n = compaction.OpenJobs.view(measurement).excluded.len()
+        said.with_mutex { mut s => s.push("changed $n") }
+    }
+    ..
+}
+
+test "a table that becomes exported during a delete is looked at again, and after a stop in the wait nothing goes" {
+    for (stop, answer, want, left) in [
+        (false, false, "look look publish missing gone 2 changed 0", 0u64), (false, true, "look look publish", 0u64),
+        (true, false, "look look publish changed 0", 2u64), (true, true, "look look publish changed 0", 2u64),
+    ] {
+        let cancel = server.Cancel.new()
+        defer cancel.release()
+        let said = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex<Vec<str>>(move said)
+        let leaves: std.sync.Channel<server.Cancel> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move leaves, { move c => c.release() })
+        if stop { match move leaves.try_send(cancel.share()) { .Ok(_) => (), .Err(.Full { item }) | .Err(.Closed { item }) => item.release() } }
+        provide {
+            SleepClock, std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, storage.Storage.Local(hot("/s")), compaction.OpenJobs.Live, compaction.Readers.Live(std.time.seconds(300)), Store.Hot,
+        } { provide { ExportedLate(answer, leaves, said) } {
+            compaction.OpenJobs.let_queries_read()
+            for key in WHOLE { let _ = try storage.Storage.write(.Hot, key, b"1") }
+            let gone = remove_whole("d/m/", WHOLE.to_vec(), cancel)
+            assert gone.len() + left == 2 && storage.Storage.list_keys(.Hot, "d/m/")?.len() == left
+            assert said.with_mutex { s => std.text.join(s, " ") } == want && compaction.OpenJobs.view("d/m/").excluded.is_empty()
+        } }
+    }
+}
+
 /// Uploads of files that are to be deleted cannot be forgotten. Writes down what it was asked.
 layer NotYet(asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>): compaction.OpenJobs needs { compaction.OpenJobs } {
     fn before_delete(files: Vec<str>) fails { storage.Error } {
