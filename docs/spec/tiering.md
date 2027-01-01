@@ -165,7 +165,7 @@ A crash before 3: the object counts, and the hot copy is deleted later. After 3:
 | hot | moved | the hot file is back and counts. No list names the object |
 | hot | compacted, and the output moved | the old files count, the output does not |
 | `cold` | still there | counts |
-| `cold` | deleted, or moved back | the object is missing. A query whose object is gone starts again with new views, twice at most, since the file can have been taken out meanwhile. If it stays missing: 503 for this table; the log names the one that a query met first. Retention takes the file out once it is old enough, and so does the deletion of the database. **Not built yet:** `POST /api/v1/tiering/reconcile` names all such files, and the operator gives them up there |
+| `cold` | deleted, or moved back | the object is missing. A query whose object is gone starts again with new views, twice at most, since the file can have been taken out meanwhile. If it stays missing: 503 for this table; the log names the one that a query met first. Retention takes the file out once it is old enough, and so does the deletion of the database. `POST /api/v1/tiering/reconcile` names all such files, and the operator can give them up there: see "Lost files" in section 5 |
 
 An older or lost **`arc.db`** changes nothing about the files. Policies are then the old ones; the routes' copy is written anew.
 
@@ -234,6 +234,23 @@ A restore is refused in every mode when there is any list, also one that only ha
 - Before anything is changed, each file of the lists is looked for in the cold store, by listing its tables (`missing_files`), which needs `s3:ListBucket`. A store that does not answer, or a file that is not there with its size, refuses the restore. The operator can give the missing files up; then their entries are left out, and nothing in the bucket is deleted for it, also not an object that may have the same rows under another name.
 - **Missing need not mean lost.** An object that is found missing or damaged right before its hot copy is deleted makes the hot copy count again, and the next move stores it under another name. So the refusal names objects that have the same key with another tag, and giving up the file would leave those rows out.
 - What has changed in the store since the backup: a file that was moved since is in the backup as a hot file and counts once, and its object is named by no list. A file that was deleted since is missing, and looks like a lost one.
+
+**Lost files** (`pkg/tiering/lost.blood`). A file whose object is gone from the cold store, or has another size, makes each query that needs it a 503. Nothing takes it out of its list by itself, but retention and the deletion of its database. Two requests to `POST /api/v1/tiering/reconcile` are for it. Both need admin and the license, and wait for no round.
+
+1. `{"find_lost_files":true}`, also with `"table":"db/m"` and `"after":"<file>"`, lists each table in the cold store, compares, and changes nothing. The answer has bucket and prefix (`cold_store`), and for each table with losses how many files it has there, how many are lost, with how many rows, and up to 1,000 of them in all: `file`, `object`, `size`, `rows`, `newest`, `why`, and `beside`, objects of the same file under other names. One with `same_size` has the rows: copied in the bucket to the name in `object`, it ends the loss. A table that cannot be looked at has an `error`, and the status is then `completed_with_errors`. It takes up to 5 minutes, and names the tables that it did not get to.
+2. `{"give_up_files":["db/m/2025/01/02/x_daily.parquet"]}`, at most 1,000 by their exact names, takes them out of their lists. Then the queries answer without their rows. What is not given up is in `kept`, with the reason.
+
+A file is given up only when all of this holds:
+
+- The store is this server's, asked just now, and not claimed less than 15 minutes ago.
+- HEAD finds no object of the right size. When it finds none at all, a GET fails with the store's own `NoSuchKey`: a proxy can answer 404 as well. Any other failure keeps the file.
+- Nobody has an open upload to that name: it can be the operator who brings the object back.
+- There is no hot file with this name, and that is durable. One of the right size counts again by itself.
+- At least one cold file of the table is there as its list says. Otherwise everything looks lost because bucket or prefix are wrong, and the request has to repeat `cold_store` as the first answer shows it.
+
+First a record goes to `_arc_tiering/given_up/<table>/` in the data directory: a list with the entries of these files and their columns. Then one write changes the list. A record therefore tells what was asked for; the list tells what holds. Nothing reads the records, and nothing removes them. No object is deleted for it, also not one of another size, and the names of other objects of the file leave `drop`. An object that is brought back afterwards is named by no list, and its rows stay out.
+
+**An object in `drop` can be the last copy of a lost file:** when an upload was given up or an object was found damaged, the next move uses another name. So while the object of a `cold` entry is missing, has another size or cannot be asked for, step 4 of a removal leaves the other objects of this file alone. `status` counts them in `cold_files.kept_for_lost_files`, and they are also in `to_remove`, which stays above 0 until the file is back or given up.
 
 **Known gap: no restore on a server that has moved files.** Go Arc can do that. Until this port can, there is one way: restore into a new, empty data directory without a cold store in the settings, and copy from there what is needed with `/api/v1/query` and the write routes. The rows of the cold files are not in it. Backups do not contain cold files: protect the bucket itself, with versioning or a copy.
 
