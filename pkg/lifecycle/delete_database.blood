@@ -6,7 +6,28 @@ const DELETES_OFF: str = "Delete operations are disabled. Set delete.enabled=tru
 const LOCK_WAIT: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
 
 @derive(std.Json)
-struct DatabaseDeleted { cold_files_deleted: u64, files_deleted: u64, hot_files_deleted: u64, message: str }
+struct DatabaseDeleted {
+    cold_files_deleted: u64
+    files_deleted: u64
+    hot_files_deleted: u64
+    @std.Json(omit_empty)
+    iceberg_cleanup: str
+    message: str
+}
+
+@derive(std.Json)
+struct DatabaseNotFound {
+    error: str
+    @std.Json(omit_empty)
+    iceberg_cleanup: str
+}
+
+/// What the answer says about exported tables that are still there, "" without any.
+fn cleanup_text(left: Option<str>) -> str {
+    if left is .Some(why) { "pending: the database's Iceberg tables were not dropped ($why); repeat the DELETE to drop them" } else { "" }
+}
+
+const DELETE_STOPPED: str = "the server is stopping; repeat the delete to finish it"
 
 @derive(std.Json)
 struct DatabasePartlyDeleted { deleted_count: u64, error: str, errors: Vec<str> }
@@ -66,7 +87,7 @@ priv fn retry_later(seconds: u64, text: str) -> server.Response {
 /// manifest, where it runs. Refusing would make a database undeletable while compaction is off.
 priv fn delete_held(name: str, cancelled: || -> Option<server.CancelReason> from { cancelled }) -> server.Response
     needs { Store, Writers, ExportedTables, compaction.OpenJobs, std.Log, std.sys.Clock } {
-    // Before the seal, because it can take a moment. The end comes after the seal, whatever the answer is.
+    // Before the seal, because it can take a moment. The end comes after the unseal, whatever the answer is.
     let ticket = ExportedTables.look(name)
     defer ExportedTables.dropped(ticket)
     // Also when no file exists yet: rows in memory are a database too, and would turn up later.
@@ -90,12 +111,12 @@ priv fn delete_sealed(name: str, ticket: u64, cancelled: || -> Option<server.Can
         .Ok(false) => {
             // Retention can delete the last file and leave the column types, which a new database of
             // this name would get. It can leave tables of an export too.
-            ExportedTables.dropping(ticket)
+            let tables = cleanup_text(ExportedTables.dropping(ticket))
             delete_anchors(anchors, request_deadline())
             let left = delete_unpublished(name, cancelled)
             if !left.is_empty() { return (json_answer(500, DatabasePartlyDeleted { deleted_count: 0, error: "Partial deletion - some files could not be deleted", errors: left }), true) }
             remove_directories(name, anchors, request_deadline())
-            return (not_found(name), true)
+            return (json_answer(404, DatabaseNotFound { error: "Database '$name' not found", iceberg_cleanup: tables }), true)
         }
         .Ok(true) => {}
     }
@@ -108,9 +129,11 @@ priv fn delete_sealed(name: str, ticket: u64, cancelled: || -> Option<server.Can
         std.Log.error("Failed to prepare the deletion of a database", [.Str("database", name), .Str("error", e.text)])
         return (retry_later(30, "database deletion rejected: could not prepare the deletion of its files; retry shortly"), false)
     }
-    let deadline = std.sys.Clock.now().saturating_add(REQUEST_NS.saturating_mul(files.len().saturating_add(2)))
+    // The steps before can take a while. Exported tables must not go for a delete that then deletes nothing.
+    if cancelled() is .Some(.Stopping) { return (partly_deleted(name, 0, [DELETE_STOPPED]), false) }
     // From here on nothing refuses. Later, other engines would read tables whose files are gone.
-    ExportedTables.dropping(ticket)
+    let tables = cleanup_text(ExportedTables.dropping(ticket))
+    let deadline = std.sys.Clock.now().saturating_add(REQUEST_NS.saturating_mul(files.len().saturating_add(2)))
     keep_listed(name, deadline)
     let (deleted, errors) = delete_files(files, deadline, cancelled)
     let hot = deleted
@@ -133,13 +156,17 @@ priv fn delete_sealed(name: str, ticket: u64, cancelled: || -> Option<server.Can
     if errors.is_empty() { report_unusable(name, deadline) }
     remove_directories(name, anchors, deadline)
     if !errors.is_empty() {
-        std.Log.error("Partial database deletion", [.Str("database", name), .Uint("deleted", deleted), .Uint("errors", errors.len())])
-        return (json_answer(500, DatabasePartlyDeleted { deleted_count: deleted, error: "Partial deletion - some files could not be deleted", errors }), forget)
+        return (partly_deleted(name, deleted, move errors), forget)
     }
     std.Log.info("Deleted database", [.Str("database", name), .Uint("files_deleted", deleted)])
     (json_answer(200, DatabaseDeleted {
-        cold_files_deleted: 0, files_deleted: deleted, hot_files_deleted: hot, message: "Database '$name' deleted successfully",
+        cold_files_deleted: 0, files_deleted: deleted, hot_files_deleted: hot, iceberg_cleanup: tables, message: "Database '$name' deleted successfully",
     }), true)
+}
+
+priv fn partly_deleted(name: str, deleted: u64, move errors: Vec<str>) -> server.Response needs { std.Log } {
+    std.Log.error("Partial database deletion", [.Str("database", name), .Uint("deleted", deleted), .Uint("errors", errors.len())])
+    json_answer(500, DatabasePartlyDeleted { deleted_count: deleted, error: "Partial deletion - some files could not be deleted", errors })
 }
 
 /// Deletes each file, and those that failed once more, as Go Arc does. Returns how many are gone and
@@ -149,7 +176,7 @@ priv fn delete_files(files: Vec<str>, deadline: u64, cancelled: || -> Option<ser
     let deleted: u64 = 0
     let again: Vec<str> = []
     for key in files {
-        if cancelled() is .Some(.Stopping) { return (deleted, ["the server is stopping; repeat the delete to finish it"]) }
+        if cancelled() is .Some(.Stopping) { return (deleted, [DELETE_STOPPED.clone()]) }
         match try Store.delete(key, deadline) {
             .Ok(_) => { deleted += 1 }
             .Err(_) => again.push(key.clone()),
