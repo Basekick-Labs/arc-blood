@@ -46,7 +46,7 @@ Smaller ones. Somebody is only at the warnings for the second:
 
 - `query.cancel_on_client_disconnect = false`: a query always ends with its client. The start says so.
 - `SHOW DATABASES` has no column `tier`.
-- `delete.time_pruning`, `ingest.shard_count`: nothing says that they have no effect. Work: query. That a delete reads every file is meant.
+- `delete.time_pruning`, `ingest.shard_count`: nothing says that they have no effect. Work: query. That a delete reads the files that a query with the same WHERE reads is meant.
 - `query.empty_range_anchor_scan`, experimental in Go Arc. The start says so when it is set.
 - A proxy variable such as `https_proxy` stops the start with data on S3, and MQTT does not use `all_proxy`.
 - `database.max_connections` is at most 64. The start says so.

@@ -203,10 +203,10 @@ A file too wide for the shared memory limit goes to a private one-thread DuckDB 
   - A table with a real column named `filename` or `file_row_number` is a 400: DuckDB uses these names to say where a row is. So is a clause with `file_index`, unless the table has such a column: the number of a file is another one in each statement.
   - A file whose name starts with a dot, or which no key can address, stops the delete when it ends with `.parquet`: queries read it. Go leaves it out.
   - A file named `.PARQUET` in capitals is left out, because queries do not read it. Go deletes from it.
-- It does not leave out files by the time in their path (`delete.time_pruning`). When it is set to `true`, the start says that it has no effect. With `true`, the default, the port reads files that Go skips, so that:
-  - a broken file outside the time range stops the delete here, and not in Go;
-  - a row in the range counts although its file is in the directory of another time;
-  - a column that only skipped files have still counts as known, so `extra IS NULL AND time < ...` matches here, and nothing in Go.
+- It reads the files that a query with the same WHERE reads, chosen once by the same function (`query.chosen_files`) for the count and the removal. That is every file of the table, or with a schema anchor and a lower time bound those whose directory can hold such a time. The files that are read decide the type of a column that has several, and so which rows match. `delete.time_pruning` does not matter, and when it is set to `true`, the start says that it has no effect. Go's own choice is another one, so that:
+  - without a lower bound or an anchor, a broken file outside the time range stops the delete here, and not in Go;
+  - also then, a row in the range counts although its file is in the directory of another time. With both, such a row is left alone, because the query does not return it;
+  - a column that only files outside the range have still counts as known by the anchor, so `extra IS NULL AND time < ...` matches here, and nothing in Go.
 - A directory whose name is not UTF-8 stops the delete.
 - A running count ends at once when the client leaves, but at a stop of the server only when the time for running requests is over.
 - Letters outside of ASCII next to a keyword: Go refuses `xſet = 1`, because its patterns read `ſ` as `s`, and the port refuses `set` followed by the Kelvin sign. DuckDB reads each as one ordinary name.
