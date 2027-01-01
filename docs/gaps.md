@@ -45,7 +45,7 @@ Smaller ones. Somebody is only at the warnings for the second:
 
 - `query.cancel_on_client_disconnect = false`: a query always ends with its client. The start says so.
 - `SHOW DATABASES` has no column `tier`.
-- `delete.time_pruning`, `ingest.shard_count`: nothing says that they have no effect. Work: query. That a delete reads every file is meant.
+- `delete.time_pruning`, `ingest.shard_count`: the start says that they have no effect when they are set. Work: query. That a delete reads the files that a query with the same WHERE reads is meant.
 - `query.empty_range_anchor_scan`, experimental in Go Arc. The start says so when it is set.
 - A proxy variable such as `https_proxy` stops the start with data on S3, and MQTT does not use `all_proxy`.
 - `database.max_connections` is at most 64. The start says so.
@@ -133,7 +133,7 @@ Cases that are recorded from Go Arc and do not run against the port. `delete/tim
 | `backup/other-engine` | a backup that the other engine made |
 | `backup/staged-by-the-other` | one engine stages arc.db, the other applies it |
 | `backup/staged-by-the-other+live` | one engine stages arc.db, the other applies it |
-| `delete/time-in-the-path` | what Go Arc does: it reads only files whose path is in the time range of the clause. Stays todo: the port reads every file on purpose, see time-in-the-path-off |
+| `delete/time-in-the-path` | what Go Arc does: it reads only files whose path is in the time range of the clause. Stays todo: the port reads the files that a query reads, see time-in-the-path-off |
 | `prometheus/write` | series, labels, special values, staleness markers and times |
 | `prometheus/dropped-series` | a series that cannot be stored is named, and the others are written |
 | `prometheus/refusals` | headers, Snappy blocks and protobuf that are refused |
