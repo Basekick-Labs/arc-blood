@@ -17,7 +17,9 @@ Reference: Go Arc `047188b2`, `internal/wal`, and `cmd/arc/main.go:1275-1870`. *
 | 0x04 | covered: 0x03 plus a trailer, cluster only |
 | other | bare MessagePack |
 
-- Identity: 32 hex digits (instance, sequence); an untracked entry uses the SHA-256 of its payload in hex. A partly stored entry is `arc:rows:v1:<identity>:<start>:<end>` (half-open). A flush about to write a file records `arc:intent:v1:<MessagePack {p,s,i}>`.
+- Identity: 32 hex digits (instance, sequence). A partly stored entry is `arc:rows:v1:<identity>:<start>:<end>` (half-open). A flush about to write a file records `arc:intent:v1:<MessagePack {p,s,i}>`.
+- An entry without a number (first byte 0x01 or bare MessagePack; Go Arc up to 26.09.2) gets one when it is read: the first 16 bytes of the SHA-256 of `arc:wal:unnumbered:v1/<SHA-256 of its payload in hex>/<where it begins in the file>/<name of the file>`, with the highest bit of the sequence set. Writers count from 1, so none of them gets there. **[diff]** From then on it is an entry like any other, with ranges and intents.
+- 64 hex digits in a checkpoint are the SHA-256 of a payload. Go reads it too. It frees every entry without a number that has this payload. Earlier versions of this port wrote it, now nothing does.
 
 The checksum covers only the payload, so a damaged time goes unnoticed [C]. The intent is a MessagePack string whose bytes are not UTF-8 [O], so identities are compared as bytes.
 
@@ -76,17 +78,16 @@ A torn tail ends the file. A bad checksum skips the entry. An impossible length 
 - A file is deleted only when each of its entries is stored and has a checkpoint on the disk. What `flush_all` answers does not decide it. The files go oldest first, and the name of each one is gone for good before the next one goes, because later files hold the checkpoints of earlier ones.
 - Before a file is set aside, its intact entries are stored in the same way. If their flush fails, the pass does not count as an attempt. Only entries that `Replay` refused, and those behind a `StopFile`, go with the file.
 - A file that the system cannot read now (no file descriptors, a bad block) keeps the others waiting, because it can hold their checkpoints. An attempt counts at most once a minute, and only while the active file can be read. The last attempt stores what can be read.
-- A file that is gone does not count any more, with an error in the log. If it comes back, its rows are replayed. An exception is an entry without a number (from an old version of Go Arc) that has an equal one in another file: if that one was stored in the meantime, both count as stored.
-- Equal entries without a number get one checkpoint, after each of them was stored. A file that only waits for that does not end the pass, but nothing is deleted behind it.
+- A file that is gone does not count any more, with an error in the log. If it comes back, its rows are replayed.
 - A pass that keeps a file is repeated by the next `recover_again`, also without a new failure.
-- Entries are read one at a time. The checkpoints of all files are in memory during a pass, and so are the entries without a number.
+- Entries are read one at a time. The checkpoints of all files are in memory during a pass.
 - The order of the files is that of their names. A new file gets a later name than every `arc-*` file in the directory, also when the clock went back. Names with a time after 2200 do not count.
 - `wal.recovery_batch_size` belongs to the implementation of `Replay`, which gets whole entries.
 - When storage does not say whether the file of an intent is there, `adopt_intent` fails, and the entry waits, as with `Later`. A replay could store its rows twice. Later files and the purge wait with it, without a limit, and each pass logs an error.
 - The files of earlier processes are finished before those of this one, whatever their names are, because their checkpoints are in the files of this one.
 - When the buffer cannot take rows for now, `Replay` answers `Later`: the file is kept, and that is no attempt. `SkipEntry` goes on with the next entry, `StopFile` does not.
 - When the count of attempts cannot be read, it starts again, with a warning.
-- An intent is asked also when one of its entries has a checkpoint: if the file is there, all its rows are. It is not used for two or more equal entries without a number, because they can be in different files.
+- An intent is asked also when one of its entries has a checkpoint: if the file is there, all its rows are.
 - No age limit for the files of a pass: the list is made under the lock of the active file.
 
 Compared with Go in both directions: Go recovers directories that this port left when it was killed, and this port recovers one that Go wrote, with checkpoints, row ranges, and equal entries without a number.
@@ -116,7 +117,7 @@ A directory is empty after a clean end only when all rows are stored. It is not 
 
 **In the server** (`app/log.blood`, `app/units.blood`):
 
-- The log is opened after the port was tried and before the first token is shown. The recovery runs when the port is open and before a request is answered; clients that connect wait. The first look of compaction comes next, see `run_background` in `compaction.md`. A second server with the same settings fails at the port, before it touches the log. With another port it would take the files of the first one for those of a server that has ended: like Go, nothing stops that yet. A signal to stop ends the recovery after the entry or the flush it is at; the next start goes on with the rest.
+- The log is opened after the port was tried and before the first token is shown. The recovery runs when the port is open and before a request is answered; clients that connect wait. The first look of compaction comes next, see `run_background` in `compaction.md`. A second server with the same settings fails at the port, before it touches the log. With another port it waits for the end of the first one: see [One server for each directory](storage.md#one-server-for-each-directory). A signal to stop ends the recovery after the entry or the flush it is at; the next start goes on with the rest.
 - A recovery that fails does not stop the start: the maintenance goes on with it.
 - `wal.sync_mode` with another value than its three stops the start. Go starts, and then never syncs.
 - `wal.ack_mode` `auto` is `durable`.
@@ -179,7 +180,8 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 - Stored rows count as open until their checkpoint is on the disk. A checkpoint that fails is kept in the ledger, and the maintenance writes it again; the rows are not replayed in the meantime.
 - `Replay` can buffer an entry in several parts under the token of the whole entry. So during a replay that token proves nothing when it is reported as stored; the entry is stored when a complete flush has ended and no part has failed. A `row_token` counts at once.
 - The number of rows of an entry from an earlier process is known after its first replay. Until then no checkpoint names the whole entry. A number that does not fit the entry keeps the file.
-- Entries without a number can have equal content and so equal tokens, and one checkpoint frees all of them. So none is written before each of them was replayed and flushed: they fail together and are stored together, and recovery has to find all of them, in all files, before the first replay. After a crash they are all replayed again. Only versions before tracked entries wrote these.
+- Entries without a number: two equal ones stand in different places, so they have different numbers, and each is stored once. The number depends on the name of the file and not on its directory. It stays the same after a restart, when the directory is copied or moved, and when a file that was set aside (`.failed`) gets its old name back. Nothing here renames a file in another way. A file that was gone and is put back under its old name, while a checkpoint for it is still there, counts as stored as far as that says. Under another name the entry counts as a new one: rows of it that were stored already, or are in the buffer of a running server, are stored again, and none is lost.
+- Another server that takes over the directory in the middle of a recovery: versions that do not derive these numbers, Go Arc among them, read the checkpoints, ranges and intents as names of entries that they do not have. They replay each entry without a number whose file is still there, also one that is stored completely. So its stored rows are there twice, and none is lost **[run]**. A file goes as soon as all its entries are stored, so let the recovery end first.
 - A replay that cannot work now, for example because the database is being deleted, answers `Later`. That is no failed attempt; three of those set the file aside.
 
 **`pending(database)`** is what a crash at this moment could replay: entries that are not finished, checkpoints that are not on the disk, and each file of an earlier process that nobody has read to its end, or that was away and is there again, which counts for every database. A delete of a database stores what is buffered, checks once for 0, and gives up otherwise. It must not wait while it refuses rows, because failed rows are replayed into the database. Files that were set aside (`*.failed`) do not count.
@@ -193,7 +195,7 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 **Rows can be stored twice** in these cases:
 
 - An intent was not on the disk within 5 s, because the disk is that slow, and a crash came after the file and before its checkpoint. The rows are stored all the same, because they would fill the memory otherwise. It can happen at any time, not only at the end of the server. The log says so ("has no note of a file"), `log_unnoted` in the statistics of the buffer counts it, and for the next 30 s no intent is tried. 
-- An entry is replayed under its own token instead of ranges, and one of its files is not stored, or a crash comes before its checkpoint. Then all its files are stored again, in every pass until all of them work. See "Entries replayed as a whole" in [ingest.md](ingest.md#4a-write-ahead-log).
+- A columnar entry without times is replayed, and one of its files is not stored, or a crash comes before its checkpoint. See "Columnar entries without times" in [ingest.md](ingest.md#4a-write-ahead-log).
 - The file of an intent is there, but storage cannot sync it: a power loss could take it, so its rows are replayed.
 - A storage write that was given up as failed arrives after all, after the replay has started.
 - A durable append times out, the client sends the write again, and a crash comes before the retraction is on the disk.

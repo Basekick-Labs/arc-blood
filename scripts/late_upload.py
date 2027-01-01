@@ -3,11 +3,13 @@
     python3 -B scripts/late_upload.py target/arc SMALL_DIRECTORY
 
 SMALL_DIRECTORY is on a small file system of its own, which this fills: the write-ahead log is there. Needs SeaweedFS
-(scripts/fetch-seaweedfs.sh). Each row has to be there once, in three cases:
+(scripts/fetch-seaweedfs.sh). Each row has to be there once, in the first three cases:
 
 - `noted`: the log has a note of the file (an intent) from before the write.
 - `full`: it has none, because the disk was full just then.
 - `killed`: as `full`, but the disk has space again before storage answers, and then the server is killed.
+- `unnoted`: as `full`, and the server is killed while the disk is full. Nothing knows of the file then. This is the exception in
+  docs/spec/ingest.md: its rows are there twice. No row is lost, and no other one is there twice.
 """
 import http.client, json, os, shutil, socket, subprocess, sys, tempfile, threading, time
 import lossy_store
@@ -81,7 +83,7 @@ def fill():
 
 
 try:
-    for case in ('noted', 'full', 'killed'):
+    for case in ('noted', 'full', 'killed', 'unnoted'):
         d, small = tempfile.mkdtemp(prefix='arc-late-'), tempfile.mkdtemp(prefix='arc-late-', dir=SMALL); port = lossy_store.free_port(); name = os.path.basename(d)
         env = {'PATH': '/usr/bin:/bin', 'HOME': d, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_AUTH_ENABLED': 'false', 'ARC_SERVER_HOST': '127.0.0.1', 'ARC_SERVER_PORT': str(port), 'ARC_STORAGE_LOCAL_PATH': d + '/data',
                'ARC_AUTH_DB_PATH': d + '/arc.db', 'ARC_WAL_ENABLED': 'true', 'ARC_WAL_ACK_MODE': 'durable', 'ARC_WAL_DIRECTORY': small + '/wal', 'ARC_WAL_DISK_PRESSURE_ENABLED': 'false', 'ARC_WAL_RECOVERY_INTERVAL_SECONDS': '1',
@@ -102,9 +104,19 @@ try:
         if case == 'noted': until('the question of a replay', lambda: said('Storage does not say whether a file is there')); assert not said(UNSURE)
         else:
             until('the question of the flush', lambda: said(UNSURE)); assert said('has no note of a file')
+            if case == 'unnoted':
+                live.kill(); live.wait(); assert not said('has a note of a file now'); proxy.hold = False
             os.remove(small + '/ballast')
             # Not an error yet when it is missing: the rows say more.
-            noted = wait(lambda: said('has a note of a file now'), 15)
+            noted = case != 'unnoted' and wait(lambda: said('has a note of a file now'), 15)
+        if case == 'unnoted':
+            start(); once = (10 + len(ids),) * 2
+            until('the replay', lambda: rows() == once)
+            answer = proxy.forward(*proxy.held[0]); assert b' 200' in answer[:12], answer[:300]
+            until('the late file', lambda: rows() != once); time.sleep(3)
+            got = rows(); assert got[1] == once[1] and 100 <= got[0] - got[1] <= len(ids), (got, once)
+            live.terminate(); assert live.wait(60) == 0
+            print('ok', case, got); shutil.rmtree(d); shutil.rmtree(small); continue
         replayed = wait(lambda: said('Storage does not say whether a file is there'), 15); asked = proxy.asked
         if case == 'killed': live.kill(); live.wait()
         answer = proxy.forward(*proxy.held[0]); assert b' 200' in answer[:12], answer[:300]

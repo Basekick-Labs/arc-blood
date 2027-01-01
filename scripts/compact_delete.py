@@ -125,22 +125,35 @@ def only_cut(body):
     a = json.loads(body); errors = a.get('errors')
     return a['error'] == 'Partial deletion - some files could not be deleted' and bool(errors) and all('request send failed' in e for e in errors)
 
+def looked_in_vain(message, database, before):
+    """Whether the server says that the store gave no answer, in the line with this message that it has written since `before`. It can come after the answer."""
+    end = time.time() + 5
+    while True:
+        with open(root + '/log', 'rb') as log: log.seek(before); text = log.read().decode(errors='replace')
+        lines = [l for l in text.splitlines(True) if l.endswith('\n') and f'"{message}"' in l and f'"{database}"' in l]
+        if lines: return 'request send failed' in lines[-1]
+        assert time.time() < end, ('no line in the log', message, database); time.sleep(0.02)
+
 def finish(kind, r, again):
     """Asks until the delete is confirmed. Only a server that is away or busy may need more than one question."""
     end = time.time() + 60; cut = 0
     while True:
-        status, body = delete(kind, r)
+        before = os.path.getsize(root + '/log'); status, body = delete(kind, r)
         trace.append((round(time.time() - began, 3), kind, status, body[:300]))
         # Files that are in use stay, and the answer says so.
         if status == 200 and b'"skipped_reason"' in body: status = 503
         if status == 200 or (kind == 'base' and status == 404 and again): confirmed[kind] = True; return True
         if status == 0: return False
         # DuckDB got no answer from the store at any try, or a part of one. A file that is not there is another error.
-        if far and status == 500 and b'Failed to find affected files' in body and lossy_store.no_answer(body.decode(errors='replace')): status = 503
+        if far and status == 500 and b'Failed to find affected files' in body and (lossy_store.no_answer(body.decode(errors='replace')) or b'request send failed' in body): status = 503
         # The same for a file of a database. It can be gone all the same, and with the last one the database.
         if far and kind == 'base' and status == 500 and only_cut(body):
             cut += 1; stats['cut'] += 1; again = True
             assert cut <= MOST_CUT, ('the deletion does not end', body)
+            status = 503
+        # A look before anything is deleted, whose reason is only in the log.
+        if far and kind == 'base' and status == 500 and json.loads(body) in ({'error': 'Failed to check database'}, {'error': 'Failed to list database files'}) and looked_in_vain(json.loads(body)['error'], f'base{r}', before):
+            cut += 1; stats['cut'] += 1; assert cut <= MOST_CUT, ('the deletion does not begin', body)
             status = 503
         assert status in (207, 409, 503), (kind, status, body)
         assert time.time() < end, (kind, status, body)
