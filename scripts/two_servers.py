@@ -34,8 +34,8 @@ class Server:
         except (OSError, http.client.HTTPException) as e: return 0, repr(e)
         finally: c.close()
     def is_ready(self): return self.ask('GET', '/ready')[0] == 200
-    def write(self, first, n):
-        status, text = self.ask('POST', '/api/v1/write/line-protocol', '\n'.join('t v=%di %d' % (i, BEGIN * 10**9 + i * 50_000) for i in range(first, first + n)), x_arc_database='d'); assert status == 204, (status, text)
+    def write(self, first, n, day=0):
+        status, text = self.ask('POST', '/api/v1/write/line-protocol', '\n'.join('t v=%di %d' % (i, (BEGIN + day * 86400) * 10**9 + i * 50_000) for i in range(first, first + n)), x_arc_database='d'); assert status == 204, (status, text)
     def flush(self): status, text = self.ask('POST', '/api/v1/write/line-protocol/flush'); assert status == 200, text
     def count(self):
         status, text = self.ask('POST', '/api/v1/query', '{"sql":"SELECT count(*), count(DISTINCT v) FROM d.t"}', content_type='application/json'); return json.loads(text)['data'][0] if status == 200 else status
@@ -76,7 +76,8 @@ def child():
     where = root + '/child'; a = Server(where, 'first'); until('the first one', a.is_ready); held, n = [], 0
     while not held:
         assert n < 120, ('no compaction job was caught', a.said()[-3000:])
-        for _ in range(6): a.write(n * 1000, 1000); a.flush(); n += 1
+        # A day of its own each time: one that has its daily file is not merged again so soon.
+        for day in [n // 6] * 6: a.write(n * 1000, 1000, day); a.flush(); n += 1
         # 409: the cycle from before has not ended.
         answer = a.ask('POST', '/api/v1/compaction/trigger?tier=daily'); assert answer[0] in (200, 202, 409), answer; end = time.monotonic() + 3
         while not held and time.monotonic() < end: held = [pid for pid in children(a.live.pid) if stopped_at_work(where, pid)]
