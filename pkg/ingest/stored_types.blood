@@ -82,7 +82,7 @@ pub fn type_fault(database: str, measurement: str, b: Batch, replay: bool) -> Op
 priv fn is_day(t: arrow.DataType) -> bool { t is .Date32 || t is .Date64 }
 
 /// How many rows have a value.
-priv fn Column.values_left(c: Column) -> u64 {
+fn Column.values_left(c: Column) -> u64 {
     let .Some(v) = c.valid else { return match c.values {
         .Int64(x) => x.len(), .Double(x) => x.len(), .String(x) => x.len(), .Boolean(x) => x.len(), .Binary(x) => x.len(), _ => 0,
     } }
@@ -120,8 +120,10 @@ priv fn types_for_flush(database: str, measurement: str, b: Batch) -> Option<std
     .None
 }
 
-/// Gives the columns of a flush their stored types. A value that does not fit becomes NULL, and a column that
-/// is stored as DECIMAL is left out. [[type_fault]] refuses such values, so only a replay has them.
+/// Gives the columns of a flush their stored types. A value that does not fit becomes NULL. [[type_fault]]
+/// refuses such values, so only a replay has them, and rows that were accepted before anybody knew the type, see
+/// [[FlushStore.AndCold]]. A DECIMAL column without a value, or where none fits, is
+/// left out.
 fn fit_types(mut b: Batch, fixed: std.BTreeMap<str, arrow.DataType>) -> Vec<Misfit> {
     let out: Vec<Misfit> = []
     if fixed.is_empty() { return out }
@@ -131,6 +133,13 @@ fn fit_types(mut b: Batch, fixed: std.BTreeMap<str, arrow.DataType>) -> Vec<Misf
         if c.decimal().is_some() { kept.push(move c); continue }
         let .Some(t) = fixed.get_cloned(fold_name(c.name)) else { kept.push(move c); continue }
         let decimal = t is .Decimal128 { .. }
+        if decimal && stored(c.name) && c.values_left() > 0 && stored_spec(t) is .Some(s) && (c.kind() is .Int || c.kind() is .Float || c.kind() is .Str) {
+            let kind = c.kind()
+            let (d, lost) = decimals_that_fit(move c, s)
+            if lost > 0 { out.push(Misfit { column: d.name.clone(), stored: sql_name(t), kind, nulled: lost, cut: 0 }) }
+            if d.values_left() > 0 { kept.push(move d) }
+            continue
+        }
         let fits = !decimal && c.kind() is .Int
         let m = Misfit { column: c.name.clone(), stored: sql_name(t), kind: c.kind(), nulled: if fits { 0 } else { c.values_left() }, cut: if fits && is_day(t) { c.parts_of_days() } else { 0 } }
         if m.nulled > 0 || m.cut > 0 { out.push(move m) }
@@ -172,16 +181,23 @@ priv const MOST_FOOTER: u64 = 134_217_728
 /// What data files say about columns.
 pub struct FileTypes {
     pub columns: Vec<SchemaColumn> = []
+    /// The key of the newest file that has it, for each of `columns`.
+    pub keys: Vec<str> = []
     /// How many files were asked.
     pub files: u64 = 0
+    /// There are, or can be, files whose types nobody knows now. See [[FlushStore.AndCold]].
+    pub unsure: bool = false
+    /// [[FlushStore.changes]] at the time of the look.
+    pub changes: u64 = 0
 }
 
 /// DATE, TIMESTAMP and DECIMAL columns of the newest data files; the newest one that has a column with such a type
 /// decides which. A column with several of these types is there once for each. `all`: also the columns with other types.
-fn newest_types(database: str, measurement: str, all: bool) -> FileTypes needs { storage.Storage, std.Log } fails { storage.Error } {
+/// `skip`: keys of files that do not count.
+fn newest_types(database: str, measurement: str, all: bool, skip: [str]) -> FileTypes needs { storage.Storage, std.Log } fails { storage.Error } {
     let tries: u64 = 0
     loop {
-        match move (try look_for_types(database, measurement, all)) {
+        match move (try look_for_types(database, measurement, all, skip)) {
             .Ok(v) => return v,
             // A compaction or a delete took a file away.
             .Err(e) => if e.kind == .ObjectNotFound && tries < 3 { tries += 1 } else { fail e },
@@ -189,9 +205,11 @@ fn newest_types(database: str, measurement: str, all: bool) -> FileTypes needs {
     }
 }
 
-priv fn look_for_types(database: str, measurement: str, all: bool) -> FileTypes needs { storage.Storage, std.Log } fails { storage.Error } {
+priv fn look_for_types(database: str, measurement: str, all: bool, skip: [str]) -> FileTypes needs { storage.Storage, std.Log } fails { storage.Error } {
     let out = FileTypes {}
     let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let left_out: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for k in skip { left_out.insert(k.clone(), true) }
     // Directories not yet looked at, the newest last.
     let dirs: Vec<str> = ["$database/$measurement/"]
     while !dirs.is_empty() {
@@ -202,18 +220,20 @@ priv fn look_for_types(database: str, measurement: str, all: bool) -> FileTypes 
         for f in level.files { if f.ends_with(".parquet") { files.push("$dir${last_part(f)}") } }
         files.sort_by { x, y => y.cmp(x) }
         for key in files {
+            if left_out.contains(key) { continue }
             if out.files == MOST_ASKED { return out }
             out.files += 1
-            let types: Option<Vec<SchemaColumn>> = match read_footer(key)? { .Some(footer) => footer_types(footer, all), .None => .None }
+            let types: Option<Vec<SchemaColumn>> = match read_footer(.Hot, key)? { .Some(footer) => footer_types(footer, all), .None => .None }
             let .Some(types) = move types else {
                 std.Log.warn("A data file has no readable footer; the types of its columns are not known", [.Str("file", key)])
                 continue
             }
             for t in types {
-                let one = "${if is_fixed(t.data_type) { sql_name(t.data_type) } else { "" }}/${fold_name(t.name)}"
+                let one = one_of(t)
                 if seen.contains(one) { continue }
                 seen.insert(move one, true)
                 out.columns.push(t.clone())
+                out.keys.push(key.clone())
             }
         }
         let below: Vec<str> = []
@@ -228,11 +248,15 @@ priv fn look_for_types(database: str, measurement: str, all: bool) -> FileTypes 
     out
 }
 
+/// The same for two columns where the first one found counts: each DATE, TIMESTAMP or DECIMAL type by itself, and
+/// all others together.
+fn one_of(c: SchemaColumn) -> str { "${if is_fixed(c.data_type) { sql_name(c.data_type) } else { "" }}/${fold_name(c.name)}" }
+
 /// The footer of a Parquet file; `None` when it has none. A read that ends early is an error.
-fn read_footer(key: str) -> Option<Vec<u8>> needs { storage.Storage } fails { storage.Error } {
-    let .Some(size) = storage.Storage.size(.Hot, key)? else { fail storage.Error { kind: .ObjectNotFound, text: "$key is gone" } }
+fn read_footer(on: storage.StoreId, key: str) -> Option<Vec<u8>> needs { storage.Storage } fails { storage.Error } {
+    let .Some(size) = storage.Storage.size(on, key)? else { fail storage.Error { kind: .ObjectNotFound, text: "$key is gone" } }
     if size < 12 { return .None }
-    let tail = read_part(key, size - std.num.min(size, TAIL_BYTES), size)?
+    let tail = read_part(on, key, size - std.num.min(size, TAIL_BYTES), size)?
     let n = tail.len()
     if n < std.num.min(size, TAIL_BYTES) { fail storage.Error { kind: .Other, text: "reading $key ended early" } }
     if tail[n - 4..n] != b"PAR1" { return .None }
@@ -240,13 +264,13 @@ fn read_footer(key: str) -> Option<Vec<u8>> needs { storage.Storage } fails { st
     for i: u64 in 0..4 { len = len << 8 | tail[n - 5 - i].to_u64() }
     if len > size - 12 || len > MOST_FOOTER { return .None }
     if len + 8 <= n { return .Some(tail[n - 8 - len..n - 8].to_vec()) }
-    let whole = read_part(key, size - 8 - len, size - 8)?
+    let whole = read_part(on, key, size - 8 - len, size - 8)?
     if whole.len() != len { fail storage.Error { kind: .Other, text: "reading $key ended early" } }
     .Some(move whole)
 }
 
-priv fn read_part(key: str, from: u64, to: u64) -> Vec<u8> needs { storage.Storage } fails { storage.Error } {
-    let r = storage.Storage.open(.Hot, key, from.to_i64())?
+priv fn read_part(on: storage.StoreId, key: str, from: u64, to: u64) -> Vec<u8> needs { storage.Storage } fails { storage.Error } {
+    let r = storage.Storage.open(on, key, from.to_i64())?
     let done = try {
         let out: Vec<u8> = []
         while out.len() < to - from {

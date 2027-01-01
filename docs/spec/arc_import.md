@@ -240,7 +240,7 @@ holds binary values, and a spelling of a measurement that the storage cannot tak
 - A cell that is not valid UTF-8 or larger than 32 MB is refused: 400 `failed to ingest CSV data: column %q has a value that is not valid UTF-8 at row <n>`, or `... a value larger than 32MB ...`.
 - A file with more than 65,535 columns, or with more than 16 MB of names, is refused with 400 before anything is written.
 - A form part with `Content-Transfer-Encoding: quoted-printable` counts as no file.
-- `ingest.import_write_concurrency = 0` is one import at a time, and each may add 256 MB to the buffer. Go Arc derives both from the memory limit.
+- `ingest.import_write_concurrency = 0` is one import at a time, which the start says in the line `Bulk import write slots configured`, and each may add 256 MB to the buffer. Go Arc derives both from the memory limit.
 - A chunk also ends at 32 MB of text. With such large rows, a time that can't be read wins over a later fault of the file more often.
 - The name of the Iceberg warehouse is not reserved yet. Requests are not forwarded in a cluster.
 - A number with underscores that is also out of range, such as `0x_1p2000000`, is named `invalid syntax` with an `epoch_*` format.

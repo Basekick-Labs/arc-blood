@@ -202,8 +202,11 @@ Go makes such columns with `types=native` imports and with `ingest.decimal_colum
 - **The type** comes from the `_schema/` file, also with `query.stable_schema` off. When there is none, when it is damaged, not marked complete or without a column that gets a value, or when it says BOOLEAN for a column that gets another kind of value, which is also its mark for files that disagree, up to 10 of the newest data files are asked, newest hour first; the first that has the column with one of these types decides. **[diff]**
 - **When that cannot be read**, writes to the measurement get 503 with `Retry-After: 5`, and it is read again after 5 s. Other measurements are not affected, but a request that has both is refused as a whole. **[diff]**
 - A data file whose footer is damaged is passed over with a warning.
+- **Files in the cold store** count as the hot ones do, all of them and outside of the 10. A write never asks that store: whoever moves a file reads its types before (`file_types`) and keeps them with its own entry of the file, so none is left behind. `ColdTypes` gives them from memory, with a number that tells every write whether there is something new, and `FlushStore.AndCold` puts both in one order. A move costs the writes no look at the hot files. Which files are cold makes no difference to the answer, as long as there are at most 10 files. As for hot files, a type that no file has any more counts until a restart. **[diff]**
+- **When nobody knows the types of a cold file yet**, for example of one that Go Arc moved, a write goes on when `query.stable_schema` is on and the `_schema/` file is complete and does not have the column; the log says so once. Otherwise it gets the 503 above, until the types are read. When only the list of the cold files cannot be read for a while, a measurement whose types were known before goes on with them. **[diff]**
+- **A type that becomes known after rows were accepted** counts for their flush: numbers and texts with one become decimals, and only a value that the type cannot take becomes NULL, with an error in the log as for a replay. **[diff]**
 - **A replay** cannot ask anyone to send the row again. A value that a DATE or TIMESTAMP column cannot take becomes NULL, and an integer that is no midnight loses its time of day; an error in the log names the column and the number of values. NaN and infinity become NULL in a DECIMAL column. An entry with another value that does not fit there, which takes a changed setting, is not stored: its log file is set aside after three attempts, and an error says so. The other entries of the file are stored. **[diff]**
-- **Not covered**: a DECIMAL column that already has files of another type where only older files, behind the 10, have the DECIMAL; a complete `_schema/` file that lacks a column whose files are all behind those 10; and a measurement without a `_schema/` file whose data is all in the cold tier.
+- **Not covered**: a DECIMAL column that already has files of another type where only older files, behind the 10, have the DECIMAL; a complete `_schema/` file that lacks a column whose files are all behind those 10, or are cold with types that nobody has read: a write that comes first decides the type in the `_schema/` file; and a `_schema/` file that is made while nobody can tell the cold files never gets the mark by itself.
 
 ### New columns with these types
 
@@ -276,7 +279,7 @@ New columns go into a `_schema/` file with the mark before the data file is stor
 |---|---|---|
 | `max_buffer_size` | 50000 rows | 2 |
 | `max_buffer_age_ms` | 5000 | 2 |
-| `shard_count` | 32; no effect | 2 |
+| `shard_count` | 32; no effect in the port, and the start says so when it is set | 2 |
 | `flush_workers` | 2 x CPUs, 8 to 64; see section 4 | 2 |
 | `flush_queue_size` | 4 x workers, at least 100 | 2 |
 | `flush_timeout_seconds` | 30 per file; <= 0 is 30 | 2 |
@@ -346,7 +349,7 @@ New columns go into a `_schema/` file with the mark before the data file is stor
 
 ## 10. Blood gaps
 
-1. `parquet` writes page v1 only: `ingest.data_page_version` cannot be honoured. Both values are accepted and v1 is written.
+1. `parquet` writes page v1 only: `ingest.data_page_version` cannot be honoured. Both values are accepted and v1 is written. When it is set to `2.0`, the start says so.
 2. `parquet` has no page index: refuse or log `ingest.write_page_index=true`. Go leaves it off by default.
 3. `parquet` turns statistics on or off for the whole file, not per column: `write_statistics=false` cannot keep `time`'s min/max. Keep all statistics and log it, since they only help readers.
 4. The writer takes owned column vectors, so a flush of more than one row group moves its values into new vectors. No blocker.

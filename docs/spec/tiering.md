@@ -67,7 +67,7 @@ What a query does with `.Cold`:
 
 - `Elsewhere.keys(prefix)`: hot files that never count, and undecided ones. `OpenJobs.hidden(prefix)` adds them to its own. Compaction and retention ask that. DELETE and the deletion of a database ask `blocked`. Section 7 says what is still missing before files are moved. `OpenJobs.view` does not count undecided files among them: queries still read those.
 - `Elsewhere.blocked(prefix)`: why nobody may change files under it now, be it a day, a table or a database. `OpenJobs.hidden(prefix)` fails with that reason, except for the empty prefix.
-- `Elsewhere.before_delete(files)`: called under the hold, right before hot files are deleted. It takes `copying` entries away, puts their objects into `drop`, and returns when that is on the disk. When it fails, also because the table is blocked, nothing is deleted. Compaction calls it at the end of a job and in recovery; `replace_file` leaves the old file to recovery. A move takes no file that an unfinished job names (`OpenJobs.may_name`).
+- `Elsewhere.before_delete(files)`: called under the hold, right before hot files are deleted. It takes `copying` entries away, puts their objects into `drop`, and returns when that is on the disk. When it fails, also because the table is blocked, nothing is deleted. Compaction calls it at the end of a job and in recovery; `replace_file` leaves the old file to recovery. Retention, a DELETE of whole files and the deletion of a database call it as well. A move takes no file that an unfinished job names (`OpenJobs.may_name`).
 
 **One slot** for everything that uploads or deletes objects: rounds, `reconcile`, removals, moves back. A round gives it back after each batch, and then reads policies, `tier_stays` and the entries again. A `migrate` while another one runs gets 409.
 
@@ -278,7 +278,7 @@ Without a license at the start the routes do not exist, and when it ends later t
 | storage | the S3 layer for `.Cold` with `OutcomeUnknown` and `settle`; for `owner.json` a write on the condition of a version: both are there |
 | compaction | `wait_for_queries`. The service `Elsewhere`, its uses and the refusal of a job by hand are there |
 | query | the cold view in `fixed_files` is there. Missing: `httpfs` in the build, and before the lockdown a secret and an allowed directory for the prefix alone; no key of the store in an answer or a log line, and no bucket or endpoint in an answer. Without partition pruning, each query of a moved table reads the footer of every cold file |
-| lifecycle | before files are moved: retention, a DELETE that removes whole files and the deletion of a database call `before_delete` right before they delete. Later section 3 in DELETE, retention, the deletion of a database and the lists of names |
+| lifecycle | done: retention, a DELETE that removes whole files and the deletion of a database call `before_delete` right before they delete. Later section 3 in DELETE, retention, the deletion of a database and the lists of names |
 | ingest | the mark of a complete anchor; the types of columns also from cold files, when the hot store has none with an answer |
 | backup | a table that answers 503 stops a full backup, so that none lacks its rows. Before files are moved: it leaves out what `hidden` names. Later the end of section 5 |
 

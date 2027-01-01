@@ -26,8 +26,10 @@ pub shareable service FileAges {
 /// would otherwise replace the times in the file.
 pub layer FileAges.DuckDb(db: duckdb.Db): FileAges needs { duckdb.Native, std.sys.Poll, storage.Storage } {
     fn of(key: str) -> FileAge fails { NoAge } {
-        let path = query_path(key) catch { e => fail NoAge.Unaddressable { text: e.text.clone() } }
-        age_of(db, path) catch { e => if e.kind == .Timeout { fail .Busy } else { fail NoAge.Unreadable { text: e.message.clone() } } }
+        let _ = query_path(key) catch { e => fail NoAge.Unaddressable { text: e.text.clone() } }
+        // DuckDB may know an older file of this name.
+        let path = query.current_path(.Hot, key) catch { e => fail NoAge.Unreadable { text: e.text.clone() } }
+        age_of(db, path) catch { e => if e.kind == .Timeout { fail .Busy } else { fail NoAge.Unreadable { text: query.unversioned(e.message) } } }
     }
 }
 
@@ -97,7 +99,8 @@ const POLICY_CHANGED: str = "the policy changed before the run started deleting 
 const NO_DEADLINE: u64 = 0xffff_ffff_ffff_ffff
 
 /// The counters of a run while it goes on.
-priv struct Progress { rows: i64 = 0, files: i64 = 0, skipped: i64 = 0, busy: Vec<str> = [], blocked: str = "", wait_left_ns: i64 = 0, readers_left_ns: i64 = 0 }
+/// `failed` has the files that could not be read or deleted at the last try.
+priv struct Progress { rows: i64 = 0, files: i64 = 0, skipped: i64 = 0, failed: Vec<str> = [], busy: Vec<str> = [], blocked: str = "", wait_left_ns: i64 = 0, readers_left_ns: i64 = 0 }
 
 /// Runs one policy: deletes every data file whose newest row is older than the policy keeps. A file
 /// goes as a whole or not at all. Go Arc: `handleExecute` and `ExecutePolicy` in `internal/api/retention.go`.
@@ -149,6 +152,11 @@ pub fn run_retention(id: i64, dry_run: bool, wait: std.time.Duration, for_reader
         if !detail.is_empty() { detail.push("; ") }
         detail.push("left for the next run, because their files are in use: ${std.text.join(done.busy, ", ")}")
         if !done.blocked.is_empty() { detail.push(" (${done.blocked})") }
+    }
+    if !done.failed.is_empty() {
+        if !detail.is_empty() { detail.push("; ") }
+        let n = done.failed.len()
+        detail.push("$n ${if n == 1 { "file" } else { "files" }} could not be read or deleted; see the log; the next run tries again")
     }
     let far = left_in_cold(policy)
     if !far.is_empty() {
@@ -268,7 +276,7 @@ priv fn leave_day(day: str, measurement: str, mut done: Progress) needs { std.Lo
     std.Log.warn("Retention leaves old files that are in use for its next run", [.Str("prefix", day)])
 }
 
-/// A compaction has merged files of this day since they were listed, so their rows are in a file that
+/// A compaction has merged files of this day since they were listed, or one of them was replaced, so there are rows in a file that
 /// the run does not know. This look is under the lock, where no compaction can do that again. False when the day is in use.
 priv fn age_out_again(day: str, measurement: str, cutoff_us: i64, stop: || -> bool from {}, mut done: Progress) -> bool
     needs { Store, FileAges, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
@@ -286,7 +294,7 @@ priv enum DayEnd {
     Done,
     /// Some of the files are in use.
     InUse,
-    /// The day has a new file in place of others.
+    /// The day has a new file in place of others, or under the name of an old one.
     Moved,
 }
 
@@ -325,7 +333,7 @@ priv fn lock_day(day: str, stop: || -> bool from {}, mut done: Progress) -> Opti
 }
 
 /// Deletes old files under one lock. `measurement` is `db/name/`, and `seen` has all files of the look that found `old`.
-priv fn delete_day(day: str, measurement: str, old: [(str, i64)], seen: std.Set<str>, stop: || -> bool from {}, mut done: Progress) -> DayEnd
+priv fn delete_day(day: str, measurement: str, old: [(str, i64)], seen: Map<str, FileMark>, stop: || -> bool from {}, mut done: Progress) -> DayEnd
     needs { Store, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
 {
     if stop() { fail interrupted() }
@@ -335,7 +343,7 @@ priv fn delete_day(day: str, measurement: str, old: [(str, i64)], seen: std.Set<
 }
 
 /// The same for a caller that holds the lock.
-priv fn delete_locked(day: str, measurement: str, old: [(str, i64)], seen: std.Set<str>, stop: || -> bool from {}, mut done: Progress) -> DayEnd
+priv fn delete_locked(day: str, measurement: str, old: [(str, i64)], seen: Map<str, FileMark>, stop: || -> bool from {}, mut done: Progress) -> DayEnd
     needs { Store, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
 {
     // After a crash these can hold the same rows twice, and recovery decides which of them stay.
@@ -345,9 +353,14 @@ priv fn delete_locked(day: str, measurement: str, old: [(str, i64)], seen: std.S
     } }
     if !unfinished.is_empty() { return .InUse }
     // A compaction may have replaced some since they were read. Their rows are then in its output.
-    let there = Store.list(day, NO_DEADLINE) catch { e => fail RetentionStopped { status: 500, text: "failed to list files: ${full(e)}" } }
-    let present = std.Set.new()
-    for key in there { present.insert(key.clone()) }
+    let there = Store.list_files(day, NO_DEADLINE) catch { e => fail RetentionStopped { status: 500, text: "failed to list files: ${full(e)}" } }
+    let present: Map<str, FileMark> = Map.new()
+    // Another file can have the name by now, such as a restored one. Nobody has looked at its rows.
+    let replaced = false
+    for f in there {
+        let mark = mark_of(f)
+        if (try seen.get(f.path)) is .Ok(before) && before != mark { replaced = true } else { present.insert(f.path.clone(), mark) }
+    }
     // What another task has hidden is deleted by that task.
     let hidden = compaction.OpenJobs.hidden(day) catch { compaction.Busy { reason, .. } => {
         done.blocked = reason.clone()
@@ -355,10 +368,10 @@ priv fn delete_locked(day: str, measurement: str, old: [(str, i64)], seen: std.S
     } }
     // Files that only came in addition are left to the next run.
     let away = false
-    for key in seen.items_view() { if key.starts_with(day) && (!present.contains(key) || hidden.contains(key)) { away = true } }
+    for key in seen.keys_view() { if key.starts_with(day) && (!present.contains(key) || hidden.contains(key)) { away = true } }
     let fresh = false
-    for key in there { if is_parquet(key) && !seen.contains(key) && !hidden.contains(key) { fresh = true } }
-    let end: DayEnd = if away && fresh { .Moved } else { .Done }
+    for f in there { if is_parquet(f.path) && !seen.contains(f.path) && !hidden.contains(f.path) { fresh = true } }
+    let end: DayEnd = if replaced || away && fresh { .Moved } else { .Done }
     let old: Vec<(str, i64)> = [(key.clone(), rows) for (key, rows) in old if present.contains(key) && !hidden.contains(key)]
     if old.is_empty() { return end }
     // Queries that start from now on do not see these files, all of them at once. What is not deleted
@@ -367,6 +380,11 @@ priv fn delete_locked(day: str, measurement: str, old: [(str, i64)], seen: std.S
     compaction.OpenJobs.hide(keys)
     defer compaction.OpenJobs.show(keys)
     if !readers_are_gone(measurement, stop, mut done)? { return .InUse }
+    if (try compaction.OpenJobs.before_delete(keys)) is .Err(e) {
+        std.Log.warn("Cannot prepare the deletion of old files; they stay for the next run", [.Str("prefix", day), .Str("error", e.text)])
+        for key in keys { done.failed.push(key.clone()) }
+        return end
+    }
     let dirs: Vec<str> = []
     let gone: Vec<str> = []
     let stopped = false
@@ -381,7 +399,10 @@ priv fn delete_locked(day: str, measurement: str, old: [(str, i64)], seen: std.S
                 if !dirs.contains(dir) { dirs.push(dir) }
             }
             // One file must not hold up the rest. The next run tries it again.
-            .Err(e) => std.Log.warn("Failed to delete file from storage; skipping", [.Str("file", key), .Str("error", full(e))]),
+            .Err(e) => {
+                done.failed.push(key.clone())
+                std.Log.warn("Failed to delete file from storage; skipping", [.Str("file", key), .Str("error", full(e))])
+            }
         }
     }
     // Once for all: with every call, queries of the table that have just begun list its files again.
@@ -410,12 +431,18 @@ priv fn readers_are_gone(measurement: str, stop: || -> bool from {}, mut done: P
     false
 }
 
+/// What tells a file from another one under the same name.
+@derive(Copy, Eq)
+struct FileMark { size: u64, modified_ns: i64 }
+
+priv fn mark_of(f: storage.ObjectInfo) -> FileMark { FileMark { size: f.size, modified_ns: f.modified.ns } }
+
 /// One look at the files under a prefix.
 priv struct Found {
     /// The files with nothing newer than the cutoff, in the order of their keys, and their rows.
     old: Vec<(str, i64)>,
-    /// All data files that were listed.
-    seen: std.Set<str>,
+    /// All data files that were listed, before any was read.
+    seen: Map<str, FileMark>,
     /// What to lock for files that went away before they could be read.
     moved: Vec<str>,
 }
@@ -423,22 +450,25 @@ priv struct Found {
 priv fn old_files(prefix: str, cutoff_us: i64, dry_run: bool, stop: || -> bool from {}, mut done: Progress) -> Found
     needs { Store, FileAges, compaction.OpenJobs, std.Log } fails { RetentionStopped }
 {
-    let keys: Vec<str> = []
+    let files: Vec<storage.ObjectInfo> = []
     loop {
         let view = compaction.OpenJobs.view(prefix)
-        keys = Store.list(prefix, NO_DEADLINE) catch { e => fail RetentionStopped { status: 500, text: "failed to list files: ${full(e)}" } }
+        files = Store.list_files(prefix, NO_DEADLINE) catch { e => fail RetentionStopped { status: 500, text: "failed to list files: ${full(e)}" } }
         // A job that ends during the listing could be in it with neither its old files nor its new one.
         if compaction.OpenJobs.view(prefix) == view { break }
         if stop() { fail interrupted() }
     }
     if stop() { fail interrupted() }
-    keys.sort()
+    files.sort_by({ a, b => a.path.cmp(b.path) })
+    // This look takes the place of an earlier one.
+    done.failed = [key.clone() for key in done.failed if !key.starts_with(prefix)]
     let old: Vec<(str, i64)> = []
-    let seen = std.Set.new()
+    let seen: Map<str, FileMark> = Map.new()
     let moved: Vec<str> = []
-    for key in keys {
+    for f in files {
+        let key = f.path
         if !is_parquet(key) { continue }
-        seen.insert(key.clone())
+        seen.insert(key.clone(), mark_of(f))
         let answer: Option<Result<FileAge, NoAge>> = .None
         while answer is .None {
             if stop() { fail interrupted() }
@@ -453,8 +483,10 @@ priv fn old_files(prefix: str, cutoff_us: i64, dry_run: bool, stop: || -> bool f
             }
             .Err(.Unreadable { text }) => {
                 let still = Store.exists(key, NO_DEADLINE) ?? true
-                if still { std.Log.warn("Failed to read file metadata", [.Str("file", key), .Str("error", text)]) }
-                else {
+                if still {
+                    done.failed.push(key.clone())
+                    std.Log.warn("Failed to read file metadata", [.Str("file", key), .Str("error", text)])
+                } else {
                     let day = lock_prefix(key, measurement_of(key))
                     if !moved.contains(day) { moved.push(day) }
                 }
