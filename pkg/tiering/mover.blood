@@ -412,7 +412,7 @@ priv fn day_of_hot(hot: str) -> str { hot[0..(hot.rfind("/") ?? 0) + 1].clone() 
 const NOT_READ: str = "the lists of files in cold storage are not read yet"
 
 /// What is left to do for a table, as its list said at one moment.
-priv struct Left { table: str, moved: Vec<(str, Entry)>, removing: Vec<(str, Entry)>, drop: Vec<str> }
+priv struct Left { table: str, moved: Vec<(str, Entry)>, drop: Vec<str> }
 
 /// Ends what earlier moves and removals have left: hot copies that do not count any more, and objects that no list counts.
 /// It can be repeated at any time, and needs no license. Of a table whose list could not be copied nothing is deleted.
@@ -422,6 +422,7 @@ fn Mover.finish(m: Mover, tables: [str], until: u64, stop: || -> bool from { sto
     if is_over(until, stop) { return }
     // A list that is not read yet looks like none, and its copy may be all that is left of it.
     if Cold.names() is .None { fail NotOwner.Later(NOT_READ) }
+    m.clear_removed(until, stop)
     // What a list says here has survived a power loss.
     let all: Vec<Left> = []
     for table in tables {
@@ -436,16 +437,16 @@ fn Mover.finish(m: Mover, tables: [str], until: u64, stop: || -> bool from { sto
     }
     // First of all, or the copies would name objects that are gone.
     let copied = m.copy_lists(tables, until, stop)?
-    let work = all.filter({ l => copied.contains(l.table) && (!l.moved.is_empty() || !l.removing.is_empty() || !l.drop.is_empty()) })
+    let work = all.filter({ l => copied.contains(l.table) && (!l.moved.is_empty() || !l.drop.is_empty()) })
     if work.is_empty() { return }
-    for l in work { let _ = m.found.fetch_add((l.moved.len() + l.removing.len() + l.drop.len()).to_i64(), .SeqCst) }
+    for l in work { let _ = m.found.fetch_add((l.moved.len() + l.drop.len()).to_i64(), .SeqCst) }
     for l in work { if is_over(until, stop) || compaction.wait_for_queries("${l.table}/", stop) == .Stopped { return } }
     let permit = m.renew(stop)?
     for l in work {
         if is_over(until, stop) { return }
         // Nobody deletes a file of a table that is undecided, and another compaction can have made it so.
         let .Some(now) = Cold.list_of(l.table) else { continue }
-        m.clear(Left { table: l.table.clone(), moved: now.still(l.moved), removing: now.still(l.removing), drop: l.drop.filter({ name => now.drop.contains(name) }) }, mut permit, until, stop)?
+        m.clear(Left { table: l.table.clone(), moved: now.still(l.moved), drop: l.drop.filter({ name => now.drop.contains(name) }) }, mut permit, until, stop)?
     }
 }
 
@@ -456,13 +457,9 @@ priv fn TableList.still(l: TableList, files: [(str, Entry)]) -> Vec<(str, Entry)
 priv fn is_down(e: storage.Error) -> bool { match e.kind { .Transient | .OutcomeUnknown | .StoreNotFound | .NotConfigured | .NoSpace => true, _ => false } }
 
 priv fn left_of(table: str, l: TableList) -> Left needs { storage.Storage } fails { storage.Error } {
-    let out = Left { table: table.clone(), moved: [], removing: [], drop: l.drop.clone() }
+    let out = Left { table: table.clone(), moved: [], drop: l.drop.clone() }
     for (key, e) in l.entries.entries_cloned() {
-        match e.state {
-            .Copying => {}
-            .Cold => if storage.Storage.exists(.Hot, "$table/$key")? { out.moved.push((key.clone(), e.clone())) },
-            .Removing => out.removing.push((key.clone(), e.clone())),
-        }
+        if e.state == .Cold && storage.Storage.exists(.Hot, "$table/$key")? { out.moved.push((key.clone(), e.clone())) }
     }
     out
 }
@@ -476,14 +473,11 @@ fn Mover.may(m: Mover, mut permit: Permit, stop: || -> bool from { stop }) -> bo
 priv fn Mover.clear(m: Mover, l: Left, mut permit: Permit, until: u64, stop: || -> bool from { stop })
     needs { Cold, storage.Storage, compaction.FileLocks, std.sys.Clock, std.sys.Random, std.Log } fails { NotOwner } {
     let deleted: Vec<str> = []
-    let removed: Vec<(str, Entry)> = []
-    let end = try m.clear_hot(l, mut permit, until, stop, mut deleted, mut removed)
+    let end = try m.clear_hot(l, mut permit, until, stop, mut deleted)
     let _ = m.deleted.fetch_add(deleted.len().to_i64(), .SeqCst)
     if !deleted.is_empty() && (try storage.Storage.sync_removed(.Hot, deleted)) is .Err(e) {
         std.Log.warn("It is not known whether the removal of moved files would survive a power loss; they do not count in any case", [.Str("table", l.table), .Str("error", e.text)])
-        removed = []
     }
-    if !removed.is_empty() { forget_removed(l.table, removed) }
     if end is .Err(e) { fail e }
     let gone: Vec<str> = []
     for name in l.drop {
@@ -506,7 +500,7 @@ priv fn Mover.clear(m: Mover, l: Left, mut permit: Permit, until: u64, stop: || 
     if !gone.is_empty() && (try Cold.dropped(l.table, gone)) is .Err(e) { std.Log.warn("The list of files in cold storage cannot be changed now", [.Str("table", l.table), .Str("error", text_of_failure(e))]) }
 }
 
-priv fn Mover.clear_hot(m: Mover, l: Left, mut permit: Permit, until: u64, stop: || -> bool from { stop }, mut deleted: Vec<str>, mut removed: Vec<(str, Entry)>)
+priv fn Mover.clear_hot(m: Mover, l: Left, mut permit: Permit, until: u64, stop: || -> bool from { stop }, mut deleted: Vec<str>)
     needs { Cold, storage.Storage, compaction.FileLocks, std.sys.Clock, std.sys.Random, std.Log } fails { NotOwner } {
     for (key, e) in l.moved {
         if is_over(until, stop) { return }
@@ -522,12 +516,33 @@ priv fn Mover.clear_hot(m: Mover, l: Left, mut permit: Permit, until: u64, stop:
             continue
         }
         if !m.may(mut permit, stop)? { return }
-        delete_hot("${l.table}/$key", mut deleted)
+        let _ = delete_hot("${l.table}/$key", mut deleted)
     }
-    for (key, e) in l.removing {
-        if is_over(until, stop) || !m.may(mut permit, stop)? { return }
-        if delete_hot("${l.table}/$key", mut deleted) { removed.push((key.clone(), e.clone())) }
+}
+
+/// Deletes what the hot store still has of files that count nowhere, and ends their entries. It touches nothing but this data
+/// directory, so it needs neither the cold store nor its owner: rows that somebody deleted do not stay here while that is down.
+fn Mover.clear_removed(m: Mover, until: u64, stop: || -> bool from { stop }) needs { Cold, storage.Storage, compaction.FileLocks, compaction.Readers, std.sys.Clock, std.Log } {
+    for table in Cold.removing() {
+        if is_over(until, stop) { break }
+        let .Some(l) = Cold.list_of(table) else { continue }
+        if compaction.wait_for_queries("$table/", stop) == .Stopped { break }
+        let .Some(now) = Cold.list_of(table) else { continue }
+        let deleted: Vec<str> = []
+        let removed: Vec<(str, Entry)> = []
+        for (key, e) in now.still(l.entries.entries_cloned().filter({ x => x.1.state == .Removing })) {
+            if is_over(until, stop) { break }
+            if delete_hot("$table/$key", mut deleted) { removed.push((key.clone(), e.clone())) }
+        }
+        if removed.is_empty() { continue }
+        // Otherwise the file could be back after a power loss, and count.
+        if (try storage.Storage.sync_removed(.Hot, deleted)) is .Err(e) {
+            std.Log.warn("It is not known whether the removal of deleted files would survive a power loss; they do not count in any case", [.Str("table", table), .Str("error", e.text)])
+            continue
+        }
+        forget_removed(table, removed)
     }
+    let _ = m.unseen.fetch_add(Cold.removing().len().to_i64(), .SeqCst)
 }
 
 priv fn delete_hot(key: str, mut deleted: Vec<str>) -> bool needs { storage.Storage, std.Log } {

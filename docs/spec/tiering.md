@@ -108,7 +108,7 @@ Used by DELETE, retention and the deletion of a database. It works for each `col
 The removal of the hot copy can be lost in a power cut as long as it was not synced, and a round that finds no hot copy does not know that. So whoever takes an entry away calls `sync_removed` for the hot file first, also when there is none.
 
 1. Under the hold, with one write: the objects into `drop`, and the entries to `removing`, also when no hot copy is left: step 2 finds that out, and makes its removal durable. Then change `Cold`. Now it is done, and success may be reported.
-2. In the background: wait for the queries, delete the object and the hot copy, make the removal of the hot copy durable (`Storage.sync_removed`), and take the `removing` entry away last.
+2. In the background: wait for the queries, delete the hot copy, make its removal durable (`Storage.sync_removed`), and take the `removing` entry away last. That needs no cold store, so rows that somebody deleted do not stay on the server's own disk while the store is down. The object goes when the store answers and belongs to this server.
 
 For the units this is one call for each table, `remove_cold(hold, table, cold, hot)`, with the answers done, unclear and failed. `cold` are files to take out; `hot` are hot files that the caller deletes right after it, and for them it does what `before_delete` does. All of it is one write, so all or none. After a kill at any point it can be repeated: a file without a `cold` entry counts as done. When the write has an unknown outcome, the answer is unclear, and the files count again once the list is settled. It asks neither the cold store nor the license.
 
