@@ -17,7 +17,7 @@
 python3 scripts/endurance.py target/arc --minutes 240 --flood 3 --memory 1GB --compaction-memory 1GB --license FILE
 ```
 
-**Rows.** 131.5 million were acknowledged, 99.2 million of them in the last 3 minutes. None was missing, there twice, or changed, in the files and for queries, also after a restart. Meanwhile there were 3,749 compactions, 354 deletes of rows, 240 databases that were made and dropped, 16 backups and about 28,000 queries without a limit on their number. The log had no warning or error that the script does not expect.
+**Rows.** 131.5 million were acknowledged, 99.2 million of them in the last 3 minutes. None was missing, there twice, or changed, in the files and for queries, also after a restart. The last backup has every row that was acknowledged before it began. A continuous query that copies 1.1 million rows lacks 20 of them: they were acknowledged after its run for their minute, and it does not look at a minute twice. Meanwhile there were 3,749 compactions, 354 deletes of rows, 240 databases that were made and dropped, 16 backups and about 28,000 queries without a limit on their number. The log had no warning or error that the script does not expect.
 
 **What did not grow.** Open files (138 at most), threads (303 at most), the write-ahead log, spill files, and the directories of compaction jobs.
 
