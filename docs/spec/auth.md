@@ -364,7 +364,7 @@ the start continues; every other failure ends it. Stop in the reverse order: can
 queued `last_used_at` times, then close the database.
 
 - With `auth.enabled = false` the unit's routes are left out, so they answer 404, and its tables are not created: both as in Go [ran]. `arc.db` is opened all the
-  same, for the other units. `app/` provides `Tokens.Off` and `server.Gate.Open` then.
+  same, for the other units. `app/` sets `TokensConfig.off` then, and nothing else does: `Tokens.Database` knows no token and `Gate` lets every request do everything. Left out it is false.
 - `sql.Db` is not a `shareable` service, so neither is `Tokens`: a layer of a shareable service, such as `http.WorkerHandler`, cannot need it. Tasks forked in
   the scope of the open database can use both.
 - `Channel.recv_timeout` ends early when the scope's own token is cancelled, but not for the token of a `CancelSource` [ran]. `run_background` looks at its token

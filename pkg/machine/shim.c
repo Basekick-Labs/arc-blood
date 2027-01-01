@@ -124,6 +124,55 @@ static int64_t group_limit(const char *mount, char *path, const char *file, int6
 }
 #endif
 
+#if defined(__linux__)
+/* The processors that a quota gives, rounded up, or `low` when that is less or there is none. */
+static int64_t quota_cores(const char *name, const char *period_name, int64_t low) {
+    FILE *f = fopen(name, "re");
+    if (!f) return low;
+    long long quota = 0, period = 100000;
+    int got = fscanf(f, "%lld %lld", &quota, &period);
+    fclose(f);
+    /* "max", or -1 in the older form, which has the period in a file of its own. */
+    if (got < 1 || quota <= 0) return low;
+    if (period_name) period = number_in(period_name, 100000);
+    if (period <= 0) return low;
+    int64_t n = (int64_t)(quota / period + (quota % period ? 1 : 0));
+    return n < low ? n : low;
+}
+#endif
+
+/* The processors that this process may keep busy: its cores, or what the quota of its control group or of
+ * one above it gives when that is less. Not for the fingerprint, which Go makes of the cores. */
+int64_t arc_machine_processors(void) {
+    int64_t low = arc_machine_cores();
+#if defined(__linux__)
+    FILE *f = fopen("/proc/self/cgroup", "re");
+    if (!f) return low;
+    char line[4200];
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\n")] = 0;
+        char *kinds = strchr(line, ':'), *path = kinds ? strchr(kinds + 1, ':') : NULL;
+        if (!path) continue;
+        *path++ = 0;
+        kinds++;
+        int newer = !kinds[0];
+        if (!newer && strncmp(kinds, "cpu,", 4) != 0 && strcmp(kinds, "cpu") != 0) continue;
+        for (;;) {
+            char name[4400], period[4400];
+            const char *at = strcmp(path, "/") ? path : "", *mount = newer ? "/sys/fs/cgroup" : "/sys/fs/cgroup/cpu";
+            int n = snprintf(name, sizeof name, "%s%s/%s", mount, at, newer ? "cpu.max" : "cpu.cfs_quota_us");
+            int m = snprintf(period, sizeof period, "%s%s/cpu.cfs_period_us", mount, at);
+            if (n > 0 && (size_t)n < sizeof name && m > 0 && (size_t)m < sizeof period) low = quota_cores(name, newer ? NULL : period, low);
+            char *end = strrchr(path, '/');
+            if (!end || !path[0]) break;
+            *end = 0;
+        }
+    }
+    fclose(f);
+#endif
+    return low;
+}
+
 /* The bytes of memory that this process may use: those of the machine, or the limit of its control
  * group or of one above it when that is lower. 0 when the system does not say. */
 int64_t arc_machine_memory(void) {
@@ -149,13 +198,11 @@ int64_t arc_machine_memory(void) {
 
 /* Lets glibc keep at most `n` heaps. By default it has up to eight for each core, and memory that is
  * free in one of them is of no use to a thread with another. An operator's own setting stays.
- * Returns 1 when it was set, 2 when the operator has a setting, 3 when `n` is 0, which changes
- * nothing, and 0 without glibc. */
+ * Returns 1 when it was set, 2 when the operator has a setting, and 0 when it was not set or without glibc. */
 int32_t arc_machine_heaps(int32_t n) {
 #if defined(__GLIBC__)
     const char *own = getenv("GLIBC_TUNABLES");
     if (getenv("MALLOC_ARENA_MAX") || (own && strstr(own, "glibc.malloc.arena_max"))) return 2;
-    if (n <= 0) return 3;
     return mallopt(M_ARENA_MAX, n) == 1;
 #else
     (void)n;
