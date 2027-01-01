@@ -304,7 +304,7 @@ The pool opens all its connections at the start, so `arc_db_connections_open` is
 - At most half of the connections read files in cold storage at once **[diff]**: one for continuous queries, the others for the query routes, which have at least one. With one or two connections that can be all of them. One more such query gets a 503 with `Retry-After`, without waiting, since it already has a connection. Only a query that reads a cold file after the choice by time counts, also when it reads them for the columns alone because no file has a time in the range. The log has a line for each such refusal.
 - A bucket that does not exist is named as the reason, if the store says so; SeaweedFS answers as for a missing file. A single missing file is a 503 too, and the log says which settings to look at when it is so for all files.
 
-Not yet: the transform cache, a cold store in the server, and the hooks of section 10.
+Not yet: the hooks of section 10. The transform cache is left out on purpose: checking and transforming a statement takes about 0.03 ms, and 0.5 ms for one of 10,000 bytes, the longest that Go Arc caches (an Apple M-series processor, `-O3`).
 
 Before anything is read, `auth.Access.may` is asked for every stored table of the plan; a refusal is a 403 with `access denied: no read permission for <db>.<measurement>`.
 
