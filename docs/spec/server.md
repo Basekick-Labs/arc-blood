@@ -108,7 +108,7 @@ Go Arc reads every body at once, so N clients with 300 MB each hold N times 300 
 - **How long it waits.** `Options.room.wait_ms`, then the answer `Options.room.full`. This time is not the client's: `server.read_timeout` stands still. So a request can take longer than before, and a client or proxy with a limit of its own may give up first.
 - **How long the body may take.** `server.read_timeout` for head and body, as without this. When others wait, a client that sends nothing for 30 s gets the 408 as well, counted from its last byte or from when the others began to wait, whichever is later. That only matters where `server.read_timeout` is above 30 s or 0.
 - **A stop** answers those that wait with 503 at once.
-- A refusal may come while the client sends. The server then closes its side and drops what still arrives for up to 2 s, as after a 413.
+- A refusal may come while the client sends. The server then closes its side and drops what still arrives for up to 2 s, as after a 413. curl 8.5 and Python's requests 2.31 showed the 503 in each of 15 tries on one machine, with 300 MB to send, as a form and as plain data, and curl with and without `Expect: 100-continue` [O]. A client that only looks for an answer once it has sent everything may see a broken connection, when sending takes longer.
 
 Success and handler errors carry: `Date`, `Content-Type`, `Content-Length`, then
 `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `X-Xss-Protection: 1; mode=block`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: geolocation=(), microphone=(), camera=()`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`.
