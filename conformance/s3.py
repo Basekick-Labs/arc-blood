@@ -17,6 +17,10 @@ def weed():
     return path if path and os.path.isfile(path) and os.access(path, os.X_OK) else None
 
 
+class PortTaken(OSError):
+    pass
+
+
 class Store:
     def __init__(self, free_port, more=()):
         """more: other keys that the store takes, each with its secret."""
@@ -26,7 +30,17 @@ class Store:
         self.dir, self.proc = tempfile.mkdtemp(prefix="arc-conf-s3-"), None
         atexit.register(self.close)
         try:
-            self.start(free_port)
+            # Between the choice of a port and its use, another process can take it.
+            for last in (False, False, True):
+                # A store does not go on with the files of another.
+                shutil.rmtree(Path(self.dir) / "data", ignore_errors=True)
+                (Path(self.dir) / "data").mkdir()
+                try:
+                    self.start(free_port)
+                    break
+                except PortTaken:
+                    if last:
+                        raise
         except BaseException:
             self.close()
             raise
@@ -36,7 +50,6 @@ class Store:
         config.write_text(json.dumps({"identities": [
             {"name": f"t{i}", "credentials": [{"accessKey": key, "secretKey": secret}], "actions": ["Admin", "Read", "Write", "List"]}
             for i, (key, secret) in enumerate(self.keys)]}))
-        (Path(self.dir) / "data").mkdir()
         ports = {name: free_port() for name in ("master.port", "volume.port", "filer.port", "s3.port")}
         ports |= {f"{name}.grpc": free_port() for name in list(ports)} | {"s3.port.iceberg": 0, "s3.port.lance": 0}
         self.port = ports["s3.port"]
@@ -58,7 +71,11 @@ class Store:
             except OSError:
                 pass
             if self.proc.poll() is not None or time.monotonic() > end:
-                raise OSError(f"SeaweedFS did not start: {self.log.read_bytes()[-600:].decode(errors='replace')}")
+                log = self.log.read_text(errors="replace")
+                # The reason comes before the stacks of all goroutines.
+                why = [x for x in log.splitlines() if re.match(r"[EF]\d{4} |panic:", x)]
+                taken = self.proc.poll() is not None and "address already in use" in log
+                raise (PortTaken if taken else OSError)("SeaweedFS did not start: " + ("\n".join(why[-5:]) or log[-600:]))
             time.sleep(0.2)
 
     def close(self):
