@@ -214,6 +214,16 @@ for how in ('{"dry_run": true}', '{"confirm": true}'):
     status, body = ask('POST', '/api/v1/retention/%d/execute' % json.loads(ask('GET', '/api/v1/retention')[1])[0]['id'], how, as_json); o = json.loads(body)
     assert status == 200 and [o[x] for x in ('deleted_count', 'files_deleted', 'cold_files_deleted', 'cold_rows_deleted', 'cold_files_skipped', 'affected_measurements')] == [2, 2, 2, 2, 1, ['t']] and 'could not be checked' in o['cold_skipped_reason'], (status, o)
 proxy.mode = 'pass'; until('the cold rows', lambda: query('SELECT v FROM aged.t')[0] == 200); assert rows('SELECT v FROM aged.t') == [[2]]
+# The lists of names have what is only in cold storage, as SHOW has it, also without a directory and while the store does not answer.
+# What goes with it is at most the hot copy of a file that was taken out.
+shutil.rmtree(data + '/aged', ignore_errors=True); proxy.mode = 'refuse'
+listed = {x['name']: x['measurement_count'] for x in json.loads(ask('GET', '/api/v1/databases')[1])['databases']}
+assert listed['aged'] == 1 and sorted(listed) == sorted(r[0] for r in rows('SHOW DATABASES')), listed
+for name in listed:
+    status, body = ask('GET', '/api/v1/databases/%s/measurements' % name); shown = query('SHOW TABLES FROM ' + name)[1]
+    assert status == 200 and sorted(x['name'] for x in json.loads(body)['measurements']) == sorted(r[shown['columns'].index('table_name')] for r in shown['data']), (name, body, shown)
+    assert json.loads(ask('GET', '/api/v1/databases/' + name)[1])['measurement_count'] == len(json.loads(body)['measurements'])
+proxy.mode = 'pass'
 # A database goes with its files in cold storage, also while the store does not answer. Their lists stay until the objects are gone.
 assert rows('SELECT count(*) FROM gone.a') == [[3]] and rows('SELECT count(*) FROM gone.b') == [[2]]; proxy.mode = 'refuse'
 status, body = ask('DELETE', '/api/v1/databases/gone?confirm=true'); o = json.loads(body)

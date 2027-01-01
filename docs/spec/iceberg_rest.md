@@ -2,11 +2,13 @@
 
 Reference: Go Arc `047188b2`, `internal/api/iceberg_catalog.go` and `internal/iceberg/published.go`. **[O]** = observed by running it. **[diff]** = differs on purpose. Clients such as PyIceberg, Spark, Trino and DuckDB find the exported tables over HTTP. They read the files themselves, with their own access to the storage. The catalog never writes.
 
-**State:** the unit and its tests are here. `app/` does not use it yet: `iceberg.rest_catalog_enabled = true` stops the start until the export (`iceberg.md`) is in the server. `tests/catalog_probe` serves these routes alone, and its `check.py` reads tables of the real export through them, with PyIceberg and DuckDB.
+**State:** the routes are in the server, and like the export (`iceberg.md`) only the server for tests, `arc.with_export.main`, lets `iceberg.rest_catalog_enabled = true` through. In the server for users it stops the start until the export is turned on there. `scripts/catalog_server.py` writes to that server and reads the exported tables through its catalog. `tests/catalog_probe` serves these routes alone, and its `check.py` reads tables of the real export through them, with PyIceberg and DuckDB.
 
 Scope: a local disk. No cluster, no edge sync, and no `iceberg.load_export_min_interval`.
 
 ## 1. Settings
+
+`iceberg.rest_catalog_enabled` without `iceberg.enabled` stops the start with Go's text. While the catalog is off there are no routes under `/iceberg`. The line at the start has no field `rbac` as in Go **[diff]**: teams are not in the server yet, so each token that may read sees all tables. The warehouse and the prefix come from the export as it has resolved them (`catalog_settings` in `app/catalog.blood`), so both always mean the same directories.
 
 `Catalog.Live(Settings)`: the store, the prefix of the namespaces (`iceberg.namespace_prefix`), the warehouse as a directory below the root of the store ("" for the root), and the settings that `/v1/config` offers. Never put a secret into those.
 
@@ -66,12 +68,12 @@ The metadata is copied, without blanks and with `<`, `>`, `&`, U+2028 and U+2029
 
 - A table is listed when it has a hint, whether it can be served or not [O]. A failure is 503, never a shorter list; only links are left out (section 4).
 - Lists are kept for 30 s, as in Go, but not empty ones and no failures. All who ask for a list at the same time get what comes of one reading. A table is read each time.
-- **[diff]** Limits, so that a client cannot take all workers. The next request gets 503 with `Retry-After: 1`.
-  - Tables: 6 are read at a time, and 2 more requests wait for up to 5 s.
-  - Lists: 6 requests make one or wait for one. A list that is kept needs no place.
+- **[diff]** Limits, so that a client cannot take all workers: together 11 of the 16 that queries leave free (`app/main.blood`, `server_options`). The next request gets 503 with `Retry-After: 1`.
+  - Tables: 4 are read at a time, and 2 more requests wait for up to 5 s.
+  - Lists: 3 requests make one or wait for one. A list that is kept needs no place.
   - Of tables with more than 4 MiB of metadata, 2 at a time. These are sent as a stream, and the place is free when the client has the body, so slow clients cannot fill the memory with them. The next one is refused at once and does not wait. Two very slow clients can hold up other large tables, but not the small ones.
   - `/config` and errors do not count.
-- A list may take 60 s.
+- A list may take 60 s. It ends with 503 when the server stops, so that a slow disk does not hold up the end of the server.
 
 ## 7. Tests
 
