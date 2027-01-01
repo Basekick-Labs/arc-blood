@@ -80,7 +80,13 @@ The branch `hold/azure-queries` (from main at b348d542, not kept up to date) has
 
 ### Open questions
 
-- **Azure as the cold store.** `tiered_storage.cold.backend` can be `azure` in Go Arc, with settings of its own (`tiered_storage.cold.azure_*`). [spec/tiering.md](spec/tiering.md) needs two things of a store: writes on the condition of a version (`read_version` and `write_if`, which the layer has), and that a given-up upload never appears later (the fence). Both are tested on the emulator only. A cold file must never be written again under its name, because of the first point about queries above. Not worked out: which parts of `pkg/tiering` and `app/object_store.blood` name S3, and the text for an object that is gone, which DuckDB words differently on Azure (`No files found that match the pattern "azure://…"`).
+- **Azure as the cold store** (`tiered_storage.cold.backend = azure` in Go Arc, with its own settings `tiered_storage.cold.azure_*`). `pkg/tiering` names no S3, it only calls `storage.Storage`. What names S3 is in `app/`: the store itself, its keys and the secret for DuckDB. Tiering needs from a store ([spec/tiering.md](spec/tiering.md)):
+  - writes on a condition (`write_if`, `read_version`), for the owner file and the lists. A 409 or 412 must never pass for success.
+  - `settle`, so that a write whose answer was lost cannot arrive later.
+  - a full listing or an error, never a part, and no directories in it.
+  - a difference between "not there", "not allowed" and "not now". A file in the archive tier of Azure has a size but cannot be read; a query must then fail and not leave its rows out. Nobody has tried that.
+
+  The layer has the first three on the emulator. Cold files get a new random name for each upload and are never written again, as the first point about queries above demands; files that Go Arc moved keep their names, and must not be rewritten either. An object that is gone has another text in DuckDB than on S3: `No files found that match the pattern "azure://…"`. First step: the tests of these promises against the real service, then a type for both stores in `app/` in place of `StoreOnS3`, and the refusal at the start last.
 - Does the real service behave under load, and over a bad line, as the emulator does?
 - What the service does when the block of `settle` has another length than blocks that were open before a DELETE. On the emulator it works; on the service only the same length was asked.
 
