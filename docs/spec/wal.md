@@ -116,7 +116,7 @@ A directory is empty after a clean end only when all rows are stored. It is not 
 
 **In the server** (`app/log.blood`, `app/units.blood`):
 
-- The log is opened after the port was tried and before the first token is shown. The recovery runs when the port is open and before a request is answered; clients that connect wait. The first look of compaction comes next, see `run_background` in `compaction.md`. A second server with the same settings fails at the port, before it touches the log. With another port it would take the files of the first one for those of a server that has ended: like Go, nothing stops that yet. A signal to stop ends the recovery after the entry or the flush it is at; the next start goes on with the rest.
+- The log is opened after the port was tried and before the first token is shown. The recovery runs when the port is open and before a request is answered; clients that connect wait. The first look of compaction comes next, see `run_background` in `compaction.md`. A second server with the same settings fails at the port, before it touches the log. With another port it waits for the end of the first one: see [One server for each directory](storage.md#one-server-for-each-directory). A signal to stop ends the recovery after the entry or the flush it is at; the next start goes on with the rest.
 - A recovery that fails does not stop the start: the maintenance goes on with it.
 - `wal.sync_mode` with another value than its three stops the start. Go starts, and then never syncs.
 - `wal.ack_mode` `auto` is `durable`.

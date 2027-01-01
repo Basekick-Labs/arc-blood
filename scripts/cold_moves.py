@@ -11,6 +11,7 @@ SeaweedFS (scripts/fetch-seaweedfs.sh) is the store, behind a proxy that knows w
   stop    SIGSTOP at such a request. A server with a copy of the data directory takes the store over, moves the rest, and then
           the first one goes on, with its request still on the way
   lost    somebody deletes objects by hand. They are found, one is brought back, and one is given up, with a SIGKILL in between
+  two     a second server starts on the same directory while the first one moves files, as when a container is replaced
   swap    an object is written again with the same size and other bytes, after its file counts as cold and before the hot copy is gone
 Queries count all the time. An answer is right or an error, never short or double. At the end no object that a list names is
 missing, and none is there that no list names.
@@ -82,7 +83,7 @@ DECIMALS = 'ARC_INGEST_DECIMAL_COLUMNS'
 
 class Server:
     def __init__(self, name):
-        self.dir, self.port, self.live = '%s/%s' % (root, name), free_port(), None
+        self.dir, self.port, self.live = '%s/%s' % (root, name), free_port(), None; self.log = self.dir + '/log'
         os.makedirs(self.dir, exist_ok=True); servers.append(self)
         C = 'ARC_TIERED_STORAGE_'
         self.env = {'PATH': '/usr/bin:/bin', 'HOME': self.dir, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_SERVER_HOST': '127.0.0.1', 'ARC_SERVER_PORT': str(self.port), 'ARC_AUTH_ENABLED': 'false', 'ARC_DATABASE_THREAD_COUNT': '4',
@@ -91,8 +92,10 @@ class Server:
             C + 'COLD_S3_ENDPOINT': 'http://127.0.0.1:%d' % proxy.port, C + 'COLD_S3_PATH_STYLE': 'true', C + 'COLD_S3_ACCESS_KEY': s3.KEY, C + 'COLD_S3_SECRET_KEY': s3.SECRET}
     def end(self):
         if self.live and self.live.poll() is None: self.live.kill(); self.live.wait()
-    def start(self):
-        self.live = subprocess.Popen([BIN], cwd=self.dir, env=self.env, stdin=subprocess.DEVNULL, stdout=open(self.dir + '/log', 'ab'), stderr=subprocess.STDOUT); end = time.monotonic() + 60
+    def spawn(self): self.live = subprocess.Popen([BIN], cwd=self.dir, env=self.env, stdin=subprocess.DEVNULL, stdout=open(self.log, 'ab'), stderr=subprocess.STDOUT)
+    def start(self): self.spawn(); self.wait()
+    def wait(self):
+        end = time.monotonic() + 60
         while True:
             assert self.live.poll() is None and time.monotonic() < end, self.said()[-3000:]
             try:
@@ -100,7 +103,7 @@ class Server:
             except OSError: pass
             time.sleep(0.05)
     def stop(self): self.live.send_signal(signal.SIGTERM); assert self.live.wait(60) == 0, self.said()[-3000:]
-    def said(self): return open(self.dir + '/log', errors='replace').read()
+    def said(self): return open(self.log, errors='replace').read()
     def ask(self, method, path, body=None, headers={}, wait=120):
         c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=wait)
         for left in range(100, -1, -1):
@@ -301,6 +304,36 @@ def stops(a):
     # At least one of them had the store and lost it: that is what this is for.
     assert hits >= 2 and lost >= 1, (hits, lost); return a
 
+def overlaps(a):
+    """Without the lock of the directory the second one goes by the lists from before: rows are missing when it answers, and the rows of a file are there
+    twice when it merges the hot copy of one that is in cold storage already."""
+    def second(table, at):
+        """The first server waits at its first change of the store, which comes before each entry in a list, until the second one has begun."""
+        held, go = threading.Event(), threading.Event()
+        def plan(line):
+            if not held.is_set(): held.set(); go.wait(100)
+            return at(line) if at else 'pass'
+        fill_beside(a, [table]); proxy.plan = plan; t = moves(a); until('the first change', held.is_set)
+        b = Server('second-' + table); b.dir, b.env, b.log = a.dir, {**a.env, 'ARC_SERVER_PORT': str(b.port)}, a.dir + '/log-' + table; b.spawn()
+        def begun():
+            assert b.live.poll() is None, b.said()[-3000:]
+            try: return 'Another server still works' in b.said() or b.ask('GET', '/ready')[0] == 200
+            except OSError: return False
+        until('the second server', begun); go.set(); return b, t
+    b, t = second('two1', None); t.join(100); until('the moves', lambda: a.migrate()[0] == 200 and not a.hot()); proxy.plan = None; a.stop(); b.wait(); until('an answer', lambda: isinstance(b.count('two1'), list))
+    assert b.count('two1') == GOOD, b.count('two1'); audit(b, ['two1'], 'a second server on the same directory'); a = b
+    # The switch is done when the copy of the list goes out, and all hot copies are still there.
+    def dies(line):
+        if line.startswith('PUT ') and '_arc_tiering/files/' in line and 'two2' in line: a.live.kill(); return 'drop'
+        return 'pass'
+    b, t = second('two2', dies); t.join(100); a.live.wait(); proxy.plan = None; b.wait(); until('an answer', lambda: isinstance(b.count('two2'), list))
+    status, text = b.ask('POST', '/api/v1/write/line-protocol', 'two2 v=100i %d\n' % ((DAY0 + 7) * 10**9), {'x-arc-database': 'm'}); assert status == 204, text
+    assert b.ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
+    for tier in ('hourly', 'daily'): status, text = b.ask('POST', '/api/v1/compaction/trigger?tier=%s&wait=60s' % tier); assert status == 200, text
+    want = [GOOD[0] + 1, GOOD[1] + 100]; assert b.count('two2') == want, b.count('two2')
+    b.stop(); b.start(); until('an answer', lambda: isinstance(b.count('two2'), list)); assert b.count('two2') == want, b.count('two2')
+    print('ok: a second server on the same directory waits for the first one, and knows what it has moved', flush=True); return b
+
 def finds(server): status, text = server.ask('POST', '/api/v1/tiering/reconcile', '{"find_lost_files":true}'); assert status == 200, text; return json.loads(text)
 def gives_up(server, name):
     """A server that has just started watches the store first, and answers 503 until then."""
@@ -377,6 +410,6 @@ def quiet(f):
     except (OSError, http.client.HTTPException): return False
 
 a = Server('a'); a.start()
-for part in (sys.argv[3] if len(sys.argv) > 3 else 'kill,lose,swap,lost,stop').split(','): a = {'kill': kills, 'lose': loses, 'swap': swaps, 'stop': stops, 'lost': loses_files}[part](a)
+for part in (sys.argv[3] if len(sys.argv) > 3 else 'kill,lose,swap,lost,stop').split(','): a = {'kill': kills, 'lose': loses, 'swap': swaps, 'stop': stops, 'two': overlaps, 'lost': loses_files}[part](a)
 a.stop()
 print('0 failed')
