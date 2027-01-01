@@ -67,6 +67,8 @@ pub struct StoredFile {
     pub bytes: u64
     pub rows: u64
     pub sure: bool
+    /// From the first row of the buffer that it comes from until now. With more than one hour its own rows can be younger.
+    pub waited_ns: u64 = 0
 }
 
 /// Rows of one measurement that a flush could not store. They are gone unless the WAL has them.
@@ -274,6 +276,9 @@ pub struct BufferStats {
     /// Buffers that are being stored before their time, and calls of [[Buffer.expect]] that [[Buffer.forget]] has not ended.
     pub early_running: u64 = 0
     pub expected: u64 = 0
+    /// How long rows have been owed by the write-ahead log, or files of an earlier process unread ([[wal.Wal.owed]]), as far as
+    /// these statistics were asked for. 0 when nothing is owed.
+    pub owed_ns: u64 = 0
 }
 
 priv struct Buf {
@@ -304,6 +309,8 @@ priv struct Task {
     runs: Vec<Run>
     rows: u64
     cause: Cause
+    /// When its first rows came.
+    since: u64
 }
 
 /// A task that has not ended.
@@ -448,6 +455,8 @@ priv struct State {
     full_told: Option<u64>
     /// When trouble with the write-ahead log was last reported.
     log_told: Option<u64>
+    /// Since when the log owes rows. See [[BufferStats.owed_ns]].
+    owed_since: Option<u64>
     /// Until then nobody waits for the log, because a call to it did not answer in time.
     log_stuck_until: u64
     /// Set and replaced whenever a task ends, a queued one leaves room for its key, the phase
@@ -469,7 +478,7 @@ priv fn new_state(o: BufferOptions) -> std.sync.Shared<std.sync.Mutex<State>> ne
         writing: move writing, sealed: move sealed, unclear: move unclear, told: move told,
         buffers: move buffers, due: std.BTreeMap.new(), full: std.BTreeMap.new(), queue: std.VecDeque.new(), over: move over,
         pending: Map.new(), imports: Map.new(), full_told: .None, aging: move aging, waiters: Map.new(), declaring: Declaring {}, next_id: 0, phase: .Open,
-        workers: 0, queued_running: 0, aged_running: 0, closers: 0, log_told: .None, log_stuck_until: 0,
+        workers: 0, queued_running: 0, aged_running: 0, closers: 0, log_told: .None, owed_since: .None, log_stuck_until: 0,
         stats: BufferStats {}, changed: std.sync.Shared.new(std.sync.WaitFlag.new()),
     })
 }
@@ -499,7 +508,7 @@ priv fn State.detach_as(mut s: State, key: str, cause: Cause, early: bool) -> Op
     s.note_handed(key, s.next_id, b.watchers)
     s.pending.insert(s.next_id, Pending { key: key.clone(), rows: b.rows, since: b.since, bytes: b.bytes, owners: std.mem.take(mut b.owners), folded: std.mem.take(mut b.folded), watchers: std.mem.take(mut b.watchers), early })
     s.stats.buffered_rows -= b.rows
-    .Some(Task { id: s.next_id, key: key.clone(), batches: std.mem.take(mut b.batches), runs: std.mem.take(mut b.runs), rows: b.rows, cause })
+    .Some(Task { id: s.next_id, key: key.clone(), batches: std.mem.take(mut b.batches), runs: std.mem.take(mut b.runs), rows: b.rows, cause, since: b.since })
 }
 
 /// How long the last flush of a measurement is remembered, and the longest interval between early ones.
@@ -648,9 +657,9 @@ priv fn names_of(key: str) -> (str, str) {
 /// Stores a task's rows and settles it.
 priv fn run_task(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, move t: Task)
     needs { FlushStore, Schemas, storage.NameTime, std.sys.Clock, FlushEvents, wal.Wal, std.tasks.Tasks, std.Log } {
-    let Task { id, key, batches, runs, rows, cause } = move t
+    let Task { id, key, batches, runs, rows, cause, since } = move t
     let (db, measurement) = names_of(key)
-    let out = store(state, l, o, db, measurement, move batches, runs)
+    let out = store(state, l, o, db, measurement, move batches, runs, since)
     if !out.error.is_empty() {
         FlushEvents.lost(LostRows {
             database: move db, measurement: move measurement, rows: rows - out.stored,
@@ -748,7 +757,7 @@ pub fn PreparedFiles.next(mut p: PreparedFiles) -> Option<PreparedFile> needs { 
 
 /// Every row that the log has is settled when this returns. The marks of stored files wait for each other,
 /// because each call waits for a sync: until then the intents protect these files.
-priv fn store(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, db: str, measurement: str, move batches: Vec<Batch>, runs: [Run]) -> Outcome
+priv fn store(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, db: str, measurement: str, move batches: Vec<Batch>, runs: [Run], since: u64) -> Outcome
     needs { FlushStore, Schemas, storage.NameTime, std.sys.Clock, FlushEvents, wal.Wal, std.tasks.Tasks, std.Log } {
     let out = Outcome {}
     let logged = runs.any({ r => r.token.is_some() })
@@ -789,6 +798,7 @@ priv fn store(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: Buffe
         FlushEvents.stored(StoredFile {
             database: db.clone(), measurement: measurement.clone(), hour: f.hour, key: path.clone(),
             bytes: f.bytes.len(), rows: f.rows, sure: failed.is_empty(),
+            waited_ns: std.sys.Clock.now().saturating_sub(since),
         })
         // Outside the time limit, so that the columns are noted even when nothing may wait any more.
         Schemas.written(db, measurement, path, columns, failed.is_empty())
@@ -1227,9 +1237,13 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
     }
 
     fn stats() -> BufferStats {
+        let owed = o.log && { let w = wal.Wal.owed(); w.rows || w.files }
         let now = std.sys.Clock.now()
         state.with_mutex { mut s =>
             let r = s.stats.clone()
+            let since = if owed { s.owed_since ?? now } else { now }
+            s.owed_since = if owed { .Some(since) } else { .None }
+            r.owed_ns = now.saturating_sub(since)
             r.buffers = s.buffers.len()
             r.queued_tasks = s.queue.len()
             r.pending_tasks = s.pending.len()
