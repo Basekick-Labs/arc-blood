@@ -96,6 +96,11 @@ The port answers 400 and closes when a request has both `Transfer-Encoding` and 
 `server.write_timeout` bounds writing; `cmd/arc/main.go:2976` raises it to `query.timeout` when that is higher, with a warning. In the port the deadline restarts whenever the client takes bytes.
 Body ceiling: Blood refuses a `Content-Length` above 4 GiB - 1, so a larger `max_payload_size` is capped there with a warning. The buffer of a body with a `Content-Length` grows to that size in a few large steps, and from 64 MB on by doubling. A client gets room for at most sixteen times what it has sent, and for at most 512 MB more than that. What is not written yet takes no memory with the usual settings of Linux and on macOS. It counts at once where the system counts address space: with `vm.overcommit_memory=2`, or below an `ulimit -v`. Where such an allocation fails, the process ends, as it does with any other.
 
+Success and handler errors carry: `Date`, `Content-Type`, `Content-Length`, then
+`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `X-Xss-Protection: 1; mode=block`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: geolocation=(), microphone=(), camera=()`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`.
+A handler error without its own body is `{"error":"<text>"}`; an unexpected failure is 500 [R].
+Blood cannot recover from a trap: it ends the process (exit 101), where Go answers 500. Handlers must not trap on outside input.
+
 ### 6a. Room for large bodies **[diff]**
 
 Go Arc reads every body at once, so N clients with 300 MB each hold N times 300 MB, also when only one of them can be served. Here the routes of `b.share_room(id)` share `Options.room.bytes` for their bodies, and what doesn't fit is not read. The four import routes do so, see arc_import.md.
@@ -110,11 +115,6 @@ Go Arc reads every body at once, so N clients with 300 MB each hold N times 300 
 - **In the log** there is one line a minute at most with how many were refused for lack of room. They count as requests with an error, but not in the numbers of `/api/v1/import/stats`.
 - **A stop** answers those that wait with 503 at once.
 - A refusal may come while the client sends. The server then closes its side and drops what still arrives for up to 2 s, as after a 413. curl 8.5 and Python's requests 2.31 showed the 503 in each of 15 tries on one machine, with 300 MB to send, as a form and as plain data, and curl with and without `Expect: 100-continue` [O]. A client that only looks for an answer once it has sent everything may see a broken connection, when sending takes longer.
-
-Success and handler errors carry: `Date`, `Content-Type`, `Content-Length`, then
-`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `X-Xss-Protection: 1; mode=block`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: geolocation=(), microphone=(), camera=()`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`.
-A handler error without its own body is `{"error":"<text>"}`; an unexpected failure is 500 [R].
-Blood cannot recover from a trap: it ends the process (exit 101), where Go answers 500. Handlers must not trap on outside input.
 
 ## 7. CORS and encoded bodies
 
