@@ -20,7 +20,7 @@ It rewrites the parts between the markers, and puts the full lists into `target/
 
 | # | What | What happens today | Work |
 |---|---|---|---|
-| 1 | **Restoring `arc.db` and the configuration** from a backup | `POST /api/v1/backup/restore` restores the data. It answers 501 when the backup has one of these and the request does not turn it off; Go Arc can restore them. 4 entries of the conformance table below wait for it | backup, next |
+| 1 | **Restoring `arc.db` and the configuration** from a backup | `POST /api/v1/backup/restore` restores the data. It answers 501 when the backup has one of these and the request does not turn it off; Go Arc can restore them. An `arc.db` that Go Arc has staged is applied at the start. 4 entries of the conformance table below wait for it | backup, next |
 | 2 | **Prometheus remote write**, `POST /api/v1/write/prometheus` | 404. 7 cases are recorded, and the four metrics for it stay 0 | [on hold](on-hold.md#prometheus-remote-write) |
 | 4 | **Azure Blob Storage and Google Cloud Storage** for the data | the start is refused | [on hold](on-hold.md#azure-blob-storage). Azure: the storage layer is there and tested, but not in the server |
 | 5 | **Moving files to cold storage**: `/api/v1/tiering/migrate` and `/reconcile`, also by the schedule | the code is there and switched off ([#305](https://github.com/Basekick-Labs/arc-blood/pull/305)): nothing is moved. Queries read files that are in cold storage on S3 | tiering, with lifecycle: retention and deletes for these files, and their lists in backups. Azure and GCS as cold store: [on hold](on-hold.md#azure-blob-storage) |
@@ -45,6 +45,8 @@ Smaller ones. Nobody is at them:
 - `delete.time_pruning`, `ingest.shard_count`: the start says that they have no effect when they are set. That a delete reads the files that a query with the same WHERE reads is meant.
 - `query.empty_range_anchor_scan`, experimental in Go Arc. The start says so when it is set.
 - Deleting single rows from a file in cold storage: neither Go Arc nor this port can; the file has to match whole.
+- A data directory whose files Go Arc has moved to cold storage cannot be opened: the start refuses and says so. The other direction works.
+- Backups do not contain the lists of files in cold storage yet, so after a total loss a backup cannot be restored on a server that has moved files.
 - Cold files: every query sends one HEAD for each file in cold storage that it reads, also when it is repeated. Go Arc sends none, only listings. Planned with the switching on of moves.
 - A proxy variable such as `https_proxy` stops the start with data on S3, and MQTT does not use `all_proxy`.
 - `database.max_connections` is at most 64. The start says so.

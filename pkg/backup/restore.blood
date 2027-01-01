@@ -42,7 +42,7 @@ pub service QueryRuns {
     /// the pause is over. Call it without a lock on files.
     fn pause(limit: std.time.Duration) -> bool;
     fn resume();
-    /// The names of those that write to these databases and have got further than `at`.
+    /// The names of those that write to these databases and may have stored rows after `at`.
     fn ahead(databases: Vec<str>, at: std.time.Timestamp) -> Vec<str>;
 }
 
@@ -81,7 +81,7 @@ pub fn restore_data(db: duckdb.Db, o: RestoreOrder, waits: RestoreWaits, room: |
     refuse_unended(root) catch { e => fail CannotRestore { text: e.text, restart: e.begun } };
     // The cheap reasons to refuse it, before anything is written.
     refuse_cold()?
-    let looked = Looked { ours: Map.new(), theirs: Map.new() }
+    let looked = new_looked()
     let held = check_restore(db, o.id, o.mode, { || halt(end) })?.held
     show_totals(held.manifest)
     if o.mode == .Merge { std.Log.warn("A merge brings back rows that were deleted since the backup", [.Str("backup_id", o.id)]) }
@@ -96,6 +96,7 @@ pub fn restore_data(db: duckdb.Db, o: RestoreOrder, waits: RestoreWaits, room: |
             store_rows(held.databases, waits.rows, end) catch { e => fail CannotRestore { text: e.text } };
             let w = compare_now(db, held.clone(), o.mode, mut looked, { || halt(end) })?
             check_renames(root, places(w))?
+            learn_columns(o.id, w, o.mode, mut looked, { || halt(end) })?
             stage(mut s, w, o.mode, room, { || halt(end) })?
             late = ""
             match try try_once(db, o, s, held, waits, mut looked, end) {
@@ -180,9 +181,12 @@ priv fn settle_jobs(databases: Vec<str>, waits: RestoreWaits, end: u64)
     let hold = take_hold(waits.hold, end)?
     defer compaction.FileLocks.release(move hold)
     compaction.OpenJobs.sync(hold)
+    let jobs = compaction.OpenJobs.unsettled("")
     // First this: `sync` tells queries what to read, so what is deleted now nobody reads any more.
     let found = compaction.recover(compaction.Scope { databases: .Some(with_spokes(databases)) }, { || halt(end) is .Some(_) }) catch { e => fail CannotRestore { text: "the compaction manifests cannot be read: ${e.text}" } }
     for f in found {
+        // Here and not at the end: these files are gone also when the restore does not come about.
+        for u in jobs { if u.record == f.manifest && !u.table.is_empty() { compaction.OpenJobs.changed(u.table); if f.removed > 0 { compaction.OpenJobs.removed_unpublished(u.table, f.removed) } } }
         let outcome = "${f.outcome}"
         std.Log.info("Before the restore a job was settled that had been cut off", [.Str("manifest", f.manifest), .Str("outcome", outcome)])
     }
@@ -355,7 +359,7 @@ priv fn exchange_now(db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held, waits
     if o.mode != .Replace { settle_waiting(held.databases, std.time.seconds(0), end)? }
     let w = compare_now(db, held.clone(), o.mode, mut looked, { || halt(end) })?
     if !not_staged(s, w, o.mode).is_empty() { return .None }
-    let (extras, gone) = plan_anchors(o.id, w, o.mode)?
+    let (extras, gone) = plan_anchors(o.id, w, o.mode, looked)?
     for p in held.parked { extras.push(Extra { key: p.key.clone(), body: read_kept(o.id, p.key)? }) }
     gone.append_move(notes_to_remove(w, o.mode)?)
     let f = final_files(s, w, o.mode)?
@@ -370,6 +374,9 @@ priv fn exchange_now(db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held, waits
     refuse_cold()?
     // The last moment to give it up.
     if halt(end) is .Some(why) { fail CannotRestore { text: why } }
+    // Before any file moves, and on the disk unless that takes more than a second: the next start can have to finish this. A pass of the
+    // table takes it back when it was wrong.
+    compaction.OpenJobs.missing([t.clone() for (t, n) in old_files_of(j) if n > 0])
     match exchange(s.root, j, waits.pauses, { || halt(end) is .Some(_) }) {
         .Restored => { tell_tables(j); .Some(done) }
         .Unchanged { why } => fail CannotRestore { text: "the files cannot be exchanged, and those from before are in their places: $why" }
@@ -381,17 +388,21 @@ priv fn read_kept(id: str, key: str) -> Vec<u8> needs { storage.Storage } fails 
     storage.Storage.read(STORE, "$id/data/$key") catch { e => fail CannotRestore { text: "$key in the backup cannot be read: ${e.text}" } }
 }
 
-/// Queries read other files of these tables now. Exports are paused, so nothing is published here: that the old files are gone is noted, and they
-/// are missed until [[Exports.resume]].
-priv fn tell_tables(j: Journal) needs { compaction.OpenJobs } {
-    let gone: Map<str, u64> = Map.new()
+/// The tables in which files change, `db/cpu/`, each with how many of its old files go.
+priv fn old_files_of(j: Journal) -> Vec<(str, u64)> {
+    let gone: std.BTreeMap<str, u64> = std.BTreeMap.new()
     for c in j.changes {
         if storage.is_reserved_root_dir(table_of(c.key).0) { continue }
         let .Some(t) = table_dir(c.key) else { continue }
         gone.insert("$t/", (gone.get_cloned("$t/") ?? 0) + (if c.old { 1 } else { 0 }))
     }
-    for t in gone.keys_view() {
-        let n = gone.get_cloned(t) ?? 0
+    gone.entries_cloned()
+}
+
+/// Queries read other files of these tables now. Exports are paused, so nothing is published here: that the old files are gone is noted, and they
+/// are missed until [[Exports.resume]].
+priv fn tell_tables(j: Journal) needs { compaction.OpenJobs } {
+    for (t, n) in old_files_of(j) {
         compaction.OpenJobs.changed(t)
         if n > 0 && compaction.OpenJobs.publishes(t) && !compaction.OpenJobs.publish(t, std.time.millis(1)) { compaction.OpenJobs.removed_unpublished(t, n) }
     }

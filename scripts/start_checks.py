@@ -7,6 +7,7 @@ empty working directory, which also holds its data.
 
 import json
 import base64
+import fcntl
 import os
 import re
 import signal
@@ -158,10 +159,57 @@ with tempfile.TemporaryDirectory() as where:
     with open(os.path.join(where, "cpu.json"), "w") as f:
         f.write('{"version":1,"files":[],"drop":["2025/01/01/x.parquet"]}')
     os.rename(os.path.join(where, "cpu.json"), os.path.join(lists, "cpu.json"))
-    after = becomes("cpu", lambda got: got[0] != 503)
+    after = becomes("cpu", lambda got: got[0] not in (0, 503))
     ok("a repaired list opens the table without a restart", after[0] not in (0, 503), after)
     p.send_signal(signal.SIGTERM)
     ok("that server ends", p.wait(timeout=60) == 0)
+
+# A compaction job that somebody started by hand keeps the files, so the server cannot read the lists of cold files yet. Writes
+# and the rows in the log of a server that was killed do not wait for that.
+with tempfile.TemporaryDirectory() as where:
+    port, root = free_port(), os.path.join(where, "data")
+    settings = dict(ARC_SERVER_PORT=port, ARC_AUTH_ENABLED="false", ARC_STORAGE_LOCAL_PATH=root, ARC_QUERY_STABLE_SCHEMA="false", ARC_WAL_ENABLED="true", ARC_WAL_DIRECTORY=os.path.join(where, "wal"), ARC_WAL_SYNC_MODE="fsync", ARC_INGEST_MAX_BUFFER_AGE_MS="600000")
+
+    def asked(path, body, **headers):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}{path}", body, headers), timeout=10) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+        except OSError:
+            return 0, ""
+
+    def write(table):
+        got = 0, ""
+        for _ in range(300):
+            got = asked("/api/v1/write/line-protocol", f"{table} v=1.5 1700000000000000000".encode(), **{"x-arc-database": "d"})
+            if got[0] != 0:
+                break
+            time.sleep(0.1)
+        return got
+
+    p = start(where, **settings)
+    first = write("old")
+    p.kill()
+    p.communicate()
+    held = os.path.join(root, ".compaction-jobs-held.lock")
+    stored = [name for _, _, names in os.walk(os.path.join(root, "d")) for name in names if name.endswith(".parquet")]
+    ok("a row that is only in the log", first[0] == 204 and os.path.exists(held) and not stored, (first, stored, os.listdir(root)))
+    with open(held, "r+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        p = start(where, **settings)
+        got = write("new")
+        closed = asked("/api/v1/query", json.dumps({"sql": "SELECT count(*) FROM d.old"}).encode(), **{"Content-Type": "application/json"})
+        ok("a job by hand: a write is taken at once, and queries wait", got[0] == 204 and closed[0] == 503, (got, closed))
+    for _ in range(300):
+        got = asked("/api/v1/query", json.dumps({"sql": "SELECT count(*) AS n FROM d.old"}).encode(), **{"Content-Type": "application/json"})
+        if got[0] != 503 or p.poll() is not None:
+            break
+        time.sleep(0.1)
+    ok("and the row of the log is there when they may", got[0] == 200 and '"data":[[1]]' in got[1], got)
+    p.send_signal(signal.SIGTERM)
+    out, err = p.communicate(timeout=60)
+    ok("without a word about cold storage", p.returncode == 0 and "cold storage are not known" not in out + err, (p.returncode, end_of(out + err)))
 
 # Go Arc's list of files in cold storage. Nothing here can read those files, so their rows would be left out without a word.
 INDEX = "idx_tier_migrations_started_normalized"
@@ -503,6 +551,62 @@ with tempfile.TemporaryDirectory() as where:
             if p.poll() is None:
                 p.kill()
                 p.communicate()
+
+# A restored arc.db waits beside the current one. The start puts it in its place, and one that is no good stops the start.
+def token_names(path):
+    db = sqlite3.connect(path)
+    try:
+        return sorted(r[0] for r in db.execute("SELECT name FROM api_tokens WHERE enabled = 1"))
+    finally:
+        db.close()
+
+
+with tempfile.TemporaryDirectory() as where:
+    os.mkdir(where + "/data")
+    current, waits = where + "/data/arc.db", where + "/data/arc.db.pending-restore"
+    settings = {"ARC_AUTH_DB_PATH": "data/arc.db"}
+    served(where, **settings)
+    # The same database at an earlier time: another token was there, and the current one has a later token.
+    for path, extra in ((waits, "restored"), (current, "later")):
+        if path == waits:
+            a, b = sqlite3.connect(current), sqlite3.connect(waits)
+            a.backup(b)
+            a.close()
+            b.close()
+        db = sqlite3.connect(path)
+        db.execute("INSERT INTO api_tokens(name, token_hash, permissions) VALUES (?, ?, 'read')", (extra, "made-up-" + extra))
+        db.commit()
+        db.close()
+    now = token_names(current)
+    with open(waits, "rb") as f:
+        good = f.read()
+    for name, body in (("empty", b""), ("another file", b"x" * 5000), ("damaged", good[:100] + b"\xff" * (len(good) - 100))):
+        with open(waits, "wb") as f:
+            f.write(body)
+        code, out, err = served(where, **settings)
+        ok(f"a restored arc.db that is {name} stops the start", code == 1 and "pending-restore to keep the current database" in err and token_names(current) == now and not os.path.exists(current + ".before-restore"), (code, end_of(err)))
+    with open(waits, "wb") as f:
+        f.write(good)
+    db = sqlite3.connect(waits)
+    db.execute("INSERT INTO rbac_token_memberships(token_id, team_id) VALUES (1, 1)")
+    db.commit()
+    db.close()
+    code, out, err = served(where, **settings)
+    ok("a restored arc.db that this port does not support stops the start", code == 1 and "would not start with it" in err and token_names(current) == now, (code, end_of(err)))
+    with open(waits, "wb") as f:
+        f.write(good)
+    code, out, err = served(where, **settings)
+    got = token_names(current)
+    ok("a restored arc.db is put in its place, and the one from before is kept", code == 0 and "restored" in got and "later" not in got and token_names(current + ".before-restore") == now and not os.path.exists(waits), (code, got, end_of(out + err)))
+    ok("the log names the tokens that work again, and no hash", "restored" in out + err and "made-up-" not in out + err, end_of(out + err))
+    ok("the files are private", all(os.stat(p).st_mode & 0o777 == 0o600 for p in (current, current + ".before-restore")))
+    # Now the current one is damaged, and a restore repairs it.
+    with open(waits, "wb") as f:
+        f.write(good)
+    with open(current, "wb") as f:
+        f.write(b"x" * 5000)
+    code, out, err = served(where, **settings)
+    ok("a restored arc.db replaces one that is damaged", code == 0 and "restored" in token_names(current), (code, end_of(err)))
 
 print(f"{failures} failed")
 sys.exit(failures != 0)
