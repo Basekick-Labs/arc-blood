@@ -665,12 +665,49 @@ def sample(broker):
         if taken % (30 if LONG else 10) == 0:
             print('%6.1f min  %d rows  %s  %d files open  %d threads  data %s in %d files  %s' % (s['at'] / 60, s['rows'], show(s['memory'], 'memory'), s['files_open'], s['threads'], show(s['data'], ''), s['data_files'], dict(done)), flush=True)
 
+GDB = """set pagination off
+set confirm off
+set $f = (void*)((void*(*)(const char*, const char*))fopen)("%(xml)s", "w")
+call ((int(*)(int, void*))malloc_info)(0, $f)
+call ((int(*)(void*))fclose)($f)
+set $p = (long*)((void*(*)(unsigned long))malloc)(64)
+set $p[0] = 1
+set $p[1] = 8
+call ((int(*)(const char*, void*, void*, void*, unsigned long))duckdb_je_mallctl)("epoch", 0, 0, $p, 8)
+"""
+JE = ('allocated', 'active', 'metadata', 'resident', 'mapped', 'retained')
+
+def rss():
+    v = dict(re.findall(r'^(Rss|Anonymous|LazyFree):\s+(\d+) kB', open('/proc/%d/smaps_rollup' % live.pid).read(), re.M)); return {k: int(n) // 1024 for k, n in v.items()}
+
+def debug(commands):
+    path = root + '/gdb'; open(path, 'w').write(commands); t = time.time()
+    x = subprocess.run(['sudo', 'gdb', '-q', '-batch', '-p', str(live.pid), '-x', path], capture_output=True, text=True, timeout=300); return x.stdout[-6000:] + x.stderr[-1500:], time.time() - t
+
+def probe(c, name, trim=False):
+    """Only for an experiment: who has the memory. glibc's heaps, DuckDB's allocator, and DuckDB's own account."""
+    if sys.platform != 'linux': return
+    xml = root + '/heap.xml'; status, r = c.ask('GET', '/api/v1/debug/duckdb-memory', ok=(200, 500, 504)); text = GDB % dict(xml=xml)
+    for k in JE: text += 'set $p[2] = 0\nset $p[1] = 8\ncall ((int(*)(const char*, void*, void*, void*, unsigned long))duckdb_je_mallctl)("stats.%s", $p + 2, $p + 1, 0, 0)\nprintf "JE %s %%ld\\n", $p[2]\n' % (k, k)
+    before = rss(); said, took = debug(text)
+    subprocess.run(['sudo', 'chmod', 'a+r', xml]); x = open(xml).read() if os.path.exists(xml) else ''; end = x[x.rfind('</heap>'):]
+    n = {t: int(z) for t, z in re.findall(r'<total type="(\w+)" count="\d+" size="(\d+)"', end)}; n.update({'system ' + t: int(z) for t, z in re.findall(r'<system type="(\w+)" size="(\d+)"', end)})
+    line = dict(name=name, at=int(time.time() - began), rss=before, heaps=x.count('<heap '), glibc={k: v >> 20 for k, v in n.items()}, duckdb_allocator={k: int(v) >> 20 for k, v in re.findall(r'^JE (\w+) (-?\d+)', said, re.M)},
+        duckdb=r.get('total_memory_bytes', r if status != 200 else {t['tag']: t['memory_bytes'] >> 20 for t in r['by_tag'] if t['memory_bytes'] >> 20}), tags={t['tag']: t['memory_bytes'] >> 20 for t in r.get('by_tag', []) if t['memory_bytes'] >> 20}, stopped=round(took, 1))
+    if not n or not line['duckdb_allocator']: line['gdb'] = said[-1500:]
+    if trim:
+        said, took = debug('call ((int(*)(unsigned long))malloc_trim)(0)\n'); line['after malloc_trim'] = rss(); line['trim'] = said[-120:]
+        said, took = debug('call ((int(*)(const char*, void*, void*, void*, unsigned long))duckdb_je_mallctl)("arena.4096.purge", 0, 0, 0, 0)\n'); line['after the purge of DuckDB\'s allocator'] = rss(); line['purge'] = said[-120:]
+    print('PROBE', json.dumps(line), flush=True)
+    with open(out + '/memory.txt', 'a') as f: f.write('PROBE ' + json.dumps(line) + '\n')
+
 def look_into_memory():
     """What the memory consists of, for whoever has to find out why it grows: DuckDB's own account, which clients may
     only read from a server that was built for that (`duckdb_memory` in pkg/arc_sql/parsed.blood), and the map of the process from macOS."""
     c = Client()
     for i, _ in enumerate(every(300 if LONG else 30, 300 if LONG else 20)):
         at = int(time.time() - began)
+        if i % 2 == 0: probe(c, 'calm')
         status, r = c.ask('POST', '/api/v1/query', {'sql': 'SELECT tag, memory_usage_bytes, temporary_storage_bytes FROM duckdb_memory()'}, ok=(200, 400, 403, 429, 500, 503))
         with open(out + '/memory.txt', 'a') as f:
             f.write('==== after %d s\nDuckDB: %s %s\n' % (at, status, json.dumps(r)[:4000])); f.flush()
@@ -893,6 +930,7 @@ def main():
         runs = [x for x in c.ask('GET', '/api/v1/retention/%d/executions?limit=1000' % policy)['executions'] if x['status'] == 'completed']
         done['retention_by_the_schedule'], done['rows_by_scheduled_retention'] = len(runs), sum(x['deleted_count'] or 0 for x in runs)
         check_audit(c)
+    if os.environ.get('TRIM_BEFORE'): probe(c, 'before full speed', trim=True)
     if A.flood:
         phase, flood_began = 'flood', time.time()
         print('full speed for %.1f minutes' % A.flood, flush=True); crowd = [part(flood, None) for _ in range(6)]
@@ -903,7 +941,7 @@ def main():
     # Everything in files, every window over, every old file gone.
     until('the broker has nothing left', lambda: (lambda s: s['messages_received'] >= done['messages'] and not s.get('waiting'))(stats()), 300); s = stats(); assert not s['messages_failed'], s
     until('a flush', lambda: c.ask('POST', '/api/v1/write/line-protocol/flush', ok=(200, 500, 503))[0] == 200, 600)
-    if A.flood and LONG: print('two minutes of rest', flush=True); end_all.wait(60); phase = 'rest'; end_all.wait(60); phase = 'after'
+    if A.flood and LONG: print('two minutes of rest', flush=True); end_all.wait(60); phase = 'rest'; end_all.wait(60); phase = 'after'; probe(c, 'two minutes after full speed', trim=True); end_all.wait(20); probe(c, '20 s later')
     last = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + 1)); time.sleep(1.1)
     for q in queries:
         if not A.license: until('a query run', lambda: c.ask('POST', '/api/v1/continuous_queries/%d/execute' % q, {}, ok=(200, 409, 503))[0] == 200, 60)
