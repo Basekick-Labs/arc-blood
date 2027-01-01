@@ -11,14 +11,15 @@ priv const IDLE_MS: u64 = 2_000
 /// As many as the most flush workers.
 priv const MOST_IDLE: u64 = 64
 
-/// For `http.Client.Reactor`, which keeps the connections below [[Connections]]. One layer serves one store.
+/// For `http.Client.Reactor`, which keeps the connections. One layer serves one store.
 pub fn kept(allow_http: bool) -> http.ClientReactorConfig {
     http.ClientReactorConfig {
         allow_http, allow_private_ips: true, max_idle_per_host: MOST_IDLE, max_idle_total: MOST_IDLE, idle_pool_timeout_ms: IDLE_MS, read_chunk_bytes: 262_144
     }
 }
 
-/// Requests that have a connection of their own.
+/// Requests that have a connection of their own. A service beside `http.Client` and not a client over two others: that made the
+/// compiler need 26 GB for the server instead of 16.
 pub shareable service OwnConnections {
     fn send(r: http.ClientRequest) -> http.ClientResponse fails { http.ClientError };
 }
@@ -27,15 +28,6 @@ pub shareable service OwnConnections {
 pub layer OwnConnections.Fetched: OwnConnections needs { http.Client } {
     fn send(r: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } { http.Client.execute(r)? }
 }
-
-/// An answer that is here already, and how far it was read.
-priv struct Received { body: Vec<u8>, at: u64 = 0 }
-
-/// The answers to large requests that somebody still reads, by the number in their handle.
-priv struct Answers { next: u32 = 0, open: Map<u32, Received> }
-
-priv fn new_answers() -> std.sync.Shared<std.sync.Mutex<Answers>> { std.sync.Shared.new_mutex(Answers { open: Map.new() }) }
-priv fn end_answers(move a: std.sync.Shared<std.sync.Mutex<Answers>>) { std.sync.Shared.release_mutex(move a) }
 
 /// Whether the request or its answer is larger than [[LARGE]]. An answer counts when a range says so.
 fn is_large(r: http.ClientRequest) -> bool {
@@ -48,52 +40,4 @@ fn is_large(r: http.ClientRequest) -> bool {
     let first: Option<u64> = try std.num.parse_u64(ends[0])
     let last: Option<u64> = try std.num.parse_u64(ends[1])
     first is .Some(a) && last is .Some(b) && b > a && b - a >= LARGE
-}
-
-/// How many answers somebody still reads.
-pub shareable service OpenAnswers { fn count() -> u64; }
-
-/// Sends requests that are [[is_large]] over [[OwnConnections]] and all others over the client below, which keeps its connections.
-pub layer Connections: http.Client, OpenAnswers needs { http.Client, OwnConnections } {
-    let cap: http.BodyMintCap = http.next_client_issuer()
-    let answers: std.sync.Shared<std.sync.Mutex<Answers>> = new_answers()
-    defer end_answers(move answers)
-
-    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
-        if !is_large(req) { return http.Client.open(req)? }
-        let http.ClientResponse { status, headers, body, .. } = OwnConnections.send(req)?
-        let slot = answers.with_mutex { mut a =>
-            while a.open.contains(a.next) { a.next = a.next.wrapping_add(1) }
-            let slot = a.next
-            a.next = slot.wrapping_add(1)
-            a.open.insert(slot, Received { body })
-            slot
-        }
-        http.OpenedResponse.new(status, headers, http.BodyHandle.mint(cap, slot, 1))
-    }
-    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
-        let .Some((slot, _)) = http.BodyHandle.parts(cap, handle) else { return http.Client.read_body(mut handle, max_bytes)? }
-        answers.with_mutex { mut a =>
-            let chunk = http.ClientBodyChunk { data: [], done: true }
-            let place: Option<u64> = try a.open.index_of(slot)
-            if place is .Some(i) {
-                a.open.with_value_mut(i, { mut w =>
-                    let n = std.num.min(max_bytes, w.body.len() - w.at)
-                    chunk = http.ClientBodyChunk { data: w.body[w.at..w.at + n].to_vec(), done: w.at + n == w.body.len() }
-                    w.at += n
-                })
-            }
-            chunk
-        }
-    }
-    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
-        if http.BodyHandle.parts(cap, handle) is .None {
-            http.Client.close_body(move handle)?
-            return
-        }
-        if http.BodyHandle.unpack(cap, move handle) is .Some((slot, _)) { answers.with_mutex { mut a => { let _ = a.open.remove(slot) } } }
-    }
-    fn count() -> u64 { answers.with_mutex { a => a.open.len() } }
-    /// Nothing here sends many at once.
-    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, max_in_flight) }
 }
