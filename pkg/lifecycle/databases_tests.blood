@@ -388,3 +388,89 @@ test "the store itself says which directories are the export's" {
         assert storage.Storage.list(.Hot, "")?.len() == 2
     } } } }
 }
+
+/// Cold storage has files of these tables, or nobody can tell.
+layer ColdFiles.Listed(tables: Vec<str>, known: bool): ColdFiles {
+    fn counting(database: Option<str>) -> Vec<str> fails { ColdUnknown } {
+        if !known { fail ColdUnknown { why: "the lists are not known yet" } }
+        let under = if database is .Some(d) { "$d/" } else { "" }
+        [t.clone() for t in tables if t.starts_with(under)]
+    }
+    fn names(_database: str) -> Vec<str> fails { ColdUnknown } { assert false; [] }
+    fn table(name: str) -> ColdTable fails { ColdUnknown } { assert false; no_cold_files(name) }
+    fn remove(_hold: compaction.Hold, _table: str, _keys: Vec<str>) -> ColdRemoved { assert false; .Done }
+}
+
+layer ColdApp(tables: Vec<str>, known: bool): server.Handler needs { compaction.OpenJobs, Store, Writers, compaction.FileLocks, Viewer, std.Log, std.sys.Clock, std.tasks.Tasks } {
+    fn routes(mut b: server.Routes) fails { server.RouteError } { routes(mut b)? }
+    fn handle(mut req: server.Request) -> server.Response { provide { ExportedTables.Off, ColdFiles.Listed(tables.clone(), known) } { handle(mut req, DeleteSettings {}) } }
+    fn handle_inline(mut _req: server.Request) -> server.Response { server.Response.empty(597) }
+}
+
+test "databases and measurements that are only in cold storage are listed" {
+    // `demo/cpu` is in both, also with files between its own in the listing. `old` has no directory, `left` has empty ones.
+    let files: Vec<str> = ["demo/cpu/a.parquet", "demo/.arc-database", "left/m/"]
+    let cold: Vec<str> = ["old/b", "demo/mem", "left/m", "demo/cpu", "old/a", "_schema/x", ".hid/x", "old/_x", "old/.y"]
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(disk(files)), Viewer.Open, server.Gate.Open, Writers.None, compaction.FileLocks.Live(""), std.sys.MemFs, std.sys.Random.Live, compaction.OpenJobs.None, ColdApp(cold, true) } {
+        assert ask("GET", "") == r#"200 {"databases":[{"name":"demo","measurement_count":2},{"name":"left","measurement_count":1},{"name":"old","measurement_count":2}],"count":3}"#
+        assert ask("GET", "/old") == r#"200 {"name":"old","measurement_count":2}"#
+        assert ask("GET", "/old/measurements") == r#"200 {"database":"old","measurements":[{"name":"a"},{"name":"b"}],"count":2}"#
+        assert ask("GET", "/demo/measurements") == r#"200 {"database":"demo","measurements":[{"name":"cpu"},{"name":"mem"}],"count":2}"#
+        assert ask("GET", "/left") == r#"200 {"name":"left","measurement_count":1}"# && ask("GET", "/left/measurements").starts_with("200 ")
+        assert ask("GET", "/ol/measurements").starts_with("404 ") && ask("GET", "/_schema").starts_with("404 ")
+        assert ask("POST", "", r#"{"name":"old"}"#) == r#"409 {"error":"Database 'old' already exists"}"#
+    }
+    // No file is here at all.
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(disk([])), Viewer.Open, server.Gate.Open, Writers.None, compaction.FileLocks.Live(""), std.sys.MemFs, std.sys.Random.Live, compaction.OpenJobs.None, ColdApp(["old/a"], true) } {
+        assert ask("GET", "") == r#"200 {"databases":[{"name":"old","measurement_count":1}],"count":1}"#
+    }
+    // What the Iceberg export keeps for itself is hidden there too.
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(disk(["a/cpu/x.parquet"])), Viewer.Open, server.Gate.Open, Writers.None, compaction.FileLocks.Live(""), std.sys.MemFs, std.sys.Random.Live, compaction.OpenJobs.None, ColdApp(["wh/m", "a/ice"], true) } {
+        provide { WithExport(storage.OwnDirs { space_prefix: "arc", warehouse: "wh" }) } { provide { ColdApp(["wh/m", "a/ice"], true) } {
+            assert ask("GET", "") == r#"200 {"databases":[{"name":"a","measurement_count":2}],"count":1}"#
+        } }
+        provide { WithExport(storage.OwnDirs { space_prefix: "arc", warehouse: "a/ice" }) } { provide { ColdApp(["wh/m", "a/ice"], true) } {
+            assert ask("GET", "/a") == r#"200 {"name":"a","measurement_count":1}"# && ask("GET", "").contains(r#"{"name":"a","measurement_count":1}"#)
+        } }
+    }
+}
+
+test "a tenant sees in cold storage only what it may read" {
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(disk([])), Viewer.Tenant, server.Gate.Open, Writers.None, compaction.FileLocks.Live(""), std.sys.MemFs, std.sys.Random.Live, compaction.OpenJobs.None, ColdApp(["demo/cpu", "demo/secrets", "other/cpu"], true) } {
+        assert ask("GET", "") == r#"200 {"databases":[{"name":"demo","measurement_count":1}],"count":1}"#
+        assert ask("GET", "/demo") == r#"200 {"name":"demo","measurement_count":1}"#
+        assert ask("GET", "/demo/measurements") == r#"200 {"database":"demo","measurements":[{"name":"cpu"}],"count":1}"#
+        for path in ["/other", "/other/measurements"] { assert ask("GET", path) == r#"403 {"error":"access denied: no read permission for database 'other'"}"# }
+    }
+}
+
+test "while nobody can tell what is in cold storage, no list looks complete" {
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(disk(["demo/cpu/a.parquet"])), Viewer.Open, server.Gate.Open, Writers.None, compaction.FileLocks.Live(""), std.sys.MemFs, std.sys.Random.Live, compaction.OpenJobs.None, ColdApp([], false) } {
+        for path in ["", "/demo", "/demo/measurements", "/none"] {
+            let r = send("GET", "/api/v1/databases$path", "", "")
+            assert r.status == 503 && r.headers.any({ h => h.name == "Retry-After" && h.value == "30" })
+        }
+        assert ask("GET", "") == r#"503 {"error":"Failed to list databases: the lists are not known yet; retry shortly"}"#
+    }
+}
+
+/// The only file of `demo/cpu` moves to cold storage while the files are listed.
+layer Store.Moving(moved: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Store needs { Store } {
+    fn list(_prefix: str, _deadline: u64) -> Vec<str> fails { StoreError } { moved.with_mutex { mut m => m.push("demo/cpu") }; [] }
+    ..
+}
+
+layer ColdFiles.Moved(moved: std.sync.Shared<std.sync.Mutex<Vec<str>>>): ColdFiles {
+    fn counting(_database: Option<str>) -> Vec<str> fails { ColdUnknown } { moved.with_mutex { m => m.clone() } }
+    fn names(_database: str) -> Vec<str> fails { ColdUnknown } { [] }
+    fn table(name: str) -> ColdTable fails { ColdUnknown } { no_cold_files(name) }
+    fn remove(_hold: compaction.Hold, _table: str, _keys: Vec<str>) -> ColdRemoved { .Done }
+}
+
+test "a file that moves to cold storage while the databases are listed is counted" {
+    let moved = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move moved)
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, Store.Fake(disk(["demo/cpu/a.parquet"])), Store.Moving(moved), ColdFiles.Moved(moved), Viewer.Open } {
+        assert list_databases(.All, request_deadline())? == [DatabaseInfo { name: "demo", measurement_count: 1, created_at: "" }]
+    }
+}
