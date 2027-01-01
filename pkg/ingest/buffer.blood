@@ -67,6 +67,8 @@ pub struct StoredFile {
     pub bytes: u64
     pub rows: u64
     pub sure: bool
+    /// From the first row of the buffer that it comes from until now. With more than one hour its own rows can be younger.
+    pub waited_ns: u64 = 0
 }
 
 /// Rows of one measurement that a flush could not store. They are gone unless the WAL has them.
@@ -304,6 +306,8 @@ priv struct Task {
     runs: Vec<Run>
     rows: u64
     cause: Cause
+    /// When its first rows came.
+    since: u64
 }
 
 /// A task that has not ended.
@@ -499,7 +503,7 @@ priv fn State.detach_as(mut s: State, key: str, cause: Cause, early: bool) -> Op
     s.note_handed(key, s.next_id, b.watchers)
     s.pending.insert(s.next_id, Pending { key: key.clone(), rows: b.rows, since: b.since, bytes: b.bytes, owners: std.mem.take(mut b.owners), folded: std.mem.take(mut b.folded), watchers: std.mem.take(mut b.watchers), early })
     s.stats.buffered_rows -= b.rows
-    .Some(Task { id: s.next_id, key: key.clone(), batches: std.mem.take(mut b.batches), runs: std.mem.take(mut b.runs), rows: b.rows, cause })
+    .Some(Task { id: s.next_id, key: key.clone(), batches: std.mem.take(mut b.batches), runs: std.mem.take(mut b.runs), rows: b.rows, cause, since: b.since })
 }
 
 /// How long the last flush of a measurement is remembered, and the longest interval between early ones.
@@ -648,9 +652,9 @@ priv fn names_of(key: str) -> (str, str) {
 /// Stores a task's rows and settles it.
 priv fn run_task(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, move t: Task)
     needs { FlushStore, Schemas, storage.NameTime, std.sys.Clock, FlushEvents, wal.Wal, std.tasks.Tasks, std.Log } {
-    let Task { id, key, batches, runs, rows, cause } = move t
+    let Task { id, key, batches, runs, rows, cause, since } = move t
     let (db, measurement) = names_of(key)
-    let out = store(state, l, o, db, measurement, move batches, runs)
+    let out = store(state, l, o, db, measurement, move batches, runs, since)
     if !out.error.is_empty() {
         FlushEvents.lost(LostRows {
             database: move db, measurement: move measurement, rows: rows - out.stored,
@@ -748,7 +752,7 @@ pub fn PreparedFiles.next(mut p: PreparedFiles) -> Option<PreparedFile> needs { 
 
 /// Every row that the log has is settled when this returns. The marks of stored files wait for each other,
 /// because each call waits for a sync: until then the intents protect these files.
-priv fn store(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, db: str, measurement: str, move batches: Vec<Batch>, runs: [Run]) -> Outcome
+priv fn store(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, db: str, measurement: str, move batches: Vec<Batch>, runs: [Run], since: u64) -> Outcome
     needs { FlushStore, Schemas, storage.NameTime, std.sys.Clock, FlushEvents, wal.Wal, std.tasks.Tasks, std.Log } {
     let out = Outcome {}
     let logged = runs.any({ r => r.token.is_some() })
@@ -791,6 +795,7 @@ priv fn store(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: Buffe
         FlushEvents.stored(StoredFile {
             database: db.clone(), measurement: measurement.clone(), hour: f.hour, key: path.clone(),
             bytes: f.bytes.len(), rows: f.rows, sure: failed.is_empty(),
+            waited_ns: std.sys.Clock.now().saturating_sub(since),
         })
         // Outside the time limit, so that the columns are noted even when nothing may wait any more.
         Schemas.written(db, measurement, path, columns, failed.is_empty())
@@ -1351,16 +1356,19 @@ priv fn declare_types(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, 
     loop {
         let now = std.sync.wait_clock_ns()
         let ns = std.num.min(end - std.num.min(now, end), l.file_ns.to_u64()).to_i64()
-        let e: NativeError = try {
-            with_timeout(std.time.Duration { ns }) { let _ = Schemas.declare(database, measurement, columns, true)? }
-            return
-        } catch {
-            std.tasks.Timeout { .. } => .Retry { why: "the field schema was not written in time" },
-            e => e.clone(),
-        }
+        let why: std.sync.Shared<std.sync.Mutex<Option<NativeError>>> = std.sync.Shared.new_mutex(.None)
+        defer why.release_mutex()
+        let timed = try { with_timeout(std.time.Duration { ns }) { note_declaration(why, database, measurement, columns) } }
+        let e: NativeError = if timed is .Err { .Retry { why: "the field schema was not written in time" } } else { why.with_mutex({ mut w => w.clone() }) ?? return }
         // A flush of other columns writes the file now.
         if !(e is .Busy) || std.sync.wait_clock_ns() >= end || (try std.tasks.sleep(std.time.Duration { ns: 10_000_000 })) is .Err { fail e.clone() }
     }
+}
+
+/// Leaves in `why` the reason when the columns are not declared. Blood 0.0.28 does not build a `with_timeout` that gives the
+/// error itself when a layer below [[Schemas]] needs storage and the log.
+priv fn note_declaration(why: std.sync.Shared<std.sync.Mutex<Option<NativeError>>>, database: str, measurement: str, columns: [SchemaColumn]) needs { Schemas } {
+    if (try Schemas.declare(database, measurement, columns, true)) is .Err(e) { why.with_mutex { mut w => w = .Some(e.clone()) } }
 }
 
 priv fn write_rows(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, wake: std.sync.Channel<()>, database: str, measurement: str, move batch: Batch, import: Option<u64>, logged: bool)
