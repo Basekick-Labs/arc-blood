@@ -135,8 +135,8 @@ def finish(kind, r, again):
         if status == 200 and b'"skipped_reason"' in body: status = 503
         if status == 200 or (kind == 'base' and status == 404 and again): confirmed[kind] = True; return True
         if status == 0: return False
-        # DuckDB got no answer from the store at any try. A file that is not there is another error.
-        if far and status == 500 and b'Failed to find affected files' in body and b'Server returned nothing' in body: status = 503
+        # DuckDB got no answer from the store at any try, or a part of one. A file that is not there is another error.
+        if far and status == 500 and b'Failed to find affected files' in body and lossy_store.no_answer(body.decode(errors='replace')): status = 503
         # The same for a file of a database. It can be gone all the same, and with the last one the database.
         if far and kind == 'base' and status == 500 and only_cut(body):
             cut += 1; stats['cut'] += 1; again = True
@@ -238,7 +238,7 @@ try:
     live.terminate(); assert live.wait(40) == 0
     # A delete in the store takes too long to be over before the kill.
     assert ROUNDS < 8 or (stats['open_jobs'] and stats['in_the_middle'] and (far or stats['confirmed_before_the_kill'])), ('the kills missed', stats)
-    if far: print('the proxy lost %d answers, %d of them to writes, and %d requests' % (far.proxy.lost, far.proxy.lost_writes, far.proxy.dropped)); assert far.proxy.lost_writes
+    if far: print(far.proxy.summary()); assert far.proxy.lost_writes
     print('ok rounds=%d seed=%d kept=%d %s' % (ROUNDS, SEED, sum(keep.values()), stats))
 except BaseException:
     print('FAILED seed=%d, files in %s, confirmed %s' % (SEED, root, confirmed), *trace, sep='\n  ', file=sys.stderr); raise
