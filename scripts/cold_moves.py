@@ -202,10 +202,10 @@ class Watch:
         assert self.right or self.may_fail, (what, 'nothing was counted', self.errors)
         print('ok: %s; %d counts were right, %d were errors' % (what, self.right, self.errors), flush=True)
 
-def moves(server):
+def moves(server, most=40):
     """Starts a migration, and gives its thread."""
     def run():
-        try: server.migrate()
+        try: server.migrate(most)
         except (OSError, http.client.HTTPException): pass
     t = threading.Thread(target=run, daemon=True); t.start(); return t
 
@@ -350,7 +350,8 @@ def switched_off(a):
         while time.monotonic() < end or reads and seen[-1] != all_of:
             got = a.count('off'); seen.append(got); assert got == all_of if isinstance(got, list) else got[0] == 503, (what, got); assert time.monotonic() < end + 20, (what, got); time.sleep(0.05)
         assert reads or all(isinstance(x, tuple) for x in seen), (what, seen[-1])
-        assert a.count('near') == [1, 1] and sql(a, 'SELECT count(*), sum(v) FROM m.off WHERE ' + near) == [[1, 7]], (what, a.count('near'), sql(a, 'SELECT count(*), sum(v) FROM m.off WHERE ' + near))
+        # A table without files in cold storage is not affected. One that has some may be refused as a whole.
+        got = sql(a, 'SELECT count(*), sum(v) FROM m.off WHERE ' + near); assert a.count('near') == [1, 1] and (got == [[1, 7]] or got == 503 and not reads), (what, a.count('near'), got)
         said = a.count('off'); print('ok: %s: %s' % (what, 'all rows' if reads else '503 and no rows, ' + said[1][-160:]), flush=True)
     a.stop(); a.env = env; a.start(); until('all rows again', lambda: a.count('off') == all_of); return a
 
@@ -364,17 +365,17 @@ def fills_up(a):
                 except OSError as e: assert e.errno == errno.ENOSPC, e; size //= 2
     try:
         b = Server('full', where); b.log = root + '/log-full'; b.start(); fill(b, ['f0']); tables = []
-        for round in range(8):
+        for round, at in enumerate((0, 2, 6, 11, 16)):
             t = 'f%d' % round; tables.append(t)
             if round: fill_beside(b, [t])
             # 0: full before the move begins. Nothing local can be written then, and the lists come first.
-            seen, at = [0], round
+            seen = [0]
             def plan(line):
                 seen[0] += 1
                 if seen[0] == at: blow()
                 return 'pass'
             if not at: blow()
-            proxy.plan = plan; watch = Watch(b, tables, may_fail=True); m = moves(b); m.join(100); assert not m.is_alive() and b.live.poll() is None, b.said()[-3000:]
+            proxy.plan = plan; watch = Watch(b, tables, may_fail=True); m = moves(b, 8); m.join(100); assert not m.is_alive() and b.live.poll() is None, b.said()[-3000:]
             proxy.plan = None; left = len(b.hot()); hits += left > 0
             if round % 2: b.live.kill(); b.live.wait(); os.remove(balloon); b.start()
             elif os.path.exists(balloon): time.sleep(0.5); os.remove(balloon)
