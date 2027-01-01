@@ -1034,3 +1034,17 @@ int32_t arc_duck_list_entries(uint64_t h, uint32_t at, uint64_t *starts, size_t 
     }
     return 0;
 }
+
+/* Only for an experiment, not for a merge: a thread from before main that sleeps and does nothing else. */
+#if defined(__linux__)
+#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
+static void *sleeper(void *x) { for (;;) usleep(100000); return x; }
+__attribute__((constructor)) static void sleeper_start(void) {
+    pthread_t t; sigset_t all, old;
+    sigfillset(&all); pthread_sigmask(SIG_SETMASK, &all, &old);
+    if (!pthread_create(&t, NULL, sleeper, NULL)) pthread_detach(t);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+}
+#endif
