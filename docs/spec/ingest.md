@@ -126,6 +126,15 @@ With `BufferOptions.log` (`wal.enabled`), a batch is appended after every check 
 - **Rows keep their place**: a buffer knows for each row which entry it came from. A flush names the rows of each hour file as ranges of their entries.
 - **Order for one file**: `record_intent(path, size, rows)`, store the file, `mark_flushed(rows)`; or `flush_failed(rows)` when the store call failed or did not answer, and for rows of files that were not tried. The marks of a flush are written together at its end, because each call waits for a sync; until then the intents protect its files. Every row is settled once.
 - **Refused after the append** (server stopping, database being deleted, changing columns): the entries are retracted.
+- **A closed database** takes no rows, in any spelling (`Buffer.seal`). Each case answers 503 before anything is kept:
+
+  | Why | Text | `Retry-After` |
+  |---|---|---|
+  | being deleted | `Write rejected (database is being deleted): nothing was written; send it again in a moment` | 1 |
+  | being restored | `Write rejected (database is being restored): nothing was written; send it again in a moment` | 5 |
+  | a restore was begun and could not be finished (`Buffer.keep_sealed`) | `Write rejected (a restore of the database is not finished; restart the server): nothing was written; send it again after that` | 60 |
+
+  The last one stays until the server is started again. Its schema files stay held too, so no rebuild writes one. The log has an error with the name of the database, and `/health` has `closed_databases` with the number of such databases and the reason. It has no names, because it needs no login. The field is absent while there are none.
 - **The log does not take a batch**: with `wal.ack_mode` `durable` the write is refused, 503 with `Retry-After: 5`, and entries of the same batch are retracted. When measurements before it in the request are buffered already, the answer is the 500 of a write that stopped part-way, which names them; sending the whole request again stores them twice. A row that is too large for an entry, about 100 MiB, is refused with 400. With `queued` it is accepted and only in memory until its flush; counted and logged. Low disk space refuses in both modes.
 - An intent that cannot be written does not stop the flush: the file is then marked at once, and a crash in between stores its rows twice.
 - **A store on S3**: a file goes up as an upload with several requests, also a small one, because only that can be ended. An upload whose answer was lost could still appear after recovery has looked for the file and stored its rows again. So recovery ends all uploads to the name first (`settle`), and then looks. The same happens before a schema anchor is read and written, so that an older one cannot take the place of a newer one. A local store is written as before.
