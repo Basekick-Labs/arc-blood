@@ -5,12 +5,28 @@ test "the table of a prefix, and the directories that are no data" {
     let .Some(t) = plain.target("db/cpu/") else { assert false; return }
     assert t.dir == "arc_db.db/cpu" && t.ident.space == "arc_db" && t.ident.table == "cpu"
     for wrong in ["", "db/", "db/cpu", "db//", "/cpu/", "db/cpu/2026/"] { assert plain.target(wrong).is_none() }
-    assert plain.is_ours("arc_db.db") && !plain.is_ours("arc_db") && !plain.is_ours("xarc_db.db") && !plain.is_ours("db")
+    let o = plain.own(false)
+    assert o.hides("arc_db.db") && !o.hides("arc_db") && !o.hides("xarc_db.db") && !o.hides("db")
     let wh = Tables { warehouse: "wh", space_prefix: "x" }
     assert (wh.target("db/cpu/") is .Some(t)) && t.dir == "wh/x_db.db/cpu"
-    assert wh.is_ours("wh") && wh.is_ours("x_a.db") && !wh.is_ours("wh-other") && !wh.is_ours("w") && !wh.is_ours("arc_a.db")
-    let deep = Tables { warehouse: "a/b/wh" }
-    assert !deep.is_ours("a") && deep.is_ours("a/b") && !deep.is_ours("a/bc") && !deep.is_ours("a/c")
+    let o = wh.own(false)
+    assert o.hides("wh") && o.hides("x_a.db") && !o.hides("wh-other") && !o.hides("WH") && wh.own(true).hides("WH") && !o.hides("arc_a.db")
+}
+
+test "the comparison leaves out the directories of the export" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+    } {
+        iceberg.create_catalog()?
+        for d in ["a/b", "a/bc", "données/m", "données-2/m", "prod/m", "WH/m", "wh/arc_a.db", "arc_a.db/cpu", "${storage.encoded_space(["arc_a.b"])}.db/cpu"] { storage.Storage.write(.Hot, "$d/x", b"1")? }
+        for (warehouse, want) in [("", "WH/m/ a/b/ a/bc/ données-2/m/ données/m/ prod/m/ wh/arc_a.db/"), ("wh", "WH/m/ a/b/ a/bc/ données-2/m/ données/m/ prod/m/"),
+            ("a/b/c", "WH/m/ a/bc/ données-2/m/ données/m/ prod/m/ wh/arc_a.db/"), ("données", "WH/m/ a/b/ a/bc/ données-2/m/ prod/m/ wh/arc_a.db/")] {
+            provide { Queue.Live(std.time.millis(0), std.time.millis(300_000)) } {
+                let _ = compare_all(Tables { warehouse: "$warehouse" })?
+                assert std.text.join([t.table.clone() for t in Queue.states()], " ") == want
+            }
+        }
+    }
 }
 
 priv fn save(key: str, time: i64) needs { storage.Storage } fails { storage.Error, parquet.Writer.Error } { storage.Storage.write(.Hot, key, rows([time], "v", false)?)? }
@@ -224,5 +240,55 @@ test "a timed comparison and a pause do not wait for the time between two flushe
             while !Queue.states().any({ t => t.table == "new/a/" }) { assert std.sys.Clock.now() - start < 20_000_000_000 }
             timer.cancel()
         }
+    }
+}
+
+/// The catalog does not say whether it has an entry of an old Go Arc.
+priv layer NoOldRows(): sql.Db needs { sql.Db } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, q: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if q.starts_with("SELECT metadata_location") && params.any({ p => p is .Text(t) && t == "é_v.w" }) { fail sql.Error.Connection }
+        sql.Db.run(tx, kind, q, params, stmt_id)?
+    }
+    ..
+}
+
+test "a database with a dot in its name has the encoded namespace, as in Go" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, Queue.Live(std.time.millis(0), std.time.millis(300_000)), Chores.Live,
+    } {
+        iceberg.create_catalog()?
+        let s = Tables {}
+        let space = r#"__iceberg_namespace_v1__:["arc_a.b"]"#
+        for m in ["cpu", "old"] { put_file("a.b/$m/2026/01/01/00/x.parquet")? }
+        // From an old Go Arc: one of this database, and one that can be of an edge.
+        for (sp, t) in [("arc_a.b", "old"), ("arc_edge.prod", "cpu")] { let _ = sql.exec("INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name, metadata_location) VALUES ('arc', ?, ?, 'file:///data/x')", [sql.text(sp), sql.text(t)])? }
+        assert compare_all(s)? == 2 && work_all(s) == 2
+        assert ["${t.space} ${t.table}" for t in iceberg.catalog_tables()?] == ["$space cpu", "arc_a.b old", "arc_edge.prod cpu"]
+        assert storage.Storage.exists(.Hot, "$space.db/cpu/metadata/version-hint.text")? && storage.Storage.list(.Hot, "arc_a.b.db/")?.is_empty()
+        let all = Queue.states()
+        assert all[0].health == .Good && all[1].health == .Failing && all[1].why.contains("`arc_a.b`.`old`") && all[1].why.contains(space)
+        // The way back from the row: the table of a measurement without files is looked at again.
+        std.sys.Fs.remove_tree("/data/a.b/cpu")?
+        assert s.in_catalog()? == ["a.b/cpu/"]
+        // The same with a refused one: it is forgotten, and the old entry stays.
+        std.sys.Fs.remove_tree("/data/a.b/old")?
+        // So that it does not wait because of the failure.
+        assert Queue.pause(std.time.millis(0))
+        Queue.resume([])
+        let _ = work_all(s)
+        assert [t.table.clone() for t in Queue.states()] == ["a.b/cpu/"] && iceberg.catalog_tables()?.len() == 3
+        // Another prefix and a warehouse, and a table that Go Arc has renamed: its files are elsewhere.
+        let s = Tables { space_prefix: "é", warehouse: "wh" }
+        for m in ["new", "old", "renamed"] { put_file("x.y/$m/2026/01/01/00/x.parquet")? }
+        for (sp, t) in [("é_x.y", "old"), (r#"__iceberg_namespace_v1__:["é_x.y"]"#, "renamed")] { let _ = sql.exec("INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name, metadata_location) VALUES ('arc', ?, ?, 'file:///data/wh/x_y.db/renamed/metadata/v1.metadata.json')", [sql.text(sp), sql.text(t)])? }
+        let _ = (compare_all(s)?, work_all(s))
+        assert ["${t.table} ${t.health == .Good}" for t in Queue.states() if t.table.starts_with("x.y/")] == ["x.y/new/ true", "x.y/old/ false", "x.y/renamed/ false"]
+        assert storage.Storage.exists(.Hot, r#"wh/__iceberg_namespace_v1__:["é_x.y"].db/new/metadata/version-hint.text"#)?
+        // When the catalog does not answer that question, no second table is made.
+        put_file("v.w/m/2026/01/01/00/x.parquet")?
+        Queue.changed("v.w/m/", true)
+        provide { NoOldRows() } { assert work_once(s, false) }
+        assert Queue.states().any({ t => t.table == "v.w/m/" && t.health == .Failing }) && storage.Storage.list(.Hot, r#"wh/__iceberg_namespace_v1__:["é_v.w"].db/"#)?.is_empty()
     }
 }

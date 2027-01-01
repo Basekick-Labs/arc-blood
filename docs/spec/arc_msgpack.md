@@ -50,7 +50,7 @@ The first match answers. Nothing is written unless the row says so.
 | 18 | buffer closing / schema churn | 503 `Write rejected (server shutting down): ` / `Write rejected (schema churn): ` + error **[R]** |
 | 19 | any other write error | 500 `Failed to write records: ` + error **[R]** |
 | 20 | some points dropped, the rest written | 400 partial write, suffix ` the other points were written` **[O]** |
-| 21 | visible wait requested | 204 with `X-Arc-Visible: true` **[O]**; 202 or 500, wait_visible.go:243 **[R]** |
+| 21 | visible wait requested | 204 with `X-Arc-Visible: true`, 202 or 500 **[O]**, see [ingest.md](ingest.md), section 4b |
 | 22 | success | 204, empty body **[O]** |
 
 Every body is `{"error": ...}` except 15 and 21. Consequences worth a test:
@@ -281,7 +281,6 @@ Open: the admission budget.
 1. Framing walker and value decoder. Done.
 2. Columnar items, rows, arrays, batches, drops, name filter, both row readers. Done, without a route.
 3. The write route, `/spec` and `/stats`, with gzip and zstd. Done. Until later slices:
-   - `x-arc-wait: visible` always gets the 403 of a server that has the feature turned off, because the server does not start with `ingest.wait_visible_enabled` on yet.
    - No name is reserved for the Iceberg warehouse. Metrics are not counted.
 4. A reader from columnar bodies straight into typed columns, which also decides hits and misses as Go does. Done.
 5. Replaying entries of the WAL. Done: `ReplayBuffer.ToBuffer` puts them into the buffer that all writes share. `ingest` writes the entries of all formats. The server does not open a log yet.

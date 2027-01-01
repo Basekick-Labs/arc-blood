@@ -99,7 +99,7 @@ A database exists if `<db>/.arc-database` exists or it holds at least one file (
 - A bucket that does not exist yet reads as empty, except for the full file listing in the list call.
 - The local backend's listing leaves out dot-named files; the object stores return them, so there a database holding only `db/.foo` exists.
 - The list checks databases that hold no file 16 at a time (2087).
-- Iceberg: directories of the warehouse are hidden from every listing, and a database named after one is refused (68-125). Not in slice 1: the port has no Iceberg export yet. On a store that Go Arc exported to, the port lists the warehouse as databases until then.
+- Iceberg: directories of the warehouse are hidden from every listing, and a database named after one is refused (68-125). `Store.own` says which these are, see "Names that are not data" in `iceberg.md`. Nothing is hidden until the server sets the names: then also on a store that Go Arc exported to, whether the export is on or off.
 - **Quirk:** a file lying directly in a database directory counts as a measurement in the list, not in `/measurements`. [run]
 - **Quirk, the list counts files, get and measurements count directories.** After every `cpu` file is deleted its empty directories remain: `/databases/demo/measurements` still lists `cpu` (count 2) while `/databases` says `measurement_count` 1. [run]
 - A database without a marker disappears when its last file goes, even if directories remain. [run]
@@ -197,16 +197,16 @@ A file too wide for the shared memory limit goes to a private one-thread DuckDB 
 
 **Differences** of the port (`pkg/lifecycle/delete_request.blood`, `delete_scan.blood`):
 
-- A delete concerns exactly the rows that a query with the same condition returns. So the port plans the condition as a query of the measurement (`query.over_files`) and runs one statement over the whole table: with the schema anchor, each column with the type it has in the table, NULL where a file lacks it, the measurement's name as a qualifier, and a bare time word (`current_date` and so on) as a column if the table has one.
+- A delete concerns exactly the rows that a query with the same condition returns. So the port plans the condition as a query of the measurement (`query.over_files`) and runs one statement over the files of that query: with the schema anchor, each column with the type it has in the table, NULL where a file lacks it, the measurement's name as a qualifier, and a bare time word (`current_date` and so on) as a column if the table has one.
   - A clause that fits single files but not the table is a 400. One that fits neither matches nothing, as in 4.2.
   - A measurement whose name no query can use, such as `café` or `a..b`, is a 400. A clause that a query could not have (one with `read_parquet` in it, also in a text), or that reads another measurement, a file or a setting, is a 400. Functions such as `range(3)` and lists of values are fine.
   - A table with a real column named `filename` or `file_row_number` is a 400: DuckDB uses these names to say where a row is. So is a clause with `file_index`, unless the table has such a column: the number of a file is another one in each statement.
   - A file whose name starts with a dot, or which no key can address, stops the delete when it ends with `.parquet`: queries read it. Go leaves it out.
   - A file named `.PARQUET` in capitals is left out, because queries do not read it. Go deletes from it.
-- It does not leave out files by the time in their path (`delete.time_pruning`). When it is set to `true`, the start says that it has no effect. With `true`, the default, the port reads files that Go skips, so that:
-  - a broken file outside the time range stops the delete here, and not in Go;
-  - a row in the range counts although its file is in the directory of another time;
-  - a column that only skipped files have still counts as known, so `extra IS NULL AND time < ...` matches here, and nothing in Go.
+- It reads the files that a query with the same WHERE reads, chosen once by the same function (`query.chosen_files`) for the count and the removal. That is every file of the table, or with a schema anchor and a lower time bound those whose directory can hold such a time. The files that are read decide the type of a column that has several, and so which rows match. `delete.time_pruning` does not matter, and when it is set to `true`, the start says that it has no effect. Go's own choice is another one, so that:
+  - without a lower bound or an anchor, a broken file outside the time range stops the delete here, and not in Go;
+  - also then, a row in the range counts although its file is in the directory of another time. With both, such a row is left alone, because the query does not return it;
+  - a column that only files outside the range have still counts as known when the anchor has it, so `extra IS NULL AND time < ...` matches here, and nothing in Go.
 - A directory whose name is not UTF-8 stops the delete.
 - A running count ends at once when the client leaves, but at a stop of the server only when the time for running requests is over.
 - Letters outside of ASCII next to a keyword: Go refuses `xſet = 1`, because its patterns read `ſ` as `s`, and the port refuses `set` followed by the Kelvin sign. DuckDB reads each as one ordinary name.
@@ -220,7 +220,7 @@ The rows removed are exactly those that a query with the same condition returns,
 
 1. End the jobs of an earlier compaction or delete of the measurement, waiting up to 30 s for queries that still read their files. Then lock its files. When a job is there now, because it ran until the lock was free, unlock them and do this once more in what is left of the 30 s. When a job is left or the lock is taken: 503 with `Retry-After`.
 2. Store the rows of the database that are in the buffer. **A delete covers every row whose write was answered before the delete arrived.** A row written meanwhile may stay. When they cannot be stored within 30 s, or a crash could still bring them back from the write-ahead log: 503, and nothing is deleted.
-3. Count over all files, and check the limits. Then find the rows once more, in one statement, on a DuckDB instance of its own with half of the memory. The limit counts these rows too. Until here no file has changed.
+3. Count over the files that a query with this clause reads, and check the limits. Then find the rows once more, in one statement, on a DuckDB instance of its own with half of the memory. The limit counts these rows too. Until here no file has changed.
 4. Delete the files in which every row matches, all at once for queries. That waits up to 1 s for queries that read them. When one still does, these files are replaced like the others.
 5. For each other file with such rows: write the others to `compaction.temp_directory`, in their order and with the column types of that file, and let compaction put the new file in the place of the old one (`docs/spec/compaction.md`). Its name is `<name without _rewrite_N>_rewrite_<N>.parquet`, where N is the time in ns, and always higher than the last one.
 6. Remove the old files, now if no query reads them, or else in the background. Queries leave them out from the moment the new file counts.
@@ -298,7 +298,7 @@ Execute takes `{dry_run, confirm}`: 400 `Confirmation required for retention pol
 
 The calls mirror retention, with `Continuous query not found`, `Invalid query ID`, `Continuous query deleted successfully` and `{"executions":[...],"query_id":2}`. Differences:
 
-- Go Arc also refuses a database that is a directory of the Iceberg warehouse (`continuous_query.go:458`). The port has no Iceberg export yet and accepts it.
+- A database that is a directory of the Iceberg warehouse is refused, as in Go Arc (`continuous_query.go:458`), when the query is defined and when it runs. So is a destination measurement in which the warehouse lies; Go stores those rows, and nobody ever sees them **[diff]**. A change of only one of the two names is not checked until the run.
 - `tag_columns` is JSON in the table. A damaged value counts as none.
 - GET list takes `database` and `is_active` (anything but `true` means false). None: `null`. [run]
 - **`is_active` defaults to true.** `retention_days` and `delete_source_after_days` are stored; no code read here uses them.

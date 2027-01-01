@@ -181,7 +181,7 @@ def unfed_metrics(src):
         at = m[1] if (m := re.search(r'"(arc_[a-z0-9_]+)', line)) else at
         for name in re.findall(r"\b[A-Z][A-Z0-9_]{3,}\b", line):
             family.setdefault(name, at)
-    others += "\n".join(re.findall(r"Metrics\.(?:add|set)\((\w+)", own))
+    others += "\n".join(re.findall(r"(?:Metrics\.(?:add|set)\(|raise\(cells\[)(\w+)", own))
     fed = {n for n in re.findall(r"(?m)^pub const ([A-Z0-9_]+):", own) if re.search(rf"\b{n}\b", others)}
     names = {family[n] for n in family} - {family[n] for n in fed if n in family}
     out = {n: f for n, f in family.items() if f in names}
@@ -494,7 +494,9 @@ def main():
         tried = try_settings(str(Path(a.bin).resolve()), a.port, [s for s in settings if not unplanned(s[0]) and re.search(a.settings, s[0])], tried)
     result["settings"] = [(k, unit, tried.get(k, ["not tried"])[0], read.get(k, "")) for k, _, _, unit in settings if not unplanned(k)]
 
-    result["no_effect"] = sorted(k for k, (did, text) in tried.items() if did == "named" and re.search(r"no effect|this port", text))
+    # Some are named only for the value that the port cannot do, and that can be the default, which is not tried.
+    named = re.search(r"const WITHOUT_EFFECT.*?\n\]", port["pkg/arc_config/load.blood"], re.S)
+    result["no_effect"] = sorted({k for k, (did, text) in tried.items() if did == "named" and re.search(r"no effect|this port", text)} | set(re.findall(r'(?m)^ +\("([^"]+)"', named[0])))
 
     gh, ph = headers_of(go), headers_of(port)
     lower = "\n".join(port.values()).lower()
@@ -542,7 +544,7 @@ def parent(key):
     """The setting that switches off what `key` belongs to, when that one cannot be used."""
     for rx, on in [
         (r"iceberg\.", "iceberg.enabled"), (r"storage\.(azure|gcs)_", "storage.backend"), (r"tiered_storage\.cold\.(azure|gcs|s3)_", "tiered_storage.cold.enabled"), (r"tiered_storage\.migration_", "tiered_storage.enabled"),
-        (r"query\.fresh_flush_", "query.fresh_flush_enabled"), (r"query\.s3_cache_", "query.enable_s3_cache"), (r"ingest\.write_admission_", "ingest.max_write_bytes_in_flight"),
+        (r"query\.fresh_flush_", "query.fresh_flush_enabled"), (r"query\.s3_cache_", "query.enable_s3_cache"), (r"ingest\.write_admission_", "ingest.max_write_bytes_in_flight"), (r"ingest\.wait_visible_", "ingest.wait_visible_enabled"),
     ]:
         if re.match(rx, key) and key != on:
             return on
@@ -550,7 +552,7 @@ def parent(key):
 
 
 # The port checks or shows these and does nothing else with them. Found by reading; no search can tell.
-ONLY_CHECKED = ["ingest.wait_visible_min_interval_ms", "tiered_storage.cold.backend", "tiered_storage.cold.enabled", "tiered_storage.default_hot_max_age_days", "tiered_storage.migration_timeout"]
+ONLY_CHECKED = ["tiered_storage.cold.backend", "tiered_storage.cold.enabled", "tiered_storage.default_hot_max_age_days", "tiered_storage.migration_timeout"]
 # These are on by default, so the start always says it.
 ALWAYS_SAID = ["continuous_query.enabled"]
 # Routes that are there and only answer 501.

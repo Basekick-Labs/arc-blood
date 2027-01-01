@@ -24,7 +24,8 @@ pub service Writes {
     fn decimals() -> ingest.DecimalColumns;
     /// Writes the parts and answers for them: 204, unless a row was refused or a point dropped.
     /// `drops` were left out before; one can have 0 points, which do not count.
-    fn write(database: str, move parts: Parts, move drops: Vec<ingest.Drop>) -> ingest.Written;
+    /// `turn`: whether the request waits until they are stored.
+    fn write(database: str, move parts: Parts, move drops: Vec<ingest.Drop>, mut turn: ingest.Turn) -> ingest.Written;
     /// Logs drops of a request that has nothing left to write.
     fn log_drops(database: str, drops: [ingest.Drop]);
     /// `buffer` in the answer of the stats route: a JSON object.
@@ -32,13 +33,13 @@ pub service Writes {
 }
 
 /// [[Writes]] into the write buffer that all formats share.
-pub layer Writes.ToBuffer: Writes needs { ingest.Buffer, ingest.WriteRoom, ingest.WriteStop, ingest.Schemas, ingest.WriteCheck, std.Log } {
+pub layer Writes.ToBuffer: Writes needs { ingest.Buffer, ingest.WriteRoom, ingest.WriteStop, ingest.Waiting, ingest.Schemas, ingest.WriteCheck, std.Log } {
     fn may_write(caller: server.Caller, database: str, measurement: str) -> bool { ingest.WriteCheck.may_write(caller, database, measurement) }
     fn admit(room: u64, raw: [u8], cap: u64, cancel: server.Cancel) -> Option<ingest.Written> { ingest.take_room(room, PROTOCOL, raw, cap, cancel) }
     fn spelling(database: str, measurement: str, folded: str) -> Option<str> { ingest.Schemas.spelling(database, measurement, folded) }
     fn decimals() -> ingest.DecimalColumns { ingest.Schemas.decimals() }
 
-    fn write(database: str, move parts: Parts, move drops: Vec<ingest.Drop>) -> ingest.Written {
+    fn write(database: str, move parts: Parts, move drops: Vec<ingest.Drop>, mut turn: ingest.Turn) -> ingest.Written {
         let Parts { parts: list, late } = move parts
         if ingest.license_refusal(PROTOCOL) is .Some(w) { return move w }
         let entries: Vec<ingest.Entry> = Vec.with_capacity(list.len())
@@ -52,7 +53,7 @@ pub layer Writes.ToBuffer: Writes needs { ingest.Buffer, ingest.WriteRoom, inges
             drops.clear()
             late.clear()
         }
-        ingest.write_entries(PROTOCOL, database, move entries, move drops, move late)
+        ingest.write_entries_in_turn(PROTOCOL, database, move entries, move drops, move late, mut turn)
     }
 
     fn log_drops(database: str, drops: [ingest.Drop]) { ingest.log_drops(PROTOCOL, database, drops) }
@@ -82,21 +83,23 @@ pub service MessagePack {
 }
 
 /// `max_payload` is `server.max_payload_size` in bytes.
-pub layer MessagePack.Live(max_payload: u64): MessagePack needs { Decoding, Writes, ingest.WriteRoom, arc_metrics.Metrics, std.sys.Clock, std.sys.Random, std.Log } {
+pub layer MessagePack.Live(max_payload: u64): MessagePack needs { Decoding, Writes, ingest.WriteRoom, ingest.Waiting, arc_metrics.Metrics, std.sys.Clock, std.sys.Random, std.Log } {
     fn handle(mut req: server.Request) -> server.Response { handle(mut req, max_payload) }
 }
 
 /// `max_payload` is `server.max_payload_size`: also the most that a compressed body may decompress to, if
 /// there is memory for it.
 fn handle(mut req: server.Request, max_payload: u64) -> server.Response
-    needs { Decoding, Writes, ingest.WriteRoom, arc_metrics.Metrics, std.sys.Clock, std.sys.Random, std.Log } {
+    needs { Decoding, Writes, ingest.WriteRoom, ingest.Waiting, arc_metrics.Metrics, std.sys.Clock, std.sys.Random, std.Log } {
     match req.route_id {
         WRITE => {
             let id = Decoding.open()
             defer Decoding.close(id)
             let room = ingest.WriteRoom.open()
             defer ingest.WriteRoom.close(room)
-            write(mut req, id, room, max_payload) catch { e => return move e.response }
+            let turn = ingest.Turn.none()
+            let r = write(mut req, id, room, max_payload, mut turn) catch { e => move e.response }
+            ingest.Waiting.end(mut req, move turn, move r)
         }
         STATS => server.Response.json(200, "{\"buffer\":${Writes.buffer_stats()},\"decoder\":${stats_json(Decoding.stats())}}")
         SPEC => server.Response.json(200, SPEC_DOCUMENT)
@@ -110,13 +113,11 @@ priv struct Refused { response: server.Response }
 priv fn refused(status: u16, message: str) -> Refused { Refused { response: server.Response.error(status, message) } }
 
 /// The checks are in Go Arc's order (docs/spec/arc_msgpack.md, section 2).
-priv fn write(mut req: server.Request, id: u64, room: u64, max_payload: u64) -> server.Response
-    needs { Decoding, Writes, ingest.WriteRoom, arc_metrics.Metrics, std.sys.Clock, std.sys.Random, std.Log } fails { Refused } {
-    if req.header("x-arc-wait") is .Some(wait) && !wait.is_empty() {
-        if !std.text.eq_ignore_ascii_case(wait, "visible") {
-            fail refused(400, "invalid x-arc-wait value: the only value is \"visible\"; nothing was written")
-        }
-        fail refused(403, "x-arc-wait is disabled. Set ingest.wait_visible_enabled=true in arc.toml to enable it; nothing was written")
+priv fn write(mut req: server.Request, id: u64, room: u64, max_payload: u64, mut turn: ingest.Turn) -> server.Response
+    needs { Decoding, Writes, ingest.WriteRoom, ingest.Waiting, arc_metrics.Metrics, std.sys.Clock, std.sys.Random, std.Log } fails { Refused } {
+    match ingest.Waiting.begin(req) {
+        .Ok(asks) => { turn.asks = asks }
+        .Err(message) => fail refused(ingest.refused_wait(message), message)
     }
     let raw = std.mem.take(mut req.body)
     if raw.is_empty() { fail refused(400, "Empty payload") }
@@ -156,7 +157,7 @@ priv fn write(mut req: server.Request, id: u64, room: u64, max_payload: u64) -> 
     }
     let drops = std.mem.take(mut d.drops)
     let parts = (move d).parts_with(key, Writes.decimals()) catch { ingest.TooSparse {} => fail too_sparse_answer() }
-    let w = Writes.write(database, move parts, move drops)
+    let w = Writes.write(database, move parts, move drops, mut turn)
     ingest.count_write(ingest.MESSAGE_PACK_METRICS, w, size)
     answer_of(w)
 }

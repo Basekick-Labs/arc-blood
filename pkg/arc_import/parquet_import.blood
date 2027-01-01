@@ -49,7 +49,7 @@ fn check_types(req: server.Request, tiered: bool) -> bool needs { ingest.Schemas
     false
 }
 
-priv fn native_failure(e: ingest.NativeError) -> Failure { failure(if e is .Retry { .. } || e is .Busy { 503 } else { 409 }, e.text()) }
+fn native_failure(e: ingest.NativeError) -> Failure { failure(if e is .Retry { .. } || e is .Busy { 503 } else if e is .Name { .. } { 400 } else { 409 }, e.text()) }
 
 /// How long an import waits until rows that were taken before it are stored.
 priv const DECLARE_NS: u64 = 60_000_000_000
@@ -315,10 +315,15 @@ priv fn from_file(job: ParquetJob) -> str {
 
 priv fn expression(c: ParquetColumn, at: u64) -> str { if c.geometry { "ST_AsWKB(c$at)" } else { "c$at" } }
 
-/// A stream of the columns in `which`.
-priv fn open_stream(job: ParquetJob, which: [u64], limit: duckdb.Limit, stop: || -> bool) -> duckdb.Stream needs { Readers, duckdb.Native, std.sys.Poll } fails { Failure } {
+/// How many bytes a value of text or bytes has.
+priv fn length(c: ParquetColumn, at: u64) -> str {
+    "coalesce(${if c.geometry { "octet_length(ST_AsWKB(c$at))" } else if c.blob { "octet_length(c$at)" } else { "strlen(c$at)" }}, 0)"
+}
+
+/// A stream of the columns in `which`. Those marked in `lengths` give the lengths of their values instead.
+priv fn open_stream(job: ParquetJob, which: [u64], lengths: [bool], limit: duckdb.Limit, stop: || -> bool) -> duckdb.Stream needs { Readers, duckdb.Native, std.sys.Poll } fails { Failure } {
     let items: Vec<str> = []
-    for i in which { items.push(expression(job.columns[i], i)) }
+    for i in which { items.push(if lengths[i] { length(job.columns[i], i) } else { expression(job.columns[i], i) }) }
     let made = try {
         let conn = duckdb.acquire_until(job.db, limit, || stop())?
         duckdb.stream(move conn, "SELECT ${std.text.join(items, ", ")} FROM ${from_file(job)}", limit, || stop())?
@@ -326,45 +331,63 @@ priv fn open_stream(job: ParquetJob, which: [u64], limit: duckdb.Limit, stop: ||
     let s = match move made { .Ok(s) => move s, .Err(e) => fail read_fault(CANNOT_READ, job.path, e) }
     for k in 0..which.len() {
         let c = job.columns[which[k]]
-        if c.source.fits(s.columns[k].ty, c.geometry) { continue }
+        if lengths[which[k]] || c.source.fits(s.columns[k].ty, c.geometry) { continue }
         s.free()
         fail failure(422, "unsupported parquet column ${gocompat.quote(c.name)}: its type ${c.ty} cannot be read")
     }
     s
 }
 
-/// Stops a file that would unpack to far more than a server can hold, before its values are taken.
-priv fn check_sizes(job: ParquetJob, which: [u64], stop: || -> bool) needs { Readers, duckdb.Native, std.sys.Poll } fails { Failure } {
+/// What a server can hold of the rows that are read at once. A file that unpacks to more is stopped before its values are taken.
+priv struct Room { limit: u64, fixed: u64 }
+
+priv fn Room.of(job: ParquetJob, which: [u64]) -> Room needs { Readers } fails { Failure } {
     let limit = std.num.min(MAX_BLOCK, std.num.max(Readers.memory(), ingest.MAX_VALUE_BYTES))
-    let too_much = "$CANNOT_READ: $BLOCK_ROWS rows of it hold more than ${gocompat.format_bytes(limit.to_i64())}; import it in parts with shorter values or fewer columns"
     let fixed: u64 = 0
     for i in which { fixed += job.columns[i].source.width() * std.num.min(job.rows, BLOCK_ROWS) }
-    if fixed > limit { fail failure(413, too_much) }
+    let room = Room { limit, fixed }
+    room.check(0)?
+    room
+}
+
+/// `bytes` is the text in a block of rows.
+priv fn Room.check(room: Room, bytes: u64) fails { Failure } {
+    if room.fixed > room.limit || bytes > room.limit - room.fixed {
+        fail failure(413, "$CANNOT_READ: $BLOCK_ROWS rows of it hold more than ${gocompat.format_bytes(room.limit.to_i64())}; import it in parts with shorter values or fewer columns")
+    }
+}
+
+priv fn too_long(c: ParquetColumn) -> Failure { failure(400, "${Format.Parquet.what("")}: column ${gocompat.quote(c.name)} has a value larger than 32MB") }
+
+/// The same for the columns of text in `which` alone, in the whole file: those whose values the first pass takes.
+priv fn check_texts(job: ParquetJob, room: Room, which: [u64], stop: || -> bool) needs { Readers, duckdb.Native, std.sys.Poll } fails { Failure } {
     let inner: Vec<str> = []
     let sums: Vec<str> = []
     let most: Vec<str> = []
     let outer: Vec<str> = []
-    let texts: Vec<u64> = []
-    for i in which {
-        let c = job.columns[i]
-        if !(c.source is .Text | .Bytes) { continue }
-        let n = texts.len()
-        inner.push("coalesce(${if c.geometry { "octet_length(ST_AsWKB(c$i))" } else if c.blob { "octet_length(c$i)" } else { "strlen(c$i)" }}, 0) AS l$n")
+    for n in 0..which.len() {
+        inner.push("${length(job.columns[which[n]], which[n])} AS l$n")
         sums.push("l$n")
         most.push("max(l$n) AS m$n")
         outer.push("max(m$n)")
-        texts.push(i)
     }
-    if texts.is_empty() { return }
+    if which.is_empty() { return }
     let sql = "SELECT max(s)::BIGINT, ${std.text.join(outer, ", ")} FROM (SELECT sum(list_sum([${std.text.join(sums, ", ")}])) AS s, ${std.text.join(most, ", ")} FROM (SELECT (row_number() OVER () - 1) // $BLOCK_ROWS AS b, ${std.text.join(inner, ", ")} FROM ${from_file(job)}) GROUP BY b)"
     let found = match move (try ask(job.db, sql, stop)) { .Ok(c) => move c, .Err(e) => fail read_fault(CANNOT_READ, job.path, e) }
     if found.is_empty() { return }
-    for n in 0..texts.len() {
-        if int_at(found[0], n + 1, 0) > ingest.MAX_VALUE_BYTES.to_i64() {
-            fail failure(400, "${Format.Parquet.what("")}: column ${gocompat.quote(job.columns[texts[n]].name)} has a value larger than 32MB")
-        }
+    for n in 0..which.len() { if int_at(found[0], n + 1, 0) > ingest.MAX_VALUE_BYTES.to_i64() { fail too_long(job.columns[which[n]]) } }
+    room.check(std.num.max(int_at(found[0], 0, 0), 0).to_u64())?
+}
+
+/// Whether the first pass looks at the values of column `i`. The others have none that could be refused:
+/// that DuckDB can decode them is enough.
+priv fn ParquetJob.looks_at(job: ParquetJob, i: u64, whole_day: bool) -> bool {
+    let c = job.columns[i]
+    i == job.time_at || whole_day || c.decimal is .Some(_) || match c.source {
+        .Day | .BigUnsigned | .Time { nanos: true, zone: true } => true,
+        .Bytes | .Interval => c.bytes == .Undecided,
+        _ => false,
     }
-    if int_at(found[0], 0, 0) > (limit - fixed).to_i64() { fail failure(413, too_much) }
 }
 
 /// Where a row stands in the answer: Go Arc counts it from the start of its batch.
@@ -392,8 +415,26 @@ priv fn times(job: ParquetJob, v: duckdb.Vector, first: u64) -> Vec<i64> fails {
     }
 }
 
+/// Stops a chunk of which the second pass could not hold the text.
+priv fn check_lengths(job: ParquetJob, room: Room, which: [u64], lengths: [bool], chunk: duckdb.Chunk) fails { Failure } {
+    let sum: u64 = 0
+    for k in 0..which.len() {
+        let c = job.columns[which[k]]
+        if !lengths[which[k]] {
+            if c.source is .Text | .Bytes && chunk.columns[k].data is .Text { offsets, .. } && chunk.rows > 0 { sum += offsets[chunk.rows] }
+            continue
+        }
+        let .Ints(xs) = chunk.columns[k].data else { fail failure(422, "$CANNOT_READ: a column changed its type") }
+        for x in xs {
+            if x > ingest.MAX_VALUE_BYTES.to_i64() { fail too_long(c) }
+            sum += x.to_u64()
+        }
+    }
+    room.check(sum)?
+}
+
 /// The first pass. Every value that will be stored is decoded here, so that a file with a fault has written
-/// nothing. With a column of a type that is refused, only what Go Arc looks at before it.
+/// nothing. Of text that nobody looks at, only the lengths are taken. With a column of a type that is refused, only what Go Arc looks at before it.
 priv fn check_values(mut job: ParquetJob, whole_days: [bool], stop: || -> bool) -> Summary needs { Readers, duckdb.Native, std.sys.Poll } fails { Failure } {
     let refused = false
     for i in 0..job.columns.len() { if i != job.time_at && job.columns[i].source is .Refused { refused = true } }
@@ -406,18 +447,24 @@ priv fn check_values(mut job: ParquetJob, whole_days: [bool], stop: || -> bool) 
         if job.rows > 0 { fail failure(400, "failed to parse time column ${gocompat.quote(job.columns[job.time_at].name)}: ${job.place(0).0}: unsupported time column arrow type ${job.columns[job.time_at].ty}") }
         fail failure(400, "file contains no rows")
     }
-    check_sizes(job, which, stop)?
+    let texts: Vec<u64> = []
+    let lengths: Vec<bool> = Vec.filled(job.columns.len(), false)
+    for i in which { if job.columns[i].source is .Text | .Bytes { if job.looks_at(i, whole_days[i]) { texts.push(i) } else { lengths[i] = true } } }
+    let room = Room.of(job, which)?
+    check_texts(job, room, texts, stop)?
     let high: Vec<bool> = Vec.filled(job.columns.len(), false)
     let rows: u64 = 0
     {
-        let s = open_stream(job, which, time_limit(), stop)?
+        let s = open_stream(job, which, lengths, time_limit(), stop)?
         defer s.free()
         loop {
             let chunk = match move (try s.next(|| stop())) { .Ok(.Some(c)) => move c, .Ok(.None) => break, .Err(e) => fail read_fault(CANNOT_READ, job.path, e) }
+            check_lengths(job, room, which, lengths, chunk)?
             tally.add(times(job, chunk.columns[0], rows)?)
             for c in job.columns { if c.source is .Refused && c.decimal is .Some(d) { fail bad_decimal(c, d, "${job.place(rows).0}: ${no_decimal(c, d.spec)}") } }
             for k in 1..which.len() {
                 let i = which[k]
+                if !job.looks_at(i, whole_days[i]) { continue }
                 let c = job.columns[i]
                 let v = chunk.columns[k]
                 if c.decimal is .Some(d) {
@@ -434,7 +481,6 @@ priv fn check_values(mut job: ParquetJob, whole_days: [bool], stop: || -> bool) 
                     continue
                 }
                 let .Ints(xs) = v.data else { continue }
-                if !whole_days[i] && !(c.source is .Day | .BigUnsigned | .Time { nanos: true, zone: true }) { continue }
                 for r in 0..v.rows {
                     if v.is_null(r) { continue }
                     let why = c.source.fault(xs[r])
@@ -468,7 +514,7 @@ fn write_parquet(i: ingest.Import, job: ParquetJob, mut w: Writer)
     which.sort_by { a, b => std.bytes.cmp(job.columns[a].name, job.columns[b].name) }
     which.push(job.time_at)
     let last = which.len() - 1
-    let s = open_stream(job, which, .None, || false)?
+    let s = open_stream(job, which, Vec.filled(job.columns.len(), false), .None, || false)?
     defer s.free()
     let rows: u64 = 0
     loop {
