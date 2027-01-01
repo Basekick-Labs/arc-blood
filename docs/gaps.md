@@ -40,7 +40,6 @@ It rewrites the parts between the markers, and puts the full lists into `target/
 Smaller ones. Nobody is at them:
 
 - `query.cancel_on_client_disconnect = false`: a query always ends with its client. The start says so.
-- `SHOW DATABASES` has no column `tier`.
 - `delete.time_pruning`, `ingest.shard_count`: the start says that they have no effect when they are set. That a delete reads the files that a query with the same WHERE reads is meant.
 - `query.empty_range_anchor_scan`, experimental in Go Arc. The start says so when it is set.
 - Deleting single rows from a file in cold storage: neither Go Arc nor this port can; the file has to match whole.
