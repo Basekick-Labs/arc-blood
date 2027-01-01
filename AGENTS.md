@@ -74,6 +74,7 @@ Assigned, without a row above yet: Iceberg (ssw5).
 - SQL text never contains unescaped input. Use parameters; where DuckDB allows none (`read_parquet`), double the single quotes.
 - Check database and measurement names before they become paths.
 - A runtime trap stops the whole server. For input from outside, use operations that fail (`checked_add`, `get_view`), not ones that trap, and use `std.SecureMap` for keys that a client chooses.
+- Never put the rest of the server below two branches (`if on { provide { A } { serve() } } else { provide { B } { serve() } }`), and do not wrap a large layer in another one of the same service. Blood compiles everything below once for each: two such branches doubled the memory of the build to 15 GB. Use one layer that decides at run time.
 - External dependencies are first-party Blood packages (`source: .Blood`) only. Units in this repository may depend on each other, without cycles.
 - Copy nothing that is not in the public Arc repository.
 - Do not send telemetry.
