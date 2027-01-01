@@ -1,6 +1,6 @@
 # What Go Arc has and this port does not
 
-Go Arc at `047188b2` against this port at `e4572887`. The first list is written by hand, in the order of what a user would miss most. The tables behind it come from both sources and from both running servers:
+Go Arc at `047188b2` against this port at `16ebfe31`. The first list is written by hand, in the order of what a user would miss most. The tables behind it come from both sources and from both running servers:
 
 ```
 python3 scripts/gaps.py --go-repo GO_ARC_CHECKOUT --go GO_BINARY --bin target/arc --license LICENSE_FILE
@@ -65,13 +65,13 @@ Each setting was given another value, one at a time. "Reads it" says that code o
 | **No effect, and nothing says so** | none |
 | No effect or a part of it, and the start says so | `continuous_query.enabled`, `delete.time_pruning`, `ingest.data_page_version`, `ingest.shard_count`, `ingest.write_page_index`, `ingest.write_statistics`, `license.key`, `query.cancel_on_client_disconnect`, `query.empty_range_anchor_scan`, `query.file_time_pruning_margin_seconds`, `tiered_storage.enabled` |
 | The start is refused | `backup.default_target`, `backup.target_names`, `database.extensions`, `iceberg.enabled`, `iceberg.glue.enabled`, `iceberg.rest_catalog_enabled`, `query.enable_s3_cache`, `storage.backend` |
-| Only checked or shown, by itself without an effect | `tiered_storage.cold.backend`, `tiered_storage.cold.enabled`, `tiered_storage.default_hot_max_age_days`, `tiered_storage.migration_timeout` |
+| Only checked or shown, by itself without an effect | `tiered_storage.default_hot_max_age_days`, `tiered_storage.migration_timeout` |
 | No effect, belongs to `iceberg.enabled` | `iceberg.catalog_db_path`, `iceberg.cold_rescan_interval`, `iceberg.export_lag_table_series`, `iceberg.glue.catalog_id`, `iceberg.glue.region`, `iceberg.glue.sync_interval`, `iceberg.ingest_append_enabled`, `iceberg.ingest_export_concurrency`, `iceberg.ingest_export_interval`, `iceberg.layout`, `iceberg.load_export_min_interval`, `iceberg.min_version_age`, `iceberg.namespace_migration_dry_run`, `iceberg.namespace_prefix`, `iceberg.orphan_sweep_enabled`, `iceberg.reconcile_concurrency`, `iceberg.reconcile_interval`, `iceberg.retain_snapshots`, `iceberg.warehouse` |
 | No effect, belongs to `query.enable_s3_cache` | `query.s3_cache_size`, `query.s3_cache_ttl_seconds` |
 | No effect, belongs to `storage.backend` | `storage.azure_account_key`, `storage.azure_account_name`, `storage.azure_connection_string`, `storage.azure_container`, `storage.azure_endpoint`, `storage.azure_prefix`, `storage.azure_sas_token`, `storage.azure_use_managed_identity`, `storage.gcs_bucket`, `storage.gcs_credentials_file`, `storage.gcs_endpoint`, `storage.gcs_prefix` |
 | No effect, belongs to `tiered_storage.cold.enabled` | `tiered_storage.cold.azure_account_key`, `tiered_storage.cold.azure_account_name`, `tiered_storage.cold.azure_connection_string`, `tiered_storage.cold.azure_container`, `tiered_storage.cold.azure_endpoint`, `tiered_storage.cold.azure_prefix`, `tiered_storage.cold.azure_sas_token`, `tiered_storage.cold.azure_use_managed_identity`, `tiered_storage.cold.gcs_bucket`, `tiered_storage.cold.gcs_credentials_file`, `tiered_storage.cold.gcs_endpoint`, `tiered_storage.cold.gcs_prefix` |
 | No effect in Go Arc either, or only in a cluster | `cache.default_ttl`, `cache.enabled`, `cache.max_size_mb`, `compaction.completion_dir`, `compaction.completion_orphan_timeout_ms`, `compaction.completion_watcher_interval_ms`, `database.enable_wal` |
-| The port reads it | the other 145 |
+| The port reads it | the other 148 |
 
 <!-- end settings -->
 
@@ -105,7 +105,7 @@ The lines are JSON with the same fields, but **mostly other words**: an alert on
 
 <!-- begin log: written by scripts/gaps.py -->
 
-Go Arc's source has 1177 messages of the levels warn, error and fatal; 122 of them are in the port word for word. From the jobs, Go Arc logs 145 different messages of level info or above, the port 46, and 34 are the same.
+Go Arc's source has 1177 messages of the levels warn, error and fatal; 123 of them are in the port word for word. From the jobs, Go Arc logs 145 different messages of level info or above, the port 47, and 34 are the same.
 
 <!-- end log -->
 
@@ -164,7 +164,7 @@ What no case covers yet is listed in [conformance.md](spec/conformance.md).
 | POST | `/api/v1/backup` | admin | yes |
 | DELETE | `/api/v1/backup/:id` | admin | yes |
 | GET | `/api/v1/backup/:id` | admin | yes |
-| POST | `/api/v1/backup/restore` | admin | yes |
+| POST | `/api/v1/backup/restore` | admin | the data; **501** for `arc.db` and the configuration |
 | GET | `/api/v1/backup/status` | admin | yes |
 | GET | `/api/v1/backup/targets` | admin | yes |
 | POST | `/api/v1/backup/targets/check` | admin | yes |
