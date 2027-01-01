@@ -276,7 +276,7 @@ New columns go into a `_schema/` file with the mark before the data file is stor
 |---|---|---|
 | `max_buffer_size` | 50000 rows | 2 |
 | `max_buffer_age_ms` | 5000 | 2 |
-| `shard_count` | 32; no effect | 2 |
+| `shard_count` | 32; no effect in the port, and the start says so when it is set | 2 |
 | `flush_workers` | 2 x CPUs, 8 to 64; see section 4 | 2 |
 | `flush_queue_size` | 4 x workers, at least 100 | 2 |
 | `flush_timeout_seconds` | 30 per file; <= 0 is 30 | 2 |
@@ -334,7 +334,7 @@ New columns go into a `_schema/` file with the mark before the data file is stor
 
 ## 10. Blood gaps
 
-1. `parquet` writes page v1 only: `ingest.data_page_version` cannot be honoured. Both values are accepted and v1 is written.
+1. `parquet` writes page v1 only: `ingest.data_page_version` cannot be honoured. Both values are accepted and v1 is written. When it is set to `2.0`, the start says so.
 2. `parquet` has no page index: refuse or log `ingest.write_page_index=true`. Go leaves it off by default.
 3. `parquet` turns statistics on or off for the whole file, not per column: `write_statistics=false` cannot keep `time`'s min/max. Keep all statistics and log it, since they only help readers.
 4. The writer takes owned column vectors, so a flush of more than one row group moves its values into new vectors. No blocker.

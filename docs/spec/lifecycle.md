@@ -201,7 +201,7 @@ A file too wide for the shared memory limit goes to a private one-thread DuckDB 
   - A table with a real column named `filename` or `file_row_number` is a 400: DuckDB uses these names to say where a row is. So is a clause with `file_index`, unless the table has such a column: the number of a file is another one in each statement.
   - A file whose name starts with a dot, or which no key can address, stops the delete when it ends with `.parquet`: queries read it. Go leaves it out.
   - A file named `.PARQUET` in capitals is left out, because queries do not read it. Go deletes from it.
-- It does not leave out files by the time in their path (`delete.time_pruning`). With `true`, the default, the port reads files that Go skips, so that:
+- It does not leave out files by the time in their path (`delete.time_pruning`). When it is set to `true`, the start says that it has no effect. With `true`, the default, the port reads files that Go skips, so that:
   - a broken file outside the time range stops the delete here, and not in Go;
   - a row in the range counts although its file is in the directory of another time;
   - a column that only skipped files have still counts as known, so `extra IS NULL AND time < ...` matches here, and nothing in Go.
