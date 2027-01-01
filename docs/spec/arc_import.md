@@ -196,6 +196,7 @@ when one of them runs out of memory, as Kubernetes does with cgroup v2, a reader
   ends. What a killed server left there is removed at the next start, once it is a minute old. A server holds a lock on `.reader.lock` in each directory that it uses, so another one with the same temporary directory leaves it alone.
 - The process inherits standard input, output and error, and nothing else of the server: no socket, no database, no log, no file of the storage. Of the environment it gets only
   `LD_LIBRARY_PATH`, `MALLOC_ARENA_MAX` and `GLIBC_TUNABLES`.
+- On Linux it sets its `oom_score_adj` to 1000, so that the system ends it before the server when memory runs out. The import gets 503 and can be sent again.
 - It leaves no core file when it crashes, which would hold what the client sent.
 - When the server ends in any way, the process ends too: it sees the end of its standard input. SIGTERM, SIGINT, SIGHUP and SIGQUIT do nothing to it, because a service manager may send them to all processes, and an import that is under way still comes to its end. A server that stops, or an import that is broken off, kills it.
 - How it ends decides the answer. `<what>` is `failed to read parquet file` or `failed to read parquet table`:

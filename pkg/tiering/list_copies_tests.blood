@@ -1,0 +1,154 @@
+namespace tiering
+
+priv const KEY1: str = "2025/01/02/a_daily.parquet"
+priv const KEY2: str = "2025/01/02/b_daily.parquet"
+priv const KEY3: str = "2025/01/03/c_daily.parquet"
+priv const KEY4: str = "2025/01/03/d_daily.parquet"
+
+priv fn entry_of(tag: str, state: FileState, rows: Option<i64>) -> Entry {
+    Entry { tag: tag.clone(), state, size: 4, rows, newest_us: .None, since: 7, schema: .None, refused: .Some("busy") }
+}
+
+priv fn put(on: storage.StoreId, key: str) needs { storage.Storage } fails { storage.Error } { storage.Storage.write(on, key, std.bytes.of_str("1234"))? }
+
+priv fn full() -> TableList {
+    let l = TableList.none()
+    let columns: Vec<(str, str)> = [("v", "Int64")]
+    l.schemas.insert(schema_id(columns), columns)
+    l.entries.insert(KEY1.clone(), Entry { schema: .Some(schema_id([("v", "Int64")])), ..entry_of("aaaaaaaa", .Cold, .Some(3)) })
+    l.entries.insert(KEY2.clone(), entry_of("bbbbbbbb", .Removing, .Some(5)))
+    l.entries.insert(KEY3.clone(), entry_of("cccccccc", .Copying, .Some(6)))
+    l.entries.insert(KEY4.clone(), entry_of("", .Cold, .Some(9)))
+    l.drop = ["2025/01/01/x_daily-dddddddd.parquet"]
+    l
+}
+
+priv fn refusal_of(r: Result<ListBack, NoLists>) -> str { match r { .Ok(_) => "", .Err(e) => e.why.clone() } }
+
+test "a backup takes the lists along, and another data directory goes on with them" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Fixed, std.Log.Null, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/hot" }, storage.LocalStore { id: .Cold, path: "/cold" }]), compaction.FileLocks.Live("") } {
+        put(.Hot, "d/m/$KEY3")?
+        storage.Storage.write(.Hot, list_key("d/m"), std.bytes.of_str(full().encode()))?
+        storage.Storage.write(.Hot, list_key("e/only_drop"), std.bytes.of_str(TableList { drop: [KEY1.clone()], ..TableList.none() }.encode()))?
+        storage.Storage.write(.Hot, list_key("e/nothing"), std.bytes.of_str(TableList.none().encode()))?
+        let hold = compaction.FileLocks.hold("", std.time.millis(0))?
+        defer compaction.FileLocks.release(move hold)
+        let copies: Vec<ListCopy> = []
+        provide { Cold.Lists } {
+            assert (try list_copies(hold, [])) is .Err(_) && refuse_lists() == NOT_KNOWN && Cold.adopt() == NOT_KNOWN
+            assert Cold.load() == "" && refuse_lists() == HAS_LISTS && Cold.adopt() == HAS_LISTS
+            copies = list_copies(hold, [])?
+            assert list_copies(hold, ["d"])?.map({ c => c.table.clone() }) == ["d/m"] && list_copies(hold, ["x", "e"])?.len() == 2
+        }
+        // An empty list too: `arc.db` can still have its rows.
+        assert copies.map({ c => c.table.clone() }) == ["d/m", "e/nothing", "e/only_drop"] && copies[1].body == TableList.none().encode()
+        assert copies[0].files == 2 && copies[0].bytes == 8 && copies[0].rows == .Some(12) && copies[1].files == 0
+        let back = list_back("d/m", std.bytes.of_str(copies[0].body).view_of())?
+        assert back.key == list_key("d/m") && back.body == copies[0].body
+        assert back.files.map({ f => f.object.clone() }) == ["d/m/2025/01/02/a_daily-aaaaaaaa.parquet", "d/m/$KEY4"] && back.files[0].key == "d/m/$KEY1"
+        let match_list = decode_list(std.bytes.of_str(back.body).view_of())
+        let .Ok(l) = match_list else { assert false; return }
+        // The file that was being copied is in the backup itself. Everything else is as it was.
+        assert l.entries.keys_cloned() == [KEY1, KEY2, KEY4] && l.drop == full().drop && l.schemas == full().schemas && l.entries.entries_cloned().all({ x => x.1.refused is .None })
+        for t in ["d/m", "e/only_drop", "e/nothing"] { storage.Storage.delete(.Hot, list_key(t))? }
+        provide { Cold.Lists } {
+            assert Cold.load() == "" && refuse_lists() == ""
+            let before = Cold.changes("d/m/")
+            storage.Storage.write(.Hot, back.key, std.bytes.of_str(back.body))?
+            assert Cold.adopt() == "" && Cold.view("d/m/").files.len() == 2 && Cold.view("d/m/").not_hot.len() == 3 && Cold.changes("d/m/") != before
+            assert refuse_lists() == HAS_LISTS
+        }
+    }
+}
+
+test "rows that are not known of each file are not known" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Fixed, std.Log.Null, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/hot" }]), compaction.FileLocks.Live("") } { provide { Cold.Lists } {
+        let l = TableList.none()
+        l.entries.insert(KEY1.clone(), entry_of("", .Cold, .None))
+        l.entries.insert(KEY2.clone(), entry_of("bbbbbbbb", .Cold, .Some(5)))
+        storage.Storage.write(.Hot, list_key("d/m"), std.bytes.of_str(l.encode()))?
+        storage.Storage.write(.Hot, list_key("f/m"), std.bytes.of_str("{"))?
+        assert Cold.load() == ""
+        let hold = compaction.FileLocks.hold("", std.time.millis(0))?
+        defer compaction.FileLocks.release(move hold)
+        assert list_copies(hold, ["d"])?[0].rows is .None
+        // Nobody can tell what is in cold storage of that one, so there is no backup of it.
+        assert (try list_copies(hold, [])) is .Err(e) && e.why.contains("f/m.json")
+    } }
+}
+
+test "a list from a backup that is not one is refused" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/hot" }]) } {
+        let good = std.bytes.of_str(TableList.none().encode())
+        assert refusal_of(try list_back("d/m", good.view_of())) == "" && refusal_of(try list_back("s/d/m", good.view_of())) == ""
+        for t in ["d", "", "d/", "/m", "a/b/c/d", "../m", "d/..", "d\n/m", "d/*", ".", "d/.", "_schema/d"] { assert refusal_of(try list_back(t, good.view_of())) != "" }
+        for (body, part) in [("{", "cannot be used"), (full().encode(), "still being copied"), (TableList { waits: .Some("x"), ..TableList.none() }.encode(), "waits for a decision"), (TableList { drop: [KEY1.clone(), KEY1.clone()], ..TableList.none() }.encode(), "cannot be used")] {
+            assert refusal_of(try list_back("d/m", std.bytes.of_str(body).view_of())).contains(part)
+        }
+    }
+}
+
+test "files that are not in the cold store as the list says are found, and can be given up" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/hot" }, storage.LocalStore { id: .Cold, path: "/cold" }]) } {
+        let l = TableList.none()
+        for (key, tag) in [(KEY1, "aaaaaaaa"), (KEY2, "bbbbbbbb"), (KEY3, "cccccccc"), (KEY4, "")] { l.entries.insert(key.clone(), entry_of(tag.clone(), .Cold, .Some(3))) }
+        l.entries.insert("2025/01/05/r_daily.parquet", entry_of("eeeeeeee", .Removing, .Some(3)))
+        l.drop = ["2025/01/01/x_daily-dddddddd.parquet", "2025/01/02/b_daily-22222222.parquet"]
+        let back = list_back("d/m", std.bytes.of_str(l.encode()).view_of())?
+        assert missing_files(back)?.len() == 4
+        put(.Cold, "d/m/2025/01/02/a_daily-aaaaaaaa.parquet")?
+        put(.Cold, "d/m/$KEY4")?
+        // It was moved again under another name. The others are not that file.
+        for name in ["2025/01/02/b_daily-22222222.parquet", "2025/01/02/b_daily_rewrite_1.parquet", "2025/01/02/b_daily-x.parquet", "2025/01/02/bb_daily-33333333.parquet", "2025/01/03/b_daily-44444444.parquet"] { put(.Cold, "d/m/$name")? }
+        storage.Storage.write(.Cold, "d/m/2025/01/03/c_daily-cccccccc.parquet", std.bytes.of_str("12345"))?
+        let gone = missing_files(back)?
+        assert gone.map({ m => m.file.key.clone() }) == ["d/m/$KEY2", "d/m/$KEY3"] && gone[0].beside == ["d/m/2025/01/02/b_daily-22222222.parquet"] && gone[1].beside.is_empty()
+        let rest = without_missing(back, gone)?
+        assert rest.files.map({ f => f.key.clone() }) == ["d/m/$KEY1", "d/m/$KEY4"] && missing_files(rest)?.is_empty()
+        let .Ok(now) = decode_list(std.bytes.of_str(rest.body).view_of()) else { assert false; return }
+        // Nothing in the store is deleted for it, also not what may have the rows under another name.
+        assert now.drop == ["2025/01/01/x_daily-dddddddd.parquet"] && now.entries.len() == 3
+        assert (try without_missing(list_back("d/n", std.bytes.of_str(TableList.none().encode()).view_of())?, gone)) is .Err(_)
+    }
+}
+
+test "no list comes back beside the token of a server" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Fixed, std.Log.Null, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/hot" }]) } { provide { Cold.Lists } {
+        assert Cold.load() == ""
+        for (body, free) in [(r#"{"version":1,"since":5,"token":"","next":[]}"#, true), (r#"{"version":1,"since":5,"token":"t","next":[]}"#, false), (r#"{"version":1,"since":5,"token":"","next":["n"]}"#, false), ("{", false)] {
+            storage.Storage.write(.Hot, STATE, std.bytes.of_str(body))?
+            assert refuse_lists().is_empty() == free
+        }
+    } }
+}
+
+test "hot files of a table are found before its list comes back" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/hot" }]) } {
+        for key in ["d/m/2025/01/02/a_daily.parquet", "d/m/2025/01/02/03/a.parquet", "d/m/flat.parquet", "d/m/t/2025/01/02/x_daily.parquet", "d/mm/2025/01/02/y_daily.parquet", "d/m/2025/01/02/note.txt"] { put(.Hot, key)? }
+        let found = hot_files_of(list_back("d/m", std.bytes.of_str(TableList.none().encode()).view_of())?)?
+        found.sort()
+        assert found == ["d/m/2025/01/02/03/a.parquet", "d/m/2025/01/02/a_daily.parquet", "d/m/flat.parquet"]
+        assert hot_files_of(list_back("d/none", std.bytes.of_str(TableList.none().encode()).view_of())?)?.is_empty()
+    }
+}
+
+test "lists that could not be read after a restore can be read again" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Fixed, std.Log.Null, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/hot" }]) } { provide { Cold.Lists } {
+        assert Cold.load() == ""
+        // A directory with the name of a list: nobody can tell which lists there are.
+        std.sys.Fs.make_dir_all("/hot/_arc_tiering")?
+        std.sys.Fs.write("/hot/_arc_tiering/files", std.bytes.of_str("x"))?
+        assert Cold.adopt() != "" && Cold.names() is .None
+        std.sys.Fs.remove("/hot/_arc_tiering/files")?
+        let l = TableList.none()
+        l.entries.insert(KEY1.clone(), entry_of("aaaaaaaa", .Cold, .Some(3)))
+        storage.Storage.write(.Hot, list_key("d/m"), std.bytes.of_str(l.encode()))?
+        assert Cold.adopt() == "" && Cold.view("d/m/").files.len() == 1 && Cold.adopt() == HAS_LISTS
+    } }
+}
+
+test "without a local data directory no list comes back" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.Random.Fixed, std.Log.Null, storage.Storage.Local([storage.LocalStore { id: .Cold, path: "/cold" }]) } { provide { Cold.Lists } {
+        assert refuse_lists().contains("local data directory")
+    } }
+}
