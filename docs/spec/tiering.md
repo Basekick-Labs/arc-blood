@@ -69,7 +69,7 @@ What a query does with `.Cold`:
 - `Elsewhere.blocked(prefix)`: why nobody may change files under it now, be it a day, a table or a database. `OpenJobs.hidden(prefix)` fails with that reason, except for the empty prefix.
 - `Elsewhere.before_delete(files)`: called under the hold, right before hot files are deleted. It takes `copying` entries away, puts their objects into `drop`, and returns when that is on the disk. When it fails, also because the table is blocked, nothing is deleted. Compaction calls it at the end of a job and in recovery; `replace_file` leaves the old file to recovery. Retention, a DELETE of whole files and the deletion of a database call it as well. A move takes no file that an unfinished job names (`OpenJobs.may_name`).
 
-**One slot** for everything that uploads or deletes objects: rounds, `reconcile`, removals, moves back. A round gives it back after each batch, and then reads policies, `tier_stays` and the entries again. A `migrate` while another one runs gets 409.
+**One slot** for everything that uploads or deletes objects: rounds, `reconcile`, removals, moves back. A round keeps it to its end, and reads the policies again before each batch. A `migrate` while another one runs gets 409.
 
 ## 2. A move
 
@@ -282,18 +282,18 @@ Without a license at the start the routes do not exist, and when it ends later t
 
 ### The moves, `migrate` and `reconcile` (built, switched off)
 
-The server has them, but the part that reads the types of a file's columns is missing, and without it each file is refused before anything is written. They are switched on when deletes, backup and ingest know cold files (section 7).
+The server has them, and `MOVES` in `app/main.blood` says no: then nothing is written to the cold store, and the routes answer as without one. They are switched on when a backup leaves out hot copies that do not count (section 7). `cold.enabled` in `status` says whether the server has a cold store open.
 
-**The round** runs after each scheduled scan. It ends what earlier rounds have left, then moves what is old enough, oldest first. Before each batch (`migration_batch_size`, 1 to 1,000) it reads the policies again and asks for the license. `migration_max_concurrent` (1 to 64) files are uploaded at once. Values outside of these limits count as the nearest one.
+**The round** runs after each scheduled scan. It ends what earlier rounds have left, then moves what is old enough, oldest first. Before each batch (`migration_batch_size`, at most 1,000) it reads the policies again and asks for the license. `migration_max_concurrent` files, at most 64, are uploaded at once. Zero and less mean 100 and 4, as in Go Arc.
 
-- **Old enough** is a file whose hour lies before now minus the days of the database's policy, or of the settings. Databases with `hot_only` are left out. Only daily files of compaction move.
+- **Old enough** is a file whose hour lies before now minus the days of the database's policy, or of the settings. Databases with `hot_only` are left out. Only daily files of compaction move, and none of a spoke (`spoke/database/table`).
 - **A policy that cannot be read** leaves out its database, with an error in the log. The others go on.
-- **`migration_timeout`** ends the round: no upload begins after it, those that are under way have to end, and what is complete then counts as moved. The rest waits for the next round. A round or request takes 100,000 files at most, the oldest ones.
+- **`migration_timeout`** ends the round: no upload begins after it, and those that are under way are given up. What is complete then is still counted as moved, for 3 seconds at most; the rest of it is uploaded anew another time. The rest waits for the next round. A round or request takes 100,000 files at most, the oldest ones.
 - **The license ends during a round:** the batch under way is finished, no other one begins. What was begun is ended also without a license: hot copies of moved files go, objects that count no more go, and the token is renewed as long as any table has a list.
-- **What a process, a round or a request has left** is ended soon, as soon as this server has the store: every 30 seconds until nothing is left, for half an hour at a time, also when the schedule cannot be read.
+- **What a process, a round or a request has left** is ended soon, as soon as this server has the store: after 30 seconds, and then less and less often, up to every quarter of an hour, until nothing is left. One try takes half an hour at most. It also runs when the schedule cannot be read, without tiering and without a license.
 - **A table that cannot be cleaned up** (its list cannot be used, or cannot be copied to the cold store) keeps its hot copies and does not stop the others. It is an error in the log, and `arc_tiering_tables_not_cleaned_up` counts these tables. The metric is absent when there are none.
 
-**The rows in `arc.db`** of moved files are written from the lists, at the start and after each round or request, never the other way round. The path of a `cold` row is the name of the object. The hot row goes in the same transaction, and each newly written file gets a line in the history, with the time of its entry. So the history has only files that have moved: a move that failed is in the log and in the answer. It is kept for `migration_history_retention_days`, and for ever with 0 or less.
+**The rows in `arc.db`** of moved files are written from the lists, at the start and after each round or request, never the other way round. The path of a `cold` row is the name of the object. The hot row goes in the same transaction, and each newly written file gets a line in the history, with the time of its entry. So the history has only files that have moved: a move that failed is in the log and in the answer. It is kept for `migration_history_retention_days`; 0 means 90, and a negative number for ever, as in Go Arc. `created_at` of a `cold` row is that of the hot one. Rows of files that have left the cold store go, also when their table has no list any more.
 
 **`migrate`** takes `from_tier`, `to_tier`, `database`, `measurement` and `dry_run`, all optional, and answers when it is through.
 
@@ -307,7 +307,9 @@ The server has them, but the part that reads the types of a file's columns is mi
 
 **`reconcile`** ends what moves have left, for all tables. `orphans_found` counts what the lists still named when it began: hot copies that do not count, and objects in `drop`. `orphans_deleted` are those that are gone now, and `errors` the others, so also all of them right after a claim. It takes half an hour at most. `window_hours` is checked as Go Arc does, but means nothing here: objects are deleted by what the lists say, not by their age. `cold_synced` and `manifest_entries_removed` are always 0. With `claim_cold_store` the operator gives the store to this server first (section 5). Objects that no list names are not reported yet.
 
-**Differences:** a field that is twice in the body is refused, also in other letters, and so is a body of more than 64 KiB (413). `migrate` names a table by `measurement` only together with what `database` says, and without `database` takes it from all. The answer has `error` and `not_attempted` in more cases than Go Arc's.
+**While the lists are read after a start** nothing is cleaned up, no copy of a list is written and no row in `arc.db` changes; `reconcile` answers 503.
+
+**Differences:** a policy with fewer days than `default_hot_max_age_days` holds; in Go Arc files then still wait for the default. `migrate` answers 200 with `kept_hot_copies`, where Go Arc answers 500, because here they do not count twice. `dry_run` answers 500 when the files cannot be listed, Go Arc 409. Text after the JSON object is refused by `reconcile`. A field that is twice in the body is refused, also in other letters, and so is a body of more than 64 KiB (413). `migrate` names a table by `measurement` only together with what `database` says, and without `database` takes it from all. The answer has `error` and `not_attempted` in more cases than Go Arc's.
 
 ## 7. What others have to add
 
@@ -317,7 +319,7 @@ The server has them, but the part that reads the types of a file's columns is mi
 | compaction | `wait_for_queries`. The service `Elsewhere`, its uses and the refusal of a job by hand are there |
 | query | the cold view in `fixed_files` is there. Before the lockdown DuckDB gets `httpfs`, a secret, and the prefix as an allowed directory; no key of the store is in an answer or a log line, and no error of a query names the bucket or the endpoint (`scripts/cold_store.py`). Without partition pruning, each query of a moved table reads the footer of every cold file |
 | lifecycle | done: retention, a DELETE that removes whole files and the deletion of a database call `before_delete` right before they delete. Later section 3 in DELETE, retention, the deletion of a database and the lists of names |
-| ingest | the mark of a complete anchor; the types of columns also from cold files. Both stores count together, the newest file first. It asks `Cold` at every write, so that never waits for a list that is being written. A file is in the answer before its hot copy goes, and on the way back the hot copy is there before the entry goes. The entries of a deleted database are gone before it takes writes again |
+| ingest | done: writes know the types of columns in cold files (`types_view`, `FlushStore.AndCold`). A file is in the answer before its hot copy goes, and on the way back the hot copy is there before the entry goes. Missing, and needed as soon as entries outlive their table: those of a deleted database are gone before it takes writes again |
 | backup | a table that answers 503 stops a full backup, so that none lacks its rows. Before files are moved: it leaves out what `hidden` names. Later the end of section 5 |
 
 ## 8. Order of work
