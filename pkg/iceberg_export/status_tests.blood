@@ -1,0 +1,107 @@
+namespace iceberg_export
+
+/// May read the database `a`, and `b/open`. With `broken` the rights cannot be read.
+layer auth.Access.OnlySome(broken: bool, no_teams: bool): auth.Access {
+    fn may(_c: server.Caller, _p: str, database: str, measurement: str) -> bool { database == "a" || "$database/$measurement" == "b/open" }
+    fn judge(_c: server.Caller, _p: str, database: str, measurement: str) -> auth.Judged { if no_teams { .Unavailable } else if database == "a" || "$database/$measurement" == "b/open" { .Allowed } else { .Denied } }
+    fn may_in(_c: server.Caller, _p: str, database: str) -> bool { database != "c" }
+    fn judge_in(_c: server.Caller, _p: str, database: str) -> auth.Judged { if database != "c" { .Allowed } else { .Denied } }
+    fn judge_anywhere(_c: server.Caller, _p: str) -> auth.Judged { if broken { .Unavailable } else { .Allowed } }
+}
+
+priv fn asked(permissions: Vec<str>) -> (u16, str) needs { Requests } fails { std.NotFound } {
+    let .Some(req) = server.Request.parse("GET /api/v1/iceberg/status HTTP/1.1\r\nHost: x\r\n\r\n", "") else { fail std.NotFound {} }
+    defer req.release()
+    req.route_id = STATUS
+    req.caller = .Token { identity: server.Identity { id: 1, name: "t", permissions: permissions.clone() } }
+    let r = Requests.handle(mut req)
+    (r.status, std.text.from_utf8_lossy(r.body.view_of()))
+}
+
+priv fn passed(table: str, move p: PassResult) needs { Queue } {
+    Queue.changed(table, true)
+    // Another table can be first.
+    loop { match Queue.take(false) { .None => return, .Some(t) => if t == table { Queue.end(table, p); return } else { Queue.end(t, .Stopped) } } }
+}
+
+test "the status says how each table is, and paths only to administrators" {
+    provide { arc_metrics.Metrics.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, Queue.Live(std.time.seconds(0), std.time.seconds(300)) } { provide { auth.Access.OnlySome(false, false), Requests.Live(Tables { warehouse: "wh" }) } {
+        assert asked(["read"])?.1.starts_with(r#"{"status":"starting","complete":false,"paused":false,"tables":[],"count":0,"time":""#)
+        passed("a/good/", .Did(Passed { there: true }))
+        Queue.all_asked()
+        assert std.text.contains(asked(["read"])?.1, r#""status":"ok","complete":true"#)
+        passed("a/late/", .Did(Passed { there: true, names_old: true, waiting: [Waiting { day: .Some(20_455), why: "/disk/x is damaged" }, Waiting { day: .None, why: "y" }] }))
+        assert std.text.contains(asked(["read"])?.1, r#""status":"waiting""#)
+        passed("a/bad/", .Failed { why: "/disk/z cannot be read" })
+        passed("b/open/", .Did(Passed { there: true }))
+        passed("b/secret/", .Failed { why: "secret" })
+        passed("c/x/", .Failed { why: "secret" })
+        Queue.changed("a/new/", true)
+        let (status, text) = asked(["read"])?
+        assert status == 200
+        assert std.text.contains(text, r#""count":5"#) && std.text.contains(text, r#""status":"failing""#)
+        for hidden in ["secret", "/disk/", "\"c\"", "warehouse", "\"error\""] { assert !std.text.contains(text, hidden) }
+        assert std.text.contains(text, r#""measurement":"late","iceberg_namespace":"arc_a","state":"waiting""#)
+        assert std.text.contains(text, r#""names_replaced_files":true,"files_left_out":0,"failures":0,"days_waiting":2,"waiting":[{"day":"2026-01-02"},{"day":null}]"#)
+        assert std.text.contains(text, r#""measurement":"new","iceberg_namespace":"arc_a","state":"pending","exported":null"#)
+        let (_, all) = asked(["admin"])?
+        for shown in ["/disk/x is damaged", "/disk/z cannot be read", r#""warehouse":"wh""#] { assert std.text.contains(all, shown) }
+        assert !std.text.contains(all, "secret")
+    } }
+}
+
+test "a table whose files went too early is failing, and a pause shows" {
+    provide { arc_metrics.Metrics.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Queue.Live(std.time.seconds(0), std.time.seconds(300)) } { provide { auth.Access.OnlySome(false, false), Requests.Live(Tables {}) } {
+        passed("a/good/", .Did(Passed { there: true }))
+        Queue.all_asked()
+        assert Queue.pause(std.time.millis(10))
+        assert std.text.contains(asked(["read"])?.1, r#""status":"paused","complete":true,"paused":true"#)
+        Queue.resume([])
+        let _ = Queue.missing(["a/good/"])
+        let text = asked(["read"])?.1
+        assert std.text.contains(text, r#""status":"failing""#) && std.text.contains(text, r#""missing_files_since":"20"#)
+    } }
+    provide { arc_metrics.Metrics.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Queue.Live(std.time.seconds(0), std.time.seconds(300)) } { provide { auth.Access.OnlySome(true, false), Requests.Live(Tables {}) } {
+        assert asked(["read"])?.0 == 503
+    } }
+    // A table must not be left out because nobody can say who may read it.
+    provide { arc_metrics.Metrics.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Queue.Live(std.time.seconds(0), std.time.seconds(300)) } { provide { auth.Access.OnlySome(false, true), Requests.Live(Tables {}) } {
+        assert asked(["read"])?.0 == 200
+        passed("a/good/", .Did(Passed { there: true }))
+        assert asked(["read"])?.0 == 503
+    } }
+}
+
+test "a table with files for more commits is behind, one of a deleted database is dropping, and a note from before the start shows" {
+    provide { arc_metrics.Metrics.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Queue.Live(std.time.seconds(0), std.time.seconds(300)) } { provide { auth.Access.OnlySome(false, false), Requests.Live(Tables {}) } {
+        Queue.load_missing([("a/old/", 1_000)])
+        assert std.text.contains(asked(["read"])?.1, r#""measurement":"old","iceberg_namespace":"arc_a","state":"pending","exported":null,"missing_files_since":"1970-01-01T00:00:01Z""#)
+        passed("a/old/", .Did(Passed { there: true }))
+        Queue.all_asked()
+        passed("a/big/", .Did(Passed { there: true, more: true }))
+        assert std.text.contains(asked(["read"])?.1, r#""status":"behind""#) && std.text.contains(asked(["read"])?.1, r#""state":"behind","since":"20"#)
+        passed("a/big/", .Did(Passed { there: true }))
+        assert std.text.contains(asked(["read"])?.1, r#""status":"ok""#)
+        // Each day once, and a hundred at most.
+        let days = [Waiting { day: .Some(20_000 + i / 2), why: "file $i" } for i in 0i64..300]
+        passed("a/big/", .Did(Passed { there: true, waiting: days }))
+        let text = asked(["admin"])?.1
+        assert std.text.contains(text, r#""days_waiting":150"#) && text.split(r#"{"day":"#).len() == 101 && std.text.contains(text, "file 0") && !std.text.contains(text, "file 1\"")
+        // After a restore nobody knows, until the next pass.
+        passed("a/big/", .Failed { why: "broken" })
+        assert Queue.pause(std.time.millis(10))
+        Queue.resume([])
+        assert !std.text.contains(asked(["admin"])?.1, "broken") && std.text.contains(asked(["read"])?.1, r#""status":"starting""#)
+        let _ = Queue.block("a", std.time.millis(10))
+        assert std.text.contains(asked(["read"])?.1, r#""measurement":"big","iceberg_namespace":"arc_a","state":"dropping""#)
+        Queue.unblock("a")
+    } }
+}
+
+test "an answer names a thousand days at most, and counts all" {
+    provide { arc_metrics.Metrics.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Queue.Live(std.time.seconds(0), std.time.seconds(300)) } { provide { auth.Access.OnlySome(false, false), Requests.Live(Tables {}) } {
+        for n in 0..11 { passed("a/t$n/", .Did(Passed { there: true, waiting: [Waiting { day: .Some(20_000 + i), why: "x" } for i in 0i64..100] })) }
+        let text = asked(["read"])?.1
+        assert text.split(r#"{"day":"#).len() == 1_001 && text.split(r#""days_waiting":100,"#).len() == 12
+    } }
+}

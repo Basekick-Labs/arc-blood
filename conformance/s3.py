@@ -39,16 +39,17 @@ class Store:
                 shutil.rmtree(Path(self.dir) / "data", ignore_errors=True)
                 (Path(self.dir) / "data").mkdir()
                 try:
-                    self.start(free_port)
+                    self.start(free_port, 60 if last else 30)
                     break
                 except PortTaken:
                     if last:
                         raise
+                    self.stop()
         except BaseException:
             self.close()
             raise
 
-    def start(self, free_port):
+    def start(self, free_port, most):
         config = Path(self.dir) / "s3.json"
         config.write_text(json.dumps({"identities": [
             {"name": f"t{i}", "credentials": [{"accessKey": key, "secretKey": secret}], "actions": ["Admin", "Read", "Write", "List"]}
@@ -66,7 +67,7 @@ class Store:
                  "-volume.max=1000", "-master.volumeSizeLimitMB=64", "-master.telemetry=false"],
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, cwd=self.dir,
                 env={**os.environ, "WEED_MASTER_VOLUME_GROWTH_COPY_1": "1", "WEED_MASTER_VOLUME_GROWTH_ALLOCATION_DEFERRAL": "0s"})
-        end = time.monotonic() + 60
+        end = time.monotonic() + most
         while True:
             try:
                 if self.call("PUT", "/warm")[0] in (200, 409) and self.call("PUT", "/warm/x", b"x")[0] == 200:
@@ -77,15 +78,20 @@ class Store:
                 log = self.log.read_text(errors="replace")
                 # The reason comes before the stacks of all goroutines.
                 why = [x for x in log.splitlines() if re.match(r"[EF]\d{4} |panic:", x)]
-                taken = self.proc.poll() is not None and "address already in use" in log
+                # With the port of its master taken by another store, the filer finds the filer of that one.
+                # And now and then its volume server never listens, while the rest runs: with other ports it does.
+                taken = self.proc.poll() is None or "address already in use" in log or " bootstrap from [" in log
                 raise (PortTaken if taken else OSError)("SeaweedFS did not start: " + ("\n".join(why[-5:]) or log[-600:]))
             time.sleep(0.2)
 
-    def close(self):
+    def stop(self):
         if self.proc:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(self.proc.pid, signal.SIGKILL)
             self.proc.wait()
+
+    def close(self):
+        self.stop()
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def call(self, method, path, body=b"", query=(), headers=()):

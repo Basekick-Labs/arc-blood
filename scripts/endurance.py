@@ -3,6 +3,7 @@
 
     python3 scripts/endurance.py target/arc                                    # a minute, to check this script
     python3 scripts/endurance.py target/arc --minutes 240 --flood 3 --license FILE [--s3] [--out DIR]
+    python3 scripts/endurance.py target/moves/arc --cold --minutes 2           # also with moves to cold storage; build_moves_test.py builds this server
     python3 scripts/endurance.py --selftest                                    # only the verdict on growth
 
 At the same time: line protocol, MessagePack, CSV imports and MQTT (mosquitto), half of it with the time of now and half for days
@@ -10,6 +11,11 @@ before, a new one every three minutes; compaction of both tiers each minute; ret
 of whole databases; backups; queries in three formats; and a token whose queries are limited. The rate is fixed, so that growth means
 something. At last all writers go as fast as they can (`--flood` minutes): a 503 is right then, a server that the system kills is not.
 Nothing is killed here. The tests that do are kill_server.py and its like.
+
+With `--cold`, finished days move to a second store, every minute, and queries read them there. In rounds, a table, a database and old
+rows move, and then a delete, retention and the deletion of the database have to reach them there. At the end each object that a
+list names is there, no other one is, and the rows of both stores together are compared. The license for it is made here, for the key of
+that build, and allows all that is used.
 
 Retention and continuous queries by their schedules, the limits and the audit log need a license. Without one, the first two are
 started by hand, and the others are off. Only the path of the license goes to the server. Its log has that path and what the license
@@ -29,7 +35,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'conformance'))
 options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 options.add_argument('bin', nargs='?'); options.add_argument('--minutes', type=float, default=1); options.add_argument('--flood', type=float, default=0, metavar='MINUTES')
-options.add_argument('--rate', type=int, default=0, help='rows in a second; 2000, or 400 in a run of less than 30 minutes'); options.add_argument('--s3', action='store_true'); options.add_argument('--license'); options.add_argument('--out')
+options.add_argument('--rate', type=int, default=0, help='rows in a second; 2000, or 400 in a run of less than 30 minutes'); options.add_argument('--s3', action='store_true'); options.add_argument('--license'); options.add_argument('--cold', action='store_true', help='with moves to cold storage'); options.add_argument('--out')
 options.add_argument('--seed', type=int, default=1); options.add_argument('--memory', default='2GB', help='of DuckDB; compaction gets half'); options.add_argument('--compaction-memory', help='another limit for compaction'); options.add_argument('--threads', type=int, default=4)
 options.add_argument('--buffered', default='auto', help='ingest.max_buffered_bytes'); options.add_argument('--selftest', action='store_true')
 A = options.parse_args()
@@ -104,6 +110,7 @@ def selftest():
 
 if A.selftest: selftest(); sys.exit()
 if not A.bin: options.error('the server to test is missing')
+if A.cold and (A.s3 or A.license): options.error('--cold makes its own license, and the hot files have to be local')
 
 import s3, formats
 # It installs its own end for SIGTERM and removes its directory, so it comes after the options.
@@ -116,7 +123,16 @@ if os.path.exists(out + '/result.json'): sys.exit('%s has the results of another
 DATA, BACKUPS, JOBS, WAL, SPILL, DB, LOG = (root + '/' + x for x in ('data', 'backups', 'jobs', 'wal', 'spill', 'arc.db', 'log'))
 TODAY = int(time.time() // 86400) * DAY
 ADMIN = base64.b32encode(os.urandom(30)).decode()
-port, live, store = 0, None, None
+port, live, store, cold = 0, None, None, None
+# How long the writers stay with a day before today until they take the one before it.
+TURN = 180 if LONG or not A.cold else 15
+if A.cold:
+    A.license = root + '/license.json'
+    day = lambda n: (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=n)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    text = json.dumps(dict(version=1, license_key='T', customer_id='test', customer_name='T', tier='enterprise', max_cores=64, max_machines=1, issued_at=day(-1), expires_at=day(30),
+        features=['tiering', 'retention_scheduler', 'cq_scheduler', 'query_governance', 'query_management', 'audit_logging'])).encode()
+    sign = subprocess.run(['openssl', 'dgst', '-sha256', '-sign', os.path.dirname(BIN) + '/key.pem'], input=text, capture_output=True, check=True).stdout
+    with open(A.license, 'w') as f: json.dump(dict(license_file=base64.b64encode(text).decode(), license_signature=base64.b64encode(sign).decode()), f)
 began, rnd = time.time(), random.Random(A.seed)
 stop, slow_end, end_all, seen_all = (threading.Event() for _ in range(4)); flood_began = float('inf')
 trouble, lock, parts, closed, phase = [], threading.Lock(), [], threading.Event(), 'calm'
@@ -211,6 +227,10 @@ def settings():
         ARC_DELETE_ENABLED='true', ARC_RETENTION_ENABLED='true', ARC_SCHEDULER_RETENTION_SCHEDULE='*/2 * * * *' if LONG else '* * * * *', ARC_CONTINUOUS_QUERY_ENABLED='true',
         ARC_MQTT_ENABLED='true', ARC_ENCRYPTION_KEY=base64.b64encode(bytes(range(32))).decode())
     if A.license: e.update(ARC_LICENSE_FILE_PATH=os.path.abspath(A.license), ARC_GOVERNANCE_ENABLED='true', ARC_QUERY_MANAGEMENT_ENABLED='true', ARC_AUDIT_LOG_ENABLED='true', ARC_AUDIT_LOG_INCLUDE_READS='true')
+    if cold:
+        T = 'ARC_TIERED_STORAGE_'
+        e.update({T + 'ENABLED': 'true', T + 'DEFAULT_HOT_MAX_AGE_DAYS': '2', T + 'MIGRATION_SCHEDULE': '* * * * *', T + 'COLD_ENABLED': 'true', T + 'COLD_S3_BUCKET': 'cold', T + 'COLD_S3_PREFIX': 'here', T + 'COLD_S3_USE_SSL': 'false',
+            T + 'COLD_S3_ENDPOINT': 'http://127.0.0.1:%d' % cold.port, T + 'COLD_S3_PATH_STYLE': 'true', T + 'COLD_S3_ACCESS_KEY': s3.KEY, T + 'COLD_S3_SECRET_KEY': s3.SECRET})
     if store: e.update(ARC_DATABASE_EXTERNAL_FILE_CACHE='false', ARC_STORAGE_BACKEND='s3', ARC_STORAGE_S3_BUCKET='endurance', ARC_STORAGE_S3_PREFIX='here', ARC_STORAGE_S3_ENDPOINT='http://127.0.0.1:%d' % store.port, ARC_STORAGE_S3_PATH_STYLE='true', ARC_STORAGE_S3_ACCESS_KEY=s3.KEY, ARC_STORAGE_S3_SECRET_KEY=s3.SECRET)
     return e
 
@@ -237,6 +257,8 @@ ledger = open(out + '/ledger.csv', 'w', newline=''); rows_out = csv.writer(ledge
 recent, acknowledged = collections.defaultdict(lambda: collections.deque(maxlen=3000)), collections.Counter()
 counters = collections.Counter()
 
+# Of each table and day before today: acknowledged rows, the sum of their values, and whether a write got no answer.
+by_day = collections.defaultdict(lambda: [0, 0, False])
 def value(i): return i * 7919 % 1_000_003
 VALUE = 'id * 7919 % 1000003'
 
@@ -244,6 +266,8 @@ def note(table, first, n, t0, grp, state, sent, answered):
     with lock:
         rows_out.writerow((table, first, n, t0, grp, state, '%.6f' % sent, '%.6f' % answered)); acknowledged[table] += n * state
         if table == 'del': in_group[grp] += n * state
+        if A.cold and t0 < TODAY:
+            d = by_day[table, t0 // DAY]; d[0] += n * state; d[1] += sum(map(value, range(first, first + n))) * state; d[2] |= not state
         recent[table].append((first, n, t0, answered))
 
 def take(table, n):
@@ -260,7 +284,7 @@ def when(r, table):
     if r.random() < 0.5: return None
     with lock:
         while True:
-            second = TODAY // 1_000_000 - (3 + int((time.time() - began) // 180)) * 86400 + r.randrange(86400)
+            second = TODAY // 1_000_000 - (3 + int((time.time() - began) // TURN)) * 86400 + r.randrange(86400)
             if second not in used[table]: used[table].add(second); return second * 1_000_000
 
 def lines(table, first, n, t0, more=''): return '\n'.join('%s id=%di,v=%di%s %d' % (table, i, value(i), more, (t0 + i - first) * 1000) for i in range(first, first + n)).encode()
@@ -401,6 +425,123 @@ def see_windows(c, queries):
         for x in c.ask('GET', '/api/v1/continuous_queries/%d/executions?limit=100' % q)['executions']:
             if x['status'] == 'completed': windows[q, x['start_time'], x['end_time']] = x.get('records_written')
 
+# ---------------------------------------------------------------- cold storage
+
+def entries(data):
+    """What the lists of a data directory say: for each table its files and the objects to delete."""
+    top, out = data + '/_arc_tiering/files', {}
+    for d, _, fs in os.walk(top):
+        for f in fs:
+            if f.endswith('.json'):
+                with open(os.path.join(d, f)) as x: out[os.path.relpath(os.path.join(d, f), top)[:-5]] = json.load(x)
+    return out
+
+def object_of(table, e): return '%s/%s-%s.parquet' % (table, e['key'][:-len('.parquet')], e['tag'])
+
+def files_of(table):
+    """The entries of one table. Its list can go at any time, with its database."""
+    try:
+        with open('%s/_arc_tiering/files/%s.json' % (DATA, table)) as f: return json.load(f)['files']
+    except FileNotFoundError: return []
+
+def moved(table, day):
+    """Whether all files of this day are only in the cold store."""
+    at = time.strftime('%Y/%m/%d', time.gmtime(day * 86400)); there = [e for e in files_of(table) if e['key'].startswith(at + '/')]
+    return bool(there) and all(e['state'] == 'cold' for e in there) and not glob_any('%s/%s/%s/**/*.parquet' % (DATA, table, at))
+
+def push(c):
+    """Starts by hand what the schedules do each minute, in a short run."""
+    if LONG: return
+    c.ask('POST', '/api/v1/compaction/trigger?wait=5s&tier=daily', {}, ok=(200, 202, 409, 503)); c.ask('POST', '/api/v1/tiering/migrate', {}, ok=(200, 409, 503))
+
+def in_rounds():
+    """Rows that have to be reached in the cold store: by deletes, by retention and by the deletion of their database. Two files for each day, because one alone is not merged, and only merged files move."""
+    # A backup can hold files for minutes.
+    c, i, patience = Client(), 0, 600 if LONG else 90
+    for _ in every(60 if LONG else 2, 5):
+        i += 1; today = TODAY // DAY; name = 'drop_cold_%d' % i; days = {'e/cdel': today - 100 - i, 'oldc/m': today - 40 - i, name + '/t': today - 10}; kept_on = today - 5 - i % 20
+        def put(table, where, database, day, more=''):
+            for hour in (2, 3): send(c, lambda _, first, n, at: line_protocol(where, first, n, at, database=database, more=more), table, 40, day * DAY + (hour * 3600 + i) * 1_000_000, grp=i)
+        # Both halves of a round are in the same file.
+        def halves(_, first, n, at): return '/write?db=e', {}, '\n'.join('cdel id=%di,v=%di,grp=%di,half=%di %d' % (x, value(x), i, x % 2, (at + x - first) * 1000) for x in range(first, first + n)).encode()
+        for hour in (2, 3): send(c, halves, 'cdel', 40, days['e/cdel'] * DAY + hour * 3_600_000_000, grp=i)
+        put('cold_old', 'm', 'oldc', days['oldc/m'], ',old=true'); put('cold_kept', 'm', 'oldc', kept_on, ',old=false'); put('cold_dropped', 't', name, days[name + '/t'])
+        until('a flush', lambda: c.ask('POST', '/api/v1/write/line-protocol/flush', ok=(200, 500, 503))[0] == 200, 60)
+        end = time.time() + (1500 if LONG else 240)
+        while not all(moved(t, d) for t, d in [*days.items(), ('oldc/m', kept_on)]):
+            if end_all.is_set(): return
+            assert time.time() < end, ('files do not move', {t: [(e['key'], e['state'], e.get('refused')) for e in files_of(t)][-4:] for t in days}); push(c); time.sleep(5 if LONG else 1)
+        # A table without any file gives no row at all.
+        group = lambda: (c.surely('SELECT count(*), count(DISTINCT id) FROM e.cdel WHERE grp = %d' % i) or [[0, 0]])[0]
+        assert group() == [80, 80], ('rows are missing after their move', i, group())
+        def erase_cold(where):
+            for _ in range(patience):
+                status, r = c.ask('POST', '/api/v1/delete', {'database': 'e', 'measurement': 'cdel', 'where': where, 'confirm': True}, ok=(200, 207, 503))
+                if status != 503: return status, r
+                count('cold_deletes_put_off'); time.sleep(1)
+            raise AssertionError('a delete is refused all the time')
+        # Half of a file cannot go, and the answer says so.
+        status, r = erase_cold('grp = %d AND half = 1' % i); assert status == 207 and r.get('cold_rows_not_deleted') == 40 and not r.get('deleted_count') and group() == [80, 80], (status, r, group())
+        status, r = erase_cold('grp = %d' % i); assert status == 200 and r['deleted_count'] == 80 and r.get('cold_deleted_files') and group() == [0, 0], (status, r, group()); count('deletes_in_cold_storage')
+        policy = c.ask('POST', '/api/v1/retention', {'name': 'cold %d' % i, 'database': 'oldc', 'retention_days': 30, 'buffer_days': 0, 'is_active': True})['id']
+        def over():
+            status, r = c.ask('POST', '/api/v1/retention/%d/execute' % policy, {'confirm': True}, ok=(200, 409, 500, 503)); done['rows_by_retention_in_cold_storage'] += r.get('cold_rows_deleted', 0)
+            return status == 200 and c.surely('SELECT count(*) FROM oldc.m WHERE old')[0][0] == 0
+        until('retention in cold storage', over, patience); c.ask('DELETE', '/api/v1/retention/%d' % policy)
+        left = c.surely('SELECT count(*), count(DISTINCT id) FROM oldc.m')[0]; assert left == [80 * i, 80 * i], ('retention took other rows', left, i)
+        until('the deletion of a database', lambda: c.ask('DELETE', '/api/v1/databases/%s?confirm=true' % name, ok=(200, 409, 500, 503))[0] == 200, patience)
+        assert name not in json.dumps(c.ask('GET', '/api/v1/databases')), name; dropped.append(name); count('cold_rounds')
+
+def read_days(token):
+    """Whole days that nobody writes to any more. They move while this asks."""
+    c, r = Client(token), random.Random(A.seed)
+    for _ in every(3 if LONG else 0.5, 5):
+        # A write that took its day long ago can still be on its way.
+        over = int((time.time() - began - SEEN - 15) // TURN)
+        if over < 1: continue
+        table, day = r.choice(['lp', 'mp', 'csv']), TODAY // DAY - 3 - r.randrange(over)
+        with lock: n, total, unsure = by_day[table, day]
+        if unsure or not n: continue
+        sent = time.time(); was = moved('e/' + table, day)
+        got = c.rows("SELECT count(*), count(DISTINCT id), CAST(sum(v) AS BIGINT) FROM %s WHERE time >= TIMESTAMP '%s' AND time < TIMESTAMP '%s'" % (TABLES[table], stamp(day * DAY), stamp((day + 1) * DAY)))
+        if got is None: put_off('days', sent); continue
+        assert got[0] == [n, n, total], ('a day has other rows', table, day, 'in the cold store before' if was else 'not moved before', got[0], [n, n, total])
+        count('queries_of_cold_days' if was else 'queries_of_days'); good['days'] = time.time()
+
+def cold_objects():
+    b = s3.Bucket.__new__(s3.Bucket); b.store, b.name, b.prefix = cold, 'cold', 'here'
+    return {k.removeprefix('here/') for k in b.list()}
+
+def all_moved(c):
+    """What can move has moved, and nothing is left to delete. Afterwards the lists and the store say the same."""
+    said = collections.deque(maxlen=1)
+    def over():
+        status, r = c.ask('POST', '/api/v1/tiering/migrate', {}, ok=(200, 409, 503)); lists = entries(DATA).values()
+        said.append((status, r)); return status == 200 and not r.get('migrated') and r.get('status') == 'completed' and all(e['state'] == 'cold' and not os.path.exists('%s/%s/%s' % (DATA, t, e['key'])) for t, l in entries(DATA).items() for e in l['files']) and not any(l.get('drop') for l in lists)
+    try: until('all moves are over', over, 1800 if LONG else 240)
+    except AssertionError as e: raise AssertionError((e.args, said))
+    named = {object_of(t, e) for t, l in entries(DATA).items() for e in l['files']}; there = {k for k in cold_objects() if not k.startswith('_arc_tiering/')}
+    if named != there: wrong('the lists and the cold store differ: missing', sorted(named - there)[:4], 'not in a list', sorted(there - named)[:4])
+    done['files_moved'] = len(named)
+
+def together(data, to):
+    """The files of a data directory that count, and the objects that its lists name, in one directory."""
+    lists = entries(data); elsewhere = {'%s/%s' % (t, e['key']) for t, l in lists.items() for e in l['files'] if e['state'] != 'copying'}
+    for d, ds, fs in os.walk(data):
+        if d == data: ds[:] = [x for x in ds if not x.startswith('_')]
+        for f in fs:
+            key = os.path.relpath(os.path.join(d, f), data)
+            if f.endswith('.parquet') and key not in elsewhere: os.makedirs(os.path.dirname('%s/%s' % (to, key)), exist_ok=True); os.link(os.path.join(d, f), '%s/%s' % (to, key))
+    for t, l in lists.items():
+        for e in l['files']:
+            if e['state'] != 'cold': continue
+            name = object_of(t, e); status, body, _ = cold.call('GET', '/cold/here/' + name); assert status == 200 and len(body) == e['size'], ('an object that a list names', name, status)
+            os.makedirs(os.path.dirname('%s/%s' % (to, name)), exist_ok=True)
+            with open('%s/%s' % (to, name), 'wb') as f: f.write(body)
+    return to
+
+# By backup, the objects of some tables that counted when it had ended.
+cold_then = {}
 last_backup = False
 def back_up():
     global last_backup
@@ -417,6 +558,7 @@ def back_up():
             assert 'did not end in time' in s.get('error', ''), s
             continue
         backups.append((at, s['backup_id'], s)); count('backups')
+        if cold: cold_then[s['backup_id']] = {object_of('e/' + t, e) for t in ('lp', 'mp', 'csv', 'src') for e in files_of('e/' + t) if e['state'] == 'cold'}
         for _, id, _ in backups[:-2]:
             if os.path.exists(BACKUPS + '/' + id): c.close(); c.ask('DELETE', '/api/v1/backup/' + id, timeout=900)
 
@@ -506,8 +648,9 @@ def sample(broker):
             with contextlib.suppress(OSError): s['children_memory'] += sizes(pid)[0]
         for name, path in names.items(): s[name.lower()], s[name.lower() + '_files'] = weight(path)
         s['data'], s['data_files'] = weight(store.dir if store else DATA)
+        s['cold'], s['cold_files'] = weight(cold.dir) if cold else (0, 0); s['cold_lists'], _ = weight(DATA + '/_arc_tiering')
         s['arc_db'], s['arc_db_wal'], s['log'] = file_size(DB), file_size(DB + '-wal'), file_size(LOG)
-        s['broker_memory'] = sizes(broker.p.pid)[0]; s['store_memory'] = sizes(store.proc.pid)[0] if store else 0
+        s['broker_memory'] = sizes(broker.p.pid)[0]; s['store_memory'] = sizes((store or cold).proc.pid)[0] if store or cold else 0
         text = c.raw('GET', '/metrics')[1].decode()
         for name in ('arc_buffer_memory_pressure', 'arc_buffer_bytes_buffered', 'arc_buffer_records_buffered_total', 'arc_buffer_records_written_total'): s[name] = float((re.search('^%s (.*)$' % name, text, re.M) or [0, 0])[1])
         if fields is None: fields = csv.DictWriter(f, list(s)); fields.writeheader()
@@ -526,6 +669,8 @@ def look_into_memory():
         status, r = c.ask('POST', '/api/v1/query', {'sql': 'SELECT tag, memory_usage_bytes, temporary_storage_bytes FROM duckdb_memory()'}, ok=(200, 400, 403, 429, 500, 503))
         with open(out + '/memory.txt', 'a') as f:
             f.write('==== after %d s\nDuckDB: %s %s\n' % (at, status, json.dumps(r)[:4000])); f.flush()
+            if sys.platform == 'linux':
+                with contextlib.suppress(OSError): f.write(open('/proc/%d/smaps_rollup' % live.pid).read())
             # It stops the process for a moment.
             if sys.platform == 'darwin' and i % 6 == 0:
                 with contextlib.suppress(subprocess.TimeoutExpired): subprocess.run(['vmmap', '--summary', str(live.pid)], stdout=f, stderr=subprocess.STDOUT, timeout=60)
@@ -535,6 +680,9 @@ def look_into_memory():
 # What a server without a fault says in such a run: the text, how often at most, and why. Without a number it may come as often as it likes.
 # The server starts twice.
 EXPECTED = [
+    ('^Startup tier scan was cancelled because the server is shutting down', lambda: 2 if A.cold else 0, 'the last start of the run is stopped soon'),
+    ('^Files in cold storage are not in the backup$', lambda: done['backups'] + done['backups_failed'] if A.cold else 0, 'the check of the backup takes them from the store'),
+    ('^tiered_storage.enabled is on, but this port of Arc does not have that feature yet', lambda: 2 if A.cold else 0, 'a normal build moves nothing yet, and this one does'),
     ('^Enterprise license not configured', lambda: 0 if A.license else 2, 'a run without one'),
     ('^Query rejected: rate limit exceeded$', lambda: done['queries_over_the_limit'], 'one client asks too often, and counts its refusals'),
     ('^Query result reached the governance row cap', lambda: done['queries_within_the_limit'], 'the same client asks for too many rows'),
@@ -589,15 +737,16 @@ def duck(sql, *, one=False):
 
 LEDGER = "(SELECT * FROM read_csv('%s/ledger.csv', header=false, columns={'t':'VARCHAR','first':'BIGINT','n':'BIGINT','t0':'BIGINT','grp':'BIGINT','state':'BIGINT','sent':'DOUBLE','answered':'DOUBLE'}))" % out
 
-def compare(what, files, table, which='true', known='true', columns='id, v'):
-    """The rows of the files against the requests: `which` have to be there, and `known` may be."""
+def compare(what, files, table, which='true', known='true', columns='id, v', also=None):
+    """The rows of the files against the requests: `which` have to be there, and `known` may be. A row that is only in `also` is not missing."""
     if not glob_any(files): return wrong(what, 'has no file')
     r = duck("""CREATE TEMP TABLE have AS SELECT %(columns)s, epoch_us(time) AS t FROM read_parquet('%(files)s', union_by_name=true);
         CREATE TEMP TABLE sent AS SELECT unnest(range(first, first + n)) AS id, t0, first, state, (%(which)s) AS must FROM %(ledger)s WHERE t = '%(table)s' AND (%(known)s);
+        CREATE TEMP TABLE found AS SELECT id FROM have %(also)s;
         SELECT (SELECT count(*) FROM have) AS n, (SELECT count(*) FROM sent WHERE must AND state = 1) AS expected, (SELECT count(*) - count(DISTINCT id) FROM have) AS twice,
-            (SELECT count(*) FROM sent ANTI JOIN have USING (id) WHERE must AND state = 1) AS missing, (SELECT min(id) FROM sent ANTI JOIN have USING (id) WHERE must AND state = 1) AS first_missing,
+            (SELECT count(*) FROM sent ANTI JOIN found USING (id) WHERE must AND state = 1) AS missing, (SELECT min(id) FROM sent ANTI JOIN found USING (id) WHERE must AND state = 1) AS first_missing,
             (SELECT count(*) FROM have ANTI JOIN sent USING (id)) AS unknown, (SELECT min(id) FROM have ANTI JOIN sent USING (id)) AS first_unknown,
-            (SELECT count(*) FROM have JOIN sent USING (id) WHERE t IS DISTINCT FROM t0 + id - first OR v IS DISTINCT FROM %(value)s) AS changed""" % dict(columns=columns, files=files, table=table, which=which, known=known, value=VALUE, ledger=LEDGER), one=True)
+            (SELECT count(*) FROM have JOIN sent USING (id) WHERE t IS DISTINCT FROM t0 + id - first OR v IS DISTINCT FROM %(value)s) AS changed""" % dict(also="UNION SELECT id FROM read_parquet('%s', union_by_name=true)" % also if also and glob_any(also) else '', columns=columns, files=files, table=table, which=which, known=known, value=VALUE, ledger=LEDGER), one=True)
     checks[what] = r
     if r['twice'] or r['missing'] or r['unknown'] or r['changed']: wrong(what, r)
 
@@ -613,6 +762,9 @@ def check_rows(where):
     gone = ', '.join(map(str, deleted)) or 'NULL'
     compare('del', where + '/e/del/**/*.parquet', 'del', 'grp NOT IN (%s)' % gone if deleted else 'true', 'grp NOT IN (%s)' % gone if deleted else 'true')
     compare('kept', where + '/old/m/**/*.parquet', 'kept')
+    if cold:
+        compare('kept in cold storage', where + '/oldc/m/**/*.parquet', 'cold_kept')
+        if glob_any(where + '/e/cdel/**/*.parquet'): wrong('a file is there whose rows were all deleted in cold storage')
     if A.flood: compare('flood', where + '/e/flood/**/*.parquet', 'flood')
     assert not [d for d in os.listdir(where) if d.startswith('drop_')], 'a deleted database is there'
 
@@ -637,7 +789,10 @@ def check_queries(where, copied, per_minute):
 def check_backup():
     if not backups: return
     at, id, status = backups[-1]; where = '%s/%s/data' % (BACKUPS, id); assert os.path.exists('%s/%s/manifest.json' % (BACKUPS, id)), id
-    for table in ('lp', 'mp', 'csv', 'src'): compare('backup ' + table, '%s/e/%s/**/*.parquet' % (where, table), table, 'answered < %f' % at)
+    # The files in the cold store are not in a backup. So what it does not have has to be in those that were there when it ended, and none of them goes away.
+    for name in cold_then.get(id, ()): path = root + '/cold_then/' + name; os.makedirs(os.path.dirname(path), exist_ok=True); os.link(root + '/together/' + name, path)
+    also = lambda table: root + '/cold_then/e/%s/**/*.parquet' % table if cold else None
+    for table in ('lp', 'mp', 'csv', 'src'): compare('backup ' + table, '%s/e/%s/**/*.parquet' % (where, table), table, 'answered < %f' % at, also=also(table))
     gone = [g for g, t in deleted.items() if t < at]
     still = 'grp NOT IN (%s)' % ', '.join(map(str, gone)) if gone else 'true'
     never = 'grp NOT IN (%s)' % ', '.join(map(str, deleted)) if deleted else 'true'
@@ -662,7 +817,7 @@ def fetch():
         path = os.path.join(DATA, k); os.makedirs(os.path.dirname(path), exist_ok=True); status, body, _ = store.call('GET', '/endurance/here/' + k); assert status == 200, (k, status)
         with open(path, 'wb') as f: f.write(body)
 
-def counts(c): return {t: c.surely('SELECT count(*), count(DISTINCT id), CAST(sum(v) AS BIGINT) FROM ' + t, 120)[0] for t in [*TABLES.values(), 'e.del', 'old.m', 'e.copied', *(['e.flood'] if A.flood else [])]}
+def counts(c): return {t: c.surely('SELECT count(*), count(DISTINCT id), CAST(sum(v) AS BIGINT) FROM ' + t, 120)[0] for t in [*TABLES.values(), 'e.del', 'old.m', 'e.copied', *(['oldc.m'] if A.cold else []), *(['e.flood'] if A.flood else [])]}
 
 def flood(token):
     """Wide rows from every writer, as fast as they go."""
@@ -692,9 +847,10 @@ def until(what, true, seconds):
     return r
 
 def main():
-    global store, phase, flood_began
+    global store, cold, phase, flood_began
     room = LEAST_FREE + (15 << 30) * LONG; assert shutil.disk_usage(root).free > room, 'this run needs %d GB of free disk' % (room >> 30)
     if A.s3: store = s3.Store(free_port); assert store.call('PUT', '/endurance')[0] in (200, 409)
+    if A.cold: cold = s3.Store(free_port); assert cold.call('PUT', '/cold')[0] in (200, 409)
     broker = Broker('broker', 'allow_anonymous true', 'max_queued_messages 0', 'max_inflight_messages 100')
     print('files in', root, 'results in', out, 'seed', A.seed, 'rate', RATE, flush=True)
     start(); c = Client()
@@ -715,6 +871,7 @@ def main():
     writers = [part(write, line_protocol, 'lp', 1, RATE // 4), part(write, lambda *a: line_protocol(*a, zipped=True), 'lp', 2, RATE // 8), part(write, columns, 'mp', 1, RATE // 4), part(write, columns, 'mp', 3, RATE // 8),
         part(write, table_of_text, 'csv', 5, RATE // 8), part(write_source), part(publish, broker), part(write_old), part(write_and_delete), part(make_and_drop), part(back_up), part(read_recent, tokens['reader']), part(read_last, tokens['reader'])]
     writers.append(part(read_limited, tokens['limited']) if A.license else part(by_hand, policy, queries))
+    if cold: writers += [part(in_rounds), part(read_days, tokens['reader'])]
     watchers = [part(sample, broker), part(look_into_memory), part(watch_queries, queries)]
     slow_end.wait(A.minutes * 60); slow_end.set()
     for t in writers: t.join(3900); assert not t.is_alive(), ('this does not end', t.name)
@@ -752,6 +909,7 @@ def main():
         until('a compaction', over, 3600)
     pending = lambda: [k for k in (far_keys() if store else [os.path.relpath(os.path.join(d, f), DATA) for d, _, fs in os.walk(DATA + '/_compaction_state') for f in fs]) if k.startswith('_compaction_state/') and k.endswith('.json')]
     until('the compaction jobs are over', lambda: not pending(), 180)
+    if cold: all_moved(c)
     end_all.set()
     for t in watchers: t.join(60); assert not t.is_alive(), t.name
     for name in ('arc_buffer_flush_failures_total', 'arc_buffer_records_dropped_total', 'arc_audit_events_dropped_total', 'arc_audit_write_errors_total', 'arc_wal_failed_writes_total', 'arc_wal_quarantined_files_total',
@@ -767,11 +925,12 @@ def main():
     with lock: ledger.flush()
     written = {x['t']: int(x['n']) for x in duck('SELECT t, CAST(sum(n) AS BIGINT) AS n FROM %s WHERE state = 1 GROUP BY 1' % LEDGER)}
     assert written == {k: n for k, n in acknowledged.items() if n}, ('the ledger is not whole', written, dict(acknowledged))
-    check_rows(DATA); check_queries(DATA, *queries); check_backup()
+    where = together(DATA, root + '/together') if cold else DATA
+    check_rows(where); check_queries(where, *queries); check_backup()
     # What queries answer, with the values.
     gone = ', '.join(map(str, deleted)) or 'NULL'
     sums = {x['t']: [x['n'], x['n'], x['v']] for x in duck("SELECT t, count(*) AS n, CAST(sum(%s) AS BIGINT) AS v FROM (SELECT t, unnest(range(first, first + n)) AS id FROM %s WHERE state = 1 AND (t <> 'del' OR (grp IN (%s)) IS NOT TRUE)) GROUP BY 1" % (VALUE, LEDGER, gone))}
-    for table, name in {**TABLES, 'del': 'e.del', 'kept': 'old.m', **({'flood': 'e.flood'} if A.flood else {})}.items():
+    for table, name in {**TABLES, 'del': 'e.del', 'kept': 'old.m', **({'cold_kept': 'oldc.m'} if cold else {}), **({'flood': 'e.flood'} if A.flood else {})}.items():
         if before[name] != sums.get(table, [0, 0, None]): wrong('the server counts other rows', name, before[name], sums.get(table))
     if before['e.copied'][:2] != [checks['copied']['n']] * 2: wrong('the server counts other rows', 'e.copied', before['e.copied'], checks['copied'])
     done['start_ms_with_all_data'] = int(1000 * start()); after = counts(Client()); finish()
@@ -781,7 +940,7 @@ def main():
 def judge():
     """Whether each part did something, growth, and the log."""
     must = ['requests_lp', 'requests_mp', 'requests_csv', 'requests_src', 'messages', 'deletes', 'drops', 'compactions', 'queries', 'queries_msgpack', 'queries_arrow', 'last_minutes', 'rows_by_retention']
-    must += ['queries_over_the_limit', 'queries_within_the_limit'] * bool(A.license) + ['backups'] + ['flood_requests'] * bool(A.flood)
+    must += ['queries_over_the_limit', 'queries_within_the_limit'] * bool(A.license) + ['backups'] + ['flood_requests'] * bool(A.flood) + ['cold_rounds', 'deletes_in_cold_storage', 'rows_by_retention_in_cold_storage', 'queries_of_cold_days', 'files_moved'] * A.cold
     idle = [m for m in must if not done[m]]
     if idle: wrong('this never happened, so the test says nothing about it:', idle)
     if done['refused_writes_in_the_calm_part']: wrong('writes were refused at a rate that the server has to take:', done['refused_writes_in_the_calm_part'], dict(notes))
@@ -803,7 +962,7 @@ def report():
     for text, n in strange.items(): wrong('in the log, %d times: %s' % (n, text))
     slow = {}
     for (route, slot), x in sorted(latencies.items()): x.sort(); slow.setdefault(route, {})[slot * 10] = {'n': len(x), 'p50_ms': round(1000 * x[len(x) // 2], 1), 'p99_ms': round(1000 * x[len(x) * 99 // 100], 1)}
-    hourly = {name: show(slope(samples, name), name) + ' an hour' for name in [*BOUNDED, 'data', 'arc_db', 'log'] if len(samples) > 8}
+    hourly = {name: show(slope(samples, name), name) + ' an hour' for name in [*BOUNDED, 'data', *['cold', 'cold_lists'] * A.cold, 'arc_db', 'log'] if len(samples) > 8}
     top = {name: show(max(s[name] for s in samples + flood_samples), name) for name in [*BOUNDED, 'children_memory'] if samples}
     result = dict(ok=not trouble, trouble=trouble, minutes=A.minutes, flood=A.flood, rate=RATE, seed=A.seed, s3=A.s3, licensed=bool(A.license), memory_limit=A.memory, compaction_memory_limit=A.compaction_memory or 'half', threads=A.threads, system=sys.platform, acknowledged=acknowledged, done=done, checks=checks, growth=hourly, highest=top, notes=notes, log=seen, errors={' '.join(map(str, k)): n for k, n in errors.items()}, latency=slow)
     with open(out + '/result.json', 'w') as f: json.dump(result, f, indent=1)
@@ -824,7 +983,7 @@ finally:
     report()
     if trouble:
         # Both helpers remove their files at the end.
-        for name, path in (('store', store and store.dir), ('broker', mqtt_broker.ROOT)):
+        for name, path in (('store', store and store.dir), ('cold', cold and cold.dir), ('broker', mqtt_broker.ROOT)):
             if path and os.path.isdir(path):
                 with contextlib.suppress(OSError, shutil.Error): shutil.copytree(path, root + '/' + name)
 if trouble: print('FAILED:', len(trouble), 'seed', A.seed, 'files in', root, *trouble[:12], sep='\n  ', file=sys.stderr); sys.exit(1)

@@ -1,0 +1,117 @@
+/// The Iceberg export in the server. With `on` false, as in every server for users so far, each layer here does nothing.
+namespace arc
+
+/// With `iceberg.ingest_export_interval = 0` only the timed pass finds what ingest stores.
+fn asks_after_flush(e: Option<iceberg_export.ExportSettings>) -> bool { if e is .Some(x) { x.ingest_interval.ns > 0 } else { false } }
+
+/// What ingest stores. A file that may be there is compared with the whole table at once.
+layer ingest.FlushEvents.ToExport(on: bool): ingest.FlushEvents needs { ingest.FlushEvents, iceberg_export.Queue } {
+    fn stored(f: ingest.StoredFile) {
+        if on { iceberg_export.Queue.stored("${f.database}/${f.measurement}/", !f.sure) }
+        ingest.FlushEvents.stored(f)
+    }
+    ..
+}
+
+/// What compaction, retention and deletes need.
+layer compaction.Published.OfExport(on: bool): compaction.Published needs { iceberg_export.Queue, std.Log } {
+    fn publishes(measurement: str) -> bool { on && iceberg_export.Queue.publishes(measurement) }
+    fn changed(measurement: str) { if on { iceberg_export.Queue.changed(measurement, true) } }
+    fn settle(measurement: str, limit: std.time.Duration) -> bool { !on || iceberg_export.Queue.settle(measurement, limit) }
+    fn missing(measurements: [str]) { if on { iceberg_export.note_missing(measurements) } }
+}
+
+/// The delete of a database drops its exported tables. [[iceberg_export.run_drops]] has to run beside it.
+layer lifecycle.ExportedTables.OfExport(on: bool): lifecycle.ExportedTables needs { iceberg_export.Drops } {
+    fn look(database: str) -> u64 { if on { iceberg_export.Drops.look(database) } else { 0 } }
+    fn dropping(ticket: u64) -> Option<str> { if on { iceberg_export.Drops.dropping(ticket) } else { .None } }
+    fn dropped(ticket: u64) { if on { iceberg_export.Drops.dropped(ticket) } }
+}
+
+/// A restore exchanges files while no pass runs.
+layer backup.Exports.OfExport(on: bool): backup.Exports needs { iceberg_export.Queue } {
+    fn pause(limit: std.time.Duration) -> bool { !on || iceberg_export.Queue.pause(limit) }
+    fn resume(databases: Vec<str>) { if on { iceberg_export.Queue.resume(databases) } }
+}
+
+/// The names that the export has in the store. None while it is off, as in Go Arc.
+fn own_dirs_of(x: Option<iceberg_export.ExportSettings>) -> storage.OwnDirs {
+    if x is .Some(e) { storage.OwnDirs { space_prefix: e.tables.space_prefix.clone(), warehouse: e.tables.warehouse.clone() } } else { storage.OwnDirs {} }
+}
+
+/// Before the first token is shown, because it can refuse the start. Its tables: [[prepare_tables]].
+fn check_export(x: Option<iceberg_export.ExportSettings>, s: arc_config.Settings) needs { storage.Storage, std.Log, std.sys.Fs } fails { CannotStart } {
+    let .Some(e) = x else { return }
+    let (shared, asked) = (s.text("auth.db_path"), s.text("iceberg.catalog_db_path"))
+    // The default names a file, also for who has moved `auth.db_path`. Only when that file is there, Go Arc can have kept the catalog in it.
+    let unset = asked.trim().is_empty() || asked == "./data/arc.db" && !(std.sys.Fs.exists(asked) ?? true)
+    if !unset && !auth.same_db_file(shared, asked) {
+        fail CannotStart { text: "Failed to load config: iceberg.catalog_db_path ($asked) is another file than auth.db_path ($shared): this port of Arc keeps the catalog of the Iceberg export only there. Give both the same path" }
+    }
+    match try iceberg_export.shadowed(e.tables) {
+        .Ok(.None) => {},
+        .Ok(.Some(dir)) => fail CannotStart { text: "Cannot start with iceberg.enabled: the directory $dir in storage.local_path holds data that is not of the export, and the export would hide it. Set iceberg.warehouse or iceberg.namespace_prefix to another name, or move that data" },
+        .Err(u) => fail CannotStart { text: "Cannot start with iceberg.enabled: the directories of the export cannot be read: ${u.text}" },
+    }
+    let root = if storage.Storage.configured(.Hot) is .Some(info) { info.root.clone() } else { "" }
+    if !is_plain_path("$root/${e.tables.warehouse}") {
+        std.Log.warn("Other engines may not find the exported Iceberg tables: DuckDB and PyIceberg do not decode the paths in them, and this one has a space, % or a letter outside ASCII", [.Str("storage_path", root), .Str("warehouse", e.tables.warehouse)])
+    }
+}
+
+/// What an earlier server left: drops that did not end, and tables whose published version names files that are gone. Before any
+/// file is deleted and before any pass.
+fn take_up_export(on: bool) needs { iceberg_export.Drops, iceberg_export.Queue, sql.Db } fails { CannotStart } {
+    if !on { return }
+    iceberg_export.Drops.take_up() catch { e => fail CannotStart { text: "Cannot read the drops of the Iceberg export: $e" } }
+    iceberg_export.take_up_missing() catch { e => fail CannotStart { text: "Cannot read the notes of the Iceberg export: $e" } }
+}
+
+/// The workers, the timer and the drops, until the caller's scope is cancelled. They begin when compaction has looked at what an earlier
+/// server left.
+fn run_export(x: Option<iceberg_export.ExportSettings>, looked: std.sync.Channel<()>)
+    needs { iceberg_export.Queue, iceberg_export.Chores, iceberg_export.Drops, compaction.OpenJobs, sql.Db, storage.Storage, arc_metrics.Metrics, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+{
+    let .Some(e) = x else { return }
+    // Only a look: what is in there is for the start.
+    while !looked.is_closed() { if (try std.tasks.sleep(std.time.millis(50))) is .Err(_) { return } }
+    while !run_tasks(e) {
+        std.Log.error("The Iceberg export does not run: the system refuses more threads. The server tries again in 30 seconds")
+        if (try std.tasks.sleep(std.time.seconds(30))) is .Err(_) { return }
+    }
+}
+
+/// False when the system had no thread for one of them. Then none has begun.
+fn run_tasks(e: iceberg_export.ExportSettings) -> bool
+    needs { iceberg_export.Queue, iceberg_export.Chores, iceberg_export.Drops, compaction.OpenJobs, sql.Db, storage.Storage, arc_metrics.Metrics, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+{
+    let begin: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer begin.release()
+    let refused = std.sync.Atomic.new<bool>(false)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork { if may_begin(begin, refused) { iceberg_export.run_worker(e.tables, true) } })
+        tasks.push_linear(fork { if may_begin(begin, refused) { iceberg_export.run_timer(e.tables, e.interval) } })
+        tasks.push_linear(fork { if may_begin(begin, refused) { iceberg_export.run_drops() } })
+        // Last: the compiler (0.0.28) refuses a fork that follows a loop with forks.
+        for _ in 0u64..e.workers { tasks.push_linear(fork { if may_begin(begin, refused) { iceberg_export.run_worker(e.tables, false) } }) }
+        // Not after a refusal: a task that starts late would begin alone.
+        if !refused.load(.SeqCst) { begin.close() }
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok<()>(move t) }
+    }
+    !refused.load(.SeqCst)
+}
+
+/// Whether the path is the same as in a URL.
+fn is_plain_path(path: str) -> bool {
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '/' || b == '.' || b == '_' || b == '-' || b == '~') { return false }
+    }
+    true
+}
+
+test "a path that readers of the export cannot open is found" {
+    for p in ["/data/arc/wh", "/a-b_c.d~1/"] { assert is_plain_path(p) }
+    for p in ["/my data", "/a%20b", "/dañado", "/a#b", "/a?b"] { assert !is_plain_path(p) }
+}

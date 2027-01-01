@@ -1,0 +1,144 @@
+/// The `iceberg.*` settings, and what the start of the server checks for them.
+namespace iceberg_export
+
+/// What the server needs to run the export.
+pub struct ExportSettings {
+    pub tables: Tables
+    /// The least time between two passes of a table that ingest asks for. 0: only the timed comparison finds its files.
+    pub ingest_interval: std.time.Duration
+    /// The time between two comparisons of all tables.
+    pub interval: std.time.Duration
+    /// How many tables are worked on at once.
+    pub workers: u64
+}
+
+/// Go Arc's limits.
+priv const LEAST_INGEST_INTERVAL: i64 = 5
+priv const MOST_APPENDS: i64 = 32
+priv const MOST_PASSES: i64 = 16
+priv const MOST_SERIES: i64 = 1000
+priv const LEAST_VERSION_AGE: i64 = 120
+/// For `iceberg.reconcile_concurrency = 0`: a first pass can read thousands of footers.
+priv const USUAL_WORKERS: i64 = 4
+/// Leftovers are at least that old before they go.
+priv const LEAST_GRACE_MS: i64 = 3_600_000
+
+priv fn refuse(text: str) fails { arc_config.ConfigError } { fail arc_config.ConfigError { message: text.clone() } }
+
+/// None while `iceberg.enabled` is off: then nothing else is looked at, as in Go Arc. `root`: the absolute `storage.local_path`, `cwd`: where
+/// a relative `iceberg.warehouse` begins. The texts are Go's, except for what only this port refuses.
+pub fn export_settings(s: arc_config.Settings, root: str, cwd: str) -> Option<ExportSettings> fails { arc_config.ConfigError } {
+    if !s.flag("iceberg.enabled") { return .None }
+    let backend = s.text("storage.backend").trim().lower()
+    if backend != "local" { refuse("iceberg.enabled is on, and storage.backend is \"$backend\": this port of Arc exports only tables on a local disk so far")? }
+    if s.flag("tiered_storage.enabled") && s.flag("tiered_storage.cold.enabled") {
+        refuse("iceberg.enabled and tiered_storage.cold.enabled are both on: this port of Arc cannot export files in cold storage so far. Turn one of them off")?
+    }
+    let layout = s.text("iceberg.layout")
+    if !(layout is "" | "warehouse") { refuse("iceberg.layout is \"$layout\", but this port of Arc has only \"warehouse\" so far")? }
+    let every = s.int("iceberg.reconcile_interval")
+    if every < 1 { refuse("iceberg.reconcile_interval must be >= 1 (got $every): it is the interval between reconcile passes, and values below 1 would not define a valid schedule")? }
+    let ingest = s.int("iceberg.ingest_export_interval")
+    if ingest < 0 || ingest > 0 && ingest < LEAST_INGEST_INTERVAL {
+        refuse("iceberg.ingest_export_interval must be 0 or at least $LEAST_INGEST_INTERVAL (got $ingest): it is the least time, in seconds, between two exports of a table that ingest causes; 0 turns that trigger off")?
+    }
+    let series = s.int("iceberg.export_lag_table_series")
+    if series < 0 || series > MOST_SERIES { refuse("iceberg.export_lag_table_series must be between 0 and $MOST_SERIES, got $series: how many tables get their own export lag series on /metrics; 0 writes none")? }
+    let appends = s.int("iceberg.ingest_export_concurrency")
+    if appends < 1 || appends > MOST_APPENDS { refuse("iceberg.ingest_export_concurrency must be between 1 and $MOST_APPENDS, got $appends: how many tables' ingest appends run at once; 1 exports one table at a time")? }
+    let passes = s.int("iceberg.reconcile_concurrency")
+    if passes < 0 || passes > MOST_PASSES { refuse("iceberg.reconcile_concurrency must be between 0 and $MOST_PASSES, got $passes: how many tables' reconcile passes run at once; 0 picks by the storage, 1 reconciles one table at a time")? }
+    let age = s.int("iceberg.min_version_age")
+    if age < LEAST_VERSION_AGE {
+        refuse("iceberg.min_version_age must be at least $LEAST_VERSION_AGE (got $age): it is how long, in seconds, a published table version stays on disk after the next one is published, and a reader that resolved a version must be able to open it")?
+    }
+    let snapshots = s.int("iceberg.retain_snapshots")
+    if snapshots < 1 { refuse("iceberg.retain_snapshots must be >= 1 (got $snapshots): it is the number of snapshots kept per table, and values below 1 would leave snapshot and metadata growth unbounded")? }
+    let prefix = s.text("iceberg.namespace_prefix")
+    if prefix.contains(".") || prefix.contains("/") { refuse("iceberg.namespace_prefix must not contain a dot or a slash (got \"$prefix\"): it is the start of the name of a directory for each database, <prefix>_<database>.db")? }
+    // A day at most, so that no sum of times can leave the range.
+    let (every, ingest, age) = (std.num.min(every, 86_400), std.num.min(ingest, 86_400), std.num.min(age, 31_536_000))
+    .Some(ExportSettings {
+        tables: Tables {
+            warehouse: warehouse_key(s.text("iceberg.warehouse"), root, cwd)?
+            space_prefix: if prefix.is_empty() { "arc" } else { prefix }
+            snapshots: snapshots.to_u64()
+            min_age_ms: age * 1000
+            grace_ms: std.num.max(2 * every * 1000, LEAST_GRACE_MS)
+            sweep: s.flag("iceberg.orphan_sweep_enabled")
+        }
+        ingest_interval: std.time.seconds(ingest)
+        interval: std.time.seconds(every)
+        workers: (if passes > 0 { passes } else { std.num.min(appends, USUAL_WORKERS) }).to_u64()
+    })
+}
+
+/// The path without `.`, `..` and double slashes, as its parts.
+priv fn parts_of(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in path.split("/") {
+        if p is "" | "." { continue }
+        if p == ".." { let _ = try out.pop() } else { out.push(p.clone()) }
+    }
+    out
+}
+
+/// `iceberg.warehouse` as a key in the store of the databases, "" for its root. Compared by whole names: `/data/wh-other` is not in `/data/wh`.
+fn warehouse_key(asked: str, root: str, cwd: str) -> str fails { arc_config.ConfigError } {
+    let path = asked.trim()
+    if path.is_empty() { return "" }
+    if path.starts_with("file://") {
+        path = path["file://".len()..path.len()].clone()
+        if path.contains("%") || !path.starts_with("/") { refuse("iceberg.warehouse is a URI that this port of Arc does not read: give the path of the directory itself")? }
+    } else if path.contains("://") {
+        refuse("iceberg.warehouse is not on a local disk, and storage.backend is \"local\": it has to be a directory inside of storage.local_path")?
+    }
+    let (top, all) = (parts_of(root), parts_of(if path.starts_with("/") { path } else { "$cwd/$path" }))
+    let inside = all.len() >= top.len()
+    if inside { for i in 0..top.len() { if all[i] != top[i] { inside = false } } }
+    if !inside { refuse("iceberg.warehouse must be inside of storage.local_path: the tables name the data files there, and a backup covers nothing else")? }
+    let below: Vec<str> = [all[i].clone() for i in top.len()..all.len()]
+    for p in below { if p.starts_with("_") || p.starts_with(".") { refuse("iceberg.warehouse has the directory \"$p\" in it: names that begin with _ or . belong to Arc itself")? } }
+    std.text.join(below, "/")
+}
+
+/// The export would hide this directory, and it holds something that no export has written: a database, or a measurement of one. None when
+/// there is none. Go Arc hides it with a warning, so its rows are gone for everybody who asks. What cannot be listed is told as such.
+pub fn shadowed(s: Tables) -> Option<str> needs { storage.Storage } fails { Unlisted } {
+    let own = s.own(storage.Storage.configured(.Hot) is .Some(info) && info.folds_case)
+    for dir in dirs_in("")? {
+        // A namespace has one directory for each table, and that only its metadata.
+        if dir != s.warehouse && own.hides(dir) && !(own.folds && std.text.eq_ignore_ascii_case(dir, s.warehouse)) && holds_rows(dir)? { return .Some(dir.clone()) }
+    }
+    if s.warehouse.is_empty() { return .None }
+    for dir in dirs_in("${s.warehouse}/")? {
+        if !storage.is_reserved_root_dir(dir) && is_foreign("${s.warehouse}/$dir")? { return .Some("${s.warehouse}/$dir") }
+    }
+    // Above it: `a/b/wh` hides the measurement `b` of `a`, and `a/b/c/wh` too.
+    let parts = [p.clone() for p in s.warehouse.split("/")]
+    for n in 2..parts.len() {
+        let above = std.text.join([parts[i].clone() for i in 0..n], "/")
+        for dir in dirs_in("$above/")? {
+            if dir != parts[n] && !(own.folds && std.text.eq_ignore_ascii_case(dir, parts[n])) && is_foreign("$above/$dir")? { return .Some("$above/$dir") }
+        }
+    }
+    .None
+}
+
+/// Neither a namespace, whatever its prefix was, nor a warehouse of before with nothing but namespaces in it.
+priv fn is_foreign(dir: str) -> bool needs { storage.Storage } fails { Unlisted } {
+    if !holds_rows(dir)? { return false }
+    for space in dirs_in("$dir/")? { if !space.ends_with(".db") || holds_rows("$dir/$space")? { return true } }
+    false
+}
+
+/// Whether two levels below there is a directory with another name than `metadata`, as in a database and in a measurement.
+priv fn holds_rows(dir: str) -> bool needs { storage.Storage } fails { Unlisted } {
+    for table in dirs_in("$dir/")? { for d in dirs_in("$dir/$table/")? { if d != "metadata" { return true } } }
+    false
+}
+
+priv fn dirs_in(prefix: str) -> Vec<str> needs { storage.Storage } fails { Unlisted } {
+    let level = storage.Storage.list_level(.Hot, prefix) catch { e => fail Unlisted { text: "${if prefix.is_empty() { "the store" } else { prefix }}: ${e.text}" } }
+    level.dirs.clone()
+}

@@ -1,0 +1,124 @@
+/// Brings the `arc.db` of a backup beside the real one, where a restore needs it.
+namespace backup
+
+/// Copies and checks it. `real` is the file of `auth.db_path` with links resolved. After a failure nothing is left of it, and what was there
+/// before stays: another server can have the same `arc.db`.
+fn fetch_db(id: str, real: str, stop: || -> Option<str>) needs { storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { CannotRestore } {
+    try {
+        if kind_of("$real$STAGED_SUFFIX")? is .Some(_) { fail CannotRestore { text: waits_already("$real$STAGED_SUFFIX") } }
+        if read_note(real)? is .Some(n) { fail CannotRestore { text: still_open(real, n) } }
+        if kind_of("$real$RESTORING_SUFFIX")? is .Some(_) { fail CannotRestore { text: "$real$RESTORING_SUFFIX is there: another server restores this arc.db, or a restore has left it. Restart the server, which removes what is left" } }
+    } catch { CannotRestore { text, .. } => fail CannotRestore { text }, std.sys.IoError { kind, path } => fail CannotRestore { text: "$path: ${kind.message()}" } }
+    let path = "$real$RESTORING_SUFFIX"
+    let why = try {
+        copy_db_to(id, path, stop)?
+        let _ = check_db(path, "Nothing was restored")?
+        sync_dir(dir_of(path))?
+        ""
+    } catch {
+        CannotRestore { text, .. } => text
+        // It names the copy, which is gone then.
+        NotApplied { text } => text.replace(path, "$DB_FILE of the backup")
+        storage.Error { text, .. } => "$DB_FILE in the backup cannot be read: $text"
+        std.sys.IoError { kind, path: at } => "$at: ${kind.message()}"
+    }
+    if why.is_empty() { return }
+    remove_restoring(real)
+    fail CannotRestore { text: why }
+}
+
+priv fn copy_db_to(id: str, path: str, stop: || -> Option<str>) needs { storage.Storage, std.sys.Fs } fails { CannotRestore, storage.Error, std.sys.IoError } {
+    let r = storage.Storage.open(STORE, "$id/$DB_FILE", 0)?
+    defer storage.Storage.close(move r)
+    // A new file: nothing is followed or overwritten that has this name.
+    let fd = std.sys.Fs.open_mode_os(os(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    loop {
+        if stop() is .Some(why) { fail CannotRestore { text: why } }
+        let bytes = storage.Storage.next(mut r, CHUNK)?
+        if bytes.is_empty() { return }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+}
+
+/// What is left of a restore that did not happen. It holds the hashes of tokens, so it does not stay longer than it must.
+fn remove_restoring(real: str) needs { std.sys.Fs, std.Log } {
+    remove_copy("$real$RESTORING_SUFFIX")
+}
+
+/// With SQLite's own files beside it.
+fn remove_copy(path: str) needs { std.sys.Fs, std.Log } {
+    for p in [path.clone(), "$path-wal", "$path-shm", "$path-journal"] {
+        if (try std.sys.Fs.remove(p)) is .Err(e) && e.kind != .NotFound { std.Log.warn("A copy of arc.db that a restore has left cannot be removed. It holds the hashes of tokens", [.Str("path", p), .Str("error", e.kind.message())]) }
+    }
+}
+
+/// Before the exchange begins, and until it has ended. The note says to which restore the `arc.db` belongs.
+fn write_note(d: DbPart, root: str, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_synced(dir_of(d.at), name_of("${d.at}$OPEN_SUFFIX"), std.bytes.of_str("${d.token}\n$id\n$root\n"))?
+}
+
+struct Note { token: str, id: str, root: str }
+
+fn read_note(real: str) -> Option<Note> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(bytes) = read_file("$real$OPEN_SUFFIX")? else { return .None }
+    let text = std.text.from_utf8_lossy(bytes)
+    let lines: Vec<str> = [ l.clone() for l in text.split("\n") ]
+    // Damaged: it belongs to no restore that anybody knows, and is still in the way.
+    if lines.len() < 4 { return .Some(Note { token: "", id: "(not readable)", root: "(not readable)" }) }
+    // The path can have line breaks.
+    .Some(Note { token: lines[0].clone(), id: lines[1].clone(), root: std.text.join(lines[2..lines.len() - 1].to_vec(), "\n") })
+}
+
+/// One that was cut off while it was written. Nothing had begun then.
+fn remove_half_note(real: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if kind_of("$real$OPEN_SUFFIX.new")? is .Some(_) { std.sys.Fs.remove("$real$OPEN_SUFFIX.new")? }
+}
+
+/// Only that of this restore.
+fn remove_note(d: DbPart) needs { std.sys.Fs } fails { std.sys.IoError } {
+    remove_half_note(d.at)?
+    let .Some(n) = read_note(d.at)? else {
+        // A start before this one can have removed it without making that permanent. After a power loss it would be back, without the directories
+        // that show whose it is.
+        if is_there(dir_of(d.at)) { sync_dir(dir_of(d.at))? }
+        return
+    }
+    if n.token != d.token || n.token.is_empty() { return }
+    std.sys.Fs.remove("${d.at}$OPEN_SUFFIX")?
+    sync_dir(dir_of(d.at))?
+}
+
+/// Whether the note of this restore is there.
+fn has_note(d: DbPart) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(n) = read_note(d.at)? else { return false }
+    !n.token.is_empty() && n.token == d.token
+}
+
+fn lost_db(at: str, id: str) -> str { "$at$RESTORING_SUFFIX is missing, the arc.db that belongs to the restored files. Copy $DB_FILE of the backup $id there" }
+
+fn waits_already(path: str) -> str { "$path waits since an earlier restore. Restart the server, which puts it in its place, or remove it to keep the current arc.db with the data that was restored" }
+
+/// From now on the next start applies it, unless a note is there. It can be repeated.
+fn put_in_waiting(real: str) needs { std.sys.Fs } fails { std.sys.IoError, SwapFailed } {
+    let (from, to) = ("$real$RESTORING_SUFFIX", "$real$STAGED_SUFFIX")
+    if kind_of(from)? is .Some(_) && !drop_second_name(from, to)? {
+        if kind_of(to)? is .Some(_) { fail SwapFailed { text: waits_already(to), begun: true } }
+        std.sys.Fs.rename(from, to)?
+    } else if kind_of(to)? is .None { fail SwapFailed { text: "$from is missing, the arc.db of the backup", begun: true } }
+    sync_dir(dir_of(real))?
+}
+
+/// The reverse. While the file is still under its first name, the one that waits is not of this restore, and stays.
+fn take_from_waiting(real: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (here, waits) = ("$real$RESTORING_SUFFIX", "$real$STAGED_SUFFIX")
+    if kind_of(here)? is .None { if kind_of(waits)? is .Some(_) { std.sys.Fs.rename(waits, here)? } }
+    else { let _ = drop_second_name(waits, here)? }
+    sync_dir(dir_of(real))?
+}
+
+/// Why nobody may use or remove what is beside `real`.
+fn still_open(real: str, n: Note) -> str {
+    let (new, waits, note) = ("$real$RESTORING_SUFFIX", "$real$STAGED_SUFFIX", "$real$OPEN_SUFFIX")
+    "$note is there: the restore of the backup ${n.id} to ${n.root} has not ended, or it was ended without this arc.db. If it has not ended, start the server with that storage.local_path, and with its disk in place. Otherwise, with the server stopped: if $waits is there, the data is most likely the restored one, and with $new it is the one from before; the log of the server that ended it says which. For the restored data, rename $new to $waits, if it is not that already, and remove $note. For the data from before, or when that storage is gone, remove $new, $waits and $note, and the current arc.db counts"
+}
