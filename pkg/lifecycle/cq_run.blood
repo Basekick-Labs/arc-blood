@@ -86,8 +86,8 @@ priv fn end_runs(move busy: std.sync.Shared<std.sync.Mutex<Slots>>) { busy.relea
 
 /// What a run was asked to do. Times are RFC 3339; an empty one is not given.
 ///
-/// `scheduled`: nobody asked for this run. When it is refused for now or cancelled, it leaves no trace in the history: the next
-/// one covers its window. Its caller writes what goes wrong to the log.
+/// `scheduled`: nobody asked for this run. When it is refused for now or cancelled, it leaves no trace in the history, except
+/// once when rows of its source are not in files: the next one covers its window. Its caller writes what goes wrong to the log.
 pub struct RunRequest { pub start: Option<str> = .None, pub end: Option<str> = .None, pub dry_run: bool = false, pub scheduled: bool = false }
 
 /// A run that did not succeed, as the answer to its client.
@@ -179,6 +179,12 @@ fn run_window(id: i64, r: RunRequest, prefix: str, max_sql_length: u64, deadline
         report.records
     }
     report.seconds = seconds_since(began)
+    let put_off = match done {
+        .Err(.Refused { .. }) | .Err(.Skipped { .. }) | .Err(.NotStored { .. }) => true,
+        .Err(.Failed { .. }) => is_ending(cancel),
+        _ => false,
+    }
+    if put_off && asked_start.is_empty() && !from_watermark { keep_start(q.id, report.start) }
     if r.scheduled {
         let refused: Option<str> = match done {
             .Err(.Refused { why, .. }) | .Err(.Skipped { why }) => .Some("execution skipped: $why"),
@@ -274,16 +280,17 @@ fn compute_rows(q: ContinuousQuery, statement: str, start: GoTime, to_now: bool,
     if !gocompat.is_measurement_name(std.bytes.of_str(q.destination_measurement)) {
         fail RunError.Failed { why: "stored continuous-query definition ${quoted(q.name)} has an invalid destination measurement name: ${quoted(q.destination_measurement)}" }
     }
+    RowSink.ready(q.database) catch { e => fail sink_failure(e) }
     // The end of the window is fixed by now, and the run reads files only. Before the plan, because storing them can add columns.
     if to_now {
-        Writers.store(q.database, q.source_measurement, STORED_WAIT_NS, cancel) catch {
-            Unsealed { text } => if is_ending(cancel) { fail RunError.Failed { why: ended_by(cancel) } } else { fail RunError.NotStored { why: "rows of the source are not in files yet: $text" } }
+        let most = std.num.min(STORED_WAIT_NS, deadline.saturating_sub(std.sys.Clock.now()))
+        Writers.store(q.database, q.source_measurement, most, cancel) catch {
+            Unsealed { text } => if is_ending(cancel) { fail RunError.Failed { why: ended_by(cancel) } } else if text == STOPS { fail RunError.Skipped { why: text.clone() } } else { fail RunError.NotStored { why: "rows of the source are not in files yet: $text" } }
         }
     }
     let planned = query.stored_tables(arc_sql.source_plan(sql, q.database, q.source_measurement)) catch { e =>
         fail RunError.Failed { why: "continuous query ${quoted(q.name)} has an unusable source: ${e.text}" }
     }
-    RowSink.ready(q.database) catch { e => fail sink_failure(e) }
     let found = Aggregations.compute(planned, deadline, cancel) catch {
         ComputeError.Failed { text } => fail RunError.Failed { why: text.clone() },
         ComputeError.NotNow { why } => fail RunError.Skipped { why: why.clone() },
@@ -502,6 +509,15 @@ fn note_failure(r: RunReport, why: str) needs { sql.Db, std.Log } {
 
 @derive(sql.Row)
 struct LastRun { status: str, why: Option<str> }
+
+/// A query that never ran begins an hour ago. When its first run is put off, the next one must not begin later than this one.
+fn keep_start(id: i64, start: str) needs { sql.Db, std.Log } {
+    let _ = sql.exec("UPDATE continuous_queries SET last_processed_time = ? WHERE id = ? AND last_processed_time IS NULL", [.Text(start.clone()), .Int(id)]) catch { e => {
+        let text = "$e"
+        std.Log.error("Failed to note where the first run of a continuous query begins", [.Int("query_id", id), .Str("error", text)])
+        0i64
+    } }
+}
 
 /// Why the latest run in the history failed, or "" when it did not.
 fn last_failure(id: i64) -> str needs { sql.Db } {

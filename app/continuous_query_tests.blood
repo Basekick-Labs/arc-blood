@@ -174,9 +174,57 @@ test "a run up to now counts the rows that were in memory when it began" {
                     let end = match r { .Ok(r) => "${r.records} rows", .Err(e) => e.text.clone() }
                     if early { assert end == "3 rows" } else {
                         assert end == "execution skipped: rows of the source are not in files yet: the server does not store rows on request"
-                        assert sql.scalar<i64>("SELECT count(*) FROM continuous_queries WHERE last_processed_time IS NULL", [])? == 1
+                        // This was the first run. The next one begins where it would have begun.
+                        let kept = sql.scalar<str>("SELECT coalesce(last_processed_time, '') FROM continuous_queries", [])?
+                        let _ = try lifecycle.run_continuous_query(1, lifecycle.RunRequest { scheduled: true }, "x-", 1000, go)
+                        assert !kept.is_empty() && sql.scalar<str>("SELECT last_processed_time FROM continuous_queries", [])? == kept
+                        assert sql.scalar<str>("SELECT group_concat(start_time) FROM continuous_query_executions", [])? == kept
                     }
                 }
+            }
+        }
+    }
+}
+
+/// A buffer with rows of a failed flush until somebody has asked for their replay twice.
+layer Owing(asked: std.sync.Shared<std.sync.Atomic<u64>>): ingest.Buffer needs { ingest.Buffer } {
+    fn expect(tables: [(str, str)], interval_ns: u64) -> ingest.Expected fails { ingest.NotStored } {
+        if asked.with({ a => a.load(.SeqCst) }) < 2 { fail .WaitsForReplay }
+        ingest.Buffer.expect(tables, interval_ns)?
+    }
+    ..
+}
+
+layer Asked(asked: std.sync.Shared<std.sync.Atomic<u64>>): wal.Wal needs { wal.Wal } {
+    fn replay_soon() { let _ = asked.with({ a => a.fetch_add(1, .SeqCst) }) }
+    ..
+}
+
+test "the wait for the rows of a source asks for the replay of a failed flush, and ends with its time or a cancel" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, storage.NameTime.Live, ingest.FlushEvents.Ignore } {
+        let tmp = std.test.TempDir.with_prefix("arc-cq-")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let asked = std.sync.Shared.new_atomic<u64>(0)
+        defer asked.release_atomic()
+        let (go, stop) = (server.Cancel.new(), server.Cancel.new())
+        defer { go.release(); stop.release() }
+        stop.cancel(.ClientGone)
+        provide {
+            storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), ingest.FlushStore.Hot, ingest.Schemas.Live(true), wal.Wal.Off,
+            ingest.Buffer.Live(ingest.BufferOptions { early_flushes: true, max_buffer_age_ms: 3_600_000 }), Owing(asked), Asked(asked), lifecycle.Writers.OfBuffer,
+        } {
+            scope {
+                let workers = fork { ingest.run_background() }
+                defer workers.cancel()
+                write_line("d", "m v=1 1700000000000000000")
+                assert (match try lifecycle.Writers.store("d", "m", 10_000_000_000, stop) { .Ok(_) => "", .Err(e) => e.text.clone() }) == "the request was cancelled"
+                for (budget, expected) in [(0u64, "rows of a failed flush wait for their replay from the write-ahead log"), (20_000_000_000, "")] {
+                    let end = match try lifecycle.Writers.store("d", "m", budget, go) { .Ok(_) => "", .Err(e) => e.text.clone() }
+                    assert end == expected
+                    assert storage.Storage.list_keys(.Hot, "d/m/")?.len() == (if expected.is_empty() { 1 } else { 0 })
+                }
+                assert asked.with({ a => a.load(.SeqCst) }) == 2
             }
         }
     }
