@@ -30,13 +30,13 @@ struct CopyGone { path: str }
 /// Runs a statement that `check_tables` passed, on the files that its tables have now. All of it
 /// counts for the limit. The result is complete, so the files are free again when it returns.
 /// `readings` tell which files it does not need.
-fn run_on_files(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.Reading>, cold_reads: std.sync.Semaphore, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Rows
+fn run_on_files(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.Reading>, cold_reads: std.sync.Semaphore, whole: Option<WholeReads>, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Rows
     needs { duckdb.Native, std.sys.Poll, storage.Storage, compaction.OpenJobs, compaction.Readers, Anchors, std.Log } fails { duckdb.Error, Undecided }
 {
     if statement.tables.is_empty() { return duckdb.query_until(conn, statement.sql, limit(), stop)? }
     let start: u64 = 1
     loop {
-        try { return run_once(conn, statement, readings, cold_reads, limit, stop)? } catch {
+        try { return run_once(conn, statement, readings, cold_reads, whole, limit, stop)? } catch {
             duckdb.Error { kind, message } => {
                 let e = duckdb.Error { kind, message: message.clone() }
                 // Compaction waits for this query, but not for ever, and neither does retention.
@@ -58,16 +58,14 @@ fn run_on_files(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.R
     }
 }
 
-fn run_once(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.Reading>, cold_reads: std.sync.Semaphore, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Rows
+fn run_once(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.Reading>, cold_reads: std.sync.Semaphore, whole: Option<WholeReads>, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Rows
     needs { duckdb.Native, std.sys.Poll, storage.Storage, compaction.OpenJobs, compaction.Readers, Anchors, std.Log } fails { duckdb.Error, Undecided, ColdFailed, CopyGone }
 {
     let reading = compaction.Readers.enter([t.prefix.clone() for t in statement.tables])
     defer compaction.Readers.leave(move reading)
-    // The connection goes to other queries afterwards.
-    defer { for t in statement.tables { let _ = try duckdb.exec(conn, "RESET VARIABLE ${t.list}", .None) } }
     // Before the files are listed: a file that comes later than this cannot be missing without reason.
     let times = times_of(conn, statement.tables, readings, limit(), stop)?
-    let found: Vec<Vec<str>> = []
+    let found: Vec<Found> = []
     for i: u64 in 0..statement.tables.len() { found.push(fixed_files(conn, statement.tables[i].prefix, times[i], limit, stop)?) }
     // Again for each start: one that somebody removed from the disk is made anew.
     let anchors: Vec<Option<str>> = []
@@ -77,19 +75,35 @@ fn run_once(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.Readi
         // Without it only all files together tell the columns.
         if anchors[i] is .None && times[i] != ALL_TIMES { found[i] = fixed_files(conn, statement.tables[i].prefix, ALL_TIMES, limit, stop)? }
     }
-    let any = found.any({ paths => !paths.is_empty() })
+    let any = found.any({ f => !f.paths.is_empty() })
     let cold = cold_root()
     let lead = as_pattern(cold)
     // Only now it is known whether this query needs one. It has a connection, so it must not wait for its turn.
-    let taken = !cold.is_empty() && found.any({ paths => paths.any({ p => p.starts_with(lead) }) })
+    let taken = !cold.is_empty() && found.any({ f => f.paths.any({ p => p.starts_with(lead) }) })
     if taken && !cold_reads.try_acquire(1) {
         std.Log.warn("A query is refused: too many others are reading files in cold storage")
         fail Undecided { why: COLD_BUSY }
     }
     defer { if taken { cold_reads.release(1) } }
+    // `conn` stays taken meanwhile: it is this query's place among those that may run at once.
+    match move take_whole(whole, sizes_of(found)) {
+        .Some(other) => {
+            defer duckdb.release(move other)
+            run_with(other, statement, found, anchors, any, taken, limit, stop)?
+        },
+        .None => run_with(conn, statement, found, anchors, any, taken, limit, stop)?,
+    }
+}
+
+/// Runs the statement on the files that were found for its tables. `cold` tells whether some of them are in cold storage.
+fn run_with(conn: duckdb.Conn, statement: Statement, found: Vec<Found>, anchors: Vec<Option<str>>, any: bool, cold: bool, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Rows
+    needs { duckdb.Native, std.sys.Poll, storage.Storage, std.Log } fails { duckdb.Error, ColdFailed, CopyGone }
+{
+    // The connection goes to other queries afterwards.
+    defer { for t in statement.tables { let _ = try duckdb.exec(conn, "RESET VARIABLE ${t.list}", .None) } }
     for i: u64 in 0..statement.tables.len() {
         let t = statement.tables[i]
-        let paths = found[i].clone()
+        let paths = found[i].paths.clone()
         // Not the pattern of the whole table: that would find files which the views leave out.
         // The anchor alone gives the columns of an empty table, so the rows of the others are answered.
         if paths.is_empty() && !(any && anchors[i] is .Some(_)) { paths.push(t.nothing.clone()) }
@@ -99,7 +113,7 @@ fn run_once(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.Readi
         .Ok(rows) => rows,
         .Err(e) => {
             // A store that does not answer shows only here when the limit is shorter than its last attempt.
-            if taken && e.kind is .Timeout { std.Log.warn("A query that reads files in cold storage has passed its time limit") }
+            if cold && e.kind is .Timeout { std.Log.warn("A query that reads files in cold storage has passed its time limit") }
             if cold_failure(e, storage_root(), cold_root()) is .Some(failed) { fail failed }
             if is_remote(storage_root()) && lost_copy(e, anchors) is .Some(path) { fail CopyGone { path } }
             // No rows at all would look like the answer.
@@ -162,10 +176,23 @@ fn unwritten(tables: Vec<Table>, e: duckdb.Error) -> duckdb.Error {
     duckdb.Error { kind: .Catalog, message: "Catalog Error: a table of this statement has no data, but others have. Write to it once, or leave it out" }
 }
 
+/// The files of a table for DuckDB. `sizes` has one for each path, when all are on S3 and storage listed them.
+struct Found { paths: Vec<str>, sizes: Option<Vec<u64>> }
+
+/// The sizes of all files of a statement, or `.None` when one is not known.
+fn sizes_of(found: Vec<Found>) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for f in found {
+        let .Some(sizes) = f.sizes else { return .None }
+        for n in sizes { out.push(n) }
+    }
+    .Some(out)
+}
+
 /// The paths of the files that hold each row of a table once, sorted, those in cold storage among them.
 /// Those outside of `times` are left out, unless that would leave none: then all are there, because they give the table its columns. No
 /// job began or ended to matter between the two views when they are equal.
-fn fixed_files(conn: duckdb.Conn, prefix: str, times: Times, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> Vec<str>
+fn fixed_files(conn: duckdb.Conn, prefix: str, times: Times, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> Found
     needs { duckdb.Native, std.sys.Poll, storage.Storage, compaction.OpenJobs } fails { duckdb.Error, Undecided }
 {
     let again = false
@@ -178,10 +205,15 @@ fn fixed_files(conn: duckdb.Conn, prefix: str, times: Times, limit: || -> duckdb
         let root = storage_root()
         // The path of each file on S3, with its version.
         let known: Map<str, str> = Map.new()
+        // With the sizes from the same listing: a file that is replaced afterwards is read whatever its size is then.
+        let sizes: Map<str, u64> = Map.new()
         let keys = try {
             if is_remote(root) {
                 let listed = storage.Storage.list(.Hot, prefix)?
-                for o in listed { known.insert(o.path.clone(), versioned("$root${o.path}", o)) }
+                for o in listed {
+                    known.insert(o.path.clone(), versioned("$root${o.path}", o))
+                    sizes.insert(o.path.clone(), o.size)
+                }
                 [o.path.clone() for o in listed]
             } else { storage.Storage.list_keys(.Hot, prefix)? }
         } catch { storage.Error { text, .. } => fail duckdb.Error.of("IO Error: ${arc_sql.client_error(text)}") }
@@ -217,7 +249,8 @@ fn fixed_files(conn: duckdb.Conn, prefix: str, times: Times, limit: || -> duckdb
             let paths: Vec<str> = [known.get_cloned(key) ?? as_pattern("$root$key") for key in needed]
             for object in far_needed { paths.push(as_pattern("$cold$object")) }
             paths.sort()
-            return paths
+            let all_known = is_remote(root) && far_needed.is_empty() && needed.all({ key => sizes.contains(key) })
+            return Found { paths, sizes: if all_known { .Some([sizes.get(key) ?? 0 for key in needed]) } else { .None } }
         }
         if duckdb.ended(limit(), stop) is .Some(why) { fail why }
     }
