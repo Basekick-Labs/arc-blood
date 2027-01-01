@@ -9,7 +9,8 @@ version, with the rows of before the commit or of after it, and the same commit 
 version of the catalog after each kill, DuckDB the published one after each commit that was not killed.
 Last, the old versions and what nobody needs are removed, and that is killed at each of its calls too: every version
 that is still there can be read then. And the database is dropped, killed at each call of each step: a reader finds the
-whole table or none, and the next start ends the drop, or there was none. Before the last commit the catalog is one from before the compaction, as after a restore.
+whole table or none, and the next start ends the drop, or there was none. Passes of the export are killed in the same
+way: the next pass has to name the files that are there, and no reader may find less than before or after. Before the last commit the catalog is one from before the compaction, as after a restore.
 A kill does not lose what the system holds in memory: what is synced when is not tested here.
 """
 
@@ -61,9 +62,9 @@ class Place:
     def data(self, name):
         return f"{self.work}/data/{name}.parquet"
 
-    def run(self, args, at=0, commit="", clean="", drop=""):
+    def run(self, args, at=0, commit="", clean="", drop="", prefix=""):
         files = [a[0] + self.data(a[1:]) for a in args]
-        env = {**os.environ, "CRASH_AT": str(at), "CRASH_SQL": commit, "CLEAN_VERSIONS": clean, "DROP": drop}
+        env = {**os.environ, "CRASH_AT": str(at), "CRASH_SQL": commit, "CLEAN_VERSIONS": clean, "DROP": drop, "PASS": prefix}
         r = subprocess.run([BIN, "store", self.root, TABLE, self.catalog, "2", *files], env=env, capture_output=True, text=True, timeout=120)
         assert r.returncode in (0, -9), (args, at, r.stdout, r.stderr)
         assert "NOT PUBLISHED" not in r.stdout, r.stdout
@@ -226,6 +227,42 @@ def dropping(p):
     return kills
 
 
+def passing(p):
+    """Passes over a measurement: a new table, and a compaction with a new file beside it."""
+    day, kills, total, before = f"{p.root}/my-db/cpu/2023/11/15", 0, [], None
+    os.makedirs(f"{day}/00")
+    for come, go, after in ((["00/a", "00/b"], [], ["a", "b"]), (["ab", "00/c"], ["00/a", "00/b"], ["ab", "c"])):
+        for name in come:
+            shutil.copy(p.data(name.split("/")[-1]), f"{day}/{name}.parquet")
+        for name in go:
+            os.remove(f"{day}/{name}.parquet")
+        start = p.save()
+        said = p.run([], prefix="my-db/cpu/")
+        assert said["there"].startswith("true committed true") and said["waiting"].strip() == "", said
+        assert p.files() == after
+        total.append(int(said["calls"]))
+        for at, commit in [(n, "") for n in range(1, total[-1] + 1)] + [(0, "before"), (0, "after")]:
+            what = ("a pass", after, at, commit)
+            p.back_to(start)
+            assert p.run([], at, commit, prefix="my-db/cpu/") is None, (what, "was not killed")
+            kills += 1
+            p.nothing_dangles(what)
+            name = p.row()
+            if name is not None:
+                rows = StaticTable.from_metadata(f"{p.root}/{TABLE}/metadata/{name}").scan().plan_files()
+                there = sorted(os.path.basename(t.file.file_path).removesuffix(".parquet") for t in rows)
+                assert there in (before, after), (what, there)
+            p.run([], prefix="my-db/cpu/")
+            assert p.files() == after, what
+            last = p.run([], prefix="my-db/cpu/")
+            assert last["there"].strip() == "true committed false more false" and last["mended"].strip() == "", (what, last)
+        p.back_to(start)
+        p.run([], prefix="my-db/cpu/")
+        before = after
+    print(f"passes: {' and '.join(map(str, total))} disk calls")
+    return kills
+
+
 def main():
     kills = 0
     ways = {}
@@ -276,6 +313,8 @@ def main():
             print(f"{what}: {calls} disk calls")
         kills += cleaning(p, before)
         kills += dropping(p)
+    with tempfile.TemporaryDirectory(dir="target") as work:
+        kills += passing(Place(os.path.abspath(work)))
     for (words, n), times in ways.items():
         print(f"put right in {n} calls, {times} times: {words.strip() or 'nothing to do'}")
     assert len(ways) >= 3, ways
