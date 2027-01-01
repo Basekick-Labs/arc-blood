@@ -42,7 +42,7 @@ pub fn reader_environment() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-fn start_reader(program: str, environment: Vec<str>, o: ReaderOptions, upload: u64) -> FileReader needs { std.sys.Process } fails { std.sys.IoError } {
+fn start_reader(program: str, environment: Vec<str>, o: ReaderOptions, upload: u64) -> FileReader needs { std.sys.Process, std.Log } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
     cmd.args = ["read-parquet"]
     cmd.env = .Some(environment.clone())
@@ -50,8 +50,8 @@ fn start_reader(program: str, environment: Vec<str>, o: ReaderOptions, upload: u
     let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(cmd, options)?
     let r = FileReader { child: move child, inbox: Inbox.new(), said: std.bytes.Bytes.new(), ready: false, silent_ns: SILENT_NS + upload / 1_000_000 * SILENT_NS_PER_MB }
-    // A reader that ended already is told when its first frame doesn't come.
-    let _ = r.send(Frame { kind: .Options, body: std.bytes.of_str(gocompat.encode(o)).clone() }, || false)
+    // They fit into an empty pipe. A reader that ended already is told when its first frame doesn't come.
+    let _ = try r.send(Frame { kind: .Options, body: std.bytes.of_str(gocompat.encode(o)).clone() }, || false)
     r
 }
 
@@ -61,22 +61,36 @@ fn FileReader.free(move r: FileReader) needs { std.sys.Process } {
     child.abort()
 }
 
-/// Sends a request. Whether it could: a process that has ended breaks the pipe, and how it ended says more than that.
-fn FileReader.send(mut r: FileReader, f: Frame, stop: || -> bool from {}) -> bool {
+/// Sends a request. A process that has ended breaks the pipe. That is no error here, because how it ended says more, and `receive` finds that out.
+fn FileReader.send(mut r: FileReader, f: Frame, stop: || -> bool from {}) needs { std.Log } fails { Trouble } {
     let out = std.bytes.Bytes.new()
     put_frame(mut out, f)
     let sent: u64 = 0
+    let moved = std.sync.wait_clock_ns()
     while sent < out.len() {
         match try r.child.write_some(out.view_of()[sent..out.len()]) {
-            .Ok(n) => sent += n,
+            .Ok(n) => {
+                sent += n
+                moved = std.sync.wait_clock_ns()
+            },
             .Err(e) => {
-                if e.kind != .WouldBlock || stop() { return false }
+                if e.kind != .WouldBlock { return }
+                if stop() || std.tasks.scope_cancelled() { fail stopped() }
                 // It reads its requests at once, so this is short.
-                if (try r.child.wait_within(1_000_000)) is .Ok(.Some(_)) { return false }
+                if (try r.child.wait_within(1_000_000)) is .Ok(.Some(_)) { return }
+                if std.sync.wait_clock_ns() - moved >= r.silent_ns { fail r.silent(r.silent_ns) }
             },
         }
     }
-    true
+}
+
+priv fn stopped() -> Trouble { .Duck(duckdb.Error { kind: .Cancelled, message: "stopped" }) }
+
+/// Nothing went through the pipes for so long.
+priv fn FileReader.silent(mut r: FileReader, ns: u64) -> Trouble needs { std.Log } {
+    let seconds = ns / 1_000_000_000
+    std.Log.error("The reader of a Parquet file gives no answer and is ended", [.Uint("seconds", seconds), .Str("stderr", r.last_words())])
+    if r.ready { .Ended { status: 422, why: "reading it does not get on for $seconds seconds" } } else { cannot_start() }
 }
 
 /// The next frame of the answer.
@@ -109,21 +123,18 @@ priv fn FileReader.next(mut r: FileReader, most: u64, silent_ns: u64, stop: || -
                 fail if r.ready { Trouble.Ended { status: 500, why: "the reader of Parquet files gave no valid answer" } } else { cannot_start() }
             },
         }
-        if stop() { fail Trouble.Duck(duckdb.Error { kind: .Cancelled, message: "stopped" }) }
+        if stop() { fail stopped() }
         match try r.child.read_stdout_within(mut r.inbox.bytes, LOOK_NS) {
             .Ok(0) => fail r.ended(),
             .Ok(_) => heard = std.sync.wait_clock_ns(),
             .Err(e) => {
                 if e.kind != .TimedOut {
                     // The task itself was cancelled.
-                    if std.tasks.scope_cancelled() { fail Trouble.Duck(duckdb.Error { kind: .Cancelled, message: "stopped" }) }
+                    if std.tasks.scope_cancelled() { fail stopped() }
                     std.Log.error("Cannot read from the reader of Parquet files", [.Str("error", e.kind.message())])
                     fail Trouble.Ended { status: 500, why: "the reader of Parquet files gave no valid answer" }
                 }
-                if std.sync.wait_clock_ns() - heard >= silent_ns {
-                    std.Log.error("The reader of a Parquet file gives no answer and is ended", [.Uint("seconds", silent_ns / 1_000_000_000), .Str("stderr", r.last_words())])
-                    fail if r.ready { Trouble.Ended { status: 422, why: "reading it does not get on for ${silent_ns / 1_000_000_000} seconds" } } else { cannot_start() }
-                }
+                if std.sync.wait_clock_ns() - heard >= silent_ns { fail r.silent(silent_ns) }
             },
         }
         r.listen()
@@ -155,13 +166,16 @@ priv fn FileReader.ended(mut r: FileReader) -> Trouble needs { std.Log } {
     std.Log.error("The reader of a Parquet file ended", [.Str("how", how), .Bool("had_opened", r.ready), .Uint("status", status.to_u64()), .Str("stderr", r.last_words())])
     if !r.ready { return cannot_start() }
     match status {
-        422 => .Ended { status, why: "the file is damaged" },
+        422 => .Ended { status, why: CRASHED },
         503 => .Ended { status, why: "the reader of Parquet files was ended from outside, or for want of memory" },
         _ => .Ended { status, why: "the reader of Parquet files failed" },
     }
 }
 
-/// Signals that a process gets for what it does itself come from the file. Others come from outside.
+/// Also when it aborts itself because it gets no memory or no thread. Nobody can tell that from a damaged file.
+priv const CRASHED: str = "the reader crashed while it read the file, which may be damaged"
+
+/// Signals that a process gets for what it does itself mostly come from the file. Others come from outside.
 priv fn signal_status(n: u8) -> u16 {
     // ILL, TRAP, ABRT, FPE, SEGV, and BUS, which has another number on each system.
     if n is 4 | 5 | 6 | 8 | 11 || n == (if std.os.target() is .Linux { 7u8 } else { 10 }) { 422 } else { 503 }
@@ -180,7 +194,7 @@ priv const KNOWN: [str; 12] = [
     "blood trap:", "blood crash:", "reader:", "libc++abi:", "terminate called", "malloc", "free()", "munmap_chunk()", "corrupted", "double free", "realloc()", "Assertion failed",
 ]
 
-/// The last lines on standard error that are known to hold nothing of the file, without what stands in quotes, and with a `#` for each number.
+/// The last lines on standard error that begin like one of these, and so hardly hold anything of the file, without what stands in quotes, and with a `#` for each number.
 fn known_lines(text: str) -> str {
     let out: Vec<str> = []
     for line in text.split("\n") {

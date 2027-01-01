@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -810,6 +811,11 @@ void arc_duck_pause(void) {
 void arc_duck_copy_words(const void *from, size_t words, uint8_t *to, size_t cap) {
     size_t n = words < cap / 8 ? words : cap / 8;
     if (n) memcpy(to, from, n * 8);
+}
+/* A process that reads files of others leaves no image of its memory on the disk when it crashes. */
+void arc_duck_no_core_file(void) {
+    struct rlimit none = {0, 0};
+    setrlimit(RLIMIT_CORE, &none);
 }
 void arc_duck_copy_bytes(const uint8_t *from, size_t size, void *to, size_t cap) {
     size_t n = size / 8 < cap ? size / 8 : cap;
