@@ -93,12 +93,14 @@ Files are compared by location and size. Which files belong together is decided 
 Only files that go into the commit count for its limit, so those that wait or are left out never keep out others. "There is more" is only said after a commit.
 
 Names that are not data (`storage.OwnDirs`, one rule for every unit):
+- The REST catalog and the export's own comparison use the same rule.
 - `<prefix>_*.db` at the top of the store, also in iceberg-go's encoded form for a name with a dot; and a warehouse `wh` below the root, as `wh`.
   - `GET /api/v1/databases`, SHOW DATABASES and SHOW TABLES do not list them. A database route with such a name: 404, create 400 `Database name 'wh' is reserved`, delete 403, as in Go.
   - Writes are refused with 400 `database name "wh" is reserved for the Iceberg warehouse`: line protocol, MessagePack, TLE, imports, continuous queries (when they are defined and when they run). The layer `storage.Storage.WithOwn` refuses the name where the write buffer asks for it. Go looks before it reads the body, so a bad body gets its own error here **[diff]**. An MQTT message is dropped and counted like one with a name that is not allowed; the subscription itself is not refused **[diff]**.
   - Rows in the write-ahead log for such a name, because the setting came after them, stay in a `.failed` file, with an error in the log. In a log of Go Arc with rows entry by entry, the entries behind it stay there too.
-- A warehouse `a/b/wh`: `a` stays a database. Its measurement `b` is not listed, and deleting `a` is refused with 403, as in Go. Writes to `a`, `b` are refused with 400; Go takes the rows, and nobody ever sees them **[diff]**.
-- `wh` never matches `wh-other`: comparisons are by whole names. On a volume that takes `WH` for `wh`, so does the rule **[diff]**.
+- A warehouse `a/b/wh`: `a` stays a database. Its measurement `b` is not listed, and deleting `a` is refused with 403, as in Go. Writes to `a`, `b` are refused with 400; Go takes the rows, and nobody ever sees them **[diff]**. So is a continuous query with that destination.
+- The file of a continuous query's run that was noted, but not in place when the setting came, is still put there at the next start. It lies beside the older files of that name, which nobody sees either.
+- `wh` never matches `wh-other`: comparisons are by whole names. On a volume that takes `WH` for `wh`, so does the rule, for ASCII letters, in the warehouse and the prefix **[diff]**. A volume that only takes other Unicode forms of a character for the same does not count.
 - Compaction, tiering, retention, row delete and backup do not ask, as in Go. They look only at `*.parquet` files, and the export writes none. So the files of a database `wh` from before the setting stay in the backup.
 
 ## 5. When a pass runs, and what goes into its snapshot
