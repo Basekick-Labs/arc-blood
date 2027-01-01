@@ -7,6 +7,8 @@ pub struct RestoreOrder { pub id: str, pub mode: Mode }
 pub struct RestoreWaits {
     /// For rows that are only in the write-ahead log.
     pub rows: std.time.Duration = std.time.seconds(120)
+    /// For a running export. Nothing is closed meanwhile.
+    pub exports: std.time.Duration = std.time.seconds(150)
     /// For running compactions, deletes and retention. Those that come later wait behind it.
     pub hold: std.time.Duration = std.time.seconds(30)
     /// For the last rows of each database. Its writes are refused meanwhile.
@@ -15,6 +17,21 @@ pub struct RestoreWaits {
     pub anchors: std.time.Duration = std.time.seconds(10)
     /// Before each further try of an exchange that meets an error.
     pub pauses: Vec<std.time.Duration> = [std.time.seconds(1), std.time.seconds(5), std.time.seconds(30)]
+}
+
+/// The export of tables for other readers. It reads data files without a file lock, so it has to stand still while files are exchanged.
+pub shareable service Exports {
+    /// From now on nothing is exported. Waits for what runs, at most `limit`, and not when the scope is cancelled. False: something still
+    /// runs, and the pause is over.
+    fn pause(limit: std.time.Duration) -> bool;
+    /// Exports go on, those of `databases` first: their files may be others now. None means all.
+    fn resume(databases: Vec<str>);
+}
+
+/// For a server that exports nothing.
+pub layer Exports.Off: Exports {
+    fn pause(_limit: std.time.Duration) -> bool { true }
+    fn resume(_databases: Vec<str>) {}
 }
 
 /// What a restore has done.
@@ -36,7 +53,7 @@ const RESTART: str = "a restore could not be finished; restart the server, which
 ///
 /// The caller has the slot of [[Operations]], keeps continuous queries from running, and has published those that ended.
 pub fn restore_data(db: duckdb.Db, o: RestoreOrder, waits: RestoreWaits, room: || -> Option<u64>, end: u64) -> Restored
-    needs { storage.Storage, duckdb.Native, compaction.OpenJobs, compaction.FileLocks, compaction.Readers, ingest.Buffer, ingest.Schemas, wal.Wal, UnpublishedRuns, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.tasks.Tasks }
+    needs { storage.Storage, duckdb.Native, compaction.OpenJobs, compaction.FileLocks, compaction.Readers, ingest.Buffer, ingest.Schemas, wal.Wal, UnpublishedRuns, Exports, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.tasks.Tasks }
     fails { CannotRestore }
 {
     check_places() catch { e => fail CannotRestore { text: e.text } };
@@ -132,6 +149,18 @@ priv const CQ_OUTPUT: str = "_continuous_queries"
 
 /// The part during which the databases are closed. `.None`: files are needed that are not copied, and everything is as before.
 priv fn try_once(db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held, waits: RestoreWaits, mut looked: Looked, end: u64) -> Option<Restored>
+    needs { storage.Storage, duckdb.Native, compaction.OpenJobs, compaction.FileLocks, compaction.Readers, ingest.Buffer, ingest.Schemas, UnpublishedRuns, Exports, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.tasks.Tasks }
+    fails { CannotRestore }
+{
+    // First this: an export that runs holds up nobody.
+    if !Exports.pause(at_most(waits.exports, end)) { fail CannotRestore { text: halt(end) ?? "an export to Iceberg did not end in time; try again in a few minutes" } }
+    let r = try with_exports_paused(db, o, s, held, waits, mut looked, end)
+    // With `restart` they stay paused: the files are not sure.
+    if !(r is .Err(e) && e.restart) { Exports.resume(held.databases.clone()) }
+    match r { .Ok(v) => v.clone(), .Err(e) => fail e.clone() }
+}
+
+priv fn with_exports_paused(db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held, waits: RestoreWaits, mut looked: Looked, end: u64) -> Option<Restored>
     needs { storage.Storage, duckdb.Native, compaction.OpenJobs, compaction.FileLocks, compaction.Readers, ingest.Buffer, ingest.Schemas, UnpublishedRuns, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.tasks.Tasks }
     fails { CannotRestore }
 {
