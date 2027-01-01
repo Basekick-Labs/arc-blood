@@ -133,7 +133,7 @@ def main():
         end = n % 8 == 7
         state, twice = one(base, n, None if end else took * 1.6 * (n + 1) / KILLS, ('fsync', 'async')[n % 2])
         seen[state] += 1; doubled += bool(twice)
-    assert seen['finished'] and seen['untouched'], ('the kills missed the delete', dict(seen))
+    assert seen['finished'] and seen['untouched'] and seen['in the middle'], ('the kills missed the delete', dict(seen))
     print(f'{KILLS} kills, one delete takes {took * 1000:.0f} ms: {dict(seen)}; {doubled} times a row of an interrupted flush was there twice')
     shutil.rmtree(base)
 

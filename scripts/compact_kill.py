@@ -82,7 +82,7 @@ def watch(stop):
             if n != (written, written): wrong.append((n, written))
 
 def jobs_left(): return [p for p, _, names in os.walk(root + '/data/arc/_compaction_state') for f in names if f.endswith('.json')]
-def children(): return [l for l in subprocess.run(['ps', '-axo', 'command'], capture_output=True, text=True).stdout.splitlines() if l.startswith(BIN) and 'compact' in l]
+def children(): return [l for l in subprocess.run(['ps', '-axo', 'command'], capture_output=True, text=True).stdout.splitlines() if l.startswith(BIN + ' compact')]
 def files(): return [f for _, _, names in os.walk(root + '/data/arc/db/cpu') for f in names if f.endswith('.parquet')]
 
 try:
