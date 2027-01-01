@@ -13,7 +13,7 @@ SeaweedFS (scripts/fetch-seaweedfs.sh) is the store, behind a proxy that knows w
 Queries count all the time. An answer is right or an error, never short or double. At the end no object that a list names is
 missing, and none is there that no list names.
 """
-import atexit, base64, datetime, http.client, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import atexit, base64, datetime, errno, http.client, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'conformance'))
 import s3
 
@@ -75,6 +75,8 @@ store = s3.Store(free_port); proxy = Proxy(store.port)
 assert store.call('PUT', '/' + BUCKET)[0] in (200, 409)
 root = tempfile.mkdtemp(prefix='arc-moves-'); licence(root + '/license.json'); servers = []
 atexit.register(lambda: [s.end() for s in servers])
+# `timeout` sends this, and without it nothing would be stopped.
+signal.signal(signal.SIGTERM, lambda *_: sys.exit('stopped'))
 
 DECIMALS = 'ARC_INGEST_DECIMAL_COLUMNS'
 
@@ -101,6 +103,11 @@ class Server:
     def said(self): return open(self.dir + '/log', errors='replace').read()
     def ask(self, method, path, body=None, headers={}, wait=120):
         c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=wait)
+        for left in range(100, -1, -1):
+            try: c.connect(); break
+            except OSError as e:  # A busy Mac runs out of local ports for a moment. Nothing was sent.
+                if e.errno != errno.EADDRNOTAVAIL or not left: raise
+                time.sleep(0.2)
         try: c.request(method, path, body, headers); r = c.getresponse(); return r.status, r.read().decode(errors='replace')
         finally: c.close()
     def count(self, table):
@@ -170,13 +177,15 @@ class Watch:
         while not self.over:
             for t in self.tables:
                 try: got = self.server.count(t)
-                except (OSError, http.client.HTTPException, ValueError): continue
+                except (OSError, http.client.HTTPException): continue
+                except Exception as e: got = (0, repr(e))  # An answer that is none.
                 finally: time.sleep(0.03)
                 if isinstance(got, tuple): self.errors += 1; (None if self.may_fail or got[0] == 503 else self.bad.append((t, got)))
                 elif got == GOOD: self.right += 1
                 else: self.bad.append((t, got))
     def end(self, what):
-        self.over = True; self.thread.join(90); assert not self.bad, (what, self.bad[:3])
+        self.over = True; self.thread.join(90); assert not self.thread.is_alive() and not self.bad, (what, self.bad[:3])
+        assert self.right or self.may_fail, (what, 'nothing was counted', self.errors)
         print('ok: %s; %d counts were right, %d were errors' % (what, self.right, self.errors), flush=True)
 
 def moves(server):
@@ -244,28 +253,30 @@ def fill_beside(server, tables):
     assert not server.hot(), server.hot(); fill(server, tables)
 
 def stops(a):
-    hits = 0
+    hits, begun = 0, set()
     for round in range(4):
         tables = ['s%d' % round, 'z%d' % round]; fill_beside(a, tables)
-        seen, at, held, go, lines = [0], random.randint(2, 7), threading.Event(), threading.Event(), []
+        seen, at, held, go = [0], random.randint(2, 7), threading.Event(), threading.Event()
         def plan(line):
             seen[0] += 1
             # Only what the first server sends: the other one comes later, when `held` is set.
-            if seen[0] == at: a.live.send_signal(signal.SIGSTOP); lines.append(line); held.set(); go.wait(100)
+            if seen[0] == at: a.live.send_signal(signal.SIGSTOP); held.set(); go.wait(100)
             return 'pass'
         proxy.plan = plan; t = moves(a); until('the stop or the end', lambda: held.is_set() or not t.is_alive())
         if not held.is_set(): proxy.plan = None; continue
+        # Uploads that were under way: each has its entry first. They can arrive when it goes on, and no list will name them then,
+        # also in later rounds.
+        begun |= {'%s/%s-%s.parquet' % (t, e['key'][:-8], e['tag']) for t, l in a.lists().items() for e in l['files'] if e['state'] == 'copying'}
         hits += 1; proxy.plan = None; b = Server('b%d' % round); shutil.rmtree(b.dir); shutil.copytree(a.dir, b.dir); b.start(); watch = Watch(b, tables)
         status, text = b.ask('POST', '/api/v1/tiering/reconcile', '{"claim_cold_store":true}'); assert status == 200, text
         status, text = b.migrate(); assert status == 200, text
-        audit(b, tables, 'the other server')
+        audit(b, tables, 'the other server', begun)
         late = Watch(a, tables, may_fail=True); go.set(); a.live.send_signal(signal.SIGCONT); t.join(100); assert not t.is_alive()
         # It wants to clean up and to move, and may not.
         for _ in range(8): a.migrate(0); a.ask('POST', '/api/v1/tiering/reconcile'); time.sleep(0.5)
         status, text = a.ask('POST', '/api/v1/tiering/reconcile'); assert 'another server has taken' in a.said(), (status, text, a.said()[-3000:])
         late.end('the server that was stopped at its change %d goes on' % at); a.end()
-        # Its object has a name of its own, and no list will ever name it.
-        audit(b, tables, 'after the first one went on', [x.split()[1].split('?')[0].split('/%s/' % PREFIX, 1)[1] for x in lines if x.startswith('PUT ')]); watch.end('the other server meanwhile'); a = b
+        audit(b, tables, 'after the first one went on', begun); watch.end('the other server meanwhile'); a = b
     assert hits >= 2, hits; return a
 
 a = Server('a'); a.start()
