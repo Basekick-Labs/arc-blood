@@ -251,6 +251,14 @@ def fill_beside(server, tables):
     """As `fill`, next to tables that are in cold storage."""
     assert not server.hot(), server.hot(); fill(server, tables)
 
+def standing(server, refused):
+    """What `status` says about the cold store, once it is what it has to be: the server asks again and again."""
+    end = time.monotonic() + 20
+    while True:
+        status, text = server.ask('GET', '/api/v1/tiering/status'); assert status == 200, text; now = json.loads(text).get('cold_store')
+        if (now is not None) == refused and (not refused or 'claim' in now): return now
+        assert time.monotonic() < end, (refused, now); time.sleep(0.1)
+
 def stops(a):
     hits, lost, begun = 0, 0, set()
     for round in range(4):
@@ -277,6 +285,8 @@ def stops(a):
         for _ in range(8): a.migrate(0); a.ask('POST', '/api/v1/tiering/reconcile'); time.sleep(0.5)
         status, text = a.ask('POST', '/api/v1/tiering/reconcile'); said = [w for w in ('another server has taken', 'this data directory has never used it') if w in a.said()[before:]]
         assert status == 503 and said and (said == ['another server has taken'] or not had), (at, had, status, text, a.said()[-3000:])
+        refused = standing(a, True); assert refused['reason'] and 'claim_cold_store' in refused.get('claim', ''), refused
+        standing(b, False)
         late.end('the server that was stopped at its change %d goes on' % at); a.end()
         audit(b, tables, 'after the first one went on', begun); watch.end('the other server meanwhile'); a = b
     # At least one of them had the store and lost it: that is what this is for.
