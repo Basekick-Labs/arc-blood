@@ -45,3 +45,69 @@ test "a flush asks for a pass only when the export is on and has a time between 
 priv fn settings(seconds: i64) -> iceberg_export.ExportSettings {
     iceberg_export.ExportSettings { tables: iceberg_export.Tables {}, ingest_interval: std.time.seconds(seconds), interval: std.time.seconds(300), workers: 1 }
 }
+
+/// Half a second passes with each look at it.
+priv layer HalfSeconds: std.sys.Clock {
+    let looks: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn now() -> u64 { looks.fetch_add(500_000_000, .AcqRel) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_798_700_406_500_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// Another program holds `arc.db` for so many statements.
+priv layer HeldFor(statements: u64): sql.Db needs { sql.Db } {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, q: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if asked.fetch_add(1, .AcqRel) < statements { fail sql.Error.Busy }
+        sql.Db.run(tx, kind, q, params, stmt_id)?
+    }
+    ..
+}
+
+/// The settings of a server in `/srv`, with the catalog of the export at `catalog`, or where it is without the key.
+priv fn with_catalog_at(catalog: str) -> arc_config.Settings fails { std.Malformed, arc_config.ConfigError } {
+    let env: Vec<(str, str)> = [("ARC_AUTH_DB_PATH", "/srv/arc.db")]
+    if !catalog.is_empty() { env.push(("ARC_ICEBERG_CATALOG_DB_PATH", catalog.clone())) }
+    settings_with(env)?
+}
+
+priv const A_TABLE: str = "INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name, metadata_location) VALUES ('arc', 'arc_db', 'cpu', 'x')"
+
+test "a start with the export off knows of an earlier export, also when arc.db is held for a moment" {
+    // `held`: for how many statements. Then whether it is known at all, and whether its tables can be dropped.
+    for (exported, held, known, can) in [(false, 0u64, false, true), (true, 0, true, true), (false, 2, false, true), (true, 2, true, true), (false, 1_000, true, false), (true, 1_000, true, false)] {
+        provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, std.Log.Null } {
+            std.sys.Fs.make_dir_all("/srv")?
+            provide { sql.sqlite.Open("/srv/arc.db", readers: 4, busy_ms: 5000) } {
+                if exported { iceberg.create_catalog()?; let _ = sql.exec(A_TABLE, [])? }
+                let found = provide { HeldFor(held), HalfSeconds } { earlier_export(iceberg_export.Tables {}, with_catalog_at("")?) }
+                assert found.is_some() == known
+                if found is .Some(t) { assert t.unknown.is_empty() == can && t.catalog && t.why_elsewhere.is_empty() }
+                // A server that has never exported gets no new table.
+                let .Rows { rows } = sql.Db.run(.Auto, .Query, "SELECT 1 FROM sqlite_master WHERE name LIKE '%iceberg%'", [], 0)? else { fail sql.Error.Internal }
+                assert rows.items.is_empty() == !exported
+            }
+        }
+    }
+}
+
+test "tables in a catalog that Go Arc kept in another file are named" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/srv")?
+        // No such file, this server's own file, and one without a table.
+        assert !is_other_catalog("/srv/arc.db", "") && !is_other_catalog("/srv/arc.db", "/srv/./arc.db") && is_other_catalog("/srv/arc.db", "/srv/catalog.db")
+        // The default is nothing that somebody asked for, as long as there is no such file.
+        assert !is_other_catalog("/srv/arc.db", "./data/arc.db")
+        provide { sql.sqlite.Open("/srv/empty.db", readers: 4, busy_ms: 5000) } { let _ = sql.exec("CREATE TABLE t (a)", [])? }
+        provide { sql.sqlite.Open("/srv/catalog.db", readers: 4, busy_ms: 5000) } { iceberg.create_catalog()?; let _ = sql.exec(A_TABLE, [])? }
+        std.sys.write_text("/srv/broken.db", "this is no database, and it is longer than the header of one: 0123456789 0123456789 0123456789 0123456789")?
+        provide { sql.sqlite.Open("/srv/arc.db", readers: 4, busy_ms: 5000) } {
+            for path in ["/srv/none.db", "/srv/empty.db", "/srv/arc.db"] { assert earlier_export(iceberg_export.Tables {}, with_catalog_at(path)?) is .None }
+            let found = earlier_export(iceberg_export.Tables {}, with_catalog_at("/srv/catalog.db")?)
+            assert found is .Some(t) && !t.catalog && t.elsewhere == [iceberg.Ident { space: "arc_db", table: "cpu" }] && t.why_elsewhere.contains("is another file than")
+            let broken = provide { HalfSeconds } { earlier_export(iceberg_export.Tables {}, with_catalog_at("/srv/broken.db")?) }
+            assert broken is .Some(t) && t.elsewhere.is_empty() && t.why_elsewhere.contains("cannot be read")
+        }
+    }
+}
