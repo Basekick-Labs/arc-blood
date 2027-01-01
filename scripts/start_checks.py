@@ -196,7 +196,7 @@ for lists in [True, False]:
     with tempfile.TemporaryDirectory() as where:
         db = sqlite3.connect(os.path.join(where, "a.db"))
         db.execute("CREATE TABLE tier_files (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE NOT NULL, database TEXT NOT NULL, measurement TEXT NOT NULL, partition_time TIMESTAMP NOT NULL, tier TEXT NOT NULL DEFAULT 'hot', size_bytes INTEGER NOT NULL)")
-        db.execute("INSERT INTO tier_files (path, database, measurement, partition_time, tier, size_bytes) VALUES ('d/cpu/2026/01/01/x_daily-0123abcd.parquet', 'd', 'cpu', '2026-01-01', 'cold', 9)")
+        db.execute("INSERT INTO tier_files (path, database, measurement, partition_time, tier, size_bytes) VALUES ('d/cpu/2026/01/01/x_daily_rewrite_3-0123456789abcdef.parquet', 'd', 'cpu', '2026-01-01', 'cold', 9)")
         db.commit()
         db.close()
         os.mkdir(os.path.join(where, "data"))
