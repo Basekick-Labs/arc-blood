@@ -1,0 +1,138 @@
+/// Uploads, `settle` and deletes through a line that loses answers and delivers requests late. After each step the
+/// store must hold what this says.
+namespace azure_steps
+
+/// What a key without an object holds.
+const NONE: str = "no object"
+
+struct Model { round: u64 = 0, seed: u64, keys: std.BTreeMap<str, str> = std.BTreeMap.new(), wrong: u64 = 0, unsure: u64 = 0, stored: u64 = 0, faster: u64 = 0, refused: u64 = 0, settled: u64 = 0 }
+
+fn Model.below(mut m: Model, n: u64) -> u64 {
+    m.seed = m.seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    (m.seed >> 33) % n
+}
+
+fn uploads(a: arc_azure.Access, rounds: str, seed: str) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let m = Model { seed: std.num.parse_u64(seed) ?? 1 }
+    let keys = ["u/a.parquet", "u/b", "u/c.parquet"]
+    for i in 0u64..(std.num.parse_u64(rounds) ?? 0) {
+        m.round = i
+        let key = keys[m.below(3)].clone()
+        match m.below(8) {
+            0 => {
+                again(a, key, 0)
+                m.settled += 1
+            }
+            1 => {
+                again(a, key, 1)
+                m.keys.insert(key.clone(), NONE.clone())
+            }
+            _ => upload(a, mut m, key)
+        }
+        check(a, mut m, key)
+    }
+    arrive()
+    m.round = 999_999
+    for key in keys { check(a, mut m, key) }
+    say("uploads", "${m.stored} stored, ${m.refused} not stored, ${m.unsure} of them unknown at first, ${m.settled} settled alone, ${m.faster} with somebody faster")
+    // Otherwise the line was too good to show anything.
+    if m.stored == 0 || m.refused == 0 || m.unsure == 0 { m.wrong += 1 }
+    say("wrong", "${m.wrong}")
+}
+
+fn upload(a: arc_azure.Access, mut m: Model, key: str) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let mark = std.enc.hex_str(std.sys.Random.bytes(16) catch { e => return say("no random bytes", "$e") })
+    let alone = m.below(2) == 0
+    let u = arc_azure.begin(a, key, "text/plain", mark) catch { f => return say("begin", why(f)) }
+    let content = ""
+    // None gives an empty object.
+    for i in 0..m.below(4) {
+        let part = "round ${m.round} part $i;"
+        if (try u.push(a, std.bytes.of_str(part))) is .Err(f) {
+            if f.unsure || f.what == .Refused { say("a block was refused", arc_azure.failure_text(f, "put block")) }
+            m.refused += 1
+            if m.below(2) == 0 { let _ = try u.abort(a) }
+            return
+        }
+        content.push(part)
+    }
+    if m.below(4) == 0 {
+        faster(a, mut m, key, u, content)
+        return
+    }
+    match move (try u.complete(a, alone)) {
+        .Ok(_) => {
+            m.stored += 1
+            m.keys.insert(key.clone(), content.clone())
+        }
+        .Err(f) => {
+            m.refused += 1
+            say("round ${m.round}", "${arc_azure.failure_text(f, "commit")}${if f.unsure { ", unknown" } else { "" }}")
+            if !f.unsure {
+                // Failed for certain. What is still under way must not change that.
+                return arrive()
+            }
+            m.unsure += 1
+            // As the server does it: first nothing can appear any more, then the look is final.
+            again(a, key, 0)
+            if content_of(a, key) == content { m.keys.insert(key.clone(), content.clone()) }
+        }
+    }
+}
+
+/// Somebody else writes the object before the upload ends, and deletes it afterwards. Then the store lists none of the
+/// blocks that are still open, and the emulator still takes them.
+fn faster(a: arc_azure.Access, mut m: Model, key: str, u: arc_azure.Upload, content: str) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let other = "other in round ${m.round}"
+    let old = arc_azure.head(a, key) catch { f => return say("head", why(f)) }
+    let _ = arc_azure.put_if(a, key, match old { .Some(h) => h.etag.clone(), .None => "" }, std.bytes.of_str(other), "text/plain") catch { f => {
+        // The void that takes the place of open blocks can be lost. Then nothing was written.
+        if f.what == .NoAnswer && !f.unsure { return }
+        m.wrong += 1
+        return say("WRONG in round ${m.round}", "$key could not be written: ${why(f)}")
+    } }
+    m.keys.insert(key.clone(), other)
+    m.faster += 1
+    let more = u.clone()
+    if (try more.push(a, std.bytes.of_str("late"))) is .Err(_) { return }
+    // The other one is done by now, and is asked for nothing more until this ends.
+    let unsure = match (try more.complete(a, true)) {
+        .Ok(_) => {
+            m.wrong += 1
+            return say("WRONG in round ${m.round}", "an upload to $key replaced what it had not seen")
+        }
+        .Err(f) => f.unsure
+    }
+    check(a, mut m, key)
+    again(a, key, 1)
+    again(a, key, 0)
+    // Only when that was not certain, it can have appeared before the last request. From now on it cannot any more.
+    let now = content_of(a, key)
+    m.keys.insert(key.clone(), if unsure && now == "${content}late" { now } else { NONE.clone() })
+    arrive()
+}
+
+/// Waits until everything late has arrived.
+fn arrive() needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.Duration { ns: 3_000_000_000 }) }
+
+/// Until it works.
+fn again(a: arc_azure.Access, key: str, what: u64) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    for i in 0u64..100 {
+        match move (if what == 0 { try arc_azure.settle(a, key) } else { try arc_azure.delete(a, key) }) {
+            .Ok(_) => return
+            .Err(f) => if f.what != .NoAnswer || i > 10 { say("settle or delete", arc_azure.failure_text(f, key)) }
+        }
+    }
+}
+
+fn content_of(a: arc_azure.Access, key: str) -> str needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    loop { if (try arc_azure.get_whole(a, key)) is .Ok(w) { return if w is .Some(x) { std.text.from_utf8_lossy(x.data) } else { NONE.clone() } } }
+}
+
+fn check(a: arc_azure.Access, mut m: Model, key: str) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let (got, want) = (content_of(a, key), m.keys.get_cloned(key) ?? NONE.clone())
+    if got == want { return }
+    m.wrong += 1
+    say("WRONG in round ${m.round}", "$key has \"$got\" and not \"$want\"")
+    m.keys.insert(key.clone(), got.clone())
+}

@@ -29,8 +29,17 @@ read an old void: 404 BlobNotFound
 delete an old void: deleted
 put over a void: stored
 head of it: 5
+put where a block is left: stored
+put there again: somebody else
+upload nothing: 0 true
+replace it with nothing: 0 true
+replace it: 4 true
+put nothing where a block is left: stored
+settle: done
+settle: done
+settle: done
 list: [void/real, void/w], 10 bytes, 1 voids
-list one level: [many/, new/, top, void/], 0 bytes, 0 voids
+list one level: 7 names from many/ to void/, 0 bytes, more than one page false
 list new: [new/a b+c%é?#&.parquet], 11 bytes, 0 voids
 list many: 5003 names from many/00000 to many/05002, 5003 bytes, more than one page true
 delete the old one: 412 ConditionNotMet
@@ -52,6 +61,12 @@ def steps():
     must(az.call("PUT", "top", {}, b"", az.WHOLE), 201)
     must(az.call("PUT", "void/real", {}, b"whole", az.WHOLE), 201)
     for name in ("v", "w"): must(az.call("PUT", f"void/{name}", {}, b"-", {**az.WHOLE, "x-ms-meta-arcvoid": "1"}), 201)
+    must(az.call("PUT", "open/k", {"comp": "block", "blockid": "QUJD"}, b"left"), 201)
+    # Without a list of blocks, and with a block that somebody left open. Its id is as short as can be.
+    large = b"".join(bytes([i]) * (8 << 20) for i in range(4)) + b"end"
+    for name, data in (("large", large), ("empty", b"")):
+        must(az.call("PUT", f"settle/{name}", {}, data, {**az.WHOLE, "x-ms-meta-own": "a"}), 201)
+    for name in ("settle/large", "settle/empty", "settle/none", "open/empty"): must(az.call("PUT", name, {"comp": "block", "blockid": "QQ=="}, b"left"), 201)
     # More than fit into one answer.
     def fill(first):
         c = az.connect()
@@ -67,7 +82,13 @@ def steps():
         g, w = (x[i] if i < len(x) else "nothing" for x in (got, WANT))
         print(("ok      " + g) if g == w else f"DIFFERS {g}\n   want {w}")
     print(r.stderr, end="")
-    return r.returncode != 0 or got != WANT
+    wrong = r.returncode != 0 or got != WANT
+    for name, data, blocks in (("large", large, "5 committed, 0 open"), ("empty", b"", "0 committed, 0 open"), ("none", None, "404 BlobNotFound")):
+        status, headers, body = az.call("GET", f"settle/{name}")
+        good = (status == 404 if data is None else body == data and headers.get("x-ms-meta-own") == "a") and az.held(f"settle/{name}") == blocks
+        print(f"{'ok      ' if good else 'DIFFERS '}settle/{name} afterwards: {status}, {len(body)} bytes, {az.held(f'settle/{name}')}")
+        wrong |= not good
+    return wrong
 
 
 if __name__ == "__main__":

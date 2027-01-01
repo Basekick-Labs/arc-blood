@@ -35,7 +35,7 @@ conform.py check --bin arc-go --go arc-go --reference        # Go Arc against it
 
 ## Deliberate differences
 
-`exceptions.toml` is the whole list for answers and for the metadata of files. Arc's own messages, status codes and JSON shape match exactly; only wording from Go's runtime or a third-party library may differ, only inside an `error` member, and only when the unit's spec records it and names the case. An entry that is no longer needed fails the check. Entries reach JSON answers only, not errors inside MessagePack answers.
+`exceptions.toml` is the whole list for answers and for the metadata of files. Arc's own messages, status codes and JSON shape match exactly; only wording from Go's runtime or a third-party library may differ, only inside an `error` member, and only when the unit's spec records it and names the case. An entry that is no longer needed fails the check. One with `go_reads = true` is for the phase in which Go Arc reads what the port left; it counts only there, and only with `--go`. Entries reach JSON answers only, not errors inside MessagePack answers.
 
 A `[[metadata]]` entry there allows one more entry in the metadata of a Parquet file: this file, this key, this value. Everything else in the file must still be the same. At most one per file, and only in `data/arc`, not in backups. When only the live half of a swap case needs it, `case` is `<case>+live`.
 
