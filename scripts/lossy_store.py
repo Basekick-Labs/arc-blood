@@ -4,6 +4,11 @@ import contextlib, hashlib, os, random, re, socket, struct, sys, threading, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'conformance'))
 import s3
 
+def no_answer(text):
+    """Whether DuckDB says that the store's answer did not come or was cut off: an end, a reset, or too few bytes. A missing or damaged file says something else."""
+    return any(x in text for x in ('Server returned nothing', 'Failure when receiving data from the peer', 'Short read for HTTP GET'))
+
+
 class Proxy:
     """Between the server and the store. Its port is in the signed requests, and SeaweedFS takes what they say."""
     def __init__(self, port, seed):

@@ -136,7 +136,7 @@ def finish(kind, r, again):
         if status == 200 or (kind == 'base' and status == 404 and again): confirmed[kind] = True; return True
         if status == 0: return False
         # DuckDB got no answer from the store at any try, or a part of one. A file that is not there is another error.
-        if far and status == 500 and b'Failed to find affected files' in body and (b'Server returned nothing' in body or b'Short read for HTTP GET' in body): status = 503
+        if far and status == 500 and b'Failed to find affected files' in body and lossy_store.no_answer(body.decode(errors='replace')): status = 503
         # The same for a file of a database. It can be gone all the same, and with the last one the database.
         if far and kind == 'base' and status == 500 and only_cut(body):
             cut += 1; stats['cut'] += 1; again = True
