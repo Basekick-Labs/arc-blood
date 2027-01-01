@@ -177,12 +177,13 @@ The port's own rules:
   |---|---|
   | requests end | T; after that the process ends with exit code 1 |
   | MQTT: the brokers end the connections ([mqtt.md](mqtt.md#3-stopping)) | 5 s, 2 s more after a late write |
-  | a backup that runs | 5 s |
-  | the last flush of the buffer, then compaction jobs | T/2 for both |
-  | audit entries that wait ([audit.md](audit.md)) | 5 s, and one more wait for the database |
-  | the last log lines | 1 s |
+  | a backup that runs | 5 s, and 1 s more before it is given up |
+  | the last flush of the buffer, then compaction jobs | T/2 for both, and 5 s more for a job that is killed |
+  | the state of the MQTT subscriptions, and when tokens were last used | 5 s each when another process holds `arc.db` |
+  | audit entries that wait ([audit.md](audit.md)) | 5 s, and up to 5 s more for the database |
+  | the last log lines | 2 s |
 
-  So whoever ends Arc by force after a time should allow for 1.5 x T + 25 s, which is 70 s by default: `docker stop -t 70`, or `terminationGracePeriodSeconds: 70` in Kubernetes (their defaults are 10 and 30 s). Without MQTT and with small requests a stop usually takes less than a second. It can take longer than the sum when a disk, a store or a name server doesn't answer: a call to it that has begun is waited for. Ended by force, Arc loses what is in the buffer, unless the write-ahead log has it.
+  So whoever ends Arc by force after a time should allow for 1.5 x T + 40 s, which is 85 s by default: `docker stop -t 85`, or `terminationGracePeriodSeconds: 85` in Kubernetes (their defaults are 10 and 30 s). Without MQTT and with small requests a stop usually takes less than a second. It can take longer than the sum when a disk, a store or a name server doesn't answer: a call to it that has begun is waited for, and a write in hand of an MQTT message up to `wal.ack_timeout_seconds` and 5 s. Ended by force, Arc loses what is in the buffer, unless the write-ahead log has it.
 
 ## 11. Slices
 

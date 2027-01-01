@@ -21,6 +21,7 @@
 
 /* The parser and binder recurse, and the macOS default for a new thread is 512 KiB. */
 #define STACK_BYTES (8u * 1024 * 1024)
+#define KEPT_VALUE 65536
 
 typedef struct {
     uint8_t *p;
@@ -291,7 +292,8 @@ static bool has_inner_semicolon(const char *sql) {
 
 static arc_result *run_prepared(duckdb_prepared_statement st, bool stream, uint64_t *err);
 
-/* After one of these that succeeded no transaction is open that was not open before. */
+/* After one of these no transaction is open that was not open before. EXPLAIN is none of them: EXPLAIN ANALYZE BEGIN
+ * opens one. */
 static bool opens_nothing(duckdb_prepared_statement st) {
     switch (duckdb_prepared_statement_type(st)) {
     case DUCKDB_STATEMENT_TYPE_SELECT:
@@ -373,10 +375,9 @@ static arc_result *run_kept(arc_conn *c, char *wanted, const char *value, uint64
     if (!*err) {
         if (duckdb_bind_varchar(c->kept, 1, value) != DuckDBSuccess) *err = text_new("Invalid Input Error: the value of the statement");
         else r = run_prepared(c->kept, false, err);
-        /* A long value does not stay in memory with the connection. */
-        duckdb_clear_bindings(c->kept);
     }
-    if (*err) kept_drop(c);
+    /* The statement keeps its value until the next one: a long one must not stay in memory with the connection. */
+    if (*err || strlen(value) > KEPT_VALUE) kept_drop(c);
     return r;
 }
 
@@ -416,7 +417,7 @@ static void *conn_main(void *arg) {
         else if (c->job == END) stream_end(c->conn, c->stream);
         else if (c->job == KEPT) r = run_kept(c, wanted, sql, &err);
         else r = run(c->conn, sql, c->job == STREAM, &c->roll_back, &err);
-        /* A stream that is not read to its end keeps its transaction. */
+        /* DuckDB ends the transaction of these itself, as far as we know. This is for the case that it does not. */
         if (err || c->job == STREAM) c->roll_back = true;
         free(sql);
         pthread_mutex_lock(&c->mu);
@@ -733,7 +734,8 @@ int32_t arc_duck_submit_kept(uint64_t h, const uint8_t *sql, size_t n, const uin
     char *text = c_text(value, m, err);
     if (!text) return 1;
     pthread_mutex_lock(&c->mu);
-    /* While a job runs its thread may change `kept_sql`; `start` refuses then. */
+    /* While a job runs its thread may change `kept_sql`; `start` refuses then. One task at a time uses a connection,
+     * so nothing changes between here and there. */
     bool same = c->st == IDLE && c->kept_sql && strlen(c->kept_sql) == n && !memcmp(c->kept_sql, sql, n);
     pthread_mutex_unlock(&c->mu);
     char *wanted = same ? NULL : c_text(sql, n, err);
