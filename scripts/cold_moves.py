@@ -132,6 +132,12 @@ class Server:
         return out
 
 GOOD = [N, sum(range(N))]
+def tiers(server):
+    """Where SHOW DATABASES says that the files of the database are."""
+    status, text = server.ask('POST', '/api/v1/query', '{"sql":"SHOW DATABASES"}', {'content-type': 'application/json'}); assert status == 200, text
+    got = json.loads(text); assert got['columns'] == ['database', 'tier'], text
+    return dict(got['data'])['m']
+
 def fill(server, tables):
     """A daily file for each day of each table, which is old enough to move."""
     for t in tables:
@@ -139,6 +145,7 @@ def fill(server, tables):
             at = (DAY0 + i // HOURS * 86400 + i % HOURS * 3600) * 10**9
             status, text = server.ask('POST', '/api/v1/write/line-protocol', '%s v=%di %d\n' % (t, i, at), {'x-arc-database': 'm'}); assert status == 204, text
     assert server.ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
+    assert 'hot' in tiers(server), tiers(server)  # Before any scan has seen the files.
     for tier in ('hourly', 'daily'): status, text = server.ask('POST', '/api/v1/compaction/trigger?tier=%s&wait=60s' % tier); assert status == 200, text
     assert len(server.hot()) == DAYS * len(tables), server.hot()
     status, text = server.ask('POST', '/api/v1/tiering/scan'); assert status == 200, text
@@ -211,10 +218,11 @@ def types_from_cold(server, table):
     status, text = server.ask('POST', '/api/v1/write/line-protocol', '%s v=1.5 %d\n' % (table, DAY0 * 10**9), {'x-arc-database': 'm'}); assert status == 204, text
     assert server.ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
     assert server.count(table)[0] == GOOD[0] + 1 and type_now() == before, type_now()
+    assert tiers(server) == 'cold,hot', tiers(server)
     print('ok: a decimal column stays one when only the cold store has it', flush=True)
 
 def kills(a):
-    tables = ['k1', 'k2', 'k3']; fill(a, tables + ['types']); watch = Watch(a, tables); rounds, hits, middle = 0, 0, 0
+    tables = ['k1', 'k2', 'k3']; fill(a, tables + ['types']); assert tiers(a) == 'hot', tiers(a); watch = Watch(a, tables); rounds, hits, middle = 0, 0, 0
     for round in range(60):
         if not a.hot(): break
         rounds += 1
@@ -234,7 +242,7 @@ def kills(a):
         for table in tables: until('the lists', lambda: a.count(table) == GOOD, 20)
     assert hits >= 8 and middle >= 3, (hits, middle)
     status, text = a.migrate(); assert status == 200, text
-    audit(a, tables + ['types'], 'kill')
+    audit(a, tables + ['types'], 'kill'); assert tiers(a) == 'cold', tiers(a)
     watch.end('%d kills, %d of them right at a request; %d left a move half done' % (rounds, hits, middle)); types_from_cold(a, 'types'); return a
 
 def loses(a):
