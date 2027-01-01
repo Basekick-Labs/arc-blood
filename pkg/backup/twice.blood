@@ -2,7 +2,8 @@
 /// and the rows that it has stored since can stay.
 namespace backup
 
-/// A continuous query in a restored `arc.db`.
+/// A continuous query in a restored `arc.db`, with names that it can run with.
+@derive(Eq, Show)
 pub struct StoredQuery {
     pub name: str
     pub database: str
@@ -17,58 +18,72 @@ struct Ahead { table: str, in_backup: bool, queries: Vec<str>, paused: Vec<str>,
 /// Refuses a restore after which a query that is turned on would store windows a second time. Files decide, and not the times in them: a run stores its
 /// rows under the time of their group, which can be the same for two runs. So what a client has written to such a table since the backup refuses it too.
 ///
-/// With `append` nobody asks, because it says that rows may come twice. With `replace` what is not in the backup goes, except in databases that the backup
-/// does not have. `tell`: log the queries that are turned off.
+/// With `append` nothing is refused, because it says that rows may come twice. With `replace` what is not in the backup goes, except in databases that
+/// the backup does not have. `tell`: log the queries that are turned off.
 fn refuse_twice(o: RestoreOrder, held: Held, queries: [StoredQuery], tell: bool, stop: || -> Option<str>) needs { storage.Storage, std.sys.Fs, std.Log } fails { CannotRestore } {
-    let all = tables_ahead(o.mode, held, queries, stop)?
-    if tell { for a in all { if !a.paused.is_empty() {
-        std.Log.warn("Continuous queries that are turned off in the restored arc.db would store rows twice when they are turned on: their table has files that are not in the backup",
-            [.Str("backup_id", o.id), .Str("queries", std.text.join(a.paused, ", ")), .Str("table", a.table), .Str("file", a.example)])
-    } } }
-    if o.mode == .Append { return }
-    let bad = all.filter { a => !a.queries.is_empty() }
-    if !bad.is_empty() { fail CannotRestore { text: twice_text(bad) } }
+    if o.mode == .Append && !tell { return }
+    let bad: Vec<Ahead> = []
+    for a in tables_ahead(o, held, queries, stop)? {
+        if tell && !a.paused.is_empty() {
+            std.Log.warn("Continuous queries that are turned off after the restore of arc.db will store rows twice when they are turned on: their table has files that are not in the backup",
+                [.Str("backup_id", o.id), .Str("queries", std.text.join(a.paused, ", ")), .Str("table", a.table), .Str("file", a.example)])
+        }
+        if !a.queries.is_empty() && o.mode != .Append { bad.push(a.clone()) }
+    }
+    if !bad.is_empty() { fail CannotRestore { text: twice_text(o.mode, bad, (try check_whole(held.manifest, .Replace)) is .Ok(_)) } }
 }
 
-/// Two names that are the same file or directory get the same text.
+/// Two names of the same file or directory get the same text.
 priv fn same_name(folds: bool, name: str) -> str { if folds { ingest.fold_name(name) } else { name.clone() } }
 
-priv fn tables_ahead(mode: Mode, held: Held, queries: [StoredQuery], stop: || -> Option<str>) -> Vec<Ahead> needs { storage.Storage, std.sys.Fs } fails { CannotRestore } {
-    let out: Vec<Ahead> = []
-    if queries.is_empty() { return out }
+/// Only what is in the tables that queries write to is looked at, so nothing else can refuse the restore.
+priv fn tables_ahead(o: RestoreOrder, held: Held, queries: [StoredQuery], stop: || -> Option<str>) -> Vec<Ahead> needs { storage.Storage, std.sys.Fs, std.Log } fails { CannotRestore } {
     let folds = storage.Storage.configured(.Hot) is .Some(i) && i.folds_names
-    let kept: Set<str> = Set.new()
-    for f in held.files { kept.insert(same_name(folds, f.key)) }
     let ours: Set<str> = Set.new()
     for d in held.databases { ours.insert(same_name(folds, d)) }
-    let asked: Set<str> = Set.new()
+    // Each table once, with everybody who writes to it.
+    let (names, tables): (Vec<str>, Vec<Ahead>) = ([], [])
     for q in queries {
-        let database = same_name(folds, q.database)
-        if asked.contains(database) { continue }
-        asked.insert(database.clone())
-        let in_backup = ours.contains(database)
-        if in_backup && mode == .Replace { continue }
-        for f in live_files([q.database.clone()], mode, stop)? {
-            if kept.contains(same_name(folds, f.key)) { continue }
-            let .Some(dir) = table_dir(f.key) else { continue }
-            let table = same_name(folds, dir)
-            let known = false
-            for i in 0..out.len() { if same_name(folds, out[i].table) == table { out[i].files += 1; known = true } }
-            if known { continue }
-            let to = [x.clone() for x in queries if "${same_name(folds, x.database)}/${same_name(folds, x.destination)}" == table]
-            if to.is_empty() { continue }
-            out.push(Ahead {
-                table: dir.clone(), in_backup, queries: [x.name.clone() for x in to if x.active], paused: [x.name.clone() for x in to if !x.active], files: 1, example: f.key.clone(),
-            })
+        let in_backup = ours.contains(same_name(folds, q.database))
+        if in_backup && o.mode == .Replace { continue }
+        let table = "${q.database}/${q.destination}"
+        let name = same_name(folds, table)
+        let at: u64 = 0
+        while at < names.len() && names[at] != name { at += 1 }
+        if at == names.len() {
+            names.push(name)
+            tables.push(Ahead { table, in_backup, queries: [], paused: [], files: 0, example: "" })
         }
+        if q.active { tables[at].queries.push(q.name.clone()) } else { tables[at].paused.push(q.name.clone()) }
     }
-    out
+    if tables.is_empty() { return tables }
+    let kept: Set<str> = Set.new()
+    for f in held.files { kept.insert(same_name(folds, f.key)) }
+    let root = root_of_data()
+    for i in 0..tables.len() {
+        if stop() is .Some(why) { fail CannotRestore { text: why } }
+        let there = files_of_table(root, tables[i].table) catch { e => {
+            if tables[i].queries.is_empty() || o.mode == .Append {
+                std.Log.warn("It cannot be read whether a continuous query would store rows twice", [.Str("backup_id", o.id), .Str("table", tables[i].table), .Str("error", e.text)])
+                continue
+            }
+            fail CannotRestore { text: "it cannot be read whether continuous queries would store rows twice in ${tables[i].table}: ${e.text}. Nothing was restored. With \"restore_metadata\": false only the data is restored, and this is not asked" }
+        } }
+        let here = [f.path.clone() for f in there.files if !kept.contains(same_name(folds, f.path)) && table_dir(f.path) is .Some(d) && same_name(folds, d) == names[i]]
+        // A query reads no such file, but its rows may be the ones in question.
+        for u in there.unaddressable { here.push(u.clone()) }
+        if here.is_empty() { continue }
+        tables[i].files = here.len()
+        tables[i].example = here[0].clone()
+    }
+    tables.filter { a => a.files > 0 }
 }
 
 /// How many tables the answer names.
 priv const SHOWN: u64 = 5
 
-priv fn twice_text(bad: Vec<Ahead>) -> str {
+/// `whole`: this backup can be restored with `replace`.
+priv fn twice_text(mode: Mode, bad: Vec<Ahead>, whole: bool) -> str {
     let parts: Vec<str> = []
     for a in bad {
         if parts.len() == SHOWN { break }
@@ -77,7 +92,14 @@ priv fn twice_text(bad: Vec<Ahead>) -> str {
     }
     let more = if bad.len() > SHOWN { "; and ${bad.len() - SHOWN} more tables" } else { "" }
     let missing = bad.filter { a => !a.in_backup }
-    let replace = if missing.is_empty() { "the mode \"replace\" restores everything and deletes all rows in the databases of the backup that were written since" }
-        else { "the mode \"replace\" does not help, because the backup does not have the database of ${missing[0].table}" }
-    "nothing was restored, because continuous queries would store rows twice after the restart. The arc.db of the backup has them only as far as they were then, and the tables that they write to have files which are not in the backup: ${std.text.join(parts, "; ")}$more. Send the request again with one of these: \"restore_metadata\": false restores only the data, and arc.db stays as it is; the mode \"append\" restores everything, and the rows since the backup are there twice; $replace"
+    let ways = if mode == .Replace {
+        // Everything named here is in databases that the backup does not have, so `replace` leaves it.
+        "the mode \"merge\" with \"restore_metadata\": false adds the files of the backup that are missing here, and arc.db stays as it is; the mode \"replace\" with \"restore_metadata\": false also deletes all rows that were written to the databases of the backup since, and the queries do not compute theirs again; the mode \"append\" restores everything and deletes nothing, so that besides these rows all those come twice that were compacted or rewritten since the backup"
+    } else {
+        let replace = if !missing.is_empty() { "the mode \"replace\" does not help, because the backup does not have the database of ${missing[0].table}" }
+            else if !whole { "the mode \"replace\" is not possible with this backup" }
+            else { "the mode \"replace\" restores everything and deletes all rows that were written to the databases of the backup since" }
+        "\"restore_metadata\": false restores only the data, and the queries go on from where they are now; the mode \"append\" restores everything, and the rows that the queries have stored since the backup will be there twice; $replace"
+    }
+    "nothing was restored, because continuous queries would store rows twice after the restart. The arc.db of the backup has them only as far as they were then, and the tables that they write to have files which are not in the backup: ${std.text.join(parts, "; ")}$more. Send the request again with one of these: $ways"
 }

@@ -7,7 +7,7 @@ A backup has the position of each query in arc.db, and its rows in files. Both h
 once, and nothing that it has not counted yet. Otherwise a restored server never computes the window again, or stores it twice.
 
 1. A backup right after a run, while the server keeps new rows in memory for ten minutes.
-2. Backups while the queries run all the time, so that runs end while the files are listed and arc.db is copied.
+2. Backups while the queries run all the time. A run that wants to end while the files are listed and arc.db is copied has to wait, or both would not fit.
 
 The source has one row for each second, from before the start until long after the end. So the seconds up to the position say which rows a query must have
 stored. Each backup is put in place by hand in a directory of its own, where a server starts. Then each query runs once more, and has to go on without a gap.
@@ -45,9 +45,9 @@ class Server:
         return answer
     def seconds(self, table):
         """The time of each row, in order."""
-        status, a = self.ask('POST', '/api/v1/query', {'sql': f'SELECT epoch(time)::BIGINT AS t FROM {table} ORDER BY 1'})
-        # Without a file there is no table.
-        return [r[0] for r in a.get('data') or []] if isinstance(a, dict) else []
+        a = self.good('POST', '/api/v1/query', {'sql': f'SELECT epoch(time)::BIGINT AS t, v::BIGINT AS v FROM {table} ORDER BY 1'})
+        assert all(r[1] == 1 for r in a['data']), 'a second of the source was counted more than once'
+        return [r[0] for r in a['data']]
     def run(self, n): return self.ask('POST', f'/api/v1/continuous_queries/{n}/execute', {})
     def backup(self):
         before = {b['backup_id'] for b in self.good('GET', '/api/v1/backup')['backups'] or []}
@@ -77,9 +77,9 @@ def look(source, backup, what):
     at = positions(home + '/data/arc.db')
     s = Server(home, 1000)
     rows = sum(fits(s, n, at[n], what) for n in range(1, QUERIES + 1))
-    for n in range(1, QUERIES + 1):
-        s.good('POST', f'/api/v1/continuous_queries/{n}/execute', {})
-    s.good('POST', '/api/v1/write/line-protocol/flush')
+    # Positions are whole seconds, and a run within the same one does nothing.
+    while time.time() < max(t or 0 for t in at.values()) + 1.1: time.sleep(0.05)
+    for n in range(1, QUERIES + 1): s.good('POST', f'/api/v1/continuous_queries/{n}/execute', {})
     s.stop()
     after = positions(home + '/data/arc.db')
     s = Server(home, 1000)
@@ -112,7 +112,7 @@ try:
         while not stop.is_set():
             status, answer = s.run(n)
             if status == 200: runs[0] += 1
-            # The files are in use for a moment. The window stays for the next run.
+            # It was put off, and its window stays for the next run.
             elif status in (409, 429, 503): refused[0] += 1
             else: trouble.append((n, status, answer)); return
             time.sleep(0.05)
