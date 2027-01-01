@@ -10,6 +10,8 @@ struct Bin {
     times: u64
     /// Every change, and the calls of `Writers`.
     log: Vec<str>
+    /// The calls of `ExportedTables`, each with the last entry that `log` had then.
+    exports: Vec<str>
     /// The calls that fail, by name.
     broken: Vec<str>
     /// With this change `stopped` becomes `why`.
@@ -20,7 +22,7 @@ struct Bin {
     slow_ns: u64
 }
 
-fn bin(keys: [str]) -> Bin { Bin { keys: [k.clone() for k in keys], stuck: [], times: 1000, log: [], broken: [], stop_at: "", why: .Stopping, stopped: .None, slow_ns: 0 } }
+fn bin(keys: [str]) -> Bin { Bin { keys: [k.clone() for k in keys], stuck: [], times: 1000, log: [], exports: [], broken: [], stop_at: "", why: .Stopping, stopped: .None, slow_ns: 0 } }
 
 fn oops(move text: str) -> StoreError { StoreError.Failed { text, shown: "shown" } }
 
@@ -134,6 +136,17 @@ layer Writers.Logged(state: std.sync.Shared<std.sync.Mutex<Bin>>): Writers {
     }
 }
 
+/// Writes its calls down, and the files of the database that are there then. The number is always 7.
+layer ExportedTables.Logged(state: std.sync.Shared<std.sync.Mutex<Bin>>): ExportedTables {
+    fn look(database: str) -> u64 { note(state, "look $database"); 7 }
+    fn dropping(ticket: u64) { note(state, "dropping $ticket") }
+    fn dropped(ticket: u64) { note(state, "dropped $ticket") }
+}
+
+fn note(state: std.sync.Shared<std.sync.Mutex<Bin>>, call: str) {
+    state.with_mutex { mut b => b.exports.push("$call after ${if b.log.is_empty() { "nothing" } else { b.log[b.log.len() - 1].clone() }}") }
+}
+
 const NOW: std.time.Duration = std.time.Duration { ns: 0 }
 
 /// One table whose files are in another store, one where nobody can tell which, and one whose uploads cannot be forgotten.
@@ -147,8 +160,14 @@ layer OneBlocked: compaction.OpenJobs needs { compaction.OpenJobs } {
 /// One delete of `name` from `start`. Returns the answer, what is left, and what was done. `held` are
 /// files that another task has locked.
 fn run_delete(move start: Bin, name: str = "d", confirm: str = "true", on: bool = true, held: str = "") -> (str, Vec<str>, Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, compaction.FileLocks } {
+    let (answer, left, log, _) = run_exported(move start, name, confirm, on, held)
+    (answer, left, log)
+}
+
+/// The same, with the calls of `ExportedTables`.
+fn run_exported(move start: Bin, name: str, confirm: str, on: bool, held: str) -> (str, Vec<str>, Vec<str>, Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, compaction.FileLocks } {
     let state = std.sync.Shared.new_mutex<Bin>(move start)
-    let answer = provide { std.Log.Null, Store.Bin(state), Writers.Logged(state), compaction.OpenJobs.None, OneBlocked } {
+    let answer = provide { std.Log.Null, Store.Bin(state), Writers.Logged(state), ExportedTables.Logged(state), compaction.OpenJobs.None, OneBlocked } {
         let other: Option<compaction.Hold> = if held.is_empty() { .None } else { try compaction.FileLocks.hold(held, NOW) }
         let r = answer_delete(name, confirm, on, NOW, || state.with_mutex { b => b.stopped })
         if move other is .Some(h) { compaction.FileLocks.release(move h) }
@@ -159,9 +178,9 @@ fn run_delete(move start: Bin, name: str = "d", confirm: str = "true", on: bool 
         for h in r.headers { if h.name == "Retry-After" { after = " after ${h.value}" } }
         "${r.status} ${std.text.from_utf8_lossy(r.body.view_of())}$after$locked"
     }
-    let (left, log) = state.with_mutex { b => (b.keys.clone(), b.log.clone()) }
+    let (left, log, exports) = state.with_mutex { b => (b.keys.clone(), b.log.clone(), b.exports.clone()) }
     std.sync.Shared.release_mutex<Bin>(move state)
-    (answer, left, log)
+    (answer, left, log, exports)
 }
 
 const DELETED: str = "Database 'd' deleted successfully"
@@ -429,3 +448,33 @@ test "a lock that cannot be taken is no reason to show a path" {
         }
     }
 }
+
+test "tables for other engines go before the files, and only when the delete is not refused" { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks, compaction.FileLocks.Live("") } {
+    // No marker yet, and none is written before.
+    let (answer, _, log, exports) = run_exported(bin(["d/m/a.parquet"]), "d", "true", true, "")
+    assert answer.starts_with("200") && log[log.len() - 1] == "unseal true"
+    assert exports == ["look d after nothing", "dropping 7 after seal d", "dropped 7 after unseal true"]
+    // Retention can have deleted the last file.
+    let (answer, _, _, exports) = run_exported(bin(["_schema/d/m.parquet"]), "d", "true", true, "")
+    assert answer.starts_with("404") && exports == ["look d after nothing", "dropping 7 after seal d", "dropped 7 after unseal true"]
+    // A delete that fails in part has dropped them.
+    let b = bin(["d/.arc-database", "d/m/a.parquet"])
+    b.stuck = ["d/m/a.parquet"]
+    let (answer, _, _, exports) = run_exported(move b, "d", "true", true, "")
+    assert answer.starts_with("500") && exports == ["look d after nothing", "dropping 7 after seal d", "dropped 7 after unseal false"]
+
+    // Refused before anything is deleted: the tables stay.
+    let (answer, _, _, exports) = run_exported(bin(["unready/.arc-database", "unready/m/a.parquet"]), "unready", "true", true, "")
+    assert answer.starts_with("503") && exports == ["look unready after nothing", "dropped 7 after unseal false"]
+    for call in ["seal", "list", "end_uploads"] {
+        let b = bin(["d/.arc-database", "d/m/a.parquet"])
+        b.broken = [call.clone()]
+        let (answer, left, _, exports) = run_exported(move b, "d", "true", true, "")
+        assert answer.starts_with("50") && left.len() == 2 && exports == ["look d after nothing", "dropped 7 after ${if call == "seal" { "seal d" } else { "unseal false" }}"]
+    }
+    // Refused without a look.
+    for (name, confirm, on, held) in [("d", "", true, ""), ("d", "true", false, ""), ("_schema", "true", true, ""), ("d", "true", true, "d/"), ("blocked", "true", true, ""), ("cold", "true", true, "")] {
+        let (answer, _, _, exports) = run_exported(bin(["d/m/a.parquet"]), name, confirm, on, held)
+        assert !answer.starts_with("200") && exports.is_empty()
+    }
+} }

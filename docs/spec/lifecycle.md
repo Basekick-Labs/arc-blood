@@ -121,6 +121,7 @@ DELETE order (1068): 403 `Delete operations are disabled. Set delete.enabled=tru
 - The flush comes before the check whether the database exists. So one whose rows are all still in memory is deleted; in Go it is a 404, and the rows are stored later.
 - A database without a marker gets one before its first file is deleted. So it stays listed until everything is gone, also when the server is killed, and a second delete finishes. In Go only databases made with POST have one.
 - `_schema/<db>` is dropped in every ASCII spelling, unless a database has that spelling itself, and also when the answer is 404: retention can delete the last file and leave it.
+- Tables that the server has exported for other engines, such as Iceberg, go with the database: they can no longer be found before its first file is deleted, and also when the answer is 404, because retention can delete the last file. A delete that is refused leaves them as they are. After one that failed in part, what is left is exported as a new table, until the delete is repeated. The export answers for that itself: its failures are in the log and do not fail the delete.
 - A server that stops ends the delete between two files, with the 500 of step 5 and `the server is stopping; repeat the delete to finish it`.
 
 ## 4. Row delete (`internal/api/delete*.go`)
