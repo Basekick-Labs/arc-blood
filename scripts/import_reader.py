@@ -3,7 +3,7 @@
 
     DUCKDB=target/duckdb-cli python3 scripts/import_reader.py target/arc
 
-- While a file is read, the process has nothing of the server: no socket, no database, no log, no file of the storage, and an empty environment.
+- While a file is read, the process has nothing of the server: no socket, no database, no log, no file of the storage, and an empty environment. On Linux the system would end it before the server.
 - It ends by a signal that a process gets for what it does itself: the answer is 422, the server lives, and nothing was written.
 - It is killed from outside: 503, and the same file can be sent again. A signal to stop, which a whole service gets, does nothing to it.
 - It is busy in DuckDB when its standard input is closed: it ends, although nobody closed its output.
@@ -120,6 +120,8 @@ try:
     if LINUX:
         names = [v.split(b'=')[0] for v in open(f'/proc/{one.reader}/environ', 'rb').read().split(b'\0') if v]
         assert set(names) <= {b'LD_LIBRARY_PATH', b'MALLOC_ARENA_MAX', b'GLIBC_TUNABLES'}, names
+        score = [int(open(f'/proc/{p}/oom_score_adj').read()) for p in (one.reader, live.pid, os.getpid())]
+        assert score[0] == 1000 and score[1] == score[2], f'reader, server and this script have {score}'
     else: assert 'NOT_FOR_THE_READER' not in out('ps', '-E', '-o', 'command=', '-p', str(one.reader))
     status, body = one.end(signal.SIGCONT)
     assert status == 200 and f'"rows_imported":{ROWS}' in body, (status, body)
