@@ -277,7 +277,7 @@ service Export {
 }
 ```
 
-`Export.Off` only drops tables. Which names are reserved is a plain function of the settings. With the export off none are, as in Go: a database with the name of the warehouse is there again, and the directories `arc_<database>.db` are listed. The metrics are Go's `arc_iceberg_…`.
+`Export.Off` only drops tables. Which names are reserved is a plain function of the settings. With the export off none are, as in Go: a database with the name of the warehouse is there again, and the directories `arc_<database>.db` are listed. The metrics are Go's `arc_iceberg_…`, see below.
 
 ### The status **[diff]**
 
@@ -294,6 +294,20 @@ service Export {
 - `exported` says whether there is a table, null when that is not known.
 - Administrators also get `warehouse` and the texts of the errors, which have paths of the disk in them.
 - 503 when the rights of the token cannot be read.
+
+### The metrics
+
+Names, help texts and bounds are Go's. With the export off all of them are 0.
+
+| Metric | What counts |
+|---|---|
+| `export_lag_seconds` | For each file of ingest, the time from its name, which is when it was written, until the version with it is published. A file whose commit could not be published counts when a later one is; 10,000 of these are kept for a table, and a restore or the delete of the database forgets them |
+| `export_backlog_files_total` | Files of ingest that were written before the process began, when they are committed. They are not in the histogram |
+| `export_pending_seconds` | How long the oldest file that a flush reported has waited. A pass covers what was reported before it began, and only when it leaves nothing behind; so the value goes on growing while a day waits, a pass fails, or more files are there than one commit takes. 0 with `ingest_export_interval = 0`, because then no flush reports |
+| `vanished_passes_total` | Passes after which days wait because files went while they looked three times |
+| `files_left_out` | see section 4 |
+
+Files of compaction, and files that a row delete wrote again, count in none of these: their rows were there before. `ingest_appends_total`, `ingest_append_files_total` and `ingest_append_fallbacks_total` stay 0 **[diff]**: each pass compares the whole table, and none only adds. The series for single tables (`export_lag_table_series`, 0 by default) do not exist yet. `load_fresh_total` belongs to the catalog.
 
 `pkg/iceberg` needs `compaction`, `storage` and SQLite. `ingest`, `compaction` and `lifecycle` must not need it in turn: they get a small service of their own (`wal.Flusher` is the model), and `app/` connects them.
 
