@@ -3,9 +3,10 @@
 #
 #     ./scripts/build-memory.sh blood build arc.main -o target/arc
 #
-# A STOPGAP: on a runner of GitHub it adds 24 GB of swap for the build. The compiler takes about 15 GB for the server, a runner
-# has 16, and a build that needs more ends without a word as "The runner has received a shutdown signal". It goes away
-# again when the server builds in less than 10 GB. The swap is off before the tests: some of them use up the memory on purpose.
+# On a runner of GitHub it adds 24 GB of swap for the build. That is a safety net: at the beginning of 2027 the server took less
+# than 10 GB, and a runner has 16. But a build that needs more ends without a word as "The runner has received a shutdown signal",
+# and nobody would know why. From 75 % of the memory on there is a warning, while there is still room.
+# The swap is off before the tests: some of them use up the memory on purpose.
 set -eu
 [ -r /proc/meminfo ] || exec "$@"
 
@@ -43,5 +44,5 @@ rm "$most"
 line="Memory for the build: $((top - before)) MB; with the $before MB from before that is $((100 * top / has)) % of the machine's $has MB"
 echo "$line"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then echo "$line" >> "$GITHUB_STEP_SUMMARY"; fi
-if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$top" -gt $((has * 9 / 10)) ]; then echo "::warning title=The build needs too much memory::$line"; fi
+if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$top" -ge $((has * 3 / 4)) ]; then echo "::warning title=The build needs much memory::$line"; fi
 exit "$ended"
