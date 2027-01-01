@@ -140,14 +140,37 @@ pub layer FlushEvents.Ignore: FlushEvents {
     fn lost(_rows: LostRows) {}
 }
 
+/// Why a database takes no rows.
+@derive(Copy, Eq, Show)
+pub enum Closed {
+    /// It is being deleted.
+    Deleted
+    /// Its files are being exchanged for those of a backup.
+    Restored
+    /// That was begun and could not be finished. The next start of the server does it, and until then nothing may write.
+    Kept
+}
+
+/// After "Write rejected (" and the like.
+pub fn Closed.reason(c: Closed) -> str {
+    match c { .Deleted => "database is being deleted", .Restored => "database is being restored", .Kept => "a restore of the database is not finished; restart the server" }
+}
+
+pub fn Closed.text(c: Closed) -> str {
+    match c { .Deleted => SEALED.clone(), .Restored => "the database is being restored", .Kept => "a restore of the database is not finished; restart the server" }
+}
+
+/// When a client should send its rows again.
+pub fn Closed.advice(c: Closed) -> str { if c == .Kept { "send it again after that" } else { "send it again in a moment" } }
+
 @derive(Eq, Show)
 pub enum WriteError {
     /// The server is stopping: 503.
     Closing
     /// The columns change with every write, faster than they can be stored: 503.
     Churn
-    /// The database is being deleted: 503. Nothing was buffered.
-    Sealed
+    /// The database takes no rows now: 503. Nothing was buffered.
+    Sealed(Closed)
     /// Too much waits to be stored: 503. Only at the start of a request, never part-way.
     Full
     /// The stored types of the measurement's columns cannot be read now: 503. Other measurements are not affected.
@@ -362,6 +385,10 @@ pub linear struct Seal { priv database: str }
 pub fn Seal.for_test(database: str) -> Seal { Seal { database: database.clone() } }
 pub fn Seal.end_for_test(move s: Seal) { let Seal { .. } = move s }
 
+/// `empty`: no request writes to it any more.
+@derive(Copy)
+priv struct Sealing { why: Closed, empty: bool = false }
+
 @derive(Copy, Eq)
 priv enum Phase { Open, Closing, Abandoned }
 
@@ -395,8 +422,8 @@ priv struct State {
     next_id: u64
     /// Requests that write now, by folded database name.
     writing: std.SecureMap<str, u64>
-    /// Sealed databases by folded name; true once no request writes to them any more.
-    sealed: std.SecureMap<str, bool>
+    /// Sealed databases by folded name.
+    sealed: std.SecureMap<str, Sealing>
     /// When a store call for the database last ended without saying whether the file is there.
     unclear: std.SecureMap<str, u64>
     phase: Phase
@@ -423,7 +450,7 @@ priv fn new_state(o: BufferOptions) -> std.sync.Shared<std.sync.Mutex<State>> ne
     let over: std.SecureMap<str, u64> = std.SecureMap.new()?
     let aging: std.SecureMap<str, bool> = std.SecureMap.new()?
     let writing: std.SecureMap<str, u64> = std.SecureMap.new()?
-    let sealed: std.SecureMap<str, bool> = std.SecureMap.new()?
+    let sealed: std.SecureMap<str, Sealing> = std.SecureMap.new()?
     let unclear: std.SecureMap<str, u64> = std.SecureMap.new()?
     let told: std.SecureMap<str, bool> = std.SecureMap.new()?
     let handed: std.SecureMap<str, u64> = std.SecureMap.new()?
@@ -443,6 +470,9 @@ priv fn end_state(move s: std.sync.Shared<std.sync.Mutex<State>>) {
         std.sync.Shared.release(move changed)
     }
 }
+
+priv fn new_count() -> std.sync.Shared<std.sync.Atomic<u64>> { std.sync.Shared.new_atomic<u64>(0) }
+priv fn end_count(move n: std.sync.Shared<std.sync.Atomic<u64>>) { n.release_atomic() }
 
 priv fn new_wake() -> std.sync.Channel<()> { std.sync.Channel.new(1024) }
 
@@ -901,10 +931,15 @@ pub shareable service Buffer {
     /// Refuses new requests for the database in any ASCII spelling, waits for those that write, and
     /// stores their rows. On success nothing of the database is in memory or on its way to storage.
     /// When it fails the database takes writes again.
-    fn seal(database: str, budget_ns: u64) -> Seal fails { FlushError };
+    /// `why` is what refused requests are told.
+    fn seal(database: str, why: Closed, budget_ns: u64) -> Seal fails { FlushError };
     /// Lets requests write again. `gone`: the database was deleted, so what is known of its columns is
     /// forgotten.
     fn unseal(move seal: Seal, gone: bool);
+    /// The database takes no rows until the server is started again, and nothing writes its schema files.
+    fn keep_sealed(move seal: Seal);
+    /// How many databases are kept closed. It waits for no lock.
+    fn kept_closed() -> u64;
     /// Takes the rows, first into the write-ahead log when there is one. Without it they are in memory
     /// only, and a crash loses them.
     fn write(database: str, measurement: str, move batch: Batch) fails { WriteError };
@@ -972,18 +1007,25 @@ pub shareable service Buffer {
     fn worker();
 }
 
+/// For `/health`: how many databases take no rows until the server is restarted. See [[Buffer.keep_sealed]].
+pub shareable service KeptClosed { fn count() -> u64 }
+pub layer KeptClosed.OfBuffer: KeptClosed needs { Buffer } { fn count() -> u64 { Buffer.kept_closed() } }
+pub layer KeptClosed.None: KeptClosed { fn count() -> u64 { 0 } }
+
 pub layer Buffer.Live(move o: BufferOptions): Buffer
     needs { FlushStore, Schemas, storage.NameTime, std.sys.Clock, std.sys.Random, FlushEvents, wal.Wal, std.tasks.Tasks, std.Log } fails { std.sys.IoError } {
     let l: Limits = effective_limits(o)
     let state: std.sync.Shared<std.sync.Mutex<State>> = new_state(o)?
     defer end_state(move state)
+    let kept: std.sync.Shared<std.sync.Atomic<u64>> = new_count()
+    defer end_count(move kept)
     let wake: std.sync.Channel<()> = new_wake()
     defer end_wake(move wake)
 
     fn enter(database: str, _bytes: u64) fails { WriteError } {
         let db = fold_name(database)
         if is_full(state, o.max_bytes, true) { fail .Full }
-        if !state.with_mutex({ mut s => s.enter(db) }) { fail .Sealed }
+        if state.with_mutex({ mut s => s.enter(db) }) is .Some(why) { fail .Sealed(why) }
     }
 
     fn leave(database: str, _bytes: u64) {
@@ -994,19 +1036,19 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         if move flag is .Some(f) { announce(move f) }
     }
 
-    fn seal(database: str, budget_ns: u64) -> Seal fails { FlushError } {
+    fn seal(database: str, why: Closed, budget_ns: u64) -> Seal fails { FlushError } {
         let end = std.u64.saturating_add(std.sync.wait_clock_ns(), budget_ns)
         let db = fold_name(database)
         let refused = state.with_mutex { mut s =>
-            if s.sealed.contains_str(db) { "the database is being deleted already" } else { s.sealed.insert(db.clone(), false); "" }
+            if s.sealed.get_cloned_str(db) is .Some(other) { if other.why == .Kept { other.why.text() } else { "${other.why.text()} already" } } else { s.sealed.insert(db.clone(), Sealing { why }); "" }
         }
         if !refused.is_empty() { fail FlushError { message: refused.clone() } }
-        let why = empty_database(state, l, wake, db, end)
+        let fault = empty_database(state, l, wake, db, why, end)
         // Asked once: rows that failed are replayed into the database, which it refuses now.
-        if why.is_empty() && o.log && wal.Wal.pending(db) > 0 { why = "the write-ahead log still has rows of the database" }
-        if !why.is_empty() {
+        if fault.is_empty() && o.log && wal.Wal.pending(db) > 0 { fault = "the write-ahead log still has rows of the database" }
+        if !fault.is_empty() {
             open_database(state, db, false)
-            fail FlushError { message: move why }
+            fail FlushError { message: move fault }
         }
         Seal { database: move db }
     }
@@ -1016,6 +1058,17 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         open_database(state, database, gone)
     }
 
+    fn keep_sealed(move seal: Seal) {
+        let Seal { database } = move seal
+        // Its hold on the schemas stays too, with the new reason.
+        let _ = Schemas.hold(database, .Kept, 0)
+        kept.with({ a => { let _ = a.fetch_add(1, .SeqCst) } })
+        state.with_mutex { mut s => s.sealed.insert(database.clone(), Sealing { why: .Kept, empty: true }) }
+        std.Log.error("The database takes no writes until the server is restarted: a restore of it was begun and could not be finished", [.Str("database", database)])
+    }
+
+    fn kept_closed() -> u64 { kept.with({ a => a.load(.SeqCst) }) }
+
     fn write(database: str, measurement: str, move batch: Batch) fails { WriteError } {
         write_rows(state, l, o, wake, database, measurement, move batch, .None, o.log)?
     }
@@ -1024,8 +1077,8 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         let db = fold_name(database)
         if state.with_mutex({ mut s => s.phase != .Open }) { fail .Closing }
         if is_full(state, import_ceiling(o.max_bytes), false) { fail .Full }
-        let id: Option<u64> = state.with_mutex { mut s => if s.enter(db) { .Some(s.start_import(allowance)) } else { .None } }
-        let .Some(id) = id else { fail .Sealed }
+        let entered: Result<u64, Closed> = state.with_mutex { mut s => match s.enter(db) { .None => .Ok(s.start_import(allowance)), .Some(why) => .Err(why) } }
+        let id = match entered { .Ok(id) => id, .Err(why) => fail .Sealed(why) }
         // Its share raises the limit of those that wait.
         announce(state.with_mutex { mut s => s.next_change() })
         Import { id, database: database.clone() }
@@ -1065,7 +1118,8 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         if todo.is_empty() { return }
         let db = fold_name(database)
         // A delete of the database waits for this.
-        if !state.with_mutex({ mut s => s.phase == .Open && s.enter(db) }) { fail .Retry { why: if state.with_mutex({ mut s => s.phase != .Open }) { STOPPING.clone() } else { SEALED.clone() } } }
+        let refused: Option<str> = state.with_mutex { mut s => if s.phase != .Open { .Some(STOPPING.clone()) } else if s.enter(db) is .Some(why) { .Some(why.text()) } else { .None } }
+        if refused is .Some(why) { fail .Retry { why } }
         let r = try declare_types(state, l, o.log, wake, database, measurement, columns, end)
         let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = state.with_mutex { mut s => if s.leave(db) { .Some(s.next_change()) } else { .None } }
         if move flag is .Some(f) { announce(move f) }
@@ -1081,7 +1135,7 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         let exact = token is .Rows { .. }
         if token is .Rows { from, to, .. } && to - std.num.min(from, to) != rows { return .Refused { why: "the entry has another number of rows" } }
         let db = fold_name(database)
-        if !state.with_mutex({ mut s => s.enter(db) }) { return .Later { why: SEALED.clone() } }
+        if state.with_mutex({ mut s => s.enter(db) }) is .Some(why) { return .Later { why: why.text() } }
         let key = fold_name("$database/$measurement")
         let round: Option<u64> = state.with_mutex { mut s => s.declaring.begin(key, batch) }
         let r = Replayed.Later { why: UNKNOWN_TYPES.clone() }
@@ -1208,7 +1262,7 @@ pub fn WriteError.text(e: WriteError) -> str {
     match e {
         .Closing => CLOSING.clone(),
         .Churn => CHURN.clone(),
-        .Sealed => SEALED.clone(),
+        .Sealed(why) => why.text(),
         .Full => FULL.clone(),
         .TypesUnknown => UNKNOWN_TYPES.clone(),
         .NoSpace(p) => p.refusal(),
@@ -1324,7 +1378,7 @@ pub fn WriteError.reason(e: WriteError) -> str {
 
 /// Seconds for the `Retry-After` header of a 503; 0 is none.
 pub fn WriteError.retry_after(e: WriteError) -> u64 {
-    match e { .Full | .TypesUnknown | .NoSpace(_) | .NotLogged { .. } => 5, .Sealed => 1, _ => 0 }
+    match e { .Full | .TypesUnknown | .NoSpace(_) | .NotLogged { .. } => 5, .Sealed(why) => match why { .Deleted => 1, .Restored => 5, .Kept => 60 }, _ => 0 }
 }
 
 /// Why [[Buffer.write]] would refuse the content of a batch. Ask for all batches of a request before
@@ -1391,7 +1445,7 @@ priv fn buffer_rows(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, wa
                 return .None
             }
             .Closing => return .Some(.Closing),
-            .Sealed => return .Some(.Sealed),
+            .Sealed(why) => return .Some(.Sealed(why)),
             .Full(flag) => {
                 if !wait_flag(move flag, deadline) {
                     state.with_mutex { mut s => s.stats.churned += 1 }
@@ -1508,13 +1562,13 @@ priv enum Accepted {
     /// The buffer holds other columns, and the one before it still waits for a worker.
     Full(std.sync.Shared<std.sync.WaitFlag>)
     Closing
-    Sealed
+    Sealed(Closed)
 }
 
 /// Why the buffer takes no rows for the database now.
 priv fn State.refusal(s: State, database: str) -> Option<WriteError> {
     if s.phase != .Open { return .Some(.Closing) }
-    if !s.sealed.is_empty() && s.sealed.get_cloned_str(fold_name(database)) == .Some(true) { return .Some(.Sealed) }
+    if !s.sealed.is_empty() && s.sealed.get_cloned_str(fold_name(database)) is .Some(x) && x.empty { return .Some(.Sealed(x.why)) }
     .None
 }
 
@@ -1522,7 +1576,7 @@ priv fn State.refusal(s: State, database: str) -> Option<WriteError> {
 /// same step, so no other writer can get in between. It may go beyond the queue's limit once for
 /// each key: only writes that keep changing the columns of one measurement ever wait.
 priv fn State.accept(mut s: State, l: Limits, key: str, signature: str, bytes: u64, mut hold: Option<Batch>, mut runs: Vec<Run>, import: Option<u64>, now: u64) -> Accepted {
-    match s.refusal(names_of(key).0) { .None => {}, .Some(.Sealed) => return .Sealed, .Some(_) => return .Closing }
+    match s.refusal(names_of(key).0) { .None => {}, .Some(.Sealed(why)) => return .Sealed(why), .Some(_) => return .Closing }
     let wakes = false
     let other = if s.buffers.get_view_str(key) is .Some(b) { b.signature != signature } else { false }
     if other {
@@ -1910,12 +1964,13 @@ pub fn store_tables(tables: [(str, str)], interval_ns: u64, budget_ns: u64) need
 
 const STOPPING: str = "the server is stopping"
 
-priv fn State.enter(mut s: State, db: str) -> bool {
-    if s.sealed.contains_str(db) { return false }
+/// `.None`: the request counts as writing now.
+priv fn State.enter(mut s: State, db: str) -> Option<Closed> {
+    if s.sealed.get_cloned_str(db) is .Some(x) { return .Some(x.why) }
     let at = s.writing.ensure_str(db, 0)
     let all = s.writing.values_view_mut()
     all[at] += 1
-    true
+    .None
 }
 
 /// True when somebody may wait for the last request of the database.
@@ -1931,12 +1986,12 @@ priv fn State.leave(mut s: State, db: str) -> bool {
 
 /// Waits until no request writes to a sealed database, stores its rows, and checks that no file can
 /// still appear. Why that did not work, or "".
-priv fn empty_database(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, wake: std.sync.Channel<()>, db: str, end: u64) -> str
+priv fn empty_database(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, wake: std.sync.Channel<()>, db: str, why: Closed, end: u64) -> str
     needs { Schemas, std.sys.Clock, std.tasks.Tasks } {
     loop {
         let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = state.with_mutex { mut s =>
             if s.phase == .Open && s.writing.contains_str(db) { .Some(s.changed.share()) } else {
-                s.sealed.insert(db.clone(), true)
+                s.sealed.insert(db.clone(), Sealing { why, empty: true })
                 .None
             }
         }
@@ -1944,11 +1999,11 @@ priv fn empty_database(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits,
         if !wait_flag(move flag, end) { return "requests are still writing to the database" }
     }
     if state.with_mutex({ mut s => s.phase != .Open }) { return STOPPING.clone() }
-    let why = flush_until(state, l, wake, .AnySpelling(db.clone()), end)
-    if !why.is_empty() { return why }
+    let fault = flush_until(state, l, wake, .AnySpelling(db.clone()), end)
+    if !fault.is_empty() { return fault }
     if is_unclear(state, l, db) { return UNCLEAR.clone() }
     loop {
-        match Schemas.hold(db, l.file_ns.to_u64()) {
+        match Schemas.hold(db, why, l.file_ns.to_u64()) {
             .Free => break,
             .Unclear => return UNCLEAR.clone(),
             .Busy => {},
