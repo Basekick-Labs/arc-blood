@@ -1,0 +1,319 @@
+/// What the export has published: for each table the version that `version-hint.text` names, which every reader of the
+/// directory sees too. Nothing is written here, and the SQLite catalog is not asked. "Not there" is only said when it
+/// is certain; everything else is a [[Trouble]], because a client can drop a table that it no longer finds.
+namespace iceberg_rest
+
+/// Where the export writes. `warehouse` is the directory below the root of the store, "" for the root itself,
+/// without a slash at its ends. `defaults` are the settings that `/v1/config` offers to clients, never a secret.
+pub struct Settings { pub store: storage.StoreId, pub prefix: str, pub warehouse: str = "", pub defaults: Vec<(str, str)> = [] }
+
+/// Why something cannot be said now, for the log. `big`: the table's metadata is larger than was asked for, so ask with
+/// [[MAX_METADATA]].
+@derive(Eq)
+/// `busy`: there is no place for the request.
+pub struct Trouble { pub text: str, pub big: bool = false, pub busy: bool = false, pub link: bool = false }
+
+/// A table's metadata as a client gets it: where it is, and the bytes of the file.
+struct Loaded { location: str, body: Vec<u8> }
+
+/// The limit of `iceberg` for a metadata file.
+const MAX_METADATA: u64 = 64 << 20
+/// Most tables have less. Of what is larger, only few are in memory at a time.
+const SMALL_METADATA: u64 = 4 << 20
+/// A hint is a number.
+priv const MAX_HINT: u64 = 1024
+
+/// A directory that can have a table's metadata. `beside` the data, which Go Arc writes with `iceberg.layout=colocated`.
+struct Place { table: str, location: str, beside: bool }
+
+fn Place.hint(p: Place) -> str { "${p.table}/metadata/version-hint.text" }
+
+/// The root of the store, with a slash at its end, when it can be read. The store would answer an empty list without it.
+/// A mount point without its disk is there all the same, and looks like an empty store.
+fn open_root(s: Settings) -> str needs { storage.Storage, std.sys.Fs } fails { Trouble } {
+    let .Some(info) = storage.Storage.configured(s.store) else { fail Trouble { text: "the store of the warehouse is not configured" } }
+    if info.kind != .Local { fail Trouble { text: "the warehouse is not on a local disk" } }
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(info.root)) {
+        .Ok(st) if st.kind == .Dir => {},
+        .Ok(_) => fail Trouble { text: "the storage root ${info.root} is not a directory" },
+        .Err(e) => fail Trouble { text: "the storage root ${info.root} cannot be read: ${e.kind.message()}" },
+    }
+    info.root.clone()
+}
+
+/// Whether the name can be a database here. The warehouse's own directories cannot: their tables would be asked for
+/// with the rights to another name.
+fn is_database(s: Settings, name: str) -> bool { is_safe(name) && !is_space_dir(s.prefix, name) && name != s.warehouse }
+
+/// The same for a table. A warehouse at `a/b/wh` is no table `b` of the database `a`.
+fn is_table(s: Settings, database: str, name: str) -> bool { is_database(s, database) && is_safe(name) && !"${s.warehouse}/".starts_with("$database/$name/") }
+
+/// The directory of a database's namespace in the warehouse.
+priv fn space_dir(s: Settings, database: str) -> Option<str> {
+    let .Some(space) = namespace_of(s.prefix, database) else { return .None }
+    let dir = if s.warehouse.is_empty() { "$space.db" } else { "${s.warehouse}/$space.db" }
+    if (try storage.validate_key(dir)) is .Ok(_) { .Some(dir) } else { .None }
+}
+
+priv fn in_warehouse(s: Settings, root: str, database: str, table: str) -> Option<Place> {
+    // Such a name would end the path of the location, which is not encoded.
+    if "$database$table".contains("#") || "$database$table".contains("?") { return .None }
+    let .Some(dir) = space_dir(s, database) else { return .None }
+    // The names stay as they are in the location, as in Go Arc: readers do not decode them.
+    let base = iceberg.location_of("$root${s.warehouse}")
+    if base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let at = if s.warehouse.is_empty() { 0 } else { s.warehouse.len() + 1 }
+    checked(move Place { table: "$dir/$table", location: "$base/${dir[at..dir.len()]}/$table", beside: false })
+}
+
+/// Only a warehouse at the root covers the data's directories.
+priv fn beside_data(s: Settings, root: str, database: str, table: str) -> Option<Place> {
+    if !s.warehouse.is_empty() { return .None }
+    checked(move Place { table: "$database/$table", location: iceberg.location_of("$root$database/$table"), beside: true })
+}
+
+/// Without a place that is no key of the store, such as one that is too long.
+priv fn checked(move p: Place) -> Option<Place> { if (try storage.validate_key(p.hint())) is .Ok(_) { .Some(p) } else { .None } }
+
+/// Fails with the reason of the store.
+priv fn asked<T>(what: str, at: str, move r: Result<T, storage.Error>) -> T fails { Trouble } {
+    match move r {
+        .Ok(v) => move v,
+        .Err(e) => fail Trouble { text: "$what $at: ${e.text}" },
+    }
+}
+
+priv fn dirs_in(s: Settings, dir: str) -> Vec<str> needs { storage.Storage } fails { Trouble } {
+    let level = asked("list", dir, move (try storage.Storage.list_level(s.store, if dir.is_empty() { "" } else { "$dir/" })))?
+    level.dirs.clone()
+}
+
+/// What is at a path below the root, or None. Fails for a link: it can lead out of the store, and yet it is not "not there".
+priv fn no_link(root: str, path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { Trouble } {
+    match try std.sys.Fs.stat_os(std.path.OsPath.from_str("$root$path")) {
+        .Ok(st) => if st.kind == .Symlink { fail Trouble { text: "$path is a link, and links are not followed", link: true } } else { .Some(st.kind) },
+        .Err(e) => if e.kind is .NotFound | .NotDir { .None } else { fail Trouble { text: "look at $path: ${e.kind.message()}" } },
+    }
+}
+
+/// Whether each part of the path is a directory with exactly this name. Where the disk takes `CPU` for `cpu`, the rights
+/// to one name would open the other.
+priv fn is_there(s: Settings, root: str, path: str) -> bool needs { storage.Storage, std.sys.Fs } fails { Trouble } {
+    let folds = if storage.Storage.configured(s.store) is .Some(info) { info.folds_names } else { false }
+    let parent = ""
+    for part in path.split("/") {
+        let here = if parent.is_empty() { part.clone() } else { "$parent/$part" }
+        // The name first, also of a link: another spelling is not there, and must not tell what is. The store lists no links.
+        if folds && !dirs_in(s, parent)?.contains(part) && !has_name("$root$parent", part)? { return false }
+        if no_link(root, here)? != .Some(.Dir) { return false }
+        parent = here
+    }
+    true
+}
+
+/// Whether the directory has an entry with exactly this name, a link too.
+priv fn has_name(dir: str, name: str) -> bool needs { std.sys.Fs } fails { Trouble } {
+    match try std.sys.Fs.list(dir) {
+        .Ok(entries) => entries.any({ e => e.name == name }),
+        .Err(e) => if e.kind is .NotFound | .NotDir { false } else { fail Trouble { text: "list $dir: ${e.kind.message()}" } },
+    }
+}
+
+priv fn in_time(end: u64) needs { std.sys.Clock } fails { Trouble } {
+    if std.sys.Clock.now() >= end { fail Trouble { text: "the listing took too long" } }
+}
+
+/// The databases that have a published table, sorted: those of the store, and those that have only a table.
+/// `end` is a time of the monotonic clock.
+fn databases(s: Settings, end: u64) -> Vec<str> needs { storage.Storage, std.sys.Clock, std.sys.Fs } fails { Trouble } {
+    let root = open_root(s)?
+    let data = dirs_in(s, "")?
+    let spaces = if s.warehouse.is_empty() { data.clone() } else if is_there(s, root, s.warehouse)? { dirs_in(s, s.warehouse)? } else { [] }
+    let all = if s.warehouse.is_empty() { data.filter({ d => is_database(s, d) }) } else { [] }
+    for d in spaces { if database_of(s.prefix, d) is .Some(name) { if is_database(s, name) { all.push(name.clone()) } } }
+    all.sort()
+    all.dedup()
+    let out: Vec<str> = []
+    for d in all {
+        in_time(end)?
+        // Each directory was seen, so nothing is asked twice.
+        let space = space_dir(s, d) ?? ""
+        let name = space[if s.warehouse.is_empty() { 0 } else { std.num.min(s.warehouse.len() + 1, space.len()) }..space.len()]
+        if !tables_in(s, root, d, (try data.binary_search(d)) is .Ok(_), (try spaces.binary_search(name)) is .Ok(_), 1, end)?.is_empty() { out.push(d.clone()) }
+    }
+    out
+}
+
+/// The tables of a database that have a hint, sorted, and at most `most` of them. Whether it can be served is asked when
+/// a table is loaded, so one damaged table does not hide the others.
+fn tables(s: Settings, database: str, most: u64, end: u64) -> Vec<str> needs { storage.Storage, std.sys.Clock, std.sys.Fs } fails { Trouble } {
+    if !is_database(s, database) { return [] }
+    let root = open_root(s)?
+    let space = if space_dir(s, database) is .Some(dir) { is_there(s, root, dir)? } else { false }
+    let data: Result<bool, Trouble> = if s.warehouse.is_empty() { try is_there(s, root, database) } else { .Ok(false) }
+    if data is .Err(t) { if !t.link || !space { fail t.clone() } }
+    let names = tables_in(s, root, database, data is .Ok(true), space, most, end)?
+    // Data behind a link does not hide the tables in the warehouse. With none there, "not there" would be a guess.
+    if names.is_empty() { if data is .Err(t) { fail t.clone() } }
+    names
+}
+
+/// `data` and `space`: whether the database has a directory with data, and one in the warehouse.
+priv fn tables_in(s: Settings, root: str, database: str, data: bool, space: bool, most: u64, end: u64) -> Vec<str> needs { storage.Storage, std.sys.Clock, std.sys.Fs } fails { Trouble } {
+    let .Some(dir) = space_dir(s, database) else { return [] }
+    // Each name with the place where its directory is.
+    let found: Vec<(str, Place)> = []
+    if data && s.warehouse.is_empty() {
+        for m in dirs_in(s, database)? {
+            if is_table(s, database, m) { if beside_data(s, root, database, m) is .Some(p) { found.push((m.clone(), p)) } }
+        }
+    }
+    if space {
+        for m in dirs_in(s, dir)? {
+            if is_table(s, database, m) { if in_warehouse(s, root, database, m) is .Some(p) { found.push((m.clone(), p)) } }
+        }
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<str> = []
+    for (name, place) in found {
+        if out.len() >= most { break }
+        if !out.is_empty() && out[out.len() - 1] == name { continue }
+        in_time(end)?
+        if asked("look for", place.hint(), move (try storage.Storage.exists(s.store, place.hint())))? { out.push(name.clone()) }
+    }
+    out
+}
+
+/// The published version of a table, or None when it has none. `most`: of its metadata, in bytes.
+fn load(s: Settings, database: str, table: str, most: u64) -> Option<Loaded> needs { storage.Storage, std.sys.Fs } fails { Trouble } {
+    if !is_table(s, database, table) || namespace_of(s.prefix, database) is .None { return .None }
+    let root = open_root(s)?
+    for place in [in_warehouse(s, root, database, table), beside_data(s, root, database, table)] {
+        let .Some(p) = place else { continue }
+        if !is_there(s, root, "${p.table}/metadata")? { continue }
+        let .Some(n) = hint(s, root, p)? else { continue }
+        match move (try version(s, root, p, n, most)) {
+            .Ok(found) => return .Some(move found),
+            .Err(e) => {
+                if e.big { fail e.clone() }
+                // The export may have published a new version meanwhile and removed this one.
+                let now = hint(s, root, p)?
+                if now == .Some(n) { fail Trouble { text: "Iceberg table ${p.table} v$n: ${e.text}" } }
+                let .Some(newer) = now else { continue }
+                match move (try version(s, root, p, newer, most)) {
+                    .Ok(found) => return .Some(move found),
+                    .Err(e) => fail Trouble { text: "Iceberg table ${p.table} v$newer: ${e.text}", big: e.big },
+                }
+            },
+        }
+    }
+    .None
+}
+
+/// The number that the hint names, or None without a hint.
+priv fn hint(s: Settings, root: str, p: Place) -> Option<i64> needs { storage.Storage, std.sys.Fs } fails { Trouble } {
+    let .Some(bytes) = read(s, root, p.hint(), MAX_HINT)? else { return .None }
+    let text = std.text.from_utf8_lossy(bytes)
+    match gocompat.atoi(text.trim()) {
+        .Some(n) if n >= 0 => .Some(n),
+        _ => fail Trouble { text: "version-hint.text of ${p.table} is not a version number" },
+    }
+}
+
+/// None without the file. A link is not followed.
+priv fn read(s: Settings, root: str, key: str, most: u64) -> Option<Vec<u8>> needs { storage.Storage, std.sys.Fs } fails { Trouble } {
+    let _ = no_link(root, key)?
+    let .Some(size) = asked("read", key, move (try storage.Storage.size(s.store, key)))? else { return .None }
+    if size > most { fail Trouble { text: "$key has $size bytes, and the limit is $most", big: most == SMALL_METADATA } }
+    match move (try storage.Storage.read(s.store, key)) {
+        .Ok(bytes) => .Some(bytes),
+        .Err(e) => if e.kind == .ObjectNotFound { .None } else { fail Trouble { text: "read $key: ${e.text}" } },
+    }
+}
+
+/// One version, when a reader can use it: its current snapshot has its list of manifests.
+priv fn version(s: Settings, root: str, p: Place, n: i64, most: u64) -> Loaded needs { storage.Storage, std.sys.Fs } fails { Trouble } {
+    let name = "v$n.metadata.json"
+    let .Some(body) = read(s, root, "${p.table}/metadata/$name", most)? else { fail Trouble { text: "version-hint.text names it, and it is missing" } }
+    let m = decoded(body)?
+    if p.beside {
+        let here = "$root${p.table}"
+        let .Some(there) = path_of(if m.location.ends_with("/") { m.location[0..m.location.len() - 1].clone() } else { m.location.clone() }) else { fail Trouble { text: "its metadata names no location on this disk" } }
+        if there != here && !same_dir(there, here) { fail Trouble { text: "its metadata names another directory as its location, so it was probably restored from another storage root" } }
+    }
+    if m.current is .Some(id) {
+        let list: Option<str> = .None
+        for (snapshot, file) in m.snapshots { if snapshot == id { list = .Some(file.clone()); break } }
+        let .Some(file) = list else { fail Trouble { text: "the current snapshot is not in the metadata's list of snapshots" } }
+        let .Some(key) = key_of(s, root, p, file) else { fail Trouble { text: "the manifest list of the current snapshot is outside the warehouse" } }
+        if asked("look for", key, move (try storage.Storage.size(s.store, key)))? is .None { fail Trouble { text: "the manifest list $key of the current snapshot is missing" } }
+    }
+    Loaded { location: "${p.location}/metadata/$name", body }
+}
+
+/// What has to be known of a table's metadata.
+struct Known { current: Option<i64>, location: str, snapshots: Vec<(i64, str)> }
+
+/// By the rules of Go's decoder: letter case does not matter in a name, the last of equal names counts, and a value of
+/// a wrong type anywhere fails.
+fn decoded(body: [u8]) -> Known fails { Trouble } {
+    let said = try {
+        let m = gocompat.parse_object(body, "struct", "", [
+            gocompat.BodyField { name: "current-snapshot-id", go_name: "CurrentSnapshotID", kind: .Int64, form: .Pointer },
+            gocompat.BodyField { name: "location", go_name: "Location", kind: .Str },
+            gocompat.BodyField { name: "snapshots", go_name: "Snapshots", kind: .Array("struct") },
+        ], false)?
+        let snapshots: Vec<(i64, str)> = []
+        for (_, one) in gocompat.json_parts(m.raw("snapshots") ?? "[]") {
+            let f = gocompat.parse_object(std.bytes.of_str(one), "struct", "", [
+                gocompat.BodyField { name: "snapshot-id", go_name: "SnapshotID", kind: .Int64 },
+                gocompat.BodyField { name: "manifest-list", go_name: "ManifestList", kind: .Str },
+            ], false)?
+            snapshots.push((f.i64("snapshot-id") ?? 0, f.str("manifest-list") ?? ""))
+        }
+        // -1 is how older writers say that there is none.
+        let current = m.i64("current-snapshot-id")
+        Known { current: if current == .Some(-1) { .None } else { current }, location: m.str("location") ?? "", snapshots }
+    }
+    match move said {
+        .Ok(k) => move k,
+        .Err(e) => fail Trouble { text: "its metadata cannot be read: ${e.message}" },
+    }
+}
+
+/// The path that a location says, decoded and without `.` and `..`. None when it is no path on this machine.
+fn path_of(location: str) -> Option<str> {
+    let path = location.clone()
+    if path.starts_with("file:") {
+        path = path[5..path.len()].clone()
+        if path.starts_with("//") { path = path[2..path.len()].clone() }
+        let .Some(plain) = segment(path) else { return .None }
+        path = plain
+    }
+    if !path.starts_with("/") || path.contains("\0") { return .None }
+    .Some(std.path.normalize(path))
+}
+
+/// The key of a file that a table's metadata names, when it is in the warehouse. The storage root can have two names,
+/// one of them through a link: then the file must be in this table's directory.
+priv fn key_of(s: Settings, root: str, p: Place, location: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(path) = path_of(location) else { return .None }
+    let inside = if s.warehouse.is_empty() { root.clone() } else { "$root${s.warehouse}/" }
+    let key = ""
+    if path.starts_with(inside) {
+        key = path[root.len()..path.len()].clone()
+    } else {
+        let own = "/${p.table}/metadata/"
+        let at = path.find(own) ?? return .None
+        if !same_dir(path[0..at + 1].clone(), root) { return .None }
+        key = path[at + 1..path.len()].clone()
+    }
+    if (try storage.validate_key(key)) is .Ok(_) { .Some(key) } else { .None }
+}
+
+/// Whether two paths are one directory, whatever links are on the way.
+priv fn same_dir(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let .Ok(x) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) else { return false }
+    let .Ok(y) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) else { return false }
+    x.dev == y.dev && x.inode == y.inode && x.inode_hi == y.inode_hi
+}

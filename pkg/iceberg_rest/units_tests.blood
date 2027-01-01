@@ -1,0 +1,93 @@
+namespace iceberg_rest
+
+test "a database and its directory name each other" {
+    for (database, key) in [("m", "arc_m"), ("wh-other", "arc_wh-other"), ("a.b", "__iceberg_namespace_v1__:[\"arc_a.b\"]"), ("a\"<.", "__iceberg_namespace_v1__:[\"arc_a\\\"\\u003c.\"]"), ("ü", "arc_ü")] {
+        assert namespace_of("arc", database) == .Some(key.clone()) && database_of("arc", "$key.db") == .Some(database.clone())
+    }
+    for (prefix, database) in [("a.b", "m"), ("arc", ""), ("arc", "a/b")] { assert namespace_of(prefix, database) is .None }
+    // Not ours, of two levels, and other ways to write an encoded one.
+    for dir in ["", ".db", "m", "arc_m", "arc_.db", "arc2_m.db", "x_m.db", "__iceberg_namespace_v1__:[\"arc_s\",\"d\"].db", "__iceberg_namespace_v1__:[\"arc2_a.b\"].db", "__iceberg_namespace_v1__:[ \"arc_a.b\"].db", "__iceberg_namespace_v1__:[\"\\u0061rc_a.b\"].db", "__iceberg_namespace_v1__:[1].db", "__iceberg_namespace_v1__:[].db", "__iceberg_namespace_v1__:[\"arc_a.b\"", "__iceberg_namespace_v1__:x.db"] {
+        assert ("dir $dir", database_of("arc", dir)) == ("dir $dir", Option<str>.None)
+    }
+    // Old directories with a plain dot: the name they would have, although nothing is found there.
+    assert database_of("arc", "arc_a.b.db") == .Some("a.b")
+}
+
+test "names that a client may send" {
+    for name in ["m", "a b", "a#c", "ü", "a.b", "a:b", std.text.repeat("x", 250)] { assert ("ok $name", is_safe(name)) == ("ok $name", true) }
+    for name in ["", ".", "..", ".x", "_x", "a/b", "a\\b", "a%b", "a\nb", "a\u{7f}", "a\0", std.text.repeat("x", 251), "a.part"] { assert ("bad $name", is_safe(name)) == ("bad $name", false) }
+    for (raw, plain) in [("a%20b+c", "a b+c"), ("%C3%BC", "ü"), ("%2e%2E", ".."), ("a%252F", "a%2F"), ("%00", "\0")] { assert segment(raw) == .Some(plain.clone()) }
+    for raw in ["", "%", "a%2", "%zz", "%ff", "%C3"] { assert segment(raw) is .None }
+}
+
+test "the warehouse's own directories are no databases" {
+    let root = Settings { store: .Hot, prefix: "arc" }
+    let wh = Settings { store: .Hot, prefix: "arc", warehouse: "wh" }
+    let deep = Settings { store: .Hot, prefix: "arc", warehouse: "a/b/wh" }
+    assert is_database(root, "wh") && !is_database(wh, "wh") && is_database(wh, "wh-other") && !is_database(root, "arc_m.db") && !is_database(root, "__iceberg_namespace_v1__:[\"arc_s\",\"d\"].db")
+    assert is_table(deep, "a", "bb") && is_table(deep, "a", "wh") && !is_table(deep, "a", "b") && is_table(deep, "aa", "b") && is_table(root, "a", "b")
+    // A name that only begins like the place of the warehouse.
+    assert is_table(Settings { store: .Hot, prefix: "arc", warehouse: "a/bb/wh" }, "a", "b")
+}
+
+priv fn compact(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    push_compact(mut out, std.bytes.of_str(s))
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "JSON is copied without its blanks and with Go's escapes" {
+    for (from, to) in [
+        (" { \"a b\" : [ 1 ,\t2.50 ,\r\n9223372036854775807 ] } ", "{\"a b\":[1,2.50,9223372036854775807]}"),
+        ("\"\\\" x\\\\\" ", "\"\\\" x\\\\\""), ("\"<>&\"", "\"\\u003c\\u003e\\u0026\""), ("\"\u{2028}\u{2029}\u{202a}é\"", "\"\\u2028\\u2029\u{202a}é\""), ("\"\\u003c \\/\"", "\"\\u003c \\/\""), ("", ""),
+    ] { assert compact(from) == to }
+}
+
+/// Counts the calls and answers with what `said` holds.
+priv fn made(calls: std.sync.Shared<std.sync.Atomic<i64>>, said: Result<Vec<str>, Trouble>) -> Result<Vec<str>, Trouble> {
+    calls.with({ a => { let _ = a.fetch_add(1, .SeqCst) } })
+    said.clone()
+}
+
+priv fn count(calls: std.sync.Shared<std.sync.Atomic<i64>>) -> i64 { calls.with({ a => a.load(.SeqCst) }) }
+
+test "a list is made once for all who ask, and an empty one or a failure is not kept" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed } {
+        let lists = Lists.new()?
+        let calls = std.sync.Shared.new_atomic<i64>(0)
+        defer { end_lists(move lists); calls.release_atomic() }
+        for _ in 0..2 { assert (try listed(lists, "a", 0, || { made(calls, .Ok([])) })) is .Ok(_) }
+        for _ in 0..2 { assert (try listed(lists, "a", 0, || { made(calls, .Err(Trouble { text: "t" })) })) is .Err(_) }
+        assert count(calls) == 4
+        for _ in 0..3 { assert listed(lists, "a", 0, || { made(calls, .Ok(["x"])) })? == ["x"] }
+        assert count(calls) == 5
+        std.tasks.sleep(std.time.Duration { ns: KEEP_NS.to_i64() })?
+        assert listed(lists, "a", 0, || { made(calls, .Ok(["y"])) })? == ["y"] && count(calls) == 6
+        // Two at the same time.
+        let (one, late, two) = scope {
+            let first = fork { try listed(lists, "b", 0, || { let _ = try std.tasks.sleep(std.time.Duration { ns: 1_000_000_000 }); made(calls, .Ok(["z"])) }) }
+            let _ = try std.tasks.sleep(std.time.Duration { ns: 1_000_000 })
+            let late = try listed(lists, "b", 0, || { made(calls, .Ok([])) })
+            let two = try listed(lists, "b", 1_000_000_000_000, || { made(calls, .Ok([])) })
+            (first.join_ok(), late, two)
+        }
+        assert one == .Ok(["z"]) && late is .Err(_) && two == .Ok(["z"])
+        assert count(calls) == 7
+        // Nothing found and a failure are for all who waited too, and are not kept.
+        for came in [Result<Vec<str>, Trouble>.Ok([]), .Err(Trouble { text: "t" })] {
+            let (one, two) = scope {
+                let first = fork { try listed(lists, "c", 0, || { let _ = try std.tasks.sleep(std.time.Duration { ns: 1_000_000_000 }); made(calls, came) }) }
+                let _ = try std.tasks.sleep(std.time.Duration { ns: 1_000_000 })
+                let two = try listed(lists, "c", 1_000_000_000_000, || { made(calls, .Ok(["not asked"])) })
+                (first.join_ok(), two)
+            }
+            assert one == came && two == came
+        }
+        assert count(calls) == 9 && lists.with_mutex({ mut l => l.flights.len() + l.asking }) == 0
+        // The old ones go when there are many.
+        for i in 0..SWEEP_AT { let _ = listed(lists, "k$i", 0, || { made(calls, .Ok(["x"])) })? }
+        std.tasks.sleep(std.time.Duration { ns: KEEP_NS.to_i64() })?
+        let _ = listed(lists, "last", 0, || { made(calls, .Ok(["x"])) })?
+        assert lists.with_mutex({ mut l => l.kept.len() }) == 1
+    }
+}

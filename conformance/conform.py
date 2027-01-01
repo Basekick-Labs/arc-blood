@@ -1315,19 +1315,24 @@ EXCEPTIONS = {"exception": ({"case", "step", "go", "blood", "spec", "reason"}, (
 
 def load_exceptions(cases):
     """exceptions.toml: the only place where an engine may word an error unlike Go Arc, or
-    write a metadata entry into a file that Go Arc does not write."""
+    write a metadata entry into a file that the recording does not have."""
     path = HERE / "exceptions.toml"
     doc = tomllib.loads(path.read_text()) if path.exists() else {}
     if set(doc) - set(EXCEPTIONS):
         sys.exit(f"exceptions.toml: unknown tables {sorted(set(doc) - set(EXCEPTIONS))}")
     names, out = {c["name"] for c in cases}, []
+    read_by_go = {c["name"] for c in cases if c.get("cross") and "half" not in c}
     for kind, n, e in ((k, n, e) for k in EXCEPTIONS for n, e in enumerate(doc.get(k, []))):
         where = f"exceptions.toml {kind} #{n + 1}"
         keys, quoted = EXCEPTIONS[kind]
-        if set(e) != keys or not all(e.values()):
+        if kind == "metadata" and e.get("go_reads") is not True and "go_reads" in e:
+            sys.exit(f"{where}: go_reads is true, or not there")
+        if set(e) - ({"go_reads"} if kind == "metadata" else set()) != keys or not all(e.values()):
             sys.exit(f"{where}: needs {', '.join(sorted(keys))}")
         if e["case"] not in names:
             sys.exit(f"{where}: no case {e['case']}")
+        if "go_reads" in e and e["case"] not in read_by_go:
+            sys.exit(f"{where}: Go Arc does not read what {e['case']} left")
         spec = (HERE.parent / e["spec"]).resolve()
         if spec.parent != HERE.parent / "docs/spec" or spec.name == "conformance.md" or not spec.is_file():
             sys.exit(f"{where}: spec must be the owning unit's file in docs/spec")
@@ -1514,7 +1519,7 @@ def check_swap(case, args, path, data, rig):
             case.get("env", {}), data.is_dir(), case.get("kill", False), case.get("s3"), sorted(case.get("db", []))):
         return ["the case changed since it was recorded; run record"], []
     masked, diffs = timeless_swap(case, want), []
-    mine = [e for e in args.exceptions if e["case"] in (case["name"], case["name"].removesuffix("+live"))]
+    mine = [e for e in args.exceptions if e["case"] in (case["name"], case["name"].removesuffix("+live")) and "go_reads" not in e]
     if case["half"] == "recorded":
         runs = [("on Go's data, ", [args.bin] * 3, data, want["recorded_at"], want)]
     else:
@@ -1592,7 +1597,8 @@ def check_case(case, args, root, tmp):
     if (want["env"], "disk" in want, sorted(want.get("db", {})), "cross" in want, want.get("kill", False), want.get("s3")) != (
             case.get("env", {}), case["disk"] and not case.get("kill"), sorted(case.get("db", [])), "cross" in case, case.get("kill", False), case.get("s3")):
         return ["the case changed since it was recorded; run record"], []
-    mine = [e for e in args.exceptions if e["case"] == case["name"]]
+    listed = [e for e in args.exceptions if e["case"] == case["name"]]
+    mine = [e for e in listed if "go_reads" not in e]
     rig = Path(tmp) / case["name"].replace("/", "-")
     kept = Path(str(rig) + "-kept") if case.get("cross") and args.go else None
     r = run_case(case, args.bin, rig, args.duckdb, False, kept)
@@ -1608,17 +1614,19 @@ def check_case(case, args, root, tmp):
         diffs.append("arc.db " + body_diff(*(json.dumps(d, ensure_ascii=False) for d in (want["db"], r.get("db")))))
     if case.get("cross"):
         x = want["cross"]
-        runs = [("reads Go's data: ", args.bin, data, x["steps"], want["recorded_at"], mine)]
+        runs = [("reads Go's data: ", args.bin, data, x["steps"], want["recorded_at"], mine, mine)]
+        if kept and not kept.is_dir() and not r["problems"]:
+            diffs.append("Go reads its data: nothing was kept for it")
         if kept and kept.is_dir():
-            runs.append(("Go reads its data: ", args.go, kept, mask_stored(x["steps"], want["recorded_at"], case["cross"]), None, ()))
-        for i, (label, binary, src, steps, recorded, allowed) in enumerate(runs):
+            runs.append(("Go reads its data: ", args.go, kept, mask_stored(x["steps"], want["recorded_at"], case["cross"]), None, (), listed))
+        for i, (label, binary, src, steps, recorded, allowed, files) in enumerate(runs):
             g = run_cross(case, binary, f"{rig}-cross{i}", src, args.duckdb, False, recorded)
             diffs += [label + p for p in g["problems"]] + compare_steps(steps, g["steps"], label, allowed, args.used)
             if x.get("wal") != g.get("wal"):
                 diffs.append(f"{label}data/wal: want {clip(x.get('wal'), 400)}, got {clip(g.get('wal'), 400)}")
             diffs += [label + d for d in compare_backups(x, g)]
             if "disk" in x and "disk" in g:
-                diffs += [label + d for d in compare_disk(x["disk"], g["disk"], mine, args.used)[0]]
+                diffs += [label + d for d in compare_disk(x["disk"], g["disk"], files, args.used)[0]]
     return diffs, notes
 
 
@@ -1681,6 +1689,8 @@ def cmd_check(args, cases):
             if notes and args.verbose:
                 print("".join(f"           note: {d}\n" for d in notes[:20]), end="")
     for e in args.exceptions:
+        if "go_reads" in e and not args.go:
+            continue                                # nobody looked
         if results.get(e["case"], {}).get("verdict") in ("ok", "PROMOTE") and e["id"] not in args.used:
             print(f"UNUSED   exceptions.toml {e['id']} ({e['case']}): there is no such difference; remove it")
             exit_code = 1

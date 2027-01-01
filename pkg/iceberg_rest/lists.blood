@@ -1,0 +1,78 @@
+/// The lists of databases and tables, which are kept for a while and made once for all who ask at the same time.
+namespace iceberg_rest
+
+priv const KEEP_NS: u64 = 30_000_000_000
+/// So many lists, and the old ones go.
+priv const SWEEP_AT: u64 = 256
+/// Requests that make a list or wait for one. Each holds a worker of the server.
+const LISTS_AT_ONCE: u64 = 6
+priv const LOOK_AGAIN: std.time.Duration = std.time.Duration { ns: 20_000_000 }
+
+/// A list that is being made. It stays until all `waiting` have taken what came of it.
+priv struct Flight { waiting: u64 = 0, came: Option<Result<Vec<str>, Trouble>> = .None }
+
+struct Lists { priv kept: std.SecureMap<str, (Vec<str>, u64)>, priv flights: std.SecureMap<str, Flight>, priv asking: u64 }
+
+fn Lists.new() -> std.sync.Shared<std.sync.Mutex<Lists>> needs { std.sys.Random } fails { std.sys.IoError } {
+    std.sync.Shared.new_mutex(Lists { kept: std.SecureMap.new()?, flights: std.SecureMap.new()?, asking: 0 })
+}
+
+fn end_lists(move l: std.sync.Shared<std.sync.Mutex<Lists>>) { std.sync.Shared.release_mutex(move l) }
+
+priv enum Turn { Here(Result<Vec<str>, Trouble>), Mine, Wait, Full }
+
+/// The list `key`, from `make` when none younger than 30 s is there. A list that is empty is not kept: clients choose the
+/// names, and each would take memory. Nor is a failure. But all who wait for the same reading get what came of it, until `end`.
+fn listed(lists: std.sync.Shared<std.sync.Mutex<Lists>>, key: str, end: u64, make: || -> Result<Vec<str>, Trouble>) -> Vec<str> needs { std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    let now = std.sys.Clock.now()
+    let turn = lists.with_mutex { mut l => l.turn(key, now) }
+    match turn {
+        .Here(r) => return r.clone()?,
+        .Full => fail Trouble { text: "too many lists at once", busy: true },
+        .Mine => {}
+        .Wait => {
+            let came = wait_for(lists, key, end)
+            lists.with_mutex { mut l => l.asking -= 1 }
+            return came?
+        }
+    }
+    let r = make()
+    let done = std.sys.Clock.now()
+    lists.with_mutex { mut l => l.landed(key, r, done) }
+    r.clone()?
+}
+
+priv fn Lists.turn(mut l: Lists, key: str, now: u64) -> Turn {
+    if l.kept.get_cloned(key) is .Some((names, at)) { if now < at + KEEP_NS { return Turn.Here(.Ok(names.clone())) } }
+    let flight = l.flights.get_cloned(key)
+    if flight is .Some(f) { if f.came is .Some(r) { return Turn.Here(r.clone()) } }
+    if l.asking >= LISTS_AT_ONCE { return Turn.Full }
+    l.asking += 1
+    match flight {
+        .Some(f) => { l.flights.insert(key.clone(), Flight { waiting: f.waiting + 1 }); Turn.Wait }
+        .None => { l.flights.insert(key.clone(), Flight {}); Turn.Mine }
+    }
+}
+
+priv fn Lists.landed(mut l: Lists, key: str, r: Result<Vec<str>, Trouble>, now: u64) {
+    l.asking -= 1
+    let waiting = if l.flights.get_cloned(key) is .Some(f) { f.waiting } else { 0 }
+    if waiting == 0 { let _ = l.flights.remove(key) } else { l.flights.insert(key.clone(), Flight { waiting, came: .Some(r.clone()) }) }
+    let .Ok(names) = r else { return }
+    if names.is_empty() { return }
+    if l.kept.len() >= SWEEP_AT { l.kept.retain({ _, v => now < v.1 + KEEP_NS }) }
+    l.kept.insert(key.clone(), (names.clone(), now))
+}
+
+priv fn wait_for(lists: std.sync.Shared<std.sync.Mutex<Lists>>, key: str, end: u64) -> Result<Vec<str>, Trouble> needs { std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let late = std.sys.Clock.now() >= end || (try std.tasks.sleep(LOOK_AGAIN)) is .Err
+        let came: Option<Result<Vec<str>, Trouble>> = lists.with_mutex { mut l =>
+            let .Some(f) = l.flights.get_cloned(key) else { return .Some(.Err(Trouble { text: "the reading of this list is gone" })) }
+            if f.came is .None && !late { return .None }
+            if f.waiting <= 1 && f.came is .Some(_) { let _ = l.flights.remove(key) } else { l.flights.insert(key.clone(), Flight { waiting: f.waiting - 1, came: f.came.clone() }) }
+            .Some(f.came.clone() ?? .Err(Trouble { text: "another request still reads this list" }))
+        }
+        if came is .Some(r) { return r.clone() }
+    }
+}
