@@ -62,21 +62,29 @@ def end():
 def long():
     a, b = both('long', ARC_SERVER_SHUTDOWN_TIMEOUT='1'); assert WAITS in b.said() and b.live.wait(60) == 1; assert WHY in b.said(), b.said()[-2000:]; a.write(1000, 10); assert a.count() == [500, 500]; a.stop(); print('ok: a server does not wait for ever, and says why')
 def children(pid): return [int(x) for x in subprocess.run(['pgrep', '-P', str(pid)], capture_output=True, text=True).stdout.split()]
+def go_on(pid):
+    try: os.kill(pid, signal.SIGCONT)
+    except ProcessLookupError: pass
+def stopped_at_work(where, pid):
+    """Stops a compaction job that has its lock: before that it has not begun, and a new server need not wait for it."""
+    try: os.kill(pid, signal.SIGSTOP)
+    except ProcessLookupError: return False
+    state = subprocess.run(['ps', '-o', 'state=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+    if state[:1] in ('T', 't') and os.path.exists('%s/data/arc/.compaction-jobs-%d.lock' % (where, pid)): return True
+    go_on(pid); return False
 def child():
     where = root + '/child'; a = Server(where, 'first'); until('the first one', a.is_ready); held, n = [], 0
     while not held:
-        assert n < 60, ('no compaction job was caught', answer, a.said()[-3000:])
+        assert n < 120, ('no compaction job was caught', a.said()[-3000:])
         for _ in range(6): a.write(n * 1000, 1000); a.flush(); n += 1
-        answer = a.ask('POST', '/api/v1/compaction/trigger?tier=daily'); assert answer[0] in (200, 202), answer; end = time.monotonic() + 3
-        while not held and time.monotonic() < end:
-            for pid in children(a.live.pid):
-                try: os.kill(pid, signal.SIGSTOP); held.append(pid)
-                except ProcessLookupError: pass
+        # 409: the cycle from before has not ended.
+        answer = a.ask('POST', '/api/v1/compaction/trigger?tier=daily'); assert answer[0] in (200, 202, 409), answer; end = time.monotonic() + 3
+        while not held and time.monotonic() < end: held = [pid for pid in children(a.live.pid) if stopped_at_work(where, pid)]
     try:
         a.live.kill(); a.live.wait(); b = Server(where, 'second'); until('the second one', b.is_ready); assert WAITS not in b.said(), b.said(); assert b.count() == 503, b.count()
         b.write(n * 1000, 1)
     finally:
-        for pid in held: os.kill(pid, signal.SIGCONT)
+        for pid in held: go_on(pid)
     until('the rows', lambda: b.count() == [n * 1000] * 2); b.flush(); assert b.count() == [n * 1000 + 1] * 2; b.stop(); print('ok: a compaction job that outlives its server has the files, and not the directory')
 
 try:

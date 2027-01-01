@@ -83,6 +83,18 @@ with tempfile.TemporaryDirectory() as where:
         p.kill()
         out, err = p.communicate()
     ok("a log that cannot be opened: the reason, and no token", p.returncode == 1 and "Cannot use wal.directory" in err and not TOKEN.search(err), (p.returncode, end_of(err)))
+# It can be locked, but takes no new file. Root may write there all the same.
+if os.getuid():
+    with tempfile.TemporaryDirectory() as where:
+        os.mkdir(where + "/wal"); open(where + "/wal/.arc-server.lock", "w").close(); os.chmod(where + "/wal", 0o500)
+        p = start(where, ARC_SERVER_PORT=free_port(), ARC_WAL_ENABLED="true", ARC_WAL_DIRECTORY="./wal")
+        try:
+            out, err = p.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, err = p.communicate()
+        ok("a log without a new file: the reason, and no token", p.returncode == 1 and "Failed to initialize WAL writer" in err and not TOKEN.search(err), (p.returncode, end_of(err)))
+        os.chmod(where + "/wal", 0o700)
 
 
 
