@@ -1,22 +1,28 @@
 namespace iceberg_export
 
-/// A table of the export: where its metadata is, and the prefix of its files, `db/cpu/`, in the same store.
-pub struct Target { pub home: iceberg.Home, pub prefix: str }
+/// A table of the export. `dir` is its directory in the store of the hot files, `arc_db.db/cpu`, and `prefix` that of its data
+/// there, `db/cpu/`.
+pub struct Target { pub ident: iceberg.Ident, pub dir: str, pub prefix: str }
 
-/// `versions`: how many versions the log of the metadata names. `most_adds`: see [[MOST_ADDS]].
+/// `versions`: how many versions before the current one are kept in the log of the metadata. `most_adds`: see [[MOST_ADDS]].
 pub struct Options { pub snapshots: u64, pub versions: u64, pub most_adds: u64 = MOST_ADDS }
 
-/// What a pass did. `location` is the version that counts now, None when there is no table and no file for one.
-/// `waiting`: why days of this table do not have all of their files yet. `left_out`: files that no table can have.
-/// `more`: call again, there is more to add.
+/// Something that is not in the table yet, so that it lacks rows or still names old files. `day`: in days since 1970, None when
+/// it can be any.
+@derive(Eq, Show)
+pub struct Waiting { pub day: Option<i64>, pub why: str }
+
+/// What a pass did. `there`: there is a table now; without one the measurement has no file that can be in one.
+/// `left_out`: files that the table never gets, by their keys with the reason. `more`: call again, there is more to add.
+/// `unpublished`: the catalog has the version, and readers of the directory do not see it yet, for this reason.
+@derive(Eq, Show)
 pub struct Passed {
-    pub location: Option<str>
+    pub there: bool
     pub committed: bool = false
     pub more: bool = false
-    pub waiting: Vec<str> = []
+    pub waiting: Vec<Waiting> = []
     pub left_out: Vec<str> = []
     pub repaired: Vec<str> = []
-    /// The catalog has the version, and readers of the directory do not see it yet.
     pub unpublished: Option<str> = .None
 }
 
@@ -33,107 +39,157 @@ const MOST_LOOKS: u64 = 3
 /// Nearly every footer fits.
 const TAIL: u64 = 64 << 10
 
-/// What the end of a file said. `Broken`: it cannot be read now. `No`: it has no day, so it is left out. `Type`: a column that
-/// no table can have, so the measurement cannot be exported as long as the file is there.
-enum Read { Good(iceberg.Footer, i64), Broken(str), No(str), Type(str) }
+/// What the end of a file said. `Broken`: it cannot be read now. `Type`: a column that no table can have, so the measurement
+/// cannot be exported as long as the file is there.
+enum Read { Good(iceberg.Footer), Broken(str), Type(str) }
+
+/// A file to add. `day` is that of its rows, None in a table without `time`.
+struct Add { at: u64, footer: iceberg.Footer, day: Option<i64> }
 
 fn failed(t: iceberg.Trouble) -> Failed { if t is .Dropping { .Dropping } else { .Table { why: t.text() } } }
 fn wrong(e: iceberg.Error) -> Failed { .Table { why: e.text.clone() } }
 
-/// Brings one table up to date with what queries read now: at most one commit. Only one pass of a table at a time.
+/// Brings one table up to date with what queries read now: at most one commit. Only one pass of a table at a time. A file that
+/// goes meanwhile is one that cannot be read, and then the files are looked at again.
 pub fn run_pass(t: Target, o: Options, stop: || -> bool from {}) -> Passed
     needs { compaction.OpenJobs, sql.Db, storage.Storage, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Failed }
 {
-    // What was read of a file, by its key and size: a second look reads nothing twice.
+    let .Some(info) = storage.Storage.configured(.Hot) else { fail .Table { why: "the store is not configured" } }
+    if info.kind != .Local { fail .Table { why: "the store is not on a local disk" } }
+    let root = if info.root.ends_with("/") { info.root.clone() } else { "${info.root}/" }
+    let home = iceberg.Home { ident: t.ident.clone(), store: .Hot, root: root.clone(), dir: t.dir.clone() }
+    // What was read of a file, by its key and size: another look reads nothing twice.
     let known: std.BTreeMap<str, Read> = std.BTreeMap.new()
-    let last: Option<Vec<Listed>> = .None
-    for look: u64 in 1..MOST_LOOKS + 1 {
+    let look: u64 = 0
+    loop {
+        look += 1
         if stop() { fail .Stopped }
-        // The view is compared as a whole right before the commit: hiding a file changes no counter.
+        // The view is compared as a whole right before the commit: hiding a file does not change its counter.
         let view = compaction.OpenJobs.view(t.prefix)
-        let now = compaction.current_files(t.prefix, stop) catch { compaction.Undecided { why } => fail .Undecided { why } }
-        let listed = [list_one(t, f) for f in now.files]
+        let now = list_now(t, stop)?
+        let listed = [list_one(t, root, f) for f in now.files]
         let uuid = iceberg.new_uuid() catch { e => fail failed(e) }
-        let found = iceberg.open_table(t.home, uuid) catch { e => fail failed(e) }
-        let out = Passed { location: if found.table is .Some(a) { .Some(a.location.clone()) } else { .None }, repaired: found.repaired.clone() }
-        let have: Vec<(str, i64, Option<i64>)> = []
-        if found.table is .Some(a) { for l in a.loaded { for e in l.entries { if e.status != .Deleted { have.push((e.file.path.clone(), e.file.size, e.file.day)) } } } }
-        let d = compare(listed, have, o.most_adds)
-        out.more = d.more
+        let found = iceberg.open_table(home, uuid) catch { e => fail failed(e) }
+        let out = Passed { there: found.table.is_some(), repaired: found.repaired.clone() }
+        let d = compare(listed, files_of(found, iceberg.location_of("$root${t.prefix}")))
 
+        // Days whose old files have to stay until all that takes their place is there.
         let held: Vec<Option<i64>> = []
         for u in now.unusable {
-            held.push(if u.unchecked_dir { .None } else { day_of_key(u.path, t.prefix) })
-            out.waiting.push("${u.path} has a name that cannot be used")
+            let day: Option<i64> = if u.unchecked_dir { .None } else { day_of_key(u.path, t.prefix) }
+            held.push(day)
+            out.waiting.push(Waiting { day, why: "${u.path} has a name that cannot be used" })
         }
-        // The files changed in each look: only the days that were the same in the last two.
-        if look == MOST_LOOKS && last is .Some(before) {
-            for day in changed_days(before, listed) { held.push(day) }
-            out.waiting.push("files come and go too fast")
-        }
-        let adds: Vec<(u64, iceberg.Footer, i64)> = []
-        for i in d.adds {
+        let good: Vec<Add> = []
+        let usable: u64 = 0
+        for at: u64 in 0..d.adds.len() + d.later.len() {
             if stop() { fail .Stopped }
-            let id = "${listed[i].size} ${listed[i].key}"
-            if !known.contains(id) { known.insert(id, read_end(t.home.store, listed[i])) }
+            let i = if at < d.adds.len() { d.adds[at] } else { d.later[at - d.adds.len()] }
+            // Files that no commit takes do not count, or enough of them would keep out all others.
+            if at >= d.adds.len() && usable >= o.most_adds { out.more = true; break }
+            let f = listed[i]
+            let id = "${f.size} ${f.key}"
+            if !known.contains(id) { known.insert(id.clone(), read_end(f)) }
             match known.get_cloned(id) {
-                .Some(.Good(footer, day)) => adds.push((i, footer, day)),
-                .Some(.Broken(why)) => { held.push(listed[i].day); out.waiting.push("${listed[i].key}: $why") },
-                .Some(.Type(why)) => fail .Conflict { why: "${listed[i].key}: $why" },
-                .Some(.No(why)) => out.left_out.push("${listed[i].key}: $why"),
+                .Some(.Good(footer)) => { if can_be_in(found, footer) { usable += 1 }; good.push(Add { at: i, footer, day: .None }) },
+                // Another look reads it again.
+                .Some(.Broken(why)) => { let _ = known.remove(id); held.push(f.day); out.waiting.push(Waiting { day: f.day, why: "${f.key}: $why" }) },
+                .Some(.Type(why)) => fail .Conflict { why: "${f.key}: $why" },
                 .None => {},
             }
         }
-        // A day without removals waits for nobody: only the broken file is missing.
+        let adds = with_days(found, listed, move good, mut held, mut out)
+        // A day that loses nothing waits for nobody: only the broken file is missing.
         let losing = [r.1 for r in d.removes]
-        held = held.filter({ h => h.is_none() || losing.any({ l => l == h || l.is_none() }) || look == MOST_LOOKS })
-        let _ = hold_back(mut d, listed, held)
-        adds = adds.filter({ a => d.adds.any({ i => i == a.0 }) })
-        if !adds.is_empty() || !d.removes.is_empty() {
-            let made = make(t, o, found, listed, adds, [r.0.clone() for r in d.removes], uuid)?
-            if look < MOST_LOOKS && compaction.OpenJobs.view(t.prefix) != view { last = .Some(listed); continue }
-            let row: Option<str> = if found.table is .Some(a) { .Some(a.location.clone()) } else { .None }
-            let name = iceberg.new_uuid() catch { e => fail failed(e) }
-            let done = iceberg.write_commit(t.home, made, row, found.highest, name) catch { e => fail failed(e) }
-            out.location = .Some(done.location.clone())
-            out.committed = true
-            out.unpublished = done.unpublished.clone()
+        held = held.filter({ h => h.is_none() || losing.any({ l => l == h || l.is_none() }) })
+        if compaction.OpenJobs.view(t.prefix) != view {
+            if look < MOST_LOOKS { continue }
+            // Only the days that are the same in a second list.
+            let after = list_now(t, stop)?
+            for day in days_that_lost(listed, [list_one(t, root, f) for f in after.files]) {
+                held.push(day)
+                out.waiting.push(Waiting { day, why: "its files change too fast" })
+            }
         }
+        let _ = hold_back(mut d, listed, held)
+        let left: std.BTreeMap<u64, bool> = std.BTreeMap.new()
+        for i in d.adds { left.insert(i, true) }
+        for i in d.later { left.insert(i, true) }
+        adds = adds.filter({ a => left.contains(a.at) })
+        if adds.is_empty() && d.removes.is_empty() { return out }
+        let made = make(home, o, found, listed, adds, [r.0.clone() for r in d.removes], uuid)?
+        let row: Option<str> = if found.table is .Some(a) { .Some(a.location.clone()) } else { .None }
+        let name = iceberg.new_uuid() catch { e => fail failed(e) }
+        if stop() { fail .Stopped }
+        let done = iceberg.write_commit(home, made, row, found.highest, name) catch { e => fail failed(e) }
+        out.there = true
+        out.committed = true
+        out.unpublished = done.unpublished.clone()
         return out
     }
-    fail .Undecided { why: "files come and go too fast" }
 }
 
-fn list_one(t: Target, f: storage.ObjectInfo) -> Listed {
-    Listed { key: f.path.clone(), location: iceberg.location_of("${t.home.root}${f.path}"), size: f.size.to_i64(), day: day_of_key(f.path, t.prefix) }
+fn list_now(t: Target, stop: || -> bool from {}) -> compaction.Current needs { compaction.OpenJobs, storage.Storage, std.sys.Clock, std.sys.Fs } fails { Failed } {
+    compaction.current_files(t.prefix, stop) catch { compaction.Undecided { why } => if stop() { fail .Stopped } else { fail .Undecided { why } } }
 }
 
-/// The days whose files differ between two lists. None among them: a file without a day.
-fn changed_days(a: [Listed], b: [Listed]) -> Vec<Option<i64>> {
-    let out: Vec<Option<i64>> = []
-    for (x, y) in [(a, b), (b, a)] {
-        let there: std.BTreeMap<str, i64> = std.BTreeMap.new()
-        for f in y { there.insert(f.key.clone(), f.size) }
-        for f in x { if there.get_cloned(f.key) != .Some(f.size) && !out.any({ d => d == f.day }) { out.push(f.day) } }
+fn list_one(t: Target, root: str, f: storage.ObjectInfo) -> Listed {
+    Listed { key: f.path.clone(), location: iceberg.location_of("$root${f.path}"), size: f.size.to_i64(), day: day_of_key(f.path, t.prefix) }
+}
+
+/// The files of the table now. `base` is the location of the measurement's data, with a slash at its end.
+fn files_of(found: iceberg.Opened, base: str) -> Vec<Had> {
+    let out: Vec<Had> = []
+    if found.table is .Some(a) {
+        for l in a.loaded { for e in l.entries {
+            if e.status == .Deleted { continue }
+            out.push(Had { location: e.file.path.clone(), size: e.file.size, day: day_of_key(e.file.path, base), again: a.metadata.by_day && e.file.day.is_none() })
+        } }
     }
     out
 }
 
+/// Whether a file can be in the table. For a new one it is not certain yet.
+fn can_be_in(found: iceberg.Opened, f: iceberg.Footer) -> bool {
+    let by_day = if found.table is .Some(a) { a.metadata.by_day } else { has_time(f) }
+    !by_day || f.day() is .One { .. }
+}
+
+/// Gives each file its day, and sorts out those without one.
+fn with_days(found: iceberg.Opened, listed: [Listed], move good: Vec<Add>, mut held: Vec<Option<i64>>, mut out: Passed) -> Vec<Add> {
+    // A new table has days as soon as one of its first files has `time`.
+    let by_day = if found.table is .Some(a) { a.metadata.by_day } else { good.any({ g => has_time(g.footer) }) }
+    if !by_day { return good }
+    let adds: Vec<Add> = []
+    for a in good {
+        let f = listed[a.at]
+        match a.footer.day() {
+            .One { day } => adds.push(Add { at: a.at, footer: a.footer.clone(), day: .Some(day) }),
+            .None => out.left_out.push("${f.key}: it has no rows, or no time"),
+            .Several => out.left_out.push("${f.key}: its rows are of more than one day, or some have no time"),
+            .Unknown => { held.push(f.day); out.waiting.push(Waiting { day: f.day, why: "${f.key}: its footer does not say of which day its rows are" }) },
+        }
+    }
+    adds
+}
+
+fn has_time(f: iceberg.Footer) -> bool { f.types().any({ t => t.0 == "time" }) }
+
 /// The commit, in memory.
-fn make(t: Target, o: Options, found: iceberg.Opened, listed: [Listed], adds: [(u64, iceberg.Footer, i64)], removes: Vec<str>, uuid: str) -> iceberg.Commit
+fn make(home: iceberg.Home, o: Options, found: iceberg.Opened, listed: [Listed], adds: [Add], move removes: Vec<str>, uuid: str) -> iceberg.Commit
     needs { std.sys.Clock, std.sys.Random } fails { Failed }
 {
     let fresh = iceberg.new_fresh() catch { e => fail failed(e) }
     let m: Option<iceberg.Metadata> = if found.table is .Some(a) { .Some(a.metadata.clone()) } else { .None }
-    for (i, footer, _) in adds {
-        let types = footer.types()
+    for a in adds {
+        let types = a.footer.types()
         if m is .Some(old) {
             let have: std.BTreeMap<str, iceberg.Type> = std.BTreeMap.new()
             for c in old.columns() { have.insert(c.name.clone(), c.kind.clone()) }
             let new: Vec<(str, iceberg.Type)> = []
             for (name, kind) in types {
                 match have.get_cloned(name) {
-                    .Some(k) => if k != kind { fail .Conflict { why: "the column $name is ${iceberg.type_name(kind)} in ${listed[i].key} and ${iceberg.type_name(k)} in the table" } },
+                    .Some(k) => if k != kind { fail .Conflict { why: "the column $name is ${iceberg.type_name(kind)} in ${listed[a.at].key} and ${iceberg.type_name(k)} in the table" } },
                     .None => new.push((name.clone(), kind.clone())),
                 }
             }
@@ -144,46 +200,43 @@ fn make(t: Target, o: Options, found: iceberg.Opened, listed: [Listed], adds: [(
         } else {
             let columns: Vec<iceberg.Column> = []
             for (name, kind) in types { columns.push(iceberg.Column { id: columns.len().to_i64() + 1, name: name.clone(), kind: kind.clone() }) }
-            m = .Some(iceberg.new_metadata(uuid, iceberg.location_of("${t.home.root}${t.home.dir}"), columns, fresh.now_ms) catch { e => fail wrong(e) })
+            m = .Some(iceberg.new_metadata(uuid, iceberg.location_of("${home.root}${home.dir}"), columns, fresh.now_ms) catch { e => fail wrong(e) })
         }
     }
     let .Some(m) = m else { fail .Table { why: "a table without a file" } }
+    // What is done here, for other programs that write the table.
+    iceberg.set_property(mut m, "write.metadata.delete-after-commit.enabled", "true")
+    iceberg.set_property(mut m, "write.metadata.previous-versions-max", "${o.versions}")
     let columns = m.columns()
     let files: Vec<iceberg.DataFile> = []
-    for (i, footer, day) in adds { files.push(footer.data_file(listed[i].location, listed[i].size, columns, .Some(day)) catch { e => fail wrong(e) }) }
+    for a in adds { files.push(a.footer.data_file(listed[a.at].location, listed[a.at].size, columns, a.day) catch { e => fail wrong(e) }) }
     let row: Option<str> = .None
     let loaded: Vec<iceberg.Loaded> = []
     if found.table is .Some(a) { row = .Some(a.location.clone()); loaded = a.loaded.clone() }
-    let change = iceberg.Change { adds: files, removes, keep_snapshots: if removes.is_empty() { o.snapshots } else { 1 }, keep_versions: o.versions }
+    let change = iceberg.Change { adds: files, removes, keep_snapshots: o.snapshots, keep_versions: o.versions }
     iceberg.commit(m, row, loaded, change, fresh) catch { e => fail wrong(e) }
 }
 
 /// Reads the end of a file, and what it says about the rows.
-fn read_end(on: storage.StoreId, f: Listed) -> Read needs { storage.Storage } {
+fn read_end(f: Listed) -> Read needs { storage.Storage } {
     if f.size < 12 { return .Broken("it is no Parquet file") }
     let size = f.size.to_u64()
-    let end = match try tail(on, f.key, size, std.num.min(size, TAIL)) { .Ok(b) => b, .Err(e) => return .Broken(e.text.clone()) }
+    let end = match try tail(f.key, size, std.num.min(size, TAIL)) { .Ok(b) => b, .Err(e) => return .Broken(e.text.clone()) }
     let n = end.len()
     if end[n - 4..] != std.bytes.of_str("PAR1") { return .Broken("it is no Parquet file, or not whole") }
     let length = 0u64
     for i: u64 in 0..4 { length = length | (end[n - 8 + i].to_u64() << (8 * i)) }
     if length > iceberg.MAX_FOOTER_BYTES || length > size - 12 { return .Broken("its footer has $length bytes") }
     if length + 8 > n {
-        end = match try tail(on, f.key, size, length + 8) { .Ok(b) => b, .Err(e) => return .Broken(e.text.clone()) }
+        end = match try tail(f.key, size, length + 8) { .Ok(b) => b, .Err(e) => return .Broken(e.text.clone()) }
         n = end.len()
     }
-    let footer = match try iceberg.read_footer(end[n - 8 - length..n - 8]) { .Ok(x) => x, .Err(e) => return if e.cause == .Type { .Type(e.text.clone()) } else { .Broken(e.text.clone()) } }
-    match footer.day() {
-        .One { day } => .Good(footer, day),
-        .None => .No("it has no rows, or no time"),
-        .Several => .No("its rows are of more than one day, or some have no time"),
-        .Unknown => .Broken("its footer does not say which day its rows are of"),
-    }
+    match try iceberg.read_footer(end[n - 8 - length..n - 8]) { .Ok(x) => .Good(x), .Err(e) => if e.cause == .Type { .Type(e.text.clone()) } else { .Broken(e.text.clone()) } }
 }
 
 /// The last `want` bytes. Fewer are an error: then the file is not the listed one.
-fn tail(on: storage.StoreId, key: str, size: u64, want: u64) -> Vec<u8> needs { storage.Storage } fails { storage.Error } {
-    let r = storage.Storage.open(on, key, (size - want).to_i64())?
+fn tail(key: str, size: u64, want: u64) -> Vec<u8> needs { storage.Storage } fails { storage.Error } {
+    let r = storage.Storage.open(.Hot, key, (size - want).to_i64())?
     defer storage.Storage.close(move r)
     let out: Vec<u8> = []
     // One byte more: a file that has grown is another one.
