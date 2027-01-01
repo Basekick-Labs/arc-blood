@@ -28,7 +28,7 @@ A mask applies only to a value of the right form and range. Clocks must be withi
 
 Known blind spots: a constant `execution_time_ms`, slow answers, fractions cut to milliseconds when Go's have more digits, panics that only reach the log, and connection reuse (every request has its own connection).
 
-Wording that comes from Go's runtime or a library may differ when the owning unit's spec records it: `conformance/exceptions.toml` is the only list, and it applies only inside `error` members. The same file lists entries in the metadata of Parquet files that only this port writes, each with its case, file, key and value.
+Wording that comes from Go's runtime or a library may differ when the owning unit's spec records it: `conformance/exceptions.toml` is the only list, and it applies only inside `error` members. The same file lists entries in the metadata of Parquet files that the recording does not have, each with its case, file, key and value.
 
 ## What an engine must do
 

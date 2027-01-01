@@ -253,12 +253,18 @@ class Exceptions(unittest.TestCase):
                 root = Path(d)
                 (root / "u/x.data").mkdir(parents=True)
 
-                def check(doc, case, first, later, e=entry):
+                def check(doc, case, first, later, e=entry, go=None, by_go=None, reference=False):
                     (root / "u/x.json").write_text(json.dumps(doc))
-                    c.run_case, c.run_cross = (lambda *a, **k: first), (lambda *a, **k: later)
-                    c.run_swap = lambda *a, **k: {"cross": first, "back": later}
+                    c.run_cross = lambda case, binary, *a, **k: by_go if binary == "go" else later
+
+                    def run(case, binary, rig, cli, record, kept=None):
+                        if kept:
+                            kept.mkdir()
+                        return first
+                    c.run_case = run
+                    c.run_swap = lambda *a, **k: {c.PHASES[0]: same, "cross": first, "back": later}
                     c.load_exceptions, c.load_cases = (lambda _: [e]), (lambda _: [])
-                    args = argparse.Namespace(golden=root, bin="b", go=None, live=False, reference=False, jobs=1, duckdb="", strict=True,
+                    args = argparse.Namespace(golden=root, bin="b", go=go, live=False, reference=reference, jobs=1, duckdb="", strict=True,
                                               verbose=False, results=str(root / "out"))
                     with contextlib.redirect_stdout(io.StringIO()) as out:
                         return c.cmd_check(args, [case]), out.getvalue()
@@ -269,20 +275,40 @@ class Exceptions(unittest.TestCase):
                         self.assertEqual(check(doc, one, first, later, {**entry, "case": "u/y"})[0], 1)
                     code, out = check(doc, one, same, same)
                     self.assertEqual((code, "UNUSED" in out), (1, True))
+                # Only for what Go Arc reads: nowhere else, and not missed when it does not run.
+                e = {**entry, "go_reads": True}
+                self.assertEqual(check(plain, case, same, same, e)[0], 0)
+                self.assertEqual(check(plain, case, same, same, e, "go", extra)[0], 0)
+                self.assertEqual(check(plain, case, same, same, {**entry, "case": "u/y"}, "go", extra)[0], 1)
+                code, out = check(plain, case, same, same, e, "go", same)
+                self.assertEqual((code, "UNUSED" in out), (1, True))
+                for first, later in ((extra, same), (same, extra)):
+                    self.assertEqual(check(plain, case, first, later, e)[0], 1)
+                    self.assertEqual(check(plain, case, first, later, e, "go", extra)[0], 1)
+                    self.assertEqual(check(swap, back, first, later, e)[0], 1)
+                    # The live half compares runs of its own, so its phases need the same answers.
+                    self.assertEqual(check(swap, {**back, "live": "pass"}, first, later, entry, "go")[0], 0)
+                    self.assertEqual(check(swap, {**back, "live": "pass"}, first, later, e, "go")[0], 1)
+                # The entries of all phases count for Go Arc too, and Go Arc itself has none.
+                self.assertEqual(check(plain, case, same, extra, entry, "go", extra)[0], 0)
+                self.assertEqual(check(plain, case, same, same, e, "go", extra, reference=True)[0], 1)
         finally:
             c.run_case, c.run_cross, c.run_swap, c.load_exceptions, c.load_cases = real
 
     def test_tables_of_the_list(self):
         good = 'case = "wal/recover"\nfile = "f"\nkey = "arc:tags"\nvalue = "host"\nspec = "docs/spec/wal.md"\nreason = "r"\n'
-        cases, here = [{"name": "wal/recover"}, {"name": "wal/off"}], c.HERE
+        cases, here = [{"name": "wal/recover", "cross": [{}]}, {"name": "wal/off"}, {"name": "wal/plain"}, {"name": "wal/swap", "cross": [{}], "half": "live"}], c.HERE
         with tempfile.TemporaryDirectory() as d:
             root = Path(d).resolve()
             (root / "docs/spec").mkdir(parents=True)
             (root / "conformance").mkdir()
-            (root / "docs/spec/wal.md").write_text("wal/recover writes arc:tags")
+            (root / "docs/spec/wal.md").write_text("wal/recover, wal/plain and wal/swap write arc:tags")
             c.HERE = root / "conformance"
             try:
-                for text, fine in ((f"[[metadata]]\n{good}", True), (f"[[metdata]]\n{good}", False), (f"[[exception]]\n{good}", False),
+                for text, fine in ((f"[[metadata]]\n{good}", True), (f"[[metadata]]\n{good}go_reads = true\n", True), (f"[[metadata]]\n{good}go_reads = false\n", False),
+                                   (f"[[metadata]]\n{good}go_reads = 1\n", False), (f"[[metadata]]\n{good}".replace("wal/recover", "wal/plain"), True),
+                                   *((f"[[metadata]]\n{good}go_reads = true\n".replace("wal/recover", x), False) for x in ("wal/plain", "wal/swap")),
+                                   (f"[[metadata]]\n{good}other = true\n", False), (f"[[metdata]]\n{good}", False), (f"[[exception]]\n{good}", False),
                                    ("[[metadata]]\n" + good.replace("arc:tags", "arc:other"), False), ("[[metadata]]\n" + good.replace("wal/recover", "wal/x"), False),
                                    ("[[metadata]]\n" + good.replace("wal/recover", "wal/off"), False)):
                     (c.HERE / "exceptions.toml").write_text(text)
