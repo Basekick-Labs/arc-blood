@@ -171,6 +171,18 @@ The port's own rules:
 - A request that arrives whole after the cancel, or still waits for a worker then, gets 503 `{"error":"Server shutting down"}`. `/ready*` answers 503 from the signal on.
 - A client that closes only its sending side counts as gone: its request is cancelled, as in Go, and the answer is still written. Pipelined requests that had arrived whole are all served; one that breaks off gets 400.
 - In the port, the app then cancels and joins background tasks, and closes the metadata database last.
+- **How long a stop of the port can take.** `server.shutdown_timeout` (T, 30 s by default) is not the limit for all of it. One step follows the other, and each ends at once when it has nothing to do:
+
+  | Step | At most |
+  |---|---|
+  | requests end | T; after that the process ends with exit code 1 |
+  | MQTT: the brokers end the connections ([mqtt.md](mqtt.md#3-stopping)) | 5 s, 2 s more after a late write |
+  | a backup that runs | 5 s |
+  | the last flush of the buffer, then compaction jobs | T/2 for both |
+  | audit entries that wait ([audit.md](audit.md)) | 5 s, and one more wait for the database |
+  | the last log lines | 1 s |
+
+  So whoever ends Arc by force after a time should allow for 1.5 x T + 25 s, which is 70 s by default: `docker stop -t 70`, or `terminationGracePeriodSeconds: 70` in Kubernetes (their defaults are 10 and 30 s). Without MQTT and with small requests a stop usually takes less than a second. It can take longer than the sum when a disk, a store or a name server doesn't answer: a call to it that has begun is waited for. Ended by force, Arc loses what is in the buffer, unless the write-ahead log has it.
 
 ## 11. Slices
 
