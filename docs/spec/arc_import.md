@@ -193,8 +193,15 @@ A Parquet file is read by DuckDB, in an instance that only imports use:
   when the import ends. What a killed server left there is removed at the next start.
 - As many files are read at once as imports may write at once. The check of a file counts, the wait for the store does not.
 - After an internal error DuckDB can't be used any more: the instance is closed when its last import has ended, and the next one gets a new one. An import that then needs another statement gets 503 `import rejected (retry): <what>: another file made the reader of Parquet files start again`, `Retry-After: 1`.
-- Before the two passes the size of each block of 2,048 rows is looked at: the text with a query, and what other types take. The number of rows in each pass
-  must be the number in the footer.
+- The first pass decodes every column, so that damage anywhere in the file is found before a row is written. It takes the values only of
+  the columns that can hold something to refuse: the time, dates, large unsigned integers, nanoseconds with a zone, decimals, and bytes
+  that are text or not. Of other text it takes the lengths, and no more than 2,048 rows of text can be read at once: the limits of
+  section 5 are checked for each chunk. Before it, a query looks at the lengths of the texts whose values it takes, if there are any.
+  Go Arc's first pass reads only the columns that it looks at, so a file with damage in another one is imported in part there. **[diff]**
+- When a file has several faults, the first in the order of the rows is told; large text among those whose values are taken comes first.
+- While a chunk is checked or written, DuckDB makes the next one. So its thread and that of the import work at the same time. The rows stay in order, and
+  DuckDB holds no more than one chunk.
+- The number of rows in each pass must be the number in the footer.
 - Statements have only the path that the port made and the positions of the columns, no name from the file.
 
 **Known limit, memory of the process.** The rows that an import has read count against its window of 128 MB, and those that wait in the
