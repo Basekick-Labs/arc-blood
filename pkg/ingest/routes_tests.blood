@@ -358,3 +358,76 @@ test "a full buffer refuses a write before it takes room, if room is limited" {
         assert ask("POST", "/write", "", b"")?.status == 400
     } } } }
 }
+
+// `x-arc-wait: visible`, with a buffer that says what became of the rows.
+
+/// Ends each wait with this, or never. `asked`: the early flush that it was asked for, in ns.
+priv layer Buffer.Fated(fate: Option<Fate>, asked: std.sync.Shared<std.sync.Mutex<Vec<u64>>>): Buffer needs { Buffer } {
+    fn await_watches(writes: [(u64, u64)], interval_ns: u64, _until: u64) -> Vec<(u64, Fate)> {
+        asked.with_mutex { mut a => a.push(interval_ns) }
+        if fate is .Some(f) { [(writes[0].0, f)] } else { [] }
+    }
+    ..
+}
+
+const WAIT_PATH: str = "/api/v1/write/line-protocol"
+const WANTS: str = "x-arc-wait: visible\r\n"
+
+priv fn visible_of(r: server.Response) -> str {
+    let out = "${r.status}"
+    for h in r.headers { if h.name.starts_with("X-Arc-") || h.name == "Retry-After" { out.push(" ${h.name}=${h.value}") } }
+    if r.status != 204 { out.push(" ${std.text.from_utf8_lossy(r.body.view_of())}") }
+    out
+}
+
+test "what became of the rows is the answer of a write that waits" {
+    let no = "X-Arc-Visible=false X-Arc-Visible-Reason="
+    let cases: Vec<(Option<Fate>, bool, bool, str)> = [
+        (.Some(.Stored), true, false, "204 X-Arc-Visible=true"),
+        (.Some(.Stored), false, false, "202 ${no}storage_not_confirmable {\"reason\":\"storage_not_confirmable\",\"rows_written\":1,\"visible\":false}"),
+        (.Some(.InLog), true, false, "202 ${no}flush_failed_wal_replay {\"reason\":\"flush_failed_wal_replay\",\"rows_written\":1,\"visible\":false}"),
+        (.Some(.Unclear), true, false, "202 ${no}not_confirmed {\"reason\":\"not_confirmed\",\"rows_written\":1,\"visible\":false}"),
+        (.None, true, false, "202 ${no}timeout {\"reason\":\"timeout\",\"rows_written\":1,\"visible\":false}"),
+        (.None, true, true, "202 ${no}shutdown {\"reason\":\"shutdown\",\"rows_written\":1,\"visible\":false}"),
+        // What is known comes before the stop.
+        (.Some(.Stored), true, true, "204 X-Arc-Visible=true"),
+    ]
+    for (fate, local, halted, want) in cases {
+        let asked: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex([])
+        defer asked.release_mutex()
+        provide { Fakes, Schemas.Off } { provide { Buffer.Fated(fate, asked) } { provide { Waiting.OfBuffer(WaitOptions { enabled: true, local, longest_ns: 1_000_000 }) } { provide { LineProtocol.Live(1_048_576) } { provide { server.Handler.OnlyWrites } {
+            if halted { Waiting.halt() }
+            assert visible_of(ask("POST", WAIT_PATH, WANTS, b"cpu v=1 1")?) == want
+            // Only on a local disk a measurement is stored early for it.
+            assert asked.with_mutex({ mut a => a[0] }) == if local { 5_000_000_000u64 } else { 0u64 }
+            // Without the header nothing changes.
+            assert visible_of(ask("POST", WAIT_PATH, "", b"cpu v=1 1")?) == "204"
+        } } } } }
+    }
+}
+
+test "a write that is refused takes no place, and one without a place is refused after its own faults" {
+    let asked: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex([])
+    defer asked.release_mutex()
+    provide { Fakes, Schemas.Off } { provide { Buffer.Fated(.Some(.Stored), asked) } {
+        provide { Waiting.OfBuffer(WaitOptions { enabled: true, most: 0 }) } { provide { LineProtocol.Live(1_048_576) } { provide { server.Handler.OnlyWrites } {
+            assert visible_of(ask("POST", WAIT_PATH, WANTS, b"cpu v=1 1")?) == "503 X-Arc-Ingest-Refused=wait_visible_busy Retry-After=5 {\"error\":\"Write rejected (retry): write refused: too many writes on this node are waiting until their rows are visible (x-arc-wait: visible); nothing was written, retry\"}"
+            assert ask("POST", WAIT_PATH, WANTS, b"")?.status == 400 && ask("POST", WAIT_PATH, WANTS, b"secret v=1 1")?.status == 403
+            assert ask("POST", WAIT_PATH, "", b"cpu v=1 1")?.status == 204
+        } } }
+        // Every way out gives the only place back.
+        provide { Waiting.OfBuffer(WaitOptions { enabled: true, most: 1 }) } { provide { LineProtocol.Live(1_048_576) } { provide { server.Handler.OnlyWrites } {
+            for _ in 0..2 {
+                assert visible_of(ask("POST", WAIT_PATH, WANTS, b"cpu v=1 1")?) == "204 X-Arc-Visible=true"
+                // A part of the rows: the status stays, and nobody waits.
+                let part = visible_of(ask("POST", WAIT_PATH, WANTS, b"cpu v=1 1\nb time=1,v=1 1")?)
+                assert part.starts_with("400 X-Arc-Visible=false X-Arc-Visible-Reason=partial_write ")
+                let cut = visible_of(ask("POST", WAIT_PATH, WANTS, b"a v=1 1\nclosing v=1 1")?)
+                assert cut.starts_with("500 X-Arc-Visible=false X-Arc-Visible-Reason=write_stopped ")
+                // Nothing of it was written.
+                let none = ask("POST", WAIT_PATH, WANTS, b"closing v=1 1")?
+                assert none.status == 503 && !(none.headers.any { h => h.name.starts_with("X-Arc-Visible") })
+            }
+        } } }
+    } }
+}
