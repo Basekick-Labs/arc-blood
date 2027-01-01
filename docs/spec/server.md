@@ -181,9 +181,10 @@ The port's own rules:
   | the last flush of the buffer, then compaction jobs | T/2 for both, and 5 s more for a job that is killed |
   | the state of the MQTT subscriptions, and when tokens were last used | 5 s each when another process holds `arc.db` |
   | audit entries that wait ([audit.md](audit.md)) | 5 s, and up to 5 s more for the database |
+  | the Iceberg export, which users cannot turn on yet | 15 s when another process holds `arc.db`: 5 s for what a pass or a drop has begun, 10 s for the notes of missing files |
   | the last log lines | 2 s |
 
-  So whoever ends Arc by force after a time should allow for 1.5 x T + 40 s, which is 85 s by default: `docker stop -t 85`, or `terminationGracePeriodSeconds: 85` in Kubernetes (their defaults are 10 and 30 s). Without MQTT and with small requests a stop usually takes less than a second. It can take longer than the sum when a disk, a store or a name server doesn't answer: a call to it that has begun is waited for, and a write in hand of an MQTT message up to `wal.ack_timeout_seconds` and 5 s. Ended by force, Arc loses what is in the buffer, unless the write-ahead log has it.
+  So whoever ends Arc by force after a time should allow for 1.5 x T + 40 s, which is 85 s by default: `docker stop -t 85`, or `terminationGracePeriodSeconds: 85` in Kubernetes (their defaults are 10 and 30 s). With the Iceberg export it is 15 s more. Without MQTT and with small requests a stop usually takes less than a second. It can take longer than the sum when a disk, a store or a name server doesn't answer: a call to it that has begun is waited for, and a write in hand of an MQTT message up to `wal.ack_timeout_seconds` and 5 s. Ended by force, Arc loses what is in the buffer, unless the write-ahead log has it.
 
 ## 11. Slices
 

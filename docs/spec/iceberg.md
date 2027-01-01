@@ -14,20 +14,22 @@ A pass compares two lists, by path and size: the files that a query of Arc would
 
 | Key (`iceberg.`) | Default | In the first slices |
 |---|---|---|
-| `enabled` | false | yes. Only with `storage.backend` `local`; otherwise the server does not start |
-| `warehouse` | `""` = the storage root | yes. Must be in the storage root, else no start |
-| `namespace_prefix` | `arc` | yes. No dot |
+| `enabled` | false | **Not yet for users**: the server refuses it, see section 10. In the server for tests: only with `storage.backend` `local` and without cold storage; otherwise no start |
+| `warehouse` | `""` = the storage root | yes. Must be in the storage root, else no start; a relative path counts from the working directory. No start either when a name in it begins with `_` or `.`, or when it is a `file://` URI with a `%` |
+| `namespace_prefix` | `arc` | yes. No dot, no `/`; empty means `arc` |
 | `reconcile_interval` | 300 s | yes, at least 1 |
 | `ingest_export_interval` | 60 s | yes. 0 = only the timed pass |
 | `retain_snapshots` | 10 | yes, at least 1 |
 | `min_version_age` | 300 s | yes, at least 120 |
 | `orphan_sweep_enabled` | true | yes |
-| `catalog_db_path` | the file of `auth.db_path` | yes |
-| `ingest_append_enabled`, `ingest_export_concurrency`, `reconcile_concurrency` | true, 8, 0 | read and checked; how many workers there are comes with the server |
+| `catalog_db_path` | the file of `auth.db_path` | only that file, else no start **[diff]**. The default, `./data/arc.db`, counts as not set when there is no such file |
+| `ingest_append_enabled`, `ingest_export_concurrency`, `reconcile_concurrency` | true, 8, 0 | the first has no effect, because each pass compares. Workers: `reconcile_concurrency`, or with 0 the smaller of `ingest_export_concurrency` and 4; and one more for tables that somebody waits for |
 | `layout` | `warehouse` | another value stops the start |
 | `rest_catalog_enabled`, `glue.enabled` | false | true stops the start, so nobody believes that it works |
 | `compaction.refuse_misfiled_inputs` (not an Iceberg key) | true | any value: an output of several days has a place in the table, see "Files without a single day" |
 | `namespace_migration_dry_run`, `cold_rescan_interval`, `load_export_min_interval`, `export_lag_table_series` | | read, no effect |
+
+**A real database in the way.** The directories of the export are hidden from everything else in the server. When the export is turned on and such a directory holds data that is not of the export, the server does not start and names the directory **[diff]**: Go hides it with a warning, and its rows are gone from every query. Another warehouse or prefix helps, or moving the data. Metadata of a former prefix or warehouse is no reason to refuse. With the export off nothing is hidden, as in Go.
 
 ## 3. What is on the disk
 
@@ -140,7 +142,7 @@ One queue has all tables. A worker takes one, makes one pass (one commit at most
 
 Go deletes first and exports afterwards. Between the two, an external query of the current snapshot fails because a file is missing. The port turns that around **[diff]**: whoever removes files calls `Export.settle(measurement, limit)` when Arc's own queries no longer see them, and removes them afterwards. The call means only "run a pass of this measurement now and wait for it". It takes no list of paths: what counts is what the view says, so files that are shown again come back by themselves.
 
-- **The export must never keep Arc from freeing space or from obeying a delete.** The wait has a limit, after which the files are removed all the same and a line in the log names the table. The next pass repairs it. The call returns at once when the export is off, when the table is not exported, when its last pass failed (a type conflict, a full disk), when the disk gate is closed, and after a stop signal. A table that used up the time is asked again in the next run, within the budget of that run.
+- **The export must never keep Arc from freeing space or from obeying a delete.** The wait has a limit, after which the files are removed all the same and a line in the log names the table. The next pass repairs it. The call returns at once when the export is off, when the table is not exported, when its last pass failed (a type conflict, a full disk), when the disk gate is closed, and after a stop signal. So a retention run that a stop overtakes can leave a version that names missing files for as long as the server is down. **Missing**: a last export at the stop, which would repair that; Go has one. A table that used up the time is asked again in the next run, within the budget of that run.
 - A delete that a person ordered (rows, a database, retention by hand) never fails because of the export.
 - `arc_iceberg_removed_unpublished_total` counts the files that went without a published version **[diff]**, beside the line in the log.
 - **Such a table is written down** in a table of our own, `arc_iceberg_missing`: its name in Arc and since when. That happens before the files go, so it is known after a crash too. The caller has files locked, so it waits for at most a second, for all its tables together, and after one wait in vain nobody waits for the next minute. When it cannot be written, the log says so, and the files go all the same.
@@ -231,8 +233,9 @@ The backup of the port leaves the warehouse out today. It has to copy the metada
 In `pkg/iceberg_export` the service `Drops` does this for the routes, in the three calls of `lifecycle.ExportedTables`:
 - `look` blocks the passes of the database at once, and waits at most 2 seconds for one that runs. Whether it ended or not, the delete goes on. Then it reads the tables: a listing and up to two metadata files for each, more when they are damaged. Ingest still takes rows.
 - `dropping` begins another try to write the drop down for half a second. One try can take longer: it waits as long as SQLite does for the lock (5 seconds here), and deletes one hint for each table. After the warehouse was moved it first tries to end the drop in the old place. When all that fails, or a hint cannot be removed, the answer of the delete says that the tables are still there, without a path; the log has the reason.
-- `dropped` starts the rest. One task, `run_drops`, begins what could not be begun, waits for the last pass, and ends the drop. It tries again after 0.5 seconds, then after twice that each time, at most a minute. While a pass still runs it looks twice a second. Only then may passes of the database run again, and its measurements are compared at once. This task also runs with the export off.
+- `dropped` starts the rest. One task, `run_drops`, begins what could not be begun, waits for the last pass, and ends the drop. It tries again after 0.5 seconds, then after twice that each time, at most a minute. While a pass still runs it looks twice a second. Only then may passes of the database run again, and its measurements are compared at once.
 - Only the namespace that the port writes is dropped. What an older Go Arc left for a name with a dot, an entry `arc_a.b` or its directory, stays, as with Go: it can also belong to an edge.
+- **Missing**: the server does not run any of this while the export is off. So a database that is deleted then leaves its tables.
 - At the start of the server, before any pass, `take_up` blocks the databases of the drops in the record. What cannot be read there stays after the fifth end that came as far as the files.
 
 If data is left, because the delete stopped half-way, Arc still shows the database, and the next pass makes a new table from what is there. A database that is created again gets a new `table-uuid`, in a directory without old versions.
@@ -273,7 +276,7 @@ service Export {
 }
 ```
 
-`Export.Off` only drops tables. Which names are reserved is a plain function of the settings, and it holds with the export off too, because the directories stay. No routes in these slices, so no range of ids is needed; the REST catalog will ask for one. The metrics are Go's `arc_iceberg_…`.
+`Export.Off` only drops tables. Which names are reserved is a plain function of the settings. With the export off none are, as in Go: a database with the name of the warehouse is there again, and the directories `arc_<database>.db` are listed. No routes in these slices, so no range of ids is needed; the REST catalog will ask for one. The metrics are Go's `arc_iceberg_…`.
 
 `pkg/iceberg` needs `compaction`, `storage` and SQLite. `ingest`, `compaction` and `lifecycle` must not need it in turn: they get a small service of their own (`wal.Flusher` is the model), and `app/` connects them.
 
@@ -282,7 +285,7 @@ service Export {
 1. **Format.** Avro, metadata, manifests, bounds. Fixtures: tables that Go Arc wrote, read by the port; tables that the port wrote, read by DuckDB and PyIceberg. Nothing in the server. This one decides whether the plan holds, so it comes first.
 2. **One table, with its whole life.** Create, add, remove, history, publishing, catalog rows, deleting old versions, sweeping and merging manifests, dropping, the table in section 6, and a crash at every step. Nothing in the server.
 3. **`current_files`** in `pkg/compaction`, built by its owner after the compaction's own work.
-4. **The export in the server.** Config, timed pass, reserved names, database delete, metrics, and the calls of the flush. From here on it can be used. Removals still have Go's gap, which is an error for the reader and never wrong rows. So `app/` does not offer it yet: `iceberg.enabled = true` stops the start with a text that says so.
+4. **The export in the server.** Config, timed pass, reserved names, database delete, metrics, and the calls of the flush. From here on it can be used. Removals still have Go's gap, which is an error for the reader and never wrong rows. So `arc` does not offer it yet: `iceberg.enabled = true` stops the start with a text that says so. Tests build a second program, `arc.with_export.main`, which is the same server and takes that key. It is in no release and goes away with the switch.
 5. **`settle`** in compaction, recovery, retention and row delete. The server switches the export on when both readers have read a table after ingest, compaction, retention and a row delete.
 6. **Backup** of the metadata, and the pause after a restore. Until then the spec of the backup says that it is missing.
 
@@ -293,6 +296,7 @@ service Export {
 - An external reader that queries without a pause during flushes, compaction and retention: no wrong count, and no missing file when `settle` was in time.
 - A retention that gives up and shows its files again; an output that recovery discards after a snapshot named it; an output that cannot be read, once and for good, with new flushes on the same day.
 - Read errors while the catalog has no row: nothing in the warehouse changes. A copied warehouse: the original does not change.
+- `scripts/export_kill.py`: kills and stops of the whole server during a row delete, retention, the delete of a database and writes, all at once. After each start PyIceberg and DuckDB have Arc's rows, and no drop and no note of missing files stays. Before the stop signal no reader meets a version that names a missing file.
 - Kills during commits, and at each step of a database delete, which is then created again.
 - Each line of the table in section 6; the clock going back by an hour.
 - A type conflict: jobs do not wait for that table.

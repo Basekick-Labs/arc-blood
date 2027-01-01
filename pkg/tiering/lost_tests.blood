@@ -1,0 +1,223 @@
+namespace tiering
+
+priv fn ask_lost(h: std.sync.Shared<std.sync.Mutex<World>>, s: State, body: str) -> str
+    needs { Cold, FileColumns, storage.Storage, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, license.Gate, sql.Db, arc_metrics.Metrics, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let before = h.with_mutex({ w => w.cold.keys_cloned().filter({ k => !k.starts_with("_arc") }) })
+    let out = answer(s, false, body)
+    // Neither looking nor giving up changes an object.
+    assert h.with_mutex({ w => w.cold.keys_cloned().filter({ k => !k.starts_with("_arc") }) }) == before
+    out
+}
+
+priv fn object_for(key: str) -> str needs { Cold } { for f in Cold.view("d/m/").files { if f.key == key { return f.object.clone() } }; "none" }
+
+priv fn give(files: [str]) -> str { "{\"give_up_files\":[${std.text.join([gocompat.quote(std.bytes.of_str(f)) for f in files], ",")}],\"cold_store\":\"/none/\"}" }
+
+priv fn records(h: std.sync.Shared<std.sync.Mutex<World>>) -> Vec<str> { h.with_mutex({ w => w.safe.keys_cloned().filter({ k => k.starts_with(GIVEN_UP) }) }) }
+
+/// Lets the clock run until `over` is not 0.
+priv fn tick(t: std.sync.Shared<std.sync.Mutex<Clocks>>, over: std.sync.Shared<std.sync.Atomic<i64>>) needs { std.tasks.Tasks } {
+    while over.with({ a => a.load(.SeqCst) }) == 0 {
+        t.with_mutex { mut c => c.mono += 100_000_000 }
+        let _ = try std.tasks.sleep(std.time.millis(1))
+    }
+}
+
+test "lost files are named, and given up only by name and when the store says for certain that they are gone" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h.release_mutex()
+    let t = std.sync.Shared.new_mutex(Clocks {})
+    defer t.release_mutex()
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    defer on.release_atomic()
+    provide { std.sys.MemFs(), Machine(t), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, Licensing(on), arc_metrics.Metrics.Live, sql.sqlite.Open("/arc.db", readers: 4, busy_ms: 5000), storage.Storage.Local([]) } { provide { Stores(h), Columned(h), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        std.sys.Fs.make_dir_all("/none/_arc_tiering/files")?
+        migrate()?
+        assert Cold.load() == ""
+        t.with_mutex { mut c => c.wall = 1_800_000_000_000_000_000 }
+        for f in three(h) { let _ = sql.exec("INSERT INTO tier_files (path, database, measurement, partition_time, tier, size_bytes, created_at) VALUES (?, 'd', 'm', '', 'hot', ?, '2020-02-02 00:00:00')", [sql.text(f.key), .Int(f.size)])? }
+        let s = State.new(Settings { moves: true }, true)
+        defer s.close()
+        assert answer(s, true, "").contains(r#""migrated":3"#) && rows_now()?.len() == 3
+        for bad in [r#"{"find_lost_files":true,"claim_cold_store":true}"#, r#"{"find_lost_files":true,"give_up_files":["x"]}"#, r#"{"give_up_files":["x"],"claim_cold_store":true}"#, r#"{"table":"d/m"}"#, r#"{"find_lost_files":true,"after":"x"}"#, r#"{"cold_store":"x"}"#, r#"{"give_up_files":[],"cold_store":"/none/"}"#, r#"{"give_up_files":["x"]}"#, r#"{"give_up_files":["x"],"cold_store":"/none"}"#] {
+            assert ask_lost(h, s, bad).starts_with("400 ")
+        }
+        assert ask_lost(h, s, "{\"give_up_files\":[\"$A\"],\"cold_store\":\"/none/\",\"claim_cold_store\":true}").contains("only one of")
+        assert ask_lost(h, s, r#"{"find_lost_files":true}"#) == r#"200 {"status":"completed","cold_store":"/none/","files":3,"lost":0,"tables":[],"message":"No file is lost. Nothing was changed"}"#
+        assert ask_lost(h, s, r#"{"find_lost_files":true,"table":"d/x"}"#).starts_with("404 ")
+        let (a, b) = (object_for(A), object_for(B))
+        h.with_mutex { mut w =>
+            w.robbed = true
+            let _ = w.cold.remove(a)
+            w.cold.insert(b.clone(), "shorter")
+            // Two other objects of the first file, and one that only looks like it.
+            w.cold.insert("d/m/2025/01/02/a_daily-00112233.parquet", "rows of $A")
+            w.cold.insert("d/m/2025/01/02/a_daily-44556677.parquet", "other")
+            w.cold.insert("d/m/2025/01/02/a_daily_2-44556677.parquet", "rows of $A")
+        }
+        // A round that runs is no reason to wait.
+        assert s.work.moving.try_acquire(1)
+        let found = ask_lost(h, s, r#"{"find_lost_files":true}"#)
+        assert found.contains(r#""files":3,"lost":2,"#) && found.contains(r#""table":"d/m","files":3,"lost":2,"lost_rows":60,"#) && found.contains("\"newest\":\"1969-12-31T23:59:59.999995Z\"")
+        assert found.contains(r#""why":"the object is missing","beside":[{"object":"d/m/2025/01/02/a_daily-00112233.parquet","size":38,"same_size":true},{"object":"d/m/2025/01/02/a_daily-44556677.parquet","size":5,"same_size":false}]}"#)
+        assert found.contains("\"why\":\"the object has 7 bytes\"") && found.contains("\"why\":\"the object is missing\"") && !found.contains("c_daily") && !found.contains("a_daily_2")
+        let rest = ask_lost(h, s, "{\"find_lost_files\":true,\"table\":\"d/m\",\"after\":\"$A\"}")
+        assert rest.contains(r#""lost":2,"#) && !rest.contains(A) && rest.contains(B)
+        // What is there, or has no entry, stays.
+        let none = ask_lost(h, s, give([C, "d/m/2025/01/09/z_daily.parquet", "e/m/x.parquet"]))
+        assert none.starts_with("200 ") && none.contains(r#""given_up":[]"#) && none.contains("No file was given up") && none.contains("\"file\":\"$C\",\"why\":\"its object is in the cold store") && Cold.view("d/m/").files.len() == 3
+        // Whatever is not certain keeps the file.
+        h.with_mutex { mut w => w.unlisted = object_for(C) }
+        let unseen = ask_lost(h, s, give([C]))
+        h.with_mutex { mut w => w.unlisted = "" }
+        assert unseen.contains("its object is in the cold store\"") && unseen.contains(r#""given_up":[]"#)
+        h.with_mutex { mut w => w.vague = true }
+        assert ask_lost(h, s, give([A])).contains("does not say for certain that its object is missing")
+        h.with_mutex { mut w => w.vague = false; w.mute = true }
+        assert ask_lost(h, s, give([A])).contains("does not say for certain that its object is missing")
+        h.with_mutex { mut w => w.mute = false; w.uploading = [a.clone()] }
+        assert ask_lost(h, s, give([A])).contains("there is an open upload to the name of its object")
+        h.with_mutex { mut w => w.uploading = []; w.hot.insert(A.clone(), "a copy") }
+        assert ask_lost(h, s, give([A])).contains("there is a file with this name in the data directory")
+        h.with_mutex { mut w => { let _ = w.hot.remove(A); w.unsynced = true } }
+        assert ask_lost(h, s, give([A])).contains("the hot store does not say for certain")
+        h.with_mutex { mut w => w.unsynced = false }
+        let held = compaction.FileLocks.hold("d/m/", std.time.millis(0))?
+        // The locks wait by the clock of the machine, which stands still here.
+        let over = std.sync.Shared.new_atomic<i64>(0)
+        defer over.release_atomic()
+        let busy = scope {
+            let ticks = fork { tick(t, over) }
+            let said = ask_lost(h, s, give([A]))
+            over.with({ a => a.store(1, .SeqCst) })
+            ticks.join_ok()
+            said
+        }
+        compaction.FileLocks.release(move held)
+        assert busy.contains("somebody is working with the files of d/m") && Cold.view("d/m/").files.len() == 3 && records(h) == []
+        // Nobody knows whether the change is stored. The record stays then, and asking again is right.
+        h.with_mutex { mut w => w.torn = true; w.torn_at = GIVEN_UP.clone() }
+        let unwritten = ask_lost(h, s, give([A]))
+        h.with_mutex { mut w => w.torn_at = LISTS.clone() }
+        let unknown = ask_lost(h, s, give([A]))
+        h.with_mutex { mut w => w.torn = false }
+        assert unwritten.contains(r#""given_up":[]"#) && unwritten.contains("cannot be written: see the log")
+        assert unknown.contains(r#""given_up":[]"#) && unknown.contains("it is not known whether the change of the list is stored") && records(h).len() == 1
+        // And a clean-up deletes nothing while nobody knows what the list says.
+        let blind = try s.work.mover.renew({ => false })
+        assert blind is .Ok(_) && Cold.list_of("d/m") is .None
+        if blind is .Ok(allowed) {
+            let permit = allowed
+            let _ = try s.work.mover.clear(Left { table: "d/m", moved: [], drop: ["2025/01/02/a_daily-00112233.parquet"] }, mut permit, std.u64.MAX, { => false })
+        }
+        assert h.with_mutex({ w => w.cold.contains("d/m/2025/01/02/a_daily-00112233.parquet") })
+        Cold.retry("d/m/")
+        // Another object of the file is on the line for deletion. It may be the last copy.
+        let hold = compaction.FileLocks.hold("d/m/", std.time.millis(0))?
+        let lined_up = try Cold.change(hold, "d/m", [], ["2025/01/02/a_daily-00112233.parquet", "2025/01/02/z_daily-00112233.parquet"], .Again)
+        compaction.FileLocks.release(move hold)
+        assert lined_up is .Ok(_)
+        s.work.moving.release(1)
+        assert answer(s, false, "").contains(r#""status":"completed""#)
+        assert h.with_mutex({ w => w.cold.contains("d/m/2025/01/02/a_daily-00112233.parquet") }) && Cold.to_remove() == 1
+        // It waits for the operator, so the background has nothing to do for it.
+        s.work.untidy.store(false, .SeqCst)
+        let pace = Tidy { rows: true }
+        scope { s.tidy_up(std.tasks.scope_token(), mut pace) }
+        assert !s.work.untidy.load(.SeqCst)
+        assert said_status(s).contains(r#""cold_files":{"to_remove":1,"kept_for_lost_files":1}"#)
+        let gave = ask_lost(h, s, give([A, A]))
+        assert gave.contains(r#""given_up":[{"table":"d/m","files":1,"rows":30,"record":"_arc_tiering/given_up/d/m/"#) && gave.contains(r#""kept":[],"#) && gave.contains(r#""status":"completed""#)
+        assert Cold.view("d/m/").files.map({ f => f.key.clone() }) == [B, C] && Cold.to_remove() == 0 && rows_now()?.len() == 2 && s.work.untidy.load(.SeqCst)
+        assert said_status(s).contains(r#""cold_files":{"to_remove":0}"#)
+        // The record says everything. The list in it can be read as one.
+        let text = h.with_mutex({ w => w.safe.get_cloned(records_last(w)) }) ?? ""
+        let parts = gocompat.json_parts(text)
+        assert parts.map({ x => x.0.clone() }) == ["note", "table", "list"]
+        let known = decode_list(std.bytes.of_str(parts[2].1).view_of())
+        assert known is .Ok(l) && l.entries.keys_cloned() == ["2025/01/02/a_daily.parquet"] && l.entries.entries_cloned()[0].1.rows == .Some(30) && l.schemas.len() == 1
+        // Again: nothing is left to do. And nothing deletes the object that is left over.
+        assert ask_lost(h, s, give([A])).contains("no list has it")
+        let _ = answer(s, false, "")
+        assert h.with_mutex({ w => w.cold.contains("d/m/2025/01/02/a_daily-00112233.parquet") })
+        // A clean-up that read the list before that has the object on its line, and must not delete it any more.
+        let moved = Left { table: "d/m", moved: [], drop: ["2025/01/02/a_daily-00112233.parquet"] }
+        let got = try s.work.mover.renew({ => false })
+        assert got is .Ok(_)
+        if got is .Ok(allowed) {
+            let permit = allowed
+            let end = try s.work.mover.clear(moved, mut permit, std.u64.MAX, { => false })
+            assert end is .Ok(_)
+        }
+        assert h.with_mutex({ w => w.cold.contains("d/m/2025/01/02/a_daily-00112233.parquet") })
+        h.with_mutex { mut w => w.cold.insert(object_for(C), "x") }
+        // After a claim it waits.
+        assert answer(s, false, r#"{"claim_cold_store":true}"#).starts_with("200 ")
+        assert ask_lost(h, s, give([B, C])).starts_with("503 ") && Cold.view("d/m/").files.len() == 2
+        t.with_mutex { mut c => c.mono += 1_000_000_000_000; c.wall += 1_000_000_000_000 }
+        let last = ask_lost(h, s, give([B, C]))
+        assert last.contains(r#""files":2,"#) && last.contains(r#""kept":[]"#) && Cold.view("d/m/").files == [] && rows_now()? == []
+        // Another server has the store.
+        h.with_mutex { mut w => w.cold.insert(OWNER.clone(), r#"{"version":1,"token":"another"}"#); w.version += 1; w.versions.insert(OWNER.clone(), w.version) }
+        assert ask_lost(h, s, give([A])).starts_with("503 ")
+    } }
+}
+
+priv fn records_last(w: World) -> str { let k = w.safe.keys_cloned().filter({ k => k.starts_with(GIVEN_UP) }); if k.is_empty() { "" } else { k[k.len() - 1].clone() } }
+
+priv fn said_status(s: State) -> str needs { Cold, sql.Db, std.Log, license.Gate, std.sys.Clock } { std.text.from_utf8_lossy(s.status(true).body.view_of()) }
+
+test "an object is a last copy only while that of its file is missing" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World { robbed: true })
+    defer h.release_mutex()
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, std.Log.Null, storage.Storage.Local([]) } { provide { Stores(h) } {
+        let l = TableList.none()
+        let e = Entry { tag: "aaaaaaaa", state: .Cold, size: 4, rows: .Some(1), newest_us: .None, since: 1, schema: .None, refused: .None }
+        l.entries.insert("x-1.parquet", e.clone())
+        l.entries.insert("y.parquet", Entry { state: .Removing, ..e.clone() })
+        // The file of Go Arc has the name of the key.
+        assert is_last_copy(l, "d/m", "x-1-bbbbbbbb.parquet") == .Yes && is_last_copy(l, "d/m", "x-1.parquet") == .Yes
+        for other in ["x-1-bbb.b.parquet", "x-bbbbbbbb.parquet", "y-bbbbbbbb.parquet", "z.parquet"] { assert is_last_copy(l, "d/m", other) == .No }
+        h.with_mutex { mut w => w.cold.insert("d/m/x-1-aaaaaaaa.parquet", "12345") }
+        assert is_last_copy(l, "d/m", "x-1-bbbbbbbb.parquet") == .Yes
+        h.with_mutex { mut w => w.cold.insert("d/m/x-1-aaaaaaaa.parquet", "1234") }
+        assert is_last_copy(l, "d/m", "x-1-bbbbbbbb.parquet") == .No
+        // Without an answer it stays.
+        h.with_mutex { mut w => w.mute = true }
+        assert is_last_copy(l, "d/m", "x-1-bbbbbbbb.parquet") == .NoAnswer
+    } }
+}
+
+test "many lost files of a spoke's table go in groups, and an object that comes back meanwhile is named" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World { robbed: true })
+    defer h.release_mutex()
+    let t = std.sync.Shared.new_mutex(Clocks {})
+    defer t.release_mutex()
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    defer on.release_atomic()
+    provide { std.sys.MemFs(), Machine(t), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, Licensing(on), arc_metrics.Metrics.Live, sql.sqlite.Open("/arc.db", readers: 4, busy_ms: 5000), storage.Storage.Local([]) } { provide { Stores(h), Columned(h), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        std.sys.Fs.make_dir_all("/none/_arc_tiering/files")?
+        migrate()?
+        assert Cold.load() == ""
+        let steps: Vec<Step> = []
+        let names: Vec<str> = []
+        for i in 0..45 {
+            let key = "2025/01/02/f${i}_daily.parquet"
+            names.push("s/d/m/$key")
+            steps.push(Step { key, from: .None, to: .Some(Entry { tag: "aaaaaaaaaaaaaaaa", state: .Cold, size: 4, rows: if i == 44 { .None } else { .Some(2) }, newest_us: .None, since: 1, schema: .None, refused: .None }) })
+        }
+        let hold = compaction.FileLocks.hold("s/d/m/", std.time.millis(0))?
+        let listed = try Cold.change(hold, "s/d/m", steps, [], .Again)
+        compaction.FileLocks.release(move hold)
+        assert listed is .Ok(_)
+        let s = State.new(Settings { moves: true }, true)
+        defer s.close()
+        h.with_mutex { mut w => w.comes_back = .Some(("s/d/m/2025/01/02/f3_daily-aaaaaaaaaaaaaaaa.parquet", "rows")) }
+        let found = answer(s, false, r#"{"find_lost_files":true}"#)
+        assert found.contains(r#""table":"s/d/m","files":45,"lost":45,"lost_files":["#)
+        let gave = answer(s, false, give(names))
+        assert gave.contains(r#""table":"s/d/m","files":20,"rows":40,"#) && gave.contains(r#""table":"s/d/m","files":5,"record":"#) && gave.contains(r#""kept":[]"#)
+        assert gave.contains(r#""came_back":["s/d/m/2025/01/02/f3_daily-aaaaaaaaaaaaaaaa.parquet"]"#) && gave.contains(r#""status":"completed_with_errors""#)
+        assert Cold.view("s/d/m/").files == [] && records(h).len() == 3
+    } }
+}
