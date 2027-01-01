@@ -120,7 +120,7 @@ Go Arc's source has 1177 messages of the levels warn, error and fatal; 119 of th
 
 ## Conformance cases that wait
 
-Cases that are recorded from Go Arc and do not run against the port. `delete/time-in-the-path` stays so on purpose. The `swap` cases and `+live` ones also need the Go server in the same run.
+Cases that are recorded from Go Arc and do not run against the port. `delete/time-in-the-path` stays so on purpose. Those with `+live` also need the Go server in the same run.
 
 <!-- begin cases: written by scripts/gaps.py -->
 
