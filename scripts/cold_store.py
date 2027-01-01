@@ -205,25 +205,36 @@ def delete(where, table='both', **more): return (lambda a: (a[0], json.loads(a[1
 status, o = delete('v = 5'); assert status == 500 and 'column types' in o['error'], (status, o); whole(); stop()
 path = data + '/_arc_tiering/files/k/both.json'; listed = json.load(open(path)); columns = '[{"name":"v","kind":"int64"}]'
 name = schema_id(columns); listed['schemas'] = [{'id': name, 'columns': json.loads(columns)}]
-for f in listed['files']: f['schema'] = name
+for f in listed['files']: f['schema'] = name; f['rows'] = 1
 json.dump(listed, open(path, 'w')); start({**cold, **fixed, 'ARC_DELETE_ENABLED': 'true', 'ARC_COMPACTION_ENABLED': 'true'})
 # The rows with 4 and 5 are on the disk, the others are in the store, and one file of those also on the disk.
 copy = [f for f in files('both') if f in [x['key'] for x in listed['files']]]; assert len(copy) == 1
-for where, n in (('v = 5', 1), ('v = 0', 0), ('v < 5', 1)):
-    status, o = delete(where, dry_run=True); assert status == 207 and o['deleted_count'] == n and o['cold_not_examined'] and not o['success'], (where, status, o)
-whole(); status, o = delete('v IN (0, 5)'); assert status == 207 and o['deleted_count'] == 1 and o['cold_not_examined'] and copy[0] in files('both'), (status, o)
-assert rows(count('both')) == [[5, 5, 10]]
+for where, n, far in (('v = 5', 1, 0), ('v = 0', 1, 1), ('v < 5', 5, 4), ('v > 7', 0, 0)):
+    status, o = delete(where, dry_run=True); assert status == 200 and o['success'] and (o['deleted_count'], len(o.get('cold_deleted_files', []))) == (n, far) and 'cold_not_examined' not in o, (where, status, o)
+# While the store does not answer only the hot rows are found, and the answer says so.
+for mode in ('refuse', 'silent'):
+    proxy.mode = mode; began = time.monotonic(); status, o = delete('v < 5', dry_run=True); took = time.monotonic() - began
+    assert status == 207 and o['deleted_count'] == 1 and not o['success'] and 'cannot be read' in o['cold_not_examined'] and took < 150, (mode, status, o, took); print('ok: a count with a store that is %s: %.0f s' % (mode, took))
+proxy.mode = 'pass'; until('the cold rows', lambda: query(count('both'))[0] == 200); whole()
+# One file there and one here. The first has a hot copy, which must not bring the row back.
+status, o = delete('v IN (0, 5)'); assert status == 200 and o['deleted_count'] == 2 and len(o['cold_deleted_files']) == 1 and o['affected_files'] == 2, (status, o)
+assert rows(count('both')) == [[4, 4, 10]] and [e['state'] for e in json.load(open(path))['files']].count('cold') == 3
+stop(); start({**cold, **fixed, 'ARC_DELETE_ENABLED': 'true', 'ARC_COMPACTION_ENABLED': 'true'}); assert rows(count('both')) == [[4, 4, 10]]
 # '10' and '100' come before '9', and 10 and 100 after 9. A query sees texts, except when its times leave the cold file out.
 late = "v < '9' AND time >= '2023-11-15 01:00:00'"
 assert rows("SELECT count(*) FROM k.mixed WHERE v < '9'") == [[2]] and rows('SELECT count(*) FROM k.mixed WHERE ' + late) == [[0]]
 status, o = delete(late, 'mixed'); assert status == 200 and o['deleted_count'] == 0 and 'cold_not_examined' not in o, (status, o)
+# A query fails because of a value, so nothing is deleted.
+status, o = delete("CAST(v || 'x' AS INT) > 0", 'mixed'); assert status == 500 and 'Conversion Error' in o['error'], (status, o)
 # These leave out only the text. With it, '10' and '100' would not be after '9'.
-status, o = delete("v > '9' AND time >= '2023-11-15 00:00:00'", 'mixed', dry_run=True); assert status == 207 and o['deleted_count'] == 2, (status, o)
-status, o = delete("v < '9'", 'mixed'); assert status == 207 and o['deleted_count'] == 2, (status, o)
+status, o = delete("v > '9' AND time >= '2023-11-15 00:00:00'", 'mixed', dry_run=True)
+# 10, 100 and the 95 in cold storage. Its list does not say how many rows that file has, and then the file itself does.
+assert status == 200 and o['deleted_count'] == 3 and len(o['cold_deleted_files']) == 1, (status, o)
+status, o = delete("v < '9'", 'mixed'); assert status == 200 and o['deleted_count'] == 2, (status, o)
 assert sorted(rows('SELECT v FROM k.mixed')) == [['9'], ['9'], ['95']]
 # Also while the store does not answer.
 proxy.mode = 'refuse'; status, o = delete('v = 4'); assert status == 207 and o['deleted_count'] == 1, (status, o); proxy.mode = 'pass'
-for v in (4, 5): assert ask('POST', '/api/v1/write/line-protocol', 'both v=%di %d\n' % (v, 1_700_000_000_000_000_000 + v * 3_600_000_000_000), {'x-arc-database': 'k'})[0] == 204
+for v in (0, 4, 5): assert ask('POST', '/api/v1/write/line-protocol', 'both v=%di %d\n' % (v, 1_700_000_000_000_000_000 + v * 3_600_000_000_000), {'x-arc-database': 'k'})[0] == 204
 assert ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200; until('the cold rows', lambda: query(count('both'))[0] == 200); whole()
 # Retention takes old files out by what their list says, also of a table that is only there and while the store does not answer.
 assert rows('SELECT v FROM aged.t ORDER BY v') == [[0], [1], [2]]

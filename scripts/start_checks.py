@@ -279,7 +279,19 @@ UNLICENSED = '"license":{"tier":"oss","status":"unlicensed","source":"none"}'
 for auth in ["true", "false"]:
     with tempfile.TemporaryDirectory() as where:
         code, out, err = served(where, ARC_LICENSE_KEY="ARC-NO-KEY", ARC_AUTH_ENABLED=auth)
+        ok(f"the log says that the login is off when it is, auth.enabled={auth}", ("Authentication is DISABLED - all endpoints are public" in out + err) == (auth == "false"), end_of(out + err))
         ok(f"/health says that a configured license is not used, auth.enabled={auth}", code == 0 and UNLICENSED in out and "ARC-NO-KEY" not in out + err, (code, end_of(out + err)))
+
+# One line may turn the login off, and it looks at `auth.enabled` only. Who needs another one changes this check, and explains it.
+offs = []
+repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+for part in ["app", "pkg"]:
+    for folder, _, names in os.walk(os.path.join(repo, part)):
+        for name in sorted(names):
+            if name.endswith(".blood") and not name.endswith("_tests.blood"):
+                with open(os.path.join(folder, name), encoding="utf-8") as f:
+                    offs += [(name, line.strip()) for line in f if re.search(r"TokensConfig \{[^}]*\boff:|\.off = ", line)]
+ok("one line turns the login off", len(offs) == 1 and offs[0][0] == "main.blood" and "off: !start.tokens.enabled," in offs[0][1], offs)
 
 # The unit tests show that this license is good under the key made for tests. The server must trust only its own key.
 with tempfile.TemporaryDirectory() as where:

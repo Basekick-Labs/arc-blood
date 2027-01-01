@@ -1244,9 +1244,28 @@ def tls_only():
     s.stop("tls")
 
 
+def nobody_at(address, port):
+    if address == "::1" and not HAS_IPV6:
+        return True
+    try:
+        with socket.socket(socket.AF_INET6 if address == "::1" else socket.AF_INET) as s:
+            s.bind((address, port))
+        return True
+    except OSError:
+        return False
+
+
 def addresses():
     for host, wanted in (("", "46"), ("::", "46"), ("[::1]", "6"), ("127.0.0.1", "4"), ("0.0.0.0", "4"), ("localhost", "4")):
-        s = Server(host=host)
+        if not HAS_IPV6:
+            wanted = wanted.replace("6", "")
+        # A server of another part can have the same port on the other address, and would answer there.
+        for left in range(4, -1, -1):
+            s = Server(host=host)
+            if not left or all(name in wanted or nobody_at(address, s.port) for name, address in (("4", "127.0.0.1"), ("6", "::1"))):
+                break
+            s.process.terminate()
+            s.process.wait(10)
         got = ""
         for name, address in (("4", "127.0.0.1"), ("6", "::1")):
             try:
@@ -1254,8 +1273,6 @@ def addresses():
                 got += name
             except OSError:
                 pass
-        if not HAS_IPV6:
-            wanted = wanted.replace("6", "")
         ok(f"listens on {host or 'every address'}", got == wanted, got)
         for name, address in (("4", "127.0.0.1"), ("6", "::1")):
             if name in got:
