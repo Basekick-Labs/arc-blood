@@ -20,7 +20,7 @@ It rewrites the parts between the markers, and puts the full lists into `target/
 
 | # | What | What happens today | Work |
 |---|---|---|---|
-| 1 | **Restoring a backup** | `POST /api/v1/backup/restore` answers 501; Go Arc can restore the backups. 10 entries of the conformance table below wait for it | backup, [#279](https://github.com/Basekick-Labs/arc-blood/pull/279); without a route so far |
+| 1 | **Restoring `arc.db` and the configuration** from a backup | `POST /api/v1/backup/restore` restores the data. It answers 501 when the backup has one of these and the request does not turn it off; Go Arc can restore them. 4 entries of the conformance table below wait for it | backup, next |
 | 2 | **Prometheus remote write**, `POST /api/v1/write/prometheus` | 404. 7 cases are recorded, and the four metrics for it stay 0 | [on hold](on-hold.md#prometheus-remote-write) |
 | 3 | **Continuous queries by their interval** | they only run by hand, and the start says so | lifecycle, [#269](https://github.com/Basekick-Labs/arc-blood/pull/269) |
 | 4 | **Azure Blob Storage and Google Cloud Storage** for the data | the start is refused | [on hold](on-hold.md#azure-blob-storage). Azure: the storage layer is there and tested, but not in the server |
@@ -123,14 +123,8 @@ Cases that are recorded from Go Arc and do not run against the port. `delete/tim
 
 | Case | About |
 |---|---|
-| `backup/bodies` | request bodies that are refused, and an empty database |
-| `backup/restore-data` | a deleted database comes back, another one stays |
-| `backup/restore-again` | restoring what is all there changes nothing |
-| `backup/restore-unknown` | an unknown id is accepted and then fails |
 | `backup/restore-tokens` | arc.db is replaced at the next start: a revoked token works again, a later one does not |
 | `backup/restore-config` | the configuration file, with a copy of the one before |
-| `backup/restore-config-none` | without a configuration file there is none to restore, or to restore over |
-| `backup/other-engine` | a backup that the other engine made |
 | `backup/staged-by-the-other` | one engine stages arc.db, the other applies it |
 | `backup/staged-by-the-other+live` | one engine stages arc.db, the other applies it |
 | `delete/time-in-the-path` | what Go Arc does: it reads only files whose path is in the time range of the clause. Stays todo: the port reads the files that a query reads, see time-in-the-path-off |
@@ -168,7 +162,7 @@ What no case covers yet is listed in [conformance.md](spec/conformance.md).
 | POST | `/api/v1/backup` | admin | yes |
 | DELETE | `/api/v1/backup/:id` | admin | yes |
 | GET | `/api/v1/backup/:id` | admin | yes |
-| POST | `/api/v1/backup/restore` | admin | **only answers 501** |
+| POST | `/api/v1/backup/restore` | admin | yes |
 | GET | `/api/v1/backup/status` | admin | yes |
 | GET | `/api/v1/backup/targets` | admin | yes |
 | POST | `/api/v1/backup/targets/check` | admin | yes |
