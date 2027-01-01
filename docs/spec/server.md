@@ -100,7 +100,7 @@ Body ceiling: Blood refuses a `Content-Length` above 4 GiB - 1, so a larger `max
 
 Go Arc reads every body at once, so N clients with 300 MB each hold N times 300 MB, also when only one of them can be served. Here the routes of `b.share_room(id)` share `Options.room.bytes` for their bodies, and what doesn't fit is not read. The four import routes do so, see arc_import.md.
 
-- **Who counts.** A body of more than 1 MB, with its whole `Content-Length` from the start. One without a length takes the largest size that is allowed once more than 1 MB of it is here, and gives back what it did not need when it is complete. So a `Content-Length` lets more bodies in at once.
+- **Who counts.** A body of more than 1 MB, with its whole `Content-Length` from the start. One without a length takes the largest size that is allowed once more than 1 MB of it is here, and gives back what it did not need when it is complete. So a `Content-Length` lets more bodies in at once: where the largest size is above the room, those without one come in one after the other.
 - **When.** After the token, the permission of the route and the size limit, and before `100 Continue`. A caller without a valid token or without the permission gets its 401 or 403 before the body is read, and the connection closes. The check after the body stays.
 - **Order.** First come, first served: 2 MB wait behind 500 MB, else the large one might never get its place. A body above all of the room goes alone, when nobody else has a place.
 - **Until when.** The place lasts until the request has ended, or until the handler calls `req.drop_body()`.

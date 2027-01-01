@@ -626,7 +626,8 @@ def room():
         """A request with a body of `size`, of which only `sent` bytes go out."""
         c = Client(s.port)
         c.send(f"POST {path}/{ms} HTTP/1.1\r\nHost: x\r\nContent-Length: {size}\r\n{extra}\r\n".encode())
-        threading.Thread(target=push, args=(c, size if sent is None else sent), daemon=True).start()
+        c.sender = threading.Thread(target=push, args=(c, size if sent is None else sent), daemon=True)
+        c.sender.start()
         return c
 
     def push(c, count):
@@ -637,6 +638,9 @@ def room():
 
     def took(c):
         start = time.time()
+        if TLS:
+            # Python's TLS sockets are not made for two threads at once. What is refused is thrown away, so this ends.
+            c.sender.join(15)
         got = c.answer()
         c.close()
         return got[0], got[2], time.time() - start
@@ -706,11 +710,17 @@ def room():
                     c.send(b"0\r\n\r\n")
             except OSError:
                 pass
-        threading.Thread(target=go, daemon=True).start()
+        c.sender = threading.Thread(target=go, daemon=True)
+        c.sender.start()
         return c
     start = time.time()
     got = [took(c) for c in [chunked(600, 2 * mb), chunked(600, 2 * mb)]]
-    ok("two without a length do not wait for each other for ever", [g[:2] for g in got] == [(200, b"%d" % (2 * mb))] * 2 and time.time() - start < 1.1, (got, time.time() - start))
+    ok("two without a length go one after the other", [g[:2] for g in got] == [(200, b"%d" % (2 * mb))] * 2 and 1.1 < time.time() - start < 2, (got, time.time() - start))
+    first = chunked(900, 2 * mb)
+    time.sleep(0.3)
+    got = took(post(0, 2 * mb))
+    ok("one that is complete holds only its size", got[0] == 200 and got[2] < 0.5, got)
+    took(first)
     free("after chunks")
     # Every way out while the body arrives.
     c = post(0, 4 * mb, mb)
