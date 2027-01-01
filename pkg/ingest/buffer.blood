@@ -452,8 +452,13 @@ priv struct State {
     full_told: Option<u64>
     /// When trouble with the write-ahead log was last reported.
     log_told: Option<u64>
+    /// The same for rows that the log did not take.
+    unlogged_told: Option<u64>
     /// Until then nobody waits for the log, because a call to it did not answer in time.
     log_stuck_until: u64
+    /// The same for intents only. They go ahead of the queue of the log, and marks wait in it: so a long queue holds up
+    /// marks for seconds while an intent is on the disk at once.
+    intents_stuck_until: u64
     /// Set and replaced whenever a task ends, a queued one leaves room for its key, the phase
     /// changes, the last request of a sealed database leaves, or a seal ends.
     changed: std.sync.Shared<std.sync.WaitFlag>
@@ -473,7 +478,7 @@ priv fn new_state(o: BufferOptions) -> std.sync.Shared<std.sync.Mutex<State>> ne
         writing: move writing, sealed: move sealed, unclear: move unclear, told: move told,
         buffers: move buffers, due: std.BTreeMap.new(), full: std.BTreeMap.new(), queue: std.VecDeque.new(), over: move over,
         pending: Map.new(), imports: Map.new(), full_told: .None, aging: move aging, waiters: Map.new(), declaring: Declaring {}, next_id: 0, phase: .Open,
-        workers: 0, queued_running: 0, aged_running: 0, closers: 0, log_told: .None, log_stuck_until: 0,
+        workers: 0, queued_running: 0, aged_running: 0, closers: 0, log_told: .None, unlogged_told: .None, log_stuck_until: 0, intents_stuck_until: 0,
         stats: BufferStats {}, changed: std.sync.Shared.new(std.sync.WaitFlag.new()),
     })
 }
@@ -852,14 +857,16 @@ const LOG_PAUSE_NS: u64 = 30_000_000_000
 /// then a crash before they are marked stores them twice.
 priv fn note_intent(state: std.sync.Shared<std.sync.Mutex<State>>, path: str, size: u64, tokens: [wal.Token]) -> bool
     needs { wal.Wal, std.sys.Clock, std.tasks.Tasks, std.Log } {
-    if is_stuck(state) { count_unnoted(state); return false }
     let start = std.sys.Clock.now()
+    if state.with_mutex({ mut s => start < s.intents_stuck_until }) { count_unnoted(state); return false }
     let why = try {
         with_timeout(std.time.Duration { ns: LOG_WAIT_NS }) { wal.Wal.record_intent(path, size, tokens)? }
         state.with_mutex { mut s => s.stats.log_noted += 1 }
         return true
     } catch { wal.Error { text, .. } => text.clone(), std.tasks.Timeout { .. } => "no answer in time" }
-    if note_trouble(state, std.sys.Clock.now().saturating_sub(start)) {
+    let now = std.sys.Clock.now()
+    if now.saturating_sub(start) >= SLOW_NS { state.with_mutex { mut s => if now >= s.intents_stuck_until { s.intents_stuck_until = now + LOG_PAUSE_NS } } }
+    if note_trouble(state, now.saturating_sub(start)) {
         std.Log.warn("The write-ahead log has no note of a file that is being stored: a crash now stores its rows twice", [.Str("path", path), .Str("error", why)])
     }
     count_unnoted(state)
@@ -1515,7 +1522,13 @@ priv fn note_unlogged(state: std.sync.Shared<std.sync.Mutex<State>>, e: wal.Erro
         if full { s.stats.log_dropped += 1 } else { s.stats.log_errors += 1 }
         (s.stats.log_dropped, s.stats.log_errors)
     }
-    if !note_trouble(state, 0) { return }
+    let now = std.sys.Clock.now()
+    let quiet = state.with_mutex { mut s =>
+        let quiet = s.unlogged_told is .Some(at) && now - std.num.min(now, at) < TROUBLE_LOG_NS
+        if !quiet { s.unlogged_told = .Some(now) }
+        quiet
+    }
+    if quiet { return }
     let fields: Vec<std.log.Field> = [
         .Str("database", database), .Str("measurement", measurement), .Uint("rows", rows), .Str("error", e.text),
         .Uint("total_dropped", dropped), .Uint("total_errors", errors),
