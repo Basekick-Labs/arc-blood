@@ -215,6 +215,22 @@ A start completes the restore, or takes it back, only where its note is beside `
 
 While `_restore_state/arc-db` is there, no other restore begins. One with `arc.db` is refused too while an `arc.db.restoring` is there, because another server can have the same `arc.db`. It is not built for two servers that restore the same `arc.db` at the same moment: before the journal is written nothing tells their copies apart. A second server that only starts in that time removes them, and the restore is refused. `arc.db.restoring` is removed at every start, once no journal and no note is left. While an `arc.db` waits, also one that Go Arc has staged, no restore of the data begins either, or that `arc.db` would be paired with the later data.
 
+**Windows that would come twice [diff].** The `arc.db` of a backup has each continuous query as far as it was then. What it has stored since can still be there, and after the restart it would compute and store these windows again. So with `arc.db` this is checked right after the trial, before any data is copied, and once more when no query runs any more:
+
+| `mode` | Refused when a query that is turned on in the restored file writes to a table |
+|---|---|
+| `merge` | with a file that is not in the backup |
+| `replace` | with a file, in a database that the backup does not have. In the others such files are removed |
+| `append` | never: it says that rows may come twice. The log names the queries |
+
+It looks only into these tables. When one cannot be listed, `merge` and `replace` are refused for it too. Files decide, and not the times in them. A run stores its rows under the time of their group: with an interval of ten minutes and groups of an hour, the last run before the backup and the first after it both store rows of 12:00. So a table that clients write to as well is refused too, and so is one whose source rows are gone.
+
+On a server that goes on working nearly every `merge` with `arc.db` is refused for this reason. The refusal names up to five tables, the queries that write to them, one file of each, and the ways on, in this order: `restore_metadata: false` restores only the data, and the queries go on from where they are; `append` restores everything, with these rows twice; `replace` restores everything and deletes what was written since the backup. It says when `replace` would not help, or is not possible with this backup. When the request had `replace`, `append` would also double what was compacted or rewritten since, and `replace` without `arc.db` leaves a gap in the results of the queries; the refusal says both, and names `merge` with `restore_metadata: false` first, which can be refused itself when files were compacted since.
+
+Queries that are turned off in the restored file do not refuse it, and are named in the log: they would store rows twice when somebody turns them on. When continuous queries are off in the settings, all count as turned off. With `continuous_query.db_path` naming another file nothing is checked.
+
+A later mode could keep the present position of such queries instead. That would mix two databases, so somebody has to ask for it.
+
 **Until the restart [diff].** The server has the data of the backup then, and still the `arc.db` from before. Go Arc goes on as if nothing were. This port does the following, from before the exchange until the restart; after a restore that fails everything goes on.
 
 | What | Rule | Why |
@@ -255,7 +271,7 @@ If the staged file fails a check, the server does not start, and `arc.db` is unc
 
 **Another program starts first.** Go Arc applies what this port has staged, and the reverse; both were run. A version of this port from before this section ignores the file: it runs with the current `arc.db`, or with an empty one if a start was cut off just before (the table above), and the next newer one applies the restore then. What was changed in `arc.db` in between is only in `arc.db.before-restore`. So start the new version once before going back to an older one, or remove the file.
 
-**A restored `arc.db` brings back the state of that time.** Revoked tokens work again, and newer ones are gone. Continuous queries continue from their old position and can write windows again that are already there. The log says both, when the restore is accepted and when it is applied. `restore_metadata: false` leaves `arc.db` alone. `license_clock.json` is never restored.
+**A restored `arc.db` brings back the state of that time.** Revoked tokens work again, and newer ones are gone. Continuous queries continue from their old position, and with `append` they write windows again that are already there; the other modes are refused then (see above). The log says that the state is the old one when the restore has succeeded and when it is applied. `restore_metadata: false` leaves `arc.db` alone. `license_clock.json` is never restored.
 
 **`restore_config`** does nothing if the backup has no configuration file, as in Go [run]. Otherwise it is refused before anything changes if:
 
