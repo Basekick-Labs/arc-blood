@@ -106,7 +106,7 @@ try:
     there = sum(len(f) for _, _, f in os.walk(home + '/data/arc/d/many')); assert there >= FILES, there
     for n in range(1, QUERIES + 1):
         s.good('POST', '/api/v1/continuous_queries', {'name': f'q{n}', 'database': 'd', 'source_measurement': 'src', 'destination_measurement': f'out{n}', 'interval': '1h', 'is_active': True,
-               'query': "SELECT date_trunc('second', time) AS time, SUM(v) AS v FROM d.src WHERE time >= {start_time} AND time < {end_time} GROUP BY 1"})
+               'query': "SELECT date_trunc('second', time) AS time, SUM(v)::BIGINT AS v FROM d.src WHERE time >= {start_time} AND time < {end_time} GROUP BY 1"})
     s.stop()
 
     s = Server(home, 600000)
@@ -128,7 +128,7 @@ try:
     for t in threads: t.start()
     made = []
     for i in range(BACKUPS):
-        time.sleep(1.5 - time.time() % 1 - 0.5 * i / BACKUPS); made.append(s.backup())
+        time.sleep(2 - time.time() % 1 - 0.5 * (i + 0.5) / BACKUPS); made.append(s.backup())
     stop.set()
     for t in threads: t.join(90)
     assert not trouble, trouble[:3]
