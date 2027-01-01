@@ -54,7 +54,7 @@ test "a deleted database has no tables left, also when the first delete did not 
         // A delete that is refused changes nothing.
         let t = Drops.look("db")
         Queue.changed("db/a/", true)
-        assert !work_once(s, false)
+        assert !work_once(s, false) && !Drops.work() && Drops.unfinished().is_empty()
         Drops.dropped(t)
         assert !Drops.work() && there("db").ends_with(" a,b") && work_once(s, false)
         // One that gets only some of the files.
@@ -175,6 +175,7 @@ test "the next process ends a drop, and only then passes run" {
         assert iceberg.begin_drop(iceberg.Space { space: "old_x", store: .Hot, root: "/data/", dir: "old_x.db" }, .None, "o").durable
         provide { Queue.Live(std.time.millis(0), std.time.millis(300_000)) } { provide { Drops.Live(s) } {
             Drops.take_up()?
+            assert Queue.must_stop("db/a/") && !Queue.must_stop("x/a/") && !Queue.must_stop("other/a/")
             assert compare_all(s)? == 2 && work_all(s) == 1 && there("db") != "0 "
             assert work_drops() == 2 && there("db") == "0 " && iceberg.drops()?.is_empty()
             assert work_all(s) == 1 && there("db").ends_with(" a") && there("other").ends_with(" a")
@@ -237,5 +238,78 @@ test "a warehouse inside of a database gets no table after the drop" {
             let spaces = [t.space.clone() for t in iceberg.catalog_tables()?]
             assert spaces == ["x_other"] && work_all(s) == 1 && iceberg.catalog_tables()?.len() == 2
         }
+    }
+}
+
+/// The first statement that begins like this fails.
+priv layer FailsOnce(what: str, left: std.sync.Shared<std.sync.Atomic<bool>>): sql.Db needs { sql.Db } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, q: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if q.starts_with(what) && left.with({ u => u.swap(false, .SeqCst) }) { fail sql.Error.Busy }
+        sql.Db.run(tx, kind, q, params, stmt_id)?
+    }
+    ..
+}
+
+test "a catalog that is busy for a moment, and two databases at once" {
+    let at = std.sync.Shared.new_atomic(1u64)
+    defer std.sync.Shared.release_atomic(move at)
+    let (busy, stuck) = (std.sync.Shared.new_atomic(false), std.sync.Shared.new_atomic(false))
+    defer { std.sync.Shared.release_atomic(move busy); std.sync.Shared.release_atomic(move stuck) }
+    provide {
+        std.sys.MemFs, Quick(at), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, Queue.Live(std.time.millis(0), std.time.millis(300_000)), Chores.Live,
+    } { provide { FailsOnce("INSERT INTO arc_iceberg_drops", busy), Undeletable("version-hint.text", stuck) } { provide { Drops.Live(Tables {}) } {
+        iceberg.create_catalog()?
+        let s = Tables {}
+        for d in ["a", "b"] { put_file("$d/m/2026/01/01/00/x.parquet")? }
+        assert compare_all(s)? == 2 && work_all(s) == 2
+        busy.with({ u => u.store(true, .SeqCst) })
+        let t = Drops.look("a")
+        assert Drops.dropping(t) is .None && iceberg.drops()?.len() == 1
+        Drops.dropped(t)
+        // The drop of `b` does not replace that of `a`.
+        stuck.with({ u => u.store(true, .SeqCst) })
+        let t = Drops.look("b")
+        assert Drops.dropping(t) is .Some(_)
+        Drops.dropped(t)
+        assert [d.0.clone() for d in Drops.unfinished()] == ["a", "b"]
+        stuck.with({ u => u.store(false, .SeqCst) })
+        assert work_drops() == 2 && there("a") == "0 " && there("b") == "0 " && Drops.unfinished().is_empty() && iceberg.drops()?.is_empty()
+    } } }
+}
+
+/// Files with this end cannot be read.
+priv layer Unreadable(end: str): storage.Storage needs { storage.Storage } {
+    fn read(on: storage.StoreId, key: str) -> Vec<u8> fails { storage.Error } {
+        if key.ends_with(end) { fail storage.Error { kind: .Denied, text: "permission denied" } }
+        storage.Storage.read(on, key)?
+    }
+    ..
+}
+
+test "after a restart a table that was made again stays, and what cannot be read holds the end up for five tries" {
+    let at = std.sync.Shared.new_atomic(1u64)
+    defer std.sync.Shared.release_atomic(move at)
+    provide {
+        std.sys.MemFs, Quick(at), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, Chores.Live,
+    } {
+        iceberg.create_catalog()?
+        let s = Tables {}
+        for m in ["again", "gone"] { put_file("db/$m/2026/01/01/00/x.parquet")? }
+        provide { Queue.Live(std.time.millis(0), std.time.millis(300_000)) } { assert compare_all(s)? == 2 && work_all(s) == 2 }
+        let location = sql.scalar<str>("SELECT metadata_location FROM iceberg_tables WHERE table_name = 'again'", [])?
+        assert iceberg.begin_drop(s.space_of("db"), .None, "one").durable
+        // As by Go Arc, which does not know of the drop.
+        let _ = sql.exec("INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name, metadata_location) VALUES ('arc', 'arc_db', 'again', ?)", [sql.text(location)])?
+        provide { Queue.Live(std.time.millis(0), std.time.millis(300_000)) } { provide { Unreadable(".metadata.json") } { provide { Drops.Live(s) } {
+            Drops.take_up()?
+            for _ in 0..4 {
+                assert Drops.work() && !Drops.work() && Queue.must_stop("db/gone/") && Drops.unfinished().len() == 1
+                let _ = at.with({ a => a.fetch_add(MINUTE, .AcqRel) })
+            }
+            assert Drops.work() && Drops.unfinished().is_empty() && !Queue.must_stop("db/gone/") && there("db").ends_with(" again")
+        } } }
+        assert storage.Storage.list(.Hot, "arc_db.db/again/metadata/")?.len() > 0
     }
 }
