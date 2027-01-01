@@ -1,0 +1,144 @@
+namespace iceberg_export
+
+priv fn noted() -> str needs { sql.Db } fails { sql.Error } { std.text.join(["$t $ms" for (t, ms) in iceberg.missing_files()?], " ") }
+priv fn since(table: str) -> i64 needs { Queue } { for s in Queue.states() { if s.table == table { return s.missing_since_ms } }; -1 }
+/// The time of [[Quick]].
+priv const THEN: i64 = 1_798_700_406_500
+
+test "a note is there before the files go, and a pass that begins after the last one takes it away" {
+    let at = std.sync.Shared.new_atomic(1u64)
+    defer std.sync.Shared.release_atomic(move at)
+    provide {
+        std.sys.MemFs, Quick(at), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, Queue.Live(std.time.millis(0), std.time.millis(300_000)), Chores.Live,
+    } { provide { OfQueue } { provide { compaction.OpenJobs.AndPublished } {
+        iceberg.create_catalog()?
+        let s = Tables {}
+        for m in ["a", "b"] { for h in ["00", "01"] { put_file("db/$m/2026/01/01/$h/x.parquet")? } }
+        assert compare_all(s)? == 2 && work_all(s) == 2 && !work_missing()
+
+        // Nobody writes it: the caller goes on, and the next one does not wait.
+        let before = at.with({ a => a.load(.Acquire) })
+        compaction.OpenJobs.missing("db/a/")
+        let first = at.with({ a => a.load(.Acquire) }) - before
+        compaction.OpenJobs.missing("db/b/")
+        let second = at.with({ a => a.load(.Acquire) }) - before - first
+        assert first >= 1_000_000_000 && first < 2_000_000_000 && second < 500_000_000
+        assert since("db/a/") == THEN && since("db/b/") == THEN && noted()? == ""
+        assert work_missing() && work_missing() && !work_missing() && noted()? == "db/a/ $THEN db/b/ $THEN"
+
+        // A pass that runs already has a list with the files. So has one that began before they were noted again.
+        Queue.changed("db/a/", true)
+        assert Queue.take(false) == .Some("db/a/")
+        compaction.OpenJobs.missing("db/a/")
+        Queue.end("db/a/", done())
+        assert since("db/a/") == THEN && !work_missing()
+        // A failed one has published nothing.
+        Queue.changed("db/a/", true)
+        assert Queue.take(false) == .Some("db/a/")
+        Queue.end("db/a/", .Failed { why: "no" })
+        assert since("db/a/") == THEN && !work_missing()
+
+        // `db/b/` has lost a file, `db/a/` everything.
+        storage.Storage.delete(.Hot, "db/b/2026/01/01/00/x.parquet")?
+        for h in ["00", "01"] { storage.Storage.delete(.Hot, "db/a/2026/01/01/$h/x.parquet")? }
+        let _ = at.with({ a => a.fetch_add(10 * MINUTE, .AcqRel) })
+        assert compare_all(s)? == 2 && work_all(s) >= 2
+        assert since("db/b/") == 0 && work_missing() && work_missing() && !work_missing() && noted()? == ""
+    } } }
+}
+
+test "a table that is not exported gets no note" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, Queue.Live(std.time.millis(0), std.time.millis(300_000)), Chores.Live,
+    } { provide { OfQueue } { provide { compaction.OpenJobs.AndPublished } {
+        iceberg.create_catalog()?
+        assert compare_all(Tables {})? == 0
+        Queue.all_asked()
+        compaction.OpenJobs.missing("db/a/")
+        compaction.OpenJobs.missing("")
+        assert !work_missing() && Queue.states().is_empty()
+    } } }
+}
+
+test "a note outlives the process, and the first pass settles it" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, Chores.Live,
+    } {
+        iceberg.create_catalog()?
+        for t in ["db/a/", "db/gone/", "other/a/"] { iceberg.note_missing_files(t, 7)? }
+        // The first time stays.
+        iceberg.note_missing_files("db/a/", 8)?
+        put_file("db/a/2026/01/01/00/x.parquet")?
+        provide { Queue.Live(std.time.millis(0), std.time.millis(300_000)) } {
+            take_up_missing()?
+            assert since("db/a/") == 7 && since("db/gone/") == 7 && Queue.states().len() == 3 && !work_missing()
+            // The files are back, or were never away: the pass has nothing to commit the second time.
+            for round in 0..2 {
+                if round == 1 { let _ = Queue.missing("db/a/"); assert since("db/a/") > 7 }
+                let _ = compare_all(Tables {})?
+                let _ = work_all(Tables {})
+                while work_missing() {}
+                assert noted()? == "" && since("db/a/") == 0
+            }
+            assert [x.table.clone() for x in Queue.states()] == ["db/a/"]
+        }
+    }
+}
+
+test "a dropped table names nothing, and the notes of other databases stay" {
+    let at = std.sync.Shared.new_atomic(1u64)
+    defer std.sync.Shared.release_atomic(move at)
+    provide {
+        std.sys.MemFs, Quick(at), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, Queue.Live(std.time.millis(0), std.time.millis(300_000)), Chores.Live,
+    } { provide { Drops.Live(Tables {}) } {
+        iceberg.create_catalog()?
+        for t in ["db/a/", "db2/a/"] { iceberg.note_missing_files(t, 7)? }
+        take_up_missing()?
+        let t = Drops.look("db")
+        assert Drops.dropping(t) is .None
+        Drops.dropped(t)
+        assert work_drops() == 1 && since("db/a/") <= 0 && since("db2/a/") == 7
+        while work_missing() {}
+        assert noted()? == "db2/a/ 7"
+    } }
+}
+
+test "a note that cannot be written holds nobody up, and is written later" {
+    let at = std.sync.Shared.new_atomic(1u64)
+    defer std.sync.Shared.release_atomic(move at)
+    let full = std.sync.Shared.new_atomic(true)
+    defer std.sync.Shared.release_atomic(move full)
+    provide {
+        std.sys.MemFs, Quick(at), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, arc_metrics.Metrics.Live, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/data" }]), sql.sqlite.Memory,
+        compaction.OpenJobs.None, Queue.Live(std.time.millis(0), std.time.millis(300_000)), Chores.Live,
+    } { provide { CatalogFails("INSERT OR IGNORE INTO arc_iceberg_missing", full) } {
+        iceberg.create_catalog()?
+        assert !Queue.missing("db/a/") && work_missing() && !work_missing()
+        // It was tried a moment ago, and is known here already.
+        let before = at.with({ a => a.load(.Acquire) })
+        assert !Queue.missing("db/b/") && Queue.missing("db/a/") && at.with({ a => a.load(.Acquire) }) - before < 1_000_000_000
+        full.with({ f => f.store(false, .SeqCst) })
+        let _ = at.with({ a => a.fetch_add(MINUTE, .AcqRel) })
+        while work_missing() {}
+        assert noted()? == "db/a/ $THEN db/b/ $THEN"
+    } }
+}
+
+test "the task writes it while the caller waits" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, sql.sqlite.Memory, Queue.Live(std.time.millis(0), std.time.millis(300_000)),
+    } {
+        iceberg.create_catalog()?
+        scope {
+            let task = fork { run_missing() }
+            let there = Queue.missing("db/a/")
+            let rows = (try iceberg.missing_files()) is .Ok(l) && l.len() == 1
+            task.cancel()
+            assert (there, rows) == (true, true)
+        }
+    }
+}
