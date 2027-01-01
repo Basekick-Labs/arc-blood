@@ -438,9 +438,15 @@ def entries(data):
 
 def object_of(table, e): return '%s/%s-%s.parquet' % (table, e['key'][:-len('.parquet')], e['tag'])
 
+def files_of(table):
+    """The entries of one table. Its list can go at any time, with its database."""
+    try:
+        with open('%s/_arc_tiering/files/%s.json' % (DATA, table)) as f: return json.load(f)['files']
+    except FileNotFoundError: return []
+
 def moved(table, day):
     """Whether all files of this day are only in the cold store."""
-    at = time.strftime('%Y/%m/%d', time.gmtime(day * 86400)); there = [e for e in entries(DATA).get(table, {'files': []})['files'] if e['key'].startswith(at + '/')]
+    at = time.strftime('%Y/%m/%d', time.gmtime(day * 86400)); there = [e for e in files_of(table) if e['key'].startswith(at + '/')]
     return bool(there) and all(e['state'] == 'cold' for e in there) and not glob_any('%s/%s/%s/**/*.parquet' % (DATA, table, at))
 
 def push(c):
@@ -450,7 +456,8 @@ def push(c):
 
 def in_rounds():
     """Rows that have to be reached in the cold store: by deletes, by retention and by the deletion of their database. Two files for each day, because one alone is not merged, and only merged files move."""
-    c, i = Client(), 0
+    # A backup can hold files for minutes.
+    c, i, patience = Client(), 0, 600 if LONG else 90
     for _ in every(60 if LONG else 2, 5):
         i += 1; today = TODAY // DAY; name = 'drop_cold_%d' % i; days = {'e/cdel': today - 100 - i, 'oldc/m': today - 40 - i, name + '/t': today - 10}; kept_on = today - 5 - i % 20
         def put(table, where, database, day, more=''):
@@ -463,12 +470,12 @@ def in_rounds():
         end = time.time() + (1500 if LONG else 240)
         while not all(moved(t, d) for t, d in [*days.items(), ('oldc/m', kept_on)]):
             if end_all.is_set(): return
-            assert time.time() < end, ('files do not move', {t: [(e['key'], e['state'], e.get('refused')) for e in l['files']][-4:] for t, l in entries(DATA).items() if t in days}); push(c); time.sleep(5 if LONG else 1)
+            assert time.time() < end, ('files do not move', {t: [(e['key'], e['state'], e.get('refused')) for e in files_of(t)][-4:] for t in days}); push(c); time.sleep(5 if LONG else 1)
         # A table without any file gives no row at all.
         group = lambda: (c.surely('SELECT count(*), count(DISTINCT id) FROM e.cdel WHERE grp = %d' % i) or [[0, 0]])[0]
         assert group() == [80, 80], ('rows are missing after their move', i, group())
         def erase_cold(where):
-            for _ in range(60):
+            for _ in range(patience):
                 status, r = c.ask('POST', '/api/v1/delete', {'database': 'e', 'measurement': 'cdel', 'where': where, 'confirm': True}, ok=(200, 207, 503))
                 if status != 503: return status, r
                 count('cold_deletes_put_off'); time.sleep(1)
@@ -480,9 +487,9 @@ def in_rounds():
         def over():
             status, r = c.ask('POST', '/api/v1/retention/%d/execute' % policy, {'confirm': True}, ok=(200, 409, 500, 503)); done['rows_by_retention_in_cold_storage'] += r.get('cold_rows_deleted', 0)
             return status == 200 and c.surely('SELECT count(*) FROM oldc.m WHERE old')[0][0] == 0
-        until('retention in cold storage', over, 90); c.ask('DELETE', '/api/v1/retention/%d' % policy)
+        until('retention in cold storage', over, patience); c.ask('DELETE', '/api/v1/retention/%d' % policy)
         left = c.surely('SELECT count(*), count(DISTINCT id) FROM oldc.m')[0]; assert left == [80 * i, 80 * i], ('retention took other rows', left, i)
-        until('the deletion of a database', lambda: c.ask('DELETE', '/api/v1/databases/%s?confirm=true' % name, ok=(200, 409, 500, 503))[0] == 200, 90)
+        until('the deletion of a database', lambda: c.ask('DELETE', '/api/v1/databases/%s?confirm=true' % name, ok=(200, 409, 500, 503))[0] == 200, patience)
         assert name not in json.dumps(c.ask('GET', '/api/v1/databases')), name; dropped.append(name); count('cold_rounds')
 
 def read_days(token):
@@ -533,6 +540,8 @@ def together(data, to):
             with open('%s/%s' % (to, name), 'wb') as f: f.write(body)
     return to
 
+# By backup, the objects of some tables that counted when it had ended.
+cold_then = {}
 last_backup = False
 def back_up():
     global last_backup
@@ -549,6 +558,7 @@ def back_up():
             assert 'did not end in time' in s.get('error', ''), s
             continue
         backups.append((at, s['backup_id'], s)); count('backups')
+        if cold: cold_then[s['backup_id']] = {object_of('e/' + t, e) for t in ('lp', 'mp', 'csv', 'src') for e in files_of('e/' + t) if e['state'] == 'cold'}
         for _, id, _ in backups[:-2]:
             if os.path.exists(BACKUPS + '/' + id): c.close(); c.ask('DELETE', '/api/v1/backup/' + id, timeout=900)
 
@@ -779,8 +789,9 @@ def check_queries(where, copied, per_minute):
 def check_backup():
     if not backups: return
     at, id, status = backups[-1]; where = '%s/%s/data' % (BACKUPS, id); assert os.path.exists('%s/%s/manifest.json' % (BACKUPS, id)), id
-    # The files in the cold store are not in a backup. No row of these tables leaves that store, so what the backup does not have has to be there now.
-    also = lambda table: root + '/together/e/%s/**/*_daily-*.parquet' % table if cold else None
+    # The files in the cold store are not in a backup. So what it does not have has to be in those that were there when it ended, and none of them goes away.
+    for name in cold_then.get(id, ()): path = root + '/cold_then/' + name; os.makedirs(os.path.dirname(path), exist_ok=True); os.link(root + '/together/' + name, path)
+    also = lambda table: root + '/cold_then/e/%s/**/*.parquet' % table if cold else None
     for table in ('lp', 'mp', 'csv', 'src'): compare('backup ' + table, '%s/e/%s/**/*.parquet' % (where, table), table, 'answered < %f' % at, also=also(table))
     gone = [g for g, t in deleted.items() if t < at]
     still = 'grp NOT IN (%s)' % ', '.join(map(str, gone)) if gone else 'true'
@@ -951,7 +962,7 @@ def report():
     for text, n in strange.items(): wrong('in the log, %d times: %s' % (n, text))
     slow = {}
     for (route, slot), x in sorted(latencies.items()): x.sort(); slow.setdefault(route, {})[slot * 10] = {'n': len(x), 'p50_ms': round(1000 * x[len(x) // 2], 1), 'p99_ms': round(1000 * x[len(x) * 99 // 100], 1)}
-    hourly = {name: show(slope(samples, name), name) + ' an hour' for name in [*BOUNDED, 'data', 'arc_db', 'log'] if len(samples) > 8}
+    hourly = {name: show(slope(samples, name), name) + ' an hour' for name in [*BOUNDED, 'data', *['cold', 'cold_lists'] * A.cold, 'arc_db', 'log'] if len(samples) > 8}
     top = {name: show(max(s[name] for s in samples + flood_samples), name) for name in [*BOUNDED, 'children_memory'] if samples}
     result = dict(ok=not trouble, trouble=trouble, minutes=A.minutes, flood=A.flood, rate=RATE, seed=A.seed, s3=A.s3, licensed=bool(A.license), memory_limit=A.memory, compaction_memory_limit=A.compaction_memory or 'half', threads=A.threads, system=sys.platform, acknowledged=acknowledged, done=done, checks=checks, growth=hourly, highest=top, notes=notes, log=seen, errors={' '.join(map(str, k)): n for k, n in errors.items()}, latency=slow)
     with open(out + '/result.json', 'w') as f: json.dump(result, f, indent=1)
