@@ -216,6 +216,12 @@ The backup of the port leaves the warehouse out today. It has to copy the metada
 - All steps also run for a database without data (404), and with the export off, so that no old table waits for a new database of that name. A database without tables gets a record too: its first pass can be running.
 - The record has the directory, so a drop ends in the right place when `iceberg.warehouse` was changed before the restart. A second delete of the same database first tries once to end the one in the old place; what is left there stays, and the log names the place.
 
+In `pkg/iceberg_export` the service `Drops` does this for the routes, in the three calls of `lifecycle.ExportedTables`:
+- `look` blocks the passes of the database at once, and waits at most 2 seconds for one that runs. Whether it ended or not, the delete goes on.
+- `dropping` tries for half a second to write the drop down. When that fails, or a hint cannot be removed, the answer of the delete says that the tables are still there, without a path; the log has the reason.
+- `dropped` starts the rest. One task, `run_drops`, begins what could not be begun, waits for the last pass, and ends the drop. It tries again after 0.5 seconds, then after twice that each time, at most a minute. Only then may passes of the database run again, and its measurements are compared at once. This task also runs with the export off.
+- At the start of the server, before any pass, `take_up` blocks the databases of the drops in the record. Those are tried five times before what cannot be read stays.
+
 If data is left, because the delete stopped half-way, Arc still shows the database, and the next pass makes a new table from what is there. A database that is created again gets a new `table-uuid`, in a directory without old versions.
 
 Go deletes the data first **[diff]**, because without a record a pass could make the table again in between. The markers and records that Go keeps for several nodes on one bucket are not ported.
