@@ -27,7 +27,8 @@ With S3=1 the files are in SeaweedFS (scripts/fetch-seaweedfs.sh), behind a prox
 after the store has done what was asked, and one request in twenty before. The rules are the same.
 
 With COMPACT=1 compaction runs all the time while the clients write, and is killed with the server: in
-every second life while a job is open. Meanwhile a client counts: every query has to succeed, except when the store
+every second life while a job is open. A short job can be over before the kill. When that happened each time, more rounds
+follow, in which every kill waits for a job, until one has hit. None begins later than 150 s after the start. Meanwhile a client counts: every query has to succeed, except when the store
 lost its answers, and none may see a row
 twice, or fewer rows than the one before. At the end everything is compacted once more, and the rules for the rows are
 the same. No compaction may drop a row that repeats, because that would hide one that recovery stored twice.
@@ -47,6 +48,8 @@ LAST_MOMENT = 1.0
 # And one that is there without some of its hours, or that is missing while a later one is there, at most so
 # many. An older one means that a flush forgot something.
 PART_MOMENT = 0.25
+# With COMPACT, no round beyond those asked for begins later than this.
+MORE_ROUNDS = 150
 if FULL: assert shutil.disk_usage(tempfile.gettempdir()).total < 1 << 30, 'FULL=1 fills the file system of TMPDIR: use a small one'
 assert not (FULL and (S3 or COMPACT)), 'FULL=1 goes with nothing else'
 rnd = random.Random(SEED)
@@ -245,13 +248,16 @@ total = dict(requests=0, rows=0, missing=0, unanswered_stored=0, killed_starts=0
 refused, no, taken = collections.Counter(), set(), collections.Counter()
 cycles, reads, jobs = collections.Counter(), collections.Counter(), 0
 longest, slowest, most, seen, parted, oldest_part = 0.0, 0.0, 0, collections.Counter(), 0, 0.0
-for number in range(ROUNDS):
+number, begun_at = -1, time.monotonic()
+while number + 1 < ROUNDS or COMPACT and not total['kills_amid_jobs'] and time.monotonic() - begun_at < MORE_ROUNDS:
+    number += 1
     d = tempfile.mkdtemp(prefix='kill-server-')
     s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
     settings = dict(ARC_INGEST_MAX_BUFFER_SIZE=str(rnd.choice([5, 300, 50000])), ARC_INGEST_MAX_BUFFER_AGE_MS=str(rnd.choice([20, 200, 5000])))
     now = dict(round=number + 1, files=d, kills=[], **settings)
     lives = []
     for life in range(KILLS):
+        amid = COMPACT and (life % 2 or number >= ROUNDS)
         if FULL: free(d)
         start(d, port, settings)
         logs, begun = [[] for _ in range(CONNECTIONS + IMPORTS)], threading.Event()
@@ -275,13 +281,13 @@ for number in range(ROUNDS):
         if COMPACT: wait += rnd.choice([0, 1, 3]) * rnd.random()
         now['kills'].append('%.3fs' % wait)
         time.sleep(wait)
-        if COMPACT and life % 2:
+        if amid:
             # Chance alone seldom hits a job on a slow machine.
             until = time.monotonic() + 20
             while not open_jobs(d) and time.monotonic() < until: time.sleep(0.002)
-            time.sleep(rnd.choice([0, 0, 0.1]) * rnd.random())
+            if number < ROUNDS: time.sleep(rnd.choice([0, 0, 0.1]) * rnd.random())
         if COMPACT: stopping.set()
-        if rnd.random() < 0.35 and not (COMPACT and life % 2):
+        if rnd.random() < 0.35 and not amid:
             # In the middle of an end in order.
             live.send_signal(signal.SIGTERM); wait = rnd.choice([0.03, 0.3]) * rnd.random(); now['kills'].append('end+%.3fs' % wait)
             time.sleep(wait); total['killed_ends'] += live.poll() is None
@@ -395,9 +401,9 @@ if MODE == 'off': assert total['missing'] > 0, 'this test does not see lost rows
 assert MODE != 'queued' or FULL or longest < LAST_MOMENT, ('a row is missing that was answered %.3f s before the kill' % longest)
 assert len(taken) == 3, ('not every kind of write was acknowledged', dict(taken))
 assert not FULL or MODE != 'durable' or any(status == 503 for status, _ in refused), 'no write was refused, so the disk was never full'
-print('ok', MODE, ROUNDS, 'rounds', total, 'oldest missing answer %.3f s before its kill' % longest)
+print('ok', MODE, number + 1, 'rounds', total, 'oldest missing answer %.3f s before its kill' % longest)
 if MODE == 'queued' and not FULL: print('in part: %d requests, the oldest answered %.1f ms before its kill' % (parted, 1000 * oldest_part))
 print('acknowledged', dict(taken), 'recoveries', dict(seen))
 if S3: print('the proxy lost %d answers, %d of them to writes, and %d requests' % (proxy.lost, proxy.lost_writes, proxy.dropped)); assert proxy.lost_writes > 0
-if COMPACT: print('compacted files at the ends', jobs, 'cycles', dict(cycles), 'reads', dict(reads)); assert jobs > ROUNDS and reads['ok'] > 0 and total['kills_amid_jobs'] > 0
+if COMPACT: print('compacted files at the ends', jobs, 'cycles', dict(cycles), 'reads', dict(reads)); assert jobs > number + 1 and reads['ok'] > 0; assert total['kills_amid_jobs'] > 0, 'no kill fell into a compaction job'
 if FULL: print('writes again after %.2f s; most starts until the log was empty: %d; refusals' % (slowest, most), refused.most_common(12))
