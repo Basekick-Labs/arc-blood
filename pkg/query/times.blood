@@ -1,17 +1,23 @@
 namespace query
 
-// Leaving out the files whose hour or day lies outside the times that a statement asks for. The times
+// Leaving out the files whose hour or day lies outside the times that a statement asks for, and those of which the server
+// knows that none of their rows lies inside. The times
 // come from `arc_sql.Reading`, and DuckDB itself works out their values.
 
 /// Times in microseconds since 1970: from `from` on, and before `to`. `.None` is open.
 @derive(Copy, Eq, Show)
-pub struct Times { from: Option<i64> = .None, to: Option<i64> = .None }
+pub struct Times {
+    from: Option<i64> = .None
+    to: Option<i64> = .None
+    /// Whether the times of single files may count too, and not only those of their directories.
+    by_file: bool = false
+}
 
 pub const ALL_TIMES: Times = Times {}
 
 /// For each table, the times that all its uses in the statement need together. Anything unclear gives
-/// all times. A `now()` here comes before that of the statement, so as an end it does not count.
-fn times_of(conn: duckdb.Conn, tables: Vec<Table>, readings: Vec<arc_sql.Reading>, limit: duckdb.Limit, stop: || -> bool from {}) -> Vec<Times> needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+/// all times. A `now()` here comes before that of the statement, so as an end it does not count. `sql` is the statement.
+fn times_of(conn: duckdb.Conn, sql: str, tables: Vec<Table>, readings: Vec<arc_sql.Reading>, limit: duckdb.Limit, stop: || -> bool from {}) -> Vec<Times> needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
     let out: Vec<Times> = Vec.filled(tables.len(), ALL_TIMES)
     let asked: Vec<str> = []
     for r in readings { for b in r.bounds {
@@ -47,6 +53,7 @@ fn times_of(conn: duckdb.Conn, tables: Vec<Table>, readings: Vec<arc_sql.Reading
         }
         known.push(t)
     }
+    let by_file = !counts_files(sql)
     for i: u64 in 0..tables.len() {
         let all: Option<Times> = .None
         for j: u64 in 0..readings.len() {
@@ -54,9 +61,16 @@ fn times_of(conn: duckdb.Conn, tables: Vec<Table>, readings: Vec<arc_sql.Reading
         }
         // Without an anchor only the files say which columns there are, and so what a name means.
         // Without a start Go Arc leaves nothing out, and so a damaged file is reported.
-        if tables[i].anchor is .Some(_) && all is .Some(t) && t.from is .Some(_) { out[i] = t }
+        if tables[i].anchor is .Some(_) && all is .Some(t) && t.from is .Some(_) { out[i] = Times { by_file, ..t } }
     }
     out
+}
+
+/// Whether the statement can ask for the number of a file among those of the query, which depends on those that are left out. DuckDB
+/// has it in the column `file_index`, and a pattern in COLUMNS could find that.
+fn counts_files(sql: str) -> bool {
+    let text = std.text.ascii_lower_str(sql)
+    text.contains("file_index") || text.contains("columns")
 }
 
 /// The times of a query of one measurement with this condition, for [[chosen_files]]. `anchor` is its
@@ -74,7 +88,7 @@ pub fn condition_times(conn: duckdb.Conn, database: str, measurement: str, condi
             return ALL_TIMES
         },
     }
-    times_of(conn, [table], readings, limit(), stop)?[0]
+    times_of(conn, sql, [table], readings, limit(), stop)?[0]
 }
 
 /// Whether the statement is to blame, which then fails with the same error where it runs.
@@ -85,9 +99,47 @@ pub struct Chosen { pub hot: Vec<str>, pub far: Vec<compaction.ElsewhereFile> }
 
 /// The files that a query for these times reads, of all that count: their types are those of its columns,
 /// so whoever needs the same rows must read the same files. It reads all when none can hold such a row.
-pub fn chosen_files(hot: Vec<str>, far: Vec<compaction.ElsewhereFile>, prefix: str, times: Times) -> Chosen {
+pub fn chosen_files(hot: Vec<str>, far: Vec<compaction.ElsewhereFile>, prefix: str, times: Times) -> Chosen needs { Anchors } {
     let some = Chosen { hot: [key.clone() for key in hot if may_hold(key, prefix, times)], far: [f.clone() for f in far if may_hold(f.key, prefix, times)] }
-    if some.hot.is_empty() && some.far.is_empty() { Chosen { hot: hot.clone(), far: far.clone() } } else { some }
+    if some.hot.is_empty() && some.far.is_empty() { return Chosen { hot: hot.clone(), far: far.clone() } }
+    if times.by_file { some.hot = without_known(some.hot, prefix, times) }
+    some
+}
+
+/// `keys` without files of which is known that they have no row of these times. What is known differs from one moment to the next, and
+/// the answer must not: so the first file of each set of columns always stays, and with it all names and types, and their order.
+fn without_known(keys: Vec<str>, prefix: str, t: Times) -> Vec<str> needs { Anchors } {
+    // In an hour or day that lies inside the times nothing can be left out.
+    let asked: Vec<str> = [k.clone() for k in keys if is_cut(k, prefix, t)]
+    if asked.len() < 2 { return keys.clone() }
+    let names = prefix.split("/")
+    if names.len() != 3 { return keys.clone() }
+    let known = Anchors.file_times(names[0], names[1], asked)
+    if known.len() != asked.len() { return keys.clone() }
+    let first: Map<(u64, u64), str> = Map.new()
+    for i: u64 in 0..asked.len() {
+        let .Some(f) = known[i] else { continue }
+        if first.get_cloned(f.columns) is .Some(other) && other <= asked[i] { continue }
+        first.insert(f.columns, asked[i].clone())
+    }
+    let gone: Map<str, bool> = Map.new()
+    for i: u64 in 0..asked.len() {
+        let .Some(f) = known[i] else { continue }
+        if is_outside(f, t) && first.get_cloned(f.columns) != .Some(asked[i].clone()) { gone.insert(asked[i].clone(), true) }
+    }
+    [k.clone() for k in keys if !gone.contains(k)]
+}
+
+/// Whether no row of the file can have such a time. The bounds are whole microseconds, and with a file of somebody else among them DuckDB
+/// can compare nanoseconds: so one more on each side.
+fn is_outside(f: FileTimes, t: Times) -> bool {
+    t.from is .Some(first) && f.last_us < first.saturating_sub(1) || t.to is .Some(end) && f.first_us > end
+}
+
+/// Whether the file lies in an hour or day that has times inside and outside of `t`.
+fn is_cut(key: str, prefix: str, t: Times) -> bool {
+    let .Some((from, to)) = hours_of(key[prefix.len..].clone()) else { return false }
+    t.from is .Some(first) && first > from || t.to is .Some(end) && end < to
 }
 
 /// The shortest times that hold both.
