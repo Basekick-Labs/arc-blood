@@ -205,9 +205,10 @@ def types_from_cold(server, table):
     print('ok: a decimal column stays one when only the cold store has it', flush=True)
 
 def kills(a):
-    tables = ['k1', 'k2', 'k3']; fill(a, tables + ['types']); watch = Watch(a, tables); hits, middle = 0, 0
+    tables = ['k1', 'k2', 'k3']; fill(a, tables + ['types']); watch = Watch(a, tables); rounds, hits, middle = 0, 0, 0
     for round in range(60):
         if not a.hot(): break
+        rounds += 1
         seen, at, after, killed = [0], random.randint(1, 9), random.random() < 0.5, []
         def plan(line):
             # The mark of the owner is written all the time, and often before the first move. A few kills are for it.
@@ -225,7 +226,7 @@ def kills(a):
     assert hits >= 8 and middle >= 3, (hits, middle)
     status, text = a.migrate(); assert status == 200, text
     audit(a, tables + ['types'], 'kill')
-    watch.end('%d kills at a request, %d of them with a move half done' % (hits, middle)); types_from_cold(a, 'types'); return a
+    watch.end('%d kills, %d of them right at a request; %d left a move half done' % (rounds, hits, middle)); types_from_cold(a, 'types'); return a
 
 def loses(a):
     tables = ['l1', 'l2', 'l3']; fill_beside(a, tables); watch = Watch(a, tables); done = {}
