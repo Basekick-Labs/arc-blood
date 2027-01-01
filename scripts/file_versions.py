@@ -51,7 +51,10 @@ class Proxy:
                 asked = await self.message(r); method, path = asked.split(b' ', 2)[:2]; self.seen.append((method.decode(), path.decode(), b'\nuser-agent: duckdb/' in asked.lower()))
                 refuse = self.before and self.before(path.decode())
                 if refuse == 'close': return
-                if refuse: w.write(b'HTTP/1.1 %d No\r\nContent-Length: 0\r\n\r\n' % refuse); await w.drain(); continue
+                if refuse:
+                    # As S3 does it: the text names the bucket and the key.
+                    text = b'' if method == b'HEAD' else b'<Error><Code>Refused</Code><Message>No</Message><BucketName>versions</BucketName><Key>' + path + b'</Key><Resource>' + path + b'</Resource></Error>'
+                    w.write(b'HTTP/1.1 %d No\r\nContent-Type: application/xml\r\nContent-Length: %d\r\n\r\n%b' % (refuse, len(text), text)); await w.drain(); continue
                 up.write(asked); await up.drain(); w.write(await self.message(ur, method == b'HEAD')); await w.drain()
         except (asyncio.IncompleteReadError, OSError): pass
         finally:
