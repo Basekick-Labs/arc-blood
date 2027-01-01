@@ -427,7 +427,7 @@ There is no comparison with a running Go Arc, because it needs a license.
 | query.file_time_pruning / _margin_seconds | true / 300 (values under 1 s are raised to 1 s) |
 | query.stable_schema / _bootstrap / _bootstrap_max_files | true / true / 500 |
 | query.empty_range_anchor_scan | false |
-| query.enable_s3_cache / s3_cache_size / s3_cache_ttl_seconds | false / 128MB / 3600 |
+| query.enable_s3_cache / s3_cache_size / s3_cache_ttl_seconds | false / 128MB / 3600. Without effect in the port, and the start says so **[diff]**. Go Arc loads the extension `cache_httpfs` for it, which it downloads, and goes on without it when that fails. Here `database.external_file_cache` does the work. It has no limit of its own in size or time: `database.memory_limit` bounds it |
 | query.fresh_flush_enabled / _min_interval_ms / _max_waiters | false / 5000 / 64 (max 1024) |
 | server.max_payload_size | 1GB |
 
