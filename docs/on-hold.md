@@ -127,6 +127,8 @@ The store goes behind `remote_storage.Objects` like Azure. There is no official 
 
 ## Backups to object stores and named targets
 
+On hold by decision of 2026-12-31. It is to be taken up again if this port, which is an experiment, is a success.
+
 With `backup.enabled` (the default), `backup.default_target`, `backup.target_names` and a section `[backup.targets.<name>]` in the file stop the start. Variables `ARC_BACKUP_TARGETS_<NAME>_*` alone are not noticed. [spec/backup.md](spec/backup.md) describes what exists. Two things are separate work and not on hold, and change the same package: data on S3 as the **source** ([#275](https://github.com/Basekick-Labs/arc-blood/pull/275)) and the restore ([#279](https://github.com/Basekick-Labs/arc-blood/pull/279)).
 
 A target is a named destination. Without targets there is one destination without a name, `backup.local_path`, and its files and answers must not change.
@@ -153,6 +155,8 @@ A target is a named destination. Without targets there is one destination withou
 **First step:** read and check the settings. The branch `hold/backup-target` (commit af0fccb7, from main at b45cd9ba, not kept up to date) has one unfinished commit that reads them. It checks the names but not the values. It also takes out the refusal of `[backup.targets.<name>]` while nothing uses the settings, so a server built from it would ignore them: put that refusal back first, then write the checks. The refusals of the other two keys are still there. Then replace the constant `STORE` in `pkg/backup/catalog.blood` by a list of destinations with one entry, without a change in behaviour. Nothing of Go Arc is recorded for named targets; `conformance/cases/backup.toml` has only the destination without a name.
 
 ## Prometheus remote write
+
+On hold by decision of 2026-12-31. It is to be taken up again if this port, which is an experiment, is a success.
 
 `POST /api/v1/write/prometheus` answers 404. It is version 1.0 of the protocol. The seven cases of Go Arc in `conformance/cases/prometheus.toml` have the status `todo`; `docs/spec/conformance.md` says what they do not cover. The four metrics `arc_prometheus_remote_write_*` exist and stay 0. The answers are in `conformance/golden/prometheus/`, so nothing has to be recorded again. There is no code; the plan is below.
 
