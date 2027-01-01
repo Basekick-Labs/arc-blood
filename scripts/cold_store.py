@@ -235,7 +235,9 @@ for more, files_left in (('77', 1), (v, 0)):
 # The delete's own name for an object would make these take out what a query leaves out.
 for where in ("v < 5 AND filename <> 'x'", 'v < 5 AND "FileName" IS NOT NULL'):
     status, o = delete(where); assert status == 400 and 'cannot use filename while' in o['error'], (where, status, o)
+    proxy.mode = 'refuse'; status, o = delete(where); proxy.mode = 'pass'; assert status == 400, (where, status, o)
 whole()
+until('the cold rows', lambda: query(count('both'))[0] == 200); whole()
 # What other queries have in memory stays there: a delete that looks at every file costs them nothing.
 whole(); status, o = delete('v < 5', dry_run=True); assert status == 200 and len(o['cold_deleted_files']) == 4 and asked(whole) == [], (status, o)
 shutil.rmtree(made); print('ok: a delete looks at the objects as they are now')
