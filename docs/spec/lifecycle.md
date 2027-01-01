@@ -108,6 +108,7 @@ A database exists if `<db>/.arc-database` exists or it holds at least one file (
 DELETE order (1068): 403 `Delete operations are disabled. Set delete.enabled=true in arc.toml to enable.`; name check; 400 `Confirmation required. Add ?confirm=true to delete the database.` (only the exact text `true`: `TRUE` fails); 403 `Cannot delete reserved database '_schema'`; 404. [run] Then:
 
 1. Flush the ingest buffer for the database. Failure: 503, `Retry-After: 30`, `database deletion rejected: <err>; retry shortly`.
+   **Difference:** on an object store the port then ends the open uploads to the database, so that none of them finishes later. Failure: the same 503, and nothing is deleted.
 2. Delete all files (batch, then one by one), then staged partial uploads. Time limit 30 s x (files + 2).
 3. Only if nothing failed: drop the `_schema/<db>` anchors and the buffer's memory of the database, delete the marker, remove empty directories bottom-up (also `_schema/<db>` and `_compaction_state/<tier>/<db>`), clear query caches.
 4. 200 `{"cold_files_deleted":0,"files_deleted":2,"hot_files_deleted":1,"message":"Database 'demo' deleted successfully"}`. [run]
@@ -197,16 +198,16 @@ A file too wide for the shared memory limit goes to a private one-thread DuckDB 
 
 **Differences** of the port (`pkg/lifecycle/delete_request.blood`, `delete_scan.blood`):
 
-- A delete concerns exactly the rows that a query with the same condition returns. So the port plans the condition as a query of the measurement (`query.over_files`) and runs one statement over the whole table: with the schema anchor, each column with the type it has in the table, NULL where a file lacks it, the measurement's name as a qualifier, and a bare time word (`current_date` and so on) as a column if the table has one.
+- A delete concerns exactly the rows that a query with the same condition returns. So the port plans the condition as a query of the measurement (`query.over_files`) and runs one statement over the files of that query: with the schema anchor, each column with the type it has in the table, NULL where a file lacks it, the measurement's name as a qualifier, and a bare time word (`current_date` and so on) as a column if the table has one.
   - A clause that fits single files but not the table is a 400. One that fits neither matches nothing, as in 4.2.
   - A measurement whose name no query can use, such as `café` or `a..b`, is a 400. A clause that a query could not have (one with `read_parquet` in it, also in a text), or that reads another measurement, a file or a setting, is a 400. Functions such as `range(3)` and lists of values are fine.
   - A table with a real column named `filename` or `file_row_number` is a 400: DuckDB uses these names to say where a row is. So is a clause with `file_index`, unless the table has such a column: the number of a file is another one in each statement.
   - A file whose name starts with a dot, or which no key can address, stops the delete when it ends with `.parquet`: queries read it. Go leaves it out.
   - A file named `.PARQUET` in capitals is left out, because queries do not read it. Go deletes from it.
-- It does not leave out files by the time in their path (`delete.time_pruning`). When it is set to `true`, the start says that it has no effect. With `true`, the default, the port reads files that Go skips, so that:
-  - a broken file outside the time range stops the delete here, and not in Go;
-  - a row in the range counts although its file is in the directory of another time;
-  - a column that only skipped files have still counts as known, so `extra IS NULL AND time < ...` matches here, and nothing in Go.
+- It reads the files that a query with the same WHERE reads, chosen once by the same function (`query.chosen_files`) for the count and the removal. That is every file of the table, or with a schema anchor and a lower time bound those whose directory can hold such a time. The files that are read decide the type of a column that has several, and so which rows match. `delete.time_pruning` does not matter, and when it is set to `true`, the start says that it has no effect. Go's own choice is another one, so that:
+  - without a lower bound or an anchor, a broken file outside the time range stops the delete here, and not in Go;
+  - also then, a row in the range counts although its file is in the directory of another time. With both, such a row is left alone, because the query does not return it;
+  - a column that only files outside the range have still counts as known when the anchor has it, so `extra IS NULL AND time < ...` matches here, and nothing in Go.
 - A directory whose name is not UTF-8 stops the delete.
 - A running count ends at once when the client leaves, but at a stop of the server only when the time for running requests is over.
 - Letters outside of ASCII next to a keyword: Go refuses `xſet = 1`, because its patterns read `ſ` as `s`, and the port refuses `set` followed by the Kelvin sign. DuckDB reads each as one ordinary name.
@@ -220,7 +221,7 @@ The rows removed are exactly those that a query with the same condition returns,
 
 1. End the jobs of an earlier compaction or delete of the measurement, waiting up to 30 s for queries that still read their files. Then lock its files. When a job is there now, because it ran until the lock was free, unlock them and do this once more in what is left of the 30 s. When a job is left or the lock is taken: 503 with `Retry-After`.
 2. Store the rows of the database that are in the buffer. **A delete covers every row whose write was answered before the delete arrived.** A row written meanwhile may stay. When they cannot be stored within 30 s, or a crash could still bring them back from the write-ahead log: 503, and nothing is deleted.
-3. Count over all files, and check the limits. Then find the rows once more, in one statement, on a DuckDB instance of its own with half of the memory. The limit counts these rows too. Until here no file has changed.
+3. Count over the files that a query with this clause reads, and check the limits. Then find the rows once more, in one statement, on a DuckDB instance of its own with half of the memory. The limit counts these rows too. Until here no file has changed.
 4. Delete the files in which every row matches, all at once for queries. That waits up to 1 s for queries that read them. When one still does, these files are replaced like the others.
 5. For each other file with such rows: write the others to `compaction.temp_directory`, in their order and with the column types of that file, and let compaction put the new file in the place of the old one (`docs/spec/compaction.md`). Its name is `<name without _rewrite_N>_rewrite_<N>.parquet`, where N is the time in ns, and always higher than the last one.
 6. Remove the old files, now if no query reads them, or else in the background. Queries leave them out from the moment the new file counts.
@@ -376,7 +377,7 @@ Keep these gates. Both schedulers need a valid licence, at startup and again on 
 - An update or delete ends a scheduled run that goes on, unless its window counts already: then its rows are published. The answer of an update comes after that, the answer of a delete does not wait. While the run waits for files of the destination, it looks every 5 seconds whether it should end. A run by hand goes on. An update also begins the interval anew. A query whose interval cannot be read has no job, and the log says so.
 - A reload reads the queries again and begins all intervals anew. It is needed only when the SQLite file was changed by something else. When the file cannot be read, the jobs stay as they are and the answer is a 500.
 - When the queries cannot be read at the start, `running` is false and the scheduler tries again every 10 seconds. Go starts without a scheduler then.
-- When a scheduled run is refused for now (the server takes no writes, the files are changing or in use) or cancelled, it has no row in the history, and the next one covers its window. The log says it once for the same reason. A run that fails has a row and a line in the log each time.
+- When a scheduled run is refused for now (the server takes no writes, the files are changing or in use) or cancelled, it has no row in the history, and the next one covers its window. During a restore it is due again after a minute, or after its interval if that is shorter: see section 5 of [backup.md](backup.md). The log says it once for the same reason. A run that fails has a row and a line in the log each time.
 - A schedule that cannot be read is an error in the log, and the server starts without the scheduler, as in Go. `@daily` and the like cannot be read.
 - The clock is looked at twice a second, so a cycle also starts when the machine slept through its time. When the clock is set back by more than a minute, the next time is computed again; a smaller step repeats nothing.
 - The license is checked again before each policy, as in Go. A trigger that the stop of the server ends gets 503, as a single run does. The text after `Retention trigger failed: ` is that of the execute route, so it differs from Go's in its wording.

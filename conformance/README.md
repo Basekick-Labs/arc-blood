@@ -41,7 +41,7 @@ A `[[metadata]]` entry there allows one more entry in the metadata of a Parquet 
 
 On disk there are three more. A file that a row delete wrote again has mode 600, like every other data file, and 644 in Go Arc. The empty directories below `_delete_retired/` and `_compaction_state/` are not compared, because Go Arc and the port note unfinished deletes in different places; a file in them is compared. And the storage root can hold `.compaction-jobs.lock` and `.compaction-jobs-held.lock`, which Go Arc does not have. With them a server notices a compaction job that an earlier server left running (`docs/spec/compaction.md`, section 5.1). The check skips these two names there, and only while the files are empty.
 
-`delete/time-in-the-path` stays `todo` for good. Go Arc leaves out files whose path is outside the time range of a delete, and so misses rows that lie under another time. The port reads every file and deletes exactly the rows that match (`docs/spec/lifecycle.md`, section 4).
+`delete/time-in-the-path` stays `todo` for good. Go Arc leaves out files whose path is outside the time range of a delete, and so misses rows that lie under another time. The port reads the files that a query with the same clause reads and deletes exactly the rows that it returns (`docs/spec/lifecycle.md`, section 4).
 
 ## Cases
 
