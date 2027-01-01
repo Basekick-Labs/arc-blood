@@ -198,9 +198,10 @@ A Parquet file is read by DuckDB, in an instance that only imports use:
   that are text or not. Of other text it takes the lengths, and no more than 2,048 rows of text can be read at once: the limits of
   section 5 are checked for each chunk. Before it, a query looks at the lengths of the texts whose values it takes, if there are any.
   Go Arc's first pass reads only the columns that it looks at, so a file with damage in another one is imported in part there. **[diff]**
-- When a file has several faults, the first in the order of the rows is told; large text among those whose values are taken comes first.
-- While a chunk is checked or written, DuckDB makes the next one. So its thread and that of the import work at the same time. The rows stay in order, and
-  DuckDB holds no more than one chunk.
+- When a file has several faults, the one in the first chunk of rows is told, about: text that is too large comes before other faults of its chunk, and
+  damage before the faults of up to two chunks in front of it. Large text among the texts whose values are taken comes before all.
+- While a chunk is checked or written, DuckDB makes the next ones. So its thread and that of the import work at the same time. The rows stay in order, and
+  DuckDB holds up to two chunks beside the one in work. A chunk has at most 2,048 rows, and ends with its row group.
 - The number of rows in each pass must be the number in the footer.
 - Statements have only the path that the port made and the positions of the columns, no name from the file.
 
@@ -254,7 +255,7 @@ holds binary values, and a spelling of a measurement that the storage cannot tak
 - A fractional time beyond the range of 64-bit microseconds is stored as the nearest end of it.
 - TLE: a measurement whose name the storage cannot take beside a stored one is refused with 400 and the reason alone.
 - A batch that the log refuses gets no `X-Arc-Ingest-Refused`. An import that is refused at its start has it, for the same reasons as other writes: `buffer_full`, `wal_disk`, `storage_disk`.
-- Parquet: these are refused before a row is written: a value larger than 32 MB (400); blocks of 2,048 rows that hold more than 128 MB, or than an import may use if that is less, but at least 32 MB (413), where a number counts 8 bytes and a UUID 36; a footer over 32 MB, or more than 200,000 column chunks (413); a page, a dictionary or a number of columns that needs more memory than an import may use (413; 503 with `Retry-After: 5` while another import runs); more than an hour for one reading (413).
+- Parquet: these are refused before a row is written: a value larger than 32 MB (400); up to 2,048 rows in a row that hold more than 128 MB, or than an import may use if that is less, but at least 32 MB (413), where a number counts 8 bytes and a UUID 36; a footer over 32 MB, or more than 200,000 column chunks (413); a page, a dictionary or a number of columns that needs more memory than an import may use (413; 503 with `Retry-After: 5` while another import runs); more than an hour for one reading (413).
 - Parquet: unsigned integers above 2^63-1 (400), and timestamps that microseconds can't hold (422, or 400 for nanoseconds with a zone), are refused, and so is text that is not valid UTF-8 (422).
 - Parquet: large text, text with a dictionary and durations are accepted. Nested types are named without what they hold: `list`, `map`, `struct`.
 - **Decimals**: `ingest.decimal_columns` counts for every format, and so does a column that is stored as DECIMAL without a setting. Every value is checked before the first row is written.
