@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.join(HERE, '..', 'conformance'))
 options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 options.add_argument('bin', nargs='?'); options.add_argument('--minutes', type=float, default=1); options.add_argument('--flood', type=float, default=0, metavar='MINUTES')
 options.add_argument('--rate', type=int, default=0, help='rows in a second; 2000, or 400 in a run of less than 30 minutes'); options.add_argument('--s3', action='store_true'); options.add_argument('--license'); options.add_argument('--out')
-options.add_argument('--seed', type=int, default=1); options.add_argument('--memory', default='2GB', help='of DuckDB; compaction gets half'); options.add_argument('--threads', type=int, default=4)
+options.add_argument('--seed', type=int, default=1); options.add_argument('--memory', default='2GB', help='of DuckDB; compaction gets half'); options.add_argument('--compaction-memory', help='another limit for compaction'); options.add_argument('--threads', type=int, default=4)
 options.add_argument('--buffered', default='auto', help='ingest.max_buffered_bytes'); options.add_argument('--selftest', action='store_true')
 A = options.parse_args()
 LONG, MB, DAY = A.minutes >= 30, 1 << 20, 86_400_000_000
@@ -190,7 +190,7 @@ def settings():
     e = {k: v for k, v in os.environ.items() if not k.startswith(('ARC_', 'AWS_'))}
     e.update(HOME=root, ARC_TELEMETRY_ENABLED='false', ARC_SERVER_HOST='127.0.0.1', ARC_SERVER_PORT=str(port), ARC_SERVER_WRITE_TIMEOUT='300', ARC_LOG_FORMAT='json', ARC_AUTH_ENABLED='true', ARC_AUTH_BOOTSTRAP_TOKEN=ADMIN,
         ARC_AUTH_DB_PATH=DB, ARC_RETENTION_DB_PATH=DB, ARC_CONTINUOUS_QUERY_DB_PATH=DB, ARC_STORAGE_LOCAL_PATH=DATA, ARC_BACKUP_LOCAL_PATH=BACKUPS, ARC_DATABASE_TEMP_DIRECTORY=SPILL,
-        ARC_DATABASE_MEMORY_LIMIT=A.memory, ARC_DATABASE_THREAD_COUNT=str(A.threads), ARC_COMPACTION_MEMORY_LIMIT='%dMB' % (int(re.match(r'\d+', A.memory)[0]) * (512 if 'GB' in A.memory else 1) // (1 if 'GB' in A.memory else 2)),
+        ARC_DATABASE_MEMORY_LIMIT=A.memory, ARC_DATABASE_THREAD_COUNT=str(A.threads), ARC_COMPACTION_MEMORY_LIMIT=A.compaction_memory or '%dMB' % (int(re.match(r'\d+', A.memory)[0]) * (512 if 'GB' in A.memory else 1) // (1 if 'GB' in A.memory else 2)),
         ARC_COMPACTION_THREADS=str(max(1, A.threads // 2)), ARC_COMPACTION_TEMP_DIRECTORY=JOBS, ARC_COMPACTION_HOURLY_SCHEDULE='* * * * *', ARC_COMPACTION_DAILY_SCHEDULE='* * * * *',
         ARC_COMPACTION_HOURLY_MIN_AGE_HOURS='1', ARC_COMPACTION_DAILY_MIN_AGE_HOURS='1', ARC_COMPACTION_HOURLY_MIN_FILES='2', ARC_COMPACTION_DAILY_MIN_FILES='2', ARC_COMPACTION_DAILY_SKIP_FILE_AGE_CHECK_DAYS='1',
         ARC_WAL_ENABLED='true', ARC_WAL_DIRECTORY=WAL, ARC_WAL_ACK_MODE='durable', ARC_WAL_MAX_SIZE_MB='16', ARC_INGEST_MAX_BUFFERED_BYTES=A.buffered, ARC_INGEST_MAX_BUFFER_AGE_MS='5000' if LONG else '1000',
@@ -495,13 +495,26 @@ def sample(broker):
         s['arc_db'], s['arc_db_wal'], s['log'] = file_size(DB), file_size(DB + '-wal'), file_size(LOG)
         s['broker_memory'] = sizes(broker.p.pid)[0]; s['store_memory'] = sizes(store.proc.pid)[0] if store else 0
         text = c.raw('GET', '/metrics')[1].decode()
-        for name in ('arc_buffer_memory_pressure', 'arc_buffer_records_buffered_total', 'arc_buffer_records_written_total'): s[name] = float((re.search('^%s (.*)$' % name, text, re.M) or [0, 0])[1])
+        for name in ('arc_buffer_memory_pressure', 'arc_buffer_bytes_buffered', 'arc_buffer_records_buffered_total', 'arc_buffer_records_written_total'): s[name] = float((re.search('^%s (.*)$' % name, text, re.M) or [0, 0])[1])
         if fields is None: fields = csv.DictWriter(f, list(s)); fields.writeheader()
         fields.writerow(s); f.flush(); (samples if phase == 'calm' else flood_samples).append(s); taken += 1
         if shutil.disk_usage(root).free < LEAST_FREE: wrong('less than 20 GB of disk are free')
         if live.poll() is not None: wrong('the server ended by itself with', live.returncode)
         if taken % (30 if LONG else 10) == 0:
             print('%6.1f min  %d rows  %s  %d files open  %d threads  data %s in %d files  %s' % (s['at'] / 60, s['rows'], show(s['memory'], 'memory'), s['files_open'], s['threads'], show(s['data'], ''), s['data_files'], dict(done)), flush=True)
+
+def look_into_memory():
+    """What the memory consists of, for whoever has to find out why it grows: DuckDB's own account, which clients may
+    only read from a server that was built for that (`duckdb_memory` in pkg/arc_sql/parsed.blood), and the map of the process from macOS."""
+    c = Client()
+    for i, _ in enumerate(every(300 if LONG else 30, 300 if LONG else 20)):
+        at = int(time.time() - began)
+        status, r = c.ask('POST', '/api/v1/query', {'sql': 'SELECT tag, memory_usage_bytes, temporary_storage_bytes FROM duckdb_memory()'}, ok=(200, 400, 403, 429, 500, 503))
+        with open(out + '/memory.txt', 'a') as f:
+            f.write('==== after %d s\nDuckDB: %s %s\n' % (at, status, json.dumps(r)[:4000])); f.flush()
+            # It stops the process for a moment.
+            if sys.platform == 'darwin' and i % 6 == 0:
+                with contextlib.suppress(subprocess.TimeoutExpired): subprocess.run(['vmmap', '--summary', str(live.pid)], stdout=f, stderr=subprocess.STDOUT, timeout=60)
 
 # ---------------------------------------------------------------- the log
 
@@ -683,7 +696,7 @@ def main():
     writers = [part(write, line_protocol, 'lp', 1, RATE // 4), part(write, lambda *a: line_protocol(*a, zipped=True), 'lp', 2, RATE // 8), part(write, columns, 'mp', 1, RATE // 4), part(write, columns, 'mp', 3, RATE // 8),
         part(write, table_of_text, 'csv', 5, RATE // 8), part(write_source), part(publish, broker), part(write_old), part(write_and_delete), part(make_and_drop), part(back_up), part(read_recent, tokens['reader']), part(read_last, tokens['reader'])]
     writers.append(part(read_limited, tokens['limited']) if A.license else part(by_hand, policy, queries))
-    watchers = [part(sample, broker), part(watch_queries, queries)]
+    watchers = [part(sample, broker), part(look_into_memory), part(watch_queries, queries)]
     slow_end.wait(A.minutes * 60); slow_end.set()
     for t in writers: t.join(1900); assert not t.is_alive(), ('this does not end', t.name)
     assert not trouble, 'see above'
@@ -695,9 +708,6 @@ def main():
         runs = [x for x in c.ask('GET', '/api/v1/retention/%d/executions?limit=1000' % policy)['executions'] if x['status'] == 'completed']
         done['retention_by_the_schedule'], done['rows_by_scheduled_retention'] = len(runs), sum(x['deleted_count'] or 0 for x in runs)
         check_audit(c)
-    if LONG and sys.platform == 'darwin':
-        # What the memory consists of, for whoever has to find out why it grew.
-        with open(out + '/memory.txt', 'w') as f, contextlib.suppress(subprocess.TimeoutExpired): subprocess.run(['vmmap', '--summary', str(live.pid)], stdout=f, stderr=subprocess.STDOUT, timeout=120)
     if A.flood:
         phase, flood_began = 'flood', time.time()
         print('full speed for %.1f minutes' % A.flood, flush=True); crowd = [part(flood, None) for _ in range(6)]
@@ -776,7 +786,7 @@ def report():
     for (route, slot), x in sorted(latencies.items()): x.sort(); slow.setdefault(route, {})[slot * 10] = {'n': len(x), 'p50_ms': round(1000 * x[len(x) // 2], 1), 'p99_ms': round(1000 * x[len(x) * 99 // 100], 1)}
     hourly = {name: show(slope(samples, name), name) + ' an hour' for name in [*BOUNDED, 'data', 'arc_db', 'log'] if len(samples) > 8}
     top = {name: show(max(s[name] for s in samples + flood_samples), name) for name in [*BOUNDED, 'children_memory'] if samples}
-    result = dict(ok=not trouble, trouble=trouble, minutes=A.minutes, flood=A.flood, rate=RATE, seed=A.seed, s3=A.s3, licensed=bool(A.license), memory_limit=A.memory, threads=A.threads, system=sys.platform, acknowledged=acknowledged, done=done, checks=checks, growth=hourly, highest=top, notes=notes, log=seen, errors={' '.join(map(str, k)): n for k, n in errors.items()}, latency=slow)
+    result = dict(ok=not trouble, trouble=trouble, minutes=A.minutes, flood=A.flood, rate=RATE, seed=A.seed, s3=A.s3, licensed=bool(A.license), memory_limit=A.memory, compaction_memory_limit=A.compaction_memory or 'half', threads=A.threads, system=sys.platform, acknowledged=acknowledged, done=done, checks=checks, growth=hourly, highest=top, notes=notes, log=seen, errors={' '.join(map(str, k)): n for k, n in errors.items()}, latency=slow)
     with open(out + '/result.json', 'w') as f: json.dump(result, f, indent=1)
     if os.path.exists(LOG) and A.out: shutil.copy(LOG, out + '/server.log')
     print(json.dumps({k: result[k] for k in ('acknowledged', 'done', 'growth', 'highest', 'notes', 'log', 'errors')}, indent=1))
