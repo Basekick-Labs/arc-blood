@@ -1,0 +1,251 @@
+/// `arc.db` of a backup is not exchanged in a running server: it waits beside the real one, and the next start puts it in its place before
+/// anybody opens `arc.db`. The names and the order are Go Arc's, so each can apply what the other has staged.
+namespace backup
+
+const STAGED_SUFFIX: str = ".pending-restore"
+/// The database from before, one generation.
+const BEFORE_SUFFIX: str = ".before-restore"
+/// It is there from right before the current database moves aside until the restored one is in its place. Without it nobody could tell, when
+/// `arc.db` is missing or new, whether that is because of a start that was cut off.
+const BEGUN_SUFFIX: str = ".restore-begun"
+/// A database that another program made while this one was aside.
+const BETWEEN_SUFFIX: str = ".made-in-between"
+/// A log whose database is not known.
+const ORPHAN_SUFFIX: str = ".left-over"
+/// Go Arc reads this file beside `arc.db`: the list of files in cold storage may have gaps.
+const MARKER_SUFFIX: str = ".cold-metadata-unverified"
+priv const MARKER_TEXT: str = "tier metadata was restored from a backup\n"
+/// SQLite's own files beside a database.
+priv const SIDECARS: [str; 3] = ["-wal", "-shm", "-journal"]
+priv const HEADER: str = "SQLite format 3\0"
+priv const SMALLEST: u64 = 512
+/// How long another program may have `arc.db` open, as a server that is still ending.
+priv const WAIT_MS: u64 = 30_000
+
+/// Why the staged database is not applied. `arc.db` is as it was, or moved aside completely: then the next start goes on.
+pub struct NotApplied { pub text: str }
+
+pub struct StagedDb {
+    pub path: str
+    /// Tokens that are members of a team.
+    pub members: i64 = 0
+    /// What to do to start without it.
+    pub way_back: str = ""
+    /// Those that work with it, or `.None` when that cannot be told.
+    tokens: Option<Vec<TokenRow>> = .None
+}
+
+priv fn not_applied(what: str, e: std.sys.IoError) -> NotApplied { NotApplied { text: "$what: ${e.path}: ${e.kind.message()}" } }
+
+/// Where a staged database is. `configured` is `auth.db_path`, and `real` the file it leads to: Go Arc stages beside the link and this port beside the file.
+pub fn staged_path_of(configured: str, real: str) -> Option<str> needs { std.sys.Fs } fails { NotApplied } {
+    let found: Option<str> = .None
+    let places: Vec<str> = ["$real$STAGED_SUFFIX"]
+    if configured != real { places.push("$configured$STAGED_SUFFIX") }
+    for path in places {
+        let kind = kind_of(path) catch { e => fail not_applied("It cannot be told whether a restored database waits", e) }
+        if kind is .None { continue }
+        if kind != .Some(.File) { fail NotApplied { text: "$path is not a file. ${way_back(path, real)}" } }
+        // Another name of the same directory.
+        if found is .Some(first) && !(is_same_file(first, path) catch { e => fail not_applied("It cannot be told whether a restored database waits", e) }) {
+            fail NotApplied { text: "two restored databases wait, $first and $path. Remove the one that is not wanted" }
+        }
+        if found is .None { found = .Some(path.clone()) }
+    }
+    found
+}
+
+/// What to do to go on without the restored database at `path`. After a start that was cut off, the current one can be aside.
+fn way_back(path: str, real: str) -> str needs { std.sys.Fs } {
+    let before = "$real$BEFORE_SUFFIX"
+    let aside = (try kind_of(before)) is .Ok(.Some(_)) && ((try kind_of(real)) is .Ok(.None) || (try kind_of("$real$BEGUN_SUFFIX")) is .Ok(.Some(_)))
+    if aside { return "An earlier start was cut off, and the current database is at $before. To keep it, remove $path, and then ${how_to_rename_back(real)}" }
+    "Remove $path to keep the current database"
+}
+
+/// The log of one database beside another one damages it, and what was not in the file yet is only in the log.
+priv fn how_to_rename_back(real: str) -> str {
+    "remove $real with $real-wal, $real-shm and $real-journal, and rename $real$BEFORE_SUFFIX to $real, and $real$BEFORE_SUFFIX-wal to $real-wal if it is there"
+}
+
+/// Checks the database that waits, if there is one. Nothing else may have it open. Its content stays as it is.
+pub fn staged_db(configured: str, real: str) -> Option<StagedDb> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { NotApplied } {
+    let .Some(path) = staged_path_of(configured, real)? else {
+        // Of a start that was cut off at its very end, or whose restored database was removed.
+        let _: Option<()> = try std.sys.Fs.remove("$real$BEGUN_SUFFIX")
+        return .None
+    }
+    let keep = way_back(path, real)
+    // What an earlier check has left. Nobody writes to a database that waits, so there is nothing in them, and they could belong to another one.
+    remove_sidecars(path) catch { e => fail not_applied("The restored database cannot be checked", e) };
+    // That it can be read and written is known after this, and is not taken for damage.
+    let good = try { make_durable(path)?; starts_as_db(path)? } catch { e => fail not_applied("The restored database cannot be opened. Repair that and start again", e) }
+    if !good { fail NotApplied { text: "$path is not a SQLite database. $keep" } }
+    let out = StagedDb { path: path.clone(), way_back: keep.clone() }
+    try {
+        provide { sql.sqlite.Open(path, readers: 0, busy_ms: 5000) } {
+            let said = sql.scalar<str>("PRAGMA integrity_check", [])?
+            if said != "ok" { fail NotApplied { text: "$path is damaged: $said. $keep" } }
+            if has_table("rbac_token_memberships")? { out.members = sql.scalar<i64>("SELECT COUNT(*) FROM rbac_token_memberships", [])? }
+            if !is_of_arc()? { fail NotApplied { text: "$path is not a database of Arc. $keep" } }
+            // A table that the start could not use.
+            out.tokens = .Some(tokens()?)
+            into_one_file()?
+        }
+    } catch {
+        NotApplied { text } => fail NotApplied { text }
+        sql.Error.Busy => fail NotApplied { text: "another program has $path open. Start again when it has ended" }
+        e => { let why = "$e"; fail NotApplied { text: "$path cannot be read as a database of Arc: $why. If the disk is full or has errors, repair that and start again. Otherwise: $keep" } }
+    }
+    .Some(out)
+}
+
+priv fn starts_as_db(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if size_of(path)? is .Some(n) && n < SMALLEST { return false }
+    let fd = std.sys.Fs.open_mode_os(os(path), .Read, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.with_capacity(HEADER.len())
+    let _ = std.sys.Fs.read_some(fd, mut head)?
+    // It can read more than it was asked for.
+    head.view_of().starts_with(std.bytes.of_str(HEADER))
+}
+
+/// Puts everything into the one file, so that nothing of it is beside it. Fails with `Busy` while anybody else has it open.
+priv fn into_one_file() needs { sql.Db } fails { sql.Error, NotApplied } {
+    let mode = sql.scalar<str>("PRAGMA journal_mode=DELETE", [])?
+    if mode != "delete" { fail NotApplied { text: "the log of the database cannot be closed" } }
+}
+
+priv fn has_table(name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?", [.Text(name.clone())])? > 0
+}
+
+/// Whether at least one table is there that Arc makes. Which ones depends on what was on.
+priv fn is_of_arc() -> bool needs { sql.Db } fails { sql.Error } {
+    for name in ["api_tokens", "retention_policies", "continuous_queries", "mqtt_subscriptions", "audit_logs", "tier_files", "compaction_state"] { if has_table(name)? { return true } }
+    false
+}
+
+priv fn remove_sidecars(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for s in SIDECARS { if kind_of("$path$s")? is .Some(_) { std.sys.Fs.remove("$path$s")? } }
+}
+
+/// Puts the database that [[staged_db]] has checked in the place of `real`. Each step is a rename or a removal, so that the next start can go on
+/// after a kill at any moment: while `arc.db` is missing, the staged one is still there.
+pub fn apply_staged_db(configured: str, real: str, staged: StagedDb) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { NotApplied } {
+    let before = "$real$BEFORE_SUFFIX"
+    let beside = "$real$STAGED_SUFFIX"
+    let dir = dir_of(real)
+    if staged.path != beside {
+        // From beside a link to beside the file. That can be another file system, and then it fails here, where nothing has changed.
+        let moved = try { std.sys.Fs.rename(staged.path, beside)?; sync_dir(dir)? }
+        if moved is .Err(e) { fail NotApplied { text: "${staged.path} cannot be moved beside the file that the link leads to: ${e.kind.message()}. Move it to $beside and start again" } }
+    }
+    try {
+        let there = kind_of(real)?
+        if there is .Some(kind) && kind != .File { fail NotApplied { text: "$real is not a file" } }
+        let begun = kind_of("$real$BEGUN_SUFFIX")? is .Some(_)
+        if there is .Some(_) && begun && kind_of(before)? is .Some(_) {
+            // The one from before is aside since a start that was cut off, and something else has started since and made this one.
+            let between = "$real$BETWEEN_SUFFIX"
+            if kind_of(between)? is .Some(_) { remove_sidecars(between)?; std.sys.Fs.remove(between)? }
+            // Here the log first: once `arc.db` is missing, one beside it belongs to the database from before.
+            move_sidecars(real, between)?
+            sync_dir(dir)?
+            std.sys.Fs.rename(real, between)?
+            std.Log.warn("Another program has made a database while a restore was under way. It is kept beside", [.Str("path", between)])
+        } else if there is .Some(_) {
+            // An empty file can still have a log, and that goes with it.
+            let whole = size_of(real)? != .Some(0) && compare_and_fold(real, staged)?
+            write_marker(configured)?
+            // All of them can be opened, so nothing stops in the middle because of that. They hold the hashes of tokens, and a server from before may
+            // have made them readable for others.
+            make_durable(real)?
+            for s in SIDECARS { if kind_of("$real$s")? is .Some(_) { if whole { std.sys.Fs.remove("$real$s")? } else { make_durable("$real$s")? } } }
+            // The generation before this one goes first. A log beside a database that it does not belong to would damage it.
+            remove_sidecars(before)?
+            if kind_of(before)? is .Some(_) { std.sys.Fs.remove(before)? }
+            sync_dir(dir)?
+            write_synced(dir, "${name_of(real)}$BEGUN_SUFFIX", [])?
+            // The database first: its log is then never beside another one. Until both are there, the file above says where the log belongs.
+            std.sys.Fs.rename(real, before)?
+            sync_dir(dir)?
+            move_sidecars(real, before)?
+        } else {
+            write_marker(configured)?
+            // Of the database that is aside since a start that was cut off, or of one that somebody has removed.
+            move_sidecars(real, if begun { before } else { "$real$ORPHAN_SUFFIX" })?
+        }
+        sync_dir(dir)?
+        std.sys.Fs.rename(beside, real)?
+        sync_dir(dir)?
+        if kind_of("$real$BEGUN_SUFFIX")? is .Some(_) { std.sys.Fs.remove("$real$BEGUN_SUFFIX")? }
+    } catch {
+        NotApplied { text } => fail NotApplied { text }
+        std.sys.IoError { kind, path } => fail NotApplied { text: "the restored database cannot be put in its place: $path: ${kind.message()}. Repair that and start again" }
+    }
+    let back = if (try kind_of(before)) is .Ok(.Some(_)) { "stop the server, ${how_to_rename_back(real)}" } else { "" }
+    std.Log.warn("A restored database is in its place. Tokens, policies, continuous queries and subscriptions are those of the backup now", [.Str("db_path", real), .Str("to_go_back", back)])
+}
+
+/// Before the database is exchanged, so that no kill can lose it.
+priv fn write_marker(configured: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_synced(dir_of(configured), "${name_of(configured)}$MARKER_SUFFIX", std.bytes.of_str(MARKER_TEXT).clone())?
+}
+
+priv fn move_sidecars(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for s in SIDECARS { if kind_of("$from$s")? is .Some(_) { std.sys.Fs.rename("$from$s", "$to$s")? } }
+}
+
+/// Only its owner may read it, and a power loss must not take its content. Go Arc does not sync what it stages.
+priv fn make_durable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(os(path), .ReadWrite, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o600)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn name_of(path: str) -> str { if (try path.rfind("/")) is .Ok(i) { path[i + 1..path.len()].clone() } else { path.clone() } }
+
+@derive(sql.Row)
+priv struct TokenRow { name: Option<str>, hash: Option<str>, permissions: Option<str>, expires: Option<str> }
+
+/// The tokens that work, as far as the table says.
+priv fn tokens() -> Vec<TokenRow> needs { sql.Db } fails { sql.Error } {
+    if !has_table("api_tokens")? { return [] }
+    sql.query_as<TokenRow>("SELECT CAST(name AS TEXT) AS name, CAST(token_hash AS TEXT) AS hash, CAST(permissions AS TEXT) AS permissions, CAST(expires_at AS TEXT) AS expires FROM api_tokens WHERE enabled = 1 ORDER BY id", [])?
+}
+
+/// Names the tokens that the restore brings back, and puts the log of the current database into its file. False when that is not possible because it is
+/// damaged: a restore is what repairs it. Fails when somebody else has it open.
+priv fn compare_and_fold(real: str, staged: StagedDb) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { NotApplied } {
+    let now: Option<Vec<TokenRow>> = .None
+    try {
+        provide { sql.sqlite.Open(real, readers: 0, busy_ms: WAIT_MS) } {
+            now = try tokens()
+            into_one_file()?
+        }
+    } catch {
+        sql.Error.Busy => fail NotApplied { text: "a restored database waits, and another program has $real open. Start again when it has ended" }
+        NotApplied { text } => { tell_damaged(real, text); return false }
+        e => { let why = "$e"; tell_damaged(real, why); return false }
+    }
+    tell_tokens(now, staged.tokens)
+    true
+}
+
+priv fn tell_damaged(real: str, why: str) needs { std.Log } {
+    std.Log.warn("The current database cannot be read completely. It is kept as it is, with its log", [.Str("db_path", real), .Str("error", why)])
+    std.Log.warn("It cannot be told which tokens work again after this restore", [])
+}
+
+/// A token that was revoked, deleted or replaced since the backup works again. Whoever did that has to know. Only names, never hashes.
+priv fn tell_tokens(now: Option<Vec<TokenRow>>, staged: Option<Vec<TokenRow>>) needs { std.Log } {
+    if now is .Some(known) && staged is .Some(coming) {
+        let back: Vec<str> = []
+        for t in coming { if !known.any({ k => k.hash == t.hash && k.permissions == t.permissions && k.expires == t.expires }) { back.push((t.name ?? "").clone()) } }
+        if !back.is_empty() { std.Log.warn("After this restore these tokens work that did not before, or with other permissions or another expiry. Revoke those that must not", [.Str("tokens", std.text.join(back, ", "))]) }
+        return
+    }
+    std.Log.warn("It cannot be told which tokens work again after this restore", [])
+}

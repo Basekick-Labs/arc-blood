@@ -1,0 +1,119 @@
+/// What a retention run does with files in cold storage. Go Arc: `internal/api/retention_cold.go`.
+namespace lifecycle
+
+/// What a run did with files in cold storage, or with `dry_run` would do. The rows and files of the run include these.
+pub struct ColdAged {
+    pub files: i64 = 0
+    pub rows: i64 = 0
+    /// Files that could not be judged or taken out.
+    pub skipped: i64 = 0
+    /// Why old rows may be left, or empty.
+    pub reason: str = ""
+}
+
+/// The tables of the database with a list of files in cold storage, sorted, each with the measurement it belongs to. A table can be
+/// inside the directory of another one (`d/a/b`), and belongs to that measurement, as its hot files do. Without an answer, nothing there is touched.
+fn cold_measurements(p: RetentionPolicy, mut cold: ColdAged) -> Vec<(str, str)> needs { ColdFiles, std.Log } {
+    let names = ColdFiles.names(p.database) catch { e => {
+        std.Log.error("Retention cannot tell which files are in cold storage; it leaves those for its next run", [.Str("database", p.database), .Str("error", e.why)])
+        cold.reason = "cold tier not processed: ${e.why}"
+        return []
+    } }
+    let pinned = p.measurement.clone() ?? ""
+    let out: Vec<(str, str)> = []
+    for name in names {
+        let parts = name.split("/")
+        if parts.len() < 2 || !is_safe_segment(parts[1]) || !pinned.is_empty() && parts[1] != pinned { continue }
+        out.push((parts[1].clone(), name.clone()))
+    }
+    out.sort()
+    out
+}
+
+/// Takes the old files of one table out of cold storage. The list says how old a file is, so the store is not asked, and the files are
+/// gone for every query as soon as the list is written. Their objects, and hot copies that are left, are deleted later.
+fn age_out_cold(name: str, measurement: str, cutoff_us: i64, dry_run: bool, stop: || -> bool from {}, mut done: Progress)
+    needs { ColdFiles, compaction.FileLocks, std.Log, std.sys.Clock } fails { RetentionStopped }
+{
+    if stop() { fail interrupted() }
+    let prefix = "$name/"
+    let .Some(look) = old_cold_files(name, prefix, cutoff_us, mut done) else { return }
+    if look.undated > 0 {
+        done.cold.skipped += look.undated
+        std.Log.error("Retention leaves files in cold storage, because their list does not say how old they are", [.Str("table", name), .Int("files", look.undated)])
+    }
+    if dry_run {
+        done.cold.files += look.keys.len().to_i64()
+        done.cold.rows += look.rows
+        return
+    }
+    if look.keys.is_empty() { return }
+    // One write of the list for all of them. A day that is in use must not keep the others.
+    if lock_table(prefix, TABLE_LOCK_NS, stop, mut done)? is .Some(hold) {
+        defer compaction.FileLocks.release(move hold)
+        take_cold(hold, name, prefix, cutoff_us, mut done)
+        return
+    }
+    let days: Vec<str> = []
+    for key in look.keys {
+        let day = lock_prefix(key, prefix)
+        if !days.contains(day) { days.push(day) }
+    }
+    for day in days {
+        if stop() { fail interrupted() }
+        let .Some(hold) = lock_day(day, stop, mut done)? else {
+            leave_day(day, measurement, mut done)
+            continue
+        }
+        defer compaction.FileLocks.release(move hold)
+        take_cold(hold, name, day, cutoff_us, mut done)
+    }
+}
+
+/// The list is read again under the lock: before it, a file could still go, or come back.
+priv fn take_cold(hold: compaction.Hold, name: str, place: str, cutoff_us: i64, mut done: Progress) needs { ColdFiles, std.Log } {
+    let .Some(look) = old_cold_files(name, place, cutoff_us, mut done) else { return }
+    if look.keys.is_empty() { return }
+    let count = look.keys.len().to_i64()
+    match ColdFiles.remove(hold, name, look.keys) {
+        .Done => {
+            done.cold.files += count
+            done.cold.rows += look.rows
+            std.Log.info("Retention took old files out of cold storage", [.Str("table", name), .Int("files", count), .Int("rows", look.rows)])
+        }
+        .Left { why } => {
+            done.cold.skipped += count
+            std.Log.error("Retention could not take old files out of cold storage; they stay for the next run", [.Str("table", name), .Int("files", count), .Str("error", why)])
+        }
+    }
+}
+
+priv struct ColdLook { keys: Vec<str>, rows: i64, undated: i64 }
+
+/// The files of the table under `place` with nothing newer than the cutoff. `.None` when the list cannot be used, which is then noted.
+priv fn old_cold_files(name: str, place: str, cutoff_us: i64, mut done: Progress) -> Option<ColdLook> needs { ColdFiles, std.Log } {
+    let t = ColdFiles.table(name) catch { e => {
+        std.Log.error("Retention cannot use the list of a table's files in cold storage; they stay for the next run", [.Str("table", name), .Str("error", e.why)])
+        if done.cold.reason.is_empty() { done.cold.reason = "cold tier not processed: ${e.why}" }
+        return .None
+    } }
+    let out = ColdLook { keys: [], rows: 0, undated: 0 }
+    for i in 0..t.keys.len() {
+        if !t.keys[i].starts_with(place) { continue }
+        let .Some(age) = t.ages[i] else { out.undated += 1; continue }
+        if age.rows > 0 && age.newest_us >= cutoff_us { continue }
+        out.keys.push(t.keys[i].clone())
+        out.rows = out.rows.saturating_add(age.rows)
+    }
+    .Some(out)
+}
+
+/// Why files in cold storage were left, or empty.
+fn cold_reason(c: ColdAged) -> str {
+    let out = c.reason.clone()
+    if c.skipped > 0 {
+        if !out.is_empty() { out.push("; ") }
+        out.push("${c.skipped} cold file(s) could not be checked, read or deleted; see the log")
+    }
+    out
+}

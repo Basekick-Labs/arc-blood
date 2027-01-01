@@ -20,7 +20,7 @@ It rewrites the parts between the markers, and puts the full lists into `target/
 
 | # | What | What happens today | Work |
 |---|---|---|---|
-| 1 | **Restoring `arc.db` and the configuration** from a backup | `POST /api/v1/backup/restore` restores the data. It answers 501 when the backup has one of these and the request does not turn it off; Go Arc can restore them. 4 entries of the conformance table below wait for it | backup, next |
+| 1 | **Restoring `arc.db` and the configuration** from a backup | `POST /api/v1/backup/restore` restores the data. It answers 501 when the backup has one of these and the request does not turn it off; Go Arc can restore them. An `arc.db` that Go Arc has staged is applied at the start. 4 entries of the conformance table below wait for it | backup, next |
 | 2 | **Prometheus remote write**, `POST /api/v1/write/prometheus` | 404. 7 cases are recorded, and the four metrics for it stay 0 | [on hold](on-hold.md#prometheus-remote-write) |
 | 4 | **Azure Blob Storage and Google Cloud Storage** for the data | the start is refused | [on hold](on-hold.md#azure-blob-storage). Azure: the storage layer is there and tested, but not in the server |
 | 5 | **Moving files to cold storage**: `/api/v1/tiering/migrate` and `/reconcile`, also by the schedule | the code is there and switched off ([#305](https://github.com/Basekick-Labs/arc-blood/pull/305)): nothing is moved. Queries read files that are in cold storage on S3 | tiering, with lifecycle: retention and deletes for these files, and their lists in backups. Azure and GCS as cold store: [on hold](on-hold.md#azure-blob-storage) |
@@ -31,7 +31,6 @@ It rewrites the parts between the markers, and puts the full lists into `target/
 | 14 | **Only TLS 1.3**: for clients of the server, for S3 and for MQTT brokers | a client or store that has only TLS 1.2 cannot connect. Go Arc takes 1.2 | nobody: Blood has no 1.2 |
 | 15 | **MQTT** over `ws://` and `wss://`, with client certificates, or without a check of the broker's | such a subscription is refused, with the reason | nobody: the last two need Blood's TLS client |
 | 16 | **DuckDB extensions**, `database.extensions` | stops the start | nobody |
-| 18 | **The time of a file in its name** to read fewer files of the current hour, `query.file_time_pruning`, on by default in Go Arc | a query for the last minutes reads the whole hour. The start says so only when the key is set | query: another way, by the times in the file ([#277](https://github.com/Basekick-Labs/arc-blood/pull/277) comes first) |
 | 19 | **Cache for files on S3**, `query.enable_s3_cache` | stops the start | nobody |
 | 20 | **Looking into the process**: `/api/v1/debug/memstats`, `/duckdb-memory`, `/free-os-memory`, and pprof with `ARC_DEBUG_PPROF` | 404. The first and the last are about Go's runtime; what DuckDB holds would be as useful here | nobody |
 | 22 | **Parquet**: pages of version 2, page index, no statistics | version 1 is written, and the start says so when one of them is set. Readers do not notice | nobody: needs Blood's `parquet` |
@@ -64,7 +63,7 @@ Each setting was given another value, one at a time. "Reads it" says that code o
 | What happens when it is set | Keys |
 |---|---|
 | **No effect, and nothing says so** | none |
-| No effect or a part of it, and the start says so | `continuous_query.enabled`, `delete.time_pruning`, `ingest.data_page_version`, `ingest.shard_count`, `ingest.write_page_index`, `ingest.write_statistics`, `license.key`, `query.cancel_on_client_disconnect`, `query.empty_range_anchor_scan`, `query.file_time_pruning`, `query.file_time_pruning_margin_seconds`, `tiered_storage.enabled` |
+| No effect or a part of it, and the start says so | `continuous_query.enabled`, `delete.time_pruning`, `ingest.data_page_version`, `ingest.shard_count`, `ingest.write_page_index`, `ingest.write_statistics`, `license.key`, `query.cancel_on_client_disconnect`, `query.empty_range_anchor_scan`, `query.file_time_pruning_margin_seconds`, `tiered_storage.enabled` |
 | The start is refused | `backup.default_target`, `backup.target_names`, `database.extensions`, `iceberg.enabled`, `iceberg.glue.enabled`, `iceberg.rest_catalog_enabled`, `query.enable_s3_cache`, `storage.backend` |
 | Only checked or shown, by itself without an effect | `tiered_storage.cold.backend`, `tiered_storage.cold.enabled`, `tiered_storage.default_hot_max_age_days`, `tiered_storage.migration_timeout` |
 | No effect, belongs to `iceberg.enabled` | `iceberg.catalog_db_path`, `iceberg.cold_rescan_interval`, `iceberg.export_lag_table_series`, `iceberg.glue.catalog_id`, `iceberg.glue.region`, `iceberg.glue.sync_interval`, `iceberg.ingest_append_enabled`, `iceberg.ingest_export_concurrency`, `iceberg.ingest_export_interval`, `iceberg.layout`, `iceberg.load_export_min_interval`, `iceberg.min_version_age`, `iceberg.namespace_migration_dry_run`, `iceberg.namespace_prefix`, `iceberg.orphan_sweep_enabled`, `iceberg.reconcile_concurrency`, `iceberg.reconcile_interval`, `iceberg.retain_snapshots`, `iceberg.warehouse` |
