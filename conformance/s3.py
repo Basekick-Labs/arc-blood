@@ -77,7 +77,8 @@ class Store:
                 log = self.log.read_text(errors="replace")
                 # The reason comes before the stacks of all goroutines.
                 why = [x for x in log.splitlines() if re.match(r"[EF]\d{4} |panic:", x)]
-                taken = self.proc.poll() is not None and "address already in use" in log
+                # With the port of its master taken by another store, the filer finds the filer of that one.
+                taken = self.proc.poll() is not None and ("address already in use" in log or " bootstrap from [" in log)
                 raise (PortTaken if taken else OSError)("SeaweedFS did not start: " + ("\n".join(why[-5:]) or log[-600:]))
             time.sleep(0.2)
 
