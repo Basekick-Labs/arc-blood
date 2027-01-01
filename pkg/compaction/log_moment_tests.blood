@@ -1,0 +1,164 @@
+/// The batches of one partition and the write-ahead log: what each of them waits for before it deletes its files.
+namespace compaction
+
+/// A row in the log: its position, and when it is recorded as stored.
+struct LoggedRow { at: u64, until: u64 }
+
+/// What a test does while a cycle runs, and what it has seen.
+struct Story {
+    /// The next row that is accepted gets this position.
+    next: u64 = 10,
+    rows: Vec<LoggedRow> = [],
+    /// A row is accepted, and stored in a file of its own, while a list of this prefix is made. Once.
+    amid: str = "",
+    /// Each job begins with a new row, as with a client that always writes.
+    writes: bool = false,
+    /// From the second job on, something that was done is open again for so long.
+    again_ns: u64 = 0,
+    /// A query begins with this job and does not end.
+    query_at: u64 = 0,
+    /// Jobs of more files than this fail for lack of memory.
+    most_files: u64 = 100,
+    /// For each job that merged: how long it took.
+    took: Vec<u64> = [],
+    notes: Vec<str> = [],
+}
+
+/// As long as `ingest.max_buffer_age_ms` by default.
+const STORED_AFTER_NS: u64 = 5_000_000_000
+
+/// A new row, or one from before everything else that is open again.
+fn accept(story: std.sync.Shared<std.sync.Mutex<Story>>, old: bool, for_ns: u64) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + for_ns
+    story.with_mutex { mut s =>
+        if old { s.rows.push(LoggedRow { at: 1, until }) } else {
+            s.rows.push(LoggedRow { at: s.next, until })
+            s.next += 1
+        }
+    }
+}
+
+priv layer wal.Wal.Aging(move story: std.sync.Shared<std.sync.Mutex<Story>>): wal.Wal needs { std.sys.Clock } {
+    fn append(_database: str, _payload: [u8], _rows: u64) -> wal.Token fails { wal.Error } { fail wal.Error { kind: .Closed, text: "not here" } }
+    fn mark_flushed(_tokens: [wal.Token]) fails { wal.Error } {}
+    fn flush_failed(_tokens: [wal.Token]) {}
+    fn flush_unclear(_path: str, _size: u64, _tokens: [wal.Token]) {}
+    fn retract(_tokens: [wal.Token]) fails { wal.Error } {}
+    fn record_intent(_path: str, _size: u64, _tokens: [wal.Token]) fails { wal.Error } {}
+    fn durable() -> bool { true }
+    fn pending(database: str) -> u64 { wal.Wal.pending_before(database, std.u64.MAX) }
+    fn position() -> u64 { story.with_mutex { mut s => s.next } }
+    fn pending_before(_database: str, position: u64) -> u64 {
+        let now = std.sys.Clock.now()
+        story.with_mutex { mut s => s.rows.filter({ r => r.at < position && r.until > now }).len() }
+    }
+    fn replay_soon() {}
+    fn owed() -> wal.Owed { wal.Owed {} }
+}
+
+/// A store in which a file arrives while it is listed.
+layer Arriving(move story: std.sync.Shared<std.sync.Mutex<Story>>): storage.Storage needs { storage.Storage, std.sys.Clock } {
+    fn list_keys(on: storage.StoreId, under: str) -> Vec<str> fails { storage.Error } {
+        let now = story.with_mutex { mut s =>
+            let hit = !s.amid.is_empty() && s.amid == under
+            if hit { s.amid = "" }
+            hit
+        }
+        if now {
+            accept(story, false, STORED_AFTER_NS)
+            storage.Storage.write(on, "${under}x_20260301_050000_0late.parquet", [1u8])?
+        }
+        storage.Storage.list_keys(on, under)?
+    }
+    ..
+}
+
+/// Jobs without a process that publish as a child does, and then delete as the server does.
+layer Publishing(move story: std.sync.Shared<std.sync.Mutex<Story>>): Attempts needs { storage.Storage, OpenJobs, Readers, std.sys.Clock } {
+    fn run(job: ChildJob, _limit: std.time.Duration, listed: LogMoment) -> ChildReport {
+        let s = job.spec
+        let start = std.sys.Clock.now()
+        let (n, writes, again_ns, query_at, most) = story.with_mutex { mut t => (t.took.len() + 1, t.writes, t.again_ns, t.query_at, t.most_files) }
+        if s.files.len() > most { return ChildReport { report: JobReport { outcome: .Failed { message: "out of memory", open: false } }, split: true, reason: "memory_error" } }
+        if writes { accept(story, false, STORED_AFTER_NS) }
+        if n > 1 && again_ns > 0 { accept(story, true, again_ns) }
+        let query: Option<Reading> = if n == query_at { .Some(Readers.enter(["${s.database}/${s.measurement}/"])) } else { .None }
+        let output = "${s.partition}/${output_name(s.measurement, s.tier, s.batch, s.partition_time.ns + n.to_i64())}"
+        let record = manifest_key(s.tier.name(), s.database, s.id)
+        OpenJobs.begin(output, record, s.files)
+        let report = JobReport { outcome: .Merged, output: output.clone(), inputs: s.files.clone(), bytes_before: 10, bytes_after: 2 }
+        let done: Option<()> = try {
+            let _ = write_manifest(Manifest {
+                output_path: output.clone(), output_size: 2, input_files: s.files.clone(), database: s.database.clone(), measurement: s.measurement.clone(),
+                partition_path: s.partition.clone(), partition_time: s.partition_time, tier: s.tier.name(), created_at: s.partition_time, job_id: s.id.clone(),
+            })?
+            storage.Storage.write(.Hot, output, [1u8, 2])?
+        }
+        let problem = if done is .None { .Some(("storage", "store_error")) } else { finish_deletes(record, s, mut report, listed, || -> bool { false }) }
+        OpenJobs.finish(output)
+        match move query { .Some(q) => Readers.leave(move q), .None => {} }
+        let took = std.sys.Clock.now() - start
+        story.with_mutex { mut t =>
+            t.took.push(took)
+            for x in report.notes { t.notes.push(x.clone()) }
+        }
+        if problem is .Some((message, reason)) { return ChildReport { report: JobReport { outcome: .Failed { message: message.clone(), open: true } }, reason: reason.clone() } }
+        ChildReport { report }
+    }
+}
+
+const PARTITION: str = "db/cpu/2026/03/01/05/"
+
+/// One cycle over an hour of twelve files, four to a batch. Returns how long each job took, the notes, and how many of the old files are left.
+fn told(begin: Story) -> (Vec<u64>, Vec<str>, u64) fails { Refused, storage.Error, Busy, std.tasks.Cancelled } {
+    let story = std.sync.Shared.new_mutex(begin)
+    defer std.sync.Shared.release_mutex(move story)
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, arc_metrics.Metrics.Live, LeftAlone.Nothing } {
+        provide { storage.Storage.Local(store_at("/s")), storage.NameTime.Live, FileLocks.Live(""), Cycles.Live, wal.Wal.Aging(std.sync.Shared.share(story)), Readers.Live(std.time.seconds(20)) } {
+            provide { Readers.AfterLog, Arriving(std.sync.Shared.share(story)) } { provide { OpenJobs.Live } { provide { Publishing(std.sync.Shared.share(story)) } {
+                std.sys.Clock.Test.advance(std.time.seconds(1_800_000_000))
+                sync_now()?
+                fill("db/cpu", "2026/03/01", "05", 12)?
+                let claim = Cycles.claim(hourly_only())?
+                run_cycle(move claim, cycle_settings())
+                let left = storage.Storage.list_keys(.Hot, PARTITION)?.filter({ k => k.contains("/x_") }).len()
+                let (took, notes) = story.with_mutex { mut s => (s.took.clone(), s.notes.clone()) }
+                (took, notes, left)
+            } } }
+        }
+    }
+}
+
+priv const SECOND_NS: u64 = 1_000_000_000
+
+test "the batches of a partition wait once for the log, although rows are written all the time" {
+    let (took, notes, left) = told(Story { writes: true })?
+    assert took.len() == 3 && left == 0 && notes.is_empty()
+    // The row of the first job came after the list, so nobody waits for it.
+    for t in took { assert t < SECOND_NS }
+}
+
+test "a row that was accepted while the files were listed is waited for" {
+    let (took, _, left) = told(Story { amid: PARTITION, writes: true })?
+    // Its file is in the list, so it is in one of the batches, and they share the moment.
+    assert left == 0 && took[0] >= STORED_AFTER_NS
+    for t in took[1..took.len()] { assert t < SECOND_NS }
+}
+
+test "each batch asks the log, and has 30 s of its own for it" {
+    let (took, notes, left) = told(Story { again_ns: 20_000_000_000 })?
+    assert took.len() == 3 && left == 0 && notes.is_empty()
+    assert took[0] < SECOND_NS && took[1] >= 20 * SECOND_NS && took[2] >= 20 * SECOND_NS
+}
+
+test "each batch waits for the queries that began before its own output" {
+    let (took, notes, left) = told(Story { query_at: 2, writes: true })?
+    assert took.len() == 3 && left == 0 && notes.len() == 1 && notes[0].starts_with("a query still reads")
+    assert took[0] < SECOND_NS && took[1] >= 20 * SECOND_NS && took[2] < SECOND_NS
+}
+
+test "the halves of a batch share the moment too" {
+    let (took, notes, left) = told(Story { most_files: 2, writes: true })?
+    assert took.len() == 6 && left == 0 && notes.is_empty()
+    for t in took { assert t < SECOND_NS }
+}
