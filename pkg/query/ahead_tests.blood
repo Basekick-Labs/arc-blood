@@ -1,0 +1,89 @@
+namespace query
+
+fn table(name: str, sizes: Vec<u64>) -> Found { Found { paths: ["s3://b/$name/${1000 + i}.parquet" for i: u64 in 0..sizes.len()], sizes: .Some(sizes.clone()) } }
+
+/// How many files of each table are read, and the first of them.
+fn chosen(found: [Found], most: u64, threads: u64) -> str {
+    let parts = to_read_ahead(found, most, threads, ReadFiles.new())
+    std.text.join(["${a.paths.len()} from ${a.paths[0]}" for a in parts], ", ")
+}
+
+test "small files are read ahead when they are enough for the threads, the newest first" {
+    let large = MOST_FILE_BYTES + 1
+    let day = Vec<u64>.filled(20, 10)
+    day[0] = large
+    assert chosen([table("a", day.clone())], 1000, 4) == "19 from s3://b/a/1019.parquet"
+    // Fewer than four for a thread, and as many.
+    assert chosen([table("a", day.clone())], 1000, 5) == ""
+    assert chosen([table("a", Vec.filled(16, 10))], 1000, 4) == "16 from s3://b/a/1015.parquet"
+    // What fits, and nothing when that is too little.
+    assert chosen([table("a", day.clone())], 169, 4) == "16 from s3://b/a/1019.parquet" && chosen([table("a", day.clone())], 159, 4) == ""
+    // All tables count together, but one with fewer files than threads is no round of its own.
+    assert chosen([table("a", Vec.filled(9, 10)), table("b", Vec.filled(3, 10)), table("c", Vec.filled(7, 10))], 1000, 4) == "9 from s3://b/a/1008.parquet, 7 from s3://b/c/1006.parquet"
+    // A table whose files are not known.
+    assert chosen([table("a", day.clone()), Found { paths: ["/d/x.parquet"], sizes: .None }], 1000, 4) == ""
+    assert chosen([], 1000, 1) == "" && chosen([table("a", [])], 1000, 1) == ""
+}
+
+test "a file that DuckDB has read is not read ahead again" {
+    let read = ReadFiles.new()
+    let found = [table("a", Vec.filled(20, 10))]
+    read.add(small_files(found))
+    assert to_read_ahead(found, 1000, 4, read).is_empty()
+    // Another content has another path.
+    found[0].paths[3].push("x")
+    assert to_read_ahead(found, 1000, 1, read).is_empty()
+    for i: u64 in 4..9 { found[0].paths[i].push("x") }
+    let again = to_read_ahead(found, 1000, 1, read)
+    assert again.len() == 1 && again[0].paths.len() == 6
+    read.forget(small_files(found))
+    assert to_read_ahead(found, 1000, 4, read)[0].paths.len() == 20
+}
+
+test "the list of files that were read does not grow without a limit" {
+    let read = ReadFiles.new()
+    for i: u64 in 1..3 * MOST_KNOWN { read.add([i]) }
+    assert read.places.len() == MOST_KNOWN && read.has(3 * MOST_KNOWN - 1) && read.has(2 * MOST_KNOWN) && !read.has(2 * MOST_KNOWN - 1)
+    // One that took its place stays.
+    read.forget([MOST_KNOWN + 7])
+    assert read.has(2 * MOST_KNOWN + 7)
+}
+
+test "the extra read ends a query only as the query itself would end" {
+    let http = "IO Error: Could not connect to server error for HTTP GET to 'http://x/y'"
+    for (kind, message, want) in [
+        (duckdb.Kind.Timeout, "", true), (.Cancelled, "", true), (.Http, "HTTP Error: Unable to connect (HTTP 404)", true), (.Io, http, true),
+        (.Io, "IO Error: The width (33) of the bitpacked data exceeds the maximum width (32)\n for HTTP error for HTTP ", false),
+        (.InvalidInput, "Invalid Input Error: x", false), (.OutOfMemory, "Out of Memory Error: x", false), (.Binder, "Binder Error: x", false),
+    ] { assert ends_statement(duckdb.Error { kind, message: message.clone() }) == want }
+}
+
+fn knows(w: WholeReads, f: Found) -> u64 { small_files([f]).filter({ h => w.known.has(h) }).len() }
+
+test "the extra read ends with the query, and what it did not read is not taken for read" {
+    provide { std.sys.Host, std.Log.Null, duckdb.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let d = tmp.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        duckdb.set_apart(db, 1, [])?
+        let found = Found { paths: [], sizes: .Some(Vec.filled(8, 10)) }
+        for i: u64 in 0..8 {
+            put(d, db, "default/cpu/2024/01/01/00/$i.parquet", "SELECT $i AS v")?
+            found.paths.push("$d/data/default/cpu/2024/01/01/00/$i.parquet")
+        }
+        let w = whole_reads(db, 1 << 40, 2)
+        assert (try read_ahead(w, [found], { => duckdb.Limit.None }, { => true })) is .Err(e) && e.kind == .Cancelled && knows(w, found) == 0
+        assert (try read_ahead(w, [found], { => duckdb.Limit.For(std.time.nanos(0)) }, { => false })) is .Err(e) && e.kind == .Timeout && knows(w, found) == 0
+        // With no connection free, nothing is claimed either.
+        let .Some(busy) = duckdb.take_apart(db) else { assert false; return }
+        read_ahead(w, [found], { => duckdb.Limit.None }, { => false })?
+        assert knows(w, found) == 0
+        duckdb.release(move busy)
+        // A damaged file is the business of the statement.
+        std.sys.Fs.write(found.paths[3], std.bytes.of_str("PAR1 damaged PAR1"))?
+        read_ahead(w, [found], { => duckdb.Limit.None }, { => false })?
+        assert knows(w, found) == 8
+    }
+}
