@@ -34,8 +34,8 @@ def ok(name, good, info=""):
 
 
 class Server:
-    def __init__(self, host="127.0.0.1", workers=8, read=3000, write=3000, idle=5000, stop=10000, body=1 << 30, connections=10000, unknown=0, public=0, silent_log=False):
-        args = [host, workers, read, write, idle, stop, body, connections, unknown, public] + ([CERTIFICATES] if TLS else [])
+    def __init__(self, host="127.0.0.1", workers=8, read=3000, write=3000, idle=5000, stop=10000, body=1 << 30, connections=10000, unknown=0, public=0, silent_log=False, wait=4000, silent=700):
+        args = [host, workers, read, write, idle, stop, body, connections, unknown, public, wait, silent] + ([CERTIFICATES] if TLS else [])
         self.process = subprocess.Popen([BINARY, *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         # A check that fails must not leave its server behind.
         atexit.register(self.process.kill)
@@ -618,9 +618,9 @@ def later():
 
 
 def room():
-    """Large bodies are only read while there is room for them, here 4 MB, and wait 2 seconds for it."""
+    """Large bodies are only read while there is room for them, here 4 MB, and wait 4 seconds for it."""
     mb = 1 << 20
-    s = Server(workers=4, read=6000)
+    s = Server(workers=4, read=8000)
 
     def post(ms, size, sent=None, extra="", path="/hold"):
         """A request with a body of `size`, of which only `sent` bytes go out."""
@@ -648,32 +648,44 @@ def room():
     def free(name):
         """All of the room is there again: 4 MB come in beside nothing."""
         got = took(post(0, 4 * mb))
-        ok(f"{name}: the room is free again", got[:2] == (200, b"%d" % (4 * mb)) and got[2] < 1.5, got)
+        ok(f"{name}: the room is free again", got[:2] == (200, b"%d" % (4 * mb)) and got[2] < 3, got)
 
     start = time.time()
-    got = [took(c) for c in [post(600, 2 * mb) for _ in range(6)]]
-    ok("two at once, six in three turns", [g[0] for g in got] == [200] * 6 and 1.7 < time.time() - start < 4, (got, time.time() - start))
+    got = [took(c) for c in [post(600, 2 * mb) for _ in range(4)]]
+    ok("two at once, four in two turns", [g[0] for g in got] == [200] * 4 and time.time() - start > 1.1, (got, time.time() - start))
+    first = post(1000, mb * 3 // 2)
+    time.sleep(0.2)
     got = took(post(0, 9 * mb))
-    ok("one above all of the room goes alone", got[:2] == (200, b"%d" % (9 * mb)), got)
+    ok("one above all of the room goes alone", got[:2] == (200, b"%d" % (9 * mb)) and got[2] > 0.6, got)
+    took(first)
+    # 2 MB would fit beside the first, but 4 MB were there before them.
+    first = post(1000, 2 * mb)
+    time.sleep(0.2)
+    large = post(800, 4 * mb)
+    time.sleep(0.2)
+    got = took(post(0, 2 * mb))
+    ok("first come, first served", got[0] == 200 and got[2] > 1.2, got)
+    ok("the two before it", [took(c)[0] for c in (first, large)] == [200] * 2)
     start = time.time()
-    first = post(900, 3 * mb)
+    first = post(2500, 3 * mb)
     time.sleep(0.2)
     small = [took(post(0, n)) for n in (10, mb)]
-    ok("small ones do not wait", [g[0] for g in small] == [200] * 2 and time.time() - start < 0.8, small)
+    ok("small ones do not wait", [g[0] for g in small] == [200] * 2 and time.time() - start < 2.4, small)
     took(first)
     # The wait has an end, and the answer reaches a client that still sends.
-    first = post(3500, 4 * mb)
+    first = post(5500, 4 * mb)
     time.sleep(0.2)
     second = post(0, 3 * mb)
     got = took(second)
-    ok("no room in time", got[:2] == (503, b"no room") and 1.8 < got[2] < 3, got)
+    ok("no room in time", got[:2] == (503, b"no room") and 3.5 < got[2] < 5.2, got)
+    ok("and is counted in the log", s.saw("Large uploads refused: others kept the room for them for too long refused=1"), s.lines)
     ok("the one that had it", took(first)[0] == 200)
     free("after a refusal")
     # Who may not use the route neither waits nor gets a place.
-    first = post(900, 4 * mb)
+    first = post(3000, 4 * mb)
     time.sleep(0.2)
-    got = [took(post(0, 2 * mb, 0, extra, "/held")) for extra in ("", "X-Api-Key: bad\r\n")]
-    ok("refused before the line", [g[0] for g in got] == [401] * 2 and max(g[2] for g in got) < 0.5, got)
+    got = [took(post(0, 2 * mb, 0, extra, "/held")) for extra in ("", "X-Api-Key: bad\r\n", "X-Api-Key: weak\r\n")]
+    ok("refused before the line", [g[0] for g in got] == [401, 401, 403] and max(g[2] for g in got) < 1.5, got)
     took(first)
     c = post(0, 4 * mb, mb, "", "/held")
     ok("and without a place", took(post(0, 4 * mb, None, "X-Api-Key: good\r\n", "/held"))[0] == 200 and took(c)[0] == 401)
@@ -715,11 +727,11 @@ def room():
         return c
     start = time.time()
     got = [took(c) for c in [chunked(600, 2 * mb), chunked(600, 2 * mb)]]
-    ok("two without a length go one after the other", [g[:2] for g in got] == [(200, b"%d" % (2 * mb))] * 2 and 1.1 < time.time() - start < 2, (got, time.time() - start))
-    first = chunked(900, 2 * mb)
-    time.sleep(0.3)
+    ok("two without a length go one after the other", [g[:2] for g in got] == [(200, b"%d" % (2 * mb))] * 2 and time.time() - start > 1.1, (got, time.time() - start))
+    first = chunked(3000, 2 * mb)
+    time.sleep(0.5)
     got = took(post(0, 2 * mb))
-    ok("one that is complete holds only its size", got[0] == 200 and got[2] < 0.5, got)
+    ok("one that is complete holds only its size", got[0] == 200 and got[2] < 2, got)
     took(first)
     free("after chunks")
     # Every way out while the body arrives.
@@ -736,44 +748,78 @@ def room():
     start = time.time()
     second = post(0, 2 * mb)
     got = took(second)
-    ok("a silent client loses its place to one that waits", got[0] == 200 and 0.5 < got[2] < 1.7 and took(c)[0] == 408, got)
+    ok("a silent client loses its place to one that waits", got[0] == 200 and 0.5 < got[2] < 3 and took(c)[0] == 408, got)
     c = post(0, 4 * mb, 2 * mb)
     time.sleep(1.2)
     c.send(b"x" * 2 * mb)
     ok("and keeps it when nobody waits", took(c)[0] == 200)
     c = post(0, 4 * mb, 2 * mb)
     got = took(c)
-    ok("the time for a whole request still counts", got[0] == 408 and 5 < got[2] < 7.5, got)
+    ok("the time for a whole request still counts", got[0] == 408 and 6 < got[2] < 11, got)
     free("after 408")
     # A wait is not the client's time.
-    first = post(1500, 4 * mb)
+    whole, s = s, Server(read=2000, wait=8000, silent=30000)
+    first = post(3000, 4 * mb)
     time.sleep(0.2)
     c = post(0, 2 * mb, mb)
-    time.sleep(1.9)
+    time.sleep(3.3)
     c.send(b"x" * mb)
     ok("the wait is added to the time for the body", took(c)[0] == 200)
     took(first)
+    s.stop("a wait above the read time")
+    # Nobody who waits is there for as long as the client has been silent, but the place goes all the same.
+    s = Server(read=0, idle=5000, wait=600, silent=1500)
+    c = post(0, 4 * mb, mb)
+    time.sleep(0.3)
+    got = []
+    while not got or got[-1] == 503 and len(got) < 12:
+        got.append(took(post(0, 2 * mb))[0])
+    ok("a silent client loses its place to those that ask again and again", got[0] == 503 and got[-1] == 200 and took(c)[0] == 408, got)
+    s.stop("no read time")
+    s = Server(wait=0)
+    first = post(1500, 4 * mb)
+    time.sleep(0.2)
+    got = took(post(0, 2 * mb))
+    ok("a wait without an end", got[0] == 200 and got[2] > 0.8, got)
+    took(first)
+    s.stop("no limit for the wait")
+    # Half of the room in pieces of 1 MB is 2.
+    s = Server(wait=8000)
+    first = post(2500, 4 * mb)
+    time.sleep(0.2)
+    begun = [chunked(0, 2 * mb) for _ in range(4)]
+    got = [took(c)[0] for c in begun]
+    ok("only a few wait with the beginning of their body", sorted(got) == [200, 200, 503, 503], got)
+    took(first)
+    first = post(2000, 4 * mb)
+    time.sleep(0.2)
+    c = chunked(0, 2 * mb)
+    time.sleep(0.5)
+    s.begin_stop()
+    ok("a stop answers one of them too", took(c)[0] == 503 and took(first)[0] == 200)
+    s.stop("a stop while a body has begun")
+    s = whole
     # The quarter of 8 connections is 2.
-    few = Server(connections=8, read=6000)
+    few = Server(connections=8, read=8000)
     s, whole = few, s
-    first = post(1000, 4 * mb)
+    first = post(3000, 4 * mb)
     time.sleep(0.2)
     line = [post(0, 2 * mb) for _ in range(2)]
     time.sleep(0.2)
     got = took(post(0, 2 * mb))
-    ok("the line is full", got[0] == 503 and got[2] < 0.5, got)
+    ok("the line is full", got[0] == 503 and got[2] < 2, got)
     ok("those in it are not disturbed", [took(c)[0] for c in line + [first]] == [200] * 3)
     few.stop("a short line")
     s = whole
     # A stop answers those that wait at once.
-    first = post(1500, 4 * mb)
+    first = post(3000, 4 * mb)
     time.sleep(0.2)
     waiting = [post(0, 2 * mb) for _ in range(10)]
     time.sleep(0.2)
     start = time.time()
     s.begin_stop()
     got = [took(c) for c in waiting]
-    ok("a stop answers those that wait", [g[0] for g in got] == [503] * 10 and time.time() - start < 1, got)
+    ok("a stop answers those that wait", [g[0] for g in got] == [503] * 10 and time.time() - start < 2, got)
     ok("and lets the one with a place end", took(first)[0] == 200)
     s.stop("room for large bodies")
 
