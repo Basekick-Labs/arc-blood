@@ -113,7 +113,8 @@ try:
     # Somebody else's tables: one is elsewhere, one is where ours are.
     far = root + '/far/metadata/v1.metadata.json'; near = home('db', 'py') + '/metadata/00000-x.metadata.json'
     for name, at in (('far', far), ('py', near)):
-        os.makedirs(os.path.dirname(at)); shutil.copy(version('keep', 'cpu'), at)
+        # Other programs do not set the properties of Arc's export.
+        os.makedirs(os.path.dirname(at)); json.dump({**json.load(open(version('keep', 'cpu'))), 'properties': {}}, open(at, 'w'))
         in_db("INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name, metadata_location) VALUES ('arc', ?, ?, ?)", PREFIX + '_db', name, 'file://' + at)
     start(ARC, False)
     began = time.time(); assert 'not of this server' in must((200,), 'DELETE', '/api/v1/databases/db?confirm=true'); assert time.time() - began < 5, 'the delete waited for passes that nobody runs'
