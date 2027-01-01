@@ -23,7 +23,7 @@ result.json and the log, and memory.txt. A failure keeps all files.
 
 DuckDB keeps no data of files on S3 in memory here: that cache fills for hours by design, and would hide what else grows.
 """
-import argparse, base64, collections, contextlib, csv, ctypes, datetime, gzip, http.client, json, math, os, random, re, shutil, signal, socket, statistics, struct, subprocess, sys, tempfile, threading, time
+import argparse, base64, collections, contextlib, csv, ctypes, datetime, errno, gzip, http.client, json, math, os, random, re, shutil, signal, socket, statistics, struct, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'conformance'))
@@ -155,11 +155,22 @@ def every(seconds, first=None, end=None):
 
 # ---------------------------------------------------------------- the server
 
+def connect(timeout):
+    """A connection. Other programs can use up the ports of the machine for a moment; no request has left by then, so it waits."""
+    end = time.time() + 120
+    while True:
+        c = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+        try: c.connect(); return c
+        except OSError as e:
+            if e.errno != errno.EADDRNOTAVAIL or time.time() > end: raise
+            count('waits_for_a_port')
+            time.sleep(1)
+
 class Client:
     """One connection that is kept."""
     def __init__(self, token=ADMIN): self.token, self.c, self.used = token, None, 0.0
     def raw(self, method, path, body=None, headers=(), timeout=120):
-        if self.c is None or time.time() - self.used > 50: self.close(); self.c = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+        if self.c is None or time.time() - self.used > 50: self.close(); self.c = connect(timeout)
         try:
             at = time.time(); self.c.request(method, path, body, {'Authorization': 'Bearer ' + self.token, **dict(headers)})
             a = self.c.getresponse(); text = a.read(); self.used = time.time()
