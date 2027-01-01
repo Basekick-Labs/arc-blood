@@ -51,6 +51,25 @@ pub enum NotChanged {
     Unknown(str),
 }
 
+/// What became of files that somebody wanted to remove. See [[remove_cold]].
+@derive(Eq, Show)
+pub enum Removed {
+    /// None of them counts any more, and a power loss does not bring them back. The objects go later.
+    Done,
+    /// It may come or go until the list is settled. Delete nothing, and ask for the same again.
+    Unclear(str),
+    /// Nothing has changed.
+    Failed(str),
+}
+
+/// Files of the cold store that shall not count any more, and hot files that the caller deletes right after this, all with one
+/// write of the list. `table` is `database/measurement`, and the keys are those of [[ColdFile.key]] and of the hot files. The
+/// caller has a hold of all of them. Files of another table are refused. It needs neither the cold store nor a license.
+///
+/// A file in `cold` that is in the cold store no more is done, unless it counts in the hot store again: then the answer is
+/// `Failed`, and the caller has to look again. A hot copy of one that is left is deleted by this package, not by the caller. `hot` is what [[Cold.before_delete]] does, which is not needed then.
+pub fn remove_cold(hold: compaction.Hold, table: str, cold: Vec<str>, hot: Vec<str>) -> Removed needs { Cold } { Cold.remove(hold, table, cold, hot) }
+
 /// Which files are in the cold store. It is empty on a server that never moved a file.
 pub shareable service Cold {
     /// Reads the lists that are not known yet. The caller has a hold of all files. The answer is "", or
@@ -70,6 +89,12 @@ pub shareable service Cold {
     fn blocked(prefix: str) -> Option<str>;
     /// Before hot files are deleted, with their hold: forgets copies that do not count yet.
     fn before_delete(files: Vec<str>) fails { storage.Error };
+    /// See [[remove_cold]].
+    fn remove(hold: compaction.Hold, table: str, cold: Vec<str>, hot: Vec<str>) -> Removed;
+    /// How many objects count no more and are still to be deleted.
+    fn to_remove() -> u64;
+    /// The tables with files that count nowhere and may still have a copy in the hot store, without a slash at the end.
+    fn removing() -> Vec<str>;
     /// The tables that [[Cold.retry]] has to look at.
     fn troubled() -> Vec<str>;
     /// Reads the list again, or ends a write with an unknown outcome. The caller has a hold of the table.
@@ -113,6 +138,8 @@ priv struct TableState {
     /// Why the list cannot be used.
     trouble: Option<Trouble>
     changes: u64
+    /// How many entries of `list` are `removing`. [[Lists.put]] counts them.
+    removing: u64 = 0
 }
 
 priv struct Pending { next: TableList, then: Unclear }
@@ -138,7 +165,9 @@ priv fn Lists.table(k: Lists, table: str) -> Option<TableState> { std.sync.Mutex
 priv fn Lists.put(k: Lists, table: str, move state: TableState) {
     std.sync.Mutex.with(k.all, |mut a: AllLists| {
         a.changes += 1
-        a.tables.insert(table.clone(), TableState { changes: a.changes, ..state.clone() })
+        let removing: u64 = 0
+        state.list.entries.for_each { _, e => if e.state == .Removing { removing += 1 } }
+        a.tables.insert(table.clone(), TableState { changes: a.changes, removing, ..state.clone() })
     })
 }
 
@@ -465,17 +494,90 @@ fn Lists.before_delete(k: Lists, files: [str]) needs { storage.Storage, std.Log 
         if now.trouble is .Some(why) { fail busy(why.text) }
         k.settle(table, mut now) catch { e => fail busy(text_of_failure(e)) }
         let next = now.list.clone()
-        for f in files {
-            if !f.starts_with("$table/") { continue }
-            let key: str = f[table.len() + 1..f.len()].clone()
-            let .Some(e) = next.entries.get_cloned(key) else { continue }
-            // Nobody should ask for these: [[Cold.keys]] has them.
-            if e.state != .Copying { fail busy("$f does not count any more: its rows are in cold storage, or deleted") }
-            let _ = next.entries.remove(key)
-            next.drop.push(object_of(key, e.tag))
-        }
+        if next.forget_copies(table, files) is .Some(why) { fail busy(why) }
         k.write(table, now, next, .Again, MAX_LIST) catch { e => fail busy(text_of_failure(e)) }
     }
+}
+
+fn Lists.remove(k: Lists, _hold: compaction.Hold, table: str, cold: [str], hot: [str]) -> Removed needs { storage.Storage, std.Log } {
+    k.writing.acquire(1)
+    defer k.writing.release(1)
+    if k.is_unknown() { return .Failed(NOT_KNOWN.clone()) }
+    let all = cold.to_vec()
+    for f in hot { all.push(f.clone()) }
+    let others: std.BTreeMap<str, Option<TableState>> = std.BTreeMap.new()
+    for f in all {
+        if !f.starts_with("$table/") { return .Failed("$f is not a file of $table") }
+        for name in tables_of_path(f) {
+            if name == table { continue }
+            if !others.contains(name) { others.insert(name.clone(), k.table(name)) }
+            // Its entry would stay, and that table could not be read once the hot file is gone.
+            if others.get_cloned(name) is .Some(.Some(t)) && (t.trouble is .Some(_) || t.pending is .Some(_) || t.list.entries.contains(f[name.len() + 1..f.len()].clone())) { return .Failed(MIXED.clone()) }
+        }
+    }
+    // Without a list nothing is in the cold store.
+    let .Some(now) = k.table(table) else { return hot_again(cold) }
+    if now.trouble is .Some(why) { return .Failed(why.text.clone()) }
+    k.settle(table, mut now) catch { e => return not_removed(e) }
+    let next = now.list.clone()
+    let absent: Vec<str> = []
+    for f in cold {
+        let key: str = f[table.len() + 1..f.len()].clone()
+        let .Some(e) = next.entries.get_cloned(key) else {
+            absent.push(f.clone())
+            continue
+        }
+        if e.state == .Removing { continue }
+        if e.state == .Copying { return .Failed("$f still counts in the hot store") }
+        // Whether a hot copy is left, and whether its removal would survive a power loss, is for [[Mover.clear_removed]]. Until then
+        // the entry says that the copy does not count.
+        next.drop.push(object_of(key, e.tag))
+        next.entries.insert(move key, Entry { state: .Removing, ..e.clone() })
+    }
+    let others_done = hot_again(absent)
+    if others_done != .Done { return others_done }
+    if next.forget_copies(table, hot) is .Some(why) { return .Failed(why) }
+    // Taken back when it is unclear: the caller then reports that the rows are still there.
+    k.write(table, now, next, .TakeBack, MAX_LIST) catch { e => return not_removed(e) }
+    .Done
+}
+
+/// An entry goes away when its file is removed, and also when the object was found missing and the hot copy counts again. After a
+/// removal there is no hot file any more: see [[Mover.clear_removed]].
+priv fn hot_again(files: [str]) -> Removed needs { storage.Storage } {
+    for f in files {
+        match try storage.Storage.exists(.Hot, f) {
+            .Ok(false) => {},
+            .Ok(true) => return .Failed("$f counts in the hot store again"),
+            .Err(e) => return .Failed("$f cannot be looked for in the hot store: ${e.text}"),
+        }
+    }
+    .Done
+}
+
+priv fn not_removed(e: NotChanged) -> Removed { match e { .Refused(why) => .Failed(why.clone()), .Unknown(why) => .Unclear(why.clone()) } }
+
+/// Takes the entries of copies away that do not count yet, for hot files that are about to be deleted. The answer is why one of
+/// them must not be.
+priv fn TableList.forget_copies(mut l: TableList, table: str, files: [str]) -> Option<str> {
+    for f in files {
+        if !f.starts_with("$table/") { continue }
+        let key: str = f[table.len() + 1..f.len()].clone()
+        let .Some(e) = l.entries.get_cloned(key) else { continue }
+        // Nobody should ask for these: [[Cold.keys]] has them.
+        if e.state != .Copying { return .Some("$f does not count any more: its rows are in cold storage, or deleted") }
+        let _ = l.entries.remove(key)
+        l.drop.push(object_of(key, e.tag))
+    }
+    .None
+}
+
+fn Lists.to_remove(k: Lists) -> u64 {
+    std.sync.Mutex.with(k.all, |mut a: AllLists| -> u64 {
+        let n: u64 = 0
+        a.tables.for_each { _, t => n += t.list.drop.len() }
+        n
+    })
 }
 
 priv fn busy(why: str) -> storage.Error { storage.Error { kind: .Transient, text: why.clone() } }
@@ -508,6 +610,9 @@ pub layer Cold.Lists: Cold needs { storage.Storage, std.sys.Fs, std.Log } {
     fn keys(prefix: str) -> Vec<str> { lists.keys(prefix) }
     fn blocked(prefix: str) -> Option<str> { lists.blocked(prefix) }
     fn before_delete(files: Vec<str>) fails { storage.Error } { lists.before_delete(files)? }
+    fn remove(hold: compaction.Hold, table: str, cold: Vec<str>, hot: Vec<str>) -> Removed { lists.remove(hold, table, cold, hot) }
+    fn to_remove() -> u64 { lists.to_remove() }
+    fn removing() -> Vec<str> { lists.those({ t => t.removing > 0 }).map({ t => t[0..t.len() - 1].clone() }) }
     fn troubled() -> Vec<str> { lists.troubled() }
     fn retry(table: str) { lists.retry(table) }
     fn listed() -> Vec<str> { lists.those({ _ => true }).map({ t => t[0..t.len() - 1].clone() }) }
