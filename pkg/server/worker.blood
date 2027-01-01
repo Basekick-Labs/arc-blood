@@ -1,14 +1,12 @@
 namespace server
 
-/// One request on its way to a worker.
-linear struct Job {
-    conn: u64
-    /// Only authenticate: the body has not been read yet.
-    head_only: bool
-    /// The body is longer than a caller without a token may send.
-    too_long: bool
-    req: Request
-    out: std.sync.Sink<Done>
+/// Something for a worker.
+linear enum Job {
+    /// A request. `head_only`: only authenticate, the body has not been read yet. `too_long`: the body is longer than a
+    /// caller without a token may send.
+    Handle { conn: u64, head_only: bool, too_long: bool, req: Request, out: std.sync.Sink<Done> }
+    /// A request that was answered by another task than its handler.
+    Finish { parked: std.sync.Channel<Parked>, response: Response }
 }
 
 /// What a worker gives back. Every job ends with exactly one.
@@ -52,12 +50,16 @@ fn Shop.again(s: Shop, conn: u64) {
 }
 
 fn Shop.port(s: Shop, conn: u64, parts: std.sync.Channel<Part>) -> Port {
-    Port { conn, parts: parts.sink(), ready: s.ready.share(), waker: s.waker.share() }
+    Port { conn, parts: parts.sink(), ready: s.ready.share(), waker: s.waker.share(), jobs: s.jobs.share() }
 }
 
 fn Shop.hand_out(s: Shop, move job: Job) {
     std.sync.Shared.with(s.running, { a => { let _ = a.fetch_add(1, .AcqRel) } })
-    match s.jobs.try_send(move job) {
+    send_job(s.jobs, move job)
+}
+
+fn send_job(jobs: std.sync.Sink<Job>, move job: Job) {
+    match jobs.try_send(move job) {
         .Ok(_) => {}
         .Err(.Full { item }) => drop_job(move item)
         .Err(.Closed { item }) => drop_job(move item)
@@ -65,9 +67,13 @@ fn Shop.hand_out(s: Shop, move job: Job) {
 }
 
 fn drop_job(move job: Job) {
-    let Job { req, out, .. } = move job
-    req.release()
-    out.release()
+    match move job {
+        .Handle { req, out, .. } => {
+            req.release()
+            out.release()
+        }
+        .Finish { parked, .. } => parked.close_drain { move p => drop_parked(move p) }
+    }
 }
 
 fn drop_done(move d: Done) {
@@ -117,8 +123,25 @@ priv const START_NS: u64 = 10_000_000_000
 fn work(jobs: std.sync.Channel<Job>, ready: std.sync.Channel<u64>, running: std.sync.Shared<std.sync.Atomic<u64>>, routes: Routes, waker: std.sys.Waker)
     needs { Handler, Gate, Observer, arc_metrics.Metrics, std.Log, std.sys.Clock } {
     while true {
-        let Job { conn, head_only, too_long, req, out } = jobs.recv() catch { std.sync.ChannelClosed {} => return }
-        let done = run_job(move req, head_only, too_long, routes)
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => return }
+        let (conn, done, out) = match move job {
+            .Handle { conn, head_only, too_long, req, out } => match run_job(move req, head_only, too_long, routes) {
+                .Ready { done } => (conn, move done, move out)
+                // Whoever has the `Later` answers, or has answered already.
+                .Later { req, parking, from, at, answering } => {
+                    park(move parking, Parked { conn, req: move req, out: move out, from, at, answering })
+                    continue
+                }
+            }
+            .Finish { parked, response } => {
+                // At once, or when the handler has returned on its own worker.
+                let got = try parked.recv()
+                parked.close_drain { move p => drop_parked(move p) }
+                let .Ok(p) = move got else { continue }
+                let Parked { conn, req, out, from, at, answering } = move p
+                (conn, finish(move req, move response, from, at, answering), move out)
+            }
+        }
         // The loop has dropped the connection when nobody takes the result.
         match out.try_send(move done) {
             .Ok(_) => {}
@@ -132,7 +155,13 @@ fn work(jobs: std.sync.Channel<Job>, ready: std.sync.Channel<u64>, running: std.
     }
 }
 
-priv fn run_job(move req: Request, head_only: bool, too_long: bool, routes: Routes) -> Done needs { Handler, Gate, Observer, arc_metrics.Metrics, std.Log, std.sys.Clock } {
+/// What a worker has after its part of a request.
+linear enum Ran {
+    Ready { done: Done }
+    Later { req: Request, parking: std.sync.Sink<Parked>, from: u64, at: std.time.Timestamp, answering: u64 }
+}
+
+priv fn run_job(move req: Request, head_only: bool, too_long: bool, routes: Routes) -> Ran needs { Handler, Gate, Observer, arc_metrics.Metrics, std.Log, std.sys.Clock } {
     let from = std.sys.Clock.now()
     // A request whose client is gone still runs: a write that arrived whole must not be lost. Only
     // once the server cancels open requests, nothing new starts: it could not end in time.
@@ -140,30 +169,55 @@ priv fn run_job(move req: Request, head_only: bool, too_long: bool, routes: Rout
         let response = Response.error(503, "Server shutting down")
         report(req, response, from)
         req.release()
-        return .Answer { response }
+        return .Ready { done: .Answer { response } }
     }
     // A request that was checked before its body was read comes here again. Its token may have been
     // revoked since, so the first answer does not count for the handler.
     match Gate.authenticate(req) {
         .Refuse { response } => {
             count_check(response.status != 401)
-            if head_only && too_long && response.status == 401 { return .Unread { req: move req, response } }
+            if head_only && too_long && response.status == 401 { return .Ready { done: .Unread { req: move req, response } } }
             report(req, response, from)
             req.release()
-            return .Answer { response }
+            return .Ready { done: .Answer { response } }
         }
         .Continue { caller } => { req.caller = caller }
     }
-    if head_only { return .Known { req: move req } }
+    if head_only { return .Ready { done: .Known { req: move req } } }
     // Only now, because a request with a body can be checked twice.
     if req.caller is .Token { .. } { count_check(true) }
     let (at, answering) = (std.sys.Clock.wall(), std.sys.Clock.now())
     let response = respond(routes, mut req)
+    if std.mem.take(mut req.parking) is .Some(parking) {
+        req.body = std.bytes.Bytes.new()
+        return .Later { req: move req, parking: move parking, from, at, answering }
+    }
     Observer.answered(req, response.status, at, std.u64.saturating_sub(if req.began_ns > 0 { req.began_ns } else { std.sys.Clock.now() }, answering))
     report(req, response, from)
     let streamed = req.port is .None
     req.release()
-    if streamed { .Streamed } else { .Answer { response } }
+    .Ready { done: if streamed { .Streamed } else { .Answer { response } } }
+}
+
+fn drop_ran(move r: Ran) {
+    match move r {
+        .Ready { done } => drop_done(move done)
+        .Later { req, parking, .. } => {
+            req.release()
+            parking.release()
+        }
+    }
+}
+
+/// The end of a request that was answered later.
+priv fn finish(move req: Request, move response: Response, from: u64, at: std.time.Timestamp, answering: u64) -> Done
+    needs { Observer, arc_metrics.Metrics, std.Log, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if req.waited_until == 0 { req.waited_until = now }
+    Observer.answered(req, response.status, at, std.u64.saturating_sub(now, answering))
+    report(req, response, from)
+    req.release()
+    .Answer { response }
 }
 
 /// Counts an answer, and logs it when it says that something went wrong. The time of a stream ends where
