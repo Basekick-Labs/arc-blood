@@ -282,7 +282,7 @@ On macOS nothing is given back, and the process stays at its highest size.
 Three clients that upload 313 MB of Parquet, 275 MB of CSV and the 12 MB file in turn, one import at a time, 60 seconds in a container of 8 GB,
 three runs each: the peak went from 4.7 to 5.4 GB before to 3.0 to 3.5 GB, with 18 or 19 imports in both. About half of that comes from two other things: the
 buffer of an upload grows to its size in a few steps and leaves less behind, and the body of a Parquet upload is dropped when its reader has
-the file. With more than one import at a time the body stays, since the file may have to be read again alone.
+the file. It stays while the reader shares the memory with others, since the file may have to be read again alone.
 
 With 1 GB of memory imports get 102 MB for DuckDB; a file that needs more is answered with 413.
 
