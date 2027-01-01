@@ -27,7 +27,7 @@ The rules are in [spec/storage.md](spec/storage.md), section 4a. The server does
 
 ### How it is tested
 
-On Azurite, the emulator of Microsoft, in CI, job "Server and conformance", step "Azure Blob storage on an emulator". The commands and the digest of the image are in `.github/workflows/ci.yml`. To run one of them by hand, start Azurite and set `AZURE_STORAGE_ACCOUNT`, `AZURE_STORAGE_KEY` and `AZURE_STORAGE_ENDPOINT` to its published test account.
+On Azurite, the emulator of Microsoft, in CI, job "Server and conformance", in the step that runs scripts side by side. The commands and the digest of the image are in `.github/workflows/ci.yml`. To run one of them by hand, start Azurite and set `AZURE_STORAGE_ACCOUNT`, `AZURE_STORAGE_KEY` and `AZURE_STORAGE_ENDPOINT` to its published test account.
 
 | Script | What it does |
 |---|---|
