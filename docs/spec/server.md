@@ -93,7 +93,7 @@ For the two texts that quote the input we keep the status and the text up to the
 The port answers 400 and closes when a request has both `Transfer-Encoding` and `Content-Length`, or more than one `Content-Length`, even when they are equal. RFC 9112, section 6.3, allows this and it leaves no doubt about where a request ends.
 
 `server.write_timeout` bounds writing; `cmd/arc/main.go:2976` raises it to `query.timeout` when that is higher, with a warning. In the port the deadline restarts whenever the client takes bytes.
-Body ceiling: Blood refuses a `Content-Length` above 4 GiB - 1, so a larger `max_payload_size` is capped there with a warning. The buffer of a body with a `Content-Length` grows to that size in a few large steps. A client gets room for at most sixteen times what it has sent, and what is not written yet takes no memory.
+Body ceiling: Blood refuses a `Content-Length` above 4 GiB - 1, so a larger `max_payload_size` is capped there with a warning. The buffer of a body with a `Content-Length` grows to that size in a few large steps. A client gets room for at most sixteen times what it has sent, and for at most 256 MB more than that. What is not written yet takes no memory with the usual settings of Linux and on macOS. It counts at once where the system counts address space: with `vm.overcommit_memory=2`, or below an `ulimit -v`.
 
 Success and handler errors carry: `Date`, `Content-Type`, `Content-Length`, then
 `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `X-Xss-Protection: 1; mode=block`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: geolocation=(), microphone=(), camera=()`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`.
