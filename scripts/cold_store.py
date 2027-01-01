@@ -229,7 +229,13 @@ for more, files_left in (('77', 1), (v, 0)):
         status, o = delete('v = ' + v, **dry); assert 'cold_deleted_files' not in o and o['deleted_count'] == 0 and len(o.get('cold_files', [])) == files_left, (more, dry, status, o)
         assert status == (200 if dry and files_left else 207), (more, dry, status, o)
     assert [e['state'] for e in json.load(open(path))['files'] if e['key'] == only['key']] == ['cold'] and store.call('GET', there)[1] != old
+    # Queries still have the old one in memory: a delete reads under a name of its own, which the store never sees.
+    assert asked(whole) == [] and not [p for p in proxy.paths if 'row-delete' in p or 'requester' in p]
     assert store.call('PUT', there, old)[0] == 200; until('the object', lambda: query(count('both'))[0] == 200); whole()
+# The delete's own name for an object would make these take out what a query leaves out.
+for where in ("v < 5 AND filename <> 'x'", 'v < 5 AND "FileName" IS NOT NULL'):
+    status, o = delete(where); assert status == 400 and 'filename cannot be used' in o['error'], (where, status, o)
+whole()
 # What other queries have in memory stays there: a delete that looks at every file costs them nothing.
 whole(); status, o = delete('v < 5', dry_run=True); assert status == 200 and len(o['cold_deleted_files']) == 4 and asked(whole) == [], (status, o)
 shutil.rmtree(made); print('ok: a delete looks at the objects as they are now')
@@ -330,9 +336,9 @@ start({**cold, COLD + 'S3_ACCESS_KEY': 'OTHERCANARY', COLD + 'S3_SECRET_KEY': SE
 # A file that is gone, and a wrong prefix.
 start({**cold, **fixed, COLD + 'S3_PREFIX': 'arc'}); without(why='a file of this table is missing in cold storage'); stop()
 print('ok: a wrong prefix')
-text = said()
+text = said(); assert 'Cannot count the rows of files in cold storage' in text and 'row-delete' not in text
 assert not [p for p in proxy.paths + secure.paths if not p.startswith(('GET ', 'HEAD '))], 'only reads'
 for secret in ('CANARY',): assert secret not in text, text[max(0, text.find(secret) - 200):][:400]
 for x in heard:
-    for name in ('CANARY', BUCKET, ':%d' % proxy.port, ':%d' % secure.port, 'abcd1234', '127.0.0.1'): assert name not in x, (name, x[:600])
+    for name in ('CANARY', 'row-delete', BUCKET, ':%d' % proxy.port, ':%d' % secure.port, 'abcd1234', '127.0.0.1'): assert name not in x, (name, x[:600])
 print('ok: %d answers name no key, bucket or address' % len(heard))
