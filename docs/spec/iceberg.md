@@ -55,7 +55,7 @@ A pass compares two lists, by path and size: the files that a query of Arc would
 ### Reading what is there
 - Fields of a manifest are found by their ids, because Go and Java write them in different orders. A manifest has to have the length and the numbers of files and rows that its list names, and its days must lie within the list's; otherwise it is refused, because a damaged file would lose rows without an error.
 - Members of the metadata that the port does not know are written again as they were: statistics, a column's comment, what `main` says about keeping snapshots. Not kept: anything beyond the two members of an entry in the snapshot log and the metadata log, and `distinct_counts` of a data file, which the format has given up.
-- An older Go Arc entered files without statistics under no day at all. They are read, and kept or removed as they are; the pass enters them again with their day, as Go does.
+- An older Go Arc entered files without statistics under no day at all. They are read, and kept or removed as they are; the pass enters them again with their day, as Go does, and so it does with a file that is in the table twice. At most 256 of these and of other new files go into one commit. An entry whose file cannot be entered again stays as it is, and is shown as waiting; Go drops one whose rows are of several days.
 - An old file whose own sequence number of the file is missing keeps it missing.
 - Refused, with the reason, and never changed: a format version other than 2, another partition than ours or a second one, a branch or tag besides `main`, a current schema with a type that Arc does not write, manifests with deleted rows, files that are not Parquet or are encrypted, metadata that contradicts itself.
 - Limits, because a small file can hold millions of equal rows: 64 MiB and a million values for the metadata, 512 MiB in memory for one manifest or one list.
@@ -65,7 +65,7 @@ Path, size, number of rows, day, and for each column the number of values and nu
 
 A file is left out, counted and named in the log, when its rows are of more than one UTC day or have no time. When only the statistics are missing, Go reads the day from the rows. The port does not do that yet: the file waits like one that cannot be read, and is named. That comes before the server switches the export on.
 
-A file that cannot be read now, or whose size is not the listed one, is left out of this pass. If files of the same UTC day would be **removed** in it, the whole day waits instead: the file can be the output of a compaction, and its inputs must not leave the table without it. A day that waits keeps its old entries, so a reader gets an error at worst and never misses rows silently. Such days are in a metric and in the log, because a file that stays broken holds up its day until somebody removes it.
+A file that cannot be read now, or whose size is not the listed one, is left out of this pass. If files of the same UTC day would be **removed** in it, the whole day waits instead, also for a file that is left out and has rows: the file can be the output of a compaction, and its inputs must not leave the table without it. A day that waits keeps its old entries, so a reader gets an error at worst and never misses rows silently. Such days are in a metric and in the log, because a file that stays broken holds up its day until somebody removes it.
 
 Entries that a commit takes over from an older manifest, and those it marks as deleted, carry their sequence numbers explicitly; only new ones inherit. The time of a snapshot is never before that of the last one, also when the clock went back.
 
@@ -75,11 +75,11 @@ The list has to be the one of Arc's queries. The loop that makes it is private i
 
 It fails, and the pass ends without a commit, when the view refuses and when storage lists nothing although there are files, for example behind a link. A name that cannot be a data file is reported beside the list, and for its day section 3 applies. None of these is ever read as "the files are gone".
 
-The view is asked once more right before a commit, and compared as a whole: hiding a file does not raise its counter. When it changed, the pass begins again. The third time it makes a second list, and the days that lost a file since the first one wait; so a busy table is not held up for ever, and it is shown as waiting, with these days.
+The view is asked once more right before a commit, and compared as a whole: hiding a file does not raise its counter. When it changed, the pass begins again. The third time it makes a second list, a file that is gone in it is not entered, and the days that lost one since the first list remove nothing; so a busy table is not held up for ever, and it is shown as waiting, with these days.
 
-Files are compared by location and size. Which files belong together is decided by the day of their **paths**, for those on the disk and those in the table alike: what takes the place of a file is below the same day. The day of the rows is only what the table says about a file. A path without a day can belong to any: such a file goes into the same commit as every removal, and waits with each that waits.
+Files are compared by location and size. Which files belong together is decided by the day of their **paths**, for those on the disk and those in the table alike: what takes the place of a file is below the same day. The day of the rows is only what the table says about a file. A path without a day can belong to any. So when a file without one comes or goes in a pass that removes files, all removals and what can take their place go into one commit, or none of it when one of these files has to wait. What can come with any commit does not wait for them.
 
-Files that cannot be in the table do not count for the limit of a commit, so they never keep out others.
+Only files that go into the commit count for its limit, so those that wait or are left out never keep out others. "There is more" is only said after a commit.
 
 Names that are not data:
 - `<prefix>_*.db` in the storage root, in every listing: databases, retention, compaction, backup's list of databases. Creating it or writing to it is refused with 400.
