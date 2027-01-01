@@ -9,7 +9,7 @@ and a row without a clear answer at most once. The rows have no tags, so no job 
 At the end no manifest is left, and one more start finds the same rows.
 
 It is a test of crashes between batches. It cannot tell which position in the write-ahead log they use: the log is done with the rows
-of the files that are deleted by then. The tests in pkg/compaction/log_moment_tests.blood do that.
+of the files that are deleted by then. The tests in pkg/compaction do that.
 """
 import glob, http.client, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
