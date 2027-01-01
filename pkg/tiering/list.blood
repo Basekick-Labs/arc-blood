@@ -4,7 +4,7 @@ namespace tiering
 pub const LISTS: str = "_arc_tiering/files/"
 
 @derive(Copy, Eq, Show)
-enum FileState {
+pub enum FileState {
     /// The hot file counts. The object may exist, whole or not.
     Copying,
     /// The object counts, and never a hot file with this key.
@@ -14,31 +14,51 @@ enum FileState {
 }
 
 @derive(Eq, Show)
-struct Entry {
+pub struct Entry {
     /// Letters that only this upload has. Empty for a file that Go Arc moved: its object has the name of the key.
-    tag: str
-    state: FileState
-    size: i64
+    pub tag: str,
+    pub state: FileState,
+    pub size: i64,
     /// Go Arc does not know these two.
-    rows: Option<i64>
-    newest_us: Option<i64>
+    pub rows: Option<i64>,
+    pub newest_us: Option<i64>,
     /// Unix seconds.
-    since: i64
+    pub since: i64,
+    /// Which of the list's `schemas`, or `.None` when nobody has looked yet.
+    pub schema: Option<str>,
     /// Why the last try to move the file was refused.
-    refused: Option<str>
+    pub refused: Option<str>,
 }
 
 /// All keys and names are relative to the table, so a list cannot name anything outside of it.
 @derive(Eq, Show)
-struct TableList {
+pub struct TableList {
     /// Why the operator has to decide first.
-    waits: Option<str>
-    entries: std.BTreeMap<str, Entry>
+    pub waits: Option<str>,
+    pub entries: std.BTreeMap<str, Entry>,
     /// Objects that count no more and have to be deleted.
-    drop: Vec<str>
+    pub drop: Vec<str>,
+    /// Name and type of the columns, in the order of the file, by [[schema_id]]. The type is a text of `pkg/ingest`. Most files
+    /// of a table have the same, so each set is there once.
+    pub schemas: std.BTreeMap<str, Vec<(str, str)>> = std.BTreeMap.new(),
 }
 
 fn TableList.none() -> TableList { TableList { waits: .None, entries: std.BTreeMap.new(), drop: [] } }
+
+/// Equal columns in the same order have the same one, and others have another one.
+fn schema_id(columns: [(str, str)]) -> str {
+    let text = gocompat.encode([StoredColumn { name: c.0.clone(), kind: c.1.clone() } for c in columns])
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))[0..32].clone()
+}
+
+fn TableList.columns_of(l: TableList, e: Entry) -> Option<Vec<(str, str)>> { l.schemas.get_cloned(e.schema.clone()?) }
+
+/// The same list without the sets that no file has.
+fn TableList.trimmed(l: TableList) -> TableList {
+    let schemas: std.BTreeMap<str, Vec<(str, str)>> = std.BTreeMap.new()
+    l.entries.for_each { _, e => if e.schema is .Some(id) && !schemas.contains(id) && l.schemas.get_cloned(id) is .Some(c) { schemas.insert(id.clone(), c) } }
+    TableList { waits: l.waits.clone(), entries: l.entries.clone(), drop: l.drop.clone(), schemas }
+}
 
 fn TableList.is_empty(l: TableList) -> bool { l.waits is .None && l.entries.is_empty() && l.drop.is_empty() }
 
@@ -60,6 +80,13 @@ priv const PARQUET: str = ".parquet"
 /// A list of that size has some hundred thousand files. A damaged one must not take all memory.
 const MAX_LIST: u64 = 67_108_864
 
+/// A list as long as this gets no more files. Taking files out makes it longer for a while, and it still has to fit into
+/// [[MAX_COPY]] then.
+const MAX_GROWN: u64 = 4_194_304
+
+/// What a version of an object can be read with.
+const MAX_COPY: u64 = 8_388_608
+
 /// A later version can mean something else by the same words.
 priv const VERSION: i64 = 1
 
@@ -75,9 +102,20 @@ priv struct StoredEntry {
     @std.Json(omit_empty)
     newest_us: Option<i64>
     since: i64
+    /// Which of `schemas`.
+    @std.Json(omit_empty)
+    schema: Option<str>
     @std.Json(omit_empty)
     refused: Option<str>
 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StoredColumn { name: str, kind: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StoredSchema { id: str, columns: Vec<StoredColumn> }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -85,6 +123,8 @@ priv struct StoredList {
     version: i64
     @std.Json(omit_empty)
     waits: Option<str>
+    @std.Json(omit_empty)
+    schemas: Option<Vec<StoredSchema>>
     files: Vec<StoredEntry>
     drop: Vec<str>
 }
@@ -92,13 +132,15 @@ priv struct StoredList {
 /// The text of the list. The same list always gives the same text.
 fn TableList.encode(l: TableList) -> str {
     let files: Vec<StoredEntry> = []
+    let schemas: Vec<StoredSchema> = []
+    for (id, columns) in l.schemas.entries_cloned() { schemas.push(StoredSchema { id: id.clone(), columns: [StoredColumn { name: c.0.clone(), kind: c.1.clone() } for c in columns] }) }
     for (key, e) in l.entries.entries_cloned() {
         let state = match e.state { .Copying => "copying", .Cold => "cold", .Removing => "removing" }
-        files.push(StoredEntry { key: key.clone(), tag: e.tag.clone(), state, size: e.size, rows: e.rows, newest_us: e.newest_us, since: e.since, refused: e.refused.clone() })
+        files.push(StoredEntry { key: key.clone(), tag: e.tag.clone(), state, size: e.size, rows: e.rows, newest_us: e.newest_us, since: e.since, schema: e.schema.clone(), refused: e.refused.clone() })
     }
     let drop = l.drop.clone()
     drop.sort()
-    gocompat.encode(StoredList { version: VERSION, waits: l.waits.clone(), files, drop })
+    gocompat.encode(StoredList { version: VERSION, waits: l.waits.clone(), schemas: if schemas.is_empty() { .None } else { .Some(schemas) }, files, drop })
 }
 
 /// Reads a list. Whatever is not understood completely is an error: a list that is taken for a shorter
@@ -111,7 +153,13 @@ fn decode_list(body: [u8]) -> Result<TableList, str> {
     } }
     if stored.version != VERSION { return .Err("it has version ${stored.version}, and this server knows only $VERSION") }
     let out = TableList { waits: stored.waits.clone(), entries: std.BTreeMap.new(), drop: [] }
+    // And whether the object has to stay.
     let objects: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for s in stored.schemas.clone() ?? [] {
+        let columns: Vec<(str, str)> = [(c.name.clone(), c.kind.clone()) for c in s.columns]
+        if schema_id(columns) != s.id || out.schemas.contains(s.id) { return .Err("the schema ${quoted(s.id)} is there twice, or not the one that it says") }
+        out.schemas.insert(s.id.clone(), columns)
+    }
     for f in stored.files {
         let shown = quoted(f.key)
         let state = match f.state {
@@ -127,12 +175,13 @@ fn decode_list(body: [u8]) -> Result<TableList, str> {
         let object = object_of(f.key, f.tag)
         if !is_data_key(object) { return .Err("$shown has a name that is too long for its object") }
         if objects.contains(object) { return .Err("two files have the object ${quoted(object)}") }
-        objects.insert(object, true)
-        out.entries.insert(f.key.clone(), Entry { tag: f.tag.clone(), state, size: f.size, rows: f.rows, newest_us: f.newest_us, since: f.since, refused: f.refused.clone() })
+        objects.insert(object, state != .Removing)
+        if f.schema is .Some(id) && !out.schemas.contains(id) { return .Err("$shown has a schema that is not there") }
+        out.entries.insert(f.key.clone(), Entry { tag: f.tag.clone(), state, size: f.size, rows: f.rows, newest_us: f.newest_us, since: f.since, schema: f.schema.clone(), refused: f.refused.clone() })
     }
     for name in stored.drop {
         if !is_data_key(name) { return .Err("${quoted(name)} cannot be the name of an object") }
-        if objects.contains(name) { return .Err("the object ${quoted(name)} is to be deleted and in use, or there twice") }
+        if objects.get_cloned(name) == .Some(true) { return .Err("the object ${quoted(name)} is to be deleted and in use, or there twice") }
         objects.insert(name.clone(), true)
         out.drop.push(name.clone())
     }
@@ -160,7 +209,7 @@ priv fn is_tag(tag: str) -> bool {
 }
 
 /// The key of a table's list. `table` is `database/measurement`, without a slash at the end.
-fn list_key(table: str) -> str { "$LISTS$table.json" }
+pub fn list_key(table: str) -> str { "$LISTS$table.json" }
 
 /// The table that a file under [[LISTS]] belongs to.
 fn table_of(key: str) -> Option<str> {
