@@ -1,0 +1,380 @@
+namespace remote_storage
+
+priv struct Kept { data: Vec<u8>, etag: str, mark: str }
+
+/// `seen` has each call that asks for something, for example `piece k 4+4 if v1`.
+priv struct Memory { objects: std.BTreeMap<str, Kept> = std.BTreeMap.new(), open: std.BTreeMap<str, (str, Vec<u8>)> = std.BTreeMap.new(), next: u64 = 1, seen: Vec<str> = [], fail_next: Vec<store_http.Failure> = [], there: bool = true, careless: bool = false, fail_at: str = "", fail_with: Option<store_http.Failure> = .None }
+
+priv fn Memory.version(mut m: Memory) -> str {
+    m.next += 1
+    "v${m.next - 1}"
+}
+
+priv fn Memory.asked(mut m: Memory, what: str) -> Option<store_http.Failure> {
+    m.seen.push(what.clone())
+    if !m.fail_at.is_empty() && what.starts_with(m.fail_at) {
+        m.fail_at = ""
+        return m.fail_with.clone()
+    }
+    if !m.there { return .Some(store_http.Failure { what: .Refused, status: 404, code: "NoStore" }) }
+    match move (try m.fail_next.remove(0)) { .Ok(f) => .Some(f), .Err(std.NotFound) => .None }
+}
+
+priv const GONE: store_http.Failure = store_http.Failure { what: .Refused, status: 404, code: "NoObject" }
+
+/// A store without a network.
+priv layer InMemory(m: std.sync.Shared<std.sync.Mutex<Memory>>): Objects {
+    fn head(_on: storage.StoreId, name: str) -> Option<Head> fails { store_http.Failure } {
+        m.with_mutex { mut x =>
+            let bad = x.asked("head $name")
+            // As the stores: HEAD does not tell a missing store from a missing object.
+            if bad is .Some(f) && f.code != "NoStore" { return Result<Option<Head>, store_http.Failure>.Err(f) }
+            Result<Option<Head>, store_http.Failure>.Ok(x.objects.get_cloned(name).map({ move o => Head { size: o.data.len(), etag: o.etag.clone(), mark: o.mark.clone() } }))
+        }?
+    }
+    fn is_there(_on: storage.StoreId) -> bool fails { store_http.Failure } {
+        m.with_mutex { mut x =>
+            x.seen.push("store")
+            x.there
+        }
+    }
+    fn get_whole(_on: storage.StoreId, name: str) -> Option<Whole> fails { store_http.Failure } {
+        m.with_mutex { mut x =>
+            if x.asked("whole $name") is .Some(f) { return Result<Option<Whole>, store_http.Failure>.Err(f) }
+            Result<Option<Whole>, store_http.Failure>.Ok(x.objects.get_cloned(name).map({ move o => Whole { data: o.data.clone(), etag: o.etag.clone() } }))
+        }?
+    }
+    fn get_piece(_on: storage.StoreId, name: str, offset: u64, len: u64, etag: str) -> Piece fails { store_http.Failure } {
+        m.with_mutex { mut x =>
+            if x.asked("piece $name $offset+$len${if etag.is_empty() { "" } else { " if $etag" }}") is .Some(f) { return Result<Piece, store_http.Failure>.Err(f) }
+            let .Some(o) = x.objects.get_cloned(name) else { return Result<Piece, store_http.Failure>.Err(GONE.clone()) }
+            if !x.careless && !etag.is_empty() && etag != o.etag { return Result<Piece, store_http.Failure>.Err(store_http.Failure { what: .Refused, status: 412, code: "Changed" }) }
+            if offset >= o.data.len() { return Result<Piece, store_http.Failure>.Err(store_http.Failure { what: .Refused, status: 416, code: "Range" }) }
+            Result<Piece, store_http.Failure>.Ok(Piece { data: o.data[offset..std.num.min(o.data.len(), offset + len)].to_vec(), total: o.data.len(), etag: o.etag.clone() })
+        }?
+    }
+    fn put_if(_on: storage.StoreId, name: str, etag: str, body: [u8], _content_type: str) -> Option<str> fails { store_http.Failure } {
+        m.with_mutex { mut x =>
+            if x.asked("put_if $name '$etag'") is .Some(f) { return Result<Option<str>, store_http.Failure>.Err(f) }
+            let now = match x.objects.get_cloned(name) { .Some(o) => o.etag.clone(), .None => "" }
+            if now != etag { return Result<Option<str>, store_http.Failure>.Ok(.None) }
+            let v = x.version()
+            x.objects.insert(name.clone(), Kept { data: body.to_vec(), etag: v.clone(), mark: "" })
+            Result<Option<str>, store_http.Failure>.Ok(.Some(v))
+        }?
+    }
+    fn put(_on: storage.StoreId, name: str, body: [u8], content_type: str, mark: str) fails { store_http.Failure } {
+        m.with_mutex { mut x =>
+            if x.asked("put $name $content_type") is .Some(f) { return Result<(), store_http.Failure>.Err(f) }
+            let v = x.version()
+            x.objects.insert(name.clone(), Kept { data: body.to_vec(), etag: v, mark: mark.clone() })
+            Result<(), store_http.Failure>.Ok(())
+        }?
+    }
+    fn begin(_on: storage.StoreId, name: str, content_type: str, mark: str) -> Upload fails { store_http.Failure } {
+        m.with_mutex { mut x =>
+            if x.asked("begin $name") is .Some(f) { return Result<Upload, store_http.Failure>.Err(f) }
+            let id = x.version()
+            x.open.insert(id.clone(), (name.clone(), []))
+            Result<Upload, store_http.Failure>.Ok(Upload { name: name.clone(), content_type: content_type.clone(), mark: mark.clone(), id })
+        }?
+    }
+    fn push(_on: storage.StoreId, mut u: Upload, body: [u8]) fails { store_http.Failure } {
+        let id = u.id.clone()
+        m.with_mutex { mut x =>
+            if x.asked("push ${body.len()}") is .Some(f) { return Result<(), store_http.Failure>.Err(f) }
+            let .Some((name, all)) = x.open.get_cloned(id) else { return Result<(), store_http.Failure>.Err(store_http.Failure { what: .Refused, status: 404, code: "NoUpload" }) }
+            all.push_bytes(body)
+            x.open.insert(id.clone(), (name, all))
+            Result<(), store_http.Failure>.Ok(())
+        }?
+        u.parts.push("p")
+    }
+    fn complete(_on: storage.StoreId, u: Upload, alone: bool) fails { store_http.Failure } {
+        m.with_mutex { mut x =>
+            if x.asked("complete${if alone { " alone" } else { "" }}") is .Some(f) { return Result<(), store_http.Failure>.Err(f) }
+            let .Some((_, data)) = x.open.remove(u.id) else { return Result<(), store_http.Failure>.Err(store_http.Failure { what: .Refused, status: 404, code: "NoUpload" }) }
+            let v = x.version()
+            x.objects.insert(u.name.clone(), Kept { data, etag: v, mark: u.mark.clone() })
+            Result<(), store_http.Failure>.Ok(())
+        }?
+    }
+    fn drop(_on: storage.StoreId, u: Upload) fails { store_http.Failure } {
+        m.with_mutex { mut x =>
+            x.seen.push("drop")
+            let _ = x.open.remove(u.id)
+        }
+    }
+    fn settle(_on: storage.StoreId, name: str) fails { store_http.Failure } {
+        m.with_mutex { mut x =>
+            if x.asked("settle $name") is .Some(f) { return Result<(), store_http.Failure>.Err(f) }
+            for (id, u) in x.open.entries_cloned() { if u.0 == name { let _ = x.open.remove(id) } }
+            Result<(), store_http.Failure>.Ok(())
+        }?
+    }
+    /// Three names at a time.
+    fn page(_on: storage.StoreId, mut l: Listing) -> Option<Page> fails { store_http.Failure } {
+        if l.is_done() { return .None }
+        let (prefix, level, from) = (l.prefix.clone(), l.level, l.after.clone())
+        let page = m.with_mutex { mut x =>
+            if x.asked("page $prefix") is .Some(f) { return Result<Page, store_http.Failure>.Err(f) }
+            let out = Page {}
+            for name in x.objects.keys_cloned() {
+                if !name.starts_with(prefix) || name <= from && !from.is_empty() { continue }
+                if out.objects.len() + out.prefixes.len() == 3 { return Result<Page, store_http.Failure>.Ok(out) }
+                let rest = name[prefix.len()..].clone()
+                if level && rest.contains("/") {
+                    let p = "$prefix${rest.split("/")[0]}/"
+                    if !out.prefixes.contains(p) && p > from { out.prefixes.push(p) }
+                } else {
+                    let o = x.objects.get_cloned(name) ?? Kept { data: [], etag: "", mark: "" }
+                    out.objects.push(Listed { name: name.clone(), size: o.data.len(), modified: std.time.Timestamp { ns: 5 }, etag: o.etag.clone() })
+                }
+                out.next = name.clone()
+            }
+            out.next = ""
+            Result<Page, store_http.Failure>.Ok(out)
+        }?
+        if l.accept(page) is .Some(why) { fail store_http.Failure { what: .BadAnswer, message: why } }
+        .Some(page)
+    }
+    fn open_uploads(_on: storage.StoreId, prefix: str) -> Vec<str> fails { store_http.Failure } {
+        m.with_mutex { mut x =>
+            if x.asked("uploads $prefix") is .Some(f) { return Result<Vec<str>, store_http.Failure>.Err(f) }
+            Result<Vec<str>, store_http.Failure>.Ok(x.open.entries_cloned().map({ e => e.1.0.clone() }).filter({ k => k.starts_with(prefix) }))
+        }?
+    }
+    fn delete(_on: storage.StoreId, name: str) fails { store_http.Failure } {
+        m.with_mutex { mut x =>
+            if x.asked("delete $name") is .Some(f) { return Result<(), store_http.Failure>.Err(f) }
+            let _ = x.objects.remove(name)
+            Result<(), store_http.Failure>.Ok(())
+        }?
+    }
+    fn delete_all(_on: storage.StoreId, names: [str]) -> Vec<(str, store_http.Failure)> {
+        m.with_mutex { mut x =>
+            let out: Vec<(str, store_http.Failure)> = []
+            for n in names {
+                if x.asked("delete $n") is .Some(f) { out.push((n.clone(), f)) } else { let _ = x.objects.remove(n) }
+            }
+            out
+        }
+    }
+    fn meaning(f: store_http.Failure) -> Meaning {
+        match f.code { "NoObject" => .NoObject, "NoStore" => .NoStore, "Full" => .Full, "Unknown" => .NotSupported, _ => .Other }
+    }
+    fn text(f: store_http.Failure, operation: str) -> str { "$operation says ${f.code}" }
+}
+
+priv fn words() -> Words {
+    Words {
+        kind: .Azure, store: "Test", short: "Test", thing: "object", tag: "test", scheme: "test://", place: "box", get: "Get", head: "Head", put: "Put", list: "List", delete: "Delete", delete_many: "DeleteMany",
+        begin: "Begin", part: "Part", complete: "Complete", uploads: "Uploads", drops_all: true, most_parts: 100,
+    }
+}
+
+test "the shared layer keeps the promises" {
+    let m = std.sync.Shared.new_mutex(Memory {})
+    defer std.sync.Shared.release_mutex(move m)
+    provide { std.tasks.SimClock, std.sys.MemFs, std.sys.Random.Fixed, InMemory(m) } {
+        provide { storage.Storage.Local([]) } {
+            provide { RemoteStorage([RemoteStore { id: .Hot, name: "box", prefix: "p/" }], words(), Pieces { part: 30_000, block: 20_000 }) } {
+                assert std.text.join(storage.broken_promises(.Hot, storage.Promises { prefix: "check/", remote: true, big: 100_000 }), " | ") == ""
+            }
+        }
+    }
+}
+
+priv fn refused(status: u16, code: str, unsure: bool = false) -> store_http.Failure { store_http.Failure { what: .Refused, status, code: code.clone(), unsure } }
+
+/// The kind and text of an error, or what the call gave.
+priv fn told<T: std.Show>(r: Result<T, storage.Error>) -> str { match r { .Ok(v) => "$v", .Err(e) => "${e.kind}: ${e.text}".replace("ErrorKind.", "") } }
+
+test "what a failure means to the server" {
+    let m = std.sync.Shared.new_mutex(Memory {})
+    defer std.sync.Shared.release_mutex(move m)
+    provide { std.tasks.SimClock, std.sys.MemFs, std.sys.Random.Fixed, InMemory(m) } {
+        provide { storage.Storage.Local([]) } {
+            provide { RemoteStorage([RemoteStore { id: .Hot, name: "box", prefix: "p/" }], words(), Pieces { part: 4, block: 5 }) } {
+                assert storage.Storage.configured(.Hot) == .Some(storage.StoreInfo { kind: .Azure, root: "test://box/p/", prefix: "p/", folds_names: false, folds_case: false })
+                assert storage.Storage.configured(.Cold) == .None
+                // A write that can have happened is never "not stored", whatever the refusal says.
+                for (f, want) in [
+                    (refused(403, "Denied"), "Denied: failed to write to Test: Put says Denied"), (refused(403, "Denied", true), "OutcomeUnknown: failed to write to Test: Put says Denied"),
+                    (refused(404, "NoStore"), "StoreNotFound: failed to write to Test: Put says NoStore: storage: bucket or container does not exist"),
+                    (refused(507, "Full"), "NoSpace: failed to write to Test: Put says Full"), (store_http.Failure { what: .Cancelled }, "Caller: failed to write to Test: Put says "),
+                    (store_http.Failure { what: .NoAnswer, transient: true, unsure: true }, "OutcomeUnknown: failed to write to Test: Put says "), (store_http.Failure { what: .Refused, status: 503, transient: true }, "Transient: failed to write to Test: Put says "),
+                ] {
+                    m.with_mutex { mut y => y.fail_next.push(f.clone()) }
+                    assert told(try storage.Storage.write(.Hot, "a", b"x")) == want
+                }
+                m.with_mutex { mut y => y.fail_next.push(refused(501, "Unknown")) }
+                assert told(try storage.Storage.write_if(.Hot, "a", .None, b"x")) == "Unsupported: failed to write to Test: Put says Unknown"
+                assert told(try storage.Storage.write_if(.Hot, "a", .Some(""), b"x")).starts_with("Caller: ")
+                // Parts of 4 bytes, and the rest at the end. With the size known, no more and no less.
+                m.with_mutex { mut y => y.seen = [] }
+                assert (try storage.upload(.Hot, "db/a.parquet", storage.WriteOpts { size: .Some(10), alone: true }) { mut w => try storage.Storage.push(mut w, b"0123456789") }) is .Ok
+                assert m.with_mutex { y => std.text.join(y.seen, " | ") } == "begin p/db/a.parquet | push 4 | push 4 | push 2 | complete alone"
+                m.with_mutex { mut y => y.seen = [] }
+                assert told(try storage.upload(.Hot, "b", storage.WriteOpts { size: .Some(3) }) { mut w => try storage.Storage.push(mut w, b"0123456789") }) == "Caller: failed streamed upload to Test: test: body length does not match the declared size: body continues past the declared 3 bytes"
+                assert m.with_mutex { y => (y.seen[y.seen.len() - 1].clone(), y.open.is_empty()) } == ("drop", true)
+                // Every piece after the first is asked for with the version of the first.
+                m.with_mutex { mut y => y.seen = [] }
+                assert storage.Storage.read(.Hot, "db/a.parquet")? == b"0123456789".to_vec()
+                assert m.with_mutex { y => std.text.join(y.seen, " | ") } == "piece p/db/a.parquet 0+5 | piece p/db/a.parquet 5+5 if v2"
+                // A missing store says nothing about its objects.
+                m.with_mutex { mut y => y.there = false }
+                assert told(try storage.Storage.exists(.Hot, "none")) == "StoreNotFound: failed to check Test object existence: box box: storage: bucket or container does not exist"
+                assert told(try storage.Storage.read(.Hot, "none")).starts_with("StoreNotFound: ")
+                assert told(try storage.Storage.list_keys(.Hot, "")).starts_with("StoreNotFound: ")
+            }
+        }
+    }
+}
+
+test "an upload that was ended before the store knew of it" {
+    let m = std.sync.Shared.new_mutex(Memory {})
+    defer std.sync.Shared.release_mutex(move m)
+    provide { std.tasks.SimClock, std.sys.MemFs, std.sys.Random.Fixed, InMemory(m) } {
+        provide { storage.Storage.Local([]) } {
+            provide { RemoteStorage([RemoteStore { id: .Hot, name: "box", prefix: "p/" }], words(), Pieces { part: 100, block: 5 }) } {
+                for how in ["settle", "delete_staged", "neither"] {
+                    let r = two_uploads(how)?
+                    assert r == if how == "neither" { "[a, ab] then [a, ab]; push (), commit (), other ()" } else { "[a, ab] then [ab]; push (), commit Other: failed streamed upload to Test: Part says NoUpload, other ()" }
+                    assert storage.Storage.exists(.Hot, "a")? == (how == "neither") && storage.Storage.exists(.Hot, "ab")?
+                    assert storage.Storage.list_staged(.Hot, "")?.is_empty()
+                }
+            }
+        }
+    }
+}
+
+priv fn staged() -> str needs { storage.Storage } { match try storage.Storage.list_staged(.Hot, "") { .Ok(all) => "[${std.text.join(all.map({ o => o.path.clone() }), ", ")}]", .Err(e) => e.text.clone() } }
+
+priv fn two_uploads(how: str) -> str needs { storage.Storage } fails { storage.Error } {
+    let w = storage.Storage.begin(.Hot, "a", storage.WriteOpts {})?
+    let other = match move (try storage.Storage.begin(.Hot, "ab", storage.WriteOpts {})) {
+        .Ok(x) => move x
+        .Err(e) => {
+            storage.Storage.abort(move w)
+            fail e
+        }
+    }
+    let _ = try storage.Storage.push(mut w, b"held back")
+    let before = staged()
+    let _ = match how { "settle" => try storage.Storage.settle(.Hot, "a"), "delete_staged" => try storage.Storage.delete_staged(.Hot, "a"), _ => Result<(), storage.Error>.Ok(()) }
+    let after = staged()
+    let pushed = told(try storage.Storage.push(mut w, b"x"))
+    let done = told(try storage.Storage.commit(move w))
+    "$before then $after; push $pushed, commit $done, other ${told(try storage.Storage.commit(move other))}"
+}
+
+/// Reads `a` in pieces of 5 bytes, with `between` after the first one.
+priv fn read_with(m: std.sync.Shared<std.sync.Mutex<Memory>>, between: str) -> str needs { storage.Storage } fails { storage.Error } {
+    let r = storage.Storage.open(.Hot, "a", 0)?
+    let first = try storage.Storage.next(mut r, 5)
+    m.with_mutex { mut x =>
+        match between {
+            "replaced" => x.objects.insert("p/a", Kept { data: b"ABCDEFGHIJKL".to_vec(), etag: "other", mark: "" })
+            "replaced, and the store does not look" => {
+                x.careless = true
+                x.objects.insert("p/a", Kept { data: b"ABCDEFGHIJKL".to_vec(), etag: "other", mark: "" })
+            }
+            "shorter" => x.objects.insert("p/a", Kept { data: b"AB".to_vec(), etag: "other", mark: "" })
+            "deleted" => { let _ = x.objects.remove("p/a") }
+            _ => {}
+        }
+    }
+    let second = try storage.Storage.next(mut r, 5)
+    storage.Storage.close(move r)
+    "${told(first.map({ move b => std.text.from_utf8_lossy(b) }))}, ${told(second.map({ move b => std.text.from_utf8_lossy(b) }))}"
+}
+
+test "what the layer does when something goes wrong" {
+    let m = std.sync.Shared.new_mutex(Memory {})
+    defer std.sync.Shared.release_mutex(move m)
+    provide { std.tasks.SimClock, std.sys.MemFs, std.sys.Random.Fixed, InMemory(m) } {
+        provide { storage.Storage.Local([]) } {
+            provide { RemoteStorage([RemoteStore { id: .Hot, name: "box", prefix: "p/" }, RemoteStore { id: .Cold, name: "box", prefix: "q/" }], words(), Pieces { part: 4, block: 5 }) } {
+                // A reader stays with one version.
+                for (between, want) in [
+                    ("nothing", "01234, 56789"), ("replaced", "01234, Other: failed to read from Test: the object a was replaced while it was read; read it again from the start"),
+                    ("replaced, and the store does not look", "01234, Other: failed to read from Test: the object a was replaced while it was read; read it again from the start"),
+                    ("shorter", "01234, Other: failed to read from Test: the object a was replaced while it was read; read it again from the start"), ("deleted", "01234, ObjectNotFound: failed to read from Test: Get says NoObject"),
+                ] {
+                    m.with_mutex { mut x => x.careless = false }
+                    storage.Storage.write(.Hot, "a", b"0123456789")?
+                    assert (between.clone(), read_with(m, between)?) == (between.clone(), want.clone())
+                }
+                m.with_mutex { mut x => x.careless = false }
+                // The last request of an upload: the kind says whether it can have happened, and `alone` is passed on.
+                for (alone, f, want) in [(false, refused(503, "Busy", true), "OutcomeUnknown"), (true, refused(403, "Denied"), "Denied")] {
+                    m.with_mutex { mut x => x.seen = []; x.fail_at = "complete"; x.fail_with = .Some(f.clone()) }
+                    assert told(try storage.upload(.Hot, "b", storage.WriteOpts { alone }) { mut w => try storage.Storage.push(mut w, b"x") }).starts_with("$want: failed streamed upload to Test: Complete says ")
+                    assert m.with_mutex({ x => x.seen.contains("complete alone") }) == alone
+                }
+                // Neither a beginning nor a part that fails stays on the list, and its parts are dropped.
+                m.with_mutex { mut x => x.open = std.BTreeMap.new(); x.seen = [] }
+                for (at, dropped) in [("begin", false), ("push", true)] {
+                    m.with_mutex { mut x => x.fail_at = at.clone(); x.fail_with = .Some(refused(403, "Denied")) }
+                    assert told(try storage.upload(.Hot, "c", storage.WriteOpts {}) { mut w => try storage.Storage.push(mut w, b"01234") }).starts_with("Denied: ")
+                    assert (at.clone(), storage.Storage.list_staged(.Hot, "")?.len(), m.with_mutex({ x => x.seen.contains("drop") })) == (at.clone(), 0, dropped)
+                }
+                // One that is given up does not take another to the same key with it.
+                for (both, dropped) in [(true, false), (false, true)] {
+                    m.with_mutex { mut x => x.seen = [] }
+                    assert give_up(both)? == "()"
+                    assert (both, m.with_mutex({ x => x.seen.contains("drop") })) == (both, dropped)
+                }
+                // Nor does one that was ended already.
+                let w = storage.Storage.begin(.Hot, "d", storage.WriteOpts {})?
+                let settled = try storage.Storage.settle(.Hot, "d")
+                m.with_mutex { mut x => x.seen = [] }
+                storage.Storage.abort(move w)
+                assert told(settled) == "()" && !m.with_mutex({ x => x.seen.contains("drop") })
+                // To end the uploads to one key leaves those to another.
+                let w = storage.Storage.begin(.Hot, "e", storage.WriteOpts {})?
+                let settled = try storage.Storage.settle(.Hot, "f")
+                m.with_mutex { mut x => x.open = std.BTreeMap.new() }
+                let left = match try storage.Storage.list_staged(.Hot, "") { .Ok(all) => all.len(), .Err(_) => 99 }
+                storage.Storage.abort(move w)
+                assert "${told(settled)} $left" == "() 1"
+                // A store that refuses an offset inside the object has another one by now.
+                storage.Storage.write(.Hot, "a", b"0123456789")?
+                m.with_mutex { mut x => x.fail_at = "piece"; x.fail_with = .Some(refused(416, "Range")) }
+                assert told(try storage.Storage.read(.Hot, "a")).starts_with("Other: failed to read from Test: the object a was replaced")
+                // "Not supported" promises that nothing happened. An earlier try can have worked.
+                for (unsure, want) in [(false, "Unsupported: "), (true, "OutcomeUnknown: ")] {
+                    m.with_mutex { mut x => x.fail_at = "put_if"; x.fail_with = .Some(refused(400, "Unknown", unsure)) }
+                    assert told(try storage.Storage.write_if(.Hot, "g", .None, b"x")).starts_with(want)
+                }
+                // The same key in another bucket is another one.
+                m.with_mutex { mut x => x.open = std.BTreeMap.new() }
+                let w = storage.Storage.begin(.Cold, "a", storage.WriteOpts {})?
+                let hot = match try storage.Storage.list_staged(.Hot, "") { .Ok(all) => all.len(), .Err(_) => 99 }
+                let settled = try storage.Storage.settle(.Hot, "a")
+                let cold = match try storage.Storage.list_staged(.Cold, "") { .Ok(all) => all.len(), .Err(_) => 99 }
+                let done = told(try storage.Storage.commit(move w))
+                assert "$hot ${told(settled)} $cold $done" == "0 () 1 ()"
+            }
+        }
+    }
+}
+
+/// Gives an upload up, while another one to the same key runs or not, and says how that one ends.
+priv fn give_up(both: bool) -> str needs { storage.Storage } fails { storage.Error } {
+    let w = storage.Storage.begin(.Hot, "d", storage.WriteOpts {})?
+    if !both {
+        storage.Storage.abort(move w)
+        return "()"
+    }
+    let other = match move (try storage.Storage.begin(.Hot, "d", storage.WriteOpts {})) {
+        .Ok(x) => move x
+        .Err(e) => {
+            storage.Storage.abort(move w)
+            fail e
+        }
+    }
+    storage.Storage.abort(move w)
+    told(try storage.Storage.commit(move other))
+}
