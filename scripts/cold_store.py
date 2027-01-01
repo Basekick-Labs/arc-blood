@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 import s3
 
 BIN = os.path.abspath(sys.argv[1])
+CLI = os.environ.get('DUCKDB') or os.path.join(os.path.dirname(BIN), 'duckdb-cli')
 BUCKET, PREFIX = 'coldcanary', 'arc/x'
 KEY, SECRET, TOKEN = 'KEYCANARY', 'SECRETCANARY', 'TOKENCANARY'
 
@@ -211,14 +212,27 @@ json.dump(listed, open(path, 'w')); start({**cold, **fixed, 'ARC_DELETE_ENABLED'
 copy = [f for f in files('both') if f in [x['key'] for x in listed['files']]]; assert len(copy) == 1
 for where, n, far in (('v = 5', 1, 0), ('v = 0', 1, 1), ('v < 5', 5, 4), ('v > 7', 0, 0)):
     status, o = delete(where, dry_run=True); assert status == 200 and o['success'] and (o['deleted_count'], len(o.get('cold_deleted_files', []))) == (n, far) and 'cold_not_examined' not in o, (where, status, o)
-# What was read before is in memory, and the count is right without the store.
-proxy.mode = 'refuse'; status, o = delete('v < 5', dry_run=True); proxy.mode = 'pass'; assert status == 200 and (o['deleted_count'], len(o['cold_deleted_files'])) == (5, 4) and 'cold_not_examined' not in o, (status, o)
-stop(); start({**cold, **fixed, **uncached, 'ARC_DELETE_ENABLED': 'true', 'ARC_COMPACTION_ENABLED': 'true'})
-# Nothing in memory: while the store does not answer only the hot rows are found, and the answer says so.
+# While the store does not answer only the hot rows are found, and the answer says so.
 for mode in ('refuse', 'silent'):
     proxy.mode = mode; began = time.monotonic(); status, o = delete('v < 5', dry_run=True); took = time.monotonic() - began
     assert status == 207 and o['deleted_count'] == 1 and not o['success'] and 'cannot be read' in o['cold_not_examined'] and took < 150, (mode, status, o, took); print('ok: a count with a store that is %s: %.0f s' % (mode, took))
 proxy.mode = 'pass'; until('the cold rows', lambda: query(count('both'))[0] == 200); whole()
+# A delete never goes by what a query has in memory: what it takes out cannot come back. Somebody replaces an object by hand, by one with the same row and another one.
+only = [e for e in json.load(open(path))['files'] if e['state'] == 'cold' and e['key'] not in copy][-1]; there = '/%s/%s/k/both/%s-%s.parquet' % (BUCKET, PREFIX, only['key'][:-len('.parquet')], only['tag'])
+old = store.call('GET', there)[1]; made = tempfile.mkdtemp(prefix='arc-cold-made-'); one = made + '/one.parquet'; open(one, 'wb').write(old)
+def cli(sql): return subprocess.run([CLI, '-csv', '-noheader', '-c', "SET TimeZone = 'UTC'; " + sql], capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+v = cli("SELECT v FROM '%s'" % one)
+for more, files_left in (('77', 1), (v, 0)):
+    whole(); assert asked(whole) == []
+    cli("COPY (SELECT * FROM '%s' UNION ALL SELECT * REPLACE (%s::BIGINT AS v) FROM '%s') TO '%s.new' (FORMAT parquet)" % (one, more, one, one)); assert store.call('PUT', there, open(one + '.new', 'rb').read())[0] == 200
+    for dry in ({'dry_run': True}, {}):
+        status, o = delete('v = ' + v, **dry); assert 'cold_deleted_files' not in o and o['deleted_count'] == 0 and len(o.get('cold_files', [])) == files_left, (more, dry, status, o)
+        assert status == (200 if dry and files_left else 207), (more, dry, status, o)
+    assert [e['state'] for e in json.load(open(path))['files'] if e['key'] == only['key']] == ['cold'] and store.call('GET', there)[1] != old
+    assert store.call('PUT', there, old)[0] == 200; until('the object', lambda: query(count('both'))[0] == 200); whole()
+# What other queries have in memory stays there: a delete that looks at every file costs them nothing.
+whole(); status, o = delete('v < 5', dry_run=True); assert status == 200 and len(o['cold_deleted_files']) == 4 and asked(whole) == [], (status, o)
+shutil.rmtree(made); print('ok: a delete looks at the objects as they are now')
 # One file there and one here. The first has a hot copy, which must not bring the row back.
 status, o = delete('v IN (0, 5)'); assert status == 200 and o['deleted_count'] == 2 and len(o['cold_deleted_files']) == 1 and o['affected_files'] == 2, (status, o)
 assert rows(count('both')) == [[4, 4, 10]] and [e['state'] for e in json.load(open(path))['files']].count('cold') == 3
@@ -235,10 +249,8 @@ status, o = delete("v > '9' AND time >= '2023-11-15 00:00:00'", 'mixed', dry_run
 assert status == 200 and o['deleted_count'] == 3 and len(o['cold_deleted_files']) == 1, (status, o)
 status, o = delete("v < '9'", 'mixed'); assert status == 200 and o['deleted_count'] == 2, (status, o)
 assert sorted(rows('SELECT v FROM k.mixed')) == [['9'], ['9'], ['95']]
-# Also while the store does not answer, with nothing in memory.
-stop(); start({**cold, **fixed, **uncached, 'ARC_DELETE_ENABLED': 'true', 'ARC_COMPACTION_ENABLED': 'true'})
-proxy.mode = 'refuse'; status, o = delete('v = 4'); assert status == 207 and o['deleted_count'] == 1 and 'cannot be read' in o['cold_not_examined'], (status, o); proxy.mode = 'pass'
-stop(); start({**cold, **fixed, 'ARC_DELETE_ENABLED': 'true', 'ARC_COMPACTION_ENABLED': 'true'})
+# Also while the store does not answer.
+proxy.mode = 'refuse'; status, o = delete('v = 4'); assert status == 207 and o['deleted_count'] == 1, (status, o); proxy.mode = 'pass'
 for v in (0, 4, 5): assert ask('POST', '/api/v1/write/line-protocol', 'both v=%di %d\n' % (v, 1_700_000_000_000_000_000 + v * 3_600_000_000_000), {'x-arc-database': 'k'})[0] == 204
 assert ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200; until('the cold rows', lambda: query(count('both'))[0] == 200); whole()
 # Retention takes old files out by what their list says, also of a table that is only there and while the store does not answer.
