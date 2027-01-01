@@ -1,5 +1,5 @@
 """SeaweedFS (scripts/fetch-seaweedfs.sh) behind a proxy that loses answers and requests, for the tests that kill the server."""
-import contextlib, hashlib, os, random, socket, sys, threading, urllib.parse
+import contextlib, hashlib, os, random, re, socket, sys, threading, time, urllib.parse
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'conformance'))
 import s3
@@ -11,6 +11,8 @@ class Proxy:
         # When this answers true for the first line of a request, that is the last one that the store gets.
         self.last, self.is_cut = None, False
         self.read, self.contents, self.rewritten, self.turn = None, {}, [], threading.Lock()
+        # How long a request waits, by its first line.
+        self.wait = None
         self.rnd, self.socket = random.Random(seed), socket.create_server(('127.0.0.1', 0), backlog=100)
         self.port = self.socket.getsockname()[1]
         threading.Thread(target=self.run, daemon=True).start()
@@ -33,6 +35,7 @@ class Proxy:
                 chance = self.rnd.random() if self.faults else 1
                 if self.is_cut: return
                 if chance < 0.05: self.dropped += 1; return
+                if self.wait: time.sleep(self.wait(head.split(b'\r\n')[0]))
                 lines = [x for x in head.split(b'\r\n') if not x.lower().startswith(b'connection:')]
                 key = self.data_file(head.split(b'\r\n')[0].decode())
                 # One such write at a time, so that each content is seen.
@@ -77,6 +80,10 @@ class LossyStore:
         assert not self.proxy.rewritten, ('data files with a second content under their name', self.proxy.rewritten)
         b = s3.Bucket.__new__(s3.Bucket); b.store, b.name, b.prefix = self.store, self.bucket, prefix.rstrip('/')
         return [k.removeprefix(prefix) for k in b.list() if k.startswith(prefix)]
+    def uploads(self, prefix):
+        """The keys with an upload that is still open."""
+        status, body, _ = self.store.call('GET', '/' + self.bucket, query=[('uploads', ''), ('prefix', prefix)]); assert status == 200, (status, body)
+        return re.findall(rb'<Key>([^<]*)</Key>', body)
     def settings(self, prefix):
         """For a server with its data under `prefix`."""
         return dict(ARC_STORAGE_BACKEND='s3', ARC_STORAGE_S3_BUCKET=self.bucket, ARC_STORAGE_S3_PREFIX=prefix, ARC_STORAGE_S3_ENDPOINT='http://127.0.0.1:%d' % self.proxy.port,
