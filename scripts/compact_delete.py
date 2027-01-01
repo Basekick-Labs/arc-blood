@@ -90,7 +90,11 @@ def write(r):
             rows += lines('old', KEPT_DAYS + at if old else at, f, old)
             own += lines('m', at, f)
         for db, text in (('db', rows), (f'base{r}', own)):
-            status, body = ask('POST', f'/write?db={db}', '\n'.join(text)); assert status == 204, (status, body)
+            # When the proxy loses all three looks for the stored types, the server takes nothing and says so.
+            for _ in range(5):
+                status, body = ask('POST', f'/write?db={db}', '\n'.join(text))
+                if not (far and status == 503 and b"Write rejected (retry): the stored types of the measurement's columns cannot be read now" in body): break
+            assert status == 204, (status, body)
         time.sleep(0.12)
 
 def settle(what, gone_too=False):
