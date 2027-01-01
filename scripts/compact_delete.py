@@ -125,6 +125,11 @@ def only_cut(body):
     a = json.loads(body); errors = a.get('errors')
     return a['error'] == 'Partial deletion - some files could not be deleted' and bool(errors) and all('request send failed' in e for e in errors)
 
+def looked_in_vain(message, database):
+    """Whether the server's last line with this message says that the store gave no answer."""
+    lines = [l for l in open(root + '/log', errors='replace') if f'"{message}"' in l and f'"{database}"' in l]
+    return bool(lines) and 'request send failed' in lines[-1]
+
 def finish(kind, r, again):
     """Asks until the delete is confirmed. Only a server that is away or busy may need more than one question."""
     end = time.time() + 60; cut = 0
@@ -142,6 +147,8 @@ def finish(kind, r, again):
             cut += 1; stats['cut'] += 1; again = True
             assert cut <= MOST_CUT, ('the deletion does not end', body)
             status = 503
+        # A look before anything is deleted, whose reason is only in the log.
+        if far and kind == 'base' and status == 500 and json.loads(body) in ({'error': 'Failed to check database'}, {'error': 'Failed to list database files'}) and looked_in_vain(json.loads(body)['error'], f'base{r}'): status = 503
         assert status in (207, 409, 503), (kind, status, body)
         assert time.time() < end, (kind, status, body)
         stats['asked_again'] += 1; time.sleep(0.05)
