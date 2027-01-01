@@ -273,7 +273,7 @@ service Export {
 }
 ```
 
-`Export.Off` only drops tables. Which names are reserved is a plain function of the settings, and it holds with the export off too, because the directories stay. No routes in these slices, so no range of ids is needed; the REST catalog will ask for one. The metrics are Go's `arc_iceberg_…`.
+`Export.Off` only drops tables. Which names are reserved is a plain function of the settings. With the export off none are, as in Go: a database with the name of the warehouse is there again, and the directories `arc_<database>.db` are listed. No routes in these slices, so no range of ids is needed; the REST catalog will ask for one. The metrics are Go's `arc_iceberg_…`.
 
 `pkg/iceberg` needs `compaction`, `storage` and SQLite. `ingest`, `compaction` and `lifecycle` must not need it in turn: they get a small service of their own (`wal.Flusher` is the model), and `app/` connects them.
 
