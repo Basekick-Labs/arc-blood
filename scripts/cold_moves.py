@@ -251,7 +251,7 @@ def fill_beside(server, tables):
     assert not server.hot(), server.hot(); fill(server, tables)
 
 def stops(a):
-    hits, begun = 0, set()
+    hits, lost, begun = 0, 0, set()
     for round in range(4):
         tables = ['s%d' % round, 'z%d' % round]; fill_beside(a, tables)
         seen, at, held, go = [0], random.randint(2, 7), threading.Event(), threading.Event()
@@ -267,7 +267,7 @@ def stops(a):
         begun |= {'%s/%s-%s.parquet' % (t, e['key'][:-8], e['tag']) for t, l in a.lists().items() for e in l['files'] if e['state'] == 'copying'}
         # Stopped while it was still taking the empty store, it has never had it, and says so later.
         had = json.load(open(a.dir + '/data/_arc_tiering/state.json'))['token'] != ''
-        hits += 1; proxy.plan = None; b = Server('b%d' % round); shutil.rmtree(b.dir); shutil.copytree(a.dir, b.dir); b.start(); watch = Watch(b, tables)
+        hits += 1; lost += had; proxy.plan = None; b = Server('b%d' % round); shutil.rmtree(b.dir); shutil.copytree(a.dir, b.dir); b.start(); watch = Watch(b, tables)
         status, text = b.ask('POST', '/api/v1/tiering/reconcile', '{"claim_cold_store":true}'); assert status == 200, text
         status, text = b.migrate(); assert status == 200, text
         audit(b, tables, 'the other server', begun)
@@ -278,7 +278,8 @@ def stops(a):
         assert status == 503 and said and (said == ['another server has taken'] or not had), (at, had, status, text, a.said()[-3000:])
         late.end('the server that was stopped at its change %d goes on' % at); a.end()
         audit(b, tables, 'after the first one went on', begun); watch.end('the other server meanwhile'); a = b
-    assert hits >= 2, hits; return a
+    # At least one of them had the store and lost it: that is what this is for.
+    assert hits >= 2 and lost >= 1, (hits, lost); return a
 
 a = Server('a'); a.start()
 for part in (sys.argv[3] if len(sys.argv) > 3 else 'kill,lose,stop').split(','): a = {'kill': kills, 'lose': loses, 'stop': stops}[part](a)
