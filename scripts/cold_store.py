@@ -104,11 +104,13 @@ def until(what, good, most=30):
 def files(table, db='k'): return sorted(os.path.relpath(os.path.join(r, x), '%s/%s/%s' % (data, db, table)) for r, _, fs in os.walk('%s/%s/%s' % (data, db, table)) for x in fs if x.endswith('.parquet'))
 
 # Six hours in "both", of which four become cold, and in "far", all of them. "near" stays. The database "gone" has three in "a", of which two
-# become cold, and two in "b", which both do. In "spoke" the directory of one cold table is inside that of another.
+# become cold, and two in "b", which both do. In "spoke" the directory of one cold table is inside that of another. In "aged" all
+# files become cold, and the list says of all but the last how old they are.
 start({})
 for i in range(6):
     for table in ('both', 'far', 'near'): assert ask('POST', '/api/v1/write/line-protocol', '%s v=%di %d\n' % (table, i, 1_700_000_000_000_000_000 + i * 3_600_000_000_000), {'x-arc-database': 'k'})[0] == 204
     for table in ('a', 'b')[:max(0, 3 - i)]: assert ask('POST', '/api/v1/write/line-protocol', '%s v=%di %d\n' % (table, i, 1_700_000_000_000_000_000 + i * 3_600_000_000_000), {'x-arc-database': 'gone'})[0] == 204
+    if i < 3: assert ask('POST', '/api/v1/write/line-protocol', 't v=%di %d\n' % (i, 1_700_000_000_000_000_000 + i * 3_600_000_000_000), {'x-arc-database': 'aged'})[0] == 204
     assert ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
 # A column that is a text in cold storage, and a number in the file that stays.
 for lines in ('mixed v="9" 1700000000000000000', 'mixed v=95i 1700007200000000000', '\n'.join('mixed v=%di %d' % (v, 1_700_010_800_000_000_000 + v) for v in (10, 9, 100))):
@@ -117,7 +119,7 @@ assert ask('POST', '/api/v1/write/line-protocol', 'db v=1i 1700000000000000000',
 stop()
 COLUMNS = {'mixed': ['[{"name":"v","kind":"string"}]', '[{"name":"v","kind":"int64"}]']}
 def schema_id(columns): return hashlib.sha256(columns.encode()).hexdigest()[:32]
-for db, table, count in (('k', 'both', 4), ('k', 'far', 6), ('k', 'mixed', 2), ('gone', 'a', 2), ('gone', 'b', 9), ('spoke', 'db', 1), ('spoke', 'db/m', 1)):
+for db, table, count in (('k', 'both', 4), ('k', 'far', 6), ('k', 'mixed', 2), ('gone', 'a', 2), ('gone', 'b', 9), ('spoke', 'db', 1), ('spoke', 'db/m', 1), ('aged', 't', 3)):
     if table == 'db/m':
         for key in files('db', 'spoke'): os.makedirs(os.path.dirname('%s/spoke/db/m/%s' % (data, key))); shutil.copy('%s/spoke/db/%s' % (data, key), '%s/spoke/db/m/%s' % (data, key))
     os.makedirs(os.path.dirname('%s/_arc_tiering/files/%s/%s' % (data, db, table)), exist_ok=True); entries = []
@@ -129,6 +131,7 @@ for db, table, count in (('k', 'both', 4), ('k', 'far', 6), ('k', 'mixed', 2), (
         assert store.call('PUT', '/%s/%sy/%s' % (BUCKET, PREFIX, name), b'not parquet')[0] == 200
         if n: os.remove(path)               # the first hot copy is left, as after a kill
         entries.append({'key': key, 'tag': 'abcd1234', 'state': 'cold', 'size': len(body), 'since': 0})
+        if db == 'aged' and n < 2: entries[-1].update(rows=1, newest_us=1_700_000_000_000_000 + n * 3_600_000_000)
     listed = {'version': 1, 'files': entries, 'drop': []}
     if table in COLUMNS:
         listed['schemas'] = [{'id': schema_id(c), 'columns': json.loads(c)} for c in COLUMNS[table]]
@@ -192,6 +195,14 @@ assert sorted(rows('SELECT v FROM k.mixed')) == [['9'], ['9'], ['95']]
 proxy.mode = 'refuse'; status, o = delete('v = 4'); assert status == 207 and o['deleted_count'] == 1, (status, o); proxy.mode = 'pass'
 for v in (4, 5): assert ask('POST', '/api/v1/write/line-protocol', 'both v=%di %d\n' % (v, 1_700_000_000_000_000_000 + v * 3_600_000_000_000), {'x-arc-database': 'k'})[0] == 204
 assert ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200; until('the cold rows', lambda: query(count('both'))[0] == 200); whole()
+# Retention takes old files out by what their list says, also of a table that is only there and while the store does not answer.
+assert rows('SELECT v FROM aged.t ORDER BY v') == [[0], [1], [2]]
+status, body = ask('POST', '/api/v1/retention', '{"name": "old", "database": "aged", "retention_days": 30, "buffer_days": 1, "is_active": true}', as_json); assert status == 201, (status, body)
+proxy.mode = 'refuse'
+for how in ('{"dry_run": true}', '{"confirm": true}'):
+    status, body = ask('POST', '/api/v1/retention/%d/execute' % json.loads(ask('GET', '/api/v1/retention')[1])[0]['id'], how, as_json); o = json.loads(body)
+    assert status == 200 and [o[x] for x in ('deleted_count', 'files_deleted', 'cold_files_deleted', 'cold_rows_deleted', 'cold_files_skipped', 'affected_measurements')] == [2, 2, 2, 2, 1, ['t']] and 'could not be checked' in o['cold_skipped_reason'], (status, o)
+proxy.mode = 'pass'; until('the cold rows', lambda: query('SELECT v FROM aged.t')[0] == 200); assert rows('SELECT v FROM aged.t') == [[2]]
 # A database goes with its files in cold storage, also while the store does not answer. Their lists stay until the objects are gone.
 assert rows('SELECT count(*) FROM gone.a') == [[3]] and rows('SELECT count(*) FROM gone.b') == [[2]]; proxy.mode = 'refuse'
 status, body = ask('DELETE', '/api/v1/databases/gone?confirm=true'); o = json.loads(body)

@@ -78,6 +78,8 @@ pub struct RetentionReport {
     /// RFC 3339, UTC. Its year can be negative.
     pub cutoff: str
     pub measurements: Vec<str>
+    /// What of it was in cold storage, and what was left there.
+    pub cold: ColdAged
 }
 
 /// Why a run ended early. `status` is the answer to a client.
@@ -100,7 +102,7 @@ const NO_DEADLINE: u64 = 0xffff_ffff_ffff_ffff
 
 /// The counters of a run while it goes on.
 /// `failed` has the files that could not be read or deleted at the last try.
-priv struct Progress { rows: i64 = 0, files: i64 = 0, skipped: i64 = 0, failed: Vec<str> = [], busy: Vec<str> = [], blocked: str = "", wait_left_ns: i64 = 0, readers_left_ns: i64 = 0, unpublished: Vec<str> = [], in_vain_ns: i64 = 0 }
+struct Progress { cold: ColdAged = ColdAged {}, rows: i64 = 0, files: i64 = 0, skipped: i64 = 0, failed: Vec<str> = [], busy: Vec<str> = [], blocked: str = "", wait_left_ns: i64 = 0, readers_left_ns: i64 = 0, unpublished: Vec<str> = [], in_vain_ns: i64 = 0 }
 
 /// Runs one policy: deletes every data file whose newest row is older than the policy keeps. A file
 /// goes as a whole or not at all. Go Arc: `handleExecute` and `ExecutePolicy` in `internal/api/retention.go`.
@@ -110,7 +112,7 @@ priv struct Progress { rows: i64 = 0, files: i64 = 0, skipped: i64 = 0, failed: 
 /// `for_readers` in all. What is in use stays for the next run. When `stop` answers true, the run ends
 /// between two files, is recorded as `interrupted`, and the next run does the rest.
 pub fn run_retention(id: i64, dry_run: bool, wait: std.time.Duration, for_readers: std.time.Duration, stop: || -> bool from {}) -> RetentionReport
-    needs { sql.Db, Store, FileAges, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
+    needs { sql.Db, Store, FileAges, ColdFiles, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
 {
     let started = std.sys.Clock.now()
     let .Ok(.Some(policy)) = try retention_policy(id) else { fail RetentionStopped { status: 404, text: POLICY_NOT_FOUND } }
@@ -130,16 +132,21 @@ pub fn run_retention(id: i64, dry_run: bool, wait: std.time.Duration, for_reader
     if !name_problems(policy).is_empty() {
         fail RetentionStopped { status: 500, text: "Failed to discover measurements: the policy has an unusable database or measurement name; update or delete it" }
     }
+    let cold = ColdAged {}
+    let far = cold_measurements(policy, mut cold)
     let (measurements, hidden) = measurements_of(policy) catch { e => fail RetentionStopped { status: 500, text: "Failed to discover measurements: failed to list files: ${full(e)}" } }
+    for (m, _) in far { measurements.push(m.clone()) }
+    measurements.sort()
+    measurements.dedup()
     let run = if dry_run { 0i64 } else { begin_run(id, cutoff) }
     if !dry_run && !is_unchanged(policy) {
         end_run(run, "failed", 0, elapsed_ms(started), POLICY_CHANGED)
         fail RetentionStopped { status: 409, text: POLICY_CHANGED }
     }
-    let done = Progress { skipped: hidden, wait_left_ns: wait.ns, readers_left_ns: for_readers.ns }
+    let done = Progress { cold, skipped: hidden, wait_left_ns: wait.ns, readers_left_ns: for_readers.ns }
     for m in measurements {
-        age_out(policy.database, m, cutoff_us, dry_run, stop, mut done) catch { e => {
-            end_run(run, if e.interrupted { "interrupted" } else { "failed" }, done.rows, elapsed_ms(started), e.text)
+        age_out_both(policy.database, m, far, cutoff_us, dry_run, stop, mut done) catch { e => {
+            end_run(run, if e.interrupted { "interrupted" } else { "failed" }, done.rows.saturating_add(done.cold.rows), elapsed_ms(started), e.text)
             std.Log.error("Failed to process measurement", [.Str("database", policy.database), .Str("measurement", m), .Str("error", e.text)])
             fail RetentionStopped { status: e.status, text: "retention aborted at measurement ${gocompat.quote(m)}: ${e.text}", interrupted: e.interrupted }
         } }
@@ -158,28 +165,22 @@ pub fn run_retention(id: i64, dry_run: bool, wait: std.time.Duration, for_reader
         let n = done.failed.len()
         detail.push("$n ${if n == 1 { "file" } else { "files" }} could not be read or deleted; see the log; the next run tries again")
     }
-    let far = left_in_cold(policy)
-    if !far.is_empty() {
-        if !detail.is_empty() { detail.push("; ") }
-        detail.push(far)
+    let left = cold_reason(done.cold)
+    let recorded = detail.clone()
+    if !left.is_empty() {
+        if !recorded.is_empty() { recorded.push("; ") }
+        recorded.push(left)
     }
+    let (rows, files) = (done.rows.saturating_add(done.cold.rows), done.files + done.cold.files)
     let duration_ms = elapsed_ms(started)
-    end_run(run, if detail.is_empty() { "completed" } else { "completed_with_errors" }, done.rows, duration_ms, detail)
+    end_run(run, if recorded.is_empty() { "completed" } else { "completed_with_errors" }, rows, duration_ms, recorded)
     std.Log.info("Retention policy execution completed", [
-        .Str("policy", policy.name), .Int("deleted_count", done.rows), .Int("files_deleted", done.files), .Int("skipped_files", done.skipped), .Bool("dry_run", dry_run),
+        .Str("policy", policy.name), .Int("deleted_count", rows), .Int("files_deleted", files), .Int("cold_files_deleted", done.cold.files), .Int("skipped_files", done.skipped), .Bool("dry_run", dry_run),
     ])
     RetentionReport {
-        policy_id: id, policy_name: policy.name.clone(), rows: done.rows, files: done.files, skipped: done.skipped,
-        detail, duration_ms, dry_run, cutoff, measurements,
+        policy_id: id, policy_name: policy.name.clone(), rows, files, skipped: done.skipped,
+        detail, duration_ms, dry_run, cutoff, measurements, cold: ColdAged { reason: left, ..done.cold.clone() },
     }
-}
-
-/// What the run does not reach, or "": rows in cold storage stay, however old they are.
-priv fn left_in_cold(p: RetentionPolicy) -> str needs { compaction.OpenJobs } {
-    let prefix = if p.measurement is .Some(m) && !m.is_empty() { "${p.database}/$m/" } else { "${p.database}/" }
-    let far = compaction.OpenJobs.tables_elsewhere() catch { compaction.Busy { reason, .. } => return reason.clone() }
-    let names: Vec<str> = [t[p.database.len() + 1..t.len() - 1].clone() for t in far if t.starts_with(prefix)]
-    if names.is_empty() { "" } else { "not looked at, because retention cannot reach files in cold storage yet: ${std.text.join(names, ", ")}" }
 }
 
 /// The time `days` days before `now_s` (seconds since 1970) as RFC 3339. Any number of days gives a
@@ -240,17 +241,26 @@ priv fn first_segment(key: str, prefix: str) -> str {
 
 priv fn is_parquet(key: str) -> bool { std.text.ascii_lower_str(key).ends_with(".parquet") }
 
-/// Deletes the old files of one measurement.
+/// Deletes the old files of one measurement, and then those that it has in cold storage.
+priv fn age_out_both(database: str, measurement: str, far: [(str, str)], cutoff_us: i64, dry_run: bool, stop: || -> bool from {}, mut done: Progress)
+    needs { Store, FileAges, ColdFiles, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
+{
+    age_out(database, measurement, cutoff_us, dry_run, stop, mut done)?
+    for (of, name) in far { if of == measurement { age_out_cold(name, measurement, cutoff_us, dry_run, stop, mut done)? } }
+}
+
+/// Deletes the old files of one measurement in the hot store.
 priv fn age_out(database: str, measurement: str, cutoff_us: i64, dry_run: bool, stop: || -> bool from {}, mut done: Progress)
     needs { Store, FileAges, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock } fails { RetentionStopped }
 {
     let prefix = "$database/$measurement/"
     let Found { old, seen, moved } = old_files(prefix, cutoff_us, dry_run, stop, mut done)?
     if dry_run {
-        for (key, rows) in old { if !moved.contains(lock_prefix(key, prefix)) { done.rows += rows; done.files += 1 } }
+        for (day, at, end) in days_of(old, prefix) { if !moved.contains(day) { count_day(day, old[at..end], measurement, mut done) } }
         let skipped = done.skipped
         for day in moved {
-            for (_, rows) in old_files(day, cutoff_us, true, stop, mut done)?.old { done.rows += rows; done.files += 1 }
+            let again = old_files(day, cutoff_us, true, stop, mut done)?.old
+            count_day(day, again[0..again.len()], measurement, mut done)
         }
         done.skipped = skipped
         return
@@ -258,6 +268,17 @@ priv fn age_out(database: str, measurement: str, cutoff_us: i64, dry_run: bool, 
     if compaction.OpenJobs.publishes(prefix) { age_out_together(prefix, old, seen, measurement, stop, mut moved, mut done)? }
     else { age_out_by_day(prefix, old, seen, measurement, stop, mut moved, mut done)? }
     for day in moved { if !age_out_again(day, prefix, cutoff_us, stop, mut done)? { leave_day(day, measurement, mut done) } }
+}
+
+/// What a run would delete of these files. It leaves those that another task has hidden, such as the hot copy of a file in cold storage,
+/// which is counted there, and the whole day when nobody can tell which files count.
+priv fn count_day(day: str, old: [(str, i64)], measurement: str, mut done: Progress) needs { compaction.OpenJobs, std.Log } {
+    let hidden = compaction.OpenJobs.hidden(day) catch { compaction.Busy { reason, .. } => {
+        done.blocked = reason.clone()
+        leave_day(day, measurement, mut done)
+        return
+    } }
+    for (key, rows) in old { if !hidden.contains(key) { done.rows += rows; done.files += 1 } }
 }
 
 /// The days of these files in their order, each with where it begins and ends in `old`.
@@ -329,7 +350,7 @@ priv fn age_out_together(prefix: str, old: [(str, i64)], seen: Map<str, FileMark
     }
 }
 
-priv fn leave_day(day: str, measurement: str, mut done: Progress) needs { std.Log } {
+fn leave_day(day: str, measurement: str, mut done: Progress) needs { std.Log } {
     if !done.busy.contains(measurement) { done.busy.push(measurement.clone()) }
     std.Log.warn("Retention leaves old files that are in use for its next run", [.Str("prefix", day)])
 }
@@ -357,7 +378,7 @@ priv enum DayEnd {
 }
 
 /// What to lock for a file: its day, or the whole measurement for a file outside of the usual layout.
-priv fn lock_prefix(key: str, prefix: str) -> str {
+fn lock_prefix(key: str, prefix: str) -> str {
     let parts = key.split("/")
     // db/measurement/year/month/day/, and then at least the file.
     if parts.len() < 6 { return prefix.clone() }
@@ -368,7 +389,7 @@ priv fn lock_prefix(key: str, prefix: str) -> str {
 const LOCK_LOOK_NS: i64 = 250_000_000
 
 /// Waits for a lock with what is left of the time of the run. `.None` when that is over.
-priv fn lock_day(day: str, stop: || -> bool from {}, mut done: Progress) -> Option<compaction.Hold> needs { compaction.FileLocks, std.sys.Clock } fails { RetentionStopped } {
+fn lock_day(day: str, stop: || -> bool from {}, mut done: Progress) -> Option<compaction.Hold> needs { compaction.FileLocks, std.sys.Clock } fails { RetentionStopped } {
     loop {
         let started = std.sys.Clock.now()
         let part = std.time.Duration { ns: std.num.clamp(done.wait_left_ns, 0, LOCK_LOOK_NS) }
@@ -396,7 +417,7 @@ const TABLE_LOCK_NS: i64 = 1_000_000_000
 
 /// The lock for a whole measurement, with at most `most_ns` of what is left of the time of the run. Why it could not be had is not
 /// told: then each day is tried alone, and says so itself.
-priv fn lock_table(prefix: str, most_ns: i64, stop: || -> bool from {}, mut done: Progress) -> Option<compaction.Hold> needs { compaction.FileLocks, std.sys.Clock } fails { RetentionStopped } {
+fn lock_table(prefix: str, most_ns: i64, stop: || -> bool from {}, mut done: Progress) -> Option<compaction.Hold> needs { compaction.FileLocks, std.sys.Clock } fails { RetentionStopped } {
     let (left, blocked) = (std.num.max(done.wait_left_ns, 0), done.blocked.clone())
     let part = std.num.min(left, most_ns)
     done.wait_left_ns = part
@@ -485,10 +506,10 @@ priv fn remove_chosen(place: str, measurement: str, old: [(str, i64)], stop: || 
     if compaction.OpenJobs.publishes(measurement) {
         let asked = std.sys.Clock.now()
         let most = if done.unpublished.contains(measurement) { PUBLISH_LATER_NS } else { std.num.max(PUBLISH_NS - done.in_vain_ns, PUBLISH_LATER_NS) }
+        // Also when it was exported only since the look above: also a version that came in time does not have what stays after all.
+        settled = false
         published = compaction.OpenJobs.publish(measurement, std.time.Duration { ns: most })
         if !published {
-            // Also when it was exported only since the look above.
-            settled = false
             done.in_vain_ns += std.sys.Clock.now().saturating_sub(asked).to_i64()
             if !done.unpublished.contains(measurement) { done.unpublished.push(measurement.clone()) }
         }
@@ -663,7 +684,7 @@ priv fn end_run(run: i64, status: str, rows: i64, duration_ms: i64, detail: str)
     } }
 }
 
-/// The answer in two parts: `skipped_files` and `skipped_reason` come between them when they are not empty.
+/// The answer in two parts: what was left, and what was in cold storage, comes between them when it is not empty.
 @derive(std.Json)
 struct AnswerStart { policy_id: i64, policy_name: str, deleted_count: i64, files_deleted: i64 }
 
@@ -679,6 +700,10 @@ fn answer_text(r: RetentionReport) -> str {
     let out = start[0..start.len() - 1].clone()
     if r.skipped > 0 { out.push(",\"skipped_files\":${r.skipped}") }
     if !r.detail.is_empty() { out.push(",\"skipped_reason\":${gocompat.encode(r.detail)}") }
+    if r.cold.files > 0 { out.push(",\"cold_files_deleted\":${r.cold.files}") }
+    if r.cold.rows > 0 { out.push(",\"cold_rows_deleted\":${r.cold.rows}") }
+    if r.cold.skipped > 0 { out.push(",\"cold_files_skipped\":${r.cold.skipped}") }
+    if !r.cold.reason.is_empty() { out.push(",\"cold_skipped_reason\":${gocompat.encode(r.cold.reason)}") }
     "$out,${end[1..end.len()]}"
 }
 
@@ -690,7 +715,7 @@ const RUN_READER_WAIT: std.time.Duration = std.time.Duration { ns: 30_000_000_00
 
 /// POST /api/v1/retention/{id}/execute
 fn execute_policy(id_text: str, content_type: str, body: [u8], wait: std.time.Duration, for_readers: std.time.Duration, stop: || -> bool from {}) -> server.Response
-    needs { sql.Db, Store, FileAges, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock }
+    needs { sql.Db, Store, FileAges, ColdFiles, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock }
 {
     let .Some(id) = atoi(id_text) else { return error_answer(400, "Invalid policy ID") }
     let fields = [
