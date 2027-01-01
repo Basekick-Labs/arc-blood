@@ -214,7 +214,10 @@ int32_t arc_machine_heaps(int32_t n) {
  * malloc_zone_pressure_relief changed nothing. */
 int32_t arc_machine_give_back(void) {
 #if defined(__GLIBC__)
-    return malloc_trim(0) == 1;
+    /* Only for an experiment: what the thread of the probe did ten times in a second. */
+    FILE *f = fopen("/nowhere/probe.ask", "r");
+    if (f) fclose(f);
+    return 0;
 #else
     return 0;
 #endif
