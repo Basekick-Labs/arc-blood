@@ -24,11 +24,14 @@ const MOST_STARTS: u64 = 3
 /// Cold storage did not give a file. `why` is for the client; `detail` names the file and the store, for the log.
 struct ColdFailed { missing: bool, why: str, detail: str }
 
+/// The copy of a schema file is gone from the disk of the server.
+struct CopyGone { path: str }
+
 /// Runs a statement that `check_tables` passed, on the files that its tables have now. All of it
 /// counts for the limit. The result is complete, so the files are free again when it returns.
 /// `readings` tell which files it does not need.
 fn run_on_files(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.Reading>, cold_reads: std.sync.Semaphore, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Rows
-    needs { duckdb.Native, std.sys.Poll, storage.Storage, compaction.OpenJobs, compaction.Readers, std.Log } fails { duckdb.Error, Undecided }
+    needs { duckdb.Native, std.sys.Poll, storage.Storage, compaction.OpenJobs, compaction.Readers, Anchors, std.Log } fails { duckdb.Error, Undecided }
 {
     if statement.tables.is_empty() { return duckdb.query_until(conn, statement.sql, limit(), stop)? }
     let start: u64 = 1
@@ -44,6 +47,11 @@ fn run_on_files(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.R
                 std.Log.error("A query failed: cold storage did not give a file", [.Str("error", detail), .Str("hint", if missing { "When this is so for every file, tiered_storage.cold.s3_bucket or tiered_storage.cold.s3_prefix has changed since the files were moved" } else { "" })])
                 fail Undecided { why: why.clone() }
             },
+            // The next start makes it anew.
+            CopyGone { path } => if start == MOST_STARTS {
+                std.Log.error("A query failed: something removes files from database.temp_directory", [.Str("path", path)])
+                fail Undecided { why: "the temporary files of the server are gone. Try again" }
+            },
             Undecided { why } => fail Undecided { why: why.clone() },
         }
         start += 1
@@ -51,7 +59,7 @@ fn run_on_files(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.R
 }
 
 fn run_once(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.Reading>, cold_reads: std.sync.Semaphore, limit: || -> duckdb.Limit, stop: || -> bool from {}) -> duckdb.Rows
-    needs { duckdb.Native, std.sys.Poll, storage.Storage, compaction.OpenJobs, compaction.Readers, std.Log } fails { duckdb.Error, Undecided, ColdFailed }
+    needs { duckdb.Native, std.sys.Poll, storage.Storage, compaction.OpenJobs, compaction.Readers, Anchors, std.Log } fails { duckdb.Error, Undecided, ColdFailed, CopyGone }
 {
     let reading = compaction.Readers.enter([t.prefix.clone() for t in statement.tables])
     defer compaction.Readers.leave(move reading)
@@ -61,6 +69,14 @@ fn run_once(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.Readi
     let times = times_of(conn, statement.tables, readings, limit(), stop)?
     let found: Vec<Vec<str>> = []
     for i: u64 in 0..statement.tables.len() { found.push(fixed_files(conn, statement.tables[i].prefix, times[i], limit, stop)?) }
+    // Again for each start: one that somebody removed from the disk is made anew.
+    let anchors: Vec<Option<str>> = []
+    for i: u64 in 0..statement.tables.len() {
+        if duckdb.ended(limit(), stop) is .Some(why) { fail why }
+        anchors.push(if statement.tables[i].anchor is .Some(path) { Anchors.on_disk(path)? } else { .None })
+        // Without it only all files together tell the columns.
+        if anchors[i] is .None && times[i] != ALL_TIMES { found[i] = fixed_files(conn, statement.tables[i].prefix, ALL_TIMES, limit, stop)? }
+    }
     let any = found.any({ paths => !paths.is_empty() })
     let cold = cold_root()
     let lead = as_pattern(cold)
@@ -76,8 +92,8 @@ fn run_once(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.Readi
         let paths = found[i].clone()
         // Not the pattern of the whole table: that would find files which the views leave out.
         // The anchor alone gives the columns of an empty table, so the rows of the others are answered.
-        if paths.is_empty() && !(any && t.anchor is .Some(_)) { paths.push(t.nothing.clone()) }
-        let _ = duckdb.exec_until(conn, "SET VARIABLE ${t.list} = ${file_list(t.anchor, paths)}", limit(), stop)?
+        if paths.is_empty() && !(any && anchors[i] is .Some(_)) { paths.push(t.nothing.clone()) }
+        let _ = duckdb.exec_until(conn, "SET VARIABLE ${t.list} = ${file_list(anchors[i], paths)}", limit(), stop)?
     }
     match move (try duckdb.query_until(conn, statement.sql, limit(), stop)) {
         .Ok(rows) => rows,
@@ -85,11 +101,21 @@ fn run_once(conn: duckdb.Conn, statement: Statement, readings: Vec<arc_sql.Readi
             // A store that does not answer shows only here when the limit is shorter than its last attempt.
             if taken && e.kind is .Timeout { std.Log.warn("A query that reads files in cold storage has passed its time limit") }
             if cold_failure(e, storage_root(), cold_root()) is .Some(failed) { fail failed }
+            if is_remote(storage_root()) && lost_copy(e, anchors) is .Some(path) { fail CopyGone { path } }
             // No rows at all would look like the answer.
             if any && missing_files(e, storage_root()) is .Empty { fail unwritten(statement.tables, e) }
             fail e
         },
     }
+}
+
+/// The copy of a schema file that DuckDB did not find when it came to read it.
+fn lost_copy(e: duckdb.Error, anchors: [Option<str>]) -> Option<str> {
+    for a in anchors {
+        let .Some(path) = a else { continue }
+        if missing_files(e, "${directory_of_copy(path)}/") is .Vanished && e.message.contains(directory_of_copy(path)) { return .Some(path.clone()) }
+    }
+    .None
 }
 
 /// Whether cold storage is to blame. DuckDB's text names the bucket and the host, so only the status goes on.
@@ -149,9 +175,17 @@ fn fixed_files(conn: duckdb.Conn, prefix: str, times: Times, limit: || -> duckdb
         if view.refuse is .Some(why) && view.elsewhere is .None { fail Undecided { why: why.clone() } }
         let cold = cold_root()
         if !far.files.is_empty() && cold.is_empty() { fail Undecided { why: NO_COLD_STORE } }
-        let keys = try { storage.Storage.list_keys(.Hot, prefix)? } catch { storage.Error { text, .. } => fail duckdb.Error.of("IO Error: ${arc_sql.client_error(text)}") }
-        let steady = is_same(compaction.OpenJobs.view(prefix), view)
         let root = storage_root()
+        // The path of each file on S3, with its version.
+        let known: Map<str, str> = Map.new()
+        let keys = try {
+            if is_remote(root) {
+                let listed = storage.Storage.list(.Hot, prefix)?
+                for o in listed { known.insert(o.path.clone(), versioned("$root${o.path}", o)) }
+                [o.path.clone() for o in listed]
+            } else { storage.Storage.list_keys(.Hot, prefix)? }
+        } catch { storage.Error { text, .. } => fail duckdb.Error.of("IO Error: ${arc_sql.client_error(text)}") }
+        let steady = is_same(compaction.OpenJobs.view(prefix), view)
         if steady && is_remote(root) { check_remote_names(keys)? }
         // Only a listing without files is checked, also when cold storage has some.
         let found = keys.any({ key => key.ends_with(".parquet") })
@@ -180,7 +214,7 @@ fn fixed_files(conn: duckdb.Conn, prefix: str, times: Times, limit: || -> duckdb
                 far_needed = [f.object.clone() for f in far.files]
             }
             if is_remote(cold) { check_remote_names(far_needed)? }
-            let paths: Vec<str> = [as_pattern("$root$key") for key in needed]
+            let paths: Vec<str> = [known.get_cloned(key) ?? as_pattern("$root$key") for key in needed]
             for object in far_needed { paths.push(as_pattern("$cold$object")) }
             paths.sort()
             return paths
@@ -228,6 +262,8 @@ fn finds_files(conn: duckdb.Conn, prefix: str, limit: || -> duckdb.Limit, stop: 
 
 /// A path as a pattern that matches only itself: DuckDB reads each path in a list as a pattern.
 pub fn as_pattern(path: str) -> str {
+    // What stands behind the name is no part of it.
+    if is_remote(path) && (try path.split_once(VERSION_LEAD)) is .Ok(parts) { return "${as_pattern(parts.before)}$VERSION_LEAD${parts.after}" }
     if !path.contains("*") && !path.contains("?") && !path.contains("[") { return path.clone() }
     let out = ""
     let from: u64 = 0
