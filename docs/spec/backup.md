@@ -186,7 +186,7 @@ Steps:
 | The journal is damaged | Arc uses the second copy by itself | None |
 | Both copies are damaged | Move `_restore_state/`, `_restore_staging/` and `_restore_old/` out of the storage, start Arc, and restore again with `replace` | Rows written after the backup are only in the files of `_restore_old/`, without their names |
 
-Slice 4 tests every row of this table, and an undo after a kill at every step. `arc.db` itself is replaced only when the journal is gone, so an undo never has to bring it back.
+Slice 4 tests every row of this table, and an undo after a kill at every step, with and without `arc.db`. `arc.db` itself is replaced only when the journal is gone, so an undo never has to bring it back.
 
 **Schema anchors.** With `replace`, the databases have exactly the backup's anchors afterwards, and only of measurements with files in the backup. With `merge` and `append`, only measurements that get files are touched. If one had no files, it gets the backup's anchor. Otherwise the live anchor and the backup's are merged as ingest merges them, and the result is `complete` only if both exist and are: every file is from here or from the backup, and nobody writes to these databases at that moment. An anchor of the backup can lack a column of its files, for example after a time with `query.stable_schema = false`. A query that leaves out files by their time then does not know this column, whether the anchor is complete or not. So before the databases are closed, the footers of the files that come are read, and columns that the anchor lacks are added. The mark goes when a footer cannot be read, or when a column has no name or has, and the anchor lacks, a type that no anchor made from data files can have; the log says which columns queries may not know then. When nothing is missing the anchor stays as it is, byte for byte, and no anchor gets the mark by this. Not covered: `replace`, which takes the backup's anchor as it is; what the live anchor lacks of files that are here already; a file whose type for a column is another than the anchor's. No row is lost by any of these. A damaged anchor refuses the merge, and the error says what to do.
 
@@ -198,7 +198,11 @@ Slice 4 tests every row of this table, and an undo after a kill at every step. `
 
 ## 6. Restoring `arc.db` and the configuration
 
-`arc.db` is replaced at the next start, as in Go: `restart_required` and `staged` are true. Both `arc.db` and the configuration are staged as new files with mode 0600. An existing file or link under that name is never followed. Step 7 renames the staged database to `arc.db.pending-restore`.
+`arc.db` is replaced at the next start, as in Go: `restart_required` and `staged` are true. Both `arc.db` and the configuration are staged as new files with mode 0600. An existing file or link under that name is never followed.
+
+The restore copies the database in step 2 to `arc.db.restoring`, beside the real file, and checks it as step 1 below does. A failure ends the restore, and nothing of the copy is left. Step 7 renames it to `arc.db.pending-restore` last, when every data file is in its place, so a file that waits always belongs to data that is restored. When no data file changes there is no journal, and only this rename.
+
+The journal says that an `arc.db` belongs to the restore, and has the version 2 then; a version of this port that does not know it stops at the start and changes nothing. It does not say where: the start uses `auth.db_path` as it is then. If neither name is there, the start stops, and its message says what to copy to which place. An undo takes the file back before the data files. A restore that waited from before is replaced in step 7; an undo after that does not bring it back, and no `arc.db` waits then. `arc.db.restoring` is removed at every start, once no journal is left.
 
 At the start, after an unfinished data restore and before `auth.prepare_db_file`, which would create a missing `arc.db`:
 
