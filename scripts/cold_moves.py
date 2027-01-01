@@ -414,8 +414,10 @@ def only_one(a):
     one = {'database': 'm', 'measurement': 'one'}; before = a.hot(), set(objects())
     told = asks(dry_run=True, **one); assert told['would_migrate'] == DAYS and told['total_bytes'] == sum(os.path.getsize(a.dir + '/data/' + f) for f in a.hot() if f.startswith('m/one/')), told
     assert asks(dry_run=True)['would_migrate'] == 2 * DAYS and before == (a.hot(), set(objects()))
-    # As curl sends it when nobody says what it is.
-    status, text = a.ask('POST', T + 'migrate', json.dumps(one), {'content-type': 'application/x-www-form-urlencoded'}); assert status == 200, text
+    # As curl sends it when nobody says what it is. A dry run is answered sooner after a start than a move.
+    end = time.monotonic() + 40
+    while (got := a.ask('POST', T + 'migrate', json.dumps(one), {'content-type': 'application/x-www-form-urlencoded'}))[0] == 503: assert time.monotonic() < end and len(a.hot()) == 2 * DAYS, got; time.sleep(0.1)
+    assert got[0] == 200, got
     until('the local copies to go', lambda: len(a.hot()) == DAYS); assert all(f.startswith('m/rest/') for f in a.hot()) and a.count('one') == a.count('rest') == GOOD
     status, text = a.ask('PUT', T + 'policies/m', '{"hot_only":true}', J); assert status in (200, 201), text
     assert asks(dry_run=True)['would_migrate'] == 0; asks(); assert len(a.hot()) == DAYS and a.count('rest') == GOOD
