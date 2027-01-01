@@ -1,0 +1,79 @@
+namespace arc
+
+/// The cold store beside local data, from the settings `tiered_storage.cold`, or `.None`. No license is asked: nobody
+/// must be kept from their own rows.
+///
+/// While tiering is on, settings that cannot work stop the start. While it is off, Go Arc does not look at
+/// them, so a server with old ones must still start; what the store holds can be read when they are good.
+fn cold_store(s: arc_config.Settings, cwd: str, mut warnings: Vec<arc_config.Warning>) -> Option<StoreOnS3> needs { std.sys.Env, std.sys.Fs } fails { CannotStart } {
+    if !s.flag("tiered_storage.cold.enabled") { return .None }
+    let tiering = s.flag("tiered_storage.enabled")
+    // While tiering is on, `arc_config` has checked it.
+    let backend = s.text("tiered_storage.cold.backend").trim().lower()
+    let why = ""
+    if s.text("storage.backend").trim().lower() != "local" { why = "storage.backend is not \"local\"" } else if backend == "s3" {
+        try {
+            let o = store_on_s3(s, "tiered_storage.cold", .Cold, cwd)?
+            if !o.ca_file.is_empty() { query.check_ca_file(o.ca_file)? }
+            return .Some(o)
+        } catch { CannotStart { text } => why = text.clone(), duckdb.Error { message, .. } => why = "Failed to load config: $message" }
+        if tiering { fail CannotStart { text: why } }
+    } else { why = "tiered_storage.cold.backend is ${gocompat.quote(std.bytes.of_str(backend))}" }
+    let start = "Failed to load config: "
+    if why.starts_with(start) { why = why[start.len..].clone() }
+    warnings.push(arc_config.Warning { key: "tiered_storage.cold.enabled", value: "true", message: "The cold store is not opened, and queries of tables with files in it are refused: $why" })
+    .None
+}
+
+/// The cold store as the server opens it, or `.None` when it has to go without: local data must not wait for it.
+fn ready_cold_store(start: Start, signals: std.sys.SignalWatcher) -> Option<StoreOnS3>
+    needs { tls.Tls, duckdb.Native, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.Log, server.LastLines } fails { duckdb.Error }
+{
+    let .Some(o) = start.cold else { return .None }
+    // With tiering on the start fails without the extension, as with a store on S3 for all data.
+    if !start.loaded.settings.flag("tiered_storage.enabled") {
+        let h = query.find_httpfs("")?
+        if !h.ready {
+            tell_without_cold(h.why)
+            return .None
+        }
+    }
+    try { .Some(with_first_keys(o, signals, COLD_KEYS_NS)?) } catch { CannotStart { text } => {
+        std.Log.error("There are no keys for the cold store yet: queries of files in it fail until there are. Arc keeps trying", [.Str("error", text)])
+        // Keys that the store refuses, and that have ended already: `renew_keys` replaces them.
+        let none = arc_s3.Credentials { key_id: "none", secret: "none" }
+        let later = o.clone()
+        later.duck = with_keys(o.duck, none)
+        later.keys = none.clone()
+        later.first = .Some(arc_s3.Found { keys: none, until: .Some(0) })
+        .Some(later)
+    } }
+}
+
+/// Not for long: local data waits meanwhile. It ends after the request to the source that is open then.
+priv const COLD_KEYS_NS: u64 = 5_000_000_000
+
+priv fn tell_without_cold(why: str) needs { std.Log } {
+    std.Log.error("The server starts without its cold store, and queries of tables with files in it are refused until the next start", [.Str("error", why)])
+}
+
+/// The local stores: the data, and backups.
+fn local_stores(start: Start) -> Vec<storage.LocalStore> needs { std.sys.Fs, std.Log } {
+    let path = start.loaded.core.storage_path
+    let stores: Vec<storage.LocalStore> = [storage.LocalStore { id: .Hot, path: path.clone() }]
+    if backup_store(start.loaded.settings, path) is .Some(b) { stores.push(b.clone()) }
+    stores
+}
+
+/// Says early in the log when queries of files in the cold store will fail. It only reads.
+fn look_at_cold(stop: std.tasks.CancelToken) needs { storage.Storage, std.tasks.Tasks, std.Log } {
+    try {
+        let _ = storage.Storage.exists(.Cold, COLD_LOOK)?
+        std.Log.info("Cold storage answers")
+    } catch { storage.Error { text, kind, .. } =>
+        // The keys can still be good for the files: without s3:ListBucket the store refuses to say that an object is missing.
+        if kind == .Denied { std.Log.warn("Cold storage refused to say whether an object exists. If the keys have s3:GetObject but not s3:ListBucket, that is expected; otherwise queries of tables with files in it will fail", [.Str("error", text)]) } else if !stop.is_cancelled() { std.Log.warn("Cold storage cannot be read now: queries of tables with files in it are refused until it answers", [.Str("error", text)]) }
+    }
+}
+
+priv const COLD_LOOK: str = "_arc/look"
