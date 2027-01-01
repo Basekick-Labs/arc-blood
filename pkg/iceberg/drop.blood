@@ -1,0 +1,334 @@
+/// Drops the tables of a database. Section 7 of the spec.
+///
+/// The rows of the catalog go first, in the transaction that writes down which tables are dropped, and only when that is
+/// on the disk for certain is a file removed. In the other order a power loss could leave a row without its files, and
+/// such a table is an error at each pass, for ever.
+namespace iceberg
+
+/// Where the tables of a database are. `space` is the namespace, `root` the absolute path of the store with a `/` at the
+/// end, and `dir` the namespace's directory in it: `arc_db.db`.
+pub struct Space { pub space: str, pub store: storage.StoreId, pub root: str, pub dir: str }
+
+/// A table that is there: the version that the catalog names, None without a row, and the `table-uuid` of that version and
+/// of the published one, or of all that are published. With "" among them not all are known: metadata could not be read, or says none.
+pub struct Seen { table: str, at: Option<str>, uuids: Vec<str> }
+
+/// `durable`: the catalog says for certain that the tables are dropped. Otherwise no file was touched, and the caller lets
+/// no pass of the database run and calls again: at the latest once the data is gone, because a full disk is a usual reason.
+pub struct Begun { pub durable: bool, pub problems: Vec<str> }
+
+/// `complete`: no reader and no pass can find one of the tables. Otherwise the caller calls again before the next pass.
+pub struct Ended { pub complete: bool, pub problems: Vec<str> }
+
+/// A drop that has not ended.
+@derive(Eq, Show)
+pub struct Drop { pub space: str, pub id: str, pub dir: str }
+
+const MOST_LOOKS: u64 = 5
+/// Longer is no uuid, and it must not stop the record of the other tables.
+const LONGEST_UUID: u64 = 128
+
+fn Space.home(s: Space, table: str) -> Home { Home { ident: Ident { space: s.space.clone(), table: table.clone() }, store: s.store, root: s.root.clone(), dir: "${s.dir}/$table" } }
+
+/// The tables with a row, and their locations.
+fn rows_in(tx: sql.TxScope, space: str) -> Vec<(str, str)> needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(tx, .Query, "SELECT table_name, metadata_location FROM iceberg_tables WHERE catalog_name = ? AND table_namespace = ? ORDER BY table_name", [sql.text(CATALOG), sql.text(space)], 0)? else { fail sql.Error.Internal }
+    let out: Vec<(str, str)> = []
+    for r in rows.items { out.push((column_text(r.vals[0])?, column_text(r.vals[1])?)) }
+    out
+}
+
+/// The directories of the tables. None are there when the disk has the namespace's directory under another spelling: on a
+/// file system that ignores case, that is another database.
+fn tables_there(s: Space) -> Vec<str> needs { storage.Storage } fails { Trouble } {
+    let name = name_at_end(s.dir)
+    let above = s.dir[..s.dir.len() - name.len()].clone()
+    let level = storage.Storage.list_level(s.store, above) catch { e => fail store_trouble(e) }
+    if !level.dirs.any({ d => d == name }) { return [] }
+    let inside = storage.Storage.list_level(s.store, "${s.dir}/") catch { e => fail store_trouble(e) }
+    inside.dirs.clone()
+}
+
+/// The `table-uuid` in a metadata file, also in one that cannot be read otherwise. None when it does not say one.
+fn uuid_in(h: Home, name: str) -> Option<str> needs { storage.Storage } fails { Trouble } {
+    let bytes = read_there(h, name) catch { Trouble.Damaged { .. } => return .None, e => fail e }
+    let .Some(bytes) = bytes else { return .None }
+    let .Ok(text) = try std.text.from_utf8(bytes) else { return .None }
+    if text.len() > MAX_METADATA_BYTES || value_count(text) > MAX_VALUES { return .None }
+    let v: Option<std.json.Value> = try std.json.decode<std.json.Value>(text)
+    let .Some(.Object { keys, values }) = v else { return .None }
+    for i: u64 in 0..keys.len() { if keys[i] == "table-uuid" && values[i] is .Str { value } && !value.is_empty() && value.len() <= LONGEST_UUID { return .Some(value.clone()) } }
+    .None
+}
+
+/// The version that the hint names, "" without one.
+fn hinted(h: Home) -> str needs { storage.Storage } fails { Trouble } {
+    let b = read_there(h, HINT) catch { Trouble.Damaged { .. } => return "", e => fail e }
+    let .Some(b) = b else { return "" }
+    let text = std.text.from_utf8(b) ?? ""
+    "v${text.trim()}$SUFFIX"
+}
+
+/// What there is to drop. Only reads, and takes a while with many tables, so the caller does it before ingest has to wait.
+pub fn look(s: Space) -> Vec<Seen> needs { sql.Db, storage.Storage } fails { Trouble } {
+    let rows = rows_in(.Auto, s.space) catch { e => fail sql_trouble(e) }
+    let there = tables_there(s)?
+    let out = [Seen { table: t.clone(), at: .None, uuids: [] } for t in there]
+    for (table, at) in rows {
+        let known = false
+        for i: u64 in 0..out.len() { if out[i].table == table { out[i].at = .Some(at.clone()); known = true } }
+        if !known { out.push(Seen { table: table.clone(), at: .Some(at.clone()), uuids: [] }) }
+    }
+    for i: u64 in 0..out.len() {
+        let table = out[i].table.clone()
+        // A row can have a name that is no directory.
+        if !there.any({ t => t == table }) { continue }
+        out[i].uuids = uuids_of(s.home(table), out[i].at.clone())
+    }
+    out
+}
+
+/// One table that cannot be read must not stop the drop of the others, so an error is only a uuid that is not known.
+fn uuids_of(h: Home, at: Option<str>) -> Vec<str> needs { storage.Storage } {
+    let out: Vec<str> = []
+    let names: Vec<str> = []
+    if at is .Some(at) { names.push(name_at_end(at)) }
+    let hint: Option<str> = try hinted(h)
+    if hint is .Some(name) { names.push(name.clone()) }
+    let all_read = add_uuids(h, names, mut out) && hint.is_some()
+    if all_read && !out.is_empty() { return out }
+    let files = match try storage.Storage.list_level(h.store, "${h.dir}/metadata/") { .Ok(l) => l.files.clone(), .Err(_) => return [""] }
+    all_read = add_uuids(h, [f.clone() for f in files if f.starts_with("v")], mut out) && all_read
+    if !all_read || (out.is_empty() && files.any({ f => f.ends_with(SUFFIX) })) { out.push("") }
+    out
+}
+
+/// False when the disk did not give one of them to read.
+fn add_uuids(h: Home, names: [str], mut out: Vec<str>) -> bool needs { storage.Storage } {
+    let all_read = true
+    for name in names {
+        // Only what a version is called: the rest could be no key.
+        if version_of(name) is .None { continue }
+        let id: Option<Option<str>> = try uuid_in(h, name)
+        if id is .None { all_read = false }
+        if id is .Some(.Some(id)) && !out.any({ u => u == id }) { out.push(id.clone()) }
+    }
+    all_read
+}
+
+/// Writes down the drop and deletes the rows, when they are still what `seen` says.
+fn write_down(s: Space, seen: [Seen], id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    defer sync_as_before()
+    let tx = begin_synced()?
+    errdefer { let _: Option<()> = try sql.Db.rollback(tx) }
+    let rows = rows_in(.In(tx), s.space)?
+    let known: Vec<(str, str)> = []
+    for t in seen { if t.at is .Some(at) { known.push((t.table.clone(), at.clone())) } }
+    known.sort()
+    rows.sort()
+    if rows != known {
+        sql.Db.rollback(tx)?
+        return false
+    }
+    // An earlier drop that did not end: what it wrote down stays, and it is this one now.
+    let _ = change_in(tx, "INSERT INTO arc_iceberg_drops (space, table_name, table_uuid, drop_id, dir) VALUES (?, '', '', ?, ?) ON CONFLICT DO UPDATE SET drop_id = excluded.drop_id, dir = excluded.dir", [sql.text(s.space), sql.text(id), sql.text(s.dir)])?
+    for t in seen { for u in t.uuids { let _ = change_in(tx, "INSERT OR IGNORE INTO arc_iceberg_drops (space, table_name, table_uuid, drop_id, dir) VALUES (?, ?, ?, '', '')", [sql.text(s.space), sql.text(t.table), sql.text(u)])? } }
+    let _ = change_in(tx, "DELETE FROM iceberg_tables WHERE catalog_name = ? AND table_namespace = ?", [sql.text(CATALOG), sql.text(s.space)])?
+    let _ = change_in(tx, "DELETE FROM iceberg_namespace_properties WHERE catalog_name = ? AND namespace = ?", [sql.text(CATALOG), sql.text(s.space)])?
+    sql.Db.commit(tx)?
+    true
+}
+
+fn pragma(what: str) needs { sql.Db } fails { sql.Error } { let _ = sql.Db.run(.Auto, .Exec, "PRAGMA $what", [], 0)? }
+
+/// A transaction whose commit is on the disk, with all commits before it, when it returns. Otherwise SQLite does not sync
+/// a commit here, and the last ones can be gone after a power loss. A checkpoint would do too, but it waits for readers.
+/// The setting belongs to the connection that all writers share, and it cannot be changed inside of a transaction, so
+/// another drop could have changed it back in between: that is an error, before anything is written.
+fn begin_synced() -> u64 needs { sql.Db } fails { sql.Error } {
+    pragma("synchronous = FULL")?
+    // Without it macOS only keeps the order of the writes.
+    pragma("fullfsync = 1")?
+    let tx = sql.Db.begin(.Immediate)?
+    errdefer { let _: Option<()> = try sql.Db.rollback(tx) }
+    for (name, want) in [("synchronous", 2i64), ("fullfsync", 1)] {
+        let .Rows { rows } = sql.Db.run(.In(tx), .Query, "PRAGMA $name", [], 0)? else { fail sql.Error.Internal }
+        if rows.items.is_empty() || !(rows.items[0].vals[0] is .Int(v) && v == want) { fail sql.Error.Busy }
+    }
+    tx
+}
+
+/// When this fails, each commit is synced from now on: slower, and not wrong.
+fn sync_as_before() needs { sql.Db } {
+    for p in ["synchronous = NORMAL", "fullfsync = 0"] { let _: Option<()> = try pragma(p) }
+}
+
+/// The record can come from a process that was killed before it was on the disk. Changes it, so that there is something to
+/// sync. False when it is not this drop's.
+fn on_disk(space: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    defer sync_as_before()
+    let tx = begin_synced()?
+    errdefer { let _: Option<()> = try sql.Db.rollback(tx) }
+    let changed = change_in(tx, "UPDATE arc_iceberg_drops SET tries = tries + 1 WHERE space = ? AND table_name = '' AND drop_id = ?", [sql.text(space), sql.text(id)])?
+    sql.Db.commit(tx)?
+    changed > 0
+}
+
+/// The first step, before the data of the database is deleted: no reader and no pass finds the tables any more. `seen` is
+/// from [[look]]; without it, or when the rows are others by now, this looks itself. `id` is a new one for each drop. One
+/// drop at a time, of all databases. Never fails, because the delete of a database must not depend on the export.
+pub fn begin_drop(s: Space, seen: Option<Vec<Seen>>, id: str) -> Begun needs { sql.Db, storage.Storage } {
+    let out = Begun { durable: false, problems: [] }
+    let done: Result<(), Trouble> = try {
+        // The warehouse was moved before an earlier drop ended: that one has files in the old place.
+        let before = drop_of(s.space) catch { e => fail sql_trouble(e) }
+        if before is .Some(d) && d.dir != s.dir {
+            let old = Space { space: s.space.clone(), store: s.store, root: s.root.clone(), dir: d.dir.clone() }
+            let e = resume_drop(old, d.id, true)
+            for why in e.problems { out.problems.push(why.clone()) }
+            if !e.complete { out.problems.push("what is left in ${d.dir} stays there") }
+        }
+        let now = match seen { .Some(v) => v.clone(), .None => look(s)? }
+        let written = write_down(s, now, id) catch { e => fail sql_trouble(e) }
+        for _ in 1u64..MOST_LOOKS {
+            if written { break }
+            now = look(s)?
+            written = write_down(s, now, id) catch { e => fail sql_trouble(e) }
+        }
+        if !written { fail Trouble.Again }
+        out.durable = true
+        // The rest is slow and can wait. Without a hint a reader finds no table.
+        for t in now {
+            if t.uuids.any({ u => u == "" }) { out.problems.push("${t.table}: not all of its metadata can be read") }
+            // No metadata, or a row whose name is no directory, or one in another spelling.
+            if t.uuids.is_empty() { continue }
+            storage.Storage.delete(s.store, "${s.dir}/${t.table}/metadata/$HINT") catch { e => out.problems.push("${t.table}: ${e.text}") }
+        }
+    }
+    if done is .Err(e) { out.problems.push(e.text()) }
+    out
+}
+
+fn drop_of(space: str) -> Option<Drop> needs { sql.Db } fails { sql.Error } {
+    for d in drops()? { if d.space == space { return .Some(d.clone()) } }
+    .None
+}
+
+/// The drops that have not ended: for the start of the server.
+pub fn drops() -> Vec<Drop> needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.Auto, .Query, "SELECT space, drop_id, dir FROM arc_iceberg_drops WHERE table_name = '' ORDER BY space", [], 0)? else { fail sql.Error.Internal }
+    let out: Vec<Drop> = []
+    for r in rows.items { out.push(Drop { space: column_text(r.vals[0])?, id: column_text(r.vals[1])?, dir: column_text(r.vals[2])? }) }
+    out
+}
+
+/// The last step, in the process that called [[begin_drop]]. The passes of the database have ended, and none begins. When
+/// another drop of the database has begun meanwhile, this one has nothing left to do. The same answer comes when a begin was
+/// not `durable` and wrote nothing down, so the caller must look at that first.
+pub fn end_drop(s: Space, id: str) -> Ended needs { sql.Db, storage.Storage } {
+    finish(s, id, false, true)
+}
+
+/// The same after a restart. Others can have been at work meanwhile: a restored catalog, or Go Arc, which does not know of
+/// the drop. So a table that has a row now stays, and of the others only what belongs to a dropped one goes. A published
+/// version that the disk does not give to read holds the end up, unless this is the `last` try: then it stays.
+pub fn resume_drop(s: Space, id: str, last: bool) -> Ended needs { sql.Db, storage.Storage } {
+    finish(s, id, true, last)
+}
+
+fn finish(s: Space, id: str, careful: bool, last: bool) -> Ended needs { sql.Db, storage.Storage } {
+    let out = Ended { complete: false, problems: [] }
+    let done: Result<(), Trouble> = try {
+        let mine = on_disk(s.space, id) catch { e => fail sql_trouble(e) }
+        if !mine { out.complete = true; return out }
+        let there = tables_there(s)?
+        let rows = rows_in(.Auto, s.space) catch { e => fail sql_trouble(e) }
+        let left = 0u64
+        for table in there {
+            // On a file system that ignores case, a row can mean this directory with another spelling.
+            let has_row = false
+            for (name, _) in rows { if name == table || (same_folded(name, table) && !there.any({ t => t == name })) { has_row = true } }
+            if careful && has_row { out.problems.push("$table has been made again, and it stays"); continue }
+            let h = s.home(table)
+            let known: Option<Vec<str>> = if careful { .Some(recorded(h.ident) catch { e => fail sql_trouble(e) }) } else { .None }
+            left += remove_table(h, known, last, mut out.problems) catch { e => { out.problems.push("$table: ${e.text()}"); 1 } }
+        }
+        // All of them, and one name in each is enough: what an earlier try removed can still be unsynced.
+        storage.Storage.sync_removed(s.store, ["${s.dir}/$t/metadata/$HINT" for t in there]) catch { e => fail store_trouble(e) }
+        if left > 0 { return out }
+        for table in there { for d in ["${s.dir}/$table/metadata", "${s.dir}/$table"] { let _: Option<()> = try storage.Storage.remove_dir(s.store, d) } }
+        if !there.is_empty() { let _: Option<()> = try storage.Storage.remove_dir(s.store, s.dir) }
+        forget(s.space, id) catch { e => fail sql_trouble(e) }
+        out.complete = true
+    }
+    if done is .Err(e) { out.problems.push(e.text()) }
+    out
+}
+
+fn same_folded(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+fn recorded(t: Ident) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let .Rows { rows } = sql.Db.run(.Auto, .Query, "SELECT table_uuid FROM arc_iceberg_drops WHERE space = ? AND table_name = ?", [sql.text(t.space), sql.text(t.table)], 0)? else { fail sql.Error.Internal }
+    let out: Vec<str> = []
+    for r in rows.items { out.push(column_text(r.vals[0])?) }
+    out
+}
+
+fn forget(space: str, id: str) needs { sql.Db } fails { sql.Error } {
+    let tx = sql.Db.begin(.Immediate)?
+    errdefer { let _: Option<()> = try sql.Db.rollback(tx) }
+    let _ = change_in(tx, "DELETE FROM arc_iceberg_drops WHERE space = ? AND EXISTS (SELECT 1 FROM arc_iceberg_drops WHERE space = ? AND table_name = '' AND drop_id = ?)", [sql.text(space), sql.text(space), sql.text(id)])?
+    sql.Db.commit(tx)?
+}
+
+/// Removes the hint, then the versions, then the manifests. With `known` only what belongs to a table with one of these
+/// uuids, or all when one is "". Returns how many files are left with which a reader or a pass could still find the table.
+fn remove_table(h: Home, known: Option<Vec<str>>, last: bool, mut problems: Vec<str>) -> u64 needs { storage.Storage } fails { Trouble } {
+    let base = "${h.dir}/metadata/"
+    if known is .Some(ids) && ids.is_empty() { return 0 }
+    let files = (storage.Storage.list_level(h.store, base) catch { e => fail store_trouble(e) }).files
+    let versions: Vec<str> = []
+    let stay: Vec<str> = []
+    let left = 0u64
+    for name in files {
+        if !name.ends_with(SUFFIX) { continue }
+        if known is .Some(ids) {
+            let id: Option<str> = match try uuid_in(h, name) {
+                .Ok(id) => id.clone(),
+                .Err(e) => {
+                    problems.push("${h.ident.table}: $name stays: ${e.text()}")
+                    stay.push(name.clone())
+                    if !last && name.starts_with("v") { left += 1 }
+                    continue
+                },
+            }
+            let of = id ?? ""
+            let ours = ids.any({ u => u == of || u == "" })
+            if !ours {
+                problems.push("${h.ident.table}: $name ${if id is .Some(_) { "belongs to another table" } else { "cannot be read" }}, and it stays")
+                stay.push(name.clone())
+                continue
+            }
+        }
+        versions.push(name.clone())
+    }
+    let named = if stay.is_empty() { "" } else { hinted(h) catch { e => if last { "" } else { fail e } } }
+    // The hint stays with a version that stays.
+    if files.any({ f => f == HINT }) && (stay.is_empty() || !stay.any({ n => n == named })) {
+        storage.Storage.delete(h.store, "$base$HINT") catch { e => fail store_trouble(e) }
+    }
+    // The published ones last: while one is there, the drop has not ended.
+    versions.sort_by({ a, b => a.starts_with("v").cmp(b.starts_with("v")) })
+    let steps: Vec<Vec<str>> = [versions]
+    // Which manifests a version that stays needs is not looked up. The sweep does that.
+    if stay.is_empty() { steps.push([f.clone() for f in files if f.ends_with(".avro")]) }
+    for names in steps {
+        if names.is_empty() { continue }
+        let failed = storage.Storage.delete_batch(h.store, ["$base$n" for n in names]) catch { e => fail store_trouble(e) }
+        for f in failed {
+            problems.push("${h.ident.table}: ${f.error.text}")
+            if name_at_end(f.key).starts_with("v") { left += 1 }
+        }
+    }
+    left
+}
