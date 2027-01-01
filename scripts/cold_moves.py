@@ -327,10 +327,12 @@ def overlaps(a):
         if line.startswith('PUT ') and '_arc_tiering/files/' in line and 'two2' in line: a.live.kill(); return 'drop'
         return 'pass'
     b, t = second('two2', dies); t.join(100); a.live.wait(30); proxy.plan = None; b.wait(); until('an answer', lambda: isinstance(b.count('two2'), list))
-    status, text = b.ask('POST', '/api/v1/write/line-protocol', 'two2 v=100i %d\n' % ((DAY0 + 7) * 10**9), {'x-arc-database': 'm'}); assert status == 204, text
-    assert b.ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
+    # Two new files of a day are enough to merge its hot files again, and that would take the copy of the moved one with them.
+    for i in range(2):
+        status, text = b.ask('POST', '/api/v1/write/line-protocol', 'two2 v=100i %d\n' % ((DAY0 + 7 + i) * 10**9), {'x-arc-database': 'm'}); assert status == 204, text
+        assert b.ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
     for tier in ('hourly', 'daily'): status, text = b.ask('POST', '/api/v1/compaction/trigger?tier=%s&wait=60s' % tier); assert status == 200, text
-    want = [GOOD[0] + 1, GOOD[1] + 100]; assert b.count('two2') == want, b.count('two2')
+    assert '"Compacted files"' in b.said(), b.said()[-3000:]; want = [GOOD[0] + 2, GOOD[1] + 200]; assert b.count('two2') == want, b.count('two2')
     b.stop(); b.start(); until('an answer', lambda: isinstance(b.count('two2'), list)); assert b.count('two2') == want, b.count('two2')
     print('ok: a second server on the same directory waits for the first one, and knows what it has moved', flush=True); return b
 
