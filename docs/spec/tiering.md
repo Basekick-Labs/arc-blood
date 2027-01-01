@@ -31,7 +31,7 @@ It also has a list `drop`: names of objects that count no more and have to be de
 
 **Each upload gets an object name that is used only once:** the hot key with random letters before `.parquet`. The entry keeps it. So a delete that takes effect late can only hit a name that this server does not count any more. Section 5 has the same for copies of this server. Only for files that Go Arc moved is the name the same as the key.
 
-With each entry: size, and since when. `rows` and `newest_us` have a place, and nobody fills them in yet.
+With each entry: size, and since when. `rows` and `newest_us` come from the end of the file when it is moved, so retention need not ask the cold store for them. A file whose end cannot be read is not moved.
 
 **One rule carries the rest: a hot file whose key is `cold` or `removing` never counts**, wherever it comes from. Queries leave it out, and so does everybody else who lists hot files to rewrite, delete or copy them. An object that no `cold` entry names never counts either.
 

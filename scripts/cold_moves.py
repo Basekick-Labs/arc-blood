@@ -155,7 +155,11 @@ def audit(server, tables, what, late=()):
         if named <= there and there - named <= set(late) and not server.hot() and not any(l['drop'] for l in server.lists().values()): break
         assert time.monotonic() < end, (what, 'missing', named - there, 'not named', there - named, 'hot', server.hot(), server.said()[-3000:])
         server.ask('POST', '/api/v1/tiering/reconcile'); time.sleep(0.2)
-    for t in tables: assert server.count(t) == GOOD, (what, t, server.count(t))
+    for t in tables:
+        assert server.count(t) == GOOD, (what, t, server.count(t))
+        # What retention goes by, without asking the store.
+        files = server.lists()['m/' + t]['files']; last = (DAY0 + (N - 1) // HOURS * 86400 + (N - 1) % HOURS * 3600) * 10**6
+        assert sum(e['rows'] for e in files) == N and max(e['newest_us'] for e in files) == last, (what, t, files)
 
 class Watch:
     """Counts all the time. Errors are no answer, and are counted apart."""
