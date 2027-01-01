@@ -5,6 +5,8 @@ namespace arc
 ///
 /// It has no `Show`: the keys are in it.
 struct StoreOnS3 {
+    /// Where its settings are, for messages.
+    section: str
     store: arc_s3.S3Store
     keys: arc_s3.Credentials
     duck: query.ObjectStore
@@ -43,7 +45,9 @@ fn store_on_s3(s: arc_config.Settings, section: str, id: storage.StoreId, cwd: s
         scope: "s3://$bucket/$prefix", endpoint, aws_region: at.aws_region.clone(), https: at.https, in_path: at.in_path,
         key_id: keys.key_id.clone(), secret: keys.secret.clone(), token: keys.token.clone(),
     }
-    StoreOnS3 { store: arc_s3.S3Store { id, place, prefix }, keys, duck, choice, ca_file: if ca.is_empty() || ca.starts_with("/") { ca } else { std.path.normalize("$cwd/$ca") } }
+    query.check_store(duck) catch { duckdb.Error { message, .. } => fail bad("$section: queries cannot use this store: ${message.strip_prefix("Settings Error: ") ?? message}") }
+    if !ca.is_empty() && !at.https { fail bad("$section.s3_ca_cert_file is set, but $section.s3_endpoint or $section.s3_use_ssl asks for plain HTTP, where no certificate is checked. Use https://, or remove the file") }
+    StoreOnS3 { section: section.clone(), store: arc_s3.S3Store { id, place, prefix }, keys, duck, choice, ca_file: if ca.is_empty() || ca.starts_with("/") { ca } else { std.path.normalize("$cwd/$ca") } }
 }
 
 /// With one full stop.
@@ -88,26 +92,39 @@ priv fn from_env(name: str) -> str needs { std.sys.Env } { (std.sys.Env.var(name
 /// its own directory.
 fn local_root(core: arc_config.Core, on_s3: bool) -> str { if on_s3 { core.compaction_temp_directory.clone() } else { core.storage_path.clone() } }
 
-/// The certificates in this file, instead of the system's.
-layer Roots(file: str): std.sys.TlsRoots needs { std.sys.Fs } {
-    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { .Pem { bytes: std.bytes.Bytes.from_vec(std.sys.Fs.read(file)?) } }
+/// The certificates in this file, instead of the system's. Without a file nothing changes.
+layer Roots(file: str): std.sys.TlsRoots needs { std.sys.Fs, std.sys.TlsRoots } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { if file.is_empty() { std.sys.TlsRoots.system_roots()? } else { .Pem { bytes: std.bytes.Bytes.from_vec(std.sys.Fs.read(file)?) } } }
 }
 
-/// Opens the store on S3, tries it, and serves. `start.s3` is there.
-fn serve_on_s3(start: Start, licensed: Option<license.License>, db: duckdb.Db, signals: std.sys.SignalWatcher, tls_server: Option<tls.Server>) needs {
+/// Opens the stores, and serves: local data, all data on S3, or a cold store on S3 beside local data.
+///
+/// The compiler makes the whole server once for each different stack of layers. So there is one stack here, and values
+/// say what is in use: another `provide` around [[serve_with]] or in only one of its branches doubles the program.
+fn serve_on_stores(start: Start, licensed: Option<license.License>, db: duckdb.Db, signals: std.sys.SignalWatcher, tls_server: Option<tls.Server>) needs {
     tls.Tls, license.Time, license.Gate, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
     std.tasks.Tasks, std.Log, arc_log.Recent, arc_metrics.Metrics, server.LastLines, space.Native, duckdb.Native,
 } fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, sql.Error } {
-    let .Some(o) = start.s3 else { fail bad("there is no store on S3") }
+    // There is never more than one: a cold store is refused while the data is on S3.
+    let remote = if start.s3 is .Some(_) { start.s3.clone() } else { start.cold.clone() }
+    let .Some(o) = remote else {
+        let none: std.sync.Shared<std.sync.Mutex<arc_s3.Renewal>> = std.sync.Shared.new_mutex(arc_s3.Renewal.new("", arc_s3.Found { keys: arc_s3.Credentials { key_id: "", secret: "" } }, std.sys.Clock.wall().ns))
+        defer std.sync.Shared.release_mutex(move none)
+        serve_with(start, .None, none, licensed, db, signals, tls_server)?
+        return
+    }
     let found = if o.first is .Some(f) { f.clone() } else { arc_s3.Found { keys: o.keys.clone() } }
     let label = if o.choice is .Some(c) { c.source.label() } else { "" }
     let keys: std.sync.Shared<std.sync.Mutex<arc_s3.Renewal>> = std.sync.Shared.new_mutex(arc_s3.Renewal.new(label, found, std.sys.Clock.wall().ns))
     defer std.sync.Shared.release_mutex(move keys)
+    let missing = found.until is .Some(t) && t <= std.sys.Clock.wall().ns
+    // So that the source is asked again soon.
+    if missing { keys.with_mutex { mut k => k.failed() } }
     let .Some(choice) = o.choice else {
-        provide { StoreKeys.None } { serve_with_roots(start, o, keys, licensed, db, signals, tls_server)? }
+        serve_with(start, remote, keys, licensed, db, signals, tls_server)?
         return
     }
-    std.Log.info("Keys for the store on S3", [.Str("source", label), .Str("expires_at", if found.until is .Some(t) { gocompat.rfc3339(t) } else { "never" })])
+    if !missing { std.Log.info("Keys for the store on S3", [.Str("settings", o.section), .Str("source", label), .Str("expires_at", if found.until is .Some(t) { gocompat.rfc3339(t) } else { "never" })]) }
     let home = std.perf.thread_id()
     let here = std.sync.Atomic.new<bool>(false)
     scope {
@@ -117,7 +134,7 @@ fn serve_on_s3(start: Start, licensed: Option<license.License>, db: duckdb.Db, s
             // Where the system has no thread for it, `fork` runs it here, where it would never end.
             if std.perf.thread_id() == home { here.store(true, .SeqCst) } else {
                 provide { http.DnsLookup } { provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-                    scope { renew_keys(keys, choice.source, std.tasks.scope_token()) { c => give_to_queries(db, with_keys(o.duck, c)) } }
+                    scope { renew_keys(keys, o.section, choice.source, std.tasks.scope_token()) { c => give_to_queries(db, with_keys(o.duck, c)) } }
                 } }
             }
         }
@@ -126,7 +143,7 @@ fn serve_on_s3(start: Start, licensed: Option<license.License>, db: duckdb.Db, s
             std.tasks.Task.join_ok<()>(move renewal)
         }
         if here.load(.SeqCst) { fail CannotStart { text: NO_THREADS.clone() } }
-        provide { StoreKeys.Of(o.store.id, keys) } { serve_with_roots(start, o, keys, licensed, db, signals, tls_server)? }
+        serve_with(start, remote, keys, licensed, db, signals, tls_server)?
     }
 }
 
@@ -140,46 +157,71 @@ priv fn give_to_queries(db: duckdb.Db, d: query.ObjectStore) -> Option<str> need
     match done { .Ok(_) => .None, .Err(e) => .Some(e.message.clone()) }
 }
 
-priv fn serve_with_roots(start: Start, o: StoreOnS3, keys: std.sync.Shared<std.sync.Mutex<arc_s3.Renewal>>, licensed: Option<license.License>, db: duckdb.Db, signals: std.sys.SignalWatcher, tls_server: Option<tls.Server>) needs {
+/// `remote` is the store on S3, if there is one.
+priv fn serve_with(start: Start, remote: Option<StoreOnS3>, keys: std.sync.Shared<std.sync.Mutex<arc_s3.Renewal>>, licensed: Option<license.License>, db: duckdb.Db, signals: std.sys.SignalWatcher, tls_server: Option<tls.Server>) needs {
     tls.Tls, license.Time, license.Gate, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
-    std.tasks.Tasks, std.Log, arc_log.Recent, arc_metrics.Metrics, server.LastLines, space.Native, duckdb.Native, StoreKeys,
+    std.tasks.Tasks, std.Log, arc_log.Recent, arc_metrics.Metrics, server.LastLines, space.Native, duckdb.Native,
 } fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, sql.Error } {
-    if o.ca_file.is_empty() { return serve_with_store(start, o, keys, licensed, db, signals, tls_server)? }
-    provide { Roots(o.ca_file) } { serve_with_store(start, o, keys, licensed, db, signals, tls_server)? }
-}
-
-priv fn serve_with_store(start: Start, o: StoreOnS3, keys: std.sync.Shared<std.sync.Mutex<arc_s3.Renewal>>, licensed: Option<license.License>, db: duckdb.Db, signals: std.sys.SignalWatcher, tls_server: Option<tls.Server>) needs {
-    tls.Tls, license.Time, license.Gate, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Random,
-    std.tasks.Tasks, std.Log, arc_log.Recent, arc_metrics.Metrics, server.LastLines, space.Native, duckdb.Native, StoreKeys,
-} fails { CannotStart, std.sys.IoError, server.RouteError, server.BadHost, sql.Error } {
-    let place = o.store.place
-    // For compaction: its locks, and a copy of the files of each job.
-    let root = local_root(start.loaded.core, true)
-    compaction_api.make_dir(root) catch { e => fail CannotStart { text: "Cannot use compaction.temp_directory $root, where compaction keeps locks and copies of files: ${e.kind.message()}" } }
+    let s3 = start.s3.is_some()
+    let core = start.loaded.core
+    let stores: Vec<arc_s3.S3Store> = if remote is .Some(o) { [o.store.clone()] } else { [] }
+    let id: storage.StoreId = if remote is .Some(o) { o.store.id } else { .Hot }
+    let (ca_file, https, renewed) = if remote is .Some(o) { (o.ca_file.clone(), o.duck.https, o.choice is .Some(_)) } else { ("", true, false) }
+    if s3 {
+        // For compaction: its locks, and a copy of the files of each job.
+        let root = local_root(core, true)
+        compaction_api.make_dir(root) catch { e => fail CannotStart { text: "Cannot use compaction.temp_directory $root, where compaction keeps locks and copies of files: ${e.kind.message()}" } }
+    }
     try {
-        provide { http.DnsLookup, storage.Storage.Local([]) } {
-            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: !o.duck.https, allow_private_ips: true }), arc_s3.Keys.Live(o.store.id, keys) } {
-                provide { arc_s3.S3Storage([o.store.clone()], arc_s3.Pieces {}) } {
-                    std.Log.info("Storage backend initialized", [.Str("backend", "s3"), .Str("bucket", place.bucket), .Str("prefix", o.store.prefix), .Str("region", o.duck.aws_region), .Str("endpoint", o.duck.endpoint)])
-                    provide { storage.WriteOutcomes.Live } {
-                        provide { storage.Storage.Watched } { check_store_or_stop(signals, start.loaded.settings)? }
-                        // Below `Watched`, which would count the end of the upload as an error of the store.
-                        or_stop(signals, .Uploads, start.loaded.settings)?
-                        provide { storage.Storage.Watched, FilesOnS3(o.store.id, o.duck, o.ca_file) } { serve_with_database(start, licensed, db, signals, tls_server)? }
+        provide { http.DnsLookup, storage.Storage.Local(if s3 { [] } else { local_stores(start) }), StoreKeys.Of(id, keys, renewed), Roots(ca_file) } {
+            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: !https, allow_private_ips: true }), arc_s3.Keys.Live(id, keys), storage.WriteOutcomes.Live } {
+                provide { arc_s3.S3Storage(stores, arc_s3.Pieces {}) } {
+                    if remote is .Some(o) { tell_store(o) }
+                    provide { storage.Storage.Watched } {
+                        if !s3 { check_backup_place()? }
+                        check_store_or_stop(signals, start.loaded.settings)?
+                    }
+                    // Below `Watched`, which would count the end of the upload as an error of the store.
+                    if s3 { or_stop(signals, .Uploads, start.loaded.settings)? }
+                    // The certificates of [[Roots]] are for the store alone, not for a broker or another server.
+                    provide { storage.Storage.Watched, std.sys.TlsRoots.Live, FilesOnS3(if s3 { remote } else { .None }) } {
+                        let home = std.perf.thread_id()
+                        // Without keys the log has said so, and the store refuses everything then.
+                        let looks = id == .Cold && !(remote is .Some(o) && o.first is .Some(f) && f.until == .Some(0))
+                        scope {
+                            let stop = std.tasks.scope_token()
+                            // Where the system has no thread for it, the start must not wait for it.
+                            let look = fork { if looks && std.perf.thread_id() != home { look_at_cold(stop) } }
+                            defer {
+                                std.tasks.scope_token().cancel()
+                                std.tasks.Task.join_ok<()>(move look)
+                            }
+                            serve_with_database(start, licensed, db, signals, tls_server)?
+                        }
                     }
                 }
             }
         }
     } catch {
-        storage.Error { text, .. } => fail CannotStart { text: "Cannot use the bucket ${place.bucket}: ${ended(text)}" }
+        storage.Error { text, .. } => fail CannotStart { text: if s3 && remote is .Some(o) { "Cannot use the bucket ${o.store.place.bucket}: ${ended(text)}" } else { "Cannot open storage.local_path ${core.storage_path}: $text" } }
         _ => ?
     }
 }
 
-/// How the database of a delete reads the store: as the queries do, with the keys of the moment.
-layer FilesOnS3(id: storage.StoreId, duck: query.ObjectStore, ca_file: str): lifecycle.RemoteFiles needs { arc_s3.Keys } {
-    fn stores() -> Vec<query.ObjectStore> { [with_keys(duck, arc_s3.Keys.current(id))] }
-    fn ca_cert_file() -> str { ca_file.clone() }
+priv fn tell_store(o: StoreOnS3) needs { std.Log } {
+    let fields: Vec<std.log.Field> = [.Str("backend", "s3"), .Str("bucket", o.store.place.bucket), .Str("prefix", o.store.prefix), .Str("region", o.duck.aws_region), .Str("endpoint", o.duck.endpoint)]
+    if o.store.id == .Cold {
+        fields.push(.Bool("https", o.duck.https))
+        std.Log.info("Cold storage opened for queries", fields)
+    } else {
+        std.Log.info("Storage backend initialized", fields)
+    }
+}
+
+/// How the database of a delete reads the data: as the queries do, with the keys of the moment. Empty when it is on a disk.
+layer FilesOnS3(remote: Option<StoreOnS3>): lifecycle.RemoteFiles needs { arc_s3.Keys } {
+    fn stores() -> Vec<query.ObjectStore> { if remote is .Some(o) { [with_keys(o.duck, arc_s3.Keys.current(o.store.id))] } else { [] } }
+    fn ca_cert_file() -> str { if remote is .Some(o) { o.ca_file.clone() } else { "" } }
 }
 
 /// Backups copy files of a local directory. With the data on S3 the server opens no place for them.

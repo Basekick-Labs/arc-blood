@@ -114,7 +114,7 @@ def said(): return open(d + '/log', errors='replace').read()
 Service.status = 403; start(); assert live.wait(20) != 0
 for part in ('AWS_WEB_IDENTITY_TOKEN_FILE is not set', 'there is no AWS profile', 'CredentialsEndpointProvider: the credential service of the container answered with status 403'): assert part in said(), part
 # One that does not answer yet does not; a signal ends the wait.
-Service.status = 503; start(); until('the wait', lambda: 'trying again for up to a minute' in said()); live.send_signal(signal.SIGTERM); assert live.wait(5) != 0
+Service.status = 503; start(); until('the wait', lambda: 'trying again for up to 60 seconds' in said()); live.send_signal(signal.SIGTERM); assert live.wait(5) != 0
 if os.environ.get('SLOW'):
     began = time.monotonic(); start(); assert live.wait(90) != 0 and 55 < time.monotonic() - began < 75, time.monotonic() - began
 start(); time.sleep(2.5); assert live.poll() is None
