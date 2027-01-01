@@ -99,7 +99,7 @@ A database exists if `<db>/.arc-database` exists or it holds at least one file (
 - A bucket that does not exist yet reads as empty, except for the full file listing in the list call.
 - The local backend's listing leaves out dot-named files; the object stores return them, so there a database holding only `db/.foo` exists.
 - The list checks databases that hold no file 16 at a time (2087).
-- Iceberg: directories of the warehouse are hidden from every listing, and a database named after one is refused (68-125). Not in slice 1: the port has no Iceberg export yet. On a store that Go Arc exported to, the port lists the warehouse as databases until then.
+- Iceberg: directories of the warehouse are hidden from every listing, and a database named after one is refused (68-125). `Store.own` says which these are, see "Names that are not data" in `iceberg.md`. Nothing is hidden until the server sets the names: then also on a store that Go Arc exported to, whether the export is on or off.
 - **Quirk:** a file lying directly in a database directory counts as a measurement in the list, not in `/measurements`. [run]
 - **Quirk, the list counts files, get and measurements count directories.** After every `cpu` file is deleted its empty directories remain: `/databases/demo/measurements` still lists `cpu` (count 2) while `/databases` says `measurement_count` 1. [run]
 - A database without a marker disappears when its last file goes, even if directories remain. [run]
@@ -298,7 +298,7 @@ Execute takes `{dry_run, confirm}`: 400 `Confirmation required for retention pol
 
 The calls mirror retention, with `Continuous query not found`, `Invalid query ID`, `Continuous query deleted successfully` and `{"executions":[...],"query_id":2}`. Differences:
 
-- Go Arc also refuses a database that is a directory of the Iceberg warehouse (`continuous_query.go:458`). The port has no Iceberg export yet and accepts it.
+- A database that is a directory of the Iceberg warehouse is refused, as in Go Arc (`continuous_query.go:458`), when the query is defined and when it runs. So is a destination measurement in which the warehouse lies; Go stores those rows, and nobody ever sees them **[diff]**. A change of only one of the two names is not checked until the run.
 - `tag_columns` is JSON in the table. A damaged value counts as none.
 - GET list takes `database` and `is_active` (anything but `true` means false). None: `null`. [run]
 - **`is_active` defaults to true.** `retention_days` and `delete_source_after_days` are stored; no code read here uses them.
