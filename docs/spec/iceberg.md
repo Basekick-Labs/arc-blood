@@ -25,7 +25,8 @@ A pass compares two lists, by path and size: the files that a query of Arc would
 | `catalog_db_path` | the file of `auth.db_path` | only that file, else no start **[diff]**. The default, `./data/arc.db`, counts as not set when there is no such file |
 | `ingest_append_enabled`, `ingest_export_concurrency`, `reconcile_concurrency` | true, 8, 0 | the first has no effect, because each pass compares. Workers: `reconcile_concurrency`, or with 0 the smaller of `ingest_export_concurrency` and 4; and one more for tables that somebody waits for |
 | `layout` | `warehouse` | another value stops the start |
-| `rest_catalog_enabled`, `glue.enabled` | false | true stops the start, so nobody believes that it works |
+| `rest_catalog_enabled` | false | as `enabled`: only the server for tests lets it through ([iceberg_rest.md](iceberg_rest.md)) |
+| `glue.enabled` | false | true stops the start, so nobody believes that it works |
 | `compaction.refuse_misfiled_inputs` (not an Iceberg key) | true | any value: an output of several days has a place in the table, see "Files without a single day" |
 | `namespace_migration_dry_run`, `cold_rescan_interval`, `load_export_min_interval`, `export_lag_table_series` | | read, no effect |
 
