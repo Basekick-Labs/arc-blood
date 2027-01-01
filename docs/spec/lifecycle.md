@@ -329,7 +329,7 @@ Execute takes `{start_time, end_time, dry_run}`, no `confirm`, no licence:
 {"query_id":3,"query_name":"ok","execution_id":"cq-exec-70f66cc9","status":"completed","start_time":"2026-12-31T03:31:13Z","end_time":"2026-12-31T04:31:13Z","records_read":null,"records_written":2,"execution_time_seconds":0.0028645,"destination_measurement":"cpu_1h","dry_run":false,"executed_at":"2026-12-31T04:31:13Z"}
 ```
 
-- Start: given, else the watermark (`last_processed_time`), else one hour ago. End: given, else now, cut to the second. **Deliberate difference:** an end ahead of now is now, as the answer and the history say. Rows with a later time can still arrive, and the next run begins where this one ended.
+- Start: given, else the watermark (`last_processed_time`), else one hour ago. A watermark that is no time, which only another program can have stored, fails the run with 500, without a history row, until one with a `start_time` sets it again. End: given, else now, cut to the second. **Deliberate difference:** an end ahead of now is now, as the answer and the history say. Rows with a later time can still arrive, and the next run begins where this one ended.
 - 400 [run]: `Invalid start_time format`, `start_time must be before end_time`, `end_time may not be more than a minute in the future`, `Continuous query is not active`.
 - Placeholders become `'2026-12-31T03:31:13Z'`, quotes included. Dry run: status `dry_run` plus `executed_query`. [run]
 - An empty window since the watermark: 200, 0 records, `execution_id` `""`, no history row. [run]
