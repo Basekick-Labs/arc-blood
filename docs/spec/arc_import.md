@@ -48,7 +48,7 @@ The first match answers, as `{"error": ...}`. Nothing is written unless the row 
 | 18b | the database is being deleted | 503 `import rejected (database is being deleted): nothing was written; send it again in a moment`, `Retry-After: 1`. While it is restored, or a restore is not finished: the reasons, texts and times of [ingest.md](ingest.md), "A closed database" |
 | 18c | the buffer is full (`ingest.max_buffered_bytes`) | 503 `Write rejected (retry): <why>`, `X-Arc-Ingest-Refused: buffer_full`, `Retry-After: 5` **[R]** |
 | 18d | the buffer is closing | 503 `import rejected (retry): <why>` |
-| 19 | a write fails before any row is written | 400 for the content, else 503: `failed to ingest CSV data: <why>`; with `Retry-After: 5` when the log refuses it **[R]** |
+| 19 | a write fails before any row is written | 400 for the content, else 503: `failed to ingest CSV data: <why>`; with `Retry-After: 5` when the log refuses it **[R]**, and for churn **[diff]** |
 | 20 | a write fails after that | 500 `import stopped after writing <n> rows; running the whole file again writes them again: <why>` with `rows_written`, `stopped_at_measurement` and `written_measurements`. The rows stay **[R]** |
 | 21 | a flush with rows of this import failed, or the server stops while the import waits for the last one | 500 `failed to flush imported data; the rows were accepted and may still be stored, check before running the file again: <why>` **[R]** |
 | 22 | success | 200 `{"result":{"columns","database","duration_ms","measurement","partitions_created","rows_imported","time_range_max","time_range_min"},"status":"ok"}`, keys in Go's struct order |
