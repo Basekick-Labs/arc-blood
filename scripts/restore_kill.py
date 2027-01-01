@@ -208,11 +208,16 @@ try:
     backup = backup_all(['s', 's2'])
     clients = [Client(k, t) for k, t in enumerate(TABLES + ['other.cpu', 's.out'])]
     took, compacted, n = .5, False, 0
-    # How long after the journal is there a kill comes at the latest. It follows the machine: an exchange can take 5 ms or 100.
-    within = .02
+    # How long after the journal is there a kill comes at the latest. It follows the machine, and for each mode of its own: an exchange can
+    # take 1 ms or 100, and that of `append` removes nothing.
+    within = {m: .02 for m in MODES}
     while go_on():
         n += 1
-        mode = MODES[n % 3]
+        mode, aim = MODES[n % 3], False
+        # After the kills that were asked for, only what no kill has hit yet.
+        if more['kills'] >= KILLS:
+            lacking = [m for m in MODES if not (stats[m]['in_the_exchange'] and stats[m]['restored'] and stats[m]['before'])]
+            if lacking: mode, aim = lacking[n % len(lacking)], True
         if compacted and mode != 'replace':
             # The files of the backup have to be there as they were.
             drop_some(); answer = {}; restore('replace', answer); assert answer['status']['status'] == 'completed', answer
@@ -228,10 +233,10 @@ try:
         time.sleep(.1 + rnd.random() * .3)
         if mode == 'replace' and rnd.random() < .4: compacted = True; work.append(threading.Thread(target=compact)); work[-1].start()
         asked = threading.Thread(target=guard, args=(restore, mode, answer)); asked.start(); began = time.time()
-        how = rnd.choice(['exchange'] * 5 + ['any', 'any', 'term', 'end'])
+        how = 'exchange' if aim else rnd.choice(['exchange'] * 5 + ['any', 'any', 'term', 'end'])
         if how in ('exchange', 'term'):
             while not os.path.exists(JOURNAL) and asked.is_alive(): time.sleep(.0002)
-            time.sleep(rnd.random() * within)
+            time.sleep(rnd.random() * within[mode])
         elif how == 'any': time.sleep(rnd.random() * took)
         else: asked.join(); time.sleep(rnd.random() * .2)
         if how == 'term':
@@ -245,7 +250,7 @@ try:
         if 'ended' in answer: took = max(.1, min(3, answer['ended'] - began)); stats[mode]['ended'] += answer['status']['status'] == 'completed'
         if 'status' in answer and how != 'term': assert answer['status']['status'] == 'completed' or compacted, answer
         may_be = (True, False)
-        if how == 'exchange': within = min(.1, within * 1.3) if os.path.exists(JOURNAL) else max(.0005, within * .6)
+        if how == 'exchange': within[mode] = min(.1, within[mode] * 1.3) if os.path.exists(JOURNAL) else max(.0001, within[mode] * .5)
         if os.path.exists(JOURNAL):
             # It is completed, unless the operator has it taken back.
             stats[mode]['in_the_exchange'] += 1; may_be = (True,)
