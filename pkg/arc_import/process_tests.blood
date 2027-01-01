@@ -112,9 +112,9 @@ test "readers have directories of their own, and no more run than may" {
         let o = ImportOptions { temp_directory: tmp.path().clone(), program, environment: ["PATH=/bin:/usr/bin"], reader_memory: 300_000_000, slots: 5, queue_timeout_ms: 50 }
         assert o.readers() == 2 && memory_of(o) == 150_000_000
         provide { Readers.Processes(o) } {
-            let first = Readers.take(req, 3)?
-            let second = Readers.take(req, 3)?
-            let .Err(f) = (try Readers.take(req, 3)) else { assert false; return }
+            let first = Readers.take(req, 3, false)?
+            let second = Readers.take(req, 3, false)?
+            let .Err(f) = (try Readers.take(req, 3, false)) else { assert false; return }
             assert f.status == 503 && f.reason == "import_queue" && f.retry_after == 5
             let path = Readers.write(first, b"abc")?
             assert path.starts_with("$dir/") && std.sys.Fs.read(path)? == b"abc" && std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
@@ -123,8 +123,8 @@ test "readers have directories of their own, and no more run than may" {
             Readers.give(first)
             Readers.give(first)
             assert !std.sys.Fs.exists(path)? && std.sys.Fs.list(dir)?.len() == 1
-            let third = Readers.take(req, 3)?
-            assert (try Readers.take(req, 3)) is .Err(_)
+            let third = Readers.take(req, 3, false)?
+            assert (try Readers.take(req, 3, false)) is .Err(_)
             Readers.give(third)
         }
         // The end of the server ends what still ran.
@@ -132,7 +132,7 @@ test "readers have directories of their own, and no more run than may" {
         provide { Readers.Processes(ImportOptions { program: "${tmp.path()}/none", ..o.clone() }) } {
             // A start that failed gives its place back.
             for _ in 0..5 {
-                let .Err(f) = (try Readers.take(req, 3)) else { assert false; return }
+                let .Err(f) = (try Readers.take(req, 3, false)) else { assert false; return }
                 assert f.message == "import rejected (retry): the reader of Parquet files cannot be started; nothing was written" && f.status == 503
             }
             assert std.sys.Fs.list(dir)?.is_empty()
@@ -186,5 +186,139 @@ test "only old directories of readers that no server holds are removed at the st
         names.sort()
         assert first?.len() == 6
         assert std.text.join(names, " ") == "$held 444 $words"
+    }
+}
+
+/// What is there a little later.
+priv fn look(order: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> str needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.Duration { ns: 200_000_000 })
+    order.with_mutex { mut o => std.text.join(o.clone(), " ") }
+}
+
+/// A reader for a request of its own, as each task needs one.
+priv fn seat_of(alone: bool, order: std.sync.Shared<std.sync.Mutex<Vec<str>>>, name: str) -> Option<Seat> needs { Readers } {
+    let .Some(req) = server.Request.parse("GET / HTTP/1.1\r\nHost: x\r\n\r\n", "") else { return .None }
+    let s = try Readers.take(req, 3, alone)
+    req.release()
+    order.with_mutex { mut o => o.push(name.clone()) }
+    match s { .Ok(s) => .Some(s), .Err(_) => .None }
+}
+
+test "who waits to read alone is not overtaken, and lets the others go on when it gives up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-import-")?
+        defer tmp.close() ?? ()
+        let .Some(req) = server.Request.parse("GET / HTTP/1.1\r\nHost: x\r\n\r\n", "") else { fail std.NotFound {} }
+        defer req.release()
+        let o = ImportOptions { temp_directory: tmp.path().clone(), program: script(tmp.path(), "r", "HELLO; exec sleep 30")?, environment: ["PATH=/bin:/usr/bin"], reader_memory: 300_000_000, slots: 2, queue_timeout_ms: 20_000 }
+        let order: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+        defer std.sync.Shared.release_mutex(move order)
+        let seen: Vec<str> = []
+        provide { Readers.Processes(o) } {
+            let a = Readers.take(req, 3, false)?
+            let b = Readers.take(req, 3, false)?
+            assert a.memory == 150_000_000 && !a.alone
+            let (big, small) = scope {
+                let big = fork { seat_of(true, order, "big") }
+                let _ = look(order)
+                let small = fork { seat_of(false, order, "small") }
+                let _ = look(order)
+                Readers.give(a)
+                seen.push("one place: ${look(order)}")
+                Readers.give(b)
+                seen.push("two: ${look(order)}")
+                let big = big.join_ok()
+                if big is .Some(s) { Readers.give(s) }
+                (big, small.join_ok())
+            }
+            seen.push("end: ${look(order)}")
+            assert std.text.join(seen, ", ") == "one place: , two: big, end: big small"
+            assert big is .Some(s) && s.memory == 300_000_000 && s.alone
+            let .Some(last) = small else { assert false; return }
+            assert !last.alone
+            Readers.give(last)
+        }
+    }
+}
+
+test "a place in the queue goes with the one who had it" {
+    let q = Queue {}
+    let (a, b, c) = (q.enter(), q.enter(), q.enter())
+    assert q.is_first(a) && !q.is_first(b)
+    q.leave(b)
+    q.leave(b)
+    q.leave(a)
+    assert q.is_first(c)
+    q.leave(c)
+    assert !q.is_first(c) && q.waiting.is_empty()
+}
+
+test "a client that goes away, a stop and a wait that is too long end the wait, and the next one gets the place" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-import-")?
+        defer tmp.close() ?? ()
+        let text = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        let .Some(req) = server.Request.parse(text, "") else { fail std.NotFound {} }
+        defer req.release()
+        let .Some(gone) = server.Request.parse(text, "") else { fail std.NotFound {} }
+        defer gone.release()
+        let .Some(halted) = server.Request.parse(text, "") else { fail std.NotFound {} }
+        defer halted.release()
+        gone.cancel.cancel(.ClientGone)
+        halted.cancel.stop()
+        let o = ImportOptions { temp_directory: tmp.path().clone(), program: script(tmp.path(), "r", "HELLO; exec sleep 30")?, environment: ["PATH=/bin:/usr/bin"], reader_memory: 300_000_000, slots: 2, queue_timeout_ms: 200 }
+        provide { Readers.Processes(o) } {
+            let first = Readers.take(req, 3, false)?
+            let why: Vec<str> = []
+            if (try Readers.take(gone, 3, true)) is .Err(f) { why.push(f.message.clone()) }
+            if (try Readers.take(halted, 3, true)) is .Err(f) { why.push(f.message.clone()) }
+            if (try Readers.take(req, 3, true)) is .Err(f) { why.push(f.reason.clone()) }
+            assert std.text.join(why, ", ") == "import rejected (retry): the client has closed the connection; nothing was written, import rejected (retry): the server is shutting down, import_queue"
+            // Each of them was the first of the queue.
+            let next = Readers.take(req, 3, false)?
+            Readers.give(next)
+            Readers.give(first)
+            assert Readers.take(req, 3, true)?.alone
+        }
+    }
+}
+
+test "a reader alone that doesn't start leaves the place to others" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("arc-import-")?
+        defer tmp.close() ?? ()
+        let .Some(req) = server.Request.parse("GET / HTTP/1.1\r\nHost: x\r\n\r\n", "") else { fail std.NotFound {} }
+        defer req.release()
+        provide { Readers.Processes(ImportOptions { temp_directory: tmp.path().clone(), program: "${tmp.path()}/none", reader_memory: 300_000_000, slots: 2, queue_timeout_ms: 200 }) } {
+            for alone in [true, false, true] {
+                let .Err(f) = (try Readers.take(req, 3, alone)) else { assert false; return }
+                assert f.reason == ""
+            }
+        }
+    }
+}
+
+test "turns to write come in order, and who gives up leaves the queue" {
+    provide { std.tasks.PoolTasks } {
+        let text = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        let .Some(req) = server.Request.parse(text, "") else { fail std.NotFound {} }
+        defer req.release()
+        let .Some(gone) = server.Request.parse(text, "") else { fail std.NotFound {} }
+        defer gone.release()
+        gone.cancel.cancel(.ClientGone)
+        let shared = new_shared()
+        defer end_shared(move shared)
+        provide { Turns.Counted(shared, ImportOptions { slots: 1, queue_timeout_ms: 300 }) } {
+            Turns.take(req)?
+            assert (try Turns.take(gone)) is .Err(_)
+            assert (try Turns.take(req)) is .Err(f) && f.reason == "import_queue"
+            Turns.give()
+            // Somebody who came first and hasn't looked yet.
+            let first = shared.with_mutex { mut s => s.queue.enter() }
+            assert (try Turns.take(req)) is .Err(_)
+            shared.with_mutex { mut s => s.queue.leave(first) }
+            Turns.take(req)?
+            Turns.give()
+        }
     }
 }

@@ -88,6 +88,8 @@ No request with such a header is answered differently.
 
 Both servers show the same names. So a dashboard loads, but an alert on a metric that nothing changes stays silent. Apart from the features above, these matter for alerts: `arc_compaction_manifests_parked_unparseable_total` (the port does set such files aside, and logs it), `arc_ingest_flush_failure_latch_age_seconds`, `arc_storage_unaddressable_files`, `arc_backup_skipped_files`. Work: compaction, ingest, storage and backup, in this order. `arc_goroutines` and `arc_gc_cycles_total` are about Go's runtime.
 
+The port adds some that Go Arc does not have, each absent while it is 0. One is for writes: `arc_ingest_late_answers_total` counts answers that were held back because storage had too much to take ([ingest.md](spec/ingest.md)). When it rises, storage is the bottleneck.
+
 <!-- begin metrics: written by scripts/gaps.py -->
 
 Shown by both, and moved by the jobs only in Go Arc (Iceberg, which is on only there, is left out): `arc_gc_cycles_total`, `arc_goroutines`. Fields of `/api/v1/metrics` that only Go Arc has: none.

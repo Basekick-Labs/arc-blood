@@ -10,11 +10,18 @@ pub fn ImportOptions.readers(o: ImportOptions) -> u64 { std.num.clamp(std.num.mi
 
 /// A reader that one import has.
 @derive(Copy)
-pub struct Seat { id: u64 }
+pub struct Seat {
+    id: u64
+    /// The memory limit of DuckDB there, in bytes.
+    memory: u64
+    /// It has all of the memory, and no other reader runs beside it.
+    alone: bool
+}
 
 pub service Readers {
-    /// Waits for its turn and starts a reader, for an upload of `size` bytes. End it with `give`.
-    fn take(req: server.Request, size: u64) -> Seat fails { Failure };
+    /// Waits for its turn and starts a reader, for an upload of `size` bytes. End it with `give`. With `alone` it waits until no other reader runs,
+    /// and gets the memory of all.
+    fn take(req: server.Request, size: u64, alone: bool) -> Seat fails { Failure };
     /// Ends the reader and removes its files. Nothing happens when that was done before.
     fn give(seat: Seat);
     /// A new file with `data`, for the reader. `give` removes it.
@@ -23,22 +30,36 @@ pub service Readers {
     fn send(seat: Seat, sql: str);
     /// The next frame of the answer, with at most `most` bytes. Only the task that has the reader calls this, and `give` not before it has ended.
     fn receive(seat: Seat, most: u64, stop: || -> bool) -> Frame fails { Trouble };
-    /// The memory limit of one reader, in bytes.
-    fn memory() -> u64;
 }
 
 /// The readers have their directories here.
 fn ImportOptions.directory(o: ImportOptions) -> str { "${o.temp_directory}/import" }
 
 /// `reader` is `.None` while a task waits for an answer.
-priv linear struct User { id: u64, directory: str, lock: Option<std.sys.Fs.Lock>, sql: Option<str>, reader: Option<FileReader> }
+priv linear struct User { id: u64, alone: bool, directory: str, lock: Option<std.sys.Fs.Lock>, sql: Option<str>, reader: Option<FileReader> }
 
-/// `starting` are places that are taken by a reader that starts.
-priv linear struct State { users: Vec<User>, next: u64, starting: u64 }
+/// `starting` are places that are taken by a reader that starts. `alone`: the only reader has all of the memory.
+priv linear struct State { users: Vec<User>, next: u64, starting: u64, alone: bool, queue: Queue }
+
+/// Takes a place if it is the turn of `ticket` and there is one, or says how many wait before it. Who waits to be alone is not overtaken by those behind it.
+priv fn State.claim(mut s: State, ticket: u64, alone: bool, most: u64) -> Option<u64> {
+    let run = s.users.len() + s.starting
+    if !s.queue.is_first(ticket) || s.alone || run >= (if alone { 1 } else { most }) { return .Some(s.queue.before(ticket)) }
+    s.queue.leave(ticket)
+    s.starting += 1
+    s.alone = alone
+    .None
+}
+
+/// A reader that didn't start gives its place back. If one is alone, it is this one: nobody else starts beside it, and it starts beside nobody.
+priv fn State.not_started(mut s: State) {
+    s.starting -= 1
+    s.alone = false
+}
 
 priv fn new_state(o: ImportOptions) -> std.sync.Shared<std.sync.Mutex<State>> needs { std.sys.Fs, std.sys.Clock } {
     remove_old_files(o.directory(), std.sys.Clock.wall().ns)
-    std.sync.Shared.new_mutex(State { users: Vec.new_linear(), next: 0, starting: 0 })
+    std.sync.Shared.new_mutex(State { users: Vec.new_linear(), next: 0, starting: 0, alone: false, queue: Queue {} })
 }
 
 priv fn end_state(move s: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Fs, std.Log } {
@@ -76,40 +97,36 @@ pub layer Readers.Processes(o: ImportOptions): Readers needs { std.sys.Process, 
     let state: std.sync.Shared<std.sync.Mutex<State>> = new_state(o)
     defer end_state(move state)
 
-    fn take(req: server.Request, size: u64) -> Seat fails { Failure } {
-        let end = if o.queue_timeout_ms == 0 { std.u64.MAX } else { std.sync.wait_clock_ns().saturating_add(o.queue_timeout_ms.saturating_mul(1_000_000)) }
-        loop {
-            let mine = state.with_mutex { mut s =>
-                if s.users.len() + s.starting >= o.readers() { false } else {
-                    s.starting += 1
-                    true
-                }
-            }
-            if mine { break }
-            if req.cancel.server_stopping() { fail stopping() }
-            if std.sync.wait_clock_ns() >= end || (try std.tasks.sleep(std.time.Duration { ns: 20_000_000 })) is .Err { fail busy() }
-        }
+    fn take(req: server.Request, size: u64, alone: bool) -> Seat fails { Failure } {
+        // With a place for one only, each is alone.
+        let alone = alone || o.readers() == 1
+        let memory = if alone { o.reader_memory } else { memory_of(o) }
+        let ticket = state.with_mutex { mut s => s.queue.enter() }
+        wait_for_place(req, o.queue_timeout_ms, || busy(), || state.with_mutex { mut s => s.claim(ticket, alone, o.readers()) }) catch { f => {
+            state.with_mutex { mut s => s.queue.leave(ticket) }
+            fail f
+        } }
         // Outside of the lock: starting a process can take long.
         let made = try new_directory(o.directory())
         let directory = match made {
             .Ok(d) => d,
             .Err(e) => {
-                state.with_mutex { mut s => s.starting -= 1 }
+                state.with_mutex { mut s => s.not_started() }
                 fail no_file(e)
             },
         }
         // Without locks on this file system its age has to do.
         let lock: Option<std.sys.Fs.Lock> = match move (try std.sys.Fs.try_lock_path(lock_of(directory))) { .Ok(l) => move l, .Err(_) => .None }
-        let started = try start_reader(o.program, o.environment, ReaderOptions { protocol: PROTOCOL, directory: directory.clone(), memory: memory_of(o), background_threads: o.allocator_background_threads }, size)
+        let started = try start_reader(o.program, o.environment, ReaderOptions { protocol: PROTOCOL, directory: directory.clone(), memory, background_threads: o.allocator_background_threads }, size)
         match move started {
             .Ok(r) => state.with_mutex { mut s =>
                 s.starting -= 1
                 s.next += 1
-                s.users.push_linear(User { id: s.next, directory: directory.clone(), lock: move lock, sql: .None, reader: .Some(move r) })
-                Seat { id: s.next }
+                s.users.push_linear(User { id: s.next, alone, directory: directory.clone(), lock: move lock, sql: .None, reader: .Some(move r) })
+                Seat { id: s.next, memory, alone }
             },
             .Err(e) => {
-                state.with_mutex { mut s => s.starting -= 1 }
+                state.with_mutex { mut s => s.not_started() }
                 remove_directory(directory)
                 release(move lock)
                 std.Log.error("Cannot start a process for a Parquet import", [.Str("program", o.program), .Str("error", e.kind.message())])
@@ -121,7 +138,13 @@ pub layer Readers.Processes(o: ImportOptions): Readers needs { std.sys.Process, 
         // It ends first. Until then it counts, so that no more than the allowed number run.
         let reader: Option<FileReader> = state.with_mutex { mut s => match s.at(seat) { .Some(i) => std.mem.replace(mut s.users[i].reader, .None), .None => .None } }
         match move reader { .Some(r) => r.free(), .None => {} }
-        let gone: Option<User> = state.with_mutex { mut s => match s.at(seat) { .Some(i) => s.users.try_remove(i), .None => .None } }
+        let gone: Option<User> = state.with_mutex { mut s => match s.at(seat) {
+            .Some(i) => {
+                if s.users[i].alone { s.alone = false }
+                s.users.try_remove(i)
+            },
+            .None => .None,
+        } }
         match move gone { .Some(u) => end_user(move u), .None => {} }
     }
     fn write(seat: Seat, data: [u8]) -> str fails { Failure } {
@@ -150,9 +173,9 @@ pub layer Readers.Processes(o: ImportOptions): Readers needs { std.sys.Process, 
             },
         }
     }
-    fn memory() -> u64 { memory_of(o) }
 }
 
+/// What a reader gets that is not alone.
 pub fn memory_of(o: ImportOptions) -> u64 { o.reader_memory / o.readers() }
 
 fn busy() -> Failure {
