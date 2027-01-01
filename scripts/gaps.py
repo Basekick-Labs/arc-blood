@@ -509,7 +509,7 @@ def main():
         # These fields belong to an engine that is not in the public source.
         for n in ("go", "port"):
             live[n + "-json"] = {k for k in live[n + "-json"] if "arcx" not in k}
-        result["still"] = sorted((k, v) for k, v in live["go-changed"].items() if v and never(k) and "iceberg" not in k)
+        result["still"] = sorted((k, v) for k, v in live["go-changed"].items() if (v or k == "arc_goroutines") and never(k) and "iceberg" not in k)  # Their number can be the same again by chance.
         result["answers"] = [(k, v, live["port-answers"][k]) for k, v in live["go-answers"].items()]
         result["log"] = {n: [[*k, v] for k, v in live[n + "-log"].items()] for n in ("go", "port")}
         result["with"] = [(k, v, live["port-with"][k]) for k, v in live["go-with"].items() if v[:3] != live["port-with"][k][:3]]
@@ -552,11 +552,11 @@ def parent(key):
 
 
 # The port checks or shows these and does nothing else with them. Found by reading; no search can tell.
-ONLY_CHECKED = ["tiered_storage.cold.backend", "tiered_storage.cold.enabled", "tiered_storage.default_hot_max_age_days", "tiered_storage.migration_timeout"]
+ONLY_CHECKED = ["tiered_storage.default_hot_max_age_days", "tiered_storage.migration_timeout"]
 # These are on by default, so the start always says it.
 ALWAYS_SAID = ["continuous_query.enabled"]
-# Routes that are there and only answer 501.
-NOT_DONE = [("POST", "/api/v1/backup/restore")]
+# Routes that are there and answer 501 to a part of what Go Arc does.
+IN_PART = {("POST", "/api/v1/backup/restore"): "the data; **501** for `arc.db` and the configuration"}
 # Go Arc reads these and does nothing with them, or only in a cluster. Also found by reading.
 NOTHING_IN_GO = r"cache\.|compaction\.completion_|database\.enable_wal$"
 
@@ -569,7 +569,7 @@ def render(doc, r, live):
     code = lambda names: ", ".join(f"`{n}`" for n in names) or "none"
 
     words = {"there": "yes", "missing": "**no**", "not in the server": "**no**: written, but the server does not have it", "other login": "**other login**", "not in Go's server": "not in Go's", "only here": "only here"}
-    text = write_part(text, "routes", table(["Method", "Route", "Who may use it", "In the port"], [(m, f"`{p}`", g or o, "**only answers 501**" if (m, p) in NOT_DONE else words[s]) for m, p, s, g, o in r["routes"]]))
+    text = write_part(text, "routes", table(["Method", "Route", "Who may use it", "In the port"], [(m, f"`{p}`", g or o, IN_PART.get((m, p), words[s])) for m, p, s, g, o in r["routes"]]))
 
     groups = {"stops": [], "says": [], "checked": [], "child": [], "go": [], "silent": [], "read": []}
     for key, _, tried, read in r["settings"]:
