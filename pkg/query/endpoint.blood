@@ -13,6 +13,8 @@ pub struct Engine {
     check_turn: std.sync.Semaphore = std.sync.Semaphore.new(1)
     /// How many queries may read files in cold storage at once: see [[cold_reads]].
     pub cold_reads: std.sync.Semaphore
+    /// `query.slow_query_threshold_ms`: a query that takes as long is logged. 0 for none.
+    pub slow_ms: u64 = 0
     /// For the first read of small files on S3: see [[whole_reads]].
     pub whole: Option<WholeReads> = .None
 }
@@ -64,7 +66,8 @@ fn wire_of(route: u32) -> Wire {
 /// `id`: that of a tracked query, else "". `timeout`: the time limit, zero or less for none.
 /// `fresh`: how many milliseconds the query waited for flushes, as `x-arc-freshness` asks. `ns` is then the time after the wait,
 /// and `asked_ns` the one before it.
-struct Started { wall_ns: i64, ns: u64, wire: Wire = .Json, id: str = "", timeout: std.time.Duration = std.time.nanos(0), cap: Cap = Cap {}, fresh: Option<u64> = .None, asked_ns: u64 = 0 }
+/// `profile`: the answer says how long DuckDB took for its first rows, in milliseconds, as `x-arc-profile: true` asks.
+struct Started { wall_ns: i64, ns: u64, wire: Wire = .Json, id: str = "", timeout: std.time.Duration = std.time.nanos(0), cap: Cap = Cap {}, fresh: Option<u64> = .None, asked_ns: u64 = 0, profile: Option<u64> = .None }
 
 fn begin(engine: Engine, req: server.Request) -> Started needs { duckdb.Native, std.sys.Clock } {
     Started { wall_ns: std.sys.Clock.wall().ns, ns: duckdb.Native.now_ns(), wire: wire_of(req.route_id), timeout: engine.timeout }
@@ -117,6 +120,9 @@ fn run_query(engine: Engine, mut req: server.Request, started: Started, mut outc
 }
 
 fn run_asked(engine: Engine, mut req: server.Request, fresh: bool, started: Started, mut outcome: Outcome) -> server.Response needs { duckdb.Native, Tracking, governance.Governance, std.sys.Clock, std.sys.Poll, storage.Storage, auth.Access, Anchors, Fresh, arc_metrics.Metrics, compaction.OpenJobs, compaction.Readers, std.Log } {
+    let started = started.clone()
+    // Only these two answers have room for it. Another value means no, as in Go Arc.
+    if req.route_id is QUERY | QUERY_MSGPACK && req.header("x-arc-profile") is .Some("true") { started.profile = .Some(0) }
     let arrow = ArrowOptions {}
     match decimals_asked(req.headers("x-arc-decimals"), started.wire is .Arrow | .Estimate) {
         .Ok(exact) => { arrow.exact = exact },
@@ -191,9 +197,28 @@ fn bad_name(lead: str, kind: storage.ErrorKind, text: str) -> str {
     "$lead${if kind is .InvalidPath | .DatabaseSpelling | .MeasurementSpelling { text.clone() } else { arc_sql.client_error(text) }}"
 }
 
+/// Logs a query that is answered and took `slow_ms` or longer, with the time to send its rows. Strings of the statement
+/// may hold secrets, so they are left out.
+fn note_slow(slow_ms: u64, req: server.Request, sql: str, outcome: Outcome, started: Started) needs { duckdb.Native, arc_metrics.Metrics, std.Log } {
+    let .Answered { rows } = outcome else { return }
+    // Nobody gets the rows of a HEAD request.
+    if slow_ms == 0 || started.wire == .Estimate || req.method == .Head { return }
+    let took_ms = started.elapsed_ms()
+    if took_ms < slow_ms { return }
+    arc_metrics.Metrics.add(arc_metrics.QUERY_SLOW_TOTAL, 1)
+    std.Log.warn("Slow query detected", [
+        .Str("sql", arc_sql.for_log(sql)), .Uint("execution_time_ms", took_ms), .Uint("row_count", rows),
+        .Str("token_name", if req.caller is .Token { identity, .. } { identity.name.clone() } else { "" }),
+    ])
+}
+
 /// The part of `run_query` that is tracked: from here on DuckDB works on it, or it waits for that.
-fn run_statement(engine: Engine, mut req: server.Request, statement: Statement, arrow: ArrowOptions, cancel: Halt, started: Started, mut outcome: Outcome) -> server.Response needs { duckdb.Native, Tracking, governance.Governance, std.sys.Clock, std.sys.Poll, storage.Storage, auth.Access, Anchors, compaction.OpenJobs, compaction.Readers, std.Log } {
-    try { answer(engine, mut req, statement, arrow, cancel, started, mut outcome)? } catch {
+fn run_statement(engine: Engine, mut req: server.Request, statement: Statement, arrow: ArrowOptions, cancel: Halt, started: Started, mut outcome: Outcome) -> server.Response needs { arc_metrics.Metrics, duckdb.Native, Tracking, governance.Governance, std.sys.Clock, std.sys.Poll, storage.Storage, auth.Access, Anchors, compaction.OpenJobs, compaction.Readers, std.Log } {
+    try {
+        let r = answer(engine, mut req, statement, arrow, cancel, started, mut outcome)?
+        note_slow(engine.slow_ms, req, statement.sql, outcome, started)
+        r
+    } catch {
         // The log has it already.
         Undecided { why } => {
             outcome = REFUSED
@@ -219,7 +244,10 @@ fn run_statement(engine: Engine, mut req: server.Request, statement: Statement, 
                     // Nothing was written to the measurement yet.
                     .Empty => {
                         outcome = .Answered { rows: 0 }
-                        if started.wire == .Arrow { stream_arrow(mut req, [], arrow, .None, cancel, started, mut outcome, { => .Ok(.None) }, { => .None }) } else { without_files(started) }
+                        if started.wire != .Arrow { return without_files(started) }
+                        let r = stream_arrow(mut req, [], arrow, .None, cancel, started, mut outcome, { => .Ok(.None) }, { => .None })
+                        note_slow(engine.slow_ms, req, statement.sql, outcome, started)
+                        r
                     },
                     .Vanished => vanished(started),
                 }
@@ -322,6 +350,7 @@ fn answer(engine: Engine, mut req: server.Request, statement: Statement, arrow: 
     defer duckdb.release(move conn)
     // From here on DuckDB runs it.
     outcome = FAILED
+    let asked = duckdb.Native.now_ns()
     let rows = run_on_files(conn, statement, readings, engine.cold_reads, engine.whole, { => left(started.timeout, started) }, || -> bool { cancel.reason() is .Some(_) })?
     defer duckdb.free(move rows)
     if without_encoder(rows.columns) is .Some(refusal) {
@@ -332,6 +361,8 @@ fn answer(engine: Engine, mut req: server.Request, statement: Statement, arrow: 
         return failed(400, "arrow query failed: the column names are longer than 16 MiB", started)
     }
     let first = next_within(rows, started.cap.rows)?
+    let started = started.clone()
+    if started.profile is .Some(_) { started.profile = .Some((duckdb.Native.now_ns() - asked) / 1_000_000) }
     if first is .Some(chunk) {
         if !arrow.exact && overflow(rows.columns, chunk, chunk.rows, 0) is .Some(why) {
             // Go Arc counts no run here, but does for MessagePack.
@@ -437,7 +468,7 @@ fn send_rows(columns: Vec<duckdb.Column>, move first: Option<duckdb.Chunk>, star
         }
     }
     let tail = ""
-    push_tail(mut tail, count, started.tell_capped(count), started.elapsed_ms(), started.timestamp(), cut)
+    push_tail(mut tail, count, started.tell_capped(count), started.elapsed_ms(), started.timestamp(), started.profile, cut)
     if cut is .Some(why) { Tracking.note(started.id, why) }
     let sent = send(tail)
     if cut is .None { outcome = if sent { .Answered { rows: count } } else { .Broken { late: false, gone: true } } }
@@ -454,7 +485,8 @@ fn answer_packed(engine: Engine, mut req: server.Request, statement: Statement, 
         .Ok(all) => all,
         .Err(refusal) => return failed(refusal.status, refusal.why, started),
     }
-    if started.tell_capped(packed.count) is .Some(_) { packed.head = with_fields(packed.head.view_of(), 9) }
+    let fields: u64 = 7 + (if started.tell_capped(packed.count) is .Some(_) { 2 } else { 0 }) + (if packed.profile is .Some(_) { 1 } else { 0 })
+    if fields > 7 { packed.head = with_fields(packed.head.view_of(), fields) }
     let packer = Packer.for_request(req)
     let head = with_id(server.Response.bytes(200, MSGPACK, std.bytes.Bytes.from_vec(packer.push(packed.head.view_of()))), started)
     packer.mark(mut head)
@@ -467,7 +499,8 @@ fn answer_packed(engine: Engine, mut req: server.Request, statement: Statement, 
 }
 
 /// An answer that is ready to be sent: what stands before the values, and the values of each column.
-struct Packed { head: std.bytes.Bytes, columns: Vec<std.bytes.Bytes>, count: u64 }
+/// `profile` as in [[Started]].
+struct Packed { head: std.bytes.Bytes, columns: Vec<std.bytes.Bytes>, count: u64, profile: Option<u64> = .None }
 
 struct Refused { status: u16, why: str }
 
@@ -477,17 +510,28 @@ fn pack_answer(engine: Engine, statement: Statement, cancel: Halt, started: Star
     defer duckdb.release(move conn)
     // From here on DuckDB runs it.
     outcome = FAILED
+    let asked = duckdb.Native.now_ns()
     let rows = run_on_files(conn, statement, readings, engine.cold_reads, engine.whole, { => left(started.timeout, started) }, || -> bool { cancel.reason() is .Some(_) })?
     defer duckdb.free(move rows)
     if without_encoder(rows.columns) is .Some(refusal) {
         let (status, why) = refusal
         return .Err(Refused { status, why })
     }
-    pack_rows(rows.columns, { => try next_within(rows, started.cap.rows) }, { =>
+    let first: Option<u64> = .None
+    let packed = pack_rows(rows.columns, { =>
+        let next = try next_within(rows, started.cap.rows)
+        if first is .None { first = .Some(duckdb.Native.now_ns()) }
+        next
+    }, { =>
         if cancel.reason() is .Some(_) { return Option<duckdb.Kind>.Some(.Cancelled) }
         if left(started.timeout, started) is .For(rest) && rest.ns <= 0 { return .Some(.Timeout) }
         .None
     })?
+    let .Some(_) = started.profile else { return move packed }
+    match move packed {
+        .Ok(all) => .Ok(Packed { profile: .Some(((first ?? asked) - asked) / 1_000_000), ..all }),
+        .Err(refusal) => .Err(move refusal),
+    }
 }
 
 /// Reads every chunk that `pull` gives. `stop` is asked before each one.
@@ -532,6 +576,7 @@ fn send_packed(packed: Packed, started: Started, stop: || -> bool, send: [u8] ->
     }
     if stop() { return false }
     pack_tail(mut held, packed.count, started.reached_cap(packed.count), started.elapsed_ms(), started.timestamp())
+    if packed.profile is .Some(ms) { pack_profile(mut held, ms) }
     send(held.view_of())
 }
 
