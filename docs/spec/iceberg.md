@@ -230,6 +230,7 @@ In `pkg/iceberg_export` the service `Drops` does this for the routes, in the thr
 - `look` blocks the passes of the database at once, and waits at most 2 seconds for one that runs. Whether it ended or not, the delete goes on.
 - `dropping` tries for half a second to write the drop down. When that fails, or a hint cannot be removed, the answer of the delete says that the tables are still there, without a path; the log has the reason.
 - `dropped` starts the rest. One task, `run_drops`, begins what could not be begun, waits for the last pass, and ends the drop. It tries again after 0.5 seconds, then after twice that each time, at most a minute. Only then may passes of the database run again, and its measurements are compared at once. This task also runs with the export off.
+- Only the namespace that the port writes is dropped. What an older Go Arc left for a name with a dot, an entry `arc_a.b` or its directory, stays, as with Go: it can also belong to an edge.
 - At the start of the server, before any pass, `take_up` blocks the databases of the drops in the record. Those are tried five times before what cannot be read stays.
 
 If data is left, because the delete stopped half-way, Arc still shows the database, and the next pass makes a new table from what is there. A database that is created again gets a new `table-uuid`, in a directory without old versions.
