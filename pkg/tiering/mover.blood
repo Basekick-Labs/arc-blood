@@ -40,12 +40,17 @@ pub layer FileColumns.None: FileColumns {
 struct Mover {
     owner: Owner
     copies: std.sync.Mutex<Copies>
-    /// Hot copies and objects that did not count any more: how many were found, and deleted.
+    /// Hot copies of moved files and objects that did not count any more: how many were found, and deleted.
     found: std.sync.Atomic<i64>
     deleted: std.sync.Atomic<i64>
-    /// What could not even be looked at.
+    /// Tables that could not be looked at, or whose removed files could not be deleted from the hot store.
     unseen: std.sync.Atomic<i64>
+    /// By table, removed files whose copies go when the queries of that moment are over.
+    waiting: std.sync.Mutex<std.BTreeMap<str, Waiting>>
 }
+
+/// `files` were read before `since`, so no query that began later has one of them.
+priv struct Waiting { since: compaction.Moment, files: Vec<(str, Entry)> }
 
 /// The copies of the lists in the cold store that are from this process, since it got the store.
 priv struct Copies {
@@ -55,11 +60,12 @@ priv struct Copies {
     at: std.BTreeMap<str, u64> = std.BTreeMap.new(),
 }
 
-fn Mover.new() -> Mover { Mover { owner: Owner.new(), copies: std.sync.Mutex.new(Copies {}), found: std.sync.Atomic.new<i64>(0), deleted: std.sync.Atomic.new<i64>(0), unseen: std.sync.Atomic.new<i64>(0) } }
+fn Mover.new() -> Mover { Mover { owner: Owner.new(), copies: std.sync.Mutex.new(Copies {}), found: std.sync.Atomic.new<i64>(0), deleted: std.sync.Atomic.new<i64>(0), unseen: std.sync.Atomic.new<i64>(0), waiting: std.sync.Mutex.new(std.BTreeMap.new()) } }
 
 fn Mover.close(move m: Mover) {
-    let Mover { owner, copies, .. } = move m
+    let Mover { owner, copies, waiting, .. } = move m
     owner.close()
+    let _ = std.sync.Mutex.into_inner(move waiting)
     let _ = std.sync.Mutex.into_inner(move copies)
 }
 
@@ -415,14 +421,15 @@ const NOT_READ: str = "the lists of files in cold storage are not read yet"
 priv struct Left { table: str, moved: Vec<(str, Entry)>, drop: Vec<str> }
 
 /// Ends what earlier moves and removals have left: hot copies that do not count any more, and objects that no list counts.
-/// It can be repeated at any time, and needs no license. Of a table whose list could not be copied nothing is deleted.
+/// It can be repeated at any time, and needs no license. Of a table whose list could not be copied nothing is deleted,
+/// except the local copies of removed files.
 /// From `until` on it deletes nothing more, and the rest stays for the next time.
 fn Mover.finish(m: Mover, tables: [str], until: u64, stop: || -> bool from { stop })
     needs { Cold, storage.Storage, compaction.FileLocks, compaction.Readers, std.sys.Clock, std.sys.Random, std.Log } fails { NotOwner } {
     if is_over(until, stop) { return }
     // A list that is not read yet looks like none, and its copy may be all that is left of it.
     if Cold.names() is .None { fail NotOwner.Later(NOT_READ) }
-    m.clear_removed(until, stop)
+    let _ = m.clear_removed(until, stop)
     // What a list says here has survived a power loss.
     let all: Vec<Left> = []
     for table in tables {
@@ -522,27 +529,50 @@ priv fn Mover.clear_hot(m: Mover, l: Left, mut permit: Permit, until: u64, stop:
 
 /// Deletes what the hot store still has of files that count nowhere, and ends their entries. It touches nothing but this data
 /// directory, so it needs neither the cold store nor its owner: rows that somebody deleted do not stay here while that is down.
-fn Mover.clear_removed(m: Mover, until: u64, stop: || -> bool from { stop }) needs { Cold, storage.Storage, compaction.FileLocks, compaction.Readers, std.sys.Clock, std.Log } {
+///
+/// It waits for no query. A table that a query still reads is left for the next call, and so is what was removed since the first
+/// one. The answer is how many tables could not be cleaned up. Two calls at once do no harm.
+fn Mover.clear_removed(m: Mover, until: u64, stop: || -> bool from { stop }) -> i64 needs { Cold, storage.Storage, compaction.FileLocks, compaction.Readers, std.sys.Clock, std.Log } {
+    let failed: i64 = 0
     for table in Cold.removing() {
         if is_over(until, stop) { break }
-        let .Some(l) = Cold.list_of(table) else { continue }
-        if compaction.wait_for_queries("$table/", stop) == .Stopped { break }
+        let .Some(w) = m.waiting_for(table) else { continue }
+        match compaction.Readers.usage("$table/", w.since) {
+            .Free | .Late => {},
+            .Busy | .InLog => {
+                std.sync.Mutex.with(m.waiting, |mut all: std.BTreeMap<str, Waiting>| { all.insert(table.clone(), w.clone()) })
+                continue
+            }
+        }
         let .Some(now) = Cold.list_of(table) else { continue }
         let deleted: Vec<str> = []
         let removed: Vec<(str, Entry)> = []
-        for (key, e) in now.still(l.entries.entries_cloned().filter({ x => x.1.state == .Removing })) {
+        let files = now.still(w.files)
+        for (key, e) in files {
             if is_over(until, stop) { break }
             if delete_hot("$table/$key", mut deleted) { removed.push((key.clone(), e.clone())) }
         }
+        if removed.len() < files.len() { failed += 1 }
         if removed.is_empty() { continue }
         // Otherwise the file could be back after a power loss, and count.
         if (try storage.Storage.sync_removed(.Hot, deleted)) is .Err(e) {
             std.Log.warn("It is not known whether the removal of deleted files would survive a power loss; they do not count in any case", [.Str("table", table), .Str("error", e.text)])
+            if removed.len() == files.len() { failed += 1 }
             continue
         }
-        forget_removed(table, removed)
+        if !forget_removed(table, removed) && removed.len() == files.len() { failed += 1 }
     }
-    let _ = m.unseen.fetch_add(Cold.removing().len().to_i64(), .SeqCst)
+    let _ = m.unseen.fetch_add(failed, .SeqCst)
+    failed
+}
+
+/// What the last call has left to wait for, or what there is now.
+priv fn Mover.waiting_for(m: Mover, table: str) -> Option<Waiting> needs { Cold, compaction.Readers } {
+    let begun = std.sync.Mutex.with(m.waiting, |mut all: std.BTreeMap<str, Waiting>| -> Option<Waiting> { all.remove(table) })
+    if begun is .Some(w) { return .Some(w.clone()) }
+    let .Some(l) = Cold.list_of(table) else { return .None }
+    let files = l.entries.entries_cloned().filter({ x => x.1.state == .Removing })
+    .Some(Waiting { files, since: compaction.Readers.moment().without_log() })
 }
 
 priv fn delete_hot(key: str, mut deleted: Vec<str>) -> bool needs { storage.Storage, std.Log } {
@@ -558,12 +588,16 @@ priv fn delete_hot(key: str, mut deleted: Vec<str>) -> bool needs { storage.Stor
     }
 }
 
-/// The hot files of `removing` entries are gone for good.
-priv fn forget_removed(table: str, removed: [(str, Entry)]) needs { Cold, compaction.FileLocks, std.Log } {
-    let hold = compaction.FileLocks.hold("$table/", DAY_BUSY) catch { compaction.Busy { .. } | std.tasks.Cancelled {} => return }
+/// The hot files of `removing` entries are gone for good. False when somebody works with the table, or its list cannot be changed.
+priv fn forget_removed(table: str, removed: [(str, Entry)]) -> bool needs { Cold, compaction.FileLocks, std.Log } {
+    let hold = compaction.FileLocks.hold("$table/", DAY_BUSY) catch { compaction.Busy { .. } | std.tasks.Cancelled {} => return false }
     defer compaction.FileLocks.release(move hold)
     let steps: Vec<Step> = [Step { key: r.0.clone(), from: .Some(r.1.clone()), to: .None } for r in removed]
-    if (try Cold.change(hold, table, steps, [], .Again)) is .Err(e) { std.Log.warn("The list of files in cold storage cannot be changed now", [.Str("table", table), .Str("error", text_of_failure(e))]) }
+    if (try Cold.change(hold, table, steps, [], .Again)) is .Err(e) {
+        std.Log.warn("The list of files in cold storage cannot be changed now", [.Str("table", table), .Str("error", text_of_failure(e))])
+        return false
+    }
+    true
 }
 
 /// The object is not what was stored, and the hot copy is still there: it counts again.
