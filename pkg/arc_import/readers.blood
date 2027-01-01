@@ -7,7 +7,7 @@ priv fn ImportOptions.readers(o: ImportOptions) -> u32 { std.num.clamp(o.slots, 
 
 /// A place at the instance.
 @derive(Copy)
-pub struct Seat { pub db: duckdb.Db, id: u64 }
+pub struct Seat { id: u64 }
 
 /// The instance. It is opened for the first Parquet file, and again after one has broken it.
 pub service Readers {
@@ -18,6 +18,10 @@ pub service Readers {
     /// The instance can't be used any more. What its other users have started may still end well, and
     /// their next statement fails.
     fn broken();
+    /// Begins a statement. Its answer comes from `receive`.
+    fn send(seat: Seat, sql: str);
+    /// The next frame of the answer, with at most `most` bytes.
+    fn receive(seat: Seat, most: u64, stop: || -> bool) -> Frame fails { duckdb.Error };
     /// A new file with `data`, for DuckDB to read. Remove it with `remove`.
     fn write(data: [u8]) -> str fails { Failure };
     fn remove(path: str);
@@ -30,10 +34,12 @@ pub service Readers {
 /// Uploads lie here while they are read.
 priv fn ImportOptions.directory(o: ImportOptions) -> str { "${o.temp_directory}/import" }
 
-priv struct State {
+priv linear struct User { id: u64, db: duckdb.Db, sql: Option<str>, engine: Option<Engine> }
+
+priv linear struct State {
     db: Option<duckdb.Db> = .None
     /// The places that are taken.
-    users: Vec<u64> = []
+    users: Vec<User>
     next: u64 = 0
     opening: bool = false
     broken: bool = false
@@ -44,18 +50,30 @@ priv enum Turn { Use(Seat), Open(Option<duckdb.Db>), Wait }
 /// Takes a place at `db`.
 priv fn State.seat(mut s: State, db: duckdb.Db) -> Seat {
     s.next += 1
-    s.users.push(s.next)
-    Seat { db, id: s.next }
+    s.users.push_linear(User { id: s.next, db, sql: .None, engine: .Some(Engine.new()) })
+    Seat { id: s.next }
 }
 
 priv fn new_state(o: ImportOptions) -> std.sync.Shared<std.sync.Mutex<State>> needs { std.sys.Fs, std.sys.Clock } {
     remove_old_files(o.directory())
-    std.sync.Shared.new_mutex(State {})
+    std.sync.Shared.new_mutex(State { users: Vec.new_linear() })
 }
-priv fn end_state(move s: std.sync.Shared<std.sync.Mutex<State>>) needs { duckdb.Native } {
-    let db = s.with_mutex { mut s => s.db }
-    if db is .Some(db) { duckdb.close(db) }
-    std.sync.Shared.release_mutex(move s)
+priv fn end_state(move s: std.sync.Shared<std.sync.Mutex<State>>) needs { duckdb.Native, std.sys.Poll } {
+    std.sync.Shared.release_mutex_with(move s) { move s =>
+        let State { db, users, .. } = move s
+        Vec.drain_with(move users) { move u => end_user(move u) }
+        if db is .Some(db) { duckdb.close(db) }
+    }
+}
+
+priv fn end_user(move u: User) needs { duckdb.Native, std.sys.Poll } {
+    let User { engine, .. } = move u
+    match move engine { .Some(e) => e.free(), .None => {} }
+}
+
+priv fn State.at(s: State, seat: Seat) -> Option<u64> {
+    for i in 0..s.users.len() { if s.users.view_linear()[i].id == seat.id { return .Some(i) } }
+    .None
 }
 
 pub layer Readers.DuckDb(o: ImportOptions): Readers needs { duckdb.Native, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
@@ -66,7 +84,7 @@ pub layer Readers.DuckDb(o: ImportOptions): Readers needs { duckdb.Native, std.s
         let end = if o.queue_timeout_ms == 0 { std.u64.MAX } else { std.sync.wait_clock_ns().saturating_add(o.queue_timeout_ms.saturating_mul(1_000_000)) }
         loop {
             let turn = state.with_mutex { mut s =>
-                if s.opening || (s.broken && !s.users.is_empty()) || s.users.len() >= o.readers().to_u64() { Turn.Wait } else if s.broken || s.db is .None {
+                if s.opening || (s.broken && !s.users.view_linear().is_empty()) || s.users.len() >= o.readers().to_u64() { Turn.Wait } else if s.broken || s.db is .None {
                     let old = s.db
                     s.db = .None
                     s.opening = true
@@ -115,7 +133,40 @@ pub layer Readers.DuckDb(o: ImportOptions): Readers needs { duckdb.Native, std.s
             }
         }
     }
-    fn give(seat: Seat) { state.with_mutex { mut s => s.users.retain({ id => id != seat.id }) } }
+    fn give(seat: Seat) {
+        // What still runs ends first. Until then the place is taken, so that nobody closes the instance under it.
+        let working: Option<Engine> = state.with_mutex { mut s => match s.at(seat) { .Some(i) => std.mem.replace(mut s.users[i].engine, .None), .None => .None } }
+        match move working { .Some(e) => e.free(), .None => {} }
+        let gone: Option<User> = state.with_mutex { mut s => match s.at(seat) { .Some(i) => s.users.try_remove(i), .None => .None } }
+        match move gone { .Some(u) => end_user(move u), .None => {} }
+    }
+    fn send(seat: Seat, sql: str) { state.with_mutex { mut s => if s.at(seat) is .Some(i) { s.users[i].sql = .Some(sql.clone()) } } }
+    fn receive(seat: Seat, most: u64, stop: || -> bool) -> Frame fails { duckdb.Error } {
+        // Outside of the lock while DuckDB works.
+        let taken: Option<(Engine, duckdb.Db, Option<str>)> = state.with_mutex { mut s => match s.at(seat) {
+            .Some(i) => {
+                let sql = std.mem.replace(mut s.users[i].sql, .None)
+                let db = s.users[i].db
+                match move std.mem.replace(mut s.users[i].engine, .None) { .Some(e) => .Some((move e, db, move sql)), .None => .None }
+            },
+            .None => .None,
+        } }
+        match move taken {
+            .None => fail duckdb.Error.of("Connection Error: the reader was given back"),
+            .Some((e, db, sql)) => {
+                let e = move e
+                if sql is .Some(text) { e.run(db, text, || stop()) }
+                let f = e.next(|| stop())
+                let left: Option<Engine> = state.with_mutex { mut s => match s.at(seat) {
+                    .Some(i) => std.mem.replace(mut s.users[i].engine, .Some(move e)),
+                    .None => .Some(move e),
+                } }
+                match move left { .Some(old) => old.free(), .None => {} }
+                let .Some(frame) = f else { fail duckdb.Error.of("Connection Error: the answer has ended") }
+                frame
+            },
+        }
+    }
     fn broken() { state.with_mutex { mut s => s.broken = true } }
     fn memory() -> u64 { o.reader_memory }
     fn shared() -> bool { state.with_mutex { mut s => s.users.len() > 1 } }

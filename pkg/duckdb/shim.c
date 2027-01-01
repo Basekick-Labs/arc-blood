@@ -735,6 +735,16 @@ void arc_duck_pause(void) {
     nanosleep(&t, NULL);
 }
 
+/* Numbers of eight bytes to bytes and back, in the order of this machine. The sizes count elements. */
+void arc_duck_copy_words(const void *from, size_t words, uint8_t *to, size_t cap) {
+    size_t n = words < cap / 8 ? words : cap / 8;
+    if (n) memcpy(to, from, n * 8);
+}
+void arc_duck_copy_bytes(const uint8_t *from, size_t size, void *to, size_t cap) {
+    size_t n = size / 8 < cap ? size / 8 : cap;
+    if (n) memcpy(to, from, n * 8);
+}
+
 /* --- results --- */
 
 #define RESULT(h) ((arc_result *)(uintptr_t)(h))

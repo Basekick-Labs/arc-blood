@@ -1,0 +1,109 @@
+namespace arc_import
+
+/// Gives these frames, whoever asks.
+layer GivenFrames(frames: Vec<Frame>, at: std.sync.Shared<std.sync.Mutex<u64>>): Readers {
+    fn take(_req: server.Request) -> Seat fails { Failure } { Seat { id: 1 } }
+    fn give(_seat: Seat) {}
+    fn broken() {}
+    fn send(_seat: Seat, _sql: str) {}
+    fn receive(_seat: Seat, _most: u64, _stop: || -> bool) -> Frame fails { duckdb.Error } {
+        let i = at.with_mutex { mut n =>
+            n = n + 1
+            n - 1
+        }
+        if i >= frames.len() { fail duckdb.Error.of("Connection Error: the answer has ended") }
+        frames[i].clone()
+    }
+    fn write(_data: [u8]) -> str fails { Failure } { fail failure(500, "no file") }
+    fn remove(_path: str) {}
+    fn memory() -> u64 { 0 }
+    fn shared() -> bool { false }
+}
+
+/// A chunk of `rows` numbers in one column.
+priv fn chunk(rows: u64) -> Vec<Frame> needs { duckdb.Native } {
+    [Frame { kind: .Rows, body: number(rows) }, Frame { kind: .Vector, body: duckdb.vector_frame(duckdb.Vector { rows, valid: [], data: .Ints(Vec.filled(rows, 7)) }) }]
+}
+
+priv fn head() -> Frame { Frame { kind: .Columns, body: duckdb.columns_frame([duckdb.Column { name: "a", ty: .BigInt }]) } }
+
+priv fn end(chunks: u64, rows: u64) -> Frame {
+    let body = number(chunks)
+    body.append_copy(number(rows))
+    Frame { kind: .End, body }
+}
+
+/// How many rows the frames give, or the error.
+priv fn read(frames: Vec<Frame>) -> Result<u64, duckdb.Error> needs { duckdb.Native } {
+    let at: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move at)
+    provide { GivenFrames(frames, at) } {
+        match try ask(Seat { id: 1 }, "SELECT 1", 1, 0, || false) {
+            .Ok(chunks) => {
+                let n: u64 = 0
+                for c in chunks { n += c.rows }
+                .Ok(n)
+            },
+            .Err(e) => .Err(e.clone()),
+        }
+    }
+}
+
+priv fn joined(parts: Vec<Vec<Frame>>) -> Vec<Frame> {
+    let out: Vec<Frame> = []
+    for p in parts { for f in p { out.push(f.clone()) } }
+    out
+}
+
+test "an answer is complete only with its last frame, and only with the rows that this one counts" {
+    provide { duckdb.Native } {
+        assert read(joined([[head()], chunk(3), chunk(2_048), [end(2, 2_051)]])) is .Ok(2_051)
+        assert read([head(), end(0, 0)]) is .Ok(0)
+        let broken: Vec<Vec<Frame>> = [
+            // Without an end, in the middle of a chunk, and with nothing at all.
+            joined([[head()], chunk(3)]), joined([[head()], [Frame { kind: .Rows, body: number(3) }]]), [],
+            // A chunk was lost, and one came twice.
+            joined([[head()], chunk(3), [end(2, 6)]]), joined([[head()], chunk(3), chunk(3), [end(1, 3)]]), joined([[head()], chunk(3), [end(1, 4)]]),
+            // Frames in another order, or of another size.
+            joined([chunk(3), [end(1, 3)]]), joined([[head()], [chunk(3)[1].clone()], [end(1, 3)]]), joined([[head()], [chunk(3)[0].clone(), end(1, 3)]]), [head(), head(), end(0, 0)],
+            [head(), Frame { kind: .End, body: number(0) }], [head(), Frame { kind: .End, body: [] }], [head(), Frame { kind: .Rows, body: [1] }],
+            // Rows that no chunk has, and a column of another length.
+            joined([[head()], [Frame { kind: .Rows, body: number(0) }, chunk(1)[1].clone()], [end(1, 0)]]), joined([[head()], chunk(2_049), [end(1, 2_049)]]),
+            joined([[head()], [chunk(3)[0].clone(), chunk(2)[1].clone()], [end(1, 3)]]), joined([[head()], [Frame { kind: .Rows, body: number(std.u64.MAX) }, chunk(1)[1].clone()], [end(1, 1)]]),
+            [Frame { kind: .Columns, body: [] }, end(0, 0)], [Frame { kind: .Columns, body: duckdb.columns_frame([duckdb.Column { name: "a", ty: .BigInt }, duckdb.Column { name: "b", ty: .BigInt }]) }, end(0, 0)],
+        ]
+        for i in 0..broken.len() {
+            // The place in the list, when one of them is taken for good.
+            let taken: Option<u64> = if read(broken[i].clone()) is .Ok(_) { .Some(i) } else { .None }
+            assert taken == .None
+        }
+    }
+}
+
+test "an error of DuckDB arrives as it was" {
+    provide { duckdb.Native, std.sys.Poll.Live } {
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let e = Engine.new()
+        for (sql, kind) in [("SELECT * FROM nothing", duckdb.Kind.Catalog), ("SELEC 1", .Parser), ("SELECT 'x'::INTEGER", .Conversion)] {
+            e.run(db, sql, || false)
+            let frames: Vec<Frame> = []
+            while e.next(|| false) is .Some(f) { frames.push(move f) }
+            let direct = match try duckdb.scalar_text(db, sql) { .Ok(_) => "", .Err(why) => why.message }
+            let .Err(got) = read(frames) else { assert false; return }
+            assert got.kind == kind && got.message == direct
+        }
+        // A new statement ends the one before it, also in its middle.
+        e.run(db, "SELECT i FROM range(1000000) t(i)", || false)
+        for _ in 0..4 { assert e.next(|| false) is .Some(_) }
+        e.run(db, "SELECT i FROM range(5000) t(i)", || false)
+        let frames: Vec<Frame> = []
+        while e.next(|| false) is .Some(f) { frames.push(move f) }
+        assert read(frames) is .Ok(5_000)
+        // Stopped from outside.
+        e.run(db, "SELECT count(*) FROM range(100000000000) t(i)", || true)
+        let .Some(last) = e.next(|| true) else { assert false; return }
+        assert last.kind == .Error && error_of(last).kind == .Cancelled
+        e.free()
+    }
+}
