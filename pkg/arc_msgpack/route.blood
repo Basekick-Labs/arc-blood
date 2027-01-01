@@ -15,6 +15,8 @@ pub fn routes(mut b: server.Routes) fails { server.RouteError } {
 pub service Writes {
     /// Whether the caller may write this measurement. The route asks for each one in a request.
     fn may_write(caller: server.Caller, database: str, measurement: str) -> bool;
+    /// `ingest.take_room`, before the body is decompressed.
+    fn admit(room: u64, raw: [u8], cap: u64, cancel: server.Cancel) -> Option<ingest.Written>;
     /// How a stored column is spelled whose folded name is `folded`. The route asks only for names that are
     /// valid and measurements that the caller may write: the answer shows what is stored.
     fn spelling(database: str, measurement: str, folded: str) -> Option<str>;
@@ -30,8 +32,9 @@ pub service Writes {
 }
 
 /// [[Writes]] into the write buffer that all formats share.
-pub layer Writes.ToBuffer: Writes needs { ingest.Buffer, ingest.WriteStop, ingest.Schemas, ingest.WriteCheck, std.Log } {
+pub layer Writes.ToBuffer: Writes needs { ingest.Buffer, ingest.WriteRoom, ingest.WriteStop, ingest.Schemas, ingest.WriteCheck, std.Log } {
     fn may_write(caller: server.Caller, database: str, measurement: str) -> bool { ingest.WriteCheck.may_write(caller, database, measurement) }
+    fn admit(room: u64, raw: [u8], cap: u64, cancel: server.Cancel) -> Option<ingest.Written> { ingest.take_room(room, PROTOCOL, raw, cap, cancel) }
     fn spelling(database: str, measurement: str, folded: str) -> Option<str> { ingest.Schemas.spelling(database, measurement, folded) }
     fn decimals() -> ingest.DecimalColumns { ingest.Schemas.decimals() }
 
@@ -79,19 +82,21 @@ pub service MessagePack {
 }
 
 /// `max_payload` is `server.max_payload_size` in bytes.
-pub layer MessagePack.Live(max_payload: u64): MessagePack needs { Decoding, Writes, arc_metrics.Metrics, std.sys.Clock, std.sys.Random, std.Log } {
+pub layer MessagePack.Live(max_payload: u64): MessagePack needs { Decoding, Writes, ingest.WriteRoom, arc_metrics.Metrics, std.sys.Clock, std.sys.Random, std.Log } {
     fn handle(mut req: server.Request) -> server.Response { handle(mut req, max_payload) }
 }
 
 /// `max_payload` is `server.max_payload_size`: also the most that a compressed body may decompress to, if
 /// there is memory for it.
 fn handle(mut req: server.Request, max_payload: u64) -> server.Response
-    needs { Decoding, Writes, arc_metrics.Metrics, std.sys.Clock, std.sys.Random, std.Log } {
+    needs { Decoding, Writes, ingest.WriteRoom, arc_metrics.Metrics, std.sys.Clock, std.sys.Random, std.Log } {
     match req.route_id {
         WRITE => {
             let id = Decoding.open()
             defer Decoding.close(id)
-            write(mut req, id, max_payload) catch { e => return move e.response }
+            let room = ingest.WriteRoom.open()
+            defer ingest.WriteRoom.close(room)
+            write(mut req, id, room, max_payload) catch { e => return move e.response }
         }
         STATS => server.Response.json(200, "{\"buffer\":${Writes.buffer_stats()},\"decoder\":${stats_json(Decoding.stats())}}")
         SPEC => server.Response.json(200, SPEC_DOCUMENT)
@@ -105,8 +110,8 @@ priv struct Refused { response: server.Response }
 priv fn refused(status: u16, message: str) -> Refused { Refused { response: server.Response.error(status, message) } }
 
 /// The checks are in Go Arc's order (docs/spec/arc_msgpack.md, section 2).
-priv fn write(mut req: server.Request, id: u64, max_payload: u64) -> server.Response
-    needs { Decoding, Writes, arc_metrics.Metrics, std.sys.Clock, std.sys.Random, std.Log } fails { Refused } {
+priv fn write(mut req: server.Request, id: u64, room: u64, max_payload: u64) -> server.Response
+    needs { Decoding, Writes, ingest.WriteRoom, arc_metrics.Metrics, std.sys.Clock, std.sys.Random, std.Log } fails { Refused } {
     if req.header("x-arc-wait") is .Some(wait) && !wait.is_empty() {
         if !std.text.eq_ignore_ascii_case(wait, "visible") {
             fail refused(400, "invalid x-arc-wait value: the only value is \"visible\"; nothing was written")
@@ -122,8 +127,13 @@ priv fn write(mut req: server.Request, id: u64, max_payload: u64) -> server.Resp
     let database = req.header("x-arc-database") ?? ""
     if database.is_empty() { database = "default" }
     let size = raw.len()
+    if Writes.admit(room, raw.view_of(), unpacked_cap(max_payload), req.cancel) is .Some(w) { return answer_of(w) }
     let d = match expand(raw.view_of(), id, max_payload)? {
-        .Some(body) => { size = body.len(); read_body(body, id, body.len(), req.caller, database, key)? },
+        .Some(body) => {
+            size = body.len()
+            if ingest.resize(room, size, req.cancel) is .Some(w) { return answer_of(w) }
+            read_body(body, id, body.len(), req.caller, database, key)?
+        },
         .None => read_body(raw.view_of(), id, 0, req.caller, database, key)?,
     }
     if !gocompat.is_database_name(database) { fail refused(400, ingest.BAD_DATABASE) }
@@ -148,6 +158,10 @@ priv fn write(mut req: server.Request, id: u64, max_payload: u64) -> server.Resp
     let parts = (move d).parts_with(key, Writes.decimals()) catch { ingest.TooSparse {} => fail too_sparse_answer() }
     let w = Writes.write(database, move parts, move drops)
     ingest.count_write(ingest.MESSAGE_PACK_METRICS, w, size)
+    answer_of(w)
+}
+
+priv fn answer_of(w: ingest.Written) -> server.Response {
     let r = if w.status == 204 { server.Response.empty(204) } else { server.Response.json(w.status, w.body) }
     if !w.refused.is_empty() { r.add_header("X-Arc-Ingest-Refused", w.refused) }
     if w.retry_after > 0 { r.add_header("Retry-After", "${w.retry_after}") }
@@ -236,6 +250,11 @@ priv fn too_much_memory() -> Refused needs { std.Log } {
 /// The room of the first attempt. Most bodies need no second one.
 const FIRST_ROOM: u64 = 65_536
 
+/// The most that a body may decompress to. Reading it takes several times its size, so a larger one is refused anyway.
+priv fn unpacked_cap(max_payload: u64) -> u64 needs { Decoding } {
+    std.num.min(if max_payload == 0 { ingest.MAX_BODY } else { max_payload }, Decoding.limits().request / 8)
+}
+
 /// The decompressed body, or `.None` when `raw` is not compressed.
 ///
 /// A small body can claim any size. So it is decompressed into a small room first, and again into
@@ -244,8 +263,7 @@ priv fn expand(raw: [u8], id: u64, max_payload: u64) -> Option<Vec<u8>> needs { 
     let gzip = gocompat.is_gzip(raw)
     if !gzip && !gocompat.is_zstd(raw) { return .None }
     let max = if max_payload == 0 { ingest.MAX_BODY } else { max_payload }
-    // Reading a body takes several times its size, so a larger one is refused anyway.
-    let cap = std.num.min(max, Decoding.limits().request / 8)
+    let cap = unpacked_cap(max_payload)
     let room = std.num.min(cap, std.num.max(FIRST_ROOM, raw.len().saturating_mul(4)))
     loop {
         hold(id, 3 * room)?
