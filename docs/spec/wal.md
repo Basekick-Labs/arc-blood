@@ -192,7 +192,8 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 
 **Rows can be stored twice** in these cases:
 
-- An intent was not on the disk within 5 s, because the disk is that slow, and a crash came after the file and before its checkpoint. The rows are stored all the same, because they would fill the memory otherwise. It can happen at any time, not only at the end of the server. The log says so ("has no note of a file"), `log_unnoted` in the statistics of the buffer counts it, and for the next 30 s no intent is tried. The same for a replay under the token of a whole entry, for which ingest records no intent.
+- An intent was not on the disk within 5 s, because the disk is that slow, and a crash came after the file and before its checkpoint. The rows are stored all the same, because they would fill the memory otherwise. It can happen at any time, not only at the end of the server. The log says so ("has no note of a file"), `log_unnoted` in the statistics of the buffer counts it, and for the next 30 s no intent is tried. 
+- An entry is replayed under its own token instead of ranges, and one of its files is not stored, or a crash comes before its checkpoint. Then all its files are stored again, in every pass until all of them work. See "Entries replayed as a whole" in [ingest.md](ingest.md#4a-write-ahead-log).
 - The file of an intent is there, but storage cannot sync it: a power loss could take it, so its rows are replayed.
 - A storage write that was given up as failed arrives after all, after the replay has started.
 - A durable append times out, the client sends the write again, and a crash comes before the retraction is on the disk.
