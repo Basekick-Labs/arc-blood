@@ -27,7 +27,7 @@ SEED = int(sys.argv[4]) if len(sys.argv) > 4 else 1
 CLI = os.path.join(os.path.dirname(__file__), '..', '..', 'target', 'duckdb-cli')
 PART = 'db/cpu/2026/03/01'
 rnd = random.Random(SEED)
-LOCKS = ('.compaction-jobs.lock', '.compaction-jobs-held.lock')
+LOCKS = ('.compaction-jobs.lock', '.compaction-jobs-held.lock', '.arc-server.lock')
 LOCKED = 1  # the first disk call opens the lock file
 live = []; children = []
 

@@ -148,7 +148,7 @@ for r in range(ROUNDS):
             else: assert missing == expand(acked)[len(expand(acked)) - len(missing):], ('a gap', table, missing[:5])
         assert set(got) <= known, 'rows that nobody wrote'
     assert s.end(signal.SIGTERM) == 0
-    assert set(os.listdir(wal)) <= {'.arc-wal-reserve'}, os.listdir(wal)
+    assert set(os.listdir(wal)) <= {'.arc-wal-reserve', '.arc-server.lock'}, os.listdir(wal)
     shutil.rmtree(root)
 
 
