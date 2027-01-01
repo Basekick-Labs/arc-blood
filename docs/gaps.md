@@ -34,7 +34,7 @@ It rewrites the parts between the markers, and puts the full lists into `target/
 | 19 | **Cache for files on S3**, `query.enable_s3_cache` | stops the start | nobody |
 | 20 | **Looking into the process**: `/api/v1/debug/memstats`, `/duckdb-memory`, `/free-os-memory`, and pprof with `ARC_DEBUG_PPROF` | 404. The first and the last are about Go's runtime; what DuckDB holds would be as useful here | nobody |
 | 22 | **Parquet**: pages of version 2, page index, no statistics | version 1 is written, and the start says so when one of them is set. Readers do not notice | nobody: needs Blood's `parquet` |
-| 23 | **Imports at the same time**: `ingest.import_write_concurrency` = 0, the default | one import at a time. Go Arc takes the number from memory and cores. The start says so | nobody |
+| 23 | **Imports at the same time**: `ingest.import_write_concurrency` = 0, the default | one import at a time. Go Arc takes the number from memory and cores. The start says so | imports: memory of one import first, then the default |
 | 24 | **Results with UNION, BIGNUM or GEOMETRY** | 501; Go Arc gives GEOMETRY as base64 | nobody |
 
 Smaller ones. Nobody is at them:
