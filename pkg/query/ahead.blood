@@ -1,0 +1,134 @@
+namespace query
+
+// On a day that is not over, a table has a large file for each day before and many small ones for today. The large
+// one should be read in parts and the small ones whole, and that is a setting of the connection (see whole.blood). So
+// the small ones are read first, by themselves, on a connection that gets files whole. DuckDB keeps their columns in
+// memory, where the statement finds them.
+//
+// The statement does not depend on it: what DuckDB does not have in memory, it asks the store for, as always.
+
+/// The extra read is worth it from so many small files for each of DuckDB's threads. With fewer, the time for one more
+/// round of requests is longer than what it saves.
+const FILES_PER_THREAD: u64 = 4
+/// The newest files of a table that are looked at.
+const MOST_LOOKED_AT: u64 = 10_000
+/// So many files are remembered.
+const MOST_KNOWN: u64 = 65_536
+
+/// The places that one hash can have.
+const WAYS: u64 = 8
+
+/// The files that were read ahead, by a hash of their paths, which have the version: a file with another content is
+/// another one. A hash has [[WAYS]] places, and when others have all of them it takes one. When a file is forgotten like
+/// this, or DuckDB has dropped one that is here, the statement only takes longer.
+struct ReadFiles { places: Vec<std.sync.Atomic<u64>> }
+
+fn ReadFiles.new() -> ReadFiles { ReadFiles { places: [std.sync.Atomic.new(0u64) for _ in 0..MOST_KNOWN] } }
+
+/// Where `want` is among the places of `file`.
+fn ReadFiles.place(r: ReadFiles, file: u64, want: u64) -> Option<u64> {
+    let first = file % (MOST_KNOWN / WAYS) * WAYS
+    for i: u64 in first..first + WAYS { if r.places[i].load(.Relaxed) == want { return .Some(i) } }
+    .None
+}
+
+fn ReadFiles.has(r: ReadFiles, file: u64) -> bool { !(r.place(file, file) is .None) }
+
+fn ReadFiles.add(r: ReadFiles, files: [u64]) {
+    for f in files {
+        if r.has(f) { continue }
+        // The upper bits choose among the places: the lower ones are the same for all that share them.
+        let at = r.place(f, 0) ?? f % (MOST_KNOWN / WAYS) * WAYS + (f >> 61)
+        r.places[at].store(f, .Relaxed)
+    }
+}
+
+fn ReadFiles.forget(r: ReadFiles, files: [u64]) { for f in files { if r.place(f, f) is .Some(at) { r.places[at].store(0, .Relaxed) } } }
+
+fn file_hash(path: str) -> u64 {
+    let all = std.crypto.sha256(std.bytes.of_str(path))
+    let out: u64 = 0
+    for i: u64 in 0..8 { out = out << 8 | all[i].to_u64() }
+    out
+}
+
+/// The small files of a table that DuckDB has not read, the newest first.
+struct Ahead { paths: Vec<str>, hashes: Vec<u64> }
+
+/// What to read before the statement, for each table that needs it: small files that are not in `read`, at most `most` bytes in
+/// all, and nothing when they are too few for `threads`. `sizes` is in the order of `paths`.
+fn to_read_ahead(found: [Found], most: u64, threads: u64, read: ReadFiles) -> Vec<Ahead> {
+    // Most queries end here, before a path is hashed.
+    let small: u64 = 0
+    for f in found {
+        let .Some(sizes) = f.sizes else { return [] }
+        for n in sizes { if n <= MOST_FILE_BYTES { small += 1 } }
+    }
+    if small < FILES_PER_THREAD * threads { return [] }
+    let out: Vec<Ahead> = []
+    let (count, left) = (0u64, most)
+    for f in found {
+        let .Some(sizes) = f.sizes else { return [] }
+        let a = Ahead { paths: [], hashes: [] }
+        let bytes: u64 = 0
+        for i in newest(f.paths.len()) {
+            if sizes[i] > MOST_FILE_BYTES { continue }
+            let hash = file_hash(f.paths[i])
+            if read.has(hash) { continue }
+            if sizes[i] > left - bytes { break }
+            bytes += sizes[i]
+            a.paths.push(f.paths[i].clone())
+            a.hashes.push(hash)
+        }
+        // Each table is a round of its own.
+        if a.paths.len() < threads { continue }
+        left -= bytes
+        count += a.paths.len()
+        out.push(move a)
+    }
+    if count < FILES_PER_THREAD * threads { [] } else { out }
+}
+
+/// The places of the last files of `n`, from the end. The paths are sorted, and a path begins with its time.
+fn newest(n: u64) -> Vec<u64> { [n - 1 - i for i: u64 in 0..std.num.min(n, MOST_LOOKED_AT)] }
+
+/// The time for one table: a part of what the statement has left, which may need few of these columns.
+fn part_of(limit: duckdb.Limit) -> duckdb.Limit { if limit is .For(d) { .For(std.time.nanos(std.num.max(d.ns, 0).to_u64() / 4)) } else { .None } }
+
+/// Reads the small files of a statement that were not read ahead before, if that is worth it and a connection is free. It
+/// fails only as the statement itself would fail; any other trouble is left to the statement.
+fn read_ahead(w: WholeReads, found: [Found], limit: || -> duckdb.Limit, stop: || -> bool from {}) needs { duckdb.Native, std.sys.Poll, std.Log } fails { duckdb.Error } {
+    let parts = to_read_ahead(found, w.most, w.threads, w.known)
+    if parts.is_empty() { return }
+    let .Some(conn) = duckdb.take_apart(w.db) else { return }
+    defer duckdb.release(move conn)
+    // Claimed before they are read: queries that come meanwhile do not all read the same files. Two that come at the same
+    // moment can, and that costs only time.
+    for a in parts { w.known.add(a.hashes) }
+    for i: u64 in 0..parts.len() {
+        // All columns, because the next query often wants another one. The hash makes DuckDB read all of their pages.
+        let sql = "SELECT bit_xor(hash(COLUMNS(*))) FROM ${read_call(file_list(.None, parts[i].paths))}"
+        match move (try duckdb.query_until(conn, sql, part_of(limit()), stop)) {
+            .Ok(rows) => duckdb.free(move rows),
+            .Err(e) => {
+                let over = e.kind == .Timeout && duckdb.ended(limit(), stop) is .None
+                if !over && ends_statement(e) {
+                    for a in parts[i..] { w.known.forget(a.hashes) }
+                    fail e
+                }
+                // They stay remembered, or each query would try again: a damaged column that the statement does not need, for one.
+                let fields: Vec<std.log.Field> = [.Uint("files", parts[i].paths.len()), .Str("error", unversioned(e.message))]
+                if e.kind is .Internal | .Fatal { std.Log.error("Small files could not be read ahead of a query", fields) } else { std.Log.debug("Small files could not be read ahead of a query", fields) }
+                if over {
+                    for a in parts[i + 1..] { w.known.forget(a.hashes) }
+                    return
+                }
+            },
+        }
+    }
+}
+
+/// Whether the statement would end like this too: its time is over, or the store does not give a file.
+fn ends_statement(e: duckdb.Error) -> bool {
+    e.kind is .Timeout | .Cancelled | .Http | .Network | .Connection || e.kind == .Io && e.message.split("\n")[0].contains(" error for HTTP ")
+}
