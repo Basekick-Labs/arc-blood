@@ -1,0 +1,86 @@
+namespace query
+
+/// Runs `body` with `count` helpers.
+priv fn with_helpers(count: u64, body: Helpers -> ()) needs { std.tasks.Tasks } {
+    let helpers = std.sync.Shared.new(Helpers.new())
+    defer std.sync.Shared.release_with(move helpers) { move h => h.close() }
+    scope {
+        let token = std.tasks.scope_token()
+        let run = fork { helpers.with({ h => h.run(count, token) }) }
+        helpers.with({ h =>
+            while h.idle.available_permits() < count { std.tasks.sleep(std.time.millis(1)) ?? () }
+            body(h)
+            // Each has written its piece and is free again, also when nobody wanted it.
+            while h.idle.available_permits() < count { std.tasks.sleep(std.time.millis(1)) ?? () }
+        })
+        token.cancel()
+        run.join_ok()
+    }
+}
+
+priv const LONG: [str; 5] = [
+    "SELECT range AS a, 'text ' || range AS b, sqrt(range) AS c FROM range(50000)", "SELECT range AS a FROM range(4096)", "SELECT range AS a FROM range(4097)",
+    // Pieces that are too large for a helper, between small ones.
+    "SELECT range AS a, repeat('x', CASE WHEN range // 2048 IN (3, 4, 7) THEN 3000 ELSE 1 END) AS b FROM range(20000)",
+    "SELECT [range, range + 1] AS a, {'k': range} AS b, CASE WHEN range % 3 = 0 THEN NULL ELSE range END AS c FROM range(30000)",
+]
+
+/// The text of an answer up to its end, which holds times.
+priv fn rows_of(text: str) -> str { text[0..text.rfind("],\"row_count\"") ?? 0].clone() }
+
+test "helpers write the same answer as one thread, also when it breaks off" {
+    provide { std.sys.Host, std.tasks.PoolTasks, duckdb.Native, Tracking.Off } {
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let conn = duckdb.acquire(db, .None)?
+        defer duckdb.release(move conn)
+        for count in [1u64, 3, 8] {
+            let wrong = ""
+            with_helpers(count) { h =>
+                for sql in LONG {
+                    // All of it, a client that goes, a stop, and a failure of the query.
+                    for (breaks, stops, chunks) in [(0u64, 0u64, 1000u64), (1, 0, 1000), (4, 0, 1000), (9, 0, 1000), (0, 1, 1000), (0, 5, 1000), (0, 0, 1), (0, 0, 3), (0, 0, 7)] {
+                        let (a, b): (Outcome, Outcome) = (REFUSED, REFUSED)
+                        let alone = try sent_with(conn, sql, breaks, stops, chunks, "context canceled", mut a)
+                        let helped = try sent_helped(conn, h, sql, breaks, stops, chunks, "context canceled", mut b)
+                        let (.Ok((want, want_writes, want_end)), .Ok((got, writes, end))) = (alone, helped) else {
+                            wrong = "a query failed"
+                            break
+                        }
+                        if rows_of(got) != rows_of(want) || writes != want_writes || end != want_end || a != b { wrong = "$wrong | $count ${sql[7..20]} $breaks $stops $chunks: ${rows_of(got) == rows_of(want)} $writes $want_writes $end $want_end" }
+                    }
+                }
+            }
+            assert wrong[0..std.num.min(wrong.len, 220)] == ""
+        }
+    }
+}
+
+test "an answer holds few chunks for a client that reads slowly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, duckdb.Native, Tracking.Off, governance.Governance.Off } {
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        let conn = duckdb.acquire(db, .None)?
+        defer duckdb.release(move conn)
+        let rows = duckdb.query(conn, "SELECT range AS a FROM range(100000)", .None)?
+        defer duckdb.free(move rows)
+        let first = duckdb.next(rows)?
+        let (read, most): (u64, u64) = (1, 0)
+        let sent: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        let outcome = REFUSED
+        with_helpers(3) { h =>
+            let _ = send_rows(rows.columns, std.mem.take(mut first), Started { wall_ns: 0, ns: duckdb.Native.now_ns() }, mut outcome, h, { =>
+                read += 1
+                most = std.num.max(most, read - sent.load(.SeqCst))
+                try duckdb.next(rows)
+            }, { => .None }, { _ =>
+                // Each chunk of this query is one slice.
+                let _ = sent.fetch_add(1, .SeqCst)
+                std.tasks.sleep(std.time.millis(1)) ?? ()
+                true
+            })
+        }
+        assert outcome == .Answered { rows: 100000 }
+        assert most > 2 && most <= AHEAD + 1
+    }
+}
