@@ -50,6 +50,17 @@ enum NotOwner {
     Refused(str),
     /// Asking again later can succeed.
     Later(str),
+    /// A store failed. Its text can name the endpoint, the bucket or a path, so it is for a field of the log alone. With
+    /// `Denied`, `StoreNotFound`, `NotConfigured` and `Unsupported` the operator has to do something.
+    Failed(storage.Error),
+}
+
+/// For an answer.
+fn NotOwner.text(e: NotOwner) -> str {
+    match e {
+        .Refused(why) | .Later(why) => why.clone(),
+        .Failed(f) => "a store failed (${f.kind}); the log says more",
+    }
 }
 
 /// The version alone, of one that has fields that are not known here.
@@ -61,6 +72,10 @@ priv const OTHER: str = "another server has taken this cold store since, or this
 priv const FULL: str = "the cold store has data already, and this data directory has never used it"
 priv const WATCHES: str = "after a start this server watches the cold store for 15 minutes before it changes anything in it, to be sure that no copy of it is running"
 priv const EMPTIED: str = "the cold store has no owner, although this server had taken it: it is another bucket or prefix, or somebody has emptied it"
+
+/// Another server can be trying out the store just now.
+priv const SWEEP_AGE_NS: i64 = 3_600_000_000_000
+priv const TURN: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
 
 /// Moments on both clocks. The first can stand still while the machine sleeps, and the second one can be set.
 @derive(Copy)
@@ -100,6 +115,9 @@ priv struct Owned {
     claimed: Option<Moment> = .None
     /// Whether the store was found to keep conditions, since this process began.
     tried: bool = false
+    /// Whether it was found to have data. That is asked once in each process: the listing can be long.
+    full: bool = false
+    swept: bool = false
 }
 
 /// The ownership of this process, for the one task that renews it and a request of the operator. There is one for each
@@ -114,23 +132,23 @@ fn Owner.close(move o: Owner) {
 }
 
 /// Notes when the cold store was first seen, once. The operator can take over the lists in it only while all hot files are
-/// newer than that, so this must happen before the first of them is written, whether the store answers or not.
-fn Owner.note_first_look(o: Owner) needs { storage.Storage, std.sys.Clock } fails { NotOwner } {
-    o.turn.acquire(1)
-    defer o.turn.release(1)
-    note_since()?
-}
+/// newer than that, so this must happen before the first of them is written, whether the store answers or not. Call it
+/// before the task that renews begins: both write the same file.
+fn note_first_look() needs { storage.Storage, std.sys.Clock } fails { NotOwner } { note_since()? }
 
 /// Takes the store for this process, or renews its token. Call it every [[RENEW_NS]], and before a batch of deletes, after
 /// the lists that allow them were written. What it refuses can be allowed later, so ask again each time.
 fn Owner.renew(o: Owner) -> Permit needs { storage.Storage, std.sys.Clock, std.sys.Random } fails { NotOwner } { o.one_at_a_time(false)? }
 
-/// The operator says that this store belongs to this server, and that no other one uses it any more.
+/// The operator says that this store belongs to this server, and that the other one is off.
+///
+/// For a route: it waits a few seconds at most for a renewal that is under way, but the store itself can take minutes.
+/// So run it in a scope that ends when the client leaves or the server stops, or the end of the server waits for it.
 fn Owner.claim(o: Owner) -> Permit needs { storage.Storage, std.sys.Clock, std.sys.Random } fails { NotOwner } { o.one_at_a_time(true)? }
 
 /// Two at once would each write over what the other one has noted in the data directory.
 priv fn Owner.one_at_a_time(o: Owner, by_hand: bool) -> Permit needs { storage.Storage, std.sys.Clock, std.sys.Random } fails { NotOwner } {
-    o.turn.acquire(1)
+    if !o.turn.acquire_timeout(1, TURN) { fail NotOwner.Later("the owner of the cold store is being checked just now") }
     defer o.turn.release(1)
     let n = std.sync.Mutex.with(o.now, |mut n: Owned| -> Owned { std.mem.replace(mut n, Owned {}) })
     let r = try step(mut n, by_hand)
@@ -144,12 +162,17 @@ priv fn note_since() needs { storage.Storage, std.sys.Clock } fails { NotOwner }
 
 priv fn step(mut n: Owned, by_hand: bool) -> Permit needs { storage.Storage, std.sys.Clock, std.sys.Random } fails { NotOwner } {
     let began = Moment.now()
+    // Once it is over it stays over, whatever the clocks do later.
+    if n.claimed is .Some(c) {
+        let past = c.at_least()
+        if past >= WATCH_NS { n.claimed = .None } else if past < 0 { n.claimed = .Some(began) }
+    }
     note_since()?
     let state = read_state()? ?? fail NotOwner.Later("$STATE is gone")
-    let found = storage.Storage.read_version(.Cold, OWNER) catch { e => fail NotOwner.Later(e.text) }
+    let found = storage.Storage.read_version(.Cold, OWNER) catch { e => fail NotOwner.Failed(e) }
     if !by_hand {
         let there = if found is .Some(f) { decode_owner(f.data)? } else { "" }
-        check_owner(state, there)?
+        n.check_owner(state, there)?
         if found is .Some(f) { n.watch(f.version)? }
     } else if found is .Some(f) {
         // Damaged content is no reason to refuse, but a newer version of Arc is.
@@ -165,8 +188,11 @@ priv fn step(mut n: Owned, by_hand: bool) -> Permit needs { storage.Storage, std
     n.claiming = n.claiming || by_hand
     let version: Option<str> = if found is .Some(f) { .Some(f.version.clone()) } else { .None }
     let body = gocompat.encode(StoredOwner { version: 1, token: token.clone(), salt: random_text()? })
-    let stored = storage.Storage.write_if(.Cold, OWNER, version, std.bytes.of_str(body)) catch { e => fail NotOwner.Later(e.text) }
-    if stored is .None { fail NotOwner.Later("$OWNER in the cold store has just been changed by another server, or by an earlier request of this one") }
+    let stored = try storage.Storage.write_if(.Cold, OWNER, version, std.bytes.of_str(body))
+    // Whatever is known not to be stored goes, so that `next` does not grow for as long as a store refuses.
+    if !(stored is .Ok(.Some(_)) || stored is .Err(e) && (e.kind == .OutcomeUnknown || e.kind == .Caller)) { forget(state, token) }
+    if stored is .Err(e) { fail NotOwner.Failed(e.clone()) }
+    if stored is .Ok(.None) { fail NotOwner.Later("$OWNER in the cold store has just been changed by another server, or by an earlier request of this one") }
     n.has = true
     n.watched = .None
     // Also when an earlier answer was lost: the others have to find out only from now on.
@@ -174,7 +200,26 @@ priv fn step(mut n: Owned, by_hand: bool) -> Permit needs { storage.Storage, std
     n.claiming = false
     // Those before it name an older version of the object, so they come to nothing.
     write_state(OwnState { token, next: [], ..state })?
+    n.sweep()
     Permit { began, claimed: n.claimed }
+}
+
+/// Takes back a token that the store has certainly not got.
+priv fn forget(s: OwnState, token: str) needs { storage.Storage } { let _ = try write_state(OwnState { version: s.version, since: s.since, token: s.token.clone(), next: s.next.filter({ t => t != token }) }) }
+
+/// Deletes what checks that were killed have left, once in each process. What cannot be deleted stays.
+priv fn Owned.sweep(mut n: Owned) needs { storage.Storage, std.sys.Clock } {
+    if n.swept { return }
+    n.swept = true
+    let Ok(found) = try storage.Storage.list(.Cold, "$PROBES/") else { return }
+    let old = std.sys.Clock.wall().ns.saturating_sub(SWEEP_AGE_NS)
+    let most = 100u64
+    for f in found {
+        if most == 0 { break }
+        if f.modified.ns >= old { continue }
+        most -= 1
+        let _ = try storage.Storage.delete(.Cold, f.path)
+    }
 }
 
 /// Goes on when this process has the store already, or when nobody has renewed the token for long enough.
@@ -194,39 +239,40 @@ priv fn Owned.try_out(mut n: Owned) needs { storage.Storage, std.sys.Random } fa
     if n.tried { return }
     // Two servers that ask at once would answer each other.
     let name = random_text()?
-    let keeps = storage.keeps_conditions(.Cold, "$PROBES/$name") catch { e => fail NotOwner.Later(e.text) }
+    let keeps = storage.keeps_conditions(.Cold, "$PROBES/$name") catch { e => fail NotOwner.Failed(e) }
     if !keeps { fail NotOwner.Refused("the cold store ignores the conditions If-Match and If-None-Match, so two servers could change it at once without knowing") }
     n.tried = true
 }
 
 /// Whether `there`, the token in the store, lets this server go on.
-priv fn check_owner(s: OwnState, there: str) needs { storage.Storage } fails { NotOwner } {
+priv fn Owned.check_owner(mut n: Owned, s: OwnState, there: str) needs { storage.Storage } fails { NotOwner } {
     if !there.is_empty() {
         if there == s.token || s.next.contains(there) { return }
         fail NotOwner.Refused(if s.token.is_empty() && s.next.is_empty() { FULL } else { OTHER })
     }
     if !s.token.is_empty() { fail NotOwner.Refused(EMPTIED) }
-    if has_data()? { fail NotOwner.Refused(FULL) }
+    if !n.full { n.full = has_data()? }
+    if n.full { fail NotOwner.Refused(FULL) }
 }
 
 /// Whether something is in the store that this server has not put there.
 priv fn has_data() -> bool needs { storage.Storage } fails { NotOwner } {
-    let top = storage.Storage.list_level(.Cold, "") catch { e => fail NotOwner.Later(e.text) }
+    let top = storage.Storage.list_level(.Cold, "") catch { e => fail NotOwner.Failed(e) }
     if !top.files.is_empty() || top.dirs.any({ d => d != "_arc_tiering" && d != storage.WRITE_CHECK_ROOT }) { return true }
     if !top.dirs.contains("_arc_tiering") { return false }
-    let own = storage.Storage.list_level(.Cold, "_arc_tiering/") catch { e => fail NotOwner.Later(e.text) }
+    let own = storage.Storage.list_level(.Cold, "_arc_tiering/") catch { e => fail NotOwner.Failed(e) }
     own.dirs.any({ d => d != "probe" }) || own.files.any({ f => f != "owner.json" })
 }
 
 /// `.None` when this data directory has never had a cold store.
 fn read_state() -> Option<OwnState> needs { storage.Storage } fails { NotOwner } {
-    let body = storage.Storage.read(.Hot, STATE) catch { e => if e.kind == .ObjectNotFound { return .None } else { fail NotOwner.Later("$STATE: ${e.text}") } }
+    let body = storage.Storage.read(.Hot, STATE) catch { e => if e.kind == .ObjectNotFound { return .None } else { fail NotOwner.Failed(e) } }
     let s = try { std.json.decode<OwnState>(std.text.from_utf8(body)?)? } catch { _ => fail NotOwner.Refused("$STATE cannot be read. Nothing is known about the cold store without it") }
     if s.version != 1 { fail NotOwner.Refused("$STATE has version ${s.version}, and this server knows only 1") }
     .Some(s)
 }
 
-priv fn write_state(s: OwnState) needs { storage.Storage } fails { NotOwner } { storage.Storage.write(.Hot, STATE, std.bytes.of_str(gocompat.encode(s))) catch { e => fail NotOwner.Later("$STATE: ${e.text}") } }
+priv fn write_state(s: OwnState) needs { storage.Storage } fails { NotOwner } { storage.Storage.write(.Hot, STATE, std.bytes.of_str(gocompat.encode(s))) catch { e => fail NotOwner.Failed(e) } }
 
 /// The token. `Later` for one that only a newer Arc can read: that is no damage, so no claim may overwrite it.
 priv fn decode_owner(body: [u8]) -> str fails { NotOwner } {

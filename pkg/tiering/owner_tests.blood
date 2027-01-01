@@ -24,6 +24,7 @@ priv struct Bucket {
     /// That write is there all the same.
     hot_lands: bool = false
     no_list: bool = false
+    lists: i64 = 0
     /// Minutes that the next read of the owner takes.
     takes: i64 = 0
 }
@@ -42,7 +43,7 @@ priv fn Bucket.land(mut b: Bucket) {
     for r in all { let _ = b.put_if(OWNER, r.version, r.body) }
 }
 
-priv layer Server(b: std.sync.Shared<std.sync.Mutex<Bucket>>, root: str): storage.Storage needs { storage.Storage } {
+priv layer Server(b: std.sync.Shared<std.sync.Mutex<Bucket>>, root: str): storage.Storage needs { storage.Storage, std.sys.Clock } {
     fn read_version(_on: storage.StoreId, key: str) -> Option<storage.Versioned> fails { storage.Error } {
         if b.with_mutex({ x => x.down }) { fail storage.Error { kind: .Transient, text: "down" } }
         if b.with_mutex({ x => x.objects.get_cloned(key) }) is .Some(o) { .Some(storage.Versioned { data: o.body.clone(), version: o.version.clone() }) } else { .None }
@@ -76,8 +77,14 @@ priv layer Server(b: std.sync.Shared<std.sync.Mutex<Bucket>>, root: str): storag
         storage.Storage.write(.Hot, "$root/$key", body)?
     }
     fn read(_on: storage.StoreId, key: str) -> Vec<u8> fails { storage.Error } { storage.Storage.read(.Hot, "$root/$key")? }
+    fn list(_on: storage.StoreId, prefix: str) -> Vec<storage.ObjectInfo> fails { storage.Error } {
+        let at = std.sys.Clock.wall().ns
+        b.with_mutex { mut x => x.lists += 1 }
+        b.with_mutex({ x => x.objects.keys_cloned() }).filter({ k => k.starts_with(prefix) }).map({ k => storage.ObjectInfo { path: k.clone(), size: 1, modified: std.time.Timestamp { ns: if k.ends_with("new") { at } else { at - 2 * 60 * MINUTE } } } })
+    }
     fn list_level(_on: storage.StoreId, prefix: str) -> storage.Level fails { storage.Error } {
         if b.with_mutex({ x => x.no_list }) { fail storage.Error { kind: .Transient, text: "no list" } }
+        b.with_mutex { mut x => x.lists += 1 }
         let out = storage.Level { dirs: [], files: [] }
         for key in b.with_mutex({ x => x.objects.keys_cloned() }) {
             if !key.starts_with(prefix) { continue }
@@ -114,11 +121,14 @@ priv layer Slow(b: std.sync.Shared<std.sync.Mutex<Bucket>>, t: std.sync.Shared<s
 priv fn pass(t: std.sync.Shared<std.sync.Mutex<Clocks>>, mono: i64, wall: i64) { t.with_mutex { mut x => { x.mono += mono * MINUTE; x.wall += wall * MINUTE } } }
 
 /// "", or why not.
-priv fn why_not(r: Result<Permit, NotOwner>) -> str { match r { .Ok(_) => "", .Err(.Refused(t)) => t.clone(), .Err(.Later(t)) => "later: $t" } }
+priv fn why_not(r: Result<Permit, NotOwner>) -> str { match r { .Ok(_) => "", .Err(.Refused(t)) => t.clone(), .Err(.Later(t)) => "later: $t", .Err(.Failed(e)) => "failed: ${e.text}" } }
 
 priv fn renews(mut o: Owned, b: std.sync.Shared<std.sync.Mutex<Bucket>>, root: str) -> str needs { storage.Storage, std.sys.Clock, std.sys.Random } { provide { Server(b, root) } { why_not(try step(mut o, false)) } }
 
 priv fn claims(mut o: Owned, b: std.sync.Shared<std.sync.Mutex<Bucket>>, root: str) -> str needs { storage.Storage, std.sys.Clock, std.sys.Random } { provide { Server(b, root) } { why_not(try step(mut o, true)) } }
+
+/// Renews, and says whether that allows deletes.
+priv fn may_delete(mut o: Owned, b: std.sync.Shared<std.sync.Mutex<Bucket>>, root: str) -> bool needs { storage.Storage, std.sys.Clock, std.sys.Random } { provide { Server(b, root) } { match try step(mut o, false) { .Ok(p) => p.holds(), _ => false } } }
 
 /// A new process on the data directory `root`, and its first answer.
 priv fn begins(b: std.sync.Shared<std.sync.Mutex<Bucket>>, root: str) -> (Owned, str) needs { storage.Storage, std.sys.Clock, std.sys.Random } { let o = Owned {}; let why = renews(mut o, b, root); (o, why) }
@@ -204,7 +214,7 @@ test "a copy does not take the store while the original runs" {
             let (o, _) = begins(b, "a")
             // Copied in the middle of a renewal, so that it knows the token that comes.
             b.with_mutex { mut x => x.answers.push(.Lost) }
-            assert renews(mut o, b, "a").starts_with("later: ")
+            assert renews(mut o, b, "a") == "failed: lost"
             copy_state("a", "copy")?
             let (c, why) = begins(b, "copy")
             assert why == "later: $WATCHES"
@@ -303,7 +313,7 @@ test "a claim in a process that had the store waits too when its answer was lost
             copy_state("a", "copy")?
             let _ = runs(b, t, "copy")
             b.with_mutex { mut x => x.answers.push(.Lost) }
-            assert claims(mut o, b, "a").starts_with("later: ")
+            assert claims(mut o, b, "a") == "failed: lost"
             let p = provide { Server(b, "a") } { step(mut o, false) catch { _ => fail storage.Error { kind: .Other, text: "refused" } } }
             assert !p.holds()
         }
@@ -387,7 +397,7 @@ test "a start goes on where a killed one ended" {
                     // Three processes, each killed after its request.
                     for _ in 0..3 {
                         b.with_mutex { mut x => x.answers.push(match answer { 0 => .Down, 1 => .Lost, _ => .Late }) }
-                        assert runs(b, t, "a").1.starts_with("later: ")
+                        assert runs(b, t, "a").1.starts_with("failed: ")
                     }
                     if answer == 2 { b.with_mutex { mut x => x.land() } }
                     let (o, why) = runs(b, t, "a")
@@ -412,7 +422,7 @@ test "a process goes on after requests of its own that arrive late" {
         provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: dir.path().clone() }]), Machine(t) } {
             let (o, _) = begins(b, "a")
             b.with_mutex { mut x => { x.answers.push(.Late); x.answers.push(.Late); x.answers.push(.Overtaken) } }
-            assert renews(mut o, b, "a").starts_with("later: ") && renews(mut o, b, "a").starts_with("later: ")
+            assert renews(mut o, b, "a") == "failed: late" && renews(mut o, b, "a") == "failed: late"
             assert noted("a")?.next.len() == 2
             assert renews(mut o, b, "a").contains("has just been changed")
             assert renews(mut o, b, "a") == "" && noted("a")?.next.is_empty()
@@ -438,7 +448,7 @@ test "the token is noted before the store has it" {
                     // The new token, then that it is stored.
                     b.with_mutex { mut x => { x.hot_fails_in = n; x.hot_lands = lands } }
                     let before = b.with_mutex({ x => x.versions })
-                    assert renews(mut o, b, "a").starts_with("later: ") && b.with_mutex({ x => x.versions }) == before + n
+                    assert renews(mut o, b, "a") == "failed: full" && b.with_mutex({ x => x.versions }) == before + n
                     assert runs(b, t, "a").1 == ""
                 }
             }
@@ -458,9 +468,9 @@ test "what cannot be known is never taken for yes" {
             b.with_mutex { mut x => x.ignores = true }
             assert begins(b, "a").1.contains("ignores the conditions") && owner_in(b) is .None
             b.with_mutex { mut x => { x.ignores = false; x.down = true } }
-            assert begins(b, "a").1 == "later: down"
+            assert begins(b, "a").1 == "failed: down"
             b.with_mutex { mut x => { x.down = false; x.no_list = true } }
-            assert begins(b, "a").1 == "later: no list"
+            assert begins(b, "a").1 == "failed: no list"
             b.with_mutex { mut x => x.no_list = false }
             let (o, why) = begins(b, "a")
             assert why == ""
@@ -494,10 +504,10 @@ test "the first look is noted once, whether the store answers or not" {
         provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: dir.path().clone() }]), Machine(t) } {
             b.with_mutex { mut x => x.down = true }
             let o = Owned {}
-            provide { Server(b, "a") } { note_since() catch { _ => fail storage.Error { kind: .Other, text: "refused" } } }
+            provide { Server(b, "a") } { note_first_look() catch { _ => fail storage.Error { kind: .Other, text: "refused" } } }
             pass(t, 60, 60)
             b.with_mutex { mut x => x.down = false }
-            provide { Server(b, "a") } { note_since() catch { _ => fail storage.Error { kind: .Other, text: "refused" } } }
+            provide { Server(b, "a") } { note_first_look() catch { _ => fail storage.Error { kind: .Other, text: "refused" } } }
             assert noted("a")?.since == 1_800_000_000 && renews(mut o, b, "a") == "" && noted("a")?.since == 1_800_000_000
         }
     }
@@ -513,14 +523,98 @@ test "two that ask at once do not lose what the other one has noted" {
             let o = Owner.new()
             defer o.close()
             scope {
-                let x = fork { provide { Server(b, "a") } { for _ in 0..10 { let _ = try o.renew(); let _ = try o.note_first_look() } } }
-                let y = fork { provide { Server(b, "a") } { for _ in 0..10 { let _ = try o.renew(); let _ = try o.note_first_look() } } }
+                let x = fork { provide { Server(b, "a") } { for _ in 0..10 { let _ = try o.renew();  } } }
+                let y = fork { provide { Server(b, "a") } { for _ in 0..10 { let _ = try o.renew();  } } }
                 x.join()
                 y.join()
             }
             // None got in between: no write came too late.
             assert noted("a")?.next.is_empty() && std.text.from_utf8(owner_in(b) ?? [])?.contains(noted("a")?.token)
             assert b.with_mutex({ x => x.lost }) == 0
+        }
+    }
+}
+
+test "the wait after a claim ends once, whatever the clocks do later" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let b = std.sync.Shared.new_mutex(Bucket {})
+        defer b.release_mutex()
+        let t = std.sync.Shared.new_mutex(Clocks {})
+        defer t.release_mutex()
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: dir.path().clone() }]), Machine(t) } {
+            let o = Owned {}
+            assert claims(mut o, b, "a") == "" && !may_delete(mut o, b, "a")
+            pass(t, 15, 15)
+            assert may_delete(mut o, b, "a")
+            pass(t, 1, -600)
+            assert may_delete(mut o, b, "a")
+            // Set back during the wait: it begins again, and does not last until the clock is there once more.
+            assert claims(mut o, b, "a") == ""
+            pass(t, 1, -600)
+            assert !may_delete(mut o, b, "a")
+            pass(t, 15, 15)
+            assert may_delete(mut o, b, "a")
+        }
+    }
+}
+
+test "what a store refuses does not fill the note" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let b = std.sync.Shared.new_mutex(Bucket {})
+        defer b.release_mutex()
+        let t = std.sync.Shared.new_mutex(Clocks {})
+        defer t.release_mutex()
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: dir.path().clone() }]), Machine(t) } {
+            let o = Owned {}
+            assert renews(mut o, b, "a") == ""
+            let first = noted("a")?
+            for down in [true, false] {
+                b.with_mutex { mut x => x.answers.push(if down { Answer.Down } else { Answer.Rival }) }
+                assert renews(mut o, b, "a") != "" && noted("a")? == first
+            }
+        }
+    }
+}
+
+test "old probes go, and a store with data is listed once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let b = std.sync.Shared.new_mutex(Bucket {})
+        defer b.release_mutex()
+        let t = std.sync.Shared.new_mutex(Clocks {})
+        defer t.release_mutex()
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: dir.path().clone() }]), Machine(t) } {
+            b.with_mutex { mut x => { for k in ["$PROBES/old", "$PROBES/new"] { let _ = x.put_if(k, .None, [1]) } } }
+            let (o, why) = begins(b, "a")
+            assert why == "" && b.with_mutex({ x => x.objects.keys_cloned() }) == [OWNER, "$PROBES/new"]
+            let lists = b.with_mutex({ x => x.lists })
+            assert renews(mut o, b, "a") == "" && b.with_mutex({ x => x.lists }) == lists
+            b.with_mutex { mut x => { let _ = x.objects.remove(OWNER); let _ = x.put_if("db/x", .None, [1]) } }
+            let (o, why) = begins(b, "b")
+            let lists = b.with_mutex({ x => x.lists })
+            assert why == FULL && renews(mut o, b, "b") == FULL && b.with_mutex({ x => x.lists }) == lists
+        }
+    }
+}
+
+test "no answer names the store" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let b = std.sync.Shared.new_mutex(Bucket {})
+        defer b.release_mutex()
+        let t = std.sync.Shared.new_mutex(Clocks {})
+        defer t.release_mutex()
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: dir.path().clone() }]), Machine(t) } {
+            b.with_mutex { mut x => x.down = true }
+            let o = Owned {}
+            let why = provide { Server(b, "a") } { match try step(mut o, false) { .Err(e) => e.text(), _ => "" } }
+            assert why.contains("Transient") && !why.contains("down")
         }
     }
 }
