@@ -94,6 +94,9 @@ def all_taken(c, want):
     while json.loads(again(c, 'GET', '/api/v1/write/line-protocol/stats')[1])['stats']['total_records'] < want:
         assert time.monotonic() < began + 20, want
         time.sleep(0.05)
+def late_answers():
+    """What the metric says; 0 when it is absent."""
+    return sum(int(l.split()[1]) for l in ask('GET', '/metrics')[1].splitlines() if l.startswith('arc_ingest_late_answers_total '))
 def writers(first, count):
     """Starts them all at once. Their answers by number, as they come."""
     got = {}
@@ -106,7 +109,7 @@ def writers(first, count):
 
 start()
 # Before anything waits, no answer is late.
-took = [write(n) for n in range(8)]; assert all(s == 204 for s, _, _ in took) and min(t for _, _, t in took) < 0.5, took
+took = [write(n) for n in range(8)]; assert all(s == 204 for s, _, _ in took) and min(t for _, _, t in took) < 0.5 and late_answers() == 0, took
 # What the deletes take later, each with something of its own.
 for n in range(4):
     for db in ('rows', 'whole%d' % n): assert ask('POST', '/api/v1/write/line-protocol', 'gone%d v=1i 1700000000000000000\n' % n, {'x-arc-database': db})[0] == 204
@@ -137,7 +140,7 @@ for turn in range(4):
     print('%d writes: %d answers late, the last after %.1f s; deletes at most %.2f s, other requests %.2f s' % (WRITERS, late, times[-1], deletes, worst))
     assert times[-1] < 20 and max(worst, deletes) < 2, (times[-1], deletes, worst)
     # By then all of them meet a full buffer.
-    if turn == 3: assert late == WRITERS, late
+    if turn == 3: assert late == WRITERS and late_answers() >= late, (late, late_answers())
 threads, got = writers(next_row, 40); next_row += 40
 all_taken(kept, next_row * 500 + 8 + 4 * 20)
 assert len(got) < 40, 'nobody waits'
