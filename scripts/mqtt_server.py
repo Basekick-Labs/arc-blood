@@ -224,6 +224,32 @@ def restarts():
         a.end()
 
 
+def slow_broker():
+    """A broker that does nothing for three seconds when Arc stops, and then goes on."""
+    b = Broker("slow-broker", *KEEPS)
+    for qos in (1, 2):
+        name = f"slow{qos}"
+        a = Arc(name)
+        id = a.subscribe(name, b, name, qos=qos)
+        f = Flow(b, name, qos)
+        busy, ends = [], []
+        for _ in range(3):
+            busy.append(a.until(lambda: a.stats(id)["messages_received"] > 20))
+            os.kill(b.p.pid, signal.SIGSTOP)
+            on = threading.Timer(3, lambda: os.kill(b.p.pid, signal.SIGCONT))
+            on.start()
+            ends.append(a.end())
+            on.join()
+            # So that many messages wait, and the next stop has as many on their way as the broker sends at once.
+            time.sleep(1.5)
+            a.start()
+        time.sleep(0.5)
+        n = f.end()
+        wrong = all_there(a, "mqtt", n)
+        ok(f"QoS {qos}: a stop waits for a slow broker, and nothing is stored twice", all(busy) and ends == [0] * 3 and not wrong, (n, busy, ends, wrong))
+        a.end()
+
+
 def sessions():
     b, a = Broker("sessions", *KEEPS), None
     a = Arc("sessions-arc")
@@ -391,7 +417,7 @@ def full_disk():
     ok("the server ends in order", a.end() == 0, a.text()[-1500:])
 
 
-for part in (basics, restarts, sessions, broker_away, refused, locked, full_disk):
+for part in (basics, restarts, slow_broker, sessions, broker_away, refused, locked, full_disk):
     if len(sys.argv) < 4 or part.__name__ in sys.argv[3:]:
         part()
 results()
