@@ -47,6 +47,8 @@ linear struct State {
     marks_due: bool,
     next_seq: u64,
     closed: bool,
+    /// Files that may hold failed rows, without an intent on the disk. See [[Wal.flush_unclear]].
+    unclear: Vec<Intent>,
     /// The writer has taken the last item from the queue.
     writer_ended: bool,
     /// Bytes written since the start, over all files, and how many of them the last sync covered.
@@ -172,6 +174,7 @@ pub fn open(move config: Config) -> Log needs { std.sys.Fs, std.sys.Clock, std.s
             marks_due: false,
             next_seq: 1,
             closed: false,
+            unclear: [],
             writer_ended: false,
             written: FILE_HEADER_LEN,
             synced: FILE_HEADER_LEN,
@@ -473,6 +476,45 @@ fn fail_tokens(log: Log, tokens: [Token]) {
     log.state.with({ mut s => { fail_rows(mut s.ledger, tokens); s.replay_due = true } })
 }
 
+/// The most that is remembered without an intent on the disk.
+const MAX_UNCLEAR_FILES: u64 = 10_000
+const MAX_UNCLEAR_TOKENS: u64 = 200_000
+
+/// In one step, so that no replay finds the rows failed and does not know the file.
+fn fail_unclear(log: Log, path: str, size: u64, tokens: [Token]) needs { std.Log } {
+    let noted = log.state.with({ mut s => {
+        let all = tokens.len()
+        for i in s.unclear { all += i.tokens.len() }
+        let fits = s.unclear.len() < MAX_UNCLEAR_FILES && all <= MAX_UNCLEAR_TOKENS
+        if fits && !tokens.is_empty() { s.unclear.push(Intent { path: path.clone(), size, tokens: tokens.to_vec() }) }
+        fail_rows(mut s.ledger, tokens)
+        s.replay_due = true
+        fits
+    } })
+    if !noted { std.Log.error("Too many files wait for an answer of storage: if this one is stored, its rows are there twice after the replay", [.Str("file", path)]) }
+}
+
+/// How many intents a pass writes at most, because each one waits for a sync.
+const INTENTS_PER_PASS: u64 = 100
+
+/// The files of [[Wal.flush_unclear]] whose rows still wait for a replay. It tries to write their intents, and
+/// forgets those that are on the disk: the next pass reads them there.
+fn take_unclear(log: Log) -> Vec<Intent> needs { std.sys.Clock } {
+    let all = log.state.with({ mut s => {
+        let left: Vec<Intent> = []
+        for i in s.unclear { if i.tokens.any({ t => has_state(s.ledger, t, .Failed) }) { left.push(i.clone()) } }
+        s.unclear = left.clone()
+        left
+    } })
+    let written: Map<str, bool> = Map.new()
+    for i in all[..std.num.min(INTENTS_PER_PASS, all.len())] {
+        if (try write_intent(log, i.path, i.size, i.tokens)) is .Err(_) { break }
+        written.insert(i.path.clone(), true)
+    }
+    if !written.is_empty() { log.state.with({ mut s => s.unclear.retain { i => !written.contains(i.path) } }) }
+    all
+}
+
 fn write_intent(log: Log, path: str, size: u64, tokens: [Token]) needs { std.sys.Clock } fails { Error } {
     // Each part holds true by itself: the file has all rows that it names.
     let start: u64 = 0
@@ -723,6 +765,7 @@ pub layer Wal.Local(move log: std.sync.Shared<Log>): Wal needs { std.sys.Clock, 
     }
     fn mark_flushed(tokens: [Token]) fails { Error } { std.sync.Shared.with(own, { l => try mark(l, tokens) })? }
     fn flush_failed(tokens: [Token]) { std.sync.Shared.with(own, { l => fail_tokens(l, tokens) }) }
+    fn flush_unclear(path: str, size: u64, tokens: [Token]) { std.sync.Shared.with(own, { l => fail_unclear(l, path, size, tokens) }) }
     fn retract(tokens: [Token]) fails { Error } {
         std.sync.Shared.with(own, { l =>
             // A caller that stops waiting counts too.
