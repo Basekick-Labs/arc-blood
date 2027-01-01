@@ -212,6 +212,7 @@ static bool describe(arc_result *r, duckdb_logical_type t, const char *name, uin
     n.physical = n.type;
     uint8_t width = 0, scale = 0;
     uint32_t values = 0;
+    char *crs = NULL;
     switch (n.type) {
     case DUCKDB_TYPE_DECIMAL:
         width = duckdb_decimal_width(t);
@@ -229,6 +230,8 @@ static bool describe(arc_result *r, duckdb_logical_type t, const char *name, uin
         n.array_size = (uint32_t)duckdb_array_type_array_size(t);
         break;
     case DUCKDB_TYPE_STRUCT: n.children = (uint32_t)duckdb_struct_type_child_count(t); break;
+    /* NULL without one. */
+    case DUCKDB_TYPE_GEOMETRY: crs = duckdb_geometry_type_get_crs(t); break;
     default: break;
     }
     r->nodes[at] = n;
@@ -238,7 +241,9 @@ static bool describe(arc_result *r, duckdb_logical_type t, const char *name, uin
     put_u8(b, scale);
     put_u32(b, n.array_size);
     put_text(b, name);
-    put_u32(b, values);
+    put_u32(b, crs ? 1 : values);
+    if (crs) put_text(b, crs);
+    duckdb_free(crs);
     for (uint32_t i = 0; i < values; i++) {
         char *v = duckdb_enum_dictionary_value(t, i);
         if (!v) return false; /* no memory for the copy */
