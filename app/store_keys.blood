@@ -10,9 +10,9 @@ pub shareable service StoreKeys {
 
 pub layer StoreKeys.None: StoreKeys { fn health(_on: storage.StoreId) -> Option<arc_s3.KeyHealth> { .None } }
 
-pub layer StoreKeys.Of(id: storage.StoreId, keys: std.sync.Shared<std.sync.Mutex<arc_s3.Renewal>>): StoreKeys needs { std.sys.Clock } {
+pub layer StoreKeys.Of(id: storage.StoreId, keys: std.sync.Shared<std.sync.Mutex<arc_s3.Renewal>>, renewed: bool): StoreKeys needs { std.sys.Clock } {
     fn health(on: storage.StoreId) -> Option<arc_s3.KeyHealth> {
-        if on != id { return .None }
+        if !renewed || on != id { return .None }
         let now = std.sys.Clock.wall().ns
         .Some(keys.with_mutex { k => k.health(now) })
     }
@@ -24,7 +24,7 @@ priv const LISTEN_FOR_STOP_NS: u64 = 20_000_000
 
 /// The store with the first keys from its source, or why the server cannot start. A stop signal ends the process: at
 /// this point only the lines of the log have to be written.
-fn with_first_keys(o: StoreOnS3, signals: std.sys.SignalWatcher) -> StoreOnS3
+fn with_first_keys(o: StoreOnS3, signals: std.sys.SignalWatcher, most_ns: u64 = FIRST_KEYS_NS) -> StoreOnS3
     needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.Log, server.LastLines } fails { CannotStart }
 {
     let .Some(choice) = o.choice else { return o.clone() }
@@ -34,7 +34,7 @@ fn with_first_keys(o: StoreOnS3, signals: std.sys.SignalWatcher) -> StoreOnS3
             // Where there is no thread for it, `fork` runs it here, and the loop finds it done.
             let first = fork {
                 defer done.store(true, .SeqCst)
-                first_keys(choice, FIRST_KEYS_NS)?
+                first_keys(choice, o.section, most_ns)?
             }
             while !done.load(.SeqCst) {
                 if (std.sys.Signals.wait(signals, .Some(LISTEN_FOR_STOP_NS)) catch { std.sys.IoError { .. } => break }) is .Some(_) {
@@ -54,7 +54,7 @@ fn with_first_keys(o: StoreOnS3, signals: std.sys.SignalWatcher) -> StoreOnS3
 }
 
 /// Asks until there are keys, but not for more than `most_ns`.
-fn first_keys(choice: arc_s3.KeyChoice, most_ns: u64) -> arc_s3.Found needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { CannotStart } {
+fn first_keys(choice: arc_s3.KeyChoice, section: str, most_ns: u64) -> arc_s3.Found needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { CannotStart } {
     let until = std.sys.Clock.now().saturating_add(most_ns)
     let pause: i64 = 1_000_000_000
     let told = false
@@ -64,9 +64,9 @@ fn first_keys(choice: arc_s3.KeyChoice, most_ns: u64) -> arc_s3.Found needs { ht
         if !fault.again || left <= 0 {
             let tried = choice.passed.clone()
             tried.push("${choice.source.label()}: ${fault.text}")
-            fail CannotStart { text: "There are no keys for the store on S3, neither in the settings nor in AWS_ACCESS_KEY_ID. Tried, in this order: ${std.text.join(tried, "; ")}. Set storage.s3_access_key and storage.s3_secret_key, or fix the last one" }
+            fail CannotStart { text: "There are no keys for $section, neither in the settings nor in AWS_ACCESS_KEY_ID. Tried, in this order: ${std.text.join(tried, "; ")}. Set $section.s3_access_key and $section.s3_secret_key, or fix the last one" }
         }
-        if !told { std.Log.warn("There are no keys for the store on S3 yet; trying again for up to a minute", [.Str("source", choice.source.label()), .Str("error", fault.text)]) }
+        if !told { std.Log.warn("There are no keys for the store on S3 yet; trying again for up to ${most_ns / 1_000_000_000} seconds", [.Str("settings", section), .Str("source", choice.source.label()), .Str("error", fault.text)]) }
         told = true
         std.tasks.sleep(std.time.Duration { ns: std.num.min(pause, left) }) catch { _ => fail CannotStart { text: "Stopped while waiting for keys to the store" } }
         pause = std.num.min(pause * 2, 10_000_000_000)
@@ -77,10 +77,10 @@ fn with_keys(d: query.ObjectStore, c: arc_s3.Credentials) -> query.ObjectStore {
 
 /// Keeps the keys of one store fresh until the scope ends. New ones go to DuckDB first: when it does not take them,
 /// the writes keep the old ones too, and both can still do the same.
-fn renew_keys(keys: std.sync.Shared<std.sync.Mutex<arc_s3.Renewal>>, source: arc_s3.Source, stop: std.tasks.CancelToken, give: (arc_s3.Credentials) -> Option<str>)
+fn renew_keys(keys: std.sync.Shared<std.sync.Mutex<arc_s3.Renewal>>, section: str, source: arc_s3.Source, stop: std.tasks.CancelToken, give: (arc_s3.Credentials) -> Option<str>)
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
     loop {
-        if !wait_for_turn(keys, source, stop) { return }
+        if !wait_for_turn(keys, section, source, stop) { return }
         let got = try source.fetch()
         if stop.is_cancelled() { return }
         let why = match move got {
@@ -98,13 +98,13 @@ fn renew_keys(keys: std.sync.Shared<std.sync.Mutex<arc_s3.Renewal>>, source: arc
         // A stop can have cut that short.
         if stop.is_cancelled() { return }
         if !why.is_empty() { keys.with_mutex { mut k => k.failed() } }
-        tell_change(keys, source, why)
+        tell_change(keys, section, source, why)
     }
 }
 
 /// False when there is no next turn. It looks at the clock every minute, because that can jump, for example when a machine
 /// slept: then the keys can have ended long before the pause is over.
-priv fn wait_for_turn(keys: std.sync.Shared<std.sync.Mutex<arc_s3.Renewal>>, source: arc_s3.Source, stop: std.tasks.CancelToken) -> bool needs { std.sys.Clock, std.tasks.Tasks, std.Log } {
+priv fn wait_for_turn(keys: std.sync.Shared<std.sync.Mutex<arc_s3.Renewal>>, section: str, source: arc_s3.Source, stop: std.tasks.CancelToken) -> bool needs { std.sys.Clock, std.tasks.Tasks, std.Log } {
     let due: Option<i64> = .None
     loop {
         let now = std.sys.Clock.wall().ns
@@ -114,20 +114,20 @@ priv fn wait_for_turn(keys: std.sync.Shared<std.sync.Mutex<arc_s3.Renewal>>, sou
         let left = end.saturating_sub(now)
         if left <= 0 { return true }
         if stop.wait_timeout(std.num.min(left, 60_000_000_000).to_u64()) { return false }
-        tell_change(keys, source, "")
+        tell_change(keys, section, source, "")
     }
 }
 
 /// One line in the log for each change of the state, not for each try.
-priv fn tell_change(keys: std.sync.Shared<std.sync.Mutex<arc_s3.Renewal>>, source: arc_s3.Source, why: str) needs { std.sys.Clock, std.Log } {
+priv fn tell_change(keys: std.sync.Shared<std.sync.Mutex<arc_s3.Renewal>>, section: str, source: arc_s3.Source, why: str) needs { std.sys.Clock, std.Log } {
     let now = std.sys.Clock.wall().ns
     let (change, h) = keys.with_mutex { mut k => (k.change(now), k.health(now)) }
     let .Some(state) = change else { return }
-    let fields: Vec<std.log.Field> = [.Str("source", source.label()), .Str("expires_at", if h.until is .Some(t) { gocompat.rfc3339(t) } else { "never" })]
+    let fields: Vec<std.log.Field> = [.Str("settings", section), .Str("source", source.label()), .Str("expires_at", if h.until is .Some(t) { gocompat.rfc3339(t) } else { "never" })]
     if !why.is_empty() { fields.push(.Str("error", why)) }
     match state {
         .Ok => std.Log.info("The keys for the store on S3 are good again", fields)
         .Degraded => std.Log.warn("Cannot renew the keys for the store on S3; the old ones are used until they end, and Arc keeps trying", fields)
-        .Expired => std.Log.error("The keys for the store on S3 have ended and there are no new ones: reads and writes fail until there are. Arc keeps trying", fields)
+        .Expired => std.Log.error("The keys for the store on S3 have ended and there are no new ones: ${if section == "storage" { "reads and writes fail" } else { "queries of files in it fail" }} until there are. Arc keeps trying", fields)
     }
 }

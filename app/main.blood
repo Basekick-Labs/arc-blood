@@ -7,7 +7,7 @@ const VERSION: str = "dev"
 struct CannotStart { text: str }
 
 /// The settings, checked by `arc_config` and by each unit for its own section.
-struct Start { loaded: arc_config.Loaded, tokens: auth.TokenSettings, slow_checks: u64, buffer: ingest.BufferOptions, imports: arc_import.ImportOptions, cpus: u64, log: Option<LogSettings>, compaction: Option<compaction_api.UnitSettings>, s3: Option<StoreOnS3>, zone: time.TimeZone, spilled: Vec<query.SpillFile> = [], mqtt: mqtt.Settings }
+struct Start { loaded: arc_config.Loaded, tokens: auth.TokenSettings, slow_checks: u64, buffer: ingest.BufferOptions, imports: arc_import.ImportOptions, cpus: u64, log: Option<LogSettings>, compaction: Option<compaction_api.UnitSettings>, s3: Option<StoreOnS3>, cold: Option<StoreOnS3> = .None, zone: time.TimeZone, spilled: Vec<query.SpillFile> = [], mqtt: mqtt.Settings }
 
 /// Whether authentication or TLS is on. Only a clear "off" turns it off: other text that reads as false
 /// stops the start, so that a typing mistake cannot open the server to everyone or send tokens in the clear.
@@ -50,8 +50,9 @@ fn read_settings(memory: u64) -> Start needs { std.sys.Env, std.sys.Fs, std.sys.
         loaded.warnings.push(arc_config.Warning { key: "database.thread_count", value: s.text("database.thread_count"), message: "database.thread_count is above the limit of this port of Arc: using $MAX_THREADS" })
     }
     let s3: Option<StoreOnS3> = if s.text("storage.backend").trim().lower() == "local" { .None } else { .Some(store_on_s3(s, "storage", .Hot, cwd)?) }
+    let cold = cold_store(s, cwd, mut loaded.warnings)?
     warn_no_backups_on_s3(s, s3 is .Some(_), mut loaded.warnings)
-    Start { s3, cpus, slow_checks: slow_checks(cpus, server_options(loaded.core).workers), loaded, tokens, buffer, imports, log, compaction: move files, zone, mqtt: mqtt_settings(s)? }
+    Start { s3, cold, cpus, slow_checks: slow_checks(cpus, server_options(loaded.core).workers), loaded, tokens, buffer, imports, log, compaction: move files, zone, mqtt: mqtt_settings(s)? }
 }
 
 /// `arc_config` has checked the sizes.
@@ -161,7 +162,7 @@ fn audit_settings(s: arc_config.Settings, licensed: bool) -> Option<audit.Settin
 
 /// The settings of tiering, with its table ready, or `.None` when there is none. Nothing about it stops
 /// the start.
-fn tiering_settings(s: arc_config.Settings, licensed: bool) -> Option<tiering.Settings> needs { license.Gate, sql.Db, std.Log } {
+fn tiering_settings(s: arc_config.Settings, licensed: bool, cold: bool) -> Option<tiering.Settings> needs { license.Gate, sql.Db, std.Log } {
     if !s.flag("tiered_storage.enabled") { return .None }
     if !license.Gate.allows(.TieredStorage) {
         std.Log.warn(if licensed { "License does not include tiered_storage feature - feature disabled" } else { "Tiered storage requires enterprise license - feature disabled" })
@@ -174,9 +175,9 @@ fn tiering_settings(s: arc_config.Settings, licensed: bool) -> Option<tiering.Se
     let settings = tiering.Settings {
         hot_max_age_days: s.int("tiered_storage.default_hot_max_age_days"), schedule: s.text("tiered_storage.migration_schedule"),
         // `arc_config` has checked it.
-        scan_timeout_ns: s.positive_duration("tiered_storage.scan_timeout") ?? 0, hot_backend: s.text("storage.backend").trim().lower(), cold_backend: s.text("tiered_storage.cold.backend"),
+        scan_timeout_ns: s.positive_duration("tiered_storage.scan_timeout") ?? 0, hot_backend: s.text("storage.backend").trim().lower(), cold_backend: s.text("tiered_storage.cold.backend"), cold_enabled: cold,
     }
-    std.Log.info("Tiered storage enabled", [.Str("schedule", s.text("tiered_storage.migration_schedule")), .Bool("cold_enabled", false), .Int("default_hot_days", settings.hot_max_age_days)])
+    std.Log.info("Tiered storage enabled", [.Str("schedule", s.text("tiered_storage.migration_schedule")), .Bool("cold_enabled", cold), .Int("default_hot_days", settings.hot_max_age_days)])
     .Some(settings)
 }
 
@@ -292,7 +293,7 @@ fn serve_with_database(start: Start, licensed: Option<license.License>, db: duck
         let own: Option<OwnLog> = match start.log { .Some(l) => .Some(OwnLog { log: std.sync.Shared.new(open_log(l)?), upkeep: l.upkeep }), .None => .None }
         defer let_go_of_log(move own)
         let trail = audit_settings(s, licensed.is_some())
-        let tiers = tiering_settings(s, licensed.is_some())
+        let tiers = tiering_settings(s, licensed.is_some(), start.cold is .Some(_))
         if !start.tokens.enabled {
             std.Log.warn("Authentication is DISABLED - all endpoints are public")
             let on = Enabled { monitor: move views, auth: false, license: licensed.clone(), license_configured: has_license_setting(start.loaded.settings), lifecycle: move unit, audit: trail, tiering: tiers, storage_path: local_root(start.loaded.core, start.s3.is_some()), on_s3: start.s3.is_some(), keys_fail_ready: s.flag("server.storage_credentials_fail_ready"), compaction: start.compaction.clone(), mqtt: start.mqtt.clone(), buffer_memory: start.buffer.memory_watch(), program, query_management: tracked, spilled: start.spilled.clone(), backup: backup_settings(s, path) }
@@ -335,9 +336,10 @@ fn open_and_serve(given: Start, licensed: Option<license.License>, signals: std.
     let start = given.clone()
     // Before DuckDB, which gets them with its settings.
     if start.s3 is .Some(o) { start.s3 = .Some(with_first_keys(o, signals)?) }
+    start.cold = ready_cold_store(start, signals)?
     let core = start.loaded.core
     let limit = thread_limit(licensed)
-    let settings = query_settings(start.loaded, limit, start.s3)?
+    let settings = query_settings(start.loaded, limit, start.s3, start.cold)?
     let asked_memory = memory_bytes(settings.memory_limit)
     if asked_memory is .Some(all) {
         let (queries, imports) = shared_memory(all)
@@ -377,22 +379,8 @@ fn open_and_serve(given: Start, licensed: Option<license.License>, signals: std.
         if limited.cycle.threads < c.cycle.threads { std.Log.info("License/effective core limit applied to compaction subprocess threads", [.Uint("compaction_threads", limited.cycle.threads), .Uint("configured_threads", c.cycle.threads)]) }
         start.compaction = .Some(limited)
     }
-    if start.s3 is .Some(_) { return serve_on_s3(start, licensed, db, signals, tls_server)? }
-    let stores: Vec<storage.LocalStore> = [storage.LocalStore { id: .Hot, path: core.storage_path.clone() }]
-    if backup_store(start.loaded.settings, core.storage_path) is .Some(b) { stores.push(b.clone()) }
     // Before authentication: a start that fails here must not have created and shown the first token.
-    try {
-        provide { storage.Storage.Local(stores), storage.WriteOutcomes.Live, StoreKeys.None, lifecycle.RemoteFiles.None } {
-            provide { storage.Storage.Watched } {
-                check_backup_place()?
-                check_store_or_stop(signals, start.loaded.settings)?
-                serve_with_database(start, licensed, db, signals, tls_server)?
-            }
-        }
-    } catch {
-        storage.Error { text, .. } => fail CannotStart { text: "Cannot open storage.local_path ${core.storage_path}: $text" }
-        _ => ?
-    }
+    serve_on_stores(start, licensed, db, signals, tls_server)?
 }
 
 layer RestOf(outlet: arc_log.Outlet): server.LastLines needs { std.sys.Clock } { fn write() { let _ = outlet.finish() } }
