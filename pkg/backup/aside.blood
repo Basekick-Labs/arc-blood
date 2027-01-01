@@ -1,0 +1,153 @@
+/// How a backup of data in an object store keeps its files while the server goes on. A disk has hard links for this. Here a
+/// file that somebody deletes before the backup has copied it is first copied inside the store, to the place where a link would be.
+namespace backup
+
+/// Which files the running backup still has to copy. Provide it once for the whole process, below [[Storage.KeptForBackup]].
+///
+/// The backup calls `need` while it has the hold of everything, so that no delete can come between its list and this.
+pub shareable service Needed {
+    /// From now on these files are kept too. `id` is the backup; another one than before starts anew.
+    fn need(id: str, files: Vec<Source>);
+    /// Where the file is now, if it was put aside.
+    fn place(key: str) -> Option<str>;
+    /// The backup has it, so nobody has to keep it any more.
+    fn copied(key: str);
+    /// Nothing is needed any more.
+    fn forget();
+    fn put_away() -> PutAside;
+    /// What has to happen before the file may be deleted.
+    fn claim(key: str) -> Claim;
+    /// The claimed file was put aside at `to`, which [[Claim.Copy]] said. False when nobody needs that copy: the backup has the file by
+    /// now, or it was an earlier backup.
+    fn set_aside(key: str, to: str, bytes: u64) -> bool;
+    /// The claimed file could not be put aside at `to`. If the backup still needs it, it cannot be finished, and nothing is
+    /// needed any more. False when it has the file by now, or when it was an earlier backup.
+    fn lose(key: str, to: str, why: str) -> bool;
+}
+
+/// What the store keeps only because of the backup.
+@derive(Eq, Show)
+pub struct PutAside { pub files: u64 = 0, pub bytes: u64 = 0, pub lost: Option<str> = .None }
+
+@derive(Eq, Show)
+pub enum Claim {
+    /// Delete it.
+    Free
+    /// Somebody else copies it to this key at this moment.
+    Wait(str)
+    /// Copy it to this key, which has to give so many bytes if that is known, and then call `set_aside` or `lose`.
+    Copy(str, Option<u64>)
+}
+
+priv enum Stand { Here, Moving, Aside }
+
+priv struct Need { n: u64, size: Option<u64>, stand: Stand }
+
+priv struct Register { id: str = "", needs: std.Map<str, Need> = std.Map.new(), next: u64 = 0, away: PutAside = PutAside {} }
+
+priv fn empty_register() -> std.sync.Shared<std.sync.Mutex<Register>> { std.sync.Shared.new_mutex(Register {}) }
+priv fn end_register(move r: std.sync.Shared<std.sync.Mutex<Register>>) { std.sync.Shared.release_mutex(move r) }
+
+pub layer Needed.Live: Needed {
+    let register: std.sync.Shared<std.sync.Mutex<Register>> = empty_register()
+    defer end_register(move register)
+
+    fn need(id: str, files: Vec<Source>) {
+        register.with_mutex { mut r =>
+            if r.id != id { r = Register { id: id.clone() } }
+            for f in files {
+                if r.needs.contains(f.path) { continue }
+                let _ = r.needs.insert(f.path.clone(), Need { n: r.next, size: f.size, stand: .Here })
+                r.next += 1
+            }
+        }
+    }
+    fn place(key: str) -> Option<str> {
+        register.with_mutex { mut r => if r.needs.get_cloned(key) is .Some(x) && x.stand is .Aside { .Some(link_key(r.id, x.n)) } else { .None } }
+    }
+    fn copied(key: str) { register.with_mutex { mut r => { let _ = r.needs.remove(key) } } }
+    fn forget() { register.with_mutex { mut r => r = Register {} } }
+    fn put_away() -> PutAside { register.with_mutex { mut r => r.away.clone() } }
+    fn claim(key: str) -> Claim {
+        register.with_mutex { mut r =>
+            let .Some(x) = r.needs.get_cloned(key) else { return .Free }
+            match x.stand {
+                .Here => {
+                    let _ = r.needs.insert(key.clone(), Need { stand: .Moving, ..x })
+                    .Copy(link_key(r.id, x.n), x.size)
+                }
+                .Moving => .Wait(link_key(r.id, x.n))
+                .Aside => .Free
+            }
+        }
+    }
+    fn set_aside(key: str, to: str, bytes: u64) -> bool {
+        register.with_mutex { mut r =>
+            let .Some(x) = r.needs.get_cloned(key) else { return false }
+            if link_key(r.id, x.n) != to { return false }
+            r.away.files += 1
+            r.away.bytes += bytes
+            let _ = r.needs.insert(key.clone(), Need { stand: .Aside, ..x })
+            true
+        }
+    }
+    fn lose(key: str, to: str, why: str) -> bool {
+        register.with_mutex { mut r =>
+            let .Some(x) = r.needs.get_cloned(key) else { return false }
+            if link_key(r.id, x.n) != to { return false }
+            r.away.lost = .Some(why.clone())
+            r.needs = std.Map.new()
+            true
+        }
+    }
+}
+
+/// How long a copy of one file may take: 10 s, and 1 s more for each 100 MB. Afterwards the backup is given up, not the delete.
+/// To end a copy that takes too long can take 5 s more.
+fn aside_limit(size: Option<u64>) -> std.time.Duration { std.time.seconds(10 + ((size ?? 0) / 100_000_000).to_i64()) }
+
+/// Every removal of a data file goes through here, whoever asks for it, so nobody has to think of backups. It never keeps a
+/// delete from happening: when a file cannot be put aside in time, the backup fails.
+pub layer Storage.KeptForBackup: storage.Storage needs { storage.Storage, Needed, std.Log, std.tasks.Tasks } {
+    fn delete(on: storage.StoreId, key: str) fails { storage.Error } {
+        if on == .Hot { put_aside(key) }
+        storage.Storage.delete(on, key)?
+    }
+    fn delete_batch(on: storage.StoreId, keys: [str]) -> Vec<storage.KeyFailure> fails { storage.Error } {
+        if on == .Hot { for key in keys { put_aside(key) } }
+        storage.Storage.delete_batch(on, keys)?
+    }
+    ..
+}
+
+priv fn put_aside(key: str) needs { storage.Storage, Needed, std.Log, std.tasks.Tasks } {
+    loop {
+        match Needed.claim(key) {
+            .Free => return
+            // Not for long: the one who does it has a limit.
+            .Wait(to) => if (try std.tasks.sleep(std.time.millis(10))) is .Err(_) { return lose(key, to, "the server stops") }
+            .Copy(to, size) => {
+                let why = ""
+                let n: u64 = 0
+                let limit = aside_limit(size)
+                try {
+                    n = with_timeout(limit) { storage.Storage.copy(.Hot, key, to)? }
+                    if size is .Some(want) && n != want { why = "it has $n bytes instead of $want" }
+                } catch {
+                    storage.Error { text, .. } => why = text.clone()
+                    std.tasks.Timeout {} => why = "it took longer than ${limit.ns / 1_000_000_000} seconds"
+                }
+                if !why.is_empty() { lose(key, to, why) }
+                // Nobody would remove it when the backup has ended meanwhile.
+                // If this fails too, the next backup removes it, or the next start.
+                else if !Needed.set_aside(key, to, n) { let _: Option<()> = try storage.Storage.delete(.Hot, to) }
+                return
+            }
+        }
+    }
+}
+
+priv fn lose(key: str, to: str, why: str) needs { Needed, std.Log } {
+    if !Needed.lose(key, to, "$key was deleted before it was copied, and could not be put aside: $why") { return }
+    std.Log.error("A file was deleted that the running backup still needs, and it could not be put aside. The backup fails, unless it is just reading the file and gets to its end", [.Str("file", key), .Str("error", why)])
+}

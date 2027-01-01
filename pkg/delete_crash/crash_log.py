@@ -137,4 +137,4 @@ def main():
     print(f'{KILLS} kills, one delete takes {took * 1000:.0f} ms: {dict(seen)}; {doubled} times a row of an interrupted flush was there twice')
     shutil.rmtree(base)
 
-main()
+if __name__ == '__main__': main()

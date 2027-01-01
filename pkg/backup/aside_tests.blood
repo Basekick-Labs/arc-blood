@@ -1,0 +1,105 @@
+namespace backup
+
+/// What goes wrong with copies inside the store, by the key they are made from.
+struct Shelf { refuse: Vec<str> = [], short: Vec<str> = [], hang: Vec<str> = [], copies: Vec<str> = [] }
+
+/// A local store that also copies, like an object store.
+layer Copier(s: std.sync.Shared<std.sync.Mutex<Shelf>>): storage.Storage needs { storage.Storage, std.tasks.Tasks } {
+    fn copy(on: storage.StoreId, from: str, to: str) -> u64 fails { storage.Error } {
+        let (refuse, short, hang) = s.with_mutex { mut x =>
+            x.copies.push(from.clone())
+            (x.refuse.contains(from), x.short.contains(from), x.hang.contains(from))
+        }
+        if refuse { fail storage.Error { kind: .Denied, text: "no right to copy" } }
+        if hang { std.tasks.sleep(std.time.seconds(3600)) catch { _ => fail storage.Error { kind: .Caller, text: "stopped" } } }
+        let body = storage.Storage.read(on, from)?
+        storage.Storage.write(on, to, body)?
+        if short { body.len() - 1 } else { body.len() }
+    }
+    ..
+}
+
+fn data_at(name: str) -> Source { Source { from: "", path: "s/cpu/$name.parquet", size: .Some(9) } }
+
+fn text_at(key: str) -> str needs { storage.Storage } { match move (try storage.Storage.read(.Hot, key)) { .Ok(b) => std.text.from_utf8_lossy(b), .Err(e) => "${e.kind}" } }
+
+fn is_gone(name: str) -> bool needs { storage.Storage } { (try storage.Storage.exists(.Hot, "s/cpu/$name.parquet")) == .Ok(false) }
+
+fn only_needed() needs { storage.Storage, Needed } fails { storage.Error } {
+        // Without a backup.
+        storage.Storage.delete(.Hot, "s/cpu/d.parquet")?
+        Needed.need("x", [data_at("a"), data_at("b"), data_at("c")])
+        Needed.copied("s/cpu/a.parquet")
+        storage.Storage.delete(.Hot, "s/cpu/a.parquet")?
+        assert Needed.place("s/cpu/b.parquet") is .None
+        assert storage.Storage.delete_batch(.Hot, ["s/cpu/b.parquet", "s/cpu/none.parquet"])?.is_empty()
+        let .Some(at) = Needed.place("s/cpu/b.parquet") else { assert false; return }
+        assert at == "_backup_links/x/1" && text_at(at) == "rows of b" && is_gone("a") && is_gone("b") && is_gone("d")
+        assert Needed.put_away() == PutAside { files: 1, bytes: 9 }
+        // A second delete copies nothing, and neither does one in another store.
+        storage.Storage.delete(.Hot, "s/cpu/b.parquet")?
+        storage.Storage.delete(STORE, "s/cpu/c.parquet")?
+        assert text_at(at) == "rows of b" && Needed.place("s/cpu/c.parquet") is .None
+        Needed.forget()
+        storage.Storage.delete(.Hot, "s/cpu/c.parquet")?
+        assert Needed.put_away() == PutAside {}
+}
+
+fn failing() needs { storage.Storage, Needed } fails { storage.Error } {
+    Needed.need("x", [data_at("a"), data_at("b"), data_at("c")])
+    assert storage.Storage.delete_batch(.Hot, ["s/cpu/a.parquet", "s/cpu/b.parquet", "s/cpu/c.parquet", "s/cpu/d.parquet"])?.is_empty()
+    for name in ["a", "b", "c", "d"] { assert is_gone(name) }
+    let why = Needed.put_away().lost ?? ""
+    assert why.starts_with("s/cpu/b.parquet was deleted")
+    assert why.ends_with("no right to copy") || why.ends_with("it has 8 bytes instead of 9") || why.ends_with("it took longer than 10 seconds")
+}
+
+test "a large file has more time to be put aside" {
+    for (size, seconds) in [(Option<u64>.None, 10i64), (.Some(99_999_999), 10), (.Some(5_000_000_000), 60)] { assert aside_limit(size) == std.time.seconds(seconds) }
+}
+
+fn earlier() needs { Needed } {
+        Needed.need("x", [data_at("a")])
+        let .Copy(to, size) = Needed.claim("s/cpu/a.parquet") else { assert false; return }
+        assert to == "_backup_links/x/0" && size == .Some(9) && Needed.claim("s/cpu/a.parquet") == .Wait(to.clone())
+        Needed.need("y", [data_at("a")])
+        assert !Needed.set_aside("s/cpu/a.parquet", to, 9)
+        assert !Needed.lose("s/cpu/a.parquet", to, "late")
+        assert Needed.place("s/cpu/a.parquet") is .None && Needed.put_away() == PutAside {}
+        assert Needed.claim("s/cpu/a.parquet") == .Copy("_backup_links/y/0", .Some(9))
+        // The backup has read it before the copy failed.
+        Needed.copied("s/cpu/a.parquet")
+        assert !Needed.lose("s/cpu/a.parquet", "_backup_links/y/0", "gone") && Needed.put_away() == PutAside {}
+}
+
+fn two_at_once() needs { storage.Storage, Needed, std.tasks.Tasks } {
+        Needed.need("x", [data_at("a")])
+        scope {
+            let one = fork { let _ = try storage.Storage.delete(.Hot, "s/cpu/a.parquet") }
+            let two = fork { let _ = try storage.Storage.delete(.Hot, "s/cpu/a.parquet") }
+            std.tasks.Task.join_ok<()>(move one)
+            std.tasks.Task.join_ok<()>(move two)
+        }
+        assert is_gone("a") && text_at("_backup_links/x/0") == "rows of a" && Needed.put_away() == PutAside { files: 1, bytes: 9 }
+}
+
+test "a file that a backup still needs is put aside before it is deleted, and never keeps the delete from happening" {
+    // The last value: what is copied. After a failure no time is spent on the other files.
+    let cases: Vec<(str, Shelf, Vec<str>)> = [
+        ("needed", Shelf {}, ["b"]), ("earlier", Shelf {}, []), ("both", Shelf {}, ["a"]),
+        ("failing", Shelf { refuse: ["s/cpu/b.parquet"] }, ["a", "b"]), ("failing", Shelf { short: ["s/cpu/b.parquet"] }, ["a", "b"]), ("failing", Shelf { hang: ["s/cpu/b.parquet"] }, ["a", "b"]),
+    ]
+    for (scenario, shelf, copies) in cases {
+        let s = std.sync.Shared.new_mutex(shelf.clone())
+        defer std.sync.Shared.release_mutex(move s)
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic, std.tasks.SimClock, Needed.Live, std.Log.Null } {
+            provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/hot" }, storage.LocalStore { id: STORE, path: "/b" }]) } {
+                provide { Copier(s) } { provide { Storage.KeptForBackup } {
+                    for name in ["a", "b", "c", "d"] { storage.Storage.write(.Hot, "s/cpu/$name.parquet", std.bytes.of_str("rows of $name"))? }
+                    match scenario { "needed" => only_needed()?, "failing" => failing()?, "earlier" => earlier(), _ => two_at_once() }
+                } }
+            }
+        }
+        assert s.with_mutex { x => x.copies.clone() } == ["s/cpu/$c.parquet" for c in copies]
+    }
+}

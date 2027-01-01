@@ -13,6 +13,14 @@ pub fn buffer_options(s: arc_config.Settings, memory: u64) -> (BufferOptions, Ve
     if visible < 1000 || visible > 3_600_000 {
         fail arc_config.ConfigError { message: "invalid ingest.wait_visible_min_interval_ms value: $visible (must be between 1000 and 3600000: at least a second, so a measurement is flushed early at most 3600 times an hour; at most an hour, how long a measurement's last flush is remembered)" }
     }
+    let fresh = s.int("query.fresh_flush_min_interval_ms")
+    if fresh < 1000 || fresh > 3_600_000 {
+        fail arc_config.ConfigError { message: "invalid query.fresh_flush_min_interval_ms value: $fresh (must be between 1000 and 3600000: at least a second, so a measurement is flushed early at most 3600 times an hour; at most an hour, how long a measurement's last flush is remembered)" }
+    }
+    let most = s.int("query.fresh_flush_max_waiters")
+    if most < 1 || most > 1024 {
+        fail arc_config.ConfigError { message: "invalid query.fresh_flush_max_waiters value: $most (must be between 1 and 1024)" }
+    }
     let held = size_limit("ingest.max_buffered_bytes", s.text("ingest.max_buffered_bytes"))?
     let in_flight = size_limit("ingest.max_write_bytes_in_flight", s.text("ingest.max_write_bytes_in_flight"))?
     if in_flight != .Some(0) {
@@ -32,7 +40,9 @@ pub fn buffer_options(s: arc_config.Settings, memory: u64) -> (BufferOptions, Ve
         }
     }
     for w in decimal_settings(s).1 { warnings.push(arc_config.Warning { key: w.key.clone(), value: w.value.clone(), message: w.message.clone() }) }
+    about_fresh_queries(s, mut warnings)
     let options = BufferOptions {
+        early_flushes: s.flag("query.fresh_flush_enabled") && on_local_storage(s),
         max_buffer_size: s.int("ingest.max_buffer_size"), max_buffer_age_ms: s.int("ingest.max_buffer_age_ms"),
         flush_workers: s.int("ingest.flush_workers"), flush_queue_size: s.int("ingest.flush_queue_size"),
         flush_timeout_seconds: s.int("ingest.flush_timeout_seconds"), sort_keys: move sort_keys, max_bytes: held ?? automatic_limit(memory), memory,
@@ -44,6 +54,31 @@ pub fn buffer_options(s: arc_config.Settings, memory: u64) -> (BufferOptions, Ve
         },
     }
     (move options, move warnings)
+}
+
+priv fn on_local_storage(s: arc_config.Settings) -> bool { s.text("storage.backend").trim().lower() == "local" }
+
+/// What an operator should know who lets queries wait for flushes.
+priv fn about_fresh_queries(s: arc_config.Settings, mut warnings: Vec<arc_config.Warning>) {
+    if !s.flag("query.fresh_flush_enabled") { return }
+    let refused = "a query carrying x-arc-freshness: flush is refused with 400"
+    if !on_local_storage(s) {
+        warnings.push(arc_config.Warning { key: "storage.backend", value: s.text("storage.backend"), message: "query.fresh_flush_enabled has no effect on object storage: $refused" })
+    }
+    if s.flag("tiered_storage.enabled") {
+        warnings.push(arc_config.Warning { key: "tiered_storage.enabled", value: "true", message: "query.fresh_flush_enabled has no effect while tiered storage is active (enabled and licensed): $refused" })
+    }
+    let (age, limit) = (s.int("ingest.max_buffer_age_ms"), s.int("query.timeout"))
+    if age > 15000 {
+        warnings.push(arc_config.Warning { key: "ingest.max_buffer_age_ms", value: "$age", message: "ingest.max_buffer_age_ms is above 15000 with query.fresh_flush_enabled = true: a query carrying x-arc-freshness: flush that cannot flush a measurement early (flushed within query.fresh_flush_min_interval_ms, or no spare flush capacity) waits for its age or size flush, at most 30 s, so it can be answered 504 (timeout)" })
+    }
+    if limit > 0 && age / 1000 >= limit {
+        warnings.push(arc_config.Warning { key: "ingest.max_buffer_age_ms", value: "$age", message: "ingest.max_buffer_age_ms ($age) is at or above query.timeout ($limit s) with query.fresh_flush_enabled = true: a query carrying x-arc-freshness: flush that waits for an age flush can time out first (504)" })
+    }
+    let interval = s.int("query.fresh_flush_min_interval_ms")
+    if age > 0 && interval > age {
+        warnings.push(arc_config.Warning { key: "query.fresh_flush_min_interval_ms", value: "$interval", message: "query.fresh_flush_min_interval_ms ($interval) is above ingest.max_buffer_age_ms ($age): on a measurement written continuously the age flush comes first, so a query carrying x-arc-freshness: flush flushes early only a measurement idle for longer than the difference" })
+    }
 }
 
 /// `ingest.decimal_columns` and its defaults. With a wrong setting there are no decimal columns, as in Go Arc.
@@ -68,10 +103,13 @@ priv fn size_limit(key: str, text: str) -> Option<u64> fails { arc_config.Config
     .Some(std.num.max(n, 0).to_u64())
 }
 
-/// Writes lost rows, and files that may or may not be there, to the log.
-pub layer FlushEvents.Log: FlushEvents needs { std.Log } {
+/// Writes lost rows, and files that may or may not be there, to the log, and how long rows waited for their file to the metrics.
+pub layer FlushEvents.Log: FlushEvents needs { std.Log, arc_metrics.Metrics } {
     fn stored(f: StoredFile) {
-        if f.sure { return }
+        if f.sure {
+            arc_metrics.Metrics.observe(.IngestPublishDelay, f.waited_ns)
+            return
+        }
         std.Log.warn("A flush could not confirm a file; it may exist in storage", [.Str("path", f.key), .Uint("rows", f.rows)])
     }
     fn lost(r: LostRows) {
