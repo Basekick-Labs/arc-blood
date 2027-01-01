@@ -1,0 +1,302 @@
+/// Runs each active continuous query by its interval. It needs a license, at the start and for each run.
+/// Go Arc: `internal/scheduler/cq_scheduler.go`.
+namespace lifecycle
+
+/// A shorter interval, also a negative one, counts as this one.
+const SHORTEST_NS: i64 = 10_000_000_000
+/// So many runs at a time. A query that is due while they all go on waits, and its next run covers the time in between.
+const MOST_RUNS: u64 = 8
+const LOOK_FOR_JOBS: std.time.Duration = std.time.Duration { ns: 200_000_000 }
+
+struct QueryJob { id: i64, name: str, interval_ns: u64, due: u64, serial: u64 }
+
+/// A run that goes on, or is about to begin.
+struct QueryRun { id: i64, name: str }
+
+/// `cancel` ends it.
+linear struct Running { id: i64, serial: u64, cancel: server.Cancel }
+
+/// `changing`: somebody reads the queries and then changes the jobs. `trouble` is the last reason why a query did not run.
+linear struct JobTable { jobs: std.BTreeMap<i64, QueryJob>, running: Vec<Running>, trouble: std.BTreeMap<i64, str>, last: u64, started: bool, changing: bool }
+
+fn no_jobs() -> std.sync.Mutex<JobTable> {
+    std.sync.Mutex.new(JobTable { jobs: std.BTreeMap.new(), running: Vec.new_linear(), trouble: std.BTreeMap.new(), last: 0, started: false, changing: false })
+}
+
+fn end_jobs(move jobs: std.sync.Mutex<JobTable>) {
+    let JobTable { running, .. } = std.sync.Mutex.into_inner(move jobs)
+    Vec.drain_with(move running) { move r => end_running(move r) }
+}
+
+fn end_running(move r: Running) {
+    let Running { cancel, .. } = move r
+    cancel.release()
+}
+
+/// Call it once, at the start. Without a license there is no scheduler until the next start.
+pub fn may_schedule_queries() -> bool needs { license.Gate, std.Log } {
+    if license.Gate.allows(.CqScheduler) { return true }
+    std.Log.info("CQ automatic scheduling requires enterprise license")
+    false
+}
+
+/// What has changed in the SQLite file.
+enum Change { Created, One(i64), All }
+
+fn job_interval(text: str) -> Option<u64> { match gocompat.parse_duration(text) { .Some(ns) => .Some(std.num.max(ns, SHORTEST_NS).to_u64()), .None => .None } }
+
+/// Its first run comes one interval from now. An old job of the query is replaced.
+fn JobTable.start(mut t: JobTable, q: ContinuousQuery, now: u64) needs { std.Log } {
+    let _ = t.jobs.remove(q.id)
+    let .Some(interval_ns) = job_interval(q.interval) else {
+        let why = "time: invalid duration ${gocompat.quote(q.interval)}"
+        std.Log.warn("Failed to start CQ job", [.Int("cq_id", q.id), .Str("cq_name", q.name), .Str("error", why)])
+        t.trouble.insert(q.id, why)
+        return
+    }
+    t.last += 1
+    t.jobs.insert(q.id, QueryJob { id: q.id, name: q.name.clone(), interval_ns, due: now.saturating_add(interval_ns), serial: t.last })
+    std.Log.info("Started CQ job", [.Int("cq_id", q.id), .Str("cq_name", q.name), .Str("interval", gocompat.duration(interval_ns.to_i64()))])
+}
+
+/// A query that is due and does not run already. What it has missed comes as one run.
+fn JobTable.take_due(mut t: JobTable, now: u64) -> Option<QueryRun> {
+    let first: Option<QueryJob> = .None
+    for (id, j) in t.jobs.entries_cloned() {
+        if j.due > now || t.is_running(id) { continue }
+        if first is .Some(f) && f.due <= j.due { continue }
+        first = .Some(j.clone())
+    }
+    let .Some(j) = first else { return .None }
+    j.due += ((now - j.due) / j.interval_ns + 1) * j.interval_ns
+    t.running.push_linear(Running { id: j.id, serial: j.serial, cancel: server.Cancel.new() })
+    let run = QueryRun { id: j.id, name: j.name.clone() }
+    t.jobs.insert(j.id, j)
+    .Some(run)
+}
+
+fn JobTable.is_running(t: JobTable, id: i64) -> bool { t.running.view_linear().any({ r => r.id == id }) }
+
+/// Whether the query was changed or deleted since this run began.
+fn JobTable.is_old(t: JobTable, r: Running) -> bool { match t.jobs.get_cloned(r.id) { .Some(j) => j.serial != r.serial, .None => true } }
+
+/// Ends the runs whose query was changed or deleted. One that is noted still publishes its rows.
+fn JobTable.cancel_old(t: JobTable) { for r in t.running.view_linear() { if t.is_old(r) { r.cancel.cancel(.ClientGone) } } }
+
+fn JobTable.has_old(t: JobTable, id: Option<i64>) -> bool { t.running.view_linear().any({ r => (id is .None || id is .Some(one) && one == r.id) && t.is_old(r) }) }
+
+/// The signal of a run, for its task.
+fn JobTable.signal_of(t: JobTable, id: i64) -> server.Cancel {
+    for r in t.running.view_linear() { if r.id == id { return r.cancel.share() } }
+    server.Cancel.new()
+}
+
+fn JobTable.ended(mut t: JobTable, id: i64) {
+    for i in 0..t.running.len_linear() {
+        if t.running.view_linear()[i].id != id { continue }
+        match t.running.try_remove(i) { .Some(r) => end_running(move r), .None => {} }
+        return
+    }
+}
+
+/// Makes the jobs fit the SQLite file that is open. Each change reads it after the one before was applied, so that a query
+/// that was read before it was deleted gets no job. When the file cannot be read, all jobs stay. `.None`, or why not.
+fn change_jobs(jobs: view std.sync.Mutex<JobTable>, change: Change) -> Option<str> needs { sql.Db, std.Log, std.sys.Clock } {
+    while jobs.with({ mut t => std.mem.replace(mut t.changing, true) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+    defer jobs.with { mut t => t.changing = false }
+    let now = std.sys.Clock.now()
+    try {
+        match change {
+            .One(id) => {
+                let found = continuous_query(id)?
+                jobs.with { mut t =>
+                    let _ = t.jobs.remove(id)
+                    let _ = t.trouble.remove(id)
+                    if found is .Some(q) && q.is_active { t.start(q, now) }
+                    t.cancel_old()
+                }
+            }
+            .Created => {
+                let all = active_continuous_queries()?
+                jobs.with { mut t => for q in all {
+                    // One with an interval that cannot be read was told already.
+                    if !t.jobs.contains(q.id) && !t.trouble.contains(q.id) { t.start(q, now) }
+                } }
+            }
+            .All => {
+                let all = active_continuous_queries()?
+                jobs.with { mut t =>
+                    t.jobs = std.BTreeMap.new()
+                    t.trouble = std.BTreeMap.new()
+                    for q in all { t.start(q, now) }
+                    t.cancel_old()
+                    t.started = true
+                }
+            }
+        }
+        return .None
+    } catch { e => {
+        // The query was changed all the same.
+        if change is .One(id) { jobs.with { mut t => for r in t.running.view_linear() { if r.id == id { r.cancel.cancel(.ClientGone) } } } }
+        .Some("$e")
+    } }
+}
+
+/// Waits until no run goes on that began before its query changed. `id` is .None for all queries.
+fn wait_for_old_runs(jobs: view std.sync.Mutex<JobTable>, id: Option<i64>, stop: || -> bool from {}) needs { std.sys.Clock } {
+    while !stop() && jobs.with({ mut t => t.has_old(id) }) { std.sys.Clock.sleep(std.time.millis(10)) }
+}
+
+/// Opens the file that has the queries.
+fn change_jobs_in_file(s: Settings, jobs: view std.sync.Mutex<JobTable>, change: Change) -> Option<str> needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let .Some(path) = s.query_file else { return change_jobs(jobs, change) }
+    if missing_file(path) is .Some(_) { return .Some("the database file is gone; see the log") }
+    try { provide { sql.sqlite.Open(path, readers: 1, busy_ms: BUSY_MS) } { change_jobs(jobs, change) } } catch { e => .Some(std.text.show(e)) }
+}
+
+/// One run, when the license allows it. `.None`, or why it did not succeed.
+pub fn run_scheduled_query(s: Settings, id: i64, name: str, cancel: server.Cancel) -> Option<NoRun>
+    needs { license.Gate, sql.Db, Aggregations, RunSlots, RowSink, compaction.FileLocks, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
+{
+    if !license.Gate.allows(.CqScheduler) {
+        std.Log.warn("Valid enterprise license required, skipping CQ execution", [.Int("cq_id", id), .Str("cq_name", name)])
+        return .None
+    }
+    let done: Result<RunReport, NoRun> = match s.query_file {
+        .None => try run_continuous_query(id, RunRequest { scheduled: true }, "cq-sched-", s.max_sql_length, cancel),
+        .Some(path) => if missing_file(path) is .Some(_) { .Err(NoRun { status: 500, text: "the database file is gone; see the log" }) } else { try {
+            provide { sql.sqlite.Open(path, readers: 1, busy_ms: BUSY_MS) } { try run_continuous_query(id, RunRequest { scheduled: true }, "cq-sched-", s.max_sql_length, cancel) }
+        } catch { e => .Err(NoRun { status: 500, text: "cannot open the database file: ${std.text.show(e)}" }) } },
+    }
+    match done {
+        .Ok(report) => {
+            // The line about its rows is written by the run.
+            if report.execution_id.is_empty() { std.Log.debug("Scheduled CQ: no new window", [.Int("cq_id", id), .Str("cq_name", name)]) }
+            .None
+        }
+        .Err(e) => .Some(e),
+    }
+}
+
+fn run_due_query(s: Settings, jobs: view std.sync.Mutex<JobTable>, r: QueryRun, cancel: server.Cancel)
+    needs { license.Gate, sql.Db, Aggregations, RunSlots, RowSink, compaction.FileLocks, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
+{
+    let .Some(e) = run_scheduled_query(s, r.id, r.name, cancel) else {
+        let _ = jobs.with { mut t => t.trouble.remove(r.id) }
+        return
+    }
+    if cancel.reason() is .Some(_) {
+        std.Log.info("Scheduled CQ execution ended early: the query was changed or deleted, or the server stops", [.Int("cq_id", r.id), .Str("cq_name", r.name)])
+        return
+    }
+    // Refused for now, and the next run covers the window. That can last, so it is told once.
+    let again = jobs.with { mut t => {
+        let same = t.trouble.get_cloned(r.id) is .Some(text) && text == e.text
+        t.trouble.insert(r.id, e.text.clone())
+        same
+    } }
+    if e.status == 503 && again { return }
+    let fields: [std.log.Field] = [.Int("cq_id", r.id), .Str("cq_name", r.name), .Str("error", e.text)]
+    if e.status == 503 { std.Log.warn("Scheduled CQ put off; the next run covers the window", fields) } else { std.Log.error("Scheduled CQ execution failed", fields) }
+}
+
+/// The background task. It ends when its scope is cancelled or `halted` is set, after the runs that go on. They end
+/// early, and one that is noted is published at the next start.
+fn follow_queries(s: Settings, jobs: view std.sync.Mutex<JobTable>, halted: std.sync.Atomic<bool>)
+    needs { license.Gate, sql.Db, Aggregations, RunSlots, RowSink, compaction.FileLocks, compaction.OpenJobs, query.Anchors, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+{
+    if !s.continuous_queries || !s.queries_scheduled { return }
+    let home = std.perf.thread_id()
+    let work: std.sync.Channel<QueryRun> = std.sync.Channel.new(0)
+    defer work.release()
+    let up = std.sync.Atomic.new<u64>(0)
+    let refused = std.sync.Atomic.new<bool>(false)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..MOST_RUNS {
+            tasks.push_linear(fork {
+                // Without a thread for it, `fork` runs it here, where it would never end.
+                if std.perf.thread_id() == home { refused.store(true, .SeqCst) } else {
+                    let _ = up.fetch_add(1, .SeqCst)
+                    while (try work.recv()) is .Ok(run) {
+                        let cancel = jobs.with { mut t => t.signal_of(run.id) }
+                        run_due_query(s, jobs, run, cancel)
+                        cancel.release()
+                        jobs.with { mut t => t.ended(run.id) }
+                    }
+                }
+            })
+        }
+        defer {
+            jobs.with { mut t => for r in t.running.view_linear() { r.cancel.stop() } }
+            work.close()
+            Vec.drain_with(move tasks) { move t => t.join_ok() }
+        }
+        if refused.load(.SeqCst) { std.Log.warn("The system refuses threads for continuous queries; fewer of them run at a time") }
+        give_out_runs(s, jobs, work, up, halted)
+    }
+    std.Log.info("CQ scheduler stopped")
+}
+
+fn give_out_runs(s: Settings, jobs: view std.sync.Mutex<JobTable>, work: view std.sync.Channel<QueryRun>, workers: std.sync.Atomic<u64>, halted: std.sync.Atomic<bool>)
+    needs { sql.Db, compaction.OpenJobs, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+{
+    let told = ""
+    let try_again: u64 = 0
+    let ready = false
+    while (try std.tasks.sleep(LOOK_FOR_JOBS)) is .Ok(_) && !halted.load(.SeqCst) {
+        let now = std.sys.Clock.now()
+        if !jobs.with({ mut t => t.started }) {
+            if now < try_again { continue }
+            if change_jobs_in_file(s, jobs, .All) is .Some(why) {
+                if why != told { std.Log.error("Failed to load active CQs; trying again", [.Str("error", why)]) }
+                told = why
+                try_again = now.saturating_add(SHORTEST_NS.to_u64())
+                continue
+            }
+            std.Log.info("CQ scheduler started", [.Uint("active_cqs", jobs.with({ mut t => t.jobs.len() }))])
+        }
+        // Until the start has settled what an earlier server left.
+        if !ready {
+            if (try compaction.OpenJobs.hidden("$OUTPUT_ROOT/")) is .Err(_) { continue }
+            ready = true
+        }
+        while jobs.with({ mut t => t.running.len_linear() }) < workers.load(.SeqCst) {
+            let .Some(run) = jobs.with({ mut t => t.take_due(now) }) else { break }
+            let _ = work.try_send(move run)
+        }
+    }
+}
+
+@derive(std.Json)
+struct JobStatus { cq_id: i64, cq_name: str, interval: str }
+
+/// The fields are in the order of Go's map. `running` is false until the queries could be read once.
+@derive(std.Json)
+struct QueriesStatus { job_count: u64, jobs: Vec<JobStatus>, license_valid: bool, running: bool }
+
+fn queries_status(jobs: view std.sync.Mutex<JobTable>) -> QueriesStatus needs { license.Gate } {
+    let all: Vec<JobStatus> = jobs.with { mut t => [JobStatus { cq_id: id, cq_name: j.name.clone(), interval: gocompat.duration(j.interval_ns.to_i64()) } for (id, j) in t.jobs.entries_cloned()] }
+    QueriesStatus { job_count: all.len(), jobs: all, license_valid: license.Gate.allows(.CqScheduler), running: jobs.with({ mut t => t.started }) }
+}
+
+@derive(std.Json)
+struct Reloaded { job_count: u64, message: str }
+
+/// Reads all queries again and begins each interval anew. Without a license, or when they cannot be read, the jobs stay.
+fn reload_queries(s: Settings, jobs: view std.sync.Mutex<JobTable>, stop: || -> bool from {}) -> server.Response
+    needs { license.Gate, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
+{
+    if !license.Gate.allows(.CqScheduler) {
+        std.Log.warn("Valid enterprise license required for CQ scheduler reload")
+        return error_answer(403, "CQ scheduler reload refused: cq: the license does not include the CQ scheduler")
+    }
+    if change_jobs_in_file(s, jobs, .All) is .Some(why) {
+        std.Log.error("Failed to reload CQ scheduler", [.Str("error", why)])
+        return error_answer(500, "Failed to reload CQ scheduler: $why")
+    }
+    wait_for_old_runs(jobs, .None, stop)
+    let job_count = jobs.with({ mut t => t.jobs.len() })
+    std.Log.info("CQ scheduler reloaded", [.Uint("job_count", job_count)])
+    json_answer(200, Reloaded { job_count, message: "CQ scheduler reloaded successfully" })
+}
