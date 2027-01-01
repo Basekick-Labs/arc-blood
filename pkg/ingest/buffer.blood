@@ -24,13 +24,15 @@ pub struct BufferOptions {
     pub memory: u64 = 0
     /// Whether [[Buffer.expect]] works. It costs a little for each flush.
     pub early_flushes: bool = false
-    /// From here on the answers of writes come late, so that clients do not send quicker than files are stored. 0 is never.
+    /// When so many bytes wait for a worker, the answers of writes come late, so that clients do not send quicker than files are
+    /// stored. 0 is never.
     pub pace_bytes: u64 = 0
 }
 
-/// `share`: how many workers may store queued rows at a time, and how many aged ones.
+/// `share`: how many workers may store queued rows at a time, and how many aged ones. `ready`: how many full buffers leave for
+/// the queue before a worker is free. The others stay where they are and take more rows: fewer and larger files cost a store less.
 @derive(Copy)
-priv struct Limits { max_rows: u64, age_ns: u64, workers: u64, share: u64, queue: u64, file_ns: i64 }
+priv struct Limits { max_rows: u64, age_ns: u64, workers: u64, share: u64, queue: u64, ready: u64, file_ns: i64 }
 
 const SECOND: i64 = 1_000_000_000
 
@@ -47,6 +49,7 @@ priv fn limits_of(o: BufferOptions, pool: u64) -> Limits {
         workers,
         share: workers - std.num.max(workers / 4, 1),
         queue: queue.to_u64(),
+        ready: std.num.min(queue.to_u64(), std.num.max(workers / 4, 1)),
         file_ns: seconds * SECOND,
     }
 }
@@ -313,6 +316,7 @@ priv struct Task {
     batches: Vec<Batch>
     runs: Vec<Run>
     rows: u64
+    bytes: u64
     cause: Cause
     /// When its first rows came.
     since: u64
@@ -475,6 +479,8 @@ priv struct State {
     handed_swept: u64
     /// When a full buffer last found no room in the queue.
     deferred_at: Option<u64>
+    /// The bytes of the buffers in `full`.
+    full_bytes: u64
     declaring: Declaring
     next_id: u64
     /// Requests that write now, by folded database name.
@@ -519,7 +525,7 @@ priv fn new_state(o: BufferOptions) -> std.sync.Shared<std.sync.Mutex<State>> ne
     let told: std.SecureMap<str, bool> = std.SecureMap.new()?
     let handed: std.SecureMap<str, u64> = std.SecureMap.new()?
     std.sync.Shared.new_mutex(State {
-        expecting: Map.new(), early_running: 0, early: o.early_flushes, handed: move handed, handed_swept: 0, deferred_at: .None,
+        expecting: Map.new(), early_running: 0, early: o.early_flushes, handed: move handed, handed_swept: 0, deferred_at: .None, full_bytes: 0,
         writing: move writing, sealed: move sealed, unclear: move unclear, told: move told,
         buffers: move buffers, due: std.BTreeMap.new(), full: std.BTreeMap.new(), queue: std.VecDeque.new(), over: move over,
         pending: Map.new(), imports: Map.new(), watched: Map.new(), full_told: .None, aging: move aging, waiters: Map.new(), declaring: Declaring {}, next_id: 0, phase: .Open,
@@ -548,12 +554,12 @@ priv fn State.detach(mut s: State, key: str, cause: Cause) -> Option<Task> { s.d
 priv fn State.detach_as(mut s: State, key: str, cause: Cause, early: bool) -> Option<Task> {
     let .Some(b) = s.buffers.remove(key) else { return .None }
     let _ = s.due.remove(b.id)
-    let _ = s.full.remove(b.id)
+    if s.full.remove(b.id).is_some() { s.full_bytes -= b.bytes }
     s.next_id += 1
     s.note_handed(key, s.next_id, b.watchers)
     s.pending.insert(s.next_id, Pending { key: key.clone(), rows: b.rows, since: b.since, bytes: b.bytes, owners: std.mem.take(mut b.owners), folded: std.mem.take(mut b.folded), watchers: std.mem.take(mut b.watchers), early })
     s.stats.buffered_rows -= b.rows
-    .Some(Task { id: s.next_id, key: key.clone(), batches: std.mem.take(mut b.batches), runs: std.mem.take(mut b.runs), rows: b.rows, cause, since: b.since })
+    .Some(Task { id: s.next_id, key: key.clone(), batches: std.mem.take(mut b.batches), runs: std.mem.take(mut b.runs), rows: b.rows, bytes: b.bytes, cause, since: b.since })
 }
 
 /// How long the last flush of a measurement is remembered, and the longest interval between early ones.
@@ -610,7 +616,7 @@ priv fn State.next(mut s: State, l: Limits, now: u64) -> Step {
     if !open || s.queued_running < l.share {
         if s.queue.pop_front() is .Some(t) {
             s.queued_running += 1
-            while s.queue.len() < l.queue && s.full.pop_first() is .Some(f) { s.detach_to_queue(f.1) }
+            while s.queue.len() < l.ready && s.full.first_key_value_cloned() is .Some(f) { s.detach_to_queue(f.1) }
             let roomy = s.over.get_view_str(t.key) is .Some(id) && id == t.id
             if !roomy { return .Run(move t, .None) }
             let _ = s.over.remove(t.key)
@@ -702,7 +708,7 @@ priv fn names_of(key: str) -> (str, str) {
 /// Stores a task's rows and settles it.
 priv fn run_task(state: std.sync.Shared<std.sync.Mutex<State>>, l: Limits, o: BufferOptions, move t: Task)
     needs { FlushStore, Schemas, storage.NameTime, std.sys.Clock, FlushEvents, wal.Wal, std.tasks.Tasks, std.Log } {
-    let Task { id, key, batches, runs, rows, cause, since } = move t
+    let Task { id, key, batches, runs, rows, cause, since, .. } = move t
     let (db, measurement) = names_of(key)
     let out = store(state, l, o, db, measurement, move batches, runs, since)
     if !out.error.is_empty() {
@@ -1012,7 +1018,7 @@ pub shareable service Buffer {
     /// Whether [[Buffer.enter]] would fail with `Full` now. When it is true the request counts as refused, so end it. For
     /// a request that is not read yet; it must still call [[Buffer.enter]] later.
     fn turns_away() -> bool;
-    /// Waits until so little is held that clients may send more, at most until `end` by `std.sync.wait_clock_ns`. True when that is so.
+    /// Waits until so little waits for a worker that clients may send more, at most until `end` by `std.sync.wait_clock_ns`. True when that is so.
     fn await_pace(_end: u64) -> bool { true }
     /// Refuses new requests for the database in any ASCII spelling, waits for those that write, and
     /// stores their rows. On success nothing of the database is in memory or on its way to storage.
@@ -1765,18 +1771,21 @@ priv fn State.accept(mut s: State, l: Limits, key: str, signature: str, bytes: u
     s.stats.buffered_rows += rows
     s.stats.taken_rows += rows
     let full = bufs[at].rows >= l.max_rows
-    let buf_id = bufs[at].id
+    let (buf_id, buf_bytes) = (bufs[at].id, bufs[at].bytes)
     if import is .Some(id) { s.note_import(id, key, rows, unlogged) }
     if full {
         let id = buf_id
-        if s.queue.len() < l.queue {
+        if s.queue.len() < l.ready {
             s.detach_to_queue(key)
             wakes = true
         } else if !s.full.contains(id) {
             s.full.insert(id, key.clone())
-            s.stats.deferred += 1
-            s.deferred_at = .Some(std.sync.wait_clock_ns())
-        }
+            s.full_bytes += buf_bytes
+            if s.queue.len() + s.full.len() > l.queue {
+                s.stats.deferred += 1
+                s.deferred_at = .Some(std.sync.wait_clock_ns())
+            }
+        } else { s.full_bytes += bytes }
     }
     .Taken { wakes }
 }
@@ -1896,13 +1905,18 @@ priv fn is_full(state: std.sync.Shared<std.sync.Mutex<State>>, limit: u64, repor
     full
 }
 
-/// Waits until less is held than `limit`. False when that is not so at `end`.
+/// The bytes that only wait for a worker: full buffers, and what is in the queue. Not the rows that wait for more rows, and not
+/// those that are being stored: nothing can be done about these sooner.
+priv fn State.waiting_bytes(s: State) -> u64 {
+    let n = s.full_bytes
+    for i in 0..s.queue.len() { if s.queue.get(i) is .Some(t) { n += t.bytes } }
+    n
+}
+
+/// Waits until less than `limit` waits for a worker. False when that is not so at `end`.
 priv fn wait_for_pace(state: std.sync.Shared<std.sync.Mutex<State>>, limit: u64, end: u64) -> bool {
     loop {
-        // Rows that wait only for more rows do not get fewer by waiting: then no worker is behind.
-        let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = state.with_mutex { mut s =>
-            if s.stats.held_bytes >= limit && !s.pending.is_empty() { .Some(s.changed.share()) } else { .None }
-        }
+        let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = state.with_mutex { mut s => if s.waiting_bytes() >= limit { .Some(s.changed.share()) } else { .None } }
         let .Some(flag) = move flag else { return true }
         if !wait_flag(move flag, end) { return false }
     }
@@ -2061,7 +2075,7 @@ priv fn State.forget(mut s: State, id: u64) {
 
 /// Whether a buffer may be stored before its time now: others would wait for their flush because of it.
 priv fn State.has_early_room(s: State, l: Limits, max_bytes: u64, now: u64) -> bool {
-    if s.queue.len() >= std.num.max(l.queue / 2, 1) || s.early_running >= std.num.max(l.workers / 4, 1) { return false }
+    if s.queue.len() + s.full.len() >= std.num.max(l.queue / 2, 1) || s.early_running >= std.num.max(l.workers / 4, 1) { return false }
     if s.deferred_at is .Some(at) && now.saturating_sub(at) < std.num.max(l.age_ns, 1_000_000_000) { return false }
     max_bytes == 0 || s.stats.held_bytes < max_bytes / 2
 }
