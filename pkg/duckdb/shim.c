@@ -99,6 +99,7 @@ typedef struct arc_conn {
     uint64_t rows; /* of the chunk that FETCH got */
     uint64_t err;
     int fd[2]; /* readable once a statement is done */
+    bool roll_back; /* before the next user: a transaction can be open */
     bool pooled;
     bool set_apart; /* goes to `apart` instead of `idle` */
     struct arc_conn *next;
@@ -290,9 +291,19 @@ static bool has_inner_semicolon(const char *sql) {
 
 static arc_result *run_prepared(duckdb_prepared_statement st, bool stream, uint64_t *err);
 
+/* After one of these that succeeded no transaction is open that was not open before. */
+static bool opens_nothing(duckdb_prepared_statement st) {
+    switch (duckdb_prepared_statement_type(st)) {
+    case DUCKDB_STATEMENT_TYPE_SELECT:
+    case DUCKDB_STATEMENT_TYPE_SET:
+    case DUCKDB_STATEMENT_TYPE_VARIABLE_SET: return true;
+    default: return false;
+    }
+}
+
 /* Runs one statement, to its end unless it is to `stream`, and refuses more than one. DuckDB itself turns a PIVOT without an
  * IN list into several statements, of which the last one has the result. */
-static arc_result *run(duckdb_connection conn, const char *sql, bool stream, uint64_t *err) {
+static arc_result *run(duckdb_connection conn, const char *sql, bool stream, bool *roll_back, uint64_t *err) {
     duckdb_extracted_statements all = NULL;
     arc_result *r = NULL;
     idx_t n = duckdb_extract_statements(conn, sql, &all);
@@ -309,6 +320,7 @@ static arc_result *run(duckdb_connection conn, const char *sql, bool stream, uin
             if (duckdb_prepare_extracted_statement(conn, all, i, &st) != DuckDBSuccess) {
                 *err = text_new(duckdb_prepare_error(st));
             } else {
+                if (!opens_nothing(st)) *roll_back = true;
                 r = run_prepared(st, stream && i == n - 1, err);
             }
             if (st) duckdb_destroy_prepare(&st);
@@ -403,7 +415,9 @@ static void *conn_main(void *arg) {
         if (c->job == FETCH) rows = stream_next(c->stream, &err);
         else if (c->job == END) stream_end(c->conn, c->stream);
         else if (c->job == KEPT) r = run_kept(c, wanted, sql, &err);
-        else r = run(c->conn, sql, c->job == STREAM, &err);
+        else r = run(c->conn, sql, c->job == STREAM, &c->roll_back, &err);
+        /* A stream that is not read to its end keeps its transaction. */
+        if (err || c->job == STREAM) c->roll_back = true;
         free(sql);
         pthread_mutex_lock(&c->mu);
         c->res = r;
@@ -649,8 +663,10 @@ int32_t arc_duck_take_apart(uint64_t id, uint64_t *out) {
 void arc_duck_release(uint64_t h) {
     arc_conn *c = (arc_conn *)(uintptr_t)h;
     arc_db *db = c->db;
-    /* An open or failed transaction must not reach the next user. Without one this is an error. */
-    if (c->pooled || c->set_apart) duckdb_query(c->conn, "ROLLBACK", NULL);
+    /* An open or failed transaction must not reach the next user. Without one this is an error, which costs DuckDB as
+     * much as a small query. */
+    if (c->roll_back && (c->pooled || c->set_apart)) duckdb_query(c->conn, "ROLLBACK", NULL);
+    c->roll_back = false;
     pthread_mutex_lock(&db->mu);
     bool keep = (c->pooled || c->set_apart) && !db->closing;
     if (keep && c->set_apart) {
