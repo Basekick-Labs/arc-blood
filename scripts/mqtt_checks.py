@@ -440,9 +440,11 @@ def accidents():
     time.sleep(0.3)
     b.c.sendall(message(b"behind it", 1, 2))
     time.sleep(1)
-    s = p.status("b")
+    p.status("b")
+    # Before the close: afterwards the message can be stored at any moment.
+    waited = "behind it" not in p.stored("b")
     a.c.close()
-    ok("a message waits for the room of another and gets it", "behind it" not in p.stored("b") and p.wait(lambda: "behind it" in p.stored("b")), p.lines[-3:])
+    ok("a message waits for the room of another and gets it", waited and p.wait(lambda: "behind it" in p.stored("b")), p.lines[-3:])
 
     # A replaced subscription does not look like a failed one.
     p.lines.clear()
