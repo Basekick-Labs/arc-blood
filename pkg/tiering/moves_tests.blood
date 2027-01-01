@@ -43,6 +43,18 @@ test "a request moves what is old enough, and the rows in arc.db follow the list
         defer hasty.close()
         let early = answer(hasty, true, "")
         assert early.contains(r#""migrated":0,"not_attempted":3,"status":"incomplete","timed_out":true}"#)
+        // A server without a cold store.
+        let none = State.new(Settings { moves: false }, true)
+        defer none.close()
+        assert answer(none, true, r#"{"dry_run":true}"#) == r#"409 {"error":"cold tier is not enabled"}"# && answer(none, true, "") == r#"500 {"error":"Failed to trigger migration"}"#
+        assert answer(none, false, "") == r#"409 {"error":"cold tier is not enabled on this node"}"# && answer(s, true, r#"{"to_tier":"hot"}"#).starts_with("400 ")
+        assert answer(s, false, r#"{"window_hours":8761}"#).starts_with("400 ") && answer(s, false, r#"{"window_hours":-1}"#).starts_with("400 ")
+        // Whoever has no list and may not move does not need the store. A round without permission moves nothing.
+        let off = State.new(Settings { moves: true }, false)
+        defer off.close()
+        assert s.needs_store() && !off.needs_store()
+        scope { s.told_round(false, std.tasks.scope_token()) }
+        assert Cold.listed() == [] && h.with_mutex({ w => w.hot.len() }) == 3
         // Without a license nothing moves, whoever asks.
         on.with({ a => a.store(0, .SeqCst) })
         assert answer(s, true, "").starts_with(r#"503 {"error":"Migration to cold is off on this node""#) && Cold.listed() == []
@@ -50,7 +62,7 @@ test "a request moves what is old enough, and the rows in arc.db follow the list
         assert answer(s, true, "") == r#"200 {"candidates":3,"errors":0,"gone":0,"kept_hot_copies":0,"message":"Migration completed","migrated":3,"not_attempted":0,"status":"completed","timed_out":false}"#
         let objects: Vec<str> = Cold.view("d/m/").files.map({ f => f.object.clone() })
         let want: Vec<str> = ["$o cold m 38 1" for o in objects]
-        assert objects.len() == 3 && rows_now()? == want
+        assert objects.len() == 3 && rows_now()? == want && off.needs_store()
         assert number_of(rows_of("SELECT COUNT(*) FROM tier_migrations WHERE from_tier = 'hot' AND to_tier = 'cold' AND completed_at IS NOT NULL AND error IS NULL", [])?[0].vals[0])? == 3
         // The start check takes none of them for files of Go Arc.
         let traces = go_traces("/arc.db")?
@@ -73,7 +85,9 @@ test "a request moves what is old enough, and the rows in arc.db follow the list
         let changed = try Cold.change(held, "d/m", [], ["2025/01/02/x_daily-abcd1234.parquet"], .Again)
         compaction.FileLocks.release(move held)
         h.with_mutex { mut w => w.denied = "files/d/m.json" }
-        let _ = answer(s, false, "")
+        let blocked = answer(s, false, "")
+        scope { s.end_begun(std.tasks.scope_token()) }
+        assert s.work.untidy.load(.SeqCst) && blocked.contains(r#""errors":1,"#) && blocked.contains(r#""status":"completed_with_errors""#)
         assert changed is .Ok(_) && arc_metrics.Metrics.get(arc_metrics.TIERING_TABLES_NOT_CLEANED_UP) == 1
         h.with_mutex { mut w => w.denied = "nothing?" }
         let _ = answer(s, false, "")
@@ -85,6 +99,12 @@ test "a request moves what is old enough, and the rows in arc.db follow the list
         defer next.close()
         next.write_rows({ => false })
         assert rows_now()?.filter({ r => r.contains("/gone/") }) == ["d/gone/2025/01/02/h_daily.parquet hot gone 1 0"] && rows_now()?.len() == 4
+        scope { s.end_begun(std.tasks.scope_token()) }
+        assert !s.work.untidy.load(.SeqCst)
+        // The store can be taken only while it answers.
+        h.with_mutex { mut w => w.denied = "owner.json" }
+        assert answer(s, false, r#"{"claim_cold_store":true}"#).starts_with("503 ")
+        h.with_mutex { mut w => w.denied = "nothing?" }
         // What is left is ended also without a license.
         on.with({ a => a.store(0, .SeqCst) })
         assert answer(s, false, "") == r#"200 {"cold_synced":0,"errors":0,"manifest_entries_removed":0,"orphans_deleted":0,"orphans_found":0,"status":"completed","window_hours":48}"#
@@ -98,7 +118,10 @@ test "history is kept for its days" {
         let day: i64 = 86_400_000_000_000
         for at in [stored_time(std.time.Timestamp { ns: now - 3 * day }), stored_time(std.time.Timestamp { ns: now - day })] { let _ = sql.exec("INSERT INTO tier_migrations (file_path, database, from_tier, to_tier, started_at) VALUES ('f', 'd', 'hot', 'cold', ?)", [sql.text(at)])? }
         let count = "SELECT COUNT(*) FROM tier_migrations"
-        for (days, left) in [(-1i64, 2i64), (0, 2), (4, 2), (2, 1), (1, 1)] {
+        let _ = sql.exec("INSERT INTO tier_migrations (file_path, database, from_tier, to_tier, started_at) VALUES ('f', 'd', 'hot', 'cold', ?)", [sql.text(stored_time(std.time.Timestamp { ns: now - 100 * day }))])?
+        forget_history(-1, { => false })
+        assert number_of(rows_of(count, [])?[0].vals[0])? == 3
+        for (days, left) in [(0i64, 2i64), (4, 2), (2, 1), (1, 1)] {
             forget_history(days, { => false })
             assert number_of(rows_of(count, [])?[0].vals[0])? == left
         }
@@ -135,8 +158,114 @@ test "while the lists are read nothing is cleaned up, and no copy is written ove
             defer again.close()
             assert answer(again, false, r#"{"claim_cold_store":true}"#).starts_with("503 ")
             again.write_rows({ => false })
+            assert !types_view("d/m").known
         }
         assert copy is .Some(_) && h.with_mutex({ w => w.cold.get_cloned("_arc_tiering/files/d/m.json") }) == copy && rows_now()?.len() == 3
         assert number_of(rows_of("SELECT COUNT(*) FROM tier_files WHERE tier = 'cold'", [])?[0].vals[0])? == 3
+    } }
+}
+
+test "more than one page of history is deleted" {
+    provide { std.sys.Host } { provide { sql.sqlite.Memory, std.sys.Clock.Fixed, std.Log.Null } {
+        migrate()?
+        sql.tx_write(|mut t: sql.Tx| { for _ in 0..1_500 { let _ = t.exec(sql.frag("INSERT INTO tier_migrations (file_path, database, from_tier, to_tier, started_at) VALUES ('f', 'd', 'hot', 'cold', '1960-01-01 00:00:00')"))? } })?
+        forget_history(1, { => false })
+        assert number_of(rows_of("SELECT COUNT(*) FROM tier_migrations", [])?[0].vals[0])? == 0
+    } }
+}
+
+test "settings without a usable number mean the usual one, and have an end" {
+    assert [or_default(n, 100, 1_000) for n in [-5i64, 0, 1, 1_000, 5_000]] == [100, 100, 1, 1_000, 1_000]
+}
+
+/// The first file on its way changes the 1 to a 2, and waits until somebody has answered that with another number.
+priv layer Changing(on: std.sync.Shared<std.sync.Atomic<i64>>): FileColumns needs { FileColumns } {
+    fn of(store: storage.StoreId, key: str) -> Columns fails { storage.Error } {
+        if on.with({ a => a.load(.SeqCst) }) == 1 { on.with({ a => a.store(2, .SeqCst) }) }
+        let end = std.sync.wait_clock_ns() + 20_000_000_000
+        while on.with({ a => a.load(.SeqCst) }) == 2 && std.sync.wait_clock_ns() < end {}
+        FileColumns.of(store, key)?
+    }
+}
+
+test "the policies and the license are asked again before each batch" {
+    for ends in [false, true] {
+        let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+        defer h.release_mutex()
+        let t = std.sync.Shared.new_mutex(Clocks {})
+        defer t.release_mutex()
+        let on = std.sync.Shared.new_atomic<i64>(1)
+        defer on.release_atomic()
+        let step = std.sync.Shared.new_atomic<i64>(1)
+        defer step.release_atomic()
+        provide { std.sys.MemFs(), Machine(t), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, Licensing(on), arc_metrics.Metrics.Live, sql.sqlite.Open("/arc.db", readers: 4, busy_ms: 5000), storage.Storage.Local([]) } { provide { Stores(h), Columned(h), Changing(step), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+            std.sys.Fs.make_dir_all("/none/_arc_tiering/files")?
+            migrate()?
+            assert Cold.load() == ""
+            t.with_mutex { mut c => c.wall = 1_800_000_000_000_000_000 }
+            for f in three(h) { let _ = sql.exec("INSERT INTO tier_files (path, database, measurement, partition_time, tier, size_bytes) VALUES (?, 'd', 'm', '', 'hot', ?)", [sql.text(f.key), .Int(f.size)])? }
+            let s = State.new(Settings { moves: true, batch: 1 }, true)
+            defer s.close()
+            let got = scope {
+                let asked = fork { answer(s, true, "") }
+                let end = std.sync.wait_clock_ns() + 20_000_000_000
+                while step.with({ a => a.load(.SeqCst) }) == 1 && std.sync.wait_clock_ns() < end {}
+                // While the first file is on its way, the policy becomes another one, or the license ends.
+                if ends { on.with({ a => a.store(0, .SeqCst) }) } else { let _ = try sql.exec("INSERT INTO tiering_policies (database, hot_only) VALUES ('d', 1)", []) }
+                step.with({ a => a.store(3, .SeqCst) })
+                asked.join_ok()
+            }
+            let want = if ends { r#""candidates":3,"error":"the license for tiered storage is no longer valid","errors":0,"# } else { r#""candidates":1,"errors":0,"# }
+            assert got.starts_with("200 {$want") && got.contains(r#""migrated":1,"#) && Cold.view("d/m/").files.len() == 1
+        } }
+    }
+}
+
+/// A write of this list has no known outcome yet.
+priv layer Undecided: Cold needs { Cold } {
+    fn list_of(_table: str) -> Option<TableList> { .None }
+    ..
+}
+
+test "rows of a table whose list is undecided stay" {
+    let h: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    defer h.release_mutex()
+    let t = std.sync.Shared.new_mutex(Clocks {})
+    defer t.release_mutex()
+    let on = std.sync.Shared.new_atomic<i64>(1)
+    defer on.release_atomic()
+    provide { std.sys.MemFs(), Machine(t), std.tasks.PoolTasks, std.sys.Random.Live, std.Log.Null, Licensing(on), arc_metrics.Metrics.Live, sql.sqlite.Open("/arc.db", readers: 4, busy_ms: 5000), storage.Storage.Local([]) } { provide { Stores(h), Columned(h), compaction.FileLocks.Live(""), compaction.Readers.None, compaction.OpenJobs.None, Cold.Lists } {
+        std.sys.Fs.make_dir_all("/none/_arc_tiering/files")?
+        migrate()?
+        assert Cold.load() == ""
+        t.with_mutex { mut c => c.wall = 1_800_000_000_000_000_000 }
+        let files = three(h)
+        // A move that an earlier process has begun is begun anew.
+        let before = compaction.FileLocks.hold("d/m/", std.time.millis(0))?
+        let old = Entry { tag: "0123456789abcdef", state: .Copying, size: files[0].size, rows: .None, newest_us: .None, since: 1, schema: .None, refused: .None }
+        let noted = try Cold.change(before, "d/m", [Step { key: files[0].key[4..].clone(), from: .None, to: .Some(old) }], [], .Again)
+        compaction.FileLocks.release(move before)
+        assert noted is .Ok(_)
+        for f in files { let _ = sql.exec("INSERT INTO tier_files (path, database, measurement, partition_time, tier, size_bytes) VALUES (?, 'd', 'm', '', 'hot', ?)", [sql.text(f.key), .Int(f.size)])? }
+        let s = State.new(Settings { moves: true }, true)
+        defer s.close()
+        assert answer(s, true, "").contains(r#""migrated":3"#)
+        provide { Undecided } {
+            let again = State.new(Settings { moves: true }, true)
+            defer again.close()
+            again.write_rows({ => false })
+        }
+        assert number_of(rows_of("SELECT COUNT(*) FROM tier_files WHERE tier = 'cold'", [])?[0].vals[0])? == 3
+        // What an earlier process has begun is no move: it has no row, and its file can move.
+        let .Some(list) = Cold.list_of("d/m") else { fail NotOwner.Later("no list") }
+        let held = compaction.FileLocks.hold("d/m/", std.time.millis(0))?
+        let (_, e) = list.entries.entries_cloned()[0].clone()
+        let begun = try Cold.change(held, "d/m", [Step { key: "2025/01/09/x_daily.parquet", from: .None, to: .Some(Entry { state: .Copying, ..e.clone() }) }], [], .Again)
+        compaction.FileLocks.release(move held)
+        assert begun is .Ok(_)
+        s.write_rows({ => false })
+        assert number_of(rows_of("SELECT COUNT(*) FROM tier_files WHERE tier = 'cold'", [])?[0].vals[0])? == 3
+        let _ = answer(s, false, "")
+        assert Cold.view("d/m/").files.len() == 3 && Cold.list_of("d/m").map({ move l => l.entries.len() }) == .Some(3)
     } }
 }
