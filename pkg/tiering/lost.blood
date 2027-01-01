@@ -9,7 +9,7 @@ struct LostRequest {
     table: str = ""
     /// Begin after this file of the table.
     after: str = ""
-    give_up: Vec<str> = []
+    give_up: Option<Vec<str>> = .None
     /// Bucket and prefix, as the answer to `find` shows them.
     confirm: str = ""
 }
@@ -58,6 +58,9 @@ priv struct GivenUp {
     rows: Option<i64>
     /// The file in the data directory with everything the list knew about them.
     record: str
+    /// Objects that came back at the last moment. No list names them any more.
+    @std.Json(omit_empty)
+    came_back: Option<Vec<str>>
 }
 
 @derive(std.Json)
@@ -78,7 +81,10 @@ priv const FIND_NS: u64 = 300_000_000_000
 /// Below it, by table, what was given up. Nothing reads it: it is for the operator.
 const GIVEN_UP: str = "_arc_tiering/given_up/"
 
-priv const BEFORE_GIVING_UP: str = "Nothing was changed. Before you give a file up: 1. Are bucket and prefix (cold_store) the right ones? 2. If the bucket keeps versions, bring the object back there. 3. If beside has an object with same_size true, copy it in the bucket to the name in object. 4. If an older backup has the file, upload it to that name. Only then name the files in give_up_files"
+/// So many are asked for before the list changes: then little time passes in between, in which somebody could bring one back.
+priv const AT_ONCE: u64 = 20
+
+priv const BEFORE_GIVING_UP: str = "Nothing was changed. Before you give a file up: 1. Are bucket and prefix (cold_store) the right ones, and not an older copy? Does a rule of the bucket delete objects? 2. If the bucket keeps versions, bring the object back there. 3. If beside has an object with same_size true, copy it in the bucket to the name in object. 4. If an older backup has the file, upload it to that name. Only then name the files in give_up_files, and repeat cold_store"
 
 fn State.find_lost(s: State, r: LostRequest, stop: || -> bool from { stop }) -> server.Response needs { Cold, storage.Storage, std.Log, std.sys.Clock } {
     if Cold.names() is .None { return json(503, Said { error: "Lost files cannot be looked for now", message: NOT_KNOWN.clone() }) }
@@ -170,67 +176,102 @@ fn stem_of(key: str) -> str { key[0..key.len() - PARQUET.len()].clone() }
 
 /// Takes lost files out of their lists. Their rows are gone from the answers then, and nothing in the cold store is deleted.
 ///
-/// Each file is asked for in the store right before, and the store has to be this server's: with another bucket or prefix in the
-/// settings every file looks lost.
+/// With another bucket or prefix in the settings every file looks lost, and with an older copy of the bucket many do. So the store has to be
+/// this server's, and the request has to say which one it means.
 fn State.give_up(s: State, r: LostRequest, stop: || -> bool from { stop }) -> server.Response
     needs { Cold, storage.Storage, compaction.FileLocks, sql.Db, std.Log, std.sys.Clock, std.sys.Random } {
-    if r.give_up.len() > MOST_LOST { return failure(400, "give_up_files can name at most $MOST_LOST files") }
-    if Cold.names() is .None { return json(503, Said { error: "No file was given up", message: NOT_KNOWN.clone() }) }
-    let permit = s.work.mover.renew(stop) catch { e => return s.no_store(e) }
-    if !permit.holds() { return json(503, Said { error: "No file was given up", message: "This server has claimed the cold store less than 15 minutes ago. Until then another server can still be using it. Ask again later" }) }
+    let names = r.give_up.clone() ?? []
+    if names.is_empty() { return failure(400, "give_up_files names no file") }
+    if names.len() > MOST_LOST { return failure(400, "give_up_files can name at most $MOST_LOST files") }
+    if r.confirm != cold_root() { return failure(400, "cold_store has to be the same as in the answer to find_lost_files. With the wrong bucket or prefix in the settings every file looks lost") }
+    if Cold.names() is .None { return not_given_up(NOT_KNOWN) }
+    let permit = s.work.mover.renew(stop) catch { e => {
+        tell_no_owner("No lost file can be given up now", e)
+        return not_given_up(e.text())
+    } }
+    if !permit.holds() { return not_given_up(if permit.claimed is .Some(_) { "this server has claimed the cold store less than 15 minutes ago, and another one can still be using it. Ask again later" } else { "asking the cold store took too long. Ask again" }) }
     let out = GaveUp { status: "completed", given_up: [], kept: [], message: "" }
+    let lists: Vec<(str, TableList)> = []
+    for t in Cold.listed() { if names.any({ f => f.starts_with("$t/") }) && Cold.list_of(t) is .Some(l) { lists.push((t.clone(), l.clone())) } }
     let by_table: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
-    let listed = Cold.listed()
-    for f in r.give_up {
+    for f in names {
         // `spoke/database` can be a table itself, and has others below it: the one with the entry counts.
-        let .Some(t) = listed.find({ t => f.starts_with("$t/") && Cold.list_of(t) is .Some(l) && l.entries.contains(f[t.len() + 1..].clone()) }) else {
+        let .Some(t) = lists.find({ x => f.starts_with("${x.0}/") && x.1.entries.contains(f[x.0.len() + 1..].clone()) }) else {
             out.kept.push(StillThere { file: f.clone(), why: "no list has it, or its list cannot be used just now. If it was given up or deleted before, nothing is left to do" })
             continue
         }
-        let files = by_table.get_cloned(t) ?? []
+        let files = by_table.remove(t.0) ?? []
         if !files.contains(f) { files.push(f.clone()) }
-        by_table.insert(t.clone(), files)
+        by_table.insert(t.0.clone(), files)
     }
     for (table, files) in by_table.entries_cloned() {
-        if stop() {
-            for f in files { out.kept.push(StillThere { file: f.clone(), why: "the server is stopping" }) }
-            continue
+        let lost: std.BTreeMap<str, LostOne> = std.BTreeMap.new()
+        match try lost_of(table) {
+            .Ok(l) => for x in l.lost { lost.insert(x.file.clone(), x.clone()) },
+            .Err(why) => {
+                if !why.detail.is_empty() { std.Log.warn("Lost files of a table cannot be looked for", [.Str("table", table), .Str("error", why.detail)]) }
+                keep_all(mut out.kept, files, why.text)
+                continue
+            }
         }
-        match try s.give_up_in(table, files, r.confirm, permit, mut out.kept) {
-            .Ok(.Some(g)) => out.given_up.push(g),
-            .Ok(.None) => {},
-            .Err(why) => for f in files { if !out.kept.any({ k => k.file == f }) { out.kept.push(StillThere { file: f.clone(), why: why.text.clone() }) } },
+        let asked: Vec<LostOne> = []
+        for f in files { if lost.get_cloned(f) is .Some(x) { asked.push(x.clone()) } else { out.kept.push(StillThere { file: f.clone(), why: "its object is in the cold store, or the file does not count there" }) } }
+        let from: u64 = 0
+        while from < asked.len() {
+            let some = asked[from..std.num.min(from + AT_ONCE, asked.len())].to_vec()
+            from += AT_ONCE
+            if stop() {
+                keep_all(mut out.kept, [x.file.clone() for x in some], "the server is stopping")
+                continue
+            }
+            match try s.give_up_some(table, some, permit, mut out.kept) {
+                .Ok(.Some(g)) => out.given_up.push(g),
+                .Ok(.None) => {},
+                .Err(why) => keep_all(mut out.kept, [x.file.clone() for x in some], why.text),
+            }
         }
     }
     if !out.given_up.is_empty() {
-        for g in out.given_up { s.work.mover.note_kept(g.table, 0) }
         // The copies in the cold store still name them.
         s.work.untidy.store(true, .SeqCst)
         s.write_rows(stop)
     }
-    if !out.kept.is_empty() { out.status = "completed_with_errors" }
-    out.message = if out.given_up.is_empty() { "No file was given up" } else { "The rows of these files are gone from all answers. No object was deleted in the cold store; record names the file in the data directory that says what they were" }
+    if !out.kept.is_empty() || out.given_up.any({ g => g.came_back is .Some(_) }) { out.status = "completed_with_errors" }
+    out.message = if out.given_up.is_empty() { "No file was given up" } else { "The rows of these files are gone from all answers. No object was deleted in the cold store for it; record names a file in the data directory that says what they were" }
     json(200, out)
 }
 
-priv fn State.give_up_in(s: State, table: str, files: [str], confirm: str, permit: Permit, mut kept: Vec<StillThere>) -> Option<GivenUp>
+priv fn not_given_up(why: str) -> server.Response { json(503, Said { error: "No file was given up", message: why.clone() }) }
+
+/// All of them that have no reason yet.
+priv fn keep_all(mut kept: Vec<StillThere>, files: [str], why: str) { for f in files { if !kept.any({ k => k.file == f }) { kept.push(StillThere { file: f.clone(), why: why.clone() }) } } }
+
+priv fn State.give_up_some(s: State, table: str, files: [LostOne], permit: Permit, mut kept: Vec<StillThere>) -> Option<GivenUp>
     needs { Cold, storage.Storage, compaction.FileLocks, std.Log, std.sys.Clock, std.sys.Random } fails { NotLooked } {
-    let now = lost_of(table)?
-    if now.files == now.lost.len() && confirm != cold_root() {
-        fail NotLooked { text: "not one file of $table is in the cold store as its list says, so bucket or prefix may be the wrong ones. If they are right, repeat the request with \"cold_store\" as the answer to find_lost_files shows it", detail: "" }
-    }
     let gone: Vec<(str, Entry)> = []
-    for f in files {
-        let .Some(x) = now.lost.find({ x => x.file == f }) else {
-            kept.push(StillThere { file: f.clone(), why: "its object is in the cold store, or the file does not count there" })
-            continue
-        }
-        let object = "$table/${object_of(x.key, x.entry.tag)}"
-        if why_not_lost(object, x.entry.size.to_u64()) is .Some(why) { kept.push(StillThere { file: f.clone(), why }) } else { gone.push((x.key.clone(), x.entry.clone())) }
+    for x in files {
+        if why_not_lost("$table/${object_of(x.key, x.entry.tag)}", x.entry.size.to_u64()) is .Some(why) { kept.push(StillThere { file: x.file.clone(), why }) } else { gone.push((x.key.clone(), x.entry.clone())) }
     }
     if gone.is_empty() { return .None }
     let hold = compaction.FileLocks.hold("$table/", DAY_BUSY) catch { compaction.Busy { .. } | std.tasks.Cancelled {} => fail NotLooked { text: "somebody is working with the files of $table. Ask again", detail: "" } }
-    defer compaction.FileLocks.release(move hold)
+    let done = try s.take_out(hold, table, gone, permit, mut kept)
+    compaction.FileLocks.release(move hold)
+    let .Some(g) = done? else { return .None }
+    // Too late for the list, but the operator has to know.
+    let back: Vec<str> = []
+    for (key, e) in gone {
+        let object = "$table/${object_of(key, e.tag)}"
+        if !kept.any({ k => k.file == "$table/$key" }) && (try storage.Storage.size(.Cold, object)) is .Ok(.Some(n)) && n == e.size.to_u64() { back.push(object) }
+    }
+    if !back.is_empty() {
+        std.Log.error("Objects of files that were just given up are there again. No list names them, so their rows are in no answer", [.Str("table", table), .Str("objects", std.text.join(back, ", "))])
+        g.came_back = .Some(back)
+    }
+    .Some(g)
+}
+
+priv fn State.take_out(s: State, hold: compaction.Hold, table: str, gone: [(str, Entry)], permit: Permit, mut kept: Vec<StillThere>) -> Option<GivenUp>
+    needs { Cold, storage.Storage, std.Log, std.sys.Clock, std.sys.Random } fails { NotLooked } {
     if !permit.holds() { fail NotLooked { text: "asking the cold store took too long. Ask again, with fewer files", detail: "" } }
     let .Some(list) = Cold.list_of(table) else { fail NotLooked { text: "its list cannot be used just now: see the log", detail: "" } }
     let sure: Vec<(str, Entry)> = []
@@ -240,32 +281,35 @@ priv fn State.give_up_in(s: State, table: str, files: [str], confirm: str, permi
             kept.push(StillThere { file: f, why: "its entry has changed meanwhile. Look again" })
             continue
         }
-        match try { let there = storage.Storage.exists(.Hot, f)?; if !there { storage.Storage.sync_removed(.Hot, [f.clone()])? }; there } {
-            // A removal that a power loss takes back would make the file count again.
-            .Err(e) => {
-                std.Log.warn("A lost file is not given up: the hot store does not say for certain that it has no copy", [.Str("file", f), .Str("error", e.text)])
+        match try storage.Storage.exists(.Hot, f) {
+            .Err(x) => {
+                std.Log.warn("A lost file is not given up: the hot store does not say whether it has a copy", [.Str("file", f), .Str("error", x.text)])
                 kept.push(StillThere { file: f, why: "the hot store does not say for certain that it has no copy: see the log" })
             }
             .Ok(true) => {
                 s.work.untidy.store(true, .SeqCst)
-                kept.push(StillThere { file: f, why: "there is a file with this name in the data directory. With the right size it counts again by itself in a moment. Otherwise move it out of the data directory and ask again" })
+                kept.push(StillThere { file: f, why: "there is a file with this name in the data directory. With the right size it counts again after the next clean-up, which a request to reconcile without a body begins. Otherwise move it out of the data directory and ask again" })
             }
             .Ok(false) => sure.push((key.clone(), e.clone())),
         }
     }
     if sure.is_empty() { return .None }
+    // A removal that a power loss takes back would make the file count again.
+    storage.Storage.sync_removed(.Hot, ["$table/${x.0}" for x in sure]) catch { e => {
+        std.Log.warn("Lost files are not given up: it is not known whether the hot store has lost its copies for good", [.Str("table", table), .Str("error", e.text)])
+        fail NotLooked { text: "the hot store does not say for certain that it has no copy: see the log", detail: "" }
+    } }
     let tag = random_tag() catch { e => fail NotLooked { text: text_of_failure(e), detail: "" } }
     let record = "$GIVEN_UP$table/${std.sys.Clock.wall().ns}-$tag.json"
     let about = TableList { waits: .None, entries: std.BTreeMap.new(), drop: [], schemas: list.schemas.clone() }
     for (key, e) in sure { about.entries.insert(key.clone(), e.clone()) }
-    storage.Storage.write(.Hot, record, about.trimmed().encode()) catch { e => {
+    storage.Storage.write(.Hot, record, std.bytes.of_str(record_of(table, about))) catch { e => {
         std.Log.error("Lost files are not given up, because the record of them cannot be written", [.Str("table", table), .Str("error", e.text)])
         fail NotLooked { text: "the record $record cannot be written: see the log", detail: "" }
     } }
     match try Cold.give_up(hold, table, sure) {
         .Err(.Refused(why)) => {
-            // Nothing was given up, so this must not say so. When it stays, the list tells.
-            let _ = try storage.Storage.delete(.Hot, record)
+            if (try storage.Storage.delete(.Hot, record)) is .Err(e) { std.Log.warn("The record of files that were not given up after all cannot be deleted", [.Str("record", record), .Str("error", e.text)]) }
             fail NotLooked { text: why, detail: "" }
         }
         .Err(.Unknown(why)) => {
@@ -277,12 +321,20 @@ priv fn State.give_up_in(s: State, table: str, files: [str], confirm: str, permi
     let rows = rows_of_all([x.1.clone() for x in sure])
     let text = if rows is .Some(n) { "$n" } else { "not known" }
     std.Log.warn("Lost files in cold storage were given up by a request. Their rows are gone", [.Str("table", table), .Int("files", sure.len().to_i64()), .Str("rows", text), .Str("record", record)])
-    .Some(GivenUp { table: table.clone(), files: sure.len(), rows, record })
+    .Some(GivenUp { table: table.clone(), files: sure.len(), rows, record, came_back: .None })
 }
 
-/// Asks for one object, in two ways: a proxy can answer HEAD with a 404 of its own, and only the store names the reason in a GET.
+/// What the record says: the list as it knew these files, and what it is.
+priv fn record_of(table: str, about: TableList) -> str {
+    let note = gocompat.quote(std.bytes.of_str("An operator asked to give these files up, because their objects were missing in the cold store. Only the list of the table says whether that was done. Do not delete anything in the store because of this file."))
+    "{\"note\":$note,\"table\":${gocompat.quote(std.bytes.of_str(table))},\"list\":${about.trimmed().encode()}}"
+}
+
+/// Asks for one object. First whether somebody is uploading it, or an upload that ends in between would be seen by nobody. Then in two ways:
+/// a proxy can answer HEAD with a 404 of its own, and only the store names the reason in a GET.
 priv fn why_not_lost(object: str, size: u64) -> Option<str> needs { storage.Storage, std.Log } {
     let r = try {
+        if storage.Storage.list_staged(.Cold, object)?.any({ u => u.path == object }) { return .Some("there is an open upload to the name of its object. Somebody may be bringing it back: end or abort that upload first") }
         let there = storage.Storage.size(.Cold, object)?
         if there == .Some(size) { return .Some("its object is in the cold store") }
         if there is .None {
@@ -294,8 +346,6 @@ priv fn why_not_lost(object: str, size: u64) -> Option<str> needs { storage.Stor
                 .Err(e) => if e.kind != .ObjectNotFound { fail e.clone() },
             }
         }
-        // It can be the operator who brings the object back. Whoever gave it up now would make that useless.
-        if storage.Storage.list_staged(.Cold, object)?.any({ u => u.path == object }) { return .Some("somebody is uploading its object just now. End or abort that upload first") }
     }
     if r is .Err(e) {
         std.Log.warn("A file is not given up: the cold store does not say for certain that its object is missing", [.Str("object", object), .Str("error", e.text)])
@@ -304,16 +354,19 @@ priv fn why_not_lost(object: str, size: u64) -> Option<str> needs { storage.Stor
     .None
 }
 
+@derive(Copy, Eq, Show)
+enum LastCopy { Yes, No, NoAnswer }
+
 /// Whether `name`, which is to be deleted, may be all that is left of a file that counts: another object of it, while its own is missing or has another
-/// size. Then the operator decides. An error also keeps it.
-fn is_last_copy(l: TableList, table: str, name: str) -> bool needs { storage.Storage } {
+/// size. Then the operator decides. Without an answer nobody knows, and it stays too.
+fn is_last_copy(l: TableList, table: str, name: str) -> LastCopy needs { storage.Storage } {
     // `key.parquet` is `key-tag.parquet` in the store, and has its own name when Go Arc moved it.
     let keys: Vec<str> = [name.clone()]
     if (try name.rfind("-")) is .Ok(at) { keys.push("${name[0..at]}$PARQUET") }
     for key in keys {
         let .Some(e) = l.entries.get_cloned(key) else { continue }
         if e.state != .Cold || !is_object_of(name, stem_of(key)) { continue }
-        match try storage.Storage.size(.Cold, "$table/${object_of(key, e.tag)}") { .Ok(.Some(n)) => if n != e.size.to_u64() { return true }, _ => return true }
+        match try storage.Storage.size(.Cold, "$table/${object_of(key, e.tag)}") { .Ok(.Some(n)) => if n != e.size.to_u64() { return .Yes }, .Ok(.None) => return .Yes, .Err(_) => return .NoAnswer }
     }
-    false
+    .No
 }

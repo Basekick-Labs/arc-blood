@@ -283,7 +283,13 @@ def stops(a):
     assert hits >= 2 and lost >= 1, (hits, lost); return a
 
 def finds(server): status, text = server.ask('POST', '/api/v1/tiering/reconcile', '{"find_lost_files":true}'); assert status == 200, text; return json.loads(text)
-def gives_up(server, name): status, text = server.ask('POST', '/api/v1/tiering/reconcile', json.dumps({'give_up_files': [name]})); return status, text
+def gives_up(server, name):
+    """A server that has just started watches the store first, and answers 503 until then."""
+    end = time.monotonic() + 40
+    while True:
+        status, text = server.ask('POST', '/api/v1/tiering/reconcile', json.dumps({'give_up_files': [name], 'cold_store': 's3://%s/%s/' % (BUCKET, PREFIX)}))
+        if status != 503 or time.monotonic() > end: return status, text
+        time.sleep(0.1)
 
 def loses_files(a):
     """The server must own the store for more than 15 minutes, or never have claimed it, so this comes before `stop`."""
@@ -300,13 +306,17 @@ def loses_files(a):
     put(named, body); assert a.count('gone') == GOOD and finds(a)['lost'] == 0
     status, text = gives_up(a, name); assert status == 200 and not json.loads(text)['given_up'] and a.count('gone') == GOOD, text
     print('ok: a lost file is found, and counts again when its object is brought back', flush=True)
-    remove(named); rest = GOOD[0] - e['rows']; records = a.dir + '/data/_arc_tiering/given_up/m/gone'; kills = {'before': 0, 'after': 0}
-    for round in range(12):
-        t = threading.Thread(target=quiet, args=(lambda: gives_up(a, name),), daemon=True); had = len(os.listdir(records)) if os.path.isdir(records) else 0; t.start()
+    # An object of a file that moved twice is to be deleted. It is the last copy now. With the server off, the list can be written by hand.
+    remove(named); a.stop(); way = a.dir + '/data/_arc_tiering/files/m/gone.json'; l = json.load(open(way)); l['drop'] = [beside[len(path) + len('m/gone/'):]]; json.dump(l, open(way, 'w')); a.start()
+    def kept(): return json.loads(a.ask('GET', '/api/v1/tiering/status')[1])['cold_files']
+    until('the clean-up', lambda: kept().get('kept_for_lost_files') == 1, 40); assert kept()['to_remove'] == 1 and beside[len(path):] in objects()
+    rest = GOOD[0] - e['rows']; records = a.dir + '/data/_arc_tiering/given_up/m/gone'; kills = {'before': 0, 'after': 0}
+    def count_records(): return len([x for x in os.listdir(records) if x.endswith('.json')]) if os.path.isdir(records) else 0
+    for round in range(8):
+        had = count_records(); t = threading.Thread(target=quiet, args=(lambda: gives_up(a, name),), daemon=True); t.start()
         # As soon as the record is there, or a moment later: the list is written right after it.
-        end = time.monotonic() + 20
-        while t.is_alive() and time.monotonic() < end and not (os.path.isdir(records) and len([x for x in os.listdir(records) if x.endswith('.json')]) > had): pass
-        time.sleep(random.choice([0, 0, 0.002, 0.01])); a.end(); t.join(30); a.start()
+        until('the record', lambda: count_records() > had or not t.is_alive(), 60); assert count_records() > had, a.said()[-3000:]
+        time.sleep(random.choice([0, 0, 0.002, 0.01])); a.end(); t.join(60); a.start()
         until('the lists', lambda: a.count('gone')[0] in (503, rest), 30); got = a.count('gone')[0]
         kills['after' if got == rest else 'before'] += 1
         if got == rest: break
@@ -314,10 +324,10 @@ def loses_files(a):
         status, text = gives_up(a, name); assert status == 200 and [(g['files'], g['rows']) for g in json.loads(text)['given_up']] == [(1, e['rows'])], text
     for _ in range(2): assert a.count('gone')[0] == rest and finds(a)['lost'] == 0 and e['key'] not in [x['key'] for x in a.lists()['m/gone']['files']]; a.stop(); a.start(); until('the lists', lambda: a.count('gone')[0] == rest, 30)
     status, text = gives_up(a, name); assert status == 200 and 'no list has it' in text, text
-    last = json.load(open(records + '/' + sorted(os.listdir(records))[-1])); assert [x['key'] for x in last['files']] == [e['key']] and last['files'][0]['rows'] == e['rows'] and last['schemas'], last
+    last = json.load(open(records + '/' + sorted(os.listdir(records))[-1])); last = last['list']; assert [x['key'] for x in last['files']] == [e['key']] and last['files'][0]['rows'] == e['rows'] and last['schemas'], last
     assert oct(os.stat(records + '/' + sorted(os.listdir(records))[-1]).st_mode & 0o777) == '0o600'
-    # No object went for it.
-    a.ask('POST', '/api/v1/tiering/reconcile'); assert beside[len(path):] in objects(); remove(beside)
+    # No object went for it, also not with the clean-up after it.
+    status, text = a.ask('POST', '/api/v1/tiering/reconcile'); assert status == 200 and kept() == {'to_remove': 0}, (status, text, kept()); assert beside[len(path):] in objects(); remove(beside)
     print('ok: a lost file is given up; kills right after the record: %s' % kills, flush=True); return a
 
 def quiet(f):
