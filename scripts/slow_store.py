@@ -61,7 +61,12 @@ def ask(method, path, body=None, headers={}):
     c = http.client.HTTPConnection('127.0.0.1', port, timeout=120); began = time.monotonic()
     try: c.request(method, path, body, headers); r = c.getresponse(); return r.status, r.read().decode(), time.monotonic() - began
     finally: c.close()
-def query(sql): return ask('POST', '/api/v1/query', json.dumps({'sql': sql}), {'content-type': 'application/json'})
+def again(c, method, path, body=None, headers={}):
+    """The same over a connection that stays open: many short ones use up the ports of the machine."""
+    began = time.monotonic(); c.request(method, path, body, headers); r = c.getresponse()
+    return r.status, r.read().decode(), time.monotonic() - began
+JSON = {'content-type': 'application/json'}
+def query(sql): return ask('POST', '/api/v1/query', json.dumps({'sql': sql}), JSON)
 def write(n):
     """500 rows of its own in one of eight tables."""
     return ask('POST', '/api/v1/write/line-protocol', ''.join('t%d,by=writer-%020d v=%di,w=1.5 %d\n' % (n % 8, n, n * 500 + i, 1_700_000_000_000_000_000 + n * 500 + i) for i in range(500)), {'x-arc-database': 'k'})
@@ -90,12 +95,13 @@ took = [write(n) for n in range(8)]; assert all(s == 204 for s, _, _ in took) an
 assert ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
 proxy.open.clear()
 next_row, late = 8, 0
+kept = http.client.HTTPConnection('127.0.0.1', port, timeout=120)
 # Fills the 32 MB, and then more writes wait at once than the server has workers (24 with these settings).
 for turn in range(4):
     threads, got = writers(next_row, WRITERS); next_row += WRITERS
     worst = 0
     while any(t.is_alive() for t in threads):
-        for s, body, t in (ask('GET', '/health'), query('SELECT 1'), ask('GET', '/api/v1/databases/none')): worst = max(worst, t); assert s in (200, 404), (s, body)
+        for s, body, t in (again(kept, 'GET', '/health'), again(kept, 'POST', '/api/v1/query', '{"sql": "SELECT 1"}', JSON), again(kept, 'GET', '/api/v1/databases/none')): worst = max(worst, t); assert s in (200, 404), (s, body)
         time.sleep(0.05)
     for t in threads: t.join()
     assert {s for s, _, _ in got.values()} == {204}, {s: b for s, b, _ in got.values()}
@@ -105,11 +111,13 @@ for turn in range(4):
     # By then all of them meet a full buffer.
     if turn == 3: assert late == WRITERS, late
 threads, got = writers(next_row, 40); next_row += 40
-taken = lambda: json.loads(ask('GET', '/api/v1/write/line-protocol/stats')[1])
+taken = lambda: json.loads(again(kept, 'GET', '/api/v1/write/line-protocol/stats')[1])
 before = time.monotonic()
-while '"total_records_buffered": %d' % (next_row * 500) not in json.dumps(taken()):
+while taken()['stats']['total_records'] < next_row * 500:
     assert time.monotonic() < before + 20, taken()
+    time.sleep(0.05)
 assert len(got) < 40, 'nobody waits'
+kept.close()
 began = time.monotonic(); live.send_signal(signal.SIGTERM)
 for t in threads: t.join()
 print('the stop answered the last after %.2f s' % (time.monotonic() - began)); assert time.monotonic() - began < 3
