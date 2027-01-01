@@ -44,7 +44,7 @@ const MOST_ROUNDS: u64 = 3
 /// What queries are told meanwhile.
 priv const CLOSED: str = "the database is being restored from a backup; try again in a moment"
 /// What everybody is told who needs the files of an exchange that can neither end nor be taken back.
-const RESTART: str = "a restore could not be finished; restart the server, which finishes it"
+const RESTART: str = "a restore could not be finished; restart the server, which finishes it or puts the files from before back"
 
 /// Restores the data of a backup. `room`: how many bytes may be written to the disk of the data. `end`: on the clock of `Clock`; it ends the
 /// tries of an exchange that has begun, but does not undo it.
@@ -58,10 +58,14 @@ pub fn restore_data(db: duckdb.Db, o: RestoreOrder, waits: RestoreWaits, room: |
 {
     check_places() catch { e => fail CannotRestore { text: e.text } };
     let root = local_root()?
+    // Before any other reason: nobody may use the files then.
+    refuse_unended(root) catch { e => fail CannotRestore { text: e.text, restart: e.begun } };
     // The cheap reasons to refuse it, before anything is written.
     let looked = Looked { ours: Map.new(), theirs: Map.new() }
     let held = check_restore(db, o.id, o.mode, { || halt(end) })?.held
-    prepare_swap(root) catch { e => fail CannotRestore { text: e.text, restart: e.begun } };
+    if o.mode == .Merge { std.Log.warn("A merge brings back rows that were deleted since the backup", [.Str("backup_id", o.id)]) }
+    if o.mode != .Replace { std.Log.info("Files that are in the backup and in storage with the same name and size stay as they are; their content is not compared", [.Str("backup_id", o.id)]) }
+    prepare_swap(root) catch { e => { if !e.begun { let _ = try clear_swap(root) }; fail CannotRestore { text: e.text, restart: e.begun } } };
     let s = new_stage(o.id, root)
     let done = try {
         settle_jobs(held.databases, waits, end)?
@@ -77,7 +81,11 @@ pub fn restore_data(db: duckdb.Db, o: RestoreOrder, waits: RestoreWaits, room: |
         got ?? fail CannotRestore { text: "files of these databases were added or replaced again and again while the restore copied its own; try again when less is written" }
     }
     match done {
-        .Ok(r) => r
+        .Ok(r) => {
+            let mode = "${o.mode}"
+            std.Log.info("The data of a backup is restored", [.Str("backup_id", o.id), .Str("mode", mode), .Uint("files_added", r.added), .Uint("files_removed", r.removed), .Uint("files_replaced", r.replaced), .Uint("files_unchanged", r.unchanged), .Uint("bytes", r.bytes)])
+            r
+        }
         .Err(e) => {
             if !e.restart && (try clear_swap(root)) is .Err(left) { std.Log.warn("What a failed restore has copied cannot be removed; the next restore or start tries again", [.Str("error", left.text)]) }
             fail e.clone()
@@ -107,7 +115,7 @@ priv fn places(w: Work) -> Vec<str> {
 
 priv fn take_hold(limit: std.time.Duration, end: u64) -> compaction.Hold needs { compaction.FileLocks, std.sys.Clock } fails { CannotRestore } {
     compaction.FileLocks.hold("", at_most(limit, end)) catch {
-        compaction.Busy { reason, .. } => fail CannotRestore { text: "compaction, a delete or retention did not end in time: $reason" }
+        compaction.Busy { reason, forever, .. } => fail CannotRestore { text: "compaction, a delete or retention did not end in time: $reason", restart: forever }
         std.tasks.Cancelled {} => fail CannotRestore { text: "the server stops" }
     }
 }
@@ -120,13 +128,28 @@ priv fn settle_jobs(databases: Vec<str>, waits: RestoreWaits, end: u64)
     defer compaction.FileLocks.release(move hold)
     compaction.OpenJobs.sync(hold)
     // First this: `sync` tells queries what to read, so what is deleted now nobody reads any more.
-    let found = compaction.recover(compaction.Scope { databases: .Some(databases.clone()) }, { || halt(end) is .Some(_) }) catch { e => fail CannotRestore { text: "the compaction manifests cannot be read: ${e.text}" } }
+    let found = compaction.recover(compaction.Scope { databases: .Some(with_spokes(databases)) }, { || halt(end) is .Some(_) }) catch { e => fail CannotRestore { text: "the compaction manifests cannot be read: ${e.text}" } }
     for f in found {
         let outcome = "${f.outcome}"
         std.Log.info("Before the restore a job was settled that had been cut off", [.Str("manifest", f.manifest), .Str("outcome", outcome)])
     }
     compaction.OpenJobs.sync(hold)
     check_quiet(hold, databases)?
+}
+
+/// With the databases of spokes that have a job which is not finished: `hub/spoke` is below `hub`, and a backup names only that.
+priv fn with_spokes(databases: Vec<str>) -> Vec<str> needs { storage.Storage } {
+    let out = databases.clone()
+    for d in databases {
+        // When it cannot be read, [[check_quiet]] says so.
+        for f in compaction.unfinished_files("$d/") ?? [] {
+            let .Some(t) = table_dir(f) else { continue }
+            let .Ok(cut) = try t.rfind("/") else { continue }
+            let database = t[0..cut].clone()
+            if !out.contains(database) { out.push(database) }
+        }
+    }
+    out
 }
 
 /// Whether every file of these databases counts and nobody is about to add or remove one. Ask with the hold of everything.
@@ -198,6 +221,7 @@ priv fn with_closed_tables(db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held,
     for d in held.databases {
         if compaction.wait_for_queries("$d/", { || halt(end) is .Some(_) }) == .Stopped { fail CannotRestore { text: halt(end) ?? "the server stops" } }
     }
+    if o.mode != .Replace { settle_waiting(held.databases, waits.anchors, end)? }
     let seals: Vec<ingest.Seal> = Vec.new_linear()
     let why: Option<str> = .None
     for d in fold_databases(held.databases) {
@@ -216,6 +240,12 @@ priv fn with_closed_tables(db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held,
     match r { .Ok(v) => v.clone(), .Err(e) => fail e.clone() }
 }
 
+/// Columns that ingest could not write yet would be missing in the anchors that are merged, and are forgotten with [[ingest.Buffer.unseal]].
+priv fn settle_waiting(databases: Vec<str>, wait: std.time.Duration, end: u64) needs { storage.Storage, ingest.Schemas, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { CannotRestore } {
+    let anchors = live_anchors(databases)?
+    settle_anchors(anchors, wait, end) catch { e => fail CannotRestore { text: e.text } };
+}
+
 /// Each database once, however it is spelled, and always in the same order.
 priv fn fold_databases(databases: Vec<str>) -> Vec<str> {
     let out = databases.map { d => ingest.fold_name(d) }
@@ -229,9 +259,8 @@ priv fn exchange_now(db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held, waits
     needs { storage.Storage, duckdb.Native, compaction.OpenJobs, ingest.Schemas, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.tasks.Tasks }
     fails { CannotRestore }
 {
-    // Columns that ingest could not write yet would be missing in the anchors that are merged here.
-    let anchors = live_anchors(held.databases)?
-    settle_anchors(anchors, waits.anchors, end) catch { e => fail CannotRestore { text: e.text } };
+    // Only looks: a sealed database writes no anchor.
+    if o.mode != .Replace { settle_waiting(held.databases, std.time.seconds(0), end)? }
     let w = compare_now(db, held.clone(), o.mode, mut looked, { || halt(end) })?
     if !not_staged(s, w, o.mode).is_empty() { return .None }
     let (extras, gone) = plan_anchors(o.id, w, o.mode)?
@@ -258,7 +287,8 @@ priv fn read_kept(id: str, key: str) -> Vec<u8> needs { storage.Storage } fails 
     storage.Storage.read(STORE, "$id/data/$key") catch { e => fail CannotRestore { text: "$key in the backup cannot be read: ${e.text}" } }
 }
 
-/// Queries read other files of these tables now.
+/// Queries read other files of these tables now. Exports are paused, so nothing is published here: that the old files are gone is noted, and they
+/// are missed until [[Exports.resume]].
 priv fn tell_tables(j: Journal) needs { compaction.OpenJobs } {
     let gone: Map<str, u64> = Map.new()
     for c in j.changes {
@@ -269,6 +299,6 @@ priv fn tell_tables(j: Journal) needs { compaction.OpenJobs } {
     for t in gone.keys_view() {
         let n = gone.get_cloned(t) ?? 0
         compaction.OpenJobs.changed(t)
-        if n > 0 && compaction.OpenJobs.publishes(t) && !compaction.OpenJobs.publish(t, std.time.seconds(0)) { compaction.OpenJobs.removed_unpublished(t, n) }
+        if n > 0 && compaction.OpenJobs.publishes(t) && !compaction.OpenJobs.publish(t, std.time.millis(1)) { compaction.OpenJobs.removed_unpublished(t, n) }
     }
 }
