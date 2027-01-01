@@ -180,16 +180,17 @@ A store call that was given up and still puts its file in place after the replay
 | a flush failed, and the log has its rows | 202, `flush_failed_wal_replay` |
 | a flush failed, and the log does not have `rows_at_risk` of them | 500, `flush_failed_rows_at_risk` |
 | the data is on S3 | 202, `storage_not_confirmable`, after the wait |
-| the numbers of taken and stored rows do not fit together | 202, `not_confirmed` |
+| the buffer took another number of rows than the request counted, which must not happen | 202, `not_confirmed` |
 | only some rows were taken | the usual 400 or 500 with `partial_write` or `write_stopped`; nobody waits |
 | 1,024 wait already | 503, `wait_visible_busy`, `Retry-After: 5`; nothing was written, and other writes go on |
 
 - All but the first and the last have `X-Arc-Visible: false` and the reason in `X-Arc-Visible-Reason`; 202 and 500 say it in the body too. Any other refusal of the write has neither header.
 - **Order**: the header's value and the setting come first. The place among the 1,024 comes after all faults of the body, the names and the permissions, and before the first row is taken.
-- **Counting**: a request has a `Watch`. Each batch is counted for it under the lock that puts it into its buffer, and again when the flush with it has ended. The answer comes when none of its rows is open any more, and then the worst decides: a later flush can be worse than the first that failed. A failed flush does not say which rows it did store, so all its rows without a copy in the log are at risk.
-- **Early flush**: on a local disk each measurement of the write is stored at once, but at most once in `ingest.wait_visible_min_interval_ms`, and within the same limit for early flushes as for fresh queries. Else the write waits for the interval, or for the age or size of the buffer. Many writes share one file.
+- **Counting**: a request has a `Watch`. Each batch is counted for it under the lock that puts it into its buffer, and again when the flush with it has ended. The answer comes when none of its rows is open any more, and then the worst decides: a later flush can be worse than the first that failed. When the time is over or the server stops before that, a failure that is known by then comes before `timeout` and `shutdown`. A failed flush does not say which rows it did store, so all its rows without a copy in the log are at risk.
+- **Early flush**: on a local disk each measurement of the write is stored at once, but at most once in `ingest.wait_visible_min_interval_ms`, and within the same limit for early flushes as for fresh queries. Else the write waits for the interval, or for the age or size of the buffer. Many writes share one file. A write that finds no room for one more early flush asks again when a flush with its rows has ended, or when the interval of another of its measurements is over. So one to a single measurement then waits for the age or size of the buffer, as in Go Arc.
 - **Threads**: a waiting write holds no worker, see "Answering later" in [server.md](server.md). One task answers all of them. Its body, its room under `ingest.max_write_bytes_in_flight` and its decoder's memory are free meanwhile.
 - **Not here**: the reason `future_stamped`. It belongs to `query.file_time_pruning`, which this port does not have: a query finds rows with a time ahead of the clock. Whoever adds such pruning has to add the reason.
+- A write that waits does not hold up the deletion of its database. Its rows can be stored and deleted before it is answered, and then it still gets 204, as in Go Arc.
 - The time of the wait is in `arc_ingest_wait_visible_seconds` and not in the HTTP latency.
 
 ## 5. Flush and Parquet

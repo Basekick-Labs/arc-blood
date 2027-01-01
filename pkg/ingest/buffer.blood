@@ -418,18 +418,18 @@ pub enum Fate {
     Unclear
 }
 
-/// The rows of a [[Watch]]. Every row is in `taken`, and then in `held` until the flush that has it has ended.
+/// The rows of a [[Watch]]. Every row is in `taken`, and in `held` until the flush that has it has ended. Those that
+/// were not in a flush that `failed` are stored then.
 priv struct Watched {
     taken: u64 = 0
     held: u64 = 0
-    stored: u64 = 0
     failed: u64 = 0
     at_risk: u64 = 0
-    /// The buffers that got rows of it: when to try to have them stored before their time. `LATER`: when a flush of this write has ended.
+    /// The buffers that got rows of it: when to try to have them stored before their time. 0: at the next round.
     keys: Map<str, u64>
+    /// There was no room for an early flush, and none of its flushes has ended since.
+    refused: bool = false
 }
-
-priv const LATER: u64 = std.u64.MAX
 
 /// A database that takes no rows. Give it back with [[Buffer.unseal]].
 pub linear struct Seal { priv database: str }
@@ -1060,6 +1060,8 @@ pub shareable service Buffer {
     /// clock. Each is the id of a [[Watch]] and how many rows its request wrote. All rows have to be written before.
     /// `interval_ns`: a measurement is stored before its time for them, at most once in this time; 0 for never.
     fn await_watches(_writes: [(u64, u64)], _interval_ns: u64, _until: u64) -> Vec<(u64, Fate)> { [] }
+    /// What is known to have gone wrong with rows of the write, although others are still on their way. For whoever gives up.
+    fn known_failure(_id: u64) -> Option<Fate> { .None }
     fn end_watch(move w: Watch) { let Watch { .. } = move w }
     /// Refuses new rows and stores the rest. True when nothing was lost since the start. Call it
     /// when no request runs any more, in a scope that is not cancelled: a store on the network
@@ -1279,6 +1281,8 @@ pub layer Buffer.Live(move o: BufferOptions): Buffer
         if move flag is .Some(flag) { let _ = wait_flag(move flag, end) }
         found
     }
+
+    fn known_failure(id: u64) -> Option<Fate> { state.with_mutex { mut s => if s.watched.get_view(id) is .Some(w) { w.failure() } else { .None } } }
 
     fn end_watch(move w: Watch) {
         let Watch { id } = move w
@@ -2087,10 +2091,12 @@ priv fn State.end_watched(mut s: State, x: Owned, failed: bool) {
     let .Some(at) = s.watched.index_of_opt(x.import) else { return }
     s.watched.with_value_mut(at, { mut w =>
         w.held -= x.rows
+        w.refused = false
         // Which rows a failed flush did store is not known by write.
-        if failed { w.failed += x.rows; w.at_risk += x.unlogged } else { w.stored += x.rows }
-        // Its place among the early flushes is free again.
-        for k in w.keys.keys() { if w.keys.get_cloned(k) == .Some(LATER) { w.keys.insert(k.clone(), 0) } }
+        if failed {
+            w.failed += x.rows
+            w.at_risk += x.unlogged
+        }
     })
 }
 
@@ -2099,39 +2105,48 @@ priv fn State.end_watched(mut s: State, x: Owned, failed: bool) {
 priv fn State.fate(s: State, id: u64, written: u64) -> Option<Fate> {
     let .Some(w) = s.watched.get_view(id) else { return .Some(.Unclear) }
     if w.held > 0 { return .None }
-    .Some(if w.at_risk > 0 { .AtRisk { rows: w.at_risk } } else if w.failed > 0 { .InLog } else if w.taken == written && w.stored == w.taken { .Stored } else { .Unclear })
+    .Some(w.failure() ?? (if w.taken == written { Fate.Stored } else { Fate.Unclear }))
 }
 
-/// Has the buffers with rows of the write stored that may be now. How many, and when to try the next one.
+/// The worst that is known by now.
+priv fn Watched.failure(w: Watched) -> Option<Fate> { if w.at_risk > 0 { .Some(.AtRisk { rows: w.at_risk }) } else if w.failed > 0 { .Some(.InLog) } else { .None } }
+
+/// Has the buffers with rows of the write stored that may be now. How many, and when to try the next one. At the first that
+/// finds no room it stops: it goes on when a flush with rows of the write has ended, or when another of its buffers may be stored.
 priv fn State.store_watched(mut s: State, l: Limits, max_bytes: u64, id: u64, interval: u64, now: u64) -> (u64, Option<u64>) {
     let due: Vec<str> = []
     let next: Option<u64> = .None
     if s.watched.get_view(id) is .Some(w) {
-        for (k, at) in w.keys.entries() { if at <= now { due.push(k.clone()) } else if at != LATER { next = .Some(std.num.min(next ?? at, at)) } }
+        let woken = !w.refused
+        for at in w.keys.values() { if at > now { next = .Some(std.num.min(next ?? at, at)) } else if at > 0 { woken = true } }
+        if woken { for (k, at) in w.keys.entries() { if at <= now { due.push(k.clone()) } } }
     }
     let n: u64 = 0
+    let refused = false
     for k in due {
-        let here = if s.buffers.get_view_str(k) is .Some(b) { b.owners.any({ o => o.import == id }) } else { false }
+        // When to try again. `.None`: never.
         let again: Option<u64> = .None
-        if here {
-            let last = s.handed.get_cloned_str(k)
-            if last is .Some(at) && now < std.u64.saturating_add(at, interval) {
-                s.stats.watched_not_due += 1
-                let when = std.u64.saturating_add(at, interval)
-                again = .Some(when)
-                next = .Some(std.num.min(next ?? when, when))
-            } else if s.has_early_room(l, max_bytes, now) {
-                s.early_running += 1
-                s.stats.watched_early += 1
-                if s.detach_as(k, .Queued, true) is .Some(t) { s.queue.push_back(move t) }
-                n += 1
-            } else {
-                s.stats.watched_over_budget += 1
-                again = .Some(LATER)
-            }
+        let last = s.handed.get_cloned_str(k)
+        let when = std.u64.saturating_add(last ?? 0, interval)
+        if refused { again = .Some(0) } else if last.is_some() && now < when {
+            s.stats.watched_not_due += 1
+            again = .Some(when)
+            next = .Some(std.num.min(next ?? when, when))
+        } else if !s.has_early_room(l, max_bytes, now) {
+            s.stats.watched_over_budget += 1
+            refused = true
+            again = .Some(0)
+        } else if s.buffers.get_view_str(k) is .Some(b) && b.owners.any({ o => o.import == id }) {
+            s.early_running += 1
+            s.stats.watched_early += 1
+            if s.detach_as(k, .Queued, true) is .Some(t) { s.queue.push_back(move t) }
+            n += 1
         }
         if s.watched.index_of_opt(id) is .Some(i) {
-            s.watched.with_value_mut(i, { mut w => if again is .Some(at) { w.keys.insert(k.clone(), at) } else { let _ = w.keys.remove(k) } })
+            s.watched.with_value_mut(i, { mut w =>
+                if again is .Some(at) { w.keys.insert(k.clone(), at) } else { let _ = w.keys.remove(k) }
+                w.refused = refused
+            })
         }
     }
     (n, next)
