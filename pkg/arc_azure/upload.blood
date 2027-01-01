@@ -1,13 +1,15 @@
 /// Uploads in blocks, which appear only with their last request, and the end of all that began earlier.
 ///
 /// Azure has no id for an upload and no request that ends one. Whoever commits a list of open blocks makes the object,
-/// and then the store drops all other open blocks of that key. Three rules follow:
+/// and then the store drops all other open blocks of that key. The rules that follow:
 /// - Every try of a block has a new id, and a commit names only blocks that the store has acknowledged, as
 ///   `Uncommitted`. So a commit can work only once, and only while its blocks are open.
 /// - A commit always has a condition: that there is no object, or that it is the version from the beginning.
 /// - To end earlier uploads, one has to commit something. See [[settle]].
+/// - An upload holds a small block of its own from the beginning. Who ends the upload makes the store drop that block, and
+///   then the upload may not go on, also when it had sent nothing else yet.
 ///
-/// An empty object has no block, since Azure may refuse one without content. Its list replaces a void, whose version
+/// An empty object has no block, since Azure refuses one without content. Its list replaces a void, whose version
 /// exists only once. So this commit too can work only once.
 namespace arc_azure
 
@@ -26,15 +28,47 @@ pub struct Upload {
     used: u64 = 0
     /// Whether the last request can have been sent.
     sent: bool = false
+    /// The id of the block that must still be open at the end, or "".
+    hold: str = ""
 }
 
 pub const MAX_BLOCKS: u64 = 50_000
 
-/// For a block, which can be large.
-priv const BLOCK: http.ClientTimeout = store_http.TIMEOUT
+/// A large block can take long. A small one may not, or a store that is silent would hold up whoever only wants to clean up.
+priv fn limits_of(bytes: u64) -> http.ClientTimeout { if bytes > 1_048_576 { store_http.TIMEOUT } else { store_http.SMALL } }
 
-/// `mark` must be 32 random characters of a hexadecimal number. This looks at the store and changes nothing.
-pub fn begin(a: Access, key: str, content_type: str, mark: str) -> Upload needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
+/// `mark` must be 32 random characters of a hexadecimal number. This looks at the store and leaves a small block there.
+pub fn begin(a: Access, key: str, content_type: str, mark: str) -> Upload needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { store_http.Failure } {
+    let u = begin_loose(a, key, content_type, mark)?
+    // An empty object is made of it, over a mark object.
+    u.hold = match move (try u.send_block(a, void_content(key)?)) {
+        .Ok(id) => id
+        .Err(f) => {
+            if f.code != OTHER_LENGTH { fail f }
+            clear_others(a, key)?
+            let used = u.used
+            u = begin_loose(a, key, content_type, mark)?
+            u.used = used
+            u.send_block(a, void_content(key)?)?
+        }
+    }
+    u
+}
+
+/// Another program left open blocks with ids of another length at the key. No block of ours can get there until they are
+/// ended, and Azure keeps them for a week.
+priv const OTHER_LENGTH: str = "InvalidBlobOrBlock"
+
+/// Ends the uploads to the key when some of their blocks are in the way of ours. It looks first, because somebody else can
+/// have done it and have begun an upload since.
+priv fn clear_others(a: Access, key: str) needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { store_http.Failure } {
+    for id in blocks_of(a, key)?.open {
+        if decoded(id)?.len() != ID_LEN { return settle(a, key)? }
+    }
+}
+
+/// For an upload that goes to its end at once. Nobody can end it before its first block.
+fn begin_loose(a: Access, key: str, content_type: str, mark: str) -> Upload needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
     // The ids of the blocks are made of it. All of an object must have the same length.
     if mark.len() != 32 { fail store_http.Failure { what: .BadAnswer, message: "an upload needs a mark of 32 characters" } }
     let over = match see(a, key)? { .Some(s) => s.head.etag.clone(), .None => "" }
@@ -52,18 +86,23 @@ fn harmless(f: store_http.Failure) -> store_http.Failure {
 /// In base64, as Azure wants it. Different for each block and each try.
 priv fn block_id(mark: str, n: u64) -> str { std.enc.base64_str(std.bytes.of_str("$mark${10_000_000 + n}"), .Standard) }
 
-/// Sends the next block, unless `body` is empty. After a failure it can be sent again. The code `InvalidBlobOrBlock` says that somebody left open
-/// blocks with ids of another length at the key; [[settle]] ends them.
+/// Sends the next block, unless `body` is empty. After a failure it can be sent again. For [[OTHER_LENGTH]] see [[settle]].
 pub fn Upload.push(mut u: Upload, a: Access, body: [u8]) needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
     if body.is_empty() { return }
     if u.ids.len() == MAX_BLOCKS { fail store_http.Failure { what: .BadAnswer, message: "the object has more than $MAX_BLOCKS blocks" } }
+    let id = u.send_block(a, body)?
+    u.ids.push(id)
+}
+
+/// The id of the block that the store has acknowledged.
+priv fn Upload.send_block(mut u: Upload, a: Access, body: [u8]) -> str needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
     let (path, mark, n) = (object_path(a, u.key)?, u.mark.clone(), u.used)
     u.used += store_http.TRIES
     let r = store_http.send(way(a), { at, failed =>
         request(a, Call { method: "PUT", path: path.clone(), query: [("comp", "block"), ("blockid", block_id(mark, n + failed))], length: body.len() }, body, at)
-    }, store_http.MAX_ANSWER, BLOCK) catch { f => fail harmless(f) }
+    }, store_http.MAX_ANSWER, limits_of(body.len())) catch { f => fail harmless(f) }
     if r.status != 201 || !from_azure(r.headers) { fail strange(r.status, r.headers, false) }
-    u.ids.push(block_id(mark, n + r.failed))
+    block_id(mark, n + r.failed)
 }
 
 /// Whether no block is stored yet.
@@ -83,6 +122,12 @@ pub fn Upload.is_empty(u: Upload) -> bool { u.ids.is_empty() }
 pub fn Upload.complete(mut u: Upload, a: Access, alone: bool) needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { store_http.Failure } {
     let before = u.sent
     let why = match move (try u.finish(a)) { .Ok(_) => return, .Err(f) => f }
+    u.resolve(a, why, before, alone)?
+}
+
+/// What a failure of [[Upload.finish]] means. Returns when the object is stored all the same.
+priv fn Upload.resolve(u: Upload, a: Access, failure: store_http.Failure, before: bool, alone: bool) needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { store_http.Failure } {
+    let why = failure.clone()
     if is_changed(why) { why.code = CHANGED.clone() }
     // A copy of a request that was refused can work later: once a lease ends or a right is given, or when the object of
     // somebody else is gone.
@@ -96,7 +141,7 @@ pub fn Upload.complete(mut u: Upload, a: Access, alone: bool) needs { http.Clien
     if !open { fail why }
     // From here on the last request cannot work any more.
     match move (try see(a, u.key)) {
-        .Ok(.Some(s)) => if s.head.mark == u.mark { return }
+        .Ok(.Some(s)) => if s.head.mark == u.mark && !s.void { return }
         .Ok(.None) => {}
         .Err(_) => {
             why.unsure = true
@@ -109,7 +154,14 @@ pub fn Upload.complete(mut u: Upload, a: Access, alone: bool) needs { http.Clien
 
 /// The last request. For an empty object at a key without one, a void is made before.
 priv fn Upload.finish(mut u: Upload, a: Access) needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { store_http.Failure } {
-    let over = if u.ids.is_empty() && u.over.is_empty() { void_at(a, u.key) catch { f => fail harmless(f) } } else { u.over.clone() }
+    // Every block was sent before this look. So whoever ends the upload after it, ends those too.
+    if !u.hold.is_empty() {
+        let blocks = blocks_of(a, u.key) catch { f => fail harmless(f) }
+        if !blocks.open.contains(u.hold) { fail changed() }
+    }
+    let over = if u.ids.is_empty() && u.over.is_empty() {
+        match move (if u.hold.is_empty() { try void_at(a, u.key) } else { try u.void_of_hold(a) }) { .Ok(v) => v, .Err(f) => fail harmless(f) }
+    } else { u.over.clone() }
     let headers: Vec<(str, str)> = [("x-ms-blob-content-type", u.content_type.clone()), ("x-ms-meta-$UPLOAD_MARK", u.mark.clone()), condition(over)]
     u.sent = true
     let _ = commit(a, u.key, "Uncommitted", u.ids, headers)?
@@ -132,12 +184,28 @@ fn void_at(a: Access, key: str) -> str needs { http.Client, std.sys.Clock, std.s
 /// Somebody else was faster.
 pub const CHANGED: str = "ObjectChanged"
 
-priv fn changed() -> store_http.Failure { store_http.Failure { what: .Refused, status: 409, code: CHANGED.clone(), message: "somebody else wrote to the key" } }
+priv fn changed() -> store_http.Failure { store_http.Failure { what: .Refused, status: 409, code: CHANGED.clone(), message: "somebody else wrote to the key, or ended its uploads" } }
 
 /// Whether the store refused because of the condition, or because the blocks are gone.
 priv fn is_changed(f: store_http.Failure) -> bool { f.what == .Refused && (f.code == "BlobAlreadyExists" || f.code == "ConditionNotMet" || f.code == MISSING || f.code == "InvalidBlockList") }
 
 fn condition(etag: str) -> (str, str) { if etag.is_empty() { ("if-none-match", "*") } else { ("if-match", etag.clone()) } }
+
+priv fn void_content(key: str) -> Vec<u8> fails { store_http.Failure } { if key.ends_with(".parquet") { decoded(NO_ROWS)? } else { std.bytes.of_str("-") } }
+
+/// The version of a mark object made of the upload's own block, where nothing is. Once somebody has ended the upload, that
+/// block is gone and this fails, so an empty object cannot appear after that.
+priv fn Upload.void_of_hold(u: Upload, a: Access) -> str needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
+    match move (try commit(a, u.key, "Uncommitted", [u.hold.clone()], [("x-ms-meta-$VOID_MARK", "1"), ("x-ms-meta-$UPLOAD_MARK", u.mark.clone()), condition("")])) {
+        .Ok(v) => v
+        .Err(f) => {
+            if !is_changed(f) { fail f }
+            // An earlier try can have made it, and its answer was lost.
+            if see(a, u.key)? is .Some(s) && s.void && s.head.mark == u.mark { return s.head.etag.clone() }
+            fail changed()
+        }
+    }
+}
 
 /// Returns the new version.
 fn commit(a: Access, key: str, kind: str, ids: [str], headers: Vec<(str, str)>) -> str needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
@@ -156,9 +224,16 @@ fn commit(a: Access, key: str, kind: str, ids: [str], headers: Vec<(str, str)>) 
 /// For a list of many blocks.
 priv const COMMIT: http.ClientTimeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 60_000, total_ms: 60_000, idle_ms: 15_000 }
 
-/// Ends the upload, and with it all others to the key, as [[settle]] does. It must not be completed afterwards.
+/// Ends the upload, and with it all others to the key, as [[settle]] does. It must not be completed afterwards. Where an
+/// object is there, the blocks stay until the store drops them, and the object keeps its version.
 pub fn Upload.abort(u: Upload, a: Access) needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { store_http.Failure } {
-    if u.used > 0 || u.sent { settle(a, u.key)? }
+    if u.used == 0 && !u.sent { return }
+    if !u.sent {
+        // Without its last request, nothing of it can appear. When somebody has ended it, other uploads can run by now.
+        if !u.hold.is_empty() && !blocks_of(a, u.key)?.open.contains(u.hold) { return }
+        if head(a, u.key)? is .Some(_) { return }
+    }
+    settle(a, u.key)?
 }
 
 /// Ends every upload to `key` that began earlier, so that none of them can appear any more, and what [[head]] says next is
@@ -206,8 +281,7 @@ priv fn settle_once(a: Access, key: str) -> bool needs { http.Client, std.sys.Cl
 
 /// Returns the version of the void, or `None` when the key is not as `etag` says.
 fn make_void(a: Access, key: str, etag: str, mut blocks: Blocks) -> Option<str> needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { store_http.Failure } {
-    let content = if key.ends_with(".parquet") { decoded(NO_ROWS)? } else { std.bytes.of_str("-") }
-    let .Some(id) = stage(a, key, content, mut blocks)? else { return .None }
+    let .Some(id) = stage(a, key, void_content(key)?, mut blocks)? else { return .None }
     match move (try commit(a, key, "Uncommitted", [id], [("x-ms-meta-$VOID_MARK", "1"), condition(etag)])) {
         .Ok(v) => .Some(v)
         .Err(f) => if is_changed(f) { .None } else { fail f }
@@ -269,8 +343,8 @@ priv fn stage(a: Access, key: str, body: [u8], mut blocks: Blocks) -> Option<str
     let path = object_path(a, key)?
     let r = store_http.send(way(a), { at, failed =>
         request(a, Call { method: "PUT", path: path.clone(), query: [("comp", "block"), ("blockid", ids[failed].clone())], length: body.len() }, body, at)
-    }, store_http.MAX_ANSWER, BLOCK) catch { f => {
-        if f.code == "InvalidBlobOrBlock" { return .None }
+    }, store_http.MAX_ANSWER, limits_of(body.len())) catch { f => {
+        if f.code == OTHER_LENGTH { return .None }
         fail harmless(f)
     } }
     if r.status != 201 || !from_azure(r.headers) { fail strange(r.status, r.headers, false) }
@@ -324,3 +398,50 @@ fn blocks_of(a: Access, key: str) -> Blocks needs { http.Client, std.sys.Clock, 
     }
     read_blocks(r.body) catch { e => fail store_http.Failure { what: .BadAnswer, status: r.status, message: store_http.hide(e.why, way(a).secrets) } }
 }
+
+/// Writes over whatever is there. When somebody else writes meanwhile, it begins again over that, so that the last one
+/// stays. It leaves the object of the other as it is: a new version would only make the next writer fail.
+pub fn put(a: Access, key: str, body: [u8], content_type: str, mark: str) needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { store_http.Failure } {
+    let (used, doubt, cleared) = (0u64, false, false)
+    for _ in 0u64..MAX_ROUNDS {
+        let u = begin_loose(a, key, content_type, mark) catch { f => fail doubted(f, doubt) }
+        u.used = used
+        let sent = try u.push_all(a, body)
+        used = u.used
+        if sent is .Err(f) {
+            if cleared || f.code != OTHER_LENGTH { fail doubted(f, doubt) }
+            // Nothing of this round was sent.
+            clear_others(a, key) catch { e => fail doubted(harmless(e), doubt) }
+            cleared = true
+            continue
+        }
+        let why = match move (try u.finish(a)) { .Ok(_) => return, .Err(f) => f }
+        // From now on it can have been stored for a moment, also when this round ends in another way.
+        if !is_changed(why) && why.code != CHANGED || why.unsure {
+            match move (try u.resolve(a, why, doubt, false)) {
+                .Ok(_) => return
+                .Err(f) => if f.code != CHANGED { fail doubted(f, doubt) }
+            }
+        }
+        doubt = true
+    }
+    fail doubted(restless(), true)
+}
+
+priv fn Upload.push_all(mut u: Upload, a: Access, body: [u8]) needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { store_http.Failure } {
+    let at: u64 = 0
+    while at < body.len() {
+        let end = std.num.min(body.len(), at + PUT_BLOCK)
+        u.push(a, body[at..end])?
+        at = end
+    }
+}
+
+priv fn doubted(f: store_http.Failure, doubt: bool) -> store_http.Failure {
+    let out = f.clone()
+    out.unsure = f.unsure || doubt
+    out
+}
+
+/// How much of an object that is in memory goes into one block.
+priv const PUT_BLOCK: u64 = 16_777_216
