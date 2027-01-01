@@ -173,6 +173,98 @@ test "a schema file that is gone when the query starts: then all files tell the 
     }
 }
 
+test "only the directories of the times are read, and that gives the files that the whole list gives" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let places: Vec<str> = []
+        // Two hours and the file of a whole day, around the ends of a day, a month and a year, before 1970 and far ahead.
+        for day in ["1901/03/01", "1969/12/31", "1970/01/01", "2023/12/31", "2024/01/01", "2024/02/28", "2024/02/29", "2024/03/01", "2024/03/02", "9999/12/31"] {
+            for rest in ["/00/a.parquet", "/23/a.parquet", "/day.parquet"] { places.push("$day$rest") }
+        }
+        // Places that stand for no time, and some below those that do.
+        for odd in ["a.parquet", "2024/a.parquet", "2024/02/a.parquet", "2024/02/30/00/a.parquet", "2024/13/01/00/a.parquet", "2024/2/01/00/a.parquet", "other/2024/01/01/00/a.parquet", "0000/01/01/00/a.parquet",
+            "2024/02/29/24/a.parquet", "2024/02/29/x/a.parquet", "2024/02/29/05/x/a.parquet", "2024/02/29/05/06/07/a.parquet", "2024/02/29/05/notes.txt", "2024/02/29/05/.hidden.parquet", "2024/02/29/.x/a.parquet", ".x/a.parquet", "x.part/a.parquet"] { places.push(odd.clone()) }
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: d.clone() }]) } {
+            for place in places {
+                let path = "$d/db/cpu/$place"
+                std.sys.Fs.make_dir_all(path[0..(path.rfind("/") ?? 0)].clone())?
+                std.sys.Fs.write(path, [])?
+            }
+            let prefix = "db/cpu/"
+            let all = storage.Storage.list_keys(.Hot, prefix)?
+            assert all.len() == places.len() - 1
+            let ends: Vec<Option<i64>> = [.None, .Some(std.i64.MIN), .Some(std.i64.MAX)]
+            // Around the ends of hours and days, each once.
+            for place in ["1969/12/31/23/a", "1970/01/01/00/a", "2023/12/31/a", "2024/02/29/23/a", "2024/03/01/a", "9999/12/31/23/a"] {
+                let .Some((from, to)) = hours_of(place) else { continue }
+                for x in [from, from + 1, to - 1, to] { if !ends.contains(.Some(x)) { ends.push(.Some(x)) } }
+            }
+            let (fewer, wrong) = (0u64, 0u64)
+            for from in ends { for to in ends {
+                let t = Times { from, to }
+                let refused: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+                let some = storage.Storage.list_keys_in(.Hot, prefix, { dir =>
+                    let enter = may_enter(dir, prefix, t)
+                    if !enter { let _ = refused.fetch_add(1, .AcqRel) }
+                    enter
+                })?
+                if refused.load(.Acquire) > 0 { fewer += 1 }
+                if some != [key.clone() for key in all if may_hold(key, prefix, t)] { wrong += 1 }
+            } }
+            assert wrong == 0 && fewer > 300
+            // A link in place of the table is not followed, here as there.
+            std.sys.Fs.symlink("$d/db/cpu", "$d/db/link")?
+            assert storage.Storage.list_keys_in(.Hot, "db/link/", { _ => true })? == storage.Storage.list_keys(.Hot, "db/link/")? && !storage.Storage.list_keys(.Hot, "db/link/")?.any({ key => key.ends_with(".parquet") })
+            // What is refused is not read: nobody notices that this day cannot be.
+            std.sys.Fs.create_dir_mode("$d/db/cpu/2024/02/03", 0)?
+            assert (try storage.Storage.list_keys(.Hot, prefix)) is .Err(_)
+            let late = Times { from: .Some(1_709_251_200_000_000), to: .None }
+            assert storage.Storage.list_keys_in(.Hot, prefix, { dir => may_enter(dir, prefix, late) })?.contains("db/cpu/2024/03/01/23/a.parquet")
+        }
+    }
+}
+
+/// The rows of `cpu` under `where`, with the whole way of a query.
+priv fn rows_in(dir: str, db: duckdb.Db, where: str) -> str needs { duckdb.Native, Tracking, license.Gate, std.sys.Poll, std.sys.Clock, storage.Storage, compaction.OpenJobs, compaction.Readers, std.Log } { sum_of(dir, db, "cpu WHERE $where") }
+
+test "a query reads no directory outside its times, and all of them when none of its files counts" {
+    provide { std.sys.Host, std.Log.Null, duckdb.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        put(d, db, "default/cpu/2024/01/02/03/a.parquet", "SELECT 1 AS v, TIMESTAMP '2024-01-02 03:30:00' AS time")?
+        put(d, db, "default/cpu/2024/01/02/04/a.parquet", "SELECT 10 AS v, TIMESTAMP '2024-01-02 04:30:00' AS time")?
+        // Below an hour and a day, where Arc writes nothing: the directory above tells the times.
+        put(d, db, "default/cpu/2024/01/02/04/other/a.parquet", "SELECT 100 AS v, TIMESTAMP '2024-01-02 03:31:00' AS time")?
+        put(d, db, "default/cpu/2024/01/03/other/a.parquet", "SELECT 1000 AS v, TIMESTAMP '2024-01-02 03:32:00' AS time")?
+        put(d, db, "default/cpu/2024/01/a.parquet", "SELECT 10000 AS v, TIMESTAMP '2024-01-02 03:33:00' AS time")?
+        put(d, db, "_schema/default/cpu.parquet", "SELECT 1 AS v, NULL::TIMESTAMP AS time LIMIT 0")?
+        provide { storage.Storage.Local([storage.LocalStore { id: .Hot, path: "$d/data" }]), Tracking.Off, NoLicense, compaction.Readers.Live(std.time.seconds(300)) } {
+            let hour = "time >= '2024-01-02 03:00:00' AND time < '2024-01-02 04:00:00'"
+            provide { Jobs([quiet()], []) } {
+                assert rows_in(d, db, hour) == answer_with(10001)
+                assert rows_in(d, db, "time < '2024-01-02 04:00:00'") == answer_with(11101)
+            }
+            // The only file of the hour is about to go: then the other files say which columns there are, and the answer is a row.
+            std.sys.Fs.remove("$d/data/default/cpu/2024/01/a.parquet")?
+            provide { Jobs([compaction.OpenView { excluded: ["default/cpu/2024/01/02/03/a.parquet"], changes: 0 }], []) } {
+                let r = rows_in(d, db, "$hour AND v < 50")
+                assert r == "\"columns\":[\"s\"],\"types\":[\"int32\"],\"data\":[[null]],\"row_count\":1"
+            }
+            // Nobody can read this day, so a query that looks into it fails.
+            std.sys.Fs.create_dir_mode("$d/data/default/cpu/2024/01/05", 0)?
+            provide { Jobs([quiet()], []) } {
+                assert rows_in(d, db, hour) == answer_with(1)
+                assert rows_in(d, db, "v > 0") != answer_with(1111)
+            }
+        }
+    }
+}
+
 test "only an error of the statement itself lets a delete take all files" {
     for text in ["Binder Error: x", "Parser Error: x", "Conversion Error: x", "Catalog Error: x", "Invalid Input Error: x"] { assert is_of_statement(duckdb.Error.of(text.clone()).kind) }
     for text in ["Out of Memory Error: x", "IO Error: x", "INTERNAL Error: x", "FATAL Error: x", "INTERRUPT Error: x", "Connection Error: x"] { assert !is_of_statement(duckdb.Error.of(text.clone()).kind) }

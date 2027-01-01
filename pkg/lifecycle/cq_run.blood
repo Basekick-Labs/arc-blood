@@ -57,6 +57,8 @@ pub shareable service RunSlots {
     fn pause(limit: std.time.Duration) -> bool
     /// Only after a [[RunSlots.pause]] that gave true.
     fn resume()
+    /// Nobody gets a slot, maybe until the server is started again. Nobody should wait for that with a worker of the server.
+    fn paused() -> bool
 }
 
 struct Slots { taken: Map<i64, bool>, paused: bool }
@@ -65,6 +67,7 @@ pub layer RunSlots.Live: RunSlots needs { std.sys.Clock, std.tasks.Tasks } {
     let busy: std.sync.Shared<std.sync.Mutex<Slots>> = no_runs()
     defer end_runs(move busy)
     fn take(id: i64) -> bool { busy.with_mutex { mut m => if m.paused || m.taken.contains(id) { false } else { m.taken.insert(id, true); true } } }
+    fn paused() -> bool { busy.with_mutex { mut m => m.paused } }
     fn give(id: i64) { busy.with_mutex { mut m => { let _ = m.taken.remove(id) } } }
     fn pause(limit: std.time.Duration) -> bool {
         if busy.with_mutex({ mut m => std.mem.replace(mut m.paused, true) }) { return false }
@@ -91,7 +94,9 @@ priv fn end_runs(move busy: std.sync.Shared<std.sync.Mutex<Slots>>) { busy.relea
 pub struct RunRequest { pub start: Option<str> = .None, pub end: Option<str> = .None, pub dry_run: bool = false, pub scheduled: bool = false }
 
 /// A run that did not succeed, as the answer to its client.
-pub struct NoRun { pub status: u16, pub text: str, pub retry: Retry = Retry {} }
+///
+/// `paused`: for the time of a restore, so that it is worth another try soon.
+pub struct NoRun { pub status: u16, pub text: str, pub retry: Retry = Retry {}, pub paused: bool = false }
 
 /// A run that succeeded. Without an `execution_id` there was nothing new to compute.
 pub struct RunReport {
@@ -118,12 +123,21 @@ pub fn run_continuous_query(id: i64, r: RunRequest, prefix: str, max_sql_length:
     let _ = known_query(id)?
     if r.dry_run { return run_window(id, r, prefix, max_sql_length, deadline, cancel)? }
     while !RunSlots.take(id) {
-        if is_ending(cancel) || std.sys.Clock.now() >= deadline { fail NoRun { status: 503, text: "another run of this continuous query has not ended, or a backup is being restored" } }
+        if RunSlots.paused() { fail put_off(id, r) }
+        if is_ending(cancel) || std.sys.Clock.now() >= deadline { fail NoRun { status: 503, text: "another run of this continuous query has not ended" } }
         std.sys.Clock.sleep(std.time.millis(50))
     }
     defer RunSlots.give(id)
     finish_earlier(id, cancel)?
     run_window(id, r, prefix, max_sql_length, deadline, cancel)?
+}
+
+/// The text is the same each time: the log has a run that is put off once for each text.
+fn put_off(id: i64, r: RunRequest) -> NoRun needs { sql.Db, std.Log, std.sys.Clock } {
+    if (r.start ?? "").is_empty() && (try known_query(id)) is .Ok(q) && q.is_active && q.last_processed_time is .None {
+        keep_start(id, GoTime.at(std.sys.Clock.wall().ns - 3_600_000_000_000).text())
+    }
+    NoRun { status: 503, text: "execution skipped: a backup is being restored, or a restore waits for a restart of the server", paused: true }
 }
 
 fn known_query(id: i64) -> ContinuousQuery needs { sql.Db, std.Log } fails { NoRun } {
@@ -414,17 +428,26 @@ priv fn unpublished_in(databases: Vec<str>) -> Vec<Unpublished> needs { sql.Db }
     sql.query_as<Unpublished>("$LEFT_RUNS ORDER BY rowid", [])?.filter { u => databases.is_empty() || databases.contains(u.database) }
 }
 
-/// Publishes the runs that [[has_unpublished]] sees. The first reason why one could not be, or "". From `end` on it begins no
+/// Publishes the runs that [[has_unpublished]] sees. The first reason why one could not be, or "". It waits
+/// for a run of the same query that goes on. From `end` on it begins no
 /// further one; one that has begun may finish.
 pub fn publish_unpublished(databases: Vec<str>, end: u64, cancel: server.Cancel) -> str needs { sql.Db, RunSlots, RowSink, compaction.FileLocks, std.Log, std.sys.Clock } {
     let first = ""
     let left = unpublished_in(databases) catch { e => return "cannot tell whether runs of continuous queries wait to be published: $e" }
     for u in left {
         let why = "a run of the query goes on, or a backup is being restored"
-        let left_ns = end.saturating_sub(std.sys.Clock.now())
-        if left_ns == 0 { why = "no time was left for it" } else if RunSlots.take(u.query_id) {
-            defer RunSlots.give(u.query_id)
-            why = finish_locked(u, std.time.Duration { ns: std.num.min(left_ns, FILES_WAIT.ns.to_u64()).to_i64() }, cancel)
+        if std.sys.Clock.now() >= end { why = "no time was left for it" }
+        while std.sys.Clock.now() < end && !is_ending(cancel) {
+            if RunSlots.take(u.query_id) {
+                defer RunSlots.give(u.query_id)
+                let left_ns = end.saturating_sub(std.sys.Clock.now())
+                why = finish_locked(u, std.time.Duration { ns: std.num.min(left_ns, FILES_WAIT.ns.to_u64()).to_i64() }, cancel)
+                break
+            }
+            if RunSlots.paused() { break }
+            // The run that has the slot publishes its own rows, and those that earlier ones left.
+            if !(is_noted(u.execution_id) ?? true) { why = ""; break }
+            std.sys.Clock.sleep(std.time.millis(50))
         }
         if !why.is_empty() && first.is_empty() {
             let name = match try continuous_query(u.query_id) { .Ok(.Some(q)) => q.name.clone(), _ => "${u.query_id}" }

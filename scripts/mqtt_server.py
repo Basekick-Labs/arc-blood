@@ -224,6 +224,44 @@ def restarts():
         a.end()
 
 
+def slow_broker():
+    """A broker that does nothing for a while when Arc stops, and then goes on."""
+    b = Broker("slow-broker", *KEEPS)
+    late = "has not ended the connection in time"
+    # The last one also waits for the answer to UNSUBSCRIBE, and has a shorter limit for that while Arc runs.
+    for name, qos, more, options in (("slow1", 1, [], {}), ("slow2", 2, [], {}), ("slow-mixed", 1, ["$share/g/jobs"], {"connect_timeout_seconds": 1})):
+        a = Arc(name)
+        id = a.subscribe(name, b, name, *more, qos=qos, **options)
+        f = Flow(b, name, qos)
+        busy, ends, took = [], [], []
+        for _ in range(2):
+            busy.append(a.until(lambda: a.stats(id)["messages_received"] > 20))
+            os.kill(b.p.pid, signal.SIGSTOP)
+            on = threading.Timer(2, lambda: os.kill(b.p.pid, signal.SIGCONT))
+            on.start()
+            begun = time.time()
+            ends.append(a.end())
+            took.append(round(time.time() - begun, 1))
+            on.join()
+            # So that many messages wait, and the next stop has as many on their way as the broker sends at once.
+            time.sleep(1.5)
+            a.start()
+        time.sleep(0.5)
+        n = f.end()
+        wrong = all_there(a, "mqtt", n)
+        said = a.text().count(late)
+        ok(f"{name}: a stop waits for a slow broker, and nothing is stored twice", all(busy) and ends == [0] * 2 and min(took) > 1.7 and not wrong and not said, (n, busy, ends, took, wrong, said))
+        if more:
+            a.connected(id)
+            os.kill(b.p.pid, signal.SIGSTOP)
+            begun = time.time()
+            end, took = a.end(), time.time() - begun
+            os.kill(b.p.pid, signal.SIGCONT)
+            ok("but not without end, and the log says so once", end == 0 and 4 < took < 15 and a.text().count(late) == 1, (end, took, a.text()[-600:]))
+        else:
+            a.end()
+
+
 def sessions():
     b, a = Broker("sessions", *KEEPS), None
     a = Arc("sessions-arc")
@@ -391,7 +429,7 @@ def full_disk():
     ok("the server ends in order", a.end() == 0, a.text()[-1500:])
 
 
-for part in (basics, restarts, sessions, broker_away, refused, locked, full_disk):
+for part in (basics, restarts, slow_broker, sessions, broker_away, refused, locked, full_disk):
     if len(sys.argv) < 4 or part.__name__ in sys.argv[3:]:
         part()
 results()

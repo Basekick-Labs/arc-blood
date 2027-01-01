@@ -23,8 +23,10 @@ fn live_anchors(databases: Vec<str>) -> Vec<storage.ObjectInfo> needs { storage.
 /// The anchors to write and those to remove.
 ///
 /// `Replace`: exactly those of the backup, since its files are the only ones afterwards. Otherwise a table that gets files needs the columns of
-/// both, and its anchor is not complete: ingest then looks at the files again.
-fn plan_anchors(id: str, w: Work, mode: Mode) -> (Vec<Extra>, Vec<str>) needs { storage.Storage, std.sys.Fs, std.Log } fails { CannotRestore } {
+/// both, and of the files that come, which the backup's can lack. Its anchor says that it is complete when both said so and the columns of every file
+/// that comes are in it: every file is from here or from the backup, and the databases are sealed. What the anchor in storage says wrongly about the
+/// files that are here stays wrong.
+fn plan_anchors(id: str, w: Work, mode: Mode, looked: Looked) -> (Vec<Extra>, Vec<str>) needs { storage.Storage, std.sys.Fs, std.Log } fails { CannotRestore } {
     let live = live_anchors(w.held.databases)?.map { a => a.path.clone() }
     let kept = w.held.anchors.map { a => a.key.clone() }
     if storage.Storage.configured(.Hot) is .Some(i) && i.folds_names {
@@ -47,18 +49,19 @@ fn plan_anchors(id: str, w: Work, mode: Mode) -> (Vec<Extra>, Vec<str>) needs { 
     for t in tables_of(w.compared.same.map { f => f.key.clone() }).items_view() { let _ = busy.insert(t.clone()) }
     let tables = tables_of(w.compared.add.map { f => f.key.clone() }).items_view().to_vec()
     tables.sort()
+    let unread = tables_of([f.key.clone() for f in w.compared.add if !looked.learned.contains(f.key)])
     for t in tables {
         let key = "$ANCHOR_DIR/$t.parquet"
         let (here, there) = (live.contains(key), kept.contains(key))
         if there && !busy.contains(t) {
             // Only files of the backup.
-            extras.push(Extra { key, body: read_kept(id, key)? })
+            extras.push(Extra { key, body: with_columns(t, read_kept(id, key)?, looked, unread.contains(t))? })
             continue
         }
         if !here && !there { continue }
         let first = if here { read_live(key)? } else { read_kept(id, key)? }
         let second = if there { read_kept(id, key)? } else { first.clone() }
-        let (body, conflicts) = ingest.merge_anchors(first, second) catch {
+        let (body, conflicts) = ingest.merge_anchors(first, second, here && there) catch {
             ingest.NotAnAnchor { first } => fail CannotRestore { text: "the schema file $key ${if first && here { "in storage" } else { "in the backup" }} is damaged, so the columns of this table cannot be merged. Use replace, or remove that file: the columns are then read from the data files" }
             e => fail CannotRestore { text: "the schema file $key cannot be written: $e" }
         }
@@ -66,10 +69,38 @@ fn plan_anchors(id: str, w: Work, mode: Mode) -> (Vec<Extra>, Vec<str>) needs { 
             let what = "$c"
             std.Log.warn("A column has another type in the backup than in storage", [.Str("table", t), .Str("conflict", what)])
         }
-        if here && body == first { continue }
-        extras.push(Extra { key, body })
+        let all = with_columns(t, body, looked, unread.contains(t))?
+        if here && all == first { continue }
+        extras.push(Extra { key, body: all })
     }
     (extras, [])
+}
+
+/// Reads which columns the files have that the restore adds. That is done while the server goes on, and once for each file. Also for a table without
+/// an anchor: ingest can write one before the databases are closed. One that cannot be read is not in `looked.learned`, and is tried again with the next look.
+fn learn_columns(id: str, w: Work, mode: Mode, mut looked: Looked, stop: || -> Option<str>) needs { storage.Storage, std.Log } fails { CannotRestore } {
+    if mode == .Replace { return }
+    for k in w.compared.add {
+        if looked.learned.contains(k.key) { continue }
+        if stop() is .Some(why) { fail CannotRestore { text: why } }
+        let t = table_name(k.key)
+        let sum = looked.columns.remove(t) ?? ingest.FileColumns {}
+        let why = ""
+        let known = ingest.add_file(mut sum, STORE, "$id/data/${k.key}") catch { e => { why = e.text.clone(); false } }
+        looked.columns.insert(t, move sum)
+        if known { let _ = looked.learned.insert(k.key.clone()) }
+        else { std.Log.warn("The columns of a file of the backup cannot be read. Queries that do not read this file may not know all of them", [.Str("file", k.key), .Str("error", if why.is_empty() { "it has no readable footer" } else { why })]) }
+    }
+}
+
+/// `body` with the columns of the files that come to this table. `unread`: one of them could not be read.
+priv fn with_columns(t: str, body: [u8], looked: Looked, unread: bool) -> Vec<u8> needs { std.Log } fails { CannotRestore } {
+    let x = ingest.with_files(body, looked.columns.get_cloned(t) ?? ingest.FileColumns {}, unread) catch { e => fail CannotRestore { text: "the schema file of $t cannot be written: $e" } }
+    // A damaged one of a table without other files comes as it is in the backup.
+    let .Some(x) = x else { return body.to_vec() }
+    if !x.added.is_empty() { std.Log.info("Files of the backup have columns that the schema file of their table lacks. They are added", [.Str("table", t), .Str("columns", std.text.join(x.added, ", "))]) }
+    if !x.left_out.is_empty() { std.Log.warn("Files of the backup have columns with a type that a schema file cannot have. Queries that do not read such a file may not know them", [.Str("table", t), .Str("columns", std.text.join(x.left_out, ", "))]) }
+    x.body.clone()
 }
 
 priv fn read_live(key: str) -> Vec<u8> needs { storage.Storage } fails { CannotRestore } {
@@ -82,9 +113,13 @@ priv fn anchor_table(key: str) -> str { key[ANCHOR_DIR.len() + 1..key.len() - 8]
 priv fn tables_of(keys: Vec<str>) -> Set<str> {
     let out: Set<str> = Set.new()
     for k in keys {
-        // A query reads a file outside of the days too.
-        let (database, table) = table_of(k)
-        let _ = out.insert(table_dir(k) ?? "$database/$table")
+        let _ = out.insert(table_name(k))
     }
     out
+}
+
+/// A query reads a file outside of the days too.
+priv fn table_name(key: str) -> str {
+    let (database, table) = table_of(key)
+    table_dir(key) ?? "$database/$table"
 }

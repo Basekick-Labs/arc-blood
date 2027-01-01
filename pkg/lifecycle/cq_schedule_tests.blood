@@ -108,7 +108,7 @@ test "the jobs follow the routes, and each tick needs a license" {
     defer { on.release_atomic(); at.release_atomic(); held.release_atomic() }
     let (log, lines) = (std.sync.Shared.new_mutex<Vec<str>>([]), std.sync.Shared.new_mutex<Vec<str>>([]))
     defer { log.release_mutex(); lines.release_mutex() }
-    provide { std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, SetClock(at), std.Log.Kept(lines), sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, RowCounts.Named, RowRewrites.None, FileSwaps.None, storage.NameTime.Live, compaction.OpenJobs.None, compaction.Readers.None, Writers.None, ExportedTables.Off,
+    provide { std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, SetClock(at), std.Log.Kept(lines), sql.sqlite.Memory, storage.Storage.Local(hot("/s")), Store.Hot, FileAges.Named, RowCounts.Named, ingest.ColdTypes.None, RowRewrites.None, FileSwaps.None, storage.NameTime.Live, compaction.OpenJobs.None, compaction.Readers.None, Writers.None, ExportedTables.Off,
         Aggregations.Held(log, held), RunSlots.Live, RowSink.None, query.Anchors.Stored(false), compaction.FileLocks.Live(""), auth.Access.ByToken, Tokens, Licensing(on) } {
         let s = Settings { retention: false, continuous_queries: true, max_sql_length: 2000, queries_scheduled: true }
         migrate(s)?
@@ -218,8 +218,19 @@ test "no query runs before the start has settled the runs of an earlier server, 
             assert RunSlots.pause(std.time.seconds(60)) && !RunSlots.pause(std.time.seconds(0)) && !RunSlots.take(9)
             set(at, 1020)
             look_twice()
-            assert said(log, "'one'") == 1
+            assert said(log, "'one'") == 1 && RunSlots.paused()
+            // A run by hand does not wait for the end of the pause, and one that never ran keeps its start.
+            let _ = sql.exec("INSERT INTO continuous_queries (name, database, source_measurement, destination_measurement, query, interval, is_active) VALUES ('first', 'd', 'cpu', 'out', 'x', '1h', 1), ('off', 'd', 'cpu', 'out', 'x', '1h', 0)", []) ?? 0
+            let cancel = server.Cancel.new()
+            defer cancel.release()
+            for id in [1i64, 2, 3] {
+                let e = match try run_continuous_query(id, RunRequest {}, "x-", 2000, cancel) { .Err(e) => e.text.clone(), .Ok(_) => "ran" }
+                assert e == "execution skipped: a backup is being restored, or a restore waits for a restart of the server"
+            }
+            assert (sql.scalar<str>("SELECT group_concat(name || ' ' || coalesce(last_processed_time, '-'), ', ') FROM continuous_queries WHERE id > 1", []) ?? "") == "first 2026-12-30T23:17:00Z, off -"
             RunSlots.resume()
+            assert !RunSlots.paused() && said(lines, "Scheduled CQ put off") == 1
+            set(at, 1030)
             assert statements(log, "'one'", 2) == 2 && said(lines, "failed") == 0
             halted.store(true, .SeqCst)
             task.join_ok()
@@ -369,5 +380,58 @@ test "a run does not wait for files of the destination that stay closed until a 
         if move hold is .Some(h) { compaction.FileLocks.release(move h) }
         assert why == "restart the server true"
         assert std.sys.Clock.now() - began < LOOK_AT_CANCEL_NS.to_u64()
+    }
+}
+
+fn add_run(name: str, status: str, time: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO continuous_query_executions (query_id, execution_id, execution_time, status, start_time, end_time) SELECT id, 'x', $time, '$status', 'x', 'x' FROM continuous_queries WHERE name = '$name'", [])?
+}
+
+test "the queries that are further than a restored backup" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.Log.Null, sql.sqlite.Memory } {
+        migrate(Settings { retention: false, continuous_queries: true, max_sql_length: 2000 })?
+        for (name, database, time) in [("same", "d", "'2026-03-01T12:00:00Z'"), ("later", "D", "'2026-03-01T12:00:00.5Z'"), ("zone", "d", "'2026-03-01T13:30:00+02:00'"), ("never", "d", "NULL"), ("other", "e", "'2027-01-01T00:00:00Z'"), ("off", "d", "'2027-01-01T00:00:00Z'")] {
+            sql.exec("INSERT INTO continuous_queries (name, database, source_measurement, destination_measurement, query, interval, is_active, last_processed_time) VALUES ('$name', '$database', 'a', 'b', 'x', '1h', ${name != "off"}, $time)", [])?
+        }
+        let at = std.time.parse_rfc3339("2026-03-01T12:00:00Z")?
+        assert std.text.join(queries_ahead(["d"], at), " ") == "later off"
+        assert queries_ahead([], at).is_empty()
+        // A run that began before the backup and stored its rows later: only the history tells.
+        add_run("same", "completed", "'2026-03-01 11:59:59'")?
+        add_run("same", "failed", "'2026-03-01 12:05:00'")?
+        add_run("other", "completed", "'2026-03-01 12:05:00'")?
+        let half = std.time.parse_rfc3339("2026-03-01T12:00:00.9Z")?
+        assert std.text.join(queries_ahead(["d"], half), " ") == "off"
+        // The same second can be after it. In the history of a file of Go Arc a time can also be in RFC 3339.
+        add_run("same", "completed", "'2026-03-01 12:00:00'")?
+        add_run("zone", "completed", "'2026-03-01T14:00:01+02:00'")?
+        assert std.text.join(queries_ahead(["d"], half), " ") == "off same zone"
+        assert std.text.join(queries_ahead(["d"], std.time.parse_rfc3339("2026-03-01T12:00:02Z")?), " ") == "off"
+        // A time that cannot be read.
+        add_run("same", "completed", "'yesterday'")?
+        assert std.text.join(queries_ahead(["d"], std.time.parse_rfc3339("2026-03-01T12:00:02Z")?), " ") == "off same"
+        // What SQLite itself notes.
+        add_run("never", "completed", "CURRENT_TIMESTAMP")?
+        assert std.text.join(queries_ahead(["d"], std.time.parse_rfc3339("2026-06-01T00:00:00Z")?), " ") == "never off same"
+    }
+}
+
+test "a run that a restore refused comes again within a minute" {
+    provide { std.Log.Null } {
+        let jobs = no_jobs()
+        defer end_jobs(move jobs)
+        let (second, now) = (1_000_000_000u64, 3_600_000_000_000u64)
+        // Once a day, and every ten seconds: that one comes as soon as without a restore.
+        let got = [86_400u64, 10].to_vec().map { interval => jobs.with { mut t =>
+            t.jobs.insert(1, QueryJob { id: 1, name: "q", interval_ns: interval * second, due: now, serial: 1 })
+            let ran = t.take_due(now) is .Some(_)
+            t.ended(1)
+            t.try_soon(1, now)
+            let due = match t.jobs.remove(1) { .Some(j) => (j.due - now) / second, .None => 0 }
+            // One that was deleted stays away.
+            t.try_soon(1, now)
+            "$ran $due ${t.jobs.len()}"
+        } }
+        assert got == ["true 60 0", "true 10 0"]
     }
 }

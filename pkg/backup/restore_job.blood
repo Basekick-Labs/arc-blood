@@ -1,0 +1,88 @@
+/// Carrying out the restore that a request has started. Go Arc: `Manager.RestoreBackup` in `internal/backup/restore.go`.
+namespace backup
+
+/// The space on the disk of the data.
+pub shareable service Room {
+    /// How many bytes a restore may write there now, so that writes of clients still find room. `.None`: the system does not say.
+    fn free() -> Option<u64>;
+}
+
+pub layer Room.Unknown: Room { fn free() -> Option<u64> { .None } }
+
+fn run_restore(w: RestoreWanted, s: Settings, waits: RestoreWaits)
+    needs { storage.Storage, duckdb.Native, compaction.OpenJobs, compaction.FileLocks, compaction.Readers, ingest.Buffer, ingest.Schemas, wal.Wal, UnpublishedRuns, QueryRuns, Exports, Operations, Room, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.tasks.Tasks }
+{
+    let began = std.sys.Clock.now()
+    std.Log.info("Restore started", [.Str("backup_id", w.id), .Str("mode", mode_name(w.mode)), .Bool("restore_data", w.data)])
+    let done = try restore_parts(w, s, waits)
+    let p = Operations.progress() ?? Progress { operation: "restore", backup_id: w.id.clone(), mode: mode_name(w.mode), started_at: local_now() }
+    p.completed_at = local_now()
+    match done {
+        .Ok(_) => {
+            p.state = .Completed
+            p.processed_files = p.total_files
+            p.processed_bytes = p.total_bytes
+            std.Log.info("Restore completed", [.Str("backup_id", w.id), .Int("total_files", p.total_files), .Int("total_bytes", p.total_bytes), .Uint("duration_ms", (std.sys.Clock.now() - began) / 1_000_000)])
+        }
+        .Err(e) => {
+            p.state = .Failed
+            p.error = e.text.clone()
+            std.Log.error("Restore failed", [.Str("backup_id", w.id), .Str("error", e.text), .Bool("restart_needed", e.restart)])
+        }
+    }
+    Operations.finish(p)
+}
+
+priv fn restore_parts(w: RestoreWanted, s: Settings, waits: RestoreWaits)
+    needs { storage.Storage, duckdb.Native, compaction.OpenJobs, compaction.FileLocks, compaction.Readers, ingest.Buffer, ingest.Schemas, wal.Wal, UnpublishedRuns, QueryRuns, Exports, Operations, Room, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.tasks.Tasks }
+    fails { CannotRestore }
+{
+    let end = std.sys.Clock.now().saturating_add(std.num.max(s.operation_timeout.ns, 0).to_u64())
+    let read = read_manifest(w.id) catch { e => fail CannotRestore { text: "the manifest of the backup cannot be read: ${e.text}" } }
+    let .Some(m) = read else { fail CannotRestore { text: "backup not found: ${w.id}" } }
+    if w.metadata && m.flag("has_metadata") { fail CannotRestore { text: NO_METADATA_YET } }
+    if w.config && m.flag("has_config") { fail CannotRestore { text: NO_CONFIG_YET } }
+    if !is_own(m.text("owner_instance_id"), s.instance_id) {
+        std.Log.warn("Restoring a backup written by a different Arc instance. This one keeps its own identity", [.Str("backup_id", w.id), .Str("owner_instance_id", m.text("owner_instance_id")), .Str("this_instance_id", s.instance_id)])
+    }
+    if !w.data { return }
+    check_log(w, s)?
+    // Not the one of the queries: that may not read the backups.
+    let db = open_reader() catch { e => fail CannotRestore { text: "DuckDB cannot be opened to read the times of files: ${e.message}" } }
+    defer duckdb.close(db)
+    let _ = restore_data(db, RestoreOrder { id: w.id.clone(), mode: w.mode }, waits, { || Room.free() }, end)?
+    if w.mode == .Replace { tell_ahead(w.id, m) }
+}
+
+/// Files of the log that nothing replays at the moment. Each row in them may belong to a database that is restored.
+priv fn check_log(w: RestoreWanted, s: Settings) needs { std.sys.Fs, std.Log } fails { CannotRestore } {
+    if s.wal_directory.is_empty() { return }
+    let (aside, left) = log_files(s.wal_directory)
+    if left > 0 && !s.wal_on && w.mode == .Replace {
+        fail CannotRestore { text: "the write-ahead log is off, and its directory ${s.wal_directory} still has $left files. Their rows would be added to the restored databases once it is on again. Start Arc once with wal.enabled=true to store them, or remove them" }
+    }
+    if aside > 0 { std.Log.warn("The write-ahead log has files that could not be replayed. They may hold rows from before the restore; nothing adds them by itself", [.Str("backup_id", w.id), .Str("directory", s.wal_directory), .Uint("files", aside)]) }
+}
+
+/// For one file at a time, and only for those of the data and the backups.
+fn open_reader() -> duckdb.Db needs { duckdb.Native, storage.Storage, std.sys.Poll } fails { duckdb.Error } {
+    let dirs: Vec<str> = []
+    for id in [storage.StoreId.Hot, STORE] { if storage.Storage.configured(id) is .Some(i) && i.kind == .Local { dirs.push(i.root.clone()) } }
+    let db = duckdb.open_with(duckdb.Options {
+        startup: [("allow_persistent_secrets", "false")]
+        settings: [("memory_limit", "512MB"), ("threads", "1"), ("temp_directory", ""), ("TimeZone", "UTC"), ("enable_geoparquet_conversion", "false"), ("enable_external_file_cache", "false")]
+    })?
+    errdefer duckdb.close(db)
+    duckdb.lock_down(db, dirs)?
+    duckdb.lock_settings(db)?
+    db
+}
+
+/// Their databases are as in the backup again, and the time up to which a continuous query has worked is not: what it wrote since is gone,
+/// and it does not come back to it. Also after a run by hand for an old time range.
+priv fn tell_ahead(id: str, m: Record) needs { QueryRuns, std.Log } {
+    let .Some(at) = m.time("created_at") else { return }
+    let names = QueryRuns.ahead(m.list("databases").map { d => d.text("name") }, at)
+    if names.is_empty() { return }
+    std.Log.warn("Continuous queries have stored rows since the backup was begun, and those are gone. Run each by hand for the time ranges that the restored data lacks: GET /api/v1/continuous_queries/:id/executions lists its runs with their times", [.Str("backup_id", id), .Str("queries", std.text.join(names, ", ")), .Str("backup_created_at", m.text("created_at"))])
+}
