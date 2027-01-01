@@ -9,7 +9,7 @@ Work that was begun or planned and then stopped on purpose, at the turn of the y
 
 ## Azure Blob storage
 
-`storage.backend = azure` and `azblob` stop the start with a text that says that this port does not have them yet (`pkg/arc_config/check.blood`).
+`storage.backend` set to `azure`, `azblob` or `gcs` stops the start: `this port of Arc has only "local", "s3" and "minio" so far` (`pkg/arc_config/check.blood`).
 
 ### What is on main
 
@@ -20,7 +20,7 @@ Work that was begun or planned and then stopped on purpose, at the turn of the y
 | Uploads in blocks that cannot appear after they have failed | `pkg/arc_azure/upload.blood` | #272 |
 | The layer that makes `storage.Storage` of any object store, and Azure behind it | `pkg/remote_storage`, `pkg/arc_azure/objects.blood` | #285 |
 
-The rules are in [spec/storage.md](spec/storage.md), section 4a. Only tests use these packages; no file in `app/` imports them.
+The rules are in [spec/storage.md](spec/storage.md), section 4a. The server does not use these packages: no file in `app/` imports them, only tests and the small programs that the scripts below run (`tests/azure_steps`, `tests/store_probe`).
 
 ### How it is tested
 
@@ -33,7 +33,7 @@ On the emulator Azurite, in CI, job "Server and conformance", step "Azure Blob s
 | `scripts/azure_uploads.py` | uploads over a line that loses, delays and repeats requests; compares every key with what it must hold |
 | `scripts/store_promises.py … azure` | what every store promises, and what one process does to the uploads of another |
 
-`azure_probe.py` is the only one that may run against a real account. It needs the name and key of an account in the environment and no endpoint. It makes one container with a random name and deletes that one only. On 2027-01-01 (UTC) it ran once against the real service (StorageV2, Standard_LRS, no hierarchical namespace, East US, HTTPS), and no answer differed. What the service answered is marked **[Azure]** in the spec.
+`azure_probe.py` is the only one that may run against a real account. It needs the name and key of an account in the environment and no endpoint. It makes one container with a random name and deletes that one only. On 2027-01-01 (UTC) it ran once against the real service (StorageV2, Standard_LRS, no hierarchical namespace, HTTPS), and no answer differed. What the service answered is marked **[Azure]** in the spec.
 
 **Everything else has run only on the emulator:** the client of the port itself, a SAS, uploads over a bad line, load, DuckDB's reads, and a server that is killed.
 
@@ -54,7 +54,7 @@ On the emulator Azurite, in CI, job "Server and conformance", step "Azure Blob s
    - Trap: on S3 `write` is one PUT and the last one wins; an upload in parts has an id, and dropping it ends no other (`Words.drops_all`).
 2. **Batch deletes.** `AzureObjects.delete_all` sends one request for each object. Go Arc sends up to 256 in one.
 3. **Queries**, see below.
-4. **The server.** `app/object_store.blood` is written for S3; `app/store_keys.blood`, `write_check.blood`, `units.blood` and `cold.blood` ask for it too.
+4. **The server.** `app/object_store.blood` and `app/store_keys.blood` are written for S3, and `main.blood`, `server.blood`, `units.blood`, `health.blood` and `room.blood` ask for it too.
    - `/health` must show when `settle` cannot do its work, and the wait for it needs a limit. Until `settle` has worked, the rows stay in the log.
    - Refuse at the start: a missing container, and an account with a hierarchical namespace, whose directories are listed as objects.
    - At the start, look for mark objects that a killed server has left (`open_uploads`), and settle those keys.
@@ -65,22 +65,22 @@ On the emulator Azurite, in CI, job "Server and conformance", step "Azure Blob s
 
 ### Queries with DuckDB
 
-DuckDB reads Azure with its extension `azure`. DuckDB's makers sign it. It exists for 1.5.6 on Linux (amd64, arm64) and macOS (arm64), and would be shipped and checked like `httpfs` (`scripts/fetch-httpfs.sh`, `pkg/query/httpfs.blood`). To read through the port's own client is not possible: the C interface of DuckDB 1.5.6 lets nobody add a file system.
+DuckDB reads Azure with its extension `azure`. DuckDB's makers sign it. It was tried with 1.5.6 on Linux and macOS, both arm64, and would be shipped and checked like `httpfs` (`scripts/fetch-httpfs.sh`, `pkg/query/httpfs.blood`). To read through the port's own client is not possible: the C interface of DuckDB 1.5.6 lets nobody add a file system.
 
-The branch `hold/azure-queries` (from main at b348d542, not kept up to date) has `scripts/azure_duckdb.py`, which shows most of what follows. All of it is from the emulator.
+The branch `hold/azure-queries` (from main at b348d542, not kept up to date) has `scripts/azure_duckdb.py`, which shows what is marked with (s) here. Everything is from the emulator, and what is not marked was tried by hand.
 
-- **A file that is replaced while a query reads it gives a mix of both contents, and no error.** No setting of DuckDB's cache changes that, because the extension does not say which version it wants. So a data file must never be written again under its name, and schema files must be read through a local copy (`pkg/query/copies.blood`), as on S3.
-- **Between two queries it notices a replaced file**, except with `validate_external_file_cache = 'NO_VALIDATION'`: then it gives the old answer. So `skips_checks` in `pkg/query/versions.blood` must be false for Azure.
+- (s) **A file that is replaced while a query reads it gives a mix of both contents, and no error.** It happened with DuckDB's default, with `validate_external_file_cache = 'VALIDATE_ALL'` and without the cache; with `NO_VALIDATION` there were too few replacements to tell. So a data file must never be written again under its name, and schema files must be read through a local copy (`pkg/query/copies.blood`), as on S3.
+- (s) **Between two queries it notices a replaced file**, except with `validate_external_file_cache = 'NO_VALIDATION'`: then it gives the old answer. So `skips_checks` in `pkg/query/versions.blood` must be false for Azure.
 - `settle` commits the same content again. Queries that ran meanwhile gave the same answers.
-- After the lockdown a query can read only below the allowed prefix. But `COPY … TO 'azure://…'` below that prefix writes, and a secret can be replaced. Only the server's own check of the SQL (`pkg/arc_sql/validate.blood`) refuses both, so it must stay in front of every query.
-- The extension takes `HTTP_PROXY`, with its password, into a setting that a query can read. Empty `azure_http_proxy`, `azure_proxy_user_name` and `azure_proxy_password` before the lock, and refuse the start when a variable for a proxy is set, as for S3.
+- (s) After the lockdown a query can read only below the allowed prefix. But `COPY … TO 'azure://…'` below that prefix writes, and a secret can be replaced. Only the server's own check of the SQL (`pkg/arc_sql/validate.blood`) refuses both, so it must stay in front of every query.
+- (s) The extension takes `HTTP_PROXY`, with its password, into a setting that a query can read. Empty `azure_http_proxy`, `azure_proxy_user_name` and `azure_proxy_password` before the lock, and refuse the start when a variable for a proxy is set, as for S3.
 - On Linux its default transport finds no certificates. Set `azure_transport_option_type = 'curl'` before the lock. A private CA is then taken from `CURL_CA_INFO` only.
-- A SAS reaches DuckDB in a connection string. Take `sig` out of its error texts.
+- A SAS was never tried with DuckDB. It would reach it in a connection string (`BlobEndpoint=…;SharedAccessSignature=…`). Take `sig` out of its error texts.
 - Code that asks for S3 by name today, and has to tell "not on this disk" from "the version goes into the URL": `copies_in` in `app/units.blood` (it switches the local copies on, so it matters most), `is_remote` in `pkg/query/files.blood`, `versioned` and `current_path` in `pkg/query/versions.blood`, the vanished file in `pkg/query/tables.blood`, and the paths of a delete in `pkg/lifecycle/delete_scan.blood`.
 
 ### Open questions
 
-- **Azure as the cold store.** COLD
+- **Azure as the cold store.** `tiered_storage.cold.backend` can be `azure` in Go Arc, with settings of its own (`tiered_storage.cold.azure_*`). [spec/tiering.md](spec/tiering.md) needs two things of a store: writes on the condition of a version (`read_version` and `write_if`, which the layer has), and that a given-up upload never appears later (the fence). Both are tested on the emulator only. A cold file must never be written again under its name, because of the first point about queries above. Not worked out: which parts of `pkg/tiering` and `app/object_store.blood` name S3, and the text for an object that is gone, which DuckDB words differently on Azure (`No files found that match the pattern "azure://…"`).
 - Does the real service behave under load, and over a bad line, as the emulator does?
 - What the service does when the block of `settle` has another length than blocks that were open before a DELETE. On the emulator it works; on the service only the same length was asked.
 
@@ -124,7 +124,7 @@ A target is a named destination. Without targets there is one destination withou
 - With local data on a disk without hard links and a slow target, compaction and deletes wait until everything is uploaded.
 - The check of a target must also try to list and end uploads, because removing a backup needs those rights.
 
-**First step:** read and check the settings (BRANCH). Then replace the constant `STORE` in `pkg/backup` by a list of destinations with one entry, without a change in behaviour. Nothing of Go Arc is recorded for named targets; `conformance/cases/backup.toml` has only the destination without a name.
+**First step:** read and check the settings. The branch `hold/backup-target` (from main at b45cd9ba, not kept up to date) has one unfinished commit that reads them. It has no checks of the values, and it takes out the refusal at the start while nothing uses the settings, so a server built from it would silently ignore them: put both back first. Then replace the constant `STORE` in `pkg/backup` by a list of destinations with one entry, without a change in behaviour. Nothing of Go Arc is recorded for named targets; `conformance/cases/backup.toml` has only the destination without a name.
 
 ## Prometheus remote write
 
