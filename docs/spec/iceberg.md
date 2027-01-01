@@ -63,7 +63,7 @@ A pass compares two lists, by path and size: the files that a query of Arc would
 ### A data file's entry
 Path, size, number of rows, day, and for each column the number of values and nulls and the bounds, from the footer. A string bound is cut to 16 characters, an upper one is raised after the cut, and left out where that is impossible. A wrong bound makes a reader skip rows, so a missing one is always the better choice. A footer does not say whether a column has NaN, so `float` and `double` have no bounds unless our own writer guarantees it; a bound of zero is -0.0 below and +0.0 above. The old `min` and `max` of the footer count only for what is stored as a whole number or a boolean. A bound is left out as soon as one row group with values does not say it. A footer that contradicts itself, or has more than 16 MiB, makes the file one that cannot be read.
 
-A file is left out, counted and named in the log, when its rows are of more than one UTC day or have no time. When only the statistics are missing, the day is read from the rows.
+A file is left out, counted and named in the log, when its rows are of more than one UTC day or have no time. When only the statistics are missing, Go reads the day from the rows. The port does not do that yet: the file waits like one that cannot be read, and is named. That comes before the server switches the export on.
 
 A file that cannot be read now, or whose size is not the listed one, is left out of this pass. If files of the same UTC day would be **removed** in it, the whole day waits instead: the file can be the output of a compaction, and its inputs must not leave the table without it. A day that waits keeps its old entries, so a reader gets an error at worst and never misses rows silently. Such days are in a metric and in the log, because a file that stays broken holds up its day until somebody removes it.
 
@@ -75,7 +75,11 @@ The list has to be the one of Arc's queries. The loop that makes it is private i
 
 It fails, and the pass ends without a commit, when the view refuses and when storage lists nothing although there are files, for example behind a link. A name that cannot be a data file is reported beside the list, and for its day section 3 applies. None of these is ever read as "the files are gone".
 
-The view is asked once more right before a commit. When it changed, the pass begins again; after three times it commits only the days whose files are the same in both, so a busy table is not held up for ever.
+The view is asked once more right before a commit, and compared as a whole: hiding a file does not raise its counter. When it changed, the pass begins again. The third time it makes a second list, and the days that lost a file since the first one wait; so a busy table is not held up for ever, and it is shown as waiting, with these days.
+
+Files are compared by location and size. Which files belong together is decided by the day of their **paths**, for those on the disk and those in the table alike: what takes the place of a file is below the same day. The day of the rows is only what the table says about a file. A path without a day can belong to any: such a file goes into the same commit as every removal, and waits with each that waits.
+
+Files that cannot be in the table do not count for the limit of a commit, so they never keep out others.
 
 Names that are not data:
 - `<prefix>_*.db` in the storage root, in every listing: databases, retention, compaction, backup's list of databases. Creating it or writing to it is refused with 400.
@@ -208,6 +212,8 @@ Blood's packages have Parquet, Arrow, deflate, JSON and SQLite, and nothing for 
 The reader of Avro follows the schema in the file and not our own, because Go's manifests have fields in another order. Input is data from a disk: a damaged length must fail and not end the server.
 
 ## 9. Interface
+
+One pass is `iceberg_export.run_pass(target, options, stop)`: at most one commit, and only one pass of a table at a time. It says what waits and why, what is left out, and whether there is more to add. It takes no paths of the machine, only keys in the store of the hot files.
 
 ```
 service Export {
