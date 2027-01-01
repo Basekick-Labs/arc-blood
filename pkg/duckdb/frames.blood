@@ -1,0 +1,184 @@
+/// Columns and chunks as bytes, for a reader that runs in another process.
+///
+/// The side that reads them doesn't trust them: damaged memory can make a process send anything. What comes back from here has the
+/// shape of a chunk of DuckDB: every length and offset is checked, a vector has the data that its type stands for, and a NULL row is
+/// zero or empty. A number can still be any number, also one that the type does not allow, such as a date far outside of its range.
+/// The bytes are in the order of this machine, and both sides are the same program.
+namespace duckdb
+
+/// Bytes that are no frame. It says what is wrong with them, never what they hold.
+@derive(Eq, Show)
+pub struct BadFrame { pub why: str }
+
+/// The most rows in a chunk.
+pub const CHUNK_ROWS: u64 = 2_048
+
+priv const INTS: u8 = 1
+priv const FLOATS: u8 = 2
+priv const WIDE: u8 = 3
+priv const INTERVALS: u8 = 4
+priv const TEXT: u8 = 5
+priv const NULLS: u8 = 6
+/// What has no form here: lists, maps, structs, and what DuckDB could not give.
+const OTHER: u8 = 7
+
+/// In front of the values: the kind, whether there is a validity, six zeros, and the number of bytes of text.
+const HEAD: u64 = 16
+
+/// The kind of data that a column of the type has.
+priv fn Type.form(t: Type) -> u8 {
+    match t {
+        .Float | .Double => FLOATS,
+        .HugeInt | .UHugeInt | .Uuid => WIDE,
+        .Decimal { width, .. } => if width > 18 { WIDE } else { INTS },
+        .Interval => INTERVALS,
+        .Varchar | .Blob | .Bit => TEXT,
+        .Null => NULLS,
+        .List { .. } | .Array { .. } | .Map { .. } | .Struct { .. } | .Other { .. } => OTHER,
+        _ => INTS,
+    }
+}
+
+/// How many numbers of eight bytes `rows` rows of a form have.
+priv fn words(form: u8, rows: u64) -> u64 {
+    match form { INTS | FLOATS => rows, WIDE => rows * 2, INTERVALS => rows * 3, TEXT => rows + 1, _ => 0 }
+}
+
+/// The bytes of a vector.
+pub fn vector_frame(v: Vector) -> Vec<u8> needs { Native } {
+    let (form, text): (u8, u64) = match v.data {
+        .Ints(_) => (INTS, 0), .Floats(_) => (FLOATS, 0), .Wide(_) => (WIDE, 0), .Intervals(_) => (INTERVALS, 0),
+        .Text { bytes, .. } => (TEXT, bytes.len()), .Null => (NULLS, 0), _ => (OTHER, 0),
+    }
+    let valid = v.valid.len()
+    let numbers = HEAD + valid
+    let size = words(form, v.rows) * 8
+    let out: Vec<u8> = Vec.filled(numbers + size + text, 0)
+    out[0] = form
+    out[1] = if valid > 0 { 1 } else { 0 }
+    for i: u64 in 0..8 { out[8 + i] = (text >> (i * 8) & 0xff).to_u8() }
+    out.copy_from_slice(HEAD, v.valid, 0, valid)
+    match v.data {
+        .Ints(x) | .Intervals(x) => Native.put_ints(x, mut out.slice_mut(numbers, numbers + size)),
+        .Floats(x) => Native.put_floats(x, mut out.slice_mut(numbers, numbers + size)),
+        .Wide(x) => Native.put_words(x, mut out.slice_mut(numbers, numbers + size)),
+        .Text { offsets, bytes } => {
+            Native.put_words(offsets, mut out.slice_mut(numbers, numbers + size))
+            out.copy_from_slice(numbers + size, bytes, 0, text)
+        },
+        _ => {},
+    }
+    out
+}
+
+/// The most bytes that the frame of a vector can have, with `text` bytes of text.
+pub fn vector_limit(ty: Type, rows: u64, text: u64) -> u64 {
+    let form = ty.form()
+    HEAD + rows + words(form, rows) * 8 + if form == TEXT { text } else { 0 }
+}
+
+/// The vector of `rows` rows whose bytes these are. It fails when they don't belong to the type, or don't fit together.
+pub fn read_vector_frame(b: [u8], ty: Type, rows: u64) -> Vector needs { Native } fails { BadFrame } {
+    if rows == 0 || rows > CHUNK_ROWS { fail BadFrame { why: "$rows rows in a chunk" } }
+    if b.len() < HEAD { fail BadFrame { why: "a vector of ${b.len()} bytes" } }
+    let form = b[0]
+    // DuckDB can fail to give the values of any type.
+    if form != ty.form() && form != OTHER { fail BadFrame { why: "values of another type" } }
+    if b[1] > 1 { fail BadFrame { why: "a validity that is none" } }
+    let text: u64 = 0
+    for i: u64 in 0..8 { text = text | b[8 + i].to_u64() << (i * 8) }
+    let valid_bytes = if b[1] == 1 { rows } else { 0 }
+    let numbers = HEAD + valid_bytes
+    let size = words(form, rows) * 8
+    if b.len() < numbers + size || b.len() - numbers - size != text || (form != TEXT && text != 0) { fail BadFrame { why: "a vector whose length is wrong" } }
+    let valid = b[HEAD..numbers].to_vec()
+    let body = b[numbers..numbers + size]
+    for x in valid { if x > 1 { fail BadFrame { why: "a validity that is none" } } }
+    let data: Data = match form {
+        INTS => {
+            let x = ints_of(body)
+            for i in 0..valid.len() { if valid[i] == 0 && x[i] != 0 { fail BadFrame { why: "a NULL with a value" } } }
+            .Ints(x)
+        },
+        INTERVALS => .Intervals(ints_of(body)),
+        FLOATS => {
+            let x: Vec<f64> = Vec.filled(size / 8, 0.0)
+            Native.get_floats(body, mut x.slice_mut(0, size / 8))
+            .Floats(x)
+        },
+        WIDE => .Wide(words_of(body)),
+        TEXT => {
+            let offsets = words_of(body)
+            let good = offsets[0] == 0 && offsets[rows] == text
+            for i in 0..rows { if offsets[i] > offsets[i + 1] { good = false } }
+            for i in 0..valid.len() { if valid[i] == 0 && offsets[i] != offsets[i + 1] { good = false } }
+            if !good { fail BadFrame { why: "text whose ends are wrong" } }
+            .Text { offsets, bytes: b[numbers + size..b.len()].to_vec() }
+        },
+        NULLS => .Null,
+        _ => .Unsupported,
+    }
+    Vector { rows, valid, data }
+}
+
+priv fn ints_of(b: [u8]) -> Vec<i64> needs { Native } {
+    let x: Vec<i64> = Vec.filled(b.len() / 8, 0)
+    Native.get_ints(b, mut x.slice_mut(0, b.len() / 8))
+    x
+}
+
+priv fn words_of(b: [u8]) -> Vec<u64> needs { Native } {
+    let x: Vec<u64> = Vec.filled(b.len() / 8, 0)
+    Native.get_words(b, mut x.slice_mut(0, b.len() / 8))
+    x
+}
+
+priv const DECIMAL: u8 = 64
+/// A type without a form here. It comes back as `.Other`.
+const UNKNOWN: u8 = 255
+
+fn Type.code(t: Type) -> u8 {
+    match t { .Null => 1, .Boolean => 2, .TinyInt => 3, .SmallInt => 4, .Integer => 5, .BigInt => 6, .UTinyInt => 7, .USmallInt => 8, .UInteger => 9, .UBigInt => 10, .HugeInt => 11, .UHugeInt => 12, .Float => 13, .Double => 14, .Date => 15, .Time => 16, .TimeNs => 17, .TimeTz => 18, .Interval => 19, .Uuid => 20, .Timestamp => 21, .TimestampS => 22, .TimestampMs => 23, .TimestampNs => 24, .TimestampTz => 25, .Varchar => 26, .Blob => 27, .Bit => 28, .Decimal { .. } => DECIMAL, _ => UNKNOWN }
+}
+
+priv fn coded(code: u8, width: u8, scale: u8) -> Type fails { BadFrame } {
+    if code == DECIMAL {
+        if width == 0 || width > 38 || scale > width { fail BadFrame { why: "a decimal that is none" } }
+        return .Decimal { width: width.to_u32(), scale: scale.to_u32() }
+    }
+    match code { 1 => .Null, 2 => .Boolean, 3 => .TinyInt, 4 => .SmallInt, 5 => .Integer, 6 => .BigInt, 7 => .UTinyInt, 8 => .USmallInt, 9 => .UInteger, 10 => .UBigInt, 11 => .HugeInt, 12 => .UHugeInt, 13 => .Float, 14 => .Double, 15 => .Date, 16 => .Time, 17 => .TimeNs, 18 => .TimeTz, 19 => .Interval, 20 => .Uuid, 21 => .Timestamp, 22 => .TimestampS, 23 => .TimestampMs, 24 => .TimestampNs, 25 => .TimestampTz, 26 => .Varchar, 27 => .Blob, 28 => .Bit, UNKNOWN => .Other { id: 0 }, _ => fail BadFrame { why: "a type that is none" } }
+}
+
+/// The names and types of columns.
+pub fn columns_frame(columns: Vec<Column>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in columns {
+        let (width, scale): (u8, u8) = if c.ty is .Decimal { width, scale } { (width.to_u8(), scale.to_u8()) } else { (0, 0) }
+        out.push(c.ty.code())
+        out.push(width)
+        out.push(scale)
+        let name = std.bytes.of_str(c.name)
+        for i: u64 in 0..4 { out.push((name.len() >> (i * 8) & 0xff).to_u8()) }
+        out.append_copy(name)
+    }
+    out
+}
+
+/// The columns whose bytes these are, `count` of them.
+pub fn read_columns_frame(b: [u8], count: u64) -> Vec<Column> fails { BadFrame } {
+    let out: Vec<Column> = []
+    let at: u64 = 0
+    while at < b.len() {
+        if out.len() == count { fail BadFrame { why: "more than $count columns" } }
+        if b.len() - at < 7 { fail BadFrame { why: "a column that is cut" } }
+        let ty = coded(b[at], b[at + 1], b[at + 2])?
+        let size: u64 = 0
+        for i: u64 in 0..4 { size = size | b[at + 3 + i].to_u64() << (i * 8) }
+        at += 7
+        if size > b.len() - at { fail BadFrame { why: "a name that is cut" } }
+        out.push(Column { name: std.text.from_utf8_lossy(b[at..at + size]), ty })
+        at += size
+    }
+    if out.len() != count { fail BadFrame { why: "${out.len()} columns instead of $count" } }
+    out
+}
