@@ -156,6 +156,8 @@ Optional keys after `files_processed`, omitted when empty: `failed_files`, `unre
 - Over the threshold without `confirm`: 400 `Delete would affect %d rows (threshold: %d). Set confirm=true to proceed.` Only a dry run can reach it, because of check 5.
 - Dry run: 200, `deleted_count` is what would go, `rewritten_files` 0. [run]
 - Some files failed: 207, `success:false`, `error` `%d of %d files failed to process`, `failed_files`.
+- **A table with files in cold storage**: the hot rows are deleted, and the answer is a 207 with `cold_not_examined` and `success: false`, also for a dry run and when no hot row matches, because queries still return the cold rows that match. A retry does not help for those. When there is also a reason to retry, such as a file whose replacement is not decided, the answer is the 503 for that one with `cold_not_examined` in it **[diff]**: Go gives a 207. Hot copies of cold files are left alone.
+  A condition has to mean what it means in a query, where each column has the type that fits the cold files too. So DuckDB also gets files without rows that have their columns, from the lists in memory. The store is not asked. When those columns are not known, or have a type that such a file cannot have, the answer is a 503, and nothing is changed.
 - A column no file has: matches nothing, 200, and so does a clause that DuckDB cannot apply to the types, such as `host + 1 = 2` with a text. [run] Unknown functions, syntax errors and values that cannot be converted, such as `v = 'text'`: 500 `Failed to find affected files: could not count the rows of <key>: <DuckDB text>`. [run]
 - **Quirk:** `where: "WHERE 1=1"` with `confirm` passes the full-table check and then fails 500 with a parser error. [run]
 

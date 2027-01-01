@@ -8,7 +8,7 @@ are moved by the server yet, so this script moves them as docs/spec/tiering.md s
 without a license and with tiering off. Without the store local data stays available, and a table with cold files is
 refused and never answered in part. No key, bucket or address may show up in an answer, and no key in the log.
 """
-import atexit, http.client, http.server, json, os, signal, socket, ssl, subprocess, sys, tempfile, threading, time
+import hashlib, atexit, http.client, http.server, json, os, signal, socket, ssl, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'conformance'))
 import s3
 
@@ -154,7 +154,23 @@ proxy.mode = 'pass'
 # Whatever takes files away or copies them leaves these tables whole, and nothing in the store.
 start({**cold, **fixed, 'ARC_DELETE_ENABLED': 'true', 'ARC_COMPACTION_ENABLED': 'true'})
 as_json = {'content-type': 'application/json'}
-assert ask('POST', '/api/v1/delete', json.dumps({'database': 'k', 'measurement': 'both', 'where': 'v = 5', 'confirm': True}), as_json)[0] == 503
+def delete(where, **more): return (lambda a: (a[0], json.loads(a[1])))(ask('POST', '/api/v1/delete', json.dumps({'database': 'k', 'measurement': 'both', 'where': where, 'confirm': True, **more}), as_json))
+# Nobody knows the columns of these files in cold storage, so the condition could mean something else than in a query.
+status, o = delete('v = 5'); assert status == 503 and 'column types' in o['error'], (status, o); whole(); stop()
+path = data + '/_arc_tiering/files/k/both.json'; listed = json.load(open(path)); columns = '[{"name":"v","kind":"int64"}]'
+name = hashlib.sha256(columns.encode()).hexdigest()[:32]; listed['schemas'] = [{'id': name, 'columns': json.loads(columns)}]
+for f in listed['files']: f['schema'] = name
+json.dump(listed, open(path, 'w')); start({**cold, **fixed, 'ARC_DELETE_ENABLED': 'true', 'ARC_COMPACTION_ENABLED': 'true'})
+# The rows with 4 and 5 are on the disk, the others are in the store, and one file of those also on the disk.
+copy = [f for f in files('both') if f in [x['key'] for x in listed['files']]]; assert len(copy) == 1
+for where, n in (('v = 5', 1), ('v = 0', 0), ('v < 5', 1)):
+    status, o = delete(where, dry_run=True); assert status == 207 and o['deleted_count'] == n and o['cold_not_examined'] and not o['success'], (where, status, o)
+whole(); status, o = delete('v IN (0, 5)'); assert status == 207 and o['deleted_count'] == 1 and o['cold_not_examined'] and copy[0] in files('both'), (status, o)
+assert rows(count('both')) == [[5, 5, 10]]
+# Also while the store does not answer.
+proxy.mode = 'refuse'; status, o = delete('v = 4'); assert status == 207 and o['deleted_count'] == 1, (status, o); proxy.mode = 'pass'
+for v in (4, 5): assert ask('POST', '/api/v1/write/line-protocol', 'both v=%di %d\n' % (v, 1_700_000_000_000_000_000 + v * 3_600_000_000_000), {'x-arc-database': 'k'})[0] == 204
+assert ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200; until('the cold rows', lambda: query(count('both'))[0] == 200); whole()
 assert ask('DELETE', '/api/v1/databases/k?confirm=true')[0] == 409
 # Some rows of a local file, which is written again on the disk and not in a store.
 assert ask('POST', '/api/v1/write/line-protocol', 'split v=1i 1700000000000000000\nsplit v=2i 1700000001000000000\n', {'x-arc-database': 'k'})[0] == 204

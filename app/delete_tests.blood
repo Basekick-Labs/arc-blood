@@ -27,13 +27,13 @@ fn write_rows(db: duckdb.Db, root: str, path: str, rows: str) needs { duckdb.Nat
 }
 
 /// How many rows a delete finds, or why it is refused.
-fn found(condition: str) -> str needs { lifecycle.Store, lifecycle.RowCounts, query.Anchors, storage.Storage, compaction.OpenJobs, compaction.Readers, std.Log } { found_in("m", condition) }
+fn found(condition: str) -> str needs { lifecycle.Store, lifecycle.RowCounts, ingest.ColdTypes, std.sys.Fs, query.Anchors, storage.Storage, compaction.OpenJobs, compaction.Readers, std.Log } { found_in("m", condition) }
 
-fn found_in(measurement: str, condition: str) -> str needs { lifecycle.Store, lifecycle.RowCounts, query.Anchors, storage.Storage, compaction.OpenJobs, compaction.Readers, std.Log } {
+fn found_in(measurement: str, condition: str) -> str needs { lifecycle.Store, lifecycle.RowCounts, ingest.ColdTypes, std.sys.Fs, query.Anchors, storage.Storage, compaction.OpenJobs, compaction.Readers, std.Log } {
     let cancel = server.Cancel.new()
     defer cancel.release()
     let checked = match arc_sql.check_where(condition) { .Ok(w) => w.text, .Err(why) => return why }
-    let files = lifecycle.affected_files("d", measurement, checked, cancel) catch { e => return "${e.status} ${e.text}" }
+    let (files, _) = lifecycle.affected_files("d", measurement, checked, "${storage.object_uri(.Hot, "tmp") ?? ""}/types", cancel) catch { e => return "${e.status} ${e.text}" }
     let rows: i64 = 0
     for f in files { rows += f.rows }
     "$rows"
@@ -135,4 +135,42 @@ test "a delete reads the files that a query with the same times reads, and so ha
             ] { assert "$condition: ${found(condition)}" == "$condition: $rows" }
         }
     }
+}
+
+test "a delete gives each column the type that a query gives it with the files in cold storage" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, duckdb.Native } {
+        let tmp = std.test.TempDir.with_prefix("arc-delete-")?
+        defer tmp.close() ?? ()
+        let root = tmp.path()
+        let db = duckdb.open()?
+        defer duckdb.close(db)
+        for dir in ["d/m/2026", "far", "_arc_tiering/files/d"] { std.sys.Fs.make_dir_all("$root/$dir")? }
+        // Alone, `v` is a number here, and nobody has heard of `c`.
+        write_rows(db, root, "d/m/2026/a.parquet", "SELECT * FROM (VALUES (1::BIGINT, 10::BIGINT), (2, 9), (3, 100)) t(time, v)")?
+        write_rows(db, root, "far/b.parquet", "SELECT * FROM (VALUES (4::BIGINT, '9', 7::BIGINT)) t(time, v, c)")?
+        std.sys.Fs.write("$root/_arc_tiering/files/d/m.json", std.bytes.of_str(r#"{"version":1,"schemas":[{"id":"eca2b20550f81ed1b32f06e1a24db572","columns":[{"name":"v","kind":"string"},{"name":"c","kind":"int64"}]}],"files":[{"key":"2026/b.parquet","tag":"abcd1234","state":"cold","size":7,"since":0,"schema":"eca2b20550f81ed1b32f06e1a24db572"}],"drop":[]}"#))?
+        provide {
+            storage.Storage.Local([storage.LocalStore { id: .Hot, path: root.clone() }]), query.Anchors.Stored(false), lifecycle.RowCounts.DuckDb(db), compaction.Readers.None, compaction.FileLocks.Live(""), lifecycle.Store.Hot,
+            compaction.OpenJobs.Live, tiering.Cold.Lists, compaction.Elsewhere.OfCold, compaction.OpenJobs.AndElsewhere, ingest.ColdTypes.OfTiering,
+        } {
+            let hold = compaction.FileLocks.hold("", std.time.millis(0))?
+            compaction.OpenJobs.sync(hold)
+            compaction.FileLocks.release(move hold)
+            compaction.OpenJobs.let_queries_read()
+            assert load_cold() == ""
+            for (condition, rows) in [("v > '5'", 1i64), ("v = '10'", 1), ("v < '9'", 2), ("c IS NULL", 3), ("c = 7", 0), ("typeof(v) = 'VARCHAR'", 3)] {
+                let both = one_of(db, "SELECT count(*) FROM read_parquet(['$root/d/m/2026/a.parquet', '$root/far/b.parquet'], union_by_name=true) WHERE ($condition) AND filename LIKE '%/a.parquet'")?
+                assert "$condition: ${found(condition)}, $both" == "$condition: $rows, $rows"
+            }
+        }
+    }
+}
+
+fn one_of(db: duckdb.Db, sql: str) -> i64 needs { duckdb.Native, std.sys.Poll } fails { duckdb.Error } {
+    let conn = duckdb.acquire(db, .None)?
+    defer duckdb.release(move conn)
+    let rows = duckdb.query(conn, sql, .None)?
+    defer duckdb.free(move rows)
+    let .Some(chunk) = duckdb.next(rows)? else { return -1 }
+    match chunk.columns[0].data { .Ints(n) => n[0], _ => -1 }
 }
