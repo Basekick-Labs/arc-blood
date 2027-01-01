@@ -305,7 +305,7 @@ Names, help texts and bounds are Go's. With the export off all of them are 0.
 | `export_backlog_files_total` | Files of ingest that were written before the process began, when they are committed. They are not in the histogram |
 | `export_pending_seconds` | How long the oldest file that a flush reported has waited. A pass covers what was reported before it began, and only when it leaves nothing behind; so the value goes on growing while a day waits, a pass fails, or more files are there than one commit takes. 0 with `ingest_export_interval = 0`, because then no flush reports |
 | `vanished_passes_total` | Passes after which days wait because files went while they looked three times |
-| `files_left_out` | see section 4 |
+| `files_left_out` | Files that no table gets, as of the last pass of each table |
 
 Files of compaction, and files that a row delete wrote again, count in none of these: their rows were there before. `ingest_appends_total`, `ingest_append_files_total` and `ingest_append_fallbacks_total` stay 0 **[diff]**: each pass compares the whole table, and none only adds. The series for single tables (`export_lag_table_series`, 0 by default) do not exist yet. `load_fresh_total` belongs to the catalog.
 
