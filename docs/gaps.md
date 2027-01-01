@@ -146,12 +146,6 @@ Cases that are recorded from Go Arc and do not run against the port. `delete/tim
 | `prometheus/type-conflict` | a measurement that line protocol wrote with other types |
 | `prometheus/limits` | the decoded size, and labels repeated in every sample, count against server.max_payload_size |
 | `prometheus/log` | rows that only the write-ahead log holds when the server is killed |
-| `swap/rows+live` | several measurements and hours, NULLs, late rows, a new column and one that changes its type |
-| `swap/killed` | each engine is killed with rows only in its log, and the next one recovers them |
-| `swap/killed+live` | each engine is killed with rows only in its log, and the next one recovers them |
-| `swap/compacted+live` | a compacted day, read and then written to again, late |
-| `swap/compacted-again` | hours compacted by one engine, again with late rows by the other, then the day, and what comes later still |
-| `swap/compacted-again+live` | hours compacted by one engine, again with late rows by the other, then the day, and what comes later still |
 
 <!-- end cases -->
 
