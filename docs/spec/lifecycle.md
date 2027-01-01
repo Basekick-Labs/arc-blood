@@ -108,6 +108,7 @@ A database exists if `<db>/.arc-database` exists or it holds at least one file (
 DELETE order (1068): 403 `Delete operations are disabled. Set delete.enabled=true in arc.toml to enable.`; name check; 400 `Confirmation required. Add ?confirm=true to delete the database.` (only the exact text `true`: `TRUE` fails); 403 `Cannot delete reserved database '_schema'`; 404. [run] Then:
 
 1. Flush the ingest buffer for the database. Failure: 503, `Retry-After: 30`, `database deletion rejected: <err>; retry shortly`.
+   **Difference:** on an object store the port then ends the open uploads to the database, so that none of them finishes later. Failure: the same 503, and nothing is deleted.
 2. Delete all files (batch, then one by one), then staged partial uploads. Time limit 30 s x (files + 2).
 3. Only if nothing failed: drop the `_schema/<db>` anchors and the buffer's memory of the database, delete the marker, remove empty directories bottom-up (also `_schema/<db>` and `_compaction_state/<tier>/<db>`), clear query caches.
 4. 200 `{"cold_files_deleted":0,"files_deleted":2,"hot_files_deleted":1,"message":"Database 'demo' deleted successfully"}`. [run]
