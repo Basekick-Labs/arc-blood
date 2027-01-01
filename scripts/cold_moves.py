@@ -143,13 +143,13 @@ def objects():
         if not more: return out
         token = [('continuation-token', more[1])]
 
-def audit(server, tables, what):
-    """Everything moved, each named object is there, and no other one."""
+def audit(server, tables, what, late=()):
+    """Everything moved, each named object is there, and no other one. `late`: an upload that an older server had sent may be there too."""
     named = {'%s/%s-%s.parquet' % (t, e['key'][:-8], e['tag']) for t, l in server.lists().items() for e in l['files'] if e['state'] == 'cold'}
     end = time.monotonic() + 60
     while True:
         there = {o for o in objects() if not o.startswith('_arc_tiering/')}
-        if there == named and not server.hot() and not any(l['drop'] for l in server.lists().values()): break
+        if named <= there and there - named <= set(late) and not server.hot() and not any(l['drop'] for l in server.lists().values()): break
         assert time.monotonic() < end, (what, 'missing', named - there, 'not named', there - named, 'hot', server.hot(), server.said()[-3000:])
         server.ask('POST', '/api/v1/tiering/reconcile'); time.sleep(0.2)
     for t in tables: assert server.count(t) == GOOD, (what, t, server.count(t))
@@ -225,11 +225,11 @@ def stops(a):
     hits = 0
     for round in range(4):
         tables = ['s%d' % round, 'z%d' % round]; fill_beside(a, tables); a.owns()
-        seen, at, held, go = [0], random.randint(2, 7), threading.Event(), threading.Event()
+        seen, at, held, go, lines = [0], random.randint(2, 7), threading.Event(), threading.Event(), []
         def plan(line):
             seen[0] += 1
             # Only what the first server sends: the other one comes later, when `held` is set.
-            if seen[0] == at: a.live.send_signal(signal.SIGSTOP); held.set(); go.wait(100)
+            if seen[0] == at: a.live.send_signal(signal.SIGSTOP); lines.append(line); held.set(); go.wait(100)
             return 'pass'
         proxy.plan = plan; t = moves(a); until('the stop or the end', lambda: held.is_set() or not t.is_alive())
         if not held.is_set(): proxy.plan = None; continue
@@ -242,7 +242,8 @@ def stops(a):
         for _ in range(8): a.migrate(); a.ask('POST', '/api/v1/tiering/reconcile'); time.sleep(0.5)
         status, text = a.ask('POST', '/api/v1/tiering/reconcile'); assert 'another server has taken' in a.said(), (status, text, a.said()[-3000:])
         late.end('the server that was stopped at its change %d goes on' % at); a.end()
-        audit(b, tables, 'after the first one went on'); watch.end('the other server meanwhile'); a = b
+        # Its object has a name of its own, and no list will ever name it.
+        audit(b, tables, 'after the first one went on', [x.split()[1].split('?')[0].split('/%s/' % PREFIX, 1)[1] for x in lines if x.startswith('PUT ')]); watch.end('the other server meanwhile'); a = b
     assert hits >= 2, hits; return a
 
 a = kills(); a = loses(a); a = stops(a); a.stop()
