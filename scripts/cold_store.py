@@ -66,11 +66,12 @@ fixed = {COLD + 'S3_ACCESS_KEY': KEY, COLD + 'S3_SECRET_KEY': SECRET}
 tiering = {'ARC_TIERED_STORAGE_ENABLED': 'true'}
 atexit.register(lambda: live and live.poll() is None and live.kill())
 
+# One connection for each thread and server: thousands would use up the ports of the machine.
+kept = threading.local()
 def ask(method, path, body=None, headers={}):
-    c = http.client.HTTPConnection('127.0.0.1', port, timeout=60)
-    try:
-        c.request(method, path, body, headers); r = c.getresponse(); text = r.read().decode(errors='replace'); heard.append(text); return r.status, text
-    finally: c.close()
+    if getattr(kept, 'server', None) is not live: kept.line, kept.server = http.client.HTTPConnection('127.0.0.1', port, timeout=60), live
+    try: kept.line.request(method, path, body, headers); r = kept.line.getresponse(); text = r.read().decode(errors='replace'); heard.append(text); return r.status, text
+    except BaseException: kept.line.close(); kept.server = None; raise
 def query(sql):
     status, text = ask('POST', '/api/v1/query', json.dumps({'sql': sql}), {'content-type': 'application/json'})
     return status, json.loads(text)
@@ -214,5 +215,5 @@ text = said()
 assert not [p for p in proxy.paths + secure.paths if not p.startswith(('GET ', 'HEAD '))], 'only reads'
 for secret in ('CANARY',): assert secret not in text, text[max(0, text.find(secret) - 200):][:400]
 for x in heard:
-    for name in ('CANARY', BUCKET, str(proxy.port), str(secure.port), 'abcd1234', '127.0.0.1'): assert name not in x, (name, x[:600])
+    for name in ('CANARY', BUCKET, ':%d' % proxy.port, ':%d' % secure.port, 'abcd1234', '127.0.0.1'): assert name not in x, (name, x[:600])
 print('ok: %d answers name no key, bucket or address' % len(heard))

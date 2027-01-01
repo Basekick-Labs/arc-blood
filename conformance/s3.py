@@ -1,5 +1,5 @@
 """One SeaweedFS for a run of the harness, and a bucket on it for each server directory."""
-import atexit, contextlib, datetime, hashlib, hmac, http.client, json, os, re, shutil, signal, socket, subprocess, tempfile, threading, time
+import atexit, contextlib, datetime, hashlib, hmac, http.client, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 import urllib.parse, xml.etree.ElementTree
 from pathlib import Path
 
@@ -29,6 +29,9 @@ class Store:
             raise OSError("cases on S3 need SeaweedFS: run scripts/fetch-seaweedfs.sh")
         self.dir, self.proc = tempfile.mkdtemp(prefix="arc-conf-s3-"), None
         atexit.register(self.close)
+        # `timeout` ends a script with this signal, and without a handler the store would stay.
+        if threading.current_thread() is threading.main_thread() and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
         try:
             # Between the choice of a port and its use, another process can take it.
             for last in (False, False, True):

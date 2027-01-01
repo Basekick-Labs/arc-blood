@@ -1,0 +1,211 @@
+/// What becomes of the tables when their database is deleted. Section 7 of `docs/spec/iceberg.md`.
+namespace iceberg_export
+
+/// The export's part of the delete of a database, in three calls, as `lifecycle.ExportedTables` has them. No pass of the database runs
+/// from the first one on until nothing of its tables is left, which can be long after the last: [[run_drops]] does that work, and has to
+/// run also when the export is off.
+pub service Drops {
+    /// Waits a moment for a pass that runs, and reads which tables there are. Returns the number for the other calls.
+    fn look(database: str) -> u64;
+    /// Nothing is deleted yet. Afterwards nobody finds the tables, or this says why; that is for a client and names no path.
+    fn dropping(ticket: u64) -> Option<str>;
+    /// The delete is over. Without `dropping` before it, the tables are as they were.
+    fn dropped(ticket: u64);
+
+    /// Takes up the drops that an earlier process did not end. Call it once, before any pass. It deletes nothing itself.
+    fn take_up() fails { sql.Error };
+    /// Does what is due. False when that was nothing. For one task.
+    fn work() -> bool;
+    /// The databases whose tables are not all gone, and why. The reason can have paths in it: only for administrators.
+    fn unfinished() -> Vec<(str, str)>;
+}
+
+/// How long the delete waits for a pass. Ingest still takes rows then.
+priv const WAIT_FOR_PASS: std.time.Duration = std.time.millis(2_000)
+/// How long it tries to write the drop down, while ingest of the database waits. Another drop can be in the way for a moment: they
+/// change the same setting of the catalog's connection, and [[iceberg.begin_drop]] then fails before it writes anything.
+priv const WAIT_FOR_CATALOG: std.time.Duration = std.time.millis(500)
+/// After so many tries what cannot be read stays. Only for a drop of an earlier process, see [[iceberg.resume_drop]].
+priv const TRIES: u64 = 5
+priv const LONGEST_PAUSE_MS: u64 = 60_000
+
+priv const STILL_THERE: str = "its tables for other engines could not be dropped; the server log says why, and the server tries again"
+
+/// `id`: of the drop, "" before it was begun. `durable`: it is written down. `over`: the delete has ended. `old`: from an earlier process. `looks`: how often its end came as far as
+/// the files.
+priv struct Case {
+    database: str
+    space: iceberg.Space
+    seen: Option<Vec<iceberg.Seen>> = .None
+    id: str = ""
+    durable: bool = false
+    over: bool = false
+    old: bool = false
+    tries: u64 = 0
+    looks: u64 = 0
+    next_at: u64 = 0
+    why: str = ""
+}
+
+/// `at_work`: the case that `work` has now, 0 for none.
+priv struct Open { last: u64 = 0, cases: std.BTreeMap<u64, Case>, at_work: u64 = 0 }
+
+priv fn new_open() -> std.sync.Shared<std.sync.Mutex<Open>> { std.sync.Shared.new_mutex(Open { cases: std.BTreeMap.new() }) }
+
+pub layer Drops.Live(s: Tables): Drops needs { Queue, sql.Db, storage.Storage, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let all: std.sync.Shared<std.sync.Mutex<Open>> = new_open()
+
+    fn look(database: str) -> u64 {
+        // A pass that does not end in time can write files, but makes no table any more once the drop is written down.
+        let _ = Queue.block(database, WAIT_FOR_PASS)
+        let space = s.space_of(database)
+        let seen = try iceberg.look(space)
+        if seen is .Err(e) { std.Log.warn("The Iceberg tables of a database that is to be deleted could not be read before; they are looked for again", [.Str("database", database), .Str("error", e.text())]) }
+        let c = Case { database: database.clone(), space, seen: if seen is .Ok(v) { .Some(v.clone()) } else { .None } }
+        all.with_mutex { mut o =>
+            o.last += 1
+            o.cases.insert(o.last, c)
+            o.last
+        }
+    }
+
+    fn dropping(ticket: u64) -> Option<str> {
+        let .Some(c) = all.with_mutex({ o => o.cases.get_cloned(ticket) }) else { return .None }
+        let start = std.sys.Clock.now()
+        let found = begin_case(mut c)
+        while !c.durable && wait_more(start, WAIT_FOR_CATALOG) { found = begin_case(mut c) }
+        if !c.durable { std.Log.error("The Iceberg tables of a database that is deleted are still there, and will name files that are gone; the server tries again", [.Str("database", c.database), .Str("error", c.why)]) }
+        all.with_mutex { mut o => o.cases.insert(ticket, c) }
+        if found { .Some(STILL_THERE.clone()) } else { .None }
+    }
+
+    fn dropped(ticket: u64) {
+        let .Some(c) = all.with_mutex({ o => o.cases.get_cloned(ticket) }) else { return }
+        if c.id.is_empty() {
+            all.with_mutex { mut o => { let _ = o.cases.remove(ticket) } }
+            Queue.unblock(c.database)
+            return
+        }
+        c.over = true
+        // This drop is for all that an earlier one of the same tables has left, and begins again when it replaces one: that one can have
+        // begun again after this, and then the record is not this one's. One that is worked on now ends by itself.
+        let replaced = all.with_mutex { mut o =>
+            let old = [n for (n, e) in o.cases.entries_cloned() if e.over && n != o.at_work && e.space.space == c.space.space]
+            for n in old { let _ = o.cases.remove(n) }
+            if !old.is_empty() { c.durable = false }
+            o.cases.insert(ticket, c.clone())
+            old.len()
+        }
+        for _ in 0u64..replaced { Queue.unblock(c.database) }
+    }
+
+    fn take_up() fails { sql.Error } {
+        for d in iceberg.drops()? {
+            let database = storage.database_of(s.space_prefix, "${d.space}.db") ?? ""
+            let space = iceberg.Space { space: d.space.clone(), store: .Hot, root: root_of_hot(), dir: d.dir.clone() }
+            let _ = Queue.block(database, std.time.millis(0))
+            all.with_mutex { mut o =>
+                o.last += 1
+                o.cases.insert(o.last, Case { database, space, id: d.id.clone(), durable: true, over: true, old: true })
+            }
+        }
+    }
+
+    fn work() -> bool {
+        if !Queue.may_drop() { return false }
+        defer Queue.drop_over()
+        let now = std.sys.Clock.now()
+        let due: Option<(u64, Case)> = all.with_mutex { mut o =>
+            let found: Option<(u64, Case)> = .None
+            for (n, c) in o.cases.entries_cloned() { if c.over && c.next_at <= now { found = .Some((n, c.clone())); o.at_work = n; break } }
+            found
+        }
+        let .Some((ticket, c)) = due else { return false }
+        let gone = finish_case(s, mut c)
+        if gone {
+            // What the delete left gets a new table, and a name without files is forgotten.
+            for m in tables_of(s, c) { Queue.changed("${c.database}/$m/", true) }
+            Queue.unblock(c.database)
+        } else {
+            c.tries += 1
+            c.next_at = std.sys.Clock.now().saturating_add(std.num.min(250u64 << std.num.min(c.tries, 20), LONGEST_PAUSE_MS) * 1_000_000)
+        }
+        all.with_mutex { mut o =>
+            o.at_work = 0
+            if gone { let _ = o.cases.remove(ticket) } else { o.cases.insert(ticket, c) }
+        }
+        true
+    }
+
+    fn unfinished() -> Vec<(str, str)> { all.with_mutex { o => [(c.database.clone(), c.why.clone()) for (_, c) in o.cases.entries_cloned() if c.over] } }
+}
+
+/// Ends the drops until the caller's scope is cancelled. What is left then is taken up by the next process.
+pub fn run_drops() needs { Drops, std.tasks.Tasks } {
+    while !cancelled() {
+        if Drops.work() { continue }
+        if (try std.tasks.sleep(IDLE)) is .Err(_) { return }
+    }
+}
+
+priv fn root_of_hot() -> str needs { storage.Storage } {
+    let root = if storage.Storage.configured(.Hot) is .Some(info) { info.root.clone() } else { "" }
+    if root.ends_with("/") { root } else { "$root/" }
+}
+
+/// Where the tables of a database are.
+fn Tables.space_of(s: Tables, database: str) -> iceberg.Space needs { storage.Storage } {
+    // None only for a name that no database has.
+    let space = storage.namespace_of(s.space_prefix, database) ?? "${s.space_prefix}_$database"
+    iceberg.Space { store: .Hot, root: root_of_hot(), dir: s.dir_of(space), space }
+}
+
+/// Writes the drop down and takes the tables from the readers. True when one can still be found.
+priv fn begin_case(mut c: Case) -> bool needs { sql.Db, storage.Storage, std.Log, std.sys.Random } {
+    // Also when it fails: this says that the delete came so far.
+    c.id = "none"
+    let id = iceberg.new_uuid() catch { e => { c.why = e.text(); return true } }
+    let b = iceberg.begin_drop(c.space, c.seen.clone(), id)
+    c.id = id
+    c.durable = b.durable
+    c.why = std.text.join(b.problems, "; ")
+    if b.durable && !b.problems.is_empty() { std.Log.warn(if b.found { "An Iceberg table of a database that is deleted can still be found; the server tries again" } else { "The Iceberg tables of a database that is deleted are dropped, with problems" }, [.Str("database", c.database), .Str("problems", c.why)]) }
+    b.found
+}
+
+/// True when nobody can find a table of the drop any more, so that passes may run again.
+priv fn finish_case(s: Tables, mut c: Case) -> bool needs { Queue, sql.Db, storage.Storage, std.Log, std.sys.Random } {
+    if !c.durable {
+        // What was seen then is old by now.
+        c.seen = .None
+        let _ = begin_case(mut c)
+        if !c.durable { return false }
+    }
+    if !c.database.is_empty() && Queue.runs(c.database) { return false }
+    let before = c.why.clone()
+    let e = if c.old { iceberg.resume_drop(c.space, c.id, c.looks + 1 >= TRIES) } else { iceberg.end_drop(c.space, c.id) }
+    if e.looked { c.looks += 1 }
+    c.why = std.text.join(e.problems, "; ")
+    // Each problem once, not at every try.
+    if !c.why.is_empty() && c.why != before {
+        std.Log.warn(if e.complete { "The Iceberg tables of a deleted database are gone, but not all of their files" } else { "The Iceberg tables of a deleted database are not gone yet; the server tries again" },
+            [.Str("database", c.database), .Str("problems", c.why)])
+    }
+    e.complete
+}
+
+/// The measurements that are left, and those that the queue knows.
+priv fn tables_of(s: Tables, c: Case) -> Vec<str> needs { Queue, storage.Storage } {
+    let out: Vec<str> = []
+    if c.database.is_empty() { return out }
+    let level = storage.Storage.list_level(.Hot, "${c.database}/") ?? storage.Level { dirs: [], files: [] }
+    let own = s.own(storage.Storage.configured(.Hot) is .Some(info) && info.folds_case)
+    for d in level.dirs { if !own.hides_table(c.database, d) { out.push(d.clone()) } }
+    let start = "${c.database}/"
+    for t in Queue.states() {
+        if !t.table.starts_with(start) { continue }
+        let m: str = t.table[start.len()..t.table.len() - 1].clone()
+        if !out.any({ o => o == m }) { out.push(m) }
+    }
+    out
+}
