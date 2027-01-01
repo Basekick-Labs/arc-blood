@@ -39,10 +39,19 @@ pub struct Unreadable { pub why: str, pub stop: bool }
 
 priv fn unreadable(why: str) -> Unreadable { Unreadable { why: why.clone(), stop: false } }
 
-/// Rows that go into the buffer together. `base` is the row whose time decides the unit: the first of the rows
-/// that Go Arc would write together.
+/// Rows that go into the buffer together. They are read with the rows of `of` around them, some of which are stored already:
+/// units, types and refusals are those of the whole, so they are the same in every pass.
 @derive(Copy)
-pub struct LoggedPart { pub from: u64, pub to: u64, pub base: u64 = 0 }
+pub struct LoggedPart {
+    pub from: u64
+    pub to: u64
+    /// Without it the part is read alone.
+    pub of: Option<wal.RowRange> = .None
+    /// In an entry of rows the first time decides the unit, and again after each so many rows; 0 is never.
+    pub unit_rows: u64 = 0
+}
+
+priv fn LoggedPart.read(p: LoggedPart) -> wal.RowRange { p.of ?? wal.RowRange { from: p.from, to: p.to } }
 
 /// Says in an entry that its times are in microseconds, with the value `us`. Without it the unit is guessed
 /// from the size of the first time. Entries of Go Arc hold what a client sent, so this is a name that no
@@ -51,6 +60,9 @@ pub const TIME_UNIT: str = "_arc_time_unit"
 
 /// Says in an entry which columns are decimals: a map from their names to digits and decimals, as `20,4`. Their values are text.
 pub const DECIMALS: str = "_arc_decimals"
+
+/// Into so many parts an entry of rows goes at most, before those with too many cells are cut further.
+const MOST_STEPS: u64 = 1000
 
 /// The most cells of one part. Rows with many different names make mostly empty columns.
 const PART_CELLS: u64 = 2_097_152
@@ -291,38 +303,44 @@ pub fn Logged.has_rows_form(l: Logged) -> bool { l.form is .Rows { .. } }
 /// replayed once some of its rows are stored.
 pub fn Logged.can_store_parts(l: Logged) -> bool { !(l.form is .Columns { time: .None, .. }) }
 
-/// The rows of `l` that are not in `stored`, in parts for the buffer. `most_rows` limits the parts of
+/// The rows of `l` that are not in `stored`, in parts for the buffer. The entry is cut as if nothing was stored. `most_rows` limits the parts of
 /// a row entry; 0 is no limit. A columnar entry stays whole unless reading it would take too much memory.
 pub fn Logged.parts(l: Logged, stored: [wal.RowRange], most_rows: u64, payload: [u8], key: std.crypto.SipKey) -> Vec<LoggedPart> fails { Unreadable } {
     let step = l.rows
     match l.form {
-        .Rows { .. } => if most_rows > 0 { step = most_rows }
+        // Each part is named in the log, so a small setting must not make a million of them.
+        .Rows { .. } => if most_rows > 0 { step = std.num.max(most_rows, (l.rows + MOST_STEPS - 1) / MOST_STEPS) }
         .Columns { ragged, time, cost, .. } => {
             if ragged is .Some(name) { fail unreadable("column ${gocompat.quote(cut_name(name))} has another length than the others") }
             if !stored.is_empty() && time is .None && l.rows > 0 { fail unreadable("the entry has no times, but some of its rows are stored") }
             step = l.rows / (cost / PART_COST + 1) + 1
         }
     }
+    let last: u64 = 0
+    for r in stored {
+        if r.from < last || r.to < r.from || r.to > l.rows {
+            fail Unreadable { why: "a checkpoint names rows up to ${r.to}, but the entry has ${l.rows}", stop: true }
+        }
+        last = r.to
+    }
     let out: Vec<LoggedPart> = []
-    let next: u64 = 0
-    for i in 0..stored.len() + 1 {
-        let (gap, after) = if i < stored.len() { (stored[i].from, stored[i].to) } else { (l.rows, l.rows) }
-        if gap < next || after < gap || after > l.rows {
-            fail Unreadable { why: "a checkpoint names rows up to $after, but the entry has ${l.rows}", stop: true }
+    let unit_rows = if l.form is .Rows { .. } { most_rows } else { 0 }
+    let skipped: u64 = 0
+    let from: u64 = 0
+    let end: u64 = 0
+    while from < l.rows {
+        if from == end { end = std.num.min(from.saturating_add(std.num.max(step, 1)), l.rows) }
+        let to = end
+        if l.form is .Rows { starts, bad } { if bad is .None { to = narrow(payload, starts, from, end, key) } }
+        // What is left of these rows.
+        let next = from
+        while next < to {
+            while skipped < stored.len() && stored[skipped].to <= next { skipped += 1 }
+            let (gap, after) = if skipped < stored.len() { (stored[skipped].from, stored[skipped].to) } else { (to, to) }
+            if next < gap { out.push(LoggedPart { from: next, to: std.num.min(gap, to), of: .Some(wal.RowRange { from, to }), unit_rows }) }
+            next = std.num.max(next, after)
         }
-        let after_stored = next
-        while next < gap {
-            let to = std.num.min(next.saturating_add(std.num.max(step, 1)), gap)
-            // Go writes the rows of a columnar entry together, and those of a row entry in batches.
-            let (base, end) = if l.form is .Rows { .. } { (next, to) } else { (after_stored, to) }
-            while next < end {
-                to = end
-                if l.form is .Rows { starts, bad } { if bad is .None { to = narrow(payload, starts, next, end, key) } }
-                out.push(LoggedPart { from: next, to, base })
-                next = to
-            }
-        }
-        next = after
+        from = to
     }
     match l.form {
         // An entry that is stored already needs no target.
@@ -361,15 +379,17 @@ pub struct Cursor {
     priv row: u64
     priv time: u64
     priv columns: Vec<u64>
-    /// Of the rows since `base` of the last part.
+    /// Of a columnar entry, once its first time was read.
     priv unit: Option<TimeUnit>
+    /// The rows that were read last, when only some of them are in the part. Without rows they could not be read together.
+    priv read: Option<(wal.RowRange, Option<Restored>)> = .None
 }
 
 /// A cursor before the first row.
 pub fn Logged.cursor(l: Logged) -> Cursor {
     match l.form {
-        .Rows { .. } => Cursor { row: 0, time: 0, columns: [], unit: .None },
-        .Columns { time, columns, .. } => Cursor { row: 0, time: time ?? 0, columns: [c.at for c in columns], unit: .None },
+        .Rows { .. } => Cursor { row: 0, time: 0, columns: [], unit: .None, read: .None },
+        .Columns { time, columns, .. } => Cursor { row: 0, time: time ?? 0, columns: [c.at for c in columns], unit: .None, read: .None },
     }
 }
 
@@ -381,19 +401,69 @@ pub struct Restored {
     pub nulled: Vec<(str, u64)> = []
 }
 
-/// The rows of one part, with the same times and types that Go Arc's recovery gives them. Parts must
+/// The rows of one part, with the times and types that they have when the entry is replayed whole. Parts must
 /// come in their order for each `cursor`. `now` is for rows without any times, in microseconds.
 pub fn Logged.batch(l: Logged, payload: [u8], part: LoggedPart, mut cursor: Cursor, now: i64, key: std.crypto.SipKey) -> Restored fails { Unreadable } {
+    let all = part.read()
+    if part.from == all.from && part.to == all.to {
+        cursor.read = .None
+        return l.read_rows(payload, all, part.unit_rows, false, mut cursor, now, key)?
+    }
+    let known = false
+    if cursor.read is .Some(r) { known = r.0 == all }
+    if !known {
+        let (row, time, columns) = (cursor.row, cursor.time, cursor.columns.clone())
+        cursor.read = .None
+        let read: Option<Restored> = match try l.read_rows(payload, all, part.unit_rows, false, mut cursor, now, key) {
+            .Ok(r) => .Some(move r),
+            .Err(_) => {
+                cursor.row = row
+                cursor.time = time
+                cursor.columns = columns.clone()
+                .None
+            }
+        }
+        cursor.read = .Some((all, move read))
+    }
+    if cursor.read is .Some((_, .Some(r))) {
+        return Restored { batch: rows_of(r.batch, part.from - all.from, part.to - all.from), dropped: r.dropped.clone(), nulled: if known { [] } else { r.nulled.clone() } }
+    }
+    // They were not stored from here with these settings. The rows that are left may be fine alone.
+    l.read_rows(payload, wal.RowRange { from: part.from, to: part.to }, part.unit_rows, true, mut cursor, now, key)?
+}
+
+/// `rest`: these rows are what is left of some that cannot be read together. Another pass can have fewer of them, so a
+/// column with any float is one of floats, whichever number comes first.
+priv fn Logged.read_rows(l: Logged, payload: [u8], part: wal.RowRange, unit_rows: u64, rest: bool, mut cursor: Cursor, now: i64, key: std.crypto.SipKey) -> Restored fails { Unreadable } {
     match l.form {
-        .Rows { starts, .. } => match move (try row_part(l.measurement, payload, starts, part, mut cursor, now, key, l.decimals)) {
+        .Rows { starts, .. } => match move (try row_part(l.measurement, payload, starts, part, unit_rows, rest, now, key, l.decimals)) {
             .Ok(r) => move r,
             .Err(e) => fail Unreadable { why: e.why.clone(), stop: true },
         },
-        .Columns { time, unit, columns, dropped, .. } => column_part(l.measurement, payload, time is .Some(_), unit, columns, dropped, part, mut cursor, now, l.decimals)?,
+        .Columns { time, unit, columns, dropped, .. } => column_part(l.measurement, payload, time is .Some(_), unit, columns, dropped, part, rest, mut cursor, now, l.decimals)?,
     }
 }
 
-priv fn row_part(measurement: [u8], payload: [u8], starts: [u64], part: LoggedPart, mut cursor: Cursor, now: i64, key: std.crypto.SipKey, specs: std.BTreeMap<str, ingest.DecimalSpec>) -> Restored fails { Unreadable } {
+/// A copy of some rows. The columns keep their types, also when no value of theirs is left.
+priv fn rows_of(b: ingest.Batch, from: u64, to: u64) -> ingest.Batch {
+    let columns: Vec<ingest.Column> = Vec.with_capacity(b.columns.len())
+    for c in b.columns {
+        let values: parquet.Column.Values = match c.values {
+            .Int64(v) => .Int64(v[from..to].to_vec()),
+            .Double(v) => .Double(v[from..to].to_vec()),
+            .String(v) => .String(v[from..to].to_vec()),
+            .Binary(v) => .Binary(v[from..to].to_vec()),
+            .Boolean(v) => .Boolean(v[from..to].to_vec()),
+            other => other.clone(),
+        }
+        let valid: Option<Vec<bool>> = .None
+        if c.valid is .Some(v) { if v[from..to].any({ x => !x }) { valid = .Some(v[from..to].to_vec()) } }
+        columns.push(ingest.Column { name: c.name.clone(), tag: c.tag, values: move values, valid: move valid, stored_as: c.stored_as.clone() })
+    }
+    ingest.Batch { time: b.time[from..to].to_vec(), columns: move columns, dedup_exact: b.dedup_exact }
+}
+
+priv fn row_part(measurement: [u8], payload: [u8], starts: [u64], part: wal.RowRange, unit_rows: u64, rest: bool, now: i64, key: std.crypto.SipKey, specs: std.BTreeMap<str, ingest.DecimalSpec>) -> Restored fails { Unreadable } {
     let ids: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_key(key)
     let names: Vec<Vec<u8>> = []
     let cells: Vec<Vec<Value>> = []
@@ -432,9 +502,7 @@ priv fn row_part(measurement: [u8], payload: [u8], starts: [u64], part: LoggedPa
         i += 1
         fill_nil(mut values, rows)
         if name.view_of().eq("time") {
-            if part.from == part.base { cursor.unit = .None }
-            if cursor.unit is .None && !values.is_empty() { if time_number(values[0]) is .Some(t) { cursor.unit = .Some(time_unit(t)) } }
-            time = .Some(to_micros(values, cursor.unit) catch { e => fail unreadable(ingest.sanitize(e.message)) })
+            time = .Some(row_times(payload, starts, part, unit_rows, values, now)?)
         } else if unreadable_name(name) {
             dropped.push(gocompat.quote(cut_name(name)))
         } else {
@@ -443,7 +511,45 @@ priv fn row_part(measurement: [u8], payload: [u8], starts: [u64], part: LoggedPa
     }
     columns.sort_by { x, y => std.bytes.cmp(x.name, y.name) }
     dropped.sort()
-    restored(measurement, move time, rows, move columns, move dropped, now, specs)?
+    restored(measurement, move time, rows, rest, move columns, move dropped, now, specs)?
+}
+
+/// The times of rows, in microseconds. For `unit_rows` see [[LoggedPart]].
+priv fn row_times(payload: [u8], starts: [u64], part: wal.RowRange, unit_rows: u64, values: [Value], now: i64) -> Vec<i64> fails { Unreadable } {
+    let out: Vec<i64> = Vec.with_capacity(values.len())
+    let at = part.from
+    while at < part.to {
+        let first = if unit_rows == 0 { 0 } else { at - at % unit_rows }
+        let end = if unit_rows == 0 { part.to } else { std.num.min(first.saturating_add(unit_rows), part.to) }
+        let some = values[at - part.from..end - part.from]
+        if (at > part.from || end < part.to) && !some.any({ v => !(v is .Nil) }) {
+            // Only the other batches of this part have times.
+            for _ in some { out.push(now) }
+        } else {
+            let unit: Option<TimeUnit> = .None
+            if first < at {
+                let start = starts[first]
+                if row_time(payload, mut start) is .Some(t) { unit = .Some(time_unit(t)) }
+            }
+            out.append_move(to_micros(some, unit) catch { e => fail unreadable(ingest.sanitize(e.message)) })
+        }
+        at = end
+    }
+    out
+}
+
+/// The time of the row at `at`, without reading its other values. Of a repeated name the last value counts.
+priv fn row_time(payload: [u8], mut at: u64) -> Option<i64> {
+    let h = read_header(payload, at)?
+    at = h.body
+    let found: Option<i64> = .None
+    for _ in 0..h.children / 2 {
+        let named = key_bytes(payload, mut at)?.eq("time")
+        let value = at
+        if named { found = match take_number(payload, mut value) { .Some(v) => time_number(v), .None => .None } }
+        at = value_end(payload, at)?
+    }
+    found
 }
 
 priv fn fill_nil(mut values: Vec<Value>, n: u64) {
@@ -451,20 +557,18 @@ priv fn fill_nil(mut values: Vec<Value>, n: u64) {
 }
 
 priv fn column_part(
-    measurement: [u8], payload: [u8], timed: bool, unit: Option<TimeUnit>, columns: [LoggedColumn], dropped: [str], part: LoggedPart,
+    measurement: [u8], payload: [u8], timed: bool, unit: Option<TimeUnit>, columns: [LoggedColumn], dropped: [str], part: wal.RowRange, rest: bool,
     mut cursor: Cursor, now: i64, specs: std.BTreeMap<str, ingest.DecimalSpec>,
 ) -> Restored fails { Unreadable } {
     let (skip, rows) = (part.from - cursor.row, part.to - part.from)
     cursor.row = part.to
     let time: Option<Vec<i64>> = .None
     if timed {
+        // The first time it is at row 0, also when the first rows are stored already.
+        if cursor.unit is .None { let first = cursor.time; cursor.unit = if unit is .Some(_) { unit } else { first_unit(payload, mut first) } }
         pass(payload, mut cursor.time, skip)
-        let from = cursor.time
+        let at = cursor.time
         pass(payload, mut cursor.time, rows)
-        if part.from == part.base { cursor.unit = unit }
-        let at = from
-        if cursor.unit is .None && rows > 0 { cursor.unit = first_unit(payload, mut at) }
-        at = from
         time = .Some(direct_times(payload, mut at, rows, cursor.unit) ?? fail unreadable("the entry has a time that is no number"))
     }
     let out: Vec<RawColumn> = Vec.with_capacity(columns.len())
@@ -472,7 +576,12 @@ priv fn column_part(
         let at = cursor.columns[i]
         pass(payload, mut at, skip)
         let from = at
-        let values: RawValues = match direct_values(payload, mut at, rows) {
+        let direct = direct_values(payload, mut at, rows)
+        // It cuts floats to whole numbers, and large whole numbers to what a float can hold. A decimal column keeps both; see also `rest`.
+        let decimal = specs.contains(ingest.sanitize(columns[i].name))
+        if (decimal || rest) && direct is .Some((.Int64(_), _)) && has_number(payload, from, rows, true) { direct = .None }
+        if decimal && direct is .Some((.Double(_), _)) && has_number(payload, from, rows, false) { direct = .None }
+        let values: RawValues = match move direct {
             .Some((values, valid)) => .Typed { values: move values, valid: move valid },
             .None => {
                 // Values of several types.
@@ -486,18 +595,41 @@ priv fn column_part(
         cursor.columns[i] = at
         out.push(RawColumn { name: columns[i].name.clone(), tag: columns[i].tag, values: move values })
     }
-    restored(measurement, move time, rows, move out, [d.clone() for d in dropped], now, specs)?
+    restored(measurement, move time, rows, rest, move out, [d.clone() for d in dropped], now, specs)?
 }
 
 priv fn first_unit(payload: [u8], mut at: u64) -> Option<TimeUnit> { .Some(time_unit(time_number(take_number(payload, mut at)?)?)) }
+
+/// Whether one of these values is a float, or a whole number. They were all read before.
+priv fn has_number(payload: [u8], from: u64, count: u64, float: bool) -> bool {
+    let at = from
+    for _ in 0..count {
+        if (if float { is_float(payload[at]) } else { is_integer(payload[at]) }) { return true }
+        at = value_end(payload, at) ?? return false
+    }
+    false
+}
 
 /// Moves `at` past `count` values.
 priv fn pass(payload: [u8], mut at: u64, count: u64) {
     for _ in 0..count { at = value_end(payload, at) ?? payload.len() }
 }
 
-priv fn restored(measurement: [u8], move time: Option<Vec<i64>>, rows: u64, move columns: Vec<RawColumn>, move dropped: Vec<str>, now: i64, specs: std.BTreeMap<str, ingest.DecimalSpec>) -> Restored fails { Unreadable } {
+/// The values with each whole number as a float, if there are both.
+priv fn floats_of(list: [Value]) -> Option<Vec<Value>> {
+    if !list.any({ v => v is .F32(_) || v is .F64(_) }) || !list.any({ v => v is .Int { .. } }) { return .None }
+    .Some([if v is .Int { .. } { Value.F64(v.as_f64() ?? 0.0) } else { v.clone() } for v in list])
+}
+
+priv fn restored(measurement: [u8], move time: Option<Vec<i64>>, rows: u64, rest: bool, move columns: Vec<RawColumn>, move dropped: Vec<str>, now: i64, specs: std.BTreeMap<str, ingest.DecimalSpec>) -> Restored fails { Unreadable } {
     let generated = time is .None
+    if rest {
+        for i in 0..columns.len() {
+            // A decimal keeps its digits.
+            if specs.get_cloned(ingest.sanitize(columns[i].name)) is .Some(_) { continue }
+            if columns[i].values is .Decoded(list) { if floats_of(list) is .Some(v) { columns[i].values = .Decoded(move v) } }
+        }
+    }
     let c = Columnar { measurement: measurement.to_vec(), time: move time ?? Vec.filled(rows, now), generated_time: generated, columns: move columns }
     let s = (move c).settled(specs, true) catch { e => fail unreadable(e.message) }
     Restored { batch: move s.batch, dropped: move dropped, nulled: move s.nulled }
