@@ -12,6 +12,10 @@ SeaweedFS (scripts/fetch-seaweedfs.sh) is the store, behind a proxy that knows w
           the first one goes on, with its request still on the way
   lost    somebody deletes objects by hand. They are found, one is brought back, and one is given up, with a SIGKILL in between
   two     a second server starts on the same directory while the first one moves files, as when a container is replaced
+  off     the cold store is switched off, or its settings are gone, while files are there
+  full    the local disk gets full in the middle of moves. SMALL has to name a small file system of its own: these tests fill it
+  anew    a database is deleted while the store takes no deletes, made again, and moves files while the old objects are still there
+  one     one table by hand, with a schedule that is far away, and then hot_only for the rest
   swap    an object is written again with the same size and other bytes, after its file counts as cold and before the hot copy is gone
 Queries count all the time. An answer is right or an error, never short or double. At the end no object that a list names is
 missing, and none is there that no list names.
@@ -82,8 +86,8 @@ atexit.register(lambda: [s.end() for s in servers])
 DECIMALS = 'ARC_INGEST_DECIMAL_COLUMNS'
 
 class Server:
-    def __init__(self, name):
-        self.dir, self.port, self.live = '%s/%s' % (root, name), free_port(), None; self.log = self.dir + '/log'
+    def __init__(self, name, where=None):
+        self.dir, self.port, self.live = '%s/%s' % (where or root, name), free_port(), None; self.log = self.dir + '/log'
         os.makedirs(self.dir, exist_ok=True); servers.append(self)
         C = 'ARC_TIERED_STORAGE_'
         self.env = {'PATH': '/usr/bin:/bin', 'HOME': self.dir, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_SERVER_HOST': '127.0.0.1', 'ARC_SERVER_PORT': str(self.port), 'ARC_AUTH_ENABLED': 'false', 'ARC_DATABASE_THREAD_COUNT': '4',
@@ -333,6 +337,91 @@ def overlaps(a):
     status, text = b.migrate(); assert status == 200, text; audit(b, ['two1', 'two2'], 'a second server after a kill')
     print('ok: a second server on the same directory waits for the first one, and knows what it has moved', flush=True); return b
 
+def sql(server, text): status, body = server.ask('POST', '/api/v1/query', json.dumps({'sql': text}), {'content-type': 'application/json'}); return json.loads(body)['data'] if status == 200 else status
+
+def switched_off(a):
+    """An answer without the rows in cold storage would be wrong, and look right."""
+    fill_beside(a, ['off']); status, text = a.migrate(); assert status == 200, text; audit(a, ['off'], 'before'); late = (DAY0 + 40 * 86400) * 10**9
+    status, text = a.ask('POST', '/api/v1/write/line-protocol', 'off v=7i %d\nnear v=1i %d\n' % (late, late), {'x-arc-database': 'm'}); assert status == 204, text
+    assert a.ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200; all_of, env = [GOOD[0] + 1, GOOD[1] + 7], a.env; near = "time >= '%s'" % time.strftime('%Y-%m-%d', time.gmtime(DAY0 + 30 * 86400))
+    until('all rows', lambda: a.count('off') == all_of); T = 'ARC_TIERED_STORAGE_'
+    for what, change, reads in (('tiering is off', {T + 'ENABLED': 'false'}, True), ('the cold store is off', {T + 'COLD_ENABLED': 'false'}, False), ('both are off', {T + 'ENABLED': 'false', T + 'COLD_ENABLED': 'false'}, False), ('the settings are gone', None, False)):
+        a.stop(); a.env = {k: v for k, v in env.items() if not k.startswith(T)} if change is None else {**env, **change}; a.start(); end = time.monotonic() + 3; seen = []
+        while time.monotonic() < end or reads and seen[-1] != all_of:
+            got = a.count('off'); seen.append(got); assert got == all_of if isinstance(got, list) else got[0] == 503, (what, got); assert time.monotonic() < end + 20, (what, got); time.sleep(0.05)
+        assert reads or all(isinstance(x, tuple) for x in seen), (what, seen[-1])
+        assert a.count('near') == [1, 1] and sql(a, 'SELECT count(*), sum(v) FROM m.off WHERE ' + near) == [[1, 7]], (what, a.count('near'), sql(a, 'SELECT count(*), sum(v) FROM m.off WHERE ' + near))
+        said = a.count('off'); print('ok: %s: %s' % (what, 'all rows' if reads else '503 and no rows, ' + said[1][-160:]), flush=True)
+    a.stop(); a.env = env; a.start(); until('all rows again', lambda: a.count('off') == all_of); return a
+
+def fills_up(a):
+    small = os.environ['SMALL']; where = tempfile.mkdtemp(prefix='arc-full-', dir=small); balloon = small + '/balloon'; a.stop(); hits = 0
+    def blow():
+        with open(balloon, 'ab', buffering=0) as f:
+            size = 1 << 20
+            while size:
+                try: f.write(b'x' * size)
+                except OSError as e: assert e.errno == errno.ENOSPC, e; size //= 2
+    try:
+        b = Server('full', where); b.log = root + '/log-full'; b.start(); fill(b, ['f0']); tables = []
+        for round in range(8):
+            t = 'f%d' % round; tables.append(t)
+            if round: fill_beside(b, [t])
+            # 0: full before the move begins. Nothing local can be written then, and the lists come first.
+            seen, at = [0], round
+            def plan(line):
+                seen[0] += 1
+                if seen[0] == at: blow()
+                return 'pass'
+            if not at: blow()
+            proxy.plan = plan; watch = Watch(b, tables, may_fail=True); m = moves(b); m.join(100); assert not m.is_alive() and b.live.poll() is None, b.said()[-3000:]
+            proxy.plan = None; left = len(b.hot()); hits += left > 0
+            if round % 2: b.live.kill(); b.live.wait(); os.remove(balloon); b.start()
+            elif os.path.exists(balloon): time.sleep(0.5); os.remove(balloon)
+            until('the lists', lambda: b.count(t) == GOOD, 30); status, text = b.migrate(); assert status == 200, text
+            audit(b, tables, 'full at change %d' % at); watch.end('the disk is full at change %d, and %d of %d files were not moved then' % (at, left, DAYS))
+        assert hits >= 2, hits; b.stop()
+    finally:
+        for s in servers: s.end()
+        shutil.rmtree(where, ignore_errors=True)
+        if os.path.exists(balloon): os.remove(balloon)
+    a.start(); return a
+
+def made_anew(a):
+    for round in range(2):
+        t = 'again'; fill_beside(a, [t]); status, text = a.migrate(); assert status == 200, text; audit(a, [t], 'before the deletion'); old = {o for o in objects() if o.startswith('m/')}; assert len(old) >= DAYS, old
+        proxy.plan = lambda line: 'refuse' if line.startswith(('DELETE ', 'POST ')) and 'uploads' not in line and 'uploadId' not in line else 'pass'
+        status, text = a.ask('DELETE', '/api/v1/databases/m?confirm=true'); assert status == 200, (status, text); assert old <= set(objects()), 'the old objects are to be there still'
+        status, text = a.ask('POST', '/api/v1/query', json.dumps({'sql': 'SELECT count(*) FROM m.' + t}), {'content-type': 'application/json'}); assert status != 200 or json.loads(text)['data'] in ([], [[0]]), (status, text)
+        fill(a, [t]); watch = Watch(a, [t])
+        if round:
+            # Killed between the two, with the deletes of before still to do.
+            m = moves(a); time.sleep(random.random()); a.live.kill(); a.live.wait(); m.join(100); a.start(); until('the lists', lambda: a.count(t) == GOOD)
+        end = time.monotonic() + 60
+        while a.hot(): a.migrate(1); assert time.monotonic() < end, (a.hot(), a.said()[-3000:]); time.sleep(0.2)
+        assert a.count(t) == GOOD and old <= set(objects()), a.count(t)
+        proxy.plan = None; audit(a, [t], 'the database is there again'); assert not old & set(objects()); watch.end('a database that was deleted and made again moves files while the old objects wait%s' % (', with a kill' if round else ''))
+    return a
+
+def only_one(a):
+    a.env['ARC_TIERED_STORAGE_MIGRATION_SCHEDULE'] = '0 2 29 2 *'; a.stop(); a.start(); fill_beside(a, ['one', 'rest']); T = '/api/v1/tiering/'; J = {'content-type': 'application/json'}
+    status, text = a.ask('GET', T + 'status'); at = json.loads(text)['scheduler']['next_run']; assert status == 200 and at[4:16] == '-02-29T02:00', text
+    def asks(**body):
+        end = time.monotonic() + 40
+        while (got := a.ask('POST', T + 'migrate', json.dumps(body), J))[0] == 503: assert time.monotonic() < end, got; time.sleep(0.1)
+        assert got[0] == 200, got; return json.loads(got[1])
+    one = {'database': 'm', 'measurement': 'one'}; before = a.hot(), set(objects())
+    told = asks(dry_run=True, **one); assert told['would_migrate'] == DAYS and told['total_bytes'] == sum(os.path.getsize(a.dir + '/data/' + f) for f in a.hot() if f.startswith('m/one/')), told
+    assert asks(dry_run=True)['would_migrate'] == 2 * DAYS and before == (a.hot(), set(objects()))
+    # As curl sends it when nobody says what it is.
+    status, text = a.ask('POST', T + 'migrate', json.dumps(one), {'content-type': 'application/x-www-form-urlencoded'}); assert status == 200, text
+    until('the local copies to go', lambda: len(a.hot()) == DAYS); assert all(f.startswith('m/rest/') for f in a.hot()) and a.count('one') == a.count('rest') == GOOD
+    status, text = a.ask('PUT', T + 'policies/m', '{"hot_only":true}', J); assert status in (200, 201), text
+    assert asks(dry_run=True)['would_migrate'] == 0; asks(); assert len(a.hot()) == DAYS and a.count('rest') == GOOD
+    del a.env['ARC_TIERED_STORAGE_MIGRATION_SCHEDULE']; a.stop(); a.start(); until('the lists', lambda: a.count('one') == GOOD); asks(); assert len(a.hot()) == DAYS and a.count('rest') == GOOD
+    status, text = a.ask('DELETE', T + 'policies/m'); assert status in (200, 204), text
+    asks(); audit(a, ['one', 'rest'], 'the rest, when the policy is gone'); print('ok: one table by hand, and hot_only for the rest', flush=True); return a
+
 def finds(server): status, text = server.ask('POST', '/api/v1/tiering/reconcile', '{"find_lost_files":true}'); assert status == 200, text; return json.loads(text)
 def gives_up(server, name):
     """A server that has just started watches the store first, and answers 503 until then."""
@@ -409,6 +498,6 @@ def quiet(f):
     except (OSError, http.client.HTTPException): return False
 
 a = Server('a'); a.start()
-for part in (sys.argv[3] if len(sys.argv) > 3 else 'kill,lose,swap,lost,stop').split(','): a = {'kill': kills, 'lose': loses, 'swap': swaps, 'stop': stops, 'two': overlaps, 'lost': loses_files}[part](a)
+for part in (sys.argv[3] if len(sys.argv) > 3 else 'kill,lose,swap,lost,stop').split(','): a = {'kill': kills, 'lose': loses, 'swap': swaps, 'stop': stops, 'two': overlaps, 'off': switched_off, 'full': fills_up, 'anew': made_anew, 'one': only_one, 'lost': loses_files}[part](a)
 a.stop()
 print('0 failed')
