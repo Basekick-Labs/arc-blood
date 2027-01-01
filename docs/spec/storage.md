@@ -392,6 +392,19 @@ SeaweedFS traps for tests **[run]**: with the default volume count it answers 50
 
 Slice 7 is tested with the emulator Azurite; only the answers marked **[Azure]** come from a real account; slice 8 needs a fake of its own. S3 runs in CI against SeaweedFS, as in Go Arc.
 
+## One server for each directory
+
+`app/one_server.blood`. A server locks `.arc-server.lock` in `storage.local_path`, and in `wal.directory` when the log is on and lies elsewhere. With data on S3 it is `compaction.temp_directory` instead of the first one. It does so before it reads anything there, and keeps both until its process ends. **[diff]**
+
+- **Why.** A second server would replay the log that the first one still writes, so rows would be stored twice. It would also go by lists of files in cold storage from before the first one changed them: rows missing in answers, or twice.
+- **A server that finds the directory taken waits**, because that is the usual case when a container is replaced. It says so in the log at once. It waits as long as a stop can take ([server.md](server.md), section 10): 1.5 x `server.shutdown_timeout` + 40 s, which is 85 s by default. Then it ends with exit code 1 and says what to do. SIGTERM ends the wait. While it waits its port is not open, so a probe that may kill it has to allow for that time.
+- **Stop the old server first, then start the new one.** A system that stops the old one only when the new one is ready never gets there: in Kubernetes use the strategy `Recreate`.
+- **The system frees the lock** when the process ends, also after a kill. The file stays and means nothing. There is no process id in it.
+- **Processes that the server starts do not inherit it.** A compaction job that outlives its server has locks of its own, which keep the files for it ([compaction.md](compaction.md), section 5.1): the next server starts and takes writes, and queries wait for that job. A process that reads a Parquet import writes only to a directory of its own.
+- **`arc compact` by hand** refuses while a server has the lock. It does not keep it: a server that starts during the job takes writes, and its queries wait, as before.
+- **File systems.** The lock is `flock`. Where the system refuses it, the server does not start, and says why. Some network drives accept it and keep it only within one machine, such as NFS mounted with `nolock` or `local_lock`. Nothing can tell that from a lock that works, so there only the order above protects the data. Network drives have not been tried.
+- **Not covered:** two servers with different directories and the same `auth.db_path`, and two servers on one bucket and prefix.
+
 ## Before another server uses this directory
 
 Start this server once and stop it cleanly. Then check two things:

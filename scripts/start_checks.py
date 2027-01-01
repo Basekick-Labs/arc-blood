@@ -82,7 +82,7 @@ with tempfile.TemporaryDirectory() as where:
     except subprocess.TimeoutExpired:
         p.kill()
         out, err = p.communicate()
-    ok("a log that cannot be opened: the reason, and no token", p.returncode == 1 and "Failed to initialize WAL writer" in err and not TOKEN.search(err), (p.returncode, end_of(err)))
+    ok("a log that cannot be opened: the reason, and no token", p.returncode == 1 and "Cannot use wal.directory" in err and not TOKEN.search(err), (p.returncode, end_of(err)))
 
 
 
