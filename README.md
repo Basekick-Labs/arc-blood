@@ -13,24 +13,25 @@ A feature counts as working only when the conformance tests get the same answers
 
 | Area | State |
 |---|---|
-| Server, `/health`, `/ready` | In progress: routing, limits, timeouts, shutdown, and TLS 1.3 |
-| Configuration, logging, metrics | Started: configuration, log, metrics that other units have yet to fill |
-| Authentication and tokens | In progress: tokens are checked and managed; no RBAC |
-| Enterprise license | In progress: a license file is loaded; no activation with `license.key`, and `max_cores` limits only the threads for queries |
-| Line protocol and MessagePack ingestion | In progress: line protocol and MessagePack writes, with decimal columns; no reading of the memory limit of the process |
-| Queries: JSON, MessagePack, Arrow | In progress: `POST /api/v1/query`, `/msgpack`, `/arrow` and `/estimate`, the measurement and schema routes; running queries can be listed and cancelled with a license; answers compressed with gzip or zstd; files outside the times of a query are left out; no schema rebuild |
-| Local storage, then S3, Azure and GCS | In progress: local storage, and S3 for a single server ([spec](docs/spec/storage.md)) |
+| Server, `/health`, `/ready` | Works: routing, limits, timeouts, shutdown, and TLS 1.3 only |
+| Configuration, logging, metrics | Works: the start names every setting that has no effect here. [What Go Arc has and this port does not](docs/gaps.md) |
+| Authentication and tokens | Works: tokens are checked and managed; no RBAC |
+| Enterprise license | Works with a license file. There is no activation with `license.key`, and `max_cores` limits only the threads for queries |
+| Line protocol and MessagePack ingestion | Works: line protocol and MessagePack, with decimal columns, and limits for the memory of the process |
+| Queries: JSON, MessagePack, Arrow | Works: `POST /api/v1/query`, `/msgpack`, `/arrow` and `/estimate`, the measurement and schema routes, the rebuild of a schema file, fresh reads, a profile for each query and the log of slow ones. With a license, running queries can be listed and cancelled. Files outside the times of a query are left out |
+| Local storage, then S3, Azure and GCS | Local storage and S3 work for a single server ([spec](docs/spec/storage.md)). Azure and GCS are [on hold](docs/on-hold.md) |
 | Write-ahead log | Works: writes, recovery, maintenance, free disk space, metrics |
 | Compaction | Works: hourly and daily files, both schedules, and the routes to start and follow a cycle; S3 works too |
-| Databases, delete, retention, continuous queries | In progress: databases, retention policies and continuous queries; an administrator can delete a database, delete rows, and run a retention policy or a continuous query. With a license, retention runs by its schedule and continuous queries by their intervals |
-| Imports | In progress: CSV, line protocol, TLE and Parquet files |
-| MQTT | In progress: connections to brokers, subscriptions and their routes, and messages to rows ([spec](docs/spec/mqtt.md)); not in the server yet |
-| Backup | In progress: backups while the server goes on, to a local directory; restoring them needs Go Arc for now |
-| Iceberg | In progress: the table format, file entries and commits; not in the server yet |
+| Databases, delete, retention, continuous queries | Works: with a license, retention runs by its schedule and continuous queries by their intervals. Here a continuous query first stores the rows that are still in memory, so that it leaves none out |
+| Imports | Works: CSV, line protocol, TLE and Parquet files, one import at a time |
+| MQTT | Works, plain and with TLS ([spec](docs/spec/mqtt.md)); not over WebSockets, and not with client certificates |
+| Backup | In progress: backups while the server goes on, of data on local disk or on S3, to a local directory. Restoring them needs Go Arc for now. Object stores as the destination are [on hold](docs/on-hold.md) |
+| Iceberg | In progress: one table can be created, kept up to date and taken over from Go Arc, and there is a queue for many; not connected to the server yet |
 | Audit log (Enterprise) | Works over HTTP |
-| Cold storage tiering (Enterprise) | In progress: policies for each database, the list of files, scans, and queries that read cold files; a server cannot open a cold store yet, and no files are moved. A server that has files in cold storage cannot restore a backup |
-| Query governance (Enterprise) | In progress: limits per token and the routes for them; not in the server yet |
-| RBAC (Enterprise) | Started; not in the server yet |
+| Cold storage tiering (Enterprise) | In progress: policies for each database, the list of files, scans, and queries that also read files in cold storage on S3. The code that moves files is there and switched off. A server that has files in cold storage cannot restore a backup |
+| Query governance (Enterprise) | Works: limits on rate, number, rows and time for each token, and the routes for them |
+| RBAC (Enterprise) | On hold; not in the server |
+| Prometheus remote write | [On hold](docs/on-hold.md#prometheus-remote-write) |
 | Clustering, Flight SQL, edge sync | Not planned: this port is a single server with the HTTP API. Switching one of them on stops the start |
 
 This port sends no telemetry.

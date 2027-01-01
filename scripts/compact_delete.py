@@ -21,6 +21,7 @@ BIN, ROUNDS, SEED = os.path.realpath(sys.argv[1]), int(sys.argv[2]), int(sys.arg
 far = lossy_store.LossyStore(SEED) if os.environ.get('S3') else None
 rnd = random.Random(SEED)
 DAYS, FILES, ROWS = 4, 4, 300
+MOST_CUT = 5  # So often the deletion of a database may end because the store gave no answer.
 root = tempfile.mkdtemp(prefix='compact-delete-')
 with socket.socket() as s: s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]
 env = {**{k: v for k, v in os.environ.items() if not k.startswith('ARC_')}, 'HOME': root, 'ARC_TELEMETRY_ENABLED': 'false', 'ARC_SERVER_HOST': '127.0.0.1', 'ARC_SERVER_PORT': str(port),
@@ -33,7 +34,7 @@ live, next_id = None, 0
 keep = {'cpu': 0, 'old': 0}     # rows that no delete covers
 gone = {'cpu': 0, 'old': 0}     # rows that one covers and that were written
 confirmed = {'cpu': True, 'old': True, 'base': False}
-stats = {'answers': 0, 'killed': 0, 'open_jobs': 0, 'in_the_middle': 0, 'confirmed_before_the_kill': 0, 'asked_again': 0}
+stats = {'answers': 0, 'killed': 0, 'open_jobs': 0, 'in_the_middle': 0, 'confirmed_before_the_kill': 0, 'asked_again': 0, 'cut': 0}
 trace = []
 
 def ask(method, path, body=None, wait=60):
@@ -119,9 +120,14 @@ def delete(kind, r):
     if kind == 'old': return ask('POST', f'/api/v1/retention/{policy}/execute', '{"confirm":true}')
     return ask('DELETE', f'/api/v1/databases/base{r}?confirm=true')
 
+def only_cut(body):
+    """Whether the deletion of a database left something only because the store gave no answer."""
+    a = json.loads(body); errors = a.get('errors')
+    return a['error'] == 'Partial deletion - some files could not be deleted' and bool(errors) and all('request send failed' in e for e in errors)
+
 def finish(kind, r, again):
     """Asks until the delete is confirmed. Only a server that is away or busy may need more than one question."""
-    end = time.time() + 60
+    end = time.time() + 60; cut = 0
     while True:
         status, body = delete(kind, r)
         trace.append((round(time.time() - began, 3), kind, status, body[:300]))
@@ -131,6 +137,11 @@ def finish(kind, r, again):
         if status == 0: return False
         # DuckDB got no answer from the store at any try. A file that is not there is another error.
         if far and status == 500 and b'Failed to find affected files' in body and b'Server returned nothing' in body: status = 503
+        # The same for a file of a database. It can be gone all the same, and with the last one the database.
+        if far and kind == 'base' and status == 500 and only_cut(body):
+            cut += 1; stats['cut'] += 1; again = True
+            assert cut <= MOST_CUT, ('the deletion does not end', body)
+            status = 503
         assert status in (207, 409, 503), (kind, status, body)
         assert time.time() < end, (kind, status, body)
         stats['asked_again'] += 1; time.sleep(0.05)
@@ -165,7 +176,7 @@ try:
         confirmed.update(cpu=False, old=False, base=False)
         gone.update(cpu=0, old=0); write(r); settle(f'round {r}: the writes', True)
         stop, wrong = threading.Event(), []
-        w = threading.Thread(target=watch, args=(stop, wrong)); w.start()
+        w = threading.Thread(target=watch, args=(stop, wrong), daemon=True); w.start()
         failed = []
         def run(kind, wait):
             time.sleep(wait)
