@@ -30,12 +30,10 @@ VALUES = {
 }
 stats = collections.Counter()
 
+line = http.client.HTTPConnection('127.0.0.1', port, timeout=60)     # one for all: thousands would use up the ports
 def ask(path, body, db=None):
-    c = http.client.HTTPConnection('127.0.0.1', port, timeout=60)
-    try:
-        c.request('POST', path, body, {'x-arc-database': 'd'} if db else {'Content-Type': 'application/json'})
-        a = c.getresponse(); return a.status, a.read().decode(errors='replace')
-    finally: c.close()
+    line.request('POST', path, body, {'x-arc-database': 'd'} if db else {'Content-Type': 'application/json'})
+    a = line.getresponse(); return a.status, a.read().decode(errors='replace')
 
 def ids(table, where=None):
     """The sorted ids, or the error."""
