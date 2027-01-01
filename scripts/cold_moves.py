@@ -314,19 +314,19 @@ def overlaps(a):
             if not held.is_set(): held.set(); go.wait(100)
             return at(line) if at else 'pass'
         fill_beside(a, [table]); proxy.plan = plan; t = moves(a); until('the first change', held.is_set)
-        b = Server('second-' + table); b.dir, b.env, b.log = a.dir, {**a.env, 'ARC_SERVER_PORT': str(b.port)}, a.dir + '/log-' + table; b.spawn()
+        b = Server('second-' + table); b.dir, b.env, b.log = a.dir, {**a.env, 'ARC_SERVER_PORT': str(b.port), 'ARC_SERVER_SHUTDOWN_TIMEOUT': '120'}, a.dir + '/log-' + table; b.spawn()
         def begun():
             assert b.live.poll() is None, b.said()[-3000:]
             try: return 'Another server still works' in b.said() or b.ask('GET', '/ready')[0] == 200
             except OSError: return False
-        until('the second server', begun); go.set(); return b, t
+        until('the second server', begun); go.set(); assert 'Another server still works' in b.said(), b.said()[-3000:]; return b, t
     b, t = second('two1', None); t.join(100); until('the moves', lambda: a.migrate()[0] == 200 and not a.hot()); proxy.plan = None; a.stop(); b.wait(); until('an answer', lambda: isinstance(b.count('two1'), list))
     assert b.count('two1') == GOOD, b.count('two1'); audit(b, ['two1'], 'a second server on the same directory'); a = b
     # The switch is done when the copy of the list goes out, and all hot copies are still there.
     def dies(line):
         if line.startswith('PUT ') and '_arc_tiering/files/' in line and 'two2' in line: a.live.kill(); return 'drop'
         return 'pass'
-    b, t = second('two2', dies); t.join(100); a.live.wait(); proxy.plan = None; b.wait(); until('an answer', lambda: isinstance(b.count('two2'), list))
+    b, t = second('two2', dies); t.join(100); a.live.wait(30); proxy.plan = None; b.wait(); until('an answer', lambda: isinstance(b.count('two2'), list))
     status, text = b.ask('POST', '/api/v1/write/line-protocol', 'two2 v=100i %d\n' % ((DAY0 + 7) * 10**9), {'x-arc-database': 'm'}); assert status == 204, text
     assert b.ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
     for tier in ('hourly', 'daily'): status, text = b.ask('POST', '/api/v1/compaction/trigger?tier=%s&wait=60s' % tier); assert status == 200, text
