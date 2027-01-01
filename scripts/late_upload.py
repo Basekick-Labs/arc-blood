@@ -23,26 +23,14 @@ class Silent(lossy_store.Proxy):
     """With `hold` it keeps back the last request of each data file, and answers nothing else about one."""
     hold, held, asked = False, [], 0
 
-    def serve(self, client):
-        if not self.hold: return super().serve(client)
-        try:
-            with client:
-                data = b''
-                while b'\r\n\r\n' not in data:
-                    more = client.recv(65536)
-                    if not more: return
-                    data += more
-                head, body = data.split(b'\r\n\r\n', 1); line = head.split(b'\r\n')[0].decode(); method, target = line.split(' ')[:2]
-                size = next((int(x.split(b':')[1]) for x in head.split(b'\r\n') if x.lower().startswith(b'content-length:')), 0)
-                while len(body) < size:
-                    more = client.recv(1 << 20)
-                    if not more: return
-                    body += more
-                if '.parquet' in target and '_schema' not in target:
-                    if method == 'POST' and 'uploadId=' in target: self.held.append((head, body)); return
-                    if method not in ('POST', 'PUT'): self.asked += 1; return
-                client.sendall(self.forward(head, body))
-        except OSError: pass
+    def pass_on(self, client, head, fields, body, used=False):
+        """Asked for each request: the server keeps connections from before `hold`."""
+        if not self.hold: return super().pass_on(client, head, fields, body, used)
+        method, target = head.split(b'\r\n')[0].decode().split(' ')[:2]
+        if '.parquet' in target and '_schema' not in target:
+            if method == 'POST' and 'uploadId=' in target: self.held.append((head, body)); return False
+            if method not in ('POST', 'PUT'): self.asked += 1; return False
+        client.sendall(self.forward(head, body)); return False
 
     def forward(self, head, body):
         lines = [x for x in head.split(b'\r\n') if not x.lower().startswith(b'connection:')]

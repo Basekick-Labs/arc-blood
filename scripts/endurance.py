@@ -27,7 +27,8 @@ has all from before it began. Memory, open files, threads and the other director
 warning and error in the log has an entry in EXPECTED. DUCKDB names the DuckDB CLI that reads the files. `--out` gets samples.csv,
 result.json and the log, and memory.txt. A failure keeps all files.
 
-DuckDB keeps no data of files on S3 in memory here: that cache fills for hours by design, and would hide what else grows.
+With data on S3, DuckDB keeps data of its files in memory up to `--memory`. A limit that is reached within the first hours (300MB)
+shows better what else grows.
 """
 import argparse, base64, collections, contextlib, csv, ctypes, datetime, errno, gzip, http.client, json, math, os, random, re, shutil, signal, socket, statistics, struct, subprocess, sys, tempfile, threading, time
 
@@ -38,13 +39,13 @@ options.add_argument('bin', nargs='?'); options.add_argument('--minutes', type=f
 options.add_argument('--rate', type=int, default=0, help='rows in a second; 2000, or 400 in a run of less than 30 minutes'); options.add_argument('--s3', action='store_true'); options.add_argument('--license'); options.add_argument('--cold', action='store_true', help='with moves to cold storage'); options.add_argument('--out')
 options.add_argument('--seed', type=int, default=1); options.add_argument('--memory', default='2GB', help='of DuckDB; compaction gets half'); options.add_argument('--compaction-memory', help='another limit for compaction'); options.add_argument('--threads', type=int, default=4)
 options.add_argument('--buffered', default='auto', help='ingest.max_buffered_bytes'); options.add_argument('--selftest', action='store_true')
+options.add_argument('--least-free', type=int, metavar='GB', help='a disk that is fuller than this ends the run; 20, or 2 in a run of less than 30 minutes')
 A = options.parse_args()
 LONG, MB, DAY = A.minutes >= 30, 1 << 20, 86_400_000_000
 RATE = A.rate or (2000 if LONG else 400)
 # A query reads files, and rows get there some seconds after their write was acknowledged. So long a query may not know them.
 SEEN = 60 if LONG else 15
-# A disk that is fuller than this ends the run.
-LEAST_FREE = (20 if LONG else 2) << 30
+LEAST_FREE = (A.least_free or (20 if LONG else 2)) << 30
 
 # ---------------------------------------------------------------- growth
 
@@ -195,6 +196,10 @@ class Client:
         with lock: latencies[method + ' ' + route, int((at - began) // 600)].append(self.used - at); asked[method, path.split('?')[0]] += 1
         if a.status >= 400:
             with lock: errors[method, path.split('?')[0], a.status] += 1
+            # Why, without the numbers, so that one reason is one line.
+            if a.status == 503:
+                why = '503 from %s %s: %s' % (method, route, re.sub(r'\d+', '#', re.sub(r'^.*"error":"', '', text[:600].decode(errors='replace'), flags=re.S))[:200])
+                with lock: notes[why if why in notes or len(notes) < 200 else '503 for other reasons'] += 1
         return a.status, text, a
     def ask(self, method, path, body=None, ok=(200, 201), **more):
         """The answer as JSON. Another status than `ok` is a failure."""
@@ -231,7 +236,7 @@ def settings():
         T = 'ARC_TIERED_STORAGE_'
         e.update({T + 'ENABLED': 'true', T + 'DEFAULT_HOT_MAX_AGE_DAYS': '2', T + 'MIGRATION_SCHEDULE': '* * * * *', T + 'COLD_ENABLED': 'true', T + 'COLD_S3_BUCKET': 'cold', T + 'COLD_S3_PREFIX': 'here', T + 'COLD_S3_USE_SSL': 'false',
             T + 'COLD_S3_ENDPOINT': 'http://127.0.0.1:%d' % cold.port, T + 'COLD_S3_PATH_STYLE': 'true', T + 'COLD_S3_ACCESS_KEY': s3.KEY, T + 'COLD_S3_SECRET_KEY': s3.SECRET})
-    if store: e.update(ARC_DATABASE_EXTERNAL_FILE_CACHE='false', ARC_STORAGE_BACKEND='s3', ARC_STORAGE_S3_BUCKET='endurance', ARC_STORAGE_S3_PREFIX='here', ARC_STORAGE_S3_ENDPOINT='http://127.0.0.1:%d' % store.port, ARC_STORAGE_S3_PATH_STYLE='true', ARC_STORAGE_S3_ACCESS_KEY=s3.KEY, ARC_STORAGE_S3_SECRET_KEY=s3.SECRET)
+    if store: e.update(ARC_STORAGE_BACKEND='s3', ARC_STORAGE_S3_BUCKET='endurance', ARC_STORAGE_S3_PREFIX='here', ARC_STORAGE_S3_ENDPOINT='http://127.0.0.1:%d' % store.port, ARC_STORAGE_S3_PATH_STYLE='true', ARC_STORAGE_S3_ACCESS_KEY=s3.KEY, ARC_STORAGE_S3_SECRET_KEY=s3.SECRET)
     return e
 
 def start():
@@ -655,7 +660,7 @@ def sample(broker):
         for name in ('arc_buffer_memory_pressure', 'arc_buffer_bytes_buffered', 'arc_buffer_records_buffered_total', 'arc_buffer_records_written_total'): s[name] = float((re.search('^%s (.*)$' % name, text, re.M) or [0, 0])[1])
         if fields is None: fields = csv.DictWriter(f, list(s)); fields.writeheader()
         fields.writerow(s); f.flush(); (samples if phase == 'calm' else flood_samples).append(s); taken += 1
-        if shutil.disk_usage(root).free < LEAST_FREE: wrong('less than 20 GB of disk are free')
+        if shutil.disk_usage(root).free < LEAST_FREE: wrong('less than %d GB of disk are free' % (LEAST_FREE >> 30))
         if live.poll() is not None: wrong('the server ended by itself with', live.returncode)
         if taken % (30 if LONG else 10) == 0:
             print('%6.1f min  %d rows  %s  %d files open  %d threads  data %s in %d files  %s' % (s['at'] / 60, s['rows'], show(s['memory'], 'memory'), s['files_open'], s['threads'], show(s['data'], ''), s['data_files'], dict(done)), flush=True)
@@ -697,6 +702,8 @@ EXPECTED = [
     ('^Scheduled CQ put off', None, 'the next run covers the window, and the end of the run checks that it did'),
 ]
 
+# The server's log shortens it: "connect: 127.0.0.1:56399: Can'...'".
+NO_PORT = r"connect: \S+: Can('|not assign|n?\.\.\.)"
 STOPPED = 'a compaction cycle that a stop cut off'
 
 # The same, for the part at full speed and what follows.
@@ -717,6 +724,8 @@ def read_log():
         if re.search(AT_FULL_SPEED, text) and datetime.datetime.fromisoformat(x['time'].replace('Z', '+00:00')).timestamp() >= flood_began - 1: seen['at full speed: ' + text[:60]] += 1; continue
         # A stop can come in the second in which a cycle begins. The next start, or the check of every row, sees what it left.
         if text == 'Compaction cycle finished' and x.get('status') == 'stopped' and 'the server is shutting down' in x.get('error', ''): seen[STOPPED] += 1; continue
+        # At full speed the server and its clients can use up the ports of the machine. A later cycle does the work, and the end of the run needs one that completes.
+        if text == 'Compaction cycle finished' and re.search(NO_PORT, x.get('error', '')) and datetime.datetime.fromisoformat(x['time'].replace('Z', '+00:00')).timestamp() >= flood_began: seen[NO_PORT] += 1; continue
         if text == 'HTTP request error': answers[x['method'], x['path'], x['status']] += 1; continue
         for pattern, _, _ in EXPECTED:
             if re.search(pattern, text): seen[pattern] += 1; break
@@ -916,6 +925,8 @@ def main():
                  'arc_compaction_open_jobs_unresolved', 'arc_compaction_manifests_parked_unparseable_total', 'arc_mqtt_messages_failed_total', 'arc_compaction_jobs_failed_total'):
         if x := metric(name): wrong('a metric that has to be 0:', name, x)
     done['compactions'] = metric('arc_compaction_jobs_success_total')
+    # Absent while it is 0.
+    late = re.search(rb'^arc_ingest_late_answers_total (\S+)$', c.raw('GET', '/metrics')[1], re.M); done['late_answers_to_writes'] = int(float(late[1])) if late else 0
     done['rows_by_retention'] = acknowledged['old']
     done['windows'] = len(windows)
     before = counts(c); finish()

@@ -41,7 +41,7 @@ pub layer Exports.Off: Exports {
     fn resume(_databases: Vec<str>) {}
 }
 
-/// Continuous queries, which store rows and count windows as done.
+/// Continuous queries, which store rows and count windows as done, and retention.
 pub service QueryRuns {
     /// From now on none runs. Waits for those that do, at most `limit`, and not when the scope is cancelled. False: one still runs, and
     /// the pause is over. Call it without a lock on files.
@@ -49,6 +49,9 @@ pub service QueryRuns {
     fn resume();
     /// The names of those that write to these databases and may have stored rows after `at`.
     fn ahead(databases: Vec<str>, at: std.time.Timestamp) -> Vec<str>;
+    /// The same for retention, which deletes files by the policies in `arc.db`.
+    fn pause_retention(limit: std.time.Duration) -> bool;
+    fn resume_retention();
 }
 
 /// For a server without them.
@@ -56,6 +59,8 @@ pub layer QueryRuns.Off: QueryRuns {
     fn pause(_limit: std.time.Duration) -> bool { true }
     fn resume() {}
     fn ahead(_databases: Vec<str>, _at: std.time.Timestamp) -> Vec<str> { [] }
+    fn pause_retention(_limit: std.time.Duration) -> bool { true }
+    fn resume_retention() {}
 }
 
 @derive(Eq, Show)
@@ -123,7 +128,7 @@ pub fn restore_data(db: duckdb.Db, o: RestoreOrder, waits: RestoreWaits, room: |
         .Ok(r) => {
             let mode = "${o.mode}"
             std.Log.info("The data of a backup is restored", [.Str("backup_id", o.id), .Str("mode", mode), .Uint("files_added", r.added), .Uint("files_removed", r.removed), .Uint("files_replaced", r.replaced), .Uint("files_unchanged", r.unchanged), .Uint("bytes", r.bytes)])
-            if o.db is .Some(real) { let waits = "$real$STAGED_SUFFIX"; std.Log.warn("The arc.db of the backup waits, and the next start puts it in its place. Until then the current one counts, and what is changed in it is lost at the restart. To keep the current one, remove the file that waits before the restart", [.Str("backup_id", o.id), .Str("path", waits)]) }
+            if o.db is .Some(real) { let waits = "$real$STAGED_SUFFIX"; std.Log.warn("The arc.db of the backup waits, and the next start puts it in its place. Until then the current one counts, and what is changed in it is lost at the restart. Continuous queries, retention and the Iceberg export stand still until then. To keep the current one, remove the file that waits before the restart", [.Str("backup_id", o.id), .Str("path", waits)]) }
             r
         }
         .Err(e) => {
@@ -243,18 +248,40 @@ priv fn try_once(db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held, waits: Re
     needs { storage.Storage, duckdb.Native, compaction.OpenJobs, compaction.FileLocks, compaction.Readers, ingest.Buffer, ingest.Schemas, UnpublishedRuns, QueryRuns, Exports, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks }
     fails { CannotRestore }
 {
-    pause_queries(held.databases, waits.runs, end)?
+    if o.db is .None { return with_retention_paused(db, o, s, held, waits, mut looked, end)? }
+    if !QueryRuns.pause_retention(at_most(waits.runs, end)) { fail CannotRestore { text: halt(end) ?? "a retention run did not end in time$SINCE_EARLIER", again: true } }
+    let r = try with_retention_paused(db, o, s, held, waits, mut looked, end)
+    if !stays_paused(o, r) { QueryRuns.resume_retention() }
+    match r { .Ok(v) => v.clone(), .Err(e) => fail e.clone() }
+}
+
+/// The file that waited can be gone, and what stands still because of it does so until the restart.
+priv const SINCE_EARLIER: str = ". If an earlier restore has asked for a restart of the server, do that first"
+
+/// Whether what was paused for a restore waits for the restart: with `restart` the files are not sure, and after the exchange of the files the
+/// current `arc.db` does not belong to them. Its positions, policies and published tables are of another time.
+priv fn stays_paused(o: RestoreOrder, r: Result<Option<Restored>, CannotRestore>) -> bool {
+    match r { .Ok(.Some(_)) => o.db is .Some(_), .Ok(.None) => false, .Err(e) => e.restart }
+}
+
+priv fn with_retention_paused(db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held, waits: RestoreWaits, mut looked: Looked, end: u64) -> Option<Restored>
+    needs { storage.Storage, duckdb.Native, compaction.OpenJobs, compaction.FileLocks, compaction.Readers, ingest.Buffer, ingest.Schemas, UnpublishedRuns, QueryRuns, Exports, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks }
+    fails { CannotRestore }
+{
+    // With `arc.db` the rows of every database: the notes about them are in the one that goes.
+    pause_queries(if o.db is .Some(_) { [] } else { held.databases.clone() }, o.db is .Some(_), waits.runs, end)?
     let r = try with_queries_paused(db, o, s, held, waits, mut looked, end)
-    // With `restart` they stay paused: the files are not sure.
-    if !(r is .Err(e) && e.restart) { QueryRuns.resume() }
+    if !stays_paused(o, r) { QueryRuns.resume() }
     match r { .Ok(v) => v.clone(), .Err(e) => fail e.clone() }
 }
 
 /// Afterwards no continuous query runs, and none has rows that are noted and not stored: while they are paused nobody can store these.
-priv fn pause_queries(databases: Vec<str>, limit: std.time.Duration, end: u64) needs { UnpublishedRuns, QueryRuns, std.sys.Clock } fails { CannotRestore } {
-    let late = "the runs of continuous queries did not end in time"
+///
+/// `all`: of every database, and `databases` is empty.
+priv fn pause_queries(databases: Vec<str>, all: bool, limit: std.time.Duration, end: u64) needs { UnpublishedRuns, QueryRuns, std.sys.Clock } fails { CannotRestore } {
+    let late = "the runs of continuous queries did not end in time$SINCE_EARLIER"
     // No databases would mean all.
-    if databases.is_empty() {
+    if databases.is_empty() && !all {
         if QueryRuns.pause(at_most(limit, end)) { return }
         fail CannotRestore { text: halt(end) ?? late, again: true }
     }
@@ -281,8 +308,7 @@ priv fn with_queries_paused(db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held
     // Before anything is closed: an export that runs holds up nobody.
     if !Exports.pause(at_most(waits.exports, end)) { fail CannotRestore { text: halt(end) ?? "an export to Iceberg did not end in time; try again in a few minutes", again: true } }
     let r = try with_exports_paused(db, o, s, held, waits, mut looked, end)
-    // With `restart` they stay paused: the files are not sure.
-    if !(r is .Err(e) && e.restart) { Exports.resume(held.databases.clone()) }
+    if !stays_paused(o, r) { Exports.resume(held.databases.clone()) }
     match r { .Ok(v) => v.clone(), .Err(e) => fail e.clone() }
 }
 
@@ -384,8 +410,9 @@ priv fn exchange_now(db: duckdb.Db, o: RestoreOrder, s: Stage, held: Held, waits
             let why = try { put_in_waiting(real)?; "" } catch { std.sys.IoError { kind, path } => "$path: ${kind.message()}", SwapFailed { text, .. } => text }
             if !why.is_empty() {
                 // It can be under its new name already, and a restore that failed must not take effect at the next start.
-                let back = if (try take_from_waiting(real)) is .Ok(_) { "" } else { ". Remove $real$STAGED_SUFFIX before the next start if it is there" }
-                fail CannotRestore { text: "$why$back" }
+                if (try take_from_waiting(real)) is .Ok(_) { fail CannotRestore { text: why } }
+                // Now it may or may not. Nothing may go on that would not fit to it.
+                fail CannotRestore { text: "$why. It is not sure whether the next start applies the arc.db of the backup. Its data is there already, so restart the server; or first remove $real$STAGED_SUFFIX, if it is there, to keep the current arc.db", restart: true }
             }
         }
         let _ = try clear_swap(s.root)

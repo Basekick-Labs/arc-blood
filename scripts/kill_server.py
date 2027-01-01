@@ -190,7 +190,7 @@ def count(port, end, stopping, wrong):
             # A measurement without a file yet.
             if status == 200 and not a.get('data') and not a.get('error') and m not in before: reads['no table'] += 1; continue
             # The store lost the answers to all tries of a read. A file that is not there is another error.
-            if S3 and status == 503 and 'Server returned nothing' in str(a.get('error')): reads['no answer from the store'] += 1; continue
+            if S3 and status == 503 and lossy_store.no_answer(str(a.get('error'))): reads['no answer from the store'] += 1; continue
             if status != 200 or not a.get('data'): wrong.append(('a query failed', m, status, str(a)[:300])); return
             n, ids = a['data'][0]; reads['ok'] += 1
             if n != ids or n < before.get(m, 0): wrong.append(('a query saw rows twice or lost some', m, n, ids, 'before', before.get(m)))
@@ -404,6 +404,6 @@ assert not FULL or MODE != 'durable' or any(status == 503 for status, _ in refus
 print('ok', MODE, number + 1, 'rounds', total, 'oldest missing answer %.3f s before its kill' % longest)
 if MODE == 'queued' and not FULL: print('in part: %d requests, the oldest answered %.1f ms before its kill' % (parted, 1000 * oldest_part))
 print('acknowledged', dict(taken), 'recoveries', dict(seen))
-if S3: print('the proxy lost %d answers, %d of them to writes, and %d requests' % (proxy.lost, proxy.lost_writes, proxy.dropped)); assert proxy.lost_writes > 0
+if S3: print(proxy.summary()); assert proxy.lost_writes > 0
 if COMPACT: print('compacted files at the ends', jobs, 'cycles', dict(cycles), 'reads', dict(reads)); assert jobs > number + 1 and reads['ok'] > 0; assert total['kills_amid_jobs'] > 0, 'no kill fell into a compaction job'
 if FULL: print('writes again after %.2f s; most starts until the log was empty: %d; refusals' % (slowest, most), refused.most_common(12))

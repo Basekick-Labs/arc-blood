@@ -58,6 +58,8 @@ struct Mover {
     kept: std.sync.Mutex<std.BTreeMap<str, Vec<str>>>
     /// By table, removed files whose copies go when the queries of that moment are over.
     waiting: std.sync.Mutex<std.BTreeMap<str, Waiting>>
+    /// By table, until when its files stay. See [[Mover.note_replaced]].
+    replaced: std.sync.Mutex<std.BTreeMap<str, u64>>
     /// What the last renewal or claim said, whoever asked for it. `.None` before the first one, and while this server does not need the store.
     standing: std.sync.Mutex<Option<Standing>>
 }
@@ -77,12 +79,13 @@ priv struct Copies {
     at: std.BTreeMap<str, u64> = std.BTreeMap.new(),
 }
 
-fn Mover.new() -> Mover { Mover { owner: Owner.new(), standing: std.sync.Mutex.new(.None), copies: std.sync.Mutex.new(Copies {}), found: std.sync.Atomic.new<i64>(0), deleted: std.sync.Atomic.new<i64>(0), unseen: std.sync.Atomic.new<i64>(0), kept: std.sync.Mutex.new(std.BTreeMap.new()), waiting: std.sync.Mutex.new(std.BTreeMap.new()) } }
+fn Mover.new() -> Mover { Mover { owner: Owner.new(), replaced: std.sync.Mutex.new(std.BTreeMap.new()), standing: std.sync.Mutex.new(.None), copies: std.sync.Mutex.new(Copies {}), found: std.sync.Atomic.new<i64>(0), deleted: std.sync.Atomic.new<i64>(0), unseen: std.sync.Atomic.new<i64>(0), kept: std.sync.Mutex.new(std.BTreeMap.new()), waiting: std.sync.Mutex.new(std.BTreeMap.new()) } }
 
 fn Mover.close(move m: Mover) {
-    let Mover { owner, copies, waiting, kept, standing, .. } = move m
+    let Mover { owner, copies, waiting, kept, standing, replaced, .. } = move m
     owner.close()
     let _ = std.sync.Mutex.into_inner(move standing)
+    let _ = std.sync.Mutex.into_inner(move replaced)
     let _ = std.sync.Mutex.into_inner(move kept)
     let _ = std.sync.Mutex.into_inner(move waiting)
     let _ = std.sync.Mutex.into_inner(move copies)
@@ -162,8 +165,17 @@ fn Upload.hot(u: Upload) -> str { "${u.table}/${u.key}" }
 fn Upload.object(u: Upload) -> str { object_of(u.key, u.entry.tag) }
 
 /// What became of a copy.
-@derive(Copy, Eq, Show)
-enum Sent { NotYet, There, Bad }
+@derive(Eq, Show)
+enum Sent {
+    NotYet,
+    /// With the version of its object.
+    There(str),
+    Bad,
+    /// Somebody wrote the object again right after the upload. The table is paused.
+    Rewritten,
+    /// The store does not say versions. Every other file would end the same way.
+    Odd(str),
+}
 
 /// Moves these files, and then ends what is left to do in their tables. Each file counts once all the time. `out` is right also
 /// after a failure. From `until` on it sends nothing more, by the clock that goes on all the time.
@@ -172,11 +184,12 @@ fn Mover.move_files(m: Mover, files: [OldFile], workers: u64, until: u64, stop: 
     // Nothing is noted down while the store belongs to somebody else.
     let _ = m.renew(stop)?
     let ups: Vec<Upload> = []
+    let paused = m.paused()
     for (day, of_day) in by_day(files, mut out).entries_cloned() {
-        if is_over(until, stop) { out.later += of_day.len().to_i64() } else { record(day, of_day, mut ups, mut out) }
+        if is_over(until, stop) || paused.any({ t => day.starts_with("$t/") }) { out.later += of_day.len().to_i64() } else { record(day, of_day, mut ups, mut out) }
     }
     if ups.is_empty() { return }
-    let there = copy_all(ups, workers, until, stop)
+    let there = m.copy_all(ups, workers, until, stop)
     // That can have taken hours. Another server can have the store since, and have deleted the objects.
     let left = ups.len().to_i64()
     let end: Option<NotOwner> = .None
@@ -212,6 +225,7 @@ fn Mover.move_files(m: Mover, files: [OldFile], workers: u64, until: u64, stop: 
     if end is .Some(e) { fail e }
     // What is left then is ended by the server on its own.
     m.finish(tables, until, stop)?
+    for s in there { if s is .Odd(why) { fail NotOwner.Failed(storage.Error { kind: .Unsupported, text: why.clone() }) } }
 }
 
 priv fn is_over(until: u64, stop: || -> bool from { stop }) -> bool needs { std.sys.Clock } { stop() || std.sys.Clock.now() >= until }
@@ -328,7 +342,8 @@ fn random_tag() -> str needs { std.sys.Random } fails { NotChanged } {
     text[0..16].clone()
 }
 
-priv fn copy_all(ups: [Upload], workers: u64, until: u64, stop: || -> bool from { stop }) -> Vec<Sent> needs { storage.Storage, std.sys.Clock, std.tasks.Tasks, std.Log } {
+/// A few of a table can still be on their way when it is paused.
+fn Mover.copy_all(m: Mover, ups: [Upload], workers: u64, until: u64, stop: || -> bool from { stop }) -> Vec<Sent> needs { Cold, storage.Storage, std.sys.Clock, std.tasks.Tasks, std.Log } {
     let next = std.sync.Atomic.new<u64>(0)
     let there = std.sync.Mutex.new([Sent.NotYet for _ in ups])
     scope {
@@ -338,11 +353,20 @@ priv fn copy_all(ups: [Upload], workers: u64, until: u64, stop: || -> bool from 
                 loop {
                     let i = next.fetch_add(1, .SeqCst)
                     if i >= ups.len() || is_over(until, stop) { break }
+                    if m.paused().contains(ups[i].table) { continue }
                     match try copy(ups[i], until, stop) {
-                        .Ok(_) => std.sync.Mutex.with(there, |mut t: Vec<Sent>| { t[i] = .There }),
+                        .Ok(sent) => {
+                            std.sync.Mutex.with(there, |mut t: Vec<Sent>| { t[i] = sent.clone() })
+                            // No worker begins another one.
+                            if sent is .Odd(_) { let _ = next.fetch_add(ups.len(), .SeqCst) }
+                            if sent is .Rewritten {
+                                m.note_replaced(ups[i].table)
+                                std.Log.error("The cold store says another ETag for an object than in its answer to the upload: somebody writes the objects again, such as a rule of the bucket, or a proxy changes the answers. $PAUSED", [.Str("file", ups[i].hot())])
+                            }
+                        }
                         .Err(e) => {
                             if is_over(until, stop) { break }
-                            std.Log.warn("A file could not be copied to cold storage; it stays in the hot store", [.Str("file", ups[i].hot()), .Str("error", e.text)])
+                            if !is_taken_away(ups[i]) { std.Log.warn("A file could not be copied to cold storage; it stays in the hot store", [.Str("file", ups[i].hot()), .Str("error", e.text)]) }
                             std.sync.Mutex.with(there, |mut t: Vec<Sent>| { t[i] = .Bad })
                         }
                     }
@@ -354,16 +378,26 @@ priv fn copy_all(ups: [Upload], workers: u64, until: u64, stop: || -> bool from 
     std.sync.Mutex.into_inner(move there)
 }
 
-priv fn copy(u: Upload, until: u64, stop: || -> bool from { stop }) needs { storage.Storage, std.sys.Clock } fails { storage.Error } {
+/// Nobody holds the day during the copy, so a compaction, retention or a delete can take the hot file. It takes the entry away first
+/// ([[Cold.before_delete]]), and the switch counts the file as gone. When the list cannot be read now, that is not known.
+priv fn is_taken_away(u: Upload) -> bool needs { Cold } {
+    if Cold.list_of(u.table) is .Some(list) { list.entries.get_cloned(u.key) != .Some(u.entry.clone()) } else { false }
+}
+
+priv const PAUSED: str = "Files of this table do not move for a day, or until POST /api/v1/tiering/reconcile"
+priv const NO_ETAG: str = "the cold store does not say which ETag an uploaded object has, or says it in more than $MAX_ETAG characters"
+
+/// The version of the object, which the store showed in two answers: to the upload, and to a look afterwards. Any doubt is a failure: then the object is
+/// deleted, and the file moves later under another name.
+priv fn copy(u: Upload, until: u64, stop: || -> bool from { stop }) -> Sent needs { storage.Storage, std.sys.Clock } fails { storage.Error } {
     let to = "${u.table}/${u.object()}"
-    let sent = try storage.upload(.Cold, to, storage.WriteOpts { size: .Some(u.entry.size.to_u64()), alone: true }) { mut w => try { push_file(mut w, u.hot(), u.entry.size, until, stop)? } }
-    if sent is .Err(e) {
-        if e.kind != .OutcomeUnknown { fail e.clone() }
-        // Only then is the next look the last word.
-        storage.Storage.settle(.Cold, to)?
-    }
-    let is = storage.Storage.size(.Cold, to)?
-    if is != .Some(u.entry.size.to_u64()) { fail storage.Error { kind: .Other, text: "the object does not have the size of the file" } }
+    let made = storage.upload_versioned(.Cold, to, storage.WriteOpts { size: .Some(u.entry.size.to_u64()), alone: true }) { mut w => try { push_file(mut w, u.hot(), u.entry.size, until, stop)? } }?
+    if made.is_empty() || made.len() > MAX_ETAG { return .Odd(NO_ETAG.clone()) }
+    let .Some(is) = storage.Storage.stat(.Cold, to)? else { fail storage.Error { kind: .Other, text: "the object is not there after its upload" } }
+    if is.size != u.entry.size.to_u64() { fail storage.Error { kind: .Other, text: "the object does not have the size of the file" } }
+    if is.version.is_empty() { return .Odd(NO_ETAG.clone()) }
+    if is.version != made { return .Rewritten }
+    .There(made)
 }
 
 priv fn push_file(mut w: storage.Writer, key: str, size: i64, until: u64, stop: || -> bool from { stop }) needs { storage.Storage, std.sys.Clock } fails { storage.Error } {
@@ -410,8 +444,8 @@ priv fn switch_day(ups: [Upload], there: [Sent], busy: std.time.Duration, mut ou
                 continue
             }
             let same = is_as_listed(hidden, u.hot(), u.entry.size)?
-            if there[i] == .There && same {
-                steps.push(Step { key: u.key.clone(), from: .Some(u.entry.clone()), to: .Some(Entry { state: .Cold, since: std.sys.Clock.wall().ns / 1_000_000_000, ..u.entry.clone() }) })
+            if there[i] is .There(etag) && same {
+                steps.push(Step { key: u.key.clone(), from: .Some(u.entry.clone()), to: .Some(Entry { state: .Cold, etag: .Some(etag.clone()), since: std.sys.Clock.wall().ns / 1_000_000_000, ..u.entry.clone() }) })
                 now.moved += 1
             } else {
                 steps.push(Step { key: u.key.clone(), from: .Some(u.entry.clone()), to: .None })
@@ -525,7 +559,10 @@ fn Mover.may(m: Mover, mut permit: Permit, stop: || -> bool from { stop }) -> bo
 fn Mover.clear(m: Mover, l: Left, mut permit: Permit, until: u64, stop: || -> bool from { stop })
     needs { Cold, storage.Storage, compaction.FileLocks, std.sys.Clock, std.sys.Random, std.Log } fails { NotOwner } {
     let deleted: Vec<str> = []
-    let end = try m.clear_hot(l, mut permit, until, stop, mut deleted)
+    let looks = Looks {}
+    let end = try m.clear_hot(l, mut permit, until, stop, mut deleted, mut looks)
+    if looks.by_size > 0 { std.Log.info("Hot copies were deleted after a look at the size of their objects alone: the list is from before it had their versions", [.Str("table", l.table), .Int("files", looks.by_size)]) }
+    if looks.unsaid > 0 { std.Log.error("The cold store does not say which version of moved files it has, so their hot copies stay", [.Str("table", l.table), .Int("files", looks.unsaid)]) }
     let _ = m.deleted.fetch_add(deleted.len().to_i64(), .SeqCst)
     if !deleted.is_empty() && (try storage.Storage.sync_removed(.Hot, deleted)) is .Err(e) {
         std.Log.warn("It is not known whether the removal of moved files would survive a power loss; they do not count in any case", [.Str("table", l.table), .Str("error", e.text)])
@@ -568,25 +605,87 @@ fn Mover.clear(m: Mover, l: Left, mut permit: Permit, until: u64, stop: || -> bo
     if !gone.is_empty() && (try Cold.dropped(l.table, gone)) is .Err(e) { std.Log.warn("The list of files in cold storage cannot be changed now", [.Str("table", l.table), .Str("error", text_of_failure(e))]) }
 }
 
-priv fn Mover.clear_hot(m: Mover, l: Left, mut permit: Permit, until: u64, stop: || -> bool from { stop }, mut deleted: Vec<str>)
+priv fn Mover.clear_hot(m: Mover, l: Left, mut permit: Permit, until: u64, stop: || -> bool from { stop }, mut deleted: Vec<str>, mut looks: Looks)
     needs { Cold, storage.Storage, compaction.FileLocks, std.sys.Clock, std.sys.Random, std.Log } fails { NotOwner } {
     for (key, e) in l.moved {
-        if is_over(until, stop) { return }
         let object = "${l.table}/${object_of(key, e.tag)}"
-        // The last look before the hot rows go.
-        let is = storage.Storage.size(.Cold, object) catch { x => {
-            if is_down(x) { fail NotOwner.Failed(x) }
-            std.Log.error("A moved file cannot be looked at in the cold store, so its hot copy stays", [.Str("object", object), .Str("error", x.text)])
-            continue
-        } }
-        if is != .Some(e.size.to_u64()) {
-            count_hot_again(l.table, key, e)
-            continue
+        loop {
+            if is_over(until, stop) { return }
+            let there = storage.Storage.stat(.Cold, object) catch { x => {
+                if is_down(x) { fail NotOwner.Failed(x) }
+                std.Log.error("A moved file cannot be looked at in the cold store, so its hot copy stays", [.Str("object", object), .Str("error", x.text)])
+                break
+            } }
+            let found = judge(there, e)
+            match found {
+                .Same | .BySize => {},
+                .Unsaid => {
+                    looks.unsaid += 1
+                    break
+                }
+                // That deletes nothing, so it needs no permission.
+                .Gone => {
+                    let _ = count_hot_again(l.table, key, e)
+                    break
+                }
+                .Replaced => {
+                    if count_hot_again(l.table, key, e, true) { m.note_replaced(l.table) }
+                    break
+                }
+            }
+            // To get a new permission takes time, and the look has to be the last thing before the hot rows go. What happens to the object between
+            // the two requests nobody can see.
+            if !permit.holds() {
+                if !m.may(mut permit, stop)? { return }
+                continue
+            }
+            if delete_hot("${l.table}/$key", mut deleted) && found == .BySize { looks.by_size += 1 }
+            break
         }
-        if !m.may(mut permit, stop)? { return }
-        let _ = delete_hot("${l.table}/$key", mut deleted)
     }
 }
+
+/// Of one pass over a table.
+priv struct Looks { by_size: i64 = 0, unsaid: i64 = 0 }
+
+/// What the cold store says about the object of an entry.
+@derive(Copy, Eq, Show)
+enum Found {
+    /// The one that the upload has made.
+    Same,
+    /// It has the size, and the list does not know the version.
+    BySize,
+    /// It has the size, and the store does not say the version.
+    Unsaid,
+    /// None, or one of another size.
+    Gone,
+    /// One of the same size that somebody has written since.
+    Replaced,
+}
+
+fn judge(there: Option<storage.Stat>, e: Entry) -> Found {
+    let .Some(is) = there else { return .Gone }
+    if is.size != e.size.to_u64() { return .Gone }
+    let .Some(etag) = e.etag else { return .BySize }
+    if is.version.is_empty() { .Unsaid } else if is.version == etag { .Same } else { .Replaced }
+}
+
+/// How long the files of a table stay when an object of it was written again before the hot copy was gone: whoever did that will do it with the next one.
+priv const REPLACED_PAUSE: i64 = 86_400_000_000_000
+
+fn Mover.note_replaced(m: Mover, table: str) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now().saturating_add(REPLACED_PAUSE.to_u64())
+    std.sync.Mutex.with(m.replaced, |mut r: std.BTreeMap<str, u64>| { r.insert(table.clone(), until) })
+}
+
+/// The tables whose files do not move for now, because objects of them were written again.
+fn Mover.paused(m: Mover) -> Vec<str> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    std.sync.Mutex.with(m.replaced, |mut r: std.BTreeMap<str, u64>| -> Vec<str> { [t.0.clone() for t in r.entries_cloned() if t.1 > now] })
+}
+
+/// The operator has asked for it.
+fn Mover.end_pauses(m: Mover) { std.sync.Mutex.with(m.replaced, |mut r: std.BTreeMap<str, u64>| { r = std.BTreeMap.new() }) }
 
 /// Deletes what the hot store still has of files that count nowhere, and ends their entries. It touches nothing but this data
 /// directory, so it needs neither the cold store nor its owner: rows that somebody deleted do not stay here while that is down.
@@ -661,20 +760,26 @@ priv fn forget_removed(table: str, removed: [(str, Entry)]) -> bool needs { Cold
     true
 }
 
-/// The object is not what was stored, and the hot copy is still there: it counts again.
-priv fn count_hot_again(table: str, key: str, e: Entry) needs { Cold, storage.Storage, compaction.FileLocks, std.Log } {
+/// The object is not what was stored, and the hot copy is still there: it counts again. `replaced`: the object is there, and somebody else has written it. The answer: whether it counts again.
+priv fn count_hot_again(table: str, key: str, e: Entry, replaced: bool = false) -> bool needs { Cold, storage.Storage, compaction.FileLocks, std.Log } {
     let hot = "$table/$key"
-    let hold = compaction.FileLocks.hold(day_of_hot(hot), DAY_BUSY) catch { compaction.Busy { .. } | std.tasks.Cancelled {} => return }
+    let what = if replaced { "The object of a moved file was written again by somebody else, such as a rule of the bucket" } else { "A moved file is missing in the cold store, or has another size" }
+    let hold = compaction.FileLocks.hold(day_of_hot(hot), DAY_BUSY) catch { compaction.Busy { .. } | std.tasks.Cancelled {} => {
+        std.Log.warn("$what. Its hot copy does not count yet, because others work with the files of its day; it is tried again", [.Str("file", hot)])
+        return false
+    } }
     defer compaction.FileLocks.release(move hold)
     if (try storage.Storage.size(.Hot, hot)) is .Ok(.Some(n)) && n == e.size.to_u64() {
         let step = Step { key: key.clone(), from: .Some(e.clone()), to: .None }
-        match try Cold.change(hold, table, [step], [object_of(key, e.tag)], .Again) {
-            .Ok(_) => std.Log.error("A moved file is missing in the cold store, or has another size. Its copy in the hot store was still there and counts again", [.Str("file", hot)]),
-            .Err(why) => std.Log.error("A moved file is missing in the cold store, or has another size, and its copy in the hot store does not count yet", [.Str("file", hot), .Str("error", text_of_failure(why))]),
+        if (try Cold.change(hold, table, [step], [object_of(key, e.tag)], .Again)) is .Err(why) {
+            std.Log.error("$what, and its copy in the hot store does not count yet", [.Str("file", hot), .Str("error", text_of_failure(why))])
+            return false
         }
-        return
+        std.Log.error("$what. Its copy in the hot store was still there and counts again${if replaced { ". $PAUSED" } else { "" }}", [.Str("file", hot)])
+        return true
     }
-    std.Log.error("A moved file is missing in the cold store, or has another size, and the file in the hot store is another one. Queries of this table are refused", [.Str("file", hot)])
+    std.Log.error("$what, and the file in the hot store is another one. ${if replaced { "Queries read the object" } else { "Queries of this table are refused" }}", [.Str("file", hot)])
+    false
 }
 
 /// Copies the lists of these tables to the cold store, for the case that this data directory is lost, and gives the tables whose
