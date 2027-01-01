@@ -26,12 +26,14 @@ priv layer SomeColumns: Anchors {
             _ => .Absent,
         }
     }
+    fn rebuild(_database: str, _measurement: str) -> RebuildAnswer { .Unavailable }
 }
 
 priv layer NoAnchors: Anchors {
     fn resolve(_database: str, _measurement: str) -> Option<str> { .None }
     fn is_complete(_database: str, _measurement: str) -> bool { false }
     fn columns(_database: str, _measurement: str) -> AnchorColumns { .Off }
+    fn rebuild(_database: str, _measurement: str) -> RebuildAnswer { .Off }
 }
 
 fn ask_rows(d: str, e: Engine, database: str, options: str, m: str) -> server.Response needs { duckdb.Native, Tracking, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, auth.Access, Anchors, arc_metrics.Metrics } {
@@ -234,6 +236,60 @@ test "the schema route" {
             }
         }
         assert all_seen() == [0i64, 0, 0, 0, 0, 0, 0, 0]
+    }
+}
+
+/// Takes every order, and would never tell what the anchor has.
+priv layer Orders(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>, answer: RebuildAnswer): Anchors {
+    fn resolve(_database: str, _measurement: str) -> Option<str> { .None }
+    fn is_complete(_database: str, _measurement: str) -> bool { false }
+    fn columns(_database: str, _measurement: str) -> AnchorColumns {
+        seen.with_mutex({ mut v => v.push("read") })
+        .Off
+    }
+    fn rebuild(database: str, measurement: str) -> RebuildAnswer {
+        seen.with_mutex({ mut v => v.push("$database.$measurement") })
+        answer
+    }
+}
+
+test "a rebuild of a schema is ordered without a look at the stored one" {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer { seen.release_mutex() }
+    provide { std.sys.Host, duckdb.Native, Tracking.Off, Partly, arc_metrics.Metrics.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let d = dir.path()
+        let db = opened(d, 1)?
+        defer duckdb.close(db)
+        put(d, db, "one/CPU/2024/01/01/00/a.parquet", "SELECT 1 AS v")?
+        let folds = std.sys.Fs.exists("$d/data/one/cpu")?
+        let line = "POST /x"
+        for (answer, status, body) in [
+            (RebuildAnswer.Queued, 202u16, "{\"database\":\"one\",\"measurement\":\"new\",\"status\":\"queued\"}"), (.Off, 404, "{\"error\":\"Field schema registry is disabled (query.stable_schema)\"}"),
+            (.Running, 409, "{\"error\":\"A rebuild for this measurement is already queued or running\"}"), (.Full, 503, "{\"error\":\"The rebuild queue is full; retry later\"}"),
+            (.Unavailable, 503, "{\"error\":\"Schema rebuild is unavailable on this node\"}"),
+        ] {
+            provide { Orders(seen, answer) } {
+                // Nothing of it needs to be stored yet.
+                let r = ask_route(d, engine_of(db), REBUILD_SCHEMA, line, ["one", "new"])
+                assert (r.status, text_of(r)) == (status, body.clone())
+            }
+        }
+        assert seen.with_mutex({ mut v => std.mem.replace(mut v, []) }) == ["one.new" for _ in 0..5]
+        provide { Orders(seen, .Queued) } {
+            assert ask_route(d, engine_of(db), REBUILD_SCHEMA, line, ["one", "CPU"]).status == 202
+            // The same directory on some volumes: the work could only fail.
+            assert ask_route(d, engine_of(db), REBUILD_SCHEMA, line, ["one", "cpu"]).status == if folds { 400 } else { 202 }
+            assert ask_route(d, engine_of(db), REBUILD_SCHEMA, line, ["ONE", "CPU"]).status == if folds { 400 } else { 202 }
+            assert ask_route(d, engine_of(db), REBUILD_SCHEMA, line, ["one", ".x"]).status == 400 && ask_route(d, engine_of(db), REBUILD_SCHEMA, line, ["..", "x"]).status == 400
+        }
+        assert seen.with_mutex({ mut v => std.mem.replace(mut v, []) }).len() == if folds { 1 } else { 3 }
+        // The schema files are no data.
+        provide { Orders(seen, .Queued) } { assert ask_route(d, engine_of(db), REBUILD_SCHEMA, line, ["_schema", "one"]).status == 400 }
+        // The spelling comes before the setting.
+        provide { Orders(seen, .Off) } { assert ask_route(d, engine_of(db), REBUILD_SCHEMA, line, ["one", "cpu"]).status == if folds { 400 } else { 404 } }
+        assert seen.with_mutex({ mut v => v.len() }) == if folds { 0 } else { 1 }
     }
 }
 
