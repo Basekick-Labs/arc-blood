@@ -15,6 +15,8 @@ struct Chosen {
     /// Manifests that recovery has set aside. If inputs and output of such a job are both there, queries
     /// read both, and so does whoever restores the backup.
     parked: Vec<str>
+    /// How many files of each database count in cold storage, by name. The backup does not have them.
+    far: Vec<(str, u64)>
 }
 
 /// `<id>/data/`, which stands before every key at the destination.
@@ -31,16 +33,16 @@ fn choose_files(hold: compaction.Hold, databases: Vec<str>, stop: || -> Option<s
     // It fails until the server has seen what an earlier one left.
     compaction.OpenJobs.hidden("") catch { compaction.Busy { reason, .. } => fail CannotBackUp { text: reason } };
     compaction.OpenJobs.sync(hold)
-    let excluded = excluded_files(databases)?
-    let out = list_chosen(databases, excluded, stop)?
+    let seen = excluded_files(databases)?
+    let out = list_chosen(databases, seen, stop)?
     if !is_far() { return out }
     // An object whose upload got no answer can appear late, and then an open job counts by its output instead of its inputs.
     for _ in 0..MOST_LOOKS {
         compaction.OpenJobs.sync(hold)
         let now = excluded_files(databases)?
-        if now == excluded { return out }
-        excluded = now
-        out = list_chosen(databases, excluded, stop)?
+        if now == seen { return out }
+        seen = now
+        out = list_chosen(databases, seen, stop)?
     }
     fail CannotBackUp { text: "the files that count kept changing while they were listed" }
 }
@@ -53,31 +55,80 @@ fn is_far() -> bool needs { storage.Storage } { storage.Storage.configured(.Hot)
 /// The directory of the data with a slash. `.None` for an object store, where nothing is a link.
 fn root_of_data() -> Option<str> needs { storage.Storage } { if storage.Storage.configured(.Hot) is .Some(i) && i.kind == .Local { .Some(i.root.clone()) } else { .None } }
 
-/// The files that a query leaves out, sorted.
-priv fn excluded_files(databases: Vec<str>) -> Vec<str> needs { storage.Storage, compaction.OpenJobs } fails { CannotBackUp } {
-    let out: Vec<str> = []
+/// What the lists of jobs and of cold storage say about the files. `far`: see [[Chosen]].
+@derive(Eq)
+priv struct Seen { excluded: Vec<str>, far: Vec<(str, u64)> }
+
+/// The files that a query leaves out, sorted, and those that it reads from cold storage.
+priv fn excluded_files(databases: Vec<str>) -> Seen needs { storage.Storage, compaction.OpenJobs } fails { CannotBackUp } {
+    let counting = compaction.OpenJobs.tables_elsewhere() catch { compaction.Busy { reason, .. } => fail CannotBackUp { text: reason } }
+    let t = Tables { counting, cold: [], looked: Set.new(), excluded: [], counts: std.BTreeMap.new() }
     // Trouble in another database does not stop the backup of these.
     let prefixes: Vec<str> = if databases.is_empty() { [""] } else { databases.map { d => "$d/" } }
     for prefix in prefixes {
         compaction.unfinished_files(prefix) catch { e => fail CannotBackUp { text: "a compaction manifest is not usable, try again in a minute: ${e.text}" } };
-        let view = compaction.OpenJobs.view(prefix)
-        if view.refuse is .Some(why) { fail CannotBackUp { text: why.clone() } }
-        for f in view.excluded { out.push(f.clone()) }
+        // Also while it is not known whether a change of such a list is stored: neither copy is sure then, and queries go on.
+        if compaction.OpenJobs.blocked(prefix) is .Some(why) { fail CannotBackUp { text: "$why; try again in a minute" } }
+        // The tables that may have files in cold storage. One may have no directory any more.
+        let tables = t.counting.filter { n => n.starts_with(prefix) }
+        // These never count as hot, also in a table that has no file in cold storage.
+        for f in compaction.OpenJobs.hidden(prefix) catch { compaction.Busy { reason, .. } => fail CannotBackUp { text: reason } } {
+            if table_dir(f) is .Some(d) { tables.push("$d/") }
+            t.excluded.push(f.clone())
+        }
+        // `a/b/c/` before `a/b/`, whose answer depends on it.
+        tables.sort_by { a, b => b.len().cmp(a.len()) }
+        for name in tables { t.look(name, 2)? }
+        t.look(prefix, if prefix.is_empty() { 0 } else { 1 })?
     }
-    out.sort()
-    out
+    t.excluded.sort()
+    t.excluded.dedup()
+    Seen { excluded: t.excluded.clone(), far: t.counts.entries_cloned() }
 }
 
-priv fn list_chosen(databases: Vec<str>, excluded: Vec<str>, stop: || -> Option<str>) -> Chosen needs { storage.Storage, std.Log, std.sys.Fs } fails { CannotBackUp } {
+/// What is found table by table. `counting`: the tables with files that count in cold storage. `cold`: those found to be refused only because
+/// some of their files are there or were. `looked`: the prefixes that were asked about. `counts`: files by database.
+priv struct Tables { counting: Vec<str>, cold: Vec<str>, looked: Set<str>, excluded: Vec<str>, counts: std.BTreeMap<str, u64> }
+
+/// Asks about everything under `prefix`, and about the parts of it when some table in there has files in cold storage: only the answer for
+/// a table alone tells which. `depth`: 0 for all, 1 for a database, 2 for a table.
+priv fn Tables.look(mut t: Tables, prefix: str, depth: u64) needs { storage.Storage, compaction.OpenJobs } fails { CannotBackUp } {
+    if !t.looked.insert(prefix.clone()) { return }
+    let view = compaction.OpenJobs.view(prefix)
+    for f in view.excluded { t.excluded.push(f.clone()) }
+    let .Some(why) = view.refuse else { return }
+    if view.elsewhere is .Some(v) {
+        // `why` only says that there are such files.
+        if v.refuse is .Some(text) { fail CannotBackUp { text: text.clone() } }
+        for f in v.not_hot { t.excluded.push(f.clone()) }
+        t.cold.push(prefix.clone())
+        // Nothing left of them: then the manifest has nothing to say.
+        if v.files.is_empty() { return }
+        let database = table_of(prefix).0
+        // No backup has such a directory, so it lacks nothing of it.
+        if storage.is_reserved_root_dir(database) { return }
+        t.counts.insert(database.clone(), (t.counts.get_cloned(database) ?? 0) + v.files.len())
+        return
+    }
+    // No table in it explains the refusal. Or it has such files itself and nobody says how many, because `a/b/c/` in it is a table too.
+    if !t.cold.any({ f => f.starts_with(prefix) }) || t.counting.contains(prefix) { fail CannotBackUp { text: why.clone() } }
+    let level = storage.Storage.list_level(.Hot, prefix) catch { e => fail unlisted(e) }
+    let parts = level.dirs.clone()
+    // A link to a database.
+    if depth == 0 { for f in level.files { parts.push(f.clone()) } }
+    for d in parts { if depth > 0 || !storage.is_reserved_root_dir(d) { t.look("$prefix$d/", depth + 1)? } }
+}
+
+priv fn list_chosen(databases: Vec<str>, seen: Seen, stop: || -> Option<str>) -> Chosen needs { storage.Storage, std.Log, std.sys.Fs } fails { CannotBackUp } {
     let left_out: Set<str> = Set.new()
-    for f in excluded { left_out.insert(f.clone()) }
+    for f in seen.excluded { left_out.insert(f.clone()) }
     let level = storage.Storage.list_level(.Hot, "") catch { e => fail unlisted(e) }
     let root = root_of_data()
     // A database can be on another disk, behind a link, which the listing shows as a file.
     let present = level.dirs.filter { d => !storage.is_reserved_root_dir(d) }
     for name in level.files { if !storage.is_reserved_root_dir(name) && root is .Some(r) && leads_to_dir("$r$name") { present.push(name.clone()) } }
-    for d in databases { if !present.contains(d) && !(is_known(d) ?? false) { fail CannotBackUp { text: "the database $d does not exist" } } }
-    let out = Chosen { files: [], links: Set.new(), unaddressable: [], parked: [] }
+    for d in databases { if !present.contains(d) && !seen.far.any({ f => f.0 == d }) && !(is_known(d) ?? false) { fail CannotBackUp { text: "the database $d does not exist" } } }
+    let out = Chosen { files: [], links: Set.new(), unaddressable: [], parked: [], far: seen.far.clone() }
     let notes = retired_files()?
     for database in present {
         if stop() is .Some(why) { fail CannotBackUp { text: why } }

@@ -1,0 +1,160 @@
+/// `POST /api/v1/tiering/migrate`: what the request asks for, and which files are old enough.
+namespace tiering
+
+@derive(Eq, Show)
+struct MoveRequest { from_tier: str, to_tier: str, database: str, measurement: str, dry_run: bool }
+
+fn move_fields() -> Vec<gocompat.BodyField> {
+    [
+        gocompat.BodyField { name: "from_tier", go_name: "FromTier", kind: .Str, form: .Pointer },
+        gocompat.BodyField { name: "to_tier", go_name: "ToTier", kind: .Str, form: .Pointer },
+        gocompat.BodyField { name: "database", go_name: "Database", kind: .Str, form: .Pointer },
+        gocompat.BodyField { name: "measurement", go_name: "Measurement", kind: .Str, form: .Pointer },
+        gocompat.BodyField { name: "dry_run", go_name: "DryRun", kind: .Bool, form: .Pointer },
+    ]
+}
+
+/// Reads the body as Go Arc does, with its texts. An empty one asks for every database; whatever cannot be understood is an
+/// error, so that no typing mistake moves everything.
+fn move_request(content_type: str, body: [u8]) -> Result<MoveRequest, str> {
+    let out = MoveRequest { from_tier: "", to_tier: "", database: "", measurement: "", dry_run: false }
+    let text = std.text.from_utf8_lossy(body).trim().clone()
+    if text.is_empty() { return .Ok(out) }
+    if text.starts_with("{") {
+        let b = gocompat.parse_object(std.bytes.of_str(text), "struct", "", move_fields(), true) catch { gocompat.BadBody { message } => return .Err(message.clone()) }
+        if given_twice(text, move_fields()) is .Some(name) { return .Err("field ${gocompat.quote(name)} given 2 times") }
+        for (name, value) in gocompat.json_parts(text) { if value.trim() == "null" { return .Err("field ${gocompat.quote(name)} is null") } }
+        for f in move_fields() { if b.str(f.name) is .Some(v) && v.trim().is_empty() { return .Err("field ${gocompat.quote(f.name.to_owned())} is empty; leave it out to mean every one") } }
+        return .Ok(MoveRequest { from_tier: b.str("from_tier") ?? "", to_tier: b.str("to_tier") ?? "", database: b.str("database") ?? "", measurement: b.str("measurement") ?? "", dry_run: b.bool("dry_run") ?? false })
+    }
+    if !content_type.lower().starts_with("application/x-www-form-urlencoded") { return .Err("expected a JSON object or form fields") }
+    let seen: std.BTreeMap<str, i64> = std.BTreeMap.new()
+    let values: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for pair in text.split("&") {
+        if pair.is_empty() { continue }
+        if pair.contains(";") { return .Err("invalid semicolon separator in query") }
+        if bad_escape(pair) is .Some(what) { return .Err("invalid URL escape ${gocompat.quote(what)}") }
+        let equals = pair.find("=") ?? pair.len()
+        let name = gocompat.query_value("x=${pair[0..equals]}", "x")
+        seen.insert(name.clone(), (seen.get_cloned(name) ?? 0) + 1)
+        values.insert(name, gocompat.query_value("x=${pair[std.num.min(equals + 1, pair.len())..]}", "x"))
+    }
+    for (name, n) in seen.entries_cloned() {
+        if !move_fields().any({ f => f.name == name }) { return .Err("unknown field ${gocompat.quote(name)}") }
+        if n != 1 { return .Err("field ${gocompat.quote(name)} given $n times") }
+        if name != "dry_run" && (values.get_cloned(name) ?? "").trim().is_empty() { return .Err("field ${gocompat.quote(name)} is empty; leave it out to mean every one") }
+    }
+    out = MoveRequest { from_tier: values.get_cloned("from_tier") ?? "", to_tier: values.get_cloned("to_tier") ?? "", database: values.get_cloned("database") ?? "", measurement: values.get_cloned("measurement") ?? "", dry_run: false }
+    if values.get_cloned("dry_run") is .Some(v) {
+        match v {
+            "1" | "t" | "T" | "true" | "True" | "TRUE" => out.dry_run = true,
+            "0" | "f" | "F" | "false" | "False" | "FALSE" => {}
+            _ => return .Err("dry_run ${gocompat.quote(v)} is not true or false"),
+        }
+    }
+    .Ok(out)
+}
+
+/// The name of a field that is there more than once, in whatever letters. Go Arc takes the last one.
+fn given_twice(json: str, fields: [gocompat.BodyField]) -> Option<str> {
+    let seen: Vec<str> = []
+    for (name, _value) in gocompat.json_parts(json) {
+        for f in fields {
+            if !gocompat.json_key_matches(std.bytes.of_str(name), std.bytes.of_str(f.name)) { continue }
+            if seen.contains(f.name.to_owned()) { return .Some(f.name.to_owned()) }
+            seen.push(f.name.to_owned())
+        }
+    }
+    .None
+}
+
+/// The first `%` without two hexadecimal digits after it, with what follows, at most three bytes.
+priv fn bad_escape(s: str) -> Option<str> {
+    let b = std.bytes.of_str(s)
+    for i: u64 in 0..b.len() {
+        if b[i] == '%' && !(i + 2 < b.len() && is_hex(b[i + 1]) && is_hex(b[i + 2])) { return .Some(std.text.from_utf8_lossy(b[i..std.num.min(i + 3, b.len())])) }
+    }
+    .None
+}
+
+priv fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+/// Files before this moment may move, in Unix seconds, or none of this database. A policy that cannot be read is no
+/// permission, and no reason to keep other databases waiting.
+priv fn limit_of(database: str, default_days: i64, now: std.time.Timestamp) -> Option<i64> needs { sql.Db, std.Log } {
+    let p = effective(database, default_days) catch { e => {
+        std.Log.error("The tiering policy of a database cannot be read, so its files stay where they are", [.Str("database", database), .Str("error", std.text.show(e))])
+        return .None
+    } }
+    // A hundred thousand years are as good as never.
+    if p.hot_only { .None } else { .Some(now.ns / 1_000_000_000 - std.num.clamp(p.hot_max_age_days, -36_500_000, 36_500_000) * 86_400) }
+}
+
+/// Those of them that the policies of this moment still let move.
+fn still_old(files: [OldFile], default_days: i64, now: std.time.Timestamp) -> Vec<OldFile> needs { sql.Db, std.Log } {
+    let limits: std.BTreeMap<str, Option<i64>> = std.BTreeMap.new()
+    let out: Vec<OldFile> = []
+    for f in files {
+        let .Ok(k) = file_key(f.key) else { continue }
+        if !limits.contains(k.database) { limits.insert(k.database.clone(), limit_of(k.database, default_days, now)) }
+        if limits.get_cloned(k.database) is .Some(.Some(limit)) && k.partition.secs < limit { out.push(f.clone()) }
+    }
+    out
+}
+
+/// The hot files that are old enough by the policy of their database, as the last scan saw them, and at most `most` of them by name, the oldest first. Whether
+/// each can be moved now is asked again when it is its turn.
+fn old_files(database: str, measurement: str, default_days: i64, now: std.time.Timestamp, most: u64) -> OldFiles needs { sql.Db, std.Log } fails { sql.Error } {
+    let out = OldFiles { files: [], count: 0, bytes: 0 }
+    let limits: std.BTreeMap<str, Option<i64>> = std.BTreeMap.new()
+    let after = std.i64.MIN
+    let q = "SELECT id, CAST(path AS BLOB), CAST(database AS BLOB), size_bytes FROM tier_files WHERE id > ? AND tier = 'hot' AND quarantined_at IS NULL"
+    let filters: Vec<sql.Val> = []
+    for (name, value) in [("database", database.clone()), ("measurement", measurement.clone())] {
+        if value.is_empty() { continue }
+        q.push(" AND $name = ?")
+        filters.push(sql.text(value))
+    }
+    q.push(" ORDER BY id LIMIT $OLD_PAGE")
+    let found: Vec<(i64, OldFile)> = []
+    loop {
+        let args: Vec<sql.Val> = [.Int(after)]
+        for f in filters { args.push(f.clone()) }
+        let rows = rows_of(q, args)?
+        for r in rows {
+            after = number_of(r.vals[0])?
+            let path = text_of(r.vals[1])
+            // As in Go Arc, files of a spoke stay: it would send them once more if it did not find them here.
+            if !is_daily(path) || path.split("/").len() != 6 { continue }
+            let db = text_of(r.vals[2])
+            if !limits.contains(db) { limits.insert(db.clone(), limit_of(db, default_days, now)) }
+            let .Some(.Some(limit)) = limits.get_cloned(db) else { continue }
+            // By the key and not by the column: that is a text, which Go Arc writes in several forms.
+            let .Ok(k) = file_key(path) else { continue }
+            if k.partition.secs >= limit { continue }
+            let size = number_of(r.vals[3])?
+            out.count += 1
+            out.bytes = out.bytes.saturating_add(size)
+            if most > 0 { found.push((k.partition.secs, OldFile { key: path, size })) }
+        }
+        if found.len() > most.saturating_mul(2) { found = oldest(move found, most) }
+        if rows.len().to_i64() < OLD_PAGE { break }
+    }
+    for f in oldest(move found, most) { out.files.push(f.1.clone()) }
+    out
+}
+
+priv fn oldest(move found: Vec<(i64, OldFile)>, most: u64) -> Vec<(i64, OldFile)> {
+    found.sort_by { x, y => if x.0 == y.0 { x.1.key.cmp(y.1.key) } else { x.0.cmp(y.0) } }
+    while found.len() > most { let _ = try found.pop() }
+    found
+}
+
+/// How many files and bytes are old enough, and the oldest of them.
+@derive(Eq, Show)
+struct OldFiles { files: Vec<OldFile>, count: i64, bytes: i64 }
+
+/// How many files one round or request takes. Their names have to fit into the memory; the rest waits for the next one.
+const MOST_MOVES: u64 = 100_000
+
+priv const OLD_PAGE: i64 = 1_000
