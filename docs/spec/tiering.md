@@ -232,7 +232,7 @@ A restore first asks this unit for a **pause**: no new round and no removal star
 
 All keys of `tiered_storage.*` with Go Arc's defaults: a move at 02:00 UTC every day, files older than 30 days, 4 at once, 100 in a batch, `scan_timeout` and `migration_timeout` 2 h, history for 90 days. `azure` and `gcs` as `tiered_storage.cold.backend` stop the start until they are ported.
 
-All routes need admin and the license. Moving back and `status` will work without one; until then `status` answers 403 as well. Route ids 1200-1299.
+All routes need admin and the license. Moving back will work without one, and so does `status` once files move; until then it answers 403 as well. Route ids 1200-1299.
 
 | Route | |
 |---|---|
@@ -282,7 +282,7 @@ Without a license at the start the routes do not exist, and when it ends later t
 
 ### The moves, `migrate` and `reconcile` (built, switched off)
 
-The server has them, and `MOVES` in `app/main.blood` says no: then nothing is written to the cold store, and the routes answer as without one. They are switched on when a backup leaves out hot copies that do not count, and writes know the types of columns that are only in cold files (section 7). `cold.enabled` in `status` says whether the server has a cold store open.
+The server has them, and `MOVES` in `app/main.blood` says no: then nothing is written to the cold store, and the routes answer as without one. They are switched on when files can also leave cold storage: by retention, a DELETE, the deletion of a database, and back. `scripts/build_moves_test.py` builds a server with moves on, and `scripts/cold_moves.py` kills, stops and confuses it while it moves files. `cold.enabled` in `status` says whether the server has a cold store open. Then `status` also answers without a license and with tiering off, and its `enabled` is false when nothing moves.
 
 **The round** runs after each scheduled scan. It ends what earlier rounds have left, then moves what is old enough, oldest first. Before each batch (`migration_batch_size`, at most 1,000) it reads the policies again and asks for the license. `migration_max_concurrent` files, at most 64, are uploaded at once. Zero and less mean 100 and 4, as in Go Arc.
 

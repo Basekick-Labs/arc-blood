@@ -29,10 +29,8 @@ public = subprocess.run(['openssl', 'rsa', '-in', OUT + '/key.pem', '-pubout', '
 change('pkg/license/verify.blood', r'(ENTERPRISE_KEY: str = ")[^"]*', lambda m: m[1] + base64.b64encode(public).decode())
 for name in ('RENEW_NS', 'RETRY_NS', 'PERMIT_NS', 'WATCH_NS'):
     change('pkg/tiering/owner.blood', r'^const %s: i64 = ([0-9_]+)$' % name, lambda m: 'const %s: i64 = %d' % (name, int(m[1].replace('_', '')) // 300))
-# Until moves are switched on.
-if 'const MOVES: bool = false' in open(TREE + '/app/main.blood').read():
-    change('app/main.blood', 'const MOVES: bool = false', 'const MOVES: bool = true')
-    change('app/units.blood', '^        tiering.FileColumns.None,$', '        tiering.FileColumns.OfIngest,')
+# Until files move in every server.
+change('app/main.blood', 'const MOVES: bool = false', 'const MOVES: bool = true')
 # From scripts/fetch-httpfs.sh.
 for f in glob.glob(ROOT + '/target/httpfs.duckdb_extension*'): shutil.copy2(f, OUT)
 sys.exit(subprocess.run(['blood', 'build', 'arc.main', '-o', OUT + '/arc'], cwd=TREE).returncode)

@@ -105,16 +105,16 @@ class Server:
         """[rows, sum], or the status of an error."""
         status, text = self.ask('POST', '/api/v1/query', json.dumps({'sql': 'SELECT count(*), sum(v) FROM m.' + table}), {'content-type': 'application/json'})
         return json.loads(text)['data'][0] if status == 200 else (status, text)
-    def migrate(self): return self.ask('POST', '/api/v1/tiering/migrate')
-    def owns(self):
-        """Waits until this server may change the store: a migration without files says nothing, a renewal is in the log."""
-        end = time.monotonic() + 40
-        while time.monotonic() < end:
-            status, text = self.ask('POST', '/api/v1/tiering/reconcile')
-            if status == 200 and not json.loads(text)['errors']: return
-            time.sleep(0.2)
-        raise AssertionError('this server did not get the store: %s\n%s' % (text, self.said()[-3000:]))
-    def hot(self): return sorted(os.path.relpath(os.path.join(r, x), self.dir + '/data') for r, _, fs in os.walk(self.dir + '/data/m') for x in fs if x.endswith('.parquet'))
+    def migrate(self, most=40):
+        """Moves what can move. A server that has just started watches the store first, and answers 503 until then."""
+        end = time.monotonic() + most
+        while True:
+            status, text = self.ask('POST', '/api/v1/tiering/migrate')
+            if status != 503 or 'another server' in text or time.monotonic() > end: return status, text
+            time.sleep(0.1)
+    def hot(self):
+        """The files that move. One that a write has just made does not."""
+        return sorted(os.path.relpath(os.path.join(r, x), self.dir + '/data') for r, _, fs in os.walk(self.dir + '/data/m') for x in fs if x.endswith('_daily.parquet'))
     def lists(self):
         out = {}
         for r, _, fs in os.walk(self.dir + '/data/_arc_tiering/files'):
@@ -131,7 +131,7 @@ def fill(server, tables):
             status, text = server.ask('POST', '/api/v1/write/line-protocol', '%s v=%di %d\n' % (t, i, at), {'x-arc-database': 'm'}); assert status == 204, text
     assert server.ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
     for tier in ('hourly', 'daily'): status, text = server.ask('POST', '/api/v1/compaction/trigger?tier=%s&wait=60s' % tier); assert status == 200, text
-    assert sum('_daily' in f for f in server.hot()) == DAYS * len(tables), server.hot()
+    assert len(server.hot()) == DAYS * len(tables), server.hot()
     status, text = server.ask('POST', '/api/v1/tiering/scan'); assert status == 200, text
     for t in tables: assert server.count(t) == GOOD, server.count(t)
 
@@ -184,36 +184,48 @@ def until(what, good, most=60):
     end = time.monotonic() + most
     while not good(): assert time.monotonic() < end, 'waited for: ' + what; time.sleep(0.02)
 
+def anchor(server, table): return server.dir + '/data/_schema/m/%s.parquet' % table
+
+def types_from_cold(server, table):
+    """The file with the types of a table is lost when only files in the cold store know them. A number with a point must not change them."""
+    before = open(anchor(server, table), 'rb').read()
+    server.end(); os.remove(anchor(server, table)); server.start()
+    until('the lists', lambda: server.count(table) == GOOD, 20)
+    status, text = server.ask('POST', '/api/v1/write/line-protocol', '%s v=1.5 %d\n' % (table, DAY0 * 10**9), {'x-arc-database': 'm'}); assert status == 204, text
+    assert server.ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
+    until('the types', lambda: os.path.exists(anchor(server, table)), 20)
+    assert open(anchor(server, table), 'rb').read() == before, 'the types of a table changed'
+
 def kills(a):
-    tables = ['k1', 'k2', 'k3']; fill(a, tables); watch = Watch(a, tables); hits, middle = 0, 0
+    tables = ['k1', 'k2', 'k3']; fill(a, tables + ['types']); watch = Watch(a, tables); hits, middle = 0, 0
     for round in range(60):
-        if not any('_daily' in f for f in a.hot()): break
-        a.owns(); seen, at, after = [0], random.randint(1, 9), random.random() < 0.5
+        if not a.hot(): break
+        seen, at, after, killed = [0], random.randint(1, 9), random.random() < 0.5, []
         def plan(line):
+            # The mark of the owner is written all the time, and often before the first move. A few kills are for it.
+            if round % 6 and '/_arc_tiering/' in line: return 'pass'
             seen[0] += 1
             if seen[0] != at: return 'pass' if seen[0] < at else 'drop'
-            if after: return lambda: a.live.kill()
-            a.live.kill(); return 'drop'
+            if after: return lambda: (killed.append(1), a.live.kill())
+            killed.append(1); a.live.kill(); return 'drop'
         proxy.plan = plan; t = moves(a)
-        until('a kill or the end', lambda: a.live.poll() is not None or not t.is_alive()); proxy.plan = None
-        if a.live.poll() is None: a.live.kill()
-        else: hits += 1
+        until('a kill or the end', lambda: a.live.poll() is not None or not t.is_alive()); proxy.plan = None; hits += len(killed); a.live.kill()
         a.live.wait(); t.join()
         middle += any(e['state'] == 'copying' for l in a.lists().values() for e in l['files']) or any(l['drop'] for l in a.lists().values())
         a.start()
         for table in tables: until('the lists', lambda: a.count(table) == GOOD, 20)
     assert hits >= 8 and middle >= 3, (hits, middle)
-    a.owns(); status, text = a.migrate(); assert status == 200, text
-    audit(a, tables, 'kill'); watch.end('%d kills at a request, %d of them with a move half done' % (hits, middle)); return a
+    status, text = a.migrate(); assert status == 200, text
+    audit(a, tables + ['types'], 'kill')
+    watch.end('%d kills at a request, %d of them with a move half done' % (hits, middle)); types_from_cold(a, 'types'); return a
 
 def loses(a):
     tables = ['l1', 'l2', 'l3']; fill_beside(a, tables); watch = Watch(a, tables); done = {}
-    a.owns()
     def plan(line):
         what = random.choices(['pass', 'lose', 'again', 'refuse', 'drop'], [50, 15, 15, 10, 10])[0]; done[what] = done.get(what, 0) + 1; return what
     proxy.plan = plan; end = time.monotonic() + 60
-    while time.monotonic() < end and (any('_daily' in f for f in a.hot()) or sum(done.values()) < 60): a.migrate(); time.sleep(0.3)
-    time.sleep(1); proxy.plan = None; time.sleep(1); a.owns()
+    while time.monotonic() < end and (a.hot() or sum(done.values()) < 60): a.migrate(1); time.sleep(0.3)
+    time.sleep(1); proxy.plan = None; time.sleep(1)
     status, text = a.migrate(); assert status == 200, text
     until('all files to move', lambda: a.migrate()[0] == 200 and not a.hot(), 90)
     audit(a, tables, 'lose'); watch.end('a store that answers badly: %s' % done); return a
@@ -225,7 +237,7 @@ def fill_beside(server, tables):
 def stops(a):
     hits = 0
     for round in range(4):
-        tables = ['s%d' % round, 'z%d' % round]; fill_beside(a, tables); a.owns()
+        tables = ['s%d' % round, 'z%d' % round]; fill_beside(a, tables)
         seen, at, held, go, lines = [0], random.randint(2, 7), threading.Event(), threading.Event(), []
         def plan(line):
             seen[0] += 1
@@ -236,11 +248,11 @@ def stops(a):
         if not held.is_set(): proxy.plan = None; continue
         hits += 1; proxy.plan = None; b = Server('b%d' % round); shutil.rmtree(b.dir); shutil.copytree(a.dir, b.dir); b.start(); watch = Watch(b, tables)
         status, text = b.ask('POST', '/api/v1/tiering/reconcile', '{"claim_cold_store":true}'); assert status == 200, text
-        b.owns(); status, text = b.migrate(); assert status == 200, text
+        status, text = b.migrate(); assert status == 200, text
         audit(b, tables, 'the other server')
         late = Watch(a, tables, may_fail=True); go.set(); a.live.send_signal(signal.SIGCONT); t.join(100); assert not t.is_alive()
         # It wants to clean up and to move, and may not.
-        for _ in range(8): a.migrate(); a.ask('POST', '/api/v1/tiering/reconcile'); time.sleep(0.5)
+        for _ in range(8): a.migrate(0); a.ask('POST', '/api/v1/tiering/reconcile'); time.sleep(0.5)
         status, text = a.ask('POST', '/api/v1/tiering/reconcile'); assert 'another server has taken' in a.said(), (status, text, a.said()[-3000:])
         late.end('the server that was stopped at its change %d goes on' % at); a.end()
         # Its object has a name of its own, and no list will ever name it.
