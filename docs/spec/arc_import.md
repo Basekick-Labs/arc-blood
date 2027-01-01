@@ -267,7 +267,7 @@ writes, with glibc's own number of heaps.
 
 **After large imports** it is different: nearly all that the server keeps then is free. After five imports of a Parquet file of 12 MB, 300,000 rows
 and 300 text columns it had 2.5 GB, of which 0.2 GB were in use. So on Linux with glibc the server calls `malloc_trim` 2 seconds after
-the last import of an upload of 1 MB or more, and every 10 seconds while such imports follow each other. The log has a line of level debug for each call. A
+the last import of an upload of 1 MB or more, and every 10 seconds while such imports run. The log has a line of level debug for each call. A
 call takes up to 235 ms and goes from heap to heap, so a write waits only for its own. Writes beside five imports of each of three files, on 4 processors, two runs:
 
 | Writes | Around a call: 99 %, most | At other times: 99 %, most |
