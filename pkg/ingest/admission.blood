@@ -1,0 +1,176 @@
+/// `ingest.max_write_bytes_in_flight`: how many bytes of write bodies the server decodes and reads at once.
+///
+/// The rows of a body count for `max_buffered_bytes` only once they are in the buffer. Before that, many large
+/// writes at once can take all memory. So a write takes room for its body before that is decompressed, waits
+/// for it in the order of arrival, and gives it back at its end. It limits writes at once and not one
+/// write: a body that is larger than all the room gets in when no other has any.
+///
+/// Imports, MQTT, continuous queries and the replay of the log do not ask.
+namespace ingest
+
+pub shareable service WriteRoom {
+    /// Starts a write that has no room yet. 0 while there is no limit: then nothing below does anything.
+    fn open() -> u64;
+    /// Sets the room of the write to `bytes`, and waits for it when there is not enough. When it is false the
+    /// write has no room any more, and must be refused.
+    fn take(id: u64, bytes: u64) -> bool;
+    /// Gives the room back. It may be called twice.
+    fn close(id: u64);
+}
+
+@derive(Copy)
+pub struct RoomOptions {
+    /// 0 is no limit.
+    pub bytes: u64 = 0
+    /// `ingest.write_admission_wait_ms`. 0 refuses at once.
+    pub wait_ms: u64 = 1000
+}
+
+/// Who has room, and who waits for it. It knows no clock.
+struct Room {
+    bytes: u64
+    used: u64 = 0
+    last_id: u64 = 0
+    held: Map<u64, u64> = Map.new()
+    /// The write and how much it asks for, by turn.
+    queue: std.BTreeMap<u64, (u64, u64)> = std.BTreeMap.new()
+    last_turn: u64 = 0
+}
+
+enum Asked {
+    Granted
+    Refused
+    /// With the turn to wait for.
+    Waits(u64)
+}
+
+/// A write that has room already gets more at once if it fits, or if nobody else has any. Otherwise it
+/// gives its room back and queues again for all of it: two writes that wait while they hold room would wait for
+/// each other.
+fn Room.ask(mut r: Room, id: u64, bytes: u64, may_wait: bool) -> Asked {
+    let n = std.num.max(bytes, 1)
+    if r.held.get_cloned(id) is .Some(has) {
+        if n <= has || r.used == has || r.queue.is_empty() && r.used - has + n <= r.bytes {
+            r.used = r.used - has + n
+            r.held.insert(id, n)
+            return .Granted
+        }
+        r.give(id)
+    }
+    // More than all of it could never be granted.
+    let asked = std.num.min(n, r.bytes)
+    if r.queue.is_empty() && r.used + asked <= r.bytes {
+        r.used += n
+        r.held.insert(id, n)
+        return .Granted
+    }
+    if !may_wait { return .Refused }
+    r.last_turn += 1
+    r.queue.insert(r.last_turn, (id, n))
+    .Waits(r.last_turn)
+}
+
+fn Room.give(mut r: Room, id: u64) { if r.held.remove(id) is .Some(n) { r.used -= n } }
+
+/// Lets those in that fit, the oldest first. One that does not fit keeps the others back, so that a large write
+/// gets its turn. True when somebody got in.
+fn Room.grant(mut r: Room) -> bool {
+    let any = false
+    while r.queue.first_key_value_cloned() is .Some((turn, (id, n))) {
+        if r.used + std.num.min(n, r.bytes) > r.bytes { break }
+        let _ = r.queue.remove(turn)
+        r.used += n
+        r.held.insert(id, n)
+        any = true
+    }
+    any
+}
+
+priv struct Hall { room: Room, changed: std.sync.Shared<std.sync.WaitFlag> }
+
+priv fn new_hall(o: RoomOptions) -> std.sync.Shared<std.sync.Mutex<Hall>> {
+    std.sync.Shared.new_mutex(Hall { room: Room { bytes: o.bytes }, changed: std.sync.Shared.new(std.sync.WaitFlag.new()) })
+}
+
+priv fn end_hall(move h: std.sync.Shared<std.sync.Mutex<Hall>>) {
+    std.sync.Shared.release_mutex_with(move h) { move x =>
+        let Hall { changed, .. } = move x
+        std.sync.Shared.release(move changed)
+    }
+}
+
+/// The flag to announce when somebody got in, after the lock is left.
+priv fn Hall.let_in(mut h: Hall) -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+    if !h.room.grant() { return .None }
+    .Some(std.mem.replace(mut h.changed, std.sync.Shared.new(std.sync.WaitFlag.new())))
+}
+
+pub layer WriteRoom.Live(o: RoomOptions): WriteRoom needs { arc_metrics.Metrics, std.tasks.Tasks } {
+    let hall: std.sync.Shared<std.sync.Mutex<Hall>> = new_hall(o)
+    defer end_hall(move hall)
+
+    fn open() -> u64 {
+        if o.bytes == 0 { return 0 }
+        hall.with_mutex { mut h =>
+            h.room.last_id += 1
+            h.room.last_id
+        }
+    }
+
+    fn take(id: u64, bytes: u64) -> bool {
+        if id == 0 { return true }
+        let (asked, flag): (Asked, Option<std.sync.Shared<std.sync.WaitFlag>>) = hall.with_mutex { mut h =>
+            let asked = h.room.ask(id, bytes, o.wait_ms > 0)
+            // It can have given room back.
+            let flag = h.let_in()
+            arc_metrics.Metrics.set(arc_metrics.WRITE_BYTES_IN_FLIGHT, h.room.used.to_i64())
+            (asked, move flag)
+        }
+        if move flag is .Some(f) { announce(move f) }
+        let turn = match asked {
+            .Granted => return true,
+            .Refused => {
+                arc_metrics.Metrics.add(arc_metrics.WRITE_ADMISSION_REJECTIONS, 1)
+                return false
+            },
+            .Waits(turn) => turn,
+        }
+        arc_metrics.Metrics.add(arc_metrics.WRITE_ADMISSION_WAITS, 1)
+        if await_turn(hall, turn, id, std.u64.saturating_add(std.sync.wait_clock_ns(), std.u64.saturating_mul(o.wait_ms, 1_000_000))) { return true }
+        arc_metrics.Metrics.add(arc_metrics.WRITE_ADMISSION_REJECTIONS, 1)
+        false
+    }
+
+    fn close(id: u64) {
+        if id == 0 { return }
+        let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = hall.with_mutex { mut h =>
+            h.room.give(id)
+            let flag = h.let_in()
+            arc_metrics.Metrics.set(arc_metrics.WRITE_BYTES_IN_FLIGHT, h.room.used.to_i64())
+            move flag
+        }
+        if move flag is .Some(f) { announce(move f) }
+    }
+}
+
+/// Waits until the write got in. When the time is over, or its request cancelled, it leaves the queue.
+priv fn await_turn(hall: std.sync.Shared<std.sync.Mutex<Hall>>, turn: u64, id: u64, end: u64) -> bool needs { arc_metrics.Metrics } {
+    loop {
+        let flag: Option<std.sync.Shared<std.sync.WaitFlag>> = hall.with_mutex { mut h =>
+            if h.room.held.contains(id) { .None } else { .Some(h.changed.share()) }
+        }
+        let .Some(flag) = move flag else { return true }
+        if wait_flag(move flag, end) { continue }
+        // It can have got in just now: then it is in.
+        let (got, next): (bool, Option<std.sync.Shared<std.sync.WaitFlag>>) = hall.with_mutex { mut h =>
+            if h.room.held.contains(id) { return (true, .None) }
+            let _ = h.room.queue.remove(turn)
+            // It may have been the one that kept the others back.
+            let next = h.let_in()
+            arc_metrics.Metrics.set(arc_metrics.WRITE_BYTES_IN_FLIGHT, h.room.used.to_i64())
+            (false, move next)
+        }
+        if move next is .Some(f) { announce(move f) }
+        return got
+    }
+}
