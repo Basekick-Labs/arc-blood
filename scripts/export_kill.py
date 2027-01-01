@@ -170,6 +170,12 @@ try:
         until(lambda: same('db.cpu') or same('db.old'))
         for table, want in kept.items(): assert want <= set(rows(table)), f'{table}: {len(want - set(rows(table)))} rows are gone that nobody deleted'
         until(lambda: 'an open drop' if in_db('SELECT 1 FROM arc_iceberg_drops') else 'a note of missing files' if in_db('SELECT 1 FROM arc_iceberg_missing') else '')
+        # Nothing is left to do, and the status says so for both tables.
+        def status():
+            seen = json.loads(must((200,), 'GET', '/api/v1/iceberg/status'))
+            good = {(t['database'], t['measurement']) for t in seen['tables'] if t['state'] == 'ok' and t['exported']}
+            return '' if seen['status'] == 'ok' and seen['complete'] and {('db', 'cpu'), ('db', 'old')} <= good else f'the status: {seen}'[:900]
+        until(status)
         # The second time nothing is in the way.
         must((200, 404), 'DELETE', '/api/v1/databases/gone?confirm=true')
         until(lambda: f'a table of the dropped database: {left}' if (left := glob.glob(metadata('gone.*') + '/*')) or in_db("SELECT 1 FROM iceberg_tables WHERE table_namespace = 'arc_gone'") else '')

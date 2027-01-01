@@ -1,0 +1,75 @@
+namespace arc
+
+/// What a start needs to know to prepare `arc.db`. It holds tokens of the configuration, so it must not be logged.
+struct DbSettings {
+    /// The Iceberg export is on.
+    export: bool
+    unit: lifecycle.Settings
+    mqtt: bool
+    tokens: auth.TokenSettings
+}
+
+/// Everything except authentication that a start does with `arc.db` and that can stop it. The trial of a restored one does the same, so what is new
+/// belongs in here. `name` is what the messages call the file.
+fn prepare_tables(d: DbSettings, name: str) needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { CannotStart } {
+    if d.export {
+        try {
+            iceberg.create_catalog()?
+            // They are read later in the start, when it has gone further.
+            let _ = iceberg.drops()?
+            let _ = iceberg.missing_files()?
+        } catch { e => fail CannotStart { text: "Cannot prepare the tables of the Iceberg export in $name: $e" } }
+    }
+    lifecycle.migrate(d.unit) catch { e => fail CannotStart { text: "Cannot prepare the tables in ${e.path ?? name}: ${e.reason}" } }
+    if d.mqtt { mqtt.migrate() catch { e => fail CannotStart { text: "Cannot prepare the table of MQTT subscriptions in $name: ${std.text.show(e)}" } } }
+}
+
+/// Does with a copy of a restored `arc.db` what the next start does with the file itself, with the settings of this start.
+layer backup.DbTrial.OfStart(d: DbSettings): backup.DbTrial needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    fn run(path: str) fails { backup.NotApplied } {
+        let recovery = false
+        try {
+            check_no_cold_files(path)?
+            // What it says is about the copy. Its new token is of no use to anybody, and nobody sees it.
+            provide { std.Log.Null } { provide { sql.sqlite.Open(path, readers: 1, busy_ms: 5000) } { recovery = try_start(d)? } }
+        } catch {
+            CannotStart { text } => fail backup.NotApplied { text }
+            e => { let why = "$e"; fail backup.NotApplied { text: "$path cannot be opened: $why" } }
+        }
+        if recovery { std.Log.warn("The restored arc.db has no valid token with the permission admin, only the one that auth.force_bootstrap adds at the next start. Leave that setting on for one more start", []) }
+        if !d.tokens.enabled { std.Log.warn("auth.enabled is false, so nobody has checked whether a token of the restored arc.db can administer this server", []) }
+    }
+}
+
+priv const OF_BACKUP: str = "the arc.db of the backup"
+
+/// True when only the recovery token can administer the server then.
+priv fn try_start(d: DbSettings) -> bool needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { CannotStart } {
+    let own = d.clone()
+    // What has a file of its own is not in the backup. A trial must not touch that file.
+    if own.unit.retention_file is .Some(_) { own.unit.retention = false }
+    if own.unit.query_file is .Some(_) { own.unit.continuous_queries = false }
+    prepare_tables(own, OF_BACKUP)?
+    if !d.tokens.enabled { return false }
+    auth.migrate() catch { e => fail CannotStart { text: "Cannot prepare the tokens in $OF_BACKUP: ${std.text.show(e)}" } }
+    // As [[apply_restored_db]]: before the next step, which ends the memberships of the platform token.
+    auth.check_supported() catch { e => fail CannotStart { text: e.text() } }
+    let before = has_admin()?
+    let any = !(auth.list_tokens() catch { e => fail CannotStart { text: "The tokens in $OF_BACKUP cannot be read: ${std.text.show(e)}" } }).is_empty()
+    let _ = auth.prepare(d.tokens) catch { e => fail CannotStart { text: e.text() } }
+    if !has_admin()? { fail CannotStart { text: "No token in $OF_BACKUP is valid and has the permission admin, so nobody could administer the server after the restart. Set auth.platform_token, restart, and restore again" } }
+    any && !before && d.tokens.platform_token.is_empty()
+}
+
+priv fn has_admin() -> bool needs { sql.Db, std.sys.Clock } fails { CannotStart } {
+    auth.has_admin() catch { e => fail CannotStart { text: "The tokens in $OF_BACKUP cannot be read: ${std.text.show(e)}" } }
+}
+
+/// As [[check_go_tiering]], for a file that is not in use yet. The lists that this port keeps beside the data are not in any backup, so files that
+/// they name would be missing afterwards.
+priv fn check_no_cold_files(path: str) needs { std.sys.Fs, std.sys.Clock } fails { CannotStart } {
+    let found = tiering.go_traces(path) catch { e => fail CannotStart { text: "It cannot be read from $OF_BACKUP whether files are in cold storage: ${e.text}" } }
+    if found.cold_files > 0 { fail CannotStart { text: "According to $OF_BACKUP, ${found.cold_files} data files are in cold storage, for example of ${std.text.join(found.some, ", ")}. This port of Arc cannot read them yet, and answers would leave out their rows" } }
+    if !found.moved_here.is_empty() { fail CannotStart { text: "According to $OF_BACKUP, files of ${gocompat.quote(std.bytes.of_str(found.moved_here[0]))} are in cold storage, and the backup does not have the list of them. Answers would leave out their rows" } }
+    if found.index { fail CannotStart { text: "It has the index ${tiering.INDEX} from Go Arc's tiering, and this port of Arc cannot write to a database with such an index" } }
+}
