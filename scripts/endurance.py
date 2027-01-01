@@ -692,7 +692,10 @@ def probe(c, name, trim=False):
     status, r = c.ask('GET', '/api/v1/debug/duckdb-memory', ok=(200, 500, 504)); before = rss(); said = say('stats'); end = said[said.rfind('</heap>'):]
     n = {t: int(z) for t, z in re.findall(r'<total type="(\w+)" count="\d+" size="(\d+)"', end)}; n.update({'system ' + t: int(z) for t, z in re.findall(r'<system type="(\w+)" size="(\d+)"', end)})
     groups, large = maps()
-    line = dict(name=name, at=int(time.time() - began), rss=before, heaps=said.count('<heap '), glibc={k: v >> 20 for k, v in n.items()}, duckdb_allocator={k: int(v) for k, v in re.findall(r'^JE (\w+) (-?\d+)', said, re.M)},
+    pieces = {'under 4 KB': 0, 'under 64 KB': 0, 'under 1 MB': 0, '1 MB and more': 0}
+    for to, total in re.findall(r'<(?:size|unsorted) from="\d+" to="(\d+)" total="(\d+)"', said[:said.rfind('</heap>')]):
+        pieces[next((k for k, n in (('under 4 KB', 4096), ('under 64 KB', 65536), ('under 1 MB', 1 << 20)) if int(to) < n), '1 MB and more')] += int(total)
+    line = dict(pieces={k: v >> 20 for k, v in pieces.items()}, name=name, at=int(time.time() - began), rss=before, heaps=said.count('<heap '), glibc={k: v >> 20 for k, v in n.items()}, duckdb_allocator={k: int(v) for k, v in re.findall(r'^JE (\w+) (-?\d+)', said, re.M)},
         duckdb={t['tag']: t['memory_bytes'] >> 20 for t in r['by_tag'] if t['memory_bytes'] >> 20} if status == 200 else status, mappings=groups, largest=large)
     if trim:
         line['trim'] = say('trim').strip(); line['after malloc_trim'] = rss(); line['purge'] = say('purge').strip(); time.sleep(1); line["after the purge of DuckDB's allocator"] = rss()
@@ -939,7 +942,7 @@ def main():
     # Everything in files, every window over, every old file gone.
     until('the broker has nothing left', lambda: (lambda s: s['messages_received'] >= done['messages'] and not s.get('waiting'))(stats()), 300); s = stats(); assert not s['messages_failed'], s
     until('a flush', lambda: c.ask('POST', '/api/v1/write/line-protocol/flush', ok=(200, 500, 503))[0] == 200, 600)
-    if A.flood and (LONG or os.environ.get('TRIM_BEFORE')): print('two minutes of rest', flush=True); end_all.wait(60); phase = 'rest'; end_all.wait(60); phase = 'after'; probe(c, 'two minutes after full speed', trim=True); end_all.wait(20); probe(c, '20 s later')
+    if A.flood and (LONG or os.environ.get('TRIM_BEFORE')): print('two minutes of rest', flush=True); end_all.wait(60); phase = 'rest'; end_all.wait(60); phase = 'after'; probe(c, 'two minutes after full speed', trim=True); end_all.wait(20); probe(c, '20 s later', trim=True)
     last = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + 1)); time.sleep(1.1)
     for q in queries:
         if not A.license: until('a query run', lambda: c.ask('POST', '/api/v1/continuous_queries/%d/execute' % q, {}, ok=(200, 409, 503))[0] == 200, 60)
