@@ -133,7 +133,8 @@ def ahead():
     # Replaced under its name, gone, and back with its old content.
     put(small[3], rows(500)); assert query(TOTAL)[1] == [[1538, 21]] and set(asked('/s')) <= {'HEAD', 'GET'} and not [p for _, p, duck in proxy.seen if duck and '/s' in p and 's03' not in p]
     assert store.call('DELETE', '/versions/' + small[3])[0] == 204; assert query(TOTAL)[1] == [[1038, 20]]
-    put(small[3], rows(2)); assert query(TOTAL)[1] == [[1040, 21]]
+    # In another second than at first: the store tells its times in seconds, and with the same one it is the version that was read already.
+    time.sleep(1.1); put(small[3], rows(2)); assert query(TOTAL)[1] == [[1040, 21]]
     # Files that come one at a time are read in parts. With the one that came back the seventh makes eight: those are read ahead, and only the new one is asked for.
     for i in range(12):
         put(place + 'z%02d.parquet' % i, rows(3)); assert query(TOTAL)[1] == [[1040 + 3 * (i + 1), 22 + i]]; n = asked('/z'); assert n == {'GET': 1} if i == 6 else n['HEAD'] == 1 and sum(n.values()) <= 3, (i, n)
