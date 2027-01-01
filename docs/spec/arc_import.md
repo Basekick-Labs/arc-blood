@@ -187,8 +187,8 @@ when one of them runs out of memory, as Kubernetes does with cgroup v2, a reader
 
 - DuckDB has one thread there, no network, no extensions, no access to files but those of this import, and a locked configuration. One thread also when `database.thread_count`
   or the license allows only one for queries.
-- Its memory comes out of `database.memory_limit`: a quarter of it, at most 512 MB, and queries get the rest from the start. Without that setting it is an eighth of what DuckDB
-  takes for queries, at most 512 MB. The log names both values at the start, how many readers there may be, and what each may use.
+- Its memory comes out of `database.memory_limit`: a quarter of it, at most 512 MB, and queries get the rest from the start. Without that setting it is a tenth of
+  the memory of the machine or container, at most 512 MB, also where queries get less than DuckDB's default (query.md). The log names both values at the start, how many readers there may be, and what each may use.
 - As many files are read at once as imports may write at once (`ingest.import_write_concurrency`), but no more than there are 128 MB for each, and at least one. Each gets an
   equal part of the memory, whether the others run or not, so all of them together never get more than it. With the default of one import at a time it has all of it.
 - A file that needs more than its part is read again alone, with all of the memory, as long as none of its rows is written. So it is refused for its size (413) only when it would
