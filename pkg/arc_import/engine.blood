@@ -1,0 +1,134 @@
+/// What passes between an import and the DuckDB that reads its file: one statement, then the frames of its answer.
+///
+/// The import doesn't trust these frames. A damaged file can damage the memory of the one who sends them.
+namespace arc_import
+
+/// What a frame is.
+@derive(Copy, Eq)
+enum FrameKind {
+    /// The columns of the answer, always first.
+    Columns
+    /// A chunk begins: its number of rows.
+    Rows
+    /// A column of the chunk, in the order of the columns.
+    Vector
+    /// The answer is complete: how many chunks and rows it had. Without this frame it is not.
+    End
+    /// The answer ends with an error of DuckDB.
+    Error
+}
+
+struct Frame { kind: FrameKind, body: Vec<u8> }
+
+/// The side that runs the statements, one at a time.
+linear struct Engine {
+    stream: Option<duckdb.Stream>
+    /// The columns of the chunk that are still to send, the last one first.
+    columns: Vec<duckdb.Vector>
+    chunks: u64
+    rows: u64
+    ready: Vec<Frame>
+}
+
+fn Engine.new() -> Engine { Engine { stream: .None, columns: [], chunks: 0, rows: 0, ready: [] } }
+
+/// Begins a statement. Whatever goes wrong is in the frames.
+fn Engine.run(mut e: Engine, db: duckdb.Db, sql: str, stop: || -> bool from {}) needs { duckdb.Native, std.sys.Poll } {
+    e.stop()
+    let begun = try {
+        let conn = duckdb.acquire_until(db, .None, || stop())?
+        duckdb.stream(move conn, sql, .None, || stop())?
+    }
+    match move begun {
+        .Ok(s) => {
+            e.ready.push(Frame { kind: .Columns, body: duckdb.columns_frame(s.columns) })
+            let none = std.mem.replace(mut e.stream, .Some(move s))
+            match move none { .Some(old) => old.free(), .None => {} }
+        },
+        .Err(why) => e.ready.push(error_frame(why)),
+    }
+}
+
+/// The next frame of the answer. `.None` when there is none left.
+fn Engine.next(mut e: Engine, stop: || -> bool from {}) -> Option<Frame> needs { duckdb.Native, std.sys.Poll } {
+    // At most one is ready: the columns, or why there are none.
+    // `match move` and not `is`, which would copy what it finds.
+    match move (try e.ready.pop()) { .Ok(f) => return .Some(move f), .Err(_) => {} }
+    match move (try e.columns.pop()) { .Ok(v) => return .Some(Frame { kind: .Vector, body: duckdb.vector_frame(v) }), .Err(_) => {} }
+    let got: Option<Result<Option<duckdb.Chunk>, duckdb.Error>> = match move std.mem.replace(mut e.stream, .None) {
+        .Some(s) => {
+            let r = try s.next(|| stop())
+            let none = std.mem.replace(mut e.stream, .Some(move s))
+            match move none { .Some(old) => old.free(), .None => {} }
+            .Some(move r)
+        },
+        .None => .None,
+    }
+    match move got {
+        .None => .None,
+        .Some(.Ok(.Some(c))) => {
+            let duckdb.Chunk { rows, columns } = move c
+            e.chunks += 1
+            e.rows += rows
+            e.columns = move columns
+            e.columns.reverse()
+            .Some(Frame { kind: .Rows, body: number(rows) })
+        },
+        .Some(.Ok(.None)) => {
+            let body = number(e.chunks)
+            body.append_copy(number(e.rows))
+            e.stop()
+            .Some(Frame { kind: .End, body })
+        },
+        .Some(.Err(why)) => {
+            e.stop()
+            .Some(error_frame(why))
+        },
+    }
+}
+
+/// Ends the statement, also in its middle.
+fn Engine.stop(mut e: Engine) needs { duckdb.Native, std.sys.Poll } {
+    let old = std.mem.replace(mut e.stream, .None)
+    match move old { .Some(s) => s.free(), .None => {} }
+    e.columns = []
+    e.chunks = 0
+    e.rows = 0
+    e.ready = []
+}
+
+fn Engine.free(move e: Engine) needs { duckdb.Native, std.sys.Poll } {
+    let Engine { stream, .. } = move e
+    match move stream { .Some(s) => s.free(), .None => {} }
+}
+
+fn number(n: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(8)
+    for i: u64 in 0..8 { b.push((n >> (i * 8) & 0xff).to_u8()) }
+    b
+}
+
+fn number_at(b: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    for i: u64 in 0..8 { n = n | b[at + i].to_u64() << (i * 8) }
+    n
+}
+
+/// DuckDB's text, whole unless it is longer than a frame. The kind comes from it on the other side.
+fn error_frame(e: duckdb.Error) -> Frame {
+    let body: Vec<u8> = [match e.kind { .Cancelled => 1u8, .Timeout => 2, _ => 0 }]
+    let text = std.bytes.of_str(e.message)
+    body.append_copy(text[0..std.num.min(text.len(), MAX_ERROR - 1)].to_vec())
+    Frame { kind: .Error, body }
+}
+
+/// The error that a frame stands for.
+fn error_of(f: Frame) -> duckdb.Error {
+    if f.body.is_empty() { return duckdb.Error.of("Error: no text") }
+    let text = std.text.from_utf8_lossy(f.body.view_of()[1..])
+    match f.body[0] {
+        1 => duckdb.Error { kind: .Cancelled, message: move text },
+        2 => duckdb.Error { kind: .Timeout, message: move text },
+        _ => duckdb.Error.of(move text),
+    }
+}

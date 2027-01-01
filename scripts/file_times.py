@@ -75,7 +75,7 @@ def compare(a, b, ends, n):
             x, y = a.query(q % w), b.query(q % w); assert x == y, (q % w, x, y)
         x, y = a.delete(w, True), b.delete(w, True); assert x == y, (w, x, y)
 
-live = Server('a'); ends = fill(live); foreign(live)
+live = Server('a'); ends = fill(live)
 shutil.copytree(live.dir + '/data', d + '/b/data', symlinks=True); off = Server('b', ARC_QUERY_FILE_TIME_PRUNING='false')
 late = sorted(ends)[-4]; w = "time >= '%s'" % stamp(late)
 def read(s):
@@ -83,8 +83,11 @@ def read(s):
     got = s.ask('POST', '/api/v1/query', json.dumps({'sql': 'EXPLAIN ANALYZE SELECT count(v) FROM k.m WHERE ' + w}), {'content-type': 'application/json'}); assert got[0] == 200, got
     found = re.search(r'Files Read: *(\d+)', got[1])
     return int(found.group(1)) if found else 0  # the deletes can leave no row
-few, many = read(live), read(off); print('files of a query for the last rows: %d of %d' % (few, many)); assert few < 20 and many > 60, (few, many)
-compare(live, off, ends, 60)
+few, many = read(live), read(off)
+assert live.query('SELECT count(*), count(DISTINCT v) FROM k.m WHERE ' + w)[0] == 200
+print('files of a query for the last rows: %d of %d' % (few, many)); assert few < 20 and many > 60, (few, many)
+compare(live, off, ends, 40)
+foreign(live); shutil.copy(live.dir + '/data/k/m/2026/01/01/05/foreign.parquet', off.dir + '/data/k/m/2026/01/01/05/'); compare(live, off, ends, 30)
 # The same rows go, and what is left is the same.
 for w2 in list(conditions(ends, 12)):
     x, y = live.delete(w2, False), off.delete(w2, False); assert x == y, (w2, x, y)
