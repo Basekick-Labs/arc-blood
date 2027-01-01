@@ -106,7 +106,7 @@ The lines are JSON with the same fields, but **mostly other words**: an alert on
 
 <!-- begin log: written by scripts/gaps.py -->
 
-Go Arc's source has 1177 messages of the levels warn, error and fatal; 115 of them are in the port word for word. From the jobs, Go Arc logs 145 different messages of level info or above, the port 44, and 31 are the same.
+Go Arc's source has 1177 messages of the levels warn, error and fatal; 119 of them are in the port word for word. From the jobs, Go Arc logs 145 different messages of level info or above, the port 44, and 31 are the same.
 
 <!-- end log -->
 
