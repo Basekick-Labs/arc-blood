@@ -310,7 +310,8 @@ def loses_files(a):
     def put(key, body): status, text, _ = store.call('PUT', key, body); assert status == 200, text
     def remove(key): assert store.call('DELETE', key)[0] == 204
     body = store.call('GET', named)[1]; assert len(body) == e['size']
-    remove(named); before = len(a.said()); got = a.count('gone'); assert got[0] == 503 and 'find_lost_files' in a.said()[before:], (got, a.said()[before:])
+    # A query takes what it has read before from memory, so only a server that starts again misses the object.
+    remove(named); assert a.count('gone') == GOOD; a.stop(); a.start(); before = len(a.said()); got = a.count('gone'); assert got[0] == 503 and 'find_lost_files' in a.said()[before:], (got, a.said()[before:])
     put(beside, body); found = finds(a); [t] = found['tables']; [f] = t['lost_files']
     assert (found['lost'], t['table'], t['files'], t['lost_rows'], f['file'], f['rows'], f['why']) == (1, 'm/gone', DAYS, e['rows'], name, e['rows'], 'the object is missing'), found
     assert ['/%s/%s/%s' % (BUCKET, PREFIX, b['object']) for b in f['beside'] if b['same_size']] == [beside], f
