@@ -4,6 +4,8 @@ namespace lifecycle
 const RUN_NS: u64 = 600_000_000_000
 /// How long a finished computation waits for others that use files of the destination, such as a compaction.
 const FILES_WAIT: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
+/// A run that waits for files looks this often whether it was cancelled.
+const LOOK_AT_CANCEL_NS: i64 = 5_000_000_000
 /// How far ahead of the clock the end of a run may lie.
 const AHEAD_S: i64 = 60
 
@@ -47,20 +49,44 @@ pub shareable service RunSlots {
     /// False when another run has it.
     fn take(id: i64) -> bool
     fn give(id: i64)
+    /// Nobody gets a slot from now on, and then this waits until none is taken. When that takes longer than `limit`, or the scope
+    /// is cancelled, everything goes on as before and the answer is false; also when somebody else has paused already. Call it
+    /// without a lock on files, because a run waits for these while it has its slot. It is not kept over a restart.
+    fn pause(limit: std.time.Duration) -> bool
+    /// Only after a [[RunSlots.pause]] that gave true.
+    fn resume()
 }
 
-pub layer RunSlots.Live: RunSlots {
-    let busy: std.sync.Shared<std.sync.Mutex<Map<i64, bool>>> = no_runs()
+struct Slots { taken: Map<i64, bool>, paused: bool }
+
+pub layer RunSlots.Live: RunSlots needs { std.sys.Clock, std.tasks.Tasks } {
+    let busy: std.sync.Shared<std.sync.Mutex<Slots>> = no_runs()
     defer end_runs(move busy)
-    fn take(id: i64) -> bool { busy.with_mutex { mut m => if m.contains(id) { false } else { m.insert(id, true); true } } }
-    fn give(id: i64) { busy.with_mutex { mut m => { let _ = m.remove(id) } } }
+    fn take(id: i64) -> bool { busy.with_mutex { mut m => if m.paused || m.taken.contains(id) { false } else { m.taken.insert(id, true); true } } }
+    fn give(id: i64) { busy.with_mutex { mut m => { let _ = m.taken.remove(id) } } }
+    fn pause(limit: std.time.Duration) -> bool {
+        if busy.with_mutex({ mut m => std.mem.replace(mut m.paused, true) }) { return false }
+        let end = std.sys.Clock.now().saturating_add(std.num.max(limit.ns, 0).to_u64())
+        while !busy.with_mutex({ mut m => m.taken.is_empty() }) {
+            if std.tasks.scope_cancelled() || std.sys.Clock.now() >= end {
+                busy.with_mutex { mut m => m.paused = false }
+                return false
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        true
+    }
+    fn resume() { busy.with_mutex { mut m => m.paused = false } }
 }
 
-priv fn no_runs() -> std.sync.Shared<std.sync.Mutex<Map<i64, bool>>> { std.sync.Shared.new(std.sync.Mutex.new(Map.new())) }
-priv fn end_runs(move busy: std.sync.Shared<std.sync.Mutex<Map<i64, bool>>>) { busy.release_mutex() }
+priv fn no_runs() -> std.sync.Shared<std.sync.Mutex<Slots>> { std.sync.Shared.new(std.sync.Mutex.new(Slots { taken: Map.new(), paused: false })) }
+priv fn end_runs(move busy: std.sync.Shared<std.sync.Mutex<Slots>>) { busy.release_mutex() }
 
 /// What a run was asked to do. Times are RFC 3339; an empty one is not given.
-pub struct RunRequest { pub start: Option<str> = .None, pub end: Option<str> = .None, pub dry_run: bool = false }
+///
+/// `scheduled`: nobody asked for this run. When it is refused for now or cancelled, it leaves no trace in the history: the next
+/// one covers its window. Its caller writes what goes wrong to the log.
+pub struct RunRequest { pub start: Option<str> = .None, pub end: Option<str> = .None, pub dry_run: bool = false, pub scheduled: bool = false }
 
 /// A run that did not succeed, as the answer to its client.
 pub struct NoRun { pub status: u16, pub text: str, pub retry: Retry = Retry {} }
@@ -90,7 +116,7 @@ pub fn run_continuous_query(id: i64, r: RunRequest, prefix: str, max_sql_length:
     let _ = known_query(id)?
     if r.dry_run { return run_window(id, r, prefix, max_sql_length, deadline, cancel)? }
     while !RunSlots.take(id) {
-        if is_ending(cancel) || std.sys.Clock.now() >= deadline { fail NoRun { status: 503, text: "another run of this continuous query has not ended" } }
+        if is_ending(cancel) || std.sys.Clock.now() >= deadline { fail NoRun { status: 503, text: "another run of this continuous query has not ended, or a backup is being restored" } }
         std.sys.Clock.sleep(std.time.millis(50))
     }
     defer RunSlots.give(id)
@@ -151,6 +177,14 @@ fn run_window(id: i64, r: RunRequest, prefix: str, max_sql_length: u64, deadline
         report.records
     }
     report.seconds = seconds_since(began)
+    if r.scheduled {
+        let refused: Option<str> = match done {
+            .Err(.Refused { why, .. }) | .Err(.Skipped { why }) => .Some("execution skipped: $why"),
+            .Err(.Failed { why }) if is_ending(cancel) => .Some(why.clone()),
+            _ => .None,
+        }
+        if refused is .Some(text) { fail NoRun { status: 503, text } }
+    }
     match done {
         .Ok(rows) => {
             std.Log.info("Continuous query completed", [.Str("query_name", q.name), .Str("execution_id", report.execution_id), .Int("records_written", rows)])
@@ -171,10 +205,12 @@ fn run_window(id: i64, r: RunRequest, prefix: str, max_sql_length: u64, deadline
         }
         .Err(.Refused { why, retry }) => {
             note_failure(report, why)
+            std.Log.error("Continuous query execution failed", [.Str("query_name", q.name), .Str("error", why)])
             fail NoRun { status: 503, text: "Write rejected (retry): $why", retry }
         }
         .Err(.Failed { why }) => {
             note_failure(report, why)
+            if !r.scheduled { std.Log.error("Continuous query execution failed", [.Str("query_name", q.name), .Str("error", why)]) }
             fail NoRun { status: 500, text: "Execution failed: $why" }
         }
     }
@@ -254,11 +290,13 @@ fn store_run(mut r: RunReport, move batch: Option<ingest.Batch>, began: u64, can
     }
     let o = Output { database: r.query.database.clone(), measurement: r.query.destination_measurement.clone(), run: r.execution_id.clone(), store: store_id() catch { e => fail RunError.Failed { why: "failed to record the run: $e" } } }
     let staged = RowSink.stage(o, move batch, cancel) catch { e => fail sink_failure(e) }
-    let hold = compaction.FileLocks.hold("${o.database}/${o.measurement}/", FILES_WAIT) catch {
+    let hold = hold_files_of("${o.database}/${o.measurement}/", FILES_WAIT, cancel) catch {
         compaction.Busy { reason, forever, .. } => { RowSink.drop(o); fail RunError.Refused { why: "the files of the destination are in use: $reason", retry: Retry { after: if forever { 60 } else { 5 }, reason: "" } } }
         std.tasks.Cancelled {} => { RowSink.drop(o); fail RunError.Failed { why: STOPS } }
     }
     defer compaction.FileLocks.release(move hold)
+    // It can have waited for long. The query may be another one now.
+    if is_ending(cancel) { RowSink.drop(o); fail RunError.Failed { why: ended_by(cancel) } }
     RowSink.admit(o, staged) catch { e => { RowSink.drop(o); fail sink_failure(e) } }
     r.seconds = seconds_since(began)
     // From here on the run counts.
@@ -276,6 +314,25 @@ fn store_run(mut r: RunReport, move batch: Option<ingest.Batch>, began: u64, can
         }
     }
     finish_output(o, staged.files, cancel) catch { e => fail RunError.Late { why: sink_text(e) } }
+}
+
+fn ended_by(cancel: server.Cancel) -> str { if cancel.server_stopping() { STOPS.clone() } else { "the request was cancelled" } }
+
+/// The lock on these files. Each few seconds it looks whether the run was cancelled, and queues again.
+fn hold_files_of(prefix: str, wait: std.time.Duration, cancel: server.Cancel) -> compaction.Hold needs { compaction.FileLocks } fails { compaction.Busy, std.tasks.Cancelled } {
+    let left = wait.ns
+    loop {
+        let step = std.num.min(left, LOOK_AT_CANCEL_NS)
+        return compaction.FileLocks.hold(prefix, std.time.Duration { ns: step }) catch {
+            compaction.Busy { prefix, reason, forever } => {
+                left -= step
+                // Waiting does not help with files that stay closed.
+                if forever || left <= 0 || is_ending(cancel) { fail compaction.Busy { prefix, reason, forever } }
+                continue
+            }
+            std.tasks.Cancelled {} => fail std.tasks.Cancelled {}
+        }
+    }
 }
 
 /// Publishes a run that is noted, with the lock on the files of the destination. It can be repeated until it succeeds.
@@ -329,7 +386,7 @@ pub fn publish_unpublished(databases: Vec<str>, end: u64, cancel: server.Cancel)
     let first = ""
     let left = unpublished_in(databases) catch { e => return "cannot tell whether runs of continuous queries wait to be published: $e" }
     for u in left {
-        let why = "a run of the query goes on"
+        let why = "a run of the query goes on, or a backup is being restored"
         let left_ns = end.saturating_sub(std.sys.Clock.now())
         if left_ns == 0 { why = "no time was left for it" } else if RunSlots.take(u.query_id) {
             defer RunSlots.give(u.query_id)
@@ -358,7 +415,7 @@ fn finish_or_give_up(u: Unpublished, cancel: server.Cancel) -> bool needs { sql.
 
 /// Why it did not work, or "".
 fn finish_locked(u: Unpublished, wait: std.time.Duration, cancel: server.Cancel) -> str needs { sql.Db, RowSink, compaction.FileLocks, std.Log } {
-    let hold = compaction.FileLocks.hold("${u.database}/${u.measurement}/", wait) catch {
+    let hold = hold_files_of("${u.database}/${u.measurement}/", wait, cancel) catch {
         compaction.Busy { reason, .. } => return reason.clone(),
         std.tasks.Cancelled {} => return STOPS.clone(),
     }
@@ -415,7 +472,6 @@ fn note_run(r: RunReport, files: Option<u64>) -> bool needs { sql.Db } fails { s
 }
 
 fn note_failure(r: RunReport, why: str) needs { sql.Db, std.Log } {
-    std.Log.error("Continuous query execution failed", [.Str("query_name", r.query.name), .Str("error", why)])
     let _ = sql.exec("$NEW_RUN?, ?, 'failed', ?, ?, NULL, 0, ?, ?)", [.Int(r.query.id), .Text(r.execution_id.clone()), .Text(r.start.clone()), .Text(r.end.clone()), .Real(r.seconds), .Text(why.clone())]) catch { e => {
         let text = "$e"
         std.Log.error("Failed to record execution", [.Str("error", text)])
