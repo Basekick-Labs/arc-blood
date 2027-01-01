@@ -46,10 +46,10 @@ priv fn RetentionTimer.fire_after(t: RetentionTimer, ns: i64) -> Option<i64> {
 }
 
 /// `busy`: a cycle runs. `halted`: the server stops. `first`: the policy that the next cycle begins with, because the last one had no
-/// time for it, or 0.
-struct Cycles { busy: std.sync.Atomic<bool>, halted: std.sync.Atomic<bool>, first: std.sync.Atomic<i64> }
+/// time for it, or 0. `told`: when the log last said that retention is paused, on the clock of `Clock`, or 0.
+struct Cycles { told: std.sync.Atomic<u64>, busy: std.sync.Atomic<bool>, halted: std.sync.Atomic<bool>, first: std.sync.Atomic<i64> }
 
-fn Cycles.new() -> Cycles { Cycles { busy: std.sync.Atomic.new(false), halted: std.sync.Atomic.new(false), first: std.sync.Atomic.new(0) } }
+fn Cycles.new() -> Cycles { Cycles { told: std.sync.Atomic.new(0), busy: std.sync.Atomic.new(false), halted: std.sync.Atomic.new(false), first: std.sync.Atomic.new(0) } }
 
 /// False while another cycle runs.
 fn Cycles.claim(c: Cycles) -> bool { !c.busy.swap(true, .SeqCst) }
@@ -58,11 +58,12 @@ fn Cycles.release(c: Cycles) { c.busy.store(false, .SeqCst) }
 /// After this time a scheduled cycle begins no more policies. One that has begun goes on: if it were stopped while it reads its files,
 /// it could never delete any. A trigger has no limit.
 const CYCLE_LIMIT_NS: u64 = 1_800_000_000_000
+const TELL_AGAIN_NS: u64 = 3_600_000_000_000
 const LOOK_AT_CLOCK: std.time.Duration = std.time.Duration { ns: 500_000_000 }
 
 /// The background task. It ends when its scope is cancelled or `c.halted` is set, a running cycle between two files.
 fn follow_retention(s: Settings, c: Cycles)
-    needs { license.Gate, sql.Db, Store, FileAges, ColdFiles, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    needs { RetentionRuns, license.Gate, sql.Db, Store, FileAges, ColdFiles, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
 {
     if !s.retention { return }
     let .Some(t) = s.retention_timer else { return }
@@ -85,10 +86,20 @@ fn follow_retention(s: Settings, c: Cycles)
 }
 
 fn scheduled_cycle(s: Settings, c: Cycles)
-    needs { license.Gate, sql.Db, Store, FileAges, ColdFiles, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    needs { RetentionRuns, license.Gate, sql.Db, Store, FileAges, ColdFiles, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
 {
     if !license.Gate.allows(.RetentionScheduler) {
         std.Log.warn("Valid enterprise license required, skipping retention execution")
+        return
+    }
+    if RetentionRuns.paused() {
+        // It can last until somebody restarts the server, and old data stays until then. Once an hour is enough to be seen.
+        let now = std.sys.Clock.now()
+        let told = c.told.load(.SeqCst)
+        if told == 0 || now - told >= TELL_AGAIN_NS {
+            c.told.store(now, .SeqCst)
+            std.Log.warn(RETENTION_PAUSED)
+        }
         return
     }
     if !c.claim() {
@@ -104,7 +115,7 @@ fn scheduled_cycle(s: Settings, c: Cycles)
 
 /// Runs all active policies, in the SQLite file that has them, and begins none after `end`. Returns the last failure, or "".
 fn run_all(s: Settings, c: Cycles, end: u64, stop: || -> bool from {}) -> str
-    needs { license.Gate, sql.Db, Store, FileAges, ColdFiles, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    needs { RetentionRuns, license.Gate, sql.Db, Store, FileAges, ColdFiles, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
 {
     let .Some(path) = s.retention_file else { return run_policies(c, end, stop) }
     if missing_file(path) is .Some(_) { return "The database file is gone; see the log" }
@@ -124,7 +135,7 @@ priv fn place_of(policies: Vec<RetentionPolicy>, id: i64) -> u64 {
 }
 
 fn run_policies(c: Cycles, end: u64, stop: || -> bool from {}) -> str
-    needs { license.Gate, sql.Db, Store, FileAges, ColdFiles, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock }
+    needs { RetentionRuns, license.Gate, sql.Db, Store, FileAges, ColdFiles, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock }
 {
     let started = std.sys.Clock.now()
     let policies = active_retention_policies() catch { e => {
@@ -153,7 +164,13 @@ fn run_policies(c: Cycles, end: u64, stop: || -> bool from {}) -> str
             std.Log.warn("Valid enterprise license required, stopping the retention cycle")
             break
         }
-        match try run_retention(p.id, false, RUN_LOCK_WAIT, RUN_READER_WAIT, stop) {
+        if !RetentionRuns.enter() {
+            last = RETENTION_PAUSED.clone()
+            std.Log.warn(RETENTION_PAUSED, [.Uint("policies_left", policies.len() - i)])
+            break
+        }
+        defer RetentionRuns.leave()
+        match try run_retention(p.id, false, RUN_LOCK_WAIT, RUN_READER_WAIT, { || stop() || RetentionRuns.paused() }) {
             .Ok(r) => {
                 good += 1
                 deleted = deleted.saturating_add(r.rows)
@@ -202,7 +219,7 @@ fn retention_not_running() -> (u16, str) needs { license.Gate } {
 
 /// Answers the routes above.
 fn handle_schedulers(req: server.Request, s: Settings, c: Cycles, jobs: view std.sync.Mutex<JobTable>) -> server.Response
-    needs { license.Gate, sql.Db, Store, FileAges, ColdFiles, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    needs { RetentionRuns, license.Gate, sql.Db, Store, FileAges, ColdFiles, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
 {
     match req.route_id {
         SCHEDULER_STATUS => scheduler_status(s, jobs),
@@ -228,7 +245,7 @@ fn scheduler_status(s: Settings, jobs: view std.sync.Mutex<JobTable>) -> server.
 }
 
 fn trigger_retention(s: Settings, c: Cycles, stop: || -> bool from {}) -> server.Response
-    needs { license.Gate, sql.Db, Store, FileAges, ColdFiles, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    needs { RetentionRuns, license.Gate, sql.Db, Store, FileAges, ColdFiles, compaction.FileLocks, compaction.OpenJobs, compaction.Readers, storage.Storage, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random }
 {
     if s.retention_timer is .None {
         let (status, reason) = retention_not_running()
@@ -240,6 +257,7 @@ fn trigger_retention(s: Settings, c: Cycles, stop: || -> bool from {}) -> server
         std.Log.warn("Valid enterprise license required for retention trigger")
         return error_answer(403, "Retention trigger refused: $NOT_LICENSED")
     }
+    if RetentionRuns.paused() { return error_answer(503, "Retention trigger refused: $RETENTION_PAUSED") }
     if !c.claim() {
         std.Log.warn("Manual retention trigger rejected: a cycle is already running")
         return error_answer(409, "Retention trigger refused: retention: a cycle is already running")
@@ -247,6 +265,6 @@ fn trigger_retention(s: Settings, c: Cycles, stop: || -> bool from {}) -> server
     defer c.release()
     std.Log.info("Manual retention trigger")
     let why = run_all(s, c, NO_DEADLINE, stop)
-    if !why.is_empty() { return error_answer(if stop() { 503 } else { 500 }, "Retention trigger failed: $why") }
+    if !why.is_empty() { return error_answer(if stop() || RetentionRuns.paused() { 503 } else { 500 }, "Retention trigger failed: $why") }
     json_answer(200, Done { message: "Retention triggered successfully" })
 }
