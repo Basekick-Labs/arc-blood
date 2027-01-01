@@ -1,0 +1,72 @@
+/// [[ingest.store_tables]] with the real buffer, the real log and the real replay.
+namespace arc_msgpack
+
+/// A store that refuses every file while `broken` is set.
+priv layer Breaking(broken: std.sync.Shared<std.sync.Atomic<bool>>): ingest.FlushStore needs { ingest.FlushStore } {
+    fn put(key: str, body: [u8]) fails { storage.Error } {
+        if broken.with({ b => b.load(.SeqCst) }) { fail storage.Error { kind: .Other, text: "disk on fire" } }
+        ingest.FlushStore.put(key, body)?
+    }
+    ..
+}
+
+priv fn one_row(at: i64) -> bool needs { ingest.Buffer } {
+    (try ingest.Buffer.write("db", "Cpu", ingest.Batch { time: [at], columns: [ingest.Column { name: "v", values: .Int64([at]) }] })).is_ok()
+}
+
+priv fn stored() -> str needs { ingest.Buffer } {
+    match try ingest.store_tables([("db", "Cpu")], 1_000_000, 30_000_000_000) { .Ok(_) => "stored ${ingest.Buffer.stats().stored_rows}", .Err(e) => "$e" }
+}
+
+priv fn replayed(log: std.sync.Shared<wal.Log>) -> bool needs { std.sys.Fs, std.sys.Clock, std.Log, wal.Replay, wal.Flusher } {
+    log.with({ l => if (try wal.recover_again(l, 100)) is .Ok(.Some(r)) { r.complete } else { false } })
+}
+
+/// What the waits said, one after the other.
+priv fn play_over(log: std.sync.Shared<wal.Log>, broken: std.sync.Shared<std.sync.Atomic<bool>>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log, storage.Storage, storage.NameTime, ingest.FlushStore, ingest.FlushEvents, ingest.Schemas } fails { std.sys.IoError }
+{
+    let seen: Vec<str> = []
+    provide { Breaking(broken), wal.Wal.Local(log.share()) } { provide { ingest.Buffer.Live(ingest.BufferOptions { log: true, early_flushes: true }) } {
+        provide { ReplayBuffer.ToBuffer, wal.Flusher.ToStorage } { provide { wal.Replay.FromMessagePack(2) } { scope {
+            let workers = fork { ingest.run_background() }
+            assert one_row(1)
+            seen.push(stored())
+            broken.with({ b => b.store(true, .SeqCst) })
+            assert one_row(2) && one_row(3)
+            seen.push(stored())
+            seen.push(stored())
+            broken.with({ b => b.store(false, .SeqCst) })
+            seen.push(stored())
+            assert replayed(log) && one_row(4)
+            seen.push(stored())
+            std.tasks.scope_token().cancel()
+            workers.join_ok()
+        } } }
+    } }
+    seen
+}
+
+test "after a failed flush nothing counts as stored until the log has replayed its rows" {
+    let broken: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(false)
+    defer broken.release_atomic()
+    provide {
+        std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, storage.Storage.Local([storage.LocalStore { id: .Hot, path: "/d" }]),
+        storage.NameTime.Live, ingest.FlushStore.Hot, ingest.FlushEvents.Ignore, ingest.Schemas.TextColumn,
+    } {
+        let log = std.sync.Shared.new(wal.open(wal.Config { directory: "/wal", durable: true })?)
+        let seen: Vec<str> = []
+        scope {
+            let writer = fork { log.with({ l => wal.run_writer(l) }) }
+            let syncer = fork { log.with({ l => wal.run_syncer(l) }) }
+            if (try play_over(log, broken)) is .Ok(s) { seen = s.clone() }
+            log.with({ l => wal.stop(l) })
+            writer.join_ok()
+            syncer.join_ok()
+        }
+        wal.let_go(move log)
+        assert seen.len() == 5 && seen[0] == "stored 1" && seen[1].contains("disk on fire")
+        assert seen[2].contains("WaitsForReplay") && seen[3].contains("WaitsForReplay")
+        assert seen[4] == "stored 4"
+    }
+}
