@@ -10,6 +10,7 @@ SeaweedFS (scripts/fetch-seaweedfs.sh) is the store, behind a proxy that knows w
   lose    a store that loses answers, refuses, and does the same request once more half a second later
   stop    SIGSTOP at such a request. A server with a copy of the data directory takes the store over, moves the rest, and then
           the first one goes on, with its request still on the way
+  lost    somebody deletes objects by hand. They are found, one is brought back, and one is given up, with a SIGKILL in between
 Queries count all the time. An answer is right or an error, never short or double. At the end no object that a list names is
 missing, and none is there that no list names.
 """
@@ -281,7 +282,59 @@ def stops(a):
     # At least one of them had the store and lost it: that is what this is for.
     assert hits >= 2 and lost >= 1, (hits, lost); return a
 
+def finds(server): status, text = server.ask('POST', '/api/v1/tiering/reconcile', '{"find_lost_files":true}'); assert status == 200, text; return json.loads(text)
+def gives_up(server, name):
+    """A server that has just started watches the store first, and answers 503 until then."""
+    end = time.monotonic() + 40
+    while True:
+        status, text = server.ask('POST', '/api/v1/tiering/reconcile', json.dumps({'give_up_files': [name], 'cold_store': 's3://%s/%s/' % (BUCKET, PREFIX)}))
+        if status != 503 or time.monotonic() > end: return status, text
+        time.sleep(0.1)
+
+def loses_files(a):
+    """The server must own the store for more than 15 minutes, or never have claimed it, so this comes before `stop`."""
+    fill_beside(a, ['gone']); status, text = a.migrate(); assert status == 200, text
+    audit(a, ['gone'], 'before objects are deleted'); assert finds(a)['lost'] == 0
+    e = a.lists()['m/gone']['files'][0]; name = 'm/gone/' + e['key']; path = '/%s/%s/' % (BUCKET, PREFIX); named, beside = (path + '%s-%s.parquet' % (name[:-8], tag) for tag in (e['tag'], '00112233aabbccdd'))
+    def put(key, body): status, text, _ = store.call('PUT', key, body); assert status == 200, text
+    def remove(key): assert store.call('DELETE', key)[0] == 204
+    body = store.call('GET', named)[1]; assert len(body) == e['size']
+    remove(named); before = len(a.said()); got = a.count('gone'); assert got[0] == 503 and 'find_lost_files' in a.said()[before:], (got, a.said()[before:])
+    put(beside, body); found = finds(a); [t] = found['tables']; [f] = t['lost_files']
+    assert (found['lost'], t['table'], t['files'], t['lost_rows'], f['file'], f['rows'], f['why']) == (1, 'm/gone', DAYS, e['rows'], name, e['rows'], 'the object is missing'), found
+    assert ['/%s/%s/%s' % (BUCKET, PREFIX, b['object']) for b in f['beside'] if b['same_size']] == [beside], f
+    put(named, body); assert a.count('gone') == GOOD and finds(a)['lost'] == 0
+    status, text = gives_up(a, name); assert status == 200 and not json.loads(text)['given_up'] and a.count('gone') == GOOD, text
+    print('ok: a lost file is found, and counts again when its object is brought back', flush=True)
+    # An object of a file that moved twice is to be deleted. It is the last copy now. With the server off, the list can be written by hand.
+    remove(named); a.stop(); way = a.dir + '/data/_arc_tiering/files/m/gone.json'; l = json.load(open(way)); l['drop'] = [beside[len(path) + len('m/gone/'):]]; json.dump(l, open(way, 'w')); a.start()
+    def kept(): return json.loads(a.ask('GET', '/api/v1/tiering/status')[1])['cold_files']
+    until('the clean-up', lambda: kept().get('kept_for_lost_files') == 1, 40); assert kept()['to_remove'] == 1 and beside[len(path):] in objects()
+    rest = GOOD[0] - e['rows']; records = a.dir + '/data/_arc_tiering/given_up/m/gone'; kills = {'before': 0, 'after': 0}
+    def count_records(): return len([x for x in os.listdir(records) if x.endswith('.json')]) if os.path.isdir(records) else 0
+    for round in range(8):
+        had = count_records(); t = threading.Thread(target=quiet, args=(lambda: gives_up(a, name),), daemon=True); t.start()
+        # As soon as the record is there, or a moment later: the list is written right after it.
+        until('the record', lambda: count_records() > had or not t.is_alive(), 60); assert count_records() > had, a.said()[-3000:]
+        time.sleep(random.choice([0, 0, 0.002, 0.01])); a.end(); t.join(60); a.start()
+        until('the lists', lambda: a.count('gone')[0] in (503, rest), 30); got = a.count('gone')[0]
+        kills['after' if got == rest else 'before'] += 1
+        if got == rest: break
+    else:
+        status, text = gives_up(a, name); assert status == 200 and [(g['files'], g['rows']) for g in json.loads(text)['given_up']] == [(1, e['rows'])], text
+    for _ in range(2): assert a.count('gone')[0] == rest and finds(a)['lost'] == 0 and e['key'] not in [x['key'] for x in a.lists()['m/gone']['files']]; a.stop(); a.start(); until('the lists', lambda: a.count('gone')[0] == rest, 30)
+    status, text = gives_up(a, name); assert status == 200 and 'no list has it' in text, text
+    last = json.load(open(records + '/' + sorted(os.listdir(records))[-1])); last = last['list']; assert [x['key'] for x in last['files']] == [e['key']] and last['files'][0]['rows'] == e['rows'] and last['schemas'], last
+    assert oct(os.stat(records + '/' + sorted(os.listdir(records))[-1]).st_mode & 0o777) == '0o600'
+    # No object went for it, also not with the clean-up after it.
+    status, text = a.ask('POST', '/api/v1/tiering/reconcile'); assert status == 200 and kept() == {'to_remove': 0}, (status, text, kept()); assert beside[len(path):] in objects(); remove(beside)
+    print('ok: a lost file is given up; kills right after the record: %s' % kills, flush=True); return a
+
+def quiet(f):
+    try: f(); return True
+    except (OSError, http.client.HTTPException): return False
+
 a = Server('a'); a.start()
-for part in (sys.argv[3] if len(sys.argv) > 3 else 'kill,lose,stop').split(','): a = {'kill': kills, 'lose': loses, 'stop': stops}[part](a)
+for part in (sys.argv[3] if len(sys.argv) > 3 else 'kill,lose,lost,stop').split(','): a = {'kill': kills, 'lose': loses, 'stop': stops, 'lost': loses_files}[part](a)
 a.stop()
 print('0 failed')
