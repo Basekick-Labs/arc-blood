@@ -286,7 +286,7 @@ The server has them, and `MOVES` in `app/main.blood` says no: then nothing is wr
 
 **The round** runs after each scheduled scan. It ends what earlier rounds have left, then moves what is old enough, oldest first. Before each batch (`migration_batch_size`, at most 1,000) it reads the policies again and asks for the license. `migration_max_concurrent` files, at most 64, are uploaded at once. Zero and less mean 100 and 4, as in Go Arc.
 
-- **Old enough** is a file whose hour lies before now minus the days of the database's policy, or of the settings. Databases with `hot_only` are left out. Only daily files of compaction move, and none of a spoke (`spoke/database/table`).
+- **Old enough** is a file whose hour lies before now minus the days of the database's policy, or of the settings. Databases with `hot_only` are left out. Only daily files of compaction move, and none of a spoke (`spoke/database/table`). A file that a flush has written would also have to wait for the write-ahead log, which looks for it only in the hot store.
 - **A policy that cannot be read** leaves out its database, with an error in the log. The others go on.
 - **`migration_timeout`** ends the round: no upload begins after it, and those that are under way are given up. What is complete then is still counted as moved, for 3 seconds at most; the rest of it is uploaded anew another time. The rest waits for the next round. A round or request takes 100,000 files at most, the oldest ones.
 - **The license ends during a round:** the batch under way is finished, no other one begins. What was begun is ended also without a license: hot copies of moved files go, objects that count no more go, and the token is renewed as long as any table has a list.
