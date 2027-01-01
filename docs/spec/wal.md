@@ -161,7 +161,7 @@ What the gate cannot do: when something else fills the disk faster than the buff
 
 Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on no other unit.
 
-- **`Wal`**, called by ingest: `append`, `mark_flushed`, `flush_failed`, `retract`, `record_intent`, `pending`, `position`, `pending_before`, `replay_soon`, `owed`.
+- **`Wal`**, called by ingest: `append`, `mark_flushed`, `flush_failed`, `flush_unclear`, `retract`, `record_intent`, `pending`, `position`, `pending_before`, `replay_soon`, `owed`.
 - **`Replay`**, implemented by `arc_msgpack`: decodes an entry and puts its rows back into the buffer.
 - **`Flusher`**, implemented by ingest: `flush_all` and `adopt_intent`.
 
@@ -170,6 +170,8 @@ Declared in `pkg/wal/wal.blood`. The WAL stores payloads as bytes and depends on
 - An entry is replayed only when it has failed rows and no live ones. So rows that are appended but not yet buffered are never replayed.
 - A file is deleted only when all rows of all its entries are stored or retracted, whatever `flush_all` says. This also holds for entries of earlier processes, which are live once they are handed to `Replay`.
 - An intent does not wait in the queue: the writer takes it before everything else, so it waits for what the disk is doing at that moment and then for one write and one sync, however far the log is behind.
+- `flush_unclear` is `flush_failed` for a file without an intent about which storage gave no answer. The log remembers the file in memory, in the same step in which the rows become failed, and a replay asks storage for it as for an intent. Each pass tries to write up to 100 of these intents, until one fails; at most 10,000 files and 200,000 parts of entries are remembered. A file above that is logged, and its rows are replayed at once.
+- `adopt_intent` looks for the file before it ends the uploads to its name: when it is there, nothing else matters, and a store can refuse for good to end uploads. Only a look after that can say that it is not there.
 - So an intent can stand before the entries that it names, even in an older file. Its file is kept until they are finished. And recovery asks storage about the open intents of a file, and writes their checkpoints, before it deletes that file.
 - What storage has confirmed for an intent stays known until its checkpoint is on the disk, also when somebody deletes or rewrites the stored file in the meantime. Recovery does not ask again, `pending` counts these rows, and the maintenance writes the checkpoint again.
 - An entry whose rows were all stored or retracted while it waited in the queue is not written at all.
