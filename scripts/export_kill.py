@@ -181,6 +181,7 @@ try:
             return '' if seen['status'] == 'ok' and seen['complete'] and {('db', 'cpu'), ('db', 'old')} <= good else f'the status: {seen}'[:900]
         until(status)
         # What this process writes is late by seconds, and then nothing waits. What was there before it counts apart.
+        until(lambda: f"waiting for {waits} s" if (waits := metric('export_pending_seconds')) else '')
         stats['backlog'] += metric('export_backlog_files_total')
         before = metric('export_lag_seconds_count')
         kept['db.cpu'] |= write('db', 'cpu', 0, 'stays', 3)
@@ -197,6 +198,7 @@ try:
         for table, want in kept.items(): assert rows(table) == sorted(want), f'{table}: {len(rows(table))} rows instead of {len(want)}'
         until(lambda: same('db.cpu') or same('db.old'))
     assert stats['answered'] and stats['exported_before'], 'nothing happened at the same time'
+    assert stats['backlog'], 'no file of an earlier process was counted'
     print('ok', 'warehouse', repr(WAREHOUSE), stats)
     live.send_signal(signal.SIGTERM); assert live.wait(60) == 0
     shutil.rmtree(root)
