@@ -1,0 +1,119 @@
+namespace backup
+
+/// Notes what stands still, and for whom.
+///
+/// As the real ones, each can be paused once.
+fn stop_once(said: std.sync.Shared<std.sync.Mutex<Vec<str>>>, what: str, ends: bool) -> bool {
+    said.with_mutex { mut s => {
+        let on = s.filter({ x => x == what }).len() == s.filter({ x => x == "-$what" }).len()
+        s.push(what.clone())
+        // One that does not end in time is not paused.
+        if on && !ends { s.push("-$what") }
+        on && ends
+    } }
+}
+
+layer Still(ends: bool, move said: std.sync.Shared<std.sync.Mutex<Vec<str>>>): QueryRuns {
+    fn pause(_limit: std.time.Duration) -> bool { stop_once(said, "queries", true) }
+    fn resume() { said.with_mutex { mut s => s.push("-queries") } }
+    fn ahead(_databases: Vec<str>, _at: std.time.Timestamp) -> Vec<str> { [] }
+    fn pause_retention(_limit: std.time.Duration) -> bool { stop_once(said, "retention", ends) }
+    fn resume_retention() { said.with_mutex { mut s => s.push("-retention") } }
+}
+
+/// `goes`: a file that somebody removes before the first pause.
+layer StillExports(move said: std.sync.Shared<std.sync.Mutex<Vec<str>>>, goes: str): Exports needs { storage.Storage } {
+    fn pause(_limit: std.time.Duration) -> bool {
+        if !goes.is_empty() && said.with_mutex({ mut s => !s.any({ x => x == "exports" }) }) { let _ = try storage.Storage.delete(.Hot, goes) }
+        stop_once(said, "exports", true)
+    }
+    fn resume(_databases: Vec<str>) { said.with_mutex { mut s => s.push("-exports") } }
+}
+
+layer StillNotes(move said: std.sync.Shared<std.sync.Mutex<Vec<str>>>): UnpublishedRuns {
+    fn any(_databases: Vec<str>) -> bool fails { sql.Error } { false }
+    fn publish(databases: Vec<str>, _end: u64) -> str { said.with_mutex { mut s => s.push("publish $databases") }; "" }
+}
+
+test "with arc.db everything that depends on it stands still until the restart, and only after a success" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, duckdb.Native } {
+        let paused = "retention publish [] queries exports"
+        for (what, with_db, want) in [
+            ("good", true, "+2 -2 ~0 =0: $paused"), ("nothing changes", true, "+0 -0 ~0 =0: $paused"),
+            // It is copied in a second round, and until then everything goes on.
+            ("a file goes", true, "+1 -0 ~0 =0: retention publish [] queries exports -exports -queries -retention $paused"),
+            ("a disk that fails for ever", true, "$RESTART"),
+            ("good", false, "+2 -2 ~0 =0: publish [s] queries exports -exports -queries"),
+            ("a write that does not end", true, "the last rows of the database s could not be stored"),
+            ("retention goes on", true, "a retention run did not end in time"),
+        ] {
+            let tmp = std.test.TempDir.with_prefix("arc-restore-")?
+            defer tmp.close() ?? ()
+            let dir = std.sys.Fs.resolve(tmp.path())?
+            let db = duckdb.open()?
+            defer duckdb.close(db)
+            seed(db, dir)?
+            let arc_db = "$dir/arc.db"
+            db_with(arc_db, [("current", "h1", 1)])?
+            std.sys.Fs.make_dir_all("$dir/b/$RID/metadata")?
+            db_with("$dir/b/$RID/$DB_FILE", [("restored", "h2", 1)])?
+            save("$dir/victim", "of somebody else")?
+            let said = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer said.release_mutex()
+            provide { BrokenExchange(what.contains("disk")) } { provide {
+                storage.Storage.Local(two_stores(dir)), compaction.FileLocks.Live(""), compaction.OpenJobs.Live, compaction.Readers.Live(std.time.seconds(5)), Operations.Live, Trial("good", "$dir/victim"),
+                ingest.FlushStore.Hot, ingest.Schemas.Live(true), ingest.FlushEvents.Ignore, storage.NameTime.Live, wal.Wal.Off, ingest.Buffer.Live(ingest.BufferOptions {}),
+            } { provide { Still(what != "retention goes on", said.share()), StillExports(said.share(), if what == "a file goes" { F } else { "" }), StillNotes(said.share()) } {
+                compaction.OpenJobs.let_queries_read()
+                let order = RestoreOrder { id: RID, mode: .Replace, db: if with_db { .Some(arc_db.clone()) } else { .None } }
+                if what == "nothing changes" || what == "a file goes" {
+                    let _ = restore_data(db, RestoreOrder { id: RID, mode: .Replace }, short_waits(), { || .None }, std.u64.MAX)?
+                    said.with_mutex { mut s => s.clear() }
+                }
+                if what.starts_with("a write") { ingest.Buffer.enter("s", 1)? }
+                let got = match try restore_data(db, order, short_waits(), { || .None }, std.u64.MAX) {
+                    .Ok(r) => "+${r.added} -${r.removed} ~${r.replaced} =${if what == "nothing changes" || what == "a file goes" { 0u64 } else { r.unchanged }}"
+                    .Err(e) => e.text.clone()
+                }
+                if what.starts_with("a write") { ingest.Buffer.leave("s", 1) }
+                let calls = said.with_mutex({ mut s => std.text.join(s, " ") })
+                let all = "$what: $got: $calls"
+                // The reason of a failure is followed by what was tried.
+                assert (if got.starts_with("+") { all.clone() } else { all[0..std.num.min(all.len(), "$what: $want".len())].clone() }) == "$what: $want"
+                // After a failure each of them goes on, unless the server has to be restarted.
+                if what.contains("disk") { assert !calls.contains("-") }
+                if what.starts_with("a write") || what.starts_with("retention") { for w in ["retention", "queries", "exports"] { assert calls.split(" ").filter({ c => c == w }).len() == calls.split(" ").filter({ c => c == "-$w" }).len() } }
+                assert (kind_of("$arc_db$STAGED_SUFFIX")? is .Some(_)) == (with_db && got.starts_with("+"))
+            } } }
+        }
+    }
+}
+
+fn asked_for(s: Settings, to_restore: bool, body: str) -> str needs { storage.Storage, Operations, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let r = if to_restore { answer_restore(JSON, std.bytes.of_str(body), s) } else { answer_create(JSON, std.bytes.of_str(body), s) }
+    if r.status == 202 { Operations.free() }
+    "${r.status} ${std.text.from_utf8_lossy(r.body.view_of())}"
+}
+
+test "while an arc.db waits, no other restore begins and no backup with arc.db" {
+    provide { std.sys.MemFs, std.sys.Random.Live, NewYear, std.Log.Null, storage.Storage.Local(stores("/x")), Operations.Live } {
+        data("s/cpu/2026/03/01/a.parquet", 1)?
+        std.sys.Fs.make_dir_all("/e/link")?
+        let s = Settings { instance_id: "me", operation_timeout: std.time.seconds(60), db_path: "/e/arc.db", db_configured: "/e/link/arc.db" }
+        let restore = r#"{"backup_id":"backup-20240101-000000-01234567","confirm":true}"#
+        let limited = r#"{"include_metadata":false}"#
+        assert asked_for(s, true, restore).starts_with("202") && asked_for(s, false, "{}").starts_with("202")
+        // This port stages beside the file, and Go Arc beside the link.
+        for path in ["/e/arc.db", "/e/link/arc.db"] {
+            save("$path$STAGED_SUFFIX", "x")?
+            assert asked_for(s, true, restore).starts_with("409") && asked_for(s, true, restore).contains("$path$STAGED_SUFFIX")
+            assert asked_for(s, false, "{}").starts_with("409") && asked_for(s, false, "{}").contains("include_metadata: false")
+            assert asked_for(s, false, limited).starts_with("202")
+            assert (waiting_db(s) ?? "").contains("remove that file and restart")
+            std.sys.Fs.remove("$path$STAGED_SUFFIX")?
+        }
+        // What is there is no file: nobody can tell, so it is refused too.
+        std.sys.Fs.make_dir_all("/e/arc.db$STAGED_SUFFIX")?
+        assert asked_for(s, true, restore).starts_with("409") && waiting_db(Settings { db_path: "", ..s.clone() }) is .None
+    }
+}
