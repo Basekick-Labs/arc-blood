@@ -23,7 +23,7 @@ result.json and the log, and memory.txt. A failure keeps all files.
 
 DuckDB keeps no data of files on S3 in memory here: that cache fills for hours by design, and would hide what else grows.
 """
-import argparse, base64, collections, contextlib, csv, ctypes, datetime, gzip, http.client, json, math, os, random, re, shutil, signal, socket, statistics, struct, subprocess, sys, tempfile, threading, time
+import argparse, base64, collections, contextlib, csv, ctypes, datetime, errno, gzip, http.client, json, math, os, random, re, shutil, signal, socket, statistics, struct, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'conformance'))
@@ -155,11 +155,22 @@ def every(seconds, first=None, end=None):
 
 # ---------------------------------------------------------------- the server
 
+def connect(timeout):
+    """A connection. Other programs can use up the ports of the machine for a moment; no request has left by then, so it waits."""
+    end = time.time() + 120
+    while True:
+        c = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+        try: c.connect(); return c
+        except OSError as e:
+            if e.errno != errno.EADDRNOTAVAIL or time.time() > end: raise
+            count('waits_for_a_port')
+            time.sleep(1)
+
 class Client:
     """One connection that is kept."""
     def __init__(self, token=ADMIN): self.token, self.c, self.used = token, None, 0.0
     def raw(self, method, path, body=None, headers=(), timeout=120):
-        if self.c is None or time.time() - self.used > 50: self.close(); self.c = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+        if self.c is None or time.time() - self.used > 50: self.close(); self.c = connect(timeout)
         try:
             at = time.time(); self.c.request(method, path, body, {'Authorization': 'Bearer ' + self.token, **dict(headers)})
             a = self.c.getresponse(); text = a.read(); self.used = time.time()
@@ -538,6 +549,8 @@ EXPECTED = [
     ('^Scheduled CQ put off', None, 'the next run covers the window, and the end of the run checks that it did'),
 ]
 
+STOPPED = 'a compaction cycle that a stop cut off'
+
 # The same, for the part at full speed and what follows.
 AT_FULL_SPEED = '^(Ingest buffers are using a large share|Rows waiting to be flushed are near|The queue of the write-ahead log is full|Writes are refused: rows waiting)'
 
@@ -554,6 +567,8 @@ def read_log():
         if 'dropped' in text.lower() and 'log' in text.lower(): strange[line.strip()[:300]] += 1
         if x.get('level') not in ('warn', 'error', 'fatal', 'panic'): continue
         if re.search(AT_FULL_SPEED, text) and datetime.datetime.fromisoformat(x['time'].replace('Z', '+00:00')).timestamp() >= flood_began - 1: seen['at full speed: ' + text[:60]] += 1; continue
+        # A stop can come in the second in which a cycle begins. The next start, or the check of every row, sees what it left.
+        if text == 'Compaction cycle finished' and x.get('status') == 'stopped' and 'the server is shutting down' in x.get('error', ''): seen[STOPPED] += 1; continue
         if text == 'HTTP request error': answers[x['method'], x['path'], x['status']] += 1; continue
         for pattern, _, _ in EXPECTED:
             if re.search(pattern, text): seen[pattern] += 1; break
@@ -561,6 +576,7 @@ def read_log():
         else: strange[first.setdefault((x['level'], text), '%s: %s %s' % (x['level'], text, {k: str(v)[:160] for k, v in x.items() if k not in ('level', 'time', 'message')}))] += 1
     for pattern, most, _ in EXPECTED:
         if most and seen[pattern] > most(): strange['%d times, and not at most %d: %s' % (seen[pattern], most(), pattern)] += 1
+    if seen[STOPPED] > 2: strange['%d cycles were cut off by a stop, and there are two stops' % seen[STOPPED]] += 1
     for key, n in answers.items():
         if n > errors[key]: strange['an answer that no client here got: %s, %d times and not %d' % (key, n, errors[key])] += 1
     return strange, seen
