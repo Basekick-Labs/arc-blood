@@ -8,7 +8,7 @@ Scope: a local disk. No cluster, no edge sync, and no `iceberg.load_export_min_i
 
 ## 1. Settings
 
-`iceberg.rest_catalog_enabled` without `iceberg.enabled` stops the start with Go's text. While the catalog is off there are no routes under `/iceberg`. The warehouse and the prefix come from the export as it has resolved them (`catalog_settings` in `app/catalog.blood`), so both always mean the same directories.
+`iceberg.rest_catalog_enabled` without `iceberg.enabled` stops the start with Go's text. While the catalog is off there are no routes under `/iceberg`. The line at the start has no field `rbac` as in Go **[diff]**: teams are not in the server yet, so each token that may read sees all tables. The warehouse and the prefix come from the export as it has resolved them (`catalog_settings` in `app/catalog.blood`), so both always mean the same directories.
 
 `Catalog.Live(Settings)`: the store, the prefix of the namespaces (`iceberg.namespace_prefix`), the warehouse as a directory below the root of the store ("" for the root), and the settings that `/v1/config` offers. Never put a secret into those.
 
@@ -68,12 +68,12 @@ The metadata is copied, without blanks and with `<`, `>`, `&`, U+2028 and U+2029
 
 - A table is listed when it has a hint, whether it can be served or not [O]. A failure is 503, never a shorter list; only links are left out (section 4).
 - Lists are kept for 30 s, as in Go, but not empty ones and no failures. All who ask for a list at the same time get what comes of one reading. A table is read each time.
-- **[diff]** Limits, so that a client cannot take all workers. The next request gets 503 with `Retry-After: 1`.
-  - Tables: 6 are read at a time, and 2 more requests wait for up to 5 s.
-  - Lists: 6 requests make one or wait for one. A list that is kept needs no place.
+- **[diff]** Limits, so that a client cannot take all workers: together 11 of the 16 that queries leave free (`app/main.blood`, `server_options`). The next request gets 503 with `Retry-After: 1`.
+  - Tables: 4 are read at a time, and 2 more requests wait for up to 5 s.
+  - Lists: 3 requests make one or wait for one. A list that is kept needs no place.
   - Of tables with more than 4 MiB of metadata, 2 at a time. These are sent as a stream, and the place is free when the client has the body, so slow clients cannot fill the memory with them. The next one is refused at once and does not wait. Two very slow clients can hold up other large tables, but not the small ones.
   - `/config` and errors do not count.
-- A list may take 60 s.
+- A list may take 60 s. It ends with 503 when the server stops, so that a slow disk does not hold up the end of the server.
 
 ## 7. Tests
 
