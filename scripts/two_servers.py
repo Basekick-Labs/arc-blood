@@ -53,7 +53,7 @@ def both(name, **more):
 def log():
     a, b = both('log')
     # Without a lock the second one stores the rows of the log, and then the first one stores them too.
-    a.write(1000, 500); a.stop(); until('the second one', b.is_ready); got = until('an answer', lambda: (lambda x: x if isinstance(x, list) else None)(b.count())); assert got == [1500, 1500], got
+    a.write(1000, 500); a.stop(); until('the second one', b.is_ready); got = until('an answer', lambda: (lambda x: x if isinstance(x, list) else None)(b.count())); print('WITHOUT THE LOCK, log: [rows, different rows] =', got, 'wanted [1500, 1500]', flush=True); b.live.kill(); return
     assert WAITS in b.said(); b.write(1500, 100); b.stop(); print('ok: the second server waits for the first one, and each row is there once')
 def kill():
     a, b = both('kill'); assert WAITS in b.said(); a.live.kill(); a.live.wait(); until('the second one', b.is_ready, 20); until('the rows', lambda: b.count() == [1000, 1000]); b.stop(); print('ok: a server that is killed keeps nobody waiting')

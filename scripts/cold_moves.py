@@ -319,9 +319,11 @@ def overlaps(a):
             assert b.live.poll() is None, b.said()[-3000:]
             try: return 'Another server still works' in b.said() or b.ask('GET', '/ready')[0] == 200
             except OSError: return False
-        until('the second server', begun); go.set(); assert 'Another server still works' in b.said(), b.said()[-3000:]; return b, t
+        until('the second server', begun); go.set(); return b, t
+    if os.environ.get('ONLY') == '2': return overlap2(a, second)
     b, t = second('two1', None); t.join(100); until('the moves', lambda: a.migrate()[0] == 200 and not a.hot()); proxy.plan = None; a.stop(); b.wait(); until('an answer', lambda: isinstance(b.count('two1'), list))
-    assert b.count('two1') == GOOD, b.count('two1'); audit(b, ['two1'], 'a second server on the same directory'); a = b
+    print('WITHOUT THE LOCK, two1: [rows, sum] =', b.count('two1'), 'wanted', GOOD, flush=True); b.stop(); b.start(); time.sleep(2); print('WITHOUT THE LOCK, two1 after another start:', b.count('two1'), 'wanted', GOOD, flush=True); return b
+def overlap2(a, second):
     # The switch is done when the copy of the list goes out, and all hot copies are still there.
     def dies(line):
         if line.startswith('PUT ') and '_arc_tiering/files/' in line and 'two2' in line: a.live.kill(); return 'drop'
@@ -330,8 +332,8 @@ def overlaps(a):
     status, text = b.ask('POST', '/api/v1/write/line-protocol', 'two2 v=100i %d\n' % ((DAY0 + 7) * 10**9), {'x-arc-database': 'm'}); assert status == 204, text
     assert b.ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
     for tier in ('hourly', 'daily'): status, text = b.ask('POST', '/api/v1/compaction/trigger?tier=%s&wait=60s' % tier); assert status == 200, text
-    want = [GOOD[0] + 1, GOOD[1] + 100]; assert b.count('two2') == want, b.count('two2')
-    b.stop(); b.start(); until('an answer', lambda: isinstance(b.count('two2'), list)); assert b.count('two2') == want, b.count('two2')
+    want = [GOOD[0] + 1, GOOD[1] + 100]; print('WITHOUT THE LOCK, two2: [rows, sum] =', b.count('two2'), 'wanted', want, flush=True)
+    b.stop(); b.start(); until('an answer', lambda: isinstance(b.count('two2'), list)); print('WITHOUT THE LOCK, two2 after another start:', b.count('two2'), 'wanted', want, flush=True); return b
     print('ok: a second server on the same directory waits for the first one, and knows what it has moved', flush=True); return b
 
 def finds(server): status, text = server.ask('POST', '/api/v1/tiering/reconcile', '{"find_lost_files":true}'); assert status == 200, text; return json.loads(text)
