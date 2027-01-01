@@ -7,6 +7,7 @@ Work that was begun or planned and then stopped on purpose, at the turn of the y
 - [Azure Blob storage](#azure-blob-storage): the storage layer is finished and tested, the server does not use it
 - [Google Cloud Storage](#google-cloud-storage): only read, no code
 - [Backups to object stores and named targets](#backups-to-object-stores-and-named-targets): a plan
+- [Restoring to S3](#restoring-to-s3): a design, no code
 - [Prometheus remote write](#prometheus-remote-write): recorded cases, no code
 
 ## Azure Blob storage
@@ -153,6 +154,55 @@ A target is a named destination. Without targets there is one destination withou
 - The check of a target must also try to list and end uploads, because removing a backup needs those rights.
 
 **First step:** read and check the settings. The branch `hold/backup-target` (commit af0fccb7, from main at b45cd9ba, not kept up to date) has one unfinished commit that reads them. It checks the names but not the values. It also takes out the refusal of `[backup.targets.<name>]` while nothing uses the settings, so a server built from it would ignore them: put that refusal back first, then write the checks. The refusals of the other two keys are still there. Then replace the constant `STORE` in `pkg/backup/catalog.blood` by a list of destinations with one entry, without a change in behaviour. Nothing of Go Arc is recorded for named targets; `conformance/cases/backup.toml` has only the destination without a name.
+
+## Restoring to S3
+
+A server with its data on S3 makes backups, and no server of this port can restore one to S3. The way out is in [spec/backup.md](spec/backup.md), under "Data on S3". The restore for local data is in `pkg/backup/restore.blood` and `swap.blood`; its route comes first, and everything here builds on it. Read from the code and the spec, nothing of it tried.
+
+### What is different on S3
+
+There is no rename, so many files cannot change places at once. And a request without an answer can still take effect: an `upload` or `copy` not after `settle`, a `write` at any time, and **a DELETE at any time, with nothing that ends it** ([spec/storage.md](spec/storage.md), section 4).
+
+### Design
+
+**A restored file gets a new name,** `x_rewrite_<digits>.parquet`, by the rule of `storage.strip_rewrite_suffix`. Under its old name, a DELETE from an earlier compaction could still arrive and take its rows away without an error. Also no key ever gets other bytes, and until old files are deleted, going back only means deleting the new ones.
+
+- One function says which file of the backup a file in storage is. `compare` and `refuse_overlaps` both use it, so restoring twice changes nothing. It always compares bytes: a row DELETE makes such names too, with fewer rows.
+- Each file gets its own digits, because a backup can have both `x` and `x_rewrite_1`. A suffix that is there is replaced, not repeated. The longer keys are checked before anything changes.
+- A compaction manifest that was set aside is not put back, because it names files by their old keys.
+
+**Steps.** `<tag>` is new for each restore. When the server is killed in a step, the next start does what the last column says, before the recovery of compaction, the log, and any request.
+
+| Step | What happens | The next start |
+|---|---|---|
+| a | Files go to `_restore_staging/<tag>/<n>`, with their SHA-256 checked, while the server goes on | ends open uploads there and removes them |
+| b | As with local data: hold of everything, databases closed, queries ended, ingest sealed | the same |
+| c | Open uploads below the databases and their schema files are ended. Then the files are listed and compared again | the same |
+| d | The journal `_restore_state/<tag>`, by `upload`: what comes, what goes, the schema files before and after | **completes the restore, from here on** |
+| e | `copy` to the new keys, then a list shows each with its size | goes on |
+| f | The mark `<tag>.placed` | goes on with g |
+| g | Schema files written, old files and notes deleted, listed until they are gone | goes on |
+| h | Journal deleted, then the marks, then the staging; databases opened | removes what is left |
+
+- The start ends open uploads below `_restore_state/` before it looks, so no journal appears late.
+- **Taking back** when e fails for good: the mark `<tag>.undo` comes first, then the new files are deleted. With it a start never completes the restore. After f nothing is taken back.
+- The journal goes before its marks, and they go only when a list shows that it is gone. Otherwise a kill could turn taking back into completing.
+- The journal is in the bucket, so a new machine with an empty disk completes the restore too. Only a staged `arc.db` is then missing.
+
+It is a second exchange beside `swap.blood`, not one interface for both: between the steps before and after they have almost nothing in common.
+
+### Order of work
+
+1. Journal, exchange and start on S3, with tests in which each step fails once and each answer is lost once.
+2. Names, pairing, staging and times of rows.
+3. Route and start in the server; a test that kills the server in every step, also while it takes back, on a store that loses answers; a late DELETE; the conformance cases of the restore with data on S3.
+
+### Open
+
+- **How long writes are refused.** From b to h the databases take no writes, and that grows with the number of files. Not measured.
+- **Times of the rows in the bucket**, which `merge` needs. The plan is to ask the DuckDB of the queries, which has `httpfs`, and the reader of the restore for the files of the backup. Not tried.
+
+Not part of it: backups that are in an object store, files in cold storage, and Azure, which refuses `copy`.
 
 ## Prometheus remote write
 
