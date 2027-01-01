@@ -2,7 +2,7 @@
 
 Reference: Go Arc at 047188b2, `internal/iceberg/`, `cmd/arc/main.go`, `internal/config/config.go`. Most about Go here is read in the source; its tables were made by running it. Of the port, the format, the commits and their recovery are written (`pkg/iceberg`), and nothing in the server uses them yet.
 
-Scope: one server, data on the local disk, no cluster. Later or never: S3, the REST catalog, Glue, the cold tier, `iceberg.layout=colocated`, edge sync.
+Scope: one server, data on the local disk, no cluster. The REST catalog has its own spec, `iceberg_rest.md`. Later or never: S3, Glue, the cold tier, `iceberg.layout=colocated`, edge sync.
 
 ## 1. What it does
 
