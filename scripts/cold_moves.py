@@ -304,6 +304,7 @@ def stops(a):
     # At least one of them had the store and lost it: that is what this is for.
     assert hits >= 2 and lost >= 1, (hits, lost); return a
 
+def raw(server, table): status, text = server.ask('POST', '/api/v1/query', json.dumps({'sql': 'SELECT count(*), sum(v)::BIGINT FROM m.%s' % table}), {'content-type': 'application/json'}); return status, text[:200]
 def overlaps(a):
     """Without the lock of the directory the second one goes by the lists from before: rows are missing when it answers, and the rows of a file are there
     twice when it merges the hot copy of one that is in cold storage already."""
@@ -321,19 +322,21 @@ def overlaps(a):
             except OSError: return False
         until('the second server', begun); go.set(); return b, t
     if os.environ.get('ONLY') == '2': return overlap2(a, second)
-    b, t = second('two1', None); t.join(100); until('the moves', lambda: a.migrate()[0] == 200 and not a.hot()); proxy.plan = None; a.stop(); b.wait(); until('an answer', lambda: isinstance(b.count('two1'), list))
-    print('WITHOUT THE LOCK, two1: [rows, sum] =', b.count('two1'), 'wanted', GOOD, flush=True); b.stop(); b.start(); time.sleep(2); print('WITHOUT THE LOCK, two1 after another start:', b.count('two1'), 'wanted', GOOD, flush=True); return b
+    b, t = second('two1', None); t.join(100); until('the moves', lambda: a.migrate()[0] == 200 and not a.hot()); proxy.plan = None; a.stop(); b.wait(); time.sleep(1)
+    print('WITHOUT THE LOCK, two1: [rows, sum] =', raw(b, 'two1'), 'wanted', GOOD, flush=True); b.stop(); b.start(); time.sleep(2); print('WITHOUT THE LOCK, two1 after another start:', raw(b, 'two1'), 'wanted', GOOD, flush=True); return b
 def overlap2(a, second):
     # The switch is done when the copy of the list goes out, and all hot copies are still there.
     def dies(line):
         if line.startswith('PUT ') and '_arc_tiering/files/' in line and 'two2' in line: a.live.kill(); return 'drop'
         return 'pass'
     b, t = second('two2', dies); t.join(100); a.live.wait(30); proxy.plan = None; b.wait(); until('an answer', lambda: isinstance(b.count('two2'), list))
-    status, text = b.ask('POST', '/api/v1/write/line-protocol', 'two2 v=100i %d\n' % ((DAY0 + 7) * 10**9), {'x-arc-database': 'm'}); assert status == 204, text
-    assert b.ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
+    # Two new files of a day are enough to merge its hot files again, and that would take the copy of the moved one with them.
+    for i in range(2):
+        status, text = b.ask('POST', '/api/v1/write/line-protocol', 'two2 v=100i %d\n' % ((DAY0 + 7 + i) * 10**9), {'x-arc-database': 'm'}); assert status == 204, text
+        assert b.ask('POST', '/api/v1/write/line-protocol/flush')[0] == 200
     for tier in ('hourly', 'daily'): status, text = b.ask('POST', '/api/v1/compaction/trigger?tier=%s&wait=60s' % tier); assert status == 200, text
-    want = [GOOD[0] + 1, GOOD[1] + 100]; print('WITHOUT THE LOCK, two2: [rows, sum] =', b.count('two2'), 'wanted', want, flush=True)
-    b.stop(); b.start(); until('an answer', lambda: isinstance(b.count('two2'), list)); print('WITHOUT THE LOCK, two2 after another start:', b.count('two2'), 'wanted', want, flush=True); return b
+    want = [GOOD[0] + 2, GOOD[1] + 200]; print('WITHOUT THE LOCK, two2: merged:', '"Compacted files"' in b.said(), '[rows, sum] =', raw(b, 'two2'), 'wanted', want, flush=True)
+    b.stop(); b.start(); time.sleep(3); print('WITHOUT THE LOCK, two2 after another start:', raw(b, 'two2'), 'wanted', want, flush=True); return b
     print('ok: a second server on the same directory waits for the first one, and knows what it has moved', flush=True); return b
 
 def finds(server): status, text = server.ask('POST', '/api/v1/tiering/reconcile', '{"find_lost_files":true}'); assert status == 200, text; return json.loads(text)
