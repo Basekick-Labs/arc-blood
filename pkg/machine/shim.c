@@ -149,13 +149,11 @@ int64_t arc_machine_memory(void) {
 
 /* Lets glibc keep at most `n` heaps. By default it has up to eight for each core, and memory that is
  * free in one of them is of no use to a thread with another. An operator's own setting stays.
- * Returns 1 when it was set, 2 when the operator has a setting, 3 when `n` is 0, which changes
- * nothing, and 0 without glibc. */
+ * Returns 1 when it was set, 2 when the operator has a setting, and 0 when it was not set or without glibc. */
 int32_t arc_machine_heaps(int32_t n) {
 #if defined(__GLIBC__)
     const char *own = getenv("GLIBC_TUNABLES");
     if (getenv("MALLOC_ARENA_MAX") || (own && strstr(own, "glibc.malloc.arena_max"))) return 2;
-    if (n <= 0) return 3;
     return mallopt(M_ARENA_MAX, n) == 1;
 #else
     (void)n;
