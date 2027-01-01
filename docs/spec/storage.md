@@ -369,11 +369,11 @@ SeaweedFS traps for tests **[run]**: with the default volume count it answers 50
 4. Local: if absent, resume and the other staging calls, move. (`adopt`, `remove_dir`, `sync`, `list_staged`, `delete_staged` and `list_unusable` are done.)
 5. S3, in small steps: signing and addresses (`pkg/arc_s3`, **done**); client, errors, retries, single put, reads, listings, deletes and multipart (**done**); the layer in `pkg/arc_s3`; private CA; DuckDB; the server (**done**). Open: roles of machines and pods.
 6. S3: server-side copy, if absent.
-7. Azure (section 4a): logins, addresses, signatures, the client and uploads that cannot appear later (`pkg/arc_azure`, **done**); then the layer, queries, the server; managed identity last.
-8. GCS: metadata-server credentials. A key file fails at startup (section 10).
+7. Azure (section 4a): logins, addresses, signatures, the client, uploads that cannot appear later (`pkg/arc_azure`) and the layer (`pkg/remote_storage`), **done**. The rest is on hold: [on-hold.md](../on-hold.md).
+8. GCS: metadata-server credentials. A key file fails at startup (section 10). On hold: [on-hold.md](../on-hold.md).
 9. Overlap check and the retired-file delete journal, when backup and compaction need them.
 
-Slice 7 is tested with the emulator Azurite, not with a real account; slice 8 needs a fake of its own. S3 runs in CI against SeaweedFS, as in Go Arc.
+Slice 7 is tested with the emulator Azurite; only the answers marked **[Azure]** come from a real account; slice 8 needs a fake of its own. S3 runs in CI against SeaweedFS, as in Go Arc.
 
 ## Before another server uses this directory
 
