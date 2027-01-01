@@ -232,7 +232,7 @@ A restore first asks this unit for a **pause**: no new round and no removal star
 
 All keys of `tiered_storage.*` with Go Arc's defaults: a move at 02:00 UTC every day, files older than 30 days, 4 at once, 100 in a batch, `scan_timeout` and `migration_timeout` 2 h, history for 90 days. `azure` and `gcs` as `tiered_storage.cold.backend` stop the start until they are ported.
 
-All routes need admin and the license, except for moving back and `status`, which work without one. Route ids 1200-1299.
+All routes need admin and the license. Moving back and `status` will work without one; until then `status` answers 403 as well. Route ids 1200-1299.
 
 | Route | |
 |---|---|
@@ -290,10 +290,10 @@ The server has them, and `MOVES` in `app/main.blood` says no: then nothing is wr
 - **A policy that cannot be read** leaves out its database, with an error in the log. The others go on.
 - **`migration_timeout`** ends the round: no upload begins after it, and those that are under way are given up. What is complete then is still counted as moved, for 3 seconds at most; the rest of it is uploaded anew another time. The rest waits for the next round. A round or request takes 100,000 files at most, the oldest ones.
 - **The license ends during a round:** the batch under way is finished, no other one begins. What was begun is ended also without a license: hot copies of moved files go, objects that count no more go, and the token is renewed as long as any table has a list.
-- **What a process, a round or a request has left** is ended soon, as soon as this server has the store: after 30 seconds, and then less and less often, up to every quarter of an hour, until nothing is left. One try takes half an hour at most. It also runs when the schedule cannot be read, without tiering and without a license.
+- **What a process, a round or a request has left** is ended soon, as soon as this server has the store: at once, again after 30 seconds, and then less and less often, up to every quarter of an hour, until nothing is left. One try takes half an hour at most. It also runs when the schedule cannot be read, without tiering and without a license.
 - **A table that cannot be cleaned up** (its list cannot be used, or cannot be copied to the cold store) keeps its hot copies and does not stop the others. It is an error in the log, and `arc_tiering_tables_not_cleaned_up` counts these tables. The metric is absent when there are none.
 
-**The rows in `arc.db`** of moved files are written from the lists, at the start and after each round or request, never the other way round. The path of a `cold` row is the name of the object. The hot row goes in the same transaction, and each newly written file gets a line in the history, with the time of its entry. So the history has only files that have moved: a move that failed is in the log and in the answer. It is kept for `migration_history_retention_days`; 0 means 90, and a negative number for ever, as in Go Arc. `created_at` of a `cold` row is that of the hot one. Rows of files that have left the cold store go, also when their table has no list any more.
+**The rows in `arc.db`** of moved files are written from the lists, when those are read after the start and after each round or request, never the other way round. **A list that is lost** shows there: when rows name files of a table in cold storage and the data directory has no list of it, the server does not start, and says which list is missing. So these rows stay, and a list with nothing in it is removed only after its rows. Two losses at once do not show: that of a list, and that of `arc.db` or of rows that were not written yet. The path of a `cold` row is the name of the object. The hot row goes in the same transaction, and each newly written file gets a line in the history, with the time of its entry. So the history has only files that have moved: a move that failed is in the log and in the answer. It is kept for `migration_history_retention_days`; 0 means 90, and a negative number for ever, as in Go Arc. `created_at` of a `cold` row is that of the hot one. Rows of files that have left the cold store go, also when their table has no list any more.
 
 **`migrate`** takes `from_tier`, `to_tier`, `database`, `measurement` and `dry_run`, all optional, and answers when it is through.
 
@@ -302,12 +302,14 @@ The server has them, and `MOVES` in `app/main.blood` says no: then nothing is wr
 | no cold store | 500 `Failed to trigger migration`; 409 with `dry_run` |
 | a round or another request moves files | 409 |
 | `from_tier` `cold`, `to_tier` `hot`, or another name | 400 |
-| the license has ended, or another server has the store, and nothing has moved | 503, files stay hot |
+| the license ends meanwhile, or another server has the store, and nothing has moved | 503, files stay hot; 403 when the license had ended before |
 | some files were not tried | 200 with `"status":"incomplete"`, `not_attempted`, and `timed_out` or `error` |
 
 **`reconcile`** ends what moves have left, for all tables. `orphans_found` counts what the lists still named when it began: hot copies that do not count, and objects in `drop`. `orphans_deleted` are those that are gone now, and `errors` the others, so also all of them right after a claim. It takes half an hour at most. `window_hours` is checked as Go Arc does, but means nothing here: objects are deleted by what the lists say, not by their age. `cold_synced` and `manifest_entries_removed` are always 0. With `claim_cold_store` the operator gives the store to this server first (section 5). Objects that no list names are not reported yet.
 
 **While the lists are read after a start** nothing is cleaned up, no copy of a list is written and no row in `arc.db` changes; `reconcile` answers 503.
+
+**A scan beside a move** can write the hot row of a file once more that has just moved. `files` and `stats` then show the file twice, until the next scan.
 
 **Differences:** a policy with fewer days than `default_hot_max_age_days` holds; in Go Arc files then still wait for the default. `migrate` answers 200 with `kept_hot_copies`, where Go Arc answers 500, because here they do not count twice. `dry_run` answers 500 when the files cannot be listed, Go Arc 409. Text after the JSON object is refused by `reconcile`. A field that is twice in the body is refused, also in other letters, and so is a body of more than 64 KiB (413). `migrate` names a table by `measurement` only together with what `database` says, and without `database` takes it from all. The answer has `error` and `not_attempted` in more cases than Go Arc's.
 

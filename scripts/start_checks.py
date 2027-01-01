@@ -191,7 +191,7 @@ for tier, marker, index in [("cold", False, True), ("cold", False, False), ("hot
         else:
             ok(f"only hot files, marker {marker}: the server runs", code == 0 and warned == marker, (code, end_of(out + err)))
 
-# Rows of files that this port has moved: its lists decide about those, and without the lists nobody does.
+# Rows of files that this port has moved: its lists decide about those, and without the list of a table nobody does.
 for lists in [True, False]:
     with tempfile.TemporaryDirectory() as where:
         db = sqlite3.connect(os.path.join(where, "a.db"))
@@ -201,14 +201,18 @@ for lists in [True, False]:
         db.close()
         os.mkdir(os.path.join(where, "data"))
         if lists:
-            os.mkdir(os.path.join(where, "data", "_arc_tiering"))
-            with open(os.path.join(where, "data", "_arc_tiering", "state.json"), "w") as f:
-                f.write('{"version":1}')
+            os.makedirs(os.path.join(where, "data", "_arc_tiering", "files", "d"))
+            # As after the last file has left cold storage and before its row is gone.
+            with open(os.path.join(where, "data", "_arc_tiering", "files", "d", "cpu.json"), "w") as f:
+                f.write('{"version":1,"files":[],"drop":[]}')
         code, out, err = served(where, ARC_AUTH_DB_PATH="a.db", ARC_STORAGE_LOCAL_PATH="data")
         if lists:
             ok("rows of files that this port has moved do not stop the start", code == 0 and TOKEN.search(err), (code, end_of(out + err)))
         else:
-            ok("without its lists they do, without a token", code == 1 and "has no _arc_tiering/state.json" in err and not TOKEN.search(err), (code, end_of(err)))
+            # Other tables have theirs.
+            os.makedirs(os.path.join(where, "data", "_arc_tiering", "files", "d"), exist_ok=True)
+            code, out, err = served(where, ARC_AUTH_DB_PATH="a.db", ARC_STORAGE_LOCAL_PATH="data")
+            ok("without the list of their table they do, without a token", code == 1 and '"d/cpu"' in err and "_arc_tiering/files/d/cpu.json" in err and not TOKEN.search(err), (code, end_of(err)))
 
 # Another process may hold the file for a moment, for example an Arc that is just ending.
 with tempfile.TemporaryDirectory() as where:
