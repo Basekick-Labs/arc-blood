@@ -390,8 +390,9 @@ def fills_up(a):
 
 def made_anew(a):
     for round in range(2):
-        t = 'again'; fill_beside(a, [t]); status, text = a.migrate(); assert status == 200, text; audit(a, [t], 'before the deletion'); old = {o for o in objects() if o.startswith('m/')}; assert len(old) >= DAYS, old
-        proxy.plan = lambda line: 'refuse' if line.startswith(('DELETE ', 'POST ')) and 'uploads' not in line and 'uploadId' not in line else 'pass'
+        t = 'again%d' % round; fill_beside(a, [t]); status, text = a.migrate(); assert status == 200, text; audit(a, [t], 'before the deletion'); old = {o for o in objects() if o.startswith('m/')}; assert len(old) >= DAYS, old
+        # Only for files: a server that has just started tries out whether the store deletes, and moves nothing when it doesn't.
+        proxy.plan = lambda line: 'refuse' if line.startswith('DELETE ') and '/%s/m/' % PREFIX in line and 'uploadId' not in line else 'pass'
         status, text = a.ask('DELETE', '/api/v1/databases/m?confirm=true'); assert status == 200, (status, text); assert old <= set(objects()), 'the old objects are to be there still'
         status, text = a.ask('POST', '/api/v1/query', json.dumps({'sql': 'SELECT count(*) FROM m.' + t}), {'content-type': 'application/json'}); assert status != 200 or json.loads(text)['data'] in ([], [[0]]), (status, text)
         fill(a, [t]); watch = Watch(a, [t])
